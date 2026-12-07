@@ -231,6 +231,95 @@ public sealed class Qwen4Exp35BRealModelTests
     /// re-decides at the start of its sequence. Both arms are scored on the same oracle and printed together; both must hold the gate. <paramref name="sub"/> = rows per call
     /// (1 = decode, 3 = verify-sized, 32 / 128 = prefill chunks).
     /// </summary>
+    /// <summary>#2239: the device n-gram branch on the REAL table (IQ4_NL, 160M rows, 6 row chunks, the real hash constants) against the host branch on real token ids, chunk by chunk.</summary>
+    [SkippableFact]
+    [Trait("Category", "GPU")]
+    public void Vulkan_PleDevice_OnTheRealTable_MatchesTheHostBranch()
+    {
+        SkipUnlessReady("wiki-c256.kld", gpu: true);
+        string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
+        using var ggufFile = GgufFile.Open(FindGguf()!);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        bool prior = VulkanQwen4ExpTransformerModel.PleDevice;
+        VulkanQwen4ExpTransformerModel.PleDevice = true;
+        try
+        {
+            using var device = VulkanDevice.Create();
+            using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
+            Assert.True(vk.PleDeviceResident);
+            var ple = vk.PleBranchForTests!;
+            var kld = Inkling2RealModelTests.LoadKlRef(Path.Combine(OracleDir, "wiki-c256.kld"))!;
+            int[] ids = kld.Tokens.AsSpan(0, 64).ToArray();
+            int width = cfg.Qwen4Exp!.HyperConnectionCount * cfg.HiddenSize;
+            using var state = vk.CreateState();
+            var hostState = ple.CreateState();
+            var rng = new Random(3);
+            double worst = 0;
+            int at = 0;
+            foreach (int n in new[] { 20, 1, 1, 17, 1 })
+            {
+                var input = new float[n * width];
+                for (int i = 0; i < input.Length; i++) input[i] = (float)(rng.NextDouble() * 2 - 1);
+                var host = (float[])input.Clone();
+                ple.Apply(ids.AsSpan(at, n), hostState, host);
+                var dev = vk.PleDeviceApplyForTests(ids.AsSpan(at, n), state, input);
+                double num = 0, den = 0;
+                for (int i = 0; i < host.Length; i++) { double d = (dev[i] - input[i]) - (host[i] - input[i]); num += d * d; den += (double)(host[i] - input[i]) * (host[i] - input[i]); }
+                double rel = Math.Sqrt(num / Math.Max(den, 1e-30));
+                _output.WriteLine($"real-table chunk at {at} ({n} rows): relL2 of the PLE contribution {rel:E3} (contribution rms {Math.Sqrt(den / host.Length):E2})");
+                worst = Math.Max(worst, rel);
+                at += n;
+            }
+            Assert.True(worst < 5e-3, $"device PLE contribution off the host branch on the real table: relL2 {worst:E3}");
+        }
+        finally { VulkanQwen4ExpTransformerModel.PleDevice = prior; }
+    }
+
+    [SkippableTheory]
+    [Trait("Category", "GPU")]
+    [InlineData(false, 1)]
+    [InlineData(false, 32)]
+    [InlineData(true, 1)]
+    [InlineData(true, 32)]
+    public void Vulkan_PleDevice_ForwardSmoke(bool dev, int rows)
+    {
+        SkipUnlessReady("wiki-c256.kld", gpu: true);
+        string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
+        using var ggufFile = GgufFile.Open(FindGguf()!);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        bool prior = VulkanQwen4ExpTransformerModel.PleDevice;
+        VulkanQwen4ExpTransformerModel.PleDevice = true;
+        try
+        {
+            using var device = VulkanDevice.Create();
+            using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
+            VulkanQwen4ExpTransformerModel.PleDevice = dev;
+            var kld = Inkling2RealModelTests.LoadKlRef(Path.Combine(OracleDir, "wiki-c256.kld"))!;
+            Assert.True(vk.TrySetAllRowLogitsLimit(rows), "all-row logits");
+            vk.ResetSequenceState();
+            var ids = kld.Tokens.AsSpan(0, rows).ToArray();
+            _output.WriteLine("forward start");
+            using var t = vk.Forward(ids, Enumerable.Range(0, rows).ToArray(), -1);
+            _output.WriteLine($"forward done; device forwards {vk.PleDeviceForwards}; logits shape [{t.Shape[0]}, {t.Shape[1]}]");
+            Console.Error.WriteLine($"[smoke] shape {t.Shape[0]}x{t.Shape[1]}");
+            var r = Rows(t, Math.Min(rows, t.Shape[0]), cfg.VocabSize);
+            Console.Error.WriteLine($"[smoke] rows read {r.Length}");
+            if (rows == 32)
+            {
+                var sc = Score((ids2, at) =>
+                {
+                    if (at == 0) vk.ResetSequenceState();
+                    Console.Error.WriteLine($"[smoke] score fwd at={at}");
+                    using var tt = vk.Forward(ids2, Enumerable.Range(at, ids2.Length).ToArray(), -1);
+                    Console.Error.WriteLine("[smoke] score fwd done");
+                    return Rows(tt, ids2.Length, cfg.VocabSize);
+                }, cfg.VocabSize, "wiki-c256.kld", 1, 32);
+                Console.Error.WriteLine($"[smoke] score KL {sc.MeanKl}");
+            }
+        }
+        finally { VulkanQwen4ExpTransformerModel.PleDevice = prior; }
+    }
+
     [SkippableTheory]
     [Trait("Category", "GPU")]
     [InlineData("wiki-c256.kld", int.MaxValue, 32)]
@@ -258,6 +347,8 @@ public sealed class Qwen4Exp35BRealModelTests
                 var sc = Score((ids, at) =>
                 {
                     if (at == 0) vk.ResetSequenceState();
+                    if (Environment.GetEnvironmentVariable("DOTLLM_TRACE_FWD") is { Length: > 1 } tf) File.AppendAllText(tf, $"dev={dev} at={at} n={ids.Length}
+");
                     using var t = vk.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
                     return Rows(t, ids.Length, cfg.VocabSize);
                 }, cfg.VocabSize, file, chunks, sub, prefillSub: sub == 1 || sub == 3 ? 32 : 0);

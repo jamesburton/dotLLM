@@ -303,8 +303,10 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         var storage = ResolveKvStorage();
         bool lazy = LazyKv, rawF16 = IndexerRawF16;
         if (rawF16 && !_qsa.F16Supported) throw new NotSupportedException("F16 indexer keys need qsa_pool_f16raw.spv / convert_f32_to_f16_range.spv next to the other SPIR-V blobs.");
-        return new(_core.Q4CreateGdnState(), () => _core.Q4CreateKvCache(_kvCapacity, storage, lazy), _ple?.CreateState(),
+        var state = new VulkanQwen4ExpSequenceState(_core.Q4CreateGdnState(), () => _core.Q4CreateKvCache(_kvCapacity, storage, lazy), _ple?.CreateState(),
             () => new VulkanQwen4ExpIndexerState(_device, _qsa.Ordinal.Count(o => o >= 0), _kvCapacity, _q4.IndexerKeyLength, _q4.IndexerBlockSize, lazy, rawF16));
+        if (_pleDev is not null) state.PleDev = _pleDev.CreateSeqState();   // #2239: 2 x 147 KiB of conv history, allocated with the state so no forward pays for it
+        return state;
     }
 
     /// <summary>
