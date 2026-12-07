@@ -37,6 +37,11 @@ vec2 srcRow(uint src, uint c) {              // src = row of [history ; normed]
     uint si = c / pc.hidden;
     bool fromHist = src < pc.histRows;
     uint r = fromHist ? src : src - pc.histRows;
+    if (pc.fmt == 3u) {
+        uint wi = r * row + c;
+        uint w0 = fromHist ? hist[wi] : normed[wi], w1 = fromHist ? hist[wi + 1u] : normed[wi + 1u];
+        return vec2(uintBitsToFloat(w0), uintBitsToFloat(w1));
+    }
     if (pc.fmt == 2u) {
         uint wi = r * (row >> 2u) + (c >> 2u);
         float scale = uintBitsToFloat(fromHist ? hist[pc.histScaleBase + r * pc.hc + si] : normed[pc.normScaleBase + r * pc.hc + si]);

@@ -1,5 +1,5 @@
 #version 450
-// qwen4exp PLE conv-history advance (#2239): dst[j] = [src ; normed] row (shift + j) for j in [0, histRows), in `fmt` (0 F16 pairs, 1 BF16 pairs, 2 int8 + a scale per (row, stream)).
+// qwen4exp PLE conv-history advance (#2239): dst[j] = [src ; normed] row (shift + j) for j in [0, histRows), in `fmt` (0 F16 pairs, 1 BF16 pairs, 2 int8 + a scale per (row, stream), 3 F32).
 // Normal advance: shift = T (the last histRows rows of [history ; chunk]). Speculative rollback to verify row r: shift = r + 1 over the
 // pre-verify history (dst and src are different buffers: the state keeps a ping-pong pair).
 

@@ -2,7 +2,7 @@
 // qwen4exp PLE residual-dependent step, part A (#2239): one workgroup per (token, stream).
 //   keyN = groupRms(key) * normKey; qN = groupRms(residual) * normQuery; g = dot(keyN, qN) / sqrt(hidden)
 //   gate = sigmoid(sign(g) * sqrt(max(|g|, 1e-6))); gated = gate * value (value shared by every stream); normed = groupRms(gated) * normConv
-// `normed` (the dilated-conv input) is stored in `fmt`: 0 = F16 pairs, 1 = BF16 pairs, 2 = int8 with one F32 scale per (token, stream) group (4 per uint; the scales live in the
+// `normed` (the dilated-conv input) is stored in `fmt`: 0 = F16 pairs, 1 = BF16 pairs, 3 = F32 (one word per element), 2 = int8 with one F32 scale per (token, stream) group (4 per uint; the scales live in the
 // same blob at uint offset scaleBase). `gate` is kept so part B can rebuild gated = gate * value without a stored copy.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -107,6 +107,9 @@ void main() {
             }
             normed[(off + i) >> 2u] = w;
         }
+    } else if (pc.fmt == 3u) {
+        for (uint i = tid; i < pc.hidden; i += 256u)
+            normed[off + i] = floatBitsToUint(value[t * pc.hidden + i] * vscale * gamma[2u * row + go + i]);
     } else {
         // two adjacent elements per thread so the pair is one write (hidden is even)
         for (uint i = tid * 2u; i < pc.hidden; i += 512u) {

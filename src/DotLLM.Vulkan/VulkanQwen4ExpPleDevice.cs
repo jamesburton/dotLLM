@@ -15,6 +15,8 @@ public enum PleConvFormat
     Bf16 = 1,
     /// <summary>Signed 8-bit with a scale per (row, stream) group of the hidden width.</summary>
     Q8 = 2,
+    /// <summary>Single precision, one word per element (opt-in: <c>DOTLLM_VK_Q4E_PLE_CONV=f32</c> at startup sizes the buffers for it).</summary>
+    F32 = 3,
 }
 
 /// <summary>Per-sequence device state of the PLE conv history (#2239): a ping-pong pair of <c>[(K-1)*dilation, hc*hidden]</c> F16 buffers.</summary>
@@ -101,7 +103,9 @@ internal sealed class VulkanQwen4ExpPleDevice : IDisposable
     /// <summary>Rows of conv history, <c>(kernel-1)*dilation</c>.</summary>
     public int HistRows { get; }
     /// <summary>Bytes of one sequence's conv history buffer.</summary>
-    public long HistBytes => (long)HistRows * _row * 2 + (long)HistRows * _hc * 4;   // data region (F16-sized, the widest format) + per-(row, stream) scales (int8 only)
+    public long HistBytes => (long)HistRows * _row * ElemBytes + (long)HistRows * _hc * 4;   // data region sized for the widest enabled format + per-(row, stream) scales (int8 only)
+    /// <summary>Bytes per element of the widest conv storage this process can run: 4 only when <c>DOTLLM_VK_Q4E_PLE_CONV=f32</c> was set at startup, else 2 (BF16 / F16).</summary>
+    public static int ElemBytes => VulkanQwen4ExpTransformerModel.PleConvWide ? 4 : 2;
     /// <summary>Packed table bytes copied to the device per token (<c>numHeads * rowBytes</c>).</summary>
     public long RowBytesPerToken { get; }
     /// <summary>Packed bytes of one table row.</summary>
@@ -145,12 +149,12 @@ internal sealed class VulkanQwen4ExpPleDevice : IDisposable
     {
         _maxRows = maxRows;
         _rows = _device.Allocate(Math.Max(16, RowBytesPerToken * maxRows));
-        _normed = _device.Allocate((long)maxRows * _row * 2 + (long)maxRows * _hc * 4);
+        _normed = _device.Allocate((long)maxRows * _row * ElemBytes + (long)maxRows * _hc * 4);
         _gate = _device.Allocate((long)maxRows * _hc * 4);
     }
 
     /// <summary>Bytes of per-row scratch (packed rows, F16 normed rows, gates) per planned row.</summary>
-    public long RowBytes => RowBytesPerToken + (long)_row * 2 + _hc * 8L;
+    public long RowBytes => RowBytesPerToken + (long)_row * ElemBytes + _hc * 8L;
 
     /// <summary>Re-creates the row scratch for <paramref name="maxRows"/> rows (load time only); drop the descriptor caches afterwards.</summary>
     public void GrowRows(int maxRows)
@@ -196,14 +200,14 @@ internal sealed class VulkanQwen4ExpPleDevice : IDisposable
         st.Cur ^= 1;
     }
 
-    private uint NormScaleBase => (uint)((long)_maxRows * _row / 2);
-    private uint HistScaleBase => (uint)((long)HistRows * _row / 2);
+    private uint NormScaleBase => (uint)((long)_maxRows * _row * ElemBytes / 4);
+    private uint HistScaleBase => (uint)((long)HistRows * _row * ElemBytes / 4);
 
     /// <summary>Records <c>dst = rows [shift, shift+HistRows) of [src ; normed]</c>: the advance (<paramref name="shift"/> = rows of the chunk) or a rollback (<c>row + 1</c>).</summary>
     public void RecordHistory(nint cmd, VulkanDevice.Buffer src, VulkanDevice.Buffer dst, int shift, PleConvFormat fmt)
     {
         Span<nint> b = stackalloc nint[3] { src.Handle, _normed.Handle, dst.Handle };
-        uint words = (uint)(fmt == PleConvFormat.Q8 ? _row / 4 : _row / 2);
+        uint words = (uint)(fmt == PleConvFormat.F32 ? _row : fmt == PleConvFormat.Q8 ? _row / 4 : _row / 2);
         Span<uint> pc = stackalloc uint[7] { words, (uint)HistRows, (uint)shift, (uint)fmt, (uint)_hc, HistScaleBase, NormScaleBase };
         _hist.Record(cmd, b, pc, (uint)((Math.Max(words, (uint)_hc) + 255) / 256), (uint)HistRows);
     }
