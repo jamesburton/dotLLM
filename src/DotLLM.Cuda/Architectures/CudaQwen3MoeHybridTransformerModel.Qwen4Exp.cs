@@ -678,7 +678,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         var q4 = _q4!;
         if (PleDeviceEnabled && !q4.Reference && q4.PleDev?[layer] is { } pdev && _kernels.HasQwen4ExpPleDevice)
         {
-            Q4ApplyPleDevice(layer, pdev, ple, tokens, tc);
+            Q4ApplyPleDevice(layer, pdev, ple, tokens, tc, _state.TokenIdsDevice);
             return;
         }
         nint streamH = _stream.Handle;
@@ -744,7 +744,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// <summary>Test hook: whether layer <paramref name="layer"/>'s n-gram table is mapped for the device kernels.</summary>
     internal bool PleDeviceResident(int layer) => _q4?.PleDev?[layer] is not null;
 
-    private void Q4ApplyPleDevice(int layer, Q4PleDevice pd, Qwen4ExpPleBranch ple, ReadOnlySpan<int> tokens, int tc)
+    private void Q4ApplyPleDevice(int layer, Q4PleDevice pd, Qwen4ExpPleBranch ple, ReadOnlySpan<int> tokens, int tc, nint tokensDevice)
     {
         var q4 = _q4!;
         nint s = _stream.Handle;
@@ -759,7 +759,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         w[0] = st.TokenHistory[0]; w[1] = st.TokenHistory[1];
         if (PleDeviceMutant == 1) { w[0] = st.TokenHistory[1]; w[1] = tokens[0]; }   // mutant: the hash window slid one token too far
         CudaDriverApi.cuMemcpyHtoDAsync_v2(pd.Win, (nint)w, 2 * sizeof(int), s).ThrowOnError();
-        _kernels.LaunchQ4ePleGather(pd.Win, _state.TokenIdsDevice, pd.Par, pd.Table, pd.Emb, tc, pd.RowDim, pd.NumHeads, pd.HeadsPerNgram, pd.Eos, pd.TableKind, pd.RowBytes, s);
+        _kernels.LaunchQ4ePleGather(pd.Win, tokensDevice, pd.Par, pd.Table, pd.Emb, tc, pd.RowDim, pd.NumHeads, pd.HeadsPerNgram, pd.Eos, pd.TableKind, pd.RowBytes, s);
         Q4Gemm(pd.KeyW, pd.KeyQt, pd.Emb, true, pd.Key, true, pd.KeyOut, pd.KeyIn, tc);
         Q4Gemm(pd.ValW, pd.ValQt, pd.Emb, true, pd.Val, true, pd.ValOut, pd.ValIn, tc);
         _kernels.LaunchQ4ePleA(false, pd.Key, q4.Residual, pd.Val, pd.Gamma, pd.Normed, pd.Gate, tc, hc, hidden, Config.NormEpsilon, s);
@@ -843,13 +843,15 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         long n = (long)tc * q4.Streams * Config.HiddenSize;
         if (residualBf16.Length != n) throw new ArgumentException("residual must be [tokens, streams*hidden] BF16 bits.", nameof(residualBf16));
         Q4EnsureChunkScratch(tc);
-        fixed (int* tp = tokens) CudaDriverApi.cuMemcpyHtoD_v2(_state.TokenIdsDevice, (nint)tp, (nuint)(tc * sizeof(int))).ThrowOnError();
+        nint tokDev = AllocDevice((long)tc * sizeof(int));
+        fixed (int* tp = tokens) CudaDriverApi.cuMemcpyHtoD_v2(tokDev, (nint)tp, (nuint)(tc * sizeof(int))).ThrowOnError();
         fixed (ushort* rp = residualBf16) CudaDriverApi.cuMemcpyHtoD_v2(q4.Residual, (nint)rp, (nuint)(n * sizeof(ushort))).ThrowOnError();
         bool prior = PleDeviceEnabled;
         PleDeviceEnabled = true;
-        try { Q4ApplyPleDevice(layer, q4.PleDev![layer]!, q4.Ple[layer]!, tokens, tc); }
+        try { Q4ApplyPleDevice(layer, q4.PleDev![layer]!, q4.Ple[layer]!, tokens, tc, tokDev); }
         finally { PleDeviceEnabled = prior; }
         _stream.Synchronize();
+        CudaDriverApi.cuMemFree_v2(tokDev);
         var host = new ushort[n];
         fixed (ushort* hp = host) CudaDriverApi.cuMemcpyDtoH_v2((nint)hp, q4.Residual, (nuint)(n * sizeof(ushort))).ThrowOnError();
         return host;
