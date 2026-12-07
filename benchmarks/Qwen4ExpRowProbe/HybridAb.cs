@@ -11,7 +11,7 @@ using DotLLM.Vulkan;
 //
 //   hybab <workload> <tokens> <reps> <arm,arm,...>
 //   workload: copy (code edit: the answer repeats the prompt), json (JSON-schema output), prose (free text)
-//   arm:      plain | mtp | mtp+forced | mtp+sam | mtp+both, optional suffixes :m<minMatch> :w<window>   (e.g. mtp+both:m6:w7)
+//   arm:      plain | mtp | mtp+forced | mtp+sam | mtp+both, optional suffixes :m<minMatch> :w<window> :r<minForcedRun>   (e.g. mtp+both:m6:w7)
 //
 // Reps alternate the arm order (A B C, then C B A ...), every arm sees the same prompt, greedy. Each line reports decode tok/s (generated tokens over
 // decode wall time), speculative drafts / accepted, the draft-source counters, and whether the token ids equal the plain arm's.
@@ -79,6 +79,36 @@ internal static class HybridAb
         }
     }
 
+    /// <summary>
+    /// forcedscan &lt;tokens&gt;: how often the JSON-schema constraint leaves exactly one legal token along the model's own greedy output (the issue asks for the
+    /// forced-token fraction to be measured first), and how long the runs are.
+    /// </summary>
+    public static void ForcedScan(VulkanQwen4ExpTransformerModel model, ITokenizer tok, string[] a, StringBuilder o)
+    {
+        int n = int.Parse(a[1]);
+        var format = new ResponseFormat.JsonSchema { Schema = JsonSchema };
+        var options = new InferenceOptions { Temperature = 0f, RepetitionPenalty = 1f, MaxTokens = n, ResponseFormat = format };
+        var gen = new TextGenerator(model, tok, (cfg, size) => model.CreateKvCache(size), mtpEnabled: false, hybridDrafts: new HybridDraftOptions(Forced: false, Suffix: false));
+        int[] ids = gen.Generate(JsonPrompt, options).GeneratedTokenIds;
+        DotLLM.Core.Constraints.IDecodingConstraint c = new DotLLM.Engine.Constraints.JsonSchemaConstraint(tok, JsonSchema);
+        int single = 0; var runs = new List<int>(); int run = 0; int steps = 0; var run2 = 0;
+        Span<int> dst = stackalloc int[16];
+        int forcedRunTokens = 0;
+        foreach (int id in ids)
+        {
+            steps++;
+            if (c.GetAllowedTokens().TryGetSingle(out _)) { single++; run++; } else { if (run > 0) runs.Add(run); run = 0; }
+            int f = c.TryGetForcedTokens(dst);
+            if (f >= 2) run2++;
+            forcedRunTokens += f >= 2 ? 1 : 0;
+            c.Advance(id);
+            if (c.IsComplete()) break;
+        }
+        if (run > 0) runs.Add(run);
+        o.AppendLine($"forcedscan: {steps} steps, {single} single-legal-token states ({100.0 * single / steps:F1}%), runs of 1+: {runs.Count}, longest {(runs.Count > 0 ? runs.Max() : 0)}, " +
+                     $"steps starting a forced run of >=2: {run2}; text: {tok.Decode(ids.AsSpan(0, Math.Min(ids.Length, 60)))}");
+    }
+
     private static int FirstDiff(int[] a, int[] b)
     {
         int m = Math.Min(a.Length, b.Length);
@@ -90,18 +120,19 @@ internal static class HybridAb
     {
         string[] parts = arm.Split(':');
         string kind = parts[0];
-        int min = HybridDraftOptions.DefaultMinSuffixMatch, window = 0;
+        int min = HybridDraftOptions.DefaultMinSuffixMatch, window = 0, minRun = HybridDraftOptions.DefaultMinForcedRun;
         foreach (string p in parts.Skip(1))
         {
             if (p.StartsWith('m')) min = int.Parse(p[1..]);
             else if (p.StartsWith('w')) window = int.Parse(p[1..]);
+            else if (p.StartsWith('r')) minRun = int.Parse(p[1..]);
         }
         bool mtp = kind != "plain";
         HybridDraftOptions? hybrid = kind switch
         {
-            "mtp+forced" => new HybridDraftOptions(Forced: true, Suffix: false, MinSuffixMatch: min, WindowTokens: window),
-            "mtp+sam" => new HybridDraftOptions(Forced: false, Suffix: true, MinSuffixMatch: min, WindowTokens: window),
-            "mtp+both" => new HybridDraftOptions(Forced: true, Suffix: true, MinSuffixMatch: min, WindowTokens: window),
+            "mtp+forced" => new HybridDraftOptions(Forced: true, Suffix: false, MinSuffixMatch: min, MinForcedRun: minRun, WindowTokens: window),
+            "mtp+sam" => new HybridDraftOptions(Forced: false, Suffix: true, MinSuffixMatch: min, MinForcedRun: minRun, WindowTokens: window),
+            "mtp+both" => new HybridDraftOptions(Forced: true, Suffix: true, MinSuffixMatch: min, MinForcedRun: minRun, WindowTokens: window),
             _ => null,
         };
         // hybridDrafts: null would read the environment; the A/B arms must not depend on it, so an explicit "off" is an options object with both sources off.

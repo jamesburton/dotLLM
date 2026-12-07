@@ -1191,6 +1191,11 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_MTP_TRACE_ROUNDS` | Trace switch: DOTLLM_MTP_TRACE_ROUNDS=1 prints one line per MTP round (K, tokens emitted, draft / verify / round ms, cost-model state) to stderr (#2239). | `MtpAdaptiveGate.cs` |
 | `DOTLLM_PPL_LOGITS_DUMP` | Debug aid (#862): DOTLLM_PPL_LOGITS_DUMP= appends every window's raw float32 logits (all rows, [context][vocab], row i predicts token i+1) so a cross-engine KL can be computed offline over the FULL vocabulary (not a top-k trunc... | `PerplexityEvaluator.cs` |
 | `DOTLLM_PPL_NLL_DUMP` | Debug aid (#737): DOTLLM_PPL_NLL_DUMP= writes one "window pos token nll" line per scored token, for per-token diffing against llama.cpp's --kl-divergence-base log-probs. | `PerplexityEvaluator.cs` |
+| `DOTLLM_SPEC_DRAFT_WINDOW` | Env: most drafts per round from these sources. | `HybridDraftPlanner.cs` |
+| `DOTLLM_SPEC_FORCED` | Env switch: DOTLLM_SPEC_FORCED=1 turns grammar-forced drafting on. | `HybridDraftPlanner.cs` |
+| `DOTLLM_SPEC_FORCED_MIN_RUN` | Env: shortest forced run proposed. | `HybridDraftPlanner.cs` |
+| `DOTLLM_SPEC_SAM` | Env switch: DOTLLM_SPEC_SAM=1 turns suffix-automaton drafting on. | `HybridDraftPlanner.cs` |
+| `DOTLLM_SPEC_SAM_MIN_MATCH` | Env: shortest suffix match that may replace the MTP head's draft. | `HybridDraftPlanner.cs` |
 
 #### Models
 
