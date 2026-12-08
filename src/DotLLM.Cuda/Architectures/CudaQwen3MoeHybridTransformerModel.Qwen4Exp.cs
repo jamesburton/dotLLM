@@ -1001,10 +1001,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         {
             if (q4.Indexers[i] is { } ix)
             {
-                CudaDriverApi.cuMemcpyDtoDAsync_v2(ix.Tail, cp.Tails[i], (nuint)tailBytes, _stream.Handle).ThrowOnError();
-                ix.TokenCount = cp.Counts[i];
+                if (CheckpointMutation != CheckpointMutant.SkipIndexerTail) CudaDriverApi.cuMemcpyDtoDAsync_v2(ix.Tail, cp.Tails[i], (nuint)tailBytes, _stream.Handle).ThrowOnError();
+                if (CheckpointMutation != CheckpointMutant.SkipIndexerCount) ix.TokenCount = cp.Counts[i];
             }
-            if (q4.PleState[i] is { } ps && cp.Ple[i] is { } saved) ps.CopyFrom(saved);
+            if (q4.PleState[i] is { } ps && cp.Ple[i] is { } saved && CheckpointMutation != CheckpointMutant.SkipPle) ps.CopyFrom(saved);
         }
         _stream.Synchronize();
     }

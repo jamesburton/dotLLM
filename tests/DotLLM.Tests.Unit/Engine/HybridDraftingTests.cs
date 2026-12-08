@@ -32,19 +32,6 @@ public sealed class HybridDraftingTests : IDisposable
         try { Directory.Delete(_dir, recursive: true); } catch { /* best-effort */ }
     }
 
-    /// <summary>Token i is the letter 'a' + i (ids above 25 are "&lt;i&gt;"); the end-of-sequence id is the last one.</summary>
-    private sealed class LetterTokenizer(int vocab) : ITokenizer
-    {
-        public int VocabSize => vocab;
-        public int BosTokenId => 0;
-        public int EosTokenId => vocab - 1;
-        public string DecodeToken(int id) => id == vocab - 1 ? "<eos>" : id < 26 ? ((char)('a' + id)).ToString() : $"<{id}>";
-        public int[] Encode(string text) => text.Split(',').Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToArray();
-        public int CountTokens(string text) => Encode(text).Length;
-        public string Decode(ReadOnlySpan<int> ids) => string.Concat(ids.ToArray().Select(DecodeToken));
-        public string Decode(ReadOnlySpan<int> ids, bool stripBosSpace) => Decode(ids);
-    }
-
     // ── TokenMask.TryGetSingle ──────────────────────────────────────────────────────────────────────────────────
 
     [Fact]

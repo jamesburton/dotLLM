@@ -49,6 +49,29 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// <summary>Test seam (mutant): <see cref="RestoreRecurrentState"/> restores nothing, so a rejected verify leaves the recurrent state advanced past the committed text.</summary>
     internal bool MtpSkipRestore { get; set; }
 
+    /// <summary>Test seam (mutants, #2290): one component of the checkpoint restore dropped (default none).</summary>
+    internal enum CheckpointMutant
+    {
+        /// <summary>The real behaviour.</summary>
+        None,
+        /// <summary>The Gated-DeltaNet recurrent state is not restored (the conv windows are).</summary>
+        SkipGdnState,
+        /// <summary>The Gated-DeltaNet conv windows are not restored (the recurrent state is).</summary>
+        SkipConv,
+        /// <summary>The indexers' partial-block tails are not restored.</summary>
+        SkipIndexerTail,
+        /// <summary>The indexers' token counts are not restored.</summary>
+        SkipIndexerCount,
+        /// <summary>The n-gram hash window / conv history is not restored.</summary>
+        SkipPle,
+    }
+
+    /// <summary>Test seam (mutants, #2290): the restore defect to apply.</summary>
+    internal CheckpointMutant CheckpointMutation { get; set; }
+
+    /// <summary>Test seam (mutant, #2290): a forward over more than one row ignores the adapter (it is applied on single-row forwards only).</summary>
+    internal bool AdapterOnSingleRowOnlyMutant { get; set; }
+
     /// <summary>Test seam (mutant): every <see cref="CudaQwen4ExpMtpState.SeedFromCapturedRow"/> picks the row this many rows off (clamped to the captured rows).</summary>
     internal int MtpSeedRowShift { get; set; }
 
