@@ -433,6 +433,119 @@ public sealed unsafe class Qwen4ExpTqCpuTests : IDisposable
         Assert.True(est.Kv * 4 < m.EstimateSequenceStateBytes(ctx).Kv, "TurboQuant KV must be far smaller than the F32 estimate");
     }
 
+    /// <summary>
+    /// A refused restore leaves a POPULATED target exactly as it was (length, bytes, and the next forward still works), for every refusal: another seed, another bit width,
+    /// another NORM FORMAT with the same bits and seed (the only difference <c>HasSameCodec</c> can see through the layout; its centroids and signs are identical, and an
+    /// F32 norm is 4 bytes against the snapshot's 2, so a copy sized from the destination would over-read), and a non-TurboQuant cache. Mutants: "compare centroids and
+    /// signs only" in <c>HasSameCodec</c>; the rollback moved before the validation.
+    /// </summary>
+    [Fact]
+    public void RefusedRestore_LeavesAPopulatedTargetUntouched()
+    {
+        var (m, c) = Load("refused");
+        var ids = Prompt(60);
+        using var kvA = InPlaceKv(c, 4);
+        using var stA = m.CreateState();
+        using (var t = m.Forward(ids, Enumerable.Range(0, 60).ToArray(), -1, stA, kvA, lastTokenLogitsOnly: false)) { }
+        using var snap = m.SnapshotSequencePrefix(kvA, stA, 60)!;
+        int slots = KvGeometry.SlotCount(c);
+
+        TurboQuantInPlaceKvCache Fresh(int bits, ulong seed, TqNormFormat? norm = null) => new(slots, c.NumKvHeads, c.HeadDim, Tokens + 28, bits, seed, norm);
+        foreach (var (name, make) in new (string, Func<IKvCache>)[]
+        {
+            ("seed", () => Fresh(4, Seed + 1)), ("bits", () => Fresh(3, Seed)), ("norm format", () => Fresh(4, Seed, TqNormFormat.F32Reference)),
+            ("not turboquant", () => new SimpleKvCache(KvGeometry.FromConfig(c), Tokens + 28)),
+        })
+        {
+            using var target = make();
+            using var st = m.CreateState();
+            using (var t = m.Forward(Prompt(40, 5), Enumerable.Range(0, 40).ToArray(), -1, st, target, lastTokenLogitsOnly: false)) { }
+            byte[]? before = target is ITurboQuantKvCache tq ? RawBytes(tq, 40) : null;
+            Assert.ThrowsAny<Exception>(() => m.RestoreSequencePrefix(snap, target, st));
+            Assert.True(target.CurrentLength == 40, $"{name}: a refused restore emptied the target ({target.CurrentLength} rows left)");
+            Assert.Equal(40, st.Length);
+            if (target is ITurboQuantKvCache tq2) Assert.Equal(before, RawBytes(tq2, 40));
+            using var next = m.Forward([7], [40], -1, st, target, lastTokenLogitsOnly: false);   // the target is still usable
+        }
+    }
+
+    /// <summary>
+    /// An EXACT F32 prefix snapshot restored into a TurboQuant cache is re-encoded (the old, lossless-in-direction path, kept): the first QSA layer's rows (its K / V depend on no
+    /// earlier attention layer) are byte-identical to what a TurboQuant run encoded from the same projections, and generation continues.
+    /// </summary>
+    [Fact]
+    public void F32PrefixSnapshot_RestoredIntoATurboQuantCache_IsReEncodedFromTheExactRows()
+    {
+        var (m, c) = Load("f32-into-tq");
+        var ids = Prompt(50);
+        using var kvF = new SimpleKvCache(KvGeometry.FromConfig(c), Tokens + 28);
+        using var stF = m.CreateState();
+        using (var t = m.Forward(ids, Enumerable.Range(0, 50).ToArray(), -1, stF, kvF, lastTokenLogitsOnly: false)) { }
+        using var snap = m.SnapshotSequencePrefix(kvF, stF, 50)!;
+
+        using var restored = InPlaceKv(c, 4);
+        using var stR = m.CreateState();
+        m.RestoreSequencePrefix(snap, restored, stR);
+        Assert.Equal(50, restored.CurrentLength);
+
+        using var direct = InPlaceKv(c, 4);
+        using var stD = m.CreateState();
+        using (var t = m.Forward(ids, Enumerable.Range(0, 50).ToArray(), -1, stD, direct, lastTokenLogitsOnly: false)) { }
+        var l = restored.Layout;
+        int codes = 50 * l.NumKvHeads * l.CodeUintsPerVec * 4, norms = 50 * l.NumKvHeads * l.NormBytes;
+        Assert.Equal(new ReadOnlySpan<byte>((void*)direct.GetQuantizedKeysPtr(0), codes).ToArray(), new ReadOnlySpan<byte>((void*)restored.GetQuantizedKeysPtr(0), codes).ToArray());
+        Assert.Equal(new ReadOnlySpan<byte>((void*)direct.GetKeyNormsPtr(0), norms).ToArray(), new ReadOnlySpan<byte>((void*)restored.GetKeyNormsPtr(0), norms).ToArray());
+        Assert.Equal(new ReadOnlySpan<byte>((void*)direct.GetQuantizedValuesPtr(0), codes).ToArray(), new ReadOnlySpan<byte>((void*)restored.GetQuantizedValuesPtr(0), codes).ToArray());
+        using var next = m.Forward([9], [50], -1, stR, restored, lastTokenLogitsOnly: false);
+    }
+
+    /// <summary>
+    /// The head's cell format: an empty store rebuilds to a LARGER capacity under the same codec (mutant: accepting a smaller <c>MaxLength</c> keeps the short store, and a long
+    /// sequence then writes past it); a store that holds cells cannot change codec, drop to F32 or regrow (it throws instead of losing or decoding them).
+    /// </summary>
+    [Fact]
+    public void DenseKv_UseFormatOf_RebuildsWhenEmpty_AndRefusesWhenItHoldsCells()
+    {
+        using var trunk = new TurboQuantInPlaceKvCache(1, 2, 64, 100, 4, Seed);
+        using var other = new TurboQuantInPlaceKvCache(1, 2, 64, 100, 4, Seed + 1);
+        using var kv = new Qwen4ExpDenseKv(128);
+        kv.UseFormatOf(trunk, 10);
+        Assert.Equal(10, kv.TurboQuant!.MaxLength);
+        kv.UseFormatOf(trunk, 10);                                   // idempotent
+        kv.UseFormatOf(trunk, 50);                                   // empty: rebuilt large enough
+        Assert.True(kv.TurboQuant!.MaxLength >= 50);
+        var rng = new Random(3);
+        kv.Append(Randn(rng, 128), Randn(rng, 128), 1);
+        Assert.Equal(1, kv.Length);
+        kv.UseFormatOf(trunk, 50);                                   // same codec, enough room: fine
+        Assert.Throws<InvalidOperationException>(() => kv.UseFormatOf(other, 50));    // another codec
+        Assert.Throws<InvalidOperationException>(() => kv.UseFormatOf(null, 50));     // back to F32
+        Assert.Throws<InvalidOperationException>(() => kv.UseFormatOf(trunk, 500));   // would need a larger store
+        Assert.Equal(1, kv.Length);
+    }
+
+    /// <summary>
+    /// The TurboQuant state estimate charges the MTP head's cells (one more layer in the trunk's format, eager at the full length) when a head is attached, and charges each side
+    /// of a mixed pair its own format. Mutants: head cells omitted; a mixed pair charged as two TurboQuant sides.
+    /// </summary>
+    [Fact]
+    public void StateBytesEstimate_ChargesTheMtpHead_AndEachSideOfAMixedPairItsOwnFormat()
+    {
+        var (m, c) = Load("est-head", withMtp: true);
+        const int ctx = 90;
+        var tq4 = new KvCacheConfig(KvCacheDType.TurboQuant, KvCacheDType.TurboQuant, 0, TurboQuantBits: 4);
+        using var trunk = new TurboQuantInPlaceKvCache(KvGeometry.SlotCount(c), c.NumKvHeads, c.HeadDim, ctx, 4, Seed);
+        using var head = new TurboQuantInPlaceKvCache(1, c.NumKvHeads, c.HeadDim, ctx, 4, Seed);
+        Assert.Equal(trunk.AllocatedBytes + head.AllocatedBytes, m.EstimateSequenceStateBytes(ctx, tq4).Kv);
+        Assert.Equal(trunk.AllocatedBytes, Qwen4ExpStateBytes.EstimateTurboQuant(c, ctx, 4).Kv);
+
+        var mixed = tq4 with { ValueDType = KvCacheDType.F32 };
+        var l = new TurboQuantLayout(c.HeadDim, c.NumKvHeads, 4, TurboQuantLayout.DefaultNorm);
+        long kSide = l.CodeBytesPerLayer(ctx) + l.NormBytesPerLayer(ctx), vSide = (long)ctx * c.NumKvHeads * c.HeadDim * 4;
+        long expected = (KvGeometry.SlotCount(c) + 1) * (kSide + vSide);
+        Assert.Equal(expected, m.EstimateSequenceStateBytes(ctx, mixed).Kv);
+    }
+
     // ---------------------------------------------------------------- LoRA under TurboQuant
 
     private sealed record Site(int Layer, string Proj, int In, int Out, float[] A, float[] B);

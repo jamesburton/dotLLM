@@ -149,7 +149,9 @@ public sealed unsafe class TurboQuantInPlaceKvCache : ITurboQuantKvCache
             throw new ArgumentOutOfRangeException(nameof(rows), $"{rows} positions do not fit (capacity {_maxSeqLen}, source holds {source.CurrentLength}).");
         long codeBytes = (long)rows * _layout.NumKvHeads * _vecBytes;
         long normBytes = (long)rows * _layout.NumKvHeads * _layout.NormBytes;
-        int layers = Math.Min(_numLayers, source.LayerCount);
+        if (source.LayerCount != _numLayers)
+            throw new ArgumentException($"Layer counts differ ({_numLayers} here, {source.LayerCount} in the source).", nameof(source));
+        int layers = _numLayers;
         for (int l = 0; l < layers; l++)
         {
             Buffer.MemoryCopy((void*)source.GetQuantizedKeysPtr(l), (void*)_keyCodes[l], codeBytes, codeBytes);

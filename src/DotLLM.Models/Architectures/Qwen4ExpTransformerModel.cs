@@ -1331,13 +1331,22 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
             throw new ArgumentException("Snapshot / state are not this model's types.");
         ArgumentNullException.ThrowIfNull(kvCache);
         if (kvCache.MaxLength < snap.Length) throw new ArgumentException("The KV cache is smaller than the snapshot prefix.", nameof(kvCache));
-        if (kvCache.CurrentLength != 0) kvCache.Rollback(0);
+        // Validate BEFORE touching the target: a refused restore must leave a populated cache (and its state) exactly as it was.
+        ITurboQuantKvCache? tqDst = null;
         if (snap.Tq is not null)
         {
-            // Raw copy back (#2299); refuses a target of another codec (bits, norm format, seed).
-            if (kvCache is not ITurboQuantKvCache tqDst)
-                throw new ArgumentException("The snapshot holds TurboQuant codes; the target KV cache is not an in-place TurboQuant cache.", nameof(kvCache));
-            tqDst.CopyPrefixFrom(snap.Tq, snap.Length);
+            tqDst = kvCache as ITurboQuantKvCache
+                ?? throw new ArgumentException("The snapshot holds TurboQuant codes; the target KV cache is not an in-place TurboQuant cache.", nameof(kvCache));
+            if (!tqDst.HasSameCodec(snap.Tq))
+                throw new InvalidOperationException("The snapshot's TurboQuant codes belong to another codec (bits, norm format or seed) than the target cache; refusing the restore.");
+            if (tqDst.LayerCount != snap.Tq.LayerCount)
+                throw new ArgumentException($"The target cache has {tqDst.LayerCount} layers; the snapshot holds {snap.Tq.LayerCount}.", nameof(kvCache));
+        }
+        if (kvCache.CurrentLength != 0) kvCache.Rollback(0);
+        if (tqDst is not null)
+        {
+            // Raw copy back (#2299).
+            tqDst.CopyPrefixFrom(snap.Tq!, snap.Length);
             s.CopyFrom(snap.State);
             return;
         }
@@ -1371,11 +1380,11 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
 
     /// <summary>
     /// Like <see cref="EstimateSequenceStateBytes(int)"/> for the KV request <paramref name="kv"/> (#2299): an in-place TurboQuant request is charged its codes + norms
-    /// (<see cref="Qwen4ExpStateBytes.EstimateTurboQuant"/>), never an fp32 or dequantised figure; any other request takes the quantised-cache estimate.
+    /// (<c>Qwen4ExpStateBytes.EstimateTurboQuant</c>), never an fp32 or dequantised figure; any other request takes the quantised-cache estimate.
     /// </summary>
     public Qwen4ExpStateBytes EstimateSequenceStateBytes(int contextLength, KvCacheConfig kv)
         => kv.IsTurboQuantAny
-            ? Qwen4ExpStateBytes.EstimateTurboQuant(Config, contextLength, kv.TurboQuantBits)
+            ? Qwen4ExpStateBytes.EstimateTurboQuant(Config, contextLength, kv, includeMtpHead: SupportsMtp)
             : Qwen4ExpStateBytes.Estimate(Config, contextLength, kv.KeyDType, kv.ValueDType, kv.MixedPrecisionWindowSize);
 
     /// <summary>
