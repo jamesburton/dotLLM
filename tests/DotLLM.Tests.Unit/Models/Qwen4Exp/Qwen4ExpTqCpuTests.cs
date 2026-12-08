@@ -289,6 +289,7 @@ public sealed unsafe class Qwen4ExpTqCpuTests : IDisposable
         _out.WriteLine($"MTP draft logits vs the F32-cell head: tq8 {r8:E2}, tq4 {r4:E2}");
         Assert.True(r4 > 1e-4, "TurboQuant cells are not engaged in the head (draft equals the F32 head)");
         Assert.True(r8 < r4, "8-bit cells must be closer than 4-bit cells");
+        Assert.True(r8 < 2e-3, $"tq8 head drifts by {r8:E2} from the F32-cell head (a skipped Q / O rotation in the head moves it far more)");
         Assert.True(r4 < 0.2, $"tq4 head drifts by {r4:E2}");
     }
 
