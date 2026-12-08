@@ -13,7 +13,8 @@ public interface IInPlaceTurboQuantPreparable
     /// <summary>
     /// Builds, for this instance only, whatever the host needs to run <paramref name="kv"/> in place (codec constants, twin kernels, the
     /// per-instance K/V format), and returns whether it now can. False changes nothing: the capability then says no and the request is
-    /// refused. Never sets a process-wide static and never falls back to another cache format.
+    /// refused. Idempotent: repeating the same request is a no-op, and a different request once the model's KV is in use (a state or
+    /// cache handed out, a forward run) throws rather than silently rebuilding. Never sets a process-wide static and never falls back to another cache format.
     /// </summary>
     /// <param name="kv">The TurboQuant request (both sides MSE TurboQuant).</param>
     /// <returns>Whether the host is ready to run the request in place.</returns>

@@ -105,13 +105,14 @@ public sealed class CudaQwen4ExpTqBaseTests(ITestOutputHelper output)
         var ids = VulkanQwen4ExpParityTests.Ids(100, rig.Config.VocabSize, seed: 5);
         var errs = new List<double>();
         int pos = 0;
+        using var kv = cuda.CreateKvCache(256);
         while (pos < ids.Length)
         {
             int n = Math.Min(pos < 52 ? 13 : 1, ids.Length - pos);
             var chunk = ids.AsSpan(pos, n).ToArray();
             var p = Enumerable.Range(pos, n).ToArray();
             var cpu = Q4eCudaRig.Row(rig.Cpu.Forward(chunk, p, -1), n - 1);
-            var gpu = Q4eCudaRig.Row(cuda.Forward(chunk, p, -1), 0);
+            var gpu = Q4eCudaRig.Row(cuda.Forward(chunk, p, -1, kv), 0);
             pos += n;
             if (pos >= 40) errs.Add(VulkanQwen4ExpParityTests.Compare(cpu, gpu).RelL2);
         }

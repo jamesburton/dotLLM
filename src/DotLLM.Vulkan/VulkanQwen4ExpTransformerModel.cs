@@ -117,7 +117,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <summary>
     /// Sets this model's K/V format (F32, F16 or Q8_0) without touching the process-wide <see cref="KvStorage"/> (#2299), so a process can hold
     /// two models in two formats and a request can choose its format instead of the environment. Re-creates the default sequence state in the
-    /// new format: call it before the first forward (it discards the default state's K/V history). The environment variable keeps working for a
+    /// new format. Idempotent: the format already in effect is a no-op, and changing it once any state or cache has been handed out or the default state holds K/V throws
+    /// <see cref="InvalidOperationException"/> (it would discard live history). The environment variable keeps working for a
     /// model that is never configured. TurboQuant is not a format of this method: it arrives with its in-place cache (V1 of #2299) and is refused here.
     /// </summary>
     /// <param name="storage">F32, F16 or Q8_0.</param>
