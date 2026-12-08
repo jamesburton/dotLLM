@@ -351,7 +351,9 @@ tokens that plain decode separates by 0.016-0.063.
 
 **Verify rows are now computed one at a time on the decode kernels (#2091).** In a forward that returns every row, the
 projections (except the K-quant rows4 GEMV, which is the decode kernel's own template), the LoRA delta, and attention over
-F16 and quantized KV run per row, with the same by-depth kernel choice decode makes. `CudaVerifyRowParityTests` requires bit
+F16 and quantized KV run per row, with the same by-depth kernel choice decode makes. That includes the one position where
+the two cutoffs overlap: over F16 KV, position 511 already holds 512 rows (dense v2's cutoff) while decode is still on the
+shallow graph, so its verify row stays on the scalar kernel too. `CudaVerifyRowParityTests` requires bit
 equality per row and for the following step. This restores identity, not speed: verify costs about as much as decoding the
 same tokens one at a time, so speculation cannot win yet and stays off. Paged and TurboQuant caches are not covered.
 

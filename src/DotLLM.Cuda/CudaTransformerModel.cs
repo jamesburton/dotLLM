@@ -1453,6 +1453,32 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     }
 
     /// <summary>
+    /// True when a one-token decode step at <paramref name="position"/> replays the shallow decode graph, whose attention is
+    /// the scalar kernel. The decode dispatch and the per-row verify loop share it: a verify row must run the kernel its
+    /// one-token step would (#2091).
+    /// </summary>
+    private bool ShallowGraphTakes(int position, bool untapped, bool isMla, bool isMoe, bool isBitNet)
+        => untapped && UseGraphCapture
+            && _kernels.HasKvWriteKernel
+            && !ProfilingEnabled            // event injection between launches breaks capture
+            && !isMla && !isMoe
+            // The captured bodies always rotate; NoPE layers are honoured by the eager body only (#1172).
+            && Config.NoRopeLayers is not { Count: > 0 }
+            // BitNet IS graph-capable (issue #212): CaptureDecodeGraph/CaptureDecodeGraphQuantized
+            // now carry the same fp32Res-gated FP32 residual accumulation, Sub-LN, and ReLU² FFN
+            // activation as this eager body, ported 1:1 from the branches below.
+            && ResidualModifier is null     // #1919: a graph replay never reaches the per-layer PostLayer call
+            && _currentAdapter is null      // the captured body has no ApplyLoraDeltaDevice call, so an active adapter would be silently dropped on every decoded token
+            // Issue #213/#218: the graph-friendly attention_f16_dyn kernel is measurably
+            // slower than eager's attention_f16 at the same seq_kv (confirmed at the kernel
+            // level, see BitNetGraphCaptureMaxDepth / GraphCaptureMaxDepth's doc comments), and
+            // the gap grows with depth until it exceeds the graph's launch-overhead savings.
+            // #218 confirmed this regresses non-BitNet decode too (Falcon-E-3B/Falcon3-3B), so
+            // every architecture gets a depth ceiling now, not just BitNet -- BitNet keeps its
+            // own separately-validated (tighter) ceiling, everything else uses the general one.
+            && position < (isBitNet ? BitNetGraphCaptureMaxDepth : GraphCaptureMaxDepth);
+
+    /// <summary>
     /// Core forward body shared by the single-sequence <see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?)"/>
     /// entrypoint and <see cref="ForwardBatch"/> (issue #251).
     /// </summary>
@@ -1538,27 +1564,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             HiddenStateTapRegistry.PathCounters.AddCudaGraphBypassed();
             CudaHiddenStateTaps.LogOnce("cuda-graph", "a hidden-state tap is attached: the CUDA decode graph is bypassed and the layer loop runs eagerly.");
         }
-        if (ts is null && UseGraphCapture
-            && !suppressGraphCapture        // #251: batched calls force the eager body — see doc comment above
+        if (!suppressGraphCapture           // #251: batched calls force the eager body — see doc comment above
             && tokenIds.Length == 1
-            && _kernels.HasKvWriteKernel
-            && !ProfilingEnabled            // event injection between launches breaks capture
-            && !isMla && !isMoe
-            // The captured bodies always rotate; NoPE layers are honoured by the eager body only (#1172).
-            && Config.NoRopeLayers is not { Count: > 0 }
-            // BitNet IS graph-capable (issue #212): CaptureDecodeGraph/CaptureDecodeGraphQuantized
-            // now carry the same fp32Res-gated FP32 residual accumulation, Sub-LN, and ReLU² FFN
-            // activation as this eager body, ported 1:1 from the branches below.
-            && ResidualModifier is null     // #1919: a graph replay never reaches the per-layer PostLayer call
-            && _currentAdapter is null      // the captured body has no ApplyLoraDeltaDevice call, so an active adapter would be silently dropped on every decoded token
-            // Issue #213/#218: the graph-friendly attention_f16_dyn kernel is measurably
-            // slower than eager's attention_f16 at the same seq_kv (confirmed at the kernel
-            // level, see BitNetGraphCaptureMaxDepth / GraphCaptureMaxDepth's doc comments), and
-            // the gap grows with depth until it exceeds the graph's launch-overhead savings.
-            // #218 confirmed this regresses non-BitNet decode too (Falcon-E-3B/Falcon3-3B), so
-            // every architecture gets a depth ceiling now, not just BitNet -- BitNet keeps its
-            // own separately-validated (tighter) ceiling, everything else uses the general one.
-            && positions[0] < (isBitNet ? BitNetGraphCaptureMaxDepth : GraphCaptureMaxDepth))
+            && ShallowGraphTakes(positions[0], ts is null, isMla, isMoe, isBitNet))
         {
             if (kvCache is CudaKvCache stdKv)
             {
@@ -2050,7 +2058,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                         {
                             nint offset = (nint)((long)row * numHeads * headDim * sizeof(ushort));
                             int rowKv = seqKv - seqLen + row + 1;
-                            if (!_denseDecodeV2.TryRun(qPtr + offset, cudaKvCache.GetKeysPtr(layer), cudaKvCache.GetValuesPtr(layer),
+                            // The shallow graph has no dense v2: at position 511 decode is still on it while rowKv is already 512.
+                            if (ShallowGraphTakes(positions[row], ts is null, isMla, isMoe, isBitNet)
+                                || !_denseDecodeV2.TryRun(qPtr + offset, cudaKvCache.GetKeysPtr(layer), cudaKvCache.GetValuesPtr(layer),
                                     KvCacheDType.F32, KvCacheDType.F32, _state.AttnOutput + offset, 1, rowKv, positions[row], slidingWindow,
                                     layerSinks, window: 0, numHeads, numKvHeads, headDim, s))
                                 _kernels.LaunchAttention(qPtr + offset, cudaKvCache.GetKeysPtr(layer), cudaKvCache.GetValuesPtr(layer),

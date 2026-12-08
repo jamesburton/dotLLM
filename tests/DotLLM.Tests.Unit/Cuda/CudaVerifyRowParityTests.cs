@@ -61,6 +61,18 @@ public sealed class CudaVerifyRowParityTests(ITestOutputHelper output)
                 yield return [model, deep, false, 4, true];
     }
 
+    /// <summary>
+    /// The production relation between the two decode cutoffs (shallow graph below 512 positions, dense v2 from 512 cached
+    /// rows) puts one position, 511, past v2's cutoff while one-token decode still takes the graph. Both cutoffs are moved to
+    /// the same value inside the batch, so that position is one of the verify rows.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("qwen05b-q8", 4)]
+    [InlineData("llama1b-q8", 4)]
+    [InlineData("llama1b-q4k", 4)]
+    public void MultiTokenForward_AcrossTheDecodeKernelSwitch_IsBitIdentical(string fixture, int rows)
+        => Run(fixture, deep: false, q8Kv: false, rows, lora: false, boundary: true);
+
     private static float[] Row(ITensor logits, int row, int vocab)
     {
         unsafe { return new ReadOnlySpan<float>((float*)logits.DataPointer + (long)row * vocab, vocab).ToArray(); }
@@ -69,6 +81,9 @@ public sealed class CudaVerifyRowParityTests(ITestOutputHelper output)
     [SkippableTheory]
     [MemberData(nameof(Cases))]
     public void MultiTokenForward_IsBitIdenticalToOneTokenDecode(string fixture, bool deep, bool q8Kv, int rows, bool lora)
+        => Run(fixture, deep, q8Kv, rows, lora, boundary: false);
+
+    private void Run(string fixture, bool deep, bool q8Kv, int rows, bool lora, bool boundary)
     {
         string lib = OperatingSystem.IsWindows() ? "nvcuda.dll" : "libcuda.so.1";
         bool driver = NativeLibrary.TryLoad(lib, out nint h);
@@ -89,6 +104,11 @@ public sealed class CudaVerifyRowParityTests(ITestOutputHelper output)
                 CudaDenseDecodeV2.MinSeqKv = 8;
                 CudaTransformerModel.GraphCaptureMaxDepth = 8;
             }
+            if (boundary)
+            {
+                CudaDenseDecodeV2.MinSeqKv = Prefix + 2;
+                CudaTransformerModel.GraphCaptureMaxDepth = Prefix + 2;
+            }
 
             using var gguf = GgufFile.Open(path!);
             var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
@@ -96,7 +116,7 @@ public sealed class CudaVerifyRowParityTests(ITestOutputHelper output)
             int vocab = config.VocabSize;
             // Gentle (scale 1, small factors): the generator's defaults are sized for tiny test models and overflow these to NaN.
             using var adapter = lora ? SyntheticLoraAdapters.Dense(config, "dense-style", seed: 11, alpha: 3f, amp: 0.035f) : null;
-            ITensor Run(ReadOnlySpan<int> ids, int[] positions, IKvCache cache) => adapter is null
+            ITensor Step(ReadOnlySpan<int> ids, int[] positions, IKvCache cache) => adapter is null
                 ? model.Forward(ids, positions, -1, cache)
                 : model.Forward(ids, positions, -1, cache, adapter);
 
@@ -108,7 +128,7 @@ public sealed class CudaVerifyRowParityTests(ITestOutputHelper output)
             void Prefill(IKvCache cache)
             {
                 // The adapter overload has no last-row flag; a prefix longer than the row limit returns one row anyway.
-                using (Run(prefix, Enumerable.Range(0, Prefix).ToArray(), cache)) { }
+                using (Step(prefix, Enumerable.Range(0, Prefix).ToArray(), cache)) { }
             }
 
             long v2Before = CudaDenseDecodeV2.DispatchCount;
@@ -118,7 +138,7 @@ public sealed class CudaVerifyRowParityTests(ITestOutputHelper output)
                 Prefill(cache);
                 for (int i = 0; i <= rows; i++)
                 {
-                    using ITensor step = Run([tokens[i]], [Prefix + i], cache);
+                    using ITensor step = Step([tokens[i]], [Prefix + i], cache);
                     expected[i] = Row(step, 0, vocab);
                 }
             }
@@ -141,11 +161,11 @@ public sealed class CudaVerifyRowParityTests(ITestOutputHelper output)
             using (var cache = NewCache())
             {
                 Prefill(cache);
-                using (ITensor batch = Run(tokens.AsSpan(0, rows), Enumerable.Range(Prefix, rows).ToArray(), cache))
+                using (ITensor batch = Step(tokens.AsSpan(0, rows), Enumerable.Range(Prefix, rows).ToArray(), cache))
                     for (int i = 0; i < rows; i++)
                         actual[i] = Row(batch, i, vocab);
                 // A one-token step after the batch reads the KV the batch wrote.
-                using ITensor next = Run([tokens[rows]], [Prefix + rows], cache);
+                using ITensor next = Step([tokens[rows]], [Prefix + rows], cache);
                 actual[rows] = Row(next, 0, vocab);
             }
 
@@ -167,15 +187,15 @@ public sealed class CudaVerifyRowParityTests(ITestOutputHelper output)
                     }
                 if (differing > 0) bad.Add($"{(i < rows ? $"row {i}" : "next step")}: {differing} logits, max |diff| {max:G3}");
             }
-            output.WriteLine($"{fixture} deep={deep} q8Kv={q8Kv} rows={rows} lora={lora}: decode-v2 dispatches in the reference {v2Decode}; " +
+            output.WriteLine($"{fixture} deep={deep} q8Kv={q8Kv} rows={rows} lora={lora} boundary={boundary}: decode-v2 dispatches in the reference {v2Decode}; " +
                              (bad.Count == 0 ? "bit-identical" : string.Join("; ", bad)));
             Assert.True(bad.Count == 0, string.Join("; ", bad));
-            if (deep && v2Decode == 0)
+            if ((deep || boundary) && v2Decode == 0)
             {
                 // ZLUDA and non-Ampere parts do not run dense decode v2: say so instead of passing vacuously.
                 Skip.IfNot(CudaDevice.GetDevice(0).Name.Contains("GeForce", StringComparison.OrdinalIgnoreCase),
-                    "dense decode v2 does not run on this device; the deep arm tested nothing beyond the shallow one");
-                Assert.Fail("the deep arm did not reach dense decode v2, so it did not test what it claims");
+                    "dense decode v2 does not run on this device; this arm tested nothing beyond the shallow one");
+                Assert.Fail("this arm did not reach dense decode v2, so it did not test what it claims");
             }
         }
         finally
