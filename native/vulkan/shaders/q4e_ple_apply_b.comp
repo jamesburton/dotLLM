@@ -1,0 +1,76 @@
+#version 450
+// qwen4exp PLE residual-dependent step, part B (#2239): dilated depthwise causal conv + SiLU over the part-A `normed` rows (with the carried history),
+// then R = (R + gate * value) + silu(conv). One thread per channel pair; one workgroup row per token.
+//   y[t,c] = silu( sum_k w[k,c] * x[t + k*dil, c] ),  x = [history (histRows rows) ; normed (T rows)]  (histRows = (K-1)*dil)
+// Tap 0 is a multiply, taps 1.. fused multiply-adds, as the host DilatedConvSilu. `fmt`: 0 = F16 pairs, 1 = BF16 pairs, 2 = int8 + a scale per (row, stream) group.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430)          buffer BufRes   { float res[];    };   // [T, row] in/out
+layout(set = 0, binding = 1, std430) readonly buffer BufValue { float value[];  };   // [T, hidden]
+layout(set = 0, binding = 2, std430) readonly buffer BufGate  { float gate[];   };   // [T, hc]
+layout(set = 0, binding = 3, std430) readonly buffer BufNorm  { uint  normed[]; };   // [T, row] in fmt (+ scales)
+layout(set = 0, binding = 4, std430) readonly buffer BufHist  { uint  hist[];   };   // [histRows, row] in fmt (+ scales): state BEFORE this chunk
+layout(set = 0, binding = 5, std430) readonly buffer BufTap   { float tap[];    };   // [K, row] tap-major conv weights
+
+layout(push_constant) uniform PushConstants {
+    uint hc;
+    uint hidden;
+    uint numTokens;
+    uint kernelSize;
+    uint dilation;
+    uint histRows;
+    uint fmt;
+    uint normScaleBase;
+    uint histScaleBase;
+} pc;
+
+vec2 decode(uint w, uint c, float scale) {
+    if (pc.fmt == 0u) return unpackHalf2x16(w);
+    if (pc.fmt == 1u) return vec2(uintBitsToFloat(w << 16u), uintBitsToFloat(w & 0xFFFF0000u));
+    int sh = int(c & 3u) * 8;
+    return vec2(float(bitfieldExtract(int(w), sh, 8)), float(bitfieldExtract(int(w), sh + 8, 8))) * scale;
+}
+
+vec2 srcRow(uint src, uint c) {              // src = row of [history ; normed]
+    uint row = pc.hc * pc.hidden;
+    uint si = c / pc.hidden;
+    bool fromHist = src < pc.histRows;
+    uint r = fromHist ? src : src - pc.histRows;
+    if (pc.fmt == 3u) {
+        uint wi = r * row + c;
+        uint w0 = fromHist ? hist[wi] : normed[wi], w1 = fromHist ? hist[wi + 1u] : normed[wi + 1u];
+        return vec2(uintBitsToFloat(w0), uintBitsToFloat(w1));
+    }
+    if (pc.fmt == 2u) {
+        uint wi = r * (row >> 2u) + (c >> 2u);
+        float scale = uintBitsToFloat(fromHist ? hist[pc.histScaleBase + r * pc.hc + si] : normed[pc.normScaleBase + r * pc.hc + si]);
+        return decode(fromHist ? hist[wi] : normed[wi], c, scale);
+    }
+    uint wi = r * (row >> 1u) + (c >> 1u);
+    return decode(fromHist ? hist[wi] : normed[wi], c, 1.0);
+}
+
+void main() {
+    uint row = pc.hc * pc.hidden;
+    uint t = gl_WorkGroupID.y;
+    uint c = (gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x) * 2u;
+    if (c >= row) return;
+
+    vec2 acc = vec2(0.0);
+    for (uint k = 0u; k < pc.kernelSize; ++k) {
+        vec2 x = srcRow(t + k * pc.dilation, c);
+        vec2 w = vec2(tap[k * row + c], tap[k * row + c + 1u]);
+        acc = (k == 0u) ? x * w : vec2(fma(x.x, w.x, acc.x), fma(x.y, w.y, acc.y));
+    }
+    vec2 y = acc / (1.0 + exp(-acc));
+    uint si = c / pc.hidden;                 // hidden is even, so c and c+1 share a stream
+    float gt = gate[t * pc.hc + si];
+    uint vi = t * pc.hidden + (c - si * pc.hidden);
+    vec2 gated = vec2(value[vi], value[vi + 1u]) * gt;
+    uint ro = t * row + c;
+    vec2 r = vec2(res[ro], res[ro + 1u]);
+    r = r + gated;
+    r = r + y;
+    res[ro] = r.x; res[ro + 1u] = r.y;
+}
