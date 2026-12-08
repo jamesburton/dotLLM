@@ -57,6 +57,22 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         Q8WrongScaleIndex,
         /// <summary>Q8_0 K/V (#2254): the attention kernel dequantises a V block with K's scale.</summary>
         Q8VReadsKScale,
+        /// <summary>TurboQuant K/V (#2299): the output rotation runs after the sigmoid gate instead of before it.</summary>
+        TqRotateOAfterGate,
+        /// <summary>TurboQuant K/V (#2299): the output rotation is skipped.</summary>
+        TqSkipRotateO,
+        /// <summary>TurboQuant K/V (#2299): the query rotation is skipped.</summary>
+        TqSkipRotateQ,
+        /// <summary>TurboQuant K/V (#2299): the query is rotated with the V signs.</summary>
+        TqRotateQWithVSigns,
+        /// <summary>TurboQuant K/V (#2299): the output is rotated back with the K signs.</summary>
+        TqRotateOWithKSigns,
+        /// <summary>TurboQuant K/V (#2299): K is encoded from a copy taken BEFORE the k_proj LoRA delta.</summary>
+        TqEncodeBeforeKLora,
+        /// <summary>TurboQuant MTP head (#2299): the head's K cells are encoded with the V signs.</summary>
+        TqMtpHeadKSignsAreV,
+        /// <summary>TurboQuant MTP head (#2299): a rewritten cell keeps its old norm (only the codes are rewritten).</summary>
+        TqMtpKeepOldNorm,
     }
 
     /// <summary>Test seam, see <see cref="Q4Mutant"/>.</summary>
@@ -91,11 +107,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         get => _q4eKvQ8;
         set
         {
-            if (value == _q4eKvQ8) return;
+            if (value == _q4eKvQ8 && _q4eTq is null) return;
             if (value && (_q4 is null || !_kernels.HasQwen4ExpQ8Kv)) throw new NotSupportedException("Q8_0 K/V needs qwen4exp.ptx with q4e_qsa_attention_q8 / q4e_quant_q8_kv (rebuild native/ptx).");
             _context.MakeCurrent();
             _stream.Synchronize();
             FreeF16KvStorage(_f16KCache, _f16VCache);
+            FreeTqKvNorms();
+            _q4eTq?.Dispose(); _q4eTq = null;   // an explicit F16 / Q8_0 format replaces a TurboQuant one (the TurboQuant request goes through PrepareTurboQuantKv)
             _f16KCache = null; _f16VCache = null;
             _f16CacheMaxSeqLen = 0; _f16CacheCurrentLength = 0;
             _lastForwardKvCache = null;
@@ -134,7 +152,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     public string KvStorageLabel => _q4eKvQ8 ? "q8_0" : "f16";
 
     /// <summary>Bytes of one K or V row of <paramref name="kvElems"/> elements in the current K/V format.</summary>
-    private long KvRowBytes(int kvElems) => _q4eKvQ8 ? CudaKernels.Q8KvRowBytes(kvElems) : (long)kvElems * sizeof(ushort);
+    private long KvRowBytes(int kvElems) => _q4eTq is { } tq ? tq.RowBytes : _q4eKvQ8 ? CudaKernels.Q8KvRowBytes(kvElems) : (long)kvElems * sizeof(ushort);
 
     /// <summary>Device bytes of one position of K plus V across every QSA layer in the current format (the PR table's "K/V bytes per token").</summary>
     internal long KvBytesPerToken => 2L * _attentionLayerCount * KvRowBytes(Config.NumKvHeads * Config.HeadDim);
@@ -831,6 +849,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         _kernels.LaunchQ4eSplitQGate(qgBuf, q, gate, tc, nH, d, streamH);
         Gemm(attn.KDevice, attn.KQt, normOut, k, attn.KOutputDim, attn.KInputDim, tc);
         Gemm(attn.VDevice, attn.VQt, normOut, v, attn.VOutputDim, attn.VInputDim, tc);
+        nint kPreLora = 0;
+        if (Q4Mutation == Q4Mutant.TqEncodeBeforeKLora && _q4eTq is not null)
+        {
+            // Test seam: a copy of K taken before the k_proj delta; QK-norm and RoPE are applied to it below and it is what the encode reads.
+            Q4Ensure(ref _tqMutScratch, ref _tqMutScratchBytes, (long)tc * kvElems * sizeof(float), "Qwen4Exp TurboQuant mutant scratch");
+            CudaDriverApi.cuMemcpyDtoDAsync_v2(_tqMutScratch, k, (nuint)((long)tc * kvElems * sizeof(float)), streamH).ThrowOnError();
+            kPreLora = _tqMutScratch;
+        }
         ApplyLoraSite("k_proj", normOut, k, tc);
         ApplyLoraSite("v_proj", normOut, v, tc);
         // The indexer reads the same block input (no LoRA site: it cannot be adapted).
@@ -842,6 +868,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         _kernels.LaunchRmsNormF32(q, attn.QNormDevice, q, d, eps, tc * nH, streamH);
         _kernels.LaunchRmsNormF32(k, attn.KNormDevice, k, d, eps, tc * nKv, streamH);
         _kernels.LaunchRoPEF32(q, k, _state.PositionsDevice, tc, nH, nKv, d, _ropeDim, _ropeTheta, 1, streamH);
+        if (kPreLora != 0)
+        {
+            _kernels.LaunchRmsNormF32(kPreLora, attn.KNormDevice, kPreLora, d, eps, tc * nKv, streamH);
+            _kernels.LaunchRoPEF32(kPreLora, kPreLora, _state.PositionsDevice, tc, nKv, 0, d, _ropeDim, _ropeTheta, 1, streamH);
+        }
+        var tq = _q4eTq;
+        if (tq is not null && Q4Mutation != Q4Mutant.TqSkipRotateQ)
+            _kernels.LaunchTqRotateQF32(q, tc, nH, d, Q4Mutation == Q4Mutant.TqRotateQWithVSigns ? tq.SignsV : tq.SignsK, streamH);   // into K code space, after RoPE and the q LoRA delta
         if (compact)
         {
             _kernels.LaunchQ4eIdxQPrepF16(q4.Iq, ix.QNorm, _state.PositionsDevice, tc, idxHeads, idxDim, eps, _ropeDim, _ropeTheta, streamH);
@@ -854,12 +888,25 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         }
 
         // ── K/V -> F16 cache (cached) or per-call F16 scratch (uncached window) ──
-        nint kc, vc;
+        nint kc, vc, kn = 0, vn = 0;
         if (kvCache is not null)
         {
             int slot = _kvSlotForLayer[layer];
-            WriteF16KvRows(slot, k, v, positions, nKv, d);
+            if (kPreLora != 0) { var saved = k; k = kPreLora; WriteF16KvRows(slot, k, v, positions, nKv, d); k = saved; }   // mutant: encode the pre-LoRA K
+            else WriteF16KvRows(slot, k, v, positions, nKv, d);
             kc = _f16KCache![slot]; vc = _f16VCache![slot];
+            if (tq is not null) { kn = _tqKNorm![slot]; vn = _tqVNorm![slot]; }
+        }
+        else if (tq is not null)
+        {
+            // Uncached window: this layer's slab holds the codes of T positions then their F16 norms, indexed by absolute position.
+            long slabBytes = _q4UncachedRows * tq.RowBytes;
+            long slab = (long)_kvSlotForLayer[layer] * slabBytes;
+            long normOff = (long)_q4UncachedRows * tq.CodeRowBytes;
+            nint kBase = q4.UncachedK + (nint)slab, vBase = q4.UncachedV + (nint)slab;
+            EncodeTqRows(tq, kPreLora != 0 ? kPreLora : k, kBase, kBase + (nint)normOff, tq.SignsK, positions, contiguous: true);
+            EncodeTqRows(tq, v, vBase, vBase + (nint)normOff, tq.SignsV, positions, contiguous: true);
+            kc = kBase; vc = vBase; kn = kBase + (nint)normOff; vn = vBase + (nint)normOff;
         }
         else
         {
@@ -894,7 +941,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         int maxVisible = (positions[tc - 1] + 1) / bs;
         if (maxVisible <= budget)
         {
-            LaunchQsaAttention(q4, q, kc, vc, 0, positions, attnOut, 0, tc, nH, nKv, d, bs, budget, scale, streamH);
+            LaunchQsaAttention(q4, q, kc, vc, 0, positions, attnOut, 0, tc, nH, nKv, d, bs, budget, scale, streamH, kn, vn);
         }
         else
         {
@@ -908,12 +955,17 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                 int rows = Math.Min(rowsPerStep, tc - r0);
                 _kernels.LaunchQ4eIdxScore(q4.Reference, q4.Iq, ix.Pooled, q4.Scores, _state.PositionsDevice, r0, rows, idxHeads, idxDim, bs, budget, maxVisible, stride, streamH);
                 _kernels.LaunchQ4eQsaSelect(q4.Reference, q4.Scores, q4.Sel, _state.PositionsDevice, r0, rows, bs, budget, stride, streamH);
-                LaunchQsaAttention(q4, q, kc, vc, q4.Sel, positions, attnOut, r0, rows, nH, nKv, d, bs, budget, scale, streamH);
+                LaunchQsaAttention(q4, q, kc, vc, q4.Sel, positions, attnOut, r0, rows, nH, nKv, d, bs, budget, scale, streamH, kn, vn);
             }
         }
 
+        // TurboQuant: the attention output is in V code space; rotate it back BEFORE the gate (the gate is elementwise in the original space and does not commute with the rotation).
+        if (tq is not null && Q4Mutation is not (Q4Mutant.TqSkipRotateO or Q4Mutant.TqRotateOAfterGate))
+            _kernels.LaunchTqRotateO(attnOut, tc, nH, d, Q4Mutation == Q4Mutant.TqRotateOWithKSigns ? tq.SignsK : tq.SignsV, streamH);
         if (_kernels.HasElementwiseF32) _kernels.LaunchSigmoidMulF32(attnOut, gate, (long)tc * qElems, streamH);
         else LaunchSigmoidMulHostFallback(attnOut, gate, (long)tc * qElems);
+        if (tq is not null && Q4Mutation == Q4Mutant.TqRotateOAfterGate)
+            _kernels.LaunchTqRotateO(attnOut, tc, nH, d, tq.SignsV, streamH);
         Gemm(attn.ODevice, attn.OQt, attnOut, _state.NormOutput, attn.OOutputDim, attn.OInputDim, tc);
         ApplyLoraSite("o_proj", attnOut, _state.NormOutput, tc);
     }
@@ -948,8 +1000,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// per-head kernel on a Q8_0 cache, else the grouped kernel when it applies (#2239), else the F16 per-head kernel.
     /// </summary>
     private void LaunchQsaAttention(Qwen4ExpDevice q4, nint q, nint kc, nint vc, nint sel, ReadOnlySpan<int> positions, nint attnOut, int row0, int rows, int nH, int nKv,
-                                    int d, int bs, int budget, float scale, nint streamH)
+                                    int d, int bs, int budget, float scale, nint streamH, nint kn = 0, nint vn = 0)
     {
+        if (_q4eTq is not null)
+        {
+            LaunchQsaAttentionTq(q, kc, vc, kn, vn, sel, attnOut, row0, rows, nH, nKv, d, bs, budget, scale);
+            return;
+        }
         if (_q4eKvQ8)
         {
             int mutant = Q4Mutation switch { Q4Mutant.Q8WrongScaleIndex => 1, Q4Mutant.Q8VReadsKScale => 3, _ => 0 };

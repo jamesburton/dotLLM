@@ -2653,6 +2653,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// </remarks>
     private void EnsureF16KvCache(int maxSeqLen, int numKvHeads, int headDim)
     {
+        if (_q4eTq is not null) { EnsureTqKvCache(maxSeqLen); return; }   // #2299: codes + norms
         if (_f16KCache is not null && maxSeqLen <= _f16CacheMaxSeqLen) return;
 
         // Growth keeps the live rows [0, _f16CacheCurrentLength) (issue #1919): a session grows its handle past the initial
@@ -2785,6 +2786,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         long rowBytes = (long)kvElems * sizeof(ushort);
         int totalElems = seqLen * kvElems;
 
+        if (_q4eTq is not null) { WriteTqKvRows(layerSlot, kSrcF32, vSrcF32, positions); return; }   // #2299
         if (_q4eKvQ8)
         {
             WriteQ8KvRows(layerSlot, kSrcF32, vSrcF32, positions, kvElems);
@@ -3570,6 +3572,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             _f16KCache = null;
             _f16VCache = null;
         }
+        FreeTqKvNorms();
+        _q4eTq?.Dispose(); _q4eTq = null;
+        FreeIfNonZero(ref _tqMutScratch);
         FreeIfNonZero(ref _f16KvWriteStaging);
         FreeIfNonZero(ref _f32KvReadStagingK);
         FreeIfNonZero(ref _f32KvReadStagingV);
