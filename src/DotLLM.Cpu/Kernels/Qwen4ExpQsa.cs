@@ -568,6 +568,18 @@ public sealed class Qwen4ExpQsaLayer
     private readonly float[] _qNorm, _kNorm, _idxQNorm, _idxKNorm, _ropeCos, _ropeSin;
     private readonly Qwen4ExpProjection _qProj, _kProj, _vProj, _oProj, _idxQProj, _idxKProj;
 
+    /// <summary>Receives the selected block ids (ascending) of every SPARSE query row, on the thread that runs <see cref="Forward"/> (test seam, #2299).</summary>
+    internal delegate void SelectionObserver(int position, ReadOnlySpan<int> selectedBlocks);
+
+    [ThreadStatic] private static SelectionObserver? s_selectionObserver;
+
+    /// <summary>
+    /// Test seam (#2299): when set on the calling thread, every sparse row (one whose key list is a selection, not the whole prefix) reports its position
+    /// and selected blocks before it attends. A fixture that claims to exercise sparse attention uses it to show the selection is real and not a prefix.
+    /// Thread-local, so parallel tests cannot see each other's rows; null (the default) costs one thread-local read per sparse row.
+    /// </summary>
+    internal static SelectionObserver? Observer { get => s_selectionObserver; set => s_selectionObserver = value; }
+
     /// <summary>When true the indexer is bypassed and every query attends densely (diagnostic; differs from QSA beyond the budget).</summary>
     public bool ForceDense { get; set; }
 
@@ -758,6 +770,7 @@ public sealed class Qwen4ExpQsaLayer
                     {
                         int taken = Qwen4ExpQsa.SelectBlocks(iq.AsSpan(t * idxQElems, idxQElems), _idxHeads, _idxDim,
                                                              pooled, nb, _budgetBlocks, sel, blockScores);
+                        s_selectionObserver?.Invoke(pos, sel.AsSpan(0, taken));
                         count = Qwen4ExpQsa.BuildKeyList(pos, _blockSize, false, sel.AsSpan(0, taken), keyIdx);
                     }
                     if (qkv is null)

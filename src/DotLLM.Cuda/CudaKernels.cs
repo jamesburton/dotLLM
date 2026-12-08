@@ -121,6 +121,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
     private readonly nint _tqRotateQF16DynFunc;
     private readonly nint _tqRotateOF32Func;
     private readonly nint _tqRotateOF32DynFunc;
+    private readonly nint _tqRotateQF32Func;   // #2299: F32 query rotation (the Qwen4Exp host keeps Q in F32)
     private readonly nint _tqRotateOF16Func;   // #1892 Task 6: F16 output rotation (the dense attention output is F16)
 
     // PrismML Hadamard activation transform (hadamard_fwht.ptx) — optional module. The CUDA twin
@@ -970,6 +971,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
             _tqRotateOF32Func = _tqRotateModule.TryGetFunction("tq_rotate_o_f32");
             _tqRotateOF32DynFunc = _tqRotateModule.TryGetFunction("tq_rotate_o_f32_dyn");
             _tqRotateOF16Func = _tqRotateModule.TryGetFunction("tq_rotate_o_f16");
+            _tqRotateQF32Func = _tqRotateModule.TryGetFunction("tq_rotate_q_f32");
         }
 
         string hadamardFwhtPath = Path.Combine(ptxDir, "hadamard_fwht.ptx");
@@ -7953,6 +7955,27 @@ public sealed unsafe partial class CudaKernels : IDisposable
         float isd = 1.0f / MathF.Sqrt(headDim);
         void** args = stackalloc void*[] { &o, &sg, &r, &nh, &hd, &isd };
         CudaDriverApi.cuLaunchKernel(_tqRotateOF32Func,
+                (uint)(rows * numHeads), 1, 1, 256, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    /// <summary>Whether the F32 query rotation (<c>tq_rotate_q_f32</c>, #2299) is loaded.</summary>
+    public bool TqRotateQF32Available => _tqRotateQF32Func != 0;
+
+    /// <summary>
+    /// Rotates the F32 query <c>[rows, numHeads, headDim]</c> into K code space in place: <c>q~ = H(S_k * q)/sqrt(d)</c> (#2299). The Qwen4Exp host keeps its
+    /// query in F32 after QK-norm and RoPE, so this is <see cref="LaunchTqRotateQ"/> without the F16 round trip. One block per (row, head).
+    /// <paramref name="signsK"/> is the device F32 K-side +/-1 sign vector (<c>headDim</c> floats).
+    /// </summary>
+    public unsafe void LaunchTqRotateQF32(nint qF32, int rows, int numHeads, int headDim, nint signsK, nint stream)
+    {
+        if (_tqRotateQF32Func == 0)
+            throw new InvalidOperationException("tq_rotate_q_f32 not loaded (turboquant_rotate.ptx missing/stale).");
+        CheckTqRotate(numHeads, headDim);
+        if (rows <= 0) return;
+        nint q = qF32, sg = signsK; int r = rows, nh = numHeads, hd = headDim;
+        float isd = 1.0f / MathF.Sqrt(headDim);
+        void** args = stackalloc void*[] { &q, &sg, &r, &nh, &hd, &isd };
+        CudaDriverApi.cuLaunchKernel(_tqRotateQF32Func,
                 (uint)(rows * numHeads), 1, 1, 256, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 

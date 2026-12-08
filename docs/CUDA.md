@@ -1529,7 +1529,7 @@ pass and the tests call; it throws when a kernel is missing instead of falling b
 | Kernel | File | Role |
 |---|---|---|
 | `turboquant_encode_f32`, `turboquant_encode_f16` | `turboquant.cu` | quantize one head vector per block into codes + norm; byte-exact with the CPU codec (fixed pairwise reduction over 256 lanes) |
-| `tq_rotate_q_f16`, `tq_rotate_o_f16`, `tq_rotate_o_f32` (+ `_dyn` row-count variants of the q and f32 forms) | `turboquant_rotate.cu` | in-place FWHT with the sign diagonal: Q after RoPE (K signs), O after attention (V signs). The dense forward keeps the attention output F16 (`tq_rotate_o_f16`, no FP32 widening) |
+| `tq_rotate_q_f16`, `tq_rotate_q_f32` (F32 Q for the Qwen4Exp host, #2299), `tq_rotate_o_f16`, `tq_rotate_o_f32` (+ `_dyn` row-count variants of the q-f16 and o-f32 forms) | `turboquant_rotate.cu` | in-place FWHT with the sign diagonal: Q after RoPE (K signs), O after attention (V signs). The dense forward keeps the attention output F16 (`tq_rotate_o_f16`, no FP32 widening) |
 | `attention_kvtq` | `attention_kvtq.cu` | scalar code-space attention: decode and prefill, sinks, sliding window, any GQA ratio, power-of-two head dim up to 256 |
 | `attention_flash_mma_prefill_kvq_hd{64,128}_tqtq` | `attention_flash_mma_prefill_kvq.cu` | tensor-core flash prefill reading codes, same body as the q8_0 / q4_0 / f16 entries (their loaders differ; #1923 staged the q8_0 / q4_0 ones). hd256 takes the scalar kernel |
 
