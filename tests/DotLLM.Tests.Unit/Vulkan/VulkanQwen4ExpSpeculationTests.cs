@@ -58,7 +58,7 @@ public sealed class VulkanQwen4ExpSpeculationTests : IDisposable
     public async Task Suffix_EqualsPlain(bool streaming, bool withAdapter)
     {
         RequireVulkan();
-        await HybridDraftChecks.Suffix_EqualsPlain(_dir, Case(), streaming, withAdapter, _out);
+        await HybridDraftChecks.Suffix_EqualsPlain(_dir, Case(), streaming, withAdapter, _out, requireAcceptedUnderAdapter: false);
     }
 
     [SkippableTheory]

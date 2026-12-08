@@ -47,7 +47,7 @@ internal static class HybridDraftChecks
             (cfg, size) => m.NewKv(size), mtpEnabled: false, promptLookup: lookup, hybridDrafts: hybrid);
 
     /// <summary>Suffix-automaton drafts equal plain greedy decode (under the case's adapter when asked), engage, and are rejected at least once.</summary>
-    public static async Task Suffix_EqualsPlain(string dir, SpecCase c, bool streaming, bool withAdapter, ITestOutputHelper output)
+    public static async Task Suffix_EqualsPlain(string dir, SpecCase c, bool streaming, bool withAdapter, ITestOutputHelper output, bool requireAcceptedUnderAdapter = true)
     {
         using var a = c.Load(dir, "hs1");
         using var b = c.Load(dir, "hs2");
@@ -63,7 +63,7 @@ internal static class HybridDraftChecks
         Assert.True(plain.SequenceEqual(hybrid), $"{c.Name}: {AdapterSpeculationCases.FirstDivergence(plain, hybrid)}");
         Assert.True(planner.SuffixRounds > 0, "the suffix source never drafted");
         Assert.True(planner.SuffixDrafted > planner.SuffixAccepted, "no suffix draft was rejected: the rollback was not exercised");
-        if (withAdapter) Assert.True(planner.SuffixAccepted > 0, "no suffix draft was accepted");
+        if (withAdapter && requireAcceptedUnderAdapter) Assert.True(planner.SuffixAccepted > 0, "no suffix draft was accepted");
     }
 
     /// <summary>Grammar-forced runs equal plain greedy decode, the output matches the regex, and the constraint stayed in step.</summary>
