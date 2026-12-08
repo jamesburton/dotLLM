@@ -9981,6 +9981,11 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             return true;
         }
 
+        // #2296: 2..16 rows are speculative-verify / short-chunk forwards and must reproduce one-token decode, which the residual-fused MMQ
+        // below does not (different float summation order). RecordMatmul serves them on the multi-column GEMV and the caller adds the residual.
+        if (SmallRowGemvApplies(weightQt, inputDim, seqLen))
+            return false;
+
         if (_matmulQ8MmqResidual is null || _quantizeQ8_1Rows is null
             || _state.Q8_1XqRows is null || _state.Q8_1XdsRows is null
             || (inputDim % QuantizeQ8_1RowsKernel.GroupSize) != 0

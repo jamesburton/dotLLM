@@ -8,7 +8,7 @@ using Xunit;
 namespace DotLLM.Tests.Integration.Vulkan;
 
 /// <summary>
-/// #1420: the FP32-activation Q8_0 (5..16 rows) / Q4_0 / Q5_0 (2..16 rows) multi-column GEMVs on <see cref="VulkanTransformerModel"/>. A batched N-row forward must (a) take the GEMV path
+/// #1420: the FP32-activation Q8_0 (5..16 rows, fallback since #2296) / Q4_0 / Q5_0 (2..16 rows) multi-column GEMVs on <see cref="VulkanTransformerModel"/>. A batched N-row forward must (a) take the GEMV path
 /// (counter), (b) agree with N sequential 1-row decodes on every row's argmax and stay close in logits, and (c) be closer to the 1-row decode than
 /// or comparable to the old MMQ path (control arm: the switch off).
 /// </summary>
@@ -25,6 +25,8 @@ public class DenseSmallRowLegacyQTests
             var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
             using var vk = VulkanTransformerModel.LoadFromGguf(gguf, cfg, VulkanModelLoader.ResolveSpvDir());
             vk.TrySetAllRowLogitsLimit(16);
+            // Q8_0 takes the int8 multi GEMV up to 16 rows by default (#2296); lower the cap to reach the FP32-activation fallback this covers.
+            vk.SmallRowQ8MaxRows = 4;
             int[] ids = Enumerable.Range(0, ctx + rows).Select(i => (i * 131 + 17) % 5000 + 100).ToArray();
             int[] pos = Enumerable.Range(0, ctx + rows).ToArray();
             using var cache = (VulkanKvCache)vk.CreateKvCache(256);
