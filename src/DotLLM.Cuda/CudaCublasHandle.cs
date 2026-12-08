@@ -60,6 +60,9 @@ public sealed class CudaCublasHandle : IDisposable
     {
         nint handle = Interlocked.Exchange(ref _handle, 0);
         if (handle != 0)
+        {
+            CudaGemm.Forget(handle);
             CudaTeardownDiagnostics.RecordDestroy("cublasHandle_t", CublasApi.cublasDestroy_v2(handle));
+        }
     }
 }

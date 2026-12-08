@@ -472,6 +472,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// </summary>
     internal const int MaxLogitRows = 8;
 
+    /// <summary>Whether this model's F16 GEMMs accumulate in FP16 (#2295). Test seam.</summary>
+    internal bool UsesFp16Accumulate => CudaGemm.Uses16F(_cublas.Handle);
+
     private int _allRowLogitsLimit = 1;
     private nint _rowLogitsF16;     // [MaxLogitRows, vocab] F16, allocated by the first multi-row forward
     private bool _lastLogitsOnly;
@@ -1225,7 +1228,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         bool turing = device.ComputeCapabilityMajor == 7 && device.ComputeCapabilityMinor >= 5;
         bool quantizedWeights = weights.Layers.Length > 0
             && weights.Layers[0].QQuantType is not (QuantizationType.F32 or QuantizationType.F16);
-        CudaGemm.ConfigureDefault(
+        CudaGemm.ConfigureDefault(cublas.Handle,
             geForceAmpere && quantizedWeights && config.Architecture != Architecture.BitNet);
 
         // G3: default the tensor-core prefill-attention path on for GeForce Ampere — the
