@@ -434,6 +434,7 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
             if (_tqAttn is null) throw new InvalidOperationException("The TurboQuant QSA gather twin is not built (EnableTurboQuant).");
             if (tq is not { } ops) throw new ArgumentException("A TurboQuant gather needs the norm and centroid buffers.", nameof(tq));
             if (headDim != _tqAttn.Layout.HeadDim) throw new ArgumentException($"The TurboQuant twin is specialised for head dim {_tqAttn.Layout.HeadDim}; got {headDim}.", nameof(headDim));
+            TqKvTwin.CheckKv(VulkanKvStorage.Tq, _tqAttn.Layout, ops, k, v, firstPos + qBase + qCount, numKvHeads, headDim);
             Span<byte> tpc = stackalloc byte[AttnPcBytes];
             U(tpc, 0, (uint)qBase); U(tpc, 1, (uint)qCount); U(tpc, 2, (uint)firstPos); U(tpc, 3, (uint)numHeads); U(tpc, 4, (uint)numKvHeads);
             U(tpc, 5, (uint)headDim); U(tpc, 6, (uint)blockSize); U(tpc, 7, (uint)budgetBlocks); U(tpc, 8, (uint)numSplits);

@@ -98,6 +98,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <summary>This model's own K/V format (#2299), or null to follow the process-wide <see cref="KvStorage"/> / <c>DOTLLM_VK_QWEN4EXP_KV</c> default. Set per instance by <see cref="ConfigureKvStorage"/>.</summary>
     private VulkanKvStorage? _kvStorageOverride;
 
+    /// <summary>The TurboQuant bits the load plan was sized for (<c>BuildFromGguf(..., turboQuantBits)</c>), null when the plan was not TurboQuant.</summary>
+    private int? _plannedTqBits;
+
     /// <summary>The host owns its KV (one cache per sequence in the model's own format) and never uses the engine's paged pool (#2299).</summary>
     public bool NeverUsesPagedKv => true;
 
@@ -135,8 +138,6 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         DotLLM.Core.Attention.TqNormFormat? normFormat = null)
     {
         if (_spvDir is null || !VulkanQwen4ExpQsa.Enabled) return false;
-        if (KvFormatLocked)
-            throw new InvalidOperationException("This qwen4exp model already runs a K/V format (a sequence state, a cache or a forward is live); configure TurboQuant right after the load, before the first state or forward.");
         int hd = Config.HeadDim, nkv = Config.NumKvHeads;
         if (hd <= 0 || (hd & (hd - 1)) != 0 || hd > TqRotateKernel.MaxHeadDim) return false;
         if (mseBits is < 1 or > 8) throw new ArgumentOutOfRangeException(nameof(mseBits));
@@ -146,27 +147,38 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         if (layout.Norm == DotLLM.Core.Attention.TqNormFormat.F32Reference)
             throw new NotSupportedException("FP32 norms are a reference format (oracles, A/B measurement); a serving cache stores F16 or BF16 norms (CLAUDE.md precision rule 1).");
         if (layout.Norm is not (DotLLM.Core.Attention.TqNormFormat.F16 or DotLLM.Core.Attention.TqNormFormat.Bf16) || (nkv & 1) != 0) return false;
+        var candidate = new VulkanTqConstants(layout, centroids.ToArray(), signsK.ToArray(), signsV.ToArray(), invSqrtD);
+        // Idempotent like ConfigureKvStorage: the identical codec already in effect is a no-op, also once the format is locked.
+        if (_kvStorageOverride == VulkanKvStorage.Tq && _tqConst is not null && _tqConst.SameCodec(candidate)) return true;
+        if (KvFormatLocked)
+            throw new InvalidOperationException("This qwen4exp model already runs a K/V format (a sequence state, a cache or a forward is live); configure TurboQuant right after the load, before the first state or forward.");
+        if (_plannedTqBits is { } planned && planned != mseBits)
+            throw new InvalidOperationException($"The load plan (residency, KV capacity, default context) was sized for TurboQuant {planned} bits per coordinate; configuring {mseBits} bits would invalidate it. Reload with BuildFromGguf(..., turboQuantBits: {mseBits}).");
         try
         {
-            _qsa.EnableTurboQuant(_spvDir, layout);
+            // The core's encode / rotation / dense twins first: if they cannot be built nothing observable has changed (the QSA twin is built atomically).
             _core.Q4EnsureTurboQuantKernels(layout);
+            _qsa.EnableTurboQuant(_spvDir, layout);
         }
         catch (Exception e) when (e is FileNotFoundException or NotSupportedException or Interop.VulkanException)
         {
             return false;
         }
-        _tqConst = new VulkanTqConstants(layout, centroids.ToArray(), signsK.ToArray(), signsV.ToArray(), invSqrtD);
+        _tqConst = candidate;
         _kvStorageOverride = VulkanKvStorage.Tq;
         RebuildDefaultStateForTest();
         return true;
     }
 
-    /// <summary>Test hook (#2299): decode the TurboQuant codes to F32 and attend them with the unchanged F32 kernels (the scratch oracle the in-place path must match).</summary>
-    internal (VulkanDevice.Buffer? K, VulkanDevice.Buffer? V) TqOracleScratch => _core.TqOracleScratch;
-    internal void PrepareTqOracle(VulkanNemotronHKvCache cache) => _core.PrepareTqOracle(cache);
-    /// <summary>TEST ORACLE ONLY (#2299): the same for the MTP head's own core (its cache is the state's).</summary>
-    internal void PrepareTqHeadOracle(VulkanQwen4ExpMtpState st) => _mtp!.Core.PrepareTqOracle(st.Kv);
-    internal bool TqScratchOracle { get => _core.Q4TqScratchOracle; set { _core.Q4TqScratchOracle = value; if (_mtp is not null) _mtp.Core.Q4TqScratchOracle = value; } }
+    /// <summary>TEST SEAM (#2299): the scratch-decode oracle for the trunk AND the MTP head cores (see <c>Q4TqOracleDecode</c>); null in production.</summary>
+    internal Func<nint, VulkanNemotronHKvCache, int, int, (VulkanDevice.Buffer K, VulkanDevice.Buffer V)>? TqOracleDecode
+    {
+        get => _core.Q4TqOracleDecode;
+        set { _core.Q4TqOracleDecode = value; if (_mtp is not null) _mtp.Core.Q4TqOracleDecode = value; }
+    }
+
+    /// <summary>TEST SEAM (#2299): drops the kernel descriptor caches of the trunk and head cores (after the oracle scratch was (re)allocated).</summary>
+    internal void InvalidateCoreCaches() { _core.Q4InvalidateCaches(); _mtp?.Core.Q4InvalidateCaches(); }
 
     /// <summary>Bytes per token of the K/V + indexer caches in THIS instance's K/V format (what the overflow message and the attach estimate charge).</summary>
     internal long InstanceKvBytesPerToken => Qwen4ExpResidencyPlan.ContextBytes(Config, 4096, KvElementBytes(InstanceKvStorage, _tqConst?.Layout), IndexerRawF16) / 4096;

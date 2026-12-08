@@ -1289,44 +1289,16 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
 
     // ── Token-mixing path: full GQA attention ────────────────────────────────
 
-    /// <summary>TEST ORACLE ONLY (#2299): allocates the oracle scratch for <paramref name="cache"/> BEFORE any forward records (re-creating it mid-recording resets descriptor sets the open command buffer already names).</summary>
-    internal void PrepareTqOracle(VulkanNemotronHKvCache cache)
-    {
-        var l = cache.TurboQuantLayout!.Value;
-        long bytes = (long)cache.MaxLength * l.NumKvHeads * l.HeadDim * sizeof(float);
-        if (_tqOracleK is null || _tqOracleK.Size < bytes)
-        {
-            _tqOracleK?.Dispose(); _tqOracleV?.Dispose();
-            _tqOracleK = _device.AllocateDeviceLocal(bytes); _tqOracleV = _device.AllocateDeviceLocal(bytes);
-            _kernels.InvalidateAll();
-        }
-    }
-
     /// <summary>
-    /// TEST ORACLE ONLY (#2299): decode every TurboQuant K / V code of the layer back to F32 in the original space (the scratch path the in-place
-    /// kernels replace) into core-owned scratch and return them. Never set in production: it is the full-history expansion rule 2 forbids.
+    /// TEST SEAM (#2299), null in production: when set, a TurboQuant cache is NOT attended in place. The delegate records a decode of the layer's codes into F32
+    /// (original space) and returns the K / V it wrote; the unchanged F32 attention then runs on them with the unrotated query and no output rotation. The decode
+    /// (the full-history expansion rule 2 forbids) lives in the TEST assembly; production only carries this delegate, so no scratch, kernel or allocation of the
+    /// expansion exists here. The test must allocate its scratch BEFORE a forward records (re-creating a descriptor-cached buffer mid-recording resets sets the
+    /// open command buffer already names) and drop the descriptor caches after (<see cref="Q4InvalidateCaches"/>).
     /// </summary>
-    internal bool Q4TqScratchOracle { get; set; }
+    internal Func<nint, VulkanNemotronHKvCache, int, int, (VulkanDevice.Buffer K, VulkanDevice.Buffer V)>? Q4TqOracleDecode { get; set; }
 
-    private VulkanDevice.Buffer? _tqOracleK, _tqOracleV;
-    internal (VulkanDevice.Buffer? K, VulkanDevice.Buffer? V) TqOracleScratch => (_tqOracleK, _tqOracleV);
-    private TurboQuantDequantF32Kernel? _tqOracleDequant;
-
-    private (VulkanDevice.Buffer K, VulkanDevice.Buffer V) RecordTqOracleDecode(nint cmdBuf, VulkanNemotronHKvCache cache, int layer, int seqKv)
-    {
-        var l = cache.TurboQuantLayout!.Value;
-        if (_tqOracleK is null || _tqOracleK.Size < (long)cache.MaxLength * l.NumKvHeads * l.HeadDim * sizeof(float))
-            throw new InvalidOperationException("The TurboQuant scratch oracle needs PrepareTqOracle(cache) before the forward (the scratch must not be re-created while a command buffer is recording).");
-        _tqOracleDequant ??= TurboQuantDequantF32Kernel.Create(_device, _kernels.SpvDir);
-        var ops = cache.TqOperands(layer);
-        float inv = cache.TqConstants!.InvSqrtD;
-        _tqOracleDequant.Record(cmdBuf, cache.GetKeysBuffer(layer), ops.KeyNorms, ops.Centroids, cache.TqSignsK, _tqOracleK!,
-            seqKv * l.NumKvHeads, l.HeadDim, l.NumKvHeads, l.MseBits, l.CodeUintsPerVec, inv, l.Norm);
-        _tqOracleDequant.Record(cmdBuf, cache.GetValuesBuffer(layer), ops.ValueNorms, ops.Centroids, cache.TqSignsV, _tqOracleV!,
-            seqKv * l.NumKvHeads, l.HeadDim, l.NumKvHeads, l.MseBits, l.CodeUintsPerVec, inv, l.Norm);
-        KernelSupport.ComputeToComputeBarrier(cmdBuf);
-        return (_tqOracleK!, _tqOracleV!);
-    }
+    private bool Q4TqScratchOracle => Q4TqOracleDecode is not null;
 
     /// <summary>
     /// Records the full-attention forward for one layer (every fourth layer
@@ -1469,7 +1441,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             {
                 // TEST ORACLE ONLY (#2299): decode the layer's codes to F32 in the ORIGINAL space and run the unchanged F32 attention on them with the
                 // unrotated query and no output rotation. The in-place path must agree with this to reduction noise; it is never taken in production.
-                (kSrc, vSrc) = RecordTqOracleDecode(cmdBuf, vkCache, absoluteLayerIdx, seqKv);
+                (kSrc, vSrc) = Q4TqOracleDecode!(cmdBuf, vkCache, absoluteLayerIdx, seqKv);
                 narrow = null; tqOps = null;
             }
         }
@@ -1506,6 +1478,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         }
         else if (bidirectionalBlock)
         {
+            if (narrow is not null)
+                throw new InvalidOperationException("The Clover bidirectional block attention reads F32 K/V; a TurboQuant or F16 narrow cache cannot be attended through it.");
             // Clover block preview (#1815): every block row attends the whole prefix and the whole block.
             _kernels.Attention.Record(cmdBuf, _state.Q, kSrc, vSrc, _state.AttnOutput,
                 seqQ: seqLen, seqKv: seqKv,

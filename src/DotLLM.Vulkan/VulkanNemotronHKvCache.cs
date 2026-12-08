@@ -469,8 +469,10 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
             long normBytes = Kernels.TqKvTwin.NormBufferBytes((long)positions * _numKvHeads, _tq.Value.Norm);
             var kn = _device.AllocateDeviceLocal(normBytes); made.Add(kn);
             var vn = _device.AllocateDeviceLocal(normBytes); made.Add(vn);
-            // The guard word is only ever read for bits shifted out of a code, but a read of uninitialised memory is not a contract: zero it.
-            _device.FillBufferSynchronous(k, 0u); _device.FillBufferSynchronous(v, 0u);
+            // The shader's tqCode / tqGroup4 / kvTqK8 ALWAYS read word w+1, so the last vector of a layer reads the guard word (its value is masked out of the
+            // code, but a read of an uninitialised word is not a contract). Zero ONLY the guard: every code word below it is written by the encode before any
+            // read, and the lazy-vs-eager growth test (new buffers poisoned with NaN patterns) proves nothing else is read unwritten. One submit for K and V.
+            _device.FillBufferRangesSynchronous([k, v], (ulong)positions * (ulong)_rowBytes, GuardBytes, 0u);
             return (k, v, kn, vn);
         }
         catch { foreach (var b in made) b.Dispose(); throw; }

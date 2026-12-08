@@ -210,13 +210,14 @@ public sealed class VulkanQwen4ExpTqTests : IDisposable
         Assert.True(rig.Vk.Qsa.QsaKernels.TqAttentionDispatches > tq0, "the TurboQuant gather twin never ran");
         Assert.True(rig.Vk.Qsa.SparseLayerRecordings > sp0, "the sparse path never ran");
 
-        rig.Vk.TqScratchOracle = true;
+        using var scratch = new TqScratchOracle(rig, spvDir);
         rig.Vk.ResetSequenceState();
         using var kvO = rig.Vk.CreateKvCache(512);
-        rig.Vk.PrepareTqOracle(kvO);
+        scratch.Prepare(kvO);
+        rig.Vk.TqOracleDecode = scratch.Decode;
         long tqMid = rig.Vk.Qsa.QsaKernels.TqAttentionDispatches;
         var oracle = RunSequence(rig, null, ids, kvO);
-        rig.Vk.TqScratchOracle = false;
+        rig.Vk.TqOracleDecode = null;
         Assert.Equal(tqMid, rig.Vk.Qsa.QsaKernels.TqAttentionDispatches);   // the oracle did not take the twin
 
         int tight = 0; double worst = 0;
@@ -257,9 +258,10 @@ public sealed class VulkanQwen4ExpTqTests : IDisposable
         Assert.True(UseTq(rig.Vk, 4));
         var ids = Prompt(100, 6, rig.Config.VocabSize);
         int oldQuantum = VulkanNemotronHKvCache.LazyGrowthQuantum;
-        bool oldLazy = VulkanQwen4ExpTransformerModel.LazyKv;
+        bool oldLazy = VulkanQwen4ExpTransformerModel.LazyKv, oldPoison = VulkanDevice.TestPoisonNewBuffers;
         try
         {
+            VulkanDevice.TestPoisonNewBuffers = true;   // every new buffer starts as 0xFFFFFFFF (NaN): an unwritten word that is READ shows up
             VulkanQwen4ExpTransformerModel.LazyKv = false;
             rig.Vk.ResetSequenceState();
             using var kvE = rig.Vk.CreateKvCache(512);
@@ -279,13 +281,13 @@ public sealed class VulkanQwen4ExpTqTests : IDisposable
             Assert.True(kvL.AllocatedLength < 512);
             for (int i = 0; i < eager.Count; i++) Assert.Equal(eager[i], lazy[i]);   // bit-identical
 
-            // the guard word of the grown buffer is zero (re-created at the new end, never copied)
+            // the guard word of the grown buffer is zero although new buffers were poisoned (zeroed at the new end, never copied, nothing else filled)
             var l = rig.Vk.TurboQuantLayout!.Value;
             var codes = new uint[kvL.AllocatedLength * l.NumKvHeads * l.CodeUintsPerVec + 1];
             kvL.DownloadTqCodes(3, false, codes);
             Assert.Equal(0u, codes[^1]);
         }
-        finally { VulkanNemotronHKvCache.LazyGrowthQuantum = oldQuantum; VulkanQwen4ExpTransformerModel.LazyKv = oldLazy; }
+        finally { VulkanNemotronHKvCache.LazyGrowthQuantum = oldQuantum; VulkanQwen4ExpTransformerModel.LazyKv = oldLazy; VulkanDevice.TestPoisonNewBuffers = oldPoison; }
     }
 
     /// <summary>
@@ -451,6 +453,12 @@ public sealed class VulkanQwen4ExpTqTests : IDisposable
         using var planned = VulkanQwen4ExpTransformerModel.BuildFromGguf(rig.Device, gguf, DotLLM.Models.Gguf.GgufModelConfigExtractor.Extract(gguf.Metadata), spvDir, 4);
         Assert.True(UseTq(planned, 4));
         Assert.Equal(VulkanKvStorage.Tq, planned.DefaultStateKvStorage);
+        Assert.True(UseTq(planned, 4));                                    // an identical repeat is a no-op ...
+        using (planned.CreateKvCache(64)) Assert.True(UseTq(planned, 4));  // ... also once a cache is live (the format is locked)
+        Assert.Throws<InvalidOperationException>(() => UseTq(planned, 3)); // another width does not slip in behind a live cache
+        using var planned4 = VulkanQwen4ExpTransformerModel.BuildFromGguf(rig.Device, gguf, DotLLM.Models.Gguf.GgufModelConfigExtractor.Extract(gguf.Metadata), spvDir, 4);
+        var mismatch = Assert.Throws<InvalidOperationException>(() => UseTq(planned4, 3));   // the load plan was sized for 4 bits
+        Assert.Contains("sized for TurboQuant 4", mismatch.Message);
     }
 
     /// <summary>
@@ -470,17 +478,18 @@ public sealed class VulkanQwen4ExpTqTests : IDisposable
 
         float[] Chain(bool oracle, out VulkanQwen4ExpMtpState? keep)
         {
-            rig.Vk.TqScratchOracle = oracle;
+            using var scratch = oracle ? new TqScratchOracle(rig, spvDir) : null;
+            rig.Vk.TqOracleDecode = scratch is null ? null : scratch.Decode;
             rig.Vk.ResetSequenceState();
             var kv = rig.Vk.CreateKvCache(128);
             var st = (VulkanQwen4ExpMtpState)rig.Vk.CreateMtpState(128)!;
-            if (oracle) { rig.Vk.PrepareTqOracle(kv); rig.Vk.PrepareTqHeadOracle(st); }
+            if (scratch is not null) { scratch.Prepare(kv); scratch.Prepare(st.Kv); }
             rig.Vk.Forward(ids, Pos(60), -1, kv, null, st).Dispose();
             if (!oracle) Assert.Equal(VulkanKvStorage.Tq, st.Kv.Storage);
             var all = new List<float>();
             int token = 9;
             for (int i = 0; i < 3; i++) { var r = Rows(rig.Vk.ForwardMtp(st, token, 60 + i)); all.AddRange(r); token = Array.IndexOf(r, r.Max()); }
-            rig.Vk.TqScratchOracle = false;
+            rig.Vk.TqOracleDecode = null;
             keep = st; kv.Dispose();
             return all.ToArray();
         }
@@ -562,4 +571,43 @@ public sealed class VulkanQwen4ExpTqTests : IDisposable
         Assert.True(effect > 1e-3, $"{which}: merged equals base ({effect:E3}); the adapter does not reach the TurboQuant codes in this input");
         Assert.True(err < 0.05 * effect, $"{which}: runtime {err:E3} vs effect {effect:E3}");
     }
+}
+
+/// <summary>
+/// TEST ORACLE ONLY (#2299): decodes a TurboQuant layer's codes back to F32 in the ORIGINAL space into scratch (the full-history expansion production forbids), so the
+/// unchanged F32 attention can run on them. Plugged into the model through <c>TqOracleDecode</c>; lives in the test assembly so production carries no expansion code.
+/// Allocate with <see cref="Prepare"/> BEFORE a forward records.
+/// </summary>
+internal sealed class TqScratchOracle : IDisposable
+{
+    private readonly Q4eRig _rig;
+    private readonly TurboQuantDequantF32Kernel _deq;
+    private VulkanDevice.Buffer? _k, _v;
+
+    public TqScratchOracle(Q4eRig rig, string spvDir) { _rig = rig; _deq = TurboQuantDequantF32Kernel.Create(rig.Device, spvDir); }
+
+    public void Prepare(VulkanNemotronHKvCache cache)
+    {
+        var l = cache.TurboQuantLayout!.Value;
+        long bytes = (long)cache.MaxLength * l.NumKvHeads * l.HeadDim * sizeof(float);
+        if (_k is not null && _k.Size >= bytes) return;
+        _k?.Dispose(); _v?.Dispose();
+        _k = _rig.Device.AllocateDeviceLocal(bytes); _v = _rig.Device.AllocateDeviceLocal(bytes);
+        _rig.Vk.InvalidateCoreCaches();
+    }
+
+    public (VulkanDevice.Buffer K, VulkanDevice.Buffer V) Decode(nint cmd, VulkanNemotronHKvCache cache, int layer, int seqKv)
+    {
+        var l = cache.TurboQuantLayout!.Value;
+        if (_k is null || _k.Size < (long)cache.MaxLength * l.NumKvHeads * l.HeadDim * sizeof(float))
+            throw new InvalidOperationException("TqScratchOracle.Prepare(cache) must run before the forward records.");
+        var ops = cache.TqOperands(layer);
+        float inv = cache.TqConstants!.InvSqrtD;
+        _deq.Record(cmd, cache.GetKeysBuffer(layer), ops.KeyNorms, ops.Centroids, cache.TqSignsK, _k, seqKv * l.NumKvHeads, l.HeadDim, l.NumKvHeads, l.MseBits, l.CodeUintsPerVec, inv, l.Norm);
+        _deq.Record(cmd, cache.GetValuesBuffer(layer), ops.ValueNorms, ops.Centroids, cache.TqSignsV, _v!, seqKv * l.NumKvHeads, l.HeadDim, l.NumKvHeads, l.MseBits, l.CodeUintsPerVec, inv, l.Norm);
+        DotLLM.Vulkan.Kernels.KernelSupport.ComputeToComputeBarrier(cmd);
+        return (_k, _v!);
+    }
+
+    public void Dispose() { _k?.Dispose(); _v?.Dispose(); _deq.Dispose(); _rig.Vk.InvalidateCoreCaches(); }
 }
