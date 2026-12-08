@@ -32,6 +32,29 @@ public readonly record struct Qwen4ExpStateBytes(long Gdn, long Ple, long Indexe
         => Estimate(config, contextLength, DotLLM.Core.Configuration.KvCacheDType.F32, DotLLM.Core.Configuration.KvCacheDType.F32, 0);
 
     /// <summary>
+    /// Like <see cref="Estimate(ModelConfig, int)"/> with the QSA K/V rows in an in-place TurboQuant cache (#2299): per QSA layer and side the packed codes
+    /// (<c>TurboQuantLayout.CodeBytesPerLayer</c>, guard word included) plus the norms, i.e. exactly what <c>TurboQuantInPlaceKvCache.AllocatedBytes</c>
+    /// allocates. No fp32 window and no decoded copy exist, so nothing else is charged.
+    /// </summary>
+    /// <param name="config">A fully populated <see cref="DotLLM.Core.Configuration.Architecture.Qwen4Exp"/> configuration.</param>
+    /// <param name="contextLength">Tokens consumed.</param>
+    /// <param name="bits">TurboQuant bits per coordinate.</param>
+    /// <param name="norm">Norm storage format (default <c>TurboQuantLayout.DefaultNorm</c>).</param>
+    public static Qwen4ExpStateBytes EstimateTurboQuant(ModelConfig config, int contextLength, int bits, DotLLM.Core.Attention.TqNormFormat? norm = null)
+    {
+        var rest = Estimate(config, contextLength);
+        var layout = config.HybridLayout!;
+        long kv = 0;
+        for (int il = 0; il < config.NumLayers; il++)
+        {
+            if (layout.LayerKind[il] == HybridLayerKind.GatedDeltaNet) continue;
+            var l = new DotLLM.Core.Attention.TurboQuantLayout(config.HeadDim, layout.HeadCountKv[il], bits, norm ?? DotLLM.Core.Attention.TurboQuantLayout.DefaultNorm);
+            kv += 2 * (l.CodeBytesPerLayer(contextLength) + l.NormBytesPerLayer(contextLength));
+        }
+        return rest with { Kv = kv };
+    }
+
+    /// <summary>
     /// Like <see cref="Estimate(ModelConfig, int)"/> with the QSA K/V rows stored in a quantised engine KV cache (#841): rows older than
     /// the fp32 <paramref name="windowSize"/> take <c>QuantizedRowBytes</c> per K and per V row, the newest <paramref name="windowSize"/>
     /// rows (and, for the cache, nothing else) stay fp32. A dtype of <c>F32</c> keeps that side in fp32.

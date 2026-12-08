@@ -35,12 +35,28 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
     /// <summary>The host owns its KV (the per-layer QSA state or the engine cache it is handed) and never uses the paged pool (#2299).</summary>
     public bool NeverUsesPagedKv => true;
 
+    /// <summary>
+    /// Whether this host reports in-place TurboQuant KV as supported (#2299). <b>False in production</b>: the user-facing refusal stays until the flip
+    /// step (F1) of #2299 turns it on for every backend together. The CPU path itself (trunk gather over codes, MTP head cells, raw-code prefix snapshot) is
+    /// implemented and tested behind this test seam; a caller that hands <see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?)"/> a
+    /// <see cref="ITurboQuantKvCache"/> directly gets it regardless of the flag.
+    /// </summary>
+    internal bool InPlaceTurboQuantEnabledForTest { get; set; }
+
     /// <inheritdoc/>
     /// <remarks>
-    /// The CPU host takes its KV from the cache the caller hands <c>Forward</c>, so a request needs no host-side format. There is nothing to prepare
-    /// until the in-place TurboQuant gather exists (step C1 of #2299); false keeps <see cref="IModel.SupportsInPlaceTurboQuant"/> at its refusing default.
+    /// The CPU host takes its KV from the cache the caller hands <c>Forward</c>, so a request needs no host-side format: there is nothing to build, and the
+    /// answer is the capability itself (false until the flip step).
     /// </remarks>
-    public bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv) => false;
+    public bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv) => SupportsInPlaceTurboQuant(kv);
+
+    /// <inheritdoc/>
+    public bool SupportsInPlaceTurboQuant(KvCacheConfig kv)
+        => InPlaceTurboQuantEnabledForTest && TurboQuantInPlaceSupport.Eligible(kv, Config);
+
+    /// <inheritdoc/>
+    /// <remarks>The head's cells take the trunk cache's codec, so the head runs in place exactly when the trunk does.</remarks>
+    public bool SupportsInPlaceTurboQuantMtp(KvCacheConfig kv) => SupportsInPlaceTurboQuant(kv);
 
     /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
     public bool SupportsRuntimeLora => true;
@@ -810,7 +826,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
             GemmSpan(_output, h.AsSpan(firstRow * H, rows * H), logits, rows, _threadPool);
             int firstPosition = state.Length;
             state.Length += T;
-            if (mtp is not null) AbsorbMtp(mtp, tokenIds, firstPosition);
+            if (mtp is not null) AbsorbMtp(mtp, tokenIds, firstPosition, kvCache);
             return result;
         }
         finally
@@ -1240,9 +1256,12 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
         public required Qwen4ExpSequenceState State;
         public required Qwen4ExpNativeBuffer[] Keys, Values;
         public required int Length;
+        /// <summary>Set when the source cache was an in-place TurboQuant cache: the prefix as codes + norms, copied raw (#2299). <see cref="Keys"/> / <see cref="Values"/> are then empty.</summary>
+        public ITurboQuantKvCache? Tq;
 
         public void Dispose()
         {
+            Tq?.Dispose();
             State.Dispose();
             foreach (var b in Keys) b.Dispose();
             foreach (var b in Values) b.Dispose();
@@ -1259,13 +1278,23 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
         var keys = new Qwen4ExpNativeBuffer[_numQsa];
         var values = new Qwen4ExpNativeBuffer[_numQsa];
         var clone = CreateState();
+        ITurboQuantKvCache? tqSnap = null;
         try
         {
+            if (kvCache is ITurboQuantKvCache tqSrc)
+            {
+                // In-place TurboQuant (#2299): the snapshot holds the CODES and NORMS as stored. Decoding to F32 would be a decoded copy of the history
+                // (precision rule 2), and re-encoding decoded rows on restore is lossy; a raw copy is exact.
+                if (tqSrc.CurrentLength < prefixLen) throw new ArgumentException($"The KV cache holds {tqSrc.CurrentLength} rows; the prefix is {prefixLen}.", nameof(kvCache));
+                tqSnap = tqSrc.CreateCompanion(_numQsa, Math.Max(prefixLen, 1));
+                tqSnap.CopyPrefixFrom(tqSrc, prefixLen);
+            }
             foreach (var b in _blocks)
             {
                 if (b.Qsa is null) continue;
                 int slot = b.QsaOrdinal, stride = b.Qsa.KvStride;
                 keys[slot] = new Qwen4ExpNativeBuffer(); values[slot] = new Qwen4ExpNativeBuffer();
+                if (tqSnap is not null) continue;
                 keys[slot].EnsureExact(Math.Max(1L, (long)prefixLen * stride));
                 values[slot].EnsureExact(Math.Max(1L, (long)prefixLen * stride));
                 if (kvCache is IQuantizedKvCache qkv)
@@ -1287,11 +1316,12 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
         catch
         {
             clone.Dispose();
+            tqSnap?.Dispose();
             foreach (var b in keys) b?.Dispose();
             foreach (var b in values) b?.Dispose();
             throw;
         }
-        return new PrefixSnapshot { State = clone, Keys = keys, Values = values, Length = prefixLen };
+        return new PrefixSnapshot { State = clone, Keys = keys, Values = values, Length = prefixLen, Tq = tqSnap };
     }
 
     /// <inheritdoc/>
@@ -1302,6 +1332,15 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
         ArgumentNullException.ThrowIfNull(kvCache);
         if (kvCache.MaxLength < snap.Length) throw new ArgumentException("The KV cache is smaller than the snapshot prefix.", nameof(kvCache));
         if (kvCache.CurrentLength != 0) kvCache.Rollback(0);
+        if (snap.Tq is not null)
+        {
+            // Raw copy back (#2299); refuses a target of another codec (bits, norm format, seed).
+            if (kvCache is not ITurboQuantKvCache tqDst)
+                throw new ArgumentException("The snapshot holds TurboQuant codes; the target KV cache is not an in-place TurboQuant cache.", nameof(kvCache));
+            tqDst.CopyPrefixFrom(snap.Tq, snap.Length);
+            s.CopyFrom(snap.State);
+            return;
+        }
         int[] pos = new int[snap.Length];
         for (int i = 0; i < pos.Length; i++) pos[i] = i;
         foreach (var b in _blocks)
@@ -1329,6 +1368,15 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
     /// </summary>
     public Qwen4ExpStateBytes EstimateSequenceStateBytes(int contextLength, KvCacheDType keyDType, KvCacheDType valueDType, int windowSize)
         => Qwen4ExpStateBytes.Estimate(Config, contextLength, keyDType, valueDType, windowSize);
+
+    /// <summary>
+    /// Like <see cref="EstimateSequenceStateBytes(int)"/> for the KV request <paramref name="kv"/> (#2299): an in-place TurboQuant request is charged its codes + norms
+    /// (<see cref="Qwen4ExpStateBytes.EstimateTurboQuant"/>), never an fp32 or dequantised figure; any other request takes the quantised-cache estimate.
+    /// </summary>
+    public Qwen4ExpStateBytes EstimateSequenceStateBytes(int contextLength, KvCacheConfig kv)
+        => kv.IsTurboQuantAny
+            ? Qwen4ExpStateBytes.EstimateTurboQuant(Config, contextLength, kv.TurboQuantBits)
+            : Qwen4ExpStateBytes.Estimate(Config, contextLength, kv.KeyDType, kv.ValueDType, kv.MixedPrecisionWindowSize);
 
     /// <summary>
     /// Size of a checkpoint taken at <paramref name="contextLength"/> tokens (what <see cref="CheckpointRecurrentState"/> copies,
