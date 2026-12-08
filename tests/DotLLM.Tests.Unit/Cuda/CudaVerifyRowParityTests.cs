@@ -94,7 +94,8 @@ public sealed class CudaVerifyRowParityTests(ITestOutputHelper output)
             var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
             using var model = CudaTransformerModel.LoadFromGguf(gguf, config, 0, ptxDir);
             int vocab = config.VocabSize;
-            using var adapter = lora ? SyntheticLoraAdapters.Dense(config, "dense-style", seed: 11) : null;
+            // Gentle (scale 1, small factors): the generator's defaults are sized for tiny test models and overflow these to NaN.
+            using var adapter = lora ? SyntheticLoraAdapters.Dense(config, "dense-style", seed: 11, alpha: 3f, amp: 0.02f) : null;
             ITensor Run(ReadOnlySpan<int> ids, int[] positions, IKvCache cache) => adapter is null
                 ? model.Forward(ids, positions, -1, cache)
                 : model.Forward(ids, positions, -1, cache, adapter);
@@ -122,6 +123,18 @@ public sealed class CudaVerifyRowParityTests(ITestOutputHelper output)
                 }
             }
             long v2Decode = CudaDenseDecodeV2.DispatchCount - v2Before;
+
+            if (adapter is not null)
+            {
+                // The control: an adapter that did nothing would make the adapter arms repeat the plain ones.
+                using var baseCache = NewCache();
+                using (model.Forward(prefix, Enumerable.Range(0, Prefix).ToArray(), -1, baseCache)) { }
+                using ITensor baseStep = model.Forward([tokens[0]], [Prefix], -1, baseCache);
+                float[] baseRow = Row(baseStep, 0, vocab);
+                float moved = expected[0].Zip(baseRow, (a, b) => Math.Abs(a - b)).Max();
+                output.WriteLine($"adapter moves a logit by up to {moved:G3}");
+                Assert.True(moved > 0.5f, $"the adapter barely changes the output (max {moved:G3})");
+            }
 
             Assert.True(model.TrySetAllRowLogitsLimit(rows));
             var actual = new float[rows + 1][];
