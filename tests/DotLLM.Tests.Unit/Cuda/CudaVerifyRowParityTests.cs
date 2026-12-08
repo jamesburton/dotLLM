@@ -138,12 +138,15 @@ public sealed class CudaVerifyRowParityTests(ITestOutputHelper output)
 
             Assert.True(model.TrySetAllRowLogitsLimit(rows));
             var actual = new float[rows + 1][];
+            long q8Multi;
             using (var cache = NewCache())
             {
                 Prefill(cache);
+                long q8Before = CudaKernels.Q8_0MultiDispatchCount;
                 using (ITensor batch = Run(tokens.AsSpan(0, rows), Enumerable.Range(Prefix, rows).ToArray(), cache))
                     for (int i = 0; i < rows; i++)
                         actual[i] = Row(batch, i, vocab);
+                q8Multi = CudaKernels.Q8_0MultiDispatchCount - q8Before;
                 // A one-token step after the batch reads the KV the batch wrote.
                 using ITensor next = Run([tokens[rows]], [Prefix + rows], cache);
                 actual[rows] = Row(next, 0, vocab);
@@ -170,6 +173,11 @@ public sealed class CudaVerifyRowParityTests(ITestOutputHelper output)
             output.WriteLine($"{fixture} deep={deep} q8Kv={q8Kv} rows={rows} lora={lora}: decode-v2 dispatches in the reference {v2Decode}; " +
                              (bad.Count == 0 ? "bit-identical" : string.Join("; ", bad)));
             Assert.True(bad.Count == 0, string.Join("; ", bad));
+            // Both Q8_0 fixtures have projections wide enough for the multi-column GEMV (0.5B: down, k = 4864); without it the
+            // per-row loop would pass this test too.
+            output.WriteLine($"multi-column Q8_0 dispatches in the batch: {q8Multi}");
+            if (fixture.EndsWith("-q8", StringComparison.Ordinal))
+                Assert.True(q8Multi > 0, "the multi-column Q8_0 GEMV did not run");
             if (deep && v2Decode == 0)
             {
                 // ZLUDA and non-Ampere parts do not run dense decode v2: say so instead of passing vacuously.

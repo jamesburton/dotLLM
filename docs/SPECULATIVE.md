@@ -350,7 +350,8 @@ tokens that plain decode separates by 0.016-0.063.
   target to FP16 accumulation, because the setting was process-wide. It is now per model.
 
 **Verify rows are now computed one at a time on the decode kernels (#2091).** In a forward that returns every row, the
-projections (except the K-quant rows4 GEMV, which is the decode kernel's own template), the LoRA delta, and attention over
+projections (except the K-quant rows4 GEMV and, where decode takes the dp4a MMVQ-large kernel, the multi-column Q8_0 GEMV:
+both are the decode kernel's own template, so one launch covers all rows), the LoRA delta, and attention over
 F16 and quantized KV run per row, with the same by-depth kernel choice decode makes. `CudaVerifyRowParityTests` requires bit
 equality per row and for the following step. This restores identity, not speed: verify costs about as much as decoding the
 same tokens one at a time, so speculation cannot win yet and stays off. Paged and TurboQuant caches are not covered.

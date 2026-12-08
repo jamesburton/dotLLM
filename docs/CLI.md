@@ -1156,6 +1156,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_DISABLE_PACKED_GATEUP` | Disable decode-time packed Gate/Up upload/dispatch for diagnostics. | `CudaKernels.cs` |
 | `DOTLLM_DISABLE_PACKED_QKV` | Disable decode-time packed QKV upload/dispatch for diagnostics. | `CudaKernels.cs` |
 | `DOTLLM_DISABLE_PREQ8_1` | Disable pre-Q8_1 input quantization (falls back to on-the-fly Stage 1 in every GEMV). Useful for A/B comparison or when the model's max k makes the pre-quant scratch buffer awkward to size. Default off - pre-Q8_1 is the recomme... | `CudaKernels.cs` |
+| `DOTLLM_DISABLE_Q8_0_MULTI` | Send Q8_0 verify rows back to the one-token kernel, row by row (A/B switch, #2091). DOTLLM_DISABLE_Q8_0_MULTI=1. | `CudaKernels.cs` |
 | `DOTLLM_DISABLE_QUANTIZED_GEMV` | Force dequant-then-cuBLAS fallback instead of quantized GEMV. | `CudaKernels.cs` |
 | `DOTLLM_ENABLE_HIGH_PRECISION_IQUANTS` | Disable the F32 activation correctness path for IQ4-family models. | `CudaTransformerModel.cs` |
 | `DOTLLM_FORCE_DIRECT_GEMV` | Force direct GEMV path, disabling MMQ and MMVQ-Large variants. Useful for diagnostics to isolate dequant vs advanced GEMV kernels. Set environment variable DOTLLM_FORCE_DIRECT_GEMV=1 to enable. | `CudaKernels.cs` |

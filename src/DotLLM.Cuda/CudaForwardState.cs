@@ -140,7 +140,7 @@ internal sealed class CudaForwardState : IDisposable
     public nint PreQ8_1BatchedScratch;
 
     // Small-S (2..CudaKernels.KQuantRows4MaxColumns rows) batched pre-Q8_1 scratch for the rows4 multi-column K-quant /
-    // IQ4 GEMVs (#1316/#1375): KQuantRows4MaxColumns rows of PreQ8_1ScratchBytes(PreQ8_1ScratchK) in the
+    // IQ4 GEMVs (#1316/#1375) and the multi-column Q8_0 GEMV (#2091): KQuantRows4MaxColumns rows of PreQ8_1ScratchBytes(PreQ8_1ScratchK) in the
     // quantize_x_to_q8_1_batched section layout. Fixed-size (~1.2 * 8 * K bytes, 165 KB at K = 17408) and allocated
     // on first use so a model that never runs a 2..8-row forward pays nothing.
     private nint _kquantMultiScratch;

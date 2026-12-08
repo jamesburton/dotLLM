@@ -185,6 +185,8 @@ public sealed unsafe partial class CudaKernels : IDisposable
     private readonly nint _quantizedGemvIQ4_NLMmvqLargePreqFunc;
     private readonly nint _quantizedGemvIQ4_XSMmvqLargePreqFunc;
     private readonly nint _quantizedGemvQ8_0MmvqLargePreqFunc;
+    // Multi-column twins of the Q8_0 decode kernel (#2091), indexed by column count 2..8.
+    private readonly nint[] _q8_0MultiFuncs = new nint[KQuantRows4MaxColumns + 1];
     // Warp-per-row "rows4" GEMVs (#1298/#1316/#1375): [Rows4TypeIndex(qt), columns] -> quantized_gemv_<qt>_mmvq_rows4_preq
     // (columns == 1) or _c{columns} (2..KQuantRows4MaxColumns). 0 where the PTX lacks the symbol.
     private readonly nint[,] _rows4PreqFuncs = new nint[Rows4TypeCount, KQuantRows4MaxColumns + 1];
@@ -904,6 +906,8 @@ public sealed unsafe partial class CudaKernels : IDisposable
             _quantizedGemvIQ4_NLMmvqLargePreqFunc = _quantizedGemvMmqModule.TryGetFunction("quantized_gemv_iq4_nl_mmvq_large_preq");
             _quantizedGemvIQ4_XSMmvqLargePreqFunc = _quantizedGemvMmqModule.TryGetFunction("quantized_gemv_iq4_xs_mmvq_large_preq");
             _quantizedGemvQ8_0MmvqLargePreqFunc = _quantizedGemvMmqModule.TryGetFunction("quantized_gemv_q8_0_mmvq_large_preq");
+            for (int c = 2; c <= KQuantRows4MaxColumns; c++)
+                _q8_0MultiFuncs[c] = _quantizedGemvMmqModule.TryGetFunction($"quantized_gemv_q8_0_mmvq_large_preq_c{c}");
             // rows4 (#1298) and its 2..8-column instantiations (#1316/#1375); TryGetFunction so an older PTX still loads.
             foreach (QuantizationType rqt in Rows4Types)
             {
@@ -6773,6 +6777,43 @@ public sealed unsafe partial class CudaKernels : IDisposable
 
     /// <summary>Force Q8_0 decode back to the legacy FP GEMV (A/B switch for #1297). <c>DOTLLM_DISABLE_MMQ_Q8_0=1</c>.</summary>
     public static bool DisableMmqQ8_0 { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_DISABLE_MMQ_Q8_0") == "1";
+
+    /// <summary>Send Q8_0 verify rows back to the one-token kernel, row by row (A/B switch, #2091).
+    /// <c>DOTLLM_DISABLE_Q8_0_MULTI=1</c>.</summary>
+    public static bool DisableQ8_0Multi { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_DISABLE_Q8_0_MULTI") == "1";
+
+    /// <summary>Launches of the multi-column Q8_0 GEMV, process-wide: lets a test prove the kernel ran (#2091).</summary>
+    internal static long Q8_0MultiDispatchCount;
+
+    /// <summary>True when <see cref="LaunchQuantizedGemvQ8_0Multi"/> can run <paramref name="columns"/> (2..8) activation columns
+    /// with the same arithmetic as the one-token Q8_0 decode kernel (#2091).</summary>
+    public bool HasQ8_0Multi(int columns) => columns is >= 2 and <= KQuantRows4MaxColumns && _q8_0MultiFuncs[columns] != 0
+        && HasMmqQ8_0 && HasQuantizeXToQ8_1Batched && !DisableQ8_0Multi;
+
+    /// <summary>
+    /// Multi-column in-place Q8_0 GEMV (#2091): <c>y[columns, n] = x[columns, k] * W^T</c>, each column bit-identical to the
+    /// one-token decode GEMV on that row. <paramref name="batchedScratch"/> holds <see cref="LaunchQuantizeXToQ8_1Batched"/>'s
+    /// output for <c>m = columns</c> rows of length <paramref name="k"/>. Gate with <see cref="HasQ8_0Multi"/>.
+    /// </summary>
+    public void LaunchQuantizedGemvQ8_0Multi(nint quantWeight, nint batchedScratch, nint y, int n, int k, int columns, nint stream)
+    {
+        if (columns is < 2 or > KQuantRows4MaxColumns)
+            throw new ArgumentOutOfRangeException(nameof(columns), columns, $"expected 2..{KQuantRows4MaxColumns}");
+        if ((k & 31) != 0)
+            throw new ArgumentException($"k must be a multiple of 32 (got {k}).", nameof(k));
+        if (_q8_0MultiFuncs[columns] == 0)
+            throw new InvalidOperationException(
+                $"quantized_gemv_q8_0_mmvq_large_preq_c{columns} not loaded (stale quantized_gemv_mmq.ptx?).");
+
+        nint dx = batchedScratch + (nint)((long)columns * k);
+        nint sx2 = dx + (nint)((long)columns * (k >> 5) * 2);
+        nint w = quantWeight, xq = batchedScratch, yArg = y;
+        int nArg = n, kArg = k;
+        void** args = stackalloc void*[] { &w, &xq, &dx, &sx2, &yArg, &nArg, &kArg };
+        // 128 = compiled MMVQ_LARGE_THREADS, as in the one-column launch.
+        CudaDriverApi.cuLaunchKernel(_q8_0MultiFuncs[columns], (uint)n, 1, 1, 128, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+        Interlocked.Increment(ref Q8_0MultiDispatchCount);
+    }
 
     /// <summary>
     /// K-quant decode GEMV selector (#1298), <c>DOTLLM_KQUANT_GEMV</c>: <c>auto</c> (default, per-shape rule in

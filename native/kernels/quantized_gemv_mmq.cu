@@ -3370,22 +3370,25 @@ extern "C" __global__ void __launch_bounds__(MMVQ_LARGE_THREADS) quantized_gemv_
 //
 // Accumulation: int32 dp4a per block, F32 across blocks and in the reductions, FP16 only on the
 // final store (CLAUDE.md Precision rule 1: registers only, no stored FP32).
-extern "C" __global__ void __launch_bounds__(MMVQ_LARGE_THREADS) quantized_gemv_q8_0_mmvq_large_preq(
+// One template body for 1..8 activation columns (#2091). NCOLS = 1 is the decode GEMV; _c2.._c8 serve the 2..8 verify
+// rows of greedy speculation, and every column must be BIT-IDENTICAL to the one-column kernel: same thread layout, same
+// per-column accumulate expression, same reduction tree. Do not reorder one without the others.
+//   xq/dx : NCOLS columns in the quantize_x_to_q8_1(_batched) layout: column c is xq + c*k (int8), dx + c*(k/32) (half)
+//   y     : [NCOLS, n] half, y[c*n + row]
+template <int NCOLS>
+__device__ __forceinline__ void q8_0_mmvq_large_body(
     const uint8_t* __restrict__ weight,
     const int8_t*  __restrict__ xq_in,
     const half*    __restrict__ dx_in,
-    const half*    __restrict__ sx2_in,
     half* __restrict__ y,
     const int n,
     const int k)
 {
-    (void)sx2_in;
-
     const int row = blockIdx.x;
     if (row >= n) return;
 
     const int blocks_per_row = k >> 5;
-    __shared__ float s_warp_partials[MMVQ_LARGE_NWARPS];
+    __shared__ float s_warp_partials[NCOLS][MMVQ_LARGE_NWARPS];
 
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
@@ -3395,7 +3398,9 @@ extern "C" __global__ void __launch_bounds__(MMVQ_LARGE_THREADS) quantized_gemv_
     const int b0 = tid >> 2;     // first block for this thread; stride MMVQ_LARGE_THREADS/4
 
     const uint8_t* w_row = weight + (size_t)row * blocks_per_row * 34;
-    float acc = 0.0f;
+    float acc[NCOLS];
+    #pragma unroll
+    for (int c = 0; c < NCOLS; c++) acc[c] = 0.0f;
 
     for (int b = b0; b < blocks_per_row; b += MMVQ_LARGE_THREADS / 4)
     {
@@ -3404,35 +3409,65 @@ extern "C" __global__ void __launch_bounds__(MMVQ_LARGE_THREADS) quantized_gemv_
         const int w0 = (int)((unsigned)q16[0] | ((unsigned)q16[1] << 16));
         const int w1 = (int)((unsigned)q16[2] | ((unsigned)q16[3] << 16));
 
-        const int* xi = reinterpret_cast<const int*>(xq_in + (size_t)b * 32) + sub * 2;
-        int dot = __dp4a(w0, xi[0], 0);
-        dot = __dp4a(w1, xi[1], dot);
+        #pragma unroll
+        for (int c = 0; c < NCOLS; c++)
+        {
+            const int* xi = reinterpret_cast<const int*>(xq_in + (size_t)c * k + (size_t)b * 32) + sub * 2;
+            int dot = __dp4a(w0, xi[0], 0);
+            dot = __dp4a(w1, xi[1], dot);
 
-        const float d = __half2float(*reinterpret_cast<const half*>(block));
-        acc += d * __half2float(dx_in[b]) * (float)dot;
+            // Inside the column loop on purpose: the compiler loads it once, and the one-column PTX keeps its order.
+            const float d = __half2float(*reinterpret_cast<const half*>(block));
+            acc[c] += d * __half2float(dx_in[(size_t)c * blocks_per_row + b]) * (float)dot;
+        }
     }
 
     // The 4 lanes of a block (lane & 3) each hold a partial of the same block set: a plain
     // xor-reduction over the whole warp sums them all.
     #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1)
-        acc += __shfl_xor_sync(0xFFFFFFFF, acc, offset);
+    for (int c = 0; c < NCOLS; c++)
+    {
+        float v = acc[c];
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            v += __shfl_xor_sync(0xFFFFFFFF, v, offset);
 
-    if (lane == 0)
-        s_warp_partials[warp_id] = acc;
+        if (lane == 0)
+            s_warp_partials[c][warp_id] = v;
+    }
 
     __syncthreads();
 
     if (warp_id == 0)
     {
-        float v = (lane < MMVQ_LARGE_NWARPS) ? s_warp_partials[lane] : 0.0f;
         #pragma unroll
-        for (int offset = 2; offset > 0; offset >>= 1)
-            v += __shfl_xor_sync(0xFFFFFFFF, v, offset);
-        if (lane == 0)
-            y[row] = __float2half(v);
+        for (int c = 0; c < NCOLS; c++)
+        {
+            float v = (lane < MMVQ_LARGE_NWARPS) ? s_warp_partials[c][lane] : 0.0f;
+            #pragma unroll
+            for (int offset = 2; offset > 0; offset >>= 1)
+                v += __shfl_xor_sync(0xFFFFFFFF, v, offset);
+            if (lane == 0)
+                y[(size_t)c * n + row] = __float2half(v);
+        }
     }
 }
+
+#define Q8_0_PARAMS \
+    const uint8_t* __restrict__ weight, const int8_t* __restrict__ xq_in, const half* __restrict__ dx_in, \
+    const half* __restrict__ sx2_in, half* __restrict__ y, const int n, const int k
+
+extern "C" __global__ void __launch_bounds__(MMVQ_LARGE_THREADS) quantized_gemv_q8_0_mmvq_large_preq(Q8_0_PARAMS)
+{
+    (void)sx2_in;
+    q8_0_mmvq_large_body<1>(weight, xq_in, dx_in, y, n, k);
+}
+
+#define Q8_0_ENTRY_C(NC) \
+    extern "C" __global__ void __launch_bounds__(MMVQ_LARGE_THREADS) quantized_gemv_q8_0_mmvq_large_preq_c##NC(Q8_0_PARAMS) \
+    { (void)sx2_in; q8_0_mmvq_large_body<NC>(weight, xq_in, dx_in, y, n, k); }
+
+Q8_0_ENTRY_C(2) Q8_0_ENTRY_C(3) Q8_0_ENTRY_C(4) Q8_0_ENTRY_C(5) Q8_0_ENTRY_C(6) Q8_0_ENTRY_C(7) Q8_0_ENTRY_C(8)
 
 // ── K-quant / IQ4 MMVQ "rows4" GEMVs, pre-quantized activations, 1..8 columns (#1298, #1316, #1375) ──
 //

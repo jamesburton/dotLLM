@@ -3597,15 +3597,16 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// </summary>
     private nint MaybePreQuantize(nint input, int inputDim, nint stream)
     {
-        if (!_kernels.HasPreQ8_1) return 0;
-        if (_state.PreQ8_1Scratch == 0) return 0;
-        if (inputDim > _state.PreQ8_1ScratchK) return 0;
-        if ((inputDim & 31) != 0) return 0;
-        if (inputDim < CudaKernels.MmvqLargeKThreshold) return 0;
+        if (!CanPreQuantize(inputDim)) return 0;
 
         _kernels.LaunchQuantizeXToQ8_1(input, _state.PreQ8_1Scratch, inputDim, stream);
         return _state.PreQ8_1Scratch;
     }
+
+    /// <summary>Whether one-token decode pre-quantizes an input of this width (see <see cref="MaybePreQuantize"/>).</summary>
+    private bool CanPreQuantize(int inputDim)
+        => _kernels.HasPreQ8_1 && _state.PreQ8_1Scratch != 0 && inputDim <= _state.PreQ8_1ScratchK
+           && (inputDim & 31) == 0 && inputDim >= CudaKernels.MmvqLargeKThreshold;
 
     /// <summary>
     /// Whether the CUDA model will RETAIN the host <see cref="TransformerWeights"/> after
@@ -5017,7 +5018,15 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     {
         nint s = _stream.Handle;
 
-        // Verify rows (#2091): the one-token kernels, row by row. The rows4 K-quant GEMV is the exception: at these widths it is
+        // Verify rows (#2091): Q8_0 whose decode takes the dp4a MMVQ-large kernel reads the weights once for all rows.
+        if (seqLen > 1 && _exactRows && CanUseQ8_0Multi(quantWeight, qt, inputDim, seqLen))
+        {
+            _kernels.LaunchQuantizeXToQ8_1Batched(input, _state.KQuantMultiScratch, inputDim, seqLen, s);
+            _kernels.LaunchQuantizedGemvQ8_0Multi(quantWeight, _state.KQuantMultiScratch, output, outputDim, inputDim, seqLen, s);
+            return;
+        }
+
+        // Every other verify row: the one-token kernels, row by row. The rows4 K-quant GEMV is the exception: at these widths it is
         // the decode kernel's own template, so its columns already match.
         if (seqLen > 1 && _exactRows && !(inputDim >= 1024 && CanUseKQuantRows4Multi(quantWeight, qt, inputDim, seqLen)))
         {
@@ -5132,6 +5141,14 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             CudaGemm.GemvF16(_cublas.Handle, w, input, output, outputDim, inputDim, s);
         }
     }
+
+    /// <summary>
+    /// Whether <paramref name="seqLen"/> verify rows over Q8_0 weights take the multi-column GEMV (#2091). It must hold only where
+    /// one-token decode takes <c>quantized_gemv_q8_0_mmvq_large_preq</c>, the kernel whose template the columns come from.
+    /// </summary>
+    private bool CanUseQ8_0Multi(nint quantWeight, QuantizationType qt, int inputDim, int seqLen)
+        => quantWeight != 0 && qt == QuantizationType.Q8_0 && _kernels.HasQ8_0Multi(seqLen) && _kernels.HasMmq(qt)
+           && CanPreQuantize(inputDim) && !CudaKernels.ForceDirectGemv;
 
     /// <summary>
     /// Whether a <paramref name="seqLen"/>-row projection over quantized <paramref name="qt"/> weights takes the rows4
