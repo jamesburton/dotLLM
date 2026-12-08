@@ -546,10 +546,25 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
             h.Core.Q4EnsureTurboQuantKernels(tq.Layout);
             return h.Core.Q4CreateKvCache(len, tq);
         }
-        if (InstanceKvStorage == VulkanKvStorage.F32) return h.Core.Q4CreateKvCache(len);
-        h.Core.Q4EnsureF16HeadKernels();
+        if (InstanceKvStorage == VulkanKvStorage.F32 || HeadKvF32) return h.Core.Q4CreateKvCache(len);
+        try { h.Core.Q4EnsureF16HeadKernels(); }
+        catch (Exception e) when (e is NotSupportedException or FileNotFoundException)
+        {
+            // A build without the F16 narrow-KV SPIR-V keeps the F32 head cache instead of failing every request; said once, loudly (every tracked blob ships, so this is a damaged install).
+            if (Interlocked.Exchange(ref s_f16HeadFallbackWarned, 1) == 0)
+                Console.Error.WriteLine($"[dotLLM] warning: the F16 MTP head cache needs the narrow-KV SPIR-V ({e.Message}); the MTP head keeps its F32 K/V cache (2x the bytes). Reinstall or rebuild the Vulkan SPIR-V blobs.");
+            return h.Core.Q4CreateKvCache(len);
+        }
         return h.Core.Q4CreateKvCache(len, VulkanKvStorage.F16);
     }
+
+    private static int s_f16HeadFallbackWarned;
+
+    /// <summary>Environment switch for the Vulkan qwen4exp MTP head's own K/V format (#2299 D6): <c>f32</c> stores it in F32, the pre-D6 layout. It exists only as the reference arm of the acceptance A/B; FP32 storage is not a serving fallback (#1107).</summary>
+    internal const string MtpKvEnvVar = "DOTLLM_VK_Q4E_MTP_KV";
+
+    /// <summary>Reference arm only (#2299 D6): true keeps the head's K/V cache in F32 on a non-TurboQuant instance. Defaults to <c>DOTLLM_VK_Q4E_MTP_KV=f32</c>.</summary>
+    internal static bool HeadKvF32 { get; set; } = string.Equals(Environment.GetEnvironmentVariable(MtpKvEnvVar), "f32", StringComparison.OrdinalIgnoreCase);
 
     private VulkanQwen4ExpMtpState? RequireMtpState(IMtpState? state)
     {
