@@ -114,7 +114,14 @@ public sealed class CudaQwen4ExpTqBaseTests(ITestOutputHelper output)
             var cpu = Q4eCudaRig.Row(rig.Cpu.Forward(chunk, p, -1), n - 1);
             var gpu = Q4eCudaRig.Row(cuda.Forward(chunk, p, -1, kv), 0);
             pos += n;
-            if (pos >= 40) errs.Add(VulkanQwen4ExpParityTests.Compare(cpu, gpu).RelL2);
+            if (pos >= 40)
+            {
+                double e = VulkanQwen4ExpParityTests.Compare(cpu, gpu).RelL2;
+                errs.Add(e);
+                int ac = 0, ag = 0;
+                for (int i = 1; i < cpu.Length; i++) { if (cpu[i] > cpu[ac]) ac = i; if (gpu[i] > gpu[ag]) ag = i; }
+                output.WriteLine($"row end-pos {pos - 1} (chunk {n}): relL2 {e:E3} top1 cpu {ac} gpu {ag}");
+            }
         }
         int tight = errs.Count(e => e < 1e-3);
         output.WriteLine($"TqQsa fixture, CUDA vs CPU oracle: {tight}/{errs.Count} rows below 1e-3, worst relL2 {errs.Max():E3}");
