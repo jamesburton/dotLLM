@@ -180,6 +180,101 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
     }
 
     /// <summary>
+    /// Runs the CPU leg of a split layer (#2292) concurrently with the host's GPU wave submission; <c>DOTLLM_CUDA_CPU_MOE_OVERLAP=0</c> keeps
+    /// the serial order (waves submitted, then the CPU leg) for A/B. The CPU and GPU expert sets are disjoint and joined by one add after both,
+    /// so submission order does not change a result bit.
+    /// </summary>
+    internal static bool OverlapEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_CUDA_CPU_MOE_OVERLAP") != "0";
+
+    /// <summary>Test seam (mutants of the overlap's join, #2292), default none.</summary>
+    internal enum OverlapMutant
+    {
+        /// <summary>The real behaviour.</summary>
+        None,
+        /// <summary>The join returns without waiting: the add reads the rows before the CPU leg has written them.</summary>
+        NoJoin,
+        /// <summary>The join waits but the CPU part is dropped (zeroed).</summary>
+        DropCpuPart,
+    }
+
+    /// <summary>Test seam: the active overlap mutant.</summary>
+    internal static OverlapMutant TestOverlapMutant { get; set; }
+
+    /// <summary>Test seam: the leg thread sleeps this long before computing, so a join that does not wait is observable.</summary>
+    internal static int TestLegDelayMs { get; set; }
+
+    private Thread? _legThread;
+    private readonly SemaphoreSlim _legGo = new(0), _legDone = new(0);
+    private volatile bool _legShutdown;
+    private bool _legPending;
+    private Exception? _legError;
+    private DotLLM.Models.Architectures.MoeLayerWeights? _legMoe;
+    private nint _legTopk;
+    private int _legSeqLen, _legFirst, _legAssignments;
+    private double _legMs;
+
+    /// <summary>
+    /// Starts <see cref="Compute"/> on the leg's own long-lived thread and returns at once. The inputs (<see cref="EnqueueDownload"/> and the top-k ids)
+    /// must already be on the host. Pair with <see cref="EndCompute"/> before anything reads the rows or queues another download.
+    /// </summary>
+    internal void BeginCompute(DotLLM.Models.Architectures.MoeLayerWeights moe, nint hostTopkIdx, int seqLen, int firstExpert)
+    {
+        AbandonCompute();
+        _legThread ??= StartLegThread();
+        _legMoe = moe; _legTopk = hostTopkIdx; _legSeqLen = seqLen; _legFirst = firstExpert; _legError = null;
+        _legPending = true;
+        _legGo.Release();
+    }
+
+    private Thread StartLegThread()
+    {
+        var t = new Thread(() =>
+        {
+            while (true)
+            {
+                _legGo.Wait();
+                if (_legShutdown) return;
+                try
+                {
+                    if (TestLegDelayMs > 0) Thread.Sleep(TestLegDelayMs);
+                    long t0 = Stopwatch.GetTimestamp();
+                    var moe = _legMoe!;
+                    Compute(moe, new ReadOnlySpan<int>((void*)_legTopk, _legSeqLen * moe.NumExpertsPerTok), _legSeqLen, _legFirst, out _legAssignments);
+                    _legMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                }
+                catch (Exception e) { _legError = e; }
+                _legDone.Release();
+            }
+        }) { IsBackground = true, Name = "dotllm-cpu-moe-leg" };
+        t.Start();
+        return t;
+    }
+
+    /// <summary>Waits for <see cref="BeginCompute"/> and returns its rows (as <see cref="Compute"/>), the leg's own wall time and its assignment count. Rethrows the leg's exception.</summary>
+    internal ReadOnlySpan<float> EndCompute(out double legMs, out int assignments)
+    {
+        if (!_legPending) throw new InvalidOperationException("No CPU-leg compute is running.");
+        if (TestOverlapMutant != OverlapMutant.NoJoin)
+        {
+            _legDone.Wait();
+            _legPending = false;
+            if (_legError is { } e) throw new InvalidOperationException("The CPU leg of a split MoE layer failed.", e);
+        }
+        legMs = _legMs; assignments = _legAssignments;
+        long rowFloats = (long)_legSeqLen * _legMoe!.HiddenSize;
+        if (TestOverlapMutant == OverlapMutant.DropCpuPart) new Span<float>(_host + rowFloats, (int)rowFloats).Clear();
+        return new ReadOnlySpan<float>(_host + rowFloats, (int)rowFloats);
+    }
+
+    /// <summary>Joins a pending <see cref="BeginCompute"/> without using its rows (an exception unwinding the GPU side must not leave the leg writing buffers that are about to move).</summary>
+    internal void AbandonCompute()
+    {
+        if (!_legPending) return;
+        _legDone.Wait();
+        _legPending = false;
+    }
+
+    /// <summary>
     /// Computes the weighted routed sum of the experts with id <c>&gt;= <paramref name="firstExpert"/></c> on the CPU from
     /// the inputs <see cref="EnqueueDownload"/> fetched. Assignments to lower experts contribute nothing (they run on the GPU).
     /// </summary>
@@ -282,6 +377,14 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
     /// <inheritdoc/>
     public void Dispose()
     {
+        if (_legThread is not null)
+        {
+            AbandonCompute();
+            _legShutdown = true;
+            _legGo.Release();
+            _legThread.Join();
+            _legThread = null;
+        }
         ReleaseHostJobs();
         Stream?.Dispose();
         Stream = null;
