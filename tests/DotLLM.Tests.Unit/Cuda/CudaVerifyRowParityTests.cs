@@ -1,0 +1,169 @@
+using System.Runtime.InteropServices;
+using DotLLM.Core.Attention;
+using DotLLM.Core.Configuration;
+using DotLLM.Core.Tensors;
+using DotLLM.Cuda;
+using DotLLM.Models.Gguf;
+using DotLLM.Tests.Unit.Engine;
+using DotLLM.Tests.Integration.Fixtures;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace DotLLM.Tests.Unit.Cuda;
+
+/// <summary>
+/// Issue #2091: greedy speculation equals plain decode only if a multi-token verify forward produces, bit for bit, the logit
+/// rows one-token decode would, and leaves the same KV behind. Closeness is not enough: logits leave the head on an FP16 grid,
+/// so ties and one-step margins are routine (<see cref="CudaAllRowLogitsTests"/> passes with differences that flip tokens).
+/// </summary>
+[Trait("Category", "GPU")]
+[Collection(CudaCollection.Name)]
+public sealed class CudaVerifyRowParityTests(ITestOutputHelper output)
+{
+    private const int Prefix = 24;
+
+    private static string? FindPtxDir()
+    {
+        foreach (var dir in new[]
+        {
+            Path.Combine(AppContext.BaseDirectory, "ptx"),
+            Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "native", "ptx"),
+        })
+        {
+            var full = Path.GetFullPath(dir);
+            if (Directory.Exists(full) && Directory.GetFiles(full, "*.ptx").Length > 0) return full;
+        }
+        return null;
+    }
+
+    // The shapes matter: hidden 896 takes other kernels (legacy Q8_0, non-rows4 K-quant) than hidden 2048.
+    private static string? Fixture(string name)
+    {
+        if (name == "qwen05b-q8")
+            return TestFixtureResolver.ResolveFile("DOTLLM_QWEN25_05B_Q8_GGUF", "Qwen", "Qwen2.5-0.5B-Instruct-GGUF", "*q8_0.gguf").Path;
+        if (name == "llama1b-q8")
+            return TestFixtureResolver.ResolveFile("DOTLLM_LLAMA1B_Q8_GGUF", "bartowski", "Llama-3.2-1B-Instruct-GGUF", "*Q8_0.gguf").Path;
+        string ladder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "quant-ladder", "Llama-3.2-1B-pure");
+        return new[] { "Llama-3.2-1B-pure-Q4_K.gguf", "Llama-3.2-1B-Q4_K_M.gguf" }
+            .Select(f => Path.Combine(ladder, f)).FirstOrDefault(File.Exists);
+    }
+
+    public static IEnumerable<object[]> Cases()
+    {
+        foreach (string model in new[] { "qwen05b-q8", "llama1b-q8", "llama1b-q4k" })
+            foreach (bool deep in new[] { false, true })
+                foreach (bool q8Kv in new[] { false, true })
+                    foreach (int rows in new[] { 2, 4, 8 })
+                        yield return [model, deep, q8Kv, rows, false];
+        // Under a LoRA adapter the delta has its own batch-size-dependent kernels (#2143 relies on this path).
+        foreach (string model in new[] { "qwen05b-q8", "llama1b-q4k" })
+            foreach (bool deep in new[] { false, true })
+                yield return [model, deep, false, 4, true];
+    }
+
+    private static float[] Row(ITensor logits, int row, int vocab)
+    {
+        unsafe { return new ReadOnlySpan<float>((float*)logits.DataPointer + (long)row * vocab, vocab).ToArray(); }
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(Cases))]
+    public void MultiTokenForward_IsBitIdenticalToOneTokenDecode(string fixture, bool deep, bool q8Kv, int rows, bool lora)
+    {
+        string lib = OperatingSystem.IsWindows() ? "nvcuda.dll" : "libcuda.so.1";
+        bool driver = NativeLibrary.TryLoad(lib, out nint h);
+        if (driver) NativeLibrary.Free(h);
+        Skip.IfNot(driver && CudaDevice.IsAvailable(), "No CUDA GPU available");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir is null, "PTX files not found");
+        string? path = Fixture(fixture);
+        Skip.If(path is null, $"{fixture} GGUF not found.");
+
+        int savedMinKv = CudaDenseDecodeV2.MinSeqKv;
+        int savedDepth = CudaTransformerModel.GraphCaptureMaxDepth;
+        try
+        {
+            // "deep" reaches the paths decode takes from 512 cached tokens (dense decode v2, the step graph) without a 512-token prompt.
+            if (deep)
+            {
+                CudaDenseDecodeV2.MinSeqKv = 8;
+                CudaTransformerModel.GraphCaptureMaxDepth = 8;
+            }
+
+            using var gguf = GgufFile.Open(path!);
+            var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+            using var model = CudaTransformerModel.LoadFromGguf(gguf, config, 0, ptxDir);
+            int vocab = config.VocabSize;
+            using var adapter = lora ? SyntheticLoraAdapters.Dense(config, "dense-style", seed: 11) : null;
+            ITensor Run(ReadOnlySpan<int> ids, int[] positions, IKvCache cache) => adapter is null
+                ? model.Forward(ids, positions, -1, cache)
+                : model.Forward(ids, positions, -1, cache, adapter);
+
+            int[] prefix = Enumerable.Range(0, Prefix).Select(i => 100 + 37 * i).ToArray();
+            int[] tokens = Enumerable.Range(0, rows + 1).Select(i => 2000 + 91 * i).ToArray();   // the batch, then one more step
+            IKvCache NewCache() => q8Kv
+                ? model.CreateKvCache(64, new KvCacheConfig(KvCacheDType.Q8_0, KvCacheDType.Q8_0))
+                : model.CreateKvCache(64);
+            void Prefill(IKvCache cache)
+            {
+                // The adapter overload has no last-row flag; a prefix longer than the row limit returns one row anyway.
+                using (Run(prefix, Enumerable.Range(0, Prefix).ToArray(), cache)) { }
+            }
+
+            long v2Before = CudaDenseDecodeV2.DispatchCount;
+            var expected = new float[rows + 1][];
+            using (var cache = NewCache())
+            {
+                Prefill(cache);
+                for (int i = 0; i <= rows; i++)
+                {
+                    using ITensor step = Run([tokens[i]], [Prefix + i], cache);
+                    expected[i] = Row(step, 0, vocab);
+                }
+            }
+            long v2Decode = CudaDenseDecodeV2.DispatchCount - v2Before;
+
+            Assert.True(model.TrySetAllRowLogitsLimit(rows));
+            var actual = new float[rows + 1][];
+            using (var cache = NewCache())
+            {
+                Prefill(cache);
+                using (ITensor batch = Run(tokens.AsSpan(0, rows), Enumerable.Range(Prefix, rows).ToArray(), cache))
+                    for (int i = 0; i < rows; i++)
+                        actual[i] = Row(batch, i, vocab);
+                // A one-token step after the batch reads the KV the batch wrote.
+                using ITensor next = Run([tokens[rows]], [Prefix + rows], cache);
+                actual[rows] = Row(next, 0, vocab);
+            }
+
+            var bad = new List<string>();
+            for (int i = 0; i <= rows; i++)
+            {
+                int differing = 0;
+                float max = 0;
+                for (int j = 0; j < vocab; j++)
+                    if (BitConverter.SingleToInt32Bits(expected[i][j]) != BitConverter.SingleToInt32Bits(actual[i][j]))
+                    {
+                        differing++;
+                        max = Math.Max(max, Math.Abs(expected[i][j] - actual[i][j]));
+                    }
+                if (differing > 0) bad.Add($"{(i < rows ? $"row {i}" : "next step")}: {differing} logits, max |diff| {max:G3}");
+            }
+            output.WriteLine($"{fixture} deep={deep} q8Kv={q8Kv} rows={rows} lora={lora}: decode-v2 dispatches in the reference {v2Decode}; " +
+                             (bad.Count == 0 ? "bit-identical" : string.Join("; ", bad)));
+            Assert.True(bad.Count == 0, string.Join("; ", bad));
+            if (deep && v2Decode == 0)
+            {
+                // ZLUDA and non-Ampere parts do not run dense decode v2: say so instead of passing vacuously.
+                Skip.IfNot(CudaDevice.GetDevice(0).Name.Contains("GeForce", StringComparison.OrdinalIgnoreCase),
+                    "dense decode v2 does not run on this device; the deep arm tested nothing beyond the shallow one");
+                Assert.Fail("the deep arm did not reach dense decode v2, so it did not test what it claims");
+            }
+        }
+        finally
+        {
+            CudaDenseDecodeV2.MinSeqKv = savedMinKv;
+            CudaTransformerModel.GraphCaptureMaxDepth = savedDepth;
+        }
+    }
+}

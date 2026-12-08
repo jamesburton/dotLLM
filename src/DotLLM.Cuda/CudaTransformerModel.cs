@@ -479,6 +479,11 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     private nint _rowLogitsF16;     // [MaxLogitRows, vocab] F16, allocated by the first multi-row forward
     private bool _lastLogitsOnly;
 
+    // True for a multi-token forward that returns every row (speculative verify, #2091). Each row must then be, bit for bit,
+    // what a one-token decode would compute, so the ops that differ by batch size run once per row on the decode kernels.
+    // Never true unless a caller widened the all-row limit: plain prefill and decode are unaffected.
+    private bool _exactRows;
+
     /// <summary>Developer opt-in for draft-model and prompt-lookup speculation on this host (#2085):
     /// <c>DOTLLM_CUDA_SPECULATION=1</c>. Mutable for tests.</summary>
     internal static bool SpeculationOptIn = Environment.GetEnvironmentVariable("DOTLLM_CUDA_SPECULATION") == "1";
@@ -1480,6 +1485,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     private ITensor? ForwardInternalCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, bool suppressGraphCapture, nint deferredHostDest)
     {
+        _exactRows = !_lastLogitsOnly && tokenIds.Length > 1 && tokenIds.Length <= _allRowLogitsLimit;
         var ts = _tapTs;   // the plan of a tapped forward (set by ForwardInternal); null: untapped, one local null check per site
         var tapAt = default(DotLLM.Core.Diagnostics.ForwardAbortInfo);
         bool isMla = _weights.MlaLayers is not null;
@@ -1996,8 +2002,17 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                     {
                         // #1850 (CLAUDE.md rule 2): attention reads the quantized rows (and the FP16 window ring) in place.
                         MarkProfile(ProfileCategory.KvUpdate);
-                        DispatchQuantizedKvAttention(cudaQKvCache, layer, qPtr, seqLen, seqKv, positions[0],
-                            slidingWindow, numHeads, numKvHeads, headDim, layerSinks, s);
+                        if (_exactRows && cudaQKvCache.WindowCapacity == 0)   // a windowed cache is never speculated on
+                            for (int row = 0; row < seqLen; row++)
+                            {
+                                nint offset = (nint)((long)row * numHeads * headDim * sizeof(ushort));
+                                DispatchQuantizedKvAttention(cudaQKvCache, layer, qPtr + offset, 1, seqKv - seqLen + row + 1,
+                                    positions[row], slidingWindow, numHeads, numKvHeads, headDim, layerSinks, s,
+                                    _state.AttnOutput + offset);
+                            }
+                        else
+                            DispatchQuantizedKvAttention(cudaQKvCache, layer, qPtr, seqLen, seqKv, positions[0],
+                                slidingWindow, numHeads, numKvHeads, headDim, layerSinks, s);
                     }
                 }
                 else if (kvCache is CudaTurboQuantKvCache cudaTqKvCache)
@@ -2028,8 +2043,24 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                     int seqKv = cudaKvCache.CurrentLength;
                     MarkProfile(ProfileCategory.KvUpdate);
 
-                    DispatchAttention(cudaKvCache.GetKeysPtr(layer), cudaKvCache.GetValuesPtr(layer),
-                        seqKv, positions[0], offsetG3: true);
+                    if (_exactRows)
+                    {
+                        // One query row at a time over the history it would see in decode: the same kernel choice by depth (#2091).
+                        for (int row = 0; row < seqLen; row++)
+                        {
+                            nint offset = (nint)((long)row * numHeads * headDim * sizeof(ushort));
+                            int rowKv = seqKv - seqLen + row + 1;
+                            if (!_denseDecodeV2.TryRun(qPtr + offset, cudaKvCache.GetKeysPtr(layer), cudaKvCache.GetValuesPtr(layer),
+                                    KvCacheDType.F32, KvCacheDType.F32, _state.AttnOutput + offset, 1, rowKv, positions[row], slidingWindow,
+                                    layerSinks, window: 0, numHeads, numKvHeads, headDim, s))
+                                _kernels.LaunchAttention(qPtr + offset, cudaKvCache.GetKeysPtr(layer), cudaKvCache.GetValuesPtr(layer),
+                                    _state.AttnOutput + offset, 1, rowKv, numHeads, numKvHeads, headDim, positions[row], slidingWindow, s,
+                                    layerSinks);
+                        }
+                    }
+                    else
+                        DispatchAttention(cudaKvCache.GetKeysPtr(layer), cudaKvCache.GetValuesPtr(layer),
+                            seqKv, positions[0], offsetG3: true);
                 }
                 else if (kvCache is CudaPagedKvCache cudaPagedKvCache)
                 {
@@ -4986,6 +5017,16 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     {
         nint s = _stream.Handle;
 
+        // Verify rows (#2091): the one-token kernels, row by row. The rows4 K-quant GEMV is the exception: at these widths it is
+        // the decode kernel's own template, so its columns already match.
+        if (seqLen > 1 && _exactRows && !(inputDim >= 1024 && CanUseKQuantRows4Multi(quantWeight, qt, inputDim, seqLen)))
+        {
+            for (int row = 0; row < seqLen; row++)
+                Project(quantWeight, qt, fp16Weight, input + (nint)((long)row * inputDim * sizeof(ushort)),
+                    output + (nint)((long)row * outputDim * sizeof(ushort)), outputDim, inputDim, 1);
+            return;
+        }
+
         if (seqLen > 1) // Prefill
         {
             // dp4a-batched-MMQ prefill (issue #349 PoC): skip dequant+cuBLAS entirely for Q4_K
@@ -5134,6 +5175,14 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         nint tmp = _state.LoraTmp;  // [seqLen, LoraRankCapacity >= rank] FP16
         nint s = _stream.Handle;
         nint cublasH = _cublas.Handle;
+
+        if (seqLen > 1 && _exactRows)
+        {
+            for (int row = 0; row < seqLen; row++)
+                ApplyLoraDeltaDevice(layer, proj, xDev + (nint)((long)row * inputDim * sizeof(ushort)),
+                    yDev + (nint)((long)row * outputDim * sizeof(ushort)), 1);
+            return;
+        }
 
         if (seqLen == 1)
         {
@@ -5320,20 +5369,21 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// history. Output goes to <c>_state.AttnOutput</c> (F16), as <c>attention_f16</c>'s does.
     /// </summary>
     private void DispatchQuantizedKvAttention(CudaQuantizedKvCache cache, int layer, nint qPtr, int seqLen, int seqKv,
-        int positionOffset, int slidingWindow, int numHeads, int numKvHeads, int headDim, nint sinks, nint s)
+        int positionOffset, int slidingWindow, int numHeads, int numKvHeads, int headDim, nint sinks, nint s, nint output = 0)
     {
+        if (output == 0) output = _state.AttnOutput;
         int window = cache.WindowCapacity;
         if (UseKvqFlashPrefill(EnableKvqFlashPrefill, _kernels.HasAttentionFlashPrefillKvq(headDim, cache.KeyDType, cache.ValueDType),
                 seqLen, seqKv, positionOffset, slidingWindow, sinks != 0, window, numHeads, numKvHeads, headDim))
         {
             _kernels.LaunchAttentionFlashPrefillKvq(qPtr, cache.GetQuantizedKeysPtr(layer), cache.GetQuantizedValuesPtr(layer),
-                cache.KeyDType, cache.ValueDType, _state.AttnOutput, seqLen, seqKv, numHeads, numKvHeads, headDim, positionOffset, s);
+                cache.KeyDType, cache.ValueDType, output, seqLen, seqKv, numHeads, numKvHeads, headDim, positionOffset, s);
             return;
         }
 
         // #1922: split-KV tensor-core decode at depth over the quantized rows in place (pure quantized only: window == 0).
         if (_denseDecodeV2.TryRun(qPtr, cache.GetQuantizedKeysPtr(layer), cache.GetQuantizedValuesPtr(layer),
-                cache.KeyDType, cache.ValueDType, _state.AttnOutput, seqLen, seqKv, positionOffset, slidingWindow, sinks, window,
+                cache.KeyDType, cache.ValueDType, output, seqLen, seqKv, positionOffset, slidingWindow, sinks, window,
                 numHeads, numKvHeads, headDim, s))
             return;
 
@@ -5345,7 +5395,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 "correct and allocation-free, but slower than the tensor-core prefill.");
 
         _kernels.LaunchAttentionKvq(qPtr, cache.GetQuantizedKeysPtr(layer), cache.GetQuantizedValuesPtr(layer),
-            cache.GetWindowKeysPtr(layer), cache.GetWindowValuesPtr(layer), _state.AttnOutput,
+            cache.GetWindowKeysPtr(layer), cache.GetWindowValuesPtr(layer), output,
             seqLen, seqKv, numHeads, numKvHeads, headDim, positionOffset, slidingWindow, s, sinks,
             cache.KeyDType, cache.ValueDType, quantLen: window > 0 ? cache.QuantizedLength : seqKv, window);
     }
