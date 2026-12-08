@@ -371,8 +371,10 @@ Speculative metrics (`acceptance rate`, `drafted`, `accepted`) appear in the sta
 `--lookup-ngram`, default 6, down to 2 tokens) is looked up in earlier context, and the up to `--lookup-draft` (default 8)
 tokens that followed its latest occurrence are proposed. When the match overlaps the suffix (a periodic run) the
 continuation repeats the period. The drafts go through `SpeculativeDecoder`'s verify/accept path unchanged
-(`LookupAndVerify` → shared `Verify`), so greedy output is token-identical to plain decode; a lookup miss is a one-row
-plain step, with no recurrent checkpoint.
+(`LookupAndVerify` → shared `Verify`), so greedy output matches plain decode only where the verify rows are bit-identical to
+decode rows. They are not on Vulkan (attention, [#1926](#vulkan-split-kv-decode-rows-differ-from-verify-rows-1926); from about
+17 keys, so near-ties can flip within the first hundred characters) or on CPU past 2,048 keys (#1927). A lookup miss is a
+one-row plain step, with no recurrent checkpoint.
 
 - **Index** (`PromptLookupDrafter`): a hash chain keyed by the 2-gram ending at each position (`head[bucket]` = latest
   position, `prev[i]` = the previous one in the bucket). Append is O(1); a lookup walks at most 64 candidates newest first

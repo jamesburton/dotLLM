@@ -495,7 +495,7 @@ Option groups: sampling (`--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-*`
 | `--presence-penalty` `<number>` | 0 |  | OpenAI-style presence penalty: subtracted once for any token already seen. 0 = disabled. |
 | `--prompt`, `-p` `<text>` | unset |  | Input prompt for generation. Required unless --prompt-file is given. |
 | `--prompt-file` `<text>` | unset |  | Read the prompt from a file instead of --prompt. A single trailing newline is stripped. Mutually exclusive with --prompt. |
-| `--prompt-lookup`, `--lookup` | off |  | Prompt-lookup speculative decoding: drafts are copied from earlier prompt/output text where the last tokens recur, and verified by the model (greedy; text can still differ from plain decode, mostly at long context, see docs/SPECULATIVE.md). Needs no draft model; pays off on code edits and other self-repeating output. Greedy requests only; a draft model or an MTP head takes priority. |
+| `--prompt-lookup`, `--lookup` | off |  | Prompt-lookup speculative decoding: drafts are copied from earlier prompt/output text where the last tokens recur, and verified by the model (greedy; on Vulkan, and on CPU past 2,048 keys, text can differ from plain decode where tokens nearly tie, see docs/SPECULATIVE.md). Needs no draft model; pays off on code edits and other self-repeating output. Greedy requests only; a draft model or an MTP head takes priority. |
 | `--quant`, `-q` `<text>` | unset |  | Quantization filter when multiple GGUF files exist (e.g., Q4_K_M, Q8_0). |
 | `--repeat-last-n` `<int>` | 0 |  | Number of recent tokens for repetition penalty lookback. 0 = full history. |
 | `--repeat-penalty` `<number>` | 1 |  | Repetition penalty factor. 1.0 = disabled. |
@@ -586,7 +586,7 @@ dotllm chat Qwen/Qwen3-0.6B-GGUF --tools @tools.json --tool-choice auto
 | `--prompt-cache-size` `<int>` | 1 |  | Maximum number of cached sessions kept for prompt caching. Default 1 (one conversation). |
 | `--prompt-cache-step` `<int>` | 0 |  | Recurrent-state checkpoint every N prefill tokens, so a prompt that diverges mid-history (a trimmed tool result) resumes from the nearest one. Default 0 (off). |
 | `--prompt-cache-step-keep` `<int>` | unset |  | Most --prompt-cache-step checkpoints kept, deepest first (default 8). |
-| `--prompt-lookup`, `--lookup` | off |  | Prompt-lookup speculative decoding: drafts are copied from earlier prompt/output text where the last tokens recur, and verified by the model (greedy; text can still differ from plain decode, mostly at long context, see docs/SPECULATIVE.md). Needs no draft model; pays off on code edits and other self-repeating output. Greedy requests only; a draft model or an MTP head takes priority. |
+| `--prompt-lookup`, `--lookup` | off |  | Prompt-lookup speculative decoding: drafts are copied from earlier prompt/output text where the last tokens recur, and verified by the model (greedy; on Vulkan, and on CPU past 2,048 keys, text can differ from plain decode where tokens nearly tie, see docs/SPECULATIVE.md). Needs no draft model; pays off on code edits and other self-repeating output. Greedy requests only; a draft model or an MTP head takes priority. |
 | `--quant`, `-q` `<text>` | unset |  | Quantization filter when multiple GGUF files exist (e.g., Q4_K_M, Q8_0). |
 | `--repeat-last-n` `<int>` | 0 |  | Number of recent tokens for repetition penalty lookback. 0 = full history. |
 | `--repeat-penalty` `<number>` | 1 |  | Repetition penalty factor. 1.0 = disabled. |
@@ -701,7 +701,7 @@ Notes on interplay:
 | `--prompt-cache-size` `<int>` | 4 |  | Maximum number of cached sessions (prompt prefixes) kept for reuse. Default 4. |
 | `--prompt-cache-step` `<int>` | 0 |  | Recurrent-state checkpoint every N prefill tokens, so a prompt that diverges mid-history (a trimmed tool result) resumes from the nearest one. Default 0 (off). |
 | `--prompt-cache-step-keep` `<int>` | unset |  | Most --prompt-cache-step checkpoints kept, deepest first (default 8). |
-| `--prompt-lookup`, `--lookup` | off |  | Prompt-lookup speculative decoding: drafts are copied from earlier prompt/output text where the last tokens recur, and verified by the model (greedy; text can still differ from plain decode, mostly at long context, see docs/SPECULATIVE.md). Needs no draft model; pays off on code edits and other self-repeating output. Greedy requests only; a draft model or an MTP head takes priority. |
+| `--prompt-lookup`, `--lookup` | off |  | Prompt-lookup speculative decoding: drafts are copied from earlier prompt/output text where the last tokens recur, and verified by the model (greedy; on Vulkan, and on CPU past 2,048 keys, text can differ from plain decode where tokens nearly tie, see docs/SPECULATIVE.md). Needs no draft model; pays off on code edits and other self-repeating output. Greedy requests only; a draft model or an MTP head takes priority. |
 | `--quant`, `-q` `<text>` | unset |  | Quantization filter when multiple GGUF files exist (e.g., Q4_K_M, Q8_0). |
 | `--rate-limit-concurrency` `<int>` | 0 |  | Rate limit: max concurrent in-flight requests per API key. 0 = unlimited. |
 | `--rate-limit-rpm` `<int>` | 0 |  | Rate limit: max requests per minute per API key. 0 = unlimited. Setting any --rate-limit-* option enables rate limiting (off by default). |
