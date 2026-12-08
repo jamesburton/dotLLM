@@ -1,4 +1,5 @@
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Models;
 using DotLLM.Cuda.Architectures;
 using DotLLM.Server;
 using DotLLM.Tests.Unit.Models.Qwen4Exp;
@@ -44,6 +45,33 @@ public sealed class CudaQwen4ExpTqBaseTests(ITestOutputHelper output)
         a.ConfigureKvStorage(q8_0: false);
         Assert.Equal("f16", a.KvStorageLabel);
         output.WriteLine($"A: {a.KvStorageLabel}, B: {b.KvStorageLabel} (process default {initial})");
+    }
+
+    /// <summary>The class also serves the Qwen3.5-MoE hybrid: only the qwen4exp configuration may skip the paged rule. Needs no device.</summary>
+    [Fact]
+    public void NeverUsesPagedKv_IsTrueForQwen4ExpOnly()
+    {
+        var cfg = new ModelConfig { Architecture = Architecture.Llama, VocabSize = 10, HiddenSize = 64, IntermediateSize = 64, NumLayers = 4, NumAttentionHeads = 4, NumKvHeads = 2, HeadDim = 16, MaxSequenceLength = 64 };
+        Assert.True(CudaQwen3MoeHybridTransformerModel.NeverUsesPagedKvFor(cfg with { Architecture = Architecture.Qwen4Exp }));
+        Assert.False(CudaQwen3MoeHybridTransformerModel.NeverUsesPagedKvFor(cfg with { Architecture = Architecture.Qwen3MoeHybrid }));
+        Assert.False(CudaQwen3MoeHybridTransformerModel.NeverUsesPagedKvFor(cfg with { Architecture = Architecture.Llama }));
+    }
+
+    /// <summary>Same-format configure is a no-op at any time; another format is refused once a cache handle exists. Mutant "no liveness check" fails the Throws.</summary>
+    [SkippableFact]
+    public void ConfigureKvStorage_IsIdempotent_AndRefusedOnceACacheIsHandedOut()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        using var rig = new Q4eCudaRig(Fixture());
+        using var cuda = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Reference, out var g);
+        using var _g = g;
+        Skip.IfNot(cuda.Q8KvAvailableForTest, "no Q8_0 kernels in qwen4exp.ptx");
+        cuda.ConfigureKvStorage(q8_0: false);
+        cuda.ConfigureKvStorage(q8_0: false);          // idempotent
+        using var handle = cuda.CreateKvCache(64);
+        cuda.ConfigureKvStorage(q8_0: false);          // same format after use: no-op
+        Assert.Throws<InvalidOperationException>(() => cuda.ConfigureKvStorage(q8_0: true));
+        Assert.Equal("f16", cuda.KvStorageLabel);
     }
 
     [SkippableFact]

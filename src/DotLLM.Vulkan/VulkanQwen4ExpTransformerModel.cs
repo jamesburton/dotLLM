@@ -127,9 +127,27 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         if (storage is not (VulkanKvStorage.F32 or VulkanKvStorage.F16 or VulkanKvStorage.Q8_0))
             throw new NotSupportedException($"The qwen4exp Vulkan host stores K/V as F32, F16 or Q8_0, not {storage}; TurboQuant KV on this host is #2299 (in progress).");
         ResolveKvStorage(storage);   // throws for a missing shader before anything is changed
+        var effective = VulkanQwen4ExpQsa.Enabled ? storage : VulkanKvStorage.F32;
+        if (effective == InstanceKvStorage)
+        {
+            _kvStorageOverride = storage;   // same format: pin it, change nothing else (idempotent, safe after use)
+            return;
+        }
+        if (KvFormatLocked)
+            throw new InvalidOperationException(
+                $"This qwen4exp model already runs in {InstanceKvStorage} K/V (a sequence state, a cache or a forward is live); it cannot switch to {storage}. " +
+                "Configure the format right after the load, before the first state or forward.");
         _kvStorageOverride = storage;
         RebuildDefaultStateForTest();
     }
+
+    /// <summary>Sequence states and caches handed to callers (their K/V was allocated in the current format).</summary>
+    private int _handedOut;
+
+    /// <summary>True once any state, cache or forward has used the current K/V format, so switching it would orphan live K/V.</summary>
+    private bool KvFormatLocked => _handedOut > 0 || _defaultState.Length > 0 || _defaultState.OwnKvAllocatedForTests > 0;
+
+    private T HandOut<T>(Func<T> make) { _handedOut++; return make(); }
 
     private readonly VulkanDevice _device;
     private readonly GgufFile _gguf;
@@ -290,8 +308,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         VulkanQwen3MoeMoeUpload.LayerBundle[] moe, Qwen4ExpPleBranch? ple, int pleLayer, List<nint> owned,
         (nint, long)? hostOnlyTable, Qwen4ExpGatedResidualKernel gr, GroupRmsNormF32Kernel groupRms,
         GdnPostScanGateF32Kernel sigmoidGate, int kvCapacity, long weightBytes, VulkanQwen4ExpQsa qsa, bool hostEmbedding,
-        VulkanQwen4ExpPleGpu? pleGpu = null)
+        VulkanQwen4ExpPleGpu? pleGpu = null, VulkanKvStorage? kvStorage = null)
     {
+        _kvStorageOverride = kvStorage;   // before the default state below: the load plan was made for this format (#2299)
         _pleGpu = pleGpu;
         _plannedRows = Qwen4ExpResidencyPlan.PlannedRows(kvCapacity);   // what the loader allocated first; SetPlannedRows may widen it
         _qsa = qsa;
@@ -309,7 +328,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _vocab = config.VocabSize; _eps = config.NormEpsilon; _kvCapacity = kvCapacity; _weightBytes = weightBytes;
         EnsureScratch(1);
         _core.Q4AttentionHook = _qsa;
-        _defaultState = CreateState();
+        _defaultState = NewState();
     }
 
     // ───────────────────────────── state ─────────────────────────────
@@ -322,6 +341,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     /// <summary>Allocates a fresh sequence state (KV capacity <see cref="DenseContextLimit"/>).</summary>
     public VulkanQwen4ExpSequenceState CreateState()
+    {
+        _handedOut++;
+        return NewState();
+    }
+
+    private VulkanQwen4ExpSequenceState NewState()
     {
         // The formats are read now, so one state is internally consistent even if the switches change later.
         var storage = ResolveKvStorage();
@@ -356,7 +381,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// Allocates an engine KV cache for the QSA layers (capacity clamped to <see cref="ContextCapacity"/>), in the format of <see cref="KvStorage"/>;
     /// grows on demand unless <see cref="LazyKv"/> is off.
     /// </summary>
-    public VulkanNemotronHKvCache CreateKvCache(int maxSeqLen) => _core.Q4CreateKvCache(Math.Min(maxSeqLen, _kvCapacity), ResolveKvStorage(), LazyKv);
+    public VulkanNemotronHKvCache CreateKvCache(int maxSeqLen) => HandOut(() => _core.Q4CreateKvCache(Math.Min(maxSeqLen, _kvCapacity), ResolveKvStorage(), LazyKv));
 
     /// <summary>
     /// Grows the lazily allocated K/V cache and indexer state of a sequence to hold <paramref name="positions"/> positions (before any recording), and
@@ -391,7 +416,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     {
         _core.Q4Submit.DrainPipelined();
         var old = _defaultState;
-        _defaultState = CreateState();
+        _defaultState = NewState();
         old.Dispose();
         _core.Q4InvalidateCaches(); _qsa.InvalidateDescriptorCaches();
     }

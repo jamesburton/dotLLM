@@ -14,7 +14,7 @@ namespace DotLLM.Tests.Unit.Vulkan;
 /// F16 tracks the CPU oracle, and every fast path is proven to have run by dispatch counters.
 /// </summary>
 [Trait("Category", "GPU")]
-[Collection("VulkanKernels")]
+[Collection(QwenMoeVulkanSwitchCollection.Name)]   // writes the process-wide KvStorage static: serialised with every other writer and reader
 public sealed class VulkanQwen4ExpKvStorageTests
 {
     private readonly ITestOutputHelper _out;

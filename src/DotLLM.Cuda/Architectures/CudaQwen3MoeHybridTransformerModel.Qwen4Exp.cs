@@ -106,7 +106,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     internal bool Q8KvAvailableForTest => _kernels.HasQwen4ExpQ8Kv;
 
     /// <summary>Qwen4Exp's host owns its K/V storage (a model-owned device cache) and never uses the engine's paged pool (#2299).</summary>
-    public bool NeverUsesPagedKv => Config.Architecture == Architecture.Qwen4Exp;
+    public bool NeverUsesPagedKv => NeverUsesPagedKvFor(Config);
+
+    /// <summary>Only the Qwen4Exp configuration of this class is a never-paged host (#2299); the Qwen3.5-MoE hybrid it also serves keeps the default.</summary>
+    internal static bool NeverUsesPagedKvFor(ModelConfig config) => config.Architecture == Architecture.Qwen4Exp;
 
     /// <inheritdoc/>
     /// <remarks>
@@ -127,8 +130,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     {
         if (Config.Architecture != Architecture.Qwen4Exp)
             throw new NotSupportedException("A per-instance QSA K/V format applies to the Qwen4Exp host only.");
+        if (q8_0 == _q4eKvQ8) return;   // same format: idempotent, safe after use
+        if (_f16KCache is not null || _kvHandlesHandedOut > 0)
+            throw new InvalidOperationException(
+                $"This qwen4exp model already runs in {KvStorageLabel} K/V (a cache handle was handed out or K/V is allocated); it cannot switch to {(q8_0 ? "q8_0" : "f16")}. " +
+                "Configure the format right after the load, before the first cache or forward.");
         Q4eKvQ8 = q8_0;
     }
+
+    /// <summary>KV cache handles handed to callers by <c>CreateKvCache</c>; a handle fixes the K/V format of the model that made it.</summary>
+    private int _kvHandlesHandedOut;
 
     /// <summary>The QSA K/V element format of this instance: <c>f16</c> or <c>q8_0</c> (what <see cref="ConfigureKvStorage"/> / the environment selected).</summary>
     public string KvStorageLabel => _q4eKvQ8 ? "q8_0" : "f16";

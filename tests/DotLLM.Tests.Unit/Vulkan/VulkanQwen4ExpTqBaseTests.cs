@@ -13,7 +13,7 @@ namespace DotLLM.Tests.Unit.Vulkan;
 /// Needs <c>DOTLLM_GPU_TESTS=1</c> and the <c>gpu</c> ResourceLock.
 /// </summary>
 [Trait("Category", "GPU")]
-[Collection("VulkanKernels")]
+[Collection(QwenMoeVulkanSwitchCollection.Name)]   // reads and writes the process-wide KvStorage static: DisableParallelization serialises it against every other test
 public sealed class VulkanQwen4ExpTqBaseTests
 {
     private readonly ITestOutputHelper _out;
@@ -129,5 +129,62 @@ public sealed class VulkanQwen4ExpTqBaseTests
         // A top-k boundary near-tie can flip one selected block on one row (the other Vulkan QSA parity tests characterise it); everything else is float noise.
         Assert.True(tight >= errs.Count * 95 / 100, $"only {tight}/{errs.Count} rows are within 1e-3");
         Assert.True(worst < 5e-2, $"worst relL2 {worst:E3}");
+    }
+
+    /// <summary>
+    /// The format is fixed once it has been used: the same format is a no-op at any time, another one is refused after a forward, after a state was handed
+    /// out and after a cache was handed out, and the model keeps the format and the K/V it has. Mutant "no liveness check" fails the three Throws.
+    /// </summary>
+    [SkippableFact]
+    public void ConfigureKvStorage_IsIdempotent_AndRefusedOnceTheFormatIsInUse()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var rig = new Q4eRig(Fixture(), spvDir, VulkanKvStorage.F16);
+        Assert.Equal(VulkanKvStorage.F16, rig.Vk.InstanceKvStorage);
+        rig.Vk.ConfigureKvStorage(VulkanKvStorage.F16);               // same format before use: no-op
+        var ids = VulkanQwen4ExpParityTests.Ids(20, rig.Config.VocabSize, seed: 2);
+        var pos = Enumerable.Range(0, ids.Length).ToArray();
+        var before = Q4eRig.Row(rig.Vk.Forward(ids, pos, -1), 0);
+        rig.Vk.ConfigureKvStorage(VulkanKvStorage.F16);               // same format after use: still a no-op, the live K/V is untouched
+        var next = Q4eRig.Row(rig.Vk.Forward([ids[0]], [ids.Length], -1), 0);   // decode continues from the 20 cached positions
+        Assert.All(next, x => Assert.True(float.IsFinite(x)));
+        Assert.Throws<InvalidOperationException>(() => rig.Vk.ConfigureKvStorage(VulkanKvStorage.Q8_0));   // different, after a forward
+        Assert.Equal(VulkanKvStorage.F16, rig.Vk.InstanceKvStorage);
+        Assert.Equal(VulkanKvStorage.F16, rig.Vk.DefaultStateKvStorage);
+
+        using var fresh = new Q4eRig(Fixture(), spvDir);
+        var other = fresh.Vk.InstanceKvStorage == VulkanKvStorage.Q8_0 ? VulkanKvStorage.F16 : VulkanKvStorage.Q8_0;
+        using (fresh.Vk.CreateState()) { }                            // a state was handed out
+        Assert.Throws<InvalidOperationException>(() => fresh.Vk.ConfigureKvStorage(other));
+
+        using var cached = new Q4eRig(Fixture(), spvDir);
+        var other2 = cached.Vk.InstanceKvStorage == VulkanKvStorage.Q8_0 ? VulkanKvStorage.F16 : VulkanKvStorage.Q8_0;
+        _ = cached.Vk.CreateKvCache(32);                              // a cache was handed out
+        Assert.Throws<InvalidOperationException>(() => cached.Vk.ConfigureKvStorage(other2));
+    }
+
+    /// <summary>
+    /// The load plan follows the per-instance format: with a window larger than either default, F16 K/V plans the F16 default capacity and F32 the F32 one,
+    /// whatever the process-wide static says. Mutant "plan from the static" gives both models the same capacity.
+    /// </summary>
+    [SkippableFact]
+    public void LoadPlan_UsesThePerInstanceFormat()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        if (Environment.GetEnvironmentVariable("DOTLLM_VK_QWEN4EXP_CONTEXT") is not null) return;   // an explicit window overrides the default under test
+        var staticBefore = VulkanQwen4ExpTransformerModel.KvStorage;
+        try
+        {
+            VulkanQwen4ExpTransformerModel.KvStorage = VulkanKvStorage.F16;   // the static says F16 ...
+            var big = Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.TqQsa with { Context = 40000 }, Q4eQuant.F32);
+            using var f32 = new Q4eRig(big, spvDir, VulkanKvStorage.F32);     // ... this model asks for F32
+            using var f16 = new Q4eRig(big, spvDir, VulkanKvStorage.F16);
+            _out.WriteLine($"capacity F32={f32.Vk.ContextCapacity} F16={f16.Vk.ContextCapacity}");
+            Assert.Equal(VulkanKvStorage.F32, f32.Vk.InstanceKvStorage);
+            Assert.Equal(VulkanKvStorage.F32, f32.Vk.DefaultStateKvStorage);
+            Assert.Equal(VulkanQwen4ExpTransformerModel.DefaultContextCapacityF16, f16.Vk.ContextCapacity);
+            Assert.Equal(VulkanQwen4ExpTransformerModel.DefaultContextCapacity, f32.Vk.ContextCapacity);
+        }
+        finally { VulkanQwen4ExpTransformerModel.KvStorage = staticBefore; }
     }
 }

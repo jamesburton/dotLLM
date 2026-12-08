@@ -132,12 +132,19 @@ public sealed unsafe class CudaTurboQuantRotationTests
             nint dQ = 0, dSign = 0;
             try
             {
-                dQ = Alloc(n * sizeof(float)); dSign = Alloc(signs.Length * sizeof(float));
-                Up(dQ, q); Up(dSign, signs);
+                // canary: a padded buffer, so a launch that covers more blocks than rows * numHeads (or writes out of its row) is caught
+                int pad = 2 * numHeads * headDim;
+                var init = new float[n + pad];
+                Array.Copy(q, init, n);
+                for (int i = n; i < init.Length; i++) init[i] = 123.5f;
+                dQ = Alloc((n + pad) * sizeof(float)); dSign = Alloc(signs.Length * sizeof(float));
+                Up(dQ, init); Up(dSign, signs);
                 kernels.LaunchTqRotateQF32(dQ, rows, numHeads, headDim, dSign, stream.Handle);
                 stream.Synchronize();
-                var got = new float[n];
-                Down(got, dQ);
+                var all = new float[n + pad];
+                Down(all, dQ);
+                for (int i = n; i < all.Length; i++) Assert.Equal(123.5f, all[i]);
+                var got = all[..n];
                 double max = 0;
                 for (int i = 0; i < n; i++) max = Math.Max(max, Math.Abs(expected[i] - got[i]));
                 _out.WriteLine($"d={headDim} signs={(useK ? "K" : "V")}: maxAbsDiff vs K-rotation={max:E3}");
@@ -259,7 +266,8 @@ public sealed unsafe class CudaTurboQuantRotationTests
         Assert.Throws<ArgumentException>(() => kernels.LaunchTqRotateQ(0, 2, 3, headDim, 0, 0));
         Assert.Throws<ArgumentException>(() => kernels.LaunchTqRotateO(0, 2, 3, headDim, 0, 0));
         Assert.Throws<ArgumentException>(() => kernels.LaunchTqRotateOF16(0, 2, 3, headDim, 0, 0));
-        if (kernels.TqRotateQF32Available) Assert.Throws<ArgumentException>(() => kernels.LaunchTqRotateQF32(0, 2, 3, headDim, 0, 0));
+        Skip.IfNot(kernels.TqRotateQF32Available, "tq_rotate_q_f32 not present in turboquant_rotate.ptx (stale build)");
+        Assert.Throws<ArgumentException>(() => kernels.LaunchTqRotateQF32(0, 2, 3, headDim, 0, 0));
         Assert.Throws<ArgumentException>(() => kernels.LaunchTqRotateQDyn(0, 0, 2, 3, headDim, 0, 0));
         Assert.Throws<ArgumentException>(() => kernels.LaunchTqRotateODyn(0, 0, 2, 3, headDim, 0, 0));
     }

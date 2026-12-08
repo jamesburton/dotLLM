@@ -135,12 +135,26 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
         => BuildFromGguf(device, gguf, config, spvDir, residentCapacityOverrideBytes: null);
 
     /// <summary>
+    /// As the four-argument overload, for a model whose K/V format is chosen per instance (#2299): the context capacity, the residency gate and the
+    /// default context are planned for <paramref name="kvStorage"/> instead of the process-wide <see cref="KvStorage"/>, and the model keeps it.
+    /// </summary>
+    /// <param name="device">An initialized Vulkan device. Not owned.</param>
+    /// <param name="gguf">The opened GGUF; must outlive the model.</param>
+    /// <param name="config">Configuration extracted from <paramref name="gguf"/>.</param>
+    /// <param name="spvDir">Directory containing compiled SPIR-V blobs.</param>
+    /// <param name="kvStorage">F32, F16 or Q8_0; null follows the process-wide default.</param>
+    public static VulkanQwen4ExpTransformerModel BuildFromGguf(VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir, VulkanKvStorage? kvStorage)
+        => BuildFromGguf(device, gguf, config, spvDir, residentCapacityOverrideBytes: null, kvStorage: kvStorage);
+
+    /// <summary>
     /// Test seam: <paramref name="residentCapacityOverrideBytes"/> replaces the device's resident capacity in the pre-load gate;
     /// <paramref name="otherPressureProbe"/> replaces the OS read of other processes' GPU memory (called once before and once after the upload).
     /// </summary>
     internal static VulkanQwen4ExpTransformerModel BuildFromGguf(VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir,
-        long? residentCapacityOverrideBytes, Func<VulkanGpuMemoryPressure?>? otherPressureProbe = null, int? expertSlots = null)
+        long? residentCapacityOverrideBytes, Func<VulkanGpuMemoryPressure?>? otherPressureProbe = null, int? expertSlots = null, VulkanKvStorage? kvStorage = null)
     {
+        if (kvStorage is not (null or VulkanKvStorage.F32 or VulkanKvStorage.F16 or VulkanKvStorage.Q8_0))
+            throw new NotSupportedException($"The qwen4exp Vulkan host stores K/V as F32, F16 or Q8_0, not {kvStorage}; TurboQuant KV on this host is #2299 (in progress).");
         int slots = expertSlots ?? ExpertSlots;
         if (slots > 0)
         {
@@ -188,7 +202,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
         // to the model's context and then halved until the plan fits the device - never below the dense limit.
         int denseLimit = q4.IndexerBlockSize > 0 ? q4.IndexerTopK + q4.IndexerBlockSize - 1 : config.MaxSequenceLength;
         int floorCapacity = Math.Min(config.MaxSequenceLength, denseLimit);
-        var kvFormat = EffectiveKvStorage;
+        var kvFormat = VulkanQwen4ExpQsa.Enabled ? kvStorage ?? KvStorage : VulkanKvStorage.F32;   // the per-instance format when one was asked for (#2299)
         bool f16Kv = kvFormat != VulkanKvStorage.F32;
         int? explicitCtx = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_QWEN4EXP_CONTEXT"), out int envCtx) && envCtx > 0 ? envCtx
             : RequestedContextTokens is > 0 ? RequestedContextTokens : null;
@@ -214,7 +228,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
             return pressure is not null ? p with { OtherProcessBytes = pressure.OtherBytes, OtherProcessDetail = pressure.DescribeCulprits() } : p;
         }
         var plan = MakePlan(kvCapacity);
-        long perTokenBytes = KvBytesPerToken(config);
+        long perTokenBytes = KvBytesPerToken(config, kvFormat);
         if (!plan.Fits && kvCapacity > floorCapacity)
         {
             int requestedCapacity = kvCapacity;
@@ -401,7 +415,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
                                         $"staging memcpy={VulkanStagingBuffer.MemcpyMilliseconds / 1000:F1}s/{VulkanStagingBuffer.MemcpyBytes / (1024 * 1024)} MiB (thread-sum), " +
                                         $"bank uploads={VulkanQwen3MoeMoeUpload.BanksMilliseconds / 1000:F1}s, submitter waited {VulkanStagingBuffer.CopyWaitMilliseconds / 1000:F1}s on memcpy and {VulkanBankPrealloc.WaitMilliseconds / 1000:F1}s on bank allocation; {device.MemorySnapshot()}");
             model = new VulkanQwen4ExpTransformerModel(device, gguf, config, core, attnGr.ToArray(), ffnGr.ToArray(), head, moeBundles.ToArray(),
-                ple, pleLayer, owned, hostOnly, gr, groupRms, sigmoidGate, kvCapacity, weightBytes, qsa, hostEmbedding, pleGpu);
+                ple, pleLayer, owned, hostOnly, gr, groupRms, sigmoidGate, kvCapacity, weightBytes, qsa, hostEmbedding, pleGpu, kvStorage);
             model._spvDir = spvDir;
             if (edge0Pack is not null) { model._edge0Pack = edge0Pack; model._edge0Ple = pleFile; edge0Pack = null; pleFile = null; }   // the model owns them now
             if (slots > 0)
