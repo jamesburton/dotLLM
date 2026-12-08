@@ -195,6 +195,12 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
         NoJoin,
         /// <summary>The join waits but the CPU part is dropped (zeroed).</summary>
         DropCpuPart,
+        /// <summary>The leg starts after the GPU waves are submitted (the serial order, on the new thread): bit-identical, but no overlap.</summary>
+        BeginAfterWaves,
+        /// <summary>The caller's <c>finally</c> that joins the leg is deleted.</summary>
+        NoFinally,
+        /// <summary>The join drops the leg's exception instead of rethrowing it.</summary>
+        SwallowLegError,
     }
 
     /// <summary>Test seam: the active overlap mutant.</summary>
@@ -203,7 +209,19 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
     /// <summary>Test seam: the leg thread sleeps this long before computing, so a join that does not wait is observable.</summary>
     internal static int TestLegDelayMs { get; set; }
 
+    /// <summary>Test seam: receives <c>begin-compute</c>, <c>leg-start</c>, <c>leg-end</c>, <c>wave-begin</c>, <c>abandon-join</c> and <c>leg-error-logged</c>, from any thread.</summary>
+    internal static Action<string>? TestTrace { get; set; }
+
+    /// <summary>Test seam: the leg throws inside its thread.</summary>
+    internal static bool TestLegThrow { get; set; }
+
+    /// <summary>Test seam: the GPU side of a split layer throws after the leg has started.</summary>
+    internal static bool TestGpuThrow { get; set; }
+
+    internal static void Trace(string what) => TestTrace?.Invoke(what);
+
     private Thread? _legThread;
+    private volatile bool _disposed;
     private readonly SemaphoreSlim _legGo = new(0), _legDone = new(0);
     private volatile bool _legShutdown;
     private bool _legPending;
@@ -217,13 +235,22 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
     /// Starts <see cref="Compute"/> on the leg's own long-lived thread and returns at once. The inputs (<see cref="EnqueueDownload"/> and the top-k ids)
     /// must already be on the host. Pair with <see cref="EndCompute"/> before anything reads the rows or queues another download.
     /// </summary>
-    internal void BeginCompute(DotLLM.Models.Architectures.MoeLayerWeights moe, nint hostTopkIdx, int seqLen, int firstExpert)
+    /// <param name="moe">The layer's CPU bundle.</param>
+    /// <param name="hostTopkIdx">Pinned host top-k ids.</param>
+    /// <param name="topkCount">Number of ids at <paramref name="hostTopkIdx"/> the caller read (<c>seqLen * topK</c>); must equal what the leg derives.</param>
+    /// <param name="seqLen">Tokens in the call.</param>
+    /// <param name="firstExpert">First expert id the CPU leg owns.</param>
+    internal void BeginCompute(DotLLM.Models.Architectures.MoeLayerWeights moe, nint hostTopkIdx, int topkCount, int seqLen, int firstExpert)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (topkCount != seqLen * moe.NumExpertsPerTok)
+            throw new ArgumentException($"top-k id count {topkCount} != seqLen {seqLen} x topK {moe.NumExpertsPerTok}.", nameof(topkCount));
         AbandonCompute();
         _legThread ??= StartLegThread();
         _legMoe = moe; _legTopk = hostTopkIdx; _legSeqLen = seqLen; _legFirst = firstExpert; _legError = null;
         _legPending = true;
         _legGo.Release();
+        Trace("begin-compute");
     }
 
     private Thread StartLegThread()
@@ -237,10 +264,13 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
                 try
                 {
                     if (TestLegDelayMs > 0) Thread.Sleep(TestLegDelayMs);
+                    Trace("leg-start");
+                    if (TestLegThrow) throw new InvalidOperationException("injected CPU-leg failure");
                     long t0 = Stopwatch.GetTimestamp();
                     var moe = _legMoe!;
                     Compute(moe, new ReadOnlySpan<int>((void*)_legTopk, _legSeqLen * moe.NumExpertsPerTok), _legSeqLen, _legFirst, out _legAssignments);
                     _legMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                    Trace("leg-end");
                 }
                 catch (Exception e) { _legError = e; }
                 _legDone.Release();
@@ -258,7 +288,9 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
         {
             _legDone.Wait();
             _legPending = false;
-            if (_legError is { } e) throw new InvalidOperationException("The CPU leg of a split MoE layer failed.", e);
+            var e = Interlocked.Exchange(ref _legError, null);
+            if (e is not null && TestOverlapMutant != OverlapMutant.SwallowLegError)
+                throw new InvalidOperationException("The CPU leg of a split MoE layer failed.", e);
         }
         legMs = _legMs; assignments = _legAssignments;
         long rowFloats = (long)_legSeqLen * _legMoe!.HiddenSize;
@@ -267,11 +299,17 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
     }
 
     /// <summary>Joins a pending <see cref="BeginCompute"/> without using its rows (an exception unwinding the GPU side must not leave the leg writing buffers that are about to move).</summary>
+    /// <remarks>A leg error that nobody will rethrow (the GPU side is already unwinding with its own exception) is logged once, not dropped.</remarks>
     internal void AbandonCompute()
     {
         if (!_legPending) return;
         _legDone.Wait();
         _legPending = false;
+        if (Interlocked.Exchange(ref _legError, null) is { } e)
+        {
+            Console.Error.WriteLine($"dotllm: the CPU leg of a split MoE layer also failed while another error unwound the layer: {e}");
+            Trace("leg-error-logged");
+        }
     }
 
     /// <summary>
@@ -377,6 +415,8 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
     /// <inheritdoc/>
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
         if (_legThread is not null)
         {
             AbandonCompute();
@@ -385,6 +425,8 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
             _legThread.Join();
             _legThread = null;
         }
+        _legGo.Dispose();
+        _legDone.Dispose();
         ReleaseHostJobs();
         Stream?.Dispose();
         Stream = null;

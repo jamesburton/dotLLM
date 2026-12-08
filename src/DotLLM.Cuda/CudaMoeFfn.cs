@@ -596,14 +596,17 @@ public static unsafe class CudaMoeFfn
         // took as long as the CPU leg: back to back, the layer cost their sum). The sets are disjoint and the add comes after both, so the order
         // of submission cannot change a result. Off (DOTLLM_CUDA_CPU_MOE_OVERLAP=0): the old order, waves first.
         bool overlap = cpuPart && CudaMoeHostExperts.OverlapEnabled;
-        if (overlap)
-            hostExperts.BeginCompute(hostMoe, scratch.HostTopkIdx, seqLen, split);
+        bool lateBegin = overlap && CudaMoeHostExperts.TestOverlapMutant == CudaMoeHostExperts.OverlapMutant.BeginAfterWaves;   // test mutant: the serial order
+        if (overlap && !lateBegin)
+            hostExperts.BeginCompute(hostMoe, scratch.HostTopkIdx, total, seqLen, split);
         try
         {
+            if (CudaMoeHostExperts.TestGpuThrow) throw new InvalidOperationException("injected GPU-side failure");
             int[] offsets = PrepareBuckets(hiddenF32, seqLen, weights, scratch, kernels, stream, topkIdxHost, split);
             for (int begin = 0; begin < split; begin += gpu.WaveExperts)
             {
                 int end = Math.Min(begin + gpu.WaveExperts, split);
+                if (begin == 0) CudaMoeHostExperts.Trace("wave-begin");
                 int slot = gpu.BeginWave(hostMoe, begin, end, offsets, stream);
                 RunBucketedExperts(begin, end, gpu.Gate, gpu.Up, gpu.Down, offsets, weights, scratch, cublasHandle, kernels,
                     stream, packedQ4Projection);
@@ -613,6 +616,8 @@ public static unsafe class CudaMoeFfn
                 scratch.TokenIndices + (nint)((long)total * sizeof(int)), seqLen, hidden, K, stream);
             RunSharedExperts(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, packedQ4Projection);
 
+            if (lateBegin)
+                hostExperts.BeginCompute(hostMoe, scratch.HostTopkIdx, total, seqLen, split);
             if (overlap)
             {
                 var rows = hostExperts.EndCompute(out double legMs, out int assignments);
@@ -629,7 +634,11 @@ public static unsafe class CudaMoeFfn
         }
         finally
         {
-            if (overlap) hostExperts.AbandonCompute();   // an exception on the GPU side must not leave the leg running over buffers the caller reuses
+            if (overlap && CudaMoeHostExperts.TestOverlapMutant != CudaMoeHostExperts.OverlapMutant.NoFinally)
+            {
+                CudaMoeHostExperts.Trace("abandon-join");
+                hostExperts.AbandonCompute();
+            }   // an exception on the GPU side must not leave the leg running over buffers the caller reuses
         }
 
         // Keep the link busy through the next layer's attention: its first waves go now (at most the ring, at most
