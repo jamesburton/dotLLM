@@ -101,6 +101,42 @@ partials), and its grid and GROUP specialisation reorder F32 sums. Speculative /
 plain greedy at depth. `DOTLLM_VULKAN_SPLITKV_PART=f32` restores the previous partial format; it does not restore bit identity.
 Tests that assert spec == plain greedy on Vulkan must stay below the split threshold or compare distributions, not tokens.
 
+### Dense Q8_0: projections are now row-count invariant (#2296)
+
+Greedy speculative output on dense Q8_0 Llama-3.2 also differed because the projections of a multi-row verify were not the decode
+arithmetic. Three causes, all on the multi-row side (one-token decode is unchanged):
+
+1. o_proj and down_proj took the residual-fused MMQ GEMM for any multi-row forward. 2..16 rows now take the multi-column GEMV and a
+   separate residual add.
+2. 5..16 rows (4-draft rounds and up; prompt lookup verifies 9) ran the FP32-activation GEMV. The Q8_1-activation
+   `matmul_q8_0_mmvq_multi` now serves 2..16 rows (`DOTLLM_VK_SMALLROW_Q8_MAX_ROWS`, default 16); 9..16 rows are two dispatches
+   with a column offset (one 16-column pipeline measured 30.0 ms against 17.7 ms for the old path on 1B).
+3. That kernel left `acc += scale * float(dot)` unfused at 4..8 columns on gfx1151 while the decode kernels fuse it. The shader now
+   spells out a `precise` fma.
+
+Gates: `VulkanQ8_0DecodeColumnParityTests` (kernel, 2..16 columns against the single, dual and residual decode kernels) and
+`DenseSmallRowQ8_0BitIdentityTests` (all logits of 2..16-row forwards against one-token decode, Llama-3.2-1B / 3B Q8_0, with one
+attention kernel pinned). **Accepted by James 2026-12-08:** the attention difference below stays and Vulkan speculation stays
+on by default, so greedy speculative text on Vulkan can differ from plain greedy. Not covered:
+
+- **Attention.** 700-token CLI runs still differ by default (split-KV decode against flash verify, above). With
+  `DOTLLM_VULKAN_DISABLE_SPLIT_DECODE=1 DOTLLM_VULKAN_DISABLE_FLASH_ATTENTION=1` on both sides, all 8 speculative arms matched plain
+  (Llama-3.2-1B and 3B Q8_0, 8060S, 2026-12-08). Those switches are a diagnostic, not a serving configuration.
+- **17 rows and above** (`--draft-tokens` / `--lookup-draft` 16 or more) still run the prefill GEMM.
+- **K-quants on the dense host** also verify on FP32 activations against Q8_1 decode rows: Llama-3.2-1B Q4_K_M logits differ by up
+  to 2e-3 per forward with attention pinned. The 700-token text matched in #2091, but rows are not bit-identical.
+- Prompts, or final prefill chunks, of 2..16 tokens now run the decode arithmetic too, so their logits differ slightly from before.
+
+Speed, same session on the 8060S (Llama-3.2 Q8_0, `run --device vulkan --temp 0`, 200 tokens, `decode_tok_s`, 3 alternated rounds,
+median; ranges within 8% of the median except 1B lookup after, 375-439):
+
+| arm | 1B before | 1B after | 3B before | 3B after |
+|---|---|---|---|---|
+| plain | 138.5 | 139.3 | 54.8 | 54.9 |
+| draft (1B Q8_0), K=3 | 92.4 | 105.5 | 63.8 | 76.2 |
+| draft (1B Q4_K_M), K=7 | 108.2 | 124.4 | 93.7 | 104.1 |
+| prompt lookup (self-repeating prompt) | 409.0 | 432.3 | 68.1 | 70.6 |
+
 ## CPU: Q4_K rows are batch-invariant under the row-lane arithmetic (#1927 E3d)
 
 The CPU Q4_K GEMM takes the row-lane kernel (`MatMul.GemmQ4KRowLane8`: 8 output rows per SIMD lane set) for batches of 16 or more
@@ -295,11 +331,32 @@ on all three surfaces.
 
 **When speculation is refused** (`SpeculationSupport`, draft models and prompt lookup; #2030): a recurrent target with no
 state checkpoint, a request with a LoRA adapter on a target that does not claim `IModel.SupportsSpeculativeVerifyWithAdapter` (#2143; claimed by `TransformerModel` and the Qwen3.5 dense hybrid on CPU, Vulkan and CUDA, and by the CPU qwen35moe, LFM2-MoE and Qwen4Exp hosts: their verify and replay forwards run the adapter and the base draft only costs acceptance), and a quantized KV-cache with
-an FP16 window (`--cache-window`; rows that left the window cannot be restored). Each decodes plain and says why.
+an FP16 window (`--cache-window`; rows that left the window cannot be restored), and a target that declares
+`IModel.SpeculationBlocker`, which dense CUDA does (below; with or without an adapter). Each decodes plain and says why.
+
+### Dense CUDA: off by default (#2085)
+
+`CudaTransformerModel` can return a logit row per token (up to 8), but on an RTX 3060 speculation on it changed greedy
+output in 9 of 24 arms. Every draft-model arm, and 3 of 4 prompt-lookup arms, also decoded slower than plain; treat that as
+indicative only (single runs on a host used for functional checks, not benchmarks). A trace of five diverging arms found no sign of a state bug: each flipped between two
+tokens that plain decode separates by 0.016-0.063.
+
+- Q4_K: from 512 cached tokens, one-token decode switches to dense decode v2 and verify does not. With
+  `DOTLLM_CUDA_DENSE_DECODE_V2=0`, two 700-token Q4_K draft arms matched plain.
+- Q8_0: verify rows differ from plain at every depth, including through the KV they wrote. One-token decode reads the
+  weights in place (dp4a); a multi-token forward dequantizes each matrix to F16 and runs cuBLAS. Forcing both onto one
+  projection path restores identity (#2091).
+- F16: the divergence seen with a Q4_K draft was a different bug, fixed in #2295: loading the draft switched the
+  target to FP16 accumulation, because the setting was process-wide. It is now per model.
+
+The flips happen at margins that small, so identity needs bit-identical rows, not closer ones. `DOTLLM_CUDA_SPECULATION=1`
+turns speculation on for development. What has to be fixed first is in #2091. Perplexity scoring still uses the multi-row
+forward.
 
 **Where the draft runs** (`DraftModelLoader`, shared by `run`, `chat` and `serve`; #2064): on the target's device (CPU, the
 same Vulkan device, or the same CUDA ordinal). It runs on the CPU, with a warning, when it is not a dense-host architecture,
-when it is an MLA model on CUDA, or when loading it on the GPU fails. A target that cannot verify drafts loads no draft at all. A draft the size of the
+when it is an MLA model on CUDA, or when loading it on the GPU fails (on CUDA this placement applies only with
+`DOTLLM_CUDA_SPECULATION=1`). A target that cannot verify drafts loads no draft at all. A draft the size of the
 target cannot be faster than plain decode, because it costs one forward per output token; use a much smaller one.
 
 Note: when a draft model is configured, `serve` uses the single-request `TextGenerator`
@@ -318,18 +375,20 @@ Speculative metrics (`acceptance rate`, `drafted`, `accepted`) appear in the sta
 `--lookup-ngram`, default 6, down to 2 tokens) is looked up in earlier context, and the up to `--lookup-draft` (default 8)
 tokens that followed its latest occurrence are proposed. When the match overlaps the suffix (a periodic run) the
 continuation repeats the period. The drafts go through `SpeculativeDecoder`'s verify/accept path unchanged
-(`LookupAndVerify` → shared `Verify`), so greedy output is token-identical to plain decode; a lookup miss is a one-row
-plain step, with no recurrent checkpoint.
+(`LookupAndVerify` → shared `Verify`), so greedy output matches plain decode only where the verify rows are bit-identical to
+decode rows. They are not on Vulkan (attention, [#1926](#vulkan-split-kv-decode-rows-differ-from-verify-rows-1926); from about
+17 keys, so near-ties can flip within the first hundred characters) or on CPU past 2,048 keys (#1927). A lookup miss is a
+one-row plain step, with no recurrent checkpoint.
 
 - **Index** (`PromptLookupDrafter`): a hash chain keyed by the 2-gram ending at each position (`head[bucket]` = latest
   position, `prev[i]` = the previous one in the bucket). Append is O(1); a lookup walks at most 64 candidates newest first
   and confirms each by comparing tokens, so bucket collisions never match. Buffers are pooled and sized once to the KV
   capacity; the decode loop allocates nothing.
 - **When it engages**: greedy requests with no logprobs, no draft model and no MTP round (both take priority), on a backend
-  whose verify forward returns every row's logits (`IModel.MaxAllRowLogitsLength > 1` after `TrySetAllRowLogitsLimit`). CPU,
-  Vulkan and the dense CUDA model qualify. Dense CUDA widens to at most 8 rows, projecting each with its own in-place GEMV
-  (#2030); its Gemma forwards, its MLA models (their K/V cache cannot be rolled back), the CUDA pipeline, the CUDA hybrid
-  hosts and Mamba-3 return one row, so lookup and draft models stay off there. `serve` takes the continuous-batch scheduler offline while it is on, as for a draft model. Settings: `ServerOptions.PromptLookup`; per-request override not yet.
+  whose verify forward returns every row's logits (`IModel.MaxAllRowLogitsLength > 1` after `TrySetAllRowLogitsLimit`) and
+  that declares no `SpeculationBlocker`. CPU and Vulkan qualify. Dense CUDA is off by default (#2085, above); its Gemma
+  forwards, its MLA models (their K/V cache cannot be rolled back), the CUDA pipeline, the CUDA hybrid hosts and Mamba-3
+  return one row, so lookup and draft models stay off there even with the opt-in. `serve` takes the continuous-batch scheduler offline while it is on, as for a draft model. Settings: `ServerOptions.PromptLookup`; per-request override not yet.
 - **Stats**: `speculative_draft_tokens` / `speculative_accepted_tokens` count drafts and accepted drafts only (the round's
   bonus/correction token is the target's own); this now holds for the draft-model loop too.
 
@@ -1716,6 +1775,9 @@ the table was measured on Nano only (Bolt's NVFP4 / IQ2_XXS tables are untouched
 (true of every buffer the model passes today). Why the odd pipelines are slow (register allocation / `lane / NC` store pass) is not established; the workaround makes it moot for 5 and 7.
 
 #### Dense `VulkanTransformerModel`: Q8_0 5..16 rows, Q4_0 / Q5_0 2..16 rows (issue #1420)
+
+Superseded for Q8_0 by [#2296](#dense-q8_0-projections-are-now-row-count-invariant-2296): 5..16 rows use the Q8_1-activation MMVQ,
+and the FP32-activation GEMV measured below is only a fallback. The Q4_0 / Q5_0 part stands.
 
 The Q8_0 Q8_1-activation MMVQ multi GEMV stops at 4 rows, so Llama-3.2-3B Q8_0 jumped from 29 ms (2..4 rows) to 39-40 ms (5..16) on the GEMM, against 19.5 ms for decode.
 5..16 rows now run `MatMulQ8_0GemvMultiKernel` (F32 activations, NR 4), and Q4_0 / Q5_0 the new `matmul_q{4,5}_0_gemv_multi` shaders (from #1420 above) for 2..16 rows.

@@ -472,9 +472,26 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// </summary>
     internal const int MaxLogitRows = 8;
 
+    /// <summary>Whether this model's F16 GEMMs accumulate in FP16 (#2295). Test seam.</summary>
+    internal bool UsesFp16Accumulate => CudaGemm.Uses16F(_cublas.Handle);
+
     private int _allRowLogitsLimit = 1;
     private nint _rowLogitsF16;     // [MaxLogitRows, vocab] F16, allocated by the first multi-row forward
     private bool _lastLogitsOnly;
+
+    /// <summary>Developer opt-in for draft-model and prompt-lookup speculation on this host (#2085):
+    /// <c>DOTLLM_CUDA_SPECULATION=1</c>. Mutable for tests.</summary>
+    internal static bool SpeculationOptIn = Environment.GetEnvironmentVariable("DOTLLM_CUDA_SPECULATION") == "1";
+
+    /// <summary>
+    /// Non-null unless opted in. Measured on an RTX 3060 (#2085): verify rows differ from one-token decode (at every depth with
+    /// Q8_0 weights, whose projections take another path; from 512 cached tokens with Q4_K, where decode switches attention kernel), so near-ties flip and
+    /// greedy output changes.
+    /// </summary>
+    public string? SpeculationBlocker => SpeculationOptIn
+        ? null
+        : "speculation is off on dense CUDA: its verify rows differ from one-token decode, which changes greedy output (#2085); " +
+          "DOTLLM_CUDA_SPECULATION=1 turns it on anyway";
 
     /// <summary>
     /// Longest forward that returns a logit row per token: 1 until a caller widens it with
@@ -1211,7 +1228,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         bool turing = device.ComputeCapabilityMajor == 7 && device.ComputeCapabilityMinor >= 5;
         bool quantizedWeights = weights.Layers.Length > 0
             && weights.Layers[0].QQuantType is not (QuantizationType.F32 or QuantizationType.F16);
-        CudaGemm.ConfigureDefault(
+        CudaGemm.ConfigureDefault(cublas.Handle,
             geForceAmpere && quantizedWeights && config.Architecture != Architecture.BitNet);
 
         // G3: default the tensor-core prefill-attention path on for GeForce Ampere — the
