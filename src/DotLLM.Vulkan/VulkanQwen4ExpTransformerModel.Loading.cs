@@ -422,6 +422,17 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
                     q4.HyperConnectionCount * config.HiddenSize, Qwen4ExpResidencyPlan.PlannedRows(kvCapacity));
             }
 
+            // #2239: the n-gram branch on the device, llama.cpp style: the host copies the needed PACKED table rows before the forward (the table stays a host mapping,
+            // nothing resident), the device decodes them and does the rest. Built whenever the table type has a device row decoder (small: norms, taps, row scratch);
+            // PleDevice decides per sequence whether it is used.
+            VulkanQwen4ExpPleDevice? pleDev = null;
+            if (ple is not null && pleGpu is not null)
+            {
+                string? why = pleFile is not null ? "an Edge0 FP8 table has no device row decoder" : VulkanQwen4ExpPleDevice.Unsupported(ple);
+                if (why is not null) Console.Error.WriteLine($"[dotLLM] qwen4exp PLE stays on the host: {why}.");
+                else pleDev = new VulkanQwen4ExpPleDevice(device, spvDir, ple, pleGpu.MaxRows);
+            }
+
             gr = Qwen4ExpGatedResidualKernel.Create(device, spvDir);
             groupRms = GroupRmsNormF32Kernel.Create(device, spvDir);
             sigmoidGate = GdnPostScanGateF32Kernel.Create(device, spvDir, sigmoidGate: true);
@@ -444,7 +455,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
                                         $"staging memcpy={VulkanStagingBuffer.MemcpyMilliseconds / 1000:F1}s/{VulkanStagingBuffer.MemcpyBytes / (1024 * 1024)} MiB (thread-sum), " +
                                         $"bank uploads={VulkanQwen3MoeMoeUpload.BanksMilliseconds / 1000:F1}s, submitter waited {VulkanStagingBuffer.CopyWaitMilliseconds / 1000:F1}s on memcpy and {VulkanBankPrealloc.WaitMilliseconds / 1000:F1}s on bank allocation; {device.MemorySnapshot()}");
             model = new VulkanQwen4ExpTransformerModel(device, gguf, config, core, attnGr.ToArray(), ffnGr.ToArray(), head, moeBundles.ToArray(),
-                ple, pleLayer, owned, hostOnly, gr, groupRms, sigmoidGate, kvCapacity, weightBytes, qsa, hostEmbedding, pleGpu, kvStorage);
+                ple, pleLayer, owned, hostOnly, gr, groupRms, sigmoidGate, kvCapacity, weightBytes, qsa, hostEmbedding, pleGpu, pleDev, kvStorage);
             model._spvDir = spvDir;
             model._plannedTqBits = tqBits;
             if (edge0Pack is not null) { model._edge0Pack = edge0Pack; model._edge0Ple = pleFile; edge0Pack = null; pleFile = null; }   // the model owns them now
@@ -758,11 +769,16 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
             var d = t[name];
             int inDim = d.Shape[0], outDim = d.Shape[1];
             long count = (long)inDim * outDim;
-            nint w = (nint)NativeMemory.AlignedAlloc((nuint)(count * sizeof(float)), 64);
-            owned.Add(w);
-            Dequantize.ToFloat32(gguf.TensorDataPointer(d), count, d.QuantizationType, new Span<float>((void*)w, checked((int)count)));
+            // #2239: the F32 widening (131 MB for key + value) happens on first use: a device-PLE model (and the GPU-projection model) never calls it.
+            nint w = 0;
             return (input, output, tokens) =>
             {
+                if (w == 0)
+                {
+                    w = (nint)NativeMemory.AlignedAlloc((nuint)(count * sizeof(float)), 64);
+                    owned.Add(w);
+                    Dequantize.ToFloat32(gguf.TensorDataPointer(d), count, d.QuantizationType, new Span<float>((void*)w, checked((int)count)));
+                }
                 fixed (float* x = input) fixed (float* y = output)
                     MatMul.GemmF32((float*)w, x, y, outDim, inDim, tokens);
             };
