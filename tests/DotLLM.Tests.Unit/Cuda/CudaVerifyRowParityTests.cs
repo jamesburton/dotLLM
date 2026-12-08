@@ -136,6 +136,11 @@ public sealed class CudaVerifyRowParityTests(ITestOutputHelper output)
                 actual[rows] = Row(next, 0, vocab);
             }
 
+            // A NaN reference proves nothing either way (and NaN bit patterns differ freely): say which side has it.
+            int nanDecode = expected.Sum(r => r.Count(float.IsNaN)), nanBatch = actual.Sum(r => r.Count(float.IsNaN));
+            if (nanDecode + nanBatch > 0)
+                Assert.Fail($"NaN logits: {nanDecode} in one-token decode, {nanBatch} in the batched run");
+
             var bad = new List<string>();
             for (int i = 0; i <= rows; i++)
             {
