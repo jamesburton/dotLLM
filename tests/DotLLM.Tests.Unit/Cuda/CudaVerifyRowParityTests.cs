@@ -95,7 +95,7 @@ public sealed class CudaVerifyRowParityTests(ITestOutputHelper output)
             using var model = CudaTransformerModel.LoadFromGguf(gguf, config, 0, ptxDir);
             int vocab = config.VocabSize;
             // Gentle (scale 1, small factors): the generator's defaults are sized for tiny test models and overflow these to NaN.
-            using var adapter = lora ? SyntheticLoraAdapters.Dense(config, "dense-style", seed: 11, alpha: 3f, amp: 0.02f) : null;
+            using var adapter = lora ? SyntheticLoraAdapters.Dense(config, "dense-style", seed: 11, alpha: 3f, amp: 0.035f) : null;
             ITensor Run(ReadOnlySpan<int> ids, int[] positions, IKvCache cache) => adapter is null
                 ? model.Forward(ids, positions, -1, cache)
                 : model.Forward(ids, positions, -1, cache, adapter);
