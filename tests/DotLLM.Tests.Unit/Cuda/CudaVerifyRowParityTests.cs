@@ -178,6 +178,9 @@ public sealed class CudaVerifyRowParityTests(ITestOutputHelper output)
             output.WriteLine($"multi-column Q8_0 dispatches in the batch: {q8Multi}");
             if (fixture.EndsWith("-q8", StringComparison.Ordinal))
                 Assert.True(q8Multi > 0, "the multi-column Q8_0 GEMV did not run");
+            // The 1B has every projection wide enough: seven per layer, plus the (tied, Q8_0) LM head.
+            if (fixture == "llama1b-q8")
+                Assert.Equal(7 * config.NumLayers + 1, q8Multi);
             if (deep && v2Decode == 0)
             {
                 // ZLUDA and non-Ampere parts do not run dense decode v2: say so instead of passing vacuously.

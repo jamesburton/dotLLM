@@ -2412,7 +2412,13 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         // the host, so no wider device store is added.
         if (logitRows > 1 && _rowLogitsF16 == 0)
             CudaDriverApi.cuMemAlloc_v2(out _rowLogitsF16, (nuint)((long)MaxLogitRows * vocabSize * h)).ThrowOnError();
-        for (int row = 0; row < logitRows; row++)
+        // A Q8_0 head takes all verify rows in one launch of the decode kernel's template (#2091); the others go row by row.
+        bool headMulti = logitRows > 1 && _exactRows && _weights.OutputOutputDim == vocabSize
+            && CanUseQ8_0Multi(_weights.OutputWeightQuant, _weights.OutputQuantType, _weights.OutputInputDim, logitRows);
+        if (headMulti)
+            Project(_weights.OutputWeightQuant, _weights.OutputQuantType, _weights.OutputWeight,
+                _state.NormOutput, _rowLogitsF16, _weights.OutputOutputDim, _weights.OutputInputDim, logitRows);
+        for (int row = 0; !headMulti && row < logitRows; row++)
         {
             nint rowOut = logitRows == 1 ? _state.LogitsF16 : _rowLogitsF16 + (nint)((long)row * vocabSize * h);
             Project(_weights.OutputWeightQuant, _weights.OutputQuantType, _weights.OutputWeight,
