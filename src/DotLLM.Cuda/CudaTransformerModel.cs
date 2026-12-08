@@ -485,7 +485,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
 
     /// <summary>
     /// Non-null unless opted in. Measured on an RTX 3060 (#2085): verify rows differ from one-token decode (at every depth with
-    /// Q8_0 and F16 weights; from 512 cached tokens with Q4_K, where decode switches attention kernel), so near-ties flip and
+    /// Q8_0 weights, whose projections take another path; from 512 cached tokens with Q4_K, where decode switches attention kernel), so near-ties flip and
     /// greedy output changes.
     /// </summary>
     public string? SpeculationBlocker => SpeculationOptIn
