@@ -275,7 +275,8 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
         var got = Launch(k, stream, dt, 0);
         double rel = RelL2(want, got);
         output.WriteLine($"hd {d} tq{bits} {nH}/{nKv} heads, {rows} rows: relL2 {rel:E3}");
-        Assert.True(rel < 5e-4, $"relL2 {rel:E3}");
+        // Measured on the RTX 3060: worst healthy relL2 2.8e-7 over hd 64/256, tq3/4/8 (fp32 kernel vs double reference). 5e-6 = ~18x margin and ~5 orders below the weakest kernel mutant (relL2 0.9).
+        Assert.True(rel < 5e-6, $"relL2 {rel:E3}");
         Assert.True(got.All(float.IsFinite));
     }
 
@@ -362,7 +363,7 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
             }
         double rel = RelL2(want, got);
         output.WriteLine($"MTP window kernel relL2 {rel:E3}");
-        Assert.True(rel < 5e-4);
+        Assert.True(rel < 5e-6, $"MTP window relL2 {rel:E3}");   // measured 2.8e-7; mutants >= 0.9
         foreach (var (mut, name) in new[] { (1, "K norm"), (2, "V norm in sum"), (3, "head index"), (4, "bit offset") })
         {
             using var q2 = PaddedBuffer.Of(dt.Q);
@@ -467,8 +468,9 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
         var tq4m = Load(rig, ptx); Assert.True(tq4m.ConfigureKvStorageTurboQuant(Tq(4)));
         double rel4 = MeanRel(f16, Run(tq4m, V));
         output.WriteLine($"mean relL2 vs F16: tq8 {healthy:E3}, tq4 {rel4:E3}");
-        Assert.True(healthy < 0.1, $"tq8 deviates from F16 by {healthy:E3}");
-        Assert.True(healthy <= rel4 * 1.0001 || rel4 < 0.1);
+        // Measured mean relL2 vs F16: tq8 6.4e-4, tq4 8.9e-3. 3e-3 = ~5x over tq8, 15x under the weakest host mutant (O after gate, 4.7e-2).
+        Assert.True(healthy < 3e-3, $"tq8 deviates from F16 by {healthy:E3}");
+        Assert.True(healthy < rel4, $"tq8 ({healthy:E3}) must beat tq4 ({rel4:E3})");
         Assert.True(tq8m.TqKvAllocatedBytes > 0);
         // The cache holds codes + norms and nothing else (K/V bytes per token = the layout's, never an F16 figure).
         Assert.Equal(TurboQuantInPlaceSupport.KvBytesPerToken(rig.Config, Tq(8)), tq8m.KvBytesPerToken);
@@ -508,7 +510,8 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
         double rel = MeanRel([.. cpu], Run(tq8m, V));
         double relF16 = MeanRel([.. cpu], Run(Load(rig, ptx), V));
         output.WriteLine($"mean relL2 vs CPU oracle: tq8 {rel:E3}, F16 {relF16:E3}");
-        Assert.True(rel < 0.1);
+        // Measured vs the CPU oracle: tq8 6.4e-4 (F16 1.9e-5). Same 3e-3 bound as the F16 comparison.
+        Assert.True(rel < 3e-3, $"tq8 vs CPU oracle {rel:E3}");
     }
 
     /// <summary>
@@ -755,7 +758,8 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
             Assert.False(tq.CellA.AsSpan().SequenceEqual(tq.CellB) && tq.NormA.AsSpan().SequenceEqual(tq.NormB), "a different token wrote the same cell: the rollback test is vacuous");
             double healthy = RelL2(f16.LogitsA, tq.LogitsA);
             output.WriteLine($"tq8 head vs F16 head: relL2 {healthy:E3}");
-            Assert.True(healthy < 0.1, $"the tq8 head deviates from the F16 head by {healthy:E3}");
+            // Measured 5.8e-4; the K-signs mutant is 3.8e-2.
+            Assert.True(healthy < 3e-3, $"the tq8 head deviates from the F16 head by {healthy:E3}");
 
             // Mutants: a rewritten cell keeping its old norm, and K cells encoded with the V signs.
             var keep = Round(8, CudaQwen3MoeHybridTransformerModel.Q4Mutant.TqMtpKeepOldNorm);
