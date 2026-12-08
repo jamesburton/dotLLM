@@ -99,9 +99,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     {
         if (!CanRunTurboQuantKv(kv)) return false;
         if (_q4eTq is { } cur && cur.Matches(kv)) return true;
-        if (_f16KCache is not null || _mtpTqStatesLive > 0)
+        if (KvInUse)
             throw new InvalidOperationException(
-                "Qwen4Exp CUDA: the K/V storage (or an MTP state) already exists in another format; a different TurboQuant request cannot be applied after first use. Create a new model instance.");
+                "Qwen4Exp CUDA: the K/V storage (a cache handle, or an MTP state) already exists in another format; a different TurboQuant request cannot be applied after first use. Create a new model instance.");
         _context.MakeCurrent();
         _q4eTq?.Dispose();
         _q4eTq = new Q4eTqState(kv, Config.HeadDim, Config.NumKvHeads, b => { AdmitDeviceGrowth(b, "TurboQuant codec constants"); return AllocDevice(b); }, p => CudaDriverApi.cuMemFree_v2(p));
