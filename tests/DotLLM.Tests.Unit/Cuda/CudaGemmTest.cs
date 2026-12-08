@@ -88,9 +88,9 @@ public sealed class CudaGemmTest : IDisposable
             ushort[] after = Run(_cublas!);
             ushort[] otherRow = Run(other);
 
+            Assert.Equal(before, after);   // the behaviour first: this model's output bits are unmoved
             Assert.True(CudaGemm.Uses16F(other.Handle));
             Assert.False(CudaGemm.Uses16F(_cublas!.Handle));
-            Assert.Equal(before, after);
             int differing = before.Zip(otherRow, (a, b) => a == b ? 0 : 1).Sum();
             _out.WriteLine($"m={m}: FP16 accumulation differs from FP32 in {differing} of {before.Length} outputs");
             Assert.True(differing > 0, "FP16 accumulation produced the same bits: the test could not see a flipped flag");
