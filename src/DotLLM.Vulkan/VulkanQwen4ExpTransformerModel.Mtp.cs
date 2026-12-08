@@ -459,9 +459,11 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
         // #820: only what is NOT resident yet counts. The per-forward scratch (DOTLLM_VK_PLANNED_ROWS) is allocated at load and is already in
         // `live`; the old estimate added a flat 1 GiB for it again (and KV at full capacity without the indexer), which alone made the 79 GiB
         // UD-Q4_K_XL decline a head that measured +2.08 GiB in total.
-        double kvBytesPerElement = KvElementBytes(InstanceKvStorage);
+        double kvBytesPerElement = KvElementBytes(InstanceKvStorage, _tqConst?.Layout);
         long context = Qwen4ExpResidencyPlan.ContextBytes(Config, _kvCapacity, kvBytesPerElement, IndexerRawF16);
-        long headKv = 2L * _kvCapacity * Config.NumKvHeads * Config.HeadDim * sizeof(float);   // the head's own one-layer F32 K/V (CreateMtpState)
+        // the head's own one-layer K/V (CreateMtpState): the trunk's TurboQuant codec, F16 (D6, PRECISION.md Q9), or F32 only for an explicit F32 baseline
+        double headElemBytes = _tqConst is not null ? KvElementBytes(VulkanKvStorage.Tq, _tqConst.Layout) : InstanceKvStorage == VulkanKvStorage.F32 ? 4.0 : 2.0;
+        long headKv = (long)(2.0 * _kvCapacity * Config.NumKvHeads * Config.HeadDim * headElemBytes);
         long absorb = (long)AbsorbChunk * _streams * _hidden * 4 * 8;
         var est = new Qwen4ExpMtpAttachEstimate(live, headBytes, context + headKv, absorb, others, local);
         bool trace = Environment.GetEnvironmentVariable("DOTLLM_MTP_TRACE") == "1" || Environment.GetEnvironmentVariable("DOTLLM_VULKAN_MEM_TRACE") == "1";
@@ -526,7 +528,27 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     {
         if (_mtp is not { } h) return null;
         int len = Math.Min(maxSequenceLength, _kvCapacity);
-        return new VulkanQwen4ExpMtpState(_device, h.Core.Q4CreateKvCache(len), _streams * _hidden, len);
+        return new VulkanQwen4ExpMtpState(_device, CreateHeadKvCache(h, len), _streams * _hidden, len);
+    }
+
+    /// <summary>
+    /// The head's own one-layer K/V cache (eager, never grows). Same format family as the trunk: the trunk's TurboQuant codec (bits, norm format and both
+    /// seeds, #2299; the head has the trunk's head dim and KV head count, checked), else F16 (D6, PRECISION.md Q9: no F32 K/V on a hot path), or F32 only
+    /// when the instance is explicitly F32 (the A/B baseline). Rollback is a length change in every format: rows past it are overwritten by the next write.
+    /// </summary>
+    private VulkanNemotronHKvCache CreateHeadKvCache(MtpHead h, int len)
+    {
+        if (_tqConst is { } tq)
+        {
+            var hl = h.Core.Config;
+            if (hl.NumKvHeads != tq.Layout.NumKvHeads || hl.HeadDim != tq.Layout.HeadDim)
+                throw new NotSupportedException($"The MTP head has {hl.NumKvHeads} KV heads x {hl.HeadDim}; the trunk's TurboQuant layout is {tq.Layout.NumKvHeads} x {tq.Layout.HeadDim}.");
+            h.Core.Q4EnsureTurboQuantKernels(tq.Layout);
+            return h.Core.Q4CreateKvCache(len, tq);
+        }
+        if (InstanceKvStorage == VulkanKvStorage.F32) return h.Core.Q4CreateKvCache(len);
+        h.Core.Q4EnsureF16HeadKernels();
+        return h.Core.Q4CreateKvCache(len, VulkanKvStorage.F16);
     }
 
     private VulkanQwen4ExpMtpState? RequireMtpState(IMtpState? state)

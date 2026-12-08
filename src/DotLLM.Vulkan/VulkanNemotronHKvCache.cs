@@ -238,6 +238,15 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
     private readonly int _elemBytes;
     private readonly long _rowBytes;   // bytes of one cached position's K (or V) row of one layer
     private readonly bool _lazy;
+
+    // TurboQuant storage (#2299): _keys / _values hold the packed codes (+ one guard word at the end of each layer buffer), these hold the norms and the codec
+    // constants. Codes and norms are position-indexed and every head vector is self-contained, so a rollback is a length change like every other format.
+    private readonly TurboQuantLayout? _tq;
+    private readonly VulkanTqConstants? _tqConst;
+    private readonly VulkanDevice.Buffer[]? _keyNorms;
+    private readonly VulkanDevice.Buffer[]? _valueNorms;
+    private readonly VulkanDevice.Buffer? _tqCentroids, _tqSignsK, _tqSignsV;
+    private readonly long _normRowBytes;   // TurboQuant: norm bytes of one position (numKvHeads x NormBytes); 0 otherwise
     private int _allocLength;
     private int _currentLength;
     private bool _disposed;
@@ -273,11 +282,56 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
     /// <summary>Positions the device buffers can hold right now (equals <see cref="MaxLength"/> unless the cache is lazy).</summary>
     public int AllocatedLength => _allocLength;
 
-    /// <summary>Device bytes currently held by the K/V buffers.</summary>
-    public long AllocatedBytes => 2L * _attentionLayerCount * _allocLength * _rowBytes;
+    /// <summary>Device bytes currently held by the K/V buffers (TurboQuant: codes, guard words and norms).</summary>
+    public long AllocatedBytes => 2L * _attentionLayerCount * (_allocLength * (_rowBytes + _normRowBytes) + (_tq is null ? 0 : GuardBytes));
 
-    /// <summary>Device bytes per cached position across all layers (K and V).</summary>
-    public long BytesPerPosition => 2L * _attentionLayerCount * _rowBytes;
+    /// <summary>Device bytes per cached position across all layers (K and V; TurboQuant: codes plus norms, the guard word is a fixed per-layer cost).</summary>
+    public long BytesPerPosition => 2L * _attentionLayerCount * (_rowBytes + _normRowBytes);
+
+    private const int GuardBytes = 4;
+
+    /// <summary>The TurboQuant layout of a <see cref="VulkanKvStorage.Tq"/> cache; null for every other storage.</summary>
+    public TurboQuantLayout? TurboQuantLayout => _tq;
+
+    /// <summary>The codec constants of a TurboQuant cache (null otherwise).</summary>
+    internal VulkanTqConstants? TqConstants => _tqConst;
+
+    /// <summary>The norm and centroid buffers a <c>_kvtq</c> attention twin binds for the (absolute) layer.</summary>
+    internal Kernels.TqKvOperands TqOperands(int absoluteLayerIndex)
+    {
+        RequireTq();
+        int slot = RequireSlot(absoluteLayerIndex);
+        return new(_keyNorms![slot], _valueNorms![slot], _tqCentroids!);
+    }
+
+    /// <summary>K rotation signs (the query is rotated with these, <c>tq_rotate_q</c>).</summary>
+    internal VulkanDevice.Buffer TqSignsK { get { RequireTq(); return _tqSignsK!; } }
+
+    /// <summary>V rotation signs (the output is rotated back with these, <c>tq_rotate_o</c>).</summary>
+    internal VulkanDevice.Buffer TqSignsV { get { RequireTq(); return _tqSignsV!; } }
+
+    private void RequireTq()
+    {
+        if (_tq is null) throw new InvalidOperationException($"This KV cache stores {_storage}, not TurboQuant.");
+    }
+
+    /// <summary>Test hook: the stored code words of an attention layer side (<c>CodeUintsPerVec</c> per head vector, then the guard word).</summary>
+    internal void DownloadTqCodes(int absoluteLayerIndex, bool values, Span<uint> destination)
+    {
+        RequireTq();
+        var tmp = new float[destination.Length];
+        _device.Download((values ? _values : _keys)[RequireSlot(absoluteLayerIndex)], tmp);
+        System.Runtime.InteropServices.MemoryMarshal.Cast<float, uint>(tmp.AsSpan()).CopyTo(destination);
+    }
+
+    /// <summary>Test hook: the stored norm bytes of an attention layer side, in the layout's norm format.</summary>
+    internal void DownloadTqNormBytes(int absoluteLayerIndex, bool values, Span<byte> destination)
+    {
+        RequireTq();
+        var tmp = new float[(destination.Length + 3) / 4];
+        _device.Download((values ? _valueNorms! : _keyNorms!)[RequireSlot(absoluteLayerIndex)], tmp.AsSpan());
+        System.Runtime.InteropServices.MemoryMarshal.AsBytes(tmp.AsSpan())[..destination.Length].CopyTo(destination);
+    }
 
     /// <inheritdoc/>
     public int CurrentLength => _currentLength;
@@ -303,6 +357,24 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
     public VulkanNemotronHKvCache(VulkanDevice device, int[] kvSlotForLayer, int attentionLayerCount,
         int numKvHeads, int headDim, int maxSeqLen, VulkanKvStorage storage = VulkanKvStorage.F32, bool lazy = false,
         int growthLimit = 0)
+        : this(device, kvSlotForLayer, attentionLayerCount, numKvHeads, headDim, maxSeqLen, storage, lazy, growthLimit, tqConst: null)
+    {
+    }
+
+    /// <summary>
+    /// Creates an in-place TurboQuant cache (#2299): per attention layer the packed codes (plus one guard word) and the norms of K and V in
+    /// <paramref name="tq"/>'s layout, and the codec's centroids and sign vectors (K and V seeds differ). Rows are written by
+    /// <see cref="Kernels.TurboQuantEncodeF32Kernel"/> and read in place, in code space, by the <c>_kvtq</c> attention twins; the same lazy growth,
+    /// snapshot and rollback rules as the other formats apply. Bytes per position and layer: <c>2 x numKvHeads x (4 x CodeUintsPerVec + NormBytes)</c>.
+    /// </summary>
+    internal VulkanNemotronHKvCache(VulkanDevice device, int[] kvSlotForLayer, int attentionLayerCount,
+        int numKvHeads, int headDim, int maxSeqLen, VulkanTqConstants tq, bool lazy = false, int growthLimit = 0)
+        : this(device, kvSlotForLayer, attentionLayerCount, numKvHeads, headDim, maxSeqLen, VulkanKvStorage.Tq, lazy, growthLimit, tq)
+    {
+    }
+
+    private VulkanNemotronHKvCache(VulkanDevice device, int[] kvSlotForLayer, int attentionLayerCount,
+        int numKvHeads, int headDim, int maxSeqLen, VulkanKvStorage storage, bool lazy, int growthLimit, VulkanTqConstants? tqConst)
     {
         ArgumentNullException.ThrowIfNull(device);
         ArgumentNullException.ThrowIfNull(kvSlotForLayer);
@@ -320,27 +392,88 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
         _growthLimit = Math.Max(maxSeqLen, growthLimit);
         _kvStride = numKvHeads * headDim;
         _storage = storage;
-        if (storage is not (VulkanKvStorage.F32 or VulkanKvStorage.F16 or VulkanKvStorage.Q8_0))
-            throw new ArgumentException($"The hybrid KV cache stores F32, F16 or Q8_0 rows, not {storage}.", nameof(storage));
-        _elemBytes = storage == VulkanKvStorage.Q8_0 ? 0 : storage.ElementBytes();
-        _rowBytes = storage.RowBytes(_kvStride);   // Q8_0: throws unless the row is a multiple of 32 elements
+        if (storage == VulkanKvStorage.Tq)
+        {
+            if (tqConst is null) throw new ArgumentException("A TurboQuant KV cache needs its codec constants.", nameof(tqConst));
+            var l = tqConst.Layout;
+            if (l.HeadDim != headDim || l.NumKvHeads != numKvHeads) throw new ArgumentException("TurboQuant layout geometry mismatch.", nameof(tqConst));
+            Kernels.TqKvTwin.Require(VulkanKvStorage.Tq, l);
+            // Two F16 / BF16 norms share a word and the encode owns one half per workgroup: with an odd head count a position would share a word with its
+            // neighbour, so a rewritten (rolled-back) position and a kept one could race. The qwen4exp geometry (2 KV heads) never does; refuse the rest.
+            if (l.NormBytes < 4 && (numKvHeads & 1) != 0)
+                throw new NotSupportedException("A TurboQuant KV cache with 2-byte norms needs an even KV head count (a position's norms must fill whole words).");
+            _tq = l; _tqConst = tqConst;
+            _elemBytes = 0;
+            _rowBytes = (long)numKvHeads * l.CodeUintsPerVec * sizeof(uint);
+            _normRowBytes = (long)numKvHeads * l.NormBytes;
+        }
+        else
+        {
+            if (storage is not (VulkanKvStorage.F32 or VulkanKvStorage.F16 or VulkanKvStorage.Q8_0))
+                throw new ArgumentException($"The hybrid KV cache stores F32, F16 or Q8_0 rows, not {storage}.", nameof(storage));
+            _elemBytes = storage == VulkanKvStorage.Q8_0 ? 0 : storage.ElementBytes();
+            _rowBytes = storage.RowBytes(_kvStride);   // Q8_0: throws unless the row is a multiple of 32 elements
+        }
         _lazy = lazy;
         if (storage == VulkanKvStorage.F16 && (_kvStride & 1) != 0)
             throw new ArgumentException("An F16 KV cache needs an even row width.", nameof(numKvHeads));
 
         _keys = new VulkanDevice.Buffer[attentionLayerCount];
         _values = new VulkanDevice.Buffer[attentionLayerCount];
+        if (_tq is not null)
+        {
+            _keyNorms = new VulkanDevice.Buffer[attentionLayerCount];
+            _valueNorms = new VulkanDevice.Buffer[attentionLayerCount];
+            try
+            {
+                _tqCentroids = device.Allocate((long)tqConst!.Centroids.Length * sizeof(float));
+                _tqSignsK = device.Allocate((long)headDim * sizeof(float));
+                _tqSignsV = device.Allocate((long)headDim * sizeof(float));
+                device.Upload(tqConst.Centroids, _tqCentroids);
+                device.Upload(tqConst.SignsK, _tqSignsK);
+                device.Upload(tqConst.SignsV, _tqSignsV);
+            }
+            catch { DisposeTqConstants(); throw; }
+        }
 
         if (attentionLayerCount == 0) { _allocLength = maxSeqLen; return; }
         if (lazy) return;
 
-        long bytesPerLayer = (long)maxSeqLen * _rowBytes;
-        for (int i = 0; i < attentionLayerCount; i++)
+        try
         {
-            _keys[i] = device.AllocateDeviceLocal(bytesPerLayer);
-            _values[i] = device.AllocateDeviceLocal(bytesPerLayer);
+            for (int i = 0; i < attentionLayerCount; i++) AllocateLayer(i, maxSeqLen);
         }
+        catch { Dispose(); throw; }
         _allocLength = maxSeqLen;
+    }
+
+    private void DisposeTqConstants() { _tqCentroids?.Dispose(); _tqSignsK?.Dispose(); _tqSignsV?.Dispose(); }
+
+    /// <summary>Allocates one layer's K and V (and TurboQuant norm) buffers for <paramref name="positions"/>; TurboQuant guard words are zeroed.</summary>
+    private void AllocateLayer(int i, int positions)
+    {
+        var (k, v, kn, vn) = NewLayerBuffers(positions);
+        _keys[i] = k; _values[i] = v;
+        if (_tq is not null) { _keyNorms![i] = kn!; _valueNorms![i] = vn!; }
+    }
+
+    private (VulkanDevice.Buffer K, VulkanDevice.Buffer V, VulkanDevice.Buffer? KN, VulkanDevice.Buffer? VN) NewLayerBuffers(int positions)
+    {
+        var made = new List<VulkanDevice.Buffer>(4);
+        try
+        {
+            long codeBytes = (long)positions * _rowBytes + (_tq is null ? 0 : GuardBytes);
+            var k = _device.AllocateDeviceLocal(codeBytes); made.Add(k);
+            var v = _device.AllocateDeviceLocal(codeBytes); made.Add(v);
+            if (_tq is null) return (k, v, null, null);
+            long normBytes = Kernels.TqKvTwin.NormBufferBytes((long)positions * _numKvHeads, _tq.Value.Norm);
+            var kn = _device.AllocateDeviceLocal(normBytes); made.Add(kn);
+            var vn = _device.AllocateDeviceLocal(normBytes); made.Add(vn);
+            // The guard word is only ever read for bits shifted out of a code, but a read of uninitialised memory is not a contract: zero it.
+            _device.FillBufferSynchronous(k, 0u); _device.FillBufferSynchronous(v, 0u);
+            return (k, v, kn, vn);
+        }
+        catch { foreach (var b in made) b.Dispose(); throw; }
     }
 
     /// <summary>
@@ -422,9 +555,9 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
     /// </summary>
     private bool AdmitEagerGrowth(int newLength)
     {
-        long perLayerNew = 2L * newLength * _rowBytes;
+        long perLayerNew = 2L * newLength * (_rowBytes + _normRowBytes);
         // Net growth once every layer is swapped, plus one layer's new buffers alive while its old ones are still held.
-        long required = 2L * _attentionLayerCount * (newLength - _allocLength) * _rowBytes + perLayerNew;
+        long required = 2L * _attentionLayerCount * (newLength - _allocLength) * (_rowBytes + _normRowBytes) + perLayerNew;
         long capacity = _device.ResidentCapacityBytes();
         long other = 0;
         try { other = _device.ReadOtherProcessPressure()?.OtherBytes ?? 0; } catch (Exception) { /* diagnostics only */ }
@@ -487,14 +620,11 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
 
     private void GrowTo(int newLength)
     {
-        long newBytes = (long)newLength * _rowBytes;
         ulong keep = (ulong)_currentLength * (ulong)_rowBytes;
+        ulong keepNorm = (ulong)_currentLength * (ulong)_normRowBytes;   // TurboQuant: whole words (even KV head count, checked at construction)
         for (int i = 0; i < _attentionLayerCount; i++)
         {
-            var nk = _device.AllocateDeviceLocal(newBytes);
-            VulkanDevice.Buffer nv;
-            try { nv = _device.AllocateDeviceLocal(newBytes); }
-            catch { nk.Dispose(); throw; }
+            var (nk, nv, nkn, nvn) = NewLayerBuffers(newLength);   // the TurboQuant guard word is zeroed at the NEW end, never copied from the old one
             if (keep > 0 && _keys[i] is not null)
             {
                 using var ctx = _device.CreateSubmitContext();
@@ -504,6 +634,12 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
                 var region = new VkBufferCopy { srcOffset = 0, dstOffset = 0, size = keep };
                 VulkanApi.vkCmdCopyBuffer(cmdBuf, _keys[i].Handle, nk.Handle, 1, region);
                 VulkanApi.vkCmdCopyBuffer(cmdBuf, _values[i].Handle, nv.Handle, 1, region);
+                if (_tq is not null && keepNorm > 0)
+                {
+                    var nregion = new VkBufferCopy { srcOffset = 0, dstOffset = 0, size = keepNorm };
+                    VulkanApi.vkCmdCopyBuffer(cmdBuf, _keyNorms![i].Handle, nkn!.Handle, 1, nregion);
+                    VulkanApi.vkCmdCopyBuffer(cmdBuf, _valueNorms![i].Handle, nvn!.Handle, 1, nregion);
+                }
                 Kernels.KernelSupport.TransferToComputeBarrier(cmdBuf);
                 ctx.SubmitAndWait();
             }
@@ -511,6 +647,11 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
             _values[i]?.Dispose();
             _keys[i] = nk;
             _values[i] = nv;
+            if (_tq is not null)
+            {
+                _keyNorms![i]?.Dispose(); _valueNorms![i]?.Dispose();
+                _keyNorms[i] = nkn!; _valueNorms[i] = nvn!;
+            }
 
             // Per layer, so a later layer's failed allocation still leaves the epoch past the handles freed so far.
             Interlocked.Increment(ref s_bufferEpoch);
@@ -562,7 +703,7 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
         nint cmdBuf,
         VulkanDevice.Buffer kDev, VulkanDevice.Buffer vDev,
         ReadOnlySpan<int> positions, int seqLen, int absoluteLayerIndex,
-        Kernels.IVulkanKvF16Writer? f16Writer = null)
+        Kernels.IVulkanKvF16Writer? f16Writer = null, Kernels.TurboQuantEncodeF32Kernel? tqWriter = null)
     {
         if (positions.Length != seqLen)
             throw new ArgumentException("positions.Length must equal seqLen", nameof(positions));
@@ -572,6 +713,20 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
         int maxPos = ValidateAndFindMaxPos(positions, seqLen);
         bool contiguous = IsContiguousAscending(positions);
 
+        if (_storage == VulkanKvStorage.Tq)
+        {
+            // TurboQuant rows (#2299) are encoded on the device from the F32 projections (AFTER every LoRA delta: the caller passes the final K / V), K with
+            // the K signs and V with the V signs (a different seed). The encode owns its head vectors' words; positions must be contiguous.
+            if (!contiguous || tqWriter is null)
+                throw new InvalidOperationException("A TurboQuant KV cache is written by the encode kernel from contiguous positions only; pass the writer.");
+            var l = _tq!.Value;
+            tqWriter.Record(cmdBuf, kDev, _tqCentroids!, _tqSignsK!, _keys[slot], _keyNorms![slot],
+                seqLen, l.HeadDim, l.NumKvHeads, l.MseBits, l.CodeUintsPerVec, positions[0], _tqConst!.InvSqrtD, l.Norm);
+            tqWriter.Record(cmdBuf, vDev, _tqCentroids!, _tqSignsV!, _values[slot], _valueNorms![slot],
+                seqLen, l.HeadDim, l.NumKvHeads, l.MseBits, l.CodeUintsPerVec, positions[0], _tqConst.InvSqrtD, l.Norm);
+            if (maxPos + 1 > _currentLength) _currentLength = maxPos + 1;
+            return;
+        }
         if (_storage == VulkanKvStorage.F16)
         {
             // The F32 rows the projections produced are converted on the device; there is no copy-engine path for F16.
@@ -726,7 +881,9 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if ((uint)length > (uint)_currentLength || length == 0) throw new ArgumentOutOfRangeException(nameof(length));
-        var copy = new VulkanNemotronHKvCache(_device, _kvSlotForLayer, _attentionLayerCount, _numKvHeads, _headDim, length, _storage);
+        var copy = _tqConst is not null
+            ? new VulkanNemotronHKvCache(_device, _kvSlotForLayer, _attentionLayerCount, _numKvHeads, _headDim, length, _tqConst)
+            : new VulkanNemotronHKvCache(_device, _kvSlotForLayer, _attentionLayerCount, _numKvHeads, _headDim, length, _storage);
         copy.CopyPrefixFrom(this, length);
         copy._currentLength = length;
         copy._loraOwner = _loraOwner;
@@ -743,6 +900,9 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (length > _maxSeqLen) throw new ArgumentOutOfRangeException(nameof(length));
         if (source._storage != _storage) throw new ArgumentException("KV storage mismatch.", nameof(source));
+        // Codes from another seed, bit width, norm format or centroid table decode to plausible garbage: refuse, never copy them.
+        if (_tqConst is not null && !_tqConst.SameCodec(source._tqConst))
+            throw new ArgumentException("TurboQuant codec mismatch (bits, norm format, centroids or rotation seeds differ): the stored codes cannot be read by this cache.", nameof(source));
         EnsureCapacity(length);   // lazy destinations only grow here; the caller drops its descriptor caches when it restores into one
         CopyPrefixFrom(source, length);
         _currentLength = length;
@@ -752,10 +912,12 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
 
     private void CopyPrefixFrom(VulkanNemotronHKvCache source, int length)
     {
-        if (source._attentionLayerCount != _attentionLayerCount || source._kvStride != _kvStride || source._rowBytes != _rowBytes)
+        if (source._attentionLayerCount != _attentionLayerCount || source._kvStride != _kvStride || source._rowBytes != _rowBytes
+            || source._normRowBytes != _normRowBytes)
             throw new ArgumentException("KV cache geometry mismatch.", nameof(source));
         if (_attentionLayerCount == 0 || length == 0) return;
         ulong bytes = (ulong)length * (ulong)_rowBytes;
+        ulong normBytes = (ulong)length * (ulong)_normRowBytes;
         using var ctx = _device.CreateSubmitContext();
         ctx.Begin();
         nint cmdBuf = ctx.CommandBuffer;
@@ -765,6 +927,12 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
         {
             Interop.VulkanApi.vkCmdCopyBuffer(cmdBuf, source._keys[i].Handle, _keys[i].Handle, 1, region);
             Interop.VulkanApi.vkCmdCopyBuffer(cmdBuf, source._values[i].Handle, _values[i].Handle, 1, region);
+            if (_tq is not null)
+            {
+                var nregion = new Interop.VkBufferCopy { srcOffset = 0, dstOffset = 0, size = normBytes };
+                Interop.VulkanApi.vkCmdCopyBuffer(cmdBuf, source._keyNorms![i].Handle, _keyNorms![i].Handle, 1, nregion);
+                Interop.VulkanApi.vkCmdCopyBuffer(cmdBuf, source._valueNorms![i].Handle, _valueNorms![i].Handle, 1, nregion);
+            }
         }
         Kernels.KernelSupport.TransferToComputeBarrier(cmdBuf);
         ctx.SubmitAndWait();
@@ -782,7 +950,27 @@ public sealed class VulkanNemotronHKvCache : IKvCache, IKvLengthRollback
         {
             _keys[i]?.Dispose();
             _values[i]?.Dispose();
+            _keyNorms?[i]?.Dispose();
+            _valueNorms?[i]?.Dispose();
         }
+        DisposeTqConstants();
         Interlocked.Increment(ref s_bufferEpoch);
     }
+}
+
+/// <summary>
+/// The codec constants of an in-place TurboQuant cache on the Vulkan qwen4exp host (#2299): layout, centroids (already scaled by 1/sqrt(d)), the K and V
+/// rotation sign vectors (distinct seeds) and the exact 1/sqrt(headDim). The Vulkan project does not depend on the Engine codec, so the caller supplies them.
+/// </summary>
+/// <param name="Layout">Code and norm layout.</param>
+/// <param name="Centroids">The <c>2^mseBits</c> centroids.</param>
+/// <param name="SignsK">K rotation signs (+-1).</param>
+/// <param name="SignsV">V rotation signs (+-1).</param>
+/// <param name="InvSqrtD">The codec's 1/sqrt(headDim).</param>
+internal sealed record VulkanTqConstants(TurboQuantLayout Layout, float[] Centroids, float[] SignsK, float[] SignsV, float InvSqrtD)
+{
+    /// <summary>True when <paramref name="other"/> encodes and decodes identically: same layout, centroids, both sign vectors and scale.</summary>
+    public bool SameCodec(VulkanTqConstants? other)
+        => other is not null && Layout == other.Layout && InvSqrtD == other.InvSqrtD
+           && Centroids.AsSpan().SequenceEqual(other.Centroids) && SignsK.AsSpan().SequenceEqual(other.SignsK) && SignsV.AsSpan().SequenceEqual(other.SignsV);
 }
