@@ -116,7 +116,8 @@ arithmetic. Three causes, all on the multi-row side (one-token decode is unchang
 
 Gates: `VulkanQ8_0DecodeColumnParityTests` (kernel, 2..16 columns against the single, dual and residual decode kernels) and
 `DenseSmallRowQ8_0BitIdentityTests` (all logits of 2..16-row forwards against one-token decode, Llama-3.2-1B / 3B Q8_0, with one
-attention kernel pinned). Not covered:
+attention kernel pinned). **Accepted by James 2026-12-08:** the attention difference below stays and Vulkan speculation stays
+on by default, so greedy speculative text on Vulkan can differ from plain greedy. Not covered:
 
 - **Attention.** 700-token CLI runs still differ by default (split-KV decode against flash verify, above). With
   `DOTLLM_VULKAN_DISABLE_SPLIT_DECODE=1 DOTLLM_VULKAN_DISABLE_FLASH_ATTENTION=1` on both sides, all 8 speculative arms matched plain
