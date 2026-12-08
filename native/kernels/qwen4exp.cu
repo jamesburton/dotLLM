@@ -850,3 +850,138 @@ extern "C" __global__ void __launch_bounds__(128) q4e_dense_window_attention(
         out[((size_t)tok * nH + h) * d + c] = acc / sum;
     }
 }
+
+// ───────────────────────────── TurboQuant K/V in place (#2299, CUDA track) ─────────────────────────────
+// The QSA K/V cache of a TurboQuant run holds, per (position, kv head) head vector, `bits`-bit Lloyd-Max codes packed LSB-first at a stride of cuv 32-bit words
+// ([position, kvHead, cuv] words; a trailing zero guard word per layer) and one F16 norm ([position, kvHead]). The attention here reads those codes in code space
+// (CLAUDE.md rule 2: nothing is expanded into a wider copy): the caller has rotated q into K code space (tq_rotate_q_f32, K signs) and rotates the returned
+// code-space output back with the V signs (tq_rotate_o_f32) BEFORE the sigmoid gate.
+//   score_j = n_k[j] * scale * sum_c q~_c * centroid[code_k[j][c]]        (the K norm scales the finished dot)
+//   a~     = sum_j (p_j * n_v[j]) * centroid[code_v[j][c]] / sum_j p_j     (the V norm folds into the weight AFTER the softmax sum took the raw weight)
+// This is the scalar twin: one (row, head) per block, 128 threads, F32 softmax; the speed twins (grouped gather) are a later step.
+// mutant (test seam, 0 in production): 1 = K norm dropped, 2 = V norm folded into the softmax sum as well, 3 = KV head h % nKV instead of h / G,
+// 4 = code bit offset off by one, 5 = key position i instead of the selected block's position (sparse rows).
+__device__ __forceinline__ unsigned q4e_tq_code(const unsigned* __restrict__ w, int c, int bits, int mutant)
+{
+    const unsigned p = (unsigned)c * (unsigned)bits + (mutant == 4 ? 1u : 0u);
+    const unsigned wi = p >> 5, bo = p & 31u;
+    unsigned v = w[wi] >> bo;
+    if (bo + (unsigned)bits > 32u) v |= w[wi + 1] << (32u - bo);
+    return v & ((1u << bits) - 1u);
+}
+
+extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention_tq(
+    const float* __restrict__ q,            // [T, nH, d] F32, ALREADY rotated into K code space
+    const unsigned* __restrict__ kCodes,    // [maxLen, nKV, cuv]
+    const unsigned* __restrict__ vCodes,
+    const __half* __restrict__ kNorm,       // [maxLen, nKV]
+    const __half* __restrict__ vNorm,
+    const float* __restrict__ centroids,    // [1 << bits], scaled by 1/sqrt(d)
+    const int* __restrict__ sel,            // [rows, budgetBlocks]
+    const int* __restrict__ positions,
+    float* __restrict__ out,                // [T, nH, d] code-space (V rotation still pending)
+    int row0, int nH, int nKV, int d, int bs, int budgetBlocks, float scale, int bits, int cuv, int mutant)
+{
+    float* sm = q4e_smem();
+    const int r = blockIdx.x, tok = row0 + r, h = blockIdx.y;
+    const int pos = positions[tok];
+    const int nb = (pos + 1) / bs;
+    const bool dense = nb <= budgetBlocks;
+    const int tailCount = pos + 1 - nb * bs;
+    const int n = dense ? pos + 1 : budgetBlocks * bs + tailCount;
+    const int maxKeys = budgetBlocks * bs + bs - 1;
+    float* scores = sm;
+    float* qs = sm + maxKeys;
+    __shared__ float red[32];
+    const int kvh = mutant == 3 ? (h % nKV) : h / (nH / nKV);
+    for (int c = threadIdx.x; c < d; c += blockDim.x) qs[c] = q[((size_t)tok * nH + h) * d + c];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float localMax = -3.0e38f;
+    for (int i = warp; i < n; i += 4)
+    {
+        const int key = (dense || mutant == 5) ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs));
+        const size_t hv = (size_t)key * nKV + kvh;
+        const unsigned* w = kCodes + hv * (size_t)cuv;
+        float dot = 0.0f;
+        for (int c = lane; c < d; c += 32) dot += qs[c] * __ldg(&centroids[q4e_tq_code(w, c, bits, mutant)]);
+        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        dot *= (mutant == 1 ? 1.0f : __half2float(kNorm[hv])) * scale;
+        if (lane == 0) scores[i] = dot;
+        localMax = fmaxf(localMax, dot);
+    }
+    const float mx = q4e_block_max(localMax, red);
+    float localSum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+    {
+        const float e = expf(scores[i] - mx);
+        localSum += mutant == 2 ? e * __half2float(vNorm[(size_t)((dense || mutant == 5) ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs))) * nKV + kvh]) : e;
+        scores[i] = e;
+    }
+    const float sum = q4e_block_sum(localSum, red);
+    __syncthreads();
+    for (int c = threadIdx.x; c < d; c += blockDim.x)
+    {
+        float acc = 0.0f;
+        for (int i = 0; i < n; i++)
+        {
+            const int key = (dense || mutant == 5) ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs));
+            const size_t hv = (size_t)key * nKV + kvh;
+            acc += (scores[i] * __half2float(vNorm[hv])) * __ldg(&centroids[q4e_tq_code(vCodes + hv * (size_t)cuv, c, bits, mutant)]);
+        }
+        out[((size_t)tok * nH + h) * d + c] = acc / sum;
+    }
+}
+
+// MTP head twin (#2299): dense over the head's own code cells for the trailing `window` cells up to each row's cell position (see q4e_dense_window_attention).
+extern "C" __global__ void __launch_bounds__(128) q4e_dense_window_attention_tq(
+    const float* __restrict__ q, const unsigned* __restrict__ kCodes, const unsigned* __restrict__ vCodes,
+    const __half* __restrict__ kNorm, const __half* __restrict__ vNorm, const float* __restrict__ centroids,
+    const int* __restrict__ positions, float* __restrict__ out,
+    int row0, int nH, int nKV, int d, int window, float scale, int bits, int cuv, int mutant)
+{
+    float* sm = q4e_smem();
+    const int tok = row0 + blockIdx.x, h = blockIdx.y;
+    const int pos = positions[tok];
+    const int n = (pos + 1 < window) ? pos + 1 : window;
+    const int start = pos + 1 - n;
+    float* scores = sm;
+    float* qs = sm + window;
+    __shared__ float red[32];
+    const int kvh = mutant == 3 ? (h % nKV) : h / (nH / nKV);
+    for (int c = threadIdx.x; c < d; c += blockDim.x) qs[c] = q[((size_t)tok * nH + h) * d + c];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float localMax = -3.0e38f;
+    for (int i = warp; i < n; i += 4)
+    {
+        const size_t hv = (size_t)(start + i) * nKV + kvh;
+        const unsigned* w = kCodes + hv * (size_t)cuv;
+        float dot = 0.0f;
+        for (int c = lane; c < d; c += 32) dot += qs[c] * __ldg(&centroids[q4e_tq_code(w, c, bits, mutant)]);
+        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        dot *= (mutant == 1 ? 1.0f : __half2float(kNorm[hv])) * scale;
+        if (lane == 0) scores[i] = dot;
+        localMax = fmaxf(localMax, dot);
+    }
+    const float mx = q4e_block_max(localMax, red);
+    float localSum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+    {
+        const float e = expf(scores[i] - mx);
+        localSum += mutant == 2 ? e * __half2float(vNorm[(size_t)(start + i) * nKV + kvh]) : e;
+        scores[i] = e;
+    }
+    const float sum = q4e_block_sum(localSum, red);
+    __syncthreads();
+    for (int c = threadIdx.x; c < d; c += blockDim.x)
+    {
+        float acc = 0.0f;
+        for (int i = 0; i < n; i++)
+        {
+            const size_t hv = (size_t)(start + i) * nKV + kvh;
+            acc += (scores[i] * __half2float(vNorm[hv])) * __ldg(&centroids[q4e_tq_code(vCodes + hv * (size_t)cuv, c, bits, mutant)]);
+        }
+        out[((size_t)tok * nH + h) * d + c] = acc / sum;
+    }
+}
