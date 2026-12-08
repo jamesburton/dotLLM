@@ -293,6 +293,53 @@ public sealed unsafe class Qwen4ExpTqCpuTests : IDisposable
         Assert.True(r4 < 0.2, $"tq4 head drifts by {r4:E2}");
     }
 
+    /// <summary>
+    /// The head's 8-bit K cells are the F32 head's K cells (post k_norm, post RoPE) rotated into code space and quantised: decoded cell by cell they match within the
+    /// 8-bit error. The draft logits are too insensitive to a wrongly prepared head K (a single softmax over a few cells under MoE-dominated logits), so this reads the
+    /// cells themselves. Mutants: the head K encoded before k_norm / RoPE.
+    /// </summary>
+    [Fact]
+    public void MtpHead_TurboQuantKCells_AreTheRotatedF32HeadCells()
+    {
+        var (m, c) = Load("mtp-cells", withMtp: true);
+        var ids = Prompt(40);
+        int p = ids.Length;
+        float[] f32Keys;
+        int cells, stride;
+        using (var kv = new SimpleKvCache(KvGeometry.FromConfig(c), 128))
+        {
+            m.ResetSequenceState();
+            using var st = (Qwen4ExpMtpState)m.CreateMtpState(kv.MaxLength)!;
+            using var t = m.Forward(ids, Enumerable.Range(0, p).ToArray(), -1, kv, null, st);
+            cells = st.Kv.Length; stride = st.Kv.KvStride;
+            f32Keys = st.Kv.Keys.Slice(0, cells * stride).ToArray();
+        }
+        using var tqKv = InPlaceKv(c, 8, 128);
+        m.ResetSequenceState();
+        using var tqSt = (Qwen4ExpMtpState)m.CreateMtpState(tqKv.MaxLength)!;
+        using var t2 = m.Forward(ids, Enumerable.Range(0, p).ToArray(), -1, tqKv, null, tqSt);
+        var head = tqSt.Kv.TurboQuant!;
+        Assert.Equal(cells, tqSt.Kv.Length);
+        int nKv = head.Layout.NumKvHeads, d = head.Layout.HeadDim;
+        fixed (float* fp = f32Keys) TurboQuantRotation.RotateQueryInPlace(fp, cells, nKv, d, head.SignsK);
+        double num = 0, den = 0;
+        var cen = head.Centroids;
+        for (int r = 0; r < cells; r++)
+            for (int h = 0; h < nKv; h++)
+            {
+                byte* codes = (byte*)head.GetQuantizedKeysPtr(0) + (long)(r * nKv + h) * head.Layout.CodeUintsPerVec * 4;
+                float norm = TurboQuantNormDecoder.Decode(head.Layout.Norm, (byte*)head.GetKeyNormsPtr(0) + (long)(r * nKv + h) * head.Layout.NormBytes, head.Layout.NormBytes);
+                for (int i = 0; i < d; i++)
+                {
+                    double dec = norm * cen[codes[i]], exact = f32Keys[r * stride + h * d + i];
+                    num += (dec - exact) * (dec - exact); den += exact * exact;
+                }
+            }
+        double rel = Math.Sqrt(num / den);
+        _out.WriteLine($"head K cells (8-bit) vs the rotated F32 cells: rel {rel:E2}");
+        Assert.True(rel < 0.05, $"the head's K cells are not the rotated post-norm post-RoPE F32 cells (rel {rel:E2})");
+    }
+
     private static int Argmax(ReadOnlySpan<float> row) { int b = 0; for (int i = 1; i < row.Length; i++) if (row[i] > row[b]) b = i; return b; }
 
     private static float[] Rows(ITensor t) { using (t) return new ReadOnlySpan<float>((void*)t.DataPointer, t.Shape[0] * t.Shape[1]).ToArray(); }
