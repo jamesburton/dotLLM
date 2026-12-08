@@ -79,6 +79,25 @@ extern "C" __global__ void __launch_bounds__(256) tq_rotate_q_f16_dyn(
     tq_rotate_q_body(q, signs, headDim, invSqrtD, b);
 }
 
+// q: float [rows, numHeads, headDim], rotated in place into K code space (#2299). The Qwen4Exp host keeps its query in F32 (the F32
+// projections after QK-norm and RoPE feed its attention kernels directly), so the F16 entry above does not apply. Same operation order as
+// tq_rotate_q_body and TurboQuantCodec.Rotate (sign flip, unnormalised WHT, then x invSqrtD); no F16 round trip, no F32 copy. Grid = rows * numHeads.
+extern "C" __global__ void __launch_bounds__(256) tq_rotate_q_f32(
+    float* __restrict__ q, const float* __restrict__ signs,
+    const int rows, const int numHeads, const int headDim, const float invSqrtD)
+{
+    const int b = blockIdx.x;
+    if (b >= rows * numHeads) return;
+    __shared__ float s[TQ_MAX_HEADDIM];
+    const int t = threadIdx.x;
+    const bool live = t < headDim;
+    const size_t off = (size_t)b * headDim;
+    if (live) s[t] = q[off + t] * signs[t];
+    __syncthreads();
+    tq_wht(s, t, headDim, live);
+    if (live) q[off + t] = s[t] * invSqrtD;
+}
+
 // o: float [rows, numHeads, headDim], rotated in place (F32 attention accumulator). Grid = rows * numHeads.
 extern "C" __global__ void __launch_bounds__(256) tq_rotate_o_f32(
     float* __restrict__ o, const float* __restrict__ signs,

@@ -1,0 +1,21 @@
+using DotLLM.Core.Configuration;
+
+namespace DotLLM.Core.Models;
+
+/// <summary>
+/// A host whose in-place TurboQuant KV needs per-request, per-instance preparation before <see cref="IModel.SupportsInPlaceTurboQuant"/> can
+/// answer (#2299): the Qwen4Exp hosts (CPU, Vulkan, CUDA) take their KV format from the request, not from a process-wide switch or a
+/// load-time environment variable, so one process can hold two models in two formats. The shared TurboQuant entry point
+/// (<c>TurboQuantKv.PostLoadRefusal</c> / <c>CreateFactory</c>) calls it for every request before asking the capability.
+/// </summary>
+public interface IInPlaceTurboQuantPreparable
+{
+    /// <summary>
+    /// Builds, for this instance only, whatever the host needs to run <paramref name="kv"/> in place (codec constants, twin kernels, the
+    /// per-instance K/V format), and returns whether it now can. False changes nothing: the capability then says no and the request is
+    /// refused. Never sets a process-wide static and never falls back to another cache format.
+    /// </summary>
+    /// <param name="kv">The TurboQuant request (both sides MSE TurboQuant).</param>
+    /// <returns>Whether the host is ready to run the request in place.</returns>
+    bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv);
+}

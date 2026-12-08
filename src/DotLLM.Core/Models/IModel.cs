@@ -673,6 +673,21 @@ public interface IModel : IDisposable
     bool SupportsInPlaceTurboQuant(DotLLM.Core.Configuration.KvCacheConfig kv) => false;
 
     /// <summary>
+    /// Whether this model's MTP head runs TurboQuant KV in place for <paramref name="kv"/> (#2299, slices #1901): the head's cache holds codes and norms
+    /// with the trunk's codec configuration and its attention reads them in code space. The MTP rule of the TurboQuant support check asks the
+    /// host instead of refusing every head: a host that does not implement it keeps this default and keeps refusing.
+    /// </summary>
+    /// <param name="kv">The KV request.</param>
+    /// <returns>Whether the MTP head can serve it in place.</returns>
+    bool SupportsInPlaceTurboQuantMtp(DotLLM.Core.Configuration.KvCacheConfig kv) => false;
+
+    /// <summary>
+    /// Whether this host owns its KV storage and never uses the engine's paged KV pool (#2299). The paged-pool rule of the TurboQuant support
+    /// check is about a pool such a host does not have, so it is skipped for a host that runs the request in place. Default false.
+    /// </summary>
+    bool NeverUsesPagedKv => false;
+
+    /// <summary>
     /// Allocates a fresh <see cref="IMtpState"/> — the MTP head's own tiny KV-cache plus pending
     /// hidden-state handoff — or <see langword="null"/> when <see cref="SupportsMtp"/> is
     /// <see langword="false"/>. The caller owns the returned state's lifetime (one per in-flight

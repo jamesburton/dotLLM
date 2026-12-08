@@ -99,6 +99,66 @@ public sealed unsafe class CudaTurboQuantRotationTests
         }
     }
 
+    /// <summary>
+    /// #2299: the F32 query rotation (<c>tq_rotate_q_f32</c>, the Qwen4Exp host keeps Q in F32) against <see cref="TurboQuantCodec.Rotate"/> with the K signs.
+    /// Tight tolerance (the file is built without FMA, so the order of operations is the codec's), against a full-precision F32 oracle, so an F16 round
+    /// trip inside the kernel (the F16 entry's behaviour) would not pass. The V-side signs are the negative control: they must NOT match.
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(Geometries))]
+    public void RotateQueryF32_MatchesCodecRotate_AndOnlyWithKSigns(int headDim, int numHeads, int rows)
+    {
+        Skip.IfNot(IsCudaDriverPresent(), "No CUDA GPU available");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir == null, "PTX files not found");
+        using var ctx = CudaContext.Create(0);
+        using var stream = CudaStream.Create();
+        using var kernels = new CudaKernels(ptxDir!);
+        Skip.IfNot(kernels.TqRotateQF32Available, "tq_rotate_q_f32 not present in turboquant_rotate.ptx (stale build)");
+
+        var codecK = new TurboQuantCodec(headDim, 4, TurboQuantRotationTests.Seed);
+        var codecV = new TurboQuantCodec(headDim, 4, TurboQuantRotationTests.Seed ^ TurboQuantRotationTests.VSeedXor);
+        var rng = new Random(headDim * 13 + numHeads);
+        int n = rows * numHeads * headDim;
+        float[] q = TurboQuantRotationTests.Gaussian(rng, n, 3f);   // not representable in F16: a half round trip would show
+        float[] expected = (float[])q.Clone();
+        for (int v = 0; v < rows * numHeads; v++) codecK.Rotate(expected.AsSpan(v * headDim, headDim));
+        float[] wrongSigns = (float[])q.Clone();
+        for (int v = 0; v < rows * numHeads; v++) codecV.Rotate(wrongSigns.AsSpan(v * headDim, headDim));
+
+        foreach (bool useK in new[] { true, false })
+        {
+            float[] signs = (useK ? codecK : codecV).RotationSigns.ToArray();
+            nint dQ = 0, dSign = 0;
+            try
+            {
+                dQ = Alloc(n * sizeof(float)); dSign = Alloc(signs.Length * sizeof(float));
+                Up(dQ, q); Up(dSign, signs);
+                kernels.LaunchTqRotateQF32(dQ, rows, numHeads, headDim, dSign, stream.Handle);
+                stream.Synchronize();
+                var got = new float[n];
+                Down(got, dQ);
+                double max = 0;
+                for (int i = 0; i < n; i++) max = Math.Max(max, Math.Abs(expected[i] - got[i]));
+                _out.WriteLine($"d={headDim} signs={(useK ? "K" : "V")}: maxAbsDiff vs K-rotation={max:E3}");
+                if (useK)
+                {
+                    for (int i = 0; i < n; i++)
+                        Assert.True(MathF.Abs(expected[i] - got[i]) <= 1e-5f * MathF.Max(1f, MathF.Abs(expected[i])), $"i={i}: codec={expected[i]} gpu={got[i]}");
+                    // a half-precision round trip (the F16 entry) would leave an error of ~1e-3 relative: the kernel must be tighter than that
+                    Assert.True(max < 1e-4, $"F32 rotation is not F32-exact: max diff {max}");
+                }
+                else
+                {
+                    Assert.True(max > 0.1, "the control arm cannot fail: V-signs rotation equals K-signs rotation");
+                    for (int i = 0; i < n; i++)
+                        Assert.True(MathF.Abs(wrongSigns[i] - got[i]) <= 1e-5f * MathF.Max(1f, MathF.Abs(wrongSigns[i])), $"V-sign arm i={i}");
+                }
+            }
+            finally { Free(dQ); Free(dSign); }
+        }
+    }
+
     [SkippableTheory]
     [MemberData(nameof(Geometries))]
     public void RotateOutput_InvertsCodec(int headDim, int numHeads, int rows)
@@ -199,6 +259,7 @@ public sealed unsafe class CudaTurboQuantRotationTests
         Assert.Throws<ArgumentException>(() => kernels.LaunchTqRotateQ(0, 2, 3, headDim, 0, 0));
         Assert.Throws<ArgumentException>(() => kernels.LaunchTqRotateO(0, 2, 3, headDim, 0, 0));
         Assert.Throws<ArgumentException>(() => kernels.LaunchTqRotateOF16(0, 2, 3, headDim, 0, 0));
+        if (kernels.TqRotateQF32Available) Assert.Throws<ArgumentException>(() => kernels.LaunchTqRotateQF32(0, 2, 3, headDim, 0, 0));
         Assert.Throws<ArgumentException>(() => kernels.LaunchTqRotateQDyn(0, 0, 2, 3, headDim, 0, 0));
         Assert.Throws<ArgumentException>(() => kernels.LaunchTqRotateODyn(0, 0, 2, 3, headDim, 0, 0));
     }

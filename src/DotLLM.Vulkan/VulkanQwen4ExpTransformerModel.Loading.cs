@@ -31,6 +31,10 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
     public static long KvBytesPerToken(ModelConfig config)
         => Qwen4ExpResidencyPlan.ContextBytes(config, 4096, KvElementBytes(EffectiveKvStorage), IndexerRawF16) / 4096;   // 4096: amortises the pooled keys' +1 block
 
+    /// <summary>As <see cref="KvBytesPerToken(ModelConfig)"/> for an explicit K/V format (a model configured per instance, #2299).</summary>
+    public static long KvBytesPerToken(ModelConfig config, VulkanKvStorage storage)
+        => Qwen4ExpResidencyPlan.ContextBytes(config, 4096, KvElementBytes(storage), IndexerRawF16) / 4096;
+
     /// <summary>The capacity granule: the fit search rounds to multiples of this many tokens.</summary>
     internal const int CapacityGranule = 256;
 

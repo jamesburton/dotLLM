@@ -105,6 +105,34 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
 
     internal bool Q8KvAvailableForTest => _kernels.HasQwen4ExpQ8Kv;
 
+    /// <summary>Qwen4Exp's host owns its K/V storage (a model-owned device cache) and never uses the engine's paged pool (#2299).</summary>
+    public bool NeverUsesPagedKv => Config.Architecture == Architecture.Qwen4Exp;
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// False until the code/norm K/V storage, its encode write and the code-reading attention loader exist (step U1 of #2299). Nothing is allocated and the
+    /// K/V format is not changed: a TurboQuant request is refused, never served by the F16 cache.
+    /// </remarks>
+    public bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv) => false;
+
+    /// <summary>
+    /// Sets this model's QSA K/V element format (<see langword="true"/> = Q8_0, <see langword="false"/> = F16) per instance (#2299), instead of reading
+    /// <c>DOTLLM_CUDA_QWEN4EXP_KV</c> once at load: a request can choose its format and one process can hold two models in two formats. Frees any
+    /// allocated K/V storage (the next cached forward re-allocates it), so call it between sequences. The environment variable keeps selecting the initial
+    /// format of a model that is never configured. TurboQuant is not a format of this method (U1 of #2299).
+    /// </summary>
+    /// <param name="q8_0">True for Q8_0 K/V, false for F16.</param>
+    /// <exception cref="NotSupportedException">The model is not a Qwen4Exp host, or the Q8_0 kernels are not loaded.</exception>
+    public void ConfigureKvStorage(bool q8_0)
+    {
+        if (Config.Architecture != Architecture.Qwen4Exp)
+            throw new NotSupportedException("A per-instance QSA K/V format applies to the Qwen4Exp host only.");
+        Q4eKvQ8 = q8_0;
+    }
+
+    /// <summary>The QSA K/V element format of this instance: <c>f16</c> or <c>q8_0</c> (what <see cref="ConfigureKvStorage"/> / the environment selected).</summary>
+    public string KvStorageLabel => _q4eKvQ8 ? "q8_0" : "f16";
+
     /// <summary>Bytes of one K or V row of <paramref name="kvElems"/> elements in the current K/V format.</summary>
     private long KvRowBytes(int kvElems) => _q4eKvQ8 ? CudaKernels.Q8KvRowBytes(kvElems) : (long)kvElems * sizeof(ushort);
 

@@ -43,11 +43,17 @@ public enum KvCommand
 /// <param name="CacheWindow">The <c>--cache-window</c> value (0 = none); TurboQuant has no original-space ring to keep a window in.</param>
 /// <param name="HostIsPlainCpuTransformer">Whether the loaded model is the plain CPU <c>TransformerModel</c>, the one host that still serves
 /// <c>tq*q</c> (QJL) on the dequant-scratch cache until step 5 (#1894); null before load.</param>
+/// <param name="HostNeverPaged">Whether the host owns its KV and never uses the engine's paged pool (<c>IModel.NeverUsesPagedKv</c>, #2299): the paged
+/// rule is about a pool this host does not have, so it is skipped, but only for a host that really runs the request in place
+/// (<paramref name="HostSupportsInPlace"/> true); a host that still refuses keeps the paged refusal it always had. Null = not known.</param>
+/// <param name="HostMtpSupportsInPlace">Whether the loaded host's MTP head runs the request in place (<c>IModel.SupportsInPlaceTurboQuantMtp</c>, #2299).
+/// The MTP rule refuses unless this is true, so a host answers for its own head and a host that says nothing is refused as before; null = not asked.</param>
 public sealed record TurboQuantContext(
     KvCommand Command, KvBackendKind Backend, bool Paged,
     ModelConfig? Config, bool? HostSupportsInPlace,
     bool HasDraftModel, bool MtpWillAttach,
-    int CacheWindow = 0, bool? HostIsPlainCpuTransformer = null);
+    int CacheWindow = 0, bool? HostIsPlainCpuTransformer = null,
+    bool? HostNeverPaged = null, bool? HostMtpSupportsInPlace = null);
 
 /// <summary>
 /// Decides whether a TurboQuant KV request really runs TurboQuant where it was made (#1888, #1887). Every KV path asks this before
@@ -103,7 +109,10 @@ public static class TurboQuantKvSupport
             return $"--cache-window {ctx.CacheWindow} does not apply to TurboQuant KV: a TurboQuant cache holds codes only, with no original-space " +
                    "window to keep recent tokens in; drop --cache-window (or use --cache-type-k/-v q8_0 or q4_0 for a mixed-precision window). " +
                    $"TurboQuant on every backend is tracked in #{EpicIssue}.";
-        if (ctx.Paged)
+        // A host that owns its KV never has a paged pool (#2299): the rule below is about a pool it does not have. The exemption needs the host's own
+        // word that it runs the request in place; without it the refusal (and its message) is exactly what it always was.
+        bool pagedNotApplicable = ctx.HostNeverPaged == true && ctx.HostSupportsInPlace == true;
+        if (ctx.Paged && !pagedNotApplicable)
             return Refuse(Gap.Paged, "the paged KV cache has no TurboQuant blocks yet (step 3); pass --no-paged");
 
         if (ctx.Config is { } config)
@@ -122,7 +131,8 @@ public static class TurboQuantKvSupport
         }
         if (ctx.HasDraftModel)
             return Refuse(Gap.DraftMtp, "the speculative draft model's KV would not be TurboQuant; drop --speculative-model");
-        if (ctx.MtpWillAttach)
+        // Host-answered (#2299): the head lives in the host, so only the host knows whether its head reads codes. No answer is a refusal.
+        if (ctx.MtpWillAttach && ctx.HostMtpSupportsInPlace != true)
             return Refuse(Gap.DraftMtp, "the MTP head's KV would not be TurboQuant; pass --no-mtp");
         if (ctx.HostSupportsInPlace == false)
         {
@@ -135,6 +145,24 @@ public static class TurboQuantKvSupport
         }
         return null;
     }
+
+    /// <summary>
+    /// Architectures whose host never uses the engine's paged KV pool (it owns its KV): Qwen4Exp (#2299). Known from the config alone, so the
+    /// pre-load pass can use it.
+    /// </summary>
+    /// <param name="config">The model configuration.</param>
+    /// <returns>Whether the architecture's host is never paged.</returns>
+    public static bool NeverPagedArchitecture(ModelConfig config)
+        => config.Architecture == Architecture.Qwen4Exp;
+
+    /// <summary>
+    /// Whether the architecture's hosts run TurboQuant KV in place today, as far as the pre-load pass may assume it. <b>False until the
+    /// backend steps of #2299 land and the flip step (F1) returns true here</b>: the pre-load pass then stops asking for <c>--no-paged</c> on a host that has no
+    /// pool, and not before (a request that would be refused after the load must be refused before it).
+    /// </summary>
+    /// <param name="config">The model configuration.</param>
+    /// <returns>Whether the pre-load pass may treat the host as running the request in place.</returns>
+    public static bool ArchitectureRunsInPlace(ModelConfig config) => false;
 
     /// <summary>The refusal for two TurboQuant sides whose bit width or QJL flag differ (a mixed format, #1887 step 6).</summary>
     /// <param name="keyText">The K flag as given (e.g. <c>tq3</c>).</param>

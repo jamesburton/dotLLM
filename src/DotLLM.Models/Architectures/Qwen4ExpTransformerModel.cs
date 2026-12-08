@@ -30,8 +30,18 @@ internal delegate void Qwen4ExpTraceSink(string name, ReadOnlySpan<float> data, 
 /// <para>Positions must continue the sequence state (<c>positions[i] == state.Length + i</c>); the model-owned default state
 /// restarts when a call begins at position 0. The MTP block, vision tower and image-token PLE stand-in are not implemented.</para>
 /// </remarks>
-public sealed unsafe partial class Qwen4ExpTransformerModel : IModel
+public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTurboQuantPreparable
 {
+    /// <summary>The host owns its KV (the per-layer QSA state or the engine cache it is handed) and never uses the paged pool (#2299).</summary>
+    public bool NeverUsesPagedKv => true;
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// The CPU host takes its KV from the cache the caller hands <c>Forward</c>, so a request needs no host-side format. There is nothing to prepare
+    /// until the in-place TurboQuant gather exists (step C1 of #2299); false keeps <see cref="IModel.SupportsInPlaceTurboQuant"/> at its refusing default.
+    /// </remarks>
+    public bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv) => false;
+
     /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
     public bool SupportsRuntimeLora => true;
 

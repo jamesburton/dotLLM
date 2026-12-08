@@ -93,8 +93,44 @@ public sealed class VulkanQwen4ExpSequenceState : IGdnState
 /// (<see cref="AttachMtpHead(string)"/>) and per-row recurrent snapshots live on the model-owned state only (see <c>VulkanQwen4ExpTransformerModel.Mtp.cs</c>); the batch scheduler does not speculate.
 /// </para>
 /// </remarks>
-public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, IContextLimitable
+public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, IContextLimitable, IInPlaceTurboQuantPreparable
 {
+    /// <summary>This model's own K/V format (#2299), or null to follow the process-wide <see cref="KvStorage"/> / <c>DOTLLM_VK_QWEN4EXP_KV</c> default. Set per instance by <see cref="ConfigureKvStorage"/>.</summary>
+    private VulkanKvStorage? _kvStorageOverride;
+
+    /// <summary>The host owns its KV (one cache per sequence in the model's own format) and never uses the engine's paged pool (#2299).</summary>
+    public bool NeverUsesPagedKv => true;
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// False until the in-place TurboQuant cache and its code-reading attention twins exist (steps V1/V2 of #2299). Nothing is built, no static is
+    /// touched and no format is chosen: a TurboQuant request is refused, never served by the F16 cache.
+    /// </remarks>
+    public bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv) => false;
+
+    /// <summary>
+    /// The K/V format a new sequence state of THIS model gets (#2299): its own <see cref="ConfigureKvStorage"/> choice, else the process-wide
+    /// <see cref="KvStorage"/> default; F32 when the QSA indexer is off (only the QSA kernels read the narrow formats), as <see cref="EffectiveKvStorage"/>.
+    /// </summary>
+    public VulkanKvStorage InstanceKvStorage => VulkanQwen4ExpQsa.Enabled ? _kvStorageOverride ?? KvStorage : VulkanKvStorage.F32;
+
+    /// <summary>
+    /// Sets this model's K/V format (F32, F16 or Q8_0) without touching the process-wide <see cref="KvStorage"/> (#2299), so a process can hold
+    /// two models in two formats and a request can choose its format instead of the environment. Re-creates the default sequence state in the
+    /// new format: call it before the first forward (it discards the default state's K/V history). The environment variable keeps working for a
+    /// model that is never configured. TurboQuant is not a format of this method: it arrives with its in-place cache (V1 of #2299) and is refused here.
+    /// </summary>
+    /// <param name="storage">F32, F16 or Q8_0.</param>
+    /// <exception cref="NotSupportedException">TurboQuant, or a format whose shaders are not loaded.</exception>
+    public void ConfigureKvStorage(VulkanKvStorage storage)
+    {
+        if (storage is not (VulkanKvStorage.F32 or VulkanKvStorage.F16 or VulkanKvStorage.Q8_0))
+            throw new NotSupportedException($"The qwen4exp Vulkan host stores K/V as F32, F16 or Q8_0, not {storage}; TurboQuant KV on this host is #2299 (in progress).");
+        ResolveKvStorage(storage);   // throws for a missing shader before anything is changed
+        _kvStorageOverride = storage;
+        RebuildDefaultStateForTest();
+    }
+
     private readonly VulkanDevice _device;
     private readonly GgufFile _gguf;
     private readonly VulkanQwen3MoeHybridTransformerModel _core;
@@ -303,11 +339,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     internal DeviceMemoryAdmissionException ContextOverflow(int reach)
         => new($"qwen4exp on Vulkan serves a {Config.MaxSequenceLength}-token context window (K/V and indexer caches sized for {_kvCapacity}); " +
                $"this call would reach {reach}. Shorten the prompt or max_tokens, or restart with a larger --ctx-size (DOTLLM_VK_QWEN4EXP_CONTEXT) if the device has the memory " +
-               $"(K/V + indexer cost {KvBytesPerToken(Config) / 1024.0:F1} KiB per token in the current {EffectiveKvStorage} K/V format).");
+               $"(K/V + indexer cost {KvBytesPerToken(Config, InstanceKvStorage) / 1024.0:F1} KiB per token in the current {InstanceKvStorage} K/V format).");
 
-    private VulkanKvStorage ResolveKvStorage()
+    private VulkanKvStorage ResolveKvStorage() => ResolveKvStorage(InstanceKvStorage);
+
+    private VulkanKvStorage ResolveKvStorage(VulkanKvStorage s)
     {
-        var s = EffectiveKvStorage;
         if (s == VulkanKvStorage.F16 && !_qsa.F16Supported)
             throw new NotSupportedException("DOTLLM_VK_QWEN4EXP_KV=f16 needs qsa_attention_f16kv.spv / convert_f32_to_f16_range.spv next to the other SPIR-V blobs.");
         if (s == VulkanKvStorage.Q8_0 && !_qsa.Q8Supported)
