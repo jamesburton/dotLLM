@@ -8,7 +8,7 @@ namespace DotLLM.Tests.Integration.Cuda;
 
 /// <summary>
 /// The default-on gate for G1, the CUDA cuBLAS <c>COMPUTE_16F</c> prefill-GEMM
-/// optimization (<see cref="CudaGemm.Use16FCompute"/>). G1 switches the linear
+/// optimization (<see cref="CudaGemm.Override16F"/>). G1 switches the linear
 /// projection compute type from <c>CUBLAS_COMPUTE_32F</c> (FP16 inputs, FP32
 /// accumulate) to <c>CUBLAS_COMPUTE_16F</c> (FP16 accumulate), which runs at the
 /// full tensor-core rate on throttled GeForce Ampere but accumulates in FP16 and
@@ -20,7 +20,7 @@ namespace DotLLM.Tests.Integration.Cuda;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Which path G1 changes.</b> <see cref="CudaGemm.Use16FCompute"/> gates
+/// <b>Which path G1 changes.</b> <see cref="CudaGemm.Override16F"/> gates
 /// <see cref="CudaGemm.LinearF16"/>, which serves <i>both</i> the prefill GEMM
 /// (<c>m == seqLen &gt; 1</c>) and the decode GEMV (<c>m == 1</c>, via
 /// <see cref="CudaGemm.GemvF16"/>). G1 is named a <i>prefill</i> optimization, so
@@ -40,7 +40,7 @@ namespace DotLLM.Tests.Integration.Cuda;
 /// tokens on a 1B model is comfortably fast.
 /// </para>
 /// <para>
-/// <b>Toggle mechanics.</b> <see cref="CudaGemm.Use16FCompute"/> is a static
+/// <b>Toggle mechanics.</b> <see cref="CudaGemm.Override16F"/> is a static
 /// field whose <i>initializer</i> reads <c>DOTLLM_CUDA_GEMM_16F</c> exactly once
 /// at type init; <c>Environment.SetEnvironmentVariable</c> mid-process does not
 /// re-latch it. The field is read per GEMM call (mutable by design so a benchmark
@@ -113,7 +113,7 @@ public sealed class CudaGemm16FPerplexityTests
         _output.WriteLine($"corpus: {tokenIds.Length} tokens, scoring {tokenIds.Length - 1} prefill targets");
 
         // Load the model ONCE; flip the field between passes (per-call read).
-        bool prior = CudaGemm.Use16FCompute;
+        bool? prior = CudaGemm.Override16F;
         try
         {
             using var model = CudaTransformerModel.LoadFromGguf(gguf, config, deviceId: 0, ptxDir);
@@ -125,9 +125,9 @@ public sealed class CudaGemm16FPerplexityTests
             int[] probeTokens = tokenIds[..probeLen];
             int[] probePositions = Positions(probeLen, 0);
 
-            CudaGemm.Use16FCompute = false;
+            CudaGemm.Override16F = false;
             float[] probeOff = LastRowLogits(model, probeTokens, probePositions, config.VocabSize);
-            CudaGemm.Use16FCompute = true;
+            CudaGemm.Override16F = true;
             float[] probeOn = LastRowLogits(model, probeTokens, probePositions, config.VocabSize);
 
             float maxAbs = 0f;
@@ -148,7 +148,7 @@ public sealed class CudaGemm16FPerplexityTests
                 + "engage on the prefill GEMM. The measurement is VACUOUS; investigate before trusting any ratio.");
 
             // ── Decode engagement probe ───────────────────────────────────────
-            // Use16FCompute also gates the decode GEMV (CudaGemm.GemvF16), but for
+            // The 16F setting also gates the decode GEMV (CudaGemm.GemvF16), but for
             // a QUANTIZED model (Q8_0 here) the seqLen==1 decode projections route
             // through the integer GEMV path (CudaTransformerModel.Project lines
             // 1746/1748) and never reach GemvF16 — so COMPUTE_16F is prefill-only
@@ -186,9 +186,9 @@ public sealed class CudaGemm16FPerplexityTests
             }
 
             // Growing-prefix prefill perplexity under each setting.
-            CudaGemm.Use16FCompute = false;
+            CudaGemm.Override16F = false;
             double pplOff = PrefillGrowingPrefixPerplexity(model, tokenIds, config.VocabSize);
-            CudaGemm.Use16FCompute = true;
+            CudaGemm.Override16F = true;
             double pplOn = PrefillGrowingPrefixPerplexity(model, tokenIds, config.VocabSize);
 
             double ratio = pplOn / pplOff;
@@ -202,9 +202,9 @@ public sealed class CudaGemm16FPerplexityTests
             // model the flat +0.000% IS the result: it confirms decode is integer
             // and COMPUTE_16F is prefill-only. We always run it (its flatness is
             // the measurement, not a reason to skip).
-            CudaGemm.Use16FCompute = false;
+            CudaGemm.Override16F = false;
             double decPplOff = DecodeModePerplexity(model, tokenIds, config.VocabSize);
-            CudaGemm.Use16FCompute = true;
+            CudaGemm.Override16F = true;
             double decPplOn = DecodeModePerplexity(model, tokenIds, config.VocabSize);
             double decRatio = decPplOn / decPplOff;
             _output.WriteLine(
@@ -223,7 +223,7 @@ public sealed class CudaGemm16FPerplexityTests
         }
         finally
         {
-            CudaGemm.Use16FCompute = prior;
+            CudaGemm.Override16F = prior;
         }
     }
 
@@ -257,7 +257,7 @@ public sealed class CudaGemm16FPerplexityTests
     /// Prefills <paramref name="prefix"/> against a fresh KV cache, then runs one
     /// seqLen==1 decode step for <paramref name="decodeToken"/> and returns its
     /// last-row logits. <paramref name="prefill16F"/> and <paramref name="decode16F"/>
-    /// pin <see cref="CudaGemm.Use16FCompute"/> independently for the two phases so
+    /// pin <see cref="CudaGemm.Override16F"/> independently for the two phases so
     /// the caller can isolate the decode GEMV from prefill-inherited K/V differences.
     /// </summary>
     private static unsafe float[] DecodeStepLogits(
@@ -265,9 +265,9 @@ public sealed class CudaGemm16FPerplexityTests
         int decodeToken, int[] decodePos, int vocabSize, bool prefill16F, bool decode16F)
     {
         using var cache = model.CreateKvCache(maxSeqLen: prefix.Length + 2);
-        CudaGemm.Use16FCompute = prefill16F;
+        CudaGemm.Override16F = prefill16F;
         using (ITensor _ = model.Forward(prefix, prefixPos, deviceId: 0, cache)) { }
-        CudaGemm.Use16FCompute = decode16F;
+        CudaGemm.Override16F = decode16F;
         using ITensor logits = model.Forward([decodeToken], decodePos, deviceId: 0, cache);
         var span = new ReadOnlySpan<float>((void*)logits.DataPointer, vocabSize);
         return span.ToArray();
@@ -330,10 +330,7 @@ public sealed class CudaGemm16FPerplexityTests
 
     /// <summary>
     /// Verifies the G1 default-on flip: on GeForce Ampere with quantized weights and
-    /// <c>DOTLLM_CUDA_GEMM_16F</c> unset, loading the model enables
-    /// <see cref="CudaGemm.Use16FCompute"/> by default (via
-    /// <c>CudaGemm.ConfigureDefault</c>). Starts the field at <c>false</c> so a
-    /// <c>true</c> reading proves the load-time flip set it, not a stale value.
+    /// <c>DOTLLM_CUDA_GEMM_16F</c> unset, loading the model turns FP16 accumulation on for that model.
     /// </summary>
     [SkippableFact]
     public void Gemm16F_DefaultsOn_ForGeForceAmpere_QuantModel()
@@ -348,17 +345,17 @@ public sealed class CudaGemm16FPerplexityTests
         Skip.IfNot(dev.ComputeCapabilityMajor == 8 && dev.Name.Contains("GeForce", StringComparison.OrdinalIgnoreCase),
             $"Default-on gate is GeForce Ampere; device '{dev.Name}' (cc{dev.ComputeCapabilityMajor}) not eligible.");
 
-        bool prior = CudaGemm.Use16FCompute;
+        bool? prior = CudaGemm.Override16F;
         try
         {
-            CudaGemm.Use16FCompute = false;
+            CudaGemm.Override16F = null;
             using var gguf = GgufFile.Open(ggufPath);
             var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
             using var model = CudaTransformerModel.LoadFromGguf(gguf, config, deviceId: 0, ResolvePtxDir());
-            Assert.True(CudaGemm.Use16FCompute,
+            Assert.True(model.UsesFp16Accumulate,
                 "G1 default did not enable on GeForce Ampere + quantized weights after model load.");
         }
-        finally { CudaGemm.Use16FCompute = prior; }
+        finally { CudaGemm.Override16F = prior; }
     }
 
     private static string? ResolveModelPath()
