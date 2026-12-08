@@ -115,13 +115,17 @@ public sealed class VulkanQwen4ExpTqBaseTests
             var chunk = ids.AsSpan(pos, n).ToArray();
             var p = Enumerable.Range(pos, n).ToArray();
             var cpu = Q4eRig.Row(rig.Cpu.Forward(chunk, p, -1), n - 1);
-            var vk = Q4eRig.Row(rig.Vk.Forward(chunk, p, -1), 0);
+            using var t = rig.Vk.Forward(chunk, p, -1);
+            var vk = Q4eRig.Row(t, t.Shape[0] - 1);   // the LAST row of the chunk, like the CPU row above (all-row logits are off by default, so this is row 0 today)
             pos += n;
             if (pos >= 40)
             {
                 var (rl2, _, _) = VulkanQwen4ExpParityTests.Compare(cpu, vk);
                 worst = Math.Max(worst, rl2);
                 errs.Add(rl2);
+                int ac = 0, av = 0;
+                for (int i = 1; i < cpu.Length; i++) { if (cpu[i] > cpu[ac]) ac = i; if (vk[i] > vk[av]) av = i; }
+                _out.WriteLine($"row end-pos {pos - 1} (chunk {n}): relL2 {rl2:E3} top1 cpu {ac} vk {av}");
             }
         }
         int tight = errs.Count(e => e < 1e-3);
