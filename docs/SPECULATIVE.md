@@ -343,8 +343,11 @@ tokens that plain decode separates by 0.016-0.063.
 
 - Q4_K: from 512 cached tokens, one-token decode switches to dense decode v2 and verify does not. With
   `DOTLLM_CUDA_DENSE_DECODE_V2=0`, two 700-token Q4_K draft arms matched plain.
-- Q8_0 and F16: verify rows differ from plain at every depth, including through the KV they wrote. The dequantize and
-  F16-accumulate projection path (#495) is the likely source; it has not been isolated.
+- Q8_0: verify rows differ from plain at every depth, including through the KV they wrote. One-token decode reads the
+  weights in place (dp4a); a multi-token forward dequantizes each matrix to F16 and runs cuBLAS. Forcing both onto one
+  projection path restores identity (#2091).
+- F16: the divergence seen with a Q4_K draft was a different bug, fixed in #2295: loading the draft switched the
+  target to FP16 accumulation, because the setting was process-wide. It is now per model.
 
 The flips happen at margins that small, so identity needs bit-identical rows, not closer ones. `DOTLLM_CUDA_SPECULATION=1`
 turns speculation on for development. What has to be fixed first is in #2091. Perplexity scoring still uses the multi-row
