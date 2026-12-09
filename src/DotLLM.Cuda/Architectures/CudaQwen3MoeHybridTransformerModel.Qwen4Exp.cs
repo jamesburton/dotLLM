@@ -41,7 +41,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     internal const int Q4AutoChunkFloor = 512;
 
     /// <summary>Free device memory left over after the chosen chunk's scratch, for the lazily grown allocations that follow it (LM head tiles, indexer scores, MTP rows).</summary>
-    private const long Q4AutoChunkHeadroomBytes = 256L << 20;
+    private const long Q4AutoChunkHeadroomBytes = 128L << 20;
 
     /// <summary>Rows per internal chunk of a forward; 0 (the default) = chosen once from the free memory at the first forward longer than <see cref="Q4AutoChunkFloor"/> (test seam: chunked vs unchunked parity).</summary>
     internal int Q4ChunkRows { get; set; } = s_q4ChunkRows;

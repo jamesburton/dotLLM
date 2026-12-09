@@ -212,30 +212,31 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
 
     /// <summary>
     /// #2292: the one arm that can see the chunk size. The c256 and 8k arms above feed 32 / 128-row calls, every forward below 512 rows, so chunk 512 vs 2048 never engages in them.
-    /// Here the 8192-token chunk is fed as ONE forward call: through 512-row chunks (16 per layer), then through the automatic chunk (2048 where admitted). Both must hold the gate; a different
-    /// chunk is a different CPU/GPU expert split, so the two means are compared by the gate, not as a point (the noise band).
+    /// Here the 8192-token chunk is fed in forward calls of 2048 rows (the largest the host-side logits buffer of this harness allows: 2048 x vocab x 4 B), through 512-row chunks (4 per call), then
+    /// through 2048-row chunks (pinned: the automatic choice depends on the free memory left after a long-context KV cache and may be smaller). Both must hold the gate; a different chunk is a
+    /// different CPU/GPU expert split, so the two means are compared by the gate, not as a point (the noise band).
     /// </summary>
     [SkippableFact]
-    public void Cuda_Kl_8kInOneForward_Chunk512_And_Automatic_BothWithinTheGate()
+    public void Cuda_Kl_8kIn2048RowCalls_Chunk512_And_Chunk2048_BothWithinTheGate()
     {
         SkipUnlessReady("wiki-c8192.kld", out string ptx);
-        var a = ScoreCuda(ptx, "wiki-c8192.kld", 1, 8192, 8192, out _, out _, chunkRows: 512);
-        var b = ScoreCuda(ptx, "wiki-c8192.kld", 1, 8192, 8192, out _, out _, chunkRows: 0);
+        var a = ScoreCuda(ptx, "wiki-c8192.kld", 1, 2048, 8192, out _, out _, chunkRows: 512);
+        var b = ScoreCuda(ptx, "wiki-c8192.kld", 1, 2048, 8192, out _, out _, chunkRows: 2048);
         double gate = CudaGateFactor * Qwen4Exp35BRealModelTests.NoiseFloorKl;
-        output.WriteLine($"KL-CHUNK 8k one forward: chunk 512 {a.MeanKl:E4} (top-1 {a.Top1:P2}) vs automatic {b.MeanKl:E4} (top-1 {b.Top1:P2}); gate {gate:E4}; delta {b.MeanKl - a.MeanKl:E2}");
+        output.WriteLine($"KL-CHUNK 8k one forward: chunk 512 {a.MeanKl:E4} (top-1 {a.Top1:P2}) vs chunk 2048 {b.MeanKl:E4} (top-1 {b.Top1:P2}); gate {gate:E4}; delta {b.MeanKl - a.MeanKl:E2}");
         Assert.True(a.MeanKl < gate, $"chunk 512 arm {a.MeanKl:E3} above the gate");
-        Assert.True(b.MeanKl < gate, $"automatic chunk arm {b.MeanKl:E3} above the gate");
+        Assert.True(b.MeanKl < gate, $"chunk 2048 arm {b.MeanKl:E3} above the gate");
         Assert.True(b.Top1 > a.Top1 - 0.005, $"top-1 fell by more than 0.5 pt ({a.Top1:P2} -> {b.Top1:P2})");
     }
 
-    /// <summary>The chunk arm can fail: with the indexer tail never rewritten after a chunk (a bug that exists only when a forward is chunked), the one-forward 8k arm must score above the gate.</summary>
+    /// <summary>The chunk arm can fail: with the indexer tail never rewritten after a chunk (a bug that exists only when a forward is chunked), the 2048-row-call 8k arm must score above the gate.</summary>
     [SkippableFact]
-    public void Mutant_IndexerTail_OneForward8k_ScoresAboveTheGate()
+    public void Mutant_IndexerTail_8kIn2048RowCalls_ScoresAboveTheGate()
     {
         SkipUnlessReady("wiki-c8192.kld", out string ptx);
-        var m = ScoreCuda(ptx, "wiki-c8192.kld", 1, 8192, 8192, out _, out _, chunkRows: 0, mutant: CudaQwen3MoeHybridTransformerModel.Q4Mutant.SkipIndexerTail);
+        var m = ScoreCuda(ptx, "wiki-c8192.kld", 1, 2048, 8192, out _, out _, chunkRows: 512, mutant: CudaQwen3MoeHybridTransformerModel.Q4Mutant.SkipIndexerTail);
         double gate = CudaGateFactor * Qwen4Exp35BRealModelTests.NoiseFloorKl;
-        output.WriteLine($"MUTANT SkipIndexerTail, 8k in one forward: mean KL {m.MeanKl:E4} vs gate {gate:E4}");
+        output.WriteLine($"MUTANT SkipIndexerTail, 8k in 2048-row calls through 512-row chunks: mean KL {m.MeanKl:E4} vs gate {gate:E4}");
         Assert.True(m.MeanKl > gate, "the mutant did not trip the gate: the arm cannot see chunking");
     }
 
