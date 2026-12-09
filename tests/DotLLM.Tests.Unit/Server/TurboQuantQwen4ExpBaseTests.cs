@@ -122,15 +122,21 @@ public sealed class TurboQuantQwen4ExpBaseTests : IDisposable
 
     // ---------------------------------------------------------------- the preparation seam
 
-    private sealed class PreparableModel(ModelConfig config, bool prepares, bool inPlace, bool mtp = false) : IModel, IInPlaceTurboQuantPreparable
+    private sealed class PreparableModel(ModelConfig config, bool prepares, bool inPlace, bool mtp = false, bool edge0 = false, bool locked = false) : IModel, IInPlaceTurboQuantPreparable
     {
+        public bool IsEdge0Host => edge0;
         public int Prepared;
         public ModelConfig Config { get; } = config;
         public long ComputeMemoryBytes => 0;
         public bool SupportsInPlaceTurboQuant(KvCacheConfig kv) => inPlace && Prepared > 0;
         public bool SupportsInPlaceTurboQuantMtp(KvCacheConfig kv) => mtp;
         public bool NeverUsesPagedKv => true;
-        public bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv) { Prepared++; return prepares; }
+        public bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv)
+        {
+            Prepared++;
+            if (locked) throw new InvalidOperationException("the KV format is already live");
+            return prepares;
+        }
         public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId) => throw new NotSupportedException();
         public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache) => throw new NotSupportedException();
         public void Dispose() { }
@@ -154,6 +160,48 @@ public sealed class TurboQuantQwen4ExpBaseTests : IDisposable
         var bad = new PreparableModel(Q4eConfig(headDim: 80), true, true);   // ineligible geometry: refused for the head dim, nothing prepared
         Assert.Contains("head dim 80", TurboQuantKv.PostLoadRefusal(Tq4, null, KvCommand.Serve, false, bad.Config, bad, false, false));
         Assert.Equal(0, bad.Prepared);
+    }
+
+    /// <summary>
+    /// A second, different request on an instance whose KV already exists is a refusal message, never an <see cref="InvalidOperationException"/> out of the shared pass.
+    /// Mutant: drop the catch in <c>PrepareHost</c> (the call throws) or ignore the message (the result is null).
+    /// </summary>
+    [Fact]
+    public void PostLoadRefusal_SecondRequestOnAUsedInstance_IsARefusalNotAnException()
+    {
+        var m = new PreparableModel(Q4eConfig(), prepares: true, inPlace: true, locked: true);
+        string? r = TurboQuantKv.PostLoadRefusal(Tq4, null, KvCommand.Serve, true, m.Config, m, false, false);
+        Assert.NotNull(r);
+        Assert.Contains("conflicts with the format this model instance already runs", r);
+        Assert.Contains("already live", r);
+        Assert.Equal(1, m.Prepared);
+        Assert.Throws<NotSupportedException>(() => TurboQuantKv.CreateFactory(m, Tq4));   // and the factory path reports it the same way
+    }
+
+    /// <summary>
+    /// Edge0 shares <c>Architecture.Qwen4Exp</c> but is not validated: refused on every backend with one message, before the load (skeleton check) and after it
+    /// (host answer), and never warned about. Mutants: <c>ArchitectureRunsInPlace</c> ignoring the flag (the pre-load row returns the generic text or null), the host
+    /// rule ignoring <c>IsEdge0Host</c> (Prepared becomes 1 / refusal null), the warning ignoring it.
+    /// </summary>
+    [Fact]
+    public void Edge0_IsRefusedOnEveryBackend_BeforeAndAfterTheLoad_WithItsOwnMessage()
+    {
+        const string text = "TurboQuant KV is not yet validated for Edge0";
+        foreach (var backend in new[] { KvBackendKind.Cpu, KvBackendKind.Vulkan, KvBackendKind.Cuda })
+        {
+            Assert.Contains(text, TurboQuantKv.PreLoadRefusal(Tq4, null, KvCommand.Serve, backend, paged: true, Q4eConfig(), hasDraftModel: false, isEdge0: true));
+            Assert.Null(TurboQuantKv.PreLoadRefusal(Tq4, null, KvCommand.Serve, backend, paged: true, Q4eConfig(), hasDraftModel: false, isEdge0: false));
+        }
+        Assert.False(TurboQuantKvSupport.ArchitectureRunsInPlace(Q4eConfig(), isEdge0: true));
+        Assert.True(TurboQuantKvSupport.ArchitectureRunsInPlace(Q4eConfig()));
+
+        var e0 = new PreparableModel(Q4eConfig(), prepares: true, inPlace: true, edge0: true);
+        Assert.Contains(text, TurboQuantKv.PostLoadRefusal(Tq4, null, KvCommand.Run, false, e0.Config, e0, false, false));
+        Assert.Equal(0, e0.Prepared);   // nothing prepared on a host that is refused
+        Assert.Null(TurboQuantKv.QualityWarning(Tq4, Q4eConfig(), isEdge0: true));
+        Assert.NotNull(TurboQuantKv.QualityWarning(Tq4, Q4eConfig(), isEdge0: false));
+        // F16 is never touched.
+        Assert.Null(TurboQuantKv.PostLoadRefusal(KvCacheConfig.Default, null, KvCommand.Run, false, e0.Config, e0, false, false));
     }
 
     [Fact]
@@ -251,6 +299,15 @@ public sealed class TurboQuantQwen4ExpBaseTests : IDisposable
             var cache = Assert.IsType<TurboQuantInPlaceKvCache>(BuildThroughFactory(model, kv, _disposables));
             Assert.Equal(4, cache.Layout.MseBits);
         }
+
+        // The real flag front door of run / chat / bench: TryBuild, then the pre-load TurboQuantRefusal, then BuildKvConfig, then the shared post-load pass and factory.
+        Assert.True(DotLLM.Cli.Helpers.KvStorageCli.TryBuild("tq4", "tq4", null, null, 0, out var request, out string? flagError), flagError);
+        Assert.Null(DotLLM.Cli.Helpers.KvStorageCli.TurboQuantRefusal(KvCommand.Run, "tq4", "tq4", 0, false, "cpu"));
+        Assert.Null(DotLLM.Cli.Helpers.KvStorageCli.TurboQuantRefusal(KvCommand.Run, "tq4", "tq4", 0, false, "vulkan"));
+        var cliKv = DotLLM.Cli.Helpers.KvStorageCli.BuildKvConfig(request, 0, out _);
+        Assert.True(cliKv.IsTurboQuantAny);
+        Assert.Null(TurboQuantKv.PostLoadRefusal(cliKv, null, KvCommand.Run, false, model.Config, model, false, false));
+        Assert.Equal(4, Assert.IsType<TurboQuantInPlaceKvCache>(BuildThroughFactory(model, cliKv, _disposables)).Layout.MseBits);
 
         var options = new ServerOptions { Model = "x.gguf", Device = "cpu", CacheTypeK = "tq8", CacheTypeV = "tq8", UsePaged = true };
         Assert.Null(ServerStartup.PreLoadTurboQuantRefusal(options, model.Config));

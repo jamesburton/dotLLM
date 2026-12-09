@@ -1,5 +1,6 @@
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
+using DotLLM.Core.Attention;
 using DotLLM.Cuda.Architectures;
 using DotLLM.Server;
 using DotLLM.Tests.Unit.Models.Qwen4Exp;
@@ -94,7 +95,11 @@ public sealed class CudaQwen4ExpTqBaseTests(ITestOutputHelper output)
         Assert.False(host.SupportsInPlaceTurboQuant(tq4 with { TurboQuantUseQjl = true }));
         Assert.False(host.SupportsInPlaceTurboQuant(new KvCacheConfig(KvCacheDType.TurboQuant, KvCacheDType.Q8_0, TurboQuantBits: 4)));
         Assert.NotNull(TurboQuantKv.PostLoadRefusal(tq4 with { TurboQuantUseQjl = true }, null, KvCommand.Run, false, rig.Config, cuda, false, false));
-        Assert.NotNull(TurboQuantKv.CreateFactory(cuda, tq4));
+        IKvCache? seen = null;
+        TurboQuantKv.Observer = k => seen = k;
+        try { TurboQuantKv.CreateFactory(cuda, tq4)(rig.Config, 64); } finally { TurboQuantKv.Observer = null; }
+        using var built = Assert.IsType<CudaHybridKvCacheHandle>(seen);
+        Assert.Equal(4, cuda.Q4eTq!.Bits);
     }
 
     /// <summary>The fixture on CUDA: 100 tokens through the dense-to-sparse crossing against the CPU oracle (see the Vulkan twin for the near-tie allowance).</summary>

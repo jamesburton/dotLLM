@@ -638,7 +638,7 @@ public static class ServerStartup
     /// The TurboQuant refusal decidable before the model loads (#1888): mixed formats, a GPU device, the paged cache, the geometry, a draft
     /// model. Null when nothing is wrong yet; the post-load pass then checks the backend an <c>auto</c> device landed on, the host and MTP.
     /// </summary>
-    internal static string? PreLoadTurboQuantRefusal(ServerOptions options, ModelConfig config)
+    internal static string? PreLoadTurboQuantRefusal(ServerOptions options, ModelConfig config, bool isEdge0 = false)
     {
         var kv = BuildKvConfig(options, out string? mismatch);
         var backend = DeviceSpec.Parse(options.Device).Kind switch
@@ -649,7 +649,7 @@ public static class ServerStartup
             _ => KvBackendKind.Unknown,
         };
         return TurboQuantKv.PreLoadRefusal(kv, mismatch, KvCommand.Serve, backend, options.UsePaged, config,
-            hasDraftModel: !string.IsNullOrEmpty(options.SpeculativeModel));
+            hasDraftModel: !string.IsNullOrEmpty(options.SpeculativeModel), isEdge0: isEdge0);
     }
 
     /// <summary>
@@ -751,7 +751,7 @@ public static class ServerStartup
         ValidateSpeculativeDraftEarly(options, config);
 
         // #1888: a TurboQuant KV request that cannot run for real fails now, before the weights load.
-        if (PreLoadTurboQuantRefusal(options, config) is { } tqRefusal)
+        if (PreLoadTurboQuantRefusal(options, config, DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } tqRefusal)
         {
             gguf.Dispose();
             throw new InvalidServerOptionException(tqRefusal);

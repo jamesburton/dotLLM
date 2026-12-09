@@ -144,6 +144,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// <remarks>The MTP head's cells take the trunk's codec, so the head runs in place exactly when the trunk does.</remarks>
     public bool SupportsInPlaceTurboQuantMtp(KvCacheConfig kv) => SupportsInPlaceTurboQuant(kv);
 
+    /// <inheritdoc/>
+    public bool IsEdge0Host => _edge0 is not null;
+
     /// <summary>
     /// Sets this model's QSA K/V element format (<see langword="true"/> = Q8_0, <see langword="false"/> = F16) per instance (#2299), instead of reading
     /// <c>DOTLLM_CUDA_QWEN4EXP_KV</c> once at load: a request can choose its format and one process can hold two models in two formats. Frees any

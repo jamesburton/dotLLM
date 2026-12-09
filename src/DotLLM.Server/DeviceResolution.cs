@@ -144,6 +144,14 @@ public static class DeviceModelLoader
     public static MoeOffloadOptions? WithQwen4ExpTqPlan(MoeOffloadOptions? moeOffload, ModelConfig config, KvCacheConfig? kv)
         => Qwen4ExpTqPlanBits(config, kv) is null ? moeOffload : (moeOffload ?? MoeOffloadOptions.WithEnvironmentFallback(null)) with { KvRequest = kv };
 
+    private static readonly AsyncLocal<Action<DeviceKind, MoeOffloadOptions?, int?>?> s_planObserver = new();
+
+    /// <summary>
+    /// Test seam, scoped to the calling async context: sees the device kind, the offload options (with the KV request the CUDA planner reads) and the TurboQuant plan
+    /// bits (Vulkan) <see cref="LoadExact"/> loads with, before any device is touched. A test that throws from it aborts the load without a GPU.
+    /// </summary>
+    internal static Action<DeviceKind, MoeOffloadOptions?, int?>? PlanObserver { get => s_planObserver.Value; set => s_planObserver.Value = value; }
+
     /// <summary>
     /// Loads <paramref name="gguf"/> on exactly <paramref name="canonicalDevice"/> (<c>cpu</c>, <c>gpu:N</c> or <c>vulkan</c>); no fallback.
     /// </summary>
@@ -188,18 +196,21 @@ public static class DeviceModelLoader
             throw new NotSupportedException(
                 $"{config.Architecture} is a bidirectional embedding model and runs on the CPU only (requested '{canonicalDevice}'; the Vulkan encoders cover 'bert', 'nomic-bert', 'nomic-bert-moe' and 'gemma-embedding' only, #741 / #1471 / #1472); use --device cpu.");
 
+        // #2299: a qwen4exp TurboQuant request sizes the load plan with its codes + norms bytes on every GPU path: the Vulkan plan takes the bits, and the CUDA
+        // planner (CPU-expert layers, KV reservation) takes the request through the offload options. Not an F16 figure.
+        int? tqPlanBits = Qwen4ExpTqPlanBits(config, kv);
+        moeOffload = WithQwen4ExpTqPlan(moeOffload, config, kv);
+        s_planObserver.Value?.Invoke(spec.Kind, moeOffload, tqPlanBits);
+
         if (spec.Kind == DeviceKind.Vulkan)
         {
             if (requestedGpuLayers is > 0)
                 warn("--gpu-layers is ignored on vulkan: the whole model is device-resident (there is no partial offload).");
             var vkDev = VulkanDeviceFor(spec);
             log($"Vulkan inference ({vkDev.DeviceName})");
-            var (m, vkKv) = DotLLM.Vulkan.VulkanModelLoader.CreateOnDeviceFromGguf(gguf, config, spec.VulkanIndex, turboQuantBits: Qwen4ExpTqPlanBits(config, kv));
+            var (m, vkKv) = DotLLM.Vulkan.VulkanModelLoader.CreateOnDeviceFromGguf(gguf, config, spec.VulkanIndex, turboQuantBits: tqPlanBits);
             return (m, vkKv);
         }
-
-        // #2299: the qwen4exp CUDA planner (CPU-expert layers, KV reservation) charges a TurboQuant request its codes + norms, not an F16 figure.
-        moeOffload = WithQwen4ExpTqPlan(moeOffload, config, kv);
 
         if (GpuOffloadPlanner.IsAuto(requestedGpuLayers))
         {

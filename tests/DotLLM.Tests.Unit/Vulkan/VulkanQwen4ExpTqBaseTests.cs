@@ -94,10 +94,27 @@ public sealed class VulkanQwen4ExpTqBaseTests
             var (m, _) = DeviceModelLoader.LoadExact(gguf, config, "vulkan", null, threading, _ => { }, _ => { }, kv: tq4);
             using var tq = (VulkanQwen4ExpTransformerModel)m;
             Assert.Equal(4, tq.PlannedTqBits);
+            // The plan's BYTES, not only the bits: what residency / capacity / default context were sized with is the codes + norms figure of the 4-bit layout.
+            var layout4 = new DotLLM.Core.Attention.TurboQuantLayout(config.HeadDim, config.NumKvHeads, 4, DotLLM.Core.Attention.TurboQuantLayout.DefaultNorm);
+            long expectedTq = VulkanQwen4ExpTransformerModel.KvBytesPerToken(config, VulkanKvStorage.Tq, layout4);
+            Assert.Equal(expectedTq, tq.PlannedKvBytesPerToken);
 
             var (m2, _) = DeviceModelLoader.LoadExact(gguf, config, "vulkan", null, threading, _ => { }, _ => { });
             using var plain = (VulkanQwen4ExpTransformerModel)m2;
             Assert.Null(plain.PlannedTqBits);
+            Assert.True(plain.PlannedKvBytesPerToken > 0);
+            // Eager (DOTLLM_VK_QWEN4EXP_KV_LAZY=0) after preparation: the state's own K/V is TurboQuant, allocated whole, never F16 behind the TurboQuant plan.
+            bool lazyBefore = VulkanQwen4ExpTransformerModel.LazyKv;
+            try
+            {
+                VulkanQwen4ExpTransformerModel.LazyKv = false;
+                Assert.Null(TurboQuantKv.PostLoadRefusal(tq4, null, KvCommand.Run, false, tq.Config, tq, false, false));
+                using var eager = tq.CreateState();
+                Assert.Equal(VulkanKvStorage.Tq, eager.OwnKv.Storage);
+                Assert.True(eager.OwnKv.AllocatedLength > 0);
+            }
+            finally { VulkanQwen4ExpTransformerModel.LazyKv = lazyBefore; }
+            Assert.True(tq.PlannedKvBytesPerToken < plain.PlannedKvBytesPerToken, $"planned {tq.PlannedKvBytesPerToken} B/token for tq4 vs {plain.PlannedKvBytesPerToken} for the default");
             // The same request then configures cleanly (the plan and the codec agree).
             Assert.Null(TurboQuantKv.PostLoadRefusal(tq4, null, KvCommand.Run, false, tq.Config, tq, false, false));
             Assert.True(tq.InstanceKvBytesPerToken < plain.InstanceKvBytesPerToken, $"{tq.InstanceKvBytesPerToken} vs {plain.InstanceKvBytesPerToken}");
@@ -132,12 +149,24 @@ public sealed class VulkanQwen4ExpTqBaseTests
         Assert.True(host.SupportsInPlaceTurboQuant(tq4));
         Assert.True(host.SupportsInPlaceTurboQuantMtp(tq4));
         Assert.False(host.SupportsInPlaceTurboQuant(tq4 with { TurboQuantBits = 3 }), "the instance holds 4 bits");
+        Assert.False(host.SupportsInPlaceTurboQuant(tq4 with { TurboQuantSeed = tq4.TurboQuantSeed + 1 }), "the instance's rotation signs came from another seed");   // mutant: bits-only compare
+        // A second, different request on an instance that already runs TurboQuant K/V is a refusal message, not an exception (state exists after the first forward / cache).
+        using (var used = rig.Vk.CreateState())
+        {
+            string? conflict = TurboQuantKv.PostLoadRefusal(tq4 with { TurboQuantBits = 8 }, null, KvCommand.Run, false, rig.Config, rig.Vk, false, false);
+            Assert.NotNull(conflict);
+            Assert.Contains("conflicts with the format this model instance already runs", conflict);
+        }
         Assert.False(host.SupportsInPlaceTurboQuant(new KvCacheConfig(KvCacheDType.TurboQuant, KvCacheDType.Q8_0, TurboQuantBits: 4)));
         IKvCache? seen = null;
         TurboQuantKv.Observer = k => seen = k;
-        try { Assert.NotNull(TurboQuantKv.CreateFactory(rig.Vk, tq4)(rig.Config, 64)); } finally { TurboQuantKv.Observer = null; }
-        Assert.NotNull(seen);
-        (seen as IDisposable)?.Dispose();
+        try { TurboQuantKv.CreateFactory(rig.Vk, tq4)(rig.Config, 64); } finally { TurboQuantKv.Observer = null; }
+        var vkCache = Assert.IsType<VulkanNemotronHKvCache>(seen);
+        Assert.Equal(VulkanKvStorage.Tq, vkCache.Storage);
+        Assert.Equal(4, vkCache.TurboQuantLayout!.Value.MseBits);
+        Assert.NotNull(vkCache.TqConstants);
+        Assert.True(vkCache.TqConstants!.SameCodec(vkCache.TqConstants));
+        vkCache.Dispose();
     }
 
     /// <summary>

@@ -44,7 +44,10 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
 
     /// <inheritdoc/>
     /// <remarks>True for an eligible both-side MSE TurboQuant request (#2299, flipped in F1): the trunk gathers over codes and the MTP head's cells take the same codec.</remarks>
-    public bool SupportsInPlaceTurboQuant(KvCacheConfig kv) => TurboQuantInPlaceSupport.Eligible(kv, Config);
+    public bool SupportsInPlaceTurboQuant(KvCacheConfig kv) => _edge0Pack is null && TurboQuantInPlaceSupport.Eligible(kv, Config);
+
+    /// <inheritdoc/>
+    public bool IsEdge0Host => _edge0Pack is not null;
 
     /// <inheritdoc/>
     /// <remarks>The head's cells take the trunk cache's codec, so the head runs in place exactly when the trunk does.</remarks>
