@@ -211,6 +211,11 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         => new(_device, _kvSlotForLayer, _attentionLayerCount,
                Config.NumKvHeads, Config.HeadDim, maxSeqLen, storage, lazy, growthLimit);
 
+    /// <summary>Creates an in-place TurboQuant KV cache (#2299) with the given codec constants.</summary>
+    internal VulkanNemotronHKvCache CreateKvCache(int maxSeqLen, VulkanTqConstants tq, bool lazy, int growthLimit = 0)
+        => new(_device, _kvSlotForLayer, _attentionLayerCount,
+               Config.NumKvHeads, Config.HeadDim, maxSeqLen, tq, lazy, growthLimit);
+
     /// <summary>
     /// Creates a fresh per-sequence <see cref="VulkanGdnStateCache"/> sized for this
     /// model's GDN-layer count. The scheduler / multi-seq dispatcher should
@@ -1285,6 +1290,17 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     // ── Token-mixing path: full GQA attention ────────────────────────────────
 
     /// <summary>
+    /// TEST SEAM (#2299), null in production: when set, a TurboQuant cache is NOT attended in place. The delegate records a decode of the layer's codes into F32
+    /// (original space) and returns the K / V it wrote; the unchanged F32 attention then runs on them with the unrotated query and no output rotation. The decode
+    /// (the full-history expansion rule 2 forbids) lives in the TEST assembly; production only carries this delegate, so no scratch, kernel or allocation of the
+    /// expansion exists here. The test must allocate its scratch BEFORE a forward records (re-creating a descriptor-cached buffer mid-recording resets sets the
+    /// open command buffer already names) and drop the descriptor caches after (<see cref="Q4InvalidateCaches"/>).
+    /// </summary>
+    internal Func<nint, VulkanNemotronHKvCache, int, int, (VulkanDevice.Buffer K, VulkanDevice.Buffer V)>? Q4TqOracleDecode { get; set; }
+
+    private bool Q4TqScratchOracle => Q4TqOracleDecode is not null;
+
+    /// <summary>
     /// Records the full-attention forward for one layer (every fourth layer
     /// at qwen35moe interval=4). Q+Gate are fused in <c>attn_q</c> at output
     /// width <c>2 * nQ * headDim</c>; we de-interleave per head before
@@ -1394,17 +1410,40 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // 6. Attention.
         VulkanDevice.Buffer kSrc, vSrc;
         int seqKv, positionOffset;
+        // #2299 / D6: a narrow cache (TurboQuant codes, or an F16 head cache) that no QSA hook serves is read by its own kernel twins; the TurboQuant
+        // encode / rotation kernels live in the same set. The QSA hook (trunk) reads its TurboQuant cache through its own gather twin.
+        VulkanNarrowKvAttentionKernels? narrow = null;
+        Kernels.TqKvOperands? tqOps = null;
+        bool tqKv = false;
         if (kvCache is VulkanNemotronHKvCache vkCache)
         {
+            tqKv = vkCache.Storage == VulkanKvStorage.Tq;
+            if (tqKv || (vkCache.Storage == VulkanKvStorage.F16 && Q4AttentionHook is null))
+                narrow = _kernels.EnsureNarrowKv(vkCache.Storage, headDim, vkCache.TurboQuantLayout);
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
-            vkCache.RecordUpdate(cmdBuf, _state.K, _state.V, positions, seqLen, absoluteLayerIdx, Q4AttentionHook?.F16Writer);
-            if (vkCache.Storage != VulkanKvStorage.F32) KernelSupport.ComputeToComputeBarrier(cmdBuf);   // the F16 / Q8_0 convert kernels are compute writers
+            if (tqKv)
+            {
+                // The attention reads K in K code space: rotate the (post-RoPE, post-LoRA) query into it, in place. Q is dead after attention.
+                tqOps = vkCache.TqOperands(absoluteLayerIdx);
+                if (!Q4TqScratchOracle) narrow!.Rotate!.RecordQuery(cmdBuf, _state.Q, seqLen, numHeads, headDim, vkCache.TqSignsK);
+            }
+            // The encode reads the final K / V (after every LoRA delta, QK-norm and RoPE).
+            vkCache.RecordUpdate(cmdBuf, _state.K, _state.V, positions, seqLen, absoluteLayerIdx,
+                tqKv ? null : (Kernels.IVulkanKvF16Writer?)Q4AttentionHook?.F16Writer ?? (narrow is { } nw ? nw.Writer : null), tqKv ? narrow!.Encode : null);
+            if (vkCache.Storage != VulkanKvStorage.F32) KernelSupport.ComputeToComputeBarrier(cmdBuf);   // the F16 / Q8_0 / TurboQuant writers are compute kernels
             else KernelSupport.TransferToComputeBarrier(cmdBuf);
             TmStage("ar_kvwrite", seqLen);
             kSrc = vkCache.GetKeysBuffer(absoluteLayerIdx);
             vSrc = vkCache.GetValuesBuffer(absoluteLayerIdx);
             seqKv = vkCache.CurrentLength;
             positionOffset = positions[0];
+            if (tqKv && Q4TqScratchOracle)
+            {
+                // TEST ORACLE ONLY (#2299): decode the layer's codes to F32 in the ORIGINAL space and run the unchanged F32 attention on them with the
+                // unrotated query and no output rotation. The in-place path must agree with this to reduction noise; it is never taken in production.
+                (kSrc, vSrc) = Q4TqOracleDecode!(cmdBuf, vkCache, absoluteLayerIdx, seqKv);
+                narrow = null; tqOps = null;
+            }
         }
         else
         {
@@ -1418,11 +1457,20 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // qwen4exp QSA hook (#819): maintains the indexer key cache and, past the dense limit, replaces the dense dispatch below.
         // Null for every other architecture and for the MTP draft head, so their path is untouched.
         bool hookHandled = !bidirectionalBlock && Q4AttentionHook is { } hook && kvCache is VulkanNemotronHKvCache
-            && hook.RecordAttention(cmdBuf, absoluteLayerIdx, seqLen, positions, kSrc, vSrc, ((VulkanNemotronHKvCache)kvCache).Storage);
+            && hook.RecordAttention(cmdBuf, absoluteLayerIdx, seqLen, positions, kSrc, vSrc,
+                tqKv && Q4TqScratchOracle ? VulkanKvStorage.F32 : ((VulkanNemotronHKvCache)kvCache).Storage, tqOps);
 
-        if (!hookHandled && kvCache is VulkanNemotronHKvCache { Storage: not VulkanKvStorage.F32 })
-            throw new InvalidOperationException("A non-F32 (F16 or Q8_0) KV cache can only be attended by the QSA kernels (the dense kernels read F32); " +
+        if (!hookHandled && kvCache is VulkanNemotronHKvCache { Storage: VulkanKvStorage.Q8_0 })
+            throw new InvalidOperationException("A Q8_0 KV cache can only be attended by the QSA kernels (the dense kernels read F32); " +
                                                 "the QSA hook is missing or disabled for this forward.");
+        if (!hookHandled && narrow is null && !(tqKv && Q4TqScratchOracle) && kvCache is VulkanNemotronHKvCache { Storage: not VulkanKvStorage.F32 })
+            throw new InvalidOperationException("A non-F32 KV cache can only be attended by the QSA kernels or the narrow-KV kernel twins (the dense kernels read F32); " +
+                                                "the QSA hook is missing or disabled for this forward.");
+
+        var splitKvAttention = narrow is null ? _kernels.SplitKvAttention : narrow.SplitKvAttention;
+        var flashAttentionCoopmat = narrow is null ? _kernels.FlashAttentionCoopmat : narrow.FlashAttentionCoopmat;
+        var flashAttention = narrow is null ? _kernels.FlashAttention : narrow.FlashAttention;
+        var attention = narrow is null ? _kernels.Attention : narrow.Attention;
 
         if (hookHandled)
         {
@@ -1430,13 +1478,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         }
         else if (bidirectionalBlock)
         {
+            if (narrow is not null)
+                throw new InvalidOperationException("The Clover bidirectional block attention reads F32 K/V; a TurboQuant or F16 narrow cache cannot be attended through it.");
             // Clover block preview (#1815): every block row attends the whole prefix and the whole block.
             _kernels.Attention.Record(cmdBuf, _state.Q, kSrc, vSrc, _state.AttnOutput,
                 seqQ: seqLen, seqKv: seqKv,
                 numHeads: numHeads, numKvHeads: numKvHeads, headDim: headDim,
                 positionOffset: positionOffset, slidingWindow: 0, maskMode: AttentionMaskMode.Bidirectional);
         }
-        else if (_kernels.SplitKvAttention is not null && seqLen == 1
+        else if (splitKvAttention is not null && seqLen == 1
             && headDim <= VulkanSplitKvAttentionKernel.MaxHeadDim
             && VulkanSplitKvAttentionKernel.WouldSplit(seqKv, numHeads))
         {
@@ -1449,40 +1499,47 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             // shared-expert matmul, unrelated to split-KV). Until #356 lands this
             // architecture ships on the shared kernel's CPU-oracle parity plus
             // synthetic-weight forward tests, like Nemotron-H.
-            _kernels.SplitKvAttention.Record(cmdBuf, _state.Q, kSrc, vSrc, _state.AttnOutput,
+            splitKvAttention.Record(cmdBuf, _state.Q, kSrc, vSrc, _state.AttnOutput,
                 seqQ: seqLen, seqKv: seqKv,
                 numHeads: numHeads, numKvHeads: numKvHeads, headDim: headDim,
-                positionOffset: positionOffset, slidingWindow: 0);
+                positionOffset: positionOffset, slidingWindow: 0, tq: tqOps);
         }
-        else if (Q4SplitKvRows && Q4AttentionHook is not null && _kernels.SplitKvRowsAttention is { } rowsKernel && positions.Length == seqLen
+        else if (narrow is null && Q4SplitKvRows && Q4AttentionHook is not null && _kernels.SplitKvRowsAttention is { } rowsKernel && positions.Length == seqLen
             && headDim <= VulkanSplitKvAttentionKernel.MaxHeadDim && VulkanSplitKvRowsAttentionKernel.CanServe(seqLen, positionOffset, numHeads)
             && IsConsecutive(positions))
         {
             // Speculative verify rows (#909 follow-up): per-row split-KV, each row the 1-row decode kernel's computation at its own length.
             rowsKernel.Record(cmdBuf, _state.Q, kSrc, vSrc, _state.AttnOutput, seqLen, numHeads, numKvHeads, headDim, positionOffset);
         }
-        else if (_kernels.FlashAttentionCoopmat is not null && seqLen > 1 && headDim <= _kernels.FlashAttentionCoopmat.SupportedMaxHeadDim)
+        else if (flashAttentionCoopmat is not null && seqLen > 1 && headDim <= flashAttentionCoopmat.SupportedMaxHeadDim)
         {
-            _kernels.FlashAttentionCoopmat.Record(cmdBuf, _state.Q, kSrc, vSrc, _state.AttnOutput,
+            flashAttentionCoopmat.Record(cmdBuf, _state.Q, kSrc, vSrc, _state.AttnOutput,
                 seqQ: seqLen, seqKv: seqKv,
                 numHeads: numHeads, numKvHeads: numKvHeads, headDim: headDim,
-                positionOffset: positionOffset, slidingWindow: 0);
+                positionOffset: positionOffset, slidingWindow: 0, tq: tqOps);
         }
-        else if (_kernels.FlashAttention is not null && seqLen > 1 && headDim <= _kernels.FlashAttention.SupportedMaxHeadDim)
+        else if (flashAttention is not null && seqLen > 1 && headDim <= flashAttention.SupportedMaxHeadDim)
         {
-            _kernels.FlashAttention.Record(cmdBuf, _state.Q, kSrc, vSrc, _state.AttnOutput,
+            flashAttention.Record(cmdBuf, _state.Q, kSrc, vSrc, _state.AttnOutput,
                 seqQ: seqLen, seqKv: seqKv,
                 numHeads: numHeads, numKvHeads: numKvHeads, headDim: headDim,
-                positionOffset: positionOffset, slidingWindow: 0);
+                positionOffset: positionOffset, slidingWindow: 0, tq: tqOps);
         }
         else
         {
-            _kernels.Attention.Record(cmdBuf, _state.Q, kSrc, vSrc, _state.AttnOutput,
+            attention.Record(cmdBuf, _state.Q, kSrc, vSrc, _state.AttnOutput,
                 seqQ: seqLen, seqKv: seqKv,
                 numHeads: numHeads, numKvHeads: numKvHeads, headDim: headDim,
-                positionOffset: positionOffset, slidingWindow: 0);
+                positionOffset: positionOffset, slidingWindow: 0, tq: tqOps);
         }
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        if (tqKv && !Q4TqScratchOracle)
+        {
+            // The attention accumulated in V code space: rotate the output back to the original space BEFORE the sigmoid gate below (the gate is
+            // elementwise in the original space and does not commute with the rotation) and before o_proj reads it.
+            narrow!.Rotate!.RecordOutput(cmdBuf, _state.AttnOutput, seqLen, numHeads, headDim, ((VulkanNemotronHKvCache)kvCache!).TqSignsV);
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        }
         TmStage("attn_rope_core", seqLen);
 
         // 7. Apply sigmoid(gate) element-wise to attention output.

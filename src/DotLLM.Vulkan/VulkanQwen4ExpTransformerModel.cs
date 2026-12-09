@@ -110,6 +110,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <summary>This model's own K/V format (#2299), or null to follow the process-wide <see cref="KvStorage"/> / <c>DOTLLM_VK_QWEN4EXP_KV</c> default. Set per instance by <see cref="ConfigureKvStorage"/>.</summary>
     private VulkanKvStorage? _kvStorageOverride;
 
+    /// <summary>The TurboQuant bits the load plan was sized for (<c>BuildFromGguf(..., turboQuantBits)</c>), null when the plan was not TurboQuant.</summary>
+    private int? _plannedTqBits;
+
     /// <summary>The host owns its KV (one cache per sequence in the model's own format) and never uses the engine's paged pool (#2299).</summary>
     public bool NeverUsesPagedKv => true;
 
@@ -119,6 +122,78 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// touched and no format is chosen: a TurboQuant request is refused, never served by the F16 cache.
     /// </remarks>
     public bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv) => false;
+
+    /// <summary>The codec constants of this instance's in-place TurboQuant K/V (#2299), or null when it is not configured for TurboQuant.</summary>
+    private VulkanTqConstants? _tqConst;
+
+    /// <summary>The TurboQuant layout this instance runs in place, or null.</summary>
+    internal DotLLM.Core.Attention.TurboQuantLayout? TurboQuantLayout => _tqConst?.Layout;
+
+    /// <summary>
+    /// Switches THIS instance's K/V to TurboQuant read in place (#2299): every QSA layer's cache holds only the packed codes and one F16 norm per head
+    /// vector, written by the encode kernel from the final K / V projections and read in code space by the <c>qsa_attention_kvtq</c> gather (the query is
+    /// rotated into K code space after RoPE, the merged output out of V code space BEFORE the sigmoid gate). The MTP head, when attached, keeps its own cache
+    /// in the same codec. No decoded history exists in any format and nothing falls back to another cache format. The codec constants come from the caller
+    /// (<c>TurboQuantCodec</c>: <c>Centroids</c>, the K codec's and the V codec's <c>RotationSigns</c>, <c>InvSqrtD</c>); the Vulkan project does not depend on
+    /// the Engine codec. Sets no process-wide static. Returns false, changing nothing observable, when the host cannot serve it (QSA disabled, head dim not
+    /// a power of two at most 256, an odd KV head count, a missing SPIR-V blob). Call it before the first forward: it re-creates the default sequence state.
+    /// <para>The user-facing capability (<see cref="IModel.SupportsInPlaceTurboQuant"/>) stays false until step F1 of #2299 flips it.</para>
+    /// </summary>
+    /// <param name="mseBits">Bits per coordinate (1..8).</param>
+    /// <param name="centroids">The <c>2^mseBits</c> centroids, already scaled by 1/sqrt(d).</param>
+    /// <param name="signsK">K rotation signs (+-1, head-dim entries).</param>
+    /// <param name="signsV">V rotation signs (a different seed).</param>
+    /// <param name="invSqrtD">The codec's exact 1/sqrt(headDim).</param>
+    /// <param name="normFormat">Norm storage, F16 (default) or BF16.</param>
+    /// <returns>Whether this instance now runs TurboQuant K/V in place.</returns>
+    public bool TryUseInPlaceTurboQuantKv(int mseBits, ReadOnlySpan<float> centroids, ReadOnlySpan<float> signsK, ReadOnlySpan<float> signsV, float invSqrtD,
+        DotLLM.Core.Attention.TqNormFormat? normFormat = null)
+    {
+        if (_spvDir is null || !VulkanQwen4ExpQsa.Enabled) return false;
+        int hd = Config.HeadDim, nkv = Config.NumKvHeads;
+        if (hd <= 0 || (hd & (hd - 1)) != 0 || hd > TqRotateKernel.MaxHeadDim) return false;
+        if (mseBits is < 1 or > 8) throw new ArgumentOutOfRangeException(nameof(mseBits));
+        if (centroids.Length != 1 << mseBits) throw new ArgumentException("centroids must have 2^mseBits entries.", nameof(centroids));
+        if (signsK.Length != hd || signsV.Length != hd) throw new ArgumentException("signs must have headDim entries.", nameof(signsK));
+        var layout = new DotLLM.Core.Attention.TurboQuantLayout(hd, nkv, mseBits, normFormat ?? DotLLM.Core.Attention.TurboQuantLayout.DefaultNorm);
+        if (layout.Norm == DotLLM.Core.Attention.TqNormFormat.F32Reference)
+            throw new NotSupportedException("FP32 norms are a reference format (oracles, A/B measurement); a serving cache stores F16 or BF16 norms (CLAUDE.md precision rule 1).");
+        if (layout.Norm is not (DotLLM.Core.Attention.TqNormFormat.F16 or DotLLM.Core.Attention.TqNormFormat.Bf16) || (nkv & 1) != 0) return false;
+        var candidate = new VulkanTqConstants(layout, centroids.ToArray(), signsK.ToArray(), signsV.ToArray(), invSqrtD);
+        // Idempotent like ConfigureKvStorage: the identical codec already in effect is a no-op, also once the format is locked.
+        if (_kvStorageOverride == VulkanKvStorage.Tq && _tqConst is not null && _tqConst.SameCodec(candidate)) return true;
+        if (KvFormatLocked)
+            throw new InvalidOperationException("This qwen4exp model already runs a K/V format (a sequence state, a cache or a forward is live); configure TurboQuant right after the load, before the first state or forward.");
+        if (_plannedTqBits is { } planned && planned != mseBits)
+            throw new InvalidOperationException($"The load plan (residency, KV capacity, default context) was sized for TurboQuant {planned} bits per coordinate; configuring {mseBits} bits would invalidate it. Reload with BuildFromGguf(..., turboQuantBits: {mseBits}).");
+        try
+        {
+            // The core's encode / rotation / dense twins first: if they cannot be built nothing observable has changed (the QSA twin is built atomically).
+            _core.Q4EnsureTurboQuantKernels(layout);
+            _qsa.EnableTurboQuant(_spvDir, layout);
+        }
+        catch (Exception e) when (e is FileNotFoundException or NotSupportedException or Interop.VulkanException)
+        {
+            return false;
+        }
+        _tqConst = candidate;
+        _kvStorageOverride = VulkanKvStorage.Tq;
+        RebuildDefaultStateForTest();
+        return true;
+    }
+
+    /// <summary>TEST SEAM (#2299): the scratch-decode oracle for the trunk AND the MTP head cores (see <c>Q4TqOracleDecode</c>); null in production.</summary>
+    internal Func<nint, VulkanNemotronHKvCache, int, int, (VulkanDevice.Buffer K, VulkanDevice.Buffer V)>? TqOracleDecode
+    {
+        get => _core.Q4TqOracleDecode;
+        set { _core.Q4TqOracleDecode = value; if (_mtp is not null) _mtp.Core.Q4TqOracleDecode = value; }
+    }
+
+    /// <summary>TEST SEAM (#2299): drops the kernel descriptor caches of the trunk and head cores (after the oracle scratch was (re)allocated).</summary>
+    internal void InvalidateCoreCaches() { _core.Q4InvalidateCaches(); _mtp?.Core.Q4InvalidateCaches(); }
+
+    /// <summary>Bytes per token of the K/V + indexer caches in THIS instance's K/V format (what the overflow message and the attach estimate charge).</summary>
+    internal long InstanceKvBytesPerToken => Qwen4ExpResidencyPlan.ContextBytes(Config, 4096, KvElementBytes(InstanceKvStorage, _tqConst?.Layout), IndexerRawF16) / 4096;
 
     /// <summary>
     /// The K/V format a new sequence state of THIS model gets (#2299): its own <see cref="ConfigureKvStorage"/> choice, else the process-wide
@@ -151,6 +226,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                 $"This qwen4exp model already runs in {InstanceKvStorage} K/V (a sequence state, a cache or a forward is live); it cannot switch to {storage}. " +
                 "Configure the format right after the load, before the first state or forward.");
         _kvStorageOverride = storage;
+        _tqConst = null;
         RebuildDefaultStateForTest();
     }
 
@@ -367,7 +443,11 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         var storage = ResolveKvStorage();
         bool lazy = LazyKv, rawF16 = IndexerRawF16;
         if (rawF16 && !_qsa.F16Supported) throw new NotSupportedException("F16 indexer keys need qsa_pool_f16raw.spv / convert_f32_to_f16_range.spv next to the other SPIR-V blobs.");
-        var state = new VulkanQwen4ExpSequenceState(_core.Q4CreateGdnState(), () => _core.Q4CreateKvCache(_kvCapacity, storage, lazy), _ple?.CreateState(),
+        var tqc = storage == VulkanKvStorage.Tq ? _tqConst : null;
+        Func<VulkanNemotronHKvCache> kvFactory = tqc is not null
+            ? () => _core.Q4CreateKvCache(_kvCapacity, tqc, lazy)
+            : () => _core.Q4CreateKvCache(_kvCapacity, storage, lazy);
+        var state = new VulkanQwen4ExpSequenceState(_core.Q4CreateGdnState(), kvFactory, _ple?.CreateState(),
             () => new VulkanQwen4ExpIndexerState(_device, _qsa.Ordinal.Count(o => o >= 0), _kvCapacity, _q4.IndexerKeyLength, _q4.IndexerBlockSize, lazy, rawF16));
         if (_pleDev is not null) state.PleDev = _pleDev.CreateSeqState();   // #2239: a ping-pong pair of conv history (2 x 288 KiB at F32 on Qwen4-35B-A3B), allocated with the state so no forward pays for it
         return state;
@@ -381,7 +461,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     internal DeviceMemoryAdmissionException ContextOverflow(int reach)
         => new($"qwen4exp on Vulkan serves a {Config.MaxSequenceLength}-token context window (K/V and indexer caches sized for {_kvCapacity}); " +
                $"this call would reach {reach}. Shorten the prompt or max_tokens, or restart with a larger --ctx-size (DOTLLM_VK_QWEN4EXP_CONTEXT) if the device has the memory " +
-               $"(K/V + indexer cost {KvBytesPerToken(Config, InstanceKvStorage) / 1024.0:F1} KiB per token in the current {InstanceKvStorage} K/V format).");
+               $"(K/V + indexer cost {InstanceKvBytesPerToken / 1024.0:F1} KiB per token in the current {InstanceKvStorage} K/V format).");
 
     private VulkanKvStorage ResolveKvStorage() => ResolveKvStorage(InstanceKvStorage);
 
@@ -389,6 +469,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     {
         if (s == VulkanKvStorage.F16 && !_qsa.F16Supported)
             throw new NotSupportedException("DOTLLM_VK_QWEN4EXP_KV=f16 needs qsa_attention_f16kv.spv / convert_f32_to_f16_range.spv next to the other SPIR-V blobs.");
+        if (s == VulkanKvStorage.Tq && (_tqConst is null || !_qsa.TurboQuantSupported))
+            throw new NotSupportedException("TurboQuant K/V on the qwen4exp Vulkan host needs TryUseInPlaceTurboQuantKv (codec constants and qsa_attention_kvtq.spv).");
         if (s == VulkanKvStorage.Q8_0 && !_qsa.Q8Supported)
             throw new NotSupportedException("DOTLLM_VK_QWEN4EXP_KV=q8_0 needs qsa_attention_q8kv.spv / convert_f32_to_q8_0_kv_range.spv next to the other SPIR-V blobs.");
         return s;
@@ -398,7 +480,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// Allocates an engine KV cache for the QSA layers (capacity clamped to <see cref="ContextCapacity"/>), in the format of <see cref="KvStorage"/>;
     /// grows on demand unless <see cref="LazyKv"/> is off.
     /// </summary>
-    public VulkanNemotronHKvCache CreateKvCache(int maxSeqLen) => HandOut(() => _core.Q4CreateKvCache(Math.Min(maxSeqLen, _kvCapacity), ResolveKvStorage(), LazyKv));
+    public VulkanNemotronHKvCache CreateKvCache(int maxSeqLen) => HandOut(() =>
+    {
+        var storage = ResolveKvStorage();
+        int len = Math.Min(maxSeqLen, _kvCapacity);
+        return storage == VulkanKvStorage.Tq ? _core.Q4CreateKvCache(len, _tqConst!, LazyKv) : _core.Q4CreateKvCache(len, storage, LazyKv);
+    });
 
     /// <summary>
     /// Grows the lazily allocated K/V cache and indexer state of a sequence to hold <paramref name="positions"/> positions (before any recording), and
