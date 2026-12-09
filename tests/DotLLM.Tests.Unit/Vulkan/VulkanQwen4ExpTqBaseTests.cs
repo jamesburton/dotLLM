@@ -74,6 +74,38 @@ public sealed class VulkanQwen4ExpTqBaseTests
     }
 
     /// <summary>
+    /// The shared loader (the call run, chat and serve make) sizes the Vulkan qwen4exp load plan for the TurboQuant request: the model reports the planned bits and the
+    /// per-token bytes follow the codec. Mutant: <c>LoadExact</c> drops the plan bits (fails <c>PlannedTqBits</c>).
+    /// </summary>
+    [SkippableFact]
+    public void LoadExact_WithATurboQuantRequest_PlansTheVulkanLoadWithTurboQuantBytes()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out _);
+        string dir = Path.Combine(Path.GetTempPath(), "dotllm-q4e-plan-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, "q4e.gguf");
+        File.WriteAllBytes(path, Fixture());
+        try
+        {
+            var tq4 = new KvCacheConfig(KvCacheDType.TurboQuant, KvCacheDType.TurboQuant, TurboQuantBits: 4);
+            using var gguf = DotLLM.Models.Gguf.GgufFile.Open(path);
+            var config = DotLLM.Models.Gguf.GgufModelConfigExtractor.Extract(gguf.Metadata);
+            var threading = new DotLLM.Core.Configuration.ThreadingConfig(0, 0);
+            var (m, _) = DeviceModelLoader.LoadExact(gguf, config, "vulkan", null, threading, _ => { }, _ => { }, kv: tq4);
+            using var tq = (VulkanQwen4ExpTransformerModel)m;
+            Assert.Equal(4, tq.PlannedTqBits);
+
+            var (m2, _) = DeviceModelLoader.LoadExact(gguf, config, "vulkan", null, threading, _ => { }, _ => { });
+            using var plain = (VulkanQwen4ExpTransformerModel)m2;
+            Assert.Null(plain.PlannedTqBits);
+            // The same request then configures cleanly (the plan and the codec agree).
+            Assert.Null(TurboQuantKv.PostLoadRefusal(tq4, null, KvCommand.Run, false, tq.Config, tq, false, false));
+            Assert.True(tq.InstanceKvBytesPerToken < plain.InstanceKvBytesPerToken, $"{tq.InstanceKvBytesPerToken} vs {plain.InstanceKvBytesPerToken}");
+        }
+        finally { try { Directory.Delete(dir, true); } catch (IOException) { } }
+    }
+
+    /// <summary>
     /// F1 flip: <c>ConfigureKvStorage(Tq)</c> still refuses (TurboQuant arrives through the codec constants, never through a bare format switch), the capability is
     /// false until the shared pass has prepared the instance, and then the request is accepted without <c>--no-paged</c>, MTP head included, and the factory builds
     /// the Vulkan in-place cache. QJL and mixed pairs stay refused. Mutant: <c>PrepareHost</c> skips the Vulkan qwen4exp codec hand-off (fails the Null rows).

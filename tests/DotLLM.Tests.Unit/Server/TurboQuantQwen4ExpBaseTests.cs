@@ -259,6 +259,45 @@ public sealed class TurboQuantQwen4ExpBaseTests : IDisposable
         Assert.Equal(8, served.Layout.MseBits);
     }
 
+    // ---------------------------------------------------------------- load plan (F1 fold-in): the plan is sized with TurboQuant bytes
+
+    /// <summary>
+    /// The CLI / serve load path sizes the qwen4exp plan with the request: the shared loader derives the Vulkan plan bits and attaches the KV request to the CUDA planner
+    /// options, and the planner then charges codes + norms (<c>2 x layers x kvHeads x (4 x CodeUintsPerVec + NormBytes)</c> per token), not F16. Mutants: the helper returns the
+    /// options unchanged (KvRequest stays null, so the planned bytes are the F16 figure: fails the equality); the bits helper ignores the architecture / eligibility (fails the
+    /// Llama and QJL rows); the CUDA planner ignoring the request is pinned by <c>CudaQwen4ExpTqTests</c>.
+    /// </summary>
+    [Fact]
+    public void LoadPlan_Qwen4ExpTurboQuantRequest_IsPlannedWithCodesAndNorms_NotF16()
+    {
+        var cfg = Q4eConfig(headDim: 256);
+        const int layers = 10, tokens = 4096;
+        Assert.Equal(4, DeviceModelLoader.Qwen4ExpTqPlanBits(cfg, Tq4));
+        Assert.Equal(8, DeviceModelLoader.Qwen4ExpTqPlanBits(cfg, Tq4 with { TurboQuantBits = 8 }));
+        Assert.Null(DeviceModelLoader.Qwen4ExpTqPlanBits(cfg, null));
+        Assert.Null(DeviceModelLoader.Qwen4ExpTqPlanBits(cfg, new KvCacheConfig(KvCacheDType.Q8_0, KvCacheDType.Q8_0)));
+        Assert.Null(DeviceModelLoader.Qwen4ExpTqPlanBits(cfg, Tq4 with { TurboQuantUseQjl = true }));
+        Assert.Null(DeviceModelLoader.Qwen4ExpTqPlanBits(cfg with { Architecture = Architecture.Llama }, Tq4));
+
+        var opts = DeviceModelLoader.WithQwen4ExpTqPlan(null, cfg, Tq4);
+        Assert.NotNull(opts);
+        Assert.Equal(Tq4, opts!.KvRequest);
+        long planned = DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel.PlannedKvBytes(cfg, layers, tokens, opts.KvRequest, q8: false);
+        long f16 = DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel.PlannedKvBytes(cfg, layers, tokens, null, q8: false);
+        long expected = tokens * new TurboQuantLayout(cfg.HeadDim, cfg.NumKvHeads, 4, TurboQuantLayout.DefaultNorm).KvBytesPerPosition(layers);
+        Assert.Equal(expected, planned);
+        Assert.True(planned * 3 < f16, $"tq4 plan {planned} B should be under a third of the F16 plan {f16} B");
+        // 35B-A3B geometry (10 QSA layers, 2 KV heads, hd256): 5,200 B/token at tq4 against 20,480 at F16.
+        Assert.Equal(5200, new TurboQuantLayout(256, 2, 4, TurboQuantLayout.DefaultNorm).KvBytesPerPosition(10));
+        Assert.Equal(20480, 10L * 2 * 2 * 256 * 2);
+
+        // Anything else is left exactly as given.
+        var own = new DotLLM.Core.Moe.MoeOffloadOptions { ContextTokens = 123 };
+        Assert.Same(own, DeviceModelLoader.WithQwen4ExpTqPlan(own, cfg, null));
+        Assert.Same(own, DeviceModelLoader.WithQwen4ExpTqPlan(own, cfg with { Architecture = Architecture.Llama }, Tq4));
+        Assert.Equal(123, DeviceModelLoader.WithQwen4ExpTqPlan(own, cfg, Tq4)!.ContextTokens);   // the caller's other settings survive
+    }
+
     /// <summary>D7: tq4 carries a lower-precision warning on this host; tq8 and other hosts carry none; the wording claims no measured result.</summary>
     [Fact]
     public void QualityWarning_Tq4OnQwen4Exp_IsLoudAndNeutral()

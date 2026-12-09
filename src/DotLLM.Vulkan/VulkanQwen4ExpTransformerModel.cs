@@ -113,6 +113,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <summary>The TurboQuant bits the load plan was sized for (<c>BuildFromGguf(..., turboQuantBits)</c>), null when the plan was not TurboQuant.</summary>
     private int? _plannedTqBits;
 
+    /// <summary>The TurboQuant bits the load plan was sized for, or null when it was sized for F32 / F16 / Q8_0 (test and diagnostics).</summary>
+    internal int? PlannedTqBits => _plannedTqBits;
+
     /// <summary>The host owns its KV (one cache per sequence in the model's own format) and never uses the engine's paged pool (#2299).</summary>
     public bool NeverUsesPagedKv => true;
 

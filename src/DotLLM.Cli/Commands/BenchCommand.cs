@@ -318,6 +318,8 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
         DotLLM.Vulkan.VulkanDevice? vulkanDevice = null;
         string deviceLabel = "";
         var moeNotes = new List<string>();   // expert-offload load notes, printed after the spinner (#1070)
+        // #2299: a TurboQuant request sizes the qwen4exp load plan (codes + norms bytes per token, not F16).
+        DotLLM.Core.Configuration.KvCacheConfig? benchPlanKv = DotLLM.Cli.Helpers.KvStorageCli.BuildKvConfig(kvRequest, 0, out _) is { IsTurboQuantAny: true } planKvCfg ? planKvCfg : null;
 
         void LoadModel()
         {
@@ -337,11 +339,11 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
                     // loaders; their GDN layers have no attn_output.weight.
                     // Without --ctx-size the offload budget reserves KV for what this run uses, not the model's maximum (#1071).
                     (model, kvFactory) = DotLLM.Cuda.CudaModelLoader.CreateFromGguf(gguf, config, gpuId,
-                        moeOffload: MoeOffloadCli.Build(settings.MoeValues with
+                        moeOffload: DotLLM.Server.DeviceModelLoader.WithQwen4ExpTqPlan(MoeOffloadCli.Build(settings.MoeValues with
                         {
                             ContextTokens = settings.CtxSize ?? Math.Min(config.MaxSequenceLength,
                                 promptTokens.Length + maxDepth + settings.GenTokens + 8),
-                        }) with { Log = moeNotes.Add });
+                        }) with { Log = moeNotes.Add }, config, benchPlanKv));   // #2299: a qwen4exp TurboQuant request plans its codes + norms bytes
                     deviceLabel = DotLLM.Cuda.CudaDevice.GetDevice(gpuId).Name;
                     break;
 
@@ -353,7 +355,8 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
                     // THE shared per-architecture Vulkan dispatch (#259).
                     (model, kvFactory) = DotLLM.Vulkan.VulkanModelLoader.CreateFromGguf(
                         vulkanDevice, gguf, config, ResolveSpvDir(),
-                        DotLLM.Core.Moe.MoeOffloadOptions.ResolveCpuMoeLayers(settings.CpuMoe, settings.NCpuMoeLayers));
+                        DotLLM.Core.Moe.MoeOffloadOptions.ResolveCpuMoeLayers(settings.CpuMoe, settings.NCpuMoeLayers),
+                        DotLLM.Server.DeviceModelLoader.Qwen4ExpTqPlanBits(config, benchPlanKv));
                     deviceLabel = vulkanDevice.DeviceName;
                     if (model is DotLLM.Vulkan.VulkanQwen3MoeHybridTransformerModel vkMoe
                         && vkMoe.NCpuMoeLayers > 0 && !settings.Json)
