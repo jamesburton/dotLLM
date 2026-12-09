@@ -59,6 +59,18 @@ public class SchemaCompilerRecursionTests
     }
 
     [Fact]
+    public void Rfc6901Escapes_TildeOneIsLiteral_NotSlash()
+    {
+        // Name is literally "~1": pointer "~01". Unescaping ~0 before ~1 would turn it into "/".
+        var schema = SchemaCompiler.Compile("""
+            { "$defs": { "~1": { "type": "object", "properties": { "x": { "$ref": "#/$defs/~01" } } },
+                         "/": { "type": "string" } },
+              "$ref": "#/$defs/~01" }
+            """);
+        Assert.Equal(0, schema.Nodes[0].Properties!["x"]);
+    }
+
+    [Fact]
     public void MutuallyRecursiveDefs_Compile()
     {
         var schema = SchemaCompiler.Compile("""

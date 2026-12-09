@@ -215,4 +215,20 @@ public class RecursiveSchemaConstraintTests
         for (int i = 0; i < 64; i++) Feed(c, "[", requireAllowed: false);
         Assert.False(Allowed(c, '['), "at-cap state must not be served the shallow mask");
     }
+
+    [Fact]
+    public void MaxDepth_MaskCache_DoesNotLeakAcrossDepths_WhenForked()
+    {
+        // anyOf of two array alternatives keeps two live branches, so the composite (hashed)
+        // key path is used; it must also separate the depth-cap state from a shallow one.
+        var c = Make("""
+            { "anyOf": [ { "type": "array", "items": { "$ref": "#" } },
+                         { "type": "array", "items": { "$ref": "#" }, "maxItems": 9 } ] }
+            """);
+        for (int i = 0; i < 64; i++) Feed(c, "[");
+        Assert.False(Allowed(c, '['));
+        c.Reset();
+        for (int i = 0; i < 3; i++) Feed(c, "[");
+        Assert.True(Allowed(c, '['), "shallow forked state must not be served the at-cap mask");
+    }
 }
