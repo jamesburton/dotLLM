@@ -13,8 +13,9 @@ namespace DotLLM.Vulkan;
 /// What a rejected row mutates on this host, and how the checkpoint covers each piece:
 /// <list type="bullet">
 /// <item>Gated-DeltaNet recurrent state and conv window of every GDN layer: copied device to device (pooled spare).</item>
-/// <item>The n-gram (PLE) hash window and dilated-conv history: host state, <see cref="Qwen4ExpPleState.CopyFrom"/>. The device PLE path only holds projection scratch on this
-/// branch; a device-resident history (#2289) needs its own rollback.</item>
+/// <item>The n-gram (PLE) hash window and dilated-conv history: host state, <see cref="Qwen4ExpPleState.CopyFrom"/>. When the sequence runs the PLE branch on the device
+/// (#2239, <c>PleOnDevice</c>) the conv history lives in <c>PleDev</c> (a ping-pong pair; the host conv history is stale by design), so the live buffer is also copied
+/// device to device into a pooled spare, and the choice (<c>PleOnDevice</c>, format, zero-fill flag) is restored with it.</item>
 /// <item>The sequence length <c>state.Length</c>: the forward refuses <c>positions[0] != state.Length</c>, so a replay after a rollback needs it restored.</item>
 /// <item>The QSA indexer keys and pooled blocks: position-addressed (a pooled block is a pure function of raw rows, re-derived when its last row is rewritten), so the restored
 /// length IS the rollback; nothing is copied.</item>
@@ -48,16 +49,25 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
     internal bool AdapterOnSingleRowOnlyMutant { get; set; }
 
     private VulkanGdnStateCache? _spareGdnCheckpoint;
+    private VulkanDevice.Buffer? _sparePleHistCheckpoint;
 
     /// <inheritdoc/>
     public bool SupportsRecurrentStateCheckpoint => true;
 
     /// <inheritdoc/>
-    public long RecurrentStateCheckpointBytes => _defaultState.Gdn.AllocatedBytes + (_defaultState.Ple?.StateBytes ?? 0);
+    public long RecurrentStateCheckpointBytes => _defaultState.Gdn.AllocatedBytes + (_defaultState.Ple?.StateBytes ?? 0) + (_defaultState.PleDev?.Live.Size ?? 0);
 
     /// <summary>One checkpoint: the GDN snapshot (returned to the model's spare slot on dispose), a private PLE copy and the length.</summary>
-    private sealed class Q4Checkpoint(VulkanQwen4ExpTransformerModel owner, VulkanGdnStateCache gdn, Qwen4ExpPleState? ple, int length) : IDisposable
+    private sealed class Q4Checkpoint(VulkanQwen4ExpTransformerModel owner, VulkanGdnStateCache gdn, Qwen4ExpPleState? ple, int length,
+        bool? pleOnDevice, PleConvFormat pleFmt, bool pleNeedsZero, VulkanDevice.Buffer? pleHist) : IDisposable
     {
+        /// <summary>The sequence's <c>PleOnDevice</c> at checkpoint time (null = undecided: no forward yet).</summary>
+        public bool? PleOnDevice { get; } = pleOnDevice;
+        public PleConvFormat PleFmt { get; } = pleFmt;
+        public bool PleNeedsZero { get; } = pleNeedsZero;
+        /// <summary>Copy of the live device PLE conv history, or null when the sequence does not run PLE on the device.</summary>
+        public VulkanDevice.Buffer? PleHist { get; } = pleHist;
+
         private VulkanGdnStateCache? _gdn = gdn;
         public VulkanGdnStateCache Gdn => _gdn ?? throw new ObjectDisposedException(nameof(Q4Checkpoint));
         public Qwen4ExpPleState? Ple { get; } = ple;
@@ -66,6 +76,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
         public void Dispose()
         {
             Ple?.Dispose();
+            if (PleHist is { } h && (owner._disposed || Interlocked.CompareExchange(ref owner._sparePleHistCheckpoint, h, null) is not null)) h.Dispose();
             var g = Interlocked.Exchange(ref _gdn, null);
             if (g is null) return;
             if (owner._disposed || Interlocked.CompareExchange(ref owner._spareGdnCheckpoint, g, null) is not null)
@@ -88,7 +99,15 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
             ple = branch.CreateState();
             ple.CopyFrom(live);
         }
-        return new Q4Checkpoint(this, snapshot, ple, st.Length);
+        VulkanDevice.Buffer? hist = null;
+        if (st.PleOnDevice == true && st.PleDev is { } pd)
+        {
+            var spare = Interlocked.Exchange(ref _sparePleHistCheckpoint, null);
+            hist = spare is not null && spare.Size >= pd.Live.Size ? spare : _device.Allocate(pd.Live.Size);
+            if (spare is not null && !ReferenceEquals(spare, hist)) spare.Dispose();
+            CopyPleHist(pd.Live, hist, pd.Live.Size);
+        }
+        return new Q4Checkpoint(this, snapshot, ple, st.Length, st.PleOnDevice, st.PleDev?.Fmt ?? default, st.PleDev?.NeedsZero ?? true, hist);
     }
 
     /// <inheritdoc/>
@@ -107,7 +126,28 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
         CopyGdn(cp.Gdn, st.Gdn, state: mutant != CheckpointMutant.SkipGdnState, conv: mutant != CheckpointMutant.SkipConv);
         if (cp.Ple is { } saved && st.Ple is { } live && mutant != CheckpointMutant.SkipPle) live.CopyFrom(saved);
         st.Ple?.InvalidateRows();
+        if (mutant != CheckpointMutant.SkipPle)
+        {
+            st.PleOnDevice = cp.PleOnDevice;
+            if (st.PleDev is { } pd)
+            {
+                pd.Fmt = cp.PleFmt;
+                if (cp.PleHist is { } hist) { CopyPleHist(hist, pd.Live, hist.Size); pd.NeedsZero = cp.PleNeedsZero; }
+                else pd.NeedsZero = true;   // checkpoint predates the first device-PLE forward: the next sequence start zero-fills both buffers
+            }
+        }
         if (mutant != CheckpointMutant.SkipLength) st.Length = cp.Length;
+    }
+
+    private void CopyPleHist(VulkanDevice.Buffer src, VulkanDevice.Buffer dst, long bytes)
+    {
+        using var ctx = _device.CreateSubmitContext();
+        ctx.Begin();
+        nint cmd = ctx.CommandBuffer;
+        KernelSupport.ComputeTransferFullBarrier(cmd);
+        VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, src, dst, 0, 0, (ulong)bytes);
+        KernelSupport.ComputeTransferFullBarrier(cmd);
+        ctx.SubmitAndWait();
     }
 
     private void CopyGdn(VulkanGdnStateCache src, VulkanGdnStateCache dst, bool state, bool conv)

@@ -1908,6 +1908,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _headIn?.Dispose(); _headLogits?.Dispose();
         _snapGdn?.Dispose(); _snapKernel?.Dispose();
         Interlocked.Exchange(ref _spareGdnCheckpoint, null)?.Dispose();
+        Interlocked.Exchange(ref _sparePleHistCheckpoint, null)?.Dispose();
         _gr.Dispose(); _groupRms.Dispose(); _groupRmsOop?.Dispose(); _grNormInject?.Dispose(); _sigmoidGate.Dispose();
         _core.Q4AttentionHook = null;
         _qsa.Dispose();
