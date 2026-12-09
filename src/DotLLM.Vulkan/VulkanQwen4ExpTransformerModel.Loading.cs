@@ -458,6 +458,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
                 ple, pleLayer, owned, hostOnly, gr, groupRms, sigmoidGate, kvCapacity, weightBytes, qsa, hostEmbedding, pleGpu, pleDev, kvStorage);
             model._spvDir = spvDir;
             model._plannedTqBits = tqBits;
+            model.PlannedKvBytesPerToken = perTokenBytes;
             if (edge0Pack is not null) { model._edge0Pack = edge0Pack; model._edge0Ple = pleFile; edge0Pack = null; pleFile = null; }   // the model owns them now
             if (slots > 0)
             {

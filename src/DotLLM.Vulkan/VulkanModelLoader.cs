@@ -95,8 +95,8 @@ public static class VulkanModelLoader
     /// <see cref="SharedDevice"/> when null.
     /// </summary>
     public static (IModel Model, Func<int, IKvCache> KvCacheFactory) CreateOnDeviceFromGguf(
-        GgufFile gguf, ModelConfig config, int? physicalIndex, int nCpuMoeLayers = -1)
-        => CreateFromGguf(physicalIndex is int i ? GetDevice(i) : SharedDevice, gguf, config, ResolveSpvDir(), nCpuMoeLayers);
+        GgufFile gguf, ModelConfig config, int? physicalIndex, int nCpuMoeLayers = -1, int? turboQuantBits = null)
+        => CreateFromGguf(physicalIndex is int i ? GetDevice(i) : SharedDevice, gguf, config, ResolveSpvDir(), nCpuMoeLayers, turboQuantBits);
 
     /// <summary>Tensors the DirectStorage tier declined during the most recent model load (#2044); 0 when none or off Vulkan.</summary>
     public static int LastLoadDirectStorageDeclinedTensors => VulkanWeightImportPolicy.ModelDirectDeclinedTensors;
@@ -115,6 +115,7 @@ public static class VulkanModelLoader
     /// MoE expert-bank layers to keep on the CPU (Qwen3MoeHybrid only). <c>-1</c> auto-selects.
     /// Ignored by architectures without a routed expert bank.
     /// </param>
+    /// <param name="turboQuantBits">Bits per coordinate of a TurboQuant KV request (#2299); the qwen4exp host sizes its load plan with the codes + norms bytes. Null = no TurboQuant plan; ignored by other architectures.</param>
     /// <returns>
     /// The loaded model together with a factory for the KV-cache it expects. The factory is
     /// returned rather than left to the caller because each architecture needs its own concrete
@@ -126,11 +127,11 @@ public static class VulkanModelLoader
     /// </exception>
     public static (IModel Model, Func<int, IKvCache> KvCacheFactory) CreateFromGguf(
         VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir,
-        int nCpuMoeLayers = -1)
+        int nCpuMoeLayers = -1, int? turboQuantBits = null)
     {
         ArgumentNullException.ThrowIfNull(device);
         VulkanWeightImportPolicy.BeginModelLoad();
-        var created = CreateFromGgufCore(device, gguf, config, spvDir, nCpuMoeLayers);
+        var created = CreateFromGgufCore(device, gguf, config, spvDir, nCpuMoeLayers, turboQuantBits);
         // #1994: one DirectStorage-fallback warning per model load (bytes copied through host memory), whatever number of loaders/staging buffers ran.
         string dsWarn = VulkanWeightImportPolicy.EndModelLoad(device);
         if (dsWarn.Length > 0) Console.Error.WriteLine(dsWarn);
@@ -138,7 +139,7 @@ public static class VulkanModelLoader
     }
 
     private static (IModel Model, Func<int, IKvCache> KvCacheFactory) CreateFromGgufCore(
-        VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir, int nCpuMoeLayers)
+        VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir, int nCpuMoeLayers, int? turboQuantBits = null)
     {
         ArgumentNullException.ThrowIfNull(device);
         ArgumentNullException.ThrowIfNull(gguf);
@@ -201,7 +202,10 @@ public static class VulkanModelLoader
             {
                 // Qwen3.8-Flash-Next (#818 V1, #871): dense-attention QSA fallback, host n-gram branch. Per-sequence state
                 // (CreateSequenceState) with the QSA K/V rows in an engine KV cache clamped to the dense-attention limit.
-                var q4 = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, gguf, config, spvDir);
+                // #2299: a TurboQuant request plans residency, KV capacity and the default context with the codes + norms bytes per token, not F16.
+                var q4 = turboQuantBits is int tqBits
+                    ? VulkanQwen4ExpTransformerModel.BuildFromGguf(device, gguf, config, spvDir, tqBits)
+                    : VulkanQwen4ExpTransformerModel.BuildFromGguf(device, gguf, config, spvDir);
                 return (q4, size => q4.CreateKvCache(size));
             }
 

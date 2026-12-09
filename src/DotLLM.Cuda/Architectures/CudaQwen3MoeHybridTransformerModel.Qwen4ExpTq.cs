@@ -9,8 +9,8 @@ namespace DotLLM.Cuda.Architectures;
 /// <summary>
 /// TurboQuant K/V in place for the Qwen4-Exp CUDA host (#2299, step U1/U2): the QSA layers' K/V live as Lloyd-Max codes plus one F16 norm per head vector, written by
 /// the shared codec encode kernel and read in code space by <c>q4e_qsa_attention_tq</c>; the query is rotated into K code space after RoPE and the attention output
-/// is rotated back with the V signs BEFORE the sigmoid gate (the gate is elementwise in the original space). The user-facing capability stays false until the flip
-/// step (F1): <see cref="TryPrepareInPlaceTurboQuantKv"/> does not call <see cref="PrepareTurboQuantKv"/> yet.
+/// is rotated back with the V signs BEFORE the sigmoid gate (the gate is elementwise in the original space). The user-facing capability is on since the flip step (F1):
+/// <see cref="TryPrepareInPlaceTurboQuantKv"/> calls <see cref="PrepareTurboQuantKv"/>.
 /// </summary>
 public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
 {

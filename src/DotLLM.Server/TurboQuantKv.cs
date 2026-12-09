@@ -58,6 +58,22 @@ public static class TurboQuantKv
     }
 
     /// <summary>
+    /// The loud, neutral warning an accepted TurboQuant request on Qwen4-35B-A3B (<c>qwen4exp</c>) prints at startup (#2299, decision D7): TurboQuant KV is opt-in
+    /// there (F16 stays the default) and below 8 bits the quality has not been gated yet. Null for any other host or for 8 bits.
+    /// </summary>
+    /// <param name="kv">The accepted request.</param>
+    /// <param name="config">The model configuration.</param>
+    /// <param name="isEdge0">Whether the checkpoint is an Edge0 skeleton (refused earlier; never warned about).</param>
+    /// <returns>The warning text, or null.</returns>
+    public static string? QualityWarning(KvCacheConfig kv, ModelConfig config, bool isEdge0 = false)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        if (!kv.IsTurboQuantAny || config.Architecture != Architecture.Qwen4Exp || isEdge0 || kv.TurboQuantBits >= 8) return null;
+        return $"WARNING: TurboQuant KV at {kv.TurboQuantBits} bits per coordinate is a lower-precision KV format for {config.Architecture} (Qwen4-35B-A3B); " +
+               "its quality has not been gated yet (opt-in, F16 stays the default). Compare against F16 before relying on it; tq8 is the higher-precision choice. Tracked in #2299.";
+    }
+
+    /// <summary>
     /// The refusal decidable before the model loads: mixed formats, QJL on an explicit GPU, the cache window, the paged cache, the
     /// geometry, a draft model. Null when nothing is wrong yet; <see cref="PostLoadRefusal"/> then decides the rest.
     /// </summary>
@@ -68,17 +84,19 @@ public static class TurboQuantKv
     /// <param name="paged">Whether the paged cache is selected.</param>
     /// <param name="config">The model configuration, or null when not known.</param>
     /// <param name="hasDraftModel">Whether a speculative draft model is configured.</param>
+    /// <param name="isEdge0">Whether the checkpoint is an Edge0 skeleton (refused: TurboQuant KV is not validated for it).</param>
     /// <returns>The refusal, or null.</returns>
     public static string? PreLoadRefusal(KvCacheConfig kv, string? formatMismatch, KvCommand command, KvBackendKind backend, bool paged,
-        ModelConfig? config, bool hasDraftModel)
+        ModelConfig? config, bool hasDraftModel, bool isEdge0 = false)
     {
         if (formatMismatch is not null) return formatMismatch;
         return TurboQuantKvSupport.RefusalReason(kv, new TurboQuantContext(
             command, backend, paged, config,
             // A never-paged architecture skips the paged rule only once its host runs the request in place (#2299); the load is not needed to know.
-            HostSupportsInPlace: config is not null && TurboQuantKvSupport.ArchitectureRunsInPlace(config) ? true : null,
+            HostSupportsInPlace: config is not null && TurboQuantKvSupport.ArchitectureRunsInPlace(config, isEdge0) ? true : null,
             hasDraftModel, MtpWillAttach: false, CacheWindow: kv.MixedPrecisionWindowSize,
-            HostNeverPaged: config is not null ? TurboQuantKvSupport.NeverPagedArchitecture(config) : null));
+            HostNeverPaged: config is not null ? TurboQuantKvSupport.NeverPagedArchitecture(config) : null,
+            HostIsEdge0: isEdge0 ? true : null));
     }
 
     /// <summary>
@@ -102,31 +120,52 @@ public static class TurboQuantKv
         ArgumentNullException.ThrowIfNull(model);
         if (formatMismatch is not null) return formatMismatch;
         if (!kv.IsTurboQuantAny) return null;
-        PrepareHost(model, kv, config);
+        if (PrepareHost(model, kv, config) is { } prepareRefusal) return prepareRefusal;
         return TurboQuantKvSupport.RefusalReason(kv, new TurboQuantContext(
             command, TurboQuantKvSupport.BackendOf(model), paged, config, model.SupportsInPlaceTurboQuant(kv), hasDraftModel, mtpWillAttach,
             CacheWindow: kv.MixedPrecisionWindowSize, HostIsPlainCpuTransformer: model.GetType() == typeof(TransformerModel),
             HostNeverPaged: model.NeverUsesPagedKv,
-            HostMtpSupportsInPlace: mtpWillAttach ? model.SupportsInPlaceTurboQuantMtp(kv) : null));
+            HostMtpSupportsInPlace: mtpWillAttach ? model.SupportsInPlaceTurboQuantMtp(kv) : null,
+            HostIsEdge0: (model as IInPlaceTurboQuantPreparable)?.IsEdge0Host == true ? true : null));
     }
 
     /// <summary>
     /// Builds a Vulkan host's in-place twin set for the request when the geometry qualifies, so its capability can answer. A refused or
     /// impossible build changes nothing (the capability then says no and the request is refused).
     /// </summary>
-    private static void PrepareHost(IModel model, KvCacheConfig kv, ModelConfig config)
+    private static string? PrepareHost(IModel model, KvCacheConfig kv, ModelConfig config)
     {
         // The Qwen4Exp hosts (CPU, Vulkan, CUDA) prepare themselves per instance from the request (#2299): no static, no environment variable.
         if (model is IInPlaceTurboQuantPreparable preparable)
         {
-            if (kv.IsTurboQuantAny && TurboQuantInPlaceSupport.Eligible(kv, config)) preparable.TryPrepareInPlaceTurboQuantKv(kv);
-            return;
+            if (kv.IsTurboQuantAny && !preparable.IsEdge0Host && TurboQuantInPlaceSupport.Eligible(kv, config))
+            {
+                try
+                {
+                    // The Vulkan project cannot see the Engine codec: hand it the constants (idempotent for the same codec; throws once a different format is live).
+                    if (model is DotLLM.Vulkan.VulkanQwen4ExpTransformerModel vq4e)
+                    {
+                        var qk = new TurboQuantCodec(config.HeadDim, kv.TurboQuantBits, kv.TurboQuantSeed);
+                        var qv = new TurboQuantCodec(config.HeadDim, kv.TurboQuantBits, kv.TurboQuantSeed ^ TurboQuantCodec.VSeedMask);
+                        vq4e.TryUseInPlaceTurboQuantKv(qk.MseBits, qk.Centroids, qk.RotationSigns, qv.RotationSigns, qk.InvSqrtD, seed: kv.TurboQuantSeed);
+                    }
+                    preparable.TryPrepareInPlaceTurboQuantKv(kv);
+                }
+                catch (InvalidOperationException e)
+                {
+                    // A second, different request on an instance whose KV already exists (or whose load plan was sized for other bits): a refusal the caller reports, never a crash.
+                    return $"TurboQuant KV request (tq{kv.TurboQuantBits}, seed {kv.TurboQuantSeed}) conflicts with the format this model instance already runs or was planned for: {e.Message} " +
+                           $"Start a new instance (restart the server or reload the model) to change the KV format. TurboQuant on every backend is tracked in #{TurboQuantKvSupport.EpicIssue}.";
+                }
+            }
+            return null;
         }
-        if (model is not DotLLM.Vulkan.VulkanTransformerModel vk || !TurboQuantInPlaceSupport.Eligible(kv, config)) return;
+        if (model is not DotLLM.Vulkan.VulkanTransformerModel vk || !TurboQuantInPlaceSupport.Eligible(kv, config)) return null;
         var codecK = new TurboQuantCodec(config.HeadDim, kv.TurboQuantBits, kv.TurboQuantSeed);
         var codecV = new TurboQuantCodec(config.HeadDim, kv.TurboQuantBits, kv.TurboQuantSeed ^ TurboQuantCodec.VSeedMask);
         vk.TryUseInPlaceTurboQuantKv(DotLLM.Vulkan.VulkanModelLoader.ResolveSpvDir(), codecK.MseBits,
             codecK.Centroids, codecK.RotationSigns, codecV.RotationSigns, codecK.InvSqrtD);
+        return null;
     }
 
     /// <summary>
@@ -143,10 +182,12 @@ public static class TurboQuantKv
         ArgumentNullException.ThrowIfNull(model);
         // A Vulkan host's capability is only meaningful once its twin set is built for this request: build it here, so the factory never
         // depends on a caller having run PostLoadRefusal first.
+        string? prepareRefusal = null;
         if (model is DotLLM.Vulkan.VulkanTransformerModel vkHost)
-            PrepareHost(vkHost, kv, vkHost.Config);
+            prepareRefusal = PrepareHost(vkHost, kv, vkHost.Config);
         else if (model is IInPlaceTurboQuantPreparable)
-            PrepareHost(model, kv, model.Config);
+            prepareRefusal = PrepareHost(model, kv, model.Config);
+        if (prepareRefusal is not null) throw new NotSupportedException(prepareRefusal);
         switch (model)
         {
             case DotLLM.Cuda.CudaTransformerModel cuda when cuda.SupportsInPlaceTurboQuant(kv):

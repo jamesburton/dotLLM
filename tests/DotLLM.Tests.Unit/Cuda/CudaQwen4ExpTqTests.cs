@@ -542,11 +542,12 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
         Assert.Throws<InvalidOperationException>(() => m.ConfigureKvStorageTurboQuant(Tq(4)));
         Assert.Same(before, m.Q4eTq);
         Assert.Equal(3, m.Q4eTq!.Bits);
-        // The user-facing refusal is untouched in this track.
+        // The user-facing capability follows the prepared format (F1): the instance holds 3 bits, so a 4-bit request is not served, and after first use it cannot be.
         DotLLM.Core.Models.IModel host = m;
-        Assert.False(m.TryPrepareInPlaceTurboQuantKv(Tq(4)));
+        Assert.True(host.SupportsInPlaceTurboQuant(Tq(3)));
+        Assert.True(host.SupportsInPlaceTurboQuantMtp(Tq(3)));
         Assert.False(host.SupportsInPlaceTurboQuant(Tq(4)));
-        Assert.False(host.SupportsInPlaceTurboQuantMtp(Tq(4)));
+        Assert.Throws<InvalidOperationException>(() => m.TryPrepareInPlaceTurboQuantKv(Tq(4)));
     }
 
     /// <summary>A Qwen3.5/3.6 hybrid on the same class never takes the TurboQuant or the never-paged path.</summary>

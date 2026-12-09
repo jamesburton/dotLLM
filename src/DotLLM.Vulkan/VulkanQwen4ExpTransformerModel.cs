@@ -113,15 +113,38 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <summary>The TurboQuant bits the load plan was sized for (<c>BuildFromGguf(..., turboQuantBits)</c>), null when the plan was not TurboQuant.</summary>
     private int? _plannedTqBits;
 
+    /// <summary>The TurboQuant bits the load plan was sized for, or null when it was sized for F32 / F16 / Q8_0 (test and diagnostics).</summary>
+    internal int? PlannedTqBits => _plannedTqBits;
+
+    /// <summary>Bytes per context token (K/V + indexer, every layer) the load plan reserved, in the format it was planned for; what residency, KV capacity and the default context were sized with.</summary>
+    internal long PlannedKvBytesPerToken { get; private set; }
+
     /// <summary>The host owns its KV (one cache per sequence in the model's own format) and never uses the engine's paged pool (#2299).</summary>
     public bool NeverUsesPagedKv => true;
 
     /// <inheritdoc/>
     /// <remarks>
-    /// False until the in-place TurboQuant cache and its code-reading attention twins exist (steps V1/V2 of #2299). Nothing is built, no static is
-    /// touched and no format is chosen: a TurboQuant request is refused, never served by the F16 cache.
+    /// The codec constants (centroids, rotation signs) are the Engine's, which this project cannot see, so the caller (<c>TurboQuantKv.PrepareHost</c>) builds them and
+    /// calls <see cref="TryUseInPlaceTurboQuantKv"/> first; this answers whether that left the instance able to run <paramref name="kv"/> in place. No static is touched
+    /// and no other format is chosen: a request that cannot run is refused, never served by the F16 cache.
     /// </remarks>
-    public bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv) => false;
+    public bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv) => SupportsInPlaceTurboQuant(kv);
+
+    /// <inheritdoc/>
+    /// <remarks>True when this instance was configured for TurboQuant at the request's bit width (the twin set is built complete by <see cref="TryUseInPlaceTurboQuantKv"/>) and the request is eligible (#2299, flipped in F1).</remarks>
+    public bool SupportsInPlaceTurboQuant(KvCacheConfig kv)
+        => _edge0Pack is null && _kvStorageOverride == VulkanKvStorage.Tq && _tqConst is { } c && c.Layout.MseBits == kv.TurboQuantBits
+           && (_tqSeed is null || _tqSeed == kv.TurboQuantSeed) && TurboQuantInPlaceSupport.Eligible(kv, Config);
+
+    /// <inheritdoc/>
+    public bool IsEdge0Host => _edge0Pack is not null;
+
+    /// <summary>The rotation seed the codec constants were built from (<c>TurboQuantSeed</c> of the request), or null when the caller did not say; the capability compares it like the CUDA host's <c>Matches</c>.</summary>
+    private ulong? _tqSeed;
+
+    /// <inheritdoc/>
+    /// <remarks>The head's cache takes the trunk's codec when attached, so it runs in place exactly when the trunk does.</remarks>
+    public bool SupportsInPlaceTurboQuantMtp(KvCacheConfig kv) => SupportsInPlaceTurboQuant(kv);
 
     /// <summary>The codec constants of this instance's in-place TurboQuant K/V (#2299), or null when it is not configured for TurboQuant.</summary>
     private VulkanTqConstants? _tqConst;
@@ -137,7 +160,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// (<c>TurboQuantCodec</c>: <c>Centroids</c>, the K codec's and the V codec's <c>RotationSigns</c>, <c>InvSqrtD</c>); the Vulkan project does not depend on
     /// the Engine codec. Sets no process-wide static. Returns false, changing nothing observable, when the host cannot serve it (QSA disabled, head dim not
     /// a power of two at most 256, an odd KV head count, a missing SPIR-V blob). Call it before the first forward: it re-creates the default sequence state.
-    /// <para>The user-facing capability (<see cref="IModel.SupportsInPlaceTurboQuant"/>) stays false until step F1 of #2299 flips it.</para>
+    /// <para>This is what makes <see cref="IModel.SupportsInPlaceTurboQuant"/> answer true (flipped in F1 of #2299).</para>
     /// </summary>
     /// <param name="mseBits">Bits per coordinate (1..8).</param>
     /// <param name="centroids">The <c>2^mseBits</c> centroids, already scaled by 1/sqrt(d).</param>
@@ -145,9 +168,10 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <param name="signsV">V rotation signs (a different seed).</param>
     /// <param name="invSqrtD">The codec's exact 1/sqrt(headDim).</param>
     /// <param name="normFormat">Norm storage, F16 (default) or BF16.</param>
+    /// <param name="seed">The request's <c>TurboQuantSeed</c> the signs were derived from; kept so the capability can refuse a request with another seed.</param>
     /// <returns>Whether this instance now runs TurboQuant K/V in place.</returns>
     public bool TryUseInPlaceTurboQuantKv(int mseBits, ReadOnlySpan<float> centroids, ReadOnlySpan<float> signsK, ReadOnlySpan<float> signsV, float invSqrtD,
-        DotLLM.Core.Attention.TqNormFormat? normFormat = null)
+        DotLLM.Core.Attention.TqNormFormat? normFormat = null, ulong? seed = null)
     {
         if (_spvDir is null || !VulkanQwen4ExpQsa.Enabled) return false;
         int hd = Config.HeadDim, nkv = Config.NumKvHeads;
@@ -177,6 +201,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             return false;
         }
         _tqConst = candidate;
+        _tqSeed = seed;
         _kvStorageOverride = VulkanKvStorage.Tq;
         RebuildDefaultStateForTest();
         return true;
@@ -227,6 +252,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                 "Configure the format right after the load, before the first state or forward.");
         _kvStorageOverride = storage;
         _tqConst = null;
+        _tqSeed = null;
         RebuildDefaultStateForTest();
     }
 
@@ -444,9 +470,13 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         bool lazy = LazyKv, rawF16 = IndexerRawF16;
         if (rawF16 && !_qsa.F16Supported) throw new NotSupportedException("F16 indexer keys need qsa_pool_f16raw.spv / convert_f32_to_f16_range.spv next to the other SPIR-V blobs.");
         var tqc = storage == VulkanKvStorage.Tq ? _tqConst : null;
+        // A load planned for TurboQuant reserved codes + norms, so a state that is not (yet) in the TurboQuant format must not allocate F16 rows behind that plan
+        // (the default state is built in the constructor, before TryUseInPlaceTurboQuantKv; with DOTLLM_VK_QWEN4EXP_KV_LAZY=0 the rows would be allocated whole).
         Func<VulkanNemotronHKvCache> kvFactory = tqc is not null
             ? () => _core.Q4CreateKvCache(_kvCapacity, tqc, lazy)
-            : () => _core.Q4CreateKvCache(_kvCapacity, storage, lazy);
+            : () => _plannedTqBits is not null
+                ? throw new InvalidOperationException($"This qwen4exp model was loaded with a plan for TurboQuant {_plannedTqBits} bits per coordinate; configure TurboQuant (TryUseInPlaceTurboQuantKv) before the first state or forward instead of allocating {storage} K/V that the plan did not reserve.")
+                : _core.Q4CreateKvCache(_kvCapacity, storage, lazy);
         var state = new VulkanQwen4ExpSequenceState(_core.Q4CreateGdnState(), kvFactory, _ple?.CreateState(),
             () => new VulkanQwen4ExpIndexerState(_device, _qsa.Ordinal.Count(o => o >= 0), _kvCapacity, _q4.IndexerKeyLength, _q4.IndexerBlockSize, lazy, rawF16));
         if (_pleDev is not null) state.PleDev = _pleDev.CreateSeqState();   // #2239: a ping-pong pair of conv history (2 x 288 KiB at F32 on Qwen4-35B-A3B), allocated with the state so no forward pays for it

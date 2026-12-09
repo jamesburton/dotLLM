@@ -1,3 +1,4 @@
+using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using DotLLM.Server;
 using DotLLM.Tests.Unit.Models.Qwen4Exp;
@@ -72,9 +73,62 @@ public sealed class VulkanQwen4ExpTqBaseTests
         finally { VulkanQwen4ExpTransformerModel.KvStorage = staticBefore; }
     }
 
-    /// <summary>TurboQuant is not a format of this step: the request is refused by the host rule, the capability is false, nothing is built or changed.</summary>
+    /// <summary>
+    /// The shared loader (the call run, chat and serve make) sizes the Vulkan qwen4exp load plan for the TurboQuant request: the model reports the planned bits and the
+    /// per-token bytes follow the codec. Mutant: <c>LoadExact</c> drops the plan bits (fails <c>PlannedTqBits</c>).
+    /// </summary>
     [SkippableFact]
-    public void TurboQuant_IsStillRefused_AndChangesNothing()
+    public void LoadExact_WithATurboQuantRequest_PlansTheVulkanLoadWithTurboQuantBytes()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out _);
+        string dir = Path.Combine(Path.GetTempPath(), "dotllm-q4e-plan-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, "q4e.gguf");
+        File.WriteAllBytes(path, Fixture());
+        try
+        {
+            var tq4 = new KvCacheConfig(KvCacheDType.TurboQuant, KvCacheDType.TurboQuant, TurboQuantBits: 4);
+            using var gguf = DotLLM.Models.Gguf.GgufFile.Open(path);
+            var config = DotLLM.Models.Gguf.GgufModelConfigExtractor.Extract(gguf.Metadata);
+            var threading = new DotLLM.Core.Configuration.ThreadingConfig(0, 0);
+            var (m, _) = DeviceModelLoader.LoadExact(gguf, config, "vulkan", null, threading, _ => { }, _ => { }, kv: tq4);
+            using var tq = (VulkanQwen4ExpTransformerModel)m;
+            Assert.Equal(4, tq.PlannedTqBits);
+            // The plan's BYTES, not only the bits: what residency / capacity / default context were sized with is the codes + norms figure of the 4-bit layout.
+            var layout4 = new DotLLM.Core.Attention.TurboQuantLayout(config.HeadDim, config.NumKvHeads, 4, DotLLM.Core.Attention.TurboQuantLayout.DefaultNorm);
+            long expectedTq = VulkanQwen4ExpTransformerModel.KvBytesPerToken(config, VulkanKvStorage.Tq, layout4);
+            Assert.Equal(expectedTq, tq.PlannedKvBytesPerToken);
+
+            var (m2, _) = DeviceModelLoader.LoadExact(gguf, config, "vulkan", null, threading, _ => { }, _ => { });
+            using var plain = (VulkanQwen4ExpTransformerModel)m2;
+            Assert.Null(plain.PlannedTqBits);
+            Assert.True(plain.PlannedKvBytesPerToken > 0);
+            // Eager (DOTLLM_VK_QWEN4EXP_KV_LAZY=0) after preparation: the state's own K/V is TurboQuant, allocated whole, never F16 behind the TurboQuant plan.
+            bool lazyBefore = VulkanQwen4ExpTransformerModel.LazyKv;
+            try
+            {
+                VulkanQwen4ExpTransformerModel.LazyKv = false;
+                Assert.Null(TurboQuantKv.PostLoadRefusal(tq4, null, KvCommand.Run, false, tq.Config, tq, false, false));
+                using var eager = tq.CreateState();
+                Assert.Equal(VulkanKvStorage.Tq, eager.OwnKv.Storage);
+                Assert.True(eager.OwnKv.AllocatedLength > 0);
+            }
+            finally { VulkanQwen4ExpTransformerModel.LazyKv = lazyBefore; }
+            Assert.True(tq.PlannedKvBytesPerToken < plain.PlannedKvBytesPerToken, $"planned {tq.PlannedKvBytesPerToken} B/token for tq4 vs {plain.PlannedKvBytesPerToken} for the default");
+            // The same request then configures cleanly (the plan and the codec agree).
+            Assert.Null(TurboQuantKv.PostLoadRefusal(tq4, null, KvCommand.Run, false, tq.Config, tq, false, false));
+            Assert.True(tq.InstanceKvBytesPerToken < plain.InstanceKvBytesPerToken, $"{tq.InstanceKvBytesPerToken} vs {plain.InstanceKvBytesPerToken}");
+        }
+        finally { try { Directory.Delete(dir, true); } catch (IOException) { } }
+    }
+
+    /// <summary>
+    /// F1 flip: <c>ConfigureKvStorage(Tq)</c> still refuses (TurboQuant arrives through the codec constants, never through a bare format switch), the capability is
+    /// false until the shared pass has prepared the instance, and then the request is accepted without <c>--no-paged</c>, MTP head included, and the factory builds
+    /// the Vulkan in-place cache. QJL and mixed pairs stay refused. Mutant: <c>PrepareHost</c> skips the Vulkan qwen4exp codec hand-off (fails the Null rows).
+    /// </summary>
+    [SkippableFact]
+    public void TurboQuant_IsAcceptedAfterPreparation_AndBareFormatSwitchStillRefuses()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var rig = new Q4eRig(Fixture(), spvDir);
@@ -85,14 +139,34 @@ public sealed class VulkanQwen4ExpTqBaseTests
         Assert.Equal(before, rig.Vk.InstanceKvStorage);
 
         DotLLM.Core.Models.IModel host = rig.Vk;
-        Assert.False(rig.Vk.TryPrepareInPlaceTurboQuantKv(tq4));
+        Assert.False(rig.Vk.TryPrepareInPlaceTurboQuantKv(tq4), "no codec constants handed over yet");
         Assert.False(host.SupportsInPlaceTurboQuant(tq4));
-        Assert.False(host.SupportsInPlaceTurboQuantMtp(tq4));
         Assert.True(host.NeverUsesPagedKv);
-        Assert.Contains("#1900", TurboQuantKv.PostLoadRefusal(tq4, null, KvCommand.Run, paged: false, rig.Config, rig.Vk, false, false));
-        Assert.Contains("--no-paged", TurboQuantKv.PostLoadRefusal(tq4, null, KvCommand.Serve, paged: true, rig.Config, rig.Vk, false, false));
-        Assert.Throws<NotSupportedException>(() => TurboQuantKv.CreateFactory(rig.Vk, tq4));
-        Assert.Equal(before, rig.Vk.InstanceKvStorage);
+        Assert.NotNull(TurboQuantKv.PostLoadRefusal(tq4 with { TurboQuantUseQjl = true }, null, KvCommand.Run, false, rig.Config, rig.Vk, false, false));
+
+        Assert.Null(TurboQuantKv.PostLoadRefusal(tq4, null, KvCommand.Serve, paged: true, rig.Config, rig.Vk, false, mtpWillAttach: true));
+        Assert.Equal(VulkanKvStorage.Tq, rig.Vk.InstanceKvStorage);
+        Assert.True(host.SupportsInPlaceTurboQuant(tq4));
+        Assert.True(host.SupportsInPlaceTurboQuantMtp(tq4));
+        Assert.False(host.SupportsInPlaceTurboQuant(tq4 with { TurboQuantBits = 3 }), "the instance holds 4 bits");
+        Assert.False(host.SupportsInPlaceTurboQuant(tq4 with { TurboQuantSeed = tq4.TurboQuantSeed + 1 }), "the instance's rotation signs came from another seed");   // mutant: bits-only compare
+        // A second, different request on an instance that already runs TurboQuant K/V is a refusal message, not an exception (state exists after the first forward / cache).
+        using (var used = rig.Vk.CreateState())
+        {
+            string? conflict = TurboQuantKv.PostLoadRefusal(tq4 with { TurboQuantBits = 8 }, null, KvCommand.Run, false, rig.Config, rig.Vk, false, false);
+            Assert.NotNull(conflict);
+            Assert.Contains("conflicts with the format this model instance already runs", conflict);
+        }
+        Assert.False(host.SupportsInPlaceTurboQuant(new KvCacheConfig(KvCacheDType.TurboQuant, KvCacheDType.Q8_0, TurboQuantBits: 4)));
+        IKvCache? seen = null;
+        TurboQuantKv.Observer = k => seen = k;
+        try { TurboQuantKv.CreateFactory(rig.Vk, tq4)(rig.Config, 64); } finally { TurboQuantKv.Observer = null; }
+        var vkCache = Assert.IsType<VulkanNemotronHKvCache>(seen);
+        Assert.Equal(VulkanKvStorage.Tq, vkCache.Storage);
+        Assert.Equal(4, vkCache.TurboQuantLayout!.Value.MseBits);
+        Assert.NotNull(vkCache.TqConstants);
+        Assert.True(vkCache.TqConstants!.SameCodec(vkCache.TqConstants));
+        vkCache.Dispose();
     }
 
     /// <summary>

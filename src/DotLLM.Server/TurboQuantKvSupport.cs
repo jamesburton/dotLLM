@@ -46,6 +46,8 @@ public enum KvCommand
 /// <param name="HostNeverPaged">Whether the host owns its KV and never uses the engine's paged pool (<c>IModel.NeverUsesPagedKv</c>, #2299): the paged
 /// rule is about a pool this host does not have, so it is skipped, but only for a host that really runs the request in place
 /// (<paramref name="HostSupportsInPlace"/> true); a host that still refuses keeps the paged refusal it always had. Null = not known.</param>
+/// <param name="HostIsEdge0">Whether the model is an Edge0 latent-MoE qwen4exp (a skeleton GGUF; <c>IInPlaceTurboQuantPreparable.IsEdge0Host</c> after the load, the
+/// skeleton check before it). TurboQuant KV is not validated for it and is refused on every backend; null / false = not Edge0.</param>
 /// <param name="HostMtpSupportsInPlace">Whether the loaded host's MTP head runs the request in place (<c>IModel.SupportsInPlaceTurboQuantMtp</c>, #2299).
 /// The MTP rule refuses unless this is true, so a host answers for its own head and a host that says nothing is refused as before; null = not asked.</param>
 public sealed record TurboQuantContext(
@@ -53,7 +55,7 @@ public sealed record TurboQuantContext(
     ModelConfig? Config, bool? HostSupportsInPlace,
     bool HasDraftModel, bool MtpWillAttach,
     int CacheWindow = 0, bool? HostIsPlainCpuTransformer = null,
-    bool? HostNeverPaged = null, bool? HostMtpSupportsInPlace = null);
+    bool? HostNeverPaged = null, bool? HostMtpSupportsInPlace = null, bool? HostIsEdge0 = null);
 
 /// <summary>
 /// Decides whether a TurboQuant KV request really runs TurboQuant where it was made (#1888, #1887). Every KV path asks this before
@@ -103,6 +105,10 @@ public static class TurboQuantKvSupport
         if (kv.TurboQuantUseQjl && ctx.Backend is KvBackendKind.Cuda or KvBackendKind.Vulkan)
             return Refuse(Gap.Qjl, $"TurboQuant with QJL (tq*q) does not run on {ctx.Backend.ToString().ToLowerInvariant()} yet: " +
                 "the in-place GPU kernels cover the MSE stage only (step 5); use tq without the trailing q, or --device cpu for tq*q (QJL)");
+        // Edge0 (a qwen4exp skeleton) shares Architecture.Qwen4Exp but nothing about TurboQuant KV has been validated on it (#2299): refused on every backend,
+        // before the generic rules, with its own message (no "use q8_0" hint: that does not run on this model either).
+        if (ctx.HostIsEdge0 == true)
+            return $"TurboQuant KV is not yet validated for Edge0 (the Qwen4-Exp latent-MoE skeleton); drop --cache-type-k/-v tq* to use the default F16 KV. TurboQuant on every backend is tracked in #{EpicIssue}.";
         // Not a gap and not a ticket to close: there is no original-space ring in a TurboQuant cache (codes are all it holds), so a
         // mixed-precision window has nothing to keep recent tokens in. Refused before any cache is built.
         if (ctx.CacheWindow > 0)
@@ -141,7 +147,7 @@ public static class TurboQuantKvSupport
             if (!qjlScratch)
                 return Refuse(Gap.Host, $"TurboQuant KV does not run in place on this {ctx.Config?.Architecture.ToString() ?? "loaded"} " +
                     $"{(ctx.Backend == KvBackendKind.Unknown ? "" : ctx.Backend.ToString().ToLowerInvariant() + " ")}host: its attention arms have no TurboQuant twin " +
-                    "(hybrid, recurrent, Qwen4Exp and pipeline hosts) or a kernel it needs is not loaded");
+                    "(hybrid, recurrent and pipeline hosts) or a kernel it needs is not loaded");
         }
         return null;
     }
@@ -156,13 +162,13 @@ public static class TurboQuantKvSupport
         => config.Architecture == Architecture.Qwen4Exp;
 
     /// <summary>
-    /// Whether the architecture's hosts run TurboQuant KV in place today, as far as the pre-load pass may assume it. <b>False until the
-    /// backend steps of #2299 land and the flip step (F1) returns true here</b>: the pre-load pass then stops asking for <c>--no-paged</c> on a host that has no
-    /// pool, and not before (a request that would be refused after the load must be refused before it).
+    /// Whether the architecture's hosts run TurboQuant KV in place, as far as the pre-load pass may assume it: Qwen4Exp on CPU, CUDA and Vulkan since the flip
+    /// step (F1) of #2299, so the pre-load pass does not ask for <c>--no-paged</c> on a host that has no pool. Every other architecture is decided after the load.
     /// </summary>
     /// <param name="config">The model configuration.</param>
+    /// <param name="isEdge0">Whether the checkpoint is an Edge0 skeleton (not validated: never assumed to run in place).</param>
     /// <returns>Whether the pre-load pass may treat the host as running the request in place.</returns>
-    public static bool ArchitectureRunsInPlace(ModelConfig config) => false;
+    public static bool ArchitectureRunsInPlace(ModelConfig config, bool isEdge0 = false) => config.Architecture == Architecture.Qwen4Exp && !isEdge0;
 
     /// <summary>The refusal for two TurboQuant sides whose bit width or QJL flag differ (a mixed format, #1887 step 6).</summary>
     /// <param name="keyText">The K flag as given (e.g. <c>tq3</c>).</param>

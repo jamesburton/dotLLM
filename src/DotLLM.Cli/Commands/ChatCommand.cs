@@ -717,6 +717,8 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
             }
             AnsiConsole.MarkupLine($"[dim]KV cache: TurboQuant {kvConfig.TurboQuantBits}-bit" +
                 (kvConfig.TurboQuantUseQjl ? " with QJL (dequant-scratch CPU path)" : ", read in place in code space") + "[/]");
+            if (DotLLM.Server.TurboQuantKv.QualityWarning(kvConfig, config!) is { } tqWarn)
+                Console.Error.WriteLine(tqWarn);
             kvFactory = DotLLM.Server.TurboQuantKv.CreateFactory(model!, kvConfig);
         }
         else if (vulkanKv is not null)

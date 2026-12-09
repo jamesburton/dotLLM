@@ -19,4 +19,10 @@ public interface IInPlaceTurboQuantPreparable
     /// <param name="kv">The TurboQuant request (both sides MSE TurboQuant).</param>
     /// <returns>Whether the host is ready to run the request in place.</returns>
     bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv);
+
+    /// <summary>
+    /// Whether this instance is an Edge0 latent-MoE host (a qwen4exp skeleton with the experts in a strata pack). TurboQuant KV is not validated for it (#2299), so
+    /// the shared support check refuses it with its own message on every backend. Default false.
+    /// </summary>
+    bool IsEdge0Host => false;
 }

@@ -35,24 +35,19 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
     /// <summary>The host owns its KV (the per-layer QSA state or the engine cache it is handed) and never uses the paged pool (#2299).</summary>
     public bool NeverUsesPagedKv => true;
 
-    /// <summary>
-    /// Whether this host reports in-place TurboQuant KV as supported (#2299). <b>False in production</b>: the user-facing refusal stays until the flip
-    /// step (F1) of #2299 turns it on for every backend together. The CPU path itself (trunk gather over codes, MTP head cells, raw-code prefix snapshot) is
-    /// implemented and tested behind this test seam; a caller that hands <see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?)"/> a
-    /// <see cref="ITurboQuantKvCache"/> directly gets it regardless of the flag.
-    /// </summary>
-    internal bool InPlaceTurboQuantEnabledForTest { get; set; }
-
     /// <inheritdoc/>
     /// <remarks>
     /// The CPU host takes its KV from the cache the caller hands <c>Forward</c>, so a request needs no host-side format: there is nothing to build, and the
-    /// answer is the capability itself (false until the flip step).
+    /// answer is the capability itself.
     /// </remarks>
     public bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv) => SupportsInPlaceTurboQuant(kv);
 
     /// <inheritdoc/>
-    public bool SupportsInPlaceTurboQuant(KvCacheConfig kv)
-        => InPlaceTurboQuantEnabledForTest && TurboQuantInPlaceSupport.Eligible(kv, Config);
+    /// <remarks>True for an eligible both-side MSE TurboQuant request (#2299, flipped in F1): the trunk gathers over codes and the MTP head's cells take the same codec.</remarks>
+    public bool SupportsInPlaceTurboQuant(KvCacheConfig kv) => _edge0Pack is null && TurboQuantInPlaceSupport.Eligible(kv, Config);
+
+    /// <inheritdoc/>
+    public bool IsEdge0Host => _edge0Pack is not null;
 
     /// <inheritdoc/>
     /// <remarks>The head's cells take the trunk cache's codec, so the head runs in place exactly when the trunk does.</remarks>
