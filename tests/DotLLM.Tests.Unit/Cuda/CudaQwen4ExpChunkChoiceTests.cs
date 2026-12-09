@@ -52,10 +52,10 @@ public sealed class CudaQwen4ExpChunkChoiceTests
     }
 
     [Fact]
-    public void Auto_chunk_default_is_2048_and_floor_is_the_old_default()
+    public void Auto_chunk_ranges_from_2048_down_to_128()
     {
         Assert.Equal(2048, CudaQwen3MoeHybridTransformerModel.Q4AutoChunkMax);
-        Assert.Equal(512, CudaQwen3MoeHybridTransformerModel.Q4AutoChunkFloor);
+        Assert.Equal(128, CudaQwen3MoeHybridTransformerModel.Q4AutoChunkFloor);
     }
 
     /// <summary>The MoE scratch growth is admitted: with a fake free-memory source below the need it throws instead of allocating (remove the admission and this arm fails).</summary>

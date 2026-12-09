@@ -37,16 +37,19 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// <summary>Largest automatic chunk (#2292): 2048 rows measured 1.6-1.9x pp2048 over 512 on the 27-CPU-layer 35B (fewer, larger forwards stream and compute each expert once per chunk).</summary>
     internal const int Q4AutoChunkMax = 2048;
 
-    /// <summary>Smallest automatic chunk: the pre-#2292 default, kept when nothing larger is admitted.</summary>
-    internal const int Q4AutoChunkFloor = 512;
+    /// <summary>A forward of at most this many rows (the pre-#2292 chunk) is one chunk and decides nothing; the first longer one chooses the model's chunk.</summary>
+    internal const int Q4AutoDecisionRows = 512;
+
+    /// <summary>Smallest automatic chunk (the pre-#2292 default was 512): below it nothing is gained, and a card with a long-context KV cache and few CPU layers can leave room for no more than this. Logged loudly when chosen under 512.</summary>
+    internal const int Q4AutoChunkFloor = 128;
 
     /// <summary>Free device memory left over after the chosen chunk's scratch, for the lazily grown allocations that follow it (LM head tiles, indexer scores, MTP rows).</summary>
     private const long Q4AutoChunkHeadroomBytes = 128L << 20;
 
-    /// <summary>Rows per internal chunk of a forward; 0 (the default) = chosen once from the free memory at the first forward longer than <see cref="Q4AutoChunkFloor"/> (test seam: chunked vs unchunked parity).</summary>
+    /// <summary>Rows per internal chunk of a forward; 0 (the default) = chosen once from the free memory at the first forward longer than <see cref="Q4AutoDecisionRows"/> (test seam: chunked vs unchunked parity).</summary>
     internal int Q4ChunkRows { get; set; } = s_q4ChunkRows;
 
-    /// <summary>The automatic chunk once chosen (0 before the first forward longer than <see cref="Q4AutoChunkFloor"/>); held for the model's lifetime so the chunking, and with it the CPU/GPU expert split, never depends on another process's memory use mid-run (#2270).</summary>
+    /// <summary>The automatic chunk once chosen (0 before the first forward longer than <see cref="Q4AutoDecisionRows"/>); held for the model's lifetime so the chunking, and with it the CPU/GPU expert split, never depends on another process's memory use mid-run (#2270).</summary>
     internal int Q4AutoChunkChosen { get; private set; }
 
     /// <summary>
@@ -92,10 +95,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         if (Q4ChunkRows > 0) return Math.Min(tokens, Q4ChunkRows);
         if (Q4AutoChunkChosen == 0)
         {
-            if (tokens <= Q4AutoChunkFloor) return tokens;
+            if (tokens <= Q4AutoDecisionRows) return tokens;   // up to the pre-#2292 chunk a forward is one chunk, as before: no decision, no up-front allocation
             int rows = ChooseChunkRows(Q4AutoChunkMax, Q4AutoChunkFloor, r => Q4ChunkScratchGrowthBytes(r) + Q4AutoChunkHeadroomBytes, b => CudaAdmission.TryFit(b, out _));
             long bytes = Q4ChunkScratchGrowthBytes(rows);
             Q4AutoChunkChosen = rows;
+            if (rows < 512) Console.Error.WriteLine($"[dotllm] WARNING: only a {rows}-row prefill chunk's scratch fits the free device memory; prompt processing will be slower (offload more layers with --n-cpu-moe, or lower the context)");
             Console.Error.WriteLine($"[dotllm] qwen4exp CUDA prefill chunk: {rows} rows (largest of {Q4AutoChunkMax}..{Q4AutoChunkFloor} whose scratch is admitted; {bytes / 1048576.0:F0} MiB still to allocate, " +
                                     $"{(rows > 0 ? bytes / rows : 0):N0} B/row; override with DOTLLM_Q4E_CUDA_CHUNK)");
             Q4EnsureChunkScratch(rows);
