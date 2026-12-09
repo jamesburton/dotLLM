@@ -437,6 +437,119 @@ public sealed class MtpSpeculativeDecoderTests
 
     // ── Helpers ──────────────────────────────────────────────────────────────
 
+    // ── #2239 V3b: the device greedy-verify gate. Each condition must switch the device path off on its own. ──
+
+    private static (MtpSpeculativeDecoder Decoder, MockMtpModel Model, int[] Emitted) OneDeviceGreedyRound(
+        SamplerPipeline pipeline, bool greedyDecoder, DotLLM.Core.Constraints.IDecodingConstraint? constraint = null,
+        bool useDeviceGreedyVerify = true, bool emulate = true)
+    {
+        var model = new MockMtpModel(Successor, Successor, supportsMtp: true) { EmulateDeviceGreedy = emulate };
+        var decoder = new MtpSpeculativeDecoder(greedy: greedyDecoder) { UseDeviceGreedyVerify = useDeviceGreedyVerify };
+        var generatedIds = new List<int> { 1 };
+        using var kvCache = new SimpleKvCache(1, NumKvHeads, HeadDim, MaxSeqLen);
+        using var mtpState = new CpuMtpState(HiddenSize, MtpNumKvHeads, MtpHeadDim, maxSteps: MaxSeqLen);
+        Span<int> outputBuffer = stackalloc int[4];
+        var result = decoder.DraftAndVerify(model, kvCache, mtpState, pipeline, generatedIds, constraint, position: 0, vocabSize: VocabSize,
+            numCandidates: 3, outputBuffer);
+        return (decoder, model, outputBuffer[..result.AcceptedCount].ToArray());
+    }
+
+    /// <summary>
+    /// #2290: drafts from an external source (a forced run, a suffix-automaton continuation) are capped at the drafter's width like the head's own:
+    /// the verify still absorbs every row into the MTP state, whose capture buffer or block is sized for that width. Turning the cap off shows the
+    /// window really was longer, so the cap is what trimmed it.
+    /// </summary>
+    [Theory]
+    [InlineData(true, 2)]
+    [InlineData(false, 5)]
+    public void ExternalDrafts_AreCappedAtTheDrafterWidth(bool applyCap, int expectedDrafted)
+    {
+        using var model = new MockMtpModel(Successor, Successor, supportsMtp: true) { MaxDraftTokens = 2 };
+        var decoder = new MtpSpeculativeDecoder(greedy: true) { ApplyDraftCap = applyCap };
+        var pipeline = new SamplerPipeline(new InferenceOptions { Temperature = 0f });
+        var generatedIds = new List<int> { 1 };
+        using var kvCache = new SimpleKvCache(1, NumKvHeads, HeadDim, MaxSeqLen);
+        using var mtpState = new CpuMtpState(HiddenSize, MtpNumKvHeads, MtpHeadDim, maxSteps: MaxSeqLen);
+        Span<int> outputBuffer = stackalloc int[8];
+        int[] external = [2, 3, 4, 5, 6];   // the target's own continuation: every draft would hold
+        var result = decoder.DraftAndVerify(model, kvCache, mtpState, pipeline, generatedIds, null, position: 0, vocabSize: VocabSize,
+            numCandidates: external.Length, outputBuffer, allowZeroDraft: true, externalDrafts: external);
+        Assert.Equal(expectedDrafted, result.DraftedCount);
+        Assert.Equal(expectedDrafted + 1, result.AcceptedCount);
+        Assert.Equal(external[..expectedDrafted].Append(expectedDrafted + 2).ToArray(), outputBuffer[..result.AcceptedCount].ToArray());
+    }
+
+    [Fact]
+    public void DeviceGreedyVerify_PlainGreedyRound_TakesTheDevicePath()
+    {
+        // Positive control: with every condition clear the gate is open, so the "off" tests below can only pass because their own condition closed it.
+        var (decoder, model, emitted) = OneDeviceGreedyRound(new SamplerPipeline(new InferenceOptions { Temperature = 0f }), greedyDecoder: true);
+        using (model)
+        {
+            Assert.Equal(1, decoder.DeviceGreedyRounds);
+            Assert.Equal(1, model.DeviceGreedyCalls);
+            Assert.Equal([2, 3, 4, 5], emitted);   // the device ids drive accept/reject: all three drafts held, then the bonus
+        }
+    }
+
+    [Fact]
+    public void DeviceGreedyVerify_Constraint_SwitchesTheDevicePathOff()
+    {
+        var (decoder, model, emitted) = OneDeviceGreedyRound(new SamplerPipeline(new InferenceOptions { Temperature = 0f }), greedyDecoder: true,
+            constraint: new ForbidTokenConstraint(forbidden: 9, VocabSize));
+        using (model)
+        {
+            Assert.Equal(0, decoder.DeviceGreedyRounds);
+            Assert.Equal(0, model.DeviceGreedyCalls);
+            Assert.Equal(1, model.TrunkForwardCount);   // the full-logits forward, which the mask needs
+            Assert.Equal([2, 3, 4, 5], emitted);
+        }
+    }
+
+    [Fact]
+    public void DeviceGreedyVerify_LogitProcessors_SwitchTheDevicePathOff()
+    {
+        var pipeline = new SamplerPipeline(new InferenceOptions { Temperature = 0f, LogitProcessors = [new EosSuppressionProcessor([5], true, 0)] });
+        Assert.True(pipeline.HasProcessors);
+        var (decoder, model, emitted) = OneDeviceGreedyRound(pipeline, greedyDecoder: true);
+        using (model)
+        {
+            Assert.Equal(0, decoder.DeviceGreedyRounds);
+            Assert.Equal(0, model.DeviceGreedyCalls);
+            Assert.Equal(1, model.TrunkForwardCount);
+            Assert.DoesNotContain(5, emitted);   // the processor ran on the host rows (the id-5 bonus is suppressed)
+        }
+    }
+
+    [Fact]
+    public void DeviceGreedyVerify_StochasticSampling_SwitchesTheDevicePathOff()
+    {
+        var pipeline = new SamplerPipeline(new InferenceOptions { Temperature = 1.0f, Seed = 7 });
+        Assert.True(pipeline.IsStochastic);
+        var (decoder, model, _) = OneDeviceGreedyRound(pipeline, greedyDecoder: false);
+        using (model)
+        {
+            Assert.Equal(0, decoder.DeviceGreedyRounds);
+            Assert.Equal(0, model.DeviceGreedyCalls);
+            Assert.Equal(1, model.TrunkForwardCount);
+        }
+    }
+
+    [Fact]
+    public void DeviceGreedyVerify_SwitchOffOrUnsupportedModel_SwitchesTheDevicePathOff()
+    {
+        var greedy = new SamplerPipeline(new InferenceOptions { Temperature = 0f });
+        var (offDecoder, offModel, _) = OneDeviceGreedyRound(greedy, greedyDecoder: true, useDeviceGreedyVerify: false);
+        var (noDecoder, noModel, _) = OneDeviceGreedyRound(greedy, greedyDecoder: true, emulate: false);
+        using (offModel) using (noModel)
+        {
+            Assert.Equal(0, offDecoder.DeviceGreedyRounds);
+            Assert.Equal(0, offModel.DeviceGreedyCalls);
+            Assert.Equal(0, noDecoder.DeviceGreedyRounds);
+            Assert.Equal(1, noModel.TrunkForwardCount);
+        }
+    }
+
     private static List<int> RunPlainGreedy(int startToken, int totalNewTokens, Func<int, int> targetFn)
     {
         var seq = new List<int> { startToken };
@@ -562,6 +675,24 @@ public sealed class MtpSpeculativeDecoderTests
             }
         }
 
+        /// <summary>Reports <see cref="IModel.SupportsDeviceGreedyVerify"/> and serves <see cref="ForwardGreedyArgMax"/> from this model's own rows (#2239 V3b gating tests).</summary>
+        public bool EmulateDeviceGreedy { get; init; }
+
+        /// <summary>Verify forwards served through <see cref="ForwardGreedyArgMax"/>.</summary>
+        public int DeviceGreedyCalls { get; private set; }
+
+        public bool SupportsDeviceGreedyVerify => EmulateDeviceGreedy;
+
+        public unsafe void ForwardGreedyArgMax(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
+            IMtpState? mtpState, bool recurrentRowSnapshots, Span<int> argMaxIds)
+        {
+            if (!EmulateDeviceGreedy) throw new NotSupportedException();
+            DeviceGreedyCalls++;
+            using ITensor logits = Forward(tokenIds, positions, deviceId, kvCache, adapter: null, mtpState);
+            for (int r = 0; r < tokenIds.Length; r++)
+                argMaxIds[r] = System.Numerics.Tensors.TensorPrimitives.IndexOfMax(new ReadOnlySpan<float>((void*)(logits.DataPointer + (long)r * VocabSize * sizeof(float)), VocabSize));
+        }
+
         public bool SupportsMtpArgMax => _supportsArgMax;
 
         public unsafe int ForwardMtpArgMax(IMtpState state, int tokenId, int position)
@@ -598,6 +729,11 @@ public sealed class MtpSpeculativeDecoderTests
         public void Dispose() { }
 
         public bool SupportsMtp => _supportsMtp;
+
+        /// <summary>The drafter's width (<see cref="IModel.MtpMaxDraftTokens"/>; a block drafter's block, the CUDA qwen4exp capture rows). Default unbounded.</summary>
+        public int MaxDraftTokens { get; init; } = int.MaxValue;
+
+        public int MtpMaxDraftTokens => MaxDraftTokens;
 
         public IMtpState? CreateMtpState() => CreateMtpState(MaxSequenceLength);
 

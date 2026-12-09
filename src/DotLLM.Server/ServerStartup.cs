@@ -542,7 +542,7 @@ public static class ServerStartup
     /// <summary>
     /// Issue #1324: qwen4exp on Vulkan sizes its K/V + indexer caches at load, so the serve options that decide the window are handed to it first:
     /// <c>--ctx-size</c> becomes the requested capacity (reduced to what fits the device) and the K/V is stored as F16 unless
-    /// <c>DOTLLM_VK_QWEN4EXP_KV</c> says otherwise (24 instead of 48 KiB per token; measured against F32 in docs/ATTENTION.md).
+    /// <c>DOTLLM_VK_QWEN4EXP_KV</c> says otherwise (half the F32 bytes; the library default too since #2239 P1, measured in docs/ATTENTION.md).
     /// </summary>
     /// <param name="config">The checkpoint's configuration.</param>
     /// <param name="options">Server options.</param>
@@ -635,10 +635,28 @@ public static class ServerStartup
     }
 
     /// <summary>
+    /// The Qwen4-35B-A3B K/V refusal decidable before the model loads (#2309; <see cref="Qwen4ExpKv.Refusal"/>): a quantized side next to an unquantized one, and for an
+    /// explicit GPU device q4_0, a K/V pair that differs and Edge0. Null for any other architecture, TurboQuant (its own refusal) and an <c>auto</c> device, whose
+    /// backend-specific rules the post-load <see cref="Qwen4ExpKv.ApplyToModel"/> repeats.
+    /// </summary>
+    internal static string? PreLoadQwen4ExpKvRefusal(ServerOptions options, ModelConfig config, bool isEdge0 = false)
+    {
+        if (config.Architecture != Architecture.Qwen4Exp) return null;
+        var backend = DeviceSpec.Parse(options.Device).Kind switch
+        {
+            DeviceKind.Cpu => KvBackendKind.Cpu,
+            DeviceKind.Cuda => KvBackendKind.Cuda,
+            DeviceKind.Vulkan => KvBackendKind.Vulkan,
+            _ => KvBackendKind.Unknown,
+        };
+        return Qwen4ExpKv.Refusal(options.CacheTypeK, options.CacheTypeV, 0, backend, isEdge0, out _);
+    }
+
+    /// <summary>
     /// The TurboQuant refusal decidable before the model loads (#1888): mixed formats, a GPU device, the paged cache, the geometry, a draft
     /// model. Null when nothing is wrong yet; the post-load pass then checks the backend an <c>auto</c> device landed on, the host and MTP.
     /// </summary>
-    internal static string? PreLoadTurboQuantRefusal(ServerOptions options, ModelConfig config)
+    internal static string? PreLoadTurboQuantRefusal(ServerOptions options, ModelConfig config, bool isEdge0 = false)
     {
         var kv = BuildKvConfig(options, out string? mismatch);
         var backend = DeviceSpec.Parse(options.Device).Kind switch
@@ -649,7 +667,7 @@ public static class ServerStartup
             _ => KvBackendKind.Unknown,
         };
         return TurboQuantKv.PreLoadRefusal(kv, mismatch, KvCommand.Serve, backend, options.UsePaged, config,
-            hasDraftModel: !string.IsNullOrEmpty(options.SpeculativeModel));
+            hasDraftModel: !string.IsNullOrEmpty(options.SpeculativeModel), isEdge0: isEdge0);
     }
 
     /// <summary>
@@ -718,13 +736,8 @@ public static class ServerStartup
     private static ServerState LoadModelCore(string resolvedPath, ServerOptions options)
     {
         Console.WriteLine($"[dotllm] Loading model from {resolvedPath}...");
-        if (options.VariantAdapterPath is not null)
-        {
-            // MTP / DFlash verify forwards carry no adapter: a speculated step would verify against the BASE model. Off for this model, said once.
-            if (options.MtpEnabled || options.DFlashPath is not null)
-                Console.WriteLine("[dotllm] LoRA adapter variant: MTP and DFlash speculation are off for this model (their verify forwards do not apply the adapter); decoding plain.");
-            options = options with { MtpEnabled = false, DFlashPath = null };
-        }
+        // MTP / DFlash stay on for an adapter variant (#2143): the verify forwards carry the adapter; a model that does not claim
+        // IModel.SupportsMtpWithAdapter decodes plain (TextGenerator logs why).
         var gguf = GgufFile.Open(resolvedPath);
         string? overlayDigest = null;
         if (options.TensorOverlayPath is { } overlayPath)
@@ -756,14 +769,22 @@ public static class ServerStartup
         ValidateSpeculativeDraftEarly(options, config);
 
         // #1888: a TurboQuant KV request that cannot run for real fails now, before the weights load.
-        if (PreLoadTurboQuantRefusal(options, config) is { } tqRefusal)
+        if (PreLoadTurboQuantRefusal(options, config, DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } tqRefusal)
         {
             gguf.Dispose();
             throw new InvalidServerOptionException(tqRefusal);
         }
 
+        // #2309: a qwen4exp K/V request that cannot run is refused now, before the weights load (the post-load pass repeats the backend-specific rules for an auto device).
+        if (PreLoadQwen4ExpKvRefusal(options, config, DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eRefusal)
+        {
+            gguf.Dispose();
+            throw new InvalidServerOptionException(q4eRefusal);
+        }
+
         // #1892: a TurboQuant request plans its real KV bytes (codes + norms) in the automatic GPU split, not the F16 figure.
-        KvCacheConfig? tqPlanKv = BuildKvConfig(options, out _) is { IsTurboQuantAny: true } planKv ? planKv : null;
+        // #2309: so does a qwen4exp q8_0 / f16 flag, which plans the instance format and wins over DOTLLM_*_QWEN4EXP_KV.
+        KvCacheConfig? tqPlanKv = DeviceModelLoader.PlanKv(config, options.CacheTypeK, options.CacheTypeV, 0);
 
         if (options.GpuLayers is { } requestedLayers && requestedLayers > config.NumLayers)
             Console.WriteLine($"[dotllm] Requested {requestedLayers} GPU layers but {Path.GetFileName(resolvedPath)} has {config.NumLayers}; using all {config.NumLayers}.");
@@ -828,6 +849,15 @@ public static class ServerStartup
             gguf.Dispose();
             throw new InvalidServerOptionException(tqPostRefusal);
         }
+        // #2309: the per-instance qwen4exp K/V format (a no-op after the load plan fixed it; the CPU model keeps the engine's quantized cache). A refusal is a startup error.
+        if (Qwen4ExpKv.ApplyToModel(model, options.CacheTypeK, options.CacheTypeV, 0, out string? q4eKvNotice) is { } q4eApplyRefusal)
+        {
+            model.Dispose();
+            gguf.Dispose();
+            throw new InvalidServerOptionException(q4eApplyRefusal);
+        }
+        if (q4eKvNotice is not null)
+            Console.WriteLine($"[dotllm] NOTICE: {q4eKvNotice}");
 
         Func<ModelConfig, int, IKvCache>? kvFactory = null;
         PagedKvCacheFactory? pagedFactory = null;
@@ -840,6 +870,8 @@ public static class ServerStartup
             // decoded history) on CPU, CUDA and Vulkan; the shared helper builds the backend's cache, never another one.
             Console.WriteLine($"[dotllm] Using TurboQuant KV-cache ({kvConfig.TurboQuantBits}-bit, data-oblivious" +
                 (kvConfig.TurboQuantUseQjl ? ", QJL unbiased scores, dequant-scratch CPU path)." : ", read in place in code space)."));
+            if (TurboQuantKv.QualityWarning(kvConfig, config) is { } tqWarn)
+                Console.WriteLine($"[dotllm] {tqWarn}");
             kvFactory = TurboQuantKv.CreateFactory(model, kvConfig);
         }
         else if (vulkanKvFactory is not null)
@@ -976,8 +1008,15 @@ public static class ServerStartup
             // generic paged/simple KV-cache paths.
             if (options.UsePaged)
                 Console.WriteLine("[dotllm] Paged KV-cache not supported for Qwen3MoeHybrid hybrid GPU model (#274); using the model's own internal KV-cache.");
-            else if (kvConfig.IsQuantized)
+            else if (kvConfig.IsQuantized && qwen3MoeHybridModel.Config.Architecture != Architecture.Qwen4Exp)
                 Console.WriteLine("[dotllm] KV-cache quantization not supported for Qwen3MoeHybrid hybrid GPU model (#274); using the model's own internal KV-cache.");
+            if (qwen3MoeHybridModel.Config.Architecture == Architecture.Qwen4Exp && !qwen3MoeHybridModel.IsEdge0Host)
+            {
+                // #2309: the instance format was fixed by the load plan / ApplyToModel; refuse a request this instance does not store, and say what it stores.
+                try { qwen3MoeHybridModel.ValidateKvRequest(kvConfig.KeyDType, kvConfig.ValueDType, 0); }
+                catch (NotSupportedException ex) { model.Dispose(); gguf.Dispose(); throw new InvalidServerOptionException(ex.Message); }
+                Console.WriteLine($"[dotllm] KV storage: {qwen3MoeHybridModel.KvStorageLabel} K/V ({qwen3MoeHybridModel.KvBytesPerPosition} bytes/token over the QSA layers).");
+            }
             kvFactory = (cfg, size) => qwen3MoeHybridModel.CreateKvCache(size);
         }
         else if (options.UsePaged && !kvConfig.IsQuantized && IsHybridOrRecurrentCpuModel(config, model))
@@ -1075,7 +1114,7 @@ public static class ServerStartup
 
             var draftThreading = new ThreadingConfig(options.Threads, options.DecodeThreads);
             // #2064: the draft goes on the target's device (options.Device is concrete here).
-            var draft = DraftModelLoader.Load(model, options.Device, draftGguf, draftConfig, options.SpeculativeCandidates, draftThreading,
+            var draft = DraftModelLoader.Load(model, options.Device, draftGguf, draftConfig, options.EffectiveSpeculativeCandidates, draftThreading,
                 message => Console.WriteLine($"[dotllm] WARNING: {message}"));
             if (draft is null)
             {
@@ -1087,7 +1126,7 @@ public static class ServerStartup
                 draftModel = draft.Model;
                 draftKvFactory = draft.KvCacheFactory;
                 draftModelPath = draftPath;
-                Console.WriteLine($"[dotllm] Speculative decoding: draft={Path.GetFileName(draftPath)} on {draft.Device}, K={options.SpeculativeCandidates}");
+                Console.WriteLine($"[dotllm] Speculative decoding: draft={Path.GetFileName(draftPath)} on {draft.Device}, K={options.EffectiveSpeculativeCandidates}");
             }
         }
 
@@ -1103,8 +1142,8 @@ public static class ServerStartup
         // serve path actually speculates; a head that does not fit the device is declined with a message, never fatal.
         if (options.MtpEnabled && !concurrencyOverMtp && draftModel is null && (!model.SupportsMtp || options.DFlashPath is not null))
             TryAttachSeparateMtpHead(model, resolvedPath, options);
-        int mtpK = options.SpeculativeCandidates == TextGenerator.DefaultSpeculativeCandidates && model.MtpPreferredDraftTokens > 0
-            ? model.MtpPreferredDraftTokens : options.SpeculativeCandidates;
+        int mtpK = options.SpeculativeCandidates is null && model.MtpPreferredDraftTokens > 0
+            ? model.MtpPreferredDraftTokens : options.EffectiveSpeculativeCandidates;
         mtpK = Math.Min(mtpK, model.MtpMaxDraftTokens);
         var mtpDecision = DecideMtp(options, model.SupportsMtp, draftModel is not null, concurrencyOverMtp, schedulerAvailable, mtpK);
         bool mtpActive = mtpDecision.Active;
@@ -1133,14 +1172,18 @@ public static class ServerStartup
                 throw;
             }
             generator.DefaultAdapter = variantAdapter;
-            Console.WriteLine($"[dotllm] LoRA adapter variant '{options.VariantSpec}': {Path.GetFileName(variantAdapterPath)} x{(options.VariantAdapterScale ?? 1f).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)} applied to every request of this model (runtime delta, no merge); no scheduler, no speculation.");
+            Console.WriteLine($"[dotllm] LoRA adapter variant '{options.VariantSpec}': {Path.GetFileName(variantAdapterPath)} x{(options.VariantAdapterScale ?? 1f).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)} applied to every request of this model (runtime delta, no merge); no scheduler; " +
+                $"MTP/DFlash {(!model.SupportsMtp ? "n/a (no head)" : model.SupportsMtpWithAdapter ? "verify under the adapter" : "off (verify forwards do not claim the adapter)")}, " +
+                $"draft-model / prompt-lookup speculation {(model.SupportsSpeculativeVerifyWithAdapter ? "verify under the adapter" : "off (verify forwards do not claim the adapter)")}.");
         }
         if (prefillChunk > 0)
             Console.WriteLine($"[dotllm] Prefill chunk size: {prefillChunk} tokens per forward pass" +
                               (splitModel && prefillChunk != options.PrefillChunkSize ? " (GPU/CPU split default; --prefill-chunk-size overrides)"
                                : options.PrefillChunkSize is null ? " (dense CUDA default; --prefill-chunk-size 0 for one pass)" : ""));
         if (options.PromptLookup is { } lookup)
-            Console.WriteLine($"[dotllm] Prompt lookup: up to {lookup.DraftTokens} drafts, n-gram {lookup.MinNgram}..{lookup.MaxNgram} (greedy requests; continuous batching off)");
+            Console.WriteLine(SpeculationSupport.TargetBlocker(model) is { } lookupBlocker
+                ? $"[dotllm] Prompt lookup: off - {lookupBlocker}"
+                : $"[dotllm] Prompt lookup: up to {lookup.DraftTokens} drafts, n-gram {lookup.MinNgram}..{lookup.MaxNgram} (greedy requests; continuous batching off)");
         if (generator.RecurrentStepCheckpointBytes > 0)
             Console.WriteLine($"[dotllm] Prompt-cache steps: a {generator.RecurrentStepCheckpointBytes / 1048576.0:F1} MiB recurrent checkpoint every {options.PromptCacheStep} prefill tokens, keeping {options.PromptCacheStepKeep ?? 8}");
         if (options.PrefixSnapshotDiskDirectory is not null)
@@ -1172,10 +1215,11 @@ public static class ServerStartup
         {
             // #1324: the window is the capacity the caches were sized for at load (--ctx-size, reduced to fit), already in Config.
             config = q4Vulkan.Config;
-            long perToken = DotLLM.Vulkan.VulkanQwen4ExpTransformerModel.KvBytesPerToken(config);
+            // #2309: this instance's own format (a --cache-type request fixes it per instance), not the process-wide default.
+            long perToken = q4Vulkan.InstanceKvBytesPerToken;
             Console.WriteLine($"[dotllm] Context window: {config.MaxSequenceLength} tokens" +
                 (options.ContextSize is > 0 ? " (--ctx-size" + (options.ContextSize > config.MaxSequenceLength ? $" {options.ContextSize} reduced to fit the device" : "") + ")" : " (default)") +
-                $"; K/V + indexer {perToken / 1024.0:F1} KiB/token ({DotLLM.Vulkan.VulkanQwen4ExpTransformerModel.KvStorage.ToString().ToLowerInvariant()} K/V), " +
+                $"; K/V + indexer {perToken / 1024.0:F1} KiB/token ({q4Vulkan.InstanceKvStorage.ToString().ToLowerInvariant()} K/V), " +
                 $"{perToken * (long)config.MaxSequenceLength / 1048576.0:F0} MiB if the window fills (allocated lazily). Raise with --ctx-size.");
         }
         else if (model is DotLLM.Cuda.HybridTransformerModel split)
@@ -1206,7 +1250,9 @@ public static class ServerStartup
         bool cloverBlock = model.Config.Clover is not null
             && TextGenerator.ParseCloverDecodeOption(Environment.GetEnvironmentVariable("DOTLLM_CLOVER_DECODE") ?? "causal") == CloverDecodeMode.Block;
         // A model served as "base + adapter" (#2111) builds no scheduler: its batch forward carries no adapter, so a scheduled request would be answered by the BASE model.
+        // Forced / suffix-automaton drafting (#2290, DOTLLM_SPEC_FORCED / DOTLLM_SPEC_SAM) is a TextGenerator path like prompt lookup: the scheduler would ignore it.
         if ((pagedFactory is not null || vulkanScheduler) && kvFactory is not null && draftModel is null && !mtpActive && options.PromptLookup is null
+            && DotLLM.Engine.Speculation.HybridDraftOptions.FromEnvironment() is null
             && !cloverBlock && SchedulerAllowed(options, null))
         {
             var schedulerOptions = ResolveSchedulerOptions(options);
@@ -1329,6 +1375,14 @@ public static class ServerStartup
     /// </summary>
     internal static void TryAttachSeparateMtpHead(IModel model, string resolvedPath, ServerOptions options)
     {
+        // An adapter variant applies its adapter to every request of this model (#2143). A model whose MTP / DFlash / DSpark verify forwards do not
+        // claim the adapter would decode plain on every request, so attaching a head would only burn device memory: skip it, by name.
+        if (options.VariantAdapterPath is not null && !model.SupportsMtpWithAdapter)
+        {
+            Console.WriteLine($"[dotllm] MTP/DFlash/DSpark head not attached for LoRA variant '{options.VariantSpec}': {model.GetType().Name} does not claim " +
+                              "IModel.SupportsMtpWithAdapter (its verify forwards do not apply the adapter), so the head could never be used; decoding without it.");
+            return;
+        }
         if (model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost || options.DSparkPath is not null)
         {
             // Inkling 2 DSpark drafter (#2039): an explicit --dspark that cannot attach refuses to start; an auto-detected sibling is logged and ignored.
@@ -1352,6 +1406,13 @@ public static class ServerStartup
                 throw new NotSupportedException($"--dflash: {model.GetType().Name} cannot drive a DFlash drafter (qwen35 targets on CPU, CUDA or Vulkan only).");
             dflash.AttachDFlashDrafter(dflashPath);
             Console.WriteLine($"[dotllm] DFlash: attached drafter {Path.GetFileName(dflashPath)}.");
+            return;
+        }
+        if (model is IMtpHeadUnavailable { MtpHeadUnavailableReason: { } mtpWhy })
+        {
+            // Named refusal (#2185): an explicit --mtp-head or an mtp-*.gguf sibling is reported, never silently ignored.
+            if (options.MtpHeadPath is not null || Qwen4ExpMtpHeadResolver.Find(resolvedPath) is not null)
+                Console.WriteLine($"[dotllm] MTP: head not attached ({mtpWhy}); decoding without speculation.");
             return;
         }
         if (model is not IMtpHeadAttachable) return;
@@ -1409,7 +1470,7 @@ public static class ServerStartup
         string tradeoff = schedulerAvailable
             ? " Tradeoff: continuous batching is off for this model; for many concurrent clients pass --no-mtp or --expected-concurrency 5."
             : "";
-        return new(true, $"[dotllm] MTP: {how}, K={draftDepth ?? options.SpeculativeCandidates}, adaptive gate on.{tradeoff}", "active");
+        return new(true, $"[dotllm] MTP: {how}, K={draftDepth ?? options.EffectiveSpeculativeCandidates}, adaptive gate on.{tradeoff}", "active");
     }
 
     /// <summary>

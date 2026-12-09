@@ -464,10 +464,17 @@ why; it is never served by another cache (#1888).
 | any | head dim not a power of two or above 256 | refused (#1897) |
 | any | per-layer KV widths, or a V head dim that differs from K | refused (#1898) |
 | any | MLA models (DeepSeek-V2/V3, GLM-4.7-Flash, Kimi): their attention keeps its own latent KV | refused (#1899) |
-| any | hybrid, recurrent, Qwen4-Exp and pipeline hosts, or a missing kernel | refused (#1900) |
-| any | speculative draft model, or an attaching MTP head | refused (#1901) |
+| Qwen4-35B-A3B (`qwen4exp`) on CPU, CUDA, Vulkan | `serve` needs no `--no-paged` (this host never uses the paged pool); MTP head attaches in the same format; opt-in, F16 stays the default | runs in place (MSE), including the MTP head (#2299) |
+| any | other hybrid, recurrent and pipeline hosts, or a missing kernel | refused (#1900) |
+| any | speculative draft model, or an attaching MTP head (a host answers for its own head: the qwen4exp hosts accept it) | refused (#1901) |
 | any | `--cache-window > 0` | refused: a TurboQuant cache holds codes only, with no original-space window to keep |
 
+- **Qwen4-35B-A3B (`qwen4exp`, #2299)**: 10 QSA layers x 2 KV heads x head dim 256. Bytes per context token for the QSA K+V (the indexer's keys
+  and the GDN state are separate): F16 20,480; q8_0 10,880 on CUDA (34-byte blocks) and 11,520 on Vulkan; **tq8 10,320; tq4 5,200**; the MTP head's own
+  K/V adds 520 at tq4 (one layer). F16 stays the default; TurboQuant is opt-in with `--cache-type-k tq4 --cache-type-v tq4` (or `tq8`), on CPU, Vulkan and
+  CUDA. The host owns its KV and never uses the paged pool, so `serve` needs no `--no-paged`. Below 8 bits startup prints a lower-precision warning:
+  the quality of tq4 is not gated yet (tq8 must pass the KL gate of 0.0389; measurement is step M1 of #2299). Kernels: CPU gather over codes; Vulkan
+  `qsa_attention_kvtq` scalar twin (speed twins are a follow-up); CUDA `q4e_qsa_attention_tq`. No fallback to another format on any backend.
 - `serve` runs the rules before the weights load (`ServerStartup.PreLoadTurboQuantRefusal`) and after (`PostLoadTurboQuantRefusal`: the
   backend an `auto` device landed on, the host's `IModel.SupportsInPlaceTurboQuant`, an attaching MTP head). `run`, `chat` and `bench`
   share `TurboQuantKv` (parse, pre- and post-load refusal, cache factory) with `serve`.

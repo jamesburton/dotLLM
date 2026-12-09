@@ -42,6 +42,11 @@ public enum KvFlagTarget
     VulkanHybridDense,
     /// <summary>A model that owns its KV (split GPU/CPU, MoE-hybrid, Nemotron-H) and has no quantized storage.</summary>
     OwnCacheUnsupported,
+    /// <summary>
+    /// Qwen4-35B-A3B (<c>qwen4exp</c>) on CUDA or Vulkan, not Edge0 (#2309): owns its K/V and stores F16 or Q8_0 per instance (<c>ConfigureKvStorage</c>); <c>Apply</c>
+    /// refuses what it cannot store (q4_0, a K/V pair that differs, a window).
+    /// </summary>
+    Qwen4Exp,
     /// <summary>Unknown model type: handled by the generic engine cache path.</summary>
     Other,
 }
@@ -68,7 +73,7 @@ internal static class KvStorageCli
         "Q8_0 blocks in the paged CPU cache (pass f16 for BOTH K and V to keep F16 there). On the CUDA hybrid-dense model (Bonsai-2, Qwen3.5/3.6) " +
         "f32 means 'not given' (DOTLLM_HYBRID_KV applies) and quantized KV needs numKvHeads*headDim % 32 == 0. 'run' and 'bench' warn when the " +
         "model/backend cannot honour a format. TurboQuant (tq, tq1..tq8; pass the same value for -k and -v) is read in place, as codes plus " +
-        "norms with no decoded history, on the CPU, dense CUDA and Vulkan hosts for serve (--no-paged), run, chat and bench; hybrid, recurrent, MLA and pipeline hosts " +
+        "norms with no decoded history, on the CPU, dense CUDA and Vulkan hosts for serve (--no-paged), run, chat and bench, and on Qwen4-35B-A3B (qwen4exp) on CPU, CUDA and Vulkan (opt-in, F16 stays the default; serve needs no --no-paged there); other hybrid, recurrent, MLA and pipeline hosts " +
         "refuse it (#1887). The QJL form (trailing q) runs on the CPU only (#1894). Sizing: docs/CLI.md#kv-cache-sizing.";
 
     /// <summary>Help for <c>--cache-type-v</c> on run/chat/serve.</summary>
@@ -124,6 +129,33 @@ internal static class KvStorageCli
                 _ => DotLLM.Server.KvBackendKind.Unknown,
             };
         return DotLLM.Server.TurboQuantKv.PreLoadRefusal(kv, mismatch, command, backend, paged, config: null, hasDraftModel: hasDraftModel);
+    }
+
+    /// <summary>
+    /// The Qwen4-35B-A3B (<c>qwen4exp</c>) K/V refusal decidable before the weights load (#2309): a quantized side next to an unquantized one, and (for an explicit GPU
+    /// device) q4_0, a K/V pair that differs and <c>--cache-window</c>. Null for any other architecture, TurboQuant (its own refusal) and an <c>auto</c> device, whose
+    /// backend-specific rules the post-load <see cref="Apply(IModel, KvStorageRequest)"/> repeats.
+    /// </summary>
+    /// <param name="config">The model configuration.</param>
+    /// <param name="keyText">The K flag as given, or null.</param>
+    /// <param name="valueText">The V flag as given, or null.</param>
+    /// <param name="cacheWindow">The <c>--cache-window</c> value.</param>
+    /// <param name="device">The <c>--device</c> value.</param>
+    /// <param name="isEdge0">Whether the checkpoint is an Edge0 skeleton.</param>
+    /// <returns>The refusal reason, or null.</returns>
+    internal static string? Qwen4ExpRefusal(DotLLM.Core.Models.ModelConfig config, string? keyText, string? valueText, int cacheWindow, string? device, bool isEdge0 = false)
+    {
+        if (config.Architecture != DotLLM.Core.Configuration.Architecture.Qwen4Exp) return null;
+        var backend = DotLLM.Server.KvBackendKind.Unknown;
+        if (!string.IsNullOrWhiteSpace(device) && DotLLM.Server.DeviceSpec.TryParse(device, out var spec, out _))
+            backend = spec.Kind switch
+            {
+                DotLLM.Server.DeviceKind.Cpu => DotLLM.Server.KvBackendKind.Cpu,
+                DotLLM.Server.DeviceKind.Cuda => DotLLM.Server.KvBackendKind.Cuda,
+                DotLLM.Server.DeviceKind.Vulkan => DotLLM.Server.KvBackendKind.Vulkan,
+                _ => DotLLM.Server.KvBackendKind.Unknown,
+            };
+        return DotLLM.Server.Qwen4ExpKv.Refusal(keyText, valueText, cacheWindow, backend, isEdge0, out _);
     }
 
     /// <summary>
@@ -201,6 +233,7 @@ internal static class KvStorageCli
             KvFlagTarget.CudaHybridDense => true,
             KvFlagTarget.VulkanHybridDense => true,   // Apply rejects what it cannot store (q8_0, q4_0, mixed K/V)
             KvFlagTarget.VulkanQuantSupported => true,
+            KvFlagTarget.Qwen4Exp => true,            // Apply stores f16 / q8_0 and rejects the rest (#2309)
             KvFlagTarget.CudaPlain or KvFlagTarget.Cpu or KvFlagTarget.Other => engineCacheHonoured,
             _ => false,
         };
@@ -237,12 +270,15 @@ internal static class KvStorageCli
             {
                 DotLLM.Vulkan.VulkanTransformerModel => KvFlagTarget.VulkanQuantSupported,
                 DotLLM.Vulkan.VulkanQwen3HybridDenseTransformerModel => KvFlagTarget.VulkanHybridDense,
+                DotLLM.Vulkan.VulkanQwen4ExpTransformerModel q4e when !q4e.IsEdge0Host => KvFlagTarget.Qwen4Exp,   // #2309
                 _ => KvFlagTarget.Vulkan,
             };
         }
         return model switch
         {
             CudaQwen3HybridDenseTransformerModel => KvFlagTarget.CudaHybridDense,
+            // #2309: only the Qwen4Exp configuration of this class; the Qwen3.5-MoE hybrid it also serves keeps refusing, and Edge0 is unchanged.
+            CudaQwen3MoeHybridTransformerModel { Config.Architecture: Architecture.Qwen4Exp, IsEdge0Host: false } => KvFlagTarget.Qwen4Exp,
             HybridQwen3HybridDenseTransformerModel or DotLLM.Cuda.HybridTransformerModel
                 or CudaQwen3MoeHybridTransformerModel or CudaNemotronHTransformerModel or CudaLfm2MoeTransformerModel => KvFlagTarget.OwnCacheUnsupported,
             DotLLM.Cuda.CudaTransformerModel => KvFlagTarget.CudaPlain,
@@ -256,10 +292,37 @@ internal static class KvStorageCli
     /// Applies an explicit request to a CUDA hybrid-dense model (no-op for others). Throws
     /// <see cref="NotSupportedException"/> with a user-facing message for combinations that would be wrong.
     /// </summary>
-    public static void Apply(IModel model, KvStorageRequest request)
+    public static void Apply(IModel model, KvStorageRequest request) => Apply(model, request, null);
+
+    /// <summary>
+    /// <see cref="Apply(IModel, KvStorageRequest)"/> that also reports the one-line precedence notice (#2309) when a <c>--cache-type</c> flag overrides a set legacy
+    /// <c>DOTLLM_*_QWEN4EXP_KV</c> variable.
+    /// </summary>
+    /// <param name="model">The loaded model.</param>
+    /// <param name="request">The parsed flags.</param>
+    /// <param name="notice">Receives the notice, when there is one.</param>
+    public static void Apply(IModel model, KvStorageRequest request, Action<string>? notice)
     {
         if (model is CudaLfm2MoeTransformerModel)
             CudaLfm2MoeTransformerModel.ValidateKvStorage(request.Key ?? KvCacheDType.F32, request.Value ?? KvCacheDType.F32, request.CacheWindow);
+        if (model is CudaQwen3MoeHybridTransformerModel moeHybrid)
+        {
+            // #2309: Qwen4Exp (not Edge0) stores F16 or Q8_0 per instance; every other configuration of this class keeps refusing quantized KV.
+            if (moeHybrid.Config is { Architecture: Architecture.Qwen4Exp } && !moeHybrid.IsEdge0Host)
+            {
+                if (DotLLM.Server.Qwen4ExpKv.ApplyToModel(model, request.KeyText, request.ValueText, request.CacheWindow, out string? n) is { } refusal)
+                    throw new NotSupportedException(refusal);
+                if (n is not null) notice?.Invoke(n);
+            }
+            else
+                CudaQwen3MoeHybridTransformerModel.ValidateKvStorage(request.Key ?? KvCacheDType.F32, request.Value ?? KvCacheDType.F32, request.CacheWindow);
+        }
+        if (model is DotLLM.Vulkan.VulkanQwen4ExpTransformerModel or DotLLM.Models.Architectures.Qwen4ExpTransformerModel)
+        {   // the CPU model keeps the engine's quantized cache; ApplyToModel only refuses what would fail in the first forward (a quantized side next to an unquantized one)
+            if (DotLLM.Server.Qwen4ExpKv.ApplyToModel(model, request.KeyText, request.ValueText, request.CacheWindow, out string? n) is { } refusal)
+                throw new NotSupportedException(refusal);
+            if (n is not null) notice?.Invoke(n);
+        }
         if (model is CudaQwen3HybridDenseTransformerModel dense && (request.Key is not null || request.Value is not null))
             dense.ConfigureKvStorage(request.Key, request.Value);
         if (model is DotLLM.Vulkan.VulkanQwen3HybridDenseTransformerModel vkDense && (request.KeyText is not null || request.ValueText is not null))

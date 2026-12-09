@@ -1,0 +1,92 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Qwen4-Exp QSA top-k block selection, v2 (#2239 decode depth). Same contract, same algorithm and the SAME selected set as
+// qsa_select_f32.comp (exact 4-pass MSB radix select of the threshold key, then an index-ordered compaction: every block above the
+// threshold plus the lowest-index blocks equal to it, written in ascending block order). What changed: v1 ran its bin search
+// (256 bins x 4 passes) and its 256-entry output prefix on thread 0 alone, ~2300 serial shared-memory steps per query; v2 does both
+// as workgroup prefix sums (subgroup inclusive adds + one partial per subgroup). All sums are integer, so the result is
+// bit-identical to v1.
+
+#define WG 256
+#define MAX_SG 64   // subgroups per workgroup (WG / smallest subgroup width 4)
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufScores { float scores[]; };  // [qCount, nbCap]
+layout(set = 0, binding = 1, std430) writeonly buffer BufSel    { int   sel[]; };     // [qCount, budgetBlocks]
+
+layout(push_constant) uniform PushConstants {
+    uint qBase;
+    uint qCount;
+    uint firstPos;
+    uint blockSize;
+    uint budgetBlocks;
+    uint nbCap;
+} pc;
+
+shared uint hist[256];
+shared uint sgPart[MAX_SG];
+shared uint shBin, shNeed;
+
+// Inclusive workgroup prefix sum of v over invocation index (integer, so order-independent). Ends with a barrier.
+uint wgInclusiveAdd(uint v) {
+    uint inc = subgroupInclusiveAdd(v);
+    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) sgPart[gl_SubgroupID] = inc;
+    barrier();
+    uint before = 0u;
+    for (uint s = 0u; s < gl_SubgroupID; s++) before += sgPart[s];
+    barrier();
+    return inc + before;
+}
+
+void main() {
+    uint lq = gl_WorkGroupID.x;
+    uint p  = pc.firstPos + pc.qBase + lq;
+    uint nb = (p + 1u) / pc.blockSize;
+    if (nb <= pc.budgetBlocks) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint rowBase = lq * pc.nbCap;
+
+    uint prefix = 0u, maskHi = 0u, need = pc.budgetBlocks;
+    for (uint pass = 0u; pass < 4u; pass++) {
+        uint shift = 24u - 8u * pass;
+        hist[tid] = 0u;
+        barrier();
+        for (uint b = tid; b < nb; b += uint(WG)) {
+            uint key = floatBitsToUint(scores[rowBase + b]);
+            if ((key & maskHi) == prefix) atomicAdd(hist[(key >> shift) & 255u], 1u);
+        }
+        barrier();
+        // Invocation t owns bin 255 - t, so the inclusive sum is the count at or above that bin, scanning from the top. The chosen
+        // bin is the first (highest) one whose cumulative count reaches `need`: exactly one invocation sees cum >= need > cum - c.
+        uint c = hist[255u - tid];
+        uint cum = wgInclusiveAdd(c);
+        if (cum >= need && cum - c < need) { shBin = 255u - tid; shNeed = need - (cum - c); }
+        barrier();
+        prefix |= shBin << shift;
+        maskHi |= 255u << shift;
+        need = shNeed;
+        barrier();
+    }
+
+    uint per = (nb + uint(WG) - 1u) / uint(WG);
+    uint lo = tid * per, hi = min(lo + per, nb);
+    uint gt = 0u, eq = 0u;
+    for (uint b = lo; b < hi; b++) {
+        uint key = floatBitsToUint(scores[rowBase + b]);
+        if (key > prefix) gt++; else if (key == prefix) eq++;
+    }
+    // Ties at the threshold go to the lowest block indices: invocation i takes min(need - eqBefore_i, eq_i) of its equal keys.
+    uint eqBefore = wgInclusiveAdd(eq) - eq;
+    uint take = eqBefore >= need ? 0u : min(need - eqBefore, eq);
+    uint cnt = gt + take;
+    uint baseOut = wgInclusiveAdd(cnt) - cnt;
+
+    uint outPos = lq * pc.budgetBlocks + baseOut, seen = 0u;
+    for (uint b = lo; b < hi; b++) {
+        uint key = floatBitsToUint(scores[rowBase + b]);
+        if (key > prefix) { sel[outPos++] = int(b); }
+        else if (key == prefix && seen < take) { sel[outPos++] = int(b); seen++; }
+    }
+}

@@ -172,6 +172,16 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
         }
     }
 
+    /// <summary>Number of (layer, projection[, region]) entries; O(1), no allocation (hosts read it per forward to detect an adapter changed after admission).</summary>
+    public int EntryCount { get { lock (_lock) return _layers.Count + (_regionLayers?.Count ?? 0); } }
+
+    /// <summary>
+    /// Entry count of <paramref name="adapter"/>: O(1) for a <see cref="LoraAdapter"/> (or a <see cref="ScaledLoraAdapter"/> view of one), else the length of
+    /// <see cref="ILoraAdapter.EnumerateWeights"/> (-1 when it cannot be enumerated).
+    /// </summary>
+    public static int EntryCountOf(ILoraAdapter adapter)
+        => AsConcrete(adapter) is { } concrete ? concrete.EntryCount : adapter.EnumerateWeights()?.Count ?? -1;
+
     /// <summary>The concrete <see cref="LoraAdapter"/> behind <paramref name="adapter"/> (looking through <see cref="ScaledLoraAdapter"/> views), or null.</summary>
     public static LoraAdapter? AsConcrete(ILoraAdapter? adapter)
     {
@@ -201,13 +211,13 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
         return true;
     }
 
-    private static bool IsCompatibleEntry(int layer, string proj, LoraLayerWeights w, ModelConfig baseConfig)
+    internal static bool IsCompatibleEntry(int layer, string proj, LoraLayerWeights w, ModelConfig baseConfig, bool checkLayerBound = true)
     {
         {
             // The self-conditioning sentinel is not a real transformer layer index —
             // skip the layer-count bound check for it. Every other entry validates
             // against the real per-layer bound as before.
-            if (layer != SelfConditioningLayerIndex && (uint)layer >= (uint)baseConfig.NumLayers)
+            if (checkLayerBound && layer != SelfConditioningLayerIndex && (uint)layer >= (uint)baseConfig.NumLayers)
                 return false;
 
             // Gemma-4-family models have a PER-LAYER head dim / kv-head count: global
@@ -240,10 +250,11 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                 return w.InputDim == baseConfig.HiddenSize && w.OutputDim == 2 * qOut;
 
             // Liquid LFM2 / LFM2-MoE / LFM3 (#2167): the gated short-conv in_proj (fused B/C/X) / out_proj and LFM3's per-head attention gate.
-            if (baseConfig.Architecture is Configuration.Architecture.Lfm2Moe or Configuration.Architecture.Lfm3 && proj is "in_proj" or "out_proj" or "attn_gate")
+            if (baseConfig.Architecture is Configuration.Architecture.Lfm2Moe or Configuration.Architecture.Lfm3 && proj is "in_proj" or "out_proj" or "attn_gate" or "mlp.gate")
             {
                 return proj switch
                 {
+                    "mlp.gate" => baseConfig.Architecture == Configuration.Architecture.Lfm2Moe && baseConfig.Moe is { } lm && w.InputDim == baseConfig.HiddenSize && w.OutputDim == lm.NumExperts,
                     "in_proj" => w.InputDim == baseConfig.HiddenSize && w.OutputDim == 3 * baseConfig.HiddenSize,
                     "out_proj" => w.InputDim == baseConfig.HiddenSize && w.OutputDim == baseConfig.HiddenSize,
                     _ => baseConfig.Architecture == Configuration.Architecture.Lfm3 && w.InputDim == baseConfig.HiddenSize && w.OutputDim == baseConfig.NumAttentionHeads,
@@ -268,6 +279,21 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                 }
             }
 
+            // Qwen4-Exp gated-residual (hyper-connection) mixers (#2252): {attn,mlp}_hyper_connection.{input_mix_weight_down,input_mix_weight_up,block_inject_weight} per layer and the
+            // model-level head mixer (hyper_connection_mixer.{down,up}, stored at the layer -1 sentinel). Names / shapes are Qwen4ExpLoraSites' (Models); the host's own admission decides whether it applies them.
+            if (baseConfig.Qwen4Exp is not null && (proj.EndsWith("_hyper_connection.input_mix_weight_down", StringComparison.Ordinal) | proj.EndsWith("_hyper_connection.input_mix_weight_up", StringComparison.Ordinal)
+                | proj.EndsWith("_hyper_connection.block_inject_weight", StringComparison.Ordinal) | proj is "hyper_connection_mixer.input_mix_weight_down" or "hyper_connection_mixer.input_mix_weight_up"))
+            {
+                var q4 = baseConfig.Qwen4Exp!;
+                int hcRow = q4.HyperConnectionCount * baseConfig.HiddenSize, hcLow = q4.HyperConnectionLowRank;
+                return proj switch
+                {
+                    _ when proj.EndsWith(".input_mix_weight_down", StringComparison.Ordinal) => w.InputDim == hcRow && w.OutputDim == hcLow,
+                    _ when proj.EndsWith(".input_mix_weight_up", StringComparison.Ordinal) => w.InputDim == hcLow && w.OutputDim == hcRow,
+                    _ => w.InputDim == hcRow && w.OutputDim == q4.HyperConnectionCount,
+                };
+            }
+
             // Validate the projection's input/output dimensions match the
             // base model's per-projection shape.
             switch (proj)
@@ -280,7 +306,11 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                     if (w.InputDim != baseConfig.HiddenSize || w.OutputDim != kvOut) return false;
                     break;
                 case "o_proj":
-                    if (w.InputDim != qOut || w.OutputDim != baseConfig.HiddenSize) return false;
+                    // The attention output feeding o_proj is heads * V head dim: an MLA model's v_head_dim (DeepSeek: 128 against a 192 Q/K head) and a distinct-value-head-dim model's V dim
+                    // (MiMo-V2: 128 against 192), not heads * the Q/K head dim. Checking qOut here refused every real MLA o_proj adapter (#2143).
+                    int attnOut = baseConfig.MlaConfig is { } oMla ? baseConfig.NumAttentionHeads * oMla.VHeadDim
+                        : baseConfig.HasDistinctValueHeadDim ? baseConfig.NumAttentionHeads * baseConfig.GetValueHeadDim() : qOut;
+                    if (w.InputDim != attnOut || w.OutputDim != baseConfig.HiddenSize) return false;
                     break;
                 case "gate_proj":
                 case "up_proj":

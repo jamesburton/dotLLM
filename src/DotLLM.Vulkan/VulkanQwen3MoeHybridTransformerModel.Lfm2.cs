@@ -17,7 +17,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         var gdn = new GatedDeltaNetConfig(FullAttnInterval: 4, NVHead: 1, NKHead: 1, DState: 1, DInner: 1, DConv: 2);
         var state = new VulkanQwen3MoeHybridForwardState(device, config, gdn, initialSeqLen: 1);
         var gdnCache = new VulkanGdnStateCache(device, gdn, 0);
-        var kernels = VulkanQwen3MoeHybridKernels.Create(device, spvDir, config.HeadDim);
+        var kernels = VulkanQwen3MoeHybridKernels.Create(device, spvDir, config.HeadDim, config.Architecture);
         return new VulkanQwen3MoeHybridTransformerModel(
             device, ownsDevice: false, config, gguf: null, cpuModel: null,
             Array.Empty<DotLLM.Models.Architectures.Qwen3MoeLayerWeights>(), headWeights, state, gdnCache, kernels,
@@ -27,6 +27,25 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <summary>Routed-MoE FFN for one layer with the pre-FFN norm already applied to <c>NormOutput</c>; result lands in <c>NormOutput</c>.</summary>
     internal void LfmRecordMoe(nint cmdBuf, VulkanQwen3MoeMoeUpload.LayerBundle bundle, VulkanDevice.Buffer ffnNorm, int seqLen)
         => RecordMoeLayer(cmdBuf, bundle, ffnNorm, seqLen, Config.HiddenSize, Config.NormEpsilon);
+
+    /// <summary>
+    /// <see cref="LfmRecordMoe(nint, VulkanQwen3MoeMoeUpload.LayerBundle, VulkanDevice.Buffer, int)"/> with the layer's LoRA (#2210). The host's active-adapter state is set for THIS layer only when
+    /// <paramref name="lora"/> targets its router or its routed experts, so a layer without such sites keeps the fast routes (grouped coopmat experts, fused single-token layer, overlapped shared chain) that
+    /// have no delta hooks; a layer with them takes the adapter-aware routes (indexed expert kernels with the packed delta kernel, the router delta before the top-k).
+    /// </summary>
+    internal void LfmRecordMoe(nint cmdBuf, VulkanQwen3MoeMoeUpload.LayerBundle bundle, VulkanDevice.Buffer ffnNorm, int seqLen, int layer, VulkanLoraAdapter? lora)
+    {
+        bool sites = lora is not null && (lora.Get(layer, "mlp.gate") is not null || lora.GetExperts(layer, "gate_proj") is not null
+            || lora.GetExperts(layer, "up_proj") is not null || lora.GetExperts(layer, "down_proj") is not null);
+        var prev = _currentLora;
+        _loraLayer = layer;
+        _currentLora = sites ? lora : null;
+        try { RecordMoeLayer(cmdBuf, bundle, ffnNorm, seqLen, Config.HiddenSize, Config.NormEpsilon); }
+        finally { _currentLora = prev; }
+    }
+
+    /// <summary>Test seam: the host's LoRA mutant (router / expert hooks), set by the LFM2 model's mutant.</summary>
+    internal LoraMutantVk LfmHostMutant { get => LoraMut; set => LoraMut = value; }
 
     internal int LfmGroupedMinTokens { get => GroupedMinTokens; set => GroupedMinTokens = value; }
 
@@ -55,4 +74,10 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     internal void LfmInvalidateLoraCaches() => InvalidateLoraCaches();
 
     internal long LfmLoraSiteDispatches => LoraSiteDispatches;
+
+    /// <summary>Packed expert buffers <paramref name="adapter"/> would upload in this host's factor format (split groups counted), for a layer-less user's descriptor budget.</summary>
+    internal int LfmCountPackedLoraBuffers(DotLLM.Core.Lora.ILoraAdapter adapter)
+        => VulkanLoraAdapter.CountPackedBuffers(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), VulkanLoraAdapter.PackedRange(_device));
+
+    internal long LfmLoraExpertDispatches => LoraExpertDispatches;
 }

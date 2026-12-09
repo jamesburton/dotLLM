@@ -104,11 +104,30 @@ public static unsafe class CudaMoeFfn
     internal static void ForwardWithPrecomputedRouting(
         nint hiddenF32, nint outputF32, int seqLen, CudaMoeLayerWeights weights,
         CudaMoeScratch scratch, nint cublasHandle, CudaKernels kernels, nint stream,
-        Action<nint, nint, nint, int, int, int, nint>? packedQ4Projection = null)
-        => ForwardCore(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, null, true, packedQ4Projection, null);
+        Action<nint, nint, nint, int, int, int, nint>? packedQ4Projection = null, CudaMoeLoraHook? lora = null)
+        => ForwardCore(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, null, true, packedQ4Projection, null, lora: lora);
 
     /// <summary>Test seam (null in production): called once per MoE layer invocation with the selected expert ids, token-major <c>[seqLen * topK]</c>, after the router's top-k. Reading them synchronises the stream and downloads them, so a tap must not be set while a decode graph captures (an adapter forward never captures).</summary>
     internal static Action<int[]>? RoutingTap { get; set; }
+
+    /// <summary>
+    /// Test seam (null in production): called after each per-expert packed-Q4_0 down rescale with the row factors <c>2^k</c> of that expert's rows (1 = untouched). Reading them
+    /// synchronises the stream and downloads them, so a tap must not be set while a decode graph captures (an adapter forward never captures). A test uses it to prove its
+    /// fixture drives rows past the 1024 guard (k >= 2), the precondition of the down-delta order test.
+    /// </summary>
+    internal static Action<float[]>? DownRowScaleTap { get; set; }
+
+    /// <summary>Test seam (mutant, false in production): the per-expert down LoRA delta joins AFTER the multiply back instead of before it, the pre-#2210 order, which leaves the delta too small by the row factor.</summary>
+    internal static bool DownDeltaAfterRescaleMutant { get; set; }
+
+    private static void TapDownRowScale(Action<float[]> tap, nint downRowScale, int rows, nint stream)
+    {
+        var f = new float[rows];
+        CudaDriverApi.cuStreamSynchronize(stream).ThrowOnError();
+        fixed (float* p = f)
+            CudaDriverApi.cuMemcpyDtoH_v2((nint)p, downRowScale, (nuint)((long)rows * sizeof(float))).ThrowOnError();
+        tap(f);
+    }
 
     private static void ForwardCore(
         nint hiddenF32, nint outputF32, int seqLen, CudaMoeLayerWeights weights,
@@ -511,7 +530,10 @@ public static unsafe class CudaMoeFfn
             bool downRescale = packedQ4Projection is not null && weights.Precision == MoePrecision.Quantized
                 && weights.DownProjQuantType == QuantizationType.Q4_0;
             if (downRescale)
+            {
                 kernels.LaunchMoePow2RescaleRows(scratch.SiluBatch, scratch.DownRowScale, batch, I, stream);
+                if (DownRowScaleTap is { } tap) TapDownRowScale(tap, scratch.DownRowScale, batch, stream);
+            }
             ProjectF32OrQuant(weights.Precision, cublasHandle, kernels, stream,
                 scratch.SiluBatch, batch, K: I, M: hidden,
                 weightF32: weights.DownProj[e],
@@ -519,10 +541,12 @@ public static unsafe class CudaMoeFfn
                 dequantF16: scratch.DequantF16, dequantF32: scratch.DequantF32,
                 gemvInputF16: scratch.GemvInputF16, gemvOutputF16: scratch.GemvOutputF16,
                 outputF32: scratch.DownBatch, packedQ4Projection: packedQ4Projection);
+            // LoRA (#2108): the down delta joins the expert's down GEMM output, from the SwiGLU output rows. With the packed Q4_0 down the rows were divided by a power of two (above), so
+            // the delta (which reads the same divided rows) joins BEFORE the multiply back: the scale then applies to base and delta alike, exactly (#2210; the CPU twin is #2124 / #2130).
+            if (!DownDeltaAfterRescaleMutant) lora?.Apply(kernels, stream, e, "down_proj", scratch.SiluBatch, scratch.DownBatch, batch);
             if (downRescale)
                 kernels.LaunchMoeScaleRows(scratch.DownBatch, scratch.DownRowScale, batch, hidden, stream);
-            // LoRA (#2108): the down delta joins the expert's down GEMM output, from the SwiGLU output rows.
-            lora?.Apply(kernels, stream, e, "down_proj", scratch.SiluBatch, scratch.DownBatch, batch);
+            if (DownDeltaAfterRescaleMutant) lora?.Apply(kernels, stream, e, "down_proj", scratch.SiluBatch, scratch.DownBatch, batch);   // test mutant: the pre-#2210 order (the delta joins AFTER the multiply back)
             if (weights.DownExpsBiasF32 != 0)
                 kernels.LaunchMoeGateBiasAddF32(
                     scratch.DownBatch, weights.DownExpsBiasF32 + (nint)((long)e * hidden * sizeof(float)),
@@ -568,25 +592,53 @@ public static unsafe class CudaMoeFfn
         // The CPU leg's inputs came down with the top-k ids.
         bool cpuPart = all[E] > all[split];
 
-        int[] offsets = PrepareBuckets(hiddenF32, seqLen, weights, scratch, kernels, stream, topkIdxHost, split);
-        for (int begin = 0; begin < split; begin += gpu.WaveExperts)
+        // #2292: the CPU leg starts first, on its own thread, so it runs while this thread submits the GPU waves (which block on the ring and
+        // took as long as the CPU leg: back to back, the layer cost their sum). The sets are disjoint and the add comes after both, so the order
+        // of submission cannot change a result. Off (DOTLLM_CUDA_CPU_MOE_OVERLAP=0): the old order, waves first.
+        bool overlap = cpuPart && CudaMoeHostExperts.OverlapEnabled;
+        bool lateBegin = overlap && CudaMoeHostExperts.TestOverlapMutant == CudaMoeHostExperts.OverlapMutant.BeginAfterWaves;   // test mutant: the serial order
+        if (overlap && !lateBegin)
+            hostExperts.BeginCompute(hostMoe, scratch.HostTopkIdx, total, seqLen, split);
+        try
         {
-            int end = Math.Min(begin + gpu.WaveExperts, split);
-            int slot = gpu.BeginWave(hostMoe, begin, end, offsets, stream);
-            RunBucketedExperts(begin, end, gpu.Gate, gpu.Up, gpu.Down, offsets, weights, scratch, cublasHandle, kernels,
-                stream, packedQ4Projection);
-            gpu.EndWave(slot, stream);
-        }
-        kernels.LaunchMoeCombineBucketedF32(outputF32, scratch.DownBatch, scratch.TopkWeight,
-            scratch.TokenIndices + (nint)((long)total * sizeof(int)), seqLen, hidden, K, stream);
-        RunSharedExperts(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, packedQ4Projection);
+            if (CudaMoeHostExperts.TestGpuThrow) throw new InvalidOperationException("injected GPU-side failure");
+            int[] offsets = PrepareBuckets(hiddenF32, seqLen, weights, scratch, kernels, stream, topkIdxHost, split);
+            for (int begin = 0; begin < split; begin += gpu.WaveExperts)
+            {
+                int end = Math.Min(begin + gpu.WaveExperts, split);
+                if (begin == 0) CudaMoeHostExperts.Trace("wave-begin");
+                int slot = gpu.BeginWave(hostMoe, begin, end, offsets, stream);
+                RunBucketedExperts(begin, end, gpu.Gate, gpu.Up, gpu.Down, offsets, weights, scratch, cublasHandle, kernels,
+                    stream, packedQ4Projection);
+                gpu.EndWave(slot, stream);
+            }
+            kernels.LaunchMoeCombineBucketedF32(outputF32, scratch.DownBatch, scratch.TopkWeight,
+                scratch.TokenIndices + (nint)((long)total * sizeof(int)), seqLen, hidden, K, stream);
+            RunSharedExperts(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, packedQ4Projection);
 
-        if (cpuPart)
+            if (lateBegin)
+                hostExperts.BeginCompute(hostMoe, scratch.HostTopkIdx, total, seqLen, split);
+            if (overlap)
+            {
+                var rows = hostExperts.EndCompute(out double legMs, out int assignments);
+                gpu.ObserveCpu(legMs, assignments);
+                gpu.AddCpuPart(rows, outputF32, kernels, stream);
+            }
+            else if (cpuPart)
+            {
+                long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                var rows = hostExperts.Compute(hostMoe, topkIdxHost, seqLen, split, out int assignments);
+                gpu.ObserveCpu(System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds, assignments);
+                gpu.AddCpuPart(rows, outputF32, kernels, stream);
+            }
+        }
+        finally
         {
-            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            var rows = hostExperts.Compute(hostMoe, topkIdxHost, seqLen, split, out int assignments);
-            gpu.ObserveCpu(System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds, assignments);
-            gpu.AddCpuPart(rows, outputF32, kernels, stream);
+            if (overlap && CudaMoeHostExperts.TestOverlapMutant != CudaMoeHostExperts.OverlapMutant.NoFinally)
+            {
+                CudaMoeHostExperts.Trace("abandon-join");
+                hostExperts.AbandonCompute();
+            }   // an exception on the GPU side must not leave the leg running over buffers the caller reuses
         }
 
         // Keep the link busy through the next layer's attention: its first waves go now (at most the ring, at most

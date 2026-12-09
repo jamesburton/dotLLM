@@ -53,6 +53,13 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
     /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
     public bool SupportsRuntimeLora => true;
 
+    /// <inheritdoc/>
+    public bool SupportsMtpWithAdapter => true;
+
+    /// <inheritdoc/>
+    /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => true;
+
     private readonly VulkanDevice _device;
     internal VulkanDevice Device => _device;
     private readonly bool _ownsDevice;
@@ -421,7 +428,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
 
         var state = new VulkanQwen3HybridDenseForwardState(device, config, gdn, initialSeqLen: 1);
         var gdnCache = new VulkanGdnStateCache(device, gdn, gdnOrdinal);
-        var kernels = VulkanQwen3MoeHybridKernels.Create(device, spvDir, config.HeadDim);
+        var kernels = VulkanQwen3MoeHybridKernels.Create(device, spvDir, config.HeadDim, config.Architecture);
         // #1226: Q8_1 activation scratch for the int8-coopmat prefill GEMMs (RDNA3/3.5 only).
         state.Cm1ScratchEnabled = kernels.QuantizeQ8_1RowsCm1 is not null || kernels.QuantizeQ8_1RowsMmq is not null;   // #1226 / #1149 share the Q8_1 rows scratch
         // Issue #1101: --rope-scaling yarn. Every RoPE call site goes through kernels.RecordRopeNeoX, which uses this when attached.
@@ -1395,6 +1402,15 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         // whose Forward applies that request's adapter. Adapter-free batches keep the stacked path.
         bool anyAdapter = false;
         for (int i = 0; i < requests.Count; i++) anyAdapter |= requests[i].Adapter is not null;
+        if (anyAdapter)
+        {
+            // #2131 review: the device memory of every upload the batch still needs (and the largest stage-1 scratch) is admitted before ANY request runs.
+            var fmt = FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment());
+            long tmp = 0;
+            foreach (var r in requests)
+                if (r.Adapter is { } a && !LoraScale.IsZero(a)) tmp = Math.Max(tmp, (long)r.TokenIds.Length * a.Rank * LoraTmpElemBytes(fmt));
+            VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), fmt, LoraSiteContract, scratchBytes: Math.Max(0, tmp - _loraTmpBytes));
+        }
         if (!anyAdapter && requests.Count >= 2 && BatchFuseEnabled && _prof is null && TotalRows(requests) >= BatchFuseMinRows)
         {
             // A hidden-state tap needs each sequence's own rows: the fused batched loop has no tap sites (#1920).

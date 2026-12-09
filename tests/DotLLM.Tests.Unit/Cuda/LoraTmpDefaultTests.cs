@@ -14,6 +14,7 @@ namespace DotLLM.Tests.Unit.Cuda;
 /// instance is enough because each decision reads only its override, the env parser and the storage-capability seam. Mutants such as <c>LoraTmpBf16Override ?? false</c> in any of the four
 /// properties (the default flipped back to F32) fail the first assertion of the matching test.
 /// </summary>
+[Collection(CudaCollection.Name)]
 public sealed class LoraTmpDefaultTests
 {
     private const BindingFlags Any = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
@@ -68,11 +69,16 @@ public sealed class LoraTmpDefaultTests
     {
         SkipIfEnvSet();
         var h = Blank<CudaMoeLoraHook>();
-        Assert.True(Get(h, "TmpBf16"), "the default must be BF16");
+        Assert.Equal(CudaMoeLoraHook.TmpStorage.Bf16, h.StorageEffective);   // the default must be BF16 (#2228: the TmpBf16 property became the three-way storage)
+        Assert.True(h.TmpBf16Effective);
         h.TmpBf16Override = false;
-        Assert.False(Get(h, "TmpBf16"));
+        Assert.Equal(CudaMoeLoraHook.TmpStorage.F32, h.StorageEffective);
+        Assert.False(h.TmpBf16Effective);
         h.TmpBf16Override = true;
-        Assert.True(Get(h, "TmpBf16"));
+        Assert.Equal(CudaMoeLoraHook.TmpStorage.Bf16, h.StorageEffective);
+        h.TmpStorageOverride = CudaMoeLoraHook.TmpStorage.Q8_0;   // the seam wins over the bool override
+        Assert.Equal(CudaMoeLoraHook.TmpStorage.Q8_0, h.StorageEffective);
+        Assert.False(h.TmpBf16Effective);
     }
 
     private static bool Usable(object m, VulkanLoraAdapter.FactorFormat f) => (bool)m.GetType().GetMethod("Bf16TmpUsable", Any)!.Invoke(m, [f])!;

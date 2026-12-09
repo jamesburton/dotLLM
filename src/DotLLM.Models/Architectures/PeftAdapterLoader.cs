@@ -50,6 +50,56 @@ public static unsafe class PeftAdapterLoader
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <summary>
+    /// Nemotron-H / Nemotron-H MoE (<c>nvidia/NVIDIA-Nemotron-*</c>, #2143) LoRA tensors: modules live under <c>backbone.layers.N.mixer</c> (verified against the Nemotron-3-Nano index: <c>mixer.experts.{j}.up_proj</c>,
+    /// <c>mixer.gate</c>); the Mamba2 / attention / dense FFN projections keep their names, the router <c>gate</c> is the site <c>mlp.gate</c>, <c>shared_experts.*</c> the shared expert and
+    /// <c>fc1_latent_proj</c> / <c>fc2_latent_proj</c> the LatentMoE down / up projections. Every name was verified against the HF modeling code (<c>modeling_nemotron_h.py</c> of
+    /// <c>nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB</c>: <c>NemotronHMoE.{experts, gate, shared_experts, fc1_latent_proj, fc2_latent_proj}</c>). The router <c>gate</c> is a
+    /// <c>NemotronHTopkRouter</c> holding a raw <c>[experts, hidden]</c> parameter, not an <c>nn.Linear</c>: PEFT adapts it through <c>target_parameters</c>
+    /// (<c>backbone.layers.N.mixer.gate.weight</c>), and for a 2-D parameter a ParamWrapper's factors are the ordinary <c>lora_A [r, hidden]</c> / <c>lora_B [experts, r]</c> pair under
+    /// <c>mixer.gate.lora_{A,B}.weight</c>, so the same path matches (covered by a test whose adapter_config lists the parameter).
+    /// </summary>
+    private static readonly Regex NemotronHPathRegex = new(
+        @"^(?:base_model\.(?:model\.)?)?(?:model\.)?backbone\.layers\.(?<layer>\d+)\.mixer\.(?<mod>in_proj|out_proj|q_proj|k_proj|v_proj|o_proj|up_proj|down_proj|gate|experts\.\d+\.(?:up|down)_proj|shared_experts\.(?:up|down)_proj|fc1_latent_proj|fc2_latent_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>The runtime site name of a Nemotron-H PEFT module path (the <c>mod</c> group of <see cref="NemotronHPathRegex"/>).</summary>
+    internal static string NemotronHSiteName(string mod) => mod switch
+    {
+        "gate" => NemotronHLora.Router,
+        "fc1_latent_proj" => NemotronHLora.LatentDown,
+        "fc2_latent_proj" => NemotronHLora.LatentUp,
+        "shared_experts.up_proj" => NemotronHLora.SharedUp,
+        "shared_experts.down_proj" => NemotronHLora.SharedDown,
+        _ => mod.StartsWith("experts.", StringComparison.Ordinal) ? "mlp." + mod : mod,   // in_proj, out_proj, q/k/v/o, up/down, experts.j.* -> mlp.experts.j.*
+    };
+
+    /// <summary>
+    /// Inkling 2 (<c>thinkingmachines/Inkling-2-Mini</c>) LoRA tensors (#2143): the text model lives under <c>model.llm</c> with its own module names. Dense modules map to the runtime site names of
+    /// <see cref="Inkling2Lora"/> (<c>wq_du</c> to <c>q_proj</c>, <c>wk_dv</c> to <c>k_proj</c>, <c>wv_dv</c> to <c>v_proj</c>, <c>wo_ud</c> to <c>o_proj</c>, <c>wr_du</c> to <c>rel_proj</c>,
+    /// <c>k_sconv.weight_proj</c> / <c>v_sconv.weight_proj</c> to <c>k_conv_proj</c> / <c>v_conv_proj</c>); <c>gate_attn</c>, <c>attn_sink_proj</c> and the router <c>mlp.gate</c> keep their names;
+    /// loop controllers keep <c>controllers.{attn,k,v,mlp}.{down,gain,forget}_weight</c>; per-expert modules are <c>mlp.experts.{j}.{gate,up,down}_proj</c>. The fused 3-D expert parameters
+    /// (<c>w13_weight</c> / <c>w2_weight</c>) are not a module and are refused by name (their stacked LoRA layout is not documented), never skipped.
+    /// </summary>
+    private static readonly Regex Inkling2PathRegex = new(
+        @"^(?:base_model\.(?:model\.)?)?model\.llm\.layers\.(?<layer>\d+)\.(?<mod>attn\.(?:wq_du|wk_dv|wv_dv|wo_ud|wr_du|gate_attn|attn_sink_proj|k_sconv\.weight_proj|v_sconv\.weight_proj)|mlp\.gate|controllers\.(?:attn|k|v|mlp)\.(?:down|gain|forget)_weight|mlp\.experts\.\d+\.(?:gate|up|down)_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>The runtime site name of an Inkling 2 PEFT module path (the <c>mod</c> group of <see cref="Inkling2PathRegex"/>).</summary>
+    internal static string Inkling2SiteName(string mod) => mod switch
+    {
+        "attn.wq_du" => "q_proj",
+        "attn.wk_dv" => "k_proj",
+        "attn.wv_dv" => "v_proj",
+        "attn.wo_ud" => "o_proj",
+        "attn.wr_du" => "rel_proj",
+        "attn.gate_attn" => "gate_attn",
+        "attn.attn_sink_proj" => "attn_sink_proj",
+        "attn.k_sconv.weight_proj" => "k_conv_proj",
+        "attn.v_sconv.weight_proj" => "v_conv_proj",
+        _ => mod,   // mlp.gate, controllers.*, mlp.experts.{j}.*
+    };
+
+    /// <summary>
     /// Liquid LFM2 / LFM2-MoE / LFM3 module names (#2167), verified against the safetensors tensor index of <c>LiquidAI/LFM3-1.7B</c>
     /// (<c>model.layers.N.conv.{in_proj,out_proj}</c>, <c>self_attn.{q,k,v,o}_proj</c> and the per-head gate <c>self_attn.gate_proj</c>, <c>feed_forward.{w1,w2,w3}</c>;
     /// LFM2 writes the attention output as <c>self_attn.out_proj</c>). Mapped to the runtime site names: <c>conv.in_proj</c> / <c>conv.out_proj</c> to <c>in_proj</c> / <c>out_proj</c>
@@ -58,13 +108,17 @@ public static unsafe class PeftAdapterLoader
     /// <c>self_attn.gate_proj</c> as the FFN gate.
     /// </summary>
     private static readonly Regex LfmPathRegex = new(
-        @"^(?:base_model\.(?:model\.)?)?model\.layers\.(?<layer>\d+)\.(?:conv\.(?<cp>in_proj|out_proj)|self_attn\.(?<ap>out_proj|gate_proj)|feed_forward\.(?<fp>w1|w2|w3))\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        @"^(?:base_model\.(?:model\.)?)?model\.layers\.(?<layer>\d+)\.(?:conv\.(?<cp>in_proj|out_proj)|self_attn\.(?<ap>out_proj|gate_proj)|feed_forward\.(?:(?<fp>w1|w2|w3)|(?<rt>gate)|experts\.(?<ex>\d+)\.(?<ep>w1|w2|w3)))\.lora_(?<which>A|B)(?:\.default)?\.weight$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static string MapLfmFfn(string w) => w switch { "w1" => "gate_proj", "w3" => "up_proj", _ => "down_proj" };
 
     private static string MapLfmProjection(Match m)
         => m.Groups["cp"].Success ? m.Groups["cp"].Value
          : m.Groups["ap"].Success ? (m.Groups["ap"].Value == "out_proj" ? "o_proj" : "attn_gate")
-         : m.Groups["fp"].Value switch { "w1" => "gate_proj", "w3" => "up_proj", _ => "down_proj" };
+         : m.Groups["rt"].Success ? "mlp.gate"                                                                       // LFM2-MoE router (feed_forward.gate)
+         : m.Groups["ex"].Success ? $"mlp.experts.{m.Groups["ex"].Value}.{MapLfmFfn(m.Groups["ep"].Value)}"        // feed_forward.experts.E.w1/w2/w3
+         : MapLfmFfn(m.Groups["fp"].Value);
 
     /// <summary>
     /// DiffusionGemma's <c>decoder.self_conditioning.{gate,up,down}_proj</c> LoRA tensors —
@@ -332,6 +386,27 @@ public static unsafe class PeftAdapterLoader
                 region = match.Groups["enc"].Success ? LoraRegion.Encoder
                     : match.Groups["dec"].Success ? LoraRegion.Decoder
                     : LoraRegion.Any;
+            }
+            else if (NemotronHPathRegex.Match(tensor.Name) is { Success: true } nemMatch)
+            {
+                layer = int.Parse(nemMatch.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                proj = NemotronHSiteName(nemMatch.Groups["mod"].Value);
+                which = nemMatch.Groups["which"].Value;
+                region = LoraRegion.Any;
+            }
+            else if (Inkling2PathRegex.Match(tensor.Name) is { Success: true } inkMatch)
+            {
+                layer = int.Parse(inkMatch.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                proj = Inkling2SiteName(inkMatch.Groups["mod"].Value);
+                which = inkMatch.Groups["which"].Value;
+                region = LoraRegion.Any;
+            }
+            else if (tensor.Name.Contains("model.llm.layers.", StringComparison.Ordinal)   // Inkling 2 paths only: other families' fused expert parameters go to their own rules below
+                     && (tensor.Name.Contains(".mlp.experts.w13_weight", StringComparison.Ordinal) || tensor.Name.Contains(".mlp.experts.w2_weight", StringComparison.Ordinal)))
+            {
+                throw new NotSupportedException(
+                    $"PEFT tensor '{tensor.Name}' adapts Inkling 2's fused 3-D expert parameter (w13_weight / w2_weight); its stacked LoRA layout is not documented, so the adapter is refused rather than half applied. "
+                    + "Train the experts as per-expert modules (mlp.experts.{j}.{gate,up,down}_proj).");
             }
             else if (FusedGdnPathRegex.IsMatch(tensor.Name))
             {

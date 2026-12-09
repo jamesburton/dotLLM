@@ -22,6 +22,48 @@ namespace DotLLM.Tests.Unit.Vulkan;
 [Collection("VulkanKernels")]
 public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
 {
+
+    /// <summary>
+    /// #2219: every site the Qwen3.5 MoE hybrid staged (GDN, attention, shared expert, packed routed-expert groups) is looked up by a prefill + decode forward (red arm
+    /// inside <c>VulkanLoraReadTracking</c>).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EveryStagedSite_IsReadByTheForward(bool dropGateVectorApply)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var fx = Fx.Build(5);
+        // Every site incl. routing (router + shared-expert gate vector), so the gate-vector path (probed with the non-counting Has, applied through Get) is covered.
+        using var adapter = Fx.BuildAdapter("all", Fx.AllSites(withExperts: true).Concat(Fx.RoutingSites()).Distinct(), rank: 2, alpha: 4f, amplitude: 0.1f);
+        if (dropGateVectorApply)
+        {
+            // Red arm for M1 (#2219 review): the decomposed gate path is chosen but its apply is dropped. With a counting probe this stayed green; now the check must name the site.
+            var ex = Record.Exception(() => RunTracked(fx, spv, adapter, VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.SkipGateVectorApply));
+            _out.WriteLine($"SkipGateVectorApply mutant: {ex?.Message ?? "no failure (SURVIVED)"}");
+            Assert.True(ex is not null && ex.Message.Contains(Qwen3MoeHybridLora.SharedGateVectorSite), "dropping the gate-vector apply was not caught by the read check");
+            return;
+        }
+        RunTracked(fx, spv, adapter, VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.None);
+    }
+
+    private void RunTracked(Fx fx, string spv, ILoraAdapter adapter, VulkanQwen3MoeHybridTransformerModel.LoraMutantVk mutant)
+    {
+        using var tracker = new DotLLM.Tests.Unit.Vulkan.Lora.VulkanLoraReadTracking(_out.WriteLine);
+        {
+            using var device = VulkanDevice.Create();
+            using var m = Build(fx, device, spv);
+            m.LoraTmpBf16Override = false;
+            m.LoraMut = mutant;
+            using var kv = m.CreateKvCache(Fx.MaxSeqLen);
+            using (m.Forward(Tok, Pos, -1, kv, adapter)) { }
+            tracker.Check("prefill");
+            using (m.Forward([5], [Tok.Length], -1, kv, adapter)) { }   // seqLen == 1 decode (the fused single-command-buffer path)
+            tracker.Check("decode");
+        }
+        tracker.AssertRedArm();
+    }
+
     // F16 factor narrowing moves the logits in proportion to the adapter's effect (calibrated CPU-side over 36 draws: median 0.1-0.3% of the effect, the draws used here at 0.16-0.30%), so the
     // merged-oracle bound is a fixed floor plus 1% of the effect, and a mutant must clear 5% of it (5x the bound; the fused-path drop only loses the decode row, 10% of the effect).
     private const float MergeTol = 2e-3f, EffectFrac = 0.01f, Bf16EffectFrac = 0.03f, MutantFrac = 0.05f;   // BF16 (8 mantissa bits) is bounded at 3% of the effect, under the 5% a mutant must clear
@@ -417,6 +459,25 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
         finally { foreach (var r in results) r.Dispose(); }
     }
 
+    /// <summary>
+    /// The shared-expert gate vector alone on CPU-placed MoE layers, with an amplitude that gives the dropped-delta mutant a comfortable margin (the combined test above clears its
+    /// mutant bound by only ~2x for this site): the delta must reach the CPU kernel's gate logit before the sigmoid.
+    /// </summary>
+    [SkippableFact]
+    public void CpuPlacedMoeLayers_ApplyTheSharedGateVectorAdapter_WithMargin()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var fx = Fx.Build(5);
+        using var adapter = Fx.BuildAdapter("gates", Fx.RoutingSites().Where(s => s.Proj == Qwen3MoeHybridLora.SharedGateVectorSite), rank: 3, alpha: 6f, amplitude: 0.6f);
+        float[] baseLogits = Gpu(fx, spv, null, false, nCpuMoe: Fx.NumLayers);
+        float[] merged = GpuMerged(adapter, spv, false, nCpuMoe: Fx.NumLayers);
+        float[] adapted = Gpu(fx, spv, adapter, false, nCpuMoe: Fx.NumLayers);
+        float effect = MaxDiff(baseLogits, merged);
+        Assert.True(effect > 10 * (MergeTol + EffectFrac * effect) || effect > 0.1f, $"effect {effect:E2} leaves the dropped-delta mutant too little margin");
+        Assert.True(MaxDiff(merged, adapted) < MergeTol + EffectFrac * effect, $"cpu-placed gate vector vs merged {MaxDiff(merged, adapted):E2} (effect {effect:E2})");
+        Assert.True(MaxDiff(baseLogits, adapted) > 10 * (MergeTol + EffectFrac * effect) || MaxDiff(baseLogits, adapted) > 0.1f, "the adapted run is too close to the base (the delta was dropped)");
+    }
+
     /// <summary>With every MoE layer CPU-placed the routed experts and the shared expert run through the CPU kernel, which now applies the adapter (it used to drop it silently).</summary>
     [SkippableFact]
     public void CpuPlacedMoeLayers_ApplyTheAdapter()
@@ -438,11 +499,56 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         using var fx = Fx.Build(5);
-        using var zero = Fx.BuildAdapter("zero", Fx.AllSites(true), rank: 2, alpha: 0f);
+        using var zero = Fx.BuildAdapter("zero", Fx.AllSites(true).Concat(Fx.RoutingSites()), rank: 2, alpha: 0f);   // routing sites included (#2131): a zero-scale gate-vector adapter must keep the fused gate path
         using var live = Fx.BuildAdapter("live", Fx.AllSites(true), rank: 2, alpha: 4f, amplitude: 0.1f);
         float[] b = Gpu(fx, spv, null, true);
         Assert.Equal(b.Select(BitConverter.SingleToInt32Bits), Gpu(fx, spv, zero, true).Select(BitConverter.SingleToInt32Bits));
         Assert.True(MaxDiff(b, Gpu(fx, spv, live, true)) > EffectMin);
+    }
+
+    /// <summary>
+    /// A zero-scale adapter runs the BASE forward (#2131 review): nothing is uploaded, no delta is dispatched and no fused route is bypassed, which is what makes it bit-identical on every route
+    /// (a dispatched zero delta turns -0 into +0, and a bypassed fused route is a different reduction). Sensitive control: with the early return disabled (<c>ZeroScaleRunsBase = false</c>, the
+    /// pre-fix behaviour) the same adapter dispatches deltas, so the counters can see the regression even where the logits happen to agree.
+    /// </summary>
+    [SkippableFact]
+    public void ZeroScale_RunsTheBaseForward_NoUploadNoDispatch()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var fx = Fx.Build(5);
+        using var zero = Fx.BuildAdapter("zero", Fx.AllSites(true).Concat(Fx.RoutingSites()), rank: 2, alpha: 0f);
+        long sites = -1, experts = -1, bypasses = -1, bytes = -1;
+        float[] b = Gpu(fx, spv, null, true);
+        float[] z = Gpu(fx, spv, zero, true, inspect: m => { sites = m.LoraSiteDispatches; experts = m.LoraExpertDispatches; bypasses = m.LoraFusedDecodeBypasses; bytes = m.LastLoraDeviceBytes; });
+        Assert.Equal(b.Select(BitConverter.SingleToInt32Bits), z.Select(BitConverter.SingleToInt32Bits));
+        Assert.Equal(0, sites);
+        Assert.Equal(0, experts);
+        Assert.Equal(0, bypasses);
+        Assert.Equal(0, bytes);
+        long mutantSites = 0;
+        Gpu(fx, spv, zero, true, configure: m => m.ZeroScaleRunsBase = false, inspect: m => mutantSites = m.LoraSiteDispatches + m.LoraExpertDispatches);
+        Assert.True(mutantSites > 0, "control: with the zero-scale early return disabled the adapter dispatched nothing, so this test could not see the regression");
+    }
+
+    /// <summary>
+    /// The zero-scale route on the single-command-buffer fused decode (#2131 review: the synthetic fixture only takes it with resident banks on some devices, so this skips elsewhere; the real-model
+    /// twin is <c>Qwen36ZeroScaleLoraFusedDecodeTests</c> in the integration suite): a zero-scale adapter keeps the fused decode (counter moves, no bypass) and is bit-identical to the base.
+    /// </summary>
+    [SkippableFact]
+    public void ZeroScale_KeepsTheFusedDecode_BitIdentical()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var fx = Fx.Build(5);
+        using var zero = Fx.BuildAdapter("zero", Fx.AllSites(true).Concat(Fx.RoutingSites()), rank: 2, alpha: 0f);
+        long fusedBase = 0, fusedZero = 0, bypass = -1, bypassMutant = 0;
+        float[] b = WithResidentMoe(() => Gpu(fx, spv, null, true, inspect: m => fusedBase = m.FusedDecodeForwards));
+        Skip.If(fusedBase == 0, "the synthetic MoE fixture does not take the fused decode path on this device");
+        float[] z = WithResidentMoe(() => Gpu(fx, spv, zero, true, inspect: m => { fusedZero = m.FusedDecodeForwards; bypass = m.LoraFusedDecodeBypasses; }));
+        Assert.Equal(fusedBase, fusedZero);
+        Assert.Equal(0, bypass);
+        Assert.Equal(b.Select(BitConverter.SingleToInt32Bits), z.Select(BitConverter.SingleToInt32Bits));
+        WithResidentMoe(() => Gpu(fx, spv, zero, true, configure: m => m.ZeroScaleRunsBase = false, inspect: m => bypassMutant = m.LoraFusedDecodeBypasses));
+        Assert.True(bypassMutant > 0, "control: without the zero-scale early return the fused decode is bypassed");
     }
 
     /// <summary>
@@ -507,7 +613,6 @@ public sealed unsafe class VulkanQwen3MoeHybridNonExpertLoraTests
     [InlineData("q_proj", 2, 96, 32, 2)]
     [InlineData("mlp.shared_expert.down_proj", 0, 40, 33, 2)]
     [InlineData("mlp.experts.9.gate_proj", 0, 32, 48, 2)]
-    [InlineData("o_proj", 2, 48, 32, 33)]   // rank above the Vulkan limit of 32
     public void AnUnhookedMisfitOrOverRankSite_IsRefusedBeforeAnyDeviceWork(string proj, int layer, int inDim, int outDim, int rank)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);

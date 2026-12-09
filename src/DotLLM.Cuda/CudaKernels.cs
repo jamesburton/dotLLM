@@ -76,6 +76,10 @@ public sealed unsafe partial class CudaKernels : IDisposable
     private readonly CudaModule? _copyRmsNormF32Module;
     private readonly CudaModule? _loraDeltaF16Module;
     private readonly nint _loraBReduceF16Func, _loraAApplyF16Func;
+    private readonly CudaModule? _loraDeltaQ8Module;
+    private readonly nint _loraBReduceQ8Func, _loraAApplyQ8Func;
+    private readonly CudaModule? _loraDeltaF16ActModule;
+    private readonly nint _loraBReduceF16ActFunc, _loraAApplyF16ActFunc;
     private readonly CudaModule _quantizedGemvF32InModule;
     private readonly CudaModule? _quantizedGemvMmqModule;
     private readonly nint _quantizedGemvQ2_KMmqFunc;
@@ -117,6 +121,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
     private readonly nint _tqRotateQF16DynFunc;
     private readonly nint _tqRotateOF32Func;
     private readonly nint _tqRotateOF32DynFunc;
+    private readonly nint _tqRotateQF32Func;   // #2299: F32 query rotation (the Qwen4Exp host keeps Q in F32)
     private readonly nint _tqRotateOF16Func;   // #1892 Task 6: F16 output rotation (the dense attention output is F16)
 
     // PrismML Hadamard activation transform (hadamard_fwht.ptx) — optional module. The CUDA twin
@@ -817,6 +822,22 @@ public sealed unsafe partial class CudaKernels : IDisposable
             _loraBReduceF16Func = _loraDeltaF16Module.TryGetFunction("lora_delta_b_reduce_f16");
             _loraAApplyF16Func = _loraDeltaF16Module.TryGetFunction("lora_delta_a_apply_f16");
         }
+        // Optional (#2228): the q8_0 stage-1 tmp sibling; HasLoraDeltaQ8 is false on a stale PTX directory.
+        string loraDeltaQ8Path = Path.Combine(ptxDir, "lora_delta_f16_q8.ptx");
+        if (File.Exists(loraDeltaQ8Path))
+        {
+            _loraDeltaQ8Module = CudaModule.LoadFromFile(loraDeltaQ8Path);
+            _loraBReduceQ8Func = _loraDeltaQ8Module.TryGetFunction("lora_delta_b_reduce_q8");
+            _loraAApplyQ8Func = _loraDeltaQ8Module.TryGetFunction("lora_delta_a_apply_q8");
+        }
+        // Optional (#2143): the F16-activation sibling (F16 x / y in place, no F32 shadow); HasLoraDeltaF16Act is false on a stale PTX directory.
+        string loraDeltaActPath = Path.Combine(ptxDir, "lora_delta_f16act.ptx");
+        if (File.Exists(loraDeltaActPath))
+        {
+            _loraDeltaF16ActModule = CudaModule.LoadFromFile(loraDeltaActPath);
+            _loraBReduceF16ActFunc = _loraDeltaF16ActModule.TryGetFunction("lora_delta_b_reduce_f16act");
+            _loraAApplyF16ActFunc = _loraDeltaF16ActModule.TryGetFunction("lora_delta_a_apply_f16act");
+        }
         _quantizedGemvF32InModule = CudaModule.LoadFromFile(Path.Combine(ptxDir, "quantized_gemv_f32in.ptx"));
         _i2sGemvModule = CudaModule.LoadFromFile(Path.Combine(ptxDir, "i2_s_gemv.ptx"));
         _dequantI2sModule = CudaModule.LoadFromFile(Path.Combine(ptxDir, "dequant_i2_s.ptx"));
@@ -950,6 +971,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
             _tqRotateOF32Func = _tqRotateModule.TryGetFunction("tq_rotate_o_f32");
             _tqRotateOF32DynFunc = _tqRotateModule.TryGetFunction("tq_rotate_o_f32_dyn");
             _tqRotateOF16Func = _tqRotateModule.TryGetFunction("tq_rotate_o_f16");
+            _tqRotateQF32Func = _tqRotateModule.TryGetFunction("tq_rotate_q_f32");
         }
 
         string hadamardFwhtPath = Path.Combine(ptxDir, "hadamard_fwht.ptx");
@@ -1456,6 +1478,8 @@ public sealed unsafe partial class CudaKernels : IDisposable
             _mropeF32Module = CudaModule.LoadFromFile(mropeF32Path);
             _mropeF32Func = _mropeF32Module.TryGetFunction("rope_mrope_f32");
         }
+
+        LoadQwen4ExpModule(ptxDir);   // issue #2168: optional, absent on a stale PTX directory
 
         string mamba3DataRopeF32Path = Path.Combine(ptxDir, "mamba3_data_rope_f32.ptx");
         if (File.Exists(mamba3DataRopeF32Path))
@@ -2357,6 +2381,82 @@ public sealed unsafe partial class CudaKernels : IDisposable
         int outArg = outDim, rankArgA = rankA; float scaleArg = scale;
         void** a2 = stackalloc void*[] { &t2, &aArg, &yArg, &outArg, &rankArgA, &rowsArg, &scaleArg, &bf };
         CudaDriverApi.cuLaunchKernel(_loraAApplyF16Func, (uint)((outDim + 127) / 128), rowTiles, 1, 128, 1, 1, 0, stream, (nint)a2, 0).ThrowOnError();
+    }
+
+    /// <summary>True when the q8_0-tmp LoRA delta kernels (<see cref="LaunchLoraDeltaQ8"/>, lora_delta_f16_q8.ptx) are loaded.</summary>
+    public bool HasLoraDeltaQ8 => _loraBReduceQ8Func != 0 && _loraAApplyQ8Func != 0;
+
+    /// <summary>Bytes of the q8_0 stage-1 tmp for <paramref name="rows"/> rows of <paramref name="rank"/>: F16 scales <c>[rows, ceil(rank/32)]</c>, then (16-byte aligned) int8 quants <c>[rows, rank]</c>.</summary>
+    public static long LoraQ8TmpBytes(long rows, int rank)
+    {
+        long nb = (rank + 31) / 32;
+        return ((rows * nb * 2 + 15) & ~15L) + rows * rank;
+    }
+
+    /// <summary>
+    /// <see cref="LaunchLoraDeltaF16"/> with a q8_0 stage-1 tmp (#2228): int8 quants plus one F16 scale per 32 ranks (layout in lora_delta_f16_q8.cu, size <see cref="LoraQ8TmpBytes"/>),
+    /// written by stage 1 and widened in registers by stage 2 (no F32 / BF16 copy of the tmp). <paramref name="mutant"/> is a test seam (1 = scale stored as 1, 2 = truncate instead of round).
+    /// </summary>
+    public void LaunchLoraDeltaQ8(nint x, nint bF16, nint aF16, nint tmpQ8, nint y, int rows, int inDim, int outDim, int rank, float scale, nint stream, int mutant = 0)
+    {
+        uint rowTiles = (uint)((rows + LoraRowsPerBlock - 1) / LoraRowsPerBlock);
+        nint xArg = x, bArg = bF16, tmpArg = tmpQ8;
+        int inArg = inDim, rankArg = rank, rowsArg = rows, mut = mutant;
+        void** a1 = stackalloc void*[] { &xArg, &bArg, &tmpArg, &inArg, &rankArg, &rowsArg, &mut };
+        CudaDriverApi.cuLaunchKernel(_loraBReduceQ8Func, (uint)((rank + 31) / 32), rowTiles, 1, 128, 1, 1, 0, stream, (nint)a1, 0).ThrowOnError();
+
+        nint t2 = tmpQ8, aArg = aF16, yArg = y;
+        int outArg = outDim; float scaleArg = scale;
+        void** a2 = stackalloc void*[] { &t2, &aArg, &yArg, &outArg, &rankArg, &rowsArg, &scaleArg };
+        CudaDriverApi.cuLaunchKernel(_loraAApplyQ8Func, (uint)((outDim + 127) / 128), rowTiles, 1, 128, 1, 1, 0, stream, (nint)a2, 0).ThrowOnError();
+    }
+
+    /// <summary>True when the F16-activation LoRA delta kernels (<see cref="LaunchLoraDeltaF16Act"/>, lora_delta_f16act.ptx) are loaded.</summary>
+    public bool HasLoraDeltaF16Act => _loraBReduceF16ActFunc != 0 && _loraAApplyF16ActFunc != 0;
+
+    /// <summary>Stage-1 tmp storage of <see cref="LaunchLoraDeltaF16Act"/>.</summary>
+    public enum LoraTmpMode
+    {
+        /// <summary>F32 partials (4 bytes per element).</summary>
+        F32 = 0,
+        /// <summary>BF16 partials, round to nearest even (2 bytes per element).</summary>
+        Bf16 = 1,
+        /// <summary>Test mutant: BF16 by truncation.</summary>
+        Bf16TruncateMutant = 2,
+    }
+
+    /// <summary>
+    /// Fused low-rank LoRA delta over F16 activations (#2143): <c>y[t,:] = rn_f16(y[t,:] + scale * A (B x[t,:]))</c> with F16 <paramref name="xF16"/> <c>[rows, inDim]</c> and
+    /// <paramref name="yF16"/> <c>[rows, outDim]</c> read and written in place (no F32 copy of either), factors <paramref name="b"/> <c>[rank, inDim]</c> and <paramref name="a"/>
+    /// <c>[outDim, rank]</c> as F16 (or BF16 bits when <paramref name="factorsBf16"/>) widened in registers, F32 accumulation. Two stream-ordered launches through
+    /// <paramref name="tmp"/> <c>[rows, rank]</c> (<c>rows * rank * 4</c> bytes as F32, <c>* 2</c> as BF16); no allocation, no host sync. Any rank. The kernels are built
+    /// without FMA contraction and reduce in a fixed order, so the result is bit-identical to the scalar reference the tests carry.
+    /// </summary>
+    public void LaunchLoraDeltaF16Act(nint xF16, nint b, nint a, nint tmp, nint yF16, int rows, int inDim, int outDim, int rank, float scale, nint stream,
+        LoraTmpMode tmpMode = LoraTmpMode.Bf16, bool factorsBf16 = false)
+    {
+        LaunchLoraDeltaF16ActReduce(xF16, b, tmp, rows, inDim, rank, stream, tmpMode, factorsBf16);
+        LaunchLoraDeltaF16ActApply(tmp, a, yF16, rows, outDim, rank, scale, stream, tmpMode, factorsBf16);
+    }
+
+    /// <summary>Stage 1 of <see cref="LaunchLoraDeltaF16Act"/>: <c>tmp[t, r] = sum_k B[r, k] * x[t, k]</c>.</summary>
+    public void LaunchLoraDeltaF16ActReduce(nint xF16, nint b, nint tmp, int rows, int inDim, int rank, nint stream, LoraTmpMode tmpMode = LoraTmpMode.Bf16, bool factorsBf16 = false)
+    {
+        uint rowTiles = (uint)((rows + LoraRowsPerBlock - 1) / LoraRowsPerBlock);
+        nint xArg = xF16, bArg = b, tmpArg = tmp;
+        int inArg = inDim, rankArg = rank, rowsArg = rows, tm = (int)tmpMode, fb = factorsBf16 ? 1 : 0;
+        void** args = stackalloc void*[] { &xArg, &bArg, &tmpArg, &inArg, &rankArg, &rowsArg, &tm, &fb };
+        CudaDriverApi.cuLaunchKernel(_loraBReduceF16ActFunc, (uint)rank, rowTiles, 1, 128, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    /// <summary>Stage 2 of <see cref="LaunchLoraDeltaF16Act"/>: <c>y[t, m] = rn_f16(y[t, m] + scale * sum_r A[m, r] * tmp[t, r])</c>, in place on the F16 rows.</summary>
+    public void LaunchLoraDeltaF16ActApply(nint tmp, nint a, nint yF16, int rows, int outDim, int rank, float scale, nint stream, LoraTmpMode tmpMode = LoraTmpMode.Bf16, bool factorsBf16 = false)
+    {
+        uint rowTiles = (uint)((rows + LoraRowsPerBlock - 1) / LoraRowsPerBlock);
+        nint tmpArg = tmp, aArg = a, yArg = yF16;
+        int outArg = outDim, rankArg = rank, rowsArg = rows, tm = (int)tmpMode, fb = factorsBf16 ? 1 : 0; float scaleArg = scale;
+        void** args = stackalloc void*[] { &tmpArg, &aArg, &yArg, &outArg, &rankArg, &rowsArg, &scaleArg, &tm, &fb };
+        CudaDriverApi.cuLaunchKernel(_loraAApplyF16ActFunc, (uint)((outDim + 127) / 128), rowTiles, 1, 128, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 
     /// <summary>Quantized GEMV with FP32 input: y_f32[n] = W_q8_0[n,k] @ x_f32[k].</summary>
@@ -7858,6 +7958,27 @@ public sealed unsafe partial class CudaKernels : IDisposable
                 (uint)(rows * numHeads), 1, 1, 256, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 
+    /// <summary>Whether the F32 query rotation (<c>tq_rotate_q_f32</c>, #2299) is loaded.</summary>
+    public bool TqRotateQF32Available => _tqRotateQF32Func != 0;
+
+    /// <summary>
+    /// Rotates the F32 query <c>[rows, numHeads, headDim]</c> into K code space in place: <c>q~ = H(S_k * q)/sqrt(d)</c> (#2299). The Qwen4Exp host keeps its
+    /// query in F32 after QK-norm and RoPE, so this is <see cref="LaunchTqRotateQ"/> without the F16 round trip. One block per (row, head).
+    /// <paramref name="signsK"/> is the device F32 K-side +/-1 sign vector (<c>headDim</c> floats).
+    /// </summary>
+    public unsafe void LaunchTqRotateQF32(nint qF32, int rows, int numHeads, int headDim, nint signsK, nint stream)
+    {
+        if (_tqRotateQF32Func == 0)
+            throw new InvalidOperationException("tq_rotate_q_f32 not loaded (turboquant_rotate.ptx missing/stale).");
+        CheckTqRotate(numHeads, headDim);
+        if (rows <= 0) return;
+        nint q = qF32, sg = signsK; int r = rows, nh = numHeads, hd = headDim;
+        float isd = 1.0f / MathF.Sqrt(headDim);
+        void** args = stackalloc void*[] { &q, &sg, &r, &nh, &hd, &isd };
+        CudaDriverApi.cuLaunchKernel(_tqRotateQF32Func,
+                (uint)(rows * numHeads), 1, 1, 256, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
     /// <summary>Whether the F16 output rotation (<c>tq_rotate_o_f16</c>, #1892 Task 6) is loaded.</summary>
     public bool TqRotateOF16Available => _tqRotateOF16Func != 0;
 
@@ -9201,6 +9322,8 @@ public sealed unsafe partial class CudaKernels : IDisposable
         _rmsnormF32Module.Dispose();
         _copyRmsNormF32Module?.Dispose();
         _loraDeltaF16Module?.Dispose();
+        _loraDeltaQ8Module?.Dispose();
+        _loraDeltaF16ActModule?.Dispose();
         _quantizedGemvF32InModule.Dispose();
         _quantizedGemvMmqModule?.Dispose();
         _i2sGemvModule.Dispose();
@@ -9239,6 +9362,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
         _gdnScanF32Module?.Dispose();
         _mamba3DataRopeF32Module?.Dispose();
         _mropeF32Module?.Dispose();
+        DisposeQwen4ExpModule();
         _mamba3ChunkBoundaryF32Module?.Dispose();
         _mamba3SsdScanSisoF32Module?.Dispose();
         _mamba3SsdScanMimoF32Module?.Dispose();

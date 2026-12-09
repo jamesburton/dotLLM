@@ -609,7 +609,7 @@ are verified, and the adapter is applied at runtime by the model's own generator
   its sha256 fails the request with `model_not_found` / `variant_checksum_mismatch` instead of loading without it. `POST /v1/models/load` with an explicit `path` for a variant id (or a variant profile) is 400 `variant_path_conflict`: the path names one file, and the id would otherwise register the stock file under the variant's id.
 - **Every path applies it.** The adapter is the *default adapter of that model's `TextGenerator`*, so chat, completions, the Anthropic Messages route,
   the Ollama routes and tool calling all run it with no per-endpoint wiring. The continuous-batch scheduler is not built for such a model (its batch
-  forward carries no adapter), MTP and DFlash are off (their verify forwards would check against the base model), recurrent prefix checkpoints taken
+  forward carries no adapter), MTP and DFlash stay on where the model claims `IModel.SupportsMtpWithAdapter` (#2143: the verify forwards carry the adapter, so greedy text equals `--no-mtp`; the Qwen3.5 dense hybrid on CPU, Vulkan and CUDA) and are off elsewhere, recurrent prefix checkpoints taken
   under an adapter are never left for a base request to restore, `/v1/chunk-cache` annotations are ignored, and a generation session is refused.
   A request-level `lora_adapter` on a variant model is a 400 (it would stack on, or be ignored by, the variant's own adapter).
 - **Where it is chosen.** `dotllm serve <base> --variant abliterated:atomicchat-lora`, a request/`/v1/models/load` naming the variant id, or a model
@@ -1102,7 +1102,7 @@ The model sizes its K/V + indexer caches at load, so the window it serves (`/pro
 `context_length_exceeded` check) is that capacity, not the checkpoint's 262,144. Before #1324 the server advertised the checkpoint
 window while the caches held 8192 tokens, so a long reply threw an unhandled `NotSupportedException` mid-stream.
 
-* `serve` stores K/V as **F16** (24 KiB/token; 31.5 KiB with the indexer keys) unless `DOTLLM_VK_QWEN4EXP_KV` is set; the default
+* K/V is stored as **F16** (the default everywhere since #2239 P1; `DOTLLM_VK_QWEN4EXP_KV=f32|q8_0` overrides); the default
   window is **32768** (8192 with F32 K/V). `--ctx-size N` (or `DOTLLM_VK_QWEN4EXP_CONTEXT`, which wins) requests another window,
   capped at the checkpoint's and reduced to the largest that the device residency plan fits (the load log says so).
 * Growth is lazy: the capacity is only *reserved* in the plan; a sequence allocates what it uses.

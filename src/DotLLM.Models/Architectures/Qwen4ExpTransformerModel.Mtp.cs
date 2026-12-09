@@ -217,12 +217,14 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IMtpHeadAttachable
     /// <c>(R_{p-1}, token_p)</c>, K/V only (an absorbed cell's output is discarded, so its attention, MoE and mixer are dead compute).
     /// Leaves the carry and pending residual at the batch's last captured row.
     /// </summary>
-    private void AbsorbMtp(Qwen4ExpMtpState st, ReadOnlySpan<int> tokenIds, int firstPosition)
+    private void AbsorbMtp(Qwen4ExpMtpState st, ReadOnlySpan<int> tokenIds, int firstPosition, IKvCache? trunkCache)
     {
         var head = _mtp!;
         int T = tokenIds.Length;
         for (int i = 0; i < T; i++)
             if (tokenIds[i] < 0) throw new NotSupportedException("The MTP head cannot absorb external-embedding positions.");
+        // The head's cells follow the trunk's KV format (#2299): codes of the trunk cache's own codec when it is an in-place TurboQuant cache, else F32.
+        st.PrepareKvFormat(trunkCache);
         st.BeginAbsorb(firstPosition, T);
         int skip = firstPosition == 0 ? 1 : 0;   // token 0 has no preceding residual and owns no cell
         int n = T - skip;

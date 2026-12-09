@@ -545,15 +545,30 @@ public sealed unsafe class HybridTransformerModel : IModel
     {
         if (adapter is null)
             return Forward(tokenIds, positions, deviceId, kvCache); // byte-equivalent
+        // Validated BEFORE the zero-scale shortcut (#2131 review): an adapter this model cannot run is refused at weight 0 too, never silently accepted.
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(HybridTransformerModel));
+        if (!adapter.IsCompatible(Config))
+            throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' is not compatible with the loaded model (layer count, hidden size, or per-projection dimensions mismatch).");
+        if (LoraScale.IsZero(adapter))
+            return Forward(tokenIds, positions, deviceId, kvCache); // a zero-scale delta would still turn -0 into +0 (#2131): the base forward is bit-identical
 
         _context.MakeCurrent();
         // #2143: a staged adapter the registry has since released is freed here, on this model's thread (LoraAdapterLifetime).
         if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();
+        // #2143: grow the rank scratch first (admitted, allocate-then-free: a refusal leaves the previous adapter staged and usable), then replace a different adapter's
+        // factors, forgetting the old ones BEFORE staging so a staging failure leaves no adapter staged rather than a disposed one whose Source still matches.
+        _gpuState.EnsureLoraRank(adapter.Rank);
         if (!ReferenceEquals(_cudaLora?.Source, adapter))
         {
-            _cudaLora?.Dispose();
+            var old = _cudaLora;
             _cudaLora = null;
-            _cudaLora = CudaLoraWeights.Stage(adapter, Config, _kernels, _stream.Handle);
+            old?.Dispose();
+            try { _cudaLora = CudaLoraWeights.Stage(adapter, Config, _kernels, _stream.Handle); }
+            catch
+            {
+                _gpuState.NoteNoActiveAdapter();   // a refused / failed staging must not size (or refuse) the next regrow with this adapter's rank
+                throw;
+            }
             _loraReleased?.Watch(adapter);
         }
 
@@ -625,6 +640,7 @@ public sealed unsafe class HybridTransformerModel : IModel
         bool isBitNet = Config.Architecture == DotLLM.Core.Configuration.Architecture.BitNet;
         bool fp32Res = _gpuState.ResidualF32 != 0 && isBitNet;
 
+        if (_currentAdapter is null) _gpuState.NoteNoActiveAdapter();   // #2131 review: base traffic gives a large adapter's LoRA columns back at this regrow
         _gpuState.EnsureCapacity(seqLen);
 
         // 1. Upload tokenIds + positions
@@ -1302,13 +1318,10 @@ public sealed unsafe class HybridTransformerModel : IModel
             return;
 
         int rank = _cudaLora.Rank;
-        if (rank > CudaForwardState.MaxLoraRank)
-            throw new InvalidOperationException(
-                $"LoRA rank {rank} exceeds the device delta rank cap ({CudaForwardState.MaxLoraRank}). " +
-                $"Reduce adapter rank or rebuild with a higher MaxLoraRank.");
+        // No rank cap (#2143): LoraTmp was grown to this adapter's rank when it was staged (EnsureLoraRank).
 
         float scale = _cudaLora.Scale;
-        nint tmp = _gpuState.LoraTmp;  // [seqLen, MaxLoraRank] FP16
+        nint tmp = _gpuState.LoraTmp;  // [seqLen, LoraRankCapacity >= rank] FP16
         nint s = _stream.Handle;
         nint cublasH = _cublas.Handle;
 

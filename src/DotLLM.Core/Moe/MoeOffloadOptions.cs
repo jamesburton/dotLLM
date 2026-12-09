@@ -162,6 +162,12 @@ public sealed record MoeOffloadOptions
     public int? ContextTokens { get; init; }
 
     /// <summary>
+    /// The KV cache request the device budget reserves KV bytes for (#2299); <see langword="null"/> = the host's default format. A TurboQuant request
+    /// is charged its codes plus norms per token (<c>TurboQuantInPlaceSupport.KvBytesPerToken</c>) instead of an F16 figure, so a small cache does not push experts to the CPU.
+    /// </summary>
+    public DotLLM.Core.Configuration.KvCacheConfig? KvRequest { get; init; }
+
+    /// <summary>
     /// Path of the calibration cache file; <see langword="null"/> = <see cref="MoeCalibrationStore.DefaultPath"/>
     /// (<c>%LOCALAPPDATA%\dotllm\moe-calibration.json</c>). Tests point it at a scratch file.
     /// </summary>

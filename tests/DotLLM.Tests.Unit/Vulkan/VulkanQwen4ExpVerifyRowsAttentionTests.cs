@@ -7,7 +7,8 @@ namespace DotLLM.Tests.Unit.Vulkan;
 /// <summary>
 /// The 2..8-row (speculative verify) forward of the Vulkan qwen4exp model attends its dense full-attention layers with the per-row split-KV kernel
 /// (<c>VulkanSplitKvRowsAttentionKernel</c>) instead of the f16 coopmat flash attention. This pins the WIRING: the kernel is dispatched once per dense QSA layer of
-/// a 2..8-row forward, never for a 1-row or 9+-row forward or with the switch off, and the logits stay on the CPU oracle.
+/// a 2..8-row forward, never for a 1-row or 9+-row forward or with the switch off, and the logits stay on the CPU oracle. The kernel reads an F32 cache, so
+/// these tests pin <c>DOTLLM_VK_QWEN4EXP_KV=f32</c> (F16 has been the default since #2239 P1; narrow caches take the QSA gather kernel for verify rows).
 /// </summary>
 [Trait("Category", "GPU")]
 [Collection("VulkanKernels")]
@@ -15,6 +16,13 @@ public sealed class VulkanQwen4ExpVerifyRowsAttentionTests
 {
     private readonly ITestOutputHelper _out;
     public VulkanQwen4ExpVerifyRowsAttentionTests(ITestOutputHelper output) => _out = output;
+
+    private sealed class F32Kv : IDisposable
+    {
+        private readonly VulkanKvStorage _prior = VulkanQwen4ExpTransformerModel.KvStorage;
+        public F32Kv() => VulkanQwen4ExpTransformerModel.KvStorage = VulkanKvStorage.F32;
+        public void Dispose() => VulkanQwen4ExpTransformerModel.KvStorage = _prior;
+    }
 
     [SkippableTheory]
     [InlineData(2)]
@@ -24,6 +32,7 @@ public sealed class VulkanQwen4ExpVerifyRowsAttentionTests
     public void VerifyRows_TakeThePerRowSplitKvKernel_PerDenseQsaLayer_AndStayOracleClose(int rows)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var f32 = new F32Kv();
         const int ctx = 40;   // > 16 so the first verify row has >= 17 keys and splits like a decode step would
         var ids = VulkanQwen4ExpParityTests.Ids(ctx + rows, 128, seed: 91);
         using var rig = new Q4eRig(VulkanQwen4ExpParityTests.Build(11), spvDir);
@@ -64,6 +73,7 @@ public sealed class VulkanQwen4ExpVerifyRowsAttentionTests
     public void OneRowAndWideForwards_DoNotTakeThePerRowKernel()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var f32 = new F32Kv();
         const int ctx = 40;
         var ids = VulkanQwen4ExpParityTests.Ids(ctx + 9, 128, seed: 92);
         using var rig = new Q4eRig(VulkanQwen4ExpParityTests.Build(11), spvDir);

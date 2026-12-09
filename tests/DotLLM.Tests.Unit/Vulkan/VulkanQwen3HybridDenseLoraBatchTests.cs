@@ -19,6 +19,8 @@ namespace DotLLM.Tests.Unit.Vulkan;
 public sealed unsafe class VulkanQwen3HybridDenseLoraBatchTests : IDisposable
 {
     private readonly string _scratch = Directory.CreateTempSubdirectory("dotllm-vk-hybrid-lora-batch-").FullName;
+    private readonly Xunit.Abstractions.ITestOutputHelper _out;
+    public VulkanQwen3HybridDenseLoraBatchTests(Xunit.Abstractions.ITestOutputHelper output) => _out = output;
     private const float Tol = 2e-3f;
     private const float EffectMin = 5e-3f;
 
@@ -81,6 +83,28 @@ public sealed unsafe class VulkanQwen3HybridDenseLoraBatchTests : IDisposable
     private static readonly int[] Tok = [3, 1, 4, 2];
     private static readonly int[] Pos = [0, 1, 2, 3];
 
+    /// <summary>#2219: every site the Qwen3.5 dense hybrid staged (GDN, attention, FFN) is read by the prefill AND, on its own, by a seqLen-1 decode forward (red arm: <c>VulkanLoraReadTracking.AssertRedArm</c>).</summary>
+    [SkippableFact]
+    public void EveryStagedSite_IsReadByTheForward()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        string path = SyntheticQwen35HybridDenseMtpGguf.Write(Path.Combine(_scratch, "q35-reads.gguf"), withMtp: false);
+        using var gguf = GgufFile.Open(path);
+        var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        using var device = VulkanDevice.Create();
+        using var a = BuildAdapter(config, "a", 5);
+        using var tracker = new DotLLM.Tests.Unit.Vulkan.Lora.VulkanLoraReadTracking(_out.WriteLine);
+        {
+            using var m = VulkanQwen3HybridDenseTransformerModel.BuildFromGguf(device, gguf, config, spv);
+            using var kv = m.CreateKvCache(16);
+            using (m.Forward(Tok, Pos, -1, kv, a)) { }
+            tracker.Check("prefill");
+            using (m.Forward([5], [Tok.Length], -1, kv, a)) { }   // seqLen == 1 decode
+            tracker.Check("decode");
+        }
+        tracker.AssertRedArm();
+    }
+
     /// <summary>Adapter A, none, adapter B and adapter A again in ONE batch, each with its own KV cache and GDN state, equal their own single-request forwards; A, B and base differ.</summary>
     [SkippableFact]
     public void ForwardBatch_MixedAdapterAdapterNone_EachRequestGetsItsOwn()
@@ -128,11 +152,12 @@ public sealed unsafe class VulkanQwen3HybridDenseLoraBatchTests : IDisposable
     }
 
     /// <summary>
-    /// The rank the delta kernel cannot take is refused at admission and BEFORE any request of a batch runs (a [base, over-rank adapter] batch used to run request 0, advancing
-    /// its KV and GDN state, then throw after the factors were uploaded). The limit is the kernel's own, not a number in the test.
+    /// No rank cap (#2143): an adapter above the old 32-rank kernel limit is ADMITTED (admission used to refuse it) and a [base, rank-33 adapter] batch runs both requests, each on its
+    /// own KV and GDN state (the old over-rank refusal test, inverted: the refusal-before-any-request property is kept by
+    /// <see cref="ForwardBatch_RefusesAnUnappliableAdapter_BeforeAnyRequestRuns"/>).
     /// </summary>
     [SkippableFact]
-    public void OverRankAdapter_IsRefusedAtAdmission_AndBeforeAnyRequestOfABatchRuns()
+    public void AboveTheOldRankLimit_IsAdmitted_AndRunsInABatch()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         string path = SyntheticQwen35HybridDenseMtpGguf.Write(Path.Combine(_scratch, "q35r.gguf"), withMtp: false);
@@ -140,29 +165,20 @@ public sealed unsafe class VulkanQwen3HybridDenseLoraBatchTests : IDisposable
         var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
         using var device = VulkanDevice.Create();
         using var model = VulkanQwen3HybridDenseTransformerModel.BuildFromGguf(device, gguf, config, spv);
-        using var over = BuildAdapter(config, "over", 3, rank: VulkanQwen3HybridDenseTransformerModel.MaxLoraRank + 1);
-        Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(over));
-        Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(model, over));
+        using var high = BuildAdapter(config, "high", 3, rank: 33);
+        model.RequireAdapterAcceptable(high);
+        LoraAdmission.EnsureSupported(model, high);
 
         using var kv0 = model.CreateKvCache(16); using var kv1 = model.CreateKvCache(16);
         using var g0 = model.CreateGdnStateCache(); using var g1 = model.CreateGdnStateCache();
         var reqs = new[]
         {
             new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = kv0, GdnState = g0 },
-            new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = kv1, GdnState = g1, Adapter = over },
+            new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = kv1, GdnState = g1, Adapter = high },
         };
-        Assert.ThrowsAny<Exception>(() => model.ForwardBatch(reqs, -1));
-        Assert.Equal(0, kv0.CurrentLength);   // request 0 never ran: its KV is untouched
-
-        // control: the same batch with a within-rank adapter runs both requests.
-        using var ok = BuildAdapter(config, "ok", 3, rank: Math.Min(3, VulkanQwen3HybridDenseTransformerModel.MaxLoraRank));
-        var reqs2 = new[]
-        {
-            new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = kv0, GdnState = g0 },
-            new SequenceForwardRequest { TokenIds = Tok, Positions = Pos, KvCache = kv1, GdnState = g1, Adapter = ok },
-        };
-        foreach (var r in model.ForwardBatch(reqs2, -1)) r.Dispose();
+        foreach (var r in model.ForwardBatch(reqs, -1)) r.Dispose();
         Assert.Equal(Tok.Length, kv0.CurrentLength);
+        Assert.Equal(Tok.Length, kv1.CurrentLength);
     }
 
     /// <summary>An adapter the model cannot apply is refused before ANY request of the batch runs (the base request in front of it must not advance).</summary>

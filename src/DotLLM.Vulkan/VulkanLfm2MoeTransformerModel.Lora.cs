@@ -15,12 +15,16 @@ namespace DotLLM.Vulkan;
 /// stage-1 tmp follows <c>DOTLLM_LORA_TMP</c>, via the layer-less host's fused delta kernels (<see cref="VulkanQwen3MoeHybridTransformerModel.LfmApplyLora"/>).
 /// <para>
 /// Recurrent state and KV are bound to the adapter that wrote them: a conv state or KV prefix is never continued under another adapter or under the base model (the history is
-/// adapter-projected); see <see cref="VulkanLfm2ConvStateCache.BindLoraOwner"/>. Routed-expert targets have no hook yet and are refused whole, naming them.
+/// adapter-projected); see <see cref="VulkanLfm2ConvStateCache.BindLoraOwner"/>.
+/// <para>
+/// Routed experts and the router (#2210): the router delta joins the raw logits BEFORE the selection bias, the sigmoid and the top-k (so it can change the selected experts, as llama.cpp's adapted router does); the experts'
+/// gate / up deltas join the rows before SwiGLU and the down delta before the router weight scales them, through the host's packed indexed delta kernel (one dispatch per (layer, projection)). A MoE layer whose adapter
+/// has no router / expert sites keeps its fast routes; one that has takes the adapter-aware routes (no grouped coopmat experts, no fused single-token layer).
+/// </para>
 /// </para>
 /// </summary>
 public sealed unsafe partial class VulkanLfm2MoeTransformerModel
 {
-    private ILoraAdapter? _loraValidated;
     private VulkanLoraAdapter? _lora;   // the adapter active for the forward in flight (null = base)
 
     /// <inheritdoc/>
@@ -41,49 +45,99 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
         WrongLayer,
         /// <summary>The adapter-ownership guard on conv state and KV is skipped (a state written under one adapter is continued under another).</summary>
         NoStateGuard,
+        /// <summary>The router delta is dropped (#2210).</summary>
+        SkipRouter,
+        /// <summary>Every routed-expert delta is dropped (#2210).</summary>
+        SkipExperts,
+        /// <summary>Only the routed experts' down-projection delta is dropped (#2210).</summary>
+        SkipExpertDown,
         /// <summary>The delta is applied correctly, but every adapted site also allocates (and keeps) a widened F16 copy of its base projection: the expansion precision rule 2 forbids.</summary>
         ExpandBase,
     }
 
-    internal LoraMutantVk LoraMut { get; set; }
+    private LoraMutantVk _loraMut;
+
+    internal LoraMutantVk LoraMut
+    {
+        get => _loraMut;
+        set
+        {
+            _loraMut = value;
+            _host.LfmHostMutant = value switch
+            {
+                LoraMutantVk.SkipRouter => VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.SkipRouter,
+                LoraMutantVk.SkipExperts => VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.SkipExperts,
+                LoraMutantVk.SkipExpertDown => VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.SkipExpertDown,
+                _ => VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.None,
+            };
+        }
+    }
 
     /// <summary>Delta dispatches recorded (proof hook: the hooks ran).</summary>
     internal long LoraSiteDispatches => _host.LfmLoraSiteDispatches;
 
+    /// <summary>Packed expert-delta dispatches recorded (proof hook).</summary>
+    internal long LoraExpertDispatches => _host.LfmLoraExpertDispatches;
+
     /// <inheritdoc/>
     /// <remarks>
     /// Whole-adapter admission before any device work or state change: every entry must be a site this model applies (<see cref="Lfm2Lora.Validate"/>: layer kind, shape; routed experts
-    /// refused until their hook lands), the rank must fit the Vulkan delta kernel, and the sites must fit the delta kernels' descriptor caches. Cached per adapter instance.
+    /// on dense layers or outside the model refused), and the sites must fit the delta kernels' descriptor caches. Any rank (#2143: the delta kernel has no rank limit; the device
+    /// memory of the factors and the stage-1 tmp is admitted when they are staged, before any state is touched). Admitted once per adapter instance; an adapter that changed after admission is refused (typed).
     /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        if (ReferenceEquals(adapter, _loraValidated)) return;
-        Lfm2Lora.Validate(adapter, Config, allowRoutedExperts: false, host: nameof(VulkanLfm2MoeTransformerModel));
+        if (AlreadyAdmitted(adapter, nameof(VulkanLfm2MoeTransformerModel))) return;
+        Lfm2Lora.Validate(adapter, Config, host: nameof(VulkanLfm2MoeTransformerModel));
         foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)   // #2215: every admitted site is a declared one, so the uploader stages it
             if (!IsVulkanLoraSiteName(proj))
                 throw new LoraNotSupportedException($"LoRA '{adapter.Name}': site '{proj}' passed LFM2 validation but is not a declared VulkanLfm2MoeTransformerModel site; refused rather than skipped.");
-        if (adapter.Rank > LoraDeltaGemvFusedF32Kernel.MaxRank)
+        // Descriptor-set budget: every token-level site (router included) takes one set in each delta stage's cache, every packed expert BUFFER one in the packed kernel's
+        // (one per (layer, projection) unless a group exceeds maxStorageBufferRange and is split, #2143; counted as the Qwen3.5 MoE host does).
+        int tokenSites = 0;
+        foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)
+            if (!proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) tokenSites++;
+        int expertBuffers = _host.LfmCountPackedLoraBuffers(adapter);
+        if (tokenSites > DescriptorSetCache.Capacity || expertBuffers > DescriptorSetCache.Capacity)
             throw new LoraNotSupportedException(
-                $"LoRA '{adapter.Name}': rank {adapter.Rank} exceeds the Vulkan delta-kernel limit of {LoraDeltaGemvFusedF32Kernel.MaxRank} on VulkanLfm2MoeTransformerModel. Run it on CPU, or re-export at a lower rank.");
-        int sites = 0;
-        foreach (var _ in adapter.EnumerateWeights()!) sites++;
-        if (sites > DescriptorSetCache.Capacity)
-            throw new LoraNotSupportedException(
-                $"LoRA '{adapter.Name}': {sites} sites exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; refused rather than failing mid-forward.");
-        _loraValidated = adapter;
+                $"LoRA '{adapter.Name}': {tokenSites} token-level sites and {expertBuffers} packed expert buffers exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; refused rather than failing mid-forward.");
+        MarkAdmitted(adapter);
     }
 
     /// <summary>
-    /// The site names this host's LoRA admission accepts (#2215): the short-conv, attention and dense-FFN sites (routed experts and the router are refused at admission
-    /// until their hooks land). Admission asserts every accepted site is in this set and the uploader stages each under <see cref="LoraSiteContract"/>.
+    /// Adapters this host has admitted, with their entry count at admission. The device upload is cached per adapter INSTANCE, so an adapter that gains entries after it was
+    /// admitted would run its stale upload: it is refused, typed, instead (load the changed adapter as a new adapter). Weakly keyed: a dropped adapter leaves no entry.
     /// </summary>
-    internal static readonly string[] VulkanLoraSiteNames = ["in_proj", "out_proj", "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"];
+    private System.Runtime.CompilerServices.ConditionalWeakTable<ILoraAdapter, System.Runtime.CompilerServices.StrongBox<int>>? _admittedLora;   // created on first admission
 
-    /// <summary>True when <paramref name="proj"/> is one of <see cref="VulkanLoraSiteNames"/>.</summary>
-    internal static bool IsVulkanLoraSiteName(string proj) => Array.IndexOf(VulkanLoraSiteNames, proj) >= 0;
+    /// <summary>True when <paramref name="adapter"/> was admitted before and is unchanged; throws when it changed after admission (its cached upload would be stale).</summary>
+    private bool AlreadyAdmitted(ILoraAdapter adapter, string host)
+    {
+        if (_admittedLora is null || !_admittedLora.TryGetValue(adapter, out var admitted)) return false;
+        int now = LoraAdapter.EntryCountOf(adapter);
+        if (now == admitted.Value) return true;
+        throw new LoraNotSupportedException(
+            $"LoRA '{adapter.Name}' changed after it was first admitted on {host} ({admitted.Value} -> {now} entries): its device upload is cached per adapter instance, "
+            + "so it would run the stale upload. Load the changed adapter as a new adapter.");
+    }
 
-    /// <summary>This host's uploader contract (#2215): every admitted site is staged as a factor pair; no packed experts, nothing applied elsewhere.</summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanLfm2MoeTransformerModel));
+    private void MarkAdmitted(ILoraAdapter adapter) => (_admittedLora ??= new()).AddOrUpdate(adapter, new System.Runtime.CompilerServices.StrongBox<int>(LoraAdapter.EntryCountOf(adapter)));
+
+    /// <summary>
+    /// The site names this host's LoRA admission accepts (#2215): the short-conv, attention and dense-FFN sites, the router <c>mlp.gate</c> and the routed experts
+    /// (<c>mlp.experts.0.*</c> stand for the <c>mlp.experts.{j}.*</c> pattern). Admission asserts every accepted site is declared, and the uploader stages each under
+    /// <see cref="LoraSiteContract"/> (routed experts packed per (layer, projection)).
+    /// </summary>
+    internal static readonly string[] VulkanLoraSiteNames =
+        ["in_proj", "out_proj", "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj", Lfm2Lora.Router,
+         "mlp.experts.0.gate_proj", "mlp.experts.0.up_proj", "mlp.experts.0.down_proj"];
+
+    /// <summary>True when <paramref name="proj"/> is a declared site: one of <see cref="VulkanLoraSiteNames"/> or a routed expert <c>mlp.experts.{j}.{gate,up,down}_proj</c>.</summary>
+    internal static bool IsVulkanLoraSiteName(string proj)
+        => Array.IndexOf(VulkanLoraSiteNames, proj) >= 0 || System.Text.RegularExpressions.Regex.IsMatch(proj, @"^mlp\.experts\.\d+\.(gate|up|down)_proj$");
+
+    /// <summary>This host's uploader contract (#2215): routed experts packed per (layer, projection), every other admitted site staged; nothing applied elsewhere.</summary>
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanLfm2MoeTransformerModel), PackExperts: true);
 
     /// <summary>Records the delta of (<paramref name="layer"/>, <paramref name="proj"/>) into <paramref name="y"/> when the active adapter targets the site.</summary>
     private void LoraSite(nint cmd, int layer, string proj, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int seqLen, int inputDim, int outputDim)

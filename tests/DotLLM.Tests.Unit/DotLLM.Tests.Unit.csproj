@@ -70,6 +70,8 @@
     <None Include="Models\Gguf\TestData\**\*" CopyToOutputDirectory="PreserveNewest" />
     <!-- #2171: DoRA oracle fixture (tiny HF Llama + real PEFT use_dora adapter + PEFT reference logits; gen_dora_oracle.py regenerates it). -->
     <None Include="Models\Lora\DoraData\**\*" CopyToOutputDirectory="PreserveNewest" />
+    <!-- #2239: pre-change qsa_merge_f32 SPIR-V, the bit-identity oracle for the merge rewrite. -->
+    <None Include="Vulkan/Fixtures/*.spv" CopyToOutputDirectory="PreserveNewest" />
     <!-- #832: LittleBit spike fixture (generated offline from the paper equations). -->
     <None Include="Cpu\Kernels\LittleBitData\littlebit_fixture.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Cpu\Kernels\LittleBitData\littlebit_real_fixture.json" CopyToOutputDirectory="PreserveNewest" />

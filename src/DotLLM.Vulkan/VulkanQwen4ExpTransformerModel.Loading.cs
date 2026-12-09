@@ -29,7 +29,15 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
 
     /// <summary>Bytes per token of the K/V + indexer caches in the current K/V format (what the load log and the server's context line report).</summary>
     public static long KvBytesPerToken(ModelConfig config)
-        => Qwen4ExpResidencyPlan.ContextBytes(config, 4096, KvStorage == VulkanKvStorage.F16 ? 2 : 4, IndexerRawF16) / 4096;   // 4096: amortises the pooled keys' +1 block
+        => Qwen4ExpResidencyPlan.ContextBytes(config, 4096, KvElementBytes(EffectiveKvStorage), IndexerRawF16) / 4096;   // 4096: amortises the pooled keys' +1 block
+
+    /// <summary>As <see cref="KvBytesPerToken(ModelConfig)"/> for an explicit K/V format (a model configured per instance, #2299).</summary>
+    public static long KvBytesPerToken(ModelConfig config, VulkanKvStorage storage)
+        => Qwen4ExpResidencyPlan.ContextBytes(config, 4096, KvElementBytes(storage), IndexerRawF16) / 4096;
+
+    /// <summary>As <see cref="KvBytesPerToken(ModelConfig, VulkanKvStorage)"/>, with the TurboQuant layout for <see cref="VulkanKvStorage.Tq"/> (#2299).</summary>
+    internal static long KvBytesPerToken(ModelConfig config, VulkanKvStorage storage, DotLLM.Core.Attention.TurboQuantLayout? tq)
+        => Qwen4ExpResidencyPlan.ContextBytes(config, 4096, KvElementBytes(storage, tq), IndexerRawF16) / 4096;
 
     /// <summary>The capacity granule: the fit search rounds to multiples of this many tokens.</summary>
     internal const int CapacityGranule = 256;
@@ -60,12 +68,49 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
     public static bool HostEmbedding { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_QWEN4EXP_HOST_EMBED") != "0";
 
     /// <summary>
-    /// Element format of the QSA layers' K/V rows (issue #437), read when a cache is created. <c>DOTLLM_VK_QWEN4EXP_KV=f16</c> halves the K/V footprint
-    /// (24 instead of 48 KiB per token at the released geometry); F32 is the default until the accuracy delta is accepted. F16 caches are read only by the
-    /// QSA gather kernel (exact dense attention below the budget runs through it too), so they need the QSA indexer on.
+    /// Element format of the QSA layers' K/V rows (issue #437), read when a sequence state or cache is created. F16 is the default since #2239 P1
+    /// (KL-gated against the llama.cpp CPU oracle, whose own cache is F16): half the F32 K/V bytes per token, and the attention reads half the bytes.
+    /// <c>DOTLLM_VK_QWEN4EXP_KV=f32</c> restores F32 (opt-out / A/B control); <c>q8_0</c> selects 36-byte Q8_0 blocks (#2254). Non-F32 caches are read
+    /// only by the QSA kernels (the gather kernel and the dense flash kernel below the QSA budget), so with the QSA indexer off
+    /// (<c>DOTLLM_VK_QWEN4EXP_QSA=0</c>) <see cref="EffectiveKvStorage"/> falls back to F32.
     /// </summary>
-    public static VulkanKvStorage KvStorage { get; set; } =
-        string.Equals(Environment.GetEnvironmentVariable("DOTLLM_VK_QWEN4EXP_KV"), "f16", StringComparison.OrdinalIgnoreCase) ? VulkanKvStorage.F16 : VulkanKvStorage.F32;
+    public static VulkanKvStorage KvStorage { get; set; } = ParseKvStorage(Environment.GetEnvironmentVariable("DOTLLM_VK_QWEN4EXP_KV"));
+
+    /// <summary>
+    /// Parses a <c>DOTLLM_VK_QWEN4EXP_KV</c> value: <c>f32</c> (or <c>fp32</c> / <c>float32</c>), <c>f16</c>, <c>q8_0</c> (or <c>q8</c>); null or blank = F16 (the default).
+    /// Anything else throws <see cref="ArgumentException"/> rather than silently selecting F16 (a typo such as <c>fp32</c> used to run F16 with no notice).
+    /// </summary>
+    internal static VulkanKvStorage ParseKvStorage(string? value)
+    {
+        string? v = value?.Trim().ToLowerInvariant();
+        return v switch
+        {
+            null or "" or "f16" => VulkanKvStorage.F16,
+            "f32" or "fp32" or "float32" => VulkanKvStorage.F32,
+            "q8_0" or "q8" => VulkanKvStorage.Q8_0,
+            _ => throw new ArgumentException($"DOTLLM_VK_QWEN4EXP_KV='{value}' is not a K/V cache format; use f32 (alias fp32, float32), f16 (default) or q8_0 (alias q8).", nameof(value)),
+        };
+    }
+
+    /// <summary>The K/V format a new state gets: <see cref="KvStorage"/>, or F32 when the QSA indexer is disabled (only the QSA kernels read the narrow formats).</summary>
+    public static VulkanKvStorage EffectiveKvStorage => VulkanQwen4ExpQsa.Enabled ? KvStorage : VulkanKvStorage.F32;
+
+    /// <summary>Bytes per cached K or V element of <paramref name="storage"/> (4, 2, or 36/32 for Q8_0 blocks).</summary>
+    internal static double KvElementBytes(VulkanKvStorage storage) => KvElementBytes(storage, null);
+
+    /// <summary>
+    /// As <see cref="KvElementBytes(VulkanKvStorage)"/> with the TurboQuant layout (#2299): a head vector costs <c>4 x CodeUintsPerVec + NormBytes</c> bytes
+    /// (the per-layer guard word is a fixed cost, not charged per element), spread over its head-dim elements.
+    /// </summary>
+    internal static double KvElementBytes(VulkanKvStorage storage, DotLLM.Core.Attention.TurboQuantLayout? tq) => storage switch
+    {
+        VulkanKvStorage.Tq => tq is { } l ? (4.0 * l.CodeUintsPerVec + l.NormBytes) / l.HeadDim
+            : throw new NotSupportedException("qwen4exp TurboQuant K/V bytes need the layout."),
+        VulkanKvStorage.F32 => 4,
+        VulkanKvStorage.F16 => 2,
+        VulkanKvStorage.Q8_0 => (double)VulkanKvStorageExtensions.Q8BlockBytes / VulkanKvStorageExtensions.Q8BlockElements,
+        _ => throw new NotSupportedException($"qwen4exp K/V format {storage}"),
+    };
 
     /// <summary>
     /// Store the indexer's raw (pre-pooling) keys as F16 (<c>DOTLLM_VK_QWEN4EXP_IDX_F16=1</c>): 2 of the ~6 KiB per token the indexer holds. The pooled
@@ -102,12 +147,41 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
         => BuildFromGguf(device, gguf, config, spvDir, residentCapacityOverrideBytes: null);
 
     /// <summary>
+    /// As the four-argument overload, for a model whose K/V format is chosen per instance (#2299): the context capacity, the residency gate and the
+    /// default context are planned for <paramref name="kvStorage"/> instead of the process-wide <see cref="KvStorage"/>, and the model keeps it.
+    /// </summary>
+    /// <param name="device">An initialized Vulkan device. Not owned.</param>
+    /// <param name="gguf">The opened GGUF; must outlive the model.</param>
+    /// <param name="config">Configuration extracted from <paramref name="gguf"/>.</param>
+    /// <param name="spvDir">Directory containing compiled SPIR-V blobs.</param>
+    /// <param name="kvStorage">F32, F16 or Q8_0; null follows the process-wide default.</param>
+    public static VulkanQwen4ExpTransformerModel BuildFromGguf(VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir, VulkanKvStorage? kvStorage)
+        => BuildFromGguf(device, gguf, config, spvDir, residentCapacityOverrideBytes: null, kvStorage: kvStorage);
+
+    /// <summary>
+    /// As the four-argument overload for a model that will run TurboQuant K/V in place (#2299): the context capacity, the residency gate and the default
+    /// context are planned with the TurboQuant bytes per token (<c>2 x KvHeads x (4 x CodeUintsPerVec + NormBytes)</c> per attention layer, F16 norms),
+    /// not an F16 figure. The model still needs <see cref="TryUseInPlaceTurboQuantKv"/> after the load to switch to the codes.
+    /// </summary>
+    /// <param name="device">An initialized Vulkan device. Not owned.</param>
+    /// <param name="gguf">The opened GGUF; must outlive the model.</param>
+    /// <param name="config">Configuration extracted from <paramref name="gguf"/>.</param>
+    /// <param name="spvDir">Directory containing compiled SPIR-V blobs.</param>
+    /// <param name="turboQuantBits">Bits per coordinate of the TurboQuant request (1..8).</param>
+    public static VulkanQwen4ExpTransformerModel BuildFromGguf(VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir, int turboQuantBits)
+        => BuildFromGguf(device, gguf, config, spvDir, residentCapacityOverrideBytes: null, tqBits: turboQuantBits);
+
+    /// <summary>
     /// Test seam: <paramref name="residentCapacityOverrideBytes"/> replaces the device's resident capacity in the pre-load gate;
     /// <paramref name="otherPressureProbe"/> replaces the OS read of other processes' GPU memory (called once before and once after the upload).
     /// </summary>
     internal static VulkanQwen4ExpTransformerModel BuildFromGguf(VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir,
-        long? residentCapacityOverrideBytes, Func<VulkanGpuMemoryPressure?>? otherPressureProbe = null, int? expertSlots = null)
+        long? residentCapacityOverrideBytes, Func<VulkanGpuMemoryPressure?>? otherPressureProbe = null, int? expertSlots = null, VulkanKvStorage? kvStorage = null, int? tqBits = null)
     {
+        if (kvStorage is not (null or VulkanKvStorage.F32 or VulkanKvStorage.F16 or VulkanKvStorage.Q8_0))
+            throw new NotSupportedException($"The qwen4exp Vulkan host stores K/V as F32, F16 or Q8_0, not {kvStorage}; configure TurboQuant with TryUseInPlaceTurboQuantKv after the load, and pass its bit width to BuildFromGguf so the load plan charges the TurboQuant bytes (#2299).");
+        if (tqBits is < 1 or > 8) throw new ArgumentOutOfRangeException(nameof(tqBits));
+        if (tqBits is not null && kvStorage is not null) throw new ArgumentException("A TurboQuant plan and a block / F16 / F32 format are alternatives.", nameof(kvStorage));
         int slots = expertSlots ?? ExpertSlots;
         if (slots > 0)
         {
@@ -136,7 +210,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
         }
         try
         {
-        var problems = Qwen4ExpTensors.FindProblems(tensors, config, includeTrunk: true, includeMtp: false, skeleton: edge0Pack is not null);
+        // An embedded MTP block (qwen4exp.nextn_predict_layers > 0: the Qwen4-35B-A3B trunk file carries blk.{n_layer}.*) is validated by name and then left alone;
+        // the head runs through the separate-file attach path (#2229).
+        var problems = Qwen4ExpTensors.FindProblems(tensors, config, includeTrunk: true, includeMtp: config.NextnPredictLayers > 0 && edge0Pack is null, skeleton: edge0Pack is not null);
         if (problems.Count > 0)
             throw new InvalidDataException("qwen4exp tensor table does not match the model contract: " +
                                            string.Join("; ", problems.Take(8)) + (problems.Count > 8 ? $"; (+{problems.Count - 8} more)" : ""));
@@ -153,7 +229,10 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
         // to the model's context and then halved until the plan fits the device - never below the dense limit.
         int denseLimit = q4.IndexerBlockSize > 0 ? q4.IndexerTopK + q4.IndexerBlockSize - 1 : config.MaxSequenceLength;
         int floorCapacity = Math.Min(config.MaxSequenceLength, denseLimit);
-        bool f16Kv = KvStorage == VulkanKvStorage.F16;
+        var kvFormat = !VulkanQwen4ExpQsa.Enabled ? VulkanKvStorage.F32 : tqBits is not null ? VulkanKvStorage.Tq : kvStorage ?? KvStorage;   // the per-instance format when one was asked for (#2299)
+        DotLLM.Core.Attention.TurboQuantLayout? planTq = kvFormat == VulkanKvStorage.Tq
+            ? new DotLLM.Core.Attention.TurboQuantLayout(config.HeadDim, config.NumKvHeads, tqBits!.Value, DotLLM.Core.Attention.TurboQuantLayout.DefaultNorm) : null;
+        bool f16Kv = kvFormat != VulkanKvStorage.F32;
         int? explicitCtx = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_QWEN4EXP_CONTEXT"), out int envCtx) && envCtx > 0 ? envCtx
             : RequestedContextTokens is > 0 ? RequestedContextTokens : null;
         int requested = explicitCtx ?? (f16Kv ? DefaultContextCapacityF16 : DefaultContextCapacity);
@@ -166,7 +245,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
         Qwen4ExpResidencyPlan MakePlan(int capacity)
         {
             var p = Qwen4ExpResidencyPlan.Create(tensors, config, residentCapacity, capacity, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes,
-                integerDot: device.HasIntegerDotProduct, kvElementBytes: KvStorage == VulkanKvStorage.F16 ? 2 : 4, rawKeysF16: IndexerRawF16, expertSlots: slots);
+                integerDot: device.HasIntegerDotProduct, kvElementBytes: KvElementBytes(kvFormat, planTq), rawKeysF16: IndexerRawF16, expertSlots: slots);
             if (edge0Pack is not null)
             {
                 // The skeleton table has no experts, D/U or n-gram table: add what the pack uploads (banks, BF16 router, D, U) and the host-only FP8 table.
@@ -178,7 +257,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
             return pressure is not null ? p with { OtherProcessBytes = pressure.OtherBytes, OtherProcessDetail = pressure.DescribeCulprits() } : p;
         }
         var plan = MakePlan(kvCapacity);
-        long perTokenBytes = KvBytesPerToken(config);
+        long perTokenBytes = KvBytesPerToken(config, kvFormat, planTq);
         if (!plan.Fits && kvCapacity > floorCapacity)
         {
             int requestedCapacity = kvCapacity;
@@ -186,10 +265,10 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
             plan = MakePlan(kvCapacity);
             Console.Error.WriteLine($"[dotLLM] qwen4exp context capacity reduced from {requestedCapacity} to {kvCapacity} tokens to fit the device " +
                                     $"(K/V + indexer caches cost {perTokenBytes / 1024.0:F1} KiB per token)." +
-                                    (f16Kv ? "" : " DOTLLM_VK_QWEN4EXP_KV=f16 halves the K/V part."));
+                                    (f16Kv ? "" : " Leaving DOTLLM_VK_QWEN4EXP_KV unset (F16) halves the K/V part."));
         }
         Console.Error.WriteLine($"[dotLLM] qwen4exp context capacity: {kvCapacity} tokens ({(explicitCtx is null ? "default" : "requested " + explicitCtx)}; " +
-                                $"{(f16Kv ? "F16" : "F32")} K/V + indexer keys {perTokenBytes / 1024.0:F1} KiB per token = {perTokenBytes * (double)kvCapacity / (1 << 30):F2} GiB " +
+                                $"{kvFormat.ToString().ToUpperInvariant()} K/V + indexer keys {perTokenBytes / 1024.0:F1} KiB per token = {perTokenBytes * (double)kvCapacity / (1 << 30):F2} GiB " +
                                 "reserved at the full window, allocated lazily). Raise it with --ctx-size or DOTLLM_VK_QWEN4EXP_CONTEXT.");
         if (!plan.Fits)
         {
@@ -315,7 +394,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
             }
             else
             VulkanQwen3MoeMoeUpload.UploadResidentLayers(device, layers.Select(l => (MoeLayerWeights?)l.Moe).ToArray(), config.HiddenSize,
-                (_, b) => moeBundles.Add(b), expertSlots: slots, sharedPackedDefault: false);
+                (_, b) => moeBundles.Add(b), expertSlots: slots, sharedPackedDefault: SharedPackedDefault);
 
             // #890: the shared-expert gate/up/down F32 host copies (LoadMoe.SharedF32) existed only to be uploaded as F16; every copy is drained
             // above. They are ~3.3 GiB of private memory on the real UD-Q4_K_XL file, and the OS caps a process's total residency (~82 GiB on
@@ -343,6 +422,17 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
                     q4.HyperConnectionCount * config.HiddenSize, Qwen4ExpResidencyPlan.PlannedRows(kvCapacity));
             }
 
+            // #2239: the n-gram branch on the device, llama.cpp style: the host copies the needed PACKED table rows before the forward (the table stays a host mapping,
+            // nothing resident), the device decodes them and does the rest. Built whenever the table type has a device row decoder (small: norms, taps, row scratch);
+            // PleDevice decides per sequence whether it is used.
+            VulkanQwen4ExpPleDevice? pleDev = null;
+            if (ple is not null && pleGpu is not null)
+            {
+                string? why = pleFile is not null ? "an Edge0 FP8 table has no device row decoder" : VulkanQwen4ExpPleDevice.Unsupported(ple);
+                if (why is not null) Console.Error.WriteLine($"[dotLLM] qwen4exp PLE stays on the host: {why}.");
+                else pleDev = new VulkanQwen4ExpPleDevice(device, spvDir, ple, pleGpu.MaxRows);
+            }
+
             gr = Qwen4ExpGatedResidualKernel.Create(device, spvDir);
             groupRms = GroupRmsNormF32Kernel.Create(device, spvDir);
             sigmoidGate = GdnPostScanGateF32Kernel.Create(device, spvDir, sigmoidGate: true);
@@ -365,8 +455,10 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
                                         $"staging memcpy={VulkanStagingBuffer.MemcpyMilliseconds / 1000:F1}s/{VulkanStagingBuffer.MemcpyBytes / (1024 * 1024)} MiB (thread-sum), " +
                                         $"bank uploads={VulkanQwen3MoeMoeUpload.BanksMilliseconds / 1000:F1}s, submitter waited {VulkanStagingBuffer.CopyWaitMilliseconds / 1000:F1}s on memcpy and {VulkanBankPrealloc.WaitMilliseconds / 1000:F1}s on bank allocation; {device.MemorySnapshot()}");
             model = new VulkanQwen4ExpTransformerModel(device, gguf, config, core, attnGr.ToArray(), ffnGr.ToArray(), head, moeBundles.ToArray(),
-                ple, pleLayer, owned, hostOnly, gr, groupRms, sigmoidGate, kvCapacity, weightBytes, qsa, hostEmbedding, pleGpu);
+                ple, pleLayer, owned, hostOnly, gr, groupRms, sigmoidGate, kvCapacity, weightBytes, qsa, hostEmbedding, pleGpu, pleDev, kvStorage);
             model._spvDir = spvDir;
+            model._plannedTqBits = tqBits;
+            model.PlannedKvBytesPerToken = perTokenBytes;
             if (edge0Pack is not null) { model._edge0Pack = edge0Pack; model._edge0Ple = pleFile; edge0Pack = null; pleFile = null; }   // the model owns them now
             if (slots > 0)
             {
@@ -375,6 +467,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
                                         $"the rest read from the GGUF on demand ({(model._tier.Unbuffered ? "unbuffered overlapped reads" : "buffered reads")}); greedy output is identical to the resident run. MTP is off.");
             }
             model._groupRmsOop = GroupRmsNormOopF32Kernel.Create(device, spvDir);
+            if (Qwen4ExpGrNormInjectKernel.Accepts(model._streams, model._hidden)) model._grNormInject = Qwen4ExpGrNormInjectKernel.TryCreate(device, spvDir);   // #2239 prefill-B
             try
             {
                 model.EnsureScratch(plannedRows);   // the model's own (small) scratch too, so no forward up to plannedRows allocates anything
@@ -578,7 +671,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
 
         // #987: when the shared gate/up/down upload packed Q8_0 the host F32 dequant (3.3 GiB on the real file) is never read - skip it.
         bool sharedPacked = VulkanQwen3MoeMoeUpload.SharedPackedPlan(t[p + "ffn_gate_shexp.weight"].QuantizationType,
-            t[p + "ffn_up_shexp.weight"].QuantizationType, t[p + "ffn_down_shexp.weight"].QuantizationType, hidden, shared, defaultOn: false);
+            t[p + "ffn_up_shexp.weight"].QuantizationType, t[p + "ffn_down_shexp.weight"].QuantizationType, hidden, shared, defaultOn: SharedPackedDefault);
         nint SharedF32(string name, long count)
         {
             if (sharedPacked) return 0;
@@ -621,6 +714,14 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
             sharedUpRaw: [gguf.TensorDataPointer(su)], sharedUpRawQt: su.QuantizationType,
             sharedDownRaw: [gguf.TensorDataPointer(sd)], sharedDownRawQt: sd.QuantizationType);
     }
+
+    /// <summary>
+    /// Default for the packed Q8_0 shared-expert upload on qwen4exp (#987, #1145, #2239; <c>DOTLLM_VK_MOE_SHARED_PACKED=0</c> restores the F16 widening for A/B).
+    /// ON: widening the Q8_0 shared experts to F16 is a precision rule 2 expansion (a defect). #2239 V3b measured packed on Qwen4-35B-A3B UD-Q4_K_M (Strix Halo):
+    /// 3-row verify forward 34.9-35.3 -> 33.2-33.7 ms (the 2..8-row shared chain rides the routed epochs, #1452), pp512 986 -> 957-976 ms,
+    /// 1-row decode within noise, half the shared bytes. Layers whose shared tensors are not all Q8_0 keep the existing non-packed path.
+    /// </summary>
+    internal const bool SharedPackedDefault = true;
 
     /// <summary>
     /// Re-quantises a packed routed-expert bank <c>[experts, m, k]</c> row by row (dequantise to F32, quantise to <paramref name="dst"/>) into a new
@@ -669,11 +770,16 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
             var d = t[name];
             int inDim = d.Shape[0], outDim = d.Shape[1];
             long count = (long)inDim * outDim;
-            nint w = (nint)NativeMemory.AlignedAlloc((nuint)(count * sizeof(float)), 64);
-            owned.Add(w);
-            Dequantize.ToFloat32(gguf.TensorDataPointer(d), count, d.QuantizationType, new Span<float>((void*)w, checked((int)count)));
+            // #2239: the F32 widening (131 MB for key + value) happens on first use: a device-PLE model (and the GPU-projection model) never calls it.
+            nint w = 0;
             return (input, output, tokens) =>
             {
+                if (w == 0)
+                {
+                    w = (nint)NativeMemory.AlignedAlloc((nuint)(count * sizeof(float)), 64);
+                    owned.Add(w);
+                    Dequantize.ToFloat32(gguf.TensorDataPointer(d), count, d.QuantizationType, new Span<float>((void*)w, checked((int)count)));
+                }
                 fixed (float* x = input) fixed (float* y = output)
                     MatMul.GemmF32((float*)w, x, y, outDim, inDim, tokens);
             };
