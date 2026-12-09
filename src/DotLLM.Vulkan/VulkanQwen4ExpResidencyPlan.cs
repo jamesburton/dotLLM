@@ -190,15 +190,15 @@ internal readonly record struct Qwen4ExpResidencyPlan(
     }
 
     /// <summary>
-    /// Device bytes of everything that grows with context for a sequence: the F32 K/V rows of the QSA layers plus the indexer's raw and
-    /// pooled keys (#819). Raw keys are one row per position, pooled keys one per block.
+    /// Device bytes of everything that grows with context for a sequence: the F32 K/V rows of the QSA layers plus the indexer's F16
+    /// pooled keys (#819, #2306): one row per block, no per-position raw store (the fixed raw-key ring is <see cref="VulkanQwen4ExpIndexerState.RingBytesFor"/>).
     /// </summary>
-    public static long ContextBytes(ModelConfig config, int positions, double kvElementBytes = 4, bool rawKeysF16 = false)
+    public static long ContextBytes(ModelConfig config, int positions, double kvElementBytes = 4)
     {
         var layout = config.HybridLayout!;
         long layers = layout.LayerKind.Count(k => k == HybridLayerKind.Attention);
         long idx = config.Qwen4Exp is { } q4 && q4.IndexerBlockSize > 0
-            ? VulkanQwen4ExpIndexerState.BytesFor((int)layers, positions, q4.IndexerKeyLength, q4.IndexerBlockSize, rawKeysF16) : 0;
+            ? VulkanQwen4ExpIndexerState.BytesFor((int)layers, positions, q4.IndexerKeyLength, q4.IndexerBlockSize) : 0;
         return KvBytes(config, positions, kvElementBytes) + idx;
     }
 
@@ -208,12 +208,12 @@ internal readonly record struct Qwen4ExpResidencyPlan(
     public static Qwen4ExpResidencyPlan Create(
         IReadOnlyDictionary<string, GgufTensorDescriptor> tensors, ModelConfig config,
         long capacityBytes, int kvPositions, long physicalRamBytes, long? headroomBytes = null, bool integerDot = true,
-        double kvElementBytes = 4, bool rawKeysF16 = false, int expertSlots = 0)
+        double kvElementBytes = 4, int expertSlots = 0)
     {
         var (device, hostOnly) = EstimateWeights(tensors, config, integerDot, expertSlots);
         // Scratch: the prefill chunk working set (routed-expert intermediates dominate) - a flat allowance plus per-position KV.
         long scratch = FlatScratchAllowanceBytes;
-        return new Qwen4ExpResidencyPlan(device, ContextBytes(config, kvPositions, kvElementBytes, rawKeysF16) + scratch, hostOnly,
+        return new Qwen4ExpResidencyPlan(device, ContextBytes(config, kvPositions, kvElementBytes) + scratch, hostOnly,
             capacityBytes, headroomBytes ?? DefaultHeadroom(capacityBytes), physicalRamBytes);
     }
 }
