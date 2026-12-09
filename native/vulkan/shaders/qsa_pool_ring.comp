@@ -33,6 +33,14 @@ shared float vec[512];
 shared float outs[512];
 shared float red[128];
 
+// packHalf2x16's rounding is implementation-defined and AMD hardware converts toward zero (a -2.4e-4 relative bias on every pooled key, which the block
+// scores would inherit). Rounding the mantissa to 10 bits in the integer domain first (round-to-nearest-even) makes the pack exact (as convert_f32_to_f16_range).
+float roundToHalfRne(float x) {
+    uint b = floatBitsToUint(x);
+    b += 0xFFFu + ((b >> 13u) & 1u);
+    return uintBitsToFloat(b & 0xFFFFE000u);
+}
+
 float rawAt(uint p, uint d) {
     if (p >= pc.chunkFirst) return chunk[(p - pc.chunkFirst) * pc.dim + d];
     return ring[pc.ringBase + (p % pc.ringRows) * pc.dim + d];
@@ -92,5 +100,5 @@ void main() {
     }
     barrier();
     for (uint w = tid; w < (dim >> 1u); w += 128u)
-        pooledW[(blk * dim >> 1u) + w] = packHalf2x16(vec2(outs[2u * w], outs[2u * w + 1u]));
+        pooledW[(blk * dim >> 1u) + w] = packHalf2x16(vec2(roundToHalfRne(outs[2u * w]), roundToHalfRne(outs[2u * w + 1u])));
 }

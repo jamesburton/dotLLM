@@ -229,7 +229,11 @@ public sealed class VulkanQwen4ExpIndexerRingTests
     public void RowRestore_RereadsTheTailRows_OfThePreviouslyPooledBlock(int r)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
-        using var rig = new Q4eRig(SmallBudgetModel(), spvDir);
+        var geo = Qwen4ExpRandomGguf.Tiny with { Budget = 16, Context = 512 };
+        using var rig = new Q4eRig(Qwen4ExpRandomGguf.Build(geo, Q4eQuant.F32), spvDir);
+        string head = Path.Combine(Path.GetTempPath(), $"dotllm-q4e-ring-mtp-{Guid.NewGuid():N}.gguf");
+        File.WriteAllBytes(head, Qwen4ExpRandomGguf.BuildMtpOnly(geo, Q4eQuant.F32, 0xBEEF01u));
+        try { rig.Vk.AttachMtpHead(head); } finally { try { File.Delete(head); } catch (IOException) { } }
         Skip.IfNot(rig.Vk.SupportsRecurrentRowSnapshots, "snapshot scan kernel not built");
         int V = rig.Config.VocabSize;
         var ids = Prompt(40, 9, V);
