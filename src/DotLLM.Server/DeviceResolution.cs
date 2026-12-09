@@ -142,7 +142,47 @@ public static class DeviceModelLoader
     /// <param name="kv">The KV request, or null.</param>
     /// <returns>The options to load with.</returns>
     public static MoeOffloadOptions? WithQwen4ExpTqPlan(MoeOffloadOptions? moeOffload, ModelConfig config, KvCacheConfig? kv)
-        => Qwen4ExpTqPlanBits(config, kv) is null ? moeOffload : (moeOffload ?? MoeOffloadOptions.WithEnvironmentFallback(null)) with { KvRequest = kv };
+        => Qwen4ExpTqPlanBits(config, kv) is null && Qwen4ExpVulkanKvPlan(config, kv) is null
+            ? moeOffload : (moeOffload ?? MoeOffloadOptions.WithEnvironmentFallback(null)) with { KvRequest = kv };
+
+    /// <summary>
+    /// The per-instance K/V format a qwen4exp load plan must be sized for when a <c>--cache-type-k/-v</c> flag was given and it is not TurboQuant (#2309): Q8_0 when
+    /// both sides are q8_0, else F16 (an explicit f16 / f32 request, which overrides a legacy environment variable that says otherwise). Null when no flag was given
+    /// (<paramref name="kv"/> null: the process default / environment applies), for TurboQuant and for every other architecture. <see cref="PlanKv"/> is what hands a
+    /// request to the loader, so a non-null request here IS an explicit flag.
+    /// </summary>
+    /// <param name="config">The model configuration.</param>
+    /// <param name="kv">The KV request, or null.</param>
+    /// <returns>The format, or null.</returns>
+    public static DotLLM.Vulkan.VulkanKvStorage? Qwen4ExpVulkanKvPlan(ModelConfig config, KvCacheConfig? kv)
+        => config.Architecture == Architecture.Qwen4Exp && kv is { IsTurboQuantAny: false } k
+            ? k.KeyDType == KvCacheDType.Q8_0 && k.ValueDType == KvCacheDType.Q8_0 ? DotLLM.Vulkan.VulkanKvStorage.Q8_0 : DotLLM.Vulkan.VulkanKvStorage.F16
+            : null;
+
+    /// <summary>
+    /// The KV request the commands hand to <see cref="LoadExact"/> so the load plan is sized with the right bytes: any TurboQuant request (#1892, #2299), and for
+    /// Qwen4-35B-A3B (<c>qwen4exp</c>) any request that names a K or V format (#2309: the flag, not the environment, sizes the plan and wins over it). Null otherwise,
+    /// and null for a value that does not parse (the flag parser reports it).
+    /// </summary>
+    /// <param name="config">The model configuration.</param>
+    /// <param name="keyText">The K flag as given, or null.</param>
+    /// <param name="valueText">The V flag as given, or null.</param>
+    /// <param name="cacheWindow">The <c>--cache-window</c> value.</param>
+    /// <returns>The request, or null.</returns>
+    public static KvCacheConfig? PlanKv(ModelConfig config, string? keyText, string? valueText, int cacheWindow)
+    {
+        KvCacheConfig kv;
+        try { kv = TurboQuantKv.Parse(string.IsNullOrWhiteSpace(keyText) ? null : keyText.Trim(), string.IsNullOrWhiteSpace(valueText) ? null : valueText.Trim(), cacheWindow, out _); }
+        catch (ArgumentException) { return null; }
+        if (kv.IsTurboQuantAny) return kv;
+        bool given = !string.IsNullOrWhiteSpace(keyText) || !string.IsNullOrWhiteSpace(valueText);
+        return config.Architecture == Architecture.Qwen4Exp && given ? kv : null;
+    }
+
+    private static readonly AsyncLocal<Action<DeviceKind, DotLLM.Vulkan.VulkanKvStorage?>?> s_planKvObserver = new();
+
+    /// <summary>Test seam, scoped to the calling async context: sees the per-instance qwen4exp K/V format <see cref="LoadExact"/> plans a Vulkan load with (#2309); invoked just before <see cref="PlanObserver"/>.</summary>
+    internal static Action<DeviceKind, DotLLM.Vulkan.VulkanKvStorage?>? PlanKvObserver { get => s_planKvObserver.Value; set => s_planKvObserver.Value = value; }
 
     private static readonly AsyncLocal<Action<DeviceKind, MoeOffloadOptions?, int?>?> s_planObserver = new();
 
@@ -200,6 +240,8 @@ public static class DeviceModelLoader
         // planner (CPU-expert layers, KV reservation) takes the request through the offload options. Not an F16 figure.
         int? tqPlanBits = Qwen4ExpTqPlanBits(config, kv);
         moeOffload = WithQwen4ExpTqPlan(moeOffload, config, kv);
+        var q4eKvPlan = Qwen4ExpVulkanKvPlan(config, kv);   // #2309: a q8_0 / f16 flag plans (and fixes) the instance format
+        s_planKvObserver.Value?.Invoke(spec.Kind, q4eKvPlan);
         s_planObserver.Value?.Invoke(spec.Kind, moeOffload, tqPlanBits);
 
         if (spec.Kind == DeviceKind.Vulkan)
@@ -208,7 +250,7 @@ public static class DeviceModelLoader
                 warn("--gpu-layers is ignored on vulkan: the whole model is device-resident (there is no partial offload).");
             var vkDev = VulkanDeviceFor(spec);
             log($"Vulkan inference ({vkDev.DeviceName})");
-            var (m, vkKv) = DotLLM.Vulkan.VulkanModelLoader.CreateOnDeviceFromGguf(gguf, config, spec.VulkanIndex, turboQuantBits: tqPlanBits);
+            var (m, vkKv) = DotLLM.Vulkan.VulkanModelLoader.CreateOnDeviceFromGguf(gguf, config, spec.VulkanIndex, turboQuantBits: tqPlanBits, kvStorage: q4eKvPlan);
             return (m, vkKv);
         }
 

@@ -218,7 +218,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     internal void InvalidateCoreCaches() { _core.Q4InvalidateCaches(); _mtp?.Core.Q4InvalidateCaches(); }
 
     /// <summary>Bytes per token of the K/V + indexer caches in THIS instance's K/V format (what the overflow message and the attach estimate charge).</summary>
-    internal long InstanceKvBytesPerToken => Qwen4ExpResidencyPlan.ContextBytes(Config, 4096, KvElementBytes(InstanceKvStorage, _tqConst?.Layout), IndexerRawF16) / 4096;
+    public long InstanceKvBytesPerToken => Qwen4ExpResidencyPlan.ContextBytes(Config, 4096, KvElementBytes(InstanceKvStorage, _tqConst?.Layout), IndexerRawF16) / 4096;
 
     /// <summary>
     /// The K/V format a new sequence state of THIS model gets (#2299): its own <see cref="ConfigureKvStorage"/> choice, else the process-wide

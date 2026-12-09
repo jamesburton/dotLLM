@@ -98,7 +98,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         CudaDriverApi.cuMemGetInfo_v2(out nuint free, out _).ThrowOnError();
         int ctx = Math.Min(options.ContextTokens ?? 4096, config.MaxSequenceLength);
         long kvBytes = PlannedKvBytes(config, attentionLayers, ctx, config.Architecture == Architecture.Qwen4Exp ? options.KvRequest : null,
-            config.Architecture == Architecture.Qwen4Exp && Q4eKvQ8FromEnvironment());   // #2299: a TurboQuant request is charged codes + norms, not F16
+            config.Architecture == Architecture.Qwen4Exp && Q4eKvQ8For(options.KvRequest));   // #2299: a TurboQuant request is charged codes + norms, not F16; #2309: a q8_0 / f16 flag is charged its own bytes, the flag winning over DOTLLM_CUDA_QWEN4EXP_KV
         long reserve = (options.ReserveMib ?? 512) * 1048576L + kvBytes;
         long ringBytes = CudaTransformerModel.StreamCpuExperts && config.Moe is { NumExperts: > 0 } moe
             ? CudaMoeExpertStream.RingBytes(routed.Max() / moe.NumExperts) * DistinctMoeLayouts(gguf.TensorsByName, config.NumLayers)

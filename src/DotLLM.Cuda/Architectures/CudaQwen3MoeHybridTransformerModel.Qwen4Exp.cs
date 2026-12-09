@@ -99,6 +99,49 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     }
 
     /// <summary>
+    /// Whether a qwen4exp load runs Q8_0 K/V (#2309): the CLI request when one was given, else the legacy <c>DOTLLM_CUDA_QWEN4EXP_KV</c>. A request is attached to the
+    /// offload options by <c>DeviceModelLoader</c> only when a <c>--cache-type-k/-v</c> flag was given, so a non-null non-TurboQuant request IS the flag and wins over the
+    /// environment variable (which is then not even parsed: an invalid legacy value must not fail a run the flag fully decides). Q8_0 on both sides is Q8_0; any other
+    /// non-TurboQuant request is F16. A TurboQuant request keeps the environment's initial format (<c>PrepareTurboQuantKv</c> replaces it).
+    /// </summary>
+    /// <param name="kvRequest">The request on <see cref="MoeOffloadOptions.KvRequest"/>, or null when no flag was given.</param>
+    /// <returns>True for Q8_0 K/V.</returns>
+    internal static bool Q4eKvQ8For(KvCacheConfig? kvRequest)
+        => kvRequest is { IsTurboQuantAny: false } kv
+            ? kv.KeyDType == KvCacheDType.Q8_0 && kv.ValueDType == KvCacheDType.Q8_0
+            : Q4eKvQ8FromEnvironment();
+
+    /// <summary>
+    /// Checks a <c>--cache-type-k/-v</c> request against the format THIS instance runs (#2309), replacing the static <see cref="ValidateKvStorage"/> for a Qwen4Exp host (which
+    /// refused every non-F16 request outright): an unquantized request (<see cref="KvCacheDType.F32"/> both sides, the F16 / unset case) is always fine, because the legacy environment
+    /// variable may legitimately have selected Q8_0 for a run with no flag; a Q8_0 request needs an instance that runs Q8_0 (the load plan / <c>ConfigureKvStorage</c> put it there);
+    /// anything else (a mixed pair, q4_0, a window) is refused with the reason.
+    /// </summary>
+    /// <param name="key">Requested K format.</param>
+    /// <param name="value">Requested V format.</param>
+    /// <param name="cacheWindow">Requested mixed-precision window.</param>
+    /// <exception cref="NotSupportedException">The request is not what this instance stores.</exception>
+    public void ValidateKvRequest(KvCacheDType key, KvCacheDType value, int cacheWindow = 0)
+    {
+        if (Config.Architecture != Architecture.Qwen4Exp || _edge0 is not null)
+        {
+            ValidateKvStorage(key, value, cacheWindow);
+            return;
+        }
+        if (cacheWindow != 0)
+            throw new NotSupportedException("CUDA Qwen4-35B-A3B has no mixed-precision cache window (--cache-window); its K/V is one format, F16 or Q8_0.");
+        if (key == KvCacheDType.F32 && value == KvCacheDType.F32) return;
+        if (key == KvCacheDType.Q8_0 && value == KvCacheDType.Q8_0)
+        {
+            if (!_q4eKvQ8)
+                throw new NotSupportedException("--cache-type-k/-v q8_0 was requested but this CUDA qwen4exp instance runs F16 K/V; the format is fixed at load (pass the flags to the loader) or by ConfigureKvStorage(true) before first use.");
+            return;
+        }
+        throw new NotSupportedException(
+            $"CUDA Qwen4-35B-A3B stores K/V as F16 or q8_0 on both sides; got K={key}, V={value}. Pass --cache-type-k and --cache-type-v together as q8_0 (or f16).");
+    }
+
+    /// <summary>
     /// Selects the QSA K/V format (<see langword="true"/> = Q8_0). Frees any allocated K/V storage (the next cached forward re-allocates it in the new format),
     /// so call it between sequences; tests use it to score both formats in one process.
     /// </summary>
@@ -181,6 +224,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
 
     /// <summary>Device bytes of one position of K plus V across every QSA layer in the current format (the PR table's "K/V bytes per token").</summary>
     internal long KvBytesPerToken => 2L * _attentionLayerCount * KvRowBytes(Config.NumKvHeads * Config.HeadDim);
+
+    /// <summary><see cref="KvBytesPerToken"/> for the startup summary (#2309): 10,880 for Q8_0 and 20,480 for F16 on the released model (10 QSA layers, 2 KV heads, head dim 256).</summary>
+    public long KvBytesPerPosition => KvBytesPerToken;
 
     /// <summary>Test hook: K/V rows quantised so far by the Q8_0 write kernel (launches).</summary>
     internal long Q8KvQuantLaunches { get; private set; }
@@ -338,10 +384,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                 throw new NotSupportedException("Qwen4Exp CUDA: qwen4exp.ptx is missing from the PTX directory (stale build); rebuild native/ptx with native/build.ps1.");
             model._context.MakeCurrent();
             model._q4 = BuildQwen4ExpDevice(gguf, config, q4, precision, model._moeHostLeg?.Pool ?? model._edge0?.Pool, model._edge0?.Ple);
-            if (Q4eKvQ8FromEnvironment())
+            if (Q4eKvQ8For(moeOffload?.KvRequest))
             {
                 if (!model._kernels.HasQwen4ExpQ8Kv)
-                    throw new NotSupportedException("DOTLLM_CUDA_QWEN4EXP_KV=q8_0: qwen4exp.ptx has no Q8_0 K/V kernels (stale build); rebuild native/ptx with native/build.ps1.");
+                    throw new NotSupportedException("A q8_0 K/V cache (--cache-type-k/-v q8_0 or DOTLLM_CUDA_QWEN4EXP_KV=q8_0): qwen4exp.ptx has no Q8_0 K/V kernels (stale build); rebuild native/ptx with native/build.ps1.");
                 model._q4eKvQ8 = true;
             }
             return model;
