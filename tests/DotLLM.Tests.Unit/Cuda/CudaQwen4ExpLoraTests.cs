@@ -31,7 +31,12 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
     // DropScale (0.087 of 0.351 = 25%) survive; the bound now sits between the healthy compact maximum and the mutants, which must clear CompactMutantFrac.
     // RTX 3060 (framework, 2026-12-05, 17cfd1854): healthy compact max |effect diff| / effect 0.0071..0.171 over the 13 kinds (worst: mlp_hyper_connection block_inject 0.171 and
     // input_mix_weight_up 0.170, small effects near the ~1.5e-2 absolute compact floor), 0.008..0.129 in the mutant runs; the compact mutants: DropScale 0.59, every other 1.0..1.17.
-    private const float CompactEffectFrac = 0.20f, CompactMutantFrac = 0.40f;
+    // #2308: the device n-gram (PLE) branch (#2289, default-on on CUDA; F16 gathered rows and F16 key / value projections) moved the compact arm's absolute error: the healthy
+    // shared_expert_gate row (effect 1.585e-1) went 1.690e-2 -> 3.537e-2 (|effect diff| / effect 0.107 -> 0.223, over the 20% fraction) with DOTLLM_CUDA_Q4E_PLE_DEVICE=0 restoring 1.690e-2 exactly, while the
+    // compact KL against the CPU oracle is unchanged within noise over nine fixtures (CudaQwen4ExpParityTests, PLE device on vs off). The error is an ABSOLUTE floor (the effect-sized rows are
+    // unaffected: 0.0083..0.161 of the effect everywhere else), so the healthy gate gets a floor term, CompactAbsFloor, instead of a larger fraction: bound = 20% of the effect + 2.5e-2 + AbsTol.
+    // Measured healthy 3.537e-2 against a bound of 5.87e-2 on that row (1.7x); the mutant bar (40% of the effect, 6.3e-2 there) is untouched and the mutant moves that row by 1.0x the effect (1.585e-1).
+    private const float CompactEffectFrac = 0.20f, CompactMutantFrac = 0.40f, CompactAbsFloor = 2.5e-2f;
     private static readonly Qwen4ExpReferenceFixture Fx = Qwen4ExpReferenceFixture.Load("tiny_model.json");
 
     private readonly ITestOutputHelper _out;
@@ -659,7 +664,7 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         float frac = compact ? CompactMutantFrac : MutantFrac;
         _out.WriteLine($"mutant {mutant} compact={compact} on [{string.Join(", ", kinds)}]: effect {effect:E3}; |effect diff| healthy {healthy:E3} ({healthy / effect:F4}), mutant {diff:E3} ({diff / effect:F4}); bar {frac:F2}");
         Assert.True(effect > EffectMin, $"mutant {mutant}: the adapter barely moves the CPU logits ({effect:E3})");
-        if (compact) Assert.True(healthy <= CompactEffectFrac * effect + AbsTol, $"healthy compact run is outside its own parity bound: {healthy:E3} vs {CompactEffectFrac:P0} of {effect:E3}");
+        if (compact) Assert.True(healthy <= CompactEffectFrac * effect + CompactAbsFloor + AbsTol, $"healthy compact run is outside its own parity bound: {healthy:E3} vs {CompactEffectFrac:P0} of {effect:E3} + {CompactAbsFloor:E1}");
         Assert.True(diff > frac * effect, $"mutant {mutant} survived: |effect diff| {diff:E3} <= {frac:P0} of the effect {effect:E3}");
     }
 
