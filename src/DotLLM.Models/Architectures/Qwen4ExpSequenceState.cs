@@ -32,6 +32,61 @@ public readonly record struct Qwen4ExpStateBytes(long Gdn, long Ple, long Indexe
         => Estimate(config, contextLength, DotLLM.Core.Configuration.KvCacheDType.F32, DotLLM.Core.Configuration.KvCacheDType.F32, 0);
 
     /// <summary>
+    /// Like <see cref="Estimate(ModelConfig, int)"/> with the QSA K/V rows in an in-place TurboQuant cache (#2299): per QSA layer and side the packed codes
+    /// (<c>TurboQuantLayout.CodeBytesPerLayer</c>, guard word included) plus the norms, i.e. exactly what <c>TurboQuantInPlaceKvCache.AllocatedBytes</c>
+    /// allocates. No fp32 window and no decoded copy exist, so nothing else is charged.
+    /// </summary>
+    /// <param name="config">A fully populated <see cref="DotLLM.Core.Configuration.Architecture.Qwen4Exp"/> configuration.</param>
+    /// <param name="contextLength">Tokens consumed.</param>
+    /// <param name="bits">TurboQuant bits per coordinate.</param>
+    /// <param name="norm">Norm storage format (default <c>TurboQuantLayout.DefaultNorm</c>).</param>
+    /// <param name="includeMtpHead">Add the MTP head cells (see the KvCacheConfig overload).</param>
+    public static Qwen4ExpStateBytes EstimateTurboQuant(ModelConfig config, int contextLength, int bits, DotLLM.Core.Attention.TqNormFormat? norm = null, bool includeMtpHead = false)
+        => EstimateTurboQuant(config, contextLength,
+            new DotLLM.Core.Configuration.KvCacheConfig(DotLLM.Core.Configuration.KvCacheDType.TurboQuant, DotLLM.Core.Configuration.KvCacheDType.TurboQuant, 0, bits), norm, includeMtpHead);
+
+    /// <summary>
+    /// The request-shaped form: each side is charged its OWN format, so a mixed pair (one side TurboQuant, the other F32 / Q8_0 / Q4_0; refused today, but the
+    /// estimate must not under-charge it) pays codes + norms for the TurboQuant side and the full F32 / quantised rows for the other. With
+    /// <paramref name="includeMtpHead"/> the MTP head's cells are added to <see cref="Qwen4ExpStateBytes.Kv"/>: one more layer of the same geometry, held in
+    /// the trunk's format and allocated EAGERLY at the full <paramref name="contextLength"/> (520 B/token at tq4 on the released geometry).
+    /// </summary>
+    /// <param name="config">A fully populated <see cref="DotLLM.Core.Configuration.Architecture.Qwen4Exp"/> configuration.</param>
+    /// <param name="contextLength">Tokens consumed (and the head's cell capacity).</param>
+    /// <param name="kv">The KV request.</param>
+    /// <param name="norm">TurboQuant norm format.</param>
+    /// <param name="includeMtpHead">Whether an MTP head is attached.</param>
+    public static Qwen4ExpStateBytes EstimateTurboQuant(ModelConfig config, int contextLength, DotLLM.Core.Configuration.KvCacheConfig kv,
+                                                        DotLLM.Core.Attention.TqNormFormat? norm = null, bool includeMtpHead = false)
+    {
+        var rest = Estimate(config, contextLength);
+        var layout = config.HybridLayout!;
+        long kvBytes = 0;
+        int headKvHeads = 0;
+        long Side(DotLLM.Core.Configuration.KvCacheDType t, int kvHeads)
+        {
+            if (t == DotLLM.Core.Configuration.KvCacheDType.TurboQuant)
+            {
+                var l = new DotLLM.Core.Attention.TurboQuantLayout(config.HeadDim, kvHeads, kv.TurboQuantBits, norm ?? DotLLM.Core.Attention.TurboQuantLayout.DefaultNorm);
+                return l.CodeBytesPerLayer(contextLength) + l.NormBytesPerLayer(contextLength);
+            }
+            int stride = kvHeads * config.HeadDim;
+            long row = t == DotLLM.Core.Configuration.KvCacheDType.F32 ? (long)stride * sizeof(float) : DotLLM.Cpu.Kernels.KvQuantize.QuantizedRowBytes(stride, t);
+            return row * contextLength;
+        }
+        for (int il = 0; il < config.NumLayers; il++)
+        {
+            if (layout.LayerKind[il] == HybridLayerKind.GatedDeltaNet) continue;
+            int kvHeads = layout.HeadCountKv[il];
+            if (headKvHeads == 0) headKvHeads = kvHeads;
+            kvBytes += Side(kv.KeyDType, kvHeads) + Side(kv.ValueDType, kvHeads);
+        }
+        if (includeMtpHead && headKvHeads > 0)
+            kvBytes += Side(kv.KeyDType, headKvHeads) + Side(kv.ValueDType, headKvHeads);
+        return rest with { Kv = kvBytes };
+    }
+
+    /// <summary>
     /// Like <see cref="Estimate(ModelConfig, int)"/> with the QSA K/V rows stored in a quantised engine KV cache (#841): rows older than
     /// the fp32 <paramref name="windowSize"/> take <c>QuantizedRowBytes</c> per K and per V row, the newest <paramref name="windowSize"/>
     /// rows (and, for the cache, nothing else) stay fp32. A dtype of <c>F32</c> keeps that side in fp32.

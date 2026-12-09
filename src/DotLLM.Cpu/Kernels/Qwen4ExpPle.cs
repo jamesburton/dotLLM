@@ -92,7 +92,28 @@ public sealed class Qwen4ExpPleState : IDisposable
             }
         }
         _snapRows = rows;
+        _snapTokensOnly = false;
     }
+
+    /// <summary>
+    /// Records only the hash window after each of rows <c>0 .. rows-1</c> (a device twin keeps the conv history on the device and rolls it back there,
+    /// #2239). <see cref="RestoreRow"/> then restores the window and leaves the host conv history alone. Must be called before the chunk advances the window.
+    /// </summary>
+    internal void RecordTokenRows(ReadOnlySpan<int> tokens, int rows)
+    {
+        int n1 = TokenHistory.Length;
+        if (_snapTokens.Length < rows * n1) _snapTokens = new int[rows * n1];
+        for (int t = 0; t < rows; t++)
+        {
+            var tokDst = _snapTokens.AsSpan(t * n1, n1);
+            TokenHistory.CopyTo(tokDst);
+            Qwen4ExpPle.AdvanceHistory(tokDst, tokens.Slice(0, t + 1));
+        }
+        _snapRows = rows;
+        _snapTokensOnly = true;
+    }
+
+    private bool _snapTokensOnly;
 
     /// <summary>Sets the state to what it was right after row <paramref name="row"/> of the last recorded chunk.</summary>
     internal void RestoreRow(int row)
@@ -100,11 +121,12 @@ public sealed class Qwen4ExpPleState : IDisposable
         if ((uint)row >= (uint)_snapRows) throw new InvalidOperationException($"No PLE row snapshot for row {row} ({_snapRows} recorded).");
         int n1 = TokenHistory.Length;
         _snapTokens.AsSpan(row * n1, n1).CopyTo(TokenHistory);
+        if (_snapTokensOnly) return;
         _snapConv.Slice((long)row * _histRows * _channels, _histRows * _channels).CopyTo(ConvHistory);
     }
 
     /// <summary>Drops recorded row snapshots (a later forward invalidates them).</summary>
-    internal void InvalidateRows() => _snapRows = 0;
+    internal void InvalidateRows() { _snapRows = 0; _snapTokensOnly = false; }
 
     /// <inheritdoc/>
     public void Dispose() { _conv.Dispose(); _snapConv.Dispose(); }
@@ -579,6 +601,22 @@ public sealed class Qwen4ExpPleBranch : IDisposable
     /// <summary>Releases the host pool when this branch created it (a pool injected by the model stays the model's).</summary>
     public void Dispose() { if (_ownsHostPool) _hostPool.Dispose(); }
 
+    // ── geometry / constants the device twins (Vulkan, CUDA #2239) build their own copies from ──
+    internal int NgramSize => _ngram;
+    internal int Hc => _hc;
+    internal int Hidden => _hidden;
+    internal int RowDim => _rowDim;
+    internal int ConvKernel => _convKernel;
+    internal float Eps => _eps;
+    internal long[] Multipliers => _multipliers;
+    internal long[] HeadOffsets => _offsets;
+    internal float[] NormKey => _normKey;
+    internal float[] NormQuery => _normQuery;
+    internal float[] NormConv => _normConv;
+    /// <summary>Conv weight tap-major <c>[kernel, hc*hidden]</c>.</summary>
+    internal float[] ConvTapMajor => _convTap;
+    internal QuantizationType TableQuantType => _tableQt;
+
     /// <summary>The n-gram table service (null = plain demand-faulting gather).</summary>
     public PleRowPrefetcher? Prefetcher => _prefetcher;
 
@@ -783,6 +821,45 @@ public sealed class Qwen4ExpPleBranch : IDisposable
         if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FFF;
         u += 0x7FFFu + ((u >> 16) & 1u);
         return (ushort)(u >> 16);
+    }
+
+    /// <summary>Packed bytes of one table row (what <see cref="GatherRawRows"/> copies per (token, head)).</summary>
+    internal long RawRowBytes => Dequantize.RowByteSize(_rowDim, _tableQt);
+
+    /// <summary>
+    /// llama.cpp's "host get_rows before the graph" (#2239): hashes the token ids and copies ONLY the needed table rows, still PACKED (no dequant), out of the table mapping in place into
+    /// <paramref name="dest"/> (<c>tokens * NumHeads * RawRowBytes</c>, row <c>(t * NumHeads + h)</c> at that index times <see cref="RawRowBytes"/>). A device decodes them. Does NOT advance
+    /// <paramref name="history"/>. <paramref name="multipliers"/> / <paramref name="offsets"/> override the branch's hash constants (test mutants only).
+    /// </summary>
+    internal void GatherRawRows(ReadOnlySpan<int> tokens, ReadOnlySpan<int> history, Span<byte> dest, long[]? multipliers = null, long[]? offsets = null)
+    {
+        int T = tokens.Length, numHeads = NumHeads;
+        long rowBytes = RawRowBytes;
+        if (dest.Length < T * numHeads * rowBytes) throw new ArgumentException("dest too small.", nameof(dest));
+        PleRowCodec.Validate(_tableQt, _tableScale);
+        long[] rows = ArrayPool<long>.Shared.Rent(T * numHeads);
+        try
+        {
+            Qwen4ExpPle.BuildRowIndices(tokens, history, _ngram, _headsPerNgram, _eos, multipliers ?? _multipliers, offsets ?? _offsets, _vocab, rows);
+            int count = T * numHeads;
+            for (int i = 0; i < count; i++)
+                if ((ulong)rows[i] >= (ulong)_tableRows) throw new ArgumentOutOfRangeException(nameof(tokens), $"PLE row {rows[i]} outside table of {_tableRows} rows.");
+            unsafe
+            {
+                fixed (byte* d = dest)
+                {
+                    byte* dp = d; long[] rr = rows; nint tbl = _table;
+                    void Copy(int a, int b) { for (int i = a; i < b; i++) Buffer.MemoryCopy((void*)(tbl + (nint)(rr[i] * rowBytes)), dp + (long)i * rowBytes, rowBytes, rowBytes); }
+                    if (count < 1024) Copy(0, count);
+                    else
+                    {
+                        int parts = Math.Min(Environment.ProcessorCount, 16), per = (count + parts - 1) / parts;
+                        Parallel.For(0, parts, p => Copy(p * per, Math.Min(count, (p + 1) * per)));   // cold table pages fault in parallel
+                    }
+                }
+            }
+        }
+        finally { ArrayPool<long>.Shared.Return(rows); }
     }
 
     /// <summary>Elements of the gathered embedding of <paramref name="tokens"/> tokens (<c>tokens * NumHeads * rowDim</c>).</summary>

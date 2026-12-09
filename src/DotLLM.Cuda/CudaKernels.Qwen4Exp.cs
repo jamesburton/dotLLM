@@ -20,6 +20,7 @@ public sealed unsafe partial class CudaKernels
     private nint _q4eIdxPoolF32, _q4eIdxPoolF16, _q4eIdxTailF32, _q4eIdxTailF16, _q4eIdxScoreF32, _q4eIdxScoreF16, _q4eSelectF32, _q4eSelectF16;
     private nint _q4eQsaAttention, _q4eSplitQGate, _q4eQsaAttentionQ8, _q4eQuantQ8Kv, _q4eQsaAttentionGqa, _q4eQsaMerge;
     private nint _q4eQsaAttentionTq, _q4eDenseWindowAttentionTq;   // #2299
+    private nint _q4ePleGather, _q4ePleAF32, _q4ePleABf16, _q4ePleBF32, _q4ePleBBf16, _q4ePleHist;
     private nint _q4eMtpCatF32, _q4eMtpCatBf16, _q4eMtpToResF32, _q4eMtpToResBf16, _q4eDenseWindowAttention;
 
     /// <summary>Largest dynamic shared memory the Qwen4-Exp kernels request without the opt-in attribute.</summary>
@@ -69,6 +70,14 @@ public sealed unsafe partial class CudaKernels
         // #2299 (TurboQuant K/V in place); an older PTX directory lacks them: HasQwen4ExpTq is then false and a TurboQuant request is refused.
         _q4eQsaAttentionTq = m.TryGetFunction("q4e_qsa_attention_tq");
         _q4eDenseWindowAttentionTq = m.TryGetFunction("q4e_dense_window_attention_tq");
+        // #2239 (n-gram branch on the device); an older PTX directory lacks them: HasQwen4ExpPleDevice is then false and the host branch runs.
+        _q4ePleGather = m.TryGetFunction("q4e_ple_gather");
+        if (_q4ePleGather != 0)
+        {
+            _q4ePleAF32 = m.GetFunction("q4e_ple_a_f32"); _q4ePleABf16 = m.GetFunction("q4e_ple_a_bf16");
+            _q4ePleBF32 = m.GetFunction("q4e_ple_b_f32"); _q4ePleBBf16 = m.GetFunction("q4e_ple_b_bf16");
+            _q4ePleHist = m.GetFunction("q4e_ple_hist");
+        }
         // #2185 (MTP head); a PTX directory older than that lacks them: HasQwen4ExpMtp is then false and the head is refused by name.
         _q4eDenseWindowAttention = m.TryGetFunction("q4e_dense_window_attention");
         if (_q4eDenseWindowAttention != 0)
@@ -89,6 +98,44 @@ public sealed unsafe partial class CudaKernels
     }
 
     private void DisposeQwen4ExpModule() => _q4eModule?.Dispose();
+
+    /// <summary>True when the n-gram branch kernels (<c>q4e_ple_*</c>, #2239) are in the loaded <c>qwen4exp.ptx</c>.</summary>
+    public bool HasQwen4ExpPleDevice => _q4ePleGather != 0;
+
+    /// <summary>
+    /// Dequant of the host-gathered PACKED n-gram table rows (<paramref name="rows"/>, <c>tokens * numHeads</c> rows of <paramref name="rowBytes"/>) into the F16 projection input
+    /// <paramref name="emb"/> (<c>[tokens, numHeads * rowDim]</c>); kind 0 F32, 1 F16, 2 BF16, 3 IQ4_NL.
+    /// </summary>
+    public void LaunchQ4ePleGather(nint rows, nint emb, int tokens, int numHeads, int rowDim, int kind, long rowBytes, nint stream)
+    {
+        nint a0 = rows, a1 = emb; int a2 = rowDim, a3 = kind; long a4 = rowBytes;
+        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4 };
+        CudaDriverApi.cuLaunchKernel(_q4ePleGather, (uint)(tokens * numHeads), 1, 1, 128, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    /// <summary>n-gram part A (norms + gate + the F32 conv input), see <c>q4e_ple_a</c>.</summary>
+    public void LaunchQ4ePleA(bool reference, nint key, nint res, nint value, nint gamma, nint normed, nint gate, int tokens, int hc, int hidden, float eps, nint stream)
+    {
+        nint a0 = key, a1 = res, a2 = value, a3 = gamma, a4 = normed, a5 = gate; int a6 = hc, a7 = hidden; float a8 = eps;
+        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8 };
+        CudaDriverApi.cuLaunchKernel(reference ? _q4ePleAF32 : _q4ePleABf16, (uint)hc, (uint)tokens, 1, 256, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    /// <summary>n-gram part B (dilated conv + SiLU + residual add), see <c>q4e_ple_b</c>.</summary>
+    public void LaunchQ4ePleB(bool reference, nint res, nint value, nint gate, nint normed, nint hist, nint tap, int tokens, int hc, int hidden, int kernelSize, int dilation, int histRows, nint stream)
+    {
+        nint a0 = res, a1 = value, a2 = gate, a3 = normed, a4 = hist, a5 = tap; int a6 = hc, a7 = hidden, a8 = kernelSize, a9 = dilation, a10 = histRows;
+        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10 };
+        CudaDriverApi.cuLaunchKernel(reference ? _q4ePleBF32 : _q4ePleBBf16, (uint)((hc * hidden + 255) / 256), (uint)tokens, 1, 256, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    /// <summary><c>dst = rows [shift, shift + histRows) of [src ; normed]</c> (conv-history advance or rollback), see <c>q4e_ple_hist</c>.</summary>
+    public void LaunchQ4ePleHist(nint src, nint normed, nint dst, int row, int histRows, int shift, nint stream)
+    {
+        nint a0 = src, a1 = normed, a2 = dst; int a3 = row, a4 = histRows, a5 = shift;
+        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5 };
+        CudaDriverApi.cuLaunchKernel(_q4ePleHist, (uint)((row + 255) / 256), (uint)histRows, 1, 256, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
 
     private static uint Grid1D(long n, int block = BlockSize) => (uint)Math.Max(1L, Math.Min(65535L * 4, (n + block - 1) / block));
 
