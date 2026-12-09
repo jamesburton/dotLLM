@@ -14,6 +14,7 @@ namespace DotLLM.Tests.Unit.Cli;
 /// so these run on CPU only. Mutants (each recorded in the PR): delete the <c>kv</c> argument in <c>RunCommand</c> / <c>ChatCommand</c> / <c>DeviceCli.Load</c>, or the
 /// <c>WithQwen4ExpTqPlan</c> call in <c>LoadExact</c>: <c>KvRequest</c> stays null and the assertions fail.
 /// </summary>
+[Collection("CliPlanWiring")]
 public sealed class TurboQuantPlanWiringTests : IDisposable
 {
     private sealed class Abort : Exception { }

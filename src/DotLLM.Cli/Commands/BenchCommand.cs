@@ -319,7 +319,14 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
         string deviceLabel = "";
         var moeNotes = new List<string>();   // expert-offload load notes, printed after the spinner (#1070)
         // #2299: a TurboQuant request sizes the qwen4exp load plan (codes + norms bytes per token, not F16).
-        DotLLM.Core.Configuration.KvCacheConfig? benchPlanKv = DotLLM.Cli.Helpers.KvStorageCli.BuildKvConfig(kvRequest, 0, out _) is { IsTurboQuantAny: true } planKvCfg ? planKvCfg : null;
+        // #2309: so does a qwen4exp q8_0 / f16 flag (it plans the instance format and wins over DOTLLM_*_QWEN4EXP_KV).
+        DotLLM.Core.Configuration.KvCacheConfig? benchPlanKv = DotLLM.Server.DeviceModelLoader.PlanKv(config, kvRequest.KeyText, kvRequest.ValueText, 0);
+        if (DotLLM.Cli.Helpers.KvStorageCli.Qwen4ExpRefusal(config, kvRequest.KeyText, kvRequest.ValueText, 0, settings.Device,
+                isEdge0: DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eRefusal)
+        {
+            WriteError(settings, q4eRefusal);
+            return 1;
+        }
 
         void LoadModel()
         {
@@ -356,7 +363,8 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
                     (model, kvFactory) = DotLLM.Vulkan.VulkanModelLoader.CreateFromGguf(
                         vulkanDevice, gguf, config, ResolveSpvDir(),
                         DotLLM.Core.Moe.MoeOffloadOptions.ResolveCpuMoeLayers(settings.CpuMoe, settings.NCpuMoeLayers),
-                        DotLLM.Server.DeviceModelLoader.Qwen4ExpTqPlanBits(config, benchPlanKv));
+                        DotLLM.Server.DeviceModelLoader.Qwen4ExpTqPlanBits(config, benchPlanKv),
+                        DotLLM.Server.DeviceModelLoader.Qwen4ExpVulkanKvPlan(config, benchPlanKv));
                     deviceLabel = vulkanDevice.DeviceName;
                     if (model is DotLLM.Vulkan.VulkanQwen3MoeHybridTransformerModel vkMoe
                         && vkMoe.NCpuMoeLayers > 0 && !settings.Json)
@@ -435,11 +443,16 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
         if (kvRequest.IsSpecified && !benchKv.IsTurboQuantAny)
         {
             var kvTarget = DotLLM.Cli.Helpers.KvStorageCli.Classify(model, vulkanDevice is not null);
-            foreach (var w in DotLLM.Cli.Helpers.KvStorageCli.Warnings(kvRequest, kvTarget, config.Architecture.ToString(), backend, engineCacheHonoured: false))
+            // #2309: the qwen4exp CPU bench builds the engine's quantized cache below, so it honours the flag.
+            bool q4eCpuHonoured = config.Architecture == DotLLM.Core.Configuration.Architecture.Qwen4Exp && backend == "cpu";
+            foreach (var w in DotLLM.Cli.Helpers.KvStorageCli.Warnings(kvRequest, kvTarget, config.Architecture.ToString(), backend, engineCacheHonoured: q4eCpuHonoured))
                 Console.Error.WriteLine($"WARNING: {w}");
             try
             {
-                DotLLM.Cli.Helpers.KvStorageCli.Apply(model, kvRequest);
+                DotLLM.Cli.Helpers.KvStorageCli.Apply(model, kvRequest, n => Console.Error.WriteLine($"NOTICE: {n}"));
+                if (q4eCpuHonoured && benchKv.IsQuantized)
+                    kvFactory = size => new DotLLM.Engine.KvCache.QuantizedKvCache(
+                        KvGeometry.FromConfig(config, model.SupportsCompactSlidingKv), size, benchKv.KeyDType, benchKv.ValueDType, benchKv.MixedPrecisionWindowSize);
             }
             catch (NotSupportedException e)
             {

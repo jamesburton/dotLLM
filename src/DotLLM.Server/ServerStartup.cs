@@ -635,6 +635,24 @@ public static class ServerStartup
     }
 
     /// <summary>
+    /// The Qwen4-35B-A3B K/V refusal decidable before the model loads (#2309; <see cref="Qwen4ExpKv.Refusal"/>): a quantized side next to an unquantized one, and for an
+    /// explicit GPU device q4_0, a K/V pair that differs and Edge0. Null for any other architecture, TurboQuant (its own refusal) and an <c>auto</c> device, whose
+    /// backend-specific rules the post-load <see cref="Qwen4ExpKv.ApplyToModel"/> repeats.
+    /// </summary>
+    internal static string? PreLoadQwen4ExpKvRefusal(ServerOptions options, ModelConfig config, bool isEdge0 = false)
+    {
+        if (config.Architecture != Architecture.Qwen4Exp) return null;
+        var backend = DeviceSpec.Parse(options.Device).Kind switch
+        {
+            DeviceKind.Cpu => KvBackendKind.Cpu,
+            DeviceKind.Cuda => KvBackendKind.Cuda,
+            DeviceKind.Vulkan => KvBackendKind.Vulkan,
+            _ => KvBackendKind.Unknown,
+        };
+        return Qwen4ExpKv.Refusal(options.CacheTypeK, options.CacheTypeV, 0, backend, isEdge0, out _);
+    }
+
+    /// <summary>
     /// The TurboQuant refusal decidable before the model loads (#1888): mixed formats, a GPU device, the paged cache, the geometry, a draft
     /// model. Null when nothing is wrong yet; the post-load pass then checks the backend an <c>auto</c> device landed on, the host and MTP.
     /// </summary>
@@ -757,8 +775,16 @@ public static class ServerStartup
             throw new InvalidServerOptionException(tqRefusal);
         }
 
+        // #2309: a qwen4exp K/V request that cannot run is refused now, before the weights load (the post-load pass repeats the backend-specific rules for an auto device).
+        if (PreLoadQwen4ExpKvRefusal(options, config, DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eRefusal)
+        {
+            gguf.Dispose();
+            throw new InvalidServerOptionException(q4eRefusal);
+        }
+
         // #1892: a TurboQuant request plans its real KV bytes (codes + norms) in the automatic GPU split, not the F16 figure.
-        KvCacheConfig? tqPlanKv = BuildKvConfig(options, out _) is { IsTurboQuantAny: true } planKv ? planKv : null;
+        // #2309: so does a qwen4exp q8_0 / f16 flag, which plans the instance format and wins over DOTLLM_*_QWEN4EXP_KV.
+        KvCacheConfig? tqPlanKv = DeviceModelLoader.PlanKv(config, options.CacheTypeK, options.CacheTypeV, 0);
 
         if (options.GpuLayers is { } requestedLayers && requestedLayers > config.NumLayers)
             Console.WriteLine($"[dotllm] Requested {requestedLayers} GPU layers but {Path.GetFileName(resolvedPath)} has {config.NumLayers}; using all {config.NumLayers}.");
@@ -823,6 +849,15 @@ public static class ServerStartup
             gguf.Dispose();
             throw new InvalidServerOptionException(tqPostRefusal);
         }
+        // #2309: the per-instance qwen4exp K/V format (a no-op after the load plan fixed it; the CPU model keeps the engine's quantized cache). A refusal is a startup error.
+        if (Qwen4ExpKv.ApplyToModel(model, options.CacheTypeK, options.CacheTypeV, 0, out string? q4eKvNotice) is { } q4eApplyRefusal)
+        {
+            model.Dispose();
+            gguf.Dispose();
+            throw new InvalidServerOptionException(q4eApplyRefusal);
+        }
+        if (q4eKvNotice is not null)
+            Console.WriteLine($"[dotllm] NOTICE: {q4eKvNotice}");
 
         Func<ModelConfig, int, IKvCache>? kvFactory = null;
         PagedKvCacheFactory? pagedFactory = null;
@@ -973,8 +1008,15 @@ public static class ServerStartup
             // generic paged/simple KV-cache paths.
             if (options.UsePaged)
                 Console.WriteLine("[dotllm] Paged KV-cache not supported for Qwen3MoeHybrid hybrid GPU model (#274); using the model's own internal KV-cache.");
-            else if (kvConfig.IsQuantized)
+            else if (kvConfig.IsQuantized && qwen3MoeHybridModel.Config.Architecture != Architecture.Qwen4Exp)
                 Console.WriteLine("[dotllm] KV-cache quantization not supported for Qwen3MoeHybrid hybrid GPU model (#274); using the model's own internal KV-cache.");
+            if (qwen3MoeHybridModel.Config.Architecture == Architecture.Qwen4Exp && !qwen3MoeHybridModel.IsEdge0Host)
+            {
+                // #2309: the instance format was fixed by the load plan / ApplyToModel; refuse a request this instance does not store, and say what it stores.
+                try { qwen3MoeHybridModel.ValidateKvRequest(kvConfig.KeyDType, kvConfig.ValueDType, 0); }
+                catch (NotSupportedException ex) { model.Dispose(); gguf.Dispose(); throw new InvalidServerOptionException(ex.Message); }
+                Console.WriteLine($"[dotllm] KV storage: {qwen3MoeHybridModel.KvStorageLabel} K/V ({qwen3MoeHybridModel.KvBytesPerPosition} bytes/token over the QSA layers).");
+            }
             kvFactory = (cfg, size) => qwen3MoeHybridModel.CreateKvCache(size);
         }
         else if (options.UsePaged && !kvConfig.IsQuantized && IsHybridOrRecurrentCpuModel(config, model))
@@ -1173,10 +1215,11 @@ public static class ServerStartup
         {
             // #1324: the window is the capacity the caches were sized for at load (--ctx-size, reduced to fit), already in Config.
             config = q4Vulkan.Config;
-            long perToken = DotLLM.Vulkan.VulkanQwen4ExpTransformerModel.KvBytesPerToken(config);
+            // #2309: this instance's own format (a --cache-type request fixes it per instance), not the process-wide default.
+            long perToken = q4Vulkan.InstanceKvBytesPerToken;
             Console.WriteLine($"[dotllm] Context window: {config.MaxSequenceLength} tokens" +
                 (options.ContextSize is > 0 ? " (--ctx-size" + (options.ContextSize > config.MaxSequenceLength ? $" {options.ContextSize} reduced to fit the device" : "") + ")" : " (default)") +
-                $"; K/V + indexer {perToken / 1024.0:F1} KiB/token ({DotLLM.Vulkan.VulkanQwen4ExpTransformerModel.KvStorage.ToString().ToLowerInvariant()} K/V), " +
+                $"; K/V + indexer {perToken / 1024.0:F1} KiB/token ({q4Vulkan.InstanceKvStorage.ToString().ToLowerInvariant()} K/V), " +
                 $"{perToken * (long)config.MaxSequenceLength / 1048576.0:F0} MiB if the window fills (allocated lazily). Raise with --ctx-size.");
         }
         else if (model is DotLLM.Cuda.HybridTransformerModel split)
