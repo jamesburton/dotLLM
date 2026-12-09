@@ -835,6 +835,8 @@ public static class ServerStartup
             // decoded history) on CPU, CUDA and Vulkan; the shared helper builds the backend's cache, never another one.
             Console.WriteLine($"[dotllm] Using TurboQuant KV-cache ({kvConfig.TurboQuantBits}-bit, data-oblivious" +
                 (kvConfig.TurboQuantUseQjl ? ", QJL unbiased scores, dequant-scratch CPU path)." : ", read in place in code space)."));
+            if (TurboQuantKv.QualityWarning(kvConfig, config) is { } tqWarn)
+                Console.WriteLine($"[dotllm] {tqWarn}");
             kvFactory = TurboQuantKv.CreateFactory(model, kvConfig);
         }
         else if (vulkanKvFactory is not null)

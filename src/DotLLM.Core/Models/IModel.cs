@@ -666,7 +666,7 @@ public interface IModel : IDisposable
     /// history and every attention arm the host can dispatch reads them in code space. True only when <b>every</b> arm has its
     /// TurboQuant twin loaded, the geometry qualifies (<c>TurboQuantInPlaceSupport.Eligible</c>) and the request is both-side MSE
     /// TurboQuant. False is a refusal, never a fallback: the caller must not build any other cache for a TurboQuant request.
-    /// Hosts that do not implement it (hybrids and recurrent models, Qwen4Exp, pipelines, MLA: #1900) keep the default.
+    /// Hosts that do not implement it (hybrids and recurrent models, pipelines, MLA: #1900; Qwen4Exp implements it since #2299) keep the default.
     /// </summary>
     /// <param name="kv">The KV request.</param>
     /// <returns>Whether the in-place TurboQuant cache can serve it on this host.</returns>

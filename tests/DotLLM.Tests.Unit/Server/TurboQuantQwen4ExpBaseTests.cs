@@ -1,3 +1,4 @@
+using DotLLM.Engine.KvCache;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
@@ -10,8 +11,8 @@ using Xunit;
 
 namespace DotLLM.Tests.Unit.Server;
 
-/// <summary>
-/// #2299 step 1 (shared base, still refusing): the host-answered MTP rule, the paged-rule exemption for a host that has no paged pool, the per-instance
+/// #2299 shared base and F1 flip: the host-answered MTP rule, the paged-rule exemption for a host that has no paged pool, the per-instance
+/// preparation seam of the qwen4exp hosts, and the proof that the real hosts now run TurboQuant in place while other hosts still refuse. Each test names the mutant it kills; the PR records which died.
 /// preparation seam of the qwen4exp hosts, and the proof that the real hosts still refuse. Each test names the mutant it kills; the PR records which died.
 /// </summary>
 public sealed class TurboQuantQwen4ExpBaseTests : IDisposable
@@ -81,20 +82,42 @@ public sealed class TurboQuantQwen4ExpBaseTests : IDisposable
     // ---------------------------------------------------------------- pre-load
 
     /// <summary>
-    /// Before the load a qwen4exp config still gets the paged refusal: the architecture's hosts do not run TurboQuant yet
-    /// (<see cref="TurboQuantKvSupport.ArchitectureRunsInPlace"/> is false until the flip step). Mutant: that returns true.
+    /// F1 flip: before the load a qwen4exp config is no longer asked for <c>--no-paged</c> (its hosts never use the paged pool and run the request in place),
+    /// while every other architecture keeps the paged refusal. Mutant "ArchitectureRunsInPlace returns false" fails the first assertion; mutant "returns true for
+    /// every architecture" fails the Llama and Qwen3MoeHybrid rows.
     /// </summary>
     [Fact]
-    public void PreLoad_Qwen4ExpConfig_StillAsksForNoPaged_UntilTheFlip()
+    public void PreLoad_Qwen4ExpConfig_NoLongerAsksForNoPaged_OtherArchitecturesStillDo()
     {
         var kv = Tq4;
-        string? paged = TurboQuantKv.PreLoadRefusal(kv, null, KvCommand.Serve, KvBackendKind.Cpu, paged: true, Q4eConfig(), hasDraftModel: false);
-        Assert.NotNull(paged);
-        Assert.Contains("--no-paged", paged);
-        Assert.Null(TurboQuantKv.PreLoadRefusal(kv, null, KvCommand.Serve, KvBackendKind.Cpu, paged: false, Q4eConfig(), hasDraftModel: false));
+        Assert.Null(TurboQuantKv.PreLoadRefusal(kv, null, KvCommand.Serve, KvBackendKind.Cpu, paged: true, Q4eConfig(), hasDraftModel: false));
+        Assert.Null(TurboQuantKv.PreLoadRefusal(kv, null, KvCommand.Serve, KvBackendKind.Vulkan, paged: true, Q4eConfig(), hasDraftModel: false));
+        Assert.Null(TurboQuantKv.PreLoadRefusal(kv, null, KvCommand.Serve, KvBackendKind.Cuda, paged: true, Q4eConfig(), hasDraftModel: false));
         Assert.True(TurboQuantKvSupport.NeverPagedArchitecture(Q4eConfig()));
-        Assert.False(TurboQuantKvSupport.NeverPagedArchitecture(Q4eConfig() with { Architecture = Architecture.Llama }));
-        Assert.False(TurboQuantKvSupport.ArchitectureRunsInPlace(Q4eConfig()));
+        Assert.True(TurboQuantKvSupport.ArchitectureRunsInPlace(Q4eConfig()));
+        foreach (var arch in new[] { Architecture.Llama, Architecture.Qwen3MoeHybrid })
+        {
+            var other = Q4eConfig() with { Architecture = arch };
+            Assert.False(TurboQuantKvSupport.NeverPagedArchitecture(other));
+            Assert.False(TurboQuantKvSupport.ArchitectureRunsInPlace(other));
+            string? paged = TurboQuantKv.PreLoadRefusal(kv, null, KvCommand.Serve, KvBackendKind.Cpu, paged: true, other, hasDraftModel: false);
+            Assert.NotNull(paged);
+            Assert.Contains("--no-paged", paged);
+        }
+        // Still refused for reasons that have nothing to do with the host: a draft model, a window.
+        Assert.Contains("--speculative-model", TurboQuantKv.PreLoadRefusal(kv, null, KvCommand.Serve, KvBackendKind.Cpu, false, Q4eConfig(), hasDraftModel: true));
+        Assert.NotNull(TurboQuantKv.PreLoadRefusal(kv with { MixedPrecisionWindowSize = 16 }, null, KvCommand.Serve, KvBackendKind.Cpu, false, Q4eConfig(), false));
+    }
+
+    /// <summary>The refusals that name another host stay: a hybrid that does not run in place is refused for the host (#1900) and for its head (#1901), and the host message no longer lists Qwen4-Exp.</summary>
+    [Fact]
+    public void OtherHybridHosts_StillRefuseTheHostAndTheirMtpHead()
+    {
+        var hybrid = new PreparableModel(Q4eConfig() with { Architecture = Architecture.Qwen3MoeHybrid }, prepares: false, inPlace: false, mtp: false);
+        string? host = TurboQuantKv.PostLoadRefusal(Tq4, null, KvCommand.Run, paged: false, hybrid.Config, hybrid, false, mtpWillAttach: false);
+        Assert.Contains("#1900", host);
+        Assert.DoesNotContain("Qwen4Exp and", host);
+        Assert.Contains("#1901", TurboQuantKv.PostLoadRefusal(Tq4, null, KvCommand.Run, false, hybrid.Config, hybrid, false, mtpWillAttach: true));
     }
 
     // ---------------------------------------------------------------- the preparation seam
@@ -151,7 +174,7 @@ public sealed class TurboQuantQwen4ExpBaseTests : IDisposable
         Assert.Contains("--no-mtp", TurboQuantKv.PostLoadRefusal(Tq4, null, KvCommand.Run, false, no.Config, no, false, mtpWillAttach: true));
     }
 
-    // ---------------------------------------------------------------- the real CPU host still refuses
+    // ---------------------------------------------------------------- the real CPU host (F1: flipped)
 
     private Qwen4ExpTransformerModel LoadCpuHost(bool withMtp)
     {
@@ -171,26 +194,81 @@ public sealed class TurboQuantQwen4ExpBaseTests : IDisposable
         return model;
     }
 
+    private static IKvCache BuildThroughFactory(IModel model, KvCacheConfig kv, List<IDisposable> owner)
+    {
+        IKvCache? seen = null;
+        TurboQuantKv.Observer = k => seen = k;
+        try { owner.Add(TurboQuantKv.CreateFactory(model, kv)(model.Config, 64)); }
+        finally { TurboQuantKv.Observer = null; }
+        return seen!;
+    }
+
     /// <summary>
-    /// Step 1 changes no behaviour: the real CPU qwen4exp host is refused for the host (#1900), asks for --no-paged when paged, and refuses its MTP head
-    /// (#1901); its capability is false, the factory throws and nothing falls back to another cache. Mutant "capability true with the twin missing" fails this.
+    /// F1: the real CPU qwen4exp host runs a both-side MSE TurboQuant request in place: capability and MTP capability true, no <c>--no-paged</c> needed, the MTP head
+    /// accepted, and the shared factory builds a <see cref="TurboQuantInPlaceKvCache"/> (counted). Mixed pairs, QJL, q8_0 and the F16 default stay refused.
+    /// Mutants: capability returns false (fails the first line); capability ignores eligibility (fails the QJL / mixed rows); the factory falls through to another
+    /// cache (fails the type assertion); the MTP rule ignores the host (fails <c>PostLoadRefusal_AsksTheHostAboutItsMtpHead</c>).
     /// </summary>
     [Fact]
-    public void RealCpuHost_StillRefusesEveryTurboQuantRequest()
+    public void RealCpuHost_RunsTurboQuantInPlace_AndTheFactoryBuildsTheTurboQuantCache()
     {
         var model = LoadCpuHost(withMtp: true);
         IModel im = model;
-        Assert.False(im.SupportsInPlaceTurboQuant(Tq4));
-        Assert.False(im.SupportsInPlaceTurboQuantMtp(Tq4));
+        Assert.True(im.SupportsInPlaceTurboQuant(Tq4));
+        Assert.True(im.SupportsInPlaceTurboQuantMtp(Tq4));
         Assert.True(im.NeverUsesPagedKv);
-        Assert.False(model.TryPrepareInPlaceTurboQuantKv(Tq4));
+        Assert.True(model.TryPrepareInPlaceTurboQuantKv(Tq4));
+        Assert.False(im.SupportsInPlaceTurboQuant(new KvCacheConfig(KvCacheDType.Q8_0, KvCacheDType.Q8_0)));
+        Assert.False(im.SupportsInPlaceTurboQuant(KvCacheConfig.Default));
+        Assert.False(im.SupportsInPlaceTurboQuant(Tq4 with { ValueDType = KvCacheDType.Q8_0 }));       // mixed pair stays refused
+        Assert.False(im.SupportsInPlaceTurboQuant(Tq4 with { TurboQuantUseQjl = true }));              // QJL stays the plain CPU transformer's
 
-        string? plain = TurboQuantKv.PostLoadRefusal(Tq4, null, KvCommand.Run, paged: false, model.Config, model, false, mtpWillAttach: false);
-        Assert.Contains("#1900", plain);
-        string? paged = TurboQuantKv.PostLoadRefusal(Tq4, null, KvCommand.Serve, paged: true, model.Config, model, false, false);
-        Assert.Contains("--no-paged", paged);
-        string? mtp = TurboQuantKv.PostLoadRefusal(Tq4, null, KvCommand.Run, false, model.Config, model, false, mtpWillAttach: true);
-        Assert.Contains("--no-mtp", mtp);
-        Assert.Throws<NotSupportedException>(() => TurboQuantKv.CreateFactory(model, Tq4));
+        Assert.Null(TurboQuantKv.PostLoadRefusal(Tq4, null, KvCommand.Run, paged: false, model.Config, model, false, mtpWillAttach: false));
+        Assert.Null(TurboQuantKv.PostLoadRefusal(Tq4, null, KvCommand.Serve, paged: true, model.Config, model, false, false));            // no --no-paged
+        Assert.Null(TurboQuantKv.PostLoadRefusal(Tq4, null, KvCommand.Run, false, model.Config, model, false, mtpWillAttach: true));     // head accepted
+        Assert.Contains("--speculative-model", TurboQuantKv.PostLoadRefusal(Tq4, null, KvCommand.Run, false, model.Config, model, hasDraftModel: true, false));
+
+        long before = TurboQuantKv.InPlaceCachesBuilt;
+        Assert.IsType<TurboQuantInPlaceKvCache>(BuildThroughFactory(model, Tq4, _disposables));
+        Assert.True(TurboQuantKv.InPlaceCachesBuilt > before);
+    }
+
+    /// <summary>
+    /// Reachability (#2299 F1): the option paths of the CLI (flag parse, then the shared post-load pass and factory run/chat/bench use) and of <c>serve</c>
+    /// (<c>ServerOptions</c> with the paged default, then <c>ServerStartup</c> pre/post-load) lead, on the real qwen4exp host, to a TurboQuant cache. Mutant: revert
+    /// any capability, <c>ArchitectureRunsInPlace</c> or the host-answered MTP rule and a refusal string (or a throw) comes back here instead.
+    /// </summary>
+    [Fact]
+    public void OptionPaths_CliAndServe_ReachTheTurboQuantCache_OnTheQwen4ExpHost()
+    {
+        var model = LoadCpuHost(withMtp: true);
+
+        foreach (var cmd in new[] { KvCommand.Run, KvCommand.Chat, KvCommand.Bench })
+        {
+            var kv = TurboQuantKv.Parse("tq4", "tq4", 0, out string? mismatch);
+            Assert.Null(mismatch);
+            Assert.Null(TurboQuantKv.PostLoadRefusal(kv, mismatch, cmd, paged: false, model.Config, model, false, mtpWillAttach: true));
+            var cache = Assert.IsType<TurboQuantInPlaceKvCache>(BuildThroughFactory(model, kv, _disposables));
+            Assert.Equal(4, cache.Layout.MseBits);
+        }
+
+        var options = new ServerOptions { Model = "x.gguf", Device = "cpu", CacheTypeK = "tq8", CacheTypeV = "tq8", UsePaged = true };
+        Assert.Null(ServerStartup.PreLoadTurboQuantRefusal(options, model.Config));
+        Assert.Null(ServerStartup.PostLoadTurboQuantRefusal(options, model.Config, model));
+        var served = Assert.IsType<TurboQuantInPlaceKvCache>(BuildThroughFactory(model, ServerStartup.BuildKvConfig(options, out _), _disposables));
+        Assert.Equal(8, served.Layout.MseBits);
+    }
+
+    /// <summary>D7: tq4 carries a lower-precision warning on this host; tq8 and other hosts carry none; the wording claims no measured result.</summary>
+    [Fact]
+    public void QualityWarning_Tq4OnQwen4Exp_IsLoudAndNeutral()
+    {
+        string? w = TurboQuantKv.QualityWarning(Tq4, Q4eConfig());
+        Assert.NotNull(w);
+        Assert.Contains("lower-precision", w);
+        Assert.Contains("not been gated", w);
+        Assert.Null(TurboQuantKv.QualityWarning(Tq4 with { TurboQuantBits = 8 }, Q4eConfig()));
+        Assert.Null(TurboQuantKv.QualityWarning(Tq4, Q4eConfig() with { Architecture = Architecture.Llama }));
+        Assert.Null(TurboQuantKv.QualityWarning(KvCacheConfig.Default, Q4eConfig()));
     }
 }

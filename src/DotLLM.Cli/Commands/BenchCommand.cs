@@ -422,6 +422,8 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
                 vulkanDevice?.Dispose();
                 return 1;
             }
+            if (DotLLM.Server.TurboQuantKv.QualityWarning(benchKv, config) is { } tqWarn)
+                Console.Error.WriteLine(tqWarn);
             var tqFactory = DotLLM.Server.TurboQuantKv.CreateFactory(model, benchKv);
             kvFactory = size => tqFactory(config, size);
         }

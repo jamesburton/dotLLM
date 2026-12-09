@@ -195,8 +195,8 @@ public sealed class VulkanQwen4ExpTqTests : IDisposable
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         var rig = Rig(spvDir);
         Assert.True(UseTq(rig.Vk, bits));
-        Assert.False(((IModel)rig.Vk).SupportsInPlaceTurboQuant(new DotLLM.Core.Configuration.KvCacheConfig(DotLLM.Core.Configuration.KvCacheDType.TurboQuant, DotLLM.Core.Configuration.KvCacheDType.TurboQuant, TurboQuantBits: bits)),
-            "the user-facing capability stays off until step F1");
+        Assert.True(((IModel)rig.Vk).SupportsInPlaceTurboQuant(new DotLLM.Core.Configuration.KvCacheConfig(DotLLM.Core.Configuration.KvCacheDType.TurboQuant, DotLLM.Core.Configuration.KvCacheDType.TurboQuant, TurboQuantBits: bits)),
+            "the user-facing capability follows the configured codec (F1)");
         int V = rig.Config.VocabSize;
         var ids = Prompt(100, 5, V);
 

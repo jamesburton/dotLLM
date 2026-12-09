@@ -118,10 +118,20 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     /// <inheritdoc/>
     /// <remarks>
-    /// False until the in-place TurboQuant cache and its code-reading attention twins exist (steps V1/V2 of #2299). Nothing is built, no static is
-    /// touched and no format is chosen: a TurboQuant request is refused, never served by the F16 cache.
+    /// The codec constants (centroids, rotation signs) are the Engine's, which this project cannot see, so the caller (<c>TurboQuantKv.PrepareHost</c>) builds them and
+    /// calls <see cref="TryUseInPlaceTurboQuantKv"/> first; this answers whether that left the instance able to run <paramref name="kv"/> in place. No static is touched
+    /// and no other format is chosen: a request that cannot run is refused, never served by the F16 cache.
     /// </remarks>
-    public bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv) => false;
+    public bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv) => SupportsInPlaceTurboQuant(kv);
+
+    /// <inheritdoc/>
+    /// <remarks>True when this instance was configured for TurboQuant at the request's bit width (the twin set is built complete by <see cref="TryUseInPlaceTurboQuantKv"/>) and the request is eligible (#2299, flipped in F1).</remarks>
+    public bool SupportsInPlaceTurboQuant(KvCacheConfig kv)
+        => _kvStorageOverride == VulkanKvStorage.Tq && _tqConst is { } c && c.Layout.MseBits == kv.TurboQuantBits && TurboQuantInPlaceSupport.Eligible(kv, Config);
+
+    /// <inheritdoc/>
+    /// <remarks>The head's cache takes the trunk's codec when attached, so it runs in place exactly when the trunk does.</remarks>
+    public bool SupportsInPlaceTurboQuantMtp(KvCacheConfig kv) => SupportsInPlaceTurboQuant(kv);
 
     /// <summary>The codec constants of this instance's in-place TurboQuant K/V (#2299), or null when it is not configured for TurboQuant.</summary>
     private VulkanTqConstants? _tqConst;
@@ -137,7 +147,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// (<c>TurboQuantCodec</c>: <c>Centroids</c>, the K codec's and the V codec's <c>RotationSigns</c>, <c>InvSqrtD</c>); the Vulkan project does not depend on
     /// the Engine codec. Sets no process-wide static. Returns false, changing nothing observable, when the host cannot serve it (QSA disabled, head dim not
     /// a power of two at most 256, an odd KV head count, a missing SPIR-V blob). Call it before the first forward: it re-creates the default sequence state.
-    /// <para>The user-facing capability (<see cref="IModel.SupportsInPlaceTurboQuant"/>) stays false until step F1 of #2299 flips it.</para>
+    /// <para>This is what makes <see cref="IModel.SupportsInPlaceTurboQuant"/> answer true (flipped in F1 of #2299).</para>
     /// </summary>
     /// <param name="mseBits">Bits per coordinate (1..8).</param>
     /// <param name="centroids">The <c>2^mseBits</c> centroids, already scaled by 1/sqrt(d).</param>

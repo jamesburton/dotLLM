@@ -58,6 +58,21 @@ public static class TurboQuantKv
     }
 
     /// <summary>
+    /// The loud, neutral warning an accepted TurboQuant request on Qwen4-35B-A3B (<c>qwen4exp</c>) prints at startup (#2299, decision D7): TurboQuant KV is opt-in
+    /// there (F16 stays the default) and below 8 bits the quality has not been gated yet. Null for any other host or for 8 bits.
+    /// </summary>
+    /// <param name="kv">The accepted request.</param>
+    /// <param name="config">The model configuration.</param>
+    /// <returns>The warning text, or null.</returns>
+    public static string? QualityWarning(KvCacheConfig kv, ModelConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        if (!kv.IsTurboQuantAny || config.Architecture != Architecture.Qwen4Exp || kv.TurboQuantBits >= 8) return null;
+        return $"WARNING: TurboQuant KV at {kv.TurboQuantBits} bits per coordinate is a lower-precision KV format for {config.Architecture} (Qwen4-35B-A3B); " +
+               "its quality has not been gated yet (opt-in, F16 stays the default). Compare against F16 before relying on it; tq8 is the higher-precision choice. Tracked in #2299.";
+    }
+
+    /// <summary>
     /// The refusal decidable before the model loads: mixed formats, QJL on an explicit GPU, the cache window, the paged cache, the
     /// geometry, a draft model. Null when nothing is wrong yet; <see cref="PostLoadRefusal"/> then decides the rest.
     /// </summary>
@@ -119,7 +134,17 @@ public static class TurboQuantKv
         // The Qwen4Exp hosts (CPU, Vulkan, CUDA) prepare themselves per instance from the request (#2299): no static, no environment variable.
         if (model is IInPlaceTurboQuantPreparable preparable)
         {
-            if (kv.IsTurboQuantAny && TurboQuantInPlaceSupport.Eligible(kv, config)) preparable.TryPrepareInPlaceTurboQuantKv(kv);
+            if (kv.IsTurboQuantAny && TurboQuantInPlaceSupport.Eligible(kv, config))
+            {
+                // The Vulkan project cannot see the Engine codec: hand it the constants (idempotent for the same codec, throws once a different format is live).
+                if (model is DotLLM.Vulkan.VulkanQwen4ExpTransformerModel vq4e)
+                {
+                    var qk = new TurboQuantCodec(config.HeadDim, kv.TurboQuantBits, kv.TurboQuantSeed);
+                    var qv = new TurboQuantCodec(config.HeadDim, kv.TurboQuantBits, kv.TurboQuantSeed ^ TurboQuantCodec.VSeedMask);
+                    vq4e.TryUseInPlaceTurboQuantKv(qk.MseBits, qk.Centroids, qk.RotationSigns, qv.RotationSigns, qk.InvSqrtD);
+                }
+                preparable.TryPrepareInPlaceTurboQuantKv(kv);
+            }
             return;
         }
         if (model is not DotLLM.Vulkan.VulkanTransformerModel vk || !TurboQuantInPlaceSupport.Eligible(kv, config)) return;

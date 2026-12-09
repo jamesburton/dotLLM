@@ -131,10 +131,18 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
 
     /// <inheritdoc/>
     /// <remarks>
-    /// False until the code/norm K/V storage, its encode write and the code-reading attention loader exist (step U1 of #2299). Nothing is allocated and the
-    /// K/V format is not changed: a TurboQuant request is refused, never served by the F16 cache.
+    /// Prepares the per-instance TurboQuant K/V format (<see cref="PrepareTurboQuantKv"/>): no process-wide state, no environment variable. False (nothing changed)
+    /// for a host that cannot run it (not Qwen4Exp, Edge0, ineligible geometry or kernels missing): the request is refused, never served by the F16 cache.
     /// </remarks>
-    public bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv) => false;
+    public bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv) => PrepareTurboQuantKv(kv);
+
+    /// <inheritdoc/>
+    /// <remarks>True once this instance was prepared for exactly this request (same bits and seed) and can hold it (#2299, flipped in F1).</remarks>
+    public bool SupportsInPlaceTurboQuant(KvCacheConfig kv) => _q4eTq is { } t && t.Matches(kv) && CanRunTurboQuantKv(kv);
+
+    /// <inheritdoc/>
+    /// <remarks>The MTP head's cells take the trunk's codec, so the head runs in place exactly when the trunk does.</remarks>
+    public bool SupportsInPlaceTurboQuantMtp(KvCacheConfig kv) => SupportsInPlaceTurboQuant(kv);
 
     /// <summary>
     /// Sets this model's QSA K/V element format (<see langword="true"/> = Q8_0, <see langword="false"/> = F16) per instance (#2299), instead of reading

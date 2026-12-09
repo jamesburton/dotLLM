@@ -68,7 +68,7 @@ internal static class KvStorageCli
         "Q8_0 blocks in the paged CPU cache (pass f16 for BOTH K and V to keep F16 there). On the CUDA hybrid-dense model (Bonsai-2, Qwen3.5/3.6) " +
         "f32 means 'not given' (DOTLLM_HYBRID_KV applies) and quantized KV needs numKvHeads*headDim % 32 == 0. 'run' and 'bench' warn when the " +
         "model/backend cannot honour a format. TurboQuant (tq, tq1..tq8; pass the same value for -k and -v) is read in place, as codes plus " +
-        "norms with no decoded history, on the CPU, dense CUDA and Vulkan hosts for serve (--no-paged), run, chat and bench; hybrid, recurrent, MLA and pipeline hosts " +
+        "norms with no decoded history, on the CPU, dense CUDA and Vulkan hosts for serve (--no-paged), run, chat and bench, and on Qwen4-35B-A3B (qwen4exp) on CPU, CUDA and Vulkan (opt-in, F16 stays the default; serve needs no --no-paged there); other hybrid, recurrent, MLA and pipeline hosts " +
         "refuse it (#1887). The QJL form (trailing q) runs on the CPU only (#1894). Sizing: docs/CLI.md#kv-cache-sizing.";
 
     /// <summary>Help for <c>--cache-type-v</c> on run/chat/serve.</summary>

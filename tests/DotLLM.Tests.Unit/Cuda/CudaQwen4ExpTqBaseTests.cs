@@ -75,23 +75,26 @@ public sealed class CudaQwen4ExpTqBaseTests(ITestOutputHelper output)
     }
 
     [SkippableFact]
-    public void TurboQuant_IsStillRefused_AndChangesNothing()
+    public void TurboQuant_IsAccepted_AfterTheFlip_AndOtherRequestsStayRefused()
     {
         Q4eCudaEnv.SkipUnlessReady(out string ptx);
         using var rig = new Q4eCudaRig(Fixture());
         using var cuda = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Reference, out var g);
         using var _g = g;
         var tq4 = new KvCacheConfig(KvCacheDType.TurboQuant, KvCacheDType.TurboQuant, TurboQuantBits: 4);
-        string before = cuda.KvStorageLabel;
         DotLLM.Core.Models.IModel host = cuda;
-        Assert.False(cuda.TryPrepareInPlaceTurboQuantKv(tq4));
-        Assert.False(host.SupportsInPlaceTurboQuant(tq4));
-        Assert.False(host.SupportsInPlaceTurboQuantMtp(tq4));
+        Assert.False(host.SupportsInPlaceTurboQuant(tq4), "not prepared yet: the capability needs the per-instance format");
         Assert.True(host.NeverUsesPagedKv);
-        Assert.Contains("#1900", TurboQuantKv.PostLoadRefusal(tq4, null, KvCommand.Run, paged: false, rig.Config, cuda, false, false));
-        Assert.Contains("--no-paged", TurboQuantKv.PostLoadRefusal(tq4, null, KvCommand.Serve, paged: true, rig.Config, cuda, false, false));
-        Assert.Throws<NotSupportedException>(() => TurboQuantKv.CreateFactory(cuda, tq4));
-        Assert.Equal(before, cuda.KvStorageLabel);
+        // The shared pass prepares the host, then asks: accepted without --no-paged, MTP head included.
+        Assert.Null(TurboQuantKv.PostLoadRefusal(tq4, null, KvCommand.Serve, paged: true, rig.Config, cuda, false, mtpWillAttach: true));
+        Assert.True(cuda.TryPrepareInPlaceTurboQuantKv(tq4));
+        Assert.True(host.SupportsInPlaceTurboQuant(tq4));
+        Assert.True(host.SupportsInPlaceTurboQuantMtp(tq4));
+        Assert.True(cuda.Q4eTqActive);
+        Assert.False(host.SupportsInPlaceTurboQuant(tq4 with { TurboQuantUseQjl = true }));
+        Assert.False(host.SupportsInPlaceTurboQuant(new KvCacheConfig(KvCacheDType.TurboQuant, KvCacheDType.Q8_0, TurboQuantBits: 4)));
+        Assert.NotNull(TurboQuantKv.PostLoadRefusal(tq4 with { TurboQuantUseQjl = true }, null, KvCommand.Run, false, rig.Config, cuda, false, false));
+        Assert.NotNull(TurboQuantKv.CreateFactory(cuda, tq4));
     }
 
     /// <summary>The fixture on CUDA: 100 tokens through the dense-to-sparse crossing against the CPU oracle (see the Vulkan twin for the near-tie allowance).</summary>

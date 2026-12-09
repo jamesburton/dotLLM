@@ -1,3 +1,4 @@
+using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using DotLLM.Server;
 using DotLLM.Tests.Unit.Models.Qwen4Exp;
@@ -72,9 +73,13 @@ public sealed class VulkanQwen4ExpTqBaseTests
         finally { VulkanQwen4ExpTransformerModel.KvStorage = staticBefore; }
     }
 
-    /// <summary>TurboQuant is not a format of this step: the request is refused by the host rule, the capability is false, nothing is built or changed.</summary>
+    /// <summary>
+    /// F1 flip: <c>ConfigureKvStorage(Tq)</c> still refuses (TurboQuant arrives through the codec constants, never through a bare format switch), the capability is
+    /// false until the shared pass has prepared the instance, and then the request is accepted without <c>--no-paged</c>, MTP head included, and the factory builds
+    /// the Vulkan in-place cache. QJL and mixed pairs stay refused. Mutant: <c>PrepareHost</c> skips the Vulkan qwen4exp codec hand-off (fails the Null rows).
+    /// </summary>
     [SkippableFact]
-    public void TurboQuant_IsStillRefused_AndChangesNothing()
+    public void TurboQuant_IsAcceptedAfterPreparation_AndBareFormatSwitchStillRefuses()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var rig = new Q4eRig(Fixture(), spvDir);
@@ -85,14 +90,22 @@ public sealed class VulkanQwen4ExpTqBaseTests
         Assert.Equal(before, rig.Vk.InstanceKvStorage);
 
         DotLLM.Core.Models.IModel host = rig.Vk;
-        Assert.False(rig.Vk.TryPrepareInPlaceTurboQuantKv(tq4));
+        Assert.False(rig.Vk.TryPrepareInPlaceTurboQuantKv(tq4), "no codec constants handed over yet");
         Assert.False(host.SupportsInPlaceTurboQuant(tq4));
-        Assert.False(host.SupportsInPlaceTurboQuantMtp(tq4));
         Assert.True(host.NeverUsesPagedKv);
-        Assert.Contains("#1900", TurboQuantKv.PostLoadRefusal(tq4, null, KvCommand.Run, paged: false, rig.Config, rig.Vk, false, false));
-        Assert.Contains("--no-paged", TurboQuantKv.PostLoadRefusal(tq4, null, KvCommand.Serve, paged: true, rig.Config, rig.Vk, false, false));
-        Assert.Throws<NotSupportedException>(() => TurboQuantKv.CreateFactory(rig.Vk, tq4));
-        Assert.Equal(before, rig.Vk.InstanceKvStorage);
+        Assert.NotNull(TurboQuantKv.PostLoadRefusal(tq4 with { TurboQuantUseQjl = true }, null, KvCommand.Run, false, rig.Config, rig.Vk, false, false));
+
+        Assert.Null(TurboQuantKv.PostLoadRefusal(tq4, null, KvCommand.Serve, paged: true, rig.Config, rig.Vk, false, mtpWillAttach: true));
+        Assert.Equal(VulkanKvStorage.Tq, rig.Vk.InstanceKvStorage);
+        Assert.True(host.SupportsInPlaceTurboQuant(tq4));
+        Assert.True(host.SupportsInPlaceTurboQuantMtp(tq4));
+        Assert.False(host.SupportsInPlaceTurboQuant(tq4 with { TurboQuantBits = 3 }), "the instance holds 4 bits");
+        Assert.False(host.SupportsInPlaceTurboQuant(new KvCacheConfig(KvCacheDType.TurboQuant, KvCacheDType.Q8_0, TurboQuantBits: 4)));
+        IKvCache? seen = null;
+        TurboQuantKv.Observer = k => seen = k;
+        try { Assert.NotNull(TurboQuantKv.CreateFactory(rig.Vk, tq4)(rig.Config, 64)); } finally { TurboQuantKv.Observer = null; }
+        Assert.NotNull(seen);
+        (seen as IDisposable)?.Dispose();
     }
 
     /// <summary>

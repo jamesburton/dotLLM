@@ -653,20 +653,15 @@ public sealed unsafe class Qwen4ExpTqCpuTests : IDisposable
     // ---------------------------------------------------------------- capability seam
 
     /// <summary>
-    /// The user-facing refusal is unchanged (capability false by default); the test seam turns it on for an eligible request, and the shared factory then builds an
-    /// in-place cache (counted), never another cache. Mutant: the capability defaults to true / the factory falls through to a scratch cache.
+    /// F1 flip: the capability is true for an eligible request (no test seam any more), false for q8_0, a mixed pair and the default; the shared factory builds an
+    /// in-place cache (counted), never another cache. Mutant: the capability returns false again / the factory falls through to a scratch cache.
     /// </summary>
     [Fact]
-    public void Capability_IsOffByDefault_AndOnBehindTheSeam_AndTheFactoryBuildsTheInPlaceCache()
+    public void Capability_IsOnForEligibleRequests_AndTheFactoryBuildsTheInPlaceCache()
     {
         var (m, c) = Load("capability", withMtp: true);
         var tq4 = new KvCacheConfig(KvCacheDType.TurboQuant, KvCacheDType.TurboQuant, 0, TurboQuantBits: 4);
         IModel im = m;
-        Assert.False(im.SupportsInPlaceTurboQuant(tq4));
-        Assert.False(im.SupportsInPlaceTurboQuantMtp(tq4));
-        Assert.Throws<NotSupportedException>(() => TurboQuantKv.CreateFactory(m, tq4));
-
-        m.InPlaceTurboQuantEnabledForTest = true;
         Assert.True(im.SupportsInPlaceTurboQuant(tq4));
         Assert.True(im.SupportsInPlaceTurboQuantMtp(tq4));
         Assert.False(im.SupportsInPlaceTurboQuant(new KvCacheConfig(KvCacheDType.Q8_0, KvCacheDType.Q8_0)));

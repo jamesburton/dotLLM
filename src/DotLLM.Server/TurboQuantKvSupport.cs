@@ -141,7 +141,7 @@ public static class TurboQuantKvSupport
             if (!qjlScratch)
                 return Refuse(Gap.Host, $"TurboQuant KV does not run in place on this {ctx.Config?.Architecture.ToString() ?? "loaded"} " +
                     $"{(ctx.Backend == KvBackendKind.Unknown ? "" : ctx.Backend.ToString().ToLowerInvariant() + " ")}host: its attention arms have no TurboQuant twin " +
-                    "(hybrid, recurrent, Qwen4Exp and pipeline hosts) or a kernel it needs is not loaded");
+                    "(hybrid, recurrent and pipeline hosts) or a kernel it needs is not loaded");
         }
         return null;
     }
@@ -156,13 +156,12 @@ public static class TurboQuantKvSupport
         => config.Architecture == Architecture.Qwen4Exp;
 
     /// <summary>
-    /// Whether the architecture's hosts run TurboQuant KV in place today, as far as the pre-load pass may assume it. <b>False until the
-    /// backend steps of #2299 land and the flip step (F1) returns true here</b>: the pre-load pass then stops asking for <c>--no-paged</c> on a host that has no
-    /// pool, and not before (a request that would be refused after the load must be refused before it).
+    /// Whether the architecture's hosts run TurboQuant KV in place, as far as the pre-load pass may assume it: Qwen4Exp on CPU, CUDA and Vulkan since the flip
+    /// step (F1) of #2299, so the pre-load pass does not ask for <c>--no-paged</c> on a host that has no pool. Every other architecture is decided after the load.
     /// </summary>
     /// <param name="config">The model configuration.</param>
     /// <returns>Whether the pre-load pass may treat the host as running the request in place.</returns>
-    public static bool ArchitectureRunsInPlace(ModelConfig config) => false;
+    public static bool ArchitectureRunsInPlace(ModelConfig config) => config.Architecture == Architecture.Qwen4Exp;
 
     /// <summary>The refusal for two TurboQuant sides whose bit width or QJL flag differ (a mixed format, #1887 step 6).</summary>
     /// <param name="keyText">The K flag as given (e.g. <c>tq3</c>).</param>
