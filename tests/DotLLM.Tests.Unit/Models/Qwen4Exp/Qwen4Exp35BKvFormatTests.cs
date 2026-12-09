@@ -13,7 +13,7 @@ namespace DotLLM.Tests.Unit.Models.Qwen4Exp;
 /// one model load, so every arm sees the same weights, kernels and per-process speed state. Arms: F32 (the pre-P1 default, control), F16 (the default since
 /// P1), F16 with one gather KV split (a pure summation-order change: the noise band the F16-vs-F32 delta must be compared with, #898) and Q8_0.
 /// Datasets: wiki-c256 (8 x 256, 32-row forwards), the 8K chunk in 128-row forwards (QSA selects past 2051 tokens) and the same chunk in 512-row
-/// forwards (the pp512 geometry). Heavy: a 35 GB model, ~1 h for every arm; <c>DOTLLM_Q4E_KV_ARMS</c> (comma list of the arms in <see cref="Arm"/>) and
+/// forwards (the pp512 geometry). Heavy: a 35 GB model, ~1 h for every arm; <c>DOTLLM_Q4E_KV_ARMS</c> (comma list of the arms in <see cref="Arm"/>, plus the TurboQuant arms tq8, tq4 and the control tq8mut, a fresh model each, #2299) and
 /// <c>DOTLLM_Q4E_KV_SETS</c> (c256, 8k, 8k512) narrow it.
 /// </summary>
 [Collection(QwenMoeVulkanSwitchCollection.Name)]
@@ -31,6 +31,12 @@ public sealed class Qwen4Exp35BKvFormatTests
         VulkanQwen4ExpQsa.SplitsOverride = arm == "f16s1" ? 1 : 0;
         DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlash = arm switch { "f16g" or "f16s1" => 0, "f16sp" => 2, "f16t32" => 4, "q8sp" => 2, _ => 1 };
     }
+
+    // #2299 M1a: TurboQuant arms "tq8" / "tq4" (MSE stage, in place, the default seed of KvCacheConfig) and "tq8mut" (control: V signs = K signs).
+    private const ulong TqSeed = 0x5DEECE66DUL;
+    private const double TqSanityBound = 0.10;
+    private static bool IsTq(string arm) => arm.StartsWith("tq", StringComparison.Ordinal);
+    private static int TqBits(string arm) => arm[2] - '0';
 
     private readonly ITestOutputHelper _output;
     public Qwen4Exp35BKvFormatTests(ITestOutputHelper output) => _output = output;
@@ -63,51 +69,88 @@ public sealed class Qwen4Exp35BKvFormatTests
         var oldKv = VulkanQwen4ExpTransformerModel.KvStorage;
         int oldSplits = VulkanQwen4ExpQsa.SplitsOverride, oldDense = DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlash;
         using var device = VulkanDevice.Create();
-        using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
-        Assert.True(vk.TrySetAllRowLogitsLimit(512), "all-row logits of a 512-row sub-chunk");
         double gate = Qwen4Exp35BRealModelTests.VulkanGateFactor * Qwen4Exp35BRealModelTests.NoiseFloorKl;
         var failures = new List<string>();
         var table = new List<string>();
-        try
+
+        void RunArm(VulkanQwen4ExpTransformerModel vk, string arm, bool tq)
         {
-            foreach (string arm in arms)
+            long perToken, kvOnly;
+            if (tq)
+            {
+                var layout = new DotLLM.Core.Attention.TurboQuantLayout(cfg.HeadDim, cfg.NumKvHeads, TqBits(arm), DotLLM.Core.Attention.TurboQuantLayout.DefaultNorm);
+                perToken = vk.InstanceKvBytesPerToken;
+                kvOnly = Qwen4ExpResidencyPlan.KvBytes(cfg, 4096, VulkanQwen4ExpTransformerModel.KvElementBytes(VulkanKvStorage.Tq, layout)) / 4096;
+                Assert.Equal(VulkanKvStorage.Tq, vk.InstanceKvStorage);
+            }
+            else
             {
                 Arm(arm);
                 vk.RebuildDefaultStateForTest();
                 Assert.Equal(VulkanQwen4ExpTransformerModel.KvStorage, vk.DefaultStateKvStorage);
-                long perToken = VulkanQwen4ExpTransformerModel.KvBytesPerToken(cfg);
-                long kvOnly = Qwen4ExpResidencyPlan.KvBytes(cfg, 4096, VulkanQwen4ExpTransformerModel.KvElementBytes(VulkanQwen4ExpTransformerModel.KvStorage)) / 4096;
-                foreach (string set in sets)
+                perToken = VulkanQwen4ExpTransformerModel.KvBytesPerToken(cfg);
+                kvOnly = Qwen4ExpResidencyPlan.KvBytes(cfg, 4096, VulkanQwen4ExpTransformerModel.KvElementBytes(VulkanQwen4ExpTransformerModel.KvStorage)) / 4096;
+            }
+            foreach (string set in sets)
+            {
+                (string file, int chunks, int sub) = set switch
                 {
-                    (string file, int chunks, int sub) = set switch
-                    {
-                        "c256" => ("wiki-c256.kld", int.MaxValue, 32),
-                        "8k" => ("wiki-c8192.kld", 1, 128),
-                        "8k512" => ("wiki-c8192.kld", 1, 512),
-                        _ => throw new ArgumentException($"unknown set {set}"),
-                    };
-                    if (!File.Exists(Path.Combine(Qwen4Exp35BRealModelTests.OracleDir, file))) { _output.WriteLine($"{arm}/{set}: oracle {file} missing, skipped"); continue; }
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
-                    // Routing guard (the "QSA mask ignored" mutant): the dense flash kernel may serve exactly the QSA-layer recordings of forwards that end
-                    // at or below the dense limit; a forward that reaches the sparse regime must keep the indexer's selection (gather kernel).
-                    long dense0 = vk.Qsa.QsaKernels.DenseFlashDispatches, expectDense = 0;
-                    int qsaLayers = vk.Qsa.Ordinal.Count(o => o >= 0);
-                    bool denseOn = VulkanQwen4ExpTransformerModel.KvStorage != VulkanKvStorage.F32 && DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlash > 0;
-                    var s = Qwen4Exp35BRealModelTests.Score((ids, at) =>
-                    {
-                        if (at == 0) vk.ResetSequenceState();
-                        if (denseOn && ids.Length >= DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlashMinQueries && at + ids.Length <= vk.Qsa.DenseLimit) expectDense += qsaLayers;
-                        using var t = vk.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
-                        return Rows(t, ids.Length, cfg.VocabSize);
-                    }, cfg.VocabSize, file, chunks, sub);
-                    long denseRan = vk.Qsa.QsaKernels.DenseFlashDispatches - dense0;
-                    if (denseRan != expectDense) failures.Add($"{arm}/{set}: dense flash ran {denseRan} times, expected {expectDense} (routing past the QSA dense limit?)");
-                    string line = $"| {arm} | {set} | {s.MeanKl:F5} | {s.MaxKl:F3} | {s.Top1:P2} | {s.N} | {kvOnly} | {perToken} | {sw.Elapsed.TotalSeconds:F0}s |";
-                    table.Add(line);
-                    _output.WriteLine(line);
-                    if (s.MeanKl >= gate) failures.Add($"{arm}/{set}: mean KL {s.MeanKl:E3} >= gate {gate:E3}");
-                    if (s.Top1 <= 0.9) failures.Add($"{arm}/{set}: top-1 {s.Top1:P1}");
-                }
+                    "c256" => ("wiki-c256.kld", int.MaxValue, 32),
+                    "8k" => ("wiki-c8192.kld", 1, 128),
+                    "8k512" => ("wiki-c8192.kld", 1, 512),
+                    _ => throw new ArgumentException($"unknown set {set}"),
+                };
+                if (!File.Exists(Path.Combine(Qwen4Exp35BRealModelTests.OracleDir, file))) { _output.WriteLine($"{arm}/{set}: oracle {file} missing, skipped"); continue; }
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                // Routing guard (the "QSA mask ignored" mutant): the dense flash kernel may serve exactly the QSA-layer recordings of forwards that end
+                // at or below the dense limit; a forward that reaches the sparse regime must keep the indexer's selection (gather kernel).
+                // Not applied to TurboQuant arms (their dense twin is a different dispatch; the sparse gather is exercised by the 8k set).
+                long dense0 = vk.Qsa.QsaKernels.DenseFlashDispatches, expectDense = 0;
+                int qsaLayers = vk.Qsa.Ordinal.Count(o => o >= 0);
+                bool denseOn = !tq && VulkanQwen4ExpTransformerModel.KvStorage != VulkanKvStorage.F32 && DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlash > 0;
+                var s = Qwen4Exp35BRealModelTests.Score((ids, at) =>
+                {
+                    if (at == 0) vk.ResetSequenceState();
+                    if (denseOn && ids.Length >= DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlashMinQueries && at + ids.Length <= vk.Qsa.DenseLimit) expectDense += qsaLayers;
+                    using var t = vk.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
+                    return Rows(t, ids.Length, cfg.VocabSize);
+                }, cfg.VocabSize, file, chunks, sub);
+                long denseRan = vk.Qsa.QsaKernels.DenseFlashDispatches - dense0;
+                if (!tq && denseRan != expectDense) failures.Add($"{arm}/{set}: dense flash ran {denseRan} times, expected {expectDense} (routing past the QSA dense limit?)");
+                string line = $"| {arm} | {set} | {s.MeanKl:F5} | {s.MaxKl:F3} | {s.Top1:P2} | {s.N} | {kvOnly} | {perToken} | {sw.Elapsed.TotalSeconds:F0}s |";
+                table.Add(line);
+                _output.WriteLine(line);
+                // tq8 is gated like every other format. tq4 ships opt-in with a warning whatever it measures (user decision D7, #2299): it is REPORTED, and only
+                // finiteness plus a loose sanity bound is asserted so a broken codec still fails. The mutant control (tq8mut: V signs = K signs) is reported only.
+                if (arm == "tq8mut") continue;
+                double bound = arm == "tq4" ? TqSanityBound : gate;
+                if (!double.IsFinite(s.MeanKl) || s.MeanKl >= bound) failures.Add($"{arm}/{set}: mean KL {s.MeanKl:E3} >= bound {bound:E3}");
+                if (arm != "tq4" && s.Top1 <= 0.9) failures.Add($"{arm}/{set}: top-1 {s.Top1:P1}");
+            }
+        }
+
+        try
+        {
+            var plain = arms.Where(a => !IsTq(a)).ToArray();
+            if (plain.Length > 0)
+            {
+                using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
+                Assert.True(vk.TrySetAllRowLogitsLimit(512), "all-row logits of a 512-row sub-chunk");
+                foreach (string arm in plain) RunArm(vk, arm, tq: false);
+            }
+            // TurboQuant arms: a fresh model per arm, sized for its bit width. The format cannot change once a state or forward is live, and the plain
+            // model above is disposed first so two 35 GB loads never coexist.
+            foreach (string arm in arms.Where(IsTq))
+            {
+                int bits = TqBits(arm);
+                using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir, bits);
+                Assert.True(vk.TrySetAllRowLogitsLimit(512), "all-row logits of a 512-row sub-chunk");
+                var k = new DotLLM.Engine.KvCache.Codecs.TurboQuantCodec(cfg.HeadDim, bits, TqSeed);
+                var v = new DotLLM.Engine.KvCache.Codecs.TurboQuantCodec(cfg.HeadDim, bits, TqSeed ^ DotLLM.Engine.KvCache.Codecs.TurboQuantCodec.VSeedMask);
+                // Control arm: V rotated with the K signs. A KL that does not rise would prove the gate cannot see a V sign mix-up.
+                var signsV = arm == "tq8mut" ? k.RotationSigns : v.RotationSigns;
+                Assert.True(vk.TryUseInPlaceTurboQuantKv(k.MseBits, k.Centroids, k.RotationSigns, signsV, k.InvSqrtD, seed: TqSeed), "TurboQuant in place on this host");
+                RunArm(vk, arm, tq: true);
             }
         }
         finally
