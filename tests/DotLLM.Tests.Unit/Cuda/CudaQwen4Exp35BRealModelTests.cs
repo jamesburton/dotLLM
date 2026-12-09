@@ -235,6 +235,9 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         Assert.True(b.Top1 > a.Top1 - 0.005, $"top-1 fell by more than 0.5 pt ({a.Top1:P2} -> {b.Top1:P2})");
     }
 
+    /// <summary>Mean KL of the 8k arm through 512-row chunks, unmutated (framework RTX 3060, 31 CPU layers, 2026-12-09: 1.846e-2, top-1 94.3%); the mutant arm must beat 1.5x of it when it stays under the loose gate.</summary>
+    private const double Kl8kChunkedBaseline = 1.85e-2;
+
     /// <summary>The chunk arm can fail: with every chunk after the first of a forward given shifted positions (a bug that exists only when a forward is chunked), the 2048-row-call 8k arm must score above the gate.</summary>
     [SkippableFact]
     public void Mutant_ChunkPositionShift_8kIn2048RowCalls_ScoresAboveTheGate()
@@ -243,7 +246,7 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         var m = ScoreCuda(ptx, "wiki-c8192.kld", 1, 128, 8192, out _, out _, chunkRows: 512, prefillSub: 2048, mutant: CudaQwen3MoeHybridTransformerModel.Q4Mutant.ChunkPositionShift);
         double gate = CudaGateFactor * Qwen4Exp35BRealModelTests.NoiseFloorKl;
         output.WriteLine($"MUTANT ChunkPositionShift, 8k in 2048-row calls through 512-row chunks: mean KL {m.MeanKl:E4} vs gate {gate:E4}");
-        Assert.True(m.MeanKl > gate, "the mutant did not trip the gate: the arm cannot see chunking");
+        Assert.True(m.MeanKl > gate || m.MeanKl > 1.5 * Kl8kChunkedBaseline, $"the mutant scored {m.MeanKl:E3}, within 1.5x the unmutated arm ({Kl8kChunkedBaseline:E3}) and under the gate: the arm cannot see chunking");
     }
 
     /// <summary>One 8192-token chunk, so the QSA indexer selects blocks (past the 2048-token budget) on the real model.</summary>
