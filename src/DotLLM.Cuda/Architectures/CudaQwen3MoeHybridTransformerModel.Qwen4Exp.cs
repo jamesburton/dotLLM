@@ -87,7 +87,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
 
     /// <summary>
     /// Rows per chunk for a forward of <paramref name="tokens"/> rows. An explicit setting is used as given. Otherwise the chunk is <see cref="Q4AutoChunkMax"/> where the scratch fits (admission
-    /// leaves the reserve plus <see cref="Q4AutoChunkHeadroomBytes"/> free), else halves toward <see cref="Q4AutoChunkFloor"/>; it is chosen once, on the first forward longer than the floor,
+    /// leaves the reserve plus <see cref="Q4AutoChunkHeadroomBytes"/> free), else halves toward <see cref="Q4AutoChunkFloor"/>; it is chosen once, on the first forward longer than 512 rows,
     /// logged, and its scratch allocated up front, so later forwards neither re-decide nor grow.
     /// </summary>
     private int ResolveQ4Chunk(int tokens)
