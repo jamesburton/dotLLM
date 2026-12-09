@@ -526,6 +526,20 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     }
 
     /// <summary>
+    /// The hint-aware forward under an optional LoRA adapter (#2315): without this override <see cref="IModel"/>'s default drops the hint once
+    /// an adapter is present, so a LoRA prefill would return up to <see cref="MaxAllRowLogitsLength"/> rows instead of one and a verify
+    /// forward would not state that it wants every row.
+    /// </summary>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
+                           ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly)
+    {
+        if (mtpState is not null) return ((IModel)this).Forward(tokenIds, positions, deviceId, kvCache, adapter, mtpState);
+        _lastLogitsOnly = lastTokenLogitsOnly;
+        try { return Forward(tokenIds, positions, deviceId, kvCache, adapter); }
+        finally { _lastLogitsOnly = false; }
+    }
+
+    /// <summary>
     /// Power of two the F16 residual stream is carried at on architectures whose residual nears the F16 range (Flint, #1191):
     /// default 1/8 (<c>DOTLLM_CUDA_RESIDUAL_SCALE</c>; 1 disables it for A/B). Exact: every residual read is an RMSNorm.
     /// </summary>
