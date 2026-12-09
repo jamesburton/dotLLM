@@ -34,6 +34,7 @@ public sealed unsafe class TurboQuantInPlaceKvCache : ITurboQuantKvCache
     private readonly int _codeBytes;     // meaningful code bytes per vector (<= CodeUintsPerVec * 4)
     private readonly int _vecBytes;      // CodeUintsPerVec * 4
     private readonly int _maxSeqLen;
+    private readonly ulong _seed;
     private int _currentLength;
     private bool _disposed;
     private long _normSaturations;
@@ -105,6 +106,7 @@ public sealed unsafe class TurboQuantInPlaceKvCache : ITurboQuantKvCache
 
         _layout = new TurboQuantLayout(headDim, numKvHeads, bits, normFormat ?? TurboQuantLayout.DefaultNorm);
         _numLayers = numLayers;
+        _seed = seed;
         _stride = numKvHeads * headDim;
         _maxSeqLen = maxSeqLen;
         _codecK = new TurboQuantCodec(headDim, bits, seed);
@@ -127,6 +129,37 @@ public sealed unsafe class TurboQuantInPlaceKvCache : ITurboQuantKvCache
             _keyNorms[i] = AllocZeroed(normBytes);
             _valueNorms[i] = AllocZeroed(normBytes);
         }
+    }
+
+    /// <inheritdoc/>
+    public int LayerCount => _numLayers;
+
+    /// <inheritdoc/>
+    public ITurboQuantKvCache CreateCompanion(int numLayers, int maxSeqLen)
+        => new TurboQuantInPlaceKvCache(numLayers, _layout.NumKvHeads, _layout.HeadDim, maxSeqLen, _layout.MseBits, _seed, _layout.Norm);
+
+    /// <inheritdoc/>
+    public void CopyPrefixFrom(ITurboQuantKvCache source, int rows)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        if (!((ITurboQuantKvCache)this).HasSameCodec(source))
+            throw new InvalidOperationException(
+                "The source cache stores codes from another codec (bits, norm format or seed differ): a raw copy would decode to garbage.");
+        if ((uint)rows > (uint)_maxSeqLen || rows > source.CurrentLength)
+            throw new ArgumentOutOfRangeException(nameof(rows), $"{rows} positions do not fit (capacity {_maxSeqLen}, source holds {source.CurrentLength}).");
+        long codeBytes = (long)rows * _layout.NumKvHeads * _vecBytes;
+        long normBytes = (long)rows * _layout.NumKvHeads * _layout.NormBytes;
+        if (source.LayerCount != _numLayers)
+            throw new ArgumentException($"Layer counts differ ({_numLayers} here, {source.LayerCount} in the source).", nameof(source));
+        int layers = _numLayers;
+        for (int l = 0; l < layers; l++)
+        {
+            Buffer.MemoryCopy((void*)source.GetQuantizedKeysPtr(l), (void*)_keyCodes[l], codeBytes, codeBytes);
+            Buffer.MemoryCopy((void*)source.GetQuantizedValuesPtr(l), (void*)_valueCodes[l], codeBytes, codeBytes);
+            Buffer.MemoryCopy((void*)source.GetKeyNormsPtr(l), (void*)_keyNorms[l], normBytes, normBytes);
+            Buffer.MemoryCopy((void*)source.GetValueNormsPtr(l), (void*)_valueNorms[l], normBytes, normBytes);
+        }
+        _currentLength = rows;
     }
 
     private static nint AllocZeroed(nuint bytes)
