@@ -24,6 +24,15 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// <summary>Applies a runtime LoRA adapter (#2108, #2121): experts, GDN, attention and the shared expert; a target with no hook is refused.</summary>
     public bool SupportsRuntimeLora => true;
 
+    /// <inheritdoc/>
+    /// <remarks>
+    /// #2290: every multi-row <c>Forward(..., adapter)</c> applies the adapter to all returned rows, and a rejected round restores <see cref="CheckpointRecurrentState"/>
+    /// (GDN state + conv windows, and on qwen4exp the indexers' partial-block tails and counts and the n-gram state; the KV rows are the caller's rollback) before replaying the
+    /// accepted prefix through the same adapter-carrying forward. Shared by qwen35moe, qwen4exp and Edge0 (Edge0's MoE sites refuse an adapter by name). Covered by
+    /// <c>CudaQwen4ExpSpeculationTests</c> and the qwen35moe case there.
+    /// </remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => true;
+
     /// <summary>Test seam: a deliberately wrong delta (mutants); <see cref="CudaMoeLoraHook.Mutant.None"/> in production.</summary>
     internal CudaMoeLoraHook.Mutant LoraMutation { get; set; }
 
@@ -43,7 +52,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
         ILoraAdapter? adapter, bool lastTokenLogitsOnly)
     {
-        if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly);
+        if (adapter is null || (AdapterOnSingleRowOnlyMutant && tokenIds.Length > 1)) return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly);
         ObjectDisposedException.ThrowIf(_disposed, this);
         RequireAdapterAcceptable(adapter);   // before any device work or state change (cached per adapter)
         // #2131 / #2168: a zero-scale adapter adds exactly nothing, so it takes the un-adapted path (for qwen4exp: the MoE grouped / bucketed kernels, whose summation order

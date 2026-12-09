@@ -57,6 +57,22 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         Q8WrongScaleIndex,
         /// <summary>Q8_0 K/V (#2254): the attention kernel dequantises a V block with K's scale.</summary>
         Q8VReadsKScale,
+        /// <summary>TurboQuant K/V (#2299): the output rotation runs after the sigmoid gate instead of before it.</summary>
+        TqRotateOAfterGate,
+        /// <summary>TurboQuant K/V (#2299): the output rotation is skipped.</summary>
+        TqSkipRotateO,
+        /// <summary>TurboQuant K/V (#2299): the query rotation is skipped.</summary>
+        TqSkipRotateQ,
+        /// <summary>TurboQuant K/V (#2299): the query is rotated with the V signs.</summary>
+        TqRotateQWithVSigns,
+        /// <summary>TurboQuant K/V (#2299): the output is rotated back with the K signs.</summary>
+        TqRotateOWithKSigns,
+        /// <summary>TurboQuant K/V (#2299): K is encoded from a copy taken BEFORE the k_proj LoRA delta.</summary>
+        TqEncodeBeforeKLora,
+        /// <summary>TurboQuant MTP head (#2299): the head's K cells are encoded with the V signs.</summary>
+        TqMtpHeadKSignsAreV,
+        /// <summary>TurboQuant MTP head (#2299): a rewritten cell keeps its old norm (only the codes are rewritten).</summary>
+        TqMtpKeepOldNorm,
     }
 
     /// <summary>Test seam, see <see cref="Q4Mutant"/>.</summary>
@@ -83,6 +99,49 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     }
 
     /// <summary>
+    /// Whether a qwen4exp load runs Q8_0 K/V (#2309): the CLI request when one was given, else the legacy <c>DOTLLM_CUDA_QWEN4EXP_KV</c>. A request is attached to the
+    /// offload options by <c>DeviceModelLoader</c> only when a <c>--cache-type-k/-v</c> flag was given, so a non-null non-TurboQuant request IS the flag and wins over the
+    /// environment variable (which is then not even parsed: an invalid legacy value must not fail a run the flag fully decides). Q8_0 on both sides is Q8_0; any other
+    /// non-TurboQuant request is F16. A TurboQuant request keeps the environment's initial format (<c>PrepareTurboQuantKv</c> replaces it).
+    /// </summary>
+    /// <param name="kvRequest">The request on <see cref="MoeOffloadOptions.KvRequest"/>, or null when no flag was given.</param>
+    /// <returns>True for Q8_0 K/V.</returns>
+    internal static bool Q4eKvQ8For(KvCacheConfig? kvRequest)
+        => kvRequest is { IsTurboQuantAny: false } kv
+            ? kv.KeyDType == KvCacheDType.Q8_0 && kv.ValueDType == KvCacheDType.Q8_0
+            : Q4eKvQ8FromEnvironment();
+
+    /// <summary>
+    /// Checks a <c>--cache-type-k/-v</c> request against the format THIS instance runs (#2309), replacing the static <see cref="ValidateKvStorage"/> for a Qwen4Exp host (which
+    /// refused every non-F16 request outright): an unquantized request (<see cref="KvCacheDType.F32"/> both sides, the F16 / unset case) is always fine, because the legacy environment
+    /// variable may legitimately have selected Q8_0 for a run with no flag; a Q8_0 request needs an instance that runs Q8_0 (the load plan / <c>ConfigureKvStorage</c> put it there);
+    /// anything else (a mixed pair, q4_0, a window) is refused with the reason.
+    /// </summary>
+    /// <param name="key">Requested K format.</param>
+    /// <param name="value">Requested V format.</param>
+    /// <param name="cacheWindow">Requested mixed-precision window.</param>
+    /// <exception cref="NotSupportedException">The request is not what this instance stores.</exception>
+    public void ValidateKvRequest(KvCacheDType key, KvCacheDType value, int cacheWindow = 0)
+    {
+        if (Config.Architecture != Architecture.Qwen4Exp || _edge0 is not null)
+        {
+            ValidateKvStorage(key, value, cacheWindow);
+            return;
+        }
+        if (cacheWindow != 0)
+            throw new NotSupportedException("CUDA Qwen4-35B-A3B has no mixed-precision cache window (--cache-window); its K/V is one format, F16 or Q8_0.");
+        if (key == KvCacheDType.F32 && value == KvCacheDType.F32) return;
+        if (key == KvCacheDType.Q8_0 && value == KvCacheDType.Q8_0)
+        {
+            if (!_q4eKvQ8)
+                throw new NotSupportedException("--cache-type-k/-v q8_0 was requested but this CUDA qwen4exp instance runs F16 K/V; the format is fixed at load (pass the flags to the loader) or by ConfigureKvStorage(true) before first use.");
+            return;
+        }
+        throw new NotSupportedException(
+            $"CUDA Qwen4-35B-A3B stores K/V as F16 or q8_0 on both sides; got K={key}, V={value}. Pass --cache-type-k and --cache-type-v together as q8_0 (or f16).");
+    }
+
+    /// <summary>
     /// Selects the QSA K/V format (<see langword="true"/> = Q8_0). Frees any allocated K/V storage (the next cached forward re-allocates it in the new format),
     /// so call it between sequences; tests use it to score both formats in one process.
     /// </summary>
@@ -91,11 +150,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         get => _q4eKvQ8;
         set
         {
-            if (value == _q4eKvQ8) return;
+            if (value == _q4eKvQ8 && _q4eTq is null) return;
             if (value && (_q4 is null || !_kernels.HasQwen4ExpQ8Kv)) throw new NotSupportedException("Q8_0 K/V needs qwen4exp.ptx with q4e_qsa_attention_q8 / q4e_quant_q8_kv (rebuild native/ptx).");
             _context.MakeCurrent();
             _stream.Synchronize();
             FreeF16KvStorage(_f16KCache, _f16VCache);
+            FreeTqKvNorms();
+            _q4eTq?.Dispose(); _q4eTq = null;   // an explicit F16 / Q8_0 format replaces a TurboQuant one (the TurboQuant request goes through PrepareTurboQuantKv)
             _f16KCache = null; _f16VCache = null;
             _f16CacheMaxSeqLen = 0; _f16CacheCurrentLength = 0;
             _lastForwardKvCache = null;
@@ -105,11 +166,67 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
 
     internal bool Q8KvAvailableForTest => _kernels.HasQwen4ExpQ8Kv;
 
+    /// <summary>Qwen4Exp's host owns its K/V storage (a model-owned device cache) and never uses the engine's paged pool (#2299).</summary>
+    public bool NeverUsesPagedKv => NeverUsesPagedKvFor(Config);
+
+    /// <summary>Only the Qwen4Exp configuration of this class is a never-paged host (#2299); the Qwen3.5-MoE hybrid it also serves keeps the default.</summary>
+    internal static bool NeverUsesPagedKvFor(ModelConfig config) => config.Architecture == Architecture.Qwen4Exp;
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Prepares the per-instance TurboQuant K/V format (<see cref="PrepareTurboQuantKv"/>): no process-wide state, no environment variable. False (nothing changed)
+    /// for a host that cannot run it (not Qwen4Exp, Edge0, ineligible geometry or kernels missing): the request is refused, never served by the F16 cache.
+    /// </remarks>
+    public bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv) => PrepareTurboQuantKv(kv);
+
+    /// <inheritdoc/>
+    /// <remarks>True once this instance was prepared for exactly this request (same bits and seed) and can hold it (#2299, flipped in F1).</remarks>
+    public bool SupportsInPlaceTurboQuant(KvCacheConfig kv) => _q4eTq is { } t && t.Matches(kv) && CanRunTurboQuantKv(kv);
+
+    /// <inheritdoc/>
+    /// <remarks>The MTP head's cells take the trunk's codec, so the head runs in place exactly when the trunk does.</remarks>
+    public bool SupportsInPlaceTurboQuantMtp(KvCacheConfig kv) => SupportsInPlaceTurboQuant(kv);
+
+    /// <inheritdoc/>
+    public bool IsEdge0Host => _edge0 is not null;
+
+    /// <summary>
+    /// Sets this model's QSA K/V element format (<see langword="true"/> = Q8_0, <see langword="false"/> = F16) per instance (#2299), instead of reading
+    /// <c>DOTLLM_CUDA_QWEN4EXP_KV</c> once at load: a request can choose its format and one process can hold two models in two formats. Frees any
+    /// allocated K/V storage (the next cached forward re-allocates it), so call it between sequences. The environment variable keeps selecting the initial
+    /// format of a model that is never configured. TurboQuant is not a format of this method (U1 of #2299).
+    /// </summary>
+    /// <param name="q8_0">True for Q8_0 K/V, false for F16.</param>
+    /// <exception cref="NotSupportedException">The model is not a Qwen4Exp host, or the Q8_0 kernels are not loaded.</exception>
+    public void ConfigureKvStorage(bool q8_0)
+    {
+        if (Config.Architecture != Architecture.Qwen4Exp)
+            throw new NotSupportedException("A per-instance QSA K/V format applies to the Qwen4Exp host only.");
+        if (q8_0 == _q4eKvQ8 && _q4eTq is null) return;   // same format: idempotent, safe after use
+        if (KvInUse)
+            throw new InvalidOperationException(
+                $"This qwen4exp model already runs in {KvStorageLabel} K/V (a cache handle was handed out or K/V is allocated); it cannot switch to {(q8_0 ? "q8_0" : "f16")}. " +
+                "Configure the format right after the load, before the first cache or forward.");
+        Q4eKvQ8 = q8_0;
+    }
+
+    /// <summary>KV cache handles handed to callers by <c>CreateKvCache</c>; a handle fixes the K/V format of the model that made it.</summary>
+    private int _kvHandlesHandedOut;
+
+    /// <summary>True once this instance's K/V format is fixed: storage allocated, a cache handle handed out, or a TurboQuant MTP state alive (#2299).</summary>
+    private bool KvInUse => _f16KCache is not null || _kvHandlesHandedOut > 0 || _mtpTqStatesLive > 0;
+
+    /// <summary>The QSA K/V element format of this instance: <c>f16</c> or <c>q8_0</c> (what <see cref="ConfigureKvStorage"/> / the environment selected).</summary>
+    public string KvStorageLabel => _q4eKvQ8 ? "q8_0" : "f16";
+
     /// <summary>Bytes of one K or V row of <paramref name="kvElems"/> elements in the current K/V format.</summary>
-    private long KvRowBytes(int kvElems) => _q4eKvQ8 ? CudaKernels.Q8KvRowBytes(kvElems) : (long)kvElems * sizeof(ushort);
+    private long KvRowBytes(int kvElems) => _q4eTq is { } tq ? tq.RowBytes : _q4eKvQ8 ? CudaKernels.Q8KvRowBytes(kvElems) : (long)kvElems * sizeof(ushort);
 
     /// <summary>Device bytes of one position of K plus V across every QSA layer in the current format (the PR table's "K/V bytes per token").</summary>
     internal long KvBytesPerToken => 2L * _attentionLayerCount * KvRowBytes(Config.NumKvHeads * Config.HeadDim);
+
+    /// <summary><see cref="KvBytesPerToken"/> for the startup summary (#2309): 10,880 for Q8_0 and 20,480 for F16 on the released model (10 QSA layers, 2 KV heads, head dim 256).</summary>
+    public long KvBytesPerPosition => KvBytesPerToken;
 
     /// <summary>Test hook: K/V rows quantised so far by the Q8_0 write kernel (launches).</summary>
     internal long Q8KvQuantLaunches { get; private set; }
@@ -267,10 +384,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                 throw new NotSupportedException("Qwen4Exp CUDA: qwen4exp.ptx is missing from the PTX directory (stale build); rebuild native/ptx with native/build.ps1.");
             model._context.MakeCurrent();
             model._q4 = BuildQwen4ExpDevice(gguf, config, q4, precision, model._moeHostLeg?.Pool ?? model._edge0?.Pool, model._edge0?.Ple);
-            if (Q4eKvQ8FromEnvironment())
+            if (Q4eKvQ8For(moeOffload?.KvRequest))
             {
                 if (!model._kernels.HasQwen4ExpQ8Kv)
-                    throw new NotSupportedException("DOTLLM_CUDA_QWEN4EXP_KV=q8_0: qwen4exp.ptx has no Q8_0 K/V kernels (stale build); rebuild native/ptx with native/build.ps1.");
+                    throw new NotSupportedException("A q8_0 K/V cache (--cache-type-k/-v q8_0 or DOTLLM_CUDA_QWEN4EXP_KV=q8_0): qwen4exp.ptx has no Q8_0 K/V kernels (stale build); rebuild native/ptx with native/build.ps1.");
                 model._q4eKvQ8 = true;
             }
             return model;
@@ -293,6 +410,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         var indexers = new Q4Indexer?[config.NumLayers];
         var ple = new Qwen4ExpPleBranch?[config.NumLayers];
         var pleState = new Qwen4ExpPleState?[config.NumLayers];
+        var pleDev = new Q4PleDevice?[config.NumLayers];
         // #2184: the n-gram layer's key / value projections run on the host (BF16 [2048 x 8192] + [2048 x 2048] on Qwen4-35B-A3B); threaded like the CPU model.
         // With a CPU expert leg its pool is borrowed (measured on the RTX 3060 box: a second 15-thread pool beside the leg's made the n-gram layer 4x
         // SLOWER than single-threaded, 224 vs 53 ms per token, the two sets of spinning workers oversubscribing 16 cores); otherwise an owned pool.
@@ -390,6 +508,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                         Qwen4ExpTransformerModel.HostProjection(dataBase.Of(valD), valD.QuantizationType, valD.Shape[0], valD.Shape[1], plePool),
                         tableOptions: null, tableScale: tableScale);
                     pleState[il] = ple[il]!.CreateState();
+                    if (PleDeviceEnabled && pleFile is null && precision != CudaQwen4ExpPrecision.Reference)
+                        pleDev[il] = TryBuildPleDevice(dataBase, keyD, valD, ple[il]!, allocs);
                 }
             }
 
@@ -398,7 +518,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             {
                 Q4 = q4, Precision = precision, Streams = streams, LowRank = lowRank,
                 IndexerBlockSize = q4.IndexerBlockSize, BudgetBlocks = q4.IndexerTopK / q4.IndexerBlockSize,
-                AttnGr = attnGr, FfnGr = ffnGr, Head = head, Indexers = indexers, Ple = ple, PleState = pleState, Allocs = allocs, PlePool = ownedPlePool,
+                AttnGr = attnGr, FfnGr = ffnGr, Head = head, Indexers = indexers, Ple = ple, PleState = pleState, Allocs = allocs, PlePool = ownedPlePool, PleDev = pleDev,
             };
         }
         catch
@@ -406,6 +526,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             foreach (nint p in allocs) if (p != 0) CudaDriverApi.cuMemFree_v2(p);
             foreach (var ix in indexers) if (ix is not null && ix.Tail != 0) CudaDriverApi.cuMemFree_v2(ix.Tail);
             foreach (var s in pleState) s?.Dispose();
+            foreach (var pd in pleDev) pd?.Free();
             ownedPlePool?.Dispose();
             throw;
         }
@@ -672,6 +793,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     private void Q4ApplyPle(int layer, Qwen4ExpPleBranch ple, ReadOnlySpan<int> tokens, int tc)
     {
         var q4 = _q4!;
+        if (PleDeviceEnabled && !q4.Reference && q4.PleDev?[layer] is { } pdev && _kernels.HasQwen4ExpPleDevice)
+        {
+            Q4ApplyPleDevice(layer, pdev, ple, tokens, tc);
+            return;
+        }
         nint streamH = _stream.Handle;
         long n = (long)tc * q4.Streams * Config.HiddenSize;
         if (!q4.Reference)
@@ -716,6 +842,136 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         }
         _kernels.LaunchQ4eResidualFromF32(q4.Reference, q4.Xn, q4.Residual, n, streamH);
     }
+
+
+    /// <summary>
+    /// #2239: run the n-gram (PLE) branch on the device (<b>on by default</b>; <c>DOTLLM_CUDA_Q4E_PLE_DEVICE=0</c> at load, or <see cref="PleDeviceEnabled"/> false before the model is built, keeps the host branch).
+    /// The host hashes the ids and copies the needed PACKED table rows (<c>numHeads * RowBytes</c> per token, the one PLE host bounce); the device decodes them, runs both projections
+    /// (BF16 weights, F16 activations), norms + gate + dilated conv (F32 conv input / history, PRECISION.md E23) + the BF16 residual add, all stream-ordered: no residual download / upload.
+    /// Not bit-identical to the host branch (reduction order, <c>expf</c>, F16 gathered rows / projections): gated on KL. The conv history of a sequence lives on the device while this is on,
+    /// so the switch must not flip mid-sequence.
+    /// </summary>
+    internal static bool PleDeviceEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_CUDA_Q4E_PLE_DEVICE") != "0";
+
+    /// <summary>Test seam (#2239 mutants): 0 none, 1 hash window one token off, 2 wrong hash multiplier, 3 the carried window never advances, 4 wrong table-row offset (all read per forward by the host row gather), 5 the checkpoint restore skips the device conv history, 6 the ping-pong never flips, 7 conv taps read with dilation - 1.</summary>
+    internal static int PleDeviceMutant { get; set; }
+
+    /// <summary>Test hook: forwards (chunks) the device n-gram branch ran for layer <paramref name="layer"/>.</summary>
+    internal long PleDeviceForwards(int layer) => _q4?.PleDev?[layer]?.ForwardCount ?? 0;
+
+    /// <summary>Test hook: whether layer <paramref name="layer"/>'s n-gram table is mapped for the device kernels.</summary>
+    internal bool PleDeviceResident(int layer) => _q4?.PleDev?[layer] is not null;
+
+    private void Q4ApplyPleDevice(int layer, Q4PleDevice pd, Qwen4ExpPleBranch ple, ReadOnlySpan<int> tokens, int tc)
+    {
+        var q4 = _q4!;
+        nint s = _stream.Handle;
+        int hc = q4.Streams, hidden = Config.HiddenSize, row = hc * hidden, emb = pd.NumHeads * pd.RowDim;
+        var st = q4.PleState[layer]!;
+        Q4Ensure(ref pd.Emb, ref pd.EmbBytes, (long)tc * emb * sizeof(ushort), "Qwen4Exp n-gram embedding rows");
+        Q4Ensure(ref pd.Key, ref pd.KeyBytes, (long)tc * row * sizeof(ushort), "Qwen4Exp n-gram key rows");
+        Q4Ensure(ref pd.Val, ref pd.ValBytes, (long)tc * hidden * sizeof(ushort), "Qwen4Exp n-gram value rows");
+        Q4Ensure(ref pd.Normed, ref pd.NormedBytes, (long)tc * row * sizeof(float), "Qwen4Exp n-gram conv input rows");
+        Q4Ensure(ref pd.Gate, ref pd.GateBytes, (long)tc * hc * sizeof(float), "Qwen4Exp n-gram gates");
+        // llama.cpp-style host get_rows BEFORE the graph: hash the ids, copy only the needed rows (still packed) out of the table mapping in place, upload them (rule 3: this
+        // is the one PLE host bounce, numHeads * RowBytes per token = 1152 B on Qwen4-35B-A3B); the device decodes them.
+        ReadOnlySpan<int> window = st.TokenHistory;
+        if (PleDeviceMutant == 1) window = new[] { window[1], tokens[0] };   // mutant: the hash window slid one token too far
+        long[]? mult = null, offs = null;
+        if (PleDeviceMutant == 2) { mult = (long[])ple.Multipliers.Clone(); mult[0] += 2; }   // mutant: a wrong hash multiplier
+        if (PleDeviceMutant == 4) { offs = (long[])ple.HeadOffsets.Clone(); offs[0] += 1; }   // mutant: a wrong table row of one head
+        long packed = (long)tc * pd.NumHeads * pd.RowBytes;
+        Q4Ensure(ref pd.Rows, ref pd.RowsBytes, packed, "Qwen4Exp n-gram packed rows");
+        byte[] raw = System.Buffers.ArrayPool<byte>.Shared.Rent((int)packed);
+        try
+        {
+            ple.GatherRawRows(tokens, window, raw.AsSpan(0, (int)packed), mult, offs);
+            fixed (byte* rp = raw) CudaDriverApi.cuMemcpyHtoDAsync_v2(pd.Rows, (nint)rp, (nuint)packed, s).ThrowOnError();
+        }
+        finally { System.Buffers.ArrayPool<byte>.Shared.Return(raw); }
+        pd.RowBytesCopied += packed;
+        _kernels.LaunchQ4ePleGather(pd.Rows, pd.Emb, tc, pd.NumHeads, pd.RowDim, pd.TableKind, pd.RowBytes, s);
+        Q4Gemm(pd.KeyW, pd.KeyQt, pd.Emb, true, pd.Key, true, pd.KeyOut, pd.KeyIn, tc);
+        Q4Gemm(pd.ValW, pd.ValQt, pd.Emb, true, pd.Val, true, pd.ValOut, pd.ValIn, tc);
+        _kernels.LaunchQ4ePleA(false, pd.Key, q4.Residual, pd.Val, pd.Gamma, pd.Normed, pd.Gate, tc, hc, hidden, Config.NormEpsilon, s);
+        _kernels.LaunchQ4ePleB(false, q4.Residual, pd.Val, pd.Gate, pd.Normed, pd.Live, pd.Tap, tc, hc, hidden, ple.ConvKernel, PleDeviceMutant == 7 ? ple.NgramSize - 1 : ple.NgramSize, pd.HistRows, s);   // mutant 7: taps one row too close
+        _kernels.LaunchQ4ePleHist(pd.Live, pd.Normed, pd.Other, row, pd.HistRows, tc, s);
+        if (PleDeviceMutant != 6) pd.Cur ^= 1;   // mutant 6: the ping-pong never flips
+        if (PleDeviceMutant != 3) Qwen4ExpPle.AdvanceHistory(st.TokenHistory, tokens);   // mutant 3: stale previous-token ids at decode
+        pd.ForwardCount++;
+    }
+
+    /// <summary>
+    /// Builds the device side of one n-gram layer, or returns null (logged, never silent) when it cannot run there (an unsupported table type / n-gram order). The table stays a
+    /// host mapping (nothing resident, nothing pinned): the host copies the needed packed rows per forward.
+    /// </summary>
+    private static Q4PleDevice? TryBuildPleDevice(GgufDataBase dataBase, GgufTensorDescriptor keyD, GgufTensorDescriptor valD, Qwen4ExpPleBranch ple, List<nint> allocs)
+    {
+        void Log(string m) => Console.Error.WriteLine("[dotLLM] qwen4exp PLE on the device: " + m);
+        int kind = ple.TableQuantType switch { QuantizationType.F32 => 0, QuantizationType.F16 => 1, QuantizationType.BF16 => 2, QuantizationType.IQ4_NL => 3, _ => -1 };
+        if (kind < 0) { Log($"stays on the host: the table type {ple.TableQuantType} has no device row decoder."); return null; }
+        if (ple.NgramSize != 3 || ple.Hidden % 2 != 0 || (kind == 3 && ple.RowDim % 32 != 0)) { Log("stays on the host: n-gram order / row geometry not covered by the kernels."); return null; }
+        int hc = ple.Hc, hidden = ple.Hidden, row = hc * hidden, numHeads = ple.NumHeads;
+        var pd = new Q4PleDevice
+        {
+            TableKind = kind, RowBytes = Dequantize.RowByteSize(ple.RowDim, ple.TableQuantType),
+            HistRows = (ple.ConvKernel - 1) * ple.NgramSize, Row = row, RowDim = ple.RowDim, NumHeads = numHeads,
+        };
+        try
+        {
+            pd.KeyW = UploadRawTensor(dataBase, keyD, allocs); pd.KeyQt = keyD.QuantizationType; pd.KeyIn = keyD.Shape[0]; pd.KeyOut = keyD.Shape[1];
+            pd.ValW = UploadRawTensor(dataBase, valD, allocs); pd.ValQt = valD.QuantizationType; pd.ValIn = valD.Shape[0]; pd.ValOut = valD.Shape[1];
+            var gamma = new float[3 * row];
+            ple.NormKey.CopyTo(gamma, 0); ple.NormQuery.CopyTo(gamma, row); ple.NormConv.CopyTo(gamma, 2 * row);
+            pd.Gamma = UploadFloats(gamma, allocs);
+            pd.Tap = UploadFloats(ple.ConvTapMajor, allocs);
+            long histBytes = (long)pd.HistRows * row * sizeof(float);
+            pd.HistA = AllocDevice(histBytes); pd.HistB = AllocDevice(histBytes);
+            CudaDriverApi.cuMemsetD8_v2(pd.HistA, 0, (nuint)histBytes).ThrowOnError();
+            CudaDriverApi.cuMemsetD8_v2(pd.HistB, 0, (nuint)histBytes).ThrowOnError();
+        }
+        catch { pd.Free(); throw; }
+        Log($"key / value weights {pd.KeyQt} resident; the table stays a host mapping, {numHeads * pd.RowBytes} B of packed rows per token are copied per forward.");
+        return pd;
+    }
+
+    private static nint UploadFloats(float[] data, List<nint> allocs)
+    {
+        nint d = AllocDevice((long)data.Length * sizeof(float), allocs);
+        fixed (float* p = data) CudaDriverApi.cuMemcpyHtoD_v2(d, (nint)p, (nuint)((long)data.Length * sizeof(float))).ThrowOnError();
+        return d;
+    }
+
+    /// <summary>
+    /// Test hook (#2239): runs only the device n-gram branch for layer <paramref name="layer"/> on the BF16 residual rows <paramref name="residualBf16"/> (<c>[tokens, streams*hidden]</c> raw bits)
+    /// and returns the corrected residual. The hash window and conv history carry across calls, so a sequence of calls is a sequence of chunks.
+    /// </summary>
+    internal ushort[] Q4PleDeviceApplyForTests(int layer, ReadOnlySpan<int> tokens, ReadOnlySpan<ushort> residualBf16)
+    {
+        var q4 = _q4!;
+        int tc = tokens.Length;
+        long n = (long)tc * q4.Streams * Config.HiddenSize;
+        if (residualBf16.Length != n) throw new ArgumentException("residual must be [tokens, streams*hidden] BF16 bits.", nameof(residualBf16));
+        Q4EnsureChunkScratch(tc);
+        fixed (ushort* rp = residualBf16) CudaDriverApi.cuMemcpyHtoD_v2(q4.Residual, (nint)rp, (nuint)(n * sizeof(ushort))).ThrowOnError();
+        bool prior = PleDeviceEnabled;
+        PleDeviceEnabled = true;
+        try { Q4ApplyPleDevice(layer, q4.PleDev![layer]!, q4.Ple[layer]!, tokens, tc); }
+        finally { PleDeviceEnabled = prior; }
+        _stream.Synchronize();
+        var host = new ushort[n];
+        fixed (ushort* hp = host) CudaDriverApi.cuMemcpyDtoH_v2((nint)hp, q4.Residual, (nuint)(n * sizeof(ushort))).ThrowOnError();
+        return host;
+    }
+
+    /// <summary>Test seam (#2239): a recurrent checkpoint of the n-gram state (host window + device conv history) only; pair with <see cref="Q4PleRestoreForTests"/>.</summary>
+    internal object Q4PleCheckpointForTests() => CheckpointQwen4Exp(null)!;
+
+    /// <summary>Test seam (#2239): restores a <see cref="Q4PleCheckpointForTests"/> checkpoint.</summary>
+    internal void Q4PleRestoreForTests(object checkpoint) => RestoreQwen4Exp((Q4Checkpoint)checkpoint);
+
+    /// <summary>Test seam: the host reference branch (<see cref="Qwen4ExpPleBranch.ApplyBf16"/>'s owner) of <paramref name="layer"/>.</summary>
+    internal Qwen4ExpPleBranch? Q4PleBranchForTests(int layer) => _q4?.Ple[layer];
 
     /// <summary>Test seam (#2228): host staging of the n-gram layer's residual, true = BF16 bits, false = F32; null follows <c>DOTLLM_CUDA_Q4E_PLE_STAGE</c> (<c>f32</c> by default).</summary>
     internal bool? PleStageBf16Override { get; set; }
@@ -803,6 +1059,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         _kernels.LaunchQ4eSplitQGate(qgBuf, q, gate, tc, nH, d, streamH);
         Gemm(attn.KDevice, attn.KQt, normOut, k, attn.KOutputDim, attn.KInputDim, tc);
         Gemm(attn.VDevice, attn.VQt, normOut, v, attn.VOutputDim, attn.VInputDim, tc);
+        nint kPreLora = 0;
+        if (Q4Mutation == Q4Mutant.TqEncodeBeforeKLora && _q4eTq is not null)
+        {
+            // Test seam: a copy of K taken before the k_proj delta; QK-norm and RoPE are applied to it below and it is what the encode reads.
+            Q4Ensure(ref _tqMutScratch, ref _tqMutScratchBytes, (long)tc * kvElems * sizeof(float), "Qwen4Exp TurboQuant mutant scratch");
+            CudaDriverApi.cuMemcpyDtoDAsync_v2(_tqMutScratch, k, (nuint)((long)tc * kvElems * sizeof(float)), streamH).ThrowOnError();
+            kPreLora = _tqMutScratch;
+        }
         ApplyLoraSite("k_proj", normOut, k, tc);
         ApplyLoraSite("v_proj", normOut, v, tc);
         // The indexer reads the same block input (no LoRA site: it cannot be adapted).
@@ -814,6 +1078,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         _kernels.LaunchRmsNormF32(q, attn.QNormDevice, q, d, eps, tc * nH, streamH);
         _kernels.LaunchRmsNormF32(k, attn.KNormDevice, k, d, eps, tc * nKv, streamH);
         _kernels.LaunchRoPEF32(q, k, _state.PositionsDevice, tc, nH, nKv, d, _ropeDim, _ropeTheta, 1, streamH);
+        if (kPreLora != 0)
+        {
+            _kernels.LaunchRmsNormF32(kPreLora, attn.KNormDevice, kPreLora, d, eps, tc * nKv, streamH);
+            _kernels.LaunchRoPEF32(kPreLora, kPreLora, _state.PositionsDevice, tc, nKv, 0, d, _ropeDim, _ropeTheta, 1, streamH);
+        }
+        var tq = _q4eTq;
+        if (tq is not null && Q4Mutation != Q4Mutant.TqSkipRotateQ)
+            _kernels.LaunchTqRotateQF32(q, tc, nH, d, Q4Mutation == Q4Mutant.TqRotateQWithVSigns ? tq.SignsV : tq.SignsK, streamH);   // into K code space, after RoPE and the q LoRA delta
         if (compact)
         {
             _kernels.LaunchQ4eIdxQPrepF16(q4.Iq, ix.QNorm, _state.PositionsDevice, tc, idxHeads, idxDim, eps, _ropeDim, _ropeTheta, streamH);
@@ -826,12 +1098,25 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         }
 
         // ── K/V -> F16 cache (cached) or per-call F16 scratch (uncached window) ──
-        nint kc, vc;
+        nint kc, vc, kn = 0, vn = 0;
         if (kvCache is not null)
         {
             int slot = _kvSlotForLayer[layer];
-            WriteF16KvRows(slot, k, v, positions, nKv, d);
+            if (kPreLora != 0) { var saved = k; k = kPreLora; WriteF16KvRows(slot, k, v, positions, nKv, d); k = saved; }   // mutant: encode the pre-LoRA K
+            else WriteF16KvRows(slot, k, v, positions, nKv, d);
             kc = _f16KCache![slot]; vc = _f16VCache![slot];
+            if (tq is not null) { kn = _tqKNorm![slot]; vn = _tqVNorm![slot]; }
+        }
+        else if (tq is not null)
+        {
+            // Uncached window: this layer's slab holds the codes of T positions then their F16 norms, indexed by absolute position.
+            long slabBytes = _q4UncachedRows * tq.RowBytes;
+            long slab = (long)_kvSlotForLayer[layer] * slabBytes;
+            long normOff = (long)_q4UncachedRows * tq.CodeRowBytes;
+            nint kBase = q4.UncachedK + (nint)slab, vBase = q4.UncachedV + (nint)slab;
+            EncodeTqRows(tq, kPreLora != 0 ? kPreLora : k, kBase, kBase + (nint)normOff, tq.SignsK, positions, contiguous: true);
+            EncodeTqRows(tq, v, vBase, vBase + (nint)normOff, tq.SignsV, positions, contiguous: true);
+            kc = kBase; vc = vBase; kn = kBase + (nint)normOff; vn = vBase + (nint)normOff;
         }
         else
         {
@@ -866,7 +1151,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         int maxVisible = (positions[tc - 1] + 1) / bs;
         if (maxVisible <= budget)
         {
-            LaunchQsaAttention(q4, q, kc, vc, 0, positions, attnOut, 0, tc, nH, nKv, d, bs, budget, scale, streamH);
+            LaunchQsaAttention(q4, q, kc, vc, 0, positions, attnOut, 0, tc, nH, nKv, d, bs, budget, scale, streamH, kn, vn);
         }
         else
         {
@@ -880,12 +1165,17 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                 int rows = Math.Min(rowsPerStep, tc - r0);
                 _kernels.LaunchQ4eIdxScore(q4.Reference, q4.Iq, ix.Pooled, q4.Scores, _state.PositionsDevice, r0, rows, idxHeads, idxDim, bs, budget, maxVisible, stride, streamH);
                 _kernels.LaunchQ4eQsaSelect(q4.Reference, q4.Scores, q4.Sel, _state.PositionsDevice, r0, rows, bs, budget, stride, streamH);
-                LaunchQsaAttention(q4, q, kc, vc, q4.Sel, positions, attnOut, r0, rows, nH, nKv, d, bs, budget, scale, streamH);
+                LaunchQsaAttention(q4, q, kc, vc, q4.Sel, positions, attnOut, r0, rows, nH, nKv, d, bs, budget, scale, streamH, kn, vn);
             }
         }
 
+        // TurboQuant: the attention output is in V code space; rotate it back BEFORE the gate (the gate is elementwise in the original space and does not commute with the rotation).
+        if (tq is not null && Q4Mutation is not (Q4Mutant.TqSkipRotateO or Q4Mutant.TqRotateOAfterGate))
+            _kernels.LaunchTqRotateO(attnOut, tc, nH, d, Q4Mutation == Q4Mutant.TqRotateOWithKSigns ? tq.SignsK : tq.SignsV, streamH);
         if (_kernels.HasElementwiseF32) _kernels.LaunchSigmoidMulF32(attnOut, gate, (long)tc * qElems, streamH);
         else LaunchSigmoidMulHostFallback(attnOut, gate, (long)tc * qElems);
+        if (tq is not null && Q4Mutation == Q4Mutant.TqRotateOAfterGate)
+            _kernels.LaunchTqRotateO(attnOut, tc, nH, d, tq.SignsV, streamH);
         Gemm(attn.ODevice, attn.OQt, attnOut, _state.NormOutput, attn.OOutputDim, attn.OInputDim, tc);
         ApplyLoraSite("o_proj", attnOut, _state.NormOutput, tc);
     }
@@ -920,8 +1210,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// per-head kernel on a Q8_0 cache, else the grouped kernel when it applies (#2239), else the F16 per-head kernel.
     /// </summary>
     private void LaunchQsaAttention(Qwen4ExpDevice q4, nint q, nint kc, nint vc, nint sel, ReadOnlySpan<int> positions, nint attnOut, int row0, int rows, int nH, int nKv,
-                                    int d, int bs, int budget, float scale, nint streamH)
+                                    int d, int bs, int budget, float scale, nint streamH, nint kn = 0, nint vn = 0)
     {
+        if (_q4eTq is not null)
+        {
+            LaunchQsaAttentionTq(q, kc, vc, kn, vn, sel, attnOut, row0, rows, nH, nKv, d, bs, budget, scale);
+            return;
+        }
         if (_q4eKvQ8)
         {
             int mutant = Q4Mutation switch { Q4Mutant.Q8WrongScaleIndex => 1, Q4Mutant.Q8VReadsKScale => 3, _ => 0 };
@@ -942,8 +1237,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     // ───────────────────────────────── checkpoint ─────────────────────────────────
 
     /// <summary>Recurrent checkpoint of a Qwen4-Exp trunk: the GDN state plus each indexer's partial-block tail and count and each n-gram state.</summary>
-    private sealed class Q4Checkpoint(object? gdn, nint[] tails, int[] counts, Qwen4ExpPleState?[] ple) : IDisposable
+    private sealed class Q4Checkpoint(object? gdn, nint[] tails, int[] counts, Qwen4ExpPleState?[] ple, nint[] pleHist) : IDisposable
     {
+        /// <summary>#2239: saved device conv history of each layer whose n-gram branch runs on the device (0 elsewhere).</summary>
+        public nint[] PleHist { get; } = pleHist;
         public object? Gdn { get; } = gdn;
         public nint[] Tails { get; } = tails;
         public int[] Counts { get; } = counts;
@@ -954,6 +1251,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             (Gdn as IDisposable)?.Dispose();
             foreach (nint t in Tails) if (t != 0) CudaDriverApi.cuMemFree_v2(t);
             foreach (var p in Ple) p?.Dispose();
+            foreach (nint h in PleHist) if (h != 0) CudaDriverApi.cuMemFree_v2(h);
         }
     }
 
@@ -964,6 +1262,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         var tails = new nint[q4.Indexers.Length];
         var counts = new int[q4.Indexers.Length];
         var ple = new Qwen4ExpPleState?[q4.Indexers.Length];
+        var pleHist = new nint[q4.Indexers.Length];
         try
         {
             for (int i = 0; i < tails.Length; i++)
@@ -979,6 +1278,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                 {
                     ple[i] = q4.Ple[i]!.CreateState();
                     ple[i]!.CopyFrom(ps);
+                    if (q4.PleDev?[i] is { HistA: not 0 } pd)
+                    {
+                        long hb = (long)pd.HistRows * pd.Row * sizeof(float);
+                        AdmitDeviceGrowth(hb, "Qwen4Exp n-gram conv history checkpoint");
+                        pleHist[i] = AllocDevice(hb);
+                        CudaDriverApi.cuMemcpyDtoDAsync_v2(pleHist[i], pd.Live, (nuint)hb, _stream.Handle).ThrowOnError();
+                    }
                 }
             }
             _stream.Synchronize();
@@ -987,10 +1293,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         {
             foreach (nint t in tails) if (t != 0) CudaDriverApi.cuMemFree_v2(t);
             foreach (var p in ple) p?.Dispose();
+            foreach (nint h in pleHist) if (h != 0) CudaDriverApi.cuMemFree_v2(h);
             (gdn as IDisposable)?.Dispose();
             throw;
         }
-        return new Q4Checkpoint(gdn, tails, counts, ple);
+        return new Q4Checkpoint(gdn, tails, counts, ple, pleHist);
     }
 
     private void RestoreQwen4Exp(Q4Checkpoint cp)
@@ -1001,10 +1308,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         {
             if (q4.Indexers[i] is { } ix)
             {
-                CudaDriverApi.cuMemcpyDtoDAsync_v2(ix.Tail, cp.Tails[i], (nuint)tailBytes, _stream.Handle).ThrowOnError();
-                ix.TokenCount = cp.Counts[i];
+                if (CheckpointMutation != CheckpointMutant.SkipIndexerTail) CudaDriverApi.cuMemcpyDtoDAsync_v2(ix.Tail, cp.Tails[i], (nuint)tailBytes, _stream.Handle).ThrowOnError();
+                if (CheckpointMutation != CheckpointMutant.SkipIndexerCount) ix.TokenCount = cp.Counts[i];
             }
-            if (q4.PleState[i] is { } ps && cp.Ple[i] is { } saved) ps.CopyFrom(saved);
+            if (q4.PleState[i] is { } ps && cp.Ple[i] is { } saved && CheckpointMutation != CheckpointMutant.SkipPle) ps.CopyFrom(saved);
+            if (PleDeviceMutant != 5 && q4.PleDev?[i] is { HistA: not 0 } pd && cp.PleHist[i] != 0)   // mutant 5: the device conv history is not restored
+                CudaDriverApi.cuMemcpyDtoDAsync_v2(pd.Live, cp.PleHist[i], (nuint)((long)pd.HistRows * pd.Row * sizeof(float)), _stream.Handle).ThrowOnError();
         }
         _stream.Synchronize();
     }
@@ -1016,6 +1325,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         long bytes = 0;
         foreach (var ix in q4.Indexers) if (ix is not null) bytes += (long)q4.IndexerBlockSize * q4.Q4.IndexerKeyLength * q4.IndexerBytesPerElement;
         foreach (var s in q4.PleState) if (s is not null) bytes += s.StateBytes;
+        if (q4.PleDev is { } pds) foreach (var pd in pds) if (pd is { HistA: not 0 }) bytes += (long)pd.HistRows * pd.Row * sizeof(float);
         return bytes;
     }
 }

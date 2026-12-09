@@ -1529,7 +1529,7 @@ pass and the tests call; it throws when a kernel is missing instead of falling b
 | Kernel | File | Role |
 |---|---|---|
 | `turboquant_encode_f32`, `turboquant_encode_f16` | `turboquant.cu` | quantize one head vector per block into codes + norm; byte-exact with the CPU codec (fixed pairwise reduction over 256 lanes) |
-| `tq_rotate_q_f16`, `tq_rotate_o_f16`, `tq_rotate_o_f32` (+ `_dyn` row-count variants of the q and f32 forms) | `turboquant_rotate.cu` | in-place FWHT with the sign diagonal: Q after RoPE (K signs), O after attention (V signs). The dense forward keeps the attention output F16 (`tq_rotate_o_f16`, no FP32 widening) |
+| `tq_rotate_q_f16`, `tq_rotate_q_f32` (F32 Q for the Qwen4Exp host, #2299), `tq_rotate_o_f16`, `tq_rotate_o_f32` (+ `_dyn` row-count variants of the q-f16 and o-f32 forms) | `turboquant_rotate.cu` | in-place FWHT with the sign diagonal: Q after RoPE (K signs), O after attention (V signs). The dense forward keeps the attention output F16 (`tq_rotate_o_f16`, no FP32 widening) |
 | `attention_kvtq` | `attention_kvtq.cu` | scalar code-space attention: decode and prefill, sinks, sliding window, any GQA ratio, power-of-two head dim up to 256 |
 | `attention_flash_mma_prefill_kvq_hd{64,128}_tqtq` | `attention_flash_mma_prefill_kvq.cu` | tensor-core flash prefill reading codes, same body as the q8_0 / q4_0 / f16 entries (their loaders differ; #1923 staged the q8_0 / q4_0 ones). hd256 takes the scalar kernel |
 
@@ -1555,6 +1555,10 @@ Measured 2026-11-09 on a Strix Halo iGPU (gfx1151, Windows, Adrenalin `amdhip64_
   `cublasSetMathMode(1)`, which ZLUDA refuses. `CudaCublasHandle` now keeps the default mode on that status, so dense
   model forwards run. rocBLAS must be loadable: also put `%HIP_PATH%\bin` (ROCm 7.1) on the test process `PATH`. The
   pass/fail counts above were not re-measured.
+- Update 2026-12-09 (#2311): ZLUDA's cuBLAS also refuses `CUBLAS_COMPUTE_32F_PEDANTIC` (status 15) in `cublasGemmEx`, which the F32
+  GEMMs (`CudaGemm.LinearF32` / `LinearF32Accum`, e.g. the qwen4exp GDN projections) request. The first refusal (NOT_SUPPORTED or
+  INVALID_VALUE) switches the process to `CUBLAS_COMPUTE_32F`, logged once (`cuBLAS refused CUBLAS_COMPUTE_32F_PEDANTIC`); NVIDIA accepts
+  PEDANTIC and never logs it. The qwen4exp CPU-expert-leg streaming arm (`stream: True`) moves no experts under ZLUDA; it is covered on the 3060.
 - Flash-attention prefill fails with `CUDA error 801` (`cuOccupancyMaxActiveBlocksPerMultiprocessor`). For a model run
   set `DOTLLM_CUDA_KVQ_FLASH_PREFILL=0 DOTLLM_CUDA_F16_FLASH_PREFILL=0 DOTLLM_CUDA_FLASH_ATTN=0`. A process that used
   ZLUDA may not exit after its work is done in a Python harness; `dotllm run` and `dotnet test` exited normally.

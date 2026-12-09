@@ -49,6 +49,60 @@ public sealed class CudaGemmTest : IDisposable
         TestLinear(m: 5, k: 576, n: 576, "GEMM 576x576");
     }
 
+    // #2295: the accumulate type belongs to a model's cuBLAS handle. Another model's load (here: configuring a second
+    // handle as eligible) must not change the bits this one produces. The second handle is the control that FP16
+    // accumulation is observable at this shape at all.
+    [SkippableTheory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public unsafe void AnotherModelsAccumulateType_DoesNotChangeThisModels(int m)
+    {
+        Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU available");
+        Skip.If(CudaGemm.Override16F is not null, "DOTLLM_CUDA_GEMM_16F forces every handle.");
+        const int k = 2048, n = 64;
+        var rng = new Random(7);
+        Half[] xHost = new Half[m * k], wHost = new Half[n * k];
+        for (int i = 0; i < xHost.Length; i++) xHost[i] = (Half)(rng.NextSingle() * 2 - 1);
+        for (int i = 0; i < wHost.Length; i++) wHost[i] = (Half)(rng.NextSingle() * 2 - 1);
+
+        CudaDriverApi.cuMemAlloc_v2(out nint devX, (nuint)(xHost.Length * 2)).ThrowOnError();
+        CudaDriverApi.cuMemAlloc_v2(out nint devW, (nuint)(wHost.Length * 2)).ThrowOnError();
+        CudaDriverApi.cuMemAlloc_v2(out nint devY, (nuint)((long)m * n * 2)).ThrowOnError();
+        try
+        {
+            fixed (Half* px = xHost) CudaDriverApi.cuMemcpyHtoD_v2(devX, (nint)px, (nuint)(xHost.Length * 2)).ThrowOnError();
+            fixed (Half* pw = wHost) CudaDriverApi.cuMemcpyHtoD_v2(devW, (nint)pw, (nuint)(wHost.Length * 2)).ThrowOnError();
+
+            ushort[] Run(CudaCublasHandle handle)
+            {
+                CudaGemm.LinearF16(handle.Handle, devX, devW, devY, m, k, n, _stream!.Handle);
+                _stream!.Synchronize();
+                var y = new ushort[m * n];
+                fixed (ushort* py = y) CudaDriverApi.cuMemcpyDtoH_v2((nint)py, devY, (nuint)((long)m * n * 2)).ThrowOnError();
+                return y;
+            }
+
+            ushort[] before = Run(_cublas!);
+            using var other = CudaCublasHandle.Create();
+            CudaGemm.ConfigureDefault(other.Handle, deviceEligible: true);
+            ushort[] after = Run(_cublas!);
+            ushort[] otherRow = Run(other);
+
+            Assert.Equal(before, after);   // the behaviour first: this model's output bits are unmoved
+            Assert.True(CudaGemm.Uses16F(other.Handle));
+            Assert.False(CudaGemm.Uses16F(_cublas!.Handle));
+            int differing = before.Zip(otherRow, (a, b) => a == b ? 0 : 1).Sum();
+            _out.WriteLine($"m={m}: FP16 accumulation differs from FP32 in {differing} of {before.Length} outputs");
+            Assert.True(differing > 0, "FP16 accumulation produced the same bits: the test could not see a flipped flag");
+        }
+        finally
+        {
+            CudaDriverApi.cuMemFree_v2(devX);
+            CudaDriverApi.cuMemFree_v2(devW);
+            CudaDriverApi.cuMemFree_v2(devY);
+        }
+    }
+
     private unsafe void TestLinear(int m, int k, int n, string label)
     {
         var rng = new Random(42);

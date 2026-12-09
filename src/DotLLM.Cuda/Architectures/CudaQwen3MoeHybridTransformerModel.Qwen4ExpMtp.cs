@@ -49,6 +49,29 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// <summary>Test seam (mutant): <see cref="RestoreRecurrentState"/> restores nothing, so a rejected verify leaves the recurrent state advanced past the committed text.</summary>
     internal bool MtpSkipRestore { get; set; }
 
+    /// <summary>Test seam (mutants, #2290): one component of the checkpoint restore dropped (default none).</summary>
+    internal enum CheckpointMutant
+    {
+        /// <summary>The real behaviour.</summary>
+        None,
+        /// <summary>The Gated-DeltaNet recurrent state is not restored (the conv windows are).</summary>
+        SkipGdnState,
+        /// <summary>The Gated-DeltaNet conv windows are not restored (the recurrent state is).</summary>
+        SkipConv,
+        /// <summary>The indexers' partial-block tails are not restored.</summary>
+        SkipIndexerTail,
+        /// <summary>The indexers' token counts are not restored.</summary>
+        SkipIndexerCount,
+        /// <summary>The n-gram hash window / conv history is not restored.</summary>
+        SkipPle,
+    }
+
+    /// <summary>Test seam (mutants, #2290): the restore defect to apply.</summary>
+    internal CheckpointMutant CheckpointMutation { get; set; }
+
+    /// <summary>Test seam (mutant, #2290): a forward over more than one row ignores the adapter (it is applied on single-row forwards only).</summary>
+    internal bool AdapterOnSingleRowOnlyMutant { get; set; }
+
     /// <summary>Test seam (mutant): every <see cref="CudaQwen4ExpMtpState.SeedFromCapturedRow"/> picks the row this many rows off (clamped to the captured rows).</summary>
     internal int MtpSeedRowShift { get; set; }
 
@@ -256,7 +279,24 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         if (_mtp is null || _q4 is null) return null;
         _context.MakeCurrent();
         int rowElems = _q4.Streams * Config.HiddenSize;
-        return new CudaQwen4ExpMtpState(this, rowElems, (long)rowElems * _q4.ResidualBytesPerElement, Config.NumKvHeads * Config.HeadDim, Math.Max(1, maxSequenceLength));
+        return new CudaQwen4ExpMtpState(this, rowElems, (long)rowElems * _q4.ResidualBytesPerElement, Config.NumKvHeads * Config.HeadDim, Math.Max(1, maxSequenceLength), _q4eTq);   // #2299: the head's cells follow the trunk's K/V format, fixed per state
+    }
+
+    /// <summary>The state must be in the model's current K/V format: a TurboQuant head never reads F16 cells and the other way round.</summary>
+    private void RequireMtpStateFormat(CudaQwen4ExpMtpState st)
+    {
+        if (!ReferenceEquals(st.Tq, _q4eTq))
+            throw new InvalidOperationException("Qwen4Exp CUDA MTP: the head state was created in another K/V format than the model now uses; create a new MTP state.");
+    }
+
+    internal (byte[] Codes, byte[] Norms) MtpDownloadBytes(nint codes, long codeBytes, nint norms, long normBytes)
+    {
+        _context.MakeCurrent();
+        _stream.Synchronize();
+        var c = new byte[codeBytes]; var n = new byte[normBytes];
+        fixed (byte* cp = c) CudaDriverApi.cuMemcpyDtoH_v2((nint)cp, codes, (nuint)codeBytes).ThrowOnError();
+        fixed (byte* np = n) CudaDriverApi.cuMemcpyDtoH_v2((nint)np, norms, (nuint)normBytes).ThrowOnError();
+        return (c, n);
     }
 
     private CudaQwen4ExpMtpState? RequireMtpState(IMtpState? state)
@@ -425,6 +465,28 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         _kernels.LaunchRmsNormF32(k, attn.KNormDevice, k, d, eps, rows * nKv, streamH);
         _kernels.LaunchRoPEF32(k, k, _state.PositionsDevice, rows, nKv, 0, d, _ropeDim, _ropeTheta, 1, streamH);   // K only: heads = nKv, kv heads = 0
         st.EnsureCells(cell0 + rows);
+        if (st.Tq is { } tq)
+        {
+            // #2299: the head's cells are codes + norms with the trunk's codec (same bits, seeds, centroids), encoded in place at the cell index. A rewritten cell
+            // (rollback, then the next draft step) is simply re-encoded: codes and norm of a head vector are self-contained, nothing is checkpointed.
+            nint ksigns = Q4Mutation == Q4Mutant.TqMtpHeadKSignsAreV ? tq.SignsV : tq.SignsK;
+            long nrb = tq.NormRowBytes, span = rows * nrb;
+            bool keepOld = Q4Mutation == Q4Mutant.TqMtpKeepOldNorm;
+            if (keepOld)
+            {
+                Q4Ensure(ref _tqMutScratch, ref _tqMutScratchBytes, 2 * span, "Qwen4Exp TurboQuant mutant scratch");
+                CudaDriverApi.cuMemcpyDtoDAsync_v2(_tqMutScratch, st.KNorm + (nint)(cell0 * nrb), (nuint)span, streamH).ThrowOnError();
+                CudaDriverApi.cuMemcpyDtoDAsync_v2(_tqMutScratch + (nint)span, st.VNorm + (nint)(cell0 * nrb), (nuint)span, streamH).ThrowOnError();
+            }
+            _kernels.LaunchTurboQuantEncodeF32(k, tq.Centroids, ksigns, st.K, st.KNorm, rows, d, nKv, tq.Bits, tq.CodeUintsPerVec, tq.Levels, cell0, tq.InvSqrtD, streamH, TqNormFormat.F16);
+            _kernels.LaunchTurboQuantEncodeF32(v, tq.Centroids, tq.SignsV, st.V, st.VNorm, rows, d, nKv, tq.Bits, tq.CodeUintsPerVec, tq.Levels, cell0, tq.InvSqrtD, streamH, TqNormFormat.F16);
+            if (keepOld)
+            {
+                CudaDriverApi.cuMemcpyDtoDAsync_v2(st.KNorm + (nint)(cell0 * nrb), _tqMutScratch, (nuint)span, streamH).ThrowOnError();
+                CudaDriverApi.cuMemcpyDtoDAsync_v2(st.VNorm + (nint)(cell0 * nrb), _tqMutScratch + (nint)span, (nuint)span, streamH).ThrowOnError();
+            }
+            return;
+        }
         long rowBytes = (long)kvElems * sizeof(ushort);
         _kernels.LaunchConvertF32ToF16(k, st.K + (nint)(cell0 * rowBytes), rows * kvElems, streamH);
         _kernels.LaunchConvertF32ToF16(v, st.V + (nint)(cell0 * rowBytes), rows * kvElems, streamH);
@@ -437,6 +499,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     private void AbsorbMtpChunk(CudaQwen4ExpMtpState st, ReadOnlySpan<int> tokens, int firstPosition, int c0, int tc, int capFirst)
     {
         var q4 = _q4!; var head = _mtp!;
+        RequireMtpStateFormat(st);
         int S = q4.Streams, H = Config.HiddenSize;
         long rowBytes = (long)S * H * q4.ResidualBytesPerElement;
         nint streamH = _stream.Handle;
@@ -485,6 +548,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     private int RunMtpDraft(CudaQwen4ExpMtpState st, int tokenId, int position, float* logitsHost)
     {
         var head = _mtp ?? throw new NotSupportedException("No MTP head is attached (SupportsMtp=false).");
+        RequireMtpStateFormat(st);
         var q4 = _q4!;
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (position < 1)
@@ -517,12 +581,18 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         // K / V first (norm + rope + cell write), then rope the query at the same cell position.
         MtpProjectKv(attn, st, 1, cell);
         _kernels.LaunchRoPEF32(q, q, _state.PositionsDevice, 1, nH, 0, d, _ropeDim, _ropeTheta, 1, streamH);
+        if (st.Tq is { } tq) _kernels.LaunchTqRotateQF32(q, 1, nH, d, tq.SignsK, streamH);   // #2299: into K code space after RoPE
         int maxWindow = CudaKernels.Qwen4ExpMaxDenseWindow(d);
         int window = Math.Min(maxWindow, cell + 1);
         if (cell + 1 > maxWindow && Interlocked.Exchange(ref _mtpWindowTruncationLogged, 1) == 0)
             Console.Error.WriteLine($"[dotllm] WARNING: Qwen4Exp CUDA MTP head attention covers only the trailing {maxWindow} of {cell + 1} cells " +
                 "(shared-memory window limit); drafts past this context are approximate (draft-only: the verify forward decides every emitted token), so acceptance may drop.");
-        _kernels.LaunchQ4eDenseWindowAttention(q, st.K, st.V, _state.PositionsDevice, attnOut, 0, 1, nH, nKv, d, window, 1.0f / MathF.Sqrt(d), streamH);
+        if (st.Tq is { } tqh)
+        {
+            _kernels.LaunchQ4eDenseWindowAttentionTq(q, st.K, st.V, st.KNorm, st.VNorm, tqh.Centroids, _state.PositionsDevice, attnOut, 0, 1, nH, nKv, d, window, 1.0f / MathF.Sqrt(d), tqh.Bits, tqh.CodeUintsPerVec, Q4TqKernelMutant, streamH);
+            _kernels.LaunchTqRotateO(attnOut, 1, nH, d, tqh.SignsV, streamH);   // back to original space BEFORE the gate
+        }
+        else _kernels.LaunchQ4eDenseWindowAttention(q, st.K, st.V, _state.PositionsDevice, attnOut, 0, 1, nH, nKv, d, window, 1.0f / MathF.Sqrt(d), streamH);
         if (_kernels.HasElementwiseF32) _kernels.LaunchSigmoidMulF32(attnOut, gate, (long)nH * d, streamH);
         else LaunchSigmoidMulHostFallback(attnOut, gate, (long)nH * d);
         Gemm(attn.ODevice, attn.OQt, attnOut, _state.NormOutput, attn.OOutputDim, attn.OInputDim, 1);

@@ -192,7 +192,8 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
         int numCandidates,
         Span<int> outputBuffer,
         bool allowZeroDraft,
-        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null,
+        ReadOnlySpan<int> externalDrafts = default)
     {
         if (!targetModel.SupportsMtp)
             throw new ArgumentException(
@@ -206,7 +207,13 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
         // The verify forward writes positions position..position+k, so k is bounded by the target
         // KV-cache (the MTP state is sized for the whole sequence by the caller).
         int maxPos = kvCacheTarget.MaxLength;
-        int k = Math.Min(Math.Min(numCandidates, ApplyDraftCap ? targetModel.MtpMaxDraftTokens : int.MaxValue), maxPos - position - 1);   // a block drafter has no draft past its width
+        // #2290: externalDrafts (a constraint-forced run, or a suffix-automaton continuation) replace the head's draft. They are verified exactly like
+        // head drafts, in the same forward, so the head still absorbs every verify row and the round's accept/rollback is unchanged.
+        // The drafter's width cap applies to them too: the verify still absorbs its rows into the MTP state, whose capture buffer (CUDA qwen4exp) or block
+        // (DFlash / DSpark) is sized for that width.
+        bool external = !externalDrafts.IsEmpty;
+        int draftCap = ApplyDraftCap ? targetModel.MtpMaxDraftTokens : int.MaxValue;
+        int k = Math.Min(Math.Min(external ? externalDrafts.Length : numCandidates, draftCap), maxPos - position - 1);   // a block drafter has no draft past its width
         if (k < 0 || (k == 0 && !(allowZeroDraft && numCandidates == 0)))
             return default;
 
@@ -216,8 +223,8 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
         long draftTicks = 0;
         long verifyTicks = 0;
 
-        IDecodingConstraint? draftConstraint = constraint?.Clone();
-        int[] draftTokens = ArrayPool<int>.Shared.Rent(k);
+        IDecodingConstraint? draftConstraint = external ? null : constraint?.Clone();
+        int[] draftTokens = ArrayPool<int>.Shared.Rent(Math.Max(k, 1));
         object? gdnCheckpoint = null;
 
         try
@@ -231,9 +238,11 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
             // Issue #486: an unconstrained greedy draft needs only the argmax, which a GPU model can
             // reduce on the device. The decoder is greedy-only, so the constraint is the only gate.
             bool draftArgMax = draftConstraint is null && UseDraftArgMax && targetModel.SupportsMtpArgMax;
+            if (external)
+                externalDrafts.Slice(0, k).CopyTo(draftTokens);
             try
             {
-                for (int i = 0; i < k; i++)
+                for (int i = 0; i < (external ? 0 : k); i++)
                 {
                     long fwdStart = EngineClock.GetTimestamp();
                     if (draftArgMax)

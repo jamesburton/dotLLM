@@ -68,6 +68,40 @@ internal sealed class Q4Indexer
 }
 
 /// <summary>
+/// Device side of one n-gram (PLE) layer (#2239): the key / value projection weights (raw BF16, read in place by the GEMM), norms and conv taps, the conv history
+/// (ping-pong F32) and grow-only row scratch, including the packed table rows the host gathers per forward (the table itself stays a host mapping).
+/// </summary>
+internal sealed class Q4PleDevice
+{
+    public nint KeyW, ValW; public QuantizationType KeyQt, ValQt; public int KeyIn, KeyOut, ValIn, ValOut;
+    /// <summary>F32 <c>[normKey | normQuery | normConv]</c>, each <c>[hc*hidden]</c>.</summary>
+    public nint Gamma;
+    /// <summary>F32 tap-major conv weights <c>[kernel, hc*hidden]</c>.</summary>
+    public nint Tap;
+    /// <summary>Table type kind (0 F32, 1 F16, 2 BF16, 3 IQ4_NL) and packed bytes of one row; the host copies <c>numHeads * RowBytes</c> per token to <see cref="Rows"/>.</summary>
+    public int TableKind; public long RowBytes;
+    /// <summary>Grow-only device buffer of the host-gathered packed rows.</summary>
+    public nint Rows; public long RowsBytes;
+    public int HistRows, Row, RowDim, NumHeads;
+    /// <summary>Ping-pong F32 conv history <c>[HistRows, Row]</c>; <see cref="Cur"/> is the live one.</summary>
+    public nint HistA, HistB; public int Cur;
+    public nint Live => Cur == 0 ? HistA : HistB;
+    public nint Other => Cur == 0 ? HistB : HistA;
+    /// <summary>Grow-only per-row scratch: F16 embedding / key / value, F32 conv input, F32 gates.</summary>
+    public nint Emb, Key, Val, Normed, Gate;
+    public long EmbBytes, KeyBytes, ValBytes, NormedBytes, GateBytes;
+    public long ForwardCount;
+    /// <summary>Packed table bytes copied host-to-device for this layer (the only PLE bounce).</summary>
+    public long RowBytesCopied;
+
+    public void Free()
+    {
+        foreach (nint p in new[] { HistA, HistB, Emb, Key, Val, Normed, Gate, Rows }) if (p != 0) CudaDriverApi.cuMemFree_v2(p);
+        HistA = HistB = Emb = Key = Val = Normed = Gate = Rows = 0;
+    }
+}
+
+/// <summary>
 /// Everything a <c>qwen4exp</c> trunk adds on top of the Qwen3.5 hybrid building blocks (<see cref="CudaQwen3MoeHybridTransformerModel"/>):
 /// gated-residual weights, the QSA indexers, the host-side n-gram (PLE) branches, and grow-only scratch.
 /// </summary>
@@ -88,6 +122,9 @@ internal sealed class Qwen4ExpDevice : IDisposable
     /// <summary>Host n-gram branch per layer (null elsewhere); runs on the host and round-trips the residual, as the Vulkan host does.</summary>
     public required Qwen4ExpPleBranch?[] Ple { get; init; }
     public required Qwen4ExpPleState?[] PleState { get; init; }
+
+    /// <summary>Device n-gram branch per layer (#2239), null where the layer stays on the host (not built, the table could not be mapped, or the reference arm).</summary>
+    public Q4PleDevice?[]? PleDev { get; set; }
 
     /// <summary>Device allocations to free on dispose (weights, indexer state).</summary>
     public required List<nint> Allocs { get; init; }
@@ -137,6 +174,16 @@ internal sealed class Qwen4ExpDevice : IDisposable
     {
         foreach (var ix in Indexers) if (ix is not null) ix.TokenCount = 0;
         foreach (var s in PleState) s?.Reset();
+        if (PleDev is { } pds)
+            foreach (var pd in pds)
+                if (pd is not null && pd.HistA != 0)
+                {
+                    long bytes = (long)pd.HistRows * pd.Row * sizeof(float);
+                    // Synchronous memset on the legacy default stream: the model stream is created with flags 0 (a BLOCKING stream, CudaStream.cs), which implicitly synchronizes with it, so it is ordered against queued work.
+                    CudaDriverApi.cuMemsetD8_v2(pd.HistA, 0, (nuint)bytes).ThrowOnError();
+                    CudaDriverApi.cuMemsetD8_v2(pd.HistB, 0, (nuint)bytes).ThrowOnError();
+                    pd.Cur = 0;
+                }
     }
 
     public void Dispose()
@@ -154,6 +201,7 @@ internal sealed class Qwen4ExpDevice : IDisposable
         foreach (nint p in scratch) if (p != 0) CudaDriverApi.cuMemFree_v2(p);
         Residual = Xn = Low = Mix = Gains = Iq = Ik = Scores = Sel = UncachedK = UncachedV = GqaPartial = 0;
         foreach (var s in PleState) s?.Dispose();
+        if (PleDev is { } pdisp) foreach (var pd in pdisp) pd?.Free();
         PlePool?.Dispose();
         PlePool = null;
     }

@@ -81,7 +81,10 @@ internal sealed unsafe class CudaGdnStateCache : IGdnState
     /// Device-to-device overwrites <paramref name="destination"/>'s buffers with this cache's
     /// current contents via <c>cuMemcpyDtoD_v2</c>. Both caches must share the same shape.
     /// </summary>
-    public void CopyTo(CudaGdnStateCache destination)
+    public void CopyTo(CudaGdnStateCache destination) => CopyTo(destination, copyState: true, copyConv: true);
+
+    /// <summary><see cref="CopyTo(CudaGdnStateCache)"/> of one component only: the recurrent state, the conv windows, or both (the restore mutants of the speculation tests drop one).</summary>
+    internal void CopyTo(CudaGdnStateCache destination, bool copyState, bool copyConv)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(destination);
@@ -98,9 +101,9 @@ internal sealed unsafe class CudaGdnStateCache : IGdnState
 
         long convBytes = (long)_numGdnLayers * _convStateElements * sizeof(float);
         long stateBytes = (long)_numGdnLayers * _gdnStateElements * sizeof(float);
-        if (convBytes > 0)
+        if (copyConv && convBytes > 0)
             CudaDriverApi.cuMemcpyDtoD_v2(destination._convState, _convState, (nuint)convBytes).ThrowOnError();
-        if (stateBytes > 0)
+        if (copyState && stateBytes > 0)
             CudaDriverApi.cuMemcpyDtoD_v2(destination._gdnState, _gdnState, (nuint)stateBytes).ThrowOnError();
     }
 

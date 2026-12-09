@@ -288,7 +288,7 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
 
     /// <inheritdoc/>
     public bool RecordAttention(nint cmd, int layer, int seqLen, ReadOnlySpan<int> positions,
-        VulkanDevice.Buffer kSrc, VulkanDevice.Buffer vSrc, VulkanKvStorage kvStorage = VulkanKvStorage.F32)
+        VulkanDevice.Buffer kSrc, VulkanDevice.Buffer vSrc, VulkanKvStorage kvStorage = VulkanKvStorage.F32, TqKvOperands? tq = null)
     {
         var ist = _cur;
         bool kvNarrow = kvStorage != VulkanKvStorage.F32;
@@ -375,7 +375,7 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
                 ? (SplitsOverride > 0 ? Math.Min(SplitsOverride, Qwen4ExpQsaKernels.GqaMaxSplits) : Qwen4ExpQsaKernels.GqaSplitsFor(n, _kvHeads, MaxKeysFor(first + q0 + n - 1)))
                 : SplitsFor(n);
             _k.RecordAttention(cmd, st.Q, kSrc, vSrc, _sel!, _partOut!, _partMs!, st.AttnOutput, q0, n, first, _attnHeads, _kvHeads,
-                _headDim, _blockSize, _budgetBlocks, splits, kvStorage, _core.Q4StageProfiling ? _core.Q4Stage : null);
+                _headDim, _blockSize, _budgetBlocks, splits, kvStorage, _core.Q4StageProfiling ? _core.Q4Stage : null, tq);
             KernelSupport.ComputeToComputeBarrier(cmd);
             _core.Q4Stage("ar_gather_merge");
         }
@@ -388,6 +388,12 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
 
     /// <summary>True when the F16 KV / F16 raw-key kernels are available.</summary>
     internal bool F16Supported => _k.F16Supported;
+
+    /// <summary>Builds the TurboQuant gather twin for <paramref name="layout"/> (#2299); throws when its SPIR-V is missing.</summary>
+    internal void EnableTurboQuant(string spvDir, DotLLM.Core.Attention.TurboQuantLayout layout) => _k.EnableTurboQuant(spvDir, layout);
+
+    /// <summary>True when the TurboQuant gather twin is built (#2299).</summary>
+    internal bool TurboQuantSupported => _k.TurboQuantSupported;
 
     /// <summary>True when the Q8_0 KV kernels are available (#2254).</summary>
     internal bool Q8Supported => _k.Q8Supported;

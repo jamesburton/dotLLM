@@ -592,25 +592,53 @@ public static unsafe class CudaMoeFfn
         // The CPU leg's inputs came down with the top-k ids.
         bool cpuPart = all[E] > all[split];
 
-        int[] offsets = PrepareBuckets(hiddenF32, seqLen, weights, scratch, kernels, stream, topkIdxHost, split);
-        for (int begin = 0; begin < split; begin += gpu.WaveExperts)
+        // #2292: the CPU leg starts first, on its own thread, so it runs while this thread submits the GPU waves (which block on the ring and
+        // took as long as the CPU leg: back to back, the layer cost their sum). The sets are disjoint and the add comes after both, so the order
+        // of submission cannot change a result. Off (DOTLLM_CUDA_CPU_MOE_OVERLAP=0): the old order, waves first.
+        bool overlap = cpuPart && CudaMoeHostExperts.OverlapEnabled;
+        bool lateBegin = overlap && CudaMoeHostExperts.TestOverlapMutant == CudaMoeHostExperts.OverlapMutant.BeginAfterWaves;   // test mutant: the serial order
+        if (overlap && !lateBegin)
+            hostExperts.BeginCompute(hostMoe, scratch.HostTopkIdx, total, seqLen, split);
+        try
         {
-            int end = Math.Min(begin + gpu.WaveExperts, split);
-            int slot = gpu.BeginWave(hostMoe, begin, end, offsets, stream);
-            RunBucketedExperts(begin, end, gpu.Gate, gpu.Up, gpu.Down, offsets, weights, scratch, cublasHandle, kernels,
-                stream, packedQ4Projection);
-            gpu.EndWave(slot, stream);
-        }
-        kernels.LaunchMoeCombineBucketedF32(outputF32, scratch.DownBatch, scratch.TopkWeight,
-            scratch.TokenIndices + (nint)((long)total * sizeof(int)), seqLen, hidden, K, stream);
-        RunSharedExperts(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, packedQ4Projection);
+            if (CudaMoeHostExperts.TestGpuThrow) throw new InvalidOperationException("injected GPU-side failure");
+            int[] offsets = PrepareBuckets(hiddenF32, seqLen, weights, scratch, kernels, stream, topkIdxHost, split);
+            for (int begin = 0; begin < split; begin += gpu.WaveExperts)
+            {
+                int end = Math.Min(begin + gpu.WaveExperts, split);
+                if (begin == 0) CudaMoeHostExperts.Trace("wave-begin");
+                int slot = gpu.BeginWave(hostMoe, begin, end, offsets, stream);
+                RunBucketedExperts(begin, end, gpu.Gate, gpu.Up, gpu.Down, offsets, weights, scratch, cublasHandle, kernels,
+                    stream, packedQ4Projection);
+                gpu.EndWave(slot, stream);
+            }
+            kernels.LaunchMoeCombineBucketedF32(outputF32, scratch.DownBatch, scratch.TopkWeight,
+                scratch.TokenIndices + (nint)((long)total * sizeof(int)), seqLen, hidden, K, stream);
+            RunSharedExperts(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, packedQ4Projection);
 
-        if (cpuPart)
+            if (lateBegin)
+                hostExperts.BeginCompute(hostMoe, scratch.HostTopkIdx, total, seqLen, split);
+            if (overlap)
+            {
+                var rows = hostExperts.EndCompute(out double legMs, out int assignments);
+                gpu.ObserveCpu(legMs, assignments);
+                gpu.AddCpuPart(rows, outputF32, kernels, stream);
+            }
+            else if (cpuPart)
+            {
+                long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                var rows = hostExperts.Compute(hostMoe, topkIdxHost, seqLen, split, out int assignments);
+                gpu.ObserveCpu(System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds, assignments);
+                gpu.AddCpuPart(rows, outputF32, kernels, stream);
+            }
+        }
+        finally
         {
-            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            var rows = hostExperts.Compute(hostMoe, topkIdxHost, seqLen, split, out int assignments);
-            gpu.ObserveCpu(System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds, assignments);
-            gpu.AddCpuPart(rows, outputF32, kernels, stream);
+            if (overlap && CudaMoeHostExperts.TestOverlapMutant != CudaMoeHostExperts.OverlapMutant.NoFinally)
+            {
+                CudaMoeHostExperts.Trace("abandon-join");
+                hostExperts.AbandonCompute();
+            }   // an exception on the GPU side must not leave the leg running over buffers the caller reuses
         }
 
         // Keep the link busy through the next layer's attention: its first waves go now (at most the ring, at most

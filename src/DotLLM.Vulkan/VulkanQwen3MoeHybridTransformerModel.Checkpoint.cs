@@ -15,6 +15,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <inheritdoc/>
     public long RecurrentStateCheckpointBytes => _gdnCache.AllocatedBytes;
 
+    /// <summary>Test seam (mutant, #2290): <see cref="RestoreRecurrentState"/> restores nothing.</summary>
+    internal bool SkipRestoreMutant { get; set; }
+
     private VulkanGdnStateCache? _spareGdnCheckpoint;
     private bool _checkpointsClosed;
 
@@ -33,6 +36,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <inheritdoc/>
     public void RestoreRecurrentState(object? checkpoint)
     {
+        if (SkipRestoreMutant) return;
         switch (checkpoint)
         {
             case null:

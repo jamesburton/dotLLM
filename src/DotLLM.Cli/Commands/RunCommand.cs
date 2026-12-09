@@ -330,7 +330,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         /// <summary>Prompt-lookup (n-gram) speculative decoding (issue #1293).</summary>
         [CommandOption("--prompt-lookup|--lookup")]
         [Description("Prompt-lookup speculative decoding: drafts are copied from earlier prompt/output text where the last tokens recur, and verified by the model " +
-                     "(greedy output is identical to plain decode). Needs no draft model; pays off on code edits and other self-repeating output. " +
+                     "(greedy; on Vulkan, and on CPU past 2,048 keys, text can differ from plain decode where tokens nearly tie, see docs/SPECULATIVE.md). Needs no draft model; pays off on code edits and other self-repeating output. " +
                      "Greedy requests only; a draft model or an MTP head takes priority.")]
         [DefaultValue(false)]
         public bool PromptLookup { get; set; }
@@ -588,11 +588,15 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             // THE shared dispatch (#790) behind serve/run/chat: resolves --device (auto = CUDA, then Vulkan, then CPU with a
             // warning), loads per architecture (Vulkan #259, CUDA full/partial #729/#291, CPU hybrids), and refuses to turn an
             // explicit GPU request into a CPU run.
+            // #2309: a qwen4exp K/V request that cannot run is refused before the weights load (the post-load Apply repeats the backend-specific rules for an auto device).
+            if (DotLLM.Cli.Helpers.KvStorageCli.Qwen4ExpRefusal(config, kvStorageRequest.KeyText, kvStorageRequest.ValueText, settings.CacheWindow, settings.Device,
+                    isEdge0: DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eRefusal)
+                throw new DotLLM.Server.DeviceUnavailableException(q4eRefusal);
             DotLLM.Server.DeviceLoadResult loaded;
             (loaded, deviceOutcome) = DeviceCli.Load(gguf, config, settings.Device, settings.GpuLayers,
                 new ThreadingConfig(settings.Threads, settings.DecodeThreads, settings.NumaPin, settings.PCoreOnly),
                 resolvedPath, MoeOffloadCli.Build(settings.MoeValues), settings.PrefillChunkSize,
-                DotLLM.Cli.Helpers.KvStorageCli.BuildKvConfig(kvStorageRequest, settings.CacheWindow, out _) is { IsTurboQuantAny: true } planKv ? planKv : null);
+                DotLLM.Server.DeviceModelLoader.PlanKv(config, kvStorageRequest.KeyText, kvStorageRequest.ValueText, settings.CacheWindow));   // TurboQuant, and #2309 a qwen4exp q8_0 / f16 flag
             model = loaded.Model;
             if (DotLLM.Cli.Helpers.TensorOverlayCli.TryVerifyApplied(gguf) is { } notApplied)
             {
@@ -677,7 +681,11 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             }
             try
             {
-                DotLLM.Cli.Helpers.KvStorageCli.Apply(model, kvStorageRequest);
+                DotLLM.Cli.Helpers.KvStorageCli.Apply(model, kvStorageRequest, n =>
+                {
+                    if (settings.Json) Console.Error.WriteLine($"NOTICE: {n}");
+                    else AnsiConsole.MarkupLine($"[yellow]NOTICE: {Markup.Escape(n)}[/]");
+                });
             }
             catch (NotSupportedException ex)
             {
@@ -973,6 +981,8 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                 if (!settings.Json)
                     AnsiConsole.MarkupLine($"[dim]KV cache: TurboQuant {kvConfig.TurboQuantBits}-bit" +
                         (kvConfig.TurboQuantUseQjl ? " with QJL (dequant-scratch CPU path)" : ", read in place in code space") + "[/]");
+                if (DotLLM.Server.TurboQuantKv.QualityWarning(kvConfig, config) is { } tqWarn)
+                    Console.Error.WriteLine(tqWarn);
                 kvFactory = DotLLM.Server.TurboQuantKv.CreateFactory(model, kvConfig);
             }
             else if (vulkanKv is not null)
@@ -1044,7 +1054,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             }
             else if (model is DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel qwen3MoeHybridGpu)
             {
-                DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel.ValidateKvStorage(kvConfig.KeyDType, kvConfig.ValueDType, settings.CacheWindow);
+                qwen3MoeHybridGpu.ValidateKvRequest(kvConfig.KeyDType, kvConfig.ValueDType, settings.CacheWindow);   // #2309: Qwen4Exp stores f16 / q8_0; the Qwen3.5-MoE hybrid still refuses quantized KV
                 // #2185: the Qwen3.5 MoE / Qwen4Exp CUDA host owns its K/V (F16 slots behind a length-only handle), as the server path already does (#274); the generic caches are refused by the model.
                 if (settings.Paged)
                     Console.Error.WriteLine("WARNING: Paged KV-cache not supported for the CUDA Qwen3.5-MoE-hybrid model, using its own KV cache.");
