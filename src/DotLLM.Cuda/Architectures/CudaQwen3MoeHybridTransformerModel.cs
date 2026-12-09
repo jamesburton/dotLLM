@@ -32,7 +32,7 @@ namespace DotLLM.Cuda.Architectures;
 /// (small) are uploaded as F32 device buffers.
 /// </para>
 /// </remarks>
-public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, DotLLM.Core.Diagnostics.IHiddenStateTapHost, ICudaResidualModifierHost
+public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, DotLLM.Core.Diagnostics.IHiddenStateTapHost, ICudaResidualModifierHost, IInPlaceTurboQuantPreparable
 {
     /// <summary>Optional PostLayer residual modifier (#1919): called on the F32 HiddenState after every layer's closing add. This model has no decode graph, so nothing is bypassed. Null costs one branch per layer.</summary>
     public ICudaResidualModifier? ResidualModifier { get; set; }
@@ -313,7 +313,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// K/V storage is owned internally by this model (a per-attention-layer F16 device
     /// cache) — the returned handle only communicates the capacity to <see cref="Forward(System.ReadOnlySpan{int}, System.ReadOnlySpan{int}, int, IKvCache?)"/>.
     /// </summary>
-    public CudaHybridKvCacheHandle CreateKvCache(int maxSeqLen) => new(maxSeqLen, CanGrowKvStorageTo);   // EnsureF16KvCache keeps rows on growth (#1919)
+    public CudaHybridKvCacheHandle CreateKvCache(int maxSeqLen) { _kvHandlesHandedOut++; return new(maxSeqLen, CanGrowKvStorageTo); }   // EnsureF16KvCache keeps rows on growth (#1919)
 
     /// <summary>
     /// Admission for <see cref="CudaHybridKvCacheHandle.TryGrowTo"/> (issue #1919): the growth copies, so the new storage must fit

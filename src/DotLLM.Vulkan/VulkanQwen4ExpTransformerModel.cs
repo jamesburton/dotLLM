@@ -26,6 +26,15 @@ public sealed class VulkanQwen4ExpSequenceState : IGdnState
     internal VulkanGdnStateCache Gdn { get; }
     internal Qwen4ExpPleState? Ple { get; }
 
+    /// <summary>
+    /// #2239: the sequence's device PLE conv history (ping-pong pair), allocated on the first device-PLE forward. When <see cref="PleOnDevice"/> is true the HOST
+    /// <see cref="Ple"/> conv history is stale by design (only its hash window is live); the choice is made once per sequence, at its first forward.
+    /// </summary>
+    internal VulkanQwen4ExpPleSeqState? PleDev { get; set; }
+
+    /// <summary>#2239: whether this sequence's PLE branch runs on the device (null = not decided yet; <see cref="Reset"/> clears it so the next sequence re-decides).</summary>
+    internal bool? PleOnDevice { get; set; }
+
     /// <inheritdoc/>
     public int NumGdnLayers => Gdn.NumGdnLayers;
 
@@ -60,6 +69,8 @@ public sealed class VulkanQwen4ExpSequenceState : IGdnState
         Gdn.Reset();
         _kv?.Rollback(0);
         Ple?.Reset();
+        if (PleDev is not null) PleDev.NeedsZero = true;
+        PleOnDevice = null;
         Length = 0;
     }
 
@@ -69,6 +80,7 @@ public sealed class VulkanQwen4ExpSequenceState : IGdnState
         Gdn.Dispose();
         _kv?.Dispose();
         _indexer?.Dispose();
+        PleDev?.Dispose();
     }
 }
 
@@ -93,8 +105,139 @@ public sealed class VulkanQwen4ExpSequenceState : IGdnState
 /// (<see cref="AttachMtpHead(string)"/>) and per-row recurrent snapshots live on the model-owned state only (see <c>VulkanQwen4ExpTransformerModel.Mtp.cs</c>); the batch scheduler does not speculate.
 /// </para>
 /// </remarks>
-public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, IContextLimitable
+public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, IContextLimitable, IInPlaceTurboQuantPreparable
 {
+    /// <summary>This model's own K/V format (#2299), or null to follow the process-wide <see cref="KvStorage"/> / <c>DOTLLM_VK_QWEN4EXP_KV</c> default. Set per instance by <see cref="ConfigureKvStorage"/>.</summary>
+    private VulkanKvStorage? _kvStorageOverride;
+
+    /// <summary>The TurboQuant bits the load plan was sized for (<c>BuildFromGguf(..., turboQuantBits)</c>), null when the plan was not TurboQuant.</summary>
+    private int? _plannedTqBits;
+
+    /// <summary>The host owns its KV (one cache per sequence in the model's own format) and never uses the engine's paged pool (#2299).</summary>
+    public bool NeverUsesPagedKv => true;
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// False until the in-place TurboQuant cache and its code-reading attention twins exist (steps V1/V2 of #2299). Nothing is built, no static is
+    /// touched and no format is chosen: a TurboQuant request is refused, never served by the F16 cache.
+    /// </remarks>
+    public bool TryPrepareInPlaceTurboQuantKv(KvCacheConfig kv) => false;
+
+    /// <summary>The codec constants of this instance's in-place TurboQuant K/V (#2299), or null when it is not configured for TurboQuant.</summary>
+    private VulkanTqConstants? _tqConst;
+
+    /// <summary>The TurboQuant layout this instance runs in place, or null.</summary>
+    internal DotLLM.Core.Attention.TurboQuantLayout? TurboQuantLayout => _tqConst?.Layout;
+
+    /// <summary>
+    /// Switches THIS instance's K/V to TurboQuant read in place (#2299): every QSA layer's cache holds only the packed codes and one F16 norm per head
+    /// vector, written by the encode kernel from the final K / V projections and read in code space by the <c>qsa_attention_kvtq</c> gather (the query is
+    /// rotated into K code space after RoPE, the merged output out of V code space BEFORE the sigmoid gate). The MTP head, when attached, keeps its own cache
+    /// in the same codec. No decoded history exists in any format and nothing falls back to another cache format. The codec constants come from the caller
+    /// (<c>TurboQuantCodec</c>: <c>Centroids</c>, the K codec's and the V codec's <c>RotationSigns</c>, <c>InvSqrtD</c>); the Vulkan project does not depend on
+    /// the Engine codec. Sets no process-wide static. Returns false, changing nothing observable, when the host cannot serve it (QSA disabled, head dim not
+    /// a power of two at most 256, an odd KV head count, a missing SPIR-V blob). Call it before the first forward: it re-creates the default sequence state.
+    /// <para>The user-facing capability (<see cref="IModel.SupportsInPlaceTurboQuant"/>) stays false until step F1 of #2299 flips it.</para>
+    /// </summary>
+    /// <param name="mseBits">Bits per coordinate (1..8).</param>
+    /// <param name="centroids">The <c>2^mseBits</c> centroids, already scaled by 1/sqrt(d).</param>
+    /// <param name="signsK">K rotation signs (+-1, head-dim entries).</param>
+    /// <param name="signsV">V rotation signs (a different seed).</param>
+    /// <param name="invSqrtD">The codec's exact 1/sqrt(headDim).</param>
+    /// <param name="normFormat">Norm storage, F16 (default) or BF16.</param>
+    /// <returns>Whether this instance now runs TurboQuant K/V in place.</returns>
+    public bool TryUseInPlaceTurboQuantKv(int mseBits, ReadOnlySpan<float> centroids, ReadOnlySpan<float> signsK, ReadOnlySpan<float> signsV, float invSqrtD,
+        DotLLM.Core.Attention.TqNormFormat? normFormat = null)
+    {
+        if (_spvDir is null || !VulkanQwen4ExpQsa.Enabled) return false;
+        int hd = Config.HeadDim, nkv = Config.NumKvHeads;
+        if (hd <= 0 || (hd & (hd - 1)) != 0 || hd > TqRotateKernel.MaxHeadDim) return false;
+        if (mseBits is < 1 or > 8) throw new ArgumentOutOfRangeException(nameof(mseBits));
+        if (centroids.Length != 1 << mseBits) throw new ArgumentException("centroids must have 2^mseBits entries.", nameof(centroids));
+        if (signsK.Length != hd || signsV.Length != hd) throw new ArgumentException("signs must have headDim entries.", nameof(signsK));
+        var layout = new DotLLM.Core.Attention.TurboQuantLayout(hd, nkv, mseBits, normFormat ?? DotLLM.Core.Attention.TurboQuantLayout.DefaultNorm);
+        if (layout.Norm == DotLLM.Core.Attention.TqNormFormat.F32Reference)
+            throw new NotSupportedException("FP32 norms are a reference format (oracles, A/B measurement); a serving cache stores F16 or BF16 norms (CLAUDE.md precision rule 1).");
+        if (layout.Norm is not (DotLLM.Core.Attention.TqNormFormat.F16 or DotLLM.Core.Attention.TqNormFormat.Bf16) || (nkv & 1) != 0) return false;
+        var candidate = new VulkanTqConstants(layout, centroids.ToArray(), signsK.ToArray(), signsV.ToArray(), invSqrtD);
+        // Idempotent like ConfigureKvStorage: the identical codec already in effect is a no-op, also once the format is locked.
+        if (_kvStorageOverride == VulkanKvStorage.Tq && _tqConst is not null && _tqConst.SameCodec(candidate)) return true;
+        if (KvFormatLocked)
+            throw new InvalidOperationException("This qwen4exp model already runs a K/V format (a sequence state, a cache or a forward is live); configure TurboQuant right after the load, before the first state or forward.");
+        if (_plannedTqBits is { } planned && planned != mseBits)
+            throw new InvalidOperationException($"The load plan (residency, KV capacity, default context) was sized for TurboQuant {planned} bits per coordinate; configuring {mseBits} bits would invalidate it. Reload with BuildFromGguf(..., turboQuantBits: {mseBits}).");
+        try
+        {
+            // The core's encode / rotation / dense twins first: if they cannot be built nothing observable has changed (the QSA twin is built atomically).
+            _core.Q4EnsureTurboQuantKernels(layout);
+            _qsa.EnableTurboQuant(_spvDir, layout);
+        }
+        catch (Exception e) when (e is FileNotFoundException or NotSupportedException or Interop.VulkanException)
+        {
+            return false;
+        }
+        _tqConst = candidate;
+        _kvStorageOverride = VulkanKvStorage.Tq;
+        RebuildDefaultStateForTest();
+        return true;
+    }
+
+    /// <summary>TEST SEAM (#2299): the scratch-decode oracle for the trunk AND the MTP head cores (see <c>Q4TqOracleDecode</c>); null in production.</summary>
+    internal Func<nint, VulkanNemotronHKvCache, int, int, (VulkanDevice.Buffer K, VulkanDevice.Buffer V)>? TqOracleDecode
+    {
+        get => _core.Q4TqOracleDecode;
+        set { _core.Q4TqOracleDecode = value; if (_mtp is not null) _mtp.Core.Q4TqOracleDecode = value; }
+    }
+
+    /// <summary>TEST SEAM (#2299): drops the kernel descriptor caches of the trunk and head cores (after the oracle scratch was (re)allocated).</summary>
+    internal void InvalidateCoreCaches() { _core.Q4InvalidateCaches(); _mtp?.Core.Q4InvalidateCaches(); }
+
+    /// <summary>Bytes per token of the K/V + indexer caches in THIS instance's K/V format (what the overflow message and the attach estimate charge).</summary>
+    internal long InstanceKvBytesPerToken => Qwen4ExpResidencyPlan.ContextBytes(Config, 4096, KvElementBytes(InstanceKvStorage, _tqConst?.Layout), IndexerRawF16) / 4096;
+
+    /// <summary>
+    /// The K/V format a new sequence state of THIS model gets (#2299): its own <see cref="ConfigureKvStorage"/> choice, else the process-wide
+    /// <see cref="KvStorage"/> default; F32 when the QSA indexer is off (only the QSA kernels read the narrow formats), as <see cref="EffectiveKvStorage"/>.
+    /// </summary>
+    public VulkanKvStorage InstanceKvStorage => VulkanQwen4ExpQsa.Enabled ? _kvStorageOverride ?? KvStorage : VulkanKvStorage.F32;
+
+    /// <summary>
+    /// Sets this model's K/V format (F32, F16 or Q8_0) without touching the process-wide <see cref="KvStorage"/> (#2299), so a process can hold
+    /// two models in two formats and a request can choose its format instead of the environment. Re-creates the default sequence state in the
+    /// new format. Idempotent: the format already in effect is a no-op, and changing it once any state or cache has been handed out or the default state holds K/V throws
+    /// <see cref="InvalidOperationException"/> (it would discard live history). The environment variable keeps working for a
+    /// model that is never configured. TurboQuant is not a format of this method: it arrives with its in-place cache (V1 of #2299) and is refused here.
+    /// </summary>
+    /// <param name="storage">F32, F16 or Q8_0.</param>
+    /// <exception cref="NotSupportedException">TurboQuant, or a format whose shaders are not loaded.</exception>
+    public void ConfigureKvStorage(VulkanKvStorage storage)
+    {
+        if (storage is not (VulkanKvStorage.F32 or VulkanKvStorage.F16 or VulkanKvStorage.Q8_0))
+            throw new NotSupportedException($"The qwen4exp Vulkan host stores K/V as F32, F16 or Q8_0, not {storage}; TurboQuant KV on this host is #2299 (in progress).");
+        ResolveKvStorage(storage);   // throws for a missing shader before anything is changed
+        var effective = VulkanQwen4ExpQsa.Enabled ? storage : VulkanKvStorage.F32;
+        if (effective == InstanceKvStorage)
+        {
+            _kvStorageOverride = storage;   // same format: pin it, change nothing else (idempotent, safe after use)
+            return;
+        }
+        if (KvFormatLocked)
+            throw new InvalidOperationException(
+                $"This qwen4exp model already runs in {InstanceKvStorage} K/V (a sequence state, a cache or a forward is live); it cannot switch to {storage}. " +
+                "Configure the format right after the load, before the first state or forward.");
+        _kvStorageOverride = storage;
+        _tqConst = null;
+        RebuildDefaultStateForTest();
+    }
+
+    /// <summary>Sequence states and caches handed to callers (their K/V was allocated in the current format).</summary>
+    private int _handedOut;
+
+    /// <summary>True once any state, cache or forward has used the current K/V format, so switching it would orphan live K/V.</summary>
+    private bool KvFormatLocked => _handedOut > 0 || _defaultState.Length > 0 || _defaultState.OwnKvAllocatedForTests > 0;
+
+    private T HandOut<T>(Func<T> make) { _handedOut++; return make(); }
+
     private readonly VulkanDevice _device;
     private readonly GgufFile _gguf;
     private readonly VulkanQwen3MoeHybridTransformerModel _core;
@@ -118,6 +261,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     private GgufFile? _edge0Ple;
     private readonly Qwen4ExpPleBranch? _ple;
     private readonly VulkanQwen4ExpPleGpu? _pleGpu;
+    private readonly VulkanQwen4ExpPleDevice? _pleDev;
     private readonly int _pleLayer;
     private readonly List<nint> _owned;
     private readonly (nint Ptr, long Bytes)? _hostOnlyTable;
@@ -254,9 +398,11 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         VulkanQwen3MoeMoeUpload.LayerBundle[] moe, Qwen4ExpPleBranch? ple, int pleLayer, List<nint> owned,
         (nint, long)? hostOnlyTable, Qwen4ExpGatedResidualKernel gr, GroupRmsNormF32Kernel groupRms,
         GdnPostScanGateF32Kernel sigmoidGate, int kvCapacity, long weightBytes, VulkanQwen4ExpQsa qsa, bool hostEmbedding,
-        VulkanQwen4ExpPleGpu? pleGpu = null)
+        VulkanQwen4ExpPleGpu? pleGpu = null, VulkanQwen4ExpPleDevice? pleDev = null, VulkanKvStorage? kvStorage = null)
     {
+        _kvStorageOverride = kvStorage;   // before the default state below: the load plan was made for this format (#2299)
         _pleGpu = pleGpu;
+        _pleDev = pleDev;
         _plannedRows = Qwen4ExpResidencyPlan.PlannedRows(kvCapacity);   // what the loader allocated first; SetPlannedRows may widen it
         _qsa = qsa;
         _hostEmbedding = hostEmbedding;
@@ -273,7 +419,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _vocab = config.VocabSize; _eps = config.NormEpsilon; _kvCapacity = kvCapacity; _weightBytes = weightBytes;
         EnsureScratch(1);
         _core.Q4AttentionHook = _qsa;
-        _defaultState = CreateState();
+        _defaultState = NewState();
     }
 
     // ───────────────────────────── state ─────────────────────────────
@@ -287,12 +433,24 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <summary>Allocates a fresh sequence state (KV capacity <see cref="DenseContextLimit"/>).</summary>
     public VulkanQwen4ExpSequenceState CreateState()
     {
+        _handedOut++;
+        return NewState();
+    }
+
+    private VulkanQwen4ExpSequenceState NewState()
+    {
         // The formats are read now, so one state is internally consistent even if the switches change later.
         var storage = ResolveKvStorage();
         bool lazy = LazyKv, rawF16 = IndexerRawF16;
         if (rawF16 && !_qsa.F16Supported) throw new NotSupportedException("F16 indexer keys need qsa_pool_f16raw.spv / convert_f32_to_f16_range.spv next to the other SPIR-V blobs.");
-        return new(_core.Q4CreateGdnState(), () => _core.Q4CreateKvCache(_kvCapacity, storage, lazy), _ple?.CreateState(),
+        var tqc = storage == VulkanKvStorage.Tq ? _tqConst : null;
+        Func<VulkanNemotronHKvCache> kvFactory = tqc is not null
+            ? () => _core.Q4CreateKvCache(_kvCapacity, tqc, lazy)
+            : () => _core.Q4CreateKvCache(_kvCapacity, storage, lazy);
+        var state = new VulkanQwen4ExpSequenceState(_core.Q4CreateGdnState(), kvFactory, _ple?.CreateState(),
             () => new VulkanQwen4ExpIndexerState(_device, _qsa.Ordinal.Count(o => o >= 0), _kvCapacity, _q4.IndexerKeyLength, _q4.IndexerBlockSize, lazy, rawF16));
+        if (_pleDev is not null) state.PleDev = _pleDev.CreateSeqState();   // #2239: a ping-pong pair of conv history (2 x 288 KiB at F32 on Qwen4-35B-A3B), allocated with the state so no forward pays for it
+        return state;
     }
 
     /// <summary>
@@ -303,13 +461,16 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     internal DeviceMemoryAdmissionException ContextOverflow(int reach)
         => new($"qwen4exp on Vulkan serves a {Config.MaxSequenceLength}-token context window (K/V and indexer caches sized for {_kvCapacity}); " +
                $"this call would reach {reach}. Shorten the prompt or max_tokens, or restart with a larger --ctx-size (DOTLLM_VK_QWEN4EXP_CONTEXT) if the device has the memory " +
-               $"(K/V + indexer cost {KvBytesPerToken(Config) / 1024.0:F1} KiB per token in the current {EffectiveKvStorage} K/V format).");
+               $"(K/V + indexer cost {InstanceKvBytesPerToken / 1024.0:F1} KiB per token in the current {InstanceKvStorage} K/V format).");
 
-    private VulkanKvStorage ResolveKvStorage()
+    private VulkanKvStorage ResolveKvStorage() => ResolveKvStorage(InstanceKvStorage);
+
+    private VulkanKvStorage ResolveKvStorage(VulkanKvStorage s)
     {
-        var s = EffectiveKvStorage;
         if (s == VulkanKvStorage.F16 && !_qsa.F16Supported)
             throw new NotSupportedException("DOTLLM_VK_QWEN4EXP_KV=f16 needs qsa_attention_f16kv.spv / convert_f32_to_f16_range.spv next to the other SPIR-V blobs.");
+        if (s == VulkanKvStorage.Tq && (_tqConst is null || !_qsa.TurboQuantSupported))
+            throw new NotSupportedException("TurboQuant K/V on the qwen4exp Vulkan host needs TryUseInPlaceTurboQuantKv (codec constants and qsa_attention_kvtq.spv).");
         if (s == VulkanKvStorage.Q8_0 && !_qsa.Q8Supported)
             throw new NotSupportedException("DOTLLM_VK_QWEN4EXP_KV=q8_0 needs qsa_attention_q8kv.spv / convert_f32_to_q8_0_kv_range.spv next to the other SPIR-V blobs.");
         return s;
@@ -319,7 +480,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// Allocates an engine KV cache for the QSA layers (capacity clamped to <see cref="ContextCapacity"/>), in the format of <see cref="KvStorage"/>;
     /// grows on demand unless <see cref="LazyKv"/> is off.
     /// </summary>
-    public VulkanNemotronHKvCache CreateKvCache(int maxSeqLen) => _core.Q4CreateKvCache(Math.Min(maxSeqLen, _kvCapacity), ResolveKvStorage(), LazyKv);
+    public VulkanNemotronHKvCache CreateKvCache(int maxSeqLen) => HandOut(() =>
+    {
+        var storage = ResolveKvStorage();
+        int len = Math.Min(maxSeqLen, _kvCapacity);
+        return storage == VulkanKvStorage.Tq ? _core.Q4CreateKvCache(len, _tqConst!, LazyKv) : _core.Q4CreateKvCache(len, storage, LazyKv);
+    });
 
     /// <summary>
     /// Grows the lazily allocated K/V cache and indexer state of a sequence to hold <paramref name="positions"/> positions (before any recording), and
@@ -354,7 +520,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     {
         _core.Q4Submit.DrainPipelined();
         var old = _defaultState;
-        _defaultState = CreateState();
+        _defaultState = NewState();
         old.Dispose();
         _core.Q4InvalidateCaches(); _qsa.InvalidateDescriptorCaches();
     }
@@ -630,6 +796,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         if (rows > _plannedRows)
         {
             _pleGpu?.GrowRows(_device, rows);
+            _pleDev?.GrowRows(rows);
             _core.Q4EnsureCapacity(rows);
             EnsureScratch(rows);
             _core.Q4InvalidateCaches();   // the PLE row buffers were re-created too (only when something grew: an idle invalidate re-allocates lazily)
@@ -744,7 +911,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
         bool resized = _core.Q4EnsureCapacity(T);
         EnsureScratch(T);
-        if (resized) { _gr.InvalidateDescriptorCache(); _argMax?.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _groupRmsOop?.InvalidateDescriptorCache(); _grNormInject?.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
+        if (resized) { _pleDev?.InvalidateDescriptorCache(); _gr.InvalidateDescriptorCache(); _argMax?.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _groupRmsOop?.InvalidateDescriptorCache(); _grNormInject?.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
         _core.Q4UploadPositions(positions);
         if (!VulkanQwen4ExpQsa.Enabled && state.Length + T > _qsa.DenseLimit)
             throw new NotSupportedException("The QSA indexer is disabled (DOTLLM_VK_QWEN4EXP_QSA=0): attention is dense and only exact up to " +
@@ -852,15 +1019,27 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             tier.Begin = () => { Begin(); return cmd; };
         }
         _core.Q4StageBegin();
-        if (NgramPrefetch) _ple?.BeginPrefetch(tokenIds, state.Ple!);   // #822: the n-gram rows depend only on token ids - start paging the table in before layer 0
+        // #2239: the whole n-gram branch on the device (hash + gather + projections + apply), decided once per sequence at its first forward. The host
+        // conv history of such a sequence is stale by design, so a later forward never changes the choice (flipping PleOnGpu / PleDevice mid-sequence is inert).
+        bool pleDevice = false;
+        if (_ple is not null && _pleDev is not null && _pleGpu is not null)
+        {
+            state.PleOnDevice ??= PleDevice && PleOnGpu && T <= _pleGpu.MaxRows;
+            pleDevice = state.PleOnDevice.Value;
+            if (pleDevice && state.PleDev is { } pds0 && state.Length == 0) { if (PleConvStorage == PleConvFormat.F32 && !PleConvWide) throw new InvalidOperationException("PleConvStorage F32 needs DOTLLM_VK_Q4E_PLE_CONV=f32 set before the process starts (the buffers are sized at load)."); pds0.Fmt = PleConvStorage; }   // the history is stored in this format for the whole sequence
+            if (pleDevice && T > _pleGpu.MaxRows)
+                throw new InvalidOperationException($"PLE on the device handles {_pleGpu.MaxRows} rows per forward, got {T}: split the call.");
+        }
+        if (NgramPrefetch && !pleDevice) _ple?.BeginPrefetch(tokenIds, state.Ple!);   // #822: the n-gram rows depend only on token ids - start paging the table in before layer 0
         // #885: the PLE key/value projections need only the token ids: run them on the GPU ahead of layer 0 (short forwards), so the host step
         // between layer 0 and layer 1 is just the residual-dependent remainder (no 131 MB F32 CPU GEMM).
-        bool pleOnGpu = _ple is not null && _pleGpu is not null && PleOnGpu && T <= _pleGpu.MaxRows;
+        bool pleOnGpu = _ple is not null && _pleGpu is not null && PleOnGpu && T <= _pleGpu.MaxRows && !pleDevice;
         // #2239 split-gap: on a per-half-layer split forward the host gather (8 ms at 512 rows, 26 ms at 2048) ran before the first submit, with
         // the GPU idle. Deferred, it runs at the PLE layer while the GPU executes the layers before it (already submitted), and the projections
         // are recorded right before the host step. Same kernels on the same inputs: bit-identical.
         bool pleDefer = pleOnGpu && splitHalves && PleDeferGather && _pleLayer > 0 && PipelinedSplitDepth > 0;
         if (pleOnGpu && !pleDefer) { RecordPleProjections(cmd, tokenIds, state.Ple!, T); PleGpuForwards++; }
+        if (pleDevice) RecordPleDeviceStart(cmd, tokenIds, state, T);
         RecordEmbedding(cmd, tokenIds);
         Barrier();
         _core.Q4Stage("embed");
@@ -869,8 +1048,18 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
         for (int il = 0; il < Config.NumLayers; il++)
         {
-            // ── n-gram branch (host): R += PLE(R, token history) ──
-            if (pleOnGpu && il == _pleLayer)
+            // ── n-gram branch: R += PLE(R, token history) ──
+            if (pleDevice && il == _pleLayer)
+            {
+                // #2239: on the device, inside this command buffer: no download, no host step, no upload.
+                var pst = state.PleDev!;
+                if (recorded > 0) state.Ple!.RecordTokenRows(tokenIds, recorded);
+                _pleDev!.RecordApply(cmd, Barrier, _res, _pleGpu!.KeyOut, _pleGpu.ValueOut, pst, T);
+                if (PleDeviceMutant != PleDevMutant.StaleIds) Qwen4ExpPle.AdvanceHistory(state.Ple!.TokenHistory, tokenIds);   // mutant: the carried hash window never advances
+                Barrier();
+                _core.Q4Stage("ple_apply_dev");
+            }
+            else if (pleOnGpu && il == _pleLayer)
             {
                 if (pleDefer) { RecordPleProjections(cmd, tokenIds, state.Ple!, T); PleGpuForwards++; PleDeferredGathers++; }
                 var pg = _pleGpu!;
@@ -911,7 +1100,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                 Barrier();
                 _core.Q4Stage("~ple");
             }
-            else if (_ple is not null && il == _pleLayer)
+            else if (_ple is not null && il == _pleLayer && !pleDevice)
             {
                 End();
                 int n = T * row;
@@ -1175,6 +1364,133 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     /// <summary>Test hook (#885): forwards whose PLE key/value projections ran on the GPU.</summary>
     internal long PleGpuForwards { get; private set; }
+
+    /// <summary>
+    /// #2239: the device n-gram branch, ahead of layer 0 (it depends on the ids only): the host hashes the ids and uploads the needed PACKED table rows (the only PLE host-to-device
+    /// traffic of the forward); the row dequant and both projections are recorded here.
+    /// </summary>
+    private void RecordPleDeviceStart(nint cmd, ReadOnlySpan<int> tokenIds, VulkanQwen4ExpSequenceState state, int T)
+    {
+        var pst = state.PleDev ??= _pleDev!.CreateSeqState();
+        if (pst.NeedsZero) { VulkanQwen4ExpPleDevice.RecordZero(cmd, pst); KernelSupport.ComputeTransferFullBarrier(cmd); }
+        ReadOnlySpan<int> window = state.Ple!.TokenHistory;
+        if (PleDeviceMutant == PleDevMutant.WindowOffByOne) window = new[] { window[1], tokenIds[0] };   // mutant: the hash window slid one token too far
+        long[]? mult = null, offs = null;
+        if (PleDeviceMutant == PleDevMutant.WrongSeed) { mult = (long[])_ple!.Multipliers.Clone(); mult[0] += 2; }   // mutant: a wrong hash multiplier
+        if (PleDeviceMutant == PleDevMutant.WrongRow) { offs = (long[])_ple!.HeadOffsets.Clone(); offs[0] += 1; }   // mutant: a wrong table row of one head
+        // llama.cpp-style host get_rows BEFORE the graph: hash the ids and copy only the needed rows, still packed, out of the mapping in place.
+        long packed = (long)T * _pleDev!.RowBytesPerToken;
+        byte[] raw = System.Buffers.ArrayPool<byte>.Shared.Rent((int)packed);
+        try
+        {
+            long g0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            _ple!.GatherRawRows(tokenIds, window, raw.AsSpan(0, (int)packed), mult, offs);
+            _pleDev.UploadRows(raw.AsSpan(0, (int)packed));
+            _core.Q4AddStageMs("host.ple_rows", (System.Diagnostics.Stopwatch.GetTimestamp() - g0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+            PleDeviceRowBytes += packed;
+        }
+        finally { System.Buffers.ArrayPool<byte>.Shared.Return(raw); }
+        var pg = _pleGpu!;
+        _pleDev.RecordDequant(cmd, pg.Emb, T);
+        KernelSupport.ComputeTransferFullBarrier(cmd);
+        _core.Q4Stage("ple_gather_dev");
+        pg.Record(_core, cmd, T);
+        KernelSupport.ComputeTransferFullBarrier(cmd);
+        _core.Q4Stage("ple_proj");
+        PleDeviceForwards++; PleGpuForwards++;
+    }
+
+    /// <summary>Deliberately wrong device-PLE behaviours the unit parity test must catch (#2239 mutants; None in production).</summary>
+    public enum PleDevMutant
+    {
+        /// <summary>Production behaviour.</summary>
+        None,
+        /// <summary>The uploaded hash window slid one token too far.</summary>
+        WindowOffByOne,
+        /// <summary>A wrong hash multiplier in the device constants.</summary>
+        WrongSeed,
+        /// <summary>A wrong table row offset of one head in the device constants.</summary>
+        WrongRow,
+        /// <summary>The carried hash window never advances (stale previous-token ids at decode).</summary>
+        StaleIds,
+        /// <summary>The conv-history rollback to "after row r" shifts by <c>r</c> instead of <c>r + 1</c> (both the lazy-restore recording and its test seam).</summary>
+        RestoreShiftOff,
+        /// <summary>The ping-pong live pointer never flips after a forward (the next chunk reads the stale history).</summary>
+        SkipFlip,
+        /// <summary>The dilated conv reads its taps one row too close (dilation - 1).</summary>
+        WrongTap,
+    }
+
+    /// <summary>Test seam: the active <see cref="PleDevMutant"/> (read per forward by the host row gather).</summary>
+    internal static PleDevMutant PleDeviceMutant { get; set; }
+
+    /// <summary>
+    /// Test hook (#2239): runs ONLY the device n-gram branch on <paramref name="residual"/> (<c>[tokens, streams*hidden]</c> F32) for a sequence state and returns the corrected residual,
+    /// so a test can compare the device output against <see cref="Qwen4ExpPleBranch.Apply"/> chunk by chunk (the conv history carries across calls on both sides).
+    /// </summary>
+    internal float[] PleDeviceApplyForTests(ReadOnlySpan<int> tokenIds, VulkanQwen4ExpSequenceState state, ReadOnlySpan<float> residual, int recordRows = 0)
+    {
+        if (_pleDev is null || _pleGpu is null || _ple is null) throw new InvalidOperationException("The device PLE branch is not resident (load with PleDevice on).");
+        int T = tokenIds.Length, row = _streams * _hidden;
+        if (residual.Length != T * row) throw new ArgumentException("residual must be [tokens, streams*hidden].", nameof(residual));
+        bool resized = _core.Q4EnsureCapacity(T);
+        EnsureScratch(T);
+        if (resized) { _pleDev.InvalidateDescriptorCache(); }
+        state.PleOnDevice = true;
+        if (state.PleDev is { } hp) hp.Fmt = PleConvStorage;
+        state.Ple!.InvalidateRows();
+        _device.Upload(residual, _res);
+        var submit = _core.Q4Submit;
+        submit.Begin();
+        nint cmd = submit.CommandBuffer;
+        KernelSupport.HostToComputeBarrier(cmd);
+        RecordPleDeviceStart(cmd, tokenIds, state, T);
+        if (recordRows > 0) state.Ple.RecordTokenRows(tokenIds, recordRows);
+        _pleDev.RecordApply(cmd, () => KernelSupport.ComputeTransferFullBarrier(cmd), _res, _pleGpu.KeyOut, _pleGpu.ValueOut, state.PleDev!, T);
+        if (PleDeviceMutant != PleDevMutant.StaleIds) Qwen4ExpPle.AdvanceHistory(state.Ple.TokenHistory, tokenIds);
+        KernelSupport.ComputeToHostBarrier(cmd);
+        submit.SubmitAndWait();
+        var host = new float[T * row];
+        _device.Download(_res, host);
+        return host;
+    }
+
+    /// <summary>Test hook (#2239): rolls the device conv history back to "after row <paramref name="row"/>" of the last recorded chunk (the lazy-restore recording, run in its own submission).</summary>
+    internal void PleDeviceRestoreForTests(VulkanQwen4ExpSequenceState state, int row)
+    {
+        state.Ple!.RestoreRow(row);
+        using var ctx = _device.CreateSubmitContext();
+        ctx.Begin();
+        _pleDev!.RecordHistory(ctx.CommandBuffer, state.PleDev!.Other, state.PleDev.Live, VulkanQwen4ExpPleDevice.RestoreShift(row), state.PleDev.Fmt);
+        ctx.SubmitAndWait();
+    }
+
+    /// <summary>Test hook (#2239): the host n-gram branch (the reference arm of the device-parity tests).</summary>
+    internal Qwen4ExpPleBranch? PleBranchForTests => _ple;
+
+    /// <summary>Test hook (#2239): forwards whose n-gram branch (row dequant, projections, apply) ran on the device.</summary>
+    internal long PleDeviceForwards { get; private set; }
+
+    /// <summary>Diagnostic (#2239): packed table bytes copied host-to-device for the device n-gram branch (the only PLE bounce; <c>1152</c> per token on Qwen4-35B-A3B).</summary>
+    internal long PleDeviceRowBytes { get; private set; }
+
+    /// <summary>#2239: storage format of the device PLE conv input / history for new sequences (F32 by default: James's 2026-12-07 sign-off, an exception to precision rule 1 (+16 KB per row over BF16, speed-neutral, restores the LoRA cross-device error to the host-branch level); <c>DOTLLM_VK_Q4E_PLE_CONV=f16|bf16|q8</c> select the narrower opt-in formats, and the buffers are then sized narrow).</summary>
+    public static PleConvFormat PleConvStorage { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_CONV")?.ToLowerInvariant() switch { "f16" => PleConvFormat.F16, "bf16" => PleConvFormat.Bf16, "q8" => PleConvFormat.Q8, _ => PleConvFormat.F32 };
+
+    /// <summary>True unless a narrower <c>DOTLLM_VK_Q4E_PLE_CONV</c> was chosen at startup (default and <c>f32</c>): the conv-input buffers are sized for F32 (an in-process A/B can then flip <see cref="PleConvStorage"/> to <see cref="PleConvFormat.F32"/>).</summary>
+    internal static bool PleConvWide { get; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_CONV")?.ToLowerInvariant() is not ("f16" or "bf16" or "q8");   // exactly the values PleConvStorage maps to F32
+
+    /// <summary>Whether the device n-gram branch was built at load (the table type has a device row decoder; the table itself stays a host mapping).</summary>
+    internal bool PleDeviceResident => _pleDev is not null;
+
+    /// <summary>
+    /// #2239: run the n-gram branch on the device, llama.cpp style. The host hashes the token ids before the forward and copies only the needed table rows, still PACKED, out of the
+    /// GGUF mapping (1152 B per token on Qwen4-35B-A3B: the one host-to-device PLE bounce; the table itself stays a host mapping, nothing resident); the device decodes the rows,
+    /// runs both projections, norms + gate, the dilated conv and the residual add inside the forward, with no download and no host step. Decided per sequence at its first forward.
+    /// <b>On by default</b>; <c>DOTLLM_VK_Q4E_PLE_DEVICE=0</c> (or setting this false) keeps the host branch, the reference arm. Not bit-identical to it (reduction order, <c>exp</c>,
+    /// device conv-input storage when an opt-in narrow format is chosen): in-process interleaved A/B on the real 35B file: pp512 +3.1%, pp2048 +1.9%, decode -0.5 ms, KL inside the gate in every shape.
+    /// </summary>
+    public static bool PleDevice { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_PLE_DEVICE") != "0";
 
     /// <summary>Gathers the table rows on the host, writes them to the device scratch and records both projections (key, value).</summary>
     private void RecordPleProjections(nint cmd, ReadOnlySpan<int> tokenIds, Qwen4ExpPleState pleState, int T)
@@ -1578,6 +1894,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _ple?.Prefetcher?.Dispose();
         _ple?.Dispose();   // the branch's private PLE host pool (#2239)
         _pleGpu?.Dispose();
+        _pleDev?.Dispose();
         _splitTrace?.Dispose();
         _defaultState.Dispose();
         foreach (var m in _moe) m.Dispose();

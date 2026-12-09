@@ -74,7 +74,11 @@ public static class TurboQuantKv
     {
         if (formatMismatch is not null) return formatMismatch;
         return TurboQuantKvSupport.RefusalReason(kv, new TurboQuantContext(
-            command, backend, paged, config, HostSupportsInPlace: null, hasDraftModel, MtpWillAttach: false, CacheWindow: kv.MixedPrecisionWindowSize));
+            command, backend, paged, config,
+            // A never-paged architecture skips the paged rule only once its host runs the request in place (#2299); the load is not needed to know.
+            HostSupportsInPlace: config is not null && TurboQuantKvSupport.ArchitectureRunsInPlace(config) ? true : null,
+            hasDraftModel, MtpWillAttach: false, CacheWindow: kv.MixedPrecisionWindowSize,
+            HostNeverPaged: config is not null ? TurboQuantKvSupport.NeverPagedArchitecture(config) : null));
     }
 
     /// <summary>
@@ -101,7 +105,9 @@ public static class TurboQuantKv
         PrepareHost(model, kv, config);
         return TurboQuantKvSupport.RefusalReason(kv, new TurboQuantContext(
             command, TurboQuantKvSupport.BackendOf(model), paged, config, model.SupportsInPlaceTurboQuant(kv), hasDraftModel, mtpWillAttach,
-            CacheWindow: kv.MixedPrecisionWindowSize, HostIsPlainCpuTransformer: model.GetType() == typeof(TransformerModel)));
+            CacheWindow: kv.MixedPrecisionWindowSize, HostIsPlainCpuTransformer: model.GetType() == typeof(TransformerModel),
+            HostNeverPaged: model.NeverUsesPagedKv,
+            HostMtpSupportsInPlace: mtpWillAttach ? model.SupportsInPlaceTurboQuantMtp(kv) : null));
     }
 
     /// <summary>
@@ -110,6 +116,12 @@ public static class TurboQuantKv
     /// </summary>
     private static void PrepareHost(IModel model, KvCacheConfig kv, ModelConfig config)
     {
+        // The Qwen4Exp hosts (CPU, Vulkan, CUDA) prepare themselves per instance from the request (#2299): no static, no environment variable.
+        if (model is IInPlaceTurboQuantPreparable preparable)
+        {
+            if (kv.IsTurboQuantAny && TurboQuantInPlaceSupport.Eligible(kv, config)) preparable.TryPrepareInPlaceTurboQuantKv(kv);
+            return;
+        }
         if (model is not DotLLM.Vulkan.VulkanTransformerModel vk || !TurboQuantInPlaceSupport.Eligible(kv, config)) return;
         var codecK = new TurboQuantCodec(config.HeadDim, kv.TurboQuantBits, kv.TurboQuantSeed);
         var codecV = new TurboQuantCodec(config.HeadDim, kv.TurboQuantBits, kv.TurboQuantSeed ^ TurboQuantCodec.VSeedMask);
@@ -133,6 +145,8 @@ public static class TurboQuantKv
         // depends on a caller having run PostLoadRefusal first.
         if (model is DotLLM.Vulkan.VulkanTransformerModel vkHost)
             PrepareHost(vkHost, kv, vkHost.Config);
+        else if (model is IInPlaceTurboQuantPreparable)
+            PrepareHost(model, kv, model.Config);
         switch (model)
         {
             case DotLLM.Cuda.CudaTransformerModel cuda when cuda.SupportsInPlaceTurboQuant(kv):
@@ -157,6 +171,19 @@ public static class TurboQuantKv
                     return Built(new TurboQuantInPlaceKvCache(KvGeometry.SlotCount(cfg), cfg.NumKvHeads, cfg.HeadDim, size,
                         kv.TurboQuantBits, kv.TurboQuantSeed));
                 };
+            // The Qwen4Exp hosts (#2299). Their capability is false until their backend step lands, so these arms are not reachable yet; they exist so the
+            // step that flips a capability changes the host, not this switch. Each builds the host's own in-place cache: nothing falls through to the F16 cache.
+            case DotLLM.Models.Architectures.Qwen4ExpTransformerModel when model.SupportsInPlaceTurboQuant(kv):
+                return (cfg, size) =>
+                {
+                    Interlocked.Increment(ref s_inPlaceCaches);
+                    return Built(new TurboQuantInPlaceKvCache(KvGeometry.SlotCount(cfg), cfg.NumKvHeads, cfg.HeadDim, size,
+                        kv.TurboQuantBits, kv.TurboQuantSeed));
+                };
+            case DotLLM.Vulkan.VulkanQwen4ExpTransformerModel vq4e when model.SupportsInPlaceTurboQuant(kv):
+                return (_, size) => { Interlocked.Increment(ref s_inPlaceCaches); return Built(vq4e.CreateKvCache(size)); };
+            case DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel cq4e when model.SupportsInPlaceTurboQuant(kv):
+                return (_, size) => { Interlocked.Increment(ref s_inPlaceCaches); return Built(cq4e.CreateKvCache(size)); };
             default:
                 throw new NotSupportedException(
                     $"TurboQuant KV does not run in place on {model.GetType().Name} (#1900); there is no other TurboQuant cache to build.");

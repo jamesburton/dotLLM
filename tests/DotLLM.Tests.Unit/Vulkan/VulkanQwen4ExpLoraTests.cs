@@ -296,7 +296,17 @@ public sealed class VulkanQwen4ExpLoraTests : IDisposable
     /// <summary>The same adapter on the CPU model and on Vulkan: cross-device parity per new site kind (the effect of the adapter, base-to-adapted, must agree).</summary>
     [SkippableTheory]
     [MemberData(nameof(NewKindData))]
-    public void NewSite_MatchesTheCpuModel(string kind)
+    public void NewSite_MatchesTheCpuModel(string kind) => NewSiteMatchesTheCpuModel(kind);   // default device PLE branch (#2239; measured vs CPU 1.02e-4 with the F32 conv input)
+
+    /// <summary>The same check with the host n-gram branch pinned (the cross-device number without the device PLE), for one representative kind.</summary>
+    [SkippableFact]
+    public void NewSite_MatchesTheCpuModel_HostPleBranch()
+    {
+        using var hostPle = new PleHostScope();
+        NewSiteMatchesTheCpuModel("mlp.gate");
+    }
+
+    private void NewSiteMatchesTheCpuModel(string kind)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         var kit = Kit();

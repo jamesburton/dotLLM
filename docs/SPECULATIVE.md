@@ -101,6 +101,42 @@ partials), and its grid and GROUP specialisation reorder F32 sums. Speculative /
 plain greedy at depth. `DOTLLM_VULKAN_SPLITKV_PART=f32` restores the previous partial format; it does not restore bit identity.
 Tests that assert spec == plain greedy on Vulkan must stay below the split threshold or compare distributions, not tokens.
 
+### Dense Q8_0: projections are now row-count invariant (#2296)
+
+Greedy speculative output on dense Q8_0 Llama-3.2 also differed because the projections of a multi-row verify were not the decode
+arithmetic. Three causes, all on the multi-row side (one-token decode is unchanged):
+
+1. o_proj and down_proj took the residual-fused MMQ GEMM for any multi-row forward. 2..16 rows now take the multi-column GEMV and a
+   separate residual add.
+2. 5..16 rows (4-draft rounds and up; prompt lookup verifies 9) ran the FP32-activation GEMV. The Q8_1-activation
+   `matmul_q8_0_mmvq_multi` now serves 2..16 rows (`DOTLLM_VK_SMALLROW_Q8_MAX_ROWS`, default 16); 9..16 rows are two dispatches
+   with a column offset (one 16-column pipeline measured 30.0 ms against 17.7 ms for the old path on 1B).
+3. That kernel left `acc += scale * float(dot)` unfused at 4..8 columns on gfx1151 while the decode kernels fuse it. The shader now
+   spells out a `precise` fma.
+
+Gates: `VulkanQ8_0DecodeColumnParityTests` (kernel, 2..16 columns against the single, dual and residual decode kernels) and
+`DenseSmallRowQ8_0BitIdentityTests` (all logits of 2..16-row forwards against one-token decode, Llama-3.2-1B / 3B Q8_0, with one
+attention kernel pinned). **Accepted by James 2026-12-08:** the attention difference below stays and Vulkan speculation stays
+on by default, so greedy speculative text on Vulkan can differ from plain greedy. Not covered:
+
+- **Attention.** 700-token CLI runs still differ by default (split-KV decode against flash verify, above). With
+  `DOTLLM_VULKAN_DISABLE_SPLIT_DECODE=1 DOTLLM_VULKAN_DISABLE_FLASH_ATTENTION=1` on both sides, all 8 speculative arms matched plain
+  (Llama-3.2-1B and 3B Q8_0, 8060S, 2026-12-08). Those switches are a diagnostic, not a serving configuration.
+- **17 rows and above** (`--draft-tokens` / `--lookup-draft` 16 or more) still run the prefill GEMM.
+- **K-quants on the dense host** also verify on FP32 activations against Q8_1 decode rows: Llama-3.2-1B Q4_K_M logits differ by up
+  to 2e-3 per forward with attention pinned. The 700-token text matched in #2091, but rows are not bit-identical.
+- Prompts, or final prefill chunks, of 2..16 tokens now run the decode arithmetic too, so their logits differ slightly from before.
+
+Speed, same session on the 8060S (Llama-3.2 Q8_0, `run --device vulkan --temp 0`, 200 tokens, `decode_tok_s`, 3 alternated rounds,
+median; ranges within 8% of the median except 1B lookup after, 375-439):
+
+| arm | 1B before | 1B after | 3B before | 3B after |
+|---|---|---|---|---|
+| plain | 138.5 | 139.3 | 54.8 | 54.9 |
+| draft (1B Q8_0), K=3 | 92.4 | 105.5 | 63.8 | 76.2 |
+| draft (1B Q4_K_M), K=7 | 108.2 | 124.4 | 93.7 | 104.1 |
+| prompt lookup (self-repeating prompt) | 409.0 | 432.3 | 68.1 | 70.6 |
+
 ## CPU: Q4_K rows are batch-invariant under the row-lane arithmetic (#1927 E3d)
 
 The CPU Q4_K GEMM takes the row-lane kernel (`MatMul.GemmQ4KRowLane8`: 8 output rows per SIMD lane set) for batches of 16 or more
@@ -339,8 +375,10 @@ Speculative metrics (`acceptance rate`, `drafted`, `accepted`) appear in the sta
 `--lookup-ngram`, default 6, down to 2 tokens) is looked up in earlier context, and the up to `--lookup-draft` (default 8)
 tokens that followed its latest occurrence are proposed. When the match overlaps the suffix (a periodic run) the
 continuation repeats the period. The drafts go through `SpeculativeDecoder`'s verify/accept path unchanged
-(`LookupAndVerify` → shared `Verify`), so greedy output is token-identical to plain decode; a lookup miss is a one-row
-plain step, with no recurrent checkpoint.
+(`LookupAndVerify` → shared `Verify`), so greedy output matches plain decode only where the verify rows are bit-identical to
+decode rows. They are not on Vulkan (attention, [#1926](#vulkan-split-kv-decode-rows-differ-from-verify-rows-1926); from about
+17 keys, so near-ties can flip within the first hundred characters) or on CPU past 2,048 keys (#1927). A lookup miss is a
+one-row plain step, with no recurrent checkpoint.
 
 - **Index** (`PromptLookupDrafter`): a hash chain keyed by the 2-gram ending at each position (`head[bucket]` = latest
   position, `prev[i]` = the previous one in the bucket). Append is O(1); a lookup walks at most 64 candidates newest first
@@ -1737,6 +1775,9 @@ the table was measured on Nano only (Bolt's NVFP4 / IQ2_XXS tables are untouched
 (true of every buffer the model passes today). Why the odd pipelines are slow (register allocation / `lane / NC` store pass) is not established; the workaround makes it moot for 5 and 7.
 
 #### Dense `VulkanTransformerModel`: Q8_0 5..16 rows, Q4_0 / Q5_0 2..16 rows (issue #1420)
+
+Superseded for Q8_0 by [#2296](#dense-q8_0-projections-are-now-row-count-invariant-2296): 5..16 rows use the Q8_1-activation MMVQ,
+and the FP32-activation GEMV measured below is only a fallback. The Q4_0 / Q5_0 part stands.
 
 The Q8_0 Q8_1-activation MMVQ multi GEMV stops at 4 rows, so Llama-3.2-3B Q8_0 jumped from 29 ms (2..4 rows) to 39-40 ms (5..16) on the GEMM, against 19.5 ms for decode.
 5..16 rows now run `MatMulQ8_0GemvMultiKernel` (F32 activations, NR 4), and Q4_0 / Q5_0 the new `matmul_q{4,5}_0_gemv_multi` shaders (from #1420 above) for 2..16 rows.

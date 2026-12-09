@@ -842,6 +842,33 @@ decade as the CPU orders. The text stage-0 bound is therefore `Stage0TextBound` 
 stages and the image prompt keep 3e-3, and the test asserts the adapter's own effect (3.6e-2) is at least 5x the bound so a dropped adapter still fails it. Still to confirm on
 the 3060: the no-adapter CUDA-vs-CPU stage-0 KL on the same prompt (the test now prints it), to bound how much of 3.0e-3 is base-model rather than adapter noise.
 
+### E23 - qwen4exp n-gram (PLE) dilated-conv input and history, F32 vs BF16 vs F16 vs int8 (#2239 / PR #2289; James 2026-12-07: F32 default, an exception to rule 1)
+
+**Decision (James, 2026-12-07): the PLE conv input (`normed`) and its 9-row history are stored F32 on Vulkan and CUDA, by default.** This is an exception to precision rule 1
+(no FP32 tensor storage on hot paths). Cost: **+16 KB per row over BF16 / F16** (8192 channels x 2 extra bytes; 32 KB vs 16 KB per row), +32 MB of scratch at 2048 rows and +295 KB per
+sequence for the history (a ping-pong pair of 9 x 8192 rows, 2 x 147 KB more than BF16, per n-gram layer); speed-neutral. Reason: it restores the cross-device LoRA parity (`mlp.shared_expert.up_proj` vk-vs-cpu error 1.02e-4, the host-branch level; BF16 2.9e-3, F16 2.4e-2).
+Opt-ins on Vulkan: `DOTLLM_VK_Q4E_PLE_CONV=bf16|f16|q8` (the buffers are then sized narrow at startup). The gathered rows are F32 on Vulkan and F16 on CUDA (with F16 key / value projections on CUDA).
+
+Evidence (Strix 8060S, Qwen4-35B-A3B UD-Q4_K_M, device branch against the host branch in the same run; KL against llama.cpp CPU, gate 0.0389):
+
+| | host branch | F16 | BF16 | int8 / group | **F32** |
+|---|---|---|---|---|---|
+| KL c256, 32-row calls | 0.02424 | 0.02593 | 0.02331 | 0.02477 | 0.02221 |
+| KL c256 x2, 1-row decode | 0.02712 | 0.02291 | 0.02352 | 0.02375 | 0.02299 |
+| KL c256 x2, 3-row verify | 0.02743 | 0.02336 | 0.02147 | 0.02520 | 0.02088 |
+| KL c8192 | 0.01995 | 0.01908 | 0.01979 | 0.01876 | 0.01870 |
+| greedy plain-vs-verify divergent prompts (of 4) | 2 | 4 | 3 | 4 | 3 |
+| MTP tokens/round (4 prompts) | 1.98 / 2.44 / 2.38 / 2.16 | 2.02 / 2.44 / 2.38 / 2.21 | 2.02 / 2.44 / 2.44 / 2.21 | 2.16 / 2.02 / 2.32 / 2.16 | 2.11 / 2.44 / 2.38 / 2.07 |
+| LoRA `up_proj` vk-vs-cpu | 1.0e-4 | 2.45e-2 | 2.94e-3 | 2.41e-2 | **1.02e-4** |
+| conv-input bytes per row | | 16 KB | 16 KB | 8 KB + 16 B | 32 KB |
+| pp512 / 1-row decode vs BF16 | | neutral | | neutral | neutral (1068 vs 1067 tok/s; 21.8 vs 21.8 ms) |
+
+**Known rule-2 expansion (the gathered rows are widened, not read packed).** The table rows are copied to the device packed (1152 B per token) but a gather kernel decodes them into a wider scratch before the key / value projections: **Vulkan F32, 16 heads x 2048 x 4 B ~ 8 KB per token** (16 MB at 2048 rows), **CUDA F16 ~ 4 KB per token** (8 MB at 2048 rows). It is bounded by the chunk's row count (scratch, grown at load / first use, not by context) and is a gap to fill with a projection kernel that reads the IQ4_NL / F16 rows directly; it is listed here, not budgeted around.
+
+**The remaining greedy plain-vs-verify divergence is reduction-order drift, not storage.** F32 storage leaves 3 of 4 prompts divergent, like BF16, while the host branch itself diverges on 2 of 4.
+The device branch is not bit-identical to the host branch (reduction order of the group norms and the gate dot, `exp` in the sigmoid / SiLU, FMA order in the conv); that ~1e-7 difference is digitised
+by the downstream Q8 activations and routing into occasional discrete flips (E14, `quantization-digitizes-ulp-reduction-drift`). Storage precision buys the LoRA number, not greedy identity.
+
 ## 6. Decision table: CLAUDE.md rule → evidence
 
 | CLAUDE.md rule (Precision & Expansion) | evidence | verdict |
@@ -929,7 +956,7 @@ PRs #1103, #1122, #1125, #1126.
 | Q6 | Vulkan qwen4exp | activation scratch F32 @1024 planned rows | 3,753 MiB | open | #1138 |
 | Q7 | Vulkan qwen4exp | MTP head routed bank re-quantised Q8_0 → Q4_K/Q5_1 | smaller than file (lossy, not an expansion) | noted only | — |
 | Q8 | Vulkan qwen4exp | host-embedding stage `_embStageAbsorb` (#2239 V3b): the second host-visible F32 staging buffer for an MTP absorb recorded into the same submission as its forward (the first, `_embStage`, serves the forward). Rows are dequantised from the mmap'd table on the host and copied into `HiddenState`; storage is F32 because the hidden state is | `rows x hidden x 4` B, allocated at max(that, 1 MiB) and regrown to the largest absorb (a few MiB at most; one extra buffer beside `_embStage`) | open; staging scratch, not a resident table; same fate as `_embStage` under #1138 | #1138 |
-| Q9 | Vulkan qwen4exp | MTP head's own K/V cache is F32: `CreateMtpState` (`VulkanQwen4ExpTransformerModel.Mtp.cs:524`) calls `Q4CreateKvCache(len)`, whose storage defaults to F32 (`VulkanQwen3MoeHybridTransformerModel.Qwen4Exp.cs:181`), so #2239 P1's F16 default does not reach it | 1 attention layer x 2 x 2 KV heads x 256 x 4 B = 4 KiB/token (2 KiB at F16), small but a stored F32 K/V on a hot path | open (rule 1; needs the MTP draft step's attention to read F16/Q8_0, then KL + acceptance gate) | #1107, #2239 |
+| Q9 | Vulkan qwen4exp | MTP head's own K/V cache was F32 (`Q4CreateKvCache` defaulted to F32, so #2239 P1's F16 default did not reach the head) | 1 attention layer x 2 x 2 KV heads x 256 x 4 B = 4 KiB/token at F32 | **fixed by #2299 (D6)**: the head cache is F16 by default (2 KiB/token, half; relL2 1.8e-5 vs the F32 head on the fixture, `VulkanQwen4ExpTqTests.MtpHead_DefaultsToF16Kv_AndTracksTheF32Head`) and TurboQuant when the trunk runs TurboQuant (the head attends its codes in place through the narrow-KV kernel twins). F32 stays reachable only as an explicit baseline arm (`DOTLLM_VK_Q4E_MTP_KV=f32`). **Real head (Qwen4-35B-A3B UD-Q4_K_M + `mtp-Qwen4-35B-A3B-Q8_0`, hd256, Strix, same-session interleaved, greedy, 2 prompts x 3 reps x 384 tok):** acceptance F16 0.64-0.72 (mean 0.67) vs F32 0.60-0.80 (mean 0.70); decode 56.2-61.0 (58.5) vs 56.6-61.7 (59.5) tok/s, ranges overlap, paired differences about 1.5 sigma and 1 sigma. Draft logits at hd256 (5 prefixes x 3 steps): top-1 30/30 identical, relL2 0.014-0.13, KL(F32 \|\| F16) mean 7.5e-3, worst 3.4e-2 (F32 vs F32 control exactly 0; the same with flash / coopmat / split-decode disabled, so it is F16 storage rounding, not the narrow kernels) `VulkanQwen4ExpRealHeadKvTests` | #1107, #2239, #2299 |
 | H1 | Vulkan hybrid | IQ4_NL / K-quant prefill on scalar F32 GEMMs (not an expansion; the missing MMQ/coopmat path) | Tev1 63 tok/s Strix, 3.7 tok/s Arc | hybrid-dense host now selects from the dense host's table (`VulkanDensePrefillGemmPolicy`): dp4a MMQ on Q8_1 rows for IQ4_NL and for K-quants below the coopmat crossover / without coopmat; weights stay packed | #1149 |
 | L2 | Vulkan LFM2 MoE | F32 KV (`VulkanNemotronHKvCache` F32 path) | per token | open; not measured | #1151 |
 
