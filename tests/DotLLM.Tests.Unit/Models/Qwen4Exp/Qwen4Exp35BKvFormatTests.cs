@@ -32,7 +32,7 @@ public sealed class Qwen4Exp35BKvFormatTests
         DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlash = arm switch { "f16g" or "f16s1" => 0, "f16sp" => 2, "f16t32" => 4, "q8sp" => 2, _ => 1 };
     }
 
-    // #2299 M1a: TurboQuant arms "tq8" / "tq4" (MSE stage, in place, the default seed of KvCacheConfig) and "tq8mut" (control: V signs = K signs).
+    // #2299 M1a: TurboQuant arms "tq8" / "tq4" (MSE stage, in place, the default seed of KvCacheConfig) and the mutant controls tq8mutv / tq8mutd / tq8mutc.
     private const ulong TqSeed = 0x5DEECE66DUL;
     private const double TqSanityBound = 0.10;
     private static bool IsTq(string arm) => arm.StartsWith("tq", StringComparison.Ordinal);
@@ -121,8 +121,8 @@ public sealed class Qwen4Exp35BKvFormatTests
                 table.Add(line);
                 _output.WriteLine(line);
                 // tq8 is gated like every other format. tq4 ships opt-in with a warning whatever it measures (user decision D7, #2299): it is REPORTED, and only
-                // finiteness plus a loose sanity bound is asserted so a broken codec still fails. The mutant control (tq8mut: V signs = K signs) is reported only.
-                if (arm == "tq8mut") continue;
+                // finiteness plus a loose sanity bound is asserted so a broken codec still fails. The tq8mut* arms are mutant controls, reported only: tq8mutv (V signs = K signs: a different but self-consistent V seed, EXPECTED to match tq8), tq8mutd (invSqrtD x 2) and tq8mutc (centroids x 1.25) are real corruptions the tq8 gate must be shown to see.
+                if (arm.StartsWith("tq8mut", StringComparison.Ordinal)) continue;
                 double bound = arm == "tq4" ? TqSanityBound : gate;
                 if (!double.IsFinite(s.MeanKl) || s.MeanKl >= bound) failures.Add($"{arm}/{set}: mean KL {s.MeanKl:E3} >= bound {bound:E3}");
                 if (arm != "tq4" && s.Top1 <= 0.9) failures.Add($"{arm}/{set}: top-1 {s.Top1:P1}");
@@ -147,9 +147,11 @@ public sealed class Qwen4Exp35BKvFormatTests
                 Assert.True(vk.TrySetAllRowLogitsLimit(512), "all-row logits of a 512-row sub-chunk");
                 var k = new DotLLM.Engine.KvCache.Codecs.TurboQuantCodec(cfg.HeadDim, bits, TqSeed);
                 var v = new DotLLM.Engine.KvCache.Codecs.TurboQuantCodec(cfg.HeadDim, bits, TqSeed ^ DotLLM.Engine.KvCache.Codecs.TurboQuantCodec.VSeedMask);
-                // Control arm: V rotated with the K signs. A KL that does not rise would prove the gate cannot see a V sign mix-up.
-                var signsV = arm == "tq8mut" ? k.RotationSigns : v.RotationSigns;
-                Assert.True(vk.TryUseInPlaceTurboQuantKv(k.MseBits, k.Centroids, k.RotationSigns, signsV, k.InvSqrtD, seed: TqSeed), "TurboQuant in place on this host");
+                // Mutant controls (see the assertion comment above): a gate that cannot see them is not a gate.
+                bool mutV = arm == "tq8mutv", mutD = arm == "tq8mutd", mutC = arm == "tq8mutc";
+                var signsV = mutV ? k.RotationSigns : v.RotationSigns;
+                var cents = mutC ? k.Centroids.AsSpan().ToArray().Select(c => c * 1.25f).ToArray() : k.Centroids.AsSpan().ToArray();
+                Assert.True(vk.TryUseInPlaceTurboQuantKv(k.MseBits, cents, k.RotationSigns, signsV, mutD ? k.InvSqrtD * 2f : k.InvSqrtD, seed: TqSeed), "TurboQuant in place on this host");
                 RunArm(vk, arm, tq: true);
             }
         }
