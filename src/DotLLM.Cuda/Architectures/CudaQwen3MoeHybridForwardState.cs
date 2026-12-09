@@ -219,8 +219,10 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
 
         int cap = RoundUpCapacity(seqLen);
         // #2292: admitted against free device memory (the buffers being replaced count as free): these are F32 and scale with the forward's rows.
-        CudaAdmission.EnsureFits($"qwen3-moe-hybrid per-token forward scratch for {cap} rows ({SequenceBytesAt(cap) / Math.Max(1, cap):N0} B/row)", SequenceBytesAt(cap),
-            releasedBytes: SequenceBytes, remedies: "Bound the forward with --prefill-chunk-size (e.g. 512), or free GPU memory");
+        // Only a real chunk is asked: the constructor's 1-row buffers (and a decode step's) run before any context-bound free-memory reading exists and cost KiB.
+        if (cap > CapacityGranularity)
+            CudaAdmission.EnsureFits($"qwen3-moe-hybrid per-token forward scratch for {cap} rows ({SequenceBytesAt(cap) / Math.Max(1, cap):N0} B/row)", SequenceBytesAt(cap),
+                releasedBytes: SequenceBytes, remedies: "Bound the forward with --prefill-chunk-size (e.g. 512), or free GPU memory");
         FreeSequenceBuffers();
 
         HiddenState = AllocDevice((long)cap * _hiddenSize * sizeof(float));

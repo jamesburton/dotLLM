@@ -1610,7 +1610,8 @@ public sealed unsafe class CudaMoeScratch : IDisposable
 
         // #2292: admitted against free device memory like every other runtime-sized allocation (these buffers are F32 and scale with rows x top-k, so they
         // are the largest row-dependent consumer of a long forward); the buffers being replaced count as free.
-        CudaAdmission.EnsureFits($"MoE routed-expert scratch for {newCap} rows ({PerRowBytes(weights.NumExperts, weights.NumExpertsPerTok, weights.HiddenSize, weights.MoeIntermediateSize, hasShared ? weights.SharedIntermediateSize : 0):N0} B/row)",
+        if (newCap > 256)   // a decode-sized scratch is KiB, and its first growth can precede a free-memory reading
+            CudaAdmission.EnsureFits($"MoE routed-expert scratch for {newCap} rows ({PerRowBytes(weights.NumExperts, weights.NumExpertsPerTok, weights.HiddenSize, weights.MoeIntermediateSize, hasShared ? weights.SharedIntermediateSize : 0):N0} B/row)",
             BytesAt(newCap, weights.NumExperts, weights.NumExpertsPerTok, weights.HiddenSize, weights.MoeIntermediateSize, hasShared ? weights.SharedIntermediateSize : 0),
             releasedBytes: AllocatedBytes,
             remedies: "Bound the forward with --prefill-chunk-size (e.g. 512), or free GPU memory");
