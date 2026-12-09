@@ -130,6 +130,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         GdnSiluGate,
         /// <summary>#2292: every LM-head tile after the first reads its residual rows one row late (wrong tile offset).</summary>
         HeadTileRowShift,
+        /// <summary>#2292: every chunk after the first of a forward gets its positions shifted by 64 (a bug that exists only when a forward is chunked).</summary>
+        ChunkPositionShift,
         /// <summary>The n-gram branch is skipped.</summary>
         SkipPle,
         /// <summary>The indexer's partial-block tail is never rewritten after a chunk.</summary>
@@ -736,7 +738,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                 bool lastChunk = c0 + tc == T;
                 int headRows = lastTokenLogitsOnly ? (lastChunk ? 1 : 0) : tc;
                 int resultRow = lastTokenLogitsOnly ? 0 : c0;
-                ForwardQwen4ExpChunk(tokenIds.Slice(c0, tc), positions.Slice(c0, tc), kvCache, tc, headRows, result, resultRow);
+                var chunkPositions = positions.Slice(c0, tc);
+                if (c0 > 0 && Q4Mutation == Q4Mutant.ChunkPositionShift) { var shifted = chunkPositions.ToArray(); for (int i = 0; i < shifted.Length; i++) shifted[i] += 64; chunkPositions = shifted; }
+                ForwardQwen4ExpChunk(tokenIds.Slice(c0, tc), chunkPositions, kvCache, tc, headRows, result, resultRow);
                 if (mtp is not null) AbsorbMtpChunk(mtp, tokenIds.Slice(c0, tc), positions[0], c0, tc, capFirst);
             }
             if (mtp is not null)
