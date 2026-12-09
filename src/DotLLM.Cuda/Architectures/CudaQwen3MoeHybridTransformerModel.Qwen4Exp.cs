@@ -124,6 +124,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         None,
         /// <summary>The GDN output gate uses silu (the Qwen3.5 form) instead of sigmoid.</summary>
         GdnSiluGate,
+        /// <summary>#2292: every LM-head tile after the first reads its residual rows one row late (wrong tile offset).</summary>
+        HeadTileRowShift,
         /// <summary>The n-gram branch is skipped.</summary>
         SkipPle,
         /// <summary>The indexer's partial-block tail is never rewritten after a chunk.</summary>
@@ -795,16 +797,25 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
 
         // ── head mixer (replaces the final norm) + LM head, on the last `headRows` rows ──
         int firstRow = tc - headRows;
-        nint resRows = q4.Residual + (nint)((long)firstRow * S * H * q4.ResidualBytesPerElement);
         if (_moeLora is { } headLora) headLora.Layer = Qwen4ExpLoraSites.HeadLayer;   // the head mixer's sites are model level (#2252)
-        Q4GrReadFrom(q4.Head, resRows, headRows, wantInject: false, Qwen4ExpLoraSites.HeadHc);
-        _state.EnsureLogitsCapacity(headRows);
-        GemmLmHead(_outputDevice, _outputQt, _state.NormOutput, _state.Logits, _outputOutputDim, _outputInputDim, headRows);
-        Q4Stage("head");
-        _stream.Synchronize();
-        long bytes = (long)headRows * Config.VocabSize * sizeof(float);
-        CudaDriverApi.cuMemcpyDtoH_v2(result.DataPointer + (nint)((long)resultRow * Config.VocabSize * sizeof(float)), _state.Logits, (nuint)bytes).ThrowOnError();
+        // #2292: the head runs in tiles of Q4HeadTileRows rows, so the F32 logits scratch is tile x vocab (127 MiB at 128 rows over this 248k vocabulary) however many rows the chunk
+        // returns: a 2048-row chunk that returns every row's logits no longer needs 2 GiB of device scratch for them. A one-row (decode / last-token) head is one tile, unchanged.
+        for (int t0 = 0; t0 < headRows; t0 += Q4HeadTileRows)
+        {
+            int n = Math.Min(Q4HeadTileRows, headRows - t0);
+            nint resRows = q4.Residual + (nint)((long)(firstRow + t0 + (t0 > 0 && Q4Mutation == Q4Mutant.HeadTileRowShift ? 1 : 0)) * S * H * q4.ResidualBytesPerElement);
+            Q4GrReadFrom(q4.Head, resRows, n, wantInject: false, Qwen4ExpLoraSites.HeadHc);
+            _state.EnsureLogitsCapacity(n);
+            GemmLmHead(_outputDevice, _outputQt, _state.NormOutput, _state.Logits, _outputOutputDim, _outputInputDim, n);
+            Q4Stage("head");
+            _stream.Synchronize();
+            long bytes = (long)n * Config.VocabSize * sizeof(float);
+            CudaDriverApi.cuMemcpyDtoH_v2(result.DataPointer + (nint)((long)(resultRow + t0) * Config.VocabSize * sizeof(float)), _state.Logits, (nuint)bytes).ThrowOnError();
+        }
     }
+
+    /// <summary>Rows of the LM head per tile (#2292).</summary>
+    internal const int Q4HeadTileRows = 128;
 
     /// <summary>Gated-residual read over the whole chunk residual: leaves the block input in NormOutput and (optionally) the write gains in <c>Gains</c>.</summary>
     private void Q4GrRead(Q4GrWeights gr, int rows, bool wantInject, string? loraStem = null) => Q4GrReadFrom(gr, _q4!.Residual, rows, wantInject, loraStem);
