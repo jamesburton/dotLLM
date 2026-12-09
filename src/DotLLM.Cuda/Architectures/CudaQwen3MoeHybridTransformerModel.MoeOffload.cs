@@ -87,6 +87,15 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     }
 
     /// <summary>
+    /// The KV bytes the CPU-expert planner reserves for <paramref name="tokens"/> tokens (#2299, #2309): for Qwen4Exp a TurboQuant request is charged codes + norms, a
+    /// <c>--cache-type</c> q8_0 / f16 request its own rows (the flag winning over <c>DOTLLM_CUDA_QWEN4EXP_KV</c>), and no request the environment's format; every other
+    /// architecture is charged F16.
+    /// </summary>
+    internal static long PlannerKvBytes(ModelConfig config, int attentionLayers, int tokens, MoeOffloadOptions options)
+        => PlannedKvBytes(config, attentionLayers, tokens, config.Architecture == Architecture.Qwen4Exp ? options.KvRequest : null,
+            config.Architecture == Architecture.Qwen4Exp && Q4eKvQ8For(options.KvRequest));
+
+    /// <summary>
     /// Decides the CPU-expert layers before any upload (#2184). Explicit <c>--cpu-moe</c> / <c>--n-cpu-moe</c> win; <c>auto</c> keeps the fewest leading
     /// layers' experts on the CPU that bring the device weights plus the reserve (default 512 MiB) plus an F16 KV cache for the served context (default
     /// 4096 tokens, attention layers only) under the free device memory, and leaves room for the GPU leg's expert ring once any layer is on the CPU.
@@ -97,8 +106,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         long weightBytes = EstimateDeviceWeightBytes(gguf, config, qwen4Exp);
         CudaDriverApi.cuMemGetInfo_v2(out nuint free, out _).ThrowOnError();
         int ctx = Math.Min(options.ContextTokens ?? 4096, config.MaxSequenceLength);
-        long kvBytes = PlannedKvBytes(config, attentionLayers, ctx, config.Architecture == Architecture.Qwen4Exp ? options.KvRequest : null,
-            config.Architecture == Architecture.Qwen4Exp && Q4eKvQ8For(options.KvRequest));   // #2299: a TurboQuant request is charged codes + norms, not F16; #2309: a q8_0 / f16 flag is charged its own bytes, the flag winning over DOTLLM_CUDA_QWEN4EXP_KV
+        long kvBytes = PlannerKvBytes(config, attentionLayers, ctx, options);
         long reserve = (options.ReserveMib ?? 512) * 1048576L + kvBytes;
         long ringBytes = CudaTransformerModel.StreamCpuExperts && config.Moe is { NumExperts: > 0 } moe
             ? CudaMoeExpertStream.RingBytes(routed.Max() / moe.NumExperts) * DistinctMoeLayouts(gguf.TensorsByName, config.NumLayers)
