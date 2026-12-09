@@ -125,6 +125,8 @@ public sealed class CudaLookupVerifyParityTests(ITestOutputHelper output) : IDis
                 int p = prompt.Length + spec.Count - 1;
                 var r = decoder.LookupAndVerify(model, kv, drafter, spec[^1], null, p, vocab, K, buf, adapter);
                 drafted += r.DraftedCount;
+                // The cache holds exactly the accepted history: the dense CUDA cache is position-driven, so a skipped rollback leaves the tokens unchanged but the length stale.
+                Assert.Equal(p + r.AcceptedCount, kv.CurrentLength);
                 if (r.AcceptedCount <= r.DraftedCount) rejected++;
                 for (int i = 0; i < r.AcceptedCount; i++) { spec.Add(buf[i]); drafter.Append(buf[i]); }
             }
