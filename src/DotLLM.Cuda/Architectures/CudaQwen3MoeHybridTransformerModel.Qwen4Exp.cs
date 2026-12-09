@@ -28,11 +28,88 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         : _q4 is null || _kernels.HasQwen4ExpMtp ? null
         : "qwen4exp.ptx in this build has no MTP head kernels (#2185); rebuild native/ptx with native/build.ps1, or run with --no-mtp";
 
-    /// <summary>Rows per internal chunk of a forward (bounds the 4-stream scratch: 2 x rows x streams x hidden x 4 B). <c>DOTLLM_Q4E_CUDA_CHUNK</c> overrides.</summary>
-    private static readonly int s_q4ChunkRows = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_Q4E_CUDA_CHUNK"), out int c) && c > 0 ? c : 512;
+    /// <summary>
+    /// Rows per internal chunk set by <c>DOTLLM_Q4E_CUDA_CHUNK</c> (0 = unset: the chunk is chosen once per model from the free device memory, <see cref="ChooseChunkRows"/>). An explicit
+    /// value is used as given and refused loudly by admission if it does not fit, never silently shrunk.
+    /// </summary>
+    private static readonly int s_q4ChunkRows = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_Q4E_CUDA_CHUNK"), out int c) && c > 0 ? c : 0;
 
-    /// <summary>Rows per internal chunk of a forward; defaults to <c>DOTLLM_Q4E_CUDA_CHUNK</c> / 512 (test seam: chunked vs unchunked parity).</summary>
+    /// <summary>Largest automatic chunk (#2292): 2048 rows measured 1.6-1.9x pp2048 over 512 on the 27-CPU-layer 35B (fewer, larger forwards stream and compute each expert once per chunk).</summary>
+    internal const int Q4AutoChunkMax = 2048;
+
+    /// <summary>Smallest automatic chunk: the pre-#2292 default, kept when nothing larger is admitted.</summary>
+    internal const int Q4AutoChunkFloor = 512;
+
+    /// <summary>Free device memory left over after the chosen chunk's scratch, for the lazily grown allocations that follow it (LM head tiles, indexer scores, MTP rows).</summary>
+    private const long Q4AutoChunkHeadroomBytes = 256L << 20;
+
+    /// <summary>Rows per internal chunk of a forward; 0 (the default) = chosen once from the free memory at the first forward longer than <see cref="Q4AutoChunkFloor"/> (test seam: chunked vs unchunked parity).</summary>
     internal int Q4ChunkRows { get; set; } = s_q4ChunkRows;
+
+    /// <summary>The automatic chunk once chosen (0 before the first forward longer than <see cref="Q4AutoChunkFloor"/>); held for the model's lifetime so the chunking, and with it the CPU/GPU expert split, never depends on another process's memory use mid-run (#2270).</summary>
+    internal int Q4AutoChunkChosen { get; private set; }
+
+    /// <summary>
+    /// The largest chunk from <paramref name="max"/> down (halving) to <paramref name="floor"/> whose scratch <paramref name="fits"/>; <paramref name="floor"/> when none does (its allocation is
+    /// then refused by admission with the usual message). Pure, so the choice is unit-testable without a GPU.
+    /// </summary>
+    internal static int ChooseChunkRows(int max, int floor, Func<int, long> bytesAt, Func<long, bool> fits)
+    {
+        for (int rows = max; rows > floor; rows /= 2)
+            if (fits(bytesAt(rows))) return rows;
+        return floor;
+    }
+
+    /// <summary>Device bytes of the row-dependent scratch a forward of <paramref name="rows"/> rows per chunk still has to allocate (what is already held is subtracted): the chunk scratch, the per-token sequence buffers and the MoE scratch.</summary>
+    private long Q4ChunkScratchGrowthBytes(int rows)
+    {
+        var q4 = _q4!;
+        long Grow(long need, long have) => Math.Max(0, need - have);
+        int S = q4.Streams, H = Config.HiddenSize, e = q4.ScratchBytesPerElement;
+        var cfg = q4.Q4;
+        long total = Grow((long)rows * S * H * q4.ResidualBytesPerElement, q4.ResidualBytes)
+                     + Grow((long)rows * S * H * e, q4.XnBytes) + Grow((long)rows * S * H * e, q4.MixBytes)
+                     + Grow((long)rows * q4.LowRank * e, q4.LowBytes) + Grow((long)rows * S * e, q4.GainsBytes)
+                     + Grow((long)rows * cfg.IndexerHeadCount * cfg.IndexerKeyLength * e, q4.IqBytes) + Grow((long)rows * cfg.IndexerKeyLength * e, q4.IkBytes);
+        total += Grow(_state.SequenceBytesAt(rows), _state.SequenceBytes);
+        for (int il = 0; il < _layers.Length; il++)
+        {
+            ref readonly DeviceLayer lw = ref _layers[il];
+            if (lw.Moe.NumExperts <= 0) continue;
+            total += Grow(CudaMoeScratch.BytesAt(CudaMoeScratch.CapacityFor(rows), lw.Moe.NumExperts, lw.Moe.NumExpertsPerTok, H, lw.Moe.IntermediateSize, 0), _moeScratch.AllocatedBytes);
+            break;
+        }
+        return total;
+    }
+
+    /// <summary>
+    /// Rows per chunk for a forward of <paramref name="tokens"/> rows. An explicit setting is used as given. Otherwise the chunk is <see cref="Q4AutoChunkMax"/> where the scratch fits (admission
+    /// leaves the reserve plus <see cref="Q4AutoChunkHeadroomBytes"/> free), else halves toward <see cref="Q4AutoChunkFloor"/>; it is chosen once, on the first forward longer than the floor,
+    /// logged, and its scratch allocated up front, so later forwards neither re-decide nor grow.
+    /// </summary>
+    private int ResolveQ4Chunk(int tokens)
+    {
+        if (Q4ChunkRows > 0) return Math.Min(tokens, Q4ChunkRows);
+        if (Q4AutoChunkChosen == 0)
+        {
+            if (tokens <= Q4AutoChunkFloor) return tokens;
+            int rows = ChooseChunkRows(Q4AutoChunkMax, Q4AutoChunkFloor, r => Q4ChunkScratchGrowthBytes(r) + Q4AutoChunkHeadroomBytes, b => CudaAdmission.TryFit(b, out _));
+            long bytes = Q4ChunkScratchGrowthBytes(rows);
+            Q4AutoChunkChosen = rows;
+            Console.Error.WriteLine($"[dotllm] qwen4exp CUDA prefill chunk: {rows} rows (largest of {Q4AutoChunkMax}..{Q4AutoChunkFloor} whose scratch is admitted; {bytes / 1048576.0:F0} MiB still to allocate, " +
+                                    $"{(rows > 0 ? bytes / rows : 0):N0} B/row; override with DOTLLM_Q4E_CUDA_CHUNK)");
+            Q4EnsureChunkScratch(rows);
+            _state.EnsureCapacity(rows);
+            for (int il = 0; il < _layers.Length; il++)
+            {
+                ref readonly DeviceLayer lw = ref _layers[il];
+                if (lw.Moe.NumExperts <= 0) continue;
+                _moeScratch.EnsureCapacity(rows, BuildRoutedMoeLayerWeights(lw.Moe, Config.HiddenSize, null));
+                break;
+            }
+        }
+        return Math.Min(tokens, Q4AutoChunkChosen);
+    }
 
     /// <summary>Rows (positions) each QSA layer's uncached-window K/V scratch holds in the forward in progress.</summary>
     private int _q4UncachedRows;
@@ -629,7 +706,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             _q4UncachedRows = T;
         }
 
-        int chunk = Math.Min(T, Math.Max(1, Q4ChunkRows));
+        int chunk = Math.Max(1, ResolveQ4Chunk(T));
         Q4EnsureChunkScratch(chunk);
         _state.EnsureCapacity(chunk);
         // #2185: a forward that carries an MTP state absorbs every chunk into the head as it goes (the chunk's residual rows are overwritten by the next chunk).

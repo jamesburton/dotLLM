@@ -1570,6 +1570,28 @@ public sealed unsafe class CudaMoeScratch : IDisposable
     internal long GroupedActiveMax => _groupedActiveMax;
     internal long GroupedIMax => _groupedIMax;
 
+    /// <summary>
+    /// Device bytes of the row-dependent scratch per row of capacity (#2292): logits, top-k ids / weights / token indices, the gathered input, the gate / up / silu batches and
+    /// the down batch (all F32, <c>top-k</c> assignments per row), and the shared-expert batches. One list with <see cref="EnsureCapacity"/>'s allocations, so a chunk-size
+    /// estimate and the allocation cannot drift apart. Pure, so it is unit-testable without a GPU.
+    /// </summary>
+    internal static long PerRowBytes(int numExperts, int topK, int hidden, int moeIntermediate, int sharedIntermediate)
+    {
+        long perAssignment = (long)hidden * 4 * 2 + (long)moeIntermediate * 4 * 3 + 4 /*topk weight*/ + 4 /*topk idx*/ + 8 /*token indices x2*/ + 4 /*row scale*/;
+        long shared = sharedIntermediate > 0 ? ((long)sharedIntermediate * 3 + hidden + 1) * 4 : 0;
+        return (long)numExperts * 4 + topK * perAssignment + shared;
+    }
+
+    /// <summary>Device bytes of the row-dependent scratch at <paramref name="cap"/> rows of capacity (<see cref="PerRowBytes"/>).</summary>
+    internal static long BytesAt(long cap, int numExperts, int topK, int hidden, int moeIntermediate, int sharedIntermediate)
+        => cap * PerRowBytes(numExperts, topK, hidden, moeIntermediate, sharedIntermediate);
+
+    /// <summary>Capacity <see cref="EnsureCapacity"/> allocates for <paramref name="seqLen"/> rows (the next power of two).</summary>
+    internal static int CapacityFor(int seqLen) => (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Max(seqLen, 1));
+
+    /// <summary>Row capacity currently allocated (0 before the first use).</summary>
+    internal int CapacityRows => _capSeqLen;
+
     /// <summary>Ensures all scratch buffers fit the requested workload.</summary>
     public void EnsureCapacity(int seqLen, CudaMoeLayerWeights weights)
     {
@@ -1586,6 +1608,12 @@ public sealed unsafe class CudaMoeScratch : IDisposable
         if (newCap > _capSeqLen)
             newCap = (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)newCap);
 
+        // #2292: admitted against free device memory like every other runtime-sized allocation (these buffers are F32 and scale with rows x top-k, so they
+        // are the largest row-dependent consumer of a long forward); the buffers being replaced count as free.
+        CudaAdmission.EnsureFits($"MoE routed-expert scratch for {newCap} rows ({PerRowBytes(weights.NumExperts, weights.NumExpertsPerTok, weights.HiddenSize, weights.MoeIntermediateSize, hasShared ? weights.SharedIntermediateSize : 0):N0} B/row)",
+            BytesAt(newCap, weights.NumExperts, weights.NumExpertsPerTok, weights.HiddenSize, weights.MoeIntermediateSize, hasShared ? weights.SharedIntermediateSize : 0),
+            releasedBytes: AllocatedBytes,
+            remedies: "Bound the forward with --prefill-chunk-size (e.g. 512), or free GPU memory");
         Free();
         Generation++;
 

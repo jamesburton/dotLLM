@@ -1176,7 +1176,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_MTP_HEAD_EXPERTS` | Env var placing the head's routed experts: auto (default: the device when they fit next to the trunk, else the CPU leg), gpu or cpu. | `CudaQwen3MoeHybridTransformerModel.Qwen4ExpMtp.cs` |
 | `DOTLLM_NVFP4_DECODE_GEMV` | Which NVFP4 decode GEMV UseNvfp4Dp4a picks (#1061). Environment variable DOTLLM_NVFP4_DECODE_GEMV=auto\|dp4a\|f32; anything else is Nvfp4DecodeGemv.Auto. | `CudaKernels.cs` |
 | `DOTLLM_PROFILE_LAUNCH` | Launch-ceiling profiling (env DOTLLM_PROFILE_LAUNCH=1). Measures CPU-side kernel-dispatch time (queue all launches, no GPU wait) vs the full forward including the single _stream.Synchronize(). Zero-cost when the env var is unset. | `CudaTransformerModel.cs` |
-| `DOTLLM_Q4E_CUDA_CHUNK` | Rows per internal chunk of a forward (bounds the 4-stream scratch: 2 x rows x streams x hidden x 4 B). DOTLLM_Q4E_CUDA_CHUNK overrides. | `CudaQwen3MoeHybridTransformerModel.Qwen4Exp.cs` |
+| `DOTLLM_Q4E_CUDA_CHUNK` | Rows per internal chunk set by DOTLLM_Q4E_CUDA_CHUNK (0 = unset: the chunk is chosen once per model from the free device memory, ChooseChunkRows). An explicit value is used as given and refused loudly by admission if it does no... | `CudaQwen3MoeHybridTransformerModel.Qwen4Exp.cs` |
 | `DOTLLM_Q4E_CUDA_PRECISION` | The environment variable. | `CudaQwen4ExpWeights.cs` |
 | `DOTLLM_Q4E_CUDA_VERBOSE` | (not described in source) | `CudaQwen3MoeHybridTransformerModel.Qwen4ExpMtp.cs` |
 
