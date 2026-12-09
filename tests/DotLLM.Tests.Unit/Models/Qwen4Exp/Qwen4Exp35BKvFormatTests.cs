@@ -13,7 +13,7 @@ namespace DotLLM.Tests.Unit.Models.Qwen4Exp;
 /// one model load, so every arm sees the same weights, kernels and per-process speed state. Arms: F32 (the pre-P1 default, control), F16 (the default since
 /// P1), F16 with one gather KV split (a pure summation-order change: the noise band the F16-vs-F32 delta must be compared with, #898) and Q8_0.
 /// Datasets: wiki-c256 (8 x 256, 32-row forwards), the 8K chunk in 128-row forwards (QSA selects past 2051 tokens) and the same chunk in 512-row
-/// forwards (the pp512 geometry). Heavy: a 35 GB model, ~1 h for every arm; <c>DOTLLM_Q4E_KV_ARMS</c> (comma list of the arms in <see cref="Arm"/>, plus the TurboQuant arms tq8, tq4 and the control tq8mut, a fresh model each, #2299) and
+/// forwards (the pp512 geometry). Heavy: a 35 GB model, ~1 h for every arm; <c>DOTLLM_Q4E_KV_ARMS</c> (comma list of the arms in <see cref="Arm"/>, plus the TurboQuant arms tq8, tq4 and the mutant controls tq8mutd and tq8mutc, a fresh model each, #2299) and
 /// <c>DOTLLM_Q4E_KV_SETS</c> (c256, 8k, 8k512) narrow it.
 /// </summary>
 [Collection(QwenMoeVulkanSwitchCollection.Name)]
@@ -32,7 +32,7 @@ public sealed class Qwen4Exp35BKvFormatTests
         DotLLM.Vulkan.Kernels.Qwen4ExpQsaKernels.DenseFlash = arm switch { "f16g" or "f16s1" => 0, "f16sp" => 2, "f16t32" => 4, "q8sp" => 2, _ => 1 };
     }
 
-    // #2299 M1a: TurboQuant arms "tq8" / "tq4" (MSE stage, in place, the default seed of KvCacheConfig) and the mutant controls tq8mutv / tq8mutd / tq8mutc.
+    // #2299 M1a: TurboQuant arms "tq8" / "tq4" (MSE stage, in place, the default seed of KvCacheConfig) and the mutant controls tq8mutd (invSqrtD x2) and tq8mutc (centroids x0.25).
     private const ulong TqSeed = 0x5DEECE66DUL;
     private const double TqSanityBound = 0.10;
     private static bool IsTq(string arm) => arm.StartsWith("tq", StringComparison.Ordinal);
@@ -121,7 +121,7 @@ public sealed class Qwen4Exp35BKvFormatTests
                 table.Add(line);
                 _output.WriteLine(line);
                 // tq8 is gated like every other format. tq4 ships opt-in with a warning whatever it measures (user decision D7, #2299): it is REPORTED, and only
-                // finiteness plus a loose sanity bound is asserted so a broken codec still fails. The tq8mut* arms are mutant controls, reported only: tq8mutv (V signs = K signs: a different but self-consistent V seed, EXPECTED to match tq8), tq8mutd (invSqrtD x 2) and tq8mutc (centroids x 1.25) are real corruptions the tq8 gate must be shown to see.
+                // finiteness plus a loose sanity bound is asserted so a broken codec still fails. The tq8mut* arms are mutant controls, reported only: tq8mutd (invSqrtD x 2) and tq8mutc (centroids x 0.25, forces clipping) are real corruptions the tq8 gate must be shown to see. A CPU simulation showed a consistent centroid scale of x1.25 and a V-sign swap are self-consistent and reconstruct fine, so they are NOT mutants.
                 if (arm.StartsWith("tq8mut", StringComparison.Ordinal)) continue;
                 double bound = arm == "tq4" ? TqSanityBound : gate;
                 if (!double.IsFinite(s.MeanKl) || s.MeanKl >= bound) failures.Add($"{arm}/{set}: mean KL {s.MeanKl:E3} >= bound {bound:E3}");
@@ -148,9 +148,9 @@ public sealed class Qwen4Exp35BKvFormatTests
                 var k = new DotLLM.Engine.KvCache.Codecs.TurboQuantCodec(cfg.HeadDim, bits, TqSeed);
                 var v = new DotLLM.Engine.KvCache.Codecs.TurboQuantCodec(cfg.HeadDim, bits, TqSeed ^ DotLLM.Engine.KvCache.Codecs.TurboQuantCodec.VSeedMask);
                 // Mutant controls (see the assertion comment above): a gate that cannot see them is not a gate.
-                bool mutV = arm == "tq8mutv", mutD = arm == "tq8mutd", mutC = arm == "tq8mutc";
-                var signsV = mutV ? k.RotationSigns : v.RotationSigns;
-                var cents = mutC ? k.Centroids.AsSpan().ToArray().Select(c => c * 1.25f).ToArray() : k.Centroids.AsSpan().ToArray();
+                bool mutD = arm == "tq8mutd", mutC = arm == "tq8mutc";
+                var signsV = v.RotationSigns;
+                var cents = mutC ? k.Centroids.ToArray().Select(c => c * 0.25f).ToArray() : k.Centroids.ToArray();
                 Assert.True(vk.TryUseInPlaceTurboQuantKv(k.MseBits, cents, k.RotationSigns, signsV, mutD ? k.InvSqrtD * 2f : k.InvSqrtD, seed: TqSeed), "TurboQuant in place on this host");
                 RunArm(vk, arm, tq: true);
             }
