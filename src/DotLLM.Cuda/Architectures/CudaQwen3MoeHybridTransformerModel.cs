@@ -2916,8 +2916,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         {
             // #2184: the routed experts of this layer live in the mmap'd GGUF and run on the CPU leg (the router stays on the device).
             SelectMoeStream(lw);
+            // #2292: the next CPU-expert layer's first experts start streaming as this layer's waves finish, so the link works through that layer's
+            // GDN / QSA / gated-residual dense work (which used to run with the link idle). Same bank layout only: the ring is per layout. A forward of
+            // few rows (decode, verify) has no use for it, and an adapter runs the whole layer on the CPU leg.
+            DotLLM.Models.Architectures.MoeLayerWeights? nextHost = null;
+            if (CudaMoeHostExperts.PrefetchEnabled && seqLen >= CudaMoeHostExperts.PrefetchMinRows && _moeLora is null
+                && layerIndex + 1 < _layers.Length && layerIndex + 1 < Config.NumLayers && IsCpuMoeLayer(_layers[layerIndex + 1])
+                && _layers[layerIndex + 1].MoeHost is { } nh && MoeLayout(nh) == MoeLayout(lw.MoeHost))
+                nextHost = nh;
             CudaMoeFfn.ForwardWithHostExperts(moeInput, moeOutput, seqLen, weights, _moeScratch, _cublas.Handle, _kernels, streamH,
-                _moeHostLeg, lora: _moeLora);
+                _moeHostLeg, nextHost, lora: _moeLora);
         }
         else
         CudaMoeFfn.Forward(
