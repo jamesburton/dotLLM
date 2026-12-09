@@ -61,6 +61,43 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// #2270: the same prompt twice through one CPU-expert model (cost-model split, no forced split) gives bit-identical logits, and so does a second model loaded from the same file. With the
+    /// default fixed cost model the split depends only on routing, so nothing about timing can move an expert between legs. A wall-clock-fed model fails this on a loaded box (the
+    /// <c>MoeSplitCostModelTests</c> adaptive arm shows the observations move the split).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(4)]
+    [InlineData(CudaQwen4ExpParityTests.RealMixVariant)]
+    public void AutoSplit_RepeatedPromptsGiveBitIdenticalLogits(int variant)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        Assert.False(MoeSplitCostModel.AdaptiveByDefault, "run with DOTLLM_CUDA_MOE_SPLIT unset");
+        using var rig = new Q4eCudaRig(CudaQwen4ExpParityTests.Build(variant));
+        int V = rig.Config.VocabSize, T = 37;
+        var ids = VulkanQwen4ExpParityTests.Ids(T, V, seed: 11);
+        var pos = Enumerable.Range(0, T).ToArray();
+        float[] Run()
+        {
+            var cuda = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Compact, out var cg, new MoeOffloadOptions { CpuMoeLayers = MoeOffloadOptions.AllLayers, CpuThreads = 4 });
+            try { return Concat(cuda, ids, pos, V, T); }
+            finally { cuda.Dispose(); cg.Dispose(); }
+        }
+        var a = Run(); var b = Run();
+        Assert.Equal(a.Length, b.Length);
+        int diff = 0; for (int i = 0; i < a.Length; i++) if (BitConverter.SingleToInt32Bits(a[i]) != BitConverter.SingleToInt32Bits(b[i])) diff++;
+        Assert.True(diff == 0, $"{diff} of {a.Length} logits differ between two loads of the same model on the same prompt");
+    }
+
+    private static float[] Concat(CudaQwen3MoeHybridTransformerModel cuda, int[] ids, int[] pos, int V, int T)
+    {
+        var kv = cuda.CreateKvCache(pos[^1] + 8);
+        var all = new List<float>();
+        using (var g = cuda.Forward(ids, pos, -1, kv)) for (int r = 0; r < T; r++) all.AddRange(Q4eCudaRig.Row(g, r));
+        for (int s = 0; s < 3; s++) using (var g = cuda.Forward([(s * 5 + 1) % V], [T + s], -1, kv)) all.AddRange(Q4eCudaRig.Row(g, 0));
+        return all.ToArray();
+    }
+
+    /// <summary>
     /// #2311 negative control: the tie exclusion must not hide a real device-PLE defect. A wrong n-gram hash multiplier (PLE device mutant 2) on the
     /// device branch trips the gate on the non-tie rows.
     /// </summary>
