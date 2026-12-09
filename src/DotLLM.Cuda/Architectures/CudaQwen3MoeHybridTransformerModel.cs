@@ -267,7 +267,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         if (snapshot is null) return;
         _stream.Synchronize();
         _context.MakeCurrent();
-        snapshot.CopyTo(_gdnCache);
+        snapshot.CopyTo(_gdnCache, copyState: CheckpointMutation != CheckpointMutant.SkipGdnState, copyConv: CheckpointMutation != CheckpointMutant.SkipConv);
     }
 
     /// <inheritdoc/>

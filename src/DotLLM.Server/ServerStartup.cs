@@ -1205,7 +1205,9 @@ public static class ServerStartup
         bool cloverBlock = model.Config.Clover is not null
             && TextGenerator.ParseCloverDecodeOption(Environment.GetEnvironmentVariable("DOTLLM_CLOVER_DECODE") ?? "causal") == CloverDecodeMode.Block;
         // A model served as "base + adapter" (#2111) builds no scheduler: its batch forward carries no adapter, so a scheduled request would be answered by the BASE model.
+        // Forced / suffix-automaton drafting (#2290, DOTLLM_SPEC_FORCED / DOTLLM_SPEC_SAM) is a TextGenerator path like prompt lookup: the scheduler would ignore it.
         if ((pagedFactory is not null || vulkanScheduler) && kvFactory is not null && draftModel is null && !mtpActive && options.PromptLookup is null
+            && DotLLM.Engine.Speculation.HybridDraftOptions.FromEnvironment() is null
             && !cloverBlock && SchedulerAllowed(options, null))
         {
             var schedulerOptions = ResolveSchedulerOptions(options);

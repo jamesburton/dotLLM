@@ -648,7 +648,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
-        => ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly: false, adapter: adapter);
+        => ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly: false, adapter: AdapterOnSingleRowOnlyMutant && tokenIds.Length > 1 ? null : adapter);
 
     /// <summary>
     /// Applies a runtime LoRA adapter (#2161, #2252), never merged, at the same sites with the same names as the CPU model: the QSA <c>q_proj</c> (fused q-and-gate), <c>k_proj</c>,
@@ -659,6 +659,14 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// experts: an adapter targeting any of them is refused by name (<see cref="LoraNotSupportedException"/>) before any device work.
     /// </summary>
     public bool SupportsRuntimeLora => true;
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// #2290: the multi-row <c>Forward(..., adapter)</c> applies the adapter to every returned logit row, and a rejected round restores the checkpoint (GDN state + conv window, n-gram
+    /// state, sequence length; the indexer is position-addressed) and replays the accepted prefix through the same adapter-carrying forward. Covered by
+    /// <c>VulkanQwen4ExpSpeculationTests</c> (greedy identity under an adapter that changes the output, one mutant per restored component, an adapter-only-on-single-row mutant).
+    /// </remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => true;
 
     private ILoraAdapter? _loraAdmitted;
 
@@ -1899,6 +1907,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _res?.Dispose(); _xn?.Dispose(); _low?.Dispose(); _mix?.Dispose(); _gains?.Dispose(); _headRes?.Dispose();
         _headIn?.Dispose(); _headLogits?.Dispose();
         _snapGdn?.Dispose(); _snapKernel?.Dispose();
+        Interlocked.Exchange(ref _spareGdnCheckpoint, null)?.Dispose();
+        Interlocked.Exchange(ref _sparePleHistCheckpoint, null)?.Dispose();
         _gr.Dispose(); _groupRms.Dispose(); _groupRmsOop?.Dispose(); _grNormInject?.Dispose(); _sigmoidGate.Dispose();
         _core.Q4AttentionHook = null;
         _qsa.Dispose();

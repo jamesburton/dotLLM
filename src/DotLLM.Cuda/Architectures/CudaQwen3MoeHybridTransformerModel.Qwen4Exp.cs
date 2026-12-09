@@ -1251,10 +1251,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         {
             if (q4.Indexers[i] is { } ix)
             {
-                CudaDriverApi.cuMemcpyDtoDAsync_v2(ix.Tail, cp.Tails[i], (nuint)tailBytes, _stream.Handle).ThrowOnError();
-                ix.TokenCount = cp.Counts[i];
+                if (CheckpointMutation != CheckpointMutant.SkipIndexerTail) CudaDriverApi.cuMemcpyDtoDAsync_v2(ix.Tail, cp.Tails[i], (nuint)tailBytes, _stream.Handle).ThrowOnError();
+                if (CheckpointMutation != CheckpointMutant.SkipIndexerCount) ix.TokenCount = cp.Counts[i];
             }
-            if (q4.PleState[i] is { } ps && cp.Ple[i] is { } saved) ps.CopyFrom(saved);
+            if (q4.PleState[i] is { } ps && cp.Ple[i] is { } saved && CheckpointMutation != CheckpointMutant.SkipPle) ps.CopyFrom(saved);
             if (PleDeviceMutant != 5 && q4.PleDev?[i] is { HistA: not 0 } pd && cp.PleHist[i] != 0)   // mutant 5: the device conv history is not restored
                 CudaDriverApi.cuMemcpyDtoDAsync_v2(pd.Live, cp.PleHist[i], (nuint)((long)pd.HistRows * pd.Row * sizeof(float)), _stream.Handle).ThrowOnError();
         }

@@ -28,6 +28,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <summary>Applies a runtime LoRA adapter (#2121): experts, GDN, attention and the shared expert; a target with no hook is refused whole.</summary>
     public bool SupportsRuntimeLora => true;
 
+    /// <inheritdoc/>
+    /// <remarks>
+    /// #2290: the multi-row <c>Forward(..., adapter)</c> applies the adapter to every returned row (every route without a delta hook is bypassed), and a rejected round restores
+    /// the GDN state + conv checkpoint (<c>Checkpoint.cs</c>; the KV rows are the caller's rollback) and replays the accepted prefix through the same adapter-carrying forward.
+    /// Covered by <c>VulkanQwen35MoeSpeculationTests</c> (greedy identity under an adapter that changes the output, a restore-skipping mutant). The qwen4exp host is its own class
+    /// (<c>VulkanQwen4ExpTransformerModel</c>) and claims the flag separately.
+    /// </remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => true;
+
     private VulkanLoraAdapter.FactorFormat? _loraDefaultFormat;   // read from the environment on first adapter use (a bad value must not fail a model load without an adapter)
     private VulkanLoraAdapterCache? _loraCache;
     private VulkanLoraAdapter? _currentLora;

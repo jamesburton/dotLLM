@@ -136,6 +136,11 @@ between them: free reasoning (`null`) -> pause -> `SetConstraint(new JsonSchemaC
 ### Speculative Decoding Interaction
 Draft model must respect constraints. Each speculated token advances automaton. On rejection: `Clone()` state before speculation, restore on rollback.
 
+**Forced tokens (#2290).** `IDecodingConstraint.TryGetForcedTokens(Span<int> dst)` returns the maximal run of states that allow exactly one token (default: advance a clone, read the cached mask via
+`TokenMask.TryGetSingle`). A speculative round proposes that run as its draft without a model call and verifies it in the same forward as any draft; the constraint is advanced by the accepted tokens only.
+The JSON, JSON-schema and GBNF automata allow optional whitespace and several tokenisations of each literal, so on real vocabularies they rarely have a single-token state; regex patterns and strict grammars with literal text do.
+See [SPECULATIVE.md](SPECULATIVE.md#grammar-forced-and-suffix-automaton-drafts-issue-2290).
+
 ### Continuous Batching Interaction
 Each sequence may have different constraint (or none). Per-sequence masks applied as batched masked-fill on logit tensor.
 

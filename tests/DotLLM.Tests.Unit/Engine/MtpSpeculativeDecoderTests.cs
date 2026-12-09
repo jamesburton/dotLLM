@@ -454,6 +454,31 @@ public sealed class MtpSpeculativeDecoderTests
         return (decoder, model, outputBuffer[..result.AcceptedCount].ToArray());
     }
 
+    /// <summary>
+    /// #2290: drafts from an external source (a forced run, a suffix-automaton continuation) are capped at the drafter's width like the head's own:
+    /// the verify still absorbs every row into the MTP state, whose capture buffer or block is sized for that width. Turning the cap off shows the
+    /// window really was longer, so the cap is what trimmed it.
+    /// </summary>
+    [Theory]
+    [InlineData(true, 2)]
+    [InlineData(false, 5)]
+    public void ExternalDrafts_AreCappedAtTheDrafterWidth(bool applyCap, int expectedDrafted)
+    {
+        using var model = new MockMtpModel(Successor, Successor, supportsMtp: true) { MaxDraftTokens = 2 };
+        var decoder = new MtpSpeculativeDecoder(greedy: true) { ApplyDraftCap = applyCap };
+        var pipeline = new SamplerPipeline(new InferenceOptions { Temperature = 0f });
+        var generatedIds = new List<int> { 1 };
+        using var kvCache = new SimpleKvCache(1, NumKvHeads, HeadDim, MaxSeqLen);
+        using var mtpState = new CpuMtpState(HiddenSize, MtpNumKvHeads, MtpHeadDim, maxSteps: MaxSeqLen);
+        Span<int> outputBuffer = stackalloc int[8];
+        int[] external = [2, 3, 4, 5, 6];   // the target's own continuation: every draft would hold
+        var result = decoder.DraftAndVerify(model, kvCache, mtpState, pipeline, generatedIds, null, position: 0, vocabSize: VocabSize,
+            numCandidates: external.Length, outputBuffer, allowZeroDraft: true, externalDrafts: external);
+        Assert.Equal(expectedDrafted, result.DraftedCount);
+        Assert.Equal(expectedDrafted + 1, result.AcceptedCount);
+        Assert.Equal(external[..expectedDrafted].Append(expectedDrafted + 2).ToArray(), outputBuffer[..result.AcceptedCount].ToArray());
+    }
+
     [Fact]
     public void DeviceGreedyVerify_PlainGreedyRound_TakesTheDevicePath()
     {
@@ -704,6 +729,11 @@ public sealed class MtpSpeculativeDecoderTests
         public void Dispose() { }
 
         public bool SupportsMtp => _supportsMtp;
+
+        /// <summary>The drafter's width (<see cref="IModel.MtpMaxDraftTokens"/>; a block drafter's block, the CUDA qwen4exp capture rows). Default unbounded.</summary>
+        public int MaxDraftTokens { get; init; } = int.MaxValue;
+
+        public int MtpMaxDraftTokens => MaxDraftTokens;
 
         public IMtpState? CreateMtpState() => CreateMtpState(MaxSequenceLength);
 

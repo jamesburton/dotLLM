@@ -253,6 +253,41 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
     }
 
     /// <summary>
+    /// One round over drafts the caller already chose (issue #2290: a constraint-forced run or a suffix-automaton continuation, from
+    /// <see cref="Speculation.HybridDraftPlanner"/>), for a target with no MTP head: the same verify + accept + rollback as
+    /// <see cref="LookupAndVerify"/>. With no drafts it is a plain one-token decode step.
+    /// </summary>
+    /// <param name="targetModel">The model that verifies the drafts.</param>
+    /// <param name="kvCacheTarget">KV-cache for the target model.</param>
+    /// <param name="drafts">The drafts; may be empty.</param>
+    /// <param name="lastToken">The last generated token, forwarded as row 0.</param>
+    /// <param name="constraint">Optional decoding constraint, advanced over the accepted tokens.</param>
+    /// <param name="position">Position of <paramref name="lastToken"/>.</param>
+    /// <param name="targetVocabSize">Vocabulary size of the target model.</param>
+    /// <param name="outputBuffer">Caller-owned buffer for the accepted tokens (at least drafts + 1).</param>
+    /// <param name="adapter">The request's LoRA adapter for the target (#2143), or null.</param>
+    /// <returns>Accepted count and timings; accepted tokens are in <paramref name="outputBuffer"/>.</returns>
+    public SpeculativeResult PlannedAndVerify(
+        IModel targetModel,
+        IKvCache kvCacheTarget,
+        ReadOnlySpan<int> drafts,
+        int lastToken,
+        IDecodingConstraint? constraint,
+        int position,
+        int targetVocabSize,
+        Span<int> outputBuffer,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
+    {
+        RequireAdapterVerify(targetModel, adapter);
+        int maxPos = kvCacheTarget.MaxLength;
+        if (maxPos - position < 1)
+            return default;
+        int k = Math.Clamp(drafts.Length, 0, maxPos - position - 1);
+        return Verify(targetModel, kvCacheTarget, kvCacheDraft: null, constraint, lastToken, position, maxPos,
+            targetVocabSize, targetVocabSize, drafts.Slice(0, k), draftProbs: default, draftTicks: 0, outputBuffer, adapter);
+    }
+
+    /// <summary>
     /// Verify + accept phase shared by every draft source: one batched target forward over
     /// <c>[lastToken, drafts...]</c>, then greedy (or rejection-sampled) acceptance and cache rollback.
     /// </summary>
@@ -437,6 +472,9 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
                         : SampleFromLogits(bonusLogitSpan);
 
                     outputBuffer[acceptedCount++] = bonusToken;
+                    // The bonus token is emitted, so the constraint must move past it: without this a fully accepted round left the constraint one
+                    // token behind (#2290: a forced run is always fully accepted, which made it visible).
+                    constraint?.Advance(bonusToken);
                 }
             }
 

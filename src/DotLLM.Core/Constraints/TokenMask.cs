@@ -58,6 +58,26 @@ public struct TokenMask
         Array.Clear(_bits);
     }
 
+    /// <summary>
+    /// Whether exactly one token is allowed, and which (issue #2290: a forced token needs no model call). Stops at the second set bit.
+    /// </summary>
+    /// <param name="tokenId">The only allowed token; -1 when the mask allows none or several.</param>
+    /// <returns>True when exactly one token is allowed.</returns>
+    public readonly bool TryGetSingle(out int tokenId)
+    {
+        tokenId = -1;
+        int found = -1;
+        for (int w = 0; w < _bits.Length; w++)
+        {
+            long bits = _bits[w];
+            if (bits == 0) continue;
+            if (found >= 0 || (bits & (bits - 1)) != 0) return false;   // a second set bit
+            found = (w << 6) + System.Numerics.BitOperations.TrailingZeroCount(bits);
+        }
+        tokenId = found;
+        return found >= 0;
+    }
+
     /// <summary>Gets the underlying bit storage as a span for vectorized masking.</summary>
     public readonly ReadOnlySpan<long> AsSpan() => _bits;
 }
