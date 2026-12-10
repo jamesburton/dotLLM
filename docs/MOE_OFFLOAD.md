@@ -158,7 +158,12 @@ experts are either all resident or all on the CPU for decode; multi-token calls 
   on the device from the top-k ids (`moe_build_grouped_ptrs`, experts in ascending id order, a per-layer device table of
   expert pointers), so it neither waits for the routing nor reads it back: three link round trips fewer per resident
   layer, bit-identical logits. CPU-expert layers still read the ids back (one round trip). `DOTLLM_CUDA_MOE_DEVICE_ROUTING=0`
-  restores host routing.
+  restores host routing. Since #2239 the body also serves Q4_K / Q5_K / Q6_K / IQ4_XS / Q8_0 banks (gate / up of those
+  types, down of those types or Q4_1) through `moe_grouped_gemv_warp.cu`: one warp per output row, the lanes split each
+  256-element super-block, F32 activations from the existing buffers, blocks read in place. It replaces the F16 grouped
+  gate / up kernels (one block per row, 8 of 256 threads busy at K = 2048) and the per-expert down loop for those types,
+  on host-routed decode too. `DOTLLM_CUDA_MOE_WARP_GEMV=0` restores the old bodies (and the Q4_1-only device routing). A
+  LoRA adapter keeps the body on layers where it has no routed-expert site; layers with one run the per-expert loop.
 - **Token embeddings on the host** (#1183): an F32 `token_embd` (Flint: vocab 150,144 x 2048, 1.15 GiB) stays in the
   mmap; the forward gathers the call's rows, converts them to F16 and uploads `hidden x 2` bytes per token. llama.cpp
   keeps the table on the host too. Auto placement uses the freed VRAM for three more resident MoE layers on Flint.
