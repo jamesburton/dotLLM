@@ -184,6 +184,12 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
     /// the serial order (waves submitted, then the CPU leg) for A/B. The CPU and GPU expert sets are disjoint and joined by one add after both,
     /// so submission order does not change a result bit.
     /// </summary>
+    /// <summary>#2292: prefetch the next CPU-expert layer's first experts at the end of this one (qwen4exp prefill). <c>DOTLLM_CUDA_CPU_MOE_PREFETCH=0</c> turns it off (A/B).</summary>
+    internal static bool PrefetchEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_CUDA_CPU_MOE_PREFETCH") != "0";
+
+    /// <summary>Rows a forward needs before the prefetch pays: at fewer, most experts of a layer have no rows and the copies would be wasted link time (prefetch waste).</summary>
+    internal static int PrefetchMinRows { get; set; } = 256;
+
     internal static bool OverlapEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_CUDA_CPU_MOE_OVERLAP") != "0";
 
     /// <summary>Test seam (mutants of the overlap's join, #2292), default none.</summary>

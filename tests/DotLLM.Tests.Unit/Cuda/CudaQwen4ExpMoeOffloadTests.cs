@@ -1,4 +1,5 @@
 using DotLLM.Core.Moe;
+using DotLLM.Cuda;
 using DotLLM.Cuda.Architectures;
 using DotLLM.Tests.Unit.Models.Qwen4Exp;
 using DotLLM.Tests.Unit.Vulkan;
@@ -58,6 +59,35 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
         if (stream) Assert.True(m.Streamed > 0, "the GPU streaming leg moved no experts with streaming on");
         else Assert.Equal(0, m.Streamed);
         AssertWithinBounds(variant, m);
+    }
+
+    /// <summary>
+    /// #2292: with the next CPU-expert layer prefetched during this layer's tail (rows above the fixture's, so the minimum is lowered to 0), the streamed prefill still matches the CPU oracle and the
+    /// resident model within the same bounds, and the prefetch really ran (it is counted; with <c>PrefetchEnabled</c> off it must not).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(4)]
+    [InlineData(CudaQwen4ExpParityTests.RealMixVariant)]
+    public void Prefetch_OfTheNextCpuLayer_KeepsTheStreamedLegWithinBounds(int variant)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        int priorMin = CudaMoeHostExperts.PrefetchMinRows; bool priorOn = CudaMoeHostExperts.PrefetchEnabled;
+        CudaMoeHostExperts.PrefetchMinRows = 0;
+        try
+        {
+            CudaMoeHostExperts.PrefetchEnabled = false;
+            long off0 = CudaMoeExpertStream.PrefetchCalls;
+            Measure(ptx, variant, MoeOffloadOptions.AllLayers, stream: true);
+            Assert.Equal(off0, CudaMoeExpertStream.PrefetchCalls);   // control: switched off, no prefetch
+
+            CudaMoeHostExperts.PrefetchEnabled = true;
+            long before = CudaMoeExpertStream.PrefetchCalls;
+            var m = Measure(ptx, variant, MoeOffloadOptions.AllLayers, stream: true);
+            Assert.True(CudaMoeExpertStream.PrefetchCalls > before, "no prefetch ran: the qwen4exp call site does not pass the next CPU layer");
+            Assert.True(m.Streamed > 0);
+            AssertWithinBounds(variant, m);
+        }
+        finally { CudaMoeHostExperts.PrefetchMinRows = priorMin; CudaMoeHostExperts.PrefetchEnabled = priorOn; }
     }
 
     /// <summary>

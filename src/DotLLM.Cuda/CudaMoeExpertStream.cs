@@ -421,6 +421,11 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     internal void EndWave(int slot, nint computeStream)
         => CudaDriverApi.cuEventRecord(_computeDone[slot], computeStream).ThrowOnError();
 
+    private static long s_prefetchCalls;
+
+    /// <summary>Prefetches that queued at least one wave, process-wide (test observable: the qwen4exp call site passes the next layer, #2292).</summary>
+    internal static long PrefetchCalls => Interlocked.Read(ref s_prefetchCalls);
+
     /// <summary>
     /// Copies the first experts of the next CPU layer ahead of its routing (all of them, used or not: a large batch
     /// touches nearly all), so the link keeps working through that layer's attention.
@@ -432,6 +437,7 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
         PrefetchedEnd(layer);   // drops a stale queue
         if (_prefetched.Count > 0) return;
         int waves = Math.Min(Slots, experts / _wave);
+        if (waves > 0) Interlocked.Increment(ref s_prefetchCalls);
         for (int w = 0; w < waves; w++)
         {
             int begin = w * _wave, end = Math.Min(begin + _wave, _numExperts);
