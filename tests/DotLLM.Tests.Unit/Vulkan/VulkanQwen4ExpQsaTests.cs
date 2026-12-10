@@ -128,27 +128,19 @@ public sealed class VulkanQwen4ExpQsaTests
         int blocks = tokens / Block;
         var oracle = cache.Pooled.Slice(0, blocks * dim).ToArray();
 
-        using var bRaw = device.AllocateDeviceLocal(raw.Length * 4L);
-        using var bGamma = device.AllocateDeviceLocal(dim * 4L);
-        using var bPooled = device.AllocateDeviceLocal((blocks + 1L) * dim * 4);
-        device.Upload(raw, bRaw); device.Upload(gamma, bGamma);
-        using (var ctx = device.CreateSubmitContext())
-        {
-            ctx.Begin();
-            KernelSupport.HostToComputeBarrier(ctx.CommandBuffer);
-            k.RecordPool(ctx.CommandBuffer, bRaw, bGamma, bPooled, 0, blocks, dim, ropeDim, Block, eps, theta);
-            KernelSupport.ComputeToHostBarrier(ctx.CommandBuffer);
-            ctx.SubmitAndWait();
-        }
-        var pooled = new float[blocks * dim];
-        device.Download(bPooled, pooled);
+        // The pooled keys are F16 (#2306): fed through the same ring + pool kernels the model records, in chunks of mixed size.
+        var pooledWords = VulkanQwen4ExpIndexerRingTests.PoolThroughRing(device, k, raw, gamma, dim, ropeDim, Block, eps, theta, blocks, [1, 3, 5, 7, 64, 129]);
+        using var bPooled = device.AllocateDeviceLocal(pooledWords.Length * 4L + 16);
+        device.Upload(MemoryMarshal.AsBytes<uint>(pooledWords), bPooled);
+        var pooled = VulkanQwen4ExpIndexerRingTests.DecodeHalves(pooledWords, blocks * dim);
+        var oracleHalf = oracle.Select(v => (float)(Half)v).ToArray();
         double num = 0, den = 0, maxAbs = 0;
         for (int i = 0; i < pooled.Length; i++)
         {
-            double d = pooled[i] - oracle[i]; num += d * d; den += (double)oracle[i] * oracle[i]; maxAbs = Math.Max(maxAbs, Math.Abs(d));
+            double d = pooled[i] - oracleHalf[i]; num += d * d; den += (double)oracleHalf[i] * oracleHalf[i]; maxAbs = Math.Max(maxAbs, Math.Abs(d));
         }
-        _out.WriteLine($"pool dim={dim} blocks={blocks}: relL2 {Math.Sqrt(num / den):E3}, max abs {maxAbs:E3}");
-        Assert.True(Math.Sqrt(num / den) < 2e-4, "pooled keys diverge from the oracle");
+        _out.WriteLine($"pool dim={dim} blocks={blocks}: relL2 vs the F16-rounded oracle {Math.Sqrt(num / den):E3}, max abs {maxAbs:E3}");
+        Assert.True(Math.Sqrt(num / den) < 1e-4, "pooled keys diverge from the (F16-rounded) oracle");
 
         // Scoring: queries at the tail of the range, compared with the scalar oracle on the oracle's pooled keys.
         int Q = 6, first = tokens - Q;
@@ -172,7 +164,7 @@ public sealed class VulkanQwen4ExpQsaTests
         {
             int nb = (first + q + 1) / Block;
             var want = new float[nb];
-            Qwen4ExpQsa.ScoreBlocksScalar(iq.AsSpan(q * heads * dim, heads * dim), heads, dim, oracle, nb, want);
+            Qwen4ExpQsa.ScoreBlocksScalar(iq.AsSpan(q * heads * dim, heads * dim), heads, dim, pooled, nb, want);
             double n2 = 0, d2 = 0;
             for (int b = 0; b < nb; b++) { double d = scores[q * nbCap + b] - want[b]; n2 += d * d; d2 += (double)want[b] * want[b]; }
             Assert.True(Math.Sqrt(n2 / Math.Max(d2, 1e-30)) < 2e-4, $"query {q}: block scores diverge ({Math.Sqrt(n2 / d2):E3})");

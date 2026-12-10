@@ -1,16 +1,20 @@
 #version 450
-// Qwen4-Exp QSA indexer key pooling (issue #819).
+// Qwen4-Exp QSA indexer key pooling (issue #819, #2306).
 //
-// Block b of the pooled key cache is  rope(rmsnorm(mean(raw[b*R .. b*R+R-1])), position = b*R)
-// (pool BEFORE norm and rotation; mirrors Qwen4ExpIndexerCache.Append). One workgroup per block;
-// the raw keys are the un-normed, un-rotated indexer keys of every cached position, so a block is
-// a pure function of its R raw rows: rollback needs no state, a re-completed block is recomputed.
+// Block b of the pooled key cache is  rope(rmsnorm(mean(raw[b*R .. b*R+R-1])), position = b*R)  stored as F16
+// (pool BEFORE norm and rotation; mirrors Qwen4ExpIndexerCache.Append). One workgroup per block.
+//
+// #2306: no per-position raw key store. A row at absolute position p comes from the forward's own chunk keys when
+// p >= chunkFirst, else from a small per-sequence RING of the last ringRows raw rows (slot p % ringRows): only the
+// incomplete block's rows (at most R-1) are ever read from it. A pooled block stays a pure function of its R raw
+// rows, so a re-completed block after a rollback is simply recomputed.
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0, std430) readonly  buffer BufRaw    { float raw[]; };     // [positions, dim]
-layout(set = 0, binding = 1, std430) readonly  buffer BufGamma  { float gamma[]; };   // [dim] folded (1+w)
-layout(set = 0, binding = 2, std430)           buffer BufPooled { float pooled[]; };  // [blocks, dim]
+layout(set = 0, binding = 0, std430) readonly  buffer BufRing   { float ring[]; };    // [layers, ringRows, dim] F32
+layout(set = 0, binding = 1, std430) readonly  buffer BufChunk  { float chunk[]; };   // [rows, dim] F32 raw keys of this forward
+layout(set = 0, binding = 2, std430) readonly  buffer BufGamma  { float gamma[]; };   // [dim] folded (1+w)
+layout(set = 0, binding = 3, std430)           buffer BufPooled { uint  pooledW[]; }; // [blocks, dim] F16, two per word; dim is even
 
 layout(push_constant) uniform PushConstants {
     uint  firstBlock;
@@ -20,11 +24,27 @@ layout(push_constant) uniform PushConstants {
     uint  blockSize;
     float eps;
     float theta;
+    uint  chunkFirst;   // absolute position of chunk row 0
+    uint  ringBase;     // float offset of this layer's ring
+    uint  ringRows;
 } pc;
 
 shared float vec[512];
+shared float outs[512];
 shared float red[128];
 
+// packHalf2x16's rounding is implementation-defined and AMD hardware converts toward zero (a -2.4e-4 relative bias on every pooled key, which the block
+// scores would inherit). Rounding the mantissa to 10 bits in the integer domain first (round-to-nearest-even) makes the pack exact (as convert_f32_to_f16_range).
+float roundToHalfRne(float x) {
+    uint b = floatBitsToUint(x);
+    b += 0xFFFu + ((b >> 13u) & 1u);
+    return uintBitsToFloat(b & 0xFFFFE000u);
+}
+
+float rawAt(uint p, uint d) {
+    if (p >= pc.chunkFirst) return chunk[(p - pc.chunkFirst) * pc.dim + d];
+    return ring[pc.ringBase + (p % pc.ringRows) * pc.dim + d];
+}
 // sin/cos of a RoPE angle with the argument range-reduced to [-pi, pi] first (issue #898). The GPU's sin/cos reduce the argument in fp32 internally,
 // which costs ~6e-8 * angle of phase error (0.2 % of a radian at 32K positions on the highest-frequency pair); the CPU table and CUDA use libm sin/cos
 // that reduce exactly. 2*pi is split into float(2*pi) + a correction so r = angle - k*2*pi carries only the error of the angle itself (identical to the
@@ -46,8 +66,8 @@ void main() {
     float inv = 1.0 / float(pc.blockSize);
     float ss = 0.0;
     for (uint d = tid; d < dim; d += 128u) {
-        float m = raw[(blk * pc.blockSize) * dim + d];
-        for (uint j = 1u; j < pc.blockSize; j++) m += raw[(blk * pc.blockSize + j) * dim + d];
+        float m = rawAt(blk * pc.blockSize, d);
+        for (uint j = 1u; j < pc.blockSize; j++) m += rawAt(blk * pc.blockSize + j, d);
         m *= inv;
         vec[d] = m;
         ss += m * m;
@@ -76,6 +96,9 @@ void main() {
             if (d < halfRope) outv = vec[d] * c - vec[d + halfRope] * s;
             else              outv = vec[d - halfRope] * s + vec[d] * c;
         }
-        pooled[blk * dim + d] = outv;
+        outs[d] = outv;
     }
+    barrier();
+    for (uint w = tid; w < (dim >> 1u); w += 128u)
+        pooledW[(blk * dim >> 1u) + w] = packHalf2x16(vec2(roundToHalfRne(outs[2u * w]), roundToHalfRne(outs[2u * w + 1u])));
 }

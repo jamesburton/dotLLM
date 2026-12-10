@@ -14,7 +14,8 @@ namespace DotLLM.Vulkan.Kernels;
 /// </summary>
 public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulkanBlockKvQ8Writer
 {
-    private const int PoolPcBytes = 7 * 4;
+    private const int PoolPcBytes = 10 * 4;
+    private const int RingWritePcBytes = 5 * 4;
     private const int ScorePcBytes = 9 * 4;
     private const int SelectPcBytes = 6 * 4;
     private const int AttnPcBytes = 11 * 4;
@@ -150,15 +151,15 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
         _tqAttn = made;
     }
 
-    private readonly Stage _pool, _score, _select, _attn, _merge;
-    private readonly Stage? _attn16, _pool16, _convert, _attnCm;
+    private readonly Stage _pool, _ringWrite, _score, _select, _attn, _merge;
+    private readonly Stage? _attn16, _convert, _attnCm;
     // #2239 P1 / #2254: optional stages, keyed by SPIR-V name (absent blob = feature off).
     private readonly Dictionary<string, Stage> _opt;
     private bool _disposed;
 
-    private Qwen4ExpQsaKernels(Stage pool, Stage score, Stage select, Stage attn, Stage merge, Stage? attn16, Stage? pool16, Stage? convert, Stage? attnCm,
+    private Qwen4ExpQsaKernels(Stage pool, Stage ringWrite, Stage score, Stage select, Stage attn, Stage merge, Stage? attn16, Stage? convert, Stage? attnCm,
         Dictionary<string, Stage> opt)
-    { _pool = pool; _score = score; _select = select; _attn = attn; _merge = merge; _attn16 = attn16; _pool16 = pool16; _convert = convert; _attnCm = attnCm; _opt = opt; }
+    { _pool = pool; _ringWrite = ringWrite; _score = score; _select = select; _attn = attn; _merge = merge; _attn16 = attn16; _convert = convert; _attnCm = attnCm; _opt = opt; }
 
     private Stage? Opt(string name) => _opt.TryGetValue(name, out var st) ? st : null;
 
@@ -308,8 +309,8 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
     /// <summary>True when the cooperative-matrix gather pipeline was created.</summary>
     public bool CoopmatSupported => _attnCm is not null;
 
-    /// <summary>True when the F16 K/V gather kernel, the F16-raw pooling kernel and the F32-to-F16 convert kernel were all found (issue #437).</summary>
-    public bool F16Supported => _attn16 is not null && _pool16 is not null && _convert is not null;
+    /// <summary>True when the F16 K/V gather kernel and the F32-to-F16 convert kernel were both found (issue #437).</summary>
+    public bool F16Supported => _attn16 is not null && _convert is not null;
 
     /// <summary>Test hook: dispatches of the F16-KV gather attention kernel.</summary>
     public long F16AttentionDispatches { get; private set; }
@@ -325,16 +326,15 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
         try
         {
             Stage Make(string n, int b, int pc) { var s = new Stage(device, spvDir, n, b, pc); made.Add(s); return s; }
-            var pool = Make("qsa_pool_f32", 3, PoolPcBytes); var score = Make("qsa_score_f32", 3, ScorePcBytes);
+            var pool = Make("qsa_pool_ring", 4, PoolPcBytes); var ringWrite = Make("qsa_ring_write", 2, RingWritePcBytes); var score = Make("qsa_score_f32", 3, ScorePcBytes);
             var select = Make("qsa_select_f32", 2, SelectPcBytes); var attn = Make("qsa_attention_f32", 6, AttnPcBytes);
             var merge = Make("qsa_merge_f32", 3, MergePcBytes);
             // The F16 twins are optional: a missing blob only disables the F16 KV option.
-            Stage? attn16 = null, pool16 = null, convert = null, attnCm = null;
-            if (File.Exists(Path.Combine(spvDir, "qsa_attention_f16kv.spv")) && File.Exists(Path.Combine(spvDir, "qsa_pool_f16raw.spv"))
+            Stage? attn16 = null, convert = null, attnCm = null;
+            if (File.Exists(Path.Combine(spvDir, "qsa_attention_f16kv.spv"))
                 && File.Exists(Path.Combine(spvDir, "convert_f32_to_f16_range.spv")))
             {
                 attn16 = Make("qsa_attention_f16kv", 6, AttnPcBytes);
-                pool16 = Make("qsa_pool_f16raw", 3, PoolPcBytes);
                 convert = Make("convert_f32_to_f16_range", 2, ConvertPcBytes);
                 if (VulkanFlashAttentionCoopmatKernel.SupportsDevice(device) && File.Exists(Path.Combine(spvDir, "qsa_attention_cm_f16kv.spv")))
                     attnCm = Make("qsa_attention_cm_f16kv", 6, AttnPcBytes);
@@ -357,7 +357,7 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
                     foreach (var n in DenseFlashShaders)
                         MakeOpt(n, 4, DensePcBytes);
             }
-            return new Qwen4ExpQsaKernels(pool, score, select, attn, merge, attn16, pool16, convert, attnCm, opt) { _ixRowsPerWg = ixRowsPerWg, _device = device };
+            return new Qwen4ExpQsaKernels(pool, ringWrite, score, select, attn, merge, attn16, convert, attnCm, opt) { _ixRowsPerWg = ixRowsPerWg, _device = device };
         }
         catch { foreach (var s in made) s.Dispose(); throw; }
     }
@@ -365,8 +365,8 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
     /// <summary>Drops every cached descriptor set (call after re-creating scratch buffers).</summary>
     public void InvalidateDescriptorCache()
     {
-        _pool.Cache.Reset(); _score.Cache.Reset(); _select.Cache.Reset(); _attn.Cache.Reset(); _merge.Cache.Reset();
-        _attn16?.Cache.Reset(); _pool16?.Cache.Reset(); _convert?.Cache.Reset(); _attnCm?.Cache.Reset();
+        _pool.Cache.Reset(); _ringWrite.Cache.Reset(); _score.Cache.Reset(); _select.Cache.Reset(); _attn.Cache.Reset(); _merge.Cache.Reset();
+        _attn16?.Cache.Reset(); _convert?.Cache.Reset(); _attnCm?.Cache.Reset();
         _tqAttn?.ResetCache();
         foreach (var st in _opt.Values) st.Cache.Reset();
     }
@@ -374,20 +374,35 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
     private static void U(Span<byte> pc, int i, uint v) => BinaryPrimitives.WriteUInt32LittleEndian(pc[(i * 4)..], v);
     private static void F(Span<byte> pc, int i, float v) => BinaryPrimitives.WriteSingleLittleEndian(pc[(i * 4)..], v);
 
+    /// <summary>Rows of the per-sequence raw-key ring (#2306): positions <c>p</c> live in slot <c>p % RingRows</c>. Only the incomplete block's rows are read back.</summary>
+    public const int RingRows = 64;
+
     /// <summary>
-    /// Pools blocks <c>firstBlock .. firstBlock+numBlocks-1</c> from <paramref name="raw"/> <c>[positions, dim]</c> into <paramref name="pooled"/>
-    /// <c>[blocks, dim]</c>: mean of the block's raw keys, RMSNorm with <paramref name="gamma"/>, NeoX RoPE (leading <paramref name="ropeDim"/> dims) at the block's first position.
+    /// Pools blocks <c>firstBlock .. firstBlock+numBlocks-1</c> into <paramref name="pooled"/> <c>[blocks, dim]</c> (F16): mean of the block's raw keys, RMSNorm with
+    /// <paramref name="gamma"/>, NeoX RoPE (leading <paramref name="ropeDim"/> dims) at the block's first position. A raw row at position <c>p</c> is read from
+    /// <paramref name="chunk"/> (<c>[rows, dim]</c>, row 0 at <paramref name="chunkFirst"/>) when <c>p &gt;= chunkFirst</c>, else from <paramref name="ring"/> at float
+    /// offset <paramref name="ringBase"/> (slot <c>p % RingRows</c>).
     /// </summary>
-    public void RecordPool(nint cmd, VulkanDevice.Buffer raw, VulkanDevice.Buffer gamma, VulkanDevice.Buffer pooled,
-        int firstBlock, int numBlocks, int dim, int ropeDim, int blockSize, float eps, float theta, bool rawF16 = false)
+    public void RecordPool(nint cmd, VulkanDevice.Buffer ring, long ringBase, VulkanDevice.Buffer chunk, int chunkFirst, VulkanDevice.Buffer gamma, VulkanDevice.Buffer pooled,
+        int firstBlock, int numBlocks, int dim, int ropeDim, int blockSize, float eps, float theta)
     {
         if (numBlocks <= 0) return;
-        if (rawF16 && _pool16 is null) throw new InvalidOperationException("The F16 pooling kernel is not available.");
         if (dim > 512) throw new ArgumentOutOfRangeException(nameof(dim), "indexer key width above 512 is not supported.");
+        if ((dim & 1) != 0) throw new ArgumentOutOfRangeException(nameof(dim), "F16 pooled keys need an even indexer width.");
         Span<byte> pc = stackalloc byte[PoolPcBytes];
         U(pc, 0, (uint)firstBlock); U(pc, 1, (uint)numBlocks); U(pc, 2, (uint)dim); U(pc, 3, (uint)ropeDim);
-        U(pc, 4, (uint)blockSize); F(pc, 5, eps); F(pc, 6, theta);
-        (rawF16 ? _pool16! : _pool).Dispatch(cmd, [raw.Handle, gamma.Handle, pooled.Handle], pc, (uint)numBlocks, 1);
+        U(pc, 4, (uint)blockSize); F(pc, 5, eps); F(pc, 6, theta); U(pc, 7, (uint)chunkFirst); U(pc, 8, (uint)ringBase); U(pc, 9, RingRows);
+        _pool.Dispatch(cmd, [ring.Handle, chunk.Handle, gamma.Handle, pooled.Handle], pc, (uint)numBlocks, 1);
+    }
+
+    /// <summary>Writes the last <c>min(rows, RingRows)</c> raw keys of <paramref name="chunk"/> (<c>[rows, dim]</c>, row 0 at <paramref name="chunkFirst"/>) into the ring slots <c>p % RingRows</c>.</summary>
+    public void RecordRingWrite(nint cmd, VulkanDevice.Buffer chunk, VulkanDevice.Buffer ring, long ringBase, int chunkFirst, int rows, int dim)
+    {
+        if (rows <= 0) return;
+        Span<byte> pc = stackalloc byte[RingWritePcBytes];
+        U(pc, 0, (uint)chunkFirst); U(pc, 1, (uint)rows); U(pc, 2, (uint)dim); U(pc, 3, (uint)ringBase); U(pc, 4, RingRows);
+        long n = (long)Math.Min(rows, RingRows) * dim;
+        _ringWrite.Dispatch(cmd, [chunk.Handle, ring.Handle], pc, (uint)((n + 127) / 128), 1);
     }
 
     /// <summary>Scores the complete blocks of queries <c>qBase .. qBase+qCount-1</c> whose block count exceeds the budget (others untouched).</summary>
@@ -531,9 +546,9 @@ public sealed class Qwen4ExpQsaKernels : IDisposable, IVulkanKvF16Writer, IVulka
     {
         if (_disposed) return;
         _disposed = true;
-        _pool.Dispose(); _score.Dispose(); _select.Dispose(); _attn.Dispose(); _merge.Dispose();
+        _pool.Dispose(); _ringWrite.Dispose(); _score.Dispose(); _select.Dispose(); _attn.Dispose(); _merge.Dispose();
         _tqAttn?.Dispose();
-        _attn16?.Dispose(); _pool16?.Dispose(); _convert?.Dispose(); _attnCm?.Dispose();
+        _attn16?.Dispose(); _convert?.Dispose(); _attnCm?.Dispose();
         foreach (var st in _opt.Values) st.Dispose();
     }
 }
