@@ -133,7 +133,16 @@ if (Environment.GetEnvironmentVariable("PROBE_MONITOR") == "1")
     }) { IsBackground = true }.Start();
 }
 string spv = Path.Combine(AppContext.BaseDirectory, "spv");
-using var model = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, file, cfg, spv);
+int probeTqBits = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_PROBE_TQ"), out int ptq) ? ptq : 0;   // #2299: 4 / 8 = run the qwen4exp KV as in-place TurboQuant
+using var model = probeTqBits > 0
+    ? VulkanQwen4ExpTransformerModel.BuildFromGguf(device, file, cfg, spv, probeTqBits)
+    : VulkanQwen4ExpTransformerModel.BuildFromGguf(device, file, cfg, spv);
+if (probeTqBits > 0)
+{
+    var ck = new DotLLM.Engine.KvCache.Codecs.TurboQuantCodec(cfg.HeadDim, probeTqBits, 0x5DEECE66DUL);
+    var cv = new DotLLM.Engine.KvCache.Codecs.TurboQuantCodec(cfg.HeadDim, probeTqBits, 0x5DEECE66DUL ^ DotLLM.Engine.KvCache.Codecs.TurboQuantCodec.VSeedMask);
+    if (!model.TryUseInPlaceTurboQuantKv(ck.MseBits, ck.Centroids, ck.RotationSigns, cv.RotationSigns, ck.InvSqrtD)) throw new Exception("TQ not available");
+}
 Log($"loaded in {sw0.Elapsed.TotalSeconds:F0} s");
 int vocab = cfg.VocabSize;
 var tok = GgufTokenizerFactory.Load(file.Metadata);

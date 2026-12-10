@@ -78,21 +78,63 @@ public sealed class VulkanQwen4ExpTqTests : IDisposable
     public void Gather_InPlace_MatchesTheDecodedF32Oracle(int hd, int heads, int bits, int qCount)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
-        var (rel, ctl) = RunGather(spvDir, hd, heads, bits, qCount, sparse: true, signMixup: false);
-        _out.WriteLine($"hd {hd} heads {heads} bits {bits} q {qCount}: relL2 vs decoded-F32 oracle {rel:E3}; control (V signs on Q) {ctl:E3}");
+        var (rel, ctl, gqa) = RunGather(spvDir, hd, heads, bits, qCount, sparse: true, signMixup: false);
+        _out.WriteLine($"hd {hd} heads {heads} bits {bits} q {qCount}: relL2 vs decoded-F32 oracle {rel:E3}; control (V signs on Q) {ctl:E3}; grouped dispatches {gqa}");
+        // #2299 V3: hd 256 at 4 / 8 bits and fewer than 16 rows is served by the grouped gather (both runs of the test dispatch it); anything else by the per-head twin.
+        bool grouped = hd == 256 && bits is 4 or 8 && qCount < Qwen4ExpQsaKernels.CoopmatMinQueries && Qwen4ExpQsaKernels.GqaGatherTq;
+        Assert.True(grouped ? gqa == 2 : gqa == 0, $"grouped TurboQuant gather dispatches: expected {(grouped ? 2 : 0)}, got {gqa}");
         Assert.True(rel < 2e-4, $"in-place gather diverges from the decoded-F32 oracle: {rel:E3}");
         Assert.True(ctl > 20 * rel && ctl > 1e-2, $"the control arm cannot tell the K signs from the V signs: control {ctl:E3} vs {rel:E3}");
     }
 
-    private static (double Rel, double Control) RunGather(string spvDir, int hd, int heads, int bits, int qCount, bool sparse, bool signMixup)
+    /// <summary>
+    /// #2299 V3: the TurboQuant dense flash kernel (codes decoded into the F16 LDS tile, plain f16 QK^T) against the F32 gather over the SAME codes decoded to F32.
+    /// The tile rounds K and V (and Q) to F16, so the bound is the F16 flash bound (2.5e-3), not the bit-exact twin bound; the sign-mixup control must be far off.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(4, 20)]
+    [InlineData(8, 20)]
+    [InlineData(4, 17)]
+    [InlineData(8, 22)]
+    public void DenseFlash_InPlace_MatchesTheDecodedF32Oracle(int bits, int qCount)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        var (rel, ctl, disp) = RunGather(spvDir, 256, 16, bits, qCount, sparse: false, signMixup: false, flash: true);
+        _out.WriteLine($"flash bits {bits} q {qCount}: relL2 vs decoded-F32 oracle {rel:E3}; control {ctl:E3}; flash dispatches {disp}");
+        Assert.Equal(2, disp);
+        Assert.True(rel < 2.5e-3, $"TurboQuant dense flash diverges from the decoded-F32 oracle: {rel:E3}");
+        Assert.True(ctl > 10 * rel && ctl > 1e-2, $"the control arm cannot tell the K signs from the V signs: control {ctl:E3} vs {rel:E3}");
+    }
+
+    /// <summary>
+    /// #2299 V3: the TurboQuant cooperative-matrix gather (16 or more rows past the QSA budget; codes decoded into the F16 LDS tile) against the F32 gather over the SAME
+    /// codes decoded to F32, crafted non-prefix block selection. F16-tile bound (2.5e-3); the sign-mixup control must be far off.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(4, 16)]
+    [InlineData(8, 20)]
+    [InlineData(4, 33)]
+    public void CoopmatGather_InPlace_MatchesTheDecodedF32Oracle(int bits, int qCount)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        var (rel, ctl, disp) = RunGather(spvDir, 256, 16, bits, qCount, sparse: true, signMixup: false);
+        _out.WriteLine($"cm bits {bits} q {qCount}: relL2 vs decoded-F32 oracle {rel:E3}; control {ctl:E3}; cm dispatches {disp}");
+        Skip.If(disp == 0, "cooperative matrices unavailable on this device");
+        Assert.Equal(2, disp);
+        Assert.True(rel < 2.5e-3, $"TurboQuant coopmat gather diverges from the decoded-F32 oracle: {rel:E3}");
+        Assert.True(ctl > 10 * rel && ctl > 1e-2, $"the control arm cannot tell the K signs from the V signs: control {ctl:E3} vs {rel:E3}");
+    }
+
+    private static (double Rel, double Control, long Grouped) RunGather(string spvDir, int hd, int heads, int bits, int qCount, bool sparse, bool signMixup, bool flash = false)
     {
         const int nkv = 2, blockSize = 4, budget = 6, splits = 3;
-        int firstPos = sparse ? 61 : 17;                  // sparse: 15 complete blocks > budget 6; dense: 4 <= 6
+        int firstPos = flash ? 5 : sparse ? 61 : 17;                  // sparse: 15 complete blocks > budget 6; dense: 4 <= 6
         int P = firstPos + qCount;
         using var dev = VulkanDevice.Create();
         using var k = Qwen4ExpQsaKernels.Create(dev, spvDir);
         var layout = new TurboQuantLayout(hd, nkv, bits, TqNormFormat.F16);
         k.EnableTurboQuant(spvDir, layout);
+        if (flash) Skip.IfNot(k.DenseFlashSupported(VulkanKvStorage.Tq), "TurboQuant dense flash needs cooperative matrices and subgroup size 64");
         using var rot = TqRotateKernel.Create(dev, spvDir);
         using var enc = TurboQuantEncodeF32Kernel.Create(dev, spvDir);
         using var deq = TurboQuantDequantF32Kernel.Create(dev, spvDir);
@@ -145,8 +187,11 @@ public sealed class VulkanQwen4ExpTqTests : IDisposable
             using (var ctx = dev.CreateSubmitContext())
             {
                 ctx.Begin();
-                k.RecordAttention(ctx.CommandBuffer, qTq, kCodes, vCodes, selBuf, partOut, partMs, oTq, 0, qCount, firstPos, heads, nkv, hd, blockSize, budget, splits,
-                    VulkanKvStorage.Tq, null, new TqKvOperands(kNorm, vNorm, cent));
+                if (flash)
+                    k.RecordDenseFlash(ctx.CommandBuffer, qTq, kCodes, vCodes, oTq, 0, qCount, firstPos, heads, nkv, hd, VulkanKvStorage.Tq, 1, new TqKvOperands(kNorm, vNorm, cent));
+                else
+                    k.RecordAttention(ctx.CommandBuffer, qTq, kCodes, vCodes, selBuf, partOut, partMs, oTq, 0, qCount, firstPos, heads, nkv, hd, blockSize, budget, splits,
+                        VulkanKvStorage.Tq, null, new TqKvOperands(kNorm, vNorm, cent));
                 ctx.SubmitAndWait();
             }
             rot.LaunchOutput(oTq, qCount, heads, hd, sv);
@@ -161,7 +206,7 @@ public sealed class VulkanQwen4ExpTqTests : IDisposable
             var st = dev.GetShaderStatisticsAmd(k.TqPipelineHandle);
             Console.WriteLine($"[tq-vgpr] qsa_attention_kvtq hd{hd} bits{bits}: VGPRs {st.resourceUsage.numUsedVgprs} SGPRs {st.resourceUsage.numUsedSgprs} LDS {st.resourceUsage.ldsUsageSizeInBytes} scratch {st.resourceUsage.scratchMemUsageInBytes}");
         }
-        return (good, control);
+        return (good, control, flash ? k.TqDenseFlashDispatches : qCount >= Qwen4ExpQsaKernels.CoopmatMinQueries ? k.TqCoopmatDispatches : k.TqGqaDispatches);
     }
 
     // ── whole model on the fixture ────────────────────────────────────────────────────────────────────────────────────────────
