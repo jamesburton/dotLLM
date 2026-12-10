@@ -43,7 +43,7 @@ public sealed class CudaLoraDeltaRouteBench(ITestOutputHelper output)
         using var adapter = SyntheticLoraAdapters.Dense(config, "bench", seed: 5, rank: 16, amp: 0.05f);
         var rng = new Random(1);
         int[] ids = Enumerable.Range(0, 2048).Select(_ => rng.Next(1000, 20000)).ToArray();
-        saved = CudaTransformerModel.CublasLoraDelta;
+        saved = CudaTransformerModel.CublasLoraDelta; savedMax = CudaTransformerModel.FusedLoraDeltaMaxRows;
         try
         {
             using var kv = model.CreateKvCache(2304);
@@ -55,6 +55,7 @@ public sealed class CudaLoraDeltaRouteBench(ITestOutputHelper output)
                     for (int arm = 0; arm < 2; arm++)
                     {
                         CudaTransformerModel.CublasLoraDelta = arm == 0;
+                        CudaTransformerModel.FusedLoraDeltaMaxRows = int.MaxValue;   // the fused arm at every row count: that is what is being priced
                         kv.Rollback(0);
                         var sw = Stopwatch.StartNew();
                         using (model.Forward(ids.AsSpan(0, n), pos, -1, kv, adapter, null, true)) { }
@@ -70,6 +71,7 @@ public sealed class CudaLoraDeltaRouteBench(ITestOutputHelper output)
                     for (int arm = 0; arm < 2; arm++)
                     {
                         CudaTransformerModel.CublasLoraDelta = arm == 0;
+                        CudaTransformerModel.FusedLoraDeltaMaxRows = int.MaxValue;   // the fused arm at every row count: that is what is being priced
                         kv2.Rollback(64);
                         var sw = Stopwatch.StartNew();
                         for (int i = 0; i < 32; i++) using (model.Forward([ids[i]], [64 + i], -1, kv2, adapter)) { }
@@ -78,10 +80,11 @@ public sealed class CudaLoraDeltaRouteBench(ITestOutputHelper output)
                 Report($"{which} decode 32 tokens", t, 32);
             }
         }
-        finally { CudaTransformerModel.CublasLoraDelta = saved; }
+        finally { CudaTransformerModel.CublasLoraDelta = saved; CudaTransformerModel.FusedLoraDeltaMaxRows = savedMax; }
     }
 
     private bool saved;
+    private int savedMax;
 
     private void Report(string what, List<double>[] t, int tokens)
     {

@@ -193,7 +193,7 @@ public sealed class CudaLookupVerifyParityTests(ITestOutputHelper output) : IDis
         using ILoraAdapter? adapter = lora ? SyntheticLoraAdapters.Dense(config, "rows", seed: 5, rank: 4, amp: 0.05f) : null;
         int vocab = config.VocabSize;
         int[] prefix = Prompts[1].AsSpan(0, 20).ToArray();
-        int[] batch = [1887, 11, 323, 429, 311];
+        int[] batch = [1887, 11, 323, 429, 311, 264, 13, 374];   // CudaTransformerModel.MaxLogitRows: the longest verify forward
         int[] bpos = Enumerable.Range(prefix.Length, batch.Length).ToArray();
         Assert.True(model.TrySetAllRowLogitsLimit(batch.Length));
 

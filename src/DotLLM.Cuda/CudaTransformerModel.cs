@@ -5120,6 +5120,12 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
            && (inputDim & 255) == 0 && inputDim <= _state.PreQ8_1ScratchK
            && !CudaKernels.ForceDirectGemv;
 
+    /// <summary>
+    /// Most rows the fused LoRA delta serves (#2315): above it (prefill) the cuBLAS GEMM runs. Covers every verify forward
+    /// (<see cref="MaxLogitRows"/> rows at most) with room for a longer draft. Test seam.
+    /// </summary>
+    internal static int FusedLoraDeltaMaxRows = 64;
+
     /// <summary>Test / A-B seam: <c>DOTLLM_CUDA_LORA_CUBLAS=1</c> keeps the cuBLAS GEMV / GEMM dense LoRA delta (differs between one row and several, #2315).</summary>
     internal static bool CublasLoraDelta = Environment.GetEnvironmentVariable("DOTLLM_CUDA_LORA_CUBLAS") == "1";
 
@@ -5156,7 +5162,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         // forward under an adapter produced rows that differ from one-token decode and flipped near-ties (Qwen3-4B Q4_K_M + LoRA, RTX 3060: lookup
         // speculation diverged from plain greedy at the 24th token). The fused kernels are row-independent (rows only tile the grid; fixed reduction order,
         // F32 accumulate), so row i of a batch equals that token decoded alone. The stage-1 tmp is BF16 in the existing [capacity, rank] half-width buffer.
-        if (!CublasLoraDelta && _kernels.HasLoraDeltaF16Act)
+        // Longer batches are prefill, whose rows need only the usual tolerance: they keep the cuBLAS GEMM, which is faster at hundreds of rows.
+        if (!CublasLoraDelta && seqLen <= FusedLoraDeltaMaxRows && _kernels.HasLoraDeltaF16Act)
         {
             if (scale != 0f)
                 _kernels.LaunchLoraDeltaF16Act(xDev, bF16, aF16, tmp, yDev, seqLen, inputDim, outputDim, rank, scale, s, CudaKernels.LoraTmpMode.Bf16);
