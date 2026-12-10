@@ -118,7 +118,7 @@ public sealed class VulkanNativeQ4_0DenseKernelTests
             Assert.True(yr[i] == res[i] + y[i], $"row {i}: fused {yr[i]:G9} vs {res[i]:G9} + {y[i]:G9}");
     }
 
-    private static void MmvqCase(QuantizationType qt, int m, int k, bool v2)
+    private static unsafe void MmvqCase(QuantizationType qt, int m, int k, bool v2)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var device = VulkanDevice.Create();
@@ -160,7 +160,29 @@ public sealed class VulkanNativeQ4_0DenseKernelTests
             for (int i = 0; i < k; i++) acc += (double)wf[(long)r * k + i] * xq[i] * xds[(i / Group) * 2];
             expected[r] = (float)acc;
         }
-        MoeMmvqParitySupport.AssertSameTierParity(expected, actual, m, 1, $"{qt} dense MMVQ " + (v2 ? "V2" : "V1"));
+        if (qt is QuantizationType.Q4_0 or QuantizationType.Q4_1)
+        {
+            byte[] q8Packed = new byte[k / 32 * 36];
+            for (int block = 0; block < k / 32; block++)
+            {
+                int q8Offset = block * 36;
+                BitConverter.TryWriteBytes(q8Packed.AsSpan(q8Offset, 2), (Half)xds[block * 2]);
+                BitConverter.TryWriteBytes(q8Packed.AsSpan(q8Offset + 2, 2), (Half)xds[block * 2 + 1]);
+                MemoryMarshal.AsBytes(xq.AsSpan(block * 32, 32)).CopyTo(q8Packed.AsSpan(q8Offset + 4, 32));
+            }
+            float[] cpuPacked = new float[m];
+            fixed (byte* wPtr = w)
+            fixed (byte* xPtr = q8Packed)
+            fixed (float* cPtr = cpuPacked)
+                MatMul.ComputeRowsLegacyQuant(qt, wPtr, xPtr, cPtr, m, k / 32);
+
+            MoeMmvqParitySupport.AssertSameTierParity(cpuPacked, actual, m, 1,
+                $"{qt} MMVQ vs CPU block_q8_1 fp16 (same Q8 codes)");
+        }
+        else
+        {
+            MoeMmvqParitySupport.AssertSameTierParity(expected, actual, m, 1, $"{qt} dense MMVQ " + (v2 ? "V2" : "V1"));
+        }
     }
 
     [SkippableTheory]

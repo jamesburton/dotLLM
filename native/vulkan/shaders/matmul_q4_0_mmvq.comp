@@ -1,16 +1,16 @@
 #version 450
 #extension GL_EXT_integer_dot_product        : require
+#extension GL_GOOGLE_include_directive        : require
 #extension GL_KHR_shader_subgroup_basic      : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#include "q8_1_ds_f16.glsl"
 // Q4_0 MMVQ decode GEMV: integer-dot (dp4a) matrix-vector multiply.
 //
 //   y[m] = sum_k W_q4_0[m,k] * x[k]
 //
-// The activation x[] is pre-quantized to Q8_1 (int8 qs + fp32 scale d_x, one
-// block per 32 elements, aligned 1:1 with a Q4_0 block). Q4_0's reconstructed
-// weight is w = d * (nibble - 8) with (nibble - 8) in [-8, 7], already int8:
-//   sum_i w_i*x_i = d * d_x * dp4a(nibble - 8, xq)
-// No min term (centred by the fixed -8 offset, folded into the int8 operand).
+// The activation x[] is pre-quantized to Q8_1. Its d_x and s_x are independently
+// rounded to fp16 at the CPU block_q8_1 boundary, so Q4_0 uses:
+//   d * d_x * dp4a(nibble, xq) - 8 * d * s_x
 //
 // NOT bit-exact (x is int8-quantized); validated argmax + tolerance vs CPU F32.
 //
@@ -67,12 +67,6 @@ float readHalf(uint absByteOff) {
     return unpackHalf2x16(half16).x;
 }
 
-// Q4_0 value = d * (nibble - 8). Four nibbles (one per byte, 0..15) -> four packed int8 (nibble - 8) without cross-byte borrow:
-// (v + 0x78) stays in 0x78..0x87 per byte (no carry), and flipping bit 7 turns that into the two's-complement byte of (nibble - 8).
-uint nibblesMinus8(uint v) {
-    return (v + 0x78787878u) ^ 0x80808080u;
-}
-
 void main() {
     uint m = gl_WorkGroupID.x;
     if (m >= pc.M) return;
@@ -94,15 +88,16 @@ void main() {
         uint cur = read4Bytes(blockByteBase + 2u + w * 4u);
 
         // Low nibbles → elements [4w..4w+3]; high nibbles → [16+4w..16+4w+3].
-        uint wLo = nibblesMinus8(cur & 0x0F0F0F0Fu);
-        uint wHi = nibblesMinus8((cur >> 4u) & 0x0F0F0F0Fu);
+        uint wLo = cur & 0x0F0F0F0Fu;
+        uint wHi = (cur >> 4u) & 0x0F0F0F0Fu;
 
         uint xBase = blk * 8u;            // 32 elements / 4 = 8 xq uints per block
         int dotI = dotPacked4x8AccSatEXT(int(wLo), int(xq[xBase + w]), 0);
         dotI = dotPacked4x8AccSatEXT(int(wHi), int(xq[xBase + 4u + w]), dotI);
 
-        float dX = xds[blk].x;
-        acc += d * (dX * float(dotI));
+        vec2 ds = roundToF16(xds[blk]);
+        // Four lanes cooperate on each 32-element block, so distribute the block-sum correction across those lanes.
+        acc += d * (ds.x * float(dotI) - 2.0 * ds.y);
     }
 
     float total = subgroupAdd(acc);
