@@ -52,6 +52,13 @@ public sealed unsafe class CudaHighPrecisionIqLoraTests : IDisposable
         return null;
     }
 
+    /// <summary>The CPU reference's LAST row: the CUDA forward returns the last token's logits only (the CPU model returns every row).</summary>
+    private static float[] CpuLast(TransformerModel m, ILoraAdapter? adapter)
+    {
+        float[] all = Fx.Cpu(m, adapter);
+        return all[^m.Config.VocabSize..];
+    }
+
     private static float[] Gpu(CudaTransformerModel m, ILoraAdapter? adapter)
     {
         using ITensor t = adapter is null ? m.Forward(Fx.Tokens, Fx.Positions, 0, null) : m.Forward(Fx.Tokens, Fx.Positions, 0, null, adapter);
@@ -74,7 +81,7 @@ public sealed unsafe class CudaHighPrecisionIqLoraTests : IDisposable
         using var gpu = CudaTransformerModel.LoadFromGguf(gguf, config, 0, ptx);
 
         using var a = Fx.Adapter(seed: 7, name: "a");
-        float[] cpuBase = Fx.Cpu(cpu, null), cpuA = Fx.Cpu(cpu, a);
+        float[] cpuBase = CpuLast(cpu, null), cpuA = CpuLast(cpu, a);
         float[] gpuBase = Gpu(gpu, null);
         long forwardsBefore = gpu.HighPrecisionForwards, launchesBefore = gpu.HighPrecisionLoraLaunches;
         float[] gpuA = Gpu(gpu, a);
@@ -132,7 +139,7 @@ public sealed unsafe class CudaHighPrecisionIqLoraTests : IDisposable
         float[] gpuB = Gpu(gpu, b);
         Assert.Same(b, gpu.StagedLoraForTest.Source);                    // B replaced A: still one copy
         Assert.Equal(f16Bytes, gpu.StagedLoraForTest.DeviceBytes);
-        float parityB = Fx.MaxDiff(Fx.Cpu(cpu, b), gpuB);
+        float parityB = Fx.MaxDiff(CpuLast(cpu, b), gpuB);
         Assert.True(parityB <= Fx.ParityTolerance, $"after the restage the CUDA forward with B differs from the CPU model by {parityB}");
 
         LoraAdapterLifetime.NotifyReleased(b);                           // what the registry does when B's last lease goes
