@@ -181,7 +181,8 @@ public static class CudaGemm
         float alpha = FloatOne;
         float beta = FloatZero;
 
-        CublasApi.cublasGemmEx(
+        int computeType = s_f32ComputeType;
+        int status = CublasApi.cublasGemmEx(
             handle,
             CublasApi.CUBLAS_OP_T, CublasApi.CUBLAS_OP_N,
             n, m, k,
@@ -190,9 +191,10 @@ public static class CudaGemm
             xF32, CublasApi.CUDA_R_32F, k,
             (nint)(&beta),
             yF32, CublasApi.CUDA_R_32F, n,
-            CublasApi.CUBLAS_COMPUTE_32F_PEDANTIC,
-            CublasApi.CUBLAS_GEMM_DEFAULT
-        ).ThrowOnCublasError();
+            computeType,
+            CublasApi.CUBLAS_GEMM_DEFAULT);
+        if (TryFallBackFromPedantic(status, computeType)) { LinearF32(handle, xF32, wF32, yF32, m, k, n, stream); return; }
+        status.ThrowOnCublasError();
     }
 
     /// <summary>
@@ -253,7 +255,8 @@ public static class CudaGemm
         float a = alpha;
         float b = 1.0f;
 
-        CublasApi.cublasGemmEx(
+        int computeType = s_f32ComputeType;
+        int status = CublasApi.cublasGemmEx(
             handle,
             CublasApi.CUBLAS_OP_T, CublasApi.CUBLAS_OP_N,
             n, m, k,
@@ -262,8 +265,39 @@ public static class CudaGemm
             xF32, CublasApi.CUDA_R_32F, k,
             (nint)(&b),
             yF32, CublasApi.CUDA_R_32F, n,
-            CublasApi.CUBLAS_COMPUTE_32F_PEDANTIC,
-            CublasApi.CUBLAS_GEMM_DEFAULT
-        ).ThrowOnCublasError();
+            computeType,
+            CublasApi.CUBLAS_GEMM_DEFAULT);
+        if (TryFallBackFromPedantic(status, computeType)) { LinearF32Accum(handle, xF32, wF32, yF32, m, k, n, alpha, stream); return; }
+        status.ThrowOnCublasError();
+    }
+
+    // ── F32 compute type (#2311) ──
+    // The F32 GEMMs ask for CUBLAS_COMPUTE_32F_PEDANTIC (no TF32 shortcuts). ZLUDA's cuBLAS refuses that compute type, while it runs
+    // CUBLAS_COMPUTE_32F; NVIDIA accepts PEDANTIC and keeps it. The first refusal switches this process to COMPUTE_32F (logged once) and the call is
+    // retried; any other status, or a refusal of COMPUTE_32F itself, still throws.
+    private static volatile int s_f32ComputeType = CublasApi.CUBLAS_COMPUTE_32F_PEDANTIC;
+    private static int s_f32FallbackLogged;
+
+    /// <summary>The F32 compute type the F32 GEMMs currently request (test seam: PEDANTIC until a refusal, then COMPUTE_32F).</summary>
+    internal static int F32ComputeType => s_f32ComputeType;
+
+    /// <summary>Test seam: restores the initial PEDANTIC request.</summary>
+    internal static void ResetF32ComputeTypeForTests() { s_f32ComputeType = CublasApi.CUBLAS_COMPUTE_32F_PEDANTIC; s_f32FallbackLogged = 0; }
+
+    /// <summary>
+    /// Pure decision: whether a cuBLAS status returned for <paramref name="requestedCompute"/> means "PEDANTIC is not supported here, retry with
+    /// COMPUTE_32F". Only PEDANTIC falls back, and only on NOT_SUPPORTED (15) or INVALID_VALUE (7).
+    /// </summary>
+    internal static bool IsPedanticRefusal(int status, int requestedCompute) =>
+        requestedCompute == CublasApi.CUBLAS_COMPUTE_32F_PEDANTIC
+        && (status == CublasApi.CUBLAS_STATUS_NOT_SUPPORTED || status == CublasApi.CUBLAS_STATUS_INVALID_VALUE);
+
+    private static bool TryFallBackFromPedantic(int status, int requestedCompute)
+    {
+        if (!IsPedanticRefusal(status, requestedCompute)) return false;
+        s_f32ComputeType = CublasApi.CUBLAS_COMPUTE_32F;
+        if (Interlocked.Exchange(ref s_f32FallbackLogged, 1) == 0)
+            Console.Error.WriteLine($"[dotLLM] cuBLAS refused CUBLAS_COMPUTE_32F_PEDANTIC (status {status}); F32 GEMMs use CUBLAS_COMPUTE_32F for this process (ZLUDA).");
+        return true;
     }
 }
