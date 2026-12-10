@@ -76,6 +76,8 @@ public sealed unsafe partial class CudaKernels : IDisposable
     private readonly CudaModule? _copyRmsNormF32Module;
     private readonly CudaModule? _loraDeltaF16Module;
     private readonly nint _loraBReduceF16Func, _loraAApplyF16Func;
+    private readonly CudaModule? _loraDeltaF16IoModule;
+    private readonly nint _loraBReduceF16IoFunc, _loraAApplyF16IoFunc;
     private readonly CudaModule _quantizedGemvF32InModule;
     private readonly CudaModule? _quantizedGemvMmqModule;
     private readonly nint _quantizedGemvQ2_KMmqFunc;
@@ -816,6 +818,14 @@ public sealed unsafe partial class CudaKernels : IDisposable
             _loraDeltaF16Module = CudaModule.LoadFromFile(loraDeltaPath);
             _loraBReduceF16Func = _loraDeltaF16Module.TryGetFunction("lora_delta_b_reduce_f16");
             _loraAApplyF16Func = _loraDeltaF16Module.TryGetFunction("lora_delta_a_apply_f16");
+        }
+        // Optional (#2143): the F16-activation twin (x / y F16, no F32 shadow copies); HasLoraDeltaF16Io is false on a stale PTX directory.
+        string loraDeltaIoPath = Path.Combine(ptxDir, "lora_delta_f16io.ptx");
+        if (File.Exists(loraDeltaIoPath))
+        {
+            _loraDeltaF16IoModule = CudaModule.LoadFromFile(loraDeltaIoPath);
+            _loraBReduceF16IoFunc = _loraDeltaF16IoModule.TryGetFunction("lora_delta_b_reduce_f16io");
+            _loraAApplyF16IoFunc = _loraDeltaF16IoModule.TryGetFunction("lora_delta_a_apply_f16io");
         }
         _quantizedGemvF32InModule = CudaModule.LoadFromFile(Path.Combine(ptxDir, "quantized_gemv_f32in.ptx"));
         _i2sGemvModule = CudaModule.LoadFromFile(Path.Combine(ptxDir, "i2_s_gemv.ptx"));
@@ -2333,6 +2343,31 @@ public sealed unsafe partial class CudaKernels : IDisposable
 
     /// <summary>True when the fused F16-factor LoRA delta kernels (<see cref="LaunchLoraDeltaF16"/>) are loaded.</summary>
     public bool HasLoraDeltaF16 => _loraBReduceF16Func != 0 && _loraAApplyF16Func != 0;
+
+    /// <summary>True when the F16-activation fused LoRA delta kernels (<see cref="LaunchLoraDeltaF16Io"/>) are loaded.</summary>
+    public bool HasLoraDeltaF16Io => _loraBReduceF16IoFunc != 0 && _loraAApplyF16IoFunc != 0;
+
+    /// <summary>
+    /// Fused low-rank LoRA delta with F16 activations in and out (#2143): <c>y[t,:] = half(y[t,:] + scale * A (B x[t,:]))</c> with F16 <paramref name="xF16"/> / <paramref name="yF16"/>, F16 factors
+    /// widened in registers, F32 accumulation and one round-to-nearest-even store; <paramref name="tmpF32"/> <c>[rows, rank]</c> (F32, or BF16 when <paramref name="tmpBf16"/>) is the only intermediate.
+    /// No F32 copy of an activation, no allocation, no host sync. Any rank.
+    /// </summary>
+    public void LaunchLoraDeltaF16Io(nint xF16, nint bF16, nint aF16, nint tmpF32, nint yF16, int rows, int inDim, int outDim, int rank, float scale, nint stream,
+        int rankA = -1, bool tmpBf16 = false, bool truncateTmpMutant = false)
+    {
+        if (!HasLoraDeltaF16Io) throw new InvalidOperationException("lora_delta_f16io.ptx is not loaded (stale PTX directory): rebuild the PTX from native/kernels/lora_delta_f16io.cu.");
+        if (rankA < 0) rankA = rank;
+        uint rowTiles = (uint)((rows + LoraRowsPerBlock - 1) / LoraRowsPerBlock);
+        nint xArg = xF16, bArg = bF16, tmpArg = tmpF32;
+        int inArg = inDim, rankArg = rank, rowsArg = rows, bf = tmpBf16 ? (truncateTmpMutant ? 2 : 1) : 0;
+        void** a1 = stackalloc void*[] { &xArg, &bArg, &tmpArg, &inArg, &rankArg, &rowsArg, &bf };
+        CudaDriverApi.cuLaunchKernel(_loraBReduceF16IoFunc, (uint)rank, rowTiles, 1, 128, 1, 1, 0, stream, (nint)a1, 0).ThrowOnError();
+
+        nint t2 = tmpF32, aArg = aF16, yArg = yF16;
+        int outArg = outDim, rankArgA = rankA; float scaleArg = scale;
+        void** a2 = stackalloc void*[] { &t2, &aArg, &yArg, &outArg, &rankArgA, &rowsArg, &scaleArg, &bf };
+        CudaDriverApi.cuLaunchKernel(_loraAApplyF16IoFunc, (uint)((outDim + 127) / 128), rowTiles, 1, 128, 1, 1, 0, stream, (nint)a2, 0).ThrowOnError();
+    }
 
     /// <summary>Token rows served by one block of the LoRA delta kernels (must match <c>ROWS</c> in lora_delta_f16.cu).</summary>
     private const int LoraRowsPerBlock = 4;
@@ -9201,6 +9236,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
         _rmsnormF32Module.Dispose();
         _copyRmsNormF32Module?.Dispose();
         _loraDeltaF16Module?.Dispose();
+        _loraDeltaF16IoModule?.Dispose();
         _quantizedGemvF32InModule.Dispose();
         _quantizedGemvMmqModule?.Dispose();
         _i2sGemvModule.Dispose();

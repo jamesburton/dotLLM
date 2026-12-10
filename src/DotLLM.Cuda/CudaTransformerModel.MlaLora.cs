@@ -35,6 +35,7 @@ public sealed unsafe partial class CudaTransformerModel
     /// <summary>Why an adapter entry <paramref name="proj"/> of <paramref name="layer"/> has no apply site on THIS model's MLA attention (or null when it has one); see <see cref="CudaMlaLoraHook.SiteRefusal"/>.</summary>
     private string? MlaSiteRefusal(int layer, string proj, int inputDim, int outputDim)
     {
+        if (_kernels is { HasLoraDeltaF16Io: false }) return "the F16-activation LoRA kernel (lora_delta_f16io.ptx) is not in the PTX directory: rebuild the PTX";
         var mla = _weights.MlaLayers!;
         if ((uint)layer >= (uint)mla.Length) return "no such MLA layer";
         ref readonly var l = ref mla[layer];

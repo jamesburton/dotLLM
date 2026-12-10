@@ -261,6 +261,35 @@ public sealed class LoraNeverSilentlyDroppedTests
         Assert.DoesNotContain("layer 0 'gate_proj'", mlaEx.Message);
     }
 
+    /// <summary>
+    /// CPU MLA model (#2143): the Q form the model lacks is refused at ADMISSION with <see cref="LoraNotSupportedException"/> (it used to pass admission and throw InvalidOperationException from the
+    /// forward, an HTTP 500), as are k_proj / v_proj (no such MLA projection, silently dropped before); the sites the model has are accepted.
+    /// </summary>
+    [Theory]
+    [InlineData(0, "q_a_proj", false)]
+    [InlineData(0, "q_b_proj", false)]
+    [InlineData(0, "q_proj", true)]
+    [InlineData(4, "q_proj", false)]
+    [InlineData(4, "q_a_proj", true)]
+    [InlineData(4, "q_b_proj", true)]
+    [InlineData(4, "k_proj", false)]
+    [InlineData(0, "v_proj", false)]
+    [InlineData(0, "kv_b_proj", true)]
+    [InlineData(0, "o_proj", true)]
+    public void CpuMlaModel_RefusesAQFormItLacksAtAdmission(int qLoraRank, string proj, bool accepted)
+    {
+        var m = (TransformerModel)Uninitialized(typeof(TransformerModel));
+        SetField(m, "<Config>k__BackingField", new ModelConfig
+        {
+            Architecture = DotLLM.Core.Configuration.Architecture.DeepSeekV2, VocabSize = 8, HiddenSize = 8, NumLayers = 1, IntermediateSize = 8, NumAttentionHeads = 1, NumKvHeads = 1, HeadDim = 8, MaxSequenceLength = 8,
+            MlaConfig = new MlaConfig { KvLoraRank = 6, QLoraRank = qLoraRank, QkNopeHeadDim = 4, QkRopeHeadDim = 4, VHeadDim = 4 },
+        });
+        var adapter = SiteAdapter((0, proj));
+        if (accepted) { ((IModel)m).RequireAdapterAcceptable(adapter); return; }
+        var ex = Assert.Throws<LoraNotSupportedException>(() => ((IModel)m).RequireAdapterAcceptable(adapter));
+        Assert.Contains($"layer 0 '{proj}'", ex.Message);
+    }
+
     /// <summary>The F32 dense forward (Gemma family, non-foldable Granite, OLMo 2, SmolLM3) has no LoRA hook at all: the model reports no support and refuses any adapter.</summary>
     [Fact]
     public void CudaDenseHost_F32DenseForward_RefusesEveryAdapter()

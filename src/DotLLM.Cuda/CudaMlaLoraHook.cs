@@ -11,9 +11,10 @@ namespace DotLLM.Cuda;
 /// K_nope / V split, so the delta reaches the cache) and <c>o_proj</c> (input: the attention output).
 /// The CUDA path always expands <c>kv_b</c> per forward (expanded cache), so the absorbed-path delta expansion of the CPU (<c>ApplyKvBProjLoraDeltaExpanded</c>) is not needed:
 /// adding the delta to the expanded rows is the same maths.
-/// Activations on this path are F16 and the fused kernel (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, #2110) takes F32 x / y, so each site stages x and y to F32 scratch with the
-/// existing convert kernels, applies the fused delta (F16 factors widened in registers, F32 accumulate, F32 stage-1 tmp by default, any rank) and folds y back to F16.
-/// Scratch is allocated lazily, only on a forward with an adapter, and grown on demand; there is no host sync. This path is eager (MLA models never use a decode graph).
+/// Activations on this path are F16: the F16-in / F16-out fused kernel (<see cref="CudaKernels.LaunchLoraDeltaF16Io"/>, lora_delta_f16io.cu) reads x as F16, widens the F16 factors in registers,
+/// accumulates in F32 and updates y in place with one round-to-nearest-even store. No F32 copy of an activation exists (precision rule 1); the only scratch is the small
+/// stage-1 tmp[rows, rank] (F32 by default, any rank), allocated lazily on the first adapter forward and regrown on demand. No launch syncs; a tmp regrow calls cuMemFree, which
+/// synchronises the device once per growth (not per forward). This path is eager (MLA models never use a decode graph).
 /// <b>Build-verified only on the dev host (no NVIDIA GPU); the CUDA tests listed in the PR must run on the RTX 3060.</b>
 /// </summary>
 public sealed unsafe class CudaMlaLoraHook : IDisposable
@@ -72,10 +73,6 @@ public sealed unsafe class CudaMlaLoraHook : IDisposable
     private readonly CudaLoraWeightsF16 _weights;
     private nint _tmp;      // [rows, rank], F32 (default) or BF16
     private long _tmpBytes;
-    private nint _xF32;     // [rows, inDim]
-    private long _xBytes;
-    private nint _yF32;     // [rows, outDim]
-    private long _yBytes;
     private bool _disposed;
 
     /// <summary>The adapter this hook was staged from.</summary>
@@ -139,12 +136,7 @@ public sealed unsafe class CudaMlaLoraHook : IDisposable
         int rank = _weights.Rank;
         bool bf16 = TmpBf16;
         Ensure(ref _tmp, ref _tmpBytes, (long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float)));
-        Ensure(ref _xF32, ref _xBytes, (long)rows * inDim * sizeof(float));
-        Ensure(ref _yF32, ref _yBytes, (long)rows * outDim * sizeof(float));
-        kernels.LaunchConvertF16ToF32(xF16, _xF32, rows * inDim, stream);
-        kernels.LaunchConvertF16ToF32(yF16, _yF32, rows * outDim, stream);
-        kernels.LaunchLoraDeltaF16(_xF32, b, a, _tmp, _yF32, rows, inDim, outDim, rank, scale, stream, rank, bf16);   // y += scale * A (B x), F32 accumulate
-        kernels.LaunchConvertF32ToF16(_yF32, yF16, rows * outDim, stream);
+        kernels.LaunchLoraDeltaF16Io(xF16, b, a, _tmp, yF16, rows, inDim, outDim, rank, scale, stream, rank, bf16);   // y = half(y + scale * A (B x)), F32 accumulate, no F32 activation copy
         AppliedSites++;
     }
 
@@ -163,7 +155,5 @@ public sealed unsafe class CudaMlaLoraHook : IDisposable
         _disposed = true;
         _weights.Dispose();
         if (_tmp != 0) { CudaDriverApi.cuMemFree_v2(_tmp); _tmp = 0; }
-        if (_xF32 != 0) { CudaDriverApi.cuMemFree_v2(_xF32); _xF32 = 0; }
-        if (_yF32 != 0) { CudaDriverApi.cuMemFree_v2(_yF32); _yF32 = 0; }
     }
 }
