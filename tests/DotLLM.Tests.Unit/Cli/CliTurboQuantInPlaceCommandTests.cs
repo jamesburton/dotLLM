@@ -75,6 +75,21 @@ public sealed class CliTurboQuantInPlaceCommandTests : IClassFixture<PrefixCache
     }
 
     [Fact]
+    public void Bench_CacheTypeSynonyms_BuildTheInPlaceCache_AndConflictsAreRefused()
+    {
+        // #2299: bench took only --kv-quant-k/-v; --cache-type-k/-v ("Unknown option") are the spelling run/chat/serve use.
+        var (code, output, built) = RunObserved("", "bench", _tiny.GgufPath, "--device", "cpu", "--cache-type-k", "tq3", "--cache-type-v", "tq3",
+            "--prompt-tokens", "8", "--gen-tokens", "2", "--reps", "1");
+        Assert.True(code == 0, output);
+        AssertInPlace(built, bits: 3);
+
+        var (code2, output2, _) = RunObserved("", "bench", _tiny.GgufPath, "--device", "cpu", "--cache-type-k", "tq3", "--kv-quant-k", "tq4",
+            "--cache-type-v", "tq3", "--prompt-tokens", "8", "--gen-tokens", "2", "--reps", "1");
+        Assert.NotEqual(0, code2);
+        Assert.DoesNotContain("Unknown option", output2);
+    }
+
+    [Fact]
     public void Chat_Tq3_BuildsTheInPlaceCache_ForItsTurn()
     {
         // One real turn: the generator asks the factory chat chose for a cache, which is the evidence it chose the in-place one.
