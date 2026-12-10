@@ -39,7 +39,7 @@ internal static class E8Context
         int n = all.Count;
 
         string Render(IReadOnlyList<ChatMessage> msgs, bool genPrompt) =>
-            template.Apply(msgs, new ChatTemplateOptions { AddGenerationPrompt = genPrompt, Tools = defs });
+            template.Apply(msgs, new ChatTemplateOptions { AddGenerationPrompt = genPrompt, Tools = defs, EnableThinking = Environment.GetEnvironmentVariable("E8_ENABLE_THINKING") is { } et ? bool.Parse(et) : null });
 
         // Boundaries come from the request's own render (with generation prompt): bound[i] = how far the render of the first i
         // messages agrees with it. Templates may rewrite a message once later ones exist (Qwen3 drops the empty think block of an
@@ -92,6 +92,8 @@ internal static class E8Context
         // does not contain it), so scoring it would add a forced, impossible prefix. Score what the model actually emitted.
         if (!(t.Next.Content ?? "").Contains("<think>", StringComparison.Ordinal) && contText.StartsWith(EmptyThink, StringComparison.Ordinal))
             contText = contText[EmptyThink.Length..];
+        // Templates close a turn with "<|im_end|>" plus a newline, but the model stops at <|im_end|>: the newline is template layout it never emits (TwIL).
+        if (contText.EndsWith("<|im_end|>\n", StringComparison.Ordinal)) contText = contText[..^1];
         int[] continuation = Tok(contText);
         if (Environment.GetEnvironmentVariable("E8_DUMP_DIR") is { Length: > 0 } dd)
         {
