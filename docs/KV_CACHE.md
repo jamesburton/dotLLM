@@ -11,7 +11,7 @@ Llama 3 8B, FP16, 2048 tokens:
 2 (K+V) × 32 layers × 8 KV heads × 128 head_dim × 2048 tokens × 2 bytes
 = 268,435,456 bytes = 256 MiB
 ```
-For uniform full-attention layers, this scales linearly with sequence length and batch size. Per-layer KV widths and sliding windows change the total. The CPU `SimpleKvCache` stores separate K and V FP32 buffers per layer in position-major rows `[capacity, kvStride]`, where `kvStride = numKvHeads × headDim` for that layer; windowed layers retain only their configured recent rows. Other cache implementations can use different layouts and precision.
+For uniform full-attention layers, this scales linearly with sequence length and batch size. Per-layer KV widths and sliding windows change the total. The CPU `SimpleKvCache` stores separate K and V buffers per layer in position-major rows `[capacity, kvStride]`, where `kvStride = numKvHeads × headDim` for that layer, in one element type (F16 by default for the dense model, F32 as the reference baseline; see "CPU KV storage modes" below); windowed layers retain only their configured recent rows. Other cache implementations can use different layouts and precision.
 
 ### Quantized KV-Cache Memory
 
@@ -51,6 +51,47 @@ K_cache[layer][kv_head][max_seq_len][head_dim]  — FP16
 V_cache[layer][kv_head][max_seq_len][head_dim]  — FP16
 ```
 Simple indexing: `K_cache[layer][head][pos] = new_K`. Wastes memory for short sequences.
+
+### CPU KV storage modes: F16 default, Q8_0 + int8 QKᵀ opt-in (issues #978, #1120; #1107 rule 1)
+
+The CPU engine cache is no longer F32 by default. `SimpleKvCache` takes an element type (`DType.Float32` or
+`DType.Float16`); `CpuKvDefaults` picks the storage when no factory is supplied (`TextGenerator`, `bench`):
+
+| `DOTLLM_CPU_KV` / `--cache-type-k/-v` | cache | bytes/token, Llama-3.2-1B (16 L × 8 KV × 64) | Llama-3.1-8B (32 L × 8 × 128) | read path |
+|---|---|---:|---:|---|
+| `f16` (**default**) | `SimpleKvCache(F16)` | 32 KiB | 128 KiB | halves read in place per head slice, F32 accumulation (`Attention.ExecuteContiguousRows`, format F16) |
+| `f32` | `SimpleKvCache(F32)` | 64 KiB | 256 KiB | the pre-#978 contiguous kernel; the parity / A-B baseline |
+| `q8_0` | `QuantizedKvCache(Q8_0, Q8_0, window 0)` | 17 KiB | 68 KiB | **int8 QKᵀ** off the stored blocks; V decoded one row at a time (no history scratch) |
+
+- **F16 default is gated per model**: `IModel.SupportsF16KvCache` (true for the dense `TransformerModel`, whose every
+  cached read goes through `AttendCachedF32` → F16 contiguous rows). Hybrids (Qwen3-hybrid, Nemotron-H, LFM, Qwen4Exp) still
+  read `GetKeysRef` as F32 pointers and get an F32 cache under `f16` until their dispatch is audited, the same route
+  Vulkan took in #1151. Chunk reuse and the LFM2 snapshots need `SupportsExactF32PrefixCopy`, which an F16 cache does not
+  claim; they build their own F32 caches.
+- **Writes** narrow F32 projections once at the store (round to nearest even). `Update` also accepts F16 rows
+  (`TensorRef` of `DType.Float16`), so the KV handoff (`IKvHandoffTransfer`: `GetKeysRef` → `Update`) works between F16
+  and F32 caches; `KeysSpan`/`ValuesSpan` are F32-only and throw on an F16 cache.
+- **int8 QKᵀ (#1120).** On every tiled path whose K segment is Q8_0 (the quantized cache, Q8_0 paged blocks, Q8_0
+  contiguous MTP rows), Q is quantized once per query row and head group with `MatMul.QuantizeF32ToQ8_0` (the #1340
+  contract: `d = amax/127` IEEE, `id = 1/d` IEEE, round-half-even, clamp ±127; the cache's K rows go through the same
+  quantizer via `KvQuantize.F32ToQ8_0`), and each score is `Σ_blocks d_k·d_q·Σ q_i·k_i` from `MatMul.VecDotQ8_0Row`
+  (AVX2 `maddubs`, SSSE3, scalar; `CpuFeatures`-gated, so `DOTLLM_CPU_ISA` caps it; no VNNI arm, which measured slower
+  than `maddubs` on Zen 5). Softmax, its running max/sum and P·V stay F32. `DOTLLM_CPU_KV_INT8_QK=0` selects the F32-dequant
+  dot (reference arm). Q4_0 K keeps the F32-dequant dot (its nibble order is not GGUF's; q4_0 K is not recommended anyway, E5).
+- **Accuracy** (Llama-3.2-1B-Instruct Q8_0, wikitext-2 LF, 64 teacher-forced decode rows through the cache after a chunked
+  prefill, KL(F32 KV ‖ mode), `docs/PRECISION.md` E5b):
+
+  | ctx | f16 median / p99 | q8_0 + int8 QKᵀ median / p99 | q8_0 F32-dot median / p99 | top-1 (f16 / q8_0) |
+  |---|---|---|---|---|
+  | 512 | 2.7e-4 / 2.0e-3 | 5.6e-4 / 5.8e-3 | 4.4e-4 / 2.2e-3 | 100% / 98.4% |
+  | 4096 | 5.6e-4 / 3.0e-3 | 1.2e-3 / 4.1e-3 | 9.3e-4 / 5.0e-3 | 100% / 98.4% |
+  | 16384 | see E5b | | | |
+
+  Greedy text (427-token prompt, 64 new tokens, `dotllm run --device cpu`): f16 and q8_0 + int8 QKᵀ reproduce the F32 text
+  exactly; the q8_0 F32-dot arm diverges at token ~20 (digitised quant drift inside the same KL band).
+- **Speed** is indicative only (build-contended box; the lead re-measures): see `docs/PRECISION.md` E5b. Replay:
+  `dotllm bench <Llama-3.2-1B Q8_0> --device cpu -p 512 -n 64 --depth 16384` with `DOTLLM_CPU_KV=f32|f16|q8_0`.
+- `perplexity --kv-cache f16|f32|q8_0` scores through the matching cache.
 
 ### Hybrid-aware geometry (issue #839)
 
@@ -637,14 +678,16 @@ On each new token write, the oldest window entry is quantized and appended to th
 - `KvCacheConfig { KeyDType, ValueDType, MixedPrecisionWindowSize }` — Configuration
 
 ### Attention Integration
-- **CPU**: Per-tile dequantization inside tiled attention kernel (`Attention.ExecuteTiledQuantizedHead`). Phase 1 processes quantized region with on-the-fly dequant, Phase 2 reads FP32 window directly.
+- **CPU**: Tiled attention over the cached rows (`Attention.Execute(q, IQuantizedKvCache, ...)`): the quantized region is read in place, one K/V head slice per row (Q8_0 K through the int8 QKᵀ, #1120; V and Q4_0 K decoded per row into a per-worker scratch), then the FP32 window ring directly.
 - **GPU**: Scratch-buffer approach — dequant quantized region + ring-ordered window copy into temporary FP16 buffer, then standard attention kernel.
 
 ### CLI
 ```
---cache-type-k q8_0    # key quantization (f32, q8_0, q4_0); synonym --kv-quant-k (also on bench)
---cache-type-v q4_0    # value quantization (f32, q8_0, q4_0); synonym --kv-quant-v (also on bench)
+--cache-type-k q8_0    # key quantization (f16, f32, q8_0, q4_0); synonym --kv-quant-k (also on bench)
+--cache-type-v q4_0    # value quantization (f16, f32, q8_0, q4_0); synonym --kv-quant-v (also on bench)
 --cache-window 64      # recent tokens in full precision (0 = all quantized)
+DOTLLM_CPU_KV=f16|f32|q8_0        # CPU engine default when no flag is given (f16)
+DOTLLM_CPU_KV_INT8_QK=0           # F32-dequant QK^T over Q8_0 K (reference arm; default is the int8 dot)
 ```
 
 Orthogonal to weight quantization — Q4_K_M model can use Q8_0 KV-cache.

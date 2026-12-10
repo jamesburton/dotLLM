@@ -127,7 +127,7 @@ LM head. Its GPU side follows the RTX 3060 column.
 | **Attention QKᵀ** | int8 QKᵀ over q8_0 K (+10–25%) | int8 QKᵀ (+20–35%) | **int8 QKᵀ (~1.9×)** | int8 QKᵀ over q8_0 (after #970, #1120) | F32 S default; F16 S with exact pre-scale is safe (1.2e-4 at 100k) for ≤ 5% | F32 S; **Q as plain F16, no hi/lo split** (1.67×, #1148, needs sign-off); F16 S rejected (Tev1 tail KL 1.47) | F32 (F16 variants 0.66×) | E7, E8, E9 |
 | **Attention P·V** | F32 acc | F32 acc | F32 acc | F32 acc | **F32 across tiles (K1)**; F16 within a tile allowed, no gain | **F32 across tiles (K1)**; within-tile F16 0.94× → F32; decode P·V F32 (K6) | F32 (F16 0.61×) | E7, E9, E10 |
 | **Softmax / norm reductions** | F32 registers | F32 registers | F32 registers | F32 registers | F32 registers | F32 registers (F16 stats accurate but no gain) | F32 registers | K3, K4, E10 |
-| **KV storage** | **q8_0** (0.53× F16 bytes); F16/BF16 safe; never q4_0 K | q8_0 (1.43× decode vs F32 at 16k) | q8_0 + int8 QKᵀ; **never F16** (software widen) | q8_0 + int8 QKᵀ | **q8_0 default; K8V4 when memory forces it; q4_0 last** (#1133) | hybrid F16 default (#1102), q8_0 in-tile (#1112); **dense host F32 → F16 done** (Llama-1B KL ~5e-4, 3B ~1e-6–2e-4, Qwen3-4B 4e-7; #1151) | same as Strix | E5, E6, E10b |
+| **KV storage** | **F16 default** (dense model, #978); **q8_0 + int8 QKᵀ opt-in** (`DOTLLM_CPU_KV=q8_0`, 0.53× F16 bytes, #1120); never q4_0 K | F16 default; q8_0 (1.43× decode vs F32 at 16k, E5; shipped kernel E5b) | q8_0 + int8 QKᵀ; **never F16** (software widen) | q8_0 + int8 QKᵀ | **q8_0 default; K8V4 when memory forces it; q4_0 last** (#1133) | hybrid F16 default (#1102), q8_0 in-tile (#1112); **dense host F32 → F16 done** (Llama-1B KL ~5e-4, 3B ~1e-6–2e-4, Qwen3-4B 4e-7; #1151) | same as Strix | E5, E6, E10b |
 | **Recurrent state** | F32 (pending #1144) | same | same | same | same | same | same | — |
 | **MTP / draft KV** | trunk KV type (#1141) | same | same | same | **trunk KV type, done** (#1095: 16,392 → 1,156 B/token at q4_0, acceptance 2.267 → 2.262) | trunk type (#1141); F16 measured invisible (8 → 4 KiB/token, KL 3.4e-8) | trunk type (#1141) | PR #1126, E10b |
 | **LM head weights** | quantized, int8 GEMV | same | same | quantized on whichever side holds it | **packed ≤ 8-row chunks, no F16 copy** (done, #1099: 2,425 → 170 MiB, PPL +0.03%) | packed | packed | PR #1125 |
@@ -275,6 +275,37 @@ Whole-model 3B prefill on the same loaded 155H: Q4_K_M **18.4 tok/s** vs Q8_0 5.
 
 Whole-model decode tok/s: Strix 1B/16k F32 9.88 vs **q8_0 14.1**; Xeon t6 1B/2k F32 **6.68** vs q8_0 4.45 vs q8_0 + int8
 QKᵀ 5.72. F16/BF16 KV were simulated by rounding on write (exact for accuracy; speed comes from E8 only).
+
+### E5b — CPU KV storage shipped (#978 / #1120): real F16 store, Q8_0 + int8 QKᵀ, Strix Halo (Zen 5)
+
+Llama-3.2-1B-Instruct Q8_0, wikitext-2 LF (BOS + corpus), chunked prefill of `ctx - 64` tokens through the cache, then
+64 teacher-forced single-token steps; KL(F32 KV ‖ mode) per row over the full vocabulary. Harness: the `kvkl` console in
+the PR body (one process per arm, `ThreadingConfig.Auto`). Unlike E5, F16 is the **real** F16 store read in place
+(not simulated by rounding), and the int8 QKᵀ is the shipped kernel (`MatMul.VecDotQ8_0Row`, Q quantised per row/head
+group with the #1340 quantizer).
+
+| ctx | mode | bytes/token | KL median | KL p99 | KL max | rows > 1e-2 | top-1 | ΔNLL/row |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 512 | f16 | 32,768 | 2.73e-4 | 2.03e-3 | 2.03e-3 | 0 | 100% | +0.005 |
+| | q8_0 + int8 QKᵀ | 17,408 | 5.63e-4 | 5.81e-3 | 5.81e-3 | 0 | 98.4% | −0.001 |
+| | q8_0, F32-dequant dot | 17,408 | 4.41e-4 | 2.15e-3 | 2.15e-3 | 0 | 100% | −0.003 |
+| 4096 | f16 | 32,768 | 5.60e-4 | 2.98e-3 | 2.98e-3 | 0 | 100% | +0.006 |
+| | q8_0 + int8 QKᵀ | 17,408 | 1.17e-3 | 4.06e-3 | 4.06e-3 | 0 | 98.4% | −0.006 |
+| | q8_0, F32-dequant dot | 17,408 | 9.27e-4 | 4.98e-3 | 4.98e-3 | 0 | 100% | +0.002 |
+| 16384 | f16 | 32,768 | E5B_16K_F16 |
+| | q8_0 + int8 QKᵀ | 17,408 | E5B_16K_Q8 |
+| | q8_0, F32-dequant dot | 17,408 | E5B_16K_Q8F32 |
+
+The F16 figures match E5's simulated F16 (2.4–7.2e-4 median), as the simulation predicted; q8_0 + int8 QKᵀ sits at
+1–2× the F16 KL, inside the E5 band for that format. Greedy text (`dotllm run --device cpu`, 427-token prompt, 64 new
+tokens): f16 and q8_0 + int8 QKᵀ identical to F32; the q8_0 F32-dot arm diverges at token ~20 (a different ULP path
+digitised, [mem:quantization-digitizes-ulp-reduction-drift]); none of the three is "wrong".
+
+**Speed (indicative only: ~10 sibling agents building on the box; same-process arms were not interleaved).** `dotllm run`
+decode at ~490 ctx: F32 13.6, F16 16.3, q8_0 + int8 24.0, q8_0 F32-dot 19.9 tok/s; cache 30.7 → 15.3 → 8.2 MiB. Harness
+tail decode at 4096: F32 35.0, F16 27.2, q8_0 + int8 31.4, q8_0 F32-dot 34.8 tok/s (noise band ±30%). The lead's quiet-window
+replay: `dotllm bench <Llama-3.2-1B Q8_0> --device cpu -p 512 -n 64 --depth 16384` under `DOTLLM_CPU_KV=f32|f16|q8_0`,
+plus `DOTLLM_CPU_KV_INT8_QK=0` for the q8_0 reference arm; the E5 expectation is q8_0 ≈ 1.4× F32 at 16k and F16 between.
 
 ### E6 — CUDA KV formats (Bonsai-2, vs F16 KV; 64 prefill-chunk + 48 decode rows per cell)
 
@@ -543,7 +574,7 @@ PRs #1103, #1122, #1125, #1126.
 
 | id | backend | location | cost | status | issue |
 |---|---|---|---|---|---|
-| C1 | CPU | `SimpleKvCache` F32 (default KV, draft KV) | L8B 256 KiB/token (32 GiB @128k) | open; target q8_0 + int8 QKᵀ | #978, #1120, #1133 |
+| C1 | CPU | `SimpleKvCache` F32 (default KV, draft KV) | was L8B 256 KiB/token (32 GiB @128k); now F16 128 KiB (q8_0 opt-in 68 KiB) | **fixed for the dense `TransformerModel`** (#978/#1120 PR: F16 default via `CpuKvDefaults`, Q8_0 + int8 QKᵀ opt-in, E5b). Hybrids (Qwen3-hybrid, Nemotron-H, LFM, Qwen4Exp) still read F32 pointers and keep an F32 cache until their dispatch is audited | #978, #1120, #1133 |
 | C2 | CPU | all activations F32 | L8B 256 KiB/token of capacity | open | #1138 |
 | C3 | CPU | logits for all positions + output copy | L8B 501 KiB/token each (≈2 GiB @2048) | **state buffer fixed for `TransformerModel`** (#1137 PR): sized to the rows the head computes; Llama-3.2-1B Q8_0, 2071-token prompt: peak private commit 2,911 -> 904 MiB, RSS unchanged (last-row prefill never touched the pages), text identical. **#1485 closes the CPU hybrids:** Qwen3HybridDense / Qwen3MoeHybrid / NemotronH no longer own a state logits buffer at all (the head GEMM writes straight into the caller-owned result; no `rows·V·4` copy), and now honour `lastTokenLogitsOnly` (head, final norm and Hadamard rotation run on the last row only; MTP capture still sees every row; perplexity paths pass no hint so keep all rows). Lfm2 already sized its scratch to the head rows; its result copy is gone too. 1900-token prompt, `dotllm run`, peak private commit before -> after (x2 runs): Tev1-4B Q4_K_M 4,881/4,883 -> 1,161/1,159 MiB; Nemotron-3-Nano-4B Q4_K_M 3,001 -> 1,031 MiB; Qwen3.6-35B-A3B Q4_K_M (928-token prompt) 3,978 -> 2,122 MiB; greedy text identical (the 35B run generated 0 tokens, so its identity is weak; bit-identity of the kept row is a unit test). **Vulkan V6L needs nothing:** the hybrid hosts already size logits to `headRows` (`EnsureMultiRowLogits`) and the main state holds one row. Still open: CUDA G3L (needs T5500) | #1137, #1485 |
 | C4 | CPU | `PagedKvCache` F32 blocks + full-history staging | was: blocks L8B 256 KiB/token, staging @8k 64 MiB/seq; now F16 blocks 128 KiB/token (Q8_0 68 KiB), no staging on the attention path | fixed (#1268) | #1142 |
@@ -630,7 +661,7 @@ New issues filed by this study: #1134–#1146 (inventory), #1148–#1151 (Vulkan
 | CUDA KV formats on a Llama-class model (CPU covered Llama) | KV policy beyond Bonsai | #1133 |
 | q4_0 K failure cross-checked against llama.cpp `-ctk q4_0` | rules out a dotLLM nibble-order bug | #1120 |
 | Q8_K activations on massive-activation models (Qwen, Gemma) | per-256 scale outliers (E4) | #1138 |
-| Real (non-simulated) CPU F16 KV store speed | E5 simulates F16 by rounding | #978 |
+| Real (non-simulated) CPU F16 KV store speed in a quiet window | E5b has the real store's accuracy; its speed figures were taken on a build-contended box | #978 |
 | `VDPBF16PS` / 512-bit VNNI on Zen 5 | preview runtime only (`dev-dotnet11`) | #1118 (mainstream kernel) |
 | RTX 3060 HFMA2 rate | no kernel depends on it | — |
 | Weight-format quality (CPU Q4_0/Q4_K_M were requantized from Q8_0) | activation comparisons are unaffected | — |
