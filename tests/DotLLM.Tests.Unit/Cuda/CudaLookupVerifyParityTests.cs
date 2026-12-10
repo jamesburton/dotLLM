@@ -172,6 +172,58 @@ public sealed class CudaLookupVerifyParityTests(ITestOutputHelper output) : IDis
         Check(path!, lora);
     }
 
+    /// <summary>
+    /// The cause of the Qwen3-4B Q4_K_M + LoRA divergence on an RTX 3060 (#2315): the dense LoRA delta ran through a cuBLAS GEMV for one row and a cuBLAS GEMM for
+    /// several, which round and accumulate differently, so row i of a verify forward was not the logits of that token decoded alone. Row i of one multi-row
+    /// forward must be bit-identical to the one-token decode of the same token at the same position (base and adapter).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void Qwen3_4B_Q4KM_VerifyRows_AreBitIdenticalToOneTokenDecode(bool lora)
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU available");
+        string? path = TestFixtureResolver.ResolveFile("DOTLLM_QWEN3_4B_Q4_K_M_GGUF", "bartowski", "Qwen_Qwen3-4B-Instruct-2507-GGUF", "*Q4_K_M.gguf").Path;
+        Skip.If(path is null, "Qwen3-4B-Instruct-2507 Q4_K_M GGUF not found.");
+        string? ptx = Ptx();
+        Skip.If(ptx is null, "PTX files not found");
+        using var gguf = GgufFile.Open(path!);
+        var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        using var model = CudaTransformerModel.LoadFromGguf(gguf, config, 0, ptx!);
+        using ILoraAdapter? adapter = lora ? SyntheticLoraAdapters.Dense(config, "rows", seed: 5, rank: 4, amp: 0.05f) : null;
+        int vocab = config.VocabSize;
+        int[] prefix = Prompts[1].AsSpan(0, 20).ToArray();
+        int[] batch = [1887, 11, 323, 429, 311];
+        int[] bpos = Enumerable.Range(prefix.Length, batch.Length).ToArray();
+        Assert.True(model.TrySetAllRowLogitsLimit(batch.Length));
+
+        float[][] single = new float[batch.Length][];
+        using (var kv = model.CreateKvCache(64))
+        {
+            using (model.Forward(prefix, Enumerable.Range(0, prefix.Length).ToArray(), -1, kv, adapter, null, true)) { }
+            for (int i = 0; i < batch.Length; i++)
+            {
+                using var t = model.Forward([batch[i]], [bpos[i]], -1, kv, adapter);
+                single[i] = new ReadOnlySpan<float>((float*)t.DataPointer, vocab).ToArray();
+            }
+        }
+        using (var kv = model.CreateKvCache(64))
+        {
+            using (model.Forward(prefix, Enumerable.Range(0, prefix.Length).ToArray(), -1, kv, adapter, null, true)) { }
+            using var t = model.Forward(batch, bpos, -1, kv, adapter, null, false);
+            Assert.Equal((long)batch.Length * vocab, t.ElementCount);
+            for (int i = 0; i < batch.Length; i++)
+            {
+                var row = new ReadOnlySpan<float>((float*)t.DataPointer + (long)i * vocab, vocab);
+                int differing = 0; float maxDiff = 0;
+                for (int v = 0; v < vocab; v++)
+                    if (BitConverter.SingleToInt32Bits(row[v]) != BitConverter.SingleToInt32Bits(single[i][v])) { differing++; maxDiff = MathF.Max(maxDiff, MathF.Abs(row[v] - single[i][v])); }
+                output.WriteLine($"lora={lora} row {i}: {differing} of {vocab} logits differ from one-token decode (max |diff| {maxDiff})");
+                Assert.True(differing == 0, $"row {i}: {differing} logits differ from the one-token decode (max {maxDiff})");
+            }
+        }
+    }
+
     // Base Q8_0 is not asserted: its multi-token forward dequantizes to F16 + cuBLAS while one-token decode reads the weights in place (dp4a),
     // so verify rows differ from decode rows at every depth and near-ties flip (#2085, #2091; measured here on ZLUDA: tokens diverge). Under an
     // adapter the two routes agree on this model.
