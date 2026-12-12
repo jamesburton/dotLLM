@@ -30,23 +30,26 @@ internal static class CudaAdmission
     [ThreadStatic] private static long t_heldBytes;
 
     /// <summary>Sets <paramref name="bytes"/> aside on this thread until disposed (#2292): every reading reports that much less free, so what is allocated meanwhile leaves room for them.</summary>
-    internal static IDisposable Hold(long bytes) { t_heldBytes += bytes; return new Scope(() => t_heldBytes -= bytes); }
+    internal static IDisposable Hold(long bytes) { t_heldBytes += bytes; return new HoldScope(bytes); }
+
+    private sealed class HoldScope(long bytes) : IDisposable { public void Dispose() => t_heldBytes -= bytes; }
 
     /// <summary>
     /// Until disposed, EVERY device allocation of this thread is admitted before it is made (#2292), also those whose call site asks nothing: a refusal throws
     /// <see cref="DeviceMemoryAdmissionException"/> instead of spilling.
     /// </summary>
-    internal static IDisposable GateAllocations(string what) => HookAllocations(bytes => EnsureFits(what, bytes));
+    internal static HookScope GateAllocations(string what) => HookAllocations(bytes => EnsureFits(what, bytes));
 
-    /// <summary>Until disposed, <paramref name="hook"/> sees the size of every device allocation of this thread before it is made.</summary>
-    internal static IDisposable HookAllocations(Action<long>? hook)
+    /// <summary>Until disposed, <paramref name="hook"/> sees the size of every device allocation of this thread before it is made. Allocates nothing itself (it runs per decode token): pass a cached delegate.</summary>
+    internal static HookScope HookAllocations(Action<long>? hook)
     {
         var previous = CudaDriverApi.AllocationHook;
         CudaDriverApi.AllocationHook = hook;
-        return new Scope(() => CudaDriverApi.AllocationHook = previous);
+        return new HookScope(previous);
     }
 
-    private sealed class Scope(Action end) : IDisposable { public void Dispose() => end(); }
+    /// <summary>Restores the previous allocation hook.</summary>
+    internal readonly struct HookScope(Action<long>? previous) : IDisposable { public void Dispose() => CudaDriverApi.AllocationHook = previous; }
 
     /// <summary>Refusals issued by <see cref="TryFit"/>, process-wide (test observable).</summary>
     internal static long RefusalCount => Interlocked.Read(ref s_refusals);

@@ -33,7 +33,7 @@ public sealed class CudaQwen4ExpChunkChoiceTests
         Assert.Equal(128, CudaQwen3MoeHybridTransformerModel.Q4AutoChunkFloor);
     }
 
-    /// <summary>The MoE scratch growth is admitted: with a fake free-memory source below the need it throws instead of allocating (remove the admission and this arm fails).</summary>
+    /// <summary>Under an allocation gate (how the qwen4exp host sizes it, before any state moves) the MoE scratch growth is refused, not allocated, and leaves no capacity that is not there.</summary>
     [SkippableFact]
     [Trait("Category", "GPU")]
     public void Moe_scratch_growth_is_refused_not_allocated()
@@ -49,7 +49,7 @@ public sealed class CudaQwen4ExpChunkChoiceTests
             sharedGateProjQuantType: QuantizationType.F32, sharedUpProjQuantType: QuantizationType.F32, sharedDownProjQuantType: QuantizationType.F32);
         using var scratch = new CudaMoeScratch();
         CudaAdmission.FreeBytesOverride = () => 1L << 20;   // below the 256 MiB reserve alone
-        try { Assert.Throws<DeviceMemoryAdmissionException>(() => scratch.EnsureCapacity(1024, w)); }
+        try { using var gate = CudaAdmission.GateAllocations("MoE scratch"); Assert.Throws<DeviceMemoryAdmissionException>(() => scratch.EnsureCapacity(1024, w)); }
         finally { CudaAdmission.FreeBytesOverride = null; }
         Assert.Equal(0, scratch.CapacityRows);
         scratch.EnsureCapacity(1024, w);

@@ -72,7 +72,7 @@ internal sealed class PrefillScratchPlanner(IPrefillScratchHost host, int maxRow
     /// </summary>
     /// <param name="tokens">Rows of the forward.</param>
     /// <param name="headRows">Logit rows it returns.</param>
-    /// <param name="pinnedRows">An explicit chunk (refused, never shrunk), or 0 for the automatic one.</param>
+    /// <param name="pinnedRows">An explicit chunk (refused, never shrunk, and above the floor never at the price of the optional consumers), or 0 for the automatic one.</param>
     /// <exception cref="DeviceMemoryAdmissionException">Not even the smallest chunk fits.</exception>
     public int Prepare(int tokens, int headRows, int pinnedRows)
     {
@@ -155,7 +155,7 @@ internal sealed class PrefillScratchPlanner(IPrefillScratchHost host, int maxRow
                 Release();
                 if (retry) { retry = false; continue; }
                 if (rows > floor) { rows = Math.Max(floor, rows / 2); continue; }
-                if (mayGiveUpOptional && host.GiveUpOptional()) continue;
+                if (mayGiveUpOptional && rows <= floorRows && host.GiveUpOptional()) continue;   // a pinned chunk above the floor is refused instead
                 if (e is DeviceMemoryAdmissionException) throw;
                 throw new DeviceMemoryAdmissionException($"The forward's scratch for {rows} rows does not fit the device: {e.Message}");
             }

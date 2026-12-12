@@ -786,6 +786,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     private nint _moeStagingOutF32;
     private int _moeStagingCapacityElems;
     private CudaMoeScratch? _moeScratch;
+
+    /// <summary>Test seam: frees the MoE scratch so that the next forward has to grow it again.</summary>
+    internal void ReleaseRowScratchForTest() { _context.MakeCurrent(); _stream.Synchronize(); _moeScratch?.ReleaseScratch(); }
     // CPU leg for MoE layers whose routed experts stay in the mmap'd GGUF (--cpu-moe / --n-cpu-moe, #1187). Null when
     // every expert is device-resident.
     private CudaMoeHostExperts? _moeHost;

@@ -13,7 +13,7 @@ namespace DotLLM.Cuda.Architectures;
 public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
 {
     private PrefillScratchPlanner? _q4Scratch;
-    private PrefillScratchPlanner Q4Scratch => _q4Scratch ??= new PrefillScratchPlanner(new Q4ScratchHost(this), Q4AutoChunkMax, Q4AutoChunkFloor, Q4AutoDecisionRows, Q4HeadTileRows,
+    internal PrefillScratchPlanner Q4Scratch => _q4Scratch ??= new PrefillScratchPlanner(new Q4ScratchHost(this), Q4AutoChunkMax, Q4AutoChunkFloor, Q4AutoDecisionRows, Q4HeadTileRows,
         m => Console.Error.WriteLine($"[dotllm] qwen4exp CUDA {m}"));
 
     /// <summary>The automatic chunk once chosen (0 before the first forward longer than <see cref="Q4AutoDecisionRows"/>). It only ever shrinks, when a later forward needs buffers that no longer fit beside it.</summary>
@@ -48,23 +48,42 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             Console.Error.WriteLine($"[dotllm] WARNING: qwen4exp CUDA allocated {bytes:N0} bytes inside a forward after its scratch was prepared (#2292); DOTLLM_CUDA_MEM_TRACE=1 names the call site.");
     }
 
-    private sealed class Q4ScratchHost(CudaQwen3MoeHybridTransformerModel m) : IPrefillScratchHost
+    private Action<long>? _countLate;
+
+    /// <summary>Counts every allocation of this thread until disposed (<see cref="Q4LateAllocations"/>); no managed allocation per call.</summary>
+    internal CudaAdmission.HookScope CountLateAllocations() => CudaAdmission.HookAllocations(_countLate ??= CountLateAllocation);
+
+    private sealed class Q4ScratchHost : IPrefillScratchHost
     {
+        private readonly CudaQwen3MoeHybridTransformerModel m;
+        private readonly Action<long> _gate;   // one delegate for every call: this runs per decode token, and the message is built only for a refusal
+        private string _what = "";
+        private int _rows;
+
+        public Q4ScratchHost(CudaQwen3MoeHybridTransformerModel model) { m = model; _gate = Admit; }
+
+        private void Admit(long bytes)
+        {
+            if (!CudaAdmission.TryFit(bytes, out _)) CudaAdmission.EnsureFits($"{_what} ({_rows} rows)", bytes);
+        }
+
+        private CudaAdmission.HookScope Gate(string what, int rows) { _what = what; _rows = rows; return CudaAdmission.HookAllocations(_gate); }
+
         public void EnsureFixed(bool scratchHeld)
         {
-            using var gate = CudaAdmission.GateAllocations("Qwen4Exp streaming rings / MTP cells");
+            using var gate = Gate("Qwen4Exp streaming rings / MTP cells", 0);
             m.EnsureQ4Fixed(scratchHeld);
         }
 
         public void EnsureRows(int rows)
         {
-            using var gate = CudaAdmission.GateAllocations($"Qwen4Exp forward scratch for {rows} rows per chunk");
+            using var gate = Gate("Qwen4Exp forward scratch per chunk", rows);
             m.EnsureQ4Rows(rows);
         }
 
         public void EnsureHeadTile(int tileRows)
         {
-            using var gate = CudaAdmission.GateAllocations($"Qwen4Exp LM head scratch for {tileRows} rows");
+            using var gate = Gate("Qwen4Exp LM head scratch", tileRows);
             m.EnsureQ4HeadTile(tileRows);
         }
 

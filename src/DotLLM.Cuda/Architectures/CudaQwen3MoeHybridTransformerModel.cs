@@ -117,6 +117,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     // disposed in Dispose(). Sized once for (numExperts, topK, intermediate, hidden).
     private readonly CudaMoeScratch _moeScratch;
 
+    /// <summary>Test seam: frees the row-dependent forward scratch so that the next forward has to grow it again.</summary>
+    internal void ReleaseRowScratchForTest() { _context.MakeCurrent(); _stream.Synchronize(); _state.ReleaseScratch(); _moeScratch.ReleaseScratch(); }
+
     // Per-attention-layer F16 KV cache. Sized lazily on first kvCache-enabled Forward
     // call from kvCache.MaxLength. Slot index per absolute layer comes from
     // _kvSlotForLayer; non-attention layers map to -1. Each entry is a device F16
@@ -3345,13 +3348,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// </summary>
     /// <param name="bytes">Bytes about to be allocated.</param>
     /// <param name="what">What they are for, for the error message.</param>
+    /// <param name="releasedBytes">Bytes the caller frees before it allocates; they count as free.</param>
     /// <exception cref="DeviceMemoryAdmissionException">The allocation does not fit.</exception>
-    private void AdmitDeviceGrowth(long bytes, string what)
+    private void AdmitDeviceGrowth(long bytes, string what, long releasedBytes = 0)
     {
-        long free = QueryFreeDeviceBytes();
+        long free = QueryFreeDeviceBytes() + releasedBytes;
         if (DeviceMemoryBudget.Fits(free, bytes, VramReserveBytes)) return;
         // #2292: between forwards the qwen4exp scratch is the lowest-priority consumer: K/V growth, a checkpoint or an MTP head takes its memory, and the next forward re-allocates what then fits.
-        if (_q4Scratch?.Yield() == true && DeviceMemoryBudget.Fits(free = QueryFreeDeviceBytes(), bytes, VramReserveBytes)) return;
+        if (_q4Scratch?.Yield() == true && DeviceMemoryBudget.Fits(free = QueryFreeDeviceBytes() + releasedBytes, bytes, VramReserveBytes)) return;
         string message = DeviceMemoryBudget.DescribeRefusal(what, bytes, free, VramReserveBytes);
         if (_q4Scratch?.Busy != true) Console.Error.WriteLine($"[dotllm] ERROR: {message}");   // a step-down attempt is not an error; a refusal that ends the forward is thrown either way
         throw new DeviceMemoryAdmissionException(message, bytes, free, VramReserveBytes);

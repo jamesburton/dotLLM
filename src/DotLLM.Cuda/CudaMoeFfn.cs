@@ -1609,13 +1609,8 @@ public sealed unsafe class CudaMoeScratch : IDisposable
         hasShared |= _capHasShared;
         quantized |= _capQuantized;
 
-        // #2292: admitted against free device memory like every other runtime-sized allocation (these buffers are F32 and scale with rows x top-k, so they
-        // are the largest row-dependent consumer of a long forward); the buffers being replaced count as free.
-        if (newCap > 256)   // a decode-sized scratch is KiB, and its first growth can precede a free-memory reading
-            CudaAdmission.EnsureFits($"MoE routed-expert scratch for {newCap} rows ({PerRowBytes(capE, capK, capHidden, capI, capSI):N0} B/row)",
-            BytesAt(newCap, capE, capK, capHidden, capI, capSI),
-            releasedBytes: AllocatedBytes,
-            remedies: "Bound the forward with --prefill-chunk-size (e.g. 512), or free GPU memory");
+        // No admission here: most hosts grow this inside their layer loop, where a refusal would come after K/V or recurrent state has moved. A host that sizes its scratch before
+        // anything moves admits it there, at cuMemAlloc (CudaAdmission.GateAllocations; the qwen4exp host, #2292).
         Free();
         _capSeqLen = 0;   // set last: a refused allocation below must not leave a capacity that is not there
         Generation++;

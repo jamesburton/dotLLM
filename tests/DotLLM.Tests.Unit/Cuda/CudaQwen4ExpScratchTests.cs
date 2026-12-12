@@ -111,7 +111,13 @@ public sealed unsafe class CudaQwen4ExpScratchTests(ITestOutputHelper output) : 
         Step(1, true);
         Step(5, false);
         Step(40, true);
-        if (st is not null) m.ForwardMtpArgMax(st, 3, at);
+        if (st is not null)
+        {
+            m.ForwardMtpArgMax(st, 3, at);
+            Assert.True(m.Q4Scratch.Yield());   // a checkpoint between two draft steps: the next draft allocates all of its scratch again
+            m.ForwardMtpArgMax(st, 3, at);
+            Assert.True(m.Q4Scratch.Yield(), "the scratch a draft step allocated does not yield");
+        }
         Step(1, true);
         Step(600, false);
     }
@@ -263,6 +269,101 @@ public sealed unsafe class CudaQwen4ExpScratchTests(ITestOutputHelper output) : 
         Assert.Throws<DeviceMemoryAdmissionException>(() => m.Forward(Ids(m, 700), Pos(700, 40), -1, h, true));
         CudaAdmission.FreeBytesOverride = null;
         return m.Q4!.Indexers.All(ix => ix is null || ix.TokenCount == 40) && h.CurrentLength == 40;
+    }
+
+    /// <summary>A refused draft step leaves the head's cells as they were, including the speculative ones a successful step at that position would discard.</summary>
+    [SkippableFact]
+    public void Refused_draft_leaves_the_head_state()
+    {
+        var m = Load(mtp: true);
+        var h = m.CreateKvCache(1400);
+        using var st = m.CreateMtpState(1400)!;
+        using (m.Forward(Ids(m, 40), Pos(40), -1, h, null, st, true)) { }
+        int first = m.ForwardMtpArgMax(st, 3, 40);
+        m.ForwardMtpArgMax(st, first, 41);
+        int covered = st.CurrentLength;
+        Assert.True(covered > 40);
+        Assert.True(m.Q4Scratch.Yield());
+        CudaAdmission.FreeBytesOverride = () => 0;
+        Assert.Throws<DeviceMemoryAdmissionException>(() => m.ForwardMtpArgMax(st, 3, 40));
+        CudaAdmission.FreeBytesOverride = null;
+        Assert.Equal(covered, st.CurrentLength);
+    }
+
+    /// <summary>
+    /// The model's K/V storage holds one sequence. A second, larger handle whose forward is refused must leave the first one either exactly as it was or unusable, never silently
+    /// attending over storage that was replaced: (1) the K/V itself is refused, (2) the K/V fits and is replaced but the scratch is refused, (3) no new K/V is needed and the scratch
+    /// is refused, (4) the second handle runs.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("f16")]
+    [InlineData("q8_0")]
+    [InlineData("tq4")]
+    public void A_refused_second_handle_leaves_the_first_usable_or_unusable_never_wrong(string kv)
+    {
+        CudaDriverApi.TestLedger = new();
+        long reserve = CudaAdmission.ReserveBytes;
+        var m = Load(kv);
+        var first = m.CreateKvCache(1400);
+        float[] Continue() => LastRow(m.Forward(Ids(m, 5), Pos(5, 40), -1, first, true));
+        void Start() { first.Rollback(0); using (m.Forward(Ids(m, 40), Pos(40), -1, first, true)) { } }
+        void RefuseSecond(int maxLength) => Assert.Throws<DeviceMemoryAdmissionException>(() => m.Forward(Ids(m, 700), Pos(700), -1, m.CreateKvCache(maxLength), true));
+        void SameAs(float[] want, string what)
+        {
+            double err = VulkanQwen4ExpParityTests.Compare(want, Continue()).RelL2;
+            output.WriteLine($"{kv} {what}: relL2 {err:E2}");
+            Assert.True(err < Tol, $"{what}: {err:E2}");
+        }
+        Start();
+        float[] want = Continue();
+        Start();
+
+        CudaAdmission.FreeBytesOverride = () => 0;
+        RefuseSecond(1800);
+        CudaAdmission.FreeBytesOverride = null;
+        SameAs(want, "K/V refused");
+
+        Start();
+        CudaAdmission.FreeBytesOverride = () => 0;
+        RefuseSecond(1400);
+        CudaAdmission.FreeBytesOverride = null;
+        SameAs(want, "scratch refused, K/V storage shared");
+
+        Start();
+        Assert.True(m.Q4Scratch.Yield());
+        long before = Live(), growth = 400L * m.KvBytesPerToken, card = before + growth + 4096;
+        CudaAdmission.FreeBytesOverride = () => card + reserve - Live();
+        RefuseSecond(1800);
+        CudaAdmission.FreeBytesOverride = null;
+        Assert.InRange(Live() - before, growth - 4096, growth + 4096);   // the K/V really was replaced
+        Assert.Throws<InvalidOperationException>(() => Continue());
+        Start();
+        SameAs(want, "restarted");
+
+        Start();
+        using (m.Forward(Ids(m, 700), Pos(700), -1, m.CreateKvCache(1400), true)) { }
+        Assert.Throws<InvalidOperationException>(() => Continue());
+    }
+
+    /// <summary>Preparing a decode step whose scratch is there allocates nothing on the managed heap.</summary>
+    [SkippableFact]
+    public void Preparing_a_decode_step_allocates_no_managed_memory()
+    {
+        var m = Load(mtp: true, cpuMoe: true);
+        RunSequence(m, mtp: true, adapter: null);
+        long Measure(int steps)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < steps; i++)
+            {
+                m.Q4Scratch.Prepare(1, 1, 0);
+                using var inUse = m.Q4Scratch.Use();
+                using var late = m.CountLateAllocations();
+            }
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        }
+        Measure(100);
+        Assert.Equal(0, Measure(1000));
     }
 
     /// <summary>
