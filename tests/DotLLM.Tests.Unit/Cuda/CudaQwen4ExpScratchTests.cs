@@ -190,8 +190,9 @@ public sealed unsafe class CudaQwen4ExpScratchTests(ITestOutputHelper output) : 
                 Assert.True(Live() <= before, $"a refused forward left {Live() - before} bytes of scratch behind");
                 CudaAdmission.FreeBytesOverride = null;
                 logits = null;
-                var after = LastRow(Fwd(700, 40, !allRows));
-                Assert.True(VulkanQwen4ExpParityTests.Compare(_reference!, after).RelL2 < Tol, "the sequence did not survive the refusal");
+                // Five rows right after the 40: there a lost sequence is far from subtle (the control below), unlike 700 tokens later.
+                double err = VulkanQwen4ExpParityTests.Compare(_probe!, LastRow(Fwd(5, 40, true))).RelL2;
+                Assert.True(err < Tol, $"the sequence did not survive the refusal ({err:E2})");
             }
             finally { CudaAdmission.FreeBytesOverride = null; }
             scratchUsed = Live() - before;
@@ -201,6 +202,18 @@ public sealed unsafe class CudaQwen4ExpScratchTests(ITestOutputHelper output) : 
         var full = Run(null, out long need);
         _reference = full.Logits!;
         Assert.Equal(2048, full.Chunk);
+        // Both comparisons must be able to fail: the same rows without the 40 tokens before them (a lost sequence) are outside the tolerance.
+        float[] Rows(int n, bool withPrefix)
+        {
+            var kvh = full.Model.CreateKvCache(1400);
+            if (withPrefix) using (full.Model.Forward(Ids(full.Model, 40), Pos(40), -1, kvh, true)) { }
+            int at = withPrefix ? 40 : 0;
+            return LastRow(full.Model.Forward(Ids(full.Model, n), Pos(n, at), -1, kvh, true));
+        }
+        _probe = Rows(5, true);
+        double lostLong = VulkanQwen4ExpParityTests.Compare(_reference, Rows(700, false)).RelL2, lostShort = VulkanQwen4ExpParityTests.Compare(_probe, Rows(5, false)).RelL2;
+        output.WriteLine($"control: max |logit| {_reference.Max(Math.Abs):E2}; a lost 40-token prefix moves the 700-row forward by {lostLong:E2} and the 5-row probe by {lostShort:E2}");
+        Assert.True(lostLong > 2 * Tol && lostShort > 20 * Tol, "the fixture cannot see a lost sequence");
         var chunks = new HashSet<int>();
         int refused = 0;
         const int Steps = 14;
@@ -217,7 +230,8 @@ public sealed unsafe class CudaQwen4ExpScratchTests(ITestOutputHelper output) : 
         Assert.True(refused > 0 && chunks.Count >= 3, "the sweep must show a refusal and at least three chunk sizes, or it proves nothing");
     }
 
-    private const double Tol = 2e-2;   // compact precision, different GEMM shapes: the parity suite's compact bound, far below a lost sequence's ~1
+    private const double Tol = 5e-3;   // chunk sizes differ only in GEMM shapes: bit-identical on ZLUDA, and the controls keep this bound below what a lost sequence does
+    private float[]? _probe;
     private float[]? _reference;
 
     /// <summary>The intact-sequence assertion can fail: resetting recurrent state before the preparation loses it on a refusal.</summary>
@@ -240,27 +254,39 @@ public sealed unsafe class CudaQwen4ExpScratchTests(ITestOutputHelper output) : 
         return m.Q4!.Indexers.All(ix => ix is null || ix.TokenCount == 40) && h.CurrentLength == 40;
     }
 
-    /// <summary>On a card the prefill scratch has filled, a checkpoint and a context growth still succeed (the scratch yields) and the next long forward runs at what is left.</summary>
+    /// <summary>
+    /// On a card the prefill scratch has filled, a checkpoint succeeds (the scratch yields to it), a context growth is admitted by shrinking the chunk, and the next long forward
+    /// runs at exactly that chunk beside the larger K/V. A growth that cannot fit is refused and changes nothing.
+    /// </summary>
     [SkippableFact]
     public void Checkpoint_and_context_growth_take_the_scratch_memory()
     {
         CudaDriverApi.TestLedger = new();
-        long reserve = CudaAdmission.ReserveBytes;
+        long reserve = CudaAdmission.ReserveBytes, card = 0;
         var m = Load();
-        var h = m.CreateKvCache(800);
+        var h = m.CreateKvCache(1400);
+        void Report(string at) => output.WriteLine($"{at}: live {Live():N0} of card {card:N0}, chunk {m.Q4AutoChunkChosen}");
         using (m.Forward(Ids(m, 700), Pos(700), -1, h, true)) { }
-        long card = Live() + 4096;   // full: nothing beyond the chunk's own scratch
+        card = Live() + 4096;   // full: the 2048-row scratch of the deciding forward
         CudaAdmission.FreeBytesOverride = () => card + reserve - Live();
-        using (var cp = m.CheckpointRecurrentState() as IDisposable) Assert.NotNull(cp);
-        using (m.Forward(Ids(m, 1), Pos(1, 700), -1, h, true)) { }
-        Assert.True(h.TryGrowTo(1500));
+        long full = Live();
+        using (var cp = m.CheckpointRecurrentState() as IDisposable) { Assert.NotNull(cp); Report("checkpoint held"); Assert.True(Live() < full, "the scratch did not yield"); }
+        using (m.Forward(Ids(m, 700), Pos(700, 700), -1, h, true)) { }
+        Assert.Equal(2048, m.Q4AutoChunkChosen);
+
+        card = Live() + 4096;   // full again: now with the scratch of a 700-row forward
+        Report("second long forward");
+        Assert.False(h.TryGrowTo(100_000_000));
+        Assert.Equal((1400, 2048), (h.MaxLength, m.Q4AutoChunkChosen));
+        // The refused growth released the scratch, so the K/V alone now fits: the admission must still leave room for a chunk.
+        Assert.True(h.TryGrowTo(2040));
         int chunk = m.Q4AutoChunkChosen;
-        using (m.Forward(Ids(m, 700), Pos(700, 701), -1, h, true)) { }
+        Report("growth admitted");
+        Assert.InRange(chunk, 128, 512);
+        using (m.Forward(Ids(m, 600), Pos(600, 1400), -1, h, true)) { }
+        Report("long forward");
         Assert.Equal(chunk, m.Q4AutoChunkChosen);
-        Assert.InRange(chunk, 128, 1024);
+        Assert.True(Live() <= card);
         Assert.Equal((0, 0L), m.Q4LateAllocations);
-        Assert.False(h.TryGrowTo(100_000_000));   // and a growth that cannot fit is still refused
-        Assert.Equal(1500, h.MaxLength);
-        CudaAdmission.FreeBytesOverride = null;
     }
 }

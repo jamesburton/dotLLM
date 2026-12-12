@@ -325,8 +325,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     {
         if (maxLength <= _f16CacheMaxSeqLen) return true;
         long newBytes = (long)maxLength * KvRowBytes(Config.NumKvHeads * Config.HeadDim) * 2L * _attentionLayerCount;
-        if (DeviceMemoryBudget.Fits(QueryFreeDeviceBytes(), newBytes, VramReserveBytes)) return true;
-        if (_q4 is null) return false;
+        if (_q4 is null || Q4Scratch.Busy) return DeviceMemoryBudget.Fits(QueryFreeDeviceBytes(), newBytes, VramReserveBytes);
+        // Asked even when the new storage fits as things stand: after a decode (or a yield) the scratch is small, and K/V that took the rest would leave the next prompt no chunk at all.
         // #2292: the prefill scratch fills what the first long forward found free, so a growth asks it to make room: the scratch is re-allocated around the new storage, at a smaller chunk if need be.
         int tokens = _q4KvTokens;
         _q4KvTokens = maxLength;
