@@ -65,8 +65,6 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         ChunkPositionShift,
         /// <summary>#2292: the recurrent state is reset before the forward's scratch is prepared, so a refused forward has already lost the sequence.</summary>
         PrepareAfterStateChange,
-        /// <summary>#2292: K/V storage replaced for another handle keeps its old owner, so after a refused forward that handle continues over rows that are gone.</summary>
-        KeepOwnerOfReplacedKv,
         /// <summary>The n-gram branch is skipped.</summary>
         SkipPle,
         /// <summary>The indexer's partial-block tail is never rewritten after a chunk.</summary>
@@ -648,7 +646,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             else if (_f16KCache is null || kvCache.MaxLength > _f16CacheMaxSeqLen)
             {
                 AdmitKvReplacement(kvCache.MaxLength);   // throws with the old rows untouched
-                if (Q4Mutation != Q4Mutant.KeepOwnerOfReplacedKv) _lastForwardKvCache = null;   // from here on they are gone: their handle must not continue
+                _lastForwardKvCache = null;   // from here on they are gone: their handle must not continue
                 _f16CacheCurrentLength = 0;
             }
             EnsureF16KvCache(kvCache.MaxLength, Config.NumKvHeads, Config.HeadDim);
