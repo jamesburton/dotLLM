@@ -40,6 +40,18 @@ public class EndOfGenerationTokensTests
     }
 
     [Fact]
+    public void Qwen_EndOfText_IsEndOfGeneration_LikeLlamaCpp()
+    {
+        // Qwen4-35B-A3B: eos is <|im_end|> (100046) but a raw completion ends with <|endoftext|> (100044), which llama.cpp's name-based EOG set contains (#2229).
+        var tok = new FakeTokenizer(100046, ("<|im_end|>", 100046), ("<|endoftext|>", 100044));
+        int[] ids = EndOfGenerationTokens.Resolve(tok);
+        Assert.Equal(100046, ids[0]);
+        Assert.Contains(100044, ids);
+        Assert.Equal(2, ids.Length);
+        Assert.Equal(StopResult.Stop, EndOfGenerationTokens.CreateStopCondition(tok).ShouldStop(100044, [], ""));
+    }
+
+    [Fact]
     public void StopCondition_FiresOnAnyEogId_NotOnOrdinaryTokens()
     {
         var cond = EndOfGenerationTokens.CreateStopCondition(new FakeTokenizer(106, ("<turn|>", 106), ("<eos>", 1)));

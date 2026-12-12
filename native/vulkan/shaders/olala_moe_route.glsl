@@ -15,6 +15,13 @@ layout(set = 0, binding = 1, std430) readonly  buffer BufX    { ACT_T xin[]; }; 
 layout(set = 0, binding = 2, std430) readonly  buffer BufBias { float ebias[]; };   // [E]
 layout(set = 0, binding = 3, std430) writeonly buffer BufSel  { uint sel[]; };      // [T, topk]
 layout(set = 0, binding = 4, std430) writeonly buffer BufSelW { ACT_T selw[]; };    // [T, topk]
+#ifdef ROUTE_DELTA
+// Runtime LoRA (#2143): the adapter's router-logit delta [T, E] (inkling2_lora_{b,a}), added to the F32 logits before the sigmoid, the selection bias and the top-k.
+layout(set = 0, binding = 5, std430) readonly  buffer BufRouteDelta { ACT_T rdelta[]; };
+#define RTADD(a, i) ((a) + actToF(rdelta[t * pc.E + (i)]))
+#else
+#define RTADD(a, i) (a)
+#endif
 
 layout(push_constant) uniform PushConstants {
     uint H;
@@ -55,10 +62,10 @@ void main() {
         }
         a0 = subgroupAdd(a0); a1 = subgroupAdd(a1); a2 = subgroupAdd(a2); a3 = subgroupAdd(a3);
         if (subgroupElect()) {
-            float s0 = sigmoidF(a0); sig[e0] = s0; scored[e0] = s0 + ebias[e0];
-            if (e0 + 1u < pc.E) { float s1 = sigmoidF(a1); sig[e0 + 1u] = s1; scored[e0 + 1u] = s1 + ebias[e0 + 1u]; }
-            if (e0 + 2u < pc.E) { float s2 = sigmoidF(a2); sig[e0 + 2u] = s2; scored[e0 + 2u] = s2 + ebias[e0 + 2u]; }
-            if (e0 + 3u < pc.E) { float s3 = sigmoidF(a3); sig[e0 + 3u] = s3; scored[e0 + 3u] = s3 + ebias[e0 + 3u]; }
+            float s0 = sigmoidF(RTADD(a0, e0)); sig[e0] = s0; scored[e0] = s0 + ebias[e0];
+            if (e0 + 1u < pc.E) { float s1 = sigmoidF(RTADD(a1, e0 + 1u)); sig[e0 + 1u] = s1; scored[e0 + 1u] = s1 + ebias[e0 + 1u]; }
+            if (e0 + 2u < pc.E) { float s2 = sigmoidF(RTADD(a2, e0 + 2u)); sig[e0 + 2u] = s2; scored[e0 + 2u] = s2 + ebias[e0 + 2u]; }
+            if (e0 + 3u < pc.E) { float s3 = sigmoidF(RTADD(a3, e0 + 3u)); sig[e0 + 3u] = s3; scored[e0 + 3u] = s3 + ebias[e0 + 3u]; }
         }
     }
     barrier();

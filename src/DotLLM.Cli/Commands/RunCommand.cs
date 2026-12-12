@@ -325,13 +325,12 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         /// <summary>Number of draft candidates per speculative step.</summary>
         [CommandOption("--speculative-k|--draft-tokens")]
         [Description("Number of draft tokens per speculative step (K). Default 3. Also used as K for --no-mtp/MTP self-speculative decoding.")]
-        [DefaultValue(DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates)]
-        public int SpeculativeK { get; set; } = DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates;
+        public int? SpeculativeK { get; set; }
 
         /// <summary>Prompt-lookup (n-gram) speculative decoding (issue #1293).</summary>
         [CommandOption("--prompt-lookup|--lookup")]
         [Description("Prompt-lookup speculative decoding: drafts are copied from earlier prompt/output text where the last tokens recur, and verified by the model " +
-                     "(greedy output is identical to plain decode). Needs no draft model; pays off on code edits and other self-repeating output. " +
+                     "(greedy; on Vulkan, and on CPU past 2,048 keys, text can differ from plain decode where tokens nearly tie, see docs/SPECULATIVE.md). Needs no draft model; pays off on code edits and other self-repeating output. " +
                      "Greedy requests only; a draft model or an MTP head takes priority.")]
         [DefaultValue(false)]
         public bool PromptLookup { get; set; }
@@ -589,11 +588,15 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             // THE shared dispatch (#790) behind serve/run/chat: resolves --device (auto = CUDA, then Vulkan, then CPU with a
             // warning), loads per architecture (Vulkan #259, CUDA full/partial #729/#291, CPU hybrids), and refuses to turn an
             // explicit GPU request into a CPU run.
+            // #2309: a qwen4exp K/V request that cannot run is refused before the weights load (the post-load Apply repeats the backend-specific rules for an auto device).
+            if (DotLLM.Cli.Helpers.KvStorageCli.Qwen4ExpRefusal(config, kvStorageRequest.KeyText, kvStorageRequest.ValueText, settings.CacheWindow, settings.Device,
+                    isEdge0: DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eRefusal)
+                throw new DotLLM.Server.DeviceUnavailableException(q4eRefusal);
             DotLLM.Server.DeviceLoadResult loaded;
             (loaded, deviceOutcome) = DeviceCli.Load(gguf, config, settings.Device, settings.GpuLayers,
                 new ThreadingConfig(settings.Threads, settings.DecodeThreads, settings.NumaPin, settings.PCoreOnly),
                 resolvedPath, MoeOffloadCli.Build(settings.MoeValues), settings.PrefillChunkSize,
-                DotLLM.Cli.Helpers.KvStorageCli.BuildKvConfig(kvStorageRequest, settings.CacheWindow, out _) is { IsTurboQuantAny: true } planKv ? planKv : null);
+                DotLLM.Server.DeviceModelLoader.PlanKv(config, kvStorageRequest.KeyText, kvStorageRequest.ValueText, settings.CacheWindow));   // TurboQuant, and #2309 a qwen4exp q8_0 / f16 flag
             model = loaded.Model;
             if (DotLLM.Cli.Helpers.TensorOverlayCli.TryVerifyApplied(gguf) is { } notApplied)
             {
@@ -678,7 +681,11 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             }
             try
             {
-                DotLLM.Cli.Helpers.KvStorageCli.Apply(model, kvStorageRequest);
+                DotLLM.Cli.Helpers.KvStorageCli.Apply(model, kvStorageRequest, n =>
+                {
+                    if (settings.Json) Console.Error.WriteLine($"NOTICE: {n}");
+                    else AnsiConsole.MarkupLine($"[yellow]NOTICE: {Markup.Escape(n)}[/]");
+                });
             }
             catch (NotSupportedException ex)
             {
@@ -974,6 +981,8 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                 if (!settings.Json)
                     AnsiConsole.MarkupLine($"[dim]KV cache: TurboQuant {kvConfig.TurboQuantBits}-bit" +
                         (kvConfig.TurboQuantUseQjl ? " with QJL (dequant-scratch CPU path)" : ", read in place in code space") + "[/]");
+                if (DotLLM.Server.TurboQuantKv.QualityWarning(kvConfig, config) is { } tqWarn)
+                    Console.Error.WriteLine(tqWarn);
                 kvFactory = DotLLM.Server.TurboQuantKv.CreateFactory(model, kvConfig);
             }
             else if (vulkanKv is not null)
@@ -1043,6 +1052,14 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                     Console.Error.WriteLine("WARNING: Paged KV-cache not supported for CUDA LFM2; using the model's own sparse cache.");
                 kvFactory = (cfg, size) => lfmGpu.CreateKvCache(size);
             }
+            else if (model is DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel qwen3MoeHybridGpu)
+            {
+                qwen3MoeHybridGpu.ValidateKvRequest(kvConfig.KeyDType, kvConfig.ValueDType, settings.CacheWindow);   // #2309: Qwen4Exp stores f16 / q8_0; the Qwen3.5-MoE hybrid still refuses quantized KV
+                // #2185: the Qwen3.5 MoE / Qwen4Exp CUDA host owns its K/V (F16 slots behind a length-only handle), as the server path already does (#274); the generic caches are refused by the model.
+                if (settings.Paged)
+                    Console.Error.WriteLine("WARNING: Paged KV-cache not supported for the CUDA Qwen3.5-MoE-hybrid model, using its own KV cache.");
+                kvFactory = (cfg, size) => qwen3MoeHybridGpu.CreateKvCache(size);
+            }
             else if (model is DotLLM.Cuda.Architectures.CudaNemotronHTransformerModel nemotronHGpu)
             {
                 // #729: all-GPU fallback for a partial request on Nemotron-H (sparse attention-only KV).
@@ -1102,7 +1119,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                 }
 
                 // #2064: the draft goes on the target's device; a target that cannot verify drafts loads none.
-                var draft = DotLLM.Server.DraftModelLoader.Load(model, deviceOutcome.Resolved, draftGguf, draftConfig, settings.SpeculativeK,
+                var draft = DotLLM.Server.DraftModelLoader.Load(model, deviceOutcome.Resolved, draftGguf, draftConfig, settings.SpeculativeK ?? DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates,
                     new ThreadingConfig(settings.Threads, settings.DecodeThreads),
                     message =>
                     {
@@ -1113,11 +1130,12 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                 draftKvFactory = draft?.KvCacheFactory;
 
                 if (draft is not null && !settings.Json)
-                    AnsiConsole.MarkupLine($"[dim]Speculative decoding: K={settings.SpeculativeK}, draft={System.IO.Path.GetFileName(draftPath)} on {draft.Device}[/]");
+                    AnsiConsole.MarkupLine($"[dim]Speculative decoding: K={settings.SpeculativeK ?? DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates}, draft={System.IO.Path.GetFileName(draftPath)} on {draft.Device}[/]");
 
-                if (loraSpecs.Length > 0)
+                // #2143: the verify forwards carry the adapter on a model that claims it; elsewhere the draft is ignored for an adapter request.
+                if (loraSpecs.Length > 0 && draft is not null && DotLLM.Engine.SpeculationSupport.AdapterBlocker(model) is { } specLoraBlocker)
                 {
-                    const string specLoraWarning = "WARNING: --lora turns draft-model speculation off: the speculative forwards do not apply the adapter.";
+                    string specLoraWarning = $"WARNING: --lora turns draft-model speculation off on this model: {specLoraBlocker}.";
                     if (settings.Json) Console.Error.WriteLine(specLoraWarning);
                     else AnsiConsole.MarkupLine($"[yellow]{Markup.Escape(specLoraWarning)}[/]");
                 }
@@ -1128,7 +1146,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             using IModel? ownedDraft = draftModel;
 
             if (!settings.Json && draftModel is null && !settings.NoMtp && model.SupportsMtp)
-                AnsiConsole.MarkupLine($"[dim]MTP self-speculative decoding: K={(settings.SpeculativeK == DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates && model.MtpPreferredDraftTokens > 0 ? model.MtpPreferredDraftTokens : settings.SpeculativeK)} ({(mtpHeadPath is null ? "model carries an MTP head" : (System.IO.Directory.Exists(mtpHeadPath) ? "Edge0 head: " + Markup.Escape(mtpHeadPath) + "; adaptive gate on; DOTLLM_EDGE0_MTP=0 opts out" : "head: " + Markup.Escape(System.IO.Path.GetFileName(mtpHeadPath))))}; disable with --no-mtp)[/]");
+                AnsiConsole.MarkupLine($"[dim]MTP self-speculative decoding: K={(settings.SpeculativeK is null && model.MtpPreferredDraftTokens > 0 ? model.MtpPreferredDraftTokens : settings.SpeculativeK ?? DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates)} ({(mtpHeadPath is null ? "model carries an MTP head" : (System.IO.Directory.Exists(mtpHeadPath) ? "Edge0 head: " + Markup.Escape(mtpHeadPath) + "; adaptive gate on; DOTLLM_EDGE0_MTP=0 opts out" : "head: " + Markup.Escape(System.IO.Path.GetFileName(mtpHeadPath))))}; disable with --no-mtp)[/]");
 
             var generator = new TextGenerator(model, tokenizer, kvFactory,
                 draftModel: draftModel, draftKvCacheFactory: draftKvFactory, speculativeCandidates: settings.SpeculativeK,

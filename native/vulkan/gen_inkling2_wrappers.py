@@ -21,6 +21,14 @@ BODIES = {
     "attn": [None],
     "moe_gate_up": ["nvfp4", "q8_0"],
     "moe_down": ["nvfp4", "q8_0"],
+    # runtime LoRA (#2143): the two delta stages, the MoE gate-up / down variants that read a per-(token, slot) delta, and the router that adds a logit delta
+    "lora_b": [None],
+    "lora_a": [None],
+    "lora_b_t16": [None],
+    "lora_a_t16": [None],
+    "moe_gate_up_lora": ["nvfp4", "q8_0"],
+    "moe_down_lora": ["nvfp4", "q8_0"],
+    "route_lora": [None],
 }
 
 for body, types in BODIES.items():

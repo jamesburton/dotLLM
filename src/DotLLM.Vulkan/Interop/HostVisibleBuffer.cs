@@ -384,9 +384,12 @@ public sealed class HostVisibleBuffer : IDisposable
         VulkanDevice.s_lifecycleLock.EnterReadLock();
         try
         {
+            // #2143: checked under the read lock (VulkanDevice.Dispose zeroes the handle under the write lock). A buffer disposed after its
+            // device has nothing left to release: vkDestroyDevice reclaimed it, and a vk* call on the zeroed handle is undefined behaviour.
+            bool alive = _device.Handle != 0;
             if (_buffer != 0)
             {
-                VulkanApi.vkDestroyBuffer(_device.Handle, _buffer, 0);
+                if (alive) VulkanApi.vkDestroyBuffer(_device.Handle, _buffer, 0);
                 _buffer = 0;
             }
             // The imported VkDeviceMemory must be freed BUT it does NOT release
@@ -394,7 +397,7 @@ public sealed class HostVisibleBuffer : IDisposable
             // mmap'd pages live in the GgufFile owning MemoryMappedFile.
             if (_memory != 0)
             {
-                VulkanApi.vkFreeMemory(_device.Handle, _memory, 0);
+                if (alive) VulkanApi.vkFreeMemory(_device.Handle, _memory, 0);
                 _memory = 0;
             }
         }

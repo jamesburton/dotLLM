@@ -182,6 +182,102 @@ public static unsafe class Edge0LatentMoe
         }
     }
 
+    /// <summary>Largest token count one <see cref="RunRoutedExperts"/> call accepts (the CPU forward's own chunk size).</summary>
+    public const int MaxHostChunkTokens = ChunkTokens;
+
+    /// <summary>
+    /// Router + top-k on the host for hosts that run D / U elsewhere (the CUDA Edge0 host, #2183): the BF16 router (<c>ffn_gate_inp</c>) is read in place from
+    /// the skeleton mapping, exactly the routing <see cref="ForwardBf16Router"/> performs, so both backends select identical experts.
+    /// </summary>
+    /// <param name="pack">The opened pack (geometry only).</param>
+    /// <param name="routerBf16">Pointer to the BF16 router matrix <c>[experts][hidden]</c>.</param>
+    /// <param name="topK">Experts per token.</param>
+    /// <param name="normTopKProb">Renormalise the top-k probabilities.</param>
+    /// <param name="x">Block input <c>[tokens][hidden]</c>.</param>
+    /// <param name="assignExpert">Output <c>[tokens * topK]</c>: expert id of each (token, j) pair, token-major.</param>
+    /// <param name="assignWeight">Output <c>[tokens * topK]</c>: its routing weight.</param>
+    /// <param name="tokens">Row count.</param>
+    /// <param name="pool">Optional thread pool.</param>
+    public static void RouteTokens(Edge0Pack pack, nint routerBf16, int topK, bool normTopKProb, ReadOnlySpan<float> x,
+        Span<int> assignExpert, Span<float> assignWeight, int tokens, ComputeThreadPool? pool = null)
+    {
+        ArgumentNullException.ThrowIfNull(pack);
+        if (routerBf16 == 0) throw new ArgumentNullException(nameof(routerBf16));
+        int E = pack.Experts, H = pack.Hidden, V = tokens * topK;
+        if (tokens <= 0) return;
+        if (x.Length < (long)tokens * H) throw new ArgumentException("x too small.", nameof(x));
+        if (assignExpert.Length < V || assignWeight.Length < V) throw new ArgumentException("assignment buffers too small.");
+        int uLen = Math.Min(E, V) + 1;
+        int[] cur = ArrayPool<int>.Shared.Rent(E + 1), bt = ArrayPool<int>.Shared.Rent(V), bs = ArrayPool<int>.Shared.Rent(V), uq = ArrayPool<int>.Shared.Rent(uLen);
+        try
+        {
+            MoeSwiGluMlp.Route(x, default, assignExpert.Slice(0, V), assignWeight.Slice(0, V), cur.AsSpan(0, E + 1), bt.AsSpan(0, V), bs.AsSpan(0, V), uq.AsSpan(0, uLen),
+                E, topK, H, tokens, normTopKProb, pool: pool, gateWeightsBf16: routerBf16);
+        }
+        finally
+        {
+            var ip = ArrayPool<int>.Shared;
+            ip.Return(cur); ip.Return(bt); ip.Return(bs); ip.Return(uq);
+        }
+    }
+
+    /// <summary>
+    /// The expert half of one layer for hosts that run router, D and U elsewhere (the CUDA Edge0 host, #2183): every (token, expert) pair has its group's latent
+    /// row already formed (<c>(D_g x) * (1/s)</c>), and the Q3_K gate/up and IQ4_NL down records are read in place from the pack. Same kernel call as
+    /// <see cref="ForwardChunk"/>, the routing weight applied by the kernel.
+    /// </summary>
+    /// <param name="pack">The opened pack.</param>
+    /// <param name="layer">Layer index.</param>
+    /// <param name="topK">Experts per token.</param>
+    /// <param name="tokens">Row count (<c>1..</c><see cref="MaxHostChunkTokens"/>).</param>
+    /// <param name="assignExpert">Expert id of each pair <c>[tokens * topK]</c>, token-major.</param>
+    /// <param name="assignWeight">Routing weight of each pair.</param>
+    /// <param name="latentRows">Latent input of each pair <c>[tokens * topK][latent]</c> (F32).</param>
+    /// <param name="weightedOut">Output <c>[tokens * topK][latent]</c>: <c>w * down(silu(gate xl) * up xl)</c> of each pair, fully overwritten.</param>
+    /// <param name="pool">Optional thread pool.</param>
+    public static void RunRoutedExperts(Edge0Pack pack, int layer, int topK, int tokens, ReadOnlySpan<int> assignExpert, ReadOnlySpan<float> assignWeight,
+        ReadOnlySpan<float> latentRows, Span<float> weightedOut, ComputeThreadPool? pool = null)
+    {
+        ArgumentNullException.ThrowIfNull(pack);
+        int E = pack.Experts, L = pack.Latent, V = tokens * topK;
+        if (tokens <= 0) return;
+        if (tokens > ChunkTokens) throw new ArgumentOutOfRangeException(nameof(tokens), $"at most {ChunkTokens} tokens per call.");
+        if (assignExpert.Length < V || assignWeight.Length < V) throw new ArgumentException("assignment buffers too small.");
+        if (latentRows.Length < (long)V * L || weightedOut.Length < (long)V * L) throw new ArgumentException("latent buffers too small.");
+        int uLen = Math.Min(E, V) + 1;
+        int[] vCursorsA = ArrayPool<int>.Shared.Rent(E + 1), vTokensA = ArrayPool<int>.Shared.Rent(V), vSlotsA = ArrayPool<int>.Shared.Rent(V),
+            vUniqueA = ArrayPool<int>.Shared.Rent(uLen), wrA = ArrayPool<int>.Shared.Rent(E);
+        try
+        {
+            Span<int> vCursors = vCursorsA.AsSpan(0, E + 1), vTokens = vTokensA.AsSpan(0, V), vSlots = vSlotsA.AsSpan(0, V), wr = wrA.AsSpan(0, E);
+            vCursors.Clear();
+            for (int v = 0; v < V; v++) vCursors[assignExpert[v]]++;
+            int run = 0;
+            for (int e = 0; e <= E; e++) { int c = vCursors[e]; vCursors[e] = run; run += c; }
+            for (int e = 0; e < E; e++) wr[e] = vCursors[e];
+            for (int v = 0; v < V; v++) { int pos = wr[assignExpert[v]]++; vTokens[pos] = v; vSlots[pos] = 0; }
+            int uc = 0;
+            for (int e = 0; e < E; e++) if (vCursors[e + 1] > vCursors[e]) vUniqueA[uc++] = e;
+
+            long stride = pack.ExpertRecordBytes;
+            MoeSwiGluMlp.ExecuteRoutedFromAssignments(
+                latentRows.Slice(0, V * L),
+                pack.GateBank(layer), pack.GateUpType, stride, ReadOnlySpan<nint>.Empty,
+                pack.UpBank(layer), pack.GateUpType, stride, ReadOnlySpan<nint>.Empty,
+                pack.DownBank(layer), pack.DownType, stride, ReadOnlySpan<nint>.Empty,
+                assignExpert.Slice(0, V), assignWeight.Slice(0, V), vCursors, vTokens, vSlots, vUniqueA.AsSpan(0, uLen), uc,
+                weightedOut.Slice(0, V * L),
+                E, 1, L, pack.ExpertFf, V,
+                ReadOnlySpan<nint>.Empty, ReadOnlySpan<nint>.Empty, ReadOnlySpan<nint>.Empty, 0, ReadOnlySpan<float>.Empty,
+                loraAdapter: null, loraLayer: layer, threadPool: pool, packedLegacyExperts: true);
+        }
+        finally
+        {
+            var ip = ArrayPool<int>.Shared;
+            ip.Return(vCursorsA); ip.Return(vTokensA); ip.Return(vSlotsA); ip.Return(vUniqueA); ip.Return(wrA);
+        }
+    }
+
     private static void AddShared(in SharedExpert s, int H, ReadOnlySpan<float> x, Span<float> y, int T, ComputeThreadPool? pool)
     {
         int I = s.Intermediate;

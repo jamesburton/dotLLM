@@ -93,13 +93,15 @@ internal static class Inkling2Tensors
             foreach (var bank in new[] { "ffn_gate_up_exps", "ffn_down_exps" })
             {
                 string w = B(bank + ".weight"), s = B(bank + ".scale");
-                if (tensors.TryGetValue(w, out var wd) && wd.QuantizationType is not (QuantizationType.NVFP4 or QuantizationType.Q8_0))
-                    problems.Add($"{w} is {wd.QuantizationType}; only NVFP4 and Q8_0 expert banks are implemented");
+                // F32 banks are accepted on the CPU reference (the GEMM reads them in place; the LoRA oracle merges an adapter into an F32 copy of the model, #2143).
+                if (tensors.TryGetValue(w, out var wd) && wd.QuantizationType is not (QuantizationType.NVFP4 or QuantizationType.Q8_0 or QuantizationType.F32))
+                    problems.Add($"{w} is {wd.QuantizationType}; only NVFP4, Q8_0 and F32 expert banks are implemented");
                 if (tensors.ContainsKey(s))
                 {
                     ExpectF32(s, E);
-                    if (tensors.TryGetValue(w, out wd) && wd.QuantizationType == QuantizationType.NVFP4) consumedScales.Add(s);
-                    else problems.Add($"{s}: a per-expert scale next to a non-NVFP4 bank is not implemented");
+                    // The per-expert scale multiplies the matmul output whatever the bank type (the CPU applies it generically, and so do the Vulkan kernels, whose HASSCALE specialization is independent of the weight type).
+                    if (tensors.TryGetValue(w, out wd) && wd.QuantizationType is QuantizationType.NVFP4 or QuantizationType.Q8_0 or QuantizationType.F32) consumedScales.Add(s);
+                    else problems.Add($"{s}: a per-expert scale next to a {wd.QuantizationType} bank is not implemented");
                 }
             }
 

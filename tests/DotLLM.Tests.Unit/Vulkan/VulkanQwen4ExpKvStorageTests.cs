@@ -14,7 +14,7 @@ namespace DotLLM.Tests.Unit.Vulkan;
 /// F16 tracks the CPU oracle, and every fast path is proven to have run by dispatch counters.
 /// </summary>
 [Trait("Category", "GPU")]
-[Collection("VulkanKernels")]
+[Collection(QwenMoeVulkanSwitchCollection.Name)]   // writes the process-wide KvStorage static: serialised with every other writer and reader
 public sealed class VulkanQwen4ExpKvStorageTests
 {
     private readonly ITestOutputHelper _out;
@@ -136,7 +136,7 @@ public sealed class VulkanQwen4ExpKvStorageTests
         UploadWords(device, PackHalves(kv32), bK16); UploadWords(device, PackHalves(vv32), bV16);
         device.Upload(MemoryMarshal.AsBytes<int>(sel), bSel);
         void Attn(VulkanDevice.Buffer kb, VulkanDevice.Buffer vb, VulkanDevice.Buffer o, bool f16)
-            => Run(device, cmd => k.RecordAttention(cmd, bQ, kb, vb, bSel, bPart, bMs, o, 0, Q, first, heads, kvHeads, headDim, blockSize, budget, splits, f16));
+            => Run(device, cmd => k.RecordAttention(cmd, bQ, kb, vb, bSel, bPart, bMs, o, 0, Q, first, heads, kvHeads, headDim, blockSize, budget, splits, f16 ? VulkanKvStorage.F16 : VulkanKvStorage.F32));
         long before = k.F16AttentionDispatches;
         Attn(bK32, bV32, bOut32, false);
         Attn(bK16, bV16, bOut16, true);
@@ -147,34 +147,6 @@ public sealed class VulkanQwen4ExpKvStorageTests
         _out.WriteLine($"heads {heads} hd {headDim} tokens {tokens}: F16-KV vs F32 kernel on the same rounded values relL2 {err:E2}");
         Assert.True(err < 2e-5, $"F16 gather diverges from the F32 gather on identical values: {err:E2}");
         Assert.True(a.Any(v => Math.Abs(v) > 1e-3), "control: output is all ~0, the comparison proves nothing");
-    }
-
-    [SkippableFact]
-    public void F16RawPool_MatchesF32Pool_OnHalfRoundedKeys()
-    {
-        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
-        using var device = VulkanDevice.Create();
-        using var k = Qwen4ExpQsaKernels.Create(device, spvDir);
-        Skip.IfNot(k.F16Supported, "F16 SPIR-V twins not built");
-        const int Dim = 128, Rope = 64, Block = 4, Tokens = 400;
-        var rng = new Random(5);
-        var raw = RoundToHalf(Rand(rng, (long)Tokens * Dim));
-        var gamma = Rand(rng, Dim, 0.5f); for (int i = 0; i < Dim; i++) gamma[i] += 1f;
-        int blocks = Tokens / Block;
-        using var bRaw32 = device.AllocateDeviceLocal(raw.Length * 4L);
-        using var bRaw16 = device.AllocateDeviceLocal(raw.Length * 2L);
-        using var bG = device.AllocateDeviceLocal(Dim * 4L);
-        using var bP32 = device.AllocateDeviceLocal((blocks + 1L) * Dim * 4);
-        using var bP16 = device.AllocateDeviceLocal((blocks + 1L) * Dim * 4);
-        device.Upload(raw, bRaw32); UploadWords(device, PackHalves(raw), bRaw16); device.Upload(gamma, bG);
-        Run(device, cmd =>
-        {
-            k.RecordPool(cmd, bRaw32, bG, bP32, 0, blocks, Dim, Rope, Block, 1e-6f, 1.0e7f);
-            k.RecordPool(cmd, bRaw16, bG, bP16, 0, blocks, Dim, Rope, Block, 1e-6f, 1.0e7f, rawF16: true);
-        });
-        var a = new float[blocks * Dim]; var b = new float[a.Length];
-        device.Download(bP32, a); device.Download(bP16, b);
-        Assert.Equal(0.0, RelL2(a, b), 6);
     }
 
     // ───────────────────────── caches ─────────────────────────
@@ -316,17 +288,17 @@ public sealed class VulkanQwen4ExpKvStorageTests
 
     private sealed class Flags : IDisposable
     {
-        private readonly VulkanKvStorage _kv; private readonly bool _lazy, _idx; private readonly int _q;
-        public Flags(VulkanKvStorage kv, bool lazy, bool idxF16 = false, int quantum = 16)
+        private readonly VulkanKvStorage _kv; private readonly bool _lazy; private readonly int _q;
+        public Flags(VulkanKvStorage kv, bool lazy, int quantum = 16)
         {
-            _kv = VulkanQwen4ExpTransformerModel.KvStorage; _lazy = VulkanQwen4ExpTransformerModel.LazyKv; _idx = VulkanQwen4ExpTransformerModel.IndexerRawF16;
+            _kv = VulkanQwen4ExpTransformerModel.KvStorage; _lazy = VulkanQwen4ExpTransformerModel.LazyKv;
             _q = VulkanNemotronHKvCache.LazyGrowthQuantum;
-            VulkanQwen4ExpTransformerModel.KvStorage = kv; VulkanQwen4ExpTransformerModel.LazyKv = lazy; VulkanQwen4ExpTransformerModel.IndexerRawF16 = idxF16;
+            VulkanQwen4ExpTransformerModel.KvStorage = kv; VulkanQwen4ExpTransformerModel.LazyKv = lazy;
             VulkanNemotronHKvCache.LazyGrowthQuantum = quantum;
         }
         public void Dispose()
         {
-            VulkanQwen4ExpTransformerModel.KvStorage = _kv; VulkanQwen4ExpTransformerModel.LazyKv = _lazy; VulkanQwen4ExpTransformerModel.IndexerRawF16 = _idx;
+            VulkanQwen4ExpTransformerModel.KvStorage = _kv; VulkanQwen4ExpTransformerModel.LazyKv = _lazy;
             VulkanNemotronHKvCache.LazyGrowthQuantum = _q;
         }
     }
@@ -446,15 +418,14 @@ public sealed class VulkanQwen4ExpKvStorageTests
     }
 
     [SkippableFact]
-    public void F16Kv_DenseRegime_And_Decode_AndRawKeysF16_TrackTheOracle()
+    public void F16Kv_DenseRegime_And_Decode_TrackTheOracle()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var rig = new Q4eRig(SmallBudgetModel(), spvDir);
         Skip.IfNot(rig.Vk.Qsa.F16Supported, "F16 SPIR-V twins not built");
         var ids = VulkanQwen4ExpParityTests.Ids(70, rig.Config.VocabSize, seed: 21);
-        foreach (bool idx in new[] { false, true })
         {
-            using var flags = new Flags(VulkanKvStorage.F16, lazy: true, idxF16: idx);
+            using var flags = new Flags(VulkanKvStorage.F16, lazy: true);
             using var st = rig.Vk.CreateState();
             double worst = 0;
             float[]? vk = null, cpu = null;
@@ -465,7 +436,7 @@ public sealed class VulkanQwen4ExpKvStorageTests
                 vk = Q4eRig.Row(t, 0);
                 if (i >= 3) worst = Math.Max(worst, VulkanQwen4ExpParityTests.Compare(cpu, vk).RelL2);
             }
-            _out.WriteLine($"raw keys F16 = {idx}: token-by-token worst relL2 vs oracle {worst:E2}");
+            _out.WriteLine($"F16 pooled keys: token-by-token worst relL2 vs oracle {worst:E2}");
             Assert.True(worst < 6e-3, $"worst relL2 {worst:E2}");
             for (int s = 0; s < 8; s++)
             {
@@ -490,5 +461,50 @@ public sealed class VulkanQwen4ExpKvStorageTests
         VulkanQwen4ExpQsa.Enabled = false;
         try { Assert.Throws<NotSupportedException>(() => rig.Vk.Forward([5, 6, 7], [0, 1, 2], -1, st)); }
         finally { VulkanQwen4ExpQsa.Enabled = true; }
+    }
+
+    /// <summary>
+    /// #2239 P1 routing, fast (synthetic head_dim-256 model, 4-token blocks, 32-token budget so the dense limit is 35 tokens): a 16+ row forward below the dense limit
+    /// runs the dense flash kernel exactly once per QSA layer; a decode row below the limit, and any forward that crosses the limit (QSA selection applies), run it zero times.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(VulkanKvStorage.F16)]
+    [InlineData(VulkanKvStorage.Q8_0)]
+    public void DenseFlash_RunsOncePerQsaLayerBelowTheDenseLimit_AndNeverOnceTheQsaMaskApplies(VulkanKvStorage storage)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var rig = new Q4eRig(SmallBudgetModel(32, Qwen4ExpRandomGguf.Hd256), spvDir);
+        var k = rig.Vk.Qsa.QsaKernels;
+        Skip.IfNot(k.DenseFlashSupported(storage), "dense flash kernel not available (needs cooperative matrices and subgroup size 64)");
+        int qsaLayers = rig.Vk.Qsa.Ordinal.Count(o => o >= 0);
+        Assert.True(qsaLayers > 0);
+        Assert.Equal(35, rig.Vk.DenseContextLimit);
+        var ids = VulkanQwen4ExpParityTests.Ids(60, rig.Config.VocabSize, seed: 9);
+        int oldDense = Qwen4ExpQsaKernels.DenseFlash;
+        Qwen4ExpQsaKernels.DenseFlash = 1;
+        try
+        {
+            using var flags = new Flags(storage, lazy: true);
+            long Run(VulkanQwen4ExpSequenceState st, int at, int n)
+            {
+                long before = k.DenseFlashDispatches;
+                using var t = rig.Vk.Forward(ids.AsSpan(at, n), Enumerable.Range(at, n).ToArray(), -1, st);
+                return k.DenseFlashDispatches - before;
+            }
+            using (var st = rig.Vk.CreateState())
+            {
+                Assert.Equal(qsaLayers, Run(st, 0, 20));    // 20 rows, reaches 20 <= 35: dense, once per QSA layer
+                Assert.Equal(0, Run(st, 20, 1));            // decode row below the limit: gather kernel
+                Assert.Equal(0, Run(st, 21, 19));           // 19 rows reaching 40 > 35: QSA selection, never the dense kernel
+            }
+            using (var st = rig.Vk.CreateState())
+                Assert.Equal(0, Run(st, 0, 40));            // a prefill that starts below the limit but ends beyond it
+            using (var st = rig.Vk.CreateState())
+            {
+                Assert.Equal(qsaLayers, Run(st, 0, 16));    // the 16-row minimum
+                Assert.Equal(0, Run(st, 16, 15 - 0));       // 15 rows < 16: gather kernel
+            }
+        }
+        finally { Qwen4ExpQsaKernels.DenseFlash = oldDense; }
     }
 }

@@ -20,6 +20,7 @@ layout(set = 0, binding = 4, std430) writeonly buffer BufOut   { float outBuf[];
 layout(push_constant) uniform PushConstants {
     uint topK;
     uint hiddenSize;
+    uint weightsFolded;   // 1 = the slot rows already carry their routing weight (#2239 D1): add them unweighted
 } pc;
 
 void main() {
@@ -28,7 +29,7 @@ void main() {
 
     float acc = 0.0;
     for (uint slot = 0u; slot < pc.topK; slot++)
-        acc += weights[slot] * x[slot * pc.hiddenSize + h];
+        acc += (pc.weightsFolded != 0u ? 1.0 : weights[slot]) * x[slot * pc.hiddenSize + h];
 
     float scale = 1.0 / (1.0 + exp(-gateLogits[0]));
     outBuf[h] = acc + scale * b[h];

@@ -45,6 +45,7 @@ public sealed class VulkanQwen4ExpSmallRowTests
         long Q8() => rig.Vk.SmallRowPathCount(VulkanQwen3MoeHybridTransformerModel.SmallRowPath.Q8Multi);
         long Q4() => rig.Vk.SmallRowPathCount(VulkanQwen3MoeHybridTransformerModel.SmallRowPath.MoeQ4KMr);
         long Q51() => rig.Vk.SmallRowPathCount(VulkanQwen3MoeHybridTransformerModel.SmallRowPath.MoeQ5_1Mr);
+        long Tg() => rig.Vk.MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath.TokenGroupedGateUp);   // #2239: 2..8-row Q4_K gate/up
 
         var cpu = Q4eRig.Row(rig.Cpu.Forward(ids, Enumerable.Range(0, T).ToArray(), -1), T - 1);
         bool prior = VulkanQwen4ExpTransformerModel.SmallRowGemv;
@@ -53,8 +54,8 @@ public sealed class VulkanQwen4ExpSmallRowTests
         {
             VulkanQwen4ExpTransformerModel.SmallRowGemv = true;
             fast = Chunked(rig, ids, rows);
-            long f32 = F32(), f16 = F16(), q8 = Q8(), q4 = Q4(), q51 = Q51();
-            _out.WriteLine($"rows {rows}: F32Multi {f32} F16Multi {f16} Q8Multi {q8} MoeQ4KMr {q4} MoeQ5_1Mr {q51}");
+            long f32 = F32(), f16 = F16(), q8 = Q8(), q4 = Q4(), q51 = Q51(), tg = Tg();
+            _out.WriteLine($"rows {rows}: F32Multi {f32} F16Multi {f16} Q8Multi {q8} MoeQ4KMr {q4} MoeQ5_1Mr {q51} TokenGroupedGateUp {tg}");
             if (rows == 1)
             {
                 // single-token decode (#885): the dense multi-column GEMVs stay off (one row), the multi-row routed-MoE MMVQs are on
@@ -63,7 +64,14 @@ public sealed class VulkanQwen4ExpSmallRowTests
             }
             else if (rows <= 8)
             {
-                Assert.True(f32 > 0 && f16 > 0 && q8 > 0 && q4 > 0 && q51 > 0, "a 2..8-row fast path never ran");
+                // #2239: the Q4_K gate/up of 2..8-row steps takes the token-grouped kernel (so MoeQ4KMr does not run here; the Q5_1 down keeps its multi-row MMVQ)
+                Assert.True(f32 > 0 && q8 > 0 && tg > 0 && q51 > 0, "a 2..8-row fast path never ran");
+                // #2239: the Q8_0 shared experts stay packed by default (rule 2), so their multi-row chain is Q8Multi and F16Multi must NOT run;
+                // DOTLLM_VK_MOE_SHARED_PACKED=0 restores the F16 widening and with it the F16 multi GEMVs.
+                if (VulkanQwen3MoeMoeUpload.SharedPackedEnabled(VulkanQwen4ExpTransformerModel.SharedPackedDefault))
+                    Assert.True(f16 == 0, $"packed shared experts must not take the F16 multi GEMV (ran {f16}x)");
+                else
+                    Assert.True(f16 > 0, "the widened shared experts never took the F16 multi GEMV");
             }
             else
             {

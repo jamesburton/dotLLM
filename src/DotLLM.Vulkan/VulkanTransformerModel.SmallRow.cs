@@ -19,8 +19,12 @@ public sealed partial class VulkanTransformerModel
     public int SmallRowQ6KR2MinRows { get; set; } = EnvRows("DOTLLM_VK_SMALLROW_Q6K_R2_MIN_ROWS", 3, 99);
     /// <summary>Largest row count served by the F32 multi-column GEMV (router, F32 projections; default 4; <c>DOTLLM_VK_SMALLROW_F32_MAX_ROWS</c>; 0 = off).</summary>
     public int SmallRowF32MaxRows { get; set; } = EnvRows("DOTLLM_VK_SMALLROW_F32_MAX_ROWS", 4, MatMulF32GemvMultiKernel.MaxColumns);
-    /// <summary>Largest row count served by the Q8_0 MMVQ multi-column GEMV (lm_head, Q8_0 projections; default 4; <c>DOTLLM_VK_SMALLROW_Q8_MAX_ROWS</c>; 0 = off).</summary>
-    public int SmallRowQ8MaxRows { get; set; } = EnvRows("DOTLLM_VK_SMALLROW_Q8_MAX_ROWS", 4, MatMulQ8_0MmvqMultiKernel.MaxColumns);
+    /// <summary>
+    /// Largest row count served by the Q8_0 MMVQ multi-column GEMV (lm_head, Q8_0 projections; default 16; <c>DOTLLM_VK_SMALLROW_Q8_MAX_ROWS</c>;
+    /// 0 = off). It is the multi-column form of the one-token decode GEMV (int8 activations), so a speculative verify of up to this many rows
+    /// reproduces decode bit for bit (#2296). Rows above a lowered cap take the FP32-activation GEMV / MMQ, which do not.
+    /// </summary>
+    public int SmallRowQ8MaxRows { get; set; } = EnvRows("DOTLLM_VK_SMALLROW_Q8_MAX_ROWS", MatMulQ8_0MmvqMultiKernel.WideMaxColumns, MatMulQ8_0MmvqMultiKernel.WideMaxColumns);
 
     /// <summary>Largest row count served by the small-row split-KV attention (MiMo-V2 and gpt-oss sink layers; default 4, hard cap <see cref="VulkanSplitKvRowsAttentionKernel.MaxRows"/>; <c>DOTLLM_VK_SMALLROW_ATTN_MAX_ROWS</c>; 0 = off).</summary>
     public int SmallRowAttnMaxRows { get; set; } = EnvRows("DOTLLM_VK_SMALLROW_ATTN_MAX_ROWS", 4, VulkanSplitKvRowsAttentionKernel.MaxRows);
@@ -46,7 +50,7 @@ public sealed partial class VulkanTransformerModel
     public long SmallRowKQuantCount { get; private set; }
 
     /// <summary>
-    /// <c>DOTLLM_VK_SMALLROW_LEGACYQ=0</c> keeps Q8_0 5..16-row and Q4_0 / Q5_0 2..16-row forwards on the MMQ / GEMM path (#1420 A/B). Runtime switch.
+    /// <c>DOTLLM_VK_SMALLROW_LEGACYQ=0</c> keeps Q4_0 / Q5_0 2..16-row forwards (and Q8_0 rows beyond <see cref="SmallRowQ8MaxRows"/>) on the MMQ / GEMM path (#1420 A/B). Runtime switch.
     /// </summary>
     internal static bool SmallRowLegacyQEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_SMALLROW_LEGACYQ") != "0";
 
@@ -98,17 +102,24 @@ public sealed partial class VulkanTransformerModel
             QuantType.IQ4_XS => seqLen <= SmallRowKMaxRows && KQuantFor(qt) is { } iq && iq.AcceptsColumns(seqLen, inputDim),
             QuantType.Q6_K => seqLen <= (SmallRowKQuantEnabled ? SmallRowQ6KMaxRows : Math.Min(4, SmallRowQ6KMaxRows)) && _smallRowQ6K is { } q6 && q6.AcceptsColumns(seqLen, inputDim),
             QuantType.F32 => seqLen <= SmallRowF32MaxRows && _smallRowF32 is not null && MatMulF32GemvMultiKernel.Accepts(seqLen, inputDim),
-            QuantType.Q8_0 => (seqLen <= SmallRowQ8MaxRows && MatMulQ8_0MmvqMultiKernel.Accepts(seqLen, inputDim) && SmallRowQ8Fits(inputDim, seqLen))
-                              || SmallRowQ8WideApplies(inputDim, seqLen),
+            QuantType.Q8_0 => SmallRowQ8Int8Applies(inputDim, seqLen) || SmallRowQ8WideApplies(inputDim, seqLen),
             QuantType.Q4_0 => SmallRowLegacyQEnabled && seqLen <= MatMulExactGemvMultiKernel.MaxColumns && _smallRowQ4_0 is { } q40 && q40.Accepts(seqLen, inputDim),
             QuantType.Q5_0 => SmallRowLegacyQEnabled && seqLen <= MatMulExactGemvMultiKernel.MaxColumns && _smallRowQ5_0 is { } q50 && q50.Accepts(seqLen, inputDim),
             _ => false,
         };
     }
 
-    /// <summary>True when rows beyond the Q8_1 MMVQ multi kernel's cap (and up to 16) run the FP32-activation Q8_0 multi GEMV (#1420).</summary>
+    /// <summary>True when the Q8_1-activation MMVQ multi GEMV (the decode arithmetic, one column per row) serves this projection.</summary>
+    private bool SmallRowQ8Int8Applies(int inputDim, int seqLen)
+        => seqLen <= SmallRowQ8MaxRows && MatMulQ8_0MmvqMultiKernel.AcceptsWide(seqLen, inputDim) && SmallRowQ8Fits(inputDim, seqLen);
+
+    /// <summary>
+    /// True when the FP32-activation Q8_0 multi GEMV (#1420) serves this projection: rows beyond a lowered <see cref="SmallRowQ8MaxRows"/>,
+    /// or 5..16 rows when the Q8_1 rows scratch or integer dot product is unavailable.
+    /// </summary>
     private bool SmallRowQ8WideApplies(int inputDim, int seqLen)
-        => SmallRowLegacyQEnabled && Environment.GetEnvironmentVariable("DOTLLM_VK_SMALLROW_Q8WIDE") != "0" && seqLen > SmallRowQ8MaxRows && seqLen <= MatMulQ8_0GemvMultiKernel.WideMaxColumns
+        => SmallRowLegacyQEnabled && Environment.GetEnvironmentVariable("DOTLLM_VK_SMALLROW_Q8WIDE") != "0"
+           && (seqLen > SmallRowQ8MaxRows || (seqLen > 4 && !SmallRowQ8Int8Applies(inputDim, seqLen))) && seqLen <= MatMulQ8_0GemvMultiKernel.WideMaxColumns
            && _smallRowQ8Wide is not null && MatMulQ8_0GemvMultiKernel.AcceptsWide(seqLen, inputDim);
 
     private MatMulQuantGemvMultiKernel? KQuantFor(QuantType qt)
