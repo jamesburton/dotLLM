@@ -110,8 +110,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             if (rows < 512) Console.Error.WriteLine($"[dotllm] WARNING: only a {rows}-row prefill chunk's scratch fits the free device memory; prompt processing will be slower (offload more layers with --n-cpu-moe, or lower the context)");
             Console.Error.WriteLine($"[dotllm] qwen4exp CUDA prefill chunk: {rows} rows (largest of {Q4AutoChunkMax}..{Q4AutoChunkFloor} whose scratch is admitted; {bytes / 1048576.0:F0} MiB still to allocate, " +
                                     $"{(rows > 0 ? bytes / rows : 0):N0} B/row; override with DOTLLM_Q4E_CUDA_CHUNK)");
+            long FreeMib() { CudaDriverApi.cuMemGetInfo_v2(out nuint f, out _); return (long)f >> 20; }
+            long freeBefore = FreeMib();
             Q4EnsureChunkScratch(rows);
+            long freeChunk = FreeMib();
             _state.EnsureCapacity(rows);
+            long freeState = FreeMib();
             for (int il = 0; il < _layers.Length; il++)
             {
                 ref readonly DeviceLayer lw = ref _layers[il];
@@ -119,6 +123,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                 _moeScratch.EnsureCapacity(rows, BuildRoutedMoeLayerWeights(lw.Moe, Config.HiddenSize, null));
                 break;
             }
+            Console.Error.WriteLine($"[dotllm] qwen4exp chunk scratch allocated: free {freeBefore} MiB before, {freeChunk} after chunk scratch, {freeState} after sequence buffers, {FreeMib()} after MoE scratch (estimate was {bytes >> 20} MiB)");
         }
         return Math.Min(tokens, Q4AutoChunkChosen);
     }
