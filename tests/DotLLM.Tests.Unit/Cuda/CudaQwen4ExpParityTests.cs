@@ -345,7 +345,10 @@ public sealed class CudaQwen4ExpParityTests
     /// <summary>The head-tile test can fail: a tile that reads its residual rows one row late must trip it.</summary>
     [SkippableFact]
     public void HeadTiles_Mutant_RowShift_IsCaught()
-        => Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => HeadTiles(CudaQwen3MoeHybridTransformerModel.Q4Mutant.HeadTileRowShift));
+    {
+        Q4eCudaEnv.SkipUnlessReady(out _);   // outside ThrowsAny, which would report the skip as a failure
+        Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => HeadTiles(CudaQwen3MoeHybridTransformerModel.Q4Mutant.HeadTileRowShift));
+    }
 
     private void HeadTiles(CudaQwen3MoeHybridTransformerModel.Q4Mutant mutant)
     {
