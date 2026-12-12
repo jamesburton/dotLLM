@@ -30,7 +30,7 @@ public sealed partial class TextGenerator
     /// adapter and its caches live and die together and a request for the stock model (another generator) can never see it. With an adapter
     /// MTP and DFlash engage only on a model that claims <see cref="IModel.SupportsMtpWithAdapter"/> (#2143: the verify forwards then carry the
     /// adapter; elsewhere the request decodes plain), recurrent prefix checkpoints go to the adapter's own partition (#2143), and
-    /// a session opened with <see cref="CreateSession(Core.Configuration.InferenceOptions, CacheProvenanceTag, Func{CacheProvenanceTag}?, int, long, ILoraAdapter?)"/>
+    /// a session opened with <see cref="CreateSession(Core.Configuration.InferenceOptions, CacheProvenanceTag, Func{CacheProvenanceTag}?, int, long, ILoraAdapter?, PromptLookupOptions?)"/>
     /// applies it too (its provenance tag must cover it).
     /// </summary>
     /// <remarks>
