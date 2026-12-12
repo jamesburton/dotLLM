@@ -28,9 +28,27 @@ public sealed class CudaOlalaLoraTests
 
     // PROVISIONAL gates. Control arm (F32 activations, F32 tmp) vs the merged CPU forward: the base model agrees to KL 3.5e-14 / |dlogit| 9e-7; a LoRA adds one
     // extra float-level rounding per site, so 1e-9 / 1e-4 leaves three orders of headroom. The BF16 arm inherits the base gate (5e-5) plus the BF16 tmp and the
-    // second rounding of every adapted site output, hence 2e-4.
+    // second rounding of every adapted site output; that first guess (2e-4) was never measured and is replaced below.
+    //
+    // THE CORRECTNESS GATE for sites, shapes, scales and mutants is the F32-activation CONTROL arm (ControlKlGate / ControlAbsGate: float level, sees every site and every
+    // mutant). The BF16 arm below is a PRECISION-SANITY check only: it asks whether the shipped BF16-activation path stays near the BF16 storage noise floor.
+    //
+    // Provenance (measured 2026-12-12, RTX 3060 and ZLUDA gfx1151 identical to 3 digits; the pre-merge head 9d3ecbe9f gives the same 1.63E-3, so no dev change moved it).
+    // Tiny fixture, rank 8, alpha 16, prefill + 6 teacher-forced decode rows, worst KL / worst |dlogit|:
+    //   BF16 base (no adapter) vs CPU base ........................ 3.97E-5 / 2.26E-2   <- the BF16 FLOOR (the base gate is 5E-5)
+    //   mag 0.03: adapter effect (CPU merged vs CPU base) ......... 1.39E-4 / 5.0E-2
+    //   mag 0.03: BF16+LoRA default tmp vs CPU merged ............. 5.38E-5 / 2.44E-2   (F32 tmp: 7.54E-5 / 3.22E-2)
+    //   mag 0.12: adapter effect .................................. 6.79E-2 / 1.03
+    //   mag 0.12: BF16+LoRA default tmp vs CPU merged ............. 1.63E-3 / 1.69E-1   (F32 tmp: 1.59E-3 / 1.67E-1: the BF16 tmp is NOT the cause)
+    //   F32-act control + LoRA, F32 tmp, mag 0.12 / 0.03 .......... 4.3E-14 / 9.4E-7 and 3.3E-13 / 2.1E-6 (the LoRA math is right)
+    // The mag 0.12 error is BF16 ACTIVATION storage noise amplified by a strong adapter (41x the floor at an effect of |dlogit| 1.0), not a LoRA defect.
+    // So the gate sits at the realistic operating point (mag 0.03, where the error is 1.4x the floor): 3x the floor = 1.2E-4 KL, 7E-2 |dlogit|. The mag 0.12 arm is a
+    // printed measurement with a loose sanity bound (finite, and under 10x its measured 1.63E-3) so a gross break still fails.
     private const double ControlKlGate = 1e-9, ControlAbsGate = 1e-4;
-    private const double Bf16KlGate = 2e-4, Bf16AbsGate = 8e-2;
+    private const double Bf16FloorKl = 3.97e-5, Bf16FloorAbs = 2.26e-2;
+    private const double Bf16KlGate = 3 * Bf16FloorKl, Bf16AbsGate = 3 * Bf16FloorAbs;     // mag 0.03 operating point
+    private const double Bf16StrongKlSanity = 1.63e-2, Bf16StrongAbsSanity = 1.0;           // mag 0.12: 10x the measured KL, ~6x the measured |dlogit|
+    private const double Bf16TmpKlGate = 2e-4;
     // An adapter / site is "visible" when it moves the control-arm logits at least this far from the base model (else a skip-mutant of it could not be told apart).
     private const double VisibleKl = 1e-8;
 
@@ -123,14 +141,49 @@ public sealed class CudaOlalaLoraTests
         RequireTiny(out var c);
         var (f, cfg) = OpenTiny();
         using var _ = f;
-        using var ad = OlalaLoraTestSupport.Build(cfg, rank: 8, alpha: 16, seed: 12, mag: 0.12f);
+        using var cuda = LoadBf16(f, cfg);
+        int[] dec = Decode(c, 6);
+        int rows = c.L + dec.Length;
+        // Operating point (mag 0.03): gated at 3x the measured BF16 floor.
+        using (var ad = OlalaLoraTestSupport.Build(cfg, rank: 8, alpha: 16, seed: 12, mag: 0.03f))
+        {
+            float[] want = CpuMerged(f, cfg, ad, c.Ids, dec, c.Vocab);
+            var (kl, ab) = Compare("BF16+LoRA (mag 0.03) vs CPU merged", want, CudaWith(cuda, ad, c.Ids, dec, c.Vocab), rows, c.Vocab);
+            Assert.True(kl < Bf16KlGate, $"BF16-arm KL {kl:E3} (gate {Bf16KlGate:E2} = 3x the BF16 floor)");
+            Assert.True(ab < Bf16AbsGate, $"BF16-arm |dlogit| {ab:E3} (gate {Bf16AbsGate:E2})");
+        }
+        // Strong adapter (mag 0.12): printed measurement + gross-break sanity bound only.
+        using (var ad = OlalaLoraTestSupport.Build(cfg, rank: 8, alpha: 16, seed: 12, mag: 0.12f))
+        {
+            float[] want = CpuMerged(f, cfg, ad, c.Ids, dec, c.Vocab);
+            float[] got = CudaWith(cuda, ad, c.Ids, dec, c.Vocab);
+            Assert.All(got, v => Assert.True(float.IsFinite(v), "non-finite logit"));
+            var (kl, ab) = Compare("BF16+LoRA (mag 0.12, measurement) vs CPU merged", want, got, rows, c.Vocab);
+            Assert.True(kl < Bf16StrongKlSanity && ab < Bf16StrongAbsSanity, $"BF16 strong-adapter sanity: KL {kl:E3}, |dlogit| {ab:E3}");
+        }
+    }
+
+    /// <summary>Can the BF16 operating-point gate fail? Mutants on the BF16 arm at mag 0.03 (the result of this probe is recorded in the PR body).</summary>
+    [SkippableTheory]
+    [InlineData("ScaleX2", null)]
+    [InlineData("SkipSite", "ssm_in")]
+    [InlineData("SkipSite", "attn_output")]
+    [InlineData("SkipSite", "ffn_up_exps.*")]
+    public void Bf16OperatingPointGate_Mutants(string mutantName, string? site)
+    {
+        RequireTiny(out var c);
+        var (f, cfg) = OpenTiny();
+        using var _ = f;
+        using var ad = OlalaLoraTestSupport.Build(cfg, rank: 8, alpha: 16, seed: 12, mag: 0.03f);
+        using var ad2 = OlalaLoraTestSupport.Build(cfg, rank: 8, alpha: 32, seed: 12, mag: 0.03f);   // same factors, scale x2
         using var cuda = LoadBf16(f, cfg);
         int[] dec = Decode(c, 6);
         float[] want = CpuMerged(f, cfg, ad, c.Ids, dec, c.Vocab);
-        float[] got = CudaWith(cuda, ad, c.Ids, dec, c.Vocab);
-        var (kl, ab) = Compare("BF16+LoRA vs CPU merged", want, got, c.L + dec.Length, c.Vocab);
-        Assert.True(kl < Bf16KlGate, $"BF16-arm KL {kl:E3}");
-        Assert.True(ab < Bf16AbsGate, $"BF16-arm |dlogit| {ab:E3}");
+        float[] got;
+        if (mutantName == "ScaleX2") got = CudaWith(cuda, ad2, c.Ids, dec, c.Vocab);
+        else { cuda.LoraMutant = Enum.Parse<CudaOlalaLoraMutant>(mutantName); cuda.LoraMutantSite = site; got = CudaWith(cuda, ad, c.Ids, dec, c.Vocab); }
+        var (kl, ab) = Compare($"BF16 mutant {mutantName} {site}", want, got, c.L + dec.Length, c.Vocab);
+        Assert.True(kl > Bf16KlGate || ab > Bf16AbsGate, $"mutant {mutantName} {site} SURVIVED the BF16 operating-point gate (KL {kl:E2}, |dlogit| {ab:E2})");
     }
 
     /// <summary>Each site alone (router, shared, routed experts, every dense projection): parity with the CPU merged forward AND proof that the site is observable.</summary>
@@ -365,7 +418,7 @@ public sealed class CudaOlalaLoraTests
         ctl.LoraTmpModeOverride = 2;
         var (klTrunc, abTrunc) = Compare("BF16 truncating tmp (mutant)", want, CudaWith(ctl, ad, c.Ids, dec, c.Vocab), rows, c.Vocab);
         Assert.True(klTrunc > ControlKlGate || abTrunc > ControlAbsGate, "the truncating tmp mutant must break the float-level gate");
-        Assert.True(klRne < Bf16KlGate, $"BF16 RNE tmp KL {klRne:E3}");
+        Assert.True(klRne < Bf16TmpKlGate, $"BF16 RNE tmp KL {klRne:E3}");
         Assert.True(klRne < klTrunc, $"RNE tmp ({klRne:E2}) must be strictly better than truncation ({klTrunc:E2}); equal means the rounding mode is not being applied");
     }
 
