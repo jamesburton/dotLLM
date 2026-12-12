@@ -423,8 +423,18 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
 
     private static void Barrier(nint cmd) => KernelSupport.ComputeToComputeBarrier(cmd);
 
+    /// <summary>True when documents can start at any row of the packed Q / K / V tensors: descriptor offsets of the per-document flash slices (<c>start * rowBytes</c>) must be multiples of 256.</summary>
+    internal static bool PackSlicesAligned(int numHeads, int numKvHeads, int headDim)
+        => ((long)numHeads * headDim * sizeof(ushort)) % 256 == 0 && ((long)numKvHeads * headDim * sizeof(ushort)) % 256 == 0;
+
     private void RunPack(IReadOnlyList<int[]> docs, int from, int count, Span<float> output, bool raw, ILoraAdapter? adapter = null)
     {
+        if (count > 1 && !PackSlicesAligned(_nh, _nkv, _hd))
+        {
+            // Unaligned Q / K / V row size: one document per forward (pooled output: one row per document).
+            for (int i = 0; i < count; i++) RunPack(docs, from + i, 1, output[(i * _h)..], raw, adapter);
+            return;
+        }
         int h = _h, nh = _nh, nkv = _nkv, hd = _hd;
         int total = 0;
         for (int i = 0; i < count; i++) total += docs[from + i].Length;

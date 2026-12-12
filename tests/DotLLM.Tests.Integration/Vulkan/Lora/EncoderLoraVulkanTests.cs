@@ -179,6 +179,15 @@ public sealed class EncoderLoraVulkanTests : IDisposable
             p.Lora.Mut = mut;
             try
             {
+                if (mut == EncoderLoraVk.Mutant.SwapQk && flavour == nameof(SyntheticEncoderGguf.GemmaEmbedding))
+                {
+                    // GQA: q_proj is [h, nh*hd] and k_proj [h, nkv*hd], so swapping them is a shape the Vulkan hook refuses by name (the guard is correct): assert that exact refusal, not a number.
+                    var ex = Assert.Throws<InvalidOperationException>(() => Hidden(p.Vk, H, Docs[0], adapter));
+                    Assert.Contains("'k_proj'", ex.Message, StringComparison.Ordinal);
+                    Assert.Contains("the base projection is", ex.Message, StringComparison.Ordinal);
+                    _out.WriteLine($"{flavour} mutant {mut}: refused by the shape guard ({ex.Message})");
+                    continue;
+                }
                 double bad = Worst(t => Hidden(p.Vk, H, t, adapter), want);
                 _out.WriteLine($"{flavour} mutant {mut}: relL2 {bad:E2} (unmutated {good:E2})");
                 Assert.True(bad > 0.02 && bad > 5 * good, $"mutant {mut} was NOT detected: relL2 {bad:E2} vs unmutated {good:E2}");
@@ -233,6 +242,40 @@ public sealed class EncoderLoraVulkanTests : IDisposable
             Assert.True(cosBase < 0.999, $"doc {i}: the adapter did not change the pooled embedding (cosine {cosBase:F6})");
         }
     }
+
+    /// <summary>
+    /// Regression (found by #2202's pooled-batch test, but independent of LoRA): the packed forward slices Q/K/V per document at <c>start * rowBytes</c> and Vulkan descriptor offsets must be
+    /// multiples of 256, so a hidden size whose F16 row is not a multiple of 256 bytes (the 64-wide fixtures: 128 B rows; a 312-wide BERT: 624 B) threw "Descriptor offsets must be multiples of 256"
+    /// for any pooled batch of two or more documents, with NO adapter. Such models now run one document per forward. Compares the Vulkan pooled embedding with the CPU one, no adapter.
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(Flavours))]
+    public void PooledBatch_WithoutAnAdapter_OnAnUnalignedRowWidth_MatchesCpu(string flavour)
+    {
+        var d = DimsOf(flavour);
+        Assert.False(VulkanBertEncoderModel.PackSlicesAligned(H), "the fixture must have an unaligned F16 row (hidden * 2 bytes not a multiple of 256) for this regression to bite");
+        var p = Load(d);
+        var pooling = PoolingType.Mean;
+        var vk = new float[Docs.Length][];
+        var cpu = new float[Docs.Length][];
+        p.Vk.ForwardHiddenForPooling(Docs, pooling, (i, rows) => vk[i] = Pool(rows, pooling), 0);
+        p.Cpu.ForwardHiddenForPooling(Docs, pooling, (i, rows) => cpu[i] = Pool(rows, pooling), 0);
+        for (int i = 0; i < Docs.Length; i++)
+        {
+            double cos = Cosine(vk[i], cpu[i]);
+            _out.WriteLine($"{flavour} doc {i}: pooled cosine to cpu {cos:F6}");
+            Assert.True(cos > 0.999, $"doc {i}: cosine {cos:F6}");
+        }
+    }
+
+    [Theory]
+    [InlineData(64, false)]
+    [InlineData(128, true)]
+    [InlineData(312, false)]
+    [InlineData(384, true)]
+    [InlineData(768, true)]
+    public void PackSlicesAligned_RequiresF16RowsToBeAMultipleOf256Bytes(int hidden, bool aligned)
+        => Assert.Equal(aligned, VulkanBertEncoderModel.PackSlicesAligned(hidden));
 
     private static float[] Pool(ReadOnlySpan<float> rows, PoolingType pooling)
     {

@@ -581,8 +581,27 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
         _moeCombine!.Record(cmd, [outB.Handle, inv.Handle, wts.Handle, _tmp.Handle], [(uint)(total * h), (uint)h, (uint)k], (uint)(((long)total * h + 255) / 256));
     }
 
+    /// <summary>
+    /// True when a document can start at any row of the packed [rows, hidden] F16 tensors: the per-document flash slices bind descriptor ranges at <c>start * rowBytes</c>, and Vulkan
+    /// descriptor offsets must be multiples of 256 (<c>minStorageBufferOffsetAlignment</c>, enforced by <c>DescriptorSetCache</c>). A hidden size whose row is not a multiple of 256 bytes
+    /// (e.g. 312 wide at F16) cannot be sliced at arbitrary rows, so such a model runs one document per forward (document 0 starts at offset 0).
+    /// </summary>
+    internal static bool PackSlicesAligned(int hiddenSize) => ((long)hiddenSize * sizeof(ushort)) % 256 == 0;
+
     private void RunPack(IReadOnlyList<int[]> docs, int from, int count, PoolMode mode, Span<float> output, ILoraAdapter? adapter = null)
     {
+        if (count > 1 && !PackSlicesAligned(Config.HiddenSize) && !PackLeakMutant)
+        {
+            // Unaligned row size: a pack would slice at an unaligned descriptor offset. One document per forward; same output layout (pooled: one row per document; All: concatenated rows).
+            int h0 = Config.HiddenSize, rowOff = 0;
+            for (int i = 0; i < count; i++)
+            {
+                int len = docs[from + i].Length;
+                RunPack(docs, from + i, 1, mode, mode == PoolMode.All ? output[(rowOff * h0)..] : output[(i * h0)..], adapter);
+                rowOff += len;
+            }
+            return;
+        }
         int h = Config.HiddenSize, ff = Config.IntermediateSize, nh = Config.NumAttentionHeads, hd = Config.HeadDim;
         int total = 0;
         for (int i = 0; i < count; i++) total += docs[from + i].Length;
