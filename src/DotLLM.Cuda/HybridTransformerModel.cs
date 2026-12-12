@@ -1314,13 +1314,11 @@ public sealed unsafe class HybridTransformerModel : IModel
     {
         if (_cudaLora is null)
             return;
-        if (!_cudaLora.TryGet(layer, proj, out nint aF16, out nint bF16, out int inputDim, out int outputDim))
+        if (!_cudaLora.TryGet(layer, proj, out nint aF16, out nint bF16, out int inputDim, out int outputDim, out int rank, out float scale))
             return;
 
-        int rank = _cudaLora.Rank;
         // No rank cap (#2143): LoraTmp was grown to this adapter's rank when it was staged (EnsureLoraRank).
 
-        float scale = _cudaLora.Scale;
         nint tmp = _gpuState.LoraTmp;  // [seqLen, LoraRankCapacity >= rank] FP16
         nint s = _stream.Handle;
         nint cublasH = _cublas.Handle;

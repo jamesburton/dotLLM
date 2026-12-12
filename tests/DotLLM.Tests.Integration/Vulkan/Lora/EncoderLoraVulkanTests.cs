@@ -130,6 +130,23 @@ public sealed class EncoderLoraVulkanTests : IDisposable
 
     [SkippableTheory]
     [MemberData(nameof(Flavours))]
+    public void VulkanMixedRankAdapter_MatchesThePerSiteMergedWeights_AndNotTheUniformMerge(string flavour)
+    {
+        var d = DimsOf(flavour);
+        var plain = Load(d);
+        using var adapter = SyntheticEncoderGguf.BuildAdapter(d, 9, alpha: 10f, seed: 33u,
+            siteRankOf: (layer, proj) => proj switch { "q_proj" => 2, "down_proj" when layer == 1 => 9, _ => 5 });
+        var merged = Load(d, SyntheticEncoderGguf.MergeTransform(adapter, d));
+        var wrong = Load(d, SyntheticEncoderGguf.MergeTransform(adapter, d, perSite: false));
+        double vsMerged = Worst(t => Hidden(plain.Vk, H, t, adapter), t => Hidden(merged.Vk, H, t, null));
+        double vsWrong = Worst(t => Hidden(plain.Vk, H, t, adapter), t => Hidden(wrong.Vk, H, t, null));
+        _out.WriteLine($"{flavour} mixed rank: adapted vk vs per-site merged {vsMerged:E2}; vs uniform merge {vsWrong:E2}");
+        Assert.True(vsMerged < 0.02, $"adapted Vulkan vs per-site merged-weights Vulkan relL2 {vsMerged:E2}");
+        Assert.True(vsWrong > 2 * vsMerged && vsWrong > 0.02, $"the uniform merge ({vsWrong:E2}) is not distinguishable from the per-site one ({vsMerged:E2})");
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(Flavours))]
     public void NullAndZeroScaleAdapters_AreBitIdenticalToTheBase_OnVulkan(string flavour)
     {
         var d = DimsOf(flavour);

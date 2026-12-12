@@ -41,6 +41,8 @@ public sealed unsafe partial class CudaOlalaTransformerModel
 {
     private sealed class ExpertTables
     {
+        public int UpRank, DownRank;            // the experts' own rank (#2172): one per (layer, up|down) group; mixed within a group is refused by name
+        public float UpScale, DownScale;
         public nint UpA, UpB, DownA, DownB;     // device arrays of E F16-factor pointers (0 entry = expert not adapted); 0 = no site of that kind in this layer
     }
 
@@ -119,7 +121,7 @@ public sealed unsafe partial class CudaOlalaTransformerModel
         // Admission (CLAUDE.md rule 2 spirit): the F16 factors must fit free VRAM next to the resident weights; refuse rather than fail mid-copy or spill. The previous adapter,
         // still resident while the new one stages, counts against the free memory (it is freed only after the new one is up).
         long need = 0;
-        foreach (var (_, _, _, w) in adapter.EnumerateWeights()!) need += ((long)w.InputDim + w.OutputDim) * adapter.Rank * sizeof(ushort);
+        foreach (var (_, _, _, w) in adapter.EnumerateWeights()!) need += ((long)w.InputDim + w.OutputDim) * adapter.RankFor(in w) * sizeof(ushort);
         CudaDriverApi.cuMemGetInfo_v2(out nuint free, out nuint total).ThrowOnError();
         long reserve = 256L << 20;   // scratch growth for the tmp buffer and the pointer tables
         if (need + reserve > (long)free)
@@ -159,12 +161,13 @@ public sealed unsafe partial class CudaOlalaTransformerModel
                 var up = new ulong[2][]; var down = new ulong[2][];
                 for (int i = 0; i < 2; i++) { up[i] = new ulong[e]; down[i] = new ulong[e]; }
                 bool anyUp = false, anyDown = false;
+                int upRank = 0, downRank = 0; float upScale = 0f, downScale = 0f;
                 for (int j = 0; j < e; j++)
                 {
-                    if (staged.TryGet(layer, upNames[j], out nint ua, out nint ub, out _, out _)) { up[0][j] = (ulong)ua; up[1][j] = (ulong)ub; anyUp = true; }
-                    if (staged.TryGet(layer, downNames[j], out nint da, out nint db, out _, out _)) { down[0][j] = (ulong)da; down[1][j] = (ulong)db; anyDown = true; }
+                    if (staged.TryGet(layer, upNames[j], out nint ua, out nint ub, out _, out _, out int ur, out float us)) { RequireUniform(adapter, layer, "up", anyUp, upRank, upScale, ur, us); up[0][j] = (ulong)ua; up[1][j] = (ulong)ub; anyUp = true; upRank = ur; upScale = us; }
+                    if (staged.TryGet(layer, downNames[j], out nint da, out nint db, out _, out _, out int dr, out float ds)) { RequireUniform(adapter, layer, "down", anyDown, downRank, downScale, dr, ds); down[0][j] = (ulong)da; down[1][j] = (ulong)db; anyDown = true; downRank = dr; downScale = ds; }
                 }
-                var t = new ExpertTables();
+                var t = new ExpertTables { UpRank = upRank, UpScale = upScale, DownRank = downRank, DownScale = downScale };
                 result[layer] = t;
                 if (anyUp) { t.UpA = UploadTable(up[0]); t.UpB = UploadTable(up[1]); }
                 if (anyDown) { t.DownA = UploadTable(down[0]); t.DownB = UploadTable(down[1]); }
@@ -172,6 +175,14 @@ public sealed unsafe partial class CudaOlalaTransformerModel
         }
         catch { FreeExpertTables(result); throw; }
         return result;
+    }
+
+    /// <summary>The routed-expert kernels take one rank and scale per (layer, up|down) group: experts of one group at different ranks or scales are refused by name (never run at the wrong scale).</summary>
+    private static void RequireUniform(ILoraAdapter adapter, int layer, string group, bool seen, int rank, float scale, int r, float s)
+    {
+        if (seen && (rank != r || scale != s))
+            throw new DotLLM.Core.Lora.LoraNotSupportedException(
+                $"LoRA adapter '{adapter.Name}': the routed-expert {group} sites of layer {layer} mix rank/scale ({rank}, {scale}) and ({r}, {s}); the Olala CUDA expert kernels take one rank and scale per layer group, so the adapter is refused rather than applied at the wrong scale. Tracked: LoRA-everywhere (#2143).");
     }
 
     private static nint UploadTable(ulong[] table)
@@ -200,9 +211,10 @@ public sealed unsafe partial class CudaOlalaTransformerModel
 
     private bool LoraActive => _lora is not null && _loraWeights is not null && LoraMutant != CudaOlalaLoraMutant.SkipAll;
 
-    private float LoraScale => _loraWeights is null ? 0f : LoraMutant == CudaOlalaLoraMutant.DropScale ? 1f : _loraWeights.Scale;
+    /// <summary>A site's delta scale under the active mutant (the DropScale mutant runs every site at scale 1).</summary>
+    private float SiteScale(float scale) => LoraMutant == CudaOlalaLoraMutant.DropScale ? 1f : scale;
 
-    private int LoraRankA => LoraMutant == CudaOlalaLoraMutant.RankOffByOne && _loraWeights!.Rank > 1 ? _loraWeights.Rank - 1 : _loraWeights!.Rank;
+    private int LoraRankA(int rank) => LoraMutant == CudaOlalaLoraMutant.RankOffByOne && rank > 1 ? rank - 1 : rank;
 
     private int LoraLayerKey(int layer) => LoraMutant == CudaOlalaLoraMutant.WrongLayer ? (layer + 1) % _blocks.Length : layer;
 
@@ -210,20 +222,21 @@ public sealed unsafe partial class CudaOlalaTransformerModel
         => pattern is not null && (pattern.EndsWith('*') ? site.StartsWith(pattern.AsSpan(0, pattern.Length - 1), StringComparison.Ordinal) : site == pattern);
 
     /// <summary>The device factors of (<paramref name="layer"/>, <paramref name="site"/>) when the active adapter targets it with a non-zero scale.</summary>
-    private bool TryLoraSite(int layer, string site, int inDim, int outDim, out nint a, out nint b)
+    private bool TryLoraSite(int layer, string site, int inDim, int outDim, out nint a, out nint b, out int rank, out float scale)
     {
-        a = b = 0;
-        if (!LoraActive || LoraScale == 0f) return false;   // scale 0: every launch is skipped, the logits stay bit-identical
+        a = b = 0; rank = 0; scale = 0f;
+        if (!LoraActive) return false;
         if (LoraMutant == CudaOlalaLoraMutant.SkipSite && SiteMatches(site, LoraMutantSite)) return false;
-        if (!_loraWeights!.TryGet(LoraLayerKey(layer), site, out a, out b, out int wIn, out int wOut)) return false;
+        if (!_loraWeights!.TryGet(LoraLayerKey(layer), site, out a, out b, out int wIn, out int wOut, out rank, out scale)) return false;
+        scale = SiteScale(scale);
+        if (scale == 0f) { a = b = 0; return false; }   // scale 0: every launch is skipped, the logits stay bit-identical
         // The WrongLayer mutant may point at a layer whose site has other dimensions (attn_output differs between M and V layers): skip it rather than read past the factor buffers.
         if (wIn != inDim || wOut != outDim) { a = b = 0; return false; }
         return true;
     }
 
-    private nint LoraTmpBuffer(long rows)
+    private nint LoraTmpBuffer(long rows, int rank)
     {
-        int rank = _loraWeights!.Rank;
         long bytes = rows * rank * (LoraTmpMode == 0 ? 4 : 2);
         return Scratch("lora_tmp", bytes);
     }
@@ -231,15 +244,15 @@ public sealed unsafe partial class CudaOlalaTransformerModel
     /// <summary><c>y = epi(y + scale (x B^T) A^T)</c> when the active adapter targets (layer, site); false when it does not (the caller then keeps the fused base epilogue).</summary>
     private bool LoraDelta(int layer, string site, int inDim, int outDim, nint x, nint y, int rows, bool relu2 = false)
     {
-        if (!TryLoraSite(layer, site, inDim, outDim, out nint a, out nint b)) return false;
-        int rank = _loraWeights!.Rank, mode = LoraTmpMode;
-        nint tmp = LoraTmpBuffer(rows);
+        if (!TryLoraSite(layer, site, inDim, outDim, out nint a, out nint b, out int rank, out float scale)) return false;
+        int mode = LoraTmpMode;
+        nint tmp = LoraTmpBuffer(rows, rank);
         int passes = LoraMutant == CudaOlalaLoraMutant.ApplyTwice ? 2 : 1;
         for (int p = 0; p < passes; p++)
-            _k.LoraDelta(x, b, a, tmp, y, rows, inDim, outDim, rank, LoraScale, mode, relu2, _stream.Handle, LoraRankA);
+            _k.LoraDelta(x, b, a, tmp, y, rows, inDim, outDim, rank, scale, mode, relu2, _stream.Handle, LoraRankA(rank));
         return true;
     }
 
     private ExpertTables? LoraExpertTables(int layer)
-        => LoraActive && LoraScale != 0f && _loraExperts is not null && _loraExperts.TryGetValue(LoraLayerKey(layer), out var t) ? t : null;
+        => LoraActive && _loraExperts is not null && _loraExperts.TryGetValue(LoraLayerKey(layer), out var t) ? t : null;
 }

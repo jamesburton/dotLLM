@@ -107,6 +107,28 @@ public sealed class EncoderLoraTests : IDisposable
     }
 
     /// <summary>
+    /// Per-site rank and scale (#2172) on the encoder hosts: sites of ranks 2 / 5 / 9 with their own llama.cpp scales (alpha / site rank) must match the merged-weights oracle built from each
+    /// site's own rank and scale. The wrong merge (every site at the adapter-level rank and scale) must be visibly different, or the fixture could not tell the two apart.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Flavours))]
+    public void MixedRankAdapter_MatchesThePerSiteMergedOracle_AndNotTheUniformOne(string flavour)
+    {
+        var d = DimsOf(flavour);
+        using var adapter = SyntheticEncoderGguf.BuildAdapter(d, 9, alpha: 10f, seed: 33u,
+            siteRankOf: (layer, proj) => proj switch { "q_proj" => 2, "down_proj" when layer == 1 => 9, _ => 5 });
+        Assert.Equal(9, adapter.Rank);
+        var merged = (IEmbeddingModel)Load(d, SyntheticEncoderGguf.MergeTransform(adapter, d));
+        var wrongMerge = (IEmbeddingModel)Load(d, SyntheticEncoderGguf.MergeTransform(adapter, d, perSite: false));
+        var model = (IEmbeddingModel)Load(d);
+        double err = Docs.Max(doc => RelL2(Hidden(model, doc, adapter), Hidden(merged, doc, null)));
+        double wrong = Docs.Max(doc => RelL2(Hidden(model, doc, adapter), Hidden(wrongMerge, doc, null)));
+        _out.WriteLine($"{flavour} mixed rank: adapted vs per-site merged {err:E2}; adapted vs uniform (wrong) merge {wrong:E2}");
+        Assert.True(err < 5e-6, $"{flavour}: adapted vs per-site merged relL2 {err:E2}");
+        Assert.True(wrong > 1e-3, $"{flavour}: the uniform merge is indistinguishable from the per-site one (relL2 {wrong:E2}); the fixture proves nothing");
+    }
+
+    /// <summary>
     /// Every hook class has a mutant (a deliberately wrong hook) that the merged-weights comparison must detect: the same assertion that passes on the real hooks has to FAIL on each defect.
     /// </summary>
     [Theory]

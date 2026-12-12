@@ -181,7 +181,8 @@ public static class SyntheticEncoderGguf
     /// <param name="factorScale">Magnitude of the A / B factors.</param>
     /// <param name="sites">Restrict to these projection names (default: all).</param>
     /// <param name="name">Adapter name.</param>
-    public static unsafe LoraAdapter BuildAdapter(Dims d, int rank, float alpha, uint seed, float factorScale = 0.2f, IReadOnlyCollection<string>? sites = null, string name = "enc-lora")
+    /// <param name="siteRankOf">Optional per-site rank (layer, proj); the sites that differ from <c>rank</c> (the adapter maximum) carry their own rank and scale alpha / rank (#2172).</param>
+    public static unsafe LoraAdapter BuildAdapter(Dims d, int rank, float alpha, uint seed, float factorScale = 0.2f, IReadOnlyCollection<string>? sites = null, string name = "enc-lora", Func<int, string, int>? siteRankOf = null)
     {
         var rng = new SyntheticGemma4Gguf.Xorshift(seed);
         var all = Sites(d);
@@ -190,10 +191,13 @@ public static class SyntheticEncoderGguf
         for (int l = 0; l < Layers; l++)
             foreach (var (proj, inDim, outDim) in chosen)
             {
-                nint b = LoraAdapter.AllocAligned((long)rank * inDim), a = LoraAdapter.AllocAligned((long)outDim * rank);
-                for (long i = 0; i < (long)rank * inDim; i++) ((float*)b)[i] = rng.NextSigned(factorScale);
-                for (long i = 0; i < (long)outDim * rank; i++) ((float*)a)[i] = rng.NextSigned(factorScale);
-                adapter.AddLayerWeights(l, proj, new LoraLayerWeights(a, b, inDim, outDim));
+                // A site of another rank (#2172) carries its own rank and the llama.cpp scale alpha / its rank; <paramref name="rank"/> is then the adapter maximum.
+                int sr = siteRankOf?.Invoke(l, proj) ?? rank;
+                nint b = LoraAdapter.AllocAligned((long)sr * inDim), a = LoraAdapter.AllocAligned((long)outDim * sr);
+                for (long i = 0; i < (long)sr * inDim; i++) ((float*)b)[i] = rng.NextSigned(factorScale);
+                for (long i = 0; i < (long)outDim * sr; i++) ((float*)a)[i] = rng.NextSigned(factorScale);
+                adapter.AddLayerWeights(l, proj, sr == rank ? new LoraLayerWeights(a, b, inDim, outDim)
+                    : new LoraLayerWeights(a, b, inDim, outDim, SiteRank: sr, SiteScale: alpha / sr));
             }
         return adapter;
     }
@@ -205,7 +209,8 @@ public static class SyntheticEncoderGguf
     /// <param name="adapter">An F32 adapter (<see cref="BuildAdapter"/>).</param>
     /// <param name="d">Flavour.</param>
     /// <param name="layerOffset">Applies layer L's factors to layer L + this (a deliberately wrong merge for oracle-sensitivity checks); 0 = correct.</param>
-    public static unsafe Func<string, float[], float[]> MergeTransform(ILoraAdapter adapter, Dims d, int layerOffset = 0)
+    /// <param name="perSite">False = the deliberately wrong merge: every site at the adapter-level scale alpha / rank.</param>
+    public static unsafe Func<string, float[], float[]> MergeTransform(ILoraAdapter adapter, Dims d, int layerOffset = 0, bool perSite = true)
     {
         return (name, w) =>
         {
@@ -221,13 +226,14 @@ public static class SyntheticEncoderGguf
             };
             if (projs is null) return w;
             var merged = (float[])w.Clone();
-            double scale = (double)adapter.Alpha / adapter.Rank;
             int rowBase = 0;
             foreach (string proj in projs)
             {
                 var lw = adapter.GetLayerWeights(layer + layerOffset, proj);
                 if (lw is not { } f) { rowBase += Hidden; continue; }   // a missing fused-qkv third still occupies its rows
-                int r = adapter.Rank, inDim = f.InputDim, outDim = f.OutputDim;
+                // Per-site rank and scale (#2172); perSite=false is the deliberately wrong merge (every site at the adapter-level scale; the rank is the buffer stride, so it stays the site's) for oracle-sensitivity checks.
+                int r = adapter.RankFor(in f), inDim = f.InputDim, outDim = f.OutputDim;
+                double scale = perSite ? adapter.ScaleFor(in f) : (double)adapter.Alpha / adapter.Rank;
                 float* A = (float*)f.AHandle, B = (float*)f.BHandle;
                 for (int o = 0; o < outDim; o++)
                     for (int i = 0; i < inDim; i++)

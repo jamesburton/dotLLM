@@ -18,6 +18,10 @@ public sealed class ScaledLoraAdapter(ILoraAdapter inner, float weight) : ILoraA
     /// <inheritdoc/>
     public float Alpha => inner.Alpha * weight;
     /// <inheritdoc/>
+    public int RankFor(in LoraLayerWeights w) => inner.RankFor(in w);
+    /// <inheritdoc/>
+    public float ScaleFor(in LoraLayerWeights w) => inner.ScaleFor(in w) * weight;
+    /// <inheritdoc/>
     public IReadOnlyList<string> TargetModules => inner.TargetModules;
     /// <inheritdoc/>
     public LoraLayerWeights? GetLayerWeights(int layerIndex, string projName, LoraRegion region = LoraRegion.Any) => inner.GetLayerWeights(layerIndex, projName, region);
