@@ -331,4 +331,101 @@ public sealed unsafe class Qwen4ExpPleTests
         }
         finally { pin.Free(); }
     }
+
+    // ── BF16-residual entry (#2228) ─────────────────────────────────────────
+
+    /// <summary>Independent round-to-nearest-even F32 -> BF16 bits (the oracle for the branch's own rounding).</summary>
+    private static ushort Bf16Bits(float f)
+    {
+        uint u = BitConverter.SingleToUInt32Bits(f);
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        return (ushort)(u >> 16);
+    }
+
+    private static float FromBf16(ushort b) => BitConverter.Int32BitsToSingle(b << 16);
+
+    /// <summary>
+    /// The BF16 entry widens, adds in F32 and rounds once, so it is bit-identical to widening the BF16 residual, running the F32 <c>Apply</c> and rounding the result
+    /// (whole sequence, and chunked with carried state). Data-dependent: the fixture's F32 sums must NOT already be BF16 values, or round-to-nearest vs
+    /// truncation (and a per-add BF16 round) would be unobservable.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void ApplyBf16_IsBitIdentical_ToWidenApplyRound(int chunk)
+    {
+        var (branch, pin) = BuildBranch();
+        try
+        {
+            var ids = ToInts(Fx.I64("ids"));
+            int row = _s * _h;
+            var res = Fx.F32("residual");
+            var bits = res.Select(Bf16Bits).ToArray();
+            int step = chunk == 0 ? ids.Length : chunk;
+
+            // Reference: widen -> F32 Apply -> round, same chunking.
+            var f32 = bits.Select(FromBf16).ToArray();
+            var st = branch.CreateState();
+            for (int i = 0; i < ids.Length; i += step)
+            {
+                int n = Math.Min(step, ids.Length - i);
+                branch.Apply(ids.AsSpan(i, n), st, f32.AsSpan(i * row, n * row));
+            }
+            var want = f32.Select(Bf16Bits).ToArray();
+
+            var got = (ushort[])bits.Clone();
+            var st2 = branch.CreateState();
+            for (int i = 0; i < ids.Length; i += step)
+            {
+                int n = Math.Min(step, ids.Length - i);
+                branch.ApplyBf16(ids.AsSpan(i, n), st2, got.AsSpan(i * row, n * row));
+            }
+            Assert.Equal(want, got);
+
+            // Observability: the F32 sums are mostly off the BF16 grid (truncation / per-add rounding would differ), and the branch moved the residual.
+            int inexact = 0, moved = 0;
+            for (int i = 0; i < f32.Length; i++) { if (want[i] != bits[i]) moved++; if ((BitConverter.SingleToUInt32Bits(f32[i]) & 0xFFFFu) != 0) inexact++; }
+            Assert.True(inexact > f32.Length / 4, $"only {inexact}/{f32.Length} F32 sums are off the BF16 grid: the rounding mode is unobservable");
+            Assert.True(moved > f32.Length / 2, "the branch barely moved the BF16 residual");
+        }
+        finally { pin.Free(); }
+    }
+
+    /// <summary>
+    /// Against the F32 path on the UNROUNDED residual (what the CPU model computes), the BF16 entry differs by BF16 rounding of the residual it reads and of the sum it writes
+    /// (each at most 2^-9 relative) and by the rounded query's effect on the gate. The gate is <c>sigmoid(sign(g) sqrt|g|)</c>, whose slope blows up as g -> 0, so a 2^-9 query
+    /// perturbation is amplified there (measured 1.9x the plain 2^-8 element bound at some elements); the contract is therefore stated in the L2 sense: relL2 of the whole
+    /// residual within 2^-8 (two roundings), and relL2 of the branch's own contribution (gated + conv) within 2^-5 (gate amplification, still a small perturbation of the contribution).
+    /// </summary>
+    [Fact]
+    public void ApplyBf16_VsF32OnUnroundedResidual_WithinBf16RoundingBound()
+    {
+        var (branch, pin) = BuildBranch();
+        try
+        {
+            var ids = ToInts(Fx.I64("ids"));
+            var res = Fx.F32("residual");
+            var f32 = (float[])res.Clone();
+            branch.Apply(ids, branch.CreateState(), f32);
+            var bf = res.Select(Bf16Bits).ToArray();
+            branch.ApplyBf16(ids, branch.CreateState(), bf);
+
+            double numR = 0, denR = 0, numA = 0, denA = 0;
+            for (int i = 0; i < res.Length; i++)
+            {
+                double dR = FromBf16(bf[i]) - f32[i];
+                double added = f32[i] - res[i];
+                double addedBf = FromBf16(bf[i]) - FromBf16(Bf16Bits(res[i]));   // the branch's contribution as the BF16 entry saw it (up to the output rounding)
+                double dA = addedBf - added;
+                numR += dR * dR; denR += (double)f32[i] * f32[i];
+                numA += dA * dA; denA += added * added;
+            }
+            double relR = Math.Sqrt(numR / denR), relA = Math.Sqrt(numA / denA);
+            Assert.True(relR <= Math.Pow(2, -8), $"BF16 entry: residual relL2 {relR:E3} over 2^-8");
+            Assert.True(relA <= Math.Pow(2, -5), $"BF16 entry: branch-contribution relL2 {relA:E3} over 2^-5");
+            Assert.True(relR > 0, "BF16 entry equals the F32 path exactly: the BF16 rounding is unobservable");
+        }
+        finally { pin.Free(); }
+    }
 }

@@ -70,6 +70,11 @@ internal static unsafe class GdnValueHeadLayout
         int dv = g.DInner / nv;
         if (dv != dk)
             throw new NotSupportedException($"PEFT Gated-DeltaNet adapters need key and value head dims to match (key {dk}, value {dv}).");
+        if (config.GdnValueHeadsHfGrouped && nk != nv)
+            throw new NotSupportedException(
+                $"PEFT adapter targets Gated-DeltaNet site '{proj}' (layer {layer}), but this model's GDN weights come from the safetensors / Mach1 loader, which keeps the Hugging Face grouped value-head order "
+                + $"while the recurrence consumes the tiled order (NKHead {nk} != NVHead {nv}): the base weights themselves are inconsistent on that path, so an adapter cannot be applied correctly. "
+                + "Use the GGUF of the model (converted by llama.cpp, which tiles the value heads); tracked in #2196.");
         int r = nv / nk;
         int hidden = config.HiddenSize;
         int vDim = nv * dv;

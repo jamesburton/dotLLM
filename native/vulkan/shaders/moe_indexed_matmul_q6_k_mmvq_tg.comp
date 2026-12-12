@@ -1,0 +1,172 @@
+#version 450
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_EXT_control_flow_attributes    : require
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+// MoE INDEXED Q6_K MMVQ, TOKEN-GROUPED variant (#2239 multi-row experts) for 2..8-row (MTP verify) steps.
+//
+//   y[n, m] = sum_k dequant(bank[indices[n], m, k]) * x[n / xDiv, k]
+//
+// moe_indexed_matmul_q6_k_mmvq_mr.comp reads an expert's weights once per expanded row n, so two tokens that route to the same expert
+// stream its weights twice. Here the workgroup of the FIRST expanded row that selects an expert (the "leader") produces the output of EVERY
+// expanded row that selects that expert: it decodes each weight block once and dots it with up to MAXT activation rows. Workgroups of the
+// other rows exit after the leader test. The leader test is a 2x32-lane ballot over the <= 64 expert ids (no extra pass, no extra barrier).
+// Every row's arithmetic and accumulation order are the same as the multi-row kernel's (same lane layout, same per-block expression, same
+// subgroupAdd), so a row's value does not depend on which other rows share its expert.
+// Rows sharing an expert beyond MAXT are served by further passes over the weights (never happens for top-k ids of <= MAXT tokens).
+// Requires M % NR == 0, N <= 64, and the workgroup to be ONE subgroup (wave32, or wave64 with the upper half inactive).
+// Dispatch: gl_WorkGroupID.x = m0 / NR, gl_WorkGroupID.y = n (same grid as the multi-row kernel).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint NR = 2u;
+layout(constant_id = 1) const uint MAXT = 8u;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufBank { uint  bank[]; }; // Q6_K blob
+layout(set = 0, binding = 1, std430) readonly  buffer BufXq  { uint  xq[]; };      // [xRows * K/4] packed int8 activations
+layout(set = 0, binding = 2, std430) readonly  buffer BufXds { vec2  xds[]; };     // [xRows * K/32] (d_x, s)
+layout(set = 0, binding = 3, std430) readonly  buffer BufIdx  { int   indices[]; };// [N]
+layout(set = 0, binding = 4, std430) writeonly buffer BufY    { float y[]; };      // [N * M]
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint K;             // multiple of 256
+    uint N;             // expanded rows (seqLen * topK), <= 64
+    uint numExperts;
+    uint blocksPerRow;  // K / 256
+    uint xDiv;          // activation row = n / xDiv
+} pc;
+
+const uint Q6K_BLOCK_BYTES = 210u;
+
+int readSByte(uint absByteOff) {
+    uint u = bank[absByteOff >> 2u];
+    uint b = (u >> ((absByteOff & 3u) * 8u)) & 0xFFu;
+    return int(b) - int((b & 0x80u) << 1);
+}
+
+uint read4Bytes(uint absByteOff) {
+    uint idx = absByteOff >> 2u;
+    uint ph  = absByteOff & 3u;
+    uint lo  = bank[idx];
+    if (ph == 0u) return lo;
+    uint hi = bank[idx + 1u];
+    return (lo >> (ph * 8u)) | (hi << ((4u - ph) * 8u));
+}
+
+float readHalf(uint absByteOff) {
+    uint alignedIdx = absByteOff >> 2u;
+    uint byteInWord = absByteOff & 3u;
+    uint u = bank[alignedIdx];
+    uint half16;
+    if (byteInWord <= 2u) {
+        half16 = (u >> (byteInWord * 8u)) & 0xFFFFu;
+    } else {
+        uint uNext = bank[alignedIdx + 1u];
+        half16 = ((u >> 24) & 0xFFu) | ((uNext & 0xFFu) << 8);
+    }
+    return unpackHalf2x16(half16).x;
+}
+
+// Same as moe_indexed_matmul_q6_k_mmvq_mr.comp: 4 signed (q6 - 32) bytes for dp4a.
+uint packQ6Signed(uint ql4, uint qh4, bool useHigh, uint shift) {
+    uint res = 0u;
+    for (uint e = 0u; e < 4u; e++) {
+        uint qlb = (ql4 >> (e * 8u)) & 0xFFu;
+        uint qhb = (qh4 >> (e * 8u)) & 0xFFu;
+        uint nib = useHigh ? ((qlb >> 4u) & 0xFu) : (qlb & 0xFu);
+        uint high2 = (qhb >> shift) & 3u;
+        int q6 = int(nib | (high2 << 4u)) - 32;
+        res |= (uint(q6) & 0xFFu) << (e * 8u);
+    }
+    return res;
+}
+
+void main() {
+    uint m0 = gl_WorkGroupID.x * NR;
+    uint n = gl_WorkGroupID.y;
+    if (m0 >= pc.M || n >= pc.N) return;
+    int expertI = indices[n];
+    uint expert = uint(expertI);
+    if (expert >= pc.numExperts) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    // Leader test + member list: lane l looks at rows l and 32 + l.
+    uint s0 = lane, s1 = lane + 32u;
+    bool hit0 = s0 < pc.N && indices[s0] == expertI;
+    bool hit1 = s1 < pc.N && indices[s1] == expertI;
+    uint mask0 = subgroupBallot(hit0).x;
+    uint mask1 = subgroupBallot(hit1).x;
+    // Not the leader if an earlier row selected the same expert.
+    uint below0 = n >= 32u ? mask0 : (mask0 & ((1u << n) - 1u));
+    uint below1 = n >= 32u ? (mask1 & ((1u << (n - 32u)) - 1u)) : 0u;
+    if ((below0 | below1) != 0u) return;
+
+    uint c     = lane >> 2u;               // chunk 0..7
+    uint q     = lane & 3u;                // quarter 0..3 (8 elements each)
+    uint hf    = c >> 2u;
+    uint group = c & 3u;
+    bool useHigh = (group >= 2u);
+    uint shift   = group * 2u;
+    uint isc     = q >> 1u;
+    uint scIdx   = hf * 8u + isc + 2u * group;
+    uint qlChunkOff = hf * 64u + (group & 1u) * 32u;
+    uint qhChunkOff = hf * 32u;
+    uint rowBytes = pc.blocksPerRow * Q6K_BLOCK_BYTES;
+    uint rowByteBase0 = (expert * pc.M + m0) * rowBytes;
+
+    // Remaining member rows (the leader is the lowest set bit).
+    uint rem0 = mask0, rem1 = mask1;
+    while ((rem0 | rem1) != 0u) {
+        uint rows[MAXT];
+        uint cnt = 0u;
+        [[unroll]] for (uint t = 0u; t < MAXT; ++t) {
+            rows[t] = 0u;
+            if (rem0 != 0u) { uint b = uint(findLSB(rem0)); rows[t] = b; rem0 &= rem0 - 1u; cnt = t + 1u; }
+            else if (rem1 != 0u) { uint b = uint(findLSB(rem1)); rows[t] = 32u + b; rem1 &= rem1 - 1u; cnt = t + 1u; }
+        }
+
+        float acc[MAXT][NR];
+        [[unroll]] for (uint t = 0u; t < MAXT; ++t)
+            [[unroll]] for (uint r = 0u; r < NR; ++r) acc[t][r] = 0.0;
+
+        for (uint b = 0u; b < pc.blocksPerRow; b++) {
+            uint w0[NR], w1[NR];
+            float dsc[NR];
+            [[unroll]] for (uint r = 0u; r < NR; ++r) {
+                uint blockByteBase = rowByteBase0 + r * rowBytes + b * Q6K_BLOCK_BYTES;
+                float d  = readHalf(blockByteBase + 208u);
+                float sc = float(readSByte(blockByteBase + 192u + scIdx));
+                dsc[r] = d * sc;
+                uint qlByteBase = blockByteBase + qlChunkOff + q * 8u;
+                uint qhByteBase = blockByteBase + 128u + qhChunkOff + q * 8u;
+                w0[r] = packQ6Signed(read4Bytes(qlByteBase),      read4Bytes(qhByteBase),      useHigh, shift);
+                w1[r] = packQ6Signed(read4Bytes(qlByteBase + 4u), read4Bytes(qhByteBase + 4u), useHigh, shift);
+            }
+            [[unroll]] for (uint t = 0u; t < MAXT; ++t) {
+                if (t < cnt) {
+                    uint xRow = rows[t] / pc.xDiv;
+                    uint xqi = xRow * (pc.K >> 2u) + b * 64u + c * 8u + q * 2u;
+                    int x0 = int(xq[xqi]);
+                    int x1 = int(xq[xqi + 1u]);
+                    float dX = xds[xRow * (pc.K >> 5u) + b * 8u + c].x;
+                    [[unroll]] for (uint r = 0u; r < NR; ++r) {
+                        int dotI = dotPacked4x8AccSatEXT(int(w0[r]), x0, 0);
+                        dotI = dotPacked4x8AccSatEXT(int(w1[r]), x1, dotI);
+                        acc[t][r] += dsc[r] * (dX * float(dotI));
+                    }
+                }
+            }
+        }
+
+        [[unroll]] for (uint t = 0u; t < MAXT; ++t) {
+            if (t < cnt) {
+                [[unroll]] for (uint r = 0u; r < NR; ++r) {
+                    float total = subgroupAdd(acc[t][r]);
+                    if (subgroupElect())
+                        y[rows[t] * pc.M + m0 + r] = total;
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,47 @@
+#version 450
+// qwen4exp n-gram (PLE) row dequant (#2239). The host hashes the token ids and copies ONLY the needed table rows in their packed (quantized) form
+// (llama.cpp's "host get_rows before the graph"); this kernel decodes them on the device into the F32 projection input. One workgroup per gathered row.
+//
+// rows[]: [T * numHeads] packed rows, rowBytes each, row (t * numHeads + h) at byte offset (t * numHeads + h) * rowBytes.
+// kind: 0 = F32, 1 = F16, 2 = BF16, 3 = IQ4_NL (18-byte blocks of 32 elements).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufRows { uint rows[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufEmb  { float emb[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint rowDim;     // elements per row
+    uint rowBytes;
+    uint kind;
+    uint pad;
+} pc;
+
+const int KV[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+
+uint byteAt(uint off) { return (rows[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu; }
+uint halfAt(uint off) { return (rows[off >> 2u] >> ((off & 2u) * 8u)) & 0xFFFFu; }   // 2-aligned
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint rowOff = r * pc.rowBytes;   // < 2^32: 2048 rows x 16 heads x 72 B
+    for (uint e = tid; e < pc.rowDim; e += 128u) {
+        float val;
+        if (pc.kind == 3u) {
+            uint boff = rowOff + (e >> 5u) * 18u;
+            uint i = e & 31u;
+            float d = unpackHalf2x16(halfAt(boff)).x;
+            uint q = byteAt(boff + 2u + (i & 15u));
+            q = (i < 16u) ? (q & 0xFu) : (q >> 4u);
+            val = d * float(KV[q]);
+        } else if (pc.kind == 1u) {
+            val = unpackHalf2x16(halfAt(rowOff + e * 2u)).x;
+        } else if (pc.kind == 2u) {
+            val = uintBitsToFloat(halfAt(rowOff + e * 2u) << 16u);
+        } else {
+            val = uintBitsToFloat(rows[(rowOff >> 2u) + e]);
+        }
+        emb[r * pc.rowDim + e] = val;
+    }
+}

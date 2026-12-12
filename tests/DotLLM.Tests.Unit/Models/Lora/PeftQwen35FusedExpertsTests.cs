@@ -122,6 +122,32 @@ public sealed unsafe class PeftQwen35FusedExpertsTests : IDisposable
         }
     }
 
+    /// <summary>peft saves target_parameters as typed and matches by exact name or dotted suffix (tuners_utils.py): the short names its docs use must load.</summary>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void ShortTargetParameters_AsPeftDocumentsThem_Load(bool withConfig, bool gateUpInner)
+    {
+        string[] declared = ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"];
+        using var a = PeftAdapterLoader.LoadFromDirectory("t", Build(gateUpInner, declared), withConfig ? Config() : null);
+        // Without a config the two pairs of the module identify each other (gate_up.in == down.out, gate_up.out == 2 * down.in), even where hidden 6 < 2 * inter 8 defeats in > out.
+        AssertFactorised(a);
+    }
+
+    [Fact]
+    public void TargetParameters_ThatSelectOnlyTheOtherParameter_AreRefused()
+    {
+        // A pair that the config says is gate_up_proj, while the adapter declares only down_proj for this layer: peft would not have produced it.
+        string[] declared = ["mlp.experts.down_proj"];
+        var e = Assert.Throws<InvalidDataException>(() => PeftAdapterLoader.LoadFromDirectory("t", Build(gateUpInner: true, declared, gateUpOnly: true), Config()));
+        Assert.Contains("selects no", e.Message, StringComparison.Ordinal);
+        // the entry of another layer's module does not select this layer
+        Assert.Throws<InvalidDataException>(() => PeftAdapterLoader.LoadFromDirectory("t",
+            Build(gateUpInner: true, ["model.language_model.layers.7.mlp.experts.gate_up_proj", "model.language_model.layers.7.mlp.experts.down_proj"]), Config()));
+    }
+
     [Fact]
     public void BaseConfigThatMatchesNeitherParameter_IsRefused()
     {

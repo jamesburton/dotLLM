@@ -144,6 +144,138 @@ public sealed class PrefixCachedSchedulerTests
 
     // ── Helpers ──
 
+    /// <summary>
+    /// Prefix-trie isolation under an adapter (#2143): the trie is keyed by tokens only, so adapter-conditioned KV must never be served to a request without the adapter
+    /// (or the reverse). A base request files its prompt; an adapter request over the SAME prompt neither hits it (no cached tokens, it prefills in full) nor files its own
+    /// KV (a following base request still sees exactly the base entry); the adapter rides every forward of its sequence and no forward of the base one.
+    /// </summary>
+    [Fact]
+    public async Task AdapterRequests_NeverReadOrFeedThePrefixTrie_AndTheBaseEntryIsUntouched()
+    {
+        using var fix = new Fixture(totalBlocks: 256);
+        var prompt = MakePrompt(seed: 7, count: 64);
+        using var adapter = new DotLLM.Core.Lora.LoraAdapter("style", 1, 1f, ["q_proj"]);
+
+        async Task Run(DotLLM.Core.Lora.ILoraAdapter? ad)
+        {
+            var h = fix.Scheduler.Submit(new InferenceRequest { TokenIds = prompt, Options = new InferenceOptions { Temperature = 0f, MaxTokens = 2 }, Adapter = ad });
+            DriveUntilIdle(fix.Scheduler);
+            await h.Completion;
+        }
+
+        await Run(null);                                                   // files the 64-token prompt
+        long prefilled0 = fix.Scheduler.PrefilledPromptTokens, cached0 = fix.Scheduler.CachedPromptTokens;
+        Assert.Equal(64, prefilled0);
+
+        fix.Model.AdaptersSeen.Clear();
+        await Run(adapter);
+        Assert.Equal(prefilled0 + 64, fix.Scheduler.PrefilledPromptTokens);   // the adapter request prefilled all 64 tokens itself
+        Assert.Equal(cached0, fix.Scheduler.CachedPromptTokens);              // and was served nothing from the trie
+        Assert.NotEmpty(fix.Model.AdaptersSeen);
+        Assert.All(fix.Model.AdaptersSeen, a => Assert.Same(adapter, a));     // every forward of the adapter sequence carried it
+
+        long prefilled1 = fix.Scheduler.PrefilledPromptTokens;
+        fix.Model.AdaptersSeen.Clear();
+        await Run(null);                                                   // the base entry is intact: a base request hits it in full
+        Assert.Equal(prefilled1, fix.Scheduler.PrefilledPromptTokens);
+        Assert.Equal(cached0 + 64, fix.Scheduler.CachedPromptTokens);
+        Assert.All(fix.Model.AdaptersSeen, a => Assert.Null(a));              // and carried no adapter
+    }
+
+    /// <summary>
+    /// The other orderings of the same isolation (#2143): the adapter request goes FIRST (so a trie that FILES adapter KV is caught, which the base-first test cannot see), then a
+    /// base request over the same prompt must prefill in full and be served nothing; a second adapter over the same prompt likewise reads neither the first adapter's entries nor
+    /// any other; and only the base request's own entry is ever hit afterwards. Two adapters sharing a prefix never share cache entries.
+    /// </summary>
+    [Fact]
+    public async Task AdapterFirst_BaseAndASecondAdapterOverTheSamePrompt_NeverHitAnAdapterEntry()
+    {
+        using var fix = new Fixture(totalBlocks: 256);
+        var prompt = MakePrompt(seed: 9, count: 64);
+        using var a = new DotLLM.Core.Lora.LoraAdapter("A", 1, 1f, ["q_proj"]);
+        using var b = new DotLLM.Core.Lora.LoraAdapter("B", 1, 1f, ["q_proj"]);
+
+        async Task Run(DotLLM.Core.Lora.ILoraAdapter? ad)
+        {
+            var h = fix.Scheduler.Submit(new InferenceRequest { TokenIds = prompt, Options = new InferenceOptions { Temperature = 0f, MaxTokens = 2 }, Adapter = ad });
+            DriveUntilIdle(fix.Scheduler);
+            await h.Completion;
+        }
+
+        await Run(a);                                                   // adapter A first: must file nothing
+        Assert.Equal(64, fix.Scheduler.PrefilledPromptTokens);
+        await Run(a);                                                   // and a second A request over the same prompt is not served from a trie either
+        Assert.Equal(128, fix.Scheduler.PrefilledPromptTokens);
+        await Run(b);                                                   // adapter B over the same prefix: no entries of A
+        Assert.Equal(192, fix.Scheduler.PrefilledPromptTokens);
+        await Run(null);                                                // base: nothing of A or B in the trie, a full prefill
+        Assert.Equal(256, fix.Scheduler.PrefilledPromptTokens);
+        Assert.Equal(0, fix.Scheduler.CachedPromptTokens);
+        await Run(null);                                                // only now the base entry exists, and only base reads it
+        Assert.Equal(256, fix.Scheduler.PrefilledPromptTokens);
+        Assert.Equal(64, fix.Scheduler.CachedPromptTokens);
+        await Run(b);                                                   // and an adapter still reads nothing from it
+        Assert.Equal(320, fix.Scheduler.PrefilledPromptTokens);
+        Assert.Equal(64, fix.Scheduler.CachedPromptTokens);
+    }
+
+    private static InferenceRequest Req(int[] prompt, DotLLM.Core.Lora.ILoraAdapter? ad, int maxTokens) =>
+        new() { TokenIds = prompt, Options = new InferenceOptions { Temperature = 0f, MaxTokens = maxTokens }, Adapter = ad };
+
+    /// <summary>
+    /// Failure isolation (#2143): an adapter whose forward throws takes down ONLY its own group. A base request and a good adapter batched with it still complete with the
+    /// same tokens they produce alone. Run for a failure in the prefill step and for one that only fails in the decode step (so the batched decode, not the prefill, is
+    /// what isolates it).
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ABadAdapterInABatch_FailsOnlyItsOwnSequences_NotTheBaseOrOtherAdapterRequests(bool failOnlyDecode)
+    {
+        var prompt = MakePrompt(seed: 5, count: 24);
+        using var good = new DotLLM.Core.Lora.LoraAdapter("good", 1, 1f, ["q_proj"]);
+        using var bad = new DotLLM.Core.Lora.LoraAdapter("bad", 1, 1f, ["q_proj"]);
+
+        // Solo references (no failure configured).
+        List<int> soloBase, soloGood;
+        using (var fix = new Fixture(totalBlocks: 256, usePrefixCache: false))
+        {
+            var h1 = fix.Scheduler.Submit(Req(prompt, null, 4)); DriveUntilIdle(fix.Scheduler); soloBase = [.. (await h1.Completion).GeneratedTokenIds];
+            var h2 = fix.Scheduler.Submit(Req(prompt, good, 4)); DriveUntilIdle(fix.Scheduler); soloGood = [.. (await h2.Completion).GeneratedTokenIds];
+        }
+
+        using var mixed = new Fixture(totalBlocks: 256, usePrefixCache: false);
+        mixed.Model.FailAdapter = "bad";
+        mixed.Model.FailOnlyDecode = failOnlyDecode;
+        var hBase = mixed.Scheduler.Submit(Req(prompt, null, 4));
+        var hBad1 = mixed.Scheduler.Submit(Req(prompt, bad, 4));
+        var hGood = mixed.Scheduler.Submit(Req(prompt, good, 4));
+        var hBad2 = mixed.Scheduler.Submit(Req(prompt, bad, 4));
+        DriveUntilIdle(mixed.Scheduler);
+
+        Assert.Equal(soloBase, (await hBase.Completion).GeneratedTokenIds);
+        Assert.Equal(soloGood, (await hGood.Completion).GeneratedTokenIds);
+        var e1 = await Assert.ThrowsAsync<InvalidOperationException>(() => hBad1.Completion);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => hBad2.Completion);
+        Assert.Contains("bad", e1.Message);
+        Assert.True(mixed.Scheduler.IsIdle);
+    }
+
+    /// <summary>A model whose batched forward cannot carry an adapter refuses it at Submit, before it is queued; a base request beside it is unaffected.</summary>
+    [Fact]
+    public async Task AnAdapterTheBatchedForwardCannotCarry_IsRefusedAtSubmit_AndNeverJoinsABatch()
+    {
+        using var fix = new Fixture(totalBlocks: 256, usePrefixCache: false);
+        fix.Model.RefuseBatchedAdapter = "nope";
+        using var nope = new DotLLM.Core.Lora.LoraAdapter("nope", 1, 1f, ["q_proj"]);
+        var prompt = MakePrompt(seed: 6, count: 16);
+        var hBase = fix.Scheduler.Submit(Req(prompt, null, 3));
+        Assert.Throws<DotLLM.Core.Lora.LoraNotSupportedException>(() => fix.Scheduler.Submit(Req(prompt, nope, 3)));
+        DriveUntilIdle(fix.Scheduler);
+        Assert.Equal(3, (await hBase.Completion).GeneratedTokenIds.ToArray().Length);
+        Assert.All(fix.Model.AdaptersSeen, a => Assert.Null(a));   // nothing of the refused adapter ever reached a forward
+    }
+
     private static void DriveUntilIdle(IBatchScheduler scheduler, int maxIterations = 2000)
     {
         for (int i = 0; i < maxIterations; i++)
@@ -218,6 +350,28 @@ public sealed class PrefixCachedSchedulerTests
         };
 
         public long ComputeMemoryBytes => 0;
+
+        public bool SupportsRuntimeLora => true;
+        public List<DotLLM.Core.Lora.ILoraAdapter?> AdaptersSeen { get; } = [];
+
+        /// <summary>Name of an adapter whose forward throws (when <see cref="FailOnlyDecode"/> is set, only for single-token forwards: the decode step).</summary>
+        public string? FailAdapter { get; set; }
+        public bool FailOnlyDecode { get; set; }
+        /// <summary>Name of an adapter whose BATCHED forward cannot be carried: refused at Submit by <see cref="RequireBatchedAdapterAcceptable"/>.</summary>
+        public string? RefuseBatchedAdapter { get; set; }
+        public void RequireBatchedAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
+        {
+            if (adapter.Name == RefuseBatchedAdapter)
+                throw new DotLLM.Core.Lora.LoraNotSupportedException($"mock: the batched forward cannot carry adapter '{adapter.Name}'.");
+        }
+
+        public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter)
+        {
+            if (adapter is not null && adapter.Name == FailAdapter && (!FailOnlyDecode || tokenIds.Length == 1))
+                throw new InvalidOperationException($"mock: adapter '{adapter.Name}' fails");
+            AdaptersSeen.Add(adapter);
+            return Forward(tokenIds, positions, deviceId, kvCache);
+        }
 
         public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)
             => Forward(tokenIds, positions, deviceId, null);

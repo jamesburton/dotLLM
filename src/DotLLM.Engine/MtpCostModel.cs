@@ -39,7 +39,17 @@ public sealed class MtpCostModel
     private readonly int[] _accN = new int[MaxK + 1];
     private readonly double[] _cost = new double[MaxK + 1];
     private readonly int[] _costN = new int[MaxK + 1];
+    private readonly bool[] _coldDropped = new bool[MaxK + 1];
+    private readonly bool[] _ran = new bool[MaxK + 1];
     private bool _firstRoundSeen;
+
+    /// <summary>
+    /// A first round at a draft length that takes more than this multiple of the model's prediction for it is a first-use round (new verify row count:
+    /// pipeline / descriptor creation) and its time is not a cost sample. Measured on qwen4exp Vulkan (#2239): 250-330 ms against 35-55 ms warm,
+    /// once per row count per process (K=1 248 ms, K=2 299 ms, K=3 322 ms, K=4 first 346 ms); recorded as costs, they made every K but the
+    /// opening one look 5-8x too slow, and since a K that looks slow is never chosen, nothing ever corrected the estimate.
+    /// </summary>
+    public const double FirstUseFactor = 2.0;
 
     /// <summary>Forgets every observation (see <see cref="MtpAdaptiveGate.Reset"/>).</summary>
     public void Reset()
@@ -48,19 +58,30 @@ public sealed class MtpCostModel
         {
             Array.Clear(_acc); Array.Clear(_accN); Array.Clear(_cost); Array.Clear(_costN);
             _firstRoundSeen = false;
+            Array.Clear(_coldDropped); Array.Clear(_ran);
         }
     }
 
     /// <summary>Records one finished round: draft length <paramref name="k"/>, <paramref name="accepted"/> drafts accepted (0..k), wall milliseconds.</summary>
-    public void RecordRound(int k, int accepted, double roundMs)
+    /// <returns><see langword="true"/> when the round was treated as cold (its time was not recorded): the model's very first round, or the first round at a
+    /// draft length that took more than <see cref="FirstUseFactor"/> times the prediction. Callers keep such rounds out of their own timing windows too.</returns>
+    public bool RecordRound(int k, int accepted, double roundMs)
     {
-        if (k < 1 || k > MaxK || roundMs <= 0) return;
+        if (k < 1 || k > MaxK || roundMs <= 0) return false;
         accepted = Math.Clamp(accepted, 0, k);
         lock (_lock)
         {
             // The very first round of a model pays for cold pages / clock ramp (1.3-2x slow on this box): keep its acceptance, drop its time.
             bool coldRound = !_firstRoundSeen;
             _firstRoundSeen = true;
+            // Likewise the first round at a draft length that was never measured and is far slower than the neighbours predict it (one drop per K:
+            // a K that really is that slow is recorded the second time).
+            if (!coldRound && _costN[k] == 0 && !_coldDropped[k])
+            {
+                double predicted = PredictRoundMsLocked(k);
+                if (predicted > 0 && roundMs > FirstUseFactor * predicted) { coldRound = true; _coldDropped[k] = true; }
+            }
+            _ran[k] = true;
             if (!coldRound)
             {
                 _cost[k] = _costN[k] == 0 ? roundMs : _cost[k] + Alpha * (roundMs - _cost[k]);
@@ -74,8 +95,12 @@ public sealed class MtpCostModel
                 _accN[i]++;
                 _acc[i] = _accN[i] == 1 ? hit : _acc[i] + Math.Max(1.0 / _accN[i], AcceptanceAlphaFloor) * (hit - _acc[i]);
             }
+            return coldRound;
         }
     }
+
+    /// <summary>True once a round at draft length <paramref name="k"/> has run (measured or dropped as cold): a K that has never run costs a first-use round.</summary>
+    public bool HasRun(int k) { lock (_lock) return (uint)k <= MaxK && _ran[k]; }
 
     /// <summary>Rounds recorded for draft length <paramref name="k"/>.</summary>
     public int RoundsAt(int k) { lock (_lock) return (uint)k <= MaxK ? _costN[k] : 0; }
@@ -173,6 +198,25 @@ public sealed class MtpCostModel
         }
     }
 
+    /// <summary>Like <see cref="BestK"/> over only the draft lengths that have already run (no first-use round); <c>(0, 0)</c> when none has.</summary>
+    public (int K, double MsPerToken) BestRunK(int maxK)
+    {
+        maxK = Math.Clamp(maxK, 1, MaxK);
+        lock (_lock)
+        {
+            int best = 0; double bestMs = 0;
+            for (int k = 1; k <= maxK; k++)
+            {
+                if (!_ran[k]) continue;
+                double c = PredictRoundMsLocked(k);
+                if (c <= 0) continue;
+                double perTok = c / ExpectedTokensLocked(k);
+                if (bestMs == 0 || perTok < bestMs) { bestMs = perTok; best = k; }
+            }
+            return (best, bestMs);
+        }
+    }
+
     /// <summary>
     /// Like <see cref="BestK"/> but with every observed acceptance replaced by its Wilson upper bound at <paramref name="z"/> standard errors: the best
     /// ms per token MTP could plausibly reach given the evidence so far. A handful of rounds leaves the bound wide, so a request cannot be judged a
@@ -202,6 +246,19 @@ public sealed class MtpCostModel
         {
             double c = PredictRoundMsLocked(Math.Clamp(k, 1, MaxK));
             return c <= 0 ? 0 : c / ExpectedTokensLocked(k);
+        }
+    }
+
+    /// <summary>One-line state for the per-round trace: acceptance per position and the round ms measured per K (<c>-</c> = unmeasured).</summary>
+    public string Describe(int maxK)
+    {
+        lock (_lock)
+        {
+            var sb = new System.Text.StringBuilder("acc=");
+            for (int i = 1; i <= maxK; i++) sb.Append(_accN[i] > 0 ? $"{_acc[i]:F2}/{_accN[i]} " : "-/0 ");
+            sb.Append("cost=");
+            for (int k = 1; k <= maxK; k++) sb.Append(_costN[k] > 0 ? $"{_cost[k]:F1}/{_costN[k]} " : "-/0 ");
+            return sb.ToString().TrimEnd();
         }
     }
 
@@ -266,6 +323,13 @@ public sealed class MtpRoundController
     /// </summary>
     public const int MinTokensToCalibrate = 48;
 
+    /// <summary>
+    /// A draft length that has never run in this process costs a first-use round (250-330 ms on qwen4exp Vulkan: roughly a dozen plain decode steps) before
+    /// it can show any gain of its own, of about 6% at best on that model (K=1 and K=2 differ by that much), so exploring one pays back only over some 180 further tokens. A request with fewer
+    /// tokens left stays on draft lengths that already ran.
+    /// </summary>
+    public const int ExploreUnseenMinRemaining = 192;
+
     private readonly MtpCostModel _model;
     private readonly int _configuredK;
     private int _round;
@@ -323,11 +387,14 @@ public sealed class MtpRoundController
         else
         {
             k = _model.BestK(_configuredK).K;
+            bool affordUnseen = remainingTokens >= ExploreUnseenMinRemaining;
+            if (!affordUnseen && !_model.HasRun(k) && _model.BestRunK(_configuredK).K is > 0 and var ran) k = ran;
             if (_round > 0 && _round % ExploreEvery == 0)
             {
-                // Refresh the less-measured neighbour of the current best.
+                // Refresh the less-measured neighbour of the current best (an unseen one only when enough tokens remain to repay its first-use round).
                 int up = Math.Min(k + 1, _configuredK), down = Math.Max(k - 1, 1);
-                k = _model.RoundsAt(up) <= _model.RoundsAt(down) ? up : down;
+                int pick = _model.RoundsAt(up) <= _model.RoundsAt(down) ? up : down;
+                if (affordUnseen || _model.HasRun(pick)) k = pick;
             }
         }
         _round++;
@@ -335,8 +402,10 @@ public sealed class MtpRoundController
     }
 
     /// <summary>Feeds back a finished round (<paramref name="emitted"/> = tokens committed, i.e. accepted drafts + 1). <paramref name="k"/> 0 is a calibration round.</summary>
-    public void Record(int k, int emitted, double roundMs)
+    public void Record(int k, int emitted, double roundMs, double draftMs = 0, double verifyMs = 0)
     {
+        if (MtpAdaptiveGate.RoundTraceEnabled)
+            Console.Error.WriteLine($"[mtp-round] n={_calibrationSeen + _roundsThisRequest + 1} K={k} emitted={emitted} round={roundMs:F1} draft={draftMs:F1} verify={verifyMs:F1} ms{(_calibrationLeft > 0 ? " (calibration)" : "")} | before: {_model.Describe(_configuredK)} bestK={_model.BestK(_configuredK).K}");
         if (k == 0)
         {
             if (_calibrationLeft > 0) _calibrationLeft--;
@@ -353,11 +422,16 @@ public sealed class MtpRoundController
             return;
         }
         _roundsThisRequest++;
-        _window.Enqueue((roundMs, emitted)); _windowMs += roundMs; _windowTokens += emitted;
-        if (_window.Count > FallbackWindowRounds) { var old = _window.Dequeue(); _windowMs -= old.Ms; _windowTokens -= old.Tokens; }
+        bool firstUse = _model.RecordRound(k, emitted - 1, roundMs);
+        // A first-use round is a one-off (pipeline creation for a new row count), not what the next rounds will cost: it stays out of the window the
+        // fall-back judges, or one 346 ms round in a 12-token stretch reads as 76 ms/token and drops a configuration that runs at 33 (#2239).
+        if (!firstUse)
+        {
+            _window.Enqueue((roundMs, emitted)); _windowMs += roundMs; _windowTokens += emitted;
+            if (_window.Count > FallbackWindowRounds) { var old = _window.Dequeue(); _windowMs -= old.Ms; _windowTokens -= old.Tokens; }
+        }
         if (MtpAdaptiveGate.TraceEnabled && _roundsThisRequest <= MinRoundsForFallback + 3)
-            Console.Error.WriteLine($"[mtp] round {_roundsThisRequest}: K={k} emitted={emitted} {roundMs:F1} ms; best K now {_model.BestK(_configuredK).K}");
-        _model.RecordRound(k, emitted - 1, roundMs);
+            Console.Error.WriteLine($"[mtp] round {_roundsThisRequest}: K={k} emitted={emitted} {roundMs:F1} ms{(firstUse ? " (first-use, not counted)" : "")}; best K now {_model.BestK(_configuredK).K}");
     }
 
     /// <summary>

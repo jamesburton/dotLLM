@@ -169,3 +169,10 @@ internal sealed class VulkanKvF16WriteKernel : IVulkanKvF16Writer, IDisposable
         _module.Dispose();
     }
 }
+
+/// <summary>Writes F32 K/V rows into a Q8_0 block cache (#2254): <c>convert_f32_to_q8_0_kv_range.spv</c>, 36-byte <c>[f32 scale][32 x int8]</c> blocks.</summary>
+internal interface IVulkanBlockKvQ8Writer
+{
+    /// <summary>Quantises <paramref name="blocks"/> 32-element blocks from the start of <paramref name="src"/> into block <paramref name="dstBlockOffset"/> onwards of <paramref name="dst"/>.</summary>
+    void RecordF32ToQ8_0(nint cmd, VulkanDevice.Buffer src, VulkanDevice.Buffer dst, long dstBlockOffset, long blocks);
+}

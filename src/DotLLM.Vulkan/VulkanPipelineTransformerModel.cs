@@ -198,6 +198,81 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
     /// KV-cache; pass null for a cacheless prefill.
     /// </remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache)
+        => ForwardCore(tokenIds, positions, deviceId, kvCache, null, null);
+
+    /// <inheritdoc/>
+    /// <remarks>Class-level capability; a stage whose architecture has no hook (Gemma 4) refuses the adapter at <see cref="RequireAdapterAcceptable"/>.</remarks>
+    public bool SupportsRuntimeLora => true;
+
+    // Each stage sees the adapter through a window of ITS layers (stage-local indices); its device uploads and caches the factors it needs (#2143). Windows and the
+    // admission verdict are cached per adapter in a weak table (thread-safe; admission never writes forward state).
+    private DotLLM.Core.Lora.LoraLayerWindows? _loraWindows;
+    private DotLLM.Core.Lora.LoraLayerWindows LoraWindows => Volatile.Read(ref _loraWindows) ?? InitLoraWindows();   // no delegate per access
+
+    private DotLLM.Core.Lora.LoraLayerWindows InitLoraWindows()
+    {
+        Interlocked.CompareExchange(ref _loraWindows, new DotLLM.Core.Lora.LoraLayerWindows(0, _splitLayer, Config.NumLayers), null);
+        return _loraWindows!;
+    }
+
+    /// <summary>
+    /// The site names this host's admission can accept (#2215): each stage is a <see cref="VulkanTransformerModel"/> that admits and uploads its window under its own
+    /// contract, so the pipeline's set and contract are its stages'.
+    /// </summary>
+    internal static readonly string[] VulkanLoraSiteNames = VulkanTransformerModel.VulkanLoraSiteNames;
+
+    /// <summary>True when <paramref name="proj"/> is one of <see cref="VulkanLoraSiteNames"/> (any expert index).</summary>
+    internal static bool IsVulkanLoraSiteName(string proj) => VulkanTransformerModel.IsVulkanLoraSiteName(proj);
+
+    /// <summary>The uploader contract the stages use (#2215).</summary>
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = VulkanTransformerModel.LoraSiteContract;
+    /// <inheritdoc/>
+    /// <remarks>#2143: hands each adapter the registry released (watched by root when it was admitted) to this host's release, which queues the free of every device copy of
+    /// it (any view) for that device's forward thread; the copies go at the device's next adapter forward. Also runs at every admission. Thread-safe.</remarks>
+    public void DrainReleasedLoraAdapters()
+    {
+        if (LoraWindows.HasReleased) LoraWindows.DrainReleased(ReleaseAdapter);
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>Read-only and cached per adapter: each stage's per-site check of its window (with the stage's global layer offset for per-layer shapes).</remarks>
+    public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
+    {
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanPipelineTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
+        DrainReleasedLoraAdapters();   // #2143: adapters the registry released since (LoraAdapterLifetime); queues the frees only, so any thread
+        if (LoraWindows.IsAdmitted(adapter)) return;   // the decode hot path: one table lookup
+        LoraWindows.Admit(adapter, w =>
+        {
+            _stage0.RequireAdapterAcceptable(w[0]);
+            _stage1.RequireAdapterAcceptable(w[1]);
+        });
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>Both stages' factors are uploaded (and their scratch sized) before stage 0 runs: a refusal leaves both devices' KV untouched.</remarks>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter)
+    {
+        if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
+        RequireAdapterAcceptable(adapter);
+        var w = LoraWindows.Applied(adapter);   // null where the adapter has no entry on a stage's layers: that stage runs its base path
+        if (w[0] is { } w0) _stage0.PrepareAdapter(w0, tokenIds.Length);
+        if (w[1] is { } w1) _stage1.PrepareAdapter(w1, tokenIds.Length);
+        return ForwardCore(tokenIds, positions, deviceId, kvCache, w[0], w[1]);
+    }
+
+    /// <summary>
+    /// Frees both stages' uploads of <paramref name="adapter"/> (any view; matched by <see cref="DotLLM.Core.Lora.LoraAdapterIdentity.Root"/>) at their next adapter
+    /// forward. Any thread. The hook for the registry's release notification (#2175).
+    /// </summary>
+    /// <param name="adapter">The released adapter.</param>
+    internal void ReleaseAdapter(DotLLM.Core.Lora.ILoraAdapter adapter)
+    {
+        _stage0.ReleaseAdapterUploads(adapter);
+        _stage1.ReleaseAdapterUploads(adapter);
+    }
+
+    private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
+        DotLLM.Core.Lora.ILoraAdapter? window0, DotLLM.Core.Lora.ILoraAdapter? window1)
     {
         if (tokenIds.Length != positions.Length)
             throw new ArgumentException("tokenIds and positions must have the same length.");
@@ -211,12 +286,14 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
 
         // Stage 0 on device 0: embedding + layers [0..SplitLayer). Discard its (head-less here) logits; the
         // hidden state is what crosses the boundary.
-        using (var _ = _stage0.Forward(tokenIds, positions, deviceId: 0, pipeline?.Stage0)) { }
+        using (var _ = window0 is null
+            ? _stage0.Forward(tokenIds, positions, deviceId: 0, pipeline?.Stage0)
+            : _stage0.Forward(tokenIds, positions, deviceId: 0, pipeline?.Stage0, window0)) { }
         using ITensor hidden = _stage0.DownloadHiddenState(seqLen); // device0 → host FP32
 
         // Stage 1 on device 1: resume from the host hidden rows, run layers [SplitLayer..L) + norm + LM head.
         var hiddenRows = new ReadOnlySpan<float>((void*)hidden.DataPointer, seqLen * Config.HiddenSize);
-        return _stage1.ForwardFromHidden(hiddenRows, positions, pipeline?.Stage1); // host → device1
+        return _stage1.ForwardFromHidden(hiddenRows, positions, pipeline?.Stage1, window1); // host → device1
     }
 
     /// <summary>
@@ -235,15 +312,30 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
         ArgumentNullException.ThrowIfNull(requests);
         int n = requests.Count;
         if (n == 0) return [];
-        // The two-device pipeline has no LoRA path (#2108): refuse up front instead of running the base model.
+        // Every request carries its own adapter (#2143): admit them all and upload every window on its stage (scratch sized for its rows) before any stage runs and
+        // before the producer / consumer threads start, so a refusal never leaves earlier requests advanced and no upload races a running stage.
+        // Each stage pins the whole batch's windows, so one request's upload never evicts another's under memory pressure (#2131 LRU eviction).
+        HashSet<DotLLM.Core.Lora.ILoraAdapter>? keep0 = null, keep1 = null;
         for (int i = 0; i < n; i++)
-            if (requests[i].Adapter is not null)
-                throw new DotLLM.Core.Lora.LoraNotSupportedException(typeof(VulkanPipelineTransformerModel));
+            if (requests[i].Adapter is { } requestAdapter)
+            {
+                RequireAdapterAcceptable(requestAdapter);
+                var rw = LoraWindows.Applied(requestAdapter);
+                if (rw[0] is { } w0) (keep0 ??= new(ReferenceEqualityComparer.Instance)).Add(w0);
+                if (rw[1] is { } w1) (keep1 ??= new(ReferenceEqualityComparer.Instance)).Add(w1);
+            }
+        for (int i = 0; i < n; i++)
+            if (requests[i].Adapter is { } requestAdapter)
+            {
+                var rw = LoraWindows.Applied(requestAdapter);
+                if (rw[0] is { } w0) _stage0.PrepareAdapter(w0, requests[i].TokenIds.Length, keep0);
+                if (rw[1] is { } w1) _stage1.PrepareAdapter(w1, requests[i].TokenIds.Length, keep1);
+            }
         var results = new ITensor[n];
         if (n == 1)
         {
             var r = requests[0];
-            results[0] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache);
+            results[0] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter);
             return results;
         }
 
@@ -265,11 +357,14 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
                     int seqLen = req.TokenIds.Length;
                     // Stage 0 on device 0, then copy the hidden state into a managed array so device 0 can
                     // immediately reuse its HiddenState buffer for sequence i+1.
-                    using (var _ = _stage0.Forward(req.TokenIds.Span, req.Positions.Span, deviceId: 0, pipeline?.Stage0)) { }
+                    var win = req.Adapter is { } ra ? LoraWindows.Applied(ra) : null;
+                    using (var _ = win is null
+                        ? _stage0.Forward(req.TokenIds.Span, req.Positions.Span, deviceId: 0, pipeline?.Stage0)
+                        : _stage0.Forward(req.TokenIds.Span, req.Positions.Span, deviceId: 0, pipeline?.Stage0, win[0])) { }
                     float[] rows = new float[seqLen * Config.HiddenSize];
                     using (ITensor h = _stage0.DownloadHiddenState(seqLen))
                         new ReadOnlySpan<float>((void*)h.DataPointer, rows.Length).CopyTo(rows);
-                    queue.Add(new HandoffItem(i, rows, req.Positions), cts.Token);
+                    queue.Add(new HandoffItem(i, rows, req.Positions, win?[1]), cts.Token);
                 }
             }
             catch (OperationCanceledException) { /* consumer bailed — stop quietly */ }
@@ -285,7 +380,7 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
             {
                 var req = requests[item.Index];
                 var pipeline = req.KvCache as VulkanPipelineKvCache;
-                results[item.Index] = _stage1.ForwardFromHidden(item.Hidden, item.Positions.Span, pipeline?.Stage1);
+                results[item.Index] = _stage1.ForwardFromHidden(item.Hidden, item.Positions.Span, pipeline?.Stage1, item.Window1);
             }
         }
         catch
@@ -303,7 +398,7 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
         return results;
     }
 
-    private readonly record struct HandoffItem(int Index, float[] Hidden, ReadOnlyMemory<int> Positions);
+    private readonly record struct HandoffItem(int Index, float[] Hidden, ReadOnlyMemory<int> Positions, DotLLM.Core.Lora.ILoraAdapter? Window1);
 
     /// <inheritdoc/>
     public void Dispose()

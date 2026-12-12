@@ -226,6 +226,80 @@ public sealed unsafe class PeftGdnSharedLoaderTests : IDisposable
         Assert.Equal(Sites.Length, adapter.EnumerateWeights()!.Count());
     }
 
+    /// <summary>F16 source tensors are stored verbatim (<c>preserveSourceDType</c>), so the 2-byte branch of the value-head permutation runs: the loaded F16 factors' delta equals the converted delta of the F16-rounded HF factors.</summary>
+    [Theory]
+    [MemberData(nameof(SiteCases))]
+    public void F16Factors_AreKeptAndPermutedOnTheTwoByteBranch(int index)
+    {
+        var (layer, hf, site, inDim, outDim) = Sites[index];
+        var h32 = Random(2000 + index, inDim, outDim);
+        var h = new Hf(h32.A.Select(v => (float)(Half)v).ToArray(), h32.B.Select(v => (float)(Half)v).ToArray(), inDim, outDim);   // exactly F16-representable
+        string dir = Path.Combine(_scratch, $"f16-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, "adapter_config.json"),
+            JsonSerializer.Serialize(new { r = Rank, lora_alpha = Alpha, target_modules = new[] { "q_proj" }, task_type = "CAUSAL_LM", use_rslora = false, use_dora = false }));
+        byte[] Bytes(float[] v) { var raw = new byte[v.Length * 2]; for (int i = 0; i < v.Length; i++) BitConverter.TryWriteBytes(raw.AsSpan(i * 2), (Half)v[i]); return raw; }
+        string stem = $"base_model.model.model.language_model.layers.{layer}.{hf}";
+        new SafetensorsFixtureBuilder()
+            .AddRaw($"{stem}.lora_A.weight", "F16", [Rank, inDim], Bytes(h.A))
+            .AddRaw($"{stem}.lora_B.weight", "F16", [outDim, Rank], Bytes(h.B))
+            .WriteTo(Path.Combine(dir, "adapter_model.safetensors"));
+        using var adapter = PeftAdapterLoader.LoadFromDirectory("t", dir, Config(), preserveSourceDType: true);
+        var w = adapter.GetLayerWeights(layer, site)!.Value;
+        Assert.Equal(LoraWeightDType.F16, w.WeightDType);
+        var a = new ReadOnlySpan<Half>((void*)w.AHandle, outDim * Rank);
+        var bh = new ReadOnlySpan<Half>((void*)w.BHandle, Rank * inDim);
+        var loaded = new float[outDim * inDim];
+        for (int o = 0; o < outDim; o++)
+            for (int i = 0; i < inDim; i++)
+            {
+                double acc = 0;
+                for (int r = 0; r < Rank; r++) acc += (double)(float)a[o * Rank + r] * (float)bh[r * inDim + i];
+                loaded[o * inDim + i] = (float)(Alpha / Rank * acc);
+            }
+        float[] expected = Converted(site, Delta(h), inDim, outDim);
+        Assert.True(MaxDiff(loaded, expected) < Tol, $"{site}: F16 loaded delta differs from the converted HF delta by {MaxDiff(loaded, expected):E2}");
+    }
+
+    /// <summary>A model whose GDN weights stay in the HF value-head order (safetensors / Mach1, #2196) with NKHead != NVHead refuses GDN sites by name; other sites still load.</summary>
+    [Fact]
+    public void HfGroupedBase_WithUnequalHeadCounts_RefusesGdnSites_ButNotOthers()
+    {
+        var cfg = Config() with { GdnValueHeadsHfGrouped = true };
+        var gdn = new Dictionary<(int, string), Hf> { [(0, "linear_attn.in_proj_z")] = Random(1, Hidden, VDim) };
+        var e = Assert.Throws<NotSupportedException>(() => PeftAdapterLoader.LoadFromDirectory("t", Write(gdn), cfg));
+        Assert.Contains("#2196", e.Message, StringComparison.Ordinal);
+        var other = new Dictionary<(int, string), Hf> { [(0, "mlp.gate")] = Random(2, Hidden, Experts) };
+        using var a = PeftAdapterLoader.LoadFromDirectory("t", Write(other), cfg);
+        Assert.Single(a.EnumerateWeights()!);
+    }
+
+    /// <summary>A DoRA adapter with a Gated-DeltaNet site is refused by name (its per-output-row magnitude vector would need the value-head permutation); DoRA on a non-GDN site still loads.</summary>
+    [Fact]
+    public void DoraWithGdnSite_IsRefusedByName_DoraOnOtherSitesLoads()
+    {
+        string Make(string hf, int inDim, int outDim)
+        {
+            string dir = Path.Combine(_scratch, $"dora-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "adapter_config.json"),
+                JsonSerializer.Serialize(new { r = Rank, lora_alpha = Alpha, target_modules = new[] { "q_proj" }, task_type = "CAUSAL_LM", use_rslora = false, use_dora = true }));
+            var h = Random(5, inDim, outDim);
+            string stem = $"base_model.model.model.language_model.layers.0.{hf}";
+            new SafetensorsFixtureBuilder()
+                .AddFloat32($"{stem}.lora_A.weight", [Rank, inDim], h.A)
+                .AddFloat32($"{stem}.lora_B.weight", [outDim, Rank], h.B)
+                .AddFloat32($"{stem}.lora_magnitude_vector", [outDim], Enumerable.Range(0, outDim).Select(i => 1f + i).ToArray())
+                .WriteTo(Path.Combine(dir, "adapter_model.safetensors"));
+            return dir;
+        }
+        var e = Assert.Throws<NotSupportedException>(() => PeftAdapterLoader.LoadFromDirectory("t", Make("linear_attn.in_proj_z", Hidden, VDim), Config()));
+        Assert.Contains("DoRA", e.Message, StringComparison.Ordinal);
+        Assert.Contains("in_proj_z", e.Message, StringComparison.Ordinal);
+        using var ok = PeftAdapterLoader.LoadFromDirectory("t", Make("mlp.shared_expert.up_proj", Hidden, SharedInter), Config());
+        Assert.Single(ok.EnumerateWeights()!);
+    }
+
     /// <summary>The prefix without <c>language_model.</c>, the <c>.default</c> adapter suffix and F16 tensors all load.</summary>
     [Fact]
     public void PrefixVariants_Load()

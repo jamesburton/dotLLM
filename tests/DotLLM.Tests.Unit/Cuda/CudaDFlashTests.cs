@@ -149,4 +149,18 @@ public sealed class CudaDFlashTests : IDisposable
             return (m, m.CreateKvCache(config.MaxSequenceLength));
         }, snapshots, _out);
     }
+
+    /// <summary>DFlash under a LoRA adapter (#2143) on the CUDA trunk: token-identical to greedy decode of the adapter-applied trunk.</summary>
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WithAdapter_SpeculativeDecode_WithDFlash_IsTokenIdenticalToAdapterGreedy(bool snapshots)
+    {
+        string? ptx = RequireCuda();
+        DFlashDrafterTests.AssertTokenIdentical(_dir, (gguf, config) =>
+        {
+            var m = CudaQwen3HybridDenseTransformerModel.LoadFromGguf(gguf, config, deviceId: 0, ptx!);
+            return (m, m.CreateKvCache(config.MaxSequenceLength));
+        }, snapshots, _out, DFlashDrafterTests.AdapterForDFlash);
+    }
 }
