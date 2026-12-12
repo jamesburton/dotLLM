@@ -149,34 +149,6 @@ public sealed class VulkanQwen4ExpKvStorageTests
         Assert.True(a.Any(v => Math.Abs(v) > 1e-3), "control: output is all ~0, the comparison proves nothing");
     }
 
-    [SkippableFact]
-    public void F16RawPool_MatchesF32Pool_OnHalfRoundedKeys()
-    {
-        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
-        using var device = VulkanDevice.Create();
-        using var k = Qwen4ExpQsaKernels.Create(device, spvDir);
-        Skip.IfNot(k.F16Supported, "F16 SPIR-V twins not built");
-        const int Dim = 128, Rope = 64, Block = 4, Tokens = 400;
-        var rng = new Random(5);
-        var raw = RoundToHalf(Rand(rng, (long)Tokens * Dim));
-        var gamma = Rand(rng, Dim, 0.5f); for (int i = 0; i < Dim; i++) gamma[i] += 1f;
-        int blocks = Tokens / Block;
-        using var bRaw32 = device.AllocateDeviceLocal(raw.Length * 4L);
-        using var bRaw16 = device.AllocateDeviceLocal(raw.Length * 2L);
-        using var bG = device.AllocateDeviceLocal(Dim * 4L);
-        using var bP32 = device.AllocateDeviceLocal((blocks + 1L) * Dim * 4);
-        using var bP16 = device.AllocateDeviceLocal((blocks + 1L) * Dim * 4);
-        device.Upload(raw, bRaw32); UploadWords(device, PackHalves(raw), bRaw16); device.Upload(gamma, bG);
-        Run(device, cmd =>
-        {
-            k.RecordPool(cmd, bRaw32, bG, bP32, 0, blocks, Dim, Rope, Block, 1e-6f, 1.0e7f);
-            k.RecordPool(cmd, bRaw16, bG, bP16, 0, blocks, Dim, Rope, Block, 1e-6f, 1.0e7f, rawF16: true);
-        });
-        var a = new float[blocks * Dim]; var b = new float[a.Length];
-        device.Download(bP32, a); device.Download(bP16, b);
-        Assert.Equal(0.0, RelL2(a, b), 6);
-    }
-
     // ───────────────────────── caches ─────────────────────────
 
     /// <summary>
@@ -316,17 +288,17 @@ public sealed class VulkanQwen4ExpKvStorageTests
 
     private sealed class Flags : IDisposable
     {
-        private readonly VulkanKvStorage _kv; private readonly bool _lazy, _idx; private readonly int _q;
-        public Flags(VulkanKvStorage kv, bool lazy, bool idxF16 = false, int quantum = 16)
+        private readonly VulkanKvStorage _kv; private readonly bool _lazy; private readonly int _q;
+        public Flags(VulkanKvStorage kv, bool lazy, int quantum = 16)
         {
-            _kv = VulkanQwen4ExpTransformerModel.KvStorage; _lazy = VulkanQwen4ExpTransformerModel.LazyKv; _idx = VulkanQwen4ExpTransformerModel.IndexerRawF16;
+            _kv = VulkanQwen4ExpTransformerModel.KvStorage; _lazy = VulkanQwen4ExpTransformerModel.LazyKv;
             _q = VulkanNemotronHKvCache.LazyGrowthQuantum;
-            VulkanQwen4ExpTransformerModel.KvStorage = kv; VulkanQwen4ExpTransformerModel.LazyKv = lazy; VulkanQwen4ExpTransformerModel.IndexerRawF16 = idxF16;
+            VulkanQwen4ExpTransformerModel.KvStorage = kv; VulkanQwen4ExpTransformerModel.LazyKv = lazy;
             VulkanNemotronHKvCache.LazyGrowthQuantum = quantum;
         }
         public void Dispose()
         {
-            VulkanQwen4ExpTransformerModel.KvStorage = _kv; VulkanQwen4ExpTransformerModel.LazyKv = _lazy; VulkanQwen4ExpTransformerModel.IndexerRawF16 = _idx;
+            VulkanQwen4ExpTransformerModel.KvStorage = _kv; VulkanQwen4ExpTransformerModel.LazyKv = _lazy;
             VulkanNemotronHKvCache.LazyGrowthQuantum = _q;
         }
     }
@@ -446,15 +418,14 @@ public sealed class VulkanQwen4ExpKvStorageTests
     }
 
     [SkippableFact]
-    public void F16Kv_DenseRegime_And_Decode_AndRawKeysF16_TrackTheOracle()
+    public void F16Kv_DenseRegime_And_Decode_TrackTheOracle()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var rig = new Q4eRig(SmallBudgetModel(), spvDir);
         Skip.IfNot(rig.Vk.Qsa.F16Supported, "F16 SPIR-V twins not built");
         var ids = VulkanQwen4ExpParityTests.Ids(70, rig.Config.VocabSize, seed: 21);
-        foreach (bool idx in new[] { false, true })
         {
-            using var flags = new Flags(VulkanKvStorage.F16, lazy: true, idxF16: idx);
+            using var flags = new Flags(VulkanKvStorage.F16, lazy: true);
             using var st = rig.Vk.CreateState();
             double worst = 0;
             float[]? vk = null, cpu = null;
@@ -465,7 +436,7 @@ public sealed class VulkanQwen4ExpKvStorageTests
                 vk = Q4eRig.Row(t, 0);
                 if (i >= 3) worst = Math.Max(worst, VulkanQwen4ExpParityTests.Compare(cpu, vk).RelL2);
             }
-            _out.WriteLine($"raw keys F16 = {idx}: token-by-token worst relL2 vs oracle {worst:E2}");
+            _out.WriteLine($"F16 pooled keys: token-by-token worst relL2 vs oracle {worst:E2}");
             Assert.True(worst < 6e-3, $"worst relL2 {worst:E2}");
             for (int s = 0; s < 8; s++)
             {

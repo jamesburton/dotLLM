@@ -87,7 +87,7 @@ public sealed class VulkanQwen4ExpRealQsaTests
         Skip.If(string.IsNullOrEmpty(textPath) || !File.Exists(textPath), "DOTLLM_REAL_KV_AB_TEXT not set");
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         int[] depths = (Environment.GetEnvironmentVariable("DOTLLM_REAL_KV_AB_DEPTHS") ?? "4096,8192,16000").Split(',').Select(int.Parse).ToArray();
-        string[] armNames = (Environment.GetEnvironmentVariable("DOTLLM_REAL_KV_AB_ARMS") ?? "f32-eager,f32-lazy,f16-lazy,f16-lazy-idx16").Split(',');
+        string[] armNames = (Environment.GetEnvironmentVariable("DOTLLM_REAL_KV_AB_ARMS") ?? "f32-eager,f32-lazy,f16-lazy").Split(',');
         const int Chunk = 1024, Steps = 16;
 
         using var gguf = GgufFile.Open(path!);
@@ -101,7 +101,7 @@ public sealed class VulkanQwen4ExpRealQsaTests
         Skip.If(depths.Max() + Steps + 1 > model.ContextCapacity, $"capacity {model.ContextCapacity} < depth {depths.Max() + Steps + 1}");
         Log($"[kvab] capacity {model.ContextCapacity}, text {ids.Length} tokens, depths {string.Join(",", depths)}, arms {string.Join(",", armNames)}");
 
-        var oldKv = VulkanQwen4ExpTransformerModel.KvStorage; bool oldLazy = VulkanQwen4ExpTransformerModel.LazyKv, oldIdx = VulkanQwen4ExpTransformerModel.IndexerRawF16;
+        var oldKv = VulkanQwen4ExpTransformerModel.KvStorage; bool oldLazy = VulkanQwen4ExpTransformerModel.LazyKv;
         var rows = new Dictionary<string, List<float[]>>();
         try
         {
@@ -111,7 +111,6 @@ public sealed class VulkanQwen4ExpRealQsaTests
             {
                 VulkanQwen4ExpTransformerModel.KvStorage = arm.StartsWith("f16") ? VulkanKvStorage.F16 : VulkanKvStorage.F32;
                 VulkanQwen4ExpTransformerModel.LazyKv = !arm.Contains("eager");
-                VulkanQwen4ExpTransformerModel.IndexerRawF16 = arm.Contains("idx16");
                 VulkanQwen4ExpQsa.SplitsOverride = arm.Contains("split1") ? 1 : 0;   // control: a pure summation-order change of the F32 path
                 var kept = new List<float[]>(); rows[arm] = kept;
                 using var st = model.CreateState();
@@ -148,7 +147,7 @@ public sealed class VulkanQwen4ExpRealQsaTests
         }
         finally
         {
-            VulkanQwen4ExpTransformerModel.KvStorage = oldKv; VulkanQwen4ExpTransformerModel.LazyKv = oldLazy; VulkanQwen4ExpTransformerModel.IndexerRawF16 = oldIdx;
+            VulkanQwen4ExpTransformerModel.KvStorage = oldKv; VulkanQwen4ExpTransformerModel.LazyKv = oldLazy;
             VulkanQwen4ExpQsa.SplitsOverride = 0;
         }
         string baseArm = armNames[0];
@@ -196,7 +195,7 @@ public sealed class VulkanQwen4ExpRealQsaTests
         Skip.If(ids.Length < need, $"text has {ids.Length} tokens, needs {need}");
         Skip.If(need > model.ContextCapacity, $"capacity {model.ContextCapacity} < {need}");
 
-        var oldKv = VulkanQwen4ExpTransformerModel.KvStorage; bool oldLazy = VulkanQwen4ExpTransformerModel.LazyKv, oldIdx = VulkanQwen4ExpTransformerModel.IndexerRawF16;
+        var oldKv = VulkanQwen4ExpTransformerModel.KvStorage; bool oldLazy = VulkanQwen4ExpTransformerModel.LazyKv;
         var states = new List<VulkanQwen4ExpSequenceState>();
         try
         {
@@ -204,7 +203,6 @@ public sealed class VulkanQwen4ExpRealQsaTests
             {
                 VulkanQwen4ExpTransformerModel.KvStorage = arm.StartsWith("f16") ? VulkanKvStorage.F16 : VulkanKvStorage.F32;
                 VulkanQwen4ExpTransformerModel.LazyKv = !arm.Contains("eager");
-                VulkanQwen4ExpTransformerModel.IndexerRawF16 = arm.Contains("idx16");
                 states.Add(model.CreateState());
             }
             using (var warm = model.CreateState())
@@ -256,7 +254,7 @@ public sealed class VulkanQwen4ExpRealQsaTests
         finally
         {
             foreach (var s in states) s.Dispose();
-            VulkanQwen4ExpTransformerModel.KvStorage = oldKv; VulkanQwen4ExpTransformerModel.LazyKv = oldLazy; VulkanQwen4ExpTransformerModel.IndexerRawF16 = oldIdx;
+            VulkanQwen4ExpTransformerModel.KvStorage = oldKv; VulkanQwen4ExpTransformerModel.LazyKv = oldLazy;
         }
     }
 

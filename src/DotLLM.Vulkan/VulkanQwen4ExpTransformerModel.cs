@@ -44,8 +44,11 @@ public sealed class VulkanQwen4ExpSequenceState : IGdnState
     /// <summary>Test hook: positions the state's own K/V cache holds on the device right now (0 before first use).</summary>
     internal int OwnKvAllocatedForTests => _kv?.AllocatedLength ?? 0;
 
-    /// <summary>The state's QSA indexer key cache (raw + pooled keys per QSA layer), allocated on first use (#819).</summary>
+    /// <summary>The state's QSA indexer key cache (F16 pooled keys per QSA layer + a small raw-key ring), allocated on first use (#819).</summary>
     internal VulkanQwen4ExpIndexerState Indexer => _indexer ??= _indexerFactory!();
+
+    /// <summary>The indexer state when a forward has already created it, else null (a checkpoint of a not-yet-started sequence has nothing to copy).</summary>
+    internal VulkanQwen4ExpIndexerState? IndexerIfCreated => _indexer;
 
     /// <summary>Tokens consumed so far (the next position).</summary>
     public int Length { get; internal set; }
@@ -218,7 +221,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     internal void InvalidateCoreCaches() { _core.Q4InvalidateCaches(); _mtp?.Core.Q4InvalidateCaches(); }
 
     /// <summary>Bytes per token of the K/V + indexer caches in THIS instance's K/V format (what the overflow message and the attach estimate charge).</summary>
-    public long InstanceKvBytesPerToken => Qwen4ExpResidencyPlan.ContextBytes(Config, 4096, KvElementBytes(InstanceKvStorage, _tqConst?.Layout), IndexerRawF16) / 4096;
+    public long InstanceKvBytesPerToken => Qwen4ExpResidencyPlan.ContextBytes(Config, 4096, KvElementBytes(InstanceKvStorage, _tqConst?.Layout)) / 4096;
 
     /// <summary>
     /// The K/V format a new sequence state of THIS model gets (#2299): its own <see cref="ConfigureKvStorage"/> choice, else the process-wide
@@ -467,8 +470,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     {
         // The formats are read now, so one state is internally consistent even if the switches change later.
         var storage = ResolveKvStorage();
-        bool lazy = LazyKv, rawF16 = IndexerRawF16;
-        if (rawF16 && !_qsa.F16Supported) throw new NotSupportedException("F16 indexer keys need qsa_pool_f16raw.spv / convert_f32_to_f16_range.spv next to the other SPIR-V blobs.");
+        bool lazy = LazyKv;
         var tqc = storage == VulkanKvStorage.Tq ? _tqConst : null;
         // A load planned for TurboQuant reserved codes + norms, so a state that is not (yet) in the TurboQuant format must not allocate F16 rows behind that plan
         // (the default state is built in the constructor, before TryUseInPlaceTurboQuantKv; with DOTLLM_VK_QWEN4EXP_KV_LAZY=0 the rows would be allocated whole).
@@ -478,7 +480,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                 ? throw new InvalidOperationException($"This qwen4exp model was loaded with a plan for TurboQuant {_plannedTqBits} bits per coordinate; configure TurboQuant (TryUseInPlaceTurboQuantKv) before the first state or forward instead of allocating {storage} K/V that the plan did not reserve.")
                 : _core.Q4CreateKvCache(_kvCapacity, storage, lazy);
         var state = new VulkanQwen4ExpSequenceState(_core.Q4CreateGdnState(), kvFactory, _ple?.CreateState(),
-            () => new VulkanQwen4ExpIndexerState(_device, _qsa.Ordinal.Count(o => o >= 0), _kvCapacity, _q4.IndexerKeyLength, _q4.IndexerBlockSize, lazy, rawF16));
+            () => new VulkanQwen4ExpIndexerState(_device, _qsa.Ordinal.Count(o => o >= 0), _kvCapacity, _q4.IndexerKeyLength, _q4.IndexerBlockSize, lazy));
         if (_pleDev is not null) state.PleDev = _pleDev.CreateSeqState();   // #2239: a ping-pong pair of conv history (2 x 288 KiB at F32 on Qwen4-35B-A3B), allocated with the state so no forward pays for it
         return state;
     }
