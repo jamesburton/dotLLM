@@ -141,7 +141,9 @@ naming the model; **None** = the model has no implementation on that backend):
 
 The dense GPU hosts decide **per site**, not per model. `CudaTransformerModel` applies q/k/v/o and dense gate/up/down; `RequireAdapterAcceptable` refuses, naming them, only the
 entries that have no hook (an MLA attention entry the layer lacks or whose shape misfits, a dense FFN entry on a MoE layer, a MoE site the layer does not have or with a wrong shape, any other projection name; routed experts, router and shared sites apply since #2143), so an attention-only adapter still works on a Mixtral,
-QwenMoe, OLMoE or gpt-oss GGUF. The F32 dense forward (the Gemma family, OLMo 2, SmolLM3 and Granite with non-foldable scalars) applies q/k/v/o and gate/up/down too (#2160, below); the Gemma 4 forward applies them too (#2159, below); the uncached high-precision (IQ-quant) forward, which takes no KV cache, is refused per call (pass a cache). `VulkanTransformerModel` applies every
+QwenMoe, OLMoE or gpt-oss GGUF. The F32 dense forward (the Gemma family, OLMo 2, SmolLM3 and Granite with non-foldable scalars) applies q/k/v/o and gate/up/down too (#2160, below); the Gemma 4 forward applies them too (#2159, below); the uncached high-precision (IQ-quant) forward, which takes no KV cache, applies the adapter too (#2143: the fused F16-factor kernel over
+the F32 activations, reading the same single staged F16 copy as the cached path, admitted against free VRAM; stage-1 tmp F32 per PRECISION.md E22; CUDA, build-verified,
+`CudaHighPrecisionIqLoraTests` to run on the RTX 3060). `VulkanTransformerModel` applies every
 layout (the Gemma 4 backbone included since #2159). The server's diffusion route (chat completions, streaming and not) applies the request's adapter on every denoise forward (#2143: it answered 400 `lora_not_supported` under #2108 because it
 dropped the adapter), and the diffusion generator keeps the prompt-KV fast path under an adapter: `IModel.DiffusionPrefillPromptKv` / `DiffusionDecodeWithPromptKv` take the adapter (the
 default interface implementation refuses a non-null one), the prompt K/V are captured WITH the adapter, and the store is per canvas block of one generation, so adapter K/V is never seen by a
@@ -352,7 +354,7 @@ Vulkan mutants die (applied twice KL 6.2, skipped entirely KL 0.26). Decode afte
 curated variants index (index version 2; see [CLI.md](CLI.md#model-references) and [SERVER.md](SERVER.md)). Both files are pinned (repo, file, 40-hex revision, sha256) and verified,
 the adapter is applied at runtime through the path above (measured on CPU and Vulkan; CUDA was not run for adapter variants; never merged, the packed base is untouched), the model is served under its own id
 (`.../Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf+abliterated+<source>`), and the plain base id is never answered with it. With an adapter MTP and DFlash follow the rule above, no scheduler is built,
-no recurrent prefix checkpoint is taken under the adapter (a base request could restore it), and a generation session is refused. `perplexity` takes `--lora` and `--variant` too, so the
+recurrent prefix checkpoints are keyed on adapter identity (see "Recurrent prefix partitions" under [Design Decisions](#design-decisions)), and a generation session applies the adapter (`CreateSession(..., adapter)`; a variant applies its own). `perplexity` takes `--lora` and `--variant` too, so the
 measurement below is of base + adapter and not of the base alone. Entries are Apache-2.0 only and restricted to `PQ2_0-mtp`, the only packing verified here.
 
 **Basis check (CPU, real activations, `Bonsai25ImageLoraTests.Oracle_`).** The AtomicChat file states its basis in its own GGUF metadata (`prism.abliterate.basis = "unfolded input basis; A = P^T (s * H(r^T W_fold)), B = -r"`, base `PTQ1_0`); gyr0zepp has no such key and builds `lora_A = w(l) * u^T W` from the decoded Q2_0 weights. AtomicChat reproduces the #2097 figures on the PQ2_0-mtp file (mean `|r.y|` before / after: `ffn_down` 0.513 / 0.0010,
@@ -486,6 +488,43 @@ into the base GEMM epilogue AFTER the delta stage, or applies it later, must ins
 - **No weight merging**: Adapters are never merged into base weights (`W' = W + αBA`). This enables instant switching and concurrent adapters. Trade-off: small per-layer overhead vs. large flexibility gain.
 - **Adapter caching**: Loaded adapters kept in memory (GPU or CPU). Small footprint (10-100MB typical for 7B model adapter).
 - **Hot loading**: Adapters can be loaded/unloaded at runtime without restarting the server.
+- **Recurrent prefix partitions (#2143)**: a recurrent model's prefix checkpoints are keyed on adapter identity (by reference): the base model's partition
+  plus at most one adapter partition (a request under a different adapter drops it). An adapter request restores only its own adapter's checkpoints and
+  never base state; a base request never restores an adapter's. Whether the other partition's checkpoint survives a switch depends on where it lives:
+  - *Tiered cache* (`MaxEntries > 1` or a host / disk budget): one cache whose entries carry their partition, so both partitions' snapshots survive (they
+    are copies) and share ONE entry count, host budget and disk budget (two caches used to double them).
+  - *Single slot, exclusive KV storage* (CPU, Vulkan, the CUDA paged caches): the partition being left is parked with its entry and resumes afterwards. The
+    parked entry is a second resident KV of `2 x layers x kvHeads x headDim x its MaxLength x KV element bytes` plus one recurrent state per checkpoint (for
+    example 16 attention layers, 4 KV heads, head dim 256, F16, 8K positions: 512 MiB). It is not charged up front; it yields: when the active request's KV
+    allocation is refused (`DeviceMemoryAdmissionException`) or its growth is, the parked entry is dropped and the allocation retried.
+  - *Single slot, shared KV storage* (the CUDA Qwen3.5/3.6 hybrids: one model-owned slot behind every handle): the other partition's request overwrites the
+    rows the entry points into, so the entry is dropped when its partition is parked, and every fresh KV allocation (a request, a session, an image request,
+    an agent-policy cold run) drops any retained shared-storage entry. A base conversation therefore re-prefills after an adapter request there, as it did
+    before #2143.
+- **Adapter lifetime: leases (#2143)**: whoever runs with a registry adapter holds a lease (`ILoraAdapterRegistry.Acquire(name)`, an `IDisposable`): the server's chat
+  and completions routes (streaming or not, released in a `finally`, so a client disconnect or an exception releases it too), the chunk-cache explain route, and a
+  generation session opened with `CreateSession(..., LoraAdapterLease)` (released when the session is disposed). `Unload` (`DELETE /v1/lora/{name}`) removes the name at
+  once (a new request gets 400 not-found) but disposes the adapter only when the last lease is released, exactly once; disposing the registry (shutdown) does the same for
+  every adapter. A disposed `LoraAdapter` throws `ObjectDisposedException` from `GetLayerWeights` / `EnumerateWeights`, so a reference that escaped a lease fails loudly
+  instead of running as the base model. When the adapter is disposed, the models that staged it are told (`LoraAdapterLifetime`), and each frees its device copy
+  (CUDA single-slot factors, the Vulkan per-adapter upload cache) at its own next forward or at its disposal, on its own thread (freeing from the releasing request's
+  thread would race a forward on another adapter); the generator drops that adapter's recurrent prefix partition the same way, under its generation gate. The CLI owns
+  its adapters outright (no registry, no unload) and disposes them in a `finally` after the last forward.
+  - **Sharing a lease.** `LoraAdapterLease.Share()` takes another, independent hold on the same adapter (counted by the registry under its lease lock); it works after
+    the name was unloaded (re-acquiring by name would not) and throws on a released lease. The continuous-batch scheduler uses it: `InferenceRequest.AdapterLease` is
+    the caller's lease, `Submit` shares it (and releases the share on a refusal), and the scheduler releases its share **on its own thread** when it retires the
+    sequence (completion, every failure path, the cancelled sweep, a queued cancel, `Dispose`), never in the cancellation callback: a cancelled request's task
+    completes while its sequence may still be inside a forward, and the handler's own lease is then gone. Preemption keeps the share; a prefill/decode handoff moves it
+    with the sequence.
+  - **Freed without waiting for the next adapter forward.** Every host that stages adapters (CUDA dense / CPU+GPU hybrid / Qwen3.5 dense and MoE hybrids, Vulkan dense
+    and Qwen3.5 hybrids) also drains on its base forwards, and implements `IModel.DrainReleasedLoraAdapters()`; the server subscribes to
+    `LoraAdapterLifetime.Released` and runs that drain under the request gate and the scheduler's model lease, so an idle model frees a deleted adapter's device copy too.
+  - **Views.** A holder may stage a view of the registry's adapter (`ScaledLoraAdapter`, a per-device layer window): views implement `ILoraAdapterView`,
+    `LoraAdapterLifetime.Watch` keys on the unwrapped adapter (`LoraAdapterLifetime.Unwrap`) and posts the object that was watched, and the drains match through
+    `LoraAdapterLifetime.SameAdapter`, so releasing the registry's instance frees every view's upload.
+  - **A variant's built-in adapter** (`TextGenerator.DefaultAdapter`) is leased the same way: the generator holds the owning lease, `Generate`, streaming and sessions
+    share it, and `ReleaseDefaultAdapter` (model unload) disposes it after the last of them; a request after the release is refused (`ObjectDisposedException`), never
+    answered from the base model.
 
 ## Performance — Macro-Bench (Phase 4d.3)
 

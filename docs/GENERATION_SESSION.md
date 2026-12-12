@@ -67,6 +67,12 @@ recurrent state were built under (`ActiveModifiersDigest.Compute` hashes overlay
 provider is given, *every* operation (including `RollbackTo`, `CanRollbackTo` and the probes) compares it with the creation tag and throws
 `InvalidOperationException` naming exactly the differing fields; `ValidateProvenance(tag)` does the same explicitly. Stale state is never reused.
 
+The tag's `LoraDigest` (#2143, empty by default) is the one field the engine checks itself: a session whose forwards apply a LoRA adapter (`CreateSession(...,
+adapter)`, the lease overload, or a "base + adapter" variant's own adapter) must be opened with `tag.WithLora(adapter)` (the adapter's content digest,
+`ModifierSetDigest.OfLora`), and a base session with an empty one; anything else is an `ArgumentException` before any state is allocated. A session opened with
+`CreateSession(options, tag, LoraAdapterLease)` owns the lease and releases it last when it is disposed, so unloading the adapter from the registry mid-session
+defers its disposal until then (see [LORA.md](LORA.md#design-decisions)).
+
 ## Rollback
 
 | Model kind | `RollbackTo(k)` | Cost |

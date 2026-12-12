@@ -2078,6 +2078,26 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     internal int DiffusionPromptKvDeviceLenForTests => _pkvStore?.PromptLen ?? 0;
     private VulkanLoraAdapter? _currentLora;
 
+    // Adapters the registry released (#2143, LoraAdapterLifetime): their uploads are dropped at this model's next adapter-capable forward, on its own thread
+    // (the cache used to keep every adapter ever used until the model was unloaded).
+    private readonly LoraReleaseInbox _loraReleased = new();
+
+    /// <inheritdoc/>
+    /// <remarks>#2143: frees what this model staged for adapters the registry released; called by the server under the model's gate when an adapter goes,
+    /// so an idle model (or one serving only base requests) does not hold a deleted adapter's device memory.</remarks>
+    public void DrainReleasedLoraAdapters() { if (_loraReleased is { IsEmpty: false }) DrainReleasedLora(); }
+
+    private void DrainReleasedLora()
+    {
+        bool dropped = false;
+        while (_loraReleased is not null && _loraReleased.TryTake(out var released))
+        {
+            if (DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_loraValidated, released)) _loraValidated = null;
+            dropped |= _loraCache.Remove(released) > 0;
+        }
+        if (dropped) InvalidateKernelCaches();   // a freed buffer handle can be recycled: no descriptor set may still name one
+    }
+
     // Fused LoRA delta-GEMV (single dispatch in place of the four-step
     // matmul(B) → matmul(A) → add → vkCmdCopyBuffer chain). Null when the
     // .spv is missing (older builds); router falls back to the un-fused
@@ -4469,6 +4489,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
     {
+        if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();   // #2143: on this model's thread, before anything of this forward is recorded
         if (adapter is null)
             return Forward(tokenIds, positions, deviceId, kvCache);
 
@@ -4482,6 +4503,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         // Routed experts packed (#2131), every other admitted site staged (#2215); 16-bit factors on the Gemma 4 backbone (#2159). A split host's batch pins the windows it
         // prepared (_loraPinned, #2143), so this request's upload never evicts another request's prepared one under memory pressure.
         var vkLora = _loraCache.GetOrAdd(adapter, ChooseLoraFactorFormat(adapter), LoraSiteContract, _loraPinned);
+        _loraReleased?.Watch(adapter);   // #2143: dropped from the cache when the registry releases it
         LastLoraFormat = vkLora.Format;
         LastLoraTmpBf16 = vkLora.Format != VulkanLoraAdapter.FactorFormat.F32 && LoraTmpBf16Wanted;
         LastLoraDeviceBytes = vkLora.DeviceBytes;

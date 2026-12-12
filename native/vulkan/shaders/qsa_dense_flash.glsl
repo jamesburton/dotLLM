@@ -52,7 +52,12 @@
 layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly  buffer BufQ   { float q[]; };      // [T, numHeads * 256] F32, row qBase + r
-#if defined(KV_Q8)
+#if defined(KV_TQ)
+// TurboQuant (#2299 V3): code words at 1 / 2 (kw / vw), K / V norms at 12 / 13, centroids at 14 (kv_load.glsl); each loaded vector is decoded to the F16 LDS tile
+// (centroid x norm, rounded once to F16): a bounded shared-memory tile, never a stored wider copy (rule 2). Q arrives rotated into K code space; the output is
+// in V code space and the host rotates it back.
+#include "kv_load.glsl"
+#elif defined(KV_Q8)
 layout(set = 0, binding = 1, std430) readonly  buffer BufK   { uint kw[]; };      // [pos, numKvHeads * 256] Q8_0 blocks: [f32 scale][32 x int8] (9 words)
 layout(set = 0, binding = 2, std430) readonly  buffer BufV   { uint vw[]; };
 #else
@@ -87,6 +92,24 @@ shared float16_t pSlab[BR * P_STRIDE];
 uvec4 kr[ROWS_PT * 2];
 uvec4 vr[ROWS_PT * 2];
 
+#if defined(KV_TQ)
+// 16 consecutive codes of head vector hv starting at dim d0 (a multiple of 16: word aligned at 4 and 8 bits) -> 16 halves (centroid * norm, RNE to F16).
+void loadTq(bool isK, uint hv, uint d0, out uvec4 lo, out uvec4 hi) {
+    uint wb = hv * TQ_CODE_UINTS + ((d0 * TQ_MSE_BITS) >> 5u);
+    float norm = isK ? tqNorm(kn[tqNormWord(hv)], hv) : tqNorm(vn[tqNormWord(hv)], hv);
+    float c[16];
+    [[unroll]] for (uint j = 0u; j < 16u; j++) {
+        uint bit = j * TQ_MSE_BITS;
+        uint w = isK ? kw[wb + (bit >> 5u)] : vw[wb + (bit >> 5u)];
+        c[j] = tqCent[(w >> (bit & 31u)) & TQ_CODE_MASK] * norm;
+    }
+    f16vec4 a = f16vec4(roundToHalfRne(vec4(c[0], c[1], c[2], c[3]))), b = f16vec4(roundToHalfRne(vec4(c[4], c[5], c[6], c[7])));
+    f16vec4 e = f16vec4(roundToHalfRne(vec4(c[8], c[9], c[10], c[11]))), f = f16vec4(roundToHalfRne(vec4(c[12], c[13], c[14], c[15])));
+    lo = uvec4(packFloat2x16(a.xy), packFloat2x16(a.zw), packFloat2x16(b.xy), packFloat2x16(b.zw));
+    hi = uvec4(packFloat2x16(e.xy), packFloat2x16(e.zw), packFloat2x16(f.xy), packFloat2x16(f.zw));
+}
+#endif
+
 #if defined(KV_Q8)
 // 16 Q8_0 elements (half a block) at element index e (multiple of 16) of a word buffer -> 16 halves (value * scale, rounded once to F16).
 uvec4 q8Half(uint w0, uint w1, uint w2, uint w3, float d, uint sel) {
@@ -117,7 +140,11 @@ void loadTile(uint kv0, uint kvEnd, uint kvStride, uint hkv, uint tid) {
         uint key = kv0 + c;
         if (key < kvEnd) {
             uint elem = key * kvStride + hkv * uint(HD) + d0;
-#if defined(KV_Q8)
+#if defined(KV_TQ)
+            uint hv = key * pc.numKvHeads + hkv;
+            loadTq(true,  hv, d0, kr[r * 2u], kr[r * 2u + 1u]);
+            loadTq(false, hv, d0, vr[r * 2u], vr[r * 2u + 1u]);
+#elif defined(KV_Q8)
             loadQ8(true,  elem, kr[r * 2u], kr[r * 2u + 1u]);
             loadQ8(false, elem, vr[r * 2u], vr[r * 2u + 1u]);
 #else
