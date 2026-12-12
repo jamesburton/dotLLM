@@ -439,7 +439,15 @@ public sealed class GenerationSessionPromptLookupTests : IClassFixture<TinyQwen>
         Assert.Equal(FinishReason.Stop, expected.Finish);
         Assert.Equal(at + 2, expected.Tokens.Length);   // control: the stop string really ends the plain run, token kept
 
-        await using var spec = gen.CreateSession(options, Tag(), promptLookup: Lookup(8, 3));
+        // Oracle drafts (the unconstrained continuation) so the token completing the stop string is a DRAFT inside a batch, never the sampled t0 of a round.
+        int draftTokens = new[] { 8, 6, 4, 3 }.First(d => (at + 1) % (d + 1) != 0);
+        await using var spec = gen.CreateSession(options, Tag(), promptLookup: Lookup(draftTokens, 3));
+        spec.LookupDraftOverrideForTest = (history, d) =>
+        {
+            int generated = history.Length - Prompt.Length, n = 0;
+            for (; n < d.Length && generated + n < run.Length; n++) d[n] = run[generated + n];
+            return n;
+        };
         await spec.PrefillAsync(Prompt);
         var actual = await Segment(spec, new StopAfter(100));
         AssertSamePause(expected, actual, "stop string");
