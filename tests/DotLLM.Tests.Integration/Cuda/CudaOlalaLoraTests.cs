@@ -163,13 +163,15 @@ public sealed class CudaOlalaLoraTests
         }
     }
 
-    /// <summary>Can the BF16 operating-point gate fail? Mutants on the BF16 arm at mag 0.03 (the result of this probe is recorded in the PR body).</summary>
-    [SkippableTheory]
-    [InlineData("ScaleX2", null)]
-    [InlineData("SkipSite", "ssm_in")]
-    [InlineData("SkipSite", "attn_output")]
-    [InlineData("SkipSite", "ffn_up_exps.*")]
-    public void Bf16OperatingPointGate_Mutants(string mutantName, string? site)
+    /// <summary>
+    /// Can the BF16 operating-point gate fail? MEASURED on the RTX 3060 (2026-12-12), mag 0.03, gate 1.19E-4 KL / 6.8E-2 |dlogit|:
+    /// adapter scale x2 = KL 4.49E-3 / 0.273 (KILLED, 38x over the gate); SkipSite ssm_in = 1.27E-4 / 4.1E-2 (killed by 7%, too marginal to assert);
+    /// SkipSite attn_output = 5.08E-5 and SkipSite ffn_up_exps = 4.39E-5 (both SURVIVE: a single dropped site at this adapter strength is below the BF16 floor).
+    /// So this gate catches gross scale/magnitude errors only and does NOT discriminate single-site defects: that is the F32-activation control arm's job
+    /// (<see cref="Mutant_IsDetectedByTheControlArmGate"/>, all 19 mutants killed). Only the scale mutant is asserted here.
+    /// </summary>
+    [SkippableFact]
+    public void Bf16OperatingPointGate_DetectsAScaleDoubling()
     {
         RequireTiny(out var c);
         var (f, cfg) = OpenTiny();
@@ -179,11 +181,8 @@ public sealed class CudaOlalaLoraTests
         using var cuda = LoadBf16(f, cfg);
         int[] dec = Decode(c, 6);
         float[] want = CpuMerged(f, cfg, ad, c.Ids, dec, c.Vocab);
-        float[] got;
-        if (mutantName == "ScaleX2") got = CudaWith(cuda, ad2, c.Ids, dec, c.Vocab);
-        else { cuda.LoraMutant = Enum.Parse<CudaOlalaLoraMutant>(mutantName); cuda.LoraMutantSite = site; got = CudaWith(cuda, ad, c.Ids, dec, c.Vocab); }
-        var (kl, ab) = Compare($"BF16 mutant {mutantName} {site}", want, got, c.L + dec.Length, c.Vocab);
-        Assert.True(kl > Bf16KlGate || ab > Bf16AbsGate, $"mutant {mutantName} {site} SURVIVED the BF16 operating-point gate (KL {kl:E2}, |dlogit| {ab:E2})");
+        var (kl, ab) = Compare("BF16 mutant ScaleX2", want, CudaWith(cuda, ad2, c.Ids, dec, c.Vocab), c.L + dec.Length, c.Vocab);
+        Assert.True(kl > Bf16KlGate || ab > Bf16AbsGate, $"scale x2 SURVIVED the BF16 operating-point gate (KL {kl:E2}, |dlogit| {ab:E2})");
     }
 
     /// <summary>Each site alone (router, shared, routed experts, every dense projection): parity with the CPU merged forward AND proof that the site is observable.</summary>
