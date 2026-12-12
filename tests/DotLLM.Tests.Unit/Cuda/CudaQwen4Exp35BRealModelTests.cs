@@ -33,17 +33,17 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         => ScoreCuda(ptx, file, maxChunks, sub, ctx, out _, out _, mutate);
 
     private Qwen4Exp35BRealModelTests.KlScore ScoreCuda(string ptx, string file, int maxChunks, int sub, int ctx, out int cpuLayers, out long streamed,
-        Func<ModelConfig, ModelConfig>? mutate = null, bool? gqaGather = null, int decodeRowsFrom = int.MaxValue, int decodeRows = 1, bool? pleDevice = null)
+        Func<ModelConfig, ModelConfig>? mutate = null, bool? gqaGather = null, int decodeRowsFrom = int.MaxValue, int decodeRows = 1, bool? pleDevice = null, int chunkRows = 0, CudaQwen3MoeHybridTransformerModel.Q4Mutant mutant = CudaQwen3MoeHybridTransformerModel.Q4Mutant.None, int prefillSub = 0)
     {
         // #2239: pleDevice true/false pins the device n-gram branch (it is mapped at LOAD and used per forward) for this model; null follows DOTLLM_CUDA_Q4E_PLE_DEVICE.
         bool priorPle = CudaQwen3MoeHybridTransformerModel.PleDeviceEnabled;
         if (pleDevice is { } pd) CudaQwen3MoeHybridTransformerModel.PleDeviceEnabled = pd;
-        try { return ScoreCudaCore(ptx, file, maxChunks, sub, ctx, out cpuLayers, out streamed, mutate, gqaGather, decodeRowsFrom, decodeRows); }
+        try { return ScoreCudaCore(ptx, file, maxChunks, sub, ctx, out cpuLayers, out streamed, mutate, gqaGather, decodeRowsFrom, decodeRows, chunkRows, mutant, prefillSub); }
         finally { CudaQwen3MoeHybridTransformerModel.PleDeviceEnabled = priorPle; }
     }
 
     private Qwen4Exp35BRealModelTests.KlScore ScoreCudaCore(string ptx, string file, int maxChunks, int sub, int ctx, out int cpuLayers, out long streamed,
-        Func<ModelConfig, ModelConfig>? mutate, bool? gqaGather, int decodeRowsFrom, int decodeRows)
+        Func<ModelConfig, ModelConfig>? mutate, bool? gqaGather, int decodeRowsFrom, int decodeRows, int chunkRows, CudaQwen3MoeHybridTransformerModel.Q4Mutant mutant, int prefillSub)
     {
         using var gguf = GgufFile.Open(Qwen4Exp35BRealModelTests.FindGguf()!);
         var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
@@ -52,11 +52,20 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         using var cuda = CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(gguf, cfg, CudaQwen4ExpPrecisionSetting.FromEnvironment(), 0, ptx, offload);
         output.WriteLine($"placement: {cuda.MoeOffloadSummary ?? "all experts resident"}");
         cuda.Q4QsaGqaOverride = gqaGather;
+        cuda.Q4Mutation = mutant;
+        if (chunkRows > 0) cuda.Q4ChunkRows = chunkRows;   // #2292: 0 = the automatic chunk
+        output.WriteLine($"prefill chunk: {(chunkRows > 0 ? chunkRows + " (pinned)" : "automatic")}");
         IKvCache? kv = null;
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var s = Qwen4Exp35BRealModelTests.Score((ids, at) =>
         {
             if (at == 0) kv = cuda.CreateKvCache(ctx);
+            // #2292: the unscored first half of a prefillSub run goes through big forwards that return only the last row's logits (a 2048-row all-logits buffer is 2 GB of managed memory here).
+            if (prefillSub > 0 && at + ids.Length <= ctx / 2)
+            {
+                using var big = cuda.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1, kv, lastTokenLogitsOnly: true);
+                return Array.Empty<float>();
+            }
             // From decodeRowsFrom on the sub-chunk is fed in calls of decodeRows rows (1 = token-by-token decode), the shapes the grouped QSA gather serves.
             int step = at >= decodeRowsFrom ? decodeRows : ids.Length;
             var a = new float[(long)ids.Length * cfg.VocabSize];
@@ -67,7 +76,7 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
                 new ReadOnlySpan<float>((void*)t.DataPointer, n * cfg.VocabSize).CopyTo(a.AsSpan((int)((long)o * cfg.VocabSize), n * cfg.VocabSize));
             }
             return a;
-        }, cfg.VocabSize, file, maxChunks, sub);
+        }, cfg.VocabSize, file, maxChunks, sub, prefillSub);
         output.WriteLine($"CUDA vs llama.cpp CPU [{file}]: mean KL {s.MeanKl:E3} max {s.MaxKl:E3} top-1 {s.Top1:P1} over {s.N} positions ({sw.Elapsed.TotalSeconds:F0}s); " +
                          $"CPU-leg experts {cuda.CpuMoeExpertsComputed}, streamed {cuda.CpuMoeExpertsStreamed}");
         cpuLayers = cuda.CpuMoeLayers; streamed = cuda.CpuMoeExpertsStreamed;
@@ -205,6 +214,39 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         foreach (var (k, v) in prof.OrderByDescending(p => p.Value))
             output.WriteLine($"  stage {k,-12} {v / Profiled,8:F2} ms/token");
         Assert.NotEmpty(prof);
+    }
+
+    /// <summary>
+    /// #2292: the one arm that can see the chunk size. The c256 and 8k arms above feed 32 / 128-row calls, every forward below 512 rows, so chunk 512 vs 2048 never engages in them.
+    /// Here the unscored first half of the 8192-token chunk (4096 tokens) is fed in forward calls of 2048 rows returning only the last row (a 2048-row all-logits buffer is 2 GB of managed memory), through 512-row chunks (4 per call), then
+    /// through 2048-row chunks (pinned: the automatic choice depends on the free memory left after a long-context KV cache and may be smaller). Both must hold the gate; a different chunk is a
+    /// different CPU/GPU expert split, so the two means are compared by the gate, not as a point (the noise band).
+    /// </summary>
+    [SkippableFact]
+    public void Cuda_Kl_8kIn2048RowCalls_Chunk512_And_Chunk2048_BothWithinTheGate()
+    {
+        SkipUnlessReady("wiki-c8192.kld", out string ptx);
+        var a = ScoreCuda(ptx, "wiki-c8192.kld", 1, 128, 8192, out _, out _, chunkRows: 512, prefillSub: 2048);
+        var b = ScoreCuda(ptx, "wiki-c8192.kld", 1, 128, 8192, out _, out _, chunkRows: 2048, prefillSub: 2048);
+        double gate = CudaGateFactor * Qwen4Exp35BRealModelTests.NoiseFloorKl;
+        output.WriteLine($"KL-CHUNK 8k one forward: chunk 512 {a.MeanKl:E4} (top-1 {a.Top1:P2}) vs chunk 2048 {b.MeanKl:E4} (top-1 {b.Top1:P2}); gate {gate:E4}; delta {b.MeanKl - a.MeanKl:E2}");
+        Assert.True(a.MeanKl < gate, $"chunk 512 arm {a.MeanKl:E3} above the gate");
+        Assert.True(b.MeanKl < gate, $"chunk 2048 arm {b.MeanKl:E3} above the gate");
+        Assert.True(b.Top1 > a.Top1 - 0.005, $"top-1 fell by more than 0.5 pt ({a.Top1:P2} -> {b.Top1:P2})");
+    }
+
+    /// <summary>Mean KL of the 8k arm through 512-row chunks, unmutated (framework RTX 3060, 31 CPU layers, 2026-12-09: 1.846e-2, top-1 94.3%); the mutant arm must beat 1.5x of it when it stays under the loose gate.</summary>
+    private const double Kl8kChunkedBaseline = 1.85e-2;
+
+    /// <summary>The chunk arm can fail: with every chunk after the first of a forward given shifted positions (a bug that exists only when a forward is chunked), the 2048-row-call 8k arm must score above the gate.</summary>
+    [SkippableFact]
+    public void Mutant_ChunkPositionShift_8kIn2048RowCalls_ScoresAboveTheGate()
+    {
+        SkipUnlessReady("wiki-c8192.kld", out string ptx);
+        var m = ScoreCuda(ptx, "wiki-c8192.kld", 1, 128, 8192, out _, out _, chunkRows: 512, prefillSub: 2048, mutant: CudaQwen3MoeHybridTransformerModel.Q4Mutant.ChunkPositionShift);
+        double gate = CudaGateFactor * Qwen4Exp35BRealModelTests.NoiseFloorKl;
+        output.WriteLine($"MUTANT ChunkPositionShift, 8k in 2048-row calls through 512-row chunks: mean KL {m.MeanKl:E4} vs gate {gate:E4}");
+        Assert.True(m.MeanKl > gate || m.MeanKl > 1.5 * Kl8kChunkedBaseline, $"the mutant scored {m.MeanKl:E3}, within 1.5x the unmutated arm ({Kl8kChunkedBaseline:E3}) and under the gate: the arm cannot see chunking");
     }
 
     /// <summary>One 8192-token chunk, so the QSA indexer selects blocks (past the 2048-token budget) on the real model.</summary>

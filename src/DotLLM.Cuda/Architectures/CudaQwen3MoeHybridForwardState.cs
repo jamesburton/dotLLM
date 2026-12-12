@@ -218,6 +218,11 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
         if (seqLen <= _currentSeqLen) return;
 
         int cap = RoundUpCapacity(seqLen);
+        // #2292: admitted against free device memory (the buffers being replaced count as free): these are F32 and scale with the forward's rows.
+        // Only a real chunk is asked: the constructor's 1-row buffers (and a decode step's) run before any context-bound free-memory reading exists and cost KiB.
+        if (cap > CapacityGranularity)
+            CudaAdmission.EnsureFits($"qwen3-moe-hybrid per-token forward scratch for {cap} rows ({SequenceBytesAt(cap) / Math.Max(1, cap):N0} B/row)", SequenceBytesAt(cap),
+                releasedBytes: SequenceBytes, remedies: "Bound the forward with --prefill-chunk-size (e.g. 512), or free GPU memory");
         FreeSequenceBuffers();
 
         HiddenState = AllocDevice((long)cap * _hiddenSize * sizeof(float));
@@ -244,7 +249,22 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
         TokenIdsDevice = AllocDevice((long)cap * sizeof(int));
         PositionsDevice = AllocDevice((long)cap * sizeof(int));
 
+        SequenceBytes = SequenceBytesAt(cap);
         _currentSeqLen = cap;
+    }
+
+    /// <summary>Device bytes of the per-token sequence buffers currently held.</summary>
+    internal long SequenceBytes { get; private set; }
+
+    /// <summary>Device bytes of the per-token sequence buffers at a capacity of <paramref name="seqLen"/> tokens rounded by <see cref="RoundUpCapacity"/>; the same list as <see cref="EnsureCapacity"/>'s allocations (estimate and allocation cannot drift apart).</summary>
+    internal long SequenceBytesAt(int seqLen)
+    {
+        long cap = seqLen <= 0 ? 0 : RoundUpCapacity(seqLen);
+        long f = sizeof(float);
+        return cap * _hiddenSize * f * 3
+               + (_dConv - 1 + cap) * _convDim * f + cap * _convDim * f + cap * _gdnVDim * f + cap * _gdnHeads * f * 2 + cap * _gdnKDim * f * 2 + cap * _gdnVDim * f * 3
+               + cap * 2 * _qElems * f + cap * _qElems * f * 3 + cap * _kvElems * f * 2
+               + cap * sizeof(int) * 2;
     }
 
     /// <summary>
@@ -277,6 +297,7 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
 
     private void FreeSequenceBuffers()
     {
+        SequenceBytes = 0;
         FreeIfNonZero(ref HiddenState);
         FreeIfNonZero(ref Residual);
         FreeIfNonZero(ref NormOutput);

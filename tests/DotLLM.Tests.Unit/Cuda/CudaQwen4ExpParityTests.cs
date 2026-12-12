@@ -334,6 +334,46 @@ public sealed class CudaQwen4ExpParityTests
         finally { try { File.Delete(path); } catch (IOException) { } }
     }
 
+    /// <summary>
+    /// #2292: the LM head runs in tiles of <c>Q4HeadTileRows</c> (128) rows. A forward over 300 rows (tiles of 128 / 128 / 44, chunk 200 so a tile also straddles a chunk edge)
+    /// returns the same row r as a forward over only the first r + 1 tokens, for rows at the tile edges. A wrong tile offset (the residual row or the result row) puts another
+    /// row's logits in place and fails the rows past the first tile (mutant: shift the result row by one inside the tile loop).
+    /// </summary>
+    [SkippableFact]
+    public void HeadTiles_ReturnTheSameRowsAsPrefixForwards() => HeadTiles(CudaQwen3MoeHybridTransformerModel.Q4Mutant.None);
+
+    /// <summary>The head-tile test can fail: a tile that reads its residual rows one row late must trip it.</summary>
+    [SkippableFact]
+    public void HeadTiles_Mutant_RowShift_IsCaught()
+        => Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => HeadTiles(CudaQwen3MoeHybridTransformerModel.Q4Mutant.HeadTileRowShift));
+
+    private void HeadTiles(CudaQwen3MoeHybridTransformerModel.Q4Mutant mutant)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        string path = Path.Combine(Path.GetTempPath(), "dotllm-q4e-head-" + Guid.NewGuid().ToString("N") + ".gguf");
+        File.WriteAllBytes(path, Qwen4ExpRandomGguf.Build(SparseGeometry with { Context = 512 }, Q4eQuant.F32));
+        try
+        {
+            using var m = Q4eCudaRig.LoadCuda(path, ptx, CudaQwen4ExpPrecision.Reference, out var g);
+            using var _ = g;
+            const int T = 300;
+            var ids = VulkanQwen4ExpParityTests.Ids(T, m.Config.VocabSize, seed: 57);
+            var pos = Enumerable.Range(0, T).ToArray();
+            m.Q4ChunkRows = 200;
+            m.Q4Mutation = mutant;
+            using var all = m.Forward(ids, pos, -1, m.CreateKvCache(320));
+            double worst = 0;
+            foreach (int r in new[] { 0, 1, 127, 128, 129, 199, 200, 255, 256, 299 })
+            {
+                using var one = m.Forward(ids[..(r + 1)], pos[..(r + 1)], -1, m.CreateKvCache(320), lastTokenLogitsOnly: true);
+                worst = Math.Max(worst, VulkanQwen4ExpParityTests.Compare(Q4eCudaRig.Row(all, r), Q4eCudaRig.Row(one, 0)).RelL2);
+            }
+            _out.WriteLine($"head tiles: worst relL2 of the all-rows forward vs prefix forwards {worst:E3}");
+            Assert.True(worst < 1e-3, $"a tiled head row differs from its prefix forward: {worst:E3}");
+        }
+        finally { try { File.Delete(path); } catch (IOException) { } }
+    }
+
     /// <summary>An uncached window (no KV handle) equals the cached forward of the same tokens.</summary>
     [SkippableFact]
     public void UncachedWindow_EqualsCached()
