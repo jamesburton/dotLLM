@@ -10,7 +10,8 @@ namespace DotLLM.Models.Architectures;
 /// Loads a llama.cpp-format LoRA adapter GGUF (<c>general.type = adapter</c>, <c>adapter.type = lora</c>, <c>adapter.lora.alpha</c> (the underscore spelling is a fallback),
 /// tensors <c>blk.N.&lt;site&gt;.weight.lora_a</c> / <c>.lora_b</c>) into a runtime <see cref="LoraAdapter"/> (issue #2097). The factors are copied
 /// verbatim (no merge into the base weights, no widening): GGUF <c>lora_a</c> is <c>[in, rank]</c> = dotLLM's <c>B</c> (<c>[rank, in]</c> row-major) and
-/// <c>lora_b</c> is <c>[rank, out]</c> = dotLLM's <c>A</c> (<c>[out, rank]</c> row-major). The scale is <c>alpha / rank</c> like llama.cpp.
+/// <c>lora_b</c> is <c>[rank, out]</c> = dotLLM's <c>A</c> (<c>[out, rank]</c> row-major). The scale is <c>alpha / rank</c> like llama.cpp, with the rank of each tensor
+/// (tensors may differ in rank, #2172: llama.cpp reads it from each <c>lora_b</c>; the converter ignores rsLoRA and the PEFT patterns, so nothing of them is in the file).
 /// </summary>
 public static unsafe class GgufLoraAdapterLoader
 {
@@ -117,7 +118,7 @@ public static unsafe class GgufLoraAdapterLoader
     private const string StackedExperts = "mlp.experts.*.";
 
     /// <summary>Loads the adapter GGUF at <paramref name="path"/>.</summary>
-    /// <exception cref="NotSupportedException">The file is not a LoRA adapter, targets the vision tower or an unsupported tensor, or mixes ranks.</exception>
+    /// <exception cref="NotSupportedException">The file is not a LoRA adapter, or targets the vision tower or an unsupported tensor.</exception>
     /// <param name="name">Adapter name.</param>
     /// <param name="path">The adapter GGUF.</param>
     /// <param name="baseConfig">The base the adapter will run on: q/k rows are converted to its order (#2200). Shape checks are the model's.</param>
@@ -200,19 +201,25 @@ public static unsafe class GgufLoraAdapterLoader
             int r = p.A.Shape[1];
             if (p.B.Value.Shape[0] != r)
                 throw new InvalidDataException($"LoRA adapter '{path}': layer {key.Layer} '{key.Proj}' rank mismatch (lora_a {p.A.Shape}, lora_b {p.B.Value.Shape}).");
-            if (rank == 0) rank = r;
-            else if (rank != r) throw new NotSupportedException($"LoRA adapter '{path}' mixes ranks ({rank} and {r}); one rank per adapter is supported.");
+            // Ranks may differ per tensor (#2172): llama.cpp reads the rank from each lora_b (llama-adapter.h get_scale: `rank = b->ne[0]`), so the scale is alpha / THIS tensor's rank.
+            // The adapter-level rank is the maximum; a site of another rank carries its own rank and scale.
+            if (r > rank) rank = r;
         }
+        // The embedding site (#2173) carries its own rank like every other site (#2172): it counts toward the maximum, and AddTokenEmbedding marks its SiteRank / SiteScale.
+        int embRank = 0;
         if (embdA is { } ea)
         {
             // converter: `lora_a = lora_a.T` for token_embd (llm_build_inp_embd gathers rows of it): ggml lora_a [rank, vocab] (torch [vocab, rank]), lora_b [rank, hidden].
-            int er = ea.Shape[0];
-            if (embdB!.Value.Shape[0] != er)
+            embRank = ea.Shape[0];
+            if (embdB!.Value.Shape[0] != embRank)
                 throw new InvalidDataException($"LoRA adapter '{path}': token_embd rank mismatch (lora_a {ea.Shape}, lora_b {embdB.Value.Shape}).");
-            if (rank == 0) rank = er;
-            else if (rank != er) throw new NotSupportedException($"LoRA adapter '{path}' mixes ranks ({rank} and {er}); one rank per adapter is supported.");
+            if (embRank > rank) rank = embRank;
         }
-        if (!hasAlpha || alpha == 0f) alpha = rank;   // no alpha key, or alpha 0 -> scale 1 (as llama.cpp)
+        // No alpha key, or alpha 0 -> scale 1 at every site (llama.cpp: `alpha ? scale * alpha / rank : scale`).
+        bool unitScale = !hasAlpha || alpha == 0f;
+        float alpha0 = alpha;
+        float adapterAlpha = unitScale ? rank : alpha;   // adapter-level Alpha / Rank: the scale of the largest-rank sites
+        alpha = adapterAlpha;
 
         var targets = pairs.Keys.Select(k => k.Proj.StartsWith(StackedExperts, StringComparison.Ordinal) ? "mlp.experts." + k.Proj[StackedExperts.Length..] : k.Proj).Concat(embdA is null ? [] : [LoraAdapter.EmbedTokensSite]).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
         var adapter = new LoraAdapter(name, rank, alpha, targets);
@@ -236,8 +243,11 @@ public static unsafe class GgufLoraAdapterLoader
                 int inDim = aDesc.Shape[0], outDim = bDesc.Shape[1];
                 bool stacked = key.Proj.StartsWith(StackedExperts, StringComparison.Ordinal);
                 int count = stacked ? aDesc.Shape[2] : 1;
-                int siteRank = aDesc.Shape[1];   // the tensor's own rank (one rank per adapter today; sized per site so a per-site rank needs no change here)
+                // This tensor's OWN rank (#2172), never the adapter-level (maximum) rank: a stacked-expert slab, its byte offsets and every per-expert entry are sized and marked from it.
+                int siteRank = aDesc.Shape[1];
                 long aElemsOne = (long)inDim * siteRank, bElemsOne = (long)outDim * siteRank;
+                bool ownRank = siteRank != rank;
+                float siteScale = ownRank ? (unitScale ? 1f : alpha0 / siteRank) : float.NaN;
                 for (int e = 0; e < count; e++)
                 {
                     string proj = stacked ? $"mlp.experts.{e}.{key.Proj[StackedExperts.Length..]}" : key.Proj;
@@ -262,7 +272,8 @@ public static unsafe class GgufLoraAdapterLoader
                             Buffer.MemoryCopy((void*)srcA, (void*)bH, aBytes, aBytes);
                             Buffer.MemoryCopy((void*)srcB, (void*)aH, bBytes, bBytes);
                         }
-                        adapter.AddLayerWeights(key.Layer, proj, new LoraLayerWeights(aH, bH, inDim, outDim, dt));
+                        adapter.AddLayerWeights(key.Layer, proj, new LoraLayerWeights(aH, bH, inDim, outDim, dt,
+                            SiteRank: ownRank ? siteRank : 0, SiteScale: siteScale));
                     }
                     catch
                     {
@@ -280,7 +291,7 @@ public static unsafe class GgufLoraAdapterLoader
         }
         try
         {
-            if (embdA is { } ea2) AddTokenEmbedding(adapter, path, file, ea2, embdB!.Value, rank, narrowF32ToF16);
+            if (embdA is { } ea2) AddTokenEmbedding(adapter, path, file, ea2, embdB!.Value, embRank, rank, unitScale, alpha0, narrowF32ToF16);
         }
         catch
         {
@@ -310,7 +321,7 @@ public static unsafe class GgufLoraAdapterLoader
     /// <c>token_embd.weight.lora_a/b</c> into the embedding site: lora_a is [vocab, rank] row-major (the converter transposes the PEFT <c>lora_embedding_A</c> [rank, vocab]); the site
     /// stores B (down) as [rank, vocab] like every other site, so the factor is transposed back here; lora_b is [hidden, rank] verbatim (A, up).
     /// </summary>
-    private static void AddTokenEmbedding(LoraAdapter adapter, string path, GgufFile file, GgufTensorDescriptor a, GgufTensorDescriptor b, int rank, bool narrowF32ToF16)
+    private static void AddTokenEmbedding(LoraAdapter adapter, string path, GgufFile file, GgufTensorDescriptor a, GgufTensorDescriptor b, int rank, int adapterRank, bool unitScale, float alpha0, bool narrowF32ToF16)
     {
         if (a.QuantizationType != b.QuantizationType)
             throw new NotSupportedException($"LoRA adapter '{path}': token_embd mixes factor types {a.QuantizationType}/{b.QuantizationType}.");
@@ -347,7 +358,9 @@ public static unsafe class GgufLoraAdapterLoader
                 }
             if (narrow) NarrowToF16((float*)file.TensorDataPointer(b), (Half*)aH, aElems, path, (LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite));
             else Buffer.MemoryCopy((void*)file.TensorDataPointer(b), (void*)aH, aElems * esz, aElems * esz);
-            adapter.AddLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite, new LoraLayerWeights(aH, bH, vocab, hidden, dt));
+            bool ownRank = rank != adapterRank;   // llama.cpp scales alpha / THIS tensor's rank (#2172), as for every other site
+            adapter.AddLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite, new LoraLayerWeights(aH, bH, vocab, hidden, dt,
+                SiteRank: ownRank ? rank : 0, SiteScale: ownRank ? (unitScale ? 1f : alpha0 / rank) : float.NaN));
         }
         catch
         {

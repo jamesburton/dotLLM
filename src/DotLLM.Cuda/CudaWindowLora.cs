@@ -181,9 +181,7 @@ internal sealed unsafe class CudaWindowLora : IDisposable
     {
         var weights = _active;
         if (weights is null) return;
-        if (!weights.TryGet(layer, proj, out nint aF16, out nint bF16, out int inputDim, out int outputDim)) return;
-        int rank = weights.Rank;
-        float scale = weights.Scale;
+        if (!weights.TryGet(layer, proj, out nint aF16, out nint bF16, out int inputDim, out int outputDim, out int rank, out float scale)) return;
         nint tmp = state.LoraTmp;   // [seqLen, rank] FP16, row stride = rank
         if (seqLen == 1)
         {
