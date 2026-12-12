@@ -75,6 +75,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                      + Grow((long)rows * q4.LowRank * e, q4.LowBytes) + Grow((long)rows * S * e, q4.GainsBytes)
                      + Grow((long)rows * cfg.IndexerHeadCount * cfg.IndexerKeyLength * e, q4.IqBytes) + Grow((long)rows * cfg.IndexerKeyLength * e, q4.IkBytes);
         total += Grow(_state.SequenceBytesAt(rows), _state.SequenceBytes);
+        // Device n-gram branch: each PLE layer keeps its own embedding-row and key-row scratch (F16), allocated lazily per forward. Missing from the first estimate, it let the auto chunk
+        // take the memory these layers then needed (framework 12 GB, 1024 rows: 16 MiB short per allocation).
+        if (q4.PleDev is { } pleDev)
+            for (int il = 0; il < pleDev.Length; il++)
+                if (pleDev[il] is { } pd)
+                    total += Grow((long)rows * pd.NumHeads * pd.RowDim * sizeof(ushort), pd.EmbBytes) + Grow((long)rows * S * H * sizeof(ushort), pd.KeyBytes);
         for (int il = 0; il < _layers.Length; il++)
         {
             ref readonly DeviceLayer lw = ref _layers[il];
