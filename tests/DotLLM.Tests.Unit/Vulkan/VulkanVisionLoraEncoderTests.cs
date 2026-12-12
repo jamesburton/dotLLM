@@ -182,16 +182,54 @@ public sealed class VulkanVisionLoraEncoderTests : IDisposable
         float[] baseRows = Rows(enc.Encode(img));
         using var zero = Tower(k).Adapter(4, rank: 4, strength: 0.4f, alpha: 0f);
         using var z = enc.Encode(img, zero);
-        // an adapted site runs the split step (the pre-activation is stored once more in F16), so zero alpha is base to rounding, not bit for bit
-        double err = RelRms(z.Rows.ToArray().Select(h => (float)h).ToArray(), baseRows);
-        _output.WriteLine($"{k}: alpha 0 vs no adapter relRMS {err:E3}");
-        Assert.True(err < 5e-3, $"alpha 0 moved the embeddings by {err}");
+        // A site at scale 0 keeps the fused base kernel (it is never split, #2172), so zero alpha is the base output bit for bit (the split stores the pre-activation once more in F16).
+        Assert.Equal(baseRows, z.Rows.ToArray().Select(h => (float)h).ToArray());
         Assert.NotNull(z.VisionAdapterIdentity);
 
         using var textOnly = new LoraAdapter("text-only", 2, 2, ["o_proj"]);
         using var t = enc.Encode(img, textOnly);
         Assert.Equal(baseRows, t.Rows.ToArray().Select(h => (float)h).ToArray());
         Assert.Null(t.VisionAdapterIdentity);
+    }
+
+    // Ranks differ per site: patch embedding 2, attention-out 5, FFN up 1 (own scale 1.5), the rest the adapter maximum 7 (#2172).
+    private static (int Rank, float? Scale) Mixed((int Index, string Site) s) => s.Site switch
+    {
+        VisionLoraSites.PatchEmbd or VisionLoraSites.PatchEmbd1 => (2, null),
+        VisionLoraSites.AttnOut => (5, null),
+        VisionLoraSites.FfnUp => (1, 1.5f),
+        _ => (7, null),
+    };
+
+    [SkippableTheory, MemberData(nameof(Kinds))]
+    public void PerSiteRankAndScale_MatchTheMergedTower_AndTheCpuEncoder(SyntheticVisionTower.Kind k)
+    {
+        using var ad = Tower(k).AdapterPerSite(1, 0.3f, Mixed, alpha: 7f);
+        var (merged, cpu, shift, floor) = Measure(k, ad);
+        _output.WriteLine($"{k} per-site ranks: effect {shift:E3}, vs merged {merged:E3}, vs CPU {cpu:E3}");
+        Assert.True(shift > SignalFloor, $"degenerate fixture: effect {shift}");
+        Assert.True(merged < MergedTol(k), $"per-site rank / scale not honoured: vs merged {merged}");
+        Assert.True(cpu < CpuTol(k, floor), $"vs CPU {cpu} (floor {floor})");
+    }
+
+    [SkippableTheory, MemberData(nameof(Kinds))]
+    public void SiteAtScaleZero_IsNeverSplitFromTheFusedKernel_AndEveryZeroSiteAdapterIsBitIdentical(SyntheticVisionTower.Kind k)
+    {
+        var img = Img(k);
+        var enc = LoadVk(k, BasePath(k));
+        float[] baseRows = Rows(enc.Encode(img));
+        // adapter-wide alpha / rank is non-zero, every SITE scale is zero except the projector's: only a per-site read sees it
+        using var oneLive = Tower(k).AdapterPerSite(2, 0.3f, s => (4, s.Site == VisionLoraSites.Mm2 ? null : 0f), alpha: 4f);
+        var hit = new List<string>();
+        SetTap(enc, hit.Add);
+        float[] rows = Rows(enc.Encode(img, oneLive));
+        SetTap(enc, _ => { });
+        Assert.Equal(["mm.2"], hit);
+        Assert.True(RelRms(rows, baseRows) > 1e-3, "the live projector site must move the output");
+        using var allZero = Tower(k).AdapterPerSite(3, 0.3f, _ => (3, 0f), alpha: 3f);
+        Assert.Equal(baseRows, Rows(enc.Encode(img, allZero)));
+        using var ad = Tower(k).Adapter(4, rank: 3, strength: 0.4f);
+        Assert.Equal(baseRows, Rows(enc.Encode(img, new ScaledLoraAdapter(ad, 0f))));
     }
 
     [SkippableTheory, MemberData(nameof(Kinds))]

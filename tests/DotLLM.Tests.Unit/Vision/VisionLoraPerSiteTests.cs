@@ -141,7 +141,10 @@ public sealed class VisionLoraPerSiteTests : IClassFixture<VisionLoraPerSiteTest
         LoraAdapter Make(float siteScale)
         {
             var ad = new LoraAdapter("d", 2, 2, ["q_proj"]);
-            ad.AddVisionWeights(0, VisionLoraSites.Mm2, new LoraLayerWeights(LoraAdapter.AllocAligned(8), LoraAdapter.AllocAligned(8), 4, 4, SiteRank: 2, SiteScale: siteScale));
+            nint aH = LoraAdapter.AllocAligned(8), bH = LoraAdapter.AllocAligned(8);
+            new Span<float>((void*)aH, 8).Clear();   // identical bytes: only the site scale may separate the two digests
+            new Span<float>((void*)bH, 8).Clear();
+            ad.AddVisionWeights(0, VisionLoraSites.Mm2, new LoraLayerWeights(aH, bH, 4, 4, SiteRank: 2, SiteScale: siteScale));
             return ad;
         }
         using var a = Make(0.5f);
