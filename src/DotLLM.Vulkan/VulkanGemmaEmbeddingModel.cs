@@ -313,6 +313,7 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, GetType().Name);   // #2171: the encoder delta kernels have no per-output magnitude scale
         if (ReferenceEquals(adapter, _sitesValidated)) return;
         EncoderLoraAdmission.RequireAcceptable(adapter, nameof(VulkanGemmaEmbeddingModel), _layers.Length, (_, proj) => proj switch
         {
