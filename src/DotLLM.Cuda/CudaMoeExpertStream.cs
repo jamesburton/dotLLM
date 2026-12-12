@@ -305,7 +305,8 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
         if (_ringFailed) return false;
         long ringBytes = (long)Slots * _wave * ExpertBytes;
         long free = CudaAdmission.QueryFreeBytes() ?? 0;
-        if (free < ringBytes + RingMarginBytes
+        // Never less than the device reserve: with a larger one the allocation gate would refuse the ring by exception, and the forward with it, instead of leaving streaming off.
+        if (free < ringBytes + Math.Max(RingMarginBytes, CudaAdmission.ReserveBytes)
             || CudaDriverApi.cuMemAlloc_v2(out _ring, (nuint)ringBytes) != 0)
         {
             _ring = 0;
