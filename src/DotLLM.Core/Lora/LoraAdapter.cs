@@ -71,6 +71,13 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     public bool HasDora { get; private set; }
 
     /// <summary>
+    /// Row order of the stored <c>q_proj</c> / <c>k_proj</c> up-projections, set by the loader that produced them (#2200). Admission refuses the adapter
+    /// on a base whose order differs (<see cref="LoraQkRowOrders.RequireMatches"/>). <see cref="LoraQkRowOrder.Unspecified"/> (the default, and any
+    /// programmatic adapter) is not checked.
+    /// </summary>
+    public LoraQkRowOrder QkRowOrder { get; set; }
+
+    /// <summary>
     /// Per-projection layer weights. Exposes the underlying dictionary as a
     /// read-only view for diagnostics; runtime lookups should use
     /// <see cref="GetLayerWeights"/>.
