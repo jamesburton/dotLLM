@@ -133,7 +133,16 @@ if (Environment.GetEnvironmentVariable("PROBE_MONITOR") == "1")
     }) { IsBackground = true }.Start();
 }
 string spv = Path.Combine(AppContext.BaseDirectory, "spv");
-using var model = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, file, cfg, spv);
+int probeTqBits = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_PROBE_TQ"), out int ptq) ? ptq : 0;   // #2299: 4 / 8 = run the qwen4exp KV as in-place TurboQuant
+using var model = probeTqBits > 0
+    ? VulkanQwen4ExpTransformerModel.BuildFromGguf(device, file, cfg, spv, probeTqBits)
+    : VulkanQwen4ExpTransformerModel.BuildFromGguf(device, file, cfg, spv);
+if (probeTqBits > 0)
+{
+    var ck = new DotLLM.Engine.KvCache.Codecs.TurboQuantCodec(cfg.HeadDim, probeTqBits, 0x5DEECE66DUL);
+    var cv = new DotLLM.Engine.KvCache.Codecs.TurboQuantCodec(cfg.HeadDim, probeTqBits, 0x5DEECE66DUL ^ DotLLM.Engine.KvCache.Codecs.TurboQuantCodec.VSeedMask);
+    if (!model.TryUseInPlaceTurboQuantKv(ck.MseBits, ck.Centroids, ck.RotationSigns, cv.RotationSigns, ck.InvSqrtD)) throw new Exception("TQ not available");
+}
 Log($"loaded in {sw0.Elapsed.TotalSeconds:F0} s");
 int vocab = cfg.VocabSize;
 var tok = GgufTokenizerFactory.Load(file.Metadata);
@@ -395,7 +404,8 @@ void Exec(string line, StringBuilder o)
             int ctx = int.Parse(a[1]), steps = int.Parse(a[2]);
             bool ab = a[0] == "decab";
             var ctxIds = Ids(ctx, 11);
-            var stepIds = Ids(steps + 8, 3);
+            int vrows = int.TryParse(Environment.GetEnvironmentVariable("PROBE_ROWS"), out var pr) && pr > 0 ? pr : 1;   // #2299: 3 = an MTP K=2 verify step
+            var stepIds = Ids((steps + 8) * vrows, 3);
             using var st = model.CreateState();
             for (int p = 0; p < ctx; p += 2048)
             {
@@ -406,8 +416,8 @@ void Exec(string line, StringBuilder o)
             double Step(int i)
             {
                 var t0 = Stopwatch.GetTimestamp();
-                using var lg = model.Forward(stepIds.AsSpan(i % stepIds.Length, 1), [pos], -1, st);
-                pos++;
+                using var lg = model.Forward(stepIds.AsSpan(i * vrows % (stepIds.Length - vrows), vrows), Enumerable.Range(pos, vrows).ToArray(), -1, st);
+                pos += vrows;
                 return Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             }
             if (ab) { Setp(a[3], a[4]); Step(0); Step(1); Setp(a[3], a[5]); Step(2); Step(3); }

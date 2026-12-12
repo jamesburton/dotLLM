@@ -30,8 +30,9 @@ public interface ILoraAdapterRegistry : IDisposable
     void Load(string name, string path);
 
     /// <summary>
-    /// Unloads the adapter registered under <paramref name="name"/>,
-    /// disposing its native buffers. No-op when the name is unknown.
+    /// Unloads the adapter registered under <paramref name="name"/>: the name is removed at once (no new <see cref="Acquire"/> succeeds),
+    /// and the adapter's native buffers are disposed when the last <see cref="LoraAdapterLease"/> on it is released (at once when none is
+    /// held), exactly once (#2143). No-op when the name is unknown.
     /// </summary>
     void Unload(string name);
 
@@ -39,7 +40,17 @@ public interface ILoraAdapterRegistry : IDisposable
     /// Returns the loaded adapter for <paramref name="name"/>, or
     /// <c>null</c> when no such adapter is registered.
     /// </summary>
+    /// <remarks>
+    /// For inspection only (name, rank, alpha): the reference is not protected against a concurrent <see cref="Unload"/>. Anything that
+    /// RUNS with the adapter (a request, a session, a scheduler slot) must hold a lease from <see cref="Acquire"/> instead (#2143).
+    /// </remarks>
     ILoraAdapter? Get(string name);
+
+    /// <summary>
+    /// Takes a lease on the adapter loaded as <paramref name="name"/>, or returns <c>null</c> when no such adapter is loaded (or it was
+    /// unloaded). While the lease is held the adapter is not disposed; dispose the lease when the work using it ends (#2143).
+    /// </summary>
+    LoraAdapterLease? Acquire(string name);
 
     /// <summary>
     /// Snapshots the names of all currently-loaded adapters. The returned
