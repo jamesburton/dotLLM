@@ -954,6 +954,35 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
     /// </summary>
     public static RoutingTraceCallback? RoutingTrace { get; set; }
 
+    /// <summary>
+    /// Diagnostic (#2311): when non-null, called after the router of every MoE layer on the CPU oracle path with each token's top-k margin, the gap
+    /// between its k-th and (k+1)-th router logit (<see cref="TopKMargin"/>). A test uses it to set aside rows whose expert selection is a near-tie,
+    /// which any backend's rounding can flip. A null check when off; never set in production.
+    /// </summary>
+    public static Action<int, float[]>? RoutingMarginTrace { get; set; }
+
+    /// <summary>The gap between the <paramref name="k"/>-th and (k+1)-th largest of <paramref name="logits"/> (+inf when there is no (k+1)-th).</summary>
+    public static float TopKMargin(ReadOnlySpan<float> logits, int k)
+    {
+        if (k <= 0 || k >= logits.Length) return float.PositiveInfinity;
+        var sorted = logits.ToArray();
+        Array.Sort(sorted);
+        return sorted[^k] - sorted[^(k + 1)];
+    }
+
+    private static float[] RouterMargins(ReadOnlySpan<float> x, ReadOnlySpan<float> gate, int ne, int k, int H, int T)
+    {
+        var margins = new float[T];
+        var logits = new float[ne];
+        for (int t = 0; t < T; t++)
+        {
+            var xt = x.Slice(t * H, H);
+            for (int e = 0; e < ne; e++) logits[e] = System.Numerics.Tensors.TensorPrimitives.Dot(xt, gate.Slice(e * H, H));
+            margins[t] = TopKMargin(logits, k);
+        }
+        return margins;
+    }
+
     private void ForwardMoe(MoeLayerWeights moe, int layer, float[] x, float[] y, int T)
     {
         if (DiagMoeInputNoise != 0f)
@@ -981,6 +1010,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
                 ne, k, H, T, moe.NormTopKProb,
                 loraAdapter: layer >= 0 ? _lora.Adapter : null, loraLayer: layer, routerLora: true);   // #2252: the router delta joins the logits before softmax / top-k
             RoutingTrace?.Invoke(layer, T, k, assignExpert.AsSpan(0, total));
+            if (RoutingMarginTrace is { } marginTrace) marginTrace(layer, RouterMargins(x.AsSpan(0, T * H), moe.Gate, ne, k, H, T));
 
             long gateRow = Dequantize.RowByteSize((long)inter * H, moe.GateExpsRawQt);
             long upRow = Dequantize.RowByteSize((long)inter * H, moe.UpExpsRawQt);

@@ -1555,6 +1555,10 @@ Measured 2026-11-09 on a Strix Halo iGPU (gfx1151, Windows, Adrenalin `amdhip64_
   `cublasSetMathMode(1)`, which ZLUDA refuses. `CudaCublasHandle` now keeps the default mode on that status, so dense
   model forwards run. rocBLAS must be loadable: also put `%HIP_PATH%\bin` (ROCm 7.1) on the test process `PATH`. The
   pass/fail counts above were not re-measured.
+- Update 2026-12-09 (#2311): ZLUDA's cuBLAS also refuses `CUBLAS_COMPUTE_32F_PEDANTIC` (status 15) in `cublasGemmEx`, which the F32
+  GEMMs (`CudaGemm.LinearF32` / `LinearF32Accum`, e.g. the qwen4exp GDN projections) request. The first refusal (NOT_SUPPORTED or
+  INVALID_VALUE) switches the process to `CUBLAS_COMPUTE_32F`, logged once (`cuBLAS refused CUBLAS_COMPUTE_32F_PEDANTIC`); NVIDIA accepts
+  PEDANTIC and never logs it. The qwen4exp CPU-expert-leg streaming arm (`stream: True`) moves no experts under ZLUDA; it is covered on the 3060.
 - Flash-attention prefill fails with `CUDA error 801` (`cuOccupancyMaxActiveBlocksPerMultiprocessor`). For a model run
   set `DOTLLM_CUDA_KVQ_FLASH_PREFILL=0 DOTLLM_CUDA_F16_FLASH_PREFILL=0 DOTLLM_CUDA_FLASH_ATTN=0`. A process that used
   ZLUDA may not exit after its work is done in a Python harness; `dotllm run` and `dotnet test` exited normally.

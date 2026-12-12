@@ -5,10 +5,12 @@ using DotLLM.Vulkan.Kernels;
 namespace DotLLM.Vulkan;
 
 /// <summary>
-/// Per-sequence QSA indexer state on the device (issue #819): for every QSA layer the RAW (un-normed, un-rotated) indexer key of every
-/// cached position and the block-pooled keys. Pooled block <c>b</c> is a pure function of raw rows <c>R*b..R*b+R-1</c>, so a rollback is
-/// just a smaller sequence length - blocks that were not complete at the restored length are never read and are re-derived when their
-/// last row is rewritten.
+/// Per-sequence QSA indexer state on the device (issue #819, #2306): for every QSA layer the block-pooled keys (F16: normed + rotated, one row per block) and a small
+/// RING of the most recent raw (un-normed, un-rotated) indexer rows. Pooled block <c>b</c> is a pure function of raw rows <c>R*b..R*b+R-1</c>, so only the
+/// incomplete tail block's rows (at most <c>R - 1</c>) ever have to be kept: they live in ring slot <c>position % RingRows</c> and are read back when a later forward
+/// completes the block. A rollback to length <c>L</c> needs the rows of the block containing <c>L</c>: they are still in the ring after a verify forward of at most
+/// <see cref="MaxRowRestoreRows"/> rows, and a checkpoint copies the ring (<see cref="CopyRingTo"/>) because arbitrary forwards may follow it. Blocks that were not
+/// complete at the restored length are never read and are re-derived when their last row is rewritten.
 /// </summary>
 public sealed class VulkanQwen4ExpIndexerState : IDisposable
 {
@@ -16,7 +18,7 @@ public sealed class VulkanQwen4ExpIndexerState : IDisposable
     private readonly int _qsaLayers, _dim, _blockSize;
     private bool _disposed;
 
-    internal VulkanDevice.Buffer[] Raw { get; }
+    internal VulkanDevice.Buffer Ring { get; }
     internal VulkanDevice.Buffer[] Pooled { get; }
 
     /// <summary>Positions the state may be asked to hold (the logical limit).</summary>
@@ -25,38 +27,56 @@ public sealed class VulkanQwen4ExpIndexerState : IDisposable
     /// <summary>Positions the device buffers hold right now (equals <see cref="Capacity"/> unless the state is lazy).</summary>
     public int AllocatedPositions { get; private set; }
 
-    /// <summary>True when the raw keys are stored as F16 (issue #437); the pooled keys always stay F32.</summary>
-    public bool RawF16 { get; }
+    /// <summary>Device bytes held right now (pooled keys + the raw-key ring).</summary>
+    public long Bytes => BytesFor(_qsaLayers, AllocatedPositions, _dim, _blockSize) + RingBytesFor(_qsaLayers, _dim);
 
-    /// <summary>Device bytes held right now.</summary>
-    public long Bytes => BytesFor(_qsaLayers, AllocatedPositions, _dim, _blockSize, RawF16);
+    /// <summary>Largest verify forward whose rows can each be rolled back to (the ring keeps the tail block plus the forward's own rows).</summary>
+    public static int MaxRowRestoreRows(int blockSize) => Kernels.Qwen4ExpQsaKernels.RingRows - blockSize + 1;
 
-    internal VulkanQwen4ExpIndexerState(VulkanDevice device, int qsaLayers, int capacity, int dim, int blockSize,
-        bool lazy = false, bool rawF16 = false)
+    internal VulkanQwen4ExpIndexerState(VulkanDevice device, int qsaLayers, int capacity, int dim, int blockSize, bool lazy = false)
     {
-        if (rawF16 && (dim & 1) != 0) throw new ArgumentException("F16 raw keys need an even indexer width.", nameof(dim));
+        if ((dim & 1) != 0) throw new ArgumentException("F16 pooled keys need an even indexer width.", nameof(dim));
+        if (blockSize > Kernels.Qwen4ExpQsaKernels.RingRows) throw new ArgumentException("The indexer block size exceeds the raw-key ring.", nameof(blockSize));
         _device = device; _qsaLayers = qsaLayers; _dim = dim; _blockSize = blockSize;
-        Capacity = capacity; RawF16 = rawF16;
-        Raw = new VulkanDevice.Buffer[qsaLayers];
+        Capacity = capacity;
+        Ring = device.AllocateDeviceLocal(RingBytesFor(qsaLayers, dim));
         Pooled = new VulkanDevice.Buffer[qsaLayers];
         if (lazy) return;
-        for (int i = 0; i < qsaLayers; i++) Allocate(i, capacity);
+        for (int i = 0; i < qsaLayers; i++) Pooled[i] = _device.AllocateDeviceLocal(PooledBytes(capacity));
         AllocatedPositions = capacity;
     }
 
-    private void Allocate(int layer, int positions)
+    private long PooledBytes(int positions) => (long)(positions / _blockSize + 1) * _dim * 2;
+
+    /// <summary>Float offset of layer <paramref name="ordinal"/>'s ring inside <see cref="Ring"/>.</summary>
+    internal long RingBase(int ordinal) => (long)ordinal * Kernels.Qwen4ExpQsaKernels.RingRows * _dim;
+
+    /// <summary>Allocates a buffer shaped like <see cref="Ring"/> (a checkpoint's private copy).</summary>
+    internal VulkanDevice.Buffer AllocateRingSnapshot() => _device.AllocateDeviceLocal(RingBytesFor(_qsaLayers, _dim));
+
+    /// <summary>Copies the whole ring into <paramref name="dst"/> (from <see cref="AllocateRingSnapshot"/>), synchronously. A checkpoint needs it: later forwards overwrite the slots of its tail block.</summary>
+    internal void CopyRingTo(VulkanDevice.Buffer dst) => CopyRing(Ring, dst);
+
+    /// <summary>Restores the ring from a snapshot taken by <see cref="CopyRingTo"/>, synchronously.</summary>
+    internal void CopyRingFrom(VulkanDevice.Buffer src) => CopyRing(src, Ring);
+
+    private void CopyRing(VulkanDevice.Buffer src, VulkanDevice.Buffer dst)
     {
-        Raw[layer] = _device.AllocateDeviceLocal((long)positions * _dim * (RawF16 ? 2 : 4));
-        Pooled[layer] = _device.AllocateDeviceLocal((long)(positions / _blockSize + 1) * _dim * 4);
+        using var ctx = _device.CreateSubmitContext();
+        ctx.Begin();
+        KernelSupport.ComputeToTransferBarrier(ctx.CommandBuffer);
+        VulkanQwen3MoeHybridTransformerModel.Q4Copy(ctx.CommandBuffer, src, dst, 0, 0, (ulong)RingBytesFor(_qsaLayers, _dim));
+        KernelSupport.TransferToComputeBarrier(ctx.CommandBuffer);
+        ctx.SubmitAndWait();
     }
 
     /// <summary>
-    /// Lazy states only: makes the buffers hold at least <paramref name="positions"/> positions, preserving the raw rows and pooled blocks of the first
-    /// <paramref name="validLength"/> positions (layer by layer, so the transient is one layer). True when buffers were re-created: the caller MUST then drop
-    /// every descriptor cache that may name the old handles. Call BEFORE recording.
+    /// Lazy states only: makes the pooled buffers hold at least <paramref name="positions"/> positions, preserving the pooled blocks of the first
+    /// <paramref name="validLength"/> positions (layer by layer, so the transient is one layer). The ring is fixed-size and untouched. True when buffers were re-created: the
+    /// caller MUST then drop every descriptor cache that may name the old handles. Call BEFORE recording.
     /// </summary>
     /// <param name="positions">Positions the forward needs.</param>
-    /// <param name="validLength">Positions whose rows and pooled blocks must survive a re-creation.</param>
+    /// <param name="validLength">Positions whose pooled blocks must survive a re-creation.</param>
     /// <param name="headroom">
     /// Positions of slack to leave beyond <paramref name="positions"/>, clamped to <see cref="Capacity"/> (the buffers grow whenever fewer are allocated); mirrors
     /// <see cref="VulkanNemotronHKvCache.EnsureCapacity"/> so a prefill does not leave the indexer on the allocation edge (issue #1770).
@@ -81,47 +101,45 @@ public sealed class VulkanQwen4ExpIndexerState : IDisposable
     }
 
     /// <summary>
-    /// Re-creates every layer's buffers at <paramref name="target"/> positions, copying the first <paramref name="validLength"/> positions. Each
-    /// layer's new buffers are allocated before its old ones are released, so an allocation failure leaves every layer valid (the ones already
+    /// Re-creates every layer's pooled buffer at <paramref name="target"/> positions, copying the first <paramref name="validLength"/> positions' complete blocks. Each
+    /// layer's new buffer is allocated before its old one is released, so an allocation failure leaves every layer valid (the ones already
     /// grown are larger than <see cref="AllocatedPositions"/>, which still names the smaller size).
     /// </summary>
     private void GrowTo(int target, int validLength, ref bool replaced)
     {
-        int rawBytesPerPos = _dim * (RawF16 ? 2 : 4);
-        ulong rawKeep = (ulong)validLength * (ulong)rawBytesPerPos, poolKeep = (ulong)(validLength / _blockSize) * (ulong)_dim * 4;
+        ulong poolKeep = (ulong)(validLength / _blockSize) * (ulong)_dim * 2;
         for (int i = 0; i < _qsaLayers; i++)
         {
-            var oldRaw = Raw[i]; var oldPooled = Pooled[i];
-            var newRaw = _device.AllocateDeviceLocal((long)target * _dim * (RawF16 ? 2 : 4));
-            VulkanDevice.Buffer newPooled;
-            try { newPooled = _device.AllocateDeviceLocal((long)(target / _blockSize + 1) * _dim * 4); }
-            catch { newRaw.Dispose(); throw; }
-            if (oldRaw is not null && (rawKeep > 0 || poolKeep > 0))
+            var oldPooled = Pooled[i];
+            var newPooled = _device.AllocateDeviceLocal(PooledBytes(target));
+            if (oldPooled is not null && poolKeep > 0)
             {
                 using var ctx = _device.CreateSubmitContext();
                 ctx.Begin();
                 KernelSupport.ComputeToTransferBarrier(ctx.CommandBuffer);
-                if (rawKeep > 0) VulkanQwen3MoeHybridTransformerModel.Q4Copy(ctx.CommandBuffer, oldRaw, newRaw, 0, 0, rawKeep);
-                if (poolKeep > 0) VulkanQwen3MoeHybridTransformerModel.Q4Copy(ctx.CommandBuffer, oldPooled, newPooled, 0, 0, poolKeep);
+                VulkanQwen3MoeHybridTransformerModel.Q4Copy(ctx.CommandBuffer, oldPooled, newPooled, 0, 0, poolKeep);
                 KernelSupport.TransferToComputeBarrier(ctx.CommandBuffer);
                 ctx.SubmitAndWait();
             }
-            Raw[i] = newRaw; Pooled[i] = newPooled;
-            oldRaw?.Dispose(); oldPooled?.Dispose();
+            Pooled[i] = newPooled;
+            oldPooled?.Dispose();
             replaced = true;
         }
         AllocatedPositions = target;
     }
 
-    /// <summary>Device bytes the indexer state of <paramref name="qsaLayers"/> layers needs for <paramref name="capacity"/> positions.</summary>
-    public static long BytesFor(int qsaLayers, int capacity, int dim, int blockSize, bool rawF16 = false)
-        => qsaLayers * ((long)capacity * dim * (rawF16 ? 2 : 4) + (long)(capacity / blockSize + 1) * dim * 4);
+    /// <summary>Device bytes of the F16 pooled keys of <paramref name="qsaLayers"/> layers for <paramref name="capacity"/> positions (one row per block); the fixed raw-key ring is <see cref="RingBytesFor"/>.</summary>
+    public static long BytesFor(int qsaLayers, int capacity, int dim, int blockSize)
+        => qsaLayers * (long)(capacity / blockSize + 1) * dim * 2;
+
+    /// <summary>Device bytes of the fixed raw-key ring of <paramref name="qsaLayers"/> layers (independent of the context length).</summary>
+    public static long RingBytesFor(int qsaLayers, int dim) => (long)qsaLayers * Kernels.Qwen4ExpQsaKernels.RingRows * dim * 4;
 
     /// <inheritdoc/>
     public void Dispose()
     {
         _disposed = true;
-        foreach (var b in Raw) b?.Dispose();
+        Ring.Dispose();
         foreach (var b in Pooled) b?.Dispose();
     }
 }
@@ -304,8 +322,7 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
             throw new InvalidOperationException($"QSA indexer holds {ist.AllocatedPositions} positions but this forward reaches {first + seqLen}: EnsureCapacity was not called.");
         bool sparse = first + seqLen > DenseLimit;
 
-        // Raw key of every row -> the position-indexed store; the (cheap) key projection runs on every forward so history exists
-        // when a later forward crosses the dense limit.
+        // The (cheap) key projection runs on every forward so the pooled blocks exist when a later forward crosses the dense limit.
         if (_preProjLayer == layer) _preProjLayer = -1;   // recorded ahead, in the q projection's barrier window (RecordIndexerProjection)
         else if (seqLen == 1 && w.KQt == QuantizationType.BF16 && (!sparse || w.QQt == QuantizationType.BF16) && _k.IndexerGemv2Supported(_hidden))
             _k.RecordIndexerProjections(cmd, w.KProj, st.NormOutput, _ik!, _dim, sparse ? w.QProj : null, sparse ? _iq! : null, _heads * _dim, _hidden);   // #2239
@@ -315,17 +332,16 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
             if (sparse)
                 _core.Q4RecordMatmul(cmd, w.QProj, w.QQt, st.NormOutput, _iq!, outputDim: _heads * _dim, inputDim: _hidden, seqLen: seqLen);
         }
-        KernelSupport.ComputeTransferFullBarrier(cmd);
-        if (ist.RawF16)
-            _k.RecordF32ToF16(cmd, _ik!, ist.Raw[ord], (long)first * _dim, (long)seqLen * _dim);
-        else
-            VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, _ik!, ist.Raw[ord], 0, (ulong)((long)first * _dim * 4), (ulong)((long)seqLen * _dim * 4));
-        KernelSupport.ComputeTransferFullBarrier(cmd);
+        KernelSupport.ComputeToComputeBarrier(cmd);   // the key projection is complete before the pool / ring-write kernels read it
         _core.Q4Stage("ar_ix_proj");
 
+        // #2306: no per-position raw store. Complete blocks are pooled from the ring (the tail rows of earlier forwards) + this forward's keys, then the
+        // forward's last rows replace the ring slots. The two are independent unless the forward is longer than the ring can hold apart from the tail.
         int firstBlock = first / _blockSize, endBlock = (first + seqLen) / _blockSize;
-        _k.RecordPool(cmd, ist.Raw[ord], w.KGamma, ist.Pooled[ord], firstBlock, endBlock - firstBlock, _dim, _ropeDim, _blockSize, _eps, _theta,
-            rawF16: ist.RawF16);
+        long ringBase = ist.RingBase(ord);
+        _k.RecordPool(cmd, ist.Ring, ringBase, _ik!, first, w.KGamma, ist.Pooled[ord], firstBlock, endBlock - firstBlock, _dim, _ropeDim, _blockSize, _eps, _theta);
+        if (seqLen > Qwen4ExpQsaKernels.RingRows - _blockSize + 1) KernelSupport.ComputeToComputeBarrier(cmd);
+        _k.RecordRingWrite(cmd, _ik!, ist.Ring, ringBase, first, seqLen, _dim);
         _core.Q4Stage("ar_ix_pool");
         // An F32 cache keeps the exact dense kernels below the budget. A narrow (F16 / Q8_0) cache below the budget takes the dense flash kernel
         // (#2239 P1) for prefill-sized chunks, else the gather kernel, which attends every block while a query's block count fits the budget (the

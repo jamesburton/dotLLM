@@ -31,12 +31,65 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
                     yield return [variant, cpuLayers, stream];
     }
 
+    /// <summary>
+    /// #2311: rows whose CPU-oracle expert selection is a near-tie at any MoE layer (k-th minus (k+1)-th router logit below this) are set aside before
+    /// the bounds are applied, because any backend's rounding can flip such a selection and one flipped row then owns the max-over-rows metrics. Measured
+    /// (ZLUDA 2026-12-09, same rows on the 3060): the router logits of one row differ by up to 2.3e-2 between the four arms (resident / CPU-expert leg x
+    /// device / host n-gram branch); the flips seen had oracle margins 2.4e-2 (variant 4 row 14, layer 3) and 1.7e-3 (variant 100 row 8). At 3e-2 the gate
+    /// sets aside 6 of 41 rows (variant 4) and 10 of 41 (variant 100), keeps every row with margin >= 3.2e-2, and refuses to drop more than a quarter.
+    /// </summary>
+    internal const float TieMargin = 3e-2f;
+
+    /// <summary>
+    /// #2311: variant 4's KL vs the CPU oracle over the non-tie rows, the pre-#2289 level (2.5e-4 over all rows). Measured on the non-tie rows: 1.8e-4 .. 2.0e-4 on the RTX 3060, 1.7e-4 .. 1.8e-4
+    /// on ZLUDA; a single flipped row is 6.9e-4 .. 7.3e-4. The device n-gram mutant (wrong hash multiplier) reaches 2.4e-1.
+    /// </summary>
+    private const double KqKlNonTie = 2.5e-4;
+
     /// <summary>Prefill then 4 decode steps with the first <paramref name="cpuLayers"/> layers' experts on the CPU: matches the CPU oracle and the all-resident CUDA model.</summary>
     [SkippableTheory]
     [MemberData(nameof(Cases))]
     public void CpuExpertLayers_MatchCpuOracle_AndResident(int variant, int cpuLayers, bool stream)
     {
         Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var m = Measure(ptx, variant, cpuLayers, stream);
+        Assert.True(m.Computed > 0, "the CPU leg computed no experts: the layers were not offloaded");
+        // stream=true must really have streamed experts to the GPU (the forced split sends half of each layer's experts there); stream=false must not.
+        if (stream) Assert.True(m.Streamed > 0, "the GPU streaming leg moved no experts with streaming on");
+        else Assert.Equal(0, m.Streamed);
+        AssertWithinBounds(variant, m);
+    }
+
+    /// <summary>
+    /// #2311 negative control: the tie exclusion must not hide a real device-PLE defect. A wrong n-gram hash multiplier (PLE device mutant 2) on the
+    /// device branch trips the gate on the non-tie rows.
+    /// </summary>
+    [SkippableFact]
+    public void CpuExpertLayers_DevicePleMutant_TripsTheGate()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        bool priorEnabled = CudaQwen3MoeHybridTransformerModel.PleDeviceEnabled; int priorMutant = CudaQwen3MoeHybridTransformerModel.PleDeviceMutant;
+        CudaQwen3MoeHybridTransformerModel.PleDeviceEnabled = true; CudaQwen3MoeHybridTransformerModel.PleDeviceMutant = 2;
+        try
+        {
+            var m = Measure(ptx, 4, MoeOffloadOptions.AllLayers, stream: false);
+            Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => AssertWithinBounds(4, m));
+        }
+        finally { CudaQwen3MoeHybridTransformerModel.PleDeviceEnabled = priorEnabled; CudaQwen3MoeHybridTransformerModel.PleDeviceMutant = priorMutant; }
+    }
+
+    private sealed record OffloadMeasure(double RelCpu, double KlCpu, double RelRes, int Excluded, int Rows, long Computed, long Streamed);
+
+    private void AssertWithinBounds(int variant, OffloadMeasure m)
+    {
+        Assert.True(m.Excluded * 4 <= m.Rows, $"the near-tie exclusion dropped {m.Excluded} of {m.Rows} rows; the gate would no longer cover the model");
+        double kl = variant == CudaQwen4ExpParityTests.RealMixVariant ? QuantKl : KqKlNonTie;
+        Assert.True(m.RelCpu < QuantRelL2 && m.KlCpu < kl, $"CPU-expert layers diverge from the CPU oracle: relL2 {m.RelCpu:E3}, KL {m.KlCpu:E3}");
+        Assert.True(m.RelRes < (variant == CudaQwen4ExpParityTests.RealMixVariant ? ResidentRelL2Mix : ResidentRelL2), $"CPU-expert layers diverge from the resident CUDA model: relL2 {m.RelRes:E3}");
+    }
+
+    private OffloadMeasure Measure(string ptx, int variant, int cpuLayers, bool stream)
+    {
         bool saved = CudaTransformerModelStreamSwitch.Get();
         CudaTransformerModelStreamSwitch.Set(stream);
         if (stream)
@@ -52,10 +105,28 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
             var ids = VulkanQwen4ExpParityTests.Ids(T, V, seed: 11);
             var pos = Enumerable.Range(0, T).ToArray();
             var cpuRows = new List<float[]>();
-            using (var c = rig.Cpu.Forward(ids, pos, -1)) for (int r = 0; r < T; r++) cpuRows.Add(Q4eCudaRig.Row(c, r));
-            for (int s = 0; s < 4; s++) using (var c = rig.Cpu.Forward([(s * 5 + 1) % V], [T + s], -1)) cpuRows.Add(Q4eCudaRig.Row(c, 0));
+            // Each row's smallest top-k router margin over the MoE layers of the CPU oracle (#2311).
+            var margin = new List<float>();
+            float[]? pending = null;
+            DotLLM.Models.Architectures.Qwen4ExpTransformerModel.RoutingMarginTrace = (_, mg) =>
+            {
+                if (pending is null) pending = (float[])mg.Clone();
+                else for (int i = 0; i < mg.Length; i++) pending[i] = Math.Min(pending[i], mg[i]);
+            };
+            try
+            {
+                using (var c = rig.Cpu.Forward(ids, pos, -1)) for (int r = 0; r < T; r++) cpuRows.Add(Q4eCudaRig.Row(c, r));
+                margin.AddRange(pending!); pending = null;
+                for (int s = 0; s < 4; s++)
+                {
+                    using (var c = rig.Cpu.Forward([(s * 5 + 1) % V], [T + s], -1)) cpuRows.Add(Q4eCudaRig.Row(c, 0));
+                    margin.AddRange(pending!); pending = null;
+                }
+            }
+            finally { DotLLM.Models.Architectures.Qwen4ExpTransformerModel.RoutingMarginTrace = null; }
+            Assert.Equal(cpuRows.Count, margin.Count);
 
-            List<float[]> Run(MoeOffloadOptions? offload, out CudaQwen3MoeHybridTransformerModel? keep, out long computed, out long streamed)
+            List<float[]> Run(MoeOffloadOptions? offload, out long computed, out long streamed)
             {
                 var cuda = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Compact, out var cg, offload);
                 try
@@ -66,29 +137,29 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
                     for (int s = 0; s < 4; s++) using (var g = cuda.Forward([(s * 5 + 1) % V], [T + s], -1, kv)) rows.Add(Q4eCudaRig.Row(g, 0));
                     computed = cuda.CpuMoeExpertsComputed; streamed = cuda.CpuMoeExpertsStreamed;
                     output.WriteLine($"  layers on CPU {cuda.CpuMoeLayers}; {cuda.MoeOffloadSummary}");
-                    keep = null;
                     return rows;
                 }
                 finally { cuda.Dispose(); cg.Dispose(); }
             }
 
-            var resident = Run(null, out _, out _, out _);
-            var offloaded = Run(new MoeOffloadOptions { CpuMoeLayers = cpuLayers, CpuThreads = 4 }, out _, out long computed, out long streamed);
-            double relCpu = 0, klCpu = 0, relRes = 0;
+            var resident = Run(null, out _, out _);
+            var offloaded = Run(new MoeOffloadOptions { CpuMoeLayers = cpuLayers, CpuThreads = 4 }, out long computed, out long streamed);
+            double relCpu = 0, klCpu = 0, relRes = 0, tieRel = 0, tieKl = 0;
+            int excluded = 0;
             for (int r = 0; r < cpuRows.Count; r++)
             {
                 var (a, b, _) = VulkanQwen4ExpParityTests.Compare(cpuRows[r], offloaded[r]);
+                double rr = VulkanQwen4ExpParityTests.Compare(resident[r], offloaded[r]).RelL2;
+                if (margin[r] < TieMargin) { excluded++; tieRel = Math.Max(tieRel, rr); tieKl = Math.Max(tieKl, b); continue; }
                 relCpu = Math.Max(relCpu, a); klCpu = Math.Max(klCpu, b);
-                relRes = Math.Max(relRes, VulkanQwen4ExpParityTests.Compare(resident[r], offloaded[r]).RelL2);
+                relRes = Math.Max(relRes, rr);
             }
             output.WriteLine($"variant {variant}, CPU layers {(cpuLayers == MoeOffloadOptions.AllLayers ? "all" : cpuLayers.ToString())}, stream {stream}: " +
                              $"vs CPU oracle worst relL2 {relCpu:E3} KL {klCpu:E3}; vs resident CUDA relL2 {relRes:E3}; CPU-leg experts {computed}, streamed {streamed}");
-            Assert.True(computed > 0, "the CPU leg computed no experts: the layers were not offloaded");
-            // stream=true must really have streamed experts to the GPU (the forced split sends half of each layer's experts there); stream=false must not.
-            if (stream) Assert.True(streamed > 0, "the GPU streaming leg moved no experts with streaming on");
-            else Assert.Equal(0, streamed);
-            Assert.True(relCpu < QuantRelL2 && klCpu < QuantKl, $"CPU-expert layers diverge from the CPU oracle: relL2 {relCpu:E3}, KL {klCpu:E3}");
-            Assert.True(relRes < (variant == CudaQwen4ExpParityTests.RealMixVariant ? ResidentRelL2Mix : ResidentRelL2), $"CPU-expert layers diverge from the resident CUDA model: relL2 {relRes:E3}");
+            output.WriteLine($"  near-tie rows (oracle top-k margin < {TieMargin:E1}) set aside: {excluded} of {cpuRows.Count} " +
+                             $"[{string.Join(" ", Enumerable.Range(0, cpuRows.Count).Where(r => margin[r] < TieMargin).Select(r => $"{r}:{margin[r]:E1}"))}]; " +
+                             $"their worst KL vs CPU {tieKl:E3}, relL2 vs resident {tieRel:E3}; smallest kept margin {Enumerable.Range(0, cpuRows.Count).Where(r => margin[r] >= TieMargin).Select(r => margin[r]).DefaultIfEmpty(float.NaN).Min():E2}");
+            return new OffloadMeasure(relCpu, klCpu, relRes, excluded, cpuRows.Count, computed, streamed);
         }
         finally
         {
