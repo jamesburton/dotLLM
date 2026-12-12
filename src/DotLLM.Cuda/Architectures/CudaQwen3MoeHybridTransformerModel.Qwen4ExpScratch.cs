@@ -28,6 +28,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// <summary>Device allocations made inside a forward after its scratch was prepared (count and bytes): each is a buffer missing from the prepared list. Must stay 0.</summary>
     internal (int Count, long Bytes) Q4LateAllocations { get; private set; }
 
+    /// <summary>Whether an expert streaming ring is held (test observable).</summary>
+    internal bool Q4HasStreamingRing => _moeStreams.Values.Any(s => s is { HasRing: true });
+
     /// <summary>Test mutant: names one consumer the prepared list forgets (null in production).</summary>
     internal string? Q4ScratchForget { get; set; }
 

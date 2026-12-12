@@ -459,12 +459,12 @@ public sealed class CudaQwen4ExpParityTests
 
     /// <summary>Test mutants (committed before mutating): each deliberately wrong behaviour must break CPU parity on a fixture where it matters.</summary>
     [SkippableTheory]
-    [InlineData(1)]   // Q4Mutant.GdnSiluGate
-    [InlineData(2)]   // Q4Mutant.SkipPle
-    [InlineData(3)]   // Q4Mutant.SkipIndexerTail
-    public void Mutants_BreakParity(int mutantId)
+    [InlineData("GdnSiluGate")]
+    [InlineData("SkipPle")]
+    [InlineData("SkipIndexerTail")]
+    public void Mutants_BreakParity(string mutantName)   // by name: by number, members inserted into the (internal) enum silently changed which mutants ran
     {
-        var mutant = (CudaQwen3MoeHybridTransformerModel.Q4Mutant)mutantId;
+        var mutant = Enum.Parse<CudaQwen3MoeHybridTransformerModel.Q4Mutant>(mutantName);
         Q4eCudaEnv.SkipUnlessReady(out string ptx);
         using var rig = new Q4eCudaRig(Qwen4ExpRandomGguf.Build(SparseGeometry, Q4eQuant.F32));
         using var cuda = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Reference, out var cg);
