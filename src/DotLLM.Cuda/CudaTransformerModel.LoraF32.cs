@@ -74,12 +74,14 @@ public sealed unsafe partial class CudaTransformerModel
     {
         if (!_kernels.HasLoraDeltaF16)
             throw new NotSupportedException("CUDA F32 dense forward LoRA: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
+        if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();   // #2143: a released adapter's copy goes first, on this model's thread
         if (!ReferenceEquals(_loraF16?.Source, adapter))
         {
             var staged = CudaLoraWeightsF16.Stage(adapter);   // if it throws, the previous adapter is still live
             var old = _loraF16;
             _loraF16 = staged;
             old?.Dispose();
+            _loraReleased?.Watch(adapter);   // #2143: freed when the registry releases it
         }
         long needBytes = (long)rows * adapter.Rank * ((LoraTmpBf16DenseOverride ?? LoraTmpBf16Dense) ? sizeof(ushort) : sizeof(float));
         if (_loraTmpF32Dense == 0 || _loraTmpF32DenseBytes < needBytes)
@@ -128,12 +130,11 @@ public sealed unsafe partial class CudaTransformerModel
         if (_loraF16 is null || LoraMutF32Dense == LoraMutantF32Dense.SkipAll) return;
         if (LoraMutF32Dense == LoraMutantF32Dense.SkipOProj && proj == "o_proj") return;
         int siteLayer = LoraMutF32Dense == LoraMutantF32Dense.WrongLayer ? layer ^ 1 : layer;
-        if (!_loraF16.TryGet(siteLayer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
-        float scale = _loraF16.Scale;
+        if (!_loraF16.TryGet(siteLayer, proj, out nint a, out nint b, out int inDim, out int outDim, out int rank, out float scale)) return;
         if (scale == 0f) return;   // y stays bit-identical (y + 0 would turn -0 into +0)
         if (LoraMutF32Dense == LoraMutantF32Dense.DropScale) scale = 1f;
-        _kernels.LaunchLoraDeltaF16(x, b, a, _loraTmpF32Dense, y, seqLen, inDim, outDim, _loraF16.Rank, scale, _stream.Handle,
-            _loraF16.Rank, LoraTmpBf16DenseOverride ?? LoraTmpBf16Dense);
+        _kernels.LaunchLoraDeltaF16(x, b, a, _loraTmpF32Dense, y, seqLen, inDim, outDim, rank, scale, _stream.Handle,
+            rank, LoraTmpBf16DenseOverride ?? LoraTmpBf16Dense);
     }
 
     private void DisposeF32DenseLora()

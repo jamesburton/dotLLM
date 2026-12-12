@@ -114,9 +114,11 @@ internal static unsafe class Mamba3LoraFixture
     {
         var weights = Mamba3WeightLoader.Load(Config(s), sf);
         if (merge is null) return weights;
-        float scale = merge.Alpha / merge.Rank;
         foreach (var (l, proj, _, w) in merge.EnumerateWeights()!)
         {
+            // each site's OWN rank and scale (#2172), the way a host must read them, never the adapter-wide pair
+            float scale = merge.ScaleFor(in w);
+            int siteRank = merge.RankFor(in w);
             var h = proj == "in_proj" ? weights.Layers[l].InProj : weights.Layers[l].OutProj;
             long count = (long)w.InputDim * w.OutputDim;
             float* W = (float*)NativeMemory.AlignedAlloc((nuint)(count * 4), 64);
@@ -126,7 +128,7 @@ internal static unsafe class Mamba3LoraFixture
                 for (int i = 0; i < w.InputDim; i++)
                 {
                     double d = 0;
-                    for (int r = 0; r < merge.Rank; r++) d += (double)A[o * merge.Rank + r] * B[r * w.InputDim + i];
+                    for (int r = 0; r < siteRank; r++) d += (double)A[o * siteRank + r] * B[r * w.InputDim + i];
                     W[(long)o * w.InputDim + i] += (float)(scale * d);
                 }
             var merged = new Mamba3TensorHandle((nint)W, h.Shape, SafetensorsDType.F32, OwnsMemory: true);
@@ -164,6 +166,28 @@ internal static unsafe class Mamba3LoraFixture
             for (long k = 0; k < (long)rank * i; k++) ((float*)b)[k] = Draw();
             for (long k = 0; k < (long)o * rank; k++) ((float*)a)[k] = Draw();
             ad.AddLayerWeights(layerOf?.Invoke(l) ?? l, proj, new LoraLayerWeights(a, b, i, o));
+        }
+        return ad;
+    }
+
+    /// <summary>
+    /// An adapter whose sites carry their OWN rank and scale (#2172): <paramref name="perSite"/> gives (rank, scale) of a site, scale null = <c>alpha / rank</c> of that rank. The adapter-level
+    /// rank is the maximum site rank and its <c>Alpha / Rank</c> is the scale of a maximum-rank site, as the loaders produce it.
+    /// </summary>
+    public static LoraAdapter AdapterPerSite(Shape s, string name, Func<(int Layer, string Proj), (int Rank, float? Scale)> perSite, float alpha = Alpha, int seed = 11, float amp = 0.5f)
+    {
+        var sites = AllSites().ToArray();
+        int maxRank = sites.Max(x => perSite(x).Rank);
+        var ad = new LoraAdapter(name, maxRank, alpha, ["x"]);
+        foreach (var (l, proj) in sites)
+        {
+            var (i, o) = Dims(s, proj);
+            var (rank, scale) = perSite((l, proj));
+            var rng = new Random((int)Seed(seed, proj, l));
+            nint b = LoraAdapter.AllocAligned((long)rank * i), a = LoraAdapter.AllocAligned((long)o * rank);
+            for (long k = 0; k < (long)rank * i; k++) ((float*)b)[k] = ((float)rng.NextDouble() * 2f - 1f) * amp;
+            for (long k = 0; k < (long)o * rank; k++) ((float*)a)[k] = ((float)rng.NextDouble() * 2f - 1f) * amp;
+            ad.AddLayerWeights(l, proj, new LoraLayerWeights(a, b, i, o, SiteRank: rank == maxRank ? 0 : rank, SiteScale: scale ?? (rank == maxRank ? float.NaN : alpha / rank)));
         }
         return ad;
     }

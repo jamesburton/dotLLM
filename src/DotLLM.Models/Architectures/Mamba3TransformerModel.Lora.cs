@@ -50,8 +50,8 @@ public sealed unsafe partial class Mamba3TransformerModel
         if (ad.GetLayerWeights(layer, site) is not { } w) return;
         if (w.WeightDType != LoraWeightDType.F32 || w.ResolvedAWeightDType != LoraWeightDType.F32)
             throw new NotSupportedException("The BF16-tmp emulation reads F32 factors only.");
-        int rank = ad.Rank;
-        float scale = ad.Alpha / rank;
+        int rank = ad.RankFor(in w);   // this site's own rank and scale (#2172)
+        float scale = ad.ScaleFor(in w);
         float* B = (float*)w.BHandle, A = (float*)w.AHandle;
         var tmp = new float[rank];
         for (int t = 0; t < n; t++)
@@ -145,6 +145,8 @@ public sealed unsafe partial class Mamba3TransformerModel
                 case Mamba3LoraMutant.SkipSite when LoraMutantSite is null || LoraMutantSite == site: return;
                 case Mamba3LoraMutant.WrongLayer: key = (layer + 1) % Config.NumLayers; break;
             }
+            // A site at scale 0 keeps the base projection's output untouched (a zero delta would still turn -0 into +0): per-site, never the adapter-wide scale (#2207).
+            if (ad.GetLayerWeights(key, site) is { } sw && ad.ScaleFor(in sw) == 0f) return;
             ILoraAdapter use = LoraMutant == Mamba3LoraMutant.UnscaledDelta ? new ScaledLoraAdapter(ad, ad.Rank / ad.Alpha) : ad;
             fixed (float* xp = x) fixed (float* yp = y)
             {

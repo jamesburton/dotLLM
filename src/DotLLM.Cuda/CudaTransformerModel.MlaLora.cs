@@ -32,6 +32,7 @@ public sealed unsafe partial class CudaTransformerModel
         if (at < 0)
         {
             _mlaLoraCache.Add(new CudaMlaLoraHook(adapter));
+            _loraReleased.Watch(adapter);   // #2143: freed when the registry releases it
             MlaLoraStagings++;
             if (_mlaLoraCache.Count > MlaLoraCacheSize)
             {

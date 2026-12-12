@@ -538,8 +538,12 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
         bool coldLeg = moe.Offloaded && _moeColdScratch && _offload!.MayUseCpu(moe.LayerIndex);
         nint expertIn = moe.LatentSize > 0 ? _moeXLatent : h;
         Gemm(moe.GateInp, moe.GateInpQt, h, _moeRouterLogits, nExpert, hiddenSize, n);
+        ApplyNemLora(NemotronHLora.Router, h, _moeRouterLogits, n);   // the delta joins the logits BEFORE they go to the host for routing (#2143)
         if (coldLeg && moe.LatentSize > 0)
+        {
             Gemm(moe.LatentDown, moe.LatentDownQt, h, _moeXLatent, moe.LatentSize, hiddenSize, n);
+            ApplyNemLora(NemotronHLora.LatentDown, h, _moeXLatent, n);
+        }
         CudaDriverApi.cuMemcpyDtoHAsync_v2(_moePinned, _moeRouterLogits,
             (nuint)((long)n * nExpert * sizeof(float)), streamH).ThrowOnError();
         if (coldLeg)
@@ -549,16 +553,26 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
 
         // 3. Work the GPU runs while the host waits: latent_down(h) and the shared expert (up -> relu^2 -> down).
         if (moe.LatentSize > 0 && !coldLeg)
+        {
             Gemm(moe.LatentDown, moe.LatentDownQt, h, _moeXLatent, moe.LatentSize, hiddenSize, n);
+            ApplyNemLora(NemotronHLora.LatentDown, h, _moeXLatent, n);
+        }
         Gemm(moe.UpShexp, moe.UpShexpQt, h, _moeShMid, moe.SharedIntermediateSize, hiddenSize, n);
+        ApplyNemLora(NemotronHLora.SharedUp, h, _moeShMid, n);
         _kernels.LaunchReluSquaredInplaceF32(_moeShMid, n * moe.SharedIntermediateSize, streamH);
         Gemm(moe.DownShexp, moe.DownShexpQt, _moeShMid, _moeShOut, hiddenSize, moe.SharedIntermediateSize, n);
+        ApplyNemLora(NemotronHLora.SharedDown, _moeShMid, _moeShOut, n);
 
         // 4-5. Route on the host (the CPU model's RouteToken) and send the CSR schedule. Offloaded (#1070): the router
         // event also means every earlier expert kernel has finished, so the copy-wait timings so far can be read.
+        // Runtime LoRA (#2143): an adapter that targets a routed expert of this layer runs the experts on the host with the deltas, resident
+        // or offloaded alike (moe.Host holds the CPU weights either way; the #1071 cold leg computes on the same pointers). Decided before the
+        // schedule so an offloaded layer then plans no cache copies (a planned copy that never ran would leave a cache slot unfilled).
+        bool adaptedExperts = NemLoraTargetsExperts(moe);
+        bool hostExperts = adaptedExperts && moe.Offloaded;   // offloaded / cpu-moe layers: the host path (their experts are not all resident)
         CudaDriverApi.cuEventSynchronize(_moeEvent).ThrowOnError();
         _offload?.HarvestCopyWait();
-        var sched = BuildMoeSchedule(moe, n);
+        var sched = BuildMoeSchedule(moe, n, hostExperts);
         CudaDriverApi.cuMemcpyHtoDAsync_v2(_moeSchedDevice, _moePinned + (nint)_moePinnedScheduleOffset,
             (nuint)sched.TotalBytes, streamH).ThrowOnError();
         nint weights = _moeSchedDevice + (nint)sched.WeightsOffset;
@@ -567,7 +581,17 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
         // Offloaded: the same launches over group subsets, each after the copy of its experts (see RunOffloadedExperts); the
         // groups planned for the CPU (#1071) run on the host workers meanwhile and their rows are gathered into slot order.
         nint slotOut = _moeSlotOut;
-        if (moe.Offloaded)
+        if (hostExperts)
+        {
+            // The adapter targets a routed expert of an offloaded layer: the host runs the experts with the deltas (see CudaNemotronHTransformerModel.Lora.cs).
+            slotOut = RunLoraHostExperts(moe, sched, n, expertIn, expertDim, streamH);
+        }
+        else if (adaptedExperts)
+        {
+            // Resident layer: the same device expert kernels on F32 activations as the base, unfused so the deltas join before relu-squared (#2143).
+            slotOut = RunLoraDeviceExperts(moe, sched, n, expertIn, expertDim, streamH);
+        }
+        else if (moe.Offloaded)
         {
             RunOffloadedExperts(moe, sched, expertIn, expertDim, streamH);
             if (_offload!.CpuGroups > 0)
@@ -583,6 +607,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
         {
             _kernels.LaunchMoeWeightedSlotSumF32(slotOut, weights, _moeAcc, n, topK, expertDim, streamH);
             Gemm(moe.LatentUp, moe.LatentUpQt, _moeAcc, h, hiddenSize, moe.LatentSize, n);
+            ApplyNemLora(NemotronHLora.LatentUp, _moeAcc, h, n);
         }
         else
         {
@@ -605,7 +630,11 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
     /// supplies the slot / arena pointers; each group's slots and arithmetic are unchanged. Groups planned for the CPU (#1071)
     /// come last, with null pointers (no device launch reads them).
     /// </summary>
-    private MoeSchedule BuildMoeSchedule(DeviceMoe moe, int n)
+    /// <param name="moe">The layer.</param>
+    /// <param name="n">Tokens of the block (their router logits are at the start of the pinned buffer).</param>
+    /// <param name="hostExperts">True when the host runs every group (runtime LoRA on an expert, #2143): ascending expert order, null device pointers,
+    /// and no offload plan (nothing is copied into or promoted in the expert cache).</param>
+    private MoeSchedule BuildMoeSchedule(DeviceMoe moe, int n, bool hostExperts = false)
     {
         int nExpert = moe.NumExperts;
         int topK = moe.NumExpertsPerTok;
@@ -633,7 +662,12 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
         for (int e = 0; e < nExpert; e++) if (counts[e] > 0) groupExperts[groups++] = e;
 
         long[] gUp = _moeGroupUp, gDown = _moeGroupDown;
-        if (moe.Offloaded)
+        if (hostExperts)
+        {
+            Array.Clear(gUp, 0, groups);
+            Array.Clear(gDown, 0, groups);
+        }
+        else if (moe.Offloaded)
         {
             PlanOffloadedGroups(moe, groupExperts, groups, counts, gUp, gDown);
         }

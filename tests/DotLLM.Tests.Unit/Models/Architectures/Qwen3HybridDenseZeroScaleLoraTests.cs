@@ -14,7 +14,7 @@ namespace DotLLM.Tests.Unit.Models.Architectures;
 /// A zero-scale adapter is exactly a no-adapter request on the Qwen3.5 dense hybrid (#2131 review), the CPU reference of the GPU hosts' zero-scale shortcut: every state goes through.
 /// <list type="bullet">
 ///   <item>MTP: with an MTP state the forward must still capture the hidden rows (a shortcut that dropped the state left the next draft seeding from stale rows), so the draft after a
-///   zero-scale prefill equals the draft after a base prefill, bit for bit; a live adapter with MTP is still refused.</item>
+///   zero-scale prefill equals the draft after a base prefill, bit for bit; a live adapter with MTP is applied and captured (#2143), so both move.</item>
 ///   <item>Batch: a zero-scale request in a <c>ForwardBatch</c> advances ITS OWN GDN state, not the model's (a shortcut that passed no state advanced the model's).</item>
 /// </list>
 /// </summary>
@@ -73,11 +73,11 @@ public sealed unsafe class Qwen3HybridDenseZeroScaleLoraTests : IDisposable
         Assert.Equal(b.Prefill, z.Prefill);
         Assert.Equal(b.Draft, z.Draft);   // the MTP state captured the zero-scale prefill's rows
 
-        // control: a live adapter with MTP is still refused (the zero-scale route is what carries the state, not a general relaxation)
-        using var model2 = Qwen3HybridDenseTransformerModel.LoadFromGguf(gguf, config, DotLLM.Core.Configuration.ThreadingConfig.SingleThreaded);
-        using var kv2 = new SimpleKvCache(model2.AttentionLayerCount, config.NumKvHeads, config.HeadDim, config.MaxSequenceLength);
-        using var mtp2 = model2.CreateMtpState()!;
-        Assert.ThrowsAny<NotSupportedException>(() => ((IModel)model2).Forward(Prompt, pos, -1, kv2, live, mtp2, false));
+        // control: a live adapter with MTP is applied AND captured since #2143 (the verify forwards carry it), so both the prefill and the draft
+        // seeded from its rows move: the bit-identity above could have failed.
+        var l = Run(live);
+        Assert.NotEqual(b.Prefill, l.Prefill);
+        Assert.NotEqual(b.Draft, l.Draft);
     }
 
     [Fact]

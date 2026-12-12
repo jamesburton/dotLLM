@@ -181,13 +181,12 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
         /// <summary>Number of draft candidates per speculative step.</summary>
         [CommandOption("--speculative-k|--draft-tokens")]
         [Description("Number of draft tokens per speculative step (K). Default 3. Also used as K for MTP.")]
-        [DefaultValue(DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates)]
-        public int SpeculativeK { get; set; } = DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates;
+        public int? SpeculativeK { get; set; }
 
         /// <summary>Prompt-lookup (n-gram) speculative decoding (issue #1293).</summary>
         [CommandOption("--prompt-lookup|--lookup")]
         [Description("Prompt-lookup speculative decoding: drafts are copied from earlier prompt/output text where the last tokens recur, and verified by the model " +
-                     "(greedy output is identical to plain decode). Needs no draft model; pays off on code edits and other self-repeating output. " +
+                     "(greedy; on Vulkan, and on CPU past 2,048 keys, text can differ from plain decode where tokens nearly tie, see docs/SPECULATIVE.md). Needs no draft model; pays off on code edits and other self-repeating output. " +
                      "Greedy requests only; a draft model or an MTP head takes priority.")]
         [DefaultValue(false)]
         public bool PromptLookup { get; set; }

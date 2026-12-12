@@ -72,7 +72,7 @@ public sealed unsafe class Lfm3TransformerModel : IModel
     /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        int entries = adapter.EnumerateWeights()?.Count() ?? -1;
+        int entries = LoraAdapter.EntryCountOf(adapter);
         if (ReferenceEquals(adapter, _loraValidated) && entries == _loraValidatedEntries) return;
         Lfm3LoraSites.Validate(adapter, nameof(Lfm3TransformerModel), Config);
         _loraValidated = adapter;

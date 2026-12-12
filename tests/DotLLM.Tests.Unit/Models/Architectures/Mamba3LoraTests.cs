@@ -315,6 +315,78 @@ public sealed unsafe class Mamba3LoraTests : IDisposable
         using (badZero) Assert.Throws<LoraNotSupportedException>(() => model.ForwardWithAdapter(Prompt, Enumerable.Range(0, Prompt.Length).ToArray(), -1, null, badZero));
     }
 
+    // ───────────────────────── per-site rank and scale (#2172, #2207) ─────────────────────────
+
+    // layer 0 in_proj: rank 2; layer 0 out_proj: rank 3 with its own scale 1.5; layer 1: the adapter maximum, rank 5.
+    private static (int Rank, float? Scale) MixedSite((int Layer, string Proj) x)
+        => x.Layer == 0 ? (x.Proj == "in_proj" ? (2, (float?)null) : (3, 1.5f)) : (Rank, null);
+
+    [Theory]
+    [MemberData(nameof(Shapes))]
+    public void PerSiteRankAndScale_MatchTheMergedOracle(bool mimo)
+    {
+        var s = S(mimo); string path = WriteFixture(s);
+        var model = Model(s, path);
+        using var ad = Mamba3LoraFixture.AdapterPerSite(s, "mixed", MixedSite);
+        float[] baseLogits = Run(model, null);
+        float[] a = Run(model, ad), o = Run(Model(s, path, ad), null);
+        float effect = MaxDiff(a, baseLogits), err = MaxDiff(a, o);
+        _output.WriteLine($"mimo={mimo} per-site: effect {effect:G4}, runtime-vs-merged {err:G3}");
+        Assert.True(effect > MinEffect, $"degenerate fixture: effect {effect}");
+        Assert.True(err < Tol, $"per-site rank / scale not honoured: runtime LoRA differs from the merged oracle by {err}");
+    }
+
+    [Theory]
+    [MemberData(nameof(Shapes))]
+    public void SiteAtScaleZero_KeepsTheBaseProjection_AndEverySiteZeroIsBitIdentical(bool mimo)
+    {
+        var s = S(mimo); string path = WriteFixture(s);
+        var model = Model(s, path);
+        float[] baseLogits = Run(model, null);
+        // adapter-wide alpha / rank is non-zero; every site's own scale is zero except layer 1 out_proj: only a per-site read sees the zeros
+        using var oneLive = Mamba3LoraFixture.AdapterPerSite(s, "one-live", x => (3, x is (1, "out_proj") ? null : 0f), alpha: 3f);
+        float[] a = Run(model, oneLive), o = Run(Model(s, path, oneLive), null);
+        Assert.True(MaxDiff(a, baseLogits) > MinEffect, "the live site must move the logits");
+        Assert.True(MaxDiff(a, o) < Tol, "the live site must match the merged oracle");
+        using var allZero = Mamba3LoraFixture.AdapterPerSite(s, "all-zero", _ => (3, 0f), alpha: 3f);
+        float[] z = Run(model, allZero);
+        for (int i = 0; i < z.Length; i++) Assert.Equal(baseLogits[i], z[i]);
+        using var live = Adapter(s, "blend0", AllSites());
+        float[] w = Run(model, new ScaledLoraAdapter(live, 0f));
+        for (int i = 0; i < w.Length; i++) Assert.Equal(baseLogits[i], w[i]);
+    }
+
+    [Fact]
+    public void Peft_RankPatternAndAlphaPattern_GiveEachMamba3SiteItsOwnRankAndScale()
+    {
+        var s = Mamba3LoraFixture.Siso;
+        string dir = TempPath("");
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, "adapter_config.json"),
+            "{\"r\":2,\"lora_alpha\":4,\"peft_type\":\"LORA\",\"target_modules\":[\"in_proj\",\"out_proj\"],\"rank_pattern\":{\"layers.1.mixer.in_proj\":4},\"alpha_pattern\":{\"layers.0.mixer.out_proj\":6}}");
+        string p = "base_model.model.backbone.layers.";
+        var header = new Dictionary<string, object>();
+        var blobs = new List<byte[]>();
+        long at = 0;
+        foreach (var (name, o, i, r) in new[] { (p + "0.mixer.in_proj", s.InProj, s.Hidden, 2), (p + "0.mixer.out_proj", s.Hidden, s.DInner, 2), (p + "1.mixer.in_proj", s.InProj, s.Hidden, 4), (p + "1.mixer.out_proj", s.Hidden, s.DInner, 2) })
+            foreach (var (which, shape) in new[] { ("A", new[] { r, i }), ("B", new[] { o, r }) })
+            {
+                byte[] bytes = new byte[shape[0] * shape[1] * 4];
+                for (int k = 0; k < shape[0] * shape[1]; k++) BitConverter.TryWriteBytes(bytes.AsSpan(k * 4), 0.01f * (k % 7 + 1));
+                header[$"{name}.lora_{which}.weight"] = new { dtype = "F32", shape, data_offsets = new[] { at, at + bytes.Length } };
+                blobs.Add(bytes); at += bytes.Length;
+            }
+        byte[] json = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(header));
+        using (var fs = File.Create(Path.Combine(dir, "adapter_model.safetensors"))) { fs.Write(BitConverter.GetBytes((long)json.Length)); fs.Write(json); foreach (var b in blobs) fs.Write(b); }
+        using var ad0 = PeftAdapterLoader.LoadFromDirectory("m3", dir, Config(s));
+        ILoraAdapter ad = ad0;
+        Assert.Equal(4, ad.Rank);
+        var l0in = ad.GetLayerWeights(0, "in_proj")!.Value; var l0out = ad.GetLayerWeights(0, "out_proj")!.Value; var l1in = ad.GetLayerWeights(1, "in_proj")!.Value;
+        Assert.Equal((2, 2f), (ad.RankFor(in l0in), ad.ScaleFor(in l0in)));      // alpha 4 / rank 2
+        Assert.Equal((2, 3f), (ad.RankFor(in l0out), ad.ScaleFor(in l0out)));     // alpha_pattern 6 / rank 2
+        Assert.Equal((4, 1f), (ad.RankFor(in l1in), ad.ScaleFor(in l1in)));       // rank_pattern 4, alpha 4 / 4
+    }
+
     // ───────────────────────────── loaders ─────────────────────────────
 
     private string TempPath(string suffix)

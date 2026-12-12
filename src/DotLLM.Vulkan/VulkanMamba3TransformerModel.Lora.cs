@@ -31,6 +31,8 @@ public sealed partial class VulkanMamba3TransformerModel
     private VulkanDevice.Buffer? _loraTmp;
     private long _loraTmpBytes;
     private ILoraAdapter? _loraValidated;
+    private HashSet<(int Layer, string Proj)>? _zeroScaleSites;   // sites whose own scale is 0 under the active adapter: they keep the base projection (#2207)
+    private ILoraAdapter? _zeroScaleSitesFor;
     private ILoraAdapter? _loraCachesFor;
     private static bool? s_loraTmpBf16Env;
 
@@ -117,6 +119,13 @@ public sealed partial class VulkanMamba3TransformerModel
         }
         if (changed) { InvalidateKernelCaches(); foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = null; }   // a recycled buffer handle must not bind a stale set
         if (!ReferenceEquals(_loraCachesFor, adapter)) { foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = adapter; }
+        if (!ReferenceEquals(_zeroScaleSitesFor, adapter))
+        {
+            _zeroScaleSites = null;
+            foreach (var (layer, proj, _, sw) in adapter.EnumerateWeights()!)
+                if (adapter.ScaleFor(in sw) == 0f) (_zeroScaleSites ??= []).Add((layer, proj));
+            _zeroScaleSitesFor = adapter;
+        }
         _currentLora = vk;
         _activeAdapter = adapter;
         try { return Forward(tokenIds, positions, deviceId, kvCache, mambaState); }
@@ -191,6 +200,7 @@ public sealed partial class VulkanMamba3TransformerModel
         if (LoraMut == LoraMutantVk.SkipOut && proj == "out_proj") return;
         int key = LoraMut == LoraMutantVk.WrongLayer ? (layer + 1) % Config.NumLayers : layer;
         if (_currentLora.Get(key, proj) is not { } w) return;
+        if (_zeroScaleSites is { } zero && zero.Contains((key, proj))) return;   // this site's own scale is 0: the base projection stands, bit for bit
         if (w.InputDim != inputDim || w.OutputDim != outputDim)
             throw new InvalidOperationException($"LoRA layer {key} '{proj}' is {w.InputDim}x{w.OutputDim}; the base projection is {inputDim}x{outputDim}.");
         var kernel = LoraKernel(_currentLora.Format);

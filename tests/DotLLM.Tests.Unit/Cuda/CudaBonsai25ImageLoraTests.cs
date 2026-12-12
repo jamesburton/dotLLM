@@ -410,7 +410,7 @@ public sealed class CudaBonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLora
     }
 
     [SkippableFact]
-    public void Cuda_PlainAndMtpOverloads_BothApplyTheAdapter_AndAnMtpStateWithAnAdapterThrows()
+    public void Cuda_PlainAndMtpOverloads_BothApplyTheAdapter_AndAnMtpStateCapturesUnderTheAdapter()
     {
         var m = Model();
         Skip.IfNot(m.SupportsMtp, "checkpoint has no MTP head");
@@ -429,7 +429,10 @@ public sealed class CudaBonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLora
         Assert.True(Bonsai25ImageLoraTests.Kl(plain, viaPlainOverload) < 1e-6, "the two adapter overloads disagree");
         using var mtp = m.CreateMtpState();
         using var kv3 = m.CreateKvCache(256); m.ResetSequenceState();
-        Assert.Throws<NotSupportedException>(() => { using var _ = m.Forward(text, pos, -1, kv3, _fx.Adapter, mtp, true); });
+        // #2143: the MTP-capturing forward applies the adapter (it used to throw): same last row as (adapter, mtp: null), and the state captured every row.
+        float[] withMtp = Last(() => m.Forward(text, pos, -1, kv3, _fx.Adapter, mtp, true));
+        Assert.True(Bonsai25ImageLoraTests.Kl(plain, withMtp) < 1e-6, "the MTP-capturing adapter forward disagrees with the (adapter, mtp: null) forward");
+        Assert.Equal(text.Length, mtp!.CurrentLength);
     }
 
     [SkippableFact]

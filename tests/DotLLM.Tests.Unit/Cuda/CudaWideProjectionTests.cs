@@ -11,7 +11,7 @@ namespace DotLLM.Tests.Unit.Cuda;
 /// Nemotron-H hosts use for quant types without a packed multi-row kernel — must equal the whole-matrix
 /// dequant + cuBLAS it replaces. Every output element is the same k-length dot product of the same F16
 /// operands, so the bar is F16 output rounding (one ulp, 2^-10 relative: cuBLAS may pick a different reduction
-/// order for a narrower n), not a model tolerance. FP16 accumulation (<c>CudaGemm.Use16FCompute</c>) is pinned off.
+/// order for a narrower n), not a model tolerance. FP16 accumulation (<c>CudaGemm.Override16F</c>) is pinned off.
 /// </summary>
 /// <remarks>
 /// The shape is chosen to discriminate: <c>m</c> is not a multiple of the tile, so the last tile is
@@ -39,8 +39,8 @@ public sealed class CudaWideProjectionTests
         var x = new Half[seqLen * k];
         for (int i = 0; i < x.Length; i++) x[i] = (Half)(rng.NextSingle() * 2 - 1);
 
-        bool use16F = CudaGemm.Use16FCompute;
-        CudaGemm.Use16FCompute = false;
+        bool? use16F = CudaGemm.Override16F;
+        CudaGemm.Override16F = false;
         using var ctx = CudaContext.Create(0);
         using var stream = CudaStream.Create();
         using var cublas = CudaCublasHandle.Create();
@@ -79,7 +79,7 @@ public sealed class CudaWideProjectionTests
         {
             foreach (nint p in new[] { dW, dX, dWhole, dTile, dYWhole, dYTiled })
                 CudaDriverApi.cuMemFree_v2(p);
-            CudaGemm.Use16FCompute = use16F;
+            CudaGemm.Override16F = use16F;
         }
     }
 

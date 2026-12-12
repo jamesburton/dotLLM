@@ -55,6 +55,14 @@ public sealed record EmbeddingRequest
     /// </summary>
     [JsonPropertyName("add_eos")]
     public bool? AddEos { get; init; }
+
+    /// <summary>
+    /// dotLLM extension (#2163): name of a loaded LoRA adapter (<c>POST /v1/lora/load</c>) to apply to the embedding forward, as <c>lora_adapter</c> does on chat and completions.
+    /// Omitted: the base model (or, on a "base + adapter" model variant, that variant's adapter). An encoder or embedder that cannot apply the adapter answers 400
+    /// <c>lora_not_supported</c>; the vector is never silently the base model's.
+    /// </summary>
+    [JsonPropertyName("lora_adapter")]
+    public string? LoraAdapter { get; init; }
 }
 
 /// <summary>One embedding in an <see cref="EmbeddingResponse"/>.</summary>

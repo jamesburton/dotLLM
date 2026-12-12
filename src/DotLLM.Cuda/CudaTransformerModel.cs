@@ -1,4 +1,4 @@
-﻿using System.Runtime.CompilerServices;
+using System.Runtime.CompilerServices;
 using System.Buffers;
 using System.Numerics.Tensors;
 using DotLLM.Core.Attention;
@@ -24,13 +24,17 @@ namespace DotLLM.Cuda;
 public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimitable, DotLLM.Core.Diagnostics.IHiddenStateTapHost, ICudaResidualModifierHost
 {
     /// <summary>
-    /// False (an adapter is REFUSED, never silently dropped, #2108) only for the Gemma 4 / DiffusionGemma forward, which has no LoRA hook. The dedicated F32 dense
-    /// forward (the Gemma family and the other models <see cref="UsesF32DenseForward"/> routes there: Granite with non-foldable scalars, OLMo 2, SmolLM3) applies the
-    /// adapter after q/k/v/o and the dense gate/up/down GEMMs through the fused F16-factor kernel (#2160, <c>CudaTransformerModel.LoraF32.cs</c>). Everything else applies the adapter after
+    /// False (an adapter is REFUSED, never silently dropped, #2108) for no model on the dense host: every forward applies the adapter. The dedicated F32 dense forward (the Gemma family, OLMo 2,
+    /// SmolLM3, Granite with non-foldable scalars) applies it through the fused F16-factor kernel (#2160, <c>CudaTransformerModel.LoraF32.cs</c>) and the Gemma 4 forward (Gemma 4, DiffusionGemma) applies
+    /// q/k/v/o and the dense gate/up/down (#2159, <c>CudaTransformerModel.Gemma4Lora.cs</c>), refusing its routed experts per site. Everything else applies the adapter after
     /// q/k/v/o and the dense gate/up/down GEMMs, and <see cref="RequireAdapterAcceptable"/> refuses, per site, the entries that have no hook (an MLA attention entry the layer lacks or whose shape mismatches, routed-expert
     /// MoE FFN, any other projection name); MLA attention applies q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o (#2143); an attention-only adapter on a MoE model is applied. A model that is not yet constructed (reflection) reports the class-level capability.
     /// </summary>
-    public bool SupportsRuntimeLora => _weights is null || !_isGemma4;
+    public bool SupportsRuntimeLora => true;
+
+    /// <inheritdoc/>
+    /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => SupportsRuntimeLora;
 
     private ILoraAdapter? _loraValidated;   // last adapter that passed RequireAdapterAcceptable: the per-forward check is one reference compare
 
@@ -39,12 +43,15 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaTransformerModel));   // #2171: DoRA is not additive; the delta kernels have no per-output scale yet
-        if (_isGemma4)
-            throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType(),
-                "The CUDA Gemma 4 / DiffusionGemma forward has no LoRA hook.");
         if (_isGemmaFamily)
         {
             ValidateF32DenseAdapter(adapter);
+            _loraValidated = adapter;
+            return;
+        }
+        if (_isGemma4)
+        {
+            RequireGemma4AdapterAcceptable(adapter);   // #2159
             _loraValidated = adapter;
             return;
         }
@@ -83,6 +90,41 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         }
         _loraValidated = adapter;
     }
+
+    /// <summary>
+    /// The route check an adapter forward needs on top of <see cref="RequireAdapterAcceptable"/>. The uncached high-precision (IQ-quant) forward applies the adapter too
+    /// (#2143, <see cref="ApplyLoraHighPrecision"/>), so no route is refused any more; kept as the single place a future route without a hook would be refused.
+    /// </summary>
+    private void RequireLoraRoute(IKvCache? kvCache) { }
+
+    // Uncached high-precision (F32-activation) forward (#2143): it reads the SAME staged F16 factors as the cached path (_cudaLora, one device copy per model,
+    // admitted against free VRAM in StageAdapter, replaced when another adapter is staged) through the fused low-rank kernel (widened in registers, F32 accumulate,
+    // the F32 activations as the input), the kernel the Qwen3.5 hybrid uses. Its stage-1 tmp[rows, rank] is F32 by default: the measured precision-rule-1
+    // exception docs/PRECISION.md E22 for this kernel (BF16 tmp is measurably lossy for cancelling adapters); DOTLLM_LORA_TMP=bf16 opts in to 2 bytes. Cost:
+    // rows x rank x 4 bytes (prefill 512 x rank 16 = 32 KiB), grown on demand, admitted, freed with the model.
+    private nint _loraHpTmp;
+    private long _loraHpTmpBytes;
+    private static readonly bool s_loraHpTmpBf16 = DotLLM.Cuda.Architectures.CudaQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"));
+
+    /// <summary>Test hook: when set, the stage-1 tmp is BF16 (otherwise <c>DOTLLM_LORA_TMP</c>).</summary>
+    internal bool? LoraHpTmpBf16Override { get; set; }
+    private bool LoraHpTmpBf16 => LoraHpTmpBf16Override ?? s_loraHpTmpBf16;
+
+    /// <summary>Deliberately wrong high-precision LoRA behaviours for the CUDA parity test's mutants (#2143). Never set outside a test.</summary>
+    internal enum HighPrecisionLoraMutant { None, SkipOProj, SkipDownProj, DropScale, ApplyTwice }
+
+    /// <summary>Test hook: the active mutant of <see cref="ApplyLoraHighPrecision"/>.</summary>
+    internal HighPrecisionLoraMutant HpLoraMutant { get; set; }
+
+    /// <summary>Test observable: delta launches the uncached high-precision forward made (proof that the IQ-quant path, not the cached one, applied the adapter).</summary>
+    internal long HighPrecisionLoraLaunches { get; private set; }
+
+    /// <summary>Test observable: forwards that ran <see cref="ForwardHighPrecision"/>.</summary>
+    internal long HighPrecisionForwards { get; private set; }
+
+    /// <summary>Test observable: the adapter whose F16 factors are staged (<c>null</c> when none) and their device bytes.</summary>
+    internal (ILoraAdapter? Source, long DeviceBytes) StagedLoraForTest => (_cudaLora?.Source, _cudaLora?.DeviceBytes ?? 0);
+
 
     /// <summary>
     /// Why a MoE site (routed expert <c>mlp.experts.{j}.{gate,up,down}_proj</c>, router <c>mlp.gate</c>, shared-expert gate vector <c>mlp.shared_expert_gate</c>, single shared expert
@@ -178,12 +220,92 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         return hook;
     }
 
-    /// <summary>The route check an adapter forward needs on top of <see cref="RequireAdapterAcceptable"/>: the uncached high-precision (IQ-quant) forward has no LoRA hook, the cached one does.</summary>
-    private void RequireLoraRoute(IKvCache? kvCache)
+    private void EnsureHighPrecisionLora(int rows)
     {
-        if (!_isGemmaFamily && _useHighPrecisionForward && kvCache is null && _weights.MlaLayers is null && _weights.MoeLayers is null)
-            throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType(),
-                "This call runs the uncached high-precision (IQ-quant) forward, which has no LoRA hook; pass a KV cache.");
+        if (!_kernels.HasLoraDeltaF16)
+            throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType(), "lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
+        if (_cudaLora is null || !ReferenceEquals(_cudaLora.Source, _currentAdapter))
+            throw new InvalidOperationException("The adapter's factors were not staged before the high-precision forward (Forward(..., adapter) stages them).");
+        long need = (long)rows * _cudaLora.Rank * (LoraHpTmpBf16 ? sizeof(ushort) : sizeof(float));
+        if (_loraHpTmp == 0 || _loraHpTmpBytes < need)
+        {
+            CudaAdmission.EnsureFits($"LoRA stage-1 scratch ({rows} rows x rank {_cudaLora.Rank})", need, releasedBytes: _loraHpTmpBytes,
+                remedies: "Shorten the prompt or free device memory.");
+            if (_loraHpTmp != 0) CudaDriverApi.cuMemFree_v2(_loraHpTmp);
+            _loraHpTmp = 0; _loraHpTmpBytes = 0;   // freed: nothing may use the old pointer even if the allocation below fails
+            CudaDriverApi.cuMemAlloc_v2(out _loraHpTmp, (nuint)need).ThrowOnError();
+            _loraHpTmpBytes = need;
+        }
+    }
+
+    /// <summary>Adds the active adapter's delta for (<paramref name="layer"/>, <paramref name="proj"/>) to the F32 projection output <paramref name="y"/> (input <paramref name="x"/> F32).</summary>
+    private void ApplyLoraHighPrecision(int layer, string proj, nint x, nint y, int rows)
+    {
+        if (_currentAdapter is null || _cudaLora is null) return;
+        if (!_cudaLora.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim, out int rank, out float scale)) return;
+        var mutant = HpLoraMutant;
+        if (scale == 0f) return;   // y stays bit-identical to the base run (y + 0 would turn -0 into +0)
+        if (mutant == HighPrecisionLoraMutant.SkipOProj && proj == "o_proj" || mutant == HighPrecisionLoraMutant.SkipDownProj && proj == "down_proj") return;
+        if (mutant == HighPrecisionLoraMutant.DropScale) scale = 1f;
+        int passes = mutant == HighPrecisionLoraMutant.ApplyTwice ? 2 : 1;
+        for (int p = 0; p < passes; p++)
+        {
+            _kernels.LaunchLoraDeltaF16(x, b, a, _loraHpTmp, y, rows, inDim, outDim, rank, scale, _stream.Handle, tmpBf16: LoraHpTmpBf16);
+            HighPrecisionLoraLaunches++;
+        }
+    }
+
+    // Adapters the registry released (#2143, LoraAdapterLifetime): their staged factors are freed on this model's own thread, at its next forward (or at its
+    // disposal), never from the releasing request's thread, which would race a forward staging another adapter.
+    private readonly DotLLM.Core.Lora.LoraReleaseInbox _loraReleased = new();
+
+    /// <inheritdoc/>
+    /// <remarks>#2143: frees what this model staged for adapters the registry released; called by the server under the model's gate when an adapter goes,
+    /// so an idle model (or one serving only base requests) does not hold a deleted adapter's device memory.</remarks>
+    public void DrainReleasedLoraAdapters() { if (_loraReleased is { IsEmpty: false } && _currentAdapter is null) DrainReleasedLora(); }
+
+    private void DrainReleasedLora()
+    {
+        while (_loraReleased is not null && _loraReleased.TryTake(out var released))
+        {
+            if (DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_loraValidated, released)) _loraValidated = null;
+            if (_cudaLora is not null && DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_cudaLora.Source, released))
+            {
+                _context.MakeCurrent();
+                _cudaLora.Dispose();
+                _cudaLora = null;
+            }
+            if (_loraF16 is not null && DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_loraF16.Source, released))   // the F32 dense (Gemma family) forward's copy (#2160)
+            {
+                _context.MakeCurrent();
+                _loraF16.Dispose();
+                _loraF16 = null;
+            }
+            if (_g4Lora is not null && DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_g4Lora.Source, released))   // the Gemma 4 forward's hook (#2159)
+            {
+                _context.MakeCurrent();
+                _g4Lora.Dispose();
+                _g4Lora = null;
+            }
+            for (int mi = _mlaLoraCache.Count - 1; mi >= 0; mi--)   // the MLA attention hooks are cached per adapter too
+                if (DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_mlaLoraCache[mi].Source, released))
+                {
+                    _context.MakeCurrent();
+                    var h = _mlaLoraCache[mi];
+                    _mlaLoraCache.RemoveAt(mi);
+                    if (ReferenceEquals(_mlaLora, h)) _mlaLora = null;
+                    h.Dispose();
+                }
+            // The MoE hooks (router / shared / routed-expert factors) are cached per adapter too.
+            int at = _moeLoraCache?.FindIndex(e => DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(e.Adapter, released)) ?? -1;
+            if (at >= 0)
+            {
+                var hook = _moeLoraCache![at].Hook;
+                _moeLoraCache.RemoveAt(at);
+                if (ReferenceEquals(_moeLoraStaged, hook)) _moeLoraStaged = null;
+                if (hook is not null) { _context.MakeCurrent(); hook.Dispose(); }
+            }
+        }
     }
 
     /// <summary>Optional PostLayer residual modifier (#1919): called after every layer of the eager forward; a set modifier bypasses the decode graphs. Null costs one branch per layer.</summary>
@@ -464,9 +586,26 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// </summary>
     internal const int MaxLogitRows = 8;
 
+    /// <summary>Whether this model's F16 GEMMs accumulate in FP16 (#2295). Test seam.</summary>
+    internal bool UsesFp16Accumulate => CudaGemm.Uses16F(_cublas.Handle);
+
     private int _allRowLogitsLimit = 1;
     private nint _rowLogitsF16;     // [MaxLogitRows, vocab] F16, allocated by the first multi-row forward
     private bool _lastLogitsOnly;
+
+    /// <summary>Developer opt-in for draft-model and prompt-lookup speculation on this host (#2085):
+    /// <c>DOTLLM_CUDA_SPECULATION=1</c>. Mutable for tests.</summary>
+    internal static bool SpeculationOptIn = Environment.GetEnvironmentVariable("DOTLLM_CUDA_SPECULATION") == "1";
+
+    /// <summary>
+    /// Non-null unless opted in. Measured on an RTX 3060 (#2085): verify rows differ from one-token decode (at every depth with
+    /// Q8_0 weights, whose projections take another path; from 512 cached tokens with Q4_K, where decode switches attention kernel), so near-ties flip and
+    /// greedy output changes.
+    /// </summary>
+    public string? SpeculationBlocker => SpeculationOptIn
+        ? null
+        : "speculation is off on dense CUDA: its verify rows differ from one-token decode, which changes greedy output (#2085); " +
+          "DOTLLM_CUDA_SPECULATION=1 turns it on anyway";
 
     /// <summary>
     /// Longest forward that returns a logit row per token: 1 until a caller widens it with
@@ -497,6 +636,20 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     {
         _lastLogitsOnly = lastTokenLogitsOnly;
         try { return Forward(tokenIds, positions, deviceId, kvCache); }
+        finally { _lastLogitsOnly = false; }
+    }
+
+    /// <summary>
+    /// The hint-aware forward under an optional LoRA adapter (#2315): without this override <see cref="IModel"/>'s default drops the hint once
+    /// an adapter is present, so a LoRA prefill would return up to <see cref="MaxAllRowLogitsLength"/> rows instead of one and a verify
+    /// forward would not state that it wants every row.
+    /// </summary>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
+                           ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly)
+    {
+        if (mtpState is not null) return ((IModel)this).Forward(tokenIds, positions, deviceId, kvCache, adapter, mtpState);
+        _lastLogitsOnly = lastTokenLogitsOnly;
+        try { return Forward(tokenIds, positions, deviceId, kvCache, adapter); }
         finally { _lastLogitsOnly = false; }
     }
 
@@ -909,7 +1062,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// thread joins the workers). <see cref="MoeOffloadOptions.DefaultCpuThreads"/> halves the logical count, which assumes
     /// SMT on every core and gave 7 threads on a 16-core Core Ultra 7 155H (no SMT); 12-15 decode 20-40 % faster there (#1202).
     /// </summary>
-    private static int DefaultCpuLegThreads()
+    internal static int DefaultCpuLegThreads()
     {
         try
         {
@@ -1203,7 +1356,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         bool turing = device.ComputeCapabilityMajor == 7 && device.ComputeCapabilityMinor >= 5;
         bool quantizedWeights = weights.Layers.Length > 0
             && weights.Layers[0].QQuantType is not (QuantizationType.F32 or QuantizationType.F16);
-        CudaGemm.ConfigureDefault(
+        CudaGemm.ConfigureDefault(cublas.Handle,
             geForceAmpere && quantizedWeights && config.Architecture != Architecture.BitNet);
 
         // G3: default the tensor-core prefill-attention path on for GeForce Ampere — the
@@ -1242,6 +1395,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             kernels, gguf, cpuWeights, deviceId, ropeTheta, ropeDim, ropeType, vramWarning);
         model._moeHost = moeHost;
         model.CpuMoeLayers = cpuMoeLayers;
+        // Page-locked on purpose: WDDM reports the locked expert span as shared GPU usage, which is not a spill (#2184 review S8).
+        model._spillMonitor.ExcludeExpectedSharedBytes(moeHost?.Stream?.RegisteredBytes ?? 0);
         return model;
         }
         catch
@@ -1412,6 +1567,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache)
     {
+        // A released adapter's factors are freed here too, so base-only traffic after an unload does not keep them (#2143). An adapter forward staged its
+        // own adapter just before (StageAdapter), and a released adapter can never be the current one (its lease is gone), so this frees nothing in use.
+        if (_loraReleased is { IsEmpty: false } && _currentAdapter is null) DrainReleasedLora();
         var r = ForwardInternal(tokenIds, positions, deviceId, kvCache,
             suppressGraphCapture: false, deferredHostDest: 0)
             ?? throw new DotLLM.Core.Diagnostics.ForwardAbortedException(_tapAbort);
@@ -2547,6 +2705,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
         DotLLM.Core.Diagnostics.AbortableTapKvGuard.RefuseAbortableBatch(_tapState?.Registry.Current);   // abort of request i would leave 0..i-1 committed (#1920 I-6)
+        // Admit EVERY request's adapter before any device work or any request runs (#2159 review): a refusal on request i must not follow request 0's KV advance. One request validates in Forward.
+        if (requests.Count > 1) ValidateBatchAdapters(requests);
         _context.MakeCurrent();
         if (requests.Count == 1)
         {
@@ -2560,7 +2720,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             // below would otherwise leave earlier requests' KV advanced when a later request's adapter is refused.
             for (int i = 0; i < requests.Count; i++)
                 if (requests[i].Adapter is { } ga) { RequireAdapterAcceptable(ga); RequireLoraRoute(requests[i].KvCache); }
-            if (_isGemmaFamily) AdmitBatchF32DenseLora(requests);
+            if (_isGemma4) AdmitBatchGemma4Lora(requests);   // #2143 review: Gemma 4 factors + stage-1 tmp, in request order
+            else if (_isGemmaFamily) AdmitBatchF32DenseLora(requests);
             var fallback = new ITensor[requests.Count];
             for (int i = 0; i < requests.Count; i++)
             {
@@ -2634,7 +2795,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         if (LoraScale.IsZero(adapter))
             return Forward(tokenIds, positions, deviceId, kvCache);   // #2131: a zero delta would still turn -0 into +0; the base forward is bit-identical
         _context.MakeCurrent();
-        if (_isGemmaFamily) StageF32DenseLora(adapter, tokenIds.Length);   // F16 factors read by the fused kernel against F32 activations (#2160); admitted in the staging (#2143)
+        if (_isGemma4)
+            StageGemma4Lora(adapter, tokenIds.Length);   // F16 factors for the F32 Gemma 4 forward (#2159); the F16-activation staging below does not apply
+        else if (_isGemmaFamily) StageF32DenseLora(adapter, tokenIds.Length);   // F16 factors read by the fused kernel against F32 activations (#2160); admitted in the staging (#2143)
         else StageAdapter(adapter, tokenIds.Length);
 
         _currentAdapter = adapter;
@@ -2703,6 +2866,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// </remarks>
     private void StageAdapter(ILoraAdapter adapter, int rows)
     {
+        if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();   // a released adapter's copy goes before this staging (and counts as free for it)
         _state.EnsureLoraRank(adapter.Rank);   // idempotent; also re-checked for an already-staged adapter, so a refused growth is retried, never skipped
         try
         {
@@ -2712,6 +2876,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 _cudaLora = null;
                 old?.Dispose();
                 _cudaLora = StageDenseLora(adapter);
+                _loraReleased.Watch(adapter);   // #2143: freed when the registry releases it
             }
             if (_weights.MlaLayers is not null) GetMlaLoraHook(adapter).ReserveTmp(rows);
         }
@@ -3808,6 +3973,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
 
         if (_currentAdapter is null) _state.NoteNoActiveAdapter();   // #2131 review: base traffic gives a large adapter's LoRA columns back at this regrow
         _state.EnsureCapacity(seqLen);
+        HighPrecisionForwards++;
+        if (_currentAdapter is not null) EnsureHighPrecisionLora(seqLen);   // #2143: the staged factors (one copy) and the stage-1 scratch
 
         fixed (int* tokenPtr = tokenIds)
             CudaDriverApi.cuMemcpyHtoD_v2(_state.TokenIdsDevice, (nint)tokenPtr,
@@ -3853,6 +4020,12 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 lw.KOutputDim, lw.KInputDim, seqLen);
             ProjectF32(lw.VQuant, lw.VQuantType, lw.V, _state.NormOutputF32, _state.VF32,
                 lw.VOutputDim, lw.VInputDim, seqLen);
+            if (_currentAdapter is not null)   // #2143: the delta joins each projection's F32 output (the adapter's input is the normed activation)
+            {
+                ApplyLoraHighPrecision(layer, "q_proj", _state.NormOutputF32, _state.QF32, seqLen);
+                ApplyLoraHighPrecision(layer, "k_proj", _state.NormOutputF32, _state.KF32, seqLen);
+                ApplyLoraHighPrecision(layer, "v_proj", _state.NormOutputF32, _state.VF32, seqLen);
+            }
 
             if (lw.QBias != 0 && !DebugSkipBias) _kernels.LaunchBiasAddF32(_state.QF32, lw.QBias, lw.QOutputDim, seqLen, s);
             if (lw.KBias != 0 && !DebugSkipBias) _kernels.LaunchBiasAddF32(_state.KF32, lw.KBias, lw.KOutputDim, seqLen, s);
@@ -3878,6 +4051,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
 
             ProjectF32(lw.OQuant, lw.OQuantType, lw.O, _state.AttnOutputF32, _state.NormOutputF32,
                 lw.OOutputDim, lw.OInputDim, seqLen);
+            if (_currentAdapter is not null) ApplyLoraHighPrecision(layer, "o_proj", _state.AttnOutputF32, _state.NormOutputF32, seqLen);
             if (lw.OBias != 0) _kernels.LaunchBiasAddF32(_state.NormOutputF32, lw.OBias, lw.OOutputDim, seqLen, s);
 
             _kernels.LaunchAddF32(_state.ResidualF32, _state.NormOutputF32, _state.ResidualF32,
@@ -3891,6 +4065,11 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 lw.GateOutputDim, lw.GateInputDim, seqLen);
             ProjectF32(lw.UpQuant, lw.UpQuantType, lw.Up, _state.NormOutputF32, _state.FfnUpF32,
                 lw.UpOutputDim, lw.UpInputDim, seqLen);
+            if (_currentAdapter is not null)
+            {
+                ApplyLoraHighPrecision(layer, "gate_proj", _state.NormOutputF32, _state.FfnGateF32, seqLen);
+                ApplyLoraHighPrecision(layer, "up_proj", _state.NormOutputF32, _state.FfnUpF32, seqLen);
+            }
             if (lw.GateBias != 0) _kernels.LaunchBiasAddF32(_state.FfnGateF32, lw.GateBias, lw.GateOutputDim, seqLen, s);
             if (lw.UpBias != 0) _kernels.LaunchBiasAddF32(_state.FfnUpF32, lw.UpBias, lw.UpOutputDim, seqLen, s);
 
@@ -3899,6 +4078,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
 
             ProjectF32(lw.DownQuant, lw.DownQuantType, lw.Down, _state.SiluOutputF32, _state.NormOutputF32,
                 lw.DownOutputDim, lw.DownInputDim, seqLen);
+            if (_currentAdapter is not null) ApplyLoraHighPrecision(layer, "down_proj", _state.SiluOutputF32, _state.NormOutputF32, seqLen);
             if (lw.DownBias != 0) _kernels.LaunchBiasAddF32(_state.NormOutputF32, lw.DownBias, lw.DownOutputDim, seqLen, s);
 
             _kernels.LaunchAddF32(_state.ResidualF32, _state.NormOutputF32, _state.ResidualF32,
@@ -4171,6 +4351,20 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 lw.VOutputDim, lw.VInputDim, seqLen);
         }
 
+        // LoRA delta (q/k/v, #2159): after the base projections, BEFORE the per-head norms / RoPE, on the true F32 activation (not the Q8_0 round-trip copy the base GEMM read).
+        // The V-from-K copy above already ran, so a V-less global layer's V is the RAW K projection (the k_proj delta does not reach V, as on the CPU); there is no v_proj site on
+        // such a layer and no k/v site on a shared-KV layer.
+        if (_currentAdapter is not null)
+        {
+            Gemma4LoraSite(layer, "q_proj", _state.NormOutputF32, _state.QF32, seqLen);
+            if (ownKv)
+            {
+                Gemma4LoraSite(layer, "k_proj", _state.NormOutputF32, _state.KF32, seqLen);
+                if (!g4.VFromK)
+                    Gemma4LoraSite(layer, "v_proj", _state.NormOutputF32, _state.VF32, seqLen);
+            }
+        }
+
         // Per-head Q/K RMSNorm (× learned weight); weight-less V RMSNorm (unit gamma).
         _kernels.LaunchPerHeadRmsNormF32(_state.QF32, g4.QNorm, eps, numHeads, headDim, seqLen, s);
         if (ownKv)
@@ -4246,6 +4440,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         // o_proj → NormOutputF32.
         ProjectF32Gemma4(lw.OQuant, lw.OQuantType, lw.O, _state.AttnOutputF32, _state.NormOutputF32,
             lw.OOutputDim, lw.OInputDim, seqLen);
+        if (_currentAdapter is not null)   // LoRA delta (o_proj, #2159), before the shared post-attention norm
+            Gemma4LoraSite(layer, "o_proj", _state.AttnOutputF32, _state.NormOutputF32, seqLen);
     }
 
     private void EnsureGemma4KvTmp(long bytes)
@@ -4321,10 +4517,17 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             lw.GateOutputDim, lw.GateInputDim, seqLen);
         ProjectF32Gemma4(lw.UpQuant, lw.UpQuantType, lw.Up, _state.NormOutputF32, _state.FfnUpF32,
             lw.UpOutputDim, lw.UpInputDim, seqLen);
+        if (_currentAdapter is not null)   // LoRA deltas of the dense (shared) branch (#2159), before the GeGLU, as on the CPU Gemma4DenseFfn
+        {
+            Gemma4LoraSite(layer, "gate_proj", _state.NormOutputF32, _state.FfnGateF32, seqLen);
+            Gemma4LoraSite(layer, "up_proj", _state.NormOutputF32, _state.FfnUpF32, seqLen);
+        }
         _kernels.LaunchGeGLUTanhF32(_state.FfnGateF32, _state.FfnUpF32, _state.SiluOutputF32,
             denseInterm, seqLen, s);
         ProjectF32Gemma4(lw.DownQuant, lw.DownQuantType, lw.Down, _state.SiluOutputF32, _gemma4DenseF32,
             lw.DownOutputDim, lw.DownInputDim, seqLen);
+        if (_currentAdapter is not null)
+            Gemma4LoraSite(layer, "down_proj", _state.SiluOutputF32, _gemma4DenseF32, seqLen);
         _kernels.LaunchRmsNormF32(_gemma4DenseF32, g4.PostFfwNorm, _gemma4DenseF32,
             hiddenSize, eps, seqLen, s);
         _kernels.LaunchAddF32(_state.HiddenStateF32, _gemma4DenseF32, _state.HiddenStateF32,
@@ -4374,10 +4577,17 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             lw.GateOutputDim, lw.GateInputDim, seqLen);
         ProjectF32Gemma4(lw.UpQuant, lw.UpQuantType, lw.Up, _state.NormOutputF32, _state.FfnUpF32,
             lw.UpOutputDim, lw.UpInputDim, seqLen);
+        if (_currentAdapter is not null)   // LoRA deltas of the dense (shared) branch (#2159), before the GeGLU, as on the CPU Gemma4DenseFfn
+        {
+            Gemma4LoraSite(layer, "gate_proj", _state.NormOutputF32, _state.FfnGateF32, seqLen);
+            Gemma4LoraSite(layer, "up_proj", _state.NormOutputF32, _state.FfnUpF32, seqLen);
+        }
         _kernels.LaunchGeGLUTanhF32(_state.FfnGateF32, _state.FfnUpF32, _state.SiluOutputF32,
             denseInterm, seqLen, s);
         ProjectF32Gemma4(lw.DownQuant, lw.DownQuantType, lw.Down, _state.SiluOutputF32, _gemma4DenseF32,
             lw.DownOutputDim, lw.DownInputDim, seqLen);
+        if (_currentAdapter is not null)
+            Gemma4LoraSite(layer, "down_proj", _state.SiluOutputF32, _gemma4DenseF32, seqLen);
         _kernels.LaunchRmsNormF32(_gemma4DenseF32, g4.PostFfwNorm1, _gemma4DenseF32,
             hiddenSize, eps, seqLen, s);
 
@@ -4456,7 +4666,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     internal static void RejectUnsupportedArchitecture(ModelConfig config)
     {
         if (config.Architecture == Architecture.Qwen4Exp)
-            throw new NotSupportedException(Qwen4ExpConfig.UnsupportedMessage("CUDA"));
+            throw new NotSupportedException("Qwen4Exp does not run on the plain CudaTransformerModel (4-stream gated residual, QSA indexer, n-gram branch); CudaModelLoader.CreateFromGguf routes it to its own host (CudaQwen3MoeHybridTransformerModel in Qwen4Exp mode, #2168).");
         if (config.Architecture == Architecture.MiMoV2)
             throw new NotSupportedException(ModelConfig.MiMoV2UnsupportedMessage("CUDA"));
         if (config.Architecture == Architecture.Glm4Moe)
@@ -4464,7 +4674,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         if (config.Architecture == Architecture.Ricursive)
             throw new NotSupportedException(RicursiveConfig.UnsupportedMessage("CUDA"));
         if (config.Architecture == Architecture.Olala)
-            throw new NotSupportedException(OlalaConfig.UnsupportedMessage("CUDA"));
+            throw new NotSupportedException(
+                "The olala architecture (OVHcloud Olala) cannot run on the generic CudaTransformerModel: it has Mamba-3 MIMO and differential-TPA mixers, "
+                + "a geodesic residual and a latent sigmoid-router MoE. It runs through CudaModelLoader.CreateFromGguf (CudaOlalaTransformerModel, issue #1984).");
         if (config.Architecture == Architecture.Inkling2)
             throw new NotSupportedException(Inkling2Config.UnsupportedMessage("CUDA"));
         if (config.Architecture == Architecture.GraniteMoe)
@@ -5045,6 +5257,15 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
            && !CudaKernels.ForceDirectGemv;
 
     /// <summary>
+    /// Most rows the fused LoRA delta serves (#2315): above it (prefill) the cuBLAS GEMM runs. Covers every verify forward
+    /// (<see cref="MaxLogitRows"/> rows at most) with room for a longer draft. Test seam.
+    /// </summary>
+    internal static int FusedLoraDeltaMaxRows = 64;
+
+    /// <summary>Test / A-B seam: <c>DOTLLM_CUDA_LORA_CUBLAS=1</c> keeps the cuBLAS GEMV / GEMM dense LoRA delta (differs between one row and several, #2315).</summary>
+    internal static bool CublasLoraDelta = Environment.GetEnvironmentVariable("DOTLLM_CUDA_LORA_CUBLAS") == "1";
+
+    /// <summary>
     /// Applies the LoRA delta for one (layer, proj) site on device:
     /// <c>yDev += scale · (A[outputDim, rank] · (B[rank, inputDim] · xDev))</c>.
     /// All operands are FP16 on device; intermediate tmp is <see cref="CudaForwardState.LoraTmp"/>.
@@ -5062,16 +5283,26 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     {
         if (_cudaLora is null)
             return;
-        if (!_cudaLora.TryGet(layer, proj, out nint aF16, out nint bF16, out int inputDim, out int outputDim))
+        if (!_cudaLora.TryGet(layer, proj, out nint aF16, out nint bF16, out int inputDim, out int outputDim, out int rank, out float scale))
             return;
 
-        int rank = _cudaLora.Rank;
         // No rank cap (#2143): LoraTmp was grown to this adapter's rank when it was staged (EnsureLoraRank).
 
-        float scale = _cudaLora.Scale;
         nint tmp = _state.LoraTmp;  // [seqLen, LoraRankCapacity >= rank] FP16
         nint s = _stream.Handle;
         nint cublasH = _cublas.Handle;
+
+        // One route for every row count (#2315): the cuBLAS GEMV (seqLen == 1) and GEMM (seqLen > 1) below round and accumulate differently, so a verify
+        // forward under an adapter produced rows that differ from one-token decode and flipped near-ties (Qwen3-4B Q4_K_M + LoRA, RTX 3060: lookup
+        // speculation diverged from plain greedy at the 24th token). The fused kernels are row-independent (rows only tile the grid; fixed reduction order,
+        // F32 accumulate), so row i of a batch equals that token decoded alone. The stage-1 tmp is BF16 in the existing [capacity, rank] half-width buffer.
+        // Longer batches are prefill, whose rows need only the usual tolerance: they keep the cuBLAS GEMM, which is faster at hundreds of rows.
+        if (!CublasLoraDelta && seqLen <= FusedLoraDeltaMaxRows && _kernels.HasLoraDeltaF16Act)
+        {
+            if (scale != 0f)
+                _kernels.LaunchLoraDeltaF16Act(xDev, bF16, aF16, tmp, yDev, seqLen, inputDim, outputDim, rank, scale, s, CudaKernels.LoraTmpMode.Bf16);
+            return;
+        }
 
         if (seqLen == 1)
         {
@@ -5654,7 +5885,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         DisposeStepGraph();          // the exec first: it was captured against the scratch below
         _denseDecodeV2.Dispose();
         _cudaLora?.Dispose();
+        _g4Lora?.Dispose();
         DisposeMlaLora();
+        if (_loraHpTmp != 0) { CudaDriverApi.cuMemFree_v2(_loraHpTmp); _loraHpTmp = 0; }
         DisposeF32DenseLora();
         foreach (var (_, h) in _moeLoraCache) h?.Dispose();
         _moeLoraCache.Clear();

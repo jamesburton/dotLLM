@@ -79,6 +79,10 @@ public sealed class LayerWindowLoraAdapter(ILoraAdapter inner, int first, int co
     /// <inheritdoc/>
     public float Alpha => inner.Alpha;
     /// <inheritdoc/>
+    public int RankFor(in LoraLayerWeights w) => inner.RankFor(in w);   // per-site rank / scale (#2172) must survive the window
+    /// <inheritdoc/>
+    public float ScaleFor(in LoraLayerWeights w) => inner.ScaleFor(in w);
+    /// <inheritdoc/>
     public IReadOnlyList<string> TargetModules => inner.TargetModules;
 
     /// <inheritdoc/>

@@ -10,7 +10,8 @@ namespace DotLLM.Models.Architectures;
 /// Loads a llama.cpp-format LoRA adapter GGUF (<c>general.type = adapter</c>, <c>adapter.type = lora</c>, <c>adapter.lora.alpha</c> (the underscore spelling is a fallback),
 /// tensors <c>blk.N.&lt;site&gt;.weight.lora_a</c> / <c>.lora_b</c>) into a runtime <see cref="LoraAdapter"/> (issue #2097). The factors are copied
 /// verbatim (no merge into the base weights, no widening): GGUF <c>lora_a</c> is <c>[in, rank]</c> = dotLLM's <c>B</c> (<c>[rank, in]</c> row-major) and
-/// <c>lora_b</c> is <c>[rank, out]</c> = dotLLM's <c>A</c> (<c>[out, rank]</c> row-major). The scale is <c>alpha / rank</c> like llama.cpp.
+/// <c>lora_b</c> is <c>[rank, out]</c> = dotLLM's <c>A</c> (<c>[out, rank]</c> row-major). The scale is <c>alpha / rank</c> like llama.cpp, with the rank of each tensor
+/// (tensors may differ in rank, #2172: llama.cpp reads it from each <c>lora_b</c>; the converter ignores rsLoRA and the PEFT patterns, so nothing of them is in the file).
 /// </summary>
 public static unsafe class GgufLoraAdapterLoader
 {
@@ -30,6 +31,22 @@ public static unsafe class GgufLoraAdapterLoader
     /// <summary>Loads a PEFT directory or a GGUF adapter file, whichever <paramref name="path"/> names.</summary>
     public static LoraAdapter LoadAny(string name, string path, ModelConfig? baseConfig)
         => IsGgufAdapterPath(path) ? Load(name, path, baseConfig) : PeftAdapterLoader.LoadFromDirectory(name, path, baseConfig);
+
+    /// <summary>
+    /// <see cref="MapSite(string, string?)"/> with the Nemotron-H family (#2143): <c>ssm_in</c> / <c>ssm_out</c> are the Mamba2 projections (<c>in_proj</c> / <c>out_proj</c>, not the Qwen3.5 GDN names),
+    /// the router is <c>ffn_gate_inp</c>, the shared expert <c>ffn_{up,down}_shexp</c> and the LatentMoE projections <c>ffn_latent_{down,up}</c>.
+    /// </summary>
+    internal static string? MapSiteNemotronH(string site) => site switch
+    {
+        "ssm_in" => "in_proj", "ssm_out" => "out_proj",
+        "attn_q" => "q_proj", "attn_k" => "k_proj", "attn_v" => "v_proj", "attn_output" => "o_proj",
+        "ffn_up" => "up_proj", "ffn_down" => "down_proj",
+        "ffn_gate_inp" => NemotronHLora.Router,
+        "ffn_up_shexp" => NemotronHLora.SharedUp, "ffn_down_shexp" => NemotronHLora.SharedDown,
+        "ffn_latent_down" => NemotronHLora.LatentDown, "ffn_latent_up" => NemotronHLora.LatentUp,
+        _ => null,
+    };
+
 
     /// <summary>
     /// Maps a llama.cpp LoRA site name to the runtime site, by model family: Inkling 2 (#2143) has its own site names, and <c>attn_gate</c> there is the attention OUTPUT gate (<c>gate_attn</c>), not the Qwen3.5 GDN
@@ -78,7 +95,7 @@ public static unsafe class GgufLoraAdapterLoader
         "ffn_gate" => "gate_proj",
         "ffn_up" => "up_proj",
         "ffn_down" => "down_proj",
-        // MoE (llama-arch.cpp tensor names): router, shared-expert gate vector, shared expert, and the STACKED routed experts (expanded per expert at load).
+        // MoE (llama-arch.cpp tensor names; the LFM2-MoE router and routed experts use the same names, #2210): router, shared-expert gate vector, shared expert, and the STACKED routed experts (expanded per expert at load).
         "ffn_gate_inp" => Qwen3MoeHybridLora.RouterSite,
         "ffn_gate_inp_shexp" => Qwen3MoeHybridLora.SharedGateVectorSite,
         "ffn_gate_shexp" => Qwen3MoeHybridLora.SharedGateProj,
@@ -90,17 +107,22 @@ public static unsafe class GgufLoraAdapterLoader
         _ => null,
     };
 
+    private const string FusedQkvKey = "Wqkv";
+    /// <summary>
+    /// Olala (#1984, <see cref="OlalaLoraSites"/>): the runtime site names ARE the GGUF tensor names (<c>ssm_in</c>, <c>attn_q</c>, <c>ffn_gate_inp</c>, ...), so the mapping is the identity for every dense site.
+    /// A routed-expert adapter has no GGUF spelling here (the experts are a fused 3-D tensor, <c>ffn_up_exps</c>, and the runtime sites are per expert, <c>ffn_up_exps.{j}</c>): the fused tensor is reported as unsupported.
+    /// </summary>
+    internal static string? MapSiteOlala(string site)
+        => site.IndexOf('.', StringComparison.Ordinal) < 0 && OlalaLoraSites.Classify(site) != OlalaLoraSites.SiteKind.None ? site : null;
+
     /// <summary>Prefix of the pseudo site a stacked <c>ffn_{gate,up,down}_exps</c> tensor is keyed under before it is expanded into <c>mlp.experts.{j}.{kind}</c> entries.</summary>
     private const string StackedExperts = "mlp.experts.*.";
 
     /// <summary>Loads the adapter GGUF at <paramref name="path"/>.</summary>
-    /// <exception cref="NotSupportedException">The file is not a LoRA adapter, targets the vision tower or an unsupported tensor, or mixes ranks.</exception>
+    /// <exception cref="NotSupportedException">The file is not a LoRA adapter, or targets the vision tower or an unsupported tensor.</exception>
     /// <param name="name">Adapter name.</param>
     /// <param name="path">The adapter GGUF.</param>
-    /// <param name="baseConfig">
-    /// The base model's config when known. Shape checks are the model's; it only selects base-specific GGUF names: on a Mamba-3 base (#2164) llama.cpp's
-    /// <c>blk.N.ssm_in</c> maps to <c>in_proj</c> (<c>ssm_out</c> already maps to <c>out_proj</c> everywhere). Without a Mamba-3 config <c>ssm_in</c> is refused as before.
-    /// </param>
+    /// <param name="baseConfig">The base the adapter will run on: q/k rows are converted to its order (#2200). Shape checks are the model's. On a Mamba-3 base (#2164) llama.cpp's <c>blk.N.ssm_in</c> maps to <c>in_proj</c> (<c>ssm_out</c> already maps to <c>out_proj</c> everywhere); without a Mamba-3 config <c>ssm_in</c> is refused as before.</param>
     /// <param name="narrowF32ToF16">
     /// Store F32 factors as F16 (precision rule 1; the kernels widen per call, F32 accumulate). A value outside the F16 range is refused. Pass false only for a measurement control.
     /// </param>
@@ -122,7 +144,9 @@ public static unsafe class GgufLoraAdapterLoader
         // Inkling 2 (#2143): a supplied base config wins over the adapter file's own architecture.
         if (baseConfig is not null)
             adapterArch = baseConfig.Architecture == DotLLM.Core.Configuration.Architecture.Inkling2 ? "inkling2" : adapterArch is "inkling2" or "inkling2_loop" ? "" : adapterArch;
+        bool nemotronH = baseConfig?.Architecture is DotLLM.Core.Configuration.Architecture.NemotronH or DotLLM.Core.Configuration.Architecture.NemotronHMoe || adapterArch is "nemotron_h" or "nemotron_h_moe";   // #2143: ssm_in / ssm_out are the Mamba2 projections here
         var pairs = new Dictionary<(int Layer, string Proj), (GgufTensorDescriptor A, GgufTensorDescriptor? B)>();
+        GgufTensorDescriptor? embdA = null, embdB = null;   // token_embd: lora_a is TRANSPOSED by the converter ([vocab, rank] row-major), see below
         var vision = new List<string>();
         var unsupported = new List<string>();
         foreach (var t in file.Tensors)
@@ -140,11 +164,18 @@ public static unsafe class GgufLoraAdapterLoader
             string stem = n[..^7];   // drop ".lora_a" / ".lora_b"
             if (!stem.EndsWith(".weight", StringComparison.Ordinal)) { unsupported.Add(n); continue; }
             stem = stem[..^7];
+            // Model-level sites (#2173): llama.cpp names the LM head "output" (an ordinary [hidden, rank] / [rank, vocab] pair) and the embedding "token_embd".
+            if (stem == "output") { var okey = (LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite); pairs.TryGetValue(okey, out var ocur); pairs[okey] = isA ? (t, ocur.B) : (ocur.A, t); continue; }
+            if (stem == "token_embd") { if (isA) embdA = t; else embdB = t; continue; }
             if (!stem.StartsWith("blk.", StringComparison.Ordinal)) { unsupported.Add(n); continue; }
             int dot = stem.IndexOf('.', 4);
             if (dot < 0 || !int.TryParse(stem.AsSpan(4, dot - 4), out int layer)) { unsupported.Add(n); continue; }
-            string siteName = stem[(dot + 1)..];
-            string? proj = siteName == "ssm_in" && baseConfig?.Mamba3Config is not null ? "in_proj" : MapSite(siteName, adapterArch);   // #2164: Mamba-3's fused in_proj under llama.cpp's mamba naming
+            string site = stem[(dot + 1)..];
+            // nomic-bert's fused attn_qkv adapter is the encoder's q|k|v (not a Gated-DeltaNet in_proj_qkv): split into the three per-projection entries (#2163).
+            string? proj = site == "attn_qkv" && baseConfig is { Architecture: DotLLM.Core.Configuration.Architecture.NomicBert or DotLLM.Core.Configuration.Architecture.NomicBertMoe } ? FusedQkvKey
+                : baseConfig?.Mamba3Config is not null && site == "ssm_in" ? "in_proj"   // #2164: Mamba-3's fused in_proj under llama.cpp's mamba naming
+                : baseConfig?.Olala is not null ? MapSiteOlala(site)
+                : nemotronH ? MapSiteNemotronH(site) : MapSite(site, adapterArch);
             if (proj is null) { unsupported.Add(n); continue; }
             var key = (layer, proj);
             pairs.TryGetValue(key, out var cur);
@@ -157,7 +188,9 @@ public static unsafe class GgufLoraAdapterLoader
         if (unsupported.Count > 0)
             throw new NotSupportedException(
                 $"LoRA adapter '{path}' has tensors the runtime cannot apply: {string.Join(", ", unsupported.Take(5))}{(unsupported.Count > 5 ? ", ..." : "")}.");
-        if (pairs.Count == 0) throw new NotSupportedException($"LoRA adapter '{path}' has no LoRA tensors.");
+        if (embdA is null != embdB is null)
+            throw new InvalidDataException($"LoRA adapter '{path}': token_embd has only one of lora_a / lora_b.");
+        if (pairs.Count == 0 && embdA is null) throw new NotSupportedException($"LoRA adapter '{path}' has no LoRA tensors.");
 
         int rank = 0;
         foreach (var (key, p) in pairs)
@@ -173,12 +206,27 @@ public static unsafe class GgufLoraAdapterLoader
             int r = p.A.Shape[1];
             if (p.B.Value.Shape[0] != r)
                 throw new InvalidDataException($"LoRA adapter '{path}': layer {key.Layer} '{key.Proj}' rank mismatch (lora_a {p.A.Shape}, lora_b {p.B.Value.Shape}).");
-            if (rank == 0) rank = r;
-            else if (rank != r) throw new NotSupportedException($"LoRA adapter '{path}' mixes ranks ({rank} and {r}); one rank per adapter is supported.");
+            // Ranks may differ per tensor (#2172): llama.cpp reads the rank from each lora_b (llama-adapter.h get_scale: `rank = b->ne[0]`), so the scale is alpha / THIS tensor's rank.
+            // The adapter-level rank is the maximum; a site of another rank carries its own rank and scale.
+            if (r > rank) rank = r;
         }
-        if (!hasAlpha || alpha == 0f) alpha = rank;   // no alpha key, or alpha 0 -> scale 1 (as llama.cpp)
+        // The embedding site (#2173) carries its own rank like every other site (#2172): it counts toward the maximum, and AddTokenEmbedding marks its SiteRank / SiteScale.
+        int embRank = 0;
+        if (embdA is { } ea)
+        {
+            // converter: `lora_a = lora_a.T` for token_embd (llm_build_inp_embd gathers rows of it): ggml lora_a [rank, vocab] (torch [vocab, rank]), lora_b [rank, hidden].
+            embRank = ea.Shape[0];
+            if (embdB!.Value.Shape[0] != embRank)
+                throw new InvalidDataException($"LoRA adapter '{path}': token_embd rank mismatch (lora_a {ea.Shape}, lora_b {embdB.Value.Shape}).");
+            if (embRank > rank) rank = embRank;
+        }
+        // No alpha key, or alpha 0 -> scale 1 at every site (llama.cpp: `alpha ? scale * alpha / rank : scale`).
+        bool unitScale = !hasAlpha || alpha == 0f;
+        float alpha0 = alpha;
+        float adapterAlpha = unitScale ? rank : alpha;   // adapter-level Alpha / Rank: the scale of the largest-rank sites
+        alpha = adapterAlpha;
 
-        var targets = pairs.Keys.Select(k => k.Proj.StartsWith(StackedExperts, StringComparison.Ordinal) ? "mlp.experts." + k.Proj[StackedExperts.Length..] : k.Proj).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
+        var targets = pairs.Keys.SelectMany(k => k.Proj == FusedQkvKey ? new[] { "q_proj", "k_proj", "v_proj" } : new[] { k.Proj.StartsWith(StackedExperts, StringComparison.Ordinal) ? "mlp.experts." + k.Proj[StackedExperts.Length..] : k.Proj }).Concat(embdA is null ? [] : [LoraAdapter.EmbedTokensSite]).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
         var adapter = new LoraAdapter(name, rank, alpha, targets);
         try
         {
@@ -200,8 +248,11 @@ public static unsafe class GgufLoraAdapterLoader
                 int inDim = aDesc.Shape[0], outDim = bDesc.Shape[1];
                 bool stacked = key.Proj.StartsWith(StackedExperts, StringComparison.Ordinal);
                 int count = stacked ? aDesc.Shape[2] : 1;
-                int siteRank = aDesc.Shape[1];   // the tensor's own rank (one rank per adapter today; sized per site so a per-site rank needs no change here)
+                // This tensor's OWN rank (#2172), never the adapter-level (maximum) rank: a stacked-expert slab, its byte offsets and every per-expert entry are sized and marked from it.
+                int siteRank = aDesc.Shape[1];
                 long aElemsOne = (long)inDim * siteRank, bElemsOne = (long)outDim * siteRank;
+                bool ownRank = siteRank != rank;
+                float siteScale = ownRank ? (unitScale ? 1f : alpha0 / siteRank) : float.NaN;
                 for (int e = 0; e < count; e++)
                 {
                     string proj = stacked ? $"mlp.experts.{e}.{key.Proj[StackedExperts.Length..]}" : key.Proj;
@@ -226,7 +277,15 @@ public static unsafe class GgufLoraAdapterLoader
                             Buffer.MemoryCopy((void*)srcA, (void*)bH, aBytes, aBytes);
                             Buffer.MemoryCopy((void*)srcB, (void*)aH, bBytes, bBytes);
                         }
-                        adapter.AddLayerWeights(key.Layer, proj, new LoraLayerWeights(aH, bH, inDim, outDim, dt));
+                        if (key.Proj == FusedQkvKey)
+                        {
+                            PeftAdapterLoader.AddFusedQkv(adapter, key.Layer, aH, bH, siteRank, inDim, outDim, dt, ownRank ? siteRank : 0, siteScale);
+                            NativeMemory.AlignedFree((void*)aH);
+                            NativeMemory.AlignedFree((void*)bH);
+                        }
+                        else
+                            adapter.AddLayerWeights(key.Layer, proj, new LoraLayerWeights(aH, bH, inDim, outDim, dt,
+                                SiteRank: ownRank ? siteRank : 0, SiteScale: siteScale));
                     }
                     catch
                     {
@@ -242,6 +301,84 @@ public static unsafe class GgufLoraAdapterLoader
             adapter.Dispose();
             throw;
         }
+        try
+        {
+            if (embdA is { } ea2) AddTokenEmbedding(adapter, path, file, ea2, embdB!.Value, embRank, rank, unitScale, alpha0, narrowF32ToF16);
+        }
+        catch
+        {
+            adapter.Dispose();
+            throw;
+        }
+
+        // convert_lora_to_gguf.py permutes q/k lora_b for the architectures whose base it permutes; put the rows in the order of the base we run on
+        // (#2200: e.g. a llama adapter GGUF on a safetensors Llama base is inverse-permuted back to Hugging Face order).
+        try
+        {
+            var source = LlamaCppQkRowPermutation.IsPermutingGgufArchitecture(md.GetStringOrDefault("general.architecture", ""))
+                ? LoraQkRowOrder.LlamaCppPermuted : LoraQkRowOrder.HuggingFace;
+            LlamaCppQkRowPermutation.ConvertToBaseOrder(adapter, source, baseConfig,
+                (layer, proj, region) => region == LoraRegion.Any && pairs.TryGetValue((layer, proj), out var p) && p.B is { } b
+                    ? b.Shape.ElementCount : null);
+        }
+        catch
+        {
+            adapter.Dispose();
+            throw;
+        }
         return adapter;
+    }
+
+    /// <summary>
+    /// <c>token_embd.weight.lora_a/b</c> into the embedding site: lora_a is [vocab, rank] row-major (the converter transposes the PEFT <c>lora_embedding_A</c> [rank, vocab]); the site
+    /// stores B (down) as [rank, vocab] like every other site, so the factor is transposed back here; lora_b is [hidden, rank] verbatim (A, up).
+    /// </summary>
+    private static void AddTokenEmbedding(LoraAdapter adapter, string path, GgufFile file, GgufTensorDescriptor a, GgufTensorDescriptor b, int rank, int adapterRank, bool unitScale, float alpha0, bool narrowF32ToF16)
+    {
+        if (a.QuantizationType != b.QuantizationType)
+            throw new NotSupportedException($"LoRA adapter '{path}': token_embd mixes factor types {a.QuantizationType}/{b.QuantizationType}.");
+        LoraWeightDType dt = a.QuantizationType switch
+        {
+            QuantizationType.F32 => LoraWeightDType.F32,
+            QuantizationType.F16 => LoraWeightDType.F16,
+            QuantizationType.BF16 => LoraWeightDType.BF16,
+            _ => throw new NotSupportedException($"LoRA adapter '{path}': factor type {a.QuantizationType} is not supported (F32, F16 or BF16)."),
+        };
+        bool narrow = narrowF32ToF16 && dt == LoraWeightDType.F32;
+        if (narrow) dt = LoraWeightDType.F16;
+        int esz = dt == LoraWeightDType.F32 ? 4 : 2;
+        int vocab = a.Shape[1], hidden = b.Shape[1];
+        long bElems = (long)rank * vocab, aElems = (long)hidden * rank;
+        nint bH = (nint)NativeMemory.AlignedAlloc((nuint)(bElems * esz), 64);
+        nint aH = (nint)NativeMemory.AlignedAlloc((nuint)(aElems * esz), 64);
+        try
+        {
+            byte* src = (byte*)file.TensorDataPointer(a);
+            int srcEsz = dt == LoraWeightDType.F32 || narrow ? 4 : 2;
+            for (long v = 0; v < vocab; v++)
+                for (int k = 0; k < rank; k++)
+                {
+                    byte* from = src + ((long)v * rank + k) * srcEsz;
+                    long to = (long)k * vocab + v;
+                    if (narrow)
+                    {
+                        float f = *(float*)from;
+                        if (Math.Abs(f) > 65504f) throw new InvalidDataException($"LoRA adapter '{path}': token_embd has a factor value {f} outside the F16 range.");
+                        ((Half*)bH)[to] = (Half)f;
+                    }
+                    else Buffer.MemoryCopy(from, (byte*)bH + to * esz, esz, esz);
+                }
+            if (narrow) NarrowToF16((float*)file.TensorDataPointer(b), (Half*)aH, aElems, path, (LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite));
+            else Buffer.MemoryCopy((void*)file.TensorDataPointer(b), (void*)aH, aElems * esz, aElems * esz);
+            bool ownRank = rank != adapterRank;   // llama.cpp scales alpha / THIS tensor's rank (#2172), as for every other site
+            adapter.AddLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite, new LoraLayerWeights(aH, bH, vocab, hidden, dt,
+                SiteRank: ownRank ? rank : 0, SiteScale: ownRank ? (unitScale ? 1f : alpha0 / rank) : float.NaN));
+        }
+        catch
+        {
+            NativeMemory.AlignedFree((void*)aH);
+            NativeMemory.AlignedFree((void*)bH);
+            throw;
+        }
     }
 }

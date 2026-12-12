@@ -13,6 +13,7 @@ using DotLLM.Engine.Constraints;
 using DotLLM.Engine.KvCache;
 using DotLLM.Engine.PromptCache;
 using DotLLM.Engine.Samplers;
+using DotLLM.Engine.Speculation;
 using DotLLM.Engine.Samplers.StopConditions;
 using DotLLM.Engine.Strategies;
 using DotLLM.Telemetry;
@@ -34,6 +35,7 @@ public sealed partial class TextGenerator
     private readonly PrefixTrieManager? _prefixTrieManager;
     private readonly IModel? _draftModel;
     private readonly PromptLookupOptions? _promptLookup;
+    private readonly HybridDraftOptions? _hybridDrafts;   // #2290: grammar-forced + suffix-automaton drafts, mixed with the MTP head per round
     private readonly Func<ModelConfig, int, Core.Attention.IKvCache>? _draftKvCacheFactory;
     private readonly int _speculativeCandidates;
     private bool _warnedDraftUnsupported;
@@ -53,6 +55,147 @@ public sealed partial class TextGenerator
     // extension boundaries) or the tiered path (exact-extension check, issue #1093). Only one of them runs per generator.
     private int[]? _recurrentPrefixLastPrompt;
     private int? _recurrentPrefixLastSuffixBoundary;   // _recurrentPrefixLastPrompt's generation-prompt boundary (issue #1093)
+
+    // Recurrent prefix partitions keyed on adapter identity (#2143). The single-slot fields above (entry, last prompt, boundary) and the token clock belong to the
+    // ACTIVE partition: the base model's, or that of the one adapter (by reference) the last adapter request ran with. A request selects its partition before it
+    // resolves its prefix, so a base request can never restore adapter-conditioned state and an adapter request never restores base state or another adapter's.
+    //
+    // What survives a switch depends on the storage (#2143 review):
+    // - Single slot, EXCLUSIVE KV storage (CPU, Vulkan, the CUDA paged caches): the partition being left is parked with its entry, so a base conversation survives an
+    //   adapter request and resumes after it. The parked entry is a second resident KV (2 x layers x kvHeads x headDim x its MaxLength x the KV element size, plus its
+    //   checkpoints: one recurrent state each). It is not charged to any budget up front; instead it yields: when the active request's KV allocation or growth is
+    //   refused (DeviceMemoryAdmissionException / TryGrowTo false), the parked entry is dropped and the allocation retried (AllocateKvCache, EnsureRecurrentPrefixKvCapacity).
+    // - Single slot, SHARED KV storage (the CUDA Qwen3.5/3.6 hybrids: one model-owned slot behind every handle): an entry never outlives a request that writes the slot.
+    //   The partition being left loses its entry when it is parked (SelectRecurrentPartition), and every fresh KV allocation drops any retained shared-storage entry
+    //   (AllocateKvCache), which also covers sessions, image requests and the agent policy's protected cold runs. So on shared storage the base entry does NOT survive an
+    //   adapter request (or the reverse); it did not before #2143 either, when any adapter request cleared these caches.
+    // - Tiered cache (MaxEntries > 1 or a host/disk budget): ONE RecurrentPrefixSnapshotCache whose entries carry their partition. Its snapshots are independent copies
+    //   (no pointer into the request's KV), so both partitions' entries survive a switch; the entry count, host and disk budgets and device headroom are shared, never doubled.
+    //
+    // At most one adapter partition is kept besides the base one: a request under a different adapter drops it (its single-slot entry and its tiered entries).
+    private sealed class RecurrentPartition
+    {
+        public RecurrentPrefixEntry? Entry;
+        public int[]? LastPrompt;
+        public int? LastSuffixBoundary;
+        public long TokenClock;
+    }
+
+    private ILoraAdapter? _activePartitionAdapter;       // null: the base partition is active
+    private ILoraAdapter? _parkedPartitionAdapter;       // the parked partition's adapter (null when the parked one is the base partition)
+    private RecurrentPartition? _parked;                 // the inactive partition, if any
+
+    private RecurrentPartition CaptureActivePartition()
+        => new() { Entry = _recurrentPrefix, LastPrompt = _recurrentPrefixLastPrompt, LastSuffixBoundary = _recurrentPrefixLastSuffixBoundary, TokenClock = _recurrentTokenClock };
+
+    private void LoadActivePartition(RecurrentPartition p)
+    {
+        _recurrentPrefix = p.Entry; _recurrentPrefixLastPrompt = p.LastPrompt;
+        _recurrentPrefixLastSuffixBoundary = p.LastSuffixBoundary; _recurrentTokenClock = p.TokenClock;
+    }
+
+    /// <summary>Makes the partition of <paramref name="adapter"/> (null = base) the active one. Called under the generation gate, before the request resolves its prefix.</summary>
+    private void SelectRecurrentPartition(ILoraAdapter? adapter)
+    {
+        if (!_recurrentPrefixEnabled) return;
+        if (!_partitionAdaptersReleased.IsEmpty) DropReleasedAdapterPartitions();
+        if (adapter is not null) _partitionAdaptersReleased.Watch(adapter);   // its partition goes when the registry disposes it (#2143)
+        if (ReferenceEquals(adapter, _activePartitionAdapter)) return;
+        var previous = CaptureActivePartition();
+        var previousAdapter = _activePartitionAdapter;
+        // A parked single-slot entry on shared storage would point into the rows the other partition's requests are about to overwrite: drop it, never park it.
+        DropEntryIfSharedStorage(previous);
+        RecurrentPartition next;
+        if (_parked is not null && ReferenceEquals(_parkedPartitionAdapter, adapter))
+        {
+            next = _parked;                       // swap with the parked partition
+            _parked = previous; _parkedPartitionAdapter = previousAdapter;
+        }
+        else
+        {
+            // The parked partition is a different adapter's (or none): it is dropped. The base partition is never dropped: park it when it is the one being left.
+            if (previousAdapter is null)
+            {
+                if (_parked is not null) DropPartition(_parked, _parkedPartitionAdapter);
+                _parked = previous; _parkedPartitionAdapter = null;
+            }
+            else
+            {
+                DropPartition(previous, previousAdapter);   // leaving an adapter partition for a new adapter: the base one stays parked
+            }
+            next = new RecurrentPartition();
+        }
+        LoadActivePartition(next);
+        _activePartitionAdapter = adapter;
+    }
+
+    // Adapters whose last registry lease was released (LoraAdapterLifetime): their partitions are dropped under the generation gate, at the next request.
+    private readonly LoraReleaseInbox _partitionAdaptersReleased = new();
+
+    /// <summary>Drops the single-slot entry and tiered entries of every adapter the registry has released since the last request (#2143).</summary>
+    private void DropReleasedAdapterPartitions()
+    {
+        while (_partitionAdaptersReleased.TryTake(out var released))
+        {
+            _tieredSnapshots?.RemovePartition(released);
+            if (ReferenceEquals(released, _activePartitionAdapter))
+            {
+                var active = CaptureActivePartition();
+                DropPartition(active, adapter: null);   // its tiered entries went above
+                LoadActivePartition(new RecurrentPartition());
+            }
+            else if (_parked is not null && ReferenceEquals(released, _parkedPartitionAdapter))
+            {
+                DropPartition(_parked, adapter: null);
+                _parked = null;
+                _parkedPartitionAdapter = null;
+            }
+        }
+    }
+
+    /// <summary>Disposes a partition's single-slot entry and, for an adapter partition, its tiered entries.</summary>
+    private void DropPartition(RecurrentPartition partition, ILoraAdapter? adapter)
+    {
+        partition.Entry?.Dispose();
+        partition.Entry = null;
+        if (adapter is not null) _tieredSnapshots?.RemovePartition(adapter);
+    }
+
+    private static void DropEntryIfSharedStorage(RecurrentPartition partition)
+    {
+        if (partition.Entry is { } entry && !entry.Kv.HasExclusiveStorage)
+        {
+            partition.Entry = null;
+            entry.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Drops every retained single-slot entry (active and parked) whose KV has no exclusive storage. Called before any fresh KV is allocated: on shared storage the new
+    /// KV is a handle onto the same model-owned slot, so its forwards overwrite the rows those entries would restore (#2143 review; before, only a miss on the active
+    /// partition dropped its own entry, so a parked entry, a session, an image request or a protected cold run left a stale one behind).
+    /// </summary>
+    private void DropSharedStorageRecurrentEntries()
+    {
+        if (_recurrentPrefix is { } active && !active.Kv.HasExclusiveStorage)
+        {
+            _recurrentPrefix = null;
+            active.Dispose();
+        }
+        if (_parked is not null) DropEntryIfSharedStorage(_parked);
+    }
+
+    /// <summary>Drops the parked partition's single-slot entry so its KV's memory goes to the active request (see the partition comment above). False when there was none.</summary>
+    private bool DropParkedEntryForAdmission()
+    {
+        if (_parked?.Entry is not { } entry) return false;
+        _parked.Entry = null;
+        entry.Dispose();
+        return true;
+    }
+
+    /// <summary>The tiered cache's partition key of the active partition (#2143).</summary>
+    private object? ActiveTieredPartition => _activePartitionAdapter;
 
     // True from ResolveKvCache until the request reaches a normal end (StoreInPrefixCache). Still set in the request's finally
     // means it failed or was abandoned, so the snapshot is dropped (PR #1026 re-review).
@@ -115,6 +258,7 @@ public sealed partial class TextGenerator
     private ILoraAdapter? EffectiveAdapter(ILoraAdapter? adapter)
     {
         var d = DefaultAdapter;
+        if (adapter is null && d is null && _defaultAdapterReleased) throw VariantReleased();   // #2143: never the base model in the variant's place
         if (d is not null && adapter is not null && !ReferenceEquals(adapter, d))
             throw new InvalidOperationException("This model is served with its own LoRA adapter (a base + adapter variant); a different adapter cannot be applied to it.");
         return adapter ?? d;
@@ -272,6 +416,9 @@ public sealed partial class TextGenerator
     /// <param name="promptLookup">Enables prompt-lookup (n-gram) speculative decoding (issue #1293) with these settings: drafts are
     /// copied from earlier context and verified by <paramref name="model"/>, so greedy output is unchanged. Engages only when no
     /// draft model and no MTP round runs, decoding is effectively greedy and logprobs are not requested. Null (default) = off.</param>
+    /// <param name="hybridDrafts">Grammar-forced and suffix-automaton draft sources (issue #2290); null (default) reads <c>DOTLLM_SPEC_FORCED</c> /
+    /// <c>DOTLLM_SPEC_SAM</c>, and both off means no change. They run inside the MTP round (replacing the head's draft when they have one) or, with no MTP round, in a
+    /// greedy verify loop like prompt lookup; both verify every draft with the target, adapter included.</param>
     /// <param name="prefixCacheHeadroomTokens">Extra positions a KV-cache that will be handed to <paramref name="prefixCache"/> is allocated
     /// with, so the next (longer) turn of the same conversation still fits it and reuses its prefix instead of missing on size
     /// (issue #1591). Device caches cannot grow in place, so this is the only slack; 0 (default) allocates exactly prompt + max tokens.</param>
@@ -280,7 +427,7 @@ public sealed partial class TextGenerator
                           PrefixCache? prefixCache = null,
                           IModel? draftModel = null,
                           Func<ModelConfig, int, Core.Attention.IKvCache>? draftKvCacheFactory = null,
-                          int speculativeCandidates = DefaultSpeculativeCandidates,
+                          int? speculativeCandidates = null,
                           bool mtpEnabled = true,
                           HybridPrefillDecodeStrategy? hybridStrategy = null,
                           PrefixTrieManager? prefixTrieManager = null,
@@ -289,8 +436,11 @@ public sealed partial class TextGenerator
                           bool recurrentPrefixCache = false,
                           RecurrentPrefixCacheOptions? recurrentPrefixCacheOptions = null,
                           PromptLookupOptions? promptLookup = null,
-                          int prefixCacheHeadroomTokens = 0)
+                          int prefixCacheHeadroomTokens = 0,
+                          HybridDraftOptions? hybridDrafts = null)
     {
+        _hybridDrafts = hybridDrafts ?? HybridDraftOptions.FromEnvironment();
+        if (_hybridDrafts is { Forced: false, Suffix: false }) _hybridDrafts = null;   // both sources off: nothing to arbitrate
         ArgumentOutOfRangeException.ThrowIfNegative(prefixCacheHeadroomTokens);
         _prefixCacheHeadroomTokens = prefixCacheHeadroomTokens;
         promptLookup?.Validate();
@@ -302,9 +452,13 @@ public sealed partial class TextGenerator
         _prefixTrieManager = prefixTrieManager;
         _draftModel = draftModel;
         _draftKvCacheFactory = draftKvCacheFactory;
-        _speculativeCandidates = speculativeCandidates;
-        _mtpCandidates = speculativeCandidates == DefaultSpeculativeCandidates && model.MtpPreferredDraftTokens > 0
-            ? Math.Min(model.MtpPreferredDraftTokens, MtpCostModel.MaxK) : speculativeCandidates;
+        // null = the caller did not pick K: the library default, and for MTP the model's preferred K. An explicit value (even 3) always wins.
+        _speculativeCandidates = speculativeCandidates ?? DefaultSpeculativeCandidates;
+        _mtpCandidates = speculativeCandidates is null && model.MtpPreferredDraftTokens > 0
+            ? Math.Min(model.MtpPreferredDraftTokens, MtpCostModel.MaxK) : _speculativeCandidates;
+        // Diagnostic (#2239): forces the MTP K regardless of flags.
+        if (int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_MTP_K"), out int envK) && envK >= 1)
+            _mtpCandidates = Math.Min(envK, MtpCostModel.MaxK);
         if (model.SupportsMtp && _mtpCandidates > model.MtpMaxDraftTokens)
         {
             Console.Error.WriteLine($"[mtp] K={_mtpCandidates} exceeds the {model.MtpMaxDraftTokens} drafts this model's drafter produces per round; using K={model.MtpMaxDraftTokens}.");
@@ -319,7 +473,7 @@ public sealed partial class TextGenerator
         ArgumentOutOfRangeException.ThrowIfLessThan(snapshots.MaxEntries, 1);
         ArgumentOutOfRangeException.ThrowIfNegative(snapshots.HostBudgetBytes);
         if (_recurrentPrefixEnabled && model is IRecurrentPrefixSnapshotProvider provider && (snapshots.MaxEntries > 1 || snapshots.HostBudgetBytes > 0 || snapshots.DiskBudgetBytes > 0))
-            _tieredSnapshots = new RecurrentPrefixSnapshotCache(provider, snapshots);
+            _tieredSnapshots = new RecurrentPrefixSnapshotCache(provider, snapshots);   // one cache for every adapter partition: one budget (#2143)
         ArgumentOutOfRangeException.ThrowIfNegative(snapshots.StepTokens);
         ArgumentOutOfRangeException.ThrowIfLessThan(snapshots.MaxStepCheckpoints, 1);
         ArgumentOutOfRangeException.ThrowIfNegative(snapshots.StepBudgetBytes);
@@ -497,14 +651,14 @@ public sealed partial class TextGenerator
         // MTP needs the whole sequence absorbed into its head from position 0 (issue #469). A
         // prefix-cache hit skips the cached prefix's forward, so it decodes with MTP only when the
         // snapshot kept the head state that absorbed that prefix (issue #1088).
-        var mtpGate = GateFor(pipeline.IsStochastic)?.ForContext(promptLen);
+        var mtpGate = GateFor(pipeline.IsStochastic, adapter)?.ForContext(promptLen);
         var resumedMtp = TakeResumedMtpState();
         // The prefix-hit condition goes first: a context-gated drafter (IContextGatedMtp) attaches inside ShouldUseMtp, and a hit without a resumed head cannot speculate anyway.
         bool useMtp = (cachedTokenCount == 0 || resumedMtp is not null) && ShouldUseMtp(captureLogprobs, (int)Math.Min((long)promptLen + maxTokens, int.MaxValue), adapter)
             && (mtpGate?.ShouldUseMtp(maxTokens) ?? true);
         TraceGate(mtpGate, pipeline.IsStochastic, useMtp, captureLogprobs, cachedTokenCount);
         if (useMtp)
-            _model.TrySetAllRowLogitsLimit(_mtpCandidates + 1);
+            _model.TrySetAllRowLogitsLimit(Math.Max(_mtpCandidates, HybridWindow) + 1);
         bool useHybrid = _hybridStrategy is not null
             && _hybridStrategy.ShouldRunHybrid(promptLen)
             && cachedTokenCount == 0
@@ -774,9 +928,13 @@ public sealed partial class TextGenerator
                 var specDecoder = new SpeculativeDecoder(
                     greedy: true, seed: options.Seed);
                 Core.Attention.IKvCache? draftKvCache = useDraftSpec ? AllocateDraftKvCache(cacheSize) : null;
-                PromptLookupDrafter? lookup = useLookupSpec ? CreatePromptLookupDrafter(promptIds, generatedIds, cacheSize) : null;
-                int specK = Math.Min(lookup is null ? _speculativeCandidates : _promptLookup!.DraftTokens, _model.MaxAllRowLogitsLength - 1);
+                // #2290: the suffix automaton supersedes the n-gram index; a forced-only planner keeps the index for the rounds it has no forced run for.
+                HybridDraftPlanner? planner = useLookupSpec ? CreateHybridPlanner(promptIds, generatedIds) : null;
+                PromptLookupDrafter? lookup = useLookupSpec && _promptLookup is not null && planner?.Options.Suffix != true
+                    ? CreatePromptLookupDrafter(promptIds, generatedIds, cacheSize) : null;
+                int specK = Math.Min(planner is null && lookup is null ? _speculativeCandidates : LookupWindow(planner, lookup), _model.MaxAllRowLogitsLength - 1);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(specK + 1);
+                int[] plannedBuffer = planner is null ? [] : ArrayPool<int>.Shared.Rent(specK + 1);
                 try
                 {
                     // Prefill draft model with prompt
@@ -794,15 +952,26 @@ public sealed partial class TextGenerator
                         int remaining = maxTokens - step;
                         int k = Math.Min(specK, remaining);
 
-                        var result = lookup is not null
-                            ? specDecoder.LookupAndVerify(_model, kvCache, lookup, generatedIds[^1], constraint, pos, vocabSize, k, specBuffer)
+                        int planN = 0; DraftSource planSrc = DraftSource.None;
+                        if (planner is not null)
+                            planN = planner.Plan(constraint, Math.Min(k, HybridWindow), plannedBuffer, out planSrc);
+
+                        var result = planner is not null && (planN > 0 || lookup is null)
+                            ? specDecoder.PlannedAndVerify(_model, kvCache, plannedBuffer.AsSpan(0, planN), generatedIds[^1], constraint, pos, vocabSize, specBuffer, adapter)
+                            : lookup is not null
+                            ? specDecoder.LookupAndVerify(_model, kvCache, lookup, generatedIds[^1], constraint, pos, vocabSize, Math.Min(k, _promptLookup!.DraftTokens), specBuffer, adapter)
                             : specDecoder.DraftAndVerify(
                                 _model, _draftModel!, kvCache, draftKvCache!,
                                 pipeline, generatedIds, constraint,
-                                pos, vocabSize, _draftModel!.Config.VocabSize, k, specBuffer);
+                                pos, vocabSize, _draftModel!.Config.VocabSize, k, specBuffer, adapter);
 
                         if (result.AcceptedCount == 0) break;
 
+                        if (planner is not null && planSrc != DraftSource.None)   // a round with no forced / suffix draft says nothing about them (and must not trace)
+                        {
+                            planner.Record(planSrc, result.DraftedCount, Math.Max(result.AcceptedCount - 1, 0));
+                            if (MtpAdaptiveGate.TraceEnabled && (planner.ForcedRounds + planner.SuffixRounds) % 16 == 0) Console.Error.WriteLine(planner.Describe());
+                        }
                         decodeTicks += result.DraftTicks + result.VerifyTicks;
                         specDrafted += result.DraftedCount;
                         specSteps++;
@@ -815,6 +984,7 @@ public sealed partial class TextGenerator
                             int tokenId = specBuffer[i];
                             generatedIds.Add(tokenId);
                             lookup?.Append(tokenId);
+                            planner?.Append(tokenId);
                             detok.Append(tokenId);
 
                             ReadOnlySpan<char> specTail = detok.GetTailView(stopTailSize, stopScratch);
@@ -854,6 +1024,7 @@ public sealed partial class TextGenerator
                 {
                     draftKvCache?.Dispose();
                     lookup?.Dispose();
+                    if (planner is not null) ArrayPool<int>.Shared.Return(plannedBuffer);
                     ArrayPool<int>.Shared.Return(specBuffer);
                 }
             }
@@ -863,7 +1034,10 @@ public sealed partial class TextGenerator
                 //    lightweight head drafts candidates from its own hidden state — no second
                 //    model, no second full-model KV-cache, just the model's own IMtpState. ──
                 var mtpDecoder = new MtpSpeculativeDecoder();
-                int[] specBuffer = ArrayPool<int>.Shared.Rent(_mtpCandidates + 1);
+                HybridDraftPlanner? hybrid = CreateHybridPlanner(promptIds, generatedIds);
+                int extWindow = HybridWindow;
+                int[] extBuffer = hybrid is null ? [] : ArrayPool<int>.Shared.Rent(extWindow);
+                int[] specBuffer = ArrayPool<int>.Shared.Rent(Math.Max(_mtpCandidates, extWindow) + 1);
                 var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG) : null;
                 try
                 {
@@ -881,10 +1055,15 @@ public sealed partial class TextGenerator
                         int remaining = maxTokens - step;
                         int k = mtpCtl?.NextK(remaining) ?? Math.Min(_mtpCandidates, remaining);
 
+                        // #2290: a constraint-forced run or a suffix-automaton continuation replaces the head's draft for this round.
+                        int extN = 0; DraftSource extSrc = DraftSource.None;
+                        if (hybrid is not null && k > 0)
+                            extN = hybrid.Plan(constraint, Math.Min(extWindow, remaining), extBuffer, out extSrc);
+
                         var result = mtpDecoder.DraftAndVerify(
                             _model, kvCache, mtpState!,
                             pipeline, generatedIds, constraint,
-                            pos, vocabSize, k, specBuffer, allowZeroDraft: true);
+                            pos, vocabSize, extN > 0 ? extN : k, specBuffer, allowZeroDraft: true, adapter: adapter, externalDrafts: extBuffer.AsSpan(0, extN));
 
                         if (result.AcceptedCount == 0) break;
 
@@ -892,12 +1071,21 @@ public sealed partial class TextGenerator
                         decodeTicks += result.RoundTicks;
                         // Zero-draft calibration rounds are plain decode steps: they stay out of the MTP segment, so the end-of-request record
                         // hands them to the gate as the plain sample.
-                        if (result.DraftedCount > 0)
+                        // Rounds drafted by the forced / suffix sources stay out of the head's gate and K statistics: they say nothing about the head.
+                        if (extN > 0)
                         {
-                            mtpTicks += result.RoundTicks;
-                            mtpTokens += result.AcceptedCount;
+                            hybrid!.Record(extSrc, result.DraftedCount, Math.Max(result.AcceptedCount - 1, 0));
+                            if (MtpAdaptiveGate.TraceEnabled && (hybrid.ForcedRounds + hybrid.SuffixRounds) % 16 == 0) Console.Error.WriteLine(hybrid.Describe());
                         }
-                        mtpCtl?.Record(result.DraftedCount, result.AcceptedCount, result.RoundTicks * 1000.0 / Stopwatch.Frequency);
+                        else
+                        {
+                            if (result.DraftedCount > 0)
+                            {
+                                mtpTicks += result.RoundTicks;
+                                mtpTokens += result.AcceptedCount;
+                            }
+                            mtpCtl?.Record(result.DraftedCount, result.AcceptedCount, result.RoundTicks * 1000.0 / Stopwatch.Frequency, result.DraftTicks * 1000.0 / Stopwatch.Frequency, result.VerifyTicks * 1000.0 / Stopwatch.Frequency);
+                        }
                         specDrafted += result.DraftedCount;
                         specSteps++;
 
@@ -907,6 +1095,7 @@ public sealed partial class TextGenerator
                         {
                             int tokenId = specBuffer[i];
                             generatedIds.Add(tokenId);
+                            hybrid?.Append(tokenId);
                             detok.Append(tokenId);
 
                             // The MTP loop postdates #296, so it never received that PR's
@@ -948,6 +1137,7 @@ public sealed partial class TextGenerator
                 finally
                 {
                     ArrayPool<int>.Shared.Return(specBuffer);
+                    if (hybrid is not null) ArrayPool<int>.Shared.Return(extBuffer);
                 }
             }
 
@@ -1130,14 +1320,14 @@ public sealed partial class TextGenerator
         long kvBytes = GetKvCacheBytes(kvCache);
 
         // Hybrid mode: same gating as the non-streaming path, MTP on a prefix hit included (issue #1088).
-        var mtpGate = GateFor(pipeline.IsStochastic)?.ForContext(promptLen);
+        var mtpGate = GateFor(pipeline.IsStochastic, adapter)?.ForContext(promptLen);
         var resumedMtp = TakeResumedMtpState();
         // The prefix-hit condition goes first: a context-gated drafter (IContextGatedMtp) attaches inside ShouldUseMtp, and a hit without a resumed head cannot speculate anyway.
         bool useMtp = (cachedTokenCount == 0 || resumedMtp is not null) && ShouldUseMtp(captureLogprobs, (int)Math.Min((long)promptLen + maxTokens, int.MaxValue), adapter)
             && (mtpGate?.ShouldUseMtp(maxTokens) ?? true);
         TraceGate(mtpGate, pipeline.IsStochastic, useMtp, captureLogprobs, cachedTokenCount);
         if (useMtp)
-            _model.TrySetAllRowLogitsLimit(_mtpCandidates + 1);
+            _model.TrySetAllRowLogitsLimit(Math.Max(_mtpCandidates, HybridWindow) + 1);
         bool useHybrid = _hybridStrategy is not null
             && _hybridStrategy.ShouldRunHybrid(promptLen)
             && cachedTokenCount == 0
@@ -1332,9 +1522,13 @@ public sealed partial class TextGenerator
                 var specDecoder = new SpeculativeDecoder(
                     greedy: true, seed: options.Seed);
                 Core.Attention.IKvCache? draftKvCache = useDraftSpec ? AllocateDraftKvCache(cacheSize) : null;
-                PromptLookupDrafter? lookup = useLookupSpec ? CreatePromptLookupDrafter(promptIds, generatedIds, cacheSize) : null;
-                int specK = Math.Min(lookup is null ? _speculativeCandidates : _promptLookup!.DraftTokens, _model.MaxAllRowLogitsLength - 1);
+                // #2290: the suffix automaton supersedes the n-gram index; a forced-only planner keeps the index for the rounds it has no forced run for.
+                HybridDraftPlanner? planner = useLookupSpec ? CreateHybridPlanner(promptIds, generatedIds) : null;
+                PromptLookupDrafter? lookup = useLookupSpec && _promptLookup is not null && planner?.Options.Suffix != true
+                    ? CreatePromptLookupDrafter(promptIds, generatedIds, cacheSize) : null;
+                int specK = Math.Min(planner is null && lookup is null ? _speculativeCandidates : LookupWindow(planner, lookup), _model.MaxAllRowLogitsLength - 1);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(specK + 1);
+                int[] plannedBuffer = planner is null ? [] : ArrayPool<int>.Shared.Rent(specK + 1);
                 try
                 {
                     if (draftKvCache is not null)
@@ -1351,15 +1545,26 @@ public sealed partial class TextGenerator
                         int remaining = maxTokens - step;
                         int kk = Math.Min(specK, remaining);
 
-                        var result = lookup is not null
-                            ? specDecoder.LookupAndVerify(_model, kvCache, lookup, generatedIds[^1], constraint, pos, vocabSize, kk, specBuffer)
+                        int planN = 0; DraftSource planSrc = DraftSource.None;
+                        if (planner is not null)
+                            planN = planner.Plan(constraint, Math.Min(kk, HybridWindow), plannedBuffer, out planSrc);
+
+                        var result = planner is not null && (planN > 0 || lookup is null)
+                            ? specDecoder.PlannedAndVerify(_model, kvCache, plannedBuffer.AsSpan(0, planN), generatedIds[^1], constraint, pos, vocabSize, specBuffer, adapter)
+                            : lookup is not null
+                            ? specDecoder.LookupAndVerify(_model, kvCache, lookup, generatedIds[^1], constraint, pos, vocabSize, Math.Min(kk, _promptLookup!.DraftTokens), specBuffer, adapter)
                             : specDecoder.DraftAndVerify(
                                 _model, _draftModel!, kvCache, draftKvCache!,
                                 pipeline, generatedIds, constraint,
-                                pos, vocabSize, _draftModel!.Config.VocabSize, kk, specBuffer);
+                                pos, vocabSize, _draftModel!.Config.VocabSize, kk, specBuffer, adapter);
 
                         if (result.AcceptedCount == 0) break;
 
+                        if (planner is not null && planSrc != DraftSource.None)   // a round with no forced / suffix draft says nothing about them (and must not trace)
+                        {
+                            planner.Record(planSrc, result.DraftedCount, Math.Max(result.AcceptedCount - 1, 0));
+                            if (MtpAdaptiveGate.TraceEnabled && (planner.ForcedRounds + planner.SuffixRounds) % 16 == 0) Console.Error.WriteLine(planner.Describe());
+                        }
                         decodeTicks += result.DraftTicks + result.VerifyTicks;
                         specDrafted += result.DraftedCount;
                         specSteps++;
@@ -1372,6 +1577,7 @@ public sealed partial class TextGenerator
                             int tokenId = specBuffer[i];
                             generatedIds.Add(tokenId);
                             lookup?.Append(tokenId);
+                            planner?.Append(tokenId);
                             detok.Append(tokenId);
 
                             stopResult = CheckStopConditions(stopConditions, tokenId, generatedIds,
@@ -1425,6 +1631,7 @@ public sealed partial class TextGenerator
                 {
                     draftKvCache?.Dispose();
                     lookup?.Dispose();
+                    if (planner is not null) ArrayPool<int>.Shared.Return(plannedBuffer);
                     ArrayPool<int>.Shared.Return(specBuffer);
                 }
             }
@@ -1432,7 +1639,10 @@ public sealed partial class TextGenerator
             {
                 // ── MTP self-speculative decode loop (issue #253) — streaming variant. ──
                 var mtpDecoder = new MtpSpeculativeDecoder();
-                int[] specBuffer = ArrayPool<int>.Shared.Rent(_mtpCandidates + 1);
+                HybridDraftPlanner? hybrid = CreateHybridPlanner(promptIds, generatedIds);
+                int extWindow = HybridWindow;
+                int[] extBuffer = hybrid is null ? [] : ArrayPool<int>.Shared.Rent(extWindow);
+                int[] specBuffer = ArrayPool<int>.Shared.Rent(Math.Max(_mtpCandidates, extWindow) + 1);
                 var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG) : null;
                 try
                 {
@@ -1450,22 +1660,36 @@ public sealed partial class TextGenerator
                         int remaining = maxTokens - step;
                         int kk = mtpCtl?.NextK(remaining) ?? Math.Min(_mtpCandidates, remaining);
 
+                        // #2290: a constraint-forced run or a suffix-automaton continuation replaces the head's draft for this round.
+                        int extN = 0; DraftSource extSrc = DraftSource.None;
+                        if (hybrid is not null && kk > 0)
+                            extN = hybrid.Plan(constraint, Math.Min(extWindow, remaining), extBuffer, out extSrc);
+
                         var result = mtpDecoder.DraftAndVerify(
                             _model, kvCache, mtpState!,
                             pipeline, generatedIds, constraint,
-                            pos, vocabSize, kk, specBuffer, allowZeroDraft: true);
+                            pos, vocabSize, extN > 0 ? extN : kk, specBuffer, allowZeroDraft: true, adapter: adapter, externalDrafts: extBuffer.AsSpan(0, extN));
 
                         if (result.AcceptedCount == 0) break;
 
                         decodeTicks += result.RoundTicks;
                         // Zero-draft calibration rounds are plain decode steps: they stay out of the MTP segment, so the end-of-request record
                         // hands them to the gate as the plain sample.
-                        if (result.DraftedCount > 0)
+                        // Rounds drafted by the forced / suffix sources stay out of the head's gate and K statistics: they say nothing about the head.
+                        if (extN > 0)
                         {
-                            mtpTicks += result.RoundTicks;
-                            mtpTokens += result.AcceptedCount;
+                            hybrid!.Record(extSrc, result.DraftedCount, Math.Max(result.AcceptedCount - 1, 0));
+                            if (MtpAdaptiveGate.TraceEnabled && (hybrid.ForcedRounds + hybrid.SuffixRounds) % 16 == 0) Console.Error.WriteLine(hybrid.Describe());
                         }
-                        mtpCtl?.Record(result.DraftedCount, result.AcceptedCount, result.RoundTicks * 1000.0 / Stopwatch.Frequency);
+                        else
+                        {
+                            if (result.DraftedCount > 0)
+                            {
+                                mtpTicks += result.RoundTicks;
+                                mtpTokens += result.AcceptedCount;
+                            }
+                            mtpCtl?.Record(result.DraftedCount, result.AcceptedCount, result.RoundTicks * 1000.0 / Stopwatch.Frequency, result.DraftTicks * 1000.0 / Stopwatch.Frequency, result.VerifyTicks * 1000.0 / Stopwatch.Frequency);
+                        }
                         specDrafted += result.DraftedCount;
                         specSteps++;
 
@@ -1475,6 +1699,7 @@ public sealed partial class TextGenerator
                         {
                             int tokenId = specBuffer[i];
                             generatedIds.Add(tokenId);
+                            hybrid?.Append(tokenId);
                             detok.Append(tokenId);
 
                             stopResult = CheckStopConditions(stopConditions, tokenId, generatedIds,
@@ -1527,6 +1752,7 @@ public sealed partial class TextGenerator
                 finally
                 {
                     ArrayPool<int>.Shared.Return(specBuffer);
+                    if (hybrid is not null) ArrayPool<int>.Shared.Return(extBuffer);
                 }
             }
 
@@ -1662,7 +1888,7 @@ public sealed partial class TextGenerator
         _requestSavePoint = -1;
         _lastLookupProtected = false;
         LastPrefixCacheTier = null; LastPrefixRestoreMilliseconds = 0;
-        if (adapter is not null) ClearRecurrentPrefixCacheCore();
+        SelectRecurrentPartition(adapter);   // recurrent prefix state is keyed on adapter identity (#2143)
         _requestHadAdapter = adapter is not null;
         // A request carrying images (#2035) reuses no prefix: the cached tokens' ids are identical for different images (same placeholder), so a
         // token-keyed hit would serve another image's KV. It starts from fresh state and stores nothing (StoreInPrefixCache).
@@ -1675,9 +1901,7 @@ public sealed partial class TextGenerator
         // and a stored entry remembers it as the line below which a later request still belongs to the same conversation.
         if (_recurrentPolicy == PrefixCachePolicy.Agent || _prefixCache?.Policy == PrefixCachePolicy.Agent)
             _requestSavePoint = RecurrentSnapshotBoundary.FromSavePointPrefix(promptIds, _tokenizer, savePointPrefix, RecurrentPrefixMinTokens);
-        // An adapter request restores no recurrent prefix (see below), so it must not LEAVE one either: its save-point and end-of-reply checkpoints
-        // would be adapter-conditioned state filed under the base model's tokens, and a later request without the adapter would restore it.
-        if (adapter is not null) _requestSavePoint = -1;
+        // Under an adapter the save-point and end-of-reply checkpoints go to that adapter's own partition (SelectRecurrentPartition), never to the base one.
         // A recurrent (Gated DeltaNet / SSM) model carries per-sequence state that has no position
         // addressing: reusing only the KV half of a cached prefix would leave that state at the END of
         // the previous request. So recurrent models never take a KV-only prefix hit, and every
@@ -1687,9 +1911,9 @@ public sealed partial class TextGenerator
         bool recurrent = _model.RequiresPerSequenceState;
         if (recurrent)
         {
-            if (_recurrentPrefixEnabled && adapter is null && _tieredSnapshots is not null)
+            if (_recurrentPrefixEnabled && _tieredSnapshots is not null)
                 return ResolveTieredRecurrentPrefix(promptIds, promptLen, maxTokens, generationPromptSuffix, out snapshotAt);
-            if (_recurrentPrefixEnabled && adapter is null)
+            if (_recurrentPrefixEnabled)
                 return ResolveRecurrentPrefix(promptIds, promptLen, maxTokens, generationPromptSuffix, out snapshotAt);
             _model.ResetSequenceState();
         }
@@ -1827,6 +2051,23 @@ public sealed partial class TextGenerator
     /// </summary>
     private Core.Attention.IKvCache AllocateKvCache(int cacheSize)
     {
+        DropSharedStorageRecurrentEntries();   // a fresh KV on shared storage overwrites the rows those entries point into (#2143 review)
+        while (true)
+        {
+            try
+            {
+                return AllocateKvCacheCore(cacheSize);
+            }
+            // A parked partition's entry is a second resident KV that nothing admitted up front: it yields to the active request (#2143 review).
+            catch (DeviceMemoryAdmissionException)
+            {
+                if (!DropParkedEntryForAdmission()) throw;
+            }
+        }
+    }
+
+    private Core.Attention.IKvCache AllocateKvCacheCore(int cacheSize)
+    {
         return _kvCacheFactory != null
             ? _kvCacheFactory(_model.Config, cacheSize)
             // KvGeometry.FromConfig is byte-identical to the scalar
@@ -1847,15 +2088,15 @@ public sealed partial class TextGenerator
         // Every normal end of a request passes through here (before its terminal token is yielded): the request succeeded.
         _recurrentPrefixRequestPending = false;
         if (_requestImages is not null) return;   // image requests are never retained (see ResolveKvCache)
-        if (_requestHadAdapter) return;           // adapter-conditioned KV / state is never filed under the base model's tokens (see ResolveKvCache)
 
         // Recurrent models never reuse a KV-only prefix (see ResolveKvCache): nothing to store. The agent-aware single slot does
-        // checkpoint the state at the end of the reply, so the next turn skips the reply too (issue #1654).
+        // checkpoint the state at the end of the reply, so the next turn skips the reply too (issue #1654); under an adapter that is the adapter's own partition.
         if (_model.RequiresPerSequenceState)
         {
-            if (_extraCheckpoints && !_requestHadAdapter) TakeEndOfReplyCheckpoint(kvCache, promptIds, generatedIds);
+            if (_extraCheckpoints) TakeEndOfReplyCheckpoint(kvCache, promptIds, generatedIds);
             return;
         }
+        if (_requestHadAdapter) return;           // the dense prefix caches are keyed by tokens only: adapter-conditioned KV is never filed in them (see ResolveKvCache)
 
         // Cross-request trie (Step 37): record completion so freshly-computed
         // blocks become available to future sequences, then let Dispose run.
@@ -1959,7 +2200,16 @@ public sealed partial class TextGenerator
         => options.Temperature <= 0f && options.RepetitionPenalty == 1.0f
            && !options.IgnoreEos && options.MinTokens <= 0;   // #1345: the mask changes the argmax; a raw-argmax verify would not see it
 
-    // Where rollback or the adapter cannot be honoured, decode plain: said once per distinct reason (#2030).
+    // An adapter request on a model whose MTP/DFlash verify forwards do not claim the adapter decodes plain (#2143): said once, only when MTP would otherwise run.
+    private bool MtpBlockedByAdapter()
+    {
+        if (SpeculationSupport.MtpAdapterBlocker(_model) is not { } reason) return false;
+        if ((_model.SupportsMtp || _model is IContextGatedMtp { HasMtpDrafter: true }) && _reportedSpeculationBlockers.TryAdd($"mtp: {reason}", true))
+            Console.Error.WriteLine($"[spec] MTP ignored under a LoRA adapter: {reason}; decoding without speculation.");
+        return true;
+    }
+
+    // Where rollback or an adapter-carrying verify cannot be honoured (SpeculationSupport.RequestBlocker), decode plain: said once per distinct reason (#2030, #2143).
     private bool SpeculationBlocked(string source, Core.Attention.IKvCache kvCache, ILoraAdapter? adapter)
     {
         if (SpeculationSupport.RequestBlocker(_model, kvCache, adapter is not null) is not { } reason)
@@ -1995,12 +2245,32 @@ public sealed partial class TextGenerator
     private bool UsePromptLookup(bool useDraftSpec, bool useMtp, bool captureLogprobs, DotLLM.Core.Configuration.InferenceOptions options,
         Core.Attention.IKvCache kvCache, ILoraAdapter? adapter)
     {
-        if (_promptLookup is null || useDraftSpec || useMtp || captureLogprobs || !IsEffectivelyGreedy(options)
-            || SpeculationBlocked("prompt lookup", kvCache, adapter))
+        if ((_promptLookup is null && _hybridDrafts is null) || useDraftSpec || useMtp || captureLogprobs || !IsEffectivelyGreedy(options)
+            || SpeculationBlocked(_hybridDrafts is null ? "prompt lookup" : "forced/suffix drafting", kvCache, adapter))
             return false;
-        _model.TrySetAllRowLogitsLimit(_promptLookup.DraftTokens + 1);
+        _model.TrySetAllRowLogitsLimit(Math.Max(HybridWindow, _promptLookup?.DraftTokens ?? 0) + 1);
         return _model.MaxAllRowLogitsLength > 1;
     }
+
+    /// <summary>Most drafts per round the forced / suffix sources propose: the configured window, else the MTP depth K.</summary>
+    private int HybridWindow
+        => _hybridDrafts is null ? 0 : Math.Clamp(_hybridDrafts.WindowTokens > 0 ? _hybridDrafts.WindowTokens : Math.Max(_mtpCandidates, 1), 1, HybridDraftOptions.MaxWindow);
+
+    /// <summary>Most drafts per round of the greedy verify loop when the forced / suffix planner and / or the n-gram index draft for it (issue #2290).</summary>
+    private int LookupWindow(HybridDraftPlanner? planner, PromptLookupDrafter? lookup)
+        => Math.Max(planner is null ? 0 : HybridWindow, lookup is null ? 0 : _promptLookup!.DraftTokens);
+
+    /// <summary>Builds the request's forced / suffix draft planner (issue #2290), or null when neither source is on.</summary>
+    private HybridDraftPlanner? CreateHybridPlanner(int[] promptIds, List<int> generatedIds)
+    {
+        if (_hybridDrafts is null) return null;
+        var stops = new List<int> { _tokenizer.EosTokenId };
+        foreach (int id in _tokenizer.ExtraEndOfGenerationTokenIds) stops.Add(id);
+        return LastDraftPlanner = new HybridDraftPlanner(_hybridDrafts, promptIds, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(generatedIds), stops.ToArray());
+    }
+
+    /// <summary>The forced / suffix planner of the most recent request that built one (its counters outlive the request), or null. Diagnostics and tests.</summary>
+    public HybridDraftPlanner? LastDraftPlanner { get; private set; }
 
     /// <summary>Builds the request's n-gram index.</summary>
     /// <param name="promptIds">Prompt tokens.</param>
@@ -2249,7 +2519,9 @@ public sealed partial class TextGenerator
         if (kv.MaxLength >= exact) return true;
         int headroom = Math.Clamp(needed / 8, RecurrentPrefixKvHeadroom, RecurrentPrefixMaxGrowthHeadroom);
         int target = (int)Math.Min(maxSeq, (long)needed + headroom);
-        return kv.TryGrowTo(target) || (target > exact && kv.TryGrowTo(exact));
+        if (kv.TryGrowTo(target) || (target > exact && kv.TryGrowTo(exact))) return true;
+        // The parked partition's entry yields its memory to the active request's growth before the growth is given up (#2143 review).
+        return DropParkedEntryForAdmission() && (kv.TryGrowTo(target) || (target > exact && kv.TryGrowTo(exact)));
     }
 
     /// <summary>
@@ -2293,7 +2565,7 @@ public sealed partial class TextGenerator
     {
         if (_tieredSnapshots is not null)
         {
-            if (isBoundary) _tieredSnapshots.TryCapture(promptIds, kvCache, position);
+            if (isBoundary) _tieredSnapshots.TryCapture(promptIds, kvCache, position, ActiveTieredPartition);
             return false;
         }
 
@@ -2459,6 +2731,9 @@ public sealed partial class TextGenerator
 
     private void ClearRecurrentPrefixCacheCore()
     {
+        _parked?.Entry?.Dispose();
+        _parked = null;
+        _parkedPartitionAdapter = null;
         _tieredSnapshots?.Clear();
         var entry = _recurrentPrefix;
         _recurrentPrefix = null;
@@ -2511,6 +2786,8 @@ public sealed partial class TextGenerator
     {
         _mtpGate?.Reset();
         _mtpGateSampled?.Reset();
+        foreach (var entry in _adapterMtpGates)
+            foreach (var gate in entry.Value) gate.Reset();
     }
 
     private void TraceGate(MtpAdaptiveGate? gate, bool sampled, bool useMtp, bool captureLogprobs, int cachedTokenCount)
@@ -2520,6 +2797,23 @@ public sealed partial class TextGenerator
     }
 
     private MtpAdaptiveGate? GateFor(bool sampled) => sampled ? _mtpGateSampled : _mtpGate;
+
+    // #2143: an adapter changes acceptance (the MTP head drafts for the base model), so each adapter has its own greedy / sampled gates: a low-acceptance
+    // adapter must not turn MTP off for base requests, nor a base verdict for the adapter. Keyed on the adapter instance (the server and the CLI build
+    // one per loaded adapter / variant, never per request) and held weakly, so an unloaded adapter's gates go with it.
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<ILoraAdapter, MtpAdaptiveGate[]> _adapterMtpGates = new();
+
+    private MtpAdaptiveGate? GateFor(bool sampled, ILoraAdapter? adapter)
+    {
+        if (adapter is null || _mtpGate is null) return GateFor(sampled);
+        long prior = _model.MtpGatePriorBytes;
+        var gates = _adapterMtpGates.GetValue(adapter, _ => [new MtpAdaptiveGate(prior), new MtpAdaptiveGate(prior)]);
+        return gates[sampled ? 1 : 0];
+    }
+
+    /// <summary>The adaptive MTP gate that owns <paramref name="adapter"/>'s greedy measurements (the base gate for null), or null without a gate (#2143).</summary>
+    /// <param name="adapter">The request's LoRA adapter, or null for the base model.</param>
+    public MtpAdaptiveGate? MtpGateFor(ILoraAdapter? adapter) => GateFor(sampled: false, adapter);
 
     /// <summary>
     /// Feeds one finished request to the adaptive gate. A plain request contributes one plain sample (forward + sampler); an MTP request contributes
@@ -2548,7 +2842,7 @@ public sealed partial class TextGenerator
     // opts out (no per-position logits to read back).
     private bool ShouldUseMtp(bool captureLogprobs, int contextTokens, ILoraAdapter? adapter = null)
         => _mtpEnabled && _draftModel is null && !captureLogprobs
-           && adapter is null   // the MTP/DFlash verify forwards carry no adapter (#2097): a speculated step would verify against the BASE model
+           && (adapter is null || !MtpBlockedByAdapter())   // under an adapter the verify forwards must carry it (#2143), else a speculated step verifies against the BASE model
            && _requestImages is null   // the image prefill carries no MTP state (IImageInputModel.ForwardWithImages), so MTP would draft from a stale head
            && (_model is IContextGatedMtp gated ? gated.PrepareMtpFor(contextTokens) : _model.SupportsMtp);   // last: a context-gated drafter (Vulkan DSpark) attaches here, above its threshold only
 

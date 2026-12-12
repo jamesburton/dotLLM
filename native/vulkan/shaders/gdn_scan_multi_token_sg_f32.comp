@@ -1,0 +1,103 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// GDN multi-token scan - SUBGROUP-REDUCE (llama.cpp gated_delta_net.comp mapping, #2239 P5).
+//
+// Each state column's d_state-row reduction is split across LPC adjacent lanes (default 8; a column's lanes are consecutive lane ids, so the
+// reduction stays inside any subgroup >= LPC). Lane j of a column owns rows j, j + LPC, j + 2 LPC, ... (d_state / LPC registers); k / q for the
+// token are read straight from global memory by every lane (no LDS staging, NO workgroup barrier anywhere): the two per-token reductions are
+// xor-butterfly shuffles inside the subgroup, so a workgroup is 64 independent lane groups with zero synchronisation.
+// Compared with gdn_scan_multi_token_rs_f32.comp (16 columns x 4 row groups, k/q through LDS, 3 barriers per token), the dependent chain per
+// token is d_state/LPC FMAs + log2(LPC) shuffles instead of 32 + an LDS round trip.
+//
+// State storage format is UNCHANGED (st[row * d_state + col], F32); accumulation F32. NOT bit-exact vs the sequential oracle (re-associated
+// sums). The butterfly leaves every lane of a column with the identical reduction result (addition is commutative bit-for-bit).
+// Requires d_state == 128. Dispatch: groupCount = (n_v_head, d_state / COLS, 1), local_size_x = 64, COLS = 64 / LPC.
+
+#define LPC 8
+#define COLS (64 / LPC)
+#define RPL (128 / LPC)
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430)           buffer BufState  { float st[];     };
+layout(set = 0, binding = 1, std430) readonly  buffer BufQ      { float q_buf[];  };
+layout(set = 0, binding = 2, std430) readonly  buffer BufK      { float k_buf[];  };
+layout(set = 0, binding = 3, std430) readonly  buffer BufV      { float v_buf[];  };
+layout(set = 0, binding = 4, std430) readonly  buffer BufG      { float g_buf[];  };
+layout(set = 0, binding = 5, std430) readonly  buffer BufBeta   { float beta_buf[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer BufOut    { float out_buf[]; };
+
+layout(push_constant) uniform PushConstants {
+    int n_v_head;
+    int n_k_head;
+    int d_state;
+    int v_heads_per_k_head;
+    int seq_len;
+    int write_state;   // 0: emit the outputs, leave the state untouched (#1194 read-only speculative verify)
+} pc;
+
+float lane_sum(float x) {
+    for (uint m = 1u; m < uint(LPC); m <<= 1u)
+        x += subgroupShuffleXor(x, m);
+    return x;
+}
+
+void main() {
+    uint vh   = gl_WorkGroupID.x;
+    uint cblk = gl_WorkGroupID.y;
+    uint tid  = gl_LocalInvocationID.x;
+    if (int(vh) >= pc.n_v_head) return;       // workgroup-uniform
+
+    uint lane = tid % uint(LPC);
+    uint col  = cblk * uint(COLS) + tid / uint(LPC);
+    uint dState = uint(pc.d_state);
+
+    uint kh         = vh % uint(pc.n_k_head);
+    uint stateBase  = vh * dState * dState;
+    uint qkPerToken = uint(pc.n_k_head) * dState;
+    uint vPerToken  = uint(pc.n_v_head) * dState;
+    uint kvScale    = uint(pc.n_v_head);
+    float invSqrtD  = 1.0 / sqrt(float(pc.d_state));
+
+    float s[RPL];
+    for (uint r = 0u; r < uint(RPL); r++)
+        s[r] = st[stateBase + (r * uint(LPC) + lane) * dState + col];
+
+    for (int t = 0; t < pc.seq_len; t++) {
+        uint gb  = uint(t) * kvScale + vh;
+        uint qk  = uint(t) * qkPerToken + kh * dState + lane;
+        float gVh    = g_buf[gb];
+        float betaVh = beta_buf[gb];
+        float vNow   = v_buf[uint(t) * vPerToken + vh * dState + col];
+
+        float kr[RPL];
+        float qr[RPL];
+        for (uint r = 0u; r < uint(RPL); r++) {
+            kr[r] = k_buf[qk + r * uint(LPC)];
+            qr[r] = q_buf[qk + r * uint(LPC)];
+        }
+
+        float pr = 0.0;
+        for (uint r = 0u; r < uint(RPL); r++) {
+            float decayed = s[r] * gVh;
+            s[r] = decayed;
+            pr = fma(decayed, kr[r], pr);
+        }
+        float retr = lane_sum(pr);
+        float delta = betaVh * (vNow - retr);
+
+        float pa = 0.0;
+        for (uint r = 0u; r < uint(RPL); r++) {
+            float updated = fma(kr[r], delta, s[r]);
+            s[r] = updated;
+            pa = fma(updated, qr[r], pa);
+        }
+        float acc = lane_sum(pa);
+        if (lane == 0u)
+            out_buf[uint(t) * vPerToken + vh * dState + col] = acc * invSqrtD;
+    }
+
+    if (pc.write_state != 0) for (uint r = 0u; r < uint(RPL); r++)
+        st[stateBase + (r * uint(LPC) + lane) * dState + col] = s[r];
+}

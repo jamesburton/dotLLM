@@ -53,6 +53,13 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
     /// <summary>Applies a runtime LoRA adapter (#2108).</summary>
     public bool SupportsRuntimeLora => true;
 
+    /// <inheritdoc/>
+    public bool SupportsMtpWithAdapter => true;
+
+    /// <inheritdoc/>
+    /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => true;
+
     private readonly VulkanDevice _device;
     internal VulkanDevice Device => _device;
     private readonly bool _ownsDevice;
@@ -421,7 +428,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
 
         var state = new VulkanQwen3HybridDenseForwardState(device, config, gdn, initialSeqLen: 1);
         var gdnCache = new VulkanGdnStateCache(device, gdn, gdnOrdinal);
-        var kernels = VulkanQwen3MoeHybridKernels.Create(device, spvDir, config.HeadDim);
+        var kernels = VulkanQwen3MoeHybridKernels.Create(device, spvDir, config.HeadDim, config.Architecture);
         // #1226: Q8_1 activation scratch for the int8-coopmat prefill GEMMs (RDNA3/3.5 only).
         state.Cm1ScratchEnabled = kernels.QuantizeQ8_1RowsCm1 is not null || kernels.QuantizeQ8_1RowsMmq is not null;   // #1226 / #1149 share the Q8_1 rows scratch
         // Issue #1101: --rope-scaling yarn. Every RoPE call site goes through kernels.RecordRopeNeoX, which uses this when attached.
@@ -552,6 +559,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
     private ITensor? ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
                            IKvCache? kvCache, IGdnState? gdnState, IMtpState? mtpState)
     {
+        DrainReleasedLoraOnBasePath();   // #2143: a released adapter's staged copy goes under base-only traffic too
         var taps = _tapSnap;
         var tapState = _tapState;
         ForwardAbortInfo tapAbortAt = default;
@@ -1381,6 +1389,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
     public IReadOnlyList<ITensor> ForwardBatch(
         IReadOnlyList<SequenceForwardRequest> requests, int deviceId)
     {
+        DrainReleasedLoraOnBasePath();   // #2143: a released adapter's staged copy goes under base-only traffic too
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
 
