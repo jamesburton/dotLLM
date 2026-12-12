@@ -359,19 +359,30 @@ public sealed class GenerationSessionPromptLookupTests : IClassFixture<TinyQwen>
 
     /// <summary>
     /// IgnoreEos / MinTokens under lookup, with a tokenizer whose EOS id is a token the model really emits (the default test tokenizer has EOS -1, which made this inert).
-    /// The control arms prove the suppression changes the plain output; the lookup session must reproduce it exactly.
+    /// A wrong acceptance is only possible when a draft equals what the verifier picks, so the arms feed drafts that a verifier ignoring the suppression would accept:
+    /// the unsuppressed continuation (EOS at <c>idx</c>) while EOS is suppressed, and the suppressed continuation when MinTokens has just stopped suppressing it.
     /// </summary>
     [Theory]
-    [InlineData(false, 0)]   // EOS is honoured: the segment ends on it
-    [InlineData(true, 0)]    // IgnoreEos: the EOS argmax is masked in every verified row
-    [InlineData(false, 1)]   // MinTokens: masked until that many tokens are committed (the value is set relative to the EOS position below)
-    public async Task EosSuppression_IsAppliedToEveryVerifiedRow(bool ignoreEos, int minMode)
+    [InlineData("honoured", false, -1, "ngram")]        // EOS ends the segment, drafts from the index
+    [InlineData("ignore", true, -1, "unsuppressed")]    // IgnoreEos: the EOS draft at idx must be refused
+    [InlineData("min-on", false, 5, "unsuppressed")]    // MinTokens still suppressing at idx (and five tokens beyond): the EOS draft must be refused
+    [InlineData("min-off", false, 0, "suppressed")]     // MinTokens just stopped suppressing at idx: EOS is argmax again, the second-best draft must be refused
+    public async Task EosSuppression_IsAppliedToEveryVerifiedRow(string arm, bool ignoreEos, int minBeyond, string drafts)
     {
         var (run, idx) = await FindFreshToken(Gen(), from: 12);
         int eos = run[idx];
         var gen = Gen(tokenizer: new Ids(eos));
-        int minTokens = minMode == 0 ? 0 : Prompt.Length + idx + 5;   // suppression stays on for the EOS position and five tokens beyond
+        int minTokens = minBeyond < 0 ? 0 : Prompt.Length + idx + minBeyond;
         var options = new InferenceOptions { Temperature = 0f, MaxTokens = 200, IgnoreEos = ignoreEos, MinTokens = minTokens };
+
+        // the continuation with EOS suppressed throughout, for the "suppressed" draft arm
+        int[] suppressed;
+        await using (var s = gen.CreateSession(new InferenceOptions { Temperature = 0f, MaxTokens = 200, IgnoreEos = true }, Tag()))
+        {
+            await s.PrefillAsync(Prompt);
+            suppressed = (await Segment(s, new StopAfter(idx + 12))).Tokens;
+        }
+        Assert.NotEqual(eos, suppressed[idx]);   // control: suppression changes the argmax at idx
 
         await using var plain = gen.CreateSession(options, Tag());
         await plain.PrefillAsync(Prompt);
@@ -379,14 +390,24 @@ public sealed class GenerationSessionPromptLookupTests : IClassFixture<TinyQwen>
 
         await using var spec = gen.CreateSession(options, Tag(), promptLookup: Lookup(8, 3));
         Assert.NotNull(spec.PromptLookup);
+        if (drafts != "ngram")
+        {
+            int[] source = drafts == "unsuppressed" ? run : suppressed;
+            spec.LookupDraftOverrideForTest = (history, d) =>
+            {
+                int generated = history.Length - Prompt.Length, n = 0;
+                for (; n < d.Length && generated + n < source.Length; n++) d[n] = source[generated + n];
+                return n;
+            };
+        }
         await spec.PrefillAsync(Prompt);
         var actual = await Segment(spec, new StopAfter(idx + 12));
-        AssertSamePause(expected, actual, "EOS suppression");
+        AssertSamePause(expected, actual, $"EOS suppression ({arm})");
 
-        if (!ignoreEos && minTokens == 0)
+        if (arm is "honoured" or "min-off")
         {
             Assert.Equal(FinishReason.Stop, expected.Finish);
-            Assert.Equal(idx, expected.Tokens.Length);        // control: the EOS really ends the plain run, so the suppressed arms below differ from it
+            Assert.Equal(idx, expected.Tokens.Length);        // control: the EOS really ends the plain run
         }
         else
         {
