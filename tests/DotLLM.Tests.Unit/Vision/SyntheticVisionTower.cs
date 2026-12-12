@@ -123,10 +123,11 @@ public sealed class SyntheticVisionTower
     internal unsafe SyntheticVisionTower MergedWith(ILoraAdapter adapter)
     {
         var copy = new SyntheticVisionTower(this);
-        float scale = adapter.Alpha / adapter.Rank;
-        int r = adapter.Rank;
         foreach (var (index, site, w) in adapter.EnumerateVisionWeights())
         {
+            // per-site rank and scale (#2172): the oracle reads them the way a host must, never the adapter-wide pair
+            float scale = adapter.ScaleFor(in w);
+            int r = adapter.RankFor(in w);
             var dst = copy.Weight(TensorOf(index, site));
             for (int o = 0; o < w.OutputDim; o++)
                 for (int k = 0; k < r; k++)
@@ -235,6 +236,30 @@ public sealed class SyntheticVisionTower
             for (long i = 0; i < (long)rank * inDim; i++) Store(bH, dtype, i, (float)(Gauss(rng) / Math.Sqrt(inDim)));
             for (long i = 0; i < (long)outDim * rank; i++) Store(aH, dtype, i, (float)(Gauss(rng) * strength));
             ad.AddVisionWeights(index, site, new LoraLayerWeights(aH, bH, inDim, outDim, dtype));
+        }
+        return ad;
+    }
+
+    /// <summary>
+    /// An adapter whose sites carry their OWN rank and scale (#2172): <paramref name="perSite"/> returns (rank, scale) for a site, scale null = the adapter-wide <c>alpha / rank</c>.
+    /// The adapter-level rank is the maximum site rank, as the loaders produce it; <c>Alpha</c> is <paramref name="alpha"/> over that rank.
+    /// </summary>
+    internal unsafe LoraAdapter AdapterPerSite(int seed, float strength, Func<(int Index, string Site), (int Rank, float? Scale)> perSite, float alpha = 8f)
+    {
+        var rng = new Random(seed);
+        var sites = Sites().ToArray();
+        int maxRank = sites.Max(s => perSite((s.Index, s.Site)).Rank);
+        var ad = new LoraAdapter("vl-ps-" + seed, maxRank, alpha, sites.Select(s => s.Site).Distinct().ToArray());
+        foreach (var (index, site, inDim, outDim) in sites)
+        {
+            var (rank, scale) = perSite((index, site));
+            nint bH = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)((long)rank * inDim * 2), 64);
+            nint aH = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)((long)outDim * rank * 2), 64);
+            for (long i = 0; i < (long)rank * inDim; i++) Store(bH, LoraWeightDType.F16, i, (float)(Gauss(rng) / Math.Sqrt(inDim)));
+            for (long i = 0; i < (long)outDim * rank; i++) Store(aH, LoraWeightDType.F16, i, (float)(Gauss(rng) * strength));
+            bool uniform = rank == maxRank && scale is null;
+            ad.AddVisionWeights(index, site, new LoraLayerWeights(aH, bH, inDim, outDim, LoraWeightDType.F16,
+                SiteRank: rank == maxRank ? 0 : rank, SiteScale: scale ?? (rank == maxRank ? float.NaN : alpha / rank)));
         }
         return ad;
     }

@@ -1,0 +1,108 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered  : require
+// Q8_0 decode GEMV on an F32 activation over TWO weight tensors that share K, writing two outputs in ONE dispatch (#2239 D2).
+//
+//   rows [0, M0)        : y0[m]      = sum_k W0[m, k]      * x[k]      (qwen4exp gated-residual low-rank down)
+//   rows [M0, M0 + M1)  : y1[m - M0] = sum_k W1[m - M0, k] * x[k]      (the 4-row write-gain inject projection)
+//
+// llama.cpp reads the merged hc_*_down_inject tensor as one m = 260 GEMV on F32 activations (mul_mat_vec_q8_0_f32_f32, no Q8_1 quantise). The
+// two weight tensors are separate device buffers here (the merged GGUF tensor is uploaded per member, never twice), so the kernel selects the
+// buffer by row: the dispatch, the activation read and the barrier are the merged ones, the bytes are read in place. No activation quantise.
+//
+// Inner loop = matmul_q8_0_mmvq_wide.comp's (lane = K position inside an 8-block window, KSPLIT subgroups per row dealt windows round-robin,
+// partial sums reduced in a fixed order) with the dp4a replaced by a float dot against the F32 activation. workgroup = 128 threads =
+// ROWS * KSPLIT (= 4) wave32 subgroups (pinned by the host).
+
+layout(constant_id = 0) const uint ROWS   = 1u;
+layout(constant_id = 1) const uint KSPLIT = 4u;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufW0 { uint  w0[]; };   // Q8_0 blob, M0 rows
+layout(set = 0, binding = 1, std430) readonly  buffer BufW1 { uint  w1[]; };   // Q8_0 blob, M1 rows
+layout(set = 0, binding = 2, std430) readonly  buffer BufX  { vec4  x4[]; };   // [K/4] F32 activation
+layout(set = 0, binding = 3, std430) writeonly buffer BufY0 { float y0[]; };   // [M0]
+layout(set = 0, binding = 4, std430) writeonly buffer BufY1 { float y1[]; };   // [M1]
+
+layout(push_constant) uniform PushConstants {
+    uint M0;
+    uint M1;
+    uint K;             // columns (multiple of 32)
+    uint blocksPerRow;  // = K / 32
+} pc;
+
+const uint UINT16_PER_BLOCK = 17u;  // 34 bytes = 1 scale + 16 qs (uint16)
+const uint WINDOW_BLOCKS    = 8u;   // 32 lanes * 8 int8/lane = 256 weights = 8 blocks
+
+shared float partials[32];
+
+uint readU16(bool second, uint idx16) {
+    uint w = second ? w1[idx16 >> 1u] : w0[idx16 >> 1u];
+    return ((idx16 & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+}
+
+vec4 unpackS8(uint u) {
+    ivec4 v = ivec4(int(u << 24), int(u << 16), int(u << 8), int(u)) >> 24;
+    return vec4(v);
+}
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint sg   = tid >> 5u;
+    uint rowInWg = sg / KSPLIT;
+    uint part    = sg % KSPLIT;
+    uint m = gl_WorkGroupID.x * ROWS + rowInWg;
+    bool valid = m < pc.M0 + pc.M1;
+    bool second = m >= pc.M0;
+    uint mrow = second ? m - pc.M0 : m;
+
+    uint blockInWindow = lane >> 2u;
+    uint subInBlock    = lane & 3u;
+    uint qOff16        = 1u + 4u * subInBlock;
+    uint rowBase16 = mrow * pc.blocksPerRow * UINT16_PER_BLOCK;
+
+    float acc = 0.0;
+    if (valid) {
+        for (uint wn = part * WINDOW_BLOCKS; wn < pc.blocksPerRow; wn += KSPLIT * WINDOW_BLOCKS) {
+            uint blk = wn + blockInWindow;
+            if (blk >= pc.blocksPerRow)
+                continue;
+
+            uint blkBase16 = rowBase16 + blk * UINT16_PER_BLOCK;
+            float d = unpackHalf2x16(readU16(second, blkBase16)).x;
+
+            uint qb = blkBase16 + qOff16;
+            uint wa = readU16(second, qb)      | (readU16(second, qb + 1u) << 16u);
+            uint wb = readU16(second, qb + 2u) | (readU16(second, qb + 3u) << 16u);
+
+            uint xi = blk * 8u + 2u * subInBlock;
+            vec4 xa = x4[xi];
+            vec4 xb = x4[xi + 1u];
+
+            acc += d * (dot(unpackS8(wa), xa) + dot(unpackS8(wb), xb));
+        }
+    }
+
+    // cluster of 32 = this row-part's lanes whether the hardware subgroup is 32 or 64 wide
+    float total = subgroupClusteredAdd(acc, 32u);
+    if (KSPLIT == 1u) {
+        if (valid && lane == 0u) {
+            if (second) y1[mrow] = total; else y0[mrow] = total;
+        }
+    } else {
+        if (lane == 0u)
+            partials[sg] = total;
+        barrier();
+        if (tid < ROWS) {
+            uint mr = gl_WorkGroupID.x * ROWS + tid;
+            if (mr < pc.M0 + pc.M1) {
+                float s = 0.0;
+                for (uint p = 0u; p < KSPLIT; p++)
+                    s += partials[tid * KSPLIT + p];
+                if (mr >= pc.M0) y1[mr - pc.M0] = s; else y0[mr] = s;
+            }
+        }
+    }
+}

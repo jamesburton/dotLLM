@@ -25,7 +25,6 @@ public enum VisionLoraMutant
 internal sealed unsafe class VisionLoraApplier
 {
     private readonly ILoraAdapter _adapter;
-    private readonly float _scale;
     private readonly int _blocks;
     private readonly VisionLoraMutant _mutant;
 
@@ -34,7 +33,7 @@ internal sealed unsafe class VisionLoraApplier
 
     internal VisionLoraApplier(ILoraAdapter adapter, int blocks, VisionLoraMutant mutant)
     {
-        _adapter = adapter; _scale = adapter.Alpha / adapter.Rank; _blocks = blocks; _mutant = mutant;
+        _adapter = adapter; _blocks = blocks; _mutant = mutant;
     }
 
     internal static void Validate(ILoraAdapter adapter, string tower, int blocks, Func<int, string, (int In, int Out)?> dims)
@@ -50,7 +49,10 @@ internal sealed unsafe class VisionLoraApplier
         if (_mutant == VisionLoraMutant.SkipPatchEmbedding && site is VisionLoraSites.PatchEmbd or VisionLoraSites.PatchEmbd1) return;
         int at = _mutant == VisionLoraMutant.WrongLayer && block ? (index + 1) % _blocks : index;
         if (_adapter.GetVisionWeights(at, site) is not { } w) return;
+        // This site's own rank and scale (#2172, never the adapter-wide value); a site at scale 0 keeps the base linear's output untouched (adding a zero delta is not a no-op: -0 + 0 = +0).
+        float scale = _adapter.ScaleFor(in w);
+        if (scale == 0f) return;
         Tap?.Invoke(VisionLoraSites.TensorName(index, site));
-        LoraDelta.Apply(x, (void*)w.BHandle, (void*)w.AHandle, y, rows, inDim, outDim, _adapter.Rank, _scale, w.WeightDType, w.ResolvedAWeightDType);
+        LoraDelta.Apply(x, (void*)w.BHandle, (void*)w.AHandle, y, rows, inDim, outDim, _adapter.RankFor(in w), scale, w.WeightDType, w.ResolvedAWeightDType);
     }
 }

@@ -5,11 +5,12 @@
 //
 //   op 0  BROADCAST   R[t,s,i]  = emb[t,i]                                   A = R (out), B = emb
 //   op 1  ACTIVATE    v        <- silu(v / S)                                A = v (in place), n elements
-//   op 2  MIXMEAN     h[t,i]    = (sum_s sigmoid(mix[t,s,i]) * xn[t,s,i]) / S    A = h (out), B = mix, C = xn
+//   op 2  MIXMEAN     h[t,i]    = (sum_s sigmoid(mix[t,s,i]) * xn[t,s,i]) / S    A = h (out, from element aOff), B = mix, C = xn
 //   op 3  INJECT      g        <- 2 * sigmoid(g / S)                         A = g (in place), n elements
 //   op 4  WRITE       R[t,s,i] += gains[t,s] * y[t,i]                        A = R (rw), B = y, C = gains
 //
 // The mean is "sum over streams, then multiply by 1/S" (the CPU accumulation order), not a per-term divide.
+// aOff (#2239 P2, MIXMEAN only): element offset of the output, so a row block whose mix / xn are block-local scratch writes its rows of h.
 //
 // Dispatch: groupCount.x = ceil(n / 256) where n is the pc.n element count of the op; local_size_x = 256.
 
@@ -25,6 +26,7 @@ layout(push_constant) uniform PushConstants {
     uint  S;
     uint  H;
     float invS;    // 1 / S
+    uint  aOff;    // MIXMEAN output element offset (0 for every other op)
 } pc;
 
 float sigmoidf(float x) { return 1.0 / (1.0 + exp(-x)); }
@@ -53,7 +55,7 @@ void main() {
             float p = m * c[k];
             acc += p;
         }
-        a[idx] = acc * pc.invS;
+        a[pc.aOff + idx] = acc * pc.invS;
     } else if (pc.op == 3u) {                // INJECT: 2 * sigmoid(g / S)
         float v = a[idx] * pc.invS;
         a[idx] = 2.0 * sigmoidf(v);

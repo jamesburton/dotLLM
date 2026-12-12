@@ -97,10 +97,21 @@ public sealed class VisionLoraLoaderTests : IDisposable
     }
 
     [Fact]
-    public void Gguf_VisionAndTextRanksMustAgree_AndHalvesMustPair()
+    public void Gguf_VisionAndTextSitesCarryTheirOwnRank_AndHalvesMustPair()
     {
-        string mixed = WriteGguf(w => { Site(w, "blk.0.attn_output.weight", 4, 1, 3, 1f); Site(w, "mm.2.weight", 4, 2, 3, 1f); });
-        Assert.Contains("mixes ranks", Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("t", mixed)).Message, StringComparison.Ordinal);
+        // Per-site rank (#2172): a vision site of another rank than the text site is loaded with its own rank and alpha / ITS rank, not refused.
+        string mixed = WriteGguf(w => { Site(w, "blk.0.attn_output.weight", 4, 1, 3, 1f); Site(w, "mm.2.weight", 4, 2, 3, 1f); }, alpha: 4f);
+        using (var a0 = GgufLoraAdapterLoader.Load("t", mixed))
+        {
+            ILoraAdapter a = a0;
+            Assert.Equal(2, a.Rank);                                   // the maximum site rank
+            var v = a.GetVisionWeights(0, VisionLoraSites.Mm2)!.Value;
+            Assert.Equal(2, a.RankFor(in v));
+            Assert.Equal(2f, a.ScaleFor(in v));                       // alpha 4 / rank 2
+            var t = a.GetLayerWeights(0, "o_proj")!.Value;
+            Assert.Equal(1, a.RankFor(in t));
+            Assert.Equal(4f, a.ScaleFor(in t));                       // alpha 4 / rank 1
+        }
         string half = WriteGguf(w => w.AddTensor("mm.2.weight.lora_a", [4, 1], 0, F32([1, 2, 3, 4])));
         Assert.Contains("only one of lora_a / lora_b", Assert.Throws<InvalidDataException>(() => GgufLoraAdapterLoader.Load("t", half)).Message, StringComparison.Ordinal);
     }
@@ -147,7 +158,8 @@ public sealed class VisionLoraLoaderTests : IDisposable
             b.AddFloat32($"{v}.patch_embed.proj.lora_A.weight", [r, c, t, k, k], Seq(r * c * t * k * k, 7f));
             b.AddFloat32($"{v}.patch_embed.proj.lora_B.weight", [6, r, 1, 1, 1], Seq(6 * r, -7f));
         });
-        using var a = PeftAdapterLoader.LoadFromDirectory("vl", dir);
+        using var a0 = PeftAdapterLoader.LoadFromDirectory("vl", dir);
+        ILoraAdapter a = a0;
         Assert.Equal(2, a.Rank);
         Assert.Equal(4f, a.Alpha);
         Assert.Empty(a.EnumerateWeights()!);
@@ -210,9 +222,19 @@ public sealed class VisionLoraLoaderTests : IDisposable
         Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.EnsureSupported(new NoImageModel(), visionOnly));
     }
 
+    // Admission reads the config (q/k row order, #2200) before the per-model checks, so a stub model needs a real, minimal one.
+    private static readonly DotLLM.Core.Models.ModelConfig StubConfig = new()
+    {
+        NumLayers = 1, HiddenSize = 8, IntermediateSize = 8, NumAttentionHeads = 1, NumKvHeads = 1, HeadDim = 8, VocabSize = 8, MaxSequenceLength = 8,
+        Architecture = DotLLM.Core.Configuration.Architecture.Llama, AttentionType = DotLLM.Core.Configuration.AttentionType.GQA,
+        PositionEncodingType = DotLLM.Core.Configuration.PositionEncodingType.RoPE,
+        RoPEConfig = new DotLLM.Core.PositionEncoding.RoPEConfig(Theta: 10000.0f, DimensionCount: 8, Type: DotLLM.Core.Configuration.RoPEType.NeoX),
+        ActivationFunction = DotLLM.Core.Configuration.ActivationFunction.SiLU, NormType = DotLLM.Core.Configuration.NormType.RMSNorm, NormEpsilon = 1e-5f, TiedEmbeddings = false,
+    };
+
     private sealed class ImageOnlyModel : DotLLM.Core.Models.IModel, DotLLM.Core.Vision.IImageInputModel
     {
-        public DotLLM.Core.Models.ModelConfig Config => throw new NotSupportedException();
+        public DotLLM.Core.Models.ModelConfig Config => StubConfig;
         public long ComputeMemoryBytes => 0;
         public DotLLM.Core.Tensors.ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d) => throw new NotSupportedException();
         public DotLLM.Core.Tensors.ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, DotLLM.Core.Attention.IKvCache? kv) => throw new NotSupportedException();
@@ -222,7 +244,7 @@ public sealed class VisionLoraLoaderTests : IDisposable
 
     private sealed class NoImageModel : DotLLM.Core.Models.IModel
     {
-        public DotLLM.Core.Models.ModelConfig Config => throw new NotSupportedException();
+        public DotLLM.Core.Models.ModelConfig Config => StubConfig;
         public long ComputeMemoryBytes => 0;
         public bool SupportsRuntimeLora => true;
         public DotLLM.Core.Tensors.ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d) => throw new NotSupportedException();

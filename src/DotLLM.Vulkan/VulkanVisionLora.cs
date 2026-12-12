@@ -14,7 +14,7 @@ internal sealed unsafe class VulkanVisionLora : IDisposable
 {
     internal const string TmpEnvVar = "DOTLLM_LORA_TMP";
 
-    private sealed record Site(VulkanDevice.Buffer A, VulkanDevice.Buffer B, int In, int Out);
+    private sealed record Site(VulkanDevice.Buffer A, VulkanDevice.Buffer B, int In, int Out, int Rank, float Scale);
 
     private readonly VulkanDevice _device;
     private readonly Func<string, int, int, uint[], OlalaKernel> _kernel;
@@ -34,8 +34,8 @@ internal sealed unsafe class VulkanVisionLora : IDisposable
     /// <summary>True when the stage-1 scratch is F32 (<c>DOTLLM_LORA_TMP=f32</c>, a measurement arm); false = BF16 (default).</summary>
     internal bool Tmp32 { get; }
 
-    /// <summary>Rank of the active adapter.</summary>
-    internal int Rank => _adapter?.Rank ?? 0;
+    /// <summary>Largest rank among the active adapter's resident sites (each site carries its own, #2172).</summary>
+    internal int Rank => _sites.Count == 0 ? 0 : _sites.Values.Max(s => s.Rank);
 
     /// <summary>Receives the tensor name of every site a delta was recorded for (test seam).</summary>
     internal Action<string>? Tap { get; set; }
@@ -69,12 +69,14 @@ internal sealed unsafe class VulkanVisionLora : IDisposable
         {
             ReleaseSites();
             _adapter = adapter;
-            foreach (var (index, site, w) in adapter.EnumerateVisionWeights()) _sites[(index, site)] = Upload(adapter, index, site, w);
+            // A site at scale 0 is not uploaded: Resolve then reports it absent, so its linear keeps the fused base kernel (bit-identical to no adapter at that site).
+            foreach (var (index, site, w) in adapter.EnumerateVisionWeights())
+                if (adapter.ScaleFor(in w) != 0f) _sites[(index, site)] = Upload(adapter, index, site, w);
             _invalidate();
         }
         // Every device buffer this request can bind is sized HERE, before any dispatch is recorded: re-allocating one mid-recording would reset the descriptor caches under
         // dispatches already recorded into the open command buffer.
-        long need = Math.Max(256, maxRows * adapter.Rank * (Tmp32 ? 4 : 2));
+        long need = Math.Max(256, maxRows * Rank * (Tmp32 ? 4 : 2));
         bool grew = false;
         if (_tmp is null || _tmpCap < need) { _tmp?.Dispose(); _tmp = _device.AllocateDeviceLocal(need); _tmpCap = need; grew = true; }
         long rowsNeed = Math.Max(256, maxRows * MaxIm2colRowElems * 2);
@@ -116,10 +118,10 @@ internal sealed unsafe class VulkanVisionLora : IDisposable
     private Site Upload(ILoraAdapter adapter, int index, string site, LoraLayerWeights w)
     {
         string name = VisionLoraSites.TensorName(index, site);
-        int r = adapter.Rank;
+        int r = adapter.RankFor(in w);
         var b = Pack(w.BHandle, w.WeightDType, (long)r * w.InputDim, name + " lora_a");
         var a = Pack(w.AHandle, w.ResolvedAWeightDType, (long)w.OutputDim * r, name + " lora_b");
-        return new Site(a, b, w.InputDim, w.OutputDim);
+        return new Site(a, b, w.InputDim, w.OutputDim, r, adapter.ScaleFor(in w));
     }
 
     private void ReleaseSites()
@@ -165,12 +167,12 @@ internal sealed unsafe class VulkanVisionLora : IDisposable
         if (!Resolve(index, site, out var s)) return false;
         if (s.In != K || s.Out != M) throw new ArgumentException($"vision LoRA {VisionLoraSites.TensorName(index, site)} is {s.In}x{s.Out}; the base linear is {K}x{M}.");
         Tap?.Invoke(VisionLoraSites.TensorName(index, site));
-        int rank = _adapter!.Rank;
+        int rank = s.Rank;
         string tmpSuffix = Tmp32 ? "_tmp32" : "";
         var k1 = _kernel("vit_lora_a" + tmpSuffix, 4, 7, [(uint)xk]);
         _run(k1, [(uint)K, (uint)rank, (uint)T, (uint)xStride, (uint)mw, (uint)gw, (uint)posOff], (uint)rank, (uint)T, 1, [x, xh ?? _dummy, s.B, _tmp!]);
         var k2 = _kernel("vit_lora_apply" + tmpSuffix, 6, 5, [mode]);
-        _run(k2, [(uint)M, (uint)rank, (uint)T, (uint)yOff, F(_adapter.Alpha / _adapter.Rank)], (uint)(((M / 2) + 255) / 256), (uint)T, 1,
+        _run(k2, [(uint)M, (uint)rank, (uint)T, (uint)yOff, F(s.Scale)], (uint)(((M / 2) + 255) / 256), (uint)T, 1,
             [s.A, _tmp!, y, ls ?? _dummy, rope ?? _dummy, yh ?? _dummy]);
         return true;
     }

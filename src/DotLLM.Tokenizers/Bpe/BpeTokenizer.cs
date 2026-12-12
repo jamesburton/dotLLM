@@ -99,7 +99,8 @@ public sealed class BpeTokenizer : ITokenizer
         var specialTokens = BuildSpecialTokenTable(tokens, tokenTypes);
         var preRegexes = TiktokenPreTokenizer.GetRegexes(preTokenizerType);
         return new BpeTokenizer(
-            new Gpt2TiktokenEncoding(tokens, merges, tokenTypes, preRegexes),
+            new Gpt2TiktokenEncoding(tokens, merges, tokenTypes, preRegexes,
+                ignoreMerges: TiktokenPreTokenizer.IgnoresMerges(preTokenizerType)),
             specialTokens, bosId, eosId, tokens.Length);
     }
 

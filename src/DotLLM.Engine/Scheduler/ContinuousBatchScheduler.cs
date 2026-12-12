@@ -221,8 +221,10 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
     {
         int cap = _model.MaxPrefillForwardTokens;
         if (cap <= 0 || len <= cap)
-            return _model.Forward(seq.PromptTokenIds.AsSpan(start, len), _prefillPositions.AsSpan(posOff, len),
-                deviceId: -1, seq.KvCache, lastTokenLogitsOnly: true);
+            return seq.Request.Adapter is { } a0
+                ? _model.Forward(seq.PromptTokenIds.AsSpan(start, len), _prefillPositions.AsSpan(posOff, len), deviceId: -1, seq.KvCache, a0, null, true)
+                : _model.Forward(seq.PromptTokenIds.AsSpan(start, len), _prefillPositions.AsSpan(posOff, len),
+                    deviceId: -1, seq.KvCache, lastTokenLogitsOnly: true);
         if (!_loggedPrefillBound)
         {
             _loggedPrefillBound = true;
@@ -238,8 +240,10 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 int n = Math.Min(cap, len - o);
                 logits?.Dispose();
                 logits = null;
-                logits = _model.Forward(seq.PromptTokenIds.AsSpan(start + o, n), _prefillPositions.AsSpan(posOff + o, n),
-                    deviceId: -1, seq.KvCache, lastTokenLogitsOnly: true);
+                logits = seq.Request.Adapter is { } a1
+                    ? _model.Forward(seq.PromptTokenIds.AsSpan(start + o, n), _prefillPositions.AsSpan(posOff + o, n), deviceId: -1, seq.KvCache, a1, null, true)
+                    : _model.Forward(seq.PromptTokenIds.AsSpan(start + o, n), _prefillPositions.AsSpan(posOff + o, n),
+                        deviceId: -1, seq.KvCache, lastTokenLogitsOnly: true);
             }
             return logits!;
         }
@@ -290,6 +294,31 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
     internal ISchedulerRequest Submit(InferenceRequest request, CancellationToken cancellationToken, ChannelWriter<GenerationToken>? stream)
     {
         ArgumentNullException.ThrowIfNull(request);
+
+        // #2143: the scheduler's OWN lease on the request's adapter, taken first (while the caller's lease is held, as the caller must) so
+        // every refusal below releases it, and released only by this scheduler, on its thread, when it retires the sequence.
+        DotLLM.Core.Lora.LoraAdapterLease? lease = null;
+        if (request.AdapterLease is { } callerLease)
+        {
+            if (request.Adapter is not null && !ReferenceEquals(request.Adapter, callerLease.Adapter))
+                throw new ArgumentException("InferenceRequest.Adapter must be null or the adapter of InferenceRequest.AdapterLease.", nameof(request));
+            lease = callerLease.Share();
+            if (request.Adapter is null) request = request with { Adapter = callerLease.Adapter };
+        }
+        try
+        {
+            return SubmitCore(request, cancellationToken, stream, lease);
+        }
+        catch
+        {
+            lease?.Dispose();   // refused: nothing was queued, so nothing else will release it
+            throw;
+        }
+    }
+
+    private SchedulerRequest SubmitCore(InferenceRequest request, CancellationToken cancellationToken, ChannelWriter<GenerationToken>? stream,
+        DotLLM.Core.Lora.LoraAdapterLease? lease)
+    {
         if (_disposed) throw new ObjectDisposedException(nameof(ContinuousBatchScheduler));
 
         // Validate prompt non-empty (mirrors TextGenerator guard but throws here — scheduler
@@ -297,6 +326,10 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         var promptIds = request.TokenIds;
         if (promptIds is null || promptIds.Length == 0)
             throw new ArgumentException("Request prompt must contain at least one token.", nameof(request));
+
+        // #2143: an adapter this model cannot apply WHOLE is refused here, before the request is queued (never run as the base model).
+        DotLLM.Core.Lora.LoraAdmission.EnsureSupported(_model, request.Adapter);
+        if (request.Adapter is { } batchedAdapter) _model.RequireBatchedAdapterAcceptable(batchedAdapter);   // the batched forward must carry it too: never admitted and then thrown inside a shared batch
 
         var options = request.Options;
         int maxTokens = Math.Max(1, options.MaxTokens);
@@ -380,6 +413,8 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 var s = (SchedulerRequest)state!;
                 // We cannot safely free the KV-cache here — the scheduler thread may be in the
                 // middle of decoding this sequence. Mark for cancellation; Step() will collect it.
+                // Nor release the adapter lease (#2143): the sweep does, on the scheduler thread, after the last forward.
+                s.CancelRequested = true;
                 s.State = SequenceState.Cancelled;
                 s.Cancel();
             }, seq);
@@ -390,8 +425,15 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         // submissionOrder as the final FIFO tie-break. Fairness state is computed under _queueLock.
         lock (_queueLock)
         {
+            // Dispose sets _disposed before it drains the queue under this lock: a request enqueued after that drain would never be retired.
+            if (_disposed)
+            {
+                seq.CancellationRegistration.Dispose();
+                throw new ObjectDisposedException(nameof(ContinuousBatchScheduler));
+            }
             if (_options.EnableFairness)
                 seq.FairnessTag = ComputeFairnessStartTag(request.ApiKey, cost: promptIds.Length + maxTokens);
+            if (lease is not null) seq.TakeAdapterLease(lease);
             _pendingQueue.Enqueue(seq, (-(int)request.Priority, seq.FairnessTag, seq.SubmissionOrder));
         }
         return seq;
@@ -489,9 +531,10 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         for (int i = _active.Count - 1; i >= 0; i--)
         {
             var s = _active[i];
-            if (s.State == SequenceState.Cancelled)
+            if (s.State == SequenceState.Cancelled || s.CancelRequested)
             {
-                ReleaseKvCache(s);
+                s.State = SequenceState.Cancelled;
+                RetireSequence(s);
                 _active.RemoveAt(i);
                 didWork = true;
             }
@@ -528,9 +571,10 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             }
 
             // Cancelled while queued — drop without admission.
-            if (head.State == SequenceState.Cancelled)
+            if (head.State == SequenceState.Cancelled || head.CancelRequested)
             {
                 lock (_queueLock) { _pendingQueue.TryDequeue(out _, out _); }
+                RetireSequence(head);   // #2143: retired here, on the scheduler thread (a preempted one may still hold recurrent state; its lease goes too)
                 continue;
             }
 
@@ -605,13 +649,13 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             catch (OperationCanceledException)
             {
                 seq.State = SequenceState.Cancelled;
-                ReleaseKvCache(seq);
+                RetireSequence(seq);
                 seq.Cancel();
             }
             catch (Exception ex)
             {
                 seq.State = SequenceState.Completed;
-                ReleaseKvCache(seq);
+                RetireSequence(seq);
                 seq.Fail(ex);
             }
         }
@@ -716,6 +760,57 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         _active.Add(seq);
     }
 
+    /// <summary>
+    /// <see cref="IModel.ForwardBatch"/> over a batch whose requests may carry different adapters (#2143). A batch with one adapter (or none) goes through unchanged;
+    /// a mixed batch is partitioned by adapter with <see cref="MultiAdapterBatcher"/> (the base group first), each group runs as its own homogeneous batch, and the
+    /// results come back in the caller's order. A host whose fused batch cannot stack different adapters thus still fuses every group.
+    /// </summary>
+    internal IReadOnlyList<ITensor> ForwardBatchByAdapter(List<SequenceForwardRequest> batch)
+        => ForwardBatchByAdapter(batch, null)!;
+
+    /// <summary>
+    /// As above, but with <paramref name="errors"/> (one slot per request, cleared here) a group whose forward throws fails ONLY that group's requests: their slots in the result
+    /// are null and their error slot holds the exception, while the other groups' results are returned. Without it the first failure propagates and the caller fails the whole batch.
+    /// A homogeneous batch is one group, so a failure there still fails every request (they all share the same adapter).
+    /// </summary>
+    internal IReadOnlyList<ITensor?>? ForwardBatchByAdapter(List<SequenceForwardRequest> batch, Exception?[]? errors)
+    {
+        if (errors is not null) Array.Clear(errors, 0, Math.Min(errors.Length, batch.Count));
+        var first = batch[0].Adapter;
+        bool mixed = false;
+        for (int i = 1; i < batch.Count && !mixed; i++)
+            mixed = !ReferenceEquals(batch[i].Adapter, first);
+        if (!mixed) return _model.ForwardBatch(batch, deviceId: -1)!;
+
+        var indexed = new (int Index, SequenceForwardRequest Req)[batch.Count];
+        for (int i = 0; i < batch.Count; i++) indexed[i] = (i, batch[i]);
+        var groups = MultiAdapterBatcher.Group(indexed, x => x.Req.Adapter);
+        var results = new ITensor?[batch.Count];
+        try
+        {
+            foreach (var g in groups)
+            {
+                var sub = new List<SequenceForwardRequest>(g.Requests.Count);
+                foreach (var x in g.Requests) sub.Add(x.Req);
+                IReadOnlyList<ITensor> res;
+                try { res = _model.ForwardBatch(sub, deviceId: -1); }
+                catch (Exception ex) when (errors is not null)
+                {
+                    // Failure isolation: this adapter's group fails, the others (base included) keep their results.
+                    foreach (var x in g.Requests) errors[x.Index] = ex;
+                    continue;
+                }
+                for (int j = 0; j < g.Requests.Count; j++) results[g.Requests[j].Index] = res[j];
+            }
+        }
+        catch
+        {
+            foreach (var r in results) r?.Dispose();   // do not leak the groups that completed
+            throw;
+        }
+        return results;
+    }
+
     /// <summary>Fuses the <paramref name="readyCount"/> ready decoders in <see cref="_decodeReady"/>
     /// into one <see cref="IModel.ForwardBatch"/> call, then samples / stops each independently.</summary>
     private void DecodeBatched(int readyCount)
@@ -736,6 +831,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 TokenIds = _decodeTokens.AsMemory(j, 1),
                 Positions = _decodePositions.AsMemory(j, 1),
                 KvCache = seq.KvCache!,
+                Adapter = seq.Request.Adapter,
                 MambaState = seq.RecurrentState as IMambaState,
                 GdnState = seq.RecurrentState as IGdnState,
                 SsmState = seq.RecurrentState as ISsmState,
@@ -749,11 +845,12 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         if (TryDeviceGumbelDecode(readyCount))
             return;
 
-        IReadOnlyList<ITensor> results;
+        IReadOnlyList<ITensor?> results;
         long fwdStart = Stopwatch.GetTimestamp();
+        if (_batchErrors.Length < readyCount) _batchErrors = new Exception?[readyCount];
         try
         {
-            results = _model.ForwardBatch(_decodeBatch, deviceId: -1);
+            results = ForwardBatchByAdapter(_decodeBatch, _batchErrors)!;
         }
         catch (OperationCanceledException)
         {
@@ -770,7 +867,13 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         for (int j = 0; j < readyCount; j++)
         {
             var seq = _decodeReady[j];
-            ITensor logits = results[j];
+            if (_batchErrors[j] is { } groupError)
+            {
+                // Only this adapter group failed (ForwardBatchByAdapter isolates it): fail these sequences, the rest of the batch proceeds.
+                FailOneSequence(seq, groupError, removeFromActive: true);
+                continue;
+            }
+            ITensor logits = results[j]!;
             seq.DecodeTicks += perSeqTicks;
             try
             {
@@ -785,14 +888,14 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             catch (OperationCanceledException)
             {
                 seq.State = SequenceState.Cancelled;
-                ReleaseKvCache(seq);
+                RetireSequence(seq);
                 seq.Cancel();
                 _active.Remove(seq);
             }
             catch (Exception ex)
             {
                 seq.State = SequenceState.Completed;
-                ReleaseKvCache(seq);
+                RetireSequence(seq);
                 seq.Fail(ex);
                 _active.Remove(seq);
             }
@@ -824,6 +927,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         for (int j = 0; j < readyCount; j++)
         {
             var seq = _decodeReady[j];
+            if (seq.Request.Adapter is not null) return false;   // the device-sampled batch forward carries no adapter (#2143)
             if (seq.Constraint is not null || seq.SamplerPipeline.DeviceGumbelSpec is not { } spec) return false;
             if (!spec.Filter.IsNone && !_model.SupportsDeviceGumbelFilter) return false;
         }
@@ -875,14 +979,14 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             catch (OperationCanceledException)
             {
                 seq.State = SequenceState.Cancelled;
-                ReleaseKvCache(seq);
+                RetireSequence(seq);
                 seq.Cancel();
                 _active.Remove(seq);
             }
             catch (Exception ex)
             {
                 seq.State = SequenceState.Completed;
-                ReleaseKvCache(seq);
+                RetireSequence(seq);
                 seq.Fail(ex);
                 _active.Remove(seq);
             }
@@ -892,12 +996,31 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
 
     /// <summary>Fails every ready decoder when the batched forward itself threw (a batch-scoped
     /// model error — e.g. device-lost / OOM — cannot be isolated to one sequence).</summary>
+    private Exception?[] _batchErrors = [];
+
+    /// <summary>Releases one sequence's KV and ends it as cancelled (a cancellation) or failed (anything else).</summary>
+    private void FailOneSequence(SchedulerRequest seq, Exception ex, bool removeFromActive)
+    {
+        RetireSequence(seq);
+        if (ex is OperationCanceledException)
+        {
+            seq.State = SequenceState.Cancelled;
+            seq.Cancel();
+        }
+        else
+        {
+            seq.State = SequenceState.Completed;
+            seq.Fail(ex);
+        }
+        if (removeFromActive) _active.Remove(seq);
+    }
+
     private void FailReadyDecoders(int readyCount, Exception? ex)
     {
         for (int j = 0; j < readyCount; j++)
         {
             var seq = _decodeReady[j];
-            ReleaseKvCache(seq);
+            RetireSequence(seq);
             if (ex is null)
             {
                 seq.State = SequenceState.Cancelled;
@@ -929,14 +1052,14 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         catch (OperationCanceledException)
         {
             seq.State = SequenceState.Cancelled;
-            ReleaseKvCache(seq);
+            RetireSequence(seq);
             seq.Cancel();
             _active.Remove(seq);
         }
         catch (Exception ex)
         {
             seq.State = SequenceState.Completed;
-            ReleaseKvCache(seq);
+            RetireSequence(seq);
             seq.Fail(ex);
             _active.Remove(seq);
         }
@@ -980,7 +1103,9 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         // suffix is run through the model. Falls back to the configured factory when
         // the cache is disabled, missed, or no manager is wired.
         int cachedTokens = 0;
-        if (_prefixCache is not null)
+        // An adapter sequence never reads or writes the prefix cache: it is keyed by tokens only, so adapter-conditioned KV would be served to a
+        // request without the adapter (and base KV to one with it). It gets a plain, uncached KV-cache and is never marked IsPrefixCached (#2143).
+        if (_prefixCache is not null && seq.Request.Adapter is null)
         {
             var admission = _prefixCache.Admit(promptIds, cacheSize);
             seq.KvCache = admission.Cache;
@@ -1021,7 +1146,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
 
         int prefillStart = cachedTokens;
         if (_prefixCache is null && seq.RecurrentState is not null && _options.RecurrentPrefixCacheEntries > 0
-            && _model.SupportsSequencePrefixSnapshot)
+            && _model.SupportsSequencePrefixSnapshot && seq.Request.Adapter is null)   // recurrent snapshots are adapter-conditioned state filed under token keys: never taken or restored under an adapter
         {
             int restored = ResolveRecurrentPrefix(seq, promptIds);
             if (restored > 0)
@@ -1156,6 +1281,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             TokenIds = promptIds.AsMemory(start, boundary - start),
             Positions = Enumerable.Range(start, boundary - start).ToArray().AsMemory(),
             KvCache = seq.KvCache!,
+            Adapter = seq.Request.Adapter,
             MambaState = seq.RecurrentState as IMambaState,
             GdnState = seq.RecurrentState as IGdnState,
             SsmState = seq.RecurrentState as ISsmState,
@@ -1226,6 +1352,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 TokenIds = p.Seq.PromptTokenIds.AsMemory(p.ForwardStart, p.ForwardLen),
                 Positions = _prefillPositions.AsMemory(off, p.ForwardLen),
                 KvCache = p.Seq.KvCache!,
+                Adapter = p.Seq.Request.Adapter,
                 MambaState = p.Seq.RecurrentState as IMambaState,
                 GdnState = p.Seq.RecurrentState as IGdnState,
                 SsmState = p.Seq.RecurrentState as ISsmState,
@@ -1239,11 +1366,12 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         // its per-sequence state, no such host has a limit today, and sending it down the stateless per-sequence path would lose that state.
         if (ShouldBatch(count) && !(PrefillOverBound() && !_supportsThreadedState))
         {
-            IReadOnlyList<ITensor> results;
+            IReadOnlyList<ITensor?> results;
             long fwdStart = Stopwatch.GetTimestamp();
+            if (_batchErrors.Length < count) _batchErrors = new Exception?[count];
             try
             {
-                results = _model.ForwardBatch(_prefillBatch, deviceId: -1);
+                results = ForwardBatchByAdapter(_prefillBatch, _batchErrors)!;
             }
             catch (OperationCanceledException)
             {
@@ -1261,7 +1389,12 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             for (int i = 0; i < count; i++)
             {
                 var seq = _prefillReady[i].Seq;
-                ITensor logits = results[i];
+                if (_batchErrors[i] is { } groupError)
+                {
+                    FailOneSequence(seq, groupError, removeFromActive: false);   // only this adapter group failed; not yet in _active
+                    continue;
+                }
+                ITensor logits = results[i]!;
                 seq.PrefillTicks += perSeqTicks;
                 try
                 {
@@ -1272,13 +1405,13 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 catch (OperationCanceledException)
                 {
                     seq.State = SequenceState.Cancelled;
-                    ReleaseKvCache(seq);
+                    RetireSequence(seq);
                     seq.Cancel();
                 }
                 catch (Exception ex)
                 {
                     seq.State = SequenceState.Completed;
-                    ReleaseKvCache(seq);
+                    RetireSequence(seq);
                     seq.Fail(ex);
                 }
                 finally
@@ -1314,7 +1447,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 catch (OperationCanceledException)
                 {
                     seq.State = SequenceState.Cancelled;
-                    ReleaseKvCache(seq);
+                    RetireSequence(seq);
                     seq.Cancel();
                     posOff += p.ForwardLen;
                     continue;
@@ -1322,7 +1455,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 catch (Exception ex)
                 {
                     seq.State = SequenceState.Completed;
-                    ReleaseKvCache(seq);
+                    RetireSequence(seq);
                     seq.Fail(ex);
                     posOff += p.ForwardLen;
                     continue;
@@ -1340,13 +1473,13 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 catch (OperationCanceledException)
                 {
                     seq.State = SequenceState.Cancelled;
-                    ReleaseKvCache(seq);
+                    RetireSequence(seq);
                     seq.Cancel();
                 }
                 catch (Exception ex)
                 {
                     seq.State = SequenceState.Completed;
-                    ReleaseKvCache(seq);
+                    RetireSequence(seq);
                     seq.Fail(ex);
                 }
                 finally { logits.Dispose(); }
@@ -1416,7 +1549,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         for (int i = 0; i < _prefillReady.Count; i++)
         {
             var seq = _prefillReady[i].Seq;
-            ReleaseKvCache(seq);
+            RetireSequence(seq);
             if (ex is null)
             {
                 seq.State = SequenceState.Cancelled;
@@ -1487,6 +1620,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                     TokenIds = ctx.AsMemory(0, rebuildLen),
                     Positions = positionsArray.AsMemory(0, rebuildLen),
                     KvCache = seq.KvCache!,
+                    Adapter = seq.Request.Adapter,
                     MambaState = seq.RecurrentState as IMambaState,
                     GdnState = seq.RecurrentState as IGdnState,
                     SsmState = seq.RecurrentState as ISsmState,
@@ -1498,8 +1632,10 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             else
             {
                 // Logits discarded — this forward only rebuilds the recurrent/KV state (issue #493).
-                using ITensor _ = _model.Forward(ctx.AsSpan(0, rebuildLen), positions, deviceId: -1,
-                    seq.KvCache, lastTokenLogitsOnly: true);
+                using ITensor _ = seq.Request.Adapter is { } ra
+                    ? _model.Forward(ctx.AsSpan(0, rebuildLen), positions, -1, seq.KvCache, ra, null, true)
+                    : _model.Forward(ctx.AsSpan(0, rebuildLen), positions, deviceId: -1,
+                        seq.KvCache, lastTokenLogitsOnly: true);
             }
             seq.PrefillTicks += Stopwatch.GetTimestamp() - ts0;
         }
@@ -1669,7 +1805,9 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         Span<int> posSpan = stackalloc int[1] { nextPos };
 
         long fwdStart = Stopwatch.GetTimestamp();
-        using ITensor logits = _model.Forward(tokenSpan, posSpan, deviceId: -1, seq.KvCache);
+        using ITensor logits = seq.Request.Adapter is { } da
+            ? _model.Forward(tokenSpan, posSpan, -1, seq.KvCache, da)
+            : _model.Forward(tokenSpan, posSpan, deviceId: -1, seq.KvCache);
         seq.DecodeTicks += Stopwatch.GetTimestamp() - fwdStart;
         return ProcessDecodeLogits(seq, logits);
     }
@@ -1849,7 +1987,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             timings.PrefillTimeMs + timings.DecodeTimeMs, seq.FinishReason.ToString());
 
         EmitFinalStreamToken(seq, response);
-        ReleaseKvCache(seq);
+        RetireSequence(seq);
         seq.CancellationRegistration.Dispose();
         seq.Complete(response);
     }
@@ -1905,6 +2043,17 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             DecodeTokenCount = decodeSteps,
             KvCacheBytes = kvBytes,
         };
+    }
+
+    /// <summary>
+    /// Retires a sequence that leaves this scheduler for good (completed, failed, cancelled, or the scheduler disposed): frees its KV-cache and
+    /// recurrent state, then releases its adapter lease (#2143). Always on the scheduler's thread, after the sequence's last forward. Not used
+    /// for preemption (the sequence keeps its lease and resumes) or a prefill/decode handoff (the lease moves with the sequence).
+    /// </summary>
+    private void RetireSequence(SchedulerRequest seq)
+    {
+        try { ReleaseKvCache(seq); }
+        finally { seq.ReleaseAdapterLease(); }
     }
 
     private void ReleaseKvCache(SchedulerRequest seq)
@@ -1968,7 +2117,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         // Cancel everything in flight.
         foreach (var active in _active)
         {
-            ReleaseKvCache(active);
+            RetireSequence(active);
             active.Cancel();
             active.CancellationRegistration.Dispose();
         }
@@ -1983,6 +2132,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         {
             while (_pendingQueue.TryDequeue(out var pending, out _))
             {
+                pending.ReleaseAdapterLease();   // #2143: queued, so no forward is running with it
                 pending.Cancel();
                 pending.CancellationRegistration.Dispose();
             }

@@ -1,0 +1,52 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+// LoRA delta, stage 2 for F16-activation encoders (issue #2163): A stage + in-place accumulate into an F16 activation.
+//
+// y[t, m] = f16( f32(y[t, m]) + sum_r A[m, r] * tmp[t, r] )   (F32 accumulate; the one extra F16 rounding of the adapted output)
+//
+//   tmp:  row-major [seqLen, rank]      BF16 bits
+//   A:    row-major [outputDim, rank]   16-bit factor (F16 or BF16), packed little-endian in uint words
+//   y:    row-major [seqLen, outputDim] F16, updated in place
+// Dispatch: workgroup (WG,1,1), groupCount (ceil(outputDim / WG), seqLen, 1)
+
+#define WG 64
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufTmp { uint16_t tmp16[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufA   { uint aWeight[]; };
+layout(set = 0, binding = 2, std430)          buffer BufY   { float16_t y[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint outputDim;
+    uint rank;
+    uint seqLen;
+    uint fmt;
+} pc;
+
+float loadW(uint e) {
+    uint word = aWeight[e >> 1];
+    if (pc.fmt == 0u) {
+        vec2 h = unpackHalf2x16(word);
+        return (e & 1u) == 0u ? h.x : h.y;
+    }
+    uint bits = ((e & 1u) == 0u ? word : (word >> 16)) & 0xFFFFu;
+    return uintBitsToFloat(bits << 16);
+}
+
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint m = gl_WorkGroupID.x * WG + gl_LocalInvocationID.x;
+    if (t >= pc.seqLen || m >= pc.outputDim) return;
+
+    uint aBase   = m * pc.rank;
+    uint tmpBase = t * pc.rank;
+
+    float delta = 0.0;
+    for (uint r = 0u; r < pc.rank; r++) {
+        delta += loadW(aBase + r) * uintBitsToFloat(uint(tmp16[tmpBase + r]) << 16);
+    }
+    uint idx = t * pc.outputDim + m;
+    y[idx] = float16_t(float(y[idx]) + delta);
+}

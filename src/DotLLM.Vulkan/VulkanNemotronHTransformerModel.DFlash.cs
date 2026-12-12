@@ -144,7 +144,12 @@ public sealed partial class VulkanNemotronHTransformerModel : IDFlashDraftAttach
                            IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
     {
         if (adapter is not null)
-            throw new NotSupportedException($"{nameof(VulkanNemotronHTransformerModel)} does not support LoRA adapters.");
+        {
+            // The adapter applies to this TARGET forward (a DFlash verify is a target forward; a base-model drafter only costs acceptance).
+            var prevLora = BeginLora(adapter, Math.Max(tokenIds.Length, 1) * Math.Max(1, MaxTopK()));
+            try { return Forward(tokenIds, positions, deviceId, kvCache, adapter: null, mtpState); }
+            finally { _currentLora = prevLora; }
+        }
         var taps = _dflash is not null ? mtpState as DFlashMtpState : null;
         if (taps is null) return Forward(tokenIds, positions, deviceId, kvCache);
 

@@ -20,6 +20,7 @@ namespace DotLLM.Tests.Unit.Server;
 /// follows the capacity, overflow is clamped / refused up front, the model's backstop is a 400 <c>context_length_exceeded</c>, and a stream
 /// fault is reported in-stream. These tests are pure logic (no device).
 /// </summary>
+[Collection(DotLLM.Tests.Unit.Models.Qwen4Exp.QwenMoeVulkanSwitchCollection.Name)]   // writes the process-wide KvStorage static and its env var
 public sealed class Qwen4ExpContextWindowTests
 {
     [Theory]

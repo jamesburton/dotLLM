@@ -74,6 +74,13 @@ public sealed class Qwen4ExpMtpState : IMtpState
         Kv.Truncate(Math.Max(length - 1, 0));
     }
 
+    /// <summary>
+    /// Sets the head's cell format from the trunk's KV cache (#2299): an in-place TurboQuant trunk gives the head TurboQuant cells of the SAME codec (bits,
+    /// seed, norm format), anything else gives F32 cells. Called by every trunk forward that carries this state, before the absorb.
+    /// </summary>
+    internal void PrepareKvFormat(DotLLM.Core.Attention.IKvCache? trunkCache)
+        => Kv.UseFormatOf(trunkCache as DotLLM.Core.Attention.ITurboQuantKvCache, _maxLength);
+
     internal void SetCapturedRows(ReadOnlySpan<float> rows, int rowCount)
     {
         int needed = rowCount * _rowWidth;

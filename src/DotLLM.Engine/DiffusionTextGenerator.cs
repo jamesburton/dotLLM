@@ -255,8 +255,9 @@ public sealed class DiffusionTextGenerator
         // canvas-only decode over the cached prompt K/V. Produces canvas logits identical to
         // the unified path — a pure throughput optimisation. usePkv is gated on the model
         // supporting it AND a non-empty prefix (nothing to cache for an empty prompt).
-        // The PKV canvas-only decode does not carry an adapter (#2108): an adapter request takes the unified forward, which applies it.
-        bool usePkv = _enablePromptKv && prefixLen > 0 && adapter is null;
+        // The adapter rides the PKV prefill (adapter-applied prompt K/V) and every canvas-only decode (#2143); the store is
+        // per canvas block of this generation, so an adapter's K/V can never be seen by another request or adapter.
+        bool usePkv = _enablePromptKv && prefixLen > 0;
         DiffusionPromptKvStore? pkvStore = null;
         // The forward's logit tensor has its canvas rows starting at `logitsRowOffset`: the
         // unified [prompt|canvas] forward puts them at `prefixLen`; the PKV canvas-only decode
@@ -282,7 +283,7 @@ public sealed class DiffusionTextGenerator
                 pkvStore = new DiffusionPromptKvStore(_model.Config.NumLayers);
                 _model.SetDiffusionSelfCond(ReadOnlySpan<float>.Empty, 0, scUse: 0f);
                 _model.DiffusionPrefillPromptKv(
-                    seqTokens.AsSpan(0, prefixLen), positions.AsSpan(0, prefixLen), pkvStore);
+                    seqTokens.AsSpan(0, prefixLen), positions.AsSpan(0, prefixLen), pkvStore, adapter);
             }
 
             for (step = 0; step < _diffusion.MaxDenoisingSteps; step++)
@@ -311,7 +312,7 @@ public sealed class DiffusionTextGenerator
                     ? _model.DiffusionDecodeWithPromptKv(
                         seqTokens.AsSpan(prefixLen, blockLen),
                         positions.AsSpan(prefixLen, blockLen),
-                        deviceId: -1, pkvStore!)
+                        deviceId: -1, pkvStore!, adapter)
                     : _model.Forward(
                         seqTokens.AsSpan(0, seqLen),
                         positions.AsSpan(0, seqLen),

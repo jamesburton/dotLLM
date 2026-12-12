@@ -44,6 +44,22 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     /// </summary>
     public const int SelfConditioningLayerIndex = -1;
 
+    /// <summary>
+    /// Sentinel layer index for the MODEL-level sites (#2173): the token embedding and the LM head belong to no transformer layer. Entries are keyed with this index and the names
+    /// <see cref="EmbedTokensSite"/> / <see cref="LmHeadSite"/>.
+    /// </summary>
+    public const int ModelLayerIndex = -2;
+
+    /// <summary>
+    /// Site name of the token-embedding LoRA (PEFT <c>embed_tokens</c> <c>lora_embedding_A/B</c>; llama.cpp <c>token_embd</c>). Stored like any other site, with the embedding as a
+    /// linear map from a one-hot input: <c>InputDim = vocab</c>, <c>OutputDim = hidden</c>, B (down) row-major <c>[rank, vocab]</c> (= PEFT <c>lora_embedding_A</c> verbatim), A (up) row-major
+    /// <c>[hidden, rank]</c> (= PEFT <c>lora_embedding_B</c>). The delta row of token <c>t</c> is <c>scale * A * B[:, t]</c>: a column gather, not a GEMM.
+    /// </summary>
+    public const string EmbedTokensSite = "embed_tokens";
+
+    /// <summary>Site name of the LM-head LoRA (PEFT <c>lm_head</c>; llama.cpp <c>output</c>): <c>InputDim = hidden</c>, <c>OutputDim = vocab</c>, an ordinary linear site.</summary>
+    public const string LmHeadSite = "lm_head";
+
     private readonly Dictionary<(int Layer, string Proj), LoraLayerWeights> _layers;
     // Lazily allocated: only non-null when a region-tagged (Encoder/Decoder) entry is
     // added (real DiffusionGemma PEFT adapters trained with separate encoder/decoder
@@ -67,12 +83,22 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     /// <inheritdoc/>
     public IReadOnlyList<string> TargetModules { get; }
 
+    /// <inheritdoc/>
+    public bool HasDora { get; private set; }
+
+    /// <summary>
+    /// Row order of the stored <c>q_proj</c> / <c>k_proj</c> up-projections, set by the loader that produced them (#2200). Admission refuses the adapter
+    /// on a base whose order differs (<see cref="LoraQkRowOrders.RequireMatches"/>). <see cref="LoraQkRowOrder.Unspecified"/> (the default, and any
+    /// programmatic adapter) is not checked.
+    /// </summary>
+    public LoraQkRowOrder QkRowOrder { get; set; }
+
     /// <summary>
     /// Per-projection layer weights. Exposes the underlying dictionary as a
     /// read-only view for diagnostics; runtime lookups should use
     /// <see cref="GetLayerWeights"/>.
     /// </summary>
-    public IReadOnlyDictionary<(int Layer, string Proj), LoraLayerWeights> LayerWeights => _layers;
+    public IReadOnlyDictionary<(int Layer, string Proj), LoraLayerWeights> LayerWeights { get { ThrowIfDisposed(); return _layers; } }
 
     /// <summary>
     /// Creates a new adapter shell. Per-layer factors are added with
@@ -108,12 +134,13 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                                 LoraRegion region = LoraRegion.Any)
     {
         ArgumentException.ThrowIfNullOrEmpty(projName);
-        if (layerIndex < 0 && layerIndex != SelfConditioningLayerIndex)
+        if (layerIndex < 0 && layerIndex != SelfConditioningLayerIndex && layerIndex != ModelLayerIndex)
             throw new ArgumentOutOfRangeException(nameof(layerIndex), layerIndex,
-                $"Layer index must be non-negative (or the {nameof(SelfConditioningLayerIndex)} sentinel).");
+                $"Layer index must be non-negative (or the {nameof(SelfConditioningLayerIndex)} / {nameof(ModelLayerIndex)} sentinel).");
 
         lock (_lock)
         {
+            if (weights.HasMagnitude) HasDora = true;
             if (region == LoraRegion.Any)
             {
                 if (!_layers.TryAdd((layerIndex, projName), weights))
@@ -135,8 +162,10 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     }
 
     /// <inheritdoc/>
+    /// <exception cref="ObjectDisposedException">The adapter was disposed: its factors are freed, and answering "no weights" would run the base model silently (#2143).</exception>
     public LoraLayerWeights? GetLayerWeights(int layerIndex, string projName, LoraRegion region = LoraRegion.Any)
     {
+        ThrowIfDisposed();
         if (string.IsNullOrEmpty(projName)) return null;
 
         if (region != LoraRegion.Any
@@ -152,10 +181,12 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     }
 
     /// <inheritdoc/>
+    /// <exception cref="ObjectDisposedException">The adapter was disposed (#2143).</exception>
     public IReadOnlyList<(int Layer, string Proj, LoraRegion Region, LoraLayerWeights Weights)>? EnumerateWeights()
     {
         lock (_lock)
         {
+            ThrowIfDisposed();
             var all = new List<(int, string, LoraRegion, LoraLayerWeights)>(_layers.Count + (_regionLayers?.Count ?? 0));
             foreach (var ((layer, proj), w) in _layers) all.Add((layer, proj, LoraRegion.Any, w));
             if (_regionLayers is not null)
@@ -201,6 +232,16 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
         }
     }
 
+    /// <summary>Number of (layer, projection[, region]) entries; O(1), no allocation (hosts read it per forward to detect an adapter changed after admission).</summary>
+    public int EntryCount { get { lock (_lock) return _layers.Count + (_regionLayers?.Count ?? 0); } }
+
+    /// <summary>
+    /// Entry count of <paramref name="adapter"/>: O(1) for a <see cref="LoraAdapter"/> (or a <see cref="ScaledLoraAdapter"/> view of one), else the length of
+    /// <see cref="ILoraAdapter.EnumerateWeights"/> (-1 when it cannot be enumerated).
+    /// </summary>
+    public static int EntryCountOf(ILoraAdapter adapter)
+        => AsConcrete(adapter) is { } concrete ? concrete.EntryCount : adapter.EnumerateWeights()?.Count ?? -1;
+
     /// <summary>The concrete <see cref="LoraAdapter"/> behind <paramref name="adapter"/> (looking through <see cref="ScaledLoraAdapter"/> views), or null.</summary>
     public static LoraAdapter? AsConcrete(ILoraAdapter? adapter)
     {
@@ -212,6 +253,7 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     public bool IsCompatible(ModelConfig baseConfig)
     {
         ArgumentNullException.ThrowIfNull(baseConfig);
+        ThrowIfDisposed();   // #2143: its weight table is cleared, and "compatible" would let a forward run as the base model
 
         foreach (var ((layer, proj), w) in _layers)
         {
@@ -229,14 +271,25 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
         return true;
     }
 
-    private static bool IsCompatibleEntry(int layer, string proj, LoraLayerWeights w, ModelConfig baseConfig)
+    internal static bool IsCompatibleEntry(int layer, string proj, LoraLayerWeights w, ModelConfig baseConfig, bool checkLayerBound = true)
     {
         {
             // The self-conditioning sentinel is not a real transformer layer index —
             // skip the layer-count bound check for it. Every other entry validates
             // against the real per-layer bound as before.
-            if (layer != SelfConditioningLayerIndex && (uint)layer >= (uint)baseConfig.NumLayers)
+            if (layer == ModelLayerIndex)
+                return proj switch
+                {
+                    EmbedTokensSite => w.InputDim == baseConfig.VocabSize && w.OutputDim == baseConfig.HiddenSize,
+                    LmHeadSite => w.InputDim == baseConfig.HiddenSize && w.OutputDim == baseConfig.VocabSize,
+                    _ => false,
+                };
+            if (checkLayerBound && layer != SelfConditioningLayerIndex && (uint)layer >= (uint)baseConfig.NumLayers)
                 return false;
+
+            // OVHcloud Olala (#1984): its sites are the GGUF projection names (OlalaLoraSites), checked per layer kind.
+            if (baseConfig.Olala is not null)
+                return OlalaLoraSites.IsCompatibleEntry(layer, proj, w, baseConfig);
 
             // Gemma-4-family models have a PER-LAYER head dim / kv-head count: global
             // (full-attention) layers use GlobalHeadDim/NumGlobalKvHeads, sliding layers use
@@ -267,6 +320,51 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
             if (hybrid && !gdnLayer && proj == "q_proj")
                 return w.InputDim == baseConfig.HiddenSize && w.OutputDim == 2 * qOut;
 
+            // Liquid LFM2 / LFM2-MoE / LFM3 (#2167): the gated short-conv in_proj (fused B/C/X) / out_proj and LFM3's per-head attention gate.
+            if (baseConfig.Architecture is Configuration.Architecture.Lfm2Moe or Configuration.Architecture.Lfm3 && proj is "in_proj" or "out_proj" or "attn_gate" or "mlp.gate")
+            {
+                return proj switch
+                {
+                    "mlp.gate" => baseConfig.Architecture == Configuration.Architecture.Lfm2Moe && baseConfig.Moe is { } lm && w.InputDim == baseConfig.HiddenSize && w.OutputDim == lm.NumExperts,
+                    "in_proj" => w.InputDim == baseConfig.HiddenSize && w.OutputDim == 3 * baseConfig.HiddenSize,
+                    "out_proj" => w.InputDim == baseConfig.HiddenSize && w.OutputDim == baseConfig.HiddenSize,
+                    _ => baseConfig.Architecture == Configuration.Architecture.Lfm3 && w.InputDim == baseConfig.HiddenSize && w.OutputDim == baseConfig.NumAttentionHeads,
+                };
+            }
+
+            // Qwen3.5 / 3.6 MoE hybrid FFN sites (#2143): shared expert, router, shared-expert gate vector.
+            if (baseConfig.Moe is { } moe)
+            {
+                int sharedInter = moe.SharedExpertIntermediateSize ?? 0;
+                switch (proj)
+                {
+                    case "mlp.shared_expert.gate_proj":
+                    case "mlp.shared_expert.up_proj":
+                        return sharedInter > 0 && w.InputDim == baseConfig.HiddenSize && w.OutputDim == sharedInter;
+                    case "mlp.shared_expert.down_proj":
+                        return sharedInter > 0 && w.InputDim == sharedInter && w.OutputDim == baseConfig.HiddenSize;
+                    case "mlp.gate":
+                        return w.InputDim == baseConfig.HiddenSize && w.OutputDim == moe.NumExperts;
+                    case "mlp.shared_expert_gate":
+                        return moe.HasSharedExpertGate && w.InputDim == baseConfig.HiddenSize && w.OutputDim == 1;
+                }
+            }
+
+            // Qwen4-Exp gated-residual (hyper-connection) mixers (#2252): {attn,mlp}_hyper_connection.{input_mix_weight_down,input_mix_weight_up,block_inject_weight} per layer and the
+            // model-level head mixer (hyper_connection_mixer.{down,up}, stored at the layer -1 sentinel). Names / shapes are Qwen4ExpLoraSites' (Models); the host's own admission decides whether it applies them.
+            if (baseConfig.Qwen4Exp is not null && (proj.EndsWith("_hyper_connection.input_mix_weight_down", StringComparison.Ordinal) | proj.EndsWith("_hyper_connection.input_mix_weight_up", StringComparison.Ordinal)
+                | proj.EndsWith("_hyper_connection.block_inject_weight", StringComparison.Ordinal) | proj is "hyper_connection_mixer.input_mix_weight_down" or "hyper_connection_mixer.input_mix_weight_up"))
+            {
+                var q4 = baseConfig.Qwen4Exp!;
+                int hcRow = q4.HyperConnectionCount * baseConfig.HiddenSize, hcLow = q4.HyperConnectionLowRank;
+                return proj switch
+                {
+                    _ when proj.EndsWith(".input_mix_weight_down", StringComparison.Ordinal) => w.InputDim == hcRow && w.OutputDim == hcLow,
+                    _ when proj.EndsWith(".input_mix_weight_up", StringComparison.Ordinal) => w.InputDim == hcLow && w.OutputDim == hcRow,
+                    _ => w.InputDim == hcRow && w.OutputDim == q4.HyperConnectionCount,
+                };
+            }
+
             // Validate the projection's input/output dimensions match the
             // base model's per-projection shape.
             switch (proj)
@@ -279,7 +377,11 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                     if (w.InputDim != baseConfig.HiddenSize || w.OutputDim != kvOut) return false;
                     break;
                 case "o_proj":
-                    if (w.InputDim != qOut || w.OutputDim != baseConfig.HiddenSize) return false;
+                    // The attention output feeding o_proj is heads * V head dim: an MLA model's v_head_dim (DeepSeek: 128 against a 192 Q/K head) and a distinct-value-head-dim model's V dim
+                    // (MiMo-V2: 128 against 192), not heads * the Q/K head dim. Checking qOut here refused every real MLA o_proj adapter (#2143).
+                    int attnOut = baseConfig.MlaConfig is { } oMla ? baseConfig.NumAttentionHeads * oMla.VHeadDim
+                        : baseConfig.HasDistinctValueHeadDim ? baseConfig.NumAttentionHeads * baseConfig.GetValueHeadDim() : qOut;
+                    if (w.InputDim != attnOut || w.OutputDim != baseConfig.HiddenSize) return false;
                     break;
                 case "gate_proj":
                 case "up_proj":
@@ -308,12 +410,47 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                         w.OutputDim != baseConfig.NumAttentionHeads * (kvBMla.QkNopeHeadDim + kvBMla.VHeadDim)) return false;
                     break;
                 default:
+                    if (TryValidateMoeRoutingSite(proj, w, baseConfig, out bool routingOk))
+                        return routingOk;
                     if (!TryValidatePerExpertMoeProjection(proj, w, baseConfig))
                         return false;
                     break;
             }
         }
         return true;
+    }
+
+    /// <summary>
+    /// The dense-MoE non-expert sites (#2143): the router <c>mlp.gate</c> (hidden -> numExperts), the shared-expert gate vector <c>mlp.shared_expert_gate</c> (hidden -> 1) and the single shared
+    /// expert's <c>mlp.shared_expert.{gate,up,down}_proj</c>. Returns false (not a routing site) for any other name; otherwise <paramref name="ok"/> says whether the factor shape fits the config.
+    /// Whether a given model APPLIES the site is that model's own admission decision (<c>RequireAdapterAcceptable</c>): this only checks the shape.
+    /// </summary>
+    private static bool TryValidateMoeRoutingSite(string proj, LoraLayerWeights w, ModelConfig cfg, out bool ok)
+    {
+        ok = false;
+        switch (proj)
+        {
+            case "mlp.gate":
+                ok = cfg.Moe is { } m && w.InputDim == cfg.HiddenSize && w.OutputDim == m.NumExperts;
+                return true;
+            case "mlp.shared_expert_gate":
+                ok = cfg.Moe is { HasSharedExpertGate: true } && w.InputDim == cfg.HiddenSize && w.OutputDim == 1;
+                return true;
+            case "mlp.shared_expert.gate_proj" or "mlp.shared_expert.up_proj":
+                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: > 0 } sg && w.InputDim == cfg.HiddenSize && w.OutputDim == sg.SharedExpertIntermediateSize;
+                return true;
+            case "mlp.shared_expert.down_proj":
+                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: > 0 } sd && w.InputDim == sd.SharedExpertIntermediateSize && w.OutputDim == cfg.HiddenSize;
+                return true;
+            case "mlp.shared_experts.gate_proj" or "mlp.shared_experts.up_proj":   // #2143: ONE fused site. Width = the config's SharedExpertIntermediateSize when that is already the fused TOTAL (HF / GGUF DeepSeek: one fused MLP) or n * sI when it is per expert (indexed shared experts); the LOADED layer decides which, in each model's admission / kernel shape check
+                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: > 0 } fg && w.InputDim == cfg.HiddenSize && (w.OutputDim == fg.SharedExpertIntermediateSize || w.OutputDim == fg.NumSharedExperts * fg.SharedExpertIntermediateSize);
+                return true;
+            case "mlp.shared_experts.down_proj":
+                ok = cfg.Moe is { SharedExpertIntermediateSize: > 0, NumSharedExperts: > 0 } fd && (w.InputDim == fd.SharedExpertIntermediateSize || w.InputDim == fd.NumSharedExperts * fd.SharedExpertIntermediateSize) && w.OutputDim == cfg.HiddenSize;
+                return true;
+            default:
+                return false;
+        }
     }
 
     private static bool TryValidatePerExpertMoeProjection(
@@ -441,6 +578,11 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
 
         lock (_lock)
         {
+            if (Volatile.Read(ref _disposed))
+            {
+                if (aTransposed != 0) NativeMemory.AlignedFree((void*)aTransposed);   // it would never be freed: the adapter's buffers are gone
+                ThrowIfDisposed();
+            }
             if (!_layers.TryGetValue(key, out var w)) return 0;
             if (w.ATransposedHandle != 0)
             {
@@ -457,11 +599,21 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
         }
     }
 
+    /// <summary>True once <see cref="Dispose"/> ran: every accessor of the factors then throws <see cref="ObjectDisposedException"/>.</summary>
+    public bool IsDisposed => Volatile.Read(ref _disposed);
+
+    private void ThrowIfDisposed()
+    {
+        if (Volatile.Read(ref _disposed))
+            throw new ObjectDisposedException(nameof(LoraAdapter),
+                $"LoRA adapter '{Name}' was disposed (unloaded); a forward that still carries it must fail rather than run the base model (#2143).");
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {
         if (_disposed) return;
-        _disposed = true;
+        Volatile.Write(ref _disposed, true);
         lock (_lock)
         {
             foreach (var w in _layers.Values)
@@ -469,6 +621,7 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                 if (w.AHandle != 0) NativeMemory.AlignedFree((void*)w.AHandle);
                 if (w.BHandle != 0) NativeMemory.AlignedFree((void*)w.BHandle);
                 if (w.ATransposedHandle != 0) NativeMemory.AlignedFree((void*)w.ATransposedHandle);
+                if (w.MagnitudeHandle != 0) NativeMemory.AlignedFree((void*)w.MagnitudeHandle);
             }
             _layers.Clear();
 
@@ -479,6 +632,7 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                     if (w.AHandle != 0) NativeMemory.AlignedFree((void*)w.AHandle);
                     if (w.BHandle != 0) NativeMemory.AlignedFree((void*)w.BHandle);
                     if (w.ATransposedHandle != 0) NativeMemory.AlignedFree((void*)w.ATransposedHandle);
+                    if (w.MagnitudeHandle != 0) NativeMemory.AlignedFree((void*)w.MagnitudeHandle);
                 }
                 _regionLayers.Clear();
             }

@@ -114,3 +114,22 @@ faults). `DOTLLM_VK_Q4E_PREFETCH=0` disables it for A/B. Item 3 (prefetching chu
    `Gather` later; `historyAfterThisChunk` is `Qwen4ExpPle.AdvanceHistory` over the current history.
 4. MTP verification passes: the draft tokens are known before verify, so `BeginPrefetch` on the verify batch hides the (cold) rows of
    the speculative positions the same way.
+
+## The branch on the device (#2239): host get_rows, device does the rest
+
+Like llama.cpp's "host get_rows before the graph": the hash depends only on token ids, so the HOST hashes them before the forward and copies only the needed table
+rows, still PACKED (IQ4_NL / F16 / BF16 / F32; no dequant), out of the GGUF mapping in place (`Qwen4ExpPleBranch.GatherRawRows`). Those rows go up with the forward and the
+device does everything else inside the command buffer / stream: row decode (`q4e_ple_gather`), both projections, norms + gate (`q4e_ple_apply_a`), the dilated conv and
+residual add (`q4e_ple_apply_b`) and the conv-history advance (`q4e_ple_hist`). No table residency (nothing uploaded, nothing pinned), no download, no mid-forward host step.
+
+- **Bounce (rule 3)**: the only PLE host-to-device traffic is the gathered packed rows, `numHeads * rowBytes` per token = **1152 B per token** on Qwen4-35B-A3B (16 heads x
+  72 B IQ4_NL): 590 KB at pp512, 1.2 KB at decode, against a 10.73 GiB table.
+- State: the host keeps the hash window authoritative; the conv history is device state (a ping-pong pair of `[9, hc*hidden]` per sequence, F32 by default); a speculative rollback re-derives it from
+  the pre-verify buffer and the verify forward's conv inputs (Vulkan) / the checkpoint (CUDA).
+- Switches: both backends default ON; Vulkan `DOTLLM_VK_Q4E_PLE_DEVICE=0` and CUDA `DOTLLM_CUDA_Q4E_PLE_DEVICE=0` opt out (the host branch stays the reference arm). A sequence picks
+  its branch at its first forward. A table type without a device row decoder (Q8_0, FP8 Edge0) keeps the host branch and logs why.
+- Conv-input / history storage: **F32 on both backends** (James 2026-12-07, a precision-rule-1 exception, [PRECISION.md E23](PRECISION.md); +16 KB per row over BF16). Vulkan opt-ins `DOTLLM_VK_Q4E_PLE_CONV=bf16|f16|q8` size the buffers narrow at startup. CUDA gathered rows and key / value projections stay F16.
+- Not bit-identical to the host branch (reduction order, `exp`; on CUDA also the F16 gathered rows and key / value projections); gated on the qwen4exp KL tests and a unit parity gate with a tolerance scaling with
+  the reduction length (`VulkanQwen4ExpPleDeviceTests`, `CudaQwen4ExpPleDeviceTests`) whose mutants (window off by one, wrong hash multiplier, wrong head row, a window that never
+  advances) all die.
+- The remaining greedy plain-vs-verify divergence (3/4 prompts vs the host branch's 2/4) is reduction-order drift of the device arithmetic digitised by the downstream Q8 activations, not storage; F32 restored the LoRA cross-device error to the host level (1.02e-4).
