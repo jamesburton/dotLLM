@@ -29,15 +29,15 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
 
     /// <summary>Bytes per token of the K/V + indexer caches in the current K/V format (what the load log and the server's context line report).</summary>
     public static long KvBytesPerToken(ModelConfig config)
-        => Qwen4ExpResidencyPlan.ContextBytes(config, 4096, KvElementBytes(EffectiveKvStorage), IndexerRawF16) / 4096;   // 4096: amortises the pooled keys' +1 block
+        => Qwen4ExpResidencyPlan.ContextBytes(config, 4096, KvElementBytes(EffectiveKvStorage)) / 4096;   // 4096: amortises the pooled keys' +1 block
 
     /// <summary>As <see cref="KvBytesPerToken(ModelConfig)"/> for an explicit K/V format (a model configured per instance, #2299).</summary>
     public static long KvBytesPerToken(ModelConfig config, VulkanKvStorage storage)
-        => Qwen4ExpResidencyPlan.ContextBytes(config, 4096, KvElementBytes(storage), IndexerRawF16) / 4096;
+        => Qwen4ExpResidencyPlan.ContextBytes(config, 4096, KvElementBytes(storage)) / 4096;
 
     /// <summary>As <see cref="KvBytesPerToken(ModelConfig, VulkanKvStorage)"/>, with the TurboQuant layout for <see cref="VulkanKvStorage.Tq"/> (#2299).</summary>
     internal static long KvBytesPerToken(ModelConfig config, VulkanKvStorage storage, DotLLM.Core.Attention.TurboQuantLayout? tq)
-        => Qwen4ExpResidencyPlan.ContextBytes(config, 4096, KvElementBytes(storage, tq), IndexerRawF16) / 4096;
+        => Qwen4ExpResidencyPlan.ContextBytes(config, 4096, KvElementBytes(storage, tq)) / 4096;
 
     /// <summary>The capacity granule: the fit search rounds to multiples of this many tokens.</summary>
     internal const int CapacityGranule = 256;
@@ -111,12 +111,6 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
         VulkanKvStorage.Q8_0 => (double)VulkanKvStorageExtensions.Q8BlockBytes / VulkanKvStorageExtensions.Q8BlockElements,
         _ => throw new NotSupportedException($"qwen4exp K/V format {storage}"),
     };
-
-    /// <summary>
-    /// Store the indexer's raw (pre-pooling) keys as F16 (<c>DOTLLM_VK_QWEN4EXP_IDX_F16=1</c>): 2 of the ~6 KiB per token the indexer holds. The pooled
-    /// block keys, which the scorer reads, stay F32. Off by default.
-    /// </summary>
-    public static bool IndexerRawF16 { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_QWEN4EXP_IDX_F16") == "1";
 
     /// <summary>
     /// Grow the K/V and indexer caches on demand instead of allocating the whole capacity per sequence (issue #437). On by default;
@@ -245,7 +239,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
         Qwen4ExpResidencyPlan MakePlan(int capacity)
         {
             var p = Qwen4ExpResidencyPlan.Create(tensors, config, residentCapacity, capacity, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes,
-                integerDot: device.HasIntegerDotProduct, kvElementBytes: KvElementBytes(kvFormat, planTq), rawKeysF16: IndexerRawF16, expertSlots: slots);
+                integerDot: device.HasIntegerDotProduct, kvElementBytes: KvElementBytes(kvFormat, planTq), expertSlots: slots);
             if (edge0Pack is not null)
             {
                 // The skeleton table has no experts, D/U or n-gram table: add what the pack uploads (banks, BF16 router, D, U) and the host-only FP8 table.

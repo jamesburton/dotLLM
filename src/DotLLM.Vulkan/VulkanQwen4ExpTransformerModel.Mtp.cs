@@ -460,7 +460,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
         // `live`; the old estimate added a flat 1 GiB for it again (and KV at full capacity without the indexer), which alone made the 79 GiB
         // UD-Q4_K_XL decline a head that measured +2.08 GiB in total.
         double kvBytesPerElement = KvElementBytes(InstanceKvStorage, _tqConst?.Layout);
-        long context = Qwen4ExpResidencyPlan.ContextBytes(Config, _kvCapacity, kvBytesPerElement, IndexerRawF16);
+        long context = Qwen4ExpResidencyPlan.ContextBytes(Config, _kvCapacity, kvBytesPerElement);
         // the head's own one-layer K/V (CreateMtpState): the trunk's TurboQuant codec, F16 (D6, PRECISION.md Q9), or F32 only for an explicit F32 baseline
         double headElemBytes = _tqConst is not null ? KvElementBytes(VulkanKvStorage.Tq, _tqConst.Layout) : InstanceKvStorage == VulkanKvStorage.F32 ? 4.0 : 2.0;
         long headKv = (long)(2.0 * _kvCapacity * Config.NumKvHeads * Config.HeadDim * headElemBytes);
@@ -630,6 +630,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     {
         if (!SupportsRecurrentRowSnapshots)
             throw new NotSupportedException("The GDN snapshot scan kernel is unavailable (SupportsRecurrentRowSnapshots=false).");
+        if (tokenIds.Length > VulkanQwen4ExpIndexerState.MaxRowRestoreRows(_q4.IndexerBlockSize))
+            throw new NotSupportedException($"A row-snapshot verify forward of {tokenIds.Length} rows exceeds the {VulkanQwen4ExpIndexerState.MaxRowRestoreRows(_q4.IndexerBlockSize)} rows whose indexer tail the raw-key ring can restore (#2306).");
         SnapshotForwards++;
         return ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly: false, mtp: RequireMtpState(mtpState),
                            snapRows: Math.Max(tokenIds.Length - 1, 0), allRows: true);

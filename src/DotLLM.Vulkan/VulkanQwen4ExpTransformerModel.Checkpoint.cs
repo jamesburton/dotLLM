@@ -17,8 +17,8 @@ namespace DotLLM.Vulkan;
 /// (#2239, <c>PleOnDevice</c>) the conv history lives in <c>PleDev</c> (a ping-pong pair; the host conv history is stale by design), so the live buffer is also copied
 /// device to device into a pooled spare, and the choice (<c>PleOnDevice</c>, format, zero-fill flag) is restored with it.</item>
 /// <item>The sequence length <c>state.Length</c>: the forward refuses <c>positions[0] != state.Length</c>, so a replay after a rollback needs it restored.</item>
-/// <item>The QSA indexer keys and pooled blocks: position-addressed (a pooled block is a pure function of raw rows, re-derived when its last row is rewritten), so the restored
-/// length IS the rollback; nothing is copied.</item>
+/// <item>The QSA indexer: pooled blocks are position-addressed (a pure function of raw rows, re-derived when their last row is rewritten), so the restored length IS their
+/// rollback; the raw-key ring (the tail block's rows, #2306) is overwritten by later forwards, so the checkpoint copies it (~320 KiB) and the restore writes it back.</item>
 /// <item>The engine KV rows: the caller's <c>IKvCache.Rollback</c>.</item>
 /// <item>The MTP head's K/V: not touched by a forward that carries no MTP state, and the MTP loop has its own row-snapshot rollback.</item>
 /// </list>
@@ -38,6 +38,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
         SkipPle,
         /// <summary>Does not restore the sequence length.</summary>
         SkipLength,
+        /// <summary>Does not restore the QSA indexer's raw-key ring (the tail block's rows, #2306).</summary>
+        SkipIndexerRing,
         /// <summary>Restores nothing (the whole restore is a no-op).</summary>
         SkipAll,
     }
@@ -67,6 +69,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
         public bool PleNeedsZero { get; } = pleNeedsZero;
         /// <summary>Copy of the live device PLE conv history, or null when the sequence does not run PLE on the device.</summary>
         public VulkanDevice.Buffer? PleHist { get; } = pleHist;
+        /// <summary>Copy of the indexer's raw-key ring (the tail block's rows, #2306), or null when the sequence had no indexer state yet.</summary>
+        public VulkanDevice.Buffer? RingSnapshot { get; set; }
 
         private VulkanGdnStateCache? _gdn = gdn;
         public VulkanGdnStateCache Gdn => _gdn ?? throw new ObjectDisposedException(nameof(Q4Checkpoint));
@@ -76,6 +80,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
         public void Dispose()
         {
             Ple?.Dispose();
+            RingSnapshot?.Dispose();
             if (PleHist is { } h && (owner._disposed || Interlocked.CompareExchange(ref owner._sparePleHistCheckpoint, h, null) is not null)) h.Dispose();
             var g = Interlocked.Exchange(ref _gdn, null);
             if (g is null) return;
@@ -107,7 +112,13 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
             if (spare is not null && !ReferenceEquals(spare, hist)) spare.Dispose();
             CopyPleHist(pd.Live, hist, pd.Live.Size);
         }
-        return new Q4Checkpoint(this, snapshot, ple, st.Length, st.PleOnDevice, st.PleDev?.Fmt ?? default, st.PleDev?.NeedsZero ?? true, hist);
+        var cpt = new Q4Checkpoint(this, snapshot, ple, st.Length, st.PleOnDevice, st.PleDev?.Fmt ?? default, st.PleDev?.NeedsZero ?? true, hist);
+        if (st.IndexerIfCreated is { } ix && st.Length > 0)
+        {
+            cpt.RingSnapshot = ix.AllocateRingSnapshot();   // the tail block's raw rows: later forwards overwrite their ring slots
+            ix.CopyRingTo(cpt.RingSnapshot);
+        }
+        return cpt;
     }
 
     /// <inheritdoc/>
@@ -136,6 +147,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
                 else pd.NeedsZero = true;   // checkpoint predates the first device-PLE forward: the next sequence start zero-fills both buffers
             }
         }
+        if (cp.RingSnapshot is { } ring && st.IndexerIfCreated is { } ix && mutant != CheckpointMutant.SkipIndexerRing) ix.CopyRingFrom(ring);
         if (mutant != CheckpointMutant.SkipLength) st.Length = cp.Length;
     }
 
