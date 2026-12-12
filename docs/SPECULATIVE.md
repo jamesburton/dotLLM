@@ -414,6 +414,9 @@ Ternary-Bonsai-2-2B PQ2_0 (`qwen35` hybrid, `--no-mtp`) was token-identical but 
 replay) vs ~57–90 at K=8 and ~88–191 at K=4, noisy host. The verify is eager and a rejection restores + replays the GDN
 state, which a 2B model's ~5 ms step cannot amortise. An adaptive gate (as for MTP) is the follow-up.
 
+
+**Sessions (#2317).** `GenerationSession` runs the same lookup inside `GenerateUntilBoundaryAsync` (`CreateSession(..., promptLookup:)`), seeded from the full committed history including observation tokens, with the constraint advanced only over accepted tokens. See [GENERATION_SESSION.md](GENERATION_SESSION.md#prompt-lookup-in-a-session-2317).
+
 **Not yet**: combining with a draft model / MTP / DFlash (azllm's lookup-first chain under the tree root); an adaptive gate;
 all-row logits for the dense CUDA verify; a per-request server switch.
 

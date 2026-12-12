@@ -71,7 +71,7 @@ public sealed record CacheProvenanceTag
     /// <summary>
     /// Content digest (<see cref="DotLLM.Core.Identity.ModifierSetDigest.OfLora"/>) of the runtime LoRA adapter the state is built with; empty
     /// (the default) when none (#2143). Unlike the opaque <see cref="ActiveModifiersDigest"/> the engine checks this one:
-    /// <see cref="TextGenerator.CreateSession(Core.Configuration.InferenceOptions, CacheProvenanceTag, Func{CacheProvenanceTag}?, int, long, DotLLM.Core.Lora.ILoraAdapter?)"/>
+    /// <see cref="TextGenerator.CreateSession(Core.Configuration.InferenceOptions, CacheProvenanceTag, Func{CacheProvenanceTag}?, int, long, DotLLM.Core.Lora.ILoraAdapter?, PromptLookupOptions?)"/>
     /// refuses a tag whose digest is not that of the adapter the session's forwards apply. Set it with <see cref="WithLora"/>.
     /// </summary>
     public string LoraDigest
