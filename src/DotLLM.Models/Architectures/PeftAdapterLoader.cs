@@ -720,14 +720,6 @@ public static unsafe partial class PeftAdapterLoader
                 }
             }
 
-            if (useDora && GdnValueHeadLayout.IsGdnSite(proj))
-            {
-                System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)aHandle);
-                System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)bHandle);
-                throw new NotSupportedException(
-                    $"PEFT adapter: DoRA on the Gated-DeltaNet site '{proj}' (layer {layer}) is not supported: its magnitude vector indexes the output rows that the HF-grouped to GGUF-tiled value-head permutation reorders, "
-                    + "and the permutation is not applied to the magnitude. Load a plain-LoRA adapter, or leave the GDN sites out of the DoRA targets.");
-            }
             if (gdnKeys.Contains((layer, proj, region)) && GdnValueHeadLayout.IsGdnSite(proj))
             {
                 // A DoRA magnitude vector m is per output row: for the value-head-permuted sites it would need the same permutation. Refused by name instead of loading it unpermuted.
