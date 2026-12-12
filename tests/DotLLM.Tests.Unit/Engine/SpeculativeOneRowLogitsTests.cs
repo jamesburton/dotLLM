@@ -32,7 +32,7 @@ public sealed class SpeculativeOneRowLogitsTests
         var output = new int[8];
         var decoder = new SpeculativeDecoder(greedy: true, seed: 1);
 
-        var ex = Assert.Throws<InvalidOperationException>(() => decoder.DraftAndVerify(
+        var ex = Assert.Throws<NotSupportedException>(() => decoder.DraftAndVerify(
             target, draft, kvT, kvD, new SamplerPipeline(new InferenceOptions { Temperature = 0f }),
             [1], null, 0, V, V, 3, output));
 

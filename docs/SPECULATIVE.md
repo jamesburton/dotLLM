@@ -334,6 +334,12 @@ state checkpoint, a request with a LoRA adapter on a target that does not claim 
 an FP16 window (`--cache-window`; rows that left the window cannot be restored), and a target that declares
 `IModel.SpeculationBlocker`, which dense CUDA does (below; with or without an adapter). Each decodes plain and says why.
 
+**Verify never reads past the logits it was given** (#2315). Every verify round (draft model, prompt lookup, planned drafts) asks the target
+for a row per forwarded token (`TrySetAllRowLogitsLimit`), forwards with `lastTokenLogitsOnly: false`, and checks the returned tensor holds
+`rows x vocab` elements. A target that cannot widen is refused before the forward; one that returns fewer rows than it declared (a host
+declaring the `int.MaxValue` default but returning the last row only) is refused after it, with the target and draft KV-caches rolled back to
+the round's start and any recurrent checkpoint restored (not replayed: nothing was accepted). Both refusals are `NotSupportedException`.
+
 ### Dense CUDA: off by default (#2085)
 
 `CudaTransformerModel` can return a logit row per token (up to 8), but on an RTX 3060 speculation on it changed greedy
