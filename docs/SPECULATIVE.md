@@ -334,6 +334,12 @@ state checkpoint, a request with a LoRA adapter on a target that does not claim 
 an FP16 window (`--cache-window`; rows that left the window cannot be restored), and a target that declares
 `IModel.SpeculationBlocker`, which dense CUDA does (below; with or without an adapter). Each decodes plain and says why.
 
+**Verify never reads past the logits it was given** (#2315). Every verify round (draft model, prompt lookup, planned drafts) asks the target
+for a row per forwarded token (`TrySetAllRowLogitsLimit`), forwards with `lastTokenLogitsOnly: false`, and checks the returned tensor holds
+`rows x vocab` elements. A target that cannot widen is refused before the forward; one that returns fewer rows than it declared (a host
+declaring the `int.MaxValue` default but returning the last row only) is refused after it, with the target and draft KV-caches rolled back to
+the round's start and any recurrent checkpoint restored (not replayed: nothing was accepted). Both refusals are `NotSupportedException`.
+
 ### Dense CUDA: off by default (#2085)
 
 `CudaTransformerModel` can return a logit row per token (up to 8), but on an RTX 3060 speculation on it changed greedy
@@ -407,6 +413,9 @@ A story prompt (prose, little copying): plain 53.6–54.8, K=5 67.5–71.8 (0.69
 Ternary-Bonsai-2-2B PQ2_0 (`qwen35` hybrid, `--no-mtp`) was token-identical but a **net loss**: plain ~186–191 tok/s (graph
 replay) vs ~57–90 at K=8 and ~88–191 at K=4, noisy host. The verify is eager and a rejection restores + replays the GDN
 state, which a 2B model's ~5 ms step cannot amortise. An adaptive gate (as for MTP) is the follow-up.
+
+
+**Sessions (#2317).** `GenerationSession` runs the same lookup inside `GenerateUntilBoundaryAsync` (`CreateSession(..., promptLookup:)`), seeded from the full committed history including observation tokens, with the constraint advanced only over accepted tokens. See [GENERATION_SESSION.md](GENERATION_SESSION.md#prompt-lookup-in-a-session-2317).
 
 **Not yet**: combining with a draft model / MTP / DFlash (azllm's lookup-first chain under the tree root); an adaptive gate;
 all-row logits for the dense CUDA verify; a per-request server switch.

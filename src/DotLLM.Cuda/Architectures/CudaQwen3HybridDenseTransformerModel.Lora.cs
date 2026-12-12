@@ -27,6 +27,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
         ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly)
     {
+        if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();   // #2143: on this model's thread, before anything of this forward is enqueued
         if (adapter is null) return ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState);
         // The whole-model forward validates (single-slot memo); only the split host's head window skips it (ForwardHead, admitted by the host).
         ValidateLoraAdapter(adapter);
@@ -68,6 +69,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         if (!_kernels.HasLoraDeltaF16)
             throw new NotSupportedException("CUDA Qwen3.5 hybrid: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
         if (!_loraReleasedRoots.IsEmpty) DrainReleasedHeadLora();
+        if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();
         // No ValidateLoraAdapter here: the split host admitted this window (ValidateHeadAdapter, cached per adapter), and the head's single-slot validation cache
         // would re-walk the adapter on every step of interleaved requests with different adapters (#2152 review item 5).
         if (!ReferenceEquals(_loraWeights?.Source, adapter))
@@ -86,6 +88,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
             _loraWeights = staged;
             DeviceAllocEpoch++;   // a graph captured ahead baked the old factor pointers
             old?.Dispose();
+            _loraReleased?.Watch(adapter);   // #2143: freed when the registry releases it
         }
         long needBytes = (long)rows * adapter.Rank * (LoraTmpBf16 ? sizeof(ushort) : sizeof(float));
         if (_loraTmp == 0 || _loraTmpBytes < needBytes)
@@ -97,6 +100,32 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
             DeviceAllocEpoch++;                // a graph captured ahead baked the old tmp pointer
             CudaDriverApi.cuMemAlloc_v2(out _loraTmp, (nuint)needBytes).ThrowOnError();
             _loraTmpBytes = needBytes;
+        }
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>#2143: frees what this model staged for adapters the registry released; called by the server under the model's gate when an adapter goes,
+    /// so an idle model (or one serving only base requests) does not hold a deleted adapter's device memory.</remarks>
+    public void DrainReleasedLoraAdapters() { if (_loraReleased is { IsEmpty: false }) DrainReleasedLora(); }
+
+    /// <summary>The base forwards' drain: only outside an adapter forward (which drained at its own start, before staging its adapter).</summary>
+    private void DrainReleasedLoraOnBasePath() { if (_loraReleased is { IsEmpty: false } && _lora is null) DrainReleasedLora(); }
+
+    // Adapters the registry released (#2143): their staged factors are freed at this model's next forward, on its own thread (LoraAdapterLifetime).
+    private readonly LoraReleaseInbox _loraReleased = new();
+
+    private void DrainReleasedLora()
+    {
+        while (_loraReleased is not null && _loraReleased.TryTake(out var released))
+        {
+            if (DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_loraValidated, released)) _loraValidated = null;
+            if (_loraWeights is not null && DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_loraWeights.Source, released))
+            {
+                _context.MakeCurrent();
+                DeviceAllocEpoch++;   // a graph captured ahead baked these factor pointers
+                _loraWeights.Dispose();
+                _loraWeights = null;
+            }
         }
     }
 

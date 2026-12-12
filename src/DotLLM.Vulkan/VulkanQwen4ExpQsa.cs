@@ -355,7 +355,7 @@ internal sealed class VulkanQwen4ExpQsa : IQ4AttentionHook, IDisposable
             && _k.DenseFlashSupported(kvStorage, Qwen4ExpQsaKernels.DenseFlash))
         {
             KernelSupport.ComputeToComputeBarrier(cmd);
-            _k.RecordDenseFlash(cmd, st.Q, kSrc, vSrc, st.AttnOutput, 0, seqLen, first, _attnHeads, _kvHeads, _headDim, kvStorage, Qwen4ExpQsaKernels.DenseFlash);
+            _k.RecordDenseFlash(cmd, st.Q, kSrc, vSrc, st.AttnOutput, 0, seqLen, first, _attnHeads, _kvHeads, _headDim, kvStorage, Qwen4ExpQsaKernels.DenseFlash, tq);
             KernelSupport.ComputeToComputeBarrier(cmd);
             _core.Q4Stage("ar_dense_flash");
             return true;

@@ -20,6 +20,21 @@ public sealed class GenerationSessionCudaTests : GenerationSessionBackendSuite
         return GenerationSessionFixture.Create(family, headDim, SessionBackend.Cuda);
     }
 
+
+    /// <summary>
+    /// Dense CUDA declares speculation off (#2085: its verify rows differ from one-token decode). An explicit session lookup is refused with that reason
+    /// Skipped when <c>DOTLLM_CUDA_SPECULATION=1</c> opted in (then the shared oracle test exercises the multi-row path).
+    /// </summary>
+    [SkippableFact]
+    public void DenseCuda_ExplicitPromptLookup_IsRefusedByDefault()
+    {
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_CUDA_SPECULATION") == "1", "speculation was opted in");
+        using var fx = Open(GenerationSessionFixture.Llama);
+        var ex = Assert.Throws<NotSupportedException>(() => fx.NewGenerator().CreateSession(
+            GenerationSessionFixture.Greedy(), GenerationSessionFixture.Tag(), promptLookup: DotLLM.Engine.PromptLookupOptions.Create(4, 3)));
+        Assert.Contains("#2085", ex.Message);
+    }
+
     private static bool IsCudaDriverPresent()
     {
         string lib = OperatingSystem.IsWindows() ? "nvcuda.dll" : "libcuda.so.1";

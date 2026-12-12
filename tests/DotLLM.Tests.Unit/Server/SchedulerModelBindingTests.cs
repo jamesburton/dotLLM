@@ -495,14 +495,19 @@ public sealed class SchedulerModelBindingTests : IAsyncLifetime
         var x = Stash("model-x");
         await Activate("model-x");
         var binding = await _state!.BindSchedulerAsync("model-x", CancellationToken.None);
+        int released = 0;
+        var lease = new DotLLM.Core.Lora.LoraAdapterLease(StubAdapter(), () => released++);
         var source = ServerState.SchedulerStream(_state, binding!.Scheduler, new Microsoft.AspNetCore.Http.DefaultHttpContext(),
-            [3, 4, 5], new InferenceOptions { MaxTokens = 4 }, binding.ModelId, StubAdapter());
+            [3, 4, 5], new InferenceOptions { MaxTokens = 4 }, binding.ModelId, lease);
 
         await Assert.ThrowsAsync<DotLLM.Core.Lora.LoraNotSupportedException>(async () =>
         {
             await foreach (var _ in source(CancellationToken.None)) { }
         });
         Assert.Equal(0, x.Model.Forwards);
+        // The scheduler's own lease, taken at Submit, was released by the refusal: the handler's is now the only hold (#2143).
+        lease.Dispose();
+        Assert.Equal(1, released);
     }
 
     /// <summary>The pipeline maps the refusal the scheduler throws (non-streaming: before the response starts) to a 400 with the stable code, on the OpenAI and the Messages surfaces.</summary>
