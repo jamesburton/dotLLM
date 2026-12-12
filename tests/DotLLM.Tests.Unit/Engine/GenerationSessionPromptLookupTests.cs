@@ -226,8 +226,8 @@ public sealed class GenerationSessionPromptLookupTests : IClassFixture<TinyQwen>
         await s.PrefillAsync(new[] { 1, 2, 3, 4, 6, 8, 10, 12 });
         await s.GenerateUntilBoundaryAsync(new StopAfter(6));   // builds the index over 14 tokens
         s.RollbackTo(10);
-        await s.AppendObservationTokensAsync(Periodic);          // history is now 18 tokens, 8 of them new
-        Assert.Equal([22, 20, 21, 22], s.PeekLookupDraftsForTest(4));
+        await s.AppendObservationTokensAsync(new[] { 20, 21, 30, 31, 32, 33, 34, 20, 21 });   // history is 19 tokens, 9 new: the repeated pair opens it
+        Assert.Equal([30, 31, 32, 33], s.PeekLookupDraftsForTest(4));
     }
 
     // ── the constraint is never run ahead of acceptance ──────────────────────────────────────────────────────────────────────────────────
