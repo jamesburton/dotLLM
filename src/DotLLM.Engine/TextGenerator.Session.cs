@@ -45,7 +45,7 @@ public sealed partial class TextGenerator
     /// configured <c>promptLookup</c>, used only where the session can run it and otherwise ignored (decoding plain); an explicit value the session cannot honour throws
     /// <see cref="NotSupportedException"/> instead. Lookup is greedy-only: <see cref="InferenceOptions.Temperature"/> above 0 (or any stateful sampler feature: penalties, DRY, logit bias, custom processors, thinking budget) decodes
     /// single-token, explicit or not. Never supported (explicit throws): a model with per-sequence recurrent state, a target that returns only the last logit row, a
-    /// <see cref="SpeculationSupport.RequestBlocker"/> case. Output is token-for-token the plain greedy session's.</param>
+    /// <see cref="SpeculationSupport.RequestBlocker"/> case. Output is the plain greedy session's token for token, up to batch-versus-single forward numerics: a multi-row verify forward and a one-token decode can differ in the last ULPs, so a near-tie can flip a token (see #2085).</param>
     /// <exception cref="ArgumentException">The tag's <see cref="CacheProvenanceTag.LoraDigest"/> is not the digest of the adapter the session applies.</exception>
     /// <exception cref="NotSupportedException">An explicit <paramref name="promptLookup"/> the session cannot run (see above).</exception>
     public GenerationSession CreateSession(InferenceOptions options, CacheProvenanceTag provenanceTag,

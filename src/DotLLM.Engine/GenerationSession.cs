@@ -106,6 +106,7 @@ public sealed class GenerationSession : IAsyncDisposable
     private int[] _specDrafts = [];
     private readonly PrefixView _verifyView;
     private long _lookupRounds, _lookupDrafted, _lookupAccepted;
+    private int _growRefusedAt = int.MaxValue;   // smallest KV length whose growth was refused during a lookup round; reset by RollbackTo
 
     /// <summary>The prompt-lookup settings this session runs, or null when it decodes single-token (none requested, sampling not greedy, or not supported).</summary>
     public PromptLookupOptions? PromptLookup => _lookup;
@@ -394,7 +395,15 @@ public sealed class GenerationSession : IAsyncDisposable
                     stopped = false;
                     var opts = _lookup!;
                     int k = Math.Min(Math.Min(opts.DraftTokens, max - generated.Count), _model.MaxAllRowLogitsLength - 1);
-                    if (k > 0 && !EnsureCapacity(tokenPos + 1 + k)) k = Math.Min(k, _kv.MaxLength - tokenPos - 1);
+                    if (k > 0 && tokenPos + 1 + k > _kv.MaxLength)
+                    {
+                        // Growth refused once below the ceiling is not retried every round (it would re-run the admission and re-trace each time): latched until a rollback.
+                        if (tokenPos + 1 + k >= _growRefusedAt || !EnsureCapacity(tokenPos + 1 + k))
+                        {
+                            _growRefusedAt = Math.Min(_growRefusedAt, tokenPos + 1 + k);
+                            k = Math.Min(k, _kv.MaxLength - tokenPos - 1);
+                        }
+                    }
                     if (k <= 0) return false;
                     PromptLookupDrafter drafter = SyncDrafter();
                     drafter.Append(t0);
@@ -451,6 +460,9 @@ public sealed class GenerationSession : IAsyncDisposable
                             AdvanceSampled(t0, tokenPos);
                             for (int i = 0; i < n; i++)
                             {
+                                // Plain decoding checks this before every sample: a satisfied constraint that permits only EOS ends the segment ConstraintComplete, never "Stop" on an EOS draft.
+                                if (_constraint is not null && _owner.ConstraintIsTerminal(_constraint))
+                                { finish = FinishReason.ConstraintComplete; stopped = true; break; }
                                 CopyRow(logits, i, _vocab, _sampleScratch);
                                 if (_constraint is not null)
                                     TokenMaskApplier.Apply(_sampleScratch, _constraint.GetAllowedTokens());
@@ -672,6 +684,7 @@ public sealed class GenerationSession : IAsyncDisposable
                 throw new NotSupportedException(refusal);
             if (tokenPosition == _position && !(_faulted && tokenPosition == 0)) return;
             InvalidateDrafter();   // the n-gram index mirrors history that is about to be cut (#2317)
+            _growRefusedAt = int.MaxValue;
 
             if (tokenPosition == 0)
             {

@@ -30,26 +30,27 @@ public sealed class GenerationSessionPromptLookupTests : IClassFixture<TinyQwen>
 
     private static IKvCache Kv(ModelConfig cfg, int size) => new SimpleKvCache(KvGeometry.FromConfig(cfg, false), size);
 
-    private TextGenerator Gen(IModel? model = null, PromptLookupOptions? inherited = null)
-        => new(model ?? _tiny.Model, new Ids(), Kv, promptLookup: inherited);
+    private TextGenerator Gen(IModel? model = null, PromptLookupOptions? inherited = null, ITokenizer? tokenizer = null)
+        => new(model ?? _tiny.Model, tokenizer ?? new Ids(), Kv, promptLookup: inherited);
 
     private static PromptLookupOptions Lookup(int draft = 4, int ngram = 3) => PromptLookupOptions.Create(draft, ngram);
 
     /// <summary>Everything observable at a pause that speculation must leave exactly as plain decoding does.</summary>
-    private sealed record Pause(int[] Tokens, FinishReason Finish, int Position, int KvLength, float[] Logits);
+    private sealed record Pause(int[] Tokens, FinishReason Finish, int Position, int KvLength, float[] Logits, string Text = "");
 
     private static async Task<Pause> Segment(GenerationSession s, IStopCondition stop)
     {
         var r = await s.GenerateUntilBoundaryAsync(stop);
         var logits = new float[s.VocabSize];
         s.CopyNextLogits(logits);
-        return new Pause(r.TokenIds.ToArray(), r.FinishReason, s.CurrentPosition, s.KvLength, logits);
+        return new Pause(r.TokenIds.ToArray(), r.FinishReason, s.CurrentPosition, s.KvLength, logits, r.Text);
     }
 
     private static void AssertSamePause(Pause plain, Pause spec, string what)
     {
         Assert.Equal(plain.Tokens, spec.Tokens);
         Assert.Equal(plain.Finish, spec.Finish);
+        Assert.Equal(plain.Text, spec.Text);
         Assert.Equal(plain.Position, spec.Position);
         Assert.Equal(plain.KvLength, spec.KvLength);
         Assert.Equal(spec.Position, spec.KvLength);
@@ -290,6 +291,208 @@ public sealed class GenerationSessionPromptLookupTests : IClassFixture<TinyQwen>
         Assert.True(spec.LookupAcceptedTokens < spec.LookupDraftedTokens, "no draft was rejected under the constraint: the mask path is untested");
     }
 
+    // ── review follow-ups: terminal constraint, EOS suppression, stop strings, forward failure ───────────────────────────────────────────
+
+    /// <summary>Allows exactly <c>seq[i]</c> at step i, then is complete and allows only the EOS id (the "closed JSON object" shape).</summary>
+    private sealed class SeqConstraint(int vocab, int[] seq, int eos) : IDecodingConstraint
+    {
+        private int _i;
+        private bool Allowed(int t) => _i < seq.Length ? t == seq[_i] : t == eos;
+        public void Advance(int tokenId)
+        {
+            if (!Allowed(tokenId)) throw new InvalidOperationException($"token {tokenId} is not allowed at step {_i}");
+            if (_i < seq.Length) _i++;
+        }
+        public TokenMask GetAllowedTokens()
+        {
+            var m = new TokenMask(vocab);
+            for (int t = 0; t < vocab; t++) if (Allowed(t)) m.Allow(t);
+            return m;
+        }
+        public bool IsComplete() => _i >= seq.Length;
+        public IDecodingConstraint Clone() => new SeqConstraint(vocab, seq, eos) { _i = _i };
+        public void Reset() => _i = 0;
+    }
+
+    /// <summary>
+    /// The constraint becomes terminal in the middle of a verified batch and the next draft is the EOS id. Plain decoding checks "terminal" before every sample and ends the
+    /// segment ConstraintComplete; the round must not instead accept the EOS draft and finish Stop.
+    /// </summary>
+    [Fact]
+    public async Task ConstraintBecomingTerminalMidBatch_FinishesConstraintComplete_NotStopOnTheEosDraft()
+    {
+        const int eos = 47;
+        int[] seq = [10, 11, 12];
+        var gen = Gen(tokenizer: new Ids(eos));
+
+        await using var plain = gen.CreateSession(Greedy(200), Tag());
+        await plain.PrefillAsync(Prompt);
+        plain.SetConstraint(new SeqConstraint(TinyQwen.Vocab, seq, eos));
+        var expected = await Segment(plain, new StopAfter(50));
+        Assert.Equal(FinishReason.ConstraintComplete, expected.Finish);
+        Assert.Equal(seq, expected.Tokens);
+
+        await using var spec = gen.CreateSession(Greedy(200), Tag(), promptLookup: Lookup(8, 3));
+        await spec.PrefillAsync(Prompt);
+        spec.SetConstraint(new SeqConstraint(TinyQwen.Vocab, seq, eos));
+        spec.LookupDraftOverrideForTest = (history, drafts) =>
+        {
+            if (history.Length != Prompt.Length + 1 || drafts.Length < 3) return 0;   // the first round only: t0 = 10 was just sampled
+            drafts[0] = 11; drafts[1] = 12; drafts[2] = eos;
+            return 3;
+        };
+        var actual = await Segment(spec, new StopAfter(50));
+        AssertSamePause(expected, actual, "terminal mid-batch");
+        Assert.Equal(2, spec.LookupAcceptedTokens);   // 11 and 12 were accepted in the batch; the EOS draft never was
+        Assert.Equal(1, spec.LookupRounds);
+    }
+
+    /// <summary>The first token of the plain continuation (from index <paramref name="from"/>) that has not occurred earlier in it: a token id to use as EOS that the model really emits.</summary>
+    private static async Task<(int[] Run, int Index)> FindFreshToken(TextGenerator gen, int from)
+    {
+        await using var probe = gen.CreateSession(Greedy(200), Tag());
+        await probe.PrefillAsync(Prompt);
+        int[] run = (await Segment(probe, new StopAfter(60))).Tokens;
+        int idx = Enumerable.Range(from, run.Length - from).First(i => Array.IndexOf(run, run[i]) == i);
+        return (run, idx);
+    }
+
+    /// <summary>
+    /// IgnoreEos / MinTokens under lookup, with a tokenizer whose EOS id is a token the model really emits (the default test tokenizer has EOS -1, which made this inert).
+    /// The control arms prove the suppression changes the plain output; the lookup session must reproduce it exactly.
+    /// </summary>
+    [Theory]
+    [InlineData(false, 0)]   // EOS is honoured: the segment ends on it
+    [InlineData(true, 0)]    // IgnoreEos: the EOS argmax is masked in every verified row
+    [InlineData(false, 1)]   // MinTokens: masked until that many tokens are committed (the value is set relative to the EOS position below)
+    public async Task EosSuppression_IsAppliedToEveryVerifiedRow(bool ignoreEos, int minMode)
+    {
+        var (run, idx) = await FindFreshToken(Gen(), from: 12);
+        int eos = run[idx];
+        var gen = Gen(tokenizer: new Ids(eos));
+        int minTokens = minMode == 0 ? 0 : Prompt.Length + idx + 5;   // suppression stays on for the EOS position and five tokens beyond
+        var options = new InferenceOptions { Temperature = 0f, MaxTokens = 200, IgnoreEos = ignoreEos, MinTokens = minTokens };
+
+        await using var plain = gen.CreateSession(options, Tag());
+        await plain.PrefillAsync(Prompt);
+        var expected = await Segment(plain, new StopAfter(idx + 12));
+
+        await using var spec = gen.CreateSession(options, Tag(), promptLookup: Lookup(8, 3));
+        Assert.NotNull(spec.PromptLookup);
+        await spec.PrefillAsync(Prompt);
+        var actual = await Segment(spec, new StopAfter(idx + 12));
+        AssertSamePause(expected, actual, "EOS suppression");
+
+        if (!ignoreEos && minTokens == 0)
+        {
+            Assert.Equal(FinishReason.Stop, expected.Finish);
+            Assert.Equal(idx, expected.Tokens.Length);        // control: the EOS really ends the plain run, so the suppressed arms below differ from it
+        }
+        else
+        {
+            Assert.True(expected.Tokens.Length > idx, "control: with EOS suppressed the run must pass the EOS position");
+            Assert.NotEqual(eos, expected.Tokens[idx]);
+        }
+        Assert.True(spec.LookupAcceptedTokens > 0, "no draft was accepted");
+    }
+
+    /// <summary>A stop string completed by a draft token inside a batch: the segment ends there, the token is kept, the text is trimmed, the pause is plain decoding's.</summary>
+    [Fact]
+    public async Task StopString_LandingMidBatch_PausesWherePlainDecodingDoes()
+    {
+        var gen = Gen();
+        var (run, _) = await FindFreshToken(gen, from: 8);
+        var ids = new Ids();
+        string Text(IEnumerable<int> t) => ids.Decode(t.ToArray());
+        // a two-token string whose first occurrence in the concatenated plain text ends at that pair
+        int at = Enumerable.Range(8, run.Length - 9).First(i => Text(run).IndexOf(Text(run[i..(i + 2)]), StringComparison.Ordinal) == (i == 0 ? 0 : Text(run[..i]).Length + 1));   // the "," between tokens
+        string stop = Text(run[at..(at + 2)]);
+        var options = new InferenceOptions { Temperature = 0f, MaxTokens = 200, IgnoreEos = true, StopSequences = [stop] };
+
+        await using var plain = gen.CreateSession(options, Tag());
+        await plain.PrefillAsync(Prompt);
+        var expected = await Segment(plain, new StopAfter(100));
+        Assert.Equal(FinishReason.Stop, expected.Finish);
+        Assert.Equal(at + 2, expected.Tokens.Length);   // control: the stop string really ends the plain run, token kept
+
+        await using var spec = gen.CreateSession(options, Tag(), promptLookup: Lookup(8, 3));
+        await spec.PrefillAsync(Prompt);
+        var actual = await Segment(spec, new StopAfter(100));
+        AssertSamePause(expected, actual, "stop string");
+        Assert.True(spec.LookupAcceptedTokens > 0, "no draft was accepted before the stop string");
+    }
+
+    private sealed class RestoredFailure : Exception, IForwardStateRestored { public RestoredFailure() : base("injected, state restored") { } }
+
+    /// <summary>Forwards to the real model and, once armed, fails the next multi-row (verify) forward: after running it (state NOT restored) or before touching anything (state restored).</summary>
+    private sealed class Tripwire(IModel inner, bool restored) : IModel
+    {
+        public bool Armed;
+        public ModelConfig Config => inner.Config;
+        public long ComputeMemoryBytes => 0;
+        public bool SupportsRuntimeLora => true;
+        public bool SupportsSpeculativeVerifyWithAdapter => true;
+        public int MaxAllRowLogitsLength => inner.MaxAllRowLogitsLength;
+        public bool TrySetAllRowLogitsLimit(int maxSeqLen) => inner.TrySetAllRowLogitsLimit(maxSeqLen);
+        public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId) => inner.Forward(tokenIds, positions, deviceId);
+        public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache) => inner.Forward(tokenIds, positions, deviceId, kvCache);
+        public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
+            => inner.Forward(tokenIds, positions, deviceId, kvCache, adapter);
+        public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter,
+            IMtpState? mtpState, bool lastTokenLogitsOnly)
+        {
+            if (Armed && tokenIds.Length > 1)
+            {
+                Armed = false;
+                if (restored) throw new RestoredFailure();
+                inner.Forward(tokenIds, positions, deviceId, kvCache, adapter, mtpState, lastTokenLogitsOnly: false).Dispose();   // the KV advanced by every row
+                throw new InvalidOperationException("injected verify failure");
+            }
+            return inner.Forward(tokenIds, positions, deviceId, kvCache, adapter, mtpState, lastTokenLogitsOnly: false);
+        }
+        public void Dispose() { }
+    }
+
+    /// <summary>
+    /// A verify forward that throws mid-round (the model restored its state, or did not): the session sits at its pause with KV length == position and the pending logits
+    /// of that position, and the next generation is plain decoding's. Without the recovery the KV keeps the rows of the failed batch.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task VerifyForwardThrowing_RestoresThePause_AndTheNextSegmentMatchesPlain(bool modelRestoresItself)
+    {
+        var gen = Gen();
+        await using var plain = gen.CreateSession(Greedy(200), Tag());
+        await plain.PrefillAsync(Prompt);
+        var atPrefill = new float[plain.VocabSize];
+        plain.CopyNextLogits(atPrefill);
+        var expected = await Segment(plain, new StopAfter(20));
+
+        var wire = new Tripwire(_tiny.Model, modelRestoresItself);
+        await using var spec = Gen(wire).CreateSession(Greedy(200), Tag(), promptLookup: Lookup(4, 3));
+        spec.LookupDraftOverrideForTest = (history, drafts) =>
+        {
+            int generated = history.Length - Prompt.Length;   // t0 included
+            int n = 0;
+            for (; n < drafts.Length && generated + n < expected.Tokens.Length; n++) drafts[n] = expected.Tokens[generated + n];
+            return n;
+        };
+        await spec.PrefillAsync(Prompt);
+        wire.Armed = true;
+        await Assert.ThrowsAnyAsync<Exception>(async () => await spec.GenerateUntilBoundaryAsync(new StopAfter(20)));
+
+        Assert.Equal(Prompt.Length, spec.CurrentPosition);          // t0 was never committed
+        Assert.Equal(spec.CurrentPosition, spec.KvLength);          // and none of the failed batch's rows stay in the KV
+        var pending = new float[spec.VocabSize];
+        spec.CopyNextLogits(pending);
+        Assert.Equal(atPrefill, pending);                           // the logits that predicted t0 are untouched
+
+        var again = await Segment(spec, new StopAfter(20));
+        AssertSamePause(expected, again, "after the failed round");
+        Assert.True(spec.LookupAcceptedTokens > 0, "no draft was accepted after the failure");
+    }
+
     // ── fall back / fail closed ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 
     /// <summary>Forwards to the real model, with the capabilities and row behaviour a test dials in.</summary>
@@ -434,11 +637,11 @@ public sealed class GenerationSessionPromptLookupTests : IClassFixture<TinyQwen>
     public void InvalidLookupOptions_AreRefusedAtCreateSession()
         => Assert.Throws<ArgumentOutOfRangeException>(() => Gen().CreateSession(Greedy(), Tag(), promptLookup: new PromptLookupOptions(0, 3, 2)));
 
-    private sealed class Ids : ITokenizer
+    private sealed class Ids(int eos = -1) : ITokenizer
     {
         public int VocabSize => TinyQwen.Vocab;
         public int BosTokenId => 1;
-        public int EosTokenId => -1;
+        public int EosTokenId => eos;
         public int[] Encode(string text) => text.Split(',').Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToArray();
         public int CountTokens(string text) => Encode(text).Length;
         public string Decode(ReadOnlySpan<int> ids) => string.Join(",", ids.ToArray());
