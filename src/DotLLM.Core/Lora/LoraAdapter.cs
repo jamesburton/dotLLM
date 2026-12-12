@@ -87,6 +87,13 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     public bool HasDora { get; private set; }
 
     /// <summary>
+    /// Row order of the stored <c>q_proj</c> / <c>k_proj</c> up-projections, set by the loader that produced them (#2200). Admission refuses the adapter
+    /// on a base whose order differs (<see cref="LoraQkRowOrders.RequireMatches"/>). <see cref="LoraQkRowOrder.Unspecified"/> (the default, and any
+    /// programmatic adapter) is not checked.
+    /// </summary>
+    public LoraQkRowOrder QkRowOrder { get; set; }
+
+    /// <summary>
     /// Per-projection layer weights. Exposes the underlying dictionary as a
     /// read-only view for diagnostics; runtime lookups should use
     /// <see cref="GetLayerWeights"/>.
@@ -242,6 +249,10 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                 };
             if (checkLayerBound && layer != SelfConditioningLayerIndex && (uint)layer >= (uint)baseConfig.NumLayers)
                 return false;
+
+            // OVHcloud Olala (#1984): its sites are the GGUF projection names (OlalaLoraSites), checked per layer kind.
+            if (baseConfig.Olala is not null)
+                return OlalaLoraSites.IsCompatibleEntry(layer, proj, w, baseConfig);
 
             // Gemma-4-family models have a PER-LAYER head dim / kv-head count: global
             // (full-attention) layers use GlobalHeadDim/NumGlobalKvHeads, sliding layers use

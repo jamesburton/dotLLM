@@ -172,13 +172,12 @@ public static class ServerStartup
     /// Creates a bare <see cref="ServerState"/> with no model loaded.
     /// The server starts and serves UI, but inference requests return 503 until a model is loaded.
     /// </summary>
-    public static ServerState CreateBareState(ServerOptions options) => new()
+    public static ServerState CreateBareState(ServerOptions options) => WithLoraRegistry(new()
     {
         Options = options,
         IsReady = false,
-        LoraRegistry = CreateLoraRegistry(),
         Residency = CreateResidencyManager(options),
-    };
+    });
 
     /// <summary>
     /// Builds a <see cref="ModelResidencyManager"/> from the residency-related fields of
@@ -194,15 +193,30 @@ public static class ServerStartup
     /// <summary>
     /// Builds the process-wide LoRA adapter registry. The factory delegate
     /// uses <see cref="PeftAdapterLoader.LoadFromDirectory"/> so adapters can
-    /// be loaded from disk via <c>POST /v1/lora/load</c>.
+    /// be loaded from disk via <c>POST /v1/lora/load</c>. <paramref name="baseConfig"/> is read
+    /// at each load (the registry survives model swaps) and returns the current model's config:
+    /// the PEFT loader needs it to put q/k rows into the order of a llama.cpp Llama-family GGUF
+    /// (#2200). An adapter keeps the layout of the model that was current when it was loaded.
     /// </summary>
-    /// <param name="currentConfig">
-    /// Reads the CURRENT model's config at each adapter load (not one captured at construction, so a model swap is honoured). A PEFT adapter with Gated-DeltaNet tensors needs it (the value-head
-    /// permutation depends on the head counts, #2143) and is refused when it returns null.
-    /// </param>
-    public static ILoraAdapterRegistry CreateLoraRegistry(Func<ModelConfig?>? currentConfig = null)
-        => new LoraAdapterRegistry(
-            (name, path) => GgufLoraAdapterLoader.LoadAny(name, path, currentConfig?.Invoke()));
+    public static ILoraAdapterRegistry CreateLoraRegistry(Func<ModelConfig?>? baseConfig = null)
+        => new LoraAdapterRegistry((name, path) =>
+        {
+            var config = baseConfig?.Invoke();
+            // A PEFT directory is in Hugging Face q/k row order; which order it must be stored in depends on the base, so with no current model
+            // (bare start, idle-unloaded, mid-swap) it is refused rather than guessed (#2200). Admission re-checks the order against the model that runs it.
+            if (config is null && !GgufLoraAdapterLoader.IsGgufAdapterPath(path))
+                throw new LoraNotSupportedException(
+                    $"LoRA adapter '{name}': a PEFT directory needs the base model to be active (its q_proj / k_proj row order depends on the base, #2200), "
+                    + "and no model is active now. Send a request to (or load) the model first, then load the adapter.");
+            return GgufLoraAdapterLoader.LoadAny(name, path, config);
+        });
+
+    /// <summary>Gives <paramref name="state"/> a LoRA registry that resolves the base config from the state itself at each load (#2200).</summary>
+    private static ServerState WithLoraRegistry(ServerState state)
+    {
+        state.LoraRegistry = CreateLoraRegistry(() => state.Config);
+        return state;
+    }
 
     /// <summary>
     /// Loads a model from the given GGUF path and returns a fully populated <see cref="ServerState"/>.
@@ -347,7 +361,7 @@ public static class ServerStartup
             Console.WriteLine($"[dotllm] CPU inference, {config.Architecture} encoder ({threading.EffectiveThreadCount} threads); embeddings only");
             model = BertEncoderModel.LoadFromGguf(gguf, config, threading);
         }
-        return new ServerState
+        return WithLoraRegistry(new ServerState
         {
             Options = options,
             Config = config,
@@ -357,11 +371,10 @@ public static class ServerStartup
             Tokenizer = tokenizer,
             LoadedModelPath = resolvedPath,
             CurrentGguf = gguf,
-            LoraRegistry = CreateLoraRegistry(() => config),
             Residency = CreateResidencyManager(options),
             EstimatedBytes = SafeFileLength(resolvedPath),
             LastUsedUtc = DateTimeOffset.UtcNow,
-        };
+        });
     }
 
     /// <summary>Fitted windows below this many tokens get a loud warning: agent clients cannot work in less.</summary>
@@ -1289,7 +1302,7 @@ public static class ServerStartup
 
         long estimatedBytes = SafeFileLength(resolvedPath);
 
-        return new ServerState
+        return WithLoraRegistry(new ServerState
         {
             Options = options,
             TernaryAdapters = ternaryAdapters,
@@ -1316,11 +1329,10 @@ public static class ServerStartup
             DraftGguf = draftGguf,
             MtpActive = mtpActive,
             MtpStatus = mtpDecision.Status,
-            LoraRegistry = CreateLoraRegistry(() => config),
             Residency = CreateResidencyManager(options),
             EstimatedBytes = estimatedBytes,
             LastUsedUtc = DateTimeOffset.UtcNow,
-        };
+        });
     }
 
     /// <summary>Model classes whose forward applies a runtime LoRA adapter on every projection of a Qwen3.5 hybrid (Bonsai 2 / 2.5), checked by name (#2097, #2111).</summary>
