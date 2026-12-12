@@ -150,6 +150,17 @@ public sealed unsafe class CudaQwen4ExpScratchTests(ITestOutputHelper output) : 
     public void Mutant_a_forgotten_consumer_is_caught(string forget, bool mtp, bool lora)
         => Assert.NotEqual((0, 0L), Late("f16", mtp, cpuMoe: false, lora, forget));
 
+    /// <summary>The same for the expert streaming rings, where the platform can stream at all (ZLUDA cannot page-lock the mapped experts, CUDA error 801).</summary>
+    [SkippableFact]
+    public void Mutant_forgotten_streaming_rings_are_caught()
+    {
+        var m = Load(cpuMoe: true);
+        RunSequence(m, mtp: false, adapter: null);
+        Skip.IfNot(m.Q4HasStreamingRing, "expert streaming is not available on this device");
+        Assert.Equal((0, 0L), m.Q4LateAllocations);
+        Assert.NotEqual((0, 0L), Late("f16", mtp: false, cpuMoe: true, lora: false, forget: "rings"));
+    }
+
     private static long Live() => CudaDriverApi.TestLedger!.Values.Sum();
 
     /// <summary>
