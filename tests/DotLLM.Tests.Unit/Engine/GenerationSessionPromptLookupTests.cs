@@ -314,6 +314,9 @@ public sealed class GenerationSessionPromptLookupTests : IClassFixture<TinyQwen>
         public void Reset() => _i = 0;
     }
 
+    // Greedy() masks EOS (IgnoreEos), which would make an EOS draft unacceptable for a reason unrelated to the terminal check.
+    private static InferenceOptions EosHonoured => new() { Temperature = 0f, MaxTokens = 200 };
+
     /// <summary>
     /// The constraint becomes terminal in the middle of a verified batch and the next draft is the EOS id. Plain decoding checks "terminal" before every sample and ends the
     /// segment ConstraintComplete; the round must not instead accept the EOS draft and finish Stop.
@@ -325,14 +328,14 @@ public sealed class GenerationSessionPromptLookupTests : IClassFixture<TinyQwen>
         int[] seq = [10, 11, 12];
         var gen = Gen(tokenizer: new Ids(eos));
 
-        await using var plain = gen.CreateSession(Greedy(200), Tag());
+        await using var plain = gen.CreateSession(EosHonoured, Tag());
         await plain.PrefillAsync(Prompt);
         plain.SetConstraint(new SeqConstraint(TinyQwen.Vocab, seq, eos));
         var expected = await Segment(plain, new StopAfter(50));
         Assert.Equal(FinishReason.ConstraintComplete, expected.Finish);
         Assert.Equal(seq, expected.Tokens);
 
-        await using var spec = gen.CreateSession(Greedy(200), Tag(), promptLookup: Lookup(8, 3));
+        await using var spec = gen.CreateSession(EosHonoured, Tag(), promptLookup: Lookup(8, 3));
         await spec.PrefillAsync(Prompt);
         spec.SetConstraint(new SeqConstraint(TinyQwen.Vocab, seq, eos));
         spec.LookupDraftOverrideForTest = (history, drafts) =>
