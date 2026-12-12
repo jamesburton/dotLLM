@@ -473,8 +473,12 @@ why; it is never served by another cache (#1888).
   and the GDN state are separate): F16 20,480; q8_0 10,880 on CUDA (34-byte blocks) and 11,520 on Vulkan; **tq8 10,320; tq4 5,200**; the MTP head's own
   K/V adds 520 at tq4 (one layer). F16 stays the default; TurboQuant is opt-in with `--cache-type-k tq4 --cache-type-v tq4` (or `tq8`), on CPU, Vulkan and
   CUDA. The host owns its KV and never uses the paged pool, so `serve` needs no `--no-paged`. Below 8 bits startup prints a lower-precision warning:
-  the quality of tq4 is not gated yet (tq8 must pass the KL gate of 0.0389; measurement is step M1 of #2299). Kernels: CPU gather over codes; Vulkan
-  `qsa_attention_kvtq` scalar twin (speed twins are a follow-up); CUDA `q4e_qsa_attention_tq`. No fallback to another format on any backend.
+  tq4 is reported, not gated (tq8 passes the KL gate of 0.0389: Vulkan 0.0252 / 0.0197 at c256 / 8K, tq4 0.0287 / 0.0270). Kernels: CPU gather over codes; Vulkan
+  `qsa_attention_kvtq` (per-head scalar twin: any width, any row count) plus the speed twins of #2299 V3 for tq4 / tq8 at head dim 256: `qsa_attention_gqa_kvtq`
+  (1-15 rows, one KV head per workgroup, centroid table in LDS, the K norm scales the finished score and the V norm folds into the softmax weight),
+  `qsa_dense_flash_kvtq_nosplit` (prefill below the QSA budget) and `qsa_attention_cm_kvtq` (prefill past it; 16 or more rows); the two matrix kernels decode
+  codes into the bounded F16 LDS tile (never a wider stored copy). Switches back to the scalar twin for A/B: `DOTLLM_VK_QSA_GQA_TQ=0`,
+  `DOTLLM_VK_QWEN4EXP_DENSE_FLASH_TQ=0`, `DOTLLM_VK_QSA_CM_TQ=0`. CUDA `q4e_qsa_attention_tq`. No fallback to another format on any backend.
 - `serve` runs the rules before the weights load (`ServerStartup.PreLoadTurboQuantRefusal`) and after (`PostLoadTurboQuantRefusal`: the
   backend an `auto` device landed on, the host's `IModel.SupportsInPlaceTurboQuant`, an attaching MTP head). `run`, `chat` and `bench`
   share `TurboQuantKv` (parse, pre- and post-load refusal, cache factory) with `serve`.
