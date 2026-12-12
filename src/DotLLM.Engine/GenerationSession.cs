@@ -152,6 +152,12 @@ public sealed class GenerationSession : IAsyncDisposable
         return _drafter;
     }
 
+    /// <summary>Test seam (#2317): replaces the n-gram index as the draft source. Gets the committed history including the sampled token t0 and fills the drafts, returning how many.</summary>
+    internal delegate int LookupDraftSource(ReadOnlySpan<int> historyWithT0, Span<int> drafts);
+
+    /// <summary>Test hook (#2317): a deterministic draft source (an oracle with planted errors) so a backend test exercises accept and reject on a model whose own output never repeats.</summary>
+    internal LookupDraftSource? LookupDraftOverrideForTest { get; set; }
+
     /// <summary>Test hook (#2317): the drafts the n-gram index would propose for the current committed history (synchronising it first), or empty when the session does not run lookup.</summary>
     internal int[] PeekLookupDraftsForTest(int max)
     {
@@ -399,7 +405,9 @@ public sealed class GenerationSession : IAsyncDisposable
                         _specTokens = new int[opts.DraftTokens + 1];
                         _specPositions = new int[opts.DraftTokens + 1];
                     }
-                    int n = drafter.Draft(_specDrafts.AsSpan(0, k));
+                    EnsureHistory(tokenPos + 1 + k);
+                    _history[tokenPos] = t0;
+                    int n = LookupDraftOverrideForTest is { } source ? Math.Min(source(_history.AsSpan(0, tokenPos + 1), _specDrafts.AsSpan(0, k)), k) : drafter.Draft(_specDrafts.AsSpan(0, k));
                     if (n == 0) return false;
 
                     EnsureHistory(tokenPos + 1 + n);
