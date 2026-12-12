@@ -22,7 +22,7 @@ public sealed class MoeSplitCostModelTests
     [Fact]
     public void Fixed_model_ignores_every_observation()
     {
-        var m = new MoeSplitCostModel(adaptive: false);
+        var m = new MoeSplitCostModel(MoeSplitMode.Fixed);
         int before = Plan(m);
         foreach (double ms in new[] { 0.001, 5.0, 400.0, 0.02 }) m.ObserveCpu(ms * 100, 100);
         m.ObserveLink(9e9);
@@ -36,7 +36,7 @@ public sealed class MoeSplitCostModelTests
     [Fact]
     public void Adaptive_model_moves_the_split_with_observations()
     {
-        var m = new MoeSplitCostModel(adaptive: true);
+        var m = new MoeSplitCostModel(MoeSplitMode.Adaptive);
         int before = Plan(m);
         for (int i = 0; i < 20; i++) m.ObserveCpu(100 * 5.0, 100);    // CPU leg 5 ms per assignment: much slower than the prior
         int slow = Plan(m);
@@ -45,8 +45,38 @@ public sealed class MoeSplitCostModelTests
     }
 
     [Fact]
-    public void Default_is_fixed_unless_the_environment_asks()
+    public void Frozen_model_calibrates_on_prefill_sized_legs_then_stops_moving()
     {
-        Assert.Equal(string.Equals(Environment.GetEnvironmentVariable("DOTLLM_CUDA_MOE_SPLIT"), "adaptive", StringComparison.OrdinalIgnoreCase), MoeSplitCostModel.AdaptiveByDefault);
+        var m = new MoeSplitCostModel(MoeSplitMode.Frozen);
+        for (int i = 0; i < 50; i++) m.ObserveCpu(1.0, 4);                     // decode-sized legs never calibrate
+        Assert.False(m.Frozen);
+        Assert.Equal(MoeSplitCostModel.PriorCpuMsPerAssignment, m.CpuMsPerAssignment);
+        for (int i = 0; i < MoeSplitCostModel.CalibrationObservations; i++) m.ObserveCpu(100 * 0.5, 100);
+        Assert.True(m.Frozen);
+        double frozen = m.CpuMsPerAssignment;
+        Assert.Equal(0.5, frozen, 6);
+        int plan = Plan(m);
+        foreach (double per in new[] { 0.001, 9.0, 0.3 }) m.ObserveCpu(per * 100, 100);
+        m.ObserveLink(9e9);
+        Assert.Equal(frozen, m.CpuMsPerAssignment);
+        Assert.Equal(plan, Plan(m));
+        Assert.NotEqual(frozen, m.MeasuredCpuMsPerAssignment);                  // still recorded for the log
     }
+
+    /// <summary>Control: before it freezes the frozen model does move with timing (so the freeze, not the fixture, is what holds it still).</summary>
+    [Fact]
+    public void Frozen_model_moves_while_calibrating()
+    {
+        var m = new MoeSplitCostModel(MoeSplitMode.Frozen);
+        int before = Plan(m);
+        m.ObserveCpu(100 * 5.0, 100);
+        Assert.NotEqual(before, Plan(m));
+    }
+
+    [Theory]
+    [InlineData(null, 0)]
+    [InlineData("adaptive", 0)]
+    [InlineData("frozen", 1)]
+    [InlineData("FIXED", 2)]
+    public void Env_value_selects_the_mode(string? v, int expected) => Assert.Equal((MoeSplitMode)expected, MoeSplitCostModel.Parse(v));   // 0 adaptive, 1 frozen, 2 fixed
 }
