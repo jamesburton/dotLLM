@@ -174,7 +174,7 @@ internal static unsafe class Mamba3LoraFixture
     /// An adapter whose sites carry their OWN rank and scale (#2172): <paramref name="perSite"/> gives (rank, scale) of a site, scale null = <c>alpha / rank</c> of that rank. The adapter-level
     /// rank is the maximum site rank and its <c>Alpha / Rank</c> is the scale of a maximum-rank site, as the loaders produce it.
     /// </summary>
-    public static LoraAdapter AdapterPerSite(Shape s, string name, Func<(int Layer, string Proj), (int Rank, float? Scale)> perSite, float alpha = Alpha, int seed = 11, float amp = 0.5f)
+    public static LoraAdapter AdapterPerSite(Shape s, string name, Func<(int Layer, string Proj), (int Rank, float? Scale)> perSite, float alpha = Alpha, int seed = 11, float amp = 0.5f, bool poisonZeroScale = false)
     {
         var sites = AllSites().ToArray();
         int maxRank = sites.Max(x => perSite(x).Rank);
@@ -187,6 +187,8 @@ internal static unsafe class Mamba3LoraFixture
             nint b = LoraAdapter.AllocAligned((long)rank * i), a = LoraAdapter.AllocAligned((long)o * rank);
             for (long k = 0; k < (long)rank * i; k++) ((float*)b)[k] = ((float)rng.NextDouble() * 2f - 1f) * amp;
             for (long k = 0; k < (long)o * rank; k++) ((float*)a)[k] = ((float)rng.NextDouble() * 2f - 1f) * amp;
+            // A zero-scale site whose factors are NaN: a host that runs it anyway computes 0 * NaN = NaN, so the base-bit-identity assertion cannot pass by luck (adding +0 to a finite y is invisible).
+            if (poisonZeroScale && scale == 0f) { for (long k = 0; k < (long)rank * i; k++) ((float*)b)[k] = float.NaN; for (long k = 0; k < (long)o * rank; k++) ((float*)a)[k] = float.NaN; }
             ad.AddLayerWeights(l, proj, new LoraLayerWeights(a, b, i, o, SiteRank: rank == maxRank ? 0 : rank, SiteScale: scale ?? (rank == maxRank ? float.NaN : alpha / rank)));
         }
         return ad;

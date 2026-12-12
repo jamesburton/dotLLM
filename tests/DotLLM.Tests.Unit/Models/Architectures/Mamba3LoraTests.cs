@@ -356,6 +356,39 @@ public sealed unsafe class Mamba3LoraTests : IDisposable
         for (int i = 0; i < w.Length; i++) Assert.Equal(baseLogits[i], w[i]);
     }
 
+    [Theory]
+    [MemberData(nameof(Shapes))]
+    public void ZeroScaleSite_WithPoisonedFactors_IsNeverRun(bool mimo)
+    {
+        var s = S(mimo); var model = Model(s, WriteFixture(s));
+        float[] baseLogits = Run(model, null);
+        // nonzero adapter-wide scale, every site's own scale 0, factors NaN: any application of a zero-scale site shows as NaN logits
+        using var poisoned = Mamba3LoraFixture.AdapterPerSite(s, "poison", _ => (3, 0f), alpha: 3f, poisonZeroScale: true);
+        float[] z = Run(model, poisoned);
+        for (int i = 0; i < z.Length; i++) Assert.Equal(baseLogits[i], z[i]);
+        // one live site among poisoned zero sites: finite, and equal to the live site alone
+        using var one = Mamba3LoraFixture.AdapterPerSite(s, "one", x => (3, x is (1, "out_proj") ? null : 0f), alpha: 3f, poisonZeroScale: true);
+        float[] o = Run(model, one);
+        Assert.All(o, v => Assert.True(float.IsFinite(v)));
+        Assert.True(MaxDiff(o, baseLogits) > MinEffect);
+    }
+
+    [Theory]
+    [MemberData(nameof(Shapes))]
+    public void Bf16TmpEmulation_ReadsEachSitesOwnRankAndScale(bool mimo)
+    {
+        var s = S(mimo); string path = WriteFixture(s);
+        var model = Model(s, path);
+        using var ad = Mamba3LoraFixture.AdapterPerSite(s, "mixed", MixedSite);
+        float[] exact = Run(model, ad);
+        float effect = MaxDiff(exact, Run(model, null));
+        model.LoraEmulateBf16Tmp = true;
+        float[] emu = Run(model, ad);
+        model.LoraEmulateBf16Tmp = false;
+        _output.WriteLine($"mimo={mimo}: BF16-tmp emulation vs exact {MaxDiff(emu, exact):G3} (effect {effect:G3})");
+        Assert.True(MaxDiff(emu, exact) < 0.1f * effect, "the BF16-tmp prediction must track the exact delta at every site's own rank and scale");
+    }
+
     [Fact]
     public void Peft_RankPatternAndAlphaPattern_GiveEachMamba3SiteItsOwnRankAndScale()
     {
