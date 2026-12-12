@@ -106,6 +106,13 @@ public static unsafe class GgufLoraAdapterLoader
         _ => null,
     };
 
+    /// <summary>
+    /// Olala (#1984, <see cref="OlalaLoraSites"/>): the runtime site names ARE the GGUF tensor names (<c>ssm_in</c>, <c>attn_q</c>, <c>ffn_gate_inp</c>, ...), so the mapping is the identity for every dense site.
+    /// A routed-expert adapter has no GGUF spelling here (the experts are a fused 3-D tensor, <c>ffn_up_exps</c>, and the runtime sites are per expert, <c>ffn_up_exps.{j}</c>): the fused tensor is reported as unsupported.
+    /// </summary>
+    internal static string? MapSiteOlala(string site)
+        => site.IndexOf('.', StringComparison.Ordinal) < 0 && OlalaLoraSites.Classify(site) != OlalaLoraSites.SiteKind.None ? site : null;
+
     /// <summary>Prefix of the pseudo site a stacked <c>ffn_{gate,up,down}_exps</c> tensor is keyed under before it is expanded into <c>mlp.experts.{j}.{kind}</c> entries.</summary>
     private const string StackedExperts = "mlp.experts.*.";
 
@@ -157,7 +164,8 @@ public static unsafe class GgufLoraAdapterLoader
             if (!stem.StartsWith("blk.", StringComparison.Ordinal)) { unsupported.Add(n); continue; }
             int dot = stem.IndexOf('.', 4);
             if (dot < 0 || !int.TryParse(stem.AsSpan(4, dot - 4), out int layer)) { unsupported.Add(n); continue; }
-            string? proj = nemotronH ? MapSiteNemotronH(stem[(dot + 1)..]) : MapSite(stem[(dot + 1)..], adapterArch);
+            string? proj = baseConfig?.Olala is not null ? MapSiteOlala(stem[(dot + 1)..])
+                : nemotronH ? MapSiteNemotronH(stem[(dot + 1)..]) : MapSite(stem[(dot + 1)..], adapterArch);
             if (proj is null) { unsupported.Add(n); continue; }
             var key = (layer, proj);
             pairs.TryGetValue(key, out var cur);

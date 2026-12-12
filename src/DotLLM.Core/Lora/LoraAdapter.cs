@@ -215,6 +215,10 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
             if (checkLayerBound && layer != SelfConditioningLayerIndex && (uint)layer >= (uint)baseConfig.NumLayers)
                 return false;
 
+            // OVHcloud Olala (#1984): its sites are the GGUF projection names (OlalaLoraSites), checked per layer kind.
+            if (baseConfig.Olala is not null)
+                return OlalaLoraSites.IsCompatibleEntry(layer, proj, w, baseConfig);
+
             // Gemma-4-family models have a PER-LAYER head dim / kv-head count: global
             // (full-attention) layers use GlobalHeadDim/NumGlobalKvHeads, sliding layers use
             // the uniform HeadDim/NumKvHeads. A single model-wide qOut/kvOut (as if every
