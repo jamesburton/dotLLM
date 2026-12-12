@@ -44,6 +44,22 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     /// </summary>
     public const int SelfConditioningLayerIndex = -1;
 
+    /// <summary>
+    /// Sentinel layer index for the MODEL-level sites (#2173): the token embedding and the LM head belong to no transformer layer. Entries are keyed with this index and the names
+    /// <see cref="EmbedTokensSite"/> / <see cref="LmHeadSite"/>.
+    /// </summary>
+    public const int ModelLayerIndex = -2;
+
+    /// <summary>
+    /// Site name of the token-embedding LoRA (PEFT <c>embed_tokens</c> <c>lora_embedding_A/B</c>; llama.cpp <c>token_embd</c>). Stored like any other site, with the embedding as a
+    /// linear map from a one-hot input: <c>InputDim = vocab</c>, <c>OutputDim = hidden</c>, B (down) row-major <c>[rank, vocab]</c> (= PEFT <c>lora_embedding_A</c> verbatim), A (up) row-major
+    /// <c>[hidden, rank]</c> (= PEFT <c>lora_embedding_B</c>). The delta row of token <c>t</c> is <c>scale * A * B[:, t]</c>: a column gather, not a GEMM.
+    /// </summary>
+    public const string EmbedTokensSite = "embed_tokens";
+
+    /// <summary>Site name of the LM-head LoRA (PEFT <c>lm_head</c>; llama.cpp <c>output</c>): <c>InputDim = hidden</c>, <c>OutputDim = vocab</c>, an ordinary linear site.</summary>
+    public const string LmHeadSite = "lm_head";
+
     private readonly Dictionary<(int Layer, string Proj), LoraLayerWeights> _layers;
     // Lazily allocated: only non-null when a region-tagged (Encoder/Decoder) entry is
     // added (real DiffusionGemma PEFT adapters trained with separate encoder/decoder
@@ -69,6 +85,13 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
 
     /// <inheritdoc/>
     public bool HasDora { get; private set; }
+
+    /// <summary>
+    /// Row order of the stored <c>q_proj</c> / <c>k_proj</c> up-projections, set by the loader that produced them (#2200). Admission refuses the adapter
+    /// on a base whose order differs (<see cref="LoraQkRowOrders.RequireMatches"/>). <see cref="LoraQkRowOrder.Unspecified"/> (the default, and any
+    /// programmatic adapter) is not checked.
+    /// </summary>
+    public LoraQkRowOrder QkRowOrder { get; set; }
 
     /// <summary>
     /// Per-projection layer weights. Exposes the underlying dictionary as a
@@ -111,9 +134,9 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                                 LoraRegion region = LoraRegion.Any)
     {
         ArgumentException.ThrowIfNullOrEmpty(projName);
-        if (layerIndex < 0 && layerIndex != SelfConditioningLayerIndex)
+        if (layerIndex < 0 && layerIndex != SelfConditioningLayerIndex && layerIndex != ModelLayerIndex)
             throw new ArgumentOutOfRangeException(nameof(layerIndex), layerIndex,
-                $"Layer index must be non-negative (or the {nameof(SelfConditioningLayerIndex)} sentinel).");
+                $"Layer index must be non-negative (or the {nameof(SelfConditioningLayerIndex)} / {nameof(ModelLayerIndex)} sentinel).");
 
         lock (_lock)
         {
@@ -217,8 +240,19 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
             // The self-conditioning sentinel is not a real transformer layer index —
             // skip the layer-count bound check for it. Every other entry validates
             // against the real per-layer bound as before.
+            if (layer == ModelLayerIndex)
+                return proj switch
+                {
+                    EmbedTokensSite => w.InputDim == baseConfig.VocabSize && w.OutputDim == baseConfig.HiddenSize,
+                    LmHeadSite => w.InputDim == baseConfig.HiddenSize && w.OutputDim == baseConfig.VocabSize,
+                    _ => false,
+                };
             if (checkLayerBound && layer != SelfConditioningLayerIndex && (uint)layer >= (uint)baseConfig.NumLayers)
                 return false;
+
+            // OVHcloud Olala (#1984): its sites are the GGUF projection names (OlalaLoraSites), checked per layer kind.
+            if (baseConfig.Olala is not null)
+                return OlalaLoraSites.IsCompatibleEntry(layer, proj, w, baseConfig);
 
             // Gemma-4-family models have a PER-LAYER head dim / kv-head count: global
             // (full-attention) layers use GlobalHeadDim/NumGlobalKvHeads, sliding layers use

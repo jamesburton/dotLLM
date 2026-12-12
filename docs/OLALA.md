@@ -1,6 +1,6 @@
 # Olala (OVHcloud) — architecture notes
 
-**Status:** CPU reference forward (issue #1970, epic #1969). Vulkan forward: issue #1983 (section 8). CUDA refuses the architecture explicitly until its port lands.
+**Status:** CPU reference forward (issue #1970, epic #1969). Vulkan forward: issue #1983 (section 8). CUDA forward: issue #1984 (section 9); CUDA runtime LoRA on every linear site: implemented, unverified on hardware (section 10).
 Models: `OVHaiLLM/Olala-v1.0-mini-7A1B` (HF `model_type: olala`, `OlalaForCausalLM`, custom code) and the later translate / summarise / SFT /
 base variants that share the arch. GGUF: `OVHaiLLM/Olala-v1.0-mini-7A1B-GGUF` (`general.architecture = olala`).
 
@@ -204,7 +204,7 @@ Each row is a deliberately wrong implementation; all fail the oracle tests excep
 | pre-norm blocks, `final_norm` | none of either: geodesic rotation, unit-norm residual, lm_head straight on the residual |
 
 ## 7. Not done yet (tracked in #1969)
-CUDA forward (refuses with `OlalaConfig.UnsupportedMessage`), chunked/parallel prefill of the M layers, a factored TPA KV cache, prefix-cache/snapshot support,
+chunked/parallel prefill of the M layers, a factored TPA KV cache, prefix-cache/snapshot support,
 serving (chat template reasoning-effort, tool-call parser), `lazy` expert paging for small-RAM machines.
 
 ## 8. Vulkan forward (issue #1983)
@@ -272,3 +272,92 @@ state column in registers for the whole chunk (load once, store once; `N` and `R
 **Mamba state column split across two lanes (#2005).** The #2003 shader used 256/256 VGPRs and spilled 144 B/lane at N = 128, R = 4. A 128-thread workgroup now gives each half of a state column to its own lane (partial o[r] combined through shared memory; N must be even). VK_AMD_shader_info (new `VulkanOlalaTransformerModel.ShaderStatistics()`, printed by the throughput test): still 256/256 VGPRs, but scratch falls 144 -> 16 B/lane. Prefill A/B vs the #2003 shader (new/old/new/old): 492-506 vs 470-486 tok/s (about +4%), decode 31.8-32.2 vs 31.7-31.9; the spill was not the main cost. New F32-activation decode gate (`Tiny_Decode_*(f32Act: true)`, KL < 1e-9): the state load / store / store-offset mutants (F32 arm shader mutated) fail there; split mutants (half-1 partial dropped, K offset dropped) are killed by prefill and decode. Review (2026-11-26): the PR head had both halves re-read `vState` from global memory every token while only half 0 wrote it, across `barrier()`s that order workgroup memory only (SPIR-V semantics 0x108), a cross-invocation race on the buffer; the previous token's x is now carried in a register by both lanes and stored once (logits bit-identical to the PR head on capital/code/chat, F32 and BF16 act; a stale-x-in-half-1 mutant fails all four tiny gates). F32-act control vs the #2003 shader: worst KL 3.9e-6 (capital) / 1.8e-6 (code), the chaotic chat prompt median 2.2e-4; quality vs HF unchanged. LDS 17408 -> 23552 B. Review re-measure (same session, 3 arms resident, ABA/BAB x 16, two arm orders): prefill vs the #2003 shader paired median +1.7% / +8.3% (PR head) and +6.4% (fixed), positive in 11-15 of 16 pairs, ranges 0.93-1.18: a small gain that does not clear the run-to-run noise cleanly; fixed vs PR head 1.00 (8/16). Decode noise-bound (the box drifted 48 -> 25-32 tok/s during the runs), neutral.
 
 **Q8_0 prefill GEMV tile (#2006).** The prefill `ssm_in` GEMV (13-22% of a 300-token prefill, ~2.15 ms/call averaged over the 256 + 44 token chunks) was bound by the activation reads, not the weight decode: per lane it issued 64 scalar 16-bit loads of `x` (8 columns x 8 elements) against 4 weight loads, and each 64-lane workgroup re-read 24 KB of `x` for 1.6 KB of weights. `olala_gemv_q8_0` now (1) reads the activation as 16-byte vectors (8 BF16, or two vec4 in the F32-activation arm; host requires `xOff`, `K` multiples of 8) and (2) owns `ROWS` output rows per workgroup (specialization constant 3, Q8_0 only), reusing each activation load for every row. Prefill tile: 2 rows x 16 columns (`PrefillQ8Rows`/`PrefillQ8Cols`); decode (1 column) and the BF16 / Q6_K shaders keep 1 row. Same F32 FMA order per (row, column): bit-identical to the 1-row kernel. No widened weights, no new storage (accumulators are registers; LDS partials grow to NCOL x ROWS x 64 floats = 8 KB). Sweep (ssm_in us/call, same session, columns x rows): 8x1 1170 (vector loads only), 4x1 1350, 16x1 1100, 8x2 1100, 8x4 800, 16x2 780, 16x3 770, 4x4 950, 8x6 880, 8x8 1800 and 16x4 1500 (register spill), 32x1 1500. Weight-load realignment as whole words (instead of four 16-bit loads) measured +-1%: not taken.
+
+## 9. CUDA forward (issue #1984, epic #1969)
+
+`CudaOlalaTransformerModel` (`src/DotLLM.Cuda/Architectures/`) with `native/kernels/olala.cu` -> `native/ptx/olala.ptx` (CUDA 12.8, `.version 8.7`). Reached through
+`CudaModelLoader.CreateFromGguf`; the generic `CudaTransformerModel` still refuses `olala` (it would run a different model). No change to Models or Core.
+
+**Precision contract (James, 2026-11-25).** Stored activations are **BF16** (`act_t`), accumulation F32 in registers, geodesic reductions and the angle wrap in double (as on the CPU).
+The recurrent state (SSM matrix, rotary phase, trapezoid K/V, token-shift K/V) is **F32**, sized from `OlalaStatePolicy` by the pure function `CudaOlalaStateLayout`
+(`CudaOlalaStateLayoutTests` runs without a GPU). Weights are read **quantized in place**: Q8_0, Q6_K, BF16 and the F32 router are dequantized in registers inside the dot
+loops (no activation quantisation at all, so the FP16-scale overflow of type-0 matmuls cannot occur). Router logits / sigmoid / top-6 / renormalised weights stay F32 in one
+fused kernel (near-tied experts, margins ~1e-5, must not see BF16 rounding); the 6 routing weights per token are the only F32 inter-kernel storage besides the state. Logits are F32 output.
+F32 activation storage is **not** shipped; it needs sign-off.
+
+**Kernels.** `olala_gemv_{q8_0,q6_k,bf16,f32}_{t1,t8}` (warp per row, 1 or 8 tokens per weight read; epilogues store / ReLU^2 / add), `olala_moe_up_*` / `olala_moe_down_*`
+(per (token, slot) indirect expert GEMV; down sums the 6 weighted experts in registers), `olala_route`, `olala_geodesic`, `olala_embed_*` (+L2 normalise),
+`olala_mamba3_mimo` (one block per head, SSM rows in registers across the tokens of a chunk), `olala_tpa_kv` / `olala_tpa_carry` / `olala_attn` (online softmax, soft cap,
+window) / `olala_attn_combine`. Limits (validated at load): N <= 128, P <= 64, R <= 4, head_dim <= 128, <= 16 experts per token. Prefill runs in chunks of 256 tokens
+(the recurrence and the K/V history continue across chunks; `Tiny_ChunkedPrefill_IsBitIdenticalToOneShot`). K/V history grows on demand (BF16, 6 KiB per token per V layer x 7) and is admitted against free VRAM, never spilled.
+
+**Known gaps.** Weight upload is `cuMemcpyHtoD` from the mmap (the same route as the other CUDA loaders; CLAUDE.md rule 3 direct route not added). No CUDA graph, no
+factored TPA cache, no per-sequence state / prefix cache (single model-owned sequence, like the CPU model), `--gpu-layers` cannot split this architecture.
+
+### 9.1 Measured on the RTX 3060 (framework, 2026-11-25, PCIe x4)
+
+**Tiny HF oracle** (CUDA BF16 activations): worst KL vs HF 1.2e-5 (`tiny`) / 1.3e-5 (`tiny-hfbf16`), worst |dlogit| 1.7e-2, top-1 11/12 rows (the miss is a near tie), greedy identical over 10 tokens; vs the in-process CPU: prefill KL 1.2e-5, teacher-forced decode KL 1.5e-5, 9/9 top-1. Chunked prefill (chunk 1 / 3 / 5) is bit-identical to one shot.
+
+**F32-activation control arm** (`olala_f32act.ptx`, internal measurement control, never the default): same kernels with F32 stored activations (K/V still rounded to BF16, as the CPU does) vs the CPU: worst KL 3.5e-14, worst |dlogit| 9e-7. This is the float-rounding floor of the kernel logic and the reference for what BF16 storage costs on the tiny model (KL ~1e-5, 5 orders above it).
+
+**Real q8_0-safe2 vs the CPU forward** on the CPU PR's prompts (BF16 activations on CUDA, F32 on CPU):
+
+| prompt | prefill median KL / top-1 | teacher-forced decode median KL / top-1 | free-running greedy (24 tokens) |
+|---|---|---|---|
+| capital (5) | 5.9e-4 / 5 of 5 | 1.5e-3 / 22 of 23 | first divergence at token 4 |
+| code (13) | 4.8e-4 / 13 of 13 | 2.8e-5 / 23 of 23 | identical |
+| chat (300) | 2.2e-2 / 262 of 300 | 5.6e-4 / 23 of 23 | identical |
+
+The chat prompt is numerically chaotic even for HF (see 5.1); the CPU F32 path has 294 of 300 top-1 against HF there, the BF16-activation CUDA path 262 of 300 against the CPU. These two gaps (capital greedy divergence, chat prefill top-1) are the measured cost of BF16 activation storage: input for the F32-activation sign-off decision.
+
+**Throughput** (RTX 3060, PCIe x4, 300-token chat prompt, 5 repetitions after warm-up, unoptimised kernels, one logits D2H per step; framework is a shared box, treat as ranges): prefill 297-298 tok/s, decode 44.4-47.7 tok/s.
+
+### 9.2 Mutation record (CUDA tiny oracle, `CudaOlalaParityTests`)
+BF16 arm, tightened gates (KL < 5e-5, |dlogit| < 4e-2): **17 of 19 mutants killed.** Killed: trapezoid K carry dropped, trapezoid V carry dropped, angle not accumulated, window off by one,
+signal/noise heads swapped, router top-k without `exp_probs_b`, probabilities not renormalised, ReLU instead of ReLU^2, geodesic divisor `layer` instead of `layer + 1`, token-shift carry dropped,
+kv head `h % nk`, gate bias dropped, TPA not divided by rank, embedding not L2-normalised, scale `1/sqrt(d)`, soft cap removed (KL 4.7e-3), token shift not masked at position 0 on V (KL 2.6e-3).
+Survivors in the BF16 arm: (1) token shift not masked at position 0 on **K**: not equivalent (the K RMSNorm cancels the uniform scale only up to its eps), but its effect (KL 1.4e-8) is far below BF16 noise; the F32 control arm kills it (KL 1.35e-8 against the 1e-11 gate).
+(2) SSM state rounded to BF16 every step: below the tolerance on a 12-token sequence, the documented #1971 evidence gap.
+F32 control arm (gates KL < 1e-11, |dlogit| < 1e-5): the first five mutants run (trapezoid K carry, angle, V-side and K-side token-shift mask, soft cap) were all killed; the run was cut short when framework rebooted (see the PR), the rest of the control-arm set is not yet recorded.
+
+## 10. Runtime LoRA on CUDA (issue #1984, epic #2143) — implemented, unverified on hardware
+
+`CudaOlalaTransformerModel` (partial, `CudaOlalaTransformerModel.Lora.cs`) applies a runtime adapter at **every linear site**; the contract is `DotLLM.Core.Lora.OlalaLoraSites`
+(names = the GGUF tensor names without `blk.N.` / `.weight`; `GgufLoraAdapterLoader.MapSiteOlala` maps a GGUF adapter by identity for every dense site, the per-expert `ffn_{up,down}_exps.{j}` sites have no GGUF-adapter spelling). `SupportsRuntimeLora` is true; `RequireAdapterAcceptable` refuses an adapter WHOLE (a non-linear target such as
+`ssm_mimo_x`, a V-only site on an M layer, an expert index >= 256, a region entry, a wrong factor shape), naming up to eight sites, before any compute. `LoraAdapter.IsCompatible` has an Olala branch (shapes per layer kind).
+**Dependency:** the CPU and Vulkan Olala LoRA (the site contract in a Models-side class, the PEFT to GGUF mapping including the row permutation of `ssm_in` between the HF layout and the per-head interleave) is another agent's work and
+was not open when this landed; if it defines a different class or site names, `OlalaLoraSites` is the thing to reconcile (one file, constants + shapes + `Validate`).
+
+| site | where the delta joins |
+|---|---|
+| M: `ssm_in`, `ssm_in_dyn`, `attn_output` | on the stored BF16 output of the projection, before the Mamba kernel / the geodesic |
+| V: `attn_q`, `attn_wa_{k,v}`, `attn_wb_{k,v}`, `attn_shift_{k,v}`, `attn_lambda`, `attn_gate`, `attn_output` | on the stored output, before TPA reconstruction / token shift / sigmoid / SiLU |
+| `ffn_gate_inp` (router) | on the **F32 logit inside `olala_route`**, before the sigmoid, the selection bias and the top-6 (stage 1 writes only `tmp[c, rank]`); no F32 logit tensor is stored |
+| `ffn_latent_down`, `ffn_latent_up` | on the stored output |
+| `ffn_up_shexp` | before the ReLU^2: the base GEMV runs without its fused activation and `olala_lora_a_apply` applies `relu(y + delta)^2` |
+| `ffn_down_shexp` | after the fused residual add (the sum is linear) |
+| `ffn_up_exps.{j}` | before the ReLU^2: `olala_moe_up` (epi 0) -> per-expert stage 1 -> `olala_lora_moe_up_apply` applies `relu(y + delta)^2` to **every** (token, slot) row, so an unadapted expert still gets its activation |
+| `ffn_down_exps.{j}` | `olala_lora_moe_down_apply` adds `scale * sum_s w[t,s] * delta_e(s)` to the already summed output (the delta is routing-weighted like the expert output) |
+
+**Precision.** Factors are resident as F16 (`CudaLoraWeightsF16`, F32/BF16 host factors narrowed once; a value beyond 65504 is refused), read in registers, F32 accumulate. The model's activations are BF16 and are **never widened**:
+the delta kernels (`olala_lora_*` in `olala.cu`, in both the BF16 and the F32-control PTX) read `x` and read-modify-write `y` as `act_t`, so an adapted site output is rounded one extra time (the base GEMV's own store is the first). The stage-1
+intermediate `tmp[rows, rank]` is **BF16 by default** (`DOTLLM_LORA_TMP=f32` selects F32; any other value is an error); the stage-2 sum, the router logit and the routing weights stay F32 in registers. A scale of 0 skips every launch and keeps the fused base kernels,
+so the logits are bit-identical to the unadapted forward. Any rank (loops, no static limit; the Qwen host's 256 cap does not exist here); rank only changes the `tmp` buffer and the factor bytes.
+
+**VRAM (7A1B, per unit of rank, F16 factors).** Non-expert sites 1,082,764 elements = **2.17 MB per rank** (29 M layers 15,024 + 7 V layers 31,876 + 36 x 11,776 for router / latent / shared); routed experts, all 256 x 36 layers x (up + down) =
+21,233,664 elements = **42.5 MB per rank**. Rank 16 all non-expert sites: 35 MB; plus all experts: 715 MB. Rank 64 plus all experts: 2.9 GB (q8_0-safe2 weights 6.9 GB + this = 9.8 GB, inside 12 GB with the 512 MiB reserve);
+rank 128 plus all experts does not fit a 12 GB card and is refused up front by an admission check (`StageAdapter`: factors + 256 MiB reserve against free VRAM, no spill, the previous adapter stays live). Other components: 4 expert pointer
+tables per adapted layer, 256 x 8 B each (295 KB for all 36 layers); `tmp` 3 KB per rank (256-token chunk x top-6 rows x 2 B). The recurrent state (section 4) and the K/V history are unchanged.
+
+**State.** The model owns one sequence state: one adapter (or none) must serve a whole sequence (prefill and decode); the recurrent state and K/V history computed under one adapter are not valid under another, and a call at position 0 restarts them.
+There is no `ForwardBatch` on this model (single owned sequence), so the "batch" of the tests is a multi-token prefill chunk (chunk sizes 1 / 3 / default are bit-identical under an adapter).
+
+**Tests (RTX 3060 runner, none run here).** `CudaOlalaLoraTests` (GPU; fixture `SyntheticOlalaGguf`, generated in memory, no files needed; the opt-in real-model test reads `DOTLLM_OLALA_Q8_GGUF` or the HF cache): the oracle is the CPU Olala forward on a merged-weights copy
+(`W + (alpha/rank) A B` in F32, `OlalaLoraTestSupport.WriteMerged`), so it needs no CPU LoRA path. Arms: the F32-activation control with an F32 tmp (KL < 1e-9, |dlogit| < 1e-4; sees every site) and the shipped BF16 arm (KL < 2e-4); all tolerances are
+**provisional** until measured. No-GPU guards: `CudaOlalaLoraSitesTests` (site table vs the 7A1B tensor shapes, admission, `IsCompatible`, the PTX entry points and the `olala_route` parameter count).
+
+**Mutants.** Host-side seams (`CudaOlalaLoraMutant`: adapter ignored, applied twice, scale dropped, rank off by one, a site skipped, wrong layer, shared-up delta after the ReLU^2) run inside `CudaOlalaLoraTests.Mutant_IsDetectedByTheControlArmGate`.
+Kernel-level mutants (`scripts/olala-lora-mutants.ps1`, 12 edits of `olala.cu`, rebuilt as `olala_f32act.ptx` only, each with the test that must fail: router delta dropped / after the sigmoid / wrong A stride, routed up without ReLU^2 or ReLU^2
+only for adapted experts, routed down unweighted or reading the wrong hidden row, dense apply always ReLU^2 / scale dropped / wrong row stride, `olala_moe_up` ignoring `epi`, BF16 tmp rounding replaced by truncation) need the GPU run; `-GenerateOnly`
+proves every patch applies and compiles (done on the dev host: 12 of 12). `OlalaLoraMergedOracleCpuTests` (CPU only) proves the instrument: the alpha-0 merge is bit-identical to the base forward, the merged tensors equal `W + scale A B` (expert slice only),
+the factors are F16-exact, and every one of the 19 site groups moves the CPU logits (weakest: `attn_shift_k`, KL 3e-6).

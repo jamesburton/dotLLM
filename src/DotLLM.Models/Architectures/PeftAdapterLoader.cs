@@ -27,7 +27,7 @@ namespace DotLLM.Models.Architectures;
 /// load (only F32, F16, BF16 implemented this commit — anything else throws).
 /// </para>
 /// </remarks>
-public static unsafe class PeftAdapterLoader
+public static unsafe partial class PeftAdapterLoader
 {
     private static readonly Regex ProjectionPathRegex = new(
         @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.|language_model\.)?layers\.(?<layer>\d+)\.(?<scope>self_attn|mlp)\.(?<proj>q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
@@ -271,6 +271,11 @@ public static unsafe class PeftAdapterLoader
     /// Optional base-model <see cref="ModelConfig"/>. When supplied, the loader
     /// validates layer count, hidden size, and per-projection dimensions and
     /// throws <see cref="InvalidDataException"/> at load time on mismatch.
+    /// It also decides the q/k row order: for a llama.cpp GGUF of the Llama family the
+    /// q_proj / k_proj up-projection rows are permuted the way the converter permuted the
+    /// base (#2200, <see cref="LlamaCppQkRowPermutation"/>). Without a config the factors
+    /// stay in Hugging Face order, which is only correct for a base in that order, so
+    /// pass the config whenever the adapter will run on a GGUF.
     /// </param>
     /// <param name="preserveSourceDType">
     /// When <c>true</c>, F16 / BF16 source tensors are stored verbatim in the
@@ -299,6 +304,7 @@ public static unsafe class PeftAdapterLoader
 
         // ── adapter_config.json ─────────────────────────────────────
         var meta = ParseAdapterConfig(configPath);
+        RequireNoFullReplacementModules(name, configPath);   // modules_to_save / trainable_token_indices: full replacement weights, not LoRA (#2173)
         if (meta.UseRsLora)
             throw new NotSupportedException(
                 $"PEFT adapter '{name}' has use_rslora=true. rsLoRA scaling is a follow-up; "
@@ -333,6 +339,9 @@ public static unsafe class PeftAdapterLoader
                     + $"intermediate={baseConfig.IntermediateSize}). See adapter shapes above.");
             }
 
+            // PEFT factors are in Hugging Face row order; a llama.cpp GGUF of the Llama family stores q/k rows permuted (#2200).
+            LlamaCppQkRowPermutation.ConvertToBaseOrder(adapter, LoraQkRowOrder.HuggingFace, baseConfig, PeftUpProjectionElements(safetensors));
+
             transferred = true;
             return adapter;
         }
@@ -340,6 +349,20 @@ public static unsafe class PeftAdapterLoader
         {
             if (!transferred) adapter.Dispose();
         }
+    }
+
+    /// <summary>Element counts of the q/k <c>lora_B</c> tensors as stored in the file (the row-width source for the #2200 permutation).</summary>
+    private static LlamaCppQkRowPermutation.UpProjectionElements PeftUpProjectionElements(SafetensorsFile file)
+    {
+        var counts = new Dictionary<(int, string, LoraRegion), long>();
+        foreach (var t in file.Tensors)
+        {
+            var m = ProjectionPathRegex.Match(t.Name);
+            if (!m.Success || m.Groups["which"].Value != "B" || m.Groups["proj"].Value is not ("q_proj" or "k_proj")) continue;
+            var region = m.Groups["enc"].Success ? LoraRegion.Encoder : m.Groups["dec"].Success ? LoraRegion.Decoder : LoraRegion.Any;
+            counts[(int.Parse(m.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture), m.Groups["proj"].Value, region)] = t.ElementCount;
+        }
+        return (layer, proj, region) => counts.TryGetValue((layer, proj, region), out long n) ? n : null;
     }
 
     private static void LoadTensors(SafetensorsFile file, LoraAdapter adapter, int rank,
@@ -367,14 +390,9 @@ public static unsafe class PeftAdapterLoader
 
         foreach (var tensor in file.Tensors)
         {
-            // Embedding / lm_head LoRA — rare, log via a structured exception
-            // rather than silently dropping when encountered.
-            if (tensor.Name.Contains("lora_embedding_A", StringComparison.Ordinal)
-                || tensor.Name.Contains("lora_embedding_B", StringComparison.Ordinal))
-            {
-                // Skip with a record so the diagnostic is auditable.
-                continue;
-            }
+            // Embedding / lm_head LoRA (#2173) are model-level sites, applied by the host; a modules_to_save / trainable-token replacement weight is refused by name. They were
+            // silently skipped here before (an adapter that changed the embedding ran with the change dropped).
+            if (TryClaimModelSiteTensor(adapter.Name, tensor, pending)) continue;
 
             if (MagnitudeSuffixRegex.Match(tensor.Name) is { Success: true } magMatch)
             {

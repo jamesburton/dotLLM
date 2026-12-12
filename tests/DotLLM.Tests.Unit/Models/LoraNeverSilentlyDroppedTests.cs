@@ -37,6 +37,7 @@ public sealed class LoraNeverSilentlyDroppedTests
     private static readonly string[] Appliers =
     [
         "BertEncoderModel",                        // #2163: embedding forwards apply the adapter (the logits Forward has no LM head and throws)
+        "CudaOlalaTransformerModel",
         "CudaLfm2MoeTransformerModel",
         "CudaNemotronHTransformerModel",
         "CudaQwen3HybridDenseTransformerModel",
