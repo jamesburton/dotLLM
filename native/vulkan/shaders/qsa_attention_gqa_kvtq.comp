@@ -1,0 +1,245 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered  : require
+#extension GL_KHR_shader_subgroup_shuffle    : require
+#extension GL_EXT_control_flow_attributes    : require
+#extension GL_GOOGLE_include_directive       : require
+#define KV_TQ 1
+
+// TurboQuant KV twin of qsa_attention_gqa_f16kv.comp (#2299 V3): the same grouped algorithm, but each lane's 8 columns are read IN PLACE as
+// TQ codes (tq4: one 32-bit word, tq8: two words, both word-aligned so no straddle) and mapped through the centroid table (copied once to
+// shared memory); the per-vector norm is applied to the finished score (K) and folded into the softmax weight (V), so no decoded copy of a
+// row exists anywhere (precision rule 2). Q is already rotated into K code space and the output is rotated back by the host (tq_rotate_*).
+// Layout bounds: TQ_MSE_BITS 4 or 8 (host-gated), head_dim 256. Bindings 12 / 13 / 14 = K norms / V norms / centroids.
+// GQA-grouped twin of qsa_attention_f16kv.comp (#2239 decode depth). Same virtual key list (selected blocks' tokens in ascending
+// block order, then the tail of the incomplete block; every block while the query's block count fits the budget), same push
+// constants and the same partial layout [(lq*numHeads + head)*numSplits + split], so qsa_merge_f32.comp finishes the row.
+//
+// The per-head kernel runs one workgroup per (query head, split), so each of a KV head's G query heads streams the same K / V rows:
+// at the 2051-key QSA budget that is 8 x 4 MiB per layer per decoded token on Qwen4-35B (16 / 2 heads). Here one workgroup serves
+// (KV head, split, query) and reads every listed K / V row once for all G query heads (the layout of
+// attention_f32_splitkv_gqa_v2.glsl at head_dim 256):
+//   - 32 lanes per key, each lane owning 8 adjacent columns (one 16-byte F16 load), 8 keys per pass, a 32-lane partial dot product
+//     finished by subgroupClusteredAdd(32); all of a tile's K (then V) loads are issued before they are used;
+//   - each query head keeps its own online softmax (subgroup s owns heads s, s + nSub, ...);
+//   - P.V uses the same lane -> column mapping, every thread keeps G x 8 accumulators, reduced once per split (shuffle across the two
+//     key slots of a wave64, LDS across waves).
+// Bounds (host-gated): head_dim == 256, G = numHeads / numKvHeads <= GROUP, wave64.
+// Grid: x = numKvHeads * numSplits (KV head fastest, so co-resident workgroups read neighbouring slices of the same rows), y = qCount.
+
+#define HEAD_DIM 256
+#define TILE_KV  64
+#define WG_SIZE  256
+#define LANES    32                     // lanes per key, 8 columns each
+#define SLOTS    (WG_SIZE / LANES)      // keys per pass
+#define PASSES   (TILE_KV / SLOTS)
+#define NEG_INF  (-3.4e38)
+layout(constant_id = 0) const uint GROUP = 8u;
+#define MAX_GROUP 8
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufQ       { float q[]; };       // [T, numHeads * head_dim]
+#include "kv_load.glsl"   // BufK / BufV code words at bindings 1 / 2 (kw / vw), norms 12 / 13 (kn / vn), centroids 14 (tqCent)
+layout(set = 0, binding = 3, std430) readonly  buffer BufSel     { int   sel[]; };     // [qCount, selStride] ascending block ids
+layout(set = 0, binding = 4, std430) writeonly buffer BufPartOut { float partOut[]; }; // [qCount*numHeads*numSplits, head_dim]
+layout(set = 0, binding = 5, std430) writeonly buffer BufPartMS  { float partMS[]; };  // [qCount*numHeads*numSplits, 2]
+
+layout(push_constant) uniform PushConstants {
+    uint  qBase;
+    uint  qCount;
+    uint  firstPos;
+    uint  numHeads;
+    uint  numKvHeads;
+    uint  headDim;
+    uint  blockSize;
+    uint  budgetBlocks;
+    uint  numSplits;
+    uint  selStride;
+    float scale;
+} pc;
+
+shared vec4  qShared[MAX_GROUP * HEAD_DIM / 4];
+shared float scoreTile[MAX_GROUP * TILE_KV];
+shared uint  posTile[TILE_KV];
+shared float centS[1 << TQ_MSE_BITS];
+shared float runMax[MAX_GROUP];
+shared float runSum[MAX_GROUP];
+shared float corr[MAX_GROUP];
+
+// 8 consecutive codes of one lane (word aligned: tq4 = word w.x, tq8 = words w.x / w.y) through the shared centroid table, WITHOUT the norm.
+vec4 cen4(uint w, uint sh) {
+    return vec4(centS[(w >> sh) & TQ_CODE_MASK], centS[(w >> (sh + TQ_MSE_BITS)) & TQ_CODE_MASK],
+                centS[(w >> (sh + 2u * TQ_MSE_BITS)) & TQ_CODE_MASK], centS[(w >> (sh + 3u * TQ_MSE_BITS)) & TQ_CODE_MASK]);
+}
+vec4 lo4(uvec2 r) { return cen4(r.x, 0u); }
+vec4 hi4(uvec2 r) { return TQ_MSE_BITS == 4u ? cen4(r.x, 16u) : cen4(r.y, 0u); }
+// The code words of one lane's 8 columns of head vector hv: tq4 reads one word (y unused), tq8 two.
+uvec2 loadCodes(bool isK, uint hv, uint lane) {
+    uint base = hv * TQ_CODE_UINTS + (TQ_MSE_BITS == 4u ? lane : 2u * lane);
+    if (isK) return TQ_MSE_BITS == 4u ? uvec2(kw[base], 0u) : uvec2(kw[base], kw[base + 1u]);
+    return TQ_MSE_BITS == 4u ? uvec2(vw[base], 0u) : uvec2(vw[base], vw[base + 1u]);
+}
+
+void main() {
+    uint lq      = gl_WorkGroupID.y;
+    uint hkv     = gl_WorkGroupID.x % pc.numKvHeads;
+    uint splitId = gl_WorkGroupID.x / pc.numKvHeads;
+    uint tq      = pc.qBase + lq;
+    uint tid     = gl_LocalInvocationID.x;
+    uint G       = pc.numHeads / pc.numKvHeads;
+    uint hq0     = hkv * G;
+
+    uint p       = pc.firstPos + tq;
+    uint nb      = (p + 1u) / pc.blockSize;
+    bool dense   = nb <= pc.budgetBlocks;
+    uint nSel    = dense ? nb : pc.budgetBlocks;
+    uint selKeys = nSel * pc.blockSize;
+    uint nKeys   = selKeys + (p + 1u - nb * pc.blockSize);
+
+    uint splitLen   = (nKeys + pc.numSplits - 1u) / pc.numSplits;
+    uint chunkStart = min(splitId * splitLen, nKeys);
+    uint chunkEnd   = min(chunkStart + splitLen, nKeys);
+
+    uint qRow = tq * pc.numHeads * HEAD_DIM;
+    for (uint i = tid; i < G * (HEAD_DIM / 4u); i += WG_SIZE) {
+        uint g = i / (HEAD_DIM / 4u), c = i - g * (HEAD_DIM / 4u);
+        uint b = qRow + (hq0 + g) * HEAD_DIM + c * 4u;
+        qShared[g * (HEAD_DIM / 4u) + c] = vec4(q[b], q[b + 1u], q[b + 2u], q[b + 3u]);
+    }
+    if (tid < G) { runMax[tid] = NEG_INF; runSum[tid] = 0.0; }
+    for (uint i = tid; i < (1u << TQ_MSE_BITS); i += WG_SIZE) centS[i] = tqCent[i];
+
+    uint lane = tid & (LANES - 1u);   // columns 8 * lane .. 8 * lane + 7
+    uint slot = tid / LANES;          // key slot within a pass
+    uint q4   = lane * 2u;            // this lane's first vec4 of a Q row in qShared
+
+    vec4 acc[GROUP * 2u];
+    [[unroll]] for (uint i = 0u; i < GROUP * 2u; i++) acc[i] = vec4(0.0);
+
+    uint nSub = gl_NumSubgroups, sgId = gl_SubgroupID, sgLane = gl_SubgroupInvocationID, sgSize = gl_SubgroupSize;
+
+    for (uint tStart = chunkStart; tStart < chunkEnd; tStart += uint(TILE_KV)) {
+        uint tileLen = min(tStart + uint(TILE_KV), chunkEnd) - tStart;
+        // Resolve the tile's virtual keys to cache positions once.
+        if (tid < tileLen) {
+            uint i = tStart + tid;
+            uint pos;
+            if (i < selKeys) {
+                uint blk = i / pc.blockSize;
+                uint b = dense ? blk : uint(sel[lq * pc.selStride + blk]);
+                pos = b * pc.blockSize + (i - blk * pc.blockSize);
+            } else {
+                pos = nb * pc.blockSize + (i - selKeys);
+            }
+            posTile[tid] = pos;
+        }
+        barrier();
+
+        // 1. Scores. All K loads first (an out-of-tile slot re-reads the tile's last key), then G dot products per key.
+        uvec2 kr[PASSES];
+        float kn_[PASSES];
+        [[unroll]] for (uint ps = 0u; ps < PASSES; ps++) {
+            uint t = min(ps * SLOTS + slot, tileLen - 1u);
+            uint hv = posTile[t] * pc.numKvHeads + hkv;
+            kr[ps] = loadCodes(true, hv, lane);
+            kn_[ps] = tqNorm(kn[tqNormWord(hv)], hv);
+        }
+        [[unroll]] for (uint ps = 0u; ps < PASSES; ps++) {
+            uint t = ps * SLOTS + slot;
+            vec4 ka = lo4(kr[ps]), kb = hi4(kr[ps]);
+            float part[GROUP];
+            [[unroll]] for (uint g = 0u; g < GROUP; g++)
+                part[g] = g < G ? dot(qShared[g * (HEAD_DIM / 4u) + q4], ka) + dot(qShared[g * (HEAD_DIM / 4u) + q4 + 1u], kb) : 0.0;
+            [[unroll]] for (uint g = 0u; g < GROUP; g++) part[g] = subgroupClusteredAdd(part[g], LANES);
+            if (t < tileLen && lane < G) {
+                float mine = part[0];
+                [[unroll]] for (uint g = 1u; g < GROUP; g++) if (lane == g) mine = part[g];
+                scoreTile[lane * TILE_KV + t] = mine * (pc.scale * kn_[ps]);   // the K norm scales the finished dot
+            }
+        }
+
+        // V rows do not depend on the softmax: issue them before the barrier.
+        uvec2 vr[PASSES];
+        float vn_[PASSES];
+        [[unroll]] for (uint ps = 0u; ps < PASSES; ps++) {
+            uint t = min(ps * SLOTS + slot, tileLen - 1u);
+            uint hv = posTile[t] * pc.numKvHeads + hkv;
+            vr[ps] = loadCodes(false, hv, lane);
+            vn_[ps] = tqNorm(vn[tqNormWord(hv)], hv);
+        }
+        barrier();
+
+        // 2. Online softmax per query head.
+        for (uint g = sgId; g < G; g += nSub) {
+            float m = NEG_INF;
+            for (uint t = sgLane; t < tileLen; t += sgSize) m = max(m, scoreTile[g * TILE_KV + t]);
+            float tileMax = subgroupMax(m);
+            float oldMax = runMax[g];
+            float newMax = max(oldMax, tileMax);
+            float c = (oldMax > NEG_INF * 0.5) ? exp(oldMax - newMax) : 0.0;
+            float s = 0.0;
+            for (uint t = sgLane; t < tileLen; t += sgSize) {
+                float w = exp(scoreTile[g * TILE_KV + t] - newMax);
+                scoreTile[g * TILE_KV + t] = w;
+                s += w;
+            }
+            float tileSum = subgroupAdd(s);
+            if (subgroupElect()) { runSum[g] = runSum[g] * c + tileSum; runMax[g] = newMax; corr[g] = c; }
+        }
+        barrier();
+
+        // 3. P.V on the rows loaded above; an out-of-tile slot adds nothing.
+        [[unroll]] for (uint g = 0u; g < GROUP; g++) {
+            float cg = g < G ? corr[g] : 0.0;
+            acc[2u * g] *= cg; acc[2u * g + 1u] *= cg;
+        }
+        [[unroll]] for (uint ps = 0u; ps < PASSES; ps++) {
+            uint t = ps * SLOTS + slot;
+            if (t < tileLen) {
+                vec4 va = lo4(vr[ps]), vb = hi4(vr[ps]);
+                [[unroll]] for (uint g = 0u; g < GROUP; g++) {
+                    if (g < G) {
+                        float w = scoreTile[g * TILE_KV + t] * vn_[ps];   // the V norm folds into the weight (the softmax sum took the raw weight)
+                        acc[2u * g] += w * va; acc[2u * g + 1u] += w * vb;
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    // 4. Reduce the 8 key slots: the 2 slots of a wave64 by a shuffle, then the waves through qShared (dead after the loop), two query
+    //    heads per round (4 waves x 2 heads x 64 vec4 = the 8 KiB of qShared).
+    [[unroll]] for (uint i = 0u; i < GROUP * 2u; i++) acc[i] += subgroupShuffleXor(acc[i], 32u);
+    for (uint r = 0u; 2u * r < G; r++) {
+        barrier();
+        if (sgLane < LANES) {
+            [[unroll]] for (uint gg = 0u; gg < 2u; gg++) {
+                uint g = 2u * r + gg;
+                vec4 a0 = vec4(0.0), a1 = vec4(0.0);
+                [[unroll]] for (uint h = 0u; h < GROUP; h++) if (h == g) { a0 = acc[2u * h]; a1 = acc[2u * h + 1u]; }
+                qShared[(sgId * 2u + gg) * (HEAD_DIM / 4u) + q4] = a0;
+                qShared[(sgId * 2u + gg) * (HEAD_DIM / 4u) + q4 + 1u] = a1;
+            }
+        }
+        barrier();
+        for (uint i = tid; i < 2u * (HEAD_DIM / 4u); i += WG_SIZE) {
+            uint gg = i / (HEAD_DIM / 4u), c = i - gg * (HEAD_DIM / 4u);
+            uint g = 2u * r + gg;
+            if (g < G) {
+                vec4 sum = vec4(0.0);
+                for (uint w = 0u; w < nSub; w++) sum += qShared[(w * 2u + gg) * (HEAD_DIM / 4u) + c];
+                uint row = (lq * pc.numHeads + hq0 + g) * pc.numSplits + splitId;
+                uint o = row * HEAD_DIM + c * 4u;
+                partOut[o] = sum.x; partOut[o + 1u] = sum.y; partOut[o + 2u] = sum.z; partOut[o + 3u] = sum.w;
+            }
+        }
+    }
+    if (tid < G) {
+        uint row = (lq * pc.numHeads + hq0 + tid) * pc.numSplits + splitId;
+        partMS[row * 2u + 0u] = runMax[tid];
+        partMS[row * 2u + 1u] = runSum[tid];
+    }
+}
