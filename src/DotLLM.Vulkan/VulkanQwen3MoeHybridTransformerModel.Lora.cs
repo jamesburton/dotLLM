@@ -157,6 +157,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <summary>Descriptor sets cached by the LoRA delta kernels (test seam: an adapter switch must leave only the new adapter's).</summary>
     internal int LoraCachedSets => _loraKernels.Sum(k => k?.CachedSets ?? 0) + (_moeLoraPacked?.CachedSets ?? 0);
 
+    /// <summary>Adapter uploads this model holds (test seam, #2143: a released adapter's go at the next forward or drain).</summary>
+    internal int LoraCachedUploads => _loraCache?.Count ?? 0;
+
     /// <summary>Times the delta kernels' caches were reset because a different adapter became active (test seam).</summary>
     internal int LoraCacheSwitchResets { get; private set; }
 
@@ -174,9 +177,33 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, IGdnState?, IMtpState?)"/> with an optional runtime LoRA adapter (#2121); a null adapter is the base path.
     /// The adapter is admitted whole before any device work, uploaded once (cached per adapter), and consulted for this call only.
     /// </summary>
+    /// <inheritdoc/>
+    /// <remarks>#2143: frees what this model staged for adapters the registry released; called by the server under the model's gate when an adapter goes,
+    /// so an idle model (or one serving only base requests) does not hold a deleted adapter's device memory.</remarks>
+    public void DrainReleasedLoraAdapters() { if (_loraReleased is { IsEmpty: false }) DrainReleasedLora(); }
+
+    /// <summary>The base forwards' drain: only outside an adapter forward (which drained at its own start, before staging its adapter).</summary>
+    private void DrainReleasedLoraOnBasePath() { if (_loraReleased is { IsEmpty: false } && _currentLora is null) DrainReleasedLora(); }
+
+    // Adapters the registry released (#2143, LoraAdapterLifetime): their uploads are dropped at this model's next forward, on its own thread.
+    private readonly LoraReleaseInbox _loraReleased = new();
+
+    private void DrainReleasedLora()
+    {
+        bool dropped = false;
+        while (_loraReleased is not null && _loraReleased.TryTake(out var released))
+        {
+            if (DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_loraValidated, released)) _loraValidated = null;
+            dropped |= _loraCache is not null && _loraCache.Remove(released) > 0;
+        }
+        // A freed buffer handle can be recycled by the next allocation: no descriptor set may still name one (as when the cache grows).
+        if (dropped) { _kernels.InvalidateAll(); _iqF16Prefill?.InvalidateDescriptorCache(); InvalidateLoraCaches(); _loraCachesFor = null; }
+    }
+
     internal ITensor ForwardAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, IGdnState? gdnState,
         ILoraAdapter? adapter, IMtpState? mtpState)
     {
+        if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState);
         RequireAdapterAcceptable(adapter);
         // #2131: a zero scale makes every delta zero, but dispatching it still turns -0 into +0 and bypasses the fused routes; the base forward is the bit-identical answer.
@@ -221,6 +248,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         _loraCache ??= new VulkanLoraAdapterCache(_device);
         long before = _loraCache.Epoch;   // an eviction + upload keeps Count but frees buffers: compare the epoch
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), contract);
+        _loraReleased?.Watch(adapter);   // #2143
         LoraKernel(vk.Format);
         if (vk.PackedGroupCount > 0) _moeLoraPacked ??= MoeIndexedLoraDeltaW16Kernel.Create(_device, _kernels.SpvDir);
         LastLoraDeviceBytes = vk.DeviceBytes;

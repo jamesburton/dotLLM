@@ -2027,6 +2027,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
                            int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly,
                            DotLLM.Core.Diagnostics.HiddenStateTapRegistry.Snapshot? taps)
     {
+        DrainReleasedLoraOnBasePath();   // #2143: a released adapter's staged copy goes under base-only traffic too
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         if (_q4 is not null)

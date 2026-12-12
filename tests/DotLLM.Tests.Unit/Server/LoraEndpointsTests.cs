@@ -125,9 +125,99 @@ public sealed class LoraEndpointsTests
         using var registry = new LoraAdapterRegistry((n, p) => NewSyntheticAdapter(n));
         registry.Load("present", "p");
         var state = NewState(registry);
-        var adapter = LoraEndpoints.Resolve("present", state);
-        Assert.NotNull(adapter);
-        Assert.Equal("present", adapter!.Name);
+        using var lease = LoraEndpoints.Resolve("present", state);
+        Assert.NotNull(lease);
+        Assert.Equal("present", lease!.Adapter.Name);
+        Assert.Equal(1, registry.LeaseCount("present"));   // the request holds it until it disposes the lease
+    }
+
+    // ── Adapter lifetime: leases (#2143) ────────────────────────────────
+
+    /// <summary>A LoRA adapter that counts its disposals and, like <see cref="LoraAdapter"/>, throws once disposed.</summary>
+    private sealed class CountingAdapter(string name) : ILoraAdapter
+    {
+        private readonly LoraAdapter _inner = new(name, rank: 4, alpha: 8f, targetModules: ["q_proj"]);
+        public int Disposals;
+        public string Name => _inner.Name;
+        public int Rank => _inner.Rank;
+        public float Alpha => _inner.Alpha;
+        public IReadOnlyList<string> TargetModules => _inner.TargetModules;
+        public LoraLayerWeights? GetLayerWeights(int layerIndex, string projName, LoraRegion region = LoraRegion.Any) => _inner.GetLayerWeights(layerIndex, projName, region);
+        public bool IsCompatible(DotLLM.Core.Models.ModelConfig baseConfig) => true;
+        public void Dispose() { Interlocked.Increment(ref Disposals); _inner.Dispose(); }
+    }
+
+    [Fact]
+    public void Unload_WithALeaseHeld_DefersTheDisposal_UntilTheLastLeaseIsReleased_ExactlyOnce()
+    {
+        var adapter = new CountingAdapter("a");
+        using var registry = new LoraAdapterRegistry((_, _) => adapter);
+        registry.Load("a", "p");
+        var first = registry.Acquire("a")!;
+        var second = registry.Acquire("a")!;
+
+        registry.Unload("a");
+        Assert.Equal(0, adapter.Disposals);                         // two requests still run with it
+        Assert.Null(registry.Get("a"));                             // the name is gone at once
+        Assert.Null(registry.Acquire("a"));                         // a request after the unload gets no lease ...
+        Assert.Throws<LoraAdapterNotFoundException>(() => LoraEndpoints.Resolve("a", NewState(registry)));   // ... and the route answers 400 not-found
+        Assert.Null(first.Adapter.GetLayerWeights(0, "q_proj"));   // the held adapter is intact (no throw)
+
+        first.Dispose();
+        first.Dispose();                                            // idempotent: must not release the second lease's hold
+        Assert.Equal(0, adapter.Disposals);
+        second.Dispose();
+        Assert.Equal(1, adapter.Disposals);                         // the last lease disposed it
+        registry.Dispose();
+        Assert.Equal(1, adapter.Disposals);                         // exactly once
+        Assert.Throws<ObjectDisposedException>(() => adapter.GetLayerWeights(0, "q_proj"));   // and a stray reference fails loudly, never "no weights"
+    }
+
+    [Fact]
+    public void Unload_WithoutALease_DisposesAtOnce_AndRegistryDispose_DefersLeasedAdapters()
+    {
+        var a = new CountingAdapter("a");
+        var b = new CountingAdapter("b");
+        var registry = new LoraAdapterRegistry((n, _) => n == "a" ? a : b);
+        registry.Load("a", "p");
+        registry.Load("b", "p");
+
+        registry.Unload("a");
+        Assert.Equal(1, a.Disposals);                                // nothing held it
+
+        var lease = registry.Acquire("b")!;
+        registry.Dispose();                                          // shutdown / model swap while a request runs on b
+        Assert.Equal(0, b.Disposals);
+        lease.Dispose();
+        Assert.Equal(1, b.Disposals);
+    }
+
+    [Fact]
+    public void Resolve_OnAModelThatCannotApplyAdapters_LeavesNoLeaseHeld()
+    {
+        var adapter = new CountingAdapter("x");
+        using var registry = new LoraAdapterRegistry((_, _) => adapter);
+        registry.Load("x", "p");
+        var state = NewState(registry);
+        state.Model = new NoLoraModel();
+        Assert.Throws<LoraNotSupportedException>(() => LoraEndpoints.Resolve("x", state));
+        Assert.Equal(0, registry.LeaseCount("x"));
+        registry.Unload("x");
+        Assert.Equal(1, adapter.Disposals);                          // no leaked lease kept it alive
+    }
+
+    private sealed class NoLoraModel : DotLLM.Core.Models.IModel
+    {
+        public DotLLM.Core.Models.ModelConfig Config => new()
+        {
+            VocabSize = 8, NumLayers = 1, NumAttentionHeads = 1, NumKvHeads = 1, HiddenSize = 4, IntermediateSize = 8, HeadDim = 4,
+            MaxSequenceLength = 16, Architecture = DotLLM.Core.Configuration.Architecture.Llama,
+        };
+        public long ComputeMemoryBytes => 0;
+        public bool SupportsRuntimeLora => false;
+        public DotLLM.Core.Tensors.ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d) => throw new NotSupportedException();
+        public DotLLM.Core.Tensors.ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, DotLLM.Core.Attention.IKvCache? kv) => throw new NotSupportedException();
+        public void Dispose() { }
     }
 
     /// <summary>
@@ -140,19 +230,10 @@ public sealed class LoraEndpointsTests
         using var registry = new LoraAdapterRegistry((n, p) => NewSyntheticAdapter(n));
         registry.Load("present", "p");
         var state = NewState(registry);   // no live model
-        Assert.NotNull(LoraEndpoints.Resolve("present", state));
+        using (var live = LoraEndpoints.Resolve("present", state)) Assert.NotNull(live);
         var view = new ServerState.ModelView("admitted", null, null, null, new NoLoraModel(), null, state.Options, null);
         Assert.Throws<DotLLM.Core.Lora.LoraNotSupportedException>(() => LoraEndpoints.Resolve("present", state, view));
-    }
-
-    private sealed class NoLoraModel : DotLLM.Core.Models.IModel
-    {
-        public DotLLM.Core.Models.ModelConfig Config => throw new NotImplementedException();
-        public long ComputeMemoryBytes => 0;
-        public bool SupportsRuntimeLora => false;
-        public DotLLM.Core.Tensors.ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d) => throw new NotImplementedException();
-        public DotLLM.Core.Tensors.ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, DotLLM.Core.Attention.IKvCache? kv) => throw new NotImplementedException();
-        public void Dispose() { }
+        Assert.Equal(0, registry.LeaseCount("present"));   // the refusal left no lease held
     }
 
     [Fact]

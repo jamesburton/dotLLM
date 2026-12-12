@@ -52,6 +52,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
         ILoraAdapter? adapter, bool lastTokenLogitsOnly)
     {
+        if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();   // #2143: on this model's thread, before anything of this forward is enqueued
         if (adapter is null || (AdapterOnSingleRowOnlyMutant && tokenIds.Length > 1)) return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly);
         ObjectDisposedException.ThrowIf(_disposed, this);
         RequireAdapterAcceptable(adapter);   // before any device work or state change (cached per adapter)
@@ -67,6 +68,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             _moeLoraStaged?.Dispose();
             _moeLoraStaged = null;
             _moeLoraStaged = new CudaMoeLoraHook(adapter, MoeNumExperts(), allowQ8Tmp: _q4 is not null);   // #2228: q8_0 stage-1 tmp is Qwen4-Exp only; other hosts ignore DOTLLM_LORA_TMP=q8_0 with a one-time warning
+            _loraReleased?.Watch(adapter);   // #2143: freed when the registry releases it
         }
         // #2168: the stage-1 tmp defaults to BF16 (owner decision 2026-12-03; DOTLLM_LORA_TMP=f32 opts out), resolved once by the hook at staging (no per-forward environment read).
         _moeLoraStaged.TmpBf16Override = LoraTmpBf16Override;
@@ -74,6 +76,31 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         _moeLora = _moeLoraStaged;
         try { return Forward(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly); }
         finally { _moeLora = null; }
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>#2143: frees what this model staged for adapters the registry released; called by the server under the model's gate when an adapter goes,
+    /// so an idle model (or one serving only base requests) does not hold a deleted adapter's device memory.</remarks>
+    public void DrainReleasedLoraAdapters() { if (_loraReleased is { IsEmpty: false }) DrainReleasedLora(); }
+
+    /// <summary>The base forwards' drain: only outside an adapter forward (which drained at its own start, before staging its adapter).</summary>
+    private void DrainReleasedLoraOnBasePath() { if (_loraReleased is { IsEmpty: false } && _moeLora is null) DrainReleasedLora(); }
+
+    // Adapters the registry released (#2143): their staged factors are freed at this model's next forward, on its own thread (LoraAdapterLifetime).
+    private readonly LoraReleaseInbox _loraReleased = new();
+
+    private void DrainReleasedLora()
+    {
+        while (_loraReleased is not null && _loraReleased.TryTake(out var released))
+        {
+            if (DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_validatedAdapter, released)) _validatedAdapter = null;
+            if (_moeLoraStaged is not null && DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_moeLoraStaged.Source, released))
+            {
+                _context.MakeCurrent();
+                _moeLoraStaged.Dispose();
+                _moeLoraStaged = null;
+            }
+        }
     }
 
     private int MoeNumExperts()

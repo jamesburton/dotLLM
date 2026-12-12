@@ -56,6 +56,147 @@ public sealed partial class TextGenerator
     private int[]? _recurrentPrefixLastPrompt;
     private int? _recurrentPrefixLastSuffixBoundary;   // _recurrentPrefixLastPrompt's generation-prompt boundary (issue #1093)
 
+    // Recurrent prefix partitions keyed on adapter identity (#2143). The single-slot fields above (entry, last prompt, boundary) and the token clock belong to the
+    // ACTIVE partition: the base model's, or that of the one adapter (by reference) the last adapter request ran with. A request selects its partition before it
+    // resolves its prefix, so a base request can never restore adapter-conditioned state and an adapter request never restores base state or another adapter's.
+    //
+    // What survives a switch depends on the storage (#2143 review):
+    // - Single slot, EXCLUSIVE KV storage (CPU, Vulkan, the CUDA paged caches): the partition being left is parked with its entry, so a base conversation survives an
+    //   adapter request and resumes after it. The parked entry is a second resident KV (2 x layers x kvHeads x headDim x its MaxLength x the KV element size, plus its
+    //   checkpoints: one recurrent state each). It is not charged to any budget up front; instead it yields: when the active request's KV allocation or growth is
+    //   refused (DeviceMemoryAdmissionException / TryGrowTo false), the parked entry is dropped and the allocation retried (AllocateKvCache, EnsureRecurrentPrefixKvCapacity).
+    // - Single slot, SHARED KV storage (the CUDA Qwen3.5/3.6 hybrids: one model-owned slot behind every handle): an entry never outlives a request that writes the slot.
+    //   The partition being left loses its entry when it is parked (SelectRecurrentPartition), and every fresh KV allocation drops any retained shared-storage entry
+    //   (AllocateKvCache), which also covers sessions, image requests and the agent policy's protected cold runs. So on shared storage the base entry does NOT survive an
+    //   adapter request (or the reverse); it did not before #2143 either, when any adapter request cleared these caches.
+    // - Tiered cache (MaxEntries > 1 or a host/disk budget): ONE RecurrentPrefixSnapshotCache whose entries carry their partition. Its snapshots are independent copies
+    //   (no pointer into the request's KV), so both partitions' entries survive a switch; the entry count, host and disk budgets and device headroom are shared, never doubled.
+    //
+    // At most one adapter partition is kept besides the base one: a request under a different adapter drops it (its single-slot entry and its tiered entries).
+    private sealed class RecurrentPartition
+    {
+        public RecurrentPrefixEntry? Entry;
+        public int[]? LastPrompt;
+        public int? LastSuffixBoundary;
+        public long TokenClock;
+    }
+
+    private ILoraAdapter? _activePartitionAdapter;       // null: the base partition is active
+    private ILoraAdapter? _parkedPartitionAdapter;       // the parked partition's adapter (null when the parked one is the base partition)
+    private RecurrentPartition? _parked;                 // the inactive partition, if any
+
+    private RecurrentPartition CaptureActivePartition()
+        => new() { Entry = _recurrentPrefix, LastPrompt = _recurrentPrefixLastPrompt, LastSuffixBoundary = _recurrentPrefixLastSuffixBoundary, TokenClock = _recurrentTokenClock };
+
+    private void LoadActivePartition(RecurrentPartition p)
+    {
+        _recurrentPrefix = p.Entry; _recurrentPrefixLastPrompt = p.LastPrompt;
+        _recurrentPrefixLastSuffixBoundary = p.LastSuffixBoundary; _recurrentTokenClock = p.TokenClock;
+    }
+
+    /// <summary>Makes the partition of <paramref name="adapter"/> (null = base) the active one. Called under the generation gate, before the request resolves its prefix.</summary>
+    private void SelectRecurrentPartition(ILoraAdapter? adapter)
+    {
+        if (!_recurrentPrefixEnabled) return;
+        if (!_partitionAdaptersReleased.IsEmpty) DropReleasedAdapterPartitions();
+        if (adapter is not null) _partitionAdaptersReleased.Watch(adapter);   // its partition goes when the registry disposes it (#2143)
+        if (ReferenceEquals(adapter, _activePartitionAdapter)) return;
+        var previous = CaptureActivePartition();
+        var previousAdapter = _activePartitionAdapter;
+        // A parked single-slot entry on shared storage would point into the rows the other partition's requests are about to overwrite: drop it, never park it.
+        DropEntryIfSharedStorage(previous);
+        RecurrentPartition next;
+        if (_parked is not null && ReferenceEquals(_parkedPartitionAdapter, adapter))
+        {
+            next = _parked;                       // swap with the parked partition
+            _parked = previous; _parkedPartitionAdapter = previousAdapter;
+        }
+        else
+        {
+            // The parked partition is a different adapter's (or none): it is dropped. The base partition is never dropped: park it when it is the one being left.
+            if (previousAdapter is null)
+            {
+                if (_parked is not null) DropPartition(_parked, _parkedPartitionAdapter);
+                _parked = previous; _parkedPartitionAdapter = null;
+            }
+            else
+            {
+                DropPartition(previous, previousAdapter);   // leaving an adapter partition for a new adapter: the base one stays parked
+            }
+            next = new RecurrentPartition();
+        }
+        LoadActivePartition(next);
+        _activePartitionAdapter = adapter;
+    }
+
+    // Adapters whose last registry lease was released (LoraAdapterLifetime): their partitions are dropped under the generation gate, at the next request.
+    private readonly LoraReleaseInbox _partitionAdaptersReleased = new();
+
+    /// <summary>Drops the single-slot entry and tiered entries of every adapter the registry has released since the last request (#2143).</summary>
+    private void DropReleasedAdapterPartitions()
+    {
+        while (_partitionAdaptersReleased.TryTake(out var released))
+        {
+            _tieredSnapshots?.RemovePartition(released);
+            if (ReferenceEquals(released, _activePartitionAdapter))
+            {
+                var active = CaptureActivePartition();
+                DropPartition(active, adapter: null);   // its tiered entries went above
+                LoadActivePartition(new RecurrentPartition());
+            }
+            else if (_parked is not null && ReferenceEquals(released, _parkedPartitionAdapter))
+            {
+                DropPartition(_parked, adapter: null);
+                _parked = null;
+                _parkedPartitionAdapter = null;
+            }
+        }
+    }
+
+    /// <summary>Disposes a partition's single-slot entry and, for an adapter partition, its tiered entries.</summary>
+    private void DropPartition(RecurrentPartition partition, ILoraAdapter? adapter)
+    {
+        partition.Entry?.Dispose();
+        partition.Entry = null;
+        if (adapter is not null) _tieredSnapshots?.RemovePartition(adapter);
+    }
+
+    private static void DropEntryIfSharedStorage(RecurrentPartition partition)
+    {
+        if (partition.Entry is { } entry && !entry.Kv.HasExclusiveStorage)
+        {
+            partition.Entry = null;
+            entry.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Drops every retained single-slot entry (active and parked) whose KV has no exclusive storage. Called before any fresh KV is allocated: on shared storage the new
+    /// KV is a handle onto the same model-owned slot, so its forwards overwrite the rows those entries would restore (#2143 review; before, only a miss on the active
+    /// partition dropped its own entry, so a parked entry, a session, an image request or a protected cold run left a stale one behind).
+    /// </summary>
+    private void DropSharedStorageRecurrentEntries()
+    {
+        if (_recurrentPrefix is { } active && !active.Kv.HasExclusiveStorage)
+        {
+            _recurrentPrefix = null;
+            active.Dispose();
+        }
+        if (_parked is not null) DropEntryIfSharedStorage(_parked);
+    }
+
+    /// <summary>Drops the parked partition's single-slot entry so its KV's memory goes to the active request (see the partition comment above). False when there was none.</summary>
+    private bool DropParkedEntryForAdmission()
+    {
+        if (_parked?.Entry is not { } entry) return false;
+        _parked.Entry = null;
+        entry.Dispose();
+        return true;
+    }
+
+    /// <summary>The tiered cache's partition key of the active partition (#2143).</summary>
+    private object? ActiveTieredPartition => _activePartitionAdapter;
+
     // True from ResolveKvCache until the request reaches a normal end (StoreInPrefixCache). Still set in the request's finally
     // means it failed or was abandoned, so the snapshot is dropped (PR #1026 re-review).
     private bool _recurrentPrefixRequestPending;
@@ -117,6 +258,7 @@ public sealed partial class TextGenerator
     private ILoraAdapter? EffectiveAdapter(ILoraAdapter? adapter)
     {
         var d = DefaultAdapter;
+        if (adapter is null && d is null && _defaultAdapterReleased) throw VariantReleased();   // #2143: never the base model in the variant's place
         if (d is not null && adapter is not null && !ReferenceEquals(adapter, d))
             throw new InvalidOperationException("This model is served with its own LoRA adapter (a base + adapter variant); a different adapter cannot be applied to it.");
         return adapter ?? d;
@@ -331,7 +473,7 @@ public sealed partial class TextGenerator
         ArgumentOutOfRangeException.ThrowIfLessThan(snapshots.MaxEntries, 1);
         ArgumentOutOfRangeException.ThrowIfNegative(snapshots.HostBudgetBytes);
         if (_recurrentPrefixEnabled && model is IRecurrentPrefixSnapshotProvider provider && (snapshots.MaxEntries > 1 || snapshots.HostBudgetBytes > 0 || snapshots.DiskBudgetBytes > 0))
-            _tieredSnapshots = new RecurrentPrefixSnapshotCache(provider, snapshots);
+            _tieredSnapshots = new RecurrentPrefixSnapshotCache(provider, snapshots);   // one cache for every adapter partition: one budget (#2143)
         ArgumentOutOfRangeException.ThrowIfNegative(snapshots.StepTokens);
         ArgumentOutOfRangeException.ThrowIfLessThan(snapshots.MaxStepCheckpoints, 1);
         ArgumentOutOfRangeException.ThrowIfNegative(snapshots.StepBudgetBytes);
@@ -1746,7 +1888,7 @@ public sealed partial class TextGenerator
         _requestSavePoint = -1;
         _lastLookupProtected = false;
         LastPrefixCacheTier = null; LastPrefixRestoreMilliseconds = 0;
-        if (adapter is not null) ClearRecurrentPrefixCacheCore();
+        SelectRecurrentPartition(adapter);   // recurrent prefix state is keyed on adapter identity (#2143)
         _requestHadAdapter = adapter is not null;
         // A request carrying images (#2035) reuses no prefix: the cached tokens' ids are identical for different images (same placeholder), so a
         // token-keyed hit would serve another image's KV. It starts from fresh state and stores nothing (StoreInPrefixCache).
@@ -1759,9 +1901,7 @@ public sealed partial class TextGenerator
         // and a stored entry remembers it as the line below which a later request still belongs to the same conversation.
         if (_recurrentPolicy == PrefixCachePolicy.Agent || _prefixCache?.Policy == PrefixCachePolicy.Agent)
             _requestSavePoint = RecurrentSnapshotBoundary.FromSavePointPrefix(promptIds, _tokenizer, savePointPrefix, RecurrentPrefixMinTokens);
-        // An adapter request restores no recurrent prefix (see below), so it must not LEAVE one either: its save-point and end-of-reply checkpoints
-        // would be adapter-conditioned state filed under the base model's tokens, and a later request without the adapter would restore it.
-        if (adapter is not null) _requestSavePoint = -1;
+        // Under an adapter the save-point and end-of-reply checkpoints go to that adapter's own partition (SelectRecurrentPartition), never to the base one.
         // A recurrent (Gated DeltaNet / SSM) model carries per-sequence state that has no position
         // addressing: reusing only the KV half of a cached prefix would leave that state at the END of
         // the previous request. So recurrent models never take a KV-only prefix hit, and every
@@ -1771,9 +1911,9 @@ public sealed partial class TextGenerator
         bool recurrent = _model.RequiresPerSequenceState;
         if (recurrent)
         {
-            if (_recurrentPrefixEnabled && adapter is null && _tieredSnapshots is not null)
+            if (_recurrentPrefixEnabled && _tieredSnapshots is not null)
                 return ResolveTieredRecurrentPrefix(promptIds, promptLen, maxTokens, generationPromptSuffix, out snapshotAt);
-            if (_recurrentPrefixEnabled && adapter is null)
+            if (_recurrentPrefixEnabled)
                 return ResolveRecurrentPrefix(promptIds, promptLen, maxTokens, generationPromptSuffix, out snapshotAt);
             _model.ResetSequenceState();
         }
@@ -1911,6 +2051,23 @@ public sealed partial class TextGenerator
     /// </summary>
     private Core.Attention.IKvCache AllocateKvCache(int cacheSize)
     {
+        DropSharedStorageRecurrentEntries();   // a fresh KV on shared storage overwrites the rows those entries point into (#2143 review)
+        while (true)
+        {
+            try
+            {
+                return AllocateKvCacheCore(cacheSize);
+            }
+            // A parked partition's entry is a second resident KV that nothing admitted up front: it yields to the active request (#2143 review).
+            catch (DeviceMemoryAdmissionException)
+            {
+                if (!DropParkedEntryForAdmission()) throw;
+            }
+        }
+    }
+
+    private Core.Attention.IKvCache AllocateKvCacheCore(int cacheSize)
+    {
         return _kvCacheFactory != null
             ? _kvCacheFactory(_model.Config, cacheSize)
             // KvGeometry.FromConfig is byte-identical to the scalar
@@ -1931,15 +2088,15 @@ public sealed partial class TextGenerator
         // Every normal end of a request passes through here (before its terminal token is yielded): the request succeeded.
         _recurrentPrefixRequestPending = false;
         if (_requestImages is not null) return;   // image requests are never retained (see ResolveKvCache)
-        if (_requestHadAdapter) return;           // adapter-conditioned KV / state is never filed under the base model's tokens (see ResolveKvCache)
 
         // Recurrent models never reuse a KV-only prefix (see ResolveKvCache): nothing to store. The agent-aware single slot does
-        // checkpoint the state at the end of the reply, so the next turn skips the reply too (issue #1654).
+        // checkpoint the state at the end of the reply, so the next turn skips the reply too (issue #1654); under an adapter that is the adapter's own partition.
         if (_model.RequiresPerSequenceState)
         {
-            if (_extraCheckpoints && !_requestHadAdapter) TakeEndOfReplyCheckpoint(kvCache, promptIds, generatedIds);
+            if (_extraCheckpoints) TakeEndOfReplyCheckpoint(kvCache, promptIds, generatedIds);
             return;
         }
+        if (_requestHadAdapter) return;           // the dense prefix caches are keyed by tokens only: adapter-conditioned KV is never filed in them (see ResolveKvCache)
 
         // Cross-request trie (Step 37): record completion so freshly-computed
         // blocks become available to future sequences, then let Dispose run.
@@ -2362,7 +2519,9 @@ public sealed partial class TextGenerator
         if (kv.MaxLength >= exact) return true;
         int headroom = Math.Clamp(needed / 8, RecurrentPrefixKvHeadroom, RecurrentPrefixMaxGrowthHeadroom);
         int target = (int)Math.Min(maxSeq, (long)needed + headroom);
-        return kv.TryGrowTo(target) || (target > exact && kv.TryGrowTo(exact));
+        if (kv.TryGrowTo(target) || (target > exact && kv.TryGrowTo(exact))) return true;
+        // The parked partition's entry yields its memory to the active request's growth before the growth is given up (#2143 review).
+        return DropParkedEntryForAdmission() && (kv.TryGrowTo(target) || (target > exact && kv.TryGrowTo(exact)));
     }
 
     /// <summary>
@@ -2406,7 +2565,7 @@ public sealed partial class TextGenerator
     {
         if (_tieredSnapshots is not null)
         {
-            if (isBoundary) _tieredSnapshots.TryCapture(promptIds, kvCache, position);
+            if (isBoundary) _tieredSnapshots.TryCapture(promptIds, kvCache, position, ActiveTieredPartition);
             return false;
         }
 
@@ -2572,6 +2731,9 @@ public sealed partial class TextGenerator
 
     private void ClearRecurrentPrefixCacheCore()
     {
+        _parked?.Entry?.Dispose();
+        _parked = null;
+        _parkedPartitionAdapter = null;
         _tieredSnapshots?.Clear();
         var entry = _recurrentPrefix;
         _recurrentPrefix = null;

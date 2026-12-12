@@ -2136,6 +2136,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
                            int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly,
                            IMtpState? mtpState)
     {
+        DrainReleasedLoraOnBasePath();   // #2143: a released adapter's staged copy goes under base-only traffic too
         // #1786: an uncached forward that starts at position 0 is a new sequence: drop the previous prompt's model-owned
         // GDN + conv state and its row snapshots first (mirrors the CPU host).
         if (kvCache is null && positions.Length > 0 && positions[0] == 0)

@@ -45,9 +45,10 @@ public static class LoraEndpoints
             try
             {
                 registry.Load(request.Name, request.Path);
-                var adapter = registry.Get(request.Name);
-                if (adapter is null)
+                using var lease = registry.Acquire(request.Name);   // a DELETE racing this response cannot free what it reads (#2143)
+                if (lease is null)
                     return Results.StatusCode(500);
+                var adapter = lease.Adapter;
 
                 return Results.Ok(new LoraLoadResponse
                 {
@@ -97,12 +98,14 @@ public static class LoraEndpoints
 
     /// <summary>
     /// Resolves a <c>lora_adapter</c> request field against the server's
-    /// registry. Returns <c>null</c> when the field is unset or empty;
+    /// registry and takes a lease on it (#2143): the caller holds it, in a <c>using</c> spanning every forward of the request (streaming or
+    /// not, queued or running), so a concurrent <c>DELETE /v1/lora/{name}</c> cannot dispose the adapter under it. Returns <c>null</c> when
+    /// the field is unset or empty;
     /// throws <see cref="LoraAdapterNotFoundException"/> with the available
-    /// names when the requested adapter is unknown, and
-    /// <see cref="DotLLM.Core.Lora.LoraNotSupportedException"/> when the loaded model cannot apply adapters (#2108).
+    /// names when the requested adapter is unknown (or was unloaded), and
+    /// <see cref="DotLLM.Core.Lora.LoraNotSupportedException"/> when the loaded model cannot apply adapters (#2108); no lease is left held on a throw.
     /// </summary>
-    public static ILoraAdapter? Resolve(string? loraAdapterName, ServerState state)
+    public static LoraAdapterLease? Resolve(string? loraAdapterName, ServerState state)
         => Resolve(loraAdapterName, state, null);
 
     /// <summary>
@@ -114,8 +117,8 @@ public static class LoraEndpoints
     /// <param name="loraAdapterName">The request's <c>lora_adapter</c>.</param>
     /// <param name="state">The server state.</param>
     /// <param name="view">The admitted model's view, or null to use the live model.</param>
-    /// <returns>The adapter, or null.</returns>
-    public static ILoraAdapter? Resolve(string? loraAdapterName, ServerState state, ServerState.ModelView? view)
+    /// <returns>A lease on the adapter (the caller disposes it), or null.</returns>
+    public static LoraAdapterLease? Resolve(string? loraAdapterName, ServerState state, ServerState.ModelView? view)
     {
         var admitted = view?.Model ?? state.Model;
         bool admittedIsLive = view?.Model is null || ReferenceEquals(view.Model, state.Model);
@@ -135,12 +138,20 @@ public static class LoraEndpoints
             return null;
 
         var registry = state.LoraRegistry;
-        var adapter = registry?.Get(loraAdapterName);
-        if (adapter is not null)
+        var lease = registry?.Acquire(loraAdapterName);
+        if (lease is not null)
         {
-            // A model that does not apply adapters must refuse here (HTTP 400 lora_not_supported), never run the base model (#2108).
-            DotLLM.Core.Lora.LoraAdmission.EnsureSupported(admitted, adapter);
-            return adapter;
+            try
+            {
+                // A model that does not apply adapters must refuse here (HTTP 400 lora_not_supported), never run the base model (#2108).
+                DotLLM.Core.Lora.LoraAdmission.EnsureSupported(admitted, lease.Adapter);
+                return lease;
+            }
+            catch
+            {
+                lease.Dispose();
+                throw;
+            }
         }
 
         var available = registry?.List() ?? Array.Empty<string>();

@@ -886,6 +886,28 @@ public sealed class TextGeneratorRecurrentPrefixCacheTests
         public void Dispose() => inner.Dispose();
     }
 
+    /// <summary>An exclusive-storage KV that reports its disposal once (the admission test counts the live ones).</summary>
+    private sealed class CountedKv(SimpleKvCache inner, Action onDispose) : IKvCache
+    {
+        private bool _disposed;
+        public int CurrentLength => inner.CurrentLength;
+        public int MaxLength => inner.MaxLength;
+        public void Update(ITensor keys, ITensor values, ReadOnlySpan<int> positions, int layerIndex) => inner.Update(keys, values, positions, layerIndex);
+        public void Update(TensorRef keys, TensorRef values, ReadOnlySpan<int> positions, int layerIndex) => inner.Update(keys, values, positions, layerIndex);
+        public ITensor GetKeys(int layerIndex) => inner.GetKeys(layerIndex);
+        public ITensor GetValues(int layerIndex) => inner.GetValues(layerIndex);
+        public TensorRef GetKeysRef(int layerIndex) => inner.GetKeysRef(layerIndex);
+        public TensorRef GetValuesRef(int layerIndex) => inner.GetValuesRef(layerIndex);
+        public void Rollback(int length) => inner.Rollback(length);
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            inner.Dispose();
+            onDispose();
+        }
+    }
+
     // ── adapter variants (#2111): a model served as "base + adapter" applies its adapter on every path, and leaves nothing a base request could reuse ──
 
     private sealed class StubAdapter : ILoraAdapter
@@ -896,6 +918,7 @@ public sealed class TextGeneratorRecurrentPrefixCacheTests
         public IReadOnlyList<string> TargetModules => ["down_proj"];
         public LoraLayerWeights? GetLayerWeights(int layerIndex, string projName, LoraRegion region = LoraRegion.Any) => null;
         public bool IsCompatible(ModelConfig baseConfig) => true;
+        public IReadOnlyList<(int Layer, string Proj, LoraRegion Region, LoraLayerWeights Weights)>? EnumerateWeights() => [];   // enumerable (no sites): its content digest is defined (#2143 provenance)
         public void Dispose() { }
     }
 
@@ -924,30 +947,230 @@ public sealed class TextGeneratorRecurrentPrefixCacheTests
     }
 
     [Fact]
-    public void DefaultAdapter_RefusesAGenerationSession_RatherThanAnswerFromTheBaseModel()
+    public async Task DefaultAdapter_IsAppliedToEveryForward_OfAGenerationSession()
     {
-        var (cached, _, _) = Build();
-        cached.DefaultAdapter = new StubAdapter();
-        Assert.Throws<NotSupportedException>(() => cached.CreateSession(Opts, new DotLLM.Engine.CacheProvenanceTag("m", "t", "p", "a", "k")));
+        // #2143: a session no longer refuses an adapter; every forward it makes (the prefill, then each decode step) carries it, and the model served with a default
+        // adapter applies it to its sessions too, so a session can never answer from the base model.
+        var (cached, plain, model) = Build();
+        var adapter = new StubAdapter();
+        cached.DefaultAdapter = adapter;
+        var tag = new DotLLM.Engine.CacheProvenanceTag("m", "t", "p", "a", "k");
+
+        await using (var session = cached.CreateSession(Opts, tag.WithLora(adapter)))   // #2143: the tag must cover the variant's adapter
+        {
+            Assert.Same(adapter, session.Adapter);
+            await session.PrefillAsync(Run(5, 12));
+            await session.GenerateUntilBoundaryAsync(new DotLLM.Engine.Samplers.StopConditions.MaxTokensStopCondition(3));
+        }
+        Assert.NotEmpty(model.Adapters);
+        Assert.All(model.Adapters, a => Assert.Same(adapter, a));
+
+        // An explicit session adapter on a generator with no default; the control session on the plain generator carries none.
+        model.Adapters.Clear();
+        await using (var session = plain.CreateSession(Opts, tag.WithLora(adapter), adapter: adapter))
+        {
+            await session.PrefillAsync(Run(5, 12));
+            await session.GenerateUntilBoundaryAsync(new DotLLM.Engine.Samplers.StopConditions.MaxTokensStopCondition(3));
+        }
+        Assert.NotEmpty(model.Adapters);
+        Assert.All(model.Adapters, a => Assert.Same(adapter, a));
+        model.Adapters.Clear();
+        await using (var session = plain.CreateSession(Opts, tag))
+        {
+            await session.PrefillAsync(Run(5, 12));
+            await session.GenerateUntilBoundaryAsync(new DotLLM.Engine.Samplers.StopConditions.MaxTokensStopCondition(3));
+        }
+        Assert.All(model.Adapters, Assert.Null);
     }
 
     [Fact]
-    public void AnAdapterRequest_LeavesNoRecurrentCheckpoint_ThatALaterBaseRequestCouldRestore()
+    public void AnAdapterRequest_FilesItsCheckpointsUnderItsOwnAdapter_SoABaseRequestNeverRestoresThem_AndTheBaseEntriesSurvive()
     {
-        // The agent policy checkpoints at the conversation's save point and at the end of its reply. State computed WITH an adapter is not the
-        // base model's state for the same tokens, so an adapter request must leave nothing behind: a later request without the adapter would
-        // restore adapter-conditioned state and skip prefill it must run (the cache is keyed by tokens, not by adapter).
+        // #2143: the recurrent prefix cache is keyed on adapter identity. State computed WITH an adapter is not the base model's state for the same tokens, so it lives
+        // in the adapter's own partition: a base request never restores it, another adapter never restores it, the same adapter does, and the adapter request
+        // does not evict the base entry (it used to clear it).
         var (cached, _, model) = Build(snapshots: WithPolicy(DotLLM.Engine.PromptCache.PrefixCachePolicy.Agent));
         int[] h = Run(1000, 150);
         var opts = HintedOpts with { SavePointPrefix = string.Join(",", h) };
-        string text = string.Join(",", [.. h, .. Run(2000, 40), .. G]);
+        string Text(int from) => string.Join(",", [.. h, .. Run(from, 40), .. G]);
+        var a = new StubAdapter();
+        var b = new StubAdapter();
 
-        cached.Generate(text, opts, adapter: new StubAdapter());
-        Assert.Equal(0, cached.RecurrentPrefixStatistics.Entries);                       // the adapter request left no entry at all
-        model.Calls.Clear();
-        var baseRequest = cached.Generate(string.Join(",", [.. h, .. Run(3000, 40), .. G]), opts);
+        cached.Generate(Text(2000), opts);                                                           // base files the 150-token save point
+        Assert.True(cached.Generate(Text(3000), opts).Timings.CachedTokenCount > 0);                // control: base reuses it
 
-        Assert.Equal(0, baseRequest.Timings.CachedTokenCount);
+        Assert.Equal(0, cached.Generate(Text(4000), opts, adapter: a).Timings.CachedTokenCount);    // an adapter request does not restore base state ...
+        Assert.True(cached.Generate(Text(5000), opts, adapter: a).Timings.CachedTokenCount > 0);    // ... but reuses what the SAME adapter filed
+        Assert.Equal(0, cached.Generate(Text(6000), opts, adapter: b).Timings.CachedTokenCount);    // another adapter does not restore a's state
+
+        Assert.True(cached.Generate(Text(7000), opts).Timings.CachedTokenCount > 0);                // the base entry survived both adapters
+        Assert.Equal(0, cached.Generate(Text(8000), opts, adapter: a).Timings.CachedTokenCount);    // and a's partition was dropped when b took the adapter slot
+    }
+
+    // ── #2143 review: a parked partition's single-slot entry must never outlive the storage it points into ──
+    //
+    // On shared KV storage (the CUDA Qwen3.5/3.6 hybrids: one model-owned slot behind every handle) a request in the OTHER partition writes its K/V
+    // into the very rows the parked entry would restore. The fake's rows are not physically shared (each handle wraps its own buffer), so the
+    // generated tokens cannot tell a wrong restore from a right one here: CachedTokenCount is the discriminating assertion.
+
+    private static string Unrelated => string.Join(",", Enumerable.Range(40, 25));
+
+    [Theory]
+    [InlineData(true, 0)]     // shared storage: the adapter request overwrote the rows the base entry points into, so it must be gone
+    [InlineData(false, PrefixLen)]   // the control: exclusive storage keeps the base entry across the adapter request (so the 0 above can fail)
+    public void BaseEntry_AfterAnUnrelatedAdapterRequest_IsRestoredOnlyWhenItsStorageIsExclusive(bool sharedStorage, int expectedCached)
+    {
+        var (cached, plain, model) = Build(sharedStorage);
+        Check(cached, plain, model, Prompt(30));                                       // base: snapshots its end
+        cached.Generate(Unrelated, Opts, adapter: new StubAdapter());                  // an adapter request on an unrelated prompt
+
+        Assert.Equal(expectedCached, Check(cached, plain, model, Prompt(31)).Timings.CachedTokenCount);
+    }
+
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, PrefixLen)]
+    public void AdapterEntry_AfterAnUnrelatedBaseRequest_IsRestoredOnlyWhenItsStorageIsExclusive(bool sharedStorage, int expectedCached)
+    {
+        // The reverse direction: the adapter's partition is parked while a base request writes the shared slot.
+        var (cached, _, _) = Build(sharedStorage);
+        var a = new StubAdapter();
+        cached.Generate(Prompt(30), Opts, adapter: a);
+        cached.Generate(Unrelated, Opts);
+
+        Assert.Equal(expectedCached, cached.Generate(Prompt(31), Opts, adapter: a).Timings.CachedTokenCount);
+    }
+
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, PrefixLen)]
+    public async Task BaseEntry_AfterAGenerationSession_IsRestoredOnlyWhenItsStorageIsExclusive(bool sharedStorage, int expectedCached)
+    {
+        // A session allocates its KV from the same factory: on shared storage its prefill overwrites the entry's rows too (with or without an adapter).
+        var (cached, plain, model) = Build(sharedStorage);
+        Check(cached, plain, model, Prompt(30));
+        await using (var session = cached.CreateSession(Opts, new DotLLM.Engine.CacheProvenanceTag("m", "t", "p", "a", "k")))
+            await session.PrefillAsync(Run(40, 25));
+
+        Assert.Equal(expectedCached, Check(cached, plain, model, Prompt(31)).Timings.CachedTokenCount);
+    }
+
+    [Fact]
+    public void Agent_ProtectedEntry_OnSharedStorage_IsDropped_ByTheColdSideRequest()
+    {
+        // The agent policy runs a side request cold to protect the conversation's entry, but on shared storage the cold run writes the
+        // very rows that entry would restore: the protection cannot hold there, and the next turn must re-prefill (the exclusive-storage
+        // case reuses 199, Agent_ASideRequest_RunsCold_AndTheConversationsNextTurnStillHits).
+        var (cached, plain, model) = Build(sharedStorage: true, snapshots: WithPolicy(DotLLM.Engine.PromptCache.PrefixCachePolicy.Agent));
+        Check(cached, plain, model, Conversation);
+        Check(cached, plain, model, SideRequest);
+
+        Assert.Equal(0, Check(cached, plain, model, [.. Conversation, .. Run(3000, 30)]).Timings.CachedTokenCount);
+    }
+
+    [Fact]
+    public void Tiered_AdapterEntries_NeverMatchAcrossPartitions_AndShareTheBaseEntriesBudget()
+    {
+        // #2143 review: the tiered cache is ONE cache whose entries carry their partition. Isolation: the same tokens never match across partitions.
+        // One budget: the adapter's entry counts against the same MaxEntries as the base ones (two caches used to double it).
+        var (cached, plain, model) = Build(snapshots: new() { MaxEntries = 2, HostBudgetBytes = 100000 });
+        var a = new StubAdapter();
+
+        Check(cached, plain, model, Prompt(30));                                                       // base files the 20-token prefix
+        Assert.Equal(0, cached.Generate(Prompt(31), Opts, adapter: a).Timings.CachedTokenCount);      // a: base's entry is not a's
+        Assert.Equal(PrefixLen, cached.Generate(Prompt(32), Opts, adapter: a).Timings.CachedTokenCount);   // a reuses its own
+        Assert.Equal(PrefixLen, Check(cached, plain, model, Prompt(33)).Timings.CachedTokenCount);     // base's survived a
+        Assert.Equal(2, cached.RecurrentPrefixStatistics.Entries);
+
+        Check(cached, plain, model, Unrelated);                                                        // a third entry: the LRU one (a's) goes
+        Assert.Equal(2, cached.RecurrentPrefixStatistics.Entries);
+        Assert.Equal(0, cached.Generate(Prompt(34), Opts, adapter: a).Timings.CachedTokenCount);
+    }
+
+    [Fact]
+    public void AnAdapterTheRegistryReleased_LosesItsPartition_AtTheNextRequest()
+    {
+        // #2143: when the registry disposes an adapter (its last lease released) the generator is told (LoraAdapterLifetime) and drops that adapter's
+        // partition under its gate at the next request, so a released adapter's checkpoints do not hold host / device memory until evicted.
+        var (cached, plain, model) = Build(snapshots: new() { MaxEntries = 4, HostBudgetBytes = 100000 });
+        var a = new StubAdapter();
+        Check(cached, plain, model, Prompt(30));                                   // base entry
+        cached.Generate(Unrelated, Opts, adapter: a);                              // a's entry
+        Assert.Equal(2, cached.RecurrentPrefixStatistics.Entries);
+
+        LoraAdapterLifetime.NotifyReleased(a);                                      // what LoraAdapterRegistry does before it disposes a
+        Assert.Equal(PrefixLen, Check(cached, plain, model, Prompt(31)).Timings.CachedTokenCount);   // the base entry is untouched ...
+        Assert.Equal(1, cached.RecurrentPrefixStatistics.Entries);                 // ... and a's is gone
+    }
+
+    [Theory]
+    [InlineData(1, 0)]           // room for one KV: the parked base entry yields its KV to the adapter request, which then runs (it used to be refused)
+    [InlineData(2, PrefixLen)]   // the control: with room for both, the parked base entry is kept and restored afterwards
+    public void SingleSlot_ParkedEntry_YieldsItsKv_WhenTheActiveRequestsAllocationIsRefused(int kvsThatFit, int expectedBaseCached)
+    {
+        // #2143 review: the parked partition's entry is a second resident KV that nothing admitted. It must yield to the active request rather than make it fail.
+        int live = 0;
+        Func<ModelConfig, int, IKvCache> kv = (cfg, size) =>
+        {
+            if (live >= kvsThatFit) throw new DeviceMemoryAdmissionException($"only {kvsThatFit} KV cache(s) fit");
+            live++;
+            return new CountedKv(new SimpleKvCache(KvGeometry.FromConfig(cfg), size), () => live--);
+        };
+        var cached = new TextGenerator(new HistoryModel(), new CsvTokenizer(), kv, recurrentPrefixCache: true);
+        cached.Generate(Prompt(30), Opts);                                                             // the base entry keeps its KV
+
+        var withAdapter = cached.Generate(Unrelated, Opts, adapter: new StubAdapter());
+        Assert.NotEmpty(withAdapter.GeneratedTokenIds);
+        Assert.Equal(expectedBaseCached, cached.Generate(Prompt(31), Opts).Timings.CachedTokenCount);
+    }
+
+    [Theory]
+    [InlineData(false, 0)]           // the growth fits only with one KV live: the parked base entry yields, the adapter request still resumes its entry
+    [InlineData(true, PrefixLen)]    // the control: the growth fits beside the parked entry, which is kept and restored afterwards
+    public void SingleSlot_ParkedEntry_YieldsItsKv_WhenTheActiveEntrysGrowthIsRefused(bool growthFitsBesideTheParkedEntry, int expectedBaseCached)
+    {
+        // #2143 review: the same yield as above for a refused GROWTH (EnsureRecurrentPrefixKvCapacity) of the active partition's resumed entry.
+        int live = 0;
+        Func<ModelConfig, int, IKvCache> kv = (cfg, size) =>
+        {
+            live++;
+            return new GrowableCountedKv(new SimpleKvCache(KvGeometry.FromConfig(cfg), size), () => live--,
+                () => growthFitsBesideTheParkedEntry || live <= 1);
+        };
+        var cached = new TextGenerator(new HistoryModel(), new CsvTokenizer(), kv, recurrentPrefixCache: true);
+        var adapter = new StubAdapter();
+        cached.Generate(Prompt(30), Opts);                                                             // the base entry
+        var first = cached.Generate(Unrelated, Opts, adapter: adapter);                               // the adapter entry; the base entry is parked
+        Assert.Equal(2, live);
+
+        // The adapter conversation continues with a reply long enough that its entry's KV must grow.
+        string next = string.Join(",", Unrelated.Split(',').Concat(first.GeneratedTokenIds.Select(t => t.ToString(System.Globalization.CultureInfo.InvariantCulture))).Append("7"));
+        var resumed = cached.Generate(next, Opts with { MaxTokens = 6000 }, adapter: adapter);
+        Assert.True(resumed.Timings.CachedTokenCount > 0, "the adapter request must resume its own entry (the growth must not be given up)");
+        Assert.Equal(expectedBaseCached, cached.Generate(Prompt(31), Opts).Timings.CachedTokenCount);
+    }
+
+    /// <summary><see cref="CountedKv"/> whose growth is admitted by <c>fits</c> (a stand-in for free device memory).</summary>
+    private sealed class GrowableCountedKv(SimpleKvCache inner, Action onDispose, Func<bool> fits) : IKvCache
+    {
+        private bool _disposed;
+        public int CurrentLength => inner.CurrentLength;
+        public int MaxLength => inner.MaxLength;
+        public bool TryGrowTo(int maxLength) => maxLength <= inner.MaxLength || (fits() && inner.TryGrowTo(maxLength));
+        public void Update(ITensor keys, ITensor values, ReadOnlySpan<int> positions, int layerIndex) => inner.Update(keys, values, positions, layerIndex);
+        public void Update(TensorRef keys, TensorRef values, ReadOnlySpan<int> positions, int layerIndex) => inner.Update(keys, values, positions, layerIndex);
+        public ITensor GetKeys(int layerIndex) => inner.GetKeys(layerIndex);
+        public ITensor GetValues(int layerIndex) => inner.GetValues(layerIndex);
+        public TensorRef GetKeysRef(int layerIndex) => inner.GetKeysRef(layerIndex);
+        public TensorRef GetValuesRef(int layerIndex) => inner.GetValuesRef(layerIndex);
+        public void Rollback(int length) => inner.Rollback(length);
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            inner.Dispose();
+            onDispose();
+        }
     }
 
     [Fact]

@@ -103,6 +103,7 @@ public sealed unsafe partial class CudaTransformerModel
         var old = _g4Lora;
         _g4Lora = staged;
         old?.Dispose();
+        _loraReleased.Watch(adapter);   // #2143: freed when the registry releases it
     }
 
     /// <summary>
