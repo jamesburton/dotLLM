@@ -525,9 +525,10 @@ public sealed unsafe partial class CudaOlalaTransformerModel : IModel
         _k.Gemv(m.LatentDown.Kind, m.LatentDown.Ptr, m.LatentDown.In, m.LatentDown.Out, x, x0, c, false, 0, 0, s);
         LoraDelta(layer, OlalaLoraSites.LatentDown, m.LatentDown.In, m.LatentDown.Out, x, x0, c);
 
+        // a group at scale 0 keeps the fused base kernels, like every other site (TryLoraSite): the split up / ReLU^2 route rounds differently
         var tables = LoraExpertTables(layer);
-        bool upLora = tables is { UpA: not 0 } && !(LoraMutant == CudaOlalaLoraMutant.SkipSite && SiteMatches(OlalaLoraSites.ExpertUpPrefix + "0", LoraMutantSite));
-        bool downLora = tables is { DownA: not 0 } && !(LoraMutant == CudaOlalaLoraMutant.SkipSite && SiteMatches(OlalaLoraSites.ExpertDownPrefix + "0", LoraMutantSite));
+        bool upLora = tables is { UpA: not 0 } && SiteScale(tables.UpScale) != 0f && !(LoraMutant == CudaOlalaLoraMutant.SkipSite && SiteMatches(OlalaLoraSites.ExpertUpPrefix + "0", LoraMutantSite));
+        bool downLora = tables is { DownA: not 0 } && SiteScale(tables.DownScale) != 0f && !(LoraMutant == CudaOlalaLoraMutant.SkipSite && SiteMatches(OlalaLoraSites.ExpertDownPrefix + "0", LoraMutantSite));
         int rows = c * K;
         if (upLora)
         {
