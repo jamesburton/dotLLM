@@ -60,16 +60,19 @@ public static class CompletionEndpoint
         }
 
         // Resolve LoRA adapter (if requested) — bad name → 400 with available list
-        DotLLM.Core.Lora.ILoraAdapter? adapter;
+        DotLLM.Core.Lora.LoraAdapterLease? adapterLease;
         try
         {
-            adapter = LoraEndpoints.Resolve(request.LoraAdapter, state);
+            adapterLease = LoraEndpoints.Resolve(request.LoraAdapter, state, view);
         }
-        catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException)
+        catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException or DotLLM.Core.Lora.LoraStateConflictException)
         {
-            await SseResponse.WriteOpenAiErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter", code: ex is DotLLM.Core.Lora.LoraNotSupportedException ? DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode : null));
+            await SseResponse.WriteOpenAiErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter", code: ex is DotLLM.Core.Lora.LoraNotSupportedException ? DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode : ex is DotLLM.Core.Lora.LoraStateConflictException ? DotLLM.Core.Lora.LoraStateConflictException.ErrorCode : null));
             return;
         }
+        // #2143: held until this method returns, past the request's last forward on every path (streaming or not, disconnect, exception).
+        using var heldAdapterLease = adapterLease;
+        DotLLM.Core.Lora.ILoraAdapter? adapter = adapterLease?.Adapter;
 
         // Validate prompt length against model context
         int maxTokens = request.MaxTokens ?? state.EffectiveSamplingDefaultsFor(view).MaxTokens;
@@ -89,14 +92,14 @@ public static class CompletionEndpoint
         options = options with { MaxTokens = effectiveMaxTokens };
 
         // (#2116) The admitted model's scheduler + tokenizer, captured together under the gate (re-activating the model if a swap replaced it).
-        var streamBinding = request.Stream && adapter is null && !options.Logprobs
+        var streamBinding = request.Stream && !options.Logprobs
             ? await state.BindSchedulerAsync(modelId, ct)
             : null;
         if (streamBinding is not null)
         {
             // (#1266) Same routing as the non-streaming path: on the scheduler, with no gate or model lease.
             await WriteCompletionStreamAsync(httpContext,
-                ServerState.SchedulerStream(state, streamBinding.Scheduler, httpContext, streamBinding.Tokenizer.Encode(request.Prompt), options, modelId),
+                ServerState.SchedulerStream(state, streamBinding.Scheduler, httpContext, streamBinding.Tokenizer.Encode(request.Prompt), options, modelId, adapterLease),
                 ServerState.WithoutGate,
                 requestId, modelId, request.WantsUsageChunk, ct, state.KeepAliveInterval);
         }
@@ -114,23 +117,24 @@ public static class CompletionEndpoint
         }
         else
             await HandleNonStreamingAsync(state, httpContext, request.Prompt, options,
-                requestId, modelId, adapter, ct);
+                requestId, modelId, adapterLease, ct);
     }
 
     private static async Task HandleNonStreamingAsync(
         ServerState state, HttpContext httpContext,
         string prompt, DotLLM.Core.Configuration.InferenceOptions options,
         string requestId, string modelId,
-        DotLLM.Core.Lora.ILoraAdapter? adapter,
+        DotLLM.Core.Lora.LoraAdapterLease? adapterLease,
         CancellationToken ct)
     {
+        var adapter = adapterLease?.Adapter;   // the handler holds the lease past this method; a scheduled sequence takes its own (#2143)
         InferenceResponse? result = null;
 
-        // Route through the continuous-batch scheduler when it's the right shape for it: no LoRA
-        // adapter, no logprobs capture (scheduler doesn't surface per-token logprobs yet). Multiple
+        // Route through the continuous-batch scheduler when it's the right shape for it: no logprobs capture (scheduler doesn't surface per-token logprobs yet);
+        // a LoRA adapter rides along (#2143). Multiple
         // concurrent requests pipeline through one model dispatch per scheduler iteration.
         // (#2116) Bound to the admitted model's scheduler under the gate, not whatever scheduler is live now.
-        var binding = adapter is null && !options.Logprobs ? await state.BindSchedulerAsync(modelId, ct) : null;
+        var binding = !options.Logprobs ? await state.BindSchedulerAsync(modelId, ct) : null;
         if (binding is not null)
         {
             var scheduler = binding.Scheduler;
@@ -139,6 +143,8 @@ public static class CompletionEndpoint
             {
                 TokenIds = promptIds,
                 Options = options,
+                Adapter = adapter,   // #2143
+                AdapterLease = adapterLease,   // the scheduler shares it at Submit and releases its share on its own thread
                 // Carry the resolved API key (stashed by RateLimitMiddleware) for the scheduler's
                 // per-key admission fairness; null when rate limiting / key resolution is off.
                 ApiKey = httpContext.Items.TryGetValue(RateLimitMiddleware.ApiKeyItemKey, out var k)
@@ -262,7 +268,7 @@ public static class CompletionEndpoint
             }, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not ModelUnavailableException
-                                   and not DotLLM.Core.Configuration.DeviceMemoryAdmissionException && !ct.IsCancellationRequested)
+                                   and not DotLLM.Core.Configuration.DeviceMemoryAdmissionException and not DotLLM.Core.Lora.LoraNotSupportedException && !ct.IsCancellationRequested)
         {
             // A GPU-memory refusal (issue #1068) escapes to UseModelUnavailableHandler, which reports it as a 400
             // context_length_exceeded the client can act on, not a 500.

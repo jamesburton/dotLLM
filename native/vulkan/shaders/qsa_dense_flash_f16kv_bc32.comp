@@ -1,0 +1,6 @@
+#version 450
+// Dense causal QSA flash attention (#2239 P1): F16 K/V with 32-key tiles (tile-shape probe arm only). Body: qsa_dense_flash.glsl.
+#define KV_F16 1
+#define BC 32
+#extension GL_GOOGLE_include_directive : require
+#include "qsa_dense_flash.glsl"

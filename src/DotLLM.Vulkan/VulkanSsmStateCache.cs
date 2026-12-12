@@ -121,6 +121,7 @@ public sealed class VulkanSsmStateCache : ISsmState
     public void Reset()
     {
         ThrowIfDisposed();
+        DotLLM.Core.Lora.LoraOwnership.Clear(this);   // a reset state has no adapter history (#2143)
         if (_numSsmLayers == 0) return;
 
         long convBytes = (long)_convStateElements * sizeof(float);

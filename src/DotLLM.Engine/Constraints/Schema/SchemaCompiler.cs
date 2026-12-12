@@ -5,7 +5,10 @@ namespace DotLLM.Engine.Constraints.Schema;
 
 /// <summary>
 /// Compiles a JSON Schema (as <see cref="JsonElement"/>) into a <see cref="CompiledSchema"/>.
-/// Resolves <c>$ref</c> / <c>$defs</c> at compile time. Non-recursive references only.
+/// Resolves local <c>$ref</c> (<c>#</c>, <c>#/$defs/..</c>, <c>#/definitions/..</c>, RFC 6901 escapes) at
+/// compile time. Recursive / cyclic references compile to back-edges: every distinct <c>$ref</c> target is
+/// compiled once and memoized by node index, so a cycle simply points at the already-reserved index.
+/// The root node is always index 0 (a root-level <c>$ref</c> places its target at index 0).
 /// </summary>
 internal static class SchemaCompiler
 {
@@ -26,38 +29,84 @@ internal static class SchemaCompiler
     /// </summary>
     public static CompiledSchema Compile(JsonElement root)
     {
-        var ctx = new CompilationContext();
+        var ctx = new CompilationContext { Root = root };
 
-        // Extract $defs for reference resolution
-        if (root.TryGetProperty("$defs", out var defs))
-            ctx.Defs = defs;
+        CompileNode(root, ctx, "#");
 
-        CompileNode(root, ctx, new HashSet<string>());
+        ResolveAnyOfTypes(ctx.Nodes);
 
         return new CompiledSchema(ctx.Nodes.ToArray(), ctx.Tries.ToArray());
     }
 
     /// <summary>
+    /// Post-compilation fixed point for <c>anyOf</c> nodes. A cyclic back-edge branch points at an
+    /// in-progress ancestor whose <see cref="SchemaNode.AllowedTypes"/> was still the placeholder
+    /// (<c>None</c>) when the union was first taken, so the union is recomputed until stable.
+    /// Monotone (flags only ever added), hence terminates.
+    /// </summary>
+    private static void ResolveAnyOfTypes(List<SchemaNode> nodes)
+    {
+        bool changed;
+        do
+        {
+            changed = false;
+            for (int i = 0; i < nodes.Count; i++)
+            {
+                var alts = nodes[i].AnyOfNodeIndices;
+                if (alts == null) continue;
+                var types = nodes[i].AllowedTypes;
+                foreach (int a in alts)
+                    types |= nodes[a].AllowedTypes;
+                if (types != nodes[i].AllowedTypes)
+                {
+                    nodes[i] = nodes[i] with { AllowedTypes = types };
+                    changed = true;
+                }
+            }
+        } while (changed);
+    }
+
+    /// <summary>
     /// Compiles a single schema node and returns its index in the node array.
     /// </summary>
-    private static int CompileNode(JsonElement element, CompilationContext ctx, HashSet<string> refStack)
+    private static int CompileNode(JsonElement element, CompilationContext ctx, string? selfKey = null)
     {
-        // Handle $ref
-        if (element.TryGetProperty("$ref", out var refProp))
+        // Follow a $ref chain to the concrete target. Every key on the chain aliases the target's
+        // node index; a key already memoized is a (possibly cyclic) back-edge and returns directly.
+        var aliases = new List<string>(2);
+        var chain = new HashSet<string>();
+        if (selfKey != null)
         {
-            string refPath = refProp.GetString()!;
-            if (!refStack.Add(refPath))
-                throw new ArgumentException($"Recursive $ref detected: {refPath}. Recursive schemas are not supported.");
-
-            var resolved = ResolveRef(refPath, ctx);
-            int result = CompileNode(resolved, ctx, refStack);
-            refStack.Remove(refPath);
-            return result;
+            aliases.Add(selfKey);
+            chain.Add(selfKey);
         }
 
-        // Reserve index for this node
+        while (element.ValueKind == JsonValueKind.Object && element.TryGetProperty("$ref", out var refProp))
+        {
+            if (refProp.ValueKind != JsonValueKind.String)
+                throw new ArgumentException("$ref must be a string.");
+            string refPath = refProp.GetString()!;
+
+            if (ctx.Memo.TryGetValue(refPath, out int memoIndex))
+            {
+                foreach (string alias in aliases)
+                    ctx.Memo[alias] = memoIndex;
+                return memoIndex;
+            }
+
+            if (!chain.Add(refPath))
+                throw new ArgumentException(
+                    $"Unguarded $ref cycle detected at {refPath}: the reference chain never reaches a concrete schema.");
+            aliases.Add(refPath);
+            element = ResolveRef(refPath, ctx);
+        }
+
+        // Reserve index for this node, and register it before compiling children so that
+        // cyclic references back to it resolve to this index.
         int nodeIndex = ctx.Nodes.Count;
         ctx.Nodes.Add(default); // placeholder
+        foreach (string alias in aliases)
+            ctx.Memo[alias] = nodeIndex;
 
         var allowedTypes = JsonSchemaType.None;
         FrozenDictionary<string, int>? properties = null;
@@ -93,7 +142,7 @@ internal static class SchemaCompiler
             var indices = new List<int>();
             foreach (var alt in anyOfProp.EnumerateArray())
             {
-                int altIndex = CompileNode(alt, ctx, refStack);
+                int altIndex = CompileNode(alt, ctx);
                 indices.Add(altIndex);
                 allowedTypes |= ctx.Nodes[altIndex].AllowedTypes;
             }
@@ -124,7 +173,7 @@ internal static class SchemaCompiler
             foreach (var prop in propsProp.EnumerateObject())
             {
                 names.Add(prop.Name);
-                int childIndex = CompileNode(prop.Value, ctx, refStack);
+                int childIndex = CompileNode(prop.Value, ctx);
                 propDict[prop.Name] = childIndex;
             }
 
@@ -196,7 +245,7 @@ internal static class SchemaCompiler
         // Parse items (array)
         if (element.TryGetProperty("items", out var itemsProp))
         {
-            itemsNodeIndex = CompileNode(itemsProp, ctx, refStack);
+            itemsNodeIndex = CompileNode(itemsProp, ctx);
         }
 
         // Parse enum
@@ -319,23 +368,42 @@ internal static class SchemaCompiler
 
     private static JsonElement ResolveRef(string refPath, CompilationContext ctx)
     {
-        // Support #/$defs/Name format
-        const string defsPrefix = "#/$defs/";
-        if (!refPath.StartsWith(defsPrefix))
-            throw new ArgumentException($"Unsupported $ref format: {refPath}. Only #/$defs/Name is supported.");
+        if (refPath == "#")
+            return ctx.Root;
 
-        string defName = refPath[defsPrefix.Length..];
+        // Local JSON pointers only, rooted at $defs / definitions (Draft 2019-09+ and Draft-07).
+        if (!refPath.StartsWith("#/", StringComparison.Ordinal))
+            throw new ArgumentException(
+                $"Unsupported $ref format: {refPath}. Only local references (#, #/$defs/Name, #/definitions/Name) are supported.");
 
-        if (ctx.Defs.ValueKind != JsonValueKind.Object || !ctx.Defs.TryGetProperty(defName, out var def))
-            throw new ArgumentException($"$ref target not found: {refPath}");
+        string[] segments = refPath[2..].Split('/');
+        if (segments[0] != "$defs" && segments[0] != "definitions" || segments.Length < 2)
+            throw new ArgumentException(
+                $"Unsupported $ref format: {refPath}. Only #, #/$defs/Name and #/definitions/Name are supported.");
 
-        return def;
+        var current = ctx.Root;
+        foreach (string raw in segments)
+        {
+            // RFC 6901: ~1 -> '/', then ~0 -> '~' (order matters).
+            string seg = raw.Replace("~1", "/").Replace("~0", "~");
+            if (current.ValueKind == JsonValueKind.Object && current.TryGetProperty(seg, out var next))
+                current = next;
+            else if (current.ValueKind == JsonValueKind.Array && int.TryParse(seg, out int idx)
+                     && idx >= 0 && idx < current.GetArrayLength())
+                current = current[idx];
+            else
+                throw new ArgumentException($"$ref target not found: {refPath}");
+        }
+
+        return current;
     }
 
     private sealed class CompilationContext
     {
         public List<SchemaNode> Nodes { get; } = [];
         public List<PropertyNameTrie> Tries { get; } = [];
-        public JsonElement Defs { get; set; }
+        public JsonElement Root { get; set; }
+        /// <summary>$ref key ("#", "#/$defs/x") to reserved node index; enables cyclic back-edges.</summary>
+        public Dictionary<string, int> Memo { get; } = new(StringComparer.Ordinal);
     }
 }

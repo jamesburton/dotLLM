@@ -32,7 +32,8 @@ public class ServerOptionsParseTests
         // Zero behavior change when unset: no draft model, K default, chunk not given (the backend default applies, #1862).
         var opts = ServerOptions.Parse(new[] { "--model", "m.gguf" });
         Assert.Null(opts.SpeculativeModel);
-        Assert.Equal(3, opts.SpeculativeCandidates);
+        Assert.Null(opts.SpeculativeCandidates);   // unset, so a model's preferred MTP K applies (#2239)
+        Assert.Equal(3, opts.EffectiveSpeculativeCandidates);
         Assert.Null(opts.PrefillChunkSize);
     }
 
@@ -51,7 +52,7 @@ public class ServerOptionsParseTests
     public void SpeculativeKFlag_SetsCandidates(string flag)
     {
         var opts = ServerOptions.Parse(new[] { "--model", "m.gguf", flag, "3" });
-        Assert.Equal(3, opts.SpeculativeCandidates);
+        Assert.Equal(3, opts.SpeculativeCandidates);   // an explicit 3 is distinguishable from unset and beats a model's preferred K
     }
 
     [Theory]

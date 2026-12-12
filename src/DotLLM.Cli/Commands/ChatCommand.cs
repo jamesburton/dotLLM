@@ -268,13 +268,12 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         /// <summary>Number of draft candidates per speculative step.</summary>
         [CommandOption("--speculative-k|--draft-tokens")]
         [Description("Number of draft tokens per speculative step (K). Default 3.")]
-        [DefaultValue(DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates)]
-        public int SpeculativeK { get; set; } = DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates;
+        public int? SpeculativeK { get; set; }
 
         /// <summary>Prompt-lookup (n-gram) speculative decoding (issue #1293).</summary>
         [CommandOption("--prompt-lookup|--lookup")]
         [Description("Prompt-lookup speculative decoding: drafts are copied from earlier prompt/output text where the last tokens recur, and verified by the model " +
-                     "(greedy output is identical to plain decode). Needs no draft model; pays off on code edits and other self-repeating output. " +
+                     "(greedy; on Vulkan, and on CPU past 2,048 keys, text can differ from plain decode where tokens nearly tie, see docs/SPECULATIVE.md). Needs no draft model; pays off on code edits and other self-repeating output. " +
                      "Greedy requests only; a draft model or an MTP head takes priority.")]
         [DefaultValue(false)]
         public bool PromptLookup { get; set; }
@@ -516,11 +515,15 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
                 // THE shared dispatch (#790) behind serve/run/chat: resolves --device (auto = CUDA, then Vulkan, then CPU with a
                 // warning), loads per architecture (Vulkan #259, CUDA full/partial #729/#291, CPU hybrids), and refuses to turn an
                 // explicit GPU request into a CPU run.
+                // #2309: a qwen4exp K/V request that cannot run is refused before the weights load.
+                if (DotLLM.Cli.Helpers.KvStorageCli.Qwen4ExpRefusal(config, settings.CacheTypeK, settings.CacheTypeV, settings.CacheWindow, settings.Device,
+                        isEdge0: DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eRefusal)
+                    throw new DotLLM.Server.DeviceUnavailableException(q4eRefusal);
                 DotLLM.Server.DeviceLoadResult loaded;
                 (loaded, deviceOutcome) = DeviceCli.Load(gguf, config, settings.Device, settings.GpuLayers,
                     new ThreadingConfig(settings.Threads, settings.DecodeThreads, settings.NumaPin, settings.PCoreOnly),
                     resolvedPath, MoeOffloadCli.Build(settings.MoeValues), settings.PrefillChunkSize,
-                    DotLLM.Server.TurboQuantKv.Parse(settings.CacheTypeK, settings.CacheTypeV, settings.CacheWindow, out _) is { IsTurboQuantAny: true } planKv ? planKv : null);
+                    DotLLM.Server.DeviceModelLoader.PlanKv(config, settings.CacheTypeK, settings.CacheTypeV, settings.CacheWindow));   // TurboQuant, and #2309 a qwen4exp q8_0 / f16 flag
                 model = loaded.Model;
                 vulkanKv = loaded.IsVulkan ? loaded.KvCacheFactory : null;   // CUDA/hybrid models build their caches from the model type below
                 if (settings.DFlash is not null)
@@ -699,6 +702,23 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         if (!string.IsNullOrEmpty(systemPrompt))
             history.Add(new ChatMessage { Role = "system", Content = systemPrompt });
 
+        // #2309: Qwen4-35B-A3B honours --cache-type-k/-v q8_0 per instance (CUDA, Vulkan) or through the engine's quantized cache (CPU); what it cannot store is refused here.
+        if (model!.Config is { Architecture: Architecture.Qwen4Exp }
+            && DotLLM.Cli.Helpers.KvStorageCli.TryBuild(settings.CacheTypeK, settings.CacheTypeV, null, null, settings.CacheWindow, out var q4eKvRequest, out _)
+            && q4eKvRequest.IsSpecified)
+        {
+            try
+            {
+                DotLLM.Cli.Helpers.KvStorageCli.Apply(model, q4eKvRequest, n => AnsiConsole.MarkupLine($"[yellow]NOTICE: {Markup.Escape(n)}[/]"));
+            }
+            catch (NotSupportedException ex)
+            {
+                DeviceCli.PrintError(ex.Message, json: false);
+                model.Dispose();
+                return 1;
+            }
+        }
+
         var kvConfig = DotLLM.Server.TurboQuantKv.Parse(settings.CacheTypeK, settings.CacheTypeV, settings.CacheWindow, out string? tqMismatch);
 
         Func<ModelConfig, int, DotLLM.Core.Attention.IKvCache>? kvFactory = null;
@@ -718,6 +738,8 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
             }
             AnsiConsole.MarkupLine($"[dim]KV cache: TurboQuant {kvConfig.TurboQuantBits}-bit" +
                 (kvConfig.TurboQuantUseQjl ? " with QJL (dequant-scratch CPU path)" : ", read in place in code space") + "[/]");
+            if (DotLLM.Server.TurboQuantKv.QualityWarning(kvConfig, config!) is { } tqWarn)
+                Console.Error.WriteLine(tqWarn);
             kvFactory = DotLLM.Server.TurboQuantKv.CreateFactory(model!, kvConfig);
         }
         else if (vulkanKv is not null)
@@ -779,6 +801,14 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
             if (settings.Paged)
                 Console.Error.WriteLine("WARNING: Paged KV-cache not supported for CUDA LFM2; using the model's own sparse cache.");
             kvFactory = (cfg, size) => lfmGpu.CreateKvCache(size);
+        }
+        else if (model is DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel qwen3MoeHybridGpu)
+        {
+            qwen3MoeHybridGpu.ValidateKvRequest(kvConfig.KeyDType, kvConfig.ValueDType, settings.CacheWindow);   // #2309: Qwen4Exp stores f16 / q8_0
+            // #2185: owns its K/V (F16 slots behind a length-only handle), as the server path does (#274).
+            if (settings.Paged)
+                Console.Error.WriteLine("WARNING: Paged KV-cache not supported for the CUDA Qwen3.5-MoE-hybrid model, using its own KV cache.");
+            kvFactory = (cfg, size) => qwen3MoeHybridGpu.CreateKvCache(size);
         }
         else if (model is DotLLM.Cuda.Architectures.CudaNemotronHTransformerModel nemotronHGpu)
         {
@@ -848,13 +878,13 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
             }
 
             // #2064: the draft goes on the target's device; a target that cannot verify drafts loads none.
-            var draft = DotLLM.Server.DraftModelLoader.Load(model!, deviceOutcome.Resolved, draftGguf, draftConfig, settings.SpeculativeK,
+            var draft = DotLLM.Server.DraftModelLoader.Load(model!, deviceOutcome.Resolved, draftGguf, draftConfig, settings.SpeculativeK ?? DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates,
                 new ThreadingConfig(settings.Threads, settings.DecodeThreads),
                 message => AnsiConsole.MarkupLine($"[yellow]WARNING: {Markup.Escape(message)}[/]"));
             draftModel = draft?.Model;
             draftKvFactory = draft?.KvCacheFactory;
             if (draft is not null)
-                AnsiConsole.MarkupLine($"[dim]Speculative decoding: K={settings.SpeculativeK}, draft={Path.GetFileName(draftPath)} on {draft.Device}[/]");
+                AnsiConsole.MarkupLine($"[dim]Speculative decoding: K={settings.SpeculativeK ?? DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates}, draft={Path.GetFileName(draftPath)} on {draft.Device}[/]");
         }
 
         var generator = new TextGenerator(model!, tokenizer!, kvFactory, prefixCache,

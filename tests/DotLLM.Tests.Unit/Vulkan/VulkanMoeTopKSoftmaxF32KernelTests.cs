@@ -75,6 +75,40 @@ public class VulkanMoeTopKSoftmaxF32KernelTests
         AssertClose(expectedWt, actualWt, "weights");
     }
 
+    /// <summary>
+    /// #2239 V7: logits quantised to a handful of values make most experts tie exactly, so the selection is decided by the
+    /// lower-index-wins rule alone (the random-logit cases above never tie). A wrong tie rule changes the picked set on these rows.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(1, 256, 8, true)]
+    [InlineData(3, 256, 8, true)]
+    [InlineData(2, 300, 10, false)]
+    [InlineData(2, 512, 10, true)]
+    [InlineData(1, 64, 4, true)]
+    public void Launch_TieHeavyRows_LowerIndexWins(int seqLen, int numExperts, int k, bool normTopKProb)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        var rng = new Random(0x7131 + numExperts + k);
+        float[] logits = new float[seqLen * numExperts];
+        for (int i = 0; i < logits.Length; i++) logits[i] = rng.Next(0, 5) * 0.5f;   // 5 distinct values: heavy exact ties
+        var (expectedIdx, expectedWt) = CpuTopKSoftmax(logits, seqLen, numExperts, k, normTopKProb);
+
+        using var device = VulkanDevice.Create();
+        using var kernel = MoeTopKSoftmaxF32Kernel.Create(device, spvDir);
+        using var bufLogits = device.Allocate((long)logits.Length * sizeof(float));
+        using var bufIdx = device.Allocate((long)seqLen * k * sizeof(int));
+        using var bufWeights = device.Allocate((long)seqLen * k * sizeof(float));
+        device.Upload(logits, bufLogits);
+        kernel.Launch(bufLogits, bufIdx, bufWeights, seqLen, numExperts, k, normTopKProb);
+        var actualIdx = new int[seqLen * k];
+        var actualWt = new float[seqLen * k];
+        device.Download(bufIdx, MemoryMarshal.Cast<int, float>(actualIdx.AsSpan()));
+        device.Download(bufWeights, actualWt);
+        for (int i = 0; i < expectedIdx.Length; i++)
+            Assert.True(expectedIdx[i] == actualIdx[i], $"Index mismatch at token {i / k} slot {i % k}: cpu={expectedIdx[i]}, gpu={actualIdx[i]}");
+        AssertClose(expectedWt, actualWt, "weights");
+    }
+
     /// <summary>CPU reference: softmax over experts, then sequential argmax with stable tie-break.</summary>
     private static (int[] idx, float[] wt) CpuTopKSoftmax(
         float[] logits, int seqLen, int numExperts, int k, bool normTopKProb)
