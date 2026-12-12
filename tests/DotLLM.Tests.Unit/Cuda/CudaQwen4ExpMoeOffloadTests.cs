@@ -1,3 +1,4 @@
+using DotLLM.Cuda;
 using DotLLM.Core.Moe;
 using DotLLM.Cuda.Architectures;
 using DotLLM.Tests.Unit.Models.Qwen4Exp;
@@ -58,6 +59,56 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
         if (stream) Assert.True(m.Streamed > 0, "the GPU streaming leg moved no experts with streaming on");
         else Assert.Equal(0, m.Streamed);
         AssertWithinBounds(variant, m);
+    }
+
+    /// <summary>
+    /// #2270: the same prompt twice through one CPU-expert model (cost-model split, no forced split) gives bit-identical logits, and so does a second model loaded from the same file. With the
+    /// default fixed cost model the split depends only on routing, so nothing about timing can move an expert between legs. A wall-clock-fed model fails this on a loaded box (the
+    /// <c>MoeSplitCostModelTests</c> adaptive arm shows the observations move the split).
+    /// </summary>
+    /// <summary>#2270: with a frozen or fixed split the same prompt twice in one process gives bit-identical logits (frozen: once calibrated, i.e. from the second run on).</summary>
+    [SkippableTheory]
+    [InlineData(4, 2)]
+    [InlineData(CudaQwen4ExpParityTests.RealMixVariant, 2)]
+    [InlineData(4, 1)]
+    [InlineData(CudaQwen4ExpParityTests.RealMixVariant, 1)]
+    public void DeterministicSplit_RepeatedPromptsGiveBitIdenticalLogits(int variant, int modeId)
+    {
+        var mode = (MoeSplitMode)modeId;   // 1 frozen, 2 fixed
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var prior = MoeSplitCostModel.ModeByDefault;
+        MoeSplitCostModel.ModeByDefault = mode;
+        try
+        {
+            using var rig = new Q4eCudaRig(CudaQwen4ExpParityTests.Build(variant));
+            int V = rig.Config.VocabSize, T = 37;
+            var ids = VulkanQwen4ExpParityTests.Ids(T, V, seed: 11);
+            var pos = Enumerable.Range(0, T).ToArray();
+            var cuda = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Compact, out var cg, new MoeOffloadOptions { CpuMoeLayers = MoeOffloadOptions.AllLayers, CpuThreads = 4 });
+            try
+            {
+                var first = Concat(cuda, ids, pos, V, T);     // the calibration run under frozen
+                var a = Concat(cuda, ids, pos, V, T); var b = Concat(cuda, ids, pos, V, T);
+                int diff = 0; for (int i = 0; i < a.Length; i++) if (BitConverter.SingleToInt32Bits(a[i]) != BitConverter.SingleToInt32Bits(b[i])) diff++;
+                Assert.True(diff == 0, $"{mode}: {diff} of {a.Length} logits differ between two runs of the same prompt in one process");
+                if (mode == MoeSplitMode.Fixed)
+                {
+                    int d0 = 0; for (int i = 0; i < a.Length; i++) if (BitConverter.SingleToInt32Bits(a[i]) != BitConverter.SingleToInt32Bits(first[i])) d0++;
+                    Assert.True(d0 == 0, $"fixed: {d0} logits differ between the first and second run");
+                }
+            }
+            finally { cuda.Dispose(); cg.Dispose(); }
+        }
+        finally { MoeSplitCostModel.ModeByDefault = prior; }
+    }
+
+    private static float[] Concat(CudaQwen3MoeHybridTransformerModel cuda, int[] ids, int[] pos, int V, int T)
+    {
+        var kv = cuda.CreateKvCache(pos[^1] + 8);
+        var all = new List<float>();
+        using (var g = cuda.Forward(ids, pos, -1, kv)) for (int r = 0; r < T; r++) all.AddRange(Q4eCudaRig.Row(g, r));
+        for (int s = 0; s < 3; s++) using (var g = cuda.Forward([(s * 5 + 1) % V], [T + s], -1, kv)) all.AddRange(Q4eCudaRig.Row(g, 0));
+        return all.ToArray();
     }
 
     /// <summary>

@@ -68,9 +68,11 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     // Waves already copied for the next CPU layer: (layer, slot, first expert, end expert), in wave order.
     private readonly Queue<(MoeLayerWeights Layer, int Slot, int Begin, int End)> _prefetched = new();
 
-    // Cost model (EMA): CPU leg ms per routed assignment, link bytes per ms.
-    private double _cpuMsPerAssignment = 0.15;
-    private double _linkBytesPerMs = 2.2e6;
+    // Cost model of the split: adaptive by default; DOTLLM_CUDA_MOE_SPLIT=frozen (calibrate in the first prefill, then freeze) or fixed (constants) for a split that is a function of the routing only (#2270).
+    private readonly MoeSplitCostModel _cost = new(MoeSplitCostModel.ModeByDefault);
+
+    /// <summary>The split's cost model (test observable).</summary>
+    internal MoeSplitCostModel Cost => _cost;
 
     // F16 staging of the CPU part's routed sum: pinned host + device, [rows, hidden].
     private nint _cpuOutHost, _cpuOutDevice;
@@ -321,8 +323,14 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
             if (CudaDriverApi.cuMemcpyHtoDAsync_v2(_ring, src, (nuint)probeBytes, _copyStream) != 0
                 || CudaDriverApi.cuStreamSynchronize(_copyStream) != 0)
                 break;
-            _linkBytesPerMs = probeBytes / Math.Max(sw.Elapsed.TotalMilliseconds, 1e-3);
+            _cost.ObserveLink(probeBytes / Math.Max(sw.Elapsed.TotalMilliseconds, 1e-3));
         }
+        _log(_cost.Mode switch
+        {
+            MoeSplitMode.Adaptive => $"MoE expert split: adaptive (default); link {_cost.MeasuredLinkBytesPerMs / 1e6:F2} GB/s measured. Logits can differ run to run; DOTLLM_CUDA_MOE_SPLIT=frozen|fixed makes the split a function of the routing (#2270).",
+            MoeSplitMode.Frozen => $"MoE expert split: frozen calibration; link {_cost.MeasuredLinkBytesPerMs / 1e6:F2} GB/s measured, CPU cost measured over the first {MoeSplitCostModel.CalibrationObservations} prefill-sized legs and then fixed, so the split is a function of the routing once calibrated (#2270).",
+            _ => $"MoE expert split: fixed model (link {MoeSplitCostModel.PriorLinkBytesPerMs / 1e6:F2} GB/s, CPU {MoeSplitCostModel.PriorCpuMsPerAssignment} ms/assignment; measured link {_cost.MeasuredLinkBytesPerMs / 1e6:F2} GB/s, not used), so the split is a function of the routing only (#2270).",
+        });
         return true;
     }
 
@@ -346,7 +354,7 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     {
         if (TestSplit is { } forced)
             return Math.Clamp(forced(_numExperts), minSplit, _numExperts);
-        return PlanSplit(offsets, _numExperts, minSplit, ExpertBytes / _linkBytesPerMs, _cpuMsPerAssignment);
+        return PlanSplit(offsets, _numExperts, minSplit, ExpertBytes / _cost.LinkBytesPerMs, _cost.CpuMsPerAssignment);
     }
 
     /// <summary>
@@ -383,8 +391,7 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     /// <summary>Records a CPU leg run for the cost model.</summary>
     internal void ObserveCpu(double ms, int assignments)
     {
-        if (assignments <= 0) return;
-        _cpuMsPerAssignment = 0.7 * _cpuMsPerAssignment + 0.3 * (ms / assignments);
+        _cost.ObserveCpu(ms, assignments);
     }
 
     /// <summary>

@@ -217,6 +217,49 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
     }
 
     /// <summary>
+    /// #2292 / #2270: a 2048-row prefill, three times in one model (DOTLLM_CUDA_MOE_SPLIT selects the split mode): pp tok/s per run, the per-stage breakdown of
+    /// the last run (where a 2048-row forward spends its time), and whether runs 2 and 3 (the second and third call of the same prompt) give bit-identical logits.
+    /// Not a gate: it prints, and only asserts that the repeat is identical when the mode is fixed or frozen.
+    /// </summary>
+    [SkippableFact]
+    public void Pp2048_Profile_And_Repeat()
+    {
+        SkipUnlessReady("wiki-c256.kld", out string ptx);
+        using var gguf = GgufFile.Open(Qwen4Exp35BRealModelTests.FindGguf()!);
+        var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        var offload = MoeOffloadOptions.WithEnvironmentFallback(new MoeOffloadOptions { ContextTokens = 4096, Log = output.WriteLine });
+        using var cuda = CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(gguf, cfg, CudaQwen4ExpPrecisionSetting.FromEnvironment(), 0, ptx, offload);
+        output.WriteLine($"placement: {cuda.MoeOffloadSummary ?? "all experts resident"}; split mode {Environment.GetEnvironmentVariable("DOTLLM_CUDA_MOE_SPLIT") ?? "(default)"}");
+        const int T = 2048;
+        var ids = Enumerable.Range(0, T).Select(i => (1000 + 37 * i + (i * i) % 911) % (cfg.VocabSize - 1)).ToArray();
+        var pos = Enumerable.Range(0, T).ToArray();
+        var last = new List<float[]>();
+        var tps = new List<double>();
+        Dictionary<string, double>? prof = null;
+        for (int run = 0; run < 3; run++)
+        {
+            var kv = cuda.CreateKvCache(4096);
+            if (run == 2) { prof = new Dictionary<string, double>(); cuda.Q4StageProfile = prof; }
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            using var t = cuda.Forward(ids, pos, -1, kv);
+            double ms = sw.Elapsed.TotalMilliseconds;
+            cuda.Q4StageProfile = null;
+            tps.Add(T * 1000.0 / ms);
+            int rows = (int)t.Shape[0];
+            var row = new float[cfg.VocabSize];
+            unsafe { new ReadOnlySpan<float>((void*)t.DataPointer, (rows) * cfg.VocabSize).Slice((rows - 1) * cfg.VocabSize, cfg.VocabSize).CopyTo(row); }
+            last.Add(row);
+            output.WriteLine($"PP2048 run {run}: {ms:F0} ms = {T * 1000.0 / ms:F1} tok/s (profiled run {(run == 2 ? "yes, slower" : "no")}); CPU-leg experts {cuda.CpuMoeExpertsComputed}, streamed {cuda.CpuMoeExpertsStreamed}");
+        }
+        double total = prof!.Values.Sum();
+        foreach (var (k, v) in prof.OrderByDescending(p => p.Value))
+            output.WriteLine($"  stage {k,-12} {v,9:F0} ms {100 * v / total,5:F1}%");
+        int diff = 0; for (int i = 0; i < last[1].Length; i++) if (BitConverter.SingleToInt32Bits(last[1][i]) != BitConverter.SingleToInt32Bits(last[2][i])) diff++;
+        output.WriteLine($"REPEAT run2 vs run3 last-row logits differing bits: {diff} of {last[1].Length}");
+        if (Environment.GetEnvironmentVariable("DOTLLM_CUDA_MOE_SPLIT") is "fixed" or "frozen") Assert.Equal(0, diff);
+    }
+
+    /// <summary>
     /// #2292: the one arm that can see the chunk size. The c256 and 8k arms above feed 32 / 128-row calls, every forward below 512 rows, so chunk 512 vs 2048 never engages in them.
     /// Here the unscored first half of the 8192-token chunk (4096 tokens) is fed in forward calls of 2048 rows returning only the last row (a 2048-row all-logits buffer is 2 GB of managed memory), through 512-row chunks (4 per call), then
     /// through 2048-row chunks (pinned: the automatic choice depends on the free memory left after a long-context KV cache and may be smaller). Both must hold the gate; a different chunk is a
