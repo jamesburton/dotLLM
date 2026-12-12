@@ -299,6 +299,15 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
     /// <summary>Test seam (#2163): the encoder's LoRA state (mutants, factor / tmp format overrides, dispatch counters).</summary>
     internal EncoderLoraVk Lora => _lora;
 
+    /// <summary>The LoRA site names this host applies (#2163, #2215 contract): the attention and dense-FFN linears, staged by <see cref="EncoderLoraVk"/> (not the decoder uploader).</summary>
+    internal static readonly string[] VulkanLoraSiteNames = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"];
+
+    /// <summary>True when <paramref name="proj"/> is a declared site.</summary>
+    internal static bool IsVulkanLoraSiteName(string proj) => Array.IndexOf(VulkanLoraSiteNames, proj) >= 0;
+
+    /// <summary>The site contract (#2215): default staging, no packed experts.</summary>
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanGemmaEmbeddingModel));
+
     private ILoraAdapter? _sitesValidated;
 
     /// <inheritdoc/>
