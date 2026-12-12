@@ -197,13 +197,51 @@ public sealed class PrefillScratchPlannerTests
     }
 
     // A card that fits `rows` rows with 5 MiB to spare, after its first long forward.
-    private static Card TightAt(int rows, Mutant mutant = Mutant.None)
+    private static Card TightAt(int rows, Mutant mutant = Mutant.None, int spareMiB = 5, bool probeMtp = false)
     {
         var probe = Card.New(1 << 20);
+        probe.Mtp = probeMtp;
         probe.Forward(2048, pinned: rows);
-        var c = Card.New((probe.Live.Values.Sum() + Reserve) / MiB + 5, mutant);
+        var c = Card.New((probe.Live.Values.Sum() + Reserve) / MiB + spareMiB, mutant);
         Assert.Equal(rows, c.Forward(2048));
         return c;
+    }
+
+    /// <summary>An all-rows head gets the largest tile that fits, not all or nothing.</summary>
+    [Theory]
+    [InlineData(5, 1)]
+    [InlineData(60, 16)]
+    [InlineData(80, 32)]
+    [InlineData(125, 64)]
+    [InlineData(220, 128)]
+    public void Head_tile_is_the_largest_that_fits(int spareMiB, int tile)
+    {
+        var c = TightAt(1024, spareMiB: spareMiB);
+        Assert.Equal(1024, c.Forward(2048, allRows: true));
+        Assert.Equal(tile, c.Planner.HeadTileRows);
+    }
+
+    /// <summary>Scratch left by a differently shaped forward (here an all-rows head) is dropped before the chunk is made smaller.</summary>
+    [Fact]
+    public void Old_scratch_goes_before_the_chunk_shrinks()
+    {
+        var c = TightAt(1024, probeMtp: true);   // fits 1024 rows with an MTP head and a one-row LM head, and little else
+        c.Forward(2048, allRows: true);
+        Assert.InRange(c.Planner.HeadTileRows, 16, 128);   // the head tile took the MTP rows' memory
+        c.Mtp = true;
+        Assert.Equal(1024, c.Forward(2048));
+        Assert.Equal(0, c.Planner.StepDowns);
+    }
+
+    /// <summary>After the scratch yielded, an all-rows forward prepares its head tile again.</summary>
+    [Fact]
+    public void Head_tile_is_prepared_again_after_a_yield()
+    {
+        var c = Card.New(4096);
+        c.Forward(2048, allRows: true);
+        Assert.True(c.Planner.Yield());
+        c.Forward(2048, allRows: true);
+        Assert.Equal(128, c.Planner.HeadTileRows);
     }
 
     [Fact]
