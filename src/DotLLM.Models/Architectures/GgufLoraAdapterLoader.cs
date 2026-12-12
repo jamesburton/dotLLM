@@ -107,6 +107,7 @@ public static unsafe class GgufLoraAdapterLoader
         _ => null,
     };
 
+    private const string FusedQkvKey = "Wqkv";
     /// <summary>
     /// Olala (#1984, <see cref="OlalaLoraSites"/>): the runtime site names ARE the GGUF tensor names (<c>ssm_in</c>, <c>attn_q</c>, <c>ffn_gate_inp</c>, ...), so the mapping is the identity for every dense site.
     /// A routed-expert adapter has no GGUF spelling here (the experts are a fused 3-D tensor, <c>ffn_up_exps</c>, and the runtime sites are per expert, <c>ffn_up_exps.{j}</c>): the fused tensor is reported as unsupported.
@@ -169,8 +170,11 @@ public static unsafe class GgufLoraAdapterLoader
             if (!stem.StartsWith("blk.", StringComparison.Ordinal)) { unsupported.Add(n); continue; }
             int dot = stem.IndexOf('.', 4);
             if (dot < 0 || !int.TryParse(stem.AsSpan(4, dot - 4), out int layer)) { unsupported.Add(n); continue; }
-            string? proj = baseConfig?.Olala is not null ? MapSiteOlala(stem[(dot + 1)..])
-                : nemotronH ? MapSiteNemotronH(stem[(dot + 1)..]) : MapSite(stem[(dot + 1)..], adapterArch);
+            string site = stem[(dot + 1)..];
+            // nomic-bert's fused attn_qkv adapter is the encoder's q|k|v (not a Gated-DeltaNet in_proj_qkv): split into the three per-projection entries (#2163).
+            string? proj = site == "attn_qkv" && baseConfig is { Architecture: DotLLM.Core.Configuration.Architecture.NomicBert or DotLLM.Core.Configuration.Architecture.NomicBertMoe } ? FusedQkvKey
+                : baseConfig?.Olala is not null ? MapSiteOlala(site)
+                : nemotronH ? MapSiteNemotronH(site) : MapSite(site, adapterArch);
             if (proj is null) { unsupported.Add(n); continue; }
             var key = (layer, proj);
             pairs.TryGetValue(key, out var cur);
@@ -221,7 +225,7 @@ public static unsafe class GgufLoraAdapterLoader
         float adapterAlpha = unitScale ? rank : alpha;   // adapter-level Alpha / Rank: the scale of the largest-rank sites
         alpha = adapterAlpha;
 
-        var targets = pairs.Keys.Select(k => k.Proj.StartsWith(StackedExperts, StringComparison.Ordinal) ? "mlp.experts." + k.Proj[StackedExperts.Length..] : k.Proj).Concat(embdA is null ? [] : [LoraAdapter.EmbedTokensSite]).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
+        var targets = pairs.Keys.SelectMany(k => k.Proj == FusedQkvKey ? new[] { "q_proj", "k_proj", "v_proj" } : new[] { k.Proj.StartsWith(StackedExperts, StringComparison.Ordinal) ? "mlp.experts." + k.Proj[StackedExperts.Length..] : k.Proj }).Concat(embdA is null ? [] : [LoraAdapter.EmbedTokensSite]).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
         var adapter = new LoraAdapter(name, rank, alpha, targets);
         try
         {
@@ -272,8 +276,15 @@ public static unsafe class GgufLoraAdapterLoader
                             Buffer.MemoryCopy((void*)srcA, (void*)bH, aBytes, aBytes);
                             Buffer.MemoryCopy((void*)srcB, (void*)aH, bBytes, bBytes);
                         }
-                        adapter.AddLayerWeights(key.Layer, proj, new LoraLayerWeights(aH, bH, inDim, outDim, dt,
-                            SiteRank: ownRank ? siteRank : 0, SiteScale: siteScale));
+                        if (key.Proj == FusedQkvKey)
+                        {
+                            PeftAdapterLoader.AddFusedQkv(adapter, key.Layer, aH, bH, siteRank, inDim, outDim, dt, ownRank ? siteRank : 0, siteScale);
+                            NativeMemory.AlignedFree((void*)aH);
+                            NativeMemory.AlignedFree((void*)bH);
+                        }
+                        else
+                            adapter.AddLayerWeights(key.Layer, proj, new LoraLayerWeights(aH, bH, inDim, outDim, dt,
+                                SiteRank: ownRank ? siteRank : 0, SiteScale: siteScale));
                     }
                     catch
                     {
