@@ -36,14 +36,70 @@ public sealed partial class TextGenerator
     /// A recurrent (GDN) model keeps its state in the model instance, so only one session may be live per such model and
     /// <c>Generate*</c> on this generator throws while it is open. Dispose the session to release the KV-cache and detach.
     /// </remarks>
+    /// <param name="adapter">Optional runtime LoRA adapter every forward of the session applies (#2143), admitted against the model before anything is allocated. A model served as
+    /// "base + adapter" (#2111) applies its own adapter to a session that names none. The adapter is fixed for the session's lifetime. The caller keeps it alive
+    /// until the session is disposed; an adapter from an <see cref="DotLLM.Core.Lora.ILoraAdapterRegistry"/> must be passed as a lease instead (the other overload).
+    /// <paramref name="provenanceTag"/> must cover it: its <see cref="CacheProvenanceTag.LoraDigest"/> must be the adapter's content digest
+    /// (<see cref="CacheProvenanceTag.WithLora"/>), or empty when the session applies none.</param>
+    /// <exception cref="ArgumentException">The tag's <see cref="CacheProvenanceTag.LoraDigest"/> is not the digest of the adapter the session applies.</exception>
     public GenerationSession CreateSession(InferenceOptions options, CacheProvenanceTag provenanceTag,
+        Func<CacheProvenanceTag>? currentProvenance = null, int maxContextTokens = 0, long checkpointBudgetBytes = 0,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
+        => CreateSessionCore(options, provenanceTag, currentProvenance, maxContextTokens, checkpointBudgetBytes, adapter, adapterLease: null);
+
+    /// <summary>
+    /// <see cref="CreateSession(InferenceOptions, CacheProvenanceTag, Func{CacheProvenanceTag}?, int, long, DotLLM.Core.Lora.ILoraAdapter?)"/> under a registry adapter
+    /// held by <paramref name="adapterLease"/> (#2143). On success the session owns the lease and releases it when it is disposed (after its last forward), so an
+    /// unload during the session defers the adapter's disposal until then; when this throws, the caller still owns the lease.
+    /// </summary>
+    /// <param name="options">See the other overload.</param>
+    /// <param name="provenanceTag">See the other overload; must cover the leased adapter.</param>
+    /// <param name="adapterLease">The lease on the adapter every forward of the session applies.</param>
+    /// <param name="currentProvenance">See the other overload.</param>
+    /// <param name="maxContextTokens">See the other overload.</param>
+    /// <param name="checkpointBudgetBytes">See the other overload.</param>
+    public GenerationSession CreateSession(InferenceOptions options, CacheProvenanceTag provenanceTag, DotLLM.Core.Lora.LoraAdapterLease adapterLease,
         Func<CacheProvenanceTag>? currentProvenance = null, int maxContextTokens = 0, long checkpointBudgetBytes = 0)
+    {
+        ArgumentNullException.ThrowIfNull(adapterLease);
+        if (adapterLease.IsReleased) throw new ObjectDisposedException(nameof(DotLLM.Core.Lora.LoraAdapterLease), "The adapter lease was already released.");
+        return CreateSessionCore(options, provenanceTag, currentProvenance, maxContextTokens, checkpointBudgetBytes, adapterLease.Adapter, adapterLease);
+    }
+
+    private GenerationSession CreateSessionCore(InferenceOptions options, CacheProvenanceTag provenanceTag,
+        Func<CacheProvenanceTag>? currentProvenance, int maxContextTokens, long checkpointBudgetBytes,
+        DotLLM.Core.Lora.ILoraAdapter? adapter, DotLLM.Core.Lora.LoraAdapterLease? adapterLease)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(provenanceTag);
-        // A session's forwards carry no adapter: on a model served as "base + adapter" (#2111) it would silently answer from the BASE model.
-        if (DefaultAdapter is not null)
-            throw new NotSupportedException("A generation session cannot be opened on a model served with a LoRA adapter variant: the session's forwards do not apply the adapter.");
+        // #2143: a session of a "base + adapter" variant holds a share of the variant's adapter for its lifetime (it owns it once created).
+        var variantHold = adapterLease is null && (adapter is null || ReferenceEquals(adapter, DefaultAdapter)) ? HoldDefaultAdapter() : null;
+        try
+        {
+            if (variantHold is not null) { adapter = variantHold.Adapter; adapterLease = variantHold; }
+            return CreateSessionChecked(options, provenanceTag, currentProvenance, maxContextTokens, checkpointBudgetBytes, adapter, adapterLease);
+        }
+        catch
+        {
+            variantHold?.Dispose();   // not created: the caller's own lease stays with the caller, the variant hold is ours to release
+            throw;
+        }
+    }
+
+    private GenerationSession CreateSessionChecked(InferenceOptions options, CacheProvenanceTag provenanceTag,
+        Func<CacheProvenanceTag>? currentProvenance, int maxContextTokens, long checkpointBudgetBytes,
+        DotLLM.Core.Lora.ILoraAdapter? adapter, DotLLM.Core.Lora.LoraAdapterLease? adapterLease)
+    {
+        adapter = EffectiveAdapter(adapter);   // a "base + adapter" variant (#2111) applies its adapter to its sessions too
+        DotLLM.Core.Lora.LoraAdmission.EnsureSupported(_model, adapter);   // refuse before any state is allocated, never run the base model and drop the adapter
+        // #2143: the tag is the identity the session's state is built under, so it must name the adapter that state is conditioned on (the effective one: a
+        // variant's default counts), never the base model's identity for adapter-conditioned state or the reverse.
+        string expectedLora = adapter is null ? "" : DotLLM.Core.Identity.ModifierSetDigest.OfLora(adapter);
+        if (!string.Equals(provenanceTag.LoraDigest, expectedLora, StringComparison.Ordinal))
+            throw new ArgumentException(adapter is null
+                    ? "The provenance tag names a LoRA adapter (LoraDigest), but the session applies none."
+                    : $"The provenance tag does not cover the session's LoRA adapter '{adapter.Name}': its LoraDigest must be the adapter's content digest (CacheProvenanceTag.WithLora).",
+                nameof(provenanceTag));
         ArgumentOutOfRangeException.ThrowIfNegative(maxContextTokens);
         ArgumentOutOfRangeException.ThrowIfNegative(checkpointBudgetBytes);
         int modelMax = _model.Config.MaxSequenceLength;
@@ -55,7 +111,7 @@ public sealed partial class TextGenerator
             throw new InvalidOperationException("A Generate call is running on this generator; open the session when it has finished.");
         try
         {
-            return CreateSessionLocked(options, provenanceTag, currentProvenance, maxContextTokens, modelMax, checkpointBudgetBytes);
+            return CreateSessionLocked(options, provenanceTag, currentProvenance, maxContextTokens, modelMax, checkpointBudgetBytes, adapter, adapterLease);
         }
         finally { _generationGate.Release(); }
     }
@@ -82,7 +138,8 @@ public sealed partial class TextGenerator
     }
 
     private GenerationSession CreateSessionLocked(InferenceOptions options, CacheProvenanceTag provenanceTag,
-        Func<CacheProvenanceTag>? currentProvenance, int maxContextTokens, int modelMax, long checkpointBudgetBytes)
+        Func<CacheProvenanceTag>? currentProvenance, int maxContextTokens, int modelMax, long checkpointBudgetBytes, DotLLM.Core.Lora.ILoraAdapter? adapter,
+        DotLLM.Core.Lora.LoraAdapterLease? adapterLease)
     {
         bool recurrent = _model.RequiresPerSequenceState;
         if (recurrent && !s_recurrentOwners.TryAdd(_model, this))
@@ -98,7 +155,7 @@ public sealed partial class TextGenerator
             if (recurrent) _model.ResetSequenceState();   // a previous request left model-owned state behind
             IDecodingConstraint? initial = CreateResponseConstraint(options.ResponseFormat);
             return new GenerationSession(this, options, provenanceTag, currentProvenance, kv, ceiling,
-                checkpointBudgetBytes > 0 ? checkpointBudgetBytes : GenerationSession.DefaultCheckpointBudgetBytes, initial);
+                checkpointBudgetBytes > 0 ? checkpointBudgetBytes : GenerationSession.DefaultCheckpointBudgetBytes, initial, adapter, adapterLease);
         }
         catch
         {
@@ -111,10 +168,10 @@ public sealed partial class TextGenerator
     internal IModel SessionModel => _model;
     internal ITokenizer SessionTokenizer => _tokenizer;
 
-    internal ITensor SessionForwardPrefill(int[] tokens, int start, int length, IKvCache kv, CancellationToken cancellationToken)
+    internal ITensor SessionForwardPrefill(int[] tokens, int start, int length, IKvCache kv, CancellationToken cancellationToken, DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         _requestImages = null;   // sessions carry no images (#2035)
-        return ForwardPrefill(tokens, start, length, kv, adapter: null, cancellationToken: cancellationToken);
+        return ForwardPrefill(tokens, start, length, kv, adapter: adapter, cancellationToken: cancellationToken);
     }
 
     internal void ReleaseSession()

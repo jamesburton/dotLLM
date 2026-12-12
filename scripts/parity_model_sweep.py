@@ -566,6 +566,7 @@ def run_test(project: Path, filt: str, extra_env: dict, timeout: int, log: Log,
     env = dict(os.environ)
     env.update(extra_env)
     env["DOTLLM_PARITY_SWEEP"] = "1"
+    env["DOTLLM_GPU_TESTS"] = "1"  # #2190: this sweep holds the GPU lock for the duration of the test run
     log(f"    test:  --filter {filt}")
     started = time.time()
     try:

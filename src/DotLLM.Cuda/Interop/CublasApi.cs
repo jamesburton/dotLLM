@@ -85,6 +85,9 @@ internal static partial class CublasApi
     /// <summary>CUBLAS_STATUS_NOT_SUPPORTED.</summary>
     internal const int CUBLAS_STATUS_NOT_SUPPORTED = 15;
 
+    /// <summary>CUBLAS_STATUS_INVALID_VALUE.</summary>
+    internal const int CUBLAS_STATUS_INVALID_VALUE = 7;
+
     /// <summary>CUDA_R_16F — FP16 data type.</summary>
     internal const int CUDA_R_16F = 2;
 

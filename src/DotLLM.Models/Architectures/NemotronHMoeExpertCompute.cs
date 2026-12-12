@@ -46,17 +46,20 @@ internal static unsafe class NemotronHMoeExpertCompute
     /// <param name="mid">Scratch <c>[n, MoeIntermediateSize]</c> (holds relu²(up(x)) afterwards).</param>
     /// <param name="y">Output rows <c>[n, expertDim]</c>; must not alias <paramref name="x"/> or <paramref name="mid"/>.</param>
     /// <param name="pool">Compute pool, or null for single-threaded (the result is bit-identical either way).</param>
+    /// <param name="lora">Runtime LoRA hooks of this expert (#2143), or <see langword="default"/> for none.</param>
     /// <exception cref="ArgumentOutOfRangeException">The expert index is out of range or <paramref name="n"/> is not positive.</exception>
     public static void Compute(NemotronHMoeWeights moe, int expert, int expertDim, float* x, int n, float* mid, float* y,
-        ComputeThreadPool? pool = null)
+        ComputeThreadPool? pool = null, NemotronHMoeLora lora = default)
     {
         if ((uint)expert >= (uint)moe.NumExperts) throw new ArgumentOutOfRangeException(nameof(expert));
         ArgumentOutOfRangeException.ThrowIfLessThan(n, 1);
         int inter = moe.MoeIntermediateSize;
         NemotronHTransformerModel.GemmDispatch(UpPointer(moe, expert), moe.UpExpsQuantType, x, mid, inter, expertDim, n, pool, null);
+        if (lora.Adapter is not null && lora.UpLayer >= 0) LoraProjection.Apply(lora.Adapter, lora.UpLayer, lora.UpSite!, x, mid, n, expertDim, inter, pool);
         var m = new Span<float>(mid, n * inter);
         ReluSquared.Execute(m, m);
         NemotronHTransformerModel.GemmDispatch(DownPointer(moe, expert), moe.DownExpsQuantType, mid, y, expertDim, inter, n, pool, null);
+        if (lora.Adapter is not null && lora.DownLayer >= 0) LoraProjection.Apply(lora.Adapter, lora.DownLayer, lora.DownSite!, mid, y, n, inter, expertDim, pool);
     }
 
     /// <summary>

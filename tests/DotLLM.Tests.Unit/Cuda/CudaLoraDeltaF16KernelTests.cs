@@ -159,6 +159,10 @@ public sealed unsafe class CudaLoraDeltaF16KernelTests
     [InlineData(9, 257, 129, 32)]
     [InlineData(17, 129, 1, 4)]      // out = 1, partial last tile
     [InlineData(4, 100, 70, 64)]     // above rank 32: the kernel has no rank limit
+    [InlineData(3, 131, 70, 33)]     // #2143: one past the old Vulkan cap, not a multiple of anything
+    [InlineData(3, 131, 70, 97)]
+    [InlineData(2, 100, 70, 128)]
+    [InlineData(2, 64, 33, 300)]     // above the old dense-host tmp cap of 256
     [InlineData(2, 1, 1, 1)]
     public void FusedKernel_MatchesDoubleReference_WithinLengthScaledBound(int rows, int inDim, int outDim, int rank)
     {

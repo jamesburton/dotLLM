@@ -311,6 +311,7 @@ public sealed class GgufFile : IDisposable
         var tensorsByName = new Dictionary<string, GgufTensorDescriptor>(tensors.Count);
         foreach (var tensor in tensors)
             tensorsByName[tensor.Name] = tensor;
+        Qwen4ExpMergedTensors.AddAliases(first.Metadata, tensorsByName, shardByTensor);
 
         // Memory-map every shard that carries tensor data (a metadata-only first shard maps nothing).
         var shards = new Shard[parsed.Count];

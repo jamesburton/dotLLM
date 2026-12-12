@@ -58,6 +58,7 @@ public sealed unsafe class Lfm2ConvStateCache : ISsmState
     public void Reset()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        DotLLM.Core.Lora.LoraOwnership.Clear(this);   // a reset state has no adapter history (#2199)
         if (_data != 0)
             NativeMemory.Clear((void*)_data, (nuint)AllocatedBytes);
     }
@@ -70,6 +71,7 @@ public sealed unsafe class Lfm2ConvStateCache : ISsmState
         ObjectDisposedException.ThrowIf(other._disposed, other);
         if (other._numLayers != _numLayers || other.StateSlots != StateSlots || other.HiddenSize != HiddenSize)
             throw new ArgumentException("State geometry mismatch.", nameof(other));
+        DotLLM.Core.Lora.LoraOwnership.Copy(other, this);   // the copy carries the adapter that wrote the history (#2199)
         if (_data != 0)
             Buffer.MemoryCopy((void*)other._data, (void*)_data, AllocatedBytes, AllocatedBytes);
     }

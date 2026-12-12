@@ -68,16 +68,37 @@ public sealed record CacheProvenanceTag
     }
     private readonly string _KnowledgeSnapshotId = null!;
 
+    /// <summary>
+    /// Content digest (<see cref="DotLLM.Core.Identity.ModifierSetDigest.OfLora"/>) of the runtime LoRA adapter the state is built with; empty
+    /// (the default) when none (#2143). Unlike the opaque <see cref="ActiveModifiersDigest"/> the engine checks this one:
+    /// <see cref="TextGenerator.CreateSession(Core.Configuration.InferenceOptions, CacheProvenanceTag, Func{CacheProvenanceTag}?, int, long, DotLLM.Core.Lora.ILoraAdapter?)"/>
+    /// refuses a tag whose digest is not that of the adapter the session's forwards apply. Set it with <see cref="WithLora"/>.
+    /// </summary>
+    public string LoraDigest
+    {
+        get => _LoraDigest;
+        init => _LoraDigest = value ?? throw new ArgumentNullException(nameof(LoraDigest));
+    }
+    private readonly string _LoraDigest = "";
+
+    /// <summary>This tag recording <paramref name="adapter"/> (null: none) as the runtime LoRA its state is built with (<see cref="LoraDigest"/>).</summary>
+    /// <param name="adapter">The adapter, or null.</param>
+    /// <returns>The tag.</returns>
+    /// <exception cref="NotSupportedException">The adapter cannot enumerate its tensors, so its content cannot be hashed.</exception>
+    public CacheProvenanceTag WithLora(DotLLM.Core.Lora.ILoraAdapter? adapter)
+        => this with { LoraDigest = adapter is null ? "" : DotLLM.Core.Identity.ModifierSetDigest.OfLora(adapter) };
+
     /// <summary>Names of the fields whose values differ from <paramref name="other"/> (ordinal comparison), in declaration order; empty when equal.</summary>
     public IReadOnlyList<string> Diff(CacheProvenanceTag other)
     {
         ArgumentNullException.ThrowIfNull(other);
-        var diff = new List<string>(5);
+        var diff = new List<string>(6);
         if (!string.Equals(ModelDigest, other.ModelDigest, StringComparison.Ordinal)) diff.Add(nameof(ModelDigest));
         if (!string.Equals(TokenizerRevision, other.TokenizerRevision, StringComparison.Ordinal)) diff.Add(nameof(TokenizerRevision));
         if (!string.Equals(Precision, other.Precision, StringComparison.Ordinal)) diff.Add(nameof(Precision));
         if (!string.Equals(ActiveModifiersDigest, other.ActiveModifiersDigest, StringComparison.Ordinal)) diff.Add(nameof(ActiveModifiersDigest));
         if (!string.Equals(KnowledgeSnapshotId, other.KnowledgeSnapshotId, StringComparison.Ordinal)) diff.Add(nameof(KnowledgeSnapshotId));
+        if (!string.Equals(LoraDigest, other.LoraDigest, StringComparison.Ordinal)) diff.Add(nameof(LoraDigest));
         return diff;
     }
 }

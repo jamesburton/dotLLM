@@ -9,8 +9,8 @@ namespace DotLLM.Vulkan.Kernels;
 public sealed class MoeScatterGatedAddDecodeF32Kernel : IDisposable
 {
     private const int Workgroup = 256;
-    // topK, hiddenSize (u32)
-    private const int PushConstantBytes = 2 * sizeof(uint);
+    // topK, hiddenSize, weightsFolded (u32)
+    private const int PushConstantBytes = 3 * sizeof(uint);
 
     private readonly VulkanDevice _device;
     private readonly VulkanModule _module;
@@ -63,11 +63,11 @@ public sealed class MoeScatterGatedAddDecodeF32Kernel : IDisposable
 
     /// <summary>Synchronous launch - wraps <see cref="Record"/>; used by unit tests.</summary>
     public void Launch(VulkanDevice.Buffer x, VulkanDevice.Buffer weights, VulkanDevice.Buffer shared, VulkanDevice.Buffer gateLogit,
-        VulkanDevice.Buffer output, int topK, int hiddenSize)
+        VulkanDevice.Buffer output, int topK, int hiddenSize, bool weightsFolded = false)
     {
         using var ctx = _device.CreateSubmitContext();
         ctx.Begin();
-        Record(ctx.CommandBuffer, x, weights, shared, gateLogit, output, topK, hiddenSize);
+        Record(ctx.CommandBuffer, x, weights, shared, gateLogit, output, topK, hiddenSize, weightsFolded);
         ctx.SubmitAndWait();
     }
 
@@ -80,8 +80,9 @@ public sealed class MoeScatterGatedAddDecodeF32Kernel : IDisposable
     /// <param name="output">Combined output <c>[hiddenSize]</c>; fully overwritten.</param>
     /// <param name="topK">Experts per token.</param>
     /// <param name="hiddenSize">Feature dim.</param>
+    /// <param name="weightsFolded">True when the slot rows already carry their routing weight (the F32-activation Q5_K down folds it in its epilogue, #2239 D1): the rows are added unweighted and <paramref name="weights"/> is not read.</param>
     public unsafe void Record(nint cmdBuf, VulkanDevice.Buffer x, VulkanDevice.Buffer weights, VulkanDevice.Buffer shared,
-        VulkanDevice.Buffer gateLogit, VulkanDevice.Buffer output, int topK, int hiddenSize)
+        VulkanDevice.Buffer gateLogit, VulkanDevice.Buffer output, int topK, int hiddenSize, bool weightsFolded = false)
     {
         if (topK <= 0) throw new ArgumentOutOfRangeException(nameof(topK));
         if (hiddenSize <= 0) throw new ArgumentOutOfRangeException(nameof(hiddenSize));
@@ -97,7 +98,7 @@ public sealed class MoeScatterGatedAddDecodeF32Kernel : IDisposable
         VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Pipeline);
         VulkanApi.vkCmdBindDescriptorSets(cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Layout, 0, 1, descriptorSet, 0, 0);
 
-        Span<uint> pc = stackalloc uint[2] { (uint)topK, (uint)hiddenSize };
+        Span<uint> pc = stackalloc uint[3] { (uint)topK, (uint)hiddenSize, weightsFolded ? 1u : 0u };
         fixed (uint* pcPtr = pc)
             VulkanApi.vkCmdPushConstants(cmdBuf, _pipeline.Layout, VkShaderStageFlags.Compute, 0, PushConstantBytes, (nint)pcPtr);
 

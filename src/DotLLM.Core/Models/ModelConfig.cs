@@ -234,6 +234,14 @@ public record ModelConfig
     public GatedDeltaNetConfig? GdnConfig { get; init; }
 
     /// <summary>
+    /// True when the Gated-DeltaNet weights the model loads from this config are in the Hugging Face value-head order (grouped by key head) instead of the GGUF / llama.cpp tiled order the
+    /// recurrence consumes (<c>kh = vh % NKHead</c>). Set by <c>Qwen35MoeConfigExtractor</c>: the safetensors / Mach1 path copies the HF tensors verbatim
+    /// (<c>LoadGdnLayerFromMach1</c>, no reorder), which is only consistent when <c>NKHead == NVHead</c>. The PEFT adapter loader refuses GDN sites for such a model with
+    /// <c>NKHead != NVHead</c> instead of permuting for a base that is not tiled (#2196).
+    /// </summary>
+    public bool GdnValueHeadsHfGrouped { get; init; }
+
+    /// <summary>
     /// PrismML blockwise-Hadamard weight fold (GGUF <c>prism.hadamard.*</c>). Non-null only for
     /// checkpoints stored in a rotated basis — currently the Bonsai 2 ternary family.
     /// </summary>

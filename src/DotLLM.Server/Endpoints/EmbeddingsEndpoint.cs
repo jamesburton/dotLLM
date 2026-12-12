@@ -94,15 +94,18 @@ public static class EmbeddingsEndpoint
         }
 
         // (#2163) Resolve the request's LoRA adapter exactly as chat does: unknown name or a model that cannot apply adapters -> 400 (lora_not_supported), never the base model's vector.
-        DotLLM.Core.Lora.ILoraAdapter? adapter;
+        DotLLM.Core.Lora.LoraAdapterLease? adapterLease;
         try
         {
-            adapter = LoraEndpoints.Resolve(request.LoraAdapter, state);   // includes LoraAdmission.EnsureSupported: SupportsRuntimeLora + the model's per-site RequireAdapterAcceptable, before any compute
+            adapterLease = LoraEndpoints.Resolve(request.LoraAdapter, state, view);   // includes LoraAdmission.EnsureSupported: SupportsRuntimeLora + the model's per-site RequireAdapterAcceptable, before any compute
         }
-        catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException)
+        catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException or DotLLM.Core.Lora.LoraStateConflictException)
         {
             return EmbedResult.Fail(400, ex.Message, "lora_adapter", ex is DotLLM.Core.Lora.LoraNotSupportedException ? DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode : null);
         }
+        // #2143: the lease is held until this method returns, i.e. past the last embedding forward on every path below, so an unload cannot dispose the adapter under the request.
+        using var heldAdapterLease = adapterLease;
+        DotLLM.Core.Lora.ILoraAdapter? adapter = adapterLease?.Adapter;
 
         // (#2116) admittedModelId and the model/config/tokenizer below are the activated model's, captured together under the gate.
         var config = view.Config;

@@ -111,6 +111,24 @@ public sealed class TextGeneratorLastRowPrefillTests
     }
 
     [Fact]
+    public void MtpVerifyForwards_NeverRequestLastRow()
+    {
+        // #2239 P6: a model may prune the last layer to one row when (and only when) the caller explicitly asks for last-row logits. The MTP verify
+        // forward reads EVERY row's logits and the head's absorb reads every row's final hidden state, so the engine must not make that request there.
+        // (The prefill DOES pass the hint with an MTP state: the contract is that a hint-honouring model keeps the capture, and the Vulkan qwen4exp
+        // model refuses to prune whenever an MTP state rides along - VulkanQwen4ExpLastRowPruneTests.Mtp_StillAbsorbsAndCapturesEveryRowsFinalHidden.)
+        using var model = new LastRowHintModel(honourHint: true, supportsMtp: true);
+        var generator = new TextGenerator(model, new StubTokenizer(), prefillChunkSize: 4);
+
+        generator.Generate("prompt", new InferenceOptions { MaxTokens = 8, Temperature = 0f });
+
+        ForwardRecord[] afterPrefill = model.Calls.Skip(3).Where(c => c.Length > 1).ToArray();
+        Assert.NotEmpty(afterPrefill);   // the fake accepts every draft, so verify forwards of several rows ran
+        Assert.All(afterPrefill, c => Assert.False(c.LastRowHint, "a multi-row verify forward must keep every row's logits"));
+        Assert.All(afterPrefill, c => Assert.Equal(c.Length, c.ReturnedRows));
+    }
+
+    [Fact]
     public void MtpPrefill_LastRowOnly_ProducesSameTokens_AsAllRows()
     {
         using var honouring = new LastRowHintModel(honourHint: true, supportsMtp: true);

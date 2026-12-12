@@ -14,14 +14,14 @@ namespace DotLLM.Engine.Samplers.StopConditions;
 /// <c>max_tokens</c> and leaked <c>&lt;eos&gt;&lt;eos&gt;...</c> into the response (#776).
 /// A candidate is accepted only when some vocabulary entry's text is exactly the candidate, so a vocabulary
 /// without that token adds nothing (found by scanning token text: the real Gemma-4 vocabulary does NOT
-/// pre-split <c>&lt;eos&gt;</c>, so encoding the candidate would miss it). Deliberately omitted:
-/// <c>&lt;|end|&gt;</c> and <c>&lt;|endoftext|&gt;</c>, which delimit messages / pad rather than end a turn in
-/// several families.
+/// pre-split <c>&lt;eos&gt;</c>, so encoding the candidate would miss it). <c>&lt;|endoftext|&gt;</c> is included because llama.cpp's
+/// name-based EOG set contains it for every vocabulary (<c>llama-vocab.cpp</c>, Qwen2/3/4 emit it to end a raw completion; #2229).
+/// Deliberately omitted: <c>&lt;|end|&gt;</c>, which delimits messages rather than ending a turn in several families.
 /// </remarks>
 public static class EndOfGenerationTokens
 {
     private static readonly string[] Candidates =
-        ["<eos>", "<end_of_turn>", "<|eot_id|>", "<|eom_id|>", "<|im_end|>", "<turn|>", "<|call|>", "<|return|>"];
+        ["<eos>", "<end_of_turn>", "<|eot_id|>", "<|eom_id|>", "<|im_end|>", "<|endoftext|>", "<turn|>", "<|call|>", "<|return|>"];
 
     private static readonly ConditionalWeakTable<ITokenizer, int[]> Cache = new();
 

@@ -33,6 +33,9 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
     /// </summary>
     internal int LoraTmpEmulation { get; set; }
 
+    /// <summary>Emulate only on layers below this index (the GPU head of a GPU/CPU split: the CUDA delta runs there, the CPU tail runs the plain CPU delta); all layers by default.</summary>
+    internal int LoraTmpEmuLayerCount { get; set; } = int.MaxValue;
+
     /// <summary>Block size of the emulated CUDA reduction (mode 3 / 6): 32, 64, 128 (the kernel's) or 256.</summary>
     internal int LoraTmpEmuBlock { get; set; } = 128;
 
@@ -136,17 +139,28 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
                                 ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly, IGdnState? gdnState = null)
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState, lastTokenLogitsOnly);
-        if (mtpState is not null)
-            throw new NotSupportedException("Qwen3.5 hybrid: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         ValidateLoraAdapter(adapter);
+        // #2131: a zero-scale adapter is exactly a no-adapter request on every host (bit-identical base forward, every state passed through: the request's GDN state, the MTP state's
+        // hidden-row capture), so the GPU hosts' zero-scale shortcut and this reference agree, MTP included.
+        if (LoraScale.IsZero(adapter)) return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState, lastTokenLogitsOnly);
         _lora = adapter;   // consulted by the projections for the duration of this call only (not reentrant, like every forward state here)
         try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState, lastTokenLogitsOnly); }
         finally { _lora = null; }
     }
 
+    /// <inheritdoc/>
+    /// <remarks>Admission surface: the forward's own validation, reported as a refusal before any request runs (#2143).</remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        try { ValidateLoraAdapter(adapter); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException and not LoraNotSupportedException)
+        { throw new LoraNotSupportedException(ex.Message); }
+    }
+
     private void ValidateLoraAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(Qwen3HybridDenseTransformerModel));   // #2171
         var entries = adapter.EnumerateWeights()
             ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites; the Qwen3.5 hybrid validates every site before compute.");
         var kinds = _layout.LayerKind;
@@ -158,17 +172,18 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
                 throw new ArgumentException($"LoRA adapter '{adapter.Name}' targets layer {layer}; the model has {_layers.Length} layers.");
             var lw = _layers[layer];
             bool gdn = kinds[layer] == HybridLayerKind.GatedDeltaNet;
+            // A site whose layer block is absent (a kind table out of step with the layers) falls through to the typed refusal below, never a null dereference.
             (int inDim, int outDim) = proj switch
             {
-                "in_proj_qkv" when gdn => (lw.Gdn!.QkvInputDim, lw.Gdn.QkvOutputDim),
-                "in_proj_z" when gdn => (lw.Gdn!.GateInputDim, lw.Gdn.GateOutputDim),
-                "in_proj_a" when gdn => (lw.Gdn!.AlphaInputDim, lw.Gdn.AlphaOutputDim),
-                "in_proj_b" when gdn => (lw.Gdn!.BetaInputDim, lw.Gdn.BetaOutputDim),
-                "out_proj" when gdn => (lw.Gdn!.OutInputDim, lw.Gdn.OutOutputDim),
-                "q_proj" when !gdn => (lw.FullAttn!.QInputDim, lw.FullAttn.QOutputDim),
-                "k_proj" when !gdn => (lw.FullAttn!.KInputDim, lw.FullAttn.KOutputDim),
-                "v_proj" when !gdn => (lw.FullAttn!.VInputDim, lw.FullAttn.VOutputDim),
-                "o_proj" when !gdn => (lw.FullAttn!.OInputDim, lw.FullAttn.OOutputDim),
+                "in_proj_qkv" when gdn && lw.Gdn is not null => (lw.Gdn.QkvInputDim, lw.Gdn.QkvOutputDim),
+                "in_proj_z" when gdn && lw.Gdn is not null => (lw.Gdn.GateInputDim, lw.Gdn.GateOutputDim),
+                "in_proj_a" when gdn && lw.Gdn is not null => (lw.Gdn.AlphaInputDim, lw.Gdn.AlphaOutputDim),
+                "in_proj_b" when gdn && lw.Gdn is not null => (lw.Gdn.BetaInputDim, lw.Gdn.BetaOutputDim),
+                "out_proj" when gdn && lw.Gdn is not null => (lw.Gdn.OutInputDim, lw.Gdn.OutOutputDim),
+                "q_proj" when !gdn && lw.FullAttn is not null => (lw.FullAttn.QInputDim, lw.FullAttn.QOutputDim),
+                "k_proj" when !gdn && lw.FullAttn is not null => (lw.FullAttn.KInputDim, lw.FullAttn.KOutputDim),
+                "v_proj" when !gdn && lw.FullAttn is not null => (lw.FullAttn.VInputDim, lw.FullAttn.VOutputDim),
+                "o_proj" when !gdn && lw.FullAttn is not null => (lw.FullAttn.OInputDim, lw.FullAttn.OOutputDim),
                 "gate_proj" => (lw.GateInputDim, lw.GateOutputDim),
                 "up_proj" => (lw.UpInputDim, lw.UpOutputDim),
                 "down_proj" => (lw.DownInputDim, lw.DownOutputDim),
@@ -190,7 +205,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
         if (a.GetLayerWeights(layer, proj) is not { } w) return;
         float scale = a.Alpha / a.Rank;
         LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, false);
-        if (LoraTmpEmulation != 0) { ApplyLoraTmpEmulated(x, w, y, seqLen, inDim, outDim, a.Rank, scale, proj); LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, true); return; }
+        if (LoraTmpEmulation != 0 && layer < LoraTmpEmuLayerCount) { ApplyLoraTmpEmulated(x, w, y, seqLen, inDim, outDim, a.Rank, scale, proj); LoraSiteTap?.Invoke(layer, proj, (nint)y, seqLen, outDim, true); return; }
         int passes = LoraMut == LoraMutant.ApplyTwice ? 2 : 1;
         for (int p = 0; p < passes; p++)
         {
