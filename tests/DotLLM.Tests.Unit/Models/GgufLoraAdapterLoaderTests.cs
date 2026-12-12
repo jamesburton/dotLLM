@@ -146,8 +146,6 @@ public sealed class GgufLoraAdapterLoaderTests : IDisposable
         string plain = Write(w => Site(w, "blk.0.attn_output.weight", 4, 1, 3, 1f), adapter: false);
         Assert.Contains("not a LoRA adapter", Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("t", plain)).Message, StringComparison.Ordinal);
 
-        string emb = Write(w => Site(w, "token_embd.weight", 4, 1, 3, 1f));
-        Assert.Contains("token_embd", Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("t", emb)).Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -193,6 +191,76 @@ public sealed class GgufLoraAdapterLoaderTests : IDisposable
         Assert.Equal(2, cv.RankFor(in small));   // 1 + 1
         Assert.Equal(8, cv.RankFor(in big));     // 4 + 4
         Assert.Equal(8, c.Rank);
+    }
+
+    /// <summary>
+    /// Model-level sites (#2173): <c>output.weight</c> is an ordinary linear pair; <c>token_embd.weight.lora_a</c> is the converter's TRANSPOSE of the PEFT <c>lora_embedding_A</c>
+    /// (torch [vocab, rank], ggml [rank, vocab]; <c>convert_lora_to_gguf.py</c>: <c>lora_a = lora_a.T</c>), which the site stores back as [rank, vocab], and lora_b is [hidden, rank] verbatim.
+    /// </summary>
+    [Fact]
+    public unsafe void Load_MapsOutputAndTokenEmbd_TheEmbeddingFactorIsTransposedBack()
+    {
+        const int vocab = 5, hidden = 4, rank = 2;
+        float[] aTorch = Enumerable.Range(0, vocab * rank).Select(i => 1f + i).ToArray();       // torch [vocab, rank] row-major
+        float[] bTorch = Enumerable.Range(0, hidden * rank).Select(i => -1f - i).ToArray();     // torch [hidden, rank] row-major
+        string path = Write(w =>
+        {
+            Site(w, "output.weight", hidden, rank, vocab, 100f);
+            w.AddTensor("token_embd.weight.lora_a", [rank, vocab], 0, F32(aTorch));   // ggml dims = reversed torch dims
+            w.AddTensor("token_embd.weight.lora_b", [rank, hidden], 0, F32(bTorch));
+        }, alpha: 3f);
+        using var a = GgufLoraAdapterLoader.Load("t", path, narrowF32ToF16: false);
+        Assert.Equal(["embed_tokens", "lm_head"], a.TargetModules);
+        var head = a.GetLayerWeights(LoraAdapter.ModelLayerIndex, "lm_head")!.Value;
+        Assert.Equal((hidden, vocab), (head.InputDim, head.OutputDim));
+        var emb = a.GetLayerWeights(LoraAdapter.ModelLayerIndex, "embed_tokens")!.Value;
+        Assert.Equal((vocab, hidden), (emb.InputDim, emb.OutputDim));
+        var bDown = new ReadOnlySpan<float>((void*)emb.BHandle, rank * vocab).ToArray();   // [rank, vocab]
+        for (int v = 0; v < vocab; v++)
+            for (int k = 0; k < rank; k++)
+                Assert.Equal(aTorch[v * rank + k], bDown[k * vocab + v]);
+        Assert.Equal(bTorch, new ReadOnlySpan<float>((void*)emb.AHandle, hidden * rank).ToArray());
+        Assert.Equal(1.5f, a.Alpha / a.Rank);
+    }
+
+    [Fact]
+    public unsafe void Load_ModelLevelSites_CarryTheirOwnRankAndScale_LlamaCppPerTensorRule()
+    {
+        // llama.cpp scales alpha / each tensor's own rank (#2172): attn rank 4 -> 1, token_embd rank 2 -> 2, output rank 1 -> 4 at alpha 4. The embedding (#2173) must not be read at the adapter rank.
+        const int vocab = 5, hidden = 4;
+        string path = Write(w =>
+        {
+            Site(w, "blk.0.attn_output.weight", hidden, 4, hidden, 1f);
+            Site(w, "output.weight", hidden, 1, vocab, 50f);
+            w.AddTensor("token_embd.weight.lora_a", [2, vocab], 0, F32(Enumerable.Range(0, vocab * 2).Select(i => 1f + i).ToArray()));
+            w.AddTensor("token_embd.weight.lora_b", [2, hidden], 0, F32(Enumerable.Range(0, hidden * 2).Select(i => -1f - i).ToArray()));
+        }, alpha: 4f);
+        using var a = GgufLoraAdapterLoader.Load("t", path, narrowF32ToF16: false);
+        ILoraAdapter v = a;
+        Assert.Equal(4, a.Rank);
+        var o = a.GetLayerWeights(0, "o_proj")!.Value;
+        var head = a.GetLayerWeights(LoraAdapter.ModelLayerIndex, "lm_head")!.Value;
+        var emb = a.GetLayerWeights(LoraAdapter.ModelLayerIndex, "embed_tokens")!.Value;
+        Assert.Equal((4, 1f), (v.RankFor(in o), v.ScaleFor(in o)));
+        Assert.Equal((1, 4f), (v.RankFor(in head), v.ScaleFor(in head)));
+        Assert.Equal((2, 2f), (v.RankFor(in emb), v.ScaleFor(in emb)));
+    }
+
+    [Fact]
+    public void Load_AnEmbeddingWithTheLargestRank_SetsTheAdapterMaximum()
+    {
+        const int vocab = 5, hidden = 4;
+        string path = Write(w =>
+        {
+            Site(w, "blk.0.attn_output.weight", hidden, 1, hidden, 1f);
+            w.AddTensor("token_embd.weight.lora_a", [3, vocab], 0, F32(Enumerable.Range(0, vocab * 3).Select(i => 1f + i).ToArray()));
+            w.AddTensor("token_embd.weight.lora_b", [3, hidden], 0, F32(Enumerable.Range(0, hidden * 3).Select(i => -1f - i).ToArray()));
+        }, alpha: 6f);
+        using var a = GgufLoraAdapterLoader.Load("t", path, narrowF32ToF16: false);
+        Assert.Equal(3, a.Rank);
+        ILoraAdapter v = a;
+        var o = a.GetLayerWeights(0, "o_proj")!.Value;
+        Assert.Equal((1, 6f), (v.RankFor(in o), v.ScaleFor(in o)));
     }
 
     [Fact]

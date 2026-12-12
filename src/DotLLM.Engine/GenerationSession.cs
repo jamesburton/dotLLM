@@ -95,6 +95,87 @@ public sealed class GenerationSession : IAsyncDisposable
     /// <summary>The adapter this session's forwards apply, or null for the base model.</summary>
     public DotLLM.Core.Lora.ILoraAdapter? Adapter => _adapter;
 
+    // ── prompt-lookup speculation (#2317) ──────────────────────────────────────────────────────────────────────────────────────────────────
+    // Greedy-only. The n-gram index is a mirror of the committed history: _drafterSynced tokens of _history are in it. A rollback (or a failed round) drops it and it is
+    // rebuilt from _history on the next speculative round, so observations, prefill and sampled tokens all seed it from the same single source.
+    private readonly PromptLookupOptions? _lookup;
+    private PromptLookupDrafter? _drafter;
+    private int _drafterSynced;
+    private int[] _specTokens = [];
+    private int[] _specPositions = [];
+    private int[] _specDrafts = [];
+    private readonly PrefixView _verifyView;
+    private long _lookupRounds, _lookupDrafted, _lookupAccepted;
+    private int _growRefusedAt = int.MaxValue;   // smallest KV length whose growth was refused during a lookup round; reset by RollbackTo
+
+    /// <summary>The prompt-lookup settings this session runs, or null when it decodes single-token (none requested, sampling not greedy, or not supported).</summary>
+    public PromptLookupOptions? PromptLookup => _lookup;
+
+    /// <summary>Speculative rounds that verified at least one draft since the session opened.</summary>
+    public long LookupRounds => Volatile.Read(ref _lookupRounds);
+
+    /// <summary>Draft tokens verified since the session opened.</summary>
+    public long LookupDraftedTokens => Volatile.Read(ref _lookupDrafted);
+
+    /// <summary>Draft tokens the target accepted since the session opened.</summary>
+    public long LookupAcceptedTokens => Volatile.Read(ref _lookupAccepted);
+
+    /// <summary>A growing prefix of the session's history, so the sampler sees exactly the tokens plain decoding would have committed at that point.</summary>
+    private sealed class PrefixView(GenerationSession s) : IReadOnlyList<int>
+    {
+        public int Length;
+        public int Count => Length;
+        public int this[int index] => (uint)index < (uint)Length ? s._history[index] : throw new ArgumentOutOfRangeException(nameof(index));
+        public IEnumerator<int> GetEnumerator() { for (int i = 0; i < Length; i++) yield return s._history[i]; }
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    private void InvalidateDrafter()
+    {
+        _drafter?.Dispose();
+        _drafter = null;
+        _drafterSynced = 0;
+    }
+
+    /// <summary>Brings the n-gram index level with the committed history (prompt, generated and observation tokens alike).</summary>
+    private PromptLookupDrafter SyncDrafter()
+    {
+        if (_drafter is null || _drafterSynced > _position)
+        {
+            InvalidateDrafter();
+            _drafter = new PromptLookupDrafter(_lookup!, _history.AsSpan(0, _position), default, Math.Max(_maxContext, _kv.MaxLength));
+            _drafterSynced = _position;
+        }
+        else
+        {
+            for (; _drafterSynced < _position; _drafterSynced++) _drafter.Append(_history[_drafterSynced]);
+        }
+        return _drafter;
+    }
+
+    /// <summary>Test seam (#2317): replaces the n-gram index as the draft source. Gets the committed history including the sampled token t0 and fills the drafts, returning how many.</summary>
+    internal delegate int LookupDraftSource(ReadOnlySpan<int> historyWithT0, Span<int> drafts);
+
+    /// <summary>Test hook (#2317): a deterministic draft source (an oracle with planted errors) so a backend test exercises accept and reject on a model whose own output never repeats.</summary>
+    internal LookupDraftSource? LookupDraftOverrideForTest { get; set; }
+
+    /// <summary>Test hook (#2317): the drafts the n-gram index would propose for the current committed history (synchronising it first), or empty when the session does not run lookup.</summary>
+    internal int[] PeekLookupDraftsForTest(int max)
+    {
+        Begin();
+        try
+        {
+            if (_lookup is null) return [];
+            var buf = new int[max];
+            int n = SyncDrafter().Draft(buf);
+            return buf[..n];
+        }
+        finally { End(); }
+    }
+
+    private static unsafe void CopyRow(ITensor logits, int row, int vocab, Span<float> destination)
+        => new ReadOnlySpan<float>((float*)logits.DataPointer + (long)row * vocab, vocab).CopyTo(destination);
+
     private sealed class Boundary(int position, object? checkpoint, float[] logits) : IDisposable
     {
         public int Position { get; } = position;
@@ -105,10 +186,11 @@ public sealed class GenerationSession : IAsyncDisposable
 
     internal GenerationSession(TextGenerator owner, InferenceOptions options, CacheProvenanceTag tag,
         Func<CacheProvenanceTag>? currentProvenance, IKvCache kv, int maxContext, long checkpointBudgetBytes, IDecodingConstraint? initialConstraint = null,
-        DotLLM.Core.Lora.ILoraAdapter? adapter = null, DotLLM.Core.Lora.LoraAdapterLease? adapterLease = null)
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null, DotLLM.Core.Lora.LoraAdapterLease? adapterLease = null, PromptLookupOptions? promptLookup = null)
     {
         _adapter = adapter;
         _adapterLease = adapterLease;
+        _lookup = promptLookup;
         _constraint = initialConstraint;
         _attachPos = 0;
         _maxContext = Math.Max(maxContext, kv.MaxLength);
@@ -125,6 +207,7 @@ public sealed class GenerationSession : IAsyncDisposable
         _pipeline = new SamplerPipeline(options, _tokenizer);
         _repeatGuard = RepeatGuardStopCondition.Create(options.RepeatGuardLimit);   // null limit = the engine default, 0 disables, as TextGenerator
         _committed = new CommittedView(this);
+        _verifyView = new PrefixView(this);
         _recurrent = _model.RequiresPerSequenceState;
         _checkpointing = _recurrent && _model.SupportsRecurrentStateCheckpoint;
         long perBoundary = _model.RecurrentStateCheckpointBytes + (long)_vocab * sizeof(float);
@@ -279,6 +362,147 @@ public sealed class GenerationSession : IAsyncDisposable
                 var detok = new IncrementalDetokenizer(_tokenizer, initialCapacity: 64);
                 var finish = FinishReason.Length;
 
+                // Prompt lookup (#2317): fail closed before anything is sampled or committed when the model cannot return a row per verified token.
+                if (_lookup is not null)
+                {
+                    _model.TrySetAllRowLogitsLimit(_lookup.DraftTokens + 1);
+                    if (_model.MaxAllRowLogitsLength < 2)
+                        throw new NotSupportedException(
+                            $"Prompt lookup needs a logit row for each verified token, but {_model.GetType().Name} declares MaxAllRowLogitsLength = {_model.MaxAllRowLogitsLength}. Open the session without promptLookup.");
+                }
+
+                // Runs the sampler-side bookkeeping a drafted token gets once the target accepted it, exactly as a sampled token gets it (generated list, detokenizer,
+                // repeat guard, stop conditions). excluded: an EOS-like stop token that must not be committed.
+                StopResult Evaluate(int token, out bool excluded)
+                {
+                    generated.Add(token);
+                    detok.Append(token);
+                    var tail = detok.GetTailView(tailSize, scratch);
+                    var guard = _repeatGuard?.ShouldStop(token, generated, tail) ?? StopResult.Continue;
+                    var verdict = TextGenerator.CheckStopConditions(conditions, token, generated, tail);
+                    if (verdict == StopResult.Continue) verdict = guard;
+                    excluded = verdict == StopResult.Stop && !TextGenerator.HasStopStringSuffix(tail, conditions);
+                    if (excluded) generated.RemoveAt(generated.Count - 1);
+                    return verdict;
+                }
+
+                // One speculative round after the sampled token t0 (committed here, not yet forwarded): forwards [t0, drafts...] once, keeps the drafts the sampler
+                // would itself have chosen, cuts the KV back to the last committed token and takes that row as the next-token logits.
+                // The constraint is never advanced ahead of acceptance: row i is masked with the state after batch token i, and Advance runs after each commit.
+                // Returns false (nothing changed) when there is nothing to draft; stopped = the segment ended inside the round.
+                bool TrySpeculate(int t0, int tokenPos, out bool stopped)
+                {
+                    stopped = false;
+                    var opts = _lookup!;
+                    int k = Math.Min(Math.Min(opts.DraftTokens, max - generated.Count), _model.MaxAllRowLogitsLength - 1);
+                    if (k > 0 && tokenPos + 1 + k > _kv.MaxLength)
+                    {
+                        // Growth refused once below the ceiling is not retried every round (it would re-run the admission and re-trace each time): latched until a rollback.
+                        if (tokenPos + 1 + k >= _growRefusedAt || !EnsureCapacity(tokenPos + 1 + k))
+                        {
+                            _growRefusedAt = Math.Min(_growRefusedAt, tokenPos + 1 + k);
+                            k = Math.Min(k, _kv.MaxLength - tokenPos - 1);
+                        }
+                    }
+                    if (k <= 0) return false;
+                    PromptLookupDrafter drafter = SyncDrafter();
+                    drafter.Append(t0);
+                    _drafterSynced = tokenPos + 1;   // t0 is in the index now; if it is not committed _drafterSynced > _position and the index is rebuilt
+                    if (_specDrafts.Length < opts.DraftTokens)
+                    {
+                        _specDrafts = new int[opts.DraftTokens];
+                        _specTokens = new int[opts.DraftTokens + 1];
+                        _specPositions = new int[opts.DraftTokens + 1];
+                    }
+                    EnsureHistory(tokenPos + 1 + k);
+                    _history[tokenPos] = t0;
+                    int n = LookupDraftOverrideForTest is { } source ? Math.Min(source(_history.AsSpan(0, tokenPos + 1), _specDrafts.AsSpan(0, k)), k) : drafter.Draft(_specDrafts.AsSpan(0, k));
+                    if (n == 0) return false;
+
+                    EnsureHistory(tokenPos + 1 + n);
+                    _history[tokenPos] = t0;
+                    _specTokens[0] = t0;
+                    _specPositions[0] = tokenPos;
+                    for (int j = 0; j < n; j++)
+                    {
+                        _history[tokenPos + 1 + j] = _specDrafts[j];
+                        _specTokens[1 + j] = _specDrafts[j];
+                        _specPositions[1 + j] = tokenPos + 1 + j;
+                    }
+
+                    ITensor logits;
+                    try
+                    {
+                        logits = _model.Forward(_specTokens.AsSpan(0, n + 1), _specPositions.AsSpan(0, n + 1), deviceId: -1, _kv,
+                            adapter: _adapter, mtpState: null, lastTokenLogitsOnly: false);
+                    }
+                    catch (Exception ex) when (ex is IForwardStateRestored) { InvalidateDrafter(); throw; }
+                    catch { InvalidateDrafter(); Recover(tokenPos); throw; }
+
+                    using (logits)
+                    {
+                        if (logits.Shape.ElementCount < (long)(n + 1) * _vocab)
+                        {
+                            // The forward advanced the KV by n + 1 rows but returned fewer logit rows: undo it and refuse (never read past the tensor).
+                            InvalidateDrafter();
+                            if (_kv.CurrentLength > tokenPos) _kv.Rollback(tokenPos);
+                            throw new NotSupportedException(
+                                $"Prompt lookup needs a logit row for each of {n + 1} verified tokens, but {_model.GetType().Name} returned logits of shape {logits.Shape}. Open the session without promptLookup.");
+                        }
+
+                        int committed = 0;
+                        try
+                        {
+                            committed = 1;
+                            _position = tokenPos + 1;
+                            _logitsPos = -1;
+                            if (_repeatGuard is not null) _runAt[_position] = _repeatGuard.State.Run;
+                            AdvanceSampled(t0, tokenPos);
+                            for (int i = 0; i < n; i++)
+                            {
+                                // Plain decoding checks this before every sample: a satisfied constraint that permits only EOS ends the segment ConstraintComplete, never "Stop" on an EOS draft.
+                                if (_constraint is not null && _owner.ConstraintIsTerminal(_constraint))
+                                { finish = FinishReason.ConstraintComplete; stopped = true; break; }
+                                CopyRow(logits, i, _vocab, _sampleScratch);
+                                if (_constraint is not null)
+                                    TokenMaskApplier.Apply(_sampleScratch, _constraint.GetAllowedTokens());
+                                _verifyView.Length = tokenPos + 1 + i;
+                                if (_pipeline.Sample(_sampleScratch, _verifyView) != _specDrafts[i]) break;
+
+                                int draft = _specDrafts[i];
+                                var verdict = Evaluate(draft, out bool excluded);
+                                if (excluded) { finish = FinishReason.Stop; stopped = true; break; }
+                                committed = i + 2;
+                                _position = tokenPos + 2 + i;
+                                if (_repeatGuard is not null) _runAt[_position] = _repeatGuard.State.Run;
+                                drafter.Append(draft);
+                                AdvanceSampled(draft, tokenPos + 1 + i);
+                                if (verdict != StopResult.Continue)
+                                {
+                                    finish = verdict == StopResult.StopInclude ? FinishReason.Length : FinishReason.Stop;
+                                    stopped = true;
+                                    break;
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            try
+                            {
+                                if (_kv.CurrentLength > _position) _kv.Rollback(_position);
+                                CopyRow(logits, committed - 1, _vocab, _nextLogits);
+                                _logitsPos = _position;
+                                _drafterSynced = _position;
+                            }
+                            catch { _faulted = true; throw; }
+                            _lookupRounds++;
+                            _lookupDrafted += n;
+                            _lookupAccepted += committed - 1;
+                        }
+                    }
+                    return true;
+                }
+
                 while (generated.Count < max)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -309,6 +533,11 @@ public sealed class GenerationSession : IAsyncDisposable
                     }
 
                     int tokenPos = _position;
+                    if (_lookup is not null && result == StopResult.Continue && TrySpeculate(token, tokenPos, out bool specStopped))
+                    {
+                        if (specStopped) break;
+                        continue;
+                    }
                     CommitAndForward(token);
                     if (_repeatGuard is not null) _runAt[_position] = _repeatGuard.State.Run;
                     if (_constraint is not null)
@@ -398,7 +627,7 @@ public sealed class GenerationSession : IAsyncDisposable
             try { DropBoundariesAfter(-1); }
             finally
             {
-                try { if (_model.RequiresPerSequenceState) _model.ResetSequenceState(); }
+                try { InvalidateDrafter(); if (_model.RequiresPerSequenceState) _model.ResetSequenceState(); }
                 finally
                 {
                     try { _owner.ReleaseSession(); }
@@ -454,6 +683,8 @@ public sealed class GenerationSession : IAsyncDisposable
             if (CheckRollback(tokenPosition) is { } refusal)
                 throw new NotSupportedException(refusal);
             if (tokenPosition == _position && !(_faulted && tokenPosition == 0)) return;
+            InvalidateDrafter();   // the n-gram index mirrors history that is about to be cut (#2317)
+            _growRefusedAt = int.MaxValue;
 
             if (tokenPosition == 0)
             {
@@ -563,6 +794,15 @@ public sealed class GenerationSession : IAsyncDisposable
             throw;
         }
         _position = pos + 1;
+    }
+
+    /// <summary>Records a committed sampled token against the active constraint (replay list) and advances it; a failed advance marks it stale.</summary>
+    private void AdvanceSampled(int token, int tokenPos)
+    {
+        if (_constraint is null) return;
+        _sampled.Add((tokenPos, token));
+        try { _constraint.Advance(token); }
+        catch { _constraintBroken = true; throw; }   // token is committed; refuse constrained sampling until rollback/SetConstraint repairs it
     }
 
     private unsafe void StoreLogits(ITensor logits, int forPosition)

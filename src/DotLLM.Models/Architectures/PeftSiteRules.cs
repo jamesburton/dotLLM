@@ -136,7 +136,7 @@ internal sealed class PeftSiteRules
         var sites = new List<(int Rank, double Scale)>();
         foreach (string name in tensorNames)
         {
-            if (!IsLinearLoraA(name)) continue;
+            if (!IsLinearLoraA(name) && !IsEmbeddingLoraA(name)) continue;   // the embedding site (#2173) counts toward the adapter's maximum rank like any other
             var site = Resolve(ModuleKey(name));
             sites.Add((site.Rank, site.Scale));
         }
@@ -148,6 +148,10 @@ internal sealed class PeftSiteRules
         if (scale == 0) scale = sites.Select(x => x.Scale).FirstOrDefault(x => x != 0);
         return (rank, (float)(scale * rank));
     }
+
+    /// <summary>True for an Embedding LoRA <c>lora_embedding_A</c> parameter (peft stores it without a <c>.weight</c> suffix).</summary>
+    internal static bool IsEmbeddingLoraA(string tensorName)
+        => tensorName.EndsWith(".lora_embedding_A", StringComparison.Ordinal) || tensorName.EndsWith(".lora_embedding_A.default", StringComparison.Ordinal);
 
     /// <summary>True for a plain <c>lora_A</c> factor (not a fused-expert ParamWrapper stack, whose first dimension is <c>r * numExperts</c>).</summary>
     internal static bool IsLinearLoraA(string tensorName)
