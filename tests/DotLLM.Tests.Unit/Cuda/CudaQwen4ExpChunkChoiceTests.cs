@@ -9,6 +9,7 @@ namespace DotLLM.Tests.Unit.Cuda;
 /// #2292 step 1: the qwen4exp CUDA prefill chunk is chosen once from the scratch the chunk needs, which includes the MoE routed-expert scratch (F32, rows x top-k assignments: the
 /// largest row-dependent consumer, which used to allocate with no admission at all). The pure arms need no GPU; the GPU arm shows the MoE scratch is refused rather than allocated.
 /// </summary>
+[Collection(CudaCollection.Name)]
 public sealed class CudaQwen4ExpChunkChoiceTests
 {
     // 35B-A3B shape: 256 experts, top-8, hidden 2048, expert intermediate 512, no shared experts in the routed scratch.
