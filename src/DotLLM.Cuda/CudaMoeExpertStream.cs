@@ -298,18 +298,20 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     /// Allocates the ring on first use, if free VRAM allows it with <see cref="RingMarginBytes"/> to spare, and measures the
     /// link once. False (logged once) when it does not fit: the caller then keeps the layer on the CPU.
     /// </summary>
-    internal bool EnsureRing()
+    /// <param name="latchFailure">False = a refusal may be retried (the caller can free scratch first, #2292); true = the stream stays off.</param>
+    internal bool EnsureRing(bool latchFailure = true)
     {
         if (_ring != 0) return true;
         if (_ringFailed) return false;
         long ringBytes = (long)Slots * _wave * ExpertBytes;
-        CudaDriverApi.cuMemGetInfo_v2(out nuint free, out _).ThrowOnError();
-        if ((long)free < ringBytes + RingMarginBytes
+        long free = CudaAdmission.QueryFreeBytes() ?? 0;
+        if (free < ringBytes + RingMarginBytes
             || CudaDriverApi.cuMemAlloc_v2(out _ring, (nuint)ringBytes) != 0)
         {
             _ring = 0;
+            if (!latchFailure) return false;
             _ringFailed = true;
-            _log($"MoE expert streaming off: the {ringBytes >> 20} MiB staging ring does not fit ({(long)free >> 20} MiB free).");
+            _log($"MoE expert streaming off: the {ringBytes >> 20} MiB staging ring does not fit ({free >> 20} MiB free).");
             return false;
         }
 
@@ -331,6 +333,25 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
             MoeSplitMode.Frozen => $"MoE expert split: frozen calibration; link {_cost.MeasuredLinkBytesPerMs / 1e6:F2} GB/s measured, CPU cost measured over the first {MoeSplitCostModel.CalibrationObservations} prefill-sized legs and then fixed, so the split is a function of the routing once calibrated (#2270).",
             _ => $"MoE expert split: fixed model (link {MoeSplitCostModel.PriorLinkBytesPerMs / 1e6:F2} GB/s, CPU {MoeSplitCostModel.PriorCpuMsPerAssignment} ms/assignment; measured link {_cost.MeasuredLinkBytesPerMs / 1e6:F2} GB/s, not used), so the split is a function of the routing only (#2270).",
         });
+        return true;
+    }
+
+    /// <summary>True when the staging ring is allocated.</summary>
+    internal bool HasRing => _ring != 0;
+
+    /// <summary>True when a refused ring turned this stream off for good.</summary>
+    internal bool RingOff => _ringFailed;
+
+    /// <summary>Frees the ring and keeps the stream off (#2292: the last resort when not even the smallest prefill chunk fits beside it). False when no ring is held. The streams must be idle.</summary>
+    internal bool GiveUpRing()
+    {
+        if (_ring == 0) return false;
+        CudaDriverApi.cuStreamSynchronize(_copyStream);
+        _prefetched.Clear();
+        CudaDriverApi.cuMemFree_v2(_ring);
+        _ring = 0;
+        _ringFailed = true;
+        _log("WARNING: MoE expert streaming off: the smallest prefill chunk does not fit beside its staging ring; prompt processing of CPU-expert layers stays on the CPU (offload more layers with --n-cpu-moe).");
         return true;
     }
 
@@ -455,18 +476,7 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     internal void AddCpuPart(ReadOnlySpan<float> rows, nint outputF32, CudaKernels kernels, nint computeStream)
     {
         long n = rows.Length;
-        if (n > _cpuOutElems)
-        {
-            // Last upload may still be in flight from the old buffers.
-            CudaDriverApi.cuStreamSynchronize(computeStream).ThrowOnError();
-            if (_cpuOutHost != 0) CudaDriverApi.cuMemFreeHost(_cpuOutHost);
-            if (_cpuOutDevice != 0) CudaDriverApi.cuMemFree_v2(_cpuOutDevice);
-            _cpuOutHost = _cpuOutDevice = 0;
-            long cap = (long)System.Numerics.BitOperations.RoundUpToPowerOf2((ulong)n);
-            CudaDriverApi.cuMemHostAlloc(out _cpuOutHost, (nuint)(cap * sizeof(ushort)), 0).ThrowOnError();
-            CudaDriverApi.cuMemAlloc_v2(out _cpuOutDevice, (nuint)(cap * sizeof(ushort))).ThrowOnError();
-            _cpuOutElems = cap;
-        }
+        EnsureCpuOut(n, computeStream);
 
         // The previous layer's upload from these pinned rows finished at this layer's routing sync.
         var half = new Span<Half>((void*)_cpuOutHost, (int)n);
@@ -491,6 +501,31 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
         }
         CudaDriverApi.cuMemcpyHtoDAsync_v2(_cpuOutDevice, _cpuOutHost, (nuint)(n * sizeof(ushort)), computeStream).ThrowOnError();
         kernels.LaunchMoeAddF16F32(outputF32, _cpuOutDevice, (int)n, factor, computeStream);
+    }
+
+    /// <summary>Sizes the CPU part's F16 staging (pinned host + device) for <paramref name="n"/> elements, before the forward that needs it starts (#2292).</summary>
+    internal void EnsureCpuOut(long n, nint computeStream)
+    {
+        if (n <= _cpuOutElems) return;
+        // Last upload may still be in flight from the old buffers.
+        CudaDriverApi.cuStreamSynchronize(computeStream).ThrowOnError();
+        if (_cpuOutHost != 0) CudaDriverApi.cuMemFreeHost(_cpuOutHost);
+        if (_cpuOutDevice != 0) CudaDriverApi.cuMemFree_v2(_cpuOutDevice);
+        _cpuOutHost = _cpuOutDevice = 0;
+        _cpuOutElems = 0;
+        long cap = (long)System.Numerics.BitOperations.RoundUpToPowerOf2((ulong)n);
+        CudaDriverApi.cuMemHostAlloc(out _cpuOutHost, (nuint)(cap * sizeof(ushort)), 0).ThrowOnError();
+        CudaDriverApi.cuMemAlloc_v2(out _cpuOutDevice, (nuint)(cap * sizeof(ushort))).ThrowOnError();
+        _cpuOutElems = cap;
+    }
+
+    /// <summary>Frees the CPU part's staging (#2292); the next <see cref="EnsureCpuOut"/> allocates again. The compute stream must be idle.</summary>
+    internal void ReleaseCpuOut()
+    {
+        if (_cpuOutHost != 0) CudaDriverApi.cuMemFreeHost(_cpuOutHost);
+        if (_cpuOutDevice != 0) CudaDriverApi.cuMemFree_v2(_cpuOutDevice);
+        _cpuOutHost = _cpuOutDevice = 0;
+        _cpuOutElems = 0;
     }
 
     private nint SlotBase(int slot) => _ring + (nint)((long)slot * _wave * ExpertBytes);

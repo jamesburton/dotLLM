@@ -29,7 +29,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         : "qwen4exp.ptx in this build has no MTP head kernels (#2185); rebuild native/ptx with native/build.ps1, or run with --no-mtp";
 
     /// <summary>
-    /// Rows per internal chunk set by <c>DOTLLM_Q4E_CUDA_CHUNK</c> (0 = unset: the chunk is chosen once per model from the free device memory, <see cref="ChooseChunkRows"/>). An explicit
+    /// Rows per internal chunk set by <c>DOTLLM_Q4E_CUDA_CHUNK</c> (0 = unset: the chunk is the largest of 2048..128 rows whose every buffer could be allocated, <see cref="PrefillScratchPlanner"/>). An explicit
     /// value is used as given and refused loudly by admission if it does not fit, never silently shrunk.
     /// </summary>
     private static readonly int s_q4ChunkRows = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_Q4E_CUDA_CHUNK"), out int c) && c > 0 ? c : 0;
@@ -43,90 +43,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// <summary>Smallest automatic chunk (the pre-#2292 default was 512): below it nothing is gained, and a card with a long-context KV cache and few CPU layers can leave room for no more than this. Logged loudly when chosen under 512.</summary>
     internal const int Q4AutoChunkFloor = 128;
 
-    /// <summary>Free device memory left over after the chosen chunk's scratch, for the lazily grown allocations that follow it (LM head tiles, indexer scores, MTP rows).</summary>
-    private const long Q4AutoChunkHeadroomBytes = 320L << 20;
-
-    /// <summary>Rows per internal chunk of a forward; 0 (the default) = chosen once from the free memory at the first forward longer than <see cref="Q4AutoDecisionRows"/> (test seam: chunked vs unchunked parity).</summary>
+    /// <summary>Rows per internal chunk of a forward; 0 (the default) = chosen by allocating it, at the first forward longer than <see cref="Q4AutoDecisionRows"/> (test seam: chunked vs unchunked parity).</summary>
     internal int Q4ChunkRows { get; set; } = s_q4ChunkRows;
-
-    /// <summary>The automatic chunk once chosen (0 before the first forward longer than <see cref="Q4AutoDecisionRows"/>); held for the model's lifetime so the chunking, and with it the CPU/GPU expert split, never depends on another process's memory use mid-run (#2270).</summary>
-    internal int Q4AutoChunkChosen { get; private set; }
-
-    /// <summary>
-    /// The largest chunk from <paramref name="max"/> down (halving) to <paramref name="floor"/> whose scratch <paramref name="fits"/>; <paramref name="floor"/> when none does (its allocation is
-    /// then refused by admission with the usual message). Pure, so the choice is unit-testable without a GPU.
-    /// </summary>
-    internal static int ChooseChunkRows(int max, int floor, Func<int, long> bytesAt, Func<long, bool> fits)
-    {
-        for (int rows = max; rows > floor; rows /= 2)
-            if (fits(bytesAt(rows))) return rows;
-        return floor;
-    }
-
-    /// <summary>Device bytes of the row-dependent scratch a forward of <paramref name="rows"/> rows per chunk still has to allocate (what is already held is subtracted): the chunk scratch, the per-token sequence buffers and the MoE scratch.</summary>
-    private long Q4ChunkScratchGrowthBytes(int rows)
-    {
-        var q4 = _q4!;
-        long Grow(long need, long have) => Math.Max(0, need - have);
-        int S = q4.Streams, H = Config.HiddenSize, e = q4.ScratchBytesPerElement;
-        var cfg = q4.Q4;
-        long total = Grow((long)rows * S * H * q4.ResidualBytesPerElement, q4.ResidualBytes)
-                     + Grow((long)rows * S * H * e, q4.XnBytes) + Grow((long)rows * S * H * e, q4.MixBytes)
-                     + Grow((long)rows * q4.LowRank * e, q4.LowBytes) + Grow((long)rows * S * e, q4.GainsBytes)
-                     + Grow((long)rows * cfg.IndexerHeadCount * cfg.IndexerKeyLength * e, q4.IqBytes) + Grow((long)rows * cfg.IndexerKeyLength * e, q4.IkBytes);
-        total += Grow(_state.SequenceBytesAt(rows), _state.SequenceBytes);
-        // Device n-gram branch: each PLE layer keeps its own scratch (embedding, key, value, conv-input (F32), gate, packed rows), allocated lazily per forward. Missing from the first estimate, it let the auto chunk
-        // take the memory these layers then needed (framework 12 GB, 1024 rows: 16 MiB short per allocation).
-        if (q4.PleDev is { } pleDev)
-            for (int il = 0; il < pleDev.Length; il++)
-                if (pleDev[il] is { } pd)
-                    total += Grow((long)rows * pd.NumHeads * pd.RowDim * sizeof(ushort), pd.EmbBytes) + Grow((long)rows * S * H * sizeof(ushort), pd.KeyBytes)
-                             + Grow((long)rows * H * sizeof(ushort), pd.ValBytes) + Grow((long)rows * S * H * sizeof(float), pd.NormedBytes)
-                             + Grow((long)rows * S * sizeof(float), pd.GateBytes) + Grow((long)rows * pd.NumHeads * pd.RowBytes, pd.RowsBytes);
-        for (int il = 0; il < _layers.Length; il++)
-        {
-            ref readonly DeviceLayer lw = ref _layers[il];
-            if (lw.Moe.NumExperts <= 0) continue;
-            total += Grow(CudaMoeScratch.BytesAt(CudaMoeScratch.CapacityFor(rows), lw.Moe.NumExperts, lw.Moe.NumExpertsPerTok, H, lw.Moe.IntermediateSize, 0), _moeScratch.AllocatedBytes);
-            break;
-        }
-        return total;
-    }
-
-    /// <summary>
-    /// Rows per chunk for a forward of <paramref name="tokens"/> rows. An explicit setting is used as given. Otherwise the chunk is <see cref="Q4AutoChunkMax"/> where the scratch fits (admission
-    /// leaves the reserve plus <see cref="Q4AutoChunkHeadroomBytes"/> free), else halves toward <see cref="Q4AutoChunkFloor"/>; it is chosen once, on the first forward longer than 512 rows,
-    /// logged, and its scratch allocated up front, so later forwards neither re-decide nor grow.
-    /// </summary>
-    private int ResolveQ4Chunk(int tokens)
-    {
-        if (Q4ChunkRows > 0) return Math.Min(tokens, Q4ChunkRows);
-        if (Q4AutoChunkChosen == 0)
-        {
-            if (tokens <= Q4AutoDecisionRows) return tokens;   // up to the pre-#2292 chunk a forward is one chunk, as before: no decision, no up-front allocation
-            int rows = ChooseChunkRows(Q4AutoChunkMax, Q4AutoChunkFloor, r => Q4ChunkScratchGrowthBytes(r) + Q4AutoChunkHeadroomBytes, b => CudaAdmission.TryFit(b, out _));
-            long bytes = Q4ChunkScratchGrowthBytes(rows);
-            Q4AutoChunkChosen = rows;
-            if (rows < 512) Console.Error.WriteLine($"[dotllm] WARNING: only a {rows}-row prefill chunk's scratch fits the free device memory; prompt processing will be slower (offload more layers with --n-cpu-moe, or lower the context)");
-            Console.Error.WriteLine($"[dotllm] qwen4exp CUDA prefill chunk: {rows} rows (largest of {Q4AutoChunkMax}..{Q4AutoChunkFloor} whose scratch is admitted; {bytes / 1048576.0:F0} MiB still to allocate, " +
-                                    $"{(rows > 0 ? bytes / rows : 0):N0} B/row; override with DOTLLM_Q4E_CUDA_CHUNK)");
-            long FreeMib() { CudaDriverApi.cuMemGetInfo_v2(out nuint f, out _); return (long)f >> 20; }
-            long freeBefore = FreeMib();
-            Q4EnsureChunkScratch(rows);
-            long freeChunk = FreeMib();
-            _state.EnsureCapacity(rows);
-            long freeState = FreeMib();
-            for (int il = 0; il < _layers.Length; il++)
-            {
-                ref readonly DeviceLayer lw = ref _layers[il];
-                if (lw.Moe.NumExperts <= 0) continue;
-                _moeScratch.EnsureCapacity(rows, BuildRoutedMoeLayerWeights(lw.Moe, Config.HiddenSize, null));
-                break;
-            }
-            Console.Error.WriteLine($"[dotllm] qwen4exp chunk scratch allocated: free {freeBefore} MiB before, {freeChunk} after chunk scratch, {freeState} after sequence buffers, {FreeMib()} after MoE scratch (estimate was {bytes >> 20} MiB)");
-        }
-        return Math.Min(tokens, Q4AutoChunkChosen);
-    }
 
     /// <summary>Rows (positions) each QSA layer's uncached-window K/V scratch holds in the forward in progress.</summary>
     private int _q4UncachedRows;
@@ -145,6 +63,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         HeadTileRowShift,
         /// <summary>#2292: every chunk after the first of a forward gets its positions shifted by 1000 (a bug that exists only when a forward is chunked).</summary>
         ChunkPositionShift,
+        /// <summary>#2292: the recurrent state is reset before the forward's scratch is prepared, so a refused forward has already lost the sequence.</summary>
+        PrepareAfterStateChange,
         /// <summary>The n-gram branch is skipped.</summary>
         SkipPle,
         /// <summary>The indexer's partial-block tail is never rewritten after a chunk.</summary>
@@ -697,10 +617,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             throw new NotSupportedException("Qwen4Exp CUDA: an uncached forward must start at position 0 (it is an independent window); pass the KV handle from CreateKvCache to continue a sequence.");
 
         _context.MakeCurrent();
-        // A forward at position 0 starts a new sequence whether or not a KV handle is supplied (the CPU host resets with a cache too, #1789): drop the model-owned GDN + conv,
-        // indexer and n-gram state first (#1786).
-        if (positions[0] == 0) { ResetSequenceState(); }
-        else
+        if (positions[0] != 0)
         {
             foreach (var ix in q4.Indexers)
                 if (ix is not null && ix.TokenCount != positions[0])
@@ -712,7 +629,6 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         if (kvCache is CudaHybridKvCacheHandle handle)
         {
             _f16CacheCurrentLength = HybridKvLengthBookkeeping.SyncToCommitted(_f16CacheCurrentLength, Span<int>.Empty, handle.CurrentLength);
-            handle.Advance(positions[T - 1] + 1);
             if (!ReferenceEquals(kvCache, _lastForwardKvCache)) { _lastForwardKvCache = kvCache; _f16CacheCurrentLength = 0; }
             EnsureF16KvCache(kvCache.MaxLength, Config.NumKvHeads, Config.HeadDim);
         }
@@ -727,9 +643,20 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             _q4UncachedRows = T;
         }
 
-        int chunk = Math.Max(1, ResolveQ4Chunk(T));
-        Q4EnsureChunkScratch(chunk);
-        _state.EnsureCapacity(chunk);
+        // #2292: everything this forward can allocate, allocated now at the largest chunk that fits. Nothing above has moved K/V or recurrent state (capacity only), so a refusal
+        // here leaves the sequence as it was.
+        _q4KvTokens = kvCache?.MaxLength ?? T;
+        _q4FixedStream = T > 1;
+        _q4FixedEnd = positions[T - 1] + 1;
+        if (Q4Mutation == Q4Mutant.PrepareAfterStateChange) ResetSequenceState();
+        int chunk = Q4Scratch.Prepare(T, lastTokenLogitsOnly ? 1 : T, Q4ChunkRows);
+        using var inUse = Q4Scratch.Use();
+        using var late = CudaAdmission.HookAllocations(CountLateAllocation);
+
+        // A forward at position 0 starts a new sequence whether or not a KV handle is supplied (the CPU host resets with a cache too, #1789): drop the model-owned GDN + conv,
+        // indexer and n-gram state first (#1786).
+        if (positions[0] == 0) ResetSequenceState();
+        (kvCache as CudaHybridKvCacheHandle)?.Advance(positions[T - 1] + 1);
         // #2185: a forward that carries an MTP state absorbs every chunk into the head as it goes (the chunk's residual rows are overwritten by the next chunk).
         var mtp = _fwdMtp;
         int capFirst = 0;
@@ -819,11 +746,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         // ── head mixer (replaces the final norm) + LM head, on the last `headRows` rows ──
         int firstRow = tc - headRows;
         if (_moeLora is { } headLora) headLora.Layer = Qwen4ExpLoraSites.HeadLayer;   // the head mixer's sites are model level (#2252)
-        // #2292: the head runs in tiles of Q4HeadTileRows rows, so the F32 logits scratch is tile x vocab (127 MiB at 128 rows over this 248k vocabulary) however many rows the chunk
-        // returns: a 2048-row chunk that returns every row's logits no longer needs 2 GiB of device scratch for them. A one-row (decode / last-token) head is one tile, unchanged.
-        for (int t0 = 0; t0 < headRows; t0 += Q4HeadTileRows)
+        // #2292: the head runs in tiles of at most Q4HeadTileRows rows, so the F32 logits scratch is tile x vocab (127 MiB at 128 rows over this 248k vocabulary) however many rows the
+        // chunk returns. The tile steps down on its own when the card is full (PrefillScratchPlanner), to one row at a time, which reads the quantized head in place.
+        int headTile = Q4HeadTileChosen;
+        for (int t0 = 0; t0 < headRows; t0 += headTile)
         {
-            int n = Math.Min(Q4HeadTileRows, headRows - t0);
+            int n = Math.Min(headTile, headRows - t0);
             nint resRows = q4.Residual + (nint)((long)(firstRow + t0 + (t0 > 0 && Q4Mutation == Q4Mutant.HeadTileRowShift ? 1 : 0)) * S * H * q4.ResidualBytesPerElement);
             Q4GrReadFrom(q4.Head, resRows, n, wantInject: false, Qwen4ExpLoraSites.HeadHc);
             _state.EnsureLogitsCapacity(n);
@@ -835,7 +763,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         }
     }
 
-    /// <summary>Rows of the LM head per tile (#2292).</summary>
+    /// <summary>Most rows of the LM head per tile (#2292).</summary>
     internal const int Q4HeadTileRows = 128;
 
     /// <summary>Gated-residual read over the whole chunk residual: leaves the block input in NormOutput and (optionally) the write gains in <c>Gains</c>.</summary>
@@ -971,17 +899,24 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// <summary>Test hook: whether layer <paramref name="layer"/>'s n-gram table is mapped for the device kernels.</summary>
     internal bool PleDeviceResident(int layer) => _q4?.PleDev?[layer] is not null;
 
+    private void Q4EnsurePleScratch(Q4PleDevice pd, int rows)
+    {
+        int hc = _q4!.Streams, hidden = Config.HiddenSize;
+        Q4Ensure(ref pd.Emb, ref pd.EmbBytes, (long)rows * pd.NumHeads * pd.RowDim * sizeof(ushort), "Qwen4Exp n-gram embedding rows");
+        Q4Ensure(ref pd.Key, ref pd.KeyBytes, (long)rows * hc * hidden * sizeof(ushort), "Qwen4Exp n-gram key rows");
+        Q4Ensure(ref pd.Val, ref pd.ValBytes, (long)rows * hidden * sizeof(ushort), "Qwen4Exp n-gram value rows");
+        Q4Ensure(ref pd.Normed, ref pd.NormedBytes, (long)rows * hc * hidden * sizeof(float), "Qwen4Exp n-gram conv input rows");
+        Q4Ensure(ref pd.Gate, ref pd.GateBytes, (long)rows * hc * sizeof(float), "Qwen4Exp n-gram gates");
+        Q4Ensure(ref pd.Rows, ref pd.RowsBytes, (long)rows * pd.NumHeads * pd.RowBytes, "Qwen4Exp n-gram packed rows");
+    }
+
     private void Q4ApplyPleDevice(int layer, Q4PleDevice pd, Qwen4ExpPleBranch ple, ReadOnlySpan<int> tokens, int tc)
     {
         var q4 = _q4!;
         nint s = _stream.Handle;
-        int hc = q4.Streams, hidden = Config.HiddenSize, row = hc * hidden, emb = pd.NumHeads * pd.RowDim;
+        int hc = q4.Streams, hidden = Config.HiddenSize, row = hc * hidden;
         var st = q4.PleState[layer]!;
-        Q4Ensure(ref pd.Emb, ref pd.EmbBytes, (long)tc * emb * sizeof(ushort), "Qwen4Exp n-gram embedding rows");
-        Q4Ensure(ref pd.Key, ref pd.KeyBytes, (long)tc * row * sizeof(ushort), "Qwen4Exp n-gram key rows");
-        Q4Ensure(ref pd.Val, ref pd.ValBytes, (long)tc * hidden * sizeof(ushort), "Qwen4Exp n-gram value rows");
-        Q4Ensure(ref pd.Normed, ref pd.NormedBytes, (long)tc * row * sizeof(float), "Qwen4Exp n-gram conv input rows");
-        Q4Ensure(ref pd.Gate, ref pd.GateBytes, (long)tc * hc * sizeof(float), "Qwen4Exp n-gram gates");
+        Q4EnsurePleScratch(pd, tc);
         // llama.cpp-style host get_rows BEFORE the graph: hash the ids, copy only the needed rows (still packed) out of the table mapping in place, upload them (rule 3: this
         // is the one PLE host bounce, numHeads * RowBytes per token = 1152 B on Qwen4-35B-A3B); the device decodes them.
         ReadOnlySpan<int> window = st.TokenHistory;
@@ -990,7 +925,6 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         if (PleDeviceMutant == 2) { mult = (long[])ple.Multipliers.Clone(); mult[0] += 2; }   // mutant: a wrong hash multiplier
         if (PleDeviceMutant == 4) { offs = (long[])ple.HeadOffsets.Clone(); offs[0] += 1; }   // mutant: a wrong table row of one head
         long packed = (long)tc * pd.NumHeads * pd.RowBytes;
-        Q4Ensure(ref pd.Rows, ref pd.RowsBytes, packed, "Qwen4Exp n-gram packed rows");
         byte[] raw = System.Buffers.ArrayPool<byte>.Shared.Rent((int)packed);
         try
         {

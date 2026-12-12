@@ -224,6 +224,7 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
             CudaAdmission.EnsureFits($"qwen3-moe-hybrid per-token forward scratch for {cap} rows ({SequenceBytesAt(cap) / Math.Max(1, cap):N0} B/row)", SequenceBytesAt(cap),
                 releasedBytes: SequenceBytes, remedies: "Bound the forward with --prefill-chunk-size (e.g. 512), or free GPU memory");
         FreeSequenceBuffers();
+        _currentSeqLen = 0;   // an allocation below may be refused: never claim a capacity that is not there
 
         HiddenState = AllocDevice((long)cap * _hiddenSize * sizeof(float));
         Residual = AllocDevice((long)cap * _hiddenSize * sizeof(float));
@@ -275,8 +276,17 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
     {
         if (rows <= _logitsCurrentRows) return;
         FreeIfNonZero(ref Logits);
+        _logitsCurrentRows = 0;
         Logits = AllocDevice((long)rows * _vocabSize * sizeof(float));
         _logitsCurrentRows = rows;
+    }
+
+    /// <summary>Frees the per-token buffers and the logits (#2292); the next <see cref="EnsureCapacity"/> / <see cref="EnsureLogitsCapacity"/> allocates again. The stream must be idle.</summary>
+    internal void ReleaseScratch()
+    {
+        FreeSequenceBuffers();
+        FreeIfNonZero(ref Logits);
+        _currentSeqLen = _logitsCurrentRows = 0;
     }
 
     private nint AllocDevice(long bytes)

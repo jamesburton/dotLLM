@@ -566,6 +566,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         int nH = Config.NumAttentionHeads, nKv = Config.NumKvHeads, d = Config.HeadDim;
         float eps = Config.NormEpsilon;
         long rowBytes = (long)S * H * q4.ResidualBytesPerElement;
+        st.EnsureCells(cell + 1);   // #2292: before the scratch is in use, so a cell growth on a full card can take the prefill scratch's memory
+        using var inUse = Q4Scratch.Use();
         EnsureMtpScratch(1);
         UploadCellPositions(cell, 1);
         Span<int> tok = [tokenId];

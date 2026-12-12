@@ -1,0 +1,336 @@
+using DotLLM.Core.Configuration;
+using DotLLM.Core.Models;
+using DotLLM.Core.Moe;
+using DotLLM.Cuda.Interop;
+
+namespace DotLLM.Cuda.Architectures;
+
+/// <summary>
+/// The qwen4exp host's side of <see cref="PrefillScratchPlanner"/> (#2292): the one list of everything a forward can allocate, run for real before the forward changes
+/// any K/V or recurrent state. A buffer a forward needs belongs in <see cref="EnsureQ4Rows"/> (per chunk), <see cref="EnsureQ4HeadTile"/> (LM head) or
+/// <see cref="EnsureQ4Fixed"/>; one that is missing shows up in <see cref="Q4LateAllocations"/>, which the tests require to be 0.
+/// </summary>
+public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
+{
+    private PrefillScratchPlanner? _q4Scratch;
+    private PrefillScratchPlanner Q4Scratch => _q4Scratch ??= new PrefillScratchPlanner(new Q4ScratchHost(this), Q4AutoChunkMax, Q4AutoChunkFloor, Q4AutoDecisionRows, Q4HeadTileRows,
+        m => Console.Error.WriteLine($"[dotllm] qwen4exp CUDA {m}"));
+
+    /// <summary>The automatic chunk once chosen (0 before the first forward longer than <see cref="Q4AutoDecisionRows"/>). It only ever shrinks, when a later forward needs buffers that no longer fit beside it.</summary>
+    internal int Q4AutoChunkChosen => _q4Scratch?.ChosenRows ?? 0;
+
+    /// <summary>Times the chosen chunk had to shrink.</summary>
+    internal int Q4ChunkStepDowns => _q4Scratch?.StepDowns ?? 0;
+
+    /// <summary>LM-head rows per tile of the last forward.</summary>
+    internal int Q4HeadTileChosen => _q4Scratch?.HeadTileRows ?? 1;
+
+    /// <summary>Device allocations made inside a forward after its scratch was prepared (count and bytes): each is a buffer missing from the prepared list. Must stay 0.</summary>
+    internal (int Count, long Bytes) Q4LateAllocations { get; private set; }
+
+    /// <summary>Test mutant: names one consumer the prepared list forgets (null in production).</summary>
+    internal string? Q4ScratchForget { get; set; }
+
+    /// <summary>K/V positions the indexer buffers are sized for: the handle's length, or the window of an uncached forward.</summary>
+    private int _q4KvTokens;
+
+    /// <summary>The forward being prepared has more than one row (only those stream experts), and its end position.</summary>
+    private bool _q4FixedStream;
+    private int _q4FixedEnd;
+
+    private void CountLateAllocation(long bytes)
+    {
+        Q4LateAllocations = (Q4LateAllocations.Count + 1, Q4LateAllocations.Bytes + bytes);
+        if (Q4LateAllocations.Count == 1)
+            Console.Error.WriteLine($"[dotllm] WARNING: qwen4exp CUDA allocated {bytes:N0} bytes inside a forward after its scratch was prepared (#2292); DOTLLM_CUDA_MEM_TRACE=1 names the call site.");
+    }
+
+    private sealed class Q4ScratchHost(CudaQwen3MoeHybridTransformerModel m) : IPrefillScratchHost
+    {
+        public void EnsureFixed(bool scratchHeld)
+        {
+            using var gate = CudaAdmission.GateAllocations("Qwen4Exp streaming rings / MTP cells");
+            m.EnsureQ4Fixed(scratchHeld);
+        }
+
+        public void EnsureRows(int rows)
+        {
+            using var gate = CudaAdmission.GateAllocations($"Qwen4Exp forward scratch for {rows} rows per chunk");
+            m.EnsureQ4Rows(rows);
+        }
+
+        public void EnsureHeadTile(int tileRows)
+        {
+            using var gate = CudaAdmission.GateAllocations($"Qwen4Exp LM head scratch for {tileRows} rows");
+            m.EnsureQ4HeadTile(tileRows);
+        }
+
+        public void ReleaseScratch() => m.ReleaseQ4Scratch();
+
+        public bool GiveUpOptional()
+        {
+            bool any = false;
+            foreach (var s in m._moeStreams.Values) any |= s?.GiveUpRing() ?? false;
+            return any;
+        }
+    }
+
+    // ───────────────────────────── what a forward needs ─────────────────────────────
+
+    /// <summary>
+    /// The streaming rings (before any row-dependent buffer, so the chunk is sized around them: allocated after it, a ring that no longer fits silently turns streaming
+    /// off) and the MTP head's cells for this forward.
+    /// </summary>
+    private void EnsureQ4Fixed(bool scratchHeld)
+    {
+        if (_q4FixedStream && Q4ScratchForget != "rings")
+            foreach (var s in _moeStreams.Values)
+                if (s is { HasRing: false, RingOff: false } && !s.EnsureRing(latchFailure: !scratchHeld) && scratchHeld)
+                    throw new DeviceMemoryAdmissionException("The MoE expert streaming ring does not fit beside the scratch of an earlier forward.");   // retried without that scratch
+        if (_fwdMtp is { } st && Q4ScratchForget != "mtp") st.EnsureCells(Math.Min(_q4FixedEnd, st.MaxLength));
+    }
+
+    private void EnsureQ4Rows(int rows)
+    {
+        var q4 = _q4!;
+        var dims = Q4Dims();
+        int H = Config.HiddenSize, nH = Config.NumAttentionHeads, nKv = Config.NumKvHeads, d = Config.HeadDim;
+
+        Q4EnsureChunkScratch(rows);
+        _state.EnsureCapacity(rows);
+
+        // Activation staging and the F16 weight scratch of the dequant + GEMM path, at the widest projection of the model.
+        if (Q4ScratchForget != "activations")
+        {
+            EnsureActivF16InScratch(rows * dims.In);
+            EnsureActivF16OutScratch(rows * dims.Out);
+        }
+        long dequant = rows > 1 ? dims.Dequant : dims.DequantOneRow;
+        if (dequant > 0) EnsureDequantScratchF16Weight(dequant);
+        if (dims.GateWiden > 0) EnsureGateWidenScratch(dims.GateWiden);
+        if (!_q4eKvQ8 && _q4eTq is null) EnsureF16KvWriteStaging(rows, nKv * d);
+
+        // MoE: one scratch for the trunk and the MTP head's layer.
+        if (dims.MoeLayer >= 0) EnsureQ4Moe(_layers[dims.MoeLayer], rows);
+        if (_mtp is { } mh) EnsureQ4Moe(mh.Layer, rows);
+        if (dims.SharedIntermediate > 0) EnsureSharedExpertScratch(rows, H, dims.SharedIntermediate);
+        if (rows > 1 && _q4FixedStream)
+            foreach (var s in _moeStreams.Values)
+                if (s is { HasRing: true }) s.EnsureCpuOut((long)rows * H, _stream.Handle);
+
+        // n-gram branch
+        if (PleDeviceEnabled && !q4.Reference && q4.PleDev is { } ple && _kernels.HasQwen4ExpPleDevice && Q4ScratchForget != "ngram")
+            foreach (var pd in ple)
+                if (pd is not null) Q4EnsurePleScratch(pd, rows);
+
+        // QSA: the pooled keys, the score matrix and the selection for every position this K/V can hold, and the grouped gather's partials for its 1..15-row calls.
+        int bs = q4.IndexerBlockSize, budget = q4.BudgetBlocks, blocks = _q4KvTokens / bs;
+        foreach (var ix in q4.Indexers)
+            if (ix is not null) Q4EnsureIndexerCapacity(ix, blocks + 1);
+        if (blocks > budget)
+        {
+            long e = q4.IndexerBytesPerElement;
+            Q4Ensure(ref q4.Scores, ref q4.ScoresBytes, Math.Min((long)rows * blocks * e, Math.Max(Q4ScoreBudgetBytes, blocks * e)), "Qwen4Exp indexer scores");
+            Q4Ensure(ref q4.Sel, ref q4.SelBytes, (long)rows * budget * sizeof(int), "Qwen4Exp selected blocks");
+        }
+        if (_q4eTq is null && Q4QsaUsesGrouped(_q4eKvQ8, Q4QsaGqa, _kernels.HasQwen4ExpQsaGqa, 1, nH, nKv, d))
+        {
+            int maxKeys = Math.Min(_q4KvTokens, budget * bs + bs);
+            long partial = 0;
+            for (int r = 1; r <= rows && CudaKernels.Qwen4ExpGqaSupports(r, nH, nKv, d); r++)
+                partial = Math.Max(partial, CudaKernels.Qwen4ExpGqaPartialBytes(r, nH, CudaKernels.Qwen4ExpGqaSplits(r, nKv, maxKeys)));
+            Q4Ensure(ref q4.GqaPartial, ref q4.GqaPartialBytes, partial, "Qwen4Exp grouped QSA gather partials");
+        }
+
+        if (_mtp is not null && Q4ScratchForget != "mtp") EnsureMtpScratch(rows);
+        if (Q4ScratchForget != "lora") _moeLora?.ReserveTmp(rows);
+        if (_edge0 is { } e0)
+        {
+            long latent = e0.Pack.Latent;
+            Q4Ensure(ref e0.XF16, ref e0.XF16Bytes, (long)rows * H * sizeof(ushort), "Edge0 block input (F16)");
+            Q4Ensure(ref e0.Uo, ref e0.UoBytes, (long)rows * H * sizeof(ushort), "Edge0 U / host-tier output (F16)");
+            if (e0.CpuLayers < _layers.Length)
+            {
+                Q4Ensure(ref e0.Xl, ref e0.XlBytes, e0.Pack.Groups * rows * latent * sizeof(ushort), "Edge0 D output (F16, all groups)");
+                Q4Ensure(ref e0.Z, ref e0.ZBytes, rows * latent * sizeof(ushort), "Edge0 group sum z (F16)");
+            }
+        }
+        EnsureQ4HeadTile(1);   // every forward can return a row, and the one-row head is the head's last step down
+    }
+
+    private void EnsureQ4Moe(in DeviceLayer lw, int rows)
+    {
+        if (lw.Moe.NumExperts <= 0 || _edge0 is not null) return;
+        // The view holds one pointer array per projection, so it is built only when the scratch really has to grow.
+        if (!_moeScratch.Covers(rows, lw.Moe.NumExperts, lw.Moe.NumExpertsPerTok, Config.HiddenSize, lw.Moe.IntermediateSize, 0))
+            _moeScratch.EnsureCapacity(rows, BuildRoutedMoeLayerWeights(lw.Moe, Config.HiddenSize, null));
+    }
+
+    /// <summary>LM head scratch for tiles of <paramref name="rows"/> rows, in the sizes <see cref="GemmLmHead"/> asks for. One row reads the quantized head in place: no weight expansion.</summary>
+    private void EnsureQ4HeadTile(int rows)
+    {
+        if (Q4ScratchForget == "head") return;
+        _state.EnsureLogitsCapacity(rows);
+        if (_outputQt == QuantizationType.F32) return;
+        EnsureActivF16InScratch((long)rows * _outputInputDim);
+        EnsureActivF16OutScratch((long)rows * _outputOutputDim);
+        if (rows == 1 && ReadsInPlace(_outputQt)) return;
+        long whole = (long)_outputOutputDim * _outputInputDim, bound = Math.Max(_dequantScratchElems, CudaWideProjection.TileFloorElems);
+        bool tiled = rows > 1 && whole > bound && CudaWideProjection.SupportsRowTiles(_outputQt) && CudaWideProjection.BoundedLmHeadOverride != false;
+        EnsureDequantScratchF16Weight(tiled ? (long)CudaWideProjection.TileRows(_outputOutputDim, _outputInputDim, bound) * _outputInputDim : whole);
+    }
+
+    /// <summary>Frees every row-dependent buffer. K/V, recurrent and indexer state, the n-gram conv history, MTP cells and the rings stay.</summary>
+    private void ReleaseQ4Scratch()
+    {
+        _context.MakeCurrent();
+        _stream.Synchronize();
+        var q4 = _q4!;
+        static void Drop(ref nint p, ref long have) { FreeIfNonZero(ref p); have = 0; }
+        Drop(ref q4.Residual, ref q4.ResidualBytes);
+        Drop(ref q4.Xn, ref q4.XnBytes);
+        Drop(ref q4.Mix, ref q4.MixBytes);
+        Drop(ref q4.Low, ref q4.LowBytes);
+        Drop(ref q4.Gains, ref q4.GainsBytes);
+        Drop(ref q4.Iq, ref q4.IqBytes);
+        Drop(ref q4.Ik, ref q4.IkBytes);
+        Drop(ref q4.Scores, ref q4.ScoresBytes);
+        Drop(ref q4.Sel, ref q4.SelBytes);
+        Drop(ref q4.GqaPartial, ref q4.GqaPartialBytes);
+        if (q4.PleDev is { } ple)
+            foreach (var pd in ple)
+            {
+                if (pd is null) continue;
+                Drop(ref pd.Emb, ref pd.EmbBytes);
+                Drop(ref pd.Key, ref pd.KeyBytes);
+                Drop(ref pd.Val, ref pd.ValBytes);
+                Drop(ref pd.Normed, ref pd.NormedBytes);
+                Drop(ref pd.Gate, ref pd.GateBytes);
+                Drop(ref pd.Rows, ref pd.RowsBytes);
+            }
+        if (_mtp is { } h)
+        {
+            Drop(ref h.Res, ref h.ResBytes);
+            Drop(ref h.Pair, ref h.PairBytes);
+            Drop(ref h.Cat, ref h.CatBytes);
+        }
+        if (_edge0 is { } e0)
+        {
+            Drop(ref e0.XF16, ref e0.XF16Bytes);
+            Drop(ref e0.Uo, ref e0.UoBytes);
+            Drop(ref e0.Xl, ref e0.XlBytes);
+            Drop(ref e0.Z, ref e0.ZBytes);
+        }
+        Drop(ref _tqMutScratch, ref _tqMutScratchBytes);
+        Drop(ref _activF16InScratch, ref _activF16InScratchElems);
+        Drop(ref _activF16OutScratch, ref _activF16OutScratchElems);
+        Drop(ref _dequantScratchF16Weight, ref _dequantScratchElems);
+        Drop(ref _gateWidenScratch, ref _gateWidenScratchElems);
+        Drop(ref _f16KvWriteStaging, ref _f16KvWriteStagingElems);
+        FreeSharedExpertScratch();
+        _state.ReleaseScratch();
+        _moeScratch.ReleaseScratch();
+        _moeLoraStaged?.ReleaseTmp();
+        foreach (var s in _moeStreams.Values) s?.ReleaseCpuOut();
+    }
+
+    // ───────────────────────────── the projections' scratch demand ─────────────────────────────
+
+    /// <summary>Per-row F16 staging elements in / out and the F16 weight elements of the widest dequant + GEMM projection (multi-row and one-row calls), from the model's own weights.</summary>
+    private readonly record struct Q4ScratchDims(long In, long Out, long Dequant, long DequantOneRow, long GateWiden, int MoeLayer, int SharedIntermediate);
+
+    private Q4ScratchDims? _q4Dims;
+    private MtpHeadDevice? _q4DimsMtp;
+
+    /// <summary>True when a one-row projection reads <paramref name="qt"/> blocks in place (no F16 weight copy).</summary>
+    private bool ReadsInPlace(QuantizationType qt)
+        => qt is QuantizationType.Q8_0 or QuantizationType.F16 || _kernels.HasMmq(qt) || _kernels.HasQuantizedGemvKernel(qt);
+
+    private Q4ScratchDims Q4Dims()
+    {
+        if (_q4Dims is { } cached && ReferenceEquals(_q4DimsMtp, _mtp)) return cached;
+        var q4 = _q4!;
+        bool h = !q4.Reference;   // compact arm: the mixer scratch is F16 and those projections need no staging
+        int H = Config.HiddenSize, moeLayer = -1, shared = 0;
+        long inElems = _tokenEmbedQt is QuantizationType.F32 or QuantizationType.F16 or QuantizationType.Q8_0 ? 0 : H;
+        long outElems = 0, dequant = 0, dequantOneRow = 0, widen = 0;
+
+        // Mirrors Gemm (neither side F16) and Q4Gemm. rowMul: rows of the projection per token row.
+        void Add(nint w, QuantizationType qt, int m, int k, bool xF16 = false, bool yF16 = false, int rowMul = 1)
+        {
+            if (w == 0 || (!xF16 && !yF16 && qt == QuantizationType.F32)) return;
+            if (!xF16) inElems = Math.Max(inElems, (long)k * rowMul);
+            if (!yF16) outElems = Math.Max(outElems, (long)m * rowMul);
+            dequant = Math.Max(dequant, (long)m * k);
+            if (rowMul > 1 || qt == QuantizationType.F32 || !ReadsInPlace(qt)) dequantOneRow = Math.Max(dequantOneRow, (long)m * k);
+        }
+        void AddMixer(Q4GrWeights g)
+        {
+            Add(g.Down, g.DownQt, g.DownOut, g.DownIn, h, h);
+            Add(g.Up, g.UpQt, g.UpOut, g.UpIn, h, h);
+            Add(g.Inject, g.InjectQt, g.InjectOut, g.InjectIn, h, h);
+        }
+        void AddLayer(in DeviceLayer lw)
+        {
+            if (lw.Gdn is { } g)
+            {
+                Add(g.QkvDevice, g.QkvQt, g.QkvOutputDim, g.QkvInputDim);
+                Add(g.GateDevice, g.GateQt, g.GateOutputDim, g.GateInputDim);
+                Add(g.AlphaDevice, g.AlphaQt, g.AlphaOutputDim, g.AlphaInputDim);
+                Add(g.BetaDevice, g.BetaQt, g.BetaOutputDim, g.BetaInputDim);
+                Add(g.OutDevice, g.OutQt, g.OutOutputDim, g.OutInputDim);
+                if (g.GatesNarrowedToBf16)
+                    widen = Math.Max(widen, Math.Max((long)g.AlphaOutputDim * g.AlphaInputDim, (long)g.BetaOutputDim * g.BetaInputDim));
+            }
+            if (lw.FullAttn is { } a)
+            {
+                Add(a.QDevice, a.QQt, a.QOutputDim, a.QInputDim);
+                Add(a.KDevice, a.KQt, a.KOutputDim, a.KInputDim);
+                Add(a.VDevice, a.VQt, a.VOutputDim, a.VInputDim);
+                Add(a.ODevice, a.OQt, a.OOutputDim, a.OInputDim);
+            }
+            if (lw.Moe.SharedGateDevice is { Length: > 0 })
+            {
+                int sI = lw.Moe.SharedIntermediateSize;
+                shared = Math.Max(shared, sI);
+                if (lw.Moe.SharedRaw)
+                {
+                    Add(lw.Moe.SharedGateDevice[0], lw.Moe.SharedGateQt, sI, H);
+                    Add(lw.Moe.SharedUpDevice[0], lw.Moe.SharedUpQt, sI, H);
+                    Add(lw.Moe.SharedDownDevice[0], lw.Moe.SharedDownQt, H, sI);
+                }
+            }
+        }
+        for (int il = 0; il < _layers.Length; il++)
+        {
+            if (moeLayer < 0 && _layers[il].Moe.NumExperts > 0) moeLayer = il;
+            AddLayer(_layers[il]);
+            AddMixer(q4.AttnGr[il]);
+            AddMixer(q4.FfnGr[il]);
+            if (q4.Indexers[il] is { } ix)
+            {
+                Add(ix.QProj, ix.QQt, ix.QOut, ix.QIn, false, h);
+                Add(ix.KProj, ix.KQt, ix.KOut, ix.KIn, false, h);
+            }
+            if (q4.PleDev?[il] is { } pd)
+            {
+                Add(pd.KeyW, pd.KeyQt, pd.KeyOut, pd.KeyIn, true, true);
+                Add(pd.ValW, pd.ValQt, pd.ValOut, pd.ValIn, true, true);
+            }
+        }
+        AddMixer(q4.Head);
+        if (_mtp is { } mh)
+        {
+            AddLayer(mh.Layer);
+            AddMixer(mh.AttnGr);
+            AddMixer(mh.FfnGr);
+            AddMixer(mh.HeadGr);
+            Add(mh.EhProj, mh.EhQt, H, 2 * H, h, h, rowMul: q4.Streams);
+        }
+        if (_edge0 is { } e0) Add(1, e0.Pack.LatentDenseType, H, e0.Pack.Latent, true, true);
+        _q4DimsMtp = _mtp;
+        var dims = new Q4ScratchDims(inElems, outElems, dequant, dequantOneRow, widen, moeLayer, shared);
+        _q4Dims = dims;
+        return dims;
+    }
+}

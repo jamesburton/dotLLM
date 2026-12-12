@@ -189,15 +189,23 @@ internal static partial class CudaDriverApi
     [SuppressGCTransition]
     private static partial int cuMemFreeNative(nint devicePtr);
 
+    /// <summary>
+    /// Called with the size before every <see cref="cuMemAlloc_v2"/> of this thread (#2292), or null. A scope that must not miss an allocation, whoever makes it,
+    /// admits or counts them here (<see cref="CudaAdmission.GateAllocations"/>); a throw stops the allocation.
+    /// </summary>
+    [ThreadStatic] internal static Action<long>? AllocationHook;
+
     /// <summary>Allocates device memory; recorded by <see cref="CudaMemTrace"/> when <c>DOTLLM_CUDA_MEM_TRACE=1</c> (#1211).</summary>
     /// <param name="devicePtr">The allocated device pointer.</param>
     /// <param name="bytesize">Bytes to allocate.</param>
     /// <returns>The CUresult.</returns>
     internal static int cuMemAlloc_v2(out nint devicePtr, nuint bytesize)
     {
+        AllocationHook?.Invoke((long)bytesize);
         int r = cuMemAllocNative(out devicePtr, bytesize);
         if (r == 0 && CudaMemTrace.Enabled)
             CudaMemTrace.OnAlloc(devicePtr, (long)bytesize);
+        if (r == 0) TestLedger?.TryAdd(devicePtr, (long)bytesize);
         if (r == 0 && TestPoisonAllocations)
             cuMemsetD8_v2(devicePtr, 0xFF, bytesize).ThrowOnError();   // 0xFFFF / 0xFFFFFFFF: NaN in F16 and F32
         return r;
@@ -209,6 +217,9 @@ internal static partial class CudaDriverApi
     /// </summary>
     internal static bool TestPoisonAllocations;
 
+    /// <summary>Test hook (#2292): when set, the live <see cref="cuMemAlloc_v2"/> allocations and their sizes, so a test can simulate a card from exact bytes.</summary>
+    internal static System.Collections.Concurrent.ConcurrentDictionary<nint, long>? TestLedger;
+
     /// <summary>Frees device memory allocated by <see cref="cuMemAlloc_v2"/>.</summary>
     /// <param name="devicePtr">The device pointer.</param>
     /// <returns>The CUresult.</returns>
@@ -216,6 +227,7 @@ internal static partial class CudaDriverApi
     {
         if (CudaMemTrace.Enabled)
             CudaMemTrace.OnFree(devicePtr);
+        TestLedger?.TryRemove(devicePtr, out _);
         return cuMemFreeNative(devicePtr);
     }
 

@@ -27,6 +27,27 @@ internal static class CudaAdmission
         set => s_freeBytesOverride.Value = value;
     }
 
+    [ThreadStatic] private static long t_heldBytes;
+
+    /// <summary>Sets <paramref name="bytes"/> aside on this thread until disposed (#2292): every reading reports that much less free, so what is allocated meanwhile leaves room for them.</summary>
+    internal static IDisposable Hold(long bytes) { t_heldBytes += bytes; return new Scope(() => t_heldBytes -= bytes); }
+
+    /// <summary>
+    /// Until disposed, EVERY device allocation of this thread is admitted before it is made (#2292), also those whose call site asks nothing: a refusal throws
+    /// <see cref="DeviceMemoryAdmissionException"/> instead of spilling.
+    /// </summary>
+    internal static IDisposable GateAllocations(string what) => HookAllocations(bytes => EnsureFits(what, bytes));
+
+    /// <summary>Until disposed, <paramref name="hook"/> sees the size of every device allocation of this thread before it is made.</summary>
+    internal static IDisposable HookAllocations(Action<long>? hook)
+    {
+        var previous = CudaDriverApi.AllocationHook;
+        CudaDriverApi.AllocationHook = hook;
+        return new Scope(() => CudaDriverApi.AllocationHook = previous);
+    }
+
+    private sealed class Scope(Action end) : IDisposable { public void Dispose() => end(); }
+
     /// <summary>Refusals issued by <see cref="TryFit"/>, process-wide (test observable).</summary>
     internal static long RefusalCount => Interlocked.Read(ref s_refusals);
     private static long s_refusals;
@@ -41,10 +62,10 @@ internal static class CudaAdmission
     /// </summary>
     internal static long? QueryFreeBytes()
     {
-        if (FreeBytesOverride is { } fake) return fake();
+        if (FreeBytesOverride is { } fake) return fake() is long f ? f - t_heldBytes : null;
         try
         {
-            return CudaDriverApi.cuMemGetInfo_v2(out nuint free, out _) == 0 ? (long)free : null;
+            return CudaDriverApi.cuMemGetInfo_v2(out nuint free, out _) == 0 ? (long)free - t_heldBytes : null;
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {

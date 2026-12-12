@@ -278,6 +278,17 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         Assert.True(b.Top1 > a.Top1 - 0.005, $"top-1 fell by more than 0.5 pt ({a.Top1:P2} -> {b.Top1:P2})");
     }
 
+    /// <summary>#2292: the same 8k arm at the automatic chunk and placement, i.e. what a 12 GB card really runs (the two pinned arms above need <c>DOTLLM_N_CPU_MOE=31</c> there: a pinned chunk is refused, never shrunk).</summary>
+    [SkippableFact]
+    public void Cuda_Kl_8kIn2048RowCalls_AutomaticChunk_IsWithinTheGate()
+    {
+        SkipUnlessReady("wiki-c8192.kld", out string ptx);
+        var s = ScoreCuda(ptx, "wiki-c8192.kld", 1, 128, 8192, out _, out _, prefillSub: 2048);
+        double gate = CudaGateFactor * Qwen4Exp35BRealModelTests.NoiseFloorKl;
+        output.WriteLine($"KL-CHUNK 8k automatic chunk: {s.MeanKl:E4} (top-1 {s.Top1:P2}); gate {gate:E4}");
+        Assert.True(s.MeanKl < gate, $"mean KL {s.MeanKl:E3} above the gate");
+    }
+
     /// <summary>Mean KL of the 8k arm through 512-row chunks, unmutated (framework RTX 3060, 31 CPU layers, 2026-12-09: 1.846e-2, top-1 94.3%); the mutant arm must beat 1.5x of it when it stays under the loose gate.</summary>
     private const double Kl8kChunkedBaseline = 1.85e-2;
 
