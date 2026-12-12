@@ -184,6 +184,39 @@ internal sealed class SchedulerRequest : ISchedulerRequest
         return text;
     }
 
+    /// <summary>
+    /// The scheduler's own lease on <see cref="InferenceRequest.Adapter"/> (#2143), taken at Submit from the caller's
+    /// <see cref="InferenceRequest.AdapterLease"/>. Released by <see cref="ReleaseAdapterLease"/>, only on the scheduler's thread when the
+    /// sequence is retired, so a cancelled caller (whose own lease may be gone already) cannot dispose the adapter under a running forward.
+    /// </summary>
+    private DotLLM.Core.Lora.LoraAdapterLease? _adapterLease;
+
+    /// <summary>The scheduler's lease, or null (none taken, or already released). Tests.</summary>
+    internal DotLLM.Core.Lora.LoraAdapterLease? AdapterLease => Volatile.Read(ref _adapterLease);
+
+    /// <summary>Installs the scheduler's lease (Submit only).</summary>
+    internal void TakeAdapterLease(DotLLM.Core.Lora.LoraAdapterLease lease) => _adapterLease = lease;
+
+    /// <summary>
+    /// Releases the scheduler's adapter lease, once (later calls do nothing). Call only on the scheduler's driver thread (or in Submit / Dispose),
+    /// after the sequence's last forward. The release can be the adapter's last one, which disposes it here, never inside a forward: a failure
+    /// there is swallowed so it cannot derail the step loop.
+    /// </summary>
+    internal void ReleaseAdapterLease()
+    {
+        var lease = Interlocked.Exchange(ref _adapterLease, null);
+        if (lease is null) return;
+        try { lease.Dispose(); }
+        catch { /* the adapter's disposal failed; the lease count is already released */ }
+    }
+
+    /// <summary>
+    /// Set by the caller's cancellation callback (any thread). The step loop retires such a sequence at its next sweep even if its own thread
+    /// overwrote <see cref="State"/> after a forward that was already running.
+    /// </summary>
+    public bool CancelRequested { get => Volatile.Read(ref _cancelRequested); set => Volatile.Write(ref _cancelRequested, value); }
+    private bool _cancelRequested;
+
     /// <summary>Cancellation registration on the caller's token; disposed on completion.</summary>
     public CancellationTokenRegistration CancellationRegistration { get; set; }
 
