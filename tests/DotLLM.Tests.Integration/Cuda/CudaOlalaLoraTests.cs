@@ -28,13 +28,9 @@ public sealed class CudaOlalaLoraTests
 
     // PROVISIONAL gates. Control arm (F32 activations, F32 tmp) vs the merged CPU forward: the base model agrees to KL 3.5e-14 / |dlogit| 9e-7; a LoRA adds one
     // extra float-level rounding per site, so 1e-9 / 1e-4 leaves three orders of headroom. The BF16 arm inherits the base gate (5e-5) plus the BF16 tmp and the
-    // second rounding of every adapted site output, hence 2e-4 was the first guess. MEASURED 2026-12-12 on the RTX 3060 (framework) AND under ZLUDA on gfx1151, identical:
-    // all-sites BF16 arm vs CPU merged, worst KL 1.631E-3 / worst |dlogit| 0.169 (the BF16-activation storage noise of the base model dominates; the all-sites prefill+decode
-    // worst-case over 5+ rows is above the real-model median of 5.9e-4). The BF16 arm is a bound, not a discriminator: the control arm (F32 activations, F32 tmp) sees every
-    // site and every mutant, and TmpRounding_TruncationMutant_IsDetected_AndRneTmpIsBounded keeps the tight RNE-tmp bound (Bf16TmpKlGate).
+    // second rounding of every adapted site output, hence 2e-4.
     private const double ControlKlGate = 1e-9, ControlAbsGate = 1e-4;
-    private const double Bf16KlGate = 4e-3, Bf16AbsGate = 0.4;
-    private const double Bf16TmpKlGate = 2e-4;
+    private const double Bf16KlGate = 2e-4, Bf16AbsGate = 8e-2;
     // An adapter / site is "visible" when it moves the control-arm logits at least this far from the base model (else a skip-mutant of it could not be told apart).
     private const double VisibleKl = 1e-8;
 
@@ -369,7 +365,7 @@ public sealed class CudaOlalaLoraTests
         ctl.LoraTmpModeOverride = 2;
         var (klTrunc, abTrunc) = Compare("BF16 truncating tmp (mutant)", want, CudaWith(ctl, ad, c.Ids, dec, c.Vocab), rows, c.Vocab);
         Assert.True(klTrunc > ControlKlGate || abTrunc > ControlAbsGate, "the truncating tmp mutant must break the float-level gate");
-        Assert.True(klRne < Bf16TmpKlGate, $"BF16 RNE tmp KL {klRne:E3}");
+        Assert.True(klRne < Bf16KlGate, $"BF16 RNE tmp KL {klRne:E3}");
         Assert.True(klRne < klTrunc, $"RNE tmp ({klRne:E2}) must be strictly better than truncation ({klTrunc:E2}); equal means the rounding mode is not being applied");
     }
 
