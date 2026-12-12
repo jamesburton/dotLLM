@@ -219,7 +219,8 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
     /// <summary>
     /// #2292 / #2270: a 2048-row prefill, three times in one model (DOTLLM_CUDA_MOE_SPLIT selects the split mode): pp tok/s per run, the per-stage breakdown of
     /// the last run (where a 2048-row forward spends its time), and whether runs 2 and 3 (the second and third call of the same prompt) give bit-identical logits.
-    /// Not a gate: it prints, and only asserts that the repeat is identical when the mode is fixed or frozen.
+    /// Last-row logits only, as the engine and llama-bench ask for (the all-rows head is <see cref="CudaQwen4Exp35BPrefillTests.Prefill2048_AllRows_IsReported"/>). Speed is printed, not gated; it asserts that
+    /// the repeat is identical when the mode is fixed or frozen, that the chunk held still between the compared runs, that experts were streamed, and that no forward allocated (#2292).
     /// </summary>
     [SkippableFact]
     public void Pp2048_Profile_And_Repeat()
@@ -234,23 +235,23 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         var ids = Enumerable.Range(0, T).Select(i => (1000 + 37 * i + (i * i) % 911) % (cfg.VocabSize - 1)).ToArray();
         var pos = Enumerable.Range(0, T).ToArray();
         var last = new List<float[]>();
-        var tps = new List<double>();
+        var chunks = new List<int>();
         Dictionary<string, double>? prof = null;
         for (int run = 0; run < 3; run++)
         {
             var kv = cuda.CreateKvCache(4096);
             if (run == 2) { prof = new Dictionary<string, double>(); cuda.Q4StageProfile = prof; }
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            using var t = cuda.Forward(ids, pos, -1, kv);
+            using var t = cuda.Forward(ids, pos, -1, kv, lastTokenLogitsOnly: true);
             double ms = sw.Elapsed.TotalMilliseconds;
             cuda.Q4StageProfile = null;
-            tps.Add(T * 1000.0 / ms);
-            int rows = (int)t.Shape[0];
-            var row = new float[cfg.VocabSize];
-            unsafe { new ReadOnlySpan<float>((void*)t.DataPointer, (rows) * cfg.VocabSize).Slice((rows - 1) * cfg.VocabSize, cfg.VocabSize).CopyTo(row); }
-            last.Add(row);
-            output.WriteLine($"PP2048 run {run}: {ms:F0} ms = {T * 1000.0 / ms:F1} tok/s (profiled run {(run == 2 ? "yes, slower" : "no")}); CPU-leg experts {cuda.CpuMoeExpertsComputed}, streamed {cuda.CpuMoeExpertsStreamed}");
+            chunks.Add(cuda.Q4AutoChunkChosen);
+            last.Add(Q4eCudaRig.Row(t, t.Shape[0] - 1));
+            output.WriteLine($"PP2048 run {run}: {ms:F0} ms = {T * 1000.0 / ms:F1} tok/s (profiled run {(run == 2 ? "yes, slower" : "no")}); CPU-leg experts {cuda.CpuMoeExpertsComputed}, streamed {cuda.CpuMoeExpertsStreamed}; chunk {cuda.Q4AutoChunkChosen}, step-downs {cuda.Q4ChunkStepDowns}, late allocations {cuda.Q4LateAllocations.Count}");
         }
+        Assert.Equal((0, 0L), cuda.Q4LateAllocations);
+        Assert.Equal(chunks[1], chunks[2]);
+        if (cuda.CpuMoeLayers > 0) Assert.True(cuda.CpuMoeExpertsStreamed > 0, "no expert was streamed, so the split mode was not exercised");
         double total = prof!.Values.Sum();
         foreach (var (k, v) in prof.OrderByDescending(p => p.Value))
             output.WriteLine($"  stage {k,-12} {v,9:F0} ms {100 * v / total,5:F1}%");
