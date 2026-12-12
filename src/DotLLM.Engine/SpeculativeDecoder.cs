@@ -346,6 +346,8 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
 
         // Issue #2030: acceptance reads one logit row per forwarded token. Refuse a last-row-only target before the forward,
         // while its cache and recurrent state are still untouched.
+        // Opt in first (#2315): a host that returns one row by default widens on request; one that cannot keeps its limit and is refused.
+        if (actualVerifyLen > 1) targetModel.TrySetAllRowLogitsLimit(actualVerifyLen);
         if (targetModel.MaxAllRowLogitsLength < actualVerifyLen)
             throw OneRowTarget(targetModel, actualVerifyLen,
                 $"declares MaxAllRowLogitsLength = {targetModel.MaxAllRowLogitsLength}");
@@ -365,15 +367,20 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
         try
         {
             long verifyStart = Stopwatch.GetTimestamp();
+            // lastTokenLogitsOnly: false is explicit (#2315): a host honouring the hint must not prune the rows acceptance reads.
             using ITensor targetLogits = targetModel.Forward(
                 verifyTokens.Slice(0, actualVerifyLen),
                 verifyPositions.Slice(0, actualVerifyLen),
-                deviceId: -1, kvCacheTarget, adapter);
+                deviceId: -1, kvCacheTarget, adapter, mtpState: null, lastTokenLogitsOnly: false);
             verifyTicks = Stopwatch.GetTimestamp() - verifyStart;
 
             // A target can return fewer rows than it declares; reading them anyway runs past the tensor (#2030).
+            // Fail closed (#2315): the forward already advanced the caches (and any recurrent state), so undo it before refusing.
             if (targetLogits.Shape.ElementCount < (long)actualVerifyLen * targetVocabSize)
+            {
+                UndoVerifyForward(targetModel, kvCacheTarget, kvCacheDraft, position, gdnCheckpoint);
                 throw OneRowTarget(targetModel, actualVerifyLen, $"returned logits of shape {targetLogits.Shape}");
+            }
 
             // ── Accept/Reject Phase ──
             int acceptedCount = 0;
@@ -491,7 +498,17 @@ public sealed class SpeculativeDecoder : ISpeculativeDecoder
         }
     }
 
-    private static InvalidOperationException OneRowTarget(IModel targetModel, int rows, string why)
+    /// <summary>
+    /// Restores the caches to the state before the verify forward, without replaying anything: nothing was accepted.
+    /// </summary>
+    private static void UndoVerifyForward(IModel targetModel, IKvCache target, IKvCache? draft, int position, object? gdnCheckpoint)
+    {
+        if (position <= target.CurrentLength) target.Rollback(position);
+        if (draft is not null && position <= draft.CurrentLength) draft.Rollback(position);
+        if (gdnCheckpoint is not null) targetModel.RestoreRecurrentState(gdnCheckpoint);
+    }
+
+    private static NotSupportedException OneRowTarget(IModel targetModel, int rows, string why)
         => new($"Speculative verification needs a logit row for each of {rows} tokens, but " +
                $"{targetModel.GetType().Name} {why}. Decode this model without speculation.");
 
