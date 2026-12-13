@@ -99,6 +99,45 @@ public sealed unsafe class CudaMamba3LoraTests : IDisposable
         }
     }
 
+    // ───────────────────────── per-site rank and scale (#2172, #2207) ─────────────────────────
+
+    // layer 0 in_proj: rank 2; layer 0 out_proj: rank 3 with its own scale 1.5; layer 1: the adapter maximum, rank 5. Adapter-wide alpha / rank = 0.8.
+    private static (int Rank, float? Scale) MixedSite((int Layer, string Proj) x)
+        => x.Layer == 0 ? (x.Proj == "in_proj" ? (2, (float?)null) : (3, 1.5f)) : (F.Rank, null);
+
+    /// <summary>RTX 3060 filter: <c>FullyQualifiedName~CudaMamba3LoraTests.PerSiteRankAndScale</c>.</summary>
+    [SkippableTheory]
+    [MemberData(nameof(Shapes))]
+    public void PerSiteRankAndScale_MatchTheCpuModel(bool mimo)
+    {
+        Skip.IfNot(Cuda() && Ptx() is not null, "no CUDA device / PTX");
+        var s = F.S(mimo); string path = Fixture(s);
+        float[] baseLogits = Gpu(s, path, null);
+        using var ad = F.AdapterPerSite(s, "mixed", MixedSite, alpha: 4f, amp: 2f, narrowToF16: true);
+        float[] a = Gpu(s, path, ad), c = Cpu(s, path, ad);
+        float effect = MaxDiff(a, baseLogits), err = MaxDiff(a, c);
+        _out.WriteLine($"mimo={mimo} per-site: effect {effect:G4}, CUDA-vs-CPU {err:G3}");
+        Assert.True(effect > EffectMin * 50, $"degenerate fixture: effect {effect}");
+        Assert.True(err < AbsTol + EffectFrac * effect, $"per-site rank / scale not honoured: CUDA differs from the CPU model by {err}");
+    }
+
+    /// <summary>RTX 3060 filter: <c>FullyQualifiedName~CudaMamba3LoraTests.ZeroScaleSite</c>.</summary>
+    [SkippableTheory]
+    [MemberData(nameof(Shapes))]
+    public void ZeroScaleSite_WithPoisonedFactors_KeepsTheBaseProjection(bool mimo)
+    {
+        Skip.IfNot(Cuda() && Ptx() is not null, "no CUDA device / PTX");
+        var s = F.S(mimo); string path = Fixture(s);
+        float[] baseLogits = Gpu(s, path, null);
+        using var poisoned = F.AdapterPerSite(s, "poison", _ => (3, 0f), alpha: 3f, poisonZeroScale: true, narrowToF16: true);
+        float[] z = Gpu(s, path, poisoned);
+        for (int i = 0; i < z.Length; i++) Assert.True(baseLogits[i] == z[i], $"zero-scale site changed logit {i}: {baseLogits[i]} vs {z[i]}");
+        using var one = F.AdapterPerSite(s, "one", x => (3, x is (1, "out_proj") ? null : 0f), alpha: 3f, amp: 2f, poisonZeroScale: true, narrowToF16: true);
+        float[] o = Gpu(s, path, one, inspect: m => Assert.Equal(1, m.StagedLoraHook!.AppliedSites)), c = Cpu(s, path, one);
+        Assert.True(MaxDiff(o, baseLogits) > EffectMin * 50, "the live site must move the logits");
+        Assert.True(MaxDiff(o, c) < AbsTol + EffectFrac * MaxDiff(o, baseLogits), "the live site must match the CPU model");
+    }
+
     [SkippableTheory]
     [MemberData(nameof(Shapes))]
     public void EverySiteAlone_AndEveryGroup_MatchesTheCpuModel(bool mimo)

@@ -147,6 +147,46 @@ public sealed unsafe class VulkanMamba3LoraTests : IDisposable
         Assert.True(moved > 2e-4f + 1e-3f * effect, $"{mutant} survived (moved {moved}, effect {effect})");
     }
 
+    // ───────────────────────── per-site rank and scale (#2172, #2207) ─────────────────────────
+
+    // layer 0 in_proj: rank 2; layer 0 out_proj: rank 3 with its own scale 1.5; layer 1: the adapter maximum, rank 5. Adapter-wide alpha / rank = 0.8.
+    private static (int Rank, float? Scale) MixedSite((int Layer, string Proj) x)
+        => x.Layer == 0 ? (x.Proj == "in_proj" ? (2, (float?)null) : (3, 1.5f)) : (F.Rank, null);
+
+    [SkippableTheory]
+    [MemberData(nameof(Shapes))]
+    public void PerSiteRankAndScale_MatchTheCpuModel_AndTheMergedWeights(bool mimo)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        var s = F.S(mimo); string path = Fixture(s);
+        float[] baseLogits = Gpu(s, path, spv, null);
+        using var ad = F.AdapterPerSite(s, "mixed", MixedSite, alpha: 4f, amp: 2f, narrowToF16: true);
+        float[] a = Gpu(s, path, spv, ad);
+        float[] o = Gpu(s, path, spv, null, merge: ad), c = Cpu(s, path, ad);
+        float effect = MaxDiff(a, baseLogits), errMerged = MaxDiff(a, o), errCpu = MaxDiff(a, c);
+        _out.WriteLine($"mimo={mimo} per-site: effect {effect:G4}, vs merged {errMerged:G3}, vs CPU adapter {errCpu:G3}");
+        Assert.True(effect > F.GpuMinSiteEffect, $"degenerate fixture: effect {effect}");
+        Assert.True(errMerged < 2e-3f + 0.01f * effect, $"per-site rank / scale not honoured: vs merged {errMerged}");
+        Assert.True(errCpu < 5e-3f + 0.02f * effect, $"vs CPU {errCpu}");
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(Shapes))]
+    public void ZeroScaleSite_WithPoisonedFactors_KeepsTheBaseProjection(bool mimo)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        var s = F.S(mimo); string path = Fixture(s);
+        float[] baseLogits = Gpu(s, path, spv, null);
+        // every site's own scale is 0 under a non-zero adapter-wide scale, factors NaN: a delta recorded for any of them shows as NaN logits
+        using var poisoned = F.AdapterPerSite(s, "poison", _ => (3, 0f), alpha: 3f, poisonZeroScale: true, narrowToF16: true);
+        float[] z = Gpu(s, path, spv, poisoned);
+        for (int i = 0; i < z.Length; i++) Assert.True(baseLogits[i] == z[i], $"zero-scale site changed logit {i}: {baseLogits[i]} vs {z[i]}");
+        using var one = F.AdapterPerSite(s, "one", x => (3, x is (1, "out_proj") ? null : 0f), alpha: 3f, amp: 2f, poisonZeroScale: true, narrowToF16: true);
+        float[] o = Gpu(s, path, spv, one), c = Cpu(s, path, one);
+        Assert.True(MaxDiff(o, baseLogits) > F.GpuMinSiteEffect, "the live site must move the logits");
+        Assert.True(MaxDiff(o, c) < 5e-3f + 0.02f * MaxDiff(o, baseLogits), "the live site must match the CPU model");
+    }
+
     [SkippableTheory]
     [MemberData(nameof(Shapes))]
     public void ZeroScale_IsBitIdentical_AndTheBaseIsUntouched(bool mimo)
