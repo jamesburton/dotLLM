@@ -64,7 +64,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
 
         private void Admit(long bytes)
         {
-            if (!CudaAdmission.TryFit(bytes, out _)) CudaAdmission.EnsureFits($"{_what} ({_rows} rows)", bytes);
+            if (CudaAdmission.TryFit(bytes, out long free)) return;
+            throw new DeviceMemoryAdmissionException(DeviceMemoryBudget.DescribeRefusal($"{_what} ({_rows} rows)", bytes, free, CudaAdmission.ReserveBytes), bytes, free, CudaAdmission.ReserveBytes);
         }
 
         private CudaAdmission.HookScope Gate(string what, int rows) { _what = what; _rows = rows; return CudaAdmission.HookAllocations(_gate); }
