@@ -472,4 +472,104 @@ public sealed unsafe class VulkanTransformerModelMoeRoutingLoraTests : IDisposab
             Assert.Throws<LoraNotSupportedException>(() => model.Forward(Tok, Pos, -1, null, wrong));
         }
     }
+
+    // ── Per-site rank and scale (#2172, #2207) ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+    /// <summary>A site's own rank (1..4, the adapter's rank being the maximum 4) and scale (0.5..2; the adapter-wide default would be alpha / rank = 2), varying across layers, kinds and experts.</summary>
+    internal static (int Rank, float Scale) PerSite(int layer, string site) => (1 + (layer * 3 + site.Length) % 4, 0.5f + 0.5f * ((layer + site.Length) % 4));
+
+    private static LoraAdapter PerSiteAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int sharedExperts = 1, Func<int, string, (int Rank, float Scale)>? perSite = null)
+        => Fx.BuildAdapter(name, sites, rank: 4, alpha: 8f, amplitude: 0.12f, sharedExperts: sharedExperts, perSite: perSite ?? PerSite);
+
+    /// <summary>
+    /// Every site with its OWN rank and scale (router, gate vector, shared projections, and routed experts of different ranks inside ONE packed group, which takes the group's maximum rank
+    /// and zero-pads the smaller ones): hook == the adapter merged with each site's own scale and rank, same selections, prefill and decode. The fixture discriminates: the same factors at the
+    /// adapter-wide scale give different merged logits, and an uploader that drops the scale (mutant) fails the oracle.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PerSiteRankAndScale_MatchMergedWeights_AndTheScaleIsLive(bool decode)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var adapter = PerSiteAdapter("persite", Fx.AllSites());
+        using var uniformScale = PerSiteAdapter("persite-uniform", Fx.AllSites(), perSite: (l, s) => (PerSite(l, s).Rank, 2f));   // identical factors, adapter-wide scale
+        var ranks = adapter.EnumerateWeights()!.Select(e => e.Item4.SiteRank > 0 ? e.Item4.SiteRank : adapter.Rank).Distinct().Order().ToArray();
+        Assert.Equal([1, 2, 3, 4], ranks);   // every rank is present, so a group of experts really mixes ranks
+        var b = Base(spv, decode: decode);
+        var merged = Merged(adapter, spv, decode: decode);
+        float effect = MaxDiff(b.Logits, merged.Logits);
+        Assert.True(effect > EffectMin, $"the adapter barely moves the merged logits (effect {effect:E2})");
+        Assert.True(MaxDiff(merged.Logits, Merged(uniformScale, spv, decode: decode).Logits) > MutantFrac * effect, "per-site scales are not visible in the merged oracle: the case cannot tell a per-site scale from the adapter-wide one");
+        var hooked = Adapted(adapter, spv, decode: decode);
+        Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel));
+        float diff = MaxDiff(merged.Logits, hooked.Logits);
+        Assert.True(diff < 3 * MergeTol + EffectFrac * effect, $"per-site hook differs from the merged weights by {diff:E2} (effect {effect:E2})");
+        foreach (string s in new[] { Fx.RouterSite, Fx.SharedGateVectorSite, "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj" })
+            Assert.True(hooked.Hits.GetValueOrDefault(s) >= Fx.NumLayers, $"site '{s}' reached {hooked.Hits.GetValueOrDefault(s)} times");
+        Assert.True(hooked.Hits.Keys.Any(k => k.StartsWith("experts.", StringComparison.Ordinal)), "the packed expert delta never ran");
+
+        // Mutant: an uploader that ignores the per-site scale (uses 1) must fail the same oracle.
+        try
+        {
+            VulkanLoraAdapter.TestDropScale = true;
+            var dropped = Adapted(adapter, spv, decode: decode);
+            Assert.True(MaxDiff(merged.Logits, dropped.Logits) > MutantFrac * effect, $"the drop-scale mutant survived the per-site oracle ({MaxDiff(merged.Logits, dropped.Logits):E2}, effect {effect:E2})");
+        }
+        finally { VulkanLoraAdapter.TestDropScale = false; }
+    }
+
+    /// <summary>The fused plural shared-expert site (HF's one MLP of n * width) with per-site rank and scale: the uploader splits it per expert through the staging buffer, slicing A rows (gate / up) or B columns (down).</summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PluralSharedExperts_PerSiteRankAndScale_MatchMergedWeights(bool indexed)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        int n = indexed ? 2 : 1;
+        var sites = new[] { Fx.FusedGate, Fx.FusedUp, Fx.FusedDown }.SelectMany(p => Enumerable.Range(0, Fx.NumLayers).Select(l => (l, p))).ToList();
+        using var adapter = PerSiteAdapter("plural-persite", sites, sharedExperts: n);
+        var b = Gpu(Mk(sharedExperts: n), spv, null);
+        var fxm = Mk(sharedExperts: n);
+        fxm.Merge(adapter);
+        var merged = Gpu(fxm, spv, null);
+        float effect = MaxDiff(b.Logits, merged.Logits);
+        Assert.True(effect > EffectMin, $"the adapter barely moves the merged logits ({effect:E2})");
+        var hooked = Gpu(Mk(sharedExperts: n), spv, adapter);
+        Assert.Equal(0, SelectionDiffs(merged.Sel, hooked.Sel));
+        Assert.True(hooked.Hits.Keys.Any(k => k.StartsWith("mlp.shared_experts.", StringComparison.Ordinal)), "the plural hook never reached its site");
+        Assert.True(MaxDiff(merged.Logits, hooked.Logits) < MergeTol + EffectFrac * effect, $"plural per-site hook differs from merged weights by {MaxDiff(merged.Logits, hooked.Logits):E2} (effect {effect:E2})");
+    }
+
+    /// <summary>
+    /// A site whose own scale is 0 keeps the base kernel (#2207): not staged, never applied, and the run is bit-identical to the same adapter WITHOUT that site (the fused router layer and the
+    /// grouped expert arms stay on). The control arm (the pre-fix uploader, <see cref="VulkanLoraAdapter.TestStageZeroScale"/>) stages the zero site and applies it, so the hit assertion fails there.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("router", Fx.RouterSite)]
+    [InlineData("shared", "mlp.shared_expert.down_proj")]
+    [InlineData("experts", "mlp.experts.")]
+    public void ASiteAtScaleZero_KeepsTheBaseKernel(string label, string zeroed)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        bool IsZeroed(string p) => p == zeroed || (zeroed.EndsWith('.') && p.StartsWith(zeroed, StringComparison.Ordinal));
+        using var withZero = PerSiteAdapter("zero-" + label, Fx.AllSites(), perSite: (l, s) => IsZeroed(s) ? (2, 0f) : (PerSite(l, s).Rank, 2f));
+        using var without = PerSiteAdapter("without-" + label, Fx.AllSites(filter: p => !IsZeroed(p)), perSite: (l, s) => (PerSite(l, s).Rank, 2f));
+        var b = Base(spv, decode: true);
+        var reference = Adapted(without, spv, decode: true);
+        Assert.True(MaxDiff(b.Logits, reference.Logits) > EffectMin, "the remaining sites must move the logits (a vacuous control)");
+        var run = Adapted(withZero, spv, decode: true);
+        Assert.Equal(reference.Logits.Select(BitConverter.SingleToInt32Bits), run.Logits.Select(BitConverter.SingleToInt32Bits));
+        Assert.DoesNotContain(run.Hits.Keys, k => IsZeroed(k) || (zeroed.EndsWith('.') && k.StartsWith("experts.", StringComparison.Ordinal)));
+        Assert.Equal(reference.Hits.OrderBy(k => k.Key), run.Hits.OrderBy(k => k.Key));
+
+        try
+        {
+            VulkanLoraAdapter.TestStageZeroScale = true;
+            var mutant = Adapted(withZero, spv, decode: true);
+            Assert.True(mutant.Hits.Keys.Any(k => IsZeroed(k) || (zeroed.EndsWith('.') && k.StartsWith("experts.", StringComparison.Ordinal))),
+                "the pre-fix uploader should stage the zero-scale site and apply it (the control that proves the hit assertion can fail)");
+        }
+        finally { VulkanLoraAdapter.TestStageZeroScale = false; }
+    }
 }

@@ -70,6 +70,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// <summary>Test seam (mutant): upload with the <c>alpha / rank</c> scale dropped (applied as 1). Production never sets it.</summary>
     internal static bool TestDropScale { get; set; }
 
+    /// <summary>Test seam (mutant, #2207): stage sites at scale 0 even when the contract says <see cref="SiteContract.SkipZeroScale"/>, i.e. the pre-fix uploader. Never set in production.</summary>
+    internal static bool TestStageZeroScale { get; set; }
+
     /// <summary>Storage format of this adapter's device factors.</summary>
     public FactorFormat Format { get; private set; }
 
@@ -140,7 +143,8 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// <param name="PackExperts">Stage routed-expert sites (<c>mlp.experts.{j}.*</c>) packed per (layer, projection) instead of one pair per expert.</param>
     /// <param name="ExpertNaming">How this host's routed-expert sites are spelled (a plain enum value, so the contract stays a value-equal cache key).</param>
     /// <param name="SharedSplit">Shared experts of the host model (#2143): above 1, a fused DeepSeek-style <c>mlp.shared_experts.*</c> site is staged as n per-expert entries <c>"{site}#k"</c> (a plain value, so the contract stays value-equal).</param>
-    public sealed record SiteContract(string Host, bool PackExperts = false, ExpertSiteNaming ExpertNaming = ExpertSiteNaming.Mlp, int SharedSplit = 0);
+    /// <param name="SkipZeroScale">Stage no site whose own effective scale (<see cref="ILoraAdapter.ScaleFor"/>) is exactly 0 (#2207): a zero delta adds nothing but turns -0 into +0, and a staged site would also bypass the host's fused / grouped base kernels, so a site at scale 0 keeps the base kernel (a plain value, part of the cache key).</param>
+    public sealed record SiteContract(string Host, bool PackExperts = false, ExpertSiteNaming ExpertNaming = ExpertSiteNaming.Mlp, int SharedSplit = 0, bool SkipZeroScale = false);
 
     /// <summary>The spelling of routed-expert sites: <see cref="Mlp"/> is <c>mlp.experts.{j}.{kind}</c>; <see cref="Olala"/> is <c>ffn_up_exps.{j}</c> / <c>ffn_down_exps.{j}</c> (#2166), grouped as kind <c>up</c> / <c>down</c>.</summary>
     public enum ExpertSiteNaming
@@ -195,7 +199,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
 
         // Sites first (no device work), so the whole upload can be admitted before any allocation.
         var sites = CollectSites(adapter, contract);   // #2215: every entry staged, packed or declared by the host; a region-scoped one throws here
-        var groups = packExperts ? CollectExpertGroups(adapter, contract.ExpertNaming) : new();
+        var groups = packExperts ? CollectExpertGroups(adapter, contract.ExpertNaming, contract.SkipZeroScale) : new();
         var (totalBytes, largest) = PlanBytes(sites, groups, adapter, format, maxRange, contract.SharedSplit);
         VulkanLoraAdmission.EnsureFits(device, $"LoRA adapter '{adapter.Name}' (rank {rank}, {format} factors)", totalBytes);
 
@@ -250,7 +254,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// every adapter it has not uploaded yet, before any request of the batch runs (#2131 review).
     /// </summary>
     internal static long PlannedDeviceBytes(ILoraAdapter adapter, FactorFormat format, SiteContract contract, ulong maxRange)
-        => PlanBytes(CollectSites(adapter, contract), contract.PackExperts ? CollectExpertGroups(adapter, contract.ExpertNaming) : new(), adapter, format, EffectiveMaxRange(maxRange), contract.SharedSplit).Total;
+        => PlanBytes(CollectSites(adapter, contract), contract.PackExperts ? CollectExpertGroups(adapter, contract.ExpertNaming, contract.SkipZeroScale) : new(), adapter, format, EffectiveMaxRange(maxRange), contract.SharedSplit).Total;
 
     /// <summary><see cref="PlannedDeviceBytes(ILoraAdapter, FactorFormat, SiteContract, ulong)"/> under the default contract (<paramref name="packExperts"/>).</summary>
     internal static long PlannedDeviceBytes(ILoraAdapter adapter, FactorFormat format, bool packExperts, ulong maxRange)
@@ -310,6 +314,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
             {
                 // #2215: no name allow-list (it silently dropped every admitted site it did not know: Mamba-3 in_proj on #2182). Each entry is staged, packed or declared.
                 if (DispositionOf(proj, region, contract) != SiteDisposition.Upload) continue;   // packed (one buffer pair per (layer, projection)), or applied elsewhere by the host's own declaration
+                if (contract.SkipZeroScale && !TestStageZeroScale && adapter.ScaleFor(in w) == 0f) continue;   // a site at scale 0 keeps the base kernel (#2207)
                 sites.Add((layer, proj, w));
             }
             return sites;
@@ -481,11 +486,12 @@ internal sealed class VulkanLoraAdapter : IDisposable
     public int SiteCount => _layers.Count;
 
     /// <summary>Routed-expert entries grouped by (layer, projection kind), each list in enumeration order (slot order).</summary>
-    private static Dictionary<(int Layer, string Kind), List<(int Expert, LoraLayerWeights W)>> CollectExpertGroups(ILoraAdapter adapter, ExpertSiteNaming naming = ExpertSiteNaming.Mlp)
+    private static Dictionary<(int Layer, string Kind), List<(int Expert, LoraLayerWeights W)>> CollectExpertGroups(ILoraAdapter adapter, ExpertSiteNaming naming = ExpertSiteNaming.Mlp, bool skipZeroScale = false)
     {
         var groups = new Dictionary<(int Layer, string Kind), List<(int Expert, LoraLayerWeights W)>>();
         foreach (var (layer, proj, region, w) in adapter.EnumerateWeights() ?? [])
         {
+            if (skipZeroScale && !TestStageZeroScale && adapter.ScaleFor(in w) == 0f) continue;   // this site keeps the base kernel (#2207)
             if (naming == ExpertSiteNaming.Olala)
             {
                 if (region != LoraRegion.Any || !OlalaLoraSites.TryParseExpertSite(proj, out int oe, out bool oup)) continue;

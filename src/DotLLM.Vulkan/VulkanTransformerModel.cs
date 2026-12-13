@@ -172,7 +172,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// This host's uploader contract (#2215): routed experts packed per (layer, projection) for the packed expert kernel (#2131: <see cref="VulkanLoraAdapter.GetExperts"/> is the
     /// only expert lookup this host makes, so an unpacked contract would stage them where nothing reads them), every other admitted site staged; nothing is applied elsewhere.
     /// </summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanTransformerModel), PackExperts: true);
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanTransformerModel), PackExperts: true, SkipZeroScale: true);
 
     /// <summary>This model's contract: <see cref="LoraSiteContract"/> plus its shared-expert count, so a fused plural shared site is split per expert at upload (#2143).</summary>
     private readonly VulkanLoraAdapter.SiteContract _loraSiteContract;
@@ -4627,7 +4627,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         // with the same adapter hit the cache and pay zero upload cost.
         // Routed experts packed (#2131), every other admitted site staged (#2215); 16-bit factors on the Gemma 4 backbone (#2159). A split host's batch pins the windows it
         // prepared (_loraPinned, #2143), so this request's upload never evicts another request's prepared one under memory pressure.
-        var vkLora = _loraCache.GetOrAdd(adapter, ChooseLoraFactorFormat(adapter), LoraSiteContract, _loraPinned);
+        var vkLora = _loraCache.GetOrAdd(adapter, ChooseLoraFactorFormat(adapter), _loraSiteContract, _loraPinned);
         _loraReleased?.Watch(adapter);   // #2143: dropped from the cache when the registry releases it
         LastLoraFormat = vkLora.Format;
         LastLoraTmpBf16 = vkLora.Format != VulkanLoraAdapter.FactorFormat.F32 && LoraTmpBf16Wanted;
@@ -4688,7 +4688,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (!_releasedUploads.IsEmpty) DrainReleasedUploads();
         _loraPinned = keep;
         if (LoraScale.IsZero(adapter)) return;   // #2131: the forward runs the base path for it; nothing to upload
-        var vkLora = _loraCache.GetOrAdd(adapter, ChooseLoraFactorFormat(adapter), LoraSiteContract, keep);   // the forward's own key (#2215, #2159): one upload
+        var vkLora = _loraCache.GetOrAdd(adapter, ChooseLoraFactorFormat(adapter), _loraSiteContract, keep);   // the forward's own key (#2215, #2159): one upload
         EnsureLoraForwardScratch(vkLora, rows);
     }
 
@@ -4790,7 +4790,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         for (int i = 0; i < requests.Count; i++)
             if (requests[i].Adapter is { } a) { RequireAdapterAcceptable(a); anyAdapter = true; }
         if (anyAdapter)
-            VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), ChooseLoraFactorFormat(requests.First(r => r.Adapter is not null).Adapter!), LoraSiteContract, scratchBytes: 0);   // the format the forward uploads and keys the cache with (#2159): a resident 16-bit upload is found, not charged again
+            VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), ChooseLoraFactorFormat(requests.First(r => r.Adapter is not null).Adapter!), _loraSiteContract, scratchBytes: 0);   // the format the forward uploads and keys the cache with (#2159): a resident 16-bit upload is found, not charged again
 
         // Partition into "simple" (fused batched path) and "complex" (per-seq fallback).
         // Simple = no LoRA adapter, KvCache is VulkanKvCache, and the model itself

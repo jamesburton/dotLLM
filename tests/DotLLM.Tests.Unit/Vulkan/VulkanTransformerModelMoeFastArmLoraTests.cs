@@ -635,16 +635,16 @@ public sealed class VulkanTransformerModelMoeFastArmLoraTests
         float[] baseRows = VkRows(vk, ids, null);
         int r0 = vk.LoraCacheSwitchResets;
         float[] e1 = VkRows(vk, ids, experts);
-        Assert.Equal(r0 + 1, vk.LoraCacheSwitchResets);            // first adapter: one reset for the whole pass (prefill + 3 decode forwards)
+        Assert.Equal(r0, vk.LoraCacheSwitchResets);            // first adapter: nothing to switch from (the caches were empty)
         float[] e2 = VkRows(vk, ids, experts);
-        Assert.Equal(r0 + 1, vk.LoraCacheSwitchResets);            // same adapter again: no reset
+        Assert.Equal(r0, vk.LoraCacheSwitchResets);            // same adapter again: no reset
         _ = VkRows(vk, ids, null);                          // a base pass in between does not count as a switch
         float[] r1 = VkRows(vk, ids, router);
-        Assert.Equal(r0 + 2, vk.LoraCacheSwitchResets);
+        Assert.Equal(r0 + 1, vk.LoraCacheSwitchResets);
         float[] e3 = VkRows(vk, ids, experts);
-        Assert.Equal(r0 + 3, vk.LoraCacheSwitchResets);
+        Assert.Equal(r0 + 2, vk.LoraCacheSwitchResets);
         float[] r2 = VkRows(vk, ids, router);
-        Assert.Equal(r0 + 4, vk.LoraCacheSwitchResets);
+        Assert.Equal(r0 + 3, vk.LoraCacheSwitchResets);
 
         float[] eDelta = Sub(e1, baseRows), rDelta = Sub(r1, baseRows);
         Assert.True(Effect(eDelta) > EffectMin && Effect(rDelta) > EffectMin, "an adapter barely moves the logits: the reproduction check would be vacuous");
