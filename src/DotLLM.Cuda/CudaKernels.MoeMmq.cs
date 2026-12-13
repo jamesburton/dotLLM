@@ -102,6 +102,9 @@ public sealed unsafe partial class CudaKernels
     /// <summary>True when an in-place expert GEMM exists and is loaded for <paramref name="qt"/> (any K that is a multiple of 256).</summary>
     public bool HasMoeMmq(QuantizationType qt) => !DisableMoeMmq && _moeMmqQuantizeFunc != 0 && MoeMmqFunc(qt) != 0;
 
+    /// <summary>Shapes the MMQ tiles exactly: M in 64-row blocks (grid <c>m / 64</c>), K in 256-value superblocks. No tail handling in the kernel.</summary>
+    internal static bool MoeMmqShapeOk(int m, int k) => m > 0 && m % 64 == 0 && k > 0 && k % 256 == 0;
+
     /// <summary>Scratch bytes <see cref="LaunchMmqSingle"/> needs for <paramref name="rows"/> activation rows of width <paramref name="k"/>.</summary>
     internal static long MmqSingleScratchBytes(int rows, int k) => (long)rows * (k + k / 32 * 4);
 

@@ -3209,7 +3209,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     internal static bool DisableSharedMmq { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_CUDA_SHARED_MMQ") == "0";
 
     /// <summary>
-    /// A shared-expert projection (#2292): multi-row calls with a type the in-place MMQ covers (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS; K % 256 == 0) read the
+    /// A shared-expert projection (#2292): multi-row calls with a type the in-place MMQ covers (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS; M % 64 == 0, K % 256 == 0) read the
     /// blocks in place, the activations quantized to q8 into the F16 activation scratch (rows x 1.125 K bytes, under the rows x 2 K the dequant path
     /// stages there) instead of dequantizing the matrix to the F16 weight scratch (rule 2). Everything else is <see cref="Gemm"/>. Counted per path.
     /// </summary>
@@ -3217,7 +3217,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     {
         if (rows > 1 && qt != QuantizationType.F32 && qt != QuantizationType.F16)
         {
-            if (!DisableSharedMmq && k % 256 == 0 && _kernels.HasMoeMmq(qt))
+            if (!DisableSharedMmq && CudaKernels.MoeMmqShapeOk(m, k) && _kernels.HasMoeMmq(qt))
             {
                 EnsureActivF16InScratch((CudaKernels.MmqSingleScratchBytes(rows, k) + 1) / 2);
                 _kernels.LaunchMmqSingle(qt, weight, x, y, m, k, rows, _activF16InScratch, _stream.Handle);

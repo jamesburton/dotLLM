@@ -786,7 +786,7 @@ public static unsafe class CudaMoeFfn
 
         // #2292: K-quant / IQ4_XS experts read their blocks in place on int8 tensor cores instead of the per-expert widen fallback.
         bool mmqGateUp = packedQ4Projection is null && weights.GateExpsBiasF32 == 0 && weights.UpExpsBiasF32 == 0
-            && CanMmq(weights, kernels, weights.GateProjQuantType, hidden, scratch) && CanMmq(weights, kernels, weights.UpProjQuantType, hidden, scratch);
+            && CanMmq(weights, kernels, weights.GateProjQuantType, I, hidden, scratch) && CanMmq(weights, kernels, weights.UpProjQuantType, I, hidden, scratch);
         if (mmqGateUp)
             RunMmqProjection(eBegin, eEnd, offsets, scratch.GatheredInput, hidden,
                 weights.GateProjQuantType, gate, scratch.GateBatch, weights.UpProjQuantType, up, scratch.UpBatch, I, scratch, kernels, stream);
@@ -837,7 +837,7 @@ public static unsafe class CudaMoeFfn
         nint rowScale = scratch.DownRowScale + (nint)((long)rowBegin * sizeof(float));
         if (downRescale)
             kernels.LaunchMoePow2RescaleRows(silu, rowScale, rows, I, stream);
-        bool mmqDown = !downRescale && packedQ4Projection is null && weights.DownExpsBiasF32 == 0 && CanMmq(weights, kernels, weights.DownProjQuantType, I, scratch);
+        bool mmqDown = !downRescale && packedQ4Projection is null && weights.DownExpsBiasF32 == 0 && CanMmq(weights, kernels, weights.DownProjQuantType, hidden, I, scratch);
         if (mmqDown)
             RunMmqProjection(eBegin, eEnd, offsets, scratch.SiluBatch, I, weights.DownProjQuantType, down, scratch.DownBatch,
                 default, default, 0, hidden, scratch, kernels, stream);
@@ -1338,11 +1338,12 @@ public static unsafe class CudaMoeFfn
     private const int MmqMinRows = 2;
 
     /// <summary>True when experts of <paramref name="qt"/> with contraction length <paramref name="k"/> can take the in-place MMQ (#2292).</summary>
-    private static bool CanMmq(CudaMoeLayerWeights weights, CudaKernels kernels, QuantizationType qt, int k, CudaMoeScratch scratch)
-        => CanMmq(weights.Precision, kernels, qt, k, scratch);
+    private static bool CanMmq(CudaMoeLayerWeights weights, CudaKernels kernels, QuantizationType qt, int m, int k, CudaMoeScratch scratch)
+        => CanMmq(weights.Precision, kernels, qt, m, k, scratch);
 
-    private static bool CanMmq(MoePrecision precision, CudaKernels kernels, QuantizationType qt, int k, CudaMoeScratch scratch)
-        => precision == MoePrecision.Quantized && kernels.HasMoeMmq(qt) && k % 256 == 0 && scratch.MmqScratch != 0;
+    /// <summary>The kernel tiles M by 64 output rows and K by 256-value superblocks (no tail handling), so both must divide exactly.</summary>
+    private static bool CanMmq(MoePrecision precision, CudaKernels kernels, QuantizationType qt, int m, int k, CudaMoeScratch scratch)
+        => precision == MoePrecision.Quantized && kernels.HasMoeMmq(qt) && CudaKernels.MoeMmqShapeOk(m, k) && scratch.MmqScratch != 0;
 
     /// <summary>
     /// Runs one projection of experts <c>[eBegin, eEnd)</c> through the in-place MMQ (#2292): experts with rows are grouped (at most
@@ -1452,7 +1453,7 @@ public static unsafe class CudaMoeFfn
                 && kernels.HasQuantizedGemvKernel(weightQt);
             // #2292: a multi-row call of a type the in-place MMQ covers (the per-expert LoRA loop, a generic shared expert, a bucketed expert whose
             // layer has biases) reads the blocks in place, its rows quantized to q8 into the projection scratch, instead of widening below.
-            if (batch >= MmqMinRows && mmqScratch is not null && CanMmq(precision, kernels, weightQt, K, mmqScratch) && mmqScratch.MmqRowsFor(K) >= batch)
+            if (batch >= MmqMinRows && mmqScratch is not null && CanMmq(precision, kernels, weightQt, M, K, mmqScratch) && mmqScratch.MmqRowsFor(K) >= batch)
             {
                 CountProjection(weightQt, ProjectionPath.InPlace);
                 kernels.LaunchMmqSingle(weightQt, weightQuant, inputF32, outputF32, M, K, batch, mmqScratch.MmqScratch, stream);

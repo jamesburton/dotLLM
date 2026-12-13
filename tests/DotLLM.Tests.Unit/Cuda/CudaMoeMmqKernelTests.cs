@@ -91,6 +91,16 @@ public sealed unsafe class CudaMoeMmqKernelTests(ITestOutputHelper output)
     }
 
     /// <summary>The first <paramref name="experts"/> experts of a real 35B expert tensor, or null when the model is not present.</summary>
+    /// <summary>The kernel has no M or K tail: a shape it would truncate (grid m / 64) must be refused, so the caller keeps its own path.</summary>
+    [Theory]
+    [InlineData(512, 2048, true)]
+    [InlineData(2048, 512, true)]
+    [InlineData(64, 256, true)]
+    [InlineData(96, 2048, false)]
+    [InlineData(512, 128, false)]
+    [InlineData(0, 256, false)]
+    public void ShapeGate_RefusesTilesTheKernelWouldTruncate(int m, int k, bool ok) => Assert.Equal(ok, CudaKernels.MoeMmqShapeOk(m, k));
+
     private static byte[]? RealExperts(string tensor, QuantizationType qt, int experts, int m, int k)
     {
         string? path = DotLLM.Tests.Unit.Models.Qwen4Exp.Qwen4Exp35BRealModelTests.FindGguf();
