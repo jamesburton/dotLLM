@@ -3,9 +3,9 @@ namespace DotLLM.Cuda;
 /// <summary>How the GPU/CPU expert split of a CPU-expert layer gets its costs (#2270).</summary>
 internal enum MoeSplitMode
 {
-    /// <summary>Measured costs, updated for the life of the process (link probe at ring build, CPU ms per assignment as an EMA of every leg). Fastest; the split follows timing, so logits can differ run to run.</summary>
+    /// <summary>Measured costs, updated for the life of the process (link probe at ring build, CPU ms per assignment as an EMA of every leg). The split follows timing, so logits can differ run to run.</summary>
     Adaptive,
-    /// <summary>Measured like <see cref="Adaptive"/> until the first <see cref="MoeSplitCostModel.CalibrationObservations"/> prefill-sized CPU legs have been seen, then frozen: after that the split is a pure function of the routing within the process.</summary>
+    /// <summary>The default. Measured like <see cref="Adaptive"/> until the first <see cref="MoeSplitCostModel.CalibrationObservations"/> prefill-sized CPU legs have been seen, then frozen: after that the split is a pure function of the routing within the process. Another process calibrates again and can freeze at other costs.</summary>
     Frozen,
     /// <summary>Constants only: the split is a pure function of the routing, bit-identical within and across processes.</summary>
     Fixed,
@@ -15,8 +15,8 @@ internal enum MoeSplitMode
 /// The cost model behind the GPU/CPU expert split of a CPU-expert layer (<see cref="CudaMoeExpertStream.PlanSplit(System.ReadOnlySpan{int}, int)"/>): link time per streamed expert and CPU time per routed assignment.
 /// <para>
 /// The GPU and CPU expert arithmetic differ (the CPU kernels quantize activations to Q8_K), so an expert that changes leg changes its output digits, and the quantized model digitises that into different greedy
-/// text. A split chosen from wall-clock measurements therefore makes the same input give different logits from run to run. <see cref="MoeSplitMode.Adaptive"/> (default, fastest) accepts that;
-/// <see cref="MoeSplitMode.Frozen"/> measures during the first prefill and then stops; <see cref="MoeSplitMode.Fixed"/> never measures. Select with <c>DOTLLM_CUDA_MOE_SPLIT=adaptive|frozen|fixed</c>.
+/// text. A split chosen from wall-clock measurements therefore makes the same input give different logits from run to run. <see cref="MoeSplitMode.Adaptive"/> accepts that;
+/// <see cref="MoeSplitMode.Frozen"/> (the default: 1.6 % slower than adaptive on the RTX 3060) measures during the first prefill and then stops; <see cref="MoeSplitMode.Fixed"/> never measures. Select with <c>DOTLLM_CUDA_MOE_SPLIT=frozen|adaptive|fixed</c>.
 /// The measured values are always recorded for the log.
 /// </para>
 /// </summary>
@@ -47,14 +47,22 @@ internal sealed class MoeSplitCostModel
     /// <summary>Frozen mode only: true once calibration is complete and the costs no longer move.</summary>
     internal bool Frozen => Mode == MoeSplitMode.Frozen && _calibrated >= CalibrationObservations;
 
-    /// <summary>Process default from <c>DOTLLM_CUDA_MOE_SPLIT</c>: adaptive unless it says <c>frozen</c> or <c>fixed</c>.</summary>
+    /// <summary>GPU/CPU expert split of CPU-expert layers, from <c>DOTLLM_CUDA_MOE_SPLIT</c>: frozen (default), adaptive or fixed.</summary>
     internal static MoeSplitMode ModeByDefault { get; set; } = Parse(Environment.GetEnvironmentVariable("DOTLLM_CUDA_MOE_SPLIT"));
 
-    /// <summary>Parses the env value (null / unknown = adaptive).</summary>
+    /// <summary>Parses the env value (null / unknown = frozen).</summary>
     internal static MoeSplitMode Parse(string? v) =>
         string.Equals(v, "fixed", StringComparison.OrdinalIgnoreCase) ? MoeSplitMode.Fixed
-        : string.Equals(v, "frozen", StringComparison.OrdinalIgnoreCase) ? MoeSplitMode.Frozen
-        : MoeSplitMode.Adaptive;
+        : string.Equals(v, "adaptive", StringComparison.OrdinalIgnoreCase) ? MoeSplitMode.Adaptive
+        : MoeSplitMode.Frozen;
+
+    /// <summary>The line logged when the streaming ring is built: the mode, what it measured, and what that means for repeatability.</summary>
+    internal string Describe() => Mode switch
+    {
+        MoeSplitMode.Adaptive => $"MoE expert split: adaptive; link {MeasuredLinkBytesPerMs / 1e6:F2} GB/s measured. The split follows timing, so logits can differ run to run; unset DOTLLM_CUDA_MOE_SPLIT for the repeatable default (#2270).",
+        MoeSplitMode.Frozen => $"MoE expert split: frozen (default); link {MeasuredLinkBytesPerMs / 1e6:F2} GB/s measured, CPU cost measured over the first {CalibrationObservations} prefill-sized legs and then held, so from then on the split is a function of the routing within this process. Another process can calibrate differently; DOTLLM_CUDA_MOE_SPLIT=fixed uses constants (#2270).",
+        _ => $"MoE expert split: fixed (link {PriorLinkBytesPerMs / 1e6:F2} GB/s, CPU {PriorCpuMsPerAssignment} ms/assignment; measured link {MeasuredLinkBytesPerMs / 1e6:F2} GB/s, not used), so the split is a function of the routing only (#2270).",
+    };
 
     /// <summary>Last probed link rate (bytes per ms), 0 before a probe; logged.</summary>
     internal double MeasuredLinkBytesPerMs { get; private set; }

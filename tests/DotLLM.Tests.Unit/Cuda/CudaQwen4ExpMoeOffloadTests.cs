@@ -61,11 +61,6 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
         AssertWithinBounds(variant, m);
     }
 
-    /// <summary>
-    /// #2270: the same prompt twice through one CPU-expert model (cost-model split, no forced split) gives bit-identical logits, and so does a second model loaded from the same file. With the
-    /// default fixed cost model the split depends only on routing, so nothing about timing can move an expert between legs. A wall-clock-fed model fails this on a loaded box (the
-    /// <c>MoeSplitCostModelTests</c> adaptive arm shows the observations move the split).
-    /// </summary>
     /// <summary>#2270: with a frozen or fixed split the same prompt twice in one process gives bit-identical logits (frozen: once calibrated, i.e. from the second run on).</summary>
     [SkippableTheory]
     [InlineData(4, 2)]

@@ -74,9 +74,30 @@ public sealed class MoeSplitCostModelTests
     }
 
     [Theory]
-    [InlineData(null, 0)]
-    [InlineData("adaptive", 0)]
+    [InlineData(null, 1)]          // James, 2026-12-13: frozen is the default
+    [InlineData("", 1)]
+    [InlineData("no-such-mode", 1)]
+    [InlineData("Adaptive", 0)]
     [InlineData("frozen", 1)]
     [InlineData("FIXED", 2)]
     public void Env_value_selects_the_mode(string? v, int expected) => Assert.Equal((MoeSplitMode)expected, MoeSplitCostModel.Parse(v));   // 0 adaptive, 1 frozen, 2 fixed
+
+    /// <summary>A model in the process default behaves as the default must: after calibration a slower CPU leg no longer moves the split (adaptive, the previous default, moves it), and the log names the mode.</summary>
+    [Fact]
+    public void Default_model_stops_following_timing_after_calibration()
+    {
+        Assert.Equal(MoeSplitCostModel.Parse(Environment.GetEnvironmentVariable("DOTLLM_CUDA_MOE_SPLIT")), MoeSplitCostModel.ModeByDefault);
+        static bool StopsMoving(MoeSplitCostModel m)
+        {
+            for (int i = 0; i < MoeSplitCostModel.CalibrationObservations; i++) m.ObserveCpu(100 * 0.05, 100);
+            int plan = Plan(m);
+            for (int i = 0; i < 20; i++) m.ObserveCpu(100 * 5.0, 100);
+            return Plan(m) == plan;
+        }
+        Assert.True(StopsMoving(new MoeSplitCostModel(MoeSplitCostModel.Parse(null))));
+        Assert.False(StopsMoving(new MoeSplitCostModel(MoeSplitMode.Adaptive)));
+        Assert.Contains("frozen (default)", new MoeSplitCostModel(MoeSplitCostModel.Parse(null)).Describe());
+        Assert.DoesNotContain("(default)", new MoeSplitCostModel(MoeSplitMode.Adaptive).Describe());
+        Assert.DoesNotContain("(default)", new MoeSplitCostModel(MoeSplitMode.Fixed).Describe());
+    }
 }

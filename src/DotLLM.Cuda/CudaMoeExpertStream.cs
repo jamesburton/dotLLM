@@ -68,7 +68,7 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     // Waves already copied for the next CPU layer: (layer, slot, first expert, end expert), in wave order.
     private readonly Queue<(MoeLayerWeights Layer, int Slot, int Begin, int End)> _prefetched = new();
 
-    // Cost model of the split: adaptive by default; DOTLLM_CUDA_MOE_SPLIT=frozen (calibrate in the first prefill, then freeze) or fixed (constants) for a split that is a function of the routing only (#2270).
+    // Cost model of the split: frozen by default (calibrate in the first prefill, then freeze); DOTLLM_CUDA_MOE_SPLIT=adaptive keeps following timing, fixed uses constants (#2270).
     private readonly MoeSplitCostModel _cost = new(MoeSplitCostModel.ModeByDefault);
 
     /// <summary>The split's cost model (test observable).</summary>
@@ -328,12 +328,7 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
                 break;
             _cost.ObserveLink(probeBytes / Math.Max(sw.Elapsed.TotalMilliseconds, 1e-3));
         }
-        _log(_cost.Mode switch
-        {
-            MoeSplitMode.Adaptive => $"MoE expert split: adaptive (default); link {_cost.MeasuredLinkBytesPerMs / 1e6:F2} GB/s measured. Logits can differ run to run; DOTLLM_CUDA_MOE_SPLIT=frozen|fixed makes the split a function of the routing (#2270).",
-            MoeSplitMode.Frozen => $"MoE expert split: frozen calibration; link {_cost.MeasuredLinkBytesPerMs / 1e6:F2} GB/s measured, CPU cost measured over the first {MoeSplitCostModel.CalibrationObservations} prefill-sized legs and then fixed, so the split is a function of the routing once calibrated (#2270).",
-            _ => $"MoE expert split: fixed model (link {MoeSplitCostModel.PriorLinkBytesPerMs / 1e6:F2} GB/s, CPU {MoeSplitCostModel.PriorCpuMsPerAssignment} ms/assignment; measured link {_cost.MeasuredLinkBytesPerMs / 1e6:F2} GB/s, not used), so the split is a function of the routing only (#2270).",
-        });
+        _log(_cost.Describe());
         return true;
     }
 

@@ -1,3 +1,4 @@
+using DotLLM.Cuda;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Models;
 using DotLLM.Core.Moe;
@@ -230,7 +231,7 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
         var offload = MoeOffloadOptions.WithEnvironmentFallback(new MoeOffloadOptions { ContextTokens = 4096, Log = output.WriteLine });
         using var cuda = CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(gguf, cfg, CudaQwen4ExpPrecisionSetting.FromEnvironment(), 0, ptx, offload);
-        output.WriteLine($"placement: {cuda.MoeOffloadSummary ?? "all experts resident"}; split mode {Environment.GetEnvironmentVariable("DOTLLM_CUDA_MOE_SPLIT") ?? "(default)"}");
+        output.WriteLine($"placement: {cuda.MoeOffloadSummary ?? "all experts resident"}; split mode {MoeSplitCostModel.ModeByDefault}");
         const int T = 2048;
         var ids = Enumerable.Range(0, T).Select(i => (1000 + 37 * i + (i * i) % 911) % (cfg.VocabSize - 1)).ToArray();
         var pos = Enumerable.Range(0, T).ToArray();
@@ -257,7 +258,9 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
             output.WriteLine($"  stage {k,-12} {v,9:F0} ms {100 * v / total,5:F1}%");
         int diff = 0; for (int i = 0; i < last[1].Length; i++) if (BitConverter.SingleToInt32Bits(last[1][i]) != BitConverter.SingleToInt32Bits(last[2][i])) diff++;
         output.WriteLine($"REPEAT run2 vs run3 last-row logits differing bits: {diff} of {last[1].Length}");
-        if (Environment.GetEnvironmentVariable("DOTLLM_CUDA_MOE_SPLIT") is "fixed" or "frozen") Assert.Equal(0, diff);
+        // Compare this line between two processes: fixed must give the same hash, frozen only if both calibrated to the same split.
+        output.WriteLine($"LOGITS sha256 {Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(last[2].AsSpan())))} split {MoeSplitCostModel.ModeByDefault} chunk {chunks[2]}");
+        if (MoeSplitCostModel.ModeByDefault != MoeSplitMode.Adaptive) Assert.Equal(0, diff);
     }
 
     /// <summary>
