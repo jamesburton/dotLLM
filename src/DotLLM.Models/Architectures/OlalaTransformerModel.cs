@@ -269,7 +269,7 @@ public sealed unsafe partial class OlalaTransformerModel : IModel
         ArgumentNullException.ThrowIfNull(state);
         int T = tokenIds.Length;
         if (T == 0 || T != positions.Length) throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
-        if (ReferenceEquals(state, _defaultState) && positions[0] == 0 && state.Length != 0) state.Reset();
+        if (ReferenceEquals(state, _defaultState) && positions[0] == 0 && (state.Length != 0 || state.AdapterBinding.IsBound)) state.Reset();   // a bound state at length 0 is one a failed first forward left behind
         for (int i = 0; i < T; i++)
             if (positions[i] != state.Length + i)
                 throw new ArgumentException($"olala keeps its own sequence state: positions[{i}] = {positions[i]} but the state is at {state.Length + i}.");

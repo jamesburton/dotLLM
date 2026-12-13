@@ -367,6 +367,7 @@ public sealed unsafe partial class CudaOlalaTransformerModel : IModel
             else { Zero(b.LastK, attn.LastKBytes); Zero(b.LastV, attn.LastVBytes); }
         }
         _length = 0;
+        _binding.Reset();
     }
 
     private static void Zero(nint p, long bytes) => CudaDriverApi.cuMemsetD8_v2(p, 0, (nuint)Math.Max(bytes, 16)).ThrowOnError();
@@ -390,7 +391,8 @@ public sealed unsafe partial class CudaOlalaTransformerModel : IModel
         ObjectDisposedException.ThrowIf(_disposed, this);
         int T = ids.Length;
         if (T == 0 || T != positions.Length) throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
-        if (positions[0] == 0 && _length != 0) ResetSequenceState();
+        // Position 0 starts a new sequence. A bound state at length 0 is one a failed forward left behind: reset it too.
+        if (positions[0] == 0 && (_length != 0 || _binding.IsBound)) ResetSequenceState();
         for (int i = 0; i < T; i++)
         {
             if ((uint)ids[i] >= (uint)_vocab) throw new ArgumentOutOfRangeException(nameof(ids), $"Token ID {ids[i]} at position {i} is out of range [0, {_vocab}).");
@@ -399,6 +401,8 @@ public sealed unsafe partial class CudaOlalaTransformerModel : IModel
         }
         if ((long)_length + T > Config.MaxSequenceLength)
             throw new ArgumentOutOfRangeException(nameof(positions), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
+        // The recurrent state and the K/V history are pinned to the adapter (or the base model) that advanced them (#2143): a different one cannot continue them.
+        if (LoraMutant != CudaOlalaLoraMutant.NoOwnershipGuard) _binding.Bind(_lora, "The olala CUDA sequence state");
         _context.MakeCurrent();
 
         int rowsOut = lastTokenLogitsOnly ? 1 : T;

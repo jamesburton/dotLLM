@@ -200,6 +200,45 @@ public sealed unsafe class OlalaLoraTests : IDisposable
         Assert.True(MaxDiff(z, b) > 100 * MinEffect, "the live sites must still move the logits");
     }
 
+    /// <summary>
+    /// A site at scale 0 must not even touch its factors: with every factor of the zeroed sites poisoned with NaN, the logits are still bit-identical to the same adapter without those sites
+    /// (before the zero-scale skip in <c>LoraProjection.Apply</c> the two GEMMs ran and <c>0 * NaN</c> leaked into the output). The control: the same poison on a LIVE site makes the logits non-finite,
+    /// so the poison does reach the output when the site is applied and the test can fail.
+    /// </summary>
+    [Fact]
+    public void SitesAtScaleZero_NeverReadTheirFactors_NaNPoisonDoesNotLeak()
+    {
+        var model = Model();
+        static bool Zeroed(int l, string p) => p is "ffn_gate_inp" or "ffn_up_shexp" || p.StartsWith("ffn_up_exps.", StringComparison.Ordinal);
+        using var withZero = F.Adapter("z", F.AllSites(), amp: 0.2f, rank: 8, perSite: F.MixedRankAndScale(Zeroed));
+        using var omitted = F.Adapter("o", F.AllSites().Where(s => !Zeroed(s.Item1, s.Item2)), amp: 0.2f, rank: 8, perSite: F.MixedRankAndScale());
+        int poisoned = PoisonSites(withZero, Zeroed);
+        Assert.True(poisoned > 0);
+        float[] z = Run(model, withZero), o = Run(model, omitted);
+        for (int i = 0; i < z.Length; i++) Assert.Equal(o[i], z[i]);
+
+        // Control: poison one LIVE site's factors; the output must go non-finite, proving the poison is observable.
+        using var live = F.Adapter("l", F.AllSites(), amp: 0.2f, rank: 8, perSite: F.MixedRankAndScale(Zeroed));
+        PoisonSites(live, (l, p) => !Zeroed(l, p) && p == "ffn_down_shexp");
+        float[] bad = Run(model, live);
+        Assert.Contains(bad, v => !float.IsFinite(v));
+    }
+
+    private static int PoisonSites(LoraAdapter ad, Func<int, string, bool> pick)
+    {
+        int n = 0;
+        foreach (var (layer, proj, _, w) in ad.EnumerateWeights()!)
+        {
+            if (!pick(layer, proj)) continue;
+            int r = ((ILoraAdapter)ad).RankFor(in w);
+            float* b = (float*)w.BHandle, a = (float*)w.AHandle;
+            for (long k = 0; k < (long)r * w.InputDim; k++) b[k] = float.NaN;
+            for (long k = 0; k < (long)w.OutputDim * r; k++) a[k] = float.NaN;
+            n++;
+        }
+        return n;
+    }
+
     public static IEnumerable<object[]> Mutants()
     {
         foreach (string g in new[] { "attn_output", "ssm_in", "ssm_in_dyn", "attn_q", "attn_wa_k", "attn_wa_v", "attn_wb_k", "attn_wb_v", "attn_shift_k", "attn_shift_v", "attn_lambda", "attn_gate",
