@@ -285,8 +285,10 @@ public static unsafe class CudaMoeFfn
         if (lora is null && CanRunBucketed(seqLen, weights, kernels))   // an adapter takes the per-expert loop below, where each expert's rows are one GEMM
         {
             int[] rowOffsets = PrepareBuckets(hiddenF32, seqLen, weights, scratch, kernels, stream, topkIdxHost);
-            RunBucketedExperts(0, E, weights.GateProj, weights.UpProj, weights.DownProj, rowOffsets,
-                weights, scratch, cublasHandle, kernels, stream, packedQ4Projection);
+            int wave = TestBucketWave > 0 ? TestBucketWave : E;
+            for (int e = 0; e < E; e += wave)
+                RunBucketedExperts(e, Math.Min(e + wave, E), weights.GateProj, weights.UpProj, weights.DownProj, rowOffsets,
+                    weights, scratch, cublasHandle, kernels, stream, packedQ4Projection);
             kernels.LaunchMoeCombineBucketedF32(outputF32, scratch.DownBatch, scratch.TopkWeight,
                 scratch.TokenIndices + (nint)((long)totalAssign * sizeof(int)), seqLen, hidden, K, stream);
             RunSharedExperts(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, packedQ4Projection);
@@ -700,6 +702,9 @@ public static unsafe class CudaMoeFfn
 
     /// <summary>Test hook: false runs multi-token calls through the per-expert loop (the bucketed body's reference).</summary>
     internal static bool BucketedEnabled { get; set; } = true;
+
+    /// <summary>Test hook (#2349): experts per wave of a resident layer's bucketed body, as a streamed layer runs them; 0 (production) runs them in one.</summary>
+    internal static int TestBucketWave { get; set; }
 
     /// <summary>
     /// True when a multi-token call can run the bucketed expert body (<see cref="PrepareBuckets"/> +
@@ -1510,6 +1515,31 @@ public sealed unsafe class CudaMoeScratch : IDisposable
 
     private int _capSeqLen, _capE, _capK, _capHidden, _capI, _capSI;
     private bool _capHasShared;
+    private bool _externalRows;   // #2349: the row buffers are views into memory the host owns
+
+    /// <summary>
+    /// The row-dependent routed-expert buffers, each sized as <see cref="EnsureCapacity"/> sizes it. <c>Silu</c> may be <c>Gate</c> and <c>Down</c> may be <c>Gathered</c>, at exactly the same
+    /// address: every body writes the one row for row after the last read of the other.
+    /// </summary>
+    internal readonly record struct RowBuffers(nint Logits, nint TopkIdx, nint TopkWeight, nint TokenIndices, nint Gathered, nint Gate, nint Up, nint Silu, nint Down, nint RowScale);
+
+    /// <summary>
+    /// Runs on row buffers the host owns (#2349), so a host can place them over memory of its other stages. This object then allocates only its row-independent buffers and the
+    /// pinned top-k ids, and <see cref="EnsureCapacity"/> refuses a shape beyond the one given here instead of growing. Opt-in: hosts that never call it are unchanged.
+    /// </summary>
+    internal void UseRowBuffers(in RowBuffers b, int rows, int numExperts, int topK, int hidden, int moeIntermediate, bool quantized)
+    {
+        Free();
+        _externalRows = true;
+        _capSeqLen = 0;
+        Generation++;
+        _capE = numExperts; _capK = topK; _capHidden = hidden; _capI = moeIntermediate; _capSI = 0;
+        _capHasShared = false;
+        AllocateRowIndependent((long)rows * topK, hasShared: false, quantized);
+        _logits = b.Logits; _topkIdx = b.TopkIdx; _topkWeight = b.TopkWeight; _tokenIndices = b.TokenIndices;
+        _gatheredInput = b.Gathered; _gateBatch = b.Gate; _upBatch = b.Up; _siluBatch = b.Silu; _downBatch = b.Down; _downRowScale = b.RowScale;
+        _capSeqLen = rows;
+    }
 
     /// <summary>Total allocated bytes across all scratch buffers.</summary>
     public long AllocatedBytes { get; private set; }
@@ -1600,6 +1630,8 @@ public sealed unsafe class CudaMoeScratch : IDisposable
         if (Covers(seqLen, weights.NumExperts, weights.NumExpertsPerTok, weights.HiddenSize, weights.MoeIntermediateSize, hasShared ? weights.SharedIntermediateSize : 0)
             && (_capQuantized || !quantized))
             return;
+        if (_externalRows)
+            throw new InvalidOperationException($"MoE scratch on host-owned row buffers holds {_capSeqLen} rows of {_capE} experts (top-{_capK}); {seqLen} rows of {weights.NumExperts} (top-{weights.NumExpertsPerTok}) were not prepared.");
 
         // Every dimension only grows (#2292): two layer shapes that alternate (a trunk and an MTP head with another expert count) used to shrink this to the last
         // caller's shape and rows each time, so the next long forward grew it again in the middle of its layers.
@@ -1627,9 +1659,7 @@ public sealed unsafe class CudaMoeScratch : IDisposable
         _logits = AllocF32((long)newCap * _capE);
         _topkIdx = AllocInt32(maxBatch);
         _topkWeight = AllocF32(maxBatch);
-        _tokenIndices = AllocInt32(2 * maxBatch);
-        CudaDriverApi.cuMemHostAlloc(out _hostTopkIdx, (nuint)(maxBatch * sizeof(int)), 0).ThrowOnError();   // [row token | assignment row] for the bucketed body
-        _singleTokenScratch = AllocInt32(1);
+        _tokenIndices = AllocInt32(2 * maxBatch);   // [row token | assignment row] for the bucketed body
         _gatheredInput = AllocF32(maxBatch * _capHidden);
         _gateBatch = AllocF32(maxBatch * _capI);
         _upBatch = AllocF32(maxBatch * _capI);
@@ -1645,6 +1675,15 @@ public sealed unsafe class CudaMoeScratch : IDisposable
             _sharedDownBatch = AllocF32((long)newCap * _capHidden);
             _sharedScale = AllocF32(newCap);
         }
+        AllocateRowIndependent(maxBatch, hasShared, quantized);
+        _capSeqLen = newCap;
+    }
+
+    /// <summary>The pinned top-k ids and the buffers whose size does not depend on the row count.</summary>
+    private void AllocateRowIndependent(long maxBatch, bool hasShared, bool quantized)
+    {
+        CudaDriverApi.cuMemHostAlloc(out _hostTopkIdx, (nuint)(maxBatch * sizeof(int)), 0).ThrowOnError();
+        _singleTokenScratch = AllocInt32(1);
 
         // Dequant scratch — quantized path only. Sized to the largest single
         // projection across routed (I × hidden) and shared (sI × hidden).
@@ -1721,7 +1760,6 @@ public sealed unsafe class CudaMoeScratch : IDisposable
                 _groupedIMax = iMaxGrouped;
             }
         }
-        _capSeqLen = newCap;
     }
 
     /// <summary>True when the buffers already serve <paramref name="rows"/> rows of this shape.</summary>
@@ -1756,6 +1794,8 @@ public sealed unsafe class CudaMoeScratch : IDisposable
 
     private void Free()
     {
+        if (_externalRows)
+            _logits = _topkIdx = _topkWeight = _tokenIndices = _gatheredInput = _gateBatch = _upBatch = _siluBatch = _downBatch = _downRowScale = 0;
         FreeIf(ref _logits); FreeIf(ref _topkIdx); FreeIf(ref _topkWeight);
         FreeIf(ref _tokenIndices); FreeIf(ref _singleTokenScratch);
         FreeIf(ref _gatheredInput);
