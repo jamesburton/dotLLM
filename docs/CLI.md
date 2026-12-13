@@ -764,6 +764,8 @@ Unloads one model (`dotllm stop llama3.2:3b`, names as shown by `ps`), every mod
 
 Synthetic prompt of `-p` tokens (tiled from `--seed-prompt`), then `-n` greedy decode steps, repeated `-r` times after one discarded warm-up. Reports prefill and decode tokens per second with
 mean and deviation; `--depth` / `--depth-list` measure decode at deeper context without reloading the model. `--json` prints machine output and `DOTLLM_BENCH_*` variables (below) add logging for A/B work.
+**Prompt source.** The default tiles a short seed text, which collapses MoE expert routing and flatters prefill. `--random-ids` instead builds the prompt as `llama-bench` does (`test_prompt`): BOS first when the vocabulary adds one, then `rand() % n_vocab` from the Windows C runtime's generator (`state = state * 214013 + 2531011`, value `(state >> 16) & 0x7fff`, seed 1, since llama-bench never seeds). The stream runs on through the warm-up and each rep, so with the default one warm-up it matches `llama-bench -p N -n 0` built on Windows; a glibc build draws different ids, and `--depth` is refused. Ids are below 32768 whatever the vocabulary size. The source is recorded as `--random-ids` in the CSV `settings` column, `prompt=random-ids (...)` in `notes`, in the table footer, and as `promptSource` in `--json`; the CSV columns are unchanged and the default rows read as before.
+
 Benchmarks on the same box are affected by clock ramp and contention; compare within one session. Methodology and published numbers: [BENCHMARKS.md](BENCHMARKS.md), [COMPARISONS.md](COMPARISONS.md).
 
 ```text
@@ -798,6 +800,7 @@ dotllm bench QuantFactory/SmolLM-135M-GGUF --device vulkan --depth-list 512,2048
 | `--n-cpu-moe` `<int>` | unset | `DOTLLM_N_CPU_MOE` | MoE CPU/GPU expert offload (llama.cpp --n-cpu-moe equivalent): put the routed experts of the first N layers on the CPU, trading throughput for device memory. Vulkan Qwen3MoeHybrid (#370): CPU expert compute for those layers. CUDA nemotron_h_moe (#1071): those layers' experts are never cached and always computed on the CPU. Unset = none (env fallback DOTLLM_N_CPU_MOE). No-op on the cpu backend. |
 | `--prompt-tokens`, `-p` `<int>` | 512 |  | Synthetic prompt length in tokens (tiled from the seed prompt). Default: 512. |
 | `--quant`, `-q` `<text>` | unset |  | Quantization filter when multiple GGUF files exist (e.g., Q4_K_M, Q8_0). |
+| `--random-ids` | off |  | Prompt of random token ids exactly as llama-bench builds it (BOS first when the vocabulary adds one, then the Windows C runtime's rand() % vocab size from seed 1, one stream across the warm-up and every rep), instead of the tiled seed. Matches a llama-bench built on Windows run as -p N -n 0 with its default warm-up. Random ids route to many more experts than a tiled seed, so MoE prefill is slower and comparable. Not with --depth / --depth-list. |
 | `--reps`, `-r` `<int>` | 5 |  | Measured repetitions (one extra warm-up rep runs first and is discarded). Default: 5. |
 | `--seed-prompt` `<text>` | `The quick brown fox jumps over the lazy dog. ` |  | Seed text tiled to synthesize the prompt. Default: 'The quick brown fox jumps over the lazy dog.' (with a trailing space). |
 | `--threads` `<int>` | 0 |  | Number of CPU threads for inference. 0 = auto/all cores (default). |
