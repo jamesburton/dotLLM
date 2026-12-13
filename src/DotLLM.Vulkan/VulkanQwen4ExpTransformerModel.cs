@@ -1643,24 +1643,42 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         }
         KernelSupport.ComputeTransferFullBarrier(cmd);
         _core.Q4Stage("gr.down");
+        if (tokens == 1 && GrNoopPhases > 0)
+        {
+            // diagnostics only (#2239 D1): N extra phases (a one-workgroup dispatch on a private 256-byte buffer + a full barrier) to measure the in-model cost per phase
+            _grNoop ??= _device.AllocateDeviceLocal(256);
+            for (int i = 0; i < GrNoopPhases; i++)
+            {
+                _gr.RecordActivateLowRank(cmd, _grNoop, 32, S);
+                KernelSupport.ComputeTransferFullBarrier(cmd);
+            }
+            _core.Q4Stage("gr.noop");
+        }
+        bool skipCeil = tokens == 1 && GrSkipActMix;   // diagnostics only (#2239 D1 ceiling): drop the activation and mix-mean phases (timing only, outputs are garbage)
         // #2252: the adapter's deltas join the projection outputs where the CPU host's do. down: before the low-rank activation; inject (fast path: its GEMV ran with the down one): before the inject-gain activation.
         if (loraStem is not null)
         {
             _core.Q4RecordLora(cmd, loraLayer, loraStem + Qwen4ExpLoraSites.Down, _xn, _low, tokens, row, _lowRank);
             if (fast && inject) _core.Q4RecordLora(cmd, loraLayer, loraStem + Qwen4ExpLoraSites.Inject, _xn, _gains, tokens, row, S);
         }
-        _gr.RecordActivateLowRank(cmd, _low, tokens * _lowRank, S);
-        KernelSupport.ComputeTransferFullBarrier(cmd);
-        _core.Q4Stage("gr.act");
+        if (!skipCeil)
+        {
+            _gr.RecordActivateLowRank(cmd, _low, tokens * _lowRank, S);
+            KernelSupport.ComputeTransferFullBarrier(cmd);
+            _core.Q4Stage("gr.act");
+        }
         if (!(q8 && _lowRank % 32 == 0 && _core.Q4PrepareQ8Row(cmd, _low, _lowRank) && _core.Q4RecordQ8Wide(cmd, kSplit: false, w.Up, _mix, row, _lowRank)))
             _core.Q4RecordMatmul(cmd, w.Up, w.UpQt, _low, _mix, outputDim: row, inputDim: _lowRank, seqLen: tokens);
         KernelSupport.ComputeTransferFullBarrier(cmd);
         _core.Q4Stage("gr.up");
         if (loraStem is not null) _core.Q4RecordLora(cmd, loraLayer, loraStem + Qwen4ExpLoraSites.Up, _low, _mix, tokens, _lowRank, row);   // before the mix-and-mean
-        _gr.RecordMixMean(cmd, dst, _mix, _xn, tokens, S, H);
-        if (inject && fast && !normInject) _gr.RecordInjectGains(cmd, _gains, tokens, S);   // independent of the mix-mean: same barrier slot
-        KernelSupport.ComputeTransferFullBarrier(cmd);
-        _core.Q4Stage("gr.mixmean");
+        if (!skipCeil)
+        {
+            _gr.RecordMixMean(cmd, dst, _mix, _xn, tokens, S, H);
+            if (inject && fast && !normInject) _gr.RecordInjectGains(cmd, _gains, tokens, S);   // independent of the mix-mean: same barrier slot
+            KernelSupport.ComputeTransferFullBarrier(cmd);
+            _core.Q4Stage("gr.mixmean");
+        }
         if (inject && !fast)
         {
             _core.Q4RecordMatmul(cmd, w.Inject!, w.InjectQt, _xn, _gains, outputDim: S, inputDim: row, seqLen: tokens);
@@ -1720,6 +1738,14 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// </summary>
     public static int GrRowBlock { get; set; } =
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_GR_BLOCK"), out int grb) && grb >= 0 ? grb : 256;
+
+    /// <summary>Diagnostic (#2239 D1): extra no-op phases (tiny dispatch + full barrier) per one-row gated-residual read; 0 = none. Timing only.</summary>
+    internal static int GrNoopPhases { get; set; }
+
+    /// <summary>Diagnostic (#2239 D1 ceiling): skip the activation and mix-mean phases of one-row gated-residual reads. Timing only; outputs are garbage.</summary>
+    internal static bool GrSkipActMix { get; set; }
+
+    private VulkanDevice.Buffer? _grNoop;
 
     /// <summary>Smallest GR row block (and smallest folded tail): keeps every block's GEMMs on the coopmat family the unblocked read uses.</summary>
     internal const int GrRowBlockMinRows = 32;
@@ -1936,7 +1962,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         foreach (var g in _attnGr) g.Dispose();
         foreach (var g in _ffnGr) g.Dispose();
         _headGr.Dispose();
-        _res?.Dispose(); _xn?.Dispose(); _low?.Dispose(); _mix?.Dispose(); _gains?.Dispose(); _headRes?.Dispose();
+        _res?.Dispose(); _xn?.Dispose(); _low?.Dispose(); _mix?.Dispose(); _gains?.Dispose(); _headRes?.Dispose(); _grNoop?.Dispose();
         _headIn?.Dispose(); _headLogits?.Dispose();
         _snapGdn?.Dispose(); _snapKernel?.Dispose();
         Interlocked.Exchange(ref _spareGdnCheckpoint, null)?.Dispose();
