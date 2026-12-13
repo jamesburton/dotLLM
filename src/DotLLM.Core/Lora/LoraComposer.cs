@@ -78,6 +78,12 @@ public static unsafe class LoraComposer
         }
         // An adapter that cannot enumerate its sites falls back to the sum of the adapter-level ranks (an over-estimate, so still safe).
         totalRank = enumerable && perSite.Count > 0 ? perSite.Values.Max() : stack.Sum(s => s.adapter.Rank);
+        // Vision-tower / projector sites (#2170) stack per site as well; the composite's adapter-level rank must cover the widest of them.
+        var visionRank = new Dictionary<(int, string), int>();
+        foreach (var (a, _) in stack)
+            foreach (var (vIndex, vSite, vw) in a.EnumerateVisionWeights())
+                visionRank[(vIndex, vSite)] = visionRank.GetValueOrDefault((vIndex, vSite)) + a.RankFor(in vw);
+        if (visionRank.Count > 0) totalRank = Math.Max(totalRank, visionRank.Values.Max());
 
         if (totalRank > maxRank)
             throw new NotSupportedException(
@@ -168,6 +174,7 @@ public static unsafe class LoraComposer
                         new LoraLayerWeights(aConcat, bConcat, inputDim, outputDim, SiteRank: rSum));
                 }
             }
+            ComposeVision(stack, composite);
         }
         catch
         {
@@ -175,6 +182,53 @@ public static unsafe class LoraComposer
             throw;
         }
         return composite;
+    }
+
+    /// <summary>Rank-concatenates the vision-tower / projector sites (#2170) under the same uniform-coverage rule as the text sites.</summary>
+    private static void ComposeVision(IReadOnlyList<(ILoraAdapter adapter, float weight)> stack, LoraAdapter composite)
+    {
+        var keys = new SortedSet<(int Index, string Site)>(Comparer<(int Index, string Site)>.Create(
+            (x, y) => x.Index != y.Index ? x.Index.CompareTo(y.Index) : string.CompareOrdinal(x.Site, y.Site)));
+        foreach (var (a, _) in stack)
+            foreach (var (index, site, _) in a.EnumerateVisionWeights()) keys.Add((index, site));
+        foreach (var (index, site) in keys)
+        {
+            int covered = 0;
+            foreach (var (a, _) in stack) if (a.GetVisionWeights(index, site) is not null) covered++;
+            if (covered != stack.Count)
+                throw new InvalidOperationException(
+                    $"LoRA stack has non-uniform vision coverage at {VisionLoraSites.TensorName(index, site)}: {covered}/{stack.Count} adapters target it.");
+            int inputDim = -1, outputDim = -1, rSum = 0;
+            foreach (var (a, _) in stack)
+            {
+                var w = a.GetVisionWeights(index, site)!.Value;
+                rSum += a.RankFor(in w);
+                if (w.WeightDType == LoraWeightDType.Q8_0 || w.ResolvedAWeightDType == LoraWeightDType.Q8_0)
+                    throw new NotSupportedException($"LoRA stacking supports F32, F16 and BF16 factors; adapter '{a.Name}' {VisionLoraSites.TensorName(index, site)} is {w.WeightDType}.");
+                if (inputDim < 0) { inputDim = w.InputDim; outputDim = w.OutputDim; }
+                else if (w.InputDim != inputDim || w.OutputDim != outputDim)
+                    throw new InvalidOperationException($"Incompatible dims at {VisionLoraSites.TensorName(index, site)}: {w.InputDim}x{w.OutputDim} vs {inputDim}x{outputDim}.");
+            }
+            nint bConcat = LoraAdapter.AllocAligned((long)rSum * inputDim);
+            nint aConcat = LoraAdapter.AllocAligned((long)outputDim * rSum);
+            float* bDst = (float*)bConcat, aDst = (float*)aConcat;
+            int rowOffset = 0;
+            foreach (var (a, weight) in stack)
+            {
+                var w = a.GetVisionWeights(index, site)!.Value;
+                int rank = a.RankFor(in w);
+                float scale = weight * a.ScaleFor(in w);
+                float* bBlock = bDst + (long)rowOffset * inputDim;
+                for (long i = 0, n = (long)rank * inputDim; i < n; i++) bBlock[i] = ReadFactor(w.BHandle, w.WeightDType, i);
+                for (int o = 0; o < outputDim; o++)
+                {
+                    float* dst = aDst + (long)o * rSum + rowOffset;
+                    for (int r = 0; r < rank; r++) dst[r] = ReadFactor(w.AHandle, w.ResolvedAWeightDType, (long)o * rank + r) * scale;
+                }
+                rowOffset += rank;
+            }
+            composite.AddVisionWeights(index, site, new LoraLayerWeights(aConcat, bConcat, inputDim, outputDim, SiteRank: rSum));
+        }
     }
 
     private static unsafe float ReadFactor(nint basePtr, LoraWeightDType dtype, long index) => dtype switch

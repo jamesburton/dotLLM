@@ -1,0 +1,31 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+// Vision-tower LoRA (issue #2170): the patch-embedding input rows, rows[t][k] (F16), k = (channel * P + ky) * P + kx, gathered from the F16 HWC pixels in token order, so the
+// stage-1 kernel can read them as a plain matrix (the fused patch-embedding kernels gather the same elements inside their tile loads).
+//   ORDER 0: Qwen3-VL token order (2x2 merge blocks, inner (t & 1, (t >> 1) & 1)); ORDER 1: raster (Inkling 2; also the Qwen3-VL RASTER test mutant).
+// Dispatch: ceil(n * 3 * P * P / 256) groups, 256 threads, one element each.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint P = 16u;
+layout(constant_id = 1) const uint ORDER = 0u;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufPix { uint16_t pix[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufRows { uint16_t rows[]; };
+
+layout(push_constant) uniform PushConstants { uint gw; uint imgW; uint n; } pc;
+
+void main() {
+    uint K = 3u * P * P;
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n * K) return;
+    uint t = i / K, k = i - t * K;
+    uint c = k / (P * P), rem = k - c * P * P;
+    uint ky = rem / P, kx = rem - ky * P;
+    uint px, py;
+    if (ORDER == 1u) { px = t % pc.gw; py = t / pc.gw; }
+    else {
+        uint mw = pc.gw >> 1u, blk = t >> 2u, inner = t & 3u;
+        px = (blk % mw) * 2u + (inner & 1u); py = (blk / mw) * 2u + (inner >> 1u);
+    }
+    rows[i] = pix[((py * P + ky) * pc.imgW + px * P + kx) * 3u + c];
+}
