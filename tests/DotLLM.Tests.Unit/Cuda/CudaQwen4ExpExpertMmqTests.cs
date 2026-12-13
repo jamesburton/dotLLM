@@ -22,8 +22,9 @@ namespace DotLLM.Tests.Unit.Cuda;
 public sealed class CudaQwen4ExpExpertMmqTests(ITestOutputHelper output)
 {
     /// <summary>
-    /// Worst-row relL2 of the logits between the two arms. Both are approximations of the same F32 product (activations q8 per 32 vs F16), so this is a
-    /// rounding difference amplified through the layers; measured ZLUDA (dp4a emulation): see the PR. The mutant arms must exceed 10x this.
+    /// Mean-row relL2 of the logits between the two arms. Both approximate the same F32 product (activations q8 per 32 vs F16; routed experts and, since
+    /// the Q8_0 MMQ, the shared expert), so this is a rounding difference amplified through the layers. The mutant arms must exceed 10x it; the real
+    /// accuracy gate is the CPU-oracle comparison (the MMQ arm may not land further from the oracle than the widen arm).
     /// </summary>
     private const double OnOffRelL2 = 2e-2;
 
@@ -46,9 +47,14 @@ public sealed class CudaQwen4ExpExpertMmqTests(ITestOutputHelper output)
             CudaKernels.DisableMoeMmq = false;
             var on = Run(cuda, ids, pos, V, T);
             long ip1 = InPlace(gateUp, down), w1 = Widen(gateUp, down);
+            var sOn = CudaMoeFfn.ProjectionSnapshot();
             CudaKernels.DisableMoeMmq = true;
             var off = Run(cuda, ids, pos, V, T);
             long ip2 = InPlace(gateUp, down), w2 = Widen(gateUp, down);
+            // The fixtures' shared expert is Q8_0 (the 35B's type): in place in the MMQ arm, widened in the other.
+            long shOn = CudaMoeFfn.ProjectionCount(QuantizationType.Q8_0, CudaMoeFfn.ProjectionPath.InPlace, paths0) - CudaMoeFfn.ProjectionCount(QuantizationType.Q8_0, CudaMoeFfn.ProjectionPath.InPlace, sOn);
+            long shOnW = CudaMoeFfn.ProjectionCount(QuantizationType.Q8_0, CudaMoeFfn.ProjectionPath.Widen, paths0) - CudaMoeFfn.ProjectionCount(QuantizationType.Q8_0, CudaMoeFfn.ProjectionPath.Widen, sOn);
+            long shOffW = CudaMoeFfn.ProjectionCount(QuantizationType.Q8_0, CudaMoeFfn.ProjectionPath.Widen, sOn);
             CudaKernels.DisableMoeMmq = false;
             CudaKernels.TestMoeMmqMutant = mutant;
             float[] bad;
@@ -61,12 +67,16 @@ public sealed class CudaQwen4ExpExpertMmqTests(ITestOutputHelper output)
             Assert.Equal(0L, w1 - w0);
             Assert.True(w2 - w1 > 0, "the widen arm ran no widen projection");
             Assert.Equal(0L, ip2 - ip1);
+            output.WriteLine($"shared expert (Q8_0): on arm {shOn} in-place / {shOnW} widen; off arm {shOffW} widen");
+            Assert.True(shOn > 0 && shOnW == 0, "the shared expert did not read its Q8_0 blocks in place in the MMQ arm");
+            Assert.True(shOffW > 0, "the shared expert did not take the widen path in the off arm");
 
-            double onOff = WorstRelL2(on, off, V, T), mut = WorstRelL2(bad, off, V, T);
+            // Mean over rows: both arms approximate the same product, and one near-tie row whose routing flips owns any max-over-rows figure (#2311).
+            double onOff = MeanRelL2(on, off, V, T), mut = MeanRelL2(bad, off, V, T), onOffWorst = WorstRelL2(on, off, V, T);
             var cpu = new float[(long)T * V];
             using (var c = rig.Cpu.Forward(ids, pos, -1)) for (int r = 0; r < T; r++) Q4eCudaRig.Row(c, r).CopyTo(cpu, (long)r * V);
             double onCpu = MeanRelL2(on, cpu, V, T), offCpu = MeanRelL2(off, cpu, V, T);
-            output.WriteLine($"variant {variant}: worst-row logits relL2 MMQ vs widen {onOff:E3} (bound {OnOffRelL2:E0}); mutant {mutant} vs widen {mut:E3}; " +
+            output.WriteLine($"variant {variant}: mean-row logits relL2 MMQ vs widen {onOff:E3} (bound {OnOffRelL2:E0}; worst row {onOffWorst:E3}); mutant {mutant} vs widen {mut:E3}; " +
                              $"mean-row relL2 vs the CPU oracle: MMQ {onCpu:E3}, widen {offCpu:E3}");
             // The CPU oracle quantizes activations too (Q8_K / Q8_0 dots), so the MMQ must not land further from it than the widen path by more than noise.
             Assert.True(onCpu < 1.5 * offCpu + 1e-3, $"MMQ is further from the CPU oracle ({onCpu:E3}) than the widen path ({offCpu:E3})");
