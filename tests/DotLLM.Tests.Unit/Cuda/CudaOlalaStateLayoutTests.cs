@@ -88,9 +88,10 @@ public sealed class CudaOlalaStateLayoutTests
         Assert.Contains("CreateFromGguf", ex.Message, StringComparison.Ordinal);
     }
 
-    private static string FindKernelSource([System.Runtime.CompilerServices.CallerFilePath] string? here = null)
+    private static string FindKernelSource()
     {
-        for (var dir = new DirectoryInfo(Path.GetDirectoryName(here!)!); dir is not null; dir = dir.Parent)
+        // Walk up from the test binary, not [CallerFilePath]: CI's deterministic build rewrites source paths to "/_/".
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
         {
             string p = Path.Combine(dir.FullName, "native", "kernels", "olala.cu");
             if (File.Exists(p)) return p;

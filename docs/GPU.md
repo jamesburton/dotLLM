@@ -477,6 +477,13 @@ dotllm chat model.gguf --device gpu
 dotllm run model.gguf --prompt "Hello" --device cpu
 ```
 
+## Running GPU tests
+
+GPU tests (Vulkan and CUDA) refuse to run unless `DOTLLM_GPU_TESTS=1`, and that must only be set by a process
+holding the machine's GPU lock. Without it every test that reaches a device is reported as skipped before any native
+call is made. Use exact-class filters (`--filter "FullyQualifiedName~Namespace.ClassName."`), and check the summary shows a
+non-zero executed count. Full rules: [AGENTS.md](../AGENTS.md#gpu-tests-need-the-gpu-lock-dotllm_gpu_tests) (#2190).
+
 ## Prerequisites
 
 - **NVIDIA GPU**: Compute capability 6.1+ (Pascal and newer). Recommended: 7.0+ (Volta) for Tensor Core acceleration.

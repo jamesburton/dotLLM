@@ -1,0 +1,5 @@
+#version 450
+// Dense causal QSA flash attention (#2239 P1): F16 K/V (the default qwen4exp cache). Body: qsa_dense_flash.glsl.
+#define KV_F16 1
+#extension GL_GOOGLE_include_directive : require
+#include "qsa_dense_flash.glsl"

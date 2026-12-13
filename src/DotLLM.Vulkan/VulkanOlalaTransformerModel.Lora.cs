@@ -55,13 +55,29 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
     private VulkanDevice.Buffer? _loraTmp;
     private long _loraTmpBytes;
     private VulkanDevice.Buffer? _loraOnes;     // DownDeltaUnweighted mutant: routing weights of 1
-    private readonly Dictionary<(int Layer, string Kind), VulkanDevice.Buffer> _loraWrongSlots = new();
+    private readonly Dictionary<(int Layer, string Kind, int Chunk), VulkanDevice.Buffer> _loraWrongSlots = new();
+    private int _loraMaxRank;                                    // the largest site rank staged: sizes the stage-1 tmp (a site's own rank is LayerBuffers.Rank / PackedExperts.Rank, #2207)
+    private HashSet<(int Layer, string Site)> _loraZeroDense = new();   // dense sites at scale 0 keep the base kernels (bit-identical to no adapter)
+    private HashSet<(int Layer, string Kind)> _loraZeroExperts = new(); // routed-expert groups at scale 0 keep the fused base kernels
     private readonly RecurrentAdapterBinding _binding = new();
     private (string[] Up, string[] Down)? _expertNames;
 
-    private static readonly VulkanLoraAdapter.SitePolicy OlalaSites = new(
-        proj => OlalaLoraSites.Classify(proj) != OlalaLoraSites.SiteKind.None && !OlalaLoraSites.TryParseExpertSite(proj, out _, out _),
-        proj => OlalaLoraSites.TryParseExpertSite(proj, out int e, out bool up) ? (e, up ? "up" : "down") : null);
+    /// <summary>The site names this host's LoRA admission can accept (#2215; routed experts as the <c>.0</c> sample of <c>ffn_{up,down}_exps.{j}</c>): every <see cref="OlalaLoraSites"/> site.</summary>
+    internal static readonly string[] VulkanLoraSiteNames =
+    [
+        OlalaLoraSites.SsmIn, OlalaLoraSites.SsmInDyn, OlalaLoraSites.AttnOutput, OlalaLoraSites.AttnQ, OlalaLoraSites.AttnWaK, OlalaLoraSites.AttnWaV, OlalaLoraSites.AttnWbK,
+        OlalaLoraSites.AttnWbV, OlalaLoraSites.AttnShiftK, OlalaLoraSites.AttnShiftV, OlalaLoraSites.AttnLambda, OlalaLoraSites.AttnGate, OlalaLoraSites.Router,
+        OlalaLoraSites.LatentDown, OlalaLoraSites.LatentUp, OlalaLoraSites.SharedUp, OlalaLoraSites.SharedDown, OlalaLoraSites.ExpertUpPrefix + "0", OlalaLoraSites.ExpertDownPrefix + "0",
+    ];
+
+    /// <summary>True when <paramref name="proj"/> is an Olala LoRA site (any expert index).</summary>
+    internal static bool IsVulkanLoraSiteName(string proj) => OlalaLoraSites.Classify(proj) != OlalaLoraSites.SiteKind.None;
+
+    /// <summary>
+    /// This host's uploader contract (#2215): every dense site is staged as its own pair, the routed experts (<c>ffn_{up,down}_exps.{j}</c>) are packed per (layer, up / down).
+    /// What the host accepts is decided by <see cref="OlalaLoraSites.Validate"/> before the upload; the uploader has no name list of its own.
+    /// </summary>
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanOlalaTransformerModel), PackExperts: true, ExpertNaming: VulkanLoraAdapter.ExpertSiteNaming.Olala);
 
     /// <summary>Test seam (mutants), default none.</summary>
     internal VulkanOlalaLoraMutant LoraMutant { get; set; }
@@ -80,6 +96,9 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
 
     /// <summary>Device bytes of the staged adapter (factors, packed expert tables).</summary>
     internal long LoraDeviceBytes => _loraStaged?.DeviceBytes ?? 0;
+
+    /// <summary>Packed routed-expert buffers of the staged adapter (a group is one buffer unless it exceeds the device's storage-buffer range; test proof of the split).</summary>
+    internal int LoraPackedBuffers => _loraStaged?.PackedGroupCount ?? 0;
 
     /// <summary>Delta dispatches recorded since construction: dense-site stages, router stage 1, expert stages (proof hooks: the hooks ran).</summary>
     internal long LoraDenseDispatches { get; private set; }
@@ -125,7 +144,7 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
     {
         var fmt = FactorFormatOverride ?? VulkanLoraAdapter.FormatFromEnvironment();
         if (_loraStaged is { } cur && ReferenceEquals(cur.Source, adapter) && cur.Format == fmt) return;
-        var fresh = VulkanLoraAdapter.UploadAs(_device, adapter, fmt, packExperts: true, OlalaSites);
+        var fresh = VulkanLoraAdapter.UploadAs(_device, adapter, fmt, LoraSiteContract);
         // Every validated entry must have landed on the device: a dropped site would silently run the base projection.
         int uploaded = fresh.SiteCount, expected = 0, expertEntries = 0;
         foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)
@@ -135,14 +154,31 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
         int packedSlots = 0;
         for (int l = 0; l < _layers.Length; l++)
             foreach (string kind in new[] { "up", "down" })
-                if (fresh.GetExperts(l, kind) is { } pe) packedSlots += pe.Slots;
+                if (fresh.GetExperts(l, kind) is { } chunks) foreach (var pe in chunks) packedSlots += pe.Slots;
         if (uploaded != expected || packedSlots != expertEntries)
         {
             fresh.Dispose();
             throw new InvalidOperationException($"LoRA '{adapter.Name}': {uploaded} of {expected} dense sites and {packedSlots} of {expertEntries} expert sites reached the device; refusing to run a partial adapter.");
         }
+        // Per-site facts the forward consults (#2207): the largest rank (tmp sizing) and the sites / expert groups whose own scale is 0 (they keep the base kernels).
+        int maxRank = 1;
+        var zeroDense = new HashSet<(int, string)>();
+        var groupHasLive = new Dictionary<(int, string), bool>();
+        foreach (var (layer, proj, _, w) in adapter.EnumerateWeights()!)
+        {
+            maxRank = Math.Max(maxRank, adapter.RankFor(in w));
+            bool zero = adapter.ScaleFor(in w) == 0f;
+            if (OlalaLoraSites.TryParseExpertSite(proj, out _, out bool up))
+            {
+                var gk = (layer, up ? "up" : "down");
+                groupHasLive[gk] = groupHasLive.GetValueOrDefault(gk) || !zero;
+            }
+            else if (zero) zeroDense.Add((layer, proj));
+        }
+        var zeroGroups = new HashSet<(int, string)>(groupHasLive.Where(kv => !kv.Value).Select(kv => kv.Key));
         var old = _loraStaged;
         _loraStaged = fresh;
+        _loraMaxRank = maxRank; _loraZeroDense = zeroDense; _loraZeroExperts = zeroGroups;
         old?.Dispose();
         foreach (var b in _loraWrongSlots.Values) b.Dispose();
         _loraWrongSlots.Clear();
@@ -155,10 +191,10 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
     private void BeginLora(ILoraAdapter? adapter)
     {
         _loraOn = false;
-        if (adapter is null || adapter.Alpha / adapter.Rank == 0f) return;   // zero scale: no delta is recorded and every fused kernel stays (bit-identical to the base forward)
+        if (adapter is null || LoraScale.IsZero(adapter)) return;   // every site at scale 0: no delta is recorded and every fused kernel stays (bit-identical to the base forward)
         StageAdapter(adapter);
         int rows = _chunk * Math.Max(1, _topk);
-        long words = LoraTmpF32 ? _loraStaged!.Rank : (_loraStaged!.Rank + 1) / 2;
+        long words = LoraTmpF32 ? _loraMaxRank : (_loraMaxRank + 1) / 2;
         long need = Math.Max(16, (long)rows * words * 4);
         if (_loraTmp is null || _loraTmpBytes < need)
         {
@@ -196,60 +232,70 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
         lb = default;
         if (!_loraOn) return false;
         if (LoraMutant == VulkanOlalaLoraMutant.SkipSite && SiteMatches(site, LoraMutantSite)) return false;
+        if (_loraZeroDense.Contains((layer, site))) return false;   // this site's own scale is 0: the base kernel (per site, never the adapter-wide scale, #2207)
         if (_loraStaged!.Get(LoraLayerKey(layer), site) is not { } b) return false;
         if (b.InputDim != inDim || b.OutputDim != outDim) return false;   // WrongLayer onto a layer whose site has other dimensions: skip rather than read past the factors
         lb = b;
         return true;
     }
 
-    /// <summary>The packed expert factors of (<paramref name="layer"/>, up / down) when the active adapter targets any expert of it.</summary>
-    private bool TryLoraExperts(int layer, bool up, out VulkanLoraAdapter.PackedExperts pe, out VulkanDevice.Buffer slotOf)
+    /// <summary>
+    /// The packed expert buffers of (<paramref name="layer"/>, up / down) when the active adapter targets any expert of it: usually one, several when the group exceeds the device's
+    /// <c>maxStorageBufferRange</c> (each chunk has its own slot table, experts outside it are -1, so every routed row is touched by exactly one chunk).
+    /// </summary>
+    private bool TryLoraExperts(int layer, bool up, out (VulkanLoraAdapter.PackedExperts Pe, VulkanDevice.Buffer SlotOf)[] chunks)
     {
-        pe = default; slotOf = null!;
+        chunks = [];
         if (!_loraOn) return false;
         var names = _expertNames ??= OlalaLoraSites.ExpertSiteNames(_experts);
         if (LoraMutant == VulkanOlalaLoraMutant.SkipSite && SiteMatches(up ? names.Up[0] : names.Down[0], LoraMutantSite)) return false;
         int key = LoraLayerKey(layer);
         string kind = up ? "up" : "down";
-        if (_loraStaged!.GetExperts(key, kind) is not { } p) return false;
-        pe = p;
-        slotOf = p.SlotOf;
-        if (LoraMutant == VulkanOlalaLoraMutant.WrongExpert)
+        if (_loraZeroExperts.Contains((layer, kind))) return false;   // the whole group is at scale 0: the fused base kernels (#2207)
+        if (_loraStaged!.GetExperts(key, kind) is not { } staged) return false;
+        chunks = new (VulkanLoraAdapter.PackedExperts, VulkanDevice.Buffer)[staged.Length];
+        for (int c = 0; c < staged.Length; c++)
         {
-            if (!_loraWrongSlots.TryGetValue((key, kind), out var wrong))
+            var p = staged[c];
+            var slotOf = p.SlotOf;
+            if (LoraMutant == VulkanOlalaLoraMutant.WrongExpert)
             {
-                int n = p.NumExperts > 0 ? _experts : 0;
-                var host = new int[Math.Max(1, n)];
-                for (int e = 0; e < n; e++) { int src = (e + 1) % n; host[e] = src < p.NumExperts ? p.HostSlotOf![src] : -1; }
-                wrong = _device.AllocateDeviceLocal(host.Length * sizeof(int));
-                using (var staging = _device.Allocate(host.Length * sizeof(int)))
-                    _device.UploadToDeviceLocal(System.Runtime.InteropServices.MemoryMarshal.AsBytes(host.AsSpan()), staging, wrong);
-                _loraWrongSlots[(key, kind)] = wrong;
+                if (!_loraWrongSlots.TryGetValue((key, kind, c), out var wrong))
+                {
+                    int n = p.NumExperts > 0 ? _experts : 0;
+                    var host = new int[Math.Max(1, n)];
+                    for (int e = 0; e < n; e++) { int src = (e + 1) % n; host[e] = src < p.NumExperts ? p.HostSlotOf![src] : -1; }
+                    wrong = _device.AllocateDeviceLocal(host.Length * sizeof(int));
+                    using (var staging = _device.Allocate(host.Length * sizeof(int)))
+                        _device.UploadToDeviceLocal(System.Runtime.InteropServices.MemoryMarshal.AsBytes(host.AsSpan()), staging, wrong);
+                    _loraWrongSlots[(key, kind, c)] = wrong;
+                }
+                slotOf = wrong;
+                p = p with { NumExperts = _experts };
             }
-            slotOf = wrong;
-            pe = pe with { NumExperts = _experts };
+            chunks[c] = (p, slotOf);
         }
         return true;
     }
 
-    private uint RankGroups => (uint)((_loraStaged!.Rank + 7) / 8);
+    private static uint RankGroups(int rank) => (uint)((rank + 7) / 8);
 
     /// <summary>Stage 1, <c>tmp[rows, rank] = B x</c>; <paramref name="mode"/> 0 dense, 1 expert up input (x row = p / topk), 2 expert down input (x row = p).</summary>
-    private void LoraStage1(VulkanDevice.Buffer x, VulkanDevice.Buffer b, int rows, int inDim, int mode, VulkanDevice.Buffer? sel = null, VulkanDevice.Buffer? slotOf = null, int numExperts = 0)
+    private void LoraStage1(VulkanDevice.Buffer x, VulkanDevice.Buffer b, int rank, int rows, int inDim, int mode, VulkanDevice.Buffer? sel = null, VulkanDevice.Buffer? slotOf = null, int numExperts = 0)
     {
         uint tmpF32 = LoraTmpF32 ? 1u : 0u;
         var k = Kernel($"lorab|{mode}|{tmpF32}", "olala_lora_b", 5, 6, tmpF32, (uint)mode);
-        Run(k, 1u << 2, [(uint)inDim, (uint)_loraStaged!.Rank, (uint)rows, (uint)_topk, (uint)numExperts, (uint)LoraFmt], RankGroups, (uint)rows, 1,
+        Run(k, 1u << 2, [(uint)inDim, (uint)rank, (uint)rows, (uint)_topk, (uint)numExperts, (uint)LoraFmt], RankGroups(rank), (uint)rows, 1,
             x, b, _loraTmp!, sel ?? _dummy, slotOf ?? _dummy);
     }
 
     /// <summary>Stage 2, the delta into the stored output <paramref name="y"/>; <paramref name="mode"/> 0 dense, 1 expert rows, 2 expert routing-weighted per token; <paramref name="epi"/> 1 = ReLU^2.</summary>
-    private void LoraStage2(VulkanDevice.Buffer a, VulkanDevice.Buffer y, int rows, int outDim, int mode, int epi, VulkanDevice.Buffer? sel = null, VulkanDevice.Buffer? slotOf = null,
+    private void LoraStage2(VulkanDevice.Buffer a, VulkanDevice.Buffer y, int rank, int rows, int outDim, int mode, int epi, VulkanDevice.Buffer? sel = null, VulkanDevice.Buffer? slotOf = null,
                             VulkanDevice.Buffer? selW = null, int numExperts = 0)
     {
         uint tmpF32 = LoraTmpF32 ? 1u : 0u;
         var k = Kernel($"loraa|{mode}|{epi}|{tmpF32}", "olala_lora_a", 6, 6, tmpF32, (uint)mode, (uint)epi);
-        Run(k, 1u << 2, [(uint)outDim, (uint)_loraStaged!.Rank, (uint)rows, (uint)_topk, (uint)numExperts, (uint)LoraFmt], (uint)((outDim + 63) / 64), (uint)rows, 1,
+        Run(k, 1u << 2, [(uint)outDim, (uint)rank, (uint)rows, (uint)_topk, (uint)numExperts, (uint)LoraFmt], (uint)((outDim + 63) / 64), (uint)rows, 1,
             _loraTmp!, a, y, sel ?? _dummy, slotOf ?? _dummy, selW ?? _dummy);
     }
 
@@ -257,8 +303,8 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
     private bool LoraDense(int layer, string site, Mat w, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int T, int epi = 0)
     {
         if (!TryLoraSite(layer, site, w.In, w.Out, out var lb)) return false;
-        LoraStage1(x, lb.B, T, w.In, 0);
-        LoraStage2(lb.A, y, T, w.Out, 0, epi);
+        LoraStage1(x, lb.B, lb.Rank, T, w.In, 0);
+        LoraStage2(lb.A, y, lb.Rank, T, w.Out, 0, epi);
         LoraDenseDispatches += 2;
         return true;
     }

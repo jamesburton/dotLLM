@@ -23,9 +23,8 @@ namespace DotLLM.Vulkan.Kernels;
 /// per delta site.
 /// </para>
 /// <para>
-/// Bounded to <see cref="MaxRank"/> = 32 — covers the common PEFT defaults
-/// (4 / 8 / 16) and every TinyLlama / Llama-3 adapter checked in. Callers
-/// route ranks &gt; 32 through the un-fused path.
+/// Any rank (#2143): the B stage runs one workgroup per <c>(r, t)</c> and the A stage loops
+/// over the rank, so neither shader has a static rank limit.
 /// </para>
 /// <para>
 /// <c>B</c> is expected to be pre-scaled by <c>alpha / rank</c> at upload
@@ -35,9 +34,6 @@ namespace DotLLM.Vulkan.Kernels;
 /// </remarks>
 public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
 {
-    /// <summary>Maximum LoRA rank the fused shader supports.</summary>
-    public const int MaxRank = 32;
-
     private const int WorkgroupTile = 64;
 
     /// <summary>Factor storage: -1 = F32 (the original shaders), 0 = F16, 1 = BF16 (the <c>_w16</c> shaders, issue #2097; F32 accumulate either way).</summary>
@@ -198,9 +194,6 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
         if (inputDim <= 0) throw new ArgumentOutOfRangeException(nameof(inputDim));
         if (outputDim <= 0) throw new ArgumentOutOfRangeException(nameof(outputDim));
         if (rank <= 0) throw new ArgumentOutOfRangeException(nameof(rank));
-        if (rank > MaxRank)
-            throw new ArgumentOutOfRangeException(
-                nameof(rank), $"Rank {rank} exceeds fused-shader cap {MaxRank}; route through the un-fused path.");
 
         long xBytes = (long)seqLen * inputDim * sizeof(float);
         long bBytes = (long)rank * inputDim * WeightBytes;

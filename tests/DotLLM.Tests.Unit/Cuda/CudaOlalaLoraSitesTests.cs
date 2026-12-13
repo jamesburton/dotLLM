@@ -185,9 +185,10 @@ public sealed unsafe class CudaOlalaLoraSitesTests
         }
     }
 
-    private static string FindRoot([System.Runtime.CompilerServices.CallerFilePath] string? here = null)
+    private static string FindRoot()
     {
-        for (var dir = new DirectoryInfo(Path.GetDirectoryName(here!)!); dir is not null; dir = dir.Parent)
+        // Walk up from the test binary, not [CallerFilePath]: CI's deterministic build rewrites source paths to "/_/".
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
             if (File.Exists(Path.Combine(dir.FullName, "native", "kernels", "olala.cu"))) return dir.FullName;
         throw new FileNotFoundException("native/kernels/olala.cu");
     }

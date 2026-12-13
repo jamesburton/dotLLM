@@ -672,12 +672,12 @@ public sealed unsafe partial class VulkanOlalaTransformerModel : IModel
         if (TryLoraSite(l.Index, OlalaLoraSites.Router, _hidden, _experts, out var router))
         {
             // the delta joins the F32 logit inside the route kernel (before the sigmoid, the selection bias and the top-k); the logit is never stored
-            LoraStage1(_res, router.B, T, _hidden, 0);
+            LoraStage1(_res, router.B, router.Rank, T, _hidden, 0);
             LoraRouterDispatches++;
             uint tmpF32 = LoraTmpF32 ? 1u : 0u;
             var routeL = Kernel($"lorarouter|{tmpF32}", "olala_moe_route_lora", 7, 7, tmpF32);
             Run(routeL, (1u << 3) | (1u << 4),
-                [(uint)_hidden, (uint)_experts, (uint)_topk, F(_o.ExpertWeightsScale), (uint)_loraStaged!.Rank, (uint)LoraFmt,
+                [(uint)_hidden, (uint)_experts, (uint)_topk, F(_o.ExpertWeightsScale), (uint)router.Rank, (uint)LoraFmt,
                  LoraMutant == VulkanOlalaLoraMutant.RouterDeltaAfterTopK ? 1u : 0u],
                 (uint)T, 1, 1, l.RouterW, _res, l.ExpertBias, _sel, _selW, _loraTmp!, router.A);
         }
@@ -692,7 +692,7 @@ public sealed unsafe partial class VulkanOlalaTransformerModel : IModel
         Gemv(l.LatentDown, _res, _x0, T); LoraDense(l.Index, OlalaLoraSites.LatentDown, l.LatentDown, _res, _x0, T); Sp("moe latent_down");
 
         int rows = T * _topk;
-        bool upLora = TryLoraExperts(l.Index, up: true, out var upPe, out var upSlots);
+        bool upLora = TryLoraExperts(l.Index, up: true, out var upChunks);
         bool upAfterAct = LoraMutant == VulkanOlalaLoraMutant.UpDeltaAfterActivation;
         bool preact = upLora && !upAfterAct;
         var up = preact
@@ -702,20 +702,28 @@ public sealed unsafe partial class VulkanOlalaTransformerModel : IModel
         if (upLora)
         {
             // + delta, then ReLU^2 of EVERY (token, slot) row: the pre-activation up ran without it (the mutant adds the delta after the fused ReLU^2 instead)
-            LoraStage1(_x0, upPe.B, rows, _lat, 1, _sel, upSlots, upPe.NumExperts);
-            LoraStage2(upPe.A, _h, rows, _ff, 1, upAfterAct ? 0 : 1, _sel, upSlots, null, upPe.NumExperts);
-            LoraExpertDispatches += 2;
+            // ReLU^2 is applied to every row by stage 2, so with a split group it runs once, in the LAST chunk, after every chunk's delta has joined
+            for (int c = 0; c < upChunks.Length; c++)
+            {
+                var (pe, slotOf) = upChunks[c];
+                LoraStage1(_x0, pe.B, pe.Rank, rows, _lat, 1, _sel, slotOf, pe.NumExperts);
+                LoraStage2(pe.A, _h, pe.Rank, rows, _ff, 1, upAfterAct || c < upChunks.Length - 1 ? 0 : 1, _sel, slotOf, null, pe.NumExperts);
+                LoraExpertDispatches += 2;
+            }
         }
         Sp("moe up_exps");
         var down = Kernel("moedown|" + Wt(l.DownExps.Qt), "olala_moe_down_" + Wt(l.DownExps.Qt), 5, 3);
         Run(down, 1u << 2, [(uint)_lat, (uint)_ff, (uint)_topk], (uint)_lat, (uint)T, 1, l.DownExps.Buf, _h, _routedLat, _sel, _selW);
-        if (TryLoraExperts(l.Index, up: false, out var downPe, out var downSlots))
+        if (TryLoraExperts(l.Index, up: false, out var downChunks))
         {
             // per (token, slot) B h, then per token the routing-weighted sum of A tmp over the adapted slots
-            LoraStage1(_h, downPe.B, rows, _ff, 2, _sel, downSlots, downPe.NumExperts);
             var w = LoraMutant == VulkanOlalaLoraMutant.DownDeltaUnweighted ? OnesSelW() : _selW;
-            LoraStage2(downPe.A, _routedLat, T, _lat, 2, 0, _sel, downSlots, w, downPe.NumExperts);
-            LoraExpertDispatches += 2;
+            foreach (var (pe, slotOf) in downChunks)
+            {
+                LoraStage1(_h, pe.B, pe.Rank, rows, _ff, 2, _sel, slotOf, pe.NumExperts);
+                LoraStage2(pe.A, _routedLat, pe.Rank, T, _lat, 2, 0, _sel, slotOf, w, pe.NumExperts);
+                LoraExpertDispatches += 2;
+            }
         }
         Sp("moe down_exps");
         Gemv(l.LatentUp, _routedLat, _routed, T); LoraDense(l.Index, OlalaLoraSites.LatentUp, l.LatentUp, _routedLat, _routed, T); Sp("moe latent_up");

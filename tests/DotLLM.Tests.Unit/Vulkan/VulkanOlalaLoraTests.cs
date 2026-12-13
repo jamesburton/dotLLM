@@ -170,6 +170,96 @@ public sealed unsafe class VulkanOlalaLoraTests
                        + $"per layer: base M 13 / V 22 expected, adapter adds {(h.Dispatches - b.Dispatches) / (double)steps / layers:F1} on average");
     }
 
+    /// <summary>
+    /// #2207: every site runs at ITS OWN rank and scale (a PEFT <c>rank_pattern</c> / <c>alpha_pattern</c> adapter): ranks 1, 2, 3, 5 and 8 (below, off and at the stage-1 rank tile), scales 0.5 / the
+    /// default / 2 / 0.25, routed experts of one group at different ranks (packed at the group maximum, zero-padded). Oracle: the same per-site factors merged into the weights. The effect must be well above
+    /// <see cref="MinEffect"/> so the comparison can fail.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PerSiteRankAndScale_HookMatchesMerged(bool f32Act)
+    {
+        SkipUnlessGpu();
+        using var f = GgufFile.Open(Fx.BasePath());
+        var cfg = Fx.Config(f);
+        using var ad = Fx.Build(cfg, Fx.Group("*"), rank: 8, alpha: 8f, perSite: Fx.MixedRankAndScale());
+        using var dev = VulkanDevice.Create();
+        var b = GoFile(dev, Fx.BasePath(), f32Act);
+        var h = GoFile(dev, Fx.BasePath(), f32Act, ad);
+        var m = Merged(dev, f, ad, f32Act);
+        float err = AssertHookMatchesMerged($"per-site rank/scale [{Arm(f32Act)}]", h, m, b, cfg.Olala!.ExpertUsedCount);
+        float effect = Fx.MaxAbs(h.Logits, b.Logits);
+        Assert.True(effect > 10 * MinEffect, $"the per-site adapter's effect {effect:E3} is not well above the threshold {MinEffect:E1}");
+        Assert.True(h.Dense > 0 && h.Router > 0 && h.Expert > 0, "a delta stage was not recorded");
+        _out.WriteLine($"[{Arm(f32Act)}] per-site rank/scale: err {err:E3}, effect {effect:E3}");
+    }
+
+    /// <summary>
+    /// #2207 (the Olala CUDA regression, d2259004f): a site, or a routed-expert group, at its OWN scale 0 keeps the base kernels, exactly as if it were not in the adapter. The router, shared up and routed up have
+    /// fused base kernels that an adapted site replaces by delta-input / pre-activation variants (different rounding), so the adapter-wide scale cannot decide this: the adapter below has a live default scale and
+    /// zeroes those sites one by one. Bit-identical to the same adapter without them, and with the same dispatch count.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SitesAtScaleZero_KeepTheBaseKernels_BitIdenticalToTheSitesOmitted(bool f32Act)
+    {
+        SkipUnlessGpu();
+        using var f = GgufFile.Open(Fx.BasePath());
+        var cfg = Fx.Config(f);
+        static bool Zeroed(int l, string s) => s is "ffn_gate_inp" or "ffn_up_shexp" or "attn_q" || s.StartsWith("ffn_up_exps.", StringComparison.Ordinal);
+        using var withZero = Fx.Build(cfg, Fx.Group("*"), rank: 8, alpha: 8f, perSite: Fx.MixedRankAndScale(Zeroed));
+        using var omitted = Fx.Build(cfg, (l, s) => !Zeroed(l, s), rank: 8, alpha: 8f, perSite: Fx.MixedRankAndScale());
+        using var dev = VulkanDevice.Create();
+        using var model = Load(dev, f, f32Act);
+        var b = Go(model, null);
+        var z = Go(model, withZero);
+        var o = Go(model, omitted);
+        float effect = Fx.MaxAbs(z.Logits, b.Logits);
+        _out.WriteLine($"[{Arm(f32Act)}] dispatches base {b.Dispatches}, zeroed {z.Dispatches} (router {z.Router}, dense {z.Dense}, expert {z.Expert}), omitted {o.Dispatches} (router {o.Router}, dense {o.Dense}, expert {o.Expert}); effect of the live sites {effect:E3}");
+        Assert.True(effect > 10 * MinEffect, $"the live sites must still move the logits well above the threshold (effect {effect:E3})");
+        Assert.True(z.Logits.AsSpan().SequenceEqual(o.Logits), "a site at scale 0 is not bit-identical to the site omitted: it left the fused base kernel");
+        Assert.Equal(o.Dispatches, z.Dispatches);
+        Assert.Equal(0, z.Router);   // the router at scale 0 runs olala_moe_route, not the delta-input variant
+        Assert.Equal(o.Expert, z.Expert);
+    }
+
+    /// <summary>
+    /// A routed-expert group larger than the device's <c>maxStorageBufferRange</c> splits into several packed buffers, each with its own slot table (#2143): the forward must dispatch every chunk, and the ReLU^2 of the
+    /// routed up must run once, after every chunk's delta. The range is forced down so the 8 experts of a group take 4 buffers. F32 activations: the split must agree with the unsplit hook to the summation order
+    /// of the routing-weighted down sum (the up rows are bit-identical).
+    /// </summary>
+    [SkippableFact]
+    public void SplitExpertGroups_MatchTheUnsplitHook()
+    {
+        SkipUnlessGpu();
+        using var f = GgufFile.Open(Fx.BasePath());
+        var cfg = Fx.Config(f);
+        const int rank = 4;
+        using var ad = Fx.Build(cfg, (l, s) => OlalaLoraSites.TryParseExpertSite(s, out _, out _), rank: rank, alpha: 8f);
+        using var dev = VulkanDevice.Create();
+        var o = cfg.Olala!;
+        long perSlot = (long)rank * Math.Max(o.MoeLatentSize, o.ExpertFfLength) * sizeof(ushort);   // F16 factors
+        var b = GoFile(dev, Fx.BasePath(), true);
+        var whole = GoFile(dev, Fx.BasePath(), true, ad);
+        VulkanLoraAdapter.PackedRangeOverride = (ulong)(2 * perSlot + 4);   // two experts per packed buffer
+        try
+        {
+            using var m = Load(dev, f, true);
+            m.LoraTmpF32Override = true;
+            var split = Go(m, ad);
+            Assert.Equal(cfg.NumLayers * 2 * (o.ExpertCount / 2), m.LoraPackedBuffers);   // 4 buffers per (layer, up / down)
+            float err = Fx.MaxAbs(split.Logits, whole.Logits), effect = Fx.MaxAbs(whole.Logits, b.Logits);
+            _out.WriteLine($"split into {m.LoraPackedBuffers} buffers: max|split - whole| {err:E3}, effect {effect:E3}, dispatches {split.Dispatches} vs {whole.Dispatches}");
+            Assert.True(effect > 10 * MinEffect, $"effect {effect:E3}");
+            Assert.True(split.Expert > whole.Expert, "the split run did not dispatch more than one chunk per group");
+            Assert.True(err <= 1e-3f * effect, $"split vs whole {err:E3} exceeds 1e-3 of the effect {effect:E3}");
+            Assert.Equal(0, SelectionDiffs(split.Sel, whole.Sel, o.ExpertUsedCount));
+        }
+        finally { VulkanLoraAdapter.PackedRangeOverride = null; }
+    }
+
     [SkippableFact]
     public void TmpF32OptOut_MatchesMerged_AndTheBf16TmpCostIsPrinted()
     {

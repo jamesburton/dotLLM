@@ -409,6 +409,15 @@ internal sealed class JinjaEvaluator
         var input = EvalExpr(expr.Input);
         var raw = expr.Args.Select(a => a is KwArgExpr kw ? new FilterKwArg(kw.Name, EvalExpr(kw.Value)) : EvalExpr(a)).ToList();
 
+        // sort(reverse=false, case_sensitive=false, attribute=None): Qwen4-35B-A3B's template orders tool results with `| sort(attribute='position')` (#2229).
+        if (expr.FilterName == "sort")
+        {
+            var kw = raw.OfType<FilterKwArg>().ToDictionary(k => k.Name, k => k.Value);
+            var pos = raw.Where(a => a is not FilterKwArg).ToList();
+            object? Arg(string name, int index) => kw.TryGetValue(name, out var v) ? v : index < pos.Count ? pos[index] : null;
+            return SortFilter(input, IsTruthy(Arg("reverse", 0)), IsTruthy(Arg("case_sensitive", 1)), Arg("attribute", 2));
+        }
+
         // tojson / dictsort read keyword arguments (HF's `tojson(sort_keys=true, separators=(",", ":"))`, `dictsort(case_sensitive=true)`).
         if (raw.Any(a => a is FilterKwArg))
         {
@@ -427,6 +436,27 @@ internal sealed class JinjaEvaluator
             return filter(input, args);
 
         throw new JinjaException($"Unknown filter: {expr.FilterName}");
+    }
+
+    /// <summary>Jinja's <c>sort</c>: a stable ordering of an iterable, optionally by a (dotted) attribute / dict key; strings compare case-insensitively unless <paramref name="caseSensitive"/>.</summary>
+    private object? SortFilter(object? input, bool reverse, bool caseSensitive, object? attribute)
+    {
+        if (input is not System.Collections.IEnumerable seq || input is string) throw new JinjaException("sort expects a list");
+        object? Key(object? item)
+        {
+            if (attribute is not null)
+                foreach (string part in Stringify(attribute).Split('.'))
+                    item = item is Dictionary<string, object?> d && d.TryGetValue(part, out var v) ? v : Undefined;
+            return !caseSensitive && item is string str ? str.ToLowerInvariant() : item;
+        }
+        var items = seq.Cast<object?>().Select((v, i) => (Value: v, Key: Key(v), Index: i)).ToList();
+        items.Sort((a, b) =>
+        {
+            int c = Compare(a.Key, b.Key);
+            if (reverse) c = -c;
+            return c != 0 ? c : a.Index.CompareTo(b.Index);   // List.Sort is unstable: break ties by the original position
+        });
+        return items.Select(t => t.Value).ToList();
     }
 
     private object? EvalFunctionCall(FunctionCallExpr expr)

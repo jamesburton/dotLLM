@@ -161,6 +161,45 @@ public sealed unsafe class OlalaLoraTests : IDisposable
         for (int i = 0; i < b.Length; i++) Assert.Equal(b[i], again[i]);
     }
 
+    /// <summary>
+    /// #2207: every site runs at ITS OWN rank and scale (a PEFT <c>rank_pattern</c> / <c>alpha_pattern</c> adapter), against the merged oracle built from the same per-site factors. The effect is
+    /// asserted well above the threshold, and the per-site configuration is shown to be observable: the same factors read at the adapter-wide scale (what a host that ignored
+    /// <c>ScaleFor</c> would compute) land far from the per-site result.
+    /// </summary>
+    [Fact]
+    public void PerSiteRankAndScale_MatchTheMergedOracle_AndTheScaleIsObservable()
+    {
+        var model = Model();
+        using var ad = F.Adapter("mixed", F.AllSites(), amp: 0.2f, rank: 8, perSite: F.MixedRankAndScale());
+        var oracle = Model(ad);
+        float[] b = Run(model, null), a = Run(model, ad), o = Run(oracle, null);
+        float effect = MaxDiff(a, b), err = MaxDiff(a, o);
+        // The adapter-wide misreading of the SCALE: the very same factors (same per-site ranks, so the same random draws) with every site at the default alpha / rank.
+        var mixed = F.MixedRankAndScale();
+        using var wide = F.Adapter("wide", F.AllSites(), amp: 0.2f, rank: 8, perSite: (l, p) => (mixed(l, p).Rank, float.NaN));
+        float misread = MaxDiff(Run(model, wide), a);
+        _output.WriteLine($"per-site rank/scale: effect {effect:G4}, runtime-vs-merged {err:G3}, adapter-wide-scale misreading differs by {misread:G4}");
+        Assert.True(effect > 100 * MinEffect, $"the per-site adapter must move the logits well above the threshold (effect {effect})");
+        Assert.True(err < Tol, $"runtime LoRA differs from the per-site merged oracle by {err}");
+        Assert.True(misread > 100 * Tol, $"the per-site configuration is not observable (adapter-wide scale reading differs by only {misread})");
+    }
+
+    /// <summary>
+    /// #2207: a site (or expert group) at scale 0 behaves exactly as if it were not in the adapter. The router, shared up and routed up sites have fused / split base paths on the GPU hosts; here the
+    /// CPU host pins the contract: an adapter carrying those sites at scale 0 is bit-identical to the same adapter without them, and a live site beside them still moves the logits.
+    /// </summary>
+    [Fact]
+    public void SitesAtScaleZero_AreBitIdenticalToTheSitesOmitted()
+    {
+        var model = Model();
+        static bool Zeroed(int l, string p) => p is "ffn_gate_inp" or "ffn_up_shexp" || p.StartsWith("ffn_up_exps.", StringComparison.Ordinal);
+        using var withZero = F.Adapter("z", F.AllSites(), amp: 0.2f, rank: 8, perSite: F.MixedRankAndScale(Zeroed));
+        using var omitted = F.Adapter("o", F.AllSites().Where(s => !Zeroed(s.Item1, s.Item2)), amp: 0.2f, rank: 8, perSite: F.MixedRankAndScale());
+        float[] z = Run(model, withZero), o = Run(model, omitted), b = Run(model, null);
+        for (int i = 0; i < z.Length; i++) Assert.Equal(o[i], z[i]);
+        Assert.True(MaxDiff(z, b) > 100 * MinEffect, "the live sites must still move the logits");
+    }
+
     public static IEnumerable<object[]> Mutants()
     {
         foreach (string g in new[] { "attn_output", "ssm_in", "ssm_in_dyn", "attn_q", "attn_wa_k", "attn_wa_v", "attn_wb_k", "attn_wb_v", "attn_shift_k", "attn_shift_v", "attn_lambda", "attn_gate",

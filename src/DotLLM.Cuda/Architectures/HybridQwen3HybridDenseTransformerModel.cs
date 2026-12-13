@@ -53,8 +53,9 @@ namespace DotLLM.Cuda.Architectures;
 /// device memory is touched.
 /// </para>
 /// <para>
-/// <b>Not yet supported through this split:</b> LoRA adapters and Multi-Token Prediction (MTP) —
-/// both out of scope for #291. A model with an MTP head loads fine (the tail simply never resolves
+/// <b>LoRA (#2143):</b> a runtime adapter is applied on both halves (GPU head: F16 factors staged on the device; CPU tail: host factors through a slice-local layer
+/// window). <b>Not yet supported through this split:</b> Multi-Token Prediction (MTP) —
+/// out of scope for #291. A model with an MTP head loads fine (the tail simply never resolves
 /// the trailing MTP block), but <see cref="IModel.SupportsMtp"/> reports <see langword="false"/>
 /// for the split composition regardless of the checkpoint.
 /// </para>
@@ -171,17 +172,63 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
         => Forward(tokenIds, positions, deviceId, kvCache: null);
 
     /// <inheritdoc/>
-    /// <remarks>The CPU tail of the partial-offload split has no LoRA path (its layer indices are slice-local): a non-null adapter is refused, never dropped (#2097).</remarks>
-    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter)
-        => adapter is null
-            ? Forward(tokenIds, positions, deviceId, kvCache)
-            : throw new NotSupportedException("A LoRA adapter is not supported on a GPU/CPU partial-offload split of the Qwen3.5 hybrid; run the model entirely on one device.");
+    public bool SupportsRuntimeLora => true;
+
+    // The two halves see the adapter through layer windows: the GPU head owns global layers [0, N) (factors staged on the GPU as F16), the CPU tail owns [N, L)
+    // with SLICE-LOCAL indices (factors read from host memory). One adapter, applied on whichever device runs each layer, no copies (#2143).
+    // Windows and the admission verdict are cached per adapter in a weak table: thread-safe, admission (request threads) never writes forward state, and a forward
+    // under adapter A keeps A's head window instance however many adapters are admitted meanwhile (the head stages and graph-captures by window identity).
+    private DotLLM.Core.Lora.LoraLayerWindows? _loraWindows;
+    private DotLLM.Core.Lora.LoraLayerWindows LoraWindows => Volatile.Read(ref _loraWindows) ?? InitLoraWindows();   // no delegate per access
+
+    private DotLLM.Core.Lora.LoraLayerWindows InitLoraWindows()
+    {
+        Interlocked.CompareExchange(ref _loraWindows, new DotLLM.Core.Lora.LoraLayerWindows(0, _numGpuLayers, Config.NumLayers), null);
+        return _loraWindows!;
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>#2143: hands each adapter the registry released (watched by root when it was admitted) to this host's release, which queues the free of every device copy of
+    /// it (any view) for that device's forward thread; the copies go at the device's next adapter forward. Also runs at every admission. Thread-safe.</remarks>
+    public void DrainReleasedLoraAdapters()
+    {
+        if (LoraWindows.HasReleased) LoraWindows.DrainReleased(ReleaseAdapter);
+    }
 
     /// <inheritdoc/>
     /// <remarks>
-    /// Runs the GPU head (embedding + GPU-resident layers, <see cref="CudaQwen3HybridDenseTransformerModel.ForwardHead"/>),
+    /// Refuses an adapter site on either device that has no hook or a wrong shape, before any compute (neither half has run, so no state is half-advanced).
+    /// Read-only and cached per adapter (a decode step pays one table lookup).
+    /// </remarks>
+    public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
+    {
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(HybridQwen3HybridDenseTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
+        DrainReleasedLoraAdapters();   // #2143: adapters the registry released since (LoraAdapterLifetime); queues the frees only, so any thread
+        if (LoraWindows.IsAdmitted(adapter)) return;   // the decode hot path: one table lookup
+        LoraWindows.Admit(adapter, w =>
+        {
+            _headModel.ValidateHeadAdapter(w[0]);
+            _tailModel.ValidateTailAdapter(w[1]);
+        });
+    }
+
+    /// <summary>
+    /// Frees the GPU head's staged factors of <paramref name="adapter"/> (or any view of it) at the head's next adapter forward (#2143); the CPU tail reads the host
+    /// factors in place and holds no copy. Called through <see cref="DotLLM.Core.Lora.LoraLayerWindows.DrainReleased"/> when the registry releases the adapter. Any thread.
+    /// </summary>
+    /// <param name="adapter">The released adapter.</param>
+    internal void ReleaseAdapter(DotLLM.Core.Lora.ILoraAdapter adapter) => _headModel.ReleaseAdapter(adapter);
+
+    /// <inheritdoc/>
+    /// <remarks>Applies the adapter on both halves (see <see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?)"/>): GPU head layers with F16 factors staged on the device, CPU tail layers with the host factors.</remarks>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter)
+        => ForwardSplit(tokenIds, positions, deviceId, kvCache, adapter);
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Runs the GPU head (embedding + GPU-resident layers, <c>CudaQwen3HybridDenseTransformerModel.ForwardHead</c>),
     /// D2H-transfers the resulting <c>[seqLen, hiddenSize]</c> F32 boundary hidden state, then feeds
-    /// it into the CPU tail (<see cref="Qwen3HybridDenseTransformerModel.ForwardFromHiddenState"/>),
+    /// it into the CPU tail (<c>Qwen3HybridDenseTransformerModel.ForwardFromHiddenState</c>),
     /// which runs its own layers plus the final norm + lm_head. Both halves use their own
     /// model-owned default GDN state when <paramref name="kvCache"/> carries no explicit per-sequence
     /// GDN container — same single-sequence convention <see cref="Qwen3HybridDenseTransformerModel"/>'s
@@ -190,7 +237,18 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
     /// </remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache)
+        => ForwardSplit(tokenIds, positions, deviceId, kvCache, adapter: null);
+
+    private ITensor ForwardSplit(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
+                           int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter)
     {
+        DotLLM.Core.Lora.ILoraAdapter? headAdapter = null, tailAdapter = null;
+        if (adapter is not null)
+        {
+            RequireAdapterAcceptable(adapter);   // both halves, before the head advances any state
+            var w = LoraWindows.Applied(adapter);   // null where the adapter has no entry on a half's layers: that half runs its base path
+            (headAdapter, tailAdapter) = (w[0], w[1]);
+        }
         var split = kvCache as Qwen3HybridDenseSplitKvCache;
         if (kvCache is not null && split is null)
             throw new ArgumentException(
@@ -202,14 +260,14 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
         if (kvCache is null && positions.Length > 0 && positions[0] == 0)
             ResetSequenceState();
 
-        ITensor boundaryHidden = _headModel.ForwardHead(tokenIds, positions, split?.GpuHandle);
+        ITensor boundaryHidden = _headModel.ForwardHead(tokenIds, positions, split?.GpuHandle, headAdapter);
         try
         {
             unsafe
             {
                 var hiddenSpan = new ReadOnlySpan<float>((void*)boundaryHidden.DataPointer,
                     (int)boundaryHidden.ElementCount);
-                return _tailModel.ForwardFromHiddenState(hiddenSpan, positions, deviceId, split?.CpuCache, gdnState: null);
+                return _tailModel.ForwardFromHiddenState(hiddenSpan, positions, deviceId, split?.CpuCache, gdnState: null, tailAdapter);
             }
         }
         finally

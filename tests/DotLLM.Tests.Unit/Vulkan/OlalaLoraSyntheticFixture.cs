@@ -75,7 +75,9 @@ internal static unsafe class OlalaLoraSyntheticFixture
     };
 
     /// <summary>A deterministic adapter over the selected sites. Factors are uniform in +-<paramref name="mag"/>, rounded to F16-exact values.</summary>
-    public static LoraAdapter Build(ModelConfig cfg, Func<int, string, bool> include, int rank = 4, float alpha = 8f, int seed = 11, float mag = 0.25f, string name = "vk-olala")
+    /// <param name="perSite">Per-site rank (at most <paramref name="rank"/>) and scale (#2207); powers of two keep the scale fold into <c>B</c> exact in F16. Null: every site at the adapter rank and <c>alpha / rank</c>.</param>
+    public static LoraAdapter Build(ModelConfig cfg, Func<int, string, bool> include, int rank = 4, float alpha = 8f, int seed = 11, float mag = 0.25f, string name = "vk-olala",
+                                    Func<int, string, (int Rank, float Scale)>? perSite = null)
     {
         var ad = new LoraAdapter(name, rank, alpha, ["olala"]);
         for (int layer = 0; layer < cfg.NumLayers; layer++)
@@ -84,13 +86,27 @@ internal static unsafe class OlalaLoraSyntheticFixture
                 if (!include(layer, site)) continue;
                 var (dIn, dOut) = OlalaLoraSites.SiteShape(cfg, layer, site)!.Value;
                 var rng = new Random(unchecked(seed * 1000003 + layer * 7919 + StableHash(site)) & 0x7FFFFFFF);   // deterministic across processes (no HashCode / string.GetHashCode)
-                nint b = LoraAdapter.AllocAligned((long)rank * dIn), a = LoraAdapter.AllocAligned((long)dOut * rank);
-                for (long i = 0; i < (long)rank * dIn; i++) ((float*)b)[i] = (float)(Half)(float)((rng.NextDouble() * 2 - 1) * mag);
-                for (long i = 0; i < (long)dOut * rank; i++) ((float*)a)[i] = (float)(Half)(float)((rng.NextDouble() * 2 - 1) * mag);
-                ad.AddLayerWeights(layer, site, new LoraLayerWeights(a, b, dIn, dOut));
+                var (sr, ss) = perSite?.Invoke(layer, site) ?? (rank, float.NaN);
+                if (sr > rank) throw new ArgumentException($"site rank {sr} exceeds the adapter rank {rank}");
+                nint b = LoraAdapter.AllocAligned((long)sr * dIn), a = LoraAdapter.AllocAligned((long)dOut * sr);
+                for (long i = 0; i < (long)sr * dIn; i++) ((float*)b)[i] = (float)(Half)(float)((rng.NextDouble() * 2 - 1) * mag);
+                for (long i = 0; i < (long)dOut * sr; i++) ((float*)a)[i] = (float)(Half)(float)((rng.NextDouble() * 2 - 1) * mag);
+                ad.AddLayerWeights(layer, site, perSite is null ? new LoraLayerWeights(a, b, dIn, dOut) : new LoraLayerWeights(a, b, dIn, dOut, SiteRank: sr, SiteScale: ss));
             }
         return ad;
     }
+
+    /// <summary>
+    /// A deterministic per-site rank in {1, 2, 3, 5, 8} (so stage 1 sees ranks below, off and at its tile of 8) and scale in {0.5, the adapter default, 2, 0.25}, all powers of two so the fold into <c>B</c> is
+    /// exact in F16; <paramref name="zero"/> forces scale 0 on the sites it selects. Build with <c>rank: 8, alpha: 8</c> (default scale 1).
+    /// </summary>
+    public static Func<int, string, (int Rank, float Scale)> MixedRankAndScale(Func<int, string, bool>? zero = null)
+        => (l, proj) =>
+        {
+            uint h = (uint)StableHash(proj + "#" + l);
+            int[] ranks = [1, 2, 3, 5, 8]; float[] scales = [0.5f, float.NaN, 2f, 0.25f];
+            return (ranks[h % 5], zero is not null && zero(l, proj) ? 0f : scales[(h / 5) % 4]);
+        };
 
     private static int StableHash(string s)
     {
@@ -120,8 +136,6 @@ internal static unsafe class OlalaLoraSyntheticFixture
     /// </summary>
     public static string WriteMerged(GgufFile src, ILoraAdapter adapter, bool asF32 = false)
     {
-        double scale = (double)adapter.Alpha / adapter.Rank;
-        int rank = adapter.Rank;
         var merged = new Dictionary<string, float[]>();
         foreach (var (layer, site, _, w) in adapter.EnumerateWeights()!)
         {
@@ -135,6 +149,8 @@ internal static unsafe class OlalaLoraSyntheticFixture
                 merged[tensor] = data;
             }
             if (w.InputDim != inDim || w.OutputDim != outDim) throw new InvalidOperationException($"{tensor}: adapter {w.InputDim}x{w.OutputDim} vs {inDim}x{outDim}");
+            double scale = adapter.ScaleFor(in w);   // this site's own rank and scale (#2207)
+            int rank = adapter.RankFor(in w);
             long baseOff = Math.Max(expert, 0) * outDim * inDim;
             float* a = (float*)w.AHandle, b = (float*)w.BHandle;
             for (long o = 0; o < outDim; o++)

@@ -88,17 +88,27 @@ internal sealed unsafe class Qwen3MoeHybridLoraFixture : IDisposable
     /// An adapter over <paramref name="sites"/> with distinct random factors per (layer, site) (B = [rank, in], A = [out, rank]); the seed mixes the layer and name so that the same
     /// site on two layers gets different factors.
     /// </summary>
-    public static LoraAdapter BuildAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, float alpha, int seed = 11, float amplitude = 0.15f, bool narrowToF16 = false)
+    public static LoraAdapter BuildAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, float alpha, int seed = 11, float amplitude = 0.15f, bool narrowToF16 = false,
+                                           Func<int, string, (int Rank, float Scale)>? perSite = null)
     {
+        // perSite (#2172): a site's OWN rank and scale (rank <= the adapter's rank, which is then the maximum). A site whose rank and scale equal the adapter's carries no override.
         var adapter = new LoraAdapter(name, rank, alpha, ["fixture"]);
         foreach (var (layer, proj) in sites)
         {
             var (inDim, outDim) = DimsOf(layer, proj);
+            int siteRank = rank; float siteScale = float.NaN;
+            if (perSite is not null)
+            {
+                var (r, sc) = perSite(layer, proj);
+                if (r > rank) throw new ArgumentException($"site rank {r} exceeds the adapter rank {rank}");
+                siteRank = r;
+                if (r != rank || sc != alpha / rank) siteScale = sc;
+            }
             var rng = new Random(StableSeed(seed, layer, proj));
-            nint b = LoraAdapter.AllocAligned((long)rank * inDim), a = LoraAdapter.AllocAligned((long)outDim * rank);
-            for (long i = 0; i < (long)rank * inDim; i++) ((float*)b)[i] = Narrow(((float)rng.NextDouble() * 2f - 1f) * amplitude, narrowToF16);
-            for (long i = 0; i < (long)outDim * rank; i++) ((float*)a)[i] = Narrow(((float)rng.NextDouble() * 2f - 1f) * amplitude, narrowToF16);
-            adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, inDim, outDim));
+            nint b = LoraAdapter.AllocAligned((long)siteRank * inDim), a = LoraAdapter.AllocAligned((long)outDim * siteRank);
+            for (long i = 0; i < (long)siteRank * inDim; i++) ((float*)b)[i] = Narrow(((float)rng.NextDouble() * 2f - 1f) * amplitude, narrowToF16);
+            for (long i = 0; i < (long)outDim * siteRank; i++) ((float*)a)[i] = Narrow(((float)rng.NextDouble() * 2f - 1f) * amplitude, narrowToF16);
+            adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, inDim, outDim, SiteRank: siteRank == rank ? 0 : siteRank, SiteScale: siteScale));
         }
         return adapter;
     }
@@ -129,10 +139,10 @@ internal sealed unsafe class Qwen3MoeHybridLoraFixture : IDisposable
     /// <summary>Merges <paramref name="adapter"/> into the F32 weights in place: <c>W[o, i] += (alpha / rank) sum_r A[o, r] B[r, i]</c>. The independent oracle: no hook code involved.</summary>
     public void Merge(ILoraAdapter adapter)
     {
-        float scale = adapter.Alpha / adapter.Rank;
-        int rank = adapter.Rank;
         foreach (var (layer, proj, _, w) in adapter.EnumerateWeights()!)
         {
+            float scale = adapter.ScaleFor(in w);   // this site's own scale and rank (#2172); a blend weight is inside ScaleFor
+            int rank = adapter.RankFor(in w);
             float* A = (float*)w.AHandle, B = (float*)w.BHandle;
             if (proj == Qwen3MoeHybridLora.RouterSite || proj == Qwen3MoeHybridLora.SharedGateVectorSite)
             {

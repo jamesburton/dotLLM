@@ -36,6 +36,10 @@ public sealed class VulkanF16ActivationGemmTests
     [InlineData(Quant.Q6K, 128, 2560, 4608)]
     [InlineData(Quant.Q8_0, 512, 2560, 9216)]
     [InlineData(Quant.Q8_0, 100, 1000, 2560)]
+    [InlineData(Quant.Q8_0, 512, 256, 8192)]    // #2239 V4: Qwen4-35B gated-residual down (2 x 4 tiles -> split-K x8)
+    [InlineData(Quant.Q8_0, 512, 4, 8192)]      // #2239 V4: its 4-row inject
+    [InlineData(Quant.Q8_0, 160, 4, 2048)]
+    [InlineData(Quant.Q8_0, 160, 64, 2048)]
     public void F16Activation_MatchesF32KernelOnF16RoundedInput(Quant quant, int n, int m, int k)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);

@@ -1,0 +1,46 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+// Variant of mla_lora_head_f32.comp (#2158) where the INPUT x is BF16 bits (2 bytes, widened on read): stage 2 of the absorbed kv_b chains reads the BF16 intermediate; F32 accumulate.
+// Same indexing and push constants as the F32 shader; needs the device's storageBuffer16BitAccess.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufW { float w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufX { uint16_t x16[]; };
+layout(set = 0, binding = 2, std430) buffer BufOut { float outv[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint m;
+    uint k;
+    uint numHeads;
+    uint seqLen;
+    uint xTokStride;
+    uint xHeadStride;
+    uint oTokStride;
+    uint oHeadStride;
+    uint wBase;
+    uint wHeadStride;
+    uint wIStride;
+    uint wJStride;
+    uint accumulate;
+    float mul;
+} pc;
+
+void main() {
+    uint idx = (gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
+    uint perTok = pc.numHeads * pc.m;
+    if (idx >= pc.seqLen * perTok) return;
+    uint t = idx / perTok;
+    uint rem = idx - t * perTok;
+    uint h = rem / pc.m;
+    uint i = rem - h * pc.m;
+
+    uint wRow = pc.wBase + h * pc.wHeadStride + i * pc.wIStride;
+    uint xRow = t * pc.xTokStride + h * pc.xHeadStride;
+    float acc = 0.0;
+    for (uint j = 0u; j < pc.k; ++j)
+        acc += w[wRow + j * pc.wJStride] * uintBitsToFloat(uint(x16[xRow + j]) << 16);
+
+    uint o = t * pc.oTokStride + h * pc.oHeadStride + i;
+    outv[o] = (pc.accumulate != 0u ? outv[o] : 0.0) + pc.mul * acc;
+}

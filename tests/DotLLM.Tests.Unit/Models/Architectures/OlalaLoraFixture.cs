@@ -77,21 +77,37 @@ internal static unsafe class OlalaLoraFixture
         return h & 0x7FFFFFFF;
     }
 
-    public static LoraAdapter Adapter(string name, IEnumerable<(int Layer, string Proj)> sites, float alpha = Alpha, int seed = 11, float amp = 0.3f, int rank = Rank, bool narrowToF16 = false)
+    /// <param name="perSite">
+    /// Per-site rank and scale (#2207): when given, a site's factors are stored at ITS rank (at most <paramref name="rank"/>, the adapter-level maximum) and carry its own scale, as a loaded PEFT
+    /// adapter with <c>rank_pattern</c> / <c>alpha_pattern</c> does. A site is never run at the adapter-wide rank or <c>alpha / rank</c>.
+    /// </param>
+    public static LoraAdapter Adapter(string name, IEnumerable<(int Layer, string Proj)> sites, float alpha = Alpha, int seed = 11, float amp = 0.3f, int rank = Rank, bool narrowToF16 = false,
+                                      Func<int, string, (int Rank, float Scale)>? perSite = null)
     {
         var ad = new LoraAdapter(name, rank, alpha, ["x"]);
         foreach (var (l, proj) in sites)
         {
             var (i, o) = Dims(l, proj)!.Value;
             var rng = new Random((int)Seed(seed, proj, l));
-            nint b = LoraAdapter.AllocAligned((long)rank * i), a = LoraAdapter.AllocAligned((long)o * rank);
+            var (sr, ss) = perSite?.Invoke(l, proj) ?? (rank, float.NaN);
+            if (sr > rank) throw new ArgumentException($"site rank {sr} exceeds the adapter rank {rank}");
+            nint b = LoraAdapter.AllocAligned((long)sr * i), a = LoraAdapter.AllocAligned((long)o * sr);
             float Draw() { float v = ((float)rng.NextDouble() * 2f - 1f) * amp; return narrowToF16 ? (float)(Half)v : v; }
-            for (long k = 0; k < (long)rank * i; k++) ((float*)b)[k] = Draw();
-            for (long k = 0; k < (long)o * rank; k++) ((float*)a)[k] = Draw();
-            ad.AddLayerWeights(l, proj, new LoraLayerWeights(a, b, i, o));
+            for (long k = 0; k < (long)sr * i; k++) ((float*)b)[k] = Draw();
+            for (long k = 0; k < (long)o * sr; k++) ((float*)a)[k] = Draw();
+            ad.AddLayerWeights(l, proj, perSite is null ? new LoraLayerWeights(a, b, i, o) : new LoraLayerWeights(a, b, i, o, SiteRank: sr, SiteScale: ss));
         }
         return ad;
     }
+
+    /// <summary>A deterministic per-site rank in {1, 2, 3, 5, 8} and scale in {0.5, the adapter default, 2, 3.5} (<paramref name="zero"/> forces scale 0 on the sites it selects). Maximum rank 8.</summary>
+    public static Func<int, string, (int Rank, float Scale)> MixedRankAndScale(Func<int, string, bool>? zero = null)
+        => (l, proj) =>
+        {
+            uint h = Seed(5, proj, l);
+            int[] ranks = [1, 2, 3, 5, 8]; float[] scales = [0.5f, float.NaN, 2f, 3.5f];   // NaN: the adapter default alpha / rank
+            return (ranks[h % 5], zero is not null && zero(l, proj) ? 0f : scales[(h / 5) % 4]);
+        };
 
     // ───────────────────────────── the GGUF ─────────────────────────────
 
@@ -166,9 +182,10 @@ internal static unsafe class OlalaLoraFixture
         var tensors = Tensors();
         if (merge is not null)
         {
-            float s = merge.Alpha / merge.Rank;
             foreach (var (l, proj, _, w) in merge.EnumerateWeights()!)
             {
+                float s = merge.ScaleFor(in w);   // this site's own rank and scale (#2207)
+                int rk = merge.RankFor(in w);
                 var (name, rowOff) = TensorOf(l, proj);
                 float[] W = tensors[name].Data;
                 float* A = (float*)w.AHandle, Bm = (float*)w.BHandle;
@@ -176,7 +193,7 @@ internal static unsafe class OlalaLoraFixture
                     for (int i = 0; i < w.InputDim; i++)
                     {
                         double d = 0;
-                        for (int r = 0; r < merge.Rank; r++) d += (double)A[o * merge.Rank + r] * Bm[r * w.InputDim + i];
+                        for (int r = 0; r < rk; r++) d += (double)A[o * rk + r] * Bm[r * w.InputDim + i];
                         W[(rowOff + o) * w.InputDim + i] += (float)(s * d);
                     }
             }

@@ -2,15 +2,18 @@
 #extension GL_EXT_integer_dot_product        : require
 #extension GL_KHR_shader_subgroup_basic      : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-// Q8_0 MMVQ multi-column GEMV (2..8 activation rows, #876): Y[col, m] = sum_k W_q8[m, k] * X[col, k].
+// Q8_0 MMVQ multi-column GEMV (2..16 activation rows, #876 / #2296): Y[col, m] = sum_k W_q8[m, k] * X[col, k].
 //
 // Same coalesced lane = K-position layout and dp4a arithmetic as matmul_q8_0_mmvq.comp (one wave32 subgroup per output row, 8-block
 // window, lane owns 8 int8), but each lane reads its weight words ONCE and dots them against all NC pre-quantized (Q8_1) activation rows.
-// The per-column accumulation order is identical to the single-column kernel, so column c of this kernel matches (to a few ULP; FMA contraction may differ) running the
-// single-column kernel on row c alone. Before this the 2..8-row (MTP verify / short prefill) case went to the 128x128 coopmat GEMM,
+// The per-column accumulation order is identical to the single-column kernel, and column c must equal, bit for bit, running a decode kernel
+// (matmul_q8_0_mmvq / _dual / _residual) on row c alone: greedy speculative output depends on it (#2296). Those contract
+// `acc += scale * float(dotI)` into a fused multiply-add on gfx1151; here the driver left it unfused at NC 4..8 (about 70% of outputs
+// off by rounding), so the fma is spelled out and `precise` pins it. Before this kernel the 2..8-row (MTP verify / short prefill) case went to the 128x128 coopmat GEMM,
 // which is ~2-3x the cost of a 1-row GEMV at N = 2 for these thin decode-sized projections.
 //
-// Activations: xq [NC][K/4] packed int8, xds [NC][K/32] (d_x, s_x) from quantize_q8_1_rows.comp. Output y [NC][M].
+// Activations: xq [rows][K/4] packed int8, xds [rows][K/32] (d_x, s_x) from quantize_q8_1_rows.comp. Output y [rows][M]. A dispatch serves
+// the NC rows starting at colBase; 9..16 rows are two dispatches (one NC = 16 pipeline measured 1.7x slower end to end, #2296).
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
@@ -25,7 +28,7 @@ layout(push_constant) uniform PushConstants {
     uint M;
     uint K;
     uint blocksPerRow; // = K / 32
-    uint rowUints;     // unused
+    uint colBase;      // first activation / output row of this dispatch
 } pc;
 
 const uint UINT16_PER_BLOCK = 17u;
@@ -49,7 +52,7 @@ void main() {
     uint xqRow  = pc.K >> 2u;        // uints per activation row
     uint xdsRow = pc.blocksPerRow;   // vec2 per activation row
 
-    float acc[NC];
+    precise float acc[NC];
     for (uint cc = 0u; cc < NC; ++cc) acc[cc] = 0.0;
 
     for (uint w0 = 0u; w0 < pc.blocksPerRow; w0 += WINDOW_BLOCKS) {
@@ -66,19 +69,19 @@ void main() {
 
         uint xbase = blk * 8u + 2u * subInBlock;
         for (uint cc = 0u; cc < NC; ++cc) {
-            float dX = xds[cc * xdsRow + blk].x;
-            uint xa = xq[cc * xqRow + xbase];
-            uint xb = xq[cc * xqRow + xbase + 1u];
+            float dX = xds[(pc.colBase + cc) * xdsRow + blk].x;
+            uint xa = xq[(pc.colBase + cc) * xqRow + xbase];
+            uint xb = xq[(pc.colBase + cc) * xqRow + xbase + 1u];
             int dotI = 0;
             dotI = dotPacked4x8AccSatEXT(int(w32a), int(xa), dotI);
             dotI = dotPacked4x8AccSatEXT(int(w32b), int(xb), dotI);
-            acc[cc] += (dW * dX) * float(dotI);
+            acc[cc] = fma(dW * dX, float(dotI), acc[cc]);
         }
     }
 
     for (uint cc = 0u; cc < NC; ++cc) {
         float total = subgroupAdd(acc[cc]);
         if (subgroupElect())
-            y[cc * pc.M + m] = total;
+            y[(pc.colBase + cc) * pc.M + m] = total;
     }
 }
