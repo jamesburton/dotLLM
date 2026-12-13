@@ -267,6 +267,63 @@ public sealed class HybridDraftingTests : IDisposable
         Assert.True(planner.SuffixAccepted < planner.SuffixDrafted, "no suffix draft was rejected: the rollback went unexercised");
     }
 
+    // ── #2294: suffix drafting is ON by default inside a speculative round; DOTLLM_SPEC_SAM=0 is the off switch ────────────────────
+
+    [Theory]
+    [InlineData(null, true)]      // unset: on
+    [InlineData("1", true)]
+    [InlineData("0", false)]      // the off switch
+    [InlineData("false", false)]
+    [InlineData("off", false)]
+    public void DefaultOptions_SuffixIsOnUnlessSwitchedOff(string? value, bool expectSuffix)
+    {
+        var o = HybridDraftOptions.Default(n => n == HybridDraftOptions.SuffixEnvVar ? value : null);
+        if (expectSuffix) { Assert.NotNull(o); Assert.True(o!.Suffix); Assert.False(o.Forced); }   // forced stays opt-in
+        else Assert.Null(o);
+    }
+
+    [Fact]
+    public void DefaultOptions_OffSwitchKeepsForcedWhenAskedFor()
+    {
+        var o = HybridDraftOptions.Default(n => n switch { HybridDraftOptions.SuffixEnvVar => "0", HybridDraftOptions.ForcedEnvVar => "1", _ => null });
+        Assert.NotNull(o); Assert.False(o!.Suffix); Assert.True(o.Forced);
+    }
+
+    [Fact]
+    public async Task MtpLoop_NoOptions_SuffixDraftsByDefault_AndGreedyIdentity()
+    {
+        int[] seed = MtpLongContextHarness.Prompt(14, 12);
+        string prompt = Csv([.. seed, .. seed, .. seed]);
+        var options = Greedy(80);
+        var (o1, m1, kv1) = LoadMtp("d1"); using var _1 = o1;
+        var (o2, m2, kv2) = LoadMtp("d2"); using var _2 = o2;
+        var (o3, m3, kv3) = LoadMtp("d3"); using var _3 = o3;
+
+        var plain = (await Run(new TextGenerator(m1, new TokenIdsTokenizer(12), kv1, mtpEnabled: false), prompt, options, false)).Ids;
+        var (def, genDef) = await Run(new TextGenerator(m2, new TokenIdsTokenizer(12), kv2, mtpEnabled: true, speculativeCandidates: 3), prompt, options, false);
+        Assert.Equal(plain, def);
+        Assert.NotNull(genDef.LastDraftPlanner);
+        Assert.True(genDef.LastDraftPlanner!.Options.Suffix, "the default must have the suffix source on");
+        Assert.True(genDef.LastDraftPlanner.SuffixRounds > 0, "default-on suffix drafting never engaged on a repeating prompt");
+
+        // the off switch: an options object with both sources off builds no planner
+        var (off, genOff) = await Run(new TextGenerator(m3, new TokenIdsTokenizer(12), kv3, mtpEnabled: true, speculativeCandidates: 3,
+            hybridDrafts: new HybridDraftOptions(Forced: false, Suffix: false)), prompt, options, false);
+        Assert.Equal(plain, off);
+        Assert.Null(genOff.LastDraftPlanner);
+    }
+
+    [Fact]
+    public async Task NoSpeculationRunning_DefaultSuffixDoesNotStartSpeculating()
+    {
+        // Default-on SAM joins speculation that is running; it must not turn a plain-decode request into a speculative one.
+        int[] seed = MtpLongContextHarness.Prompt(14, 12);
+        string prompt = Csv([.. seed, .. seed, .. seed]);
+        var (o1, m1, kv1) = LoadMtp("n1"); using var _1 = o1;
+        var (_, gen) = await Run(new TextGenerator(m1, new TokenIdsTokenizer(12), kv1, mtpEnabled: false), prompt, Greedy(40), false);
+        Assert.Null(gen.LastDraftPlanner);
+    }
+
     [Fact]
     public async Task MtpLoop_UnderAnAdapter_SuffixAndForcedDrafts_EqualPlainAdapterDecode()
     {

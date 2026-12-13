@@ -118,7 +118,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     private readonly CudaMoeScratch _moeScratch;
 
     /// <summary>Test seam: frees the row-dependent forward scratch so that the next forward has to grow it again.</summary>
-    internal void ReleaseRowScratchForTest() { _context.MakeCurrent(); _stream.Synchronize(); _state.ReleaseScratch(); _moeScratch.ReleaseScratch(); }
+    internal void ReleaseRowScratchForTest() { _context.MakeCurrent(); _stream.Synchronize(); if (_q4 is not null) { ReleaseQ4Scratch(); return; } _state.ReleaseScratch(); _moeScratch.ReleaseScratch(); }
 
     // Per-attention-layer F16 KV cache. Sized lazily on first kvCache-enabled Forward
     // call from kvCache.MaxLength. Slot index per absolute layer comes from
@@ -606,8 +606,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         state = new CudaQwen3MoeHybridForwardState(
             hiddenSize: hiddenSize,
             vocabSize: config.VocabSize,
-            // qwen4exp: GateScratch doubles as the shared expert's input row (hidden wide), so it must hold at least `hidden` per token (#2168).
-            qElems: qwen4Exp ? Math.Max(config.NumAttentionHeads * config.HeadDim, hiddenSize) : config.NumAttentionHeads * config.HeadDim,
+            qElems: config.NumAttentionHeads * config.HeadDim,
             kvElems: config.NumKvHeads * config.HeadDim,
             convDim: (2 * gdn.NKHead + gdn.NVHead) * gdn.DState,
             dConv: gdn.DConv,
@@ -616,7 +615,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             dState: gdn.DState,
             moeNumExperts: moe.NumExperts,
             moeIntermediate: moe.MoeIntermediateSize,
-            allocFullExpertDequantScratch: false);
+            allocFullExpertDequantScratch: false,
+            externalStageScratch: qwen4Exp);
         gdnCache = new CudaGdnStateCache(gdn, gdnLayerCount);
         moeScratch = new CudaMoeScratch();
 
@@ -2961,6 +2961,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         nint moeInput = _state.NormOutput;
         nint moeOutput = _state.HiddenState;
         long hiddenBytes = (long)seqLen * hiddenSize * sizeof(float);
+        if (_q4 is not null)
+        {
+            Q4EnterStage();
+            if (Q4ArenaMutation == Q4ArenaMutant.SharedInputInArena) Q4SaveSharedInputMutant(seqLen);
+        }
 
         if (_edge0 is not null)
         {
@@ -3101,10 +3106,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     private void ForwardSharedExpertF32(in DeviceMoe moe, int seqLen, int hiddenSize, nint outF32)
     {
         nint streamH = _stream.Handle;
+        if (_q4 is not null) Q4EnterStage();   // the routed experts are summed: their buffers are dead
         int sI = moe.SharedIntermediateSize;
         // The normed input we want is in _state.GateScratch (captured by the outer loop
         // before the routed MoE overwrote its output). See Forward() body.
-        nint sharedInput = _state.GateScratch;
+        nint sharedInput = _q4 is not null ? Q4SharedExpertInput : _state.GateScratch;
         // Per-token scratch buffers reused — these are sized to seqLen * sI, but
         // _state.GdnQkvBuf is conv-sized (seqLen * convDim); for qwen35moe convDim
         // includes 2*NKHead*DState + NVHead*DState = (2 + groupRatio) * groups * DState.
@@ -3191,6 +3197,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
     private void FreeSharedExpertScratch()
     {
+        if (_q4 is not null) return;   // #2349: views into the stage arena
         FreeIfNonZero(ref _sharedGateBuf);
         FreeIfNonZero(ref _sharedUpBuf);
         FreeIfNonZero(ref _sharedSiluBuf);
@@ -3201,6 +3208,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
     private void EnsureSharedExpertScratch(int seqLen, int hiddenSize, int sI)
     {
+        if (_q4 is not null)
+        {
+            if (seqLen <= _sharedScratchSeqLen && sI <= _q4Arena!.Shape.SharedInter) return;
+            throw new InvalidOperationException($"The qwen4exp stage arena was not prepared for a shared expert of {seqLen} rows x {sI}.");
+        }
         if (seqLen <= _sharedScratchSeqLen
             && sI == _sharedScratchSI
             && hiddenSize == _sharedScratchHidden)
@@ -3591,6 +3603,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         if (_disposed) return;
         _disposed = true;
         _context.MakeCurrent();
+        ReleaseQ4Arena();   // #2349: first, so nothing below sees a pointer into it
         _tapState?.Dispose();
         DisposeLora();
         DisposeMtp();   // #2185: the MTP head (device layer, scratch, draft argmax)

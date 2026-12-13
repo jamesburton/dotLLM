@@ -80,23 +80,22 @@ internal sealed class Q4PleDevice
     public nint Tap;
     /// <summary>Table type kind (0 F32, 1 F16, 2 BF16, 3 IQ4_NL) and packed bytes of one row; the host copies <c>numHeads * RowBytes</c> per token to <see cref="Rows"/>.</summary>
     public int TableKind; public long RowBytes;
-    /// <summary>Grow-only device buffer of the host-gathered packed rows.</summary>
-    public nint Rows; public long RowsBytes;
+    /// <summary>Host-gathered packed rows on the device (a view into the stage arena).</summary>
+    public nint Rows;
     public int HistRows, Row, RowDim, NumHeads;
     /// <summary>Ping-pong F32 conv history <c>[HistRows, Row]</c>; <see cref="Cur"/> is the live one.</summary>
     public nint HistA, HistB; public int Cur;
     public nint Live => Cur == 0 ? HistA : HistB;
     public nint Other => Cur == 0 ? HistB : HistA;
-    /// <summary>Grow-only per-row scratch: F16 embedding / key / value, F32 conv input, F32 gates.</summary>
+    /// <summary>Per-row scratch, views into the stage arena (#2349): F16 embedding / key / value, F32 conv input, F32 gates.</summary>
     public nint Emb, Key, Val, Normed, Gate;
-    public long EmbBytes, KeyBytes, ValBytes, NormedBytes, GateBytes;
     public long ForwardCount;
     /// <summary>Packed table bytes copied host-to-device for this layer (the only PLE bounce).</summary>
     public long RowBytesCopied;
 
     public void Free()
     {
-        foreach (nint p in new[] { HistA, HistB, Emb, Key, Val, Normed, Gate, Rows }) if (p != 0) CudaDriverApi.cuMemFree_v2(p);
+        foreach (nint p in new[] { HistA, HistB }) if (p != 0) CudaDriverApi.cuMemFree_v2(p);
         HistA = HistB = Emb = Key = Val = Normed = Gate = Rows = 0;
     }
 }
@@ -139,9 +138,13 @@ internal sealed class Qwen4ExpDevice : IDisposable
     /// </summary>
     public int ScratchBytesPerElement => Reference ? sizeof(float) : sizeof(ushort);
 
-    // Grow-only scratch (device), see Qwen4ExpDevice.Ensure.
-    public nint Residual, Xn, Low, Mix, Gains, Iq, Ik, Scores, Sel, UncachedK, UncachedV, GqaPartial;
-    public long ResidualBytes, XnBytes, LowBytes, MixBytes, GainsBytes, IqBytes, IkBytes, ScoresBytes, SelBytes, UncachedKBytes, UncachedVBytes, GqaPartialBytes;
+    // Grow-only scratch (device), see Q4Ensure: what lives across stages.
+    public nint Residual, Gains, Scores, Sel, UncachedK, UncachedV, GqaPartial;
+    public long ResidualBytes, GainsBytes, ScoresBytes, SelBytes, UncachedKBytes, UncachedVBytes, GqaPartialBytes;
+    /// <summary>Views into the stage arena (#2349), never freed here.</summary>
+    public nint Xn, Low, Mix, Iq, Ik;
+    /// <summary>Bytes of the stage arena (every stage's row scratch, the GDN, attention and expert buffers included).</summary>
+    public long ArenaBytes;
 
     /// <summary>Host staging for the PLE layer's residual round trip.</summary>
     public float[]? PleHost;
@@ -151,7 +154,7 @@ internal sealed class Qwen4ExpDevice : IDisposable
     public DotLLM.Cpu.Threading.ComputeThreadPool? PlePool;
 
     /// <summary>Live device bytes of the scratch buffers.</summary>
-    public long ScratchBytes => ResidualBytes + XnBytes + LowBytes + MixBytes + GainsBytes + IqBytes + IkBytes + ScoresBytes + SelBytes + UncachedKBytes + UncachedVBytes + GqaPartialBytes;
+    public long ScratchBytes => ResidualBytes + ArenaBytes + GainsBytes + ScoresBytes + SelBytes + UncachedKBytes + UncachedVBytes + GqaPartialBytes;
 
     /// <summary>Bytes of indexer state (pooled keys + tails) currently allocated.</summary>
     public long IndexerStateBytes
@@ -197,9 +200,9 @@ internal sealed class Qwen4ExpDevice : IDisposable
             if (ix.Tail != 0) CudaDriverApi.cuMemFree_v2(ix.Tail);
             ix.Pooled = ix.Tail = 0;
         }
-        nint[] scratch = [Residual, Xn, Low, Mix, Gains, Iq, Ik, Scores, Sel, UncachedK, UncachedV, GqaPartial];
+        nint[] scratch = [Residual, Gains, Scores, Sel, UncachedK, UncachedV, GqaPartial];
         foreach (nint p in scratch) if (p != 0) CudaDriverApi.cuMemFree_v2(p);
-        Residual = Xn = Low = Mix = Gains = Iq = Ik = Scores = Sel = UncachedK = UncachedV = GqaPartial = 0;
+        Residual = Gains = Scores = Sel = UncachedK = UncachedV = GqaPartial = 0;
         foreach (var s in PleState) s?.Dispose();
         if (PleDev is { } pdisp) foreach (var pd in pdisp) pd?.Free();
         PlePool?.Dispose();
