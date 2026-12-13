@@ -94,4 +94,38 @@ public sealed class VulkanQwen4ExpRouterNarrowTests
         finally { VulkanQwen3MoeMoeUpload.RouterFormatOverride = null; }
         Assert.Equal(QuantizationType.F32, VulkanQwen3MoeMoeUpload.ResolveRouterQuantType(48));   // not a multiple of 32
     }
+
+    /// <summary>
+    /// #2239 / #1107: the DEFAULT router on Vulkan is BF16 when the F32 router is exactly BF16 (the Qwen4-35B GGUF), 2 bytes per element resident on the device (no F32 router buffer),
+    /// with the exact bytes the CPU path holds; a router that would round keeps F32. The upload helper's BF16 encoder must agree with the CPU one bit for bit (two copies of one rule).
+    /// </summary>
+    [SkippableFact]
+    public void DefaultRouter_IsBf16_ResidentAtTwoBytesPerElement_SameBytesAsTheCpu()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string _);
+        Environment.SetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER", null);
+        Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", null);
+        VulkanQwen3MoeMoeUpload.RouterFormatOverride = null;
+        const int E = 64, H = 256;
+        var rng = new Random(5); var inexact = new float[E * H];
+        for (int i = 0; i < inexact.Length; i++) inexact[i] = (float)(rng.NextDouble() * 2 - 1) * 0.05f;
+        var cpuBytes = DotLLM.Cpu.Kernels.MoeRouterNarrowing.ToBf16(inexact, inexact.Length);
+        var exact = new float[inexact.Length];
+        for (int i = 0; i < exact.Length; i++) exact[i] = BitConverter.UInt32BitsToSingle((uint)(cpuBytes[2 * i] | cpuBytes[2 * i + 1] << 8) << 16);
+        Assert.Equal(cpuBytes, VulkanQwen3MoeMoeUpload.ToBf16(inexact, inexact.Length));   // the two encoders agree (round to nearest even), on data that is NOT already exact
+        Assert.Equal(QuantizationType.BF16, VulkanQwen3MoeMoeUpload.ResolveRouterQuantType(H, exact));
+        Assert.Equal(QuantizationType.F32, VulkanQwen3MoeMoeUpload.ResolveRouterQuantType(H, inexact));   // would round: stays F32
+        using var device = VulkanDevice.Create();
+        using var staging = VulkanStagingBuffer.Create(device, 4L * 1024 * 1024);
+        using (var bf = new DeviceBuf(VulkanQwen3MoeMoeUpload.UploadRouter(device, staging, exact, E, H, QuantizationType.BF16)))
+            Assert.Equal((long)E * H * 2, bf.Buffer.Size);          // 2 bytes/element: half of F32, no wider copy
+        using (var f32 = new DeviceBuf(VulkanQwen3MoeMoeUpload.UploadRouter(device, staging, exact, E, H, QuantizationType.F32)))
+            Assert.Equal((long)E * H * 4, f32.Buffer.Size);
+    }
+
+    private sealed class DeviceBuf(VulkanDevice.Buffer buffer) : IDisposable
+    {
+        public VulkanDevice.Buffer Buffer { get; } = buffer;
+        public void Dispose() => (Buffer as IDisposable)?.Dispose();
+    }
 }

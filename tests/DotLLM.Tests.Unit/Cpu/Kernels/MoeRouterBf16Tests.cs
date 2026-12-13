@@ -117,6 +117,8 @@ public sealed unsafe class MoeRouterBf16Tests
             MoeRouterNarrowing.Q8Router? slot2 = null; int decided2 = 0;
             Assert.Equal(0, MoeRouterNarrowing.GetBf16(Gaussian(E * H, 2, 0.05), E, H, ref slot2, ref decided2));   // would round: F32 stays, nothing built
             Assert.Null(slot2); Assert.Equal(2, decided2);
+            Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", "f32");
+            Assert.Equal(0, MoeRouterNarrowing.GetBf16(exact, E, H, ref slot, ref decided));   // the A/B toggle works on a layer whose BF16 copy already exists
         }
         finally { Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", prior); }
     }

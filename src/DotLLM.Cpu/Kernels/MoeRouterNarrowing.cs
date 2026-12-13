@@ -39,8 +39,15 @@ public static unsafe class MoeRouterNarrowing
     public static QuantizationType Resolve(int hiddenSize, ReadOnlySpan<float> gate = default)
     {
         var qt = FormatOverride ?? ParseEnv();
-        if (qt is null)
-            return (hiddenSize & 1) == 0 && !gate.IsEmpty && IsExactlyBf16(gate) ? QuantizationType.BF16 : QuantizationType.F32;
+        return ResolveKnown(hiddenSize, qt, qt is null && (hiddenSize & 1) == 0 && !gate.IsEmpty && IsExactlyBf16(gate));
+    }
+
+    /// <summary><see cref="Resolve"/> for a caller that already knows whether its router is exactly BF16 (the scan is done once per layer, the env is re-read per call so tests can A/B).</summary>
+    public static QuantizationType ResolveWithExactness(int hiddenSize, bool routerIsExactlyBf16) => ResolveKnown(hiddenSize, FormatOverride ?? ParseEnv(), routerIsExactlyBf16);
+
+    private static QuantizationType ResolveKnown(int hiddenSize, QuantizationType? qt, bool exact)
+    {
+        if (qt is null) return (hiddenSize & 1) == 0 && exact ? QuantizationType.BF16 : QuantizationType.F32;
         if (qt == QuantizationType.Q8_0 && (hiddenSize & 31) != 0) return QuantizationType.F32;
         if (qt is QuantizationType.F16 or QuantizationType.BF16 && (hiddenSize & 1) != 0) return QuantizationType.F32;
         return qt.Value;
@@ -192,19 +199,20 @@ public static unsafe class MoeRouterNarrowing
     /// The BF16 host router for the F32 router <paramref name="gate"/> (built once into <paramref name="slot"/>; 1 MiB per Qwen4-35B layer instead of 2), or 0 when another format
     /// is resolved (<see cref="Resolve"/>: F32 / Q8_0 / F16, or a router that is not exactly BF16 under the default). Read in place by <c>MatMul.GemmBf16</c>
     /// (F32 activations, weights widened in registers, F32 accumulate) via <see cref="MoeSwiGluMlp.Route"/>'s <c>gateWeightsBf16</c>. <paramref name="decided"/> caches the
-    /// verdict (0 = not decided, 1 = BF16 built, 2 = not BF16) so the exactness scan runs once per layer, not once per forward.
+    /// exactness verdict (0 = not scanned, 1 = exactly BF16, 2 = not); the format itself is re-resolved per call so the exactness scan runs once per layer, not once per forward.
     /// </summary>
     public static nint GetBf16(ReadOnlySpan<float> gate, int numExperts, int hidden, ref Q8Router? slot, ref int decided)
     {
-        int d = Volatile.Read(ref decided);
-        if (d == 2) return 0;
-        var r = Volatile.Read(ref slot);
-        if (d == 1 && r is not null) return r.Pointer;
         if (gate.Length < (long)numExperts * hidden) return 0;
-        if (Resolve(hidden, gate.Slice(0, numExperts * hidden)) != QuantizationType.BF16) { Volatile.Write(ref decided, 2); return 0; }
-        var built = new Q8Router(gate, numExperts, hidden, QuantizationType.BF16);
-        r = Interlocked.CompareExchange(ref slot, built, null) ?? built;
-        Volatile.Write(ref decided, 1);
+        int d = Volatile.Read(ref decided);
+        if (d == 0) { d = IsExactlyBf16(gate.Slice(0, numExperts * hidden)) ? 1 : 2; Volatile.Write(ref decided, d); }
+        if (ResolveWithExactness(hidden, d == 1) != QuantizationType.BF16) return 0;
+        var r = Volatile.Read(ref slot);
+        if (r is null)
+        {
+            var built = new Q8Router(gate, numExperts, hidden, QuantizationType.BF16);
+            r = Interlocked.CompareExchange(ref slot, built, null) ?? built;
+        }
         return r.Pointer;
     }
 }
