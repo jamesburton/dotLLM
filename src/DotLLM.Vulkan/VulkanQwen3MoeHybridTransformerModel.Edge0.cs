@@ -39,6 +39,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         return true;
     }
 
+    /// <summary>#2239 r2 B1 diagnostic: the row-subset GEMV against the row the last quantise left in the shared scratch (no quantise, no barrier).</summary>
+    internal void Q4RecordMatmulRowsXqReady(nint cmdBuf, VulkanDevice.Buffer weights, VulkanDevice.Buffer output, VulkanDevice.Buffer rows, int m, int k, int weightRows)
+        => _draftRows!.Record(cmdBuf, weights, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, output, rows, m, k, weightRows);
+
+    /// <summary>#2239 r2 B1 diagnostic: quantise one row into the shared scratch (behind a barrier).</summary>
+    internal bool Q4QuantiseRow(nint cmdBuf, VulkanDevice.Buffer input, int k) => TryPrepareQ8Activations(cmdBuf, input, k);
+
+    internal bool Q4AttachK1Probe(string spvDir) => Q4AttachK1(spvDir);
+
     /// <summary>Test hook: layers recorded on the group-skipping decode path.</summary>
     internal long Edge0SkipLayers { get; private set; }
 

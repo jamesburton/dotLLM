@@ -455,6 +455,46 @@ void Exec(string line, StringBuilder o)
                          $"B={a[5]} min {tb[0]:F2} q1 {q1(tb):F2} med {tb[tb.Count / 2]:F2} q3 {q3(tb):F2} ms | med B/A {tb[tb.Count / 2] / ta[ta.Count / 2]:F3}");
             break;
         }
+        case "hcap":   // hcap <dir> <n> : #2239 r2 L1 - plain greedy decode of n tokens per audit prompt, capturing every LM-head input row + the argmax
+        {
+            Directory.CreateDirectory(a[1]);
+            int n = int.Parse(a[2]);
+            var all = new List<(string, string)>();
+            for (int pi = 0; pi < prompts.Length; pi++) all.Add(($"prompt{pi}", prompts[pi]));
+            all.AddRange(DraftAudit.ExtraPrompts);
+            using var hf = File.Create(Path.Combine(a[1], "hid.f32"));
+            var idsOut = new List<int>();
+            foreach (var (lbl, txt) in all)
+            {
+                var pids = tok.Encode(txt).ToArray();
+                model.ResetSequenceState();
+                using var kv = model.CreateKvCache(pids.Length + n + 8);
+                var last = LastRow(model.Forward(pids, Enumerable.Range(0, pids.Length).ToArray(), -1, kv, true));
+                int t = ArgMaxOf(last);
+                VulkanQwen4ExpTransformerModel.L1HeadCapture = h => { hf.Write(MemoryMarshal.AsBytes(h.AsSpan())); };
+                for (int i = 0; i < n; i++)
+                {
+                    last = LastRow(model.Forward([t], [pids.Length + i], -1, kv, true));
+                    t = ArgMaxOf(last); idsOut.Add(t);
+                }
+                VulkanQwen4ExpTransformerModel.L1HeadCapture = null;
+            }
+            File.WriteAllBytes(Path.Combine(a[1], "top.i32"), MemoryMarshal.AsBytes(idsOut.ToArray().AsSpan()).ToArray());
+            o.AppendLine($"hcap: {idsOut.Count} rows -> {a[1]}");
+            break;
+        }
+        case "b1prep":   // b1prep : build the B1 LM-head probe id tables (#2239 r2)
+            o.AppendLine($"b1prep: {model.B1Prepare()}");
+            break;
+        case "qcount":   // qcount : one-row Q8_1 activation quantises per 1-row forward (#2239 r2 K1)
+        {
+            using var st = model.CreateState();
+            using (var w = model.Forward(Ids(16, 11), Enumerable.Range(0, 16).ToArray(), -1, st)) { }
+            long q0 = VulkanQwen3MoeHybridTransformerModel.Q8RowQuantiseCount;
+            using (var w = model.Forward(Ids(1, 3), [16], -1, st)) { }
+            o.AppendLine($"qcount: {VulkanQwen3MoeHybridTransformerModel.Q8RowQuantiseCount - q0} one-row Q8_1 quantises per 1-row forward");
+            break;
+        }
         case "realloc":
         {
             // realloc <padMiB>: #2239 P2 two-state: free + re-allocate the GR scratch at the same capacity after a kept pad allocation (placement probe).

@@ -1225,8 +1225,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             GrRead(_headGr, _headRes, 1, inject: false, Qwen4ExpLoraSites.HeadHc, Qwen4ExpLoraSites.HeadLayer);
             if (adapter is not null) _core.LoraEnd();
             _core.Q4Stage("head_gr");
-            _core.Q4RecordMatmul(cmd, w0.OutputWeight, w0.OutputDeviceQuantType, st.NormOutput, st.Logits,
-                outputDim: w0.OutputOutputDim, inputDim: w0.OutputInputDim, seqLen: 1);
+            if (!(B1LmHeadArm != 0 && RecordLmHeadProbe(cmd, w0, st.NormOutput, st.Logits)))
+                _core.Q4RecordMatmul(cmd, w0.OutputWeight, w0.OutputDeviceQuantType, st.NormOutput, st.Logits,
+                    outputDim: w0.OutputOutputDim, inputDim: w0.OutputInputDim, seqLen: 1);
             _core.Q4Stage("lm_head");
             bool argMax1 = !argMaxOut.IsEmpty;   // a 1-row verify (k = 0 calibration round, or k clamped to 0 at the end of the context)
             if (argMax1)
@@ -1236,6 +1237,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             }
             int folded1 = mtp is not null && CanFoldAbsorb(T) ? RecordFoldedAbsorb(cmd, mtp, tokenIds, positions[0]) : -1;
             End();
+            if (L1HeadCapture is { } cap) { var hrow = new float[H]; _device.Download(st.NormOutput, hrow.AsSpan()); cap(hrow); }   // #2239 r2 L1 diagnostic
             trace?.EndForward();
             state.Length += T;
             var one = UnmanagedTensor.Allocate(argMax1 ? new TensorShape(1, 1) : new TensorShape(1, _vocab), DType.Float32, deviceId: -1);

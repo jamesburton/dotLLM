@@ -1127,15 +1127,24 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         RecordMatmul(cmdBuf, gdnW.QkvWeight, gdnW.QkvDeviceQuantType,
             _state.NormOutput, _state.GdnQkvBuf,
             outputDim: gdnW.QkvOutputDim, inputDim: gdnW.QkvInputDim, seqLen: seqLen, xqReady: gdnXq);
+        if (B1GdnQkvTwice && seqLen == 1)
+        {
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            RecordMatmul(cmdBuf, gdnW.QkvWeight, gdnW.QkvDeviceQuantType,
+                _state.NormOutput, _state.GdnQkvBuf,
+                outputDim: gdnW.QkvOutputDim, inputDim: gdnW.QkvInputDim, seqLen: seqLen, xqReady: gdnXq);
+        }
         RecordMatmul(cmdBuf, gdnW.GateWeight, gdnW.GateDeviceQuantType,
             _state.NormOutput, _state.GdnZBuf,
             outputDim: gdnW.GateOutputDim, inputDim: gdnW.GateInputDim, seqLen: seqLen, xqReady: gdnXq);
+        bool abXq = GdnAbShareXq && gdnXq && gdnW.AlphaDeviceQuantType == QuantizationType.Q8_0 && gdnW.BetaDeviceQuantType == QuantizationType.Q8_0
+            && gdnW.AlphaInputDim == gdnW.QkvInputDim && gdnW.BetaInputDim == gdnW.QkvInputDim;
         RecordMatmul(cmdBuf, gdnW.AlphaWeight, gdnW.AlphaDeviceQuantType,
             _state.NormOutput, _state.GdnAlphaBuf,
-            outputDim: gdnW.AlphaOutputDim, inputDim: gdnW.AlphaInputDim, seqLen: seqLen);
+            outputDim: gdnW.AlphaOutputDim, inputDim: gdnW.AlphaInputDim, seqLen: seqLen, xqReady: abXq);
         RecordMatmul(cmdBuf, gdnW.BetaWeight, gdnW.BetaDeviceQuantType,
             _state.NormOutput, _state.GdnBetaBuf,
-            outputDim: gdnW.BetaOutputDim, inputDim: gdnW.BetaInputDim, seqLen: seqLen);
+            outputDim: gdnW.BetaOutputDim, inputDim: gdnW.BetaInputDim, seqLen: seqLen, xqReady: abXq);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         if (_currentLora is not null)   // #2121: the adapter's input is the post-attn-norm activation; the deltas land before the decay / sigmoid / conv
         {
@@ -1328,7 +1337,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // barrier window instead of behind it: the small K / V / indexer GEMMs (m = 512 / 512 / 128) only fill a fraction of the CUs, the big q GEMM hides them.
         // Same kernels, same inputs -> bit-identical. Not when a projection quantises into / dequantises through the shared scratch the q projection reads.
         bool kvOverlap = AttnProjOverlap && Q4AttentionHook is not null && !bidirectionalBlock
-            && (attnXq || (seqLen > 16 && !IsScratchQuant(attnW.QDeviceQuantType) && !IsScratchQuant(attnW.KDeviceQuantType) && !IsScratchQuant(attnW.VDeviceQuantType)));
+            && (attnXq || (seqLen == 1 && K1F32InMode != 0 && _k1R4 is not null) || (seqLen > 16 && !IsScratchQuant(attnW.QDeviceQuantType) && !IsScratchQuant(attnW.KDeviceQuantType) && !IsScratchQuant(attnW.VDeviceQuantType)));
         if (kvOverlap)
         {
             RecordMatmul(cmdBuf, attnW.KWeight, attnW.KDeviceQuantType,
@@ -3698,10 +3707,39 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             || _kernels.QuantizeQ8_1RowsActivations is null || (k & 31) != 0) return false;
         if (QuantizeQ8_1RowsKernel.PackedBytes(n, k) > _state.MoeExpandedInputXq.Size
             || QuantizeQ8_1RowsKernel.ScaleBytes(n, k) > _state.MoeExpandedInputXds.Size) return false;
+        if (n == 1) Q8RowQuantiseCount++;
+        if (n == 1 && K1SkipRowQuantise) return true;
+        if (n == 1 && K1F32InMode != 0 && (K1F32InMode == 3 ? _k1K4 : _k1R4) is not null) return false;   // #2239 r2 K1: callers fall back to the F32-in GEMV   // #2239 r2 K1 ceiling (timing only): the GEMVs read a stale Q8_1 row, no quantise, no barrier
         _kernels.QuantizeQ8_1RowsActivations.Record(cmdBuf, input, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, n: n, k: k);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         return true;
     }
+
+    /// <summary>Diagnostic (#2239 r2 K1): one-row Q8_1 activation quantises recorded (dense Q8_0 GEMVs and the GR down / up).</summary>
+    internal static long Q8RowQuantiseCount;
+
+    /// <summary>Diagnostic (#2239 r2 K1 ceiling, timing only, output is garbage): skip every one-row Q8_1 activation quantise and its barrier.</summary>
+    internal static bool K1SkipRowQuantise { get; set; }
+
+    /// <summary>Diagnostic (#2239 r2 K1): one-row Q8_0 GEMVs read the F32 activation (no Q8_1 quantise). 0 = off, 2 = 4 rows x 1 subgroup per workgroup, 3 = 1 row x 4 subgroups, 4 = by shape (rows >= 1024 -> 2 else 3).</summary>
+    internal static int K1F32InMode { get; set; }
+
+    /// <summary>Diagnostic / lossless candidate (#2239 r2): the GDN alpha / beta GEMVs reuse the qkv/gate Q8_1 row instead of quantising the same row twice more behind two barriers.</summary>
+    internal static bool GdnAbShareXq { get; set; }
+
+    private DotLLM.Vulkan.Kernels.MatMulQ8_0F32InPairKernel? _k1R4, _k1K4;
+
+    internal bool Q4AttachK1(string spvDir)
+    {
+        _k1R4 ??= DotLLM.Vulkan.Kernels.MatMulQ8_0F32InPairKernel.TryCreate(_device, spvDir, rows: 4, ksplit: 1);
+        _k1K4 ??= DotLLM.Vulkan.Kernels.MatMulQ8_0F32InPairKernel.TryCreate(_device, spvDir, rows: 1, ksplit: 4);
+        return _k1R4 is not null && _k1K4 is not null;
+    }
+
+    internal static long K1F32InDispatches;
+
+    /// <summary>Diagnostic (#2239 r2 B1): record the GDN qkv GEMV a second time behind a barrier (fixed cost vs rate limit; output unchanged, the copy rewrites the same values).</summary>
+    internal static bool B1GdnQkvTwice { get; set; }
 
     /// <summary>Runtime switch for the 2..8-row multi-column GEMVs (#876); <c>DOTLLM_VK_SMALLROW_GEMV=0</c> at startup disables (A/B and diagnostics).</summary>
     internal static bool SmallRowGemvEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_SMALLROW_GEMV") != "0";
@@ -3762,6 +3800,12 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             case QuantizationType.Q8_0:
                 if (seqLen == 1 && _kernels.MatMulQ8Mmvq is not null && (xqReady || TryPrepareQ8Activations(cmdBuf, input, inputDim)))
                     _kernels.MatMulQ8Mmvq.Record(cmdBuf, weights, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, output, m: outputDim, k: inputDim);
+                else if (seqLen == 1 && K1F32InMode != 0 && (inputDim & 31) == 0
+                         && ((K1F32InMode == 3 || (K1F32InMode == 4 && outputDim < 1024)) ? _k1K4 : _k1R4) is { } k1)
+                {
+                    K1F32InDispatches++;
+                    k1.Record(cmdBuf, weights, weights, input, output, output, outputDim, 0, inputDim);
+                }
                 else if (seqLen == 1)
                     _kernels.MatMulQ8.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim);
                 else if (SmallRowQ8(seqLen) && (inputDim & 31) == 0 && SmallRowQ8Prepare(cmdBuf, input, inputDim, seqLen, xqReady))

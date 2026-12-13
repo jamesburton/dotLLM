@@ -95,7 +95,7 @@ public sealed class MatMulQ8_0F32InPairKernel : IDisposable
         VulkanDevice.Buffer y0, VulkanDevice.Buffer y1, int m0, int m1, int k)
     {
         if (m0 <= 0) throw new ArgumentOutOfRangeException(nameof(m0));
-        if (m1 <= 0) throw new ArgumentOutOfRangeException(nameof(m1));
+        if (m1 < 0) throw new ArgumentOutOfRangeException(nameof(m1));   // #2239 r2 K1: m1 = 0 = a single-tensor F32-in GEMV (binding 1 / 4 alias binding 0 / 3, never read)
         if (k <= 0 || (k % QuantFormat.LegacyGroupSize) != 0) throw new ArgumentException($"k must be a multiple of {QuantFormat.LegacyGroupSize}, got {k}", nameof(k));
 
         int blocksPerRow = k / QuantFormat.LegacyGroupSize;
