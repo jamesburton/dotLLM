@@ -205,10 +205,10 @@ internal sealed unsafe class CudaInkling2Kernels : IDisposable
     }
 
     /// <summary>Dense F16-activation LoRA delta: <c>y[t, :] += scale A (B x[t, :])</c> (two stream-ordered launches through <paramref name="tmp"/> [rows, rank], F32 or BF16).</summary>
-    public void LoraDense(nint x, nint bF16, nint aF16, nint tmp, nint y, int rows, int inDim, int outDim, int rank, float scale, bool tmpBf16, nint stream)
+    public void LoraDense(nint x, nint bF16, nint aF16, nint tmp, nint y, int rows, int inDim, int outDim, int rank, float scale, bool tmpBf16, nint stream, bool truncateTmpMutant = false)
     {
         if (!HasLora) throw new NotSupportedException("CUDA Inkling 2 LoRA: lora_delta_f16.ptx lacks the F16-activation entry points (stale PTX directory); rebuild native/ptx.");
-        int tb = tmpBf16 ? 1 : 0;
+        int tb = tmpBf16 ? (truncateTmpMutant ? 2 : 1) : 0;   // 2 = the test mutant that truncates instead of rounding the BF16 tmp
         const int ROWS = 4;
         void** a = stackalloc void*[] { &x, &bF16, &tmp, &inDim, &rank, &rows, &tb };
         Launch(_loraB, (uint)rank, (uint)((rows + ROWS - 1) / ROWS), 1, 128, stream, a);
@@ -220,10 +220,10 @@ internal sealed unsafe class CudaInkling2Kernels : IDisposable
     /// Routed-expert (indexed) F16-activation LoRA delta over <paramref name="rows"/> rows: row p picks the factors of expert <c>sel[p]</c> from the device pointer tables, reads x row
     /// <c>p / xDiv</c>, and WRITES <c>scale A_e (B_e x)</c> to <c>y[p * yStride + yOff + m]</c> (zero for an expert the adapter does not target).
     /// </summary>
-    public void LoraIndexed(nint x, nint sel, nint bTab, nint aTab, nint tmp, nint y, int rows, int inDim, int outDim, int rank, float scale, int xDiv, int yStride, int yOff, bool tmpBf16, nint stream)
+    public void LoraIndexed(nint x, nint sel, nint bTab, nint aTab, nint tmp, nint y, int rows, int inDim, int outDim, int rank, float scale, int xDiv, int yStride, int yOff, bool tmpBf16, nint stream, bool truncateTmpMutant = false)
     {
         if (!HasLora) throw new NotSupportedException("CUDA Inkling 2 LoRA: lora_delta_f16.ptx lacks the F16-activation entry points (stale PTX directory); rebuild native/ptx.");
-        int tb = tmpBf16 ? 1 : 0;
+        int tb = tmpBf16 ? (truncateTmpMutant ? 2 : 1) : 0;   // 2 = the test mutant that truncates instead of rounding the BF16 tmp
         void** a = stackalloc void*[] { &x, &sel, &bTab, &tmp, &inDim, &rank, &rows, &xDiv, &tb };
         Launch(_loraBix, (uint)rank, (uint)rows, 1, 128, stream, a);
         void** b = stackalloc void*[] { &tmp, &sel, &aTab, &y, &outDim, &rank, &rows, &scale, &yStride, &yOff, &tb };

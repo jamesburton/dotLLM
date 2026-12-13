@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Core.Vision;
@@ -88,6 +89,10 @@ internal enum CudaInkling2Mutant
     LoraDownAfterRouteWeight,
     /// <summary>LoRA: the <c>alpha / rank</c> scale is dropped (applied as 1).</summary>
     LoraDropScale,
+    /// <summary>LoRA: every site uses the adapter-wide <c>alpha / rank</c> scale instead of its own per-site scale (#2207).</summary>
+    LoraGlobalScale,
+    /// <summary>LoRA: the sequence state is not bound to the adapter that advanced it (a cross-adapter continuation is no longer refused).</summary>
+    LoraNoOwnershipGuard,
 }
 
 /// <summary>
@@ -543,6 +548,8 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         slot.K = k; slot.V = v; slot.Capacity = positions;
     }
 
+    private readonly object _stateOwner = new();   // identity of the model-owned sequence state (conv windows + K/V) for LoraOwnership (#2143)
+
     /// <inheritdoc/>
     public void ResetSequenceState()
     {
@@ -556,6 +563,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
             CudaDriverApi.cuMemsetD8_v2(s.AttnConv, 0, (nuint)hb).ThrowOnError(); CudaDriverApi.cuMemsetD8_v2(s.FfnConv, 0, (nuint)hb).ThrowOnError();
         }
         _length = 0;
+        LoraOwnership.Clear(_stateOwner);   // a zero state belongs to nobody (the next forward binds it)
     }
 
     // ───────────────────────────── forward ─────────────────────────────
@@ -623,6 +631,10 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         try
         {
             BeginLora(adapter);
+            // The conv windows and K/V are conditioned on the adapter that advanced them: continuing under another adapter (or the base model) would blend two models, so it is refused before anything is enqueued.
+            // A zero-scale or empty adapter runs the base kernels and so counts as the base model.
+            if (Mutant != CudaInkling2Mutant.LoraNoOwnershipGuard)
+                LoraOwnership.Bind(_stateOwner, _lora is null ? null : adapter, continuing: positions[0] > 0, hasHistory: _length > 0, "Inkling 2 sequence state");
             for (int c0 = 0; c0 < T; c0 += _chunk)
             {
                 int Tc = Math.Min(_chunk, T - c0);
@@ -881,22 +893,22 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         int guMut = 0, dnMut = 0;
         if (_lora is not null)
         {
-            bool lg = LoraExpertGroup(slotIx, ip, "gate_proj", out nint gA, out nint gB), lu = LoraExpertGroup(slotIx, ip, "up_proj", out nint uA, out nint uB);
+            bool lg = LoraExpertGroup(slotIx, ip, "gate_proj", out nint gA, out nint gB, out int gR, out float gS), lu = LoraExpertGroup(slotIx, ip, "up_proj", out nint uA, out nint uB, out int uR, out float uS);
             if (lg || lu)
             {
                 // The per-(token, slot) gate / up deltas [P, 2 * ff] (gate columns first): an unadapted half is written as zero.
                 guDelta = LoraGuScratch();
                 bool swap = Mutant == CudaInkling2Mutant.LoraSwapGateUp;
-                LoraExpert(lg ? gB : _nullTab, lg ? gA : _nullTab, _mn, guDelta, P, H, _ff, _topk, 2 * _ff, swap ? _ff : 0);
-                LoraExpert(lu ? uB : _nullTab, lu ? uA : _nullTab, _mn, guDelta, P, H, _ff, _topk, 2 * _ff, swap ? 0 : _ff);
+                LoraExpert(lg ? gB : _nullTab, lg ? gA : _nullTab, lg ? gR : 1, lg ? gS : 0f, _mn, guDelta, P, H, _ff, _topk, 2 * _ff, swap ? _ff : 0);
+                LoraExpert(lu ? uB : _nullTab, lu ? uA : _nullTab, lu ? uR : 1, lu ? uS : 0f, _mn, guDelta, P, H, _ff, _topk, 2 * _ff, swap ? 0 : _ff);
                 if (Mutant == CudaInkling2Mutant.LoraBeforeExpertScale) guMut = 1;
             }
         }
         _k.MoeGateUp(gt, lw.GateUp, _mn, _sel, guScale, guDelta, _h, _ff, H, _topk, _c.SituBeta, _c.SituLinearBeta, guMut, P, s);
-        if (_lora is not null && LoraExpertGroup(slotIx, ip, "down_proj", out nint dA, out nint dB))
+        if (_lora is not null && LoraExpertGroup(slotIx, ip, "down_proj", out nint dA, out nint dB, out int dR, out float dS))
         {
             dDelta = LoraDownScratch();
-            LoraExpert(dB, dA, _h, dDelta, P, _ff, H, 1, H, 0);
+            LoraExpert(dB, dA, dR, dS, _h, dDelta, P, _ff, H, 1, H, 0);
             if (Mutant == CudaInkling2Mutant.LoraDownAfterRouteWeight) dnMut = 1;
         }
         _k.MoeDown(dt, lw.Down, _h, _sel, _selW, dnScale, dDelta, _moe, H, _ff, _topk, dnMut, T, s);

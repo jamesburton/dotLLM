@@ -242,6 +242,28 @@ internal sealed unsafe class Inkling2CudaFixture : IDisposable
     }
 
     // ───────────────────────────── adapters and the merged-weights oracle ─────────────────────────────
+    /// <summary>
+    /// Like <see cref="BuildAdapter"/> but every site carries its OWN rank and scale (<paramref name="pick"/>: site to (rank, scale)); the adapter-wide rank is the largest and its alpha is arbitrary (a site
+    /// scale overrides it), so a host that applies the adapter-wide scale or rank to a site is visibly wrong.
+    /// </summary>
+    public LoraAdapter BuildPerSiteAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, Func<int, string, (int Rank, float Scale)> pick, float alpha = 3f, int seed = 11, float amplitude = 0.15f)
+    {
+        var list = sites.ToList();
+        int maxRank = list.Max(s => pick(s.Layer, s.Proj).Rank);
+        var adapter = new LoraAdapter(name, maxRank, alpha, ["fixture"]);
+        foreach (var (layer, proj) in list)
+        {
+            var (rank, siteScale) = pick(layer, proj);
+            var (inDim, outDim) = DimsOf(layer, proj);
+            var rng = new Random((int)Inkling2LoraFixture.StableSeed(seed, proj, layer));
+            nint b = LoraAdapter.AllocAligned((long)rank * inDim), a = LoraAdapter.AllocAligned((long)outDim * rank);
+            for (long i = 0; i < (long)rank * inDim; i++) ((float*)b)[i] = ((float)rng.NextDouble() * 2f - 1f) * amplitude;
+            for (long i = 0; i < (long)outDim * rank; i++) ((float*)a)[i] = ((float)rng.NextDouble() * 2f - 1f) * amplitude;
+            adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, inDim, outDim, SiteRank: rank, SiteScale: siteScale));
+        }
+        return adapter;
+    }
+
 
     /// <summary>An adapter over <paramref name="sites"/> with distinct random factors per (layer, site): B = [rank, in], A = [out, rank]; the seed mixes the layer and the site name.</summary>
     public LoraAdapter BuildAdapter(string name, IEnumerable<(int Layer, string Proj)> sites, int rank, float alpha, int seed = 11, float amplitude = 0.15f)
@@ -265,10 +287,10 @@ internal sealed unsafe class Inkling2CudaFixture : IDisposable
     /// </summary>
     public void Merge(ILoraAdapter adapter)
     {
-        float scale = adapter.Alpha / adapter.Rank;
-        int rank = adapter.Rank;
         foreach (var (layer, proj, _, w) in adapter.EnumerateWeights()!)
         {
+            float scale = adapter.ScaleFor(in w);   // per-site rank and scale (#2172 / #2207)
+            int rank = adapter.RankFor(in w);
             float* A = (float*)w.AHandle, B = (float*)w.BHandle;
             string tensor; long rowBase = 0; int rowsPerExpert; float divisor = 1f;
             if (Inkling2Lora.TryParseExpertSite(proj, out int e, out string kind))

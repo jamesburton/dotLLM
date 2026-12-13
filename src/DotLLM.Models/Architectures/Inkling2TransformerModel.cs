@@ -422,7 +422,40 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         int layer = LoraLayerKey(slot, ip, proj);
         if (layer < 0) return;
         fixed (float* xp = x) fixed (float* yp = y)
+        {
+            if (LoraEmulateBf16Tmp && TryApplyLoraBf16Tmp(ad, layer, proj, xp, yp, T, inDim, outDim)) return;
             LoraProjection.Apply(ad, layer, proj, xp, yp, T, inDim, outDim, _pool);
+        }
+    }
+
+    /// <summary>Test seam: the CPU delta rounds its rank-sized stage-1 intermediate to BF16 (nearest even) like the CUDA default, so the CUDA BF16 tmp can be checked against a prediction instead of the F32 oracle.</summary>
+    internal bool LoraEmulateBf16Tmp { get; set; }
+
+    private static bool TryApplyLoraBf16Tmp(ILoraAdapter ad, int layer, string proj, float* x, float* y, int tokens, int input, int output)
+    {
+        if (ad.GetLayerWeights(layer, proj, LoraRegion.Any) is not { } w || w.HasMagnitude
+            || w.WeightDType != LoraWeightDType.F32 || w.ResolvedAWeightDType != LoraWeightDType.F32) return false;
+        if (w.InputDim != input || w.OutputDim != output) return false;
+        float scale = LoraAdapterMath.SiteScale(ad, in w);
+        int rank = LoraAdapterMath.SiteRank(ad, in w);
+        float* bF = (float*)w.BHandle, aF = (float*)w.AHandle;   // B [rank, in], A [out, rank]
+        var tmp = new float[rank];
+        for (int t = 0; t < tokens; t++)
+        {
+            for (int r = 0; r < rank; r++)
+            {
+                float s = 0f;
+                for (int k = 0; k < input; k++) s += bF[r * input + k] * x[t * input + k];
+                tmp[r] = DotLLM.Cpu.Kernels.OlalaOps.FromBf16(DotLLM.Cpu.Kernels.OlalaOps.ToBf16(s));
+            }
+            for (int m = 0; m < output; m++)
+            {
+                float acc = 0f;
+                for (int r = 0; r < rank; r++) acc += aF[m * rank + r] * tmp[r];
+                y[t * output + m] += scale * acc;
+            }
+        }
+        return true;
     }
 
     private static bool SiteMatches(string proj, string? pattern)

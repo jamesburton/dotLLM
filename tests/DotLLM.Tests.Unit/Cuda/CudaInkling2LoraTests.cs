@@ -2,6 +2,8 @@ using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Vision;
 using DotLLM.Cuda.Architectures;
+using DotLLM.Models.Architectures;
+using DotLLM.Tests.Unit.Models.Architectures;
 using Xunit;
 using Xunit.Abstractions;
 using static DotLLM.Tests.Unit.Cuda.Inkling2CudaRig;
@@ -301,5 +303,136 @@ public sealed unsafe class CudaInkling2LoraTests
         float bar = 4 * DeltaFrac * effect;
         _out.WriteLine($"{mutant} {site}: moves the logits by {moved:G4} (effect {effect:G4}, bar {bar:G3})");
         Assert.True(moved > bar, $"{mutant} {site} survived: it moved the output by {moved}, below 4x the parity bound {bar}");
+    }
+
+    // ───────────────────────────── per-site rank and scale, BF16 prediction, ownership (#2172 / #2207 / #2143) ─────────────────────────────
+
+    /// <summary>Every site its own rank (2..7) and scale; the experts of one (layer, kind) group share one when <paramref name="mixExperts"/> is false, and differ per expert when true.</summary>
+    private static (int Rank, float Scale) PickSite(int layer, string proj, bool mixExperts)
+    {
+        bool expert = Inkling2Lora.TryParseExpertSite(proj, out int e, out string kind);
+        string key = expert ? (mixExperts ? kind + e : kind) : proj;
+        int h = (int)(Inkling2LoraFixture.StableSeed(3, key, layer) % 1000);
+        return (2 + h % 6, 0.3f + 0.15f * (h / 6 % 5));
+    }
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PerSiteRankAndScale_MatchTheCpuDelta_AndTheMergedWeightsOracle_AndDifferFromUniform(bool mixExperts)
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 128);
+        using var perSite = rig.Fx.BuildPerSiteAdapter("per-site", rig.Fx.AllSites(), (l, p) => PickSite(l, p, mixExperts));
+        CompareDelta(rig, perSite, DeltaFrac, mixExperts ? "per-site, experts mixed within a group" : "per-site");
+        if (mixExperts) Assert.True(rig.Cuda.LoraPaddedGroups > 0, "mixed-rank experts must have been staged as padded groups");
+        else Assert.Equal(0, rig.Cuda.LoraPaddedGroups);
+        // control: the uniform adapter (the largest rank, the adapter-wide scale) must be visibly different, so the per-site path is what the parity above measures
+        using var uniform = rig.Fx.BuildAdapter("uniform", rig.Fx.AllSites(), 7, 3f);
+        float[] cp = CpuRun(rig.Cpu, Prompt, perSite), cu = CpuRun(rig.Cpu, Prompt, uniform);
+        Assert.True(MaxAbs(Sub(cp, cu)) > MinEffect, "the per-site adapter must differ from the uniform one");
+        // merged weights: each site's own (alpha / rank) folded into the CPU model's weights
+        var merged = rig.MergedOracle(perSite, Inkling2ExpertFormat.Q8_0);
+        float[] baseCpu = CpuRun(rig.Cpu, Prompt), mergedCpu = CpuRun(merged, Prompt), cuda = rig.CudaRun(Prompt, perSite);
+        Assert.True(MaxDiff(mergedCpu, baseCpu) > MinEffect);
+        AssertClose(mergedCpu, cuda, MergedAbs, MergedRel, "per-site runtime adapter vs merged weights");
+    }
+
+    [SkippableFact]
+    public void PerSiteScale_Mutant_UsesTheAdapterWideScale_AndMovesTheOutput()
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 128);
+        using var adapter = rig.Fx.BuildPerSiteAdapter("per-site", rig.Fx.AllSites(), (l, p) => PickSite(l, p, false));
+        float[] good = rig.CudaRun(Prompt, adapter);
+        float effect = MaxAbs(Sub(good, rig.CudaRun(Prompt)));
+        rig.Cuda.Mutant = CudaInkling2Mutant.LoraGlobalScale;
+        float[] bad = rig.CudaRun(Prompt, adapter);
+        rig.Cuda.Mutant = CudaInkling2Mutant.None;
+        _out.WriteLine($"global-scale mutant moves the logits by {MaxAbs(Sub(bad, good)):G4} (effect {effect:G4})");
+        Assert.True(MaxAbs(Sub(bad, good)) > 4 * DeltaFrac * effect, "the adapter-wide-scale mutant survived");
+    }
+
+    /// <summary>A site with scale 0 runs the base kernel (no launch); an adapter whose sites all have scale 0 runs no LoRA kernel at all, even when its adapter-wide alpha is not 0.</summary>
+    [SkippableFact]
+    public void PerSiteZeroScale_RunsTheBaseKernels()
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 4);
+        float[] b = rig.CudaRun(Prompt);
+        using var allZero = rig.Fx.BuildPerSiteAdapter("zero", rig.Fx.AllSites(), (l, p) => (3, 0f), alpha: 5f);
+        long d0 = rig.Cuda.LoraDenseLaunches, e0 = rig.Cuda.LoraExpertLaunches;
+        AssertBitIdentical(b, rig.CudaRun(Prompt, allZero), "every site at scale 0 although alpha is 5");
+        Assert.Equal(d0, rig.Cuda.LoraDenseLaunches); Assert.Equal(e0, rig.Cuda.LoraExpertLaunches);
+        // only the dense sites live: no expert launch, and the logits move
+        using var denseOnly = rig.Fx.BuildPerSiteAdapter("dense", rig.Fx.AllSites(), (l, p) => (3, Inkling2Lora.TryParseExpertSite(p, out _, out _) ? 0f : 0.8f));
+        long e1 = rig.Cuda.LoraExpertLaunches;
+        Assert.True(MaxAbs(Sub(rig.CudaRun(Prompt, denseOnly), b)) > MinEffect, "the live dense sites must move the logits");
+        Assert.Equal(e1, rig.Cuda.LoraExpertLaunches);
+    }
+
+    /// <summary>
+    /// The default BF16 stage-1 tmp against the CPU model's BF16 PREDICTION (its tmp rounded to nearest even, like the kernel), not the F32 oracle: the rounding of the tmp is then common to both sides, so a
+    /// kernel that truncates instead of rounding stands out. Mutant: the truncating tmp.
+    /// </summary>
+    [SkippableFact]
+    public void Bf16Default_MatchesTheCpuBf16Prediction_AndKillsTheTruncateMutant()
+    {
+        Skip.If(!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")), "DOTLLM_LORA_TMP is set: this test measures the unset product default");
+        using var rig = Inkling2CudaRig.Build(chunk: 128);
+        using var adapter = rig.Fx.BuildAdapter("all", rig.Fx.AllSites(), 40, Alpha, amplitude: 0.1f);
+        float[] cb = CpuRun(rig.Cpu, Prompt), ub = rig.CudaRun(Prompt);
+        float[] cpuF32 = Sub(CpuRun(rig.Cpu, Prompt, adapter), cb);
+        rig.Cpu.LoraEmulateBf16Tmp = true;
+        float[] cpuBf16;
+        try { cpuBf16 = Sub(CpuRun(rig.Cpu, Prompt, adapter), cb); } finally { rig.Cpu.LoraEmulateBf16Tmp = false; }
+        rig.Cuda.LoraTmpBf16Override = null;   // the product default
+        float[] dev = Sub(rig.CudaRun(Prompt, adapter), ub);
+        rig.Cuda.LoraTruncateTmpMutant = true;
+        float[] trunc = Sub(rig.CudaRun(Prompt, adapter), ub);
+        rig.Cuda.LoraTruncateTmpMutant = false;
+        float effect = MaxAbs(cpuBf16);
+        float vsPrediction = MaxAbs(Sub(dev, cpuBf16)), vsF32 = MaxAbs(Sub(dev, cpuF32)), truncVsPrediction = MaxAbs(Sub(trunc, cpuBf16)), emulation = MaxAbs(Sub(cpuBf16, cpuF32));
+        _out.WriteLine($"effect {effect:G4}; CPU BF16 prediction vs CPU F32: {emulation:E3}; CUDA default vs prediction {vsPrediction:E3}, vs F32 oracle {vsF32:E3}; truncate mutant vs prediction {truncVsPrediction:E3}");
+        Assert.True(effect > MinEffect);
+        Assert.True(vsPrediction <= DeltaFrac * effect, $"the BF16 default deviates from the BF16 prediction: {vsPrediction:E3} of effect {effect:G4}");
+        Assert.True(truncVsPrediction > vsPrediction, $"the truncate-tmp mutant ({truncVsPrediction:E3}) is no further from the BF16 prediction than the real kernel ({vsPrediction:E3})");
+    }
+
+    // ───────────────────────────── adapter ownership of the sequence state ─────────────────────────────
+
+    /// <summary>Continuing a sequence under another adapter, or under the base model, would mix two models in the conv windows and K/V: refused before anything runs. A zero-scale adapter counts as the base model.</summary>
+    [SkippableFact]
+    public void CrossAdapterContinuation_IsRefused_AndAFreshSequenceRestarts()
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 128);
+        using var a = rig.Fx.BuildAdapter("a", rig.Fx.AllSites(), 5, Alpha, seed: 11);
+        using var c = rig.Fx.BuildAdapter("c", rig.Fx.AllSites(), 5, Alpha, seed: 29);
+        using var zero = rig.Fx.BuildAdapter("zero", rig.Fx.AllSites(), 5, alpha: 0f);
+        var model = (IModel)rig.Cuda;
+        int n = Prompt.Length;
+        int[] pos = Enumerable.Range(0, n).ToArray();
+        using (var _ = model.Forward(Prompt, pos, -1, null, a, null, true)) { }
+        int[] next = [n];
+        using (var _ = model.Forward([4], next, -1, null, a, null, true)) { }   // the same adapter continues
+        int[] after = [n + 1];
+        Assert.Throws<LoraStateConflictException>(() => { using var _ = model.Forward([4], after, -1, null, c, null, true); });
+        Assert.Throws<LoraStateConflictException>(() => { using var _ = model.Forward([4], after, -1, null, null, null, true); });
+        Assert.Throws<LoraStateConflictException>(() => { using var _ = model.Forward([4], after, -1, null, zero, null, true); });
+        using (var _ = model.Forward([4], after, -1, null, a, null, true)) { }   // refusals changed nothing: A still continues
+        // a new sequence (position 0) restarts under any owner, and the base model's state is then bound to the base
+        float[] fresh = rig.CudaRun(Prompt, c);
+        Assert.True(MaxAbs(fresh) > 0f);
+        Assert.Throws<LoraStateConflictException>(() => { using var _ = model.Forward([4], [n], -1, null, null, null, true); });   // the new sequence belongs to C
+    }
+
+    [SkippableFact]
+    public void OwnershipMutant_LetsACrossAdapterContinuationThrough()
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 128);
+        using var a = rig.Fx.BuildAdapter("a", rig.Fx.AllSites(), 5, Alpha, seed: 11);
+        var model = (IModel)rig.Cuda;
+        int n = Prompt.Length;
+        using (var _ = model.Forward(Prompt, Enumerable.Range(0, n).ToArray(), -1, null, a, null, true)) { }
+        rig.Cuda.Mutant = CudaInkling2Mutant.LoraNoOwnershipGuard;
+        try { using var _ = model.Forward([4], [n], -1, null, null, null, true); }   // would throw with the guard
+        finally { rig.Cuda.Mutant = CudaInkling2Mutant.None; }
     }
 }
