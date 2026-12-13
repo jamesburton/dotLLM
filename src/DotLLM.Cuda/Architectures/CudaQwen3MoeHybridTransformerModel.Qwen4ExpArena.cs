@@ -103,6 +103,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         _q4ArenaDevice = AllocDevice(arena.Bytes);
         _q4Arena = arena;
         AttachQ4Arena(arena);
+        // One line per build or growth (rare): states which sharing level really ran, so an A/B log proves its arm (#2349).
+        Console.Error.WriteLine($"[dotllm] qwen4exp CUDA stage arena: sharing {shape.Sharing} (DOTLLM_Q4E_CUDA_ARENA={Environment.GetEnvironmentVariable("DOTLLM_Q4E_CUDA_ARENA") ?? "unset"}), {arena.Rows} rows, {arena.Bytes >> 20} MiB{(shape.Mutant != default ? $", MUTANT {shape.Mutant}" : "")}");
     }
 
     private void ReleaseQ4Arena()
