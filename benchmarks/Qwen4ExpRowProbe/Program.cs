@@ -548,6 +548,23 @@ void Exec(string line, StringBuilder o)
         case "forcedscan":   // forcedscan <tokens> : #2290 fraction of JSON-schema steps with exactly one legal token along the model's own output
             HybridAb.ForcedScan(model, tok, a, o);
             break;
+        case "draudit":   // draudit <dir> <n> <k> [all|label,...] : #2239 M1 draft trace (full-head drafts + accept) for the offline shortlist audit
+        {
+            var want = a.Length > 4 && a[4] != "all" ? a[4].Split(',').ToHashSet() : null;
+            for (int pi = 0; pi < prompts.Length; pi++)
+                if (want is null || want.Contains($"prompt{pi}"))
+                    DraftAudit.Run(model, tok, $"prompt{pi}", tok.Encode(prompts[pi]).ToArray(), int.Parse(a[2]), int.Parse(a[3]), a[1], vocab, o);
+            foreach (var (lbl, txt) in DraftAudit.ExtraPrompts)
+                if (want is null || want.Contains(lbl))
+                    DraftAudit.Run(model, tok, lbl, tok.Encode(txt).ToArray(), int.Parse(a[2]), int.Parse(a[3]), a[1], vocab, o);
+            if (want is null || want.Contains("long"))
+                DraftAudit.Run(model, tok, "long", Ids(1024, 11), int.Parse(a[2]), int.Parse(a[3]), a[1], vocab, o);
+            var types = file.Metadata.ContainsKey("tokenizer.ggml.token_type") ? file.Metadata.GetInt32Array("tokenizer.ggml.token_type") : Array.Empty<int>();
+            var special = Enumerable.Range(0, types.Length).Where(i => types[i] != 1).ToArray();   // anything that is not a normal token
+            File.WriteAllBytes(Path.Combine(a[1], "special.i32"), MemoryMarshal.AsBytes(special.AsSpan()).ToArray());
+            o.AppendLine($"draudit: {special.Length} non-normal token ids -> special.i32");
+            break;
+        }
         case "specp":  // specp <promptIdx|all> <n> <k> : the short chat/code prompts
         {
             for (int pi = 0; pi < prompts.Length; pi++)
