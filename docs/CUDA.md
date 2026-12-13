@@ -1634,7 +1634,7 @@ Between forwards the scratch is the lowest-priority consumer: K/V growth, a chec
 | `adaptive` | measured for the life of the process | logits can differ run to run | 176 tok/s |
 | `fixed` | constants | the split does not depend on timing, in any process | 137 tok/s |
 
-With `frozen`, the prompt that calibrates can differ from its repeat, and another process calibrates again and can settle on another split. Repeatability was measured within one process only; across processes it is not verified for any mode.
+With `frozen`, the prompt that calibrates can differ from its repeat, and another process calibrates again and can settle on another split. Measured on the real 35B (RTX 3060, 2026-12-13): 0 of 248,320 last-row logits differ between repeats within a process; across processes, six `frozen` runs gave six different results and two `fixed` runs gave identical ones. Use `fixed` when output must repeat across restarts.
 
 **Scratch per forward chunk** (rows per chunk as above): residual `rows x streams x hidden x 2 B`, group-norm and mix scratch `2 x rows x streams x hidden x 2 B`, plus the indexer scores `rows x visible blocks x 2 B` capped at 64 MiB per attention step.
 

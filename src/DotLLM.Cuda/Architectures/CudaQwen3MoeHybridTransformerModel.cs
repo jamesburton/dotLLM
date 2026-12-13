@@ -2288,6 +2288,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     //  GDN token-mixing body
     // ──────────────────────────────────────────────────────────────────────
 
+    /// <summary>Measurement seam (#2347): true restores the per-token copy loop so a same-session A/B against the one-launch split is possible. Off in production.</summary>
+    internal static bool GdnQkvSplitPerTokenCopies { get; set; }
+
     /// <summary>
     /// GDN (Gated DeltaNet) token-mixing forward. Reads pre-normed activations from
     /// <see cref="CudaQwen3MoeHybridForwardState.NormOutput"/> and writes the ssm_out
@@ -2340,6 +2343,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         ApplyLoraSite("in_proj_a", normOut, alphaBuf, seqLen);   // both gate branches (F32 GEMM and BF16-narrowed); before the decay and sigmoid
         ApplyLoraSite("in_proj_b", normOut, betaBuf, seqLen);
 
+        Q4Stage("gdn.proj");
         // ── 2. Decay g and write-gate beta ──
         // g[t, vh] = exp(softplus(alpha[t, vh] + dt_bias[vh]) * A[vh])
         // beta = sigmoid(beta_proj)
@@ -2390,26 +2394,38 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         CudaDriverApi.cuMemcpyDtoDAsync_v2(convStateDev, trailRowsSrc,
             (nuint)convStateBytes, streamH).ThrowOnError();
 
+        Q4Stage("gdn.conv");
         // ── 4. De-interleave Q/K/V from conv output, L2-normalise Q and K per head ──
         // Layout per token: [Q (kDim) | K (kDim) | V (vDim)].
-        long rowBytes = (long)convDim * sizeof(float);
-        long kDimBytes = (long)kDim * sizeof(float);
-        long vDimBytes = (long)vDim * sizeof(float);
-        for (int t = 0; t < seqLen; t++)
+        // #2347: one gather launch for all tokens (the same kernel the dense hybrid host uses), instead of three
+        // cuMemcpyDtoDAsync per token. Pure copies, so bit-identical to the loop kept below as the stale-PTX fallback.
+        if (_kernels.HasDeinterleaveF32 && !GdnQkvSplitPerTokenCopies)
         {
-            nint srcRow = qkvBuf + (nint)(t * rowBytes);
-            nint qDst = qBuf + (nint)(t * kDimBytes);
-            nint kDst = kBuf + (nint)(t * kDimBytes);
-            nint vDst = vBuf + (nint)(t * vDimBytes);
-            CudaDriverApi.cuMemcpyDtoDAsync_v2(qDst, srcRow, (nuint)kDimBytes, streamH).ThrowOnError();
-            CudaDriverApi.cuMemcpyDtoDAsync_v2(kDst, srcRow + (nint)kDimBytes, (nuint)kDimBytes, streamH).ThrowOnError();
-            CudaDriverApi.cuMemcpyDtoDAsync_v2(vDst, srcRow + (nint)(2 * kDimBytes), (nuint)vDimBytes, streamH).ThrowOnError();
+            _kernels.LaunchDeinterleaveGdnQkvF32(qkvBuf, qBuf, kBuf, vBuf, kDim, vDim, seqLen, streamH);
+        }
+        else
+        {
+            long rowBytes = (long)convDim * sizeof(float);
+            long kDimBytes = (long)kDim * sizeof(float);
+            long vDimBytes = (long)vDim * sizeof(float);
+            for (int t = 0; t < seqLen; t++)
+            {
+                nint srcRow = qkvBuf + (nint)(t * rowBytes);
+                nint qDst = qBuf + (nint)(t * kDimBytes);
+                nint kDst = kBuf + (nint)(t * kDimBytes);
+                nint vDst = vBuf + (nint)(t * vDimBytes);
+                CudaDriverApi.cuMemcpyDtoDAsync_v2(qDst, srcRow, (nuint)kDimBytes, streamH).ThrowOnError();
+                CudaDriverApi.cuMemcpyDtoDAsync_v2(kDst, srcRow + (nint)kDimBytes, (nuint)kDimBytes, streamH).ThrowOnError();
+                CudaDriverApi.cuMemcpyDtoDAsync_v2(vDst, srcRow + (nint)(2 * kDimBytes), (nuint)vDimBytes, streamH).ThrowOnError();
+            }
         }
 
+        Q4Stage("gdn.split");
         // Per-head L2 normalisation (seqLen * nKHead heads of length dState in each of Q and K).
         _kernels.LaunchL2NormalizeHeadsF32(qBuf, seqLen * nKHead, dState, 1e-6f, streamH);
         _kernels.LaunchL2NormalizeHeadsF32(kBuf, seqLen * nKHead, dState, 1e-6f, streamH);
 
+        Q4Stage("gdn.l2");
         // ── 5. GDN scan — single-token kernel driven by host loop ──
         nint gdnStateDev = _activeGdn.GetGdnStatePtr(gdnOrdinal);
         long qStepBytes = (long)kDim * sizeof(float);
@@ -2436,6 +2452,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
                 nVHead, nKHead, dState, streamH);
         }
 
+        Q4Stage("gdn.scan");
         // ── 6. Per-head RMSNorm(out, ssm_norm) * silu(z) gating ──
         // ssm_norm weight [dState] is broadcast across all (seqLen * nVHead) heads.
         // Reuse the existing RMSNorm-F32 kernel as a per-head normaliser:
@@ -2457,10 +2474,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         else
         _kernels.LaunchSwiGLUF32(zBuf, gdnOut, gdnOut, vDim, seqLen, streamH);
 
+        Q4Stage("gdn.gate");
         // ── 7. ssm_out projection into NormOutput ──
         Gemm(gdnW.OutDevice, gdnW.OutQt, gdnOut, normOut,
              gdnW.OutOutputDim, gdnW.OutInputDim, seqLen);
         ApplyLoraSite("out_proj", gdnOut, normOut, seqLen);   // #2121: input is the gated scan output
+        Q4Stage("gdn.out");
     }
 
     // ──────────────────────────────────────────────────────────────────────
