@@ -28,8 +28,14 @@ public sealed unsafe class VulkanOlalaLoraTests
     private readonly ITestOutputHelper _out;
     public VulkanOlalaLoraTests(ITestOutputHelper output) => _out = output;
 
-    // Provisional gates (see the class remarks): the hook-vs-merged error must be a small fraction of the adapter effect, and a mutant must deviate by several times the hook's own error.
-    private const float ErrFrac = 0.1f, MinEffect = 1e-2f, MutantOverErr = 3f;
+    // Gates set from measurement (Radeon 8060S, Vulkan, f32-activation arm, 2026-12-13; the printed per-site lines are the evidence):
+    //  - hook-vs-merged error: max|hook - merged| <= 7.1e-5 absolute on every site/arm, err/effect <= 2.8e-4 (worst: attn_lambda 2.76e-4, ffn_up_exps.even 1.86e-4); all-sites and per-site-rank runs ~1e-6.
+    //    ErrFrac = 5e-3 leaves ~18x headroom over the worst site and is 20x tighter than the provisional 0.1.
+    //  - effect max|hook - base|: weakest sites attn_shift_k 6.3e-3, attn_shift_v 1.05e-2, attn_lambda 1.7e-2, others >= 6e-2. The provisional 1e-2 failed attn_shift_k, whose effect is real (the
+    //    SkipSite mutant on it deviates by exactly that, and the hook equals the merged model bit-for-bit). MinEffect = 2e-3 is 3x below the weakest site and 28x above the worst absolute error.
+    //  - mutants: smallest mutant/hook-error ratio measured 3.6e3 (SkipSite attn_lambda); the rest 4e4..1e6 or hook error exactly 0. MutantOverErr = 100 keeps >35x headroom and still rejects anything
+    //    that is not far outside the hook's own error; the absolute floor (1e-4) is unchanged.
+    private const float ErrFrac = 5e-3f, MinEffect = 2e-3f, MutantOverErr = 100f;
 
     private static void SkipUnlessGpu()
     {
