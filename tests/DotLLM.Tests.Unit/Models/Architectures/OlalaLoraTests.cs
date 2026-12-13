@@ -224,6 +224,23 @@ public sealed unsafe class OlalaLoraTests : IDisposable
         Assert.Contains(bad, v => !float.IsFinite(v));
     }
 
+    /// <summary>A first forward that fails after it bound the state (an out-of-range token is only seen in the body) must not wedge the state: position 0 under another adapter starts afresh.</summary>
+    [Fact]
+    public void FailedFirstForward_DoesNotWedgeTheStateToItsAdapter()
+    {
+        var model = Model();
+        using var a = F.Adapter("a", F.AllSites(), amp: 0.2f, seed: 1);
+        using var b = F.Adapter("b", F.AllSites(), amp: 0.2f, seed: 2);
+        model.ResetSequenceState();
+        int[] bad = [.. F.Prompt]; bad[^1] = int.MaxValue;
+        Assert.ThrowsAny<ArgumentOutOfRangeException>(() => ((IModel)model).Forward(bad, Pos(bad.Length), -1, null, a).Dispose());
+        float[] viaB = Run(model, b);   // Run resets explicitly; call the forward directly instead to exercise the position-0 path
+        model.ResetSequenceState();
+        Assert.ThrowsAny<ArgumentOutOfRangeException>(() => ((IModel)model).Forward(bad, Pos(bad.Length), -1, null, a).Dispose());
+        using var r = ((IModel)model).Forward(F.Prompt, Pos(F.Prompt.Length), -1, null, b);
+        Assert.Equal(viaB, Read(r));
+    }
+
     private static int PoisonSites(LoraAdapter ad, Func<int, string, bool> pick)
     {
         int n = 0;
