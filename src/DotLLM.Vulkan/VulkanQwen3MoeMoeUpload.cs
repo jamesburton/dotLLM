@@ -352,7 +352,7 @@ internal static class VulkanQwen3MoeMoeUpload
     /// Device format of a host-F32 router (<c>ffn_gate_inp</c>), #2239 / #1107 rule 1. <c>DOTLLM_MOE_ROUTER</c> (legacy <c>DOTLLM_VK_MOE_ROUTER</c>) = <c>f32</c> (default), <c>q8_0</c> (opt-in), <c>f16</c> or <c>bf16</c>, shared with CPU and CUDA (<see cref="DotLLM.Cpu.Kernels.MoeRouterNarrowing"/>).
     /// Q8_0 needs a hidden size that is a multiple of 32; anything else keeps F32. Accumulation is F32 in every kernel.
     /// </summary>
-    internal static QuantizationType ResolveRouterQuantType(int hiddenSize) => DotLLM.Cpu.Kernels.MoeRouterNarrowing.Resolve(hiddenSize);   // one decision for CPU, CUDA and Vulkan
+    internal static QuantizationType ResolveRouterQuantType(int hiddenSize, ReadOnlySpan<float> gate = default) => DotLLM.Cpu.Kernels.MoeRouterNarrowing.Resolve(hiddenSize, gate);   // one decision for CPU, CUDA and Vulkan
 
     /// <summary>Test / probe override of <see cref="ResolveRouterQuantType"/> (null = environment).</summary>
     internal static QuantizationType? RouterFormatOverride { get => DotLLM.Cpu.Kernels.MoeRouterNarrowing.FormatOverride; set => DotLLM.Cpu.Kernels.MoeRouterNarrowing.FormatOverride = value; }
@@ -456,7 +456,7 @@ internal static class VulkanQwen3MoeMoeUpload
         else
         {
             // Streaming mode (residentQuant false) re-uploads every layer per forward: keep it F32 rather than host-quantise on that path.
-            gateQt = residentQuant ? ResolveRouterQuantType(hiddenSize) : QuantizationType.F32;
+            gateQt = residentQuant ? ResolveRouterQuantType(hiddenSize, moe.Gate) : QuantizationType.F32;
             gate = UploadRouter(device, staging, moe.Gate, numE, hiddenSize, gateQt);
             if (residentQuant && Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER_ALL") == "1" && (hiddenSize & 31) == 0)
             {

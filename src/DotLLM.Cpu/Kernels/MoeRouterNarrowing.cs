@@ -30,28 +30,58 @@ public static unsafe class MoeRouterNarrowing
     /// <summary>Test / probe override of the environment (null = read the environment).</summary>
     public static QuantizationType? FormatOverride { get; set; }
 
-    /// <summary>Router storage format for a layer of hidden size <paramref name="hiddenSize"/>: F32 by default; Q8_0 only on opt-in (and F32 again when <c>hidden % 32 != 0</c>).</summary>
-    public static QuantizationType Resolve(int hiddenSize)
+    /// <summary>
+    /// Router storage format for a layer of hidden size <paramref name="hiddenSize"/> whose F32 router is <paramref name="gate"/>.
+    /// <b>Default: BF16 when lossless</b> (every F32 value is exactly a BF16 widened by a 16-bit shift, as in the Qwen4-35B-A3B GGUF: 100% of the router values), else F32
+    /// (a router that would round on narrowing keeps F32 and needs an explicit opt-in or a sign-off). An explicit <c>DOTLLM_MOE_ROUTER</c> / <see cref="FormatOverride"/> wins:
+    /// <c>f32</c>, <c>bf16</c> (round to nearest even), <c>f16</c>, <c>q8_0</c> (needs <c>hidden % 32 == 0</c>, else F32). BF16 and F16 need an even hidden size.
+    /// </summary>
+    public static QuantizationType Resolve(int hiddenSize, ReadOnlySpan<float> gate = default)
     {
         var qt = FormatOverride ?? ParseEnv();
+        if (qt is null)
+            return (hiddenSize & 1) == 0 && !gate.IsEmpty && IsExactlyBf16(gate) ? QuantizationType.BF16 : QuantizationType.F32;
         if (qt == QuantizationType.Q8_0 && (hiddenSize & 31) != 0) return QuantizationType.F32;
-        if (qt == QuantizationType.F16 && (hiddenSize & 1) != 0) return QuantizationType.F32;
-        return qt;
+        if (qt is QuantizationType.F16 or QuantizationType.BF16 && (hiddenSize & 1) != 0) return QuantizationType.F32;
+        return qt.Value;
     }
 
-    private static QuantizationType ParseEnv()
+    /// <summary>True when every F32 value has a zero low half, i.e. is exactly a BF16 widened by a 16-bit shift (the lossless-narrowing test).</summary>
+    public static bool IsExactlyBf16(ReadOnlySpan<float> values)
+    {
+        ReadOnlySpan<uint> words = System.Runtime.InteropServices.MemoryMarshal.Cast<float, uint>(values);
+        for (int i = 0; i < words.Length; i++)
+            if ((words[i] & 0xFFFFu) != 0) return false;
+        return true;
+    }
+
+    private static QuantizationType? ParseEnv()
     {
         string? v = Environment.GetEnvironmentVariable(EnvVar) ?? Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER");
         return v?.ToLowerInvariant() switch
         {
+            "f32" => QuantizationType.F32,
             "f16" => QuantizationType.F16,
             "bf16" => QuantizationType.BF16,
             "q8_0" or "q8" => QuantizationType.Q8_0,
-            _ => QuantizationType.F32,   // default (James, 2026-12-05): F32 router; Q8_0 is opt-in
+            _ => null,   // unset / unknown: the default (BF16 when lossless)
         };
     }
 
-    /// <summary>Host Q8_0 copy of an F32 router, in 64-byte aligned native memory; freed by its finalizer.</summary>
+    /// <summary>Round-to-nearest-even F32 to BF16 (little-endian words); exact when every value is already a BF16 widened (<see cref="IsExactlyBf16"/>).</summary>
+    public static byte[] ToBf16(ReadOnlySpan<float> src, long n)
+    {
+        var dst = new byte[n * 2];
+        for (long i = 0; i < n; i++)
+        {
+            uint b = BitConverter.SingleToUInt32Bits(src[(int)i]);
+            ushort h = float.IsNaN(src[(int)i]) ? (ushort)0x7FC0 : (ushort)((b + 0x7FFF + ((b >> 16) & 1)) >> 16);
+            dst[2 * i] = (byte)h; dst[2 * i + 1] = (byte)(h >> 8);
+        }
+        return dst;
+    }
+
+    /// <summary>Host narrow copy of an F32 router, in 64-byte aligned native memory; freed by its finalizer.</summary>
     public sealed class Q8Router
     {
         /// <summary>Pointer to <c>[experts, hidden/32]</c> Q8_0 blocks (34 bytes each).</summary>
@@ -59,10 +89,10 @@ public static unsafe class MoeRouterNarrowing
         /// <summary>Bytes held.</summary>
         public long Bytes { get; }
 
-        internal Q8Router(ReadOnlySpan<float> gate, int numExperts, int hidden)
+        internal Q8Router(ReadOnlySpan<float> gate, int numExperts, int hidden, QuantizationType qt = QuantizationType.Q8_0)
         {
             long elems = (long)numExperts * hidden;
-            byte[] packed = Quantize.FromFloat32(gate, elems, QuantizationType.Q8_0);
+            byte[] packed = qt == QuantizationType.BF16 ? ToBf16(gate, elems) : Quantize.FromFloat32(gate, elems, qt);
             Bytes = packed.Length;
             Pointer = (nint)NativeMemory.AlignedAlloc((nuint)packed.Length, 64);
             packed.AsSpan().CopyTo(new Span<byte>((void*)Pointer, packed.Length));
@@ -155,6 +185,26 @@ public static unsafe class MoeRouterNarrowing
             var built = new Q8Router(gate, numExperts, hidden);
             r = Interlocked.CompareExchange(ref slot, built, null) ?? built;   // a losing racer's copy is freed by its finalizer
         }
+        return r.Pointer;
+    }
+
+    /// <summary>
+    /// The BF16 host router for the F32 router <paramref name="gate"/> (built once into <paramref name="slot"/>; 1 MiB per Qwen4-35B layer instead of 2), or 0 when another format
+    /// is resolved (<see cref="Resolve"/>: F32 / Q8_0 / F16, or a router that is not exactly BF16 under the default). Read in place by <c>MatMul.GemmBf16</c>
+    /// (F32 activations, weights widened in registers, F32 accumulate) via <see cref="MoeSwiGluMlp.Route"/>'s <c>gateWeightsBf16</c>. <paramref name="decided"/> caches the
+    /// verdict (0 = not decided, 1 = BF16 built, 2 = not BF16) so the exactness scan runs once per layer, not once per forward.
+    /// </summary>
+    public static nint GetBf16(ReadOnlySpan<float> gate, int numExperts, int hidden, ref Q8Router? slot, ref int decided)
+    {
+        int d = Volatile.Read(ref decided);
+        if (d == 2) return 0;
+        var r = Volatile.Read(ref slot);
+        if (d == 1 && r is not null) return r.Pointer;
+        if (gate.Length < (long)numExperts * hidden) return 0;
+        if (Resolve(hidden, gate.Slice(0, numExperts * hidden)) != QuantizationType.BF16) { Volatile.Write(ref decided, 2); return 0; }
+        var built = new Q8Router(gate, numExperts, hidden, QuantizationType.BF16);
+        r = Interlocked.CompareExchange(ref slot, built, null) ?? built;
+        Volatile.Write(ref decided, 1);
         return r.Pointer;
     }
 }

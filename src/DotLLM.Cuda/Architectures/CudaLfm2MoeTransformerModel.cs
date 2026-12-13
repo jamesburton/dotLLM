@@ -170,13 +170,15 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel : IModel
                 }
                 bool allF32 = moe.GateExpsRawQt == QuantizationType.F32 && moe.UpExpsRawQt == QuantizationType.F32 && moe.DownExpsRawQt == QuantizationType.F32;
                 // #2239: Q8_0 router only on DOTLLM_MOE_ROUTER=q8_0 (the same host bytes the CPU and Vulkan read); F32 by default.
-                nint routerQ8 = moe.GateQ8(e, h);
-                nint router = routerQ8 != 0 ? UploadBytes(routerQ8, Dequantize.RowByteSize((long)e * h, QuantizationType.Q8_0)) : UploadFloats(moe.Gate);
+                nint routerBf16 = moe.GateBf16(e, h);   // the default when the router is exactly BF16: 2 bytes/element, read in place
+                nint routerQ8 = routerBf16 != 0 ? 0 : moe.GateQ8(e, h);
+                nint router = routerBf16 != 0 ? UploadBytes(routerBf16, (long)e * h * 2)
+                            : routerQ8 != 0 ? UploadBytes(routerQ8, Dequantize.RowByteSize((long)e * h, QuantizationType.Q8_0)) : UploadFloats(moe.Gate);
                 dst.Moe = new(e, moe.NumExpertsPerTok, h, f, true, router,
                     Bank(moe.GateExpsRaw, moe.GateExpsRawQt, h, f), Bank(moe.UpExpsRaw, moe.UpExpsRawQt, h, f), Bank(moe.DownExpsRaw, moe.DownExpsRawQt, f, h),
                     0, 0, null, null, null, 0, allF32 ? MoePrecision.F32 : MoePrecision.Quantized,
                     moe.GateExpsRawQt, moe.UpExpsRawQt, moe.DownExpsRawQt, QuantizationType.F32, QuantizationType.F32, QuantizationType.F32,
-                    routerQuantType: routerQ8 != 0 ? QuantizationType.Q8_0 : QuantizationType.F32);
+                    routerQuantType: routerBf16 != 0 ? QuantizationType.BF16 : routerQ8 != 0 ? QuantizationType.Q8_0 : QuantizationType.F32);
                 if (moe.SelectionBias is not null) dst.SelectionBias = UploadFloats(moe.SelectionBias);
             }
             else { dst.Gate = UploadProj(src.DenseGate); dst.Up = UploadProj(src.DenseUp); dst.Down = UploadProj(src.DenseDown); }

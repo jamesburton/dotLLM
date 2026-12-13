@@ -2168,7 +2168,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 normTopKProb: moe.NormTopKProb,
                 blockCoresetTopP: blockCoresetTopP,
                 loraAdapter: adapter, loraLayer: adapterLayer, routerLora: adapter is not null,   // #2131: router LoRA on a CPU-placed layer
-                gateWeightsQ8: moe.GateQ8(numExperts, hiddenSize));   // #2239: the CPU-placed layers narrow too (same decision as the device layers)
+                gateWeightsQ8: moe.GateQ8(numExperts, hiddenSize), gateWeightsBf16: moe.GateBf16(numExperts, hiddenSize));   // #2239: the CPU-placed layers narrow too (same decision as the device layers)
 
             ReadOnlySpan<float> sharedGateSpan = moe.SharedExpertGate is not null
                 ? moe.SharedExpertGate.AsSpan()

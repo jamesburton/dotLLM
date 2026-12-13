@@ -80,7 +80,7 @@ public sealed class VulkanQwen4ExpRouterNarrowTests
     }
 
     [Fact]
-    public void ResolveRouterQuantType_DefaultsToF32_Q8_0IsOptIn_AndOddWidthsStayF32()
+    public void ResolveRouterQuantType_NoDataIsF32_Q8_0IsOptIn_AndOddWidthsStayF32()
     {
         Environment.SetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER", null);
         Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", null);

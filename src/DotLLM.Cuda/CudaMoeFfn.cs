@@ -68,7 +68,9 @@ public static unsafe class CudaMoeFfn
     /// </summary>
     internal static void RouterLogits(nint cublasHandle, CudaKernels kernels, nint hiddenF32, CudaMoeLayerWeights weights, nint logitsF32, int seqLen, nint stream)
     {
-        if (weights.RouterQuantType == QuantizationType.Q8_0)
+        if (weights.RouterQuantType == QuantizationType.BF16)
+            kernels.LaunchMoeRouterBf16(weights.Router, hiddenF32, logitsF32, weights.NumExperts, weights.HiddenSize, seqLen, stream);
+        else if (weights.RouterQuantType == QuantizationType.Q8_0)
             kernels.LaunchMoeRouterQ8(weights.Router, hiddenF32, logitsF32, weights.NumExperts, weights.HiddenSize, seqLen, stream);
         else
             CudaGemm.LinearF32(cublasHandle, hiddenF32, weights.Router, logitsF32, seqLen, weights.HiddenSize, weights.NumExperts, stream);

@@ -133,7 +133,7 @@ public sealed unsafe class MoeRouterNarrowingTests
     }
 
     [Fact]
-    public void Resolve_DefaultsToF32_Q8IsOptIn_OddWidthsKeepF32()
+    public void Resolve_Q8IsOptIn_OddWidthsKeepF32_DefaultWithoutDataIsF32()
     {
         string? priorVk = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER");
         try
@@ -141,7 +141,7 @@ public sealed unsafe class MoeRouterNarrowingTests
             MoeRouterNarrowing.FormatOverride = null;
             Environment.SetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER", null);
             Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", null);
-            Assert.Equal(QuantizationType.F32, MoeRouterNarrowing.Resolve(2048));   // James 2026-12-05: F32 by default
+            Assert.Equal(QuantizationType.F32, MoeRouterNarrowing.Resolve(2048));   // no router data to prove BF16 is lossless: F32 (the BF16 default is in MoeRouterBf16Tests)
             MoeRouterNarrowing.Q8Router? none = null;
             Assert.Equal(0, MoeRouterNarrowing.GetQ8(Gaussian(E * H, 1, 1), E, H, ref none));   // default: no Q8 pointer, the host keeps the F32 router
             Assert.Null(none);

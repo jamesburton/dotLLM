@@ -1898,6 +1898,15 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     private static nint UploadRouter(MoeLayerWeights moe, int hiddenSize, List<nint> allocs, out QuantizationType qt)
     {
         long elems = (long)moe.NumExperts * hiddenSize;
+        nint bf16 = moe.GateBf16(moe.NumExperts, hiddenSize);
+        if (bf16 != 0)
+        {
+            // BF16 router (the default when the F32 router is exactly BF16): 2 bytes per element on device, read in place by moe_router_bf16_f32in; no F32 device copy exists.
+            qt = QuantizationType.BF16;
+            nint devBf = AllocDevice(elems * 2, allocs);
+            CopyHtoD(devBf, bf16, elems * 2);
+            return devBf;
+        }
         nint q8 = moe.GateQ8(moe.NumExperts, hiddenSize);
         if (q8 != 0)
         {
