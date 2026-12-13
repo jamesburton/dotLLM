@@ -587,12 +587,17 @@ public static unsafe class CudaMoeFfn
         all.Clear();
         foreach (int e in topkIdxHost[..total]) all[e + 1]++;
         for (int e = 0; e < E; e++) all[e + 1] += all[e];
-        int split = gpu.PlanSplit(all, gpu.PrefetchedEnd(hostMoe));
-        if (split == 0)
+        // #2292: the GPU set is a mask (by default the experts with the most rows), not an id prefix; prefetched experts stay on the GPU.
+        int gpuCount = gpu.PlanMask(all, gpu.PrefetchedEnd(hostMoe));
+        if (gpuCount == 0)
             return false;
+        bool[] mask = gpu.GpuMask;
+        int split = gpuCount;   // the next layer's prefetch takes as many experts as this layer streamed
 
         // The CPU leg's inputs came down with the top-k ids.
-        bool cpuPart = all[E] > all[split];
+        int gpuAssign = 0;
+        for (int e = 0; e < E; e++) if (mask[e]) gpuAssign += all[e + 1] - all[e];
+        bool cpuPart = all[E] > gpuAssign;
 
         // #2292: the CPU leg starts first, on its own thread, so it runs while this thread submits the GPU waves (which block on the ring and
         // took as long as the CPU leg: back to back, the layer cost their sum). The sets are disjoint and the add comes after both, so the order
@@ -600,17 +605,20 @@ public static unsafe class CudaMoeFfn
         bool overlap = cpuPart && CudaMoeHostExperts.OverlapEnabled;
         bool lateBegin = overlap && CudaMoeHostExperts.TestOverlapMutant == CudaMoeHostExperts.OverlapMutant.BeginAfterWaves;   // test mutant: the serial order
         if (overlap && !lateBegin)
-            hostExperts.BeginCompute(hostMoe, scratch.HostTopkIdx, total, seqLen, split);
+            hostExperts.BeginCompute(hostMoe, scratch.HostTopkIdx, total, seqLen, E, mask);
         try
         {
             if (CudaMoeHostExperts.TestGpuThrow) throw new InvalidOperationException("injected GPU-side failure");
-            int[] offsets = PrepareBuckets(hiddenF32, seqLen, weights, scratch, kernels, stream, topkIdxHost, split);
-            for (int begin = 0; begin < split; begin += gpu.WaveExperts)
+            int[] offsets = PrepareBuckets(hiddenF32, seqLen, weights, scratch, kernels, stream, topkIdxHost, gpuMask: mask);
+            // Waves over the GPU ids (ascending), WaveExperts at a time; the id range of a wave holds no other GPU expert, and the CPU's
+            // experts in it have no rows here, so the range runs exactly the wave's experts.
+            var ids = gpu.GpuIds;
+            for (int w = 0; w < ids.Length; w += gpu.WaveExperts)
             {
-                int end = Math.Min(begin + gpu.WaveExperts, split);
-                if (begin == 0) CudaMoeHostExperts.Trace("wave-begin");
-                int slot = gpu.BeginWave(hostMoe, begin, end, offsets, stream);
-                RunBucketedExperts(begin, end, gpu.Gate, gpu.Up, gpu.Down, offsets, weights, scratch, cublasHandle, kernels,
+                var waveIds = ids.Slice(w, Math.Min(gpu.WaveExperts, ids.Length - w));
+                if (w == 0) CudaMoeHostExperts.Trace("wave-begin");
+                int slot = gpu.BeginWave(hostMoe, waveIds, stream);
+                RunBucketedExperts(waveIds[0], waveIds[^1] + 1, gpu.Gate, gpu.Up, gpu.Down, offsets, weights, scratch, cublasHandle, kernels,
                     stream, packedQ4Projection);
                 gpu.EndWave(slot, stream);
             }
@@ -619,7 +627,7 @@ public static unsafe class CudaMoeFfn
             RunSharedExperts(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, packedQ4Projection);
 
             if (lateBegin)
-                hostExperts.BeginCompute(hostMoe, scratch.HostTopkIdx, total, seqLen, split);
+                hostExperts.BeginCompute(hostMoe, scratch.HostTopkIdx, total, seqLen, E, mask);
             if (overlap)
             {
                 var rows = hostExperts.EndCompute(out double legMs, out int assignments);
@@ -629,7 +637,7 @@ public static unsafe class CudaMoeFfn
             else if (cpuPart)
             {
                 long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                var rows = hostExperts.Compute(hostMoe, topkIdxHost, seqLen, split, out int assignments);
+                var rows = hostExperts.Compute(hostMoe, topkIdxHost, seqLen, E, out int assignments, gpuMask: mask);
                 gpu.ObserveCpu(System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds, assignments);
                 gpu.AddCpuPart(rows, outputF32, kernels, stream);
             }
@@ -722,13 +730,15 @@ public static unsafe class CudaMoeFfn
     /// </summary>
     /// <returns>Row offsets per expert, <c>[numExperts + 1]</c>: expert <c>e</c> owns rows <c>[offsets[e], offsets[e + 1])</c>.</returns>
     private static unsafe int[] PrepareBuckets(nint hiddenF32, int seqLen, CudaMoeLayerWeights weights,
-        CudaMoeScratch scratch, CudaKernels kernels, nint stream, ReadOnlySpan<int> topkIdx, int expertLimit = int.MaxValue)
+        CudaMoeScratch scratch, CudaKernels kernels, nint stream, ReadOnlySpan<int> topkIdx, int expertLimit = int.MaxValue,
+        ReadOnlySpan<bool> gpuMask = default)
     {
         int E = weights.NumExperts, K = weights.NumExpertsPerTok, total = seqLen * K;
         int limit = Math.Min(E, expertLimit);
+        bool masked = !gpuMask.IsEmpty;
         var offsets = new int[E + 1];
         foreach (int e in topkIdx[..total])
-            if ((uint)e < (uint)limit) offsets[e + 1]++;
+            if (masked ? gpuMask[e] : (uint)e < (uint)limit) offsets[e + 1]++;
         for (int e = 0; e < E; e++) offsets[e + 1] += offsets[e];
 
         // [rowToken (total) | assignmentRow (total)] in one upload; rows past offsets[E] stay unused.
@@ -740,7 +750,7 @@ public static unsafe class CudaMoeFfn
             for (int i = 0; i < total; i++)
             {
                 int e = topkIdx[i];
-                if ((uint)e >= (uint)limit) { map[total + i] = -1; continue; }
+                if (masked ? !gpuMask[e] : (uint)e >= (uint)limit) { map[total + i] = -1; continue; }
                 int row = cursor[e]++;
                 map[row] = i / K;
                 map[total + i] = row;
