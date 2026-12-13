@@ -121,23 +121,26 @@ public sealed class GgufLoraAdapterLoaderTests : IDisposable
     }
 
     [Fact]
-    public void Load_RefusesAnAdapterTargetingTheVisionTower()
+    public void Load_AcceptsVisionTowerAndProjectorSites_SeparatelyFromTheTextSites()
     {
+        // #2170: the wholesale refusal of v.* / mm.* tensors is gone; they load as vision sites (VisionLoraEncoderTests / VisionLoraLoaderTests cover the contract).
         string path = Write(w =>
         {
             Site(w, "blk.0.attn_output.weight", 4, 1, 3, 1f);
             Site(w, "v.blk.0.attn_out.weight", 4, 1, 3, 1f);
+            Site(w, "mm.0.weight", 4, 1, 3, 1f);
         });
-        var ex = Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("t", path));
-        Assert.Contains("vision tower", ex.Message, StringComparison.Ordinal);
-        Assert.Contains("v.blk.0.attn_out.weight", ex.Message, StringComparison.Ordinal);
+        using var a = GgufLoraAdapterLoader.Load("t", path);
+        Assert.Single(a.EnumerateWeights()!);
+        Assert.Equal(2, a.EnumerateVisionWeights().Count);
     }
 
     [Fact]
-    public void Load_RefusesTheMultimodalProjector()
+    public void Load_RefusesAVisionTensorThatIsNotALinearSite_NamingIt()
     {
-        string path = Write(w => Site(w, "mm.0.weight", 4, 1, 3, 1f));
-        Assert.Contains("vision tower", Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("t", path)).Message, StringComparison.Ordinal);
+        string path = Write(w => { Site(w, "blk.0.attn_output.weight", 4, 1, 3, 1f); Site(w, "v.blk.0.ln1.weight", 4, 1, 3, 1f); });
+        var ex = Assert.Throws<NotSupportedException>(() => GgufLoraAdapterLoader.Load("t", path));
+        Assert.Contains("v.blk.0.ln1.weight", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]

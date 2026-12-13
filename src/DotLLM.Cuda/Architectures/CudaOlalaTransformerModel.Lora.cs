@@ -25,6 +25,8 @@ internal enum CudaOlalaLoraMutant
     WrongLayer,
     /// <summary>The shared-expert up delta joins after the ReLU^2 instead of before it.</summary>
     SharedUpReluBeforeDelta,
+    /// <summary>The sequence-state ownership binding is not checked (the guard-removed control of the cross-adapter refusal test).</summary>
+    NoOwnershipGuard,
 }
 
 /// <summary>
@@ -33,9 +35,9 @@ internal enum CudaOlalaLoraMutant
 /// activations are BF16 (never widened), so the delta kernels read and write the stored activation in place (one extra rounding of the site output, like its own store); the stage-1 intermediate
 /// <c>tmp[rows, rank]</c> is BF16 by default (<c>DOTLLM_LORA_TMP=f32</c> opts into F32). The delta joins the projection output before whatever consumes it: the router delta joins the F32 logit before the sigmoid and
 /// the top-k, the shared and routed up deltas join before the ReLU^2 (the base GEMV then runs without its fused activation and the delta kernel applies it), the routed down delta is weighted by the routing weight.
-/// A scale of 0 skips every launch, so the logits are bit-identical to the unadapted forward. The adapter is applied to the model-owned sequence state, so one adapter (or none) must serve a whole sequence:
+/// Unlike the CPU and Vulkan hosts, routed-expert groups of mixed rank or scale within one (layer, up|down) are refused by name (RequireUniform; #2340). A scale of 0 skips every launch, so the logits are bit-identical to the unadapted forward. The adapter is applied to the model-owned sequence state, so one adapter (or none) must serve a whole sequence:
 /// the recurrent state and the K/V history computed under one adapter are not valid under another.
-/// <b>Build-verified only on the dev host (no NVIDIA GPU); run the CUDA tests listed in the PR before merging.</b>
+/// Verified on an RTX 3060 (CudaOlalaLoraTests 57/57, CudaOlalaParityTests 11/11 at 40d2531db); the sequence state is bound to its adapter (<see cref="RecurrentAdapterBinding"/>).
 /// </summary>
 public sealed unsafe partial class CudaOlalaTransformerModel
 {
@@ -50,6 +52,9 @@ public sealed unsafe partial class CudaOlalaTransformerModel
     private CudaLoraWeightsF16? _loraWeights;
     private Dictionary<int, ExpertTables>? _loraExperts;
     private ILoraAdapter? _loraValidated;
+
+    /// <summary>Pins the model-owned recurrent and K/V state to the adapter (or the base model) that advanced it, as on the CPU and Vulkan hosts (#2143).</summary>
+    private readonly RecurrentAdapterBinding _binding = new();
 
     /// <summary>Test seam (mutants), default none.</summary>
     internal CudaOlalaLoraMutant LoraMutant { get; set; }
@@ -107,6 +112,8 @@ public sealed unsafe partial class CudaOlalaTransformerModel
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (adapter is null) return ForwardCore(tokenIds, positions, lastTokenLogitsOnly);
         RequireAdapterAcceptable(adapter);
+        if (positions.Length > 0 && positions[0] != 0 && LoraMutant != CudaOlalaLoraMutant.NoOwnershipGuard)
+            _binding.RequireCanBind(adapter, "The olala CUDA sequence state");   // a foreign-bound state is refused before any staging
         _context.MakeCurrent();
         StageAdapter(adapter);
         _lora = adapter;

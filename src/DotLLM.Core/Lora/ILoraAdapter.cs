@@ -101,6 +101,14 @@ public interface ILoraAdapter : IDisposable
     IReadOnlyList<(int Layer, string Proj, LoraRegion Region, LoraLayerWeights Weights)>? EnumerateWeights() => null;
 
     /// <summary>
+    /// Vision-tower / projector factor pair of <paramref name="site"/> (see <see cref="VisionLoraSites"/>) at block <paramref name="index"/> (0 for the
+    /// patch embedding and projector sites), or null (issue #2170). Same <c>alpha / rank</c> scale as the text sites. The default adapts nothing.
+    /// </summary>
+    LoraLayerWeights? GetVisionWeights(int index, string site) => null;
+
+    /// <summary>Every vision-tower / projector factor pair, never part of <see cref="EnumerateWeights"/> (issue #2170). The default is empty.</summary>
+    IReadOnlyList<(int Index, string Site, LoraLayerWeights Weights)> EnumerateVisionWeights() => [];
+    /// <summary>
     /// True when any site carries a DoRA magnitude vector (<see cref="LoraLayerWeights.MagnitudeHandle"/>). DoRA is not
     /// additive: only a host that declares <c>IModel.SupportsDoraLora</c> may apply such an adapter; every other host,
     /// uploader and composer refuses it by name (<see cref="LoraDora.RequireNone"/>).

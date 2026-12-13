@@ -138,7 +138,20 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// </summary>
     /// <param name="Host">The calling host, named in refusals (not part of the cache key).</param>
     /// <param name="PackExperts">Stage routed-expert sites (<c>mlp.experts.{j}.*</c>) packed per (layer, projection) instead of one pair per expert.</param>
-    public sealed record SiteContract(string Host, bool PackExperts = false);
+    /// <param name="ExpertNaming">How this host's routed-expert sites are spelled (a plain enum value, so the contract stays a value-equal cache key).</param>
+    public sealed record SiteContract(string Host, bool PackExperts = false, ExpertSiteNaming ExpertNaming = ExpertSiteNaming.Mlp);
+
+    /// <summary>The spelling of routed-expert sites: <see cref="Mlp"/> is <c>mlp.experts.{j}.{kind}</c>; <see cref="Olala"/> is <c>ffn_up_exps.{j}</c> / <c>ffn_down_exps.{j}</c> (#2166), grouped as kind <c>up</c> / <c>down</c>.</summary>
+    public enum ExpertSiteNaming
+    {
+        /// <summary><c>mlp.experts.{j}.{gate,up,down}_proj</c> (every host except Olala).</summary>
+        Mlp,
+        /// <summary>OVHcloud Olala: <c>ffn_up_exps.{j}</c> / <c>ffn_down_exps.{j}</c>, kind <c>up</c> / <c>down</c>.</summary>
+        Olala,
+    }
+
+    internal static bool IsExpertSite(string proj, ExpertSiteNaming naming)
+        => naming == ExpertSiteNaming.Olala ? OlalaLoraSites.TryParseExpertSite(proj, out _, out _) : proj.StartsWith("mlp.experts.", StringComparison.Ordinal);
 
     /// <summary>The disposition of one adapter entry under <paramref name="contract"/> (pure: what <see cref="UploadAs(VulkanDevice, ILoraAdapter, FactorFormat, SiteContract)"/> does with it).</summary>
     /// <exception cref="LoraNotSupportedException">A region-scoped entry (no Vulkan host applies one).</exception>
@@ -147,7 +160,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
         ArgumentNullException.ThrowIfNull(contract);
         if (region != LoraRegion.Any)
             throw new LoraNotSupportedException($"LoRA site '{proj}' is region-scoped ({region}); {contract.Host} on Vulkan has no region-scoped apply path, so the adapter is refused rather than the entry dropped.");
-        if (contract.PackExperts && proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) return SiteDisposition.PackedExperts;
+        if (contract.PackExperts && IsExpertSite(proj, contract.ExpertNaming)) return SiteDisposition.PackedExperts;
         return SiteDisposition.Upload;
     }
 
@@ -180,7 +193,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
 
         // Sites first (no device work), so the whole upload can be admitted before any allocation.
         var sites = CollectSites(adapter, contract);   // #2215: every entry staged, packed or declared by the host; a region-scoped one throws here
-        var groups = packExperts ? CollectExpertGroups(adapter) : new();
+        var groups = packExperts ? CollectExpertGroups(adapter, contract.ExpertNaming) : new();
         var (totalBytes, largest) = PlanBytes(sites, groups, adapter, format, maxRange);
         VulkanLoraAdmission.EnsureFits(device, $"LoRA adapter '{adapter.Name}' (rank {rank}, {format} factors)", totalBytes);
 
@@ -223,7 +236,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// every adapter it has not uploaded yet, before any request of the batch runs (#2131 review).
     /// </summary>
     internal static long PlannedDeviceBytes(ILoraAdapter adapter, FactorFormat format, SiteContract contract, ulong maxRange)
-        => PlanBytes(CollectSites(adapter, contract), contract.PackExperts ? CollectExpertGroups(adapter) : new(), adapter, format, EffectiveMaxRange(maxRange)).Total;
+        => PlanBytes(CollectSites(adapter, contract), contract.PackExperts ? CollectExpertGroups(adapter, contract.ExpertNaming) : new(), adapter, format, EffectiveMaxRange(maxRange)).Total;
 
     /// <summary><see cref="PlannedDeviceBytes(ILoraAdapter, FactorFormat, SiteContract, ulong)"/> under the default contract (<paramref name="packExperts"/>).</summary>
     internal static long PlannedDeviceBytes(ILoraAdapter adapter, FactorFormat format, bool packExperts, ulong maxRange)
@@ -352,7 +365,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// <c>slotOf[expert]</c> (-1 = not in this buffer). One descriptor set and one dispatch per buffer; a (layer, projection) has one buffer unless its experts exceed the device's
     /// <c>maxStorageBufferRange</c> (#2143), and the packed size is the adapted experts only.
     /// </summary>
-    public readonly record struct PackedExperts(VulkanDevice.Buffer B, VulkanDevice.Buffer A, VulkanDevice.Buffer SlotOf, int InputDim, int OutputDim, int Rank, int NumExperts, int Slots) : IDisposable
+    /// <remarks><paramref name="HostSlotOf"/> is the host copy of <paramref name="SlotOf"/> (test mutants build a permuted table from it; #2166).</remarks>
+    public readonly record struct PackedExperts(VulkanDevice.Buffer B, VulkanDevice.Buffer A, VulkanDevice.Buffer SlotOf, int InputDim, int OutputDim, int Rank, int NumExperts, int Slots,
+                                                int[]? HostSlotOf = null) : IDisposable
     {
         /// <inheritdoc/>
         public void Dispose() { B?.Dispose(); A?.Dispose(); SlotOf?.Dispose(); }   // null only in the device-free read-tracking test double
@@ -418,11 +433,20 @@ internal sealed class VulkanLoraAdapter : IDisposable
     public int SiteCount => _layers.Count;
 
     /// <summary>Routed-expert entries grouped by (layer, projection kind), each list in enumeration order (slot order).</summary>
-    private static Dictionary<(int Layer, string Kind), List<(int Expert, LoraLayerWeights W)>> CollectExpertGroups(ILoraAdapter adapter)
+    private static Dictionary<(int Layer, string Kind), List<(int Expert, LoraLayerWeights W)>> CollectExpertGroups(ILoraAdapter adapter, ExpertSiteNaming naming = ExpertSiteNaming.Mlp)
     {
         var groups = new Dictionary<(int Layer, string Kind), List<(int Expert, LoraLayerWeights W)>>();
         foreach (var (layer, proj, region, w) in adapter.EnumerateWeights() ?? [])
         {
+            if (naming == ExpertSiteNaming.Olala)
+            {
+                if (region != LoraRegion.Any || !OlalaLoraSites.TryParseExpertSite(proj, out int oe, out bool oup)) continue;
+                string okind = oup ? "up" : "down";
+                if (!groups.TryGetValue((layer, okind), out var olist)) groups[(layer, okind)] = olist = new();
+                if (olist.Any(e => e.Expert == oe)) throw new ArgumentException($"LoRA layer {layer}: duplicate expert {oe} for '{okind}'.");
+                olist.Add((oe, w));
+                continue;
+            }
             if (region != LoraRegion.Any || !proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) continue;
             var parts = proj.Split('.');   // mlp.experts.{e}.{kind}
             if (parts.Length != 4 || !int.TryParse(parts[2], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int expert)
@@ -479,7 +503,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
                     staging.UploadFloats(System.Runtime.InteropServices.MemoryMarshal.Cast<int, float>(slotOf.AsSpan()), s);   // raw 32-bit copy of the int table
                 }
                 catch { b?.Dispose(); a?.Dispose(); s?.Dispose(); throw; }
-                made.Add(new PackedExperts(b, a, s, inDim, outDim, rank, numExperts, slots));
+                made.Add(new PackedExperts(b, a, s, inDim, outDim, rank, numExperts, slots, slotOf));
             }
         }
         catch

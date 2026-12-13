@@ -405,4 +405,51 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         }
         cuda.Q4QsaGqaOverride = null;
     }
+
+    /// <summary>
+    /// #2347: pp2048 GDN stage profile on the real model with llama-bench's random ids (Windows C runtime rand() stream from seed 1, BOS not added here), per-token Q/K/V copies (A) against
+    /// the one-launch split (B), same session, A B B A. Reported for the perf campaign, no gate; the stages synchronise, so read it for where the time goes.
+    /// </summary>
+    [SkippableFact]
+    public void Cuda_GdnSplit_Pp2048StageProfile_AB_IsReported()
+    {
+        const int T = 2048;
+        SkipUnlessReady("wiki-c256.kld", out string ptx);
+        using var gguf = GgufFile.Open(Qwen4Exp35BRealModelTests.FindGguf()!);
+        var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        var offload = MoeOffloadOptions.WithEnvironmentFallback(new MoeOffloadOptions { ContextTokens = T + 64, Log = output.WriteLine });
+        using var cuda = CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(gguf, cfg, CudaQwen4ExpPrecisionSetting.FromEnvironment(), 0, ptx, offload);
+        uint state = 1;   // MSVC/UCRT rand(): state * 214013 + 2531011, (state >> 16) & 0x7fff
+        int[] ids = new int[T];
+        for (int i = 0; i < T; i++) { state = unchecked(state * 214013u + 2531011u); ids[i] = (int)((state >> 16) & 0x7fff) % cfg.VocabSize; }
+        int[] pos = Enumerable.Range(0, T).ToArray();
+        output.WriteLine($"placement: {cuda.MoeOffloadSummary ?? "all experts resident"}");
+        var totals = new Dictionary<bool, List<Dictionary<string, double>>> { [false] = [], [true] = [] };
+        bool prior = CudaQwen3MoeHybridTransformerModel.GdnQkvSplitPerTokenCopies;
+        try
+        {
+            foreach (bool perToken in new[] { true, true, false, false, false, false, true, true })   // first of each arm is a warm-up, dropped below
+            {
+                CudaQwen3MoeHybridTransformerModel.GdnQkvSplitPerTokenCopies = perToken;
+                using var kv = cuda.CreateKvCache(T + 64);
+                var prof = new Dictionary<string, double>();
+                cuda.Q4StageProfile = prof;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                using (cuda.Forward(ids, pos, -1, kv)) { }
+                cuda.Q4StageProfile = null;
+                prof["wall"] = sw.Elapsed.TotalMilliseconds;
+                totals[perToken].Add(prof);
+            }
+        }
+        finally { CudaQwen3MoeHybridTransformerModel.GdnQkvSplitPerTokenCopies = prior; }
+        foreach (bool perToken in new[] { true, false })
+        {
+            var runs = totals[perToken].Skip(1).ToList();
+            output.WriteLine($"[{(perToken ? "A per-token cuMemcpyDtoDAsync" : "B one gather launch")}] {runs.Count} profiled runs, mean ms per pp2048:");
+            foreach (string k in runs[0].Keys.OrderBy(k => k))
+                output.WriteLine($"  {k,-10} {runs.Average(r => r.GetValueOrDefault(k)),9:F1}");
+            output.WriteLine($"  gdn.* sum  {runs.Average(r => r.Where(p => p.Key.StartsWith("gdn", StringComparison.Ordinal)).Sum(p => p.Value)),9:F1}");
+        }
+        Assert.NotEmpty(totals[false][^1]);
+    }
 }

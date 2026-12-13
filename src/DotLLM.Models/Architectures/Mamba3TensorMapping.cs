@@ -150,7 +150,7 @@ public static class Mamba3TensorMapping
     /// <summary>
     /// MIMO-only per-rank gate expansion weight, shape
     /// <c>[num_heads, mimo_rank, head_dim]</c>. Canonical init: <c>1</c>.
-    /// Consumed by <see cref="Mamba3Block.ForwardMimo(Mamba3ForwardScratch, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, Span{float}, Span{float}, Span{float}, int, int, int, int, int, int, int, int, int, float, float)"/>
+    /// Consumed by <see cref="Mamba3Block.ForwardMimo(Mamba3ForwardScratch, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, Span{float}, Span{float}, Span{float}, int, int, int, int, int, int, int, int, int, float, float, Mamba3LoraSite)"/>
     /// to rank-expand the gate <c>z</c> per rank before the silu gate.
     /// </summary>
     public static string MimoZ(int layerIndex) =>

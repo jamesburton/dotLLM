@@ -195,6 +195,43 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
         }
     }
 
+    private Dictionary<(int Index, string Site), LoraLayerWeights>? _vision;
+
+    /// <summary>
+    /// Records a vision-tower / projector factor pair (issue #2170, <see cref="VisionLoraSites"/>); the adapter takes ownership of both buffers.
+    /// Vision entries are kept apart from the text entries and never appear in <see cref="EnumerateWeights"/>.
+    /// </summary>
+    /// <exception cref="ArgumentException">Not a known vision site, or a singleton site with a non-zero index.</exception>
+    public void AddVisionWeights(int index, string site, LoraLayerWeights weights)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(site);
+        if (!VisionLoraSites.IsKnownSite(site)) throw new ArgumentException($"'{site}' is not a vision LoRA site.", nameof(site));
+        if (index < 0 || (VisionLoraSites.IsSingletonSite(site) && index != 0))
+            throw new ArgumentException($"vision LoRA site '{site}' has index {index}.", nameof(index));
+        lock (_lock)
+        {
+            _vision ??= new Dictionary<(int, string), LoraLayerWeights>();
+            if (!_vision.TryAdd((index, site), weights))
+                throw new InvalidOperationException($"LoRA adapter '{Name}' already has vision weights for {VisionLoraSites.TensorName(index, site)}.");
+        }
+    }
+
+    /// <inheritdoc/>
+    public LoraLayerWeights? GetVisionWeights(int index, string site)
+    {
+        lock (_lock) return _vision is not null && _vision.TryGetValue((index, site), out var w) ? w : null;
+    }
+
+    /// <inheritdoc/>
+    public IReadOnlyList<(int Index, string Site, LoraLayerWeights Weights)> EnumerateVisionWeights()
+    {
+        lock (_lock)
+        {
+            if (_vision is null || _vision.Count == 0) return [];
+            return _vision.Select(kv => (kv.Key.Index, kv.Key.Site, kv.Value)).ToArray();
+        }
+    }
+
     /// <summary>Number of (layer, projection[, region]) entries; O(1), no allocation (hosts read it per forward to detect an adapter changed after admission).</summary>
     public int EntryCount { get { lock (_lock) return _layers.Count + (_regionLayers?.Count ?? 0); } }
 
@@ -313,6 +350,14 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                 }
             }
 
+            // Mamba-3 (#2164): the only adaptable projections are the per-layer in_proj (hidden -> fused d_in_proj) and out_proj (d_inner -> hidden).
+            if (baseConfig.Mamba3Config is { } m3)
+                return proj switch
+                {
+                    "in_proj" => w.InputDim == baseConfig.HiddenSize && w.OutputDim == m3.InputProjectionDim,
+                    "out_proj" => w.InputDim == m3.DInner && w.OutputDim == baseConfig.HiddenSize,
+                    _ => false,
+                };
             // Qwen4-Exp gated-residual (hyper-connection) mixers (#2252): {attn,mlp}_hyper_connection.{input_mix_weight_down,input_mix_weight_up,block_inject_weight} per layer and the
             // model-level head mixer (hyper_connection_mixer.{down,up}, stored at the layer -1 sentinel). Names / shapes are Qwen4ExpLoraSites' (Models); the host's own admission decides whether it applies them.
             if (baseConfig.Qwen4Exp is not null && (proj.EndsWith("_hyper_connection.input_mix_weight_down", StringComparison.Ordinal) | proj.EndsWith("_hyper_connection.input_mix_weight_up", StringComparison.Ordinal)
@@ -598,6 +643,15 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                     if (w.MagnitudeHandle != 0) NativeMemory.AlignedFree((void*)w.MagnitudeHandle);
                 }
                 _regionLayers.Clear();
+            }
+            if (_vision is not null)
+            {
+                foreach (var w in _vision.Values)
+                {
+                    if (w.AHandle != 0) NativeMemory.AlignedFree((void*)w.AHandle);
+                    if (w.BHandle != 0) NativeMemory.AlignedFree((void*)w.BHandle);
+                }
+                _vision.Clear();
             }
         }
     }

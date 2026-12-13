@@ -66,6 +66,8 @@ public static unsafe class LoraProjection
 
         float scale = LoraAdapterMath.SiteScale(adapter, in w);
         int rank = LoraAdapterMath.SiteRank(adapter, in w);
+        // A site at scale 0 contributes nothing: skip both GEMMs so y stays bit-identical to the unadapted run and non-finite factors cannot leak through 0 * NaN (#2207).
+        if (scale == 0f) return;
 
         // Phase 4d.6 — outer-product stage-2 fast path. At rank=16 with
         // AVX-512 present, the per-token GEMV-then-MultiplyAdd stage 2

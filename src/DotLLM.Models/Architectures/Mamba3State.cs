@@ -87,6 +87,9 @@ public sealed unsafe class Mamba3State : IMambaState
     private nint _vState;
     private bool _disposed;
 
+    /// <summary>Pins this state to the LoRA adapter (or base model) that advanced it; a different adapter cannot continue it (#2143).</summary>
+    public DotLLM.Core.Lora.RecurrentAdapterBinding AdapterBinding { get; } = new();
+
     /// <summary>Number of Mamba-3 layers covered by this state.</summary>
     public int NumLayers => _numLayers;
 
@@ -232,6 +235,7 @@ public sealed unsafe class Mamba3State : IMambaState
     /// </summary>
     public void Reset()
     {
+        AdapterBinding.Reset();
         ThrowIfDisposed();
         if (_numLayers == 0) return;
         NativeMemory.Clear(

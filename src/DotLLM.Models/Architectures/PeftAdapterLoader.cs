@@ -70,7 +70,7 @@ public static unsafe partial class PeftAdapterLoader
         "fc2_latent_proj" => NemotronHLora.LatentUp,
         "shared_experts.up_proj" => NemotronHLora.SharedUp,
         "shared_experts.down_proj" => NemotronHLora.SharedDown,
-        _ => mod.StartsWith("experts.", StringComparison.Ordinal) ? "mlp." + mod : mod,   // in_proj, out_proj, q/k/v/o, up/down, experts.j.* -> mlp.experts.j.*
+        _ => mod.StartsWith("experts.", StringComparison.Ordinal) ? "mlp." + mod : mod,   // in_proj, out_proj (also the Mamba-3 sites, #2164: ib-ssm/mamba3-370M-10BT uses the same backbone.layers.N.mixer.{in_proj,out_proj} paths), q/k/v/o, up/down, experts.j.* -> mlp.experts.j.*
     };
 
     /// <summary>
@@ -151,6 +151,29 @@ public static unsafe partial class PeftAdapterLoader
     private static readonly Regex MoeExpertPathRegex = new(
         @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.|language_model\.)?layers\.(?<layer>\d+)\.mlp\.experts\.(?<expert>\d+)\.(?<proj>gate_proj|up_proj|down_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// OVHcloud Olala LoRA tensors (#2166), used only when the base config is Olala: <c>model.layers.N.mixer.{in_proj,in_proj_dyn,c_q,W_A_k,W_A_v,W_B_k,W_B_v,shift_proj_k,shift_proj_v,lambda_proj}</c>,
+    /// the block-level <c>mixer_proj</c> and <c>gate_proj</c>, and <c>mlp.{moe_gate,down_proj,up_proj,shared_experts.fc_1,shared_experts.fc_2}</c>, mapped to the GGUF-named sites of <see cref="OlalaLoraSites"/>.
+    /// No row permutation is needed for <c>in_proj</c>: the HF module views its output as <c>[heads, 2*headdim+3]</c> (<c>modeling_olala.py</c>, <c>OlalaMamba3Mimo.forward</c>: <c>per_head = zxdtAtrap.view(..., nheads, 2*headdim+3)</c>),
+    /// the very per-head interleave the GGUF stores (the converter applies no reorder), so the factors are used as they are. The routed experts are two fused 3-D parameters (<c>mlp.experts.experts</c> /
+    /// <c>output_experts</c>) that module-targeted PEFT cannot name: they are not mapped (the loader reports them as unrecognised) and expert adapters are built programmatically.
+    /// </summary>
+    private static readonly Regex OlalaPathRegex = new(
+        @"^(?:base_model\.(?:model\.)?)?model\.layers\.(?<layer>\d+)\.(?<mod>mixer\.(?:in_proj|in_proj_dyn|c_q|W_A_k|W_A_v|W_B_k|W_B_v|shift_proj_k|shift_proj_v|lambda_proj)|mixer_proj|gate_proj|mlp\.(?:moe_gate|down_proj|up_proj|shared_experts\.fc_1|shared_experts\.fc_2))\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>The runtime site name of an Olala PEFT module (the <c>mod</c> group of <see cref="OlalaPathRegex"/>).</summary>
+    internal static string OlalaSiteName(string mod) => mod switch
+    {
+        "mixer.in_proj" => OlalaLoraSites.SsmIn, "mixer.in_proj_dyn" => OlalaLoraSites.SsmInDyn, "mixer_proj" => OlalaLoraSites.AttnOutput,
+        "mixer.c_q" => OlalaLoraSites.AttnQ, "mixer.W_A_k" => OlalaLoraSites.AttnWaK, "mixer.W_A_v" => OlalaLoraSites.AttnWaV,
+        "mixer.W_B_k" => OlalaLoraSites.AttnWbK, "mixer.W_B_v" => OlalaLoraSites.AttnWbV,
+        "mixer.shift_proj_k" => OlalaLoraSites.AttnShiftK, "mixer.shift_proj_v" => OlalaLoraSites.AttnShiftV, "mixer.lambda_proj" => OlalaLoraSites.AttnLambda, "gate_proj" => OlalaLoraSites.AttnGate,
+        "mlp.moe_gate" => OlalaLoraSites.Router, "mlp.down_proj" => OlalaLoraSites.LatentDown, "mlp.up_proj" => OlalaLoraSites.LatentUp,
+        "mlp.shared_experts.fc_1" => OlalaLoraSites.SharedUp, "mlp.shared_experts.fc_2" => OlalaLoraSites.SharedDown,
+        _ => throw new ArgumentException($"Not an Olala module: {mod}", nameof(mod)),
+    };
 
     /// <summary>
     /// peft "ParamWrapper" fused-MoE LoRA tensor names — produced by
@@ -329,7 +352,7 @@ public static unsafe partial class PeftAdapterLoader
         try
         {
             using var safetensors = SafetensorsFile.Open(safetensorsPath);
-            LoadTensors(safetensors, adapter, adapterRank, meta.TargetParameters, preserveSourceDType, rules, baseConfig, meta.UseDora);
+            LoadTensors(safetensors, adapter, adapterRank, meta.TargetParameters, preserveSourceDType, rules, baseConfig, meta.UseDora, olala: baseConfig?.Architecture == DotLLM.Core.Configuration.Architecture.Olala);
 
             if (baseConfig is not null && !adapter.IsCompatible(baseConfig))
             {
@@ -369,7 +392,7 @@ public static unsafe partial class PeftAdapterLoader
 
     private static void LoadTensors(SafetensorsFile file, LoraAdapter adapter, int adapterRank,
                                     IReadOnlyList<string> targetParameters, bool preserveSourceDType, PeftSiteRules rules, ModelConfig? baseConfig = null,
-                                    bool useDora = false)
+                                    bool useDora = false, bool olala = false)
     {
         // DoRA magnitude vectors (PEFT layer.lora_magnitude_vector, saved as "<module>.lora_magnitude_vector[.default][.weight]", shape
         // [out_features]), keyed like the factor pairs. Attached to their site after the pair is built.
@@ -389,9 +412,33 @@ public static unsafe partial class PeftAdapterLoader
         // are factorized into per-expert entries after the collection pass.
         var wrapperPending = new Dictionary<(int Layer, LoraRegion Region, bool Inner), PendingPair>();
         var unrecognised = new List<string>();
+        // Vision-tower / projector pairs (#2170), keyed by (index, site), plus tensors under the vision tower that no site maps to.
+        var visionPending = new Dictionary<(int Index, string Site), PendingPair>();
+        var visionRefused = new List<string>();
 
         foreach (var tensor in file.Tensors)
         {
+            // DoRA is not additive and no vision host applies the per-output magnitude: a vision-tower magnitude vector is refused by name (#2171, #2170), never dropped.
+            if (MagnitudeSuffixRegex.IsMatch(tensor.Name) && VisionMagnitudeRegex.IsMatch(tensor.Name))
+                throw new NotSupportedException(
+                    $"PEFT adapter has a DoRA magnitude vector on the vision tower ('{tensor.Name}'): DoRA is not supported on vision-tower / projector sites, which would run as plain LoRA.");
+            if (VisionPathRegex.Match(tensor.Name) is { Success: true } vm)
+            {
+                if (!TryMapVisionPath(vm.Groups["path"].Value, out int vIndex, out string vSite)) { visionRefused.Add(tensor.Name); continue; }
+                var vk = (vIndex, vSite);
+                if (!visionPending.TryGetValue(vk, out var vp)) visionPending[vk] = vp = new PendingPair();
+                if (vm.Groups["which"].Value == "A")
+                {
+                    if (vp.AAssigned) throw new InvalidDataException($"PEFT adapter has duplicate lora_A entry for vision {VisionLoraSites.TensorName(vIndex, vSite)}.");
+                    vp.AAssigned = true; vp.ATensor = tensor;
+                }
+                else
+                {
+                    if (vp.BAssigned) throw new InvalidDataException($"PEFT adapter has duplicate lora_B entry for vision {VisionLoraSites.TensorName(vIndex, vSite)}.");
+                    vp.BAssigned = true; vp.BTensor = tensor;
+                }
+                continue;
+            }
             // Embedding / lm_head LoRA (#2173) are model-level sites, applied by the host; a modules_to_save / trainable-token replacement weight is refused by name. They were
             // silently skipped here before (an adapter that changed the embedding ran with the change dropped).
             if (TryClaimModelSiteTensor(adapter.Name, tensor, pending)) continue;
@@ -416,9 +463,18 @@ public static unsafe partial class PeftAdapterLoader
             string which; // "A" or "B"
             LoraRegion region;
 
-            var lfmMatch = LfmPathRegex.Match(tensor.Name);
+            var olalaMatch = olala ? OlalaPathRegex.Match(tensor.Name) : System.Text.RegularExpressions.Match.Empty;
+            var lfmMatch = olalaMatch.Success ? System.Text.RegularExpressions.Match.Empty : LfmPathRegex.Match(tensor.Name);
             var match = ProjectionPathRegex.Match(tensor.Name);
-            if (lfmMatch.Success)
+            if (olalaMatch.Success)
+            {
+                // OVHcloud Olala (#2166): HF module names of OlalaForCausalLM (verified against the OVHaiLLM/Olala-v1.0-mini-7A1B safetensors header); checked first because mlp.up_proj / mlp.down_proj are the LATENT projections here.
+                layer = int.Parse(olalaMatch.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                proj = OlalaSiteName(olalaMatch.Groups["mod"].Value);
+                which = olalaMatch.Groups["which"].Value;
+                region = LoraRegion.Any;
+            }
+            else if (lfmMatch.Success)
             {
                 layer = int.Parse(lfmMatch.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
                 proj = MapLfmProjection(lfmMatch);
@@ -579,6 +635,11 @@ public static unsafe partial class PeftAdapterLoader
             }
         }
 
+        if (visionRefused.Count > 0)
+            throw new NotSupportedException(
+                "PEFT adapter targets vision-tower modules that have no LoRA site in dotLLM (supported: visual.patch_embed.proj, visual.blocks.{i}.attn.qkv / attn.proj / mlp.linear_fc1 / mlp.linear_fc2, "
+                + "visual.merger.linear_fc1 / linear_fc2; deepstack mergers and the norms are not adaptable). Refused: " + string.Join(", ", visionRefused.Take(5)));
+
         if (unrecognised.Count > 0)
         {
             throw new InvalidDataException(
@@ -588,7 +649,22 @@ public static unsafe partial class PeftAdapterLoader
                 + "convention. Unrecognised: " + string.Join(", ", unrecognised));
         }
 
-        if (pending.Count == 0 && wrapperPending.Count == 0)
+        if (useDora && visionPending.Count > 0)
+            throw new NotSupportedException(
+                "PEFT adapter sets use_dora=true and targets vision-tower / projector modules: DoRA is not supported on those sites (they would run as plain LoRA).");
+        foreach (var ((vIndex, vSite), vp) in visionPending)
+        {
+            if (!vp.AAssigned || !vp.BAssigned)
+                throw new InvalidDataException($"PEFT adapter has only one of lora_A / lora_B for vision {VisionLoraSites.TensorName(vIndex, vSite)}.");
+            // This site's own rank and scale like every text site (#2172): rank_pattern / alpha_pattern / use_rslora resolve per module; the tensors must agree.
+            var vres = rules.Resolve(PeftSiteRules.ModuleKey(vp.ATensor.Name));
+            var vlw = LoadVisionPair(file, vp, vres.Rank, vIndex, vSite, preserveSourceDType);
+            float vScale = (float)vres.Scale;
+            bool vUniform = vres.Rank == adapterRank && vScale == adapter.Alpha / adapter.Rank;
+            adapter.AddVisionWeights(vIndex, vSite, vUniform ? vlw : vlw with { SiteRank = vres.Rank, SiteScale = vScale });
+        }
+
+        if (pending.Count == 0 && wrapperPending.Count == 0 && visionPending.Count == 0)
             throw new InvalidDataException(
                 "PEFT adapter contains no recognised LoRA factor tensors.");
 
@@ -837,6 +913,120 @@ public static unsafe partial class PeftAdapterLoader
                 adapter.AddLayerWeights(layer, names[i], new LoraLayerWeights(AHandle: a, BHandle: b, InputDim: inputDim, OutputDim: third, WeightDType: dtype, SiteRank: siteRank, SiteScale: siteScale));   // the fused site's own rank / scale (#2172) go to all three
             }
         }
+    }
+
+    /// <summary>
+    /// Vision-tower / projector LoRA tensors of a PEFT adapter: HF Qwen3-VL names (<c>model.visual.*</c>, transformers <c>modeling_qwen3_vl.py</c>),
+    /// with the usual <c>base_model.model.</c> prefix and optional <c>.default</c> (#2170).
+    /// </summary>
+    private static readonly Regex VisionPathRegex = new(
+        @"^(?:base_model\.(?:model\.)?)?(?:model\.)?visual\.(?<path>.+?)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex VisionMagnitudeRegex = new(@"^(?:base_model\.(?:model\.)?)?(?:model\.)?visual\.", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex VisionBlockRegex = new(@"^blocks\.(?<i>\d+)\.(?<m>attn\.qkv|attn\.proj|mlp\.linear_fc1|mlp\.linear_fc2)$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>Maps the module path under <c>visual.</c> to a vision LoRA site; false for modules with no site (deepstack mergers, norms, ...).</summary>
+    internal static bool TryMapVisionPath(string path, out int index, out string site)
+    {
+        index = 0; site = "";
+        switch (path)
+        {
+            case "patch_embed.proj": site = VisionLoraSites.PatchEmbd; return true;
+            case "merger.linear_fc1": site = VisionLoraSites.Mm0; return true;
+            case "merger.linear_fc2": site = VisionLoraSites.Mm2; return true;
+        }
+        var m = VisionBlockRegex.Match(path);
+        if (!m.Success) return false;
+        index = int.Parse(m.Groups["i"].Value, System.Globalization.CultureInfo.InvariantCulture);
+        site = m.Groups["m"].Value switch
+        {
+            "attn.qkv" => VisionLoraSites.AttnQkv,
+            "attn.proj" => VisionLoraSites.AttnOut,
+            "mlp.linear_fc1" => VisionLoraSites.FfnUp,
+            _ => VisionLoraSites.FfnDown,
+        };
+        return true;
+    }
+
+    private static LoraLayerWeights LoadVisionPair(SafetensorsFile file, PendingPair pair, int rank, int index, string site, bool preserveSourceDType)
+    {
+        string label = VisionLoraSites.TensorName(index, site);
+        var aT = pair.ATensor; var bT = pair.BTensor;
+        if (aT.Shape.Length < 2 || bT.Shape.Length < 2) throw new InvalidDataException($"PEFT vision LoRA {label}: lora tensors must be at least 2-D.");
+        if (aT.Shape[0] != rank || bT.Shape[1] != rank)
+            throw new InvalidDataException($"PEFT vision LoRA {label} rank mismatch: adapter_config resolves this module to r={rank}, lora_A rank dim={aT.Shape[0]}, lora_B rank dim={bT.Shape[1]}.");
+        int outputDim = bT.Shape[0];
+        long bElemsOut = (long)outputDim * rank;
+        if (bT.ElementCount != bElemsOut) throw new InvalidDataException($"PEFT vision LoRA {label}: lora_B has {bT.ElementCount} elements, expected {bElemsOut} (only 1x1 up-projections are supported for a conv LoRA).");
+
+        if (aT.Shape.Length == 5)
+        {
+            // Conv3d patch embedding, lora_A [r, C, T, kh, kw]: a still image feeds every temporal slice the same frame, so the T slices fold by summation
+            // (delta = B . sum_t A_t) into one [r, C*kh*kw] factor over the im2col row [c][ky][kx].
+            if (site != VisionLoraSites.PatchEmbd) throw new InvalidDataException($"PEFT vision LoRA {label}: a conv-shaped lora_A is only valid for the patch embedding.");
+            int c = aT.Shape[1], t = aT.Shape[2], kh = aT.Shape[3], kw = aT.Shape[4];
+            int inputDim5 = c * kh * kw;
+            nint bH5 = LoraAdapter.AllocAligned((long)rank * inputDim5);
+            nint aH5 = LoraAdapter.AllocAligned(bElemsOut);
+            try
+            {
+                long total = aT.ElementCount;
+                float* tmp = (float*)LoraAdapter.AllocAligned(total);
+                try
+                {
+                    CopyTensorAsF32(file, aT, tmp, total);
+                    float* dst = (float*)bH5;
+                    new Span<float>(dst, rank * inputDim5).Clear();
+                    for (int r = 0; r < rank; r++)
+                        for (int ci = 0; ci < c; ci++)
+                            for (int ti = 0; ti < t; ti++)
+                            {
+                                float* src = tmp + ((((long)r * c + ci) * t + ti) * kh * kw);
+                                float* d = dst + ((long)r * c + ci) * kh * kw;
+                                for (int j = 0; j < kh * kw; j++) d[j] += src[j];
+                            }
+                }
+                finally { System.Runtime.InteropServices.NativeMemory.AlignedFree(tmp); }
+                CopyTensorAsF32(file, bT, (float*)aH5, bElemsOut);
+            }
+            catch
+            {
+                System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)aH5);
+                System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)bH5);
+                throw;
+            }
+            return new LoraLayerWeights(aH5, bH5, inputDim5, outputDim, LoraWeightDType.F32);
+        }
+
+        if (aT.Shape.Length != 2 || bT.Shape.Length != 2) throw new InvalidDataException($"PEFT vision LoRA {label}: unexpected lora tensor rank ({aT.Shape.Length}-D / {bT.Shape.Length}-D).");
+        int inputDim = aT.Shape[1];
+        long bElems = (long)rank * inputDim;
+        if (preserveSourceDType && aT.DType == bT.DType && aT.DType is SafetensorsDType.F16 or SafetensorsDType.BF16)
+        {
+            var dt = aT.DType == SafetensorsDType.F16 ? LoraWeightDType.F16 : LoraWeightDType.BF16;
+            long bBytes = bElems * 2, aBytes = bElemsOut * 2;
+            nint bH = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)bBytes, 64);
+            nint aH = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)aBytes, 64);
+            Buffer.MemoryCopy((byte*)file.DataBasePointer + aT.DataBeginOffset, (void*)bH, bBytes, bBytes);
+            Buffer.MemoryCopy((byte*)file.DataBasePointer + bT.DataBeginOffset, (void*)aH, aBytes, aBytes);
+            return new LoraLayerWeights(aH, bH, inputDim, outputDim, dt);
+        }
+        nint bF = LoraAdapter.AllocAligned(bElems), aF = LoraAdapter.AllocAligned(bElemsOut);
+        try
+        {
+            CopyTensorAsF32(file, aT, (float*)bF, bElems);
+            CopyTensorAsF32(file, bT, (float*)aF, bElemsOut);
+        }
+        catch
+        {
+            System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)aF);
+            System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)bF);
+            throw;
+        }
+        return new LoraLayerWeights(aF, bF, inputDim, outputDim, LoraWeightDType.F32);
     }
 
     private static void CopyTensorAsF32(SafetensorsFile file, SafetensorsTensorDescriptor tensor,

@@ -118,11 +118,39 @@ public static unsafe class GgufLoraAdapterLoader
     /// <summary>Prefix of the pseudo site a stacked <c>ffn_{gate,up,down}_exps</c> tensor is keyed under before it is expanded into <c>mlp.experts.{j}.{kind}</c> entries.</summary>
     private const string StackedExperts = "mlp.experts.*.";
 
+    /// <summary>
+    /// Maps an mmproj tensor name (<c>v.blk.3.attn_qkv.weight</c>, <c>mm.0.weight</c>, <c>v.patch_embd.weight</c>, <c>v.patch_embd.weight.1</c>) to a vision LoRA
+    /// site (<see cref="VisionLoraSites"/>); false for any other tensor (position embeddings, norms, biases, CLS), which stays a named refusal.
+    /// </summary>
+    internal static bool TryMapVisionSite(string tensor, out int index, out string site)
+    {
+        index = 0; site = "";
+        if (tensor == "v.patch_embd.weight") { site = VisionLoraSites.PatchEmbd; return true; }
+        if (tensor == "v.patch_embd.weight.1") { site = VisionLoraSites.PatchEmbd1; return true; }
+        if (tensor.StartsWith("mm.", StringComparison.Ordinal) && tensor.EndsWith(".weight", StringComparison.Ordinal))
+        {
+            string s = tensor[..^7];
+            if (s is VisionLoraSites.Mm0 or VisionLoraSites.Mm1 or VisionLoraSites.Mm2) { site = s; return true; }
+            return false;
+        }
+        if (tensor.StartsWith("v.blk.", StringComparison.Ordinal) && tensor.EndsWith(".weight", StringComparison.Ordinal))
+        {
+            string rest = tensor[6..^7];
+            int dot = rest.IndexOf('.');
+            if (dot <= 0 || !int.TryParse(rest.AsSpan(0, dot), out index) || index < 0) return false;
+            string s = rest[(dot + 1)..];
+            if (!VisionLoraSites.IsBlockSite(s)) return false;
+            site = s;
+            return true;
+        }
+        return false;
+    }
+
     /// <summary>Loads the adapter GGUF at <paramref name="path"/>.</summary>
-    /// <exception cref="NotSupportedException">The file is not a LoRA adapter, or targets the vision tower or an unsupported tensor.</exception>
+    /// <exception cref="NotSupportedException">The file is not a LoRA adapter, has a tensor that is neither a text site nor a vision-tower / projector linear site (position embeddings, norms, biases).</exception>
     /// <param name="name">Adapter name.</param>
     /// <param name="path">The adapter GGUF.</param>
-    /// <param name="baseConfig">The base the adapter will run on: q/k rows are converted to its order (#2200). Shape checks are the model's.</param>
+    /// <param name="baseConfig">The base the adapter will run on: q/k rows are converted to its order (#2200). Shape checks are the model's. On a Mamba-3 base (#2164) llama.cpp's <c>blk.N.ssm_in</c> maps to <c>in_proj</c> (<c>ssm_out</c> already maps to <c>out_proj</c> everywhere); without a Mamba-3 config <c>ssm_in</c> is refused as before.</param>
     /// <param name="narrowF32ToF16">
     /// Store F32 factors as F16 (precision rule 1; the kernels widen per call, F32 accumulate). A value outside the F16 range is refused. Pass false only for a measurement control.
     /// </param>
@@ -147,7 +175,7 @@ public static unsafe class GgufLoraAdapterLoader
         bool nemotronH = baseConfig?.Architecture is DotLLM.Core.Configuration.Architecture.NemotronH or DotLLM.Core.Configuration.Architecture.NemotronHMoe || adapterArch is "nemotron_h" or "nemotron_h_moe";   // #2143: ssm_in / ssm_out are the Mamba2 projections here
         var pairs = new Dictionary<(int Layer, string Proj), (GgufTensorDescriptor A, GgufTensorDescriptor? B)>();
         GgufTensorDescriptor? embdA = null, embdB = null;   // token_embd: lora_a is TRANSPOSED by the converter ([vocab, rank] row-major), see below
-        var vision = new List<string>();
+        var visionPairs = new Dictionary<(int Index, string Site), (GgufTensorDescriptor A, GgufTensorDescriptor? B)>();
         var unsupported = new List<string>();
         foreach (var t in file.Tensors)
         {
@@ -158,7 +186,11 @@ public static unsafe class GgufLoraAdapterLoader
             if (n.StartsWith("v.", StringComparison.Ordinal) || n.StartsWith("mm.", StringComparison.Ordinal) || n.StartsWith("vision", StringComparison.Ordinal)
                 || n.StartsWith("clip.", StringComparison.Ordinal) || n.StartsWith("visual.", StringComparison.Ordinal))
             {
-                vision.Add(n);
+                // Vision-tower / projector factors (#2170): <mmproj tensor name>.lora_a / .lora_b, named by analogy with the mmproj tensors (llama.cpp has no vision LoRA).
+                if (!TryMapVisionSite(n[..^7], out int vIndex, out string vSite)) { unsupported.Add(n); continue; }
+                var vkey = (vIndex, vSite);
+                visionPairs.TryGetValue(vkey, out var vcur);
+                visionPairs[vkey] = isA ? (t, vcur.B) : (vcur.A, t);
                 continue;
             }
             string stem = n[..^7];   // drop ".lora_a" / ".lora_b"
@@ -173,6 +205,7 @@ public static unsafe class GgufLoraAdapterLoader
             string site = stem[(dot + 1)..];
             // nomic-bert's fused attn_qkv adapter is the encoder's q|k|v (not a Gated-DeltaNet in_proj_qkv): split into the three per-projection entries (#2163).
             string? proj = site == "attn_qkv" && baseConfig is { Architecture: DotLLM.Core.Configuration.Architecture.NomicBert or DotLLM.Core.Configuration.Architecture.NomicBertMoe } ? FusedQkvKey
+                : baseConfig?.Mamba3Config is not null && site == "ssm_in" ? "in_proj"   // #2164: Mamba-3's fused in_proj under llama.cpp's mamba naming
                 : baseConfig?.Olala is not null ? MapSiteOlala(site)
                 : nemotronH ? MapSiteNemotronH(site) : MapSite(site, adapterArch);
             if (proj is null) { unsupported.Add(n); continue; }
@@ -180,16 +213,12 @@ public static unsafe class GgufLoraAdapterLoader
             pairs.TryGetValue(key, out var cur);
             pairs[key] = isA ? (t, cur.B) : (cur.A, t);
         }
-        if (vision.Count > 0)
-            throw new NotSupportedException(
-                $"LoRA adapter '{path}' targets the vision tower ({string.Join(", ", vision.Take(3))}{(vision.Count > 3 ? ", ..." : "")}): " +
-                "adapters on the ViT / multimodal projector are not supported (the image encoder runs the unadapted projector weights). Use a text-model-only adapter.");
         if (unsupported.Count > 0)
             throw new NotSupportedException(
                 $"LoRA adapter '{path}' has tensors the runtime cannot apply: {string.Join(", ", unsupported.Take(5))}{(unsupported.Count > 5 ? ", ..." : "")}.");
         if (embdA is null != embdB is null)
             throw new InvalidDataException($"LoRA adapter '{path}': token_embd has only one of lora_a / lora_b.");
-        if (pairs.Count == 0 && embdA is null) throw new NotSupportedException($"LoRA adapter '{path}' has no LoRA tensors.");
+        if (pairs.Count == 0 && embdA is null && visionPairs.Count == 0) throw new NotSupportedException($"LoRA adapter '{path}' has no LoRA tensors.");
 
         int rank = 0;
         foreach (var (key, p) in pairs)
@@ -208,6 +237,18 @@ public static unsafe class GgufLoraAdapterLoader
             // Ranks may differ per tensor (#2172): llama.cpp reads the rank from each lora_b (llama-adapter.h get_scale: `rank = b->ne[0]`), so the scale is alpha / THIS tensor's rank.
             // The adapter-level rank is the maximum; a site of another rank carries its own rank and scale.
             if (r > rank) rank = r;
+        }
+        foreach (var (vk, vp) in visionPairs)
+        {
+            string vlabel = $"vision {VisionLoraSites.TensorName(vk.Index, vk.Site)}";
+            if (vp.A.Name is null || vp.B is null)
+                throw new InvalidDataException($"LoRA adapter '{path}': {vlabel} has only one of lora_a / lora_b.");
+            if (vp.A.Shape.Rank != 2 || vp.B.Value.Shape.Rank != 2)
+                throw new InvalidDataException($"LoRA adapter '{path}': {vlabel} expects 2-D factors (got {vp.A.Shape} / {vp.B.Value.Shape}).");
+            int vr = vp.A.Shape[1];
+            if (vp.B.Value.Shape[0] != vr)
+                throw new InvalidDataException($"LoRA adapter '{path}': {vlabel} rank mismatch (lora_a {vp.A.Shape}, lora_b {vp.B.Value.Shape}).");
+            if (vr > rank) rank = vr;   // per-site rank like every other site (#2172): the adapter rank is the maximum
         }
         // The embedding site (#2173) carries its own rank like every other site (#2172): it counts toward the maximum, and AddTokenEmbedding marks its SiteRank / SiteScale.
         int embRank = 0;
@@ -294,6 +335,8 @@ public static unsafe class GgufLoraAdapterLoader
                     }
                 }
             }
+            foreach (var (vk, vp) in visionPairs.OrderBy(k => k.Key.Index).ThenBy(k => k.Key.Site, StringComparer.Ordinal))
+                AddVisionPair(adapter, path, file, vk.Index, vk.Site, vp.A, vp.B!.Value, rank, unitScale, alpha0, narrowF32ToF16);
         }
         catch
         {
@@ -326,6 +369,51 @@ public static unsafe class GgufLoraAdapterLoader
             throw;
         }
         return adapter;
+    }
+
+    /// <summary>One vision-tower / projector factor pair (#2170) into the adapter, with its own rank and scale like every text site (#2172).</summary>
+    private static void AddVisionPair(LoraAdapter adapter, string path, GgufFile file, int index, string site, GgufTensorDescriptor aDesc, GgufTensorDescriptor bDesc,
+        int adapterRank, bool unitScale, float alpha0, bool narrowF32ToF16)
+    {
+        string label = $"vision {VisionLoraSites.TensorName(index, site)}";
+        if (aDesc.QuantizationType != bDesc.QuantizationType)
+            throw new NotSupportedException($"LoRA adapter '{path}': {label} mixes factor types {aDesc.QuantizationType}/{bDesc.QuantizationType}.");
+        LoraWeightDType dt = aDesc.QuantizationType switch
+        {
+            QuantizationType.F32 => LoraWeightDType.F32,
+            QuantizationType.F16 => LoraWeightDType.F16,
+            QuantizationType.BF16 => LoraWeightDType.BF16,
+            _ => throw new NotSupportedException($"LoRA adapter '{path}': factor type {aDesc.QuantizationType} is not supported (F32, F16 or BF16)."),
+        };
+        bool narrow = narrowF32ToF16 && dt == LoraWeightDType.F32;
+        if (narrow) dt = LoraWeightDType.F16;
+        int esz = dt == LoraWeightDType.F32 ? 4 : 2;
+        int inDim = aDesc.Shape[0], outDim = bDesc.Shape[1], siteRank = aDesc.Shape[1];
+        long aElems = (long)inDim * siteRank, bElems = (long)outDim * siteRank;
+        nint bH = (nint)NativeMemory.AlignedAlloc((nuint)(aElems * esz), 64);   // dotLLM B [rank, in]
+        nint aH = (nint)NativeMemory.AlignedAlloc((nuint)(bElems * esz), 64);   // dotLLM A [out, rank]
+        try
+        {
+            if (narrow)
+            {
+                NarrowToF16((float*)file.TensorDataPointer(aDesc), (Half*)bH, aElems, path, (index, site));
+                NarrowToF16((float*)file.TensorDataPointer(bDesc), (Half*)aH, bElems, path, (index, site));
+            }
+            else
+            {
+                Buffer.MemoryCopy((void*)file.TensorDataPointer(aDesc), (void*)bH, aElems * esz, aElems * esz);
+                Buffer.MemoryCopy((void*)file.TensorDataPointer(bDesc), (void*)aH, bElems * esz, bElems * esz);
+            }
+            bool ownRank = siteRank != adapterRank;
+            adapter.AddVisionWeights(index, site, new LoraLayerWeights(aH, bH, inDim, outDim, dt,
+                SiteRank: ownRank ? siteRank : 0, SiteScale: ownRank ? (unitScale ? 1f : alpha0 / siteRank) : float.NaN));
+        }
+        catch
+        {
+            NativeMemory.AlignedFree((void*)aH);
+            NativeMemory.AlignedFree((void*)bH);
+            throw;
+        }
     }
 
     /// <summary>

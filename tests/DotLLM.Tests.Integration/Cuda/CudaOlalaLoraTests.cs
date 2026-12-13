@@ -400,6 +400,47 @@ public sealed class CudaOlalaLoraTests
         Assert.True(kl > ControlKlGate || ab > ControlAbsGate, $"mutant {mutant} {site} SURVIVED the control gate (KL {kl:E2}, |dlogit| {ab:E2}): the suite cannot see it");
     }
 
+    /// <summary>
+    /// The model-owned SSM and K/V state is bound to the adapter (or the base model) that advanced it, as on the CPU and Vulkan hosts: continuing at position &gt; 0 under a different adapter or none throws
+    /// <see cref="InvalidOperationException"/> (RecurrentAdapterBinding) and leaves the state untouched (the owner continues bit-identically to a one-shot run); position 0 under another adapter is a fresh sequence. The control
+    /// (<see cref="CudaOlalaLoraMutant.NoOwnershipGuard"/>) lets the same foreign continuation through, so the refusals come from the binding.
+    /// </summary>
+    [SkippableFact]
+    public void OwnershipGuard_RefusesCrossAdapterContinuation()
+    {
+        RequireTiny(out var c);
+        var (f, cfg) = OpenTiny();
+        using var _ = f;
+        using var a = OlalaLoraTestSupport.Build(cfg, rank: 4, alpha: 8, seed: 31, mag: 0.12f);
+        using var b = OlalaLoraTestSupport.Build(cfg, rank: 4, alpha: 8, seed: 32, mag: 0.12f);
+        using var m = CudaOlalaTransformerModel.LoadF32ActivationControl(f, cfg);
+        m.LoraTmpModeOverride = 0;
+        int n = c.Ids.Length - 1;
+        int[] head = c.Ids[..n], next = c.Ids[n..];
+        float[] Prefill(ILoraAdapter? ad, int[] ids) { using var t = ((IModel)m).Forward(ids, Enumerable.Range(0, ids.Length).ToArray(), -1, null, ad); return OlalaOracleData.Rows(t, ids.Length, c.Vocab); }
+        float[] Cont(ILoraAdapter? ad) { using var t = ((IModel)m).Forward(next, [n], -1, null, ad); return OlalaOracleData.Rows(t, 1, c.Vocab); }
+        float[] oneShot = Prefill(a, c.Ids);
+        float[] lastOneShot = oneShot[((c.Ids.Length - 1) * c.Vocab)..];
+
+        Prefill(a, head);
+        void Refused(Action act) { var ex = Assert.Throws<InvalidOperationException>(act); Assert.Contains("cannot be continued under", ex.Message); Assert.Contains("must never be reused by another adapter", ex.Message); }   // RecurrentAdapterBinding throws a plain InvalidOperationException
+        Refused(() => Cont(null));
+        Refused(() => Cont(b));
+        float[] cont = Cont(a);   // the refusals changed nothing: the owner continues and matches the one-shot run
+        for (int i = 0; i < cont.Length; i++) Assert.Equal(lastOneShot[i], cont[i]);
+
+        // Position 0 under another adapter is a new sequence (no throw) and equals that adapter's one-shot run.
+        float[] bOne = Prefill(b, c.Ids);
+        Assert.NotEqual(oneShot, bOne);
+        Prefill(b, c.Ids);
+
+        // Control: with the guard removed the same foreign continuation goes through (silently wrong).
+        Prefill(a, head);
+        m.LoraMutant = CudaOlalaLoraMutant.NoOwnershipGuard;
+        Assert.Null(Record.Exception(() => Cont(b)));
+        m.LoraMutant = CudaOlalaLoraMutant.None;
+    }
+
     /// <summary>The truncating BF16 tmp (a plausible wrong rounding) must be told apart from round-to-nearest-even by the control gate; the shipped RNE tmp is bounded.</summary>
     [SkippableFact]
     public void TmpRounding_TruncationMutant_IsDetected_AndRneTmpIsBounded()

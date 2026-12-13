@@ -280,7 +280,7 @@ internal static class KvStorageCli
             // #2309: only the Qwen4Exp configuration of this class; the Qwen3.5-MoE hybrid it also serves keeps refusing, and Edge0 is unchanged.
             CudaQwen3MoeHybridTransformerModel { Config.Architecture: Architecture.Qwen4Exp, IsEdge0Host: false } => KvFlagTarget.Qwen4Exp,
             HybridQwen3HybridDenseTransformerModel or DotLLM.Cuda.HybridTransformerModel
-                or CudaQwen3MoeHybridTransformerModel or CudaNemotronHTransformerModel or CudaLfm2MoeTransformerModel => KvFlagTarget.OwnCacheUnsupported,
+                or CudaQwen3MoeHybridTransformerModel or CudaNemotronHTransformerModel or CudaLfm2MoeTransformerModel or CudaLfm3TransformerModel => KvFlagTarget.OwnCacheUnsupported,
             DotLLM.Cuda.CudaTransformerModel => KvFlagTarget.CudaPlain,
             _ when model.GetType().Namespace?.StartsWith("DotLLM.Vulkan", StringComparison.Ordinal) == true => KvFlagTarget.Vulkan,
             _ when model.GetType().Namespace?.StartsWith("DotLLM.Cuda", StringComparison.Ordinal) == true => KvFlagTarget.OwnCacheUnsupported,
@@ -305,6 +305,8 @@ internal static class KvStorageCli
     {
         if (model is CudaLfm2MoeTransformerModel)
             CudaLfm2MoeTransformerModel.ValidateKvStorage(request.Key ?? KvCacheDType.F32, request.Value ?? KvCacheDType.F32, request.CacheWindow);
+        if (model is CudaLfm3TransformerModel)
+            CudaLfm3TransformerModel.ValidateKvStorage(request.Key ?? KvCacheDType.F32, request.Value ?? KvCacheDType.F32, request.CacheWindow);
         if (model is CudaQwen3MoeHybridTransformerModel moeHybrid)
         {
             // #2309: Qwen4Exp (not Edge0) stores F16 or Q8_0 per instance; every other configuration of this class keeps refusing quantized KV.

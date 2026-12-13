@@ -802,6 +802,13 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
                 Console.Error.WriteLine("WARNING: Paged KV-cache not supported for CUDA LFM2; using the model's own sparse cache.");
             kvFactory = (cfg, size) => lfmGpu.CreateKvCache(size);
         }
+        else if (model is DotLLM.Cuda.Architectures.CudaLfm3TransformerModel lfm3Gpu)
+        {
+            DotLLM.Cuda.Architectures.CudaLfm3TransformerModel.ValidateKvStorage(kvConfig.KeyDType, kvConfig.ValueDType, settings.CacheWindow);
+            if (settings.Paged)
+                Console.Error.WriteLine("WARNING: Paged KV-cache not supported for CUDA LFM3; using the model's own F16 cache.");
+            kvFactory = (cfg, size) => lfm3Gpu.CreateKvCache(size);
+        }
         else if (model is DotLLM.Cuda.Architectures.CudaQwen3MoeHybridTransformerModel qwen3MoeHybridGpu)
         {
             qwen3MoeHybridGpu.ValidateKvRequest(kvConfig.KeyDType, kvConfig.ValueDType, settings.CacheWindow);   // #2309: Qwen4Exp stores f16 / q8_0
