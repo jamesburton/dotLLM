@@ -14,9 +14,10 @@ namespace DotLLM.ChunkCache;
 /// <param name="Bytes">Their bytes.</param>
 /// <param name="BudgetBytes">The disk budget (0 = none).</param>
 /// <param name="MaxChunksPerRequest">The most spans one request may carry.</param>
-/// <param name="WireChunkers"><c>wire_chunkers</c>: the chunkers the server accepts (<c>symbol-512</c>, <c>lines-512</c>); null when the server did not send the field.</param>
+/// <param name="WireChunkers"><c>wire_chunkers</c>: the chunkers the server accepts (<c>symbol-512</c>, <c>lines-512</c>); null when the server did not send the field (or sent a malformed one, see <paramref name="WireChunkersMalformed"/>).</param>
+/// <param name="WireChunkersMalformed">The field is present but is not an array of strings.</param>
 internal sealed record ServerIdentity(string? ModelId, string? Producer, string? TokenizerId, bool? Supported, long? Entries, long? Bytes,
-    long? BudgetBytes, int? MaxChunksPerRequest, IReadOnlyList<string>? WireChunkers = null)
+    long? BudgetBytes, int? MaxChunksPerRequest, IReadOnlyList<string>? WireChunkers = null, bool WireChunkersMalformed = false)
 {
     /// <summary>What a server that omits <c>wire_chunkers</c> is assumed to accept. The field is required by contract v1 and every dotLLM server sends it, so such a server is non-conforming: only the original v1 chunker is assumed (fail closed).</summary>
     public static readonly IReadOnlyList<string> LegacyWireChunkers = ["symbol-512"];
@@ -29,6 +30,10 @@ internal sealed record ServerIdentity(string? ModelId, string? Producer, string?
     public void RequireWireChunker(string chunkerName, string serverUrl)
     {
         if (!WireChunking.IsWireChunker(chunkerName)) return;
+        // A malformed field says nothing reliable about what the server accepts: every wire chunker is refused (fail closed),
+        // symbol-512 too. A missing field is the lesser case (see LegacyWireChunkers).
+        if (WireChunkersMalformed)
+            throw new ChunkerUnsupportedException($"{serverUrl} sent a malformed capabilities.wire_chunkers (it must be an array of chunker names), so chunker '{chunkerName}' cannot be checked and is refused. Use a conforming server.");
         IReadOnlyList<string> accepted = WireChunkers ?? LegacyWireChunkers;
         if (accepted.Contains(chunkerName, StringComparer.Ordinal)) return;
         string listed = accepted.Count == 0 ? "none" : string.Join(", ", accepted);
@@ -118,7 +123,7 @@ internal sealed class ServerConnection : IDisposable
                 model.ValueKind == JsonValueKind.Object && model.TryGetProperty("supported", out JsonElement sup) && sup.ValueKind is JsonValueKind.True or JsonValueKind.False ? sup.GetBoolean() : null,
                 Long(store, "entries"), Long(store, "bytes"), Long(store, "budget_bytes"),
                 Long(root, "max_chunks_per_request") is long mc and > 0 and <= int.MaxValue ? (int)mc : null,
-                Strings(root, "wire_chunkers"));
+                Strings(root, "wire_chunkers", out bool malformed), malformed);
         }
         catch (JsonException)
         {
@@ -132,11 +137,18 @@ internal sealed class ServerConnection : IDisposable
     private static string? Str(JsonElement e, string name) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out JsonElement v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
-    /// <summary>The strings of an array property; null when the property is absent or not an array (a non-string element is skipped).</summary>
-    private static string[]? Strings(JsonElement e, string name) =>
-        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out JsonElement v) && v.ValueKind == JsonValueKind.Array
-            ? [.. v.EnumerateArray().Where(i => i.ValueKind == JsonValueKind.String).Select(i => i.GetString()!)]
-            : null;
+    /// <summary>The strings of an array property; null when the property is absent. Present but not an array of strings (including JSON null) is null with <paramref name="malformed"/> set.</summary>
+    private static string[]? Strings(JsonElement e, string name, out bool malformed)
+    {
+        malformed = false;
+        if (e.ValueKind != JsonValueKind.Object || !e.TryGetProperty(name, out JsonElement v)) return null;
+        if (v.ValueKind != JsonValueKind.Array || v.EnumerateArray().Any(i => i.ValueKind != JsonValueKind.String))
+        {
+            malformed = true;
+            return null;
+        }
+        return [.. v.EnumerateArray().Select(i => i.GetString()!)];
+    }
 
     private static long? Long(JsonElement e, string name) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out JsonElement v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out long l) ? l : null;

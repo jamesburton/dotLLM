@@ -145,12 +145,18 @@ With `--server` the index is named by the server's `model.id` and the first 8 di
 or the build stops (exit 1).
 
 The server also decides which chunkers may go on the wire. Every `--server` verb that names a chunker (`build`, `select`, `status`, and `prewarm` with a
-tree selection; the MCP tools `chunkcache_build` and `chunkcache_prewarm` run the same code) reads `wire_chunkers` from `GET /v1/chunk-cache` and refuses a
-wire chunker (`symbol-512`, `lines-512`) that the server does not list: exit 1, code `chunker_unsupported`, before anything is queued or written. Chunkers that
-are not wire-eligible at all (`fixed-512`, `symbol-64`: `build --lab`, local reads) are not judged by the server's list, because nothing of them goes on the
-wire. A server that sends no `wire_chunkers` (the field is required by chunk-cache v1 and every dotLLM server sends it, so this is a non-conforming server) is assumed to
-accept `symbol-512` only: the original chunker passes, and `lines-512` is refused with a message that says the field is missing. Refusing is the safe side
-here (an unlisted chunker would be rejected by the server anyway, after the CLI had indexed and cut the whole tree).
+tree selection) reads `wire_chunkers` from `GET /v1/chunk-cache` and refuses a wire chunker (`symbol-512`, `lines-512`) that the server does not list: exit 1,
+code `chunker_unsupported`, before the model is opened and before anything is queued or written. The MCP tools `chunkcache_build`, `chunkcache_prewarm`,
+`chunkcache_select` and `chunkcache_status` run the same code and refuse the same way (a tool error). `select --server` and `status --server` send no chunk text
+(select only asks `explain` about stored chunks), but they refuse too: their answer (which chunks are stored, which are missing) would be about an index and a
+chunker that the server cannot use. Chunkers that are not wire-eligible at all (`fixed-512`, `symbol-64`: `build --lab`, local reads) are not judged by the
+server's list, because nothing of them goes on the wire.
+
+A server that sends no `wire_chunkers` (the field is required by chunk-cache v1 and every dotLLM server sends it, so this is a non-conforming server) is assumed to
+accept `symbol-512` only: the original chunker passes, and `lines-512` is refused with a message that says the field is missing. A field that is present but not an
+array of strings (a string, an object, `null`, a number among the names) is "malformed": it says nothing reliable, so every wire chunker is refused, `symbol-512`
+too, with a message that says malformed. Refusing is the safe side here (an unlisted chunker would be rejected by the server anyway, after the CLI had indexed and cut
+the whole tree).
 
 ### select
 

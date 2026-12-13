@@ -109,6 +109,39 @@ public sealed class ChunkEdgeCensusTests(ITestOutputHelper log)
         return sb.Append("}\n").ToString();
     }
 
+    /// <summary>The unstable edges of a deliberately naive split: every line is a chunk (cut at every line start, whatever the tokenizer merges).</summary>
+    internal static int NaiveLineSplitUnstableEdges(ITokenizer tok, string text)
+    {
+        var lines = new List<string>();
+        for (int start = 0; start < text.Length;)
+        {
+            int end = text.IndexOf('\n', start);
+            end = end < 0 ? text.Length : end + 1;
+            lines.Add(text[start..end]);
+            start = end;
+        }
+        int unstable = 0;
+        for (int k = 0; k + 1 < lines.Count; k++)
+            if (!ChunkBoundary.IsStable(tok, lines[k], lines[k + 1])) unstable++;
+        return unstable;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Control_ANaiveSplitAtEveryLineStart_HasUnstableEdges_OnEachCensusFile(bool crlf)
+    {
+        // The census passes only if the corpus can fail: cut at every line start, the blank-line runs and the CRLF pairs merge
+        // across the edge under this tokenizer. (Options.cs has one blank line; every file has at least one.)
+        ITokenizer tok = TinyByteLevelBpe.Create();
+        foreach (SourceFile f in Corpus(crlf))
+        {
+            int unstable = NaiveLineSplitUnstableEdges(tok, f.Text);
+            log.WriteLine($"naive split {f.Path} crlf={crlf}: {unstable} unstable edges");
+            Assert.True(unstable >= 1, $"{f.Path}: a naive split shows no unstable edge, so a census over it proves nothing");
+        }
+    }
+
     private (int Edges, int Unstable, int UnstableUnderNewlineJoin) Census(ITokenizer tok, IChunker chunker, IReadOnlyList<SourceFile> files)
     {
         int edges = 0, unstable = 0, unstableJoin = 0;
@@ -116,6 +149,7 @@ public sealed class ChunkEdgeCensusTests(ITestOutputHelper log)
         {
             IReadOnlyList<Chunk> chunks = chunker.Chunk(f);
             Assert.Equal(f.Text, string.Concat(chunks.Select(c => f.Text[c.StartOffset..c.EndOffset])));
+            log.WriteLine($"{chunker.Name} {f.Path}: {chunks.Count} chunks, {chunks.Count(c => !c.WireEligible)} token slices");
             for (int k = 0; k + 1 < chunks.Count; k++)
             {
                 string a = f.Text[chunks[k].StartOffset..chunks[k].EndOffset], b = f.Text[chunks[k + 1].StartOffset..chunks[k + 1].EndOffset];

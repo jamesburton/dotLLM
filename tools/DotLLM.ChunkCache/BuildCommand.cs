@@ -158,8 +158,9 @@ internal static class BuildCommand
                 + "pass --lab for a research build of a store that never leaves this machine.");
 
         // Read-only preparation first (a bad --model or an unreachable server leaves the store untouched).
+        using ServerConnection? server = Common.ConnectServer(ctx, args); // capabilities read and chunker check, before the GGUF is opened
         using ModelHandle model = Common.OpenModel(ctx, args);
-        using ServerConnection? server = Common.ConnectServer(ctx, args, model);
+        Common.AdoptServer(ctx, server, model);
 
         IChunker chunker = Common.Chunker(args, model.Tokenizer);
         SelectionRequest? selection = Common.HasSelection(args) ? Common.Selection(args, chunker) : null;

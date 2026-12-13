@@ -117,6 +117,19 @@ public sealed class ChunkBoundaryTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RealBpe_Control_ANaiveSplitAtEveryLineStart_HasUnstableEdges_OnRealSource(bool crlf)
+    {
+        // The edge fixtures can fail: on the same source, cutting at every line start merges across the blank-line runs
+        // (LF: "\n"+"\n"; CRLF: "\r\n"+"\r\n"), which the chunkers avoid.
+        ITokenizer tok = TinyByteLevelBpe.Create();
+        string text = crlf ? RealSource.Replace("\n", "\r\n", StringComparison.Ordinal) : RealSource;
+        int unstable = ChunkEdgeCensusTests.NaiveLineSplitUnstableEdges(tok, text);
+        Assert.True(unstable >= 2, $"crlf={crlf}: {unstable} unstable edges"); // RealSource has a two- and a three-blank-line run as well
+    }
+
+    [Theory]
     [MemberData(nameof(RealLimits))]
     public void RealBpe_LF_BothChunkers_EdgesAreTokenStable(int n)
     {

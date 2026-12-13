@@ -257,9 +257,13 @@ public sealed class ChunkCacheMcpTests : IClassFixture<ChunkCacheCliTests.Fixtur
         JsonElement prewarm = await wire.CallToolAsync("chunkcache_prewarm", $$$"""{"select": {"path": {{{treeJson}}}, "paths": ["src/Calc.cs"], "chunker": "lines-512"}}""");
         Assert.True(IsError(prewarm), prewarm.ToString());
         Assert.Contains("lines-512", ErrorText(prewarm), StringComparison.Ordinal);
+        Assert.Equal("chunker_unsupported", JsonNode.Parse(ErrorText(prewarm))!["error"]!["code"]!.GetValue<string>()); // the code, not a generic server_error
+        Assert.Contains("does not list", ErrorText(prewarm), StringComparison.Ordinal);
         JsonElement build = await wire.CallToolAsync("chunkcache_build", $$"""{"path": {{treeJson}}, "chunker": "lines-512", "encode": true}""");
         Assert.True(IsError(build), build.ToString());
         Assert.Contains("lines-512", ErrorText(build), StringComparison.Ordinal);
+        Assert.Equal("chunker_unsupported", JsonNode.Parse(ErrorText(build))!["error"]!["code"]!.GetValue<string>());
+        Assert.Contains("does not list", ErrorText(build), StringComparison.Ordinal);
         Assert.All(fake.Requests, r => Assert.Equal("GET", r.Method)); // nothing was queued
         Assert.Empty(Directory.EnumerateFileSystemEntries(store));
 

@@ -919,11 +919,12 @@ public sealed partial class ChunkCacheCliTests
 
     /// <summary>The contract's <c>capabilities.json</c> with the Task 14 identity fields of the model (and store figures) patched in.</summary>
     private static string CapsJson(string modelId, string producer, long entries = 0, long bytes = 0, long budget = 0,
-        string[]? wireChunkers = null, bool omitWireChunkers = false)
+        string[]? wireChunkers = null, bool omitWireChunkers = false, string? rawWireChunkersJson = null)
     {
         string path = Path.Combine(AppContext.BaseDirectory, "ChunkCache", "Fixtures", "v1", "capabilities.json");
         JsonObject caps = JsonNode.Parse(File.ReadAllBytes(path))!.AsObject();
-        if (omitWireChunkers) caps.Remove("wire_chunkers");
+        if (rawWireChunkersJson is not null) caps["wire_chunkers"] = JsonNode.Parse(rawWireChunkersJson);
+        else if (omitWireChunkers) caps.Remove("wire_chunkers");
         else if (wireChunkers is not null) caps["wire_chunkers"] = new JsonArray([.. wireChunkers.Select(c => (JsonNode)JsonValue.Create(c)!)]);
         JsonObject model = caps["model"]!.AsObject();
         model["id"] = modelId;

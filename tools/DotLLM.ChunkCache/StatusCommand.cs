@@ -57,8 +57,9 @@ internal static class StatusCommand
         if (noScan && SourceTree.SpecFrom(ctx, args) is not null) throw new UsageException("status: --no-scan takes no source.");
         if (!Directory.Exists(storeRoot)) throw new DirectoryNotFoundException($"Store not found: {storeRoot}");
 
+        using ServerConnection? server = Common.ConnectServer(ctx, args); // capabilities read and chunker check, before the GGUF is opened
         using ModelHandle model = Common.OpenModel(ctx, args);
-        using ServerConnection? server = Common.ConnectServer(ctx, args, model);
+        Common.AdoptServer(ctx, server, model);
         IChunker chunker = Common.Chunker(chunkerName, args, model.Tokenizer);
         StoreLayout layout = StoreLayout.Open(storeRoot, create: false);
         string indexPath = layout.ReadPath(chunker.Name, model);
