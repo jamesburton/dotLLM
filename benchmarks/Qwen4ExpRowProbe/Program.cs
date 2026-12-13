@@ -486,6 +486,23 @@ void Exec(string line, StringBuilder o)
         case "draudconf":   // draudconf 0|1 : #2239 r2 M2 - draudit records the draft top-1 probability and margin
             DraftAudit.Confidence = a[1] == "1"; o.AppendLine($"draudconf {DraftAudit.Confidence}");
             break;
+        case "oraclekl":   // oraclekl <file.kld> <chunks> <sub> : #2239 r2 KL vs the llama.cpp CPU oracle (the Qwen4Exp35B gate's arithmetic; gate 0.0389)
+        {
+            int chunks = int.Parse(a[2]), sub = int.Parse(a[3]);
+            if (!model.TrySetAllRowLogitsLimit(Math.Max(sub, a.Length > 4 ? int.Parse(a[4]) : 0))) throw new Exception("all-row limit");
+            string kld = Path.IsPathRooted(a[1]) ? a[1] : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "test-cache", "token-oracles", "qwen4-35b", a[1]);
+            var sw = Stopwatch.StartNew();
+            var r = OracleKl.Score((ids, at) =>
+            {
+                if (at == 0) model.ResetSequenceState();
+                using var t = model.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
+                var arr = new float[ids.Length * vocab];
+                unsafe { new ReadOnlySpan<float>((void*)t.DataPointer, arr.Length).CopyTo(arr); }
+                return arr;
+            }, vocab, kld, chunks, sub, a.Length > 4 ? int.Parse(a[4]) : 0);
+            o.AppendLine($"oraclekl {a[1]} chunks={chunks} sub={sub}: mean KL {r.MeanKl:E4} max {r.MaxKl:E3} top-1 {r.Top1:P2} over {r.N} positions (gate 3.89E-002) {sw.Elapsed.TotalSeconds:F0}s");
+            break;
+        }
         case "b1prep":   // b1prep : build the B1 LM-head probe id tables (#2239 r2)
             o.AppendLine($"b1prep: {model.B1Prepare()}");
             break;
@@ -591,6 +608,23 @@ void Exec(string line, StringBuilder o)
         case "forcedscan":   // forcedscan <tokens> : #2290 fraction of JSON-schema steps with exactly one legal token along the model's own output
             HybridAb.ForcedScan(model, tok, a, o);
             break;
+        case "draudit":   // draudit <dir> <n> <k> [all|label,...] : #2239 M1 draft trace (full-head drafts + accept) for the offline shortlist audit
+        {
+            var want = a.Length > 4 && a[4] != "all" ? a[4].Split(',').ToHashSet() : null;
+            for (int pi = 0; pi < prompts.Length; pi++)
+                if (want is null || want.Contains($"prompt{pi}"))
+                    DraftAudit.Run(model, tok, $"prompt{pi}", tok.Encode(prompts[pi]).ToArray(), int.Parse(a[2]), int.Parse(a[3]), a[1], vocab, o);
+            foreach (var (lbl, txt) in DraftAudit.ExtraPrompts)
+                if (want is null || want.Contains(lbl))
+                    DraftAudit.Run(model, tok, lbl, tok.Encode(txt).ToArray(), int.Parse(a[2]), int.Parse(a[3]), a[1], vocab, o);
+            if (want is null || want.Contains("long"))
+                DraftAudit.Run(model, tok, "long", Ids(1024, 11), int.Parse(a[2]), int.Parse(a[3]), a[1], vocab, o);
+            var types = file.Metadata.ContainsKey("tokenizer.ggml.token_type") ? file.Metadata.GetInt32Array("tokenizer.ggml.token_type") : Array.Empty<int>();
+            var special = Enumerable.Range(0, types.Length).Where(i => types[i] != 1).ToArray();   // anything that is not a normal token
+            File.WriteAllBytes(Path.Combine(a[1], "special.i32"), MemoryMarshal.AsBytes(special.AsSpan()).ToArray());
+            o.AppendLine($"draudit: {special.Length} non-normal token ids -> special.i32");
+            break;
+        }
         case "specp":  // specp <promptIdx|all> <n> <k> : the short chat/code prompts
         {
             for (int pi = 0; pi < prompts.Length; pi++)
