@@ -125,7 +125,7 @@ public sealed class CudaLfm3LoraTests
         Assert.True(Lfm3LoraFixture.BitEqual(z, o), "a site at scale 0 changed the logits: it is not bit-identical to the site omitted");
     }
 
-    /// <summary>The BF16 stage-1 tmp opt-in stays within a looser provisional bound of the F32 default (it is lossy by construction; docs/PRECISION.md E22).</summary>
+    /// <summary>The BF16 stage-1 tmp (the product default since #2126; the rig pins F32 for the tight comparisons) stays within a looser provisional bound of the F32 arm (it is lossy by construction; docs/PRECISION.md E22).</summary>
     [SkippableFact]
     public void Bf16Tmp_StaysCloseToTheF32Default()
     {
@@ -141,6 +141,8 @@ public sealed class CudaLfm3LoraTests
         _out.WriteLine($"BF16 tmp vs F32 tmp: relL2 {rel:E3}, KL {kl:E3} (provisional bound relL2 2e-2)");
         Assert.True(rel < 2e-2, $"BF16 tmp deviates: {rel:E3}");
         Assert.False(Lfm3LoraFixture.BitEqual(f32, bf16), "BF16 and F32 tmp produced bit-identical logits: the tmp mode is not reaching the kernel");
+        rig.Cuda.LoraTmpBf16Override = null;   // the product default (no override, no env): it must be the BF16 arm, bit for bit
+        Assert.True(Lfm3LoraFixture.BitEqual(bf16, CudaRows(rig.Cuda, ad, ids, Decode)), "the unpinned default is not the BF16 stage-1 tmp");
     }
 
     /// <summary>No adapter, and an adapter whose scale alpha / rank is 0, launch no delta: the logits are bit-identical to the base run. The control shows a live adapter does move them.</summary>

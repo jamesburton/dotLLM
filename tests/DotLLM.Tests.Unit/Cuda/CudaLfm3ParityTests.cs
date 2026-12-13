@@ -35,6 +35,10 @@ internal sealed unsafe class Lfm3CudaRig : IDisposable
         _cudaGguf = GgufFile.Open(FilePath);
         var (model, _) = CudaModelLoader.CreateFromGguf(_cudaGguf, GgufModelConfigExtractor.Extract(_cudaGguf.Metadata), 0, ptx);
         Cuda = (CudaLfm3TransformerModel)model;
+        // The stage-1 tmp default is BF16 since #2126 (docs/PRECISION.md E22), whose 2^-9 relative rounding is the size of the whole CUDA-vs-CPU error budget of a LoRA run (measured 3e-3 to 7e-3 on the
+        // RTX 3060 against a 3e-3 bound). The tight parity comparisons therefore pin F32, as the Mamba-3 and Gemma 4 rigs do; the BF16 default has its own test (Bf16Tmp_StaysCloseToTheF32Default).
+        // DOTLLM_LFM3_TEST_TMP=bf16 pins BF16 instead (a diagnostic arm: it must reproduce the BF16-sized errors, which is what shows the pin is what matters).
+        Cuda.LoraTmpBf16Override = string.Equals(Environment.GetEnvironmentVariable("DOTLLM_LFM3_TEST_TMP"), "bf16", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>The CPU oracle over a fresh sequence: all-row logits of <paramref name="ids"/>, then one logit row per <paramref name="decode"/> token, each through a KV cache.</summary>

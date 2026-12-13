@@ -131,13 +131,13 @@ public sealed unsafe partial class CudaLfm3TransformerModel
         fixed (float* pg = g) CudaDriverApi.cuMemcpyHtoD_v2(gate, (nint)pg, (nuint)(n * sizeof(float))).ThrowOnError();
     }
 
-    // Stage-1 tmp[rows, rank] storage: the same mode and strict parser as the Qwen3.5 hybrids (#2110; docs/PRECISION.md E22, James 2026-12-02: F32 by default as a measured rule-1 exception,
-    // DOTLLM_LORA_TMP=bf16 opts in to BF16; any other value is an error).
-    private static bool? s_loraTmpBf16Env;
+    // Stage-1 tmp[rows, rank] storage: the same mode and strict parser as the Qwen3.5 hybrids (#2110; docs/PRECISION.md E22): BF16 by default since #2126 (the F32 exception was withdrawn),
+    // DOTLLM_LORA_TMP=f32 opts out; any other value is an error.
+    private static bool? s_loraTmpBf16Env;   // true (BF16) when unset
 
     private bool LoraTmpBf16 => LoraTmpBf16Override ?? (s_loraTmpBf16Env ??= CudaQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")));
 
-    /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c>.</summary>
+    /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (BF16 when unset).</summary>
     internal bool? LoraTmpBf16Override { get; set; }
 
     /// <summary>Test hook: the staged adapter and whether its device factors are still live.</summary>
