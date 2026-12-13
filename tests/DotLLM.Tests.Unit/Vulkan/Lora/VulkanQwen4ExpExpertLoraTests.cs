@@ -144,6 +144,25 @@ public sealed class VulkanQwen4ExpExpertLoraTests(ITestOutputHelper output)
         Assert.True(bad > 4 * good && bad > 0.1, $"{mutant} must be far from the CPU reference (mutant {bad:E2}, real {good:E2})");
     }
 
+
+    [SkippableTheory]
+    [InlineData(1)]
+    [InlineData(24)]
+    public void Edge0_PerSiteRankAndScale_MatchTheCpuModel_AndDifferFromTheUniformAdapter(int rows)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var rig = new Edge0Rig(spvDir);
+        var ids = Prompt24[..rows];
+        var sites = ExpertLoraFixture.ExpertSites(rig.Layers, SyntheticEdge0Pack.Experts, SyntheticEdge0Pack.Latent, SyntheticEdge0Pack.Ff, seed: 21, gain: 1.5f);
+        using var uniform = ExpertLoraFixture.Build("uniform", sites);
+        using var perSite = ExpertLoraFixture.BuildPerSite("per-site", sites);
+        var cpuU = Cpu(rig.Cpu, ids, uniform); var cpuP = Cpu(rig.Cpu, ids, perSite);
+        var vkU = Vk(rig.Vulkan, ids, uniform); var vkP = Vk(rig.Vulkan, ids, perSite);
+        double agree = ExpertLoraFixture.RelL2(vkP, cpuP), control = ExpertLoraFixture.RelL2(cpuP, cpuU), vkControl = ExpertLoraFixture.RelL2(vkP, vkU);
+        output.WriteLine($"rows {rows}: per-site vulkan-vs-cpu {agree:E2}; per-site vs uniform on CPU {control:E2}, on Vulkan {vkControl:E2}");
+        Assert.True(control > 0.1 && vkControl > 0.1, "the per-site adapter must differ from the uniform one (the control must be able to fail)");
+        Assert.True(agree < Math.Max(0.1, 0.5 * control), $"per-site parity {agree:E2}");
+    }
     [SkippableFact]
     public void Edge0_Admission_RefusesWhatItCannotApply_BeforeAnyDeviceWork()
     {
@@ -152,7 +171,7 @@ public sealed class VulkanQwen4ExpExpertLoraTests(ITestOutputHelper output)
         int E = SyntheticEdge0Pack.Experts, L = SyntheticEdge0Pack.Latent, F = SyntheticEdge0Pack.Ff, H = SyntheticEdge0Pack.Hidden;
         using var hiddenWidth = ExpertLoraFixture.Build("hw", ExpertLoraFixture.ExpertSites(rig.Layers, E, H, F, seed: 1, pick: (l, e) => l == 0 && e == 0));
         var ex = Assert.Throws<LoraNotSupportedException>(() => rig.Vulkan.RequireAdapterAcceptable(hiddenWidth));
-        Assert.Contains("differs from the base projection", ex.Message);
+        Assert.Contains("does not match the base projection", ex.Message);
         using var oob = ExpertLoraFixture.Build("oob", ExpertLoraFixture.ExpertSites(rig.Layers, E + 1, L, F, seed: 1, pick: (l, e) => e == E));
         Assert.Throws<LoraNotSupportedException>(() => rig.Vulkan.RequireAdapterAcceptable(oob));
     }

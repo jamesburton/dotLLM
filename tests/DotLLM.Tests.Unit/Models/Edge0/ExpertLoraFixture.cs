@@ -43,6 +43,36 @@ internal static unsafe class ExpertLoraFixture
         return ad;
     }
 
+    /// <summary>
+    /// Per-site rank and scale (#2172 / #2207): every odd site keeps only its first <see cref="PerSiteRank"/> rank components and takes scale <see cref="PerSiteScale"/> (a PEFT
+    /// <c>alpha_pattern</c> / <c>rank_pattern</c>-shaped adapter); even sites keep the adapter-wide rank and <c>alpha / rank</c>. A kernel that ignores the site's own rank or
+    /// scale reads the wrong factor layout or scales wrong and diverges from a host that honours them.
+    /// </summary>
+    public const int PerSiteRank = 3;
+    public const float PerSiteScale = 0.75f;
+
+    public static LoraAdapter BuildPerSite(string name, IEnumerable<Site> sites)
+    {
+        var list = sites.ToList();
+        var ad = new LoraAdapter(name, Rank, Alpha, list.Select(s => s.Proj).Distinct().ToList());
+        int idx = 0;
+        foreach (var s in list)
+        {
+            bool small = (idx++ & 1) == 1;
+            int r = small ? PerSiteRank : Rank;
+            var a = new float[s.Out * r]; var b = new float[r * s.In];
+            for (int o = 0; o < s.Out; o++) for (int k = 0; k < r; k++) a[o * r + k] = s.A[o * Rank + k];   // A is [out, rank]
+            for (int k = 0; k < r; k++) for (int i = 0; i < s.In; i++) b[k * s.In + i] = s.B[k * s.In + i];  // B is [rank, in]
+            nint ah = LoraAdapter.AllocAligned(a.Length), bh = LoraAdapter.AllocAligned(b.Length);
+            a.AsSpan().CopyTo(new Span<float>((void*)ah, a.Length));
+            b.AsSpan().CopyTo(new Span<float>((void*)bh, b.Length));
+            ad.AddLayerWeights(s.Layer, s.Proj, small
+                ? new LoraLayerWeights(ah, bh, s.In, s.Out, SiteRank: r, SiteScale: PerSiteScale)
+                : new LoraLayerWeights(ah, bh, s.In, s.Out));
+        }
+        return ad;
+    }
+
     /// <summary>The independent merged-weights view of <paramref name="sites"/> for <see cref="Edge0LatentMoeReference"/>.</summary>
     public static Edge0LatentMoeReference.ExpertDelta Delta(IEnumerable<Site> sites)
     {

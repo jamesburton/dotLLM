@@ -5,7 +5,7 @@ using DotLLM.Tests.Unit.Models.Qwen4Exp;
 namespace DotLLM.Tests.Unit.Models.Edge0;
 
 /// <summary>
-/// A whole, tiny Edge0 model on disk (#2162): <c>model-skeleton.gguf</c> (random qwen4exp without routed experts, BF16 routers, Q8_0 shared experts),
+/// A whole, tiny Edge0 model on disk (#2162): <c>model-skeleton.gguf</c> (random qwen4exp without routed experts, BF16 routers, F32 projections (the Vulkan upload of Q8_0 shared experts needs DOTLLM_VK_MOE_SHARED_PACKED)),
 /// <c>ple-fp8.gguf</c> (a random FP8 E4M3 n-gram table) and a <see cref="SyntheticEdge0Pack"/> with 8 D/U groups, one pack layer per block, latent 256,
 /// expert FFN 64 and hidden 64 - the geometry the Vulkan Edge0 kernels accept (latent and hidden multiples of 64, 8 groups). The same directory loads on
 /// the CPU (<c>ModelLoader.LoadFromGguf</c>) and on Vulkan (<c>VulkanQwen4ExpTransformerModel.BuildFromGguf</c>).
@@ -31,7 +31,7 @@ internal sealed class SyntheticEdge0Model : IDisposable
         Directory.CreateDirectory(Dir);
         Pack = new SyntheticEdge0Pack(seed: seed, withScales: true, skewedLabels: false, layerCount: Layers, groups: Groups, dir: Dir);
         var g = Geometry;
-        File.WriteAllBytes(SkeletonPath, Qwen4ExpRandomGguf.Build(g, new Q4eQuant { Proj = QuantizationType.Q8_0 }, seed: (uint)(0xE0 + seed), edge0Skeleton: true));
+        File.WriteAllBytes(SkeletonPath, Qwen4ExpRandomGguf.Build(g, Q4eQuant.F32, seed: (uint)(0xE0 + seed), edge0Skeleton: true));
 
         // ple-fp8.gguf: one I8 tensor [rowDim, rows] of valid FP8 E4M3 codes (the NaN codes 0x7F / 0xFF excluded), the table-wide scale in the metadata
         var rng = new Random(seed);

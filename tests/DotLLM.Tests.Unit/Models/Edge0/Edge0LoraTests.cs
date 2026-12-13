@@ -155,7 +155,7 @@ public sealed class Edge0LoraTests(ITestOutputHelper output)
         // factors in the STOCK shape (hidden-wide) are not the shape of an Edge0 expert; they used to be accepted and dropped
         var wrong = ExpertLoraFixture.ExpertSites(mdl.Config.NumLayers, SyntheticEdge0Pack.Experts, H, F, seed: 4, pick: (l, e) => l == 0 && e == 1);
         using var ad = ExpertLoraFixture.Build("wrong-width", wrong);
-        var ex = Assert.Throws<ArgumentException>(() => Logits(mdl.Cpu, [1, 2, 3], ad));
+        var ex = Assert.Throws<LoraNotSupportedException>(() => Logits(mdl.Cpu, [1, 2, 3], ad));
         Assert.Contains("does not match the base projection", ex.Message);
     }
 }
