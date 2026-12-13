@@ -61,13 +61,23 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
 
     public static IEnumerable<object[]> SiteRank() => SiteTable.SelectMany(s => new[] { 3, 17 }.Select(r => new object[] { s.Proj, r }));
 
-    internal static byte[] Build(Func<string, float[], float[]>? edit = null)
+    internal static byte[] Build(Func<string, float[], float[]>? edit = null, bool q8Projections = false)
     {
         var w = new GgufWriter();
         var rng = new Random(2199);
         void Add(string name, int[] shape, float? constant = null)
         {
             int n = shape.Aggregate(1, (a, b) => a * b);
+            if (q8Projections && edit is null && shape.Length == 2 && !name.Contains("embd") && !name.Contains("conv.weight"))
+            {
+                // Packed Q8_0 base projections (34-byte blocks: f16 scale + 32 int8), random but fixed.
+                int blocks = n / 32;
+                byte[] q = new byte[blocks * 34];
+                rng.NextBytes(q);
+                for (int i = 0; i < blocks; i++) BitConverter.TryWriteBytes(q.AsSpan(i * 34, 2), BitConverter.HalfToInt16Bits((Half)0.0015f));
+                w.AddTensor(name, shape, (uint)QuantizationType.Q8_0, q);
+                return;
+            }
             float[] values = Enumerable.Range(0, n).Select(_ => constant ?? (float)(rng.NextDouble() * 2 - 1) * 0.2f).ToArray();
             if (edit is not null) values = edit(name, values);
             w.AddTensor(name, shape, (uint)QuantizationType.F32, MemoryMarshal.AsBytes(values.AsSpan()).ToArray());
@@ -265,7 +275,7 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
         using (var kv = new SimpleKvCache(model.AttentionLayerCount, KvHeads, HeadDim, 32))
         {
             Rows(((IModel)model).Forward(Prompt, PromptPos, -1, kv, null));
-            Assert.Throws<InvalidOperationException>(() => ((IModel)model).Forward([3], [5], -1, kv, a));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [5], -1, kv, a));
             Rows(((IModel)model).Forward([3], [5], -1, kv, null));
         }
         // adapter prefill, then base / another adapter: refused; the same adapter continues bit-identically to the one-shot run.
@@ -273,8 +283,8 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
         using (var kv = new SimpleKvCache(model.AttentionLayerCount, KvHeads, HeadDim, 32))
         {
             Rows(((IModel)model).Forward(Prompt, PromptPos, -1, kv, a));
-            Assert.Throws<InvalidOperationException>(() => ((IModel)model).Forward([3], [5], -1, kv, null));
-            Assert.Throws<InvalidOperationException>(() => ((IModel)model).Forward([3], [5], -1, kv, b));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [5], -1, kv, null));
+            Assert.Throws<LoraStateConflictException>(() => ((IModel)model).Forward([3], [5], -1, kv, b));
             Assert.Equal(oneShot.Skip(5 * V).ToArray(), Rows(((IModel)model).Forward([3], [5], -1, kv, a)));
         }
         // Caller-threaded state: guarded independently of the KV cache; a restart at position 0 drops the stale history.
@@ -283,7 +293,7 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
         using (var kv = new SimpleKvCache(model.AttentionLayerCount, KvHeads, HeadDim, 32))
             Rows(model.ForwardBatch([new() { TokenIds = Prompt, Positions = PromptPos, KvCache = kv, SsmState = ss, Adapter = a }], -1)[0]);
         using (var freshKv = new SimpleKvCache(model.AttentionLayerCount, KvHeads, HeadDim, 32))
-            Assert.Throws<InvalidOperationException>(() => model.ForwardBatch([new() { TokenIds = new[] { 3 }, Positions = new[] { 5 }, KvCache = freshKv, SsmState = ss, Adapter = b }], -1));
+            Assert.Throws<LoraStateConflictException>(() => model.ForwardBatch([new() { TokenIds = new[] { 3 }, Positions = new[] { 5 }, KvCache = freshKv, SsmState = ss, Adapter = b }], -1));
         using var kv2 = new SimpleKvCache(model.AttentionLayerCount, KvHeads, HeadDim, 32);
         float[] restarted = Rows(model.ForwardBatch([new() { TokenIds = Prompt, Positions = PromptPos, KvCache = kv2, SsmState = ss, Adapter = b }], -1)[0]);
         using var s3 = model.CreateSequenceState()!; using var kv3 = new SimpleKvCache(model.AttentionLayerCount, KvHeads, HeadDim, 32);
@@ -295,7 +305,7 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
             Rows(model.ForwardBatch([new() { TokenIds = Prompt, Positions = PromptPos, KvCache = kv4, SsmState = (ISsmState)baseState }], -1)[0]);
         using var clone = ((Lfm2ConvStateCache)baseState).Clone();
         using var kv5 = new SimpleKvCache(model.AttentionLayerCount, KvHeads, HeadDim, 32);
-        Assert.Throws<InvalidOperationException>(() => model.ForwardBatch([new() { TokenIds = new[] { 3 }, Positions = new[] { 5 }, KvCache = kv5, SsmState = clone, Adapter = a }], -1));
+        Assert.Throws<LoraStateConflictException>(() => model.ForwardBatch([new() { TokenIds = new[] { 3 }, Positions = new[] { 5 }, KvCache = kv5, SsmState = clone, Adapter = a }], -1));
     }
 
     [Fact]
@@ -363,13 +373,66 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
         Assert.True(model.SupportsRuntimeLora);
     }
 
+    /// <summary>
+    /// The KV guard on its own: a FRESH (unbound) conv state at position &gt; 0 cannot refuse anything, so continuing an adapter-written KV cache under the base model (or a
+    /// base-written one under an adapter) must be refused by the KV binding itself. (In <see cref="StateAndKvAreNeverSharedAcrossAdaptersOrBase"/> every KV case also carries a
+    /// same-owner conv state that throws first, so deleting the KV bind survived it.) The same adapter continuing with a fresh state is the control: it is accepted.
+    /// </summary>
     [Fact]
-    public void Lfm2CpuModelSharesTheOwnershipGuard()
+    public void KvGuard_RefusesAForeignKv_EvenWithAFreshUnboundState()
     {
-        // The CPU LFM2 model had no guard either: a conv state written under one adapter must not continue under base.
+        var model = Load("base.gguf");
+        var a = MakeAdapter(4, 6f, (_, _) => true, seed: 1);
+        SimpleKvCache NewKv() => new(model.AttentionLayerCount, KvHeads, HeadDim, 32);
+        void Prefill(DotLLM.Core.Attention.IKvCache kv, ILoraAdapter? ad)
+        {
+            using var s = model.CreateSequenceState()!;
+            Rows(model.ForwardBatch([new() { TokenIds = Prompt, Positions = PromptPos, KvCache = kv, SsmState = (ISsmState)s, Adapter = ad }], -1)[0]);
+        }
+        void Continue(DotLLM.Core.Attention.IKvCache kv, ILoraAdapter? ad)
+        {
+            using var fresh = model.CreateSequenceState()!;
+            Rows(model.ForwardBatch([new() { TokenIds = new[] { 3 }, Positions = new[] { 5 }, KvCache = kv, SsmState = (ISsmState)fresh, Adapter = ad }], -1)[0]);
+        }
+
+        using (var kv = NewKv())
+        {
+            Prefill(kv, a);
+            var ex = Assert.Throws<LoraStateConflictException>(() => Continue(kv, null));
+            Assert.Contains("KV cache", ex.Message);
+            Continue(kv, a);   // control: the same adapter continues (the fresh state is not what refuses)
+        }
+        using (var kv = NewKv())
+        {
+            Prefill(kv, null);
+            var ex = Assert.Throws<LoraStateConflictException>(() => Continue(kv, a));
+            Assert.Contains("KV cache", ex.Message);
+            Continue(kv, null);
+        }
+    }
+
+    /// <summary>An adapter that gains an entry after it was admitted is validated again (the admission cache is keyed on the instance AND its entry count).</summary>
+    [Fact]
+    public void AnAdapterMutatedAfterAdmission_IsValidatedAgain()
+    {
+        var model = Load("base.gguf");
+        var a = MakeAdapter(4, 6f, OnlySite(Lfm3LoraSites.QProj));
+        model.RequireAdapterAcceptable(a);
+        a.AddLayerWeights(0, Lfm3LoraSites.QProj, new LoraLayerWeights(LoraAdapter.AllocAligned(32 * 4), LoraAdapter.AllocAligned(4 * 32), 32, 32));   // layer 0 is a conv layer
+        var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(a));
+        Assert.Contains("layer 0", ex.Message);
+    }
+
+    /// <summary>
+    /// <see cref="Lfm2ConvStateCache"/> bookkeeping with <see cref="LoraOwnership"/> directly (no model): bind, refuse a foreign continuation, restart, clone carries the
+    /// owner, reset clears it. The model-level guards are in <see cref="StateAndKvAreNeverSharedAcrossAdaptersOrBase"/> here and in <c>Lfm2LoraTests</c> for LFM2.
+    /// </summary>
+    [Fact]
+    public void Lfm2ConvStateCache_OwnershipBookkeeping()
+    {
         var (state, a) = (new Lfm2ConvStateCache(2, 2, 8), new object());
         Assert.False(LoraOwnership.Bind(state, a, continuing: false, hasHistory: true, "state"));
-        Assert.Throws<InvalidOperationException>(() => LoraOwnership.Bind(state, null, continuing: true, hasHistory: true, "state"));
+        Assert.Throws<LoraStateConflictException>(() => LoraOwnership.Bind(state, null, continuing: true, hasHistory: true, "state"));
         Assert.True(LoraOwnership.Bind(state, null, continuing: false, hasHistory: true, "state"));   // restart: stale, caller resets
         using var copy = state.Clone();
         Assert.Equal(LoraOwnership.Get(state), LoraOwnership.Get(copy));

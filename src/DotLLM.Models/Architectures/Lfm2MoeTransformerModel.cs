@@ -30,8 +30,17 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
     public bool SupportsRuntimeLora => true;
 
     /// <inheritdoc/>
-    /// <remarks>Whole-adapter admission before any prefill (#2167): every entry must be a site this model applies, on the right layer kind, with the base projection's shape.</remarks>
-    public void RequireAdapterAcceptable(ILoraAdapter adapter) => Lfm2Lora.Validate(adapter, Config);
+    /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => true;
+
+    /// <inheritdoc/>
+    /// <remarks>Whole-adapter admission before any prefill (#2167, #2143): every entry must be a site this model applies, on the right layer kind, with the base projection's shape, so a scheduler or server refuses an unappliable adapter at admission instead of failing the batch it joins.</remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        try { Lfm2Lora.Validate(adapter, Config); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException and not LoraNotSupportedException)
+        { throw new LoraNotSupportedException(ex.Message); }
+    }
 
     private readonly GgufFile? _gguf;
     private readonly Lfm2Layer[] _layers;
@@ -57,6 +66,11 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
     private readonly Lfm2Scratch _s = new();
     private Lfm2ConvStateCache? _activeState;
     private ILoraAdapter? _activeAdapter;
+
+    /// <summary>Test seam (mutants, #2210): <c>SkipRouter</c> drops the router delta.</summary>
+    internal enum LoraMutantCpu { None, SkipRouter }
+
+    internal LoraMutantCpu LoraMut { get; set; }
 
     /// <inheritdoc/>
     public ModelConfig Config { get; }
@@ -320,8 +334,6 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
                 throw new ArgumentOutOfRangeException(nameof(positions), $"Position {positions[i]} at index {i} exceeds max sequence length {Config.MaxSequenceLength}.");
 
         if (adapter is not null) Lfm2Lora.Validate(adapter, Config);
-        var prevAdapter = _activeAdapter;
-        _activeAdapter = adapter;
         // #1786: an uncached forward on the model-owned conv state that starts at position 0 is a new sequence: drop the
         // previous prompt's short-conv history first. A caller-threaded state is never touched.
         if (kvCache is null && state is null && positions[0] == 0)
@@ -334,6 +346,9 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
             if (LoraOwnership.Bind(boundState, adapter, continuing, hasHistory: true, "LFM2 conv state")) boundState.Reset();
             LoraOwnership.Bind(boundState, adapter, false, false, "LFM2 conv state");
         }
+        // The adapter becomes active only after the ownership binds succeeded: a refused bind leaves no stale active adapter behind.
+        var prevAdapter = _activeAdapter;
+        _activeAdapter = adapter;
         var prevState = _activeState;
         _activeState = boundState;
         try
@@ -479,6 +494,9 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
         Span<int> bucketSlots = _s.MoeBucketSlots.AsSpan(0, total);
         Span<int> unique = _s.MoeUniqueExperts.AsSpan(0, E);
 
+        // Router LoRA (#2210): the shared MoE router hook (#2131) adds (alpha / rank) * (x B) A to the raw logits inside Route, before the selection bias, sigmoid and top-k.
+        if (DotLLM.Cpu.MoeRoutingProbe.Sink is not null) DotLLM.Cpu.MoeRoutingProbe.Layer = layer;   // routing tap: which layer the next Route call is (as TransformerModel, #1706)
+        ILoraAdapter? routerAdapter = _activeAdapter is { } ad && ad.GetLayerWeights(layer, Lfm2Lora.Router) is not null && LoraMut != LoraMutantCpu.SkipRouter ? ad : null;
         int uniqueCount = MoeSwiGluMlp.Route(
             hidden: new ReadOnlySpan<float>(normOut, T * H), gateWeights: moe.Gate,
             assignExpert: assignExpert, assignWeight: assignWeight,
@@ -487,7 +505,8 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
             normTopKProb: moe.NormTopKProb,
             sigmoidGating: moe.SigmoidGating,
             selectionBias: moe.SelectionBias is null ? default : moe.SelectionBias.AsSpan(),
-            weightsScale: moe.WeightsScale);
+            weightsScale: moe.WeightsScale,
+            loraAdapter: routerAdapter, loraLayer: layer, routerLora: routerAdapter is not null);
 
         if (TensorDump.Enabled)
         {

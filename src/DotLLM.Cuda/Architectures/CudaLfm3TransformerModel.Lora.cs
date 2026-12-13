@@ -12,7 +12,7 @@ namespace DotLLM.Cuda.Architectures;
 /// <see cref="DotLLM.Models.Architectures.Lfm3TransformerModel"/> (#2199). The delta runs after the base projection of each adapted site, on the F32 activation scratch, through the fused
 /// low-rank kernel (<see cref="CudaKernels.LaunchLoraDeltaF16"/>, #2110): F16 factors read directly (widened in registers, F32 accumulate), no widened copy of any weight. The packed base
 /// weights are never touched or expanded. The attention-gate delta joins the gate LOGITS: the attention kernel applies the sigmoid, so adding the delta to the logit buffer is "before the sigmoid".
-/// Any rank (the kernel loops); a null adapter, or one whose scale <c>alpha / rank</c> is 0, launches no delta kernel, so the base kernels run exactly and the logits are bit-identical.
+/// Any rank (the kernel loops), each site at its own rank and scale (<c>RankFor</c> / <c>ScaleFor</c>, #2207); a null adapter, or a site whose own scale is 0, launches no delta kernel, so the base kernels run exactly and the logits are bit-identical.
 /// The conv state and the F16 K/V are adapter-dependent, so each is bound to its adapter through <see cref="LoraOwnership"/>: continuing either under another adapter (or under the base model) throws.
 /// <b>Build-verified only on the dev host (no NVIDIA GPU).</b>
 /// </summary>
@@ -56,15 +56,16 @@ public sealed unsafe partial class CudaLfm3TransformerModel
         if (!ReferenceEquals(_loraWeights?.Source, adapter))
         {
             _stream.Synchronize();    // the previous forward is complete; its factors may be freed
-            long factorBytes = 0;
-            foreach (var (_, _, _, w) in adapter.EnumerateWeights()!) factorBytes += ((long)adapter.Rank * w.InputDim + (long)w.OutputDim * adapter.Rank) * sizeof(ushort);
+            long factorBytes = CudaLoraWeightsF16.PlannedBytes(adapter);   // each site at its own rank (#2207)
             AdmitGrowth(factorBytes, $"LFM3 LoRA factors '{adapter.Name}'");
             var staged = CudaLoraWeightsF16.Stage(adapter);    // if this throws the previous adapter's factors are still live
             var old = _loraWeights;
             _loraWeights = staged;
             old?.Dispose();
         }
-        long needBytes = Math.Max((long)maxRows * adapter.Rank * (LoraTmpBf16 ? sizeof(ushort) : sizeof(float)), 4);
+        int maxRank = 1;
+        foreach (var (_, _, _, w) in adapter.EnumerateWeights()!) maxRank = Math.Max(maxRank, adapter.RankFor(in w));   // the stage-1 scratch holds the widest site
+        long needBytes = Math.Max((long)maxRows * maxRank * (LoraTmpBf16 ? sizeof(ushort) : sizeof(float)), 4);
         if (_loraTmp == 0 || _loraTmpBytes < needBytes)
         {
             _stream.Synchronize();
@@ -100,24 +101,23 @@ public sealed unsafe partial class CudaLfm3TransformerModel
             case LoraMutantCuda.SkipDense when proj is Lfm3LoraSites.GateProj or Lfm3LoraSites.UpProj or Lfm3LoraSites.DownProj: return;
             case LoraMutantCuda.WrongLayer: layer = (layer + 2) % Config.NumLayers; break;
         }
-        if (!_loraWeights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
-        float scale = _loraWeights.Scale;
-        if (scale == 0f) return;   // y stays bit-identical (y + 0 would turn -0 into +0)
+        if (!_loraWeights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim, out int rank, out float scale)) return;   // this site's own rank and scale (#2207)
+        if (scale == 0f) return;   // this site at scale 0 keeps the base kernel: y stays bit-identical (y + 0 would turn -0 into +0)
         if (LoraMutCuda == LoraMutantCuda.DropScale) scale = 1f;
-        if (LoraMutCuda == LoraMutantCuda.GateDeltaAfterSigmoid && proj == Lfm3LoraSites.AttnGate) { ApplyGateDeltaAfterSigmoid(x, y, rows, inDim, outDim, a, b, scale); return; }
-        _kernels.LaunchLoraDeltaF16(x, b, a, _loraTmp, y, rows, inDim, outDim, _loraWeights.Rank, scale, _stream.Handle, tmpBf16: LoraTmpBf16);
+        if (LoraMutCuda == LoraMutantCuda.GateDeltaAfterSigmoid && proj == Lfm3LoraSites.AttnGate) { ApplyGateDeltaAfterSigmoid(x, y, rows, inDim, outDim, rank, a, b, scale); return; }
+        _kernels.LaunchLoraDeltaF16(x, b, a, _loraTmp, y, rows, inDim, outDim, rank, scale, _stream.Handle, tmpBf16: LoraTmpBf16);
     }
 
     /// <summary>
     /// Test mutant only: the gate delta joins the gate AFTER the sigmoid, <c>sigmoid(g) + d</c> instead of <c>sigmoid(g + d)</c>. The attention kernel applies the sigmoid itself, so the
     /// wrong value is fed through it as the logit <c>logit(sigmoid(g) + d)</c> (computed on the host: slow, test-only).
     /// </summary>
-    private void ApplyGateDeltaAfterSigmoid(nint x, nint gate, int rows, int inDim, int outDim, nint a, nint b, float scale)
+    private void ApplyGateDeltaAfterSigmoid(nint x, nint gate, int rows, int inDim, int outDim, int rank, nint a, nint b, float scale)
     {
         long n = (long)rows * outDim;
         nint delta = Scratch("lora_gate_mutant_delta", n * sizeof(float));
         CudaDriverApi.cuMemsetD8_v2(delta, 0, (nuint)(n * sizeof(float))).ThrowOnError();
-        _kernels.LaunchLoraDeltaF16(x, b, a, _loraTmp, delta, rows, inDim, outDim, _loraWeights!.Rank, scale, _stream.Handle, tmpBf16: LoraTmpBf16);
+        _kernels.LaunchLoraDeltaF16(x, b, a, _loraTmp, delta, rows, inDim, outDim, rank, scale, _stream.Handle, tmpBf16: LoraTmpBf16);
         _stream.Synchronize();
         var g = new float[n]; var d = new float[n];
         fixed (float* pg = g) CudaDriverApi.cuMemcpyDtoH_v2((nint)pg, gate, (nuint)(n * sizeof(float))).ThrowOnError();

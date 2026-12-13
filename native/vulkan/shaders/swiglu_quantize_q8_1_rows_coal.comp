@@ -1,0 +1,71 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered  : require
+#include "q8_1_exact_div.glsl"
+// Coalesced twin of swiglu_quantize_q8_1_rows.comp (#2239 V4). Same output bytes, different thread mapping:
+// the original gives ONE thread one 32-element block, so a wave's lanes read addresses 128 B apart and each load
+// instruction touches 64 cache lines (measured ~0.66 ms for the 4096 x 512 routed-expert activation of a 512-token
+// Qwen4-35B prefill, ~27 GB/s). Here EIGHT consecutive lanes share a block, each loading one vec4 of gate and of up
+// (16 B per lane, fully coalesced), and the block amax / int sum are combined with 8-lane clustered subgroup ops.
+//
+// PARITY CONTRACT: bit-identical to the one-thread-per-block kernel. act() is the same expression per element;
+// amax is a max (order-free, exact) and the block sum is an int32 sum (exact), so d, id, every int8 and the
+// (d, d * sum) pair are unchanged. Each lane writes the one packed uint of its 4 elements.
+//
+// Dispatch: ceil((n / 4) / 64) workgroups of 64 threads. n / 4 is a multiple of 8, so a cluster is either wholly
+// in range or wholly out of range (the guard never splits a cluster).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufGate { vec4 gate4[]; }; // [n/4]
+layout(set = 0, binding = 1, std430) readonly  buffer BufUp   { vec4 up4[];   }; // [n/4]
+layout(set = 0, binding = 2, std430) writeonly buffer BufXq   { uint  xq[];   }; // [n/4]
+layout(set = 0, binding = 3, std430) writeonly buffer BufXds  { vec2  xds[];  }; // [n/32]
+
+layout(push_constant) uniform PushConstants {
+    uint  blocks; // = n / 32
+    uint  mode;   // 0 = SwiGLU, 1 = gpt-oss clamped SwiGLU
+    float alpha;
+    float limit;
+} pc;
+
+float act(float g, float u) {
+    if (pc.mode == 0u) {
+        float sig = 1.0 / (1.0 + exp(-g));
+        return g * sig * u;
+    }
+    float x = min(g, pc.limit);
+    float y = clamp(u, -pc.limit, pc.limit);
+    float glu = x / (1.0 + exp(-pc.alpha * x));
+    return glu * (y + 1.0);
+}
+
+void main() {
+    uint t = gl_GlobalInvocationID.x;      // vec4 index = packed-uint index
+    bool live = t < pc.blocks * 8u;
+    vec4 v = vec4(0.0);
+    if (live) {
+        vec4 g = gate4[t];
+        vec4 u = up4[t];
+        v = vec4(act(g.x, u.x), act(g.y, u.y), act(g.z, u.z), act(g.w, u.w));
+    }
+    float amaxL = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+    float amax = subgroupClusteredMax(amaxL, 8u);
+
+    float d = q81DivBy127(amax);
+    float id = (d != 0.0) ? q81Recip(d) : 0.0;
+
+    int q0 = int(roundEven(v.x * id));
+    int q1 = int(roundEven(v.y * id));
+    int q2 = int(roundEven(v.z * id));
+    int q3 = int(roundEven(v.w * id));
+    int sumI = subgroupClusteredAdd(q0 + q1 + q2 + q3, 8u);
+    if (!live) return;
+    xq[t] = (uint(q0) & 0xFFu)
+          | ((uint(q1) & 0xFFu) << 8u)
+          | ((uint(q2) & 0xFFu) << 16u)
+          | ((uint(q3) & 0xFFu) << 24u);
+    if ((t & 7u) == 0u) xds[t >> 3u] = vec2(d, d * float(sumI));
+}

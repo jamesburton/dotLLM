@@ -90,6 +90,41 @@ public sealed class CudaLfm3LoraTests
         CheckAgainstOracles($"all sites rank {rank}", rig, ad);
     }
 
+    /// <summary>
+    /// #2207: every site runs at ITS OWN rank and scale (ranks 1, 2, 3, 5, 8; scales 0.5 / default / 2 / 0.25): the device equals the CPU runtime LoRA and the merged weights built from the same per-site factors.
+    /// The effect is asserted well above the bound by <see cref="CheckAgainstOracles"/>.
+    /// </summary>
+    [SkippableFact]
+    public void PerSiteRankAndScale_MatchCpuRuntimeAndMergedWeights()
+    {
+        Lfm3CudaEnv.SkipUnlessReady(out string ptx);
+        using var rig = new Lfm3CudaRig(Fixture(), ptx);
+        using var ad = Lfm3LoraFixture.MakeAdapter(rig.Config, 8, 8f, Lfm3LoraFixture.AllSites, perSite: Lfm3LoraFixture.MixedRankAndScale());
+        CheckAgainstOracles("per-site rank/scale", rig, ad);
+    }
+
+    /// <summary>
+    /// #2207: a site at its own scale 0 keeps the base kernel, exactly as if it were not in the adapter: the adapter below has a live default scale and zeroes the attention gate, the FFN and the conv out_proj;
+    /// its logits are bit-identical to the same adapter without them (an adapter-wide scale cannot decide this).
+    /// </summary>
+    [SkippableFact]
+    public void SitesAtScaleZero_AreBitIdenticalToTheSitesOmitted()
+    {
+        Lfm3CudaEnv.SkipUnlessReady(out string ptx);
+        using var rig = new Lfm3CudaRig(Fixture(), ptx);
+        static bool Zeroed(int l, string p) => p is Lfm3LoraSites.AttnGate or Lfm3LoraSites.GateProj or Lfm3LoraSites.UpProj or Lfm3LoraSites.DownProj or Lfm3LoraSites.OutProj;
+        using var withZero = Lfm3LoraFixture.MakeAdapter(rig.Config, 8, 8f, Lfm3LoraFixture.AllSites, perSite: Lfm3LoraFixture.MixedRankAndScale(Zeroed));
+        using var omitted = Lfm3LoraFixture.MakeAdapter(rig.Config, 8, 8f, (l, p) => !Zeroed(l, p), perSite: Lfm3LoraFixture.MixedRankAndScale());
+        var ids = Lfm3LoraFixture.Ids(T, rig.Config.VocabSize, 11);
+        var baseline = CudaRows(rig.Cuda, null, ids, Decode);
+        var z = CudaRows(rig.Cuda, withZero, ids, Decode);
+        var o = CudaRows(rig.Cuda, omitted, ids, Decode);
+        double effect = Lfm3LoraFixture.Worst(baseline, o).RelL2;
+        _out.WriteLine($"live sites move the logits by relL2 {effect:E3}; zeroed-vs-omitted bit-identical: {Lfm3LoraFixture.BitEqual(z, o)}");
+        Assert.True(effect > 10 * RelBound, "control failed: the live sites have no effect, so bit identity proves nothing");
+        Assert.True(Lfm3LoraFixture.BitEqual(z, o), "a site at scale 0 changed the logits: it is not bit-identical to the site omitted");
+    }
+
     /// <summary>The BF16 stage-1 tmp opt-in stays within a looser provisional bound of the F32 default (it is lossy by construction; docs/PRECISION.md E22).</summary>
     [SkippableFact]
     public void Bf16Tmp_StaysCloseToTheF32Default()

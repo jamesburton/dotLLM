@@ -201,9 +201,9 @@ public class SchemaCompilerTests
     }
 
     [Fact]
-    public void Compile_RecursiveRef_Throws()
+    public void Compile_CyclicDefsRef_CompilesToBackEdge()
     {
-        Assert.Throws<ArgumentException>(() => SchemaCompiler.Compile("""
+        var schema = SchemaCompiler.Compile("""
             {
                 "type": "object",
                 "properties": {
@@ -218,7 +218,11 @@ public class SchemaCompilerTests
                     }
                 }
             }
-            """));
+            """);
+
+        int nodeIdx = schema.Nodes[0].Properties!["child"];
+        // The cyclic child points back at the very same memoized node.
+        Assert.Equal(nodeIdx, schema.Nodes[nodeIdx].Properties!["child"]);
     }
 
     [Fact]

@@ -83,6 +83,7 @@ public static class Lfm3LoraSites
     public static void Validate(ILoraAdapter adapter, string modelName, ModelConfig config)
     {
         ArgumentNullException.ThrowIfNull(adapter);
+        LoraDora.RequireNone(adapter, modelName);   // #2171: DoRA is not additive; no LFM3 host applies the per-output scale
         var entries = adapter.EnumerateWeights()
             ?? throw new LoraNotSupportedException($"{modelName} needs an enumerable LoRA adapter so every target can be validated before compute.");
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");

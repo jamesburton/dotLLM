@@ -348,6 +348,12 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
     public IReadOnlyList<ITensor> ForwardBatch(IReadOnlyList<SequenceForwardRequest> requests, int deviceId)
     {
         ArgumentNullException.ThrowIfNull(requests);
+        // #2131 review: every adapter of the batch is admitted (sites, then the device memory its upload and the stage-1 tmp need) before ANY request runs, so a refusal never
+        // leaves earlier requests' conv state and KV advanced.
+        bool anyAdapter = false;
+        for (int i = 0; i < requests.Count; i++)
+            if (requests[i].Adapter is { } a) { RequireAdapterAcceptable(a); anyAdapter = true; }
+        if (anyAdapter) _host.AdmitBatchLoraUploads(requests, LoraSiteContract);
         var results = new ITensor[requests.Count];
         for (int i = 0; i < requests.Count; i++)
         {
@@ -453,6 +459,11 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
 
         // Whole-adapter admission before any state is touched (#2167): server 400 / CLI one line, never a half-applied forward.
         if (adapter is not null) RequireAdapterAcceptable(adapter);
+        // #2131: a zero-scale adapter is exactly a no-adapter request (validated above, so one this model cannot run is still refused): nothing is uploaded or dispatched, and
+        // the conv state and KV it writes are the base model's, so they are bound to the base.
+        if (adapter is not null && LoraScale.IsZero(adapter)) adapter = null;
+        // The upload (and its device-memory admission) runs BEFORE the conv state is reset or bound: a refused upload leaves the state, its history and its owner as they were.
+        var prepared = adapter is null ? null : _host.PrepareLoraAdapter(adapter, T, LoraSiteContract);
 
         // #1786: an uncached forward on the model-owned conv state that starts at position 0 is a new sequence: drop the
         // previous prompt's short-conv history first (mirrors the CPU host). A caller-threaded state is never touched.
@@ -461,15 +472,18 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
         var activeState = state ?? _defaultState;
         BindLoraOwners(adapter, activeState, kvCache, continuing: positions[0] > 0);
         var prevLora = _lora;
-        _lora = adapter is null ? null : _host.PrepareLoraAdapter(adapter, T, packExperts: false);
+        _lora = prepared;
         var prev = _activeState;
         _activeState = activeState;
         try
         {
-            return Run(tokenIds, positions, deviceId, kvCache);
+            var logits = Run(tokenIds, positions, deviceId, kvCache);
+            CollectProbes();
+            return logits;
         }
         finally
         {
+            DropProbes();
             _activeState = prev;
             _lora = prevLora;
         }
@@ -531,6 +545,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
 
             Fb(cmd);
             kern.Add.Record(cmd, st.Residual, st.NormOutput, st.HiddenState, T * H);
+            Probe(cmd, layer, "operator", st.HiddenState, (long)T * H);
             Fb(cmd);
             VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, st.HiddenState, st.Residual, 0, 0, hiddenBytes);
             Fb(cmd);
@@ -540,7 +555,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
 
             if (ld.Moe is { } moe)
             {
-                _host.LfmRecordMoe(cmd, moe, ld.FfnNorm, T);
+                _host.LfmRecordMoe(cmd, moe, ld.FfnNorm, T, layer, _lora);
                 cmd = submit.CommandBuffer;   // the host's split-submit stage profile re-begins the buffer
                 cmd = Stage(cmd, "moe_total");
             }
@@ -551,6 +566,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
 
             Fb(cmd);
             kern.Add.Record(cmd, st.Residual, st.NormOutput, st.HiddenState, T * H);
+            Probe(cmd, layer, "ffn", st.HiddenState, (long)T * H);
             cmd = Stage(cmd, "res_add");
 
             // Windows TDR: a single submission must finish within ~2 s. A 512-token prefill of the whole stack does not, so a multi-row
@@ -765,6 +781,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
             l.Moe?.Dispose();
         }
         _denseGate?.Dispose(); _denseUp?.Dispose(); _convProj?.Dispose(); _multiRowLogits?.Dispose();
+        DisposeLoraTestState();
         _host.Dispose();
         foreach (nint p in _ownedHost) NativeMemory.AlignedFree((void*)p);
         _ownedHost.Clear();

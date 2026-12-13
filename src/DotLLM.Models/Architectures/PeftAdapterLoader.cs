@@ -21,17 +21,83 @@ namespace DotLLM.Models.Architectures;
 /// the loader normalises both forms.
 /// </para>
 /// <para>
-/// Only plain LoRA is supported in Phase 4a. <c>use_rslora</c> and
-/// <c>use_dora</c> are rejected with a clear <see cref="NotSupportedException"/>;
+/// Plain LoRA, rsLoRA and DoRA (<c>use_dora=true</c>, #2171: <c>lora_magnitude_vector</c> per site) are supported, with PEFT's per-module <c>rank_pattern</c> /
+/// <c>alpha_pattern</c> (#2172, see <see cref="PeftSiteRules"/>);
 /// quantised adapter weights (F16 / BF16 / Q8_0) are decoded to F32 during
 /// load (only F32, F16, BF16 implemented this commit — anything else throws).
 /// </para>
 /// </remarks>
-public static unsafe class PeftAdapterLoader
+public static unsafe partial class PeftAdapterLoader
 {
     private static readonly Regex ProjectionPathRegex = new(
-        @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.)?layers\.(?<layer>\d+)\.(?<scope>self_attn|mlp)\.(?<proj>q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.|language_model\.)?layers\.(?<layer>\d+)\.(?<scope>self_attn|mlp)\.(?<proj>q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Qwen3.5 / 3.6 hybrid sites that are not plain <c>self_attn</c> / <c>mlp</c> projections (#2143): the Gated-DeltaNet projections
+    /// <c>linear_attn.{in_proj_qkv,in_proj_z,in_proj_a,in_proj_b,out_proj}</c>, the shared expert <c>mlp.shared_expert.{gate,up,down}_proj</c>, the router
+    /// <c>mlp.gate</c> and the shared-expert gate vector <c>mlp.shared_expert_gate</c>. The captured <c>site</c> is the adapter site name the models use
+    /// (<c>linear_attn.</c> stripped, see <see cref="DotLLM.Models.Architectures.Qwen3MoeHybridLora"/>). Anchored on the <c>.lora_</c> suffix so <c>mlp.gate</c> cannot match
+    /// <c>mlp.gate_proj</c>. Real example (Qwen3.5-0.8B PEFT adapter): <c>base_model.model.model.language_model.layers.1.linear_attn.out_proj.lora_A.weight</c>.
+    /// </summary>
+    private static readonly Regex HybridSitePathRegex = new(
+        @"^(?:base_model\.(?:model\.)?)?model\.(?:language_model\.)?layers\.(?<layer>\d+)\.(?:linear_attn\.(?<gdn>in_proj_qkv|in_proj_z|in_proj_a|in_proj_b|out_proj)|(?<other>mlp\.shared_expert\.(?:gate|up|down)_proj|mlp\.shared_expert_gate|mlp\.gate))\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>The fused Qwen3-Next projections (<c>in_proj_qkvz</c> / <c>in_proj_ba</c>): no dotLLM architecture consumes them (see <see cref="LoadTensors"/>).</summary>
+    private static readonly Regex FusedGdnPathRegex = new(
+        @"\.linear_attn\.(?:in_proj_qkvz|in_proj_ba)\.lora_",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Nemotron-H / Nemotron-H MoE (<c>nvidia/NVIDIA-Nemotron-*</c>, #2143) LoRA tensors: modules live under <c>backbone.layers.N.mixer</c> (verified against the Nemotron-3-Nano index: <c>mixer.experts.{j}.up_proj</c>,
+    /// <c>mixer.gate</c>); the Mamba2 / attention / dense FFN projections keep their names, the router <c>gate</c> is the site <c>mlp.gate</c>, <c>shared_experts.*</c> the shared expert and
+    /// <c>fc1_latent_proj</c> / <c>fc2_latent_proj</c> the LatentMoE down / up projections. Every name was verified against the HF modeling code (<c>modeling_nemotron_h.py</c> of
+    /// <c>nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB</c>: <c>NemotronHMoE.{experts, gate, shared_experts, fc1_latent_proj, fc2_latent_proj}</c>). The router <c>gate</c> is a
+    /// <c>NemotronHTopkRouter</c> holding a raw <c>[experts, hidden]</c> parameter, not an <c>nn.Linear</c>: PEFT adapts it through <c>target_parameters</c>
+    /// (<c>backbone.layers.N.mixer.gate.weight</c>), and for a 2-D parameter a ParamWrapper's factors are the ordinary <c>lora_A [r, hidden]</c> / <c>lora_B [experts, r]</c> pair under
+    /// <c>mixer.gate.lora_{A,B}.weight</c>, so the same path matches (covered by a test whose adapter_config lists the parameter).
+    /// </summary>
+    private static readonly Regex NemotronHPathRegex = new(
+        @"^(?:base_model\.(?:model\.)?)?(?:model\.)?backbone\.layers\.(?<layer>\d+)\.mixer\.(?<mod>in_proj|out_proj|q_proj|k_proj|v_proj|o_proj|up_proj|down_proj|gate|experts\.\d+\.(?:up|down)_proj|shared_experts\.(?:up|down)_proj|fc1_latent_proj|fc2_latent_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>The runtime site name of a Nemotron-H PEFT module path (the <c>mod</c> group of <see cref="NemotronHPathRegex"/>).</summary>
+    internal static string NemotronHSiteName(string mod) => mod switch
+    {
+        "gate" => NemotronHLora.Router,
+        "fc1_latent_proj" => NemotronHLora.LatentDown,
+        "fc2_latent_proj" => NemotronHLora.LatentUp,
+        "shared_experts.up_proj" => NemotronHLora.SharedUp,
+        "shared_experts.down_proj" => NemotronHLora.SharedDown,
+        _ => mod.StartsWith("experts.", StringComparison.Ordinal) ? "mlp." + mod : mod,   // in_proj, out_proj, q/k/v/o, up/down, experts.j.* -> mlp.experts.j.*
+    };
+
+    /// <summary>
+    /// Inkling 2 (<c>thinkingmachines/Inkling-2-Mini</c>) LoRA tensors (#2143): the text model lives under <c>model.llm</c> with its own module names. Dense modules map to the runtime site names of
+    /// <see cref="Inkling2Lora"/> (<c>wq_du</c> to <c>q_proj</c>, <c>wk_dv</c> to <c>k_proj</c>, <c>wv_dv</c> to <c>v_proj</c>, <c>wo_ud</c> to <c>o_proj</c>, <c>wr_du</c> to <c>rel_proj</c>,
+    /// <c>k_sconv.weight_proj</c> / <c>v_sconv.weight_proj</c> to <c>k_conv_proj</c> / <c>v_conv_proj</c>); <c>gate_attn</c>, <c>attn_sink_proj</c> and the router <c>mlp.gate</c> keep their names;
+    /// loop controllers keep <c>controllers.{attn,k,v,mlp}.{down,gain,forget}_weight</c>; per-expert modules are <c>mlp.experts.{j}.{gate,up,down}_proj</c>. The fused 3-D expert parameters
+    /// (<c>w13_weight</c> / <c>w2_weight</c>) are not a module and are refused by name (their stacked LoRA layout is not documented), never skipped.
+    /// </summary>
+    private static readonly Regex Inkling2PathRegex = new(
+        @"^(?:base_model\.(?:model\.)?)?model\.llm\.layers\.(?<layer>\d+)\.(?<mod>attn\.(?:wq_du|wk_dv|wv_dv|wo_ud|wr_du|gate_attn|attn_sink_proj|k_sconv\.weight_proj|v_sconv\.weight_proj)|mlp\.gate|controllers\.(?:attn|k|v|mlp)\.(?:down|gain|forget)_weight|mlp\.experts\.\d+\.(?:gate|up|down)_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>The runtime site name of an Inkling 2 PEFT module path (the <c>mod</c> group of <see cref="Inkling2PathRegex"/>).</summary>
+    internal static string Inkling2SiteName(string mod) => mod switch
+    {
+        "attn.wq_du" => "q_proj",
+        "attn.wk_dv" => "k_proj",
+        "attn.wv_dv" => "v_proj",
+        "attn.wo_ud" => "o_proj",
+        "attn.wr_du" => "rel_proj",
+        "attn.gate_attn" => "gate_attn",
+        "attn.attn_sink_proj" => "attn_sink_proj",
+        "attn.k_sconv.weight_proj" => "k_conv_proj",
+        "attn.v_sconv.weight_proj" => "v_conv_proj",
+        _ => mod,   // mlp.gate, controllers.*, mlp.experts.{j}.*
+    };
 
     /// <summary>
     /// Liquid LFM2 / LFM2-MoE / LFM3 module names (#2167), verified against the safetensors tensor index of <c>LiquidAI/LFM3-1.7B</c>
@@ -42,13 +108,17 @@ public static unsafe class PeftAdapterLoader
     /// <c>self_attn.gate_proj</c> as the FFN gate.
     /// </summary>
     private static readonly Regex LfmPathRegex = new(
-        @"^(?:base_model\.(?:model\.)?)?model\.layers\.(?<layer>\d+)\.(?:conv\.(?<cp>in_proj|out_proj)|self_attn\.(?<ap>out_proj|gate_proj)|feed_forward\.(?<fp>w1|w2|w3))\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        @"^(?:base_model\.(?:model\.)?)?model\.layers\.(?<layer>\d+)\.(?:conv\.(?<cp>in_proj|out_proj)|self_attn\.(?<ap>out_proj|gate_proj)|feed_forward\.(?:(?<fp>w1|w2|w3)|(?<rt>gate)|experts\.(?<ex>\d+)\.(?<ep>w1|w2|w3)))\.lora_(?<which>A|B)(?:\.default)?\.weight$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static string MapLfmFfn(string w) => w switch { "w1" => "gate_proj", "w3" => "up_proj", _ => "down_proj" };
 
     private static string MapLfmProjection(Match m)
         => m.Groups["cp"].Success ? m.Groups["cp"].Value
          : m.Groups["ap"].Success ? (m.Groups["ap"].Value == "out_proj" ? "o_proj" : "attn_gate")
-         : m.Groups["fp"].Value switch { "w1" => "gate_proj", "w3" => "up_proj", _ => "down_proj" };
+         : m.Groups["rt"].Success ? "mlp.gate"                                                                       // LFM2-MoE router (feed_forward.gate)
+         : m.Groups["ex"].Success ? $"mlp.experts.{m.Groups["ex"].Value}.{MapLfmFfn(m.Groups["ep"].Value)}"        // feed_forward.experts.E.w1/w2/w3
+         : MapLfmFfn(m.Groups["fp"].Value);
 
     /// <summary>
     /// DiffusionGemma's <c>decoder.self_conditioning.{gate,up,down}_proj</c> LoRA tensors —
@@ -79,7 +149,7 @@ public static unsafe class PeftAdapterLoader
     /// use) instead of a bare projection name.
     /// </summary>
     private static readonly Regex MoeExpertPathRegex = new(
-        @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.)?layers\.(?<layer>\d+)\.mlp\.experts\.(?<expert>\d+)\.(?<proj>gate_proj|up_proj|down_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.|language_model\.)?layers\.(?<layer>\d+)\.mlp\.experts\.(?<expert>\d+)\.(?<proj>gate_proj|up_proj|down_proj)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <summary>
@@ -106,8 +176,91 @@ public static unsafe class PeftAdapterLoader
     /// stacked layout semantics (A expert-major, B expert-minor, fused gate‖up split).
     /// </summary>
     private static readonly Regex ParamWrapperExpertPathRegex = new(
-        @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.)?layers\.(?<layer>\d+)\.experts(?<inner>\.base_layer)?\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        @"^(?:base_model\.(?:model\.)?)?model\.(?:(?<enc>encoder\.language_model)\.|(?<dec>decoder)\.|language_model\.)?layers\.(?<layer>\d+)\.(?:mlp\.)?experts(?<inner>\.base_layer)?\.lora_(?<which>A|B)(?:\.default)?\.weight$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Encoder (BERT-class) PEFT tensor paths (#2163). HF <c>BertModel</c> / sentence-transformers names
+    /// (<c>encoder.layer.{i}.attention.self.{query|key|value}</c>, <c>attention.output.dense</c>, <c>intermediate.dense</c>, <c>output.dense</c>) and the nomic-bert remote-code names
+    /// (<c>encoder.layers.{i}.attn.Wqkv</c> (fused q|k|v), <c>attn.out_proj</c>, <c>mlp.fc11</c> (up), <c>mlp.fc12</c> (gate), <c>mlp.fc2</c> (down)), mapped onto the canonical
+    /// <c>q_proj</c> / <c>k_proj</c> / <c>v_proj</c> / <c>o_proj</c> / <c>up_proj</c> / <c>gate_proj</c> / <c>down_proj</c> sites. EmbeddingGemma (a Gemma 3 tower) uses the decoder names and needs no mapping.
+    /// </summary>
+    private static readonly Regex EncoderPathRegex = new(
+        @"^(?:base_model\.(?:model\.)?)?(?:model\.)?(?:bert\.|roberta\.|xlm_roberta\.|0\.auto_model\.|auto_model\.)?encoder\.layers?\.(?<layer>\d+)\.(?<site>attention\.self\.query|attention\.self\.key|attention\.self\.value|attention\.output\.dense|intermediate\.dense|output\.dense|attn\.Wqkv|attn\.out_proj|mlp\.fc11|mlp\.fc12|mlp\.fc2)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>The fused nomic-bert <c>attn.Wqkv</c> pending key; split into q / k / v when the pair is stored.</summary>
+    private const string FusedQkvKey = "Wqkv";
+
+    private static string MapEncoderSite(string site) => site switch
+    {
+        "attention.self.query" => "q_proj",
+        "attention.self.key" => "k_proj",
+        "attention.self.value" => "v_proj",
+        "attention.output.dense" or "attn.out_proj" => "o_proj",
+        "intermediate.dense" or "mlp.fc11" => "up_proj",
+        "mlp.fc12" => "gate_proj",
+        "output.dense" or "mlp.fc2" => "down_proj",
+        "attn.Wqkv" => FusedQkvKey,
+        _ => throw new InvalidOperationException(site),
+    };
+
+    /// <summary>
+    /// DoRA magnitude-vector tensor suffix. peft 0.22 saves <c>{module}.lora_magnitude_vector</c> (no <c>.weight</c>, no adapter name: the
+    /// <c>ParameterDict</c>/<c>DoraLinearLayer.weight</c> is stripped by <c>get_peft_model_state_dict</c>); older or named-adapter dumps carry
+    /// <c>.default</c> and/or <c>.weight</c>, so all spellings are accepted.
+    /// </summary>
+    private static readonly Regex MagnitudeSuffixRegex = new(
+        @"\.lora_magnitude_vector(?:\.default)?(?:\.weight)?$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>Resolves a per-site tensor name (dense projection, per-expert MoE projection or DiffusionGemma self-conditioning) to its storage key.</summary>
+    private static bool TryResolveSite(string name, out int layer, out string proj, out LoraRegion region)
+    {
+        // LFM first, as in LoadTensors: ProjectionPathRegex would read LFM3's self_attn.gate_proj (the attention gate) as the FFN gate_proj (#2167).
+        var m = LfmPathRegex.Match(name);
+        if (m.Success)
+        {
+            layer = int.Parse(m.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+            proj = MapLfmProjection(m);
+            region = LoraRegion.Any;
+            return true;
+        }
+        m = ProjectionPathRegex.Match(name);
+        if (m.Success)
+        {
+            layer = int.Parse(m.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+            proj = m.Groups["proj"].Value;
+            region = m.Groups["enc"].Success ? LoraRegion.Encoder : m.Groups["dec"].Success ? LoraRegion.Decoder : LoraRegion.Any;
+            return true;
+        }
+        m = MoeExpertPathRegex.Match(name);
+        if (m.Success)
+        {
+            layer = int.Parse(m.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+            proj = $"mlp.experts.{m.Groups["expert"].Value}.{m.Groups["proj"].Value}";
+            region = m.Groups["enc"].Success ? LoraRegion.Encoder : m.Groups["dec"].Success ? LoraRegion.Decoder : LoraRegion.Any;
+            return true;
+        }
+        m = HybridSitePathRegex.Match(name);
+        if (m.Success)
+        {
+            layer = int.Parse(m.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+            proj = m.Groups["gdn"].Success ? m.Groups["gdn"].Value : m.Groups["other"].Value;
+            region = LoraRegion.Any;
+            return true;
+        }
+        m = SelfConditioningPathRegex.Match(name);
+        if (m.Success)
+        {
+            layer = LoraAdapter.SelfConditioningLayerIndex;
+            proj = m.Groups["proj"].Value;
+            region = LoraRegion.Any;
+            return true;
+        }
+        layer = 0; proj = ""; region = LoraRegion.Any;
+        return false;
+    }
 
     /// <summary>
     /// Loads a PEFT LoRA adapter from the directory at <paramref name="path"/>.
@@ -118,6 +271,11 @@ public static unsafe class PeftAdapterLoader
     /// Optional base-model <see cref="ModelConfig"/>. When supplied, the loader
     /// validates layer count, hidden size, and per-projection dimensions and
     /// throws <see cref="InvalidDataException"/> at load time on mismatch.
+    /// It also decides the q/k row order: for a llama.cpp GGUF of the Llama family the
+    /// q_proj / k_proj up-projection rows are permuted the way the converter permuted the
+    /// base (#2200, <see cref="LlamaCppQkRowPermutation"/>). Without a config the factors
+    /// stay in Hugging Face order, which is only correct for a base in that order, so
+    /// pass the config whenever the adapter will run on a GGUF.
     /// </param>
     /// <param name="preserveSourceDType">
     /// When <c>true</c>, F16 / BF16 source tensors are stored verbatim in the
@@ -146,28 +304,32 @@ public static unsafe class PeftAdapterLoader
 
         // ── adapter_config.json ─────────────────────────────────────
         var meta = ParseAdapterConfig(configPath);
-        if (meta.UseRsLora)
+        RequireNoFullReplacementModules(name, configPath);   // modules_to_save / trainable_token_indices: full replacement weights, not LoRA (#2173)
+        if (meta.UseDora && meta.FanInFanOut)
             throw new NotSupportedException(
-                $"PEFT adapter '{name}' has use_rslora=true. rsLoRA scaling is a follow-up; "
-                + "Phase 4a covers plain LoRA only.");
-        if (meta.UseDora)
-            throw new NotSupportedException(
-                $"PEFT adapter '{name}' has use_dora=true. DoRA scaling is a follow-up; "
-                + "Phase 4a covers plain LoRA only.");
+                $"PEFT adapter '{name}' has use_dora=true with fan_in_fan_out=true (a transposed Conv1D base layer): the DoRA row-norm axis "
+                + "would be the other one. Not supported.");
         if (!string.IsNullOrEmpty(meta.TaskType)
-            && !StringComparer.OrdinalIgnoreCase.Equals(meta.TaskType, "CAUSAL_LM"))
+            && !StringComparer.OrdinalIgnoreCase.Equals(meta.TaskType, "CAUSAL_LM")
+            && !StringComparer.OrdinalIgnoreCase.Equals(meta.TaskType, "FEATURE_EXTRACTION"))   // FEATURE_EXTRACTION: an embedding-encoder adapter (#2163)
         {
             throw new NotSupportedException(
-                $"PEFT adapter '{name}' declares task_type='{meta.TaskType}'. Only CAUSAL_LM "
-                + "adapters are in scope for Phase 4a.");
+                $"PEFT adapter '{name}' declares task_type='{meta.TaskType}'. Only CAUSAL_LM and "
+                + "FEATURE_EXTRACTION adapters are supported.");
         }
 
-        var adapter = new LoraAdapter(name, meta.Rank, meta.Alpha, meta.TargetModules);
+        // Per-module rank and scale (#2172): use_rslora, rank_pattern, alpha_pattern, resolved the way peft does (see PeftSiteRules). The adapter-level rank is the maximum site rank.
+        var rules = PeftSiteRules.Parse(configPath, meta.Rank, meta.UseRsLora);
+        int adapterRank; float adapterAlpha;
+        using (var scan = SafetensorsFile.Open(safetensorsPath))
+            (adapterRank, adapterAlpha) = rules.AdapterDefaults(scan.Tensors.Select(t => t.Name));
+
+        var adapter = new LoraAdapter(name, adapterRank, adapterAlpha, meta.TargetModules);
         bool transferred = false;
         try
         {
             using var safetensors = SafetensorsFile.Open(safetensorsPath);
-            LoadTensors(safetensors, adapter, meta.Rank, meta.TargetParameters, preserveSourceDType);
+            LoadTensors(safetensors, adapter, adapterRank, meta.TargetParameters, preserveSourceDType, rules, baseConfig, meta.UseDora);
 
             if (baseConfig is not null && !adapter.IsCompatible(baseConfig))
             {
@@ -179,6 +341,9 @@ public static unsafe class PeftAdapterLoader
                     + $"intermediate={baseConfig.IntermediateSize}). See adapter shapes above.");
             }
 
+            // PEFT factors are in Hugging Face row order; a llama.cpp GGUF of the Llama family stores q/k rows permuted (#2200).
+            LlamaCppQkRowPermutation.ConvertToBaseOrder(adapter, LoraQkRowOrder.HuggingFace, baseConfig, PeftUpProjectionElements(safetensors));
+
             transferred = true;
             return adapter;
         }
@@ -188,9 +353,27 @@ public static unsafe class PeftAdapterLoader
         }
     }
 
-    private static void LoadTensors(SafetensorsFile file, LoraAdapter adapter, int rank,
-                                    IReadOnlyList<string> targetParameters, bool preserveSourceDType = false)
+    /// <summary>Element counts of the q/k <c>lora_B</c> tensors as stored in the file (the row-width source for the #2200 permutation).</summary>
+    private static LlamaCppQkRowPermutation.UpProjectionElements PeftUpProjectionElements(SafetensorsFile file)
     {
+        var counts = new Dictionary<(int, string, LoraRegion), long>();
+        foreach (var t in file.Tensors)
+        {
+            var m = ProjectionPathRegex.Match(t.Name);
+            if (!m.Success || m.Groups["which"].Value != "B" || m.Groups["proj"].Value is not ("q_proj" or "k_proj")) continue;
+            var region = m.Groups["enc"].Success ? LoraRegion.Encoder : m.Groups["dec"].Success ? LoraRegion.Decoder : LoraRegion.Any;
+            counts[(int.Parse(m.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture), m.Groups["proj"].Value, region)] = t.ElementCount;
+        }
+        return (layer, proj, region) => counts.TryGetValue((layer, proj, region), out long n) ? n : null;
+    }
+
+    private static void LoadTensors(SafetensorsFile file, LoraAdapter adapter, int adapterRank,
+                                    IReadOnlyList<string> targetParameters, bool preserveSourceDType, PeftSiteRules rules, ModelConfig? baseConfig = null,
+                                    bool useDora = false)
+    {
+        // DoRA magnitude vectors (PEFT layer.lora_magnitude_vector, saved as "<module>.lora_magnitude_vector[.default][.weight]", shape
+        // [out_features]), keyed like the factor pairs. Attached to their site after the pair is built.
+        var magnitudes = new Dictionary<(int Layer, string Proj, LoraRegion Region), SafetensorsTensorDescriptor>();
         // Group tensors by (layer, proj, region) so we can validate that A and B
         // arrive in matched pairs. Per PEFT convention the writer typically
         // emits both halves together but we don't assume ordering. DiffusionGemma
@@ -198,6 +381,9 @@ public static unsafe class PeftAdapterLoader
         // decoder.* (canvas) vs encoder.language_model.* (prompt) — region keeps
         // those separate instead of colliding.
         var pending = new Dictionary<(int Layer, string Proj, LoraRegion Region), PendingPair>();
+        // Keys that came from linear_attn.* (the Gated-DeltaNet projections). Only these get the value-head permutation: the LFM short-conv conv.out_proj
+        // (#2167) shares the site name "out_proj" with the GDN out_proj but is a plain [hidden -> hidden] projection with no value heads.
+        var gdnKeys = new HashSet<(int Layer, string Proj, LoraRegion Region)>();
         // ParamWrapper fused-MoE pairs, keyed by (layer, region, nesting level).
         // Each pair holds STACKED factors for one fused expert parameter; they
         // are factorized into per-expert entries after the collection pass.
@@ -206,12 +392,22 @@ public static unsafe class PeftAdapterLoader
 
         foreach (var tensor in file.Tensors)
         {
-            // Embedding / lm_head LoRA — rare, log via a structured exception
-            // rather than silently dropping when encountered.
-            if (tensor.Name.Contains("lora_embedding_A", StringComparison.Ordinal)
-                || tensor.Name.Contains("lora_embedding_B", StringComparison.Ordinal))
+            // Embedding / lm_head LoRA (#2173) are model-level sites, applied by the host; a modules_to_save / trainable-token replacement weight is refused by name. They were
+            // silently skipped here before (an adapter that changed the embedding ran with the change dropped).
+            if (TryClaimModelSiteTensor(adapter.Name, tensor, pending)) continue;
+
+            if (MagnitudeSuffixRegex.Match(tensor.Name) is { Success: true } magMatch)
             {
-                // Skip with a record so the diagnostic is auditable.
+                // DoRA magnitude vector: resolve its site by pretending it is the site's lora_A tensor.
+                string probe = string.Concat(tensor.Name.AsSpan(0, magMatch.Index), ".lora_A.weight");
+                if (!TryResolveSite(probe, out int mLayer, out string mProj, out LoraRegion mRegion))
+                {
+                    unrecognised.Add(tensor.Name);
+                    continue;
+                }
+                if (!magnitudes.TryAdd((mLayer, mProj, mRegion), tensor))
+                    throw new InvalidDataException(
+                        $"PEFT adapter has duplicate lora_magnitude_vector entry for layer={mLayer} proj='{mProj}' region={mRegion}.");
                 continue;
             }
 
@@ -237,6 +433,41 @@ public static unsafe class PeftAdapterLoader
                 region = match.Groups["enc"].Success ? LoraRegion.Encoder
                     : match.Groups["dec"].Success ? LoraRegion.Decoder
                     : LoraRegion.Any;
+            }
+            else if (NemotronHPathRegex.Match(tensor.Name) is { Success: true } nemMatch)
+            {
+                layer = int.Parse(nemMatch.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                proj = NemotronHSiteName(nemMatch.Groups["mod"].Value);
+                which = nemMatch.Groups["which"].Value;
+                region = LoraRegion.Any;
+            }
+            else if (Inkling2PathRegex.Match(tensor.Name) is { Success: true } inkMatch)
+            {
+                layer = int.Parse(inkMatch.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                proj = Inkling2SiteName(inkMatch.Groups["mod"].Value);
+                which = inkMatch.Groups["which"].Value;
+                region = LoraRegion.Any;
+            }
+            else if (tensor.Name.Contains("model.llm.layers.", StringComparison.Ordinal)   // Inkling 2 paths only: other families' fused expert parameters go to their own rules below
+                     && (tensor.Name.Contains(".mlp.experts.w13_weight", StringComparison.Ordinal) || tensor.Name.Contains(".mlp.experts.w2_weight", StringComparison.Ordinal)))
+            {
+                throw new NotSupportedException(
+                    $"PEFT tensor '{tensor.Name}' adapts Inkling 2's fused 3-D expert parameter (w13_weight / w2_weight); its stacked LoRA layout is not documented, so the adapter is refused rather than half applied. "
+                    + "Train the experts as per-expert modules (mlp.experts.{j}.{gate,up,down}_proj).");
+            }
+            else if (FusedGdnPathRegex.IsMatch(tensor.Name))
+            {
+                throw new NotSupportedException(
+                    $"PEFT tensor '{tensor.Name}' targets the fused Qwen3-Next projection (in_proj_qkvz / in_proj_ba). dotLLM has no Qwen3-Next architecture: the Qwen3.5 / 3.6 hybrids "
+                    + "consume separate in_proj_qkv / in_proj_z / in_proj_a / in_proj_b (llama.cpp does not tile the Qwen3-Next layout either), so this adapter cannot be applied to a model dotLLM loads.");
+            }
+            else if (HybridSitePathRegex.Match(tensor.Name) is { Success: true } hybridMatch)
+            {
+                layer = int.Parse(hybridMatch.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                proj = hybridMatch.Groups["gdn"].Success ? hybridMatch.Groups["gdn"].Value : hybridMatch.Groups["other"].Value;
+                which = hybridMatch.Groups["which"].Value;
+                region = LoraRegion.Any;
+                if (hybridMatch.Groups["gdn"].Success) gdnKeys.Add((layer, proj, region));
             }
             else if (ParamWrapperExpertPathRegex.Match(tensor.Name) is { Success: true } wrapperMatch)
             {
@@ -278,6 +509,13 @@ public static unsafe class PeftAdapterLoader
                     wPair.BTensor = tensor;
                 }
                 continue;
+            }
+            else if (EncoderPathRegex.Match(tensor.Name) is { Success: true } encMatch)
+            {
+                layer = int.Parse(encMatch.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                proj = MapEncoderSite(encMatch.Groups["site"].Value);
+                which = encMatch.Groups["which"].Value;
+                region = LoraRegion.Any;
             }
             else
             {
@@ -345,7 +583,8 @@ public static unsafe class PeftAdapterLoader
         {
             throw new InvalidDataException(
                 "PEFT adapter contains tensor names that do not match the expected "
-                + "{base_model.model.|model.}[decoder.|encoder.language_model.]layers.{i}.{self_attn|mlp}.{proj}.lora_{A|B}[.default].weight "
+                + "{base_model.model.|model.}[decoder.|encoder.language_model.|language_model.]layers.{i}.{self_attn|mlp}.{proj}.lora_{A|B}[.default].weight "
+                + "(or linear_attn.{in_proj_qkv|in_proj_z|in_proj_a|in_proj_b|out_proj}, mlp.shared_expert.{gate|up|down}_proj, mlp.gate, mlp.shared_expert_gate) "
                 + "convention. Unrecognised: " + string.Join(", ", unrecognised));
         }
 
@@ -364,7 +603,48 @@ public static unsafe class PeftAdapterLoader
                     $"PEFT adapter is missing ParamWrapper lora_B for layer={wLayer} region={wRegion} "
                     + $"inner={innerWrapper} (only lora_A was found).");
 
-            FactorizeParamWrapperPair(file, adapter, rank, targetParameters, wLayer, wRegion, wPair);
+            // The fused-expert stack takes the adapter-level rank and scale (#2172): a rank_pattern / alpha_pattern entry that gives the experts a different rank or scale than the
+            // adapter's largest-rank site is not representable in the per-expert entries this path produces, so it is refused by name instead of applied with the wrong scale.
+            {
+                string wKey = PeftSiteRules.ModuleKey(wPair.ATensor.Name).Replace(".base_layer", "", StringComparison.Ordinal);
+                var wSite = rules.Resolve(wKey);
+                if (wSite.Rank != adapterRank || (float)wSite.Scale != adapter.Alpha / adapter.Rank)
+                    throw new NotSupportedException(
+                        $"PEFT adapter: the fused-expert (target_parameters) module '{wKey}' resolves to rank {wSite.Rank}, scale {PeftSiteRules.Fmt(wSite.Scale)} through rank_pattern / alpha_pattern / use_rslora, "
+                        + $"but the adapter's other sites resolve to rank {adapterRank}, scale {PeftSiteRules.Fmt(adapter.Alpha / adapter.Rank)}. Fused-expert adapters take one rank and scale for the whole adapter.");
+            }
+            // The two pairs of one module (gate_up_proj [hidden -> 2I] and down_proj [I -> hidden]) identify each other without a config: gate_up.in == down.out and gate_up.out == 2 * down.in.
+            bool? gateUpHint = null;
+            if (wrapperPending.TryGetValue((wLayer, wRegion, !innerWrapper), out var other) && other.AAssigned && other.BAssigned)
+            {
+                int inThis = wPair.ATensor.Shape[1], outThis = wPair.BTensor.Shape[0], inOther = other.ATensor.Shape[1], outOther = other.BTensor.Shape[0];
+                bool thisIsGateUp = inThis == outOther && outThis == 2 * inOther, otherIsGateUp = inOther == outThis && outOther == 2 * inThis;
+                if (thisIsGateUp != otherIsGateUp) gateUpHint = thisIsGateUp;
+            }
+
+            FactorizeParamWrapperPair(file, adapter, adapterRank, targetParameters, wLayer, wRegion, wPair, baseConfig, gateUpHint);
+        }
+
+        // DoRA consistency: the config flag and the tensors must agree, otherwise the adapter would run as plain LoRA (flag set, tensors
+        // missing) or silently drop its magnitudes (tensors present, flag clear).
+        if (!useDora && magnitudes.Count > 0)
+            throw new InvalidDataException(
+                $"PEFT adapter has {magnitudes.Count} lora_magnitude_vector tensor(s) but adapter_config.json does not set use_dora=true "
+                + $"(first: '{magnitudes.Values.First().Name}').");
+        if (useDora && wrapperPending.Count > 0)
+            throw new NotSupportedException(
+                "PEFT adapter sets use_dora=true and targets fused-expert parameters (target_parameters / ParamWrapper): peft has no DoRA for "
+                + "ParamWrapper, and a DoRA norm over a fused expert tensor is not defined here.");
+        if (useDora)
+        {
+            foreach (var key in pending.Keys)
+                if (!magnitudes.ContainsKey(key))
+                    throw new InvalidDataException(
+                        $"PEFT adapter sets use_dora=true but layer={key.Layer} proj='{key.Proj}' region={key.Region} has no lora_magnitude_vector.");
+            foreach (var key in magnitudes.Keys)
+                if (!pending.ContainsKey(key))
+                    throw new InvalidDataException(
+                        $"PEFT adapter has a lora_magnitude_vector for layer={key.Layer} proj='{key.Proj}' region={key.Region} with no lora_A / lora_B.");
         }
 
         foreach (var ((layer, proj, region), pair) in pending)
@@ -396,10 +676,15 @@ public static unsafe class PeftAdapterLoader
             int bOut = pair.BTensor.Shape[0]; // PEFT B: rows = out_features
             int rB = pair.BTensor.Shape[1];   // PEFT B: cols = r
 
+            // This site's own rank and scale (#2172): peft resolves them per module from r / lora_alpha, rank_pattern, alpha_pattern and use_rslora; the tensors must agree.
+            var site = rules.Resolve(PeftSiteRules.ModuleKey(pair.ATensor.Name));
+            int rank = site.Rank;
             if (rA != rank || rB != rank)
                 throw new InvalidDataException(
                     $"PEFT adapter rank mismatch at layer={layer} proj='{proj}' region={region}: "
-                    + $"adapter_config.r={rank}, lora_A rank dim={rA}, lora_B rank dim={rB}.");
+                    + $"adapter_config resolves this module to r={rank} (r={rules.R}, rank_pattern), lora_A rank dim={rA}, lora_B rank dim={rB}.");
+            float siteScale = (float)site.Scale;
+            bool uniformSite = rank == adapterRank && siteScale == adapter.Alpha / adapter.Rank;
 
             // dotLLM expects:
             //   B (down): [inputDim, rank]   row-major  — i.e. "[r, in]" in PEFT terms,
@@ -469,12 +754,88 @@ public static unsafe class PeftAdapterLoader
                 }
             }
 
+            if (proj == FusedQkvKey)
+            {
+                try { AddFusedQkv(adapter, layer, aHandle, bHandle, rank, inputDim, outputDim, storeDType, uniformSite ? 0 : rank, uniformSite ? float.NaN : siteScale); }
+                finally
+                {
+                    System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)aHandle);
+                    System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)bHandle);
+                }
+                continue;
+            }
+            if (gdnKeys.Contains((layer, proj, region)) && GdnValueHeadLayout.IsGdnSite(proj))
+            {
+                // A DoRA magnitude vector m is per output row: for the value-head-permuted sites it would need the same permutation. Refused by name instead of loading it unpermuted.
+                if (useDora)
+                {
+                    System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)aHandle);
+                    System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)bHandle);
+                    throw new NotSupportedException(
+                        $"PEFT adapter '{adapter.Name}' is a DoRA adapter with a Gated-DeltaNet site ('{proj}' on layer {layer}): the value-head permutation of the magnitude vector is not implemented, "
+                        + "so the adapter is refused rather than loaded with an unpermuted magnitude. Use a plain LoRA adapter for the linear_attn projections.");
+                }
+                try
+                {
+                    GdnValueHeadLayout.ToGgufLayout(proj, layer, baseConfig, aHandle, bHandle, inputDim, outputDim, rA, storeDType == LoraWeightDType.F32 ? 4 : 2);
+                }
+                catch
+                {
+                    System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)aHandle);
+                    System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)bHandle);
+                    throw;
+                }
+            }
+
+            nint magHandle = 0;
+            if (useDora)
+            {
+                // m is [out_features]; kept F32 (load-time storage only: it is read once to form g, no forward reads it).
+                var mt = magnitudes[(layer, proj, region)];
+                magHandle = LoraAdapter.AllocAligned(outputDim);
+                try { CopyTensorAsF32(file, mt, (float*)magHandle, outputDim); }
+                catch
+                {
+                    System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)magHandle);
+                    System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)aHandle);
+                    System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)bHandle);
+                    throw;
+                }
+            }
+
             adapter.AddLayerWeights(layer, proj, new LoraLayerWeights(
                 AHandle: aHandle,
                 BHandle: bHandle,
                 InputDim: inputDim,
                 OutputDim: outputDim,
-                WeightDType: storeDType), region);
+                WeightDType: storeDType,
+                MagnitudeHandle: magHandle,
+                SiteRank: uniformSite ? 0 : rank,
+                SiteScale: uniformSite ? float.NaN : siteScale), region);
+        }
+    }
+
+    /// <summary>
+    /// Splits a fused <c>Wqkv</c> factor pair (A <c>[3h, rank]</c>, B <c>[rank, in]</c>) into the per-projection <c>q_proj</c> / <c>k_proj</c> / <c>v_proj</c> entries the encoders apply:
+    /// each gets its own copy of B (the adapter owns and frees every handle) and its third of A's rows (contiguous, row-major). Does NOT take ownership of the source handles: the caller frees them.
+    /// </summary>
+    internal static void AddFusedQkv(LoraAdapter adapter, int layer, nint aHandle, nint bHandle, int rank, int inputDim, int outputDim, LoraWeightDType dtype, int siteRank = 0, float siteScale = float.NaN)
+    {
+        {
+            if (outputDim % 3 != 0)
+                throw new InvalidDataException($"Fused Wqkv adapter at layer {layer} has output width {outputDim}, which is not 3 x the hidden size.");
+            int third = outputDim / 3;
+            int esz = dtype == LoraWeightDType.F32 ? 4 : 2;
+            long bBytes = (long)rank * inputDim * esz, aThirdBytes = (long)third * rank * esz;
+            string[] names = ["q_proj", "k_proj", "v_proj"];
+            for (int i = 0; i < 3; i++)
+            {
+                nint b = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)bBytes, 64);
+                nint a = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)aThirdBytes, 64);
+                Buffer.MemoryCopy((void*)bHandle, (void*)b, bBytes, bBytes);
+                Buffer.MemoryCopy((byte*)aHandle + i * aThirdBytes, (void*)a, aThirdBytes, aThirdBytes);
+                adapter.AddLayerWeights(layer, names[i], new LoraLayerWeights(AHandle: a, BHandle: b, InputDim: inputDim, OutputDim: third, WeightDType: dtype, SiteRank: siteRank, SiteScale: siteScale));   // the fused site's own rank / scale (#2172) go to all three
+            }
         }
     }
 
@@ -556,7 +917,7 @@ public static unsafe class PeftAdapterLoader
     /// </remarks>
     private static void FactorizeParamWrapperPair(SafetensorsFile file, LoraAdapter adapter, int rank,
                                                   IReadOnlyList<string> targetParameters,
-                                                  int layer, LoraRegion region, PendingPair pair)
+                                                  int layer, LoraRegion region, PendingPair pair, ModelConfig? baseConfig = null, bool? gateUpHint = null)
     {
         if (pair.ATensor.Shape.Length != 2 || pair.BTensor.Shape.Length != 2)
             throw new InvalidDataException(
@@ -576,33 +937,44 @@ public static unsafe class PeftAdapterLoader
                 + $"is not a multiple of adapter_config.r={rank}.");
         int numExperts = rTimesE / rank;
 
-        // Shape-based parameter disambiguation (the key carries no parameter
-        // name). gate_up_proj: in=hidden > out=2*inter. down_proj: in=inter <
-        // out=hidden. Equal dims cannot be told apart — reject explicitly
-        // rather than guessing.
+        // Which fused parameter this pair is (the serialized key carries no parameter name; #2143):
+        //   1. the base config, when given, is authoritative: gate_up_proj is [hidden -> 2*moeIntermediate], down_proj is [moeIntermediate -> hidden]
+        //      (exact, so it is right whatever hidden / intermediate ratio the model has);
+        //   2. else adapter_config.json target_parameters, when this layer's module declares exactly one of the two parameters;
+        //   3. else, for a module whose two pairs are both present, the pair whose in/out match the other pair's (gate_up.in == down.out, gate_up.out == 2 * down.in), else the shape heuristic in > out => gate_up_proj, which is WRONG whenever hidden < 2 * intermediate (gate_up then has out > in and reads as down_proj) - last resort, only for a
+        //      pair that declares both parameters and comes with no config.
+        string modulePath = ModulePathOf(pair.ATensor.Name);
         bool isGateUp;
-        if (inDim > outDim) isGateUp = true;
-        else if (inDim < outDim) isGateUp = false;
+        if (baseConfig?.Moe is { } moeCfg)
+        {
+            int h = baseConfig.HiddenSize, mi = moeCfg.IntermediateSizeForLayer(layer);
+            bool guShape = inDim == h && outDim == 2 * mi, dnShape = inDim == mi && outDim == h;
+            if (guShape == dnShape)
+                throw new InvalidDataException(
+                    $"PEFT ParamWrapper pair at layer={layer} region={region} (in={inDim}, out={outDim}) matches "
+                    + (guShape ? "both" : "neither")
+                    + $" of gate_up_proj ({h} -> {2 * mi}) and down_proj ({mi} -> {h}) of the base model.");
+            isGateUp = guShape;
+        }
         else
-            throw new NotSupportedException(
-                $"PEFT ParamWrapper pair at layer={layer} region={region} has in_features == out_features "
-                + $"({inDim}); the fused parameter cannot be inferred from shapes.");
+        {
+            bool declaresGateUp = DeclaresFused(targetParameters, modulePath, "gate_up_proj"), declaresDown = DeclaresFused(targetParameters, modulePath, "down_proj");
+            if (declaresGateUp != declaresDown) isGateUp = declaresGateUp;
+            else if (gateUpHint is { } hint) isGateUp = hint;
+            else if (inDim > outDim) isGateUp = true;
+            else if (inDim < outDim) isGateUp = false;
+            else
+                throw new NotSupportedException(
+                    $"PEFT ParamWrapper pair at layer={layer} region={region} has in_features == out_features "
+                    + $"({inDim}); the fused parameter cannot be inferred from shapes.");
+        }
 
         string paramName = isGateUp ? "gate_up_proj" : "down_proj";
-        if (targetParameters.Count > 0)
-        {
-            string expectedSuffix = $"layers.{layer}.experts.{paramName}";
-            bool declared = false;
-            foreach (var tp in targetParameters)
-            {
-                if (tp.EndsWith(expectedSuffix, StringComparison.Ordinal)) { declared = true; break; }
-            }
-            if (!declared)
-                throw new InvalidDataException(
-                    $"PEFT ParamWrapper pair at layer={layer} region={region} was shape-inferred as "
-                    + $"'{paramName}' (in={inDim}, out={outDim}) but adapter_config.json target_parameters "
-                    + $"declares no '...{expectedSuffix}' entry.");
-        }
+        if (targetParameters.Count > 0 && !DeclaresFused(targetParameters, modulePath, paramName))
+            throw new InvalidDataException(
+                $"PEFT ParamWrapper pair at layer={layer} region={region} was inferred as "
+                + $"'{paramName}' (in={inDim}, out={outDim}) but adapter_config.json target_parameters "
+                + $"selects no '{modulePath}.{paramName}' (peft matches an entry equal to the parameter path or a dotted suffix of it).");
 
         int inter = outDim;
         if (isGateUp)
@@ -652,6 +1024,34 @@ public static unsafe class PeftAdapterLoader
             if (bStack is not null) System.Runtime.InteropServices.NativeMemory.AlignedFree(bStack);
             System.Runtime.InteropServices.NativeMemory.AlignedFree(aStack);
         }
+    }
+
+    /// <summary>
+    /// The module path peft serialised a ParamWrapper pair under: the tensor name without the <c>base_model.model.</c> wrapper prefix, the <c>.lora_{A,B}[.default].weight</c> suffix and the
+    /// <c>.base_layer</c> of the inner wrapper, e.g. <c>model.language_model.layers.0.mlp.experts</c>.
+    /// </summary>
+    private static string ModulePathOf(string tensorName)
+    {
+        string n = tensorName;
+        int i = n.LastIndexOf(".lora_", StringComparison.Ordinal);
+        if (i >= 0) n = n[..i];
+        if (n.EndsWith(".base_layer", StringComparison.Ordinal)) n = n[..^".base_layer".Length];
+        if (n.StartsWith("base_model.model.", StringComparison.Ordinal)) n = n["base_model.model.".Length..];
+        else if (n.StartsWith("base_model.", StringComparison.Ordinal)) n = n["base_model.".Length..];
+        return n;
+    }
+
+    /// <summary>
+    /// True when <paramref name="targetParameters"/> selects <c>{modulePath}.{param}</c> by peft's own rule (<c>tuners_utils.py</c>): the entry equals the full parameter path or the path ends with
+    /// <c>"." + entry</c>, so the short forms peft documents (<c>mlp.experts.gate_up_proj</c>) and the DiffusionGemma <c>decoder.layers.0.experts.gate_up_proj</c> both match.
+    /// </summary>
+    private static bool DeclaresFused(IReadOnlyList<string> targetParameters, string modulePath, string param)
+    {
+        string full = modulePath + "." + param;
+        foreach (var tp in targetParameters)
+            if (string.Equals(tp, full, StringComparison.Ordinal) || full.EndsWith("." + tp, StringComparison.Ordinal))
+                return true;
+        return false;
     }
 
     /// <summary>
@@ -795,7 +1195,9 @@ public static unsafe class PeftAdapterLoader
         if (root.TryGetProperty("task_type", out var task) && task.ValueKind == JsonValueKind.String)
             taskType = task.GetString();
 
-        return new AdapterConfigMeta(rank, alpha, targets, targetParameters, dropout, useRslora, useDora, taskType);
+        bool fanInFanOut = root.TryGetProperty("fan_in_fan_out", out var fifo) && fifo.ValueKind is JsonValueKind.True;
+
+        return new AdapterConfigMeta(rank, alpha, targets, targetParameters, dropout, useRslora, useDora, taskType, fanInFanOut);
     }
 
     private sealed record AdapterConfigMeta(
@@ -806,7 +1208,8 @@ public static unsafe class PeftAdapterLoader
         float Dropout,
         bool UseRsLora,
         bool UseDora,
-        string? TaskType);
+        string? TaskType,
+        bool FanInFanOut = false);
 
     private sealed class PendingPair
     {

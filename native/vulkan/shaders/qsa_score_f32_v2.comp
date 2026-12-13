@@ -1,0 +1,6 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// v2 of qsa_score_f32.comp (#2239 decode depth): 32-block tiles, pooled key loaded once per lane for all heads. Body: qsa_score_f32.comp.
+#define SCORE_V2 1
+#define TILE_BLOCKS 32
+#include "qsa_score_f32.glsl"

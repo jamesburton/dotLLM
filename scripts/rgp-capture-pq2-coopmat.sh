@@ -38,6 +38,7 @@ powershell.exe -NoProfile -Command "Get-Process | Sort-Object WS -Descending | S
 
 echo "=== acquiring gpu lock ==="
 bash "$REPO/scripts/gpu-lock.sh" acquire "$LOCK_ID" "RGP SQTT capture of the PQ2_0 coopmat32 GEMM (#440)" 1800 || exit 1
+export DOTLLM_GPU_TESTS=1  # #2190: the suite skips every GPU test without this; set only while holding the GPU lock (acquired above)
 
 echo "=== starting RadeonDeveloperPanelCLI (auto-capture dispatch:8:1) ==="
 powershell.exe -NoProfile -Command \

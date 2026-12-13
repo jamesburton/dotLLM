@@ -29,6 +29,7 @@ public sealed class CudaContext : IDisposable
     /// <param name="deviceId">Device ordinal (0-based).</param>
     public static CudaContext Create(int deviceId)
     {
+        CudaTestGate.Check(); // #2190
         CudaLibraryResolver.Register();
         CudaDriverApi.cuInit(0).ThrowOnError();
         CudaDriverApi.cuDeviceGet(out int device, deviceId).ThrowOnError();

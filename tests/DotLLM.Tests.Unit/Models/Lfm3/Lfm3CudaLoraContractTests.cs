@@ -35,7 +35,9 @@ internal static unsafe class Lfm3LoraFixture
     }
 
     /// <summary>An adapter over the sites picked by <paramref name="select"/> (layer, proj), only where the contract says the layer has the site.</summary>
-    public static LoraAdapter MakeAdapter(ModelConfig cfg, int rank, float alpha, Func<int, string, bool> select, int seed = 2169, float magnitude = 0.15f)
+    /// <param name="perSite">Per-site rank (at most <paramref name="rank"/>, the adapter-level maximum) and scale (#2207; NaN = the adapter default <c>alpha / rank</c>); factors are stored at the site's own rank.</param>
+    public static LoraAdapter MakeAdapter(ModelConfig cfg, int rank, float alpha, Func<int, string, bool> select, int seed = 2169, float magnitude = 0.15f,
+                                          Func<int, string, (int Rank, float Scale)>? perSite = null)
     {
         var ad = new LoraAdapter($"lfm3-cuda-{seed}", rank, alpha, Sites.Select(s => s.Proj).ToArray());
         foreach (var (proj, _) in Sites)
@@ -43,13 +45,27 @@ internal static unsafe class Lfm3LoraFixture
             {
                 if (!select(layer, proj) || Lfm3LoraSites.SiteShape(cfg, layer, proj) is not { } shape) continue;
                 var rng = new Random(seed * 7919 + layer * 101 + proj.Sum(c => (int)c) % 997);
-                nint a = LoraAdapter.AllocAligned((long)shape.Out * rank), b = LoraAdapter.AllocAligned((long)rank * shape.In);
-                for (int i = 0; i < shape.Out * rank; i++) ((float*)a)[i] = (float)(Half)((float)(rng.NextDouble() * 2 - 1) * magnitude);
-                for (int i = 0; i < rank * shape.In; i++) ((float*)b)[i] = (float)(Half)((float)(rng.NextDouble() * 2 - 1) * magnitude);
-                ad.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, shape.In, shape.Out));
+                var (sr, ss) = perSite?.Invoke(layer, proj) ?? (rank, float.NaN);
+                if (sr > rank) throw new ArgumentException($"site rank {sr} exceeds the adapter rank {rank}");
+                nint a = LoraAdapter.AllocAligned((long)shape.Out * sr), b = LoraAdapter.AllocAligned((long)sr * shape.In);
+                for (int i = 0; i < shape.Out * sr; i++) ((float*)a)[i] = (float)(Half)((float)(rng.NextDouble() * 2 - 1) * magnitude);
+                for (int i = 0; i < sr * shape.In; i++) ((float*)b)[i] = (float)(Half)((float)(rng.NextDouble() * 2 - 1) * magnitude);
+                ad.AddLayerWeights(layer, proj, perSite is null ? new LoraLayerWeights(a, b, shape.In, shape.Out) : new LoraLayerWeights(a, b, shape.In, shape.Out, SiteRank: sr, SiteScale: ss));
             }
         return ad;
     }
+
+    /// <summary>
+    /// A deterministic per-site rank in {1, 2, 3, 5, 8} and scale in {0.5, the adapter default, 2, 0.25} (powers of two: the fold stays exact in F16); <paramref name="zero"/> forces scale 0 on the sites it
+    /// selects. Build with <c>rank: 8, alpha: 8</c> (default scale 1).
+    /// </summary>
+    public static Func<int, string, (int Rank, float Scale)> MixedRankAndScale(Func<int, string, bool>? zero = null)
+        => (l, proj) =>
+        {
+            uint h = (uint)((proj.Sum(c => (int)c) * 31 + l * 17) & 0x7FFFFFFF);
+            int[] ranks = [1, 2, 3, 5, 8]; float[] scales = [0.5f, float.NaN, 2f, 0.25f];
+            return (ranks[h % 5], zero is not null && zero(l, proj) ? 0f : scales[(h / 5) % 4]);
+        };
 
     public static Func<int, string, bool> AllSites => (_, _) => true;
     public static Func<int, string, bool> OnlySite(string proj) => (_, p) => p == proj;
@@ -57,7 +73,6 @@ internal static unsafe class Lfm3LoraFixture
     /// <summary>The adapter folded into the F32 weights: <c>W += alpha / rank * A B</c> (the merged-weights oracle).</summary>
     public static Func<string, float[], float[]> MergeEdit(ModelConfig cfg, LoraAdapter ad)
     {
-        float scale = ad.Alpha / ad.Rank;
         return (name, values) =>
         {
             foreach (var (proj, stem) in Sites)
@@ -65,11 +80,12 @@ internal static unsafe class Lfm3LoraFixture
                 {
                     if (name != $"blk.{layer}.{stem}.weight" || ad.GetLayerWeights(layer, proj) is not { } w) continue;
                     float* a = (float*)w.AHandle, b = (float*)w.BHandle;
+                    ILoraAdapter site = ad; float scale = site.ScaleFor(in w); int rk = site.RankFor(in w);   // this site's own rank and scale (#2207)
                     for (int o = 0; o < w.OutputDim; o++)
                         for (int i = 0; i < w.InputDim; i++)
                         {
                             float acc = 0;
-                            for (int r = 0; r < ad.Rank; r++) acc += a[o * ad.Rank + r] * b[r * w.InputDim + i];
+                            for (int r = 0; r < rk; r++) acc += a[o * rk + r] * b[r * w.InputDim + i];
                             values[o * w.InputDim + i] += scale * acc;
                         }
                 }
@@ -262,6 +278,23 @@ public sealed class Lfm3CudaLoraContractTests(ITestOutputHelper output)
         var (rel, kl) = Lfm3LoraFixture.Worst(Lfm3LoraFixture.CpuRows(merged.Model, null, ids, decode), Lfm3LoraFixture.CpuRows(baseFx.Model, ad, ids, decode));
         output.WriteLine($"CPU runtime vs merged: relL2 {rel:E3}, KL {kl:E3}");
         Assert.True(rel < 1e-4 && kl < 1e-6);
+    }
+
+    /// <summary>The per-site oracle works: the CPU runtime adapter at mixed per-site ranks and scales equals the same adapter folded into the F32 weights, and its effect is well above the GPU bound (#2207).</summary>
+    [Fact]
+    public void CpuRuntimeLora_PerSiteRankAndScale_EqualsMergedWeights_WithAMeasurableEffect()
+    {
+        using var baseFx = new Lfm3CpuFixtureModel();
+        using var ad = Lfm3LoraFixture.MakeAdapter(baseFx.Config, 8, 8f, Lfm3LoraFixture.AllSites, perSite: Lfm3LoraFixture.MixedRankAndScale());
+        ILoraAdapter view = ad;
+        Assert.True(ad.EnumerateWeights()!.Select(e => view.RankFor(in e.Weights)).Distinct().Count() >= 4, "the fixture must exercise several ranks");
+        using var merged = new Lfm3CpuFixtureModel(Lfm3LoraFixture.MergeEdit(baseFx.Config, ad));
+        var ids = Lfm3LoraFixture.Ids(37, baseFx.Config.VocabSize, 11); int[] decode = [5, 17, 3];
+        var (rel, kl) = Lfm3LoraFixture.Worst(Lfm3LoraFixture.CpuRows(merged.Model, null, ids, decode), Lfm3LoraFixture.CpuRows(baseFx.Model, ad, ids, decode));
+        double effect = Lfm3LoraFixture.Worst(Lfm3LoraFixture.CpuRows(baseFx.Model, null, ids, decode), Lfm3LoraFixture.CpuRows(baseFx.Model, ad, ids, decode)).RelL2;
+        output.WriteLine($"per-site CPU runtime vs merged: relL2 {rel:E3}, KL {kl:E3}; effect {effect:E3}");
+        Assert.True(rel < 1e-4 && kl < 1e-6);
+        Assert.True(effect > 3e-2, $"effect {effect:E3} is too small for the GPU parity bound to mean anything");
     }
 
     private static string SourceFile([CallerFilePath] string here = "")
