@@ -2083,6 +2083,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // it, so Rollback(n > 0) always threw (surfaced by the MTP replay path on real hardware).
         if (kvCache is CudaHybridKvCacheHandle handle)
         {
+            // #2351: the storage's owner and size are settled (admitted, then replaced) before the handle or any state moves.
+            ClaimKvStorage(handle, positions[0]);
+
             // Issue #478: the handle's length before this call is the committed prefix. After a
             // speculative rollback the model's own cursor still sits at the old maximum, and every
             // later forward would convert and attend over the rejected rows until the sequence
@@ -2685,6 +2688,33 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// K/V come out of GEMM already F16; here we have F32 RoPE output so a thin
     /// owned cache is simpler than threading dtypes through the dense cache.
     /// </remarks>
+    /// <summary>
+    /// #2351: gives <paramref name="handle"/> the model's one K/V storage, asking admission BEFORE anything is freed, replaced or moved. The storage holds one sequence (the last
+    /// handle's); another handle takes it over only here, at position 0, and only once its storage is admitted, so a refusal leaves the previous owner's rows as they were.
+    /// A handle that is not the owner and does not start at 0 has lost its rows and throws instead of attending over another sequence's.
+    /// </summary>
+    private void ClaimKvStorage(CudaHybridKvCacheHandle handle, int firstPosition)
+    {
+        if (_attentionLayerCount == 0) return;
+        bool owner = ReferenceEquals(handle, _lastForwardKvCache);
+        if (!owner && firstPosition != 0)
+            throw new InvalidOperationException($"CUDA hybrid model: this KV handle's rows are not in the model's K/V storage (it holds one sequence, and another handle has used it since), so it cannot continue at position {firstPosition}; start again at position 0.");
+        _context.MakeCurrent();
+        if (owner)
+        {
+            EnsureF16KvCache(handle.MaxLength, Config.NumKvHeads, Config.HeadDim);   // a refused growth throws here, with the rows kept
+            return;
+        }
+        if (_f16KCache is null || handle.MaxLength > _f16CacheMaxSeqLen)
+        {
+            AdmitKvReplacement(handle.MaxLength);   // throws with the old rows untouched
+            _lastForwardKvCache = null;             // from here on they are going: their handle must not continue
+        }
+        _f16CacheCurrentLength = 0;
+        EnsureF16KvCache(handle.MaxLength, Config.NumKvHeads, Config.HeadDim);
+        _lastForwardKvCache = handle;
+    }
+
     private void EnsureF16KvCache(int maxSeqLen, int numKvHeads, int headDim)
     {
         if (_q4eTq is not null) { EnsureTqKvCache(maxSeqLen); return; }   // #2299: codes + norms

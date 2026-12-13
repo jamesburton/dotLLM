@@ -901,10 +901,11 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// </summary>
     /// <param name="bytes">Bytes about to be allocated.</param>
     /// <param name="what">What they are for, for the error message.</param>
+    /// <param name="releasedBytes">Bytes the caller frees before it allocates (#2351: asked before they are freed); they count as free.</param>
     /// <exception cref="DeviceMemoryAdmissionException">The allocation would not leave <see cref="VramReserveBytes"/> free.</exception>
-    internal void AdmitDeviceGrowth(long bytes, string what)
+    internal void AdmitDeviceGrowth(long bytes, string what, long releasedBytes = 0)
     {
-        long free = FreeVramOverride ?? QueryFreeDeviceBytes();
+        long free = (FreeVramOverride ?? QueryFreeDeviceBytes()) + releasedBytes;
         if (DeviceMemoryBudget.Fits(free, bytes, VramReserveBytes)) return;
         string message = DeviceMemoryBudget.DescribeRefusal(what, bytes, free, VramReserveBytes);
         Console.Error.WriteLine($"[dotllm] ERROR: {message}");
@@ -948,7 +949,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
             maxSteps: maxSequenceLength,
             keyFormat, valueFormat,
             virtualMemory: _kvVirtualMemory,   // issue #1095: grow in place where the trunk does
-            admitGrowth: AdmitDeviceGrowth);   // issue #1068: the head's KV grows with the context too
+            admitGrowth: (bytes, what) => AdmitDeviceGrowth(bytes, what));   // issue #1068: the head's KV grows with the context too
     }
 
     /// <summary>
@@ -1643,6 +1644,9 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         if (kvCache is not CudaHybridKvCacheHandle handle)
             return;
 
+        // #2351: the storage's owner and size are settled (admitted, then replaced) before the handle, the recurrent state or the cursor moves.
+        ClaimKvStorage(handle, positions[0]);
+
         _f16CacheCurrentLength = HybridKvLengthBookkeeping.SyncToCommitted(
             _f16CacheCurrentLength, Span<int>.Empty, handle.CurrentLength);
 
@@ -1650,6 +1654,38 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         for (int i = 0; i < positions.Length; i++)
             if (positions[i] > maxPos) maxPos = positions[i];
         handle.Advance(maxPos + 1);
+    }
+
+    /// <summary>
+    /// #2351: gives <paramref name="handle"/> the model's one K/V storage, asking admission BEFORE anything is freed, replaced or moved. The storage holds one sequence (the last
+    /// handle's); another handle takes it over only here, at position 0, and only once its storage is admitted, so a refusal leaves the previous owner's rows as they were.
+    /// A handle that is not the owner and does not start at 0 has lost its rows and throws instead of attending over another sequence's (a prefix restore makes its handle the
+    /// owner, see <c>RestorePrefixSnapshot</c>).
+    /// </summary>
+    private void ClaimKvStorage(CudaHybridKvCacheHandle handle, int firstPosition)
+    {
+        if (_attentionLayerCount == 0) return;
+        bool owner = ReferenceEquals(handle, _lastForwardKvCache);
+        if (!owner && firstPosition != 0)
+            throw new InvalidOperationException($"CUDA hybrid model: this KV handle's rows are not in the model's K/V storage (it holds one sequence, and another handle has used it since), so it cannot continue at position {firstPosition}; start again at position 0.");
+        _context.MakeCurrent();
+        int numKvHeads = Config.NumKvHeads, headDim = Config.HeadDim;
+        if (owner)
+        {
+            EnsureF16KvCache(handle.MaxLength, numKvHeads, headDim);   // a refused growth throws here, with the rows kept
+            return;
+        }
+        if (_f16KCache is null || handle.MaxLength > _f16CacheMaxSeqLen)
+        {
+            // In place only the added pages are allocated and nothing is freed; a copy-free replacement frees the old storage first, so its bytes count as free.
+            bool inPlace = KvGrowsInPlace;
+            AdmitDeviceGrowth(inPlace ? KvStorageGrowthBytes(handle.MaxLength) : ComputeKvBytes(handle.MaxLength),
+                $"KV cache ({KvStorageLabel}) for {handle.MaxLength} tokens", inPlace ? 0 : KvAllocatedBytes);   // throws with the old rows untouched
+            _lastForwardKvCache = null;   // from here on they are going: their handle must not continue
+        }
+        _f16CacheCurrentLength = 0;
+        EnsureF16KvCache(handle.MaxLength, numKvHeads, headDim);
+        _lastForwardKvCache = handle;
     }
 
     // ──────────────────────────────────────────────────────────────────────
