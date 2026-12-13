@@ -37,6 +37,9 @@ internal sealed unsafe class VulkanVisionLora : IDisposable
     /// <summary>Largest rank among the active adapter's resident sites (each site carries its own, #2172).</summary>
     internal int Rank => _sites.Count == 0 ? 0 : _sites.Values.Max(s => s.Rank);
 
+    /// <summary>Test seam: called with the count of sites already uploaded before each site's upload; a throw simulates an upload failure part-way (#2187 review).</summary>
+    internal Action<int>? UploadFault { get; set; }
+
     /// <summary>Receives the tensor name of every site a delta was recorded for (test seam).</summary>
     internal Action<string>? Tap { get; set; }
 
@@ -68,10 +71,22 @@ internal sealed unsafe class VulkanVisionLora : IDisposable
         if (!ReferenceEquals(adapter, _adapter))
         {
             ReleaseSites();
+            // Upload into a local table and mark the adapter resident only once EVERY site is on the device: a throw part-way (allocation failure, a factor above 65504) must not leave
+            // _adapter set over a partial table, or the next request with the same adapter passes the ReferenceEquals check and silently runs with the sites uploaded so far (#2187 review).
+            var uploaded = new Dictionary<(int Index, string Site), Site>();
+            try
+            {
+                // A site at scale 0 is not uploaded: Resolve then reports it absent, so its linear keeps the fused base kernel (bit-identical to no adapter at that site).
+                foreach (var (index, site, w) in adapter.EnumerateVisionWeights())
+                    if (adapter.ScaleFor(in w) != 0f) { UploadFault?.Invoke(uploaded.Count); uploaded[(index, site)] = Upload(adapter, index, site, w); }
+            }
+            catch
+            {
+                foreach (var u in uploaded.Values) { u.A.Dispose(); u.B.Dispose(); }
+                throw;
+            }
+            foreach (var kv in uploaded) _sites[kv.Key] = kv.Value;
             _adapter = adapter;
-            // A site at scale 0 is not uploaded: Resolve then reports it absent, so its linear keeps the fused base kernel (bit-identical to no adapter at that site).
-            foreach (var (index, site, w) in adapter.EnumerateVisionWeights())
-                if (adapter.ScaleFor(in w) != 0f) _sites[(index, site)] = Upload(adapter, index, site, w);
             _invalidate();
         }
         // Every device buffer this request can bind is sized HERE, before any dispatch is recorded: re-allocating one mid-recording would reset the descriptor caches under
@@ -111,7 +126,8 @@ internal sealed unsafe class VulkanVisionLora : IDisposable
             halves[i] = (Half)v;
         }
         var buf = _device.AllocateDeviceLocal(Math.Max(256, halves.Length * 2L));
-        _device.Upload(System.Runtime.InteropServices.MemoryMarshal.AsBytes(halves.AsSpan()), buf);
+        try { _device.Upload(System.Runtime.InteropServices.MemoryMarshal.AsBytes(halves.AsSpan()), buf); }
+        catch { buf.Dispose(); throw; }
         return buf;
     }
 
@@ -120,7 +136,9 @@ internal sealed unsafe class VulkanVisionLora : IDisposable
         string name = VisionLoraSites.TensorName(index, site);
         int r = adapter.RankFor(in w);
         var b = Pack(w.BHandle, w.WeightDType, (long)r * w.InputDim, name + " lora_a");
-        var a = Pack(w.AHandle, w.ResolvedAWeightDType, (long)w.OutputDim * r, name + " lora_b");
+        VulkanDevice.Buffer a;
+        try { a = Pack(w.AHandle, w.ResolvedAWeightDType, (long)w.OutputDim * r, name + " lora_b"); }
+        catch { b.Dispose(); throw; }   // A's pack or upload failed: do not leak B
         return new Site(a, b, w.InputDim, w.OutputDim, r, adapter.ScaleFor(in w));
     }
 

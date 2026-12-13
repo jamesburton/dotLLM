@@ -311,4 +311,31 @@ public sealed class VulkanVisionLoraEncoderTests : IDisposable
         Assert.Equal(aFresh, a1); Assert.Equal(bFresh, b1); Assert.Equal(aFresh, a2);
         Assert.True(RelRms(a1, b1) > SignalFloor, "the two adapters must differ for the swap check to mean anything");
     }
+
+    /// <summary>
+    /// #2187 review: an upload that throws part-way must not leave the adapter marked resident. The retry with the SAME instance must either throw or run with every site applied
+    /// (here: the fault is cleared, so it must be bit-identical to a fresh encoder and tap exactly the same sites), never silently with the sites uploaded before the failure.
+    /// </summary>
+    [SkippableTheory, MemberData(nameof(Kinds))]
+    public void FailedUpload_PartWay_IsNeverLeftResident_AndTheRetryAppliesEverySite(SyntheticVisionTower.Kind k)
+    {
+        var img = Img(k);
+        using var ad = Tower(k).Adapter(1, rank: 4, strength: 0.4f);
+        var freshTaps = new List<string>();
+        var fresh = LoadVk(k, BasePath(k)); SetTap(fresh, freshTaps.Add);
+        float[] expected = Rows(fresh.Encode(img, ad));
+        Assert.True(freshTaps.Count > 3, "fixture must adapt more than 3 sites for a part-way failure to exist");
+
+        var enc = LoadVk(k, BasePath(k));
+        int failAt = 3; bool armed = true;
+        Action<int> fault = n => { if (armed && n == failAt) throw new IOException("simulated upload failure"); };
+        if (enc is VulkanQwenVlVisionEncoder q) q.LoraUploadFault = fault; else ((VulkanInkling2VisionEncoder)enc).LoraUploadFault = fault;
+        Assert.Throws<IOException>(() => enc.Encode(img, ad));
+        armed = false;
+        var taps = new List<string>(); SetTap(enc, taps.Add);
+        float[] retry = Rows(enc.Encode(img, ad));
+        _output.WriteLine($"{k}: fresh taps {freshTaps.Count}, retry taps {taps.Count}, retry-vs-fresh {RelRms(retry, expected):E3}");
+        Assert.Equal(freshTaps.Count, taps.Count);
+        Assert.Equal(expected, retry);
+    }
 }

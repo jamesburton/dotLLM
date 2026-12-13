@@ -70,6 +70,9 @@ public sealed unsafe class VulkanInkling2VisionEncoder : IImageEncoder
     /// <summary>Test seam: receives the tensor name of every site a delta was recorded for.</summary>
     internal Action<string>? LoraTap { get; set; }
 
+    /// <summary>Test seam: forwarded to <c>VulkanVisionLora.UploadFault</c> (a throw simulates an upload failure part-way).</summary>
+    internal Action<int>? LoraUploadFault { get; set; }
+
     /// <summary>Device bytes held by the resident adapter's factors and scratch (0 without one).</summary>
     public long LoraDeviceBytes => _lora?.DeviceBytes ?? 0;
 
@@ -577,7 +580,7 @@ public sealed unsafe class VulkanInkling2VisionEncoder : IImageEncoder
         {
             _lora ??= new VulkanVisionLora(_device, _nLayer, _dummy, (name, b, pw, spec) => Kernel(name, b, pw, spec),
                 (k, push, gx, gy, gz, bufs) => Run(k, push, gx, gy, gz, bufs), () => { foreach (var kk in _kernels.Values) kk.InvalidateDescriptorCache(); });
-            _lora.Tap = LoraTap;
+            _lora.Tap = LoraTap; _lora.UploadFault = LoraUploadFault;
             _lora.Begin(_adapter!, npos, LoraMutant);
         }
         // 1. CLS row + patch embedding + position embedding -> x
