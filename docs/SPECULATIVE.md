@@ -2062,7 +2062,7 @@ algorithms are the textbook suffix automaton (Blumer et al. 1985) and our own co
 
 Priority per round: forced, then suffix, then the head. A suffix draft is cut at the first token the constraint would refuse and after an end-of-sequence token.
 
-**Switches** (off by default until the gate in the issue is met): `DOTLLM_SPEC_FORCED=1`, `DOTLLM_SPEC_SAM=1`, `DOTLLM_SPEC_SAM_MIN_MATCH`,
+**Switches.** The suffix source is **on by default (#2294)** inside every speculative round (an MTP round on any host and backend), and `DOTLLM_SPEC_SAM=0` turns it off. The forced source stays opt-in (`DOTLLM_SPEC_FORCED=1`). Default-on SAM only joins speculation that is already running: a model with no MTP round decodes plain unless `DOTLLM_SPEC_SAM=1` / `DOTLLM_SPEC_FORCED=1` (or an explicit `HybridDraftOptions`) asks for the standalone verify loop, and the prompt-lookup n-gram index is not superseded unless asked for. A host that cannot speculate (adapter without verify support, last-row-only logits) refuses with a logged `[spec] ... ignored` line, as before. There is no CLI flag; the env var is the switch. Also: `DOTLLM_SPEC_FORCED=1`, `DOTLLM_SPEC_SAM=1`, `DOTLLM_SPEC_SAM_MIN_MATCH`,
 `DOTLLM_SPEC_FORCED_MIN_RUN`, `DOTLLM_SPEC_DRAFT_WINDOW` (most drafts per round from these sources; default = the MTP depth K, max 15; above K a Vulkan or CUDA
 host grows its recurrent-snapshot scratch by about 113 MiB per extra verify row, so it is measured before it is raised). Programmatic: `TextGenerator(hybridDrafts: new HybridDraftOptions(...))`.
 `DOTLLM_MTP_TRACE=1` also prints `[spec-src]` counters (rounds, drafted, accepted per source).
@@ -2106,7 +2106,7 @@ One model-resident process (`Qwen4ExpRowProbe hybab`, through the shipped `TextG
 - **Forced drafting drafted nothing on the JSON-schema workload:** along the model's own 300 greedy tokens the schema constraint had 0 single-legal-token states (0.0%), because the JSON automaton allows whitespace and several tokenisations of each literal. The forced source is exercised and proven by the unit and end-to-end tests (regex with literal text); its value depends on the constraint kind, and this PR makes no claim for JSON schema.
 - Greedy identity: on this host every MTP arm already differs from plain decode at the same fixed token (verify-row batch behaviour, section "Vulkan: split-KV decode rows differ from verify rows" above), and the suffix arms diverge from MTP-only at a different token for the same reason (different row groupings). The identity gates are the CPU tests above; the Vulkan token-level identity run is not claimed.
 - Not measured here: llama.cpp `--spec-type draft-mtp` / lookup-cache arms, block verification (phase 2), CUDA (pending on framework).
-- Default: **off** (`DOTLLM_SPEC_SAM`, `DOTLLM_SPEC_FORCED`). The issue's gate (>= 1.15x over MTP on copy/schema prompts, not slower on prose) is met for copy only; JSON-schema is 1.0-1.07x.
+- Default: **on** for SAM since #2294 (James, 2026-12-13); `DOTLLM_SPEC_FORCED` stays off. Re-measured at current dev for that decision (below).
 
 ### Tests
 
