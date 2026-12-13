@@ -198,7 +198,8 @@ public sealed class TextGeneratorMtpGateTests : IDisposable
             OnTrunkForward = rows => Spin(rows == 1 ? 20 : ++verifies > 8 ? 400 : 6 + 2 * rows),
             OnDraftStep = () => Spin(1),
         };
-        var gen = new TextGenerator(model, new Tok(), mtpEnabled: true, mtpAdaptive: true, speculativeCandidates: 3);
+        var gen = new TextGenerator(model, new Tok(), mtpEnabled: true, mtpAdaptive: true, speculativeCandidates: 3,
+            hybridDrafts: new DotLLM.Engine.Speculation.HybridDraftOptions(Forced: false, Suffix: false));   // #2294: SAM-drafted rounds stay out of the gate figures this test reads
         gen.MtpGate!.RecordSegment(usedMtp: false, decodeTokens: 40, decodeMs: 40 * 20.0);
         var resp = gen.Generate("p", Greedy(128));
 

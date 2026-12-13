@@ -1206,7 +1206,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_SPEC_DRAFT_WINDOW` | Env: most drafts per round from the forced / suffix-automaton sources (default = MTP depth K, max 15; #2290). Above K a Vulkan / CUDA hybrid host grows its recurrent-snapshot scratch. | `HybridDraftPlanner.cs` |
 | `DOTLLM_SPEC_FORCED` | Env switch: DOTLLM_SPEC_FORCED=1 turns grammar-forced speculative drafting on (#2290): a run of tokens the response-format constraint allows exactly one of is drafted without a model call. Off by default. | `HybridDraftPlanner.cs` |
 | `DOTLLM_SPEC_FORCED_MIN_RUN` | Env: shortest run of constraint-forced tokens drafted (default 2; DOTLLM_SPEC_FORCED, #2290). | `HybridDraftPlanner.cs` |
-| `DOTLLM_SPEC_SAM` | Env switch: DOTLLM_SPEC_SAM=1 turns suffix-automaton speculative drafting on (#2290): the continuation of an earlier occurrence of the recent prompt + output suffix is drafted. Off by default. | `HybridDraftPlanner.cs` |
+| `DOTLLM_SPEC_SAM` | Env switch: suffix-automaton speculative drafting (#2290, default ON since #2294): inside any speculative round (MTP head) the continuation of an earlier occurrence of the recent prompt + output suffix is drafted when the match is long. `DOTLLM_SPEC_SAM=0` turns it off; `=1` also lets it speculate on its own (a greedy verify loop) where no other speculation runs. | `HybridDraftPlanner.cs` |
 | `DOTLLM_SPEC_SAM_MIN_MATCH` | Env: shortest suffix match (tokens) before a suffix-automaton draft replaces the MTP head's (default 8; DOTLLM_SPEC_SAM, #2290). | `HybridDraftPlanner.cs` |
 
 #### Models

@@ -32,7 +32,7 @@ public sealed record HybridDraftOptions(
     /// <summary>Env switch: <c>DOTLLM_SPEC_FORCED=1</c> turns grammar-forced speculative drafting on (#2290): a run of tokens the response-format constraint allows exactly one of is drafted without a model call. Off by default.</summary>
     public const string ForcedEnvVar = "DOTLLM_SPEC_FORCED";
 
-    /// <summary>Env switch: <c>DOTLLM_SPEC_SAM=1</c> turns suffix-automaton speculative drafting on (#2290): the continuation of an earlier occurrence of the recent prompt + output suffix is drafted. Off by default.</summary>
+    /// <summary>Env switch: suffix-automaton speculative drafting (#2290, default ON since #2294): inside any speculative round (MTP head, prompt lookup) the continuation of an earlier occurrence of the recent prompt + output suffix is drafted when the match is long. <c>DOTLLM_SPEC_SAM=0</c> turns it off; <c>=1</c> also lets it speculate on its own (a greedy verify loop) where no other speculation runs.</summary>
     public const string SuffixEnvVar = "DOTLLM_SPEC_SAM";
 
     /// <summary>Env: shortest suffix match (tokens) before a suffix-automaton draft replaces the MTP head's (default 8; DOTLLM_SPEC_SAM, #2290).</summary>
@@ -53,22 +53,39 @@ public sealed record HybridDraftOptions(
     /// <summary>Largest window: bounds the verify batch and the per-round buffers.</summary>
     public const int MaxWindow = 15;
 
-    /// <summary>The options the environment asks for, or null when neither source is switched on.</summary>
-    /// <returns>The options, or null.</returns>
-    public static HybridDraftOptions? FromEnvironment()
+    /// <summary>The options a speculative round uses when the caller passed none (#2294): the suffix source ON (it measured neutral on prose and JSON, up to 1.58x on copy-heavy output), the forced source as the environment says.
+    /// Null when <c>DOTLLM_SPEC_SAM=0</c> switched the suffix source off and the forced source is off too.</summary>
+    /// <returns>The options, or null when no source is on.</returns>
+    public static HybridDraftOptions? Default() => Default(Environment.GetEnvironmentVariable);
+
+    /// <summary><see cref="Default()"/> against an explicit environment reader (so tests need not mutate the process environment).</summary>
+    /// <param name="env">Reads an environment variable by name.</param>
+    /// <returns>The options, or null when no source is on.</returns>
+    public static HybridDraftOptions? Default(Func<string, string?> env)
     {
-        bool forced = Flag(ForcedEnvVar), suffix = Flag(SuffixEnvVar);
+        bool forced = Flag(env, ForcedEnvVar), suffix = !Off(env, SuffixEnvVar);
         if (!forced && !suffix) return null;
         return new HybridDraftOptions(forced, suffix,
-            Math.Max(1, IntVar(MinMatchEnvVar, DefaultMinSuffixMatch)),
-            Math.Max(1, IntVar(MinForcedEnvVar, DefaultMinForcedRun)),
-            Math.Clamp(IntVar(WindowEnvVar, 0), 0, MaxWindow));
+            Math.Max(1, IntVar(env, MinMatchEnvVar, DefaultMinSuffixMatch)),
+            Math.Max(1, IntVar(env, MinForcedEnvVar, DefaultMinForcedRun)),
+            Math.Clamp(IntVar(env, WindowEnvVar, 0), 0, MaxWindow));
     }
 
-    private static bool Flag(string name) => Environment.GetEnvironmentVariable(name) is "1" or "true" or "TRUE" or "on";
+    /// <summary>True when the environment explicitly asks for a source (<c>DOTLLM_SPEC_FORCED=1</c> or <c>DOTLLM_SPEC_SAM=1</c>): such a request may speculate on its own
+    /// (greedy verify loop) where no MTP round or prompt lookup runs. Plain default-on SAM does not: it only joins speculation that is already running.</summary>
+    /// <returns>True when a source was asked for by name.</returns>
+    public static bool ExplicitlyRequested() => Flag(Environment.GetEnvironmentVariable, ForcedEnvVar) || Flag(Environment.GetEnvironmentVariable, SuffixEnvVar);
 
-    private static int IntVar(string name, int fallback)
-        => int.TryParse(Environment.GetEnvironmentVariable(name), out int v) ? v : fallback;
+    /// <summary>The options the environment explicitly asks for, or null when it names neither source. Callers deciding whether to bypass a speculation-free path (the server scheduler) use this.</summary>
+    /// <returns>The options, or null.</returns>
+    public static HybridDraftOptions? FromEnvironment() => ExplicitlyRequested() ? Default() : null;
+
+    private static bool Off(Func<string, string?> env, string name) => env(name) is "0" or "false" or "FALSE" or "off" or "OFF";
+
+    private static bool Flag(Func<string, string?> env, string name) => env(name) is "1" or "true" or "TRUE" or "on";
+
+    private static int IntVar(Func<string, string?> env, string name, int fallback)
+        => int.TryParse(env(name), out int v) ? v : fallback;
 }
 
 /// <summary>
