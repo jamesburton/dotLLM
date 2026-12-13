@@ -39,6 +39,7 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
     private int _currentSeqLen;
     private int _logitsCurrentRows;
     private bool _disposed;
+    private readonly bool _externalStageScratch;   // #2349: the GDN / attention buffers are views its owner sets (qwen4exp's Q4StageArena)
 
     public long AllocatedBytes { get; private set; }
 
@@ -120,6 +121,7 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
     /// <see cref="CudaMoeFfn"/> grouped GEMV. Keep <see langword="false"/> on any consumer-class
     /// GPU — the full-expert F32 scratch alone exceeds 12 GiB cards.
     /// </param>
+    /// <param name="externalStageScratch">The owner points the GDN and attention buffers into its own memory (#2349); this object then never allocates or frees them.</param>
     public CudaQwen3MoeHybridForwardState(
         int hiddenSize,
         int vocabSize,
@@ -132,8 +134,10 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
         int dState,
         int moeNumExperts,
         int moeIntermediate,
-        bool allocFullExpertDequantScratch = false)
+        bool allocFullExpertDequantScratch = false,
+        bool externalStageScratch = false)
     {
+        _externalStageScratch = externalStageScratch;
         _hiddenSize = hiddenSize;
         _vocabSize = vocabSize;
         _qElems = qElems;
@@ -225,7 +229,16 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
         HiddenState = AllocDevice((long)cap * _hiddenSize * sizeof(float));
         Residual = AllocDevice((long)cap * _hiddenSize * sizeof(float));
         NormOutput = AllocDevice((long)cap * _hiddenSize * sizeof(float));
+        TokenIdsDevice = AllocDevice((long)cap * sizeof(int));
+        PositionsDevice = AllocDevice((long)cap * sizeof(int));
+        if (!_externalStageScratch) AllocateStageBuffers(cap);
 
+        SequenceBytes = SequenceBytesAt(cap);
+        _currentSeqLen = cap;
+    }
+
+    private void AllocateStageBuffers(int cap)
+    {
         GdnConvInput = AllocDevice((long)(_dConv - 1 + cap) * _convDim * sizeof(float));
         GdnQkvBuf = AllocDevice((long)cap * _convDim * sizeof(float));
         GdnZBuf = AllocDevice((long)cap * _gdnVDim * sizeof(float));
@@ -242,12 +255,6 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
         KScratch = AllocDevice((long)cap * _kvElems * sizeof(float));
         VScratch = AllocDevice((long)cap * _kvElems * sizeof(float));
         AttnOutput = AllocDevice((long)cap * _qElems * sizeof(float));
-
-        TokenIdsDevice = AllocDevice((long)cap * sizeof(int));
-        PositionsDevice = AllocDevice((long)cap * sizeof(int));
-
-        SequenceBytes = SequenceBytesAt(cap);
-        _currentSeqLen = cap;
     }
 
     /// <summary>Device bytes of the per-token sequence buffers currently held.</summary>
@@ -258,6 +265,7 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
     {
         long cap = seqLen <= 0 ? 0 : RoundUpCapacity(seqLen);
         long f = sizeof(float);
+        if (_externalStageScratch) return cap * _hiddenSize * f * 3 + cap * sizeof(int) * 2;
         return cap * _hiddenSize * f * 3
                + (_dConv - 1 + cap) * _convDim * f + cap * _convDim * f + cap * _gdnVDim * f + cap * _gdnHeads * f * 2 + cap * _gdnKDim * f * 2 + cap * _gdnVDim * f * 3
                + cap * 2 * _qElems * f + cap * _qElems * f * 3 + cap * _kvElems * f * 2
@@ -307,6 +315,9 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
         FreeIfNonZero(ref HiddenState);
         FreeIfNonZero(ref Residual);
         FreeIfNonZero(ref NormOutput);
+        FreeIfNonZero(ref TokenIdsDevice);
+        FreeIfNonZero(ref PositionsDevice);
+        if (_externalStageScratch) return;   // views: their owner clears them
         FreeIfNonZero(ref GdnConvInput);
         FreeIfNonZero(ref GdnQkvBuf);
         FreeIfNonZero(ref GdnZBuf);
@@ -322,8 +333,6 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
         FreeIfNonZero(ref KScratch);
         FreeIfNonZero(ref VScratch);
         FreeIfNonZero(ref AttnOutput);
-        FreeIfNonZero(ref TokenIdsDevice);
-        FreeIfNonZero(ref PositionsDevice);
     }
 
     private void FreeMoeScratch()

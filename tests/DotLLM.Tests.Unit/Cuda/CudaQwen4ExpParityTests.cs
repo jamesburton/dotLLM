@@ -579,9 +579,10 @@ public sealed class CudaQwen4ExpParityTests
                 decodeMs = sw.Elapsed.TotalMilliseconds / steps;
             }
             var q4 = cuda.Q4!;
-            bytes[precision] = [q4.XnBytes, q4.MixBytes, q4.LowBytes, q4.GainsBytes, q4.IqBytes, q4.IkBytes];
+            long Bytes(Q4Buf b) => cuda.Q4Arena![b].Bytes;
+            bytes[precision] = [Bytes(Q4Buf.Xn), Bytes(Q4Buf.Mix), Bytes(Q4Buf.Low), q4.GainsBytes, Bytes(Q4Buf.Iq), Bytes(Q4Buf.Ik)];
             _out.WriteLine($"[{precision}] prefill T={T}: {prefillMs:F2} ms ({T / prefillMs * 1000:F0} tok/s); decode: {decodeMs:F3} ms/token ({1000 / decodeMs:F0} tok/s); " +
-                           $"scratch Xn {q4.XnBytes:N0} Mix {q4.MixBytes:N0} Low {q4.LowBytes:N0} Gains {q4.GainsBytes:N0} Iq {q4.IqBytes:N0} Ik {q4.IkBytes:N0} B");
+                           $"scratch Xn {Bytes(Q4Buf.Xn):N0} Mix {Bytes(Q4Buf.Mix):N0} Low {Bytes(Q4Buf.Low):N0} Gains {q4.GainsBytes:N0} Iq {Bytes(Q4Buf.Iq):N0} Ik {Bytes(Q4Buf.Ik):N0} B");
         }
         string[] names = ["Xn", "Mix", "Low", "Gains", "Iq", "Ik"];
         for (int i = 0; i < names.Length; i++)
