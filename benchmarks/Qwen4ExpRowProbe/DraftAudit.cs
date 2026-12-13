@@ -21,7 +21,10 @@ internal static class DraftAudit
         ("chat", "<|im_start|>user\nWrite a short Python function that parses an ISO-8601 date string and returns the day of the week, then explain each line.<|im_end|>\n<|im_start|>assistant\n"),
     };
 
-    public static void Run(VulkanQwen4ExpTransformerModel model, ITokenizer tok, string label, int[] ids, int n, int k, string dir, int vocab, StringBuilder o)
+    /// <summary>M2 trace: draft through ForwardMtp (full row) and record top-1 probability + margin per draft.</summary>
+    public static bool Confidence { get; set; }
+
+    public static unsafe void Run(VulkanQwen4ExpTransformerModel model, ITokenizer tok, string label, int[] ids, int n, int k, string dir, int vocab, StringBuilder o)
     {
         Directory.CreateDirectory(dir);
         int cap = Math.Min(ids.Length + n + 16, model.DenseContextLimit);
@@ -40,6 +43,7 @@ internal static class DraftAudit
         var gen = new List<int> { IndexOfMax(last) };
         var buf = new int[k + 1];
         var drafts = new int[k];
+        var pTop = new double[k]; var margin = new double[k];
         var tsv = new StringBuilder();
         int rounds = 0, steps = 0, acc = 0;
         var t0 = Stopwatch.GetTimestamp();
@@ -49,10 +53,25 @@ internal static class DraftAudit
             int kk = Math.Min(k, n - gen.Count);
             int commitLen = ids.Length + gen.Count;
             int d = gen[^1];
-            for (int i = 0; i < kk; i++) { d = model.ForwardMtpArgMax(st, d, pos + i); drafts[i] = d; }
+            for (int i = 0; i < kk; i++)
+            {
+                if (!Confidence) { d = model.ForwardMtpArgMax(st, d, pos + i); drafts[i] = d; continue; }
+                // #2239 r2 M2: the full draft row -> top-1 probability and the top-1 / top-2 logit margin (same argmax as the device path, lowest id on ties)
+                using var lg = model.ForwardMtp(st, d, pos + i);
+                var row = new ReadOnlySpan<float>((void*)lg.DataPointer, vocab);
+                int b = 0; for (int j = 1; j < row.Length; j++) if (row[j] > row[b]) b = j;
+                float m1 = row[b], m2 = float.NegativeInfinity; double z = 0;
+                for (int j = 0; j < row.Length; j++) { if (j != b && row[j] > m2) m2 = row[j]; z += Math.Exp(row[j] - m1); }
+                d = b; drafts[i] = d; pTop[i] = 1.0 / z; margin[i] = m1 - m2;
+            }
             var r = dec.DraftAndVerify(model, kv, st, pipeline, gen, null, pos, vocab, kk, buf, allowZeroDraft: false, adapter: null, externalDrafts: drafts.AsSpan(0, kk));
             int accepted = r.AcceptedCount - 1;   // drafts accepted (the last emitted token is the verify's own)
-            for (int i = 0; i < kk; i++) tsv.Append(commitLen).Append('\t').Append(i).Append('\t').Append(drafts[i]).Append('\t').Append(i < accepted ? 1 : 0).Append('\n');
+            for (int i = 0; i < kk; i++)
+            {
+                tsv.Append(commitLen).Append('\t').Append(i).Append('\t').Append(drafts[i]).Append('\t').Append(i < accepted ? 1 : 0);
+                if (Confidence) tsv.Append('\t').Append(pTop[i].ToString("G6", System.Globalization.CultureInfo.InvariantCulture)).Append('\t').Append(margin[i].ToString("G6", System.Globalization.CultureInfo.InvariantCulture));
+                tsv.Append('\n');
+            }
             rounds++; steps += kk; acc += accepted;
             for (int i = 0; i < r.AcceptedCount && gen.Count < n; i++) gen.Add(buf[i]);
         }

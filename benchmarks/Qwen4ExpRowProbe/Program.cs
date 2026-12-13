@@ -483,6 +483,9 @@ void Exec(string line, StringBuilder o)
             o.AppendLine($"hcap: {idsOut.Count} rows -> {a[1]}");
             break;
         }
+        case "draudconf":   // draudconf 0|1 : #2239 r2 M2 - draudit records the draft top-1 probability and margin
+            DraftAudit.Confidence = a[1] == "1"; o.AppendLine($"draudconf {DraftAudit.Confidence}");
+            break;
         case "b1prep":   // b1prep : build the B1 LM-head probe id tables (#2239 r2)
             o.AppendLine($"b1prep: {model.B1Prepare()}");
             break;
