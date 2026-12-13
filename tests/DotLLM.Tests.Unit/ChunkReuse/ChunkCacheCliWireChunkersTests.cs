@@ -89,7 +89,7 @@ public sealed partial class ChunkCacheCliTests
     [Fact]
     public void ServerWithoutTheWireChunkersField_IsTreatedAsSymbol512Only()
     {
-        // An older server (before lines-512 joined the allow-list) omits the field: only the original chunker is assumed.
+        // A non-conforming server omits the (contract-required) field: only the original chunker is assumed.
         string tree = NewTree();
         using ModelHandle model = OpenModel(_fx.ModelA);
         var requests = new List<string>();

@@ -18,7 +18,7 @@ namespace DotLLM.ChunkCache;
 internal sealed record ServerIdentity(string? ModelId, string? Producer, string? TokenizerId, bool? Supported, long? Entries, long? Bytes,
     long? BudgetBytes, int? MaxChunksPerRequest, IReadOnlyList<string>? WireChunkers = null)
 {
-    /// <summary>What an older server that omits <c>wire_chunkers</c> is assumed to accept: the chunker every v1 server has had since the field existed.</summary>
+    /// <summary>What a server that omits <c>wire_chunkers</c> is assumed to accept. The field is required by contract v1 and every dotLLM server sends it, so such a server is non-conforming: only the original v1 chunker is assumed (fail closed).</summary>
     public static readonly IReadOnlyList<string> LegacyWireChunkers = ["symbol-512"];
 
     /// <summary>
@@ -33,7 +33,7 @@ internal sealed record ServerIdentity(string? ModelId, string? Producer, string?
         if (accepted.Contains(chunkerName, StringComparer.Ordinal)) return;
         string listed = accepted.Count == 0 ? "none" : string.Join(", ", accepted);
         throw new ChunkerUnsupportedException(WireChunkers is null
-            ? $"{serverUrl} does not advertise capabilities.wire_chunkers (an older server), so only {listed} is assumed; chunker '{chunkerName}' is refused. Use a chunker it accepts, or upgrade the server."
+            ? $"{serverUrl} does not advertise capabilities.wire_chunkers (required by chunk-cache v1), so only {listed} is assumed; chunker '{chunkerName}' is refused. Use a chunker it accepts, or a conforming server."
             : $"{serverUrl} does not list chunker '{chunkerName}' in capabilities.wire_chunkers (it lists: {listed}). Use a chunker it lists, or a server that accepts '{chunkerName}'.");
     }
 }

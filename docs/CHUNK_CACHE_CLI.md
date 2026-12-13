@@ -148,9 +148,9 @@ The server also decides which chunkers may go on the wire. Every `--server` verb
 tree selection; the MCP tools `chunkcache_build` and `chunkcache_prewarm` run the same code) reads `wire_chunkers` from `GET /v1/chunk-cache` and refuses a
 wire chunker (`symbol-512`, `lines-512`) that the server does not list: exit 1, code `chunker_unsupported`, before anything is queued or written. Chunkers that
 are not wire-eligible at all (`fixed-512`, `symbol-64`: `build --lab`, local reads) are not judged by the server's list, because nothing of them goes on the
-wire. A server that sends no `wire_chunkers` (older than the `lines-512` allow-list entry; the field has been in every dotLLM response since) is assumed to
+wire. A server that sends no `wire_chunkers` (the field is required by chunk-cache v1 and every dotLLM server sends it, so this is a non-conforming server) is assumed to
 accept `symbol-512` only: the original chunker passes, and `lines-512` is refused with a message that says the field is missing. Refusing is the safe side
-here (an unlisted chunker would be rejected by the server anyway, after the CLI had indexed and cut the whole tree); upgrade the server to use `lines-512`.
+here (an unlisted chunker would be rejected by the server anyway, after the CLI had indexed and cut the whole tree).
 
 ### select
 
