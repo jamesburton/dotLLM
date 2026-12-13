@@ -764,6 +764,8 @@ Unloads one model (`dotllm stop llama3.2:3b`, names as shown by `ps`), every mod
 
 Synthetic prompt of `-p` tokens (tiled from `--seed-prompt`), then `-n` greedy decode steps, repeated `-r` times after one discarded warm-up. Reports prefill and decode tokens per second with
 mean and deviation; `--depth` / `--depth-list` measure decode at deeper context without reloading the model. `--json` prints machine output and `DOTLLM_BENCH_*` variables (below) add logging for A/B work.
+**Prompt source.** The default tiles a short seed text, which collapses MoE expert routing and flatters prefill. `--random-ids` instead builds the prompt as `llama-bench` does (`test_prompt`): BOS first when the vocabulary adds one, then `rand() % n_vocab` from the Windows C runtime's generator (`state = state * 214013 + 2531011`, value `(state >> 16) & 0x7fff`, seed 1, since llama-bench never seeds). The stream runs on through the warm-up and each rep, so with the default one warm-up it matches `llama-bench -p N -n 0` built on Windows; a glibc build draws different ids, and `--depth` is refused. Ids are below 32768 whatever the vocabulary size. The source is recorded as `--random-ids` in the CSV `settings` column, `prompt=random-ids (...)` in `notes`, in the table footer, and as `promptSource` in `--json`; the CSV columns are unchanged and the default rows read as before.
+
 Benchmarks on the same box are affected by clock ramp and contention; compare within one session. Methodology and published numbers: [BENCHMARKS.md](BENCHMARKS.md), [COMPARISONS.md](COMPARISONS.md).
 
 ```text
@@ -798,6 +800,7 @@ dotllm bench QuantFactory/SmolLM-135M-GGUF --device vulkan --depth-list 512,2048
 | `--n-cpu-moe` `<int>` | unset | `DOTLLM_N_CPU_MOE` | MoE CPU/GPU expert offload (llama.cpp --n-cpu-moe equivalent): put the routed experts of the first N layers on the CPU, trading throughput for device memory. Vulkan Qwen3MoeHybrid (#370): CPU expert compute for those layers. CUDA nemotron_h_moe (#1071): those layers' experts are never cached and always computed on the CPU. Unset = none (env fallback DOTLLM_N_CPU_MOE). No-op on the cpu backend. |
 | `--prompt-tokens`, `-p` `<int>` | 512 |  | Synthetic prompt length in tokens (tiled from the seed prompt). Default: 512. |
 | `--quant`, `-q` `<text>` | unset |  | Quantization filter when multiple GGUF files exist (e.g., Q4_K_M, Q8_0). |
+| `--random-ids` | off |  | Prompt of random token ids exactly as llama-bench builds it (BOS first when the vocabulary adds one, then the Windows C runtime's rand() % vocab size from seed 1, one stream across the warm-up and every rep), instead of the tiled seed. Matches a llama-bench built on Windows run as -p N -n 0 with its default warm-up. Random ids route to many more experts than a tiled seed, so MoE prefill is slower and comparable. Not with --depth / --depth-list. |
 | `--reps`, `-r` `<int>` | 5 |  | Measured repetitions (one extra warm-up rep runs first and is discarded). Default: 5. |
 | `--seed-prompt` `<text>` | `The quick brown fox jumps over the lazy dog. ` |  | Seed text tiled to synthesize the prompt. Default: 'The quick brown fox jumps over the lazy dog.' (with a trailing space). |
 | `--threads` `<int>` | 0 |  | Number of CPU threads for inference. 0 = auto/all cores (default). |
@@ -1120,6 +1123,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_CUDA_MMVQ_THREADS` | MMVQ-large block size (threads). MUST equal the compiled MMVQ_LARGE_THREADS in quantized_gemv_mmq.cu. Tunable via DOTLLM_CUDA_MMVQ_THREADS (32-256, multiple of 32; default 128) to sweep occupancy for the decode GEMV - for small... | `CudaKernels.cs` |
 | `DOTLLM_CUDA_MOE_DEVICE_ROUTING` | False keeps decode routing on the host (the device-routed body's reference, #1182; DOTLLM_CUDA_MOE_DEVICE_ROUTING=0). | `CudaMoeFfn.cs` |
 | `DOTLLM_CUDA_MOE_GRAPH` | Captures single-token decode of MoE models into a CUDA graph (#1210). On by default with UseGraphCapture; DOTLLM_CUDA_MOE_GRAPH=0 keeps the eager body (A/B). | `CudaTransformerModel.cs` |
+| `DOTLLM_CUDA_MOE_SPLIT` | GPU/CPU expert split of CPU-expert layers, from DOTLLM_CUDA_MOE_SPLIT: frozen (default), adaptive or fixed. | `MoeSplitCostModel.cs` |
 | `DOTLLM_CUDA_MOE_STREAM` | GPU leg for multi-token calls of CPU-expert layers (#1202); DOTLLM_CUDA_MOE_STREAM=0 keeps them on the CPU. | `CudaTransformerModel.cs` |
 | `DOTLLM_CUDA_MTP_KV` | Environment switch for the MTP head's KV format (issue #1095): f32 stores it in F32, the pre-#1095 layout. It exists only as the reference arm of the acceptance-rate A/B; FP32 storage is not a serving fallback (#1107). | `CudaQwen3HybridDenseTransformerModel.cs` |
 | `DOTLLM_CUDA_PINNED_UPLOAD` | Environment variable that, when 1, opts in to the pinned staged upload. | `CudaWeightUploadStaging.cs` |
@@ -1179,7 +1183,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_MTP_HEAD_EXPERTS` | Env var placing the head's routed experts: auto (default: the device when they fit next to the trunk, else the CPU leg), gpu or cpu. | `CudaQwen3MoeHybridTransformerModel.Qwen4ExpMtp.cs` |
 | `DOTLLM_NVFP4_DECODE_GEMV` | Which NVFP4 decode GEMV UseNvfp4Dp4a picks (#1061). Environment variable DOTLLM_NVFP4_DECODE_GEMV=auto\|dp4a\|f32; anything else is Nvfp4DecodeGemv.Auto. | `CudaKernels.cs` |
 | `DOTLLM_PROFILE_LAUNCH` | Launch-ceiling profiling (env DOTLLM_PROFILE_LAUNCH=1). Measures CPU-side kernel-dispatch time (queue all launches, no GPU wait) vs the full forward including the single _stream.Synchronize(). Zero-cost when the env var is unset. | `CudaTransformerModel.cs` |
-| `DOTLLM_Q4E_CUDA_CHUNK` | Rows per internal chunk of a forward (bounds the 4-stream scratch: 2 x rows x streams x hidden x 4 B). DOTLLM_Q4E_CUDA_CHUNK overrides. | `CudaQwen3MoeHybridTransformerModel.Qwen4Exp.cs` |
+| `DOTLLM_Q4E_CUDA_CHUNK` | Rows per internal chunk set by DOTLLM_Q4E_CUDA_CHUNK (0 = unset: the chunk is the largest of 2048..128 rows whose every buffer could be allocated, PrefillScratchPlanner). An explicit value is used as given and refused loudly by... | `CudaQwen3MoeHybridTransformerModel.Qwen4Exp.cs` |
 | `DOTLLM_Q4E_CUDA_PRECISION` | The environment variable. | `CudaQwen4ExpWeights.cs` |
 | `DOTLLM_Q4E_CUDA_VERBOSE` | (not described in source) | `CudaQwen3MoeHybridTransformerModel.Qwen4ExpMtp.cs` |
 

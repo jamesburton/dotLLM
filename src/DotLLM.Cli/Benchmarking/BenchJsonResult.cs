@@ -49,6 +49,9 @@ public sealed class BenchJsonResult
     /// <summary>Point-in-time runtime version / commit (results.csv runtime_version).</summary>
     public required string Commit { get; init; }
 
+    /// <summary>Where the prompt ids came from (#2348): <c>tiled-seed</c> (default) or <c>random-ids</c> (<c>--random-ids</c>, llama-bench's).</summary>
+    public string? PromptSource { get; init; }
+
     /// <summary>Model load wall time, milliseconds (excluded from reps).</summary>
     public double LoadMs { get; init; }
 

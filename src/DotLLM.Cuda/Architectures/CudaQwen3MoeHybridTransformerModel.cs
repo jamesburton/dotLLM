@@ -117,6 +117,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     // disposed in Dispose(). Sized once for (numExperts, topK, intermediate, hidden).
     private readonly CudaMoeScratch _moeScratch;
 
+    /// <summary>Test seam: frees the row-dependent forward scratch so that the next forward has to grow it again.</summary>
+    internal void ReleaseRowScratchForTest() { _context.MakeCurrent(); _stream.Synchronize(); _state.ReleaseScratch(); _moeScratch.ReleaseScratch(); }
+
     // Per-attention-layer F16 KV cache. Sized lazily on first kvCache-enabled Forward
     // call from kvCache.MaxLength. Slot index per absolute layer comes from
     // _kvSlotForLayer; non-attention layers map to -1. Each entry is a device F16
@@ -325,14 +328,20 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     {
         if (maxLength <= _f16CacheMaxSeqLen) return true;
         long newBytes = (long)maxLength * KvRowBytes(Config.NumKvHeads * Config.HeadDim) * 2L * _attentionLayerCount;
-        return DeviceMemoryBudget.Fits(QueryFreeDeviceBytes(), newBytes, VramReserveBytes);
+        if (_q4 is null || Q4Scratch.Busy) return DeviceMemoryBudget.Fits(QueryFreeDeviceBytes(), newBytes, VramReserveBytes);
+        // Asked even when the new storage fits as things stand: after a decode (or a yield) the scratch is small, and K/V that took the rest would leave the next prompt no chunk at all.
+        // #2292: the prefill scratch fills what the first long forward found free, so a growth asks it to make room: the scratch is re-allocated around the new storage, at a smaller chunk if need be.
+        int tokens = _q4KvTokens;
+        _q4KvTokens = maxLength;
+        if (Q4Scratch.TryMakeRoom(() => DeviceMemoryBudget.Fits(QueryFreeDeviceBytes(), newBytes, VramReserveBytes) ? CudaAdmission.Hold(newBytes) : null)) return true;
+        _q4KvTokens = tokens;
+        return false;
     }
 
     private long QueryFreeDeviceBytes()
     {
         _context.MakeCurrent();
-        CudaDriverApi.cuMemGetInfo_v2(out nuint free, out _).ThrowOnError();
-        return (long)free;
+        return CudaAdmission.QueryFreeBytes() ?? 0;
     }
 
     private CudaQwen3MoeHybridTransformerModel(
@@ -1654,6 +1663,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     private void GemmGdnGateBf16(nint weightBf16, nint x, nint y, int m, int k, int seqLen)
     {
         long elems = (long)m * k;
+        EnsureGateWidenScratch(elems);
+        nint streamH = _stream.Handle;
+        _kernels.LaunchDequantToF32(weightBf16, QuantizationType.BF16, _gateWidenScratch, checked((int)elems), streamH);
+        CudaGemm.LinearF32(_cublas.Handle, x, _gateWidenScratch, y, seqLen, k, m, streamH);
+    }
+
+    private void EnsureGateWidenScratch(long elems)
+    {
         if (elems > _gateWidenScratchElems)
         {
             FreeIfNonZero(ref _gateWidenScratch);
@@ -1666,9 +1683,6 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
                 $"[dotLLM.Cuda] GDN gates are stored BF16 (DOTLLM_CUDA_GDN_GATE_BF16_NARROW=1) and widened per call into an F32 scratch: {elems * sizeof(float):N0} bytes " +
                 $"({elems:N0} elements, grow-only, one gate at a time) (issue #2089).");
         }
-        nint streamH = _stream.Handle;
-        _kernels.LaunchDequantToF32(weightBf16, QuantizationType.BF16, _gateWidenScratch, checked((int)elems), streamH);
-        CudaGemm.LinearF32(_cublas.Handle, x, _gateWidenScratch, y, seqLen, k, m, streamH);
     }
 
     /// <summary>Allocates a device F32 buffer and copies a managed <c>float[]</c> into it.</summary>
@@ -2756,6 +2770,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         while (grown < needed) grown *= 2;
 
         FreeIfNonZero(ref _f16KvWriteStaging);
+        _f16KvWriteStagingElems = 0;
         _f16KvWriteStaging = AllocDevice(grown * sizeof(ushort));
         _f16KvWriteStagingElems = grown;
     }
@@ -3144,6 +3159,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     private int _sharedScratchSI;
     private int _sharedScratchHidden;
 
+    private void FreeSharedExpertScratch()
+    {
+        FreeIfNonZero(ref _sharedGateBuf);
+        FreeIfNonZero(ref _sharedUpBuf);
+        FreeIfNonZero(ref _sharedSiluBuf);
+        FreeIfNonZero(ref _sharedDownBuf);
+        FreeIfNonZero(ref _sharedScaleBuf);
+        _sharedScratchSeqLen = 0;
+    }
+
     private void EnsureSharedExpertScratch(int seqLen, int hiddenSize, int sI)
     {
         if (seqLen <= _sharedScratchSeqLen
@@ -3151,11 +3176,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             && hiddenSize == _sharedScratchHidden)
             return;
 
-        FreeIfNonZero(ref _sharedGateBuf);
-        FreeIfNonZero(ref _sharedUpBuf);
-        FreeIfNonZero(ref _sharedSiluBuf);
-        FreeIfNonZero(ref _sharedDownBuf);
-        FreeIfNonZero(ref _sharedScaleBuf);
+        FreeSharedExpertScratch();
 
         int cap = (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Max(seqLen, 1));
         _sharedGateBuf = AllocDevice((long)cap * sI * sizeof(float));
@@ -3301,6 +3322,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     {
         if (halfs <= _activF16InScratchElems) return;
         FreeIfNonZero(ref _activF16InScratch);
+        _activF16InScratchElems = 0;
         _activF16InScratch = AllocDevice(halfs * sizeof(ushort));
         _activF16InScratchElems = halfs;
     }
@@ -3309,6 +3331,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     {
         if (halfs <= _activF16OutScratchElems) return;
         FreeIfNonZero(ref _activF16OutScratch);
+        _activF16OutScratchElems = 0;
         _activF16OutScratch = AllocDevice(halfs * sizeof(ushort));
         _activF16OutScratchElems = halfs;
     }
@@ -3344,15 +3367,17 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// </summary>
     /// <param name="bytes">Bytes about to be allocated.</param>
     /// <param name="what">What they are for, for the error message.</param>
+    /// <param name="releasedBytes">Bytes the caller frees before it allocates; they count as free.</param>
     /// <exception cref="DeviceMemoryAdmissionException">The allocation does not fit.</exception>
-    private void AdmitDeviceGrowth(long bytes, string what)
+    private void AdmitDeviceGrowth(long bytes, string what, long releasedBytes = 0)
     {
-        _context.MakeCurrent();
-        CudaDriverApi.cuMemGetInfo_v2(out nuint free, out _).ThrowOnError();
-        if (DeviceMemoryBudget.Fits((long)free, bytes, VramReserveBytes)) return;
-        string message = DeviceMemoryBudget.DescribeRefusal(what, bytes, (long)free, VramReserveBytes);
-        Console.Error.WriteLine($"[dotllm] ERROR: {message}");
-        throw new DeviceMemoryAdmissionException(message);
+        long free = QueryFreeDeviceBytes() + releasedBytes;
+        if (DeviceMemoryBudget.Fits(free, bytes, VramReserveBytes)) return;
+        // #2292: between forwards the qwen4exp scratch is the lowest-priority consumer: K/V growth, a checkpoint or an MTP head takes its memory, and the next forward re-allocates what then fits.
+        if (_q4Scratch?.Yield() == true && DeviceMemoryBudget.Fits(free = QueryFreeDeviceBytes() + releasedBytes, bytes, VramReserveBytes)) return;
+        string message = DeviceMemoryBudget.DescribeRefusal(what, bytes, free, VramReserveBytes);
+        if (_q4Scratch?.Busy != true) Console.Error.WriteLine($"[dotllm] ERROR: {message}");   // a step-down attempt is not an error; a refusal that ends the forward is thrown either way
+        throw new DeviceMemoryAdmissionException(message, bytes, free, VramReserveBytes);
     }
 
     /// <summary>

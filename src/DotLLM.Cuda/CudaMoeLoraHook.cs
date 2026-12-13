@@ -392,6 +392,14 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         if (rows > 0) EnsureTmp(TmpBytes(rows));
     }
 
+    /// <summary>Frees the stage-1 tmp (#2292); the next <see cref="ReserveTmp"/> allocates again. The stream must be idle.</summary>
+    internal void ReleaseTmp()
+    {
+        if (_tmp != 0) CudaDriverApi.cuMemFree_v2(_tmp);
+        _tmp = 0;
+        _tmpBytes = 0;
+    }
+
     private void EnsureTmp(long bytes)
     {
         if (_tmp != 0 && _tmpBytes >= bytes) return;
