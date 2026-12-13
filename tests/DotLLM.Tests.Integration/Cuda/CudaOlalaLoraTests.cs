@@ -402,7 +402,7 @@ public sealed class CudaOlalaLoraTests
 
     /// <summary>
     /// The model-owned SSM and K/V state is bound to the adapter (or the base model) that advanced it, as on the CPU and Vulkan hosts: continuing at position &gt; 0 under a different adapter or none throws
-    /// <see cref="LoraStateConflictException"/> and leaves the state untouched (the owner continues bit-identically to a one-shot run); position 0 under another adapter is a fresh sequence. The control
+    /// <see cref="InvalidOperationException"/> (RecurrentAdapterBinding) and leaves the state untouched (the owner continues bit-identically to a one-shot run); position 0 under another adapter is a fresh sequence. The control
     /// (<see cref="CudaOlalaLoraMutant.NoOwnershipGuard"/>) lets the same foreign continuation through, so the refusals come from the binding.
     /// </summary>
     [SkippableFact]
@@ -423,7 +423,7 @@ public sealed class CudaOlalaLoraTests
         float[] lastOneShot = oneShot[((c.Ids.Length - 1) * c.Vocab)..];
 
         Prefill(a, head);
-        void Refused(Action act) { var ex = Assert.Throws<LoraStateConflictException>(act); Assert.Contains("cannot be continued", ex.Message); }
+        void Refused(Action act) { var ex = Assert.Throws<InvalidOperationException>(act); Assert.Contains("cannot be continued under", ex.Message); Assert.Contains("must never be reused by another adapter", ex.Message); }   // RecurrentAdapterBinding throws a plain InvalidOperationException
         Refused(() => Cont(null));
         Refused(() => Cont(b));
         float[] cont = Cont(a);   // the refusals changed nothing: the owner continues and matches the one-shot run
