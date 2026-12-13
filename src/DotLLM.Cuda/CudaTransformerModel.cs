@@ -242,8 +242,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     private void ApplyLoraHighPrecision(int layer, string proj, nint x, nint y, int rows)
     {
         if (_currentAdapter is null || _cudaLora is null) return;
-        if (!_cudaLora.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
-        float scale = _cudaLora.Scale;
+        if (!_cudaLora.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim, out int rank, out float scale)) return;
         var mutant = HpLoraMutant;
         if (scale == 0f) return;   // y stays bit-identical to the base run (y + 0 would turn -0 into +0)
         if (mutant == HighPrecisionLoraMutant.SkipOProj && proj == "o_proj" || mutant == HighPrecisionLoraMutant.SkipDownProj && proj == "down_proj") return;
@@ -251,7 +250,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         int passes = mutant == HighPrecisionLoraMutant.ApplyTwice ? 2 : 1;
         for (int p = 0; p < passes; p++)
         {
-            _kernels.LaunchLoraDeltaF16(x, b, a, _loraHpTmp, y, rows, inDim, outDim, _cudaLora.Rank, scale, _stream.Handle, tmpBf16: LoraHpTmpBf16);
+            _kernels.LaunchLoraDeltaF16(x, b, a, _loraHpTmp, y, rows, inDim, outDim, rank, scale, _stream.Handle, tmpBf16: LoraHpTmpBf16);
             HighPrecisionLoraLaunches++;
         }
     }
@@ -786,6 +785,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     private nint _moeStagingOutF32;
     private int _moeStagingCapacityElems;
     private CudaMoeScratch? _moeScratch;
+
+    /// <summary>Test seam: frees the MoE scratch so that the next forward has to grow it again.</summary>
+    internal void ReleaseRowScratchForTest() { _context.MakeCurrent(); _stream.Synchronize(); _moeScratch?.ReleaseScratch(); }
     // CPU leg for MoE layers whose routed experts stay in the mmap'd GGUF (--cpu-moe / --n-cpu-moe, #1187). Null when
     // every expert is device-resident.
     private CudaMoeHostExperts? _moeHost;
@@ -5284,13 +5286,11 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     {
         if (_cudaLora is null)
             return;
-        if (!_cudaLora.TryGet(layer, proj, out nint aF16, out nint bF16, out int inputDim, out int outputDim))
+        if (!_cudaLora.TryGet(layer, proj, out nint aF16, out nint bF16, out int inputDim, out int outputDim, out int rank, out float scale))
             return;
 
-        int rank = _cudaLora.Rank;
         // No rank cap (#2143): LoraTmp was grown to this adapter's rank when it was staged (EnsureLoraRank).
 
-        float scale = _cudaLora.Scale;
         nint tmp = _state.LoraTmp;  // [seqLen, LoraRankCapacity >= rank] FP16
         nint s = _stream.Handle;
         nint cublasH = _cublas.Handle;

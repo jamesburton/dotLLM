@@ -62,6 +62,8 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
         public string Name => inner.Name;
         public int Rank => inner.Rank;
         public float Alpha => mutant == LoraMutant.HalfScale ? inner.Alpha * 0.5f : inner.Alpha;
+        public int RankFor(in DotLLM.Core.Lora.LoraLayerWeights w) => inner.RankFor(in w);
+        public float ScaleFor(in DotLLM.Core.Lora.LoraLayerWeights w) => mutant == LoraMutant.HalfScale ? inner.ScaleFor(in w) * 0.5f : inner.ScaleFor(in w);
         public IReadOnlyList<string> TargetModules => inner.TargetModules;
         public bool IsCompatible(DotLLM.Core.Models.ModelConfig baseConfig) => inner.IsCompatible(baseConfig);
         public DotLLM.Core.Lora.LoraLayerWeights? GetLayerWeights(int layerIndex, string projName, DotLLM.Core.Lora.LoraRegion region = DotLLM.Core.Lora.LoraRegion.Any)

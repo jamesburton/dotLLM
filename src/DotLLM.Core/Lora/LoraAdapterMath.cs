@@ -12,12 +12,12 @@ public static class LoraAdapterMath
     /// <summary>Rank (the stride of the site's A and B factors).</summary>
     /// <param name="adapter">The adapter.</param>
     /// <param name="site">The site's factor pair.</param>
-    public static int SiteRank(ILoraAdapter adapter, in LoraLayerWeights site) => adapter.Rank;
+    public static int SiteRank(ILoraAdapter adapter, in LoraLayerWeights site) => adapter.RankFor(in site);
 
     /// <summary>The scale <c>s</c> applied to the site's delta <c>B*A</c> (and inside the DoRA norm).</summary>
     /// <param name="adapter">The adapter.</param>
     /// <param name="site">The site's factor pair.</param>
-    public static float SiteScale(ILoraAdapter adapter, in LoraLayerWeights site) => adapter.Alpha / adapter.Rank;
+    public static float SiteScale(ILoraAdapter adapter, in LoraLayerWeights site) => adapter.ScaleFor(in site);
 
     /// <summary>Cache key for per-adapter DoRA state: changes whenever any site's <see cref="SiteScale"/> can (a <see cref="ScaledLoraAdapter"/> weight).</summary>
     /// <param name="adapter">The adapter.</param>

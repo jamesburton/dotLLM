@@ -218,11 +218,7 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
         if (seqLen <= _currentSeqLen) return;
 
         int cap = RoundUpCapacity(seqLen);
-        // #2292: admitted against free device memory (the buffers being replaced count as free): these are F32 and scale with the forward's rows.
-        // Only a real chunk is asked: the constructor's 1-row buffers (and a decode step's) run before any context-bound free-memory reading exists and cost KiB.
-        if (cap > CapacityGranularity)
-            CudaAdmission.EnsureFits($"qwen3-moe-hybrid per-token forward scratch for {cap} rows ({SequenceBytesAt(cap) / Math.Max(1, cap):N0} B/row)", SequenceBytesAt(cap),
-                releasedBytes: SequenceBytes, remedies: "Bound the forward with --prefill-chunk-size (e.g. 512), or free GPU memory");
+        // No admission here: the Qwen3.5-MoE forward calls this after it has advanced its K/V handle. The qwen4exp host sizes it before anything moves and admits it there (#2292).
         FreeSequenceBuffers();
         _currentSeqLen = 0;   // an allocation below may be refused: never claim a capacity that is not there
 

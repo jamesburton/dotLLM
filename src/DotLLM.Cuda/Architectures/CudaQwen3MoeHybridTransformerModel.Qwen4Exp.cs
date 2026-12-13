@@ -561,6 +561,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         have = need;
     }
 
+    /// <summary>
+    /// Admits K/V storage of <paramref name="maxSeqLen"/> rows in place of the current one, whose bytes count as free. Asked before the current one is freed
+    /// (<see cref="EnsureF16KvCache"/> frees first, then asks), so a refusal costs the sequence in it nothing.
+    /// </summary>
+    private void AdmitKvReplacement(int maxSeqLen)
+    {
+        long perRow = KvRowBytes(Config.NumKvHeads * Config.HeadDim) * 2L * _attentionLayerCount;
+        AdmitDeviceGrowth(maxSeqLen * perRow, $"KV cache for {maxSeqLen} tokens", releasedBytes: _f16KCache is null ? 0 : _f16CacheMaxSeqLen * perRow);
+    }
+
     private void Q4EnsureChunkScratch(int rows)
     {
         var q4 = _q4!;
@@ -626,10 +636,19 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                         "restored from CheckpointRecurrentState (RestoreRecurrentState) so the indexer's partial block follows it.");
         }
 
+        // The K/V storage holds one sequence, the last handle's. Another handle takes it over only once this forward is certain to run (below), so a refusal leaves the old sequence usable.
+        bool takeOver = kvCache is not null && !ReferenceEquals(kvCache, _lastForwardKvCache);
+        if (takeOver && positions[0] != 0)
+            throw new InvalidOperationException($"Qwen4Exp CUDA: this KV handle's rows are not in the model's K/V storage (it holds one sequence, and another handle has used it since), so it cannot continue at position {positions[0]}; start again at position 0.");
         if (kvCache is CudaHybridKvCacheHandle handle)
         {
-            _f16CacheCurrentLength = HybridKvLengthBookkeeping.SyncToCommitted(_f16CacheCurrentLength, Span<int>.Empty, handle.CurrentLength);
-            if (!ReferenceEquals(kvCache, _lastForwardKvCache)) { _lastForwardKvCache = kvCache; _f16CacheCurrentLength = 0; }
+            if (!takeOver) _f16CacheCurrentLength = HybridKvLengthBookkeeping.SyncToCommitted(_f16CacheCurrentLength, Span<int>.Empty, handle.CurrentLength);
+            else if (_f16KCache is null || kvCache.MaxLength > _f16CacheMaxSeqLen)
+            {
+                AdmitKvReplacement(kvCache.MaxLength);   // throws with the old rows untouched
+                _lastForwardKvCache = null;   // from here on they are gone: their handle must not continue
+                _f16CacheCurrentLength = 0;
+            }
             EnsureF16KvCache(kvCache.MaxLength, Config.NumKvHeads, Config.HeadDim);
         }
         else
@@ -651,7 +670,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         if (Q4Mutation == Q4Mutant.PrepareAfterStateChange) ResetSequenceState();
         int chunk = Q4Scratch.Prepare(T, lastTokenLogitsOnly ? 1 : T, Q4ChunkRows);
         using var inUse = Q4Scratch.Use();
-        using var late = CudaAdmission.HookAllocations(CountLateAllocation);
+        using var late = CountLateAllocations();
+        if (takeOver) { _lastForwardKvCache = kvCache; _f16CacheCurrentLength = 0; }
 
         // A forward at position 0 starts a new sequence whether or not a KV handle is supplied (the CPU host resets with a cache too, #1789): drop the model-owned GDN + conv,
         // indexer and n-gram state first (#1786).

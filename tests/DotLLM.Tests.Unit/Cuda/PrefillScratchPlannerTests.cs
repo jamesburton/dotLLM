@@ -135,10 +135,10 @@ public sealed class PrefillScratchPlannerTests
         Assert.Equal(expected, c.Planner.ChosenRows);
         if (expected < 2048)
         {
-            // maximal: twice the chunk does not fit this card beside the streaming ring (a pinned chunk gets the ring's memory as a last resort, or is refused)
+            // maximal: twice the chunk does not fit this card beside the streaming ring, and pinning it is refused without taking the ring's memory
             var twice = Card.New(freeMiB);
-            try { twice.Forward(expected * 2, pinned: expected * 2); } catch (DeviceMemoryAdmissionException) { }
-            Assert.True(twice.RingOff);
+            Assert.Throws<DeviceMemoryAdmissionException>(() => twice.Forward(expected * 2, pinned: expected * 2));
+            Assert.False(twice.RingOff);
             Assert.False(c.RingOff);
         }
     }
