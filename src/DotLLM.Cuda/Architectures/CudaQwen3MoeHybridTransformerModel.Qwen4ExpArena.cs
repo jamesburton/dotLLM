@@ -12,7 +12,20 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     internal Q4StageArena? Q4Arena => _q4Arena;
 
     /// <summary>Test seam: which buffers share memory. A change takes effect at the next forward.</summary>
-    internal Q4ArenaSharing Q4Sharing { get; set; } = Q4StageArena.Default;
+    internal Q4ArenaSharing Q4Sharing { get; set; } = s_q4Sharing;
+
+    /// <summary>
+    /// <c>DOTLLM_Q4E_CUDA_ARENA</c> = <c>none</c> / <c>moe</c> / <c>mixers</c> / <c>stages</c> / <c>within</c> (default): how much of the stage arena is shared. A diagnostic switch
+    /// (#2349): every level gives the same logits, and <c>none</c> costs about 3.6x the row scratch.
+    /// </summary>
+    private static readonly Q4ArenaSharing s_q4Sharing = Environment.GetEnvironmentVariable("DOTLLM_Q4E_CUDA_ARENA")?.Trim().ToLowerInvariant() switch
+    {
+        "none" => Q4ArenaSharing.None,
+        "moe" => Q4ArenaSharing.MoeWithTokenMixers,
+        "mixers" => Q4ArenaSharing.TokenMixers,
+        "stages" => Q4ArenaSharing.Stages,
+        _ => Q4StageArena.Default,
+    };
 
     /// <summary>Test seam: a deliberate sharing mistake (none in production).</summary>
     internal Q4ArenaMutant Q4ArenaMutation { get; set; }
