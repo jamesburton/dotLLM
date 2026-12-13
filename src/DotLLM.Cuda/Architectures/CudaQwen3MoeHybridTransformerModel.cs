@@ -3103,8 +3103,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // 2. gate proj + up proj (F32 GEMMs).
         if (moe.SharedRaw)
         {
-            Gemm(moe.SharedGateDevice[0], moe.SharedGateQt, sharedInput, _sharedGateBuf, sI, hiddenSize, seqLen);   // #2184: raw blocks, read in place
-            Gemm(moe.SharedUpDevice[0], moe.SharedUpQt, sharedInput, _sharedUpBuf, sI, hiddenSize, seqLen);
+            SharedGemm(moe.SharedGateDevice[0], moe.SharedGateQt, sharedInput, _sharedGateBuf, sI, hiddenSize, seqLen);   // #2184: raw blocks, read in place
+            SharedGemm(moe.SharedUpDevice[0], moe.SharedUpQt, sharedInput, _sharedUpBuf, sI, hiddenSize, seqLen);
         }
         else
         {
@@ -3121,7 +3121,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             sI, seqLen, streamH);
 
         // 4. down proj into a dedicated buffer, then sum into outF32.
-        if (moe.SharedRaw) Gemm(moe.SharedDownDevice[0], moe.SharedDownQt, _sharedSiluBuf, _sharedDownBuf, hiddenSize, sI, seqLen);
+        if (moe.SharedRaw) SharedGemm(moe.SharedDownDevice[0], moe.SharedDownQt, _sharedSiluBuf, _sharedDownBuf, hiddenSize, sI, seqLen);
         else
         CudaGemm.LinearF32(_cublas.Handle, _sharedSiluBuf, moe.SharedDownDevice[0],
             _sharedDownBuf, seqLen, sI, hiddenSize, streamH);
@@ -3204,6 +3204,31 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     // ──────────────────────────────────────────────────────────────────────
     //  Gemm dispatcher — quantised-direct GEMV (decode) / HGEMM-after-F16-dequant (prefill)
     // ──────────────────────────────────────────────────────────────────────
+
+    /// <summary><c>DOTLLM_CUDA_SHARED_MMQ=0</c>: the shared expert's multi-row projections take <see cref="Gemm"/>'s dequant-to-F16 path again (A/B, #2292).</summary>
+    internal static bool DisableSharedMmq { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_CUDA_SHARED_MMQ") == "0";
+
+    /// <summary>
+    /// A shared-expert projection (#2292): multi-row calls with a type the in-place MMQ covers (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS; K % 256 == 0) read the
+    /// blocks in place, the activations quantized to q8 into the F16 activation scratch (rows x 1.125 K bytes, under the rows x 2 K the dequant path
+    /// stages there) instead of dequantizing the matrix to the F16 weight scratch (rule 2). Everything else is <see cref="Gemm"/>. Counted per path.
+    /// </summary>
+    private void SharedGemm(nint weight, QuantizationType qt, nint x, nint y, int m, int k, int rows)
+    {
+        if (rows > 1 && qt != QuantizationType.F32 && qt != QuantizationType.F16)
+        {
+            if (!DisableSharedMmq && k % 256 == 0 && _kernels.HasMoeMmq(qt))
+            {
+                EnsureActivF16InScratch((CudaKernels.MmqSingleScratchBytes(rows, k) + 1) / 2);
+                _kernels.LaunchMmqSingle(qt, weight, x, y, m, k, rows, _activF16InScratch, _stream.Handle);
+                CudaMoeFfn.CountProjection(qt, CudaMoeFfn.ProjectionPath.InPlace);
+                return;
+            }
+            CudaMoeFfn.CountProjection(qt, CudaMoeFfn.ProjectionPath.Widen);
+        }
+        else if (rows == 1 && qt != QuantizationType.F32) CudaMoeFfn.CountProjection(qt, CudaMoeFfn.ProjectionPath.Gemv);
+        Gemm(weight, qt, x, y, m, k, rows);
+    }
 
     /// <summary>
     /// Per-layer F32-in / F32-out projection dispatcher. Routes through the smallest-VRAM

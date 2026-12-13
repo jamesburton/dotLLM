@@ -16,6 +16,7 @@
 //   Q5_K  same with a fifth bit from qh,  q in 0..31
 //   Q6_K  w = d*sc_s*(q - 32), q in 0..63, 16 sub-blocks of 16, int8 sc   -> staged as the signed value q - 32
 //   IQ4_XS w = d*(ls_j - 32)*kvalues_iq4nl[q], 8 sub-blocks of 32           -> staged as the signed table value
+//   Q8_0  w = d_j*q, q int8, blocks of 32 (8 per 256-value step; K % 256 == 0)
 // so per 32 elements:  sum w*x = S16a*(dot16a) + S16b*(dot16b) - MIN32 * sum(x),  with sum(x) = dx * sum(qx) exact in int.
 //
 // Activation meta per 32 values is { half dx, int16 sum(qx) } in one 32-bit word: the integer sum is exact and cannot overflow F16 the way a
@@ -39,6 +40,7 @@
 #define MQT_Q5_K 1
 #define MQT_Q6_K 2
 #define MQT_IQ4_XS 3
+#define MQT_Q8_0 4       // 8 blocks of 34 bytes (f16 d + 32 int8) per 256 values
 
 struct MoeMmqGroup
 {
@@ -115,6 +117,7 @@ __device__ __forceinline__ unsigned mmq_iq4_lut4(unsigned nib4)   // 4 nibbles (
 #define MMQ_MUT_DROP_QH 2       // Q5_K: the fifth bit is dropped
 #define MMQ_MUT_NO_OFFSET 3     // Q6_K: the -32 is not applied (staged as q, not q - 32)
 #define MMQ_MUT_IQ4_SCALE 4     // IQ4_XS: sub-block j uses the scale of sub-block j ^ 1
+#define MMQ_MUT_Q8_SCALE 5      // Q8_0: block j uses the scale of block j ^ 1
 
 // Stages half `h` (elements [128h, 128h + 128)) of super-block `sb` of weight row `wrow` into the row's 64 words and its scales.
 // sc16[16]: scale per 16 values; mn32[8]: min per 32 values (0 for the symmetric types).
@@ -179,6 +182,20 @@ __device__ __forceinline__ void mmq_stage_row(const uint8_t* __restrict__ blk, i
             dst[32 * h + 8 + l / 4] = __vsub4(q1, off);    // + 32 (group 1)
             dst[32 * h + 16 + l / 4] = __vsub4(q2, off);   // + 64 (group 2)
             dst[32 * h + 24 + l / 4] = __vsub4(q3, off);   // + 96 (group 3)
+        }
+    }
+    else if (QT == MQT_Q8_0)
+    {
+        #pragma unroll
+        for (int jj = 0; jj < 4; jj++)
+        {
+            const int ib = 4 * h + jj;
+            const uint8_t* b = blk + 34 * ib;
+            const float d = mmq_f16(blk + 34 * (mut == MMQ_MUT_Q8_SCALE ? (ib ^ 1) : ib));
+            sc16[2 * ib] = sc16[2 * ib + 1] = d;
+            mn32[ib] = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; w++) dst[8 * ib + w] = mmq_u32(b + 2 + 4 * w);
         }
     }
     else   // IQ4_XS
@@ -352,6 +369,8 @@ MOE_MMQ_ENTRY(moe_mmq_q4_k_f32_dp4a, MQT_Q4_K, 144, true)
 MOE_MMQ_ENTRY(moe_mmq_q5_k_f32_dp4a, MQT_Q5_K, 176, true)
 MOE_MMQ_ENTRY(moe_mmq_q6_k_f32_dp4a, MQT_Q6_K, 210, true)
 MOE_MMQ_ENTRY(moe_mmq_iq4_xs_f32_dp4a, MQT_IQ4_XS, 136, true)
+MOE_MMQ_ENTRY(moe_mmq_q8_0_f32, MQT_Q8_0, 272, false)
+MOE_MMQ_ENTRY(moe_mmq_q8_0_f32_dp4a, MQT_Q8_0, 272, true)
 
 // Quantizes F32 rows [rows, k] to q8 per 32 values: xq [rows, k] int8, xmeta [rows, k/32] { half d, int16 sum(q) }. One warp per 32 values.
 // d = amax / 127 and q = rne(x / d) clamped to +-127, as quantize_x_to_q8_1 (the CPU/Vulkan Q8_1 contract, #1499).

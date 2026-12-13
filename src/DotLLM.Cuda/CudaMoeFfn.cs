@@ -456,7 +456,7 @@ public static unsafe class CudaMoeFfn
                     weightQuant: weights.GateProj[e], weightQt: weights.GateProjQuantType,
                     dequantF16: scratch.DequantF16, dequantF32: scratch.DequantF32,
                     gemvInputF16: scratch.GemvInputF16, gemvOutputF16: scratch.GemvOutputF16,
-                    outputF32: scratch.GateBatch, packedQ4Projection: packedQ4Projection);
+                    outputF32: scratch.GateBatch, packedQ4Projection: packedQ4Projection, mmqScratch: scratch);
                 if (weights.GateExpsBiasF32 != 0)
                     kernels.LaunchMoeGateBiasAddF32(
                         scratch.GateBatch, weights.GateExpsBiasF32 + (nint)((long)e * I * sizeof(float)),
@@ -467,7 +467,7 @@ public static unsafe class CudaMoeFfn
                     weightQuant: weights.UpProj[e], weightQt: weights.UpProjQuantType,
                     dequantF16: scratch.DequantF16, dequantF32: scratch.DequantF32,
                     gemvInputF16: scratch.GemvInputF16, gemvOutputF16: scratch.GemvOutputF16,
-                    outputF32: scratch.UpBatch, packedQ4Projection: packedQ4Projection);
+                    outputF32: scratch.UpBatch, packedQ4Projection: packedQ4Projection, mmqScratch: scratch);
                 if (weights.UpExpsBiasF32 != 0)
                     kernels.LaunchMoeGateBiasAddF32(
                         scratch.UpBatch, weights.UpExpsBiasF32 + (nint)((long)e * I * sizeof(float)),
@@ -542,7 +542,7 @@ public static unsafe class CudaMoeFfn
                 weightQuant: weights.DownProj[e], weightQt: weights.DownProjQuantType,
                 dequantF16: scratch.DequantF16, dequantF32: scratch.DequantF32,
                 gemvInputF16: scratch.GemvInputF16, gemvOutputF16: scratch.GemvOutputF16,
-                outputF32: scratch.DownBatch, packedQ4Projection: packedQ4Projection);
+                outputF32: scratch.DownBatch, packedQ4Projection: packedQ4Projection, mmqScratch: scratch);
             // LoRA (#2108): the down delta joins the expert's down GEMM output, from the SwiGLU output rows. With the packed Q4_0 down the rows were divided by a power of two (above), so
             // the delta (which reads the same divided rows) joins BEFORE the multiply back: the scale then applies to base and delta alike, exactly (#2210; the CPU twin is #2124 / #2130).
             if (!DownDeltaAfterRescaleMutant) lora?.Apply(kernels, stream, e, "down_proj", scratch.SiluBatch, scratch.DownBatch, batch);
@@ -800,7 +800,7 @@ public static unsafe class CudaMoeFfn
                 weightF32: gate[e], weightQuant: gate[e], weightQt: weights.GateProjQuantType,
                 dequantF16: scratch.DequantF16, dequantF32: scratch.DequantF32,
                 gemvInputF16: scratch.GemvInputF16, gemvOutputF16: scratch.GemvOutputF16,
-                outputF32: scratch.GateBatch + (nint)(start * iBytes), packedQ4Projection: packedQ4Projection);
+                outputF32: scratch.GateBatch + (nint)(start * iBytes), packedQ4Projection: packedQ4Projection, mmqScratch: scratch);
             if (weights.GateExpsBiasF32 != 0)
                 kernels.LaunchMoeGateBiasAddF32(scratch.GateBatch + (nint)(start * iBytes),
                     weights.GateExpsBiasF32 + (nint)(e * iBytes), seqLen: batch, numExperts: I, stream);
@@ -808,7 +808,7 @@ public static unsafe class CudaMoeFfn
                 weightF32: up[e], weightQuant: up[e], weightQt: weights.UpProjQuantType,
                 dequantF16: scratch.DequantF16, dequantF32: scratch.DequantF32,
                 gemvInputF16: scratch.GemvInputF16, gemvOutputF16: scratch.GemvOutputF16,
-                outputF32: scratch.UpBatch + (nint)(start * iBytes), packedQ4Projection: packedQ4Projection);
+                outputF32: scratch.UpBatch + (nint)(start * iBytes), packedQ4Projection: packedQ4Projection, mmqScratch: scratch);
             if (weights.UpExpsBiasF32 != 0)
                 kernels.LaunchMoeGateBiasAddF32(scratch.UpBatch + (nint)(start * iBytes),
                     weights.UpExpsBiasF32 + (nint)(e * iBytes), seqLen: batch, numExperts: I, stream);
@@ -851,7 +851,7 @@ public static unsafe class CudaMoeFfn
                 weightF32: down[e], weightQuant: down[e], weightQt: weights.DownProjQuantType,
                 dequantF16: scratch.DequantF16, dequantF32: scratch.DequantF32,
                 gemvInputF16: scratch.GemvInputF16, gemvOutputF16: scratch.GemvOutputF16,
-                outputF32: y, packedQ4Projection: packedQ4Projection);
+                outputF32: y, packedQ4Projection: packedQ4Projection, mmqScratch: scratch);
             if (weights.DownExpsBiasF32 != 0)
                 kernels.LaunchMoeGateBiasAddF32(y, weights.DownExpsBiasF32 + (nint)(e * hBytes),
                     seqLen: batch, numExperts: hidden, stream);
@@ -906,14 +906,14 @@ public static unsafe class CudaMoeFfn
                     weightQuant: weights.SharedGateProj[s], weightQt: weights.SharedGateProjQuantType,
                     dequantF16: scratch.DequantF16, dequantF32: scratch.DequantF32,
                 gemvInputF16: scratch.GemvInputF16, gemvOutputF16: scratch.GemvOutputF16,
-                    outputF32: scratch.SharedGateBatch, packedQ4Projection: packedQ4Projection);
+                    outputF32: scratch.SharedGateBatch, packedQ4Projection: packedQ4Projection, mmqScratch: scratch);
                 ProjectF32OrQuant(weights.Precision, cublasHandle, kernels, stream,
                     hiddenF32, seqLen, K: hidden, M: sI,
                     weightF32: weights.SharedUpProj[s],
                     weightQuant: weights.SharedUpProj[s], weightQt: weights.SharedUpProjQuantType,
                     dequantF16: scratch.DequantF16, dequantF32: scratch.DequantF32,
                 gemvInputF16: scratch.GemvInputF16, gemvOutputF16: scratch.GemvOutputF16,
-                    outputF32: scratch.SharedUpBatch, packedQ4Projection: packedQ4Projection);
+                    outputF32: scratch.SharedUpBatch, packedQ4Projection: packedQ4Projection, mmqScratch: scratch);
                 if (multi)
                 {
                     lora?.ApplySiteOutputSlice(kernels, stream, gateSite, hiddenF32, scratch.SharedGateBatch, seqLen, s, nShared, sI);
@@ -936,7 +936,7 @@ public static unsafe class CudaMoeFfn
                     weightQuant: weights.SharedDownProj[s], weightQt: weights.SharedDownProjQuantType,
                     dequantF16: scratch.DequantF16, dequantF32: scratch.DequantF32,
                 gemvInputF16: scratch.GemvInputF16, gemvOutputF16: scratch.GemvOutputF16,
-                    outputF32: scratch.SharedDownBatch, packedQ4Projection: packedQ4Projection);
+                    outputF32: scratch.SharedDownBatch, packedQ4Projection: packedQ4Projection, mmqScratch: scratch);
                 if (!multi)
                 {
                     lora?.ApplySite(kernels, stream, downSite, scratch.SharedSiluBatch, scratch.SharedDownBatch, seqLen);   // before the sigmoid shared-expert gate scales the row
@@ -1303,7 +1303,7 @@ public static unsafe class CudaMoeFfn
 
     private static readonly long[] s_projectionCounts = new long[256 * 3];
 
-    private static void CountProjection(QuantizationType qt, ProjectionPath path)
+    internal static void CountProjection(QuantizationType qt, ProjectionPath path)
         => Interlocked.Increment(ref s_projectionCounts[(((int)qt) & 255) * 3 + (int)path]);
 
     /// <summary>Expert projections run so far, process-wide (or since <paramref name="since"/>, a <see cref="ProjectionSnapshot"/>), for <paramref name="qt"/> on <paramref name="path"/> (test observable).</summary>
@@ -1339,7 +1339,10 @@ public static unsafe class CudaMoeFfn
 
     /// <summary>True when experts of <paramref name="qt"/> with contraction length <paramref name="k"/> can take the in-place MMQ (#2292).</summary>
     private static bool CanMmq(CudaMoeLayerWeights weights, CudaKernels kernels, QuantizationType qt, int k, CudaMoeScratch scratch)
-        => weights.Precision == MoePrecision.Quantized && kernels.HasMoeMmq(qt) && k % 256 == 0 && scratch.MmqScratch != 0;
+        => CanMmq(weights.Precision, kernels, qt, k, scratch);
+
+    private static bool CanMmq(MoePrecision precision, CudaKernels kernels, QuantizationType qt, int k, CudaMoeScratch scratch)
+        => precision == MoePrecision.Quantized && kernels.HasMoeMmq(qt) && k % 256 == 0 && scratch.MmqScratch != 0;
 
     /// <summary>
     /// Runs one projection of experts <c>[eBegin, eEnd)</c> through the in-place MMQ (#2292): experts with rows are grouped (at most
@@ -1423,7 +1426,7 @@ public static unsafe class CudaMoeFfn
         nint weightF32, nint weightQuant, QuantizationType weightQt,
         nint dequantF16, nint dequantF32, nint outputF32,
         nint gemvInputF16, nint gemvOutputF16,
-        Action<nint, nint, nint, int, int, int, nint>? packedQ4Projection = null)
+        Action<nint, nint, nint, int, int, int, nint>? packedQ4Projection = null, CudaMoeScratch? mmqScratch = null)
     {
         if (precision == MoePrecision.Quantized && weightQt == QuantizationType.Q4_0 && packedQ4Projection is not null)
         { CountProjection(weightQt, ProjectionPath.InPlace); packedQ4Projection(weightQuant, inputF32, outputF32, M, K, batch, stream); return; }
@@ -1447,6 +1450,14 @@ public static unsafe class CudaMoeFfn
             bool gemvEligible = batch == 1
                 && (K % minKAlign) == 0
                 && kernels.HasQuantizedGemvKernel(weightQt);
+            // #2292: a multi-row call of a type the in-place MMQ covers (the per-expert LoRA loop, a generic shared expert, a bucketed expert whose
+            // layer has biases) reads the blocks in place, its rows quantized to q8 into the projection scratch, instead of widening below.
+            if (batch >= MmqMinRows && mmqScratch is not null && CanMmq(precision, kernels, weightQt, K, mmqScratch) && mmqScratch.MmqRowsFor(K) >= batch)
+            {
+                CountProjection(weightQt, ProjectionPath.InPlace);
+                kernels.LaunchMmqSingle(weightQt, weightQuant, inputF32, outputF32, M, K, batch, mmqScratch.MmqScratch, stream);
+                return;
+            }
             if (gemvEligible)
             {
                 CountProjection(weightQt, ProjectionPath.Gemv);

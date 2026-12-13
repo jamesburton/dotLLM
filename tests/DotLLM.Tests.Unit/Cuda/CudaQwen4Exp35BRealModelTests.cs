@@ -87,14 +87,15 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
 
     /// <summary>
     /// #2292 step 3: prints which kernel ran each multi-row expert projection (<c>EXPERT-PATHS ...</c>, the code-path proof the framework scripts parse) and, unless
-    /// <c>DOTLLM_CUDA_MOE_MMQ=0</c> or the device cannot load the kernel, asserts that no Q4_K / Q5_K / Q6_K / IQ4_XS expert projection took the widen fallback.
+    /// <c>DOTLLM_CUDA_MOE_MMQ=0</c> or the device cannot load the kernel, asserts that no Q4_K / Q5_K / Q6_K / IQ4_XS routed or Q8_0 shared expert projection took the widen fallback.
     /// </summary>
     internal static void AssertExpertCoverage(ITestOutputHelper output, long[] since)
     {
         // Counts since the test began (the counters are process-wide; an earlier test's widen arm must not fail this one).
         output.WriteLine($"EXPERT-PATHS mmq={(CudaKernels.DisableMoeMmq ? "off" : "on")} {CudaMoeFfn.ProjectionSummary(since)}");
         if (CudaKernels.DisableMoeMmq) return;
-        foreach (var qt in new[] { QuantizationType.Q4_K, QuantizationType.Q5_K, QuantizationType.Q6_K, QuantizationType.IQ4_XS })
+        // Q8_0: the shared expert of every layer (#2292), routed through the same in-place kernel.
+        foreach (var qt in new[] { QuantizationType.Q4_K, QuantizationType.Q5_K, QuantizationType.Q6_K, QuantizationType.IQ4_XS, QuantizationType.Q8_0 })
         {
             long widen = CudaMoeFfn.ProjectionCount(qt, CudaMoeFfn.ProjectionPath.Widen, since);
             long inPlace = CudaMoeFfn.ProjectionCount(qt, CudaMoeFfn.ProjectionPath.InPlace, since);

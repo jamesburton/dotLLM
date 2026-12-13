@@ -55,6 +55,7 @@ public sealed unsafe class CudaMoeMmqKernelTests(ITestOutputHelper output)
         QuantizationType.Q5_K => 176,
         QuantizationType.Q6_K => 210,
         QuantizationType.IQ4_XS => 136,
+        QuantizationType.Q8_0 => 272,   // 8 blocks of 34 per 256 values
         _ => throw new ArgumentOutOfRangeException(nameof(qt)),
     };
 
@@ -81,6 +82,9 @@ public sealed unsafe class CudaMoeMmqKernelTests(ITestOutputHelper output)
                 case QuantizationType.IQ4_XS:
                     BitConverter.TryWriteBytes(blk[..2], (Half)(d * 0.05f));
                     break;
+                case QuantizationType.Q8_0:
+                    for (int j = 0; j < 8; j++) BitConverter.TryWriteBytes(blk.Slice(34 * j, 2), (Half)(d * 0.1f * (0.5f + rng.NextSingle())));
+                    break;
             }
         }
         return w;
@@ -93,9 +97,14 @@ public sealed unsafe class CudaMoeMmqKernelTests(ITestOutputHelper output)
         if (path is null) return null;
         using var gguf = GgufFile.Open(path);
         if (!gguf.TensorsByName.TryGetValue(tensor, out var t)) return null;
-        long bytes = (long)experts * m * (k / 256) * BlockBytes(qt);
+        long matrix = (long)m * (k / 256) * BlockBytes(qt), bytes = experts * matrix;
         var w = new byte[bytes];
-        new ReadOnlySpan<byte>((void*)gguf.TensorDataPointer(t), (int)bytes).CopyTo(w);
+        // A routed bank holds every expert; a shared-expert tensor is one matrix, repeated here for each "expert" of the launch.
+        bool bank = t.Shape.Rank >= 3;
+        long have = bank ? bytes : matrix;
+        if (!bank && t.Shape.ElementCount != (long)m * k) return null;
+        var src = new ReadOnlySpan<byte>((void*)gguf.TensorDataPointer(t), (int)have);
+        for (long o = 0; o < bytes; o += have) src.CopyTo(w.AsSpan((int)o, (int)have));
         return w;
     }
 
@@ -203,6 +212,8 @@ public sealed unsafe class CudaMoeMmqKernelTests(ITestOutputHelper output)
         { QuantizationType.Q6_K, 512, 2048 },
         { QuantizationType.Q4_K, 2048, 512 },
         { QuantizationType.IQ4_XS, 2048, 512 },
+        { QuantizationType.Q8_0, 512, 2048 },   // the qwen4exp shared expert (gate / up)
+        { QuantizationType.Q8_0, 2048, 512 },   // its down
     };
 
     /// <summary>Random blocks: every type, both shapes, within the gate of the emulated reference.</summary>
@@ -223,6 +234,8 @@ public sealed unsafe class CudaMoeMmqKernelTests(ITestOutputHelper output)
         { "blk.32.ffn_gate_exps.weight", QuantizationType.Q5_K, 512, 2048 },
         { "blk.0.ffn_down_exps.weight", QuantizationType.Q5_K, 2048, 512 },
         { "blk.32.ffn_down_exps.weight", QuantizationType.Q6_K, 2048, 512 },
+        { "blk.10.ffn_gate_shexp.weight", QuantizationType.Q8_0, 512, 2048 },
+        { "blk.10.ffn_down_shexp.weight", QuantizationType.Q8_0, 2048, 512 },
     };
 
     /// <summary>Real Qwen4-35B-A3B expert blocks (the scale and high-bit patterns random bytes do not have).</summary>
@@ -264,6 +277,7 @@ public sealed unsafe class CudaMoeMmqKernelTests(ITestOutputHelper output)
         { QuantizationType.Q5_K, 2048, 512, 2 },     // fifth bit dropped
         { QuantizationType.Q6_K, 2048, 512, 3 },     // -32 offset not applied
         { QuantizationType.IQ4_XS, 512, 2048, 4 },   // neighbouring sub-block's scale
+        { QuantizationType.Q8_0, 512, 2048, 5 },     // neighbouring block's scale
     };
 
     /// <summary>Negative controls: each decode mutant must leave the gate by at least 100x, on the same data that passes unmutated.</summary>

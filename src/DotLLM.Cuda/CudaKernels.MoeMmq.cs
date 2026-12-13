@@ -25,6 +25,7 @@ public sealed unsafe partial class CudaKernels
     private CudaModule? _moeMmqModule;
     private nint _moeMmqQ4KFunc, _moeMmqQ5KFunc, _moeMmqQ6KFunc, _moeMmqIq4XsFunc, _moeMmqQuantizeFunc;
     private nint _moeMmqQ4KDp4a, _moeMmqQ5KDp4a, _moeMmqQ6KDp4a, _moeMmqIq4XsDp4a;
+    private nint _moeMmqQ8_0Func, _moeMmqQ8_0Dp4a;
 
     /// <summary>
     /// True when the tensor-core entry points did not compile on this device (e.g. under ZLUDA) and the bit-identical shuffle + dp4a emulation of the
@@ -40,7 +41,7 @@ public sealed unsafe partial class CudaKernels
 
     /// <summary>
     /// Test seam (mutants of the weight decode, #2292), 0 in production: 1 drops the Q4_K / Q5_K min term, 2 drops the Q5_K fifth bit, 3 skips
-    /// the Q6_K -32 offset, 4 gives IQ4_XS sub-block <c>j</c> the scale of <c>j ^ 1</c>.
+    /// the Q6_K -32 offset, 4 gives IQ4_XS sub-block <c>j</c> the scale of <c>j ^ 1</c>, 5 gives Q8_0 block <c>j</c> the scale of <c>j ^ 1</c>.
     /// </summary>
     internal static int TestMoeMmqMutant { get; set; }
 
@@ -63,6 +64,8 @@ public sealed unsafe partial class CudaKernels
             _moeMmqQ5KDp4a = _moeMmqModule.TryGetFunction("moe_mmq_q5_k_f32_dp4a");
             _moeMmqQ6KDp4a = _moeMmqModule.TryGetFunction("moe_mmq_q6_k_f32_dp4a");
             _moeMmqIq4XsDp4a = _moeMmqModule.TryGetFunction("moe_mmq_iq4_xs_f32_dp4a");
+            _moeMmqQ8_0Func = _moeMmqModule.TryGetFunction("moe_mmq_q8_0_f32");
+            _moeMmqQ8_0Dp4a = _moeMmqModule.TryGetFunction("moe_mmq_q8_0_f32_dp4a");
             bool mma = _moeMmqQ4KFunc != 0 && _moeMmqQ5KFunc != 0 && _moeMmqQ6KFunc != 0 && _moeMmqIq4XsFunc != 0;
             bool dp4a = _moeMmqQ4KDp4a != 0 && _moeMmqQ5KDp4a != 0 && _moeMmqQ6KDp4a != 0 && _moeMmqIq4XsDp4a != 0;
             if (_moeMmqQuantizeFunc == 0) MoeMmqUnavailableReason = "moe_mmq_kquant.ptx loaded without moe_mmq_quantize_rows_f32 (stale PTX?)";
@@ -76,7 +79,8 @@ public sealed unsafe partial class CudaKernels
         catch (CudaException ex)
         {
             _moeMmqQ4KFunc = _moeMmqQ5KFunc = _moeMmqQ6KFunc = _moeMmqIq4XsFunc = _moeMmqQuantizeFunc = 0;
-            _moeMmqQ4KDp4a = _moeMmqQ5KDp4a = _moeMmqQ6KDp4a = _moeMmqIq4XsDp4a = 0;   // pre-sm_80: the compute_86 PTX does not JIT
+            _moeMmqQ4KDp4a = _moeMmqQ5KDp4a = _moeMmqQ6KDp4a = _moeMmqIq4XsDp4a = 0;
+            _moeMmqQ8_0Func = _moeMmqQ8_0Dp4a = 0;   // pre-sm_80: the compute_86 PTX does not JIT
             MoeMmqUnavailableReason = $"moe_mmq_kquant.ptx did not load (needs sm_86+: {ex.Message})";
         }
     }
@@ -90,12 +94,32 @@ public sealed unsafe partial class CudaKernels
             QuantizationType.Q5_K => dp4a ? _moeMmqQ5KDp4a : _moeMmqQ5KFunc,
             QuantizationType.Q6_K => dp4a ? _moeMmqQ6KDp4a : _moeMmqQ6KFunc,
             QuantizationType.IQ4_XS => dp4a ? _moeMmqIq4XsDp4a : _moeMmqIq4XsFunc,
+            QuantizationType.Q8_0 => dp4a ? _moeMmqQ8_0Dp4a : _moeMmqQ8_0Func,
             _ => 0,
         };
     }
 
     /// <summary>True when an in-place expert GEMM exists and is loaded for <paramref name="qt"/> (any K that is a multiple of 256).</summary>
     public bool HasMoeMmq(QuantizationType qt) => !DisableMoeMmq && _moeMmqQuantizeFunc != 0 && MoeMmqFunc(qt) != 0;
+
+    /// <summary>Scratch bytes <see cref="LaunchMmqSingle"/> needs for <paramref name="rows"/> activation rows of width <paramref name="k"/>.</summary>
+    internal static long MmqSingleScratchBytes(int rows, int k) => (long)rows * (k + k / 32 * 4);
+
+    /// <summary>
+    /// <c>y[rows, m] = x[rows, k] * W[m, k]^T</c> for one quantized matrix read in place (#2292: the qwen4exp shared expert): the F32 rows are
+    /// quantized to q8 into <paramref name="scratch"/> (<see cref="MmqSingleScratchBytes"/>), then one launch over every row.
+    /// </summary>
+    internal void LaunchMmqSingle(QuantizationType qt, nint weight, nint x, nint y, int m, int k, int rows, nint scratch, nint stream)
+    {
+        if (rows <= 0) return;
+        nint xmeta = scratch + (nint)((long)rows * k);
+        LaunchMoeMmqQuantizeRows(x, scratch, xmeta, k, rows, stream);
+        var g = new MoeMmqGroup();
+        g.W[0] = (ulong)weight;
+        g.RowStart[0] = 0;
+        g.RowStart[1] = rows;
+        LaunchMoeMmq(qt, g, 1, rows, scratch, xmeta, y, m, k, stream);
+    }
 
     /// <summary>Kernel argument of one launch: the group's expert weight pointers and row ranges, passed by value (mirrors <c>MoeMmqGroup</c>).</summary>
     [StructLayout(LayoutKind.Sequential)]
