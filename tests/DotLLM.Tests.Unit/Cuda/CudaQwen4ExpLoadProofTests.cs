@@ -72,7 +72,7 @@ public sealed class CudaQwen4ExpLoadProofTests : IDisposable
             long live = DotLLM.Cuda.Interop.CudaDriverApi.TestLedger.Values.Sum() - idle;
             long estimate = Model.Q4FloorScratchBytes(file, m.Config);
             Assert.True(live > 0, "the probe saw no allocation");
-            Assert.True(estimate >= live, $"the estimate {estimate / MiB} MiB is below the live {live / MiB} MiB at 128 rows");
+            Assert.True(estimate >= live * 3 / 2, $"the estimate {estimate / MiB} MiB does not carry a 50 % margin over the live {live / MiB} MiB at 128 rows");
             Console.WriteLine($"floor estimate {estimate / MiB} MiB vs live {live / MiB} MiB");
             Assert.True(estimate <= 4 * live + 64 * MiB, $"the estimate {estimate / MiB} MiB is far above the live {live / MiB} MiB at 128 rows");
         }
