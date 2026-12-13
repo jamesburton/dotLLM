@@ -1340,6 +1340,10 @@ fine-tuning. For Llama/Mistral/Qwen architectures the seven-projection list abov
 covers the full set of learned linear layers; for models that use separate
 `qkv_proj` fused projections, adjust accordingly.
 
+## Dense KV-cache adapter binding (#2359, epic #2143)
+
+Adapted q/k/v make a dense host's cached K/V adapter-dependent, so a KV cache is bound to the adapter (or the base model) that wrote it, exactly as the recurrent hosts bind their state (#2182). `KvAdapterOwnership` (Core, on `LoraOwnership`) is used by `TransformerModel` (CPU), `CudaTransformerModel`, `VulkanTransformerModel`, the Vulkan / CUDA pipeline hosts, `HybridTransformerModel` and `HybridVulkanCudaTransformerModel`. Continuing a cache (position > 0, cache not empty) under another adapter or under the base model throws `LoraStateConflictException` (server 400 `lora_state_conflict`) before anything is staged or written; a forward at position 0 starts a new sequence and rebinds. The owner is the adapter the forward APPLIES, so a zero-scale adapter is the base model's. `ForwardBatch` checks every request before any runs and records nothing on a refusal. `TrySeedPrefixFrom` (every seedable KV cache) copies the owner with the rows. The dense prefix caches are keyed by tokens only, so the engine keeps adapter requests out of them in both directions (`TextGenerator.ResolveKvCache` / `StoreInPrefixCache`); the owner guard is the second line of defence. Not covered here: the Qwen3 hybrid hosts (GDN state; tracked with the hybrid KV owner work) and Inkling-2 (owns its sequence state, ignores the passed cache). Tests: `DenseKvBindingCpuTests`, `VulkanDenseKvBindingTests` (single device and pipeline), `CudaDenseKvBindingTests`, `DenseKvAdapterPrefixCacheTests`.
+
 ## Vision-tower and projector LoRA (#2170, epic #2143)
 
 An adapter may carry factors for the vision encoder's linears. They are applied at runtime after each base GEMM (`y += (alpha / rank) (x B) A`, before the bias and before the
