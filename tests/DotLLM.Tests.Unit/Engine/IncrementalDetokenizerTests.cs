@@ -160,6 +160,45 @@ public sealed class IncrementalDetokenizerTests
     }
 
     [Fact]
+    public void TakeDelta_PerToken_SplitUtf8_ConcatenationEqualsFullText()
+    {
+        // Streaming pattern: Append + TakeDelta per token, with "é" split across two byte tokens.
+        var tok = BuildByteFallbackVocab();
+        int[] ids = [1, 2 + 0xC3, 2 + 0xA9, 1]; // "aéa"
+        var detok = new IncrementalDetokenizer(tok);
+        var streamed = new System.Text.StringBuilder();
+        foreach (int id in ids)
+        {
+            detok.Append(id);
+            streamed.Append(detok.TakeDelta());
+        }
+
+        Assert.Equal(tok.Decode(ids, stripBosSpace: false), streamed.ToString());
+    }
+
+    [Theory]
+    [InlineData(new[] { 1, 2 + 0xC3, 2 + 0xA9, 1 })]                 // "aéa" (2-byte)
+    [InlineData(new[] { 1, 2 + 0xE4, 2 + 0xB8, 2 + 0xAD, 1 })]        // "a中a" (3-byte)
+    [InlineData(new[] { 1, 2 + 0xF0, 2 + 0x9F, 2 + 0x98, 2 + 0x80 })] // "a😀" (4-byte, surrogate pair, ends stream)
+    [InlineData(new[] { 1, 2 + 0xC3 })]                                // truncated: final flush emits U+FFFD
+    public void TakeDelta_HoldIncomplete_ConcatenationEqualsFullText(int[] ids)
+    {
+        var tok = BuildByteFallbackVocab();
+        var detok = new IncrementalDetokenizer(tok);
+        var streamed = new System.Text.StringBuilder();
+        foreach (int id in ids)
+        {
+            detok.Append(id);
+            string d = detok.TakeDelta(flushIncomplete: false);
+            Assert.DoesNotContain('�', d);
+            streamed.Append(d);
+        }
+
+        streamed.Append(detok.TakeDelta());
+        Assert.Equal(tok.Decode(ids, stripBosSpace: false), streamed.ToString());
+    }
+
+    [Fact]
     public void ByteFallbackTokens_LongRun_MatchesBulkDecode()
     {
         var tok = BuildByteFallbackVocab();
