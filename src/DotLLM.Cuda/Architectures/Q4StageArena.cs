@@ -68,7 +68,7 @@ internal readonly record struct Q4ArenaShape(
 internal sealed class Q4StageArena
 {
     /// <summary>The sharing production runs with.</summary>
-    internal const Q4ArenaSharing Default = Q4ArenaSharing.MoeWithTokenMixers;
+    internal const Q4ArenaSharing Default = Q4ArenaSharing.TokenMixers;
 
     private const long Align = 512;
 
