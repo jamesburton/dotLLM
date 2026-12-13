@@ -368,6 +368,15 @@ internal static class Qwen4ExpRandomGguf
     /// <summary>Degenerate-shape-proof tiny geometry with 8 experts (top-3).</summary>
     public static Q4eGeometry Tiny => new();
 
+    /// <summary>
+    /// The TurboQuant-on-qwen4exp fixture geometry (#2299): head dim 64 (a TurboQuant-eligible width that stays cheap), 8 query heads over 2 KV heads
+    /// (GQA group 4, so a <c>h % G</c> head index is not <c>h / G</c>), 4 distinct K / V heads, and a 32-token QSA budget (8 blocks of 4) so that exactly dense
+    /// up to 35 tokens and every row from 35 on is SPARSE: a 100-token prompt has 65 sparse rows. Eight layers, so two of them (3 and 7) are QSA layers.
+    /// Pair it with <see cref="BuildMtpOnly"/> of the same geometry for the MTP-head variant. What it must be able to show is pinned by
+    /// <c>Qwen4ExpTqFixtureTests</c> by substitution, not asserted here.
+    /// </summary>
+    public static Q4eGeometry TqQsa => new() { Layers = 8, Heads = 8, KvHeads = 2, HeadDim = 64, RopeDim = 16, Budget = 32, Block = 4, Context = 512 };
+
     /// <summary>512 experts / top-10 (the released router) on a tiny hidden size.</summary>
     public static Q4eGeometry Experts512 => new() { Experts = 512, TopK = 10 };
 

@@ -514,12 +514,13 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
     /// </summary>
     /// <param name="storage">The narrow storage the host's caches use.</param>
     /// <param name="headDim">The model's per-head dimension (gates which prefill kernels are worth building).</param>
+    /// <param name="tq">The TurboQuant layout for <see cref="VulkanKvStorage.Tq"/> (the set is rebuilt when it changes).</param>
     /// <returns>The kernel set.</returns>
     /// <exception cref="NotSupportedException">The storage has no narrow kernels, or this build lacks their SPIR-V.</exception>
-    internal VulkanNarrowKvAttentionKernels EnsureNarrowKv(VulkanKvStorage storage, int headDim)
+    internal VulkanNarrowKvAttentionKernels EnsureNarrowKv(VulkanKvStorage storage, int headDim, DotLLM.Core.Attention.TurboQuantLayout? tq = null)
     {
-        if (NarrowKv is { } existing && existing.Storage == storage) return existing;
-        var made = VulkanNarrowKvAttentionKernels.Create(_device!, _spvDir!, headDim, storage);
+        if (NarrowKv is { } existing && existing.Storage == storage && existing.Layout == tq) return existing;
+        var made = VulkanNarrowKvAttentionKernels.Create(_device!, _spvDir!, headDim, storage, tq);
         if (_gqaDecode) made.SplitKvAttention?.EnableGqaByDefault();
         NarrowKv?.Dispose();
         NarrowKv = made;

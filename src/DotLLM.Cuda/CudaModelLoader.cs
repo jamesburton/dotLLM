@@ -94,6 +94,13 @@ public static class CudaModelLoader
                 return (lfm, size => lfm.CreateKvCache(size));
             }
 
+            case Architecture.Lfm3:
+            {
+                // #2169: dedicated host; runtime LoRA over the shared LFM3 site contract (Lfm3LoraSites, #2199), see CudaLfm3TransformerModel.Lora.cs.
+                var lfm3 = Architectures.CudaLfm3TransformerModel.LoadFromGguf(gguf, config, deviceId, ptxDir);
+                return (lfm3, size => lfm3.CreateKvCache(size));
+            }
+
             case Architecture.Qwen3MoeHybrid:
             {
                 // #2261: --cpu-moe / --n-cpu-moe / auto keep the routed experts of the leading layers on the CPU when they do not fit.
@@ -158,8 +165,13 @@ public static class CudaModelLoader
             case Architecture.Ricursive:
                 throw new NotSupportedException(RicursiveConfig.UnsupportedMessage("CUDA"));
 
+            // OVHcloud Olala (#1984): dedicated CUDA forward (Mamba-3 MIMO + differential TPA + latent MoE + geodesic residual).
+            // The plain CudaTransformerModel still refuses it (RejectUnsupportedArchitecture): it would silently run a different model.
             case Architecture.Olala:
-                throw new NotSupportedException(OlalaConfig.UnsupportedMessage("CUDA"));
+            {
+                var olala = Architectures.CudaOlalaTransformerModel.LoadFromGguf(gguf, config, deviceId, ptxDir);
+                return (olala, size => olala.CreateKvCache(size));
+            }
 
             case Architecture.Inkling2:
                 throw new NotSupportedException(Inkling2Config.UnsupportedMessage("CUDA"));

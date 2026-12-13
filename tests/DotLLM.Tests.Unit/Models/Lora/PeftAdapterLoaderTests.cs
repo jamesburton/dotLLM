@@ -332,25 +332,25 @@ public sealed class PeftAdapterLoaderTests : IDisposable
     }
 
     [Fact]
-    public void LoadFromDirectory_RejectsUseRslora()
+    public void LoadFromDirectory_AcceptsUseRslora_ScaleIsAlphaOverSqrtRank()
     {
+        // rsLoRA (#2172): scale = lora_alpha / sqrt(r) = 16 / sqrt(4) = 8 (plain LoRA would be 16 / 4 = 4). The full per-site oracle against real peft is PeftRankScaleOracleTests.
         var cfg = BuildBaseConfig();
         string dir = Path.Combine(_scratch, "rslora");
         Directory.CreateDirectory(dir);
-        var cfgObj = new { r = 8, lora_alpha = 16, target_modules = new[] { "q_proj" }, use_rslora = true, task_type = "CAUSAL_LM" };
+        var cfgObj = new { r = 4, lora_alpha = 16, target_modules = new[] { "q_proj" }, use_rslora = true, task_type = "CAUSAL_LM" };
         File.WriteAllText(Path.Combine(dir, "adapter_config.json"), JsonSerializer.Serialize(cfgObj));
-        // Make a stub safetensors file so we get past the file-existence check.
         new SafetensorsFixtureBuilder()
             .AddFloat32("base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight",
-                [8, cfg.HiddenSize])
+                [4, cfg.HiddenSize])
             .AddFloat32("base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight",
-                [cfg.NumAttentionHeads * cfg.HeadDim, 8])
+                [cfg.NumAttentionHeads * cfg.HeadDim, 4])
             .WriteTo(Path.Combine(dir, "adapter_model.safetensors"));
 
-        Assert.Throws<NotSupportedException>(() =>
-        {
-            PeftAdapterLoader.LoadFromDirectory("rslora", dir, cfg);
-        });
+        using var adapter = PeftAdapterLoader.LoadFromDirectory("rslora", dir, cfg);
+        var w = adapter.GetLayerWeights(0, "q_proj")!.Value;
+        Assert.Equal(4, ((DotLLM.Core.Lora.ILoraAdapter)adapter).RankFor(in w));
+        Assert.Equal(8f, ((DotLLM.Core.Lora.ILoraAdapter)adapter).ScaleFor(in w), 5);
     }
 
     [Fact]

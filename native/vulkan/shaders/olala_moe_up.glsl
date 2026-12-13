@@ -35,7 +35,12 @@ void main() {
     rowDot(e * pc.ff + m, pc.K, lane, 0u, 0u);
     reduceAcc(lane);
     if (lane == 0u) {
+#ifdef MOE_UP_PREACT
+        // Runtime LoRA (#2166): an adapted up projection stores the PRE-activation; olala_lora_a (MODE 1, EPI 1) adds the delta and applies ReLU^2 to every row.
+        yout[p * pc.ff + m] = fToAct(gTot[0]);
+#else
         float r = max(gTot[0], 0.0);
         yout[p * pc.ff + m] = fToAct(r * r);
+#endif
     }
 }

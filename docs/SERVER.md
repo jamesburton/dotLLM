@@ -103,7 +103,9 @@ processors these fields drive. `POST /v1/completions` accepts the same sampling 
 > `code: "lora_not_supported"` rather than running the base model. `GET /v1/lora` lists the registered
 > names. Adapters are registered at run time with `POST /v1/lora/load` (`{"name", "path"}`, a
 > HuggingFace PEFT directory with `adapter_config.json` + `adapter_model.safetensors`) and removed
-> with `DELETE /v1/lora/{name}`. Both admin routes need `--allow-lora-admin` (otherwise `403`). A
+> with `DELETE /v1/lora/{name}`. A delete takes effect at once for new requests (the name is gone: `400`),
+> while a request already running with the adapter (streaming or not) holds a lease on it and finishes with it;
+> the adapter is freed when the last such request ends (#2143). Both admin routes need `--allow-lora-admin` (otherwise `403`). A
 > request with an adapter runs on the single-request path (see
 > [Concurrency](#concurrency)). The chunk cache keys it by the adapter's contents
 > ([CHUNK_CACHE.md](CHUNK_CACHE.md)). The Anthropic `/v1/messages` endpoint does not honour the
@@ -207,6 +209,7 @@ Extract embedding vectors from text (#451).
 | `encoding_format` | `"float"` (default) \| `"base64"` | `base64` is the raw little-endian float32 payload, base64-encoded — what the OpenAI SDK's numpy path decodes. |
 | `pooling` | `"last"` \| `"mean"` \| `"cls"` | dotLLM extension, mirrors llama.cpp's `--pooling`. Omit to use the model default. |
 | `normalize` | bool, default `true` | dotLLM extension. `true` is L2 / Euclidean, matching llama.cpp's `--embd-normalize 2` default and OpenAI's unit-norm vectors. |
+| `lora_adapter` | string | dotLLM extension (#2163). Name of a loaded LoRA adapter (`POST /v1/lora/load`) applied to the embedding forward of an encoder (BERT, nomic-bert, EmbeddingGemma) or CPU decoder embedder, as on chat. Unknown name or a model that cannot apply it: 400 (`error.code = lora_not_supported`, `error.param = lora_adapter`); the vector is never the base model's. Concurrent requests are batched only with the same adapter. |
 | `dimensions` | — | **Rejected with 400.** dotLLM returns the model's full hidden size; there is no Matryoshka truncation. |
 
 **Response**

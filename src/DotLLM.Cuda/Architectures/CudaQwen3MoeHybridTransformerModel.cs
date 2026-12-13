@@ -32,7 +32,7 @@ namespace DotLLM.Cuda.Architectures;
 /// (small) are uploaded as F32 device buffers.
 /// </para>
 /// </remarks>
-public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, DotLLM.Core.Diagnostics.IHiddenStateTapHost, ICudaResidualModifierHost
+public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, DotLLM.Core.Diagnostics.IHiddenStateTapHost, ICudaResidualModifierHost, IInPlaceTurboQuantPreparable
 {
     /// <summary>Optional PostLayer residual modifier (#1919): called on the F32 HiddenState after every layer's closing add. This model has no decode graph, so nothing is bypassed. Null costs one branch per layer.</summary>
     public ICudaResidualModifier? ResidualModifier { get; set; }
@@ -116,6 +116,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     // Per-model MoE scratch reused across layers and forward calls. Owned by the model,
     // disposed in Dispose(). Sized once for (numExperts, topK, intermediate, hidden).
     private readonly CudaMoeScratch _moeScratch;
+
+    /// <summary>Test seam: frees the row-dependent forward scratch so that the next forward has to grow it again.</summary>
+    internal void ReleaseRowScratchForTest() { _context.MakeCurrent(); _stream.Synchronize(); _state.ReleaseScratch(); _moeScratch.ReleaseScratch(); }
 
     // Per-attention-layer F16 KV cache. Sized lazily on first kvCache-enabled Forward
     // call from kvCache.MaxLength. Slot index per absolute layer comes from
@@ -267,7 +270,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         if (snapshot is null) return;
         _stream.Synchronize();
         _context.MakeCurrent();
-        snapshot.CopyTo(_gdnCache);
+        snapshot.CopyTo(_gdnCache, copyState: CheckpointMutation != CheckpointMutant.SkipGdnState, copyConv: CheckpointMutation != CheckpointMutant.SkipConv);
     }
 
     /// <inheritdoc/>
@@ -313,7 +316,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// K/V storage is owned internally by this model (a per-attention-layer F16 device
     /// cache) — the returned handle only communicates the capacity to <see cref="Forward(System.ReadOnlySpan{int}, System.ReadOnlySpan{int}, int, IKvCache?)"/>.
     /// </summary>
-    public CudaHybridKvCacheHandle CreateKvCache(int maxSeqLen) => new(maxSeqLen, CanGrowKvStorageTo);   // EnsureF16KvCache keeps rows on growth (#1919)
+    public CudaHybridKvCacheHandle CreateKvCache(int maxSeqLen) { _kvHandlesHandedOut++; return new(maxSeqLen, CanGrowKvStorageTo); }   // EnsureF16KvCache keeps rows on growth (#1919)
 
     /// <summary>
     /// Admission for <see cref="CudaHybridKvCacheHandle.TryGrowTo"/> (issue #1919): the growth copies, so the new storage must fit
@@ -325,14 +328,20 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     {
         if (maxLength <= _f16CacheMaxSeqLen) return true;
         long newBytes = (long)maxLength * KvRowBytes(Config.NumKvHeads * Config.HeadDim) * 2L * _attentionLayerCount;
-        return DeviceMemoryBudget.Fits(QueryFreeDeviceBytes(), newBytes, VramReserveBytes);
+        if (_q4 is null || Q4Scratch.Busy) return DeviceMemoryBudget.Fits(QueryFreeDeviceBytes(), newBytes, VramReserveBytes);
+        // Asked even when the new storage fits as things stand: after a decode (or a yield) the scratch is small, and K/V that took the rest would leave the next prompt no chunk at all.
+        // #2292: the prefill scratch fills what the first long forward found free, so a growth asks it to make room: the scratch is re-allocated around the new storage, at a smaller chunk if need be.
+        int tokens = _q4KvTokens;
+        _q4KvTokens = maxLength;
+        if (Q4Scratch.TryMakeRoom(() => DeviceMemoryBudget.Fits(QueryFreeDeviceBytes(), newBytes, VramReserveBytes) ? CudaAdmission.Hold(newBytes) : null)) return true;
+        _q4KvTokens = tokens;
+        return false;
     }
 
     private long QueryFreeDeviceBytes()
     {
         _context.MakeCurrent();
-        CudaDriverApi.cuMemGetInfo_v2(out nuint free, out _).ThrowOnError();
-        return (long)free;
+        return CudaAdmission.QueryFreeBytes() ?? 0;
     }
 
     private CudaQwen3MoeHybridTransformerModel(
@@ -1654,6 +1663,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     private void GemmGdnGateBf16(nint weightBf16, nint x, nint y, int m, int k, int seqLen)
     {
         long elems = (long)m * k;
+        EnsureGateWidenScratch(elems);
+        nint streamH = _stream.Handle;
+        _kernels.LaunchDequantToF32(weightBf16, QuantizationType.BF16, _gateWidenScratch, checked((int)elems), streamH);
+        CudaGemm.LinearF32(_cublas.Handle, x, _gateWidenScratch, y, seqLen, k, m, streamH);
+    }
+
+    private void EnsureGateWidenScratch(long elems)
+    {
         if (elems > _gateWidenScratchElems)
         {
             FreeIfNonZero(ref _gateWidenScratch);
@@ -1666,9 +1683,6 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
                 $"[dotLLM.Cuda] GDN gates are stored BF16 (DOTLLM_CUDA_GDN_GATE_BF16_NARROW=1) and widened per call into an F32 scratch: {elems * sizeof(float):N0} bytes " +
                 $"({elems:N0} elements, grow-only, one gate at a time) (issue #2089).");
         }
-        nint streamH = _stream.Handle;
-        _kernels.LaunchDequantToF32(weightBf16, QuantizationType.BF16, _gateWidenScratch, checked((int)elems), streamH);
-        CudaGemm.LinearF32(_cublas.Handle, x, _gateWidenScratch, y, seqLen, k, m, streamH);
     }
 
     /// <summary>Allocates a device F32 buffer and copies a managed <c>float[]</c> into it.</summary>
@@ -2044,6 +2058,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
                            int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly,
                            DotLLM.Core.Diagnostics.HiddenStateTapRegistry.Snapshot? taps)
     {
+        DrainReleasedLoraOnBasePath();   // #2143: a released adapter's staged copy goes under base-only traffic too
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         if (_q4 is not null)
@@ -2290,6 +2305,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     //  GDN token-mixing body
     // ──────────────────────────────────────────────────────────────────────
 
+    /// <summary>Measurement seam (#2347): true restores the per-token copy loop so a same-session A/B against the one-launch split is possible. Off in production.</summary>
+    internal static bool GdnQkvSplitPerTokenCopies { get; set; }
+
     /// <summary>
     /// GDN (Gated DeltaNet) token-mixing forward. Reads pre-normed activations from
     /// <see cref="CudaQwen3MoeHybridForwardState.NormOutput"/> and writes the ssm_out
@@ -2342,6 +2360,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         ApplyLoraSite("in_proj_a", normOut, alphaBuf, seqLen);   // both gate branches (F32 GEMM and BF16-narrowed); before the decay and sigmoid
         ApplyLoraSite("in_proj_b", normOut, betaBuf, seqLen);
 
+        Q4Stage("gdn.proj");
         // ── 2. Decay g and write-gate beta ──
         // g[t, vh] = exp(softplus(alpha[t, vh] + dt_bias[vh]) * A[vh])
         // beta = sigmoid(beta_proj)
@@ -2392,26 +2411,38 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         CudaDriverApi.cuMemcpyDtoDAsync_v2(convStateDev, trailRowsSrc,
             (nuint)convStateBytes, streamH).ThrowOnError();
 
+        Q4Stage("gdn.conv");
         // ── 4. De-interleave Q/K/V from conv output, L2-normalise Q and K per head ──
         // Layout per token: [Q (kDim) | K (kDim) | V (vDim)].
-        long rowBytes = (long)convDim * sizeof(float);
-        long kDimBytes = (long)kDim * sizeof(float);
-        long vDimBytes = (long)vDim * sizeof(float);
-        for (int t = 0; t < seqLen; t++)
+        // #2347: one gather launch for all tokens (the same kernel the dense hybrid host uses), instead of three
+        // cuMemcpyDtoDAsync per token. Pure copies, so bit-identical to the loop kept below as the stale-PTX fallback.
+        if (_kernels.HasDeinterleaveF32 && !GdnQkvSplitPerTokenCopies)
         {
-            nint srcRow = qkvBuf + (nint)(t * rowBytes);
-            nint qDst = qBuf + (nint)(t * kDimBytes);
-            nint kDst = kBuf + (nint)(t * kDimBytes);
-            nint vDst = vBuf + (nint)(t * vDimBytes);
-            CudaDriverApi.cuMemcpyDtoDAsync_v2(qDst, srcRow, (nuint)kDimBytes, streamH).ThrowOnError();
-            CudaDriverApi.cuMemcpyDtoDAsync_v2(kDst, srcRow + (nint)kDimBytes, (nuint)kDimBytes, streamH).ThrowOnError();
-            CudaDriverApi.cuMemcpyDtoDAsync_v2(vDst, srcRow + (nint)(2 * kDimBytes), (nuint)vDimBytes, streamH).ThrowOnError();
+            _kernels.LaunchDeinterleaveGdnQkvF32(qkvBuf, qBuf, kBuf, vBuf, kDim, vDim, seqLen, streamH);
+        }
+        else
+        {
+            long rowBytes = (long)convDim * sizeof(float);
+            long kDimBytes = (long)kDim * sizeof(float);
+            long vDimBytes = (long)vDim * sizeof(float);
+            for (int t = 0; t < seqLen; t++)
+            {
+                nint srcRow = qkvBuf + (nint)(t * rowBytes);
+                nint qDst = qBuf + (nint)(t * kDimBytes);
+                nint kDst = kBuf + (nint)(t * kDimBytes);
+                nint vDst = vBuf + (nint)(t * vDimBytes);
+                CudaDriverApi.cuMemcpyDtoDAsync_v2(qDst, srcRow, (nuint)kDimBytes, streamH).ThrowOnError();
+                CudaDriverApi.cuMemcpyDtoDAsync_v2(kDst, srcRow + (nint)kDimBytes, (nuint)kDimBytes, streamH).ThrowOnError();
+                CudaDriverApi.cuMemcpyDtoDAsync_v2(vDst, srcRow + (nint)(2 * kDimBytes), (nuint)vDimBytes, streamH).ThrowOnError();
+            }
         }
 
+        Q4Stage("gdn.split");
         // Per-head L2 normalisation (seqLen * nKHead heads of length dState in each of Q and K).
         _kernels.LaunchL2NormalizeHeadsF32(qBuf, seqLen * nKHead, dState, 1e-6f, streamH);
         _kernels.LaunchL2NormalizeHeadsF32(kBuf, seqLen * nKHead, dState, 1e-6f, streamH);
 
+        Q4Stage("gdn.l2");
         // ── 5. GDN scan — single-token kernel driven by host loop ──
         nint gdnStateDev = _activeGdn.GetGdnStatePtr(gdnOrdinal);
         long qStepBytes = (long)kDim * sizeof(float);
@@ -2438,6 +2469,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
                 nVHead, nKHead, dState, streamH);
         }
 
+        Q4Stage("gdn.scan");
         // ── 6. Per-head RMSNorm(out, ssm_norm) * silu(z) gating ──
         // ssm_norm weight [dState] is broadcast across all (seqLen * nVHead) heads.
         // Reuse the existing RMSNorm-F32 kernel as a per-head normaliser:
@@ -2459,10 +2491,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         else
         _kernels.LaunchSwiGLUF32(zBuf, gdnOut, gdnOut, vDim, seqLen, streamH);
 
+        Q4Stage("gdn.gate");
         // ── 7. ssm_out projection into NormOutput ──
         Gemm(gdnW.OutDevice, gdnW.OutQt, gdnOut, normOut,
              gdnW.OutOutputDim, gdnW.OutInputDim, seqLen);
         ApplyLoraSite("out_proj", gdnOut, normOut, seqLen);   // #2121: input is the gated scan output
+        Q4Stage("gdn.out");
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -2670,6 +2704,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// </remarks>
     private void EnsureF16KvCache(int maxSeqLen, int numKvHeads, int headDim)
     {
+        if (_q4eTq is not null) { EnsureTqKvCache(maxSeqLen); return; }   // #2299: codes + norms
         if (_f16KCache is not null && maxSeqLen <= _f16CacheMaxSeqLen) return;
 
         // Growth keeps the live rows [0, _f16CacheCurrentLength) (issue #1919): a session grows its handle past the initial
@@ -2752,6 +2787,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         while (grown < needed) grown *= 2;
 
         FreeIfNonZero(ref _f16KvWriteStaging);
+        _f16KvWriteStagingElems = 0;
         _f16KvWriteStaging = AllocDevice(grown * sizeof(ushort));
         _f16KvWriteStagingElems = grown;
     }
@@ -2802,6 +2838,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         long rowBytes = (long)kvElems * sizeof(ushort);
         int totalElems = seqLen * kvElems;
 
+        if (_q4eTq is not null) { WriteTqKvRows(layerSlot, kSrcF32, vSrcF32, positions); return; }   // #2299
         if (_q4eKvQ8)
         {
             WriteQ8KvRows(layerSlot, kSrcF32, vSrcF32, positions, kvElems);
@@ -3140,6 +3177,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     private int _sharedScratchSI;
     private int _sharedScratchHidden;
 
+    private void FreeSharedExpertScratch()
+    {
+        FreeIfNonZero(ref _sharedGateBuf);
+        FreeIfNonZero(ref _sharedUpBuf);
+        FreeIfNonZero(ref _sharedSiluBuf);
+        FreeIfNonZero(ref _sharedDownBuf);
+        FreeIfNonZero(ref _sharedScaleBuf);
+        _sharedScratchSeqLen = 0;
+    }
+
     private void EnsureSharedExpertScratch(int seqLen, int hiddenSize, int sI)
     {
         if (seqLen <= _sharedScratchSeqLen
@@ -3147,11 +3194,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             && hiddenSize == _sharedScratchHidden)
             return;
 
-        FreeIfNonZero(ref _sharedGateBuf);
-        FreeIfNonZero(ref _sharedUpBuf);
-        FreeIfNonZero(ref _sharedSiluBuf);
-        FreeIfNonZero(ref _sharedDownBuf);
-        FreeIfNonZero(ref _sharedScaleBuf);
+        FreeSharedExpertScratch();
 
         int cap = (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Max(seqLen, 1));
         _sharedGateBuf = AllocDevice((long)cap * sI * sizeof(float));
@@ -3297,6 +3340,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     {
         if (halfs <= _activF16InScratchElems) return;
         FreeIfNonZero(ref _activF16InScratch);
+        _activF16InScratchElems = 0;
         _activF16InScratch = AllocDevice(halfs * sizeof(ushort));
         _activF16InScratchElems = halfs;
     }
@@ -3305,6 +3349,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     {
         if (halfs <= _activF16OutScratchElems) return;
         FreeIfNonZero(ref _activF16OutScratch);
+        _activF16OutScratchElems = 0;
         _activF16OutScratch = AllocDevice(halfs * sizeof(ushort));
         _activF16OutScratchElems = halfs;
     }
@@ -3340,15 +3385,17 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// </summary>
     /// <param name="bytes">Bytes about to be allocated.</param>
     /// <param name="what">What they are for, for the error message.</param>
+    /// <param name="releasedBytes">Bytes the caller frees before it allocates; they count as free.</param>
     /// <exception cref="DeviceMemoryAdmissionException">The allocation does not fit.</exception>
-    private void AdmitDeviceGrowth(long bytes, string what)
+    private void AdmitDeviceGrowth(long bytes, string what, long releasedBytes = 0)
     {
-        _context.MakeCurrent();
-        CudaDriverApi.cuMemGetInfo_v2(out nuint free, out _).ThrowOnError();
-        if (DeviceMemoryBudget.Fits((long)free, bytes, VramReserveBytes)) return;
-        string message = DeviceMemoryBudget.DescribeRefusal(what, bytes, (long)free, VramReserveBytes);
-        Console.Error.WriteLine($"[dotllm] ERROR: {message}");
-        throw new DeviceMemoryAdmissionException(message);
+        long free = QueryFreeDeviceBytes() + releasedBytes;
+        if (DeviceMemoryBudget.Fits(free, bytes, VramReserveBytes)) return;
+        // #2292: between forwards the qwen4exp scratch is the lowest-priority consumer: K/V growth, a checkpoint or an MTP head takes its memory, and the next forward re-allocates what then fits.
+        if (_q4Scratch?.Yield() == true && DeviceMemoryBudget.Fits(free = QueryFreeDeviceBytes() + releasedBytes, bytes, VramReserveBytes)) return;
+        string message = DeviceMemoryBudget.DescribeRefusal(what, bytes, free, VramReserveBytes);
+        if (_q4Scratch?.Busy != true) Console.Error.WriteLine($"[dotllm] ERROR: {message}");   // a step-down attempt is not an error; a refusal that ends the forward is thrown either way
+        throw new DeviceMemoryAdmissionException(message, bytes, free, VramReserveBytes);
     }
 
     /// <summary>
@@ -3588,6 +3635,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             _f16KCache = null;
             _f16VCache = null;
         }
+        FreeTqKvNorms();
+        _q4eTq?.Dispose(); _q4eTq = null;
+        FreeIfNonZero(ref _tqMutScratch);
         FreeIfNonZero(ref _f16KvWriteStaging);
         FreeIfNonZero(ref _f32KvReadStagingK);
         FreeIfNonZero(ref _f32KvReadStagingV);

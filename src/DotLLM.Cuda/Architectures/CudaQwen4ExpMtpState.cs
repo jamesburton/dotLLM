@@ -34,6 +34,12 @@ public sealed class CudaQwen4ExpMtpState : IMtpState
     internal long RowBytes { get; }
     internal nint K { get; private set; }
     internal nint V { get; private set; }
+
+    /// <summary>The TurboQuant codec of this state's cells (#2299), or null for F16 cells. <see cref="K"/> / <see cref="V"/> then hold packed codes (+ a trailing guard word) and
+    /// <see cref="KNorm"/> / <see cref="VNorm"/> the F16 norms; fixed at creation from the model's request, so a state never mixes formats.</summary>
+    internal CudaQwen3MoeHybridTransformerModel.Q4eTqState? Tq { get; }
+    internal nint KNorm { get; private set; }
+    internal nint VNorm { get; private set; }
     internal nint Pending { get; private set; }
     internal nint Carry { get; private set; }
     internal nint Captured { get; private set; }
@@ -44,15 +50,32 @@ public sealed class CudaQwen4ExpMtpState : IMtpState
     /// <summary>Row count of the last forward (rows <c>[CapturedFirst, CapturedTotal)</c> are held).</summary>
     internal int CapturedTotal { get; set; }
 
-    internal CudaQwen4ExpMtpState(CudaQwen3MoeHybridTransformerModel owner, int rowElems, long rowBytes, int kvElems, int maxLength)
+    private long CodeBytes(int cells) => (long)cells * Tq!.CodeRowBytes + 4;
+    private long NormBytes(int cells) => ((long)cells * Tq!.NormRowBytes + 3) / 4 * 4;
+
+    internal CudaQwen4ExpMtpState(CudaQwen3MoeHybridTransformerModel owner, int rowElems, long rowBytes, int kvElems, int maxLength,
+                                  CudaQwen3MoeHybridTransformerModel.Q4eTqState? tq = null)
     {
-        _owner = owner; _rowElems = rowElems; RowBytes = rowBytes; _kvElems = kvElems; _maxLength = maxLength;
+        _owner = owner; _rowElems = rowElems; RowBytes = rowBytes; _kvElems = kvElems; _maxLength = maxLength; Tq = tq;
         _capacityCells = MtpKvCapacity.Initial(maxLength);
         long cellBytes = (long)kvElems * sizeof(ushort);
         try
         {
-            K = owner.MtpAlloc(_capacityCells * cellBytes, "Qwen4Exp MTP head K cells");
-            V = owner.MtpAlloc(_capacityCells * cellBytes, "Qwen4Exp MTP head V cells");
+            if (tq is not null)
+            {
+                K = owner.MtpAlloc(CodeBytes(_capacityCells), "Qwen4Exp MTP head K code cells");
+                V = owner.MtpAlloc(CodeBytes(_capacityCells), "Qwen4Exp MTP head V code cells");
+                KNorm = owner.MtpAlloc(NormBytes(_capacityCells), "Qwen4Exp MTP head K norms");
+                VNorm = owner.MtpAlloc(NormBytes(_capacityCells), "Qwen4Exp MTP head V norms");
+                foreach ((nint p, long n) in new[] { (K, CodeBytes(_capacityCells)), (V, CodeBytes(_capacityCells)), (KNorm, NormBytes(_capacityCells)), (VNorm, NormBytes(_capacityCells)) })
+                    CudaDriverApi.cuMemsetD8_v2(p, 0, (nuint)n).ThrowOnError();
+                owner.MtpTqStateCreated(); _tqCounted = true;
+            }
+            else
+            {
+                K = owner.MtpAlloc(_capacityCells * cellBytes, "Qwen4Exp MTP head K cells");
+                V = owner.MtpAlloc(_capacityCells * cellBytes, "Qwen4Exp MTP head V cells");
+            }
             Pending = owner.MtpAlloc(rowBytes, "Qwen4Exp MTP head pending row");
             Carry = owner.MtpAlloc(rowBytes, "Qwen4Exp MTP head carry row");
             Captured = owner.MtpAlloc(rowBytes * CaptureRows, "Qwen4Exp MTP head captured rows");
@@ -62,6 +85,8 @@ public sealed class CudaQwen4ExpMtpState : IMtpState
         }
         catch { FreeAll(); throw; }
     }
+
+    private bool _tqCounted;
 
     /// <inheritdoc/>
     public int CurrentLength => _covered;
@@ -83,7 +108,7 @@ public sealed class CudaQwen4ExpMtpState : IMtpState
     public int CellCount => Math.Max(_covered - 1, 0);
 
     /// <summary>Resident device bytes of the state.</summary>
-    public long Bytes => 2L * _capacityCells * _kvElems * sizeof(ushort) + RowBytes * (2 + CaptureRows);
+    public long Bytes => (Tq is null ? 2L * _capacityCells * _kvElems * sizeof(ushort) : 2L * (CodeBytes(_capacityCells) + NormBytes(_capacityCells))) + RowBytes * (2 + CaptureRows);
 
     /// <inheritdoc/>
     public void Rollback(int length)
@@ -111,7 +136,14 @@ public sealed class CudaQwen4ExpMtpState : IMtpState
     }
 
     /// <summary>Test / diagnostic: the head's K row of cell <paramref name="cell"/> (all KV heads), widened from F16.</summary>
-    public float[] DownloadKCell(int cell) => _owner.MtpDownloadCell(K, cell, _kvElems);
+    public float[] DownloadKCell(int cell) => Tq is null ? _owner.MtpDownloadCell(K, cell, _kvElems) : throw new NotSupportedException("A TurboQuant head holds codes; use DownloadTqCells.");
+
+    /// <summary>Test / diagnostic (#2299): the raw codes and F16 norms of cells <c>[0, cells)</c> of the K (or V) side of a TurboQuant head.</summary>
+    internal (byte[] Codes, byte[] Norms) DownloadTqCells(int cells, bool value)
+    {
+        var t = Tq ?? throw new InvalidOperationException("This head state holds F16 cells.");
+        return _owner.MtpDownloadBytes(value ? V : K, cells * t.CodeRowBytes, value ? VNorm : KNorm, cells * t.NormRowBytes);
+    }
 
     /// <summary>Test / diagnostic: the pending row (the next draft step's input residual), widened to F32.</summary>
     public float[] DownloadPending() => _owner.MtpDownloadRow(Pending);
@@ -127,6 +159,7 @@ public sealed class CudaQwen4ExpMtpState : IMtpState
     {
         if (cells <= _capacityCells) return;
         int next = MtpKvCapacity.Next(_capacityCells, cells, _maxLength);
+        if (Tq is not null) { EnsureTqCells(next); return; }
         long cellBytes = (long)_kvElems * sizeof(ushort);
         long live = (long)Math.Max(Math.Min(_covered - 1, _capacityCells), 0) * cellBytes;
         nint nk = 0, nv = 0;
@@ -148,6 +181,35 @@ public sealed class CudaQwen4ExpMtpState : IMtpState
         K = nk; V = nv; _capacityCells = next;
     }
 
+    /// <summary>TurboQuant growth (#2299): copies the live codes and norms only; the new buffers are zeroed, so the guard word at the new end is zero, never copied from the old end.</summary>
+    private void EnsureTqCells(int next)
+    {
+        var t = Tq!;
+        int live = Math.Max(Math.Min(_covered - 1, _capacityCells), 0);
+        var fresh = new nint[4];
+        long[] sizes = [CodeBytes(next), CodeBytes(next), NormBytes(next), NormBytes(next)];
+        try
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                fresh[i] = _owner.MtpAlloc(sizes[i], "Qwen4Exp MTP head TurboQuant cells (growth)");
+                CudaDriverApi.cuMemsetD8_v2(fresh[i], 0, (nuint)sizes[i]).ThrowOnError();
+            }
+            _owner.MtpCopy(fresh[0], K, live * t.CodeRowBytes);
+            _owner.MtpCopy(fresh[1], V, live * t.CodeRowBytes);
+            _owner.MtpCopy(fresh[2], KNorm, live * t.NormRowBytes);
+            _owner.MtpCopy(fresh[3], VNorm, live * t.NormRowBytes);
+            _owner.MtpSync();
+        }
+        catch
+        {
+            foreach (nint p in fresh) if (p != 0) CudaDriverApi.cuMemFree_v2(p);
+            throw;
+        }
+        foreach (nint p in new[] { K, V, KNorm, VNorm }) CudaDriverApi.cuMemFree_v2(p);
+        K = fresh[0]; V = fresh[1]; KNorm = fresh[2]; VNorm = fresh[3]; _capacityCells = next;
+    }
+
     internal void BeginAbsorb(int firstPosition, int count)
     {
         ThrowIfDisposed();
@@ -166,9 +228,10 @@ public sealed class CudaQwen4ExpMtpState : IMtpState
 
     private void FreeAll()
     {
-        foreach (nint p in new[] { K, V, Pending, Carry, Captured })
+        foreach (nint p in new[] { K, V, KNorm, VNorm, Pending, Carry, Captured })
             if (p != 0) CudaDriverApi.cuMemFree_v2(p);
-        K = V = Pending = Carry = Captured = 0;
+        K = V = KNorm = VNorm = Pending = Carry = Captured = 0;
+        if (_tqCounted) { _tqCounted = false; _owner.MtpTqStateDisposed(); }
     }
 
     /// <inheritdoc/>

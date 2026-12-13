@@ -113,11 +113,31 @@ public static class ModifierSetDigest
             Int(layer); Int(name.Length); sha.AppendData(name); Int((int)region);
             Int(lw.InputDim); Int(lw.OutputDim);
             Int((int)lw.WeightDType); Int((int)lw.ResolvedAWeightDType);
-            long r = adapter.Rank;
+            // Per-site rank and scale (#2172): hashed only when the loader recorded them, so a uniform adapter's digest is unchanged.
+            if (lw.SiteRank > 0 || !float.IsNaN(lw.SiteScale)) { Int(lw.SiteRank); Int(BitConverter.SingleToInt32Bits(lw.SiteScale)); }
+            long r = lw.SiteRank > 0 ? lw.SiteRank : adapter.Rank;
             Bytes(lw.AHandle, ElementBytes(lw.ResolvedAWeightDType, (long)lw.OutputDim * r, lw.OutputDim, r));
             Bytes(lw.BHandle, ElementBytes(lw.WeightDType, r * lw.InputDim, r, lw.InputDim));
             // DoRA magnitude (#2171): two adapters that differ only in m are different adapters (a plain site hashes exactly as before).
             if (lw.HasMagnitude) Bytes(lw.MagnitudeHandle, (long)lw.OutputDim * 4);
+        }
+        // Vision-tower / projector factors (#2170): appended only when present, so the digest of a text-only adapter is unchanged.
+        var vision = adapter.EnumerateVisionWeights();
+        if (vision.Count > 0)
+        {
+            sha.AppendData("vision"u8);
+            Int(vision.Count);
+            foreach (var (index, site, lw) in vision.OrderBy(e => e.Site, StringComparer.Ordinal).ThenBy(e => e.Index))
+            {
+                byte[] name = Encoding.UTF8.GetBytes(site);
+                Int(index); Int(name.Length); sha.AppendData(name);
+                Int(lw.InputDim); Int(lw.OutputDim);
+                Int((int)lw.WeightDType); Int((int)lw.ResolvedAWeightDType);
+                if (lw.SiteRank > 0 || !float.IsNaN(lw.SiteScale)) { Int(lw.SiteRank); Int(BitConverter.SingleToInt32Bits(lw.SiteScale)); }   // per-site rank and scale (#2172), as for text sites
+                long r = lw.SiteRank > 0 ? lw.SiteRank : adapter.Rank;
+                Bytes(lw.AHandle, ElementBytes(lw.ResolvedAWeightDType, (long)lw.OutputDim * r, lw.OutputDim, r));
+                Bytes(lw.BHandle, ElementBytes(lw.WeightDType, r * lw.InputDim, r, lw.InputDim));
+            }
         }
         string digest = Convert.ToHexStringLower(sha.GetHashAndReset());
         LoraDigests.TryAdd(adapter, digest);

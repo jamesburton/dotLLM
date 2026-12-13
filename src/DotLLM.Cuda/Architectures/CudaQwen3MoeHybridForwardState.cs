@@ -218,7 +218,9 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
         if (seqLen <= _currentSeqLen) return;
 
         int cap = RoundUpCapacity(seqLen);
+        // No admission here: the Qwen3.5-MoE forward calls this after it has advanced its K/V handle. The qwen4exp host sizes it before anything moves and admits it there (#2292).
         FreeSequenceBuffers();
+        _currentSeqLen = 0;   // an allocation below may be refused: never claim a capacity that is not there
 
         HiddenState = AllocDevice((long)cap * _hiddenSize * sizeof(float));
         Residual = AllocDevice((long)cap * _hiddenSize * sizeof(float));
@@ -244,7 +246,22 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
         TokenIdsDevice = AllocDevice((long)cap * sizeof(int));
         PositionsDevice = AllocDevice((long)cap * sizeof(int));
 
+        SequenceBytes = SequenceBytesAt(cap);
         _currentSeqLen = cap;
+    }
+
+    /// <summary>Device bytes of the per-token sequence buffers currently held.</summary>
+    internal long SequenceBytes { get; private set; }
+
+    /// <summary>Device bytes of the per-token sequence buffers at a capacity of <paramref name="seqLen"/> tokens rounded by <see cref="RoundUpCapacity"/>; the same list as <see cref="EnsureCapacity"/>'s allocations (estimate and allocation cannot drift apart).</summary>
+    internal long SequenceBytesAt(int seqLen)
+    {
+        long cap = seqLen <= 0 ? 0 : RoundUpCapacity(seqLen);
+        long f = sizeof(float);
+        return cap * _hiddenSize * f * 3
+               + (_dConv - 1 + cap) * _convDim * f + cap * _convDim * f + cap * _gdnVDim * f + cap * _gdnHeads * f * 2 + cap * _gdnKDim * f * 2 + cap * _gdnVDim * f * 3
+               + cap * 2 * _qElems * f + cap * _qElems * f * 3 + cap * _kvElems * f * 2
+               + cap * sizeof(int) * 2;
     }
 
     /// <summary>
@@ -255,8 +272,17 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
     {
         if (rows <= _logitsCurrentRows) return;
         FreeIfNonZero(ref Logits);
+        _logitsCurrentRows = 0;
         Logits = AllocDevice((long)rows * _vocabSize * sizeof(float));
         _logitsCurrentRows = rows;
+    }
+
+    /// <summary>Frees the per-token buffers and the logits (#2292); the next <see cref="EnsureCapacity"/> / <see cref="EnsureLogitsCapacity"/> allocates again. The stream must be idle.</summary>
+    internal void ReleaseScratch()
+    {
+        FreeSequenceBuffers();
+        FreeIfNonZero(ref Logits);
+        _currentSeqLen = _logitsCurrentRows = 0;
     }
 
     private nint AllocDevice(long bytes)
@@ -277,6 +303,7 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
 
     private void FreeSequenceBuffers()
     {
+        SequenceBytes = 0;
         FreeIfNonZero(ref HiddenState);
         FreeIfNonZero(ref Residual);
         FreeIfNonZero(ref NormOutput);

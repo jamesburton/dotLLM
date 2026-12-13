@@ -44,6 +44,22 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     /// </summary>
     public const int SelfConditioningLayerIndex = -1;
 
+    /// <summary>
+    /// Sentinel layer index for the MODEL-level sites (#2173): the token embedding and the LM head belong to no transformer layer. Entries are keyed with this index and the names
+    /// <see cref="EmbedTokensSite"/> / <see cref="LmHeadSite"/>.
+    /// </summary>
+    public const int ModelLayerIndex = -2;
+
+    /// <summary>
+    /// Site name of the token-embedding LoRA (PEFT <c>embed_tokens</c> <c>lora_embedding_A/B</c>; llama.cpp <c>token_embd</c>). Stored like any other site, with the embedding as a
+    /// linear map from a one-hot input: <c>InputDim = vocab</c>, <c>OutputDim = hidden</c>, B (down) row-major <c>[rank, vocab]</c> (= PEFT <c>lora_embedding_A</c> verbatim), A (up) row-major
+    /// <c>[hidden, rank]</c> (= PEFT <c>lora_embedding_B</c>). The delta row of token <c>t</c> is <c>scale * A * B[:, t]</c>: a column gather, not a GEMM.
+    /// </summary>
+    public const string EmbedTokensSite = "embed_tokens";
+
+    /// <summary>Site name of the LM-head LoRA (PEFT <c>lm_head</c>; llama.cpp <c>output</c>): <c>InputDim = hidden</c>, <c>OutputDim = vocab</c>, an ordinary linear site.</summary>
+    public const string LmHeadSite = "lm_head";
+
     private readonly Dictionary<(int Layer, string Proj), LoraLayerWeights> _layers;
     // Lazily allocated: only non-null when a region-tagged (Encoder/Decoder) entry is
     // added (real DiffusionGemma PEFT adapters trained with separate encoder/decoder
@@ -71,11 +87,18 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     public bool HasDora { get; private set; }
 
     /// <summary>
+    /// Row order of the stored <c>q_proj</c> / <c>k_proj</c> up-projections, set by the loader that produced them (#2200). Admission refuses the adapter
+    /// on a base whose order differs (<see cref="LoraQkRowOrders.RequireMatches"/>). <see cref="LoraQkRowOrder.Unspecified"/> (the default, and any
+    /// programmatic adapter) is not checked.
+    /// </summary>
+    public LoraQkRowOrder QkRowOrder { get; set; }
+
+    /// <summary>
     /// Per-projection layer weights. Exposes the underlying dictionary as a
     /// read-only view for diagnostics; runtime lookups should use
     /// <see cref="GetLayerWeights"/>.
     /// </summary>
-    public IReadOnlyDictionary<(int Layer, string Proj), LoraLayerWeights> LayerWeights => _layers;
+    public IReadOnlyDictionary<(int Layer, string Proj), LoraLayerWeights> LayerWeights { get { ThrowIfDisposed(); return _layers; } }
 
     /// <summary>
     /// Creates a new adapter shell. Per-layer factors are added with
@@ -111,9 +134,9 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                                 LoraRegion region = LoraRegion.Any)
     {
         ArgumentException.ThrowIfNullOrEmpty(projName);
-        if (layerIndex < 0 && layerIndex != SelfConditioningLayerIndex)
+        if (layerIndex < 0 && layerIndex != SelfConditioningLayerIndex && layerIndex != ModelLayerIndex)
             throw new ArgumentOutOfRangeException(nameof(layerIndex), layerIndex,
-                $"Layer index must be non-negative (or the {nameof(SelfConditioningLayerIndex)} sentinel).");
+                $"Layer index must be non-negative (or the {nameof(SelfConditioningLayerIndex)} / {nameof(ModelLayerIndex)} sentinel).");
 
         lock (_lock)
         {
@@ -139,8 +162,10 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     }
 
     /// <inheritdoc/>
+    /// <exception cref="ObjectDisposedException">The adapter was disposed: its factors are freed, and answering "no weights" would run the base model silently (#2143).</exception>
     public LoraLayerWeights? GetLayerWeights(int layerIndex, string projName, LoraRegion region = LoraRegion.Any)
     {
+        ThrowIfDisposed();
         if (string.IsNullOrEmpty(projName)) return null;
 
         if (region != LoraRegion.Any
@@ -156,15 +181,54 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     }
 
     /// <inheritdoc/>
+    /// <exception cref="ObjectDisposedException">The adapter was disposed (#2143).</exception>
     public IReadOnlyList<(int Layer, string Proj, LoraRegion Region, LoraLayerWeights Weights)>? EnumerateWeights()
     {
         lock (_lock)
         {
+            ThrowIfDisposed();
             var all = new List<(int, string, LoraRegion, LoraLayerWeights)>(_layers.Count + (_regionLayers?.Count ?? 0));
             foreach (var ((layer, proj), w) in _layers) all.Add((layer, proj, LoraRegion.Any, w));
             if (_regionLayers is not null)
                 foreach (var ((layer, proj, region), w) in _regionLayers) all.Add((layer, proj, region, w));
             return all;
+        }
+    }
+
+    private Dictionary<(int Index, string Site), LoraLayerWeights>? _vision;
+
+    /// <summary>
+    /// Records a vision-tower / projector factor pair (issue #2170, <see cref="VisionLoraSites"/>); the adapter takes ownership of both buffers.
+    /// Vision entries are kept apart from the text entries and never appear in <see cref="EnumerateWeights"/>.
+    /// </summary>
+    /// <exception cref="ArgumentException">Not a known vision site, or a singleton site with a non-zero index.</exception>
+    public void AddVisionWeights(int index, string site, LoraLayerWeights weights)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(site);
+        if (!VisionLoraSites.IsKnownSite(site)) throw new ArgumentException($"'{site}' is not a vision LoRA site.", nameof(site));
+        if (index < 0 || (VisionLoraSites.IsSingletonSite(site) && index != 0))
+            throw new ArgumentException($"vision LoRA site '{site}' has index {index}.", nameof(index));
+        lock (_lock)
+        {
+            _vision ??= new Dictionary<(int, string), LoraLayerWeights>();
+            if (!_vision.TryAdd((index, site), weights))
+                throw new InvalidOperationException($"LoRA adapter '{Name}' already has vision weights for {VisionLoraSites.TensorName(index, site)}.");
+        }
+    }
+
+    /// <inheritdoc/>
+    public LoraLayerWeights? GetVisionWeights(int index, string site)
+    {
+        lock (_lock) return _vision is not null && _vision.TryGetValue((index, site), out var w) ? w : null;
+    }
+
+    /// <inheritdoc/>
+    public IReadOnlyList<(int Index, string Site, LoraLayerWeights Weights)> EnumerateVisionWeights()
+    {
+        lock (_lock)
+        {
+            if (_vision is null || _vision.Count == 0) return [];
+            return _vision.Select(kv => (kv.Key.Index, kv.Key.Site, kv.Value)).ToArray();
         }
     }
 
@@ -189,6 +253,7 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
     public bool IsCompatible(ModelConfig baseConfig)
     {
         ArgumentNullException.ThrowIfNull(baseConfig);
+        ThrowIfDisposed();   // #2143: its weight table is cleared, and "compatible" would let a forward run as the base model
 
         foreach (var ((layer, proj), w) in _layers)
         {
@@ -212,8 +277,19 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
             // The self-conditioning sentinel is not a real transformer layer index —
             // skip the layer-count bound check for it. Every other entry validates
             // against the real per-layer bound as before.
+            if (layer == ModelLayerIndex)
+                return proj switch
+                {
+                    EmbedTokensSite => w.InputDim == baseConfig.VocabSize && w.OutputDim == baseConfig.HiddenSize,
+                    LmHeadSite => w.InputDim == baseConfig.HiddenSize && w.OutputDim == baseConfig.VocabSize,
+                    _ => false,
+                };
             if (checkLayerBound && layer != SelfConditioningLayerIndex && (uint)layer >= (uint)baseConfig.NumLayers)
                 return false;
+
+            // OVHcloud Olala (#1984): its sites are the GGUF projection names (OlalaLoraSites), checked per layer kind.
+            if (baseConfig.Olala is not null)
+                return OlalaLoraSites.IsCompatibleEntry(layer, proj, w, baseConfig);
 
             // Gemma-4-family models have a PER-LAYER head dim / kv-head count: global
             // (full-attention) layers use GlobalHeadDim/NumGlobalKvHeads, sliding layers use
@@ -274,6 +350,14 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                 }
             }
 
+            // Mamba-3 (#2164): the only adaptable projections are the per-layer in_proj (hidden -> fused d_in_proj) and out_proj (d_inner -> hidden).
+            if (baseConfig.Mamba3Config is { } m3)
+                return proj switch
+                {
+                    "in_proj" => w.InputDim == baseConfig.HiddenSize && w.OutputDim == m3.InputProjectionDim,
+                    "out_proj" => w.InputDim == m3.DInner && w.OutputDim == baseConfig.HiddenSize,
+                    _ => false,
+                };
             // Qwen4-Exp gated-residual (hyper-connection) mixers (#2252): {attn,mlp}_hyper_connection.{input_mix_weight_down,input_mix_weight_up,block_inject_weight} per layer and the
             // model-level head mixer (hyper_connection_mixer.{down,up}, stored at the layer -1 sentinel). Names / shapes are Qwen4ExpLoraSites' (Models); the host's own admission decides whether it applies them.
             if (baseConfig.Qwen4Exp is not null && (proj.EndsWith("_hyper_connection.input_mix_weight_down", StringComparison.Ordinal) | proj.EndsWith("_hyper_connection.input_mix_weight_up", StringComparison.Ordinal)
@@ -502,6 +586,11 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
 
         lock (_lock)
         {
+            if (Volatile.Read(ref _disposed))
+            {
+                if (aTransposed != 0) NativeMemory.AlignedFree((void*)aTransposed);   // it would never be freed: the adapter's buffers are gone
+                ThrowIfDisposed();
+            }
             if (!_layers.TryGetValue(key, out var w)) return 0;
             if (w.ATransposedHandle != 0)
             {
@@ -518,11 +607,21 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
         }
     }
 
+    /// <summary>True once <see cref="Dispose"/> ran: every accessor of the factors then throws <see cref="ObjectDisposedException"/>.</summary>
+    public bool IsDisposed => Volatile.Read(ref _disposed);
+
+    private void ThrowIfDisposed()
+    {
+        if (Volatile.Read(ref _disposed))
+            throw new ObjectDisposedException(nameof(LoraAdapter),
+                $"LoRA adapter '{Name}' was disposed (unloaded); a forward that still carries it must fail rather than run the base model (#2143).");
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {
         if (_disposed) return;
-        _disposed = true;
+        Volatile.Write(ref _disposed, true);
         lock (_lock)
         {
             foreach (var w in _layers.Values)
@@ -544,6 +643,15 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                     if (w.MagnitudeHandle != 0) NativeMemory.AlignedFree((void*)w.MagnitudeHandle);
                 }
                 _regionLayers.Clear();
+            }
+            if (_vision is not null)
+            {
+                foreach (var w in _vision.Values)
+                {
+                    if (w.AHandle != 0) NativeMemory.AlignedFree((void*)w.AHandle);
+                    if (w.BHandle != 0) NativeMemory.AlignedFree((void*)w.BHandle);
+                }
+                _vision.Clear();
             }
         }
     }

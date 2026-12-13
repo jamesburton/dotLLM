@@ -850,3 +850,238 @@ extern "C" __global__ void __launch_bounds__(128) q4e_dense_window_attention(
         out[((size_t)tok * nH + h) * d + c] = acc / sum;
     }
 }
+
+// ───────────────────────────── TurboQuant K/V in place (#2299, CUDA track) ─────────────────────────────
+// The QSA K/V cache of a TurboQuant run holds, per (position, kv head) head vector, `bits`-bit Lloyd-Max codes packed LSB-first at a stride of cuv 32-bit words
+// ([position, kvHead, cuv] words; a trailing zero guard word per layer) and one F16 norm ([position, kvHead]). The attention here reads those codes in code space
+// (CLAUDE.md rule 2: nothing is expanded into a wider copy): the caller has rotated q into K code space (tq_rotate_q_f32, K signs) and rotates the returned
+// code-space output back with the V signs (tq_rotate_o_f32) BEFORE the sigmoid gate.
+//   score_j = n_k[j] * scale * sum_c q~_c * centroid[code_k[j][c]]        (the K norm scales the finished dot)
+//   a~     = sum_j (p_j * n_v[j]) * centroid[code_v[j][c]] / sum_j p_j     (the V norm folds into the weight AFTER the softmax sum took the raw weight)
+// This is the scalar twin: one (row, head) per block, 128 threads, F32 softmax; the speed twins (grouped gather) are a later step.
+// mutant (test seam, 0 in production): 1 = K norm dropped, 2 = V norm folded into the softmax sum as well, 3 = KV head h % nKV instead of h / G,
+// 4 = code bit offset off by one, 5 = key position i instead of the selected block's position (sparse rows).
+__device__ __forceinline__ unsigned q4e_tq_code(const unsigned* __restrict__ w, int c, int bits, int mutant)
+{
+    const unsigned p = (unsigned)c * (unsigned)bits + (mutant == 4 ? 1u : 0u);
+    const unsigned wi = p >> 5, bo = p & 31u;
+    unsigned v = w[wi] >> bo;
+    if (bo + (unsigned)bits > 32u) v |= w[wi + 1] << (32u - bo);
+    return v & ((1u << bits) - 1u);
+}
+
+extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention_tq(
+    const float* __restrict__ q,            // [T, nH, d] F32, ALREADY rotated into K code space
+    const unsigned* __restrict__ kCodes,    // [maxLen, nKV, cuv]
+    const unsigned* __restrict__ vCodes,
+    const __half* __restrict__ kNorm,       // [maxLen, nKV]
+    const __half* __restrict__ vNorm,
+    const float* __restrict__ centroids,    // [1 << bits], scaled by 1/sqrt(d)
+    const int* __restrict__ sel,            // [rows, budgetBlocks]
+    const int* __restrict__ positions,
+    float* __restrict__ out,                // [T, nH, d] code-space (V rotation still pending)
+    int row0, int nH, int nKV, int d, int bs, int budgetBlocks, float scale, int bits, int cuv, int mutant)
+{
+    float* sm = q4e_smem();
+    const int r = blockIdx.x, tok = row0 + r, h = blockIdx.y;
+    const int pos = positions[tok];
+    const int nb = (pos + 1) / bs;
+    const bool dense = nb <= budgetBlocks;
+    const int tailCount = pos + 1 - nb * bs;
+    const int n = dense ? pos + 1 : budgetBlocks * bs + tailCount;
+    const int maxKeys = budgetBlocks * bs + bs - 1;
+    float* scores = sm;
+    float* qs = sm + maxKeys;
+    __shared__ float red[32];
+    const int kvh = mutant == 3 ? (h % nKV) : h / (nH / nKV);
+    for (int c = threadIdx.x; c < d; c += blockDim.x) qs[c] = q[((size_t)tok * nH + h) * d + c];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float localMax = -3.0e38f;
+    for (int i = warp; i < n; i += 4)
+    {
+        const int key = (dense || mutant == 5) ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs));
+        const size_t hv = (size_t)key * nKV + kvh;
+        const unsigned* w = kCodes + hv * (size_t)cuv;
+        float dot = 0.0f;
+        for (int c = lane; c < d; c += 32) dot += qs[c] * __ldg(&centroids[q4e_tq_code(w, c, bits, mutant)]);
+        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        dot *= (mutant == 1 ? 1.0f : __half2float(kNorm[hv])) * scale;
+        if (lane == 0) scores[i] = dot;
+        localMax = fmaxf(localMax, dot);
+    }
+    const float mx = q4e_block_max(localMax, red);
+    float localSum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+    {
+        const float e = expf(scores[i] - mx);
+        localSum += mutant == 2 ? e * __half2float(vNorm[(size_t)((dense || mutant == 5) ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs))) * nKV + kvh]) : e;
+        scores[i] = e;
+    }
+    const float sum = q4e_block_sum(localSum, red);
+    __syncthreads();
+    for (int c = threadIdx.x; c < d; c += blockDim.x)
+    {
+        float acc = 0.0f;
+        for (int i = 0; i < n; i++)
+        {
+            const int key = (dense || mutant == 5) ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs));
+            const size_t hv = (size_t)key * nKV + kvh;
+            acc += (scores[i] * __half2float(vNorm[hv])) * __ldg(&centroids[q4e_tq_code(vCodes + hv * (size_t)cuv, c, bits, mutant)]);
+        }
+        out[((size_t)tok * nH + h) * d + c] = acc / sum;
+    }
+}
+
+// MTP head twin (#2299): dense over the head's own code cells for the trailing `window` cells up to each row's cell position (see q4e_dense_window_attention).
+extern "C" __global__ void __launch_bounds__(128) q4e_dense_window_attention_tq(
+    const float* __restrict__ q, const unsigned* __restrict__ kCodes, const unsigned* __restrict__ vCodes,
+    const __half* __restrict__ kNorm, const __half* __restrict__ vNorm, const float* __restrict__ centroids,
+    const int* __restrict__ positions, float* __restrict__ out,
+    int row0, int nH, int nKV, int d, int window, float scale, int bits, int cuv, int mutant)
+{
+    float* sm = q4e_smem();
+    const int tok = row0 + blockIdx.x, h = blockIdx.y;
+    const int pos = positions[tok];
+    const int n = (pos + 1 < window) ? pos + 1 : window;
+    const int start = pos + 1 - n;
+    float* scores = sm;
+    float* qs = sm + window;
+    __shared__ float red[32];
+    const int kvh = mutant == 3 ? (h % nKV) : h / (nH / nKV);
+    for (int c = threadIdx.x; c < d; c += blockDim.x) qs[c] = q[((size_t)tok * nH + h) * d + c];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float localMax = -3.0e38f;
+    for (int i = warp; i < n; i += 4)
+    {
+        const size_t hv = (size_t)(start + i) * nKV + kvh;
+        const unsigned* w = kCodes + hv * (size_t)cuv;
+        float dot = 0.0f;
+        for (int c = lane; c < d; c += 32) dot += qs[c] * __ldg(&centroids[q4e_tq_code(w, c, bits, mutant)]);
+        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        dot *= (mutant == 1 ? 1.0f : __half2float(kNorm[hv])) * scale;
+        if (lane == 0) scores[i] = dot;
+        localMax = fmaxf(localMax, dot);
+    }
+    const float mx = q4e_block_max(localMax, red);
+    float localSum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+    {
+        const float e = expf(scores[i] - mx);
+        localSum += mutant == 2 ? e * __half2float(vNorm[(size_t)(start + i) * nKV + kvh]) : e;
+        scores[i] = e;
+    }
+    const float sum = q4e_block_sum(localSum, red);
+    __syncthreads();
+    for (int c = threadIdx.x; c < d; c += blockDim.x)
+    {
+        float acc = 0.0f;
+        for (int i = 0; i < n; i++)
+        {
+            const size_t hv = (size_t)(start + i) * nKV + kvh;
+            acc += (scores[i] * __half2float(vNorm[hv])) * __ldg(&centroids[q4e_tq_code(vCodes + hv * (size_t)cuv, c, bits, mutant)]);
+        }
+        out[((size_t)tok * nH + h) * d + c] = acc / sum;
+    }
+}
+
+// ───────────────────────────── n-gram (PLE) branch on the device (#2239) ─────────────────────────────
+// CPU references: Qwen4ExpPle.BuildRowIndices / PleRowCodec.Decode, Qwen4ExpPleBranch.ApplyProjectedBf16. The residual stays BF16 (widen, add in F32 registers,
+// round once); the gathered embedding and the key / value projections are F16 (the GEMMs read and write them directly), the dilated-conv input and its history F32 (James sign-off 2026-12-07, an exception to precision rule 1: +16 KB per row, restores LoRA cross-device parity to host level).
+
+// llama.cpp-style "host get_rows before the graph": the host hashed the ids and copied only the needed table rows, still PACKED, to the device (`rows`, rowBytes each, row
+// t * numHeads + h at that index * rowBytes). One block per row: decode it into emb (F16). kind: 0 F32, 1 F16, 2 BF16, 3 IQ4_NL.
+__device__ __constant__ int q4e_kv_iq4nl[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+
+extern "C" __global__ void __launch_bounds__(128) q4e_ple_gather(const unsigned char* __restrict__ rows, __half* __restrict__ emb, int rowDim, int kind, long long rowBytes)
+{
+    const unsigned char* row = rows + (size_t)blockIdx.x * (size_t)rowBytes;
+    for (int e = threadIdx.x; e < rowDim; e += blockDim.x)
+    {
+        float v;
+        if (kind == 3)
+        {
+            const unsigned char* blk = row + (size_t)(e >> 5) * 18;
+            const int i = e & 31;
+            const float d = __half2float(*(const __half*)blk);
+            const unsigned q = blk[2 + (i & 15)];
+            v = d * (float)q4e_kv_iq4nl[i < 16 ? (q & 0xF) : (q >> 4)];
+        }
+        else if (kind == 1) v = __half2float(((const __half*)row)[e]);
+        else if (kind == 2) v = __bfloat162float(((const __nv_bfloat16*)row)[e]);
+        else v = ((const float*)row)[e];
+        emb[(size_t)blockIdx.x * rowDim + e] = __float2half_rn(v);
+    }
+}
+
+// Part A: one block per (stream, token). key / value F16 projections, residual RT. gate F32 [T, hc], normed F32 [T, hc*hidden] (E23). gamma = [normKey | normQuery | normConv] F32.
+template <typename RT>
+__device__ void q4e_ple_a_impl(const __half* __restrict__ key, const RT* __restrict__ res, const __half* __restrict__ value, const float* __restrict__ gamma,
+    float* __restrict__ normed, float* __restrict__ gateOut, int hc, int hidden, float eps)
+{
+    __shared__ float red[32];
+    const int s = blockIdx.x, t = blockIdx.y;
+    const size_t row = (size_t)hc * hidden, off = (size_t)t * row + (size_t)s * hidden, go = (size_t)s * hidden;
+    float sk = 0.0f, sq = 0.0f;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) { const float k = __half2float(key[off + i]), q = Q4eCvt<RT>::ld(res, off + i); sk += k * k; sq += q * q; }
+    const float rk = 1.0f / sqrtf(q4e_block_sum(sk, red) / (float)hidden + eps);
+    const float rq = 1.0f / sqrtf(q4e_block_sum(sq, red) / (float)hidden + eps);
+    float dp = 0.0f;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x)
+        dp += (__half2float(key[off + i]) * rk * gamma[go + i]) * (Q4eCvt<RT>::ld(res, off + i) * rq * gamma[row + go + i]);
+    const float g = q4e_block_sum(dp, red) / sqrtf((float)hidden);
+    const float m = sqrtf(fmaxf(fabsf(g), 1e-6f));
+    const float sg = g > 0.0f ? m : (g < 0.0f ? -m : 0.0f);
+    const float gate = 1.0f / (1.0f + expf(-sg));
+    if (threadIdx.x == 0) gateOut[(size_t)t * hc + s] = gate;
+    float sgq = 0.0f;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) { const float gv = gate * __half2float(value[(size_t)t * hidden + i]); sgq += gv * gv; }
+    const float rg = 1.0f / sqrtf(q4e_block_sum(sgq, red) / (float)hidden + eps);
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x)
+        normed[off + i] = gate * __half2float(value[(size_t)t * hidden + i]) * rg * gamma[2 * row + go + i];
+}
+
+// Part B: dilated depthwise causal conv + SiLU over [hist ; normed], then res = rn((res + gate * value) + silu(conv)). One thread per (channel, token).
+template <typename RT>
+__device__ void q4e_ple_b_impl(RT* __restrict__ res, const __half* __restrict__ value, const float* __restrict__ gate, const float* __restrict__ normed,
+    const float* __restrict__ hist, const float* __restrict__ tap, int hc, int hidden, int kernelSize, int dilation, int histRows)
+{
+    const size_t row = (size_t)hc * hidden;
+    const int t = blockIdx.y;
+    const size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= row) return;
+    float acc = 0.0f;
+    for (int k = 0; k < kernelSize; ++k)
+    {
+        const int src = t + k * dilation;
+        const float x = src < histRows ? hist[(size_t)src * row + c] : normed[(size_t)(src - histRows) * row + c];
+        const float w = tap[(size_t)k * row + c];
+        acc = k == 0 ? x * w : fmaf(x, w, acc);
+    }
+    const float y = acc / (1.0f + expf(-acc));
+    const int si = (int)(c / (size_t)hidden);
+    const float gated = __half2float(value[(size_t)t * hidden + (c - (size_t)si * hidden)]) * gate[(size_t)t * hc + si];
+    const size_t ro = (size_t)t * row + c;
+    float r = Q4eCvt<RT>::ld(res, ro);
+    r = r + gated;
+    r = r + y;
+    Q4eCvt<RT>::st(res, ro, r);
+}
+
+#define Q4E_PLE_KERNELS(SUF, RT) \
+extern "C" __global__ void __launch_bounds__(256) q4e_ple_a_##SUF(const __half* key, const RT* res, const __half* value, const float* gamma, float* normed, float* gateOut, int hc, int hidden, float eps) { q4e_ple_a_impl<RT>(key, res, value, gamma, normed, gateOut, hc, hidden, eps); } \
+extern "C" __global__ void __launch_bounds__(256) q4e_ple_b_##SUF(RT* res, const __half* value, const float* gate, const float* normed, const float* hist, const float* tap, int hc, int hidden, int kernelSize, int dilation, int histRows) { q4e_ple_b_impl<RT>(res, value, gate, normed, hist, tap, hc, hidden, kernelSize, dilation, histRows); }
+
+Q4E_PLE_KERNELS(f32, float)
+Q4E_PLE_KERNELS(bf16, __nv_bfloat16)
+
+// dst[j] = [src ; normed] row (shift + j), j in [0, histRows): the conv-history advance (shift = rows of the chunk). src and dst are different buffers. grid = (ceil(row / 256), histRows).
+extern "C" __global__ void __launch_bounds__(256) q4e_ple_hist(const float* __restrict__ src, const float* __restrict__ normed, float* __restrict__ dst, int row, int histRows, int shift)
+{
+    const int j = blockIdx.y;
+    const size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= (size_t)row) return;
+    const int s = shift + j;
+    dst[(size_t)j * row + c] = s < histRows ? src[(size_t)s * row + c] : normed[(size_t)(s - histRows) * row + c];
+}

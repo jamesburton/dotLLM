@@ -16,7 +16,8 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly  buffer BufIq     { float iq[]; };      // [T, heads*dim] normed + rotated
-layout(set = 0, binding = 1, std430) readonly  buffer BufPooled { float pooled[]; };  // [blocks, dim]
+layout(set = 0, binding = 1, std430) readonly  buffer BufPooled { uint  pooledW[]; }; // [blocks, dim] F16, two per word (#2306); dim is even
+float pooledAt(uint i) { return unpackHalf2x16(pooledW[i >> 1u] >> ((i & 1u) * 16u)).x; }
 layout(set = 0, binding = 2, std430) writeonly buffer BufScores { float scores[]; };  // [qCount, nbCap]
 
 layout(push_constant) uniform PushConstants {
@@ -51,7 +52,7 @@ void main() {
 #ifdef SCORE_V2
     for (uint b = tileStart + gl_SubgroupID; b < tileEnd; b += gl_NumSubgroups) {
         float kv[8];
-        [[unroll]] for (uint j = 0u; j < 8u; j++) { uint d = lane + j * sgSize; kv[j] = d < pc.dim ? pooled[b * pc.dim + d] : 0.0; }
+        [[unroll]] for (uint j = 0u; j < 8u; j++) { uint d = lane + j * sgSize; kv[j] = d < pc.dim ? pooledAt(b * pc.dim + d) : 0.0; }
         float s = 0.0;
         for (uint h = 0u; h < pc.heads; h++) {
             float part = 0.0;
@@ -66,7 +67,7 @@ void main() {
         float s = 0.0;
         for (uint h = 0u; h < pc.heads; h++) {
             float part = 0.0;
-            for (uint d = lane; d < pc.dim; d += sgSize) part += qs[h * pc.dim + d] * pooled[b * pc.dim + d];
+            for (uint d = lane; d < pc.dim; d += sgSize) part += qs[h * pc.dim + d] * pooledAt(b * pc.dim + d);
             float dot = subgroupAdd(part);
             if (dot > 0.0) s += dot;
         }

@@ -194,11 +194,9 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     {
         if (Mutation == Mutant.SkipAll || rows <= 0) return;
         int e = Mutation == Mutant.WrongExpert ? (expert + 1) % Math.Max(NumExperts, 1) : expert;
-        if (!_weights.TryGet(Layer, $"mlp.experts.{e}.{proj}", out nint a, out nint b, out int inDim, out int outDim)) return;
-        float scale = _weights.Scale;
+        if (!_weights.TryGet(Layer, $"mlp.experts.{e}.{proj}", out nint a, out nint b, out int inDim, out int outDim, out int rank, out float scale)) return;
         if (scale == 0f) return;   // y + 0 would turn -0 into +0: leave y untouched
         if (Mutation == Mutant.DropScale) scale = 1f;
-        int rank = _weights.Rank;
         EnsureTmp(TmpBytes(rows));
 
         if (Mutation == Mutant.SwapDims)
@@ -244,11 +242,9 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         if (Mutation == Mutant.SkipRouting && proj is "mlp.gate" or "mlp.shared_expert_gate") return;
         if (SiteMutantSkips(proj)) return;
         int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
-        if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
-        float scale = _weights.Scale;
+        if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim, out int rank, out float scale)) return;
         if (scale == 0f) return;   // y + 0 would turn -0 into +0: leave y untouched
         if (Mutation == Mutant.DropScale) scale = 1f;
-        int rank = _weights.Rank;
         EnsureTmp(TmpBytes(rows));
         LaunchDelta(kernels, x, b, a, y, rows, inDim, outDim, rank, scale, stream);   // y += scale * A (B x), F32 accumulate
         AppliedSites++;
@@ -283,13 +279,11 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     {
         if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || rows <= 0 || SiteMutantSkips(proj)) return;
         int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
-        if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
-        float scale = _weights.Scale;
+        if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim, out int rank, out float scale)) return;
         if (scale == 0f) return;   // y + 0 would turn -0 into +0: leave y untouched
         if (!kernels.HasLoraDeltaF16Act)
             throw new NotSupportedException("CUDA qwen4exp LoRA: lora_delta_f16act.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
         if (Mutation == Mutant.DropScale) scale = 1f;
-        int rank = _weights.Rank;
         // The F16-activation kernels have F32 and BF16 stage-1 tmp only (no q8_0 variant): a q8_0 hook runs these few small mixer sites with BF16 tmp (wider than q8_0, so never less accurate).
         bool bf16 = Storage != TmpStorage.F32;
         EnsureTmp((long)rows * rank * (bf16 ? sizeof(ushort) : sizeof(float)));
@@ -307,14 +301,12 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     {
         if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || rows <= 0) return;
         int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
-        if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
+        if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim, out int rank, out float scale)) return;
         if (outDim != sliceCount * sliceWidth)
             throw new InvalidOperationException($"LoRA site '{proj}' has output width {outDim}, but the layer has {sliceCount} shared experts of width {sliceWidth}.");
-        float scale = _weights.Scale;
         if (scale == 0f) return;
         if (Mutation == Mutant.DropScale) scale = 1f;
         int k = Mutation == Mutant.WrongSharedSlice ? (sliceIndex + 1) % sliceCount : sliceIndex;
-        int rank = _weights.Rank;
         EnsureTmp(TmpBytes(rows));
         nint aSlice = a + (nint)((long)k * sliceWidth * rank * sizeof(ushort));
         LaunchDelta(kernels, x, b, aSlice, y, rows, inDim, sliceWidth, rank, scale, stream);
@@ -334,13 +326,11 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     {
         if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || rows <= 0) return;
         int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
-        if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
+        if (!_weights.TryGet(layer, proj, out nint a, out nint b, out int inDim, out int outDim, out int rank, out float scale)) return;
         if (inDim != sliceCount * sliceWidth)
             throw new InvalidOperationException($"LoRA site '{proj}' has input width {inDim}, but the layer has {sliceCount} shared experts of width {sliceWidth}.");
-        float scale = _weights.Scale;
         if (scale == 0f) return;
         if (Mutation == Mutant.DropScale) scale = 1f;
-        int rank = _weights.Rank;
         if (!_inputBlocks.TryGetValue((layer, proj, sliceCount), out nint blocks))
         {
             long bytes = (long)sliceCount * rank * sliceWidth * sizeof(ushort);
@@ -372,7 +362,7 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     {
         if (Mutation is Mutant.SkipAll or Mutant.SkipNonExpert || (Mutation == Mutant.SkipRouting && proj is "mlp.gate" or "mlp.shared_expert_gate") || SiteMutantSkips(proj)) return false;
         int layer = Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
-        return _weights.Scale != 0f && _weights.TryGet(layer, proj, out _, out _, out _, out _);
+        return _weights.TryGet(layer, proj, out _, out _, out _, out _, out _, out float siteScale) && siteScale != 0f;
     }
 
     /// <summary>Stage-1 tmp format this hook runs with right now (true = BF16): <see cref="TmpBf16Override"/>, else the environment.</summary>
@@ -400,6 +390,14 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     public void ReserveTmp(int rows)
     {
         if (rows > 0) EnsureTmp(TmpBytes(rows));
+    }
+
+    /// <summary>Frees the stage-1 tmp (#2292); the next <see cref="ReserveTmp"/> allocates again. The stream must be idle.</summary>
+    internal void ReleaseTmp()
+    {
+        if (_tmp != 0) CudaDriverApi.cuMemFree_v2(_tmp);
+        _tmp = 0;
+        _tmpBytes = 0;
     }
 
     private void EnsureTmp(long bytes)

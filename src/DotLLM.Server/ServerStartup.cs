@@ -172,13 +172,12 @@ public static class ServerStartup
     /// Creates a bare <see cref="ServerState"/> with no model loaded.
     /// The server starts and serves UI, but inference requests return 503 until a model is loaded.
     /// </summary>
-    public static ServerState CreateBareState(ServerOptions options) => new()
+    public static ServerState CreateBareState(ServerOptions options) => WithLoraRegistry(new()
     {
         Options = options,
         IsReady = false,
-        LoraRegistry = CreateLoraRegistry(),
         Residency = CreateResidencyManager(options),
-    };
+    });
 
     /// <summary>
     /// Builds a <see cref="ModelResidencyManager"/> from the residency-related fields of
@@ -194,15 +193,30 @@ public static class ServerStartup
     /// <summary>
     /// Builds the process-wide LoRA adapter registry. The factory delegate
     /// uses <see cref="PeftAdapterLoader.LoadFromDirectory"/> so adapters can
-    /// be loaded from disk via <c>POST /v1/lora/load</c>.
+    /// be loaded from disk via <c>POST /v1/lora/load</c>. <paramref name="baseConfig"/> is read
+    /// at each load (the registry survives model swaps) and returns the current model's config:
+    /// the PEFT loader needs it to put q/k rows into the order of a llama.cpp Llama-family GGUF
+    /// (#2200). An adapter keeps the layout of the model that was current when it was loaded.
     /// </summary>
-    /// <param name="currentConfig">
-    /// Reads the CURRENT model's config at each adapter load (not one captured at construction, so a model swap is honoured). A PEFT adapter with Gated-DeltaNet tensors needs it (the value-head
-    /// permutation depends on the head counts, #2143) and is refused when it returns null.
-    /// </param>
-    public static ILoraAdapterRegistry CreateLoraRegistry(Func<ModelConfig?>? currentConfig = null)
-        => new LoraAdapterRegistry(
-            (name, path) => GgufLoraAdapterLoader.LoadAny(name, path, currentConfig?.Invoke()));
+    public static ILoraAdapterRegistry CreateLoraRegistry(Func<ModelConfig?>? baseConfig = null)
+        => new LoraAdapterRegistry((name, path) =>
+        {
+            var config = baseConfig?.Invoke();
+            // A PEFT directory is in Hugging Face q/k row order; which order it must be stored in depends on the base, so with no current model
+            // (bare start, idle-unloaded, mid-swap) it is refused rather than guessed (#2200). Admission re-checks the order against the model that runs it.
+            if (config is null && !GgufLoraAdapterLoader.IsGgufAdapterPath(path))
+                throw new LoraNotSupportedException(
+                    $"LoRA adapter '{name}': a PEFT directory needs the base model to be active (its q_proj / k_proj row order depends on the base, #2200), "
+                    + "and no model is active now. Send a request to (or load) the model first, then load the adapter.");
+            return GgufLoraAdapterLoader.LoadAny(name, path, config);
+        });
+
+    /// <summary>Gives <paramref name="state"/> a LoRA registry that resolves the base config from the state itself at each load (#2200).</summary>
+    private static ServerState WithLoraRegistry(ServerState state)
+    {
+        state.LoraRegistry = CreateLoraRegistry(() => state.Config);
+        return state;
+    }
 
     /// <summary>
     /// Loads a model from the given GGUF path and returns a fully populated <see cref="ServerState"/>.
@@ -347,7 +361,7 @@ public static class ServerStartup
             Console.WriteLine($"[dotllm] CPU inference, {config.Architecture} encoder ({threading.EffectiveThreadCount} threads); embeddings only");
             model = BertEncoderModel.LoadFromGguf(gguf, config, threading);
         }
-        return new ServerState
+        return WithLoraRegistry(new ServerState
         {
             Options = options,
             Config = config,
@@ -357,11 +371,10 @@ public static class ServerStartup
             Tokenizer = tokenizer,
             LoadedModelPath = resolvedPath,
             CurrentGguf = gguf,
-            LoraRegistry = CreateLoraRegistry(() => config),
             Residency = CreateResidencyManager(options),
             EstimatedBytes = SafeFileLength(resolvedPath),
             LastUsedUtc = DateTimeOffset.UtcNow,
-        };
+        });
     }
 
     /// <summary>Fitted windows below this many tokens get a loud warning: agent clients cannot work in less.</summary>
@@ -635,10 +648,28 @@ public static class ServerStartup
     }
 
     /// <summary>
+    /// The Qwen4-35B-A3B K/V refusal decidable before the model loads (#2309; <see cref="Qwen4ExpKv.Refusal"/>): a quantized side next to an unquantized one, and for an
+    /// explicit GPU device q4_0, a K/V pair that differs and Edge0. Null for any other architecture, TurboQuant (its own refusal) and an <c>auto</c> device, whose
+    /// backend-specific rules the post-load <see cref="Qwen4ExpKv.ApplyToModel"/> repeats.
+    /// </summary>
+    internal static string? PreLoadQwen4ExpKvRefusal(ServerOptions options, ModelConfig config, bool isEdge0 = false)
+    {
+        if (config.Architecture != Architecture.Qwen4Exp) return null;
+        var backend = DeviceSpec.Parse(options.Device).Kind switch
+        {
+            DeviceKind.Cpu => KvBackendKind.Cpu,
+            DeviceKind.Cuda => KvBackendKind.Cuda,
+            DeviceKind.Vulkan => KvBackendKind.Vulkan,
+            _ => KvBackendKind.Unknown,
+        };
+        return Qwen4ExpKv.Refusal(options.CacheTypeK, options.CacheTypeV, 0, backend, isEdge0, out _);
+    }
+
+    /// <summary>
     /// The TurboQuant refusal decidable before the model loads (#1888): mixed formats, a GPU device, the paged cache, the geometry, a draft
     /// model. Null when nothing is wrong yet; the post-load pass then checks the backend an <c>auto</c> device landed on, the host and MTP.
     /// </summary>
-    internal static string? PreLoadTurboQuantRefusal(ServerOptions options, ModelConfig config)
+    internal static string? PreLoadTurboQuantRefusal(ServerOptions options, ModelConfig config, bool isEdge0 = false)
     {
         var kv = BuildKvConfig(options, out string? mismatch);
         var backend = DeviceSpec.Parse(options.Device).Kind switch
@@ -649,7 +680,7 @@ public static class ServerStartup
             _ => KvBackendKind.Unknown,
         };
         return TurboQuantKv.PreLoadRefusal(kv, mismatch, KvCommand.Serve, backend, options.UsePaged, config,
-            hasDraftModel: !string.IsNullOrEmpty(options.SpeculativeModel));
+            hasDraftModel: !string.IsNullOrEmpty(options.SpeculativeModel), isEdge0: isEdge0);
     }
 
     /// <summary>
@@ -751,14 +782,22 @@ public static class ServerStartup
         ValidateSpeculativeDraftEarly(options, config);
 
         // #1888: a TurboQuant KV request that cannot run for real fails now, before the weights load.
-        if (PreLoadTurboQuantRefusal(options, config) is { } tqRefusal)
+        if (PreLoadTurboQuantRefusal(options, config, DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } tqRefusal)
         {
             gguf.Dispose();
             throw new InvalidServerOptionException(tqRefusal);
         }
 
+        // #2309: a qwen4exp K/V request that cannot run is refused now, before the weights load (the post-load pass repeats the backend-specific rules for an auto device).
+        if (PreLoadQwen4ExpKvRefusal(options, config, DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eRefusal)
+        {
+            gguf.Dispose();
+            throw new InvalidServerOptionException(q4eRefusal);
+        }
+
         // #1892: a TurboQuant request plans its real KV bytes (codes + norms) in the automatic GPU split, not the F16 figure.
-        KvCacheConfig? tqPlanKv = BuildKvConfig(options, out _) is { IsTurboQuantAny: true } planKv ? planKv : null;
+        // #2309: so does a qwen4exp q8_0 / f16 flag, which plans the instance format and wins over DOTLLM_*_QWEN4EXP_KV.
+        KvCacheConfig? tqPlanKv = DeviceModelLoader.PlanKv(config, options.CacheTypeK, options.CacheTypeV, 0);
 
         if (options.GpuLayers is { } requestedLayers && requestedLayers > config.NumLayers)
             Console.WriteLine($"[dotllm] Requested {requestedLayers} GPU layers but {Path.GetFileName(resolvedPath)} has {config.NumLayers}; using all {config.NumLayers}.");
@@ -823,6 +862,15 @@ public static class ServerStartup
             gguf.Dispose();
             throw new InvalidServerOptionException(tqPostRefusal);
         }
+        // #2309: the per-instance qwen4exp K/V format (a no-op after the load plan fixed it; the CPU model keeps the engine's quantized cache). A refusal is a startup error.
+        if (Qwen4ExpKv.ApplyToModel(model, options.CacheTypeK, options.CacheTypeV, 0, out string? q4eKvNotice) is { } q4eApplyRefusal)
+        {
+            model.Dispose();
+            gguf.Dispose();
+            throw new InvalidServerOptionException(q4eApplyRefusal);
+        }
+        if (q4eKvNotice is not null)
+            Console.WriteLine($"[dotllm] NOTICE: {q4eKvNotice}");
 
         Func<ModelConfig, int, IKvCache>? kvFactory = null;
         PagedKvCacheFactory? pagedFactory = null;
@@ -835,6 +883,8 @@ public static class ServerStartup
             // decoded history) on CPU, CUDA and Vulkan; the shared helper builds the backend's cache, never another one.
             Console.WriteLine($"[dotllm] Using TurboQuant KV-cache ({kvConfig.TurboQuantBits}-bit, data-oblivious" +
                 (kvConfig.TurboQuantUseQjl ? ", QJL unbiased scores, dequant-scratch CPU path)." : ", read in place in code space)."));
+            if (TurboQuantKv.QualityWarning(kvConfig, config) is { } tqWarn)
+                Console.WriteLine($"[dotllm] {tqWarn}");
             kvFactory = TurboQuantKv.CreateFactory(model, kvConfig);
         }
         else if (vulkanKvFactory is not null)
@@ -929,6 +979,13 @@ public static class ServerStartup
                 Console.WriteLine("[dotllm] Paged KV-cache not supported for CUDA LFM2; using the model's own sparse cache.");
             kvFactory = (cfg, size) => lfmModel.CreateKvCache(size);
         }
+        else if (model is DotLLM.Cuda.Architectures.CudaLfm3TransformerModel lfm3Model)
+        {
+            DotLLM.Cuda.Architectures.CudaLfm3TransformerModel.ValidateKvStorage(kvConfig.KeyDType, kvConfig.ValueDType);
+            if (options.UsePaged)
+                Console.WriteLine("[dotllm] Paged KV-cache not supported for CUDA LFM3; using the model's own F16 cache.");
+            kvFactory = (cfg, size) => lfm3Model.CreateKvCache(size);
+        }
         else if (model is DotLLM.Cuda.Architectures.CudaNemotronHTransformerModel nemotronHModel)
         {
             // #729: the all-GPU fallback for a partial request on Nemotron-H; sparse attention-only KV.
@@ -971,8 +1028,15 @@ public static class ServerStartup
             // generic paged/simple KV-cache paths.
             if (options.UsePaged)
                 Console.WriteLine("[dotllm] Paged KV-cache not supported for Qwen3MoeHybrid hybrid GPU model (#274); using the model's own internal KV-cache.");
-            else if (kvConfig.IsQuantized)
+            else if (kvConfig.IsQuantized && qwen3MoeHybridModel.Config.Architecture != Architecture.Qwen4Exp)
                 Console.WriteLine("[dotllm] KV-cache quantization not supported for Qwen3MoeHybrid hybrid GPU model (#274); using the model's own internal KV-cache.");
+            if (qwen3MoeHybridModel.Config.Architecture == Architecture.Qwen4Exp && !qwen3MoeHybridModel.IsEdge0Host)
+            {
+                // #2309: the instance format was fixed by the load plan / ApplyToModel; refuse a request this instance does not store, and say what it stores.
+                try { qwen3MoeHybridModel.ValidateKvRequest(kvConfig.KeyDType, kvConfig.ValueDType, 0); }
+                catch (NotSupportedException ex) { model.Dispose(); gguf.Dispose(); throw new InvalidServerOptionException(ex.Message); }
+                Console.WriteLine($"[dotllm] KV storage: {qwen3MoeHybridModel.KvStorageLabel} K/V ({qwen3MoeHybridModel.KvBytesPerPosition} bytes/token over the QSA layers).");
+            }
             kvFactory = (cfg, size) => qwen3MoeHybridModel.CreateKvCache(size);
         }
         else if (options.UsePaged && !kvConfig.IsQuantized && IsHybridOrRecurrentCpuModel(config, model))
@@ -1171,10 +1235,11 @@ public static class ServerStartup
         {
             // #1324: the window is the capacity the caches were sized for at load (--ctx-size, reduced to fit), already in Config.
             config = q4Vulkan.Config;
-            long perToken = DotLLM.Vulkan.VulkanQwen4ExpTransformerModel.KvBytesPerToken(config);
+            // #2309: this instance's own format (a --cache-type request fixes it per instance), not the process-wide default.
+            long perToken = q4Vulkan.InstanceKvBytesPerToken;
             Console.WriteLine($"[dotllm] Context window: {config.MaxSequenceLength} tokens" +
                 (options.ContextSize is > 0 ? " (--ctx-size" + (options.ContextSize > config.MaxSequenceLength ? $" {options.ContextSize} reduced to fit the device" : "") + ")" : " (default)") +
-                $"; K/V + indexer {perToken / 1024.0:F1} KiB/token ({DotLLM.Vulkan.VulkanQwen4ExpTransformerModel.KvStorage.ToString().ToLowerInvariant()} K/V), " +
+                $"; K/V + indexer {perToken / 1024.0:F1} KiB/token ({q4Vulkan.InstanceKvStorage.ToString().ToLowerInvariant()} K/V), " +
                 $"{perToken * (long)config.MaxSequenceLength / 1048576.0:F0} MiB if the window fills (allocated lazily). Raise with --ctx-size.");
         }
         else if (model is DotLLM.Cuda.HybridTransformerModel split)
@@ -1205,7 +1270,9 @@ public static class ServerStartup
         bool cloverBlock = model.Config.Clover is not null
             && TextGenerator.ParseCloverDecodeOption(Environment.GetEnvironmentVariable("DOTLLM_CLOVER_DECODE") ?? "causal") == CloverDecodeMode.Block;
         // A model served as "base + adapter" (#2111) builds no scheduler: its batch forward carries no adapter, so a scheduled request would be answered by the BASE model.
+        // Forced / suffix-automaton drafting (#2290, DOTLLM_SPEC_FORCED / DOTLLM_SPEC_SAM) is a TextGenerator path like prompt lookup: the scheduler would ignore it.
         if ((pagedFactory is not null || vulkanScheduler) && kvFactory is not null && draftModel is null && !mtpActive && options.PromptLookup is null
+            && DotLLM.Engine.Speculation.HybridDraftOptions.FromEnvironment() is null
             && !cloverBlock && SchedulerAllowed(options, null))
         {
             var schedulerOptions = ResolveSchedulerOptions(options);
@@ -1242,7 +1309,7 @@ public static class ServerStartup
 
         long estimatedBytes = SafeFileLength(resolvedPath);
 
-        return new ServerState
+        return WithLoraRegistry(new ServerState
         {
             Options = options,
             TernaryAdapters = ternaryAdapters,
@@ -1269,11 +1336,10 @@ public static class ServerStartup
             DraftGguf = draftGguf,
             MtpActive = mtpActive,
             MtpStatus = mtpDecision.Status,
-            LoraRegistry = CreateLoraRegistry(() => config),
             Residency = CreateResidencyManager(options),
             EstimatedBytes = estimatedBytes,
             LastUsedUtc = DateTimeOffset.UtcNow,
-        };
+        });
     }
 
     /// <summary>Model classes whose forward applies a runtime LoRA adapter on every projection of a Qwen3.5 hybrid (Bonsai 2 / 2.5), checked by name (#2097, #2111).</summary>

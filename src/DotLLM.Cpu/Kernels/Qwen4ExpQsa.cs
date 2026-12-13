@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Numerics.Tensors;
 using System.Runtime.CompilerServices;
+using DotLLM.Core.Attention;
 
 namespace DotLLM.Cpu.Kernels;
 
@@ -287,6 +288,7 @@ public sealed unsafe class Qwen4ExpQsaState : IDisposable
 public sealed unsafe class Qwen4ExpDenseKv : IDisposable
 {
     private readonly Qwen4ExpNativeBuffer _k = new(), _v = new();
+    private ITurboQuantKvCache? _tq;
 
     /// <summary>KV row width <c>numKvHeads * headDim</c>.</summary>
     public int KvStride { get; }
@@ -302,25 +304,70 @@ public sealed unsafe class Qwen4ExpDenseKv : IDisposable
         KvStride = kvStride;
     }
 
-    /// <summary>Keys <c>[Length, KvStride]</c>.</summary>
+    /// <summary>
+    /// The TurboQuant code store holding the cells (one layer: codes + norms), or null when the cells are F32 (#2299). While set, <see cref="Keys"/> /
+    /// <see cref="Values"/> are empty: nothing is decoded into a history, attention reads the codes.
+    /// </summary>
+    public ITurboQuantKvCache? TurboQuant => _tq;
+
+    /// <summary>
+    /// Chooses the cell format for an EMPTY store: codes of the trunk cache's codec (<paramref name="trunk"/> non-null; the head gets its own one-layer cache
+    /// built from the trunk's, so bits, seed and norm format are the trunk's by construction), or F32 (<paramref name="trunk"/> null). Idempotent when the
+    /// store already holds that codec. A store that already holds cells cannot change format (the cells would be lost or decoded).
+    /// </summary>
+    /// <param name="trunk">The trunk's in-place cache, or null for F32 cells.</param>
+    /// <param name="maxCells">Cells the code store must hold.</param>
+    public void UseFormatOf(ITurboQuantKvCache? trunk, int maxCells)
+    {
+        if (trunk is null)
+        {
+            if (_tq is null) return;
+            if (Length > 0) throw new InvalidOperationException("The MTP head already holds TurboQuant cells; it cannot switch to F32 cells.");
+            _tq.Dispose(); _tq = null;
+            return;
+        }
+        if (_tq is not null && _tq.HasSameCodec(trunk) && _tq.MaxLength >= maxCells) return;
+        if (Length > 0)
+            throw new InvalidOperationException("The MTP head already holds cells in another KV format or codec; it cannot adopt the trunk's.");
+        _tq?.Dispose();
+        _tq = trunk.CreateCompanion(1, Math.Max(maxCells, 1));
+    }
+
+    /// <summary>Keys <c>[Length, KvStride]</c> (F32 cells only; empty in TurboQuant mode).</summary>
     public ReadOnlySpan<float> Keys => _k.Pointer == null ? default : new ReadOnlySpan<float>(_k.Pointer, Length * KvStride);
 
-    /// <summary>Values <c>[Length, KvStride]</c>.</summary>
+    /// <summary>Values <c>[Length, KvStride]</c> (F32 cells only; empty in TurboQuant mode).</summary>
     public ReadOnlySpan<float> Values => _v.Pointer == null ? default : new ReadOnlySpan<float>(_v.Pointer, Length * KvStride);
 
     /// <summary>Resident bytes.</summary>
-    public long Bytes => _k.Bytes + _v.Bytes;
+    public long Bytes => _k.Bytes + _v.Bytes + (_tq?.AllocatedBytes ?? 0);
 
     /// <summary>Drops every cell at or beyond <paramref name="length"/> (a length change; the rows stay until overwritten).</summary>
     public void Truncate(int length)
     {
         if ((uint)length > (uint)Length) throw new ArgumentOutOfRangeException(nameof(length), $"{length} is beyond the {Length} held cells.");
         Length = length;
+        _tq?.Rollback(length);   // codes and norms are position-indexed and self-contained: a rollback is a length change, the next encode overwrites both
     }
 
-    /// <summary>Appends <paramref name="count"/> K/V rows at <see cref="Length"/>.</summary>
-    public void Append(ReadOnlySpan<float> k, ReadOnlySpan<float> v, int count)
+    /// <summary>Appends <paramref name="count"/> K/V rows at <see cref="Length"/> (encoded to codes + norms in TurboQuant mode).</summary>
+    public unsafe void Append(ReadOnlySpan<float> k, ReadOnlySpan<float> v, int count)
     {
+        if (_tq is not null)
+        {
+            int[] positions = System.Buffers.ArrayPool<int>.Shared.Rent(count);
+            try
+            {
+                for (int i = 0; i < count; i++) positions[i] = Length + i;
+                fixed (float* kp = k) fixed (float* vp = v)
+                    _tq.Update(new DotLLM.Core.Tensors.TensorRef(count, KvStride, DotLLM.Core.Tensors.DType.Float32, -1, (nint)kp),
+                               new DotLLM.Core.Tensors.TensorRef(count, KvStride, DotLLM.Core.Tensors.DType.Float32, -1, (nint)vp),
+                               positions.AsSpan(0, count), 0);
+            }
+            finally { System.Buffers.ArrayPool<int>.Shared.Return(positions); }
+            Length += count;
+            return;
+        }
         long end = (long)(Length + count) * KvStride;
         _k.EnsureCapacity(end); _v.EnsureCapacity(end);
         k.Slice(0, count * KvStride).CopyTo(_k.Slice((long)Length * KvStride, count * KvStride));
@@ -329,7 +376,7 @@ public sealed unsafe class Qwen4ExpDenseKv : IDisposable
     }
 
     /// <inheritdoc/>
-    public void Dispose() { _k.Dispose(); _v.Dispose(); }
+    public void Dispose() { _k.Dispose(); _v.Dispose(); _tq?.Dispose(); _tq = null; }
 }
 
 /// <summary>
@@ -517,6 +564,90 @@ public static class Qwen4ExpQsa
         }
     }
 
+    /// <summary>
+    /// GQA attention of one query token over an explicit key list that lives in an in-place TurboQuant cache (#2299): the CODE-SPACE twin of
+    /// <see cref="AttendKeys"/>. <paramref name="qRot"/> is the query already rotated into K code space (<see cref="TurboQuantRotation.RotateQueryInPlace"/>);
+    /// each listed K / V head vector is decoded one at a time into a <c>headDim</c>-float row (<c>norm * centroid[code]</c>, the bounded per-worker row
+    /// <c>Attention.ExecuteTurboQuant</c> uses: no decoded history, no scratch the size of the key list), and the value sum is accumulated in code space.
+    /// <paramref name="output"/> is therefore in V code space: the caller rotates it back (<see cref="TurboQuantRotation.RotateOutputInPlace"/>) BEFORE the
+    /// sigmoid gate, which is elementwise in the original space and does not commute with the rotation.
+    /// Same loop nest, same softmax and same accumulation order as the grouped <see cref="AttendKeys"/>; only the row load differs.
+    /// </summary>
+    /// <param name="qRot">The token's rotated queries <c>[numHeads, headDim]</c>.</param>
+    /// <param name="cache">The in-place cache holding the keys.</param>
+    /// <param name="slot">Layer slot inside <paramref name="cache"/>.</param>
+    /// <param name="keyIdx">Attended positions (any order; selected blocks are gathered, not a range).</param>
+    /// <param name="numHeads">Query heads.</param>
+    /// <param name="numKvHeads">KV heads (must equal the cache layout).</param>
+    /// <param name="headDim">Head width (must equal the cache layout).</param>
+    /// <param name="scale">Softmax scale.</param>
+    /// <param name="output">Destination <c>[numHeads, headDim]</c>, in V code space.</param>
+    /// <param name="scores">Scratch <c>[keyIdx.Length * (numHeads / numKvHeads)]</c>.</param>
+    [SkipLocalsInit]
+    internal static unsafe void AttendKeysTurboQuant(ReadOnlySpan<float> qRot, ITurboQuantKvCache cache, int slot, ReadOnlySpan<int> keyIdx,
+                                                     int numHeads, int numKvHeads, int headDim, float scale, Span<float> output, Span<float> scores)
+    {
+        var layout = cache.Layout;
+        if (layout.HeadDim != headDim || layout.NumKvHeads != numKvHeads)
+            throw new ArgumentException($"Cache layout ({layout.NumKvHeads} kv heads x {layout.HeadDim}) does not match the call ({numKvHeads} x {headDim}).", nameof(cache));
+        int group = numHeads / numKvHeads, n = keyIdx.Length;
+        if (group < 1 || numHeads % numKvHeads != 0 || group > 64)
+            throw new ArgumentException($"{numHeads} query heads over {numKvHeads} KV heads is not a supported GQA grouping.");
+        if (scores.Length < (long)group * n) throw new ArgumentException("scores scratch is too small.", nameof(scores));
+        int vecBytes = layout.CodeUintsPerVec * 4, normBytes = layout.NormBytes, bits = layout.MseBits;
+        var normFormat = layout.Norm;
+        byte* kCodes = (byte*)cache.GetQuantizedKeysPtr(slot), vCodes = (byte*)cache.GetQuantizedValuesPtr(slot);
+        byte* kNorms = (byte*)cache.GetKeyNormsPtr(slot), vNorms = (byte*)cache.GetValueNormsPtr(slot);
+        float* row = stackalloc float[headDim];
+        float* lut = stackalloc float[16];
+        Span<float> max = stackalloc float[group], sum = stackalloc float[group];
+        var rowSpan = new ReadOnlySpan<float>(row, headDim);
+        fixed (float* centroids = cache.Centroids)
+        {
+            for (int kvh = 0; kvh < numKvHeads; kvh++)
+            {
+                int h0 = kvh * group;
+                max.Fill(float.NegativeInfinity);
+                for (int i = 0; i < n; i++)
+                {
+                    long vec = (long)keyIdx[i] * numKvHeads + kvh;
+                    float norm = TurboQuantNormDecoder.Decode(normFormat, kNorms + vec * normBytes, normBytes);
+                    Attention.DecodeTurboQuantVector(norm, bits, centroids, (uint*)(kCodes + vec * vecBytes), headDim, row, lut);
+                    for (int g = 0; g < group; g++)
+                    {
+                        float s = TensorPrimitives.Dot(qRot.Slice((h0 + g) * headDim, headDim), rowSpan) * scale;
+                        scores[g * n + i] = s;
+                        if (s > max[g]) max[g] = s;
+                    }
+                }
+                for (int g = 0; g < group; g++)
+                {
+                    float sm = 0, mg = max[g];
+                    Span<float> sg = scores.Slice(g * n, n);
+                    for (int i = 0; i < n; i++)
+                    {
+                        float e = MathF.Exp(sg[i] - mg);
+                        sg[i] = e;
+                        sm += e;
+                    }
+                    sum[g] = sm;
+                    output.Slice((h0 + g) * headDim, headDim).Clear();
+                }
+                for (int i = 0; i < n; i++)
+                {
+                    long vec = (long)keyIdx[i] * numKvHeads + kvh;
+                    float norm = TurboQuantNormDecoder.Decode(normFormat, vNorms + vec * normBytes, normBytes);
+                    Attention.DecodeTurboQuantVector(norm, bits, centroids, (uint*)(vCodes + vec * vecBytes), headDim, row, lut);
+                    for (int g = 0; g < group; g++)
+                    {
+                        Span<float> o = output.Slice((h0 + g) * headDim, headDim);
+                        TensorPrimitives.MultiplyAdd(rowSpan, scores[g * n + i] / sum[g], o, o);
+                    }
+                }
+            }
+        }
+    }
+
     /// <summary>Whether <see cref="AttendKeys"/> uses the KV-head-grouped loop (default; <c>DOTLLM_QSA_GROUPED_GATHER=0</c> keeps the per-head loop, for A/B).</summary>
     internal static bool GroupedGather { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_QSA_GROUPED_GATHER") != "0";
 
@@ -567,6 +698,18 @@ public sealed class Qwen4ExpQsaLayer
     private readonly float _eps;
     private readonly float[] _qNorm, _kNorm, _idxQNorm, _idxKNorm, _ropeCos, _ropeSin;
     private readonly Qwen4ExpProjection _qProj, _kProj, _vProj, _oProj, _idxQProj, _idxKProj;
+
+    /// <summary>Receives the selected block ids (ascending) of every SPARSE query row, on the thread that runs <see cref="Forward"/> (test seam, #2299).</summary>
+    internal delegate void SelectionObserver(int position, ReadOnlySpan<int> selectedBlocks);
+
+    [ThreadStatic] private static SelectionObserver? s_selectionObserver;
+
+    /// <summary>
+    /// Test seam (#2299): when set on the calling thread, every sparse row (one whose key list is a selection, not the whole prefix) reports its position
+    /// and selected blocks before it attends. A fixture that claims to exercise sparse attention uses it to show the selection is real and not a prefix.
+    /// Thread-local, so parallel tests cannot see each other's rows; null (the default) costs one thread-local read per sparse row.
+    /// </summary>
+    internal static SelectionObserver? Observer { get => s_selectionObserver; set => s_selectionObserver = value; }
 
     /// <summary>When true the indexer is bypassed and every query attends densely (diagnostic; differs from QSA beyond the budget).</summary>
     public bool ForceDense { get; set; }
@@ -681,8 +824,28 @@ public sealed class Qwen4ExpQsaLayer
 
             // ── cache update (this chunk is visible to its own queries) ──
             nint kvKeysPtr = 0, kvValuesPtr = 0;
-            var qkv = kvCache as DotLLM.Core.Attention.IQuantizedKvCache;   // int8 / int4 rows: gathered + dequantised per query (#841)
-            if (kvCache is null)
+            var tq = kvCache as ITurboQuantKvCache;   // in-place TurboQuant codes: attended in code space, chunk included (#2299)
+            var qkv = tq is null ? kvCache as DotLLM.Core.Attention.IQuantizedKvCache : null;   // int8 / int4 rows: gathered + dequantised per query (#841)
+            if (tq is not null)
+            {
+                if (tq.Layout.HeadDim != d || tq.Layout.NumKvHeads != nKv)
+                    throw new ArgumentException($"TurboQuant KV layout ({tq.Layout.NumKvHeads} kv heads x {tq.Layout.HeadDim}) does not match the layer ({nKv} x {d}).");
+                if (kvCache!.CurrentLength < first)
+                    throw new InvalidOperationException(
+                        $"QSA KV cache holds {kvCache.CurrentLength} rows but the sequence state is at position {first}.");
+                // The query rotation runs after RoPE (and after any LoRA q delta, which is inside _qProj); the K / V encode below reads the
+                // projections after their LoRA deltas too. Both are before anything reads the codes.
+                fixed (float* qp = q) TurboQuantRotation.RotateQueryInPlace(qp, tokens, nH, d, tq.SignsK);
+                int[] positions = ArrayPool<int>.Shared.Rent(tokens);
+                try
+                {
+                    for (int t = 0; t < tokens; t++) positions[t] = first + t;
+                    fixed (float* kp = k) fixed (float* vp = v)
+                        Qwen4ExpKvRows.Update(kvCache, kp, vp, tokens, kvElems, positions.AsSpan(0, tokens), kvSlot);
+                }
+                finally { ArrayPool<int>.Shared.Return(positions); }
+            }
+            else if (kvCache is null)
                 state.AppendKv(k, v, tokens);
             else if (qkv is not null)
             {
@@ -737,7 +900,7 @@ public sealed class Qwen4ExpQsaLayer
             {
                 ReadOnlySpan<float> keys, values;
                 if (kvCache is null) { keys = state.Keys; values = state.Values; }
-                else if (qkv is not null) { keys = default; values = default; }
+                else if (qkv is not null || tq is not null) { keys = default; values = default; }
                 else
                 {
                     keys = new ReadOnlySpan<float>((void*)kvKeysPtr, (first + tokens) * kvElems);
@@ -758,9 +921,13 @@ public sealed class Qwen4ExpQsaLayer
                     {
                         int taken = Qwen4ExpQsa.SelectBlocks(iq.AsSpan(t * idxQElems, idxQElems), _idxHeads, _idxDim,
                                                              pooled, nb, _budgetBlocks, sel, blockScores);
+                        s_selectionObserver?.Invoke(pos, sel.AsSpan(0, taken));
                         count = Qwen4ExpQsa.BuildKeyList(pos, _blockSize, false, sel.AsSpan(0, taken), keyIdx);
                     }
-                    if (qkv is null)
+                    if (tq is not null)
+                        Qwen4ExpQsa.AttendKeysTurboQuant(q.AsSpan(t * qElems, qElems), tq, kvSlot, keyIdx.AsSpan(0, count),
+                                                         nH, nKv, d, scale, attn.AsSpan(t * qElems, qElems), scores);
+                    else if (qkv is null)
                         Qwen4ExpQsa.AttendKeys(q.AsSpan(t * qElems, qElems), keys, values, keyIdx.AsSpan(0, count),
                                                nH, nKv, d, scale, attn.AsSpan(t * qElems, qElems), scores);
                     else
@@ -792,6 +959,10 @@ public sealed class Qwen4ExpQsaLayer
             }
 
             // ── sigmoid gate, output projection ──
+            // TurboQuant: the accumulated output is in V code space. Rotate it back BEFORE the gate (elementwise in the original space; it does not
+            // commute with the rotation) and before o_proj (and its LoRA delta), which read the original-space, gated output.
+            if (tq is not null)
+                fixed (float* ap = attn) TurboQuantRotation.RotateOutputInPlace(ap, tokens, nH, d, tq.SignsV);
             Span<float> a = attn.AsSpan(0, tokens * qElems);
             Span<float> g = gate.AsSpan(0, tokens * qElems);
             TensorPrimitives.Sigmoid(g, g);
@@ -818,8 +989,9 @@ public sealed class Qwen4ExpQsaLayer
     /// <param name="output">Destination <c>[tokens, hidden]</c> (ignored, may be empty, when <paramref name="attend"/> is false).</param>
     /// <param name="attend">False: only compute and append K/V (an MTP cell absorbed for its cache alone).</param>
     [SkipLocalsInit]
-    public void ForwardDense(ReadOnlySpan<float> x, int tokens, Qwen4ExpDenseKv kv, Span<float> output, bool attend)
+    public unsafe void ForwardDense(ReadOnlySpan<float> x, int tokens, Qwen4ExpDenseKv kv, Span<float> output, bool attend)
     {
+        var tq = kv.TurboQuant;   // TurboQuant cells (#2299): K/V are encoded on append and attended in code space, as in the trunk layers
         int nH = _numHeads, nKv = _numKvHeads, d = _headDim;
         int qElems = nH * d, kvElems = nKv * d;
         int first = kv.Length;
@@ -863,6 +1035,8 @@ public sealed class Qwen4ExpQsaLayer
                     var sin = _ropeSin.AsSpan((first + t) * half, half);
                     for (int h = 0; h < nH; h++) RoPE.ApplyRotationNeoX(q.AsSpan(t * qElems + h * d, _ropeDim), cos, sin, _ropeDim);
                 }
+                if (tq is not null)
+                    fixed (float* qp = q) TurboQuantRotation.RotateQueryInPlace(qp, tokens, nH, d, tq.SignsK);
             }
 
             kv.Append(k, v, tokens);   // this chunk is visible to its own queries
@@ -876,12 +1050,18 @@ public sealed class Qwen4ExpQsaLayer
             {
                 for (int i = 0; i < maxKeys; i++) keyIdx[i] = i;
                 for (int t = 0; t < tokens; t++)
-                    Qwen4ExpQsa.AttendKeys(q!.AsSpan(t * qElems, qElems), kv.Keys, kv.Values, keyIdx.AsSpan(0, first + t + 1),
-                                           nH, nKv, d, scale, attn!.AsSpan(t * qElems, qElems), scores);
+                    if (tq is not null)
+                        Qwen4ExpQsa.AttendKeysTurboQuant(q!.AsSpan(t * qElems, qElems), tq, 0, keyIdx.AsSpan(0, first + t + 1),
+                                                         nH, nKv, d, scale, attn!.AsSpan(t * qElems, qElems), scores);
+                    else
+                        Qwen4ExpQsa.AttendKeys(q!.AsSpan(t * qElems, qElems), kv.Keys, kv.Values, keyIdx.AsSpan(0, first + t + 1),
+                                               nH, nKv, d, scale, attn!.AsSpan(t * qElems, qElems), scores);
                 GC.KeepAlive(kv);
             }
             finally { ArrayPool<int>.Shared.Return(keyIdx); ArrayPool<float>.Shared.Return(scores); }
 
+            if (tq is not null)   // code space -> original space BEFORE the gate (see Forward)
+                fixed (float* ap = attn) TurboQuantRotation.RotateOutputInPlace(ap, tokens, nH, d, tq.SignsV);
             Span<float> a = attn!.AsSpan(0, tokens * qElems);
             Span<float> g = gate!.AsSpan(0, tokens * qElems);
             TensorPrimitives.Sigmoid(g, g);

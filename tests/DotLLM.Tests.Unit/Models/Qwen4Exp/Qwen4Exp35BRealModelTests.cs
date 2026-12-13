@@ -219,6 +219,100 @@ public sealed class Qwen4Exp35BRealModelTests
         Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
     }
 
+    /// <summary>#2239: the device n-gram branch on the REAL table (IQ4_NL, 160M rows, 6 row chunks, the real hash constants) against the host branch on real token ids, chunk by chunk.</summary>
+    [SkippableFact]
+    [Trait("Category", "GPU")]
+    public void Vulkan_PleDevice_OnTheRealTable_MatchesTheHostBranch()
+    {
+        SkipUnlessReady("wiki-c256.kld", gpu: true);
+        string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
+        using var ggufFile = GgufFile.Open(FindGguf()!);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        bool prior = VulkanQwen4ExpTransformerModel.PleDevice;
+        VulkanQwen4ExpTransformerModel.PleDevice = true;
+        try
+        {
+            using var device = VulkanDevice.Create();
+            using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
+            Assert.True(vk.PleDeviceResident);
+            var ple = vk.PleBranchForTests!;
+            var kld = Inkling2RealModelTests.LoadKlRef(Path.Combine(OracleDir, "wiki-c256.kld"))!;
+            int[] ids = kld.Tokens.AsSpan(0, 64).ToArray();
+            int width = cfg.Qwen4Exp!.HyperConnectionCount * cfg.HiddenSize;
+            using var state = vk.CreateState();
+            var hostState = ple.CreateState();
+            var rng = new Random(3);
+            double worst = 0;
+            int at = 0;
+            foreach (int n in new[] { 20, 1, 1, 17, 1 })
+            {
+                var input = new float[n * width];
+                for (int i = 0; i < input.Length; i++) input[i] = (float)(rng.NextDouble() * 2 - 1);
+                var host = (float[])input.Clone();
+                ple.Apply(ids.AsSpan(at, n), hostState, host);
+                var dev = vk.PleDeviceApplyForTests(ids.AsSpan(at, n), state, input);
+                double num = 0, den = 0;
+                for (int i = 0; i < host.Length; i++) { double d = (dev[i] - input[i]) - (host[i] - input[i]); num += d * d; den += (double)(host[i] - input[i]) * (host[i] - input[i]); }
+                double rel = Math.Sqrt(num / Math.Max(den, 1e-30));
+                _output.WriteLine($"real-table chunk at {at} ({n} rows): relL2 of the PLE contribution {rel:E3} (contribution rms {Math.Sqrt(den / host.Length):E2})");
+                worst = Math.Max(worst, rel);
+                at += n;
+            }
+            Assert.True(worst < 5e-3, $"device PLE contribution off the host branch on the real table: relL2 {worst:E3}");
+        }
+        finally { VulkanQwen4ExpTransformerModel.PleDevice = prior; }
+    }
+
+    /// <summary>
+    /// #2239: the n-gram branch on the device (host-gathered packed rows, device decode, projections, apply) against the host branch, ONE model load and one process; each arm
+    /// re-decides at the start of its sequence. Both arms are scored on the same oracle and printed together; both must hold the gate. <paramref name="sub"/> = rows per call
+    /// (1 = decode, 3 = verify-sized, 32 / 128 = prefill chunks).
+    /// </summary>
+    [SkippableTheory]
+    [Trait("Category", "GPU")]
+    [InlineData("wiki-c256.kld", int.MaxValue, 32)]
+    [InlineData("wiki-c256.kld", 2, 1)]
+    [InlineData("wiki-c256.kld", 2, 3)]
+    [InlineData("wiki-c8192.kld", 1, 128)]
+    public void Vulkan_Kl_PleDeviceVsHost_BothWithinTheGate(string file, int chunks, int sub)
+    {
+        SkipUnlessReady(file, gpu: true);
+        string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
+        using var ggufFile = GgufFile.Open(FindGguf()!);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        bool prior = VulkanQwen4ExpTransformerModel.PleDevice;
+        VulkanQwen4ExpTransformerModel.PleDevice = true;
+        try
+        {
+            using var device = VulkanDevice.Create();
+            using var vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir);
+            Assert.True(vk.PleDeviceResident, "the device n-gram branch was not built");
+            Assert.True(vk.TrySetAllRowLogitsLimit(Math.Max(sub, 32)), "all-row logits of a sub-chunk (the unscored first half of a decode / verify run is prefilled in 32-row calls)");
+            KlScore Arm(bool dev, out long devForwards)
+            {
+                VulkanQwen4ExpTransformerModel.PleDevice = dev;
+                long f0 = vk.PleDeviceForwards;
+                var sc = Score((ids, at) =>
+                {
+                    if (at == 0) vk.ResetSequenceState();
+                    using var t = vk.Forward(ids, Enumerable.Range(at, ids.Length).ToArray(), -1);
+                    return Rows(t, ids.Length, cfg.VocabSize);
+                }, cfg.VocabSize, file, chunks, sub, prefillSub: sub == 1 || sub == 3 ? 32 : 0);
+                devForwards = vk.PleDeviceForwards - f0;
+                return sc;
+            }
+            var host = Arm(false, out long hostDev);
+            var dev = Arm(true, out long devDev);
+            double gate = VulkanGateFactor * NoiseFloorKl;
+            _output.WriteLine($"KL-PLE [{file} x{chunks} sub {sub}] host arm {host.MeanKl:E4} (top-1 {host.Top1:P2}) vs device arm {dev.MeanKl:E4} (top-1 {dev.Top1:P2}); gate {gate:E4}; device forwards host arm {hostDev}, device arm {devDev}; {vk.PleDeviceRowBytes} packed row bytes uploaded");
+            Assert.Equal(0, hostDev);
+            Assert.True(devDev > 0, "the device arm never ran the device branch");
+            Assert.True(host.MeanKl < gate, $"host arm {host.MeanKl:E3} above the gate");
+            Assert.True(dev.MeanKl < gate, $"device arm {dev.MeanKl:E3} above the gate");
+        }
+        finally { VulkanQwen4ExpTransformerModel.PleDevice = prior; }
+    }
+
     /// <summary>
     /// #2239 V2: the decode (1 row) and MTP-verify (2..5 rows) paths against llama.cpp CPU. The prefill gates above run 32/128-row sub-chunks and never touch
     /// the single-row fused chain or the small-row MoE kernels, so a wrong Q5_K / Q6_K gate/up or multi-row down kernel is invisible to them. Also asserts the

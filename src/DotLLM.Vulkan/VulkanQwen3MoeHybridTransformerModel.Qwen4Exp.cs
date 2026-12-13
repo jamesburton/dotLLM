@@ -243,6 +243,17 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <summary>Sparse per-attention-layer KV cache sized for <paramref name="maxSeqLen"/> positions.</summary>
     internal VulkanNemotronHKvCache Q4CreateKvCache(int maxSeqLen, VulkanKvStorage storage = VulkanKvStorage.F32, bool lazy = false)
         => CreateKvCache(maxSeqLen, storage, lazy);
+
+    /// <summary>In-place TurboQuant KV cache sized for <paramref name="maxSeqLen"/> positions (#2299).</summary>
+    internal VulkanNemotronHKvCache Q4CreateKvCache(int maxSeqLen, VulkanTqConstants tq, bool lazy = false)
+        => CreateKvCache(maxSeqLen, tq, lazy);
+
+    /// <summary>Builds the TurboQuant kernel set (encode, rotations and the dense twins a hook-less head reads with) for <paramref name="layout"/> now, so a missing blob refuses at configure time.</summary>
+    internal void Q4EnsureTurboQuantKernels(DotLLM.Core.Attention.TurboQuantLayout layout)
+        => _kernels.EnsureNarrowKv(VulkanKvStorage.Tq, Config.HeadDim, layout);
+
+    /// <summary>Builds the F16 narrow kernel set the hook-less MTP head attends an F16 cache with (D6, #2299).</summary>
+    internal void Q4EnsureF16HeadKernels() => _kernels.EnsureNarrowKv(VulkanKvStorage.F16, Config.HeadDim);
 }
 
 /// <summary>
@@ -253,7 +264,7 @@ internal interface IQ4AttentionHook
 {
     /// <remarks><paramref name="kvStorage"/> is the element format of <paramref name="kSrc"/> / <paramref name="vSrc"/>; a non-F32 cache (F16 or Q8_0) MUST be handled (true), the dense kernels cannot read it.</remarks>
     bool RecordAttention(nint cmd, int layer, int seqLen, ReadOnlySpan<int> positions, VulkanDevice.Buffer kSrc, VulkanDevice.Buffer vSrc,
-        VulkanKvStorage kvStorage = VulkanKvStorage.F32);
+        VulkanKvStorage kvStorage = VulkanKvStorage.F32, Kernels.TqKvOperands? tq = null);
 
     /// <summary>
     /// #2239 P9: optional early issue of this layer's indexer key / query projections in the q projection's barrier window (they read NormOutput and write indexer scratch only).

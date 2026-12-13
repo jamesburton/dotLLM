@@ -26,8 +26,10 @@ public sealed class VulkanLoraSiteContractTests
         [typeof(VulkanTransformerModel)],
         [typeof(VulkanQwen3HybridDenseTransformerModel)],
         [typeof(VulkanQwen3MoeHybridTransformerModel)],
+        [typeof(VulkanMamba3TransformerModel)],
         [typeof(VulkanPipelineTransformerModel)],   // #2143: its stages are VulkanTransformerModels; it declares their set and contract
         [typeof(VulkanQwen4ExpTransformerModel)],   // #2252: drives the Qwen3.5 core's delta kernels; admits the CPU model's contract plus the shared expert, router, gate and gated-residual sites
+        [typeof(VulkanOlalaTransformerModel)],      // #2166: dense sites staged by name, routed experts ffn_{up,down}_exps.{j} packed (ExpertSiteNaming.Olala)
         [typeof(VulkanInkling2TransformerModel)],   // its own uploader (VulkanInkling2LoraAdapter); see Inkling2VulkanLoraTests.Uploader_StagesEveryAdmittedSite_NoNameFilter
     ];
 
@@ -56,7 +58,7 @@ public sealed class VulkanLoraSiteContractTests
             bool ok = d switch
             {
                 VulkanLoraAdapter.SiteDisposition.Upload => true,
-                VulkanLoraAdapter.SiteDisposition.PackedExperts => contract.PackExperts && n.StartsWith("mlp.experts.", StringComparison.Ordinal),
+                VulkanLoraAdapter.SiteDisposition.PackedExperts => contract.PackExperts && VulkanLoraAdapter.IsExpertSite(n, contract.ExpertNaming),
                 _ => false,
             };
             if (!ok) bad.Add($"'{n}' -> {d}");

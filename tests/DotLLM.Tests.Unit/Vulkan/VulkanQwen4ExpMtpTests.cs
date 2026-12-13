@@ -765,6 +765,7 @@ public sealed class VulkanQwen4ExpMtpTests : IDisposable
     [SkippableFact]
     public void NgramPrefetch_IsIssuedForForwardsAndForDraftPrefixes()
     {
+        using var hostPle = new PleHostScope();   // #2239: this test pins the host n-gram branch (the device branch is gated by its own tests)
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         var rig = Rig(spvDir, Q4eQuant.F32);
         if (rig.Vk.PleTableStats is null) { _out.WriteLine("prefetch service is off in this environment"); return; }

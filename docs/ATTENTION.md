@@ -664,7 +664,9 @@ Correctness:
   gather touches ~2K keys per query, a full-history dequant would move ~190 MiB per layer per step at 32K). The gather kernel attends every block while a query's block count
   fits the budget, so below the dense limit an F16 cache is served by it too instead of the F32 dense kernels (since #2239 P1 prefill chunks there take the dense flash kernel above). The hook therefore MUST handle every layer:
   `RecordFullAttnLayer` throws if an F16 cache reaches the dense path, and F16 with `DOTLLM_VK_QWEN4EXP_QSA=0` is refused. The MTP draft head keeps an F32 cache.
-  `DOTLLM_VK_QWEN4EXP_IDX_F16=1` additionally stores the indexer's RAW keys as F16 (`qsa_pool_f16raw.comp`; pooled keys stay F32): -3 KiB/token, slightly noisier selection.
+  **Indexer storage (#2306).** The indexer keeps F16 POOLED keys (norm + rope applied, one 256 B row per block) and a fixed 32 KiB-per-layer RING of the last 64 raw rows (slot `p % 64`) instead of a raw F32 row per position
+  (`qsa_pool_ring.comp` / `qsa_ring_write.comp`; `DOTLLM_VK_QWEN4EXP_IDX_F16` is gone). Only the incomplete tail block's raw rows are ever read back. Rollback: a verify forward of <= 61 rows leaves the ring intact for a row restore;
+  a recurrent checkpoint copies the ring (320 KiB) because arbitrary forwards may follow it. Indexer bytes/token (10 QSA layers, dim 128, block 4): 6,400 B (F32 raw + F32 pooled) -> 640 B (CUDA: 640, CPU: 1,280).
 
 | per token, 12 layers | F32 (default) | F16 K/V | F16 K/V + F16 raw keys |
 |---|---:|---:|---:|

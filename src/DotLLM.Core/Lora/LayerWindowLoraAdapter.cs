@@ -79,6 +79,10 @@ public sealed class LayerWindowLoraAdapter(ILoraAdapter inner, int first, int co
     /// <inheritdoc/>
     public float Alpha => inner.Alpha;
     /// <inheritdoc/>
+    public int RankFor(in LoraLayerWeights w) => inner.RankFor(in w);   // per-site rank / scale (#2172) must survive the window
+    /// <inheritdoc/>
+    public float ScaleFor(in LoraLayerWeights w) => inner.ScaleFor(in w);
+    /// <inheritdoc/>
     public IReadOnlyList<string> TargetModules => inner.TargetModules;
 
     /// <inheritdoc/>
@@ -109,6 +113,12 @@ public sealed class LayerWindowLoraAdapter(ILoraAdapter inner, int first, int co
             if (layer >= first && layer < first + count) list.Add((layer - first, proj, region, w));
         return list;
     }
+
+    /// <inheritdoc/>
+    public LoraLayerWeights? GetVisionWeights(int index, string site) => inner.GetVisionWeights(index, site);   // vision sites are not per text layer: a window must not hide them (#2170)
+
+    /// <inheritdoc/>
+    public IReadOnlyList<(int Index, string Site, LoraLayerWeights Weights)> EnumerateVisionWeights() => inner.EnumerateVisionWeights();
 
     /// <inheritdoc/>
     public void Dispose() { }

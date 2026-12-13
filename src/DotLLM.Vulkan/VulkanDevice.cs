@@ -3210,6 +3210,14 @@ public sealed class VulkanDevice : IDisposable
         SubmitOneShotAndWait("FillBufferSynchronous", cmdBuf, fence, pool);
     }
 
+    /// <summary>Fills <c>[offset, offset + size)</c> of every buffer in <paramref name="dsts"/> with <paramref name="pattern"/> in ONE one-shot submit (offset and size multiples of 4).</summary>
+    internal void FillBufferRangesSynchronous(ReadOnlySpan<Buffer> dsts, ulong offset, ulong size, uint pattern)
+    {
+        nint cmdBuf = BeginOneShot("FillBufferRangesSynchronous", out nint fence, out nint pool);
+        foreach (var dst in dsts) VulkanApi.vkCmdFillBuffer(cmdBuf, dst.Handle, offset, size, pattern);
+        SubmitOneShotAndWait("FillBufferRangesSynchronous", cmdBuf, fence, pool);
+    }
+
     private const ulong VkWholeSize = ulong.MaxValue;   // VK_WHOLE_SIZE
 
     /// <summary>Allocates a one-time command buffer and its fence and begins recording.</summary>

@@ -483,7 +483,8 @@ public static class MlaAttention
                 + $"({w.InputDim}x{w.OutputDim}) does not match MLA projection "
                 + $"({inputDim}x{outputDim}).");
 
-        float scale = adapter.Alpha / adapter.Rank;
+        float scale = adapter.ScaleFor(in w);
+        int rank = adapter.RankFor(in w);   // this site's own rank (#2172)
         if (t_diagLoraF16Store)
         {
             Span<float> rows = output.Slice(0, seqLen * outputDim);
@@ -497,7 +498,6 @@ public static class MlaAttention
         }
         if (t_diagLoraTmpBf16 && w.WeightDType == LoraWeightDType.F32 && w.ResolvedAWeightDType == LoraWeightDType.F32)
         {
-            int rank = adapter.Rank;
             float* bF = (float*)w.BHandle, aF = (float*)w.AHandle;   // B [rank, in], A [out, rank]
             Span<float> tmp = rank <= 256 ? stackalloc float[rank] : new float[rank];
             for (int t = 0; t < seqLen; t++)
@@ -521,12 +521,12 @@ public static class MlaAttention
         // available (rank=16 + AVX-512). EnsureATransposedF32 is idempotent
         // and cheap on the cached path.
         nint aTransposedHandle = LoraStage2.EnsureATransposedF32(
-            LoraAdapter.AsConcrete(adapter), layer, projection, in w, adapter.Rank);
+            LoraAdapter.AsConcrete(adapter), layer, projection, in w, rank);
         fixed (float* x = input)
         fixed (float* y = output)
         {
             LoraDelta.Apply(x, (void*)w.BHandle, (void*)w.AHandle, y,
-                seqLen, inputDim, outputDim, adapter.Rank, scale,
+                seqLen, inputDim, outputDim, rank, scale,
                 w.WeightDType, w.WeightDType, aTransposedHandle);
         }
     }

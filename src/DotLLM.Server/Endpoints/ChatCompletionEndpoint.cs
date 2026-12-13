@@ -97,16 +97,20 @@ public static class ChatCompletionEndpoint
         }
 
         // Resolve LoRA adapter (if requested) — bad name → 400 with available list
-        DotLLM.Core.Lora.ILoraAdapter? adapter;
+        DotLLM.Core.Lora.LoraAdapterLease? adapterLease;
         try
         {
-            adapter = LoraEndpoints.Resolve(request.LoraAdapter, state, view);
+            adapterLease = LoraEndpoints.Resolve(request.LoraAdapter, state, view);
         }
         catch (Exception ex) when (ex is LoraAdapterNotFoundException or DotLLM.Core.Lora.LoraNotSupportedException or DotLLM.Core.Lora.LoraStateConflictException)
         {
             await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(ex.Message, param: "lora_adapter", code: ex is DotLLM.Core.Lora.LoraNotSupportedException ? DotLLM.Core.Lora.LoraNotSupportedException.ErrorCode : ex is DotLLM.Core.Lora.LoraStateConflictException ? DotLLM.Core.Lora.LoraStateConflictException.ErrorCode : null), keepAlive);
             return;
         }
+        // #2143: the lease is held until this method returns, i.e. past the request's last forward on every path below (every early
+        // return, streaming or not, a client disconnect, an exception), so an unload cannot dispose the adapter under the request.
+        using var heldAdapterLease = adapterLease;
+        DotLLM.Core.Lora.ILoraAdapter? adapter = adapterLease?.Adapter;
 
         if (!TryRender(request, state, out var rendered, out string? templateError, out string? templateParam, view))
         {
@@ -179,7 +183,7 @@ public static class ChatCompletionEndpoint
             try
             {
                 // A LoRA adapter rides the image prefill (#2097) on a model that applies it there; any other model would silently answer from the base model: refuse.
-                if (adapter is not null && state.Model is not DotLLM.Core.Vision.IImageInputModel { SupportsImageLora: true })
+                if (adapter is not null && !DotLLM.Core.Lora.VisionLoraSites.IsVisionOnly(adapter) && state.Model is not DotLLM.Core.Vision.IImageInputModel { SupportsImageLora: true })
                     throw new ImageInputException("Image input cannot be combined with a LoRA adapter on this model: its image prefill does not apply the adapter.");
                 var placeholder = view.Tokenizer!.Encode(DotLLM.Models.Vision.VisionSupport.ImagePlaceholderText(view.Config!.Architecture));
                 if (placeholder.Length != 1) throw new ImageInputException("The tokenizer does not define the image placeholder token.");
@@ -192,7 +196,7 @@ public static class ChatCompletionEndpoint
                 // The images widen the prompt (each placeholder becomes the image's token count): it must still fit the context with room for
                 // one generated token, checked before the encode (ImageInput), and max_tokens is clamped to what is left after the widening.
                 int ctx = view.Config!.MaxSequenceLength;
-                imageEmbeddings = await ImageInput.EncodeAsync(state, imageUrls, ctx - promptTokenCount - 1, ct);
+                imageEmbeddings = await ImageInput.EncodeAsync(state, imageUrls, ctx - promptTokenCount - 1, ct, adapter);
                 options = ImageInput.WithImages(options, imageEmbeddings, placeholder[0], ctx, promptTokenCount);
             }
             catch (ImageInputException ex)
@@ -236,10 +240,10 @@ public static class ChatCompletionEndpoint
         {
             if (request.Stream)
                 await HandleStreamingAsync(request, state, httpContext, prompt, options,
-                    requestId, modelId, tools, effectiveToolParser, adapter, plan, ct, forcedToolCall, keepAlive, chunkCache);
+                    requestId, modelId, tools, effectiveToolParser, adapterLease, plan, ct, forcedToolCall, keepAlive, chunkCache);
             else
                 await HandleNonStreamingAsync(request, state, view.Tokenizer!, httpContext, prompt, options,
-                    requestId, modelId, tools, effectiveToolParser, adapter, plan, ct, chunkCache);
+                    requestId, modelId, tools, effectiveToolParser, adapterLease, plan, ct, chunkCache);
         }
         finally
         {
@@ -315,11 +319,12 @@ public static class ChatCompletionEndpoint
         string requestId, string modelId,
         ToolDefinition[]? tools,
         IToolCallParser? toolParser,
-        DotLLM.Core.Lora.ILoraAdapter? adapter,
+        DotLLM.Core.Lora.LoraAdapterLease? adapterLease,
         ReasoningPlan plan,
         CancellationToken ct,
         ChunkCacheExchange? chunkCache = null)
     {
+        var adapter = adapterLease?.Adapter;   // the handler holds the lease past this method; a scheduled sequence takes its own (#2143)
         int choiceCount = request.ChoiceCount;
         var results = new InferenceResponse[choiceCount];
 
@@ -342,6 +347,7 @@ public static class ChatCompletionEndpoint
                     TokenIds = promptIds,
                     Options = SeedForChoice(options, i),
                     Adapter = adapter,
+                    AdapterLease = adapterLease,   // the scheduler shares it at Submit and releases its share on its own thread (#2143)
                 }, ct, modelId);
             }
             // All n submitted before awaiting any: the scheduler batches concurrent sequences into
@@ -522,13 +528,14 @@ public static class ChatCompletionEndpoint
         string requestId, string modelId,
         ToolDefinition[]? tools,
         IToolCallParser? toolParser,
-        DotLLM.Core.Lora.ILoraAdapter? adapter,
+        DotLLM.Core.Lora.LoraAdapterLease? adapterLease,
         ReasoningPlan plan,
         CancellationToken ct,
         bool forcedToolCall,
         SseKeepAlive? keepAlive,
         ChunkCacheExchange? chunkCache = null)
     {
+        var adapter = adapterLease?.Adapter;   // the handler holds the lease past this method; a scheduled sequence takes its own (#2143)
         // (#1266) Same routing as the non-streaming path: on the scheduler, with no gate or model lease.
         // (#2116) Bound to the admitted model's scheduler under the gate (re-activating it if a swap replaced it).
         var binding = !options.Logprobs && options.Images is null
@@ -538,7 +545,7 @@ public static class ChatCompletionEndpoint
         {
             await WriteChatStreamAsync(
                 request, httpContext,
-                ServerState.SchedulerStream(state, binding.Scheduler, httpContext, binding.Tokenizer.Encode(prompt), options, modelId, adapter),
+                ServerState.SchedulerStream(state, binding.Scheduler, httpContext, binding.Tokenizer.Encode(prompt), options, modelId, adapterLease),
                 ServerState.WithoutGate,
                 requestId, modelId, tools, toolParser, plan, ct, forcedToolCall,
                 keepAlive, state.DescribeWait, state.KeepAliveInterval, chunkCache);

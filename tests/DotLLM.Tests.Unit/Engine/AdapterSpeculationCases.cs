@@ -240,7 +240,6 @@ internal static class AdapterSpeculationCases
     /// </summary>
     public static void DecoderRounds_UnderAdapter_MatchPlain_AndDroppingTheAdapterDiverges(string dir, SpecCase c, bool lookup, ITestOutputHelper output)
     {
-        const int K = 3;
         int total = c.MaxTokens;
         List<int> plain;
         int[] prompt;
@@ -256,50 +255,7 @@ internal static class AdapterSpeculationCases
         }
 
         List<int> Speculative(string tag, bool dropAdapter, out int drafted, out int rejectedRounds)
-        {
-            using var m = c.Load(dir, tag);
-            using var d = lookup ? null : c.Draft(dir, tag + "-draft");
-            using var adapter = c.Adapter(m.Config);
-            int vocab = m.Config.VocabSize, cap = m.Config.MaxSequenceLength;
-            m.Model.TrySetAllRowLogitsLimit(K + 2);
-            using var kv = m.NewKv(cap);
-            using var dkv = d?.NewKv(cap);
-            List<int> ids;
-            using (var l = m.Model.Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, kv, adapter)) ids = [ArgMaxLastRow(l, vocab)];
-            if (d is not null) using (d.Model.Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, dkv)) { }
-            using var drafter = lookup ? new PromptLookupDrafter(new PromptLookupOptions(DraftTokens: 4, MaxNgram: 3, MinNgram: 1), prompt, ids.ToArray(), cap) : null;
-            var decoder = new SpeculativeDecoder(greedy: true);
-            var pipeline = new SamplerPipeline(new InferenceOptions { Temperature = 0f });
-            ILoraAdapter? verifyWith = dropAdapter ? null : adapter;
-            var buf = new int[K + 2];
-            drafted = 0; rejectedRounds = 0;
-            int guard = 0, round = 0;
-            bool reported = false;
-            output.WriteLine($"{tag}: after prefill first={ids[0]} (plain {plain[0]}) target{c.Describe(m.Model)}" + (d is null ? "" : $" draft{c.Describe(d.Model)}"));
-            while (ids.Count < total && guard++ < total * 4)
-            {
-                int pos = prompt.Length + ids.Count - 1;
-                int before = ids.Count;
-                var r = drafter is not null
-                    ? decoder.LookupAndVerify(m.Model, kv, drafter, ids[^1], null, pos, vocab, K, buf, verifyWith)
-                    : decoder.DraftAndVerify(m.Model, d!.Model, kv, dkv!, pipeline, ids, null, pos, vocab, d.Config.VocabSize, K, buf, verifyWith);
-                Assert.True(r.AcceptedCount > 0);
-                drafted += r.DraftedCount;
-                if (r.AcceptedCount <= r.DraftedCount) rejectedRounds++;
-                for (int i = 0; i < r.AcceptedCount; i++) { ids.Add(buf[i]); drafter?.Append(buf[i]); }
-                round++;
-                // One line per round until the first round that leaves the plain sequence, then that round's detail and stop printing.
-                if (!reported && !dropAdapter)
-                {
-                    var want = plain.Skip(before).Take(ids.Count - before);
-                    bool ok = want.SequenceEqual(ids.Skip(before).Take(want.Count()));
-                    output.WriteLine($"{tag} round {round}: pos {pos} drafted {r.DraftedCount} accepted {r.AcceptedCount} emitted [{string.Join(",", ids.Skip(before))}] " +
-                        $"plain [{string.Join(",", want)}]{(ok ? "" : " <-- FIRST DIVERGENT ROUND")} target{c.Describe(m.Model)}" + (d is null ? "" : $" draft{c.Describe(d.Model)}"));
-                    reported = !ok;
-                }
-            }
-            return ids.Take(total).ToList();
-        }
+            => SpeculativeRounds(dir, c, lookup, prompt, plain, tag, dropAdapter, null, output, out drafted, out rejectedRounds);
 
         PrintCpuReference(dir, c, prompt, total, output);
         var spec = Speculative("dr-spec", dropAdapter: false, out int drafted, out int rejected);
@@ -313,5 +269,95 @@ internal static class AdapterSpeculationCases
         Assert.True(rejected > 0, $"{c.Name}: no round rejected a draft: the correction / replay under the adapter was not exercised");
         Assert.True(plain.SequenceEqual(spec), $"{c.Name} lookup={lookup}: {FirstDivergence(plain, spec)} (per-round lines and forward-entry probes in the output)");
         if (mutant is not null) Assert.NotEqual(plain, mutant);
+    }
+
+    /// <summary>
+    /// Speculative decoder rounds (draft model or prompt lookup) after an adapter prefill, on a fresh model with <paramref name="mutate"/> applied before the prefill.
+    /// <paramref name="dropAdapter"/> passes no adapter to the verify (the prefill keeps it).
+    /// </summary>
+    internal static List<int> SpeculativeRounds(string dir, SpecCase c, bool lookup, int[] prompt, IReadOnlyList<int> plain, string tag, bool dropAdapter,
+        Action<IModel>? mutate, ITestOutputHelper output, out int drafted, out int rejectedRounds)
+    {
+        const int K = 3;
+        int total = c.MaxTokens;
+        using var m = c.Load(dir, tag);
+        mutate?.Invoke(m.Model);
+        using var d = lookup ? null : c.Draft(dir, tag + "-draft");
+        using var adapter = c.Adapter(m.Config);
+        int vocab = m.Config.VocabSize, cap = m.Config.MaxSequenceLength;
+        m.Model.TrySetAllRowLogitsLimit(K + 2);
+        using var kv = m.NewKv(cap);
+        using var dkv = d?.NewKv(cap);
+        List<int> ids;
+        using (var l = m.Model.Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, kv, adapter)) ids = [ArgMaxLastRow(l, vocab)];
+        if (d is not null) using (d.Model.Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, dkv)) { }
+        using var drafter = lookup ? new PromptLookupDrafter(new PromptLookupOptions(DraftTokens: 4, MaxNgram: 3, MinNgram: 1), prompt, ids.ToArray(), cap) : null;
+        var decoder = new SpeculativeDecoder(greedy: true);
+        var pipeline = new SamplerPipeline(new InferenceOptions { Temperature = 0f });
+        ILoraAdapter? verifyWith = dropAdapter ? null : adapter;
+        var buf = new int[K + 2];
+        drafted = 0; rejectedRounds = 0;
+        int guard = 0, round = 0;
+        bool reported = false;
+        output.WriteLine($"{tag}: after prefill first={ids[0]} (plain {plain[0]}) target{c.Describe(m.Model)}" + (d is null ? "" : $" draft{c.Describe(d.Model)}"));
+        while (ids.Count < total && guard++ < total * 4)
+        {
+            int pos = prompt.Length + ids.Count - 1;
+            int before = ids.Count;
+            var r = drafter is not null
+                ? decoder.LookupAndVerify(m.Model, kv, drafter, ids[^1], null, pos, vocab, K, buf, verifyWith)
+                : decoder.DraftAndVerify(m.Model, d!.Model, kv, dkv!, pipeline, ids, null, pos, vocab, d.Config.VocabSize, K, buf, verifyWith);
+            Assert.True(r.AcceptedCount > 0);
+            drafted += r.DraftedCount;
+            if (r.AcceptedCount <= r.DraftedCount) rejectedRounds++;
+            for (int i = 0; i < r.AcceptedCount; i++) { ids.Add(buf[i]); drafter?.Append(buf[i]); }
+            round++;
+            // One line per round until the first round that leaves the plain sequence, then that round's detail and stop printing.
+            if (!reported && !dropAdapter)
+            {
+                var want = plain.Skip(before).Take(ids.Count - before);
+                bool ok = want.SequenceEqual(ids.Skip(before).Take(want.Count()));
+                output.WriteLine($"{tag} round {round}: pos {pos} drafted {r.DraftedCount} accepted {r.AcceptedCount} emitted [{string.Join(",", ids.Skip(before))}] " +
+                    $"plain [{string.Join(",", want)}]{(ok ? "" : " <-- FIRST DIVERGENT ROUND")} target{c.Describe(m.Model)}" + (d is null ? "" : $" draft{c.Describe(d.Model)}"));
+                reported = !ok;
+            }
+        }
+        return ids.Take(total).ToList();
+    }
+
+    /// <summary>Plain greedy decode under the case's adapter (prefill, then one token per step) on a fresh model, and the prompt it used.</summary>
+    internal static (List<int> Plain, int[] Prompt) PlainUnderAdapter(string dir, SpecCase c, bool lookup, string tag)
+    {
+        using var p = c.Load(dir, tag);
+        using var adapter0 = c.Adapter(p.Config);
+        int vocab = p.Config.VocabSize;
+        int[] prompt = lookup ? SpecCase.LookupPrompt(vocab) : SpecCase.Prompt(vocab);
+        using var kv = p.NewKv(p.Config.MaxSequenceLength);
+        List<int> plain;
+        using (var l = p.Model.Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, kv, adapter0)) plain = [ArgMaxLastRow(l, vocab)];
+        while (plain.Count < c.MaxTokens)
+            using (var l = p.Model.Forward([plain[^1]], [prompt.Length + plain.Count - 1], -1, kv, adapter0)) plain.Add(ArgMaxLastRow(l, vocab));
+        return (plain, prompt);
+    }
+
+    /// <summary>
+    /// Mutant probe: runs the decoder rounds with <paramref name="mutate"/> applied to the target and returns how the defect was detected (the rounds threw, or the ids left
+    /// the plain greedy ids at some position), or null when the mutant SURVIVED (identical ids). The same rounds unmutated are asserted identical first, so a kill is the mutant's.
+    /// </summary>
+    internal static string? MutantKill(string dir, SpecCase c, bool lookup, string tag, Action<IModel> mutate, ITestOutputHelper output)
+    {
+        var (plain, prompt) = PlainUnderAdapter(dir, c, lookup, tag + "-plain");
+        var clean = SpeculativeRounds(dir, c, lookup, prompt, plain, tag + "-clean", dropAdapter: false, null, output, out int drafted, out int rejected);
+        Assert.True(plain.SequenceEqual(clean), $"{c.Name}: the unmutated rounds must equal plain greedy first: {FirstDivergence(plain, clean)}");
+        Assert.True(drafted > 0 && rejected > 0, $"{c.Name}: the clean rounds must draft and reject (drafted {drafted}, rejected rounds {rejected}) or the mutant has nothing to break");
+        try
+        {
+            var got = SpeculativeRounds(dir, c, lookup, prompt, plain, tag + "-mutant", dropAdapter: false, mutate, output, out _, out _);
+            return plain.SequenceEqual(got) ? null : FirstDivergence(plain, got);
+        }
+        catch (Exception e) when (e is not Xunit.Sdk.XunitException)
+        {
+            return $"threw {e.GetType().Name}: {e.Message}";
+        }
     }
 }

@@ -29,6 +29,81 @@ The LoRA delta `α(xB)A` adds <5% compute overhead for typical ranks.
 - **SafeTensors**: Primary format. Adapter weights as `{layer_name}.lora_A.weight` and `{layer_name}.lora_B.weight`.
 - **GGUF**: Possible future support for quantized adapters.
 
+### PEFT adapters on llama.cpp GGUF bases: q/k row order (#2200)
+
+llama.cpp's `convert_hf_to_gguf.py` permutes the rows of `q_proj` / `k_proj` for the Llama family (`LlamaModel.undo_permute = True`: HF's `rotate_half` pairing becomes the
+interleaved pairing of NORM RoPE): GGUF row `h*hd + 2i + c` holds HF row `h*hd + c*hd/2 + i`, with `n_head` heads for q and `n_head_kv` for k (`LlamaModel.permute`).
+`convert_lora_to_gguf.py` sends adapter tensors through the same `modify_tensors`, so an adapter GGUF's `lora_b` is already permuted. A Hugging Face PEFT directory is in HF
+order, so `PeftAdapterLoader` applies the same row permutation to the q/k up-projection (`lora_B`, dotLLM's `A`) when the base config says the base is such a GGUF
+(`LlamaCppQkRowPermutation`; the factors stay unmerged, the permutation is a one-time load step, and every backend gets it because the loader is shared). Before #2200 it did
+not, and a PEFT adapter with q/k sites on these bases was applied to the wrong rows **silently** (no error, plausible but wrong output).
+
+| Base | GGUF q/k rows vs HF | PEFT q/k rows permuted at load |
+|---|---|---|
+| `llama` GGUF (HF Llama 1/2/3, Mistral, Mixtral, TinyLlama, Falcon3/Falcon-E, Mistral consolidated format (stored interleaved already; from reading the converter, not tested)), `llada`, `mistral3`, `granite`, `granitemoe`, `smollm3` | permuted | yes |
+| the same architectures loaded from safetensors (HF order, NeoX RoPE) | HF order | no |
+| `deepseek2` / `deepseek3` (NORM, but HF stores the rope dims interleaved and the converter does not permute) | HF order | no |
+| NEOX architectures (Qwen 2/3/3.5, Phi, Gemma, OLMo 2, LFM2, gpt-oss, BitNet, ...) | HF order | no |
+
+The base is permuted when `config.Architecture` is in {Llama, Mistral, Mixtral, Granite, GraniteMoe, SmolLM3}, its effective RoPE is NORM and it has no MLA
+(`LoraQkRowOrders.BaseRowsArePermuted`, in Core). Every architecture the GGUF loader gives NORM RoPE is classified with a reason in
+`NormRopeArchitectureClassificationTests`, so a new one fails that test until someone decides. The rules:
+
+- **Both loaders convert, and record the result.** A PEFT directory starts in HF order. An adapter GGUF starts in llama.cpp order when its `general.architecture`
+  is a permuting one (`llama`, `llada`, `mistral`, `mistral3`, `mixtral`, `granite`, `granitemoe`, `smollm3`), else HF order. Both are converted to the order of the
+  base config they are given: permuted for a GGUF of those families, inverse-permuted for an HF-order (safetensors) base. The result is recorded in
+  `LoraAdapter.QkRowOrder`. An adapter with no q/k site is `Unspecified`.
+- **Admission refuses a mismatch.** `LoraAdmission.EnsureSupported` (engine, server, CLI) refuses an adapter whose recorded order differs from the model's, with
+  `LoraNotSupportedException` (HTTP 400 `lora_not_supported`). This catches an adapter loaded for one base and offered to another: a model swap, a Mistral
+  safetensors to GGUF swap of the same shape, or a load that raced a swap. The composer refuses a stack of adapters in different orders.
+- **The server needs a current model.** The `POST /v1/lora/load` registry reads the current model's config at each load (the registry survives model swaps). It
+  refuses a PEFT directory when no model config is current (bare start, after an idle unload, mid-swap), rather than store it in a guessed order. Load the
+  adapter after the model is active. The library loaders without a config record the source order, so admission still checks them.
+- **DoRA.** The magnitude vector `m[out]` of q/k sites is permuted with the rows. The norm `||W0 + s*B*A||` is formed later against the base, so base row `o` pairs
+  with converted adapter row `o`.
+- **Row width comes from the factor.** The row width of the permutation is taken from the source tensor's shape and must equal
+  `LoraAdapterMath.SiteRank`; otherwise the load stops rather than touching memory of an unknown width. This matters for per-site ranks (#2207).
+
+**Evidence (`PeftRopePermuteRealOracleTests`, env-gated `DOTLLM_PEFT_ROPE_PERMUTE_ORACLE`, fixtures from `Reference/gen_peft_rope_permute_oracle.py`).** Tiny random HF models
+(hidden 64, 2 layers, 4 heads, 2 KV heads, head_dim 16), a real peft LoRA (rank 4) on q/k/v/o, GGUF and adapter GGUF made by llama.cpp's own converters; max |logit
+difference| over the last 4 of 16 positions against transformers + peft (adapter effect 4.15 on llama, 4.65 on qwen3):
+
+| case | before #2200 | after |
+|---|---|---|
+| llama GGUF + PEFT dir | **1.70** | 4.7e-6 |
+| llama GGUF + adapter GGUF | 4.7e-6 | 4.7e-6 (not permuted twice) |
+| llama safetensors (HF order) + adapter GGUF (permuted by the converter) | **2.6-3.8** | 3.8e-6 (inverse-permuted) |
+| llama safetensors + PEFT dir | 3.8e-6 | 3.8e-6 |
+| llama GGUF + DoRA PEFT dir (magnitudes moved off init; effect 4.23) | 0.64-0.96 with the rows permuted but not the magnitudes | 1.0e-3-2.1e-3 (tolerance 3.1e-3) |
+| qwen3 GGUF (control) + PEFT dir / adapter GGUF | 1.6e-6 | 1.6e-6 |
+
+The DoRA "after" error is about 500x the plain-LoRA one; the DoRA path itself is the source (the same arm with the magnitudes wrongly placed is 400x worse).
+
+Mutants, each failing the oracle:
+
+| Mutant | Max error |
+|---|---|
+| no permutation | 1.70 |
+| the inverse permutation | 3.13 |
+| k only | 4.49 |
+| k with the query head count | 4.67 |
+| permuting every base (qwen3 control) | 4.86 |
+| permuting the adapter GGUF too | 2.56 |
+| DoRA magnitudes not permuted | 0.96 |
+| adapter GGUF never converted on a safetensors base | 3.78 |
+
+`PeftQkRowPermutationTests` (always on, no fixtures) also fails on:
+- the first five;
+- the DoRA mutant;
+- dropping the admission check (the three swap windows);
+- dropping the server's no-config refusal (bare start, idle unload);
+- taking the row width from the rank bookkeeping unchecked;
+- a server registry that captures the config at construction.
+
+Earlier validations: the Zorbland check (Qwen3-4B, NEOX) and the Bonsai 2 / 2.5 adapters (`qwen35`, adapter GGUFs) used unaffected bases. The Phase 4d macro-benches on
+`Llama-3.2-1B-Instruct.Q8_0.gguf` used an affected base with a synthetic adapter, but measure speed only (row order does not change cost). The TinyLlama PEFT integration tests
+load the base from safetensors (HF order).
+
 ### Adapter Metadata
 ```
 LoraAdapter:
@@ -96,6 +171,65 @@ Because the delta is linear, `LoraComposer.Compose` realises this by **rank-conc
 
 Constraints (current): stacked adapters must have **uniform site coverage** (every `(layer, projection)` targeted by one is targeted by all) and **F32 weights**. A single `--lora` bypasses composition entirely (so non-F32 single adapters are unaffected). GPU stacked-parity is validated by a separate env-gated test.
 
+## Per-site rank and scale: rsLoRA, `rank_pattern`, `alpha_pattern` (#2172)
+
+An adapter no longer has one rank and one scale. `LoraLayerWeights` carries an optional **`SiteRank`** and **`SiteScale`** (0 / NaN = "the adapter's"), `ILoraAdapter.Rank` is the
+**maximum** site rank (PEFT does the same, `model.py:524`, so any scratch sized from it fits every site), and every consumer asks the adapter view, never the weights:
+`ILoraAdapter.RankFor(in w)` and `ILoraAdapter.ScaleFor(in w)` (a `--lora x=0.5` blend weight multiplies inside `ScaleFor`, so a patterned adapter keeps its weight). Factors are stored at
+their own rank, **not padded** to the largest: the CPU `LoraProjection`, `MlaAttention`, `MoeSwiGluMlp`, the Qwen3.5 hybrid, the stage-2 rank-16 fast path (gated per site), the CUDA stagers
+(`CudaLoraWeights`, `CudaLoraWeightsF16`: per-site rank and scale out of `TryGet`) and every CUDA launch, the Vulkan uploader (`VulkanLoraAdapter`: the scale is folded into `B` per site; packed
+expert banks pad a slot of lower rank with zeros inside that private device layout only), `LoraComposer` (the composite rank at a site is the sum of the stacked sites' ranks) and the
+content digest (`ModifierSetDigest`, hashed only when a site carries an override, so a uniform adapter's digest is unchanged) all read the site's own values.
+
+**PEFT** (`PeftSiteRules`, peft 0.18.1): `use_rslora` gives `scale = lora_alpha / sqrt(r)` (`tuners/lora/layer.py:200-203`, Embedding `913-916`), else `lora_alpha / r`, with the **resolved**
+per-module `r` and `lora_alpha`. `rank_pattern` / `alpha_pattern` are resolved per module exactly as `tuners/lora/model.py:187-190` + `utils/other.py:1410-1418` do: each key is a regex tried as
+`^(.*\.)?(key)$` against the module name (the tensor name without `base_model.model.` and without `.lora_{A,B}[.default].weight`), keys are tried **in the config file's order** and the first match
+wins (peft writes `sort_keys=True`, so a peft-saved file is alphabetical; a hand-written file keeps its order), no match falls back to the global `r` / `lora_alpha`, and `proj` does **not**
+match `q_proj`. The loader checks the tensors against the resolved rank and refuses a mismatch by name. A fused-expert (`target_parameters`) adapter takes one rank and scale for the whole adapter: a
+pattern that gives the experts a different rank or scale than the largest-rank site is refused by name (the per-expert entries that path produces carry no per-site override).
+
+**GGUF** (`GgufLoraAdapterLoader`): llama.cpp's `convert_lora_to_gguf.py` writes only `lora_alpha` (`adapter.lora.alpha`) and ignores `use_rslora`, `rank_pattern` and `alpha_pattern`, and
+`llama-adapter.h` `get_scale` reads the rank **per tensor** (`b->ne[0]`), so a rank-r tensor scales `alpha / r`. We match that: mixed-rank GGUF adapters load (they used to be refused), each site at
+`alpha / its own rank` (scale 1 when the key is absent or 0). A converted rsLoRA or `alpha_pattern` adapter therefore has the **wrong** scale in llama.cpp as well as here (the information is not in the
+file); convert it with the scale baked in, or load the PEFT directory.
+
+Verification: `PeftRankScaleOracleTests` compares every site's `ScaleFor * A_up * B_down` with `get_delta_weight("default")` of the real `peft` (`scripts/lora/peft_rank_scale_oracle.py`, which writes
+`scripts/lora/fixtures/peft_rank_scale_oracle.json`); `LoraMixedRankForwardTests` (CPU dense host, ranks 1-16, per-site scales, a blend weight, a stack) against an independent merged-weights model;
+`GgufLoraAdapterLoaderTests` for the llama.cpp rule; the qwen35moe hybrid on CPU (`Qwen3MoeHybridMixedRankLoraTests`), CUDA (`CudaQwen3MoeHybridMixedRankLoraTests`) and Vulkan
+(`VulkanQwen3MoeHybridMixedRankLoraTests`).
+
+## Embedding and LM-head LoRA (#2173)
+
+PEFT `target_modules` containing `embed_tokens` / `lm_head` (llama.cpp: `token_embd` / `output`) load as two MODEL-level sites, keyed with `LoraAdapter.ModelLayerIndex` (-2) and the
+names `embed_tokens` / `lm_head`.
+
+| Site | PEFT tensors | Stored as | Application |
+|---|---|---|---|
+| `embed_tokens` | `...embed_tokens.lora_embedding_A` `[r, vocab]`, `...lora_embedding_B` `[hidden, r]` (bare Parameters: **no** `.weight` suffix) | `InputDim = vocab`, `OutputDim = hidden`; B (down) `[r, vocab]` = `lora_embedding_A` verbatim, A (up) `[hidden, r]` = `lora_embedding_B` | a **column gather**, not a GEMM: `row(t) += scale * A * B[:, t]`, F32 accumulate, added **before** the Gemma embedding scale (peft multiplies the adapter output by the module's `embed_scale` too) |
+| `lm_head` | `...lm_head.lora_A.weight` `[r, hidden]`, `lora_B.weight` `[vocab, r]` (next to `model`, not under it) | an ordinary linear site | `logits += scale * A (B h)` on the raw logits, **before** the Granite divisor and the Gemma soft-cap (llama.cpp applies `build_lora_mm(output)` before both); all producers (`RunLmHead`, last-row-only, the batched `ForwardBatch` head with each request's own adapter) |
+
+**Tied embeddings.** peft wraps modules, so an adapter on `embed_tokens` changes only the lookup and one on `lm_head` only the head, tied or not; peft's own tied-weights handling
+(`ensure_weight_tying`) ties adapters only for `modules_to_save`, never LoRA targets. dotLLM does the same: nothing crosses over (real-peft case `embed_only_tied`: the head delta is exactly 0;
+`TiedModel_EmbeddingAdapter_DoesNotReachTheHead` shows the cross-applied answer is measurably different). The self-conditioning soft-embed sweep and the Gemma PLE identity table read the base
+table (they are not the `embed_tokens` module's forward). llama.cpp's converter refuses an `lm_head` adapter on a tied model (`convert_lora_to_gguf.py`: "lm_head is present in adapter, but is
+ignored in base model"); dotLLM applies it (peft's runtime forward does).
+
+**`modules_to_save` and trainable tokens are not LoRA.** `modules_to_save` / `trainable_token_indices` in `adapter_config.json`, and plain full tensors (`...lm_head.weight`,
+`...embed_tokens.weight`, `...embed_tokens.base_layer.weight` - what peft saves next to an embedding LoRA when the vocabulary was resized -, `...modules_to_save.default.weight`) are refused by name
+with a message saying so. Supporting them would take an adapter-owned replacement of the embedding / LM-head table (a vocab x hidden tensor per adapter, selected per request and resident next to
+the shared base table on every device, with its own prefix-cache identity); it is not implemented. Before this change the embedding tensors were skipped silently (an adapter that changed the
+embedding ran with the change dropped).
+
+**Hosts.** CPU dense host (`TransformerModel`): applies both sites, on every forward path. Every other host refuses an adapter that carries either site by name, per site, before any compute
+(its admission knows only layer-keyed sites): `CudaTransformerModel`, `VulkanTransformerModel`, the CUDA/Vulkan/CPU Qwen3.5 hybrids, `Qwen3MoeHybrid` (CPU/CUDA/Vulkan), Qwen4Exp, LFM2-MoE. **Remaining
+work**, per host: a gather kernel for the embedding (the down factor is `[rank, vocab]`; a GPU host wants it transposed `[vocab, rank]` at staging, as llama.cpp stores it) and one more
+linear site after the head GEMM, ahead of the soft-cap, on each of those hosts. The CPU path factors are F16/BF16/F32 as loaded (no FP32 widening), and no vocab-wide F32 transposed-A cache is
+built for these sites (precision rule 1).
+
+Verification: `LoraEmbeddingLmHeadTests`: the real peft (`scripts/lora/peft_embedding_lmhead_oracle.py` -> `peft_embedding_lmhead_oracle.json`: plain and Gemma-scaled embeddings, tied and untied),
+and merged-weights models on the CPU host (embedding table and head rebuilt as `W + scale * delta`, tied models rebuilt with different tables); `GgufLoraAdapterLoaderTests` for `token_embd`
+(the converter's transposed `lora_a`) and `output`.
+
 ## LoRA support matrix and the no-silent-drop rule (#2108)
 
 **Rule.** No model silently ignores an adapter. The adapter-aware `IModel.Forward` default (the 5-argument overload, which the 6- and 7-argument
@@ -130,18 +264,20 @@ naming the model; **None** = the model has no implementation on that backend):
 | Qwen3.5 / 3.6 MoE hybrid (`Qwen3MoeHybrid`) | applies routed experts, GDN, attention, the shared expert (#2121), the router `mlp.gate` and the shared-expert gate vector `mlp.shared_expert_gate` (#2131); a target with no hook is refused whole | applies the same sites (same contract; RTX 3060: 91/91 at `1f99a40a`, routing hooks included (#2141)) | applies the same sites (experts, GDN, attention, shared expert, router, gate vector; any rank; the fused decode / MoE routes bypass to adapter-aware ones; #2121, #2131, #2143) |
 | Qwen 4 experimental (`Qwen4Exp`) | applies QSA, GDN, routed experts, the shared expert, router `mlp.gate`, shared-expert gate `mlp.shared_expert_gate` and the gated-residual mixers (#2252) | applies the same sites (#2168, #2252; compact arm: F16-activation delta on the mixer scratch) | applies the same sites (#2161, #2252; any rank; tiered experts and the MoE sites of Edge0 latent-MoE layers refused by name) |
 | Liquid LFM2-MoE (`Lfm2Moe`) | applies | applies all sites (#2210; build-verified, RTX 3060 run pending) | applies the conv (`in_proj`, `out_proj`), attention (q / k / v / o), dense-FFN, router (`mlp.gate`) and routed-expert sites (#2167, #2210) |
-| Liquid LFM3 | applies conv, attention (incl. the per-head `attn_gate`) and dense-FFN sites (#2199; contract `Lfm3LoraSites` in Core) | None (a CUDA host is in draft, PR 2191, and will hook the same contract) | applies the same sites (#2204) |
+| Liquid LFM3 | applies conv, attention (incl. the per-head `attn_gate`) and dense-FFN sites (#2199; contract `Lfm3LoraSites` in Core) | applies the same 10 sites through the fused F16 delta kernel, any rank, one adapter per recurrent-state owner; **CUDA: verified on an RTX 3060 at 92f7e1788: `CudaLfm3ParityTests` 24/24, `CudaLfm3LoraTests` 40/40** (#2169) | applies the same sites (#2204) |
 | Nemotron-H and Nemotron-H MoE (`NemotronHTransformerModel`, `NemotronHLora`, #2143) | applies Mamba2 in/out, attention q/k/v/o, dense FFN up/down, router, routed experts, shared expert and LatentMoE down/up (grouped and per-token MoE bodies, `ForwardBatch`, DFlash verify) | applies the same sites (a resident adapted expert layer runs the base's device expert kernels unfused, deltas before relu-squared, so the base arithmetic never changes; offloaded and `--cpu-moe` layers run their adapted experts on the host with the CPU hooks (on a copy-mode offloaded layer that switches the base to int8 host arithmetic, ~0.1 logits, #2227; `--cpu-moe` already computes there); a zero-scale adapter is the base forward) | applies the same sites (the grouped expert prefill is bypassed while an adapter is active; no rank cap (#2140); GPU runner results on #2157) |
-| Mamba-3 | **refuses** | **refuses** | **refuses** |
-| OVHcloud Olala | **refuses** | None | **refuses** |
+| Mamba-3 (`Mamba3TransformerModel`, `CudaMamba3TransformerModel`, `VulkanMamba3TransformerModel`, `Mamba3Lora`, #2164) | applies `in_proj` and `out_proj` of every layer (SISO and MIMO, `ForwardBatch` admitted whole before any request runs) | applies the same sites (F16 factors, fused delta kernel, BF16 tmp by default; RTX 3060 at `08dbe4724`: kernel 23/23, model 24/24) | applies the same sites (any rank, #2140; Radeon 8060S at `ebe14ae6`: 20/20) |
+| OVHcloud Olala (`CudaOlalaTransformerModel`, `OlalaLoraSites`, #1984 / #2143) | applies the same sites (`OlalaTransformerModel.Lora.cs`, #2166; every site alone and all together match the merged-weights oracle to 1.5e-5 in logit, `ForwardBatch` through the model-owned state) |  applies every linear site: M `ssm_in` / `ssm_in_dyn` / `attn_output`; V `attn_q` / `attn_wa_{k,v}` / `attn_wb_{k,v}` / `attn_shift_{k,v}` / `attn_lambda` / `attn_gate` / `attn_output`; every layer's F32 router `ffn_gate_inp` (delta joins the F32 logit before the sigmoid and top-k), `ffn_latent_{down,up}`, shared `ffn_{up,down}_shexp` (up delta joins before the ReLU^2), routed `ffn_{up,down}_exps.{j}` (per expert, any subset, down delta routing-weighted); any rank (no cap), F16 factors read in place, BF16 stage-1 tmp by default (`DOTLLM_LORA_TMP=f32` opts into F32). **CUDA: verified on an RTX 3060** (`CudaOlalaLoraTests` 57/57, `CudaOlalaParityTests` 11/11 at 40d2531db; routed-expert groups of mixed rank/scale are refused by name, #2340, unlike CPU and Vulkan; the sequence state is bound to its adapter) | applies the same sites (`VulkanOlalaTransformerModel.Lora.cs`, #2166): adapted router / shared up / routed up switch to delta-input or pre-activation variants, any rank, F16 factors, BF16 stage-1 tmp by default. **Vulkan: verified on the Radeon 8060S** (`VulkanOlalaLoraTests` + `VulkanLoraSiteContract` 110/110, 2026-12-13) |
 | Inkling 2 (`Inkling2TransformerModel`, `VulkanInkling2TransformerModel`; `Inkling2Lora`, #2143) | applies every linear site on every loop pass: q/k/v/o, gate_attn, attn_sink_proj, rel_proj, k/v conv projections (global layers), router, routed experts (gate/up/down), loop controllers; image+LoRA carries the adapter. DoRA is refused by name. DSpark does not run under an adapter: the engine does not speculate with one, and the decoder's Inkling 2 verify (`ForwardWithRecurrentSnapshots`, no adapter parameter) refuses an adapted sequence by name rather than verify against the base model. GGUF adapters map by the adapter's own `general.architecture` when no base config is given (server) | None (no CUDA Inkling 2 forward yet, epic #2025) | applies the same sites, any rank, F16/BF16/F32 activations, Q8_0 and NVFP4 expert banks; factor range, env formats and per-layer slab size refused at admission; oracle: hook vs merged weights on the same backend (`Inkling2VulkanLoraTests`) |
 | Qwen3.5 dense hybrid on a `--gpu-layers N` CUDA/CPU split (`HybridQwen3HybridDenseTransformerModel`) | None | **applies** on both halves (#2143): GPU head F16 factors on the device, CPU tail host factors, each through a `LayerWindowLoraAdapter` (CUDA-verified on the RTX 3060 at 0e359ad4, split 2: `HybridQwen3HybridDenseTransformerModelSplitParityTests.HybridForward_UnderAnAdapter_MatchesCpuOracleUnderTheSameAdapter`, split under the adapter vs the CPU under the adapter max |diff| 1.4e-4 against an adapter effect of 0.26; the no-adapter split and the base forward after the adapter 5.2e-8; splits 1 and 3 added since, awaiting a runner) | None |
 | Multi-device pipeline (`CudaPipelineTransformerModel`, `VulkanPipelineTransformerModel`), `HybridVulkanCudaTransformerModel` | None | **applies** (#2143): each stage / half applies its window of the adapter (stage-local layer indices) on its own device, factors staged per device; dense layer sites only (q/k/v/o, gate/up/down); GPU-verified on the RTX 3060 (`CudaPipelineParityTests` 19 passed + 6 cross-device skips, `HybridVulkanCudaParityTests` 17/17, at 2b3afc64; per-site-class cases included); the CUDA delta scratch of this build holds rank 256, so a wider adapter is refused at admission until #2140 sizes the scratch per adapter | **applies** (Vulkan pipeline: each stage is a `VulkanTransformerModel`; pipelined `ForwardBatch` carries each request's adapter) |
-| Encoders (BERT / nomic-bert / EmbeddingGemma) | **refuses** | None | **refuses** |
+| Encoders (BERT / nomic-bert / EmbeddingGemma) | applies (BERT, nomic-bert, EmbeddingGemma; nomic-bert-moe attention only, #2163) | None | applies (same; F16-activation delta kernels, any rank, #2163) |
 
 The dense GPU hosts decide **per site**, not per model. `CudaTransformerModel` applies q/k/v/o and dense gate/up/down; `RequireAdapterAcceptable` refuses, naming them, only the
 entries that have no hook (an MLA attention entry the layer lacks or whose shape misfits, a dense FFN entry on a MoE layer, a MoE site the layer does not have or with a wrong shape, any other projection name; routed experts, router and shared sites apply since #2143), so an attention-only adapter still works on a Mixtral,
-QwenMoe, OLMoE or gpt-oss GGUF. The F32 dense forward (the Gemma family, OLMo 2, SmolLM3 and Granite with non-foldable scalars) applies q/k/v/o and gate/up/down too (#2160, below); the Gemma 4 forward applies them too (#2159, below); the uncached high-precision (IQ-quant) forward, which takes no KV cache, is refused per call (pass a cache). `VulkanTransformerModel` applies every
+QwenMoe, OLMoE or gpt-oss GGUF. The F32 dense forward (the Gemma family, OLMo 2, SmolLM3 and Granite with non-foldable scalars) applies q/k/v/o and gate/up/down too (#2160, below); the Gemma 4 forward applies them too (#2159, below); the uncached high-precision (IQ-quant) forward, which takes no KV cache, applies the adapter too (#2143: the fused F16-factor kernel over
+the F32 activations, reading the same single staged F16 copy as the cached path, admitted against free VRAM; stage-1 tmp F32 per PRECISION.md E22; CUDA, build-verified,
+`CudaHighPrecisionIqLoraTests` to run on the RTX 3060). `VulkanTransformerModel` applies every
 layout (the Gemma 4 backbone included since #2159). The server's diffusion route (chat completions, streaming and not) applies the request's adapter on every denoise forward (#2143: it answered 400 `lora_not_supported` under #2108 because it
 dropped the adapter), and the diffusion generator keeps the prompt-KV fast path under an adapter: `IModel.DiffusionPrefillPromptKv` / `DiffusionDecodeWithPromptKv` take the adapter (the
 default interface implementation refuses a non-null one), the prompt K/V are captured WITH the adapter, and the store is per canvas block of one generation, so adapter K/V is never seen by a
@@ -251,6 +387,65 @@ A Vulkan variant (`VulkanQwen3MoeHybridRoutingLoraTests.PeftLoadedAdapter_AllSit
 
 **DoRA.** A DoRA adapter (`use_dora`) with a Gated-DeltaNet site is refused by name (`NotSupportedException`): the per-output-row magnitude vector would need the same value-head permutation and is not implemented; plain LoRA on `linear_attn.*` loads.
 
+## Mamba-3 (CPU, CUDA and Vulkan; #2164)
+
+The site contract is `Mamba3Lora`: the two linear maps of every layer, scale `alpha / rank`, delta added after the base GEMM (this architecture has no per-tensor output scale).
+
+| Target | Adapter site name | Where the delta joins |
+|---|---|---|
+| fused input projection (z, x, B, C, dt, lambda, theta; SISO and MIMO alike) | `in_proj` (`d_model -> d_in_proj`) | the GEMM output, before the split, the dt softplus, the B / C norms, data-dependent RoPE, the trapezoid gates and the scan |
+| output projection | `out_proj` (`d_inner -> d_model`) | the block output; its input is the scan output after the D skip and the z gate |
+
+Anything else (norms, B / C norm and bias, D, dt_bias, the MIMO per-rank weights, the embeddings, the LM head), a wrong layer index, a region-scoped entry and a factor shape that differs from the base projection are refused whole before any compute (`LoraNotSupportedException`, naming every site). PEFT names were verified against the safetensors header of `ib-ssm/mamba3-370M-10BT` (`backbone.layers.N.mixer.in_proj.weight` `[4480, 1024]`, `out_proj.weight` `[1024, 2048]`; no other linear tensor in a layer), so the loader maps `backbone.layers.N.mixer.{in_proj,out_proj}.lora_{A,B}.weight`. GGUF adapters use llama.cpp's mamba names: on a Mamba-3 base config `blk.N.ssm_in` maps to `in_proj` and `blk.N.ssm_out` to `out_proj` (`GgufLoraAdapterLoader`, round-trip tested against the directly built adapter); without a Mamba-3 base config `ssm_in` is refused. A PEFT Mamba-3 `out_proj` is never value-head permuted (that permutation belongs to the Gated-DeltaNet site of the same name).
+
+**Recurrent state is bound to the adapter that advanced it** (`RecurrentAdapterBinding`, on `Mamba3State`, `CudaMamba3StateCache`, `VulkanMamba3State`): a state advanced under one adapter, or under the base model, refuses to be continued under any other (`InvalidOperationException`, before any compute, state untouched) until it is reset. `CudaMamba3StateCache.Clone` / `CopyTo` carry the binding with the contents; the CPU and Vulkan states have no copy path (a test names the members so one cannot be added without it). Identity is the concrete adapter instance plus its effective alpha, so a per-request `ScaledLoraAdapter` re-wrap at the same weight is the same identity. The CPU and CUDA models own no state (a forward without a state container uses a fresh ephemeral one); the Vulkan model-owned state is bound too, and a position-0 uncached forward starts a new sequence as before. The engine keys recurrent prefix checkpoints on adapter identity (an adapter request files and restores them in its own partition, never the base one: `TextGenerator.SelectRecurrentPartition`, #2143); Mamba-3 has no state-checkpoint support at all (base or adapter), so none is filed for it. A generation session refuses a model served with an adapter variant.
+
+**CUDA** (`CudaMamba3TransformerModel.Lora.cs`) stages F16 factors (`CudaLoraWeightsF16`) and runs the fused low-rank kernel (`LaunchLoraDeltaF16`, BF16 stage-1 tmp by default since #2142, `DOTLLM_LORA_TMP=f32` opts out; the CUDA suite checks BF16 against the CPU `LoraEmulateBf16Tmp` prediction) through the shared `CudaMoeLoraHook.ApplySite`, after the F32 `in_proj` GEMM (before the host split / scan) and the `out_proj` GEMM. **Vulkan** (`VulkanMamba3TransformerModel.Lora.cs`) uses the dense hybrid's machinery: F16 factors by default (`DOTLLM_VK_LORA_FACTORS`), `alpha / rank` folded into `B`, the fused two-dispatch delta kernel recorded right after the `in_proj` / `out_proj` matmul in the same command buffer (so a quantised in_proj / out_proj overlay stays packed), BF16 tmp by default (#2142); any rank (#2140).
+
+Verified on the CPU by merging the adapter into the F32 in_proj / out_proj weights of an identical model (`Mamba3LoraTests`: each site group and all sites on both layers, SISO and MIMO, prefill and prefill + decode over a persistent state, null / zero-scale bit identity, state binding, `ForwardBatch`, refusals, PEFT mapping, mutants skip-in / skip-out / wrong-layer / unscaled that must each fail); Vulkan against the merged Vulkan model and the CPU model (`VulkanMamba3LoraTests`); CUDA against the CPU model (`CudaMamba3LoraKernelTests` 23/23 and `CudaMamba3LoraTests` 24/24 on the RTX 3060 at `08dbe4724`; `VulkanMamba3LoraTests` 28/28 on the Radeon 8060S at `08dbe4724`). The GPU suites build their adapters with one recipe (`Mamba3LoraFixture.GpuInAmp` / `GpuOutAmp` / `GpuAlpha` / `GpuSeed`) that `Mamba3LoraDeltaReferenceTests.GpuSuiteAdapters_MeetEveryGpuPrecondition_WithMargin` checks on the CPU against every site set and mutant the suites run, at 3x every threshold. **Batches are admitted whole** (#2164 review). Before any request runs, every host's `ForwardBatch`: (1) validates every adapter and state type; (2) checks every state's adapter binding (`RecurrentAdapterBinding.RequireBatch`, including a state listed twice); (3) admits every upload or staging. Vulkan uses `VulkanLoraAdmission.AdmitBatch` with LRU eviction; CUDA walks the re-stagings in request order, allocating new factors before the old ones are freed. So a refused request never leaves an earlier one's state advanced. A zero-scale adapter runs the base forward on every host: nothing is staged, and the state belongs to the base model.
+
+## Embedding encoders: BERT, nomic-bert, EmbeddingGemma (#2163)
+
+`BertEncoderModel` (CPU), `VulkanBertEncoderModel` and `VulkanGemmaEmbeddingModel` (Vulkan) and, for EmbeddingGemma on the CPU, `TransformerModel` apply a runtime adapter (never merged, the F32 / F16 /
+Q8_0 base weights are never expanded) on their **embedding** forwards. The adapter rides `IEmbeddingModel.ForwardHidden` / `ForwardHiddenBatch` / `ForwardHiddenForPooling` (an `ILoraAdapter?` overload; the default
+refuses a non-null adapter with `LoraNotSupportedException`, so an embedder with no hook can never return the base model's vector). These models have no LM head, so their logits `Forward` still throws; they report
+`SupportsRuntimeLora` and `RequireAdapterAcceptable`, which `LoraAdmission` (server 400 `lora_not_supported`, CLI one line) uses before any compute.
+
+| Site | Adapter name | Where the delta joins |
+|---|---|---|
+| attention | `q_proj`, `k_proj`, `v_proj` | each projection's output, before the bias add, RoPE (nomic-bert, EmbeddingGemma) and QK-norm (EmbeddingGemma) |
+| attention output | `o_proj` | the output projection, before the residual add and post-LayerNorm / post-norm |
+| dense FFN | `up_proj`, `down_proj`, and `gate_proj` on a gated FFN (nomic-bert SwiGLU, EmbeddingGemma GeGLU) | up / gate before the activation, down before the residual add |
+
+Names: PEFT `encoder.layer.{i}.attention.self.{query,key,value}`, `attention.output.dense`, `intermediate.dense`, `output.dense` (BERT / sentence-transformers, optional `bert.` / `0.auto_model.` prefixes) and the nomic-bert
+remote-code names `encoder.layers.{i}.attn.Wqkv` (fused q|k|v, **split at load** into `q_proj` / `k_proj` / `v_proj`: each gets its own copy of the shared down-projection and its third of the up-projection rows),
+`attn.out_proj`, `mlp.fc11` (up), `mlp.fc12` (gate), `mlp.fc2` (down); EmbeddingGemma uses the decoder names (`layers.{i}.self_attn.q_proj`, ...). `task_type: FEATURE_EXTRACTION` is accepted. A llama.cpp adapter GGUF maps
+`attn_q/k/v/output`, `ffn_up/gate/down` as on decoders, and `attn_qkv` on a nomic-bert base is the fused projection (split) rather than the Gated-DeltaNet `in_proj_qkv`.
+
+**Refused whole, naming each entry (`EncoderLoraAdmission`)**: a site the layer does not have (BERT has no `gate_proj`; the FFN sites of a nomic-bert-moe sparse layer: an adapter on its experts is not mapped, attention on every layer of
+nomic-bert-moe and the dense layers' FFN are), a layer outside the model, a factor shape that differs from the base projection, a region-tagged entry. The EmbeddingGemma post-pooling dense heads (`dense_2`, `dense_3`), the embeddings and
+the LayerNorms are not adapted. Vulkan Qwen3-Embedding (`VulkanTransformerModel.ForwardHiddenForPooling`) has no adapter overload yet and refuses a non-null adapter by the interface default.
+
+**Vulkan** (`EncoderLoraVk`, `LoraDeltaF16ActKernel`, shaders `lora_delta_b_reduce_a16{,t}` / `lora_delta_gemv_fused_a16{,t}`): the encoders store every activation as F16 (docs/PRECISION.md rule 1), so the two-dispatch delta of the
+other Vulkan hosts has an F16-activation twin: stage 1 `tmp[t, r] = dot(B[r, :], x[t, :])` (F32 accumulate, one workgroup per `(r, t)`), stage 2 `y = f16(f32(y) + sum_r A[m, r] tmp[t, r])` in place. Factors are F16 (BF16 with
+`DOTLLM_VK_LORA_FACTORS=bf16`; the F32-factor control is refused) with `alpha / rank` folded into `B`; the stage-1 tmp is BF16 by default (`DOTLLM_LORA_TMP=f32` selects F32; BF16 needs the device's `storageBuffer16BitAccess`). **There is
+no rank cap** (the rank is a dispatch extent and a loop bound; rank 40 is tested). Adapter factors are uploaded once per adapter instance and the delta kernels' descriptor caches start empty when the adapter changes.
+`POST /v1/embeddings` batches only requests of the same adapter instance (`EmbeddingBatcher`); there is no embedding-result cache, so nothing else is keyed on the adapter.
+
+**Serving.** `dotllm embed --lora path[=weight]` (repeatable, stacks like `run`) and `POST /v1/embeddings` / `/api/embed` with `"lora_adapter": "<loaded name>"` (or a base + adapter model variant, which applies its own adapter).
+Tests: `EncoderLoraTests` (CPU: merged-weights oracle at ranks 5 and 40 on all three flavours, identity, batch == one-at-a-time, PEFT + GGUF mapping against raw-tensor oracles, admission, mutants) and `EncoderLoraVulkanTests`
+(Vulkan: parity to the CPU adapter and to the merged-weights model, identity, mutants, tmp formats, adapter switching, pooled batches).
+
+## OVHcloud Olala (CPU #2166; the site contract and CUDA host are #1984)
+
+The CPU model applies the adapter at the sites of `OlalaLoraSites` (the GGUF tensor names), the delta after the base GEMM: M layers `ssm_in` / `ssm_in_dyn` (before the scan; the per-head interleaved `[z, x, dt, A, trap]` rows, which the HF module also views as `[heads, 2*headdim+3]`, so a PEFT adapter needs no row permutation), V layers `attn_q`, `attn_wa_{k,v}`, `attn_wb_{k,v}` (K / V are rebuilt from the adapted factors), `attn_shift_{k,v}`, `attn_lambda` and `attn_gate` (each before its sigmoid / silu), every block's `attn_output` (before the geodesic mixer update), the F32 router `ffn_gate_inp` (on the logit, before the sigmoid, expert bias and top-k), `ffn_latent_{down,up}`, shared `ffn_{up,down}_shexp` (up delta before ReLU^2) and routed `ffn_{up,down}_exps.{j}` (up delta before ReLU^2, down delta before the routing weight, i.e. weighted by it like the expert output). The geodesic scale / bias, `exp_probs_b`, norms, MIMO per-rank weights, B / C bias, D, dt_bias, the softmax scaler, the embeddings and the LM head are refused by name, with a wrong layer kind, expert index, region or shape, before any compute.
+
+PEFT names (verified against the safetensors header of `OVHaiLLM/Olala-v1.0-mini-7A1B`): `model.layers.N.mixer.{in_proj,in_proj_dyn,c_q,W_A_k,W_A_v,W_B_k,W_B_v,shift_proj_k,shift_proj_v,lambda_proj}`, `mixer_proj`, `gate_proj`, `mlp.{moe_gate,down_proj,up_proj,shared_experts.fc_1,shared_experts.fc_2}` map to the GGUF sites (`mlp.down_proj` / `mlp.up_proj` are the LATENT projections). The routed experts are fused 3-D parameters (`mlp.experts.experts`, `output_experts`) that module-targeted PEFT cannot name: such tensors are rejected by name, and expert adapters are built programmatically (or arrive as `ffn_{up,down}_exps.{j}`). A GGUF adapter naming the fused `ffn_{up,down}_exps` is rejected by name too (no llama.cpp adapter convention).
+
+The recurrent state (SSM, angle, trapezoid, token shift, K/V) of a sequence is bound to the adapter that advanced it (`RecurrentAdapterBinding` on `OlalaSequenceState`): continuing it under another adapter or the base model is refused before any compute until the state is reset; the model-owned state resets at position 0. The F32 SSM state exception (`OlalaStatePolicy`) is unchanged. Verified by `OlalaLoraTests` (Unit: four-block `MVMV` fixture with distinct non-square dims, window shorter than the prompt, merged-weights oracle per site group and all together, prefill + decode, binding, zero-scale identity, mutants per site class including routed-up-after-ReLU^2 and routed-down-unweighted, admission, PEFT / GGUF mapping) and `OlalaLoraCpuTests` (Integration: the `SyntheticOlalaGguf` BF16 model against `OlalaLoraTestSupport.WriteMerged`).
+
+**Vulkan (#2166) — verified on the Radeon 8060S (110/110).** `VulkanOlalaTransformerModel.Lora.cs` applies the same sites with new kernels that read and write the model's stored BF16 activations in place (never widened): `olala_lora_b` (stage 1, `tmp = B x`; dense, expert-up input `x0[p / topk]` or expert-down input `h[p]`) and `olala_lora_a` (stage 2, in-place `y += A tmp`, optional ReLU^2, expert-indexed per (token, slot) row or routing-weighted per token). Three fused kernels consume their projection internally, so an ADAPTED site switches variant and an unadapted one keeps the fused kernel: the router runs `olala_moe_route_lora` (delta added to the F32 logit in registers before the sigmoid, bias and top-k), the shared up runs its GEMV without the fused ReLU^2, the routed up runs `olala_moe_up_preact` and stage 2 applies ReLU^2 to every row. Expert factors are packed one buffer pair per (layer, up/down) with a `slotOf` table (any subset of experts). Factors F16 by default (`DOTLLM_VK_LORA_FACTORS` = f32 | f16 | bf16), `alpha / rank` folded into B, F32 accumulate; tmp BF16 by default (`DOTLLM_LORA_TMP=f32` opts into F32), never F16. Any rank. The model-owned state is bound with `RecurrentAdapterBinding` (a different adapter or the base model cannot continue it; position 0 starts a new sequence); `alpha = 0` keeps every fused kernel and is bit-identical to the base forward. `storageBuffer16BitAccess` is required by every Olala kernel already (the model refuses to load without it), and the delta kernels need nothing more. Tests: `VulkanOlalaLoraTests` (GPU; hook vs the merged weights on the SAME backend, merged in F32 and read by test-only F32-weight shaders since a BF16 merge moves this model as much as the adapter does, selections asserted first, per site group incl. an even-experts-only subset, all sites at rank 4 and 37, tmp and factor formats, null / zero-scale bit identity, adapter switch and binding, mutants, a CPU effect cross-check on a fixture with asserted router gaps; tolerances provisional) and `OlalaLoraVulkanFixtureCpuTests` (CPU: the instrument). See OLALA.md section 11.
+
 ## Qwen4-Exp CPU path (#845)
 
 `Qwen4ExpTransformerModel` applies a runtime adapter (never merged) after the base GEMM of: QSA `q_proj` (the FUSED `[q | gate]` projection, `2*heads*headDim` wide), `k_proj`, `v_proj`, `o_proj`; Gated-DeltaNet `in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b`, `out_proj`; and routed-expert `mlp.experts.{j}.{gate,up,down}_proj` (through the shared MoE kernel). The GDN factors must be expressed in the GGUF layout the model consumes (value heads tiled, like the converted base weights); `PeftAdapterLoader` maps `linear_attn.*` with that permutation (#2143), and `Qwen4ExpLoraTests.PeftDirectoryInHfLayout_EqualsMergedWeights_OnEveryGdnAndAttentionSite` runs a PEFT directory in HF value-head order (NKHead 2, NVHead 4; every GDN, attention and expert site) on the CPU model and matches the merged-weights checkpoint (the fixture has NKHead == value heads per key head, so the permutation is an involution there; its direction is pinned by the loader suite). Also applied (#2252, names in `Qwen4ExpLoraSites`, identical on the three devices): the single shared expert `mlp.shared_expert.{gate,up,down}_proj` (deltas join the shared projection outputs before SwiGLU / before the sigmoid gate scales the row), the router `mlp.gate` (the delta joins the logits before softmax and top-k, so it can change the selected experts), the shared-expert gate `mlp.shared_expert_gate` (joins the gate logit before the sigmoid), and the gated-residual (hyper-connection) mixers, HF module names: per layer `attn_hyper_connection` and `mlp_hyper_connection` with `input_mix_weight_down` (`S*H -> lowRank`, before the low-rank activation), `input_mix_weight_up` (`lowRank -> S*H`, before the mix-and-mean) and `block_inject_weight` (`S*H -> S`, before the inject-gain activation), and the model-level head mixer `hyper_connection_mixer.input_mix_weight_{down,up}` stored at layer -1. An Edge0 latent-MoE layer has no hook for the MoE sites: an adapter targeting them there is refused naming the sites (its other sites on that layer are applied). The QSA indexer, n-gram (PLE) branch, MTP head mixers, embeddings and LM head are not adaptable: an adapter entry for any of them, for a name on the wrong layer kind, or with a wrong shape is rejected before any compute or state change by the shared admission `Qwen4ExpLoraContext.RequireAcceptable` (`LoraNotSupportedException` naming the site: server 400 `lora_not_supported`, CLI one line), which every qwen4exp host (CPU, CUDA, Vulkan) calls and which also refuses DoRA and the Edge0 MoE sites. `ForwardBatch` honours each request's own adapter (requests run sequentially). Verified by comparing against the same checkpoint with the adapter merged into the weights (`Qwen4ExpLoraTests`).
@@ -284,6 +479,8 @@ State isolation: `LoraOwnership` (Core) records which adapter (or none) wrote a 
 
 **Vulkan LFM3 (#2204)** (`VulkanLfm3TransformerModel.Lora.cs`) hooks the same `Lfm3LoraSites` after each in-place base GEMM (packed Q4_0 / Q8_0 / F32, nothing expanded), with the Vulkan LFM2 machinery: F16 factors, `DOTLLM_LORA_TMP`, the layer-less host's fused delta kernels, admission through `Lfm3LoraSites.Validate` plus the delta-kernel rank limit and descriptor budget, and `LoraOwnership`-style binding of the conv state and KV (`BindLoraOwner`, `LoraStateConflictException`). The attention-gate delta joins the gate logits before the sigmoid kernel, and `o_proj` takes the gated output. Tests: `VulkanLfm3LoraTests` (merged-weights oracle per site at ranks 3 and 17, Q8_0-base effect parity with the CPU model, null / zero-scale bit identity, switching, `ForwardBatch`, ownership, admission, mutants).
 
+**LFM3 CUDA (#2169): verified on an RTX 3060 at 92f7e1788: `CudaLfm3ParityTests` 24/24, `CudaLfm3LoraTests` 40/40 (PR #2191).** `CudaLfm3TransformerModel` hooks the same ten `Lfm3LoraSites` after each base projection with the fused F16-factor delta kernel (`lora_delta_f16.cu`, F32 activations so the existing entry points; F16 factors staged and admitted against free VRAM, any rank, stage-1 `tmp` BF16 by default and F32 with `DOTLLM_LORA_TMP=f32` (docs/PRECISION.md E22; the parity rig pins F32 because the BF16 default drifts 3e-3 to 7e-3 relL2 from the CPU F32 oracle; the default itself is checked against a CPU BF16-rounding prediction (`Lfm3TransformerModel.LoraEmulateBf16Tmp`): 1.48e-3 measured against a 3e-3 bound, and a truncating tmp sits at 1.64e-2), a null or zero-scale adapter launches nothing). Admission is `Lfm3LoraSites.Validate` before any device work; the model-owned conv state and the KV handle are bound with `LoraOwnership` (a checkpoint restore carries the owner), `ForwardBatch` carries each request's adapter. The attention-gate delta is added to the gate logits and the attention kernel applies the sigmoid. Tests: `CudaLfm3LoraTests` (RTX 3060 runner; parity against the CPU runtime LoRA and the merged weights, bit identity for null / zero scale, switch / base-after-adapter, ownership, mutants) and the CPU-only `Lfm3CudaLoraContractTests`. See [CUDA.md](CUDA.md#liquid-lfm3-cuda-host-2169).
+
 ## Qwen3.5 hybrid (Bonsai 2 / 2.5) runtime LoRA, with and without images (#2097)
 
 `Qwen3HybridDenseTransformerModel` (CPU), `VulkanQwen3HybridDenseTransformerModel` and `CudaQwen3HybridDenseTransformerModel` apply a runtime adapter (never merged,
@@ -297,13 +494,13 @@ missing text path, not an image-only omission).
 `adapter.lora.alpha` (llama.cpp's key; a present non-zero value is honoured as is, negative included; absent or 0 = scale 1, as llama.cpp computes `alpha ? scale * alpha / rank : scale`. Deliberate difference: llama.cpp ignores the underscore key
 `adapter.lora_alpha`, we accept it as a fallback, so a rank-r file that has only that key gets scale alpha/rank from us and 1 from llama.cpp), tensors `blk.N.<site>.weight.lora_a [in, rank]` / `.lora_b [rank, out]`, scale `alpha / rank`) verbatim as F16/BF16, and F32 factors are narrowed to F16 at load (precision rule 1; an out-of-range value is refused; `narrowF32ToF16: false` is a measurement control). Site names map `attn_q/k/v/output`,
 `attn_qkv`, `attn_gate` (z), `ssm_alpha/beta`, `ssm_out`, `ffn_gate/up/down`. A PEFT directory still loads through `PeftAdapterLoader`; `--lora` takes either. Every site and
-shape is validated before any compute. An adapter with `v.*` / `mm.*` (vision tower / projector) tensors, or any tensor that is not an adaptable text projection, is refused with a
-message naming it: the image encoder never carries an adapter.
+shape is validated before any compute. An adapter with a tensor that is neither an adaptable text projection nor a vision-tower / projector linear site (see "Vision-tower and projector LoRA" below, #2170) is refused with a
+message naming it; vision sites are applied by the image encoder, not by this text graph.
 
 **Images.** `IImageInputModel.ForwardWithImages(..., adapter)` (`SupportsImageLora`) carries the adapter through the whole image prefill and the decode after it. Image-embedding
 rows run through the same adapted layers as text rows, so they get the delta (llama.cpp applies a context adapter to every row of the text graph; the mmproj encoder is a separate
 graph). A model that does not wire it refuses with a clear message instead of ignoring. (Inkling 2 wires it on CPU and Vulkan since #2143: the delta reaches the image rows, never the vision encoder.)
-MTP/DFlash, draft-model and prompt-lookup speculation run under an adapter (#2143): the verify and replay forwards carry it, so greedy output equals plain decode with that adapter (`MtpAdapterGreedyIdentityTests`, `AdapterSpeculationIdentityTests`, `Qwen3HybridDenseAdapterSpeculationTests`, `DFlashDrafterTests.WithAdapter_*`); the MTP head / DFlash drafter / draft model stays the base one, which can cost acceptance but never correctness. Each path is a per-model opt-in: MTP/DFlash with `IModel.SupportsMtpWithAdapter` (the Qwen3.5 dense hybrid on CPU, Vulkan and CUDA), draft-model and prompt lookup with `IModel.SupportsSpeculativeVerifyWithAdapter` (CPU `TransformerModel`, Qwen3.5 dense hybrid, qwen35moe, LFM2-MoE and Qwen4Exp; Vulkan and CUDA `TransformerModel` and Qwen3.5 dense hybrid; each covered by `AdapterSpeculationCases`, engine identity plus decoder rounds with a drop-the-adapter arm); any other model decodes an adapter request plain and logs why, and the decoders refuse such a call with `LoraNotSupportedException`. Dense CUDA `TransformerModel` additionally decodes plain by default, with or without an adapter, because its verify rows changed greedy output on NVIDIA (#2085); `DOTLLM_CUDA_SPECULATION=1` turns it on. The adapter itself still applies. Under an adapter the row-snapshot and device-Gumbel verify variants are skipped (they take no adapter), so a rejected round restores a checkpoint and replays; the adaptive MTP gate keeps separate statistics per adapter instance. Vulkan: any rank (#2143: the fused delta kernels loop over the rank and the packed expert kernel tiles it), factors stored **F16** on the device (`DOTLLM_VK_LORA_FACTORS=f32|f16|bf16`, default f16, anything else is an error; every other Vulkan model keeps F32 factors and the F32 kernels; the `lora_delta_*_w16` shaders widen in registers and
+MTP/DFlash, draft-model and prompt-lookup speculation run under an adapter (#2143): the verify and replay forwards carry it, so greedy output equals plain decode with that adapter (`MtpAdapterGreedyIdentityTests`, `AdapterSpeculationIdentityTests`, `Qwen3HybridDenseAdapterSpeculationTests`, `DFlashDrafterTests.WithAdapter_*`); the MTP head / DFlash drafter / draft model stays the base one, which can cost acceptance but never correctness. Each path is a per-model opt-in: MTP/DFlash with `IModel.SupportsMtpWithAdapter` (the Qwen3.5 dense hybrid on CPU, Vulkan and CUDA), draft-model and prompt lookup with `IModel.SupportsSpeculativeVerifyWithAdapter` (CPU `TransformerModel`, Qwen3.5 dense hybrid, qwen35moe, LFM2-MoE and Qwen4Exp; Vulkan and CUDA `TransformerModel` and Qwen3.5 dense hybrid; and, since #2290, Vulkan qwen35moe and Vulkan / CUDA Qwen4Exp (the CUDA flag is on the class qwen35moe and Qwen4Exp share; the Vulkan Qwen4Exp host gained the recurrent checkpoint / restore this needs: GDN state and conv, n-gram state, sequence length; its indexer is position-addressed); covered by `VulkanQwen4ExpSpeculationTests`, `VulkanQwen35MoeSpeculationTests`, `CudaQwen4ExpSpeculationTests`, with one restore mutant per component; each covered by `AdapterSpeculationCases`, engine identity plus decoder rounds with a drop-the-adapter arm); any other model decodes an adapter request plain and logs why, and the decoders refuse such a call with `LoraNotSupportedException`. Dense CUDA `TransformerModel` additionally decodes plain by default, with or without an adapter, because its verify rows changed greedy output on NVIDIA (#2085); `DOTLLM_CUDA_SPECULATION=1` turns it on. The adapter itself still applies. Under an adapter the row-snapshot and device-Gumbel verify variants are skipped (they take no adapter), so a rejected round restores a checkpoint and replays; the adaptive MTP gate keeps separate statistics per adapter instance. Vulkan: any rank (#2143: the fused delta kernels loop over the rank and the packed expert kernel tiles it), factors stored **F16** on the device (`DOTLLM_VK_LORA_FACTORS=f32|f16|bf16`, default f16, anything else is an error; every other Vulkan model keeps F32 factors and the F32 kernels; the `lora_delta_*_w16` shaders widen in registers and
 accumulate in F32); the stacked (fused) batch forward has no adapter hook, so a Vulkan `ForwardBatch` containing any adapter-bearing request runs the serial per-sequence loop with each request's own adapter (adapter-free batches keep the fused path; #2143); the F16-activation down-projection fast path is skipped. CUDA: factors resident as F16 (`CudaLoraWeightsF16`), applied by the fused kernel described below (#2110), the decode CUDA graph stays engaged. **CUDA status at the #2101 head 773fd90d (before #2110):** image and text parity against CPU, null / zero-scale identity and the mutants pass; decode-graph bypass,
 VRAM budget, the `CudaQwen3HybridDense*` regression suites and the CLI path are still pending. Both Vulkan `Forward(adapter)` and the
 `(adapter, mtp)` overloads apply the adapter (the plain overload once fell through to the `IModel` default, which drops it; found by the text-only Vulkan run).
@@ -340,7 +537,7 @@ the fused gated `q_proj`, so `dotllm run --lora` accepts the real adapter on the
 **Evidence (CPU, Bonsai 2.5 27B PQ2_0-mtp, the real `Ternary-Bonsai-2.5-27B-Uncensored-LoRA` rank-1 adapter, 128 sites, synthetic 6x4 image, 36-token prompt + 4 decode steps,
 teacher-forced on the base run's tokens, `Bonsai25ImageLoraTests`).** A null adapter and a zero-scale adapter are bit-identical to no LoRA (max |dlogit| 0); the real adapter moves the
 distribution (max KL vs base 0.298, max |dlogit| 4.4) and scaling alpha by 2 moves it further (KL 6.5). Mutants, each compared with the correct adapter run: applied twice KL 6.24,
-LoRA skipped on image rows KL 0.157, LoRA skipped on text rows (including the decode after the image) KL 0.124: all detected. An adapter with a vision-tower tensor is refused
+LoRA skipped on image rows KL 0.157, LoRA skipped on text rows (including the decode after the image) KL 0.124: all detected. (Until #2170 an adapter with a vision-tower tensor was refused; it now loads, see below.) A vision-tower tensor that is not a linear site is still refused
 (`GgufLoraAdapterLoaderTests`; the mutant that removes the refusal fails two tests). The engine hand-off is covered by `Generator_PassesTheAdapterToTheImagePrefillAndTheDecodeAfterIt_WhenTheModelAppliesIt`
 (a mutant that drops the adapter on the image prefill fails it). **Vulkan** (same prompt, F16 factors): a null or zero-scale adapter is bit-identical to no LoRA (max |dlogit| 0), the real adapter changes the output (max |dlogit| 4.44), Vulkan-vs-CPU with the
 adapter matches within the existing 3e-3 bound at every stage (image max 6.9e-4, text max 1.9e-4; the adapter effect KL(off||on) agrees between backends, e.g. image stage 0 0.28 vs 0.30), and the
@@ -352,7 +549,7 @@ Vulkan mutants die (applied twice KL 6.2, skipped entirely KL 0.26). Decode afte
 curated variants index (index version 2; see [CLI.md](CLI.md#model-references) and [SERVER.md](SERVER.md)). Both files are pinned (repo, file, 40-hex revision, sha256) and verified,
 the adapter is applied at runtime through the path above (measured on CPU and Vulkan; CUDA was not run for adapter variants; never merged, the packed base is untouched), the model is served under its own id
 (`.../Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf+abliterated+<source>`), and the plain base id is never answered with it. With an adapter MTP and DFlash follow the rule above, no scheduler is built,
-no recurrent prefix checkpoint is taken under the adapter (a base request could restore it), and a generation session is refused. `perplexity` takes `--lora` and `--variant` too, so the
+recurrent prefix checkpoints are keyed on adapter identity (see "Recurrent prefix partitions" under [Design Decisions](#design-decisions)), and a generation session applies the adapter (`CreateSession(..., adapter)`; a variant applies its own). `perplexity` takes `--lora` and `--variant` too, so the
 measurement below is of base + adapter and not of the base alone. Entries are Apache-2.0 only and restricted to `PQ2_0-mtp`, the only packing verified here.
 
 **Basis check (CPU, real activations, `Bonsai25ImageLoraTests.Oracle_`).** The AtomicChat file states its basis in its own GGUF metadata (`prism.abliterate.basis = "unfolded input basis; A = P^T (s * H(r^T W_fold)), B = -r"`, base `PTQ1_0`); gyr0zepp has no such key and builds `lora_A = w(l) * u^T W` from the decoded Q2_0 weights. AtomicChat reproduces the #2097 figures on the PQ2_0-mtp file (mean `|r.y|` before / after: `ffn_down` 0.513 / 0.0010,
@@ -486,6 +683,43 @@ into the base GEMM epilogue AFTER the delta stage, or applies it later, must ins
 - **No weight merging**: Adapters are never merged into base weights (`W' = W + αBA`). This enables instant switching and concurrent adapters. Trade-off: small per-layer overhead vs. large flexibility gain.
 - **Adapter caching**: Loaded adapters kept in memory (GPU or CPU). Small footprint (10-100MB typical for 7B model adapter).
 - **Hot loading**: Adapters can be loaded/unloaded at runtime without restarting the server.
+- **Recurrent prefix partitions (#2143)**: a recurrent model's prefix checkpoints are keyed on adapter identity (by reference): the base model's partition
+  plus at most one adapter partition (a request under a different adapter drops it). An adapter request restores only its own adapter's checkpoints and
+  never base state; a base request never restores an adapter's. Whether the other partition's checkpoint survives a switch depends on where it lives:
+  - *Tiered cache* (`MaxEntries > 1` or a host / disk budget): one cache whose entries carry their partition, so both partitions' snapshots survive (they
+    are copies) and share ONE entry count, host budget and disk budget (two caches used to double them).
+  - *Single slot, exclusive KV storage* (CPU, Vulkan, the CUDA paged caches): the partition being left is parked with its entry and resumes afterwards. The
+    parked entry is a second resident KV of `2 x layers x kvHeads x headDim x its MaxLength x KV element bytes` plus one recurrent state per checkpoint (for
+    example 16 attention layers, 4 KV heads, head dim 256, F16, 8K positions: 512 MiB). It is not charged up front; it yields: when the active request's KV
+    allocation is refused (`DeviceMemoryAdmissionException`) or its growth is, the parked entry is dropped and the allocation retried.
+  - *Single slot, shared KV storage* (the CUDA Qwen3.5/3.6 hybrids: one model-owned slot behind every handle): the other partition's request overwrites the
+    rows the entry points into, so the entry is dropped when its partition is parked, and every fresh KV allocation (a request, a session, an image request,
+    an agent-policy cold run) drops any retained shared-storage entry. A base conversation therefore re-prefills after an adapter request there, as it did
+    before #2143.
+- **Adapter lifetime: leases (#2143)**: whoever runs with a registry adapter holds a lease (`ILoraAdapterRegistry.Acquire(name)`, an `IDisposable`): the server's chat
+  and completions routes (streaming or not, released in a `finally`, so a client disconnect or an exception releases it too), the chunk-cache explain route, and a
+  generation session opened with `CreateSession(..., LoraAdapterLease)` (released when the session is disposed). `Unload` (`DELETE /v1/lora/{name}`) removes the name at
+  once (a new request gets 400 not-found) but disposes the adapter only when the last lease is released, exactly once; disposing the registry (shutdown) does the same for
+  every adapter. A disposed `LoraAdapter` throws `ObjectDisposedException` from `GetLayerWeights` / `EnumerateWeights`, so a reference that escaped a lease fails loudly
+  instead of running as the base model. When the adapter is disposed, the models that staged it are told (`LoraAdapterLifetime`), and each frees its device copy
+  (CUDA single-slot factors, the Vulkan per-adapter upload cache) at its own next forward or at its disposal, on its own thread (freeing from the releasing request's
+  thread would race a forward on another adapter); the generator drops that adapter's recurrent prefix partition the same way, under its generation gate. The CLI owns
+  its adapters outright (no registry, no unload) and disposes them in a `finally` after the last forward.
+  - **Sharing a lease.** `LoraAdapterLease.Share()` takes another, independent hold on the same adapter (counted by the registry under its lease lock); it works after
+    the name was unloaded (re-acquiring by name would not) and throws on a released lease. The continuous-batch scheduler uses it: `InferenceRequest.AdapterLease` is
+    the caller's lease, `Submit` shares it (and releases the share on a refusal), and the scheduler releases its share **on its own thread** when it retires the
+    sequence (completion, every failure path, the cancelled sweep, a queued cancel, `Dispose`), never in the cancellation callback: a cancelled request's task
+    completes while its sequence may still be inside a forward, and the handler's own lease is then gone. Preemption keeps the share; a prefill/decode handoff moves it
+    with the sequence.
+  - **Freed without waiting for the next adapter forward.** Every host that stages adapters (CUDA dense / CPU+GPU hybrid / Qwen3.5 dense and MoE hybrids, Vulkan dense
+    and Qwen3.5 hybrids) also drains on its base forwards, and implements `IModel.DrainReleasedLoraAdapters()`; the server subscribes to
+    `LoraAdapterLifetime.Released` and runs that drain under the request gate and the scheduler's model lease, so an idle model frees a deleted adapter's device copy too.
+  - **Views.** A holder may stage a view of the registry's adapter (`ScaledLoraAdapter`, a per-device layer window): views implement `ILoraAdapterView`,
+    `LoraAdapterLifetime.Watch` keys on the unwrapped adapter (`LoraAdapterLifetime.Unwrap`) and posts the object that was watched, and the drains match through
+    `LoraAdapterLifetime.SameAdapter`, so releasing the registry's instance frees every view's upload.
+  - **A variant's built-in adapter** (`TextGenerator.DefaultAdapter`) is leased the same way: the generator holds the owning lease, `Generate`, streaming and sessions
+    share it, and `ReleaseDefaultAdapter` (model unload) disposes it after the last of them; a request after the release is refused (`ObjectDisposedException`), never
+    answered from the base model.
 
 ## Performance — Macro-Bench (Phase 4d.3)
 
@@ -1105,3 +1339,45 @@ The `target_modules` list must match the projection names in the model you are
 fine-tuning. For Llama/Mistral/Qwen architectures the seven-projection list above
 covers the full set of learned linear layers; for models that use separate
 `qkv_proj` fused projections, adjust accordingly.
+
+## Vision-tower and projector LoRA (#2170, epic #2143)
+
+An adapter may carry factors for the vision encoder's linears. They are applied at runtime after each base GEMM (`y += (alpha / rank) (x B) A`, before the bias and before the
+activation that follows), never merged, at any rank, with the same F16-factor storage the loaders use for text sites. llama.cpp has no vision LoRA (`convert_lora_to_gguf.py` builds a
+text model arch and exits on any tensor that is not a lora_A/lora_B of that model; `llama-mtmd` runs the mmproj in its own graph with no adapter), so the GGUF names below are a dotLLM extension.
+
+**Sites** (`VisionLoraSites`; the key is `(block index, site)`, index 0 for the patch embedding and projector sites):
+
+| Tower (CPU encoder) | Sites | GGUF tensor (`<name>.lora_a` / `.lora_b`) | PEFT module (HF Qwen3-VL) |
+|---|---|---|---|
+| Qwen3-VL merger (Bonsai 2.5): `QwenVlVisionEncoder` | `patch_embd`, `patch_embd.1` | `v.patch_embd.weight`, `v.patch_embd.weight.1` | `visual.patch_embed.proj` (Conv3d, folded over time) |
+| | `attn_qkv` (fused), `attn_out`, `ffn_up`, `ffn_down` per block | `v.blk.N.attn_qkv.weight`, `.attn_out`, `.ffn_up`, `.ffn_down` | `visual.blocks.N.attn.qkv`, `.attn.proj`, `.mlp.linear_fc1`, `.mlp.linear_fc2` |
+| | `mm.0`, `mm.2` | `mm.0.weight`, `mm.2.weight` | `visual.merger.linear_fc1`, `.linear_fc2` |
+| Inkling 2 (`inkling2v`): `Inkling2VisionEncoder` | `patch_embd` | `v.patch_embd.weight` | none known (named refusal) |
+| | `attn_q`, `attn_k`, `attn_v`, `attn_out`, `ffn_up`, `ffn_down` per block | `v.blk.N.attn_q.weight`, ... | none known |
+| | `mm.1`, `mm.2` | `mm.1.weight`, `mm.2.weight` | none known |
+
+`lora_a` is `[in, rank]`, `lora_b` is `[rank, out]`, as for text. The patch embedding is a linear over the im2col row `[c][ky][kx]` (`in = 3 * P * P`, P 16 / 20). A still image feeds both Qwen3-VL temporal
+kernels the same frame, so `patch_embd` and `patch_embd.1` add their deltas over the same rows, and a PEFT Conv3d LoRA folds to one factor: `A_fold = sum over the temporal axis of lora_A`.
+Not adaptable, refused naming the tensor: position embeddings, CLS, norms, LayerScale, biases, the Qwen3-VL deepstack mergers, and a site the tower does not have (an Inkling 2 `attn_q` on the Qwen tower, a block index past the tower, a wrong shape).
+
+**Plumbing.** Vision factors live beside, never inside, a `LoraAdapter`'s text entries (`GetVisionWeights` / `EnumerateVisionWeights`, not part of `EnumerateWeights`), so no text model's per-site validation sees them. The content digest, `LoraComposer`
+(rank concatenation, same uniform-coverage rule as text) and `ScaledLoraAdapter` cover them. `IImageEncoder.Encode(image, adapter, ct)` applies them (`SupportsVisionLora`); the default refuses a vision adapter, so an encoder that did not wire them never answers
+from the base tower. A *vision-only* adapter (no text site) is accepted by any image-input model, applying text adapters or not, and the engine runs the text graph without it (`TextGenerator.TextGraphAdapter`); a mixed adapter needs the model's image LoRA as before. On a request with NO image the adapter has nothing to act on and the base model answers; the engine logs one `warning: [vision] LoRA adapter '<name>' is vision-only ... no image` line to stderr per such request (`VisionLoraFallback.WarnTextOnly`, counted in `VisionLoraFallback.TextOnlyCount`), so the base answer is never silent.
+
+**Backends.** The CPU towers (`QwenVlVisionEncoder`, `Inkling2VisionEncoder`) and the Vulkan ViTs (`VulkanQwenVlVisionEncoder`, `VulkanInkling2VisionEncoder`) apply the delta natively. On Vulkan only an ADAPTED site is split from the fused
+GEMM (`vit_lora_a` stage 1: `tmp[T, rank] = x B`, then `vit_lora_apply` adds `(alpha / rank) tmp A` to the bias-only GEMM output and finishes the epilogue the fused kernel would have run: tanh / erf GELU, the Inkling 2 q / k RoPE, the layer-scale residual, the F16 embedding store;
+the patch embedding gathers its im2col rows with `vit_im2col`); an unadapted site keeps the fused kernel. Factors are resident F16 at any rank, `tmp` is BF16 by default (`DOTLLM_LORA_TMP=f32` is the measurement arm, any other value is an error), the activation formats of the tower
+(F16 default, `DOTLLM_VISION_ACT`) are unchanged, and there is no F32 scratch. The F32 RoPE-table measurement arm (`DOTLLM_VISION_ROPE_F32`) refuses an adapted Inkling 2 q / k site. CUDA has no vision encoder: its Qwen3.5 text model takes the CPU tower's embeddings.
+**The CPU substitution is loud.** A device encoder without adapter hooks (`SupportsVisionLora` false; none ships today) never silently hands a vision-adapter request to the CPU tower: the server (`ImageInput`) and `run --image` encode it on the CPU tower and print one line per request
+(`warning: [vision] LoRA adapter 'X' has vision-tower / projector sites and <encoder> cannot apply them: this request's images are encoded by the CPU vision tower (host F32 activations, several times slower ... )`), counted by `VisionLoraFallback.Count`.
+
+**Cache identity.** An image request never reads or writes the prefix cache, and no image-embedding cache exists, so nothing is shared today. The guard a future cache needs is in place: `ImageEmbeddings.VisionAdapterIdentity` (the adapter content digest plus its
+`alpha / rank` scale; null for the base tower or a text-only adapter) is stamped by the encoder and `TextGenerator.ExpandImagePlaceholders` refuses rows whose identity differs from the request adapter's, in every direction (base rows under an adapter, adapter rows under base, adapter A rows under adapter B).
+
+**Evidence (CPU, `tests/DotLLM.Tests.Unit/Vision`).** Synthetic mmprojs with the real geometry constants (Qwen3-VL hidden 1152 / head 72, Inkling 2 hidden 1024 / head 64) and 2 blocks, all F32 so the oracle is exact: a copy of the tower with the adapter merged into the F32 weights
+(`W' = W + (alpha / rank) A B`) must give the same embeddings as the unmerged runtime path. Measured unmerged-vs-merged relRMS: Qwen3-VL 3e-5..1.2e-4 per site, 9.6e-5 all sites, 1.6e-4 at rank 300; Inkling 2 <= 3.2e-5 per site, 8.5e-6 all sites (bound 1e-3; adapter effect on the embeddings 0.4..5 relRMS,
+so the comparison can fail). Rank 1, 37, 300, F16 and F32 factors, blend weights and a composed 2-adapter stack all match; zero alpha and a text-only adapter are bit-identical to no adapter. Mutants that each fail the same comparison (relRMS vs merged, correct application 8e-5 / 3e-6):
+tower blocks skipped 0.84 / 0.80, projector skipped 0.89 / 0.86, patch embedding skipped 0.68 / 0.55, block `i` applying block `i + 1`'s factors 0.97 / 1.04 (Qwen3-VL / Inkling 2). End to end through `TextGenerator` on the CPU Qwen3.5 hybrid with a vision-only adapter: the greedy text differs
+(base `7 5 7 5 5 5`, adapted `2 5 1 0 1 0`) while a text-only request under the same adapter equals base.
+

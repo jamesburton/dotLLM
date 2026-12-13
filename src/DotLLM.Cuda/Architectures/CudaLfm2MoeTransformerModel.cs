@@ -33,6 +33,9 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel : IModel
     private readonly List<nint> _weights = [];
     private readonly Dictionary<string, (nint Ptr, long Bytes)> _scratch = [];
     private readonly CudaMoeScratch _moeScratch = new();
+
+    /// <summary>Test seam: frees the MoE scratch so that the next forward has to grow it again.</summary>
+    internal void ReleaseRowScratchForTest() { _context.MakeCurrent(); _stream.Synchronize(); _moeScratch.ReleaseScratch(); }
     private readonly Action<nint, nint, nint, int, int, int, nint> _projectQ4;
     private readonly Layer?[] _layers;
     private Proj _embed, _output;

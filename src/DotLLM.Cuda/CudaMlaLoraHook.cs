@@ -133,7 +133,7 @@ public sealed unsafe class CudaMlaLoraHook : IDisposable
 
     /// <summary>True when the adapter targets <paramref name="proj"/> of <see cref="Layer"/> with a non-zero scale (so <see cref="Apply"/> would run the delta).</summary>
     public bool Targets(string proj)
-        => !Skips(proj) && _weights.Scale != 0f && _weights.TryGet(ResolveLayer(), proj, out _, out _, out _, out _);
+        => !Skips(proj) && _weights.TryGet(ResolveLayer(), proj, out _, out _, out _, out _, out _, out float siteScale) && siteScale != 0f;
 
     private int ResolveLayer() => Mutation == Mutant.WrongLayer ? Layer ^ 1 : Layer;
 
@@ -157,16 +157,14 @@ public sealed unsafe class CudaMlaLoraHook : IDisposable
     public void Apply(CudaKernels kernels, nint stream, string proj, nint xF16, nint yF16, int rows, int inDim, int outDim, int latentWidth = 0)
     {
         if (rows <= 0 || Skips(proj)) return;
-        if (!_weights.TryGet(ResolveLayer(), proj, out nint a, out nint b, out int wIn, out int wOut)) return;
+        if (!_weights.TryGet(ResolveLayer(), proj, out nint a, out nint b, out int wIn, out int wOut, out int rank, out float scale)) return;
         if (wIn != inDim || wOut != outDim)
             throw new InvalidOperationException(
                 $"LoRA adapter '{Source.Name}' layer={Layer} proj='{proj}' shape ({wIn}x{wOut}) does not match the MLA projection ({inDim}x{outDim}).");
-        float scale = _weights.Scale;
         if (scale == 0f) return;   // y + 0 would turn -0 into +0: leave y untouched
         if (!kernels.HasLoraDeltaF16Act)
             throw new NotSupportedException("CUDA MLA LoRA: lora_delta_f16act.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
         if (Mutation == Mutant.DropScale) scale = 1f;
-        int rank = _weights.Rank;
         var mode = TmpBf16 ? CudaKernels.LoraTmpMode.Bf16 : CudaKernels.LoraTmpMode.F32;
         nint tmp = EnsureTmp(rows, rank, mode != CudaKernels.LoraTmpMode.F32);
         if (proj == "kv_a_proj_with_mqa" && Mutation is Mutant.KpeDropped or Mutant.KvAAfterNorm)
@@ -182,13 +180,12 @@ public sealed unsafe class CudaMlaLoraHook : IDisposable
     /// </summary>
     internal void ApplyKvAAfterNormMutant(CudaKernels kernels, nint stream, nint xF16, nint yLatentNormF16, int rows, int inDim, int latentWidth)
     {
-        if (Mutation != Mutant.KvAAfterNorm || rows <= 0 || _weights.Scale == 0f) return;
-        if (!_weights.TryGet(ResolveLayer(), "kv_a_proj_with_mqa", out nint a, out nint b, out _, out _)) return;
-        int rank = _weights.Rank;
+        if (Mutation != Mutant.KvAAfterNorm || rows <= 0) return;
+        if (!_weights.TryGet(ResolveLayer(), "kv_a_proj_with_mqa", out nint a, out nint b, out _, out _, out int rank, out float scale) || scale == 0f) return;
         var mode = TmpBf16 ? CudaKernels.LoraTmpMode.Bf16 : CudaKernels.LoraTmpMode.F32;
         nint tmp = EnsureTmp(rows, rank, mode != CudaKernels.LoraTmpMode.F32);
         kernels.LaunchLoraDeltaF16ActReduce(xF16, b, tmp, rows, inDim, rank, stream, mode);
-        kernels.LaunchLoraDeltaF16ActApply(tmp, a, yLatentNormF16, rows, latentWidth, rank, _weights.Scale, stream, mode);   // A's first latentWidth rows are its latent rows
+        kernels.LaunchLoraDeltaF16ActApply(tmp, a, yLatentNormF16, rows, latentWidth, rank, scale, stream, mode);   // A's first latentWidth rows are its latent rows
     }
 
     /// <summary>True when the adapter has at least one MLA attention site staged here.</summary>
@@ -205,7 +202,7 @@ public sealed unsafe class CudaMlaLoraHook : IDisposable
     /// <exception cref="DotLLM.Core.Configuration.DeviceMemoryAdmissionException">The tmp does not fit in free VRAM.</exception>
     public void ReserveTmp(int rows)
     {
-        if (rows <= 0 || !HasSites || _weights.Scale == 0f) return;
+        if (rows <= 0 || !HasSites) return;
         EnsureTmp(rows, _weights.Rank, TmpBf16);
     }
 

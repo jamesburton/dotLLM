@@ -36,8 +36,12 @@ public sealed class LoraNeverSilentlyDroppedTests
     /// <summary>The audit result: every concrete model that APPLIES a runtime adapter. Everything else must refuse.</summary>
     private static readonly string[] Appliers =
     [
+        "CudaMamba3TransformerModel",
+        "BertEncoderModel",                        // #2163: embedding forwards apply the adapter (the logits Forward has no LM head and throws)
+        "CudaOlalaTransformerModel",
         "CudaLfm2MoeTransformerModel",
         "CudaNemotronHTransformerModel",
+        "CudaLfm3TransformerModel",
         "CudaQwen3HybridDenseTransformerModel",
         "CudaQwen3MoeHybridTransformerModel",
         "CudaTransformerModel",
@@ -48,16 +52,22 @@ public sealed class LoraNeverSilentlyDroppedTests
         "HybridVulkanCudaTransformerModel",
         "Inkling2TransformerModel",
         "Lfm2MoeTransformerModel",
+        "Mamba3TransformerModel",
         "NemotronHTransformerModel",
         "Lfm3TransformerModel",
         "VulkanLfm3TransformerModel",
         "VulkanLfm2MoeTransformerModel",
+        "OlalaTransformerModel",
         "Qwen3HybridDenseTransformerModel",
         "Qwen3MoeHybridTransformerModel",
         "Qwen4ExpTransformerModel",
         "TransformerModel",
+        "VulkanMamba3TransformerModel",
+        "VulkanBertEncoderModel",
+        "VulkanGemmaEmbeddingModel",
         "VulkanNemotronHTransformerModel",
         "VulkanInkling2TransformerModel",
+        "VulkanOlalaTransformerModel",
         "VulkanQwen3HybridDenseTransformerModel",
         "VulkanQwen3MoeHybridTransformerModel",
         "VulkanQwen4ExpTransformerModel",
@@ -785,7 +795,7 @@ public sealed class LoraNeverSilentlyDroppedTests
         Assert.DoesNotContain("   at ", ex.Message);
 
         state.Model = new ApplyingModel();
-        Assert.NotNull(LoraEndpoints.Resolve("x", state));
+        using (var lease = LoraEndpoints.Resolve("x", state)) Assert.NotNull(lease);   // #2143: a lease, released here
         Assert.Null(LoraEndpoints.Resolve(null, state));
         state.Model = new DefaultOnlyModel();
         Assert.Null(LoraEndpoints.Resolve(null, state));   // a request without an adapter is unaffected
