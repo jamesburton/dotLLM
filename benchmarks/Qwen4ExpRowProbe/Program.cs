@@ -391,6 +391,20 @@ void Exec(string line, StringBuilder o)
             o.AppendLine($"abfwd rows={rows} ctx={ctx} {a[4]}: A={a[5]} min {ta[0]:F1} med {ta[ta.Count / 2]:F1} | B={a[6]} min {tb[0]:F1} med {tb[tb.Count / 2]:F1} ms");
             break;
         }
+        case "grreads":   // grreads : GR reads recorded (GrFusedReads delta) by one 1-row forward after a 16-token context (#2239 D1 per-phase denominator)
+        {
+            var pi = typeof(VulkanQwen4ExpTransformerModel).GetProperty("GrFusedReads", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)!;
+            TimeFwd(1, 16, 1);
+            long r0 = (long)pi.GetValue(model)!;
+            var ctxIds = Ids(16, 11);
+            using var st = model.CreateState();
+            using (var w = model.Forward(ctxIds, Enumerable.Range(0, 16).ToArray(), -1, st)) { }
+            long r1 = (long)pi.GetValue(model)!;
+            using (var w = model.Forward(Ids(1, 2), new[] { 16 }, -1, st)) { }
+            long r2 = (long)pi.GetValue(model)!;
+            o.AppendLine($"grreads: 16-row ctx forward {r1 - r0}, one 1-row forward {r2 - r1}");
+            break;
+        }
         case "sleep":   // sleep <seconds> : idle gap between blocks (the box throttles under minutes of sustained GPU load)
             Thread.Sleep(int.Parse(a[1]) * 1000);
             o.AppendLine($"slept {a[1]} s");

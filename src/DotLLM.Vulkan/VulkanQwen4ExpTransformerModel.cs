@@ -1600,6 +1600,13 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             _groupRmsOop!.Record(cmd, src, w.Norm, _xn, tokens, S, H, _eps);
             KernelSupport.ComputeTransferFullBarrier(cmd);
             _core.Q4Stage("gr.grouprms");
+            if (tokens == 1)
+                for (int i = 0; i < GrNormRepeat; i++)   // diagnostics only (#2239): the same norm again (idempotent: reads src, rewrites xn) to price one norm phase in-model
+                {
+                    _groupRmsOop!.Record(cmd, src, w.Norm, _xn, tokens, S, H, _eps);
+                    KernelSupport.ComputeTransferFullBarrier(cmd);
+                    _core.Q4Stage("gr.grouprms_rep");
+                }
         }
         else
         {
@@ -1741,6 +1748,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     /// <summary>Diagnostic (#2239 D1): extra no-op phases (tiny dispatch + full barrier) per one-row gated-residual read; 0 = none. Timing only.</summary>
     internal static int GrNoopPhases { get; set; }
+
+    /// <summary>Diagnostic (#2239): record the one-row group norm this many extra times (idempotent). Timing only.</summary>
+    internal static int GrNormRepeat { get; set; }
 
     /// <summary>Diagnostic (#2239 D1 ceiling): skip the activation and mix-mean phases of one-row gated-residual reads. Timing only; outputs are garbage.</summary>
     internal static bool GrSkipActMix { get; set; }
