@@ -2280,6 +2280,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// projection back to the same buffer. Advances the per-layer GDN conv and
     /// associative-memory state in place.
     /// </summary>
+    /// <summary>Measurement seam (#2347): true restores the per-token copy loop so a same-session A/B against the one-launch split is possible. Off in production.</summary>
+    internal static bool GdnQkvSplitPerTokenCopies { get; set; }
+
     private void ForwardGdnBody(
         in DeviceGdn gdnW, int absoluteLayerIdx, int seqLen, int hiddenSize, float eps)
     {
@@ -2382,7 +2385,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // Layout per token: [Q (kDim) | K (kDim) | V (vDim)].
         // #2347: one gather launch for all tokens (the same kernel the dense hybrid host uses), instead of three
         // cuMemcpyDtoDAsync per token. Pure copies, so bit-identical to the loop kept below as the stale-PTX fallback.
-        if (_kernels.HasDeinterleaveF32)
+        if (_kernels.HasDeinterleaveF32 && !GdnQkvSplitPerTokenCopies)
         {
             _kernels.LaunchDeinterleaveGdnQkvF32(qkvBuf, qBuf, kBuf, vBuf, kDim, vDim, seqLen, streamH);
         }
