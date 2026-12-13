@@ -79,7 +79,7 @@ public static class Mamba3Block
     // ────────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Overload of <see cref="Forward(Mamba3ForwardScratch, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, Span{float}, Span{float}, Span{float}, Span{float}, Span{float}, int, int, int, int, int, int, int, int, float, float)"/>
+    /// Overload of <see cref="Forward(Mamba3ForwardScratch, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, Span{float}, Span{float}, Span{float}, Span{float}, Span{float}, int, int, int, int, int, int, int, int, float, float, Mamba3LoraSite)"/>
     /// that omits the <c>kState</c>/<c>vState</c> streaming-boundary buffers.
     /// Equivalent to passing empty spans for both — so one-shot prefill (or
     /// split prefills that accept the canonical chunk-edge shifted_γ=0 drift)
@@ -109,14 +109,15 @@ public static class Mamba3Block
         int numBcHeads,
         int numRopeAngles,
         float aFloor,
-        float normEps = 1e-5f)
+        float normEps = 1e-5f,
+        Mamba3LoraSite? lora = null)
         => Forward(
             scratch, u, inProjWeight, outProjWeight,
             dtBias, bNormWeight, cNormWeight, bBias, cBias, d,
             y, ssmState, cumAngle,
             kState: Span<float>.Empty, vState: Span<float>.Empty,
             seqLen, dModel, dInner, nHead, headDim, dState,
-            numBcHeads, numRopeAngles, aFloor, normEps);
+            numBcHeads, numRopeAngles, aFloor, normEps, lora);
 
     /// <summary>
     /// Runs one canonical Mamba-3 SISO block forward.
@@ -163,6 +164,7 @@ public static class Mamba3Block
     /// <param name="numRopeAngles">Number of rotated pairs S (rotates first <c>2·S</c> channels).</param>
     /// <param name="aFloor">Floor for <c>-A</c> clamp (<c>A ≤ -aFloor</c>). Typical <c>1e-4</c>.</param>
     /// <param name="normEps">RMSNorm stabilising constant (default 1e-5).</param>
+    /// <param name="lora">Optional runtime-LoRA hook called after the in_proj and out_proj GEMMs (#2164); null is the zero-cost path.</param>
     /// <param name="scratch">
     /// Caller-owned pooled scratch. Sized on demand via
     /// <see cref="Mamba3ForwardScratch.EnsureCapacity(int)"/>. Safe to share a
@@ -195,7 +197,8 @@ public static class Mamba3Block
         int numBcHeads,
         int numRopeAngles,
         float aFloor,
-        float normEps = 1e-5f)
+        float normEps = 1e-5f,
+        Mamba3LoraSite? lora = null)
     {
         ArgumentNullException.ThrowIfNull(scratch);
         ValidateCommon(seqLen, dModel, dInner, nHead, headDim, dState,
@@ -233,6 +236,7 @@ public static class Mamba3Block
 
         // ── Step 1: in_proj GEMM ─────────────────────────────────────────────
         GemmF32(inProjWeight, u, proj, m: dInProj, k: dModel, n: seqLen);
+        lora?.Invoke("in_proj", u, proj, seqLen, dModel, dInProj);
 
         // ── Step 2: split + per-token preprocess ─────────────────────────────
         //   in_proj slice layout (per token):
@@ -407,6 +411,7 @@ public static class Mamba3Block
 
         // ── Step 7: out_proj GEMM ───────────────────────────────────────────
         GemmF32(outProjWeight, yScan, y, m: dModel, k: dInner, n: seqLen);
+        lora?.Invoke("out_proj", yScan, y, seqLen, dInner, dModel);
     }
 
     // ────────────────────────────────────────────────────────────────────────
@@ -446,6 +451,7 @@ public static class Mamba3Block
     /// <param name="mimoRank">MIMO rank R ≥ 2.</param>
     /// <param name="aFloor">Floor for <c>-A</c> clamp.</param>
     /// <param name="normEps">RMSNorm stabilising constant.</param>
+    /// <param name="lora">Optional runtime-LoRA hook called after the in_proj and out_proj GEMMs (#2164); null is the zero-cost path.</param>
     /// <param name="scratch">
     /// Caller-owned pooled scratch. Must be sized to at least the widest
     /// <c>mimoRank</c> the model will use (the constructor takes this from
@@ -478,17 +484,18 @@ public static class Mamba3Block
         int numRopeAngles,
         int mimoRank,
         float aFloor,
-        float normEps = 1e-5f)
+        float normEps = 1e-5f,
+        Mamba3LoraSite? lora = null)
         => ForwardMimo(
             scratch, u, inProjWeight, outProjWeight,
             dtBias, bNormWeight, cNormWeight, bBias, cBias, d, mimoZ, mimoO,
             y, ssmState, cumAngle,
             kState: Span<float>.Empty, vState: Span<float>.Empty,
             seqLen, dModel, dInner, nHead, headDim, dState,
-            numBcHeads, numRopeAngles, mimoRank, aFloor, normEps);
+            numBcHeads, numRopeAngles, mimoRank, aFloor, normEps, lora);
 
     /// <summary>
-    /// Streaming-aware overload of <see cref="ForwardMimo(Mamba3ForwardScratch, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, Span{float}, Span{float}, Span{float}, int, int, int, int, int, int, int, int, int, float, float)"/>.
+    /// Streaming-aware overload of <see cref="ForwardMimo(Mamba3ForwardScratch, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, ReadOnlySpan{float}, Span{float}, Span{float}, Span{float}, int, int, int, int, int, int, int, int, int, float, float, Mamba3LoraSite)"/>.
     /// Threads <paramref name="kState"/> (<c>[mimoRank, nHead, dState]</c>) and
     /// <paramref name="vState"/> (<c>[nHead, headDim]</c>) across calls so that
     /// a split schedule reproduces a one-shot MIMO forward to F32-reorder
@@ -524,7 +531,8 @@ public static class Mamba3Block
         int numRopeAngles,
         int mimoRank,
         float aFloor,
-        float normEps = 1e-5f)
+        float normEps = 1e-5f,
+        Mamba3LoraSite? lora = null)
     {
         ArgumentNullException.ThrowIfNull(scratch);
         ValidateCommon(seqLen, dModel, dInner, nHead, headDim, dState,
@@ -559,6 +567,7 @@ public static class Mamba3Block
 
         // ── Step 1: in_proj GEMM ─────────────────────────────────────────────
         GemmF32(inProjWeight, u, proj, m: dInProj, k: dModel, n: seqLen);
+        lora?.Invoke("in_proj", u, proj, seqLen, dModel, dInProj);
 
         int ofsZ = 0;
         int ofsX = dInner;
@@ -685,6 +694,7 @@ public static class Mamba3Block
 
         // ── Step 7: out_proj GEMM ───────────────────────────────────────────
         GemmF32(outProjWeight, yScan, y, m: dModel, k: dInner, n: seqLen);
+        lora?.Invoke("out_proj", yScan, y, seqLen, dInner, dModel);
     }
 
     // ────────────────────────────────────────────────────────────────────────

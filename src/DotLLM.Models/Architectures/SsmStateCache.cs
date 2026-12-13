@@ -124,6 +124,7 @@ public sealed unsafe class SsmStateCache : ISsmState
     public void Reset()
     {
         ThrowIfDisposed();
+        DotLLM.Core.Lora.LoraOwnership.Clear(this);   // a reset state has no adapter history (#2143)
         if (_numSsmLayers == 0) return;
         NativeMemory.Clear((void*)_convState, (nuint)((long)_numSsmLayers * _convStateElements * sizeof(float)));
         NativeMemory.Clear((void*)_ssmState, (nuint)((long)_numSsmLayers * _ssmStateElements * sizeof(float)));

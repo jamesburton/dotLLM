@@ -29,9 +29,9 @@ internal sealed class SyntheticEdge0Model : IDisposable
     {
         Dir = Path.Combine(Path.GetTempPath(), "dotllm-edge0-model-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Dir);
-        Pack = new SyntheticEdge0Pack(seed: seed, withScales: true, skewedLabels: false, layers: Layers, groups: Groups, dir: Dir);
+        Pack = new SyntheticEdge0Pack(seed: seed, withScales: true, skewedLabels: false, layerCount: Layers, groups: Groups, dir: Dir);
         var g = Geometry;
-        File.WriteAllBytes(SkeletonPath, Qwen4ExpRandomGguf.Build(g, new Q4eQuant { Proj = QuantizationType.Q8_0 }, seed: (uint)(0xE0 + seed), skeleton: true));
+        File.WriteAllBytes(SkeletonPath, Qwen4ExpRandomGguf.Build(g, new Q4eQuant { Proj = QuantizationType.Q8_0 }, seed: (uint)(0xE0 + seed), edge0Skeleton: true));
 
         // ple-fp8.gguf: one I8 tensor [rowDim, rows] of valid FP8 E4M3 codes (the NaN codes 0x7F / 0xFF excluded), the table-wide scale in the metadata
         var rng = new Random(seed);

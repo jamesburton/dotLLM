@@ -51,7 +51,7 @@ public sealed class JsonSchemaConstraint : IDecodingConstraint
     internal JsonSchemaConstraint(ITokenizer tokenizer, CompiledSchema schema, int maxCacheEntries = 4096)
     {
         _schema = schema;
-        _parser = new JsonCharParser();
+        _parser = new JsonCharParser(allowScalarRoot: true);
         _tracker = new SchemaTracker(schema);
         _tokenizer = tokenizer;
         _vocabSize = tokenizer.VocabSize;

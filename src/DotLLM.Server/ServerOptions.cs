@@ -212,7 +212,11 @@ public sealed record ServerOptions
     /// <summary>Number of draft candidates per speculative step (K). Also used as K for MTP
     /// self-speculative decoding (<see cref="MtpEnabled"/>) — both are the same "candidates per
     /// round" concept.</summary>
-    public int SpeculativeCandidates { get; init; } = DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates;
+    /// <remarks><see langword="null"/> = not chosen: the library default K, and for MTP the model's preferred K. An explicit value always wins.</remarks>
+    public int? SpeculativeCandidates { get; init; }
+
+    /// <summary>K for draft-model speculation: the explicit value or the library default.</summary>
+    public int EffectiveSpeculativeCandidates => SpeculativeCandidates ?? DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates;
 
     /// <summary>
     /// Prompt-lookup (n-gram) speculative decoding settings (issue #1293), null = off. Like a draft model, it serves through the
@@ -542,7 +546,7 @@ public sealed record ServerOptions
         int warmupIterations = 3;
         bool schedulerFairness = false;
         string? speculativeModel = null;
-        int speculativeCandidates = DotLLM.Engine.TextGenerator.DefaultSpeculativeCandidates;
+        int? speculativeCandidates = null;
         bool promptLookup = false;
         int lookupDraft = DotLLM.Engine.PromptLookupOptions.DefaultDraftTokens;
         int lookupNgram = DotLLM.Engine.PromptLookupOptions.DefaultMaxNgram;

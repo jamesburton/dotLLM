@@ -54,6 +54,9 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     private readonly int _wave;
     private readonly long _gateBytes, _upBytes, _downBytes;
     private readonly List<nint> _registered = [];
+    // Page-locked runs this stream reads but does not own (one registration shared by several streams, #2184).
+    private RegisteredSpan? _borrowedRegistration;
+    private long _firstRunBytes;
     private readonly nint[] _gatePtr, _upPtr, _downPtr;
     private readonly nint[] _copyDone = new nint[Slots], _computeDone = new nint[Slots];
     private readonly Action<string> _log;
@@ -65,9 +68,11 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     // Waves already copied for the next CPU layer: (layer, slot, first expert, end expert), in wave order.
     private readonly Queue<(MoeLayerWeights Layer, int Slot, int Begin, int End)> _prefetched = new();
 
-    // Cost model (EMA): CPU leg ms per routed assignment, link bytes per ms.
-    private double _cpuMsPerAssignment = 0.15;
-    private double _linkBytesPerMs = 2.2e6;
+    // Cost model of the split: frozen by default (calibrate in the first prefill, then freeze); DOTLLM_CUDA_MOE_SPLIT=adaptive keeps following timing, fixed uses constants (#2270).
+    private readonly MoeSplitCostModel _cost = new(MoeSplitCostModel.ModeByDefault);
+
+    /// <summary>The split's cost model (test observable).</summary>
+    internal MoeSplitCostModel Cost => _cost;
 
     // F16 staging of the CPU part's routed sum: pinned host + device, [rows, hidden].
     private nint _cpuOutHost, _cpuOutDevice;
@@ -104,6 +109,9 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     /// <summary>Down weights by expert id for the bound wave.</summary>
     internal ReadOnlySpan<nint> Down => _downPtr;
 
+    /// <summary>Bytes of mapped file this stream page-locked itself (0 when it borrows a span).</summary>
+    internal long RegisteredBytes { get; private set; }
+
     /// <summary>Experts streamed to the GPU so far.</summary>
     internal long ExpertsStreamed { get; private set; }
 
@@ -114,6 +122,105 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     /// <param name="layers">The CPU bundles of every CPU-expert layer.</param>
     /// <param name="log">Load log.</param>
     internal static CudaMoeExpertStream? TryCreate(IReadOnlyList<MoeLayerWeights> layers, Action<string> log)
+        => TryCreate(layers, log, preRegistered: null);
+
+    /// <summary>
+    /// The page-locked runs of one <see cref="RegisterSpan(IEnumerable{MoeLayerWeights}, Action{string})"/> call: merged per-bank address runs, not one envelope
+    /// from the lowest to the highest bank (that pinned 16.3 GiB for 12.1 GiB of experts on the Qwen4-35B-A3B file, #2184 review S2).
+    /// </summary>
+    internal sealed class RegisteredSpan
+    {
+        internal readonly List<(nint Start, long Bytes)> Runs = [];
+
+        /// <summary>Total bytes page-locked.</summary>
+        internal long Bytes { get; set; }
+    }
+
+    /// <summary>Address ranges <c>[lo, hi)</c> of every raw expert bank (gate, up, down) of <paramref name="layers"/>; null when a layer is not a raw mmap view.</summary>
+    internal static List<(long Lo, long Hi)>? BankRanges(IEnumerable<MoeLayerWeights> layers)
+    {
+        var ranges = new List<(long, long)>();
+        foreach (var l in layers)
+        {
+            if (l.GateExpsRaw == 0 || l.UpExpsRaw == 0 || l.DownExpsRaw == 0) return null;
+            long gate = Dequantize.RowByteSize((long)l.IntermediateSize * l.HiddenSize, l.GateExpsRawQt);
+            long up = Dequantize.RowByteSize((long)l.IntermediateSize * l.HiddenSize, l.UpExpsRawQt);
+            long down = Dequantize.RowByteSize((long)l.HiddenSize * l.IntermediateSize, l.DownExpsRawQt);
+            ranges.Add((l.GateExpsRaw, l.GateExpsRaw + gate * l.NumExperts));
+            ranges.Add((l.UpExpsRaw, l.UpExpsRaw + up * l.NumExperts));
+            ranges.Add((l.DownExpsRaw, l.DownExpsRaw + down * l.NumExperts));
+        }
+        return ranges;
+    }
+
+    /// <summary>
+    /// Page-aligns <paramref name="ranges"/> and merges the ones that touch or share a page (a page registered twice would fail), returning the disjoint
+    /// runs in address order. Pure, so it is unit-testable.
+    /// </summary>
+    internal static List<(long Start, long End)> MergePageRuns(IEnumerable<(long Lo, long Hi)> ranges)
+    {
+        const long Page = 4096;
+        var sorted = ranges.Where(r => r.Hi > r.Lo).Select(r => (Start: r.Lo & ~(Page - 1), End: (r.Hi + Page - 1) & ~(Page - 1))).OrderBy(r => r.Start).ToList();
+        var runs = new List<(long Start, long End)>();
+        foreach (var r in sorted)
+        {
+            if (runs.Count > 0 && r.Start <= runs[^1].End) runs[^1] = (runs[^1].Start, Math.Max(runs[^1].End, r.End));
+            else runs.Add(r);
+        }
+        return runs;
+    }
+
+    private static RegisteredSpan? RegisterRuns(IEnumerable<(long Lo, long Hi)> ranges, Action<string> log)
+    {
+        var span = new RegisteredSpan();
+        foreach (var (start, end) in MergePageRuns(ranges))
+        {
+            int rc = CudaDriverApi.cuMemHostRegister_v2((nint)start, (nuint)(end - start), CudaDriverApi.CU_MEMHOSTREGISTER_READ_ONLY);
+            if (rc != 0)
+            {
+                log($"MoE expert streaming off: page-locking the mapped experts failed (CUDA error {rc}); prefill keeps them on the CPU.");
+                UnregisterSpan(span);
+                return null;
+            }
+            span.Runs.Add(((nint)start, end - start));
+            span.Bytes += end - start;
+        }
+        return span.Runs.Count == 0 ? null : span;
+    }
+
+    /// <summary>
+    /// Page-locks, read-only and in place, the expert banks of <paramref name="layers"/> (any mix of layouts) once, as merged per-bank runs, for several
+    /// streams created with <c>preRegistered</c> (#2184: a model whose CPU-expert layers use more than one bank layout gets one stream per layout, and
+    /// overlapping spans could not each be registered). Returns the registration to pass to <see cref="UnregisterSpan"/>, or null (logged) on failure.
+    /// </summary>
+    internal static RegisteredSpan? RegisterSpan(IEnumerable<MoeLayerWeights> layers, Action<string> log) => RegisterSpan(layers, log, out _);
+
+    /// <inheritdoc cref="RegisterSpan(IEnumerable{MoeLayerWeights}, Action{string})"/>
+    /// <param name="layers">The CPU bundles of the layers whose banks the span must cover.</param>
+    /// <param name="log">Load log.</param>
+    /// <param name="bytes">Bytes page-locked (0 on failure).</param>
+    internal static RegisteredSpan? RegisterSpan(IEnumerable<MoeLayerWeights> layers, Action<string> log, out long bytes)
+    {
+        bytes = 0;
+        var ranges = BankRanges(layers);
+        if (ranges is null) return null;
+        var span = RegisterRuns(ranges, log);
+        if (span is null) return null;
+        log($"MoE expert streaming: {span.Bytes >> 20} MiB of mapped experts page-locked in place for GPU prefill ({span.Runs.Count} run(s)).");
+        bytes = span.Bytes;
+        return span;
+    }
+
+    /// <summary>Releases a registration from <see cref="RegisterSpan(IEnumerable{MoeLayerWeights}, Action{string})"/> (after every stream that borrows it is disposed).</summary>
+    internal static void UnregisterSpan(RegisteredSpan? span)
+    {
+        if (span is null) return;
+        foreach (var (start, _) in span.Runs) CudaDriverApi.cuMemHostUnregister(start);
+        span.Runs.Clear();
+    }
+
+    /// <summary>As <see cref="TryCreate(IReadOnlyList{MoeLayerWeights}, Action{string})"/>; a non-zero <paramref name="preRegistered"/> (from <see cref="RegisterSpan(IEnumerable{MoeLayerWeights}, Action{string})"/>) skips this stream's own registration.</summary>
+    internal static CudaMoeExpertStream? TryCreate(IReadOnlyList<MoeLayerWeights> layers, Action<string> log, RegisteredSpan? preRegistered)
     {
         if (layers.Count == 0) return null;
         var first = layers[0];
@@ -126,7 +233,6 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
         long gate = Dequantize.RowByteSize((long)inter * hidden, first.GateExpsRawQt);
         long up = Dequantize.RowByteSize((long)inter * hidden, first.UpExpsRawQt);
         long down = Dequantize.RowByteSize((long)hidden * inter, first.DownExpsRawQt);
-        long lo = long.MaxValue, hi = 0;
         foreach (var l in layers)
         {
             if (l.HiddenSize != hidden || l.IntermediateSize != inter || l.NumExperts != experts
@@ -136,35 +242,49 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
                 log("MoE expert streaming off: the CPU expert layers differ in shape or type; prefill keeps them on the CPU.");
                 return null;
             }
-            foreach (var (b, n) in new[] { (l.GateExpsRaw, gate), (l.UpExpsRaw, up), (l.DownExpsRaw, down) })
-            {
-                lo = Math.Min(lo, b);
-                hi = Math.Max(hi, b + n * experts);
-            }
         }
 
         var s = new CudaMoeExpertStream(experts, gate, up, down, log);
+        if (preRegistered is not null)
+        {
+            s._borrowedRegistration = preRegistered;
+            s._firstRunBytes = preRegistered.Runs[0].Bytes;
+            try
+            {
+                CudaDriverApi.cuStreamCreate(out s._copyStream, CudaDriverApi.CU_STREAM_NON_BLOCKING).ThrowOnError();
+                for (int i = 0; i < Slots; i++)
+                {
+                    CudaDriverApi.cuEventCreate(out s._copyDone[i], CudaDriverApi.CU_EVENT_DISABLE_TIMING).ThrowOnError();
+                    CudaDriverApi.cuEventCreate(out s._computeDone[i], CudaDriverApi.CU_EVENT_DISABLE_TIMING).ThrowOnError();
+                }
+                return s;
+            }
+            catch
+            {
+                s.Dispose();
+                throw;
+            }
+        }
         try
         {
-            // One read-only registration over the span of every CPU layer's expert banks (they share pages with the
-            // neighbouring tensors, which two registrations could not overlap). Page-locking is not a copy.
-            const long Page = 4096;
-            long start = lo & ~(Page - 1), end = (hi + Page - 1) & ~(Page - 1);
-            int rc = CudaDriverApi.cuMemHostRegister_v2((nint)start, (nuint)(end - start), CudaDriverApi.CU_MEMHOSTREGISTER_READ_ONLY);
-            if (rc != 0)
+            // Read-only registrations over the merged per-bank runs of every CPU layer (neighbouring banks share pages, which two registrations could not
+            // overlap; the gaps between layers' banks, attention and other tensors, are not locked). Page-locking is not a copy.
+            var own = RegisterRuns(BankRanges(layers)!, log);
+            if (own is null)
             {
-                log($"MoE expert streaming off: page-locking the mapped experts failed (CUDA error {rc}); prefill keeps them on the CPU.");
                 s.Dispose();
                 return null;
             }
-            s._registered.Add((nint)start);
+            foreach (var (start, bytes) in own.Runs) s._registered.Add(start);
+            s._firstRunBytes = own.Runs[0].Bytes;
+            s.RegisteredBytes = own.Bytes;
             CudaDriverApi.cuStreamCreate(out s._copyStream, CudaDriverApi.CU_STREAM_NON_BLOCKING).ThrowOnError();
             for (int i = 0; i < Slots; i++)
             {
                 CudaDriverApi.cuEventCreate(out s._copyDone[i], CudaDriverApi.CU_EVENT_DISABLE_TIMING).ThrowOnError();
                 CudaDriverApi.cuEventCreate(out s._computeDone[i], CudaDriverApi.CU_EVENT_DISABLE_TIMING).ThrowOnError();
             }
-            log($"MoE expert streaming on: {(end - start) >> 20} MiB of mapped experts page-locked in place for GPU prefill.");
+            log($"MoE expert streaming on: {s.RegisteredBytes >> 20} MiB of mapped experts page-locked in place for GPU prefill ({own.Runs.Count} run(s)).");
             return s;
         }
         catch
@@ -178,32 +298,56 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     /// Allocates the ring on first use, if free VRAM allows it with <see cref="RingMarginBytes"/> to spare, and measures the
     /// link once. False (logged once) when it does not fit: the caller then keeps the layer on the CPU.
     /// </summary>
-    internal bool EnsureRing()
+    /// <param name="latchFailure">False = a refusal may be retried (the caller can free scratch first, #2292); true = the stream stays off.</param>
+    internal bool EnsureRing(bool latchFailure = true)
     {
         if (_ring != 0) return true;
         if (_ringFailed) return false;
         long ringBytes = (long)Slots * _wave * ExpertBytes;
-        CudaDriverApi.cuMemGetInfo_v2(out nuint free, out _).ThrowOnError();
-        if ((long)free < ringBytes + RingMarginBytes
+        long free = CudaAdmission.QueryFreeBytes() ?? 0;
+        // Never less than the device reserve: with a larger one the allocation gate would refuse the ring by exception, and the forward with it, instead of leaving streaming off.
+        if (free < ringBytes + Math.Max(RingMarginBytes, CudaAdmission.ReserveBytes)
             || CudaDriverApi.cuMemAlloc_v2(out _ring, (nuint)ringBytes) != 0)
         {
             _ring = 0;
+            if (!latchFailure) return false;
             _ringFailed = true;
-            _log($"MoE expert streaming off: the {ringBytes >> 20} MiB staging ring does not fit ({(long)free >> 20} MiB free).");
+            _log($"MoE expert streaming off: the {ringBytes >> 20} MiB staging ring does not fit ({free >> 20} MiB free).");
             return false;
         }
 
         // Link rate from a ring-sized copy of the first registered pages. The first DMA of a page pays for locking it
         // (registration is lazy), so the rate comes from a second pass over the same pages.
-        nint src = _registered.Count > 0 ? _registered[0] : 0;
+        nint src = _registered.Count > 0 ? _registered[0] : _borrowedRegistration!.Runs[0].Start;
+        long probeBytes = Math.Min(ringBytes, _firstRunBytes);
         for (int pass = 0; pass < 2; pass++)
         {
             var sw = Stopwatch.StartNew();
-            if (CudaDriverApi.cuMemcpyHtoDAsync_v2(_ring, src, (nuint)ringBytes, _copyStream) != 0
+            if (CudaDriverApi.cuMemcpyHtoDAsync_v2(_ring, src, (nuint)probeBytes, _copyStream) != 0
                 || CudaDriverApi.cuStreamSynchronize(_copyStream) != 0)
                 break;
-            _linkBytesPerMs = ringBytes / Math.Max(sw.Elapsed.TotalMilliseconds, 1e-3);
+            _cost.ObserveLink(probeBytes / Math.Max(sw.Elapsed.TotalMilliseconds, 1e-3));
         }
+        _log(_cost.Describe());
+        return true;
+    }
+
+    /// <summary>True when the staging ring is allocated.</summary>
+    internal bool HasRing => _ring != 0;
+
+    /// <summary>True when a refused ring turned this stream off for good.</summary>
+    internal bool RingOff => _ringFailed;
+
+    /// <summary>Frees the ring and keeps the stream off (#2292: the last resort when not even the smallest prefill chunk fits beside it). False when no ring is held. The streams must be idle.</summary>
+    internal bool GiveUpRing()
+    {
+        if (_ring == 0) return false;
+        CudaDriverApi.cuStreamSynchronize(_copyStream);
+        _prefetched.Clear();
+        CudaDriverApi.cuMemFree_v2(_ring);
+        _ring = 0;
+        _ringFailed = true;
+        _log("WARNING: MoE expert streaming off: the smallest prefill chunk does not fit beside its staging ring; prompt processing of CPU-expert layers stays on the CPU (offload more layers with --n-cpu-moe).");
         return true;
     }
 
@@ -227,7 +371,7 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     {
         if (TestSplit is { } forced)
             return Math.Clamp(forced(_numExperts), minSplit, _numExperts);
-        return PlanSplit(offsets, _numExperts, minSplit, ExpertBytes / _linkBytesPerMs, _cpuMsPerAssignment);
+        return PlanSplit(offsets, _numExperts, minSplit, ExpertBytes / _cost.LinkBytesPerMs, _cost.CpuMsPerAssignment);
     }
 
     /// <summary>
@@ -264,8 +408,7 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     /// <summary>Records a CPU leg run for the cost model.</summary>
     internal void ObserveCpu(double ms, int assignments)
     {
-        if (assignments <= 0) return;
-        _cpuMsPerAssignment = 0.7 * _cpuMsPerAssignment + 0.3 * (ms / assignments);
+        _cost.ObserveCpu(ms, assignments);
     }
 
     /// <summary>
@@ -329,18 +472,7 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     internal void AddCpuPart(ReadOnlySpan<float> rows, nint outputF32, CudaKernels kernels, nint computeStream)
     {
         long n = rows.Length;
-        if (n > _cpuOutElems)
-        {
-            // Last upload may still be in flight from the old buffers.
-            CudaDriverApi.cuStreamSynchronize(computeStream).ThrowOnError();
-            if (_cpuOutHost != 0) CudaDriverApi.cuMemFreeHost(_cpuOutHost);
-            if (_cpuOutDevice != 0) CudaDriverApi.cuMemFree_v2(_cpuOutDevice);
-            _cpuOutHost = _cpuOutDevice = 0;
-            long cap = (long)System.Numerics.BitOperations.RoundUpToPowerOf2((ulong)n);
-            CudaDriverApi.cuMemHostAlloc(out _cpuOutHost, (nuint)(cap * sizeof(ushort)), 0).ThrowOnError();
-            CudaDriverApi.cuMemAlloc_v2(out _cpuOutDevice, (nuint)(cap * sizeof(ushort))).ThrowOnError();
-            _cpuOutElems = cap;
-        }
+        EnsureCpuOut(n, computeStream);
 
         // The previous layer's upload from these pinned rows finished at this layer's routing sync.
         var half = new Span<Half>((void*)_cpuOutHost, (int)n);
@@ -365,6 +497,31 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
         }
         CudaDriverApi.cuMemcpyHtoDAsync_v2(_cpuOutDevice, _cpuOutHost, (nuint)(n * sizeof(ushort)), computeStream).ThrowOnError();
         kernels.LaunchMoeAddF16F32(outputF32, _cpuOutDevice, (int)n, factor, computeStream);
+    }
+
+    /// <summary>Sizes the CPU part's F16 staging (pinned host + device) for <paramref name="n"/> elements, before the forward that needs it starts (#2292).</summary>
+    internal void EnsureCpuOut(long n, nint computeStream)
+    {
+        if (n <= _cpuOutElems) return;
+        // Last upload may still be in flight from the old buffers.
+        CudaDriverApi.cuStreamSynchronize(computeStream).ThrowOnError();
+        if (_cpuOutHost != 0) CudaDriverApi.cuMemFreeHost(_cpuOutHost);
+        if (_cpuOutDevice != 0) CudaDriverApi.cuMemFree_v2(_cpuOutDevice);
+        _cpuOutHost = _cpuOutDevice = 0;
+        _cpuOutElems = 0;
+        long cap = (long)System.Numerics.BitOperations.RoundUpToPowerOf2((ulong)n);
+        CudaDriverApi.cuMemHostAlloc(out _cpuOutHost, (nuint)(cap * sizeof(ushort)), 0).ThrowOnError();
+        CudaDriverApi.cuMemAlloc_v2(out _cpuOutDevice, (nuint)(cap * sizeof(ushort))).ThrowOnError();
+        _cpuOutElems = cap;
+    }
+
+    /// <summary>Frees the CPU part's staging (#2292); the next <see cref="EnsureCpuOut"/> allocates again. The compute stream must be idle.</summary>
+    internal void ReleaseCpuOut()
+    {
+        if (_cpuOutHost != 0) CudaDriverApi.cuMemFreeHost(_cpuOutHost);
+        if (_cpuOutDevice != 0) CudaDriverApi.cuMemFree_v2(_cpuOutDevice);
+        _cpuOutHost = _cpuOutDevice = 0;
+        _cpuOutElems = 0;
     }
 
     private nint SlotBase(int slot) => _ring + (nint)((long)slot * _wave * ExpertBytes);

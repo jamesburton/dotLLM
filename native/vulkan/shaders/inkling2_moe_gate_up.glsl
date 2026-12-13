@@ -11,6 +11,9 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 const uint NCOL = 1u;
 layout(constant_id = 0) const uint HASSCALE = 0u;
+#ifdef LORA_DELTA
+layout(constant_id = 1) const uint LORA_MUT = 0u;   // test-only placement mutant (0 = the real kernel)
+#endif
 
 layout(set = 0, binding = 0, std430) readonly  buffer BufW     { uint weight[]; };
 #ifdef ACT_F32
@@ -21,6 +24,10 @@ layout(set = 0, binding = 1, std430) readonly  buffer BufX     { uvec4 xin4[]; }
 layout(set = 0, binding = 2, std430) writeonly buffer BufY     { ACT_T yout[]; };
 layout(set = 0, binding = 3, std430) readonly  buffer BufSel   { uint sel[]; };
 layout(set = 0, binding = 4, std430) readonly  buffer BufScale { float escale[]; };
+#ifdef LORA_DELTA
+// Runtime LoRA (#2143): the per-(token, slot) gate / up deltas [T * topk, 2 * ff] (gate columns first), computed by inkling2_lora_{b,a} from the routed expert's adapter factors.
+layout(set = 0, binding = 5, std430) readonly  buffer BufLoraDelta { ACT_T ldelta[]; };
+#endif
 
 layout(push_constant) uniform PushConstants {
     uint ff;      // rows of the gate half (= rows of the up half)
@@ -66,7 +73,18 @@ void main() {
     reduceAcc(lane);
     float up = gTot[0];
     if (lane == 0u) {
+#ifdef LORA_DELTA
+        // Test-only placement mutant (#2143, LORA_MUT 1): the delta joins BEFORE the per-expert scale.
+        if (LORA_MUT == 1u) { gate += actToF(ldelta[p * 2u * pc.ff + j]); up += actToF(ldelta[p * 2u * pc.ff + pc.ff + j]); }
+#endif
         if (HASSCALE == 1u) { float s = escale[e]; gate *= s; up *= s; }
+#ifdef LORA_DELTA
+        if (LORA_MUT == 0u) {
+        // After the per-expert scale (it multiplies the base matmul only) and before SITU, exactly where the merged weight W + dW would act.
+        gate += actToF(ldelta[p * 2u * pc.ff + j]);
+        up += actToF(ldelta[p * 2u * pc.ff + pc.ff + j]);
+        }
+#endif
         float act = tanhF(gate * (1.0 / pc.beta)) * pc.beta;
         act *= sigmoidF(gate);
         if (pc.lb > 0.0) up = tanhF(up * (1.0 / pc.lb)) * pc.lb;

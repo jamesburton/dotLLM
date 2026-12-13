@@ -188,6 +188,9 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     private readonly int _H, _vocab, _nh, _nkv, _hd, _nPhys, _chunk, _ff, _topk, _experts, _qW, _kvW, _relLen, _ringCap, _maxBlocks;
     private readonly float _eps;
     private readonly Dictionary<string, OlalaKernel> _kernels = new();
+
+    /// <summary>Test seam: the keys of every kernel built so far (proves which shader variants ran).</summary>
+    internal IReadOnlyCollection<string> KernelKeysForTests => _kernels.Keys;
     private readonly VulkanDevice.Buffer _dummy;
     private readonly List<VulkanDevice.Buffer> _owned = new();
     private readonly VulkanDevice.SubmitContext _submit;
@@ -230,6 +233,9 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
 
     /// <summary>Test/diagnostic hook: receives named intermediates (null = off). Setting it splits the forward into several submissions.</summary>
     internal Inkling2VkTraceSink? Trace { get; set; }
+
+    /// <summary>Test/diagnostic hook (#2143): receives each MoE slot's expert selection <c>[T, top-k]</c> after the route kernel (null = off, zero cost; flushes when set).</summary>
+    internal Action<int, int[]>? RouteTrace { get; set; }
 
     /// <summary>How the weights reached the device (DirectStorage / zero-copy import / staged host bounce), for the PR's direct-transfer evidence.</summary>
     public string WeightLoadReport { get; private set; } = "";
@@ -686,14 +692,17 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     }
 
     /// <summary>The loop controller <paramref name="ctrl"/> on <paramref name="cur"/>, followed by the gain-ed RMS norm: <paramref name="dst"/> = norm((cur - tanh(forget) cur) + tanh(gain) msg).</summary>
-    private void Control(VulkanDevice.Buffer cur, long curOff, LoopW loop, int ctrl, VulkanDevice.Buffer gamma, VulkanDevice.Buffer dst, int T)
+    private void Control(VulkanDevice.Buffer cur, long curOff, LoopW loop, int ctrl, VulkanDevice.Buffer gamma, VulkanDevice.Buffer dst, int T, int slotIx, int ip)
     {
         long msgOff = (long)ctrl * T * _H;
         var kin = Kernel("ctrlin", "inkling2_ctrl_in", 3, 4);
         Run(kin, 1u << 2, [(uint)_H, (uint)curOff, (uint)msgOff, F(1e-6f)], (uint)T, 1, 1, cur, _msg, _gateIn);
         Gemv(loop.Down[ctrl], _gateIn, _g64, T);
+        LoraDense(slotIx, ip, Inkling2Lora.ControllerSite(ctrl, 0), _gateIn, _g64, T, 2 * _H, loop.Down[ctrl].Out);
         Gemv(loop.Gain[ctrl], _g64, _gainPre, T);
         Gemv(loop.Forget[ctrl], _g64, _forgetPre, T);
+        LoraDense(slotIx, ip, Inkling2Lora.ControllerSite(ctrl, 1), _g64, _gainPre, T, loop.Gain[ctrl].In, _H);
+        LoraDense(slotIx, ip, Inkling2Lora.ControllerSite(ctrl, 2), _g64, _forgetPre, T, loop.Forget[ctrl].In, _H);
         Sim("ctrl", _gateIn, (long)T * 2 * _H); Sim("ctrl", _g64, (long)T * loop.Down[ctrl].Out); Sim("ctrl", _gainPre, (long)T * loop.Gain[ctrl].Out); Sim("ctrl", _forgetPre, (long)T * loop.Forget[ctrl].Out);
         var kout = Kernel("ctrlout", "inkling2_ctrl_out", 6, 4);
         Run(kout, 1u << 5, [(uint)_H, (uint)curOff, (uint)msgOff, F(_eps)], (uint)T, 1, 1, cur, _msg, _gainPre, _forgetPre, gamma, dst);
@@ -758,13 +767,6 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         => ForwardCore(tokenIds, positions, deviceId, lastOnly: false);
 
     /// <inheritdoc/>
-    /// <remarks>Inkling 2 has no runtime LoRA path (#2097): a non-null adapter is refused instead of silently running the base model.</remarks>
-    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter)
-        => adapter is null
-            ? Forward(tokenIds, positions, deviceId, kvCache)
-            : throw new NotSupportedException("Inkling 2 does not support LoRA adapters (no runtime LoRA path on this architecture); the request would silently run the base model.");
-
-    /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly)
         => ForwardCore(tokenIds, positions, deviceId, lastTokenLogitsOnly);
 
@@ -789,10 +791,11 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     }
 
     private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, bool lastOnly, IReadOnlyList<ImageSpan>? images = null,
-                              VulkanInkling2DSparkState? ds = null, bool recordRows = false)
+                              VulkanInkling2DSparkState? ds = null, bool recordRows = false, DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         int T = tokenIds.Length;
         if (T == 0 || T != positions.Length) throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
+        if (adapter is not null) RequireAdapterAcceptable(adapter);   // whole-adapter admission before any state change
         // A restart first: it clears a restore left pending by an aborted round, so one failed request cannot wedge every later one.
         if (positions[0] == 0 && (_length != 0 || _rollbackPending)) { ResetSequenceState(); ds?.Rollback(0); }
         if (_rollbackPending)
@@ -801,6 +804,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         for (int i = 0; i < T; i++)
             if (positions[i] != _length + i)
                 throw new ArgumentException($"inkling2 keeps its own sequence state: positions[{i}] = {positions[i]} but the state is at {_length + i}.");
+        _seqAdapted = (positions[0] != 0 && _seqAdapted) || adapter is not null;   // see ForwardWithRecurrentSnapshots (#2143)
         if (_length + T > Config.MaxSequenceLength)
             throw new ArgumentOutOfRangeException(nameof(positions), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
         for (int i = 0; i < T; i++)
@@ -818,6 +822,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         _recordSnap = recordRows;
         try
         {
+            if (adapter is not null) BeginLora(adapter);
             for (int c0 = 0; c0 < T; c0 += _chunk)
             {
                 int Tc = Math.Min(_chunk, T - c0);
@@ -827,7 +832,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             }
         }
         catch { result.Dispose(); throw; }
-        finally { _tapState = null; _recordSnap = false; }
+        finally { _tapState = null; _recordSnap = false; _lora = null; }
         if (recordRows) { _recPos0 = _length; _recRows = T; _recR = T; }
         _length += T;
         return result;
@@ -1060,9 +1065,9 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         }
         else
         {
-            Control(in0, off0, loop!, 0, lw.Local ? lw.AttnNorm! : lw.QInpNorm!, _n0, T);
-            Control(in1, off1, loop!, 1, lw.Local ? lw.AttnNorm! : lw.KInpNorm!, _n1, T);
-            Control(in2, off2, loop!, 2, lw.Local ? lw.AttnNorm! : lw.VInpNorm!, _n2, T);
+            Control(in0, off0, loop!, 0, lw.Local ? lw.AttnNorm! : lw.QInpNorm!, _n0, T, slotIx, ip);
+            Control(in1, off1, loop!, 1, lw.Local ? lw.AttnNorm! : lw.KInpNorm!, _n1, T, slotIx, ip);
+            Control(in2, off2, loop!, 2, lw.Local ? lw.AttnNorm! : lw.VInpNorm!, _n2, T, slotIx, ip);
             n0 = _n0; n1 = _n1; n2 = _n2;
         }
 
@@ -1071,6 +1076,20 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         Gemv(lw.Wq, n0, _q, T); Gemv(lw.Wk, n1, _kRaw, T); Gemv(lw.Wv, n2, _vRaw, T);
         Gemv(lw.Rel, n0, _rel, T); Gemv(lw.Sink, n0, _sink, T); Gemv(lw.Gate, n0, _gateB, T);
         if (!lw.Local) { Gemv(lw.KConvProj!, n1, _kDyn, T); Gemv(lw.VConvProj!, n2, _vDyn, T); }
+        if (_lora is not null)
+        {
+            LoraDense(slotIx, ip, "q_proj", n0, _q, T, H, _qW);
+            LoraDense(slotIx, ip, "k_proj", n1, _kRaw, T, H, _kvW);
+            LoraDense(slotIx, ip, "v_proj", n2, _vRaw, T, H, _kvW);
+            LoraDense(slotIx, ip, "rel_proj", n0, _rel, T, H, _relLen * _nh);
+            LoraDense(slotIx, ip, "attn_sink_proj", n0, _sink, T, H, _nh);
+            LoraDense(slotIx, ip, "gate_attn", n0, _gateB, T, H, _qW);
+            if (!lw.Local)
+            {
+                LoraDense(slotIx, ip, "k_conv_proj", n1, _kDyn, T, H, _c.ConvKernel * _nkv);
+                LoraDense(slotIx, ip, "v_conv_proj", n2, _vDyn, T, H, _c.ConvKernel * _nkv);
+            }
+        }
         Sim("qrg", _q, (long)T * _qW); Sim("qrg", _rel, (long)T * _nh * _relLen); Sim("qrg", _sink, (long)T * _nh); Sim("qrg", _gateB, (long)T * _qW); Sim("convin", _kRaw, (long)T * _kvW); Sim("convin", _vRaw, (long)T * _kvW);
         if (!lw.Local) { Sim("convin", _kDyn, (long)T * _c.ConvKernel * _nkv); Sim("convin", _vDyn, (long)T * _c.ConvKernel * _nkv); }
         Conv(_kRaw, lw.KConv, lw.Local ? null : _kDyn, ss.KConv, null, _kc, _kvW, T, SnapOffset(slotIx, 0));
@@ -1090,6 +1109,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             (uint)_nkv, (uint)T, 1, _q, _rel, _sink, _gateB, ss.K!, ss.V!, lw.RelBias, _attn);
         Sim("attn", _attn, (long)T * _qW);
         Gemv(lw.Wo, _attn, _attnOut, T);
+        LoraDense(slotIx, ip, "o_proj", _attn, _attnOut, T, _qW, H);
         Sim("attnout", _attnOut, plane);
 
         // The first layer of each block starts a new residual stream (its input joins the mixed blocks); the others add the residual (fused into the conv).
@@ -1109,19 +1129,64 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         Sim("resid", _ffnInp, plane);
         // ── MoE ──
         Mix(stack, _ffnInp, 0, lw.FfnResQuery, queryBf16: false, 1, T, _mixed2);
-        if (hasMsg) Control(_mixed2, 0, loop!, 3, lw.FfnNorm, _mn, T);
+        if (hasMsg) Control(_mixed2, 0, loop!, 3, lw.FfnNorm, _mn, T, slotIx, ip);
         else Rms(_mixed2, 0, lw.FfnNorm, _mn, 0, T, _eps);
 
         Sim("moein", _mn, plane);
-        var route = Kernel("route", "olala_moe_route", 5, 4);
-        Run(route, (1u << 3) | (1u << 4), [(uint)H, (uint)_experts, (uint)_topk, F(_c.ExpertWeightsScale)], (uint)T, 1, 1, lw.Router, _mn, lw.ExpBias, _sel, _selW);
+        bool loraRouter = _lora is not null && LoraDenseSite(slotIx, ip, Inkling2Lora.Router, out _, out _);
+        if (loraRouter)
+        {
+            var (rDelta, _, _) = LoraDeltaScratch();
+            LoraDense(slotIx, ip, Inkling2Lora.Router, _mn, rDelta, T, H, _experts, mode: 1);   // overwrite: the router-logit delta [T, E]
+            var routeL = Kernel("routelora", "inkling2_route_lora", 6, 4);
+            Run(routeL, (1u << 3) | (1u << 4), [(uint)H, (uint)_experts, (uint)_topk, F(_c.ExpertWeightsScale)], (uint)T, 1, 1, lw.Router, _mn, lw.ExpBias, _sel, _selW, rDelta);
+        }
+        else
+        {
+            var route = Kernel("route", "olala_moe_route", 5, 4);
+            Run(route, (1u << 3) | (1u << 4), [(uint)H, (uint)_experts, (uint)_topk, F(_c.ExpertWeightsScale)], (uint)T, 1, 1, lw.Router, _mn, lw.ExpBias, _sel, _selW);
+        }
+        if (RouteTrace is { } routeTrace)
+        {
+            Flush();
+            var raw = new float[T * _topk];
+            _device.Download(_sel, raw);
+            routeTrace(slotIx, MemoryMarshal.Cast<float, int>(raw.AsSpan()).ToArray());
+        }
 
         string gt = lw.GateUpQt == QuantizationType.NVFP4 ? "nvfp4" : "q8_0", dt = lw.DownQt == QuantizationType.NVFP4 ? "nvfp4" : "q8_0";
-        var up = Kernel($"moeup|{gt}|{(lw.GateUpScale is null ? 0 : 1)}", "inkling2_moe_gate_up_" + gt, 5, 5, true, lw.GateUpScale is null ? 0u : 1u);
-        Run(up, 1u << 2, [(uint)_ff, (uint)H, (uint)_topk, F(_c.SituBeta), F(_c.SituLinearBeta)], (uint)_ff, (uint)(T * _topk), 1, lw.GateUp, _mn, _h, _sel, lw.GateUpScale ?? _dummy);
+        int P = T * _topk;
+        bool lg = LoraExpertGroup(slotIx, ip, "gate_proj", out var gSlab, out int gTab), lu = LoraExpertGroup(slotIx, ip, "up_proj", out var uSlab, out int uTab);
+        if (lg || lu)
+        {
+            // The per-(token, slot) gate / up deltas of the routed experts, [P, 2 * ff] (gate columns first): an unadapted half is zero-filled.
+            var (_, guDelta, _) = LoraDeltaScratch();
+            bool swap = LoraMut == LoraMutantVk.SwapGateUp;
+            LoraExpert(lg ? gSlab : null, gTab, _mn, guDelta, P, H, _ff, _topk, 2 * _ff, swap ? _ff : 0);
+            LoraExpert(lu ? uSlab : null, uTab, _mn, guDelta, P, H, _ff, _topk, 2 * _ff, swap ? 0 : _ff);
+            uint guMut = LoraMut == LoraMutantVk.DeltaBeforeExpertScale ? 1u : 0u;   // test-only shader placement mutant (spec constant 1; 0 = the real kernel)
+            var upL = Kernel($"moeuplora|{gt}|{(lw.GateUpScale is null ? 0 : 1)}|m{guMut}", "inkling2_moe_gate_up_lora_" + gt, 6, 5, true, lw.GateUpScale is null ? 0u : 1u, guMut);
+            Run(upL, 1u << 2, [(uint)_ff, (uint)H, (uint)_topk, F(_c.SituBeta), F(_c.SituLinearBeta)], (uint)_ff, (uint)P, 1, lw.GateUp, _mn, _h, _sel, lw.GateUpScale ?? _dummy, guDelta);
+        }
+        else
+        {
+            var up = Kernel($"moeup|{gt}|{(lw.GateUpScale is null ? 0 : 1)}", "inkling2_moe_gate_up_" + gt, 5, 5, true, lw.GateUpScale is null ? 0u : 1u);
+            Run(up, 1u << 2, [(uint)_ff, (uint)H, (uint)_topk, F(_c.SituBeta), F(_c.SituLinearBeta)], (uint)_ff, (uint)P, 1, lw.GateUp, _mn, _h, _sel, lw.GateUpScale ?? _dummy);
+        }
         Sim("moein", _h, (long)T * _topk * _ff);
-        var down = Kernel($"moedown|{dt}|{(lw.DownScale is null ? 0 : 1)}", "inkling2_moe_down_" + dt, 6, 3, true, lw.DownScale is null ? 0u : 1u);
-        Run(down, 1u << 2, [(uint)H, (uint)_ff, (uint)_topk], (uint)H, (uint)T, 1, lw.Down, _h, _moe, _sel, _selW, lw.DownScale ?? _dummy);
+        if (LoraExpertGroup(slotIx, ip, "down_proj", out var dSlab, out int dTab))
+        {
+            var (_, _, dDelta) = LoraDeltaScratch();
+            LoraExpert(dSlab, dTab, _h, dDelta, P, _ff, H, 1, H, 0);   // x = the SITU output of every (token, slot) row
+            uint dnMut = LoraMut switch { LoraMutantVk.DeltaBeforeExpertScale => 1u, LoraMutantVk.DownDeltaAfterRoutingWeight => 2u, _ => 0u };
+            var downL = Kernel($"moedownlora|{dt}|{(lw.DownScale is null ? 0 : 1)}|m{dnMut}", "inkling2_moe_down_lora_" + dt, 7, 3, true, lw.DownScale is null ? 0u : 1u, dnMut);
+            Run(downL, 1u << 2, [(uint)H, (uint)_ff, (uint)_topk], (uint)H, (uint)T, 1, lw.Down, _h, _moe, _sel, _selW, lw.DownScale ?? _dummy, dDelta);
+        }
+        else
+        {
+            var down = Kernel($"moedown|{dt}|{(lw.DownScale is null ? 0 : 1)}", "inkling2_moe_down_" + dt, 6, 3, true, lw.DownScale is null ? 0u : 1u);
+            Run(down, 1u << 2, [(uint)H, (uint)_ff, (uint)_topk], (uint)H, (uint)T, 1, lw.Down, _h, _moe, _sel, _selW, lw.DownScale ?? _dummy);
+        }
 
         Sim("moeout", _moe, plane);
         Conv(_moe, lw.FfnPostConv, null, ss.FfnConv, _ffnInp, outBuf, H, T, SnapOffset(slotIx, 3));
@@ -1162,6 +1227,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     {
         foreach (var k in _kernels.Values) k.Dispose();
         _kernels.Clear();
+        _loraCached?.Dispose(); _loraTmp?.Dispose();
         DisposeDSpark();
         _submit.Dispose();
         _logits?.Dispose();

@@ -1,10 +1,15 @@
 <Project>
   <PropertyGroup>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <!-- #2328: lets the PackageVersion pins below also override transitive versions (security floors). -->
+    <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
   </PropertyGroup>
   <ItemGroup>
     <!-- Runtime -->
     <PackageVersion Include="System.Numerics.Tensors" Version="9.0.3" />
+    <!-- Security floor (#2328): Microsoft.Extensions.AI.* / ModelContextProtocol pull System.Text.Json transitively;
+         10.0.0-10.0.15 carry CVE-2026-128145 (GHSA-jhxf-6qff-p2jg, NU1903 fails the build). -->
+    <PackageVersion Include="System.Text.Json" Version="10.0.16" />
     <!-- Observability -->
     <PackageVersion Include="OpenTelemetry.Extensions.Hosting" Version="1.15.3" />
     <PackageVersion Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.15.3" />

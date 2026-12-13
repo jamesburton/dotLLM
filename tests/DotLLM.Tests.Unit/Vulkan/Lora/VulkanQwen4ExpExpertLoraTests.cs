@@ -38,21 +38,16 @@ public sealed class VulkanQwen4ExpExpertLoraTests(ITestOutputHelper output)
     private static float[] Vk(VulkanQwen4ExpTransformerModel m, int[] ids, ILoraAdapter? ad)
     {
         m.ResetSequenceState();
-        m.SetExpertAdapter(ad);
-        try
-        {
-            var pos = Enumerable.Range(0, ids.Length).ToArray();
-            using var t = m.Forward(ids, pos, -1);
-            return LastRow(t);
-        }
-        finally { m.SetExpertAdapter(null); }
+        var pos = Enumerable.Range(0, ids.Length).ToArray();
+        using var t = ad is null ? m.Forward(ids, pos, -1) : m.Forward(ids, pos, -1, null, ad);
+        return LastRow(t);
     }
 
     private static float[] VkWithMutant(VulkanQwen4ExpTransformerModel m, int[] ids, ILoraAdapter ad, VulkanQwen3MoeHybridTransformerModel.LoraMutantVk mut)
     {
-        m.LoraCore.LoraMut = mut;
+        m.LoraMut = mut;
         try { return Vk(m, ids, ad); }
-        finally { m.LoraCore.LoraMut = VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.None; }
+        finally { m.LoraMut = VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.None; }
     }
 
     private static int[] Bits(float[] a) => a.Select(BitConverter.SingleToInt32Bits).ToArray();
@@ -97,9 +92,9 @@ public sealed class VulkanQwen4ExpExpertLoraTests(ITestOutputHelper output)
         var cpuBase = Cpu(rig.Cpu, ids, null);
         var cpuAd = Cpu(rig.Cpu, ids, ad);
         var vkBase = Vk(rig.Vulkan, ids, null);
-        long before = rig.Vulkan.LoraCore.LoraExpertDispatches;
+        long before = rig.Vulkan.LoraExpertDispatches;
         var vkAd = Vk(rig.Vulkan, ids, ad);
-        long dispatches = rig.Vulkan.LoraCore.LoraExpertDispatches - before;
+        long dispatches = rig.Vulkan.LoraExpertDispatches - before;
 
         double noise = ExpertLoraFixture.RelL2(vkBase, cpuBase), agree = ExpertLoraFixture.RelL2(vkAd, cpuAd), effect = ExpertLoraFixture.RelL2(cpuAd, cpuBase);
         output.WriteLine($"rows {rows}: base vulkan-vs-cpu {noise:E2}; adapter vulkan-vs-cpu {agree:E2}; adapter effect {effect:E2}; expert-delta dispatches {dispatches}");
@@ -156,10 +151,10 @@ public sealed class VulkanQwen4ExpExpertLoraTests(ITestOutputHelper output)
         using var rig = new Edge0Rig(spvDir);
         int E = SyntheticEdge0Pack.Experts, L = SyntheticEdge0Pack.Latent, F = SyntheticEdge0Pack.Ff, H = SyntheticEdge0Pack.Hidden;
         using var hiddenWidth = ExpertLoraFixture.Build("hw", ExpertLoraFixture.ExpertSites(rig.Layers, E, H, F, seed: 1, pick: (l, e) => l == 0 && e == 0));
-        var ex = Assert.Throws<LoraNotSupportedException>(() => rig.Vulkan.SetExpertAdapter(hiddenWidth));
+        var ex = Assert.Throws<LoraNotSupportedException>(() => rig.Vulkan.RequireAdapterAcceptable(hiddenWidth));
         Assert.Contains("differs from the base projection", ex.Message);
         using var oob = ExpertLoraFixture.Build("oob", ExpertLoraFixture.ExpertSites(rig.Layers, E + 1, L, F, seed: 1, pick: (l, e) => e == E));
-        Assert.Throws<LoraNotSupportedException>(() => rig.Vulkan.SetExpertAdapter(oob));
+        Assert.Throws<LoraNotSupportedException>(() => rig.Vulkan.RequireAdapterAcceptable(oob));
     }
 
     // ───────────────────────────── tiered routed experts ─────────────────────────────
@@ -199,26 +194,25 @@ public sealed class VulkanQwen4ExpExpertLoraTests(ITestOutputHelper output)
         double worstEq = 0, worstCpu = 0, worstNoise = 0, worstEffect = 1e9;
         tr.Rig.Cpu.ResetSequenceState();
         tr.Rig.Vk.ResetSequenceState(); tr.Tiered.ResetSequenceState();
-        using var resState = tr.Rig.Vk.CreateState(); using var tierState = tr.Tiered.CreateState();
+        
         var cpuAdLogits = new List<float[]>(); var cpuBaseLogits = new List<float[]>();
         tr.Rig.Cpu.ResetSequenceState();
         for (int i = 0; i < ids.Length; i++) { using var t = tr.Rig.Cpu.Forward([ids[i]], [i], -1, null, ad); cpuAdLogits.Add(LastRow(t)); }
         tr.Rig.Cpu.ResetSequenceState();
         for (int i = 0; i < ids.Length; i++) { using var t = tr.Rig.Cpu.Forward([ids[i]], [i], -1); cpuBaseLogits.Add(LastRow(t)); }
-        tr.Rig.Vk.SetExpertAdapter(ad); tr.Tiered.SetExpertAdapter(ad);
-        long before = tr.Tiered.LoraCore.LoraExpertDispatches;
+        long before = tr.Tiered.LoraExpertDispatches;
         for (int i = 0; i < ids.Length; i++)
         {
             float[] r, t2;
-            using (var a = tr.Rig.Vk.Forward([ids[i]], [i], -1, resState)) r = LastRow(a);
-            using (var b = tr.Tiered.Forward([ids[i]], [i], -1, tierState)) t2 = LastRow(b);
+            using (var a = tr.Rig.Vk.Forward([ids[i]], [i], -1, null, ad)) r = LastRow(a);
+            using (var b = tr.Tiered.Forward([ids[i]], [i], -1, null, ad)) t2 = LastRow(b);
             worstEq = Math.Max(worstEq, ExpertLoraFixture.RelL2(t2, r));
             worstCpu = Math.Max(worstCpu, ExpertLoraFixture.RelL2(t2, cpuAdLogits[i]));
             worstEffect = Math.Min(worstEffect, ExpertLoraFixture.RelL2(cpuAdLogits[i], cpuBaseLogits[i]));
             Assert.Equal(Bits(r), Bits(t2));   // same kernels and bytes, only slot numbers differ: bit-identical
         }
-        tr.Rig.Vk.SetExpertAdapter(null); tr.Tiered.SetExpertAdapter(null);
-        long dispatches = tr.Tiered.LoraCore.LoraExpertDispatches - before;
+
+        long dispatches = tr.Tiered.LoraExpertDispatches - before;
         var tier = tr.Tiered.ExpertTier!;
         output.WriteLine($"tiered vs resident (adapter) worst rel L2 {worstEq:E2}; tiered vs CPU (adapter) worst {worstCpu:E2}; smallest adapter effect {worstEffect:E2}; dispatches {dispatches}; {tr.Tiered.ExpertTierSummary}");
         Assert.True(worstEffect > 0.02, $"the adapter must move the CPU logits (smallest effect {worstEffect:E2})");
@@ -246,15 +240,15 @@ public sealed class VulkanQwen4ExpExpertLoraTests(ITestOutputHelper output)
 
         float[] Run(VulkanQwen3MoeHybridTransformerModel.LoraMutantVk m)
         {
-            tr.Tiered.LoraCore.LoraMut = m; tr.Tiered.SetExpertAdapter(ad);
+            tr.Tiered.LoraMut = m; tr.Tiered.ResetSequenceState();
             try
             {
-                using var st = tr.Tiered.CreateState();
+                
                 float[] last = [];
-                for (int i = 0; i < ids.Length; i++) { using var t = tr.Tiered.Forward([ids[i]], [i], -1, st); last = LastRow(t); }
+                for (int i = 0; i < ids.Length; i++) { using var t = tr.Tiered.Forward([ids[i]], [i], -1, null, ad); last = LastRow(t); }
                 return last;
             }
-            finally { tr.Tiered.SetExpertAdapter(null); tr.Tiered.LoraCore.LoraMut = VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.None; }
+            finally { tr.Tiered.LoraMut = VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.None; }
         }
         double good = ExpertLoraFixture.RelL2(Run(VulkanQwen3MoeHybridTransformerModel.LoraMutantVk.None), cpuAd);
         double bad = ExpertLoraFixture.RelL2(Run(mutant), cpuAd);

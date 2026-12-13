@@ -7,12 +7,12 @@ namespace DotLLM.Vulkan.Kernels;
 /// <c>slotOf[expert]</c> table, so a (layer, projection) costs one descriptor set and one dispatch however many experts the adapter targets (a per-expert buffer pair made 768 sets per
 /// layer on a 256-expert model and overflowed the descriptor cache on the second layer). The shader picks the expert from <c>indices[row]</c>; rows routed to an expert the adapter does not
 /// target are untouched. Factors are F16 / BF16 (the default, widened in registers) or F32 (the measurement control), F32 accumulate; one workgroup per (64 output columns, row), the
-/// rank-sized <c>B x</c> reduction lives in shared memory (F32, never stored). Rank is bounded by <see cref="MaxRank"/>.
+/// rank-sized <c>B x</c> reduction lives in shared memory (F32, never stored). Any rank (the shader tiles the rank axis).
 /// </summary>
 public sealed class MoeIndexedLoraDeltaW16Kernel : IDisposable
 {
-    /// <summary>Largest supported rank (the shader's shared tmp).</summary>
-    public const int MaxRank = 32;
+    /// <summary>Rank tile of the shader's shared tmp: any rank is supported, walked in tiles of this many (#2143).</summary>
+    internal const int RankTile = 32;
     private const int WorkgroupX = 64;
     // outputDim, inputDim, rank, rows, numExperts, fmt (all u32)
     private const int PushConstantBytes = 6 * sizeof(uint);
@@ -89,7 +89,6 @@ public sealed class MoeIndexedLoraDeltaW16Kernel : IDisposable
         VulkanDevice.Buffer bWeight, VulkanDevice.Buffer aWeight, VulkanDevice.Buffer y,
         int rows, int inputDim, int outputDim, int rank, int numExperts, int fmt)
     {
-        if (rank > MaxRank) throw new ArgumentOutOfRangeException(nameof(rank), $"rank {rank} exceeds {MaxRank}.");
         if (fmt is not (0 or 1 or 2)) throw new ArgumentOutOfRangeException(nameof(fmt));
         if (rows <= 0) throw new ArgumentOutOfRangeException(nameof(rows));
         if (inputDim <= 0) throw new ArgumentOutOfRangeException(nameof(inputDim));
