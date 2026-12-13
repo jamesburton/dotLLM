@@ -238,6 +238,7 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         var last = new List<float[]>();
         var chunks = new List<int>();
         Dictionary<string, double>? prof = null;
+        long mask0 = CudaMoeExpertStream.MaskCalls, maskNp0 = CudaMoeExpertStream.MaskNonPrefixCalls;
         for (int run = 0; run < 3; run++)
         {
             var kv = cuda.CreateKvCache(4096);
@@ -250,6 +251,8 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
             last.Add(Q4eCudaRig.Row(t, t.Shape[0] - 1));
             output.WriteLine($"PP2048 run {run}: {ms:F0} ms = {T * 1000.0 / ms:F1} tok/s (profiled run {(run == 2 ? "yes, slower" : "no")}); CPU-leg experts {cuda.CpuMoeExpertsComputed}, streamed {cuda.CpuMoeExpertsStreamed}; chunk {cuda.Q4AutoChunkChosen}, step-downs {cuda.Q4ChunkStepDowns}, late allocations {cuda.Q4LateAllocations.Count}");
         }
+        // #2292 code-path proof parsed by the framework scripts: how many split layer calls planned a mask, and how many of those were not an id prefix.
+        output.WriteLine($"MASK order {CudaMoeExpertStream.OrderByDefault} split calls {CudaMoeExpertStream.MaskCalls - mask0} non-prefix {CudaMoeExpertStream.MaskNonPrefixCalls - maskNp0}");
         Assert.Equal((0, 0L), cuda.Q4LateAllocations);
         Assert.Equal(chunks[1], chunks[2]);
         if (cuda.CpuMoeLayers > 0) Assert.True(cuda.CpuMoeExpertsStreamed > 0, "no expert was streamed, so the split mode was not exercised");
@@ -259,7 +262,7 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         int diff = 0; for (int i = 0; i < last[1].Length; i++) if (BitConverter.SingleToInt32Bits(last[1][i]) != BitConverter.SingleToInt32Bits(last[2][i])) diff++;
         output.WriteLine($"REPEAT run2 vs run3 last-row logits differing bits: {diff} of {last[1].Length}");
         // Compare this line between two processes: fixed must give the same hash, frozen only if both calibrated to the same split.
-        output.WriteLine($"LOGITS sha256 {Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(last[2].AsSpan())))} split {MoeSplitCostModel.ModeByDefault} chunk {chunks[2]}");
+        output.WriteLine($"LOGITS sha256 {Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(last[2].AsSpan())))} split {MoeSplitCostModel.ModeByDefault} order {CudaMoeExpertStream.OrderByDefault} chunk {chunks[2]}");
         if (MoeSplitCostModel.ModeByDefault != MoeSplitMode.Adaptive) Assert.Equal(0, diff);
     }
 
