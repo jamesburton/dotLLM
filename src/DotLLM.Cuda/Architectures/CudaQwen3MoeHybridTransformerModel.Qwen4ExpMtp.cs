@@ -97,14 +97,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         public string Summary = "";
         public long DeviceBytes;
         // Head working scratch, grown on demand (Q4Ensure).
-        public nint Res, Pair, Cat;
-        public long ResBytes, PairBytes, CatBytes;
+        public nint Res, Pair;
+        public long ResBytes, PairBytes;
+        /// <summary>The eh_proj input, a view into the stage arena (#2349).</summary>
+        public nint Cat;
 
         public void Dispose()
         {
             foreach (nint p in Allocs) if (p != 0) CudaDriverApi.cuMemFree_v2(p);
             Allocs.Clear();
-            foreach (nint p in new[] { Res, Pair, Cat }) if (p != 0) CudaDriverApi.cuMemFree_v2(p);
+            foreach (nint p in new[] { Res, Pair }) if (p != 0) CudaDriverApi.cuMemFree_v2(p);
             Res = Pair = Cat = 0;
             foreach (nint p in Owned) System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)p);
             Owned.Clear();
@@ -426,7 +428,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         long resBytes = (long)rows * S * H * q4.ResidualBytesPerElement;
         Q4Ensure(ref head.Res, ref head.ResBytes, resBytes, "Qwen4Exp MTP head residual rows");
         Q4Ensure(ref head.Pair, ref head.PairBytes, resBytes, "Qwen4Exp MTP head pairing rows");
-        Q4Ensure(ref head.Cat, ref head.CatBytes, (long)rows * S * 2 * H * q4.ScratchBytesPerElement, "Qwen4Exp MTP head eh_proj input");
+        EnsureQ4Arena(rows, ple: false, mtp: true);   // the eh_proj input; no-op after the preparation
     }
 
     // ───────────────────────────── head graph ─────────────────────────────
@@ -442,6 +444,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         int H = Config.HiddenSize, S = q4.Streams;
         float eps = Config.NormEpsilon;
         bool reference = q4.Reference, h = !reference;
+        Q4EnterStage();
         fixed (int* tp = tokens) CudaDriverApi.cuMemcpyHtoDAsync_v2(_state.TokenIdsDevice, (nint)tp, (nuint)(n * sizeof(int)), streamH).ThrowOnError();
         Q4EmbedRows(tokens, n);   // HiddenState [n, H] F32
         _kernels.LaunchRmsNormF32(_state.HiddenState, head.Enorm, _state.HiddenState, H, eps, n, streamH);
@@ -525,6 +528,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             UploadCellPositions(cell0, m);
             MtpFront(tokens.Slice(js, m), head.Pair, head.Res, m);
             Q4GrReadFrom(head.AttnGr, head.Res, m, wantInject: false);
+            Q4EnterStage();
             MtpProjectKv(head.Layer.FullAttn!.Value, st, m, cell0);
             MtpAbsorbedCells += m;
         }
@@ -582,6 +586,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         Q4GrReadFrom(head.AttnGr, head.Res, 1, wantInject: true);
         var attn = lw.FullAttn!.Value;
         nint normOut = _state.NormOutput, qgBuf = _state.QGateScratch, q = _state.QScratch, gate = _state.GateScratch, attnOut = _state.AttnOutput;
+        Q4EnterStage();
         Gemm(attn.QDevice, attn.QQt, normOut, qgBuf, attn.QOutputDim, attn.QInputDim, 1);
         _kernels.LaunchQ4eSplitQGate(qgBuf, q, gate, 1, nH, d, streamH);
         _kernels.LaunchRmsNormF32(q, attn.QNormDevice, q, d, eps, nH, streamH);
@@ -607,8 +612,6 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
 
         // ── MoE (the head's own 512-expert layer; routed experts on the device or the CPU leg) ──
         Q4GrReadFrom(head.FfnGr, head.Res, 1, wantInject: true);
-        if (lw.Moe.SharedGateDevice is { Length: > 0 })
-            CudaDriverApi.cuMemcpyDtoDAsync_v2(_state.GateScratch, _state.NormOutput, (nuint)((long)H * sizeof(float)), streamH).ThrowOnError();
         ForwardMoeBody(head.Layer, Config.NumLayers, 1, H);
         _kernels.LaunchQ4eWrite(q4.Reference, head.Res, _state.NormOutput, q4.Gains, 1, S, H, streamH);
 

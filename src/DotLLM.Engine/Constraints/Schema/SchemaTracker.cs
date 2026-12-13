@@ -51,6 +51,10 @@ internal struct BranchState
     private bool _inLengthString;
     private int _stringValueLength;
 
+    // Track whether we are inside a number/true/false/null value that is pinned to a non-string
+    // enum/const member; the position within that member's trie reuses _enumTrieNodeIndex (#2320).
+    private bool _inLiteralValue;
+
     /// <summary>
     /// Creates a new branch state for the given compiled schema.
     /// </summary>
@@ -65,12 +69,18 @@ internal struct BranchState
         _enumTrieNodeIndex = 0;
         _inKeyString = false;
         _inEnumString = false;
+        _inLiteralValue = false;
     }
 
     /// <summary>
     /// Whether the schema is fully satisfied.
     /// </summary>
-    public readonly bool IsComplete(in JsonCharParser parser) => parser.IsComplete;
+    /// <remarks>
+    /// A scalar-root number has no closing character, so the parser reports it complete mid-token;
+    /// when it is pinned to an enum/const member it must also have spelled a whole member (#2320).
+    /// </remarks>
+    public readonly bool IsComplete(in JsonCharParser parser)
+        => parser.IsComplete && (!_inLiteralValue || IsLiteralTrieTerminal());
 
     /// <summary>
     /// Checks if a character is allowed by the schema at the current position.
@@ -92,17 +102,17 @@ internal struct BranchState
             JsonParserState.InString => IsInStringCharAllowed(c, parser),
             JsonParserState.InStringEscape => true, // parser handles escape validation
             JsonParserState.InStringUnicode => true, // parser handles hex validation
-            JsonParserState.InNumberSign => true,
+            JsonParserState.InNumberSign => IsLiteralTrieCharAllowed(c),
             JsonParserState.InNumberZero => IsNumberContinuationAllowed(c),
             JsonParserState.InNumberIntDigits => IsNumberContinuationAllowed(c),
-            JsonParserState.InNumberDot => true,
+            JsonParserState.InNumberDot => IsLiteralTrieCharAllowed(c),
             JsonParserState.InNumberFracDigits => IsNumberContinuationAllowed(c),
-            JsonParserState.InNumberExp => true,
-            JsonParserState.InNumberExpSign => true,
+            JsonParserState.InNumberExp => IsLiteralTrieCharAllowed(c),
+            JsonParserState.InNumberExpSign => IsLiteralTrieCharAllowed(c),
             JsonParserState.InNumberExpDigits => IsNumberContinuationAllowed(c),
             // #458: a literal, like a number, is terminated by ',' or '}' rather than by a
             // closing character of its own, so the enclosing object's rule must be asked here.
-            JsonParserState.InLiteral => IsValueTerminatorAllowed(c),
+            JsonParserState.InLiteral => IsLiteralTrieCharAllowed(c) && IsValueTerminatorAllowed(c),
             JsonParserState.ArrayOpen => IsArrayOpenCharAllowed(c),
             JsonParserState.ArrayCommaOrClose => true, // parser handles syntax
             JsonParserState.ArrayNextValue => IsValueStartCharAllowed(c, GetArrayItemNodeIndex()) || IsWhitespace(c),
@@ -120,6 +130,8 @@ internal struct BranchState
     public void OnCharAdvanced(char c, in JsonCharParser parser)
     {
         var newState = parser.State;
+
+        TrackLiteralValue(c, newState);
 
         // Object opened: '{' → parser is now in ObjectOpen
         if (c == '{' && newState == JsonParserState.ObjectOpen)
@@ -230,7 +242,7 @@ internal struct BranchState
         int parserKey = parser.GetEffectiveStateKey();
         ulong emitted = _stackDepth > 0 ? _emittedProps[_stackDepth - 1] : 0;
         int triePos = _inKeyString ? _trieNodeIndex
-            : (_inEnumString ? _enumTrieNodeIndex
+            : (_inEnumString || _inLiteralValue ? _enumTrieNodeIndex
             : (_inLengthString ? _stringValueLength : 0));
 
         return new SchemaStateKey(parserKey, _currentNodeIndex, emitted, triePos, _stackDepth >= MaxDepth);
@@ -246,6 +258,7 @@ internal struct BranchState
         _enumTrieNodeIndex = 0;
         _inKeyString = false;
         _inEnumString = false;
+        _inLiteralValue = false;
         _inLengthString = false;
         _stringValueLength = 0;
     }
@@ -294,6 +307,7 @@ internal struct BranchState
         copy._currentNodeIndex = nodeIndex;
         copy._inKeyString = false;
         copy._inEnumString = false;
+        copy._inLiteralValue = false;
         copy._inLengthString = false;
         copy._stringValueLength = 0;
         copy._keyLength = 0;
@@ -326,6 +340,12 @@ internal struct BranchState
         // container may open: the parser and this tracker's stacks are both capped, and a push that
         // silently no-ops would desync _stackDepth from the parser's depth.
         bool canNest = _stackDepth < MaxDepth;
+
+        // A node pinned to non-string enum/const members: the first char of a number/true/false/null
+        // value must begin one of those members.
+        if (node.LiteralTrieIndex >= 0 && (c is '-' or (>= '0' and <= '9') or 't' or 'f' or 'n')
+            && !_schema.PropertyTries[node.LiteralTrieIndex].TryGetChild(0, c, out _))
+            return false;
 
         return c switch
         {
@@ -485,6 +505,66 @@ internal struct BranchState
         return true;
     }
 
+    // ── Non-string enum/const literal pinning (#2320) ───────────────
+
+    private readonly bool IsLiteralTrieTerminal()
+    {
+        ref readonly var node = ref GetNode(_currentNodeIndex);
+        return node.LiteralTrieIndex < 0
+            || _schema.PropertyTries[node.LiteralTrieIndex].IsTerminal(_enumTrieNodeIndex);
+    }
+
+    /// <summary>
+    /// Inside a pinned number/literal value: a continuation char must extend the enum/const member
+    /// being spelled; any other char is a terminator, legal only once a whole member is spelled.
+    /// Trivially true when the value is not pinned.
+    /// </summary>
+    private readonly bool IsLiteralTrieCharAllowed(char c)
+    {
+        if (!_inLiteralValue)
+            return true;
+        ref readonly var node = ref GetNode(_currentNodeIndex);
+        var trie = _schema.PropertyTries[node.LiteralTrieIndex];
+        if (trie.TryGetChild(_enumTrieNodeIndex, c, out _))
+            return true;
+        // Not a continuation: only a terminator of a complete value is left. Number-continuing chars
+        // (digits, '.', 'e', 'E', '+', '-') are not terminators; the parser would extend the number.
+        if (c is (>= '0' and <= '9') or '.' or 'e' or 'E' or '+' or '-')
+            return false;
+        return trie.IsTerminal(_enumTrieNodeIndex);
+    }
+
+    private void TrackLiteralValue(char c, JsonParserState newState)
+    {
+        bool inValue = newState is JsonParserState.InNumberSign or JsonParserState.InNumberZero
+            or JsonParserState.InNumberIntDigits or JsonParserState.InNumberDot
+            or JsonParserState.InNumberFracDigits or JsonParserState.InNumberExp
+            or JsonParserState.InNumberExpSign or JsonParserState.InNumberExpDigits
+            or JsonParserState.InLiteral;
+
+        if (_inLiteralValue)
+        {
+            ref readonly var node = ref GetNode(_currentNodeIndex);
+            var trie = _schema.PropertyTries[node.LiteralTrieIndex];
+            // The last char of true/false/null leaves InLiteral in the same call; a number's
+            // terminator is not a trie edge, so it is (correctly) not consumed here.
+            if (trie.TryGetChild(_enumTrieNodeIndex, c, out int child))
+                _enumTrieNodeIndex = child;
+            if (!inValue)
+                _inLiteralValue = false;
+        }
+        else if (inValue)
+        {
+            ref readonly var node = ref GetNode(_currentNodeIndex);
+            if (node.LiteralTrieIndex >= 0
+                && _schema.PropertyTries[node.LiteralTrieIndex].TryGetChild(0, c, out int child))
+            {
+                _inLiteralValue = true;
+                _enumTrieNodeIndex = child;
+            }
+        }
+    }
+
     // ── Number restrictions (integer type) ──────────────────────────
 
     private readonly bool IsNumberContinuationAllowed(char c)
@@ -499,7 +579,7 @@ internal struct BranchState
                 return false;
         }
 
-        return IsValueTerminatorAllowed(c);
+        return IsLiteralTrieCharAllowed(c) && IsValueTerminatorAllowed(c);
     }
 
     /// <summary>
