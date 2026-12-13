@@ -62,7 +62,13 @@ public sealed class CudaQwen4ExpExpertMmqTests(ITestOutputHelper output)
             Assert.Equal(0L, ip2 - ip1);
 
             double onOff = WorstRelL2(on, off, V, T), mut = WorstRelL2(bad, off, V, T);
-            output.WriteLine($"variant {variant}: worst-row logits relL2 MMQ vs widen {onOff:E3} (bound {OnOffRelL2:E0}); mutant {mutant} vs widen {mut:E3}");
+            var cpu = new float[(long)T * V];
+            using (var c = rig.Cpu.Forward(ids, pos, -1)) for (int r = 0; r < T; r++) Q4eCudaRig.Row(c, r).CopyTo(cpu, (long)r * V);
+            double onCpu = MeanRelL2(on, cpu, V, T), offCpu = MeanRelL2(off, cpu, V, T);
+            output.WriteLine($"variant {variant}: worst-row logits relL2 MMQ vs widen {onOff:E3} (bound {OnOffRelL2:E0}); mutant {mutant} vs widen {mut:E3}; " +
+                             $"mean-row relL2 vs the CPU oracle: MMQ {onCpu:E3}, widen {offCpu:E3}");
+            // The CPU oracle quantizes activations too (Q8_K / Q8_0 dots), so the MMQ must not land further from it than the widen path by more than noise.
+            Assert.True(onCpu < 1.5 * offCpu + 1e-3, $"MMQ is further from the CPU oracle ({onCpu:E3}) than the widen path ({offCpu:E3})");
             Assert.True(onOff < OnOffRelL2, $"MMQ vs widen relL2 {onOff:E3} above {OnOffRelL2:E0}");
             Assert.True(mut > 10 * onOff && mut > OnOffRelL2, $"mutant {mutant} relL2 {mut:E3} not separated from the on/off difference {onOff:E3}");
         }
@@ -82,6 +88,18 @@ public sealed class CudaQwen4ExpExpertMmqTests(ITestOutputHelper output)
         using var g = cuda.Forward(ids, pos, -1, kv);
         for (int r = 0; r < T; r++) Q4eCudaRig.Row(g, r).CopyTo(all, (long)r * V);
         return all;
+    }
+
+    private static double MeanRelL2(float[] a, float[] b, int V, int T)
+    {
+        double sum = 0;
+        for (int r = 0; r < T; r++)
+        {
+            double num = 0, den = 0;
+            for (int i = 0; i < V; i++) { double d = a[(long)r * V + i] - b[(long)r * V + i]; num += d * d; den += (double)b[(long)r * V + i] * b[(long)r * V + i]; }
+            sum += Math.Sqrt(num / Math.Max(den, 1e-30));
+        }
+        return sum / T;
     }
 
     private static double WorstRelL2(float[] a, float[] b, int V, int T)
