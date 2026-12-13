@@ -991,7 +991,7 @@ Vulkan, real Qwen4-35B-A3B (Strix, 2026-12-05, F32 vs `q8_0` opt-in): KL vs llam
 |---|---|---|---|---|---|
 | F32 (default) | 0.02288 | 0.01911 | 0.01911 | 0.0206 / 0.0204 / 0.0206 | reference |
 | BF16 | 0.02288 | 0.01911 | 0.01911 | 0.0227 / 0.0191 / 0.0197 | 0 / 0 (0.000%) |
-| F16 | 0.02408 | 0.01947 | n/r | 0.0240 / 0.0213 / 0.0198 | 0.072% / 0 |
+| F16 | 0.02408 | 0.01947 | 0.01947 | 0.0240 / 0.0213 / 0.0198 | 0.072% / 0 |
 | Q8_0 | 0.02632 | 0.01850 | 0.01850 | 0.0212 / 0.0196 / 0.0205 | 3.58% / 4.23% (3.60% with F32 activations) |
 
 BF16 prefill KL is identical to F32 to four digits: the checkpoint stores the router as BF16, so a BF16 device copy is the checkpoint's own bytes (lossless) and F32 is the expansion (Q2 row). Decode-row differences between arms (about +/-0.002) are digitised accumulation-order noise, as for every other arm. All arms pass the 0.0389 gate. The CPU figure quoted earlier (top-8 sets identical in 76.6% of (layer, token) pairs, KL 0.0222 -> 0.0273) is a whole-forward comparison that includes drift propagated through the layers; it is not comparable to the same-input Vulkan flip rates above (3.6-4.2% changed, every change at a k/(k+1) logit gap below 0.032).
