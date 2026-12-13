@@ -15,7 +15,7 @@ namespace DotLLM.Tests.Unit.Cuda;
 /// the CPU), and the load proves the floor chunk by allocating it, refusing there, with the way out named, when it does not fit.
 /// </summary>
 /// <remarks>
-/// Mutants (each must fail): drop <c>Q4MinForwardScratchBytes</c> from <c>PlannerReserveBytes</c> (the planner test); drop the <c>ProveMinimumForward</c> call from the loader (the load test).
+/// Mutants (each must fail): drop the floor-scratch term from <c>PlannerReserveBytes</c> (the planner test); drop the dequant term from <c>Q4FloorScratchBytes</c> (the estimate test); drop the <c>ProveMinimumForward</c> call from the loader (the load test).
 /// </remarks>
 [Collection(CudaCollection.Name)]
 public sealed class CudaQwen4ExpLoadProofTests : IDisposable
@@ -37,14 +37,46 @@ public sealed class CudaQwen4ExpLoadProofTests : IDisposable
         long weights = 10_200 * MiB, kv = 330 * MiB, free = weights + 512 * MiB + kv + 40 * MiB;   // fits the old reserve with 40 MiB to spare
         var options = MoeOffloadOptions.Default;
         long oldReserve = 512 * MiB + kv;
-        Assert.Equal(oldReserve, Model.PlannerReserveBytes(options, kv, qwen4Exp: false));
-        Assert.Equal(oldReserve + Model.Q4MinForwardScratchBytes, Model.PlannerReserveBytes(options, kv, qwen4Exp: true));
+        long floor = 100 * MiB;
+        Assert.Equal(oldReserve, Model.PlannerReserveBytes(options, kv, 0));
+        Assert.Equal(oldReserve + floor, Model.PlannerReserveBytes(options, kv, floor));
 
         int before = Model.PlanAndAdmit(options, routed, weights, free, oldReserve, 0, out _);
-        int after = Model.PlanAndAdmit(options, routed, weights, free, Model.PlannerReserveBytes(options, kv, qwen4Exp: true), 0, out long kept);
+        int after = Model.PlanAndAdmit(options, routed, weights, free, Model.PlannerReserveBytes(options, kv, floor), 0, out long kept);
         Assert.Equal(0, before);   // the old plan: everything resident, 40 MiB spare, and the floor chunk needs more
         Assert.Equal(1, after);
         Assert.Equal(480 * MiB, kept);
+    }
+
+    /// <summary>
+    /// The placement's estimate of the floor chunk (<c>Q4FloorScratchBytes</c>, from the file alone) against what 128 rows really allocate (<c>CudaDriverApi.TestLedger</c>) at the widths of the 35B,
+    /// the way <c>CudaQwen4ExpScratchBytesTests</c> counts them: it must cover them, and stay within 4x so the reserve does not push experts off the card for nothing.
+    /// </summary>
+    [SkippableFact]
+    [Trait("Category", "GPU")]
+    public void Floor_estimate_covers_the_live_allocations_at_128_rows()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        string path = Path.Combine(Path.GetTempPath(), "dotllm-q4e-floor-" + Guid.NewGuid().ToString("N") + ".gguf");
+        File.WriteAllBytes(path, Qwen4ExpRandomGguf.Build(CudaQwen4ExpScratchBytesTests.RealWidths, Q4eQuant.RealMixQ5KQ80));
+        _files.Add(path);
+        DotLLM.Cuda.Interop.CudaDriverApi.TestLedger = new();
+        try
+        {
+            using var m = Q4eCudaRig.LoadCuda(path, ptx, CudaQwen4ExpPrecision.Compact, out GgufFile g);
+            using var file = g;
+            using (m.Forward([1, 2, 3, 4], [0, 1, 2, 3], -1, m.CreateKvCache(4096), true)) { }
+            m.Q4Scratch.Yield();
+            long idle = DotLLM.Cuda.Interop.CudaDriverApi.TestLedger!.Values.Sum();
+            Assert.Equal(128, m.Q4Scratch.Prepare(128, 1, 128));
+            long live = DotLLM.Cuda.Interop.CudaDriverApi.TestLedger.Values.Sum() - idle;
+            long estimate = Model.Q4FloorScratchBytes(file, m.Config);
+            Assert.True(live > 0, "the probe saw no allocation");
+            Assert.True(estimate >= live, $"the estimate {estimate / MiB} MiB is below the live {live / MiB} MiB at 128 rows");
+            Console.WriteLine($"floor estimate {estimate / MiB} MiB vs live {live / MiB} MiB");
+            Assert.True(estimate <= 4 * live + 64 * MiB, $"the estimate {estimate / MiB} MiB is far above the live {live / MiB} MiB at 128 rows");
+        }
+        finally { DotLLM.Cuda.Interop.CudaDriverApi.TestLedger = null; }
     }
 
     /// <summary>A card where the floor chunk does not fit after the weights: the load says so and names the way out, instead of loading and failing mid-prefill.</summary>
