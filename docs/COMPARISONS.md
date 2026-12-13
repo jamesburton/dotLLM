@@ -16,6 +16,8 @@ How to read the build columns: `0ae0e1976` = llama.cpp master (Vulkan `llama-ser
 llama.cpp CPU (Bolt), `b9016` = llama.cpp CPU `llama-server --embeddings`, `b9041` = llama.cpp CPU/CUDA of the May-2026
 baseline, `b87ca7225` = the PrismML llama.cpp fork (CUDA; the only llama.cpp that loads PQ2_0).
 
+**Prompt source (#2348).** `llama-bench` prefills random token ids (`rand() % n_vocab`, unseeded); `dotllm bench` by default tiles a short seed text (about ten distinct tokens, or the text in `DOTLLM_BENCH_SEED_FILE`). On a MoE model the tiled prompt collapses expert routing, so its prefill looks faster than on real or random input (Qwen4-35B-A3B, #2292: 176 tok/s tiled against about 114 tok/s with pseudo-random ids). **Every MoE prefill figure on this page (Flint, Qwen3.x/Qwen4 MoE, LFM2-MoE, Nemotron Bolt) was taken before `--random-ids` existed, so unless its source says otherwise it used the tiled prompt and is not like for like**; dense-model prefill is not affected. New MoE prefill figures should be measured with `dotllm bench --random-ids -n ...`, which reproduces llama-bench's ids on Windows (BOS first, then the C runtime's `rand()` stream from seed 1 through warm-up and reps; see [CLI.md](CLI.md)), and should say which source they used.
+
 ## 1. Summary
 
 | Model / quant | Backend, hardware | Workload | dotLLM vs llama.cpp | Section |

@@ -42,6 +42,8 @@ public static class BenchRunner
     /// <param name="loadMs">Model load wall time to embed in the result.</param>
     /// <param name="warmupReps">Number of warm-up repetitions to discard (default 1).
     /// Use 0 to skip warm-up entirely.</param>
+    /// <param name="promptsPerRep">Optional (#2348): one prompt per repetition, warm-up reps first (length
+    /// <c>warmupReps + reps</c>, each as long as <paramref name="promptTokens"/>). Null: every rep uses <paramref name="promptTokens"/>.</param>
     public static BenchResult Run(
         IModel model,
         Func<int, IKvCache> kvCacheFactory,
@@ -50,7 +52,8 @@ public static class BenchRunner
         int reps,
         int depth = 0,
         double loadMs = 0,
-        int warmupReps = 1)
+        int warmupReps = 1,
+        int[][]? promptsPerRep = null)
     {
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(kvCacheFactory);
@@ -68,6 +71,8 @@ public static class BenchRunner
                 $"max sequence length ({model.Config.MaxSequenceLength}). Reduce -p / -n / --depth.");
 
         int totalReps = warmupReps + reps;
+        if (promptsPerRep is not null && (promptsPerRep.Length != totalReps || promptsPerRep.Any(p => p.Length != promptTokens.Length)))
+            throw new ArgumentException($"promptsPerRep needs {totalReps} prompts of {promptTokens.Length} tokens.", nameof(promptsPerRep));
         var all = new List<BenchRep>(totalReps);
         // #1620: DOTLLM_BENCH_ALT_PLANAR=planar-first|prod-first alternates the planar PQ2_0 decode GEMV per rep inside ONE process
         // (same-session paired A/B, immune to process-start and page-cache noise); each rep reports its mode and planar-call delta on stderr.
@@ -83,13 +88,14 @@ public static class BenchRunner
         {
             if (altOn) DotLLM.Cpu.Kernels.MatMul.PQ2_0PlanarEnabled = ((rep & 1) == 0) == (alt == "planar-first");
             long calls0 = DotLLM.Cpu.Kernels.MatMul.PQ2_0PlanarCalls;
+            int[] repPrompt = promptsPerRep?[rep] ?? promptTokens;
             if (chunkArms is not null)
             {
                 int chunk = chunkArms[rep % chunkArms.Length];
-                all.Add(RunOneRep(model, kvCacheFactory, promptTokens, decodeTokens, depth, cacheSize, chunk, rep, ref refLogits));
+                all.Add(RunOneRep(model, kvCacheFactory, repPrompt, decodeTokens, depth, cacheSize, chunk, rep, ref refLogits));
                 continue;
             }
-            all.Add(RunOneRep(model, kvCacheFactory, promptTokens, decodeTokens, depth, cacheSize));
+            all.Add(RunOneRep(model, kvCacheFactory, repPrompt, decodeTokens, depth, cacheSize));
             if (altOn)
                 Console.Error.WriteLine($"ALT rep={rep} mode={(DotLLM.Cpu.Kernels.MatMul.PQ2_0PlanarEnabled ? "planar" : "prod")} " +
                     $"decode_tok_s={all[^1].DecodeTokS:F2} prefill_tok_s={all[^1].PrefillTokS:F2} planar_calls={DotLLM.Cpu.Kernels.MatMul.PQ2_0PlanarCalls - calls0}");

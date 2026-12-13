@@ -1570,31 +1570,56 @@ public sealed unsafe class CudaMoeScratch : IDisposable
     internal long GroupedActiveMax => _groupedActiveMax;
     internal long GroupedIMax => _groupedIMax;
 
+    /// <summary>
+    /// Device bytes of the row-dependent scratch per row of capacity (#2292): logits, top-k ids / weights / token indices, the gathered input, the gate / up / silu batches and
+    /// the down batch (all F32, <c>top-k</c> assignments per row), and the shared-expert batches. One list with <see cref="EnsureCapacity"/>'s allocations, so a chunk-size
+    /// estimate and the allocation cannot drift apart. Pure, so it is unit-testable without a GPU.
+    /// </summary>
+    internal static long PerRowBytes(int numExperts, int topK, int hidden, int moeIntermediate, int sharedIntermediate)
+    {
+        long perAssignment = (long)hidden * 4 * 2 + (long)moeIntermediate * 4 * 3 + 4 /*topk weight*/ + 4 /*topk idx*/ + 8 /*token indices x2*/ + 4 /*row scale*/;
+        long shared = sharedIntermediate > 0 ? ((long)sharedIntermediate * 3 + hidden + 1) * 4 : 0;
+        return (long)numExperts * 4 + topK * perAssignment + shared;
+    }
+
+    /// <summary>Device bytes of the row-dependent scratch at <paramref name="cap"/> rows of capacity (<see cref="PerRowBytes"/>).</summary>
+    internal static long BytesAt(long cap, int numExperts, int topK, int hidden, int moeIntermediate, int sharedIntermediate)
+        => cap * PerRowBytes(numExperts, topK, hidden, moeIntermediate, sharedIntermediate);
+
+    /// <summary>Capacity <see cref="EnsureCapacity"/> allocates for <paramref name="seqLen"/> rows (the next power of two).</summary>
+    internal static int CapacityFor(int seqLen) => (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Max(seqLen, 1));
+
+    /// <summary>Row capacity currently allocated (0 before the first use).</summary>
+    internal int CapacityRows => _capSeqLen;
+
     /// <summary>Ensures all scratch buffers fit the requested workload.</summary>
     public void EnsureCapacity(int seqLen, CudaMoeLayerWeights weights)
     {
         bool hasShared = weights.NumSharedExperts > 0 && weights.SharedIntermediateSize > 0;
-        if (seqLen <= _capSeqLen
-            && weights.NumExperts == _capE
-            && weights.NumExpertsPerTok == _capK
-            && weights.HiddenSize == _capHidden
-            && weights.MoeIntermediateSize == _capI
-            && (!hasShared || (weights.SharedIntermediateSize == _capSI && hasShared == _capHasShared)))
+        bool quantized = weights.Precision == MoePrecision.Quantized;
+        if (Covers(seqLen, weights.NumExperts, weights.NumExpertsPerTok, weights.HiddenSize, weights.MoeIntermediateSize, hasShared ? weights.SharedIntermediateSize : 0)
+            && (_capQuantized || !quantized))
             return;
 
-        int newCap = Math.Max(seqLen, 1);
-        if (newCap > _capSeqLen)
-            newCap = (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)newCap);
+        // Every dimension only grows (#2292): two layer shapes that alternate (a trunk and an MTP head with another expert count) used to shrink this to the last
+        // caller's shape and rows each time, so the next long forward grew it again in the middle of its layers.
+        int newCap = CapacityFor(Math.Max(seqLen, _capSeqLen));
+        int capE = Math.Max(weights.NumExperts, _capE), capK = Math.Max(weights.NumExpertsPerTok, _capK), capHidden = Math.Max(weights.HiddenSize, _capHidden);
+        int capI = Math.Max(weights.MoeIntermediateSize, _capI), capSI = hasShared ? Math.Max(weights.SharedIntermediateSize, _capSI) : _capSI;
+        hasShared |= _capHasShared;
+        quantized |= _capQuantized;
 
+        // No admission here: most hosts grow this inside their layer loop, where a refusal would come after K/V or recurrent state has moved. A host that sizes its scratch before
+        // anything moves admits it there, at cuMemAlloc (CudaAdmission.GateAllocations; the qwen4exp host, #2292).
         Free();
+        _capSeqLen = 0;   // set last: a refused allocation below must not leave a capacity that is not there
         Generation++;
 
-        _capSeqLen = newCap;
-        _capE = weights.NumExperts;
-        _capK = weights.NumExpertsPerTok;
-        _capHidden = weights.HiddenSize;
-        _capI = weights.MoeIntermediateSize;
-        _capSI = weights.SharedIntermediateSize;
+        _capE = capE;
+        _capK = capK;
+        _capHidden = capHidden;
+        _capI = capI;
+        _capSI = capSI;
         _capHasShared = hasShared;
 
         long maxBatch = (long)newCap * _capK;
@@ -1625,7 +1650,7 @@ public sealed unsafe class CudaMoeScratch : IDisposable
         // projection across routed (I × hidden) and shared (sI × hidden).
         // Two buffers: F16 dequant target + F32 conversion target. Both
         // reused across all per-expert calls in a forward.
-        bool isQuant = weights.Precision == MoePrecision.Quantized;
+        bool isQuant = quantized;
         _capQuantized = isQuant;
         if (isQuant)
         {
@@ -1696,6 +1721,21 @@ public sealed unsafe class CudaMoeScratch : IDisposable
                 _groupedIMax = iMaxGrouped;
             }
         }
+        _capSeqLen = newCap;
+    }
+
+    /// <summary>True when the buffers already serve <paramref name="rows"/> rows of this shape.</summary>
+    internal bool Covers(int rows, int numExperts, int topK, int hidden, int moeIntermediate, int sharedIntermediate)
+        => rows <= _capSeqLen && numExperts <= _capE && topK <= _capK && hidden <= _capHidden && moeIntermediate <= _capI
+           && (sharedIntermediate <= 0 || (_capHasShared && sharedIntermediate <= _capSI));
+
+    /// <summary>Frees the row-dependent buffers (#2292); the next <see cref="EnsureCapacity"/> allocates again. The stream must be idle.</summary>
+    internal void ReleaseScratch()
+    {
+        if (_capSeqLen == 0 && AllocatedBytes == 0) return;
+        Free();
+        _capSeqLen = 0;
+        Generation++;
     }
 
     private nint AllocF32(long elems)

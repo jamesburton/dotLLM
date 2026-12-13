@@ -64,6 +64,12 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
         [Description("Seed text tiled to synthesize the prompt. Default: 'The quick brown fox jumps over the lazy dog.' (with a trailing space).")]
         public string SeedPrompt { get; set; } = DefaultSeedPrompt;
 
+        [CommandOption("--random-ids")]
+        [Description("Prompt of random token ids exactly as llama-bench builds it (BOS first when the vocabulary adds one, then the Windows C runtime's rand() % vocab size from seed 1, " +
+                     "one stream across the warm-up and every rep), instead of the tiled seed. Matches a llama-bench built on Windows run as -p N -n 0 with its default warm-up. " +
+                     "Random ids route to many more experts than a tiled seed, so MoE prefill is slower and comparable. Not with --depth / --depth-list.")]
+        public bool RandomIds { get; set; }
+
         [CommandOption("--quant|-q")]
         [Description("Quantization filter when multiple GGUF files exist (e.g., Q4_K_M, Q8_0).")]
         public string? Quant { get; set; }
@@ -180,6 +186,8 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
             if (Depth < 0) return ValidationResult.Error("--depth must be >= 0.");
             if (NCpuMoeLayers < 0) return ValidationResult.Error("--n-cpu-moe must be >= 0.");
             if (Warmup < -1) return ValidationResult.Error("--warmup must be >= 0.");
+            if (RandomIds && (Depth > 0 || DepthList is not null))
+                return ValidationResult.Error("--random-ids does not combine with --depth / --depth-list (llama-bench draws the depth prefix from the same stream).");
             if (DepthList is not null && Depth > 0)
                 return ValidationResult.Error("--depth-list and --depth are mutually exclusive.");
             if (DepthList is not null && !TryParseDepthList(DepthList, out _, out string? parseError))
@@ -329,6 +337,15 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
                 Console.Error.WriteLine($"WARNING: prompt clamped to {promptLen} tokens.");
         }
         int[] promptTokens = BenchStats.TilePrompt(seedTokens, promptLen);
+        // #2348: llama-bench's prompt, one per rep (warm-up reps first) from a single stream.
+        int[][]? promptsPerRep = null;
+        if (settings.RandomIds)
+        {
+            var ids = new LlamaBenchRandomIds(tokenizer.VocabSize,
+                GgufAddBosResolver.Resolve(gguf.Metadata) ? tokenizer.BosTokenId : -1);
+            promptsPerRep = new int[settings.EffectiveWarmup + settings.Reps][];
+            for (int r = 0; r < promptsPerRep.Length; r++) promptsPerRep[r] = ids.NextPrompt(promptLen);
+        }
 
         var threading = new ThreadingConfig(settings.Threads, settings.DecodeThreads);
 
@@ -537,7 +554,8 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
                 reps: settings.Reps,
                 depth: settings.Depth,
                 loadMs: loadMs,
-                warmupReps: warmupReps);
+                warmupReps: warmupReps,
+                promptsPerRep: promptsPerRep);
 
             if (HostResidencyProbe.Enabled)
                 HostResidencyProbe.Report("after-decode", mapBase, mapLength, vulkanDevice?.MemoryProbeSnapshot());
@@ -545,7 +563,8 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
             string settingsSummary = BuildSettingsSummary(settings, result, backend);
             string notes = $"pp{result.PromptTokens}/tg{result.DecodeTokens} r{settings.Reps} " +
                            $"warmup={warmupReps}; " +
-                           $"tg best {BenchStats.FormatTokS(result.DecodeTokSBest)}; load {result.LoadMs:F0} ms";
+                           $"tg best {BenchStats.FormatTokS(result.DecodeTokSBest)}; load {result.LoadMs:F0} ms" +
+                           (settings.RandomIds ? "; prompt=random-ids (llama-bench, Windows rand)" : "");
             string csvRow = BenchCsv.FormatRow(
                 DateOnly.FromDateTime(DateTime.Now), host, SanitizeLabel(deviceLabel), backend,
                 runtimeVersion, modelName, quant,
@@ -555,7 +574,7 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
             if (settings.Json)
             {
                 Console.WriteLine(JsonSerializer.Serialize(
-                    BuildJsonResult(result, modelName, ggufPath, quant, backend, deviceLabel, host, runtimeVersion, csvRow),
+                    BuildJsonResult(result, modelName, ggufPath, quant, backend, deviceLabel, host, runtimeVersion, csvRow, settings.RandomIds ? "random-ids" : "tiled-seed"),
                     CliJsonContext.Default.BenchJsonResult));
             }
             else
@@ -608,7 +627,7 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
                 result.PrefillTokSMedian, result.DecodeTokSMedian, result.DecodeCtxDepth,
                 settingsSummary, notes);
 
-            jsonResults[di] = BuildJsonResult(result, modelName, ggufPath, quant, backend, deviceLabel, host, runtimeVersion, csvRow);
+            jsonResults[di] = BuildJsonResult(result, modelName, ggufPath, quant, backend, deviceLabel, host, runtimeVersion, csvRow, settings.RandomIds ? "random-ids" : "tiled-seed");
 
             if (!settings.Json)
                 RenderTable(settings, config, result, modelName, quant, backend, deviceLabel, runtimeVersion, csvRow);
@@ -632,8 +651,9 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
     private static BenchJsonResult BuildJsonResult(
         BenchResult result, string modelName, string modelPath,
         string quant, string backend, string device, string host,
-        string commit, string csvRow) => new()
+        string commit, string csvRow, string promptSource) => new()
     {
+        PromptSource = promptSource,
         Model = modelName,
         ModelPath = modelPath,
         Quant = quant,
@@ -733,7 +753,7 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
 
         AnsiConsole.Write(table);
         AnsiConsole.MarkupLine(
-            $"  [dim]prompt {result.PromptTokens} tok (tiled seed), decode {result.DecodeTokens} tok at ctx depth " +
+            $"  [dim]prompt {result.PromptTokens} tok ({(settings.RandomIds ? "random ids, llama-bench" : "tiled seed")}), decode {result.DecodeTokens} tok at ctx depth " +
             $"{result.DecodeCtxDepth}{(result.Depth > 0 ? $" (+{result.Depth} untimed depth tokens)" : "")}, " +
             $"{result.Reps.Count} reps, load {result.LoadMs:F0} ms (excluded)[/]");
         AnsiConsole.WriteLine();
@@ -744,6 +764,7 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
     private static string BuildSettingsSummary(Settings settings, BenchResult result, string backend)
     {
         var parts = new List<string> { $"bench --device {backend} -p {result.PromptTokens} -n {result.DecodeTokens} -r {settings.Reps}" };
+        if (settings.RandomIds) parts.Add("--random-ids");
         if (result.Depth > 0) parts.Add($"--depth {result.Depth}");
         if (settings.Threads > 0) parts.Add($"--threads {settings.Threads}");
         if (settings.DecodeThreads > 0) parts.Add($"--decode-threads {settings.DecodeThreads}");

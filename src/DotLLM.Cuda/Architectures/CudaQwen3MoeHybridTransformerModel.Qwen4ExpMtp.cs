@@ -557,7 +557,6 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         int cell = position - 1;
         if (cell > Math.Max(st.CurrentLength - 1, 0))
             throw new InvalidOperationException($"MTP draft step at position {position} but the head holds {Math.Max(st.CurrentLength - 1, 0)} cells (needs {cell}).");
-        if (st.CurrentLength > position) st.Rollback(position);   // a smaller position discards the speculative steps beyond it
 
         _context.MakeCurrent();
         var lw = head.Layer;
@@ -566,6 +565,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         int nH = Config.NumAttentionHeads, nKv = Config.NumKvHeads, d = Config.HeadDim;
         float eps = Config.NormEpsilon;
         long rowBytes = (long)S * H * q4.ResidualBytesPerElement;
+        st.EnsureCells(cell + 1);   // #2292: before the scratch is in use, so a cell growth on a full card can take the prefill scratch's memory
+        // Prepared like a one-row trunk forward: what a draft allocates is admitted, belongs to the planner (so it yields between steps) and is complete before the step changes anything.
+        var argMaxKernel = logitsHost is null ? EnsureMtpArgMax() : null;   // loading it allocates its 4-byte result
+        _q4FixedStream = false;
+        Q4Scratch.Prepare(1, 1, 0);
+        using var inUse = Q4Scratch.Use();
+        using var late = CountLateAllocations();
+        if (st.CurrentLength > position) st.Rollback(position);   // a smaller position discards the speculative steps beyond it
         EnsureMtpScratch(1);
         UploadCellPositions(cell, 1);
         Span<int> tok = [tokenId];
@@ -615,7 +622,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         MtpDraftSteps++;
 
         int vocab = Config.VocabSize;
-        if (logitsHost is null && EnsureMtpArgMax() is { } argMax)
+        if (argMaxKernel is { } argMax)
         {
             argMax.Launch(_state.Logits, vocab, streamH);
             _stream.Synchronize();
