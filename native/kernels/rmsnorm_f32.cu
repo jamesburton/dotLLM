@@ -1,7 +1,11 @@
 // Full FP32 RMS Normalization: FP32 input, FP32 weight, FP32 output.
 //
 // Optimizations:
-//   * float2 vectorized loads/stores
+//   * float2 vectorized loads/stores when n is even; an odd n runs scalar (#2164): row r starts at
+//     input + r*n floats, which is 8-byte aligned for every row only when n is even. Casting an odd-n
+//     row base to float2* faulted with CUDA error 716 (misaligned address) on rows 1, 3, ... (the
+//     hidden-7 Mamba-3 LoRA fixture). The branch is uniform per launch, so even-n models (every real
+//     checkpoint) run the same vector loop as before; the scalar tail below is empty for them.
 //   * __shfl_xor_sync warp reduction (symmetric)
 //   * Pre-folds 1/n into the rsqrt argument via fmaf
 //
@@ -46,7 +50,7 @@ extern "C" __global__ void __launch_bounds__(256) rmsnorm_f32(
     const float* x = input + (size_t)row * n;
     float* y = output + (size_t)row * n;
     const int tid = threadIdx.x;
-    const int n2 = n >> 1;
+    const int n2 = (n & 1) ? 0 : (n >> 1);   // float2 only when every row base is 8-byte aligned (#2164)
 
     const float2* __restrict__ x2 = reinterpret_cast<const float2*>(x);
     const float2* __restrict__ w2 = reinterpret_cast<const float2*>(weight);
@@ -60,9 +64,9 @@ extern "C" __global__ void __launch_bounds__(256) rmsnorm_f32(
         sum_sq = fmaf(v.x, v.x, sum_sq);
         sum_sq = fmaf(v.y, v.y, sum_sq);
     }
-    if ((n & 1) && tid == 0)
+    for (int i = 2 * n2 + tid; i < n; i += blockDim.x)   // odd n: the whole row, scalar; even n: empty
     {
-        float v = x[n - 1];
+        float v = x[i];
         sum_sq = fmaf(v, v, sum_sq);
     }
 
@@ -99,9 +103,6 @@ extern "C" __global__ void __launch_bounds__(256) rmsnorm_f32(
         r.y = v.y * ri * wh.y;
         y2[i] = r;
     }
-    if ((n & 1) && tid == 0)
-    {
-        int last = n - 1;
-        y[last] = x[last] * ri * weight[last];
-    }
+    for (int i = 2 * n2 + tid; i < n; i += blockDim.x)
+        y[i] = x[i] * ri * weight[i];
 }

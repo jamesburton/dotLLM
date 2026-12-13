@@ -36,6 +36,7 @@ public sealed class LoraNeverSilentlyDroppedTests
     /// <summary>The audit result: every concrete model that APPLIES a runtime adapter. Everything else must refuse.</summary>
     private static readonly string[] Appliers =
     [
+        "CudaMamba3TransformerModel",
         "BertEncoderModel",                        // #2163: embedding forwards apply the adapter (the logits Forward has no LM head and throws)
         "CudaOlalaTransformerModel",
         "CudaLfm2MoeTransformerModel",
@@ -50,6 +51,7 @@ public sealed class LoraNeverSilentlyDroppedTests
         "HybridVulkanCudaTransformerModel",
         "Inkling2TransformerModel",
         "Lfm2MoeTransformerModel",
+        "Mamba3TransformerModel",
         "NemotronHTransformerModel",
         "Lfm3TransformerModel",
         "VulkanLfm3TransformerModel",
@@ -58,6 +60,7 @@ public sealed class LoraNeverSilentlyDroppedTests
         "Qwen3MoeHybridTransformerModel",
         "Qwen4ExpTransformerModel",
         "TransformerModel",
+        "VulkanMamba3TransformerModel",
         "VulkanBertEncoderModel",
         "VulkanGemmaEmbeddingModel",
         "VulkanNemotronHTransformerModel",
