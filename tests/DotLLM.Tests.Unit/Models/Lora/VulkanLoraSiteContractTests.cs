@@ -26,6 +26,7 @@ public sealed class VulkanLoraSiteContractTests
         [typeof(VulkanTransformerModel)],
         [typeof(VulkanQwen3HybridDenseTransformerModel)],
         [typeof(VulkanQwen3MoeHybridTransformerModel)],
+        [typeof(VulkanMamba3TransformerModel)],
         [typeof(VulkanPipelineTransformerModel)],   // #2143: its stages are VulkanTransformerModels; it declares their set and contract
         [typeof(VulkanQwen4ExpTransformerModel)],   // #2252: drives the Qwen3.5 core's delta kernels; admits the CPU model's contract plus the shared expert, router, gate and gated-residual sites
         [typeof(VulkanOlalaTransformerModel)],      // #2166: dense sites staged by name, routed experts ffn_{up,down}_exps.{j} packed (ExpertSiteNaming.Olala)

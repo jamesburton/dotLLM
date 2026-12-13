@@ -313,6 +313,14 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                 }
             }
 
+            // Mamba-3 (#2164): the only adaptable projections are the per-layer in_proj (hidden -> fused d_in_proj) and out_proj (d_inner -> hidden).
+            if (baseConfig.Mamba3Config is { } m3)
+                return proj switch
+                {
+                    "in_proj" => w.InputDim == baseConfig.HiddenSize && w.OutputDim == m3.InputProjectionDim,
+                    "out_proj" => w.InputDim == m3.DInner && w.OutputDim == baseConfig.HiddenSize,
+                    _ => false,
+                };
             // Qwen4-Exp gated-residual (hyper-connection) mixers (#2252): {attn,mlp}_hyper_connection.{input_mix_weight_down,input_mix_weight_up,block_inject_weight} per layer and the
             // model-level head mixer (hyper_connection_mixer.{down,up}, stored at the layer -1 sentinel). Names / shapes are Qwen4ExpLoraSites' (Models); the host's own admission decides whether it applies them.
             if (baseConfig.Qwen4Exp is not null && (proj.EndsWith("_hyper_connection.input_mix_weight_down", StringComparison.Ordinal) | proj.EndsWith("_hyper_connection.input_mix_weight_up", StringComparison.Ordinal)
