@@ -2960,6 +2960,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             // GDN / QSA / gated-residual dense work (which used to run with the link idle). Same bank layout only: the ring is per layout. A forward of
             // few rows (decode, verify) has no use for it, and an adapter runs the whole layer on the CPU leg.
             DotLLM.Models.Architectures.MoeLayerWeights? nextHost = null;
+            if (seqLen >= CudaMoeHostExperts.PrefetchMinRows && _moeLora is null && _moeHostLeg?.Stream is { HasRing: true })
+                CudaMoeExpertStream.LogPrefetchModeOnce(CudaMoeHostExperts.PrefetchEnabled, CudaMoeHostExperts.PrefetchMinRows);
             if (CudaMoeHostExperts.PrefetchEnabled && seqLen >= CudaMoeHostExperts.PrefetchMinRows && _moeLora is null
                 && layerIndex + 1 < _layers.Length && layerIndex + 1 < Config.NumLayers && IsCpuMoeLayer(_layers[layerIndex + 1])
                 && _layers[layerIndex + 1].MoeHost is { } nh && MoeLayout(nh) == MoeLayout(lw.MoeHost))

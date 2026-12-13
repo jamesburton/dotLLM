@@ -94,6 +94,22 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
     }
 
+    /// <summary>
+    /// #2292: every wiki-c256 chunk fed in ONE 256-row forward, the smallest call that engages the CPU-expert prefetch and the GPU/CPU expert split (the test above feeds
+    /// 32-row calls, which run every CPU-expert layer entirely on the CPU leg and so cannot see a change to either). Same gate.
+    /// </summary>
+    [SkippableFact]
+    public void Cuda_Kl_C256_In256RowCalls_IsWithinTheGate()
+    {
+        SkipUnlessReady("wiki-c256.kld", out string ptx);
+        long prefetch0 = CudaMoeExpertStream.PrefetchCalls;
+        var s = ScoreCuda(ptx, "wiki-c256.kld", int.MaxValue, 256, 256, out int cpuLayers, out long streamed);
+        double gate = CudaGateFactor * Qwen4Exp35BRealModelTests.NoiseFloorKl;
+        output.WriteLine($"KL-C256-256ROW: {s.MeanKl:E4} (top-1 {s.Top1:P2}); gate {gate:E4}; CPU layers {cpuLayers}, experts streamed {streamed}, prefetch calls {CudaMoeExpertStream.PrefetchCalls - prefetch0}");
+        Assert.True(s.MeanKl < gate, $"mean KL {s.MeanKl:E3} above the gate");
+        Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
+    }
+
     /// <summary>#2239: the host n-gram branch and the device one, one model each, one process, same oracle: both arms are reported and both must hold the gate.</summary>
     [SkippableTheory]
     [InlineData("wiki-c256.kld", int.MaxValue, 32, 256)]
@@ -249,6 +265,8 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
             chunks.Add(cuda.Q4AutoChunkChosen);
             last.Add(Q4eCudaRig.Row(t, t.Shape[0] - 1));
             output.WriteLine($"PP2048 run {run}: {ms:F0} ms = {T * 1000.0 / ms:F1} tok/s (profiled run {(run == 2 ? "yes, slower" : "no")}); CPU-leg experts {cuda.CpuMoeExpertsComputed}, streamed {cuda.CpuMoeExpertsStreamed}; chunk {cuda.Q4AutoChunkChosen}, step-downs {cuda.Q4ChunkStepDowns}, late allocations {cuda.Q4LateAllocations.Count}");
+            // #2292: cumulative prefetch counters (process-wide): experts prefetched, of those with no rows when consumed (wasted link time), never consumed.
+            output.WriteLine($"PREFETCH run {run}: calls {CudaMoeExpertStream.PrefetchCalls}, experts {CudaMoeExpertStream.PrefetchedExperts}, zero-row {CudaMoeExpertStream.PrefetchedZeroRowExperts}, stale {CudaMoeExpertStream.PrefetchedStaleExperts}");
         }
         Assert.Equal((0, 0L), cuda.Q4LateAllocations);
         Assert.Equal(chunks[1], chunks[2]);

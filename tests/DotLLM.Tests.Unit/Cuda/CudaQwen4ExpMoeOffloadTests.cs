@@ -122,7 +122,9 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
         {
             CudaMoeHostExperts.PrefetchEnabled = false;
             long off0 = CudaMoeExpertStream.PrefetchCalls;
-            Measure(ptx, variant, MoeOffloadOptions.AllLayers, stream: true);
+            var m0 = Measure(ptx, variant, MoeOffloadOptions.AllLayers, stream: true);
+            // ZLUDA refuses to page-lock mapped memory (CUDA error 801), so streaming turns itself off there and nothing can be prefetched: that is a missing device, not a pass.
+            Skip.If(m0.Streamed == 0, "the streaming leg moved no experts on this device (ZLUDA cannot page-lock the mapped file); prefetch coverage needs an NVIDIA card");
             Assert.Equal(off0, CudaMoeExpertStream.PrefetchCalls);   // control: switched off, no prefetch
 
             CudaMoeHostExperts.PrefetchEnabled = true;
@@ -133,6 +135,33 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
             AssertWithinBounds(variant, m);
         }
         finally { CudaMoeHostExperts.PrefetchMinRows = priorMin; CudaMoeHostExperts.PrefetchEnabled = priorOn; }
+    }
+
+    /// <summary>
+    /// #2292 negative control for the test above: a prefetch that fills its slot with the next wave's experts (recorded under this wave's ids) must take the streamed leg
+    /// out of the bounds, so the bound check can see a prefetch that delivers the wrong weights. The prefetch must have run, or the mutant proved nothing.
+    /// </summary>
+    [SkippableFact]
+    public void Prefetch_WrongWaveMutant_LeavesTheBounds()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        int priorMin = CudaMoeHostExperts.PrefetchMinRows; bool priorOn = CudaMoeHostExperts.PrefetchEnabled;
+        CudaMoeHostExperts.PrefetchMinRows = 0; CudaMoeHostExperts.PrefetchEnabled = true;
+        CudaMoeExpertStream.TestPrefetchWrongWaveMutant = true;
+        try
+        {
+            long before = CudaMoeExpertStream.PrefetchCalls;
+            var m = Measure(ptx, CudaQwen4ExpParityTests.RealMixVariant, MoeOffloadOptions.AllLayers, stream: true);
+            Skip.If(m.Streamed == 0, "the streaming leg moved no experts on this device (ZLUDA cannot page-lock the mapped file)");
+            Assert.True(CudaMoeExpertStream.PrefetchCalls > before, "the mutant prefetch never ran, so it cannot show anything");
+            output.WriteLine($"mutant: relL2 vs CPU {m.RelCpu:E3}, KL {m.KlCpu:E3}, vs resident {m.RelRes:E3}");
+            Assert.False(m.RelCpu < QuantRelL2 && m.KlCpu < QuantKl && m.RelRes < ResidentRelL2Mix, "a prefetch of the wrong experts stayed within every bound: the bounds cannot see it");
+        }
+        finally
+        {
+            CudaMoeExpertStream.TestPrefetchWrongWaveMutant = false;
+            CudaMoeHostExperts.PrefetchMinRows = priorMin; CudaMoeHostExperts.PrefetchEnabled = priorOn;
+        }
     }
 
     /// <summary>

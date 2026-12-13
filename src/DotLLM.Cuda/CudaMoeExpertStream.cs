@@ -41,6 +41,9 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     /// <summary>Max |x| of the CPU part's F16 upload before it is scaled down by a power of two (a test hook lowers it).</summary>
     internal static float CpuPartF16Limit { get; set; } = 16384f;
 
+    /// <summary>Test seam (#2292, false in production): a prefetched slot holds the next wave's experts under this wave's ids.</summary>
+    internal static bool TestPrefetchWrongWaveMutant { get; set; }
+
     /// <summary>Test hook: forces the split point (given the expert count) instead of the cost model.</summary>
     internal static Func<int, int>? TestSplit { get; set; }
 
@@ -355,7 +358,10 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     internal int PrefetchedEnd(MoeLayerWeights layer)
     {
         while (_prefetched.Count > 0 && !ReferenceEquals(_prefetched.Peek().Layer, layer))
-            _prefetched.Dequeue();   // a stale prefetch (the forward did not reach that layer): its slot is simply reused
+        {
+            var stale = _prefetched.Dequeue();   // a stale prefetch (the forward did not reach that layer): its slot is simply reused
+            Interlocked.Add(ref s_prefetchedStale, stale.End - stale.Begin);
+        }
         int end = 0;
         foreach (var p in _prefetched) end = p.End;
         return end;
@@ -423,6 +429,9 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
         {
             var p = _prefetched.Dequeue();
             slot = p.Slot;
+            int zero = 0;
+            for (int e = p.Begin; e < p.End; e++) if (offsets[e + 1] == offsets[e]) zero++;
+            if (zero > 0) Interlocked.Add(ref s_prefetchedZeroRow, zero);
         }
         else
         {
@@ -445,10 +454,30 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     internal void EndWave(int slot, nint computeStream)
         => CudaDriverApi.cuEventRecord(_computeDone[slot], computeStream).ThrowOnError();
 
-    private static long s_prefetchCalls;
+    private static long s_prefetchCalls, s_prefetchedExperts, s_prefetchedZeroRow, s_prefetchedStale;
+    private static int s_prefetchLogged;
 
     /// <summary>Prefetches that queued at least one wave, process-wide (test observable: the qwen4exp call site passes the next layer, #2292).</summary>
     internal static long PrefetchCalls => Interlocked.Read(ref s_prefetchCalls);
+
+    /// <summary>Experts copied by prefetches, process-wide (each also counts once in <see cref="ExpertsStreamed"/> per bank, as any streamed expert does).</summary>
+    internal static long PrefetchedExperts => Interlocked.Read(ref s_prefetchedExperts);
+
+    /// <summary>Prefetched experts that had no rows when their wave was consumed: link time spent on nothing (the prefetch runs before the routing, #2292).</summary>
+    internal static long PrefetchedZeroRowExperts => Interlocked.Read(ref s_prefetchedZeroRow);
+
+    /// <summary>Prefetched experts whose wave was never consumed (the forward did not reach that layer), process-wide.</summary>
+    internal static long PrefetchedStaleExperts => Interlocked.Read(ref s_prefetchedStale);
+
+    /// <summary>
+    /// Writes, once per process, whether the qwen4exp CPU-expert prefetch is on, so an A/B log proves its arm (#2292). Called at the first CPU-expert layer of a forward that
+    /// is large enough to prefetch, whether the prefetch is on or off.
+    /// </summary>
+    internal static void LogPrefetchModeOnce(bool on, int minRows)
+    {
+        if (Interlocked.Exchange(ref s_prefetchLogged, 1) != 0) return;
+        Console.Error.WriteLine($"[dotllm] qwen4exp CUDA CPU-expert prefetch: {(on ? "on" : "off")} (DOTLLM_CUDA_CPU_MOE_PREFETCH={Environment.GetEnvironmentVariable("DOTLLM_CUDA_CPU_MOE_PREFETCH") ?? "unset"}), from {minRows} rows; it fills the existing staging ring, no new device memory");
+    }
 
     /// <summary>
     /// Copies the first experts of the next CPU layer ahead of its routing (all of them, used or not: a large batch
@@ -462,10 +491,13 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
         if (_prefetched.Count > 0) return;
         int waves = Math.Min(Slots, experts / _wave);
         if (waves > 0) Interlocked.Increment(ref s_prefetchCalls);
+        Interlocked.Add(ref s_prefetchedExperts, Math.Max(0, Math.Min(waves * _wave, _numExperts)));
         for (int w = 0; w < waves; w++)
         {
             int begin = w * _wave, end = Math.Min(begin + _wave, _numExperts);
-            _prefetched.Enqueue((layer, EnqueueCopy(layer, begin, end, default), begin, end));
+            // Test mutant: the slot is filled with the NEXT wave's experts but recorded as this wave's, so the consumer computes with the wrong weights.
+            int src = TestPrefetchWrongWaveMutant && end + _wave <= _numExperts ? begin + _wave : begin;
+            _prefetched.Enqueue((layer, EnqueueCopy(layer, src, src + (end - begin), default), begin, end));
         }
     }
 
