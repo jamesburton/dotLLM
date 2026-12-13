@@ -257,7 +257,7 @@ internal static class BuildCommand
             diff = index.Update(tree.Files, chunker);
             if (dryRun)
             {
-                status = index.Status(layout.Entries);
+                status = index.Status(layout.Entries, null, chunker.AlgorithmVersion);
             }
             else
             {
@@ -276,7 +276,7 @@ internal static class BuildCommand
                         SourceKind = spec.Kind, SourcePath = spec.Path, Configuration = spec.Configuration, Root = tree.Root, UpdatedUtc = DateTime.UtcNow,
                     });
                     registry.Save(storeLock);
-                    status = index.Status(layout.Entries);
+                    status = index.Status(layout.Entries, null, chunker.AlgorithmVersion);
                 }
             }
             indexMs = sw.Elapsed.TotalMilliseconds;
@@ -388,7 +388,7 @@ internal static class BuildCommand
             }
         }
         double encodeMs = encodeSw.Elapsed.TotalMilliseconds;
-        StatusReport after = index.Status(layout.Entries);
+        StatusReport after = index.Status(layout.Entries, null, chunker.AlgorithmVersion);
         StoreStats stats = layout.Stats;
         result = result with
         {
