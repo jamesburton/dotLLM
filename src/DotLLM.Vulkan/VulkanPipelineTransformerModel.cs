@@ -259,9 +259,7 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
         var w = LoraWindows.Applied(adapter);   // null where the adapter has no entry on a stage's layers: that stage runs its base path
         if (w[0] is { } w0) _stage0.PrepareAdapter(w0, tokenIds.Length);
         if (w[1] is { } w1) _stage1.PrepareAdapter(w1, tokenIds.Length);
-        _kvOwner = applied;
-        try { return ForwardCore(tokenIds, positions, deviceId, kvCache, w[0], w[1]); }
-        finally { _kvOwner = null; }
+        return ForwardCore(tokenIds, positions, deviceId, kvCache, w[0], w[1], applied);   // the owner is an argument: a split host holds no adapter field
     }
 
     /// <summary>
@@ -275,13 +273,16 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
         _stage1.ReleaseAdapterUploads(adapter);
     }
 
-    private DotLLM.Core.Lora.ILoraAdapter? _kvOwner;   // the applied adapter of the forward in flight (#2359); null for the base model
-
-    /// <summary>Test seam (#2359 mutant): turns the KV-cache adapter-ownership guard off.</summary>
-    internal bool LoraOwnershipGuardDisabled { get; set; }
+    /// <summary>Test seam (#2359 mutant): turns the KV-cache adapter-ownership guard off, on the pipeline and on both stages (each stage binds its own cache too).</summary>
+    internal bool LoraOwnershipGuardDisabled
+    {
+        get => _guardDisabled;
+        set { _guardDisabled = value; _stage0.LoraOwnershipGuardDisabled = value; _stage1.LoraOwnershipGuardDisabled = value; }
+    }
+    private bool _guardDisabled;
 
     private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
-        DotLLM.Core.Lora.ILoraAdapter? window0, DotLLM.Core.Lora.ILoraAdapter? window1)
+        DotLLM.Core.Lora.ILoraAdapter? window0, DotLLM.Core.Lora.ILoraAdapter? window1, DotLLM.Core.Lora.ILoraAdapter? owner = null)
     {
         if (tokenIds.Length != positions.Length)
             throw new ArgumentException("tokenIds and positions must have the same length.");
@@ -292,7 +293,7 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
                 nameof(kvCache));
 
         // #2359: the pipeline cache holds adapter-dependent K/V on both stages: bound to the adapter that wrote it before either stage touches it (position 0 rebinds).
-        if (!LoraOwnershipGuardDisabled) DotLLM.Core.Lora.KvAdapterOwnership.Bind(pipeline, _kvOwner, positions);
+        if (!LoraOwnershipGuardDisabled) DotLLM.Core.Lora.KvAdapterOwnership.Bind(pipeline, owner, positions);
 
         int seqLen = tokenIds.Length;
 

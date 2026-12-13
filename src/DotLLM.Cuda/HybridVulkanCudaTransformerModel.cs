@@ -400,12 +400,8 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
             _context.MakeCurrent();
             _lora.PrepareOne(cw, Config, _kernels, _stream.Handle, _cudaState);
         }
-        _kvOwner = applied;
-        try { return ForwardWindows(tokenIds, positions, kvCache, w[0], w[1]); }
-        finally { _kvOwner = null; }
+        return ForwardWindows(tokenIds, positions, kvCache, w[0], w[1], applied);   // the owner is an argument: a split host holds no adapter field
     }
-
-    private DotLLM.Core.Lora.ILoraAdapter? _kvOwner;   // the applied adapter of the forward in flight (#2359); null for the base model
 
     /// <summary>Test seam (#2359 mutant): turns the KV-cache adapter-ownership guard off.</summary>
     internal bool LoraOwnershipGuardDisabled { get; set; }
@@ -456,12 +452,12 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
     }
 
     private ITensor ForwardWindows(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache,
-        DotLLM.Core.Lora.ILoraAdapter? vulkanWindow, DotLLM.Core.Lora.ILoraAdapter? cudaWindow)
+        DotLLM.Core.Lora.ILoraAdapter? vulkanWindow, DotLLM.Core.Lora.ILoraAdapter? cudaWindow, DotLLM.Core.Lora.ILoraAdapter? owner = null)
     {
         var vulkanCudaCache = kvCache as HybridVulkanCudaKvCache;
         int seqLen = tokenIds.Length;
         // #2359: the cache holds adapter-dependent K/V on both halves: bound to the adapter that wrote it before either half touches it (position 0 rebinds).
-        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Bind(kvCache, _kvOwner, positions);
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Bind(kvCache, owner, positions);
 
         // ── PHASE 1: Vulkan (embedding + layers 0..V-1), host download ──
         using var vulkanHiddenTensor = RunVulkanPhase(tokenIds, positions, vulkanCudaCache, vulkanWindow);

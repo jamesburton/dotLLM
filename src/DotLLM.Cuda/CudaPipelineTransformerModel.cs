@@ -228,6 +228,10 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
     /// KV-cache; pass null for a cacheless prefill.
     /// </remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache)
+        => ForwardOwned(tokenIds, positions, kvCache, owner: null);
+
+    // The owner (the applied adapter, null = base) travels as an argument: a split host holds no adapter field (LoraLayerWindows caches per adapter).
+    private ITensor ForwardOwned(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache, ILoraAdapter? owner)
     {
         if (tokenIds.Length != positions.Length)
             throw new ArgumentException("tokenIds and positions must have the same length.");
@@ -238,7 +242,7 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
                 nameof(kvCache));
 
         // #2359: the pipeline cache holds adapter-dependent K/V on both stages: bound to the adapter that wrote it before either stage touches it (position 0 rebinds).
-        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Bind(pipeline, _kvOwner, positions);
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Bind(pipeline, owner, positions);
 
         int seqLen = tokenIds.Length;
 
@@ -301,12 +305,9 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
         if (w[1] is { } w1) _stage1.PrepareAdapter(w1);
         _stage0.SelectAdapter(w[0]);
         _stage1.SelectAdapter(w[1]);
-        _kvOwner = applied;
-        try { return Forward(tokenIds, positions, deviceId, kvCache); }
-        finally { _kvOwner = null; _stage0.SelectAdapter(null); _stage1.SelectAdapter(null); }
+        try { return ForwardOwned(tokenIds, positions, kvCache, applied); }
+        finally { _stage0.SelectAdapter(null); _stage1.SelectAdapter(null); }
     }
-
-    private ILoraAdapter? _kvOwner;   // the applied adapter of the forward in flight (#2359); null for the base model
 
     /// <summary>Test seam (#2359 mutant): turns the KV-cache adapter-ownership guard off.</summary>
     internal bool LoraOwnershipGuardDisabled { get; set; }

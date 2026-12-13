@@ -32,6 +32,25 @@ public sealed class VulkanDenseKvBindingTests
         body(new DenseKvBindingScenarios(model, () => model.CreateKvCache(DenseKvBindingFixture.MaxSeq), off => model.LoraOwnershipGuardDisabled = off, fx));
     }
 
+    private static void WithPipeline(Action<DenseKvBindingScenarios> body)
+    {
+        Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan loader/driver available.");
+        string? spv = FindSpvDir();
+        Skip.If(spv is null, "SPIR-V shader files not found.");
+        using var fx = new DenseKvBindingFixture();
+        using var device = VulkanDevice.Create();
+        using var pipe = VulkanPipelineTransformerModel.BuildFromPrebuiltWeights(device, device, fx.Config, fx.Weights, 1, spv!);
+        body(new DenseKvBindingScenarios(pipe, () => pipe.CreateKvCache(DenseKvBindingFixture.MaxSeq), off => pipe.LoraOwnershipGuardDisabled = off, fx));
+    }
+
+    [SkippableFact] public void Pipeline_CrossAdapterContinuation_IsRefused() => WithPipeline(s => s.CrossAdapterContinuation_IsRefused());
+    [SkippableFact] public void Pipeline_BaseAfterAdapter_IsRefused() => WithPipeline(s => s.BaseAfterAdapter_IsRefused());
+    [SkippableFact] public void Pipeline_SameOwnerContinuation_Works() => WithPipeline(s => s.SameOwnerContinuation_Works());
+    [SkippableFact] public void Pipeline_RestartAtPositionZero_Rebinds() => WithPipeline(s => s.RestartAtPositionZero_Rebinds());
+    [SkippableFact] public void Pipeline_ZeroScaleAdapter_IsTheBaseModel() => WithPipeline(s => s.ZeroScaleAdapter_IsTheBaseModel());
+    [SkippableFact] public void Pipeline_Batch_AdmitsWhole_AndSchedulerShapedBatchesPass() => WithPipeline(s => s.Batch_AdmitsWhole_AndSchedulerShapedBatchesPass());
+    [SkippableFact] public void Pipeline_Mutant_GuardRemoved_LetsTheBlendThrough() => WithPipeline(s => s.GuardRemoved_LetsTheBlendThrough());
+
     [SkippableFact] public void CrossAdapterContinuation_IsRefused() => With(s => s.CrossAdapterContinuation_IsRefused());
     [SkippableFact] public void BaseAfterAdapter_IsRefused() => With(s => s.BaseAfterAdapter_IsRefused());
     [SkippableFact] public void AdapterAfterBase_IsRefused() => With(s => s.AdapterAfterBase_IsRefused());
