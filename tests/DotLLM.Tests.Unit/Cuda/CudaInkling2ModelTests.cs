@@ -16,7 +16,7 @@ namespace DotLLM.Tests.Unit.Cuda;
 /// the CUDA model's F16 activation storage and accumulation order. Covers every layer kind end to end (local / global attention, the looped core with controllers on pass 2, dense and routed-MoE FFN of the same layer, Q8_0 and NVFP4
 /// banks), prefill, decode with a ring that WRAPS (prompt + decode well past window + chunk), chunk invariance, <c>ForwardBatch</c>, refusals, and a mutant set that must each move the output.
 /// <para>
-/// <b>Tolerances are PROVISIONAL</b> (<see cref="AbsTol"/>, <see cref="RelTol"/>, <see cref="MutantMin"/>): chosen from the precision of F16 storage, not measured; every test prints the observed maximum so the RTX 3060 run
+/// <b>Tolerances are PROVISIONAL</b> (<see cref="AbsTol"/>, <see cref="RelTol"/>, <see cref="MutantFloorBars"/>): chosen from the precision of F16 storage, not measured; every test prints the observed maximum so the RTX 3060 run
 /// can set them. <b>Not run on the dev host (no NVIDIA GPU).</b>
 /// </para>
 /// </summary>
@@ -27,7 +27,7 @@ public sealed unsafe class CudaInkling2ModelTests
     // PROVISIONAL until measured on the RTX 3060 runner: logits of the synthetic fixture are O(1); F16 activations round to 2^-11 relative per store.
     private const float AbsTol = 0.1f, RelTol = 0.05f;
     // A mutant must move the logits by at least this much (provisional; above AbsTol so a mutant cannot hide inside the parity band).
-    private const float MutantMin = 0.3f;
+    private const float MutantFloorBars = 12f;   // the bar is 4x the 3x-floor parity bound, floor = max|CUDA - CPU| of the real implementation on the same prompt (and never below AbsTol)
     // Row / chunk invariance is expected to be bit-exact (every kernel is per-token); a small bound keeps the gate meaningful if a launch-shape detail ever changes rounding.
     private const float InvariantTol = 1e-4f;
 
@@ -261,11 +261,11 @@ public sealed unsafe class CudaInkling2ModelTests
     }
 
     // ───────────────────────────── mutants ─────────────────────────────
-    // Each deliberate mistake must (1) leave the real implementation inside the parity band and (2) move the logits by more than MutantMin, so the parity tests above can fail. A surviving
+    // Each deliberate mistake must (1) leave the real implementation inside the parity band and (2) move the logits by more than MutantFloorBars x the measured floor (and AbsTol), so the parity tests above can fail. A surviving
     // mutant is a finding. Judged only on the GPU: the runner reports each as pass (killed) / fail (survived).
 
     [SkippableTheory]
-    [InlineData("TwoPasses")]
+    [InlineData("DropLastPass")]
     [InlineData("NoSink")]
     [InlineData("NoRelativeBias")]
     [InlineData("NoLogScale")]
@@ -275,14 +275,17 @@ public sealed unsafe class CudaInkling2ModelTests
     {
         var mutant = Enum.Parse<CudaInkling2Mutant>(mutantName);
         using var rig = Inkling2CudaRig.Build(chunk: 128);
-        float[] cpu = CpuRun(rig.Cpu, Long), good = rig.CudaRun(Long);
+        // The log-scale factor grows with the position (log(pos / floor)): a long context makes its absence observable.
+        int[] tokens = mutant == CudaInkling2Mutant.NoLogScale ? Long.Concat(Long[..31]).ToArray() : Long;
+        float[] cpu = CpuRun(rig.Cpu, tokens), good = rig.CudaRun(tokens);
         AssertClose(cpu, good, AbsTol, RelTol, "control (the real implementation)");
         rig.Cuda.Mutant = mutant;
-        float[] bad = rig.CudaRun(Long);
+        float[] bad = rig.CudaRun(tokens);
         rig.Cuda.Mutant = CudaInkling2Mutant.None;
         float moved = MaxDiff(good, bad);
-        _out.WriteLine($"{mutant}: moves the logits by {moved:E3} (bar {MutantMin})");
-        Assert.True(moved > MutantMin, $"{mutant} survived: it moved the logits by only {moved:E3}");
+        float floor = MaxDiff(cpu, good), bar = MathF.Max(MutantFloorBars * floor, AbsTol);
+        _out.WriteLine($"{mutant}: moves the logits by {moved:E3} (floor {floor:E3}, bar {bar:E3})");
+        Assert.True(moved > bar, $"{mutant} survived: it moved the logits by only {moved:E3}");
     }
 
     /// <summary>Unrounded in-batch conv history (the pre-#2039 behaviour) is below the parity band by design; the row-invariance gate is what kills it: the batch and sequential rows then differ.</summary>

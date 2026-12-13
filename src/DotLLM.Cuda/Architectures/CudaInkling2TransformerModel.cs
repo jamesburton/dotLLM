@@ -60,7 +60,7 @@ internal enum CudaInkling2Mutant
     /// <summary>The real behaviour.</summary>
     None,
     /// <summary>Two passes of the looped core instead of three.</summary>
-    TwoPasses,
+    DropLastPass,
     /// <summary>The per-head attention sink logit is zeroed.</summary>
     NoSink,
     /// <summary>The relative-position projection is zeroed (no relative bias).</summary>
@@ -703,7 +703,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
             int core = end - start;
             var bank = new List<int>();
             nint bankOut = 0;
-            int passCount = Mutant == CudaInkling2Mutant.TwoPasses ? Math.Min(2, passes) : passes;
+            int passCount = Mutant == CudaInkling2Mutant.DropLastPass ? Math.Max(1, passes - 1) : passes;
             for (int pass = 0; pass < passCount; pass++)
             {
                 if (pass > 0)

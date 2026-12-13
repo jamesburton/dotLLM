@@ -860,6 +860,8 @@ public sealed unsafe class CudaInkling2KernelTests
     [InlineData(true, 3, 2)]
     [InlineData(false, 70, 3)]
     [InlineData(false, 0, 2)]
+    [InlineData(true, 14, 2)]   // distances reach the bias extent (12) without wrapping the ring: the "beyond the extent" control is observable here
+    [InlineData(false, 25, 2)]  // same for the global extent (24)
     public void Attention_MatchesReference(bool local, int pos0, int T)
     {
         using var env = Env.Open();
@@ -895,7 +897,8 @@ public sealed unsafe class CudaInkling2KernelTests
         Differs("no sink", got, AttnRef(q, rel, sink, gate, kl, vl, relBias, T, pos0, nh, nkv, local, window, extent, noSink: true), Abs16, Rel16);
         Differs("no implicit zero logit", got, AttnRef(q, rel, sink, gate, kl, vl, relBias, T, pos0, nh, nkv, local, window, extent, noZero: true), Abs16, Rel16);
         Differs("no sigmoid gate", got, AttnRef(q, rel, sink, gate, kl, vl, relBias, T, pos0, nh, nkv, local, window, extent, noGate: true), Abs16, Rel16);
-        Differs("relative bias beyond the extent", got, AttnRef(q, rel, sink, gate, kl, vl, relBias, T, pos0, nh, nkv, local, window, extent, biasAll: true), Abs16, Rel16);
+        if (pos0 + T - 1 >= extent)   // the control is observable only when a key lies at or beyond the extent (the short-history cases pin the first-token edge instead)
+            Differs("relative bias beyond the extent", got, AttnRef(q, rel, sink, gate, kl, vl, relBias, T, pos0, nh, nkv, local, window, extent, biasAll: true), Abs16, Rel16);
         if (local && pos0 + T - 1 >= window)
             Differs("window ignored", got, AttnRef(q, rel, sink, gate, kl, vl, relBias, T, pos0, nh, nkv, local, ring, extent), Abs16, Rel16);
     }
