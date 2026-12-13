@@ -11,7 +11,7 @@ using DotLLM.Vulkan;
 //
 //   hybab <workload> <tokens> <reps> <arm,arm,...>
 //   workload: copy (code edit: the answer repeats the prompt), json (JSON-schema output), prose (free text)
-//   arm:      plain | mtp | mtp+forced | mtp+sam | mtp+both, optional suffixes :m<minMatch> :w<window> :r<minForcedRun>   (e.g. mtp+both:m6:w7)
+//   arm:      plain | mtp (SAM explicitly off) | mtp+def (shipped default) | mtp+forced | mtp+sam | mtp+both, optional suffixes :m<minMatch> :w<window> :r<minForcedRun>   (e.g. mtp+both:m6:w7)
 //
 // Reps alternate the arm order (A B C, then C B A ...), every arm sees the same prompt, greedy. Each line reports decode tok/s (generated tokens over
 // decode wall time), speculative drafts / accepted, the draft-source counters, and whether the token ids equal the plain arm's.
@@ -34,6 +34,10 @@ internal static class HybridAb
         {"type":"object","properties":{"store":{"type":"string"},"products":{"type":"array","minItems":6,"maxItems":6,"items":{"type":"object","properties":{"id":{"type":"integer"},"name":{"type":"string"},"category":{"type":"string"},"price":{"type":"number"},"stock":{"type":"integer"}},"required":["id","name","category","price","stock"],"additionalProperties":false}}},"required":["store","products"],"additionalProperties":false}
         """;
 
+    // New code with no source to copy from (#2294): the suffix source should find only self-repetition.
+    private const string NewCodePrompt =
+        "Write a Python class `LRUCache` with get and put methods, O(1) operations, a capacity argument, and a short docstring for every method. Then show a small usage example.\n";
+
     private const string ProsePrompt =
         "The French Revolution began in 1789 and transformed the political landscape of Europe. Key events included the storming of the Bastille, the Declaration of the Rights of Man, the Reign of Terror, and the rise of Napoleon. Explain in detail why it happened and what it changed.\n";
 
@@ -47,6 +51,7 @@ internal static class HybridAb
             "copy" => (CodePrompt, (ResponseFormat?)null),
             "json" => (JsonPrompt, new ResponseFormat.JsonSchema { Schema = JsonSchema }),
             "prose" => (ProsePrompt, null),
+            "code" => (NewCodePrompt, null),
             _ => throw new ArgumentException("workload: copy | json | prose"),
         };
         var options = new InferenceOptions { Temperature = 0f, RepetitionPenalty = 1f, MaxTokens = n, ResponseFormat = fmt };
@@ -128,6 +133,7 @@ internal static class HybridAb
             else if (p.StartsWith('r')) minRun = int.Parse(p[1..]);
         }
         bool mtp = kind != "plain";
+        bool shippedDefault = kind == "mtp+def";   // #2294: hybridDrafts null = what the shipped TextGenerator does with no options (SAM on, DOTLLM_SPEC_SAM=0 turns it off)
         HybridDraftOptions? hybrid = kind switch
         {
             "mtp+forced" => new HybridDraftOptions(Forced: true, Suffix: false, MinSuffixMatch: min, MinForcedRun: minRun, WindowTokens: window),
@@ -137,7 +143,7 @@ internal static class HybridAb
         };
         // hybridDrafts: null would read the environment; the A/B arms must not depend on it, so an explicit "off" is an options object with both sources off.
         var gen = new TextGenerator(model, tok, (cfg, size) => model.CreateKvCache(size), mtpEnabled: mtp, mtpAdaptive: false,
-            hybridDrafts: hybrid ?? new HybridDraftOptions(Forced: false, Suffix: false));
+            hybridDrafts: shippedDefault ? null : hybrid ?? new HybridDraftOptions(Forced: false, Suffix: false));
         var response = gen.Generate(prompt, options);
         planner = gen.LastDraftPlanner;
         return response;
