@@ -663,7 +663,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         _q4FixedStream = T > 1;
         _q4FixedEnd = positions[T - 1] + 1;
         if (Q4Mutation == Q4Mutant.PrepareAfterStateChange) ResetSequenceState();
-        int chunk = Q4Scratch.Prepare(T, lastTokenLogitsOnly ? 1 : T, Q4ChunkRows);
+        int chunk = Q4Scratch.Prepare(T, lastTokenLogitsOnly ? 1 : T, Q4ChunkRows, newSequence: positions[0] == 0);
         using var inUse = Q4Scratch.Use();
         using var late = CountLateAllocations();
         if (takeOver) { _lastForwardKvCache = kvCache; _f16CacheCurrentLength = 0; }
