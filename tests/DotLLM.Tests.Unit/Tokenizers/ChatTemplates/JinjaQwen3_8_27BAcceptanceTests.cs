@@ -1,4 +1,3 @@
-using System.Runtime.CompilerServices;
 using DotLLM.Tokenizers;
 using DotLLM.Tokenizers.ChatTemplates;
 using Xunit;
@@ -13,11 +12,32 @@ namespace DotLLM.Tests.Unit.Tokenizers.ChatTemplates;
 /// </summary>
 public class JinjaQwen3_8_27BAcceptanceTests
 {
-    private static string LoadFixture([CallerFilePath] string callerFilePath = "")
+    private static string LoadFixture()
     {
-        var dir = Path.GetDirectoryName(callerFilePath)!;
-        var path = Path.Combine(dir, "Fixtures", "qwen3.8-27b-chat-template.jinja");
+        var path = Path.Combine(
+            FindRepoRoot(),
+            "tests", "DotLLM.Tests.Unit", "Tokenizers", "ChatTemplates",
+            "Fixtures", "qwen3.8-27b-chat-template.jinja");
         return File.ReadAllText(path);
+    }
+
+    /* Deliberately NOT [CallerFilePath]. CI sets GITHUB_ACTIONS=true, which turns on
+       ContinuousIntegrationBuild (Directory.Build.props) and hence SourceLink's
+       DeterministicSourcePaths — every compile-time source path is rewritten to the "/_/"
+       placeholder, so a CallerFilePath-derived fixture path cannot exist at run time and the
+       test fails on CI while passing locally. Walking up from AppContext.BaseDirectory is the
+       repo's existing idiom (see Conventions/QuantFormatTests.FindRepoRoot) and is unaffected. */
+    private static string FindRepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "dotLLM.slnx")))
+                return dir.FullName;
+            dir = dir.Parent!;
+        }
+
+        throw new InvalidOperationException("repo root not found from " + AppContext.BaseDirectory);
     }
 
     [Fact]
