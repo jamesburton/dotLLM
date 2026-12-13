@@ -39,6 +39,33 @@ public sealed class GpuSpillMonitorTests
         Assert.Equal(2057 * MiB, monitor.SpilledBytes);
     }
 
+    /// <summary>
+    /// #2184: host memory page-locked on purpose (the mapped expert span of the CPU-expert layers, 16656 MiB on Qwen4-35B-A3B) shows up as shared GPU
+    /// usage as its pages lock. Declared bytes raise the baseline, before or after the first reading; a real spill on top still warns.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ExpectedSharedBytes_AreNotASpill_ButARealSpillOnTopStillWarns(bool declareBeforeBaseline)
+    {
+        long shared = 80 * MiB;
+        var warnings = new List<string>();
+        var monitor = new GpuSpillMonitor(() => shared, warnings.Add);
+        if (declareBeforeBaseline) monitor.ExcludeExpectedSharedBytes(16656 * MiB);
+        monitor.Check("load");
+        if (!declareBeforeBaseline) monitor.ExcludeExpectedSharedBytes(16656 * MiB);
+
+        shared += 16656 * MiB;                     // the registered pages lock during prefill
+        monitor.Check("prefill");
+        Assert.Empty(warnings);
+        Assert.Equal(0, monitor.SpilledBytes);
+
+        shared += 300 * MiB;                       // a real spill on top
+        monitor.Check("KV growth");
+        Assert.Single(warnings);
+        Assert.Contains("300 MiB", warnings[0]);
+    }
+
     [Fact]
     public void UnknownCounter_NeverWarns()
     {

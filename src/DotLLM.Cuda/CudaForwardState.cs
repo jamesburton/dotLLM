@@ -106,7 +106,7 @@ internal sealed class CudaForwardState : IDisposable
             long q = (long)_numHeads * _headDim, kv = (long)_numKvHeads * _headDim;
             long fp16 = 3L * _hiddenSize + 2 * q + 2 * kv + 3L * _intermediateSize
                         + Math.Max(Math.Max(q, _intermediateSize), _hiddenSize)   // GemmOutputF16
-                        + MaxLoraRank;
+                        + LoraRankCapacity;
             long bytes = fp16 * sizeof(ushort) + 2 * sizeof(int);               // + token ids / positions
             if (_f32Activations || _useFp32Residual) bytes += (long)_hiddenSize * sizeof(float);
             if (_f32Activations) bytes += (2L * _hiddenSize + 2 * q + 2 * kv + 3L * _intermediateSize) * sizeof(float);
@@ -155,9 +155,83 @@ internal sealed class CudaForwardState : IDisposable
     public nint PositionsDevice;// [maxSeqLen] int32
 
     // LoRA intermediate scratch: tmp[seqLen, rank] for the two-GEMV delta path.
-    // Sized at maxCapacity × MaxLoraRank (rank cap) in FP16.
-    internal const int MaxLoraRank = 256;
-    public nint LoraTmp;        // [seqLen, MaxLoraRank] FP16
+    // Sized at capacity x LoraRankCapacity in FP16. LoraRankCapacity starts at DefaultLoraRank and follows the staged adapter's rank: EnsureLoraRank grows it at
+    // staging, and the next EnsureCapacity regrow shrinks it back once the active rank is far below it. There is no rank cap (#2143).
+    internal const int DefaultLoraRank = 256;
+    public nint LoraTmp;        // [seqLen, LoraRankCapacity] FP16
+
+    /// <summary>Rank columns of <see cref="LoraTmp"/> (its row stride is the adapter's rank, so the buffer must hold capacity x rank halves).</summary>
+    internal int LoraRankCapacity { get; private set; } = DefaultLoraRank;
+
+    /// <summary>Rank of the adapter last staged (<see cref="EnsureLoraRank"/>); 0 before any. Bounds the shrink at the next regrow.</summary>
+    private int _activeLoraRank;
+
+    /// <summary>
+    /// The rank columns <see cref="LoraTmp"/> should hold for an adapter of <paramref name="needed"/> rank when it holds <paramref name="current"/> (#2143), with hysteresis:
+    /// grow to exactly <paramref name="needed"/> when it does not fit; shrink only when <paramref name="needed"/> (floored at <paramref name="floor"/>) is below a quarter of
+    /// <paramref name="current"/>, and then to that floored value; otherwise keep <paramref name="current"/>. Never below <paramref name="floor"/> (the default 256 columns,
+    /// 512 B per token of capacity), so alternating adapters of ordinary ranks never reallocate. Pure, so the policy is unit-testable without a GPU.
+    /// </summary>
+    /// <param name="current">Columns held now.</param>
+    /// <param name="needed">Rank of the active adapter (0 = none).</param>
+    /// <param name="floor">Smallest column count kept.</param>
+    /// <returns>The column count to hold.</returns>
+    internal static int ChooseLoraRankCapacity(int current, int needed, int floor = DefaultLoraRank)
+    {
+        if (needed > current) return needed;
+        int target = Math.Max(needed, floor);
+        return target < current / 4 ? target : current;
+    }
+
+    /// <summary>Device bytes of <see cref="LoraTmp"/> at <paramref name="capacity"/> tokens and <paramref name="rankColumns"/> columns (FP16).</summary>
+    /// <param name="capacity">Token capacity.</param>
+    /// <param name="rankColumns">Rank columns.</param>
+    /// <returns>Bytes.</returns>
+    internal static long LoraTmpBytes(int capacity, int rankColumns) => (long)capacity * rankColumns * sizeof(ushort);
+
+    /// <summary>
+    /// Makes <see cref="LoraTmp"/> hold an adapter of <paramref name="rank"/> (#2143). Called when an adapter is staged, before its factors are uploaded, never inside a
+    /// forward or a graph capture (no graph is captured while an adapter is active). A growth is admitted against free VRAM (#1848) and allocated BEFORE the old buffer is
+    /// freed, so a refusal (<see cref="Core.Configuration.DeviceMemoryAdmissionException"/>) or a failed allocation leaves the state exactly as it was (old buffer, old
+    /// capacity); only a completed swap advances <see cref="LoraRankCapacity"/>, <see cref="SequenceBytes"/> and <see cref="Generation"/>. With no sequence buffers
+    /// (capacity 0) only the active rank is recorded and <see cref="EnsureCapacity"/> sizes the buffer from it (the capacity is unchanged until then). Never shrinks here: a shrink waits for the next regrow,
+    /// which reallocates anyway.
+    /// </summary>
+    /// <param name="rank">The staged adapter's rank.</param>
+    /// <exception cref="Core.Configuration.DeviceMemoryAdmissionException">The grown scratch does not fit in free VRAM.</exception>
+    internal void EnsureLoraRank(int rank)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rank);
+        if (rank <= LoraRankCapacity) { _activeLoraRank = rank; return; }
+        if (_currentSeqLen == 0)
+        {
+            // Nothing allocated: only the active rank is recorded, and EnsureCapacity sizes capacity x rank from it (NextLoraColumns). LoraRankCapacity is NOT advanced here:
+            // no growth was admitted or allocated yet, and a staging that is then refused must leave the columns as they were (the caller clears the active rank).
+            _activeLoraRank = rank;
+            return;
+        }
+        long oldBytes = LoraTmpBytes(_currentSeqLen, LoraRankCapacity);
+        long newBytes = LoraTmpBytes(_currentSeqLen, rank);
+        // Allocated while the old buffer is still live, so nothing counts as released.
+        CudaAdmission.EnsureFits($"LoRA rank-{rank} delta scratch for {_currentSeqLen} tokens", newBytes,
+            remedies: "Use a lower-rank adapter, a shorter prompt, or free GPU memory");
+        nint grown = AllocDevice(newBytes);   // throws before any state changes
+        if (LoraTmp != 0) { CudaDriverApi.cuMemFree_v2(LoraTmp); AllocatedBytes -= oldBytes; }
+        LoraTmp = grown;
+        LoraRankCapacity = rank;
+        SequenceBytes += newBytes - oldBytes;
+        Generation++;
+        _activeLoraRank = rank;   // only after the growth succeeded: a refused adapter must not size (or refuse) the next regrow
+    }
+
+    /// <summary>
+    /// Records that the forward about to run has no adapter (#2131 review): the active rank drops to 0, so the next regrow sizes <see cref="LoraTmp"/> at the default
+    /// columns again instead of a previous large adapter's (base-only traffic gives the columns back, and a base request is never refused for an adapter's scratch).
+    /// </summary>
+    internal void NoteNoActiveAdapter() => _activeLoraRank = 0;
+
+    /// <summary>The rank of the adapter last staged successfully, 0 when the last forward had none (test seam).</summary>
+    internal int ActiveLoraRank => _activeLoraRank;
 
     private readonly bool _useFp32Residual;
     private readonly bool _f32Activations;
@@ -238,7 +312,10 @@ internal sealed class CudaForwardState : IDisposable
     /// </summary>
     /// <param name="capacity">Capacity in tokens.</param>
     /// <returns>Bytes.</returns>
-    internal long SequenceBytesAt(int capacity) => SequenceBuffers(capacity, allocate: false);
+    internal long SequenceBytesAt(int capacity) => SequenceBuffers(capacity, NextLoraColumns, allocate: false);
+
+    /// <summary>LoRA columns the next regrow allocates (#2143): <see cref="ChooseLoraRankCapacity"/> of the held columns and the active rank.</summary>
+    private int NextLoraColumns => ChooseLoraRankCapacity(LoraRankCapacity, _activeLoraRank);
 
     /// <summary>
     /// Ensures all scratch buffers are large enough for <paramref name="seqLen"/> tokens.
@@ -256,11 +333,12 @@ internal sealed class CudaForwardState : IDisposable
             return;
 
         long held = SequenceBytes;
-        int newCapacity = ChooseCapacity(seqLen, CapacityCap, SequenceBytesAt,
+        int loraColumns = NextLoraColumns;   // #2143: a regrow also drops the LoRA columns a far larger, no longer active adapter left behind
+        int newCapacity = ChooseCapacity(seqLen, CapacityCap, c => SequenceBuffers(c, loraColumns, allocate: false),
             bytes => CudaAdmission.TryFit(bytes, out _, releasedBytes: held));
         if (newCapacity < 0)
         {
-            CudaAdmission.EnsureFits($"forward scratch for a {seqLen}-token forward pass", SequenceBytesAt(seqLen),
+            CudaAdmission.EnsureFits($"forward scratch for a {seqLen}-token forward pass", SequenceBuffers(seqLen, loraColumns, allocate: false),
                 releasedBytes: held,
                 remedies: "Bound it with --prefill-chunk-size (e.g. 1024), shorten the prompt, or free GPU memory");
             newCapacity = seqLen;   // admitted on the re-check (free memory moved): exact size
@@ -268,7 +346,8 @@ internal sealed class CudaForwardState : IDisposable
 
         FreeSequenceBuffers();
         Generation++;
-        SequenceBytes = SequenceBuffers(newCapacity, allocate: true);
+        LoraRankCapacity = loraColumns;
+        SequenceBytes = SequenceBuffers(newCapacity, loraColumns, allocate: true);
         _currentSeqLen = newCapacity;
     }
 
@@ -294,7 +373,7 @@ internal sealed class CudaForwardState : IDisposable
     /// The per-token sequence buffers at <paramref name="newCapacity"/>: allocates them when <paramref name="allocate"/>, else only
     /// adds up their sizes (one list, so the admission and the allocation cannot drift apart).
     /// </summary>
-    private long SequenceBuffers(int newCapacity, bool allocate)
+    private long SequenceBuffers(int newCapacity, int loraColumns, bool allocate)
     {
         long total = 0;
         nint A(long bytes)
@@ -339,7 +418,7 @@ internal sealed class CudaForwardState : IDisposable
         nint gemmOutputF16 = A(Math.Max(maxPerLayer, maxLmHead) * half);
         nint tokenIds = A((long)newCapacity * sizeof(int));
         nint positions = A((long)newCapacity * sizeof(int));
-        nint loraTmp = A((long)newCapacity * MaxLoraRank * half);
+        nint loraTmp = A(LoraTmpBytes(newCapacity, loraColumns));
         // Only allocate the batched-MMQ prefill scratch when the dispatcher gate can actually
         // fire (issue #349/#367): at the shipped default (MmqBatchedMinSeqLen=int.MaxValue) the
         // buffer would otherwise sit allocated-but-unreadable for every model, CPU or GPU-bound,
@@ -430,6 +509,7 @@ internal sealed class CudaForwardState : IDisposable
         FreeIfNonZero(ref PositionsDevice);
         FreeIfNonZero(ref LoraTmp);
         FreeIfNonZero(ref PreQ8_1BatchedScratch);
+        AllocatedBytes -= SequenceBytes;   // AllocatedBytes is what is live (ComputeMemoryBytes), not a running total of every allocation
         SequenceBytes = 0;
     }
 

@@ -150,6 +150,14 @@ public static class Inkling2Lora
     }
 
     /// <summary>
+    /// The refusal of the recurrent-snapshot verify forward (<c>ForwardWithRecurrentSnapshots</c>, used by the DSpark / MTP decoder) on a sequence that ran with a LoRA adapter:
+    /// that forward has no adapter parameter, so it would verify drafts against the base model (#2143).
+    /// </summary>
+    public static LoraNotSupportedException SnapshotVerifyUnderAdapter(string modelName)
+        => new($"{modelName}: the recurrent-snapshot verify forward (ForwardWithRecurrentSnapshots) carries no LoRA adapter, but this sequence ran with one; " +
+               "verifying drafts there would check them against the base model. Speculative decoding under a LoRA adapter is not supported on Inkling 2: decode without speculation.");
+
+    /// <summary>
     /// Refuses, before any compute or state change, an adapter with an entry that has no hook (a non-linear tensor), is on a layer that lacks the projection (a conv projection on a local layer,
     /// a controller outside the loop core, an expert index out of range), is region-scoped, or whose factor shapes differ from the base projection. A half-applicable adapter is never run: the
     /// message names every offending site (up to eight).
@@ -159,6 +167,7 @@ public static class Inkling2Lora
     /// <param name="modelName">Model class name for the message.</param>
     public static void Validate(ILoraAdapter adapter, ModelConfig config, string modelName)
     {
+        LoraDora.RequireNone(adapter, modelName);   // first: DoRA is not additive, and nothing below (Config included) may run for one
         var entries = adapter.EnumerateWeights()
             ?? throw new LoraNotSupportedException($"{modelName} needs an enumerable LoRA adapter so every target can be validated before compute.");
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");

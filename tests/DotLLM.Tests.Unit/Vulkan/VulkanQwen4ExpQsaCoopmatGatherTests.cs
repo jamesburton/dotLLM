@@ -88,7 +88,7 @@ public sealed class VulkanQwen4ExpQsaCoopmatGatherTests
         {
             bool saved = Qwen4ExpQsaKernels.CoopmatGather;
             Qwen4ExpQsaKernels.CoopmatGather = cm;
-            try { Run(device, cmd => k.RecordAttention(cmd, bQ, bK, bV, bSel, bPart, bMs, o, 0, Q, first, heads, kvHeads, headDim, blockSize, budget, splits, true)); }
+            try { Run(device, cmd => k.RecordAttention(cmd, bQ, bK, bV, bSel, bPart, bMs, o, 0, Q, first, heads, kvHeads, headDim, blockSize, budget, splits, VulkanKvStorage.F16)); }
             finally { Qwen4ExpQsaKernels.CoopmatGather = saved; }
         }
         long before = k.CoopmatAttentionDispatches;
@@ -172,7 +172,7 @@ public sealed class VulkanQwen4ExpQsaCoopmatGatherTests
         {
             bool saved = Qwen4ExpQsaKernels.CoopmatGather;
             Qwen4ExpQsaKernels.CoopmatGather = cm;
-            try { Run(device, cmd => k.RecordAttention(cmd, bQ, bK, bV, bSel, bPart, bMs, o, 0, Q, first, heads, kvHeads, headDim, blockSize, budget, splits, true)); }
+            try { Run(device, cmd => k.RecordAttention(cmd, bQ, bK, bV, bSel, bPart, bMs, o, 0, Q, first, heads, kvHeads, headDim, blockSize, budget, splits, VulkanKvStorage.F16)); }
             finally { Qwen4ExpQsaKernels.CoopmatGather = saved; }
         }
         long before = k.CoopmatAttentionDispatches;

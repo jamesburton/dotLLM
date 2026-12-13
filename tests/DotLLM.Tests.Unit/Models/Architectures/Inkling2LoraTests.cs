@@ -65,7 +65,7 @@ public sealed class Inkling2LoraTests : IDisposable
     }
 
     // The adapter's effect on the logits must dwarf the merged-vs-runtime difference, or the oracle cannot fail.
-    private const float Tol = 2e-3f, MinEffect = 0.05f;
+    private const float Tol = 2e-3f, MinEffect = 10 * Tol;   // the effect must be 10x the parity bound (k_conv_proj moves the logits by 0.043 with the width-192 experts)
 
     private static bool IsExpertGroup(string proj, string kind) => proj.StartsWith("mlp.experts.", StringComparison.Ordinal) && proj.EndsWith(kind, StringComparison.Ordinal);
 
@@ -100,6 +100,87 @@ public sealed class Inkling2LoraTests : IDisposable
         _output.WriteLine($"{group}: adapter effect {effect:G4}, runtime-vs-merged {err:G3}");
         Assert.True(effect > MinEffect, $"{group}: the adapter must move the logits (effect {effect}); otherwise the oracle cannot fail");
         Assert.True(err < Tol, $"{group}: runtime LoRA differs from the merged-weights oracle by {err}");
+    }
+
+    /// <summary>
+    /// The grid fixture behind the Vulkan merged oracle (#2143): the base and a merged all-sites rank-70 grid adapter both store exactly in Q8_0 / BF16, a block that outgrows its anchor
+    /// is caught by the self-check, and on the CPU the grid adapter's runtime delta equals its merge like any other adapter.
+    /// </summary>
+    [Fact]
+    public void GridFixture_MergeStaysExact_TheSelfCheckCanFail_AndTheCpuHookMatchesTheMerge()
+    {
+        using var probe = new Inkling2LoraFixture(grid: true);
+        probe.AssertMergedIsExact();   // the base itself
+        using var adapter = probe.BuildGridAdapter("grid", Inkling2LoraFixture.AllSites(), 70);
+        var mfx = new Inkling2LoraFixture(grid: true);
+        mfx.Merge(adapter);
+        mfx.AssertMergedIsExact();
+        // the Vulkan suite's single-site adapters: gain 10 on every non-expert site of every layer stays exact too
+        for (int l = 0; l < Inkling2LoraFixture.NumLayers; l++)
+        {
+            var dense = Inkling2LoraFixture.SitesOf(l).Where(s => !s.Proj.StartsWith("mlp.experts.", StringComparison.Ordinal) && !s.Proj.StartsWith("controllers.", StringComparison.Ordinal)).Select(s => (l, s.Proj));
+            var ctrl = Inkling2LoraFixture.SitesOf(l).Where(s => s.Proj.StartsWith("controllers.", StringComparison.Ordinal)).Select(s => (l, s.Proj));
+            using var strong = probe.BuildGridAdapter("strong", dense, 16, nnzPerRow: 7, gain: 10);
+            using var strongCtrl = probe.BuildGridAdapter("strongc", ctrl, 5, gain: 10);
+            if (ctrl.Any()) { using var cfx = new Inkling2LoraFixture(grid: true); cfx.Merge(strongCtrl); cfx.AssertMergedIsExact(); }
+            using var sfx = new Inkling2LoraFixture(grid: true);
+            sfx.Merge(strong);
+            sfx.AssertMergedIsExact();
+        }
+        // the self-check can fail: push one element past its block's anchor (the block scale changes, the block no longer round-trips)
+        using var bad = new Inkling2LoraFixture(grid: true);
+        bad.Tensors["blk.0.attn_q.weight"].Data[1] = MathF.ScaleB(200f, -bad.GridExp["blk.0.attn_q.weight"]);
+        Assert.Throws<InvalidOperationException>(bad.AssertMergedIsExact);
+
+        var (model, _) = Load(new Inkling2LoraFixture(grid: true));
+        var (merged, _) = Load(mfx);
+        float[] a = Run(model, Prompt, adapter), o = Run(merged, Prompt, null);
+        float effect = MaxDiff(a, Run(model, Prompt, null)), err = MaxDiff(a, o);
+        _output.WriteLine($"grid all sites rank 70: effect {effect:G4}, runtime-vs-merged {err:G3}");
+        Assert.True(effect > MinEffect);
+        Assert.True(err < Tol, $"grid adapter: runtime differs from the merge by {err}");
+    }
+
+    /// <summary>DoRA is not additive: the CPU model refuses a DoRA adapter by name at admission, before any state moves, on every adapter-carrying entry point.</summary>
+    [Fact]
+    public void DoraAdapter_IsRefusedByName_BeforeAnyState()
+    {
+        var (model, _) = Load();
+        using var dora = DotLLM.Tests.Unit.Vulkan.Inkling2VulkanLoraTests.DoraAdapter();
+        var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(dora));
+        Assert.Contains("DoRA", ex.Message);
+        Assert.Contains("DoRA", Assert.Throws<LoraNotSupportedException>(() => Run(model, Prompt, dora)).Message);
+    }
+
+    /// <summary>
+    /// The NVFP4 arm of the grid fixture: the written NVFP4 expert banks decode (llama.cpp's <c>dequantize_row_nvfp4</c> port) bit-exactly to the fixture's F32 values, before and
+    /// after merging an all-expert grid adapter, and a merged value off the E2M1 integers is caught by the self-check.
+    /// </summary>
+    [Fact]
+    public unsafe void Nvfp4GridFixture_EncodesTheBanksExactly_BeforeAndAfterTheMerge()
+    {
+        using var fx = new Inkling2LoraFixture(nvfp4Experts: true);
+        using var adapter = fx.BuildGridAdapter("x", Inkling2LoraFixture.AllSites(), 5);
+        using var mfx = new Inkling2LoraFixture(nvfp4Experts: true);
+        mfx.Merge(adapter);
+        mfx.AssertMergedIsExact();
+        foreach (var f in new[] { fx, mfx })
+        {
+            using var file = GgufFile.Open(f.WriteGguf(q8: true));
+            int banks = 0;
+            foreach (var t in file.Tensors.Where(t => t.Name.EndsWith("_exps.weight", StringComparison.Ordinal)))
+            {
+                Assert.Equal(QuantizationType.NVFP4, t.QuantizationType);
+                float[] want = f.Tensors[t.Name].Data, got = new float[want.Length];
+                DotLLM.Cpu.Kernels.Dequantize.ToFloat32(file.DataBasePointer + (nint)t.DataOffset, want.Length, QuantizationType.NVFP4, got);
+                Assert.True(want.AsSpan().SequenceEqual(got), $"{t.Name} does not decode to the fixture values");
+                banks++;
+            }
+            Assert.Equal(2 * Inkling2LoraFixture.NumLayers, banks);
+        }
+        Assert.NotEqual(fx.Tensors["blk.3.ffn_down_exps.weight"].Data, mfx.Tensors["blk.3.ffn_down_exps.weight"].Data);
+        mfx.Tensors["blk.0.ffn_down_exps.weight"].Data[0] = 5 * MathF.ScaleB(1f, -4);   // 5 steps: not an E2M1 integer
+        Assert.Throws<InvalidOperationException>(mfx.AssertMergedIsExact);
     }
 
     [Fact]
@@ -356,12 +437,31 @@ public sealed class Inkling2LoraTests : IDisposable
         model.ResetSequenceState();
         using (var r = ((IModel)model).Forward(Prompt, pos, -1, null, adapter))
             Assert.True(MaxDiff(new ReadOnlySpan<float>((void*)r.DataPointer, oracle.Length).ToArray(), oracle) < Tol);
-        // The DSpark verify entry points (6 / 7 arguments) with no drafter state: the same adapted forward, not a refusal.
+        // The 6 / 7-argument (MTP-state) overloads with no drafter state: the same adapted forward, not a refusal. (The engine does not speculate under an adapter, and the
+        // decoder's actual Inkling 2 verify, ForwardWithRecurrentSnapshots, has no adapter parameter: it refuses on an adapted sequence, see below.)
         model.ResetSequenceState();
         using (var r = ((IModel)model).Forward(Prompt, pos, -1, null, adapter, (IMtpState?)null))
             Assert.True(MaxDiff(new ReadOnlySpan<float>((void*)r.DataPointer, oracle.Length).ToArray(), oracle) < Tol);
         model.ResetSequenceState();
         using (var r = ((IModel)model).Forward(Prompt, pos, -1, null, adapter, (IMtpState?)null, false))
             Assert.True(MaxDiff(new ReadOnlySpan<float>((void*)r.DataPointer, oracle.Length).ToArray(), oracle) < Tol);
+    }
+
+    /// <summary>
+    /// The recurrent-snapshot verify (what the DSpark / MTP decoder calls on Inkling 2) carries no adapter: after an adapted prefill it refuses by name instead of verifying drafts
+    /// against the base model; on a base sequence, and after a restart at position 0 without the adapter, it runs.
+    /// </summary>
+    [Fact]
+    public void SnapshotVerify_RefusesOnAnAdaptedSequence_RunsOnABaseOne()
+    {
+        var (model, _) = Load();
+        using var adapter = Inkling2LoraFixture.BuildAdapter("v", Inkling2LoraFixture.AllSites(), Rank, Alpha);
+        int[] pos = Enumerable.Range(0, Prompt.Length).ToArray();
+        model.ResetSequenceState();
+        using (((IModel)model).Forward(Prompt, pos, -1, null, adapter, (IMtpState?)null)) { }
+        var ex = Assert.Throws<LoraNotSupportedException>(() => ((IModel)model).ForwardWithRecurrentSnapshots([4], [Prompt.Length], -1, null, null));
+        Assert.Contains("ForwardWithRecurrentSnapshots", ex.Message);
+        using (((IModel)model).Forward(Prompt, pos, -1, null, null, (IMtpState?)null)) { }   // a base restart at position 0 clears it
+        using (((IModel)model).ForwardWithRecurrentSnapshots([4], [Prompt.Length], -1, null, null)) { }
     }
 }

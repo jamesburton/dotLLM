@@ -27,7 +27,24 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
     /// <inheritdoc/>
     public bool SupportsImageLora => true;
 
+    /// <summary>
+    /// The site names this host's LoRA admission accepts (#2215; routed experts as <c>mlp.experts.0.*</c> samples of the <c>mlp.experts.{j}.*</c> pattern). Admission asserts every
+    /// accepted site is one of them (<see cref="IsVulkanLoraSiteName"/>, exactly <see cref="Inkling2Lora.Classify"/> != None), and the uploader (<see cref="VulkanInkling2LoraAdapter"/>,
+    /// its own per-layer slabs) stages every entry under <see cref="LoraSiteContract"/>: nothing is skipped by name.
+    /// </summary>
+    internal static readonly string[] VulkanLoraSiteNames =
+        ["q_proj", "k_proj", "v_proj", "o_proj", "gate_attn", "attn_sink_proj", "rel_proj", "k_conv_proj", "v_conv_proj", Inkling2Lora.Router,
+         .. Inkling2Lora.ControllerKinds.SelectMany(k => Inkling2Lora.ControllerMats.Select(m => $"controllers.{k}.{m}")),
+         "mlp.experts.0.gate_proj", "mlp.experts.0.up_proj", "mlp.experts.0.down_proj"];
+
+    /// <summary>True when <paramref name="proj"/> is a site this host admits (the predicate admission uses).</summary>
+    internal static bool IsVulkanLoraSiteName(string proj) => Inkling2Lora.Classify(proj) != Inkling2Lora.SiteKind.None;
+
+    /// <summary>This host's uploader contract (#2215): every admitted site is staged by its own uploader (experts as indexed per-layer units); nothing is applied elsewhere.</summary>
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanInkling2TransformerModel));
+
     private ILoraAdapter? _loraValidated;
+    private VulkanLoraAdapter.FactorFormat _loraValidatedFormat;
     private VulkanInkling2LoraAdapter? _loraCached;
     private VulkanInkling2LoraAdapter? _lora;   // the adapter of the forward in flight
     private VulkanDevice.Buffer? _loraTmp;
@@ -49,6 +66,10 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         SwapGateUp,
         /// <summary>The image prefill runs the base model.</summary>
         DropOnImages,
+        /// <summary>Shader placement (spec constant): the expert gate / up / down delta joins BEFORE the per-expert scale instead of after it.</summary>
+        DeltaBeforeExpertScale,
+        /// <summary>Shader placement (spec constant): the expert down delta joins AFTER the routing weight (unweighted) instead of before it.</summary>
+        DownDeltaAfterRoutingWeight,
     }
 
     internal LoraMutantVk LoraMut { get; set; }
@@ -61,14 +82,11 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
 
     private static bool? s_tmpBf16Env;
     private bool Tmp16 => (_loraCached?.Format ?? VulkanLoraAdapter.FactorFormat.F16) != VulkanLoraAdapter.FactorFormat.F32
-                          && (LoraTmpBf16Override ?? (s_tmpBf16Env ??= ParseTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"))));
+                          && (LoraTmpBf16Override ?? (s_tmpBf16Env ??= VulkanQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"))));
     private string TmpName => Tmp16 ? "_t16" : "";
     private string TmpKey => Tmp16 ? "|t16" : "";
     private long TmpElemBytes => Tmp16 ? sizeof(ushort) : sizeof(float);
 
-    private static bool ParseTmpEnv(string? v) => string.IsNullOrWhiteSpace(v) || v.Equals("bf16", StringComparison.OrdinalIgnoreCase) ? true
-        : v.Equals("f32", StringComparison.OrdinalIgnoreCase) ? false
-        : throw new ArgumentException($"DOTLLM_LORA_TMP='{v}' is not one of f32, bf16.");
     internal string? LoraMutSite { get; set; }
 
     /// <summary>Test seam: the factor storage format of the next adapter upload (null = <c>DOTLLM_VK_LORA_FACTORS</c>, F16 by default).</summary>
@@ -83,11 +101,28 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
 
     /// <inheritdoc/>
     /// <remarks>Whole-adapter admission before any device work (<see cref="Inkling2Lora.Validate"/>); there is no rank or site-count limit.</remarks>
+    /// <remarks>
+    /// Also admits what the upload would otherwise only discover at the first forward (#2143), each as <see cref="LoraNotSupportedException"/>: a bad <c>DOTLLM_VK_LORA_FACTORS</c> /
+    /// <c>DOTLLM_LORA_TMP</c>, a factor value outside the F16 storage range, a layer slab over the device's storage-buffer range (<see cref="VulkanInkling2LoraAdapter.Admit"/>).
+    /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        if (ReferenceEquals(adapter, _loraValidated)) return;
+        LoraDora.RequireNone(adapter, nameof(VulkanInkling2TransformerModel));   // first, before the cache: DoRA is not additive
+        VulkanLoraAdapter.FactorFormat format;
+        try
+        {
+            format = FactorFormatOverride ?? VulkanLoraAdapter.FormatFromEnvironment();
+            if (format != VulkanLoraAdapter.FactorFormat.F32 && LoraTmpBf16Override is null) s_tmpBf16Env ??= VulkanQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"));
+        }
+        catch (ArgumentException e) { throw new LoraNotSupportedException($"LoRA '{adapter.Name}': {e.Message}"); }
+        if (ReferenceEquals(adapter, _loraValidated) && format == _loraValidatedFormat) return;
         Inkling2Lora.Validate(adapter, Config, nameof(VulkanInkling2TransformerModel));
+        foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)
+            if (!IsVulkanLoraSiteName(proj))   // #2215: an admitted site must be a declared site name (the uploader contract test relies on it)
+                throw new InvalidOperationException($"{nameof(VulkanInkling2TransformerModel)} admitted LoRA site '{proj}', which is missing from {nameof(VulkanLoraSiteNames)}.");
+        VulkanInkling2LoraAdapter.Admit(adapter, format, _nPhys, VulkanInkling2LoraAdapter.SlabRange(_device));
         _loraValidated = adapter;
+        _loraValidatedFormat = format;
     }
 
     /// <inheritdoc/>
@@ -118,23 +153,25 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
     private void BeginLora(ILoraAdapter adapter)
     {
         RequireAdapterAcceptable(adapter);
-        var wanted = FactorFormatOverride ?? VulkanLoraAdapter.FormatFromEnvironment();
+        var wanted = _loraValidatedFormat;   // admitted (and parsed) by RequireAdapterAcceptable just above
         if (!ReferenceEquals(_loraCached?.Source, adapter) || _loraCached!.Format != wanted)
         {
             // A forward is synchronous (the submission is waited on before it returns), so nothing in flight still reads the previous adapter's buffers.
-            _loraCached?.Dispose();
+            if (_loraCached is { } old) { _deviceBytes -= old.DeviceBytes; old.Dispose(); }
             _loraCached = null;
             foreach (var k in _kernels.Values)
                 if (k.Name.StartsWith("inkling2_lora_", StringComparison.Ordinal)) k.InvalidateDescriptorCache();   // a recycled buffer handle must not bind a stale set
             _loraCached = VulkanInkling2LoraAdapter.Upload(_device, adapter, wanted, _nPhys, _experts);
+            _deviceBytes += _loraCached.DeviceBytes;
         }
         var vk = _loraCached!;
         long rows = (long)_chunk * Math.Max(1, _topk);
         long need = rows * vk.Rank * TmpElemBytes;   // bytes: the element size follows the tmp mode
         if (_loraTmp is null || _loraTmpElems < need)
         {
-            _loraTmp?.Dispose();
+            if (_loraTmp is { } oldTmp) { _deviceBytes -= oldTmp.Size; oldTmp.Dispose(); }
             _loraTmp = _device.AllocateDeviceLocal(Math.Max(16, need));
+            _deviceBytes += _loraTmp.Size;
             _loraTmpElems = need;
             foreach (var k in _kernels.Values)
                 if (k.Name.StartsWith("inkling2_lora_", StringComparison.Ordinal)) k.InvalidateDescriptorCache();

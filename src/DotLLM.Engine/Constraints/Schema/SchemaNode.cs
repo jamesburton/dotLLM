@@ -81,6 +81,14 @@ internal readonly record struct SchemaNode
     /// </summary>
     public int EnumTrieIndex { get; init; }
 
+    /// <summary>
+    /// Index into <see cref="CompiledSchema.PropertyTries"/> of a trie over the raw JSON text of the
+    /// non-string scalar members of <c>enum</c>/<c>const</c> (numbers, <c>true</c>, <c>false</c>,
+    /// <c>null</c>), or -1 if there are none. Lets the tracker pin <c>{"const":42}</c> to <c>42</c>
+    /// rather than any integer (#2320).
+    /// </summary>
+    public int LiteralTrieIndex { get; init; }
+
     /// <summary>For String: JSON-Schema <c>maxLength</c> (max content chars), or -1 if unset.</summary>
     public int MaxLength { get; init; }
 
@@ -96,6 +104,7 @@ internal readonly record struct SchemaNode
         ItemsNodeIndex = -1,
         PropertyTrieIndex = -1,
         EnumTrieIndex = -1,
+        LiteralTrieIndex = -1,
         MaxLength = -1,
         MinLength = -1,
     };

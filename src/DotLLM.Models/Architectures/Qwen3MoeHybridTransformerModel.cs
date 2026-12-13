@@ -27,6 +27,10 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
     /// <summary>Applies a runtime LoRA adapter (#2108, #2121): routed experts, GDN, attention and the shared expert (<see cref="Qwen3MoeHybridLora"/>); an entry with no hook is refused whole (<see cref="RequireAdapterAcceptable"/>).</summary>
     public bool SupportsRuntimeLora => true;
 
+    /// <inheritdoc/>
+    /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
+    public bool SupportsSpeculativeVerifyWithAdapter => true;
+
     private const int Q8_0BlockBytes = QuantFormat.Q8_0BlockBytes;
     private const int Q8_0GroupSize = QuantFormat.LegacyGroupSize;
 
@@ -1011,6 +1015,7 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _validatedAdapter)) return;
+        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(Qwen3MoeHybridTransformerModel));   // #2171
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(Qwen3MoeHybridTransformerModel));
         var moe = Config.Moe!;
         Qwen3MoeHybridLora.RequireFit(adapter, nameof(Qwen3MoeHybridTransformerModel), Config.NumLayers, Config.HiddenSize,
@@ -1587,11 +1592,9 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
     /// <para>
     /// The single-request <see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, ILoraAdapter?)"/>
     /// overload now supports per-expert MoE LoRA (see its remarks for scope), but batched
-    /// dispatch through this method still rejects adapter-bearing requests up-front — same
-    /// shape as the Vulkan host's override. Wiring <see cref="SequenceForwardRequest.Adapter"/>
-    /// through the per-seq loop below is straightforward (each iteration could call the
-    /// 5-arg adapter overload) but is left for a follow-up so this change stays scoped to
-    /// the single-Forward MoE call-site fix. Per-seq fusion across the GDN scan + MoE
+    /// dispatch through this method applies each request's own <see cref="SequenceForwardRequest.Adapter"/>
+    /// (#2143; it used to refuse one): every adapter is validated before any compute and the
+    /// loop below sets it around that request's forward only. Per-seq fusion across the GDN scan + MoE
     /// routing is not viable (the scan is per-token recurrent and the MoE routing mask is
     /// per-token); this override simply loops Forward, trading the per-iter
     /// dispatch-overhead amortisation for correctness.
@@ -1603,13 +1606,10 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
 
+        // #2143: each request runs with its OWN adapter (or none): validated for every request before any compute, applied around that
+        // request's forward only, so a mixed batch (adapter A, adapter B, none) never lets one request's adapter reach another.
         for (int i = 0; i < requests.Count; i++)
-        {
-            if (requests[i].Adapter is not null)
-                throw new LoraNotSupportedException(
-                    "Qwen3MoeHybridTransformerModel.ForwardBatch (the packed batch) does not apply LoRA adapters; " +
-                    "the single-request Forward applies runtime LoRA (experts, GDN, attention, shared expert). Run an adapter request through Forward.");
-        }
+            if (requests[i].Adapter is { } a) ValidateAdapterSites(a);
 
         DotLLM.Core.Diagnostics.AbortableTapKvGuard.RefuseAbortableBatch(_taps.Current);
         var results = new ITensor[requests.Count];
@@ -1620,8 +1620,13 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
             {
                 var r = requests[i];
                 _tapSeqId = i;
-                results[i] = ForwardCore(r.TokenIds.Span, ReadOnlySpan<float>.Empty, r.Positions.Span, deviceId, r.KvCache, r.GdnState,
-                firstLayer: 0, layerCount: _layers.Length, hiddenOut: Span<float>.Empty, null, r.LastTokenLogitsOnly)!;
+                _currentAdapter = r.Adapter;
+                try
+                {
+                    results[i] = ForwardCore(r.TokenIds.Span, ReadOnlySpan<float>.Empty, r.Positions.Span, deviceId, r.KvCache, r.GdnState,
+                        firstLayer: 0, layerCount: _layers.Length, hiddenOut: Span<float>.Empty, null, r.LastTokenLogitsOnly)!;
+                }
+                finally { _currentAdapter = null; }
                 done++;
             }
         }

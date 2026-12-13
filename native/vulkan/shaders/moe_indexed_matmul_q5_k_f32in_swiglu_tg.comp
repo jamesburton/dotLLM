@@ -1,0 +1,136 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot     : require
+#extension GL_EXT_control_flow_attributes    : require
+// MoE INDEXED Q5_K down GEMV on an F32 activation, TOKEN-GROUPED, SwiGLU fused into the activation read (#2239 D4). 2..8-row (MTP verify) steps.
+//
+//   y[n, m] = sum_k dequant(bank[indices[n], m, k]) * ( silu(gate[n, k]) * up[n, k] )        (NOT routing-weighted: the multi-row combine applies the weight)
+//
+// = moe_indexed_matmul_q5_k_f32in_swiglu.comp (the one-row D1 kernel: F32 activation, K < 2048 on AMD) crossed with the grouping of
+// moe_indexed_matmul_q5_k_mmvq_tg.comp: the workgroup of the FIRST expanded row selecting an expert (the leader, found with a 2x32-lane ballot over
+// the <= 64 expert ids) decodes each Q5_K block of the expert once and dots it with the activation rows of EVERY expanded row selecting that expert
+// (up to MAXT per pass; more are served by further passes). The other rows' workgroups exit after the ballot.
+// Per-row arithmetic and accumulation order are D1's exactly (same lane layout, same per-block expression, same subgroupAdd), so a row's value does not
+// depend on which other rows share its expert. Requires M % NR == 0, K % 256 == 0, N <= 64, and the workgroup to be ONE subgroup (wave32).
+// Dispatch: (M / NR, N).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint NR = 2u;
+layout(constant_id = 1) const uint MAXT = 8u;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufBank { uvec4 bank[]; };       // Q5_K blob, 16-byte indexable (176 = 11 x 16)
+layout(set = 0, binding = 1, std430) readonly  buffer BufGate { vec4  gate[]; };       // [N * K / 4]
+layout(set = 0, binding = 2, std430) readonly  buffer BufUp   { vec4  up[]; };         // [N * K / 4]
+layout(set = 0, binding = 3, std430) readonly  buffer BufIdx  { int   indices[]; };    // [N]
+layout(set = 0, binding = 4, std430) writeonly buffer BufY    { float y[]; };          // [N * M]
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint K;             // multiple of 256
+    uint N;             // expanded rows (seqLen * topK), <= 64
+    uint numExperts;
+    uint blocksPerRow;  // K / 256
+} pc;
+
+const uint BLOCK_V4 = 11u;   // 176 bytes = 11 uvec4: [0] d, dmin, scales[0..11]; [1,2] qh; [3..10] qs
+
+vec4 swiglu(vec4 g, vec4 u) {
+    // the exact expression order of swiglu_f32.comp: g * sig * u
+    vec4 sig = vec4(1.0) / (vec4(1.0) + exp(-g));
+    return g * sig * u;
+}
+
+uint sbyte(uvec3 sw, uint i) { return (sw[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu; }
+
+uvec2 scaleMin(uvec3 sw, uint j) {
+    if (j < 4u)
+        return uvec2(sbyte(sw, j) & 63u, sbyte(sw, j + 4u) & 63u);
+    uint lo = sbyte(sw, j + 4u);
+    return uvec2((lo & 0xFu) | ((sbyte(sw, j - 4u) >> 6u) << 4u), (lo >> 4u) | ((sbyte(sw, j) >> 6u) << 4u));
+}
+
+void main() {
+    uint m0 = gl_WorkGroupID.x * NR;
+    uint n  = gl_WorkGroupID.y;
+    if (m0 >= pc.M || n >= pc.N) return;
+    int expertI = indices[n];
+    uint expert = uint(expertI);
+    if (expert >= pc.numExperts) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    // Leader test + member list: lane l looks at rows l and 32 + l.
+    uint s0 = lane, s1 = lane + 32u;
+    bool hit0 = s0 < pc.N && indices[s0] == expertI;
+    bool hit1 = s1 < pc.N && indices[s1] == expertI;
+    uint mask0 = subgroupBallot(hit0).x;
+    uint mask1 = subgroupBallot(hit1).x;
+    uint below0 = n >= 32u ? mask0 : (mask0 & ((1u << n) - 1u));
+    uint below1 = n >= 32u ? (mask1 & ((1u << (n - 32u)) - 1u)) : 0u;
+    if ((below0 | below1) != 0u) return;
+
+    uint p = lane >> 3u;
+    uint g = lane & 7u;
+    uint j0 = p * 2u;
+    uint j1 = j0 + 1u;
+    uint rowWords = pc.blocksPerRow * BLOCK_V4;
+    uint rowBase0 = (expert * pc.M + m0) * rowWords;
+    uvec4 sh = uvec4(0u, 8u, 16u, 24u);
+
+    uint rem0 = mask0, rem1 = mask1;
+    while ((rem0 | rem1) != 0u) {
+        uint rows[MAXT];
+        uint cnt = 0u;
+        [[unroll]] for (uint t = 0u; t < MAXT; ++t) {
+            rows[t] = 0u;
+            if (rem0 != 0u) { uint b = uint(findLSB(rem0)); rows[t] = b; rem0 &= rem0 - 1u; cnt = t + 1u; }
+            else if (rem1 != 0u) { uint b = uint(findLSB(rem1)); rows[t] = 32u + b; rem1 &= rem1 - 1u; cnt = t + 1u; }
+        }
+
+        float acc[MAXT][NR];
+        [[unroll]] for (uint t = 0u; t < MAXT; ++t)
+            [[unroll]] for (uint r = 0u; r < NR; ++r) acc[t][r] = 0.0;
+
+        for (uint b = 0u; b < pc.blocksPerRow; b++) {
+            vec4 q0[NR], q1[NR];
+            float c0[NR], c1[NR], n0[NR], n1[NR];
+            [[unroll]] for (uint r = 0u; r < NR; ++r) {
+                uint wb = rowBase0 + r * rowWords + b * BLOCK_V4;
+                uvec4 hd = bank[wb];
+                vec2 dm = unpackHalf2x16(hd.x);
+                uvec3 sw = hd.yzw;
+                uint qh4 = bank[wb + 1u + (g >> 2u)][g & 3u];
+                uint qs4 = bank[wb + 3u + (lane >> 2u)][lane & 3u];
+                uvec2 sm0 = scaleMin(sw, j0);
+                uvec2 sm1 = scaleMin(sw, j1);
+                q0[r] = vec4(((uvec4(qs4) >> sh) & 15u)         | (((uvec4(qh4) >> (sh + j0)) & 1u) << 4u));
+                q1[r] = vec4((((uvec4(qs4) >> sh) >> 4u) & 15u) | (((uvec4(qh4) >> (sh + j1)) & 1u) << 4u));
+                c0[r] = dm.x * float(sm0.x); n0[r] = dm.y * float(sm0.y);
+                c1[r] = dm.x * float(sm1.x); n1[r] = dm.y * float(sm1.y);
+            }
+            [[unroll]] for (uint t = 0u; t < MAXT; ++t) {
+                if (t < cnt) {
+                    uint xi = rows[t] * (pc.K >> 2u) + g + b * 64u;
+                    vec4 a0 = swiglu(gate[xi + j0 * 8u], up[xi + j0 * 8u]);
+                    vec4 a1 = swiglu(gate[xi + j1 * 8u], up[xi + j1 * 8u]);
+                    float sx0 = a0.x + a0.y + a0.z + a0.w;
+                    float sx1 = a1.x + a1.y + a1.z + a1.w;
+                    [[unroll]] for (uint r = 0u; r < NR; ++r) {
+                        acc[t][r] += c0[r] * dot(q0[r], a0) - n0[r] * sx0;
+                        acc[t][r] += c1[r] * dot(q1[r], a1) - n1[r] * sx1;
+                    }
+                }
+            }
+        }
+
+        [[unroll]] for (uint t = 0u; t < MAXT; ++t) {
+            if (t < cnt) {
+                [[unroll]] for (uint r = 0u; r < NR; ++r) {
+                    float total = subgroupAdd(acc[t][r]);
+                    if (subgroupElect())
+                        y[rows[t] * pc.M + m0 + r] = total;
+                }
+            }
+        }
+    }
+}

@@ -141,6 +141,15 @@ internal static class TiktokenPreTokenizer
     ];
 
     /// <summary>
+    /// True when llama.cpp sets <c>ignore_merges</c> for this pre-tokenizer type: a pre-token that is itself a
+    /// whole vocabulary entry is emitted as that single token instead of being run through the merge table
+    /// (the merge table need not reproduce every whole-word vocab entry). Currently wired for <c>qwen4</c> only
+    /// (llama.cpp 74e7f446); llama.cpp also sets it for glm4/glm5/inkling2/llama3-family types, which dotLLM
+    /// has not yet moved onto this mechanism.
+    /// </summary>
+    internal static bool IgnoresMerges(string? preType) => preType is "qwen4";
+
+    /// <summary>
     /// Returns the ordered pre-tokenization regex pipeline for the given GGUF
     /// <c>tokenizer.ggml.pre</c> type. Mirrors llama.cpp's <c>llama_vocab</c> policy
     /// (issue #373): an <b>absent</b> type falls back to the GPT-2 default pipeline
@@ -182,7 +191,8 @@ internal static class TiktokenPreTokenizer
         // STABLELM2 / HUNYUAN / SOLAR_OPEN the same regex block by case fall-through.
         "qwen2" or "deepseek-r1-qwen" or "kormo" or "f2llmv2" or "megrez"
             or "stablelm2" or "hunyuan" or "solar-open" => Qwen2Pipeline,
-        "qwen35" => Qwen35Pipeline,
+        // "qwen4" (Qwen4-35B-A3B, llama.cpp 74e7f446) is the same QWEN35 regex but with ignore_merges (see IgnoresMerges).
+        "qwen35" or "qwen4" => Qwen35Pipeline,
         // Inkling 2 (llama.cpp routes "inkling2" to GPT4O with ignore_merges = true and no BOS; #2026).
         "gpt-4o" or "llama4" or "inkling2" => Gpt4oPipeline,
         "tekken" => TekkenPipeline,

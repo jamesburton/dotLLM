@@ -50,7 +50,7 @@ namespace DotLLM.Models.Architectures;
 /// bf16 / quantized path is a future stage.
 /// </para>
 /// </remarks>
-public sealed unsafe class Mamba3TransformerModel : IModel
+public sealed unsafe partial class Mamba3TransformerModel : IModel
 {
     private readonly Mamba3Weights _weights;
     private readonly Mamba3Config _m3;
@@ -225,6 +225,7 @@ public sealed unsafe class Mamba3TransformerModel : IModel
                 $"Mamba3State cum_angle layout mismatch: state has {state.CumAngleElementsPerLayer} "
                 + $"elements/layer, model expects {expectedCum}.", nameof(state));
 
+        state.AdapterBinding.Bind(_lora, nameof(Mamba3State));   // a state advanced under one adapter (or the base model) is never continued by another (#2143)
         return ForwardCore(tokenIds, positions, deviceId, state);
     }
 
@@ -299,15 +300,6 @@ public sealed unsafe class Mamba3TransformerModel : IModel
         ArgumentNullException.ThrowIfNull(requests);
         if (requests.Count == 0) return Array.Empty<ITensor>();
 
-        // Reject LoRA adapters — no Mamba-3 LoRA path today.
-        for (int i = 0; i < requests.Count; i++)
-        {
-            if (requests[i].Adapter is not null)
-                throw new NotSupportedException(
-                    "Mamba3TransformerModel.ForwardBatch does not support LoRA adapters " +
-                    "(no Mamba-3 LoRA path today). Re-issue the request without an adapter.");
-        }
-
         if (requests.Count >= 2)
         {
             for (int i = 0; i < requests.Count; i++)
@@ -320,11 +312,24 @@ public sealed unsafe class Mamba3TransformerModel : IModel
             }
         }
 
+        AdmitBatch(requests);   // #2164 review: every adapter, state type and state binding admitted before ANY request runs
+
         var results = new ITensor[requests.Count];
-        for (int i = 0; i < requests.Count; i++)
+        int done = 0;
+        try
         {
-            var r = requests[i];
-            results[i] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.MambaState);
+            for (; done < requests.Count; done++)
+            {
+                var r = requests[done];
+                results[done] = r.Adapter is null
+                    ? Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.MambaState)
+                    : ForwardWithAdapter(r.TokenIds.Span, r.Positions.Span, deviceId, r.MambaState, r.Adapter);
+            }
+        }
+        catch
+        {
+            for (int i = 0; i < done; i++) results[i].Dispose();   // an unexpected failure mid-batch never leaks the finished requests' tensors
+            throw;
         }
         return results;
     }
@@ -455,7 +460,8 @@ public sealed unsafe class Mamba3TransformerModel : IModel
                     numRopeAngles: numRopeAngles,
                     mimoRank: mimoRank,
                     aFloor: aFloor,
-                    normEps: eps);
+                    normEps: eps,
+                    lora: LoraHook(layer));
             }
             else
             {
@@ -484,7 +490,8 @@ public sealed unsafe class Mamba3TransformerModel : IModel
                     numBcHeads: numBcHeads,
                     numRopeAngles: numRopeAngles,
                     aFloor: aFloor,
-                    normEps: eps);
+                    normEps: eps,
+                    lora: LoraHook(layer));
             }
 
             // Residual add: hidden = residual + blockOut (per token).

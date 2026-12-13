@@ -152,8 +152,21 @@ void rowDot(uint row, uint K, uint lane, uint colBase, uint colLimit) {
         }
     }
 }
+#elif defined(WT_F32)
+// Row-major F32 (TEST-ONLY, #2166): the merged-weights LoRA oracle stores an adapted projection as F32 so the oracle carries W + scale A B exactly.
+// Never selected by the shipped loader (OlalaVulkanOptions.AllowF32Weights is a test switch; precision rule 1 forbids F32 weight storage in production).
+void rowDot(uint row, uint K, uint lane, uint colBase, uint colLimit) {
+    uint rowWord = row * K;
+    for (uint k = lane; k < K; k += WG_SIZE) {
+        float w = uintBitsToFloat(weight[rowWord + k]);
+        [[unroll]] for (uint cc = 0u; cc < NCOL; ++cc) {
+            uint col = min(colBase + cc, colLimit);
+            gAcc[cc] = fma(w, xAt(col, k), gAcc[cc]);
+        }
+    }
+}
 #else
-#error "define WT_Q8_0, WT_Q6_K or WT_BF16"
+#error "define WT_Q8_0, WT_Q6_K, WT_BF16 or WT_F32"
 #endif
 
 // Workgroup sum of one value per lane (subgroup add + shared pass); the result is valid in lane 0 only.
