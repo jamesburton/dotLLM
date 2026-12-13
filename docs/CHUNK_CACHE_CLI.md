@@ -63,7 +63,7 @@ Every option's help follows one rule: `Text. Values: valid values or range with 
 
 - Text output goes to stdout (nothing but the JSON document under `--json`); progress and warnings go to stderr.
 - `--json` prints one JSON object on stdout (snake_case). Under `--json` an error is `{"error": {"code", "message", "exit_code"}}` with a non-zero exit;
-  codes include `usage`, `strict`, `store_busy`, `store_owned`, `ledger_unreadable`, `server_error`, `server_unreachable`, `symbol_not_found`, `error`, `internal`.
+  codes include `usage`, `strict`, `store_busy`, `store_owned`, `ledger_unreadable`, `server_error`, `server_unreachable`, `chunker_unsupported`, `symbol_not_found`, `error`, `internal`.
   Schemas of each verb's output (`build.json`, `select.json`, `status.json`, `list.json`, `evict.json`, `prewarm.json`, `explain.json`, `error.json`) live under
   `tests/DotLLM.Tests.Unit/ChunkCache/Fixtures/v1/schemas/`; `--help` lists every field.
 
@@ -72,7 +72,7 @@ Exit codes:
 | Code | Meaning |
 |---|---|
 | `0` | ok |
-| `1` | error: I/O, a busy store lock, a store owned by a server or another writer, a model that cannot be loaded, a symbol not found, an unreadable index or ledger, a server error, an unreachable server |
+| `1` | error: I/O, a busy store lock, a store owned by a server or another writer, a model that cannot be loaded, a symbol not found, an unreadable index or ledger, a server error, an unreachable server, a server that does not list the chunker (`chunker_unsupported`) |
 | `2` | usage: unknown verb or option, a missing or bad value, options that contradict each other |
 | `3` | strict failure: `build --strict` (skipped projects, load failures, excluded files); `status --strict` (not up to date, or the ledger is unreadable) |
 
@@ -143,6 +143,14 @@ chunkcache build --model M.gguf --store ./store --solution My.sln --configuratio
 
 With `--server` the index is named by the server's `model.id` and the first 8 digits of its `model.producer`; the local GGUF must compute the same producer
 or the build stops (exit 1).
+
+The server also decides which chunkers may go on the wire. Every `--server` verb that names a chunker (`build`, `select`, `status`, and `prewarm` with a
+tree selection; the MCP tools `chunkcache_build` and `chunkcache_prewarm` run the same code) reads `wire_chunkers` from `GET /v1/chunk-cache` and refuses a
+wire chunker (`symbol-512`, `lines-512`) that the server does not list: exit 1, code `chunker_unsupported`, before anything is queued or written. Chunkers that
+are not wire-eligible at all (`fixed-512`, `symbol-64`: `build --lab`, local reads) are not judged by the server's list, because nothing of them goes on the
+wire. A server that sends no `wire_chunkers` (older than the `lines-512` allow-list entry; the field has been in every dotLLM response since) is assumed to
+accept `symbol-512` only: the original chunker passes, and `lines-512` is refused with a message that says the field is missing. Refusing is the safe side
+here (an unlisted chunker would be rejected by the server anyway, after the CLI had indexed and cut the whole tree); upgrade the server to use `lines-512`.
 
 ### select
 

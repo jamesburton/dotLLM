@@ -127,7 +127,7 @@ internal static class HelpWriter
     public static IReadOnlyList<(int Code, string Meaning)> ExitCodeLines { get; } =
     [
         (ExitCodes.Ok, "ok"),
-        (ExitCodes.Error, "runtime error: I/O, a busy store lock, a store owned by a server or another writer, a model that cannot be loaded, a symbol not found, an unreadable index or ledger, a server error or an unreachable server"),
+        (ExitCodes.Error, "runtime error: I/O, a busy store lock, a store owned by a server or another writer, a model that cannot be loaded, a symbol not found, an unreadable index or ledger, a server error, an unreachable server or a server that does not list the chunker (chunker_unsupported)"),
         (ExitCodes.Usage, "usage error: unknown verb or option, a missing or malformed value, options that contradict each other"),
     ];
 

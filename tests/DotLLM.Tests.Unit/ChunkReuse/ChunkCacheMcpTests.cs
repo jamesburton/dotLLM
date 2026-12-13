@@ -237,6 +237,40 @@ public sealed class ChunkCacheMcpTests : IClassFixture<ChunkCacheCliTests.Fixtur
     }
 
     [Fact]
+    public async Task Prewarm_AndBuild_RefuseAChunkerTheServerDoesNotList_AsAToolError()
+    {
+        string tree = NewTree();
+        string store = NewDir("store");
+        using ModelHandle model = OpenModel();
+        string treeJson = JsonSerializer.Serialize(tree);
+        // A server that lists symbol-512 only (the wire_chunkers field of its capabilities); the fixture's own list has both.
+        FakeServer SymbolOnly() => new(s =>
+        {
+            if (s is not { Method: "GET", Path: "/v1/chunk-cache" }) return (HttpStatusCode.NotFound, "{}");
+            JsonObject caps = JsonNode.Parse(CapsJson(model))!.AsObject();
+            caps["wire_chunkers"] = new JsonArray("symbol-512");
+            return (HttpStatusCode.OK, caps.ToJsonString());
+        });
+        var fake = SymbolOnly();
+        await using McpWire wire = await McpWire.StartAsync(["--model", _fx.ModelA, "--server", FakeUrl, "--store", store], fake);
+
+        JsonElement prewarm = await wire.CallToolAsync("chunkcache_prewarm", $$$"""{"select": {"path": {{{treeJson}}}, "paths": ["src/Calc.cs"], "chunker": "lines-512"}}""");
+        Assert.True(IsError(prewarm), prewarm.ToString());
+        Assert.Contains("lines-512", ErrorText(prewarm), StringComparison.Ordinal);
+        JsonElement build = await wire.CallToolAsync("chunkcache_build", $$"""{"path": {{treeJson}}, "chunker": "lines-512", "encode": true}""");
+        Assert.True(IsError(build), build.ToString());
+        Assert.Contains("lines-512", ErrorText(build), StringComparison.Ordinal);
+        Assert.All(fake.Requests, r => Assert.Equal("GET", r.Method)); // nothing was queued
+        Assert.Empty(Directory.EnumerateFileSystemEntries(store));
+
+        // Control: the server's own list (symbol-512 and lines-512) accepts the same prewarm call.
+        var both = PrewarmingServer(model);
+        await using McpWire wire2 = await McpWire.StartAsync(["--model", _fx.ModelA, "--server", FakeUrl], both);
+        JsonElement ok = await wire2.CallToolAsync("chunkcache_prewarm", $$$"""{"select": {"path": {{{treeJson}}}, "paths": ["src/Calc.cs"], "chunker": "lines-512"}}""");
+        Assert.False(IsError(ok), ok.ToString());
+    }
+
+    [Fact]
     public async Task Build_EncodeWithoutAServer_IsAToolError_AndWritesNothing()
     {
         string tree = NewTree();

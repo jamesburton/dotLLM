@@ -126,6 +126,10 @@ internal static class ChunkCacheCli
         {
             return Fail(ExitCodes.Error, "store_busy", $"error: store busy: {ex.Message}", ex);
         }
+        catch (ChunkerUnsupportedException ex)
+        {
+            return Fail(ExitCodes.Error, "chunker_unsupported", $"error: {ex.Message}", ex);
+        }
         catch (StoreOwnedException ex)
         {
             return Fail(ExitCodes.Error, "store_owned", $"error: {ex.Message}", ex);

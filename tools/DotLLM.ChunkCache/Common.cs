@@ -35,6 +35,7 @@ internal static class Common
         try
         {
             ServerIdentity identity = conn.GetIdentityAsync().GetAwaiter().GetResult();
+            identity.RequireWireChunker(ChunkerName(args), conn.BaseUrl); // before the model adopts it or anything is read or written
             model.AdoptServerIdentity(identity, conn.BaseUrl);
             conn.Identity = identity;
             ctx.Info($"server {conn.BaseUrl}: model {ModelHandle.Short(identity.ModelId!)}, producer {ModelHandle.Short(identity.Producer!)}");

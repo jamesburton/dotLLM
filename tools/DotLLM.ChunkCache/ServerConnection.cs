@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using DotLLM.ChunkCache.Client;
+using DotLLM.ChunkReuse.CodeCorpus;
 
 namespace DotLLM.ChunkCache;
 
@@ -13,8 +14,32 @@ namespace DotLLM.ChunkCache;
 /// <param name="Bytes">Their bytes.</param>
 /// <param name="BudgetBytes">The disk budget (0 = none).</param>
 /// <param name="MaxChunksPerRequest">The most spans one request may carry.</param>
+/// <param name="WireChunkers"><c>wire_chunkers</c>: the chunkers the server accepts (<c>symbol-512</c>, <c>lines-512</c>); null when the server did not send the field.</param>
 internal sealed record ServerIdentity(string? ModelId, string? Producer, string? TokenizerId, bool? Supported, long? Entries, long? Bytes,
-    long? BudgetBytes, int? MaxChunksPerRequest);
+    long? BudgetBytes, int? MaxChunksPerRequest, IReadOnlyList<string>? WireChunkers = null)
+{
+    /// <summary>What an older server that omits <c>wire_chunkers</c> is assumed to accept: the chunker every v1 server has had since the field existed.</summary>
+    public static readonly IReadOnlyList<string> LegacyWireChunkers = ["symbol-512"];
+
+    /// <summary>
+    /// Refuses <paramref name="chunkerName"/> when it is a wire chunker the server does not list (<see cref="ChunkerUnsupportedException"/>).
+    /// A server that sent no <c>wire_chunkers</c> is assumed to accept <see cref="LegacyWireChunkers"/> only. A chunker that is not
+    /// wire-eligible at all (<c>fixed-512</c>, <c>symbol-64</c>) is not judged here: nothing of it goes on the wire.
+    /// </summary>
+    public void RequireWireChunker(string chunkerName, string serverUrl)
+    {
+        if (!WireChunking.IsWireChunker(chunkerName)) return;
+        IReadOnlyList<string> accepted = WireChunkers ?? LegacyWireChunkers;
+        if (accepted.Contains(chunkerName, StringComparer.Ordinal)) return;
+        string listed = accepted.Count == 0 ? "none" : string.Join(", ", accepted);
+        throw new ChunkerUnsupportedException(WireChunkers is null
+            ? $"{serverUrl} does not advertise capabilities.wire_chunkers (an older server), so only {listed} is assumed; chunker '{chunkerName}' is refused. Use a chunker it accepts, or upgrade the server."
+            : $"{serverUrl} does not list chunker '{chunkerName}' in capabilities.wire_chunkers (it lists: {listed}). Use a chunker it lists, or a server that accepts '{chunkerName}'.");
+    }
+}
+
+/// <summary>The server does not accept the chunker the run would send: exit 1, code <c>chunker_unsupported</c>.</summary>
+internal sealed class ChunkerUnsupportedException(string message) : Exception(message);
 
 /// <summary>
 /// The connection of a server-backed run: <see cref="ChunkCacheHttpClient"/> for prewarm / evict / explain, and one capabilities
@@ -92,7 +117,8 @@ internal sealed class ServerConnection : IDisposable
             return new ServerIdentity(Str(model, "id"), Str(model, "producer"), Str(model, "tokenizer_id"),
                 model.ValueKind == JsonValueKind.Object && model.TryGetProperty("supported", out JsonElement sup) && sup.ValueKind is JsonValueKind.True or JsonValueKind.False ? sup.GetBoolean() : null,
                 Long(store, "entries"), Long(store, "bytes"), Long(store, "budget_bytes"),
-                Long(root, "max_chunks_per_request") is long mc and > 0 and <= int.MaxValue ? (int)mc : null);
+                Long(root, "max_chunks_per_request") is long mc and > 0 and <= int.MaxValue ? (int)mc : null,
+                Strings(root, "wire_chunkers"));
         }
         catch (JsonException)
         {
@@ -105,6 +131,12 @@ internal sealed class ServerConnection : IDisposable
 
     private static string? Str(JsonElement e, string name) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out JsonElement v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    /// <summary>The strings of an array property; null when the property is absent or not an array (a non-string element is skipped).</summary>
+    private static string[]? Strings(JsonElement e, string name) =>
+        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out JsonElement v) && v.ValueKind == JsonValueKind.Array
+            ? [.. v.EnumerateArray().Where(i => i.ValueKind == JsonValueKind.String).Select(i => i.GetString()!)]
+            : null;
 
     private static long? Long(JsonElement e, string name) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out JsonElement v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out long l) ? l : null;
