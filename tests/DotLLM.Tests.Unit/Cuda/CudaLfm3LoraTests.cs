@@ -229,8 +229,8 @@ public sealed class CudaLfm3LoraTests
         var kv = m.CreateKvCache(64);
         using (m.Forward(ids.AsSpan(0, N), Pos(0, N), -1, kv, a, null, true)) { }
         int[] next = ids[N..(N + 1)];
-        Assert.Throws<InvalidOperationException>(() => m.Forward(next, [N], -1, kv, null, null, true));
-        Assert.Throws<InvalidOperationException>(() => m.Forward(next, [N], -1, kv, b, null, true));
+        Refused(() => m.Forward(next, [N], -1, kv, null, null, true));
+        Refused(() => m.Forward(next, [N], -1, kv, b, null, true));
         // The refusals changed nothing: the owner continues and matches the one-shot run.
         var ckpt = m.CheckpointRecurrentState();
         float[] cont;
@@ -242,7 +242,7 @@ public sealed class CudaLfm3LoraTests
         // Checkpoint restore carries the owner: the restored state still belongs to A.
         kv.Rollback(N);
         m.RestoreRecurrentState(ckpt);
-        Assert.Throws<InvalidOperationException>(() => m.Forward(next, [N], -1, kv, null, null, true));
+        Refused(() => m.Forward(next, [N], -1, kv, null, null, true));
         using (var g = m.Forward(ids.AsSpan(N), Pos(N, 4), -1, kv, a, null, true)) Assert.Equal(cont, Lfm3LoraFixture.Row(g, 0));
         (ckpt as IDisposable)?.Dispose();
 
@@ -253,7 +253,7 @@ public sealed class CudaLfm3LoraTests
         // Control: with the guard removed the same call goes through (silently wrong), so the throws above come from the guard.
         var kv2 = m.CreateKvCache(64);
         using (m.Forward(ids.AsSpan(0, N), Pos(0, N), -1, kv2, null, null, true)) { }
-        Assert.Throws<InvalidOperationException>(() => m.Forward(next, [N], -1, kv2, a, null, true));
+        Refused(() => m.Forward(next, [N], -1, kv2, a, null, true));
         m.LoraMutCuda = CudaLfm3TransformerModel.LoraMutantCuda.NoOwnershipGuard;
         Assert.Null(Record.Exception(() => m.Forward(next, [N], -1, kv2, a, null, true).Dispose()));
     }
@@ -278,6 +278,14 @@ public sealed class CudaLfm3LoraTests
         Assert.True(Lfm3LoraFixture.Compare(viaForward, viaBatchBase).RelL2 > 10 * RelBound, "the batch request's adapter had no effect");
         var ex = Assert.Throws<NotSupportedException>(() => ((IModel)m).ForwardBatch([Req(ad), Req(ad)], -1));
         Assert.Contains("one model-owned recurrent sequence", ex.Message);
+    }
+
+    /// <summary>The ownership refusal is dev's <see cref="DotLLM.Core.Lora.LoraStateConflictException"/> (a client error on the server), not just any InvalidOperationException; the message names the state and the owner.</summary>
+    private static void Refused(Action forward)
+    {
+        var ex = Assert.Throws<DotLLM.Core.Lora.LoraStateConflictException>(forward);
+        Assert.Contains("cannot be continued", ex.Message);
+        Assert.Contains("sequence state is never shared across adapters", ex.Message);
     }
 
     /// <summary>
