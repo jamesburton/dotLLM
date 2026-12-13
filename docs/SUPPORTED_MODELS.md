@@ -127,7 +127,7 @@ Per model class and backend the answer is **applies** or **refuses**. The full t
 | `Lfm2Moe` | applies (router + experts included, #2210) | applies (#2210; RTX 3060 36/36 at 4e9c9366) | applies conv / attention / dense-FFN / router / routed experts (#2210; any rank) |
 | `Inkling2` | applies (every linear site incl. router, experts and loop controllers; image + LoRA; #2143) | None (no CUDA model) | applies (same sites, any rank, image + LoRA; #2143) |
 | `NemotronH`, `NemotronHMoe` | applies (Mamba2 in/out, attention, dense FFN, router, routed and shared experts, LatentMoE; state and KV bound to their adapter; #2143) | applies (same sites; resident expert layers on the device path, offloaded / `--cpu-moe` layers on the host path, #2227; #2143) | applies (same sites, any rank; NVFP4-scaled or unscaled SSM projections, #1038; #2143) |
-| `Mamba3` | applies (`in_proj`, `out_proj`; #2164) | applies (same sites; RTX 3060 at `da7ba2d1`: kernel 23/23, model 18/18) | applies (same sites, any rank; Radeon 8060S at `ebe14ae6`: 20/20) |
+| `Mamba3` | applies (`in_proj`, `out_proj`; #2164) | applies (same sites; RTX 3060 at `08dbe4724`: kernel 23/23, model 24/24) | applies (same sites, any rank; Radeon 8060S at `08dbe4724`: 28/28) |
 | `Olala` | refuses (separate agent, #2143) | applies every linear site incl. router, shared and routed experts, any rank (**implemented, unverified on hardware**, #1984) | refuses (separate agent, #2143) |
 | `Lfm3` | applies (#2199) | None (CUDA host in draft) | applies (#2204) |
 | Encoders (`Bert`, `NomicBert`, `NomicBertMoe` (attention sites only), `GemmaEmbedding`) | applies (#2163) | None | applies (#2163; any rank) |
