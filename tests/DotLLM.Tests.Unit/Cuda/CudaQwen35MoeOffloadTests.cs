@@ -174,6 +174,40 @@ public sealed class CudaQwen35MoeOffloadTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// #2292 diagnostic: on the isolation fixtures (router gain 16), how far the resident CUDA model is from the CPU oracle with the expert MMQ on and off
+    /// (worst and mean row). The MMQ is a q8-activation approximation like the CPU leg's; it may not land further from the oracle than the widen path.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllKQuant)]
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllQ4K)]
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllQ8)]
+    public void ExpertMmq_ResidentVsOracle_OnIsolationFixtures(Qwen35MoeOffloadGguf.BankLayout layout)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        string path = Fixture($"iso-{layout}-16.gguf", () => Qwen35MoeOffloadGguf.Build(routerGain: 16f, bankLayout: layout));
+        var cpu = LoadCpu(path, out var cfg);
+        int V = cfg.VocabSize, T = 37;
+        var ids = Ids(T, V, seed: 11);
+        var oracle = RunCpu(cpu, cfg, ids, 4);
+        bool prior = CudaKernels.DisableMoeMmq;
+        try
+        {
+            (double Worst, double Mean) Arm(bool off)
+            {
+                CudaKernels.DisableMoeMmq = off;
+                var res = RunCuda(LoadCuda(path, ptx, null), ids, 4, V);
+                double w = 0, m = 0;
+                for (int r = 0; r < oracle.Count; r++) { double e = RelL2(oracle[r], res[r]); w = Math.Max(w, e); m += e; }
+                return (w, m / oracle.Count);
+            }
+            var on = Arm(false); var offArm = Arm(true);
+            _out.WriteLine($"{layout}: resident vs CPU oracle, MMQ worst {on.Worst:E3} mean {on.Mean:E3}; widen worst {offArm.Worst:E3} mean {offArm.Mean:E3}");
+            Assert.True(on.Mean < 1.5 * offArm.Mean + 1e-3, $"{layout}: MMQ mean {on.Mean:E3} further from the oracle than widen {offArm.Mean:E3}");
+        }
+        finally { CudaKernels.DisableMoeMmq = prior; }
+    }
+
     /// <summary>Isolation of a streaming divergence: bank layout x CPU layer count, streaming forced on; prefill and decode rows reported apart.</summary>
     [SkippableTheory]
     [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllKQuant, 1, 0)]

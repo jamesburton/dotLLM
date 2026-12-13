@@ -224,6 +224,13 @@ public sealed unsafe class CudaMoeMmqKernelTests(ITestOutputHelper output)
         { QuantizationType.IQ4_XS, 2048, 512 },
         { QuantizationType.Q8_0, 512, 2048 },   // the qwen4exp shared expert (gate / up)
         { QuantizationType.Q8_0, 2048, 512 },   // its down
+        // One superblock (K = 256) and the smallest M tile: the Qwen3.5-MoE offload fixture's shapes (hidden = inter = 256).
+        { QuantizationType.Q4_K, 256, 256 },
+        { QuantizationType.Q5_K, 256, 256 },
+        { QuantizationType.Q6_K, 256, 256 },
+        { QuantizationType.IQ4_XS, 256, 256 },
+        { QuantizationType.Q4_K, 64, 256 },
+        { QuantizationType.Q6_K, 64, 256 },
     };
 
     /// <summary>Random blocks: every type, both shapes, within the gate of the emulated reference.</summary>
