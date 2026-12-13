@@ -69,14 +69,20 @@ public sealed unsafe class MoeRouterBf16Tests
         double m = 0; for (int e = 0; e < E; e++) m = Math.Max(m, Math.Abs((a[e] - a[0]) - (b[e] - b[0]))); return m;
     }
 
-    [Fact]
+    [SkippableFact]
     public void Resolve_DefaultIsBf16_OnlyWhenLossless_ExplicitFormatsWin()
     {
-        string? priorVk = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER"), prior = Environment.GetEnvironmentVariable("DOTLLM_MOE_ROUTER");
+        // The environment is never touched (tests run in parallel): DOTLLM_MOE_ROUTER unset in CI is the default under test, the explicit values go through the thread-local override.
+        Assert.Null(MoeRouterNarrowing.ParseEnvValue(null));
+        Assert.Equal(QuantizationType.F32, MoeRouterNarrowing.ParseEnvValue("f32"));
+        Assert.Equal(QuantizationType.BF16, MoeRouterNarrowing.ParseEnvValue("BF16"));
+        Assert.Equal(QuantizationType.F16, MoeRouterNarrowing.ParseEnvValue("f16"));
+        Assert.Equal(QuantizationType.Q8_0, MoeRouterNarrowing.ParseEnvValue("q8_0"));
+        Assert.Null(MoeRouterNarrowing.ParseEnvValue("nonsense"));
         try
         {
             MoeRouterNarrowing.FormatOverride = null;
-            Environment.SetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER", null); Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", null);
+            Skip.If(Environment.GetEnvironmentVariable("DOTLLM_MOE_ROUTER") is not null || Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER") is not null, "router format set in the environment");
             var exact = ExactBf16(Gaussian(E * H, 1, 0.05)); var inexact = Gaussian(E * H, 1, 0.05);
             Assert.False(MoeRouterNarrowing.IsExactlyBf16(inexact));
             Assert.True(MoeRouterNarrowing.IsExactlyBf16(exact));
@@ -84,21 +90,21 @@ public sealed unsafe class MoeRouterBf16Tests
             Assert.Equal(QuantizationType.F32, MoeRouterNarrowing.Resolve(H, inexact));     // would round: stays F32 (needs an explicit opt-in)
             Assert.Equal(QuantizationType.F32, MoeRouterNarrowing.Resolve(H));              // no data, no narrowing
             Assert.Equal(QuantizationType.F32, MoeRouterNarrowing.Resolve(H + 1, exact));   // odd width
-            Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", "f32");
+            MoeRouterNarrowing.FormatOverride = QuantizationType.F32;
             Assert.Equal(QuantizationType.F32, MoeRouterNarrowing.Resolve(H, exact));       // A/B toggle
-            Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", "bf16");
+            MoeRouterNarrowing.FormatOverride = QuantizationType.BF16;
             Assert.Equal(QuantizationType.BF16, MoeRouterNarrowing.Resolve(H, inexact));    // explicit: rounds (diagnostic)
-            Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", "q8_0");
+            MoeRouterNarrowing.FormatOverride = QuantizationType.Q8_0;
             Assert.Equal(QuantizationType.Q8_0, MoeRouterNarrowing.Resolve(H, exact));
         }
-        finally { Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", prior); Environment.SetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER", priorVk); MoeRouterNarrowing.FormatOverride = null; }
+        finally { MoeRouterNarrowing.FormatOverride = null; }
     }
 
-    [Fact]
+    [SkippableFact]
     public void ResidentBytes_AreTwoPerElement_AndNoCopyIsBuiltForAnInexactRouter()
     {
         MoeRouterNarrowing.FormatOverride = null;
-        string? prior = Environment.GetEnvironmentVariable("DOTLLM_MOE_ROUTER"); Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", null);
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_MOE_ROUTER") is not null || Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER") is not null, "router format set in the environment");
         try
         {
             var exact = ExactBf16(Gaussian(E * H, 2, 0.05));
@@ -117,10 +123,10 @@ public sealed unsafe class MoeRouterBf16Tests
             MoeRouterNarrowing.Q8Router? slot2 = null; int decided2 = 0;
             Assert.Equal(0, MoeRouterNarrowing.GetBf16(Gaussian(E * H, 2, 0.05), E, H, ref slot2, ref decided2));   // would round: F32 stays, nothing built
             Assert.Null(slot2); Assert.Equal(2, decided2);
-            Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", "f32");
+            MoeRouterNarrowing.FormatOverride = QuantizationType.F32;
             Assert.Equal(0, MoeRouterNarrowing.GetBf16(exact, E, H, ref slot, ref decided));   // the A/B toggle works on a layer whose BF16 copy already exists
         }
-        finally { Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", prior); }
+        finally { MoeRouterNarrowing.FormatOverride = null; }
     }
 
     [Fact]
@@ -138,14 +144,14 @@ public sealed unsafe class MoeRouterBf16Tests
         }
     }
 
-    [Theory]
+    [SkippableTheory]
     [InlineData(1, false)]
     [InlineData(5, false)]
     [InlineData(5, true)]
     public void Bf16Router_MatchesDoubleReference_AndControlsFail(int seqLen, bool usePool)
     {
         MoeRouterNarrowing.FormatOverride = null;
-        string? prior = Environment.GetEnvironmentVariable("DOTLLM_MOE_ROUTER"); Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", null);
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_MOE_ROUTER") is not null || Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER") is not null, "router format set in the environment");
         try
         {
             var gate = ExactBf16(Gaussian(E * H, 21, 1.0 / Math.Sqrt(H)));
@@ -177,6 +183,6 @@ public sealed unsafe class MoeRouterBf16Tests
             double wrongWorst = 0; for (int t = 0; t < seqLen; t++) wrongWorst = Math.Max(wrongWorst, MaxAbsDiff(wrong[t], RefLogits(gate, hidden.AsSpan(t * H, H).ToArray())));
             Assert.True(wrongWorst > 20 * 2e-5, $"control: routing through a truncated-mantissa router must violate the bound (got {wrongWorst:E2})");
         }
-        finally { Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", prior); MoeRouterNarrowing.FormatOverride = null; }
+        finally { MoeRouterNarrowing.FormatOverride = null; }
     }
 }

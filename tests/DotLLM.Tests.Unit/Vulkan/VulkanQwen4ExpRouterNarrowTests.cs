@@ -79,11 +79,10 @@ public sealed class VulkanQwen4ExpRouterNarrowTests
         Assert.Equal(0xC020, b[4] | b[5] << 8);
     }
 
-    [Fact]
+    [SkippableFact]
     public void ResolveRouterQuantType_NoDataIsF32_Q8_0IsOptIn_AndOddWidthsStayF32()
     {
-        Environment.SetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER", null);
-        Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", null);
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_MOE_ROUTER") is not null || Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER") is not null, "router format set in the environment");
         Assert.Equal(QuantizationType.F32, VulkanQwen3MoeMoeUpload.ResolveRouterQuantType(2048));
         try
         {
@@ -103,8 +102,7 @@ public sealed class VulkanQwen4ExpRouterNarrowTests
     public void DefaultRouter_IsBf16_ResidentAtTwoBytesPerElement_SameBytesAsTheCpu()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string _);
-        Environment.SetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER", null);
-        Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", null);
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_MOE_ROUTER") is not null || Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER") is not null, "router format set in the environment");
         VulkanQwen3MoeMoeUpload.RouterFormatOverride = null;
         const int E = 64, H = 256;
         var rng = new Random(5); var inexact = new float[E * H];

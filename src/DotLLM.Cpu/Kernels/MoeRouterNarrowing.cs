@@ -6,21 +6,19 @@ using DotLLM.Core.Configuration;
 namespace DotLLM.Cpu.Kernels;
 
 /// <summary>
-/// #2239 / #1107 rule 1: the MoE router (<c>ffn_gate_inp</c>) CAN be stored as Q8_0 instead of F32 on every device (CPU, CUDA, Vulkan), read in place by the
-/// Q8_0 GEMV/GEMM kernels, F32 accumulation. The default is F32 (James, 2026-12-05: Q8_0 raised the real-model CPU KL 0.0222 -> 0.0273 and only 76.6% of top-8 sets
-/// were identical); Q8_0 is opt-in. This is the ONE place that decides the format, so the three devices cannot disagree.
+/// #2239 / #1107 rule 1: the MoE router (<c>ffn_gate_inp</c>) is stored <b>BF16 by default</b> on every device (CPU, CUDA, Vulkan) when that is lossless, read in place, F32 activations and
+/// F32 accumulation. Q8_0 (and F16) are opt-in / diagnostic formats; F32 is the A/B toggle. This is the ONE place that decides the format, so the three devices cannot disagree.
 /// </summary>
 /// <remarks>
-/// <b>Toggle.</b> <c>DOTLLM_MOE_ROUTER=q8_0</c> opts in to the narrow router on all three devices; unset or <c>f32</c> (default) keeps F32. Vulkan additionally accepts
-/// <c>f16</c> / <c>bf16</c> (diagnostic formats; <c>DOTLLM_VK_MOE_ROUTER</c> is the legacy spelling). Q8_0 needs a hidden size that is a multiple of 32, else F32.
+/// <b>Default.</b> BF16 iff every F32 router value is exactly a BF16 widened by a 16-bit shift (the Qwen4-35B-A3B GGUF: 100% of its values), so nothing is rounded; a router that would round
+/// keeps F32 and needs an explicit opt-in. <b>Toggle.</b> <c>DOTLLM_MOE_ROUTER</c> (legacy <c>DOTLLM_VK_MOE_ROUTER</c>): <c>f32</c>, <c>bf16</c> / <c>f16</c> (force by rounding), <c>q8_0</c> (needs
+/// <c>hidden % 32 == 0</c>). Measured evidence: docs/PRECISION.md section 7a (0 expert-set flips on identical input and unchanged KL for BF16; Q8_0 flips ~4%).
 /// <para/>
 /// <b>Opt-in per host.</b> Only the hosts that were validated (Qwen3.5/3.6 MoE hybrid, LFM2-MoE, qwen4exp and their MTP heads, on every device, including layers the Vulkan
 /// hybrid places on the CPU) ask for the narrow router; the generic MoE hosts (Mixtral, Qwen3-MoE, gpt-oss, OLMoE) keep F32.
 /// <para/>
-/// <b>Activation contract.</b> The weight bytes are the same on every device (<see cref="Quantize.FromFloat32(ReadOnlySpan{float}, long, QuantizationType)"/>).
-/// CPU: the F32 activation row is quantized to Q8_0 per 32-block and dotted in integers (<c>MatMul.GemmQ8_0</c>), the same arithmetic as the Vulkan Q8_1 decode path.
-/// Vulkan: 1-row decode and 2..8-row verify read the Q8_1 row the fused norm already produced; wider prefill reads F32 or F16 activations.
-/// CUDA: F32 activations x Q8_0 weights (the F32-in kernel), the most accurate of the three; that is the only difference between devices.
+/// <b>Activation contract (one for every format, row count and device).</b> F32 activations, weights widened in registers, F32 accumulation: CPU <c>MatMul.GemmBf16</c> / <see cref="GemmF32Act"/> (Q8_0),
+/// CUDA <c>moe_router_bf16_f32in</c> / <c>moe_router_q8_0_f32in</c>, Vulkan the F32-in GEMV / GEMM kernels.
 /// </remarks>
 public static unsafe class MoeRouterNarrowing
 {
@@ -28,7 +26,10 @@ public static unsafe class MoeRouterNarrowing
     public const string EnvVar = "DOTLLM_MOE_ROUTER";
 
     /// <summary>Test / probe override of the environment (null = read the environment).</summary>
-    public static QuantizationType? FormatOverride { get; set; }
+    public static QuantizationType? FormatOverride { get => s_override; set => s_override = value; }
+
+    // Thread-local so a test that forces a format cannot change what a concurrently running test on another thread resolves (the formats are only resolved on the loading / calling thread, never on pool workers).
+    [ThreadStatic] private static QuantizationType? s_override;
 
     /// <summary>
     /// Router storage format for a layer of hidden size <paramref name="hiddenSize"/> whose F32 router is <paramref name="gate"/>.
@@ -62,9 +63,11 @@ public static unsafe class MoeRouterNarrowing
         return true;
     }
 
-    private static QuantizationType? ParseEnv()
+    private static QuantizationType? ParseEnv() => ParseEnvValue(Environment.GetEnvironmentVariable(EnvVar) ?? Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER"));
+
+    /// <summary>Maps a <c>DOTLLM_MOE_ROUTER</c> value to a format (null = unset / unknown = the default). Pure, so it can be tested without touching the process environment.</summary>
+    public static QuantizationType? ParseEnvValue(string? v)
     {
-        string? v = Environment.GetEnvironmentVariable(EnvVar) ?? Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER");
         return v?.ToLowerInvariant() switch
         {
             "f32" => QuantizationType.F32,

@@ -1009,7 +1009,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
                 x.AsSpan(0, T * H), moe.Gate, assignExpert, assignWeight, cursors, bucketTokens, bucketSlots, unique,
                 ne, k, H, T, moe.NormTopKProb,
                 loraAdapter: layer >= 0 ? _lora.Adapter : null, loraLayer: layer, routerLora: true,   // #2252: the router delta joins the logits before softmax / top-k
-                gateWeightsQ8: moe.GateQ8(ne, H), gateWeightsBf16: moe.GateBf16(ne, H));   // #2239: Q8_0 router only when DOTLLM_MOE_ROUTER=q8_0 (default F32)
+                gateWeightsQ8: moe.GateQ8(ne, H), gateWeightsBf16: moe.GateBf16(ne, H));   // #2239: BF16 router by default when lossless (else F32); Q8_0 only on DOTLLM_MOE_ROUTER=q8_0
             RoutingTrace?.Invoke(layer, T, k, assignExpert.AsSpan(0, total));
             if (RoutingMarginTrace is { } marginTrace) marginTrace(layer, RouterMargins(x.AsSpan(0, T * H), moe.Gate, ne, k, H, T));
 

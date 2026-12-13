@@ -133,31 +133,27 @@ public sealed unsafe class MoeRouterNarrowingTests
         finally { MoeRouterNarrowing.FormatOverride = null; }
     }
 
-    [Fact]
+    [SkippableFact]
     public void Resolve_Q8IsOptIn_OddWidthsKeepF32_DefaultWithoutDataIsF32()
     {
-        string? priorVk = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER");
+        // No environment writes (parallel tests): the explicit values go through the thread-local override, the env parsing is a pure function.
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_MOE_ROUTER") is not null || Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER") is not null, "router format set in the environment");
         try
         {
             MoeRouterNarrowing.FormatOverride = null;
-            Environment.SetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER", null);
-            Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", null);
             Assert.Equal(QuantizationType.F32, MoeRouterNarrowing.Resolve(2048));   // no router data to prove BF16 is lossless: F32 (the BF16 default is in MoeRouterBf16Tests)
             MoeRouterNarrowing.Q8Router? none = null;
-            Assert.Equal(0, MoeRouterNarrowing.GetQ8(Gaussian(E * H, 1, 1), E, H, ref none));   // default: no Q8 pointer, the host keeps the F32 router
+            Assert.Equal(0, MoeRouterNarrowing.GetQ8(Gaussian(E * H, 1, 1), E, H, ref none));   // default: no Q8 pointer
             Assert.Null(none);
-            Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", "f32");
-            Assert.Equal(QuantizationType.F32, MoeRouterNarrowing.Resolve(2048));
-            Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", "q8_0");
+            Assert.Equal(QuantizationType.Q8_0, MoeRouterNarrowing.ParseEnvValue("q8_0"));
+            Assert.Equal(QuantizationType.Q8_0, MoeRouterNarrowing.ParseEnvValue("q8"));
+            MoeRouterNarrowing.FormatOverride = QuantizationType.Q8_0;
             Assert.Equal(QuantizationType.Q8_0, MoeRouterNarrowing.Resolve(2048));
             Assert.Equal(QuantizationType.F32, MoeRouterNarrowing.Resolve(48));   // not a multiple of 32
             MoeRouterNarrowing.Q8Router? slot = null;
             Assert.NotEqual(0, MoeRouterNarrowing.GetQ8(Gaussian(E * H, 1, 1), E, H, ref slot));
             Assert.NotNull(slot);
-            Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", null);
-            Environment.SetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER", "q8_0");   // legacy spelling opts in too
-            Assert.Equal(QuantizationType.Q8_0, MoeRouterNarrowing.Resolve(2048));
         }
-        finally { Environment.SetEnvironmentVariable("DOTLLM_MOE_ROUTER", null); Environment.SetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER", priorVk); MoeRouterNarrowing.FormatOverride = null; }
+        finally { MoeRouterNarrowing.FormatOverride = null; }
     }
 }

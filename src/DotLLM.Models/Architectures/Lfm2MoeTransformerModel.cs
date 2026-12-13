@@ -507,7 +507,7 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
             selectionBias: moe.SelectionBias is null ? default : moe.SelectionBias.AsSpan(),
             weightsScale: moe.WeightsScale,
             loraAdapter: routerAdapter, loraLayer: layer, routerLora: routerAdapter is not null,
-            gateWeightsQ8: moe.GateQ8(E, H), gateWeightsBf16: moe.GateBf16(E, H));   // #2239: Q8_0 router only when DOTLLM_MOE_ROUTER=q8_0 (default F32)
+            gateWeightsQ8: moe.GateQ8(E, H), gateWeightsBf16: moe.GateBf16(E, H));   // #2239: BF16 router by default when lossless (else F32); Q8_0 only on DOTLLM_MOE_ROUTER=q8_0
 
         if (TensorDump.Enabled)
         {
