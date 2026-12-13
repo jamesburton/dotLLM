@@ -192,6 +192,40 @@ public sealed class CudaHybridKvOwnershipTests : IDisposable
         Assert.True(m.DequantScratchF16WeightBytes > 0, "a 12-row prefill over PQ2_0 projections must widen one to F16 scratch");
     }
 
+    /// <summary>
+    /// The same refusal when only the F16 weight-dequant scratch is missing: the per-row state is already as wide as the second forward needs (a 12-row forward through the packed
+    /// PQ2_0 MMQ, which reads the blocks in place), so the dequant widening is the one growth left for the layer loop.
+    /// </summary>
+    [SkippableFact]
+    public void Dense_dequant_scratch_refused_at_the_second_forward_leaves_the_first_handle_exactly_as_it_was()
+    {
+        using var l = LoadDense(pq2: true);
+        var m = l.Model;
+        CudaSmallSGemvDispatch.MmqOverride = true;   // restored by LoadDense's bookkeeping
+        var first = m.CreateKvCache(16);
+        using (m.Forward(Twelve, TwelvePos, -1, first, lastTokenLogitsOnly: true)) { }   // widens the per-row state to 16 rows
+        Skip.If(m.DequantScratchF16WeightBytes != 0, "the packed PQ2_0 prefill GEMM is not available here, so this forward already widened a projection");
+        CudaSmallSGemvDispatch.MmqOverride = false;
+        first.Rollback(3);
+        float[] want;
+        using (var l0 = LoadDense(pq2: true))
+        {
+            var f0 = l0.Model.CreateKvCache(16);
+            CudaSmallSGemvDispatch.MmqOverride = true;
+            using (l0.Model.Forward(Twelve, TwelvePos, -1, f0, lastTokenLogitsOnly: true)) { }
+            CudaSmallSGemvDispatch.MmqOverride = false;
+            f0.Rollback(3);
+            want = Last(l0.Model.Forward([2], [3], -1, f0, lastTokenLogitsOnly: true));
+        }
+        var second = m.CreateKvCache(16);
+        CudaAdmission.FreeBytesOverride = () => 0;
+        CudaQwen3HybridDenseTransformerModel.FreeVramOverride = 0;
+        try { Assert.Throws<DeviceMemoryAdmissionException>(() => m.Forward(Twelve, TwelvePos, -1, second, lastTokenLogitsOnly: true)); }
+        finally { CudaAdmission.FreeBytesOverride = null; CudaQwen3HybridDenseTransformerModel.FreeVramOverride = null; }
+        Assert.Equal(0, second.CurrentLength);
+        Assert.Equal(want, Last(m.Forward([2], [3], -1, first, lastTokenLogitsOnly: true)));
+    }
+
     /// <summary>The pre-warm is exactly what the forward needs: a wide forward right after a claim grows nothing further.</summary>
     [SkippableFact]
     public void Dense_prewarm_sizes_the_dequant_scratch_exactly()
