@@ -1123,6 +1123,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_CUDA_MMVQ_THREADS` | MMVQ-large block size (threads). MUST equal the compiled MMVQ_LARGE_THREADS in quantized_gemv_mmq.cu. Tunable via DOTLLM_CUDA_MMVQ_THREADS (32-256, multiple of 32; default 128) to sweep occupancy for the decode GEMV - for small... | `CudaKernels.cs` |
 | `DOTLLM_CUDA_MOE_DEVICE_ROUTING` | False keeps decode routing on the host (the device-routed body's reference, #1182; DOTLLM_CUDA_MOE_DEVICE_ROUTING=0). | `CudaMoeFfn.cs` |
 | `DOTLLM_CUDA_MOE_GRAPH` | Captures single-token decode of MoE models into a CUDA graph (#1210). On by default with UseGraphCapture; DOTLLM_CUDA_MOE_GRAPH=0 keeps the eager body (A/B). | `CudaTransformerModel.cs` |
+| `DOTLLM_CUDA_MOE_SPLIT` | GPU/CPU expert split of CPU-expert layers, from DOTLLM_CUDA_MOE_SPLIT: frozen (default), adaptive or fixed. | `MoeSplitCostModel.cs` |
 | `DOTLLM_CUDA_MOE_STREAM` | GPU leg for multi-token calls of CPU-expert layers (#1202); DOTLLM_CUDA_MOE_STREAM=0 keeps them on the CPU. | `CudaTransformerModel.cs` |
 | `DOTLLM_CUDA_MTP_KV` | Environment switch for the MTP head's KV format (issue #1095): f32 stores it in F32, the pre-#1095 layout. It exists only as the reference arm of the acceptance-rate A/B; FP32 storage is not a serving fallback (#1107). | `CudaQwen3HybridDenseTransformerModel.cs` |
 | `DOTLLM_CUDA_PINNED_UPLOAD` | Environment variable that, when 1, opts in to the pinned staged upload. | `CudaWeightUploadStaging.cs` |

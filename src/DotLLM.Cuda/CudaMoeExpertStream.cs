@@ -68,9 +68,11 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     // Waves already copied for the next CPU layer: (layer, slot, first expert, end expert), in wave order.
     private readonly Queue<(MoeLayerWeights Layer, int Slot, int Begin, int End)> _prefetched = new();
 
-    // Cost model (EMA): CPU leg ms per routed assignment, link bytes per ms.
-    private double _cpuMsPerAssignment = 0.15;
-    private double _linkBytesPerMs = 2.2e6;
+    // Cost model of the split: frozen by default (calibrate in the first prefill, then freeze); DOTLLM_CUDA_MOE_SPLIT=adaptive keeps following timing, fixed uses constants (#2270).
+    private readonly MoeSplitCostModel _cost = new(MoeSplitCostModel.ModeByDefault);
+
+    /// <summary>The split's cost model (test observable).</summary>
+    internal MoeSplitCostModel Cost => _cost;
 
     // F16 staging of the CPU part's routed sum: pinned host + device, [rows, hidden].
     private nint _cpuOutHost, _cpuOutDevice;
@@ -324,8 +326,9 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
             if (CudaDriverApi.cuMemcpyHtoDAsync_v2(_ring, src, (nuint)probeBytes, _copyStream) != 0
                 || CudaDriverApi.cuStreamSynchronize(_copyStream) != 0)
                 break;
-            _linkBytesPerMs = probeBytes / Math.Max(sw.Elapsed.TotalMilliseconds, 1e-3);
+            _cost.ObserveLink(probeBytes / Math.Max(sw.Elapsed.TotalMilliseconds, 1e-3));
         }
+        _log(_cost.Describe());
         return true;
     }
 
@@ -368,7 +371,7 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     {
         if (TestSplit is { } forced)
             return Math.Clamp(forced(_numExperts), minSplit, _numExperts);
-        return PlanSplit(offsets, _numExperts, minSplit, ExpertBytes / _linkBytesPerMs, _cpuMsPerAssignment);
+        return PlanSplit(offsets, _numExperts, minSplit, ExpertBytes / _cost.LinkBytesPerMs, _cost.CpuMsPerAssignment);
     }
 
     /// <summary>
@@ -405,8 +408,7 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     /// <summary>Records a CPU leg run for the cost model.</summary>
     internal void ObserveCpu(double ms, int assignments)
     {
-        if (assignments <= 0) return;
-        _cpuMsPerAssignment = 0.7 * _cpuMsPerAssignment + 0.3 * (ms / assignments);
+        _cost.ObserveCpu(ms, assignments);
     }
 
     /// <summary>
