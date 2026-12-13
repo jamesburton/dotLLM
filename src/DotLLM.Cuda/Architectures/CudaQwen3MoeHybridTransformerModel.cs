@@ -2084,7 +2084,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         if (kvCache is CudaHybridKvCacheHandle handle)
         {
             // #2351: the storage's owner and size are settled (admitted, then replaced) before the handle or any state moves.
-            ClaimKvStorage(handle, positions[0]);
+            ClaimKvStorage(handle, positions[0], positions.Length);
 
             // Issue #478: the handle's length before this call is the committed prefix. After a
             // speculative rollback the model's own cursor still sits at the old maximum, and every
@@ -2693,7 +2693,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// handle's); another handle takes it over only here, at position 0, and only once its storage is admitted, so a refusal leaves the previous owner's rows as they were.
     /// A handle that is not the owner and does not start at 0 has lost its rows and throws instead of attending over another sequence's.
     /// </summary>
-    private void ClaimKvStorage(CudaHybridKvCacheHandle handle, int firstPosition)
+    private void ClaimKvStorage(CudaHybridKvCacheHandle handle, int firstPosition, int tokens)
     {
         if (_attentionLayerCount == 0) return;
         bool owner = ReferenceEquals(handle, _lastForwardKvCache);
@@ -2705,6 +2705,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             EnsureF16KvCache(handle.MaxLength, Config.NumKvHeads, Config.HeadDim);   // a refused growth throws here, with the rows kept
             return;
         }
+        PrewarmForwardScratch(tokens);   // scratch that grows inside the layer loop is allocated (and admitted) now, while the previous owner's rows are still whole
         if (_f16KCache is null || handle.MaxLength > _f16CacheMaxSeqLen)
         {
             AdmitKvReplacement(handle.MaxLength);   // throws with the old rows untouched
@@ -2713,6 +2714,49 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         _f16CacheCurrentLength = 0;
         EnsureF16KvCache(handle.MaxLength, Config.NumKvHeads, Config.HeadDim);
         _lastForwardKvCache = handle;
+    }
+
+    /// <summary>
+    /// #2351: allocates, through admission, the scratch a <paramref name="tokens"/>-row forward would otherwise grow inside its layer loop (the routed-MoE row scratch, which asks
+    /// no admission of its own, and the F16 weight-dequant scratch of the widest quantized token-mixer projection over more than one row), so a refusal or a failed allocation
+    /// comes before another handle's rows are replaced. Grow-only: the scratch the forward needs anyway. The qwen4exp and Edge0 paths size and admit theirs up front already
+    /// (<c>Q4Scratch</c>), so they are skipped.
+    /// </summary>
+    private void PrewarmForwardScratch(int tokens)
+    {
+        if (_q4 is not null || _edge0 is not null) return;
+        _context.MakeCurrent();
+        using var gate = CudaAdmission.GateAllocations($"forward scratch for a {tokens}-token sequence");
+        _state.EnsureCapacity(tokens);   // the per-row activation buffers the layer loop reads and writes
+        long widest = 0;
+        void Consider(QuantizationType qt, int outDim, int inDim)
+        {
+            if (tokens > 1 && qt != QuantizationType.F32) widest = Math.Max(widest, (long)outDim * inDim);
+        }
+        foreach (var lw in _layers)
+        {
+            if (lw.Gdn is { } g)
+            {
+                Consider(g.QkvQt, g.QkvOutputDim, g.QkvInputDim);
+                Consider(g.GateQt, g.GateOutputDim, g.GateInputDim);
+                if (!g.GatesNarrowedToBf16)
+                {
+                    Consider(g.AlphaQt, g.AlphaOutputDim, g.AlphaInputDim);
+                    Consider(g.BetaQt, g.BetaOutputDim, g.BetaInputDim);
+                }
+                Consider(g.OutQt, g.OutOutputDim, g.OutInputDim);
+            }
+            if (lw.FullAttn is { } a)
+            {
+                Consider(a.QQt, a.QOutputDim, a.QInputDim);
+                Consider(a.KQt, a.KOutputDim, a.KInputDim);
+                Consider(a.VQt, a.VOutputDim, a.VInputDim);
+                Consider(a.OQt, a.OOutputDim, a.OInputDim);
+            }
+            if (lw.Moe.NumExperts > 0)
+                _moeScratch.EnsureCapacity(tokens, BuildRoutedMoeLayerWeights(lw.Moe, Config.HiddenSize, IsCpuMoeLayer(lw) ? lw.MoeHost : null));
+        }
+        if (widest > 0) EnsureDequantScratchF16Weight(widest);
     }
 
     private void EnsureF16KvCache(int maxSeqLen, int numKvHeads, int headDim)
