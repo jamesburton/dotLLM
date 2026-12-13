@@ -102,7 +102,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         var arena = Q4StageArena.Build(shape, CudaQwen3MoeHybridForwardState.RoundUpCapacity(rows));
         _q4ArenaDevice = AllocDevice(arena.Bytes);
         _q4Arena = arena;
-        AttachQ4Arena(arena);
+        // A failed attach must not leave a half-attached arena: the next call would see an equal shape and return early, and every forward would then throw
+        // "not prepared" until something released it (#2356 review). Release frees the device block and detaches whatever was attached.
+        try { AttachQ4Arena(arena); }
+        catch { ReleaseQ4Arena(); throw; }
         // One line per build or growth (rare): states which sharing level really ran, so an A/B log proves its arm (#2349).
         Console.Error.WriteLine($"[dotllm] qwen4exp CUDA stage arena: sharing {shape.Sharing} (DOTLLM_Q4E_CUDA_ARENA={Environment.GetEnvironmentVariable("DOTLLM_Q4E_CUDA_ARENA") ?? "unset"}), {arena.Rows} rows, {arena.Bytes >> 20} MiB{(shape.Mutant != default ? $", MUTANT {shape.Mutant}" : "")}");
     }
