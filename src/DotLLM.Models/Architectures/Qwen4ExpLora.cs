@@ -168,39 +168,20 @@ internal sealed unsafe class Qwen4ExpLoraContext(ComputeThreadPool? pool)
     /// </summary>
     /// <param name="adapter">The adapter.</param>
     /// <param name="config">The model's configuration.</param>
-    /// <param name="isEdge0MoeLayer">True for a layer whose MoE runs through an Edge0 latent-MoE pack (no delta hook for its routed experts, shared expert, router or shared-expert
-    /// gate); null when the host has no such layer. An adapter targeting a MoE site of such a layer is refused naming the sites; its other sites on that layer stay admissible.</param>
     /// <param name="host">The host named in the DoRA refusal.</param>
-    /// <param name="edge0Latent">The Edge0 latent width of an Edge0 latent-MoE model whose host applies routed-expert deltas (CPU, Vulkan; 0 otherwise, and for CUDA, which refuses them, #2260): its routed experts are validated at that width and admitted on an Edge0 layer (#2162).</param>
+    /// <param name="edge0Latent">The Edge0 latent width of an Edge0 latent-MoE model (0 otherwise): its routed experts are validated at that width (#2162). Every MoE site of an Edge0 layer is applied by every host (#2260).</param>
     /// <remarks>
     /// The whole admission of every qwen4exp host (CPU, CUDA, Vulkan; #2252 review): DoRA, site names, layer kinds, shapes and the Edge0 MoE sites, all before the host touches its
     /// sequence state or KV cache.
     /// </remarks>
-    public static void RequireAcceptable(ILoraAdapter adapter, ModelConfig config, Func<int, bool>? isEdge0MoeLayer = null, string host = "qwen4exp", int edge0Latent = 0)
+    public static void RequireAcceptable(ILoraAdapter adapter, ModelConfig config, string host = "qwen4exp", int edge0Latent = 0)
     {
         LoraDora.RequireNone(adapter, host);   // #2171
         try { Validate(adapter, config, edge0Latent); }
         catch (LoraNotSupportedException) { throw; }
         catch (Exception e) when (e is NotSupportedException or ArgumentException) { throw new LoraNotSupportedException(e.Message); }
-        if (isEdge0MoeLayer is not null) RequireNoEdge0MoeSites(adapter, config, isEdge0MoeLayer, allowExperts: edge0Latent > 0);   // a host that applies Edge0 expert deltas (CPU, Vulkan) passes the latent width; CUDA does not (#2260)
     }
 
-    /// <summary>
-    /// An Edge0 latent-MoE layer runs its router, shared expert and routed experts through the Edge0 pack, which has no adapter hook (#2162 tracks it): an adapter that targets any MoE site
-    /// (routed experts, shared expert, router, shared-expert gate) of such a layer is refused naming the sites, never silently dropped.
-    /// </summary>
-    private static void RequireNoEdge0MoeSites(ILoraAdapter adapter, ModelConfig config, Func<int, bool> isEdge0MoeLayer, bool allowExperts)
-    {
-        if (adapter.EnumerateWeights() is not { } entries) return;
-        List<string>? bad = null;
-        foreach (var (layer, proj, _, _) in entries)
-            if ((uint)layer < (uint)config.NumLayers && Qwen4ExpLoraSites.IsMoeSite(proj) && !(allowExperts && proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) && isEdge0MoeLayer(layer))
-                (bad ??= []).Add($"layer {layer} '{proj}'");
-        if (bad is not null)
-            throw new LoraNotSupportedException(
-                $"LoRA adapter '{adapter.Name}': {string.Join(", ", bad.Take(8))}{(bad.Count > 8 ? $", and {bad.Count - 8} more" : "")} target an Edge0 latent-MoE layer, whose experts, router and shared expert " +
-                "run through the Edge0 pack and have no LoRA hook; the adapter is refused rather than half applied.");
-    }
 
     private static bool TryExpert(string proj, MoeConfig moe, int hidden, out (int In, int Out) shape)
     {

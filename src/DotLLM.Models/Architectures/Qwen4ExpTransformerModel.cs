@@ -621,7 +621,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
 
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
-        => Qwen4ExpLoraContext.RequireAcceptable(adapter, Config, l => (uint)l < (uint)_blocks.Length && _blocks[l].Edge0 is not null, nameof(Qwen4ExpTransformerModel), _edge0Pack?.Latent ?? 0);
+        => Qwen4ExpLoraContext.RequireAcceptable(adapter, Config, nameof(Qwen4ExpTransformerModel), _edge0Pack?.Latent ?? 0);
 
     private ILoraAdapter? _validatedAdapter;
     private readonly Qwen4ExpLoraContext _lora;

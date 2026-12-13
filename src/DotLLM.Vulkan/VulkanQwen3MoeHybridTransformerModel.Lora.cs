@@ -336,21 +336,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         int expertBuffers = VulkanLoraAdapter.CountPackedBuffers(adapter, format, VulkanLoraAdapter.PackedRange(device));
         if (tokenSites > DescriptorSetCache.Capacity || expertBuffers > DescriptorSetCache.Capacity)
             throw new LoraNotSupportedException($"LoRA '{adapter.Name}': {tokenSites} token-level sites and {expertBuffers} packed expert buffers exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; the adapter is refused rather than failing mid-forward.");
-        // Tiered layers (#2162) apply the packed expert delta from a copy of the expert ids; Edge0 latent-MoE layers apply it at the latent width. What still has no hook there is the
-        // router, the shared expert and the shared-expert gate of an Edge0 layer (and anything on an Edge0 MTP head layer: the MTP block takes no adapter): an adapter that targets one is
-        // refused, naming the sites, as the CPU model does. The layer's attention / GDN / gated-residual sites are recorded by the ordinary hooks.
-        List<string>? bad = null;
-        foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)
-        {
-            if ((uint)layer >= (uint)bundles.Count || bundles[layer] is not { } eb || !Qwen4ExpLoraSites.IsMoeSite(proj)) continue;
-            bool expertSite = Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out _);
-            if (eb.Edge0Mtp is not null || (eb.Edge0 is not null && !expertSite))
-                (bad ??= []).Add($"layer {layer} '{proj}'");
-        }
-        if (bad is not null)
-            throw new LoraNotSupportedException(
-                $"LoRA '{adapter.Name}': {string.Join(", ", bad.Take(8))}{(bad.Count > 8 ? $", and {bad.Count - 8} more" : "")} target an Edge0 latent-MoE layer's router / shared expert / shared-expert gate, or an Edge0 MTP head layer, " +
-                $"which have no LoRA hook on the Vulkan {host}; the adapter is refused rather than half applied.");
+        // Tiered layers (#2162) apply the packed expert delta from a copy of the expert ids; Edge0 latent-MoE layers apply the expert delta at the latent width, the router before the top-k and the
+        // shared expert / shared-expert gate through the ordinary shared-expert hooks (#2260): nothing on the trunk is refused here.
     }
 
     /// <summary>True while the active adapter targets a MoE site (routed experts, shared expert, router, shared-expert gate) of <paramref name="layer"/> (the Edge0 record's safety net).</summary>

@@ -158,4 +158,30 @@ public sealed class Edge0LoraTests(ITestOutputHelper output)
         var ex = Assert.Throws<LoraNotSupportedException>(() => Logits(mdl.Cpu, [1, 2, 3], ad));
         Assert.Contains("does not match the base projection", ex.Message);
     }
+
+    [Fact]
+    public void Model_AppliesTheEdge0RouterSharedExpertAndSharedGate_EachFamilyAlone_ZeroScaleIsBitIdentical()
+    {
+        using var mdl = new Model();
+        int layers = mdl.Config.NumLayers, E = SyntheticEdge0Pack.Experts, sI = mdl.Config.Moe!.SharedExpertIntermediateSize ?? mdl.Config.Moe.MoeIntermediateSize;
+        int[] ids = [3, 17, 42, 8, 61, 5];
+        var baseLogits = Logits(mdl.Cpu, ids, null);
+        (string Name, Func<int, NonExpertLoraFixture.S[]> Sites)[] families =
+        [
+            ("router", l => [NonExpertLoraFixture.Make(l, "mlp.gate", H, E, 40 + l, 6f)]),
+            ("shared expert", l => [NonExpertLoraFixture.Make(l, "mlp.shared_expert.gate_proj", H, sI, 50 + l, 3f), NonExpertLoraFixture.Make(l, "mlp.shared_expert.up_proj", H, sI, 60 + l, 3f),
+                                    NonExpertLoraFixture.Make(l, "mlp.shared_expert.down_proj", sI, H, 70 + l, 3f)]),
+            ("shared gate", l => [NonExpertLoraFixture.Make(l, "mlp.shared_expert_gate", H, 1, 80 + l, 6f)]),
+        ];
+        foreach (var (name, sites) in families)
+        {
+            var all = Enumerable.Range(0, layers).SelectMany(sites).ToList();
+            using var ad = NonExpertLoraFixture.Build(name, all);
+            double e = ExpertLoraFixture.RelL2(Logits(mdl.Cpu, ids, ad), baseLogits);
+            output.WriteLine($"{name} alone: rel L2 {e:E3}");
+            Assert.True(e > 1e-3, $"{name} alone must reach the logits of an Edge0 model (rel L2 {e:E3}); before #2260 it was refused");
+            using var zero = NonExpertLoraFixture.Build(name + "-zero", all, alpha: 0f);
+            Assert.Equal(baseLogits.Select(BitConverter.SingleToInt32Bits), Logits(mdl.Cpu, ids, zero).Select(BitConverter.SingleToInt32Bits));
+        }
+    }
 }

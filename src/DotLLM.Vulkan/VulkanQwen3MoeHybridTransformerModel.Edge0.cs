@@ -154,6 +154,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
 
         // 1. router (BF16 read in place) + top-k
         RecordMatmul(cmd, moeW.Gate, QuantizationType.BF16, _state.NormOutput, _state.MoeRouterLogits, outputDim: E, inputDim: H, seqLen: T);
+        if (lora) ApplyLoraVk(cmd, _loraLayer, DotLLM.Models.Architectures.Qwen3MoeHybridLora.RouterSite, _state.NormOutput, _state.MoeRouterLogits, T, H, E);   // #2162: the delta joins the raw logits before the top-k (an adapter can change the selected experts)
+        if (lora) KernelSupport.ComputeToComputeBarrier(cmd);
         KernelSupport.ComputeToComputeBarrier(cmd);
         _kernels.MoeTopkSoftmax.Record(cmd, _state.MoeRouterLogits, _state.MoeTopkIndices, _state.MoeTopkWeights,
             seqLen: T, numExperts: E, k: topK, normTopKProb: moeW.NormTopKProb);
