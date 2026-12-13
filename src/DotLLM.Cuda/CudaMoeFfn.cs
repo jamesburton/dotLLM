@@ -1306,17 +1306,29 @@ public static unsafe class CudaMoeFfn
     private static void CountProjection(QuantizationType qt, ProjectionPath path)
         => Interlocked.Increment(ref s_projectionCounts[(((int)qt) & 255) * 3 + (int)path]);
 
-    /// <summary>Expert projections run so far, process-wide, for <paramref name="qt"/> on <paramref name="path"/> (test observable).</summary>
-    internal static long ProjectionCount(QuantizationType qt, ProjectionPath path) => Interlocked.Read(ref s_projectionCounts[(((int)qt) & 255) * 3 + (int)path]);
+    /// <summary>Expert projections run so far, process-wide (or since <paramref name="since"/>, a <see cref="ProjectionSnapshot"/>), for <paramref name="qt"/> on <paramref name="path"/> (test observable).</summary>
+    internal static long ProjectionCount(QuantizationType qt, ProjectionPath path, long[]? since = null)
+    {
+        int i = (((int)qt) & 255) * 3 + (int)path;
+        return Interlocked.Read(ref s_projectionCounts[i]) - (since is null ? 0 : since[i]);
+    }
 
-    /// <summary>Every non-zero (type, path) count, e.g. <c>Q4_K:InPlace=1234 IQ4_XS:Widen=0</c>; for logs.</summary>
-    internal static string ProjectionSummary()
+    /// <summary>A copy of every counter, to measure one test's projections as a difference (the counters are process-wide).</summary>
+    internal static long[] ProjectionSnapshot()
+    {
+        var c = new long[s_projectionCounts.Length];
+        for (int i = 0; i < c.Length; i++) c[i] = Interlocked.Read(ref s_projectionCounts[i]);
+        return c;
+    }
+
+    /// <summary>Every non-zero (type, path) count, process-wide or since <paramref name="since"/>, e.g. <c>Q4_K:InPlace=1234 IQ4_XS:Widen=12</c>; for logs.</summary>
+    internal static string ProjectionSummary(long[]? since = null)
     {
         var parts = new List<string>();
-        foreach (QuantizationType qt in Enum.GetValues<QuantizationType>())
+        foreach (QuantizationType qt in Enum.GetValues<QuantizationType>().Distinct())
             foreach (ProjectionPath path in Enum.GetValues<ProjectionPath>())
             {
-                long n = ProjectionCount(qt, path);
+                long n = ProjectionCount(qt, path, since);
                 if (n > 0) parts.Add($"{qt}:{path}={n}");
             }
         return parts.Count == 0 ? "none" : string.Join(' ', parts.Distinct());

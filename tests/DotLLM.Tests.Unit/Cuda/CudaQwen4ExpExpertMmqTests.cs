@@ -41,6 +41,7 @@ public sealed class CudaQwen4ExpExpertMmqTests(ITestOutputHelper output)
         bool priorDisable = CudaKernels.DisableMoeMmq;
         try
         {
+            var paths0 = CudaMoeFfn.ProjectionSnapshot();
             long ip0 = InPlace(gateUp, down), w0 = Widen(gateUp, down);
             CudaKernels.DisableMoeMmq = false;
             var on = Run(cuda, ids, pos, V, T);
@@ -54,7 +55,7 @@ public sealed class CudaQwen4ExpExpertMmqTests(ITestOutputHelper output)
             try { bad = Run(cuda, ids, pos, V, T); }
             finally { CudaKernels.TestMoeMmqMutant = 0; }
 
-            output.WriteLine($"EXPERT-PATHS {CudaMoeFfn.ProjectionSummary()}");
+            output.WriteLine($"EXPERT-PATHS (this test, MMQ + widen + mutant arms) {CudaMoeFfn.ProjectionSummary(paths0)}");
             output.WriteLine($"on arm: {ip1 - ip0} in-place / {w1 - w0} widen {gateUp}+{down} projections; off arm: {ip2 - ip1} in-place / {w2 - w1} widen");
             Assert.True(ip1 - ip0 > 0, "the MMQ arm ran no in-place expert projection: the MMQ path was not taken");
             Assert.Equal(0L, w1 - w0);
