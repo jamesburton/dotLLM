@@ -26,6 +26,13 @@ public sealed unsafe class ImageEmbeddings : IDisposable
     /// <summary>Content hash of the source image (<see cref="DecodedImage.ContentHash"/>).</summary>
     public string ContentHash { get; }
 
+    /// <summary>
+    /// Identity of the vision-tower adapter these rows were computed under (<c>VisionLoraSites.IdentityOf</c>; null = the base tower). The encoder stamps it and
+    /// the engine refuses to prefill rows whose identity differs from the request adapter's, so a cache of embeddings can never serve one adapter's rows to
+    /// another adapter or to the base model (issue #2170).
+    /// </summary>
+    public string? VisionAdapterIdentity { get; set; }
+
     /// <summary>Allocates uninitialised storage; the encoder fills it through <see cref="Rows"/>.</summary>
     public ImageEmbeddings(int gridWidth, int gridHeight, int dimension, string contentHash)
     {

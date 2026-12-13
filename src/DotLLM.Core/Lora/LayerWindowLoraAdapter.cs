@@ -115,5 +115,11 @@ public sealed class LayerWindowLoraAdapter(ILoraAdapter inner, int first, int co
     }
 
     /// <inheritdoc/>
+    public LoraLayerWeights? GetVisionWeights(int index, string site) => inner.GetVisionWeights(index, site);   // vision sites are not per text layer: a window must not hide them (#2170)
+
+    /// <inheritdoc/>
+    public IReadOnlyList<(int Index, string Site, LoraLayerWeights Weights)> EnumerateVisionWeights() => inner.EnumerateVisionWeights();
+
+    /// <inheritdoc/>
     public void Dispose() { }
 }
