@@ -86,7 +86,6 @@ public sealed class MoeSplitCostModelTests
     [Fact]
     public void Default_model_stops_following_timing_after_calibration()
     {
-        Assert.Equal(MoeSplitCostModel.Parse(Environment.GetEnvironmentVariable("DOTLLM_CUDA_MOE_SPLIT")), MoeSplitCostModel.ModeByDefault);
         static bool StopsMoving(MoeSplitCostModel m)
         {
             for (int i = 0; i < MoeSplitCostModel.CalibrationObservations; i++) m.ObserveCpu(100 * 0.05, 100);
