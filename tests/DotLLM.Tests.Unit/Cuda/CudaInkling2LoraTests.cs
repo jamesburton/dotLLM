@@ -305,6 +305,20 @@ public sealed unsafe class CudaInkling2LoraTests
         Assert.True(moved > bar, $"{mutant} {site} survived: it moved the output by {moved}, below 4x the parity bound {bar}");
     }
 
+    [SkippableTheory]
+    [MemberData(nameof(SweepData))]
+    public void ZZ_Sweep(string group, float amp)
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 128);
+        using var adapter = rig.Fx.BuildAdapter("g", SitesOfGroup(rig.Fx, group), 5, Alpha, amplitude: amp);
+        float[] cb = CpuRun(rig.Cpu, Prompt), ca = CpuRun(rig.Cpu, Prompt, adapter), ub = rig.CudaRun(Prompt), ua = rig.CudaRun(Prompt, adapter);
+        float floor = MaxAbs(Sub(ub, cb)), effect = MaxAbs(Sub(ca, cb)), err = MaxAbs(Sub(Sub(ua, ub), Sub(ca, cb)));
+        _out.WriteLine($"SWEEP {group} amp {amp}: floor {floor:G3} effect {effect:G3} err {err:G3} err/effect {err / effect:P0}");
+    }
+
+    public static IEnumerable<object[]> SweepData() => new[] { "mlp.gate", "rel_proj", "v_conv_proj", "k_conv_proj", "experts:up_proj", "controllers:attn", "controllers:mlp" }
+        .SelectMany(g => new[] { 0.03f, 0.04f, 0.05f, 0.06f, 0.08f, 0.1f }.Select(a => new object[] { g, a }));
+
     // ───────────────────────────── per-site rank and scale, BF16 prediction, ownership (#2172 / #2207 / #2143) ─────────────────────────────
 
     /// <summary>Every site its own rank (2..7) and scale; the experts of one (layer, kind) group share one when <paramref name="mixExperts"/> is false, and differ per expert when true.</summary>

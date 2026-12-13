@@ -377,6 +377,26 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         PerTrace(fx, adapter, 3, false, act, $"{act} act, layer 3 all sites, rank 70, {(bf16Tmp ? "BF16" : "F32")} tmp", tmpBf16: bf16Tmp);
     }
 
+    /// <summary>Continuing the sequence state under another adapter, the base model or a zero-scale adapter is refused (#2143); position 0 restarts it; the mutant lets it through.</summary>
+    [SkippableFact]
+    public void CrossAdapterContinuation_IsRefused_AndPositionZeroRestarts()
+    {
+        var vk = Vk(Fx(), Opt(Inkling2ActFormat.F32));
+        using var a = Inkling2LoraFixture.BuildAdapter("a", Inkling2LoraFixture.AllSites(), 5, 7f, seed: 11);
+        using var c = Inkling2LoraFixture.BuildAdapter("c", Inkling2LoraFixture.AllSites(), 5, 7f, seed: 29);
+        using var zero = Inkling2LoraFixture.BuildAdapter("zero", Inkling2LoraFixture.AllSites(), 5, alpha: 0f);
+        var m = (IModel)vk;
+        int n = Prompt.Length;
+        using (var _ = m.Forward(Prompt, Enumerable.Range(0, n).ToArray(), -1, null, a, null, true)) { }
+        using (var _ = m.Forward([4], [n], -1, null, a, null, true)) { }
+        foreach (var other in new ILoraAdapter?[] { c, null, zero })
+            Assert.Throws<LoraStateConflictException>(() => { using var _ = m.Forward([4], [n + 1], -1, null, other, null, true); });
+        using (var _ = m.Forward([4], [n + 1], -1, null, a, null, true)) { }
+        using (var _ = m.Forward(Prompt, Enumerable.Range(0, n).ToArray(), -1, null, c, null, true)) { }
+        vk.LoraNoOwnershipGuard = true;
+        try { using var _ = m.Forward([4], [n], -1, null, null, null, true); } finally { vk.LoraNoOwnershipGuard = false; }
+    }
+
     /// <summary>Image + LoRA on the 16-bit default arm, per trace: the adapter on layer 0 sees the injected image rows (chunk 5: the image straddles the boundary).</summary>
     [SkippableFact]
     public void ImagePlusLora_F16_FirstLayer_MatchesTheMergedWeights()

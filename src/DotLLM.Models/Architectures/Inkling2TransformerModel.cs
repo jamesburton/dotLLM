@@ -95,6 +95,8 @@ internal enum Inkling2Mutant
     LoraDownAfterRouteWeight,
     /// <summary>LoRA: the image prefill (<c>ForwardWithImages</c>) runs the base model.</summary>
     LoraDropOnImages,
+    /// <summary>LoRA: the sequence state is not bound to the adapter that advanced it (a cross-adapter continuation is no longer refused).</summary>
+    LoraNoOwnershipGuard,
 }
 
 /// <summary>Receives <c>(name, data, rows, cols)</c> tensors from <see cref="Inkling2TransformerModel"/>'s trace hook (tests / bisection).</summary>
@@ -532,6 +534,8 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
                 throw new ArgumentException($"inkling2 keeps its own sequence state: positions[{i}] = {positions[i]} but the state is at {state.Length + i}.");
         if (state.Length + T > Config.MaxSequenceLength)
             throw new ArgumentOutOfRangeException(nameof(positions), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
+        // The conv windows and K/V are conditioned on the adapter that advanced them: continuing under another adapter, or the base model, is refused before anything runs (#2143).
+        if (Mutant != Inkling2Mutant.LoraNoOwnershipGuard) LoraOwnership.Bind(state, LoraOwnership.LiveOrNull(adapter), continuing: positions[0] > 0, hasHistory: state.Length > 0, "Inkling 2 sequence state");
         if (ReferenceEquals(state, _defaultState)) _defaultSeqAdapted = (positions[0] != 0 && _defaultSeqAdapted) || adapter is not null;   // see ForwardWithRecurrentSnapshots
 
         Inkling2Scratch sc = RentScratch();
