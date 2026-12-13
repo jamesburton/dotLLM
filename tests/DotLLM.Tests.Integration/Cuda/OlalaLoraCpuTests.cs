@@ -13,6 +13,7 @@ namespace DotLLM.Tests.Integration.Cuda;
 /// must match the same adapter MERGED into the F32 weights of the GGUF (<see cref="OlalaLoraTestSupport.WriteMerged"/>, the instrument the CUDA suite measures against), for every site alone, every site together, and
 /// over prefill + decode. No GPU. The finer fixture (non-square distinct dims, mutants) is <c>DotLLM.Tests.Unit.Models.Architectures.OlalaLoraTests</c>.
 /// </summary>
+[Collection(GpuCollection.Name)]   // CPU-only, but it lives in the Cuda namespace: GpuCollectionGuardTests wants every class there serialized (same as OlalaLoraMergedOracleCpuTests)
 public sealed unsafe class OlalaLoraCpuTests
 {
     private readonly ITestOutputHelper _out;
