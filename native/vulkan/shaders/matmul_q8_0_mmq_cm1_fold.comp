@@ -1,0 +1,6 @@
+#version 450
+// #2239 P2 variant of matmul_q8_0_mmq_cm1.comp (MMQ_FOLD_ACC); see mmq_cm1_main.glsl.
+#extension GL_GOOGLE_include_directive : require
+#define MMQ_Q8_0 1
+#define MMQ_FOLD_ACC 1
+#include "mmq_cm1_main.glsl"

@@ -1124,6 +1124,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // ── 1. Projections ───────────────────────────────────────────────────
         bool gdnXq = (seqLen == 1 || SmallRowQ8(seqLen)) && gdnW.QkvDeviceQuantType == QuantizationType.Q8_0 && gdnW.GateDeviceQuantType == QuantizationType.Q8_0
             && gdnW.QkvInputDim == gdnW.GateInputDim && TryPrepareQ8Activations(cmdBuf, _state.NormOutput, gdnW.QkvInputDim, seqLen);
+        // #2239 P2: one Q8_1 quantise of NormOutput for both the qkv and the gate GEMM when they take the int8 path (they stay concurrent).
+        if (!gdnXq && gdnW.GateDeviceQuantType == gdnW.QkvDeviceQuantType && gdnW.QkvInputDim == gdnW.GateInputDim)
+            PrepareDenseCm1(cmdBuf, _state.NormOutput, gdnW.QkvDeviceQuantType, Math.Min(gdnW.QkvOutputDim, gdnW.GateOutputDim), gdnW.QkvInputDim, seqLen);
         RecordMatmul(cmdBuf, gdnW.QkvWeight, gdnW.QkvDeviceQuantType,
             _state.NormOutput, _state.GdnQkvBuf,
             outputDim: gdnW.QkvOutputDim, inputDim: gdnW.QkvInputDim, seqLen: seqLen, xqReady: gdnXq);
@@ -1136,6 +1139,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         RecordMatmul(cmdBuf, gdnW.BetaWeight, gdnW.BetaDeviceQuantType,
             _state.NormOutput, _state.GdnBetaBuf,
             outputDim: gdnW.BetaOutputDim, inputDim: gdnW.BetaInputDim, seqLen: seqLen);
+        EndDenseCm1Group();
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         if (_currentLora is not null)   // #2121: the adapter's input is the post-attn-norm activation; the deltas land before the decay / sigmoid / conv
         {
@@ -3746,6 +3750,79 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// <summary>True for quant types whose prefill GEMM goes through a shared dequant scratch (the IQ-to-F16 path), so two of them cannot run unsynchronised.</summary>
     private static bool IsScratchQuant(QuantizationType qt) => qt is QuantizationType.IQ2_XXS or QuantizationType.IQ2_XS or QuantizationType.IQ2_S or QuantizationType.IQ3_XXS or QuantizationType.IQ3_S or QuantizationType.IQ1_S or QuantizationType.IQ4_NL or QuantizationType.IQ4_XS;
 
+    /// <summary>
+    /// #2239 P2: qwen4exp dense Q8_0 prefill GEMMs (M and K both at least <see cref="DenseCm1MinDim"/>: the GDN / attention projections and the
+    /// out projections; not the gated-residual down (M = 256) or up (K = 256)) on Q8_1 activations and the int8 cooperative-matrix MMQ, llama.cpp's
+    /// activation cluster for these tensors. Off by default; <c>DOTLLM_VK_Q4E_DENSE_CM1=1</c> at startup or setting this per call (A/B).
+    /// </summary>
+    internal static bool DenseCm1 { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_DENSE_CM1") == "1";
+
+    internal static bool DenseCm1Trace { get; set; }
+
+    /// <summary>Largest output rows on the int8 path: the projections only, never an all-row LM head (vocab rows).</summary>
+    internal const int DenseCm1MaxM = 32768;
+
+    /// <summary>Smallest output rows and contraction length a dense GEMM needs to take the int8 path (<see cref="DenseCm1"/>).</summary>
+    internal const int DenseCm1MinDim = 1024;
+
+    /// <summary>Test hook (#2239 P2): dense Q8_0 GEMMs recorded on the int8 cooperative-matrix MMQ.</summary>
+    internal long DenseCm1Dispatches { get; private set; }
+
+    private VulkanDevice.Buffer? _denseCm1Xq, _denseCm1Xds;
+    private readonly List<VulkanDevice.Buffer> _denseCm1Retired = new();   // outgrown rows, freed with the model (recorded commands may still name them)   // private Q8_1 rows: never shared with the MoE / small-row scratch, so no cross-GEMM race
+
+    private (VulkanDevice.Buffer? Input, int K, int N) _denseCm1Pre;   // rows already quantised for a group of GEMMs over the same input (see PrepareDenseCm1)
+
+    private bool DenseCm1Applies(int m, int k, int n, out MatMulMmqCm1Kernel? cm1)
+    {
+        cm1 = null;
+        if (!DenseCm1 || Config.Architecture != Architecture.Qwen4Exp || n <= SmallRowMaxRows || m < DenseCm1MinDim || k < DenseCm1MinDim || (k & 31) != 0
+            || m > DenseCm1MaxM) return false;
+        cm1 = _kernels.SharedQ8MmqCm1 ?? _kernels.MatMulQ8MmqCm1;
+        return cm1 is not null && _kernels.QuantizeQ8_1RowsActivations is not null && cm1.SupportsK(k);
+    }
+
+    private void QuantizeDenseCm1(nint cmdBuf, VulkanDevice.Buffer input, int k, int n)
+    {
+        long qb = QuantizeQ8_1RowsKernel.PackedBytes(n, k), sb = QuantizeQ8_1RowsKernel.ScaleBytes(n, k);
+        if (_denseCm1Xq is null || _denseCm1Xq.Size < qb || _denseCm1Xds!.Size < sb)
+        {
+            // Grow only; never free here: commands already recorded into this (not yet submitted) command buffer may still name the old rows.
+            if (_denseCm1Xq is not null) _denseCm1Retired.Add(_denseCm1Xq);
+            if (_denseCm1Xds is not null) _denseCm1Retired.Add(_denseCm1Xds);
+            _denseCm1Xq = _device.AllocateDeviceLocal(Math.Max(qb, _denseCm1Xq?.Size ?? 0));
+            _denseCm1Xds = _device.AllocateDeviceLocal(Math.Max(sb, _denseCm1Xds?.Size ?? 0));
+        }
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);   // WAR: an earlier dense cm1 GEMM may still read the private rows
+        _kernels.QuantizeQ8_1RowsActivations!.Record(cmdBuf, input, _denseCm1Xq, _denseCm1Xds!, n: n, k: k);
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);
+    }
+
+    /// <summary>
+    /// Quantises <paramref name="input"/> once for the group of dense GEMMs that follow (e.g. the GDN qkv and gate projections, which read the same
+    /// rows and run concurrently): each GEMM of the group that takes the int8 path then skips its own quantise and barriers. Call
+    /// <see cref="EndDenseCm1Group"/> after the group. False (nothing recorded) when the int8 path does not apply to the widest GEMM.
+    /// </summary>
+    private bool PrepareDenseCm1(nint cmdBuf, VulkanDevice.Buffer input, QuantizationType qt, int m, int k, int n)
+    {
+        if (qt != QuantizationType.Q8_0 || !DenseCm1Applies(m, k, n, out _)) return false;
+        QuantizeDenseCm1(cmdBuf, input, k, n);
+        _denseCm1Pre = (input, k, n);
+        return true;
+    }
+
+    private void EndDenseCm1Group() => _denseCm1Pre = default;
+
+    private bool TryRecordDenseCm1(nint cmdBuf, VulkanDevice.Buffer weights, VulkanDevice.Buffer input, VulkanDevice.Buffer output, int m, int k, int n)
+    {
+        if (DenseCm1Trace && DenseCm1 && n > SmallRowMaxRows) Console.Error.WriteLine($"[densecm1] m={m} k={k} n={n} applies={DenseCm1Applies(m, k, n, out _)}");
+        if (!DenseCm1Applies(m, k, n, out var cm1)) return false;
+        if (!(ReferenceEquals(_denseCm1Pre.Input, input) && _denseCm1Pre.K == k && _denseCm1Pre.N == n)) QuantizeDenseCm1(cmdBuf, input, k, n);
+        cm1!.Record(cmdBuf, weights, _denseCm1Xq!, _denseCm1Xds!, output, m: m, k: k, n: n);
+        DenseCm1Dispatches++;
+        return true;
+    }
+
     private void RecordMatmul(
         nint cmdBuf,
         VulkanDevice.Buffer weights, QuantizationType weightQt,
@@ -3775,6 +3852,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                     CountSmallRow(SmallRowPath.Q8Multi);
                     _kernels.MatMulQ8Multi.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);   // #1374: 9..16 rows, F32 activations (the MMVQ multi stops at 8)
                 }
+                else if (TryRecordDenseCm1(cmdBuf, weights, input, output, outputDim, inputDim, seqLen)) { }
                 else if (_kernels.MatMulQ8GemmCoopmat is not null)
                     _kernels.MatMulQ8GemmCoopmat.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
                 else
@@ -4074,6 +4152,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// <inheritdoc/>
     public void Dispose()
     {
+        _denseCm1Xq?.Dispose(); _denseCm1Xds?.Dispose();
+        foreach (var b in _denseCm1Retired) b.Dispose();
         _gumbelHostDrawer?.Dispose();
         _tapState?.Dispose();
         Interlocked.Exchange(ref _tapSpareClone, null)?.Dispose();

@@ -1,0 +1,6 @@
+#version 450
+// #2239 P2 variant of matmul_q8_0_mmq_cm1.comp (MMQ_ACC_CEILING); see mmq_cm1_main.glsl.
+#extension GL_GOOGLE_include_directive : require
+#define MMQ_Q8_0 1
+#define MMQ_ACC_CEILING 1
+#include "mmq_cm1_main.glsl"

@@ -33,6 +33,7 @@ if (args[0] == "tier") { TierRun.Run(args); return; }
 if (args[0] == "kbench") { KBench.Run(args); return; }
 if (args[0] == "grbench") { GrBench.Run(args); return; }
 if (args[0] == "grdbench") { GrdBench.Run(args); return; }
+if (args[0] == "cm1bench") { Cm1Bench.Run(args); return; }
 if (args[0] == "moetile") { MoeTileBench.Run(args); return; }
 if (args[0] == "qsabench") { QsaBench.Run(args); return; }
 if (args[0] == "iqbench") { IqKBench.Run(args); return; }
@@ -389,6 +390,17 @@ void Exec(string line, StringBuilder o)
             Setp(a[4], a[5]);
             ta.Sort(); tb.Sort();
             o.AppendLine($"abfwd rows={rows} ctx={ctx} {a[4]}: A={a[5]} min {ta[0]:F1} med {ta[ta.Count / 2]:F1} | B={a[6]} min {tb[0]:F1} med {tb[tb.Count / 2]:F1} ms");
+            break;
+        }
+        case "corecount":   // corecount <Prop> <rows> : delta of an instance counter on the hybrid core over one <rows>-row forward (proof the path ran)
+        {
+            const System.Reflection.BindingFlags bf = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+            var core = typeof(VulkanQwen4ExpTransformerModel).GetField("_core", bf)!.GetValue(model)!;
+            var pi = core.GetType().GetProperty(a[1], bf)!;
+            int rows = int.Parse(a[2]);
+            long c0 = (long)pi.GetValue(core)!;
+            TimeFwd(rows, 0, 3);
+            o.AppendLine($"corecount {a[1]} rows={rows}: {(long)pi.GetValue(core)! - c0}");
             break;
         }
         case "sleep":   // sleep <seconds> : idle gap between blocks (the box throttles under minutes of sustained GPU load)

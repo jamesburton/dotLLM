@@ -70,6 +70,13 @@
 // Weight bytes an L2-friendly group of M tiles may span before the next N tile starts over (llama.cpp GROUP_A_BUDGET).
 #define GROUP_A_BUDGET (16u * 1024u * 1024u)
 
+// #2239 P2 accumulate variants (llama.cpp b7a59f3f): MMQ_MAGIC_BIAS, MMQ_FOLD_ACC; MMQ_ACC_CEILING is a timing-only arm (wrong outputs).
+#if defined(MMQ_MAGIC_BIAS) && !defined(MMQ_ACC_CEILING)
+#define MMQ_ACC_INIT 0x4B400000
+#define MMQ_ACC_BIAS_F 12582912.0
+#else
+#define MMQ_ACC_INIT 0
+#endif
 #define BLOCK_SIZE ((BM / WM) * (BN / WN) * WARP)
 layout(local_size_x = MMQ_THREADS, local_size_y = 1, local_size_z = 1) in;   // BLOCK_SIZE (default: two wave64 subgroups)
 
@@ -502,15 +509,35 @@ void main() {
                     }
                     [[unroll]] for (uint cc = 0u; cc < CMS_COL; cc++) {
                         coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc =
-                            coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0);
+                            coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(MMQ_ACC_INIT);
                         [[unroll]] for (uint h = 0u; h < K_SUB; h++)
                             acc = coopMatMulAdd(cache_a[r * K_SUB + h], cache_b[cc * K_SUB + h], acc);
                         uint t = (r * CMS_COL + cc) * CM_ELEMS;
                         [[unroll]] for (uint e = 0u; e < CM_ELEMS; e++) {
-#if HAS_MIN
-                            sums[t + e] += fma(float(acc[e]) * scale_a[e], scale_b[cc], min_a[e] * sum_b[cc]);
+#if defined(MMQ_ACC_CEILING)
+                            // #2239 P2 timing-only ceiling: keep the int8 MMA live, drop the int->float conversion and the scale math. Outputs are wrong.
+                            sums[t + e] += intBitsToFloat(acc[e]);
 #else
-                            sums[t + e] += float(acc[e]) * scale_a[e] * scale_b[cc];
+#if defined(MMQ_MAGIC_BIAS)
+                            // #2239 P2 (llama.cpp mul_mmq_cm1 cm1_accumulate): the int32 accumulator started at the bits of 1.5 * 2^23, so its bit pattern
+                            // read as float is 12582912 + acc exactly (|acc| <= 32 * 127 * 127 < 2^22): one fma replaces the int->float conversion.
+                            float af = fma(intBitsToFloat(acc[e]), scale_a[e], -MMQ_ACC_BIAS_F * scale_a[e]);
+#else
+                            float af = float(acc[e]) * scale_a[e];
+#endif
+#if HAS_MIN
+#if defined(MMQ_FOLD_ACC)
+                            sums[t + e] = fma(af, scale_b[cc], sums[t + e] + min_a[e] * sum_b[cc]);
+#else
+                            sums[t + e] += fma(af, scale_b[cc], min_a[e] * sum_b[cc]);
+#endif
+#else
+#if defined(MMQ_FOLD_ACC)
+                            sums[t + e] = fma(af, scale_b[cc], sums[t + e]);   // #2239 P2: the previous sum folded into the fma addend
+#else
+                            sums[t + e] += af * scale_b[cc];
+#endif
+#endif
 #endif
                         }
                     }

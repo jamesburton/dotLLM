@@ -120,9 +120,17 @@ public sealed class MatMulMmqCm1Kernel : IDisposable
         return CreateCore(device, spvDir, QuantizationType.Q8_0, grouped: false, gateUp: true);
     }
 
-    private static MatMulMmqCm1Kernel CreateCore(VulkanDevice device, string spvDir, QuantizationType quant, bool grouped, int rowTile = RowTile, bool gateUp = false)
+    /// <summary>
+    /// Kernel-only bench seam (#2239 P2): a dense Q8_0 kernel from an explicit SPIR-V file (e.g. an accumulate variant). No layout check, so a
+    /// timing-only variant with wrong outputs can still be created.
+    /// </summary>
+    internal static MatMulMmqCm1Kernel CreateDenseQ8VariantForBench(VulkanDevice device, string spvDir, string spvFile)
+        => CreateCore(device, spvDir, QuantizationType.Q8_0, grouped: false, spvFileOverride: spvFile);
+
+    private static MatMulMmqCm1Kernel CreateCore(VulkanDevice device, string spvDir, QuantizationType quant, bool grouped, int rowTile = RowTile, bool gateUp = false,
+                                                 string? spvFileOverride = null)
     {
-        var module = VulkanModule.LoadFromFile(device, Path.Combine(spvDir, SpvName(quant, grouped, rowTile, gateUp)));
+        var module = VulkanModule.LoadFromFile(device, Path.Combine(spvDir, spvFileOverride ?? SpvName(quant, grouped, rowTile, gateUp)));
         int bufferCount = grouped || gateUp ? 5 : 4;
         ComputePipeline pipeline;
         try
