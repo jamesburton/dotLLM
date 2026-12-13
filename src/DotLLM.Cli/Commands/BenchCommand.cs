@@ -86,10 +86,10 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
         [CommandOption("--n-cpu-moe")]
         [Description(
             "MoE CPU/GPU expert offload (#370, llama.cpp --n-cpu-moe equivalent, Vulkan " +
-            "Qwen3MoeHybrid only): put the first N MoE layers' routed experts on the CPU " +
+            "Qwen3MoeHybrid/Lfm2Moe): put routed experts in the first N layer indices on the CPU " +
             "instead of the GPU, trading decode/prefill throughput for reduced device " +
             "memory. 0 = fully GPU-resident/streaming (default). No-op on cpu/cuda backends " +
-            "or non-Qwen3MoeHybrid Vulkan models.")]
+            "or other Vulkan models.")]
         [DefaultValue(0)]
         public int NCpuMoeLayers { get; set; }
 
@@ -248,6 +248,14 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
                         AnsiConsole.MarkupLine(
                             $"[grey]MoE CPU offload: {vkMoe.NCpuMoeLayers} layer(s), " +
                             $"~{vkMoe.EstimatedCpuOffloadVramSavedBytes / (1024.0 * 1024.0):F0} MiB " +
+                            "GPU expert-bank upload avoided.[/]");
+                    }
+                    if (model is DotLLM.Vulkan.VulkanLfm2MoeTransformerModel vkLfm
+                        && vkLfm.NCpuMoeLayers > 0 && !settings.Json)
+                    {
+                        AnsiConsole.MarkupLine(
+                            $"[grey]MoE CPU offload: first {vkLfm.NCpuMoeLayers} layer indices, " +
+                            $"at least {vkLfm.EstimatedCpuOffloadVramSavedBytes / (1024.0 * 1024.0):F0} MiB " +
                             "GPU expert-bank upload avoided.[/]");
                     }
                     break;

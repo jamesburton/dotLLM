@@ -72,7 +72,7 @@ public static class VulkanModelLoader
     /// <param name="config">Model configuration extracted from <paramref name="gguf"/>.</param>
     /// <param name="spvDir">Directory containing compiled SPIR-V blobs.</param>
     /// <param name="nCpuMoeLayers">
-    /// MoE expert-bank layers to keep on the CPU (Qwen3MoeHybrid only). <c>-1</c> auto-selects.
+    /// Leading layer indices whose MoE expert banks stay on CPU (Qwen3MoeHybrid and Lfm2Moe). <c>-1</c> reads DOTLLM_N_CPU_MOE.
     /// Ignored by architectures without a routed expert bank.
     /// </param>
     /// <returns>
@@ -105,7 +105,7 @@ public static class VulkanModelLoader
             case Architecture.Lfm2Moe:
             {
                 // LFM2.5-24B-A2B (#1015): gated short-conv + GQA hybrid, dense-then-MoE FFN; Q4_0 weights are served as exact Q8_0.
-                var lfm = VulkanLfm2MoeTransformerModel.BuildFromGguf(device, gguf, config, spvDir);
+                var lfm = VulkanLfm2MoeTransformerModel.BuildFromGguf(device, gguf, config, spvDir, nCpuMoeLayers);
                 return (lfm, size => lfm.CreateKvCache(size));
             }
 

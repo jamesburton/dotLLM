@@ -44,6 +44,16 @@ See [CUDA.md](CUDA.md) for the low-level architecture: PTX loading, P/Invoke dec
 
 ### Relationship to CPU Path
 
+LFM2-MoE Vulkan supports CPU placement of routed experts through `bench --n-cpu-moe N`
+or `DOTLLM_N_CPU_MOE=N` when a caller uses the loader's default layer count. `N` counts
+leading layer indices, including dense layers: LFM2.5's first two layers have no routed
+bank, so `N=2` saves no expert memory and `N=40` places all 38 routed banks on CPU.
+These banks are never uploaded. Convolution, attention, normalization, residuals, and
+the output head remain on Vulkan; normalized FFN rows make a fenced host round trip
+and use the same sigmoid/bias routing and packed expert execution as the CPU model.
+This trades throughput for device capacity. It does not enable the generic
+`--gpu-layers` layer split, and Vulkan LoRA remains unsupported on this model.
+
 Both `TransformerModel` (CPU) and `CudaTransformerModel` (GPU) implement `IModel`. The `TextGenerator` is backend-agnostic — it calls `model.Forward()` regardless of which backend produced the logits.
 
 The CPU and GPU forward passes are **separate implementations** because:

@@ -431,6 +431,17 @@ public sealed unsafe class Lfm2MoeTransformerModel : IModel
         Gemm(lw.DenseDown.Ptr, lw.DenseDown.Qt, g, normOut, lw.DenseDown.OutDim, F, T);
     }
 
+    /// <summary>Runs only the routed FFN for a Vulkan CPU-placed layer, with normalization already applied.</summary>
+    internal void ForwardOffloadedMoe(int layer, int seqLen, Span<float> normOut)
+    {
+        var moe = _layers[layer].Moe ?? throw new ArgumentException("Layer has no routed experts.", nameof(layer));
+        if (seqLen <= 0 || normOut.Length != checked(seqLen * Config.HiddenSize))
+            throw new ArgumentException("Expected seqLen * HiddenSize normalized values.", nameof(normOut));
+        _s.Ensure(seqLen, Config, _lCache, 1);
+        fixed (float* values = normOut)
+            ForwardMoe(moe, layer, seqLen, Config.HiddenSize, values);
+    }
+
     private void ForwardMoe(MoeLayerWeights moe, int layer, int T, int H, float* normOut)
     {
         int E = moe.NumExperts, K = moe.NumExpertsPerTok, I = moe.IntermediateSize;

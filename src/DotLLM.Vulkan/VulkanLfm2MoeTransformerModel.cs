@@ -45,6 +45,7 @@ public sealed unsafe class VulkanLfm2MoeTransformerModel : IModel
     private long _deviceWeightBytes;
 
     private VulkanDevice.Buffer? _denseGate, _denseUp;
+    private VulkanDevice.Buffer? _convProj;
     private int _denseCapacity;
     private VulkanDevice.Buffer? _multiRowLogits;
     private int _multiRowLogitsRows;
@@ -54,10 +55,17 @@ public sealed unsafe class VulkanLfm2MoeTransformerModel : IModel
     public ModelConfig Config { get; }
 
     /// <inheritdoc/>
-    public long ComputeMemoryBytes => _host.ComputeMemoryBytes + _deviceWeightBytes + _defaultState.AllocatedBytes;
+    public long ComputeMemoryBytes => _host.ComputeMemoryBytes + _deviceWeightBytes + _defaultState.AllocatedBytes
+        + (_convProj?.Size ?? 0);
 
     /// <summary>Number of full-attention layers.</summary>
     public int AttentionLayerCount => _host.AttentionLayerCount;
+
+    /// <summary>Leading layer indices whose routed experts stay on CPU; dense layers have no expert bank to move.</summary>
+    public int NCpuMoeLayers { get; }
+
+    /// <summary>Conservative expert-bank bytes whose GPU upload was avoided by CPU placement.</summary>
+    public long EstimatedCpuOffloadVramSavedBytes { get; }
 
     /// <summary>Creates the sparse (attention-layers-only) KV cache this model expects.</summary>
     public VulkanNemotronHKvCache CreateKvCache(int maxSeqLen) => _host.CreateKvCache(maxSeqLen);
@@ -83,11 +91,12 @@ public sealed unsafe class VulkanLfm2MoeTransformerModel : IModel
         public int GateOut;
         // routed MoE
         public VulkanQwen3MoeMoeUpload.LayerBundle? Moe;
+        public bool CpuMoe;
     }
 
     private VulkanLfm2MoeTransformerModel(VulkanDevice device, ModelConfig config, GgufFile? gguf, Lfm2MoeTransformerModel cpu,
         VulkanQwen3MoeHybridTransformerModel host, LayerDev[] layers, int[] convOrdinal, int convLayers, int ropeDim, float ropeTheta,
-        long deviceBytes, List<nint> ownedHost)
+        long deviceBytes, List<nint> ownedHost, int nCpuMoeLayers, long savedBytes)
     {
         _device = device;
         Config = config;
@@ -103,13 +112,16 @@ public sealed unsafe class VulkanLfm2MoeTransformerModel : IModel
         _ropeTheta = ropeTheta;
         _deviceWeightBytes = deviceBytes;
         _ownedHost = ownedHost;
+        NCpuMoeLayers = nCpuMoeLayers;
+        EstimatedCpuOffloadVramSavedBytes = savedBytes;
         _defaultState = new VulkanLfm2ConvStateCache(device, convLayers, _lCache - 1, config.HiddenSize);
     }
 
     // ── Loading ──────────────────────────────────────────────────────────────
 
     /// <summary>Builds the Vulkan model from an opened GGUF (which must outlive the model).</summary>
-    public static VulkanLfm2MoeTransformerModel BuildFromGguf(VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir)
+    public static VulkanLfm2MoeTransformerModel BuildFromGguf(VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir,
+        int nCpuMoeLayers = -1)
     {
         ArgumentNullException.ThrowIfNull(device);
         ArgumentNullException.ThrowIfNull(gguf);
@@ -119,10 +131,15 @@ public sealed unsafe class VulkanLfm2MoeTransformerModel : IModel
         if (!Lfm2ShortConvF32Kernel.IsSupportedOn(spvDir))
             throw new FileNotFoundException($"lfm2_shortconv_f32.spv not found in {spvDir}.");
 
+        if (nCpuMoeLayers < 0)
+            nCpuMoeLayers = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_N_CPU_MOE"), out int requested) ? requested : 0;
+        nCpuMoeLayers = Math.Clamp(nCpuMoeLayers, 0, config.NumLayers);
+
         var cpu = Lfm2MoeTransformerModel.LoadFromGguf(gguf, config);
         int hidden = config.HiddenSize;
         var owned = new List<nint>();
         long bytes = 0;
+        long savedBytes = 0;
 
         var (embPtr, embQt) = cpu.TokenEmbed;
         var (outPtr, outQt, outM, outK) = cpu.Output;
@@ -146,8 +163,8 @@ public sealed unsafe class VulkanLfm2MoeTransformerModel : IModel
 
         // Reusable host scratch for the transcoded routed banks (freed after each layer's upload, which copies through staging).
         long bankQ8Bytes = 0;
-        foreach (var l in cpu.LayerWeights)
-            if (!native && l.Moe is { } m) bankQ8Bytes = Math.Max(bankQ8Bytes, Q4_0ToQ8_0.Q8Bytes((long)m.NumExperts * m.IntermediateSize * hidden / 32 * 18));
+        for (int i = nCpuMoeLayers; i < cpu.LayerWeights.Length; i++)
+            if (!native && cpu.LayerWeights[i].Moe is { } m) bankQ8Bytes = Math.Max(bankQ8Bytes, Q4_0ToQ8_0.Q8Bytes((long)m.NumExperts * m.IntermediateSize * hidden / 32 * 18));
         nint bankG = 0, bankU = 0, bankD = 0;
         if (bankQ8Bytes > 0)
         {
@@ -195,6 +212,16 @@ public sealed unsafe class VulkanLfm2MoeTransformerModel : IModel
 
                 if (cl.Moe is { } moe)
                 {
+                    if (i < nCpuMoeLayers)
+                    {
+                        ld.CpuMoe = true;
+                        long elements = (long)moe.NumExperts * moe.IntermediateSize * hidden;
+                        savedBytes += Dequantize.RowByteSize(elements, moe.GateExpsRawQt)
+                            + Dequantize.RowByteSize(elements, moe.UpExpsRawQt)
+                            + Dequantize.RowByteSize(elements, moe.DownExpsRawQt);
+                        layers[i] = ld;
+                        continue;
+                    }
                     long perBank = (long)moe.NumExperts * moe.IntermediateSize * hidden / 32 * 18;   // Q4_0 source bytes of one bank
                     if (moe.GateExpsRawQt != QuantizationType.Q4_0 || moe.UpExpsRawQt != QuantizationType.Q4_0 || moe.DownExpsRawQt != QuantizationType.Q4_0)
                         throw new NotSupportedException(
@@ -237,7 +264,8 @@ public sealed unsafe class VulkanLfm2MoeTransformerModel : IModel
         }
 
         int[] convOrd = cpu.ConvOrdinalForLayer;
-        return new VulkanLfm2MoeTransformerModel(device, config, gguf, cpu, host, layers, convOrd, cpu.ConvLayerCount, ropeDim, ropeTheta, bytes, owned);
+        return new VulkanLfm2MoeTransformerModel(device, config, gguf, cpu, host, layers, convOrd, cpu.ConvLayerCount, ropeDim, ropeTheta, bytes, owned,
+            nCpuMoeLayers, savedBytes);
     }
 
     private static nint AllocPages(long bytes)
@@ -491,7 +519,26 @@ public sealed unsafe class VulkanLfm2MoeTransformerModel : IModel
             Fb(cmd);
             cmd = Stage(cmd, "norm_ffn");
 
-            if (ld.Moe is { } moe)
+            if (ld.CpuMoe)
+            {
+                // Preserve the GPU residual snapshot across the fenced host FFN round trip.
+                KernelSupport.ComputeToHostBarrier(cmd);
+                submit.SubmitAndWait();
+                int elements = checked(T * H);
+                float[] values = ArrayPool<float>.Shared.Rent(elements);
+                try
+                {
+                    var hostRows = values.AsSpan(0, elements);
+                    _device.Download(st.NormOutput, hostRows);
+                    _cpu.ForwardOffloadedMoe(layer, T, hostRows);
+                    _device.Upload(hostRows, st.NormOutput);
+                }
+                finally { ArrayPool<float>.Shared.Return(values); }
+                submit.Begin();
+                cmd = submit.CommandBuffer;
+                KernelSupport.HostToComputeBarrier(cmd);
+            }
+            else if (ld.Moe is { } moe)
             {
                 _host.LfmRecordMoe(cmd, moe, ld.FfnNorm, T);
                 cmd = submit.CommandBuffer;   // the host's split-submit stage profile re-begins the buffer
@@ -582,12 +629,14 @@ public sealed unsafe class VulkanLfm2MoeTransformerModel : IModel
     private bool EnsureDense(int T)
     {
         if (_denseGate is not null && _denseCapacity >= T) return false;
-        _denseGate?.Dispose(); _denseUp?.Dispose();
+        _denseGate?.Dispose(); _denseUp?.Dispose(); _convProj?.Dispose();
         int cap = 1;
         while (cap < T) cap *= 2;
         long f = Config.IntermediateSize;
         _denseGate = _device.AllocateDeviceLocal((long)cap * f * sizeof(float));
         _denseUp = _device.AllocateDeviceLocal((long)cap * f * sizeof(float));
+        // Conv emits [B | C | X], independent of routing top-k. MoE scratch can be smaller than 3H.
+        _convProj = _device.AllocateDeviceLocal((long)cap * 3 * Config.HiddenSize * sizeof(float));
         _denseCapacity = cap;
         return true;
     }
@@ -607,7 +656,7 @@ public sealed unsafe class VulkanLfm2MoeTransformerModel : IModel
         var st = _host.Q4State;
         var conv = _host.Q4Kernels.Lfm2ShortConv!;
         var state = _activeState!.GetBuffer(ordinal);
-        var proj = st.MoeExpandedInput;   // [T, 4*H] scratch >= [T, 3*H]: free while a conv layer runs
+        var proj = _convProj!;           // [T, 3*H], independent of the model's routing top-k
         var y = st.AttnOutput;            // [T, H]
         _host.Q4RecordMatmul(cmd, ld.InProj!, ld.InProjQt, st.NormOutput, proj, 3 * H, H, T);
         cmd = Stage(cmd, "conv_inproj");
@@ -705,7 +754,7 @@ public sealed unsafe class VulkanLfm2MoeTransformerModel : IModel
             l.Gate?.Dispose(); l.Up?.Dispose(); l.Down?.Dispose();
             l.Moe?.Dispose();
         }
-        _denseGate?.Dispose(); _denseUp?.Dispose(); _multiRowLogits?.Dispose();
+        _denseGate?.Dispose(); _denseUp?.Dispose(); _convProj?.Dispose(); _multiRowLogits?.Dispose();
         _host.Dispose();
         foreach (nint p in _ownedHost) NativeMemory.AlignedFree((void*)p);
         _ownedHost.Clear();
