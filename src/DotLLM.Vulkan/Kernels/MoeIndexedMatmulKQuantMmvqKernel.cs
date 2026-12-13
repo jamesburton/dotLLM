@@ -50,7 +50,7 @@ public sealed class MoeIndexedMatmulKQuantMmvqKernel : IDisposable
     /// Loads <c>moe_indexed_matmul_{q4_k_xdiv,q5_k,q6_k}_mmvq.spv</c> (or the Q4_K / Q5_K multi-row <c>_mr</c> variant) from <paramref name="spvDir"/> and builds the pipeline. Returns
     /// <c>null</c> when the SPV is missing or the device lacks integer-dot-product support (callers keep their scalar/MMQ fallback).
     /// </summary>
-    public static MoeIndexedMatmulKQuantMmvqKernel? TryCreate(VulkanDevice device, string spvDir, MoeGroupedKQuant quant, int rowsPerGroup = 1)
+    public static MoeIndexedMatmulKQuantMmvqKernel? TryCreate(VulkanDevice device, string spvDir, MoeGroupedKQuant quant, int rowsPerGroup = 1, bool vectorized = false)
     {
         if (!device.HasIntegerDotProduct)
             return null;
@@ -58,10 +58,13 @@ public sealed class MoeIndexedMatmulKQuantMmvqKernel : IDisposable
         (string name, int blockBytes) = quant switch
         {
             MoeGroupedKQuant.Q4_K => (rowsPerGroup > 1 ? "moe_indexed_matmul_q4_k_mmvq_xdiv_mr.spv" : "moe_indexed_matmul_q4_k_mmvq_xdiv.spv", QuantFormat.Q4_KBlockBytes),
-            MoeGroupedKQuant.Q5_K => (rowsPerGroup > 1 ? "moe_indexed_matmul_q5_k_mmvq_mr.spv" : "moe_indexed_matmul_q5_k_mmvq.spv", 176),
+            MoeGroupedKQuant.Q5_K => (rowsPerGroup > 1 ? (vectorized ? "moe_indexed_matmul_q5_k_mmvq_mr_v.spv" : "moe_indexed_matmul_q5_k_mmvq_mr.spv") : "moe_indexed_matmul_q5_k_mmvq.spv", 176),
             _ => (rowsPerGroup > 1 ? "moe_indexed_matmul_q6_k_mmvq_mr.spv" : "moe_indexed_matmul_q6_k_mmvq.spv", 210),
         };
-        // Multi-row variants exist for Q4_K (#876), Q5_K (#1049) and Q6_K (#2239 V2).
+        // Multi-row variants exist for Q4_K (#876), Q5_K (#1049) and Q6_K (#2239 V2). The Q5_K multi-row one also has a vectorised-read
+        // build (#2239 D3, bit-identical: uvec4 super-block loads, word-parallel unpack); other quants ignore vectorized.
+        if (vectorized && (quant != MoeGroupedKQuant.Q5_K || rowsPerGroup <= 1))
+            return null;
         string path = Path.Combine(spvDir, name);
         if (!File.Exists(path))
             return null;
