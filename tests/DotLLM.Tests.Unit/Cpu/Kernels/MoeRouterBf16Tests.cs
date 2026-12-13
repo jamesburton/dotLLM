@@ -11,6 +11,7 @@ namespace DotLLM.Tests.Unit.Cpu.Kernels;
 /// Pins (a) the resolver, (b) the resident bytes (2 per element, no F32 copy built), (c) the Route arithmetic against a double reference built from the BF16 bytes,
 /// and carries the controls that make each bound able to fail (a truncated-mantissa narrowing, a skipped router, the wrong activation contract).
 /// </summary>
+[Collection("MoeRouterFormat")]
 public sealed unsafe class MoeRouterBf16Tests
 {
     private const int E = 16, H = 512;

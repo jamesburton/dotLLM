@@ -11,6 +11,7 @@ namespace DotLLM.Tests.Unit.Cpu.Kernels;
 /// (<see cref="MoeSwiGluMlp.Route"/> with <c>gateWeightsQ8</c>) against an independent scalar reference, and prove it is not the F32 router or the F32-activation variant:
 /// the three differ by far more than the tolerance on this data, so a wrong block scale, a missing activation quantisation or a skipped router would fail here.
 /// </summary>
+[Collection("MoeRouterFormat")]
 public sealed unsafe class MoeRouterNarrowingTests
 {
     private const int E = 16, H = 512;
