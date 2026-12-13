@@ -254,10 +254,14 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
         RequireAdapterAcceptable(adapter);
+        var applied = DotLLM.Core.Lora.KvAdapterOwnership.Applied(adapter);   // a zero-scale adapter is the base model's cache owner (#2359)
+        if (!LoraOwnershipGuardDisabled) DotLLM.Core.Lora.KvAdapterOwnership.Require(kvCache, applied, positions);   // before either stage uploads anything
         var w = LoraWindows.Applied(adapter);   // null where the adapter has no entry on a stage's layers: that stage runs its base path
         if (w[0] is { } w0) _stage0.PrepareAdapter(w0, tokenIds.Length);
         if (w[1] is { } w1) _stage1.PrepareAdapter(w1, tokenIds.Length);
-        return ForwardCore(tokenIds, positions, deviceId, kvCache, w[0], w[1]);
+        _kvOwner = applied;
+        try { return ForwardCore(tokenIds, positions, deviceId, kvCache, w[0], w[1]); }
+        finally { _kvOwner = null; }
     }
 
     /// <summary>
@@ -271,6 +275,11 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
         _stage1.ReleaseAdapterUploads(adapter);
     }
 
+    private DotLLM.Core.Lora.ILoraAdapter? _kvOwner;   // the applied adapter of the forward in flight (#2359); null for the base model
+
+    /// <summary>Test seam (#2359 mutant): turns the KV-cache adapter-ownership guard off.</summary>
+    internal bool LoraOwnershipGuardDisabled { get; set; }
+
     private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
         DotLLM.Core.Lora.ILoraAdapter? window0, DotLLM.Core.Lora.ILoraAdapter? window1)
     {
@@ -281,6 +290,9 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
             throw new ArgumentException(
                 $"Expected a {nameof(VulkanPipelineKvCache)} from {nameof(CreateKvCache)}, got {kvCache.GetType().Name}.",
                 nameof(kvCache));
+
+        // #2359: the pipeline cache holds adapter-dependent K/V on both stages: bound to the adapter that wrote it before either stage touches it (position 0 rebinds).
+        if (!LoraOwnershipGuardDisabled) DotLLM.Core.Lora.KvAdapterOwnership.Bind(pipeline, _kvOwner, positions);
 
         int seqLen = tokenIds.Length;
 
@@ -315,6 +327,8 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
         // Every request carries its own adapter (#2143): admit them all and upload every window on its stage (scratch sized for its rows) before any stage runs and
         // before the producer / consumer threads start, so a refusal never leaves earlier requests advanced and no upload races a running stage.
         // Each stage pins the whole batch's windows, so one request's upload never evicts another's under memory pressure (#2131 LRU eviction).
+        // #2359: every cache of the batch must be continuable by its request before any stage runs (a refusal leaves every cache as it was); each is bound as its request starts.
+        if (!LoraOwnershipGuardDisabled) DotLLM.Core.Lora.KvAdapterOwnership.RequireBatch(requests);
         HashSet<DotLLM.Core.Lora.ILoraAdapter>? keep0 = null, keep1 = null;
         for (int i = 0; i < n; i++)
             if (requests[i].Adapter is { } requestAdapter)
@@ -338,6 +352,8 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
             results[0] = Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter);
             return results;
         }
+
+        if (!LoraOwnershipGuardDisabled) DotLLM.Core.Lora.KvAdapterOwnership.BindBatch(requests);   // #2359: the batch was admitted above; every pipeline cache now belongs to its request's adapter
 
         // Bounded queue (depth ~2) gives backpressure so the stage-0 producer runs at most a couple of
         // sequences ahead of stage-1. CancellationToken lets a consumer failure unblock a producer parked
