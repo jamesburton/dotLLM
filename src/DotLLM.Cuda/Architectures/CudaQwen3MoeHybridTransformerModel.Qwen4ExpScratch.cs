@@ -13,8 +13,14 @@ namespace DotLLM.Cuda.Architectures;
 public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
 {
     private PrefillScratchPlanner? _q4Scratch;
-    internal PrefillScratchPlanner Q4Scratch => _q4Scratch ??= new PrefillScratchPlanner(new Q4ScratchHost(this), Q4AutoChunkMax, Q4AutoChunkFloor, Q4AutoDecisionRows, Q4HeadTileRows,
-        m => Console.Error.WriteLine($"[dotllm] qwen4exp CUDA {m}"));
+    internal PrefillScratchPlanner Q4Scratch => _q4Scratch ??= NewQ4Scratch();
+
+    private PrefillScratchPlanner NewQ4Scratch()
+    {
+        var host = new Q4ScratchHost(this);
+        return new PrefillScratchPlanner(host, Q4AutoChunkMax, Q4AutoChunkFloor, Q4AutoDecisionRows, Q4HeadTileRows,
+            m => Console.Error.WriteLine($"[dotllm] qwen4exp CUDA {m}{host.MemoryNote()}"));
+    }
 
     /// <summary>The automatic chunk once chosen (0 before the first forward longer than <see cref="Q4AutoDecisionRows"/>). It only ever shrinks, when a later forward needs buffers that no longer fit beside it.</summary>
     internal int Q4AutoChunkChosen => _q4Scratch?.ChosenRows ?? 0;
@@ -59,6 +65,19 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         private readonly Action<long> _gate;   // one delegate for every call: this runs per decode token, and the message is built only for a refusal
         private string _what = "";
         private int _rows;
+        private long _freeBeforeFixed = -1, _freeAfterFixed = -1;
+
+        /// <summary>
+        /// Free device memory around the last attempt of a multi-row forward before the chunk was chosen (#2349): before the streaming rings, after them, and now; and the stage
+        /// arena's size. Read only when a chunk decision is logged.
+        /// </summary>
+        public string MemoryNote()
+        {
+            static string Mib(long b) => b < 0 ? "?" : (b >> 20).ToString();
+            var a = m._q4Arena;
+            string arena = a is null ? "" : $", stage arena {Mib(a.Bytes)} MiB for {a.Rows} rows ({a.Bytes / 1024.0 / a.Rows:F1} KiB per row, {a.Shape.Sharing})";
+            return $"; device free: {Mib(_freeBeforeFixed)} MiB before the expert rings, {Mib(_freeAfterFixed)} MiB after them, {Mib(CudaAdmission.QueryFreeBytes() ?? -1)} MiB with this chunk's scratch{arena}";
+        }
 
         public Q4ScratchHost(CudaQwen3MoeHybridTransformerModel model) { m = model; _gate = Admit; }
 
@@ -72,8 +91,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
 
         public void EnsureFixed(bool scratchHeld)
         {
+            bool note = m.Q4AutoChunkChosen == 0 && m._q4FixedStream;   // multi-row forwards before the chunk is chosen only: no driver query per decode token
+            if (note) _freeBeforeFixed = CudaAdmission.QueryFreeBytes() ?? -1;
             using var gate = Gate("Qwen4Exp streaming rings / MTP cells", 0);
             m.EnsureQ4Fixed(scratchHeld);
+            if (note) _freeAfterFixed = CudaAdmission.QueryFreeBytes() ?? -1;
         }
 
         public void EnsureRows(int rows)

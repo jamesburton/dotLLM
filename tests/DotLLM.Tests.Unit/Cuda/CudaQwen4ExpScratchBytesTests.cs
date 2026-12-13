@@ -33,8 +33,12 @@ public sealed unsafe class CudaQwen4ExpScratchBytesTests(ITestOutputHelper outpu
         try { File.Delete(_path); } catch (IOException) { }
     }
 
-    /// <summary>Most KiB a row may cost: above this a 2048-row chunk stops fitting beside 27 CPU-expert layers on a 12 GB card.</summary>
-    private const double MaxKiBPerRow = 1000;
+    /// <summary>
+    /// Most KiB a row may cost (#2349). Measured on this geometry: 565.2 before the stage arena, 389.0 with the routed experts over the token mixers, 351.7 with GDN over QSA,
+    /// 237.2 with every stage shared, 157.2 with buffers of one stage shared by their steps. On the card add about 1 KiB of router logits (256 experts) and 4 KiB per streamed
+    /// layout. A 2048-row chunk beside 27 CPU-expert layers on a 12 GB card has roughly 400 MiB, about 200 KiB per row.
+    /// </summary>
+    private const double MaxKiBPerRow = 175;
 
     [SkippableFact]
     public void Scratch_bytes_per_row_at_the_35B_widths()

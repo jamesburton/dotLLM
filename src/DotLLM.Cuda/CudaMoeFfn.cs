@@ -285,8 +285,10 @@ public static unsafe class CudaMoeFfn
         if (lora is null && CanRunBucketed(seqLen, weights, kernels))   // an adapter takes the per-expert loop below, where each expert's rows are one GEMM
         {
             int[] rowOffsets = PrepareBuckets(hiddenF32, seqLen, weights, scratch, kernels, stream, topkIdxHost);
-            RunBucketedExperts(0, E, weights.GateProj, weights.UpProj, weights.DownProj, rowOffsets,
-                weights, scratch, cublasHandle, kernels, stream, packedQ4Projection);
+            int wave = TestBucketWave > 0 ? TestBucketWave : E;
+            for (int e = 0; e < E; e += wave)
+                RunBucketedExperts(e, Math.Min(e + wave, E), weights.GateProj, weights.UpProj, weights.DownProj, rowOffsets,
+                    weights, scratch, cublasHandle, kernels, stream, packedQ4Projection);
             kernels.LaunchMoeCombineBucketedF32(outputF32, scratch.DownBatch, scratch.TopkWeight,
                 scratch.TokenIndices + (nint)((long)totalAssign * sizeof(int)), seqLen, hidden, K, stream);
             RunSharedExperts(hiddenF32, outputF32, seqLen, weights, scratch, cublasHandle, kernels, stream, packedQ4Projection);
@@ -700,6 +702,9 @@ public static unsafe class CudaMoeFfn
 
     /// <summary>Test hook: false runs multi-token calls through the per-expert loop (the bucketed body's reference).</summary>
     internal static bool BucketedEnabled { get; set; } = true;
+
+    /// <summary>Test hook (#2349): experts per wave of a resident layer's bucketed body, as a streamed layer runs them; 0 (production) runs them in one.</summary>
+    internal static int TestBucketWave { get; set; }
 
     /// <summary>
     /// True when a multi-token call can run the bucketed expert body (<see cref="PrepareBuckets"/> +
@@ -1512,7 +1517,10 @@ public sealed unsafe class CudaMoeScratch : IDisposable
     private bool _capHasShared;
     private bool _externalRows;   // #2349: the row buffers are views into memory the host owns
 
-    /// <summary>The row-dependent routed-expert buffers, each sized as <see cref="EnsureCapacity"/> sizes it.</summary>
+    /// <summary>
+    /// The row-dependent routed-expert buffers, each sized as <see cref="EnsureCapacity"/> sizes it. <c>Silu</c> may be <c>Gate</c> and <c>Down</c> may be <c>Gathered</c>, at exactly the same
+    /// address: every body writes the one row for row after the last read of the other.
+    /// </summary>
     internal readonly record struct RowBuffers(nint Logits, nint TopkIdx, nint TopkWeight, nint TokenIndices, nint Gathered, nint Gate, nint Up, nint Silu, nint Down, nint RowScale);
 
     /// <summary>

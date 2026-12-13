@@ -27,6 +27,7 @@ public sealed class Q4StageArenaLayoutTests(ITestOutputHelper output)
     [InlineData(Q4ArenaSharing.MoeWithTokenMixers, 317.14)]
     [InlineData(Q4ArenaSharing.TokenMixers, 280.80)]
     [InlineData(Q4ArenaSharing.Stages, 177.16)]
+    [InlineData(Q4ArenaSharing.WithinStages, 97.16)]
     public void Bytes_per_row(object sharing, double kib)
     {
         double got = KiBPerRow(Real with { Sharing = (Q4ArenaSharing)sharing });
@@ -43,7 +44,10 @@ public sealed class Q4StageArenaLayoutTests(ITestOutputHelper output)
                 {
                     var a = Q4StageArena.Build(Real with { Sharing = sharing, Mtp = mtp }, rows);
                     var all = a.Placed.ToArray();
-                    Assert.Equal((int)Q4Buf.Count - (mtp ? 0 : 1), all.Length);
+                    bool aliased = sharing >= Q4ArenaSharing.WithinStages;
+                    Assert.Equal((int)Q4Buf.Count - (mtp ? 0 : 1) - (aliased ? 2 : 0), all.Length);
+                    Assert.Equal(aliased, a[Q4Buf.DownBatch].Offset == a[Q4Buf.Gathered].Offset);
+                    Assert.Equal(aliased, a[Q4Buf.SiluBatch].Offset == a[Q4Buf.GateBatch].Offset);
                     int shared = 0;
                     for (int i = 0; i < all.Length; i++)
                     {
@@ -75,6 +79,7 @@ public sealed unsafe class CudaQwen4ExpArenaTests(ITestOutputHelper output) : ID
 
     public void Dispose()
     {
+        CudaMoeFfn.TestBucketWave = 0;
         for (int i = _owned.Count - 1; i >= 0; i--) _owned[i].Dispose();
         foreach (string f in _files) try { File.Delete(f); } catch (IOException) { }
     }
@@ -108,6 +113,7 @@ public sealed unsafe class CudaQwen4ExpArenaTests(ITestOutputHelper output) : ID
         m.Q4ArenaMutation = mutant;
         m.Q4PoisonStages = poison;
         m.Q4ChunkRows = 128;
+        CudaMoeFfn.TestBucketWave = 3;   // experts in waves, as a streamed layer runs them (streaming itself needs an NVIDIA card)
         long poisoned = m.Q4PoisonedStages;
         var kv = m.CreateKvCache(600);
         using var st = mtp ? m.CreateMtpState(600) : null;
@@ -139,6 +145,20 @@ public sealed unsafe class CudaQwen4ExpArenaTests(ITestOutputHelper output) : ID
         Assert.Equal(poison, m.Q4PoisonedStages > poisoned);
         (checkpoint as IDisposable)?.Dispose();
         return got;
+    }
+
+    /// <summary>Two buffers of one stage that are live together but share memory change the logits, poison or not.</summary>
+    [SkippableTheory]
+    [InlineData(Q4ArenaMutant.GdnFusedEndsEarly)]
+    [InlineData(Q4ArenaMutant.QsaFusedEndsEarly)]
+    [InlineData(Q4ArenaMutant.DownOneRowLate)]
+    public void Mutant_buffers_live_together_are_caught(object mutant)
+    {
+        var m = Load();
+        var want = Run(m, false, null, Q4ArenaSharing.None, poison: false);
+        int damaged = Damage(want, m, Q4StageArena.Default, poison: false, (Q4ArenaMutant)mutant);
+        output.WriteLine($"{mutant}: {damaged} of {want.Sum(w => w.Length)} values differ");
+        Assert.True(damaged > 0);
     }
 
     /// <summary>Values a mutant changes; a run it ends outright (NaN reaches the next router, which then selects no expert, and the gather of zero rows is refused) counts as all of them.</summary>
