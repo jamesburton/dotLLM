@@ -1629,7 +1629,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                 && _core.Q4PrepareQ8Rows(cmd, _xn, row, tokens);
             if (xqMulti || (injectQ8 && xqReady && GrShareQuant)) GrSharedQuantReads++;
             if (GrSplitStages && (xqReady || xqMulti)) _core.Q4Stage("gr.down_quant");   // diagnostics only (#2239): attribute the quantize phase
-            if (!(xqReady && _core.Q4RecordQ8Wide(cmd, kSplit: true, w.Down, _low, _lowRank, row)))
+            if (normInject && GrDownQ8 && w.DownQt == QuantizationType.Q8_0 && _core.Q4RecordGrDownQ8(cmd, w.Down, _xn, _low, _lowRank, row, tokens))
+                GrDownQ8Reads++;
+            else if (!(xqReady && _core.Q4RecordQ8Wide(cmd, kSplit: true, w.Down, _low, _lowRank, row)))
                 _core.Q4RecordMatmul(cmd, w.Down, w.DownQt, _xn, _low, outputDim: _lowRank, inputDim: row, seqLen: tokens, xqReady: xqReady || xqMulti);
             if (GrSplitStages && fast && inject && !normInject)
             {
@@ -1694,7 +1696,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             _grNormInject!.Record(cmd, src, w.Norm, _xn, w.Inject!, _gains, n, S, H, _eps, rowOffset: r0);
             KernelSupport.ComputeTransferFullBarrier(cmd);
             _core.Q4Stage("gr.grouprms");
-            _core.Q4RecordMatmul(cmd, w.Down, w.DownQt, _xn, _low, outputDim: _lowRank, inputDim: row, seqLen: n);
+            if (GrDownQ8 && w.DownQt == QuantizationType.Q8_0 && _core.Q4RecordGrDownQ8(cmd, w.Down, _xn, _low, _lowRank, row, n)) GrDownQ8Reads++;
+            else _core.Q4RecordMatmul(cmd, w.Down, w.DownQt, _xn, _low, outputDim: _lowRank, inputDim: row, seqLen: n);
             KernelSupport.ComputeTransferFullBarrier(cmd);
             _core.Q4Stage("gr.down");
             _gr.RecordActivateLowRank(cmd, _low, n * _lowRank, S);
@@ -1720,6 +1723,16 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// </summary>
     public static int GrRowBlock { get; set; } =
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_GR_BLOCK"), out int grb) && grb >= 0 ? grb : 256;
+
+    /// <summary>
+    /// #2239 P1: prefill gated-residual reads (the fused norm + inject arm, blocked or not) run the low-rank down projection on Q8_1 activations
+    /// (one quantise of xn, then the int8 cooperative-matrix GEMM, llama.cpp's activation cluster) instead of the F16-staged coopmat GEMM over F32 xn.
+    /// Off by default; <c>DOTLLM_VK_Q4E_GR_DOWN_Q8=1</c> at startup or setting this per call (A/B). Not bit-identical (activations rounded per 32-block).
+    /// </summary>
+    public static bool GrDownQ8 { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_GR_DOWN_Q8") == "1";
+
+    /// <summary>Test hook (#2239 P1): gated-residual reads (or row blocks) whose down projection ran on Q8_1 activations.</summary>
+    internal long GrDownQ8Reads { get; private set; }
 
     /// <summary>Smallest GR row block (and smallest folded tail): keeps every block's GEMMs on the coopmat family the unblocked read uses.</summary>
     internal const int GrRowBlockMinRows = 32;

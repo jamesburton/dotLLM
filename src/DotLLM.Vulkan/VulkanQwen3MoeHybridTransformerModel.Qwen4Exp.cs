@@ -214,6 +214,24 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         return true;
     }
 
+    /// <summary>
+    /// #2239 P1: records the gated-residual low-rank down projection on Q8_1 activations: one Q8_1 quantise of <paramref name="n"/> rows of
+    /// <paramref name="x"/> into the shared activation scratch (behind its own barrier, stage row <c>gr.down_q8quant</c> when profiling), then the
+    /// int8 cooperative-matrix GEMM reading the packed Q8_0 weights in place. False when the kernels or scratch are unavailable.
+    /// </summary>
+    internal bool Q4RecordGrDownQ8(nint cmdBuf, VulkanDevice.Buffer down, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int m, int k, int n)
+    {
+        var cm1 = _kernels.SharedQ8MmqCm1 ?? _kernels.MatMulQ8MmqCm1;
+        if (cm1 is null || _kernels.QuantizeQ8_1RowsActivations is not { } quant || !cm1.SupportsK(k) || (k & 31) != 0
+            || _state.MoeExpandedInputXq is not { } xq || _state.MoeExpandedInputXds is not { } xds
+            || xq.Size < QuantizeQ8_1RowsKernel.PackedBytes(n, k) || xds.Size < QuantizeQ8_1RowsKernel.ScaleBytes(n, k)) return false;
+        quant.Record(cmdBuf, x, xq, xds, n: n, k: k);
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        Q4Stage("gr.down_q8quant");
+        cm1.Record(cmdBuf, down, xq, xds, y, m: m, k: k, n: n);
+        return true;
+    }
+
     /// <summary>Test hook (#885): GEMVs recorded through the wide Q8_0 MMVQ twins.</summary>
     internal long Q4WideDispatches { get; private set; }
 
