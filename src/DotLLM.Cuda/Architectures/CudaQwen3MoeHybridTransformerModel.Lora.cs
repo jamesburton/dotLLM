@@ -1,4 +1,5 @@
 using DotLLM.Core.Attention;
+using DotLLM.Core.Configuration;
 using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
@@ -67,7 +68,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         {
             _moeLoraStaged?.Dispose();
             _moeLoraStaged = null;
-            _moeLoraStaged = new CudaMoeLoraHook(adapter, MoeNumExperts(), allowQ8Tmp: _q4 is not null);   // #2228: q8_0 stage-1 tmp is Qwen4-Exp only; other hosts ignore DOTLLM_LORA_TMP=q8_0 with a one-time warning
+            try { _moeLoraStaged = new CudaMoeLoraHook(adapter, MoeNumExperts(), allowQ8Tmp: _q4 is not null); }
+            catch (DeviceMemoryAdmissionException) when (_q4Scratch?.Yield() == true)   // #2292: the prefill scratch makes room for an adapter; the forward below re-allocates what then fits
+            { _moeLoraStaged = new CudaMoeLoraHook(adapter, MoeNumExperts(), allowQ8Tmp: _q4 is not null); }   // #2228: q8_0 stage-1 tmp is Qwen4-Exp only; other hosts ignore DOTLLM_LORA_TMP=q8_0 with a one-time warning
             _loraReleased?.Watch(adapter);   // #2143: freed when the registry releases it
         }
         // #2168: the stage-1 tmp defaults to BF16 (owner decision 2026-12-03; DOTLLM_LORA_TMP=f32 opts out), resolved once by the hook at staging (no per-forward environment read).
