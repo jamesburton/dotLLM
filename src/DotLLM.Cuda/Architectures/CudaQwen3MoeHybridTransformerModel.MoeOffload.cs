@@ -96,6 +96,21 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             config.Architecture == Architecture.Qwen4Exp && Q4eKvQ8For(options.KvRequest));
 
     /// <summary>
+    /// Device bytes kept free by the placement (#2357): the reserve (default 512 MiB), the K/V cache of the served context and, for qwen4exp, the scratch of the smallest prefill
+    /// chunk. Without that last term a card the weights nearly fill was planned with no CPU-expert layers, loaded, and then threw <see cref="DeviceMemoryAdmissionException"/>
+    /// at the chunk floor in the middle of the first long prefill.
+    /// </summary>
+    internal static long PlannerReserveBytes(MoeOffloadOptions options, long kvBytes, bool qwen4Exp)
+        => (options.ReserveMib ?? 512) * 1048576L + kvBytes + (qwen4Exp ? Q4MinForwardScratchBytes : 0);
+
+    /// <summary>
+    /// What a qwen4exp forward at the chunk floor (128 rows) allocates beyond the weights and the K/V cache, rounded up: the row scratch (565 KiB per row before the stage arena,
+    /// #2349: 72 MiB at 128 rows), the F16 weight-dequant scratch (32 MiB at the widest projection of the 35B), the one-row LM head, and the indexer pools. The load then proves
+    /// it by allocating it (<see cref="ProveMinimumForward"/>), so an under-estimate is a clear refusal at load, never a failure mid-prefill.
+    /// </summary>
+    internal const long Q4MinForwardScratchBytes = 192L << 20;
+
+    /// <summary>
     /// Decides the CPU-expert layers before any upload (#2184). Explicit <c>--cpu-moe</c> / <c>--n-cpu-moe</c> win; <c>auto</c> keeps the fewest leading
     /// layers' experts on the CPU that bring the device weights plus the reserve (default 512 MiB) plus an F16 KV cache for the served context (default
     /// 4096 tokens, attention layers only) under the free device memory, and leaves room for the GPU leg's expert ring once any layer is on the CPU.
@@ -107,7 +122,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         CudaDriverApi.cuMemGetInfo_v2(out nuint free, out _).ThrowOnError();
         int ctx = Math.Min(options.ContextTokens ?? 4096, config.MaxSequenceLength);
         long kvBytes = PlannerKvBytes(config, attentionLayers, ctx, options);
-        long reserve = (options.ReserveMib ?? 512) * 1048576L + kvBytes;
+        long reserve = PlannerReserveBytes(options, kvBytes, qwen4Exp);
         long ringBytes = CudaTransformerModel.StreamCpuExperts && config.Moe is { NumExperts: > 0 } moe
             ? CudaMoeExpertStream.RingBytes(routed.Max() / moe.NumExperts) * DistinctMoeLayouts(gguf.TensorsByName, config.NumLayers)
             : 0;
