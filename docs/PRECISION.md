@@ -985,6 +985,19 @@ The router is a small matrix (Qwen4-35B: 256 x 2048, 2 MiB F32 per layer) that s
 
 Vulkan, real Qwen4-35B-A3B (Strix, 2026-12-05, F32 vs `q8_0` opt-in): KL vs llama.cpp CPU on wiki-c256 0.0252 vs 0.0270, 8K chunk 0.0196 vs 0.0197, pp512 geometry 0.0188 vs 0.0206, decode / verify rows 1 / 3 / 5: 0.0184 / 0.0190 / 0.0182 vs 0.0168 / 0.0190 / 0.0211 (noise floor 0.0216); top-8 set identical on the same router input 96.1-96.6% (every change sits at a k/(k+1) logit gap below 0.032); speed: 1 / 3 / 5 rows within about 3% either way, 512-row prefill 10% slower with Q8_0. Nothing in the data favours the flip.
 
+**BF16 / F16 / Q8_0 full-arm re-measurement (2026-12-13, Strix Radeon 8060S Vulkan, real Qwen4-35B-A3B UD-Q4_K_M, merged with dev bafa74478; `DOTLLM_MOE_ROUTER` per arm, one process per arm).** Router bytes read per decoded token (40 MoE layers x 256 x 2048): F32 80 MiB, BF16 / F16 40 MiB, Q8_0 21.3 MiB.
+
+| arm | wiki-c256 KL | 8K KL | pp512-geometry KL | decode rows 1 / 3 / 5 KL | top-8 sets changed on identical router input (64-row prefill / 1-row decode, 3 + 1 chunks) |
+|---|---|---|---|---|---|
+| F32 (default) | 0.02288 | 0.01911 | 0.01911 | 0.0206 / 0.0204 / 0.0206 | reference |
+| BF16 | 0.02288 | 0.01911 | 0.01911 | 0.0227 / 0.0191 / 0.0197 | 0 / 0 (0.000%) |
+| F16 | 0.02408 | 0.01947 | n/r | 0.0240 / 0.0213 / 0.0198 | 0.072% / 0 |
+| Q8_0 | 0.02632 | 0.01850 | 0.01850 | 0.0212 / 0.0196 / 0.0205 | 3.58% / 4.23% (3.60% with F32 activations) |
+
+BF16 prefill KL is identical to F32 to four digits: the checkpoint stores the router as BF16, so a BF16 device copy is the checkpoint's own bytes (lossless) and F32 is the expansion (Q2 row). Decode-row differences between arms (about +/-0.002) are digitised accumulation-order noise, as for every other arm. All arms pass the 0.0389 gate. The CPU figure quoted earlier (top-8 sets identical in 76.6% of (layer, token) pairs, KL 0.0222 -> 0.0273) is a whole-forward comparison that includes drift propagated through the layers; it is not comparable to the same-input Vulkan flip rates above (3.6-4.2% changed, every change at a k/(k+1) logit gap below 0.032).
+
+Speed (Vulkan, `dotllm bench -p 512 -n 64 -r 6`, 8 interleaved process runs, order reversed; decode min ms per 64 tokens, pp512 min ms): dev 1522 / 1348, 465 / 423; PR F32 1372 / 1351, 440 / 442; BF16 1410 / 1341, 473 / 504; Q8_0 1372 / 1407, 506 / 511. Decode is within run-to-run spread for every arm; prefill (pp512) is about 8% slower with BF16 and 15% with Q8_0 than F32/dev. PR default (F32) matches dev within noise.
+
 The table below describes the Q8_0 opt-in path. With the default, no Q8_0 copy is built or uploaded.
 
 | device | storage | kernel (activations F32, F32 accumulate) | hosts opted in | not narrowed |
