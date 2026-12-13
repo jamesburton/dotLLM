@@ -113,6 +113,23 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
     }
 
+    /// <summary>
+    /// #2292 step 3: every wiki-c256 chunk fed in ONE 256-row forward, so most routed experts get several rows and take the in-place expert MMQ (in the 32-row test above
+    /// 256 assignments over 256 experts leave most experts one row, which stays on the GEMV). Prints the expert-path counts; same gate. (#2326 adds a near-identical
+    /// prefetch arm; when both land they can merge.)
+    /// </summary>
+    [SkippableFact]
+    public void Cuda_Kl_C256_In256RowCalls_ExpertMmq_IsWithinTheGate()
+    {
+        SkipUnlessReady("wiki-c256.kld", out string ptx);
+        var s = ScoreCuda(ptx, "wiki-c256.kld", int.MaxValue, 256, 256, out int cpuLayers, out long streamed);
+        double gate = CudaGateFactor * Qwen4Exp35BRealModelTests.NoiseFloorKl;
+        output.WriteLine($"KL-C256-256ROW: {s.MeanKl:E4} (top-1 {s.Top1:P2}); gate {gate:E4}; CPU layers {cpuLayers}, experts streamed {streamed}");
+        AssertExpertCoverage(output);
+        Assert.True(s.MeanKl < gate, $"mean KL {s.MeanKl:E3} above the gate");
+        Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
+    }
+
     /// <summary>#2239: the host n-gram branch and the device one, one model each, one process, same oracle: both arms are reported and both must hold the gate.</summary>
     [SkippableTheory]
     [InlineData("wiki-c256.kld", int.MaxValue, 32, 256)]
