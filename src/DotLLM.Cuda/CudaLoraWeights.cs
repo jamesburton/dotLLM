@@ -30,7 +30,7 @@ public sealed unsafe class CudaLoraWeights : IDisposable
         "gate_proj", "up_proj", "down_proj"
     ];
 
-    private readonly Dictionary<(int Layer, string Proj), (nint AF16, nint BF16, int InputDim, int OutputDim)> _buffers;
+    private readonly Dictionary<(int Layer, string Proj), (nint AF16, nint BF16, int InputDim, int OutputDim, int Rank, float Scale)> _buffers;
     private bool _disposed;
 
     /// <summary>The adapter whose weights were staged onto the device.</summary>
@@ -52,7 +52,7 @@ public sealed unsafe class CudaLoraWeights : IDisposable
         ILoraAdapter source,
         int rank,
         float scale,
-        Dictionary<(int, string), (nint, nint, int, int)> buffers)
+        Dictionary<(int, string), (nint, nint, int, int, int, float)> buffers)
     {
         Source = source;
         Rank = rank;
@@ -75,21 +75,25 @@ public sealed unsafe class CudaLoraWeights : IDisposable
     /// </param>
     /// <param name="inputDim">Input dimension of the adapted projection.</param>
     /// <param name="outputDim">Output dimension of the adapted projection.</param>
+    /// <param name="rank">This site's own rank (#2172): the A / B buffers are exactly <c>[outputDim, rank]</c> / <c>[rank, inputDim]</c>.</param>
+    /// <param name="scale">This site's delta scale (<see cref="ILoraAdapter.ScaleFor"/>: per-site scale, blend weight included).</param>
     /// <returns>
     /// <c>true</c> when this adapter targets the specified site; <c>false</c> otherwise.
     /// </returns>
     public bool TryGet(int layer, string proj,
                        out nint aF16, out nint bF16,
-                       out int inputDim, out int outputDim)
+                       out int inputDim, out int outputDim,
+                       out int rank, out float scale)
     {
         if (_buffers.TryGetValue((layer, proj), out var entry))
         {
-            (aF16, bF16, inputDim, outputDim) = entry;
+            (aF16, bF16, inputDim, outputDim, rank, scale) = entry;
             return true;
         }
 
         aF16 = bF16 = 0;
-        inputDim = outputDim = 0;
+        inputDim = outputDim = rank = 0;
+        scale = 0f;
         return false;
     }
 
@@ -120,7 +124,7 @@ public sealed unsafe class CudaLoraWeights : IDisposable
         CudaAdmission.EnsureFits($"LoRA adapter '{adapter.Name}' (rank {rank}) factors", planned,
             remedies: "Use a lower-rank adapter, fewer stacked adapters, F16 adapter factors, or free GPU memory");
 
-        var buffers = new Dictionary<(int, string), (nint, nint, int, int)>();
+        var buffers = new Dictionary<(int, string), (nint, nint, int, int, int, float)>();
         // Temporary F32 device scratch pointers; freed after synchronization.
         var f32Scratch = new List<nint>();
         // Tracks every successfully-allocated persistent F16 pointer for error-path cleanup.
@@ -137,8 +141,9 @@ public sealed unsafe class CudaLoraWeights : IDisposable
                     if (maybeW is not { } w)
                         continue;
 
-                    long aElems = (long)w.OutputDim * rank;
-                    long bElems = (long)rank * w.InputDim;
+                    int siteRank = adapter.RankFor(in w);   // this site's own rank (#2172)
+                    long aElems = (long)w.OutputDim * siteRank;
+                    long bElems = (long)siteRank * w.InputDim;
                     long aF16Bytes = (long)aElems * sizeof(ushort);
                     long bF16Bytes = (long)bElems * sizeof(ushort);
 
@@ -156,7 +161,7 @@ public sealed unsafe class CudaLoraWeights : IDisposable
                     StageFactor(w.WeightDType, w.BHandle, bF16Dev, bElems,
                                 kernels, stream, f32Scratch, layer, proj);
 
-                    buffers[(layer, proj)] = (aF16Dev, bF16Dev, w.InputDim, w.OutputDim);
+                    buffers[(layer, proj)] = (aF16Dev, bF16Dev, w.InputDim, w.OutputDim, siteRank, adapter.ScaleFor(in w));
                 }
             }
 
@@ -195,13 +200,13 @@ public sealed unsafe class CudaLoraWeights : IDisposable
     /// <returns>Bytes.</returns>
     public static long PlannedBytes(ILoraAdapter adapter, ModelConfig cfg, Func<string, bool>? include = null)
     {
-        int rank = adapter.Rank;
         long f16Total = 0, f32Peak = 0;
         for (int layer = 0; layer < cfg.NumLayers; layer++)
             foreach (string proj in ProjNames)
             {
                 if (include is not null && !include(proj)) continue;   // the same site filter as Stage
                 if (adapter.GetLayerWeights(layer, proj) is not { } w) continue;
+                int rank = adapter.RankFor(in w);   // per site (#2172)
                 long elems = (long)w.OutputDim * rank + (long)rank * w.InputDim;
                 f16Total += elems * sizeof(ushort);
                 if (w.ResolvedAWeightDType == LoraWeightDType.F32) f32Peak += (long)w.OutputDim * rank * sizeof(float);
@@ -216,7 +221,7 @@ public sealed unsafe class CudaLoraWeights : IDisposable
         get
         {
             long b = 0;
-            foreach (var (_, _, i, o) in _buffers.Values) b += ((long)o * Rank + (long)Rank * i) * sizeof(ushort);
+            foreach (var (_, _, i, o, r, _) in _buffers.Values) b += ((long)o * r + (long)r * i) * sizeof(ushort);
             return b;
         }
     }
@@ -279,7 +284,7 @@ public sealed unsafe class CudaLoraWeights : IDisposable
             return;
         _disposed = true;
 
-        foreach (var (aF16, bF16, _, _) in _buffers.Values)
+        foreach (var (aF16, bF16, _, _, _, _) in _buffers.Values)
         {
             if (aF16 != 0) CudaDriverApi.cuMemFree_v2(aF16);
             if (bF16 != 0) CudaDriverApi.cuMemFree_v2(bF16);

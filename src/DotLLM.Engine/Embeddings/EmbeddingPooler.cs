@@ -19,7 +19,7 @@ namespace DotLLM.Engine.Embeddings;
 ///     the token with the smallest position (Cls) or the largest position (Last).</description></item>
 /// </list>
 /// <para>The hidden state passed in must be the post-final-norm state
-/// (<see cref="IEmbeddingModel.ForwardHidden"/>), matching llama.cpp's <c>result_norm</c>.</para>
+/// (<see cref="IEmbeddingModel.ForwardHidden(ReadOnlySpan{int}, ReadOnlySpan{int}, int)"/>), matching llama.cpp's <c>result_norm</c>.</para>
 /// </remarks>
 public static class EmbeddingPooler
 {

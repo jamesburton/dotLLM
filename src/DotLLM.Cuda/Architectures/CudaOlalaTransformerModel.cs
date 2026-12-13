@@ -513,38 +513,41 @@ public sealed unsafe partial class CudaOlalaTransformerModel : IModel
         nint routed = Scratch("routed", c * (long)H * act), sh = Scratch("shared_h", c * (long)sff * act);
 
         // router: the delta joins the F32 logit inside the fused kernel (before the sigmoid, the selection bias and the top-k)
-        if (TryLoraSite(layer, OlalaLoraSites.Router, H, E, out nint ra, out nint rb))
+        if (TryLoraSite(layer, OlalaLoraSites.Router, H, E, out nint ra, out nint rb, out int rrank, out float rscale))
         {
-            int rank = _loraWeights!.Rank, mode = LoraTmpMode;
-            nint tmp = LoraTmpBuffer(c);
-            _k.LoraStage1(x, rb, tmp, c, H, rank, mode, s);
-            _k.Route(m.Router, m.ExpertBias, x, idx, wts, H, E, K, _o.ExpertWeightsScale, c, s, tmp, ra, rank, LoraScale, mode);
+            int mode = LoraTmpMode;
+            nint tmp = LoraTmpBuffer(c, rrank);
+            _k.LoraStage1(x, rb, tmp, c, H, rrank, mode, s);
+            _k.Route(m.Router, m.ExpertBias, x, idx, wts, H, E, K, _o.ExpertWeightsScale, c, s, tmp, ra, rrank, rscale, mode);
         }
         else _k.Route(m.Router, m.ExpertBias, x, idx, wts, H, E, K, _o.ExpertWeightsScale, c, s);
 
         _k.Gemv(m.LatentDown.Kind, m.LatentDown.Ptr, m.LatentDown.In, m.LatentDown.Out, x, x0, c, false, 0, 0, s);
         LoraDelta(layer, OlalaLoraSites.LatentDown, m.LatentDown.In, m.LatentDown.Out, x, x0, c);
 
+        // a group at scale 0 keeps the fused base kernels, like every other site (TryLoraSite): the split up / ReLU^2 route rounds differently
         var tables = LoraExpertTables(layer);
-        bool upLora = tables is { UpA: not 0 } && !(LoraMutant == CudaOlalaLoraMutant.SkipSite && SiteMatches(OlalaLoraSites.ExpertUpPrefix + "0", LoraMutantSite));
-        bool downLora = tables is { DownA: not 0 } && !(LoraMutant == CudaOlalaLoraMutant.SkipSite && SiteMatches(OlalaLoraSites.ExpertDownPrefix + "0", LoraMutantSite));
+        bool upLora = tables is { UpA: not 0 } && SiteScale(tables.UpScale) != 0f && !(LoraMutant == CudaOlalaLoraMutant.SkipSite && SiteMatches(OlalaLoraSites.ExpertUpPrefix + "0", LoraMutantSite));
+        bool downLora = tables is { DownA: not 0 } && SiteScale(tables.DownScale) != 0f && !(LoraMutant == CudaOlalaLoraMutant.SkipSite && SiteMatches(OlalaLoraSites.ExpertDownPrefix + "0", LoraMutantSite));
         int rows = c * K;
         if (upLora)
         {
-            int rank = _loraWeights!.Rank, mode = LoraTmpMode;
-            nint tmp = LoraTmpBuffer(rows);
+            int rank = tables!.UpRank, mode = LoraTmpMode;
+            float uscale = SiteScale(tables.UpScale);
+            nint tmp = LoraTmpBuffer(rows, rank);
             _k.MoeUp(m.UpKind, m.UpExps, m.UpExpertBytes, lat, ff, idx, x0, hid, c, K, s, relu2: false);   // pre-activation
             _k.LoraMoeStage1(x0, tables!.UpB, idx, tmp, lat, rank, K, perSlotInput: false, rows, mode, s);
-            _k.LoraMoeUpApply(tmp, tables.UpA, idx, hid, ff, rank, LoraScale, mode, rows, s);              // + delta, then ReLU^2 of every row
+            _k.LoraMoeUpApply(tmp, tables.UpA, idx, hid, ff, rank, uscale, mode, rows, s);              // + delta, then ReLU^2 of every row
         }
         else _k.MoeUp(m.UpKind, m.UpExps, m.UpExpertBytes, lat, ff, idx, x0, hid, c, K, s);
         _k.MoeDown(m.DownKind, m.DownExps, m.DownExpertBytes, ff, lat, idx, wts, hid, ylat, c, K, s);
         if (downLora)
         {
-            int rank = _loraWeights!.Rank, mode = LoraTmpMode;
-            nint tmp = LoraTmpBuffer(rows);
+            int rank = tables!.DownRank, mode = LoraTmpMode;
+            float dscale = SiteScale(tables.DownScale);
+            nint tmp = LoraTmpBuffer(rows, rank);
             _k.LoraMoeStage1(hid, tables!.DownB, idx, tmp, ff, rank, K, perSlotInput: true, rows, mode, s);
-            _k.LoraMoeDownApply(tmp, tables.DownA, idx, wts, ylat, lat, rank, K, LoraScale, mode, c, s);
+            _k.LoraMoeDownApply(tmp, tables.DownA, idx, wts, ylat, lat, rank, K, dscale, mode, c, s);
         }
         _k.Gemv(m.LatentUp.Kind, m.LatentUp.Ptr, m.LatentUp.In, m.LatentUp.Out, ylat, routed, c, false, 0, 0, s);
         LoraDelta(layer, OlalaLoraSites.LatentUp, m.LatentUp.In, m.LatentUp.Out, ylat, routed, c);
@@ -555,7 +558,7 @@ public sealed unsafe partial class CudaOlalaTransformerModel : IModel
             _k.Gemv(m.SharedUp.Kind, m.SharedUp.Ptr, m.SharedUp.In, m.SharedUp.Out, x, sh, c, false, 1, 0, s);
             LoraDelta(layer, OlalaLoraSites.SharedUp, m.SharedUp.In, m.SharedUp.Out, x, sh, c);
         }
-        else if (TryLoraSite(layer, OlalaLoraSites.SharedUp, m.SharedUp.In, m.SharedUp.Out, out _, out _))
+        else if (TryLoraSite(layer, OlalaLoraSites.SharedUp, m.SharedUp.In, m.SharedUp.Out, out _, out _, out _, out _))
         {
             _k.Gemv(m.SharedUp.Kind, m.SharedUp.Ptr, m.SharedUp.In, m.SharedUp.Out, x, sh, c, false, 0, 0, s);
             LoraDelta(layer, OlalaLoraSites.SharedUp, m.SharedUp.In, m.SharedUp.Out, x, sh, c, relu2: true);
