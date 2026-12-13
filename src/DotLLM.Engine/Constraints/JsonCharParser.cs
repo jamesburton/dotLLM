@@ -22,10 +22,22 @@ internal struct JsonCharParser
     private int _depth;
     private LiteralKind _literalKind;
     private int _literalIndex; // low bits: counter/hex progress. Bit 8: KeyStringFlag
+    private readonly bool _allowScalarRoot;
+
+    /// <summary>Creates a new parser in the initial state (root must be an object or array).</summary>
+    public JsonCharParser() : this(allowScalarRoot: false)
+    {
+    }
 
     /// <summary>Creates a new parser in the initial state.</summary>
-    public JsonCharParser()
+    /// <param name="allowScalarRoot">
+    /// When <c>true</c> the root value may also be a bare string, number, boolean or null
+    /// (RFC 8259 permits any value at the root); used for JSON Schema roots such as
+    /// <c>{"type":"integer"}</c>. JSON mode keeps the object/array-only root.
+    /// </param>
+    public JsonCharParser(bool allowScalarRoot)
     {
+        _allowScalarRoot = allowScalarRoot;
         _state = JsonParserState.Start;
         _stack = default;
         _depth = 0;
@@ -37,7 +49,12 @@ internal struct JsonCharParser
     /// Whether the parser has consumed a complete, valid JSON value
     /// and is at nesting depth 0 (only EOS allowed after this).
     /// </summary>
-    public readonly bool IsComplete => _state == JsonParserState.Done;
+    /// <remarks>
+    /// A number has no closing character, so a bare scalar-root number is complete as soon as it
+    /// is in a terminable state at depth 0 (EOS is its terminator). Unreachable in object/array-only
+    /// mode, where depth 0 never holds a number.
+    /// </remarks>
+    public readonly bool IsComplete => _state == JsonParserState.Done || (_depth == 0 && CanTerminateValue);
 
     /// <summary>Current parser state, for schema tracker observation.</summary>
     internal readonly JsonParserState State => _state;
@@ -136,7 +153,8 @@ internal struct JsonCharParser
 
     private bool TryBeginRootValue(char c)
     {
-        // JSON mode: root must be object or array
+        // Scalar roots (schema mode) take the full value grammar; JSON mode: object or array only.
+        if (_allowScalarRoot) return TryBeginValue(c);
         if (c == '{') return PushAndTransition(NestingContext.Object, JsonParserState.ObjectOpen);
         if (c == '[') return PushAndTransition(NestingContext.Array, JsonParserState.ArrayOpen);
         return false;
