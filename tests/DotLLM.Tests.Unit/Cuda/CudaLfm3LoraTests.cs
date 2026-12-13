@@ -145,6 +145,52 @@ public sealed class CudaLfm3LoraTests
         Assert.True(Lfm3LoraFixture.BitEqual(bf16, CudaRows(rig.Cuda, ad, ids, Decode)), "the unpinned default is not the BF16 stage-1 tmp");
     }
 
+    // Measured on the RTX 3060 (2026-12-13, 25e025695): the default sits 1.48e-3 relL2 from the CPU BF16 prediction (7.09e-3 from the F32 oracle); the truncate mutant sits 1.64e-2. 3e-3 is ~2x the
+    // measured residual and the same bound as the F32-tmp parity; the mutant is 5.5x above it. The old BF16-vs-F32 check (bound 2e-2) let that mutant through at 1.47e-2.
+    private const double Bf16PredictionBound = 3e-3;
+
+    /// <summary>
+    /// The PRODUCT default (no override, no env: BF16 stage-1 tmp) against a CPU prediction of exactly that rounding (<see cref="DotLLM.Models.Architectures.Lfm3TransformerModel.LoraEmulateBf16Tmp"/>):
+    /// the residual is summation order and F16 K/V only, so the bound is the F32-tmp parity bound scaled by what was measured, not the loose 2e-2 BF16-vs-F32 bound. The control: the same device run
+    /// against the plain F32 CPU oracle sits far above the bound, so the emulation is what makes the check tight.
+    /// </summary>
+    [SkippableFact]
+    public void Bf16Default_MatchesTheCpuBf16Prediction_AndKillsTheTruncateMutant()
+    {
+        Lfm3CudaEnv.SkipUnlessReady(out string ptx);
+        Skip.If(!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")), "DOTLLM_LORA_TMP is set: this test measures the unset product default");
+        using var rig = new Lfm3CudaRig(Fixture(), ptx);
+        using var ad = Lfm3LoraFixture.MakeAdapter(rig.Config, 8, 4f, Lfm3LoraFixture.AllSites);
+        var ids = Lfm3LoraFixture.Ids(T, rig.Config.VocabSize, 11);
+        var cpuF32 = Lfm3LoraFixture.CpuRows(rig.Cpu, ad, ids, Decode);
+        rig.Cpu.LoraEmulateBf16Tmp = true;
+        float[][] cpuBf16;
+        try { cpuBf16 = Lfm3LoraFixture.CpuRows(rig.Cpu, ad, ids, Decode); } finally { rig.Cpu.LoraEmulateBf16Tmp = false; }
+        double emulationEffect = Lfm3LoraFixture.Worst(cpuF32, cpuBf16).RelL2;
+
+        rig.Cuda.LoraTmpBf16Override = null;   // the product default
+        var device = CudaRows(rig.Cuda, ad, ids, Decode);
+        var vsPrediction = Lfm3LoraFixture.Worst(cpuBf16, device);
+        var vsF32Oracle = Lfm3LoraFixture.Worst(cpuF32, device);
+
+        rig.Cuda.LoraTmpBf16Override = false;
+        var deviceF32 = CudaRows(rig.Cuda, ad, ids, Decode);
+        rig.Cuda.LoraTmpBf16Override = null;
+        rig.Cuda.LoraTruncateTmpMutant = true;
+        var truncated = CudaRows(rig.Cuda, ad, ids, Decode);
+        rig.Cuda.LoraTruncateTmpMutant = false;
+        var truncVsPrediction = Lfm3LoraFixture.Worst(cpuBf16, truncated);
+        var truncVsF32 = Lfm3LoraFixture.Worst(deviceF32, truncated);   // the OLD check's yardstick (BF16-ish vs F32 tmp, bound 2e-2)
+        var defaultVsF32 = Lfm3LoraFixture.Worst(deviceF32, device);
+
+        _out.WriteLine($"CPU F32-tmp vs CPU BF16-tmp prediction: relL2 {emulationEffect:E3}");
+        _out.WriteLine($"default vs BF16 prediction: relL2 {vsPrediction.RelL2:E3} KL {vsPrediction.Kl:E3} (bound {Bf16PredictionBound:E1}); default vs F32 CPU oracle: {vsF32Oracle.RelL2:E3}");
+        _out.WriteLine($"truncate mutant vs BF16 prediction: relL2 {truncVsPrediction.RelL2:E3}; old check (mutant vs device F32 tmp, bound 2e-2): {truncVsF32.RelL2:E3}; default vs device F32 tmp: {defaultVsF32.RelL2:E3}");
+
+        Assert.True(vsPrediction.RelL2 < Bf16PredictionBound, $"the BF16 default deviates from the BF16 prediction: {vsPrediction.RelL2:E3}");
+        Assert.True(truncVsPrediction.RelL2 > Bf16PredictionBound, $"the truncate-tmp mutant survives the BF16 prediction check: {truncVsPrediction.RelL2:E3}");
+    }
+
     /// <summary>No adapter, and an adapter whose scale alpha / rank is 0, launch no delta: the logits are bit-identical to the base run. The control shows a live adapter does move them.</summary>
     [SkippableFact]
     public void NullAndZeroScaleAdapters_RunTheBaseKernelsExactly()
