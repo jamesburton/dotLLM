@@ -227,7 +227,7 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
         _currentSeqLen = 0;   // an allocation below may be refused: never claim a capacity that is not there
 
         HiddenState = AllocDevice((long)cap * _hiddenSize * sizeof(float));
-        Residual = AllocDevice((long)cap * _hiddenSize * sizeof(float));
+        if (!_externalStageScratch) Residual = AllocDevice((long)cap * _hiddenSize * sizeof(float));   // qwen4exp keeps its residual streams itself
         NormOutput = AllocDevice((long)cap * _hiddenSize * sizeof(float));
         TokenIdsDevice = AllocDevice((long)cap * sizeof(int));
         PositionsDevice = AllocDevice((long)cap * sizeof(int));
@@ -265,7 +265,7 @@ internal sealed unsafe class CudaQwen3MoeHybridForwardState : IDisposable
     {
         long cap = seqLen <= 0 ? 0 : RoundUpCapacity(seqLen);
         long f = sizeof(float);
-        if (_externalStageScratch) return cap * _hiddenSize * f * 3 + cap * sizeof(int) * 2;
+        if (_externalStageScratch) return cap * _hiddenSize * f * 2 + cap * sizeof(int) * 2;
         return cap * _hiddenSize * f * 3
                + (_dConv - 1 + cap) * _convDim * f + cap * _convDim * f + cap * _gdnVDim * f + cap * _gdnHeads * f * 2 + cap * _gdnKDim * f * 2 + cap * _gdnVDim * f * 3
                + cap * 2 * _qElems * f + cap * _qElems * f * 3 + cap * _kvElems * f * 2

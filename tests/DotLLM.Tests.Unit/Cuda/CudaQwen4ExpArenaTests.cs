@@ -26,6 +26,7 @@ public sealed class Q4StageArenaLayoutTests(ITestOutputHelper output)
     [InlineData(Q4ArenaSharing.None, 494.30)]
     [InlineData(Q4ArenaSharing.MoeWithTokenMixers, 317.14)]
     [InlineData(Q4ArenaSharing.TokenMixers, 280.80)]
+    [InlineData(Q4ArenaSharing.Stages, 177.16)]
     public void Bytes_per_row(object sharing, double kib)
     {
         double got = KiBPerRow(Real with { Sharing = (Q4ArenaSharing)sharing });

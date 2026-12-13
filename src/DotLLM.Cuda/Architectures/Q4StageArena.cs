@@ -38,6 +38,8 @@ internal enum Q4ArenaSharing : byte
     MoeWithTokenMixers,
     /// <summary>The two token mixers share too: a layer runs one or the other.</summary>
     TokenMixers,
+    /// <summary>All stages share: the gated-residual mixer, the n-gram branch and the shared expert too.</summary>
+    Stages,
 }
 
 /// <summary>Deliberate layout and liveness mistakes for the aliasing tests (none in production).</summary>
@@ -68,7 +70,7 @@ internal readonly record struct Q4ArenaShape(
 internal sealed class Q4StageArena
 {
     /// <summary>The sharing production runs with.</summary>
-    internal const Q4ArenaSharing Default = Q4ArenaSharing.TokenMixers;
+    internal const Q4ArenaSharing Default = Q4ArenaSharing.Stages;
 
     private const long Align = 512;
 
@@ -168,6 +170,7 @@ internal sealed class Q4StageArena
     {
         static bool TokenMixer(Q4ScratchStage s) => s is Q4ScratchStage.Gdn or Q4ScratchStage.Qsa;
         if (a.Stage == b.Stage || sharing == Q4ArenaSharing.None) return true;
+        if (sharing >= Q4ArenaSharing.Stages) return false;
         if (a.Stage == Q4ScratchStage.Moe && TokenMixer(b.Stage) || b.Stage == Q4ScratchStage.Moe && TokenMixer(a.Stage))
             return false;
         return sharing < Q4ArenaSharing.TokenMixers || !(TokenMixer(a.Stage) && TokenMixer(b.Stage));
