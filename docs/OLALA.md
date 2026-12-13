@@ -1,6 +1,6 @@
 # Olala (OVHcloud) — architecture notes
 
-**Status:** CPU reference forward (issue #1970, epic #1969). Vulkan forward: issue #1983 (section 8). CUDA forward: issue #1984 (section 9); CUDA runtime LoRA on every linear site: implemented, unverified on hardware (section 10); Vulkan runtime LoRA: implemented, unverified on hardware (section 11).
+**Status:** CPU reference forward (issue #1970, epic #1969). Vulkan forward: issue #1983 (section 8). CUDA forward: issue #1984 (section 9); CUDA runtime LoRA on every linear site: verified on an RTX 3060 (section 10); Vulkan runtime LoRA: verified on the Radeon 8060S (section 11).
 Models: `OVHaiLLM/Olala-v1.0-mini-7A1B` (HF `model_type: olala`, `OlalaForCausalLM`, custom code) and the later translate / summarise / SFT /
 base variants that share the arch. GGUF: `OVHaiLLM/Olala-v1.0-mini-7A1B-GGUF` (`general.architecture = olala`).
 
@@ -320,7 +320,7 @@ Survivors in the BF16 arm: (1) token shift not masked at position 0 on **K**: no
 (2) SSM state rounded to BF16 every step: below the tolerance on a 12-token sequence, the documented #1971 evidence gap.
 F32 control arm (gates KL < 1e-11, |dlogit| < 1e-5): the first five mutants run (trapezoid K carry, angle, V-side and K-side token-shift mask, soft cap) were all killed; the run was cut short when framework rebooted (see the PR), the rest of the control-arm set is not yet recorded.
 
-## 10. Runtime LoRA on CUDA (issue #1984, epic #2143) — implemented, unverified on hardware
+## 10. Runtime LoRA on CUDA (issue #1984, epic #2143) — verified on an RTX 3060 (57/57 and 11/11 at 40d2531db)
 
 `CudaOlalaTransformerModel` (partial, `CudaOlalaTransformerModel.Lora.cs`) applies a runtime adapter at **every linear site**; the contract is `DotLLM.Core.Lora.OlalaLoraSites`
 (names = the GGUF tensor names without `blk.N.` / `.weight`; `GgufLoraAdapterLoader.MapSiteOlala` maps a GGUF adapter by identity for every dense site, the per-expert `ffn_{up,down}_exps.{j}` sites have no GGUF-adapter spelling). `SupportsRuntimeLora` is true; `RequireAdapterAcceptable` refuses an adapter WHOLE (a non-linear target such as
@@ -352,7 +352,7 @@ tables per adapted layer, 256 x 8 B each (295 KB for all 36 layers); `tmp` 3 KB 
 **State.** The model owns one sequence state: one adapter (or none) must serve a whole sequence (prefill and decode); the recurrent state and K/V history computed under one adapter are not valid under another, and a call at position 0 restarts them.
 There is no `ForwardBatch` on this model (single owned sequence), so the "batch" of the tests is a multi-token prefill chunk (chunk sizes 1 / 3 / default are bit-identical under an adapter).
 
-**Tests (RTX 3060 runner, none run here).** `CudaOlalaLoraTests` (GPU; fixture `SyntheticOlalaGguf`, generated in memory, no files needed; the opt-in real-model test reads `DOTLLM_OLALA_Q8_GGUF` or the HF cache): the oracle is the CPU Olala forward on a merged-weights copy
+**Tests (RTX 3060: `CudaOlalaLoraTests` 57/57 and `CudaOlalaParityTests` 11/11 at 40d2531db, 2026-12-13; `OwnershipGuard_RefusesCrossAdapterContinuation` added after, with the `NoOwnershipGuard` control).** `CudaOlalaLoraTests` (GPU; fixture `SyntheticOlalaGguf`, generated in memory, no files needed; the opt-in real-model test reads `DOTLLM_OLALA_Q8_GGUF` or the HF cache): the oracle is the CPU Olala forward on a merged-weights copy
 (`W + (alpha/rank) A B` in F32, `OlalaLoraTestSupport.WriteMerged`), so it needs no CPU LoRA path. Arms: the F32-activation control with an F32 tmp (KL < 1e-9, |dlogit| < 1e-4; sees every site) and the shipped BF16 arm (KL < 2e-4); all tolerances are
 **provisional** until measured. No-GPU guards: `CudaOlalaLoraSitesTests` (site table vs the 7A1B tensor shapes, admission, `IsCompatible`, the PTX entry points and the `olala_route` parameter count).
 
@@ -362,10 +362,10 @@ only for adapted experts, routed down unweighted or reading the wrong hidden row
 proves every patch applies and compiles (done on the dev host: 12 of 12). `OlalaLoraMergedOracleCpuTests` (CPU only) proves the instrument: the alpha-0 merge is bit-identical to the base forward, the merged tensors equal `W + scale A B` (expert slice only),
 the factors are F16-exact, and every one of the 19 site groups moves the CPU logits (weakest: `attn_shift_k`, KL 3e-6).
 
-## 11. Runtime LoRA on Vulkan (issue #2166, epic #2143) — implemented, unverified on hardware
+## 11. Runtime LoRA on Vulkan (issue #2166, epic #2143) — verified on the Radeon 8060S (`VulkanOlalaLoraTests` + `VulkanLoraSiteContract` 110/110, 2026-12-13)
 
 `VulkanOlalaTransformerModel` (partial, `VulkanOlalaTransformerModel.Lora.cs`) applies a runtime adapter at every site of `OlalaLoraSites` (same contract, admission and refusals as
-the CPU and CUDA hosts; never merged; quantized weights stay quantized). Kernels (bodies `olala_lora_b.glsl` / `olala_lora_a.glsl`, wrappers from `gen_olala_wrappers.py`, each in the BF16 and
+the CPU host, and as the CUDA host except routed-expert groups of mixed rank or scale, which CUDA refuses by name (`RequireUniform`, #2340) and CPU and Vulkan accept; never merged; quantized weights stay quantized). Kernels (bodies `olala_lora_b.glsl` / `olala_lora_a.glsl`, wrappers from `gen_olala_wrappers.py`, each in the BF16 and
 the `_f32act` reference arm):
 
 | site | Vulkan route when adapted (an unadapted site keeps the fused kernel) |
@@ -388,8 +388,7 @@ LoRA path can run without it and no fallback is needed. No new FP32 storage: tmp
 **Dispatches per layer** (all sites adapted; prefill and decode alike): M 13 -> 32 (+6 mixer, +13 MoE), V 22 -> 55 (+20 mixer, +13 MoE). The MoE +13 is router +1 (stage 1; the route kernel is
 swapped, not added), latent down / latent up / shared up / shared down / routed up / routed down +2 each (the shared-up GEMV and the routed up are swapped for their unfused variants). 7A1B
 (29 M + 7 V + embed + LM head): 533 -> 1,315 dispatches per forward. Untargeted sites cost nothing; `alpha = 0` records no delta and keeps every fused kernel (bit-identical to the base).
-Factor memory is the CUDA figure above (2.17 MB per rank for the non-expert sites, 42.5 MB per rank for all experts); tmp is ~3 KB per rank (256-token chunk x top-6 rows, BF16). There is no
-free-memory admission check yet (an allocation failure during staging throws and keeps the previous adapter).
+Factor memory is the CUDA figure above (2.17 MB per rank for the non-expert sites, 42.5 MB per rank for all experts); tmp is ~3 KB per rank (256-token chunk x top-6 rows, BF16). Admission: `VulkanLoraAdapter.UploadAs` calls `VulkanLoraAdmission.EnsureFits` (factors against free device memory, no spill); an allocation failure during staging still throws and keeps the previous adapter.
 
 **State.** One model-owned sequence; it is bound to the adapter that advanced it with `RecurrentAdapterBinding` (bound in the forward before any device work, reset by `ResetSequenceState` and by a
 call at position 0): continuing it under another adapter or the base model throws and changes nothing.
