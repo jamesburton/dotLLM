@@ -2274,15 +2274,15 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     //  GDN token-mixing body
     // ──────────────────────────────────────────────────────────────────────
 
+    /// <summary>Measurement seam (#2347): true restores the per-token copy loop so a same-session A/B against the one-launch split is possible. Off in production.</summary>
+    internal static bool GdnQkvSplitPerTokenCopies { get; set; }
+
     /// <summary>
     /// GDN (Gated DeltaNet) token-mixing forward. Reads pre-normed activations from
     /// <see cref="CudaQwen3MoeHybridForwardState.NormOutput"/> and writes the ssm_out
     /// projection back to the same buffer. Advances the per-layer GDN conv and
     /// associative-memory state in place.
     /// </summary>
-    /// <summary>Measurement seam (#2347): true restores the per-token copy loop so a same-session A/B against the one-launch split is possible. Off in production.</summary>
-    internal static bool GdnQkvSplitPerTokenCopies { get; set; }
-
     private void ForwardGdnBody(
         in DeviceGdn gdnW, int absoluteLayerIdx, int seqLen, int hiddenSize, float eps)
     {
