@@ -211,6 +211,13 @@ internal sealed unsafe class DenseKvBindingScenarios(IModel model, Func<IKvCache
         AssertRefused(ex, "another LoRA adapter", "this LoRA adapter");
         Assert.Equal(next, kvBase.CurrentLength);   // the valid first request did not run
         Assert.Equal(next, kvA.CurrentLength);
+
+        // A refused batch records nothing: a restart (position 0, which REBINDS) listed before the foreign continuation must not have taken its cache from A.
+        using var kvR = newKv();
+        Run(kvR, Prompt, 0, fx.A);
+        ex = Record.Exception(() => Batch(Req(kvR, Prompt, 0, fx.B), Req(kvA, [6], next, fx.B)));
+        AssertRefused(ex, "another LoRA adapter", "this LoRA adapter");
+        Run(kvR, [5], Prompt.Length, fx.A);   // still A's
     }
 
     /// <summary>A cache seeded from another carries that cache's owner (prefix snapshot restore), when the cache type can be seeded.</summary>
