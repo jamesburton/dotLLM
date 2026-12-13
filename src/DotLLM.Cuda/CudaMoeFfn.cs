@@ -791,10 +791,10 @@ public static unsafe class CudaMoeFfn
             RunMmqProjection(eBegin, eEnd, offsets, scratch.GatheredInput, hidden,
                 weights.GateProjQuantType, gate, scratch.GateBatch, weights.UpProjQuantType, up, scratch.UpBatch, I, scratch, kernels, stream);
 
-        for (int e = eBegin; e < eEnd && !mmqGateUp; e++)
+        for (int e = eBegin; e < eEnd; e++)
         {
             int start = offsets[e], batch = offsets[e + 1] - start;
-            if (batch == 0) continue;
+            if (batch == 0 || (mmqGateUp && batch >= MmqMinRows)) continue;
             nint x = scratch.GatheredInput + (nint)(start * hBytes);
             ProjectF32OrQuant(weights.Precision, cublasHandle, kernels, stream, x, batch, K: hidden, M: I,
                 weightF32: gate[e], weightQuant: gate[e], weightQt: weights.GateProjQuantType,
@@ -841,10 +841,10 @@ public static unsafe class CudaMoeFfn
         if (mmqDown)
             RunMmqProjection(eBegin, eEnd, offsets, scratch.SiluBatch, I, weights.DownProjQuantType, down, scratch.DownBatch,
                 default, default, 0, hidden, scratch, kernels, stream);
-        for (int e = eBegin; e < eEnd && !mmqDown; e++)
+        for (int e = eBegin; e < eEnd; e++)
         {
             int start = offsets[e], batch = offsets[e + 1] - start;
-            if (batch == 0) continue;
+            if (batch == 0 || (mmqDown && batch >= MmqMinRows)) continue;
             nint y = scratch.DownBatch + (nint)(start * hBytes);
             ProjectF32OrQuant(weights.Precision, cublasHandle, kernels, stream,
                 scratch.SiluBatch + (nint)(start * iBytes), batch, K: I, M: hidden,
@@ -1322,6 +1322,9 @@ public static unsafe class CudaMoeFfn
         return parts.Count == 0 ? "none" : string.Join(' ', parts.Distinct());
     }
 
+    /// <summary>Experts with fewer rows keep the one-row GEMV even when the MMQ applies (a 32-token tile for one row is mostly padding).</summary>
+    private const int MmqMinRows = 2;
+
     /// <summary>True when experts of <paramref name="qt"/> with contraction length <paramref name="k"/> can take the in-place MMQ (#2292).</summary>
     private static bool CanMmq(CudaMoeLayerWeights weights, CudaKernels kernels, QuantizationType qt, int k, CudaMoeScratch scratch)
         => weights.Precision == MoePrecision.Quantized && kernels.HasMoeMmq(qt) && k % 256 == 0 && scratch.MmqScratch != 0;
@@ -1348,7 +1351,7 @@ public static unsafe class CudaMoeFfn
             for (; e < eEnd && n < CudaKernels.MoeMmqMaxExperts; e++)
             {
                 int batch = offsets[e + 1] - offsets[e];
-                if (batch == 0) continue;
+                if (batch < MmqMinRows) continue;   // one-row experts stay on the GEMV (decode is unchanged)
                 if (n == 0) first = offsets[e];
                 if (offsets[e + 1] - first > rowCap)
                 {

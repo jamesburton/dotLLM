@@ -1,5 +1,6 @@
 using DotLLM.Cuda;
 using DotLLM.Core.Attention;
+using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
 using DotLLM.Core.Moe;
 using DotLLM.Cuda.Architectures;
@@ -84,12 +85,30 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         return s;
     }
 
+    /// <summary>
+    /// #2292 step 3: prints which kernel ran each multi-row expert projection (<c>EXPERT-PATHS ...</c>, the code-path proof the framework scripts parse) and, unless
+    /// <c>DOTLLM_CUDA_MOE_MMQ=0</c> or the device cannot load the kernel, asserts that no Q4_K / Q5_K / Q6_K / IQ4_XS expert projection took the widen fallback.
+    /// </summary>
+    internal static void AssertExpertCoverage(ITestOutputHelper output)
+    {
+        output.WriteLine($"EXPERT-PATHS mmq={(CudaKernels.DisableMoeMmq ? "off" : "on")} {CudaMoeFfn.ProjectionSummary()}");
+        if (CudaKernels.DisableMoeMmq) return;
+        foreach (var qt in new[] { QuantizationType.Q4_K, QuantizationType.Q5_K, QuantizationType.Q6_K, QuantizationType.IQ4_XS })
+        {
+            long widen = CudaMoeFfn.ProjectionCount(qt, CudaMoeFfn.ProjectionPath.Widen);
+            long inPlace = CudaMoeFfn.ProjectionCount(qt, CudaMoeFfn.ProjectionPath.InPlace);
+            if (widen > 0 && inPlace == 0) Skip.If(true, $"{qt} experts took the widen fallback and never the MMQ: kernel not loadable on this device?");
+            Assert.True(widen == 0, $"{widen} {qt} expert projections took the dequant-to-F32 widen fallback ({inPlace} ran in place)");
+        }
+    }
+
     /// <summary>Every wiki-c256 chunk (8 x 256 tokens, second halves scored).</summary>
     [SkippableFact]
     public void Cuda_Kl_VsLlamaCppCpu_IsWithinTheModelsNoiseFloor()
     {
         SkipUnlessReady("wiki-c256.kld", out string ptx);
         var s = ScoreCuda(ptx, "wiki-c256.kld", int.MaxValue, 32, 256);
+        AssertExpertCoverage(output);
         Assert.True(s.MeanKl < CudaGateFactor * Qwen4Exp35BRealModelTests.NoiseFloorKl, $"mean KL {s.MeanKl:E3} above {CudaGateFactor} x the noise floor");
         Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
     }
@@ -250,6 +269,7 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
             last.Add(Q4eCudaRig.Row(t, t.Shape[0] - 1));
             output.WriteLine($"PP2048 run {run}: {ms:F0} ms = {T * 1000.0 / ms:F1} tok/s (profiled run {(run == 2 ? "yes, slower" : "no")}); CPU-leg experts {cuda.CpuMoeExpertsComputed}, streamed {cuda.CpuMoeExpertsStreamed}; chunk {cuda.Q4AutoChunkChosen}, step-downs {cuda.Q4ChunkStepDowns}, late allocations {cuda.Q4LateAllocations.Count}");
         }
+        AssertExpertCoverage(output);
         Assert.Equal((0, 0L), cuda.Q4LateAllocations);
         Assert.Equal(chunks[1], chunks[2]);
         if (cuda.CpuMoeLayers > 0) Assert.True(cuda.CpuMoeExpertsStreamed > 0, "no expert was streamed, so the split mode was not exercised");
@@ -290,6 +310,7 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         var s = ScoreCuda(ptx, "wiki-c8192.kld", 1, 128, 8192, out _, out _, prefillSub: 2048);
         double gate = CudaGateFactor * Qwen4Exp35BRealModelTests.NoiseFloorKl;
         output.WriteLine($"KL-CHUNK 8k automatic chunk: {s.MeanKl:E4} (top-1 {s.Top1:P2}); gate {gate:E4}");
+        AssertExpertCoverage(output);
         Assert.True(s.MeanKl < gate, $"mean KL {s.MeanKl:E3} above the gate");
     }
 
