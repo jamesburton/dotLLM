@@ -315,4 +315,18 @@ public sealed class CudaLfm3LoraTests
         Assert.True(control < RelBound, $"control failed: the correct host deviates {control:E3}");
         Assert.True(deviation > 10 * RelBound, $"mutant {mutant} was NOT caught: relL2 {deviation:E3}");
     }
+
+    /// <summary>Restoring from a disposed conv-state checkpoint throws instead of reading freed device memory; disposing twice is harmless; a live checkpoint still restores.</summary>
+    [SkippableFact]
+    public void RestoreFromDisposedCheckpoint_Throws()
+    {
+        Lfm3CudaEnv.SkipUnlessReady(out string ptx);
+        using var rig = new Lfm3CudaRig(Fixture(), ptx);
+        var cp = rig.Cuda.CheckpointRecurrentState();
+        Assert.NotNull(cp);
+        rig.Cuda.RestoreRecurrentState(cp);   // control: a live checkpoint restores
+        ((IDisposable)cp!).Dispose();
+        ((IDisposable)cp).Dispose();          // idempotent: no double cuMemFree
+        Assert.Throws<ObjectDisposedException>(() => rig.Cuda.RestoreRecurrentState(cp));
+    }
 }

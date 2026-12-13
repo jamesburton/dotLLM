@@ -377,8 +377,16 @@ public sealed unsafe partial class CudaLfm3TransformerModel : IModel
 
     private sealed class ConvCheckpoint(nint[] states) : IDisposable
     {
+        private bool _disposed;
         public nint[] States { get; } = states;
-        public void Dispose() { foreach (nint p in States) if (p != 0) CudaDriverApi.cuMemFree_v2(p); }
+        /// <summary>True once <see cref="Dispose"/> has freed the device snapshots; restoring from one would read freed memory.</summary>
+        public bool IsDisposed => _disposed;
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            foreach (nint p in States) if (p != 0) CudaDriverApi.cuMemFree_v2(p);
+        }
     }
 
     /// <inheritdoc/>
@@ -412,6 +420,7 @@ public sealed unsafe partial class CudaLfm3TransformerModel : IModel
         if (checkpoint is not ConvCheckpoint cp)
             throw new ArgumentException($"{nameof(CudaLfm3TransformerModel)}.{nameof(RestoreRecurrentState)} expects a checkpoint from {nameof(CheckpointRecurrentState)}; got {checkpoint.GetType().Name}.", nameof(checkpoint));
         ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(cp.IsDisposed, cp);   // its device snapshots are freed: the copy below would read freed memory
         _context.MakeCurrent(); _stream.Synchronize();
         long bytes = (long)(_lCache - 1) * Config.HiddenSize * sizeof(float);
         for (int i = 0; i < _layers.Length; i++)

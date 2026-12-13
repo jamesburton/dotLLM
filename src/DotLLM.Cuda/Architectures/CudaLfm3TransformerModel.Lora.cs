@@ -105,7 +105,7 @@ public sealed unsafe partial class CudaLfm3TransformerModel
         if (scale == 0f) return;   // this site at scale 0 keeps the base kernel: y stays bit-identical (y + 0 would turn -0 into +0)
         if (LoraMutCuda == LoraMutantCuda.DropScale) scale = 1f;
         if (LoraMutCuda == LoraMutantCuda.GateDeltaAfterSigmoid && proj == Lfm3LoraSites.AttnGate) { ApplyGateDeltaAfterSigmoid(x, y, rows, inDim, outDim, rank, a, b, scale); return; }
-        _kernels.LaunchLoraDeltaF16(x, b, a, _loraTmp, y, rows, inDim, outDim, rank, scale, _stream.Handle, tmpBf16: LoraTmpBf16);
+        _kernels.LaunchLoraDeltaF16(x, b, a, _loraTmp, y, rows, inDim, outDim, rank, scale, _stream.Handle, tmpBf16: LoraTmpBf16, truncateTmpMutant: LoraTruncateTmpMutant);
     }
 
     /// <summary>
@@ -117,7 +117,7 @@ public sealed unsafe partial class CudaLfm3TransformerModel
         long n = (long)rows * outDim;
         nint delta = Scratch("lora_gate_mutant_delta", n * sizeof(float));
         CudaDriverApi.cuMemsetD8_v2(delta, 0, (nuint)(n * sizeof(float))).ThrowOnError();
-        _kernels.LaunchLoraDeltaF16(x, b, a, _loraTmp, delta, rows, inDim, outDim, rank, scale, _stream.Handle, tmpBf16: LoraTmpBf16);
+        _kernels.LaunchLoraDeltaF16(x, b, a, _loraTmp, delta, rows, inDim, outDim, rank, scale, _stream.Handle, tmpBf16: LoraTmpBf16, truncateTmpMutant: LoraTruncateTmpMutant);
         _stream.Synchronize();
         var g = new float[n]; var d = new float[n];
         fixed (float* pg = g) CudaDriverApi.cuMemcpyDtoH_v2((nint)pg, gate, (nuint)(n * sizeof(float))).ThrowOnError();
@@ -139,6 +139,9 @@ public sealed unsafe partial class CudaLfm3TransformerModel
 
     /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (BF16 when unset).</summary>
     internal bool? LoraTmpBf16Override { get; set; }
+
+    /// <summary>Test mutant only (#2169): the BF16 stage-1 tmp is stored by truncation instead of round-to-nearest-even. No effect on the F32 tmp.</summary>
+    internal bool LoraTruncateTmpMutant { get; set; }
 
     /// <summary>Test hook: the staged adapter and whether its device factors are still live.</summary>
     internal (ILoraAdapter? Source, bool Live) LoraWeightsStateForTest => (_loraWeights?.Source, _loraWeights is { IsDisposed: false });

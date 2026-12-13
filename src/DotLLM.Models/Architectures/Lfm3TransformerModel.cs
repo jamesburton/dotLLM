@@ -58,6 +58,13 @@ public sealed unsafe class Lfm3TransformerModel : IModel
 
     internal LoraMutantCpu LoraMut { get; set; }
 
+    /// <summary>
+    /// Test seam (#2169), false in production: every LoRA delta stores its stage-1 partial <c>tmp = B x</c> as BF16 (round to nearest even) before stage 2, as the CUDA host does by default
+    /// (docs/PRECISION.md E22), so the CPU oracle predicts the device's BF16 rounding instead of being compared against it with a loose bound. F32 factors only (the fixtures'); anything else
+    /// takes the normal path.
+    /// </summary>
+    internal bool LoraEmulateBf16Tmp { get; set; }
+
     /// <inheritdoc/>
     public ModelConfig Config { get; }
 
@@ -96,7 +103,35 @@ public sealed unsafe class Lfm3TransformerModel : IModel
             case LoraMutantCpu.SkipDense when proj is Lfm3LoraSites.GateProj or Lfm3LoraSites.UpProj or Lfm3LoraSites.DownProj: return;
             case LoraMutantCpu.WrongLayer: layer = (layer + 2) % Config.NumLayers; break;
         }
+        if (LoraEmulateBf16Tmp && TryApplyLoraBf16Tmp(layer, proj, x, y, tokens, input, output)) return;
         LoraProjection.Apply(_activeAdapter, layer, proj, x, y, tokens, input, output, _threadPool);
+    }
+
+    private bool TryApplyLoraBf16Tmp(int layer, string proj, float* x, float* y, int tokens, int input, int output)
+    {
+        if (_activeAdapter!.GetLayerWeights(layer, proj, LoraRegion.Any) is not { } w || w.HasMagnitude
+            || w.WeightDType != LoraWeightDType.F32 || w.ResolvedAWeightDType != LoraWeightDType.F32) return false;
+        if (w.InputDim != input || w.OutputDim != output) return false;
+        float scale = LoraAdapterMath.SiteScale(_activeAdapter, in w);
+        int rank = LoraAdapterMath.SiteRank(_activeAdapter, in w);
+        float* bF = (float*)w.BHandle, aF = (float*)w.AHandle;   // B [rank, in], A [out, rank]
+        var tmp = new float[rank];
+        for (int t = 0; t < tokens; t++)
+        {
+            for (int r = 0; r < rank; r++)
+            {
+                float s = 0f;
+                for (int k = 0; k < input; k++) s += bF[r * input + k] * x[t * input + k];
+                tmp[r] = DotLLM.Cpu.Kernels.OlalaOps.FromBf16(DotLLM.Cpu.Kernels.OlalaOps.ToBf16(s));
+            }
+            for (int m = 0; m < output; m++)
+            {
+                float acc = 0f;
+                for (int r = 0; r < rank; r++) acc += aF[m * rank + r] * tmp[r];
+                y[t * output + m] += scale * acc;
+            }
+        }
+        return true;
     }
 
     /// <inheritdoc/>

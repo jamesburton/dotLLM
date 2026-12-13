@@ -96,7 +96,7 @@ public static class CudaModelLoader
 
             case Architecture.Lfm3:
             {
-                // #2169: dedicated host; runtime LoRA is a named refusal (no LFM3 site contract exists on any backend yet).
+                // #2169: dedicated host; runtime LoRA over the shared LFM3 site contract (Lfm3LoraSites, #2199), see CudaLfm3TransformerModel.Lora.cs.
                 var lfm3 = Architectures.CudaLfm3TransformerModel.LoadFromGguf(gguf, config, deviceId, ptxDir);
                 return (lfm3, size => lfm3.CreateKvCache(size));
             }
