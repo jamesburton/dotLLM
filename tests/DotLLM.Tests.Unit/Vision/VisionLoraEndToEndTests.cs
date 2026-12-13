@@ -89,9 +89,11 @@ public sealed class VisionLoraEndToEndTests(ITestOutputHelper output) : IDisposa
         Assert.NotEqual(baseOut.GeneratedTokenIds, adapted.GeneratedTokenIds);
 
         // The text weights are untouched: the same prompt with no image never sees the adapter's effect (text-only request under the adapter == base).
+        long textOnlyBefore = VisionLoraFallback.TextOnlyCount;
         var textBase = rig.Generator.Generate("3 4 5", new InferenceOptions { MaxTokens = 4, Temperature = 0 });
         var textUnder = rig.Generator.Generate("3 4 5", new InferenceOptions { MaxTokens = 4, Temperature = 0 }, adapter: adapter);
         Assert.Equal(textBase.GeneratedTokenIds, textUnder.GeneratedTokenIds);
+        Assert.True(VisionLoraFallback.TextOnlyCount > textOnlyBefore, "a vision-only adapter on a text-only request answered from the base model with no warning");
     }
 
     [Fact]
@@ -145,5 +147,19 @@ public sealed class VisionLoraEndToEndTests(ITestOutputHelper output) : IDisposa
         var a = x.Rows; var b = y.Rows;
         for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return true;
         return false;
+    }
+
+    [Fact]
+    public void VisionOnlyAdapter_OnATextOnlyRequest_WarnsOncePerRequestAndNamesTheAdapter()
+    {
+        var sink = new StringWriter();
+        long before = VisionLoraFallback.TextOnlyCount;
+        VisionLoraFallback.WarnTextOnly("my-vision-lora", sink);
+        Assert.Equal(before + 1, VisionLoraFallback.TextOnlyCount);
+        string text = sink.ToString();
+        Assert.StartsWith("warning: [vision]", text);
+        Assert.Contains("'my-vision-lora'", text);
+        Assert.Contains("no image", text);
+        Assert.Single(text.Split('\n', StringSplitOptions.RemoveEmptyEntries));
     }
 }

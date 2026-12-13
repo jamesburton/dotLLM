@@ -2864,7 +2864,12 @@ public sealed partial class TextGenerator
     private int[] ExpandImagePlaceholders(int[] promptIds, InferenceOptions options, ILoraAdapter? adapter)
     {
         _requestImages = null;
-        if (options.Images is not { Count: > 0 } images) return promptIds;
+        if (options.Images is not { Count: > 0 } images)
+        {
+            // A vision-only adapter on a request with no image has nothing to act on: the base model answers. Correct, but never silent (#2187 review).
+            if (DotLLM.Core.Lora.VisionLoraSites.IsVisionOnly(adapter)) DotLLM.Models.Vision.VisionLoraFallback.WarnTextOnly(adapter!.Name);
+            return promptIds;
+        }
         if (_model is not DotLLM.Core.Vision.IImageInputModel imageInputModel)
             throw new NotSupportedException($"The loaded model ({_model.Config.Architecture}) does not accept image input.");
         // A model that does not apply the adapter on the image prefill would silently answer from the BASE model (user review of #2037): refuse up front (#2097).

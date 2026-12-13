@@ -144,6 +144,22 @@ public static class VisionLoraFallback
         => $"[vision] LoRA adapter '{adapterName}' has vision-tower / projector sites and {deviceEncoder} cannot apply them: this request's images are encoded by the CPU vision tower " +
            "(host F32 activations, several times slower than the device ViT and it competes with the CPU for threads); the text model still runs on its device.";
 
+    private static long s_textOnly;
+
+    /// <summary>Number of text-only requests that carried a vision-only adapter and so ran on the base model (#2187 review).</summary>
+    public static long TextOnlyCount => Interlocked.Read(ref s_textOnly);
+
+    /// <summary>The text of the warning for a request without images under a vision-only adapter.</summary>
+    public static string DescribeTextOnly(string? adapterName)
+        => $"[vision] LoRA adapter '{adapterName}' is vision-only (vision-tower / projector sites, no text sites) and this request carries no image: nothing is applied and the answer is the base model's.";
+
+    /// <summary>Warns once per such request (stderr, like <see cref="Warn"/>) and counts it. Applying nothing is correct; saying nothing is not.</summary>
+    public static void WarnTextOnly(string? adapterName, TextWriter? sink = null)
+    {
+        Interlocked.Increment(ref s_textOnly);
+        (sink ?? Console.Error).WriteLine("warning: " + DescribeTextOnly(adapterName));
+    }
+
     /// <summary>Warns once for a request (stderr) and counts it.</summary>
     public static void Warn(string deviceEncoder, string? adapterName, TextWriter? sink = null)
     {
