@@ -1,3 +1,4 @@
+using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Lora;
 using LoraAdapter = DotLLM.Core.Lora.LoraAdapter;
@@ -75,6 +76,38 @@ public sealed class CudaBonsai25VisionLoraTests : IClassFixture<Bonsai25ImageLor
         return false;
     }
 
+    /// <summary>The last prompt row's logits of an image prefill (<paramref name="prompt"/> holds one placeholder) over <paramref name="emb"/>; a fresh KV cache each call.</summary>
+    private static unsafe float[] LastRowLogits(IImageInputModel model, Func<IKvCache> newKv, Action reset, ImageEmbeddings emb)
+    {
+        var (ids, starts) = ImagePlaceholders.Expand([3, Placeholder, 4], Placeholder, [emb.Tokens]);
+        using var kv = newKv();
+        reset();
+        using var t = model.ForwardWithImages(ids, Enumerable.Range(0, ids.Length).ToArray(), -1, [new ImageSpan(starts[0], emb)], kv, lastTokenLogitsOnly: true);
+        long n = t.Shape[t.Shape.Rank - 1], rows = t.Shape.ElementCount / n;
+        return new ReadOnlySpan<float>((float*)t.DataPointer + (rows - 1) * n, (int)n).ToArray();
+    }
+
+    private static float MaxAbsDiff(float[] a, float[] b) { float m = 0; for (int i = 0; i < a.Length; i++) m = MathF.Max(m, MathF.Abs(a[i] - b[i])); return m; }
+
+    /// <summary>
+    /// The logit-level check shared by the CUDA and Vulkan tests. Measured on the real model (#2187, Vulkan, same tower and adapter, last-row logits of the 9-row image prompt): the strength-0.05 adapter moves
+    /// the image embeddings by 16.6% (relative L2) and the logits by 0.416 (max |logit| 13.7), strength 0.4 by 2.355, yet the greedy continuation is "17 15 4 17 15 4" for BOTH, because the base top-1/top-2 gap
+    /// is only 0.227 and the loop is an attractor. Greedy text is therefore blind to this adapter; the logits are the measurement. The floor is a fraction of the measured effect; base-vs-base must be bit-identical.
+    /// </summary>
+    private void AssertAdapterMovesTheLogits(IImageInputModel model, Func<IKvCache> newKv, Action reset, ImageEmbeddings baseEmb, ImageEmbeddings adaptedEmb, ImageEmbeddings? adaptedArm = null)
+    {
+        float[] b1 = LastRowLogits(model, newKv, reset, baseEmb), b2 = LastRowLogits(model, newKv, reset, baseEmb), a = LastRowLogits(model, newKv, reset, adaptedArm ?? adaptedEmb);
+        float noise = MaxAbsDiff(b1, b2), effect = MaxAbsDiff(b1, a);
+        int nan = a.Count(float.IsNaN);
+        _out.WriteLine($"last-row logits: base-vs-base {noise:G4}, base-vs-adapted {effect:G4} (floor {MinLogitEffect}), NaN {nan}");
+        Assert.Equal(0f, noise);
+        Assert.Equal(0, nan);
+        Assert.True(effect > MinLogitEffect, $"the vision-side adapter moved the last-row logits by only {effect}: the adapted embeddings did not reach the text model");
+    }
+
+    /// <summary>0.416 measured at strength 0.05 (Vulkan); 0.1 leaves 4x margin and is far above F16 / accumulation noise (base-vs-base is 0).</summary>
+    private const float MinLogitEffect = 0.1f;
+
     [SkippableFact]
     public void Cuda_ImageRequest_ChangesOnlyBecauseOfAVisionSideAdapter_AndTextOnlyUnderItIsBase()
     {
@@ -101,7 +134,8 @@ public sealed class CudaBonsai25VisionLoraTests : IClassFixture<Bonsai25ImageLor
         var adapted = gen.Generate("3 7 4", Options(adaptedEmb), adapter: adapter);
         _out.WriteLine($"base: {baseOut.Text}   adapted: {adapted.Text}");
         Assert.Equal(baseOut.GeneratedTokenIds, baseAgain.GeneratedTokenIds);
-        Assert.NotEqual(baseOut.GeneratedTokenIds, adapted.GeneratedTokenIds);
+        // NOT Assert.NotEqual on the greedy ids: this adapter moves the logits by 0.4 yet leaves the greedy loop unchanged (see AssertAdapterMovesTheLogits). Judge by the last-row logits.
+        AssertAdapterMovesTheLogits(model, () => model.CreateKvCache(64), model.ResetSequenceState, baseEmb, adaptedEmb);
 
         model.ResetSequenceState();
         var textBase = gen.Generate("3 4 5", new InferenceOptions { MaxTokens = 4, Temperature = 0 });
@@ -112,5 +146,22 @@ public sealed class CudaBonsai25VisionLoraTests : IClassFixture<Bonsai25ImageLor
         // cache-isolation guard on the real CUDA model
         Assert.Throws<InvalidOperationException>(() => gen.Generate("3 7 4", Options(baseEmb), adapter: adapter));
         Assert.Throws<InvalidOperationException>(() => gen.Generate("3 7 4", Options(adaptedEmb)));
+    }
+
+    /// <summary>The same logit check on the real Vulkan model (runs on this dev box; the CUDA test needs the RTX 3060). Filter: <c>FullyQualifiedName~CudaBonsai25VisionLoraTests.Vulkan_</c>.</summary>
+    [SkippableFact]
+    public void Vulkan_RealModel_VisionSideAdapter_MovesTheImageLogits()
+    {
+        var f = TestFixtureResolver.ResolveFile("DOTLLM_BONSAI25_MMPROJ_GGUF", "prism-ml", "Ternary-Bonsai-2.5-27B-GGUF", "Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf");
+        Skip.IfNot(f.Found, f.SkipMessage("Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf"));
+        _fx.EnsureVulkanOnly(_out);
+        var vk = _fx.Vk!;
+        using var encoder = QwenVlVisionEncoder.Load(f.Path!, ThreadingConfig.Auto);
+        using var adapter = RealGeometryAdapter(5, rank: 4, strength: 0.05f, vk.Config.HiddenSize);
+        var image = SyntheticVisionTower.Image(64, 64);
+        using var baseEmb = encoder.Encode(image);
+        using var adaptedEmb = encoder.Encode(image, adapter);
+        Assert.True(Differs(baseEmb, adaptedEmb));
+        AssertAdapterMovesTheLogits(vk, () => vk.CreateKvCache(64), vk.ResetSequenceState, baseEmb, adaptedEmb);
     }
 }
