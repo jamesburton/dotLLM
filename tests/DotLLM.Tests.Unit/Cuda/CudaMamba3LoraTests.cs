@@ -132,11 +132,18 @@ public sealed unsafe class CudaMamba3LoraTests : IDisposable
         using var poisoned = F.AdapterPerSite(s, "poison", _ => (3, 0f), alpha: 3f, poisonZeroScale: true, narrowToF16: true);
         float[] z = Gpu(s, path, poisoned);
         for (int i = 0; i < z.Length; i++) Assert.True(baseLogits[i] == z[i], $"zero-scale site changed logit {i}: {baseLogits[i]} vs {z[i]}");
-        using var one = F.AdapterPerSite(s, "one", x => (3, x is (1, "out_proj") ? null : 0f), alpha: 3f, amp: 2f, poisonZeroScale: true, narrowToF16: true);
+        // The live site's factors are drawn at LiveAmp. At amp 2 (#2182 first draft) the one live site moved the logits by 0.0061 (MIMO) / 0.0419 (SISO) on BOTH the GPU and the CPU oracle
+        // (GPU-vs-CPU 3e-8 / 1e-7, no NaN), under the 0.05 precondition: a too-weak fixture, not a product fault. The effect is judged by the CPU oracle, with margin.
+        using var one = F.AdapterPerSite(s, "one", x => (3, x is (1, "out_proj") ? null : 0f), alpha: 3f, amp: LiveAmp, poisonZeroScale: true, narrowToF16: true);
         float[] o = Gpu(s, path, one, inspect: m => Assert.Equal(1, m.StagedLoraHook!.AppliedSites)), c = Cpu(s, path, one);
-        Assert.True(MaxDiff(o, baseLogits) > EffectMin * 50, "the live site must move the logits");
-        Assert.True(MaxDiff(o, c) < AbsTol + EffectFrac * MaxDiff(o, baseLogits), "the live site must match the CPU model");
+        float oracleEffect = MaxDiff(c, Cpu(s, path, null)), effect = MaxDiff(o, baseLogits), err = MaxDiff(o, c);
+        _out.WriteLine($"mimo={mimo} one live site: CPU oracle effect {oracleEffect:G4}, GPU effect {effect:G4}, GPU-vs-CPU {err:G3}, GPU NaN {o.Count(float.IsNaN)}");
+        Assert.True(oracleEffect > F.GpuMinSiteEffect * 3, $"PRECONDITION: the live site moves the CPU logits by only {oracleEffect}");
+        Assert.True(effect > F.GpuMinSiteEffect, $"the live site must move the logits (GPU effect {effect}, CPU oracle {oracleEffect}, NaN {o.Count(float.IsNaN)})");
+        Assert.True(err < AbsTol + EffectFrac * oracleEffect, $"the live site must match the CPU model (differs by {err})");
     }
+
+    private const float LiveAmp = 12f;
 
     [SkippableTheory]
     [MemberData(nameof(Shapes))]
