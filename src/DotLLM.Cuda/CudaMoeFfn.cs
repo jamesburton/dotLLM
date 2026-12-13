@@ -1810,24 +1810,23 @@ public sealed unsafe class CudaMoeScratch : IDisposable
             long routedMax = (long)_capI * _capHidden;
             long sharedMax = hasShared ? (long)_capSI * _capHidden : 0;
             long maxElems = Math.Max(routedMax, sharedMax);
-            if (maxElems > _dequantElems)
+            // #2292: one block serves both the widen fallback (F16 dequant, then its F32 copy) and the in-place MMQ's q8 activations of one expert group:
+            // rows x (K + K/32 x 4) bytes, rows = maxBatch / capK = the row capacity, the most rows one expert (or the shared expert) can have. They are never
+            // live together: every projection runs on one stream. Re-sized whenever either need grows (the row capacity grows without maxElems changing).
+            long dequantBytes = maxElems * (sizeof(ushort) + sizeof(float));
+            long rows = _capK > 0 ? Math.Max(1, maxBatch / _capK) : 1;
+            long kMaxQ = Math.Max(_capHidden, Math.Max(_capI, _capSI));
+            long projBytes = Math.Max(dequantBytes, rows * (kMaxQ + kMaxQ / 32 * 4));
+            if (projBytes > _projScratchBytes)
             {
                 FreeIf(ref _projScratch);
-                _dequantF16 = _dequantF32 = 0;
-                // #2292: one block serves both the widen fallback (F16 dequant, then its F32 copy) and the in-place MMQ's q8 activations of one expert group
-                // (rows x (K + K/32 x 4) bytes, at most one row per token per expert). They are never live together: every projection runs on one stream.
-                long dequantBytes = maxElems * (sizeof(ushort) + sizeof(float));
-                long rows = _capK > 0 ? Math.Max(1, maxBatch / _capK) : 1;
-                long kMaxQ = Math.Max(_capHidden, _capI);
-                long mmqBytes = rows * (kMaxQ + kMaxQ / 32 * 4);
-                long bytes = Math.Max(dequantBytes, mmqBytes);
-                CudaDriverApi.cuMemAlloc_v2(out _projScratch, (nuint)bytes).ThrowOnError();
-                AllocatedBytes += bytes;
-                _projScratchBytes = bytes;
-                _dequantF16 = _projScratch;
-                _dequantF32 = _projScratch + (nint)(maxElems * sizeof(ushort));
-                _dequantElems = maxElems;
+                CudaDriverApi.cuMemAlloc_v2(out _projScratch, (nuint)projBytes).ThrowOnError();
+                AllocatedBytes += projBytes - _projScratchBytes;
+                _projScratchBytes = projBytes;
             }
+            _dequantF16 = _projScratch;
+            _dequantF32 = _projScratch + (nint)(maxElems * sizeof(ushort));
+            _dequantElems = maxElems;
 
             // Direct-quantized-GEMV path scratches. K_max = max input dim
             // across all projections (= hidden for gate/up, intermediate for
