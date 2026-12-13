@@ -1,0 +1,69 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+// LoRA delta, stage 1 for F16-activation encoders (issue #2163): the B-stage reduction of lora_delta_b_reduce_w16t with an F16 input row.
+//
+// tmp[t, r] = dot(B[r, :], x[t, :])   (F32 accumulate)
+//
+//   x:    row-major [seqLen, inputDim]  F16 (the encoder's stored activation)
+//   B:    row-major [rank,   inputDim]  16-bit factor (F16 or BF16), packed little-endian in uint words; pre-scaled by alpha/rank at upload
+//   tmp:  row-major [seqLen, rank]      BF16 bits (RNE of the F32 sum) (output)
+// Dispatch: workgroup (WG,1,1), groupCount (rank, seqLen, 1). No rank cap: the rank is the x extent of the grid.
+
+#define WG 64
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufX   { float16_t x[]; };
+layout(set = 0, binding = 1, std430) readonly  buffer BufB   { uint bWeight[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufTmp { uint16_t tmp16[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint inputDim;
+    uint rank;
+    uint seqLen;
+    uint fmt;       // factor format: 0 = IEEE half, 1 = bfloat16
+} pc;
+
+shared float partials[WG];
+
+float loadW(uint e) {
+    uint word = bWeight[e >> 1];
+    if (pc.fmt == 0u) {
+        vec2 h = unpackHalf2x16(word);
+        return (e & 1u) == 0u ? h.x : h.y;
+    }
+    uint bits = ((e & 1u) == 0u ? word : (word >> 16)) & 0xFFFFu;
+    return uintBitsToFloat(bits << 16);
+}
+
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint r = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (t >= pc.seqLen || r >= pc.rank) return;
+
+    uint xBase = t * pc.inputDim;
+    uint bBase = r * pc.inputDim;
+
+    float acc = 0.0;
+    for (uint k = tid; k < pc.inputDim; k += WG) {
+        acc += loadW(bBase + k) * float(x[xBase + k]);
+    }
+    partials[tid] = acc;
+    barrier();
+    memoryBarrierShared();
+
+    for (uint step = WG / 2u; step > 0u; step >>= 1) {
+        if (tid < step) partials[tid] += partials[tid + step];
+        barrier();
+        memoryBarrierShared();
+    }
+
+    if (tid == 0u) {
+        uint bits = floatBitsToUint(partials[0]);
+        // RNE to BF16; NaN is mapped to a quiet NaN (the +0x7FFF carry would otherwise turn 0x7FFFFFFF into -0).
+        uint h = isnan(partials[0]) ? 0x7FC0u : ((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+        tmp16[t * pc.rank + r] = uint16_t(h);
+    }
+}

@@ -1,4 +1,5 @@
 using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
 using DotLLM.Cuda.Interop;
 
 namespace DotLLM.Cuda;
@@ -73,21 +74,54 @@ public sealed unsafe partial class CudaTransformerModel
     {
         if (!_kernels.HasLoraDeltaF16)
             throw new NotSupportedException("CUDA F32 dense forward LoRA: lora_delta_f16.ptx is missing from the PTX directory (stale build); rebuild native/ptx.");
+        if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();   // #2143: a released adapter's copy goes first, on this model's thread
         if (!ReferenceEquals(_loraF16?.Source, adapter))
         {
             var staged = CudaLoraWeightsF16.Stage(adapter);   // if it throws, the previous adapter is still live
             var old = _loraF16;
             _loraF16 = staged;
             old?.Dispose();
+            _loraReleased?.Watch(adapter);   // #2143: freed when the registry releases it
         }
         long needBytes = (long)rows * adapter.Rank * ((LoraTmpBf16DenseOverride ?? LoraTmpBf16Dense) ? sizeof(ushort) : sizeof(float));
         if (_loraTmpF32Dense == 0 || _loraTmpF32DenseBytes < needBytes)
         {
+            CudaAdmission.EnsureFits($"LoRA rank-{adapter.Rank} stage-1 scratch for {rows} tokens", needBytes,
+                remedies: "Use a lower-rank adapter, a shorter prompt, or free GPU memory");   // #2143: no rank cap, so refused before the old tmp is touched
             if (_loraTmpF32Dense != 0) CudaDriverApi.cuMemFree_v2(_loraTmpF32Dense);
             _loraTmpF32Dense = 0; _loraTmpF32DenseBytes = 0;
             CudaDriverApi.cuMemAlloc_v2(out _loraTmpF32Dense, (nuint)needBytes).ThrowOnError();
             _loraTmpF32DenseBytes = needBytes;
         }
+    }
+
+    /// <summary>
+    /// Admits the device memory a batch's adapters need on the F32 dense forward before any of its requests runs (#2131 review; the twin of <c>AdmitBatchLora</c>). The
+    /// requests run one at a time and <see cref="StageF32DenseLora"/> stages a new adapter's factors BEFORE releasing the previous one's, so the factor peak is walked in
+    /// request order; the stage-1 tmp is counted at its largest size when it has to grow. A refusal leaves every request of the batch un-run.
+    /// </summary>
+    private void AdmitBatchF32DenseLora(IReadOnlyList<SequenceForwardRequest> requests)
+    {
+        int tmpElem = (LoraTmpBf16DenseOverride ?? LoraTmpBf16Dense) ? sizeof(ushort) : sizeof(float);
+        ILoraAdapter? staged = _loraF16?.Source;
+        long stagedBytes = _loraF16?.DeviceBytes ?? 0, extra = 0, peak = 0, tmp = 0;
+        int adapters = 0;
+        foreach (var r in requests)
+        {
+            if (r.Adapter is not { } a || LoraScale.IsZero(a)) continue;   // a zero-scale adapter runs the base forward: nothing is staged
+            adapters++;
+            tmp = Math.Max(tmp, (long)r.TokenIds.Length * a.Rank * tmpElem);
+            if (ReferenceEquals(staged, a)) continue;
+            long bytes = CudaLoraWeightsF16.PlannedBytes(a);
+            extra += bytes;                 // the new factors, while the previous adapter's are still resident
+            peak = Math.Max(peak, extra);
+            extra -= stagedBytes;           // then the previous adapter's are released
+            staged = a; stagedBytes = bytes;
+        }
+        if (adapters == 0) return;
+        long tmpGrowth = tmp > _loraTmpF32DenseBytes ? tmp : 0;
+        CudaAdmission.EnsureFits($"LoRA staging of a {adapters}-request adapter batch (F32 dense forward)", peak + tmpGrowth,
+            remedies: "Use lower-rank adapters, fewer distinct adapters per batch, or free GPU memory");
     }
 
     /// <summary><c>y += scale * (x B^T) A^T</c> for one site when the active adapter targets it, stream-ordered after the base projection.</summary>
@@ -96,12 +130,11 @@ public sealed unsafe partial class CudaTransformerModel
         if (_loraF16 is null || LoraMutF32Dense == LoraMutantF32Dense.SkipAll) return;
         if (LoraMutF32Dense == LoraMutantF32Dense.SkipOProj && proj == "o_proj") return;
         int siteLayer = LoraMutF32Dense == LoraMutantF32Dense.WrongLayer ? layer ^ 1 : layer;
-        if (!_loraF16.TryGet(siteLayer, proj, out nint a, out nint b, out int inDim, out int outDim)) return;
-        float scale = _loraF16.Scale;
+        if (!_loraF16.TryGet(siteLayer, proj, out nint a, out nint b, out int inDim, out int outDim, out int rank, out float scale)) return;
         if (scale == 0f) return;   // y stays bit-identical (y + 0 would turn -0 into +0)
         if (LoraMutF32Dense == LoraMutantF32Dense.DropScale) scale = 1f;
-        _kernels.LaunchLoraDeltaF16(x, b, a, _loraTmpF32Dense, y, seqLen, inDim, outDim, _loraF16.Rank, scale, _stream.Handle,
-            _loraF16.Rank, LoraTmpBf16DenseOverride ?? LoraTmpBf16Dense);
+        _kernels.LaunchLoraDeltaF16(x, b, a, _loraTmpF32Dense, y, seqLen, inDim, outDim, rank, scale, _stream.Handle,
+            rank, LoraTmpBf16DenseOverride ?? LoraTmpBf16Dense);
     }
 
     private void DisposeF32DenseLora()

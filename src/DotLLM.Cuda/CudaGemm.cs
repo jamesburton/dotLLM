@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using DotLLM.Cuda.Interop;
 
@@ -19,34 +20,45 @@ public static class CudaGemm
     // full tensor-core rate). Compute-16F requires half-typed alpha/beta, so the scalar constants differ.
     //
     // DOTLLM_CUDA_GEMM_16F overrides the device-gated default: "1" forces on (any device), "0" forces
-    // off. When unset, ConfigureDefault (called at model load) enables it on eligible devices.
+    // off. When unset, ConfigureDefault (called at model load) enables it for that model on eligible devices.
     private static readonly string? Gemm16FEnv =
         Environment.GetEnvironmentVariable("DOTLLM_CUDA_GEMM_16F");
 
-    // Effective flag. Honours an explicit env override immediately; otherwise stays off until
-    // ConfigureDefault sets the device-gated default at model load. Mutable so a benchmark can
-    // interleave 32F/16F reps within one warmed process (consumer GPUs drift clocks across runs).
-    internal static bool Use16FCompute = Gemm16FEnv == "1";
+    // Forces every handle one way when set: the environment override, or a benchmark / test interleaving
+    // 32F and 16F reps in one warmed process (consumer GPUs drift clocks across runs).
+    internal static bool? Override16F = Gemm16FEnv switch { "1" => true, "0" => false, _ => null };
+
+    // The cuBLAS handles that accumulate in FP16. Keyed by handle because every model owns one: a process-wide
+    // flag let one model's load change the numerics of the models already loaded (#2295). A handle that was
+    // never configured accumulates in FP32.
+    private static readonly ConcurrentDictionary<nint, bool> Fp16AccumulateHandles = new();
 
     /// <summary>
-    /// Sets the COMPUTE_16F prefill-GEMM default from device eligibility, unless
-    /// <c>DOTLLM_CUDA_GEMM_16F</c> overrides it ("1" force on, "0" force off). G1 validated FP16
-    /// accumulate as quality-safe (decode-mode perplexity ±0.000%, prefill −0.079% on Llama-3.2-1B
-    /// Q8_0) and ~1.06–1.22× faster whole-prefill on GeForce Ampere; left off elsewhere (datacenter
-    /// Ampere doesn't throttle FP32 accumulate, so there is no win to capture).
+    /// Sets the COMPUTE_16F default for the model that owns <paramref name="handle"/>, from device eligibility.
+    /// G1 validated FP16 accumulate as quality-safe (decode-mode perplexity ±0.000%, prefill −0.079% on
+    /// Llama-3.2-1B Q8_0) and ~1.06–1.22× faster whole-prefill on GeForce Ampere; left off elsewhere
+    /// (datacenter Ampere doesn't throttle FP32 accumulate, so there is no win to capture).
     /// </summary>
-    /// <param name="deviceEligible">True when the device benefits — GeForce Ampere with quantized weights.</param>
-    internal static void ConfigureDefault(bool deviceEligible) =>
-        Use16FCompute = Gemm16FEnv switch
-        {
-            "1" => true,
-            "0" => false,
-            _ => deviceEligible,
-        };
+    /// <param name="handle">The model's cuBLAS handle.</param>
+    /// <param name="deviceEligible">True when the model benefits: GeForce Ampere with quantized weights.</param>
+    internal static void ConfigureDefault(nint handle, bool deviceEligible)
+    {
+        if (deviceEligible) Fp16AccumulateHandles[handle] = true;
+        else Fp16AccumulateHandles.TryRemove(handle, out _);
+    }
+
+    /// <summary>Drops a destroyed handle's setting: cuBLAS can hand the same value out again.</summary>
+    /// <param name="handle">The handle being destroyed.</param>
+    internal static void Forget(nint handle) => Fp16AccumulateHandles.TryRemove(handle, out _);
+
+    /// <summary>Whether GEMMs on <paramref name="handle"/> accumulate in FP16.</summary>
+    /// <param name="handle">A cuBLAS handle.</param>
+    /// <returns>True for FP16 accumulation.</returns>
+    internal static bool Uses16F(nint handle) => Override16F ?? Fp16AccumulateHandles.ContainsKey(handle);
 
     /// <summary>
     /// Linear projection: Y_f16[m, n] = X_f16[m, k] × W_f16^T.
-    /// FP32 accumulation by default; FP16 accumulation when DOTLLM_CUDA_GEMM_16F=1 (G1 experiment).
+    /// FP32 accumulation, or FP16 where <see cref="Uses16F"/> says so for this handle.
     /// </summary>
     /// <param name="handle">cuBLAS handle.</param>
     /// <param name="xF16">FP16 activations, row-major [m, k].</param>
@@ -66,7 +78,7 @@ public static class CudaGemm
         CublasApi.cublasSetStream_v2(handle, stream).ThrowOnCublasError();
         if (ldy == 0) ldy = n;
 
-        if (Use16FCompute)
+        if (Uses16F(handle))
         {
             ushort halfOne = 0x3C00, halfZero = 0x0000; // FP16 1.0, 0.0
             CublasApi.cublasGemmEx(
@@ -169,7 +181,8 @@ public static class CudaGemm
         float alpha = FloatOne;
         float beta = FloatZero;
 
-        CublasApi.cublasGemmEx(
+        int computeType = s_f32ComputeType;
+        int status = CublasApi.cublasGemmEx(
             handle,
             CublasApi.CUBLAS_OP_T, CublasApi.CUBLAS_OP_N,
             n, m, k,
@@ -178,9 +191,10 @@ public static class CudaGemm
             xF32, CublasApi.CUDA_R_32F, k,
             (nint)(&beta),
             yF32, CublasApi.CUDA_R_32F, n,
-            CublasApi.CUBLAS_COMPUTE_32F_PEDANTIC,
-            CublasApi.CUBLAS_GEMM_DEFAULT
-        ).ThrowOnCublasError();
+            computeType,
+            CublasApi.CUBLAS_GEMM_DEFAULT);
+        if (TryFallBackFromPedantic(status, computeType)) { LinearF32(handle, xF32, wF32, yF32, m, k, n, stream); return; }
+        status.ThrowOnCublasError();
     }
 
     /// <summary>
@@ -241,7 +255,8 @@ public static class CudaGemm
         float a = alpha;
         float b = 1.0f;
 
-        CublasApi.cublasGemmEx(
+        int computeType = s_f32ComputeType;
+        int status = CublasApi.cublasGemmEx(
             handle,
             CublasApi.CUBLAS_OP_T, CublasApi.CUBLAS_OP_N,
             n, m, k,
@@ -250,8 +265,39 @@ public static class CudaGemm
             xF32, CublasApi.CUDA_R_32F, k,
             (nint)(&b),
             yF32, CublasApi.CUDA_R_32F, n,
-            CublasApi.CUBLAS_COMPUTE_32F_PEDANTIC,
-            CublasApi.CUBLAS_GEMM_DEFAULT
-        ).ThrowOnCublasError();
+            computeType,
+            CublasApi.CUBLAS_GEMM_DEFAULT);
+        if (TryFallBackFromPedantic(status, computeType)) { LinearF32Accum(handle, xF32, wF32, yF32, m, k, n, alpha, stream); return; }
+        status.ThrowOnCublasError();
+    }
+
+    // ── F32 compute type (#2311) ──
+    // The F32 GEMMs ask for CUBLAS_COMPUTE_32F_PEDANTIC (no TF32 shortcuts). ZLUDA's cuBLAS refuses that compute type, while it runs
+    // CUBLAS_COMPUTE_32F; NVIDIA accepts PEDANTIC and keeps it. The first refusal switches this process to COMPUTE_32F (logged once) and the call is
+    // retried; any other status, or a refusal of COMPUTE_32F itself, still throws.
+    private static volatile int s_f32ComputeType = CublasApi.CUBLAS_COMPUTE_32F_PEDANTIC;
+    private static int s_f32FallbackLogged;
+
+    /// <summary>The F32 compute type the F32 GEMMs currently request (test seam: PEDANTIC until a refusal, then COMPUTE_32F).</summary>
+    internal static int F32ComputeType => s_f32ComputeType;
+
+    /// <summary>Test seam: restores the initial PEDANTIC request.</summary>
+    internal static void ResetF32ComputeTypeForTests() { s_f32ComputeType = CublasApi.CUBLAS_COMPUTE_32F_PEDANTIC; s_f32FallbackLogged = 0; }
+
+    /// <summary>
+    /// Pure decision: whether a cuBLAS status returned for <paramref name="requestedCompute"/> means "PEDANTIC is not supported here, retry with
+    /// COMPUTE_32F". Only PEDANTIC falls back, and only on NOT_SUPPORTED (15) or INVALID_VALUE (7).
+    /// </summary>
+    internal static bool IsPedanticRefusal(int status, int requestedCompute) =>
+        requestedCompute == CublasApi.CUBLAS_COMPUTE_32F_PEDANTIC
+        && (status == CublasApi.CUBLAS_STATUS_NOT_SUPPORTED || status == CublasApi.CUBLAS_STATUS_INVALID_VALUE);
+
+    private static bool TryFallBackFromPedantic(int status, int requestedCompute)
+    {
+        if (!IsPedanticRefusal(status, requestedCompute)) return false;
+        s_f32ComputeType = CublasApi.CUBLAS_COMPUTE_32F;
+        if (Interlocked.Exchange(ref s_f32FallbackLogged, 1) == 0)
+            Console.Error.WriteLine($"[dotLLM] cuBLAS refused CUBLAS_COMPUTE_32F_PEDANTIC (status {status}); F32 GEMMs use CUBLAS_COMPUTE_32F for this process (ZLUDA).");
+        return true;
     }
 }

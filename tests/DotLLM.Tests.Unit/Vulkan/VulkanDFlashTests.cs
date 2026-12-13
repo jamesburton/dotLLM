@@ -150,4 +150,20 @@ public sealed class VulkanDFlashTests : IDisposable
             return (m, m.CreateKvCache(config.MaxSequenceLength));
         }, snapshots, _out);
     }
+
+    /// <summary>DFlash under a LoRA adapter (#2143) on the Vulkan trunk: token-identical to greedy decode of the adapter-applied trunk.</summary>
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WithAdapter_SpeculativeDecode_WithDFlash_IsTokenIdenticalToAdapterGreedy(bool snapshots)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        DFlashDrafterTests.AssertTokenIdentical(_dir, (gguf, config) =>
+        {
+            var device = VulkanDevice.Create();
+            _devices.Add(device);
+            var m = VulkanQwen3HybridDenseTransformerModel.BuildFromGguf(device, gguf, config, spvDir);
+            return (m, m.CreateKvCache(config.MaxSequenceLength));
+        }, snapshots, _out, DFlashDrafterTests.AdapterForDFlash);
+    }
 }

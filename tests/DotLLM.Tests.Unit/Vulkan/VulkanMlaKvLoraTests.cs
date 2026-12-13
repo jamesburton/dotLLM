@@ -24,8 +24,13 @@ public sealed class VulkanMlaKvLoraTests(ITestOutputHelper output)
     private const float AbsTol = 1e-3f;
     private const float RelTol = 5e-4f;
 
-    // The BF16 stage-1 intermediate of the absorbed kv_b chains (the default, DOTLLM_LORA_TMP) is checked against a CPU emulation of that exact rounding
-    // (MlaKvLoraBf16TmpPredictionTests): the Vulkan BF16 arm may sit at most PredictionSlack x the predicted shift from the F32 arm (and from the CPU / merged references).
+    // The BF16 stage-1 intermediate of the absorbed kv_b chains (the default, DOTLLM_LORA_TMP) is checked two-sided against a CPU emulation of that exact rounding
+    // (MlaKvLoraBf16TmpPredictionTests; measured / predicted was 1.00 on the first runner figures): the BF16 arm must move from the F32 arm by the predicted amount within
+    // +-ShiftBand, and match the emulation pointwise within the F32 bound plus EmulatorSlack x predicted (GPU accumulation order flips a few roundings). CpuSlack is the
+    // allowance of the (F32) CPU / merged references, which differ from the BF16 arm by about the predicted shift.
+    private const float ShiftBand = 0.25f;
+    private const float EmulatorSlack = 0.1f;
+    private const float CpuSlack = 1.5f;
 
     public static IEnumerable<object[]> Cases()
     {
@@ -72,11 +77,19 @@ public sealed class VulkanMlaKvLoraTests(ITestOutputHelper output)
         return rows.ToArray();
     }
 
+    private static void SkipUnlessBf16Capable()
+    {
+        using var d = VulkanDevice.Create();
+        Skip.IfNot(d.NumericFeatures.StorageBuffer16BitAccess, "the BF16-intermediate arm needs the device's storageBuffer16BitAccess");
+    }
+
     [SkippableTheory]
     [MemberData(nameof(Cases))]
     public void VulkanAdapter_MatchesCpuAdapter_AndMergedF32(string shapeName, int rank, bool kvA, bool kvB, string tmp)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        bool bf = tmp == "bf16";
+        if (bf) SkipUnlessBf16Capable();
         var s = MlaKvLoraCpuMergedTests.ShapeOf(shapeName);
         float alpha = rank * 2f;
         var sites = MlaKvLoraFixture.Sites(s, rank, kvA, kvB);
@@ -84,14 +97,24 @@ public sealed class VulkanMlaKvLoraTests(ITestOutputHelper output)
         const int steps = 3;
         string basePath = MlaKvLoraFixture.Write(s);
         string mergedPath = MlaKvLoraFixture.Write(s, (sites, rank, alpha));
-        bool bf = tmp == "bf16";
         VulkanTransformerModel.MlaLoraHeadTmpBf16Override = bf;
         try
         {
             using var adapter = MlaKvLoraFixture.Adapter(sites, rank, alpha);
-            long before = MlaAbsorbedKernelBase.TotalDispatches;
+            long before = MlaAbsorbedKernelBase.TotalDispatches, bf16Before = MlaLoraHeadKernel.TotalBf16Dispatches;
             float[] vk = Vk(basePath, spvDir, s, prefill, steps, adapter, out bool absorbed);
-            float predicted = 0f, vkF32Shift = 0f;
+            long bf16Ran = MlaLoraHeadKernel.TotalBf16Dispatches - bf16Before;
+            Assert.Equal(s.Q8KvB, absorbed);   // the absorbed fixture really takes the absorbed path, the expanded one the legacy one
+            if (absorbed) Assert.True(MlaAbsorbedKernelBase.TotalDispatches > before, "the absorbed MLA kernels did not run");
+            // The BF16 kernels run exactly in the BF16 arm of a case with a kv_b site on the absorbed path (never in the F32 arm).
+            if (bf) Assert.True(bf16Ran > 0, "the BF16-intermediate kernels (mla_lora_head_bo / _bx) did not run: the arm silently used F32");
+            else Assert.Equal(0, bf16Ran);
+            float[] cpuAdapter = MlaKvLoraFixture.CpuStream(basePath, s, prefill, steps, adapter);
+            float[] cpuBase = MlaKvLoraFixture.CpuStream(basePath, s, prefill, steps, null);
+            float[] cpuMerged = MlaKvLoraFixture.CpuStream(mergedPath, s, prefill, steps, null);
+            float control = MlaKvLoraFixture.MaxAbsDiff(cpuBase, cpuAdapter);
+
+            float predicted = 0f, vkF32Shift = 0f, errEmu = 0f;
             if (bf)
             {
                 predicted = MlaKvLoraBf16TmpPredictionTests.Predict(rank, kvA, kvB, out _);
@@ -99,19 +122,17 @@ public sealed class VulkanMlaKvLoraTests(ITestOutputHelper output)
                 float[] vkF32 = Vk(basePath, spvDir, s, prefill, steps, adapter, out _);
                 VulkanTransformerModel.MlaLoraHeadTmpBf16Override = true;
                 vkF32Shift = MlaKvLoraFixture.MaxAbsDiff(vkF32, vk);
+                // Two-sided: the BF16 arm must move by about what the CPU emulation of the rounding predicts (a doubled delta or an F32 fallback fails), and match that emulation pointwise.
+                float[] emu = MlaAbsorbedLoraEmulator.Stream(s, prefill, steps, sites, rank, alpha, bf16Tmp: true);
+                bool okEmu = Close(emu, vk, EmulatorSlack * predicted, out errEmu);
+                output.WriteLine($"{shapeName} rank={rank} kvA={kvA} kvB={kvB} tmp=bf16: predicted-bf16-shift={predicted:E3} vulkan-bf16-vs-f32-shift={vkF32Shift:E3} vulkan-vs-bf16-emulator={errEmu:E3}");
+                Assert.True(Math.Abs(vkF32Shift - predicted) <= ShiftBand * predicted + AbsTol, $"the BF16 arm moved by {vkF32Shift:E3} vs the F32 arm; the CPU emulation predicts {predicted:E3} (band +-{ShiftBand:P0})");
+                Assert.True(okEmu, $"Vulkan BF16 arm differs from the BF16 emulation by {errEmu:E3} (predicted shift {predicted:E3})");
             }
-            Assert.Equal(s.Q8KvB, absorbed);   // the absorbed fixture really takes the absorbed path, the expanded one the legacy one
-            if (absorbed) Assert.True(MlaAbsorbedKernelBase.TotalDispatches > before, "the absorbed MLA kernels did not run");
-            float[] cpuAdapter = MlaKvLoraFixture.CpuStream(basePath, s, prefill, steps, adapter);
-            float[] cpuBase = MlaKvLoraFixture.CpuStream(basePath, s, prefill, steps, null);
-            float[] cpuMerged = MlaKvLoraFixture.CpuStream(mergedPath, s, prefill, steps, null);
-
-            float control = MlaKvLoraFixture.MaxAbsDiff(cpuBase, cpuAdapter);
-            float extra = MlaKvLoraBf16TmpPredictionTests.PredictionSlack * predicted;
+            float extra = bf ? CpuSlack * predicted : 0f;
             bool okCpu = Close(cpuAdapter, vk, extra, out float errCpu);
             bool okMerged = Close(cpuMerged, vk, extra, out float errMerged);
-            output.WriteLine($"{shapeName} rank={rank} kvA={kvA} kvB={kvB} tmp={tmp} absorbed={absorbed}: control={control:E3} vulkan-vs-cpu-adapter={errCpu:E3} vulkan-vs-cpu-merged={errMerged:E3} predicted-bf16-shift={predicted:E3} vulkan-bf16-vs-f32-shift={vkF32Shift:E3}");
-            if (bf) Assert.True(vkF32Shift <= MlaKvLoraBf16TmpPredictionTests.PredictionSlack * predicted + AbsTol, $"the BF16-intermediate arm moved by {vkF32Shift:E3} vs the F32 arm; the CPU emulation of the rounding predicts {predicted:E3}");
+            output.WriteLine($"{shapeName} rank={rank} kvA={kvA} kvB={kvB} tmp={tmp} absorbed={absorbed}: control={control:E3} vulkan-vs-cpu-adapter={errCpu:E3} vulkan-vs-cpu-merged={errMerged:E3}");
             Assert.True(control > MlaKvLoraFixture.ControlFloor, $"adapter did not move the CPU outputs ({control:E3})");
             Assert.True(okCpu, $"Vulkan differs from the CPU adapter run by {errCpu:E3} (control {control:E3})");
             Assert.True(okMerged, $"Vulkan differs from the adapter merged into F32 weights by {errMerged:E3} (control {control:E3})");
@@ -119,41 +140,57 @@ public sealed class VulkanMlaKvLoraTests(ITestOutputHelper output)
         finally { VulkanTransformerModel.MlaLoraHeadTmpBf16Override = null; File.Delete(basePath); File.Delete(mergedPath); }
     }
 
-    /// <summary>Mutants of the hooks: each must push the Vulkan logits well outside the bound the real hooks meet (F32 intermediates, the tightest bound).</summary>
+    /// <summary>
+    /// Mutants of the hooks: each must push the Vulkan output well outside the bound the real hooks meet. The F32 arm compares to the CPU model (tightest bound); the BF16 arm (absorbed
+    /// only, the production default) compares to the CPU emulation of the BF16 rounding, so the same mutants are caught with the BF16 kernels in the loop.
+    /// </summary>
     [SkippableTheory]
-    [InlineData("expanded", "SkipKvA", true, false)]
-    [InlineData("expanded", "SkipKvARope", true, false)]
-    [InlineData("expanded", "WrongLayer", true, false)]
-    [InlineData("expanded", "ScaleX2", true, false)]
-    [InlineData("absorbed", "SkipKvA", true, false)]
-    [InlineData("absorbed", "WrongLayer", true, false)]
-    [InlineData("absorbed", "ScaleX2", true, false)]
-    [InlineData("absorbed", "SkipKvBQ", false, true)]
-    [InlineData("absorbed", "SkipKvBV", false, true)]
-    [InlineData("absorbed", "WrongLayer", false, true)]
-    [InlineData("absorbed", "ScaleX2", false, true)]
-    public void Mutant_IsCaught(string shapeName, string mutantName, bool kvA, bool kvB)
+    [InlineData("expanded", "SkipKvA", true, false, "f32")]
+    [InlineData("expanded", "SkipKvARope", true, false, "f32")]
+    [InlineData("expanded", "WrongLayer", true, false, "f32")]
+    [InlineData("expanded", "ScaleX2", true, false, "f32")]
+    [InlineData("absorbed", "SkipKvA", true, false, "f32")]
+    [InlineData("absorbed", "WrongLayer", true, false, "f32")]
+    [InlineData("absorbed", "ScaleX2", true, false, "f32")]
+    [InlineData("absorbed", "SkipKvBQ", false, true, "f32")]
+    [InlineData("absorbed", "SkipKvBV", false, true, "f32")]
+    [InlineData("absorbed", "WrongLayer", false, true, "f32")]
+    [InlineData("absorbed", "ScaleX2", false, true, "f32")]
+    [InlineData("absorbed", "SkipKvA", true, true, "bf16")]
+    [InlineData("absorbed", "WrongLayer", true, true, "bf16")]
+    [InlineData("absorbed", "ScaleX2", true, true, "bf16")]
+    [InlineData("absorbed", "SkipKvBQ", true, true, "bf16")]
+    [InlineData("absorbed", "SkipKvBV", true, true, "bf16")]
+    [InlineData("absorbed", "SkipKvBQ", false, true, "bf16")]
+    [InlineData("absorbed", "SkipKvBV", false, true, "bf16")]
+    [InlineData("absorbed", "WrongLayer", false, true, "bf16")]
+    [InlineData("absorbed", "ScaleX2", false, true, "bf16")]
+    public void Mutant_IsCaught(string shapeName, string mutantName, bool kvA, bool kvB, string tmp)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        bool bf = tmp == "bf16";
+        if (bf) SkipUnlessBf16Capable();
         var s = MlaKvLoraCpuMergedTests.ShapeOf(shapeName);
         const int rank = 5; const float alpha = 10f;
         var sites = MlaKvLoraFixture.Sites(s, rank, kvA, kvB);
         int[] prefill = [1, 3, 5];
         string basePath = MlaKvLoraFixture.Write(s);
-        VulkanTransformerModel.MlaLoraHeadTmpBf16Override = false;
+        VulkanTransformerModel.MlaLoraHeadTmpBf16Override = bf;
         try
         {
             using var adapter = MlaKvLoraFixture.Adapter(sites, rank, alpha);
-            float[] cpuAdapter = MlaKvLoraFixture.CpuStream(basePath, s, prefill, 2, adapter);
+            float predicted = bf ? MlaKvLoraBf16TmpPredictionTests.Predict(rank, kvA, kvB, out _) : 0f;
+            float extra = EmulatorSlack * predicted;
+            float[] reference = bf ? MlaAbsorbedLoraEmulator.Stream(s, prefill, 2, sites, rank, alpha, bf16Tmp: true) : MlaKvLoraFixture.CpuStream(basePath, s, prefill, 2, adapter);
             float[] good = Vk(basePath, spvDir, s, prefill, 2, adapter, out _);
-            Assert.True(Close(cpuAdapter, good, 0f, out float goodErr), $"unmutated Vulkan already off by {goodErr:E3}");
+            Assert.True(Close(reference, good, extra, out float goodErr), $"unmutated Vulkan already off by {goodErr:E3}");
             float[] bad;
             var mutant = Enum.Parse<VulkanTransformerModel.MlaLoraMutantKind>(mutantName);
             VulkanTransformerModel.MlaLoraMutant = mutant;
             try { bad = Vk(basePath, spvDir, s, prefill, 2, adapter, out _); }
             finally { VulkanTransformerModel.MlaLoraMutant = VulkanTransformerModel.MlaLoraMutantKind.None; }
-            bool caught = !Close(cpuAdapter, bad, 0f, out float badErr);
-            output.WriteLine($"{shapeName} {mutant} kvA={kvA} kvB={kvB}: good err={goodErr:E3}, mutant err={badErr:E3}, caught={caught}");
+            bool caught = !Close(reference, bad, extra, out float badErr);
+            output.WriteLine($"{shapeName} {mutant} kvA={kvA} kvB={kvB} tmp={tmp}: good err={goodErr:E3}, mutant err={badErr:E3}, caught={caught}");
             Assert.True(caught, $"mutant {mutant} was NOT caught (err {badErr:E3} within the bound)");
             Assert.True(badErr > 10 * goodErr, $"mutant {mutant} err {badErr:E3} is not separated from the real error {goodErr:E3}");
         }

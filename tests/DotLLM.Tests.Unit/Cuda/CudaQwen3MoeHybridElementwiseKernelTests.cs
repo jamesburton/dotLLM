@@ -553,6 +553,7 @@ public class CudaQwen3MoeHybridElementwiseKernelTests
     [SkippableTheory]
     [InlineData(1, 2048, 6144)]  // decode shape: seqLen=1, Bonsai-ish kDim/vDim
     [InlineData(3, 16, 24)]      // multi-token, small dims
+    [InlineData(5, 2048, 4096)]  // #2347: Qwen4-35B GDN widths (Q/K 16x128, V 32x128), several tokens
     public void DeinterleaveGdnQkvF32_MatchesCpuReference(int seqLen, int kDim, int vDim)
     {
         Skip.IfNot(IsCudaDriverPresent(), "No CUDA GPU available");
@@ -623,6 +624,97 @@ public class CudaQwen3MoeHybridElementwiseKernelTests
             if (dQ != 0) CudaDriverApi.cuMemFree_v2(dQ);
             if (dK != 0) CudaDriverApi.cuMemFree_v2(dK);
             if (dV != 0) CudaDriverApi.cuMemFree_v2(dV);
+        }
+    }
+
+    // ── #2347: the one-launch split replaces the per-token cuMemcpyDtoDAsync triple ──
+
+    /// <summary>
+    /// Runs the pre-#2347 host loop (three <c>cuMemcpyDtoDAsync</c> per token) and the gather kernel on the same
+    /// input and requires identical bytes (Q/K width != V width, several tokens); then launches the kernel with the
+    /// Q/K and V widths swapped and with a split offset one element off, and requires BOTH to differ, so the
+    /// equality is shown able to fail on a wrong width and a wrong offset.
+    /// </summary>
+    [SkippableFact]
+    public void DeinterleaveGdnQkvF32_MatchesPerTokenCopyLoop_AndWrongWidthOrOffsetDiffers()
+    {
+        Skip.IfNot(IsCudaDriverPresent(), "No CUDA GPU available");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir == null, "PTX files not found");
+
+        using var ctx = CudaContext.Create(0);
+        using var stream = CudaStream.Create();
+        using var kernels = new CudaKernels(ptxDir!);
+        Skip.IfNot(kernels.HasDeinterleaveF32, "deinterleave kernels not loaded (PTX may be stale)");
+
+        const int seqLen = 6, kDim = 256, vDim = 512;
+        int convDim = 2 * kDim + vDim;
+        var rng = new Random(2347);
+        float[] src = new float[seqLen * convDim];
+        for (int i = 0; i < src.Length; i++) src[i] = (float)rng.NextDouble() + i * 1e-3f;
+
+        long srcBytes = (long)src.Length * sizeof(float);
+        long qkBytes = (long)seqLen * kDim * sizeof(float);
+        long vBytes = (long)seqLen * vDim * sizeof(float);
+        nint dSrc = 0;
+        nint[] dst = new nint[9]; // loop q,k,v | kernel q,k,v | mutant q,k,v (reused for both mutants)
+        try
+        {
+            CudaDriverApi.cuMemAlloc_v2(out dSrc, (nuint)srcBytes).ThrowOnError();
+            for (int i = 0; i < 9; i++)
+            {
+                long b = i % 3 == 2 ? vBytes : qkBytes;
+                CudaDriverApi.cuMemAlloc_v2(out dst[i], (nuint)(b + 4096)).ThrowOnError(); // slack: a wrong width may write past the nominal end
+            }
+            unsafe { fixed (float* p = src) CudaDriverApi.cuMemcpyHtoD_v2(dSrc, (nint)p, (nuint)srcBytes).ThrowOnError(); }
+
+            long rowBytes = (long)convDim * sizeof(float), kb = (long)kDim * sizeof(float), vb = (long)vDim * sizeof(float);
+            for (int t = 0; t < seqLen; t++)
+            {
+                nint row = dSrc + (nint)(t * rowBytes);
+                CudaDriverApi.cuMemcpyDtoDAsync_v2(dst[0] + (nint)(t * kb), row, (nuint)kb, stream.Handle).ThrowOnError();
+                CudaDriverApi.cuMemcpyDtoDAsync_v2(dst[1] + (nint)(t * kb), row + (nint)kb, (nuint)kb, stream.Handle).ThrowOnError();
+                CudaDriverApi.cuMemcpyDtoDAsync_v2(dst[2] + (nint)(t * vb), row + (nint)(2 * kb), (nuint)vb, stream.Handle).ThrowOnError();
+            }
+            kernels.LaunchDeinterleaveGdnQkvF32(dSrc, dst[3], dst[4], dst[5], kDim, vDim, seqLen, stream.Handle);
+            stream.Synchronize();
+
+            byte[][] Read(int first)
+            {
+                var r = new byte[3][];
+                for (int j = 0; j < 3; j++)
+                {
+                    long n = j == 2 ? vBytes : qkBytes;
+                    r[j] = new byte[n];
+                    unsafe { fixed (byte* p = r[j]) CudaDriverApi.cuMemcpyDtoH_v2((nint)p, dst[first + j], (nuint)n).ThrowOnError(); }
+                }
+                return r;
+            }
+
+            var loop = Read(0);
+            var gather = Read(3);
+            Assert.Equal(loop[0], gather[0]);
+            Assert.Equal(loop[1], gather[1]);
+            Assert.Equal(loop[2], gather[2]);
+
+            // Mutant 1: wrong width (Q/K and V widths swapped; the source row stride is the same 2*256+512 = 1024).
+            kernels.LaunchDeinterleaveGdnQkvF32(dSrc, dst[6], dst[7], dst[8], vDim, kDim, seqLen, stream.Handle);
+            stream.Synchronize();
+            var wrongWidth = Read(6);
+            Assert.False(loop[0].AsSpan().SequenceEqual(wrongWidth[0]) && loop[1].AsSpan().SequenceEqual(wrongWidth[1])
+                && loop[2].AsSpan().SequenceEqual(wrongWidth[2]), "a wrong Q/K vs V width must change the split");
+
+            // Mutant 2: wrong offset (source shifted one element, so every Q/K/V row starts one float late).
+            kernels.LaunchDeinterleaveGdnQkvF32(dSrc + sizeof(float), dst[6], dst[7], dst[8], kDim, vDim, seqLen - 1, stream.Handle);
+            stream.Synchronize();
+            var wrongOffset = Read(6);
+            Assert.False(loop[0].AsSpan(0, (seqLen - 1) * kDim * sizeof(float)).SequenceEqual(wrongOffset[0].AsSpan(0, (seqLen - 1) * kDim * sizeof(float))),
+                "a one-element source offset must change Q");
+        }
+        finally
+        {
+            if (dSrc != 0) CudaDriverApi.cuMemFree_v2(dSrc);
+            foreach (var d in dst) if (d != 0) CudaDriverApi.cuMemFree_v2(d);
         }
     }
 

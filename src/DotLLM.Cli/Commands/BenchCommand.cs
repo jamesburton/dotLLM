@@ -64,6 +64,12 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
         [Description("Seed text tiled to synthesize the prompt. Default: 'The quick brown fox jumps over the lazy dog.' (with a trailing space).")]
         public string SeedPrompt { get; set; } = DefaultSeedPrompt;
 
+        [CommandOption("--random-ids")]
+        [Description("Prompt of random token ids exactly as llama-bench builds it (BOS first when the vocabulary adds one, then the Windows C runtime's rand() % vocab size from seed 1, " +
+                     "one stream across the warm-up and every rep), instead of the tiled seed. Matches a llama-bench built on Windows run as -p N -n 0 with its default warm-up. " +
+                     "Random ids route to many more experts than a tiled seed, so MoE prefill is slower and comparable. Not with --depth / --depth-list.")]
+        public bool RandomIds { get; set; }
+
         [CommandOption("--quant|-q")]
         [Description("Quantization filter when multiple GGUF files exist (e.g., Q4_K_M, Q8_0).")]
         public string? Quant { get; set; }
@@ -137,6 +143,16 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
         public DotLLM.Core.Moe.MoeCliValues MoeValues => new(MoeOffload, MoeCacheMib, MoeCachePolicy, MoeCold, MoeCpuThreads,
             CpuMoe, NCpuMoeLayers, MoeCalibrate, CtxSize);
 
+        /// <summary>KV-cache key type: synonym of <c>--kv-quant-k</c> (the spelling <c>run</c>, <c>chat</c> and <c>serve</c> take, #2299).</summary>
+        [CommandOption("--cache-type-k")]
+        [Description(DotLLM.Cli.Helpers.KvStorageCli.CacheTypeKHelp)]
+        public string? CacheTypeK { get; set; }
+
+        /// <summary>KV-cache value type: synonym of <c>--kv-quant-v</c>.</summary>
+        [CommandOption("--cache-type-v")]
+        [Description(DotLLM.Cli.Helpers.KvStorageCli.CacheTypeVHelp)]
+        public string? CacheTypeV { get; set; }
+
         [CommandOption("--depth-list")]
         [Description("Comma-separated context depths for multi-point sweep (e.g., 512,2048,8192). " +
                      "Measures decode at each checkpoint in one process without reloading the model. " +
@@ -170,6 +186,8 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
             if (Depth < 0) return ValidationResult.Error("--depth must be >= 0.");
             if (NCpuMoeLayers < 0) return ValidationResult.Error("--n-cpu-moe must be >= 0.");
             if (Warmup < -1) return ValidationResult.Error("--warmup must be >= 0.");
+            if (RandomIds && (Depth > 0 || DepthList is not null))
+                return ValidationResult.Error("--random-ids does not combine with --depth / --depth-list (llama-bench draws the depth prefix from the same stream).");
             if (DepthList is not null && Depth > 0)
                 return ValidationResult.Error("--depth-list and --depth are mutually exclusive.");
             if (DepthList is not null && !TryParseDepthList(DepthList, out _, out string? parseError))
@@ -222,8 +240,8 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
     internal static void ApplyAuto(Settings s, DotLLM.Server.Tuning.TunedSettings t)
     {
         if (t.Device is not null) s.Device = t.Device;
-        if (t.CacheTypeK is not null) s.KvQuantK = t.CacheTypeK;
-        if (t.CacheTypeV is not null) s.KvQuantV = t.CacheTypeV;
+        if (t.CacheTypeK is not null && s.CacheTypeK is null) s.KvQuantK = t.CacheTypeK;
+        if (t.CacheTypeV is not null && s.CacheTypeV is null) s.KvQuantV = t.CacheTypeV;
         if (t.Threads is not null) s.Threads = t.Threads.Value;
         if (t.DecodeThreads is not null) s.DecodeThreads = t.DecodeThreads.Value;
     }
@@ -242,6 +260,15 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
                 settings.AutoProfile, settings.CtxSize ?? BenchContextBound(settings), DotLLM.Cli.Helpers.AutoCli.BenchSupported, settings.Json);
             if (applied is not null) ApplyAuto(settings, applied.Applied);
         }
+
+        // #2299: --cache-type-k/-v are synonyms of --kv-quant-k/-v here as everywhere else (a different value on both spellings is an error); every later read uses KvQuant*.
+        if (!DotLLM.Cli.Helpers.KvStorageCli.TryBuild(settings.CacheTypeK, settings.CacheTypeV, settings.KvQuantK, settings.KvQuantV, 0, out _, out var synonymError))
+        {
+            WriteError(settings, synonymError!);
+            return 1;
+        }
+        settings.KvQuantK ??= settings.CacheTypeK;
+        settings.KvQuantV ??= settings.CacheTypeV;
 
         // #1888, #1892: bench measured the default cache for a TurboQuant request while its reproduce line said tq. It now builds the same
         // in-place cache serve does, or refuses (here before the load, or after it) - never a measurement on another cache.
@@ -310,6 +337,15 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
                 Console.Error.WriteLine($"WARNING: prompt clamped to {promptLen} tokens.");
         }
         int[] promptTokens = BenchStats.TilePrompt(seedTokens, promptLen);
+        // #2348: llama-bench's prompt, one per rep (warm-up reps first) from a single stream.
+        int[][]? promptsPerRep = null;
+        if (settings.RandomIds)
+        {
+            var ids = new LlamaBenchRandomIds(tokenizer.VocabSize,
+                GgufAddBosResolver.Resolve(gguf.Metadata) ? tokenizer.BosTokenId : -1);
+            promptsPerRep = new int[settings.EffectiveWarmup + settings.Reps][];
+            for (int r = 0; r < promptsPerRep.Length; r++) promptsPerRep[r] = ids.NextPrompt(promptLen);
+        }
 
         var threading = new ThreadingConfig(settings.Threads, settings.DecodeThreads);
 
@@ -318,6 +354,23 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
         DotLLM.Vulkan.VulkanDevice? vulkanDevice = null;
         string deviceLabel = "";
         var moeNotes = new List<string>();   // expert-offload load notes, printed after the spinner (#1070)
+        // #2299: a TurboQuant request sizes the qwen4exp load plan (codes + norms bytes per token, not F16).
+        // #2309: so does a qwen4exp q8_0 / f16 flag (it plans the instance format and wins over DOTLLM_*_QWEN4EXP_KV).
+        DotLLM.Core.Configuration.KvCacheConfig? benchPlanKv = DotLLM.Server.DeviceModelLoader.PlanKv(config, kvRequest.KeyText, kvRequest.ValueText, 0);
+        if (DotLLM.Cli.Helpers.KvStorageCli.Qwen4ExpRefusal(config, kvRequest.KeyText, kvRequest.ValueText, 0, settings.Device,
+                isEdge0: DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eRefusal)
+        {
+            WriteError(settings, q4eRefusal);
+            return 1;
+        }
+
+        // #2299: the Vulkan qwen4exp host sizes its context window at load (default 32768 tokens): a deeper bench (--depth / --depth-list past it) asked for a window it
+        // then refused ("exceeds the model's max sequence length"). --ctx-size, or the run's own bound when that is deeper, now reaches the load (the env var still wins).
+        if (config.Architecture == DotLLM.Core.Configuration.Architecture.Qwen4Exp)
+        {
+            if (settings.CtxSize is { } benchCtx) DotLLM.Vulkan.VulkanQwen4ExpTransformerModel.RequestedContextTokens = benchCtx;
+            else if (BenchContextBound(settings) > 32768) DotLLM.Vulkan.VulkanQwen4ExpTransformerModel.RequestedContextTokens = BenchContextBound(settings);
+        }
 
         void LoadModel()
         {
@@ -337,11 +390,11 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
                     // loaders; their GDN layers have no attn_output.weight.
                     // Without --ctx-size the offload budget reserves KV for what this run uses, not the model's maximum (#1071).
                     (model, kvFactory) = DotLLM.Cuda.CudaModelLoader.CreateFromGguf(gguf, config, gpuId,
-                        moeOffload: MoeOffloadCli.Build(settings.MoeValues with
+                        moeOffload: DotLLM.Server.DeviceModelLoader.WithQwen4ExpTqPlan(MoeOffloadCli.Build(settings.MoeValues with
                         {
                             ContextTokens = settings.CtxSize ?? Math.Min(config.MaxSequenceLength,
                                 promptTokens.Length + maxDepth + settings.GenTokens + 8),
-                        }) with { Log = moeNotes.Add });
+                        }) with { Log = moeNotes.Add }, config, benchPlanKv));   // #2299: a qwen4exp TurboQuant request plans its codes + norms bytes
                     deviceLabel = DotLLM.Cuda.CudaDevice.GetDevice(gpuId).Name;
                     break;
 
@@ -353,7 +406,9 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
                     // THE shared per-architecture Vulkan dispatch (#259).
                     (model, kvFactory) = DotLLM.Vulkan.VulkanModelLoader.CreateFromGguf(
                         vulkanDevice, gguf, config, ResolveSpvDir(),
-                        DotLLM.Core.Moe.MoeOffloadOptions.ResolveCpuMoeLayers(settings.CpuMoe, settings.NCpuMoeLayers));
+                        DotLLM.Core.Moe.MoeOffloadOptions.ResolveCpuMoeLayers(settings.CpuMoe, settings.NCpuMoeLayers),
+                        DotLLM.Server.DeviceModelLoader.Qwen4ExpTqPlanBits(config, benchPlanKv),
+                        DotLLM.Server.DeviceModelLoader.Qwen4ExpVulkanKvPlan(config, benchPlanKv));
                     deviceLabel = vulkanDevice.DeviceName;
                     if (model is DotLLM.Vulkan.VulkanQwen3MoeHybridTransformerModel vkMoe
                         && vkMoe.NCpuMoeLayers > 0 && !settings.Json)
@@ -422,6 +477,8 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
                 vulkanDevice?.Dispose();
                 return 1;
             }
+            if (DotLLM.Server.TurboQuantKv.QualityWarning(benchKv, config) is { } tqWarn)
+                Console.Error.WriteLine(tqWarn);
             var tqFactory = DotLLM.Server.TurboQuantKv.CreateFactory(model, benchKv);
             kvFactory = size => tqFactory(config, size);
         }
@@ -430,11 +487,16 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
         if (kvRequest.IsSpecified && !benchKv.IsTurboQuantAny)
         {
             var kvTarget = DotLLM.Cli.Helpers.KvStorageCli.Classify(model, vulkanDevice is not null);
-            foreach (var w in DotLLM.Cli.Helpers.KvStorageCli.Warnings(kvRequest, kvTarget, config.Architecture.ToString(), backend, engineCacheHonoured: false))
+            // #2309: the qwen4exp CPU bench builds the engine's quantized cache below, so it honours the flag.
+            bool q4eCpuHonoured = config.Architecture == DotLLM.Core.Configuration.Architecture.Qwen4Exp && backend == "cpu";
+            foreach (var w in DotLLM.Cli.Helpers.KvStorageCli.Warnings(kvRequest, kvTarget, config.Architecture.ToString(), backend, engineCacheHonoured: q4eCpuHonoured))
                 Console.Error.WriteLine($"WARNING: {w}");
             try
             {
-                DotLLM.Cli.Helpers.KvStorageCli.Apply(model, kvRequest);
+                DotLLM.Cli.Helpers.KvStorageCli.Apply(model, kvRequest, n => Console.Error.WriteLine($"NOTICE: {n}"));
+                if (q4eCpuHonoured && benchKv.IsQuantized)
+                    kvFactory = size => new DotLLM.Engine.KvCache.QuantizedKvCache(
+                        KvGeometry.FromConfig(config, model.SupportsCompactSlidingKv), size, benchKv.KeyDType, benchKv.ValueDType, benchKv.MixedPrecisionWindowSize);
             }
             catch (NotSupportedException e)
             {
@@ -492,7 +554,8 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
                 reps: settings.Reps,
                 depth: settings.Depth,
                 loadMs: loadMs,
-                warmupReps: warmupReps);
+                warmupReps: warmupReps,
+                promptsPerRep: promptsPerRep);
 
             if (HostResidencyProbe.Enabled)
                 HostResidencyProbe.Report("after-decode", mapBase, mapLength, vulkanDevice?.MemoryProbeSnapshot());
@@ -500,7 +563,8 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
             string settingsSummary = BuildSettingsSummary(settings, result, backend);
             string notes = $"pp{result.PromptTokens}/tg{result.DecodeTokens} r{settings.Reps} " +
                            $"warmup={warmupReps}; " +
-                           $"tg best {BenchStats.FormatTokS(result.DecodeTokSBest)}; load {result.LoadMs:F0} ms";
+                           $"tg best {BenchStats.FormatTokS(result.DecodeTokSBest)}; load {result.LoadMs:F0} ms" +
+                           (settings.RandomIds ? "; prompt=random-ids (llama-bench, Windows rand)" : "");
             string csvRow = BenchCsv.FormatRow(
                 DateOnly.FromDateTime(DateTime.Now), host, SanitizeLabel(deviceLabel), backend,
                 runtimeVersion, modelName, quant,
@@ -510,7 +574,7 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
             if (settings.Json)
             {
                 Console.WriteLine(JsonSerializer.Serialize(
-                    BuildJsonResult(result, modelName, ggufPath, quant, backend, deviceLabel, host, runtimeVersion, csvRow),
+                    BuildJsonResult(result, modelName, ggufPath, quant, backend, deviceLabel, host, runtimeVersion, csvRow, settings.RandomIds ? "random-ids" : "tiled-seed"),
                     CliJsonContext.Default.BenchJsonResult));
             }
             else
@@ -563,7 +627,7 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
                 result.PrefillTokSMedian, result.DecodeTokSMedian, result.DecodeCtxDepth,
                 settingsSummary, notes);
 
-            jsonResults[di] = BuildJsonResult(result, modelName, ggufPath, quant, backend, deviceLabel, host, runtimeVersion, csvRow);
+            jsonResults[di] = BuildJsonResult(result, modelName, ggufPath, quant, backend, deviceLabel, host, runtimeVersion, csvRow, settings.RandomIds ? "random-ids" : "tiled-seed");
 
             if (!settings.Json)
                 RenderTable(settings, config, result, modelName, quant, backend, deviceLabel, runtimeVersion, csvRow);
@@ -587,8 +651,9 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
     private static BenchJsonResult BuildJsonResult(
         BenchResult result, string modelName, string modelPath,
         string quant, string backend, string device, string host,
-        string commit, string csvRow) => new()
+        string commit, string csvRow, string promptSource) => new()
     {
+        PromptSource = promptSource,
         Model = modelName,
         ModelPath = modelPath,
         Quant = quant,
@@ -688,7 +753,7 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
 
         AnsiConsole.Write(table);
         AnsiConsole.MarkupLine(
-            $"  [dim]prompt {result.PromptTokens} tok (tiled seed), decode {result.DecodeTokens} tok at ctx depth " +
+            $"  [dim]prompt {result.PromptTokens} tok ({(settings.RandomIds ? "random ids, llama-bench" : "tiled seed")}), decode {result.DecodeTokens} tok at ctx depth " +
             $"{result.DecodeCtxDepth}{(result.Depth > 0 ? $" (+{result.Depth} untimed depth tokens)" : "")}, " +
             $"{result.Reps.Count} reps, load {result.LoadMs:F0} ms (excluded)[/]");
         AnsiConsole.WriteLine();
@@ -699,6 +764,7 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
     private static string BuildSettingsSummary(Settings settings, BenchResult result, string backend)
     {
         var parts = new List<string> { $"bench --device {backend} -p {result.PromptTokens} -n {result.DecodeTokens} -r {settings.Reps}" };
+        if (settings.RandomIds) parts.Add("--random-ids");
         if (result.Depth > 0) parts.Add($"--depth {result.Depth}");
         if (settings.Threads > 0) parts.Add($"--threads {settings.Threads}");
         if (settings.DecodeThreads > 0) parts.Add($"--decode-threads {settings.DecodeThreads}");

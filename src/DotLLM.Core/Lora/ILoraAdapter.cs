@@ -26,7 +26,11 @@ public interface ILoraAdapter : IDisposable
     /// <summary>Adapter name (typically the directory name on disk).</summary>
     string Name { get; }
 
-    /// <summary>LoRA rank — inner dimension of the A/B factorisation.</summary>
+    /// <summary>
+    /// LoRA rank — inner dimension of the A/B factorisation. When the adapter's sites have different ranks (PEFT <c>rank_pattern</c>, a GGUF adapter
+    /// whose tensors differ in rank) this is the MAXIMUM site rank, so any scratch sized from it is large enough for every site; the rank a kernel
+    /// must use for one site is <see cref="RankFor"/>.
+    /// </summary>
     int Rank { get; }
 
     /// <summary>
@@ -34,6 +38,19 @@ public interface ILoraAdapter : IDisposable
     /// <c>scale = Alpha / Rank</c> when accumulating the delta.
     /// </summary>
     float Alpha { get; }
+
+    /// <summary>
+    /// The rank of one site: <see cref="LoraLayerWeights.SiteRank"/> when the loader recorded one, else <see cref="Rank"/>. Every kernel rank and every factor
+    /// byte count must come from here, never from <see cref="Rank"/> directly (#2172).
+    /// </summary>
+    int RankFor(in LoraLayerWeights w) => w.SiteRank > 0 ? w.SiteRank : Rank;
+
+    /// <summary>
+    /// The delta scale of one site: <see cref="LoraLayerWeights.SiteScale"/> when the loader recorded one (PEFT <c>alpha_pattern</c>, rsLoRA, a GGUF tensor whose
+    /// rank differs from the file's), else <c>Alpha / Rank</c>. A blend-weight view (<see cref="ScaledLoraAdapter"/>) multiplies its weight in here, so a per-site
+    /// scale is never read straight off the weights.
+    /// </summary>
+    float ScaleFor(in LoraLayerWeights w) => float.IsNaN(w.SiteScale) ? Alpha / Rank : w.SiteScale;
 
     /// <summary>
     /// Canonical projection names the adapter declares it targets
@@ -84,6 +101,14 @@ public interface ILoraAdapter : IDisposable
     IReadOnlyList<(int Layer, string Proj, LoraRegion Region, LoraLayerWeights Weights)>? EnumerateWeights() => null;
 
     /// <summary>
+    /// Vision-tower / projector factor pair of <paramref name="site"/> (see <see cref="VisionLoraSites"/>) at block <paramref name="index"/> (0 for the
+    /// patch embedding and projector sites), or null (issue #2170). Same <c>alpha / rank</c> scale as the text sites. The default adapts nothing.
+    /// </summary>
+    LoraLayerWeights? GetVisionWeights(int index, string site) => null;
+
+    /// <summary>Every vision-tower / projector factor pair, never part of <see cref="EnumerateWeights"/> (issue #2170). The default is empty.</summary>
+    IReadOnlyList<(int Index, string Site, LoraLayerWeights Weights)> EnumerateVisionWeights() => [];
+    /// <summary>
     /// True when any site carries a DoRA magnitude vector (<see cref="LoraLayerWeights.MagnitudeHandle"/>). DoRA is not
     /// additive: only a host that declares <c>IModel.SupportsDoraLora</c> may apply such an adapter; every other host,
     /// uploader and composer refuses it by name (<see cref="LoraDora.RequireNone"/>).
@@ -133,6 +158,14 @@ public interface ILoraAdapter : IDisposable
 /// for both" — the legacy path. Set explicitly when storing A in a different
 /// dtype than B (e.g. Q8_0 B + F16 A).
 /// </param>
+/// <param name="SiteRank">
+/// This site's own rank (#2172), or 0 for "the adapter's rank". Set when the sites of one adapter differ in rank (PEFT <c>rank_pattern</c>; a GGUF adapter whose tensors differ).
+/// The buffers are exactly <c>[SiteRank, InputDim]</c> and <c>[OutputDim, SiteRank]</c>, not padded to the adapter's maximum.
+/// </param>
+/// <param name="SiteScale">
+/// This site's own scale (<c>alpha / r</c>, <c>alpha / sqrt(r)</c> under rsLoRA, or a PEFT <c>alpha_pattern</c> alpha over the site's rank), or NaN for "<c>Alpha / Rank</c>".
+/// Read it through <see cref="ILoraAdapter.ScaleFor"/>, which applies a blend weight.
+/// </param>
 /// <param name="MagnitudeHandle">
 /// DoRA (PEFT <c>use_dora=true</c>) learned magnitude vector <c>m</c>, <c>[OutputDim]</c> F32 in 64-byte-aligned native
 /// memory owned by the adapter (0 for plain LoRA). Read ONCE, when the adapter first meets a model, to form the
@@ -158,7 +191,9 @@ public readonly record struct LoraLayerWeights(
     LoraWeightDType WeightDType = LoraWeightDType.F32,
     LoraWeightDType AWeightDType = LoraWeightDType.F32,
     nint ATransposedHandle = 0,
-    nint MagnitudeHandle = 0)
+    nint MagnitudeHandle = 0,
+    int SiteRank = 0,
+    float SiteScale = float.NaN)
 {
     /// <summary>
     /// True when this site carries a DoRA magnitude vector (<see cref="MagnitudeHandle"/>). A host that does not apply

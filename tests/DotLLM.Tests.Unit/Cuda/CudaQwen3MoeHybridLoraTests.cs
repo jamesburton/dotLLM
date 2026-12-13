@@ -116,6 +116,25 @@ public sealed unsafe class CudaQwen3MoeHybridLoraTests
 
     private static readonly int[] Tok = [3, 1, 4, 2], Pos = [0, 1, 2, 3];
 
+    /// <summary>#2228: the q8_0 stage-1 tmp is Qwen4-Exp only; on the Qwen3.5 / 3.6 MoE hybrid host <c>DOTLLM_LORA_TMP=q8_0</c> is ignored (BF16, one-time warning), never an error and never q8_0.</summary>
+    [SkippableFact]
+    public void Env_Q8_0_IsIgnored_OnTheQwen35HybridHost()
+    {
+        Skip.IfNot(Cuda(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
+        using var fx = Fixture.Build(seed: 11, moeIntermediate: 32);
+        using var adapter = ExpertAdapter(fx.Config, alpha: 8f);
+        float[] defaultRun = Gpu(fx, ptx!, Tok, Pos, adapter, tmpBf16: null);
+        float[] q8Run = [];
+        CudaMoeLoraHook.TmpStorage storage = default; bool allow = true; long applied = 0;
+        using (new LoraTmpEnvScope("q8_0"))
+            q8Run = Gpu(fx, ptx!, Tok, Pos, adapter, tmpBf16: null, inspect: m => { storage = m.StagedLoraHook!.StorageEffective; allow = m.StagedLoraHook.AllowQ8Tmp; applied = m.StagedLoraHook.AppliedSites; });
+        Assert.False(allow);
+        Assert.Equal(CudaMoeLoraHook.TmpStorage.Bf16, storage);
+        Assert.True(applied > 0);
+        Assert.Equal(1, CudaMoeLoraHook.Q8IgnoredWarnings);
+        Assert.Equal(defaultRun, q8Run);   // ignored means the default arm, bit for bit
+    }
+
     /// <summary>Prefill parity against the CPU oracle, with proof the adapter did something (effect size) and the hook ran on every expert it was routed to.</summary>
     [SkippableTheory]
     [InlineData(32)]   // hidden == MoE intermediate

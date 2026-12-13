@@ -676,4 +676,30 @@ public sealed class VulkanQwen3HybridDenseMtpTests : IDisposable
             if (values[i] > values[best]) best = i;
         return best;
     }
+
+    /// <summary>
+    /// #2131 review: a zero-scale adapter with an MTP state is exactly a no-adapter request: the forward captures every hidden row and the next draft is bit-identical to the base
+    /// run's. The CPU twin is <c>Qwen3HybridDenseZeroScaleLoraTests</c>.
+    /// </summary>
+    [SkippableFact]
+    public unsafe void ZeroScaleAdapter_WithMtpState_DraftsLikeTheBase()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        string path = WriteFixture(withMtp: true);
+        int[] tokenIds = [0, 1, 2, 3], positions = [0, 1, 2, 3];
+        using var gguf = GgufFile.Open(path);
+        var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        using var zero = DotLLM.Tests.Unit.Models.Architectures.Qwen3HybridDenseZeroScaleLoraTests.GateAdapter(config, alpha: 0f);
+        float[] Run(DotLLM.Core.Lora.ILoraAdapter? adapter)
+        {
+            using var device = VulkanDevice.Create();
+            using var model = VulkanQwen3HybridDenseTransformerModel.BuildFromGguf(device, gguf, config, spvDir);
+            using var kv = model.CreateKvCache(config.MaxSequenceLength);
+            using var mtp = model.CreateMtpState()!;
+            using (model.Forward(tokenIds, positions, deviceId: -1, kv, adapter, mtp)) { }
+            using ITensor draft = model.ForwardMtp(mtp, tokenId: 4, position: tokenIds.Length);
+            return new ReadOnlySpan<float>((void*)draft.DataPointer, config.VocabSize).ToArray();
+        }
+        Assert.Equal(Run(null).Select(BitConverter.SingleToInt32Bits), Run(zero).Select(BitConverter.SingleToInt32Bits));
+    }
 }

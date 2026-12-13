@@ -233,7 +233,7 @@ internal struct BranchState
             : (_inEnumString ? _enumTrieNodeIndex
             : (_inLengthString ? _stringValueLength : 0));
 
-        return new SchemaStateKey(parserKey, _currentNodeIndex, emitted, triePos);
+        return new SchemaStateKey(parserKey, _currentNodeIndex, emitted, triePos, _stackDepth >= MaxDepth);
     }
 
     /// <summary>Resets to initial state.</summary>
@@ -322,10 +322,15 @@ internal struct BranchState
                 types |= GetNode(altIdx).AllowedTypes;
         }
 
+        // Recursive schemas make arbitrarily deep nesting reachable. At MaxDepth no further
+        // container may open: the parser and this tracker's stacks are both capped, and a push that
+        // silently no-ops would desync _stackDepth from the parser's depth.
+        bool canNest = _stackDepth < MaxDepth;
+
         return c switch
         {
-            '{' => types.HasFlag(JsonSchemaType.Object),
-            '[' => types.HasFlag(JsonSchemaType.Array),
+            '{' => canNest && types.HasFlag(JsonSchemaType.Object),
+            '[' => canNest && types.HasFlag(JsonSchemaType.Array),
             '"' => types.HasFlag(JsonSchemaType.String),
             '-' => types.HasFlag(JsonSchemaType.Number) || types.HasFlag(JsonSchemaType.Integer),
             >= '0' and <= '9' => types.HasFlag(JsonSchemaType.Number) || types.HasFlag(JsonSchemaType.Integer),
@@ -963,6 +968,7 @@ internal struct SchemaTracker
             hash.Add(k.NodeIdx);
             hash.Add(k.EmittedProps);
             hash.Add(k.TriePos);
+            hash.Add(k.AtMaxDepth);
         }
 
         return new SchemaStateKey(hash.ToHashCode(), -1, 0, _liveCount);
@@ -1046,10 +1052,13 @@ internal struct ArrayIndexStack
 
 /// <summary>
 /// Collision-free cache key for schema constraint mask lookup.
-/// All fields are compared exactly — no hash compression.
+/// All fields are compared exactly — no hash compression. <c>AtMaxDepth</c> is part of the key
+/// because a recursive schema revisits the same node at different depths, and the mask at the
+/// depth cap (no <c>{</c>/<c>[</c>) differs from the mask below it.
 /// </summary>
 internal readonly record struct SchemaStateKey(
     int ParserKey,
     int NodeIdx,
     ulong EmittedProps,
-    int TriePos);
+    int TriePos,
+    bool AtMaxDepth = false);

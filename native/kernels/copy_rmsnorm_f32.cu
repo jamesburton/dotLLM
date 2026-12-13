@@ -43,7 +43,7 @@ extern "C" __global__ void __launch_bounds__(256) copy_rmsnorm_f32(
     float*       res = residual_out + (size_t)row * n;
     float*       y   = output + (size_t)row * n;
     const int tid = threadIdx.x;
-    const int n2 = n >> 1;
+    const int n2 = (n & 1) ? 0 : (n >> 1);   // float2 only when every row base is 8-byte aligned; odd n runs scalar (#2164, see rmsnorm_f32.cu)
 
     const float2* __restrict__ x2   = reinterpret_cast<const float2*>(x);
     const float2* __restrict__ w2   = reinterpret_cast<const float2*>(weight);
@@ -59,10 +59,10 @@ extern "C" __global__ void __launch_bounds__(256) copy_rmsnorm_f32(
         sum_sq = fmaf(v.x, v.x, sum_sq);
         sum_sq = fmaf(v.y, v.y, sum_sq);
     }
-    if ((n & 1) && tid == 0)
+    for (int i = 2 * n2 + tid; i < n; i += blockDim.x)   // odd n: the whole row, scalar; even n: empty
     {
-        float v = x[n - 1];
-        res[n - 1] = v;
+        float v = x[i];
+        res[i] = v;
         sum_sq = fmaf(v, v, sum_sq);
     }
 
@@ -99,9 +99,6 @@ extern "C" __global__ void __launch_bounds__(256) copy_rmsnorm_f32(
         r.y = v.y * ri * wh.y;
         y2[i] = r;
     }
-    if ((n & 1) && tid == 0)
-    {
-        int last = n - 1;
-        y[last] = x[last] * ri * weight[last];
-    }
+    for (int i = 2 * n2 + tid; i < n; i += blockDim.x)
+        y[i] = x[i] * ri * weight[i];
 }

@@ -6,13 +6,11 @@ namespace DotLLM.Tests.Unit.Vulkan;
 /// <summary>
 /// #2158, CPU only. (1) The absorbed-MLA emulator with F32 intermediates equals the CPU model under the same adapter (so it is the same network). (2) The same emulator
 /// with the stage-1 intermediate of both absorbed kv_b chains rounded to BF16 (round-to-nearest-even, where <c>mla_lora_head_bo</c> stores it) predicts how far the Vulkan
-/// BF16-intermediate arm may sit from the F32-intermediate arm: <see cref="VulkanMlaKvLoraTests"/> bounds the measured BF16-vs-F32 difference by <see cref="PredictionSlack"/>
-/// times this prediction. Figures are printed for the PR body.
+/// BF16-intermediate arm may sit from the F32-intermediate arm: <see cref="VulkanMlaKvLoraTests"/> two-sidedly bounds the measured BF16-vs-F32 difference (and compares pointwise to this emulation)
+/// Figures are printed for the PR body.
 /// </summary>
 public sealed class MlaKvLoraBf16TmpPredictionTests(ITestOutputHelper output)
 {
-    /// <summary>Slack over the prediction: the emulator rounds at the same points, but the GPU's accumulation order flips some BF16 roundings.</summary>
-    public const float PredictionSlack = 3f;
 
     public static IEnumerable<object[]> Cases()
     {

@@ -241,6 +241,18 @@ internal static class MlaKvLoraFixture
         return rows.ToArray();
     }
 
+    /// <summary>A copy of a kv_b A factor with the nope rows (or the v rows) of every head zeroed: the Q-side (or V-side) half of the absorbed chain removed.</summary>
+    public static float[] ZeroKvBRows(float[] a, MlaKvLoraShape s, int rank, bool nope)
+    {
+        var c = (float[])a.Clone();
+        for (int h = 0; h < s.Heads; h++)
+        {
+            int from = h * (s.Nope + s.VHead) + (nope ? 0 : s.Nope), count = nope ? s.Nope : s.VHead;
+            Array.Clear(c, from * rank, count * rank);
+        }
+        return c;
+    }
+
     public static unsafe float[] Copy(ITensor t)
     {
         int n = t.Shape[0] * t.Shape[1];

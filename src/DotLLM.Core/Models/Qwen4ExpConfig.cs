@@ -107,6 +107,12 @@ public sealed record Qwen4ExpPleConfig
     /// </summary>
     public int? ImageTokenId { get; init; }
 
+    /// <summary>
+    /// The token id the PLE hash sees at positions that have no token id (image embeddings): llama.cpp's <c>ple_embd_token</c>,
+    /// <see cref="ImageTokenId"/> when present and non-zero, else <see cref="EosTokenId"/>.
+    /// </summary>
+    public int PadTokenId => ImageTokenId ?? EosTokenId;
+
     /// <summary>Width of one hash-table row (<c>{arch}.embedding_length_per_layer_input</c>; 160).</summary>
     public required int RowDim { get; init; }
 

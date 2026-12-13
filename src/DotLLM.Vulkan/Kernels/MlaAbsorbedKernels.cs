@@ -154,13 +154,18 @@ internal sealed class MlaLoraHeadKernel : MlaAbsorbedKernelBase
     private const int GroupSize = 64;
     private const long GroupsPerRow = 32768;
 
+    /// <summary>Dispatches recorded by the BF16-intermediate variants since process start (tests assert the BF16 arm really ran).</summary>
+    public static long TotalBf16Dispatches;
+    private readonly bool _bf16;
+
     /// <summary>Which operand is BF16: none (<c>mla_lora_head_f32</c>), the output (<c>_bo</c>, stage 1) or the input x (<c>_bx</c>, stage 2). The BF16 shaders need <c>storageBuffer16BitAccess</c>.</summary>
     public enum Tmp { F32, Bf16Out, Bf16In }
 
     /// <summary>Loads the shader for <paramref name="tmp"/> from <paramref name="spvDir"/>.</summary>
     public static MlaLoraHeadKernel Create(VulkanDevice device, string spvDir, Tmp tmp = Tmp.F32) => new(device, spvDir, tmp);
     private MlaLoraHeadKernel(VulkanDevice device, string spvDir, Tmp tmp)
-        : base(device, spvDir, tmp switch { Tmp.Bf16Out => "mla_lora_head_bo", Tmp.Bf16In => "mla_lora_head_bx", _ => "mla_lora_head_f32" }, 3, 14 * sizeof(uint)) { }
+        : base(device, spvDir, tmp switch { Tmp.Bf16Out => "mla_lora_head_bo", Tmp.Bf16In => "mla_lora_head_bx", _ => "mla_lora_head_f32" }, 3, 14 * sizeof(uint))
+        => _bf16 = tmp != Tmp.F32;
 
     /// <summary>Records one dispatch; see the type remarks for the index formula.</summary>
     public void Record(nint cmdBuf, VulkanDevice.Buffer w, VulkanDevice.Buffer x, VulkanDevice.Buffer output,
@@ -178,6 +183,7 @@ internal sealed class MlaLoraHeadKernel : MlaAbsorbedKernelBase
             (uint)wBase, (uint)wHeadStride, (uint)wIStride, (uint)wJStride, accumulate ? 1u : 0u, F(mul),
         ];
         long groups = (total + GroupSize - 1) / GroupSize;
+        if (_bf16) Interlocked.Increment(ref TotalBf16Dispatches);
         Dispatch(cmdBuf, bufs, pc, (uint)Math.Min(groups, GroupsPerRow), (uint)((groups + GroupsPerRow - 1) / GroupsPerRow));
     }
 }
