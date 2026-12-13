@@ -57,6 +57,27 @@ __device__ __forceinline__ void mmq_mma16(int (&c)[4], unsigned a0, unsigned a1,
         : "r"(a0), "r"(a1), "r"(b0));
 }
 
+// The same m16n8k16 s8 product without tensor cores: each lane gathers its row of A and column of B from the 4 lanes of its quad holding them
+// (fragment layout: a0 = row gid, k 4*tig..4*tig+3; a1 = row gid+8; b0 = column gid, k 4*tig..; c0/c1 = row gid, columns 2*tig, 2*tig+1;
+// c2/c3 = row gid+8) and sums with dp4a. Bit-identical int32 result. The *_dp4a entry points use it: devices or translation layers (ZLUDA)
+// where mma.sync does not compile still read the blocks in place, and it lets the decode be validated where tensor cores cannot run.
+__device__ __forceinline__ void mmq_mma16_dp4a(int (&c)[4], unsigned a0, unsigned a1, unsigned b0)
+{
+    const int lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+    #pragma unroll
+    for (int t = 0; t < 4; t++)
+    {
+        const int A0 = (int)__shfl_sync(0xFFFFFFFFu, a0, gid * 4 + t);
+        const int A1 = (int)__shfl_sync(0xFFFFFFFFu, a1, gid * 4 + t);
+        const int B0 = (int)__shfl_sync(0xFFFFFFFFu, b0, (2 * tig) * 4 + t);
+        const int B1 = (int)__shfl_sync(0xFFFFFFFFu, b0, (2 * tig + 1) * 4 + t);
+        c[0] = __dp4a(A0, B0, c[0]);
+        c[1] = __dp4a(A0, B1, c[1]);
+        c[2] = __dp4a(A1, B0, c[2]);
+        c[3] = __dp4a(A1, B1, c[3]);
+    }
+}
+
 // 32-bit little-endian word from a 2-byte-aligned address (every block size here is even, but not every block start is 4-aligned).
 __device__ __forceinline__ unsigned mmq_u32(const uint8_t* p)
 {
@@ -185,7 +206,7 @@ __device__ __forceinline__ void mmq_stage_row(const uint8_t* __restrict__ blk, i
     }
 }
 
-template <int QT, int BLOCK_BYTES>
+template <int QT, int BLOCK_BYTES, bool DP4A>
 __device__ __forceinline__ void moe_mmq_body(const MoeMmqGroup& g, const int8_t* __restrict__ xq, const unsigned* __restrict__ xmeta,
                                              float* __restrict__ y, const int M, const int K, const int mut)
 {
@@ -274,7 +295,8 @@ __device__ __forceinline__ void moe_mmq_body(const MoeMmqGroup& g, const int8_t*
                     for (int ni = 0; ni < 2; ni++)
                     {
                         int c[4] = { 0, 0, 0, 0 };
-                        mmq_mma16(c, af[mi][0], af[mi][1], bf[ni]);
+                        if (DP4A) mmq_mma16_dp4a(c, af[mi][0], af[mi][1], bf[ni]);
+                        else mmq_mma16(c, af[mi][0], af[mi][1], bf[ni]);
                         #pragma unroll
                         for (int e = 0; e < 4; e++) ci[hh][mi][ni][e] = c[e];
                     }
@@ -314,18 +336,22 @@ __device__ __forceinline__ void moe_mmq_body(const MoeMmqGroup& g, const int8_t*
             }
 }
 
-#define MOE_MMQ_ENTRY(name, QT, BYTES)                                                                                              \
+#define MOE_MMQ_ENTRY(name, QT, BYTES, DP4A)                                                                                        \
     extern "C" __global__ void __launch_bounds__(MMQ_THREADS) name(                                                                 \
         const MoeMmqGroup g, const int8_t* __restrict__ xq, const unsigned* __restrict__ xmeta, float* __restrict__ y,             \
         const int M, const int K, const int mut)                                                                                    \
     {                                                                                                                               \
-        moe_mmq_body<QT, BYTES>(g, xq, xmeta, y, M, K, mut);                                                                        \
+        moe_mmq_body<QT, BYTES, DP4A>(g, xq, xmeta, y, M, K, mut);                                                                  \
     }
 
-MOE_MMQ_ENTRY(moe_mmq_q4_k_f32, MQT_Q4_K, 144)
-MOE_MMQ_ENTRY(moe_mmq_q5_k_f32, MQT_Q5_K, 176)
-MOE_MMQ_ENTRY(moe_mmq_q6_k_f32, MQT_Q6_K, 210)
-MOE_MMQ_ENTRY(moe_mmq_iq4_xs_f32, MQT_IQ4_XS, 136)
+MOE_MMQ_ENTRY(moe_mmq_q4_k_f32, MQT_Q4_K, 144, false)
+MOE_MMQ_ENTRY(moe_mmq_q5_k_f32, MQT_Q5_K, 176, false)
+MOE_MMQ_ENTRY(moe_mmq_q6_k_f32, MQT_Q6_K, 210, false)
+MOE_MMQ_ENTRY(moe_mmq_iq4_xs_f32, MQT_IQ4_XS, 136, false)
+MOE_MMQ_ENTRY(moe_mmq_q4_k_f32_dp4a, MQT_Q4_K, 144, true)
+MOE_MMQ_ENTRY(moe_mmq_q5_k_f32_dp4a, MQT_Q5_K, 176, true)
+MOE_MMQ_ENTRY(moe_mmq_q6_k_f32_dp4a, MQT_Q6_K, 210, true)
+MOE_MMQ_ENTRY(moe_mmq_iq4_xs_f32_dp4a, MQT_IQ4_XS, 136, true)
 
 // Quantizes F32 rows [rows, k] to q8 per 32 values: xq [rows, k] int8, xmeta [rows, k/32] { half d, int16 sum(q) }. One warp per 32 values.
 // d = amax / 127 and q = rne(x / d) clamped to +-127, as quantize_x_to_q8_1 (the CPU/Vulkan Q8_1 contract, #1499).

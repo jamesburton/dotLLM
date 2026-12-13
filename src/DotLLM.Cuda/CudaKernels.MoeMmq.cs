@@ -24,6 +24,16 @@ public sealed unsafe partial class CudaKernels
 
     private CudaModule? _moeMmqModule;
     private nint _moeMmqQ4KFunc, _moeMmqQ5KFunc, _moeMmqQ6KFunc, _moeMmqIq4XsFunc, _moeMmqQuantizeFunc;
+    private nint _moeMmqQ4KDp4a, _moeMmqQ5KDp4a, _moeMmqQ6KDp4a, _moeMmqIq4XsDp4a;
+
+    /// <summary>
+    /// True when the tensor-core entry points did not compile on this device (e.g. under ZLUDA) and the bit-identical shuffle + dp4a emulation of the
+    /// m16n8k16 product runs instead (same decode, same in-place reads; slower).
+    /// </summary>
+    internal bool MoeMmqEmulated { get; private set; }
+
+    /// <summary>Test seam: run the dp4a entry points even where the tensor-core ones load (they must agree bit for bit).</summary>
+    internal static bool TestMoeMmqForceDp4a { get; set; }
 
     /// <summary>Why the in-place expert GEMM is unavailable (null when loaded).</summary>
     internal string? MoeMmqUnavailableReason { get; private set; }
@@ -49,23 +59,40 @@ public sealed unsafe partial class CudaKernels
             _moeMmqQ6KFunc = _moeMmqModule.TryGetFunction("moe_mmq_q6_k_f32");
             _moeMmqIq4XsFunc = _moeMmqModule.TryGetFunction("moe_mmq_iq4_xs_f32");
             _moeMmqQuantizeFunc = _moeMmqModule.TryGetFunction("moe_mmq_quantize_rows_f32");
-            if (_moeMmqQuantizeFunc == 0) MoeMmqUnavailableReason = "moe_mmq_kquant.ptx is stale (missing moe_mmq_quantize_rows_f32)";
+            _moeMmqQ4KDp4a = _moeMmqModule.TryGetFunction("moe_mmq_q4_k_f32_dp4a");
+            _moeMmqQ5KDp4a = _moeMmqModule.TryGetFunction("moe_mmq_q5_k_f32_dp4a");
+            _moeMmqQ6KDp4a = _moeMmqModule.TryGetFunction("moe_mmq_q6_k_f32_dp4a");
+            _moeMmqIq4XsDp4a = _moeMmqModule.TryGetFunction("moe_mmq_iq4_xs_f32_dp4a");
+            bool mma = _moeMmqQ4KFunc != 0 && _moeMmqQ5KFunc != 0 && _moeMmqQ6KFunc != 0 && _moeMmqIq4XsFunc != 0;
+            bool dp4a = _moeMmqQ4KDp4a != 0 && _moeMmqQ5KDp4a != 0 && _moeMmqQ6KDp4a != 0 && _moeMmqIq4XsDp4a != 0;
+            if (_moeMmqQuantizeFunc == 0) MoeMmqUnavailableReason = "moe_mmq_kquant.ptx loaded without moe_mmq_quantize_rows_f32 (stale PTX?)";
+            else if (!mma && !dp4a) MoeMmqUnavailableReason = "moe_mmq_kquant.ptx loaded without its tensor-core or dp4a expert GEMMs (stale PTX?)";
+            else if (!mma)
+            {
+                MoeMmqEmulated = true;
+                Console.Error.WriteLine("[dotLLM.Cuda] moe_mmq_kquant: int8 mma.sync entry points did not compile on this device; MoE expert prefill uses the dp4a emulation (in place, slower) (#2292).");
+            }
         }
         catch (CudaException ex)
         {
-            _moeMmqQ4KFunc = _moeMmqQ5KFunc = _moeMmqQ6KFunc = _moeMmqIq4XsFunc = _moeMmqQuantizeFunc = 0;   // pre-sm_80: the compute_86 PTX does not JIT
+            _moeMmqQ4KFunc = _moeMmqQ5KFunc = _moeMmqQ6KFunc = _moeMmqIq4XsFunc = _moeMmqQuantizeFunc = 0;
+            _moeMmqQ4KDp4a = _moeMmqQ5KDp4a = _moeMmqQ6KDp4a = _moeMmqIq4XsDp4a = 0;   // pre-sm_80: the compute_86 PTX does not JIT
             MoeMmqUnavailableReason = $"moe_mmq_kquant.ptx did not load (needs sm_86+: {ex.Message})";
         }
     }
 
-    private nint MoeMmqFunc(QuantizationType qt) => qt switch
+    private nint MoeMmqFunc(QuantizationType qt)
     {
-        QuantizationType.Q4_K => _moeMmqQ4KFunc,
-        QuantizationType.Q5_K => _moeMmqQ5KFunc,
-        QuantizationType.Q6_K => _moeMmqQ6KFunc,
-        QuantizationType.IQ4_XS => _moeMmqIq4XsFunc,
-        _ => 0,
-    };
+        bool dp4a = MoeMmqEmulated || TestMoeMmqForceDp4a;
+        return qt switch
+        {
+            QuantizationType.Q4_K => dp4a ? _moeMmqQ4KDp4a : _moeMmqQ4KFunc,
+            QuantizationType.Q5_K => dp4a ? _moeMmqQ5KDp4a : _moeMmqQ5KFunc,
+            QuantizationType.Q6_K => dp4a ? _moeMmqQ6KDp4a : _moeMmqQ6KFunc,
+            QuantizationType.IQ4_XS => dp4a ? _moeMmqIq4XsDp4a : _moeMmqIq4XsFunc,
+            _ => 0,
+        };
+    }
 
     /// <summary>True when an in-place expert GEMM exists and is loaded for <paramref name="qt"/> (any K that is a multiple of 256).</summary>
     public bool HasMoeMmq(QuantizationType qt) => !DisableMoeMmq && _moeMmqQuantizeFunc != 0 && MoeMmqFunc(qt) != 0;

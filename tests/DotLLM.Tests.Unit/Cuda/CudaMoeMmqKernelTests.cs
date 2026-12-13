@@ -119,7 +119,7 @@ public sealed unsafe class CudaMoeMmqKernelTests(ITestOutputHelper output)
         return o;
     }
 
-    private sealed record Result(double RelEmulated, double RelExact);
+    private sealed record Result(double RelEmulated, double RelExact, float[] Y);
 
     private static Result Run(CudaKernels kernels, nint stream, QuantizationType qt, byte[] w, int m, int k, int seed)
     {
@@ -185,7 +185,7 @@ public sealed unsafe class CudaMoeMmqKernelTests(ITestOutputHelper output)
                     }
                 }
             }
-            return new Result(Math.Sqrt(num / den), Math.Sqrt(numX / denX));
+            return new Result(Math.Sqrt(num / den), Math.Sqrt(numX / denX), y);
         }
         finally
         {
@@ -212,7 +212,7 @@ public sealed unsafe class CudaMoeMmqKernelTests(ITestOutputHelper output)
     {
         using var rig = Rig.Create(qt);
         var r = Run(rig.Kernels, rig.Stream.Handle, qt, RandomExperts(qt, Rows.Length, m, k, seed: (int)qt * 31 + m), m, k, seed: 5);
-        output.WriteLine($"{qt} {m}x{k} random: relL2 vs q8 reference {r.RelEmulated:E2}, vs unquantized activations {r.RelExact:E2}");
+        output.WriteLine($"{qt} {m}x{k} random ({(rig.Kernels.MoeMmqEmulated ? "dp4a emulation" : "mma.sync")}): relL2 vs q8 reference {r.RelEmulated:E2}, vs unquantized activations {r.RelExact:E2}");
         Assert.True(r.RelEmulated < Gate, $"relL2 {r.RelEmulated:E3} >= {Gate:E0}");
     }
 
@@ -236,6 +236,25 @@ public sealed unsafe class CudaMoeMmqKernelTests(ITestOutputHelper output)
         var r = Run(rig.Kernels, rig.Stream.Handle, qt, w!, m, k, seed: 9);
         output.WriteLine($"{tensor} ({qt} {m}x{k}): relL2 vs q8 reference {r.RelEmulated:E2}, vs unquantized activations {r.RelExact:E2}");
         Assert.True(r.RelEmulated < Gate, $"relL2 {r.RelEmulated:E3} >= {Gate:E0}");
+    }
+
+    /// <summary>The dp4a emulation of the m16n8k16 product (the fallback where mma.sync does not compile) gives the tensor-core result bit for bit.</summary>
+    [SkippableTheory]
+    [MemberData(nameof(Shapes))]
+    public void Dp4aEmulation_IsBitIdenticalToMma(QuantizationType qt, int m, int k)
+    {
+        using var rig = Rig.Create(qt);
+        Skip.If(rig.Kernels.MoeMmqEmulated, "mma.sync entry points not available here: nothing to compare the emulation with");
+        var w = RandomExperts(qt, Rows.Length, m, k, seed: (int)qt * 31 + m);
+        var a = Run(rig.Kernels, rig.Stream.Handle, qt, w, m, k, seed: 5);
+        CudaKernels.TestMoeMmqForceDp4a = true;
+        Result b;
+        try { b = Run(rig.Kernels, rig.Stream.Handle, qt, w, m, k, seed: 5); }
+        finally { CudaKernels.TestMoeMmqForceDp4a = false; }
+        int diff = 0;
+        for (int i = 0; i < a.Y.Length; i++) if (BitConverter.SingleToInt32Bits(a.Y[i]) != BitConverter.SingleToInt32Bits(b.Y[i])) diff++;
+        output.WriteLine($"{qt} {m}x{k}: mma vs dp4a differing outputs {diff} of {a.Y.Length}");
+        Assert.Equal(0, diff);
     }
 
     public static TheoryData<QuantizationType, int, int, int> Mutants() => new()
