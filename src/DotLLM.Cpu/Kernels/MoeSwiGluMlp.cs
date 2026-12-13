@@ -338,6 +338,7 @@ public static unsafe partial class MoeSwiGluMlp
                         MatMul.GemvF32(gateWPtr, x, logits, numExperts, hiddenSize);
                     }
                 }
+                RouterLogitsTap?.Invoke(new ReadOnlySpan<float>(hiddenPtr, seqLen * hiddenSize), new ReadOnlySpan<float>(logitsAllPtr, seqLen * numExperts), seqLen, numExperts);
             }
 
             // ── 1a) Router LoRA (#2131): llama.cpp build_moe_ffn computes gate_inp with build_lora_mm, so the delta joins the raw logits BEFORE the router bias, the coreset, softmax and top-k
@@ -872,6 +873,12 @@ public static unsafe partial class MoeSwiGluMlp
 
     /// <summary>Test seam (null in production): called once per <see cref="Route"/> with the router format actually read (F32, Q8_0 or BF16), so a test can prove a host or a CPU-placed layer takes the narrow router (#2239).</summary>
     public static Action<QuantizationType>? RouterFormatTap { get; set; }
+
+    /// <summary>Test seam (#2239): receives each <see cref="Route"/> call's router input rows <c>[seqLen, hidden]</c> and the raw router logits <c>[seqLen, numExperts]</c> (before LoRA, bias, softmax and top-k), so a candidate router format can be compared with the one in use on IDENTICAL inputs. Null in production (one null check).</summary>
+    public delegate void RouterLogitsTapCallback(ReadOnlySpan<float> hidden, ReadOnlySpan<float> logits, int seqLen, int numExperts);
+
+    /// <summary>See <see cref="RouterLogitsTapCallback"/>.</summary>
+    public static RouterLogitsTapCallback? RouterLogitsTap { get; set; }
 
     private struct RouterLogitsCtx
     {

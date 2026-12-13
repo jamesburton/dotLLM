@@ -374,6 +374,8 @@ internal static class VulkanQwen3MoeMoeUpload
         return buf;
     }
 
+    private static int s_routerFormatLogged;
+
     /// <summary>Round-to-nearest-even F32 -> BF16 (little-endian words).</summary>
     internal static byte[] ToBf16(ReadOnlySpan<float> src, long n)
     {
@@ -458,6 +460,8 @@ internal static class VulkanQwen3MoeMoeUpload
             // Streaming mode (residentQuant false) re-uploads every layer per forward: keep it F32 rather than host-quantise on that path.
             gateQt = residentQuant ? ResolveRouterQuantType(hiddenSize, moe.Gate) : QuantizationType.F32;
             gate = UploadRouter(device, staging, moe.Gate, numE, hiddenSize, gateQt);
+            if (residentQuant && gateQt != QuantizationType.F32 && Interlocked.Exchange(ref s_routerFormatLogged, 1) == 0)
+                Console.Error.WriteLine($"[dotLLM.Vulkan] MoE router stored {gateQt} on the device (read in place, F32 accumulate): {(long)numE * hiddenSize * (gateQt == QuantizationType.Q8_0 ? 34.0 / 32 : 2):N0} bytes per layer instead of {(long)numE * hiddenSize * 4:N0}. DOTLLM_MOE_ROUTER=f32 forces F32 (#2239).");
             if (residentQuant && Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_ROUTER_ALL") == "1" && (hiddenSize & 31) == 0)
             {
                 gateAlt = new();
