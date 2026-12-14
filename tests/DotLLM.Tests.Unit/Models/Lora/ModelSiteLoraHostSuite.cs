@@ -22,8 +22,6 @@ public abstract unsafe class ModelSiteLoraHostSuite : IDisposable
     protected abstract float[] Run(object model, ILoraAdapter? adapter);
     /// <summary>The checkpoint family cannot be tied (no head-less GGUF): skip the tied test.</summary>
     protected virtual bool SupportsTied => true;
-    /// <summary>Whether the host returns the logits of EVERY prompt row (the row-shift mutant is inert on a last-row-only host).</summary>
-    protected virtual bool AllRowLogits => true;
     protected virtual float TableAmp => 0.4f;
     protected virtual float RelTol => 2e-4f;
 
@@ -82,11 +80,20 @@ public abstract unsafe class ModelSiteLoraHostSuite : IDisposable
         object tied = Track(Build(new SiteTables(V, t, null)));
         // peft wraps modules: an adapter on the lookup never reaches the head (and the reverse). Oracle: UNTIED model, one table moved.
         float[] expE = Run(Track(Build(new SiteTables(V, ModelSiteLoraKit.Merge(t, e.EmbDelta), t))), null);
-        Assert.True(ModelSiteLoraKit.Worst(expE, Run(tied, e.Adapter)) <= Tol(expE), "embedding adapter on a tied checkpoint");
+        Assert.True(ModelSiteLoraKit.Worst(expE, Run(tied, e.Adapter)) <= Tol(expE), $"embedding adapter on a tied checkpoint: {ModelSiteLoraKit.Worst(expE, Run(tied, e.Adapter)):E3} (tol {Tol(expE):E2}, effect {ModelSiteLoraKit.Worst(expE, Run(tied, null)):E2})");
         float[] expH = Run(Track(Build(new SiteTables(V, t, ModelSiteLoraKit.Merge(t, h.HeadDelta)))), null);
         Assert.True(ModelSiteLoraKit.Worst(expH, Run(tied, h.Adapter)) <= Tol(expH), "head adapter on a tied checkpoint");
         float[] crossed = Run(Track(Build(new SiteTables(V, ModelSiteLoraKit.Merge(t, e.EmbDelta), null))), null);   // delta merged into the shared table: both sides move
         Assert.True(ModelSiteLoraKit.Worst(crossed, expE) > 20 * Tol(expE), "fixture: the cross-applied answer must be distinguishable from separation");
+    }
+
+    [Fact]
+    public void TiedCheckpoint_WithoutAnAdapter_EqualsAnUntiedCheckpointOfTheSameTable()
+    {
+        if (!SupportsTied) return;
+        float[] t = Emb;
+        float[] tied = Run(Track(Build(new SiteTables(V, t, null))), null), untied = Run(Track(Build(new SiteTables(V, t, t))), null);
+        Assert.True(ModelSiteLoraKit.Worst(tied, untied) <= Tol(tied), "precondition of the tied tests: tying must be the only difference");
     }
 
     [Fact]
@@ -97,7 +104,7 @@ public abstract unsafe class ModelSiteLoraHostSuite : IDisposable
         object rt = Track(Build(new SiteTables(V, Emb, Head)));
         foreach (var mutant in ModelSiteLoraKit.EmbeddingMutants.Concat(ModelSiteLoraKit.HeadMutants))
         {
-            if (mutant == ModelSiteLora.SiteMutant.HeadRowShift && !AllRowLogits) continue;
+            if (mutant == ModelSiteLora.SiteMutant.HeadRowShift && expected.Length <= V) continue;   // a last-row-only host: the row-shift mutant is inert by construction
             float err = ModelSiteLoraKit.Worst(expected, ModelSiteLoraKit.WithMutant(mutant, () => Run(rt, kit.Adapter)));
             Assert.True(err > 20 * Tol(expected), $"mutant {mutant} survived: deviates only {err:E2} (tolerance {Tol(expected):E2})");
         }
