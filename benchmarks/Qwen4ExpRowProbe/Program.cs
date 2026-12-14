@@ -483,6 +483,10 @@ void Exec(string line, StringBuilder o)
             o.AppendLine($"hcap: {idsOut.Count} rows -> {a[1]}");
             break;
         }
+        case "draudgate":   // draudgate <theta> : #2239 M2 A/B - confidence at draft 0 only, truncate the round to one draft when pTop_0 < theta (0 = control)
+            DraftAudit.Confidence = true; DraftAudit.GateMode = true; DraftAudit.GateTheta = double.Parse(a[1], System.Globalization.CultureInfo.InvariantCulture);
+            o.AppendLine($"draudgate theta={DraftAudit.GateTheta}");
+            break;
         case "draudconf":   // draudconf 0|1 : #2239 r2 M2 - draudit records the draft top-1 probability and margin
             DraftAudit.Confidence = a[1] == "1"; o.AppendLine($"draudconf {DraftAudit.Confidence}");
             break;

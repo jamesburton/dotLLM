@@ -24,6 +24,13 @@ internal static class DraftAudit
     /// <summary>M2 trace: draft through ForwardMtp (full row) and record top-1 probability + margin per draft.</summary>
     public static bool Confidence { get; set; }
 
+    /// <summary>#2239 M2 probe: with <see cref="Confidence"/>, draft position 0 reads its pTop on the host (both arms pay it); a round whose pTop_0 is
+    /// below this threshold verifies one draft instead of K. 0 = never truncate (the control arm). Later positions always use the device argmax.</summary>
+    public static double GateTheta { get; set; }
+
+    /// <summary>M2 A/B mode: confidence only at position 0 (equal cost in both arms), gate by <see cref="GateTheta"/>.</summary>
+    public static bool GateMode { get; set; }
+
     public static unsafe void Run(VulkanQwen4ExpTransformerModel model, ITokenizer tok, string label, int[] ids, int n, int k, string dir, int vocab, StringBuilder o)
     {
         Directory.CreateDirectory(dir);
@@ -55,7 +62,7 @@ internal static class DraftAudit
             int d = gen[^1];
             for (int i = 0; i < kk; i++)
             {
-                if (!Confidence) { d = model.ForwardMtpArgMax(st, d, pos + i); drafts[i] = d; continue; }
+                if (!Confidence || (GateMode && i > 0)) { d = model.ForwardMtpArgMax(st, d, pos + i); drafts[i] = d; pTop[i] = double.NaN; margin[i] = double.NaN; continue; }
                 // #2239 r2 M2: the full draft row -> top-1 probability and the top-1 / top-2 logit margin (same argmax as the device path, lowest id on ties)
                 using var lg = model.ForwardMtp(st, d, pos + i);
                 var row = new ReadOnlySpan<float>((void*)lg.DataPointer, vocab);
@@ -63,6 +70,7 @@ internal static class DraftAudit
                 float m1 = row[b], m2 = float.NegativeInfinity; double z = 0;
                 for (int j = 0; j < row.Length; j++) { if (j != b && row[j] > m2) m2 = row[j]; z += Math.Exp(row[j] - m1); }
                 d = b; drafts[i] = d; pTop[i] = 1.0 / z; margin[i] = m1 - m2;
+                if (GateMode && i == 0 && pTop[0] < GateTheta) { kk = 1; break; }
             }
             var r = dec.DraftAndVerify(model, kv, st, pipeline, gen, null, pos, vocab, kk, buf, allowZeroDraft: false, adapter: null, externalDrafts: drafts.AsSpan(0, kk));
             int accepted = r.AcceptedCount - 1;   // drafts accepted (the last emitted token is the verify's own)
