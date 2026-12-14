@@ -45,9 +45,9 @@ public sealed unsafe partial class VulkanLfm3TransformerModel
     /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        LoraModelSites.Require(adapter, nameof(VulkanLfm3TransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2333: a DoRA magnitude on a model site is refused by site name
+        LoraModelSites.Require(adapter, nameof(VulkanLfm3TransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333: a DoRA magnitude on a model site is refused by site name
         if (AlreadyAdmitted(adapter, nameof(VulkanLfm3TransformerModel))) return;
-        Lfm3LoraSites.Validate(adapter, nameof(VulkanLfm3TransformerModel), Config, ModelSiteSupport.Both);
+        Lfm3LoraSites.Validate(adapter, nameof(VulkanLfm3TransformerModel), Config, VulkanModelSiteSupport.BothDora);
         foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)   // #2215: every admitted site is a declared one, so the uploader stages it
             if (!LoraModelSites.IsModelSiteEntry(layer) && !IsVulkanLoraSiteName(proj))
                 throw new LoraNotSupportedException($"LoRA '{adapter.Name}': site '{proj}' passed LFM3 validation but is not a declared VulkanLfm3TransformerModel site; refused rather than skipped.");
@@ -89,7 +89,7 @@ public sealed unsafe partial class VulkanLfm3TransformerModel
     internal static bool IsVulkanLoraSiteName(string proj) => Lfm3LoraSites.IsSite(proj);
 
     /// <summary>This host's uploader contract (#2215): every admitted site is staged as a factor pair; no packed experts, nothing applied elsewhere.</summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanLfm3TransformerModel));
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanLfm3TransformerModel), ModelSiteDora: true);
 
     private void LoraSite(nint cmd, int layer, string proj, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int seqLen, int inputDim, int outputDim)
     {

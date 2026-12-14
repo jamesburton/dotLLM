@@ -113,7 +113,11 @@ public sealed partial class VulkanNemotronHTransformerModel
     private VulkanModelSiteLora? _modelSite;
 
     /// <summary>The embedding / LM-head LoRA helper (#2333), created on first use.</summary>
-    private VulkanModelSiteLora ModelSite => _modelSite ??= new VulkanModelSiteLora(_device, _spvDir);
+    private VulkanModelSiteLora ModelSite => _modelSite ??= new VulkanModelSiteLora(_device, _spvDir)
+    {
+        // DoRA's g is computed from the host-readable base tables (#2333 phase 2); a tied head reads the embedding table (the loader gives the head that pointer).
+        TableProvider = embedding => embedding ? _weights.SiteEmbedTable : _weights.SiteHeadTable,
+    };
 
     /// <summary>Test seam: the model-site mutant of this host's helper.</summary>
     internal ModelSiteLoraMutant ModelSiteMutant { get => ModelSite.Mutant; set => ModelSite.Mutant = value; }
@@ -138,15 +142,15 @@ public sealed partial class VulkanNemotronHTransformerModel
     internal static bool IsVulkanLoraSiteName(string proj) => NemotronHLora.Classify(proj) != NemotronHLora.SiteKind.None;
 
     /// <summary>This host's uploader contract (#2215): routed experts packed per (layer, projection), every other admitted site staged.</summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanNemotronHTransformerModel), PackExperts: true);
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanNemotronHTransformerModel), PackExperts: true, ModelSiteDora: true);
 
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        LoraModelSites.Require(adapter, nameof(VulkanNemotronHTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2333: a DoRA magnitude on a model site is refused by site name
-        LoraDora.RequireNone(adapter, nameof(VulkanNemotronHTransformerModel));   // #2171: first, so even an unbuilt host refuses DoRA by name
+        LoraModelSites.Require(adapter, nameof(VulkanNemotronHTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333: a DoRA magnitude on a model site is refused by site name
+        LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanNemotronHTransformerModel), VulkanModelSiteSupport.BothDora);   // #2171: first, so even an unbuilt host refuses DoRA by name
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        NemotronHLora.Validate(adapter, nameof(VulkanNemotronHTransformerModel), Config.NumLayers, LoraSiteShape, ModelSiteSupport.Both, Config.VocabSize, Config.HiddenSize);
+        NemotronHLora.Validate(adapter, nameof(VulkanNemotronHTransformerModel), Config.NumLayers, LoraSiteShape, VulkanModelSiteSupport.BothDora, Config.VocabSize, Config.HiddenSize);
         _loraValidated = adapter;
     }
 

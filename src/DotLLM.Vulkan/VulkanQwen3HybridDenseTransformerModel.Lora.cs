@@ -152,7 +152,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     internal static bool IsVulkanLoraSiteName(string proj) => Array.IndexOf(VulkanLoraSiteNames, proj) >= 0;
 
     /// <summary>This host's uploader contract (#2215): every admitted site is staged; nothing is applied elsewhere.</summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanQwen3HybridDenseTransformerModel));
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanQwen3HybridDenseTransformerModel), ModelSiteDora: true);
 
     /// <summary>
     /// The per-site half of admission, device-free (#2219, so a CPU test pins the typed refusals): every entry must be region-free, on a layer of the model, a site of that
@@ -195,8 +195,8 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     internal void ValidateLoraAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        LoraModelSites.Require(adapter, nameof(VulkanQwen3HybridDenseTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2333
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanQwen3HybridDenseTransformerModel));   // #2171
+        LoraModelSites.Require(adapter, nameof(VulkanQwen3HybridDenseTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanQwen3HybridDenseTransformerModel), VulkanModelSiteSupport.BothDora);   // #2171
         LoraKernel(FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()));   // missing shaders / a bad DOTLLM_VK_LORA_FACTORS surface now, not mid-batch
         var kinds = _layout.LayerKind;
         ValidateLoraSites(adapter, kinds, (layer, proj, gdn) =>
@@ -255,7 +255,11 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     private VulkanModelSiteLora? _modelSite;
 
     /// <summary>The embedding / LM-head LoRA helper (#2333), created on first use.</summary>
-    private VulkanModelSiteLora ModelSite => _modelSite ??= new VulkanModelSiteLora(_device, _spvDir ?? throw new InvalidOperationException("The SPIR-V directory of this model is unknown."));
+    private VulkanModelSiteLora ModelSite => _modelSite ??= new VulkanModelSiteLora(_device, _spvDir ?? throw new InvalidOperationException("The SPIR-V directory of this model is unknown."))
+    {
+        // DoRA's g is computed from the host-readable base tables (#2333 phase 2); a tied head reads the embedding table (the loader gives the head that pointer).
+        TableProvider = embedding => embedding ? _weights.SiteEmbedTable : _weights.SiteHeadTable,
+    };
 
     /// <summary>Test seam: the model-site mutant of this host's helper.</summary>
     internal ModelSiteLoraMutant ModelSiteMutant { get => ModelSite.Mutant; set => ModelSite.Mutant = value; }

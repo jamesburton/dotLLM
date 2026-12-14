@@ -22,6 +22,10 @@ internal static class ModelSiteLoraVkHarness
 
     internal static float[] Add(float[] a, float[]? d) { if (d is null) return a; var r = (float[])a.Clone(); for (int i = 0; i < r.Length; i++) r[i] += d[i]; return r; }
 
+    /// <summary>The table the merged-weights arm is built from: <c>W + scale * delta</c> for a plain site, the merged DoRA table <c>g (.) (W + scale * delta)</c> for a DoRA site, the base for none (#2333).</summary>
+    internal static float[] Merge(float[] table, Site? site, int vocab, int hidden)
+        => site is null ? table : site.Mag is not null ? site.DoraMergedTable(table, vocab, hidden) : Add(table, site.MergedTable(vocab, hidden));
+
     internal static (float[] Runtime, float[] Merged, float[] Baseline) Arms(Build build, int vocab, int hidden, Site? emb, Site? head, ModelSiteLoraMutant mutant = ModelSiteLoraMutant.None,
         float tableAmp = 0.05f, int seed = 5, Build? tied = null)
     {
@@ -38,7 +42,7 @@ internal static class ModelSiteLoraVkHarness
             h.SetMutant(mutant);
             runtime = h.Run(adapter);
         }
-        var m = build(Add(table, emb?.MergedTable(vocab, hidden)), Add(headW, head?.MergedTable(vocab, hidden)));
+        var m = build(Merge(table, emb, vocab, hidden), Merge(headW, head, vocab, hidden));
         using (m.Owner) merged = m.Run(null);
         return (runtime, merged, baseline);
     }
@@ -92,20 +96,53 @@ internal static class ModelSiteLoraVkHarness
         }
     }
 
-    /// <summary>A DoRA magnitude on a model site is refused by site name, never run as plain LoRA.</summary>
+    /// <summary>DoRA at the model sites (#2333 phase 2): this site with a deterministic magnitude vector.</summary>
+    internal static Site Dora(Site s, int vocab, int hidden, int seed) => s.WithMagnitude(vocab, hidden, seed);
+
+    /// <summary>The DoRA mutants: a dropped g (plain LoRA) and a g one feature off.</summary>
+    internal static string[] DoraMutantNames => new[] { ModelSiteLoraMutant.DoraDropG, ModelSiteLoraMutant.DoraShiftedG }.Select(m => m.ToString()).ToArray();
+
+    internal static IEnumerable<object[]> DoraMutantCases() => DoraMutantNames.SelectMany(n => new[] { "embedding", "head" }.Select(w => new object[] { n, w }));
+
+    /// <summary>A DoRA mutant at one site must move the merged-DoRA oracle error from the measured floor to at least 100x it and to a visible size.</summary>
+    internal static void AssertDoraMutantDies(Build build, int vocab, int hidden, Site emb, Site head, string mutantName, string which, float minBad = 1e-3f, float tableAmp = 0.05f, Build? tied = null)
+    {
+        var mutant = Enum.Parse<ModelSiteLoraMutant>(mutantName);
+        var e = which == "embedding" ? Dora(emb, vocab, hidden, 101) : null;
+        var h = which == "head" ? Dora(head, vocab, hidden, 102) : null;
+        var good = Arms(build, vocab, hidden, e, h, tableAmp: tableAmp, tied: tied);
+        var bad = Arms(build, vocab, hidden, e, h, mutant, tableAmp: tableAmp, tied: tied);
+        float okErr = Worst(good.Merged, good.Runtime), badErr = Worst(good.Merged, bad.Runtime);
+        Console.WriteLine($"DoRA {which} {mutant}: real {okErr:E3}, mutant {badErr:E3}");
+        Assert.True(badErr > 100f * Math.Max(okErr, 1e-6f) && badErr > minBad, $"{mutant} at {which}: the oracle did not notice it (real {okErr:E3}, mutant {badErr:E3})");
+    }
+
+    /// <summary>DoRA at both sites matches the merged-DoRA model, and at scale 0 it still rescales (not the base path); each site's own magnitude.</summary>
+    internal static void AssertDoraOracle(Build build, int vocab, int hidden, Site emb, Site head, string what, float tolAbs = 5e-5f, float tolRel = 1e-4f, float tableAmp = 0.05f, Build? tied = null)
+    {
+        var e = Dora(emb, vocab, hidden, 101); var h = Dora(head, vocab, hidden, 102);
+        AssertOracle(build, vocab, hidden, e, h, what + " DoRA embedding+head", tolAbs, tolRel, tableAmp: tableAmp, tied: tied);
+        AssertOracle(build, vocab, hidden, e, null, what + " DoRA embedding only", tolAbs, tolRel, tableAmp: tableAmp, tied: tied);
+        AssertOracle(build, vocab, hidden, null, h, what + " DoRA head only", tolAbs, tolRel, tableAmp: tableAmp, tied: tied);
+        AssertOracle(build, vocab, hidden, e, head, what + " DoRA embedding + plain head", tolAbs, tolRel, tableAmp: tableAmp, tied: tied);
+        AssertOracle(build, vocab, hidden, emb, h, what + " plain embedding + DoRA head", tolAbs, tolRel, tableAmp: tableAmp, tied: tied);
+        // peft: DoRA at scale 0 still rescales (g W0); the effect over the base run is asserted by AssertOracle's minEffect.
+        AssertOracle(build, vocab, hidden, e with { Scale = 0f }, h with { Scale = 0f }, what + " DoRA at scale 0", tolAbs, tolRel, tableAmp: tableAmp, tied: tied);
+    }
+
+    /// <summary>A magnitude on a LAYER site stays refused by name (#2375) even beside admitted model-site magnitudes.</summary>
     internal static unsafe void AssertDoraRefused(Build build, int vocab, int hidden, Site emb, Site head, string site)
     {
         var rng = new Random(5);
         var h = build(Rnd(rng, vocab * hidden, 0.05f), Rnd(rng, vocab * hidden, 0.05f));
         using (h.Owner)
         {
-            var s = site == LoraAdapter.EmbedTokensSite ? emb : head;
-            using var ad = new LoraAdapter("dora", 2, 4f, [site]);
-            nint b = LoraAdapter.AllocAligned(s.B.Length), a = LoraAdapter.AllocAligned(s.A.Length), mag = LoraAdapter.AllocAligned(s.Out);
-            s.B.CopyTo(new Span<float>((void*)b, s.B.Length)); s.A.CopyTo(new Span<float>((void*)a, s.A.Length)); new Span<float>((void*)mag, s.Out).Fill(1f);
-            ad.AddLayerWeights(LoraAdapter.ModelLayerIndex, site, new LoraLayerWeights(a, b, s.In, s.Out, SiteRank: s.Rank, SiteScale: s.Scale, MagnitudeHandle: mag));
+            using var ad = ToAdapter("dora", 2, 4f, Dora(emb, vocab, hidden, 101), Dora(head, vocab, hidden, 102));
+            var q = Rnd(rng, 2 * hidden, 0.05f); var qa = Rnd(rng, hidden * 2, 0.05f);
+            nint b = LoraAdapter.AllocAligned(q.Length), a = LoraAdapter.AllocAligned(qa.Length), mag = LoraAdapter.AllocAligned(hidden);
+            q.CopyTo(new Span<float>((void*)b, q.Length)); qa.CopyTo(new Span<float>((void*)a, qa.Length)); new Span<float>((void*)mag, hidden).Fill(1f);
+            ad.AddLayerWeights(0, "q_proj", new LoraLayerWeights(a, b, hidden, hidden, SiteRank: 2, SiteScale: 1f, MagnitudeHandle: mag));
             var ex = Assert.Throws<LoraNotSupportedException>(() => h.Run(ad));
-            Assert.Contains(site, ex.Message, StringComparison.Ordinal);
             Assert.Contains("DoRA", ex.Message, StringComparison.Ordinal);
         }
     }

@@ -132,6 +132,7 @@ public sealed unsafe partial class VulkanLfm3TransformerModel : IModel
         var (embPtr, embQt) = cpu.TokenEmbed;
         var (outPtr, outQt, outM, outK) = cpu.Output;
         var head = VulkanQwen3MoeHybridWeights.UploadHeadOnly(device, config, cpu.OutputNormWeight, embPtr, embQt, outPtr, outQt, outM, outK);
+        head.SiteEmbedTable = new ModelSiteTable(embPtr, embQt, config.VocabSize, config.HiddenSize); head.SiteHeadTable = new ModelSiteTable(outPtr, outQt, config.VocabSize, config.HiddenSize);   // #2333: DoRA g reads these
         bytes += head.AllocatedBytes;
 
         // The Gemma-4 style partial rotation expresses LFM3's global layers only when every rotated pair has freq factor 1 and the

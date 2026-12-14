@@ -317,6 +317,7 @@ public sealed partial class VulkanMamba3TransformerModel : IModel
         ModelConfig config, Mamba3Weights cpuWeights, string spvDir)
     {
         var weights = VulkanMamba3Weights.Upload(device, config, cpuWeights);
+        weights.SiteEmbedTable = new ModelSiteTable(cpuWeights.TokenEmbedding.Pointer, QuantizationType.F32, config.VocabSize, config.HiddenSize); weights.SiteHeadTable = new ModelSiteTable(cpuWeights.LmHead.Pointer, QuantizationType.F32, config.VocabSize, config.HiddenSize);   // #2344: DoRA g reads these (F32 is the only dtype the Vulkan host admits)
         // Once uploaded to the device the CPU-side bundle is no longer needed, but the
         // caller owns its lifetime via the LoadFromSafetensors / BuildOnDevice contract:
         // we don't dispose it here. The CPU mmap anchor (the safetensors file itself)

@@ -409,6 +409,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // model is built: resident at load when they fit (#1224), else streamed per layer.
         var weights = VulkanQwen3MoeHybridWeights.Upload(device, config, cpuLayers, outputNormWeight,
             tokenEmbedPtr, tokenEmbedQt, outputPtr, outputQt, outputM, outputK);
+        weights.SiteEmbedTable = new ModelSiteTable(tokenEmbedPtr, tokenEmbedQt, config.VocabSize, config.HiddenSize); weights.SiteHeadTable = new ModelSiteTable(outputPtr, outputQt, config.VocabSize, config.HiddenSize);   // #2333
 
         var state = new VulkanQwen3MoeHybridForwardState(device, config, gdn, initialSeqLen: 1);
         var gdnCache = new VulkanGdnStateCache(device, gdn, gdnOrdinal);
@@ -522,6 +523,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // policy as BuildFromGguf.
         var weights = VulkanQwen3MoeHybridWeights.Upload(device, config, cpuLayers, outputNormWeight,
             tokenEmbedWeight, tokenEmbedQt, outputWeight, outputQt, outputM, outputK, hostTokenEmbedding);
+        weights.SiteEmbedTable = new ModelSiteTable(tokenEmbedWeight, tokenEmbedQt, config.VocabSize, config.HiddenSize); weights.SiteHeadTable = new ModelSiteTable(outputWeight, outputQt, config.VocabSize, config.HiddenSize);   // #2333
 
         var state = new VulkanQwen3MoeHybridForwardState(device, config, gdn, initialSeqLen: 1);
         var gdnCache = new VulkanGdnStateCache(device, gdn, gdnOrdinal);

@@ -244,8 +244,8 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
     /// <remarks>Read-only and cached per adapter: each stage's per-site check of its window (with the stage's global layer offset for per-layer shapes).</remarks>
     public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
     {
-        DotLLM.Core.Lora.LoraModelSites.Require(adapter, nameof(VulkanPipelineTransformerModel), Config.VocabSize, Config.HiddenSize, DotLLM.Core.Lora.ModelSiteSupport.Both);   // #2333: a DoRA magnitude on a model site is refused by site name; the first stage embeds, the last runs the head
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanPipelineTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
+        DotLLM.Core.Lora.LoraModelSites.Require(adapter, nameof(VulkanPipelineTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333: a DoRA magnitude on a model site is refused by site name; the first stage embeds, the last runs the head
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanPipelineTransformerModel), VulkanModelSiteSupport.BothDora);   // #2171: first, so it names DoRA before anything reads the model
         DrainReleasedLoraAdapters();   // #2143: adapters the registry released since (LoraAdapterLifetime); queues the frees only, so any thread
         if (LoraWindows.IsAdmitted(adapter)) return;   // the decode hot path: one table lookup
         LoraWindows.Admit(adapter, w =>

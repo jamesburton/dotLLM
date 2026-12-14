@@ -93,9 +93,9 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
     /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        LoraModelSites.Require(adapter, nameof(VulkanLfm2MoeTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2333: a DoRA magnitude on a model site is refused by site name
+        LoraModelSites.Require(adapter, nameof(VulkanLfm2MoeTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333: a DoRA magnitude on a model site is refused by site name
         if (AlreadyAdmitted(adapter, nameof(VulkanLfm2MoeTransformerModel))) return;
-        Lfm2Lora.Validate(adapter, Config, host: nameof(VulkanLfm2MoeTransformerModel), modelSites: ModelSiteSupport.Both);
+        Lfm2Lora.Validate(adapter, Config, host: nameof(VulkanLfm2MoeTransformerModel), modelSites: VulkanModelSiteSupport.BothDora);
         foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)   // #2215: every admitted site is a declared one, so the uploader stages it
             if (!LoraModelSites.IsModelSiteEntry(layer) && !IsVulkanLoraSiteName(proj))
                 throw new LoraNotSupportedException($"LoRA '{adapter.Name}': site '{proj}' passed LFM2 validation but is not a declared VulkanLfm2MoeTransformerModel site; refused rather than skipped.");
@@ -144,7 +144,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
         => Array.IndexOf(VulkanLoraSiteNames, proj) >= 0 || System.Text.RegularExpressions.Regex.IsMatch(proj, @"^mlp\.experts\.\d+\.(gate|up|down)_proj$");
 
     /// <summary>This host's uploader contract (#2215): routed experts packed per (layer, projection), every other admitted site staged; nothing applied elsewhere.</summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanLfm2MoeTransformerModel), PackExperts: true);
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanLfm2MoeTransformerModel), PackExperts: true, ModelSiteDora: true);
 
     /// <summary>Records the delta of (<paramref name="layer"/>, <paramref name="proj"/>) into <paramref name="y"/> when the active adapter targets the site.</summary>
     private void LoraSite(nint cmd, int layer, string proj, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int seqLen, int inputDim, int outputDim)

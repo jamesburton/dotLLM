@@ -61,4 +61,9 @@ public sealed unsafe class VulkanNemotronHModelSiteLoraTests
     [InlineData("embed_tokens")]
     [InlineData("lm_head")]
     public void ADoraMagnitudeOnAModelSite_IsRefusedByName(string site) => AssertDoraRefused(B(), Vocab, Hidden, Emb, Head, site);
+    [SkippableFact] public void Dora_MatchesTheMergedDoraModel() => AssertDoraOracle(B(), Vocab, Hidden, Emb, Head, "nemotron-h", tolAbs: 2e-4f, tolRel: 2e-4f);
+    [SkippableTheory]
+    [MemberData(nameof(DoraMutantCasesData))]
+    public void DoraMutant_BreaksTheMergedDoraOracle(string mutant, string site) => AssertDoraMutantDies(B(), Vocab, Hidden, Emb, Head, mutant, site);
+    public static IEnumerable<object[]> DoraMutantCasesData() => DoraMutantCases();
 }

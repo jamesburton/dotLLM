@@ -425,6 +425,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         var weights = VulkanQwen3HybridDenseWeights.Upload(device, config, cpuLayers, outputNormWeight,
             tokenEmbedPtr, tokenEmbedQt, outputPtr, outputQt, outputM, outputK,
             keepEmbedPacked: EmbedGatherF32Kernel.IsSupported(tokenEmbedQt, config.HiddenSize, spvDir));
+        weights.SiteEmbedTable = new ModelSiteTable(tokenEmbedPtr, tokenEmbedQt, config.VocabSize, config.HiddenSize); weights.SiteHeadTable = new ModelSiteTable(outputPtr, outputQt, config.VocabSize, config.HiddenSize);   // #2333: DoRA g reads these
 
         var state = new VulkanQwen3HybridDenseForwardState(device, config, gdn, initialSeqLen: 1);
         var gdnCache = new VulkanGdnStateCache(device, gdn, gdnOrdinal);

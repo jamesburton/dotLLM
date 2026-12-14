@@ -86,6 +86,11 @@ public sealed class VulkanLfm3ModelSiteLoraTests
     [InlineData("embed_tokens")]
     [InlineData("lm_head")]
     public void ADoraMagnitudeOnAModelSite_IsRefusedByName(string site) { var (t, _) = B(); AssertDoraRefused(t, V, H, Emb, Head, site); }
+    [SkippableFact] public void Dora_TiedAndUntied_MatchTheMergedDoraModel() { var (t, u) = B(); AssertDoraOracle(u, V, H, Emb, Head, "lfm3 tied", 1e-3f, 1e-3f, tableAmp: 0.2f, tied: t); AssertDoraOracle(u, V, H, Emb, Head, "lfm3 untied", 1e-3f, 1e-3f, tableAmp: 0.2f); }
+    [SkippableTheory]
+    [MemberData(nameof(DoraMutantCasesData))]
+    public void DoraMutant_BreaksTheMergedDoraOracle(string mutant, string site) { var (t, u) = B(); AssertDoraMutantDies(u, V, H, Emb, Head, mutant, site, tied: t, tableAmp: 0.2f); }
+    public static IEnumerable<object[]> DoraMutantCasesData() => DoraMutantCases();
 }
 
 [Trait("Category", "GPU")]
@@ -117,4 +122,9 @@ public sealed class VulkanLfm2MoeModelSiteLoraTests
     [InlineData("embed_tokens")]
     [InlineData("lm_head")]
     public void ADoraMagnitudeOnAModelSite_IsRefusedByName(string site) { var (t, _) = B(); AssertDoraRefused(t, V, H, Emb, Head, site); }
+    [SkippableFact] public void Dora_TiedAndUntied_MatchTheMergedDoraModel() { var (t, u) = B(); AssertDoraOracle(u, V, H, Emb, Head, "lfm2moe tied", 1e-3f, 1e-3f, tableAmp: 0.2f, tied: t); AssertDoraOracle(u, V, H, Emb, Head, "lfm2moe untied", 1e-3f, 1e-3f, tableAmp: 0.2f); }
+    [SkippableTheory]
+    [MemberData(nameof(DoraMutantCasesData))]
+    public void DoraMutant_BreaksTheMergedDoraOracle(string mutant, string site) { var (t, u) = B(); AssertDoraMutantDies(u, V, H, Emb, Head, mutant, site, tied: t, tableAmp: 0.2f); }
+    public static IEnumerable<object[]> DoraMutantCasesData() => DoraMutantCases();
 }

@@ -39,6 +39,12 @@ namespace DotLLM.Vulkan;
 /// </remarks>
 internal sealed class VulkanNemotronHWeights : IDisposable
 {
+    /// <summary>Host-readable base tables for the model-site DoRA <c>g</c> (#2333 phase 2): the embedding table and the LM-head weight, kept alive by the loaded model's mapping.</summary>
+    internal ModelSiteTable? SiteEmbedTable { get; set; }
+
+    /// <inheritdoc cref="SiteEmbedTable"/>
+    internal ModelSiteTable? SiteHeadTable { get; set; }
+
     /// <summary>Per-layer SSM weight buffers (Mamba2 sub-layer).</summary>
     internal readonly struct SsmLayerBuffers
     {

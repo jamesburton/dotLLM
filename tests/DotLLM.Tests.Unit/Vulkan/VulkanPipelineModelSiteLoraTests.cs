@@ -153,4 +153,9 @@ public sealed unsafe class VulkanPipelineModelSiteLoraTests
     [InlineData("embed_tokens")]
     [InlineData("lm_head")]
     public void ADoraMagnitudeOnAModelSite_IsRefusedByName(string site) => AssertDoraRefused(Builder(Spv(), 2), Vocab, Hidden, Emb, Head, site);
+    [SkippableFact] public void Dora_MatchesTheMergedDoraModel() => AssertDoraOracle(Builder(Spv(), 2), Vocab, Hidden, Emb, Head, "pipeline", tolAbs: 1e-4f, tolRel: 1e-4f, tableAmp: 0.2f);
+    [SkippableTheory]
+    [MemberData(nameof(DoraMutantCasesData))]
+    public void DoraMutant_BreaksTheMergedDoraOracle(string mutant, string site) => AssertDoraMutantDies(Builder(Spv(), 2), Vocab, Hidden, Emb, Head, mutant, site, tableAmp: 0.2f);
+    public static IEnumerable<object[]> DoraMutantCasesData() => DoraMutantCases();
 }

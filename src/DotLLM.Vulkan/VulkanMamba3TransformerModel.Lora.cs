@@ -77,14 +77,14 @@ public sealed partial class VulkanMamba3TransformerModel
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        LoraModelSites.Require(adapter, nameof(VulkanMamba3TransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2344: a DoRA magnitude on a model site is refused by site name
-        LoraDora.RequireNone(adapter, nameof(VulkanMamba3TransformerModel));   // DoRA is not additive: refused by name, first, before any field is read (#2171)
+        LoraModelSites.Require(adapter, nameof(VulkanMamba3TransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2344: a DoRA magnitude on a model site is refused by site name
+        LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanMamba3TransformerModel), VulkanModelSiteSupport.BothDora);   // DoRA is not additive: refused by name, first, before any field is read (#2171)
         if (ReferenceEquals(adapter, _loraValidated)) return;
         Mamba3Lora.Validate(adapter, nameof(VulkanMamba3TransformerModel), Config.NumLayers, proj =>
         {
             ref readonly var lw = ref _weights.Layers[0];
             return proj == "in_proj" ? (lw.InProjInputDim, lw.InProjOutputDim) : (lw.OutProjInputDim, lw.OutProjOutputDim);
-        }, ModelSiteSupport.Both, Config.VocabSize, Config.HiddenSize);
+        }, VulkanModelSiteSupport.BothDora, Config.VocabSize, Config.HiddenSize);
         _loraValidated = adapter;
     }
 
@@ -188,7 +188,7 @@ public sealed partial class VulkanMamba3TransformerModel
     internal static bool IsVulkanLoraSiteName(string proj) => Mamba3Lora.IsSite(proj);
 
     /// <summary>This host's uploader contract (#2215): every admitted site is staged as its own pair; nothing is packed or applied elsewhere.</summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanMamba3TransformerModel));
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanMamba3TransformerModel), ModelSiteDora: true);
 
     /// <summary>
     /// Defence in depth over the #2215 uploader contract: every admitted site must have staged device factors before the forward records anything, so a site the
@@ -226,7 +226,11 @@ public sealed partial class VulkanMamba3TransformerModel
     private VulkanModelSiteLora? _modelSite;
 
     /// <summary>The embedding / LM-head LoRA helper (#2344), created on first use.</summary>
-    private VulkanModelSiteLora ModelSite => _modelSite ??= new VulkanModelSiteLora(_device, _spvDir ?? throw new InvalidOperationException("Vulkan Mamba-3 was built without a SPIR-V directory."));
+    private VulkanModelSiteLora ModelSite => _modelSite ??= new VulkanModelSiteLora(_device, _spvDir ?? throw new InvalidOperationException("Vulkan Mamba-3 was built without a SPIR-V directory."))
+    {
+        // DoRA's g is computed from the host-readable base tables (#2333 phase 2); a tied head reads the embedding table (the loader gives the head that pointer).
+        TableProvider = embedding => embedding ? _weights.SiteEmbedTable : _weights.SiteHeadTable,
+    };
 
     /// <summary>Test seam: the model-site mutant of this host's helper.</summary>
     internal ModelSiteLoraMutant ModelSiteMutant { get => ModelSite.Mutant; set => ModelSite.Mutant = value; }

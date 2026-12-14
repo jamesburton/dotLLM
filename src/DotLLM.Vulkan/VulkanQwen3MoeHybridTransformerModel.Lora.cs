@@ -292,7 +292,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     internal static bool IsVulkanLoraSiteName(string proj) => Qwen3MoeHybridLora.Classify(proj) != Qwen3MoeHybridLora.SiteKind.None;
 
     /// <summary>This host's uploader contract (#2215): routed experts packed per (layer, projection), every other admitted site staged; nothing is applied elsewhere.</summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanQwen3MoeHybridTransformerModel), PackExperts: true);
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanQwen3MoeHybridTransformerModel), PackExperts: true, ModelSiteDora: true);
 
     /// <inheritdoc/>
     /// <remarks>
@@ -303,8 +303,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        LoraModelSites.Require(adapter, nameof(VulkanQwen3MoeHybridTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2333
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanQwen3MoeHybridTransformerModel));   // #2171
+        LoraModelSites.Require(adapter, nameof(VulkanQwen3MoeHybridTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanQwen3MoeHybridTransformerModel), VulkanModelSiteSupport.BothDora);   // #2171
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(VulkanQwen3MoeHybridTransformerModel), modelSitesApplied: true);
         RequireDeviceFit(adapter, "Qwen3.5 MoE hybrid", _residentMoeBundles, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), _device);
         var moe = Config.Moe!;
@@ -496,7 +496,11 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     private VulkanModelSiteLora? _modelSite;
 
     /// <summary>The embedding / LM-head LoRA helper (#2333), created on first use.</summary>
-    internal VulkanModelSiteLora ModelSite => _modelSite ??= new VulkanModelSiteLora(_device, _kernels.SpvDir);
+    internal VulkanModelSiteLora ModelSite => _modelSite ??= new VulkanModelSiteLora(_device, _kernels.SpvDir)
+    {
+        // DoRA's g is computed from the host-readable base tables (#2333 phase 2); a tied head reads the embedding table (the loader gives the head that pointer).
+        TableProvider = embedding => embedding ? _weights.SiteEmbedTable : _weights.SiteHeadTable,
+    };
 
     /// <summary>Test seam: the model-site mutant of this host's helper.</summary>
     internal ModelSiteLoraMutant ModelSiteMutant { get => ModelSite.Mutant; set => ModelSite.Mutant = value; }

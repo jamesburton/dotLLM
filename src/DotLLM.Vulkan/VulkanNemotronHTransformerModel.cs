@@ -510,6 +510,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         var weights = VulkanNemotronHWeights.Upload(device, config, cpuLayers, outputNormWeight,
             tokenEmbedWeight, tokenEmbedQt, outputWeight, outputQt, outputM, outputK,
             keepEmbedPacked: EmbedGatherF32Kernel.IsSupported(tokenEmbedQt, config.HiddenSize, spvDir));
+        weights.SiteEmbedTable = new ModelSiteTable(tokenEmbedWeight, tokenEmbedQt, config.VocabSize, config.HiddenSize); weights.SiteHeadTable = new ModelSiteTable(outputWeight, outputQt, config.VocabSize, config.HiddenSize);   // #2333: DoRA g reads these
 
         var state = new VulkanNemotronHForwardState(device,
             hiddenSize: config.HiddenSize,

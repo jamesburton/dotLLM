@@ -78,4 +78,12 @@ public sealed unsafe class VulkanMamba3ModelSiteLoraTests : IDisposable
     [InlineData("embed_tokens")]
     [InlineData("lm_head")]
     public void ADoraMagnitudeOnAModelSite_IsRefusedByName(string site) { var s = F.S(false); AssertDoraRefused(B(false), F.Vocab, s.Hidden, Emb(s), Head(s), site); }
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Dora_MatchesTheMergedDoraModel(bool mimo) { var s = F.S(mimo); AssertDoraOracle(B(mimo), F.Vocab, s.Hidden, Emb(s), Head(s), $"mamba3 mimo={mimo}", 2e-4f, 1e-3f, tableAmp: 0.5f); }
+    [SkippableTheory]
+    [MemberData(nameof(DoraMutantCasesData))]
+    public void DoraMutant_BreaksTheMergedDoraOracle(string mutant, string site) { var s = F.S(false); AssertDoraMutantDies(B(false), F.Vocab, s.Hidden, Emb(s), Head(s), mutant, site, tableAmp: 0.5f); }
+    public static IEnumerable<object[]> DoraMutantCasesData() => DoraMutantCases();
 }
