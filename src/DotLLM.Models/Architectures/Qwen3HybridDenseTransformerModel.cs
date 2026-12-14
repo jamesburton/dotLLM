@@ -679,6 +679,9 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
         var result = UnmanagedTensor.Allocate(new TensorShape(seqLen, vocabSize), DType.Float32, deviceId);
         Gemm(_outputWeight, _outputQuantType, headIn, (float*)result.DataPointer,
              _outputOutputDim, _outputInputDim, seqLen);
+        // LM-head LoRA (#2334): the split host's tail owns the head; a window adapter without the head site returns null here.
+        if (_lora is not null)
+            ModelSiteLora.ApplyHead(_lora, hidden, (float*)result.DataPointer, seqLen, hiddenSize, vocabSize, _threadPool);
 
         return result;
     }
@@ -1406,6 +1409,9 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
         float* logits = (float*)result.DataPointer;
         Gemm(_outputWeight, _outputQuantType, headIn, logits,
              _outputOutputDim, _outputInputDim, headRows);
+        // LM-head LoRA (#2334): over the final-normed rows BEFORE the Hadamard rotation (the adapter lives in the unfolded basis), on every row the head projects (full or last-row-only).
+        if (_lora is not null)
+            ModelSiteLora.ApplyHead(_lora, hidden + (long)(seqLen - headRows) * hiddenSize, logits, headRows, hiddenSize, vocabSize, _threadPool);
 
         if (TensorDump.Enabled)
             TensorDump.Dump2D("result_output", logits, headRows, vocabSize);
@@ -1496,7 +1502,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
             else
             {
                 fixed (float* embedPtr = embed)
-                    EmbedTokens(tokenIds, embedPtr, hiddenSize);
+                    EmbedTokens(tokenIds, embedPtr, hiddenSize, applyLora: false);   // the MTP head is adapter-blind (#2334)
             }
 
             // Pairing (#469): token i goes with h_{p-1} — the carry for i == 0, captured row i-1 otherwise.
@@ -2325,7 +2331,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
         if (_lora is not null) ApplyLora(layer, "down_proj", siluOut, normOut, seqLen, lw.DownInputDim, lw.DownOutputDim);
     }
 
-    private void EmbedTokens(ReadOnlySpan<int> tokenIds, float* hidden, int hiddenSize)
+    private void EmbedTokens(ReadOnlySpan<int> tokenIds, float* hidden, int hiddenSize, bool applyLora = true)
     {
         nint embPtr = _tokenEmbedWeight;
         var qt = _tokenEmbedQuantType;
@@ -2363,6 +2369,11 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
         // which is the opposite of every folded-weight site above.
         if (_hadamard is { } embRot)
             embRot.RotateInverseInPlace(hidden, tokenIds.Length, hiddenSize);
+
+        // Embedding LoRA (#2334): a column gather of the down factor per token, added to the PRIMAL-basis row (after the Hadamard un-rotation: an adapter is expressed in the
+        // unfolded basis, like every layer site). The MTP head is adapter-blind (no layer site reaches it either), so its embedding lookups opt out.
+        if (applyLora && _lora is not null)
+            ModelSiteLora.AddEmbeddingRows(_lora, tokenIds, hidden, hiddenSize);
     }
 
     /// <summary>Single-token embedding lookup against an arbitrary embedding table — used by

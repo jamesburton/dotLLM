@@ -164,8 +164,11 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
         var entries = adapter.EnumerateWeights()
             ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites; the Qwen3.5 hybrid validates every site before compute.");
         var kinds = _layout.LayerKind;
+        // The embedding gather and the LM-head delta (#2334): model-level sites, applied by EmbedTokens / the head (not by a layer); admitted through the shared check.
+        LoraModelSites.Require(adapter, nameof(Qwen3HybridDenseTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (LoraModelSites.IsModelSiteEntry(layer)) continue;
             if (region != LoraRegion.Any)
                 throw new NotSupportedException($"LoRA adapter '{adapter.Name}': region-scoped entries ('{proj}', {region}) are not supported by the Qwen3.5 hybrid.");
             if ((uint)layer >= (uint)_layers.Length)
