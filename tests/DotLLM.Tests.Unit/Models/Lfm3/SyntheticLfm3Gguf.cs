@@ -18,6 +18,8 @@ internal sealed record Lfm3Geometry
     public int HeadDim { get; init; } = 32;
     public int Ffn { get; init; } = 96;
     public int Vocab { get; init; } = 100;
+    /// <summary>Also write a separate <c>output.weight</c> (an untied checkpoint, #2332 model-site LoRA tests).</summary>
+    public bool UntiedHead { get; init; }
     public int Context { get; init; } = 256;
     public int LCache { get; init; } = 4;
     public int Window { get; init; } = 8;
@@ -71,6 +73,7 @@ internal static unsafe class SyntheticLfm3Gguf
 
         int H = g.Hidden, nh = g.Heads, nkv = g.KvHeads, hd = g.HeadDim, half = hd / 2;
         Mat("token_embd.weight", H, g.Vocab, proj);
+        if (g.UntiedHead) Mat("output.weight", H, g.Vocab, proj);
         Vec("output_norm.weight", Norm(H));
         // rope_freqs.weight: divisors for the global layers (1 = rotate, 1e30 = identity), llama.cpp lfm3.cpp.
         var factors = new float[half];
