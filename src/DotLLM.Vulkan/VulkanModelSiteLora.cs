@@ -215,7 +215,8 @@ internal sealed class VulkanModelSiteLora : IDisposable
         bool emb = site == LoraAdapter.EmbedTokensSite;
         var cache = emb ? _scaleCacheEmb! : _scaleCacheHead!;
         if ((emb ? _scaleYEmb : _scaleYHead) != y.Handle) { cache.Reset(); if (emb) _scaleYEmb = y.Handle; else _scaleYHead = y.Handle; }
-        KernelSupport.ComputeToComputeBarrier(cmdBuf);   // the base rows / logits and the delta are final
+        if (emb) KernelSupport.ComputeTransferFullBarrier(cmdBuf);   // the base gather may be a copy (transfer) that wrote these rows (the scale-0 path has no delta barrier before this)
+        else KernelSupport.ComputeToComputeBarrier(cmdBuf);   // the base logits and the delta are final
         Span<nint> bufs = stackalloc nint[2] { g.Handle, y.Handle };
         nint set = cache.GetOrCreate(bufs);
         VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, _scalePipeline!.Pipeline);
@@ -296,6 +297,7 @@ internal sealed class VulkanModelSiteLora : IDisposable
         {
             // scale 0 with a DoRA magnitude: peft still rescales by g = m / ||W0|| (no delta term)
             ApplyG(cmdBuf, lora, LoraAdapter.EmbedTokensSite, hidden, rows, hiddenSize);
+            AppliedEmbedding++;
             return true;
         }
         EnsureGather();
@@ -354,6 +356,7 @@ internal sealed class VulkanModelSiteLora : IDisposable
         if (!DeltaActive(lora, LoraAdapter.LmHeadSite))
         {
             ApplyG(cmdBuf, lora, LoraAdapter.LmHeadSite, y, rows, vocab);   // scale 0 + DoRA: logits = g (.) (W h), no delta term
+            AppliedHead++;
             return true;
         }
         var tmp = _tmp;

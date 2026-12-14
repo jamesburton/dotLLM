@@ -160,7 +160,8 @@ public sealed unsafe class VulkanQwen3HybridDenseModelSiteLoraTests
         AssertOracle(e, null, VulkanLoraAdapter.FactorFormat.F16, "DoRA embedding only");
         AssertOracle(null, h, VulkanLoraAdapter.FactorFormat.F16, "DoRA head only");
         AssertOracle(e, ph, VulkanLoraAdapter.FactorFormat.F32, "DoRA embedding + plain head");
-        AssertOracle(pe, h, VulkanLoraAdapter.FactorFormat.BF16, "plain embedding + DoRA head");
+        var (pb, hb) = Sites(Bf16);   // BF16 factors: round the fixture to BF16 so the oracle sees what the kernel reads
+        AssertOracle(pb, hb.WithMagnitude(Vocab, Hidden, 102), VulkanLoraAdapter.FactorFormat.BF16, "plain embedding + DoRA head");
         AssertOracle(e with { Scale = 0f }, h with { Scale = 0f }, VulkanLoraAdapter.FactorFormat.F16, "DoRA at scale 0 (still rescales)");
     }
 
