@@ -139,4 +139,28 @@ public sealed class F16RoundingProbeTests : IDisposable
         Assert.Equal("RNE", v[5]);
         Assert.Equal("RNE", v[6]);
     }
+
+    /// <summary>
+    /// CPU arm (#2246, cross-backend rule): <see cref="System.Numerics.Tensors.TensorPrimitives.ConvertToHalf"/> (the vector F16C path, every host F32 -> F16 store of the engine) and the scalar
+    /// <c>(Half)</c> cast must both be round-to-nearest-even over the separating inputs; the RTZ reference must differ from them on a large share (the control).
+    /// </summary>
+    [Fact]
+    public void Cpu_ConvertToHalf_IsRne_AndTheInputsSeparateRneFromRtz()
+    {
+        var bits = Inputs();
+        var f = bits.Select(BitConverter.UInt32BitsToSingle).Where(x => !float.IsNaN(x)).ToArray();
+        var vec = new Half[f.Length];
+        System.Numerics.Tensors.TensorPrimitives.ConvertToHalf(f, vec);
+        int sep = 0, bad = 0, rtzHits = 0;
+        for (int i = 0; i < f.Length; i++)
+        {
+            ushort rne = BitConverter.HalfToUInt16Bits((Half)f[i]), rtz = RtzBits(f[i]);
+            if (BitConverter.HalfToUInt16Bits(vec[i]) != rne) bad++;
+            if (rne != rtz) { sep++; if (BitConverter.HalfToUInt16Bits(vec[i]) == rtz) rtzHits++; }
+        }
+        _output.WriteLine($"CPU ConvertToHalf: {f.Length} inputs, {sep} separate RNE from RTZ, {bad} differ from (Half) RNE, {rtzHits} equal the RTZ result");
+        Assert.True(sep > 100_000, $"only {sep} separating inputs");
+        Assert.Equal(0, bad);
+        Assert.Equal(0, rtzHits);
+    }
 }
