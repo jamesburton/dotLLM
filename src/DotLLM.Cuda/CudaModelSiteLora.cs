@@ -35,6 +35,10 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
         HeadWrongARank,
         /// <summary>Both deltas are added twice.</summary>
         ApplyTwice,
+        /// <summary>The embedding reads its up factor <c>A [hidden, rank]</c> with the wrong stride (rank - 1).</summary>
+        EmbeddingWrongARank,
+        /// <summary>The embedding delta joins AFTER the embedding scale (Gemma's sqrt(hidden)) instead of before it. Inert on a host without one.</summary>
+        EmbeddingAfterScale,
     }
 
     private readonly CudaKernels _kernels;
@@ -143,6 +147,9 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
         _tmpBytes = need;
     }
 
+    /// <summary>The <see cref="Mutant.EmbeddingAfterScale"/> mutant is active: a host that scales its embedding rows applies the delta after the scale instead of before it.</summary>
+    internal bool EmbeddingAfterScaleMutant => Mutation == Mutant.EmbeddingAfterScale;
+
     /// <summary>
     /// Adds the embedding delta to the freshly gathered hidden rows: <c>hidden[t] += scale * A * B[:, token_t]</c>. A no-op without an embedding site or at scale 0.
     /// </summary>
@@ -159,14 +166,15 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
         if (scale == 0f) return;   // bit-identical to the base lookup
         if (Mutation == Mutant.ScaleIgnored) scale = 1f;
         int gatherMutant = Mutation switch { Mutant.EmbeddingWrongToken => 1, Mutant.EmbeddingRowMajor => 2, _ => 0 };
+        int rankA = Mutation == Mutant.EmbeddingWrongARank ? Math.Max(1, rank - 1) : rank;   // rankA != rank only under that mutant
         int passes = Mutation == Mutant.ApplyTwice ? 2 : 1;
         if (_tmpBytes < (long)rows * rank * sizeof(float))
             throw new InvalidOperationException("Model-site LoRA scratch was not sized (EnsureScratch) before the forward.");
         for (int p = 0; p < passes; p++)
         {
             _kernels.LaunchLoraEmbedGather(tokenIdsDevice, b, _tmp, vocab, rank, rows, stream, gatherMutant);
-            if (hiddenIsF16) _kernels.LaunchLoraDeltaF16ActApply(_tmp, a, hidden, rows, hiddenDim, rank, scale, stream, CudaKernels.LoraTmpMode.F32);
-            else _kernels.LaunchLoraAApplyF16(_tmp, a, hidden, rows, hiddenDim, rank, scale, stream);
+            if (hiddenIsF16) _kernels.LaunchLoraDeltaF16ActApply(_tmp, a, hidden, rows, hiddenDim, rankA, scale, stream, CudaKernels.LoraTmpMode.F32);
+            else _kernels.LaunchLoraAApplyF16(_tmp, a, hidden, rows, hiddenDim, rankA, scale, stream);
             Launches++;
         }
     }

@@ -65,7 +65,7 @@ public sealed unsafe class CudaDenseModelSiteLoraTests : IDisposable
     private static float[] Rnd(Random rng, int n, float s) => ModelSiteLoraFixture.Rnd(rng, n, s);
 
     /// <summary>A model whose table is <c>emb + embDelta</c> and whose head is <c>head + headDelta</c> (a tied model has no head tensor unless a side was moved: peft wraps modules, nothing crosses over).</summary>
-    private CudaTransformerModel Build(bool tied, float[]? embDelta, float[]? headDelta, bool crossApply = false)
+    private CudaTransformerModel Build(bool tied, float[]? embDelta, float[]? headDelta, bool crossApply = false, Func<ModelConfig, ModelConfig>? configure = null)
     {
         var rng = new Random(42);
         var b = new SafetensorsFixtureBuilder();
@@ -98,7 +98,8 @@ public sealed unsafe class CudaDenseModelSiteLoraTests : IDisposable
         b.WriteTo(path);
         var file = SafetensorsFile.Open(path);
         _files.Add(file);
-        return CudaTransformerModel.LoadFromSafetensors(file, Config(tied && !splitHead), 0, Ptx());
+        var cfg = Config(tied && !splitHead);
+        return CudaTransformerModel.LoadFromSafetensors(file, configure is null ? cfg : configure(cfg), 0, Ptx());
     }
 
     /// <summary>The embedding / head adapter (per-site rank 5 / 3, scale 1.5 / 0.75) and the dense deltas it merges to, in double.</summary>
@@ -186,6 +187,59 @@ public sealed unsafe class CudaDenseModelSiteLoraTests : IDisposable
         Assert.True(apart > 5e-2f, $"the cross-applied oracle must differ from the runtime ({apart:E2})");
     }
 
+    /// <summary>
+    /// A captured decode graph has no model-site hook (the embedding gather and the head delta are not in it), so a replay under a model-sites-only adapter would silently drop both sites on every decoded
+    /// token. With <see cref="CudaTransformerModel.UseGraphCapture"/> on: the control (no adapter) must replay a graph, the adapter run must NOT replay or capture one (it runs eagerly) and must still match the
+    /// merged-weights model decode step by decode step; the next no-adapter decode goes back to the graph.
+    /// </summary>
+    [SkippableFact]
+    public void DecodeGraph_IsNotReplayed_WhileAModelSiteAdapterIsActive()
+    {
+        Skip.IfNot(Gate(out _), "No CUDA GPU / PTX");
+        var (adapter, dE, dH) = BuildAdapter(true, true);
+        using var _a = adapter;
+        using var runtime = Build(false, null, null);
+        using var merged = Build(false, dE, dH);
+        runtime.UseGraphCapture = true;
+        merged.UseGraphCapture = true;
+        int[] prompt = Tokens[..5];
+        int[] decode = [7, 40, 3, 250];
+
+        List<float[]> Steps(CudaTransformerModel m, ILoraAdapter? ad)
+        {
+            var rows = new List<float[]>();
+            using var kv = m.CreateKvCache(64);
+            using (m.Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), 0, kv, ad)) { }
+            for (int i = 0; i < decode.Length; i++)
+            {
+                using ITensor t = m.Forward([decode[i]], [prompt.Length + i], 0, kv, ad);
+                var f = new float[Vocab];
+                new ReadOnlySpan<float>((float*)t.DataPointer + (long)(t.Shape[0] - 1) * Vocab, Vocab).CopyTo(f);
+                rows.Add(f);
+            }
+            return rows;
+        }
+
+        var control = Steps(runtime, null);
+        Assert.True(runtime.GraphReplayCount > 0 || runtime.GraphCaptureCount > 0, "the control never used a decode graph: UseGraphCapture was not engaged, so this test proves nothing");
+        int replays = runtime.GraphReplayCount, captures = runtime.GraphCaptureCount, eager = runtime.EagerDecodeCount;
+        var withAdapter = Steps(runtime, adapter);
+        Assert.Equal(replays, runtime.GraphReplayCount);
+        Assert.Equal(captures, runtime.GraphCaptureCount);
+        Assert.Equal(eager + decode.Length, runtime.EagerDecodeCount);
+        var oracle = Steps(merged, null);
+        for (int i = 0; i < decode.Length; i++)
+        {
+            float moved = Worst(oracle[i], control[i]), err = Worst(oracle[i], withAdapter[i]);
+            _out.WriteLine($"decode step {i}: effect {moved:E3}, adapter-vs-merged {err:E3}");
+            Assert.True(moved > 5e-2f, $"step {i}: fixture too weak ({moved:E2})");
+            Assert.True(err <= 0.05f * moved, $"step {i}: adapter decode vs merged {err:E3} (effect {moved:E3}): a graph replay dropped the model sites");
+        }
+        int before = runtime.GraphReplayCount + runtime.GraphCaptureCount;
+        _ = Steps(runtime, null);
+        Assert.True(runtime.GraphReplayCount + runtime.GraphCaptureCount > before, "after the adapter run the no-adapter decode must be back on the graph");
+    }
+
     /// <summary>A zero-scale site adds exactly nothing: bit-identical to no adapter, with no delta launched.</summary>
     [SkippableFact]
     public void ZeroScale_IsBitIdenticalToNoAdapter()
@@ -256,6 +310,7 @@ public sealed unsafe class CudaDenseModelSiteLoraTests : IDisposable
     [InlineData("DropEmbedding", true)]
     [InlineData("EmbeddingWrongToken", true)]
     [InlineData("EmbeddingRowMajor", true)]
+    [InlineData("EmbeddingWrongARank", true)]
     [InlineData("ScaleIgnored", true)]
     [InlineData("ApplyTwice", true)]
     [InlineData("DropHead", false)]
@@ -278,6 +333,39 @@ public sealed unsafe class CudaDenseModelSiteLoraTests : IDisposable
         _out.WriteLine($"{mutant} ({(embedding ? "embedding" : "head")}): correct {good:E3}, mutant {bad:E3}, effect {moved:E3}");
         Assert.True(good <= 0.05f * moved, $"unmutated run is not within tolerance ({good:E3}, effect {moved:E3})");
         Assert.True(bad > 0.2f * moved && bad > 4f * good, $"mutant {mutant} was not caught: {bad:E3} vs correct {good:E3} (effect {moved:E3})");
+    }
+
+    private static ModelConfig Gemma(ModelConfig c) => c with
+    {
+        Architecture = Architecture.Gemma, EmbeddingScale = MathF.Sqrt(Hidden), ActivationFunction = ActivationFunction.GELUTanh,
+    };
+
+    /// <summary>
+    /// Gemma 1 on the F32 dense forward (<c>ForwardGemmaF32</c>): the embedding is scaled by sqrt(hidden) after the lookup and the adapter's delta joins BEFORE that scale (peft adds it at the embedding module's output;
+    /// the merged-weights model scales <c>W + dW</c>). The after-scale mutant adds the unscaled delta and must differ by an order of magnitude; the up factor read with the wrong stride must too.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("None", false)]
+    [InlineData("EmbeddingAfterScale", true)]
+    [InlineData("EmbeddingWrongARank", true)]
+    [InlineData("DropEmbedding", true)]
+    public void GemmaF32_EmbeddingJoinsBeforeTheEmbeddingScale(string mutantName, bool mutated)
+    {
+        var mutant = Enum.Parse<CudaModelSiteLora.Mutant>(mutantName);
+        Skip.IfNot(Gate(out _), "No CUDA GPU / PTX");
+        var (adapter, dE, _) = BuildAdapter(true, false);
+        using var _a = adapter;
+        using var runtime = Build(false, null, null, configure: Gemma);
+        using var merged = Build(false, dE, null, configure: Gemma);
+        float[] expected = Logits(merged, null), baseline = Logits(runtime, null);
+        float moved = Worst(expected, baseline);
+        runtime.ModelSiteLoraForTest.Mutation = mutant;
+        float got = Worst(expected, Logits(runtime, adapter));
+        runtime.ModelSiteLoraForTest.Mutation = CudaModelSiteLora.Mutant.None;
+        _out.WriteLine($"Gemma F32 {mutant}: deviates {got:E3} from the merged oracle, effect {moved:E3}");
+        Assert.True(moved > 5e-2f, $"fixture too weak: {moved:E2}");
+        if (!mutated) Assert.True(got <= 0.05f * moved, $"Gemma F32 runtime vs merged {got:E3} (effect {moved:E3})");
+        else Assert.True(got > 0.2f * moved, $"mutant {mutant} not caught on the Gemma F32 path: {got:E3} (effect {moved:E3})");
     }
 
     /// <summary>Refusals are by name and before any compute: wrong vocab, and a DoRA magnitude on a model site (phase 1).</summary>

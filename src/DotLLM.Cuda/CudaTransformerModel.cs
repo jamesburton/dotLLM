@@ -4243,11 +4243,13 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             _weights.TokenEmbedDevice, _weights.TokenEmbedQuantType,
             _state.TokenIdsDevice, _state.HiddenStateF32,
             seqLen, hiddenSize, s);
-        if (_currentAdapter is not null)   // #2332: embedding LoRA on the F32 rows, before any embedding scale (Gemma 4 scales right below)
+        bool lateEmb = _currentAdapter is not null && ModelSite.EmbeddingAfterScaleMutant;   // test mutant only: the delta after the scale (wrong)
+        if (_currentAdapter is not null && !lateEmb)   // #2332: embedding LoRA on the F32 rows, before any embedding scale (Gemma 4 scales right below)
             ModelSite.ApplyEmbedding(ModelSiteWeights, _state.TokenIdsDevice, _state.HiddenStateF32, hiddenIsF16: false, seqLen, s);
         float embedScale = Config.EmbeddingScale ?? 1.0f;
         if (embedScale != 1.0f)
             _kernels.LaunchScaleInplaceF32(_state.HiddenStateF32, seqLen * hiddenSize, embedScale, s);
+        if (lateEmb) ModelSite.ApplyEmbedding(ModelSiteWeights, _state.TokenIdsDevice, _state.HiddenStateF32, hiddenIsF16: false, seqLen, s);
 
         // Dense-PLE (#734): per-layer inputs built on the host with the exact CPU-oracle code, uploaded layer-major.
         if (Config.PerLayerEmbedding is not null)
@@ -4893,11 +4895,13 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             _weights.TokenEmbedDevice, _weights.TokenEmbedQuantType,
             _state.TokenIdsDevice, _state.ResidualF32,
             seqLen, hiddenSize, s);
-        if (_currentAdapter is not null)   // #2332: embedding LoRA, before the sqrt(hidden) embedding scale
+        bool lateEmb = _currentAdapter is not null && ModelSite.EmbeddingAfterScaleMutant;   // test mutant only: the delta after the scale (wrong)
+        if (_currentAdapter is not null && !lateEmb)   // #2332: embedding LoRA, before the sqrt(hidden) embedding scale
             ModelSite.ApplyEmbedding(ModelSiteWeights, _state.TokenIdsDevice, _state.ResidualF32, hiddenIsF16: false, seqLen, s);
         float embedScale = Config.EmbeddingScale ?? 1.0f;
         if (embedScale != 1.0f)
             _kernels.LaunchScaleInplaceF32(_state.ResidualF32, seqLen * hiddenSize, embedScale, s);
+        if (lateEmb) ModelSite.ApplyEmbedding(ModelSiteWeights, _state.TokenIdsDevice, _state.ResidualF32, hiddenIsF16: false, seqLen, s);
 
         for (int layer = 0; layer < Config.NumLayers; layer++)
         {

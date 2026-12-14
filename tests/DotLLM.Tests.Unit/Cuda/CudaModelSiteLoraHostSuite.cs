@@ -28,6 +28,7 @@ public abstract unsafe class CudaModelSiteLoraHostSuite : IDisposable
     protected virtual float RelTol => 6e-3f;
     /// <summary>Mutants the host cannot reach (documented per host).</summary>
     protected virtual IEnumerable<string> InertMutants => [];
+    private const string AfterScale = nameof(CudaModelSiteLora.Mutant.EmbeddingAfterScale);   // inert on every host without an embedding scale (the Gemma dense suite covers it)
     /// <summary>The host adds the embedding delta to host rows with the shared CPU <c>ModelSiteLora</c> (Nemotron-H, the Qwen3.5 dense hybrid): the device embedding mutants are inert there, the CPU ones apply.</summary>
     protected virtual bool EmbeddingOnHost => false;
     /// <summary>The head delta is applied by the shared CPU <c>ModelSiteLora.ApplyHead</c> (the CPU tail of a split host): the device head mutants are inert there, the CPU ones apply.</summary>
@@ -140,10 +141,10 @@ public abstract unsafe class CudaModelSiteLoraHostSuite : IDisposable
         object rt = B(ptx, Emb, Head);
         float good = ModelSiteLoraKit.Worst(expected, Run(rt, kit.Adapter));
         Assert.True(good <= Tol(expected), $"unmutated run is not within tolerance ({good:E3} > {Tol(expected):E2})");
-        var inert = new HashSet<string>(InertMutants);
+        var inert = new HashSet<string>(InertMutants) { AfterScale };
         if (EmbeddingOnHost)
         {
-            foreach (var m in new[] { "DropEmbedding", "EmbeddingWrongToken", "EmbeddingRowMajor" }) inert.Add(m);
+            foreach (var m in new[] { "DropEmbedding", "EmbeddingWrongToken", "EmbeddingRowMajor", "EmbeddingWrongARank" }) inert.Add(m);
             foreach (var cpuMutant in ModelSiteLoraKit.EmbeddingMutants)
             {
                 float err = ModelSiteLoraKit.Worst(expected, ModelSiteLoraKit.WithMutant(cpuMutant, () => Run(rt, kit.Adapter)));
