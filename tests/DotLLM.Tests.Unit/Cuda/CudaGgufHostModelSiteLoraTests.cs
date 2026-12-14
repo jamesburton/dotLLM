@@ -227,6 +227,7 @@ public sealed unsafe class CudaNemotronHModelSiteLoraTests : CudaModelSiteLoraHo
 public unsafe class CudaMamba3SisoModelSiteLoraTests : CudaModelSiteLoraHostSuite
 {
     protected virtual bool Mimo => false;
+    protected override float RelTol => 1e-3f;   // the 7-wide / 6-wide hidden gives small logits: the measured runtime-vs-merged error is 5e-5, the smallest effect 4e-2
     protected override int Hidden => Mamba3LoraFixture.S(Mimo).Hidden;
     protected override bool SupportsTied => false;
     protected override float TableAmp => 0.5f;
