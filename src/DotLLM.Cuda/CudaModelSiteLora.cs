@@ -40,6 +40,8 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
     private readonly CudaKernels _kernels;
     private nint _tmp;
     private long _tmpBytes;
+    private const int CacheSize = 4;   // staged adapters kept (two adapters alternating in a batch do not re-stage on every switch)
+    private readonly List<(ILoraAdapter Adapter, CudaLoraWeightsF16? Weights)> _cache = [];   // most recent last; Weights null = the adapter has no model-level site
 
     /// <summary>The active mutant.</summary>
     internal Mutant Mutation { get; set; }
@@ -63,6 +65,49 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
     /// <summary>Device bytes <see cref="StageSites"/> allocates.</summary>
     /// <param name="adapter">The adapter.</param>
     public static long PlannedSiteBytes(ILoraAdapter adapter) => LoraModelSites.HasAny(adapter) ? CudaLoraWeightsF16.PlannedBytes(adapter, IsModelSite) : 0;
+
+    /// <summary>
+    /// Stages (or finds) the model-level sites of <paramref name="adapter"/> and sizes the scratch for <paramref name="rows"/> rows, all before the forward enqueues anything. A no-op
+    /// for an adapter without model-level sites. Throws (admission) with the previously staged adapters still live.
+    /// </summary>
+    /// <param name="adapter">The adapter of the forward about to run.</param>
+    /// <param name="rows">Row count of the forward.</param>
+    public void Stage(ILoraAdapter adapter, int rows)
+    {
+        int at = _cache.FindIndex(e => ReferenceEquals(e.Adapter, adapter));
+        if (at < 0)
+        {
+            var w = StageSites(adapter);
+            _cache.Add((adapter, w));
+            if (_cache.Count > CacheSize) { _cache[0].Weights?.Dispose(); _cache.RemoveAt(0); }
+        }
+        else if (at != _cache.Count - 1)
+        {
+            var hit = _cache[at]; _cache.RemoveAt(at); _cache.Add(hit);
+        }
+        if (_cache[^1].Weights is not null) EnsureScratch(adapter, rows);
+    }
+
+    /// <summary>The staged model-site factors of <paramref name="adapter"/> (null when it has none or was not staged).</summary>
+    /// <param name="adapter">The adapter of the forward in flight (null yields null).</param>
+    public CudaLoraWeightsF16? Lookup(ILoraAdapter? adapter)
+    {
+        if (adapter is null) return null;
+        for (int i = _cache.Count - 1; i >= 0; i--)
+            if (ReferenceEquals(_cache[i].Adapter, adapter)) return _cache[i].Weights;
+        return null;
+    }
+
+    /// <summary>Device bytes of the staged factors of every cached adapter.</summary>
+    public long DeviceBytes { get { long b = 0; foreach (var (_, w) in _cache) b += w?.DeviceBytes ?? 0; return b; } }
+
+    /// <summary>Frees the staged factors of an adapter the registry released (call on the model's own thread).</summary>
+    /// <param name="released">The released adapter (or a view of it).</param>
+    public void Release(ILoraAdapter released)
+    {
+        for (int i = _cache.Count - 1; i >= 0; i--)
+            if (LoraAdapterLifetime.SameAdapter(_cache[i].Adapter, released)) { _cache[i].Weights?.Dispose(); _cache.RemoveAt(i); }
+    }
 
     /// <summary>True when the kernels a model-site LoRA needs are loaded; throws a stale-PTX message otherwise.</summary>
     /// <param name="host">Host name for the message.</param>
@@ -153,6 +198,8 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
     /// <inheritdoc/>
     public void Dispose()
     {
+        foreach (var (_, w) in _cache) w?.Dispose();
+        _cache.Clear();
         if (_tmp != 0) { CudaDriverApi.cuMemFree_v2(_tmp); _tmp = 0; _tmpBytes = 0; }
     }
 }
