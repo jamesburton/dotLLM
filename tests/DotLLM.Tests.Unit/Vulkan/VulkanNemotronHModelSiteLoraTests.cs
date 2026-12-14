@@ -35,6 +35,7 @@ public sealed unsafe class VulkanNemotronHModelSiteLoraTests
         m.LoraTmpBf16Override = false;
         float[] Run(ILoraAdapter? ad)
         {
+            m.ResetSequenceState();   // the SSM state is model-owned: every run is an independent sequence
             using var kv = m.CreateKvCache(Fx.Prompt.Length + 8);
             using ITensor t = m.Forward(Prompt, Enumerable.Range(0, Prompt.Length).ToArray(), -1, kv, ad);
             return new ReadOnlySpan<float>((void*)t.DataPointer, (int)t.Shape.ElementCount).ToArray();
