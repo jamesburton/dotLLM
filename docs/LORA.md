@@ -263,17 +263,19 @@ The `embed_tokens` and `lm_head` sites (key `(LoraAdapter.ModelLayerIndex, site)
 
 | host | embedding | head | notes |
 |---|---|---|---|
-| `CudaTransformerModel` (cached F16, HP/IQ, Gemma F32, Gemma 4, MoE, MLA, `ForwardBatch`) | device gather, F16 or F32 rows | F16 or F32 logits, or the CPU head | Gemma: delta before the embed scale, before softcap |
-| `CudaQwen3HybridDenseTransformerModel` | host rows (after the Hadamard inverse) | device, F32 | the MTP / DFlash draft heads carry no adapter (draft only) |
-| `HybridQwen3HybridDenseTransformerModel` | GPU head half | CPU tail | through `LoraLayerWindows` (first window embeds, last runs the head) |
-| `CudaQwen3MoeHybridTransformerModel` (qwen35moe, Qwen4-Exp; Edge0 keeps refusing its MoE sites) | device gather before the 4-stream broadcast | per tile, on the head-mixer output | MTP draft head carries no adapter |
+| `CudaTransformerModel` (F16 cached, F32 Gemma / Granite / OLMo2 / SmolLM3, Gemma 4) | device gather into F16 or F32 rows, before the embed scale | F16 or F32 raw logits, before softcap | decode and step graphs are bypassed while an adapter is active (test); verified on the F16 and Gemma F32 paths; HP-uncached and MLA variants share the same hook and are not separately tested |
+| `CudaQwen3HybridDenseTransformerModel` | host rows (after the Hadamard inverse) | device, F32, pre-rotation rows | MTP / DFlash draft heads carry no adapter |
+| `HybridQwen3HybridDenseTransformerModel` | GPU head half | CPU tail (`ModelSiteLora.ApplyHead`) | tested with one GPU layer |
+| `CudaQwen3MoeHybridTransformerModel` (qwen35moe, Qwen4-Exp) | device gather | device, F32 (Qwen4-Exp: per tile, after the head mixer) | MTP draft head carries no adapter; Edge0 keeps refusing its MoE sites |
 | `CudaNemotronHTransformerModel` | host rows | device | |
-| `CudaMamba3TransformerModel`, `CudaLfm2MoeTransformerModel`, `CudaLfm3TransformerModel` | device gather | device | |
-| `CudaOlalaTransformerModel` | `olala_lora_embed_gather` (BF16 stream) | `olala_lora_a_apply_f32y` | |
-| `HybridTransformerModel` (CPU + GPU split) | GPU F16 rows (CPU rows when no GPU layer) | CPU tail via `ModelSiteLora.ApplyHead` | |
-| `CudaPipelineTransformerModel`, `HybridVulkanCudaTransformerModel` (CUDA half) | stage 0 | last stage / CUDA half | `CudaWindowLora.ApplyEmbedding` / `ApplyHead` |
+| `CudaMamba3TransformerModel` (SISO, MIMO) | device gather | device | |
+| `CudaLfm2MoeTransformerModel`, `CudaLfm3TransformerModel` | device gather | device | |
+| `CudaOlalaTransformerModel` | raw lookup, delta, then L2 normalisation (`olala_embed_*_raw`, `olala_lora_embed_gather`, `olala_l2norm_rows`) | `olala_lora_a_apply_f32y` | gated on the F32-activation control arm; the shipped BF16 arm amplifies rounding through the random 5-layer fixture (0.44 logits from the merged oracle) and is only checked for being closer than the base |
+| `HybridTransformerModel` | GPU F16 rows | CPU tail | two of four layers on the GPU |
+| `CudaPipelineTransformerModel` | stage 0 | last stage | `CudaWindowLora.ApplyEmbedding` / `ApplyHead`, split after layer 2 |
+| `HybridVulkanCudaTransformerModel` | the Vulkan half (refused by name until the Vulkan host applies it) | CUDA half, tested | |
 
-**Tests** (namespace `DotLLM.Tests.Unit.Cuda`, classes containing `ModelSiteLora`): `CudaModelSiteLoraKernelTests` (gather and head kernels against the CPU reference, mutants), `CudaDenseModelSiteLoraTests` (dense host end to end), and `CudaModelSiteLoraHostSuite` subclasses per GGUF host. Oracle: the same host over tables with the delta merged in (double). Tolerance: 5% of the adapter's effect on the dense host (measured 2e-3 absolute, the F16 stream), 6e-3 x peak logit on the F32-weight hosts (F16 factors against a kit that is not F16-exact), 3e-2 on Olala (BF16 stream). Every `CudaModelSiteLora.Mutant` (dropped site, wrong token, row-major B, scale ignored, applied twice, wrong A rank) must deviate by more than 20x the tolerance on the suites (4x the unmutated error on the dense host).
+**Tests** (namespace `DotLLM.Tests.Unit.Cuda`, classes containing `ModelSiteLora`): `CudaModelSiteLoraKernelTests` (gather and head kernels against the CPU reference, mutants), `CudaDenseModelSiteLoraTests` (dense host end to end), and `CudaModelSiteLoraHostSuite` subclasses per GGUF host. Oracle: the same host over tables with the delta merged in (double). Tolerance: 5% of the adapter's effect on the dense host (measured 2e-3 absolute, the F16 stream), 6e-3 x peak logit on the F32-weight hosts (F16 factors against a kit that is not F16-exact), 3e-2 on Olala (BF16 stream). Every `CudaModelSiteLora.Mutant` (dropped site, wrong token, row-major B, scale ignored, applied twice, wrong head or embedding A rank, embedding after the Gemma scale) must deviate by more than 20x the tolerance on the suites (4x the unmutated error on the dense host).
 
 ### Model sites: Vulkan hosts (#2333, #2344)
 <!-- section owned by the Vulkan agent -->
