@@ -163,6 +163,17 @@ internal static unsafe class OlalaLoraSyntheticFixture
                         for (int r = 0; r < rank; r++) acc += (double)ea[h * rank + r] * eb[r * outDim + tok];
                         data[tok * inDim + h] = (float)(data[tok * inDim + h] + scale * acc);
                     }
+                if (w.HasMagnitude)
+                {
+                    // peft DoraEmbeddingVariant (#2333 phase 2): row' = g (.) (W + s dW), g[h] = m[h] / ||(W + s dW)[:, h]|| over the vocab axis; g is stored F16 on the device (the oracle rounds it alike).
+                    float* mag = (float*)w.MagnitudeHandle;
+                    for (long h = 0; h < inDim; h++)
+                    {
+                        double n = 0; for (long tok = 0; tok < outDim; tok++) n += (double)data[tok * inDim + h] * data[tok * inDim + h];
+                        float g = (float)(Half)(float)(mag[h] / Math.Sqrt(n));
+                        for (long tok = 0; tok < outDim; tok++) data[tok * inDim + h] *= g;
+                    }
+                }
                 continue;
             }
             if (w.InputDim != inDim || w.OutputDim != outDim) throw new InvalidOperationException($"{tensor}: adapter {w.InputDim}x{w.OutputDim} vs {inDim}x{outDim}");
@@ -175,6 +186,17 @@ internal static unsafe class OlalaLoraSyntheticFixture
                     for (int r = 0; r < rank; r++) acc += (double)a[o * rank + r] * b[r * inDim + i];
                     data[baseOff + o * inDim + i] = (float)(data[baseOff + o * inDim + i] + scale * acc);
                 }
+            if (w.HasMagnitude)
+            {
+                // peft DoraLinearLayer: row o scaled by g[o] = m[o] / ||(W + s dW)[o, :]||.
+                float* mag = (float*)w.MagnitudeHandle;
+                for (long o = 0; o < outDim; o++)
+                {
+                    double n = 0; for (long i = 0; i < inDim; i++) n += (double)data[baseOff + o * inDim + i] * data[baseOff + o * inDim + i];
+                    float g = (float)(Half)(float)(mag[o] / Math.Sqrt(n));
+                    for (long i = 0; i < inDim; i++) data[baseOff + o * inDim + i] *= g;
+                }
+            }
         }
 
         var gw = new GgufWriter();

@@ -3,6 +3,7 @@ using DotLLM.Core.Attention;
 using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
+using DotLLM.Models.Architectures;
 using DotLLM.Vulkan.Kernels;
 
 namespace DotLLM.Vulkan;
@@ -79,7 +80,7 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
     /// This host's uploader contract (#2215): every dense site is staged as its own pair, the routed experts (<c>ffn_{up,down}_exps.{j}</c>) are packed per (layer, up / down).
     /// What the host accepts is decided by <see cref="OlalaLoraSites.Validate"/> before the upload; the uploader has no name list of its own.
     /// </summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanOlalaTransformerModel), PackExperts: true, ExpertNaming: VulkanLoraAdapter.ExpertSiteNaming.Olala);
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanOlalaTransformerModel), PackExperts: true, ExpertNaming: VulkanLoraAdapter.ExpertSiteNaming.Olala, ModelSiteDora: true);
 
     /// <summary>Test seam (mutants), default none.</summary>
     internal VulkanOlalaLoraMutant LoraMutant { get; set; }
@@ -124,8 +125,8 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
     {
         ArgumentNullException.ThrowIfNull(adapter);
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        LoraModelSites.Require(adapter, nameof(VulkanOlalaTransformerModel), _vocab, _hidden, ModelSiteSupport.Both);   // #2333: embed_tokens / lm_head apply (DoRA on them is refused by name here)
-        OlalaLoraSites.Validate(adapter, nameof(VulkanOlalaTransformerModel), Config, ModelSiteSupport.Both);
+        LoraModelSites.Require(adapter, nameof(VulkanOlalaTransformerModel), _vocab, _hidden, VulkanModelSiteSupport.BothDora);   // #2333: embed_tokens / lm_head apply, DoRA on them too (a layer-site magnitude is refused by name)
+        OlalaLoraSites.Validate(adapter, nameof(VulkanOlalaTransformerModel), Config, VulkanModelSiteSupport.BothDora);
         _loraValidated = adapter;
     }
 
@@ -207,6 +208,8 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
             _loraTmp = _device.AllocateDeviceLocal(need);
             _loraTmpBytes = need;
         }
+        if (_loraModelSites && (VulkanModelSiteLora.HasMagnitude(_loraStaged, LoraAdapter.EmbedTokensSite) || VulkanModelSiteLora.HasMagnitude(_loraStaged, LoraAdapter.LmHeadSite)))
+            ModelSiteDoraHelper.PrepareDora(_loraStaged!);   // #2333: g per DoRA site, on the host from the base table, once per staged adapter
         _loraOn = true;
     }
 
@@ -315,10 +318,23 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
     private long _msEmbedding, _msHead;
     private VulkanDevice.Buffer? _msTokens;
 
-    /// <summary>The device factors of an active model site (<c>embed_tokens</c> / <c>lm_head</c>); null when the adapter has none, or its own scale is 0.</summary>
+    private VulkanModelSiteLora? _msDora;
+
+    /// <summary>The DoRA machinery shared with the other Vulkan hosts (g on the host, the per-column scale shader); the base tables are read from the GGUF the model was built from.</summary>
+    private VulkanModelSiteLora ModelSiteDoraHelper => _msDora ??= new VulkanModelSiteLora(_device, _spvDir)
+    {
+        TableProvider = embedding =>
+        {
+            string name = !embedding && _gguf.TensorsByName.ContainsKey(OlalaTensors.Output) ? OlalaTensors.Output : OlalaTensors.TokenEmbd;
+            var d = _gguf.TensorsByName[name];
+            return new ModelSiteTable(_gguf.TensorDataPointer(d), d.QuantizationType, _vocab, _hidden);
+        },
+    };
+
+    /// <summary>The device factors of an active model site (<c>embed_tokens</c> / <c>lm_head</c>); null when the adapter has none, or its own scale is 0 (and it has no DoRA magnitude, which still rescales at scale 0).</summary>
     private VulkanLoraAdapter.LayerBuffers? ModelSiteBuffers(string site, int inDim, int outDim)
     {
-        if (!_loraOn || _loraZeroDense.Contains((LoraAdapter.ModelLayerIndex, site))) return null;
+        if (!_loraOn || (_loraZeroDense.Contains((LoraAdapter.ModelLayerIndex, site)) && !VulkanModelSiteLora.HasMagnitude(_loraStaged, site))) return null;
         if (_loraStaged!.Get(LoraAdapter.ModelLayerIndex, site) is not { } w) return null;
         if (w.InputDim != inDim || w.OutputDim != outDim)
             throw new InvalidOperationException($"LoRA adapter '{_loraStaged.Source.Name}' {site} factors {w.InputDim}x{w.OutputDim} do not match the base {inDim}x{outDim}.");
@@ -347,8 +363,11 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
         }
         uint vstride = ModelSiteMutant == ModelSiteLoraMutant.EmbeddingWrongStride ? (uint)w.Rank : (uint)_vocab;
         float dscale = ModelSiteMutant == ModelSiteLoraMutant.EmbeddingDoubled ? 2f : 1f;
-        var k = Kernel("embl", "olala_embed_lora_" + Wt(_embed.Qt), 6, 6);
-        Run(k, 1u << 2, [(uint)_hidden, (uint)_vocab, (uint)w.Rank, (uint)LoraFmt, vstride, F(dscale)], (uint)Tc, 1, 1, _embed.Buf, _ids, _res, w.A, w.B, dids);
+        if (_loraZeroDense.Contains((LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite))) dscale = 0f;   // scale 0 + DoRA: only g applies (peft rescales at scale 0)
+        var g = VulkanModelSiteLora.HasMagnitude(_loraStaged, LoraAdapter.EmbedTokensSite) ? ModelSiteDoraHelper.GBuffer(_loraStaged!, LoraAdapter.EmbedTokensSite) : null;
+        uint gMode = g is null || ModelSiteMutant == ModelSiteLoraMutant.DoraDropG ? 0u : ModelSiteMutant == ModelSiteLoraMutant.DoraShiftedG ? 2u : 1u;
+        var k = Kernel("embl", "olala_embed_lora_" + Wt(_embed.Qt), 7, 7);
+        Run(k, 1u << 2, [(uint)_hidden, (uint)_vocab, (uint)w.Rank, (uint)LoraFmt, vstride, F(dscale), gMode], (uint)Tc, 1, 1, _embed.Buf, _ids, _res, w.A, w.B, dids, g ?? _dummy);
         _msEmbedding++;
         return true;
     }
@@ -361,10 +380,18 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
     {
         if (ModelSiteMutant == ModelSiteLoraMutant.DropHead) return;
         if (ModelSiteBuffers(LoraAdapter.LmHeadSite, _hidden, _vocab) is not { } w) return;
-        for (int rep = ModelSiteMutant == ModelSiteLoraMutant.HeadDoubled ? 2 : 1; rep > 0; rep--)
+        bool delta = !_loraZeroDense.Contains((LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite));
+        for (int rep = delta ? (ModelSiteMutant == ModelSiteLoraMutant.HeadDoubled ? 2 : 1) : 0; rep > 0; rep--)
         {
             LoraStage1(_res, w.B, w.Rank, rows, _hidden, 0, forceTmpF32: true, xOff: xOff);
             LoraStage2(w.A, logits, w.Rank, rows, _vocab, 0, 0, forceTmpF32: true, yIsF32: true);
+        }
+        if (VulkanModelSiteLora.HasMagnitude(_loraStaged, LoraAdapter.LmHeadSite))
+        {
+            // DoRA head: logits = g (.) (W h + s A B h) per vocab row (Olala applies no soft-cap). The helper's own barriers order it after the delta stages.
+            ModelSiteDoraHelper.Mutant = ModelSiteMutant;
+            ModelSiteDoraHelper.ApplyG(_cmd, _loraStaged!, LoraAdapter.LmHeadSite, logits, rows, _vocab);
+            _pendingW.Clear(); _pendingR.Clear();
         }
         _msHead++;
     }
@@ -412,6 +439,7 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
         _loraTmp?.Dispose(); _loraTmp = null;
         _loraOnes?.Dispose(); _loraOnes = null;
         _msTokens?.Dispose(); _msTokens = null;
+        _msDora?.Dispose(); _msDora = null;
         foreach (var b in _loraWrongSlots.Values) b.Dispose();
         _loraWrongSlots.Clear();
     }

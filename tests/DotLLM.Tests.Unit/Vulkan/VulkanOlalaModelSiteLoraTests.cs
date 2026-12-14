@@ -267,20 +267,111 @@ public sealed unsafe class VulkanOlalaModelSiteLoraTests
         Assert.True(e > 0 && hd == 0, $"embedding applied {e}, head applied {hd}");
     }
 
+    // ── DoRA at the two model sites (#2333 phase 2) ─────────────────────────────────────────────────────────────────
+
+    private static readonly Site EmbD = Emb.WithMagnitude(V, H, 101), HeadD = Head.WithMagnitude(V, H, 102);
+
+    private static Site[] DoraSitesOf(string which) => which switch { "embedding" => [EmbD], "head" => [HeadD], "both" => [EmbD, HeadD], "embDoraHeadPlain" => [EmbD, Head], _ => [Emb, HeadD] };
+
+    /// <summary>DoRA at the embedding (g before the L2 normalisation, the residual trace within 1 BF16 ulp) and head (logits) against the merged-DoRA GGUF, F32-activation and BF16-activation arms.</summary>
     [SkippableTheory]
-    [InlineData("embed_tokens")]
-    [InlineData("lm_head")]
-    public void ADoraMagnitudeOnAModelSite_IsRefusedByName(string site)
+    [InlineData("embedding", false)]
+    [InlineData("embedding", true)]
+    [InlineData("head", false)]
+    [InlineData("head", true)]
+    [InlineData("both", true)]
+    [InlineData("embDoraHeadPlain", true)]
+    [InlineData("embPlainHeadDora", true)]
+    public void Dora_MatchesTheMergedDoraModel(string which, bool f32Act)
+    {
+        SkipUnlessGpu();
+        using var src = GgufFile.Open(Fx.BasePath());
+        using var ad = ToAdapter("olala-dora", 5, 7.5f, DoraSitesOf(which));
+        string mp = Merged(src, ad);
+        try
+        {
+            using var dev = VulkanDevice.Create();
+            var b = Go(dev, Fx.BasePath(), f32Act, null);
+            var h = Go(dev, Fx.BasePath(), f32Act, ad);
+            var mg = Go(dev, mp, f32Act, null, f32Weights: true);
+            float ulp = EmbedUlp(mg.Embed), eErr = Worst(h.Embed, mg.Embed), eEff = Worst(h.Embed, b.Embed), lErr = Worst(h.Logits, mg.Logits), lEff = Worst(h.Logits, b.Logits);
+            Console.WriteLine($"DoRA {which} [{(f32Act ? "f32act" : "bf16")}]: residual vs merged {eErr:E3} (1 ulp {ulp:E3}, effect {eEff:E3}); logits vs merged {lErr:E3} (effect {lEff:E3})");
+            if (which.StartsWith("emb", StringComparison.Ordinal) && which != "embPlainHeadDora" || which == "both" || which == "embedding")
+            {
+                Assert.True(eEff > 8f * ulp, $"fixture too weak: {eEff:E2} vs {ulp:E2}");
+                Assert.True(eErr <= ulp, $"DoRA {which}: residual {eErr:E3} > 1 BF16 ulp {ulp:E3}");
+            }
+            if (which is "head" or "both" or "embPlainHeadDora")
+            {
+                Assert.True(lEff > 2e-2f, $"fixture too weak: {lEff:E2}");
+                Assert.True(lErr <= 5e-3f * lEff, $"DoRA {which}: logits {lErr:E3} (effect {lEff:E3})");
+            }
+            Assert.All(h.Logits, v => Assert.True(float.IsFinite(v)));
+        }
+        finally { Fx.TryDelete(mp); }
+    }
+
+    /// <summary>peft: DoRA at scale 0 still rescales (g = m / ||W||), it is not the base path; the merged model carries the same rescale.</summary>
+    [SkippableTheory]
+    [InlineData("embedding")]
+    [InlineData("head")]
+    public void Dora_AtScaleZero_StillRescales_NotTheBasePath(string which)
+    {
+        SkipUnlessGpu();
+        using var src = GgufFile.Open(Fx.BasePath());
+        var sites = DoraSitesOf(which).Select(s => s with { Scale = 0f }).ToArray();
+        using var ad = ToAdapter("olala-dora0", 5, 7.5f, sites);
+        string mp = Merged(src, ad);
+        try
+        {
+            using var dev = VulkanDevice.Create();
+            var b = Go(dev, Fx.BasePath(), true, null);
+            var h = Go(dev, Fx.BasePath(), true, ad);
+            var mg = Go(dev, mp, true, null, f32Weights: true);
+            bool emb = which == "embedding";
+            float ulp = EmbedUlp(mg.Embed), err = emb ? Worst(h.Embed, mg.Embed) : Worst(h.Logits, mg.Logits), eff = emb ? Worst(h.Embed, b.Embed) : Worst(h.Logits, b.Logits);
+            Console.WriteLine($"DoRA scale 0 {which}: vs merged {err:E3}, effect over the base {eff:E3}");
+            Assert.True(emb ? eff > 8f * ulp : eff > 2e-2f, $"a scale-0 DoRA site must still rescale: effect {eff:E3}");
+            Assert.True(emb ? err <= ulp : err <= 5e-3f * eff, $"scale-0 DoRA {which}: {err:E3} (effect {eff:E3})");
+        }
+        finally { Fx.TryDelete(mp); }
+    }
+
+    public static IEnumerable<object[]> DoraMutantCases() => ModelSiteLoraVkHarness.DoraMutantCases();
+
+    [SkippableTheory]
+    [MemberData(nameof(DoraMutantCases))]
+    public void DoraMutant_BreaksTheMergedDoraOracle(string mutantName, string which)
+    {
+        SkipUnlessGpu();
+        using var src = GgufFile.Open(Fx.BasePath());
+        using var ad = ToAdapter("olala-dora", 5, 7.5f, DoraSitesOf(which));
+        string mp = Merged(src, ad);
+        try
+        {
+            using var dev = VulkanDevice.Create();
+            var mg = Go(dev, mp, true, null, f32Weights: true);
+            var good = Go(dev, Fx.BasePath(), true, ad);
+            var bad = Go(dev, Fx.BasePath(), true, ad, mutant: Enum.Parse<ModelSiteLoraMutant>(mutantName));
+            bool emb = which == "embedding";
+            float ulp = EmbedUlp(mg.Embed);
+            float okErr = emb ? Worst(good.Embed, mg.Embed) : Worst(good.Logits, mg.Logits), badErr = emb ? Worst(bad.Embed, mg.Embed) : Worst(bad.Logits, mg.Logits);
+            Console.WriteLine($"DoRA {which} {mutantName}: real {okErr:E3}, mutant {badErr:E3}");
+            Assert.True(emb ? badErr > 4f * ulp : badErr > 100f * Math.Max(okErr, 1e-6f) && badErr > 1e-2f, $"{mutantName}: not noticed (real {okErr:E3}, mutant {badErr:E3}, ulp {ulp:E3})");
+        }
+        finally { Fx.TryDelete(mp); }
+    }
+
+    [SkippableFact]
+    public void Dora_OnALayerSite_IsStillRefusedByName()
     {
         SkipUnlessGpu();
         using var dev = VulkanDevice.Create();
-        var s = site == "embed_tokens" ? Emb : Head;
-        using var ad = new LoraAdapter("dora", s.Rank, s.Rank * s.Scale, [site]);
-        nint b = LoraAdapter.AllocAligned(s.B.Length), a = LoraAdapter.AllocAligned(s.A.Length), mag = LoraAdapter.AllocAligned(s.Out);
-        s.B.CopyTo(new Span<float>((void*)b, s.B.Length)); s.A.CopyTo(new Span<float>((void*)a, s.A.Length)); new Span<float>((void*)mag, s.Out).Fill(1f);
-        ad.AddLayerWeights(LoraAdapter.ModelLayerIndex, site, new LoraLayerWeights(a, b, s.In, s.Out, SiteRank: s.Rank, SiteScale: s.Scale, MagnitudeHandle: mag));
+        using var ad = ToAdapter("olala-mixed", 5, 7.5f, EmbD, HeadD);
+        nint a = LoraAdapter.AllocAligned(H * 2), b = LoraAdapter.AllocAligned(H * 2), mag = LoraAdapter.AllocAligned(H);
+        new Span<float>((void*)mag, H).Fill(1f);
+        ad.AddLayerWeights(0, "attn_output", new LoraLayerWeights(a, b, H, H, SiteRank: 2, SiteScale: 1f, MagnitudeHandle: mag));
         var ex = Assert.Throws<LoraNotSupportedException>(() => Go(dev, Fx.BasePath(), false, ad));
-        Assert.Contains(site, ex.Message, StringComparison.Ordinal);
         Assert.Contains("DoRA", ex.Message, StringComparison.Ordinal);
     }
 }

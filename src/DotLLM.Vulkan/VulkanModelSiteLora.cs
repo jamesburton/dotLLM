@@ -168,7 +168,7 @@ internal sealed class VulkanModelSiteLora : IDisposable
     /// Computes (once per staged adapter and site) the DoRA <c>g</c> of each site with a magnitude vector from the host base table, range-checks it, packs it F16 and uploads it.
     /// Refuses by name when the host supplied no table or the table type is not row-decodable (<see cref="ModelSiteDora"/>): never plain LoRA.
     /// </summary>
-    private unsafe void PrepareDora(VulkanLoraAdapter lora)
+    internal unsafe void PrepareDora(VulkanLoraAdapter lora)
     {
         foreach (string site in new[] { LoraAdapter.EmbedTokensSite, LoraAdapter.LmHeadSite })
         {
@@ -190,6 +190,10 @@ internal sealed class VulkanModelSiteLora : IDisposable
         }
     }
 
+    /// <summary>The prepared F16 <c>g</c> buffer of <paramref name="site"/> (after <see cref="PrepareDora"/>), or null when the site has no magnitude.</summary>
+    internal VulkanDevice.Buffer? GBuffer(VulkanLoraAdapter lora, string site)
+        => _g.TryGetValue(site, out var e) && ReferenceEquals(e.Lora, lora) ? e.G : null;
+
     private unsafe void EnsureScale()
     {
         if (_scalePipeline is not null) return;
@@ -207,7 +211,7 @@ internal sealed class VulkanModelSiteLora : IDisposable
     }
 
     /// <summary>Records <c>y[r, c] *= g[c]</c> over <paramref name="rows"/> x <paramref name="cols"/> F32 for <paramref name="site"/>'s DoRA scale (after the delta, in the same command buffer). A site without a magnitude records nothing.</summary>
-    private unsafe void ApplyG(nint cmdBuf, VulkanLoraAdapter lora, string site, VulkanDevice.Buffer y, int rows, int cols)
+    internal unsafe void ApplyG(nint cmdBuf, VulkanLoraAdapter lora, string site, VulkanDevice.Buffer y, int rows, int cols)
     {
         if (!HasMagnitude(lora, site) || Mutant == ModelSiteLoraMutant.DoraDropG || rows <= 0) return;
         var g = _g.TryGetValue(site, out var e) && ReferenceEquals(e.Lora, lora) ? e.G : throw new InvalidOperationException("The DoRA scale was not prepared (VulkanModelSiteLora.Prepare).");
