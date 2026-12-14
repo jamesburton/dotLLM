@@ -70,6 +70,8 @@ public static unsafe class ModelSiteLora
         if (mutant == SiteMutant.DropEmbedding) return;
         if (mutant == SiteMutant.EmbeddingIgnoreScale) scale = 1f;
         if (mutant == SiteMutant.WrongTokenRow) token = (token + 1) % w.InputDim;
+        if (w.WeightDType == LoraWeightDType.Q8_0 && w.InputDim % 32 != 0)
+            throw new LoraNotSupportedException($"The embedding LoRA's Q8_0 down factor needs a vocabulary that is a multiple of 32 (each rank row is a whole number of Q8_0 blocks); this one has {w.InputDim}.");
         float[] coefBuf = ArrayPool<float>.Shared.Rent(rank);
         float[] aBuf = ArrayPool<float>.Shared.Rent(rank);
         try

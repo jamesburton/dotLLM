@@ -3675,7 +3675,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
 
         // LM-head LoRA (#2173): an ordinary linear delta over the final-normed rows, added to the raw logits BEFORE the Granite divisor and the Gemma soft-cap (llama.cpp applies
         // build_lora_mm(output) before both). Not the tied embedding: only a site that targets lm_head reaches here.
-        LoraProjection.Apply(_currentAdapter, LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite, hidden, logits, seqLen, Config.HiddenSize, vocabSize, _threadPool);
+        ModelSiteLora.ApplyHead(_currentAdapter, hidden, logits, seqLen, Config.HiddenSize, vocabSize, _threadPool);   // (the shared seam: the mutant harness covers this host too)
 
         // Optional Gemma 2/3 final-logit soft-cap (z' = cap * tanh(z / cap)).
         // Fires when Config.FinalLogitSoftcap is non-null and positive. Uses
@@ -3906,7 +3906,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
             for (int i = 0; i < requests.Count; i++)
             {
                 if (requests[i].Adapter is not { } headAdapter) continue;
-                LoraProjection.Apply(headAdapter, LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite,
+                ModelSiteLora.ApplyHead(headAdapter,
                     hidden + (long)outOffsets[i] * hiddenSize, logitsPtr + (long)outOffsets[i] * vocabSize, LogitRows(requests[i]), hiddenSize, vocabSize, _threadPool);
             }
 
