@@ -240,65 +240,125 @@ public sealed unsafe class VulkanInkling2ModelSiteLoraTests : IDisposable
     private static readonly Site EmbD = Emb.WithMagnitude(V, H, 101), HeadD = Head.WithMagnitude(V, H, 102);
 
     public static IEnumerable<object[]> DoraArms() =>
-        new[] { Inkling2ActFormat.F32, Inkling2ActFormat.F16, Inkling2ActFormat.Bf16 }.SelectMany(a => new[] { "embedding", "head", "both" }.Select(w => new object[] { a, w }));
-
-    private static (Site? E, Site? H) DoraOf(string which, bool zero = false)
-    {
-        Site? e = which != "head" ? EmbD : null, h = which != "embedding" ? HeadD : null;
-        if (zero) { e = e is null ? null : e with { Scale = 0f }; h = h is null ? null : h with { Scale = 0f }; }
-        return (e, h);
-    }
+        new[] { Inkling2ActFormat.F32, Inkling2ActFormat.F16, Inkling2ActFormat.Bf16 }.Select(a => new object[] { a });
 
     private static LoraAdapter DoraAdapter(Site? e, Site? h) => ToAdapter("i2-dora", 5, 7.5f, new[] { e, h }.Where(x => x is not null).Select(x => x!).ToArray());
 
-    /// <summary>g before token_embd_norm (embedding) and before the soft-cap (head), against a merged-DoRA GGUF; the Q8_0 base table is quantised in both arms.</summary>
-    [SkippableTheory]
-    [MemberData(nameof(DoraArms))]
-    public void Dora_MatchesTheMergedDoraModel(Inkling2ActFormat act, string which)
+    /// <summary>
+    /// Host oracle for the embedding trace: <c>RMSNorm(g (.) (E + s dW)) * gamma</c> with E the Q8_0 round trip of the written table and g = m / ||E + s dW|| per hidden column (the vocab axis), F16-rounded as
+    /// stored. (A merged Q8_0 GGUF cannot carry it: re-quantising <c>g (.) (E + dW)</c> moves each 32-block's scale, which a plain merge does not.)
+    /// </summary>
+    private static float[] ExpectedEmbed(Rig rig, Site site, bool dropG = false, bool shiftG = false)
     {
-        var (e, h) = DoraOf(which);
-        using var ad = DoraAdapter(e, h);
-        var hook = Build(act);
-        var merged = Build(act, mergeEmb: e is not null, mergeHead: h is not null, embSite: e, headSite: h);
-        var b = Go(hook.M, null); var hk = Go(hook.M, ad); var m = Go(merged.M, null);
-        float err = Worst(hk.Logits, m.Logits), effect = Worst(hk.Logits, b.Logits);
-        Console.WriteLine($"DoRA {which} [{act}]: hook vs merged {err:E3}, effect {effect:E3}, ratio {err / effect:E2}");
-        Assert.True(effect > 0.05f, $"fixture too weak: effect {effect:E2}");
-        Assert.True(err <= (act == Inkling2ActFormat.F32 ? 0.05f : 0.15f) * effect, $"DoRA {which} [{act}]: hook vs merged {err:E3} (effect {effect:E3})");
+        using var file = GgufFile.Open(rig.Path);
+        var d = file.TensorsByName["token_embd.weight"]; var table = new float[V * H]; Dequantize.ToFloat32(file.TensorDataPointer(d), table.Length, d.QuantizationType, table);
+        float[] gamma = rig.Fx.Tensors["token_embd_norm.weight"].Data, delta = site.MergedTable(V, H);
+        var g = new double[H];
+        for (int c = 0; c < H; c++)
+        {
+            double n = 0; for (int t = 0; t < V; t++) { double w = table[t * H + c] + delta[t * H + c]; n += w * w; }
+            g[c] = (float)(Half)(float)(site.Mag![c] / Math.Sqrt(n));
+        }
+        var rows = new float[Prompt.Length * H];
+        for (int t = 0; t < Prompt.Length; t++)
+        {
+            var v = new double[H];
+            for (int c = 0; c < H; c++) v[c] = (table[Prompt[t] * H + c] + delta[Prompt[t] * H + c]) * (dropG ? 1.0 : g[shiftG ? (c + 1) % H : c]);
+            double inv = 1.0 / Math.Sqrt(v.Sum(x => x * x) / H + 1e-6);
+            for (int c = 0; c < H; c++) rows[t * H + c] = (float)(v[c] * inv * gamma[c]);
+        }
+        return rows;
     }
 
-    /// <summary>peft: DoRA at scale 0 still rescales (g = m / ||W||), it is not the base path.</summary>
+    /// <summary>Embedding DoRA: the embed residual equals the host RMSNorm(g (.) (E + s dW)) * gamma (g BEFORE token_embd_norm), and differs from the no-g and the plain-LoRA rows.</summary>
     [SkippableTheory]
-    [InlineData("embedding")]
-    [InlineData("head")]
-    public void Dora_AtScaleZero_StillRescales_NotTheBasePath(string which)
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Dora_Embedding_MatchesTheHostComputedRows(bool scaleZero)
     {
-        var (e, h) = DoraOf(which, zero: true);
-        using var ad = DoraAdapter(e, h);
-        var hook = Build(Inkling2ActFormat.F32);
-        var merged = Build(Inkling2ActFormat.F32, mergeEmb: e is not null, mergeHead: h is not null, embSite: e, headSite: h);
-        var b = Go(hook.M, null); var hk = Go(hook.M, ad); var m = Go(merged.M, null);
-        float err = Worst(hk.Logits, m.Logits), effect = Worst(hk.Logits, b.Logits);
-        Console.WriteLine($"DoRA scale 0 {which}: hook vs merged {err:E3}, effect over base {effect:E3}");
-        Assert.True(effect > 0.05f, $"a scale-0 DoRA site must still rescale: effect {effect:E2}");
-        Assert.True(err <= 0.05f * effect, $"scale-0 DoRA {which}: {err:E3} (effect {effect:E3})");
+        var e = scaleZero ? EmbD with { Scale = 0f } : EmbD;
+        using var ad = DoraAdapter(e, null);
+        var rig = Build(Inkling2ActFormat.F32);
+        var b = Go(rig.M, null); var h = Go(rig.M, ad);
+        float[] want = ExpectedEmbed(rig, e), noG = ExpectedEmbed(rig, e, dropG: true);
+        float err = Worst(h.Embed, want), noGGap = Worst(noG, want), effect = Worst(h.Embed, b.Embed);
+        Console.WriteLine($"DoRA embedding (scale0={scaleZero}): residual vs host {err:E3}; the no-g rows differ by {noGGap:E3}; effect over base {effect:E3}");
+        Assert.True(effect > 0.05f);
+        Assert.True(err <= 5e-3f, $"embed rows {err:E3}");
+        Assert.True(noGGap > 20f * err, "the fixture cannot tell DoRA from plain LoRA");
+        Assert.True(rig.M.ModelSiteApplied.Embedding > 0);
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(DoraArms))]
+    public void Dora_Embedding_AllActivationArms_TrackTheHostRows(Inkling2ActFormat act)
+    {
+        using var ad = DoraAdapter(EmbD, null);
+        var rig = Build(act);
+        var h = Go(rig.M, ad);
+        float[] want = ExpectedEmbed(rig, EmbD);
+        float err = Worst(h.Embed, want), peak = want.Max(MathF.Abs);
+        Console.WriteLine($"DoRA embedding [{act}]: residual vs host {err:E3} (peak {peak:E2})");
+        Assert.True(err <= (act == Inkling2ActFormat.F32 ? 5e-3f : 2e-2f * Math.Max(1f, peak)), $"embed rows [{act}] {err:E3}");
+    }
+
+    /// <summary>The head DoRA against a merged-DoRA GGUF (the head table is only scaled per row, so the Q8_0 re-quantisation of the merge is exact up to rounding), every arm, scale non-zero and zero.</summary>
+    [SkippableTheory]
+    [MemberData(nameof(DoraArms))]
+    public void Dora_Head_MatchesTheMergedDoraModel(Inkling2ActFormat act)
+    {
+        foreach (bool zero in new[] { false, true })
+        {
+            var h = zero ? HeadD with { Scale = 0f } : HeadD;
+            using var ad = DoraAdapter(null, h);
+            var hook = Build(act);
+            var merged = Build(act, mergeHead: true, headSite: h);
+            var b = Go(hook.M, null); var hk = Go(hook.M, ad); var m = Go(merged.M, null);
+            float err = Worst(hk.Logits, m.Logits), effect = Worst(hk.Logits, b.Logits);
+            Console.WriteLine($"DoRA head [{act}] scale0={zero}: hook vs merged {err:E3}, effect {effect:E3}, ratio {err / effect:E2}");
+            Assert.True(effect > 0.05f, $"fixture too weak: effect {effect:E2}");
+            Assert.True(err <= (act == Inkling2ActFormat.F32 ? 0.05f : 0.15f) * effect, $"DoRA head [{act}] scale0={zero}: {err:E3} (effect {effect:E3})");
+        }
+    }
+
+    [SkippableFact]
+    public void Dora_BothSites_RunTogether_AndEachSiteKeepsItsOwnG()
+    {
+        using var ad = DoraAdapter(EmbD, HeadD);
+        using var embOnly = DoraAdapter(EmbD, null);
+        var rig = Build(Inkling2ActFormat.F32);
+        var both = Go(rig.M, ad); var e = Go(rig.M, embOnly);
+        Assert.All(both.Logits, v => Assert.True(float.IsFinite(v)));
+        Assert.True(Worst(both.Embed, e.Embed) <= 1e-6f, "the head's DoRA must not change the embedding rows");
+        Assert.True(Worst(both.Logits, e.Logits) > 0.05f, "the head's DoRA must move the logits");
     }
 
     public static IEnumerable<object[]> DoraMutantCases() => ModelSiteLoraVkHarness.DoraMutantCases();
 
     [SkippableTheory]
     [MemberData(nameof(DoraMutantCases))]
-    public void DoraMutant_BreaksTheMergedDoraOracle(string mutantName, string which)
+    public void DoraMutant_BreaksTheOracle(string mutantName, string which)
     {
-        var (e, h) = DoraOf(which);
-        using var ad = DoraAdapter(e, h);
-        var hook = Build(Inkling2ActFormat.F32);
-        var merged = Build(Inkling2ActFormat.F32, mergeEmb: e is not null, mergeHead: h is not null, embSite: e, headSite: h);
-        var m = Go(merged.M, null); var b = Go(hook.M, null); var good = Go(hook.M, ad);
-        var bad = Go(hook.M, ad, Enum.Parse<ModelSiteLoraMutant>(mutantName));
-        float effect = Worst(good.Logits, b.Logits), okErr = Worst(good.Logits, m.Logits), badErr = Worst(bad.Logits, m.Logits);
-        Console.WriteLine($"DoRA {which} {mutantName}: real {okErr:E3}, mutant {badErr:E3}, effect {effect:E3}");
-        Assert.True(badErr > 4f * okErr && badErr > 0.25f * effect, $"{mutantName}: not noticed (real {okErr:E3}, mutant {badErr:E3}, effect {effect:E3})");
+        var mutant = Enum.Parse<ModelSiteLoraMutant>(mutantName);
+        var rig = Build(Inkling2ActFormat.F32);
+        if (which == "embedding")
+        {
+            using var ad = DoraAdapter(EmbD, null);
+            var good = Go(rig.M, ad); var bad = Go(rig.M, ad, mutant);
+            float[] want = ExpectedEmbed(rig, EmbD);
+            float okErr = Worst(good.Embed, want), badErr = Worst(bad.Embed, want);
+            Console.WriteLine($"DoRA embedding {mutantName}: real {okErr:E3}, mutant {badErr:E3}");
+            Assert.True(badErr > 20f * Math.Max(okErr, 1e-4f), $"{mutantName}: not noticed (real {okErr:E3}, mutant {badErr:E3})");
+        }
+        else
+        {
+            using var ad = DoraAdapter(null, HeadD);
+            var merged = Build(Inkling2ActFormat.F32, mergeHead: true, headSite: HeadD);
+            var m = Go(merged.M, null); var b = Go(rig.M, null); var good = Go(rig.M, ad); var bad = Go(rig.M, ad, mutant);
+            float effect = Worst(good.Logits, b.Logits), okErr = Worst(good.Logits, m.Logits), badErr = Worst(bad.Logits, m.Logits);
+            Console.WriteLine($"DoRA head {mutantName}: real {okErr:E3}, mutant {badErr:E3}, effect {effect:E3}");
+            Assert.True(badErr > 4f * okErr && badErr > 0.25f * effect, $"{mutantName}: not noticed (real {okErr:E3}, mutant {badErr:E3}, effect {effect:E3})");
+        }
     }
 
     [SkippableFact]
