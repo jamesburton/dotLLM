@@ -1,5 +1,8 @@
 // Olala token embedding gather + L2 normalisation (normalize_embeddings_ngpt, #1983): res[t, :] = unit(E[ids[t], :]).
 // The table is read in place (Q8_0 or BF16), one 256-thread workgroup per token; the sum of squares is F32.
+// EMB_LORA (#2333, embedding-site LoRA): res[t, :] = unit(E[ids[t], :] + dscale * A B[:, dids[t]]). The delta joins the table row BEFORE the L2 normalisation (the normalisation is part of
+//   the embedding lookup, so this is exactly a merged table E + delta). A is [H, rank] (out x rank), B [rank, vstride] with alpha / rank folded in; fmt 0 F16, 1 BF16, 2 F32. dids is the
+//   token ids the delta gathers (== ids; a separate binding so a test seam can shift them), vstride == vocab (a test seam can break it), dscale == 1 (a test seam can double it).
 #include "olala_common.glsl"
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -8,10 +11,31 @@ layout(set = 0, binding = 0, std430) readonly  buffer BufE   { uint table[]; };
 layout(set = 0, binding = 1, std430) readonly  buffer BufIds { uint ids[]; };
 layout(set = 0, binding = 2, std430) writeonly buffer BufY   { ACT_T yout[]; };
 
+#ifdef EMB_LORA
+layout(set = 0, binding = 3, std430) readonly buffer BufA   { uint aw[]; };
+layout(set = 0, binding = 4, std430) readonly buffer BufB   { uint bw[]; };
+layout(set = 0, binding = 5, std430) readonly buffer BufDId { uint dids[]; };
+layout(push_constant) uniform PushConstants {
+    uint H;
+    uint vocab;
+    uint rank;
+    uint fmt;
+    uint vstride;
+    float dscale;
+} pc;
+
+float loadFactor(bool fromA, uint e) {
+    if (pc.fmt == 2u) return uintBitsToFloat(fromA ? aw[e] : bw[e]);
+    uint w = fromA ? aw[e >> 1u] : bw[e >> 1u];
+    if (pc.fmt == 0u) { vec2 h = unpackHalf2x16(w); return (e & 1u) == 0u ? h.x : h.y; }
+    return (e & 1u) == 0u ? bf16Lo(w) : bf16Hi(w);
+}
+#else
 layout(push_constant) uniform PushConstants {
     uint H;
     uint vocab;
 } pc;
+#endif
 
 uint readU16(uint idx16) {
     uint w = table[idx16 >> 1u];
@@ -32,14 +56,28 @@ float elem(uint id, uint k) {
 #endif
 }
 
+#ifdef EMB_LORA
+float elemL(uint id, uint did, uint k) {
+    float acc = 0.0;
+    for (uint r = 0u; r < pc.rank; ++r) acc = fma(loadFactor(true, k * pc.rank + r), loadFactor(false, r * pc.vstride + did), acc);
+    return elem(id, k) + pc.dscale * acc;
+}
+#endif
+
 shared float red[256];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint t = gl_WorkGroupID.x;
     uint id = min(ids[t], pc.vocab - 1u);
+#ifdef EMB_LORA
+    uint did = min(dids[t], pc.vocab - 1u);
+#define EV(k) elemL(id, did, k)
+#else
+#define EV(k) elem(id, k)
+#endif
     float ss = 0.0;
-    for (uint k = tid; k < pc.H; k += 256u) { float v = elem(id, k); ss = fma(v, v, ss); }
+    for (uint k = tid; k < pc.H; k += 256u) { float v = EV(k); ss = fma(v, v, ss); }
     red[tid] = ss;
     barrier();
     for (uint s = 128u; s > 0u; s >>= 1u) {
@@ -47,5 +85,5 @@ void main() {
         barrier();
     }
     float inv = 1.0 / max(sqrt(red[0]), 1e-12);
-    for (uint k = tid; k < pc.H; k += 256u) yout[t * pc.H + k] = fToAct(elem(id, k) * inv);
+    for (uint k = tid; k < pc.H; k += 256u) yout[t * pc.H + k] = fToAct(EV(k) * inv);
 }

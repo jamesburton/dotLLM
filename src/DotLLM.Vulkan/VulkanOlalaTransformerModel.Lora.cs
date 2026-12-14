@@ -313,7 +313,6 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
     /// <summary>Proof hooks (#2333): chunks whose embedding delta / head delta were recorded.</summary>
     internal (long Embedding, long Head) ModelSiteApplied => (_msEmbedding, _msHead);
     private long _msEmbedding, _msHead;
-    private OlalaKernel? _msGather;
     private VulkanDevice.Buffer? _msTokens;
 
     /// <summary>The device factors of an active model site (<c>embed_tokens</c> / <c>lm_head</c>); null when the adapter has none, or its own scale is 0.</summary>
@@ -327,15 +326,16 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
     }
 
     /// <summary>
-    /// Embedding site (#2333): a column gather of the down factor into the F32 tmp, then <c>_res += A tmp</c> (the same stage-2 kernel as every dense site, F32 tmp), recorded right after the
-    /// base embedding gather and before layer 0. Olala has no embedding scale, so the delta joins the stored BF16 residual (one extra rounding of it, like every dense site's stage 2).
+    /// Embedding site (#2333): the embedding gather with the delta joined to the table row BEFORE Olala's L2 normalisation (<c>normalize_embeddings_ngpt</c> is part of the lookup, so the result
+    /// equals a merged table <c>unit(E + delta)</c>; a delta added to the normalised row would not). Returns false (the plain gather runs) when the adapter has no live embedding site.
+    /// One dispatch: <c>res[t] = unit(E[id] + A B[:, id])</c>, the delta computed in F32 per element straight from the factors (no tmp, no scratch row).
     /// </summary>
-    private void RecordEmbeddingLora(ReadOnlySpan<int> ids)
+    private bool RecordEmbeddingWithLora(ReadOnlySpan<int> ids)
     {
-        if (ModelSiteMutant == ModelSiteLoraMutant.DropEmbedding) return;
-        if (ModelSiteBuffers(LoraAdapter.EmbedTokensSite, _vocab, _hidden) is not { } w) return;
+        if (ModelSiteMutant == ModelSiteLoraMutant.DropEmbedding) return false;
+        if (ModelSiteBuffers(LoraAdapter.EmbedTokensSite, _vocab, _hidden) is not { } w) return false;
         int Tc = ids.Length;
-        var tok = _ids;
+        var dids = _ids;
         if (ModelSiteMutant == ModelSiteLoraMutant.EmbeddingTokenPlusOne)
         {
             _msTokens ??= _device.Allocate((long)_chunk * sizeof(int));
@@ -343,16 +343,14 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
             for (int i = 0; i < Tc; i++) shifted[i] = (ids[i] + 1) % _vocab;
             _device.Upload(MemoryMarshal.AsBytes(shifted.AsSpan()), _msTokens);
             KernelSupport.HostToComputeBarrier(_cmd);
-            tok = _msTokens;
+            dids = _msTokens;
         }
-        _msGather ??= new OlalaKernel(_device, _spvDir, "lora_embed_gather", 3, 4);
-        uint stride = ModelSiteMutant == ModelSiteLoraMutant.EmbeddingWrongStride ? (uint)w.Rank : (uint)_vocab;
-        for (int rep = ModelSiteMutant == ModelSiteLoraMutant.EmbeddingDoubled ? 2 : 1; rep > 0; rep--)
-        {
-            Run(_msGather, 1u << 2, [stride, (uint)w.Rank, (uint)Tc, (uint)LoraFmt], (uint)(((long)Tc * w.Rank + 63) / 64), 1, 1, tok, w.B, _loraTmp!);
-            LoraStage2(w.A, _res, w.Rank, Tc, _hidden, 0, 0, forceTmpF32: true);
-        }
+        uint vstride = ModelSiteMutant == ModelSiteLoraMutant.EmbeddingWrongStride ? (uint)w.Rank : (uint)_vocab;
+        float dscale = ModelSiteMutant == ModelSiteLoraMutant.EmbeddingDoubled ? 2f : 1f;
+        var k = Kernel("embl", "olala_embed_lora_" + Wt(_embed.Qt), 6, 6);
+        Run(k, 1u << 2, [(uint)_hidden, (uint)_vocab, (uint)w.Rank, (uint)LoraFmt, vstride, F(dscale)], (uint)Tc, 1, 1, _embed.Buf, _ids, _res, w.A, w.B, dids);
         _msEmbedding++;
+        return true;
     }
 
     /// <summary>
@@ -413,7 +411,6 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
         _loraStaged?.Dispose(); _loraStaged = null;
         _loraTmp?.Dispose(); _loraTmp = null;
         _loraOnes?.Dispose(); _loraOnes = null;
-        _msGather?.Dispose(); _msGather = null;
         _msTokens?.Dispose(); _msTokens = null;
         foreach (var b in _loraWrongSlots.Values) b.Dispose();
         _loraWrongSlots.Clear();

@@ -597,10 +597,12 @@ public sealed unsafe partial class VulkanOlalaTransformerModel : IModel
         _pendingW.Clear(); _pendingR.Clear();
         _spT0 = System.Diagnostics.Stopwatch.GetTimestamp();
 
-        var embK = Kernel("emb", "olala_embed_" + Wt(_embed.Qt), 3, 2);
-        Run(embK, 1u << 2, [(uint)_hidden, (uint)_vocab], (uint)Tc, 1, 1, _embed.Buf, _ids, _res);
+        if (!RecordEmbeddingWithLora(ids))   // #2333: the embed_tokens site joins the table rows inside the gather, before the L2 normalisation
+        {
+            var embK = Kernel("emb", "olala_embed_" + Wt(_embed.Qt), 3, 2);
+            Run(embK, 1u << 2, [(uint)_hidden, (uint)_vocab], (uint)Tc, 1, 1, _embed.Buf, _ids, _res);
+        }
         Sp("embed");
-        RecordEmbeddingLora(ids);   // #2333: the embed_tokens site, onto the base rows before layer 0
         TraceBuf("embed", _res, Tc, _hidden);
 
         foreach (var l in _layers)

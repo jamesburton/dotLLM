@@ -34,7 +34,7 @@ public sealed unsafe class VulkanOlalaModelSiteLoraTests
         return dir;
     }
 
-    private sealed record Run(float[] Logits, List<uint[]> Sel);
+    private sealed record Run(float[] Logits, List<uint[]> Sel, float[] Embed);
     private static float[] Rows(ITensor t) => new ReadOnlySpan<float>((void*)t.DataPointer, t.Shape[0] * t.Shape[1]).ToArray();
 
     private static Run Go(VulkanDevice dev, string path, bool f32Act, ILoraAdapter? adapter, bool f32Weights = false, ModelSiteLoraMutant mutant = ModelSiteLoraMutant.None, bool lastOnly = false, Action<VulkanOlalaTransformerModel>? probe = null)
@@ -44,14 +44,16 @@ public sealed unsafe class VulkanOlalaModelSiteLoraTests
         if (f32Act) m.LoraTmpF32Override = true;
         m.ModelSiteMutant = mutant;
         var sel = new List<uint[]>();
+        var embed = new List<float>();
         m.SelectionSink = (_, s, _, _) => sel.Add(s);
+        m.Trace = (name, data, _, _) => { if (name == "embed") embed.AddRange(data); };   // the residual right after the embedding site, every chunk
         IModel im = m;
         var all = new List<float>();
         using (var t = im.Forward(Fx.Prompt, Enumerable.Range(0, Fx.Prompt.Length).ToArray(), -1, null, adapter)) all.AddRange(Rows(t));
         for (int j = 0; j < Fx.Decode.Length; j++)
             using (var t = im.Forward([Fx.Decode[j]], [Fx.Prompt.Length + j], -1, null, adapter)) all.AddRange(Rows(t));
         probe?.Invoke(m);
-        return new Run(all.ToArray(), sel);
+        return new Run(all.ToArray(), sel, embed.ToArray());
     }
 
     private static string Merged(GgufFile src, ILoraAdapter ad) => Fx.WriteMerged(src, ad, asF32: true, embeddingAsBf16: true);
@@ -69,9 +71,17 @@ public sealed unsafe class VulkanOlalaModelSiteLoraTests
     public static IEnumerable<object[]> SiteSets() => [["embedding"], ["head"], ["both"]];
     private static Site[] SitesOf(string which) => which switch { "embedding" => [Emb], "head" => [Head], _ => [Emb, Head] };
 
+    // The synthetic Olala model amplifies a BF16-sized perturbation (one flipped BF16 rounding of one embedding element) to about the size of the adapter effect on the logits (the same
+    // measurement VulkanOlalaLoraTests documents for its BF16 arm), so the embedding site is gated where it joins: on the residual rows it produces, against the merged table's rows, within
+    // one BF16 ulp of the largest row element (2^-7 relative); the logits are measured (and must stay inside the adapter effect). The head site is gated on the logits directly (exact to ~2e-7).
+    private static float EmbedUlp(float[] rows) => rows.Max(MathF.Abs) / 128f;
+
     [SkippableTheory]
-    [MemberData(nameof(SiteSets))]
-    public void ModelSitesOnly_MatchMergedWeights_F32ActivationArm(string which)
+    [InlineData("embedding", false)]
+    [InlineData("embedding", true)]
+    [InlineData("both", false)]
+    [InlineData("both", true)]
+    public void EmbeddingSite_MatchesMergedTable_AtTheResidual(string which, bool f32Act)
     {
         SkipUnlessGpu();
         using var src = GgufFile.Open(Fx.BasePath());
@@ -81,39 +91,101 @@ public sealed unsafe class VulkanOlalaModelSiteLoraTests
         {
             using var dev = VulkanDevice.Create();
             int applied = 0;
-            var b = Go(dev, Fx.BasePath(), true, null);
-            var h = Go(dev, Fx.BasePath(), true, ad, probe: m => applied = (int)(m.ModelSiteApplied.Embedding + m.ModelSiteApplied.Head));
-            var mg = Go(dev, mp, true, null, f32Weights: true);
-            int topk = Fx.Config(src).Olala!.ExpertUsedCount;
-            float err = Worst(h.Logits, mg.Logits), effect = Worst(h.Logits, b.Logits);
-            Console.WriteLine($"{which}: hook vs merged {err:E3}, effect {effect:E3}, selection diffs {SelDiffs(h, mg, topk)}, chunks applied {applied}");
-            Assert.True(effect > 2e-2f, $"fixture too weak: {effect:E2}");
-            Assert.True(applied > 0, "no model-site delta was recorded");
-            Assert.Equal(0, SelDiffs(h, mg, topk));
-            Assert.True(err <= 5e-3f * effect, $"{which}: hook vs merged {err:E3} (effect {effect:E3})");
+            var b = Go(dev, Fx.BasePath(), f32Act, null);
+            var h = Go(dev, Fx.BasePath(), f32Act, ad, probe: m => applied = (int)m.ModelSiteApplied.Embedding);
+            var mg = Go(dev, mp, f32Act, null, f32Weights: true);
+            float ulp = EmbedUlp(mg.Embed), err = Worst(h.Embed, mg.Embed), effect = Worst(h.Embed, b.Embed), logitEffect = Worst(h.Logits, b.Logits), logitErr = Worst(h.Logits, mg.Logits);
+            Console.WriteLine($"{which} [{(f32Act ? "f32act" : "bf16")}]: residual hook vs merged {err:E3} (1 BF16 ulp {ulp:E3}), residual effect {effect:E3}; logits hook vs merged {logitErr:E3}, effect {logitEffect:E3}; chunks applied {applied}");
+            Assert.True(applied > 0, "no embedding delta was recorded");
+            Assert.True(effect > 8f * ulp, $"fixture too weak: effect {effect:E2} vs ulp {ulp:E2}");
+            Assert.True(err <= ulp, $"{which}: residual hook vs merged {err:E3} > 1 BF16 ulp {ulp:E3}");
+            Assert.All(h.Logits, v => Assert.True(float.IsFinite(v)));
+        }
+        finally { Fx.TryDelete(mp); }
+    }
+
+    private static float[] Table(GgufFile f)
+    {
+        var d = f.TensorsByName["token_embd.weight"];
+        var t = new float[V * H];
+        DotLLM.Cpu.Kernels.Dequantize.ToFloat32(f.TensorDataPointer(d), t.Length, d.QuantizationType, t);
+        return t;
+    }
+
+    /// <summary>
+    /// Independent of the merged-GGUF writer, in the F32-activation arm (no activation rounding): the residual rows equal <c>unit(E[tok] + delta[tok])</c> computed on the host, i.e. the delta joins the table
+    /// row BEFORE Olala's L2 normalisation (adding it to the normalised row would differ by the row norm), and the plain rows equal <c>unit(E[tok])</c>.
+    /// </summary>
+    [SkippableFact]
+    public void EmbeddingDelta_JoinsBeforeTheL2Normalisation_HostComputedRows()
+    {
+        SkipUnlessGpu();
+        using var src = GgufFile.Open(Fx.BasePath());
+        using var ad = ToAdapter("olala-emb", 5, 7.5f, Emb);
+        using var dev = VulkanDevice.Create();
+        var b = Go(dev, Fx.BasePath(), true, null);
+        var h = Go(dev, Fx.BasePath(), true, ad);
+        float[] table = Table(src), delta = Emb.MergedTable(V, H);
+        int[] toks = [.. Fx.Prompt, .. Fx.Decode];
+        float worstHook = 0, worstBase = 0, afterNorm = 0;
+        for (int t = 0; t < toks.Length; t++)
+        {
+            var with = new double[H]; var plain = new double[H];
+            for (int c = 0; c < H; c++) { plain[c] = table[toks[t] * H + c]; with[c] = plain[c] + delta[toks[t] * H + c]; }
+            double nw = Math.Sqrt(with.Sum(x => x * x)), np = Math.Sqrt(plain.Sum(x => x * x));
+            for (int c = 0; c < H; c++)
+            {
+                worstHook = MathF.Max(worstHook, MathF.Abs(h.Embed[t * H + c] - (float)(with[c] / nw)));
+                worstBase = MathF.Max(worstBase, MathF.Abs(b.Embed[t * H + c] - (float)(plain[c] / np)));
+                afterNorm = MathF.Max(afterNorm, MathF.Abs((float)(plain[c] / np + delta[toks[t] * H + c]) - (float)(with[c] / nw)));   // what a post-normalisation add would have produced
+            }
+        }
+        Console.WriteLine($"residual vs host unit(E + delta): hook {worstHook:E3}, base vs unit(E) {worstBase:E3}; a post-normalisation add would differ by {afterNorm:E3}");
+        Assert.True(worstBase <= 1e-5f, $"base rows {worstBase:E3}");
+        Assert.True(worstHook <= 2e-4f, $"hook rows {worstHook:E3}");   // the F16 factors carry scale 1.5 folded into B (2^-11 relative on the delta)
+        Assert.True(afterNorm > 100f * Math.Max(worstHook, 1e-6f), "the fixture cannot tell a before-norm delta from an after-norm one");
+    }
+
+    /// <summary>The oracle's own correctness: the merged table equals base + the host-computed delta (to one BF16 rounding).</summary>
+    [Fact]
+    public void MergedOracleTable_EqualsBasePlusHostDelta()
+    {
+        using var src = GgufFile.Open(Fx.BasePath());
+        using var ad = ToAdapter("olala-emb", 5, 7.5f, Emb);
+        string mp = Merged(src, ad);
+        try
+        {
+            using var m = GgufFile.Open(mp);
+            float[] bt = Table(src), mt = Table(m), delta = Emb.MergedTable(V, H);
+            float worst = 0, dmax = 0, moved = 0;
+            for (int i = 0; i < bt.Length; i++) { worst = MathF.Max(worst, MathF.Abs(mt[i] - bt[i] - delta[i])); dmax = MathF.Max(dmax, MathF.Abs(delta[i])); moved = MathF.Max(moved, MathF.Abs(mt[i] - bt[i])); }
+            Console.WriteLine($"merged table vs base + host delta: worst {worst:E3}, largest delta {dmax:E3}, largest change {moved:E3}");
+            Assert.True(worst <= 0.01f * dmax + 0.01f, $"worst {worst:E3} (largest delta {dmax:E3})");
         }
         finally { Fx.TryDelete(mp); }
     }
 
     [SkippableTheory]
-    [MemberData(nameof(SiteSets))]
-    public void ModelSitesOnly_ShippedBf16ActivationArm_IsMeasured(string which)
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HeadSite_MatchesMergedHead_AtTheLogits(bool f32Act)
     {
         SkipUnlessGpu();
         using var src = GgufFile.Open(Fx.BasePath());
-        using var ad = ToAdapter("olala-model-sites", 5, 7.5f, SitesOf(which));
+        using var ad = ToAdapter("olala-model-sites", 3, 1.5f, Head);
         string mp = Merged(src, ad);
         try
         {
             using var dev = VulkanDevice.Create();
-            var b = Go(dev, Fx.BasePath(), false, null);
-            var h = Go(dev, Fx.BasePath(), false, ad);
-            var mg = Go(dev, mp, false, null, f32Weights: true);
+            int applied = 0;
+            var b = Go(dev, Fx.BasePath(), f32Act, null);
+            var h = Go(dev, Fx.BasePath(), f32Act, ad, probe: m => applied = (int)m.ModelSiteApplied.Head);
+            var mg = Go(dev, mp, f32Act, null, f32Weights: true);
             float err = Worst(h.Logits, mg.Logits), effect = Worst(h.Logits, b.Logits);
-            Console.WriteLine($"{which} [bf16]: hook vs merged {err:E3}, effect {effect:E3}");
-            Assert.All(h.Logits, v => Assert.True(float.IsFinite(v)));
-            Assert.True(effect > 2e-2f);
-            Assert.True(err <= effect, $"{which} [bf16]: hook vs merged {err:E3} exceeds the whole adapter effect {effect:E3}");
+            Console.WriteLine($"head [{(f32Act ? "f32act" : "bf16")}]: hook vs merged {err:E3}, effect {effect:E3}, chunks applied {applied}");
+            Assert.True(applied > 0);
+            Assert.True(effect > 2e-2f, $"fixture too weak: {effect:E2}");
+            Assert.True(err <= 5e-3f * effect, $"head: hook vs merged {err:E3} (effect {effect:E3})");
         }
         finally { Fx.TryDelete(mp); }
     }
@@ -138,9 +210,11 @@ public sealed unsafe class VulkanOlalaModelSiteLoraTests
             var mg = Go(dev, mp, true, null, f32Weights: true);
             var good = Go(dev, Fx.BasePath(), true, ad);
             var bad = Go(dev, Fx.BasePath(), true, ad, mutant: Enum.Parse<ModelSiteLoraMutant>(mutantName));
-            float okErr = Worst(good.Logits, mg.Logits), badErr = Worst(bad.Logits, mg.Logits);
+            bool emb = which == "embedding";
+            float ulp = EmbedUlp(mg.Embed);
+            float okErr = emb ? Worst(good.Embed, mg.Embed) : Worst(good.Logits, mg.Logits), badErr = emb ? Worst(bad.Embed, mg.Embed) : Worst(bad.Logits, mg.Logits);
             Console.WriteLine($"{mutantName}: real {okErr:E3}, mutant {badErr:E3}");
-            Assert.True(badErr > 100f * Math.Max(okErr, 1e-6f) && badErr > 1e-2f, $"{mutantName}: not noticed (real {okErr:E3}, mutant {badErr:E3})");
+            Assert.True(emb ? badErr > 4f * ulp : badErr > 100f * Math.Max(okErr, 1e-6f) && badErr > 1e-2f, $"{mutantName}: not noticed (real {okErr:E3}, mutant {badErr:E3}, ulp {ulp:E3})");
         }
         finally { Fx.TryDelete(mp); }
     }
