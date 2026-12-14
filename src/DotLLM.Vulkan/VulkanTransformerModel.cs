@@ -87,6 +87,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
         if (_loraAdmitted is not null && _loraAdmitted.TryGetValue(adapter, out _)) { _loraValidated = adapter; return; }
+        LoraModelSites.Require(adapter, nameof(VulkanTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2333: embed_tokens / lm_head applied below; a DoRA magnitude on them is refused by site name
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanTransformerModel));   // #2171
         if (_mlaAbsorbed && MlaLoraHeadTmpBf16Override is null) _ = MlaTmpEnvBf16;   // a bad DOTLLM_LORA_TMP fails here (ArgumentException), not mid-forward (#2221)
         if (_weights is null) return;   // not constructed (reflection): class-level capability only
@@ -106,6 +107,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         List<string>? bad = null;
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: the embedding / LM-head sites belong to no layer (admitted by LoraModelSites.Require above)
             string? why = region != LoraRegion.Any ? (IsGemma4Backbone
                     ? "region-scoped (diffusion encoder / decoder) entries have no Vulkan hook: the delta would need a per-row-range split of every site; the CPU model applies them"
                     : "region-scoped entries are not supported")
@@ -4519,6 +4521,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         int seqLen = tokenIds.Length;
         if (seqLen == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
         EnsureLoraForwardScratch(vkLora, seqLen);
+        if (VulkanModelSiteLora.AnyActive(vkLora)) ModelSite.Prepare(vkLora, seqLen);   // #2333: the model sites' own F32 tmp, sized before anything is recorded
         // The LoRA delta kernels' descriptor caches hold DescriptorSetCache.Capacity sets and never evict (an overflow throws MID-forward); one adapter's sites fit (admission checks it),
         // the sets of a previous adapter are dead weight, so switching adapters starts from empty caches (~4 cached adapters used to overflow them).
         if (!ReferenceEquals(_loraCachesFor, adapter) || uploadsChanged)
@@ -4565,6 +4568,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (LoraScale.IsZero(adapter)) return;   // #2131: the forward runs the base path for it; nothing to upload
         var vkLora = _loraCache.GetOrAdd(adapter, ChooseLoraFactorFormat(adapter), LoraSiteContract, keep);   // the forward's own key (#2215, #2159): one upload
         EnsureLoraForwardScratch(vkLora, rows);
+        if (VulkanModelSiteLora.AnyActive(vkLora)) ModelSite.Prepare(vkLora, rows);   // #2333
     }
 
     private IReadOnlySet<ILoraAdapter>? _loraPinned;   // the windows of the batch PrepareAdapter last prepared (#2143); null outside a batch
@@ -5384,6 +5388,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         {
             RecordEmbeddingGather(cmdBuf, tokenIds);
             BarrierAfterEmbeddingGather(cmdBuf);
+            // #2333: the embed_tokens LoRA delta joins the gathered base rows BEFORE the Gemma embedding scale (PEFT: the scale multiplies the adapted lookup).
+            if (_currentLora is not null && ModelSiteMutantOrder != ModelSiteLoraMutantOrder.EmbeddingAfterScale)
+                ModelSite.ApplyEmbedding(cmdBuf, _currentLora, tokenIds, _state.HiddenState, Config.VocabSize, hiddenSize);
         }
 
         // Gemma sqrt(hidden) embedding scaling — multiply the gathered
@@ -5397,6 +5404,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 embScaleValue);
             BarrierComputeToCompute(cmdBuf);
         }
+        if (_currentLora is not null && !seedFromHidden && ModelSiteMutantOrder == ModelSiteLoraMutantOrder.EmbeddingAfterScale)
+            ModelSite.ApplyEmbedding(cmdBuf, _currentLora, tokenIds, _state.HiddenState, Config.VocabSize, hiddenSize);   // mutant only: delta after the embedding scale
 
         // DiffusionGemma region embedding: the canvas rows [P, seqLen) get an
         // EXTRA weight-less rms_norm (no scale) — the zero-self-conditioning path
@@ -6158,6 +6167,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         RecordMatmul(cmdBuf, _weights.OutputWeight, _weights.OutputDeviceQuantType,
             _state.NormOutput, _state.Logits,
             _weights.OutputOutputDim, _weights.OutputInputDim, seqLen: 1);
+        if (_currentLora is not null) ModelSite.ApplyHead(cmdBuf, _currentLora, _state.NormOutput, _state.Logits, 1, hiddenSize, vocabSize);   // #2333: lm_head delta on the RAW logits (the soft-cap runs on the host after the download)
 
         // 4. COMPUTE→HOST barrier for the vocab-row download that follows, submit, wait.
         DpStamp(cmdBuf, DpCatLmHead);
@@ -6443,6 +6453,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         RecordMatmul(cmdBuf, _weights.OutputWeight, _weights.OutputDeviceQuantType,
             _state.NormOutput, logitsBuf,
             _weights.OutputOutputDim, _weights.OutputInputDim, seqLen: seqLen);
+        if (_currentLora is not null) ModelSite.ApplyHead(cmdBuf, _currentLora, _state.NormOutput, logitsBuf, seqLen, hiddenSize, vocabSize);   // #2333: every row of the all-row head
 
         KernelSupport.ComputeToHostBarrier(cmdBuf);
         _submit.SubmitAndWait();
@@ -11252,6 +11263,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _weights.Dispose();
 
         _loraDeltaGemvFused?.Dispose();
+        _modelSite?.Dispose();
         DisposeLoraW16Kernels();
         _moeSigmoidGatedAdd?.Dispose();
         _moeBroadcast?.Dispose();

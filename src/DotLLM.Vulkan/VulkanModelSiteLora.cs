@@ -1,0 +1,260 @@
+using System.Runtime.InteropServices;
+using DotLLM.Core.Lora;
+using DotLLM.Vulkan.Interop;
+using DotLLM.Vulkan.Kernels;
+
+namespace DotLLM.Vulkan;
+
+/// <summary>Deliberately wrong model-site LoRA applications that prove the tests can fail (CLAUDE.md "Prove the Test Can Fail"). Test-only; <c>None</c> in production.</summary>
+internal enum ModelSiteLoraMutant
+{
+    /// <summary>The real behaviour.</summary>
+    None,
+    /// <summary>The embedding delta is not applied.</summary>
+    DropEmbedding,
+    /// <summary>The LM-head delta is not applied.</summary>
+    DropHead,
+    /// <summary>The embedding gather reads the column of token <c>(id + 1) % vocab</c>.</summary>
+    EmbeddingTokenPlusOne,
+    /// <summary>The embedding gather uses the wrong stride (<c>r * rank + tok</c>, the row-major reading of the factor instead of the column gather).</summary>
+    EmbeddingWrongStride,
+    /// <summary>The embedding delta is applied twice (a scale of 2).</summary>
+    EmbeddingDoubled,
+    /// <summary>The head delta is applied twice (a scale of 2).</summary>
+    HeadDoubled,
+}
+
+/// <summary>Order mutants of a host whose embedding is scaled (Gemma): where the embedding delta joins. Test-only.</summary>
+internal enum ModelSiteLoraMutantOrder { None, EmbeddingAfterScale }
+
+/// <summary>
+/// The two MODEL-level LoRA sites on Vulkan (embedding lookup and LM head, #2333): one helper every host with an F32 residual stream and F32 logits shares, so the
+/// semantics are written once. Pure device work over the factors <see cref="VulkanLoraAdapter"/> already staged under <see cref="LoraAdapter.ModelLayerIndex"/> (the uploader
+/// stages every enumerated entry; <c>alpha / rank</c> is folded into B at upload, the factor format is the host's).
+/// </summary>
+/// <remarks>
+/// <para><b>Embedding</b>: <c>hidden[t] += A * B[:, token_t]</c>. Stage 1 is the column gather <c>lora_embed_gather</c> (an exact copy of the factor into an F32 tmp,
+/// never the BF16 tmp of the linear sites); stage 2 is the existing <c>lora_delta_gemv_fused_*</c> A stage (F32 accumulate, in place on the residual stream). The caller records
+/// it right after the base gather and BEFORE any embedding scale. Nothing is merged: no vocab-wide copy exists.</para>
+/// <para><b>Head</b>: <c>logits += A (B x)</c> on the final-normed rows, recorded right after the base head matmul and before any host-side soft-cap / divisor; the existing fused
+/// two-dispatch delta with an F32 tmp. Any rank: the tmp is <c>[rows, rank]</c> and both stages loop over the rank.</para>
+/// <para><b>Scratch</b>: this helper owns its F32 tmp (<c>rows x max site rank x 4 B</c>), grown by <see cref="Prepare"/> BEFORE recording starts (a growth during recording would free a
+/// buffer already named by recorded commands), admitted against free device memory like every other LoRA allocation. It never inflates the hosts' shared <c>LoraDelta</c> scratch.</para>
+/// <para><b>Scale 0</b> (a site's own effective scale) records nothing for that site: the output is bit-identical to the base forward.</para>
+/// </remarks>
+internal sealed class VulkanModelSiteLora : IDisposable
+{
+    private readonly VulkanDevice _device;
+    private readonly string _spvDir;
+    private readonly Dictionary<int, LoraDeltaGemvFusedF32Kernel> _kernels = new();   // by factor format, F32 tmp
+    private VulkanModule? _gatherModule;
+    private ComputePipeline? _gatherPipeline;
+    private nint _gatherPool;
+    private DescriptorSetCache? _gatherCache;
+    private VulkanDevice.Buffer? _tmp;
+    private long _tmpBytes;
+    private VulkanDevice.Buffer? _tokens;
+    private long _tokensBytes;
+    private (nint Hidden, nint X, nint Y, nint Tmp, nint Tok, VulkanLoraAdapter? Lora) _seen;
+    private bool _disposed;
+
+    /// <summary>Test seam (mutants); never set in production.</summary>
+    internal ModelSiteLoraMutant Mutant { get; set; }
+
+    /// <summary>Delta dispatch chains recorded (embedding + head), a proof hook: a site that silently did not run shows as a short count.</summary>
+    internal long AppliedEmbedding { get; private set; }
+
+    /// <inheritdoc cref="AppliedEmbedding"/>
+    internal long AppliedHead { get; private set; }
+
+    /// <summary>Creates the helper for <paramref name="device"/>; kernels are created lazily from <paramref name="spvDir"/>.</summary>
+    public VulkanModelSiteLora(VulkanDevice device, string spvDir)
+    {
+        _device = device ?? throw new ArgumentNullException(nameof(device));
+        _spvDir = spvDir ?? throw new ArgumentNullException(nameof(spvDir));
+    }
+
+    /// <summary>The staged embedding site of <paramref name="lora"/> whose own scale is non-zero, or null.</summary>
+    internal static VulkanLoraAdapter.LayerBuffers? ActiveEmbedding(VulkanLoraAdapter? lora) => Active(lora, LoraAdapter.EmbedTokensSite);
+
+    /// <summary>The staged LM-head site of <paramref name="lora"/> whose own scale is non-zero, or null.</summary>
+    internal static VulkanLoraAdapter.LayerBuffers? ActiveHead(VulkanLoraAdapter? lora) => Active(lora, LoraAdapter.LmHeadSite);
+
+    private static VulkanLoraAdapter.LayerBuffers? Active(VulkanLoraAdapter? lora, string site)
+    {
+        if (lora is null || !lora.Has(LoraAdapter.ModelLayerIndex, site)) return null;
+        var w = lora.Source.GetLayerWeights(LoraAdapter.ModelLayerIndex, site);
+        if (w is { } lw && lora.Source.ScaleFor(in lw) == 0f) return null;   // this site's own scale is zero: nothing to add (bit-identical to base)
+        return lora.Get(LoraAdapter.ModelLayerIndex, site);
+    }
+
+    /// <summary>True when <paramref name="lora"/> stages a model-level site that adds something (a host's "no layer sites, run the base" shortcut must not fire for it).</summary>
+    internal static bool AnyActive(VulkanLoraAdapter? lora) => ActiveEmbedding(lora) is not null || ActiveHead(lora) is not null;
+
+    /// <summary>
+    /// Sizes the helper's tmp for <paramref name="rows"/> rows of <paramref name="lora"/>'s model sites (embedding rows and head rows both fit in <c>rows</c>). Call BEFORE recording starts:
+    /// growth allocates the new buffer before releasing the old one and is admitted against free device memory (a typed admission exception).
+    /// </summary>
+    public void Prepare(VulkanLoraAdapter lora, int rows)
+    {
+        ArgumentNullException.ThrowIfNull(lora);
+        if (rows <= 0) throw new ArgumentOutOfRangeException(nameof(rows));
+        int rank = 0;
+        if (ActiveEmbedding(lora) is { } e) rank = Math.Max(rank, e.Rank);
+        if (ActiveHead(lora) is { } h) rank = Math.Max(rank, h.Rank);
+        if (rank == 0) return;
+        long need = (long)rows * rank * sizeof(float);
+        if (_tmp is null || _tmpBytes < need)
+        {
+            VulkanLoraAdmission.EnsureFits(_device, $"model-site LoRA stage-1 scratch ({rows} rows x rank {rank})", need);
+            var grown = _device.AllocateDeviceLocal(need);
+            _tmp?.Dispose();
+            _tmp = grown;
+            _tmpBytes = need;
+            InvalidateDescriptorCaches();
+        }
+    }
+
+    /// <summary>Drops every cached descriptor set (a buffer a set names was reallocated or freed).</summary>
+    public void InvalidateDescriptorCaches()
+    {
+        foreach (var k in _kernels.Values) k.InvalidateDescriptorCache();
+        _gatherCache?.Reset();
+        _seen = default;
+    }
+
+    private void NoteBindings(VulkanLoraAdapter lora, nint hidden, nint x, nint y, nint tok)
+    {
+        // A recycled VkBuffer handle value must not hit a stale cached set: reset whenever any buffer this helper binds is not the one the cache was filled under.
+        var now = (hidden, x, y, _tmp?.Handle ?? 0, tok, lora);
+        if (!ReferenceEquals(_seen.Lora, lora) || (hidden != 0 && _seen.Hidden != 0 && _seen.Hidden != hidden) || (x != 0 && _seen.X != 0 && _seen.X != x)
+            || (y != 0 && _seen.Y != 0 && _seen.Y != y) || _seen.Tmp != now.Item4 && _seen.Tmp != 0)
+        {
+            foreach (var k in _kernels.Values) k.InvalidateDescriptorCache();
+            _gatherCache?.Reset();
+            _seen = default;
+        }
+        _seen = (hidden != 0 ? hidden : _seen.Hidden, x != 0 ? x : _seen.X, y != 0 ? y : _seen.Y, now.Item4, tok != 0 ? tok : _seen.Tok, lora);
+    }
+
+    private LoraDeltaGemvFusedF32Kernel Kernel(VulkanLoraAdapter.FactorFormat f)
+    {
+        int key = (int)f;
+        if (_kernels.TryGetValue(key, out var k)) return k;
+        k = LoraDeltaGemvFusedF32Kernel.Create(_device, _spvDir, key, tmpBf16: false);   // F32 tmp always: the gather is an exact copy and the head tmp is small
+        _kernels[key] = k;
+        return k;
+    }
+
+    private unsafe void EnsureGather()
+    {
+        if (_gatherPipeline is not null) return;
+        string path = Path.Combine(_spvDir, "lora_embed_gather.spv");
+        if (!File.Exists(path))
+            throw new FileNotFoundException($"Vulkan SPIR-V not found: {path}. Rebuild the project (glslc compiles native/vulkan/shaders/lora_embed_gather.comp).");
+        _gatherModule = VulkanModule.LoadFromFile(_device, path);
+        Span<VkDescriptorBinding> b = stackalloc VkDescriptorBinding[3];
+        b[0] = new VkDescriptorBinding(0); b[1] = new VkDescriptorBinding(1); b[2] = new VkDescriptorBinding(2);
+        _gatherPipeline = _gatherModule.CreateComputePipeline("main", b, pushConstantBytes: 4 * sizeof(uint));
+        _gatherPool = KernelSupport.CreateDescriptorPool(_device, buffersPerSet: 3);
+        _gatherCache = new DescriptorSetCache(_device, _gatherPool, _gatherPipeline, buffersPerSet: 3);
+    }
+
+    /// <summary>
+    /// Records the embedding delta for <paramref name="tokenIds"/> onto the first <c>tokenIds.Length</c> rows of the F32 residual stream <paramref name="hidden"/>: call it right after the
+    /// base gather (and its barrier) and BEFORE any embedding scale. Returns false (records nothing) when the adapter has no active embedding site.
+    /// </summary>
+    /// <param name="cmdBuf">Command buffer being recorded.</param>
+    /// <param name="lora">The staged adapter.</param>
+    /// <param name="tokenIds">The token ids of the rows (already range-checked by the host).</param>
+    /// <param name="hidden">F32 <c>[rows, hidden]</c> residual stream holding the base embedding rows.</param>
+    /// <param name="vocab">Vocabulary size of the base model.</param>
+    /// <param name="hiddenSize">Hidden size of the base model.</param>
+    public unsafe bool ApplyEmbedding(nint cmdBuf, VulkanLoraAdapter lora, ReadOnlySpan<int> tokenIds, VulkanDevice.Buffer hidden, int vocab, int hiddenSize)
+    {
+        if (Mutant == ModelSiteLoraMutant.DropEmbedding) return false;
+        if (ActiveEmbedding(lora) is not { } w) return false;
+        if (w.InputDim != vocab || w.OutputDim != hiddenSize)
+            throw new InvalidOperationException($"LoRA adapter '{lora.Source.Name}' embed_tokens factors {w.InputDim}x{w.OutputDim} do not match the embedding table {vocab}x{hiddenSize}.");
+        int rows = tokenIds.Length;
+        if (rows == 0) return false;
+        EnsureGather();
+        long tokBytes = (long)rows * sizeof(int);
+        if (_tokens is null || _tokensBytes < tokBytes)
+        {
+            _tokens?.Dispose();
+            _tokens = _device.Allocate(Math.Max(tokBytes, 256));
+            _tokensBytes = Math.Max(tokBytes, 256);
+            _seen = default;
+        }
+        if (Mutant == ModelSiteLoraMutant.EmbeddingTokenPlusOne)
+        {
+            var shifted = new int[rows];
+            for (int i = 0; i < rows; i++) shifted[i] = (tokenIds[i] + 1) % vocab;
+            _device.Upload(MemoryMarshal.AsBytes(shifted.AsSpan()), _tokens);
+        }
+        else _device.Upload(MemoryMarshal.AsBytes(tokenIds), _tokens);
+        var tmp = _tmp;
+        if (tmp is null || tmp.Size < (long)rows * w.Rank * sizeof(float))
+            throw new InvalidOperationException("The model-site LoRA scratch was not prepared (VulkanModelSiteLora.Prepare) for this many rows.");
+        NoteBindings(lora, hidden.Handle, 0, 0, _tokens.Handle);
+
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);   // the base gather wrote the residual rows this delta accumulates onto
+        Span<nint> bufs = stackalloc nint[3] { _tokens.Handle, w.B.Handle, tmp.Handle };
+        Span<uint> pc = stackalloc uint[4];
+        for (int rep = Mutant == ModelSiteLoraMutant.EmbeddingDoubled ? 2 : 1; rep > 0; rep--)
+        {
+            nint set = _gatherCache!.GetOrCreate(bufs);
+            VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, _gatherPipeline!.Pipeline);
+            VulkanApi.vkCmdBindDescriptorSets(cmdBuf, VkPipelineBindPoint.Compute, _gatherPipeline.Layout, 0, 1, set, 0, 0);
+            uint strideVocab = Mutant == ModelSiteLoraMutant.EmbeddingWrongStride ? (uint)w.Rank : (uint)vocab;
+            pc[0] = strideVocab; pc[1] = (uint)w.Rank; pc[2] = (uint)rows; pc[3] = lora.Format == VulkanLoraAdapter.FactorFormat.F32 ? 2u : (uint)lora.Format;
+            fixed (uint* p = pc)
+                VulkanApi.vkCmdPushConstants(cmdBuf, _gatherPipeline.Layout, VkShaderStageFlags.Compute, 0, 4 * sizeof(uint), (nint)p);
+            VulkanApi.vkCmdDispatch(cmdBuf, (uint)(((long)rows * w.Rank + 63) / 64), 1, 1);
+            if (_device.ActiveHazards is null) KernelSupport.ComputeToComputeBarrier(cmdBuf);
+            Kernel(lora.Format).RecordStageA(cmdBuf, tmp, w.A, hidden, rows, hiddenSize, w.Rank);
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        }
+        AppliedEmbedding++;
+        return true;
+    }
+
+    /// <summary>
+    /// Records <c>y += A (B x)</c> for the LM-head site on <paramref name="rows"/> final-normed F32 rows <paramref name="x"/> into the F32 logits <paramref name="y"/> (<c>[rows, vocab]</c>), right after the
+    /// base head matmul and before any soft-cap / divisor. Returns false (records nothing) when the adapter has no active head site.
+    /// </summary>
+    public bool ApplyHead(nint cmdBuf, VulkanLoraAdapter lora, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int rows, int hiddenSize, int vocab)
+    {
+        if (Mutant == ModelSiteLoraMutant.DropHead) return false;
+        if (ActiveHead(lora) is not { } w) return false;
+        if (w.InputDim != hiddenSize || w.OutputDim != vocab)
+            throw new InvalidOperationException($"LoRA adapter '{lora.Source.Name}' lm_head factors {w.InputDim}x{w.OutputDim} do not match the head {hiddenSize}x{vocab}.");
+        var tmp = _tmp;
+        if (tmp is null || tmp.Size < (long)rows * w.Rank * sizeof(float))
+            throw new InvalidOperationException("The model-site LoRA scratch was not prepared (VulkanModelSiteLora.Prepare) for this many rows.");
+        NoteBindings(lora, 0, x.Handle, y.Handle, 0);
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);   // the base head wrote y; the normed rows x are final
+        for (int rep = Mutant == ModelSiteLoraMutant.HeadDoubled ? 2 : 1; rep > 0; rep--)
+        {
+            Kernel(lora.Format).Record(cmdBuf, x, w.B, w.A, y, tmp, seqLen: rows, inputDim: hiddenSize, outputDim: vocab, rank: w.Rank);
+            KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        }
+        AppliedHead++;
+        return true;
+    }
+
+    /// <inheritdoc/>
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        foreach (var k in _kernels.Values) k.Dispose();
+        _kernels.Clear();
+        if (_gatherPool != 0) VulkanApi.vkDestroyDescriptorPool(_device.Handle, _gatherPool, 0);
+        _gatherPipeline?.Dispose();
+        _gatherModule?.Dispose();
+        _tmp?.Dispose();
+        _tokens?.Dispose();
+    }
+}

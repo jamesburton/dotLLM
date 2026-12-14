@@ -209,7 +209,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
                 {
                     var lb = UploadOne(device, staging, w, adapter.RankFor(in w), TestDropScale ? 1f : adapter.ScaleFor(in w), format);   // this site's own rank and scale (#2172)
                     layers[(layer, proj)] = lb;
-                    if (lb.OutputDim > maxOutputDim) maxOutputDim = lb.OutputDim;
+                    if (layer != LoraAdapter.ModelLayerIndex && lb.OutputDim > maxOutputDim) maxOutputDim = lb.OutputDim;   // model sites (vocab-wide) never size the shared per-layer delta scratch (#2333): VulkanModelSiteLora owns theirs
                 }
                 foreach (var ((layer, kind), list) in groups)
                     packed[(layer, kind)] = PackGroup(device, staging, layer, kind, list, adapter, format, maxRange);
@@ -717,11 +717,14 @@ internal sealed class VulkanLoraAdapter : IDisposable
         return _layers.TryGetValue((layerIndex, projName), out var lb) ? lb : null;
     }
 
+    /// <summary>Largest per-site rank over every uploaded layer entry (model sites excluded: they size their own scratch), 0 when there is none.</summary>
+    public int MaxLayerSiteRank { get { int m = 0; foreach (var (key, lb) in _layers) if (key.Layer != LoraAdapter.ModelLayerIndex && lb.Rank > m) m = lb.Rank; return m; } }
+
     /// <summary>Largest output dim over every uploaded entry except <paramref name="projName"/> (0 when there is none).</summary>
     public int MaxOutputDimExcept(string projName)
     {
         int m = 0;
-        foreach (var (key, lb) in _layers) if (key.Proj != projName && lb.OutputDim > m) m = lb.OutputDim;
+        foreach (var (key, lb) in _layers) if (key.Proj != projName && key.Layer != LoraAdapter.ModelLayerIndex && lb.OutputDim > m) m = lb.OutputDim;   // model sites excluded (#2333)
         return m;
     }
 

@@ -101,8 +101,23 @@ public sealed partial class VulkanTransformerModel
         }
     }
 
+    private VulkanModelSiteLora? _modelSite;
+
+    /// <summary>The embedding / LM-head LoRA helper (#2333), created on first use (zero cost without an adapter).</summary>
+    private VulkanModelSiteLora ModelSite => _modelSite ??= new VulkanModelSiteLora(_device, _loraSpvDir ?? throw new InvalidOperationException("The SPIR-V directory of this model is unknown."));
+
+    /// <summary>Test seam: the model-site mutant of this host's helper (creates it).</summary>
+    internal ModelSiteLoraMutant ModelSiteMutant { get => ModelSite.Mutant; set => ModelSite.Mutant = value; }
+
+    /// <summary>Test seam: where the embedding delta joins relative to the Gemma embedding scale (mutant <see cref="ModelSiteLoraMutantOrder.EmbeddingAfterScale"/>).</summary>
+    internal ModelSiteLoraMutantOrder ModelSiteMutantOrder { get; set; }
+
+    /// <summary>Embedding / head delta dispatch chains recorded (proof hooks).</summary>
+    internal (long Embedding, long Head) ModelSiteApplied => (_modelSite?.AppliedEmbedding ?? 0, _modelSite?.AppliedHead ?? 0);
+
     private void InvalidateLoraW16Caches()
     {
+        _modelSite?.InvalidateDescriptorCaches();
         foreach (var k in _loraW16Kernels) k?.InvalidateDescriptorCache();
     }
 
