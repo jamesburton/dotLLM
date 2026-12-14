@@ -851,6 +851,47 @@ extern "C" __global__ void __launch_bounds__(LORA_BLOCK) olala_lora_a_apply(
         }
 }
 
+// Model-level sites (#2332): the embedding LoRA's column gather tmp[t, r] = B[r, token_t] (exact F16 -> F32 copy; an out-of-range id writes zeros; mutant 1 = token + 1,
+// 2 = row-major read, 0 in production) feeds olala_lora_a_apply on the stored activations (tmpMode 0); the LM-head delta reads the stored activations through
+// olala_lora_b_reduce and adds into the F32 logits here.
+extern "C" __global__ void __launch_bounds__(LORA_BLOCK) olala_lora_embed_gather(
+    const int* __restrict__ tokenIds, const __half* __restrict__ B, float* __restrict__ tmp, int vocab, int rank, int rows, int mutant)
+{
+    const int t = blockIdx.y;
+    if (t >= rows) return;
+    int tok = tokenIds[t];
+    if (mutant == 1) tok += 1;
+    const bool ok = tok >= 0 && tok < vocab;
+    for (int r = blockIdx.x * LORA_BLOCK + threadIdx.x; r < rank; r += gridDim.x * LORA_BLOCK)
+    {
+        float v = 0.0f;
+        if (ok) v = __half2float(mutant == 2 ? B[(size_t)tok * rank + r] : B[(size_t)r * vocab + tok]);
+        tmp[(size_t)t * rank + r] = v;
+    }
+}
+
+// y[t, m] += scale * sum_r A[m, r] tmp[t, r] into F32 rows (the logits). grid (ceil(outDim / LORA_BLOCK), ceil(rows / LORA_ROWS)).
+extern "C" __global__ void __launch_bounds__(LORA_BLOCK) olala_lora_a_apply_f32y(
+    const void* __restrict__ tmp, const __half* __restrict__ A, float* __restrict__ y, int outDim, int rank, int rows, float scale, int tmpMode)
+{
+    const int m = blockIdx.x * LORA_BLOCK + threadIdx.x, t0 = blockIdx.y * LORA_ROWS;
+    if (m >= outDim) return;
+    const __half* a = A + (size_t)m * rank;
+    float acc[LORA_ROWS];
+#pragma unroll
+    for (int j = 0; j < LORA_ROWS; j++) acc[j] = 0.0f;
+    for (int r = 0; r < rank; r++)
+    {
+        const float av = __half2float(a[r]);
+#pragma unroll
+        for (int j = 0; j < LORA_ROWS; j++)
+            if (t0 + j < rows) acc[j] += av * ldTmp(tmp, (size_t)(t0 + j) * rank + r, tmpMode);
+    }
+#pragma unroll
+    for (int j = 0; j < LORA_ROWS; j++)
+        if (t0 + j < rows) y[(size_t)(t0 + j) * outDim + m] += scale * acc[j];
+}
+
 // Routed experts: per-expert factor pointer tables (device arrays of 64-bit pointers, 0 = that expert is not adapted).
 // Stage 1: tmp[a, r] = sum_k B_e[r, k] x[row(a), k], a = token * K + slot, e = idx[a]. xPerSlot 0: row(a) = a / K (the up input), 1: row(a) = a (the down input).
 // grid (rank, T * K), block LORA_BLOCK. An unadapted expert writes zeros so stage 2 is always well defined.

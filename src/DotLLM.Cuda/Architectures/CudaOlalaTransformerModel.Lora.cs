@@ -27,6 +27,14 @@ internal enum CudaOlalaLoraMutant
     SharedUpReluBeforeDelta,
     /// <summary>The sequence-state ownership binding is not checked (the guard-removed control of the cross-adapter refusal test).</summary>
     NoOwnershipGuard,
+    /// <summary>The embedding delta is not applied (#2332).</summary>
+    SkipEmbedding,
+    /// <summary>The LM-head delta is not applied (#2332).</summary>
+    SkipHead,
+    /// <summary>The embedding gathers the column of token + 1 (#2332).</summary>
+    EmbeddingWrongToken,
+    /// <summary>The embedding reads its down factor row-major (#2332).</summary>
+    EmbeddingRowMajor,
 }
 
 /// <summary>
@@ -90,7 +98,9 @@ public sealed unsafe partial class CudaOlalaTransformerModel
     {
         ArgumentNullException.ThrowIfNull(adapter);
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        OlalaLoraSites.Validate(adapter, nameof(CudaOlalaTransformerModel), Config);
+        // #2332: the embedding / LM-head sites are admitted once by LoraModelSites.Require and applied below; the per-layer contract sees the layer sites only.
+        LoraModelSites.Require(adapter, nameof(CudaOlalaTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);
+        OlalaLoraSites.Validate(new LayerWindowLoraAdapter(adapter, 0, Config.NumLayers), nameof(CudaOlalaTransformerModel), Config);
         _loraValidated = adapter;
     }
 
@@ -258,6 +268,42 @@ public sealed unsafe partial class CudaOlalaTransformerModel
         for (int p = 0; p < passes; p++)
             _k.LoraDelta(x, b, a, tmp, y, rows, inDim, outDim, rank, scale, mode, relu2, _stream.Handle, LoraRankA(rank));
         return true;
+    }
+
+    /// <summary>
+    /// The embedding LoRA on the stored activations (#2332): the F32 column gather of the down factor, then stage 2 on the BF16 (or F32 control) rows, before anything else touches them.
+    /// A no-op without the site or at scale 0.
+    /// </summary>
+    private void ApplyModelEmbedding(nint idDev, nint res, int rows)
+    {
+        if (!LoraActive || LoraMutant == CudaOlalaLoraMutant.SkipEmbedding) return;
+        if (!_loraWeights!.TryGet(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite, out nint a, out nint b, out int vocab, out int hidden, out int rank, out float scale)) return;
+        scale = SiteScale(scale);
+        if (scale == 0f) return;
+        nint tmp = Scratch("lora_model_tmp", Math.Max(4L, (long)rows * rank * sizeof(float)));
+        int gm = LoraMutant == CudaOlalaLoraMutant.EmbeddingWrongToken ? 1 : LoraMutant == CudaOlalaLoraMutant.EmbeddingRowMajor ? 2 : 0;
+        int passes = LoraMutant == CudaOlalaLoraMutant.ApplyTwice ? 2 : 1;
+        for (int p = 0; p < passes; p++)
+        {
+            _k.LoraEmbedGather(idDev, b, tmp, vocab, rank, rows, _stream.Handle, gm);
+            _k.LoraApplyStage2(tmp, a, res, rows, hidden, rank, scale, tmpMode: 0, _stream.Handle);
+        }
+    }
+
+    /// <summary>The LM-head LoRA on the raw logits (#2332): stage 1 over the stored final-normed rows, stage 2 into the F32 logits. A no-op without the site or at scale 0.</summary>
+    private void ApplyModelHead(nint headIn, nint logits, int rows)
+    {
+        if (!LoraActive || LoraMutant == CudaOlalaLoraMutant.SkipHead) return;
+        if (!_loraWeights!.TryGet(LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite, out nint a, out nint b, out int hidden, out int vocab, out int rank, out float scale)) return;
+        scale = SiteScale(scale);
+        if (scale == 0f) return;
+        nint tmp = Scratch("lora_model_tmp", Math.Max(4L, (long)rows * rank * sizeof(float)));
+        int passes = LoraMutant == CudaOlalaLoraMutant.ApplyTwice ? 2 : 1;
+        for (int p = 0; p < passes; p++)
+        {
+            _k.LoraStage1(headIn, b, tmp, rows, hidden, rank, tmpMode: 0, _stream.Handle);
+            _k.LoraApplyStage2F32(tmp, a, logits, rows, vocab, LoraRankA(rank), scale, tmpMode: 0, _stream.Handle);
+        }
     }
 
     private ExpertTables? LoraExpertTables(int layer)

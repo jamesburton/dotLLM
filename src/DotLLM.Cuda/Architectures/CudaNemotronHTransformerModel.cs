@@ -931,6 +931,8 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
 
         fixed (float* p = hostRows)
         {
+            // #2332: the embedding LoRA on the host rows (this host embeds on the CPU and uploads), the shared CPU reference; a null / zero-scale adapter is a no-op
+            if (_nemLora is { } embLora) DotLLM.Models.Architectures.ModelSiteLora.AddEmbeddingRows(embLora.Source, tokenIds, p, hiddenSize);
             CopyHtoD(hiddenDevice, (nint)p, (long)hostRows.Length * sizeof(float));
         }
     }
@@ -1247,6 +1249,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
 
         GemmLmHead(_outputDevice, _outputQt, _state.HiddenState, _state.Logits,
              _outputOutputDim, _outputInputDim, seqLen);
+        if (_nemLora is { } headLora) _modelSite!.ApplyHead(headLora.Weights, _state.HiddenState, _state.Logits, f16: false, seqLen, streamH);   // #2332: LM-head LoRA on the raw logits
 
         // cuMemcpyDtoH_v2 does not implicitly wait for this model's non-default _stream —
         // synchronize first (mirrors CudaQwen3HybridDenseTransformerModel's identical D2H tail).

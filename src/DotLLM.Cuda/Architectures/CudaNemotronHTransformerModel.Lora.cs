@@ -26,6 +26,7 @@ namespace DotLLM.Cuda.Architectures;
 /// </summary>
 public sealed unsafe partial class CudaNemotronHTransformerModel
 {
+    private CudaModelSiteLora? _modelSite;   // #2332: LM-head LoRA (factors: the hook's (ModelLayerIndex, lm_head) entry); the embedding delta is added to the host rows
     private CudaMoeLoraHook? _nemLora;          // the active adapter's hook during a forward
     private CudaMoeLoraHook? _nemLoraStaged;    // cached staging of the last adapter
     private ILoraAdapter? _nemLoraValidated;
@@ -219,7 +220,9 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
     {
         LoraDora.RequireNone(adapter, nameof(CudaNemotronHTransformerModel));   // #2171: first, so even an unbuilt host refuses DoRA by name
         if (ReferenceEquals(adapter, _nemLoraValidated)) return;
-        NemotronHLora.Validate(adapter, nameof(CudaNemotronHTransformerModel), _layers.Length, LoraSiteShape);
+        // #2332: the embedding / LM-head sites are admitted once by LoraModelSites.Require (embedding applied on the host rows, head by CudaModelSiteLora); the per-layer contract sees the layer sites only.
+        LoraModelSites.Require(adapter, nameof(CudaNemotronHTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);
+        NemotronHLora.Validate(new LayerWindowLoraAdapter(adapter, 0, _layers.Length), nameof(CudaNemotronHTransformerModel), _layers.Length, LoraSiteShape);
         _nemLoraValidated = adapter;
     }
 
@@ -290,6 +293,9 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
         }
         _nemLoraStaged.TmpBf16Override = LoraTmpBf16Override;
         _nemLoraStaged.Mutation = LoraMutation;
+        _modelSite ??= new CudaModelSiteLora(_kernels);
+        _modelSite.RequireKernels(nameof(CudaNemotronHTransformerModel), f16Activations: false);
+        _modelSite.EnsureScratch(adapter, tokens);   // #2332: LM-head stage-1 scratch, admitted before the forward
         // Pre-sized BEFORE the forward (#2140 review): nothing is admitted or allocated mid-forward, after earlier layers advanced the state.
         var (tokenRows, slots) = LoraRows(tokens);
         _nemLoraStaged.ReserveTmp((int)Math.Max(tokenRows, slots));
@@ -305,8 +311,13 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
         if (_nemLora is { } hook) hook.ApplySite(_kernels, _stream.Handle, proj, x, y, rows);
     }
 
+    /// <summary>Test seam: the embedding / LM-head LoRA applier (mutants, launch count).</summary>
+    internal CudaModelSiteLora? ModelSiteLoraForTest => _modelSite;
+
     private void DisposeNemLora()
     {
+        _modelSite?.Dispose();
+        _modelSite = null;
         FreeLoraExpertScratch();
         _nemLoraStaged?.Dispose();
         _nemLoraStaged = null;

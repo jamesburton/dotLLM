@@ -434,6 +434,7 @@ public sealed unsafe partial class CudaOlalaTransformerModel : IModel
         nint res = Scratch("res", c * H * act), mix = Scratch("mix", c * H * act);
 
         _k.Embed(_embedKind, _embed, H, idDev, res, c, s);
+        ApplyModelEmbedding(idDev, res, c);   // #2332: embedding LoRA on the stored rows (no-op without an adapter)
         if (posBase == 0) Trace?.Invoke("embed", res, c, H);
         foreach (var b in _blocks)
         {
@@ -452,6 +453,7 @@ public sealed unsafe partial class CudaOlalaTransformerModel : IModel
             nint logits = Scratch("logits", (long)logitRows * _vocab * 4);
             nint headIn = res + (nint)((long)(c - logitRows) * H * act);
             _k.Gemv(_output.Kind, _output.Ptr, H, _vocab, headIn, logits, logitRows, outF32: true, epi: 0, aux: 0, s);
+            ApplyModelHead(headIn, logits, logitRows);   // #2332: LM-head LoRA on the raw logits
             _stream.Synchronize();
             CudaDriverApi.cuMemcpyDtoH_v2(result.DataPointer + (nint)((long)resultRow * _vocab * 4), logits, (nuint)((long)logitRows * _vocab * 4)).ThrowOnError();
         }

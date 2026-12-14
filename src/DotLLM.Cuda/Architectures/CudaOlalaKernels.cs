@@ -21,7 +21,7 @@ internal sealed unsafe class CudaOlalaKernels : IDisposable
     private readonly CudaModule _module;
     private readonly nint[] _gemv1 = new nint[4], _gemv8 = new nint[4], _moeUp = new nint[4], _moeDown = new nint[4], _embed = new nint[4];
     private readonly nint _route, _geodesic, _mamba, _tpaKv, _tpaCarry, _attn, _combine;
-    private readonly nint _loraB, _loraA, _loraMoeB, _loraMoeUp, _loraMoeDown;
+    private readonly nint _loraB, _loraA, _loraMoeB, _loraMoeUp, _loraMoeDown, _loraEmbedGather, _loraAF32y;
 
     private static readonly string[] Suffix = ["q8_0", "q6_k", "bf16", "f32"];
 
@@ -49,6 +49,8 @@ internal sealed unsafe class CudaOlalaKernels : IDisposable
             _combine = _module.GetFunction("olala_attn_combine");
             _loraB = _module.GetFunction("olala_lora_b_reduce");
             _loraA = _module.GetFunction("olala_lora_a_apply");
+            _loraEmbedGather = _module.GetFunction("olala_lora_embed_gather");   // #2332
+            _loraAF32y = _module.GetFunction("olala_lora_a_apply_f32y");
             _loraMoeB = _module.GetFunction("olala_lora_moe_b_reduce");
             _loraMoeUp = _module.GetFunction("olala_lora_moe_up_apply");
             _loraMoeDown = _module.GetFunction("olala_lora_moe_down_apply");
@@ -191,6 +193,30 @@ internal sealed unsafe class CudaOlalaKernels : IDisposable
         Launch(_loraB, (uint)rank, tiles, 128, 0, stream, a1);
         void** a2 = stackalloc void*[] { &tmp, &a, &y, &outDim, &rankA, &rows, &scale, &tmpMode, &epi };
         Launch(_loraA, (uint)((outDim + 127) / 128), tiles, 128, 0, stream, a2);
+    }
+
+    /// <summary>Embedding-LoRA stage 1 (#2332): <c>tmp[t, r] = B[r, token_t]</c> (F32 tmp, exact copy of the F16 factor). <paramref name="mutant"/>: 1 token + 1, 2 row-major.</summary>
+    public void LoraEmbedGather(nint ids, nint b, nint tmp, int vocab, int rank, int rows, nint stream, int mutant = 0)
+    {
+        void** a = stackalloc void*[] { &ids, &b, &tmp, &vocab, &rank, &rows, &mutant };
+        Launch(_loraEmbedGather, (uint)Math.Min(65535, (rank + 127) / 128), (uint)rows, 128, 0, stream, a);
+    }
+
+    /// <summary>Stage 2 alone on the stored activations (#2332): <c>y = y + scale * A tmp</c> over F32 <paramref name="tmp"/> (mode 0), no epilogue.</summary>
+    public void LoraApplyStage2(nint tmp, nint a, nint y, int rows, int outDim, int rank, float scale, int tmpMode, nint stream)
+    {
+        uint tiles = (uint)((rows + LoraRows - 1) / LoraRows);
+        int epi = 0;
+        void** a2 = stackalloc void*[] { &tmp, &a, &y, &outDim, &rank, &rows, &scale, &tmpMode, &epi };
+        Launch(_loraA, (uint)((outDim + 127) / 128), tiles, 128, 0, stream, a2);
+    }
+
+    /// <summary>Stage 2 into F32 rows (#2332, the logits): <c>y += scale * A tmp</c>.</summary>
+    public void LoraApplyStage2F32(nint tmp, nint a, nint y, int rows, int outDim, int rank, float scale, int tmpMode, nint stream)
+    {
+        uint tiles = (uint)((rows + LoraRows - 1) / LoraRows);
+        void** a2 = stackalloc void*[] { &tmp, &a, &y, &outDim, &rank, &rows, &scale, &tmpMode };
+        Launch(_loraAF32y, (uint)((outDim + 127) / 128), tiles, 128, 0, stream, a2);
     }
 
     /// <summary>Stage 1 only (the router LoRA: <paramref name="tmp"/> <c>[rows, rank]</c> is consumed by <see cref="Route"/>).</summary>
