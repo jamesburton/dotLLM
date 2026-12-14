@@ -6364,7 +6364,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         finally { _embedRows = EmbedRows.None; _embedSegLens = null; }
     }
 
-    private ITensor RunEmbedForward(ReadOnlySpan<int> tokenIds, EmbedRows rows)
+    private ITensor RunEmbedForward(ReadOnlySpan<int> tokenIds, EmbedRows rows, ILoraAdapter? adapter = null)
     {
         if (_headless || _noTokenEmbed || _seedHiddenRows is not null || _pkvPhase != DiffusionKvPhase.None
             || Config.DiffusionConfig is not null || _diffusionMaskMode != AttentionMaskMode.Causal)
@@ -6373,14 +6373,54 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         var positions = new int[tokenIds.Length];
         for (int i = 0; i < positions.Length; i++) positions[i] = i;
         _embedRows = rows;
-        try { return Forward(tokenIds, positions, deviceId: 0, kvCache: null); }
+        try { return adapter is null ? Forward(tokenIds, positions, deviceId: 0, kvCache: null) : Forward(tokenIds, positions, deviceId: 0, kvCache: null, adapter); }
         finally { _embedRows = EmbedRows.None; }
+    }
+
+    /// <summary>
+    /// Admission of an adapter on the embedding-extraction entries (#2333): the layer sites and the token-embedding site apply (the same hooks as the LM forward); an <c>lm_head</c> entry is
+    /// refused by name, because these entries never run the LM head (a delta on it would be silently dropped).
+    /// </summary>
+    private void RequireEmbeddingAdapter(ILoraAdapter adapter)
+    {
+        LoraModelSites.Require(adapter, nameof(VulkanTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.EmbeddingOnly);
+        RequireAdapterAcceptable(adapter);
+    }
+
+    /// <inheritdoc/>
+    public ITensor ForwardHidden(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, ILoraAdapter? adapter)
+    {
+        if (adapter is null) return ForwardHidden(tokenIds, positions, deviceId);
+        RequireEmbeddingAdapter(adapter);
+        for (int i = 0; i < positions.Length; i++)
+            if (positions[i] != i)
+                throw new NotSupportedException("Vulkan ForwardHidden supports only positions 0..n-1 (cacheless embedding forward).");
+        return RunEmbedForward(tokenIds, EmbedRows.All, adapter);
+    }
+
+    /// <inheritdoc/>
+    public void ForwardHiddenBatch(IReadOnlyList<int[]> sequences, IEmbeddingModel.HiddenStateConsumer consume, int deviceId, ILoraAdapter? adapter)
+        => ForwardHiddenForPooling(sequences, PoolingType.Mean, consume, deviceId, adapter);   // PoolingType.Mean = every row (the consumer pools)
+
+    /// <inheritdoc/>
+    /// <remarks>With an adapter every document runs on its own (the packed multi-document path has no adapter hook); without one it is the packed path above.</remarks>
+    public unsafe void ForwardHiddenForPooling(IReadOnlyList<int[]> sequences, PoolingType pooling,
+        IEmbeddingModel.HiddenStateConsumer consume, int deviceId, ILoraAdapter? adapter)
+    {
+        if (adapter is null) { ForwardHiddenForPooling(sequences, pooling, consume, deviceId); return; }
+        RequireEmbeddingAdapter(adapter);
+        var rows = pooling switch { PoolingType.Last => EmbedRows.Last, PoolingType.Cls => EmbedRows.First, _ => EmbedRows.All };
+        for (int i = 0; i < sequences.Count; i++)
+        {
+            using var hidden = RunEmbedForward(sequences[i], rows, adapter);
+            consume(i, new ReadOnlySpan<float>((void*)hidden.DataPointer, (int)(hidden.Shape[0] * hidden.Shape[1])));
+        }
     }
 
     /// <inheritdoc/>
     /// <remarks>
     /// Post-final-norm hidden state of every position (llama.cpp's <c>result_norm</c>); the LM head is not run. Mean pooling needs
-    /// every row; last/cls pooling should go through <see cref="ForwardHiddenForPooling"/>, which reads back one row.
+    /// every row; last/cls pooling should go through <c>ForwardHiddenForPooling</c>, which reads back one row.
     /// Validated against the CPU path for Qwen3-Embedding only; other architectures share the graph but are unvalidated.
     /// </remarks>
     public ITensor ForwardHidden(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)
