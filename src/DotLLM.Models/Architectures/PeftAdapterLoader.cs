@@ -412,6 +412,7 @@ public static unsafe partial class PeftAdapterLoader
         // are factorized into per-expert entries after the collection pass.
         var wrapperPending = new Dictionary<(int Layer, LoraRegion Region, bool Inner), PendingPair>();
         var unrecognised = new List<string>();
+        var baseTableCopies = new List<SafetensorsTensorDescriptor>();
         // Vision-tower / projector pairs (#2170), keyed by (index, site), plus tensors under the vision tower that no site maps to.
         var visionPending = new Dictionary<(int Index, string Site), PendingPair>();
         var visionRefused = new List<string>();
@@ -441,7 +442,7 @@ public static unsafe partial class PeftAdapterLoader
             }
             // Embedding / lm_head LoRA (#2173) are model-level sites, applied by the host; a modules_to_save / trainable-token replacement weight is refused by name. They were
             // silently skipped here before (an adapter that changed the embedding ran with the change dropped).
-            if (TryClaimModelSiteTensor(adapter.Name, tensor, pending)) continue;
+            if (TryClaimModelSiteTensor(adapter.Name, tensor, pending, baseTableCopies)) continue;
 
             if (MagnitudeSuffixRegex.Match(tensor.Name) is { Success: true } magMatch)
             {
@@ -634,6 +635,8 @@ public static unsafe partial class PeftAdapterLoader
                 pair.BTensor = tensor;
             }
         }
+
+        RequireBaseTableCopiesMatch(adapter.Name, baseTableCopies, pending);
 
         if (visionRefused.Count > 0)
             throw new NotSupportedException(
