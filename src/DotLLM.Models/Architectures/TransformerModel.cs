@@ -5204,7 +5204,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                 Dequantize.ToFloat32(rowPtr, hiddenSize, qt, destSpan);
             }
 
-            if (embLora is { } ew) AddEmbeddingLoraRow(adapter!, in ew, tokenId, destSpan);
+            if (embLora is { } ew) ModelSiteLora.AddEmbeddingRow(adapter!, in ew, tokenId, destSpan);
 
             // Gemma embedding scaling: multiply by sqrt(hidden_size). No-op for
             // every architecture that leaves ModelConfig.EmbeddingScale null
@@ -5213,41 +5213,6 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                 TensorPrimitives.Multiply(destSpan, _embeddingScale, destSpan);
         }
     }
-
-    /// <summary>
-    /// <c>row += scale * A * B[:, token]</c> for the embedding LoRA site (#2173): B (down) is <c>[rank, vocab]</c> (PEFT <c>lora_embedding_A</c>), A (up) <c>[hidden, rank]</c>
-    /// (<c>lora_embedding_B</c>); F32 accumulate over the rank, factors widened per element (F32 / F16 / BF16).
-    /// </summary>
-    private static void AddEmbeddingLoraRow(ILoraAdapter adapter, in LoraLayerWeights w, int token, Span<float> row)
-    {
-        int rank = LoraAdapterMath.SiteRank(adapter, in w);   // the one accessor (#2171): per-site rank / scale / blend weight land there
-        float scale = LoraAdapterMath.SiteScale(adapter, in w);
-        if (scale == 0f) return;
-        Span<float> coef = stackalloc float[Math.Min(rank, 256)];
-        float[]? rented = null;
-        if (rank > coef.Length) { rented = ArrayPool<float>.Shared.Rent(rank); coef = rented.AsSpan(0, rank); }
-        try
-        {
-            for (int k = 0; k < rank; k++) coef[k] = ReadLoraFactor(w.BHandle, w.WeightDType, (long)k * w.InputDim + token);
-            var aDt = w.ResolvedAWeightDType;
-            for (int o = 0; o < row.Length; o++)
-            {
-                float acc = 0f;
-                long baseIdx = (long)o * rank;
-                for (int k = 0; k < rank; k++) acc += ReadLoraFactor(w.AHandle, aDt, baseIdx + k) * coef[k];
-                row[o] += scale * acc;
-            }
-        }
-        finally { if (rented is not null) ArrayPool<float>.Shared.Return(rented); }
-    }
-
-    private static float ReadLoraFactor(nint basePtr, LoraWeightDType dt, long index) => dt switch
-    {
-        LoraWeightDType.F32 => ((float*)basePtr)[index],
-        LoraWeightDType.F16 => (float)((Half*)basePtr)[index],
-        LoraWeightDType.BF16 => BitConverter.UInt32BitsToSingle((uint)((ushort*)basePtr)[index] << 16),
-        _ => throw new LoraNotSupportedException($"The embedding LoRA site holds {dt} factors; only F32, F16 and BF16 are read per token."),
-    };
 
     /// <summary>
     /// Gathers the Per-Layer Embeddings (PLE) token-identity rows into

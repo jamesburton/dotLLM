@@ -10,7 +10,12 @@ namespace DotLLM.Core.Lora;
 /// <param name="inner">The full adapter (global layer indices).</param>
 /// <param name="first">First global layer of the window.</param>
 /// <param name="count">Number of layers in the window.</param>
-public sealed class LayerWindowLoraAdapter(ILoraAdapter inner, int first, int count) : ILoraAdapterView
+/// <param name="ownsEmbedding">
+/// The window's device runs the token embedding, so the MODEL-level <see cref="LoraAdapter.EmbedTokensSite"/> is visible through it (it belongs to no layer, so the layer window
+/// would otherwise hide it; #2332-#2334). Default false.
+/// </param>
+/// <param name="ownsHead">The window's device runs the LM head, so <see cref="LoraAdapter.LmHeadSite"/> is visible through it. Default false.</param>
+public sealed class LayerWindowLoraAdapter(ILoraAdapter inner, int first, int count, bool ownsEmbedding = false, bool ownsHead = false) : ILoraAdapterView
 {
     /// <summary>The wrapped full adapter.</summary>
     public ILoraAdapter Inner => inner;
@@ -40,6 +45,7 @@ public sealed class LayerWindowLoraAdapter(ILoraAdapter inner, int first, int co
             if (layer == LoraAdapter.SelfConditioningLayerIndex)
                 throw new LoraNotSupportedException(
                     $"LoRA adapter '{adapter.Name}': the diffusion self-conditioning entry ('{proj}') has no site on a model split across devices; refused rather than dropped.");
+            if (layer == LoraAdapter.ModelLayerIndex) continue;   // the embedding / LM-head sites belong to the first / last stage (checked by LoraModelSites.Require)
             if (layer >= numLayers || layer < 0)
                 throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}': entry (layer {layer}, '{proj}') is outside the model's {numLayers} layers.");
         }
@@ -87,7 +93,9 @@ public sealed class LayerWindowLoraAdapter(ILoraAdapter inner, int first, int co
 
     /// <inheritdoc/>
     public LoraLayerWeights? GetLayerWeights(int layerIndex, string projName, LoraRegion region = LoraRegion.Any)
-        => (uint)layerIndex < (uint)count ? inner.GetLayerWeights(layerIndex + first, projName, region) : null;
+        => layerIndex == LoraAdapter.ModelLayerIndex
+            ? (projName == LoraAdapter.EmbedTokensSite ? ownsEmbedding : projName == LoraAdapter.LmHeadSite && ownsHead) ? inner.GetLayerWeights(layerIndex, projName, region) : null
+            : (uint)layerIndex < (uint)count ? inner.GetLayerWeights(layerIndex + first, projName, region) : null;
 
     /// <inheritdoc/>
     /// <remarks>
@@ -110,7 +118,13 @@ public sealed class LayerWindowLoraAdapter(ILoraAdapter inner, int first, int co
         if (all is null) return null;
         var list = new List<(int Layer, string Proj, LoraRegion Region, LoraLayerWeights Weights)>();
         foreach (var (layer, proj, region, w) in all)
-            if (layer >= first && layer < first + count) list.Add((layer - first, proj, region, w));
+        {
+            if (layer == LoraAdapter.ModelLayerIndex)
+            {
+                if (proj == LoraAdapter.EmbedTokensSite ? ownsEmbedding : proj == LoraAdapter.LmHeadSite && ownsHead) list.Add((layer, proj, region, w));
+            }
+            else if (layer >= first && layer < first + count) list.Add((layer - first, proj, region, w));
+        }
         return list;
     }
 
