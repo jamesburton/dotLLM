@@ -241,12 +241,12 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     internal VulkanGdnStateCache Q4CreateGdnState() => CreateGdnStateCache();
 
     /// <summary>Sparse per-attention-layer KV cache sized for <paramref name="maxSeqLen"/> positions.</summary>
-    internal VulkanNemotronHKvCache Q4CreateKvCache(int maxSeqLen, VulkanKvStorage storage = VulkanKvStorage.F32, bool lazy = false)
-        => CreateKvCache(maxSeqLen, storage, lazy);
+    internal VulkanNemotronHKvCache Q4CreateKvCache(int maxSeqLen, VulkanKvStorage storage = VulkanKvStorage.F32, bool lazy = false, int growthLimit = 0)
+        => CreateKvCache(maxSeqLen, storage, lazy, growthLimit);
 
     /// <summary>In-place TurboQuant KV cache sized for <paramref name="maxSeqLen"/> positions (#2299).</summary>
-    internal VulkanNemotronHKvCache Q4CreateKvCache(int maxSeqLen, VulkanTqConstants tq, bool lazy = false)
-        => CreateKvCache(maxSeqLen, tq, lazy);
+    internal VulkanNemotronHKvCache Q4CreateKvCache(int maxSeqLen, VulkanTqConstants tq, bool lazy = false, int growthLimit = 0)
+        => CreateKvCache(maxSeqLen, tq, lazy, growthLimit);
 
     /// <summary>Builds the TurboQuant kernel set (encode, rotations and the dense twins a hook-less head reads with) for <paramref name="layout"/> now, so a missing blob refuses at configure time.</summary>
     internal void Q4EnsureTurboQuantKernels(DotLLM.Core.Attention.TurboQuantLayout layout)
