@@ -28,6 +28,8 @@ internal enum ModelSiteLoraMutant
     DoraDropG,
     /// <summary>DoRA: <c>g</c> is read one feature off (<c>g[(c + 1) % n]</c>), the wrong axis alignment.</summary>
     DoraShiftedG,
+    /// <summary>The pre-fix behaviour: the helper resets its descriptor caches when a bound buffer differs from the previous call, MID-recording (frees sets recorded dispatches still use).</summary>
+    ResetCachesMidRecording,
 }
 
 /// <summary>What the Vulkan hosts that apply DoRA at the model-level sites (#2333 phase 2) declare to <see cref="LoraModelSites.Require"/> and <see cref="LoraDora.RequireNoLayerSiteDora"/>.</summary>
@@ -96,6 +98,9 @@ internal sealed class VulkanModelSiteLora : IDisposable
     /// <summary>The last host-side <c>g</c> computed for <paramref name="site"/> (test inspection), or null.</summary>
     internal float[]? LastG(string site) => _gHost.TryGetValue(site, out var e) ? e.G : null;
     private bool _disposed;
+
+    /// <summary>Proof hook: descriptor-cache resets done while a command buffer was being recorded. Always 0 in production (only <see cref="ModelSiteLoraMutant.ResetCachesMidRecording"/> does it).</summary>
+    internal long MidRecordingResets { get; private set; }
 
     /// <summary>Test seam (mutants); never set in production.</summary>
     internal ModelSiteLoraMutant Mutant { get; set; }
@@ -248,7 +253,15 @@ internal sealed class VulkanModelSiteLora : IDisposable
     /// (<c>DescriptorSetCache</c> evicts on the device's destroy epoch); a re-staged adapter or a grown tmp resets the caches in <see cref="Prepare"/>, before anything is recorded.
     /// </summary>
     private void NoteBindings(VulkanLoraAdapter lora, nint hidden, nint x, nint y, nint tok)
-        => _seen = (hidden != 0 ? hidden : _seen.Hidden, x != 0 ? x : _seen.X, y != 0 ? y : _seen.Y, _tmp?.Handle ?? 0, tok != 0 ? tok : _seen.Tok, lora);
+    {
+        if (Mutant == ModelSiteLoraMutant.ResetCachesMidRecording && (!ReferenceEquals(_seen.Lora, lora) || (hidden != 0 && _seen.Hidden != 0 && _seen.Hidden != hidden) || (x != 0 && _seen.X != 0 && _seen.X != x) || (y != 0 && _seen.Y != 0 && _seen.Y != y)))
+        {
+            foreach (var k in _kernels.Values) k.InvalidateDescriptorCache();
+            _gatherCache?.Reset();
+            MidRecordingResets++;
+        }
+        _seen = (hidden != 0 ? hidden : _seen.Hidden, x != 0 ? x : _seen.X, y != 0 ? y : _seen.Y, _tmp?.Handle ?? 0, tok != 0 ? tok : _seen.Tok, lora);
+    }
 
     private LoraDeltaGemvFusedF32Kernel Kernel(VulkanLoraAdapter.FactorFormat f)
     {

@@ -180,6 +180,32 @@ public sealed class VulkanQwen4ExpModelSiteLoraTests : IDisposable
         Assert.True(badErr > 100f * Math.Max(okErr, 1e-6f) && badErr > 1e-3f, $"{mutant} at {site}: real {okErr:E3}, mutant {badErr:E3}");
     }
 
+    /// <summary>
+    /// The intermittent qwen4exp wrong result (#2333): the helper used to reset its descriptor caches while recording when a bound buffer differed from the previous call (prefill chunk head buffers
+    /// vs the decode head's), freeing sets that already-recorded dispatches still used. Real behaviour: it never resets mid-recording, and the oracle holds on every repetition of the exact
+    /// sequence that failed 5 of 12 runs before the fix. The mutant restores the old resets: the counter proves the workload reaches the hazard (deterministically), and the oracle is gated alongside.
+    /// </summary>
+    [SkippableFact]
+    public void NoDescriptorCacheIsResetWhileRecording_AndTheOracleHoldsOnEveryRepetition()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var ad = ToAdapter("sites", 2, 4f, EmbD, Head);
+        var merged = Rig(spv, Merge(EmbD, Head));
+        float[] oracle = Run(merged, null);
+        for (int rep = 0; rep < 6; rep++)
+        {
+            var rig = Rig(spv);
+            float err = Worst(oracle, Run(rig, ad));
+            Assert.Equal(0, rig.Vk.ModelSiteMidRecordingResets);
+            Assert.True(err <= 0.02f * Worst(oracle, Run(rig, null)) + 1e-3f, $"repetition {rep}: runtime vs merged {err:E3}");
+        }
+        var bad = Rig(spv);
+        bad.Vk.ModelSiteMutant = ModelSiteLoraMutant.ResetCachesMidRecording;
+        _ = Run(bad, ad);
+        _out.WriteLine($"mutant ResetCachesMidRecording: {bad.Vk.ModelSiteMidRecordingResets} mid-recording resets");
+        Assert.True(bad.Vk.ModelSiteMidRecordingResets > 0, "the workload never reaches the hazard: the guard cannot tell the fixed helper from the old one");
+    }
+
     [SkippableFact]
     public unsafe void Dora_OnALayerSite_IsStillRefusedByName()
     {

@@ -736,6 +736,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     internal ModelSiteLoraMutant ModelSiteMutant { get => _core.ModelSite.Mutant; set => _core.ModelSite.Mutant = value; }
 
     /// <summary>Embedding / head delta chains recorded (proof hook, #2333).</summary>
+    internal long ModelSiteMidRecordingResets => _core.ModelSite.MidRecordingResets;
+
     internal (long Embedding, long Head) ModelSiteApplied => (_core.ModelSite.AppliedEmbedding, _core.ModelSite.AppliedHead);
 
     /// <summary>Proof counters: token-level delta dispatches, expert delta dispatches, decode forwards that took the adapter-aware route instead of the fused single-token MoE chain.</summary>
