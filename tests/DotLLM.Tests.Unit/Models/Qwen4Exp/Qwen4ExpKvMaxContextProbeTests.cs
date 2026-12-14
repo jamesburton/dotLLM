@@ -65,4 +65,68 @@ public sealed class Qwen4ExpKvMaxContextProbeTests
         foreach (var l in lines) _output.WriteLine(l);
         if (Environment.GetEnvironmentVariable("DOTLLM_Q4E_PROBE_OUT") is { Length: > 0 } path) File.WriteAllLines(path, lines);
     }
+
+    /// <summary>
+    /// The measured half: for each format in <c>DOTLLM_Q4E_PROBE_FORMATS</c> (default f16,q8_0,tq8,tq4) load the model sized for <c>DOTLLM_Q4E_PROBE_CTX</c> tokens (default
+    /// the checkpoint's own window), switch the lazy K/V growth OFF so the whole K/V + indexer window is allocated up front, run one decode step, and report the in-process
+    /// heap snapshot (<see cref="VulkanDevice.MemorySnapshot"/>: live bytes against the driver budget), so "fits" is a measurement and not the plan's arithmetic.
+    /// Each model is disposed before the next load.
+    /// </summary>
+    [SkippableFact]
+    [Trait("Category", "GPU")]
+    public void EagerFullWindow_LoadsAndDecodesOneStep_PerKvFormat()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_GPU_TESTS") == "1", "GPU tests need DOTLLM_GPU_TESTS=1 (hold the GPU lock)");
+        string? gguf = Qwen4Exp35BRealModelTests.FindGguf();
+        Skip.If(gguf is null, "Qwen4-35B-A3B UD-Q4_K_M not in the HF cache");
+        Skip.IfNot(VulkanDevice.IsAvailable(), "no Vulkan device");
+        var formats = (Environment.GetEnvironmentVariable("DOTLLM_Q4E_PROBE_FORMATS") ?? "f16,q8_0,tq8,tq4").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        string spvDir = Path.Combine(AppContext.BaseDirectory, "spv");
+        using var ggufFile = GgufFile.Open(gguf!);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        int ctx = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_Q4E_PROBE_CTX"), out int c) && c > 0 ? c : cfg.MaxSequenceLength;
+        using var device = VulkanDevice.Create();
+        bool oldLazy = VulkanQwen4ExpTransformerModel.LazyKv;
+        int? oldReq = VulkanQwen4ExpTransformerModel.RequestedContextTokens;
+        var lines = new List<string> { $"requested window {ctx} tokens, lazy K/V growth OFF", "format | window | K+V+indexer B/token | decode step | KV+indexer GiB | heap snapshot after step | note" };
+        try
+        {
+            VulkanQwen4ExpTransformerModel.LazyKv = false;
+            VulkanQwen4ExpTransformerModel.RequestedContextTokens = ctx;
+            foreach (string f in formats)
+            {
+                VulkanQwen4ExpTransformerModel vk;
+                if (f.StartsWith("tq", StringComparison.Ordinal))
+                {
+                    int bits = f[2] - '0';
+                    vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir, bits);
+                    var k = new DotLLM.Engine.KvCache.Codecs.TurboQuantCodec(cfg.HeadDim, bits, 0x5DEECE66DUL);
+                    var v = new DotLLM.Engine.KvCache.Codecs.TurboQuantCodec(cfg.HeadDim, bits, 0x5DEECE66DUL ^ DotLLM.Engine.KvCache.Codecs.TurboQuantCodec.VSeedMask);
+                    Assert.True(vk.TryUseInPlaceTurboQuantKv(k.MseBits, k.Centroids.ToArray(), k.RotationSigns, v.RotationSigns, k.InvSqrtD, seed: 0x5DEECE66DUL), "TurboQuant in place");
+                }
+                else
+                {
+                    var s = f == "q8_0" ? VulkanKvStorage.Q8_0 : f == "f32" ? VulkanKvStorage.F32 : VulkanKvStorage.F16;
+                    vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(device, ggufFile, cfg, spvDir, s);
+                }
+                using (vk)
+                {
+                    vk.RebuildDefaultStateForTest();   // eager: allocates the whole window now
+                    string note = "", step;
+                    try { using var t = vk.Forward([1], [0], -1); step = "ok"; }
+                    catch (Exception e) { step = "FAILED"; note = e.GetType().Name + ": " + e.Message; }
+                    double gib = vk.InstanceKvBytesPerToken * (double)vk.ContextCapacity / (1L << 30);
+                    lines.Add($"{f} | {vk.ContextCapacity} | {vk.InstanceKvBytesPerToken} | {step} | {gib:F2} | {device.MemorySnapshot()} | {note}");
+                    _output.WriteLine(lines[^1]);
+                }
+            }
+        }
+        finally
+        {
+            VulkanQwen4ExpTransformerModel.LazyKv = oldLazy;
+            VulkanQwen4ExpTransformerModel.RequestedContextTokens = oldReq;
+        }
+        if (Environment.GetEnvironmentVariable("DOTLLM_Q4E_PROBE_OUT2") is { Length: > 0 } path) File.WriteAllLines(path, lines);
+        Assert.DoesNotContain(lines, l => l.Contains("| FAILED |"));
+    }
 }
