@@ -199,7 +199,7 @@ internal sealed class VulkanModelSiteLora : IDisposable
             throw new InvalidOperationException("The model-site LoRA scratch was not prepared (VulkanModelSiteLora.Prepare) for this many rows.");
         NoteBindings(lora, hidden.Handle, 0, 0, _tokens.Handle);
 
-        KernelSupport.ComputeToComputeBarrier(cmdBuf);   // the base gather wrote the residual rows this delta accumulates onto
+        KernelSupport.ComputeTransferFullBarrier(cmdBuf);   // the base gather (a copy or a compute dispatch) wrote the residual rows this delta accumulates onto
         Span<nint> bufs = stackalloc nint[3] { _tokens.Handle, w.B.Handle, tmp.Handle };
         Span<uint> pc = stackalloc uint[4];
         for (int rep = Mutant == ModelSiteLoraMutant.EmbeddingDoubled ? 2 : 1; rep > 0; rep--)

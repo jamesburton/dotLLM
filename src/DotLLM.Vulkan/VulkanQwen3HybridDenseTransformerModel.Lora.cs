@@ -116,7 +116,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         _loraReleased?.Watch(adapter);   // #2143
         LoraKernel(vk.Format);
         LastLoraDeviceBytes = vk.DeviceBytes;
-        long needed = (long)tokenIds.Length * vk.Rank;
+        long needed = (long)tokenIds.Length * Math.Max(vk.Rank, vk.MaxLayerSiteRank);   // a site's own rank can exceed the adapter default (#2172)
         bool changed = _loraCache.Epoch != before;
         long neededBytes = needed * LoraTmpElemBytes(vk.Format);
         if (_loraTmp is null || _loraTmpBytes < neededBytes)
@@ -129,6 +129,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
             _loraTmpBytes = neededBytes;
             changed = true;
         }
+        if (VulkanModelSiteLora.AnyActive(vk)) ModelSite.Prepare(vk, tokenIds.Length);   // #2333: the model sites' own F32 tmp, before anything is recorded
         bool switched = _loraCachesFor is not null && !ReferenceEquals(_loraCachesFor, adapter);
         if (changed) { InvalidateDescriptorCaches(); foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = null; }   // a recycled buffer handle must not bind a stale set
         // The delta kernels' caches hold 1024 sets and never evict: a different adapter's sites are dead weight, so a switch starts them empty (about 3-4 cached adapters used to overflow them, #2121 review).
@@ -167,6 +168,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
             ?? throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites; the Qwen3.5 hybrid validates every site before compute.");
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: embed_tokens / lm_head belong to no layer (admitted by LoraModelSites.Require)
             if (region != LoraRegion.Any)
                 throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}': region-scoped entries ('{proj}', {region}) are not supported by the Qwen3.5 hybrid.");
             if ((uint)layer >= (uint)kinds.Count)
@@ -193,6 +195,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     internal void ValidateLoraAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
+        LoraModelSites.Require(adapter, nameof(VulkanQwen3HybridDenseTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2333
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanQwen3HybridDenseTransformerModel));   // #2171
         LoraKernel(FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()));   // missing shaders / a bad DOTLLM_VK_LORA_FACTORS surface now, not mid-batch
         var kinds = _layout.LayerKind;
@@ -249,8 +252,20 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     /// <summary>Test seam: the factor storage format for the next adapter upload (null = the model's default, <c>DOTLLM_VK_LORA_FACTORS</c>).</summary>
     internal VulkanLoraAdapter.FactorFormat? FactorFormatOverride { get; set; }
 
+    private VulkanModelSiteLora? _modelSite;
+
+    /// <summary>The embedding / LM-head LoRA helper (#2333), created on first use.</summary>
+    private VulkanModelSiteLora ModelSite => _modelSite ??= new VulkanModelSiteLora(_device, _spvDir ?? throw new InvalidOperationException("The SPIR-V directory of this model is unknown."));
+
+    /// <summary>Test seam: the model-site mutant of this host's helper.</summary>
+    internal ModelSiteLoraMutant ModelSiteMutant { get => ModelSite.Mutant; set => ModelSite.Mutant = value; }
+
+    /// <summary>Embedding / head delta chains recorded (proof hooks).</summary>
+    internal (long Embedding, long Head) ModelSiteApplied => (_modelSite?.AppliedEmbedding ?? 0, _modelSite?.AppliedHead ?? 0);
+
     private void DisposeLora()
     {
+        _modelSite?.Dispose();
         foreach (var k in _loraKernels) k?.Dispose();
         _loraTmp?.Dispose();
         _loraCache?.Dispose();

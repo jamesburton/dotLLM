@@ -674,6 +674,8 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         ProfBeginSubmit(cmdBuf);
         if (commitRows > 0) RecordCommitRows(cmdBuf, commitRows);
         RecordEmbeddingGather(cmdBuf, tokenIds);
+        // #2333: the embed_tokens delta joins the gathered rows in the primal basis (after the packed gather's inverse Hadamard), BEFORE an image row replaces its token row.
+        if (_currentLora is not null) ModelSite.ApplyEmbedding(cmdBuf, _currentLora, tokenIds, _state.HiddenState, Config.VocabSize, hiddenSize);
         if (_injectCount > 0) RecordImageInject(cmdBuf, seqLen);   // #2073: image rows replace the token rows (primal basis)
         KernelSupport.TransferToComputeBarrier(cmdBuf);
         if (!fuse)
@@ -891,6 +893,8 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         }
 
         RecordHeadMatmul(ref cmdBuf, headIn, logitsBuf, headRows);
+        // #2333: the lm_head delta reads the PRE-rotation final-normed rows (NormOutput; the Hadamard only feeds the rotated base head) and joins the raw logits.
+        if (_currentLora is not null) ModelSite.ApplyHead(cmdBuf, _currentLora, _state.NormOutput, logitsBuf, headRows, hiddenSize, vocabSize);
         // #1382: draw the verify rows' Gumbel-max samples on the device, reading the logits in place; only the ids are read back.
         var gumbelReq = _pendingGumbel;
         _pendingGumbel = null;
