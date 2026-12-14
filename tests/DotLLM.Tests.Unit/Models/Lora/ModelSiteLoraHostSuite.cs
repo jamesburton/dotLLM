@@ -11,7 +11,8 @@ namespace DotLLM.Tests.Unit.Models.Lora;
 /// </summary>
 public abstract unsafe class ModelSiteLoraHostSuite : IDisposable
 {
-    protected const int V = ModelSiteLoraKit.Vocab;
+    /// <summary>Vocabulary size of the host fixture (301 unless the fixture checkpoint fixes its own).</summary>
+    protected virtual int V => ModelSiteLoraKit.Vocab;
     protected IList<IDisposable> Owned { get; } = new List<IDisposable>();
 
     /// <summary>Hidden size of the host's fixture.</summary>
