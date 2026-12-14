@@ -28,6 +28,7 @@ public static class EncoderLoraAdmission
         var bad = new List<string>();
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: embed_tokens / lm_head belong to no layer; a host that applies one admits it with LoraModelSites.Require
             if (region != LoraRegion.Any) { bad.Add($"layer {layer} '{proj}' (region {region})"); continue; }
             if (layer < 0 || layer >= numLayers) { bad.Add($"layer {layer} '{proj}' (the model has {numLayers} layers)"); continue; }
             if (siteShape(layer, proj) is not { } shape) { bad.Add($"layer {layer} '{proj}'"); continue; }

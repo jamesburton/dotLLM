@@ -413,6 +413,7 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
+        DotLLM.Core.Lora.LoraModelSites.Require(adapter, GetType().Name, Config.VocabSize, Config.HiddenSize, DotLLM.Core.Lora.ModelSiteSupport.EmbeddingOnly);   // #2333: embedding only (an encoder has no LM head); a DoRA magnitude is refused by site name
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, GetType().Name);   // #2171: the encoder delta kernels have no per-output magnitude scale
         if (ReferenceEquals(adapter, _sitesValidated)) return;
         int h = Config.HiddenSize, ff = Config.IntermediateSize;
@@ -527,8 +528,12 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
 
     // ───────────────────────────── forward ─────────────────────────────
 
-    private void EmbedHost(int[] tokens, Half* dst, int h)
+    /// <summary>The token-embedding LoRA of this host (#2333): applied on the host row sum, before the type / position add and the F16 rounding.</summary>
+    internal HostEmbeddingLora EmbeddingLora { get; } = new();
+
+    private void EmbedHost(int[] tokens, Half* dst, int h, ILoraAdapter? adapter = null)
     {
+        var site = EmbeddingLora.Resolve(adapter, Config.VocabSize, h);
         Span<float> pos = h <= 4096 ? stackalloc float[h] : new float[h];
         Span<float> row = h <= 4096 ? stackalloc float[h] : new float[h];
         for (int t = 0; t < tokens.Length; t++)
@@ -539,6 +544,7 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
             if (!_nomic && t >= _posRows)
                 throw new ArgumentOutOfRangeException(nameof(tokens), $"Position {t} exceeds the position-embedding table ({_posRows} rows).");
             Dequantize.ToFloat32(_tokenEmbd + (nint)(id * Dequantize.RowByteSize(h, _tokenEmbdQt)), h, _tokenEmbdQt, row);
+            if (site is { } s) EmbeddingLora.AddDelta(in s, id, row);   // #2333: the adapter's delta joins the token row before anything else is added
             TensorPrimitives.Add(row, _typeRow, row);   // same order as the CPU model: (token + type) + position
             if (!_nomic)   // nomic-bert has no position table: positions enter through RoPE
             {
@@ -616,7 +622,7 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
         for (int i = 0; i < count; i++)
         {
             var d = docs[from + i];
-            EmbedHost(d, _hostEmb + (long)off * h, h);
+            EmbedHost(d, _hostEmb + (long)off * h, h, adapter);
             seg[2 * i] = (uint)off; seg[2 * i + 1] = (uint)d.Length;
             off += d.Length;
         }
