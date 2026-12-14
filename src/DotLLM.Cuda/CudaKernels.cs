@@ -79,7 +79,9 @@ public sealed unsafe partial class CudaKernels : IDisposable
     private readonly CudaModule? _loraDeltaQ8Module;
     private readonly nint _loraBReduceQ8Func, _loraAApplyQ8Func;
     private readonly CudaModule? _loraDeltaF16ActModule;
+    private readonly CudaModule? _loraEmbedGatherModule;
     private readonly nint _loraBReduceF16ActFunc, _loraAApplyF16ActFunc;
+    private readonly nint _loraEmbedGatherFunc;   // lora_embed_gather_f16.ptx (#2332)
     private readonly CudaModule _quantizedGemvF32InModule;
     private readonly CudaModule? _quantizedGemvMmqModule;
     private readonly nint _quantizedGemvQ2_KMmqFunc;
@@ -837,6 +839,13 @@ public sealed unsafe partial class CudaKernels : IDisposable
             _loraDeltaF16ActModule = CudaModule.LoadFromFile(loraDeltaActPath);
             _loraBReduceF16ActFunc = _loraDeltaF16ActModule.TryGetFunction("lora_delta_b_reduce_f16act");
             _loraAApplyF16ActFunc = _loraDeltaF16ActModule.TryGetFunction("lora_delta_a_apply_f16act");
+        }
+        // Optional (#2332): the embedding-LoRA column gather; HasLoraEmbedGather is false on a stale PTX directory.
+        string loraEmbedGatherPath = Path.Combine(ptxDir, "lora_embed_gather.ptx");
+        if (File.Exists(loraEmbedGatherPath))
+        {
+            _loraEmbedGatherModule = CudaModule.LoadFromFile(loraEmbedGatherPath);
+            _loraEmbedGatherFunc = _loraEmbedGatherModule.TryGetFunction("lora_embed_gather_f16");
         }
         _quantizedGemvF32InModule = CudaModule.LoadFromFile(Path.Combine(ptxDir, "quantized_gemv_f32in.ptx"));
         _i2sGemvModule = CudaModule.LoadFromFile(Path.Combine(ptxDir, "i2_s_gemv.ptx"));
@@ -9324,6 +9333,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
         _loraDeltaF16Module?.Dispose();
         _loraDeltaQ8Module?.Dispose();
         _loraDeltaF16ActModule?.Dispose();
+        _loraEmbedGatherModule?.Dispose();
         _quantizedGemvF32InModule.Dispose();
         _quantizedGemvMmqModule?.Dispose();
         _i2sGemvModule.Dispose();
