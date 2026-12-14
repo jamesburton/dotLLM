@@ -631,3 +631,106 @@ public sealed unsafe class CudaPipelineModelSiteLoraTests : CudaModelSiteLoraHos
         return new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray();
     }
 }
+
+/// <summary>
+/// The Vulkan + CUDA split (#2332), CUDA half: the LM-head site runs on the CUDA half over the last window (the model returns the last row). The embedding site belongs to the VULKAN half
+/// (window 0): it is applied by the Vulkan agent's host or refused by name by the Vulkan half, and this test accepts exactly those two outcomes (a silent drop is the third and fails it).
+/// </summary>
+[Trait("Category", "GPU")]
+[Collection(CudaCollection.Name)]
+public sealed unsafe class CudaHybridVulkanCudaModelSiteLoraTests : IDisposable
+{
+    private readonly List<IDisposable> _owned = [];
+    private static readonly int[] Ids = [1, 300, 7, 299, 4];
+    private const int V = ModelSiteLoraKit.Vocab, Hid = CudaDenseSiteFixture.Hid;
+    private float[] Emb => ModelSiteLoraKit.RandomTable(V, Hid, 0.2f, 11);
+    private float[] Head => ModelSiteLoraKit.RandomTable(V, Hid, 0.2f, 12);
+
+    public void Dispose() { CudaModelSiteLora.TestOverride = CudaModelSiteLora.Mutant.None; for (int i = _owned.Count - 1; i >= 0; i--) _owned[i].Dispose(); }
+
+    private (HybridVulkanCudaTransformerModel Model, string Ptx) Build(float[] emb, float[] head)
+    {
+        string lib = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows) ? "nvcuda.dll" : "libcuda.so.1";
+        bool ok = System.Runtime.InteropServices.NativeLibrary.TryLoad(lib, out nint h);
+        if (ok) System.Runtime.InteropServices.NativeLibrary.Free(h);
+        Skip.IfNot(ok && CudaDevice.IsAvailable(), "No CUDA GPU");
+        DotLLM.Tests.Unit.Vulkan.VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        string? ptx = new[] { Path.Combine(AppContext.BaseDirectory, "ptx"), Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "native", "ptx") }
+            .Select(Path.GetFullPath).FirstOrDefault(d => File.Exists(Path.Combine(d, "lora_embed_gather.ptx")));
+        Skip.If(ptx is null, "lora_embed_gather.ptx not found (rebuild native/ptx)");
+        CudaModelSiteLora.TestOverride = CudaModelSiteLora.Mutant.None;
+        var fx = new CudaDenseSiteFixture(new SiteTables(V, emb, head));
+        _owned.Add(fx);
+        var device = DotLLM.Vulkan.VulkanDevice.Create();
+        _owned.Add(device);
+        var m = HybridVulkanCudaTransformerModel.BuildFromPrebuiltWeights(fx.Weights, fx.Config, numVulkanLayers: 2, vulkanDevice: device, cudaDeviceId: 0, spvDir: spvDir, ptxDir: ptx);
+        _owned.Add(m);
+        return (m, ptx!);
+    }
+
+    private static float[] Run(HybridVulkanCudaTransformerModel m, ILoraAdapter? adapter)
+    {
+        using var r = ((IModel)m).Forward(Ids, [0, 1, 2, 3, 4], 0, null, adapter);
+        return new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray();
+    }
+
+    private static float Tol(float[] e) => 6e-3f * Math.Max(1f, ModelSiteLoraKit.Peak(e));
+
+    [SkippableFact]
+    public void HeadSite_MatchesMergedWeights_AndEveryHeadMutantDies()
+    {
+        using var kit = new ModelSiteLoraKit(V, Hid, false, true);
+        float[] expected = Run(Build(Emb, ModelSiteLoraKit.Merge(Head, kit.HeadDelta)).Model, null);
+        var (rt, _) = Build(Emb, Head);
+        float[] baseline = Run(rt, null), actual = Run(rt, kit.Adapter);
+        float moved = ModelSiteLoraKit.Worst(expected, baseline), err = ModelSiteLoraKit.Worst(expected, actual);
+        Console.WriteLine($"CudaHybridVulkanCudaModelSiteLoraTests head only: effect {moved:E3}, runtime-vs-merged {err:E3}, tolerance {Tol(expected):E2}");
+        Assert.True(moved > 20 * Tol(expected), $"fixture too weak: {moved:E2}");
+        Assert.True(err <= Tol(expected), $"runtime vs merged {err:E3}");
+        foreach (var mutant in new[] { CudaModelSiteLora.Mutant.DropHead, CudaModelSiteLora.Mutant.ScaleIgnored, CudaModelSiteLora.Mutant.HeadWrongARank, CudaModelSiteLora.Mutant.ApplyTwice })
+        {
+            CudaModelSiteLora.TestOverride = mutant;
+            float e;
+            try { e = ModelSiteLoraKit.Worst(expected, Run(rt, kit.Adapter)); } finally { CudaModelSiteLora.TestOverride = CudaModelSiteLora.Mutant.None; }
+            Console.WriteLine($"CudaHybridVulkanCudaModelSiteLoraTests mutant {mutant}: deviates {e:E3} (tolerance {Tol(expected):E2})");
+            Assert.True(e > 20 * Tol(expected), $"mutant {mutant} survived: deviates only {e:E2}");
+        }
+    }
+
+    [SkippableFact]
+    public void ScaleZeroHeadSite_IsBitIdenticalToNoAdapter_EvenWithPoisonedFactors()
+    {
+        using var kit = new ModelSiteLoraKit(V, Hid, true, true, embScale: 0f, headScale: 0f);
+        foreach (var site in new[] { LoraAdapter.EmbedTokensSite, LoraAdapter.LmHeadSite })
+        {
+            var w = kit.Adapter.GetLayerWeights(LoraAdapter.ModelLayerIndex, site)!.Value;
+            int n = site == LoraAdapter.EmbedTokensSite ? ModelSiteLoraKit.EmbRank * V : ModelSiteLoraKit.HeadRank * Hid;
+            for (int i = 0; i < n; i++) ((float*)w.BHandle)[i] = float.NaN;
+        }
+        var (m, _) = Build(Emb, Head);
+        float[] baseline = Run(m, null);
+        float[] actual;
+        try { actual = Run(m, kit.Adapter); }
+        catch (LoraNotSupportedException) { return; }   // the Vulkan half refuses the embedding site by name until it applies it: refusal is allowed, a silent change is not
+        Assert.True(baseline.AsSpan().SequenceEqual(actual), "scale 0 on both model sites must be bit identical to no adapter");
+    }
+
+    [SkippableFact]
+    public void EmbeddingSite_IsAppliedOrRefusedByName_NeverSilentlyDropped()
+    {
+        using var kit = new ModelSiteLoraKit(V, Hid, true, false);
+        float[] expected = Run(Build(ModelSiteLoraKit.Merge(Emb, kit.EmbDelta), Head).Model, null);
+        var (rt, _) = Build(Emb, Head);
+        float[] baseline = Run(rt, null);
+        Assert.True(ModelSiteLoraKit.Worst(expected, baseline) > 20 * Tol(expected), "fixture too weak");
+        float[] actual;
+        try { actual = Run(rt, kit.Adapter); }
+        catch (LoraNotSupportedException ex)
+        {
+            Assert.Contains("embed_tokens", ex.Message, StringComparison.Ordinal);
+            Console.WriteLine($"CudaHybridVulkanCudaModelSiteLoraTests embedding: refused by name ({ex.Message})");
+            return;
+        }
+        Assert.True(ModelSiteLoraKit.Worst(expected, actual) <= Tol(expected), $"embedding silently wrong or dropped: {ModelSiteLoraKit.Worst(expected, actual):E3}");
+    }
+}
