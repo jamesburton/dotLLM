@@ -235,6 +235,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <summary>Ends the adapter scope opened by <see cref="LoraBegin"/>: the following recordings are the base model's.</summary>
     internal void LoraEnd() { _currentLora = null; _currentLoraSource = null; }
 
+    /// <summary>The device factors of the adapter scope opened by <see cref="LoraBegin"/> (null outside one): read by a host whose model-level sites are recorded after it ended the scope (#2333).</summary>
+    internal VulkanLoraAdapter? CurrentVkLora => _currentLora;
+
     /// <summary>
     /// Uploads (cached per adapter) the factors of <paramref name="adapter"/>, creates the delta kernel for their format, sizes the shared stage-1 tmp for <paramref name="rows"/> rows,
     /// and drops every descriptor cache that could hold a stale set (a recycled buffer handle, or a different adapter). Shared by this model's own forward and by the layer-less host

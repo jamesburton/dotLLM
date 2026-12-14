@@ -118,6 +118,7 @@ internal sealed unsafe class Qwen4ExpLoraContext(ComputeThreadPool? pool)
 
         foreach (var ((layer, proj), w) in concrete.LayerWeights)
         {
+            if (LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: embed_tokens / lm_head belong to no layer; a host that applies them admits them with LoraModelSites.Require
             string site = $"LoRA adapter '{adapter.Name}' layer {layer} projection '{proj}'";
             if (Qwen4ExpLoraSites.IsHyperConnection(proj) && proj.StartsWith(Qwen4ExpLoraSites.HeadHc, StringComparison.Ordinal))
             {

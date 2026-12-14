@@ -732,6 +732,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <summary>Test seam: store the stage-1 scratch as BF16 (null = <c>DOTLLM_LORA_TMP</c>).</summary>
     internal bool? LoraTmpBf16 { get => _core.LoraTmpBf16Override; set => _core.LoraTmpBf16Override = value; }
 
+    /// <summary>Test seam: the model-site mutant of the shared host's embedding / LM-head helper (#2333).</summary>
+    internal ModelSiteLoraMutant ModelSiteMutant { get => _core.ModelSite.Mutant; set => _core.ModelSite.Mutant = value; }
+
+    /// <summary>Embedding / head delta chains recorded (proof hook, #2333).</summary>
+    internal (long Embedding, long Head) ModelSiteApplied => (_core.ModelSite.AppliedEmbedding, _core.ModelSite.AppliedHead);
+
     /// <summary>Proof counters: token-level delta dispatches, expert delta dispatches, decode forwards that took the adapter-aware route instead of the fused single-token MoE chain.</summary>
     internal long LoraSiteDispatches => _core.LoraSiteDispatches;
     internal long LoraExpertDispatches => _core.LoraExpertDispatches;
@@ -741,6 +747,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <remarks>Whole-adapter admission before any device work: site names, layer kinds and shapes (the CPU model's checks) and the device's rank, descriptor and expert-layout limits.</remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
+        LoraModelSites.Require(adapter, nameof(VulkanQwen4ExpTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2333: a DoRA magnitude on a model site is refused by site name
         if (ReferenceEquals(adapter, _loraAdmitted)) return;
         Qwen4ExpLoraContext.RequireAcceptable(adapter, Config,
             l => (uint)l < (uint)_moe.Length && _moe[l] is { } b && (b.Edge0 is not null || b.Edge0Mtp is not null), nameof(VulkanQwen4ExpTransformerModel));
@@ -748,7 +755,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         // refused here instead of being uploaded and never read.
         if (adapter.EnumerateWeights() is { } entries)
             foreach (var (layer, proj, _, _) in entries)
-                if (!IsVulkanLoraSiteName(proj))
+                if (!LoraModelSites.IsModelSiteEntry(layer) && !IsVulkanLoraSiteName(proj))
                     throw new LoraNotSupportedException(
                         $"LoRA adapter '{adapter.Name}' layer {layer} projection '{proj}': admitted by the qwen4exp site contract but not a Vulkan qwen4exp LoRA site; the adapter is refused rather than half applied.");
         _core.Q4RequireLoraDeviceFit(adapter, "qwen4exp", _moe);
@@ -1074,6 +1081,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         if (pleDevice) RecordPleDeviceStart(cmd, tokenIds, state, T);
         RecordEmbedding(cmd, tokenIds);
         Barrier();
+        if (_core.CurrentVkLora is { } embLora) _core.ModelSite.ApplyEmbedding(cmd, embLora, tokenIds, st.HiddenState, _vocab, H);   // #2333: before the stream broadcast (and any PLE step)
         _core.Q4Stage("embed");
         _gr.RecordBroadcast(cmd, _res, st.HiddenState, T, S, H);
         Barrier();
@@ -1223,10 +1231,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, _res, _headRes, pruneLast ? 0UL : (ulong)((T - 1) * rowBytes), 0, (ulong)rowBytes);   // pruned: the last layer left its row at row 0
             Barrier();
             GrRead(_headGr, _headRes, 1, inject: false, Qwen4ExpLoraSites.HeadHc, Qwen4ExpLoraSites.HeadLayer);
+            var siteLora = _core.CurrentVkLora;   // the scope ends before the LM head (the head mixer was its last token-level site); the model-level lm_head site still needs the factors (#2333)
             if (adapter is not null) _core.LoraEnd();
             _core.Q4Stage("head_gr");
             _core.Q4RecordMatmul(cmd, w0.OutputWeight, w0.OutputDeviceQuantType, st.NormOutput, st.Logits,
                 outputDim: w0.OutputOutputDim, inputDim: w0.OutputInputDim, seqLen: 1);
+            if (siteLora is not null) _core.ModelSite.ApplyHead(cmd, siteLora, st.NormOutput, st.Logits, 1, H, _vocab);   // #2333: lm_head delta on the raw logits
             _core.Q4Stage("lm_head");
             bool argMax1 = !argMaxOut.IsEmpty;   // a 1-row verify (k = 0 calibration round, or k clamped to 0 at the end of the context)
             if (argMax1)
@@ -1250,6 +1260,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         // All rows: head mixer over all T rows, then the LM head in chunks so the device logits scratch stays small
         // (a 2K window x 248K vocab is 2 GB; the host result tensor is the only full-size allocation).
         GrRead(_headGr, _res, T, inject: false, Qwen4ExpLoraSites.HeadHc, Qwen4ExpLoraSites.HeadLayer);
+        var chunkSiteLora = _core.CurrentVkLora;   // #2333
         if (adapter is not null) _core.LoraEnd();
         _core.Q4Stage("head_gr");
         const int Chunk = 32;
@@ -1267,6 +1278,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                 Barrier();
                 _core.Q4RecordMatmul(cmd, w0.OutputWeight, w0.OutputDeviceQuantType, _headIn!, _headLogits!,
                     outputDim: w0.OutputOutputDim, inputDim: w0.OutputInputDim, seqLen: n);
+                if (chunkSiteLora is not null) _core.ModelSite.ApplyHead(cmd, chunkSiteLora, _headIn!, _headLogits!, n, H, _vocab);   // #2333
                 _core.Q4Stage("lm_head");
                 if (argMax)
                 {
