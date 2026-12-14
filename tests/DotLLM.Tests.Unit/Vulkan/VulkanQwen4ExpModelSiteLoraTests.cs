@@ -89,15 +89,13 @@ public sealed class VulkanQwen4ExpModelSiteLoraTests : IDisposable
         if (head is not null) Assert.True(h > 0, "the head hook never ran");
     }
 
-    private static ILoraAdapter Combine(LoraAdapter layers, LoraAdapter sites)
+    private ILoraAdapter Combine(LoraAdapter layers, LoraAdapter sites)
     {
         var all = new LoraAdapter("combined", layers.Rank, layers.Alpha, layers.TargetModules.Concat(sites.TargetModules).Distinct().ToList());
         foreach (var (l, p, _, w) in layers.EnumerateWeights()!) all.AddLayerWeights(l, p, w);
         foreach (var (l, p, _, w) in sites.EnumerateWeights()!) all.AddLayerWeights(l, p, w);
-        _combined.Add(all);
         return all;
     }
-    private readonly List<IDisposable> _combined = [];
 
     [SkippableFact] public void EmbeddingAndHead_MatchMergedWeights_PrefillAndDecode() => Oracle("qwen4exp embedding+head", Emb, Head);
     [SkippableFact] public void EmbeddingOnly_MatchesMergedWeights() => Oracle("qwen4exp embedding only", Emb, null);
