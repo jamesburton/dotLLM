@@ -83,7 +83,6 @@ internal sealed class VulkanModelSiteLora : IDisposable
     private ComputePipeline? _scalePipeline;
     private nint _scalePoolEmb, _scalePoolHead;
     private DescriptorSetCache? _scaleCacheEmb, _scaleCacheHead;   // one per site: a reset on a changed target must never free a set an earlier, still-unsubmitted dispatch of the same command buffer uses
-    private nint _scaleYEmb, _scaleYHead;
     private readonly Dictionary<string, (VulkanLoraAdapter Lora, VulkanDevice.Buffer G)> _g = new();
     private readonly Dictionary<string, (VulkanLoraAdapter Lora, float[] G)> _gHost = new();   // test inspection
 
@@ -186,7 +185,7 @@ internal sealed class VulkanModelSiteLora : IDisposable
             if (_g.TryGetValue(site, out var old)) old.G.Dispose();
             _g[site] = (lora, buf);
             _gHost[site] = (lora, g);
-            _scaleCacheEmb?.Reset(); _scaleCacheHead?.Reset(); _scaleYEmb = _scaleYHead = 0;
+            _scaleCacheEmb?.Reset(); _scaleCacheHead?.Reset();
         }
     }
 
@@ -218,7 +217,8 @@ internal sealed class VulkanModelSiteLora : IDisposable
         EnsureScale();
         bool emb = site == LoraAdapter.EmbedTokensSite;
         var cache = emb ? _scaleCacheEmb! : _scaleCacheHead!;
-        if ((emb ? _scaleYEmb : _scaleYHead) != y.Handle) { cache.Reset(); if (emb) _scaleYEmb = y.Handle; else _scaleYHead = y.Handle; }
+        // No Reset here: this runs while the command buffer is being recorded, and vkResetDescriptorPool would free sets still used by dispatches already recorded (silent corruption). A recycled
+        // buffer handle is evicted by the cache itself (the device's destroy epoch).
         if (emb) KernelSupport.ComputeTransferFullBarrier(cmdBuf);   // the base gather may be a copy (transfer) that wrote these rows (the scale-0 path has no delta barrier before this)
         else KernelSupport.ComputeToComputeBarrier(cmdBuf);   // the base logits and the delta are final
         Span<nint> bufs = stackalloc nint[2] { g.Handle, y.Handle };
@@ -238,23 +238,17 @@ internal sealed class VulkanModelSiteLora : IDisposable
     {
         foreach (var k in _kernels.Values) k.InvalidateDescriptorCache();
         _gatherCache?.Reset();
-        _scaleCacheEmb?.Reset(); _scaleCacheHead?.Reset(); _scaleYEmb = _scaleYHead = 0;
+        _scaleCacheEmb?.Reset(); _scaleCacheHead?.Reset();
         _seen = default;
     }
 
+    /// <summary>
+    /// Records which buffers a dispatch binds, for the proof hooks only. It must NOT reset any descriptor cache: it runs while the command buffer is being recorded, and a bulk pool reset frees sets
+    /// still referenced by dispatches already recorded in it (silent corruption, the intermittent qwen4exp failure of #2333). A recycled VkBuffer handle value is evicted by the cache itself
+    /// (<c>DescriptorSetCache</c> evicts on the device's destroy epoch); a re-staged adapter or a grown tmp resets the caches in <see cref="Prepare"/>, before anything is recorded.
+    /// </summary>
     private void NoteBindings(VulkanLoraAdapter lora, nint hidden, nint x, nint y, nint tok)
-    {
-        // A recycled VkBuffer handle value must not hit a stale cached set: reset whenever any buffer this helper binds is not the one the cache was filled under.
-        var now = (hidden, x, y, _tmp?.Handle ?? 0, tok, lora);
-        if (!ReferenceEquals(_seen.Lora, lora) || (hidden != 0 && _seen.Hidden != 0 && _seen.Hidden != hidden) || (x != 0 && _seen.X != 0 && _seen.X != x)
-            || (y != 0 && _seen.Y != 0 && _seen.Y != y) || _seen.Tmp != now.Item4 && _seen.Tmp != 0)
-        {
-            foreach (var k in _kernels.Values) k.InvalidateDescriptorCache();
-            _gatherCache?.Reset();
-            _seen = default;
-        }
-        _seen = (hidden != 0 ? hidden : _seen.Hidden, x != 0 ? x : _seen.X, y != 0 ? y : _seen.Y, now.Item4, tok != 0 ? tok : _seen.Tok, lora);
-    }
+        => _seen = (hidden != 0 ? hidden : _seen.Hidden, x != 0 ? x : _seen.X, y != 0 ? y : _seen.Y, _tmp?.Handle ?? 0, tok != 0 ? tok : _seen.Tok, lora);
 
     private LoraDeltaGemvFusedF32Kernel Kernel(VulkanLoraAdapter.FactorFormat f)
     {
