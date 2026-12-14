@@ -911,6 +911,10 @@ Effect, before -> after on the same device (`SplitKvPartialF16Tests`, F16 partia
 | large-V equal weight (|v| ~ 3e4) | -4.50e-4 | -3.70e-6 | 7.10e-4 -> 2.59e-4 |
 
 All 13 fixtures: before -8.7e-5 .. -4.5e-4, after |bias| <= 3.3e-5. The test now asserts `|bias| < 6e-5`; the pre-fix shaders measured -8.7e-5 .. -4.5e-4 on the same fixtures, so they fail it (substitution: the old .spv swapped into the same binary).
+Qwen4-35B-A3B UD-Q4_K_M, same session, old .spv swapped into the same binary (before) vs fixed (after), KL vs the llama.cpp CPU oracle (gate 0.0389): **bit-identical** on every score, because the default qwen4exp path loads none of the changed
+shaders (its attention is the QSA / dense-flash family; the PLE conv input is F32 by default): c256 prefill 2.288e-2 (top-1 93.5%), A8K in 512-row forwards 1.911e-2 (94.3%), decode rows 1 / 3 / 5: 2.064e-2 / 2.042e-2 / 2.057e-2; wall 14 s and 25 s
+for the first two in both arms (so no pp512 / decode cost, and no change in greedy text). The one path that does reach a fixed shader, the `DOTLLM_VK_Q4E_PLE_CONV=f16` opt-in (`q4e_ple_apply_a` fmt 0), device-arm KL
+2.0100e-2 / 2.3528e-2 / 2.4897e-2 (sub 3 / 1 / 32) before and after, to five digits (a 2.4e-4 relative bias on a conv input is far below the KL resolution). The earlier "KL before/after on the 35B" evidence therefore lives in the kernel table above.
 Cost: 5 integer ops per stored element on the O-partial store (heads x splits x head_dim halves per layer, a few KB), no extra memory traffic.
 
 ## 6. Decision table: CLAUDE.md rule → evidence
