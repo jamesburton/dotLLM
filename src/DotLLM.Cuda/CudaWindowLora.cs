@@ -140,10 +140,13 @@ internal sealed unsafe class CudaWindowLora : IDisposable
     private void StageSites(ILoraAdapter window, CudaKernels kernels, int rows)
     {
         if (!LoraModelSites.HasAny(window)) return;
-        _site ??= new CudaModelSiteLora(kernels);
+        _site ??= new CudaModelSiteLora(kernels) { DoraTables = DoraTables };
         _site.RequireKernels(nameof(CudaWindowLora), f16Activations: true);
         _site.Stage(window, rows);
     }
+
+    /// <summary>The host's base tables for the DoRA norms of the model sites this window owns (#2333); null refuses a model-site magnitude by name.</summary>
+    internal Func<string, CudaModelSiteLora.DoraTable?>? DoraTables { get; set; }
 
     /// <summary>Test seam: the model-site applier (mutants, launch count); null until a window with model-level sites was prepared.</summary>
     internal CudaModelSiteLora? ModelSiteForTest => _site;
@@ -197,8 +200,8 @@ internal sealed unsafe class CudaWindowLora : IDisposable
     public static void Validate(ILoraAdapter window, int layerCount, CudaWeights weights, int vocab = -1, int hidden = -1)
     {
         if (vocab > 0 && hidden > 0)
-            LoraModelSites.Require(window, nameof(CudaWindowLora), vocab, hidden, ModelSiteSupport.Both);   // #2332: shapes, F16-stageable dtypes, DoRA magnitudes (phase 1: refused by name)
-        DotLLM.Core.Lora.LoraDora.RequireNone(window, nameof(CudaWindowLora));   // #2171: the window forwards HasDora; the delta kernels have no per-output scale
+            LoraModelSites.Require(window, nameof(CudaWindowLora), vocab, hidden, ModelSiteSupport.BothWithDora);   // #2332: shapes, F16-stageable dtypes; DoRA g at the two sites (#2333)
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerDora(window, nameof(CudaWindowLora));   // #2171: the window forwards HasDora; the delta kernels have no per-output scale
         var entries = window.EnumerateWeights()
             ?? throw new LoraNotSupportedException($"LoRA adapter '{window.Name}' cannot enumerate its sites; the layer window validates every site before compute.");
         foreach (var (layer, proj, region, w) in entries)

@@ -619,6 +619,7 @@ public sealed unsafe class CudaHybridTransformerModelSiteLoraTests : CudaModelSi
 /// <summary>The CUDA pipeline-parallel host (#2332), both stages on device 0, split after layer 2: stage 0 owns the embedding gather, the last stage the head (both through <c>CudaWindowLora</c>); the model returns the last row.</summary>
 public sealed unsafe class CudaPipelineModelSiteLoraTests : CudaModelSiteLoraHostSuite
 {
+    protected override bool SupportsDora => true;
     protected override int Hidden => CudaDenseSiteFixture.Hid;
     protected override float TableAmp => 0.2f;
     protected override float RelTol => 3e-3f;

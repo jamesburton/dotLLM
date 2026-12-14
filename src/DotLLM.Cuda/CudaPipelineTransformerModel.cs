@@ -275,7 +275,7 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
     /// <remarks>Read-only and cached per adapter (a decode step pays one table lookup): sites, shapes, region and rank on both stages' windows.</remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaPipelineTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerDora(adapter, nameof(CudaPipelineTransformerModel));   // #2171: first, so it names a layer-level DoRA before anything reads the model (#2375); the model sites apply it (#2333)
         DrainReleasedLoraAdapters();   // #2143: adapters the registry released since (LoraAdapterLifetime); queues the frees only, so any thread
         if (LoraWindows.IsAdmitted(adapter)) return;   // the decode hot path: one table lookup
         LoraWindows.Admit(adapter, w =>
@@ -369,6 +369,7 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
         _cublas = cublas;
         _kernels = kernels;
         _weights = weights;
+        _lora = new CudaWindowLora { DoraTables = CudaModelSiteLora.TablesFromWeights(weights, null) };   // #2333: DoRA g from this stage's own device tables
         _state = state;
         _layerCount = layerCount;
         _firstLayer = firstLayer;
@@ -525,7 +526,7 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
 
     // ── LoRA (#2143): this stage's window of the adapter, staged on THIS device ──
 
-    private readonly CudaWindowLora _lora = new();
+    private readonly CudaWindowLora _lora;
 
     /// <summary>Stages the adapter window's F16 factors on this stage's own device (admitted against its free VRAM) and sizes the delta scratch. Before any stage runs.</summary>
     internal void PrepareAdapter(ILoraAdapter window, int siteRows = 1)
