@@ -2073,8 +2073,8 @@ host grows its recurrent-snapshot scratch by about 113 MiB per extra verify row,
   is distribution-correct for it, forced tokens included (`p = 1` after the mask).
 - without an MTP round (CPU qwen4exp, and any MTP-less model): `SpeculativeDecoder.PlannedAndVerify`, greedy requests only (same gate as prompt lookup). The suffix source supersedes the n-gram
   prompt-lookup index when both are configured; a forced-only configuration keeps the index for the rounds with no forced run. `dotllm serve` keeps a model with either
-  source on the serial `TextGenerator` path (no continuous-batching scheduler), as it does for prompt lookup. Under a LoRA adapter this needs `IModel.SupportsSpeculativeVerifyWithAdapter` (CPU qwen4exp: yes; Vulkan and CUDA qwen4exp: no, so the source is refused with a logged reason, never verified against the base weights: #2291).
-  MTP rounds under an adapter stay off on qwen4exp for the same reason (#2291), so on those hosts the adapter case is covered once #2291 lands.
+  source on the serial `TextGenerator` path (no continuous-batching scheduler), as it does for prompt lookup. Under a LoRA adapter this needs `IModel.SupportsSpeculativeVerifyWithAdapter` (CPU, Vulkan and CUDA qwen4exp: yes since #2290/#2143, so the verify runs the adapter-applied target; a host that does not claim it refuses the source with a logged reason, never verified against the base weights).
+  MTP rounds under an adapter run on all three qwen4exp hosts since #2291 (`IModel.SupportsMtpWithAdapter`, section "qwen4exp MTP under a LoRA adapter" below).
 
 Rounds drafted by these sources stay out of the MTP adaptive gate's cost model and K statistics (they say nothing about the head).
 
@@ -2113,3 +2113,20 @@ One model-resident process (`Qwen4ExpRowProbe hybab`, through the shipped `TextG
 `TokenSuffixAutomatonTests` (brute-force reference at every prefix, capped refresh, growth, truncate, a fixture whose repeated spans have different continuations so an "oldest occurrence" stub drafts different ids),
 `HybridDraftingTests` (forced-run extraction on a real regex constraint, arbitration, greedy identity with drafting on vs off through the MTP loop on the synthetic Qwen3.5 hybrid and the no-MTP loop on CPU qwen4exp, streaming and not, with and without an adapter).
 Mutants that each fail a named test are listed in PR #2290's description.
+
+## qwen4exp MTP under a LoRA adapter (issue #2291, phase 2)
+
+The qwen4exp hosts (CPU `Qwen4ExpTransformerModel`, `VulkanQwen4ExpTransformerModel`, CUDA `CudaQwen3MoeHybridTransformerModel` with a qwen4exp trunk) claim `IModel.SupportsMtpWithAdapter`. Until then an adapter
+request decoded plain on CPU and Vulkan (the engine's `SpeculationSupport.MtpAdapterBlocker`), and the CUDA host threw `NotSupportedException` for an MTP state with an adapter. Nothing else was missing: every verify
+forward already took the adapter (`SupportsSpeculativeVerifyWithAdapter`, #2143 / #2290), the head already absorbed the adapter-applied trunk's residual rows, and a rejected round already rolls back through
+checkpoint + adapter-carrying replay (the engine skips the row-snapshot and device-argmax / device-Gumbel verify variants under an adapter: they have no adapter parameter).
+
+What is and is not adapted, unchanged by this change: the trunk (every adaptable site, the CPU leg's experts included) is; the MTP head is **not** (it consumes the adapter-applied residual, so a head trained on the base
+model may mis-predict more: it costs acceptance, never correctness; the verify decides every token). A zero-scale adapter takes the un-adapted path and equals the base request with MTP in tokens and counters.
+
+Tests (one shared implementation, `Qwen4ExpMtpAdapterChecks`, run within each backend): the MTP-capturing forward under an adapter returns the adapter forward's rows and advances the MTP state; greedy output
+under an adapter with MTP on equals MTP off (streaming and not) while MTP engages (drafts > 0) and the adapter changes the output; decoder rounds across rejections equal plain adapter decode while the same rounds with the
+adapter dropped from the verify diverge (the check is shown able to fail on every backend); zero-scale equality of ids and draft / accepted / step counts. `Qwen4ExpMtpAdapterTests` (CPU),
+`VulkanQwen4ExpMtpAdapterTests`, `CudaQwen4ExpMtpAdapterTests` (iterated on ZLUDA; the RTX 3060 filter is `CudaQwen4ExpMtpAdapterTests`).
+Mutant run: replaying a rejected round WITHOUT the adapter (`MtpSpeculativeDecoder`, one argument) fails both decoder-round and both greedy-identity cases.
+
