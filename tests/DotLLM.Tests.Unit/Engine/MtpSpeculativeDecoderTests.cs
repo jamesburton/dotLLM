@@ -627,7 +627,7 @@ public sealed class MtpSpeculativeDecoderTests
         /// <param name="supportsMtp">Whether the model reports an MTP head.</param>
         /// <param name="draftRow">Writes a draft step's whole logits row for the input token (issue #486 tie tests).</param>
         /// <param name="supportsArgMax">
-        /// Reports <see cref="IModel.SupportsMtpArgMax"/> and implements <see cref="ForwardMtpArgMax"/> with an
+        /// Reports <see cref="IModel.SupportsMtpArgMax"/> and implements <see cref="ForwardMtpArgMax(IMtpState, int, int)"/> with an
         /// independent first-maximum scan — the device kernel's contract — instead of TensorPrimitives.
         /// </param>
         public MockMtpModel(Func<int, int> targetFn, Func<int, int> mtpFn, bool supportsMtp,
@@ -645,7 +645,7 @@ public sealed class MtpSpeculativeDecoderTests
         /// <summary>Draft steps served through <see cref="ForwardMtp"/> (full logits).</summary>
         public int FullLogitsDraftCalls { get; private set; }
 
-        /// <summary>Draft steps served through <see cref="ForwardMtpArgMax"/>.</summary>
+        /// <summary>Draft steps served through <see cref="ForwardMtpArgMax(IMtpState, int, int)"/>.</summary>
         public int ArgMaxDraftCalls { get; private set; }
 
         /// <summary>Reports <see cref="IModel.SupportsDeviceGumbelSampling"/> and serves it by drawing on the host from this model's own rows (#1382 wiring tests).</summary>

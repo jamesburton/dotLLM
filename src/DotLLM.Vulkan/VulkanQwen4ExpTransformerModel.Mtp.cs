@@ -852,8 +852,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     }
 
     /// <summary>One head draft step at <paramref name="position"/>; returns the argmax token, and the logits when <paramref name="logits"/> is given.</summary>
-    private int RunDraftStep(VulkanQwen4ExpMtpState st, int tokenId, int position, Span<float> logits)
+    private int RunDraftStep(VulkanQwen4ExpMtpState st, int tokenId, int position, Span<float> logits) => RunDraftStep(st, tokenId, position, logits, wantConf: false, out _);
+
+    /// <summary>As above; with <paramref name="wantConf"/> an arg-max step also reads the device-computed top-1 softmax probability (NaN when this step could not).</summary>
+    private int RunDraftStep(VulkanQwen4ExpMtpState st, int tokenId, int position, Span<float> logits, bool wantConf, out float topProb)
     {
+        topProb = float.NaN;
         long td0 = System.Diagnostics.Stopwatch.GetTimestamp();
         var h = _mtp ?? throw new NotSupportedException("No MTP head is attached (SupportsMtp=false).");
         if (position < 1)
@@ -917,7 +921,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
                 if (!subset && logits.IsEmpty && DeviceArgMax && EnsureArgMax() is { } am)
                 {
                     KernelSupport.ComputeToComputeBarrier(cmd);
-                    am.Record(cmd, tst.Logits, _argIds!, 1, _vocab, _vocab);
+                    am.Record(cmd, tst.Logits, _argIds!, 1, _vocab, _vocab, confOffset: wantConf ? ConfSlot : -1);
                     devArg = true;
                 }
             }
@@ -949,8 +953,18 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
         else if (devArg)
         {
             Span<int> one = stackalloc int[1];
-            DownloadIds(one);
-            top = one[0];
+            if (wantConf)
+            {
+                Span<int> ids = stackalloc int[ConfSlot + 1];
+                DownloadIds(ids);
+                top = ids[0];
+                topProb = BitConverter.Int32BitsToSingle(ids[ConfSlot]);
+            }
+            else
+            {
+                DownloadIds(one);
+                top = one[0];
+            }
         }
         else
         {
@@ -999,6 +1013,23 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
 
     /// <inheritdoc/>
     public bool SupportsMtpArgMax => _mtp is not null;
+
+    /// <summary>Slot of <c>_argIds</c> that receives a draft step's top-1 softmax probability (the argmax ids use the low slots).</summary>
+    private const int ConfSlot = 16;
+
+    /// <inheritdoc/>
+    /// <remarks>Only on the full-vocabulary device argmax path: the Edge0 draft-vocab subset never sees the whole row, so it has no softmax normaliser.</remarks>
+    public bool SupportsMtpDraftConfidence
+        => _mtp is not null && DeviceArgMax && EnsureArgMax() is not null && !(Edge0DraftVocabEnabled && _mtp.DraftVocab is not null);
+
+    /// <inheritdoc/>
+    public int ForwardMtpArgMax(IMtpState state, int tokenId, int position, out float topProb)
+    {
+        var st = RequireMtpState(state) ?? throw new ArgumentNullException(nameof(state));
+        if (!SupportsMtpDraftConfidence)
+            throw new NotSupportedException("MTP draft confidence needs the full-vocabulary device argmax (SupportsMtpDraftConfidence=false).");
+        return RunDraftStep(st, tokenId, position, default, wantConf: true, out topProb);
+    }
 
     /// <inheritdoc/>
     public int ForwardMtpArgMax(IMtpState state, int tokenId, int position)

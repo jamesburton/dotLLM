@@ -816,7 +816,7 @@ public interface IModel : IDisposable
             "Check SupportsMtp before creating an IMtpState or calling ForwardMtp. See issue #253.");
 
     /// <summary>
-    /// True when <see cref="ForwardMtpArgMax"/> is implemented natively — typically a GPU backend
+    /// True when <see cref="ForwardMtpArgMax(IMtpState, int, int)"/> is implemented natively — typically a GPU backend
     /// that reduces the draft logits on the device and returns one token id instead of copying the
     /// whole vocabulary row to the host (issue #486). Default <see langword="false"/>: callers use
     /// <see cref="ForwardMtp"/> and take the argmax themselves.
@@ -839,6 +839,23 @@ public interface IModel : IDisposable
     int ForwardMtpArgMax(IMtpState state, int tokenId, int position)
         => throw new NotSupportedException(
             $"{GetType().Name} has no native MTP draft argmax (SupportsMtpArgMax=false); use ForwardMtp.");
+
+    /// <summary>
+    /// True when <see cref="ForwardMtpArgMax(IMtpState, int, int, out float)"/> is implemented: the draft step also reports the softmax probability of
+    /// its argmax token without a host copy of the vocabulary row (#2239 M2: a GPU model computes it on the device; reading the row back costs more than
+    /// the gate it feeds earns). Implies <see cref="SupportsMtpArgMax"/>. Default <see langword="false"/>.
+    /// </summary>
+    bool SupportsMtpDraftConfidence => false;
+
+    /// <summary>
+    /// As <see cref="ForwardMtpArgMax(IMtpState, int, int)"/> (same token, same state effects), and <paramref name="topProb"/> receives the softmax
+    /// probability of the returned token over the full vocabulary row: <c>1 / sum_i exp(l_i - l_max)</c>, accumulated in F32. It is NaN when the model
+    /// could not compute it for this step (callers treat that as "unknown" and do not gate on it).
+    /// </summary>
+    /// <exception cref="NotSupportedException"><see cref="SupportsMtpDraftConfidence"/> is <see langword="false"/>.</exception>
+    int ForwardMtpArgMax(IMtpState state, int tokenId, int position, out float topProb)
+        => throw new NotSupportedException(
+            $"{GetType().Name} has no MTP draft confidence (SupportsMtpDraftConfidence=false); use ForwardMtpArgMax without it.");
 
     /// <summary>
     /// True when <see cref="ForwardGreedyArgMax"/> is implemented: a verify forward that reduces every row's logits to its argmax on the device and
