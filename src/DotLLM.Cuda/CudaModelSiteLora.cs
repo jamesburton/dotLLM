@@ -44,7 +44,11 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
     private readonly List<(ILoraAdapter Adapter, CudaLoraWeightsF16? Weights)> _cache = [];   // most recent last; Weights null = the adapter has no model-level site
 
     /// <summary>The active mutant.</summary>
-    internal Mutant Mutation { get; set; }
+    internal Mutant Mutation { get => _mutation != Mutant.None ? _mutation : TestOverride; set => _mutation = value; }
+    private Mutant _mutation;
+
+    /// <summary>Test seam: a mutant every instance applies (hosts create their applier lazily, so a test cannot reach it before the first adapter forward). <see cref="Mutant.None"/> in production; tests run serially (CUDA collection).</summary>
+    internal static Mutant TestOverride { get; set; }
 
     /// <summary>Delta launches issued (test observable: a scale-0 or absent site must not count).</summary>
     internal long Launches { get; private set; }
