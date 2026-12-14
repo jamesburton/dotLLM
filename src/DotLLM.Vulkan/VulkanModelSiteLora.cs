@@ -81,9 +81,9 @@ internal sealed class VulkanModelSiteLora : IDisposable
     private (nint Hidden, nint X, nint Y, nint Tmp, nint Tok, VulkanLoraAdapter? Lora) _seen;
     private VulkanModule? _scaleModule;
     private ComputePipeline? _scalePipeline;
-    private nint _scalePool;
-    private DescriptorSetCache? _scaleCache;
-    private nint _scaleY;
+    private nint _scalePoolEmb, _scalePoolHead;
+    private DescriptorSetCache? _scaleCacheEmb, _scaleCacheHead;   // one per site: a reset on a changed target must never free a set an earlier, still-unsubmitted dispatch of the same command buffer uses
+    private nint _scaleYEmb, _scaleYHead;
     private readonly Dictionary<string, (VulkanLoraAdapter Lora, VulkanDevice.Buffer G)> _g = new();
     private readonly Dictionary<string, (VulkanLoraAdapter Lora, float[] G)> _gHost = new();   // test inspection
 
@@ -186,7 +186,7 @@ internal sealed class VulkanModelSiteLora : IDisposable
             if (_g.TryGetValue(site, out var old)) old.G.Dispose();
             _g[site] = (lora, buf);
             _gHost[site] = (lora, g);
-            _scaleCache?.Reset(); _scaleY = 0;
+            _scaleCacheEmb?.Reset(); _scaleCacheHead?.Reset(); _scaleYEmb = _scaleYHead = 0;
         }
     }
 
@@ -200,8 +200,10 @@ internal sealed class VulkanModelSiteLora : IDisposable
         Span<VkDescriptorBinding> b = stackalloc VkDescriptorBinding[2];
         b[0] = new VkDescriptorBinding(0); b[1] = new VkDescriptorBinding(1);
         _scalePipeline = _scaleModule.CreateComputePipeline("main", b, pushConstantBytes: 4 * sizeof(uint));
-        _scalePool = KernelSupport.CreateDescriptorPool(_device, buffersPerSet: 2);
-        _scaleCache = new DescriptorSetCache(_device, _scalePool, _scalePipeline, buffersPerSet: 2);
+        _scalePoolEmb = KernelSupport.CreateDescriptorPool(_device, buffersPerSet: 2);
+        _scalePoolHead = KernelSupport.CreateDescriptorPool(_device, buffersPerSet: 2);   // a pool per cache: Reset() bulk-frees its pool
+        _scaleCacheEmb = new DescriptorSetCache(_device, _scalePoolEmb, _scalePipeline, buffersPerSet: 2);
+        _scaleCacheHead = new DescriptorSetCache(_device, _scalePoolHead, _scalePipeline, buffersPerSet: 2);
     }
 
     /// <summary>Records <c>y[r, c] *= g[c]</c> over <paramref name="rows"/> x <paramref name="cols"/> F32 for <paramref name="site"/>'s DoRA scale (after the delta, in the same command buffer). A site without a magnitude records nothing.</summary>
@@ -210,10 +212,12 @@ internal sealed class VulkanModelSiteLora : IDisposable
         if (!HasMagnitude(lora, site) || Mutant == ModelSiteLoraMutant.DoraDropG || rows <= 0) return;
         var g = _g.TryGetValue(site, out var e) && ReferenceEquals(e.Lora, lora) ? e.G : throw new InvalidOperationException("The DoRA scale was not prepared (VulkanModelSiteLora.Prepare).");
         EnsureScale();
-        if (_scaleY != y.Handle) { _scaleCache!.Reset(); _scaleY = y.Handle; }
+        bool emb = site == LoraAdapter.EmbedTokensSite;
+        var cache = emb ? _scaleCacheEmb! : _scaleCacheHead!;
+        if ((emb ? _scaleYEmb : _scaleYHead) != y.Handle) { cache.Reset(); if (emb) _scaleYEmb = y.Handle; else _scaleYHead = y.Handle; }
         KernelSupport.ComputeToComputeBarrier(cmdBuf);   // the base rows / logits and the delta are final
         Span<nint> bufs = stackalloc nint[2] { g.Handle, y.Handle };
-        nint set = _scaleCache!.GetOrCreate(bufs);
+        nint set = cache.GetOrCreate(bufs);
         VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, _scalePipeline!.Pipeline);
         VulkanApi.vkCmdBindDescriptorSets(cmdBuf, VkPipelineBindPoint.Compute, _scalePipeline.Layout, 0, 1, set, 0, 0);
         Span<uint> pc = stackalloc uint[4] { (uint)rows, (uint)cols, Mutant == ModelSiteLoraMutant.DoraShiftedG ? 1u : 0u, 0 };
@@ -229,7 +233,7 @@ internal sealed class VulkanModelSiteLora : IDisposable
     {
         foreach (var k in _kernels.Values) k.InvalidateDescriptorCache();
         _gatherCache?.Reset();
-        _scaleCache?.Reset(); _scaleY = 0;
+        _scaleCacheEmb?.Reset(); _scaleCacheHead?.Reset(); _scaleYEmb = _scaleYHead = 0;
         _seen = default;
     }
 
@@ -381,7 +385,8 @@ internal sealed class VulkanModelSiteLora : IDisposable
         _tokens?.Dispose();
         foreach (var e in _g.Values) e.G.Dispose();
         _g.Clear();
-        if (_scalePool != 0) VulkanApi.vkDestroyDescriptorPool(_device.Handle, _scalePool, 0);
+        if (_scalePoolEmb != 0) VulkanApi.vkDestroyDescriptorPool(_device.Handle, _scalePoolEmb, 0);
+        if (_scalePoolHead != 0) VulkanApi.vkDestroyDescriptorPool(_device.Handle, _scalePoolHead, 0);
         _scalePipeline?.Dispose();
         _scaleModule?.Dispose();
     }

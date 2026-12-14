@@ -290,26 +290,6 @@ public sealed unsafe class VulkanDenseModelSiteLoraTests : IDisposable
         Assert.Contains(LoraAdapter.EmbedTokensSite, ex.Message, StringComparison.Ordinal);
     }
 
-    [SkippableTheory]
-    [InlineData("embed_tokens")]
-    [InlineData("lm_head")]
-    public void ADoraMagnitudeOnAModelSite_IsRefusedByName_NeverRunAsPlainLora(string site)
-    {
-        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
-        string path = Write(false, null, null);
-        using var sf = SafetensorsFile.Open(path);
-        using var m = VulkanTransformerModel.LoadFromSafetensors(sf, Config(1f, false), spv);
-        var s = site == "embed_tokens" ? Emb : Head;
-        using var ad = new LoraAdapter("dora", 2, 4f, [site]);
-        nint b = LoraAdapter.AllocAligned(s.B.Length), a = LoraAdapter.AllocAligned(s.A.Length), mag = LoraAdapter.AllocAligned(s.Out);
-        s.B.CopyTo(new Span<float>((void*)b, s.B.Length)); s.A.CopyTo(new Span<float>((void*)a, s.A.Length));
-        new Span<float>((void*)mag, s.Out).Fill(1f);
-        ad.AddLayerWeights(LoraAdapter.ModelLayerIndex, site, new LoraLayerWeights(a, b, s.In, s.Out, SiteRank: s.Rank, SiteScale: s.Scale, MagnitudeHandle: mag));
-        var ex = Assert.Throws<LoraNotSupportedException>(() => Run(m, ad));
-        Assert.Contains(site, ex.Message, StringComparison.Ordinal);
-        Assert.Contains("DoRA", ex.Message, StringComparison.Ordinal);
-    }
-
     /// <summary>
     /// Gap-4 audit (#2333): a batched forward carrying a per-request adapter. The adapter request takes the per-sequence core (model sites included), the plain request the fused path:
     /// the first must equal the single-sequence adapter forward and move off the base, the second must stay bit-equal to the base run.
