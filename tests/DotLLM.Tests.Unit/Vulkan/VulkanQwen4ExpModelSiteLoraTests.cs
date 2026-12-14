@@ -41,8 +41,8 @@ public sealed class VulkanQwen4ExpModelSiteLoraTests : IDisposable
     private static Func<string, float[], float[]> Merge(Site? emb, Site? head, Func<string, float[], float[]>? layer = null) => (name, data) =>
     {
         if (layer is not null) data = layer(name, data);
-        if (name == "token_embd.weight" && emb is not null) return ModelSiteLoraVkHarness.Add(data, emb.MergedTable(Geo.Vocab, Geo.Hidden));
-        if (name == "output.weight" && head is not null) return ModelSiteLoraVkHarness.Add(data, head.MergedTable(Geo.Vocab, Geo.Hidden));
+        if (name == "token_embd.weight" && emb is not null) return ModelSiteLoraVkHarness.Merge(data, emb, Geo.Vocab, Geo.Hidden);
+        if (name == "output.weight" && head is not null) return ModelSiteLoraVkHarness.Merge(data, head, Geo.Vocab, Geo.Hidden);
         return data;
     };
 
@@ -144,20 +144,52 @@ public sealed class VulkanQwen4ExpModelSiteLoraTests : IDisposable
         Assert.True(badErr > 100f * Math.Max(okErr, 1e-6f) && badErr > 1e-3f, $"{mutant}: the oracle did not notice it (real {okErr:E3}, mutant {badErr:E3})");
     }
 
+    // ── DoRA at the two model sites (#2333 phase 2) ─────────────────────────────────────────────────────────────────
+
+    private static readonly Site EmbD = Emb.WithMagnitude(Geo.Vocab, Geo.Hidden, 101), HeadD = Head.WithMagnitude(Geo.Vocab, Geo.Hidden, 102);
+
+    [SkippableFact]
+    public void Dora_AllCombinations_MatchTheMergedDoraModel_PrefillAndDecode()
+    {
+        Oracle("qwen4exp DoRA embedding+head", EmbD, HeadD);
+        Oracle("qwen4exp DoRA embedding only", EmbD, null);
+        Oracle("qwen4exp DoRA head only", null, HeadD);
+        Oracle("qwen4exp DoRA embedding + plain head", EmbD, Head);
+        Oracle("qwen4exp plain embedding + DoRA head", Emb, HeadD);
+        Oracle("qwen4exp DoRA at scale 0 (still rescales)", EmbD with { Scale = 0f }, HeadD with { Scale = 0f });
+    }
+
+    public static IEnumerable<object[]> DoraMutantCases() => ModelSiteLoraVkHarness.DoraMutantCases();
+
     [SkippableTheory]
-    [InlineData("embed_tokens")]
-    [InlineData("lm_head")]
-    public unsafe void ADoraMagnitudeOnAModelSite_IsRefusedByName(string site)
+    [MemberData(nameof(DoraMutantCases))]
+    public void DoraMutant_BreaksTheMergedDoraOracle(string mutantName, string site)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        var mutant = Enum.Parse<ModelSiteLoraMutant>(mutantName);
+        Site? e = site == "embedding" ? EmbD : null, h = site == "head" ? HeadD : null;
+        using var ad = ToAdapter("sites", 2, 4f, new[] { e, h }.Where(x => x is not null).Select(x => x!).ToArray());
+        var rig = Rig(spv);
+        var merged = Rig(spv, Merge(e, h));
+        float[] oracle = Run(merged, null), good = Run(rig, ad);
+        rig.Vk.ModelSiteMutant = mutant;
+        float[] bad = Run(rig, ad);
+        rig.Vk.ModelSiteMutant = ModelSiteLoraMutant.None;
+        float okErr = Worst(oracle, good), badErr = Worst(oracle, bad);
+        _out.WriteLine($"DoRA {site} {mutant}: real {okErr:E3}, mutant {badErr:E3}");
+        Assert.True(badErr > 100f * Math.Max(okErr, 1e-6f) && badErr > 1e-3f, $"{mutant} at {site}: real {okErr:E3}, mutant {badErr:E3}");
+    }
+
+    [SkippableFact]
+    public unsafe void Dora_OnALayerSite_IsStillRefusedByName()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         var rig = Rig(spv);
-        var s = site == LoraAdapter.EmbedTokensSite ? Emb : Head;
-        using var ad = new LoraAdapter("dora", 2, 4f, [site]);
-        nint b = LoraAdapter.AllocAligned(s.B.Length), a = LoraAdapter.AllocAligned(s.A.Length), mag = LoraAdapter.AllocAligned(s.Out);
-        s.B.CopyTo(new Span<float>((void*)b, s.B.Length)); s.A.CopyTo(new Span<float>((void*)a, s.A.Length)); new Span<float>((void*)mag, s.Out).Fill(1f);
-        ad.AddLayerWeights(LoraAdapter.ModelLayerIndex, site, new LoraLayerWeights(a, b, s.In, s.Out, SiteRank: s.Rank, SiteScale: s.Scale, MagnitudeHandle: mag));
+        using var ad = ToAdapter("mixed", 2, 4f, EmbD, HeadD);
+        nint b = LoraAdapter.AllocAligned(Geo.Hidden * 2), a = LoraAdapter.AllocAligned(Geo.Hidden * 2), mag = LoraAdapter.AllocAligned(Geo.Hidden);
+        new Span<float>((void*)mag, Geo.Hidden).Fill(1f);
+        ad.AddLayerWeights(1, "q_proj", new LoraLayerWeights(a, b, Geo.Hidden, Geo.Hidden, SiteRank: 2, SiteScale: 1f, MagnitudeHandle: mag));
         var ex = Assert.Throws<LoraNotSupportedException>(() => Run(rig, ad, decode: false));
-        Assert.Contains(site, ex.Message, StringComparison.Ordinal);
         Assert.Contains("DoRA", ex.Message, StringComparison.Ordinal);
     }
 }
