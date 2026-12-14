@@ -30,15 +30,15 @@ public static class LoraDora
                 + "(attention and dense FFN sites); GPU, MoE, MLA and hybrid hosts are tracked under #2143. Use a plain LoRA adapter or merge the DoRA adapter offline.");
     }
 
-    /// <summary>True when an entry of a LAYER site (not the embedding / LM-head model sites, <see cref="LoraModelSites.IsModelSiteEntry"/>) carries a DoRA magnitude vector.</summary>
+    /// <summary>True when an entry other than the two model sites <c>embed_tokens</c> / <c>lm_head</c> (a layer site, or any other model-level entry such as the Qwen4-Exp head mixer) carries a DoRA magnitude vector.</summary>
     /// <param name="adapter">The adapter.</param>
     public static bool HasLayerSiteDora(ILoraAdapter adapter)
     {
         ArgumentNullException.ThrowIfNull(adapter);
         if (!adapter.HasDora) return false;
         if (adapter.EnumerateWeights() is not { } entries) return true;   // cannot tell: keep the adapter-wide answer
-        foreach (var (layer, _, _, w) in entries)
-            if (w.HasMagnitude && !LoraModelSites.IsModelSiteEntry(layer)) return true;
+        foreach (var (layer, proj, _, w) in entries)
+            if (w.HasMagnitude && !(layer == LoraAdapter.ModelLayerIndex && proj is LoraAdapter.EmbedTokensSite or LoraAdapter.LmHeadSite)) return true;
         return false;
     }
 

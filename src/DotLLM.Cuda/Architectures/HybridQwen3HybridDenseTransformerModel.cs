@@ -88,6 +88,7 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
         Config = config;
         _headModel = headModel;
         _tailModel = tailModel;
+        _tailModel.HeadDoraGProvider = window => _headModel.TailHeadDoraG(window);   // #2333: the tail applies the host g the head model's CUDA context built
         _numGpuLayers = numGpuLayers;
         VramWarning = vramWarning;
     }
@@ -202,7 +203,7 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
     /// </remarks>
     public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
     {
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(HybridQwen3HybridDenseTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(HybridQwen3HybridDenseTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171: first; embedding (GPU head) and LM-head (CPU tail) DoRA apply (#2333), a layer-site magnitude is refused by name (#2375)
         DrainReleasedLoraAdapters();   // #2143: adapters the registry released since (LoraAdapterLifetime); queues the frees only, so any thread
         if (LoraWindows.IsAdmitted(adapter)) return;   // the decode hot path: one table lookup
         LoraWindows.Admit(adapter, w =>
@@ -239,7 +240,7 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
                            int deviceId, IKvCache? kvCache)
         => ForwardSplit(tokenIds, positions, deviceId, kvCache, adapter: null);
 
-    private ITensor ForwardSplit(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
+    private unsafe ITensor ForwardSplit(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter)
     {
         DotLLM.Core.Lora.ILoraAdapter? headAdapter = null, tailAdapter = null;
@@ -248,6 +249,12 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
             RequireAdapterAcceptable(adapter);   // both halves, before the head advances any state
             var w = LoraWindows.Applied(adapter);   // null where the adapter has no entry on a half's layers: that half runs its base path
             (headAdapter, tailAdapter) = (w[0], w[1]);
+            if (tailAdapter is not null && tailAdapter.HasDora)   // g of the tail's LM head, before either half runs
+            {
+                var (ptr, qt, rot) = _tailModel.HeadTableForDora;
+                CudaModelSiteLora.RowBasis? primal = rot is null ? null : (rows, count, width) => rot.RotateInverseInPlace(rows, count, width);
+                _headModel.PrepareTailHeadDora(tailAdapter, new CudaModelSiteLora.DoraTable(ptr, qt, ToPrimal: primal));
+            }
         }
         var split = kvCache as Qwen3HybridDenseSplitKvCache;
         if (kvCache is not null && split is null)

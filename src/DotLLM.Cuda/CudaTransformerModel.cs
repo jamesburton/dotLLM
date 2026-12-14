@@ -42,7 +42,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaTransformerModel));   // #2171: DoRA is not additive; the delta kernels have no per-output scale yet
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171: DoRA is not additive; the layer-site delta kernels have no per-output scale yet (#2375). The two model sites apply it (#2333).
+        // #2332: the embedding and LM-head sites are applied by every forward of this host (CudaModelSiteLora); checked once here, and skipped by the per-layer validators below.
+        DotLLM.Core.Lora.LoraModelSites.Require(adapter, nameof(CudaTransformerModel), Config.VocabSize, Config.HiddenSize, DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);
         if (_isGemmaFamily)
         {
             ValidateF32DenseAdapter(adapter);
@@ -67,6 +69,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             var spellings = new HashSet<(int Layer, string Kind, bool Plural)>();
             foreach (var (layer, proj, _, w) in entries)
             {
+                if (DotLLM.Core.Lora.LoraModelSites.IsModelSiteEntry(layer)) continue;   // admitted above (LoraModelSites.Require)
                 if (proj.StartsWith("mlp.shared_expert.", StringComparison.Ordinal)) spellings.Add((layer, proj[(proj.LastIndexOf('.') + 1)..], false));
                 else if (proj.StartsWith("mlp.shared_experts.", StringComparison.Ordinal)) spellings.Add((layer, proj[(proj.LastIndexOf('.') + 1)..], true));
                 string? why = proj switch
@@ -269,6 +272,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         while (_loraReleased is not null && _loraReleased.TryTake(out var released))
         {
             if (DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_loraValidated, released)) _loraValidated = null;
+            _modelSite?.Release(released);   // #2332: the embedding / LM-head factors
             if (_cudaLora is not null && DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_cudaLora.Source, released))
             {
                 _context.MakeCurrent();
@@ -393,6 +397,40 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     // loop to gate fused decode kernels off and apply the per-projection delta.
     private ILoraAdapter? _currentAdapter;
     private CudaLoraWeights? _cudaLora;
+    private CudaModelSiteLora? _modelSite;   // #2332: embedding / LM-head LoRA (staged factors per adapter + the stage-1 scratch), created on first use
+
+    /// <summary>The embedding / LM-head LoRA applier (#2332).</summary>
+    private CudaModelSiteLora ModelSite => _modelSite ??= new CudaModelSiteLora(_kernels) { DoraTables = CudaModelSiteLora.TablesFromWeights(_weights, _cpuWeights) };
+
+    /// <summary>Test seam: the model-site LoRA applier (mutants, launch counter).</summary>
+    internal CudaModelSiteLora ModelSiteLoraForTest => ModelSite;
+
+    /// <summary>The staged embedding / LM-head factors of the adapter of the forward in flight (null: none, so no delta runs).</summary>
+    private CudaLoraWeightsF16? ModelSiteWeights => _currentAdapter is null ? null : _modelSite?.Lookup(_currentAdapter);
+
+    /// <summary>Stages the adapter's model-level sites (#2332) and sizes their scratch for <paramref name="rows"/> rows, before the forward enqueues anything.</summary>
+    private void StageModelSites(ILoraAdapter adapter, int rows)
+    {
+        if (!LoraModelSites.HasAny(adapter)) return;
+        ModelSite.RequireKernels(nameof(CudaTransformerModel), f16Activations: !_isGemmaFamily && !_isGemma4 && !_useHighPrecisionForward);
+        if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();
+        ModelSite.Stage(adapter, rows);
+        _loraReleased.Watch(adapter);
+    }
+
+    /// <summary>Admits, before any request of a batch runs, the device bytes the embedding / LM-head factors of its not-yet-staged adapters need.</summary>
+    private void AdmitBatchModelSites(IReadOnlyList<SequenceForwardRequest> requests)
+    {
+        long need = 0; var seen = new HashSet<ILoraAdapter>(ReferenceEqualityComparer.Instance);
+        foreach (var r in requests)
+        {
+            if (r.Adapter is not { } a || LoraScale.IsZero(a) || !seen.Add(a) || _modelSite?.Lookup(a) is not null) continue;
+            need += CudaModelSiteLora.PlannedSiteBytes(a);
+        }
+        if (need > 0)
+            CudaAdmission.EnsureFits($"embedding / LM-head LoRA factors of a {seen.Count}-adapter batch", need,
+                remedies: "Use lower-rank adapters, fewer distinct adapters per batch, or free GPU memory");
+    }
 
     /// <summary>
     /// Steady-state status of the single-token decode CUDA graph (last decode step). Diagnostic only.
@@ -1780,6 +1818,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 _weights.TokenEmbedDevice, _weights.TokenEmbedQuantType,
                 _state.TokenIdsDevice, _state.HiddenState,
                 seqLen, hiddenSize, s);
+        if (_currentAdapter is not null)   // #2332: embedding LoRA, on the freshly gathered rows, before the PostEmbedding tap (the tap sees the adapted embedding)
+            ModelSite.ApplyEmbedding(ModelSiteWeights, _state.TokenIdsDevice, _state.HiddenState, hiddenIsF16: true, seqLen, s);
         MarkProfile(ProfileCategory.Embed);
         // Tap: the embedding, F16 and unscaled (a Flint stream is scaled only from layer 0's attention add on).
         if (ts is not null && !ts.TapSite(HookPoint.PostEmbedding, -1, true, seqLen, _state.HiddenState, h, 1f, s, out tapAt))
@@ -2522,6 +2562,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 _state.NormOutput + (nint)((long)row * hiddenSize * h), rowOut,
                 _weights.OutputOutputDim, _weights.OutputInputDim, 1);
         }
+        if (_currentAdapter is not null)   // #2332: LM-head LoRA on the raw F16 logits of every projected row, before the F32 convert
+            ModelSite.ApplyHead(ModelSiteWeights, _state.NormOutput, logitRows == 1 ? _state.LogitsF16 : _rowLogitsF16, f16: true, logitRows, s);
         MarkProfile(ProfileCategory.LmHead);
 
         if (logitRows == 1)
@@ -2723,6 +2765,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             // below would otherwise leave earlier requests' KV advanced when a later request's adapter is refused.
             for (int i = 0; i < requests.Count; i++)
                 if (requests[i].Adapter is { } ga) { RequireAdapterAcceptable(ga); RequireLoraRoute(requests[i].KvCache); }
+            AdmitBatchModelSites(requests);   // #2332
             if (_isGemma4) AdmitBatchGemma4Lora(requests);   // #2143 review: Gemma 4 factors + stage-1 tmp, in request order
             else if (_isGemmaFamily) AdmitBatchF32DenseLora(requests);
             var fallback = new ITensor[requests.Count];
@@ -2737,6 +2780,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         for (int i = 0; i < requests.Count; i++)
             if (requests[i].Adapter is { } ra) { RequireAdapterAcceptable(ra); RequireLoraRoute(requests[i].KvCache); }   // #2108
         AdmitBatchLora(requests);   // #2131 review: device memory too, before ANY request runs (the tapped path included)
+        AdmitBatchModelSites(requests);   // #2332
 
         // A tap delivers after the stream synchronize that ends each forward, so every request runs its own synchronous forward
         // instead of the deferred pinned-logits batch (one synchronize for the whole batch); the request index is the sample's sequence id.
@@ -2753,6 +2797,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             if (hasAdapter)
             {
                 StageAdapter(r.Adapter!, r.TokenIds.Length);
+                StageModelSites(r.Adapter!, r.TokenIds.Length);   // #2332
                 _currentAdapter = r.Adapter;
                 _moeLora = StageMoeLora(r.Adapter!);
             }
@@ -2802,6 +2847,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             StageGemma4Lora(adapter, tokenIds.Length);   // F16 factors for the F32 Gemma 4 forward (#2159); the F16-activation staging below does not apply
         else if (_isGemmaFamily) StageF32DenseLora(adapter, tokenIds.Length);   // F16 factors read by the fused kernel against F32 activations (#2160); admitted in the staging (#2143)
         else StageAdapter(adapter, tokenIds.Length);
+        StageModelSites(adapter, tokenIds.Length);   // #2332: embedding / LM-head factors (admitted before the forward enqueues anything)
 
         _currentAdapter = adapter;
         _moeLora = StageMoeLora(adapter);
@@ -3990,6 +4036,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             _weights.TokenEmbedDevice, _weights.TokenEmbedQuantType,
             _state.TokenIdsDevice, _state.HiddenStateF32,
             seqLen, hiddenSize, s);
+        if (_currentAdapter is not null)   // #2332: embedding LoRA on the F32 rows, before any embedding scale (Gemma 4 scales right below)
+            ModelSite.ApplyEmbedding(ModelSiteWeights, _state.TokenIdsDevice, _state.HiddenStateF32, hiddenIsF16: false, seqLen, s);
 
         long hiddenBytesF32 = (long)seqLen * hiddenSize * sizeof(float);
         CudaDriverApi.cuMemcpyDtoDAsync_v2(_state.ResidualF32, _state.HiddenStateF32,
@@ -4117,6 +4165,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                     ProjectCpuLmHead(_cpuWeights.OutputWeight, _cpuWeights.OutputQuantType,
                         pNorm, (float*)result.DataPointer, _cpuWeights.OutputOutputDim,
                         _cpuWeights.OutputInputDim);
+                    // #2332: LM-head LoRA on the host logits (the head runs on the CPU here): the shared CPU reference, before any soft-cap
+                    if (_currentAdapter is not null && ModelSiteWeights is not null)
+                        DotLLM.Models.Architectures.ModelSiteLora.ApplyHead(_currentAdapter, pNorm, (float*)result.DataPointer, 1, hiddenSize, vocabSize, null, ModelSite.HostHeadG(_currentAdapter));
                 }
             }
             finally
@@ -4133,6 +4184,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 _state.NormOutput, _state.LogitsF16,
                 _weights.OutputOutputDim, _weights.OutputInputDim, 1);
             _kernels.LaunchConvertF16ToF32(_state.LogitsF16, _state.LogitsF32, vocabSize, s);
+            if (_currentAdapter is not null)   // #2332: LM-head LoRA on the raw F32 logits (before any soft-cap)
+                ModelSite.ApplyHead(ModelSiteWeights, _state.NormOutputF32, _state.LogitsF32, f16: false, 1, s);
             _stream.Synchronize();
             CudaDriverApi.cuMemcpyDtoH_v2(result.DataPointer, _state.LogitsF32,
                 (nuint)(vocabSize * sizeof(float))).ThrowOnError();
@@ -4190,9 +4243,13 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             _weights.TokenEmbedDevice, _weights.TokenEmbedQuantType,
             _state.TokenIdsDevice, _state.HiddenStateF32,
             seqLen, hiddenSize, s);
+        bool lateEmb = _currentAdapter is not null && ModelSite.EmbeddingAfterScaleMutant;   // test mutant only: the delta after the scale (wrong)
+        if (_currentAdapter is not null && !lateEmb)   // #2332: embedding LoRA on the F32 rows, before any embedding scale (Gemma 4 scales right below)
+            ModelSite.ApplyEmbedding(ModelSiteWeights, _state.TokenIdsDevice, _state.HiddenStateF32, hiddenIsF16: false, seqLen, s);
         float embedScale = Config.EmbeddingScale ?? 1.0f;
         if (embedScale != 1.0f)
             _kernels.LaunchScaleInplaceF32(_state.HiddenStateF32, seqLen * hiddenSize, embedScale, s);
+        if (lateEmb) ModelSite.ApplyEmbedding(ModelSiteWeights, _state.TokenIdsDevice, _state.HiddenStateF32, hiddenIsF16: false, seqLen, s);
 
         // Dense-PLE (#734): per-layer inputs built on the host with the exact CPU-oracle code, uploaded layer-major.
         if (Config.PerLayerEmbedding is not null)
@@ -4254,6 +4311,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 ProjectF32(_weights.OutputWeightQuant + (nint)(r0 * rowBytes), _weights.OutputQuantType, 0,
                     _state.NormOutputF32, _state.LogitsF32 + (nint)((long)r0 * sizeof(float)), rows, inDim, 1);
             }
+            if (_currentAdapter is not null)   // #2332: LM-head LoRA on the raw chunked F32 logits (before the soft-cap)
+                ModelSite.ApplyHead(ModelSiteWeights, _state.NormOutputF32, _state.LogitsF32, f16: false, 1, s);
             if (softcap > 0f)
                 _kernels.LaunchSoftcapInplaceF32(_state.LogitsF32, vocabSize, softcap, s);
             _stream.Synchronize();
@@ -4272,6 +4331,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                     ProjectCpuLmHead(_cpuWeights.OutputWeight, _cpuWeights.OutputQuantType,
                         pNorm, (float*)result.DataPointer, _cpuWeights.OutputOutputDim,
                         _cpuWeights.OutputInputDim);
+                    // #2332: LM-head LoRA on the host logits (the head runs on the CPU here): the shared CPU reference, before any soft-cap
+                    if (_currentAdapter is not null && ModelSiteWeights is not null)
+                        DotLLM.Models.Architectures.ModelSiteLora.ApplyHead(_currentAdapter, pNorm, (float*)result.DataPointer, 1, hiddenSize, vocabSize, null, ModelSite.HostHeadG(_currentAdapter));
                 }
             }
             finally
@@ -4295,6 +4357,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 _state.NormOutput, _state.LogitsF16,
                 _weights.OutputOutputDim, _weights.OutputInputDim, 1);
             _kernels.LaunchConvertF16ToF32(_state.LogitsF16, _state.LogitsF32, vocabSize, s);
+            if (_currentAdapter is not null)   // #2332: LM-head LoRA on the raw F32 logits (before any soft-cap)
+                ModelSite.ApplyHead(ModelSiteWeights, _state.NormOutputF32, _state.LogitsF32, f16: false, 1, s);
             if (softcap > 0f)
                 _kernels.LaunchSoftcapInplaceF32(_state.LogitsF32, vocabSize, softcap, s);
             _stream.Synchronize();
@@ -4831,9 +4895,13 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             _weights.TokenEmbedDevice, _weights.TokenEmbedQuantType,
             _state.TokenIdsDevice, _state.ResidualF32,
             seqLen, hiddenSize, s);
+        bool lateEmb = _currentAdapter is not null && ModelSite.EmbeddingAfterScaleMutant;   // test mutant only: the delta after the scale (wrong)
+        if (_currentAdapter is not null && !lateEmb)   // #2332: embedding LoRA, before the sqrt(hidden) embedding scale
+            ModelSite.ApplyEmbedding(ModelSiteWeights, _state.TokenIdsDevice, _state.ResidualF32, hiddenIsF16: false, seqLen, s);
         float embedScale = Config.EmbeddingScale ?? 1.0f;
         if (embedScale != 1.0f)
             _kernels.LaunchScaleInplaceF32(_state.ResidualF32, seqLen * hiddenSize, embedScale, s);
+        if (lateEmb) ModelSite.ApplyEmbedding(ModelSiteWeights, _state.TokenIdsDevice, _state.ResidualF32, hiddenIsF16: false, seqLen, s);
 
         for (int layer = 0; layer < Config.NumLayers; layer++)
         {
@@ -4962,6 +5030,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             _state.NormOutput, _state.LogitsF16,
             _weights.OutputOutputDim, _weights.OutputInputDim, 1);
         _kernels.LaunchConvertF16ToF32(_state.LogitsF16, _state.LogitsF32, vocabSize, s);
+        if (_currentAdapter is not null)   // #2332: LM-head LoRA on the raw logits, before the Granite divisor and the soft-cap
+            ModelSite.ApplyHead(ModelSiteWeights, _state.NormOutputF32, _state.LogitsF32, f16: false, 1, s);
         // Granite logit scale: logits are divided by logits_scaling (before any soft-cap; Granite has none).
         if (logitScale != 1.0f)
             _kernels.LaunchScaleInplaceF32(_state.LogitsF32, vocabSize, 1.0f / logitScale, s);
@@ -5888,6 +5958,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         DisposeStepGraph();          // the exec first: it was captured against the scratch below
         _denseDecodeV2.Dispose();
         _cudaLora?.Dispose();
+        _modelSite?.Dispose();
         _g4Lora?.Dispose();
         DisposeMlaLora();
         if (_loraHpTmp != 0) { CudaDriverApi.cuMemFree_v2(_loraHpTmp); _loraHpTmp = 0; }

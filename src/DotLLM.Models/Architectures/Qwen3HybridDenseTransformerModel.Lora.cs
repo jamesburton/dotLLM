@@ -157,15 +157,26 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
         { throw new LoraNotSupportedException(ex.Message); }
     }
 
-    private void ValidateLoraAdapter(ILoraAdapter adapter)
+    /// <summary>The F16 per-vocab-row DoRA g of the LM head for a window adapter (host memory owned by the supplier), set by the split host (#2333). Null on a standalone model, which refuses DoRA.</summary>
+    internal Func<ILoraAdapter, nint>? HeadDoraGProvider { get; set; }
+
+    /// <summary>The tail's LM-head base table (host pointer, stored type) and its Hadamard rotator when the head is folded, for the split host's DoRA norms (#2333).</summary>
+    internal (nint Ptr, DotLLM.Core.Configuration.QuantizationType Qt, HadamardActivationRotator? Rotator) HeadTableForDora => (_outputWeight, _outputQuantType, _hadamard);
+
+    private nint _headDoraG;   // the current forward's head g (0 = plain LoRA)
+
+    private void ValidateLoraAdapter(ILoraAdapter adapter, bool tailHeadDora = false)
     {
-        if (ReferenceEquals(adapter, _loraValidated)) return;
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(Qwen3HybridDenseTransformerModel));   // #2171
+        if (!tailHeadDora && ReferenceEquals(adapter, _loraValidated)) return;
+        if (tailHeadDora)   // the split tail applies DoRA at the LM head only (its window carries no embedding site); a layer-site magnitude stays refused by name (#2375)
+            DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(Qwen3HybridDenseTransformerModel), new ModelSiteSupport(true, true, Dora: true));
+        else
+            DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(Qwen3HybridDenseTransformerModel));   // #2171
         var entries = adapter.EnumerateWeights()
             ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites; the Qwen3.5 hybrid validates every site before compute.");
         var kinds = _layout.LayerKind;
         // The embedding gather and the LM-head delta (#2334): model-level sites, applied by EmbedTokens / the head (not by a layer); admitted through the shared check.
-        LoraModelSites.Require(adapter, nameof(Qwen3HybridDenseTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);
+        LoraModelSites.Require(adapter, nameof(Qwen3HybridDenseTransformerModel), Config.VocabSize, Config.HiddenSize, tailHeadDora ? new ModelSiteSupport(true, true, Dora: true) : ModelSiteSupport.Both);
         foreach (var (layer, proj, region, w) in entries)
         {
             if (LoraModelSites.IsModelSiteEntry(layer)) continue;
@@ -197,7 +208,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
                 throw new ArgumentException(
                     $"LoRA adapter '{adapter.Name}' layer {layer} '{proj}' is {w.InputDim}x{w.OutputDim}; the base projection is {inDim}x{outDim}.");
         }
-        _loraValidated = adapter;
+        if (!tailHeadDora) _loraValidated = adapter;
     }
 
     /// <summary>Adds the adapter's delta for <paramref name="proj"/> of <paramref name="layer"/> to <paramref name="y"/> when the current forward carries an adapter that targets it.</summary>

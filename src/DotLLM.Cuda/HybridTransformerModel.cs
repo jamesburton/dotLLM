@@ -82,6 +82,10 @@ public sealed unsafe class HybridTransformerModel : IModel
     // path is byte-identical to the 4-arg Forward.
     private ILoraAdapter? _currentAdapter;
     private CudaLoraWeights? _cudaLora;
+    private CudaModelSiteLora? _modelSite;   // #2332: GPU-side embedding LoRA (factors staged separately: CudaLoraWeights holds layer sites only); the LM head is the CPU phase's, via the shared ModelSiteLora
+
+    /// <summary>Test seam: the embedding LoRA applier (mutants, launch count).</summary>
+    internal CudaModelSiteLora? ModelSiteLoraForTest => _modelSite;
     private readonly LoraReleaseInbox _loraReleased = new();   // #2143: adapters the registry released, freed at the next adapter forward
 
     /// <inheritdoc/>
@@ -526,7 +530,10 @@ public sealed unsafe class HybridTransformerModel : IModel
     private void DrainReleasedLora()
     {
         while (_loraReleased is not null && _loraReleased.TryTake(out var released))
+        {
             if (DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_cudaLora?.Source, released)) { _cudaLora!.Dispose(); _cudaLora = null; }
+            _modelSite?.Release(released);
+        }
     }
 
     /// <inheritdoc/>
@@ -546,15 +553,25 @@ public sealed unsafe class HybridTransformerModel : IModel
         if (adapter is null)
             return Forward(tokenIds, positions, deviceId, kvCache); // byte-equivalent
         // Validated BEFORE the zero-scale shortcut (#2131 review): an adapter this model cannot run is refused at weight 0 too, never silently accepted.
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(HybridTransformerModel));
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(HybridTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // layer-site DoRA stays refused (#2375); the two model sites apply it (#2333)
         if (!adapter.IsCompatible(Config))
             throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' is not compatible with the loaded model (layer count, hidden size, or per-projection dimensions mismatch).");
         if (LoraScale.IsZero(adapter))
             return Forward(tokenIds, positions, deviceId, kvCache); // a zero-scale delta would still turn -0 into +0 (#2131): the base forward is bit-identical
 
+        // #2332: the embedding and LM-head sites are applied (the GPU embedding rows / the CPU head); both are admitted once, by shape, with the per-layer check below.
+        LoraModelSites.Require(adapter, nameof(HybridTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);
         _context.MakeCurrent();
         // #2143: a staged adapter the registry has since released is freed here, on this model's thread (LoraAdapterLifetime).
         if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();
+        if (LoraModelSites.Embedding(adapter) is not null || adapter.HasDora)
+        {
+            _modelSite ??= new CudaModelSiteLora(_kernels) { DoraTables = CudaModelSiteLora.TablesFromCpu(_cpuWeights) };
+            _modelSite.RequireKernels(nameof(HybridTransformerModel), f16Activations: true);
+            _modelSite.EnsureDora(adapter);   // #2333: g from the host tables, before anything is enqueued
+            _modelSite.Stage(adapter, tokenIds.Length);   // admitted against free VRAM before anything is enqueued
+            _loraReleased?.Watch(adapter);
+        }
         // #2143: grow the rank scratch first (admitted, allocate-then-free: a refusal leaves the previous adapter staged and usable), then replace a different adapter's
         // factors, forgetting the old ones BEFORE staging so a staging failure leaves no adapter staged rather than a disposed one whose Source still matches.
         _gpuState.EnsureLoraRank(adapter.Rank);
@@ -656,6 +673,9 @@ public sealed unsafe class HybridTransformerModel : IModel
             _gpuWeights.TokenEmbedDevice, _gpuWeights.TokenEmbedQuantType,
             _gpuState.TokenIdsDevice, _gpuState.HiddenState,
             seqLen, hiddenSize, s);
+        // #2332: embedding LoRA on the F16 rows, before the residual copy and the first norm read them (no-op without an adapter / the site / at scale 0).
+        if (_currentAdapter is not null)
+            _modelSite?.ApplyEmbedding(_modelSite.Lookup(_currentAdapter), _gpuState.TokenIdsDevice, _gpuState.HiddenState, hiddenIsF16: true, seqLen, s);
 
         // 3. Layer 0 setup: copy hidden→residual, RmsNorm→NormOutput
         long hiddenBytes = (long)seqLen * hiddenSize * h;
@@ -909,7 +929,10 @@ public sealed unsafe class HybridTransformerModel : IModel
 
             // If no GPU layers, we need to do embedding lookup on CPU
             if (gpuLayers == 0)
+            {
                 EmbeddingLookupCpu(tokenIds, hidden, hiddenSize);
+                if (_currentAdapter is not null) DotLLM.Models.Architectures.ModelSiteLora.AddEmbeddingRows(_currentAdapter, tokenIds, hidden, hiddenSize, _modelSite?.HostEmbeddingG(_currentAdapter) ?? 0);   // #2332
+            }
 
             var repackedLayers = _cpuWeights.RepackedLayers;
 
@@ -1227,6 +1250,9 @@ public sealed unsafe class HybridTransformerModel : IModel
                 var rwOutput = _cpuWeights.RepackedOutput ?? default;
                 GemvInterleaved(_cpuWeights.OutputWeight, _cpuWeights.OutputQuantType,
                     lastHidden, logits, _cpuWeights.OutputOutputDim, _cpuWeights.OutputInputDim, in rwOutput);
+                // #2332: LM-head LoRA on the raw logits of the final-normed last row (the shared CPU reference; no-op without the site / at scale 0).
+                if (_currentAdapter is not null)
+                    DotLLM.Models.Architectures.ModelSiteLora.ApplyHead(_currentAdapter, lastHidden, logits, 1, hiddenSize, vocabSize, _threadPool, _modelSite?.HostHeadG(_currentAdapter) ?? 0);
             }
 
             // Return [1, vocabSize]
@@ -1716,6 +1742,7 @@ public sealed unsafe class HybridTransformerModel : IModel
         _spillMonitor.Dispose();
         _context.MakeCurrent();
         _cudaLora?.Dispose();
+        _modelSite?.Dispose();
         _gpuState.Dispose();
         _gpuWeights.Dispose();
         _kernels.Dispose();

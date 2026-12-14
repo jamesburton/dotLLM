@@ -9,6 +9,9 @@ public readonly record struct ModelSiteSupport(bool Embedding, bool Head, bool D
     /// <summary>A host with a token embedding and an LM head, no DoRA.</summary>
     public static readonly ModelSiteSupport Both = new(true, true);
 
+    /// <summary>A host with a token embedding and an LM head that also applies the DoRA per-feature scale at both sites (#2333).</summary>
+    public static readonly ModelSiteSupport BothWithDora = new(true, true, Dora: true);
+
     /// <summary>A host with a token embedding but no LM head (the embedding encoders, #2163).</summary>
     public static readonly ModelSiteSupport EmbeddingOnly = new(true, false);
 }

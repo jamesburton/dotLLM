@@ -72,6 +72,9 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
     /// <summary>The adapter this hook was staged from.</summary>
     public ILoraAdapter Source => _weights.Source;
 
+    /// <summary>The staged F16 factors (every site of the adapter, the model-level embedding / LM-head entries included, #2332).</summary>
+    internal CudaLoraWeightsF16 Weights => _weights;
+
     /// <summary>Layer whose experts the next <see cref="Apply"/> calls address (set by the model before each MoE layer).</summary>
     public int Layer { get; set; }
 
