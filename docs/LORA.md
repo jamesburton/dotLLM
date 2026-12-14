@@ -220,11 +220,17 @@ with a message saying so. Supporting them would take an adapter-owned replacemen
 the shared base table on every device, with its own prefix-cache identity); it is not implemented. Before this change the embedding tensors were skipped silently (an adapter that changed the
 embedding ran with the change dropped).
 
-**Hosts.** CPU dense host (`TransformerModel`): applies both sites, on every forward path. Every other host refuses an adapter that carries either site by name, per site, before any compute
-(its admission knows only layer-keyed sites): `CudaTransformerModel`, `VulkanTransformerModel`, the CUDA/Vulkan/CPU Qwen3.5 hybrids, `Qwen3MoeHybrid` (CPU/CUDA/Vulkan), Qwen4Exp, LFM2-MoE. **Remaining
-work**, per host: a gather kernel for the embedding (the down factor is `[rank, vocab]`; a GPU host wants it transposed `[vocab, rank]` at staging, as llama.cpp stores it) and one more
-linear site after the head GEMM, ahead of the soft-cap, on each of those hosts. The CPU path factors are F16/BF16/F32 as loaded (no FP32 widening), and no vocab-wide F32 transposed-A cache is
-built for these sites (precision rule 1).
+**Hosts.** The shared pieces are `LoraModelSites` (Core: lookup, one admission `Require` with per-site shape / DoRA / host-capability checks), `ModelSiteLora` (CPU embedding row gather and head delta, the CPU reference every device is compared with) and the
+layer windows of a split model (`LayerWindowLoraAdapter` passes the model sites to the first / last window). Per-host status follows (#2332, #2333, #2334, #2344).
+
+### Model sites: CPU hosts (#2334, #2344)
+<!-- section owned by the CPU agent -->
+
+### Model sites: CUDA hosts (#2332, #2344)
+<!-- section owned by the CUDA agent -->
+
+### Model sites: Vulkan hosts (#2333, #2344)
+<!-- section owned by the Vulkan agent -->
 
 Verification: `LoraEmbeddingLmHeadTests`: the real peft (`scripts/lora/peft_embedding_lmhead_oracle.py` -> `peft_embedding_lmhead_oracle.json`: plain and Gemma-scaled embeddings, tied and untied),
 and merged-weights models on the CPU host (embedding table and head rebuilt as `W + scale * delta`, tied models rebuilt with different tables); `GgufLoraAdapterLoaderTests` for `token_embd`
