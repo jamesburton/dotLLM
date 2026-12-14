@@ -156,7 +156,8 @@ public static class OlalaLoraSites
     /// <param name="adapter">The adapter.</param>
     /// <param name="modelName">Model name for the message.</param>
     /// <param name="config">Olala model configuration.</param>
-    public static void Validate(ILoraAdapter adapter, string modelName, ModelConfig config)
+    /// <param name="modelSitesAdmitted">True when the host applies the embedding / LM-head sites and has already admitted them with <see cref="LoraModelSites.Require"/> (#2333); false (the default) refuses them by name.</param>
+    public static void Validate(ILoraAdapter adapter, string modelName, ModelConfig config, bool modelSitesAdmitted = false)
     {
         ArgumentNullException.ThrowIfNull(adapter);
         LoraDora.RequireNone(adapter, modelName);   // #2171: DoRA is not additive; no Olala host applies the per-output magnitude scale
@@ -165,7 +166,7 @@ public static class OlalaLoraSites
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");
         List<string>? bad = null;
         foreach (var (layer, proj, _, _) in entries)
-            if (Classify(proj) == SiteKind.None) (bad ??= []).Add($"layer {layer} '{proj}'");
+            if (!(modelSitesAdmitted && LoraModelSites.IsModelSiteEntry(layer)) && Classify(proj) == SiteKind.None) (bad ??= []).Add($"layer {layer} '{proj}'");
         if (bad is not null)
             throw new LoraNotSupportedException(
                 $"LoRA '{adapter.Name}': {modelName} has no apply site for these adapter targets: {string.Join(", ", bad.Take(8))}{(bad.Count > 8 ? $", and {bad.Count - 8} more" : "")}. Adaptable: M layers ssm_in / ssm_in_dyn, "
@@ -174,6 +175,7 @@ public static class OlalaLoraSites
                 + "the geodesic scalars, the embedding and the LM head cannot be adapted. The adapter is refused rather than half applied.");
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (modelSitesAdmitted && LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: embed_tokens / lm_head, admitted by the host's LoraModelSites.Require
             string site = $"LoRA '{adapter.Name}' layer {layer} '{proj}'";
             if (region != LoraRegion.Any) throw new LoraNotSupportedException($"{site}: region-scoped entries are not supported by {modelName}.");
             if ((uint)layer >= (uint)config.NumLayers) throw new LoraNotSupportedException($"{site}: the model has {config.NumLayers} layers.");

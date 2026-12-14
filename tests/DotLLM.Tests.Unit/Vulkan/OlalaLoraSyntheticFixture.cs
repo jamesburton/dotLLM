@@ -117,7 +117,8 @@ internal static unsafe class OlalaLoraSyntheticFixture
 
     /// <summary>GGUF tensor of an adapter site and the expert index (-1 for a dense site).</summary>
     public static (string Tensor, int Expert) TensorOf(int layer, string site)
-        => OlalaLoraSites.TryParseExpertSite(site, out int e, out bool up)
+        => layer == LoraAdapter.ModelLayerIndex ? (site == LoraAdapter.LmHeadSite ? "output.weight" : "token_embd.weight", -1)   // #2333: the model sites
+        : OlalaLoraSites.TryParseExpertSite(site, out int e, out bool up)
             ? ($"blk.{layer}.{(up ? "ffn_up_exps" : "ffn_down_exps")}.weight", e)
             : ($"blk.{layer}.{site}.weight", -1);
 
@@ -134,7 +135,7 @@ internal static unsafe class OlalaLoraSyntheticFixture
     /// Writes a GGUF equal to <paramref name="src"/> except that every adapted site holds <c>W + (alpha / rank) A B</c>: in the tensor's own type (<paramref name="asF32"/> false: BF16 for the BF16
     /// tensors, the router stays F32), or as F32 everywhere (<paramref name="asF32"/> true: a CPU-only measurement of the BF16 merge floor). The caller deletes the file.
     /// </summary>
-    public static string WriteMerged(GgufFile src, ILoraAdapter adapter, bool asF32 = false)
+    public static string WriteMerged(GgufFile src, ILoraAdapter adapter, bool asF32 = false, bool embeddingAsBf16 = false)
     {
         var merged = new Dictionary<string, float[]>();
         foreach (var (layer, site, _, w) in adapter.EnumerateWeights()!)
@@ -148,9 +149,23 @@ internal static unsafe class OlalaLoraSyntheticFixture
                 Dequantize.ToFloat32(src.TensorDataPointer(d), inDim * rows, d.QuantizationType, data);
                 merged[tensor] = data;
             }
-            if (w.InputDim != inDim || w.OutputDim != outDim) throw new InvalidOperationException($"{tensor}: adapter {w.InputDim}x{w.OutputDim} vs {inDim}x{outDim}");
             double scale = adapter.ScaleFor(in w);   // this site's own rank and scale (#2207)
             int rank = adapter.RankFor(in w);
+            if (layer == LoraAdapter.ModelLayerIndex && site == LoraAdapter.EmbedTokensSite)
+            {
+                // PEFT embedding: A [hidden, rank] (out x rank), B [rank, vocab]; token t's row gains scale * A B[:, t]. The table is [vocab rows][hidden] (shape [hidden, vocab]).
+                if (w.InputDim != outDim || w.OutputDim != inDim) throw new InvalidOperationException($"{tensor}: embedding adapter {w.InputDim}x{w.OutputDim} vs table {outDim}x{inDim}");
+                float* ea = (float*)w.AHandle, eb = (float*)w.BHandle;
+                for (long tok = 0; tok < outDim; tok++)
+                    for (long h = 0; h < inDim; h++)
+                    {
+                        double acc = 0;
+                        for (int r = 0; r < rank; r++) acc += (double)ea[h * rank + r] * eb[r * outDim + tok];
+                        data[tok * inDim + h] = (float)(data[tok * inDim + h] + scale * acc);
+                    }
+                continue;
+            }
+            if (w.InputDim != inDim || w.OutputDim != outDim) throw new InvalidOperationException($"{tensor}: adapter {w.InputDim}x{w.OutputDim} vs {inDim}x{outDim}");
             long baseOff = Math.Max(expert, 0) * outDim * inDim;
             float* a = (float*)w.AHandle, b = (float*)w.BHandle;
             for (long o = 0; o < outDim; o++)
@@ -177,7 +192,7 @@ internal static unsafe class OlalaLoraSyntheticFixture
             uint type;
             if (merged.TryGetValue(d.Name, out var data))
             {
-                if (asF32 || d.QuantizationType == QuantizationType.F32)
+                if ((asF32 && !(embeddingAsBf16 && d.Name == "token_embd.weight")) || d.QuantizationType == QuantizationType.F32)
                 {
                     bytes = new byte[Pad32(data.Length * 4L)];
                     Buffer.BlockCopy(data, 0, bytes, 0, data.Length * 4);
