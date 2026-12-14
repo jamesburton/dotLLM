@@ -1858,13 +1858,20 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     };
 
     /// <summary>
+    /// #2239 D3: the multi-row Q5_K indexed MMVQ (one-row decode: class C gate/up and the Q8_1 down) reads each super-block as uvec4s and unpacks word-parallel
+    /// (<c>moe_indexed_matmul_q5_k_mmvq_mr_v.comp</c>, bit-identical to the scalar-read shader, the one-row analogue of D5). <c>DOTLLM_VK_MOE_Q5K_MR_VEC=0</c> or
+    /// setting this (A/B) restores the scalar reads.
+    /// </summary>
+    internal static bool Q5KMrVec { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_Q5K_MR_VEC") != "0";
+
+    /// <summary>
     /// The Q5_K / Q6_K indexed MMVQ for <paramref name="qt"/>: the multi-row variant (NR output rows per workgroup, #2239 V2) when
     /// <paramref name="multiRow"/> and it exists and divides <paramref name="m"/>, else the one-row kernel. Counts the multi-row pick.
     /// </summary>
     private MoeIndexedMatmulKQuantMmvqKernel PickKQuantMmvq(QuantizationType qt, bool multiRow, int m)
     {
         bool q5 = qt == QuantizationType.Q5_K;
-        if (multiRow && KQuantMrEnabled && (q5 ? _kernels.MoeMmvqQ5KMr : _kernels.MoeMmvqQ6KMr) is { } mr && (m % mr.RowsPerGroup) == 0)
+        if (multiRow && KQuantMrEnabled && (q5 ? (Q5KMrVec ? _kernels.MoeMmvqQ5KMrVec ?? _kernels.MoeMmvqQ5KMr : _kernels.MoeMmvqQ5KMr) : _kernels.MoeMmvqQ6KMr) is { } mr && (m % mr.RowsPerGroup) == 0)
         {
             CountSmallRow(q5 ? SmallRowPath.MoeQ5KMr : SmallRowPath.MoeQ6KMr);
             return mr;
