@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using DotLLM.Core.Lora;
 using DotLLM.Cuda;
+using DotLLM.Models.Architectures;
 using DotLLM.Tests.Unit.Models.Lora;
 using Xunit;
 
@@ -29,6 +30,8 @@ public abstract unsafe class CudaModelSiteLoraHostSuite : IDisposable
     protected virtual IEnumerable<string> InertMutants => [];
     /// <summary>The host adds the embedding delta to host rows with the shared CPU <c>ModelSiteLora</c> (Nemotron-H, the Qwen3.5 dense hybrid): the device embedding mutants are inert there, the CPU ones apply.</summary>
     protected virtual bool EmbeddingOnHost => false;
+    /// <summary>The head delta is applied by the shared CPU <c>ModelSiteLora.ApplyHead</c> (the CPU tail of a split host): the device head mutants are inert there, the CPU ones apply.</summary>
+    protected virtual bool HeadOnHost => false;
 
     private float[] Emb => ModelSiteLoraKit.RandomTable(V, Hidden, TableAmp, 11);
     private float[] Head => ModelSiteLoraKit.RandomTable(V, Hidden, TableAmp, 12);
@@ -146,6 +149,16 @@ public abstract unsafe class CudaModelSiteLoraHostSuite : IDisposable
                 float err = ModelSiteLoraKit.Worst(expected, ModelSiteLoraKit.WithMutant(cpuMutant, () => Run(rt, kit.Adapter)));
                 Console.WriteLine($"{GetType().Name} host-row mutant {cpuMutant}: deviates {err:E3} (tolerance {Tol(expected):E2})");
                 Assert.True(err > 20 * Tol(expected), $"host-row mutant {cpuMutant} survived: deviates only {err:E2} (tolerance {Tol(expected):E2})");
+            }
+        }
+        if (HeadOnHost)
+        {
+            foreach (var m in new[] { "DropHead", "ScaleIgnored", "HeadWrongARank", "ApplyTwice" }) inert.Add(m);
+            foreach (var cpuMutant in new[] { ModelSiteLora.SiteMutant.DropHead, ModelSiteLora.SiteMutant.HeadIgnoreScale })
+            {
+                float err = ModelSiteLoraKit.Worst(expected, ModelSiteLoraKit.WithMutant(cpuMutant, () => Run(rt, kit.Adapter)));
+                Console.WriteLine($"{GetType().Name} host-head mutant {cpuMutant}: deviates {err:E3} (tolerance {Tol(expected):E2})");
+                Assert.True(err > 20 * Tol(expected), $"host-head mutant {cpuMutant} survived: deviates only {err:E2} (tolerance {Tol(expected):E2})");
             }
         }
         foreach (var mutant in Enum.GetValues<CudaModelSiteLora.Mutant>())

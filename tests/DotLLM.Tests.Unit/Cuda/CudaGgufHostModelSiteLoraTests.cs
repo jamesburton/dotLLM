@@ -485,3 +485,122 @@ public sealed unsafe class CudaQwen3MoeHybridModelSiteLoraTests : CudaModelSiteL
         return new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray();
     }
 }
+
+/// <summary>
+/// The Qwen3.5 dense hybrid split across the GPU head half and the CPU tail (#2332): one layer on the GPU. Window 0 owns the embedding (host rows after the Hadamard inverse), the last window owns the head,
+/// so the head delta is the CPU tail's (<c>ModelSiteLora.ApplyHead</c>). The split returns every row.
+/// </summary>
+public sealed unsafe class CudaHybridQwen3HybridDenseModelSiteLoraTests : CudaModelSiteLoraHostSuite
+{
+    protected override bool EmbeddingOnHost => true;
+    protected override bool HeadOnHost => true;
+    protected override int Hidden => DotLLM.Models.Gguf.SyntheticQwen35HybridDenseMtpGguf.HiddenSize;
+    protected override float TableAmp => 0.1f;
+
+    protected override object Build(SiteTables t, string ptx)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"dotllm-cuda-q35split-{Environment.ProcessId}-{Guid.NewGuid():N}.gguf");
+        File.WriteAllBytes(path, SyntheticQwen35HybridDenseMtpGguf.Build(withMtp: false, tiedOutput: t.Head is null, vocabOverride: t.Vocab, editTensor: (name, values) => name switch
+        {
+            "token_embd.weight" => t.Emb,
+            "output.weight" => t.Head!,
+            _ => values,
+        }));
+        Owned.Add(new TempFileDisposer(path));
+        var gguf = GgufFile.Open(path);
+        var host = HybridQwen3HybridDenseTransformerModel.LoadFromGguf(gguf, GgufModelConfigExtractor.Extract(gguf.Metadata), numGpuLayers: 1, deviceId: 0, ThreadingConfig.SingleThreaded);
+        Owned.Add(gguf); Owned.Add(host);
+        var head = (CudaQwen3HybridDenseTransformerModel)typeof(HybridQwen3HybridDenseTransformerModel)
+            .GetField("_headModel", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(host)!;
+        head.LoraTmpBf16Override = false;
+        return host;
+    }
+
+    protected override float[] Run(object model, ILoraAdapter? adapter)
+    {
+        var m = (HybridQwen3HybridDenseTransformerModel)model;
+        m.ResetSequenceState();
+        using var r = m.Forward([1, 300, 7, 299, 4], [0, 1, 2, 3, 4], -1, null, adapter);
+        return new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray();
+    }
+}
+
+/// <summary>The llama-style CPU/GPU partial-offload split (#2332): two of four dense layers on the GPU (F16 hidden state), the CPU half produces the LM head and returns the last row only. The embedding delta joins on the GPU rows, the head delta on the CPU.</summary>
+public sealed unsafe class CudaHybridTransformerModelSiteLoraTests : CudaModelSiteLoraHostSuite
+{
+    private const int Hid = 32, Heads = 2, KvHeads = 1, HeadDim = 16, Inter = 32, Layers = 4, MaxSeq = 16;
+    protected override int Hidden => Hid;
+    protected override bool HeadOnHost => true;
+    protected override float TableAmp => 0.2f;
+
+    private sealed class Fixture : IDisposable
+    {
+        private readonly List<nint> _allocs = [];
+        public ModelConfig Config = null!;
+        public TransformerWeights Weights = null!;
+
+        private nint Alloc(float[] data)
+        {
+            nint p = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)((long)data.Length * 4), 64);
+            _allocs.Add(p);
+            data.CopyTo(new Span<float>((void*)p, data.Length));
+            return p;
+        }
+
+        public Fixture(SiteTables t)
+        {
+            var rng = new Random(17);
+            float[] Uni(int n) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = ((float)rng.NextDouble() * 2f - 1f) * 0.05f; return a; }
+            float[] Norm(int n) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = 1f + ((float)rng.NextDouble() * 2f - 1f) * 0.05f; return a; }
+            Config = new ModelConfig
+            {
+                Architecture = Architecture.Llama, VocabSize = t.Vocab, HiddenSize = Hid, IntermediateSize = Inter, NumLayers = Layers, NumAttentionHeads = Heads, NumKvHeads = KvHeads, HeadDim = HeadDim,
+                MaxSequenceLength = MaxSeq, AttentionType = AttentionType.GQA, PositionEncodingType = PositionEncodingType.RoPE,
+                RoPEConfig = new DotLLM.Core.PositionEncoding.RoPEConfig(Theta: 10000f, DimensionCount: HeadDim, Type: RoPEType.NeoX),
+                ActivationFunction = ActivationFunction.SiLU, NormType = NormType.RMSNorm, NormEpsilon = 1e-5f, TiedEmbeddings = false,
+            };
+            nint emb = Alloc(t.Emb), output = Alloc(t.Head ?? t.Emb);
+            float[] outNorm = Norm(Hid);
+            int qOut = Heads * HeadDim, kvOut = KvHeads * HeadDim;
+            var layers = new TransformerLayerWeights[Layers];
+            for (int i = 0; i < Layers; i++)
+            {
+                float[] an = Norm(Hid), fn = Norm(Hid);
+                layers[i] = new TransformerLayerWeights(
+                    attnNormWeight: an,
+                    qWeight: Alloc(Uni(qOut * Hid)), qQuantType: QuantizationType.F32, qOutputDim: qOut, qInputDim: Hid,
+                    kWeight: Alloc(Uni(kvOut * Hid)), kQuantType: QuantizationType.F32, kOutputDim: kvOut, kInputDim: Hid,
+                    vWeight: Alloc(Uni(kvOut * Hid)), vQuantType: QuantizationType.F32, vOutputDim: kvOut, vInputDim: Hid,
+                    oWeight: Alloc(Uni(Hid * qOut)), oQuantType: QuantizationType.F32, oOutputDim: Hid, oInputDim: qOut,
+                    ffnNormWeight: fn,
+                    gateWeight: Alloc(Uni(Inter * Hid)), gateQuantType: QuantizationType.F32, gateOutputDim: Inter, gateInputDim: Hid,
+                    upWeight: Alloc(Uni(Inter * Hid)), upQuantType: QuantizationType.F32, upOutputDim: Inter, upInputDim: Hid,
+                    downWeight: Alloc(Uni(Hid * Inter)), downQuantType: QuantizationType.F32, downOutputDim: Hid, downInputDim: Inter);
+            }
+            Weights = TransformerWeights.CreateFromSafetensors(emb, QuantizationType.F32, t.Vocab, Hid, layers, outNorm, output, QuantizationType.F32, t.Vocab, Hid, new List<nint>());
+        }
+
+        public void Dispose()
+        {
+            Weights?.Dispose();
+            foreach (var p in _allocs) System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)p);
+            _allocs.Clear();
+        }
+    }
+
+    protected override object Build(SiteTables t, string ptx)
+    {
+        var fx = new Fixture(t);
+        Owned.Add(fx);
+        var m = HybridTransformerModel.BuildFromPrebuiltWeights(fx.Weights, fx.Config, numGpuLayers: 2, deviceId: 0, threading: ThreadingConfig.SingleThreaded, ptxDir: ptx);
+        Owned.Add(m);
+        return m;
+    }
+
+    protected override float[] Run(object model, ILoraAdapter? adapter)
+    {
+        var m = (HybridTransformerModel)model;
+        using var r = ((IModel)m).Forward([1, 300, 7, 299, 4], [0, 1, 2, 3, 4], -1, null, adapter);
+        return new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray();
+    }
+}
