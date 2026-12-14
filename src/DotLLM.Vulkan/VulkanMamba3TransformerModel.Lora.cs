@@ -22,6 +22,14 @@ namespace DotLLM.Vulkan;
 /// </summary>
 public sealed partial class VulkanMamba3TransformerModel
 {
+    /// <summary>The largest rank over the adapter's entries (layer and model sites): sizes the stage-1 tmp of a batched admission (#2333).</summary>
+    private static int MaxSiteRank(ILoraAdapter a)
+    {
+        int r = a.Rank;
+        if (a.EnumerateWeights() is { } e) foreach (var (_, _, _, w) in e) r = Math.Max(r, a.RankFor(in w));
+        return r;
+    }
+
     private string? _spvDir;
     private VulkanLoraAdapter.FactorFormat? _loraDefaultFormat;
     private VulkanLoraAdapterCache? _loraCache;
@@ -169,7 +177,7 @@ public sealed partial class VulkanMamba3TransformerModel
         var fmt = FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment());
         long tmp = 0;
         foreach (var r in requests)
-            if (Effective(r.Adapter) is { } a) tmp = Math.Max(tmp, (long)r.TokenIds.Length * a.Rank * (Bf16TmpUsable(fmt) ? sizeof(ushort) : sizeof(float)));
+            if (Effective(r.Adapter) is { } a) tmp = Math.Max(tmp, (long)r.TokenIds.Length * MaxSiteRank(a) * (Bf16TmpUsable(fmt) ? sizeof(ushort) : sizeof(float)));
         VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), fmt, LoraSiteContract, scratchBytes: Math.Max(0, tmp - _loraTmpBytes));
     }
 

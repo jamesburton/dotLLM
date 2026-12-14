@@ -230,7 +230,32 @@ layer windows of a split model (`LayerWindowLoraAdapter` passes the model sites 
 <!-- section owned by the CUDA agent -->
 
 ### Model sites: Vulkan hosts (#2333, #2344)
-<!-- section owned by the Vulkan agent -->
+`embed_tokens` and `lm_head` are applied on the Vulkan hosts below (never merged, never dropped; DoRA on either is refused by site name). The uploader stages them as model entries
+(`LoraAdapter.ModelLayerIndex = -2`) with `alpha / rank` (or the site's own `SiteScale`) folded into `B`, in the adapter's factor format (F16 / BF16 / F32). Shared helper `VulkanModelSiteLora`
+(F32 residual and F32 logits): the embedding is a column gather of the down factor (`lora_embed_gather.comp`, `tmp[t, r] = B[r, tok[t]]`, an exact copy into an F32 tmp) followed by the fused
+delta kernel; the head is one fused delta GEMV on the final-normed rows. **No rank cap**; the tmp is sized by `max(adapter rank, MaxLayerSiteRank)` (including model sites). A site at scale 0 is
+skipped, bit-identical to the base; an adapter with only model sites runs.
+
+| Host | Embedding | Head | Where the delta joins |
+|---|---|---|---|
+| `VulkanTransformerModel` (dense, Gemma, MLA, last-row head, all-row diffusion head) | applies | applies | embedding: after the gather barrier, before the embedding scale; head: after the base head matmul, before soft-cap / divisor. Last-row head reads the last normed row. |
+| `VulkanTransformerModel` embedding extraction (`ForwardHidden`, `ForwardHiddenForPooling`, `ForwardHiddenBatch` with an adapter; Qwen3-Embedding) | applies, with every layer site | `lm_head` refused by name (no head runs) | with an adapter each document runs on its own (the packed multi-document path has no adapter hook); every pooling row selection tested |
+| `VulkanQwen3HybridDenseTransformerModel` | applies | applies | before the image inject; the head reads the pre-rotation normed rows |
+| `VulkanQwen3MoeHybridTransformerModel` | applies | applies | after `RecordEmbeddingGather`; after the logits matmul |
+| `VulkanQwen4ExpTransformerModel` | applies | applies | after `RecordEmbedding` + barrier; head in the single-row and chunked paths. MTP draft heads and absorb stay base (as on CPU). |
+| `VulkanNemotronHTransformerModel` | applies | applies | batched `ForwardBatch` with per-request adapters goes through the adapted path |
+| `VulkanMamba3TransformerModel` (#2344) | applies | applies | the refusal is lifted; SISO and MIMO tested (fixture vocab 16) |
+| `VulkanLfm2MoeTransformerModel`, `VulkanLfm3TransformerModel` | applies | applies | tied models keep the embedding and head deltas separate: the head reads the base table |
+| `VulkanPipelineTransformerModel` | applies on stage 0 | applies on the last stage | each model site runs on exactly one stage (`LayerWindowLoraAdapter.IsCompatibleAt` now passes `ModelLayerIndex` entries through) |
+| `VulkanBertEncoderModel`, `VulkanGemmaEmbeddingModel` | applies (host side) | `lm_head` refused by name | these hosts sum embedding rows on the host before upload, so the delta is computed on the host (`HostEmbeddingLora`, F32) before the type / position add and the F16 rounding (BERT), or before the embedding scale and the BF16 rounding (Gemma). The uploader still stages the unused device copy of the layer -2 entries (small waste). |
+| `VulkanOlalaTransformerModel` | applies | applies | the delta joins BEFORE Olala's L2 normalisation of the embedding row (`normalize_embeddings_ngpt` is part of the lookup, so the result equals a merged table `unit(E + delta)`; adding to the normalised row would differ by the row norm). It is fused into the gather: `olala_embed_lora_*` computes `E[id] + A B[:, id]` per element, no scratch. The head runs `olala_lora_b` (new `xOff` push word: the last-row path) + `olala_lora_a` on the F32 logits with an F32 tmp. |
+| `VulkanInkling2TransformerModel` | **refused by name** | **refused by name** | NOT implemented (own slab uploader and F16 / BF16 / F32 activation kernels); pinned by `VulkanInkling2ModelSiteLoraTests` |
+
+Verification (`FullyQualifiedName~ModelSiteLora`, `DOTLLM_GPU_TESTS=1`, Radeon 8060S): per host a merged-weights oracle (the same Vulkan model rebuilt on `W + scale * delta`, tied hosts against an untied twin), scale-0 bit
+identity (per site), per-site rank and scale (embedding rank 5 / scale 1.5, head rank 3 / scale 0.5, layer sites rank 7), an adapter with only model sites, and one mutant per site through internal seams
+(`ModelSiteLoraMutant`: drop, token + 1, wrong stride, doubled, head drop / doubled; `ModelSiteLoraMutantOrder.EmbeddingAfterScale` on the dense host) that the oracle must fail. Measured hook-vs-merged error is 1e-7..6e-7 on
+the F32-residual hosts (LFM3 2e-5), against adapter effects of 0.4..3 and mutant errors of 0.04..5.3. Fixture limits: Mamba3 vocab 16, Olala vocab 96 / hidden 64, encoders vocab 48 / hidden 64; the other hosts use vocab ~300.
+The Olala embedding is gated at the residual (within one BF16 ulp of the merged table's rows) because that synthetic model amplifies a one-ulp flip to the size of the adapter effect on the logits; its head is gated on the logits (2e-7).
 
 Verification: `LoraEmbeddingLmHeadTests`: the real peft (`scripts/lora/peft_embedding_lmhead_oracle.py` -> `peft_embedding_lmhead_oracle.json`: plain and Gemma-scaled embeddings, tied and untied),
 and merged-weights models on the CPU host (embedding table and head rebuilt as `W + scale * delta`, tied models rebuilt with different tables); `GgufLoraAdapterLoaderTests` for `token_embd`
