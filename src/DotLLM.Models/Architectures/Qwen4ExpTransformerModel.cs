@@ -60,6 +60,13 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
     /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
     public bool SupportsSpeculativeVerifyWithAdapter => true;
 
+    /// <inheritdoc/>
+    /// <remarks>
+    /// #2291: <c>Forward(..., adapter, mtpState)</c> runs the adapter-applied trunk and the head absorbs its residual rows; the head itself is the base head (it only proposes), so a
+    /// rejected round restores the checkpoint and replays under the adapter. Covered by <c>Qwen4ExpMtpAdapterTests</c> (identity, a drop-the-adapter mutant that must diverge, zero-scale).
+    /// </remarks>
+    public bool SupportsMtpWithAdapter => true;
+
     private readonly record struct MatRef(nint Ptr, QuantizationType Qt, int In, int Out);
 
     private sealed class GrWeights
