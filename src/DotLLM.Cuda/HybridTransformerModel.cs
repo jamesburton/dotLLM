@@ -553,21 +553,22 @@ public sealed unsafe class HybridTransformerModel : IModel
         if (adapter is null)
             return Forward(tokenIds, positions, deviceId, kvCache); // byte-equivalent
         // Validated BEFORE the zero-scale shortcut (#2131 review): an adapter this model cannot run is refused at weight 0 too, never silently accepted.
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(HybridTransformerModel));
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerDora(adapter, nameof(HybridTransformerModel));   // layer-site DoRA stays refused (#2375); the two model sites apply it (#2333)
         if (!adapter.IsCompatible(Config))
             throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' is not compatible with the loaded model (layer count, hidden size, or per-projection dimensions mismatch).");
         if (LoraScale.IsZero(adapter))
             return Forward(tokenIds, positions, deviceId, kvCache); // a zero-scale delta would still turn -0 into +0 (#2131): the base forward is bit-identical
 
         // #2332: the embedding and LM-head sites are applied (the GPU embedding rows / the CPU head); both are admitted once, by shape, with the per-layer check below.
-        LoraModelSites.Require(adapter, nameof(HybridTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);
+        LoraModelSites.Require(adapter, nameof(HybridTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);
         _context.MakeCurrent();
         // #2143: a staged adapter the registry has since released is freed here, on this model's thread (LoraAdapterLifetime).
         if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();
-        if (LoraModelSites.Embedding(adapter) is not null)
+        if (LoraModelSites.Embedding(adapter) is not null || adapter.HasDora)
         {
-            _modelSite ??= new CudaModelSiteLora(_kernels);
+            _modelSite ??= new CudaModelSiteLora(_kernels) { DoraTables = CudaModelSiteLora.TablesFromCpu(_cpuWeights) };
             _modelSite.RequireKernels(nameof(HybridTransformerModel), f16Activations: true);
+            _modelSite.EnsureDora(adapter);   // #2333: g from the host tables, before anything is enqueued
             _modelSite.Stage(adapter, tokenIds.Length);   // admitted against free VRAM before anything is enqueued
             _loraReleased?.Watch(adapter);
         }
@@ -930,7 +931,7 @@ public sealed unsafe class HybridTransformerModel : IModel
             if (gpuLayers == 0)
             {
                 EmbeddingLookupCpu(tokenIds, hidden, hiddenSize);
-                if (_currentAdapter is not null) DotLLM.Models.Architectures.ModelSiteLora.AddEmbeddingRows(_currentAdapter, tokenIds, hidden, hiddenSize);   // #2332
+                if (_currentAdapter is not null) DotLLM.Models.Architectures.ModelSiteLora.AddEmbeddingRows(_currentAdapter, tokenIds, hidden, hiddenSize, _modelSite?.HostEmbeddingG(_currentAdapter) ?? 0);   // #2332
             }
 
             var repackedLayers = _cpuWeights.RepackedLayers;
@@ -1251,7 +1252,7 @@ public sealed unsafe class HybridTransformerModel : IModel
                     lastHidden, logits, _cpuWeights.OutputOutputDim, _cpuWeights.OutputInputDim, in rwOutput);
                 // #2332: LM-head LoRA on the raw logits of the final-normed last row (the shared CPU reference; no-op without the site / at scale 0).
                 if (_currentAdapter is not null)
-                    DotLLM.Models.Architectures.ModelSiteLora.ApplyHead(_currentAdapter, lastHidden, logits, 1, hiddenSize, vocabSize, _threadPool);
+                    DotLLM.Models.Architectures.ModelSiteLora.ApplyHead(_currentAdapter, lastHidden, logits, 1, hiddenSize, vocabSize, _threadPool, _modelSite?.HostHeadG(_currentAdapter) ?? 0);
             }
 
             // Return [1, vocabSize]

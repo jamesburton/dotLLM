@@ -33,6 +33,9 @@ public abstract unsafe class CudaModelSiteLoraHostSuite : IDisposable
     protected virtual bool EmbeddingOnHost => false;
     /// <summary>The head delta is applied by the shared CPU <c>ModelSiteLora.ApplyHead</c> (the CPU tail of a split host): the device head mutants are inert there, the CPU ones apply.</summary>
     protected virtual bool HeadOnHost => false;
+    /// <summary>The host applies DoRA at the two model sites (#2333 phase 2): the merged-DoRA, scale-0 and g-mutant tests run, and the model-site DoRA refusal test is replaced by the layer-site one.</summary>
+    protected virtual bool SupportsDora => false;
+    private static readonly string[] DoraMutants = [nameof(CudaModelSiteLora.Mutant.DropDoraScale), nameof(CudaModelSiteLora.Mutant.DoraShiftedG), nameof(CudaModelSiteLora.Mutant.DoraReversedG)];
 
     private float[] Emb => ModelSiteLoraKit.RandomTable(V, Hidden, TableAmp, 11);
     private float[] Head => ModelSiteLoraKit.RandomTable(V, Hidden, TableAmp, 12);
@@ -142,6 +145,7 @@ public abstract unsafe class CudaModelSiteLoraHostSuite : IDisposable
         float good = ModelSiteLoraKit.Worst(expected, Run(rt, kit.Adapter));
         Assert.True(good <= Tol(expected), $"unmutated run is not within tolerance ({good:E3} > {Tol(expected):E2})");
         var inert = new HashSet<string>(InertMutants) { AfterScale };
+        foreach (var dm in DoraMutants) inert.Add(dm);   // a plain-LoRA adapter has no g: covered by the DoRA tests below
         if (EmbeddingOnHost)
         {
             foreach (var m in new[] { "DropEmbedding", "EmbeddingWrongToken", "EmbeddingRowMajor", "EmbeddingWrongARank" }) inert.Add(m);
@@ -178,11 +182,79 @@ public abstract unsafe class CudaModelSiteLoraHostSuite : IDisposable
     public void DoraMagnitudeOnAModelSite_IsRefusedByName_NeverRunAsPlainLora()
     {
         string ptx = Ready();
+        Skip.If(SupportsDora, "this host applies DoRA at the model sites (see the Dora_* tests)");
         using var dora = new LoraAdapter("dora", 5, 10f, ["lm_head"]);
         dora.AddLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite,
             new LoraLayerWeights(LoraAdapter.AllocAligned(V * 5), LoraAdapter.AllocAligned(5 * Hidden), Hidden, V, MagnitudeHandle: LoraAdapter.AllocAligned(V)));
         object m = B(ptx, Emb, Head);
         var ex = Assert.ThrowsAny<LoraNotSupportedException>(() => Run(m, dora));
+        Assert.Contains("DoRA", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // ---- DoRA at the model sites (#2333 phase 2) ------------------------------------------------------------------------------------------------------------------------------------------------------------
+    // Oracle: the SAME host over tables rebuilt as g (.) (W + dW) in double (ModelSiteLoraKit.DoraMerge*, independent of ModelSiteDora and every kernel; peft DoraEmbeddingVariant / DoraLinearVariant).
+
+    private float[] DoraEmbTable(ModelSiteLoraKit kit, bool site) => site ? kit.DoraMergeEmbedding(Emb, V, Hidden) : Emb;
+    private float[] DoraHeadTable(ModelSiteLoraKit kit, bool site) => site ? kit.DoraMergeHead(Head, V, Hidden) : Head;
+
+    [SkippableTheory]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, true)]
+    public void Dora_ModelSitesOnlyAdapter_MatchesMergedDoraWeights(bool embed, bool head, bool scaleZero)
+    {
+        string ptx = Ready();
+        Skip.IfNot(SupportsDora, "this host refuses DoRA at the model sites by name");
+        using var kit = scaleZero ? new ModelSiteLoraKit(V, Hidden, embed, head, embScale: 0f, headScale: 0f, dora: true) : new ModelSiteLoraKit(V, Hidden, embed, head, dora: true);
+        float[] expected = Run(B(ptx, DoraEmbTable(kit, embed), DoraHeadTable(kit, head)), null);
+        object rt = B(ptx, Emb, Head);
+        float[] actual = Run(rt, kit.Adapter), baseline = Run(rt, null);
+        float moved = ModelSiteLoraKit.Worst(expected, baseline), err = ModelSiteLoraKit.Worst(expected, actual);
+        Console.WriteLine($"{GetType().Name} DoRA embed={embed} head={head} scale0={scaleZero}: effect {moved:E3}, runtime-vs-merged-DoRA {err:E3}, tolerance {Tol(expected):E2}");
+        Assert.True(moved > 20 * Tol(expected), $"fixture too weak: DoRA moves the logits by only {moved:E2}");
+        Assert.True(err <= Tol(expected), $"DoRA embed={embed} head={head} scale0={scaleZero}: runtime vs merged {err:E3} (effect {moved:E3}, tolerance {Tol(expected):E2})");
+    }
+
+    /// <summary>Dropped g (plain LoRA), g shifted one feature, g in reverse order: each must leave the merged-DoRA oracle behind by 20x the tolerance.</summary>
+    [SkippableFact]
+    public void Dora_Fixture_DetectsEveryGMutant()
+    {
+        string ptx = Ready();
+        Skip.IfNot(SupportsDora, "this host refuses DoRA at the model sites by name");
+        using var kit = new ModelSiteLoraKit(V, Hidden, true, true, dora: true);
+        float[] expected = Run(B(ptx, DoraEmbTable(kit, true), DoraHeadTable(kit, true)), null);
+        object rt = B(ptx, Emb, Head);
+        float good = ModelSiteLoraKit.Worst(expected, Run(rt, kit.Adapter));
+        Assert.True(good <= Tol(expected), $"unmutated DoRA run is not within tolerance ({good:E3} > {Tol(expected):E2})");
+        if (EmbeddingOnHost || HeadOnHost)
+        {
+            float err = ModelSiteLoraKit.Worst(expected, ModelSiteLoraKit.WithMutant(ModelSiteLora.SiteMutant.DropDoraScale, () => Run(rt, kit.Adapter)));
+            Console.WriteLine($"{GetType().Name} host DropDoraScale: deviates {err:E3} (tolerance {Tol(expected):E2})");
+            Assert.True(err > 20 * Tol(expected), $"host-path DropDoraScale survived: deviates only {err:E2}");
+        }
+        foreach (var name in DoraMutants)
+        {
+            if (InertMutants.Contains(name)) continue;
+            CudaModelSiteLora.TestOverride = Enum.Parse<CudaModelSiteLora.Mutant>(name);
+            float err;
+            try { err = ModelSiteLoraKit.Worst(expected, Run(rt, kit.Adapter)); }
+            finally { CudaModelSiteLora.TestOverride = CudaModelSiteLora.Mutant.None; }
+            Console.WriteLine($"{GetType().Name} DoRA mutant {name}: deviates {err:E3} (tolerance {Tol(expected):E2})");
+            Assert.True(err > 20 * Tol(expected), $"DoRA mutant {name} survived: deviates only {err:E2} (tolerance {Tol(expected):E2})");
+        }
+    }
+
+    /// <summary>A DoRA magnitude on a LAYER site still refuses by name (tracked in #2375): the model-site-only DoRA adapter is accepted, the same adapter plus one layer magnitude is not.</summary>
+    [SkippableFact]
+    public void Dora_LayerSiteMagnitude_IsStillRefusedByName()
+    {
+        string ptx = Ready();
+        Skip.IfNot(SupportsDora, "this host refuses DoRA at the model sites by name");
+        using var kit = new ModelSiteLoraKit(V, Hidden, true, true, dora: true);
+        kit.Adapter.AddLayerWeights(0, "self_attn.q_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(Hidden * 2), LoraAdapter.AllocAligned(2 * Hidden), Hidden, Hidden, MagnitudeHandle: LoraAdapter.AllocAligned(Hidden)));
+        object m = B(ptx, Emb, Head);
+        var ex = Assert.ThrowsAny<LoraNotSupportedException>(() => Run(m, kit.Adapter));
         Assert.Contains("DoRA", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
 

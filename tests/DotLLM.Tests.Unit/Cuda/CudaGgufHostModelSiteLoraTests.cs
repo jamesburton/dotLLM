@@ -588,6 +588,7 @@ public sealed unsafe class CudaHybridTransformerModelSiteLoraTests : CudaModelSi
 {
     protected override int Hidden => CudaDenseSiteFixture.Hid;
     protected override bool HeadOnHost => true;
+    protected override bool SupportsDora => true;
     protected override float RelTol => 3e-3f;   // measured runtime-vs-merged 1.2e-3 (the F16 hidden-state stream); the head-scale mutant deviates 0.23
     protected override float TableAmp => 0.2f;
 
