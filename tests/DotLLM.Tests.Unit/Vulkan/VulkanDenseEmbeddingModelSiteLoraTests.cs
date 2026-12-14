@@ -109,6 +109,44 @@ public sealed unsafe class VulkanDenseEmbeddingModelSiteLoraTests : IDisposable
         Assert.True(err <= 1e-4f * Math.Max(1f, oracle.Max(MathF.Abs)), $"{pooling}: runtime vs merged {err:E3} (effect {effect:E3})");
     }
 
+    /// <summary>DoRA at the embedding site on the extraction entry (#2333 phase 2): g (.) (E + s dE) against the merged-DoRA table, every pooling; scale 0 still rescales; a dropped / shifted g is noticed.</summary>
+    [SkippableTheory]
+    [MemberData(nameof(Poolings))]
+    public void DoraEmbedding_MatchesTheMergedDoraTable_ForEveryPoolingRowSelection(PoolingType pooling)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        float[] baseTable = Rnd(new Random(42), Vocab * Hidden, 0.2f);   // Write(): the first draw of the seed-42 stream is the embedding table
+        foreach (bool zero in new[] { false, true })
+        {
+            var site = zero ? EmbD with { Scale = 0f } : EmbD;
+            using var ad = new LoraAdapter("pool-dora", 5, 6.5f, ["q_proj"]);
+            AddModelSite(ad, site);
+            float[] merged = site.DoraMergedTable(baseTable, Vocab, Hidden), delta = merged.Select((v, i) => v - baseTable[i]).ToArray();
+            string basePath = Write(null, null), mergedPath = Write(delta, null);
+            float[] baseline, runtime, dropped, shifted, oracle;
+            using (var sf = SafetensorsFile.Open(basePath))
+            using (var m = VulkanTransformerModel.LoadFromSafetensors(sf, Config(), spv))
+            {
+                baseline = Pool(m, pooling, null);
+                runtime = Pool(m, pooling, ad);
+                m.ModelSiteMutant = ModelSiteLoraMutant.DoraDropG; dropped = Pool(m, pooling, ad);
+                m.ModelSiteMutant = ModelSiteLoraMutant.DoraShiftedG; shifted = Pool(m, pooling, ad);
+                m.ModelSiteMutant = ModelSiteLoraMutant.None;
+                Assert.True(m.ModelSiteDoraApplied.Embedding > 0, "the embedding g never ran on the extraction entry");
+            }
+            using (var sf = SafetensorsFile.Open(mergedPath))
+            using (var m = VulkanTransformerModel.LoadFromSafetensors(sf, Config(), spv)) oracle = Pool(m, pooling, null);
+            float effect = Worst(oracle, baseline), err = Worst(oracle, runtime), dropErr = Worst(oracle, dropped), shiftErr = Worst(oracle, shifted);
+            Console.WriteLine($"{pooling} DoRA scale0={zero}: runtime vs merged {err:E3} (effect {effect:E3}); dropped-g {dropErr:E3}, shifted-g {shiftErr:E3}");
+            Assert.True(effect > 1e-2f);
+            Assert.True(err <= 1e-4f * Math.Max(1f, oracle.Max(MathF.Abs)), $"{pooling} scale0={zero}: runtime vs merged {err:E3}");
+            Assert.True(dropErr > 100f * Math.Max(err, 1e-6f) && dropErr > 1e-3f, $"dropped g not noticed ({dropErr:E3} vs {err:E3})");
+            Assert.True(shiftErr > 100f * Math.Max(err, 1e-6f) && shiftErr > 1e-3f, $"shifted g not noticed ({shiftErr:E3} vs {err:E3})");
+        }
+    }
+
+    private static readonly Site EmbD = Emb.WithMagnitude(Vocab, Hidden, 101);
+
     /// <summary>The packed multi-document forward runs with the adapter: its rows equal the same documents run one at a time under the same adapter.</summary>
     [SkippableFact]
     public void PackedDocuments_WithAdapter_MatchOneDocumentAtATime()
