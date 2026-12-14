@@ -23,14 +23,15 @@ internal static class ModelSiteLoraVkHarness
     internal static float[] Add(float[] a, float[]? d) { if (d is null) return a; var r = (float[])a.Clone(); for (int i = 0; i < r.Length; i++) r[i] += d[i]; return r; }
 
     internal static (float[] Runtime, float[] Merged, float[] Baseline) Arms(Build build, int vocab, int hidden, Site? emb, Site? head, ModelSiteLoraMutant mutant = ModelSiteLoraMutant.None,
-        float tableAmp = 0.05f, int seed = 5)
+        float tableAmp = 0.05f, int seed = 5, Build? tied = null)
     {
         var rng = new Random(seed);
-        float[] table = Rnd(rng, vocab * hidden, tableAmp), headW = Rnd(rng, vocab * hidden, tableAmp);
+        float[] table = Rnd(rng, vocab * hidden, tableAmp), headW = tied is null ? Rnd(rng, vocab * hidden, tableAmp) : (float[])table.Clone();
         var sites = new[] { emb, head }.Where(s => s is not null).Select(s => s!).ToArray();
         using var adapter = ToAdapter("sites", 2, 4f, sites);
         float[] runtime, baseline, merged;
-        var h = build(table, headW);
+        // A tied host is the runtime arm; its merged twin is the UNTIED model whose head is the base table (so the embedding delta cannot reach the head, and vice versa).
+        var h = (tied ?? build)(table, headW);
         using (h.Owner)
         {
             baseline = h.Run(null);
@@ -42,9 +43,9 @@ internal static class ModelSiteLoraVkHarness
         return (runtime, merged, baseline);
     }
 
-    internal static void AssertOracle(Build build, int vocab, int hidden, Site? emb, Site? head, string what, float tolAbs = 5e-5f, float tolRel = 1e-4f, float minEffect = 1e-2f, float tableAmp = 0.05f)
+    internal static void AssertOracle(Build build, int vocab, int hidden, Site? emb, Site? head, string what, float tolAbs = 5e-5f, float tolRel = 1e-4f, float minEffect = 1e-2f, float tableAmp = 0.05f, Build? tied = null)
     {
-        var (runtime, merged, baseline) = Arms(build, vocab, hidden, emb, head, tableAmp: tableAmp);
+        var (runtime, merged, baseline) = Arms(build, vocab, hidden, emb, head, tableAmp: tableAmp, tied: tied);
         float effect = Worst(merged, baseline), err = Worst(merged, runtime);
         Console.WriteLine($"{what}: runtime vs merged {err:E3} (effect {effect:E3}, peak {merged.Max(MathF.Abs):E2})");
         Assert.True(effect > minEffect, $"fixture too weak ({what}): effect {effect:E2}");
@@ -60,11 +61,11 @@ internal static class ModelSiteLoraVkHarness
     internal static IEnumerable<object[]> MutantCases() => MutantNames.Select(n => new object[] { n });
 
     /// <summary>A mutant must move the oracle error from the measured floor to at least 100x it (and to a visible size).</summary>
-    internal static void AssertMutantDies(Build build, int vocab, int hidden, Site emb, Site head, string mutantName, float minBad = 1e-3f, float tableAmp = 0.05f)
+    internal static void AssertMutantDies(Build build, int vocab, int hidden, Site emb, Site head, string mutantName, float minBad = 1e-3f, float tableAmp = 0.05f, Build? tied = null)
     {
         var mutant = Enum.Parse<ModelSiteLoraMutant>(mutantName);
-        var good = Arms(build, vocab, hidden, emb, head, tableAmp: tableAmp);
-        var bad = Arms(build, vocab, hidden, emb, head, mutant, tableAmp: tableAmp);
+        var good = Arms(build, vocab, hidden, emb, head, tableAmp: tableAmp, tied: tied);
+        var bad = Arms(build, vocab, hidden, emb, head, mutant, tableAmp: tableAmp, tied: tied);
         float okErr = Worst(good.Merged, good.Runtime), badErr = Worst(good.Merged, bad.Runtime);
         Console.WriteLine($"{mutant}: real {okErr:E3}, mutant {badErr:E3}");
         Assert.True(badErr > 100f * Math.Max(okErr, 1e-6f) && badErr > minBad, $"{mutant}: the oracle did not notice it (real {okErr:E3}, mutant {badErr:E3})");

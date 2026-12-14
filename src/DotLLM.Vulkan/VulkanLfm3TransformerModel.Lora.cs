@@ -31,6 +31,12 @@ public sealed unsafe partial class VulkanLfm3TransformerModel
     /// <summary>Delta dispatches recorded (proof hook: the hooks ran).</summary>
     internal long LoraSiteDispatches => _host.LfmLoraSiteDispatches;
 
+    /// <summary>Test seam: the model-site mutant of the shared host's embedding / LM-head helper (#2333).</summary>
+    internal ModelSiteLoraMutant ModelSiteMutant { get => _host.ModelSite.Mutant; set => _host.ModelSite.Mutant = value; }
+
+    /// <summary>Embedding / head delta chains recorded (proof hook, #2333).</summary>
+    internal (long Embedding, long Head) ModelSiteApplied => (_host.ModelSite.AppliedEmbedding, _host.ModelSite.AppliedHead);
+
     /// <inheritdoc/>
     /// <remarks>
     /// Whole-adapter admission before any device work or state change: <see cref="Lfm3LoraSites.Validate"/> (sites, layer kinds, shapes, regions), the declared site contract
@@ -39,13 +45,14 @@ public sealed unsafe partial class VulkanLfm3TransformerModel
     /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
+        LoraModelSites.Require(adapter, nameof(VulkanLfm3TransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2333: a DoRA magnitude on a model site is refused by site name
         if (AlreadyAdmitted(adapter, nameof(VulkanLfm3TransformerModel))) return;
         Lfm3LoraSites.Validate(adapter, nameof(VulkanLfm3TransformerModel), Config);
-        foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)   // #2215: every admitted site is a declared one, so the uploader stages it
-            if (!IsVulkanLoraSiteName(proj))
+        foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)   // #2215: every admitted site is a declared one, so the uploader stages it
+            if (!LoraModelSites.IsModelSiteEntry(layer) && !IsVulkanLoraSiteName(proj))
                 throw new LoraNotSupportedException($"LoRA '{adapter.Name}': site '{proj}' passed LFM3 validation but is not a declared VulkanLfm3TransformerModel site; refused rather than skipped.");
         int sites = 0;
-        foreach (var _ in adapter.EnumerateWeights()!) sites++;
+        foreach (var (layer, _, _, _) in adapter.EnumerateWeights()!) if (!LoraModelSites.IsModelSiteEntry(layer)) sites++;
         if (sites > DescriptorSetCache.Capacity)
             throw new LoraNotSupportedException(
                 $"LoRA '{adapter.Name}': {sites} sites exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold; refused rather than failing mid-forward.");

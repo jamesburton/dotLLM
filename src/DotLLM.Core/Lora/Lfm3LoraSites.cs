@@ -90,6 +90,7 @@ public static class Lfm3LoraSites
         List<string>? bad = null;
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: embed_tokens / lm_head belong to no layer; a host that applies them admits them with LoraModelSites.Require
             string site = $"layer {layer} '{proj}'";
             if (region != LoraRegion.Any) { (bad ??= []).Add($"{site} (region-scoped entries are not supported)"); continue; }
             if ((uint)layer >= (uint)config.NumLayers) { (bad ??= []).Add($"{site} (the model has {config.NumLayers} layers)"); continue; }

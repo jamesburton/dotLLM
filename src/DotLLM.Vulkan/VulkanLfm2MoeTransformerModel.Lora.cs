@@ -79,6 +79,12 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
     /// <summary>Packed expert-delta dispatches recorded (proof hook).</summary>
     internal long LoraExpertDispatches => _host.LfmLoraExpertDispatches;
 
+    /// <summary>Test seam: the model-site mutant of the shared host's embedding / LM-head helper (#2333).</summary>
+    internal ModelSiteLoraMutant ModelSiteMutant { get => _host.ModelSite.Mutant; set => _host.ModelSite.Mutant = value; }
+
+    /// <summary>Embedding / head delta chains recorded (proof hook, #2333).</summary>
+    internal (long Embedding, long Head) ModelSiteApplied => (_host.ModelSite.AppliedEmbedding, _host.ModelSite.AppliedHead);
+
     /// <inheritdoc/>
     /// <remarks>
     /// Whole-adapter admission before any device work or state change: every entry must be a site this model applies (<see cref="Lfm2Lora.Validate"/>: layer kind, shape; routed experts
@@ -87,16 +93,17 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
     /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
+        LoraModelSites.Require(adapter, nameof(VulkanLfm2MoeTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2333: a DoRA magnitude on a model site is refused by site name
         if (AlreadyAdmitted(adapter, nameof(VulkanLfm2MoeTransformerModel))) return;
         Lfm2Lora.Validate(adapter, Config, host: nameof(VulkanLfm2MoeTransformerModel));
-        foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)   // #2215: every admitted site is a declared one, so the uploader stages it
-            if (!IsVulkanLoraSiteName(proj))
+        foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)   // #2215: every admitted site is a declared one, so the uploader stages it
+            if (!LoraModelSites.IsModelSiteEntry(layer) && !IsVulkanLoraSiteName(proj))
                 throw new LoraNotSupportedException($"LoRA '{adapter.Name}': site '{proj}' passed LFM2 validation but is not a declared VulkanLfm2MoeTransformerModel site; refused rather than skipped.");
         // Descriptor-set budget: every token-level site (router included) takes one set in each delta stage's cache, every packed expert BUFFER one in the packed kernel's
         // (one per (layer, projection) unless a group exceeds maxStorageBufferRange and is split, #2143; counted as the Qwen3.5 MoE host does).
         int tokenSites = 0;
-        foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)
-            if (!proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) tokenSites++;
+        foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)
+            if (!LoraModelSites.IsModelSiteEntry(layer) && !proj.StartsWith("mlp.experts.", StringComparison.Ordinal)) tokenSites++;
         int expertBuffers = _host.LfmCountPackedLoraBuffers(adapter);
         if (tokenSites > DescriptorSetCache.Capacity || expertBuffers > DescriptorSetCache.Capacity)
             throw new LoraNotSupportedException(

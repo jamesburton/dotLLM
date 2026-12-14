@@ -61,7 +61,7 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
 
     public static IEnumerable<object[]> SiteRank() => SiteTable.SelectMany(s => new[] { 3, 17 }.Select(r => new object[] { s.Proj, r }));
 
-    internal static byte[] Build(Func<string, float[], float[]>? edit = null, bool q8Projections = false)
+    internal static byte[] Build(Func<string, float[], float[]>? edit = null, bool q8Projections = false, bool untiedHead = false)
     {
         var w = new GgufWriter();
         var rng = new Random(2199);
@@ -96,6 +96,7 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
             }
             Add(p + "ffn_gate.weight", [H, F]); Add(p + "ffn_up.weight", [H, F]); Add(p + "ffn_down.weight", [F, H]);
         }
+        if (untiedHead) Add("output.weight", [H, V]);   // #2333: last, so the rng stream of every other tensor equals the tied fixture's
         return w.Build();
     }
 

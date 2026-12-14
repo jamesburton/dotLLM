@@ -21,6 +21,7 @@ internal static class Lfm2Lora
             ?? throw new LoraNotSupportedException("LFM2 LoRA requires an enumerable adapter so every target can be validated before state changes.");
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: embed_tokens / lm_head belong to no layer; a host that applies them admits them with LoraModelSites.Require
             string site = $"LoRA '{adapter.Name}' layer {layer} projection '{proj}'";
             if (region != LoraRegion.Any) throw new LoraNotSupportedException($"{site}: region-scoped entries are not supported by LFM2 (a text-only model: the region would be silently dropped).");
             if ((uint)layer >= (uint)config.NumLayers) throw new LoraNotSupportedException($"{site}: layer is outside the model.");
