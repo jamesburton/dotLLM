@@ -693,6 +693,23 @@ public sealed class MtpSpeculativeDecoderTests
                 argMaxIds[r] = System.Numerics.Tensors.TensorPrimitives.IndexOfMax(new ReadOnlySpan<float>((void*)(logits.DataPointer + (long)r * VocabSize * sizeof(float)), VocabSize));
         }
 
+        /// <summary>Draft confidence (softmax top-1 probability) of an input token's draft step; non-null makes the mock report <see cref="IModel.SupportsMtpDraftConfidence"/> (needs argmax support).</summary>
+        public Func<int, float>? DraftConfidence { get; init; }
+
+        /// <summary>Draft steps served through the confidence overload.</summary>
+        public int ConfDraftCalls { get; private set; }
+
+        public bool SupportsMtpDraftConfidence => DraftConfidence is not null && _supportsArgMax;
+
+        public int ForwardMtpArgMax(IMtpState state, int tokenId, int position, out float topProb)
+        {
+            if (DraftConfidence is null) throw new NotSupportedException();
+            int top = ForwardMtpArgMax(state, tokenId, position);
+            ConfDraftCalls++;
+            topProb = DraftConfidence(tokenId);
+            return top;
+        }
+
         public bool SupportsMtpArgMax => _supportsArgMax;
 
         public unsafe int ForwardMtpArgMax(IMtpState state, int tokenId, int position)
