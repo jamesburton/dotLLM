@@ -846,6 +846,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         KernelSupport.HostToComputeBarrier(cmdBuf);
         RecordEmbeddingGather(cmdBuf, tokenIds);
         KernelSupport.TransferToComputeBarrier(cmdBuf);
+        if (_currentLora is not null) ModelSite.ApplyEmbedding(cmdBuf, _currentLora, tokenIds, _state.HiddenState, Config.VocabSize, hiddenSize);   // #2333
         _submit.SubmitAndWait();
         if (profActive) { _profEmbedMs += ProfElapsedMs(ref profT0); }
         if (taps is not null
@@ -928,6 +929,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         RecordMatmul(cmdBuf, _weights.OutputWeight, _weights.OutputDeviceQuantType,
             _state.NormOutput, logitsBuf,
             outputDim: _weights.OutputOutputDim, inputDim: _weights.OutputInputDim, seqLen: headRows);
+        if (_currentLora is not null) ModelSite.ApplyHead(cmdBuf, _currentLora, _state.NormOutput, logitsBuf, headRows, hiddenSize, vocabSize);   // #2333
         KernelSupport.ComputeToHostBarrier(cmdBuf);
         _submit.SubmitAndWait();
         if (profActive)
