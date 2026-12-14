@@ -19,6 +19,10 @@ public sealed unsafe partial class CudaMamba3TransformerModel
     private CudaMoeLoraHook? _lora;          // the active adapter's hook while a forward runs
     private CudaMoeLoraHook? _loraStaged;    // cached staging of the last adapter (re-used while the same adapter object is passed)
     private ILoraAdapter? _loraValidated;
+    private CudaModelSiteLora? _modelSite;   // #2344: embedding / LM-head LoRA (factors: the hook's (ModelLayerIndex, site) entries)
+
+    /// <summary>Test seam: the embedding / LM-head LoRA applier (mutants, launch count).</summary>
+    internal CudaModelSiteLora? ModelSiteLoraForTest => _modelSite;
 
     /// <inheritdoc/>
     public bool SupportsRuntimeLora => true;
@@ -40,7 +44,9 @@ public sealed unsafe partial class CudaMamba3TransformerModel
     {
         LoraDora.RequireNone(adapter, nameof(CudaMamba3TransformerModel));   // DoRA is not additive: refused by name, first, before any field is read (#2171)
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        Mamba3Lora.Validate(adapter, nameof(CudaMamba3TransformerModel), _numLayers,
+        // #2344: the embedding / LM-head sites are admitted once by LoraModelSites.Require and applied by CudaModelSiteLora; the per-layer contract sees in_proj / out_proj only.
+        LoraModelSites.Require(adapter, nameof(CudaMamba3TransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);
+        Mamba3Lora.Validate(new LayerWindowLoraAdapter(adapter, 0, _numLayers), nameof(CudaMamba3TransformerModel), _numLayers,
             proj => proj == "in_proj" ? (Config.HiddenSize, _m3.InputProjectionDim) : (_m3.DInner, Config.HiddenSize));
         _loraValidated = adapter;
     }
@@ -76,6 +82,9 @@ public sealed unsafe partial class CudaMamba3TransformerModel
         }
         _loraStaged.TmpBf16Override = LoraTmpBf16Override;
         _loraStaged.Mutation = LoraMutation;
+        _modelSite ??= new CudaModelSiteLora(_kernels);
+        _modelSite.RequireKernels(nameof(CudaMamba3TransformerModel), f16Activations: false);
+        _modelSite.EnsureScratch(adapter, tokenIds.Length);   // #2344: embedding gather / head stage-1 scratch, admitted before the forward
         _lora = _loraStaged;
         try { return state is null ? Forward(tokenIds, positions, deviceId, kvCache: null) : Forward(tokenIds, positions, deviceId, state); }
         finally { _lora = null; }
@@ -127,6 +136,8 @@ public sealed unsafe partial class CudaMamba3TransformerModel
 
     private void DisposeLora()
     {
+        _modelSite?.Dispose();
+        _modelSite = null;
         _loraStaged?.Dispose();
         _loraStaged = null;
         _lora = null;

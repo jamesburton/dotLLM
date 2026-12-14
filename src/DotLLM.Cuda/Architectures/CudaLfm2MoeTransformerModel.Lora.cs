@@ -21,6 +21,10 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel
 {
     private CudaMoeLoraHook? _lora;          // the active adapter's hook while a forward runs; null otherwise (no decode graph on this host)
     private CudaMoeLoraHook? _loraStaged;    // cached staging of the last adapter (re-used while the same adapter object is passed)
+    private CudaModelSiteLora? _modelSite;   // #2332: embedding / LM-head LoRA (factors: the hook's (ModelLayerIndex, site) entries)
+
+    /// <summary>Test seam: the embedding / LM-head LoRA applier (mutants, launch count).</summary>
+    internal CudaModelSiteLora? ModelSiteLoraForTest => _modelSite;
     private bool[]? _loraExpertLayers;   // per layer: the staged adapter targets routed experts there (only those layers leave the fast MoE routes for the per-expert loop)
     private readonly object _stateOwnerToken = new();   // holder of the model's single-slot conv state in LoraOwnership
 
@@ -67,6 +71,9 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel
         }
         _loraStaged.TmpBf16Override = LoraTmpBf16Override;
         _loraStaged.Mutation = LoraMutation;
+        _modelSite ??= new CudaModelSiteLora(_kernels);
+        _modelSite.RequireKernels(nameof(CudaLfm2MoeTransformerModel), f16Activations: false);
+        _modelSite.EnsureScratch(adapter, tokenIds.Length);   // #2332: embedding gather / head stage-1 scratch, admitted before the forward
         _loraStaged.ReserveTmp(tokenIds.Length);   // the stage-1 tmp is admitted and sized before the forward: nothing is allocated between launches
         _lora = _loraStaged;
         try { return Forward(tokenIds, positions, deviceId, kvCache); }
@@ -81,7 +88,9 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (AlreadyAdmitted(adapter, nameof(CudaLfm2MoeTransformerModel))) return;
-        Lfm2Lora.Validate(adapter, Config, host: nameof(CudaLfm2MoeTransformerModel));
+        // #2332: the embedding / LM-head sites are admitted once here and applied by CudaModelSiteLora; the per-layer contract sees the layer sites only.
+        LoraModelSites.Require(adapter, nameof(CudaLfm2MoeTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);
+        Lfm2Lora.Validate(new LayerWindowLoraAdapter(adapter, 0, Config.NumLayers), Config, host: nameof(CudaLfm2MoeTransformerModel));
         MarkAdmitted(adapter);
     }
 
@@ -138,6 +147,8 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel
 
     private void DisposeLora()
     {
+        _modelSite?.Dispose();
+        _modelSite = null;
         _loraStaged?.Dispose();
         _loraStaged = null;
         _lora = null;
