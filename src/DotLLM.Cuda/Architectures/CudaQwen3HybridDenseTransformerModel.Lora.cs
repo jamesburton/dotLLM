@@ -23,6 +23,10 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     private nint _loraTmp;            // [rows, rank], BF16 (default) or F32
     private long _loraTmpBytes;
     private ILoraAdapter? _loraValidated;
+    private CudaModelSiteLora? _modelSite;   // #2332: LM-head LoRA (factors: _loraWeights' (ModelLayerIndex, lm_head) entry); the embedding delta is added to the host rows
+
+    /// <summary>Test seam: the embedding / LM-head LoRA applier (mutants, launch count).</summary>
+    internal CudaModelSiteLora? ModelSiteLoraForTest => _modelSite;
 
     private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
         ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly)
@@ -89,6 +93,12 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
             DeviceAllocEpoch++;   // a graph captured ahead baked the old factor pointers
             old?.Dispose();
             _loraReleased?.Watch(adapter);   // #2143: freed when the registry releases it
+        }
+        if (LoraModelSites.Head(adapter) is not null)
+        {
+            _modelSite ??= new CudaModelSiteLora(_kernels);
+            _modelSite.RequireKernels(nameof(CudaQwen3HybridDenseTransformerModel), f16Activations: false);
+            _modelSite.EnsureScratch(adapter, rows);   // #2332: LM-head stage-1 scratch, admitted before the forward (the embedding delta is added to the host rows)
         }
         long needBytes = (long)rows * adapter.Rank * (LoraTmpBf16 ? sizeof(ushort) : sizeof(float));
         if (_loraTmp == 0 || _loraTmpBytes < needBytes)
@@ -167,8 +177,11 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         var entries = adapter.EnumerateWeights()
             ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites; the Qwen3.5 hybrid validates every site before compute.");
         var kinds = _layout.LayerKind;
+        // #2332: the embedding / LM-head sites are admitted once (a head-only instance, the first layers of a split model, has no LM head); applied by CudaModelSiteLora / the host embedding rows.
+        LoraModelSites.Require(adapter, nameof(CudaQwen3HybridDenseTransformerModel), Config.VocabSize, Config.HiddenSize, new ModelSiteSupport(Embedding: true, Head: !_isHeadOnly));
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (LoraModelSites.IsModelSiteEntry(layer)) continue;
             if (region != LoraRegion.Any)
                 throw new NotSupportedException($"LoRA adapter '{adapter.Name}': region-scoped entries ('{proj}', {region}) are not supported by the Qwen3.5 hybrid.");
             if ((uint)layer >= (uint)_layers.Length)
@@ -246,6 +259,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
 
     private void DisposeLora()
     {
+        _modelSite?.Dispose();
+        _modelSite = null;
         _loraWeights?.Dispose();
         if (_loraTmp != 0) { CudaDriverApi.cuMemFree_v2(_loraTmp); _loraTmp = 0; }
     }
