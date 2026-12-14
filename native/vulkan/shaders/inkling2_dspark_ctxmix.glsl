@@ -39,6 +39,6 @@ void main() {
     for (uint k = tid; k < pc.H; k += 256u) {
         float v = m0 * actToF(tap[tb + k]) + m1 * actToF(tap[tb + pc.H + k]) + m2 * actToF(tap[tb + 2u * pc.H + k]) + m3 * actToF(tap[tb + 3u * pc.H + k]);
         float y = v * inv * gamma[k];
-        yout[ob + k] = MODE == 0u ? fToAct(y) : uint16_t(packHalf2x16(vec2(y, 0.0)) & 0xFFFFu);
+        yout[ob + k] = MODE == 0u ? fToAct(y) : uint16_t(f16BitsRne(y));
     }
 }

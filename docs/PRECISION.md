@@ -869,6 +869,54 @@ Evidence (Strix 8060S, Qwen4-35B-A3B UD-Q4_K_M, device branch against the host b
 The device branch is not bit-identical to the host branch (reduction order of the group norms and the gate dot, `exp` in the sigmoid / SiLU, FMA order in the conv); that ~1e-7 difference is digitised
 by the downstream Q8 activations and routing into occasional discrete flips (E14, `quantization-digitizes-ulp-reduction-drift`). Storage precision buys the LoRA number, not greedy identity.
 
+### E24 - Vulkan F32 -> F16 conversion rounding per path on gfx1151: only `packHalf2x16` truncates (#2246, 2026-12-14)
+
+Probe: `f16_round_probe{,_rte,_ctx,_cm}.comp` + `F16RoundingProbeTests` (GPU: AMD Radeon 8060S, driver 2.0.416 / 26.11.2 LLPC; CPU arm runs everywhere). 2.78 M F32 inputs: every adjacent-half midpoint
+(exact tie) and its F32 neighbours, quarter / three-quarter / 0.999 points of every 7th half interval, the subnormal-F16 range, the overflow range (>= 65520), infinities. **1,116,745 of them separate RNE
+from RTZ** (asserted > 100 k; the CPU arm checks the same inputs against a software RTZ reference), so a truncating path cannot pass as RNE. Each path is classified RNE / RTZ / MIXED / OTHER.
+
+| path (F32 -> F16) | rounding |
+|---|---|
+| `float16_t(x)` to a global F16 buffer; through a `shared float16_t` tile; of a mul-sub `a*q - mn` (the weight-dequant pattern); `float16_t(a)*float16_t(q)` (F16 multiply) | RNE |
+| `f16vec2(v)` / `f16vec4(v)` stores; `packFloat2x16(f16vec2(float16_t(x), ..))` register convert | RNE |
+| `coopmat<float16_t, Accumulator>(coopmat<float>)` + `coopMatStore` | RNE |
+| **`packHalf2x16(vec2)`**, and `packHalf2x16(vec2(x, 0.0)) & 0xFFFF` | **RTZ**: every normal, subnormal and overflow input (overflow gives 65504, not inf) |
+| any of the above under `RoundingModeRTE` (`spirv_execution_mode(extensions=["SPV_KHR_float_controls"], capabilities=[4467], 4462, 16)`, `shaderRoundingModeRTEFloat16 = true`) | float16_t paths unchanged (already RNE); **`packHalf2x16` stays RTZ** |
+| CPU `TensorPrimitives.ConvertToHalf` (vector) and `(Half)` | RNE (0 of 2.78 M differ; 0 equal the RTZ result) |
+| CUDA | RNE by inspection: 226 `__float2half`, 10 `__float2half_rn`, 22 `__floats2half2_rn`, 1 `__float22half2_rn`, 2,930 `cvt.rn.f16.f32` in `native/ptx`; no `_rz` / `cvt.rz` to F16 anywhere (the only `cvt.rz*` are float-to-int truncations). Not runtime-probed (T5500 offline) |
+
+So the issue's premise (plain `float16_t()` truncates) does **not** reproduce on this driver (the f16-store RTZ claims in #2271 and the earlier "converts toward zero" comments were about
+`packHalf2x16`, or never measured). The module-level RoundingModeRTE mode is therefore not needed for `float16_t` and does not reach `packHalf2x16`: **the fix is an explicit conversion**,
+`native/vulkan/shaders/f16_rne.glsl` (`f32RoundToF16GridRne` rounds the mantissa to the half grid in the integer domain, handles the subnormal grid and the 65520 overflow tie; `packHalf2x16Rne`,
+`f16BitsRne`, `f32ToF16Rne`). A pack or convert of an already-on-grid value is exact whatever the driver does. Probe: all `*Rne` helpers RNE on all 1.1 M separating inputs.
+
+Fixed sites (every unguarded `packHalf2x16` of a computed value; the guarded ones, `convert_f32_to_f16_*`, `dflash_ring_write`, `qsa_pool_ring`, already pre-rounded; the `q5_0` pack of `(d, -16 d)` is exact):
+
+| shader | what is stored | on a default path? |
+|---|---|---|
+| `attention_f32_splitkv_gqa_v2.glsl` (+ all `_kv*` twins) `PART_F16` | normalised O partial of every split (E21) | **yes**, Vulkan split-KV decode default (`DOTLLM_VULKAN_SPLITKV_PART=f32` opts out) |
+| `q4e_ple_apply_a.comp` fmt 0 | qwen4exp PLE conv input | no (F16 is the `DOTLLM_VK_Q4E_PLE_CONV=f16` opt-in; F32 default, E23) |
+| `inkling2_dspark_{ctxmix,headnorm,markov_logits}`, `inkling2_qkprep`, `qvl_gemm`, `vit_gemm_q8`, `vit_lora_apply`, `olala_gemv` (F16 logits arm) | F16 outputs of the `MODE`/`EPI` F16 arms | no (opt-in arms) |
+
+Frozen control shaders (`*_pre1926*`, `*_pre543*`, `*_pre545*`) are left as they were.
+
+Effect, before -> after on the same device (`SplitKvPartialF16Tests`, F16 partials vs the F32 control on the same kernel; new column = signed shrink bias `sum((f16-f32)*f32)/sum(f32^2)`; negative = biased toward zero):
+
+| fixture | bias before | bias after | max abs err / amplitude before -> after |
+|---|---|---|---|
+| F16 32/8/128 seqKv 8192 | -1.95e-4 | +1.26e-5 | 6.82e-4 -> 1.67e-4 |
+| Q4_0 32/8/128 seqKv 4097 | -3.69e-4 | -5.56e-6 | 6.68e-4 -> 2.96e-4 |
+| Q8_0 32/4/128 seqKv 2600 | -3.52e-4 | -3.32e-5 | 5.74e-4 -> 3.02e-4 |
+| tq4 32/8/128 seqKv 4096 | -3.36e-4 | -1.28e-5 | 6.44e-4 -> 3.31e-4 |
+| large-V equal weight (|v| ~ 3e4) | -4.50e-4 | -3.70e-6 | 7.10e-4 -> 2.59e-4 |
+
+All 13 fixtures: before -8.7e-5 .. -4.5e-4, after |bias| <= 3.3e-5. The test now asserts `|bias| < 6e-5`; the pre-fix shaders measured -8.7e-5 .. -4.5e-4 on the same fixtures, so they fail it (substitution: the old .spv swapped into the same binary).
+Qwen4-35B-A3B UD-Q4_K_M, same session, old .spv swapped into the same binary (before) vs fixed (after), KL vs the llama.cpp CPU oracle (gate 0.0389): **bit-identical** on every score, because the default qwen4exp path loads none of the changed
+shaders (its attention is the QSA / dense-flash family; the PLE conv input is F32 by default): c256 prefill 2.288e-2 (top-1 93.5%), A8K in 512-row forwards 1.911e-2 (94.3%), decode rows 1 / 3 / 5: 2.064e-2 / 2.042e-2 / 2.057e-2; wall 14 s and 25 s
+for the first two in both arms (so no pp512 / decode cost, and no change in greedy text). The one path that does reach a fixed shader, the `DOTLLM_VK_Q4E_PLE_CONV=f16` opt-in (`q4e_ple_apply_a` fmt 0), device-arm KL
+2.0100e-2 / 2.3528e-2 / 2.4897e-2 (sub 3 / 1 / 32) before and after, to five digits (a 2.4e-4 relative bias on a conv input is far below the KL resolution). The earlier "KL before/after on the 35B" evidence therefore lives in the kernel table above.
+Cost: 5 integer ops per stored element on the O-partial store (heads x splits x head_dim halves per layer, a few KB), no extra memory traffic.
+
 ## 6. Decision table: CLAUDE.md rule → evidence
 
 | CLAUDE.md rule (Precision & Expansion) | evidence | verdict |
