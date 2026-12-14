@@ -226,6 +226,33 @@ layer windows of a split model (`LayerWindowLoraAdapter` passes the model sites 
 ### Model sites: CPU hosts (#2334, #2344)
 <!-- section owned by the CPU agent -->
 
+Every CPU host that has a token embedding and an LM head applies the two model-level sites (`LoraAdapter.ModelLayerIndex`, names `embed_tokens` / `lm_head`). The seam is `ModelSiteLora` (`src/DotLLM.Models/Architectures`).
+
+**Semantics (peft-exact).**
+- Embedding: token `t` gets `scale * A * B[:, t]` (a column gather of the down factor, never a GEMM), added to the base row BEFORE any embedding scale or norm. A Q8_0 down factor is read per token (f16 block scale x int8), never expanded; it needs `vocab % 32 == 0` and is refused by name otherwise.
+- Head: an ordinary linear delta on the final-normed rows, added to the RAW logits BEFORE a soft-cap or Granite divisor. Last-row-only hosts apply it to the kept row only.
+- Tied checkpoints: nothing crosses over (peft wraps modules). An embedding adapter leaves the tied head on the base table and vice versa.
+- Per-site rank and scale come from `LoraAdapterMath.SiteRank/SiteScale`; a site at scale 0 is skipped (bit-identical, NaN factors cannot leak).
+- peft 0.18.1 `save_embedding_layers="auto"` writes `...embed_tokens.base_layer.weight` / `...lm_head.base_layer.weight` base-table copies next to the factors. The loader drops a copy only when its shape equals the site table shape; a resized or mismatched copy, `modules_to_save` and trainable-token tensors are refused by name as a full replacement.
+
+| Host | Embedding delta joins | Head input | Notes |
+|---|---|---|---|
+| Dense `TransformerModel` | before the Gemma embedding scale | final-normed rows | DoRA supported at both sites; EmbeddingGemma-class towers refuse the head site |
+| Qwen3.5/3.6 hybrid dense (Bonsai, Hadamard-folded) | after `RotateInverseInPlace` (primal basis) | pre-rotation hidden | not fixture-validated against a Hadamard checkpoint |
+| Qwen3.5 MoE hybrid, Qwen4Exp | before the first layer | final-normed (Qwen4Exp: head-mixer output) | Qwen4Exp external image rows (token -1) take no delta |
+| Mamba-3, Nemotron-H, LFM2-MoE, LFM3 | before layer 0 | final-normed | |
+| Olala | before `L2Normalize` | final residual rows | |
+| Inkling 2 | before `tok_embd_norm` | final-normed, before the soft-cap (30) | |
+| BERT / nomic / EmbeddingGemma encoders | on the WORD row, before token-type + position rows and the embedding LayerNorm | no head | head site refused by name |
+
+**DiffusionGemma self-conditioning.** The refusal of the embedding site on self-conditioning models is lifted. The soft-embed reads `embed_tokens.weight` directly, and peft's wrapper returns the UNADAPTED base weight (`BaseTunerLayer.weight` -> `base_layer.weight`), so the direct table read is the peft semantic. Caveat: the HF DiffusionGemma modeling source was not available locally; the claim rests on the peft wrapper and the dotLLM/llama.cpp reference. Test: an adapter that is zero on every looked-up token but large elsewhere leaves the logits bit-identical.
+
+**DoRA at the model sites (dense `TransformerModel` only).** `ModelSiteDora.ComputeG` (public, backend-neutral; GPU hosts reuse it) returns `g = m / ||W + s*dW||`: embedding, one value per HIDDEN column with the norm over the vocab axis (peft `DoraEmbeddingLayer`, `fan_in_fan_out=True`); head, one per VOCAB row with the norm over the hidden axis. The adapted embedding row is `g (.) (W[t] + s*dW[t])`, then the embedding scale; adapted logits are `g (.) (W h + s A B h)`. The base table is streamed once through `Dequantize.ToFloat32` (never expanded), accumulated in F32 per row and F64 across rows; `g` is stored F16 per (adapter, scale) at admission. Oracle: real peft 0.18.1 (`scripts/lora/peft_embedding_lmhead_oracle.py`, `dora_*` cases). Every other CPU host refuses a DoRA magnitude on a model site by name (`LoraModelSites.Require` with `Dora=false`): it never runs as plain LoRA.
+
+**Gaps.** MTP / draft heads are adapter-blind (their API carries no adapter): the main model is adapted, the draft head reads the base embedding and head. The shared validators take the model-site support as an OPTIONAL parameter, so a host that does not apply the sites (the GPU hosts until their own change lands) keeps refusing them.
+
+**Tests** (namespace `DotLLM.Tests.Unit.Models.Lora`, classes containing `ModelSiteLora`): per host, a merged-weights oracle (vocab 301 unless the checkpoint fixes it), scale-0 bit identity with poisoned factors, per-site rank/scale, model-sites-only adapter, tied separation, refusals by name, and a mutant harness (`ModelSiteLora.SiteMutant`: dropped delta, wrong token row, scale ignored, transposed A, head row shift, dropped DoRA g) where each mutant must deviate by more than 20x the tolerance. Tolerance: 2e-4 x max(1, peak logit) (2e-3 with an F16 DoRA g).
+
 ### Model sites: CUDA hosts (#2332, #2344)
 <!-- section owned by the CUDA agent -->
 
