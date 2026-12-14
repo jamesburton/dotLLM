@@ -2426,7 +2426,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         GemmLmHead(_outputDevice, _outputQt, headIn, _state.Logits,
              _outputOutputDim, _outputInputDim, logitsRows);
         // #2332: LM-head LoRA on the raw logits; reads the post-norm rows BEFORE any Hadamard rotation (lmHeadInput), like every layer site reads the primal basis.
-        if (_lora is not null) _modelSite!.ApplyHead(_loraWeights, lmHeadInput, _state.Logits, f16: false, logitsRows, streamH);
+        if (_lora is not null) _modelSite?.ApplyHead(_loraWeights, lmHeadInput, _state.Logits, f16: false, logitsRows, streamH);
         ProfMark("lm-head");
         // #1222: capture the next step while the GPU works through this one.
         if (graphed && seqLen == 1)

@@ -27,6 +27,8 @@ public abstract unsafe class CudaModelSiteLoraHostSuite : IDisposable
     protected virtual float RelTol => 6e-3f;
     /// <summary>Mutants the host cannot reach (documented per host).</summary>
     protected virtual IEnumerable<string> InertMutants => [];
+    /// <summary>The host adds the embedding delta to host rows with the shared CPU <c>ModelSiteLora</c> (Nemotron-H, the Qwen3.5 dense hybrid): the device embedding mutants are inert there, the CPU ones apply.</summary>
+    protected virtual bool EmbeddingOnHost => false;
 
     private float[] Emb => ModelSiteLoraKit.RandomTable(V, Hidden, TableAmp, 11);
     private float[] Head => ModelSiteLoraKit.RandomTable(V, Hidden, TableAmp, 12);
@@ -126,6 +128,16 @@ public abstract unsafe class CudaModelSiteLoraHostSuite : IDisposable
         float good = ModelSiteLoraKit.Worst(expected, Run(rt, kit.Adapter));
         Assert.True(good <= Tol(expected), $"unmutated run is not within tolerance ({good:E3} > {Tol(expected):E2})");
         var inert = new HashSet<string>(InertMutants);
+        if (EmbeddingOnHost)
+        {
+            foreach (var m in new[] { "DropEmbedding", "EmbeddingWrongToken", "EmbeddingRowMajor" }) inert.Add(m);
+            foreach (var cpuMutant in ModelSiteLoraKit.EmbeddingMutants)
+            {
+                float err = ModelSiteLoraKit.Worst(expected, ModelSiteLoraKit.WithMutant(cpuMutant, () => Run(rt, kit.Adapter)));
+                Console.WriteLine($"{GetType().Name} host-row mutant {cpuMutant}: deviates {err:E3} (tolerance {Tol(expected):E2})");
+                Assert.True(err > 20 * Tol(expected), $"host-row mutant {cpuMutant} survived: deviates only {err:E2} (tolerance {Tol(expected):E2})");
+            }
+        }
         foreach (var mutant in Enum.GetValues<CudaModelSiteLora.Mutant>())
         {
             if (mutant == CudaModelSiteLora.Mutant.None || inert.Contains(mutant.ToString())) continue;
