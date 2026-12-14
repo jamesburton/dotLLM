@@ -257,7 +257,7 @@ Every CPU host that has a token embedding and an LM head applies the two model-l
 <!-- section owned by the CUDA agent -->
 
 ### Model sites: Vulkan hosts (#2333, #2344)
-`embed_tokens` and `lm_head` are applied on the Vulkan hosts below (never merged, never dropped; DoRA on either is refused by site name). The uploader stages them as model entries
+`embed_tokens` and `lm_head` are applied on the Vulkan hosts below (never merged, never dropped; DoRA on either applies, see below; a magnitude on any LAYER site is still refused by name, #2375). The uploader stages them as model entries
 (`LoraAdapter.ModelLayerIndex = -2`) with `alpha / rank` (or the site's own `SiteScale`) folded into `B`, in the adapter's factor format (F16 / BF16 / F32). Shared helper `VulkanModelSiteLora`
 (F32 residual and F32 logits): the embedding is a column gather of the down factor (`lora_embed_gather.comp`, `tmp[t, r] = B[r, tok[t]]`, an exact copy into an F32 tmp) followed by the fused
 delta kernel; the head is one fused delta GEMV on the final-normed rows. **No rank cap**; the tmp is sized by `max(adapter rank, MaxLayerSiteRank)` (including model sites). A site at scale 0 is
@@ -283,6 +283,15 @@ identity (per site), per-site rank and scale (embedding rank 5 / scale 1.5, head
 (`ModelSiteLoraMutant`: drop, token + 1, wrong stride, doubled, head drop / doubled; `ModelSiteLoraMutantOrder.EmbeddingAfterScale` on the dense host) that the oracle must fail. Measured hook-vs-merged error is 1e-7..6e-7 on
 the F32-residual hosts (LFM3 2e-5), against adapter effects of 0.4..3 and mutant errors of 0.04..5.3. Fixture limits: Mamba3 vocab 16, Olala vocab 96 / hidden 64, encoders vocab 48 / hidden 64; the other hosts use vocab ~300.
 The Olala embedding is gated at the residual (within one BF16 ulp of the merged table's rows) because that synthetic model amplifies a one-ulp flip to the size of the adapter effect on the logits; its head is gated on the logits (2e-7).
+
+**DoRA at the two model sites** (phase 2, every host above). `g` is computed once per staged adapter on the host from the base table (`ModelSiteDora.ComputeG`, shared with the CPU hosts:
+F32/F16/BF16/Q8_0/Q4_x/Q5_x/K-quants/IQ4 tables are row-decodable, anything else is refused by name) and stored F16 (range-checked). Embedding: `g[h] = m[h] / ||(W + s dW)[:, h]||` over the
+vocab axis, the row becomes `g (.) (W[t] + s dW[t])` BEFORE the embedding scale (Olala: before the L2 normalisation, inside `olala_embed_lora_*`; Inkling2: before `token_embd_norm`, inside
+`inkling2_embed_lora`; both through a `g` binding and a `gMode` push constant). Head: `g[v] = m[v] / ||W[v, :] + s dW[v, :]||`, `logits = g (.) (W h + s A B h)` on the raw logits before any
+soft-cap (`lora_dora_scale.comp`, a per-column scale in place). peft semantics: DoRA at scale 0 still rescales by `m / ||W||` (it is not the base path). Encoders apply `g` on the host row
+(`HostEmbeddingLora`). Tied models read the embedding table for the head's `g`. Mutants `DoraDropG` / `DoraShiftedG` per site must fail the merged-DoRA oracle; a magnitude on a layer
+site is still refused by name even beside admitted model-site magnitudes. Oracle caveat: Inkling2's Q8_0 tables cannot carry a merged DoRA embedding (re-quantising `g (.) (E + dW)` moves each
+32-block's scale), so its embedding is gated against host-computed rows and only its head against a merged GGUF.
 
 Verification: `LoraEmbeddingLmHeadTests`: the real peft (`scripts/lora/peft_embedding_lmhead_oracle.py` -> `peft_embedding_lmhead_oracle.json`: plain and Gemma-scaled embeddings, tied and untied),
 and merged-weights models on the CPU host (embedding table and head rebuilt as `W + scale * delta`, tied models rebuilt with different tables); `GgufLoraAdapterLoaderTests` for `token_embd`
