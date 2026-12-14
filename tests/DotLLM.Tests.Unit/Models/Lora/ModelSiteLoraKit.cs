@@ -104,3 +104,6 @@ internal sealed unsafe class ModelSiteLoraKit : IDisposable
 
     public void Dispose() => Adapter.Dispose();
 }
+
+/// <summary>Replacement embedding / head tables for a GGUF fixture writer (<c>Head == null</c> writes a tied checkpoint: no separate head tensor).</summary>
+public sealed record SiteTables(int Vocab, float[] Emb, float[]? Head);
