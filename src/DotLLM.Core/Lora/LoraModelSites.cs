@@ -37,6 +37,15 @@ public static class LoraModelSites
     public static LoraLayerWeights? Head(ILoraAdapter? adapter)
         => adapter?.GetLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite);
 
+    /// <summary>True when <paramref name="adapter"/> has ANY model-level entry (known or not). A host may guard <see cref="Require"/> with it to skip the base-config lookups for the common adapter without model sites.</summary>
+    /// <param name="adapter">The adapter.</param>
+    public static bool HasModelEntries(ILoraAdapter adapter)
+    {
+        if (adapter.EnumerateWeights() is not { } entries) return false;
+        foreach (var e in entries) if (e.Layer == LoraAdapter.ModelLayerIndex) return true;
+        return false;
+    }
+
     /// <summary>True when <paramref name="adapter"/> carries either model-level site.</summary>
     /// <param name="adapter">The adapter (null yields false).</param>
     public static bool HasAny(ILoraAdapter? adapter) => Embedding(adapter) is not null || Head(adapter) is not null;

@@ -125,7 +125,7 @@ public sealed unsafe partial class VulkanOlalaTransformerModel
     {
         ArgumentNullException.ThrowIfNull(adapter);
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        LoraModelSites.Require(adapter, nameof(VulkanOlalaTransformerModel), _vocab, _hidden, VulkanModelSiteSupport.BothDora);   // #2333: embed_tokens / lm_head apply, DoRA on them too (a layer-site magnitude is refused by name)
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(VulkanOlalaTransformerModel), _vocab, _hidden, VulkanModelSiteSupport.BothDora);   // #2333: embed_tokens / lm_head apply, DoRA on them too (a layer-site magnitude is refused by name)
         OlalaLoraSites.Validate(adapter, nameof(VulkanOlalaTransformerModel), Config, VulkanModelSiteSupport.BothDora);
         _loraValidated = adapter;
     }

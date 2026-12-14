@@ -77,7 +77,7 @@ public sealed partial class VulkanMamba3TransformerModel
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        LoraModelSites.Require(adapter, nameof(VulkanMamba3TransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2344: a DoRA magnitude on a model site is refused by site name
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(VulkanMamba3TransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2344: a DoRA magnitude on a model site is refused by site name
         LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanMamba3TransformerModel), VulkanModelSiteSupport.BothDora);   // DoRA is not additive: refused by name, first, before any field is read (#2171)
         if (ReferenceEquals(adapter, _loraValidated)) return;
         Mamba3Lora.Validate(adapter, nameof(VulkanMamba3TransformerModel), Config.NumLayers, proj =>

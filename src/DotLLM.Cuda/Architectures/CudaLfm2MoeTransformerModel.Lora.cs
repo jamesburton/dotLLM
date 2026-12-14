@@ -90,7 +90,7 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel
         if (AlreadyAdmitted(adapter, nameof(CudaLfm2MoeTransformerModel))) return;
         // #2332: the embedding / LM-head sites are admitted once here and applied by CudaModelSiteLora; the per-layer contract sees the layer sites only.
         LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaLfm2MoeTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // layer-site DoRA stays refused (#2375); the two model sites apply it (#2333)
-        LoraModelSites.Require(adapter, nameof(CudaLfm2MoeTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(CudaLfm2MoeTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);
         Lfm2Lora.Validate(new CudaDoraFreeLayerView(new LayerWindowLoraAdapter(adapter, 0, Config.NumLayers)), Config, host: nameof(CudaLfm2MoeTransformerModel));
         MarkAdmitted(adapter);
     }

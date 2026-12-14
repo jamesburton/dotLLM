@@ -303,7 +303,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        LoraModelSites.Require(adapter, nameof(VulkanQwen3MoeHybridTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(VulkanQwen3MoeHybridTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333
         DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanQwen3MoeHybridTransformerModel), VulkanModelSiteSupport.BothDora);   // #2171
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(VulkanQwen3MoeHybridTransformerModel), modelSitesApplied: true);
         RequireDeviceFit(adapter, "Qwen3.5 MoE hybrid", _residentMoeBundles, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), _device);

@@ -45,7 +45,7 @@ public sealed unsafe partial class CudaMamba3TransformerModel
         LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaMamba3TransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // DoRA is not additive: a layer-level magnitude is refused by name, first, before any field is read (#2171, #2375); the two model sites apply it (#2333)
         if (ReferenceEquals(adapter, _loraValidated)) return;
         // #2344: the embedding / LM-head sites are admitted once by LoraModelSites.Require and applied by CudaModelSiteLora; the per-layer contract sees in_proj / out_proj only.
-        LoraModelSites.Require(adapter, nameof(CudaMamba3TransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(CudaMamba3TransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);
         Mamba3Lora.Validate(new CudaDoraFreeLayerView(new LayerWindowLoraAdapter(adapter, 0, _numLayers)), nameof(CudaMamba3TransformerModel), _numLayers,
             proj => proj == "in_proj" ? (Config.HiddenSize, _m3.InputProjectionDim) : (_m3.DInner, Config.HiddenSize));
         _loraValidated = adapter;

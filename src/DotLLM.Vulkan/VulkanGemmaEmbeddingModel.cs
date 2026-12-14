@@ -313,7 +313,7 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        DotLLM.Core.Lora.LoraModelSites.Require(adapter, GetType().Name, Config.VocabSize, _h, VulkanModelSiteSupport.EmbeddingOnlyDora);   // #2333: embedding only (an encoder has no LM head); a DoRA magnitude is refused by site name
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) DotLLM.Core.Lora.LoraModelSites.Require(adapter, GetType().Name, Config.VocabSize, _h, VulkanModelSiteSupport.EmbeddingOnlyDora);   // #2333: embedding only (an encoder has no LM head); a DoRA magnitude is refused by site name
         DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, GetType().Name, VulkanModelSiteSupport.EmbeddingOnlyDora);   // #2171: layer-site DoRA stays refused; the embedding site's DoRA applies on the host row (#2333)
         if (ReferenceEquals(adapter, _sitesValidated)) return;
         EncoderLoraAdmission.RequireAcceptable(adapter, nameof(VulkanGemmaEmbeddingModel), _layers.Length, (_, proj) => proj switch

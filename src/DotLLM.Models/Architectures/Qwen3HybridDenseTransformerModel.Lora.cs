@@ -176,7 +176,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel
             ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites; the Qwen3.5 hybrid validates every site before compute.");
         var kinds = _layout.LayerKind;
         // The embedding gather and the LM-head delta (#2334): model-level sites, applied by EmbedTokens / the head (not by a layer); admitted through the shared check.
-        LoraModelSites.Require(adapter, nameof(Qwen3HybridDenseTransformerModel), Config.VocabSize, Config.HiddenSize, tailHeadDora ? new ModelSiteSupport(true, true, Dora: true) : ModelSiteSupport.Both);
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(Qwen3HybridDenseTransformerModel), Config.VocabSize, Config.HiddenSize, tailHeadDora ? new ModelSiteSupport(true, true, Dora: true) : ModelSiteSupport.Both);
         foreach (var (layer, proj, region, w) in entries)
         {
             if (LoraModelSites.IsModelSiteEntry(layer)) continue;

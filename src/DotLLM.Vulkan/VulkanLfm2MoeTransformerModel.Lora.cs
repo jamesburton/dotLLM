@@ -93,7 +93,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel
     /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        LoraModelSites.Require(adapter, nameof(VulkanLfm2MoeTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333: a DoRA magnitude on a model site is refused by site name
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(VulkanLfm2MoeTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333: a DoRA magnitude on a model site is refused by site name
         if (AlreadyAdmitted(adapter, nameof(VulkanLfm2MoeTransformerModel))) return;
         Lfm2Lora.Validate(adapter, Config, host: nameof(VulkanLfm2MoeTransformerModel), modelSites: VulkanModelSiteSupport.BothDora);
         foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)   // #2215: every admitted site is a declared one, so the uploader stages it

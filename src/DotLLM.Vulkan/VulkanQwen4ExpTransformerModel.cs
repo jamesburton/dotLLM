@@ -749,7 +749,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <remarks>Whole-adapter admission before any device work: site names, layer kinds and shapes (the CPU model's checks) and the device's rank, descriptor and expert-layout limits.</remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        LoraModelSites.Require(adapter, nameof(VulkanQwen4ExpTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333: a DoRA magnitude on a model site is refused by site name
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(VulkanQwen4ExpTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333: a DoRA magnitude on a model site is refused by site name
         if (ReferenceEquals(adapter, _loraAdmitted)) return;
         Qwen4ExpLoraContext.RequireAcceptable(adapter, Config,
             l => (uint)l < (uint)_moe.Length && _moe[l] is { } b && (b.Edge0 is not null || b.Edge0Mtp is not null), nameof(VulkanQwen4ExpTransformerModel), VulkanModelSiteSupport.BothDora);

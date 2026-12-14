@@ -560,7 +560,7 @@ public sealed unsafe class HybridTransformerModel : IModel
             return Forward(tokenIds, positions, deviceId, kvCache); // a zero-scale delta would still turn -0 into +0 (#2131): the base forward is bit-identical
 
         // #2332: the embedding and LM-head sites are applied (the GPU embedding rows / the CPU head); both are admitted once, by shape, with the per-layer check below.
-        LoraModelSites.Require(adapter, nameof(HybridTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(HybridTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);
         _context.MakeCurrent();
         // #2143: a staged adapter the registry has since released is freed here, on this model's thread (LoraAdapterLifetime).
         if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();

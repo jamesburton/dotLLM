@@ -149,7 +149,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             return;
         }
         DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaQwen3MoeHybridTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171; the two model sites apply DoRA (#2333), layer sites stay refused (#2375)
-        LoraModelSites.Require(adapter, nameof(CudaQwen3MoeHybridTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);   // #2332
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(CudaQwen3MoeHybridTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);   // #2332
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(CudaQwen3MoeHybridTransformerModel), modelSitesApplied: true);
         if (_edge0 is not null) RequireNoEdge0MoeSites(adapter);   // #2183 / #2260: routed-expert and router sites have no hook on an Edge0 layer
         Qwen3MoeHybridLora.RequireFit(adapter, nameof(CudaQwen3MoeHybridTransformerModel), _layers.Length, Config.HiddenSize,

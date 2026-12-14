@@ -413,7 +413,7 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        DotLLM.Core.Lora.LoraModelSites.Require(adapter, GetType().Name, Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.EmbeddingOnlyDora);   // #2333: embedding only (an encoder has no LM head); a DoRA magnitude is refused by site name
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) DotLLM.Core.Lora.LoraModelSites.Require(adapter, GetType().Name, Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.EmbeddingOnlyDora);   // #2333: embedding only (an encoder has no LM head); a DoRA magnitude is refused by site name
         DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, GetType().Name, VulkanModelSiteSupport.EmbeddingOnlyDora);   // #2171: the encoder delta kernels have no per-output magnitude scale (layer sites); the embedding site's DoRA applies on the host row (#2333)
         if (ReferenceEquals(adapter, _sitesValidated)) return;
         int h = Config.HiddenSize, ff = Config.IntermediateSize;

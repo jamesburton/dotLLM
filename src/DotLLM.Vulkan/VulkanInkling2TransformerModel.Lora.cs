@@ -109,7 +109,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
     /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        LoraModelSites.Require(adapter, nameof(VulkanInkling2TransformerModel), _vocab, _H, VulkanModelSiteSupport.BothDora);   // #2333: first; DoRA on embed_tokens / lm_head applies (g on the host), any other magnitude is refused by name
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(VulkanInkling2TransformerModel), _vocab, _H, VulkanModelSiteSupport.BothDora);   // #2333: first; DoRA on embed_tokens / lm_head applies (g on the host), any other magnitude is refused by name
         LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanInkling2TransformerModel), VulkanModelSiteSupport.BothDora);   // before the cache: layer-site DoRA is not additive
         VulkanLoraAdapter.FactorFormat format;
         try

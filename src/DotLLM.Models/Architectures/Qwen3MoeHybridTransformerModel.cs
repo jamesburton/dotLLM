@@ -1017,7 +1017,7 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
         if (ReferenceEquals(adapter, _validatedAdapter)) return;
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(Qwen3MoeHybridTransformerModel));   // #2171
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(Qwen3MoeHybridTransformerModel), modelSitesApplied: true);
-        LoraModelSites.Require(adapter, nameof(Qwen3MoeHybridTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2334: EmbedTokens / RunOutputHead apply them
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(Qwen3MoeHybridTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2334: EmbedTokens / RunOutputHead apply them
         var moe = Config.Moe!;
         Qwen3MoeHybridLora.RequireFit(adapter, nameof(Qwen3MoeHybridTransformerModel), Config.NumLayers, Config.HiddenSize,
             layer => moe.IsMoeLayer(layer) ? (moe.NumExperts, moe.MoeIntermediateSize) : (0, 0),

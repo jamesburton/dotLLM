@@ -87,7 +87,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
         if (_loraAdmitted is not null && _loraAdmitted.TryGetValue(adapter, out _)) { _loraValidated = adapter; return; }
-        LoraModelSites.Require(adapter, nameof(VulkanTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333: embed_tokens / lm_head applied below; a DoRA magnitude on them is refused by site name
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(VulkanTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333: embed_tokens / lm_head applied below; a DoRA magnitude on them is refused by site name
         DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanTransformerModel), VulkanModelSiteSupport.BothDora);   // #2171; #2375: layer-site DoRA stays refused, a magnitude on embed_tokens / lm_head is applied (g)
         if (_mlaAbsorbed && MlaLoraHeadTmpBf16Override is null) _ = MlaTmpEnvBf16;   // a bad DOTLLM_LORA_TMP fails here (ArgumentException), not mid-forward (#2221)
         if (_weights is null) return;   // not constructed (reflection): class-level capability only
@@ -6387,7 +6387,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// </summary>
     private void RequireEmbeddingAdapter(ILoraAdapter adapter)
     {
-        LoraModelSites.Require(adapter, nameof(VulkanTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.EmbeddingOnlyDora);
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(VulkanTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.EmbeddingOnlyDora);
         RequireAdapterAcceptable(adapter);
     }
 

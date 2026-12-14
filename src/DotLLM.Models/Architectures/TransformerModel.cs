@@ -4332,7 +4332,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
             // Model-level sites (#2173, #2334): applied by EmbeddingLookup / RunLmHead and admitted through the shared check (shape, rank, unknown names, a DoRA magnitude this host
             // does not apply). A bidirectional embedding tower (EmbeddingGemma) has no LM head: its head site is refused by name. DiffusionGemma self-conditioning needs no refusal: its soft
             // embed reads embed_tokens.weight directly, which peft's wrapper returns UNADAPTED (BaseTunerLayer.weight -> base_layer.weight), so the base-table read IS the peft semantic.
-            LoraModelSites.Require(adapter, nameof(TransformerModel), Config.VocabSize, Config.HiddenSize, new ModelSiteSupport(Embedding: true, Head: !Config.BidirectionalAttention, Dora: true));   // (DoRA at the two sites: RequireDoraAcceptable + ModelSiteDora)
+            if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(TransformerModel), Config.VocabSize, Config.HiddenSize, new ModelSiteSupport(Embedding: true, Head: !Config.BidirectionalAttention, Dora: true));   // (DoRA at the two sites: RequireDoraAcceptable + ModelSiteDora)
             foreach (var (layer, proj, _, w) in entries)
             {
                 if (LoraModelSites.IsModelSiteEntry(layer)) continue;

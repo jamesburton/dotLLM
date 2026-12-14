@@ -188,7 +188,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
             ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites; the Qwen3.5 hybrid validates every site before compute.");
         var kinds = _layout.LayerKind;
         // #2332: the embedding / LM-head sites are admitted once (a head-only instance, the first layers of a split model, has no LM head); applied by CudaModelSiteLora / the host embedding rows.
-        LoraModelSites.Require(adapter, nameof(CudaQwen3HybridDenseTransformerModel), Config.VocabSize, Config.HiddenSize, new ModelSiteSupport(Embedding: true, Head: !_isHeadOnly, Dora: true));
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(CudaQwen3HybridDenseTransformerModel), Config.VocabSize, Config.HiddenSize, new ModelSiteSupport(Embedding: true, Head: !_isHeadOnly, Dora: true));
         foreach (var (layer, proj, region, w) in entries)
         {
             if (LoraModelSites.IsModelSiteEntry(layer)) continue;
