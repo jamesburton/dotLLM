@@ -27,7 +27,7 @@ public sealed class F16RoundingProbeTests : IDisposable
 
     public void Dispose() => _dev?.Dispose();
 
-    private static readonly string[] PathNames = ["float16_t(x) store", "uint(packFloat2x16(float16_t(x)))", "f16vec4(v) store", "f16vec2(v) store", "packHalf2x16(v.xy)", "f32ToF16Rne(x)", "f32ToF16Rne(vec4)"];
+    private static readonly string[] PathNames = ["float16_t(x) store", "uint(packFloat2x16(float16_t(x)))", "f16vec4(v) store", "f16vec2(v) store", "packHalf2x16(v.xy)", "f32ToF16Rne(x)", "f32ToF16Rne(vec4)", "packHalf2x16Rne(v.xy)"];
 
     /// <summary>Round-toward-zero reference: the RNE half, stepped one ULP back toward zero when it overshoots |x|. Overflow gives 65504, infinity stays infinity.</summary>
     internal static ushort RtzBits(float f)
@@ -56,23 +56,23 @@ public sealed class F16RoundingProbeTests : IDisposable
     private ushort[][] Run(string kernel, uint[] bits)
     {
         var dev = _dev!;
-        using var k = new OlalaKernel(dev, _spv, kernel, 8, 1);
+        using var k = new OlalaKernel(dev, _spv, kernel, 9, 1);
         int n = bits.Length;
         var inB = dev.AllocateDeviceLocal(n * 4L); dev.Upload(MemoryMarshal.AsBytes(bits.AsSpan()), inB);
-        var outs = new VulkanDevice.Buffer[7];
+        var outs = new VulkanDevice.Buffer[8];
         for (int i = 0; i < outs.Length; i++) outs[i] = dev.AllocateDeviceLocal(n * 4L);
         // bindings: in, scalar, vec4, vec2, pack, bitsReg, helper, helper4
         using (var sub = dev.CreateSubmitContext())
         {
             sub.Begin();
             KernelSupport.HostToComputeBarrier(sub.CommandBuffer);
-            k.Record(sub.CommandBuffer, [inB, outs[0], outs[1], outs[2], outs[3], outs[4], outs[5], outs[6]], [(uint)(n / 4)], (uint)((n / 4 + 63) / 64), 1, 1);
+            k.Record(sub.CommandBuffer, [inB, outs[0], outs[1], outs[2], outs[3], outs[4], outs[5], outs[6], outs[7]], [(uint)(n / 4)], (uint)((n / 4 + 63) / 64), 1, 1);
             sub.SubmitAndWait();
         }
         // result order: scalar, bitsReg, vec4, vec2, pack, helper, helper4 (matches PathNames)
-        int[] sel = [0, 4, 1, 2, 3, 5, 6];
-        var res = new ushort[7][];
-        for (int p = 0; p < 7; p++)
+        int[] sel = [0, 4, 1, 2, 3, 5, 6, 7];
+        var res = new ushort[8][];
+        for (int p = 0; p < 8; p++)
         {
             var raw = new float[n]; dev.Download(outs[sel[p]], raw);
             var words = MemoryMarshal.Cast<float, ushort>(raw.AsSpan());
@@ -130,6 +130,7 @@ public sealed class F16RoundingProbeTests : IDisposable
         _output.WriteLine("verdicts: " + string.Join("; ", PathNames.Zip(v, (n, x) => $"{n} = {x}")));
         Assert.Equal("RNE", v[5]);   // the explicit helpers are RNE whatever the raw conversions do
         Assert.Equal("RNE", v[6]);
+        Assert.Equal("RNE", v[7]);
     }
 
     [SkippableFact]
@@ -140,6 +141,7 @@ public sealed class F16RoundingProbeTests : IDisposable
         _output.WriteLine("verdicts: " + string.Join("; ", PathNames.Zip(v, (n, x) => $"{n} = {x}")));
         Assert.Equal("RNE", v[5]);
         Assert.Equal("RNE", v[6]);
+        Assert.Equal("RNE", v[7]);
     }
 
     private static ushort[] DownloadHalves(VulkanDevice dev, VulkanDevice.Buffer b, int n)

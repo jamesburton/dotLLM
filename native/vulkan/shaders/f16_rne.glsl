@@ -21,14 +21,24 @@ float f32RoundToF16GridRne(float x) {
     }
     a += 0xFFFu + ((a >> 13u) & 1u);                                 // RNE on the 13 dropped mantissa bits (a carry may bump the exponent)
     a &= 0xFFFFE000u;
+    if (a >= 0x47800000u) a = 0x7F800000u;                           // >= 65536 after rounding (x >= 65520, or +-inf): IEEE overflow -> +-inf
     return uintBitsToFloat(sg | a);                                  // >= 65536 here means overflow
 }
 
+// packHalf2x16 converts toward zero on this driver (the one conversion path that does; measured, docs/PRECISION.md). Rounding on the grid first makes the pack exact.
+uint packHalf2x16Rne(vec2 v) {
+    return packHalf2x16(vec2(f32RoundToF16GridRne(v.x), f32RoundToF16GridRne(v.y)));
+}
+
+// The 16 IEEE half bits of x, RNE (what `packHalf2x16(vec2(x, 0.0)) & 0xFFFFu` was used for).
+uint f16BitsRne(float x) {
+    return packHalf2x16(vec2(f32RoundToF16GridRne(x), 0.0)) & 0xFFFFu;
+}
+
+// float16_t forms: define F16_RNE_TYPES before including when GL_EXT_shader_explicit_arithmetic_types_float16 is enabled.
+#ifdef F16_RNE_TYPES
 float16_t f32ToF16Rne(float x) {
-    float r = f32RoundToF16GridRne(x);
-    // |r| >= 65536 (the RNE carry past 65504, i.e. x >= 65520) -> +-inf, matching IEEE. Do it on the exact grid value so the convert cannot round.
-    if (abs(r) >= 65536.0 && !isnan(r)) r = uintBitsToFloat((floatBitsToUint(r) & 0x80000000u) | 0x7F800000u);
-    return float16_t(r);
+    return float16_t(f32RoundToF16GridRne(x));
 }
 
 float16_t f32ToF16RneSat(float x) {
@@ -42,5 +52,6 @@ f16vec4 f32ToF16Rne(vec4 v) {
 f16vec2 f32ToF16Rne(vec2 v) {
     return f16vec2(f32ToF16Rne(v.x), f32ToF16Rne(v.y));
 }
+#endif
 
 #endif

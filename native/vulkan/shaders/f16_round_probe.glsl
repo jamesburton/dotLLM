@@ -3,6 +3,7 @@
 // can classify each path as RNE (round to nearest even), RTZ (toward zero) or other against a CPU reference (F16RoundingProbeTests).
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
+#define F16_RNE_TYPES
 #include "f16_rne.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -14,6 +15,7 @@ layout(set = 0, binding = 4, std430) writeonly buffer BufPack   { uint outPack[]
 layout(set = 0, binding = 5, std430) writeonly buffer BufBits   { uint outBitsReg[]; };       // X(float16_t(x))), register convert
 layout(set = 0, binding = 6, std430) writeonly buffer BufHelper { float16_t outHelper[]; };   // f32ToF16Rne(x)
 layout(set = 0, binding = 7, std430) writeonly buffer BufHelp4  { f16vec4  outHelper4[]; };   // f32ToF16Rne(vec4)
+layout(set = 0, binding = 8, std430) writeonly buffer BufPackRne { uint outPackRne[]; };        // packHalf2x16Rne(vec2)
 layout(push_constant) uniform PushConstants { uint n; } pc;   // number of 4-word groups
 
 void main() {
@@ -33,4 +35,6 @@ void main() {
     outPack[g * 2u] = packHalf2x16(v.xy);
     outPack[g * 2u + 1u] = packHalf2x16(v.zw);
     outHelper4[g] = f32ToF16Rne(v);
+    outPackRne[g * 2u] = packHalf2x16Rne(v.xy);
+    outPackRne[g * 2u + 1u] = packHalf2x16Rne(v.zw);
 }

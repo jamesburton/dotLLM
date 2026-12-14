@@ -88,13 +88,15 @@ public sealed class SplitKvPartialF16Tests
     {
         float amp = f32.Max(MathF.Abs), worst = 0;
         int differ = 0;
+        double dot = 0, sq = 0;   // signed shrink bias: sum((f16 - f32) * f32) / sum(f32^2); < 0 = F16 partials biased toward zero (#2246)
         for (int i = 0; i < f16.Length; i++)
         {
+            dot += (double)(f16[i] - f32[i]) * f32[i]; sq += (double)f32[i] * f32[i];
             float d = MathF.Abs(f16[i] - f32[i]);
             if (d > 0) differ++;
             worst = MathF.Max(worst, d);
         }
-        _out.WriteLine($"{label}: max |F16 - F32| = {worst / amp:E2} of amplitude {amp:G4}; {differ}/{f16.Length} outputs differ");
+        _out.WriteLine($"{label}: max |F16 - F32| = {worst / amp:E2} of amplitude {amp:G4}; {differ}/{f16.Length} outputs differ; signed shrink bias {dot / Math.Max(sq, 1e-30):E2}");
         Assert.True(amp > 1e-3f, "degenerate reference");
         Assert.True(differ > 0, "F16 arm is bit-identical to F32: the F16 partials did not engage");
         Assert.True(worst <= Tolerance * amp, $"{label}: F16 partials differ from the F32 control by {worst / amp:E2} of the amplitude (limit {Tolerance:E0})");
