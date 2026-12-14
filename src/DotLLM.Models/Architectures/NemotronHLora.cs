@@ -154,15 +154,22 @@ public static class NemotronHLora
     /// <param name="modelName">Model name for the message.</param>
     /// <param name="numLayers">Layers in the model.</param>
     /// <param name="siteShape">Base projection (input, output) for (layer, site), or null when the layer has no such projection.</param>
-    public static void Validate(ILoraAdapter adapter, string modelName, int numLayers, Func<int, string, (int In, int Out)?> siteShape)
+    /// <param name="modelSites">What the host applies of the embedding / LM-head sites (#2334); null = neither, and such an entry is refused.</param>
+    /// <param name="vocab">Vocabulary size (read when <paramref name="modelSites"/> is set).</param>
+    /// <param name="hidden">Hidden size (read when <paramref name="modelSites"/> is set).</param>
+    public static void Validate(ILoraAdapter adapter, string modelName, int numLayers, Func<int, string, (int In, int Out)?> siteShape, ModelSiteSupport? modelSites = null, int vocab = 0, int hidden = 0)
     {
         LoraDora.RequireNone(adapter, modelName);   // #2171: DoRA is not additive; no Nemotron-H host applies the magnitude
         var entries = adapter.EnumerateWeights()
             ?? throw new LoraNotSupportedException($"{modelName} needs an enumerable LoRA adapter so every target can be validated before compute.");
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");
+        if (modelSites is { } ms) LoraModelSites.Require(adapter, modelName, vocab, hidden, ms);
         List<string>? bad = null;
         foreach (var (layer, proj, _, _) in entries)
+        {
+            if (modelSites is not null && LoraModelSites.IsModelSiteEntry(layer)) continue;   // embedding / LM head: admitted by LoraModelSites.Require above
             if (Classify(proj) == SiteKind.None) (bad ??= []).Add($"layer {layer} '{proj}'");
+        }
         if (bad is not null)
             throw new LoraNotSupportedException(
                 $"LoRA '{adapter.Name}': {modelName} has no apply site for these adapter targets: {string.Join(", ", bad.Take(8))}{(bad.Count > 8 ? $", and {bad.Count - 8} more" : "")}. Adaptable: Mamba2 in_proj / out_proj, "
@@ -170,6 +177,7 @@ public static class NemotronHLora
                 + "mlp.shared_expert.{up,down}_proj and the latent projections mlp.latent_{down,up}. Norms, the conv1d, A / D / dt_bias and the embeddings cannot be adapted. The adapter is refused rather than half applied.");
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (modelSites is not null && LoraModelSites.IsModelSiteEntry(layer)) continue;
             string site = $"LoRA '{adapter.Name}' layer {layer} '{proj}'";
             if (region != LoraRegion.Any) throw new LoraNotSupportedException($"{site}: region-scoped entries are not supported by {modelName}.");
             if ((uint)layer >= (uint)numLayers) throw new LoraNotSupportedException($"{site}: the model has {numLayers} layers.");
