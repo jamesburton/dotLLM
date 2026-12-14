@@ -138,8 +138,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// </summary>
     /// <param name="Host">The calling host, named in refusals (not part of the cache key).</param>
     /// <param name="PackExperts">Stage routed-expert sites (<c>mlp.experts.{j}.*</c>) packed per (layer, projection) instead of one pair per expert.</param>
+    /// <param name="HostAppliedModelSites">The host applies the embed_tokens / lm_head entries (layer -2) from the adapter's host factors, so they are not staged on the device (#2333: the embedding encoders sum rows on the host).</param>
     /// <param name="ExpertNaming">How this host's routed-expert sites are spelled (a plain enum value, so the contract stays a value-equal cache key).</param>
-    public sealed record SiteContract(string Host, bool PackExperts = false, ExpertSiteNaming ExpertNaming = ExpertSiteNaming.Mlp);
+    public sealed record SiteContract(string Host, bool PackExperts = false, ExpertSiteNaming ExpertNaming = ExpertSiteNaming.Mlp, bool HostAppliedModelSites = false);
 
     /// <summary>The spelling of routed-expert sites: <see cref="Mlp"/> is <c>mlp.experts.{j}.{kind}</c>; <see cref="Olala"/> is <c>ffn_up_exps.{j}</c> / <c>ffn_down_exps.{j}</c> (#2166), grouped as kind <c>up</c> / <c>down</c>.</summary>
     public enum ExpertSiteNaming
@@ -284,6 +285,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
             foreach (var (layer, proj, region, w) in entries)
             {
                 // #2215: no name allow-list (it silently dropped every admitted site it did not know: Mamba-3 in_proj on #2182). Each entry is staged, packed or declared.
+                if (contract.HostAppliedModelSites && LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: applied on the host, never staged
                 if (DispositionOf(proj, region, contract) != SiteDisposition.Upload) continue;   // packed (one buffer pair per (layer, projection)), or applied elsewhere by the host's own declaration
                 sites.Add((layer, proj, w));
             }

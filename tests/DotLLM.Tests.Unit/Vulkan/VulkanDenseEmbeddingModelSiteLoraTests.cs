@@ -31,9 +31,9 @@ public sealed unsafe class VulkanDenseEmbeddingModelSiteLoraTests : IDisposable
     private static readonly Site Emb = Half16(MakeEmbedding(Vocab, Hidden, rank: 5, scale: 1.3f, seed: 111));
     private static readonly Site Q = Half16(new Site("q_proj", Hidden, Heads * HeadDim, 7, 1.0f, Rnd(new Random(112), 7 * Hidden, 0.3f), Rnd(new Random(113), Heads * HeadDim * 7, 0.3f)));
 
-    private static ModelConfig Config() => new()
+    private static ModelConfig Config(Architecture arch = Architecture.Llama) => new()
     {
-        Architecture = Architecture.Llama, VocabSize = Vocab, HiddenSize = Hidden, IntermediateSize = Inter, NumLayers = Layers, NumAttentionHeads = Heads, NumKvHeads = Heads, HeadDim = HeadDim,
+        Architecture = arch, VocabSize = Vocab, HiddenSize = Hidden, IntermediateSize = Inter, NumLayers = Layers, NumAttentionHeads = Heads, NumKvHeads = Heads, HeadDim = HeadDim,
         MaxSequenceLength = 64, NormEpsilon = 1e-5f, TiedEmbeddings = false, RoPEConfig = new RoPEConfig(Theta: 10000f, DimensionCount: HeadDim, Type: RoPEType.Norm),
     };
 
@@ -107,6 +107,23 @@ public sealed unsafe class VulkanDenseEmbeddingModelSiteLoraTests : IDisposable
         Console.WriteLine($"{pooling}: runtime vs merged {err:E3} (adapter effect {effect:E3})");
         Assert.True(effect > 1e-2f, $"fixture too weak: {effect:E2}");
         Assert.True(err <= 1e-4f * Math.Max(1f, oracle.Max(MathF.Abs)), $"{pooling}: runtime vs merged {err:E3} (effect {effect:E3})");
+    }
+
+    /// <summary>The packed multi-document forward runs with the adapter: its rows equal the same documents run one at a time under the same adapter.</summary>
+    [SkippableFact]
+    public void PackedDocuments_WithAdapter_MatchOneDocumentAtATime()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        using var ad = Adapter(emb: true, q: true);
+        using var sf = SafetensorsFile.Open(Write(null, null));
+        using var m = VulkanTransformerModel.LoadFromSafetensors(sf, Config(Architecture.Qwen), spv);   // the packed path is Qwen-only
+        float[] packed = Pool(m, PoolingType.Mean, ad);
+        Skip.If(m.PackedEmbedForwards == 0, "the packed path is not available on this device / fixture (coopmat flash attention)");
+        var single = new List<float>();
+        foreach (var d in Docs) m.ForwardHiddenForPooling([d], PoolingType.Mean, (_, row) => single.AddRange(row.ToArray()), 0, ad);
+        float err = Worst(packed, single.ToArray());
+        Console.WriteLine($"packed vs one-at-a-time under the adapter: {err:E3}");
+        Assert.True(err <= 1e-4f, $"packed vs single {err:E3}");
     }
 
     [SkippableFact]

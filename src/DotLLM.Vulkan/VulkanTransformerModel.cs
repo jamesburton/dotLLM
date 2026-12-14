@@ -6342,8 +6342,12 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     internal static int EmbedPackTokenBudget =>
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_EMBED_PACK_TOKENS"), out int v) && v > 0 ? v : 1024;
 
-    private ITensor RunPackedEmbedForward(IReadOnlyList<int[]> docs, int from, int count, EmbedRows rows)
+    /// <summary>Proof hook (#2333): packed multi-document embedding forwards run.</summary>
+    internal long PackedEmbedForwards { get; private set; }
+
+    private ITensor RunPackedEmbedForward(IReadOnlyList<int[]> docs, int from, int count, EmbedRows rows, ILoraAdapter? adapter = null)
     {
+        PackedEmbedForwards++;
         int total = 0;
         for (int i = 0; i < count; i++) total += docs[from + i].Length;
         var tokens = new int[total]; var positions = new int[total];
@@ -6360,7 +6364,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             || Config.DiffusionConfig is not null || _diffusionMaskMode != AttentionMaskMode.Causal)
             throw new NotSupportedException($"{Config.Architecture}: embedding extraction is not available on this Vulkan model variant.");
         _embedRows = rows; _embedSegLens = segs;
-        try { return Forward(tokens, positions, deviceId: 0, kvCache: null); }
+        try { return adapter is null ? Forward(tokens, positions, deviceId: 0, kvCache: null) : Forward(tokens, positions, deviceId: 0, kvCache: null, adapter); }
         finally { _embedRows = EmbedRows.None; _embedSegLens = null; }
     }
 
@@ -6403,18 +6407,13 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         => ForwardHiddenForPooling(sequences, PoolingType.Mean, consume, deviceId, adapter);   // PoolingType.Mean = every row (the consumer pools)
 
     /// <inheritdoc/>
-    /// <remarks>With an adapter every document runs on its own (the packed multi-document path has no adapter hook); without one it is the packed path above.</remarks>
+    /// <remarks>The adapter applies to the packed multi-document forward too (layer sites are row-wise and the embedding site gathers per token row, so segments do not interact).</remarks>
     public unsafe void ForwardHiddenForPooling(IReadOnlyList<int[]> sequences, PoolingType pooling,
         IEmbeddingModel.HiddenStateConsumer consume, int deviceId, ILoraAdapter? adapter)
     {
         if (adapter is null) { ForwardHiddenForPooling(sequences, pooling, consume, deviceId); return; }
         RequireEmbeddingAdapter(adapter);
-        var rows = pooling switch { PoolingType.Last => EmbedRows.Last, PoolingType.Cls => EmbedRows.First, _ => EmbedRows.All };
-        for (int i = 0; i < sequences.Count; i++)
-        {
-            using var hidden = RunEmbedForward(sequences[i], rows, adapter);
-            consume(i, new ReadOnlySpan<float>((void*)hidden.DataPointer, (int)(hidden.Shape[0] * hidden.Shape[1])));
-        }
+        ForwardHiddenForPoolingCore(sequences, pooling, consume, adapter);
     }
 
     /// <inheritdoc/>
@@ -6432,8 +6431,12 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     }
 
     /// <inheritdoc/>
-    public unsafe void ForwardHiddenForPooling(IReadOnlyList<int[]> sequences, PoolingType pooling,
+    public void ForwardHiddenForPooling(IReadOnlyList<int[]> sequences, PoolingType pooling,
         IEmbeddingModel.HiddenStateConsumer consume, int deviceId)
+        => ForwardHiddenForPoolingCore(sequences, pooling, consume, null);
+
+    private unsafe void ForwardHiddenForPoolingCore(IReadOnlyList<int[]> sequences, PoolingType pooling,
+        IEmbeddingModel.HiddenStateConsumer consume, ILoraAdapter? adapter)
     {
         var rows = pooling switch { PoolingType.Last => EmbedRows.Last, PoolingType.Cls => EmbedRows.First, _ => EmbedRows.All };
         bool pack = sequences.Count > 1 && CanPackEmbeddings();
@@ -6448,12 +6451,12 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                     tokens += sequences[i + n++].Length;
             if (n == 1)
             {
-                using var hidden = RunEmbedForward(sequences[i], rows);
+                using var hidden = RunEmbedForward(sequences[i], rows, adapter);
                 consume(i, new ReadOnlySpan<float>((void*)hidden.DataPointer, (int)(hidden.Shape[0] * hidden.Shape[1])));
             }
             else
             {
-                using var hidden = RunPackedEmbedForward(sequences, i, n, rows);
+                using var hidden = RunPackedEmbedForward(sequences, i, n, rows, adapter);
                 int h = Config.HiddenSize;
                 var all = new ReadOnlySpan<float>((void*)hidden.DataPointer, (int)(hidden.Shape[0] * hidden.Shape[1]));
                 long start = 0;

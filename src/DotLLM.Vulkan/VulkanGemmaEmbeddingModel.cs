@@ -306,7 +306,7 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
     internal static bool IsVulkanLoraSiteName(string proj) => Array.IndexOf(VulkanLoraSiteNames, proj) >= 0;
 
     /// <summary>The site contract (#2215): default staging, no packed experts.</summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanGemmaEmbeddingModel));
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanGemmaEmbeddingModel), HostAppliedModelSites: true);
 
     private ILoraAdapter? _sitesValidated;
 
