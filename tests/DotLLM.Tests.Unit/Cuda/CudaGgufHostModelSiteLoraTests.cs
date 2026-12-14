@@ -1,3 +1,4 @@
+using DotLLM.Tests.Unit.Models.Qwen4Exp;
 using Xunit;
 using DotLLM.Core.Lora;
 using DotLLM.Cuda;
@@ -139,6 +140,41 @@ public sealed unsafe class CudaQwen3HybridDenseModelSiteLoraTests : CudaModelSit
         m.ResetSequenceState();
         using var kv = m.CreateKvCache(16);
         using var r = m.Forward([1, 300, 7, 299, 4], [0, 1, 2, 3, 4], -1, kv, adapter, null, false);
+        return new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray();
+    }
+}
+
+/// <summary>CUDA Qwen4-Exp host (#2332): the tiny reference checkpoint (vocab 100, hidden 64, untied, Reference precision). The head input is the head-mixer output; the host returns every row.</summary>
+public sealed unsafe class CudaQwen4ExpModelSiteLoraTests : CudaModelSiteLoraHostSuite
+{
+    private static readonly Qwen4ExpReferenceFixture Fx = Qwen4ExpReferenceFixture.Load("tiny_model.json");
+    protected override int V => Fx.Int("vocab");
+    protected override int Hidden => 64;
+    protected override bool SupportsTied => false;
+    protected override float TableAmp => 0.3f;
+
+    protected override object Build(SiteTables t, string ptx)
+    {
+        string q4ePtx = Q4eCudaEnv.Ptx() ?? throw new SkipException("qwen4exp.ptx not found (rebuild native/ptx)");
+        string path = Path.Combine(Path.GetTempPath(), $"dotllm-cuda-q4esite-{Environment.ProcessId}-{Guid.NewGuid():N}.gguf");
+        File.WriteAllBytes(path, Qwen4ExpTinyGguf.Build(Fx, editTensor: (name, values) => name switch
+        {
+            "token_embd.weight" => t.Emb,
+            "output.weight" => t.Head ?? t.Emb,
+            _ => values,
+        }));
+        Owned.Add(new TempFileDisposer(path));
+        var m = Q4eCudaRig.LoadCuda(path, q4ePtx, CudaQwen4ExpPrecision.Reference, out var g);
+        Owned.Add(g); Owned.Add(m);
+        return m;
+    }
+
+    protected override float[] Run(object model, ILoraAdapter? adapter)
+    {
+        var m = (CudaQwen3MoeHybridTransformerModel)model;
+        m.ResetSequenceState();
+        using var kv = m.CreateKvCache(Fx.Int("seq_len") + 8);
+        using var r = ((IModel)m).Forward([1, 20, 7, 99, 4], [0, 1, 2, 3, 4], -1, kv, adapter);
         return new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray();
     }
 }
