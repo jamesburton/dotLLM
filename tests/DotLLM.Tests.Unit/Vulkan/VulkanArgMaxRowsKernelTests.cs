@@ -66,4 +66,63 @@ public sealed class VulkanArgMaxRowsKernelTests
             }
         }
     }
+
+    /// <summary>
+    /// #2239 M2: <c>confOffset</c> makes the shader also write each row's top-1 softmax probability: compared with a double-precision host softmax on random rows
+    /// (a vocabulary that is not a multiple of the 512-thread workgroup, one that is smaller than it, a full-size one, a padded row stride), and the argmax ids
+    /// must be bit-identical with the confidence output on and off.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(248_320, 3)]
+    [InlineData(1_000, 5)]     // not a multiple of 512
+    [InlineData(300, 4)]       // fewer elements than threads
+    [InlineData(513, 2)]
+    [InlineData(1, 2)]
+    public void Confidence_MatchesDoubleSoftmax_AndIdsUnchanged(int vocab, int rows)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        Skip.IfNot(ArgMaxRowsF32Kernel.IsAvailable(spvDir), "argmax shader not compiled");
+        using var device = VulkanDevice.Create();
+        using var kernel = ArgMaxRowsF32Kernel.TryCreate(device, spvDir)!;
+        int stride = vocab + 5;
+        using var logits = device.AllocateHostReadback((long)rows * stride * sizeof(float));
+        using var ids = device.AllocateHostReadback((16 + rows) * sizeof(uint));
+        var rng = new Random(22390 + vocab);
+        var host = new float[(long)rows * stride];
+        for (int r = 0; r < rows; r++)
+        {
+            double scale = 0.5 + 3.0 * r;   // peaked (small scale: flat row, ~uniform) through sharply peaked rows
+            for (int i = 0; i < vocab; i++) host[r * stride + i] = (float)((rng.NextDouble() * 2 - 1) * scale);
+            host[r * stride + rng.Next(vocab)] += 4f;   // a clear top-1 with a probability strictly between 0 and 1
+        }
+        device.Upload(host, logits);
+
+        int[] Run(int confOffset)
+        {
+            using var ctx = device.CreateSubmitContext();
+            ctx.Begin();
+            KernelSupport.HostToComputeBarrier(ctx.CommandBuffer);
+            kernel.Record(ctx.CommandBuffer, logits, ids, rows, vocab, stride, idOffset: 0, confOffset: confOffset);
+            KernelSupport.ComputeToHostBarrier(ctx.CommandBuffer);
+            ctx.SubmitAndWait();
+            var got = new int[16 + rows];
+            device.Download(ids, MemoryMarshal.Cast<int, float>(got.AsSpan()));
+            return got;
+        }
+
+        var off = Run(-1);
+        var on = Run(16);
+        for (int r = 0; r < rows; r++)
+        {
+            var row = host.AsSpan(r * stride, vocab);
+            int cpu = TensorPrimitives.IndexOfMax((ReadOnlySpan<float>)row);
+            Assert.Equal(cpu, off[r]);
+            Assert.Equal(off[r], on[r]);
+            double max = row[cpu], sum = 0;
+            foreach (float v in row) sum += Math.Exp(v - max);
+            double expected = 1.0 / sum;
+            float got = BitConverter.Int32BitsToSingle(on[16 + r]);
+            Assert.True(Math.Abs(got - expected) <= 1e-4 * expected + 1e-30, $"vocab {vocab} row {r}: device {got:R}, double softmax {expected:R}");
+        }
+    }
 }
