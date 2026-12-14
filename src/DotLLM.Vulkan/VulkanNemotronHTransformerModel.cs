@@ -720,6 +720,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         RecordMatmul(cmdBuf, _weights.OutputWeight, _weights.OutputDeviceQuantType,
             _state.NormOutput, logitsBuf,
             outputDim: _weights.OutputOutputDim, inputDim: _weights.OutputInputDim, seqLen: headRows);
+        if (_currentLora is not null) ModelSite.ApplyHead(cmdBuf, _currentLora, _state.NormOutput, logitsBuf, headRows, Config.HiddenSize, vocabSize);   // #2333: lm_head delta on the raw logits
         ProfMark(cmdBuf, VulkanOpProfiler.Cat.LmHead);
 
         KernelSupport.ComputeToHostBarrier(cmdBuf);
@@ -877,6 +878,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         if (_embedGather is not null) KernelSupport.ComputeToComputeBarrier(cmdBuf);
         else KernelSupport.TransferToComputeBarrier(cmdBuf);
         ProfMark(cmdBuf, VulkanOpProfiler.Cat.Embed);
+        if (_currentLora is not null) ModelSite.ApplyEmbedding(cmdBuf, _currentLora, tokenIds, _state.HiddenState, Config.VocabSize, Config.HiddenSize);   // #2333
 
         var kinds = _layout.LayerKind;
         for (int layer = 0; layer < Config.NumLayers; layer++)
