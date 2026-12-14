@@ -23,6 +23,7 @@ internal sealed class TempFileDisposer(string path) : IDisposable { public void 
 /// <summary>CUDA LFM3 host (#2332): the tri-hybrid of the CUDA parity tests (hidden 64), vocabulary 301, tied checkpoint unless a head is written.</summary>
 public sealed unsafe class CudaLfm3ModelSiteLoraTests : CudaModelSiteLoraHostSuite
 {
+    protected override bool SupportsDora => true;
     protected override int Hidden => SyntheticLfm3Gguf.Tiny.Hidden;
     protected override float TableAmp => 0.25f;
 
@@ -56,6 +57,7 @@ public sealed unsafe class CudaLfm3ModelSiteLoraTests : CudaModelSiteLoraHostSui
 /// <summary>CUDA LFM2-MoE host (#2332): the PackedParity fixture (hidden 32, 5 layers, Q4_0 routed banks) with a vocabulary of 301 and an optional separate head.</summary>
 public sealed unsafe class CudaLfm2MoeModelSiteLoraTests : CudaModelSiteLoraHostSuite
 {
+    protected override bool SupportsDora => true;
     protected override int Hidden => 32;
     protected override float TableAmp => 0.25f;
 
@@ -120,6 +122,7 @@ public sealed unsafe class CudaLfm2MoeModelSiteLoraTests : CudaModelSiteLoraHost
 /// <summary>CUDA Qwen3.5 dense hybrid host (the Bonsai trunk; #2332): vocabulary 301, the synthetic F32 fixture, tied and untied checkpoints. The embedding delta is added to the host rows, the head delta on the device.</summary>
 public sealed unsafe class CudaQwen3HybridDenseModelSiteLoraTests : CudaModelSiteLoraHostSuite
 {
+    protected override bool SupportsDora => true;
     protected override bool EmbeddingOnHost => true;
     protected override int Hidden => DotLLM.Models.Gguf.SyntheticQwen35HybridDenseMtpGguf.HiddenSize;
     protected override float TableAmp => 0.1f;
@@ -154,6 +157,7 @@ public sealed unsafe class CudaQwen3HybridDenseModelSiteLoraTests : CudaModelSit
 /// <summary>CUDA Qwen4-Exp host (#2332): the tiny reference checkpoint (vocab 100, hidden 64, untied, Reference precision). The head input is the head-mixer output; the host returns every row.</summary>
 public sealed unsafe class CudaQwen4ExpModelSiteLoraTests : CudaModelSiteLoraHostSuite
 {
+    protected override bool SupportsDora => true;
     private static readonly Qwen4ExpReferenceFixture Fx = Qwen4ExpReferenceFixture.Load("tiny_model.json");
     protected override int V => Fx.Int("vocab");
     protected override int Hidden => 64;
@@ -189,6 +193,7 @@ public sealed unsafe class CudaQwen4ExpModelSiteLoraTests : CudaModelSiteLoraHos
 /// <summary>CUDA Nemotron-H host (#2332): the 8-layer SSM / attention / FFN / MoE fixture of the GPU LoRA suites, vocabulary 301. The embedding delta joins on the host rows; the head on the device logits.</summary>
 public sealed unsafe class CudaNemotronHModelSiteLoraTests : CudaModelSiteLoraHostSuite
 {
+    protected override bool SupportsDora => true;
     protected override int Hidden => NemotronHLoraGpuFixture.Hidden;
     protected override float TableAmp => 0.45f;
     protected override bool EmbeddingOnHost => true;
@@ -229,6 +234,7 @@ public sealed unsafe class CudaNemotronHModelSiteLoraTests : CudaModelSiteLoraHo
 /// <summary>CUDA Mamba-3 host (#2344, #2332), SISO shape (hidden 7): the fixture checkpoint written with vocabulary-301 tables (the CPU suite swaps handles after loading; the CUDA loader reads the file itself). The head always reads a separate tensor, so no tied case.</summary>
 public unsafe class CudaMamba3SisoModelSiteLoraTests : CudaModelSiteLoraHostSuite
 {
+    protected override bool SupportsDora => true;
     protected virtual bool Mimo => false;
     protected override float RelTol => 1e-3f;   // the 7-wide / 6-wide hidden gives small logits: the measured runtime-vs-merged error is 5e-5, the smallest effect 4e-2
     protected override int Hidden => Mamba3LoraFixture.S(Mimo).Hidden;
@@ -442,6 +448,7 @@ public unsafe class CudaOlalaModelSiteLoraTests : CudaModelSiteLoraHostSuite
 /// <summary>CUDA Qwen3.5 / 3.6 MoE hybrid host (#2332): the CPU suite's fixture (hidden 32, 4 layers, 5 experts) with vocabulary-301 tables; the head reads a separate pointer (or the lookup table's when tied).</summary>
 public sealed unsafe class CudaQwen3MoeHybridModelSiteLoraTests : CudaModelSiteLoraHostSuite
 {
+    protected override bool SupportsDora => true;
     protected override int Hidden => Qwen3MoeHybridLoraFixture.Hidden;
     protected override float TableAmp => 0.2f;
 

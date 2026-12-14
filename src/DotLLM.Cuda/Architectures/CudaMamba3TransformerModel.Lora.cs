@@ -42,11 +42,11 @@ public sealed unsafe partial class CudaMamba3TransformerModel
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        LoraDora.RequireNone(adapter, nameof(CudaMamba3TransformerModel));   // DoRA is not additive: refused by name, first, before any field is read (#2171)
+        LoraDora.RequireNoLayerDora(adapter, nameof(CudaMamba3TransformerModel));   // DoRA is not additive: a layer-level magnitude is refused by name, first, before any field is read (#2171, #2375); the two model sites apply it (#2333)
         if (ReferenceEquals(adapter, _loraValidated)) return;
         // #2344: the embedding / LM-head sites are admitted once by LoraModelSites.Require and applied by CudaModelSiteLora; the per-layer contract sees in_proj / out_proj only.
-        LoraModelSites.Require(adapter, nameof(CudaMamba3TransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);
-        Mamba3Lora.Validate(new LayerWindowLoraAdapter(adapter, 0, _numLayers), nameof(CudaMamba3TransformerModel), _numLayers,
+        LoraModelSites.Require(adapter, nameof(CudaMamba3TransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);
+        Mamba3Lora.Validate(new CudaDoraFreeLayerView(new LayerWindowLoraAdapter(adapter, 0, _numLayers)), nameof(CudaMamba3TransformerModel), _numLayers,
             proj => proj == "in_proj" ? (Config.HiddenSize, _m3.InputProjectionDim) : (_m3.DInner, Config.HiddenSize));
         _loraValidated = adapter;
     }
@@ -82,7 +82,7 @@ public sealed unsafe partial class CudaMamba3TransformerModel
         }
         _loraStaged.TmpBf16Override = LoraTmpBf16Override;
         _loraStaged.Mutation = LoraMutation;
-        _modelSite ??= new CudaModelSiteLora(_kernels);
+        _modelSite ??= new CudaModelSiteLora(_kernels) { DoraTables = site => new CudaModelSiteLora.DoraTable(site == LoraAdapter.EmbedTokensSite ? _tokenEmbedDevice : _lmHeadDevice, DotLLM.Core.Configuration.QuantizationType.F32, OnDevice: true) };   // F32 device tables (a tied head aliases the embedding)
         _modelSite.RequireKernels(nameof(CudaMamba3TransformerModel), f16Activations: false);
         _modelSite.EnsureScratch(adapter, tokenIds.Length);   // #2344: embedding gather / head stage-1 scratch, admitted before the forward
         _lora = _loraStaged;

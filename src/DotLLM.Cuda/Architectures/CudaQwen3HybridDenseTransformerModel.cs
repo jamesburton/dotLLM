@@ -1608,7 +1608,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
             // host's EmbedTokens code path, run on the same host rows (issue #479).
             if (_hadamard is { } embRot)
                 embRot.RotateInverseInPlaceHost(pEmbedHost, seqLen, hiddenSize);
-            if (_lora is not null) DotLLM.Models.Architectures.ModelSiteLora.AddEmbeddingRows(_lora, tokenIds, pEmbedHost, hiddenSize);   // #2332: the split host's first window owns the embedding
+            if (_lora is not null) DotLLM.Models.Architectures.ModelSiteLora.AddEmbeddingRows(_lora, tokenIds, pEmbedHost, hiddenSize, _modelSite?.HostEmbeddingG(_lora) ?? 0);   // #2332: the split host's first window owns the embedding
             CudaDriverApi.cuMemcpyHtoDAsync_v2(_state.HiddenState, (nint)pEmbedHost,
                 (nuint)((long)seqLen * hiddenSize * sizeof(float)), streamH).ThrowOnError();
         }
@@ -2285,7 +2285,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
             if (_hadamard is { } embRot)
                 embRot.RotateInverseInPlaceHost(pEmbedHost, seqLen, hiddenSize);
             // #2332: embedding LoRA on the primal-basis host rows (after the Hadamard inverse, like the CPU host; an image row replaces its slot below). The shared CPU reference; no-op without the site / at scale 0.
-            if (_lora is not null) DotLLM.Models.Architectures.ModelSiteLora.AddEmbeddingRows(_lora, tokenIds, pEmbedHost, hiddenSize);
+            if (_lora is not null) DotLLM.Models.Architectures.ModelSiteLora.AddEmbeddingRows(_lora, tokenIds, pEmbedHost, hiddenSize, _modelSite?.HostEmbeddingG(_lora) ?? 0);
             // Image input (issue #2073): image rows replace their slots' embeddings (primal basis), rope mode + positions are decided.
             PrepareVision(positions, kvCache, pEmbedHost, hiddenSize, mtpCapture is not null || _dflashCall is not null, streamH);
             CudaDriverApi.cuMemcpyHtoDAsync_v2(_state.HiddenState, (nint)pEmbedHost,

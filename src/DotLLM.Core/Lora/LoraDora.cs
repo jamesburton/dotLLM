@@ -32,7 +32,7 @@ public static class LoraDora
 
     /// <summary>
     /// <see cref="RequireNone"/> for a host that applies DoRA at the two MODEL-level sites (embedding, LM head: ModelSiteDora-style <c>g</c> vectors, #2332) and nowhere else: refuses a DoRA
-    /// magnitude on any other entry (a layer site, the Qwen4-Exp head-mixer entries), by name. <see cref="ILoraAdapter.HasDora"/> is adapter-wide, so the entries are checked one by one.
+    /// magnitude on any other entry (a layer site, the Qwen4-Exp head-mixer entries), by name; only the <c>embed_tokens</c> / <c>lm_head</c> model-level entries may carry one. <see cref="ILoraAdapter.HasDora"/> is adapter-wide, so the entries are checked one by one.
     /// </summary>
     /// <param name="adapter">The adapter being admitted.</param>
     /// <param name="host">Human-readable name of the component.</param>
@@ -46,7 +46,7 @@ public static class LoraDora
         {
             bool layerDora = false;
             foreach (var (layer, proj, _, w) in entries)
-                if (w.HasMagnitude && layer != LoraAdapter.ModelLayerIndex && (include is null || include(proj))) { layerDora = true; break; }
+                if (w.HasMagnitude && !(layer == LoraAdapter.ModelLayerIndex && proj is LoraAdapter.EmbedTokensSite or LoraAdapter.LmHeadSite) && (include is null || include(proj))) { layerDora = true; break; }
             if (!layerDora) return;
         }
         throw new LoraNotSupportedException(

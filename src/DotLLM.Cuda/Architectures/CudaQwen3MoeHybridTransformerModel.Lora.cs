@@ -78,7 +78,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             { _moeLoraStaged = new CudaMoeLoraHook(adapter, MoeNumExperts(), allowQ8Tmp: _q4 is not null); }   // #2228: q8_0 stage-1 tmp is Qwen4-Exp only; other hosts ignore DOTLLM_LORA_TMP=q8_0 with a one-time warning
             _loraReleased?.Watch(adapter);   // #2143: freed when the registry releases it
         }
-        _modelSite ??= new CudaModelSiteLora(_kernels);
+        _modelSite ??= new CudaModelSiteLora(_kernels) { DoraTables = site => new CudaModelSiteLora.DoraTable(site == LoraAdapter.EmbedTokensSite ? _tokenEmbedDevice : _outputDevice, site == LoraAdapter.EmbedTokensSite ? _tokenEmbedQt : _outputQt, OnDevice: true) };   // the raw device tables the forward reads
         _modelSite.RequireKernels(nameof(CudaQwen3MoeHybridTransformerModel), f16Activations: false);
         _modelSite.EnsureScratch(adapter, tokenIds.Length);   // #2332: embedding gather / head stage-1 scratch, admitted before the forward
         // #2168: the stage-1 tmp defaults to BF16 (owner decision 2026-12-03; DOTLLM_LORA_TMP=f32 opts out), resolved once by the hook at staging (no per-forward environment read).
@@ -138,7 +138,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             // Qwen3.5 hosts admit a site they have no hook for), so a qwen4exp trunk stops here after confirming the device layers really hold the MoE sites it admitted.
             // An Edge0 skeleton loads on this host (#2183): its routed-expert / router sites are refused by name (#2260), and every MoE layer runs through the Edge0 pack, which has no hook for the shared expert either.
             if (_edge0 is not null) RequireNoEdge0MoeSites(adapter);
-            Qwen4ExpLoraContext.RequireAcceptable(adapter, Config, _edge0 is null ? null : static _ => true, nameof(CudaQwen3MoeHybridTransformerModel), ModelSiteSupport.Both);   // #2332: embedding + LM head applied
+            LoraDora.RequireNoLayerDora(adapter, nameof(CudaQwen3MoeHybridTransformerModel));   // layer-level / head-mixer DoRA stays refused (#2375); embed_tokens + lm_head apply it (#2333)
+            Qwen4ExpLoraContext.RequireAcceptable(new CudaDoraFreeLayerView(adapter), Config, _edge0 is null ? null : static _ => true, nameof(CudaQwen3MoeHybridTransformerModel), ModelSiteSupport.BothWithDora);   // #2332: embedding + LM head applied (DoRA too, #2333)
             if (adapter.EnumerateWeights() is { } entries)
                 foreach (var (layer, proj, _, _) in entries)
                     if (Qwen4ExpLoraSites.IsMoeNonExpert(proj) && NonExpertSiteShape(layer, proj) is null)
@@ -147,8 +148,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             _validatedAdapter = adapter;
             return;
         }
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaQwen3MoeHybridTransformerModel));   // #2171
-        LoraModelSites.Require(adapter, nameof(CudaQwen3MoeHybridTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2332
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerDora(adapter, nameof(CudaQwen3MoeHybridTransformerModel));   // #2171; the two model sites apply DoRA (#2333), layer sites stay refused (#2375)
+        LoraModelSites.Require(adapter, nameof(CudaQwen3MoeHybridTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);   // #2332
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(CudaQwen3MoeHybridTransformerModel), modelSitesApplied: true);
         if (_edge0 is not null) RequireNoEdge0MoeSites(adapter);   // #2183 / #2260: routed-expert and router sites have no hook on an Edge0 layer
         Qwen3MoeHybridLora.RequireFit(adapter, nameof(CudaQwen3MoeHybridTransformerModel), _layers.Length, Config.HiddenSize,

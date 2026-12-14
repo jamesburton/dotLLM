@@ -92,6 +92,15 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
     /// <summary>Bytes of the transient device-to-host copy the last <see cref="EnsureDora"/> made (0 when every table was already host-readable). Test / diagnostic observable.</summary>
     internal long LastDoraBounceBytes { get; private set; }
 
+    /// <summary>The DoRA base-table provider of a host whose CPU model keeps host-readable tables (pointer + type), read lazily at admission.</summary>
+    /// <param name="embed">The embedding table.</param>
+    /// <param name="head">The head table (the embedding table again for a tied checkpoint).</param>
+    internal static Func<string, DoraTable?> TablesFromHostTables(Func<(nint Ptr, QuantizationType Qt)> embed, Func<(nint Ptr, QuantizationType Qt)> head) => site =>
+    {
+        var (p, q) = site == LoraAdapter.EmbedTokensSite ? embed() : head();
+        return p != 0 ? new DoraTable(p, q) : null;
+    };
+
     /// <summary>The DoRA base-table provider of a host that retains its CPU <see cref="DotLLM.Models.Architectures.TransformerWeights"/> (host-readable tables).</summary>
     /// <param name="cpu">The retained CPU weights.</param>
     internal static Func<string, DoraTable?> TablesFromCpu(DotLLM.Models.Architectures.TransformerWeights cpu) => site =>

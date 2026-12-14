@@ -71,7 +71,7 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel
         }
         _loraStaged.TmpBf16Override = LoraTmpBf16Override;
         _loraStaged.Mutation = LoraMutation;
-        _modelSite ??= new CudaModelSiteLora(_kernels);
+        _modelSite ??= new CudaModelSiteLora(_kernels) { DoraTables = CudaModelSiteLora.TablesFromHostTables(() => _cpu.TokenEmbed, () => (_cpu.Output.Ptr, _cpu.Output.Qt)) };
         _modelSite.RequireKernels(nameof(CudaLfm2MoeTransformerModel), f16Activations: false);
         _modelSite.EnsureScratch(adapter, tokenIds.Length);   // #2332: embedding gather / head stage-1 scratch, admitted before the forward
         _loraStaged.ReserveTmp(tokenIds.Length);   // the stage-1 tmp is admitted and sized before the forward: nothing is allocated between launches
@@ -89,8 +89,9 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel
     {
         if (AlreadyAdmitted(adapter, nameof(CudaLfm2MoeTransformerModel))) return;
         // #2332: the embedding / LM-head sites are admitted once here and applied by CudaModelSiteLora; the per-layer contract sees the layer sites only.
-        LoraModelSites.Require(adapter, nameof(CudaLfm2MoeTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);
-        Lfm2Lora.Validate(new LayerWindowLoraAdapter(adapter, 0, Config.NumLayers), Config, host: nameof(CudaLfm2MoeTransformerModel));
+        LoraDora.RequireNoLayerDora(adapter, nameof(CudaLfm2MoeTransformerModel));   // layer-site DoRA stays refused (#2375); the two model sites apply it (#2333)
+        LoraModelSites.Require(adapter, nameof(CudaLfm2MoeTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);
+        Lfm2Lora.Validate(new CudaDoraFreeLayerView(new LayerWindowLoraAdapter(adapter, 0, Config.NumLayers)), Config, host: nameof(CudaLfm2MoeTransformerModel));
         MarkAdmitted(adapter);
     }
 

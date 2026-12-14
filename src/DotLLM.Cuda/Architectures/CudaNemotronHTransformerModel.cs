@@ -932,7 +932,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
         fixed (float* p = hostRows)
         {
             // #2332: the embedding LoRA on the host rows (this host embeds on the CPU and uploads), the shared CPU reference; a null / zero-scale adapter is a no-op
-            if (_nemLora is { } embLora) DotLLM.Models.Architectures.ModelSiteLora.AddEmbeddingRows(embLora.Source, tokenIds, p, hiddenSize);
+            if (_nemLora is { } embLora) DotLLM.Models.Architectures.ModelSiteLora.AddEmbeddingRows(embLora.Source, tokenIds, p, hiddenSize, _modelSite?.HostEmbeddingG(embLora.Source) ?? 0);
             CopyHtoD(hiddenDevice, (nint)p, (long)hostRows.Length * sizeof(float));
         }
     }

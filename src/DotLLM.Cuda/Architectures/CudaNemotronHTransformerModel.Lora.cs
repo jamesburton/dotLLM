@@ -218,11 +218,11 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        LoraDora.RequireNone(adapter, nameof(CudaNemotronHTransformerModel));   // #2171: first, so even an unbuilt host refuses DoRA by name
+        LoraDora.RequireNoLayerDora(adapter, nameof(CudaNemotronHTransformerModel));   // #2171: first, so even an unbuilt host refuses a layer-level DoRA by name (#2375); the two model sites apply it (#2333)
         if (ReferenceEquals(adapter, _nemLoraValidated)) return;
         // #2332: the embedding / LM-head sites are admitted once by LoraModelSites.Require (embedding applied on the host rows, head by CudaModelSiteLora); the per-layer contract sees the layer sites only.
-        LoraModelSites.Require(adapter, nameof(CudaNemotronHTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);
-        NemotronHLora.Validate(new LayerWindowLoraAdapter(adapter, 0, _layers.Length), nameof(CudaNemotronHTransformerModel), _layers.Length, LoraSiteShape);
+        LoraModelSites.Require(adapter, nameof(CudaNemotronHTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);
+        NemotronHLora.Validate(new CudaDoraFreeLayerView(new LayerWindowLoraAdapter(adapter, 0, _layers.Length)), nameof(CudaNemotronHTransformerModel), _layers.Length, LoraSiteShape);
         _nemLoraValidated = adapter;
     }
 
@@ -293,7 +293,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
         }
         _nemLoraStaged.TmpBf16Override = LoraTmpBf16Override;
         _nemLoraStaged.Mutation = LoraMutation;
-        _modelSite ??= new CudaModelSiteLora(_kernels);
+        _modelSite ??= new CudaModelSiteLora(_kernels) { DoraTables = site => site == LoraAdapter.EmbedTokensSite ? new CudaModelSiteLora.DoraTable(_tokenEmbedHostPtr, _tokenEmbedQt) : new CudaModelSiteLora.DoraTable(_outputDevice, _outputQt, OnDevice: true) };   // host embedding table; the head is the raw quantized device copy
         _modelSite.RequireKernels(nameof(CudaNemotronHTransformerModel), f16Activations: false);
         _modelSite.EnsureScratch(adapter, tokens);   // #2332: LM-head stage-1 scratch, admitted before the forward
         // Pre-sized BEFORE the forward (#2140 review): nothing is admitted or allocated mid-forward, after earlier layers advanced the state.
