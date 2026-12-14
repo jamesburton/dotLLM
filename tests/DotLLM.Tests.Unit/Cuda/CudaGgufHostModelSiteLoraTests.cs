@@ -315,6 +315,8 @@ public unsafe class CudaOlalaModelSiteLoraTests : CudaModelSiteLoraHostSuite
 {
     protected override int Hidden => SyntheticOlalaGguf.Hidden;
     protected override bool SupportsTied => false;   // Olala GGUFs always carry output.weight
+    protected override bool SupportsDora => true;
+    protected override bool DoraMutantsAreHostOwned => true;
     protected override float TableAmp => 0.5f;
     /// <summary>The F32-activation control arm (<c>olala_f32act.ptx</c>) gates the LOGIC at float-rounding level; the shipped BF16 arm is checked by <see cref="Bf16_ShippedArm_IsCloserToTheMergedOracleThanToTheBase"/> (a random 5-layer network amplifies BF16 rounding).</summary>
     private bool _f32Control = true;
@@ -424,6 +426,27 @@ public unsafe class CudaOlalaModelSiteLoraTests : CudaModelSiteLoraHostSuite
             finally { host.LoraMutant = CudaOlalaLoraMutant.None; }
             Console.WriteLine($"CudaOlalaModelSiteLoraTests own mutant {mutant}: deviates {err:E3} (tolerance {tol:E2})");
             Assert.True(err > 20 * tol, $"Olala mutant {mutant} survived: deviates only {err:E2} (tolerance {tol:E2})");
+        }
+    }
+
+    [SkippableFact]
+    public void Olala_DoraOwnMutants_AreCaught()
+    {
+        string ptx = Ready();
+        using var kit = new ModelSiteLoraKit(V, Hidden, true, true, dora: true);
+        float[] emb = ModelSiteLoraKit.RandomTable(V, Hidden, TableAmp, 11), head = ModelSiteLoraKit.RandomTable(V, Hidden, TableAmp, 12);
+        float[] expected = Run(B(ptx, kit.DoraMergeEmbedding(emb, V, Hidden), kit.DoraMergeHead(head, V, Hidden)), null);
+        var host = (CudaOlalaTransformerModel)B(ptx, emb, head);
+        float tol = RelTol * Math.Max(1f, ModelSiteLoraKit.Peak(expected));
+        Assert.True(ModelSiteLoraKit.Worst(expected, Run(host, kit.Adapter)) <= tol, "unmutated DoRA run is out of tolerance");
+        foreach (var mutant in new[] { CudaOlalaLoraMutant.DropDoraScale, CudaOlalaLoraMutant.DoraShiftedG, CudaOlalaLoraMutant.DoraReversedG })
+        {
+            host.LoraMutant = mutant;
+            float err;
+            try { err = ModelSiteLoraKit.Worst(expected, Run(host, kit.Adapter)); }
+            finally { host.LoraMutant = CudaOlalaLoraMutant.None; }
+            Console.WriteLine($"CudaOlalaModelSiteLoraTests DoRA own mutant {mutant}: deviates {err:E3} (tolerance {tol:E2})");
+            Assert.True(err > 20 * tol, $"Olala DoRA mutant {mutant} survived: deviates only {err:E2} (tolerance {tol:E2})");
         }
     }
 

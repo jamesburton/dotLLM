@@ -21,7 +21,7 @@ internal sealed unsafe class CudaOlalaKernels : IDisposable
     private readonly CudaModule _module;
     private readonly nint[] _gemv1 = new nint[4], _gemv8 = new nint[4], _moeUp = new nint[4], _moeDown = new nint[4], _embed = new nint[4], _embedRaw = new nint[4];
     private readonly nint _route, _geodesic, _mamba, _tpaKv, _tpaCarry, _attn, _combine;
-    private readonly nint _loraB, _loraA, _loraMoeB, _loraMoeUp, _loraMoeDown, _loraEmbedGather, _loraAF32y, _l2NormRows;
+    private readonly nint _loraB, _loraA, _loraMoeB, _loraMoeUp, _loraMoeDown, _loraEmbedGather, _loraAF32y, _l2NormRows, _scaleCols, _scaleColsF32y;
 
     private static readonly string[] Suffix = ["q8_0", "q6_k", "bf16", "f32"];
 
@@ -52,6 +52,8 @@ internal sealed unsafe class CudaOlalaKernels : IDisposable
             _loraEmbedGather = _module.GetFunction("olala_lora_embed_gather");   // #2332
             _loraAF32y = _module.GetFunction("olala_lora_a_apply_f32y");
             _l2NormRows = _module.GetFunction("olala_l2norm_rows");
+            _scaleCols = _module.GetFunction("olala_lora_scale_cols");   // #2333
+            _scaleColsF32y = _module.GetFunction("olala_lora_scale_cols_f32y");
             _loraMoeB = _module.GetFunction("olala_lora_moe_b_reduce");
             _loraMoeUp = _module.GetFunction("olala_lora_moe_up_apply");
             _loraMoeDown = _module.GetFunction("olala_lora_moe_down_apply");
@@ -209,6 +211,14 @@ internal sealed unsafe class CudaOlalaKernels : IDisposable
         Launch(_loraB, (uint)rank, tiles, 128, 0, stream, a1);
         void** a2 = stackalloc void*[] { &tmp, &a, &y, &outDim, &rankA, &rows, &scale, &tmpMode, &epi };
         Launch(_loraA, (uint)((outDim + 127) / 128), tiles, 128, 0, stream, a2);
+    }
+
+    /// <summary>DoRA (#2333): <c>x[row, c] *= g[c]</c> on the stored activations (<paramref name="f32y"/> false) or on F32 rows (the logits). <paramref name="mutant"/>: 1 shifted g, 2 reversed g.</summary>
+    public void LoraScaleCols(nint x, nint g, int rows, int cols, bool f32y, nint stream, int mutant = 0)
+    {
+        void** a = stackalloc void*[] { &x, &g, &rows, &cols, &mutant };
+        long n = (long)rows * cols;
+        Launch(f32y ? _scaleColsF32y : _scaleCols, (uint)Math.Min(65535L, (n + 255) / 256), 1, 256, 0, stream, a);
     }
 
     /// <summary>Embedding-LoRA stage 1 (#2332): <c>tmp[t, r] = B[r, token_t]</c> (F32 tmp, exact copy of the F16 factor). <paramref name="mutant"/>: 1 token + 1, 2 row-major.</summary>

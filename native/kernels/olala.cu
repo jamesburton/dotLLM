@@ -890,6 +890,30 @@ extern "C" __global__ void __launch_bounds__(LORA_BLOCK) olala_lora_embed_gather
     }
 }
 
+// DoRA at the model-level sites (#2333): x[row, c] *= g[c] on the stored activations (the embedding rows, BEFORE the L2 normalisation; g F16 per hidden column) and on the F32 logits (g per vocab
+// row). mutant: 1 = g shifted one feature, 2 = g reversed, 0 in production.
+extern "C" __global__ void __launch_bounds__(256) olala_lora_scale_cols(act_t* __restrict__ x, const __half* __restrict__ g, int rows, int cols, int mutant)
+{
+    const size_t n = (size_t)rows * (size_t)cols;
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n; i += (size_t)gridDim.x * 256)
+    {
+        int c = (int)(i % (size_t)cols);
+        if (mutant == 1) c = (c + 1) % cols; else if (mutant == 2) c = cols - 1 - c;
+        stA(x + i, ldA(x + i) * __half2float(g[c]));
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) olala_lora_scale_cols_f32y(float* __restrict__ y, const __half* __restrict__ g, int rows, int cols, int mutant)
+{
+    const size_t n = (size_t)rows * (size_t)cols;
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n; i += (size_t)gridDim.x * 256)
+    {
+        int c = (int)(i % (size_t)cols);
+        if (mutant == 1) c = (c + 1) % cols; else if (mutant == 2) c = cols - 1 - c;
+        y[i] = y[i] * __half2float(g[c]);
+    }
+}
+
 // y[t, m] += scale * sum_r A[m, r] tmp[t, r] into F32 rows (the logits). grid (ceil(outDim / LORA_BLOCK), ceil(rows / LORA_ROWS)).
 extern "C" __global__ void __launch_bounds__(LORA_BLOCK) olala_lora_a_apply_f32y(
     const void* __restrict__ tmp, const __half* __restrict__ A, float* __restrict__ y, int outDim, int rank, int rows, float scale, int tmpMode)

@@ -35,6 +35,8 @@ public abstract unsafe class CudaModelSiteLoraHostSuite : IDisposable
     protected virtual bool HeadOnHost => false;
     /// <summary>The host applies DoRA at the two model sites (#2333 phase 2): the merged-DoRA, scale-0 and g-mutant tests run, and the model-site DoRA refusal test is replaced by the layer-site one.</summary>
     protected virtual bool SupportsDora => false;
+    /// <summary>The host runs its own g mutants (the shared <see cref="CudaModelSiteLora.Mutant"/> seam is inert there); a vacuous pass of the shared loop is otherwise a failure.</summary>
+    protected virtual bool DoraMutantsAreHostOwned => false;
     private static readonly string[] DoraMutants = [nameof(CudaModelSiteLora.Mutant.DropDoraScale), nameof(CudaModelSiteLora.Mutant.DoraShiftedG), nameof(CudaModelSiteLora.Mutant.DoraReversedG)];
 
     private float[] Emb => ModelSiteLoraKit.RandomTable(V, Hidden, TableAmp, 11);
@@ -233,9 +235,11 @@ public abstract unsafe class CudaModelSiteLoraHostSuite : IDisposable
             Console.WriteLine($"{GetType().Name} host DropDoraScale: deviates {err:E3} (tolerance {Tol(expected):E2})");
             Assert.True(err > 20 * Tol(expected), $"host-path DropDoraScale survived: deviates only {err:E2}");
         }
+        int ran = 0;
         foreach (var name in DoraMutants)
         {
             if (InertMutants.Contains(name)) continue;
+            ran++;
             CudaModelSiteLora.TestOverride = Enum.Parse<CudaModelSiteLora.Mutant>(name);
             float err;
             try { err = ModelSiteLoraKit.Worst(expected, Run(rt, kit.Adapter)); }
@@ -243,6 +247,7 @@ public abstract unsafe class CudaModelSiteLoraHostSuite : IDisposable
             Console.WriteLine($"{GetType().Name} DoRA mutant {name}: deviates {err:E3} (tolerance {Tol(expected):E2})");
             Assert.True(err > 20 * Tol(expected), $"DoRA mutant {name} survived: deviates only {err:E2} (tolerance {Tol(expected):E2})");
         }
+        Assert.True(ran == DoraMutants.Length || DoraMutantsAreHostOwned, $"only {ran} of {DoraMutants.Length} shared DoRA mutants ran on a host that does not own its own");
     }
 
     /// <summary>A DoRA magnitude on a LAYER site still refuses by name (tracked in #2375): the model-site-only DoRA adapter is accepted, the same adapter plus one layer magnitude is not.</summary>
