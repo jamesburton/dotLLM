@@ -18,6 +18,7 @@ public sealed unsafe class TransformerModelSiteLoraTests : ModelSiteLoraHostSuit
     private const int Hid = 32, Heads = 2, HeadDim = 16, Inter = 48, Layers = 2;
     protected override int Hidden => Hid;
     protected override float TableAmp => 0.2f;
+    protected override bool RefusesModelSiteDora => false;   // the dense host applies DoRA at both sites (ModelSiteDora): see the DoRA tests below
 
     protected override object Build(SiteTables t)
     {
@@ -55,6 +56,49 @@ public sealed unsafe class TransformerModelSiteLoraTests : ModelSiteLoraHostSuit
         var m = (TransformerModel)model;
         using var r = m.Forward([1, 300, 7, 299, 4, 22], [0, 1, 2, 3, 4, 5], -1, null, adapter);
         return new ReadOnlySpan<float>((void*)r.DataPointer, r.Shape[0] * r.Shape[1]).ToArray();
+    }
+
+    private float[] EmbT => ModelSiteLoraKit.RandomTable(V, Hid, TableAmp, 11);
+    private float[] HeadT => ModelSiteLoraKit.RandomTable(V, Hid, TableAmp, 12);
+
+    /// <summary>
+    /// DoRA at both sites against the merged-weights oracle: the SAME host over tables <c>g (.) (W + dW)</c> (kit, double, norms over the vocab axis for the embedding and the hidden axis for the
+    /// head, no hook or <see cref="ModelSiteDora"/> code), run without an adapter. Every deliberately wrong implementation (g dropped = plain LoRA, g from the wrong axis) must deviate by 20x the tolerance.
+    /// </summary>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void DoraAtTheModelSites_MatchesTheMergedDoraWeights_AndTheMutantsDie(bool embed, bool head)
+    {
+        using var kit = new ModelSiteLoraKit(V, Hid, embed, head, dora: true);
+        float[] mergedEmb = embed ? kit.DoraMergeEmbedding(EmbT, V, Hid) : EmbT, mergedHead = head ? kit.DoraMergeHead(HeadT, V, Hid) : HeadT;
+        object oracle = Build(new SiteTables(V, mergedEmb, mergedHead));
+        float[] expected = Run(oracle, null);
+        object rt = Build(new SiteTables(V, EmbT, HeadT));
+        float[] baseline = Run(rt, null), actual = Run(rt, kit.Adapter);
+        float tol = 2e-3f * Math.Max(1f, ModelSiteLoraKit.Peak(expected));   // g is stored F16 (5e-4 relative per scale), so looser than the F32 plain-LoRA 2e-4
+        Assert.True(ModelSiteLoraKit.Worst(expected, baseline) > 20 * tol, "fixture: DoRA must move the logits");
+        float err = ModelSiteLoraKit.Worst(expected, actual);
+        Assert.True(err <= tol, $"DoRA runtime vs merged: {err:E3} > {tol:E2}");
+        // mutant: g not applied (the site silently runs as plain LoRA) must be far from the DoRA answer
+        float[] noG = ModelSiteLoraKit.WithMutant(ModelSiteLora.SiteMutant.DropDoraScale, () => Run(rt, kit.Adapter));
+        Assert.True(ModelSiteLoraKit.Worst(expected, noG) > 20 * tol, $"DropDoraScale mutant survived: {ModelSiteLoraKit.Worst(expected, noG):E3}");
+        // substitution: an adapter run as PLAIN LoRA (the kit's own dense delta merged) is a different answer than DoRA, so this test could not pass by ignoring the magnitude
+        float[] plain = Run(Build(new SiteTables(V, ModelSiteLoraKit.Merge(EmbT, kit.EmbDelta), ModelSiteLoraKit.Merge(HeadT, kit.HeadDelta))), null);
+        Assert.True(ModelSiteLoraKit.Worst(expected, plain) > 20 * tol, "fixture: DoRA and plain LoRA must differ");
+    }
+
+    [Fact]
+    public void DoraAdmission_ReusesG_AndAScaleChangeRebuildsIt()
+    {
+        using var kit = new ModelSiteLoraKit(V, Hid, true, true, dora: true);
+        object rt = Build(new SiteTables(V, EmbT, HeadT));
+        float[] a = Run(rt, kit.Adapter), b = Run(rt, kit.Adapter);
+        Assert.Equal(a, b);   // deterministic; the second forward reads the stored g
+        using var doubled = new ModelSiteLoraKit(V, Hid, true, true, embScale: 2 * ModelSiteLoraKit.EmbScale, headScale: 2 * ModelSiteLoraKit.HeadScale, dora: true);
+        float[] expected = Run(Build(new SiteTables(V, doubled.DoraMergeEmbedding(EmbT, V, Hid), doubled.DoraMergeHead(HeadT, V, Hid))), null);
+        Assert.True(ModelSiteLoraKit.Worst(expected, Run(rt, doubled.Adapter)) <= 2e-3f * Math.Max(1f, ModelSiteLoraKit.Peak(expected)));
     }
 
     /// <summary>

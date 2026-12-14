@@ -111,9 +111,13 @@ public abstract unsafe class ModelSiteLoraHostSuite : IDisposable
         }
     }
 
+    /// <summary>False for a host that APPLIES DoRA at the model sites (the dense host): its DoRA tests replace the refusal test.</summary>
+    protected virtual bool RefusesModelSiteDora => true;
+
     [Fact]
     public void DoraMagnitudeOnAModelSite_IsRefusedByName_NeverRunAsPlainLora()
     {
+        if (!RefusesModelSiteDora) return;
         using var dora = new LoraAdapter("dora", 5, 10f, ["lm_head"]);
         dora.AddLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite,
             new LoraLayerWeights(LoraAdapter.AllocAligned(V * 5), LoraAdapter.AllocAligned(5 * Hidden), Hidden, V, MagnitudeHandle: LoraAdapter.AllocAligned(V)));

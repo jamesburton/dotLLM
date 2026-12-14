@@ -23,7 +23,7 @@ internal sealed unsafe class ModelSiteLoraKit : IDisposable
     /// <summary>Dense delta of the head weight, [vocab, hidden] row-major (null when the head site is absent).</summary>
     public float[]? HeadDelta { get; }
 
-    public ModelSiteLoraKit(int vocab, int hidden, bool embed, bool head, int embRank = EmbRank, float embScale = EmbScale, int headRank = HeadRank, float headScale = HeadScale, float amp = 0.3f, int seed = 5)
+    public ModelSiteLoraKit(int vocab, int hidden, bool embed, bool head, int embRank = EmbRank, float embScale = EmbScale, int headRank = HeadRank, float headScale = HeadScale, float amp = 0.3f, int seed = 5, bool dora = false)
     {
         int maxRank = Math.Max(embed ? embRank : 0, head ? headRank : 0);
         Adapter = new LoraAdapter("model-sites", maxRank, maxRank * 2f, [embed ? "embed_tokens" : "lm_head"]);   // adapter-level alpha / rank = 2: nothing may fall back to it
@@ -39,7 +39,7 @@ internal sealed unsafe class ModelSiteLoraKit : IDisposable
         if (embed)
         {
             var (ah, bh, a, b) = Alloc(embRank, vocab, hidden);
-            Adapter.AddLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite, new LoraLayerWeights(ah, bh, vocab, hidden, SiteRank: embRank, SiteScale: embScale));
+            Adapter.AddLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite, new LoraLayerWeights(ah, bh, vocab, hidden, MagnitudeHandle: dora ? (EmbMagnitude = Magnitude(hidden, rng, out _)) : 0, SiteRank: embRank, SiteScale: embScale));
             EmbDelta = new float[vocab * hidden];
             for (int t = 0; t < vocab; t++)
                 for (int o = 0; o < hidden; o++)
@@ -52,7 +52,7 @@ internal sealed unsafe class ModelSiteLoraKit : IDisposable
         if (head)
         {
             var (ah, bh, a, b) = Alloc(headRank, hidden, vocab);
-            Adapter.AddLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite, new LoraLayerWeights(ah, bh, hidden, vocab, SiteRank: headRank, SiteScale: headScale));
+            Adapter.AddLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite, new LoraLayerWeights(ah, bh, hidden, vocab, MagnitudeHandle: dora ? (HeadMagnitude = Magnitude(vocab, rng, out _)) : 0, SiteRank: headRank, SiteScale: headScale));
             HeadDelta = new float[vocab * hidden];
             for (int v = 0; v < vocab; v++)
                 for (int i = 0; i < hidden; i++)
@@ -62,6 +62,50 @@ internal sealed unsafe class ModelSiteLoraKit : IDisposable
                     HeadDelta[v * hidden + i] = (float)(acc * headScale);
                 }
         }
+    }
+
+    /// <summary>The DoRA magnitude vector handles (F32, hidden / vocab long) when the kit was built with <c>dora: true</c>, else 0.</summary>
+    public nint EmbMagnitude { get; private set; }
+    /// <summary>See <see cref="EmbMagnitude"/>.</summary>
+    public nint HeadMagnitude { get; private set; }
+
+    private static nint Magnitude(int n, Random rng, out float[] values)
+    {
+        values = new float[n];
+        nint h = LoraAdapter.AllocAligned(n);
+        for (int i = 0; i < n; i++) ((float*)h)[i] = values[i] = 0.6f + (float)rng.NextDouble() * 1.8f;   // spread: g far from 1 so a dropped g shows
+        return h;
+    }
+
+    /// <summary>
+    /// The DoRA-merged embedding table, in double and independent of any hook or <see cref="ModelSiteDora"/> code: <c>g[h] * (W[t,h] + dW[t,h])</c> with <c>g[h] = m[h] / sqrt(sum_t (W[t,h] + dW[t,h])^2)</c>
+    /// (peft's embedding norm runs over the VOCAB axis). <see cref="EmbDelta"/> already carries the scale.
+    /// </summary>
+    public float[] DoraMergeEmbedding(float[] table, int vocab, int hidden)
+    {
+        var o = new float[table.Length];
+        for (int h = 0; h < hidden; h++)
+        {
+            double ss = 0;
+            for (int t = 0; t < vocab; t++) { double w = (double)table[t * hidden + h] + EmbDelta![t * hidden + h]; ss += w * w; }
+            double g = ((float*)EmbMagnitude)[h] / Math.Sqrt(ss);
+            for (int t = 0; t < vocab; t++) o[t * hidden + h] = (float)(g * ((double)table[t * hidden + h] + EmbDelta![t * hidden + h]));
+        }
+        return o;
+    }
+
+    /// <summary>The DoRA-merged LM-head weight (double, independent): row v scaled by <c>m[v] / ||W[v,:] + dW[v,:]||</c> (norm over the hidden axis).</summary>
+    public float[] DoraMergeHead(float[] weight, int vocab, int hidden)
+    {
+        var o = new float[weight.Length];
+        for (int v = 0; v < vocab; v++)
+        {
+            double ss = 0;
+            for (int i = 0; i < hidden; i++) { double w = (double)weight[v * hidden + i] + HeadDelta![v * hidden + i]; ss += w * w; }
+            double g = ((float*)HeadMagnitude)[v] / Math.Sqrt(ss);
+            for (int i = 0; i < hidden; i++) o[v * hidden + i] = (float)(g * ((double)weight[v * hidden + i] + HeadDelta![v * hidden + i]));
+        }
+        return o;
     }
 
     /// <summary>A copy of <paramref name="table"/> with <paramref name="delta"/> added (the merged-weights oracle), or the table itself when there is no delta.</summary>
