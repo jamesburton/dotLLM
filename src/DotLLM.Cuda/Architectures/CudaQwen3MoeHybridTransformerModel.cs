@@ -2130,6 +2130,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         {
             Q4EmbedRows(tokenIds, seqLen);   // #2261: F32 / F16 / Q8_0 gather directly; a block-quantized table dequantizes only the looked-up rows (no F32 copy of the vocab table)
         }
+        ApplyModelEmbedding(seqLen);   // #2332: embedding LoRA on the gathered rows (no-op without an adapter)
 
         if (ts is not null && !ts.TapSite(DotLLM.Core.Diagnostics.HookPoint.PostEmbedding, -1, true, seqLen,
                 _state.HiddenState, sizeof(float), 1f, streamH, out tapAt))
@@ -2171,6 +2172,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             return TapAborted(tapAt);
         GemmLmHead(_outputDevice, _outputQt, lmHeadInput, _state.Logits,
              _outputOutputDim, _outputInputDim, logitsRows);
+        ApplyModelHead(lmHeadInput, logitsRows);   // #2332: LM-head LoRA on the raw logits
         if (DebugTrace) LogVram("after lm-head");
 
         // Sync and D2H the logits.
