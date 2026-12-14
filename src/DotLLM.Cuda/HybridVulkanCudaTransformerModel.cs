@@ -380,7 +380,7 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
         LoraWindows.Admit(adapter, w =>
         {
             _vulkanModel.RequireAdapterAcceptable(w[0]);
-            CudaWindowLora.Validate(w[1], Config.NumLayers - _numVulkanLayers, _cudaWeights);
+            CudaWindowLora.Validate(w[1], Config.NumLayers - _numVulkanLayers, _cudaWeights, Config.VocabSize, Config.HiddenSize);   // #2332: the CUDA half runs the LM head
         });
     }
 
@@ -736,6 +736,7 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
         Project(_cudaWeights.OutputWeightQuant, _cudaWeights.OutputQuantType, _cudaWeights.OutputWeight,
             _cudaState.NormOutput, _cudaState.LogitsF16,
             _cudaWeights.OutputOutputDim, _cudaWeights.OutputInputDim, 1, s, cublasH);
+        _lora.ApplyHead(_cudaState.NormOutput, _cudaState.LogitsF16, 1, s);   // #2332: LM-head LoRA on the raw logits (no-op without a selected window / the site)
 
         _kernels.LaunchConvertF16ToF32(_cudaState.LogitsF16, _cudaState.LogitsF32, vocabSize, s);
     }

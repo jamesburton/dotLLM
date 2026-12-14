@@ -30,6 +30,8 @@ internal sealed unsafe class CudaWindowLora : IDisposable
     private readonly Dictionary<ILoraAdapter, CudaLoraWeights> _staged = new(ReferenceEqualityComparer.Instance);
     private readonly ConcurrentQueue<ILoraAdapter> _released = new();
     private CudaLoraWeights? _active;
+    private CudaModelSiteLora? _site;          // #2332: the window's embedding (first window) / LM-head (last window) LoRA, staged apart from the layer factors
+    private CudaLoraWeightsF16? _activeSite;   // the selected window's model-site factors, null when it has none
 
     /// <summary>True while a forward runs with the adapter.</summary>
     public bool Active => _active is not null;
@@ -48,9 +50,10 @@ internal sealed unsafe class CudaWindowLora : IDisposable
     /// <param name="state">This device's forward state (its delta scratch).</param>
     /// <exception cref="LoraNotSupportedException">A factor cannot be staged (dtype, F16 range).</exception>
     /// <exception cref="DotLLM.Core.Configuration.DeviceMemoryAdmissionException">The factors or the scratch do not fit in free VRAM.</exception>
-    public void Prepare(IReadOnlyList<ILoraAdapter> windows, ModelConfig config, CudaKernels kernels, nint stream, CudaForwardState state)
+    /// <param name="siteRows">Rows of the largest embedding / head call of the coming forward(s) (sizes the model-site scratch; 1 for a head-only window).</param>
+    public void Prepare(IReadOnlyList<ILoraAdapter> windows, ModelConfig config, CudaKernels kernels, nint stream, CudaForwardState state, int siteRows = 1)
     {
-        _active = null;
+        _active = null; _activeSite = null;
         if (!_released.IsEmpty) DrainReleased();
         int maxRank = 0;
         foreach (var w in windows) maxRank = Math.Max(maxRank, w.Rank);
@@ -61,7 +64,10 @@ internal sealed unsafe class CudaWindowLora : IDisposable
         try
         {
             foreach (var w in windows)
+            {
                 if (!_staged.ContainsKey(w)) StageOne(w, windows, config, kernels, stream);
+                StageSites(w, kernels, siteRows);
+            }
         }
         catch
         {
@@ -71,7 +77,7 @@ internal sealed unsafe class CudaWindowLora : IDisposable
     }
 
     /// <summary>
-    /// <see cref="Prepare(IReadOnlyList{ILoraAdapter}, ModelConfig, CudaKernels, nint, CudaForwardState)"/> for one window: the per-token path, which allocates nothing
+    /// <see cref="Prepare(IReadOnlyList{ILoraAdapter}, ModelConfig, CudaKernels, nint, CudaForwardState, int)"/> for one window: the per-token path, which allocates nothing
     /// once the window is staged.
     /// </summary>
     /// <param name="window">The window the coming forward will select.</param>
@@ -79,13 +85,17 @@ internal sealed unsafe class CudaWindowLora : IDisposable
     /// <param name="kernels">This device's kernels.</param>
     /// <param name="stream">This device's stream.</param>
     /// <param name="state">This device's forward state.</param>
-    public void PrepareOne(ILoraAdapter window, ModelConfig config, CudaKernels kernels, nint stream, CudaForwardState state)
+    /// <param name="siteRows">Rows of the coming embedding / head call (sizes the model-site scratch).</param>
+    public void PrepareOne(ILoraAdapter window, ModelConfig config, CudaKernels kernels, nint stream, CudaForwardState state, int siteRows = 1)
     {
-        _active = null;
+        _active = null; _activeSite = null;
         if (!_released.IsEmpty) DrainReleased();
         state.EnsureLoraRank(window.Rank);   // #2140's order (see Prepare above)
-        if (_staged.ContainsKey(window)) return;
-        try { StageOne(window, [window], config, kernels, stream); }
+        try
+        {
+            if (!_staged.ContainsKey(window)) StageOne(window, [window], config, kernels, stream);
+            StageSites(window, kernels, siteRows);
+        }
         catch
         {
             state.NoteNoActiveAdapter();
@@ -120,9 +130,42 @@ internal sealed unsafe class CudaWindowLora : IDisposable
     /// <exception cref="InvalidOperationException">The window was not prepared (a host bug: staging must never happen mid-forward).</exception>
     public void Select(ILoraAdapter? window)
     {
-        if (window is null) { _active = null; return; }
+        if (window is null) { _active = null; _activeSite = null; return; }
         _active = _staged.TryGetValue(window, out var s) ? s
             : throw new InvalidOperationException($"LoRA window of '{window.Name}' was not prepared before the forward (#2143).");
+        _activeSite = LoraModelSites.HasAny(window) ? _site?.Lookup(window) ?? throw new InvalidOperationException($"The model-site LoRA factors of '{window.Name}' were not staged before the forward (#2332).") : null;
+    }
+
+    /// <summary>Stages the window's embedding / LM-head factors (admitted against free VRAM) and sizes their F32 scratch; a no-op for a window without model-level sites.</summary>
+    private void StageSites(ILoraAdapter window, CudaKernels kernels, int rows)
+    {
+        if (!LoraModelSites.HasAny(window)) return;
+        _site ??= new CudaModelSiteLora(kernels);
+        _site.RequireKernels(nameof(CudaWindowLora), f16Activations: true);
+        _site.Stage(window, rows);
+    }
+
+    /// <summary>Test seam: the model-site applier (mutants, launch count); null until a window with model-level sites was prepared.</summary>
+    internal CudaModelSiteLora? ModelSiteForTest => _site;
+
+    /// <summary>Adds the selected window's embedding delta to the F16 rows just gathered (#2332); a no-op when the window has no embedding site or at scale 0.</summary>
+    /// <param name="tokenIdsDevice">Device int32 token ids.</param>
+    /// <param name="hiddenF16">Device F16 hidden rows holding the base embeddings.</param>
+    /// <param name="rows">Row count.</param>
+    /// <param name="stream">This device's stream.</param>
+    public void ApplyEmbedding(nint tokenIdsDevice, nint hiddenF16, int rows, nint stream)
+    {
+        if (_activeSite is { } w) _site!.ApplyEmbedding(w, tokenIdsDevice, hiddenF16, hiddenIsF16: true, rows, stream);
+    }
+
+    /// <summary>Adds the selected window's LM-head delta to the raw F16 logits (#2332); a no-op when the window has no head site or at scale 0.</summary>
+    /// <param name="normedRows">Device F16 final-normed rows.</param>
+    /// <param name="logitsF16">Device F16 logits rows.</param>
+    /// <param name="rows">Row count.</param>
+    /// <param name="stream">This device's stream.</param>
+    public void ApplyHead(nint normedRows, nint logitsF16, int rows, nint stream)
+    {
+        if (_activeSite is { } w) _site!.ApplyHead(w, normedRows, logitsF16, f16: true, rows, stream);
     }
 
     /// <summary>
@@ -135,24 +178,32 @@ internal sealed unsafe class CudaWindowLora : IDisposable
     private void DrainReleased()
     {
         while (_released.TryDequeue(out var root))
+        {
+            _site?.Release(root);
             foreach (var key in _staged.Keys.Where(k => ReferenceEquals(LoraAdapterIdentity.Root(k), root)).ToArray())
             {
                 _staged[key].Dispose();
                 _staged.Remove(key);
             }
+        }
     }
 
     /// <summary>Refuses, before any compute, a window entry with no hook, outside the window's layers, or a shape that differs from the base projection (no rank cap, #2140).</summary>
     /// <param name="window">The adapter window.</param>
     /// <param name="layerCount">Layers on this device.</param>
     /// <param name="weights">This device's weights (per-layer projection dims).</param>
-    public static void Validate(ILoraAdapter window, int layerCount, CudaWeights weights)
+    /// <param name="vocab">Vocabulary size when this window applies the model-level sites (<paramref name="hidden"/> too); -1 (the default) keeps refusing them by name.</param>
+    /// <param name="hidden">Hidden size, with <paramref name="vocab"/>.</param>
+    public static void Validate(ILoraAdapter window, int layerCount, CudaWeights weights, int vocab = -1, int hidden = -1)
     {
+        if (vocab > 0 && hidden > 0)
+            LoraModelSites.Require(window, nameof(CudaWindowLora), vocab, hidden, ModelSiteSupport.Both);   // #2332: shapes, F16-stageable dtypes, DoRA magnitudes (phase 1: refused by name)
         DotLLM.Core.Lora.LoraDora.RequireNone(window, nameof(CudaWindowLora));   // #2171: the window forwards HasDora; the delta kernels have no per-output scale
         var entries = window.EnumerateWeights()
             ?? throw new LoraNotSupportedException($"LoRA adapter '{window.Name}' cannot enumerate its sites; the layer window validates every site before compute.");
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (vocab > 0 && hidden > 0 && LoraModelSites.IsModelSiteEntry(layer)) continue;
             if (region != LoraRegion.Any || layer < 0 || layer >= layerCount)
                 throw new LoraNotSupportedException($"LoRA adapter '{window.Name}': entry (layer {layer}, '{proj}', {region}) is outside this device's {layerCount} layers.");
             ref readonly var lw = ref weights.Layers[layer];
@@ -198,7 +249,8 @@ internal sealed unsafe class CudaWindowLora : IDisposable
     /// <inheritdoc/>
     public void Dispose()
     {
-        _active = null;
+        _active = null; _activeSite = null;
+        _site?.Dispose();
         foreach (var s in _staged.Values) s.Dispose();
         _staged.Clear();
     }

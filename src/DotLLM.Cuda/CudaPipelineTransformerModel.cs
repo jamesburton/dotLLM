@@ -292,8 +292,8 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
         RequireAdapterAcceptable(adapter);
         var w = LoraWindows.Applied(adapter);   // null where the adapter has no entry on a stage's layers: that stage runs its base path
-        if (w[0] is { } w0) _stage0.PrepareAdapter(w0);
-        if (w[1] is { } w1) _stage1.PrepareAdapter(w1);
+        if (w[0] is { } w0) _stage0.PrepareAdapter(w0, tokenIds.Length);   // #2332: stage 0 embeds (rows = the prompt)
+        if (w[1] is { } w1) _stage1.PrepareAdapter(w1, 1);                  // stage 1 runs the head on the last row
         _stage0.SelectAdapter(w[0]);
         _stage1.SelectAdapter(w[1]);
         try { return Forward(tokenIds, positions, deviceId, kvCache); }
@@ -488,6 +488,7 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
             _weights.TokenEmbedDevice, _weights.TokenEmbedQuantType,
             _state.TokenIdsDevice, _state.HiddenState,
             seqLen, _config.HiddenSize, s);
+        _lora.ApplyEmbedding(_state.TokenIdsDevice, _state.HiddenState, seqLen, s);   // #2332: embedding LoRA on the F16 rows (no-op without a selected window / the site)
 
         RunLayers(positions, seqLen, kvCache);
     }
@@ -527,10 +528,10 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
     private readonly CudaWindowLora _lora = new();
 
     /// <summary>Stages the adapter window's F16 factors on this stage's own device (admitted against its free VRAM) and sizes the delta scratch. Before any stage runs.</summary>
-    internal void PrepareAdapter(ILoraAdapter window)
+    internal void PrepareAdapter(ILoraAdapter window, int siteRows = 1)
     {
         _context.MakeCurrent();
-        _lora.PrepareOne(window, _config, _kernels, _stream.Handle, _state);
+        _lora.PrepareOne(window, _config, _kernels, _stream.Handle, _state, siteRows);
     }
 
     /// <summary>Applies a prepared window (layer indices local to this stage) in the next forwards, or none when null (the staged factors stay resident).</summary>
@@ -540,7 +541,7 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
     internal void ReleaseAdapter(ILoraAdapter adapter) => _lora.Release(adapter);
 
     /// <summary>Refuses, before any compute, an adapter entry of this stage's window with no hook or a wrong shape.</summary>
-    internal void ValidateAdapter(ILoraAdapter window) => CudaWindowLora.Validate(window, _layerCount, _weights);
+    internal void ValidateAdapter(ILoraAdapter window) => CudaWindowLora.Validate(window, _layerCount, _weights, _config.VocabSize, _config.HiddenSize);
 
     private void Lora(int layer, string proj, nint xDev, nint yDev, int seqLen)
         => _lora.Apply(layer, proj, xDev, yDev, seqLen, _state, _stream.Handle, _cublas.Handle);
@@ -688,6 +689,7 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
             Project(_weights.OutputWeightQuant, _weights.OutputQuantType, _weights.OutputWeight,
                 _state.NormOutput, _state.LogitsF16,
                 _weights.OutputOutputDim, _weights.OutputInputDim, 1, s, cublasH);
+            _lora.ApplyHead(_state.NormOutput, _state.LogitsF16, 1, s);   // #2332: LM-head LoRA on the raw logits
 
             _kernels.LaunchConvertF16ToF32(_state.LogitsF16, _state.LogitsF32, vocabSize, s);
         }
