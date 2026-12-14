@@ -146,7 +146,7 @@ public sealed partial class VulkanNemotronHTransformerModel
         LoraModelSites.Require(adapter, nameof(VulkanNemotronHTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2333: a DoRA magnitude on a model site is refused by site name
         LoraDora.RequireNone(adapter, nameof(VulkanNemotronHTransformerModel));   // #2171: first, so even an unbuilt host refuses DoRA by name
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        NemotronHLora.Validate(adapter, nameof(VulkanNemotronHTransformerModel), Config.NumLayers, LoraSiteShape);
+        NemotronHLora.Validate(adapter, nameof(VulkanNemotronHTransformerModel), Config.NumLayers, LoraSiteShape, ModelSiteSupport.Both, Config.VocabSize, Config.HiddenSize);
         _loraValidated = adapter;
     }
 

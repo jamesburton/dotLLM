@@ -412,6 +412,7 @@ public static unsafe partial class PeftAdapterLoader
         // are factorized into per-expert entries after the collection pass.
         var wrapperPending = new Dictionary<(int Layer, LoraRegion Region, bool Inner), PendingPair>();
         var unrecognised = new List<string>();
+        var baseTableCopies = new List<SafetensorsTensorDescriptor>();
         // Vision-tower / projector pairs (#2170), keyed by (index, site), plus tensors under the vision tower that no site maps to.
         var visionPending = new Dictionary<(int Index, string Site), PendingPair>();
         var visionRefused = new List<string>();
@@ -441,8 +442,15 @@ public static unsafe partial class PeftAdapterLoader
             }
             // Embedding / lm_head LoRA (#2173) are model-level sites, applied by the host; a modules_to_save / trainable-token replacement weight is refused by name. They were
             // silently skipped here before (an adapter that changed the embedding ran with the change dropped).
-            if (TryClaimModelSiteTensor(adapter.Name, tensor, pending)) continue;
+            if (TryClaimModelSiteTensor(adapter.Name, tensor, pending, baseTableCopies)) continue;
 
+            if (MagnitudeSuffixRegex.Match(tensor.Name) is { Success: true } siteMagMatch && TryModelSiteOfMagnitude(tensor.Name, siteMagMatch.Index) is { } magSite)
+            {
+                // DoRA magnitude of the embedding / LM head (#2334): keyed like the site's factor pair
+                if (!magnitudes.TryAdd((LoraAdapter.ModelLayerIndex, magSite, LoraRegion.Any), tensor))
+                    throw new InvalidDataException($"PEFT adapter has duplicate lora_magnitude_vector entry for '{magSite}'.");
+                continue;
+            }
             if (MagnitudeSuffixRegex.Match(tensor.Name) is { Success: true } magMatch)
             {
                 // DoRA magnitude vector: resolve its site by pretending it is the site's lora_A tensor.
@@ -634,6 +642,8 @@ public static unsafe partial class PeftAdapterLoader
                 pair.BTensor = tensor;
             }
         }
+
+        RequireBaseTableCopiesMatch(adapter.Name, baseTableCopies, pending);
 
         if (visionRefused.Count > 0)
             throw new NotSupportedException(

@@ -69,7 +69,7 @@ public sealed class VulkanLfm3ModelSiteLoraTests
     private static (Build Tied, Build Untied) B()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
-        return (LfmModelSiteHarness.Make(spv, (e, u) => Lfm3Fx.Build(e, false, u), Lfm3Fx.Config, 5, Ids, false), LfmModelSiteHarness.Make(spv, (e, u) => Lfm3Fx.Build(e, false, u), Lfm3Fx.Config, 5, Ids, true));
+        return (LfmModelSiteHarness.Make(spv, (e, u) => Lfm3Fx.Build(e, false, withHead: u), Lfm3Fx.Config, 5, Ids, false), LfmModelSiteHarness.Make(spv, (e, u) => Lfm3Fx.Build(e, false, withHead: u), Lfm3Fx.Config, 5, Ids, true));
     }
 
     [SkippableFact] public void Tied_EmbeddingAndHead_MatchTheUntiedMergedTwin() { var (t, u) = B(); AssertOracle(u, V, H, Emb, Head, "lfm3 tied embedding+head", 1e-3f, 1e-3f, tied: t, tableAmp: 0.2f); }

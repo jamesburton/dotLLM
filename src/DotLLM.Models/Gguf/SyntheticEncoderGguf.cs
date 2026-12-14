@@ -101,7 +101,8 @@ public static class SyntheticEncoderGguf
         }
 
         AddTokenizer(w);
-        { var te = Vec(Hidden * Vocab, 0.5f); F32("token_embd.weight", [Hidden, Vocab], transform is null ? te : transform("token_embd.weight", te)); }   // #2333: the merged-weights oracle covers the embedding table too (MergeTransform ignores names it does not know)
+        float[] tokEmbd = Vec(Hidden * Vocab, 0.5f);
+        F32("token_embd.weight", [Hidden, Vocab], transform is null ? tokEmbd : transform("token_embd.weight", tokEmbd));   // (the model-site suites merge an embedding delta here, #2334)
         if (!gemma)
         {
             F32("token_types.weight", [Hidden, 2], Vec(Hidden * 2, 0.1f));

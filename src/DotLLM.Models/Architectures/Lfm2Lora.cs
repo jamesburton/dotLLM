@@ -13,15 +13,17 @@ internal static class Lfm2Lora
     /// <param name="config">The model's config.</param>
     /// <param name="allowRoutedExperts">False on a backend with no routed-expert hook: such an entry is refused whole, naming it (a <see cref="LoraNotSupportedException"/>), never skipped.</param>
     /// <param name="host">The model named in a refusal (the DoRA refusal names the host that cannot apply it).</param>
-    public static void Validate(ILoraAdapter adapter, ModelConfig config, bool allowRoutedExperts = true, string host = nameof(Lfm2MoeTransformerModel))
+    /// <param name="modelSites">What the host applies of the embedding / LM-head sites (#2334); null = neither, and such an entry is refused.</param>
+    public static void Validate(ILoraAdapter adapter, ModelConfig config, bool allowRoutedExperts = true, string host = nameof(Lfm2MoeTransformerModel), ModelSiteSupport? modelSites = null)
     {
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, host);   // #2171
         var entries = adapter.EnumerateWeights()
             ?? throw new LoraNotSupportedException("LFM2 LoRA requires an enumerable adapter so every target can be validated before state changes.");
+        if (modelSites is { } ms) LoraModelSites.Require(adapter, host, config.VocabSize, config.HiddenSize, ms);
         foreach (var (layer, proj, region, w) in entries)
         {
-            if (LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: embed_tokens / lm_head belong to no layer; a host that applies them admits them with LoraModelSites.Require
+            if (modelSites is not null && LoraModelSites.IsModelSiteEntry(layer)) continue;   // embedding / LM head: admitted by LoraModelSites.Require above
             string site = $"LoRA '{adapter.Name}' layer {layer} projection '{proj}'";
             if (region != LoraRegion.Any) throw new LoraNotSupportedException($"{site}: region-scoped entries are not supported by LFM2 (a text-only model: the region would be silently dropped).");
             if ((uint)layer >= (uint)config.NumLayers) throw new LoraNotSupportedException($"{site}: layer is outside the model.");

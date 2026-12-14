@@ -750,7 +750,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         LoraModelSites.Require(adapter, nameof(VulkanQwen4ExpTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2333: a DoRA magnitude on a model site is refused by site name
         if (ReferenceEquals(adapter, _loraAdmitted)) return;
         Qwen4ExpLoraContext.RequireAcceptable(adapter, Config,
-            l => (uint)l < (uint)_moe.Length && _moe[l] is { } b && (b.Edge0 is not null || b.Edge0Mtp is not null), nameof(VulkanQwen4ExpTransformerModel));
+            l => (uint)l < (uint)_moe.Length && _moe[l] is { } b && (b.Edge0 is not null || b.Edge0Mtp is not null), nameof(VulkanQwen4ExpTransformerModel), ModelSiteSupport.Both);
         // #2215: every admitted name must be one this host declares (VulkanLoraSiteNames, staged under LoraSiteContract), so a site the CPU contract grows without a Vulkan hook is
         // refused here instead of being uploaded and never read.
         if (adapter.EnumerateWeights() is { } entries)

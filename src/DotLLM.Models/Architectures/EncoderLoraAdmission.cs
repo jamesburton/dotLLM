@@ -20,15 +20,20 @@ public static class EncoderLoraAdmission
     /// <param name="modelName">Model type name for the message.</param>
     /// <param name="numLayers">Layer count of the model.</param>
     /// <param name="siteShape">The base projection's (input, output) dims for <c>(layer, proj)</c>, or null when the layer has no such projection.</param>
-    public static void RequireAcceptable(ILoraAdapter adapter, string modelName, int numLayers, Func<int, string, (int In, int Out)?> siteShape)
+    /// <param name="modelSites">What the host applies of the embedding / LM-head sites (#2334; an encoder has the embedding only, <see cref="ModelSiteSupport.EmbeddingOnly"/>); null = neither, and such an entry is refused.</param>
+    /// <param name="vocab">Vocabulary size (read when <paramref name="modelSites"/> is set).</param>
+    /// <param name="hidden">Hidden size (read when <paramref name="modelSites"/> is set).</param>
+    public static void RequireAcceptable(ILoraAdapter adapter, string modelName, int numLayers, Func<int, string, (int In, int Out)?> siteShape,
+                                          ModelSiteSupport? modelSites = null, int vocab = 0, int hidden = 0)
     {
         ArgumentNullException.ThrowIfNull(adapter);
         ArgumentNullException.ThrowIfNull(siteShape);
         if (adapter.EnumerateWeights() is not { } entries) return;   // an adapter that cannot enumerate is checked site by site at apply time
+        if (modelSites is { } ms) LoraModelSites.Require(adapter, modelName, vocab, hidden, ms);
         var bad = new List<string>();
         foreach (var (layer, proj, region, w) in entries)
         {
-            if (LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: embed_tokens / lm_head belong to no layer; a host that applies one admits it with LoraModelSites.Require
+            if (modelSites is not null && LoraModelSites.IsModelSiteEntry(layer)) continue;   // embedding (#2334): admitted by LoraModelSites.Require above
             if (region != LoraRegion.Any) { bad.Add($"layer {layer} '{proj}' (region {region})"); continue; }
             if (layer < 0 || layer >= numLayers) { bad.Add($"layer {layer} '{proj}' (the model has {numLayers} layers)"); continue; }
             if (siteShape(layer, proj) is not { } shape) { bad.Add($"layer {layer} '{proj}'"); continue; }

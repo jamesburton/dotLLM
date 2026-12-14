@@ -428,7 +428,7 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
                 "gate_proj" when l.Moe is null && _swiglu => (h, ff),
                 _ => null,
             };
-        });
+        }, DotLLM.Core.Lora.ModelSiteSupport.EmbeddingOnly, Config.VocabSize, Config.HiddenSize);
         EncoderLoraVk.RequireBudget(adapter, nameof(VulkanBertEncoderModel));
         _sitesValidated = adapter;
     }

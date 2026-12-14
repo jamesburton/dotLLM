@@ -84,7 +84,7 @@ public sealed partial class VulkanMamba3TransformerModel
         {
             ref readonly var lw = ref _weights.Layers[0];
             return proj == "in_proj" ? (lw.InProjInputDim, lw.InProjOutputDim) : (lw.OutProjInputDim, lw.OutProjOutputDim);
-        });
+        }, ModelSiteSupport.Both, Config.VocabSize, Config.HiddenSize);
         _loraValidated = adapter;
     }
 

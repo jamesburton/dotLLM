@@ -47,7 +47,7 @@ public sealed unsafe partial class VulkanLfm3TransformerModel
     {
         LoraModelSites.Require(adapter, nameof(VulkanLfm3TransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2333: a DoRA magnitude on a model site is refused by site name
         if (AlreadyAdmitted(adapter, nameof(VulkanLfm3TransformerModel))) return;
-        Lfm3LoraSites.Validate(adapter, nameof(VulkanLfm3TransformerModel), Config);
+        Lfm3LoraSites.Validate(adapter, nameof(VulkanLfm3TransformerModel), Config, ModelSiteSupport.Both);
         foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)   // #2215: every admitted site is a declared one, so the uploader stages it
             if (!LoraModelSites.IsModelSiteEntry(layer) && !IsVulkanLoraSiteName(proj))
                 throw new LoraNotSupportedException($"LoRA '{adapter.Name}': site '{proj}' passed LFM3 validation but is not a declared VulkanLfm3TransformerModel site; refused rather than skipped.");

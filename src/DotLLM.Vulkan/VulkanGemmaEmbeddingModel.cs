@@ -324,7 +324,7 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
             "gate_proj" or "up_proj" => (_h, _ff),
             "down_proj" => (_ff, _h),
             _ => null,
-        });
+        }, DotLLM.Core.Lora.ModelSiteSupport.EmbeddingOnly, Config.VocabSize, _h);
         EncoderLoraVk.RequireBudget(adapter, nameof(VulkanGemmaEmbeddingModel));
         _sitesValidated = adapter;
     }

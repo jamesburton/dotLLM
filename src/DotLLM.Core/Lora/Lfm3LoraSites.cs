@@ -79,18 +79,20 @@ public static class Lfm3LoraSites
     /// <param name="adapter">The adapter to admit; must be enumerable.</param>
     /// <param name="modelName">Model name for the message.</param>
     /// <param name="config">The model config.</param>
+    /// <param name="modelSites">What the host applies of the embedding / LM-head sites (#2334); null = neither, and such an entry is refused.</param>
     /// <exception cref="LoraNotSupportedException">Any entry cannot be applied; the message names every offending site (up to eight).</exception>
-    public static void Validate(ILoraAdapter adapter, string modelName, ModelConfig config)
+    public static void Validate(ILoraAdapter adapter, string modelName, ModelConfig config, ModelSiteSupport? modelSites = null)
     {
         ArgumentNullException.ThrowIfNull(adapter);
         LoraDora.RequireNone(adapter, modelName);   // #2171: DoRA is not additive; no LFM3 host applies the per-output scale
         var entries = adapter.EnumerateWeights()
             ?? throw new LoraNotSupportedException($"{modelName} needs an enumerable LoRA adapter so every target can be validated before compute.");
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");
+        if (modelSites is { } ms) LoraModelSites.Require(adapter, modelName, config.VocabSize, config.HiddenSize, ms);
         List<string>? bad = null;
         foreach (var (layer, proj, region, w) in entries)
         {
-            if (LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: embed_tokens / lm_head belong to no layer; a host that applies them admits them with LoraModelSites.Require
+            if (modelSites is not null && LoraModelSites.IsModelSiteEntry(layer)) continue;   // embedding / LM head: admitted by LoraModelSites.Require above
             string site = $"layer {layer} '{proj}'";
             if (region != LoraRegion.Any) { (bad ??= []).Add($"{site} (region-scoped entries are not supported)"); continue; }
             if ((uint)layer >= (uint)config.NumLayers) { (bad ??= []).Add($"{site} (the model has {config.NumLayers} layers)"); continue; }

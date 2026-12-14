@@ -107,7 +107,7 @@ internal sealed unsafe class Qwen4ExpLoraContext(ComputeThreadPool? pool)
     /// <c>mlp.experts.{j}.{gate,up,down}_proj</c> on every layer; and (#2252) the shared expert, router, shared-expert gate and gated-residual mixers (<see cref="Qwen4ExpLoraSites"/>). Anything else is rejected with <see cref="NotSupportedException"/> (unsupported
     /// target) or <see cref="ArgumentException"/> (a supported name at the wrong layer or with the wrong shape).
     /// </summary>
-    public static void Validate(ILoraAdapter adapter, ModelConfig config)
+    public static void Validate(ILoraAdapter adapter, ModelConfig config, bool modelSitesApplied = false)
     {
         if (adapter is not LoraAdapter concrete) return;   // an adapter type that cannot be enumerated is checked site by site at apply time
         var layout = config.HybridLayout!;
@@ -118,7 +118,7 @@ internal sealed unsafe class Qwen4ExpLoraContext(ComputeThreadPool? pool)
 
         foreach (var ((layer, proj), w) in concrete.LayerWeights)
         {
-            if (LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: embed_tokens / lm_head belong to no layer; a host that applies them admits them with LoraModelSites.Require
+            if (modelSitesApplied && LoraModelSites.IsModelSiteEntry(layer)) continue;   // embedding / LM head (#2334): admitted by LoraModelSites.Require
             string site = $"LoRA adapter '{adapter.Name}' layer {layer} projection '{proj}'";
             if (Qwen4ExpLoraSites.IsHyperConnection(proj) && proj.StartsWith(Qwen4ExpLoraSites.HeadHc, StringComparison.Ordinal))
             {
@@ -171,14 +171,17 @@ internal sealed unsafe class Qwen4ExpLoraContext(ComputeThreadPool? pool)
     /// <param name="isEdge0MoeLayer">True for a layer whose MoE runs through an Edge0 latent-MoE pack (no delta hook for its routed experts, shared expert, router or shared-expert
     /// gate); null when the host has no such layer. An adapter targeting a MoE site of such a layer is refused naming the sites; its other sites on that layer stay admissible.</param>
     /// <param name="host">The host named in the DoRA refusal.</param>
+    /// <param name="modelSites">What the host applies of the embedding / LM-head sites (#2334); null = it applies neither and keeps refusing them.</param>
     /// <remarks>
     /// The whole admission of every qwen4exp host (CPU, CUDA, Vulkan; #2252 review): DoRA, site names, layer kinds, shapes and the Edge0 MoE sites, all before the host touches its
     /// sequence state or KV cache.
     /// </remarks>
-    public static void RequireAcceptable(ILoraAdapter adapter, ModelConfig config, Func<int, bool>? isEdge0MoeLayer = null, string host = "qwen4exp")
+    public static void RequireAcceptable(ILoraAdapter adapter, ModelConfig config, Func<int, bool>? isEdge0MoeLayer = null, string host = "qwen4exp", ModelSiteSupport? modelSites = null)
     {
         LoraDora.RequireNone(adapter, host);   // #2171
-        try { Validate(adapter, config); }
+        // The embedding / LM-head sites (#2334): a host that applies them passes its ModelSiteSupport; every other host keeps refusing them (no silent drop).
+        if (modelSites is { } ms) LoraModelSites.Require(adapter, host, config.VocabSize, config.HiddenSize, ms);
+        try { Validate(adapter, config, modelSites is not null); }
         catch (LoraNotSupportedException) { throw; }
         catch (Exception e) when (e is NotSupportedException or ArgumentException) { throw new LoraNotSupportedException(e.Message); }
         if (isEdge0MoeLayer is not null) RequireNoEdge0MoeSites(adapter, config, isEdge0MoeLayer);
