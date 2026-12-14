@@ -40,6 +40,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
 
     internal void Q4RecordEmbedding(nint cmdBuf, ReadOnlySpan<int> tokenIds) => RecordEmbeddingGather(cmdBuf, tokenIds);
 
+    /// <summary>Test seam (mutant, #2291): the read-only verify scan writes the live GDN state (<c>write_state</c> stuck on), so the commit replays the rows on top of an already-advanced state. False in production.</summary>
+    internal bool Q4MutantVerifyWritesState { get; set; }
+
     internal void Q4RecordGdn(nint cmdBuf, int layer, int seqLen, float eps, VulkanGdnStateCache gdnCache, GdnPostScanGateF32Kernel sigmoidGate,
                               Q4GdnRowSnapshots? snap = null, Q4GdnReplayRecord? rec = null)
         => RecordGdnLayer(cmdBuf, layer, _weights.Layers[layer].Gdn!.Value, seqLen, eps, gdnCache, sigmoidGate, snap, rec);

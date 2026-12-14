@@ -1278,7 +1278,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 q: _state.GdnQBuf, k: _state.GdnKBuf, v: _state.GdnVBuf,
                 g: _state.GdnAlphaBuf, beta: _state.GdnBetaBuf,
                 output: _state.GdnOut,
-                seqLen: seqLen, nVHead: nVHead, nKHead: nKHead, dState: dState, writeState: false);
+                seqLen: seqLen, nVHead: nVHead, nKHead: nKHead, dState: dState, writeState: Q4MutantVerifyWritesState);
         }
         else
         if (snap is not null && snap.Rows > 0)

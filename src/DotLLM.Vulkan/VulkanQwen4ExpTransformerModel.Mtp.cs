@@ -747,10 +747,17 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     }
 
     /// <summary>Test seam (mutants, #2291): a deliberately wrong commit; <see cref="CommitMutant.None"/> in production.</summary>
-    internal enum CommitMutant { None, SkipLastAccepted, ReplayRejected, ConvFromWrongRow }
+    internal enum CommitMutant { None, SkipLastAccepted, ReplayRejected, ConvFromWrongRow, VerifyWritesState }
 
     /// <summary>Test seam: see <see cref="CommitMutant"/>.</summary>
-    internal CommitMutant MutantCommit { get; set; }
+    internal CommitMutant MutantCommit
+    {
+        get => _mutantCommit;
+        set { _mutantCommit = value; _core.Q4MutantVerifyWritesState = value == CommitMutant.VerifyWritesState; }   // the verify scan's write_state stuck on
+    }
+
+    private CommitMutant _mutantCommit;
+
 
     // ───────────────────────────── head graph ─────────────────────────────
 

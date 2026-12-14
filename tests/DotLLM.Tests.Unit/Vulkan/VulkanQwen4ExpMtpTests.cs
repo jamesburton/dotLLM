@@ -437,7 +437,7 @@ public sealed class VulkanQwen4ExpMtpTests : IDisposable
     /// #2291 (read-only verify + replay): after a 5-row verify rolled back to row r, the live GDN state AND conv window equal, bit for bit, what a forward of r+1
     /// rows over the same tokens leaves (d_state 128: the decode scan arm). Row 3 is asserted (the 4- and 5-row projection kernels agree bit for bit on this fixture);
     /// rows 1 and 2 are reported only: a 2- or 3-row forward runs other row-count-specialised projection kernels, so their inputs differ. Substitution controls: each
-    /// mutant commit (skips the last accepted row; also replays the first rejected row; reads the conv window of the wrong row) must NOT match at row 3.
+    /// mutant commit (skips the last accepted row; also replays the first rejected row; reads the conv window of the wrong row; the verify scan writes the state) must NOT match at row 3.
     /// </summary>
     [SkippableFact]
     public void RestoredGdnState_IsBitIdenticalToTheShorterForward_UnderReadOnlyVerifyAndReplay()
@@ -456,7 +456,8 @@ public sealed class VulkanQwen4ExpMtpTests : IDisposable
         try
         {
             foreach (var mutant in new[] { VulkanQwen4ExpTransformerModel.CommitMutant.None, VulkanQwen4ExpTransformerModel.CommitMutant.SkipLastAccepted,
-                                           VulkanQwen4ExpTransformerModel.CommitMutant.ReplayRejected, VulkanQwen4ExpTransformerModel.CommitMutant.ConvFromWrongRow })
+                                           VulkanQwen4ExpTransformerModel.CommitMutant.ReplayRejected, VulkanQwen4ExpTransformerModel.CommitMutant.ConvFromWrongRow,
+                                           VulkanQwen4ExpTransformerModel.CommitMutant.VerifyWritesState })
             {
                 rig.Vk.MutantCommit = mutant;
                 int badGdn3 = 0, badConv3 = 0;
