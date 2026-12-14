@@ -200,6 +200,12 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache)
         => ForwardCore(tokenIds, positions, deviceId, kvCache, null, null);
 
+    /// <summary>Test seam: sets the model-site mutant on both stages (#2333).</summary>
+    internal ModelSiteLoraMutant ModelSiteMutant { set { _stage0.ModelSiteMutant = value; _stage1.ModelSiteMutant = value; } }
+
+    /// <summary>Embedding / head delta chains recorded per stage (proof hook, #2333): the embedding runs on stage 0 only, the head on stage 1 only.</summary>
+    internal ((long Embedding, long Head) Stage0, (long Embedding, long Head) Stage1) ModelSiteApplied => (_stage0.ModelSiteApplied, _stage1.ModelSiteApplied);
+
     /// <inheritdoc/>
     /// <remarks>Class-level capability; a stage whose architecture has no hook (Gemma 4) refuses the adapter at <see cref="RequireAdapterAcceptable"/>.</remarks>
     public bool SupportsRuntimeLora => true;
@@ -238,6 +244,7 @@ public sealed unsafe class VulkanPipelineTransformerModel : IModel
     /// <remarks>Read-only and cached per adapter: each stage's per-site check of its window (with the stage's global layer offset for per-layer shapes).</remarks>
     public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
     {
+        DotLLM.Core.Lora.LoraModelSites.Require(adapter, nameof(VulkanPipelineTransformerModel), Config.VocabSize, Config.HiddenSize, DotLLM.Core.Lora.ModelSiteSupport.Both);   // #2333: a DoRA magnitude on a model site is refused by site name; the first stage embeds, the last runs the head
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanPipelineTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
         DrainReleasedLoraAdapters();   // #2143: adapters the registry released since (LoraAdapterLifetime); queues the frees only, so any thread
         if (LoraWindows.IsAdmitted(adapter)) return;   // the decode hot path: one table lookup

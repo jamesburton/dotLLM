@@ -70,6 +70,8 @@ public sealed class LayerWindowLoraAdapter(ILoraAdapter inner, int first, int co
         if (entries is null) return false;   // a local index cannot be translated if it cannot be seen
         foreach (var (layer, proj, _, w) in entries)
         {
+            // The model-level sites (#2333) belong to no layer: shape-checked against the stage's vocab / hidden, never against a layer bound (-2 as an unsigned index is out of any range).
+            if (layer == LoraAdapter.ModelLayerIndex) { if (!LoraAdapter.IsCompatibleEntry(layer, proj, w, stageConfig, checkLayerBound: false)) return false; continue; }
             if ((uint)layer >= (uint)stageConfig.NumLayers) return false;   // includes the self-conditioning sentinel: a later stage has none
             if (!LoraAdapter.IsCompatibleEntry(firstLayer + layer, proj, w, stageConfig, checkLayerBound: false)) return false;
         }
