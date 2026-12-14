@@ -30,6 +30,8 @@ public static unsafe class ModelSiteLora
         HeadIgnoreScale,
         /// <summary>The LM-head delta reads the previous row's hidden state (a one-row shift).</summary>
         HeadRowShift,
+        /// <summary>The DoRA per-feature scale <c>g</c> is not applied (the site then runs as plain LoRA).</summary>
+        DropDoraScale,
     }
 
     /// <summary>The active mutant of the CALLING thread (hosts run their forward on the caller's thread).</summary>
@@ -44,12 +46,13 @@ public static unsafe class ModelSiteLora
     /// <param name="tokenIds">Token id of each row.</param>
     /// <param name="rows">Row-major <c>[tokenIds.Length, hiddenSize]</c> F32 hidden rows holding the base embeddings.</param>
     /// <param name="hiddenSize">Row width.</param>
-    public static void AddEmbeddingRows(ILoraAdapter? adapter, ReadOnlySpan<int> tokenIds, float* rows, int hiddenSize)
+    /// <param name="doraG">DoRA (<see cref="ModelSiteDora"/>): the F16 per-hidden-column <c>g</c> of this adapter's embedding site (0 = plain LoRA); each row becomes <c>g (.) (row + delta)</c>.</param>
+    public static void AddEmbeddingRows(ILoraAdapter? adapter, ReadOnlySpan<int> tokenIds, float* rows, int hiddenSize, nint doraG = 0)
     {
         if (LoraModelSites.Embedding(adapter) is not { } w) return;
         if (Mutant == SiteMutant.DropEmbedding) return;
         for (int t = 0; t < tokenIds.Length; t++)
-            AddEmbeddingRow(adapter!, in w, tokenIds[t], new Span<float>(rows + (long)t * hiddenSize, hiddenSize));
+            AddEmbeddingRow(adapter!, in w, tokenIds[t], new Span<float>(rows + (long)t * hiddenSize, hiddenSize), doraG);
     }
 
     /// <summary>One row of <see cref="AddEmbeddingRows"/>.</summary>
@@ -57,16 +60,20 @@ public static unsafe class ModelSiteLora
     /// <param name="w">Its embedding site.</param>
     /// <param name="token">Token id (must be inside the site's vocabulary).</param>
     /// <param name="row">The hidden row, updated in place.</param>
-    public static void AddEmbeddingRow(ILoraAdapter adapter, in LoraLayerWeights w, int token, Span<float> row)
+    /// <param name="doraG">F16 per-hidden-column DoRA scale (0 = plain LoRA). Applied even at scale 0: a DoRA site at scale 0 is still <c>g (.) row</c>.</param>
+    public static void AddEmbeddingRow(ILoraAdapter adapter, in LoraLayerWeights w, int token, Span<float> row, nint doraG = 0)
     {
+        if (w.HasMagnitude && doraG == 0 && Mutant != SiteMutant.DropDoraScale)
+            throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' carries a DoRA magnitude on '{LoraAdapter.EmbedTokensSite}' and this host passed no g: it would silently run as plain LoRA.");
         if ((uint)token >= (uint)w.InputDim)
             throw new ArgumentOutOfRangeException(nameof(token), $"Token {token} is outside the embedding LoRA's vocabulary [0, {w.InputDim}).");
         if (row.Length != w.OutputDim)
             throw new ArgumentException($"Row width {row.Length} differs from the embedding LoRA's hidden size {w.OutputDim}.", nameof(row));
         int rank = LoraAdapterMath.SiteRank(adapter, in w);   // the one accessor (#2171): per-site rank / scale / blend weight land there
         float scale = LoraAdapterMath.SiteScale(adapter, in w);
-        if (scale == 0f) return;
         var mutant = Mutant;
+        if (mutant == SiteMutant.DropDoraScale) doraG = 0;
+        if (scale == 0f) { ScaleByG(row, doraG); return; }
         if (mutant == SiteMutant.DropEmbedding) return;
         if (mutant == SiteMutant.EmbeddingIgnoreScale) scale = 1f;
         if (mutant == SiteMutant.WrongTokenRow) token = (token + 1) % w.InputDim;
@@ -98,8 +105,17 @@ public static unsafe class ModelSiteLora
                 }
                 row[o] += scale * TensorPrimitives.Dot(a, coef);
             }
+            ScaleByG(row, doraG);
         }
         finally { ArrayPool<float>.Shared.Return(coefBuf); ArrayPool<float>.Shared.Return(aBuf); }
+    }
+
+    /// <summary><c>row[i] *= g[i]</c> for an F16 per-feature DoRA scale (a no-op when <paramref name="doraG"/> is 0).</summary>
+    private static void ScaleByG(Span<float> row, nint doraG)
+    {
+        if (doraG == 0) return;
+        var g = (Half*)doraG;
+        for (int i = 0; i < row.Length; i++) row[i] *= (float)g[i];
     }
 
     /// <summary>
@@ -114,13 +130,27 @@ public static unsafe class ModelSiteLora
     /// <param name="hiddenSize">Hidden size.</param>
     /// <param name="vocabSize">Vocabulary size.</param>
     /// <param name="pool">Compute pool, or null.</param>
-    public static void ApplyHead(ILoraAdapter? adapter, float* hidden, float* logits, int rows, int hiddenSize, int vocabSize, ComputeThreadPool? pool)
+    /// <param name="doraG">DoRA (<see cref="ModelSiteDora"/>): the F16 per-vocab-row <c>g</c> of this adapter's head site (0 = plain LoRA); each logit row becomes <c>g (.) (W h + delta)</c>, applied even at scale 0.</param>
+    public static void ApplyHead(ILoraAdapter? adapter, float* hidden, float* logits, int rows, int hiddenSize, int vocabSize, ComputeThreadPool? pool, nint doraG = 0)
     {
         var mutant = Mutant;
         if (mutant == SiteMutant.DropHead) return;
+        if (doraG != 0 || mutant == SiteMutant.DropDoraScale)
+        {
+            // DoRA is not additive: the delta runs as plain LoRA (allowDora), then every logit row is scaled by g.
+            if (mutant != SiteMutant.DropDoraScale) { ApplyHeadDelta(adapter, hidden, logits, rows, hiddenSize, vocabSize, pool, allowDora: true); var g = (Half*)doraG; for (int r = 0; r < rows; r++) for (int v = 0; v < vocabSize; v++) logits[(long)r * vocabSize + v] *= (float)g[v]; }
+            else ApplyHeadDelta(adapter, hidden, logits, rows, hiddenSize, vocabSize, pool, allowDora: true);
+            return;
+        }
+        ApplyHeadDelta(adapter, hidden, logits, rows, hiddenSize, vocabSize, pool, allowDora: false);
+    }
+
+    private static void ApplyHeadDelta(ILoraAdapter? adapter, float* hidden, float* logits, int rows, int hiddenSize, int vocabSize, ComputeThreadPool? pool, bool allowDora)
+    {
+        var mutant = Mutant;
         if (mutant == SiteMutant.HeadIgnoreScale && adapter is not null) adapter = new ScaledLoraAdapter(adapter, adapter.Rank / adapter.Alpha);
-        if (mutant == SiteMutant.HeadRowShift && rows > 1) { LoraProjection.Apply(adapter, LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite, hidden, logits + vocabSize, rows - 1, hiddenSize, vocabSize, pool); return; }
-        LoraProjection.Apply(adapter, LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite, hidden, logits, rows, hiddenSize, vocabSize, pool);
+        if (mutant == SiteMutant.HeadRowShift && rows > 1) { LoraProjection.Apply(adapter, LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite, hidden, logits + vocabSize, rows - 1, hiddenSize, vocabSize, pool, allowDora: allowDora); return; }
+        LoraProjection.Apply(adapter, LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite, hidden, logits, rows, hiddenSize, vocabSize, pool, allowDora: allowDora);
     }
 
     /// <summary>Reads one F32 / F16 / BF16 factor element.</summary>

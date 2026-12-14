@@ -26,6 +26,17 @@ public static unsafe partial class PeftAdapterLoader
     /// </summary>
     private const string EmbedModulePath = @"(?:(?:model\.)?(?:language_model\.)?embed_tokens|model\.embedding|backbone\.embeddings?|model\.llm\.embed|(?:(?:bert|roberta|xlm_roberta|0\.auto_model|auto_model|model)\.)?embeddings\.word_embeddings)";
 
+    /// <summary>The model site a <c>lora_magnitude_vector</c> tensor belongs to (its module path is the prefix before the suffix at <paramref name="suffixIndex"/>), or null.</summary>
+    private static string? TryModelSiteOfMagnitude(string name, int suffixIndex)
+    {
+        string module = name[..suffixIndex];
+        if (EmbedModuleOnlyRegex.IsMatch(module)) return LoraAdapter.EmbedTokensSite;
+        if (HeadModuleOnlyRegex.IsMatch(module)) return LoraAdapter.LmHeadSite;
+        return null;
+    }
+
+    private static readonly Regex EmbedModuleOnlyRegex = new(@"^(?:base_model\.(?:model\.)?)?" + EmbedModulePath + "$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
     private static readonly Regex EmbedTokensPathRegex = new(
         @"^(?:base_model\.(?:model\.)?)?" + EmbedModulePath + @"\.lora_embedding_(?<which>A|B)(?:\.default)?$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -35,6 +46,8 @@ public static unsafe partial class PeftAdapterLoader
     /// <c>language_model.</c> wrapper, and Inkling 2's <c>model.llm.unembed</c> (Inkling-2-Mini index: <c>model.llm.unembed.weight</c>).
     /// </summary>
     private const string HeadModulePath = @"(?:(?:model\.)?(?:language_model\.)?lm_head|model\.llm\.unembed)";
+
+    private static readonly Regex HeadModuleOnlyRegex = new(@"^(?:base_model\.(?:model\.)?)?" + HeadModulePath + "$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static readonly Regex LmHeadPathRegex = new(
         @"^(?:base_model\.(?:model\.)?)?" + HeadModulePath + @"\.lora_(?<which>A|B)(?:\.default)?\.weight$",

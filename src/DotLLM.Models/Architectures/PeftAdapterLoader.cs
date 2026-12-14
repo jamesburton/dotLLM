@@ -444,6 +444,13 @@ public static unsafe partial class PeftAdapterLoader
             // silently skipped here before (an adapter that changed the embedding ran with the change dropped).
             if (TryClaimModelSiteTensor(adapter.Name, tensor, pending, baseTableCopies)) continue;
 
+            if (MagnitudeSuffixRegex.Match(tensor.Name) is { Success: true } siteMagMatch && TryModelSiteOfMagnitude(tensor.Name, siteMagMatch.Index) is { } magSite)
+            {
+                // DoRA magnitude of the embedding / LM head (#2334): keyed like the site's factor pair
+                if (!magnitudes.TryAdd((LoraAdapter.ModelLayerIndex, magSite, LoraRegion.Any), tensor))
+                    throw new InvalidDataException($"PEFT adapter has duplicate lora_magnitude_vector entry for '{magSite}'.");
+                continue;
+            }
             if (MagnitudeSuffixRegex.Match(tensor.Name) is { Success: true } magMatch)
             {
                 // DoRA magnitude vector: resolve its site by pretending it is the site's lora_A tensor.

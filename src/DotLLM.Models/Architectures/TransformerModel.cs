@@ -3675,7 +3675,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
 
         // LM-head LoRA (#2173): an ordinary linear delta over the final-normed rows, added to the raw logits BEFORE the Granite divisor and the Gemma soft-cap (llama.cpp applies
         // build_lora_mm(output) before both). Not the tied embedding: only a site that targets lm_head reaches here.
-        ModelSiteLora.ApplyHead(_currentAdapter, hidden, logits, seqLen, Config.HiddenSize, vocabSize, _threadPool);   // (the shared seam: the mutant harness covers this host too)
+        ModelSiteLora.ApplyHead(_currentAdapter, hidden, logits, seqLen, Config.HiddenSize, vocabSize, _threadPool, ModelSiteDoraG(_currentAdapter, LoraAdapter.LmHeadSite));   // (the shared seam: the mutant harness covers this host too)
 
         // Optional Gemma 2/3 final-logit soft-cap (z' = cap * tanh(z / cap)).
         // Fires when Config.FinalLogitSoftcap is non-null and positive. Uses
@@ -3907,7 +3907,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
             {
                 if (requests[i].Adapter is not { } headAdapter) continue;
                 ModelSiteLora.ApplyHead(headAdapter,
-                    hidden + (long)outOffsets[i] * hiddenSize, logitsPtr + (long)outOffsets[i] * vocabSize, LogitRows(requests[i]), hiddenSize, vocabSize, _threadPool);
+                    hidden + (long)outOffsets[i] * hiddenSize, logitsPtr + (long)outOffsets[i] * vocabSize, LogitRows(requests[i]), hiddenSize, vocabSize, _threadPool, ModelSiteDoraG(headAdapter, LoraAdapter.LmHeadSite));
             }
 
             // Optional Gemma 2/3 final-logit soft-cap over the entire batched logits
@@ -4332,7 +4332,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
             // Model-level sites (#2173, #2334): applied by EmbeddingLookup / RunLmHead and admitted through the shared check (shape, rank, unknown names, a DoRA magnitude this host
             // does not apply). A bidirectional embedding tower (EmbeddingGemma) has no LM head: its head site is refused by name. DiffusionGemma self-conditioning needs no refusal: its soft
             // embed reads embed_tokens.weight directly, which peft's wrapper returns UNADAPTED (BaseTunerLayer.weight -> base_layer.weight), so the base-table read IS the peft semantic.
-            LoraModelSites.Require(adapter, nameof(TransformerModel), Config.VocabSize, Config.HiddenSize, new ModelSiteSupport(Embedding: true, Head: !Config.BidirectionalAttention));
+            LoraModelSites.Require(adapter, nameof(TransformerModel), Config.VocabSize, Config.HiddenSize, new ModelSiteSupport(Embedding: true, Head: !Config.BidirectionalAttention, Dora: true));   // (DoRA at the two sites: RequireDoraAcceptable + ModelSiteDora)
             foreach (var (layer, proj, _, w) in entries)
             {
                 if (LoraModelSites.IsModelSiteEntry(layer)) continue;
@@ -5157,6 +5157,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
         // adapter output by the module's embed_scale too). Only this lookup is adapted: a tied LM head, the self-conditioning soft-embed sweep and the PLE identity table read
         // the base table, exactly as peft only wraps the embed_tokens MODULE.
         LoraLayerWeights? embLora = adapter?.GetLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite);
+        nint embG = embLora is { HasMagnitude: true } ? ModelSiteDoraG(adapter, LoraAdapter.EmbedTokensSite) : 0;   // DoRA: g (.) (row + delta), F16 per hidden column (built at admission)
 
         for (int t = 0; t < tokenIds.Length; t++)
         {
@@ -5197,7 +5198,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                 Dequantize.ToFloat32(rowPtr, hiddenSize, qt, destSpan);
             }
 
-            if (embLora is { } ew) ModelSiteLora.AddEmbeddingRow(adapter!, in ew, tokenId, destSpan);
+            if (embLora is { } ew) ModelSiteLora.AddEmbeddingRow(adapter!, in ew, tokenId, destSpan, embG);
 
             // Gemma embedding scaling: multiply by sqrt(hidden_size). No-op for
             // every architecture that leaves ModelConfig.EmbeddingScale null

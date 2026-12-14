@@ -34,7 +34,7 @@ public sealed unsafe class LoraEmbeddingLmHeadTests : IDisposable
 
     private static JsonDocument Oracle() => JsonDocument.Parse(File.ReadAllText(Path.Combine(RepoRoot(), "scripts", "lora", "fixtures", "peft_embedding_lmhead_oracle.json")));
 
-    public static IEnumerable<object[]> CaseNames() { using var d = Oracle(); foreach (var c in d.RootElement.GetProperty("cases").EnumerateObject()) yield return [c.Name]; }
+    public static IEnumerable<object[]> CaseNames() { using var d = Oracle(); foreach (var c in d.RootElement.GetProperty("cases").EnumerateObject()) if (!c.Name.StartsWith("dora_", StringComparison.Ordinal)) yield return [c.Name]; }   // (the dora_* cases are ModelSiteDoraTests)
 
     private string WritePeft(JsonElement c, Action<SafetensorsFixtureBuilder>? extra = null, string? config = null)
     {
