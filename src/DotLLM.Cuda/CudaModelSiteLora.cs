@@ -49,6 +49,8 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
         DoraShiftedG,
         /// <summary>DoRA: g is read in reverse feature order (a wrong axis order).</summary>
         DoraReversedG,
+        /// <summary>DoRA on a Hadamard-latent table: g is computed from the STORED (rotated) rows instead of the original basis the adapter lives in.</summary>
+        DoraRotatedBasisG,
     }
 
     /// <summary>The F16 DoRA <c>g</c> of one model site: a host copy (for the host-side row / head paths) and a device copy (for the GPU paths).</summary>
@@ -87,7 +89,14 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
     /// A base table for the DoRA norms: its pointer, its storage type, and whether the pointer is a DEVICE address (the table lives only in VRAM: it is copied to a transient host buffer at
     /// admission, freed right after, and the cost is recorded in <see cref="LastDoraBounceBytes"/>).
     /// </summary>
-    internal readonly record struct DoraTable(nint Ptr, QuantizationType Qt, bool OnDevice = false);
+    /// <param name="Ptr">Table pointer (host, or device when <paramref name="OnDevice"/>).</param>
+    /// <param name="Qt">Storage type.</param>
+    /// <param name="OnDevice">Whether <paramref name="Ptr"/> is a device address.</param>
+    /// <param name="ToPrimal">For a Hadamard-latent table: restores a batch of decoded rows to the adapter's (original) basis in place. The norms of <c>W + s dW</c> are then taken in that basis, streaming each row once (no merged or rotated table is ever built).</param>
+    internal readonly record struct DoraTable(nint Ptr, QuantizationType Qt, bool OnDevice = false, RowBasis? ToPrimal = null);
+
+    /// <summary>Restores <paramref name="count"/> decoded rows of width <paramref name="width"/> to the original basis in place.</summary>
+    internal unsafe delegate void RowBasis(float* rows, int count, int width);
 
     /// <summary>Bytes of the transient device-to-host copy the last <see cref="EnsureDora"/> made (0 when every table was already host-readable). Test / diagnostic observable.</summary>
     internal long LastDoraBounceBytes { get; private set; }
@@ -286,7 +295,7 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
                     throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}': DoRA at the '{site}' site needs the host base table to compute g = m / ||W + s dW||, and this host has none readable on the host (refused rather than run as plain LoRA).");
                 int vocab = isEmb ? w.InputDim : w.OutputDim, hidden = isEmb ? w.OutputDim : w.InputDim;
                 float[] g;
-                if (!t.OnDevice) g = ModelSiteDora.ComputeG(in w, site, t.Ptr, t.Qt, vocab, hidden, adapter.RankFor(in w), adapter.ScaleFor(in w));
+                if (!t.OnDevice) g = ComputeGOf(in w, site, t.Ptr, t.Qt, vocab, hidden, adapter.RankFor(in w), adapter.ScaleFor(in w), Mutation == Mutant.DoraRotatedBasisG ? null : t.ToPrimal);
                 else
                 {
                     // the table lives only in VRAM: one transient host copy of its stored bytes (no expansion), freed right after the norms are read
@@ -298,7 +307,7 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
                     {
                         CudaDriverApi.cuMemcpyDtoH_v2((nint)host, t.Ptr, (nuint)bytes).ThrowOnError();
                         LastDoraBounceBytes += bytes;
-                        g = ModelSiteDora.ComputeG(in w, site, (nint)host, t.Qt, vocab, hidden, adapter.RankFor(in w), adapter.ScaleFor(in w));
+                        g = ComputeGOf(in w, site, (nint)host, t.Qt, vocab, hidden, adapter.RankFor(in w), adapter.ScaleFor(in w), Mutation == Mutant.DoraRotatedBasisG ? null : t.ToPrimal);
                     }
                     finally { NativeMemory.AlignedFree(host); }
                 }
@@ -310,6 +319,76 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
         if (emb is null && head is null) return;
         _dora.Add((adapter, emb, head));
         if (_dora.Count > CacheSize) { _dora[0].Emb?.Dispose(); _dora[0].Head?.Dispose(); _dora.RemoveAt(0); }
+    }
+
+    /// <summary>The shared CPU reference for a table in the adapter's basis; the streaming in-basis pass for a Hadamard-latent one.</summary>
+    private static float[] ComputeGOf(in LoraLayerWeights w, string site, nint table, QuantizationType qt, int vocab, int hidden, int rank, float scale, RowBasis? toPrimal)
+        => toPrimal is null ? ModelSiteDora.ComputeG(in w, site, table, qt, vocab, hidden, rank, scale) : ComputeGInPrimalBasis(in w, site, table, qt, vocab, hidden, rank, scale, toPrimal);
+
+    /// <summary>
+    /// <c>g</c> for a Hadamard-latent table (Bonsai): the table stores rotated rows but the adapter (and peft's norm) lives in the ORIGINAL basis, where the norms are NOT those of the stored rows
+    /// (the vocabulary-axis norm of the embedding mixes columns; <c>dW</c> is not rotated). Each stored row is decoded, restored to the original basis, and folded into the per-column
+    /// (embedding: sum over the vocabulary) or per-row (head: sum over the hidden axis) norm of <c>W + s dW</c> in one pass; no rotated or merged table is materialised. F64 accumulation across rows.
+    /// </summary>
+    private static float[] ComputeGInPrimalBasis(in LoraLayerWeights w, string site, nint table, QuantizationType qt, int vocab, int hidden, int rank, float scale, RowBasis toPrimal)
+    {
+        if (!w.HasMagnitude) throw new LoraNotSupportedException($"DoRA: the '{site}' site has no magnitude vector.");
+        if (!ModelSiteDora.IsRowDecodable(qt))
+            throw new LoraNotSupportedException($"DoRA: the '{site}' base table is stored as {qt}, which a row decode does not read exactly; refused rather than run as plain LoRA.");
+        bool embedding = site == LoraAdapter.EmbedTokensSite;
+        long rowBytes = Dequantize.RowByteSize(hidden, qt);
+        int features = embedding ? hidden : vocab;
+        var aDt = w.ResolvedAWeightDType; var bDt = w.WeightDType; nint aH = w.AHandle, bH = w.BHandle;
+        int chunk = Math.Max(1, vocab / (Environment.ProcessorCount * 4)), chunks = (vocab + chunk - 1) / chunk;
+        var partials = embedding ? new double[chunks][] : null;
+        var norms = new double[features];
+        Parallel.For(0, chunks, c =>
+        {
+            double[]? acc = embedding ? new double[hidden] : null;
+            float[] row = new float[hidden];
+            int hi = Math.Min(vocab, (c + 1) * chunk);
+            fixed (float* r = row)
+                for (int t = c * chunk; t < hi; t++)
+                {
+                    Dequantize.ToFloat32(table + (nint)(t * rowBytes), hidden, qt, row.AsSpan());
+                    toPrimal(r, 1, hidden);
+                    if (embedding)
+                    {
+                        for (int o = 0; o < hidden; o++)
+                        {
+                            float d = 0;   // dW[t, o] = sum_k A[o, k] * B[k, t]
+                            for (int k = 0; k < rank; k++) d += ModelSiteLora.ReadFactor(aH, aDt, (long)o * rank + k) * ModelSiteLora.ReadFactor(bH, bDt, (long)k * vocab + t);
+                            double v = row[o] + scale * d;
+                            acc![o] += v * v;
+                        }
+                    }
+                    else
+                    {
+                        double s = 0;   // dW[v, o] = sum_k A[v, k] * B[k, o]
+                        for (int o = 0; o < hidden; o++)
+                        {
+                            float d = 0;
+                            for (int k = 0; k < rank; k++) d += ModelSiteLora.ReadFactor(aH, aDt, (long)t * rank + k) * ModelSiteLora.ReadFactor(bH, bDt, (long)k * hidden + o);
+                            double v = row[o] + scale * d;
+                            s += v * v;
+                        }
+                        norms[t] = s;
+                    }
+                }
+            if (embedding) partials![c] = acc!;
+        });
+        if (embedding)
+            for (int o = 0; o < hidden; o++) { double s = 0; for (int c = 0; c < chunks; c++) s += partials![c][o]; norms[o] = s; }
+        var g = new float[features];
+        float* m = (float*)w.MagnitudeHandle;
+        for (int i = 0; i < features; i++)
+        {
+            float n = (float)Math.Sqrt(norms[i]), gv = m[i] / n;
+            if (!(n > 0f) || !float.IsFinite(gv) || MathF.Abs(gv) > (float)Half.MaxValue)
+                throw new InvalidDataException($"DoRA '{site}' feature {i}: ||W0 + s*dW|| = {n}, magnitude = {m[i]}, g = {gv} is not representable (a zero-norm feature, or a scale beyond F16 range).");
+            g[i] = gv;
+        }
+        return g;
     }
 
     /// <summary>
@@ -330,11 +409,27 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
 
     /// <summary>Host F16 <c>g</c> of the embedding site of <paramref name="adapter"/> for the host-side row paths (<see cref="ModelSiteLora.AddEmbeddingRows"/>), 0 for plain LoRA.</summary>
     /// <param name="adapter">The adapter.</param>
-    internal nint HostEmbeddingG(ILoraAdapter? adapter) => DoraOf(adapter, LoraAdapter.EmbedTokensSite)?.Host ?? 0;
+    internal nint HostEmbeddingG(ILoraAdapter? adapter) => HostG(DoraOf(adapter, LoraAdapter.EmbedTokensSite));
 
     /// <summary>Host F16 <c>g</c> of the head site of <paramref name="adapter"/> for the host-side head path (<see cref="ModelSiteLora.ApplyHead"/>), 0 for plain LoRA.</summary>
     /// <param name="adapter">The adapter.</param>
-    internal nint HostHeadG(ILoraAdapter? adapter) => DoraOf(adapter, LoraAdapter.LmHeadSite)?.Host ?? 0;
+    internal nint HostHeadG(ILoraAdapter? adapter) => HostG(DoraOf(adapter, LoraAdapter.LmHeadSite));
+
+    private nint _mutatedHostG;
+
+    /// <summary>The host g, or (test mutants only) a deliberately wrong copy: shifted one feature, reversed. Production returns the cached vector untouched.</summary>
+    private nint HostG(DoraG? g)
+    {
+        if (g is null) return 0;
+        var mutant = Mutation;
+        if (mutant is not (Mutant.DoraShiftedG or Mutant.DoraReversedG)) return g.Host;   // a dropped g on the host paths is the CPU seam's SiteMutant.DropDoraScale (a null g is refused loudly there)
+        if (_mutatedHostG != 0) NativeMemory.AlignedFree((void*)_mutatedHostG);
+        int n = g.Count;
+        _mutatedHostG = (nint)NativeMemory.AlignedAlloc((nuint)(n * sizeof(ushort)), 64);
+        var src = (ushort*)g.Host; var dst = (ushort*)_mutatedHostG;
+        for (int i = 0; i < n; i++) dst[i] = src[mutant == Mutant.DoraShiftedG ? (i + 1) % n : n - 1 - i];
+        return _mutatedHostG;
+    }
 
     private void ApplyDora(DoraG? g, nint x, int rows, bool f16, nint stream)
     {
@@ -416,6 +511,7 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
     {
         foreach (var (_, e, h) in _dora) { e?.Dispose(); h?.Dispose(); }
         _dora.Clear();
+        if (_mutatedHostG != 0) { NativeMemory.AlignedFree((void*)_mutatedHostG); _mutatedHostG = 0; }
         foreach (var (_, w) in _cache) w?.Dispose();
         _cache.Clear();
         if (_tmp != 0) { CudaDriverApi.cuMemFree_v2(_tmp); _tmp = 0; _tmpBytes = 0; }

@@ -96,10 +96,15 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         }
         if (LoraModelSites.Head(adapter) is not null || adapter.HasDora)
         {
-            // DoRA g (#2333): the embedding table is read in place from the mapped GGUF the host rows decode from, the head from its raw quantized device copy; a Hadamard-latent table is refused (the norm
-            // over the vocabulary axis is not rotation-invariant, so g would need the primal-basis table, which is never materialised).
-            _modelSite ??= new CudaModelSiteLora(_kernels) { DoraTables = site => _hadamard is not null ? null
-                : site == LoraAdapter.EmbedTokensSite ? new CudaModelSiteLora.DoraTable(_embedDataBase + (nint)_embedDataOffset, _tokenEmbedQt) : new CudaModelSiteLora.DoraTable(_outputDevice, _outputQt, OnDevice: true) };
+            // DoRA g (#2333): the embedding table is read in place from the mapped GGUF the host rows decode from, the head from its raw quantized device copy. A Hadamard-latent table (Bonsai) stores
+            // rotated rows, but the adapter and peft's norms live in the original basis (the vocabulary-axis norm is not rotation-invariant, and dW is not rotated): each stored row is streamed through the
+            // inverse Hadamard and folded into the norms in one pass (CudaModelSiteLora.ComputeGInPrimalBasis); no rotated or merged table is built.
+            _modelSite ??= new CudaModelSiteLora(_kernels) { DoraTables = site =>
+            {
+                CudaModelSiteLora.RowBasis? primal = _hadamard is { } h ? (rows, count, width) => h.RotateInverseInPlaceHost(rows, count, width) : null;
+                return site == LoraAdapter.EmbedTokensSite ? new CudaModelSiteLora.DoraTable(_embedDataBase + (nint)_embedDataOffset, _tokenEmbedQt, ToPrimal: primal)
+                    : new CudaModelSiteLora.DoraTable(_outputDevice, _outputQt, OnDevice: true, ToPrimal: primal);
+            } };
             _modelSite.RequireKernels(nameof(CudaQwen3HybridDenseTransformerModel), f16Activations: false);
             _modelSite.EnsureScratch(adapter, rows);   // #2332: LM-head stage-1 scratch, admitted before the forward (the embedding delta is added to the host rows)
         }
@@ -154,6 +159,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         while (_loraReleasedRoots.TryDequeue(out var root))
         {
             if (_loraValidated is { } v && ReferenceEquals(LoraAdapterIdentity.Root(v), root)) _loraValidated = null;
+            _modelSite?.Release(root);
+            _tailSite?.Release(root);
             if (_loraWeights is { } staged && ReferenceEquals(LoraAdapterIdentity.Root(staged.Source), root))
             {
                 _loraWeights = null;
@@ -260,8 +267,33 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
 
     internal LoraMutantCuda LoraMutCuda { get; set; }
 
+    private CudaModelSiteLora? _tailSite;   // #2333: the split host's CPU-tail LM-head DoRA g (host F16 read by the tail; this model owns the CUDA context its device copy needs)
+
+    /// <summary>
+    /// Split host only (#2333): builds, once per adapter, the F16 DoRA g of the CPU tail's LM head from the tail's base table (<paramref name="headTable"/>: host pointer, quant type, and for a
+    /// Hadamard-folded head the row restore to the original basis). Call before the head half runs, so a refusal leaves both halves untouched. A no-op for plain LoRA.
+    /// </summary>
+    /// <param name="tailWindow">The tail's adapter window (the head site, no embedding).</param>
+    /// <param name="headTable">The tail's lm_head table.</param>
+    internal void PrepareTailHeadDora(ILoraAdapter tailWindow, CudaModelSiteLora.DoraTable headTable)
+    {
+        if (!tailWindow.HasDora) return;
+        _context.MakeCurrent();
+        _tailSite ??= new CudaModelSiteLora(_kernels);
+        _tailSite.DoraTables = site => site == LoraAdapter.LmHeadSite ? headTable : null;
+        _tailSite.EnsureDora(tailWindow);
+    }
+
+    /// <summary>The host F16 g of the tail's LM head for <paramref name="tailWindow"/> (the tail applies it), 0 for plain LoRA.</summary>
+    internal nint TailHeadDoraG(ILoraAdapter tailWindow) => _tailSite?.HostHeadG(tailWindow) ?? 0;
+
+    /// <summary>Test seam: the tail's DoRA site (mutants, the bounce counter).</summary>
+    internal CudaModelSiteLora? TailSiteForTest => _tailSite;
+
     private void DisposeLora()
     {
+        _tailSite?.Dispose();
+        _tailSite = null;
         _modelSite?.Dispose();
         _modelSite = null;
         _loraWeights?.Dispose();

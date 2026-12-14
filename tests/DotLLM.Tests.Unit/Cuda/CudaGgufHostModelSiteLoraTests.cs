@@ -522,6 +522,9 @@ public sealed unsafe class CudaQwen3MoeHybridModelSiteLoraTests : CudaModelSiteL
 /// </summary>
 public sealed unsafe class CudaHybridQwen3HybridDenseModelSiteLoraTests : CudaModelSiteLoraHostSuite
 {
+    protected override bool SupportsDora => true;   // #2333: embedding g on the GPU head's host rows, LM-head g on the CPU tail (ModelSiteLora.ApplyHead with the host g)
+    protected override bool DoraMutantsAreHostOwned => true;   // both sites are host-applied: the shifted / reversed g mutants act on the host g; a dropped g is the CPU seam's DropDoraScale arm
+    protected override IEnumerable<string> InertMutants => [nameof(CudaModelSiteLora.Mutant.DropDoraScale)];
     protected override bool EmbeddingOnHost => true;
     protected override bool HeadOnHost => true;
     protected override int Hidden => DotLLM.Models.Gguf.SyntheticQwen35HybridDenseMtpGguf.HiddenSize;
@@ -764,5 +767,69 @@ public sealed unsafe class CudaHybridVulkanCudaModelSiteLoraTests : IDisposable
             return;
         }
         Assert.True(ModelSiteLoraKit.Worst(expected, actual) <= Tol(expected), $"embedding silently wrong or dropped: {ModelSiteLoraKit.Worst(expected, actual):E3}");
+    }
+
+    // ---- DoRA at the two model sites (#2333 phase 2): the Vulkan half applies the embedding g, the CUDA half the LM-head g. Oracle: the SAME split on a model whose tables are rebuilt as g (.) (W + dW) in double.
+    private (ModelSiteLoraKit Kit, float[] Expected, float[] Baseline, HybridVulkanCudaTransformerModel Runtime) DoraRig(bool embed, bool head, float embScale = 1.5f, float headScale = 0.75f)
+    {
+        var kit = new ModelSiteLoraKit(V, Hid, embed, head, embRank: 5, embScale: embScale, headRank: 3, headScale: headScale, amp: 0.3f, seed: 11, dora: true);
+        _owned.Add(kit);
+        float[] e = embed ? kit.DoraMergeEmbedding(Emb, V, Hid) : Emb, h = head ? kit.DoraMergeHead(Head, V, Hid) : Head;
+        float[] expected = Run(Build(e, h).Model, null);
+        var (rt, _) = Build(Emb, Head);
+        return (kit, expected, Run(rt, null), rt);
+    }
+
+    private void AssertDoraMatchesMerged(bool embed, bool head, string tag, float embScale = 1.5f, float headScale = 0.75f)
+    {
+        var (kit, expected, baseline, rt) = DoraRig(embed, head, embScale, headScale);
+        float[] actual = Run(rt, kit.Adapter);
+        float moved = ModelSiteLoraKit.Worst(expected, baseline), err = ModelSiteLoraKit.Worst(expected, actual);
+        Console.WriteLine($"CudaHybridVulkanCudaModelSiteLoraTests {tag}: effect {moved:E3}, runtime-vs-merged-DoRA {err:E3}, tolerance {Tol(expected):E2}");
+        Assert.True(moved > 20 * Tol(expected), $"fixture too weak: {moved:E2}");
+        Assert.True(err <= Tol(expected), $"{tag}: runtime vs merged DoRA {err:E3}");
+        var (vkEmb, vkHead) = rt.VulkanHalfForTest.ModelSiteDoraApplied;
+        Assert.Equal(embed, vkEmb > 0);   // the Vulkan half applied (only) the embedding g; the head g is the CUDA half's, never the Vulkan half's
+        Assert.Equal(0L, vkHead);
+    }
+
+    [SkippableFact] public void Dora_EmbeddingAndHead_MatchMergedDoraWeights() => AssertDoraMatchesMerged(true, true, "DoRA both");
+    [SkippableFact] public void Dora_EmbeddingOnly_MatchesMergedDoraWeights() => AssertDoraMatchesMerged(true, false, "DoRA embedding only");
+    [SkippableFact] public void Dora_HeadOnly_MatchesMergedDoraWeights() => AssertDoraMatchesMerged(false, true, "DoRA head only");
+    [SkippableFact] public void Dora_AtScaleZero_StillRescalesByMagnitudeOverNorm() => AssertDoraMatchesMerged(true, true, "DoRA scale 0", embScale: 0f, headScale: 0f);
+
+    /// <summary>A wrong g is caught on each half: the CUDA half's head g (dropped, shifted, reversed) and the Vulkan half's embedding g (dropped, shifted).</summary>
+    [SkippableTheory]
+    [InlineData("DropDoraScale")]
+    [InlineData("DoraShiftedG")]
+    [InlineData("DoraReversedG")]
+    [InlineData("VulkanDoraDropG")]
+    [InlineData("VulkanDoraShiftedG")]
+    public void Dora_Mutants_AreCaught(string mutantName)
+    {
+        bool vk = mutantName.StartsWith("Vulkan", StringComparison.Ordinal);
+        var (kit, expected, _, rt) = DoraRig(vk, !vk);
+        float[] ok = Run(rt, kit.Adapter);
+        Assert.True(ModelSiteLoraKit.Worst(expected, ok) <= Tol(expected), "control arm: the unmutated run must match the merged DoRA oracle");
+        try
+        {
+            if (vk) rt.VulkanHalfForTest.ModelSiteMutant = Enum.Parse<DotLLM.Vulkan.ModelSiteLoraMutant>(mutantName["Vulkan".Length..]);
+            else CudaModelSiteLora.TestOverride = Enum.Parse<CudaModelSiteLora.Mutant>(mutantName);
+            float e = ModelSiteLoraKit.Worst(expected, Run(rt, kit.Adapter));
+            Console.WriteLine($"CudaHybridVulkanCudaModelSiteLoraTests DoRA mutant {mutantName}: deviates {e:E3} (tolerance {Tol(expected):E2})");
+            Assert.True(e > 20 * Tol(expected), $"mutant {mutantName} survived: deviates only {e:E2}");
+        }
+        finally { CudaModelSiteLora.TestOverride = CudaModelSiteLora.Mutant.None; rt.VulkanHalfForTest.ModelSiteMutant = default; }
+    }
+
+    /// <summary>A magnitude on a layer site is still refused by name (layer-site DoRA is #2375), next to clean model-site DoRA.</summary>
+    [SkippableFact]
+    public void Dora_LayerSiteMagnitude_IsStillRefusedByName()
+    {
+        var (m, _) = Build(Emb, Head);
+        using var kit = new ModelSiteLoraKit(V, Hid, true, true, dora: true);
+        kit.Adapter.AddLayerWeights(0, "self_attn.q_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(Hid * 2), LoraAdapter.AllocAligned(2 * Hid), Hid, Hid, MagnitudeHandle: LoraAdapter.AllocAligned(Hid)));
+        var ex = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(kit.Adapter));
+        Assert.Contains("DoRA", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
 }

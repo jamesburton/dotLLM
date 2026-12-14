@@ -529,13 +529,17 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
         if (adapter is null) return ForwardFromHiddenStateCore(initialHidden, positions, deviceId, kvCache, gdnState);
         // No ValidateLoraAdapter here, like the CUDA head: the split host's admission is cached per adapter (LoraLayerWindows), while this model's single-slot
         // memo would re-walk the window (and allocate its entry list) on every step of interleaved requests with different adapters (#2152 delta review).
+        // DoRA at the LM head (#2333): the split host (CUDA head | this CPU tail) supplies the per-vocab-row g; a magnitude with no supplier would run as plain LoRA, so it is refused instead.
+        if (adapter.GetLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite) is { HasMagnitude: true })
+            _headDoraG = HeadDoraGProvider?.Invoke(adapter)
+                ?? throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}': DoRA at the lm_head site needs the split host's g (no supplier is attached to this tail).");
         _lora = adapter;
         try { return ForwardFromHiddenStateCore(initialHidden, positions, deviceId, kvCache, gdnState); }
-        finally { _lora = null; }
+        finally { _lora = null; _headDoraG = 0; }
     }
 
     /// <summary>Validates a slice-local adapter against this tail's layers (before any compute).</summary>
-    internal void ValidateTailAdapter(ILoraAdapter adapter) => ValidateLoraAdapter(adapter);
+    internal void ValidateTailAdapter(ILoraAdapter adapter) => ValidateLoraAdapter(adapter, tailHeadDora: true);
 
     private ITensor ForwardFromHiddenStateCore(ReadOnlySpan<float> initialHidden, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, IGdnState? gdnState)
@@ -681,7 +685,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
              _outputOutputDim, _outputInputDim, seqLen);
         // LM-head LoRA (#2334): the split host's tail owns the head; a window adapter without the head site returns null here.
         if (_lora is not null)
-            ModelSiteLora.ApplyHead(_lora, hidden, (float*)result.DataPointer, seqLen, hiddenSize, vocabSize, _threadPool);
+            ModelSiteLora.ApplyHead(_lora, hidden, (float*)result.DataPointer, seqLen, hiddenSize, vocabSize, _threadPool, _headDoraG);
 
         return result;
     }
@@ -1411,7 +1415,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
              _outputOutputDim, _outputInputDim, headRows);
         // LM-head LoRA (#2334): over the final-normed rows BEFORE the Hadamard rotation (the adapter lives in the unfolded basis), on every row the head projects (full or last-row-only).
         if (_lora is not null)
-            ModelSiteLora.ApplyHead(_lora, hidden + (long)(seqLen - headRows) * hiddenSize, logits, headRows, hiddenSize, vocabSize, _threadPool);
+            ModelSiteLora.ApplyHead(_lora, hidden + (long)(seqLen - headRows) * hiddenSize, logits, headRows, hiddenSize, vocabSize, _threadPool, _headDoraG);
 
         if (TensorDump.Enabled)
             TensorDump.Dump2D("result_output", logits, headRows, vocabSize);

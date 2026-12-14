@@ -99,6 +99,7 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
         _ropeTheta = ropeTheta;
         _ropeDim = ropeDim;
         _ropeType = ropeType;
+        _lora.DoraTables = CudaModelSiteLora.TablesFromWeights(cudaWeights, null);   // #2333: the CUDA half's LM-head norms (g) come from its device head table
     }
 
     /// <summary>
@@ -362,6 +363,9 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
     }
     private readonly CudaWindowLora _lora = new();
 
+    /// <summary>Test seam (#2333): the Vulkan half, to drive its model-site mutant seam and read its DoRA counters.</summary>
+    internal VulkanTransformerModel VulkanHalfForTest => _vulkanModel;
+
     /// <inheritdoc/>
     /// <remarks>#2143: hands each adapter the registry released (watched by root when it was admitted) to this host's release, which queues the free of every device copy of
     /// it (any view) for that device's forward thread; the copies go at the device's next adapter forward. Also runs at every admission. Thread-safe.</remarks>
@@ -374,7 +378,7 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
     /// <remarks>Read-only and cached per adapter: the Vulkan half's per-site check of its window and the CUDA half's sites, shapes and rank.</remarks>
     public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
     {
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(HybridVulkanCudaTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(HybridVulkanCudaTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171: first; embedding (Vulkan half) / LM-head (CUDA half) DoRA applies (#2333), a layer-site magnitude is refused by name (#2375)
         DrainReleasedLoraAdapters();   // #2143: adapters the registry released since (LoraAdapterLifetime); queues the frees only, so any thread
         if (LoraWindows.IsAdmitted(adapter)) return;   // the decode hot path: one table lookup
         LoraWindows.Admit(adapter, w =>

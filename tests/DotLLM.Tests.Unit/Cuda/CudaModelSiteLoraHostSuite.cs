@@ -147,7 +147,8 @@ public abstract unsafe class CudaModelSiteLoraHostSuite : IDisposable
         float good = ModelSiteLoraKit.Worst(expected, Run(rt, kit.Adapter));
         Assert.True(good <= Tol(expected), $"unmutated run is not within tolerance ({good:E3} > {Tol(expected):E2})");
         var inert = new HashSet<string>(InertMutants) { AfterScale };
-        foreach (var dm in DoraMutants) inert.Add(dm);   // a plain-LoRA adapter has no g: covered by the DoRA tests below
+        foreach (var dm in DoraMutants) inert.Add(dm);
+        inert.Add(nameof(CudaModelSiteLora.Mutant.DoraRotatedBasisG));   // needs a Hadamard-latent table: CudaHadamardLatentDoraTests   // a plain-LoRA adapter has no g: covered by the DoRA tests below
         if (EmbeddingOnHost)
         {
             foreach (var m in new[] { "DropEmbedding", "EmbeddingWrongToken", "EmbeddingRowMajor", "EmbeddingWrongARank" }) inert.Add(m);
