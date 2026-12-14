@@ -69,9 +69,7 @@ public sealed unsafe class VulkanEncoderModelSiteLoraTests : IDisposable
     {
         if (inner is not null) w = inner(name, w);
         if (name != "token_embd.weight") return w;
-        float[] d = s.MergedTable(V, H), r = (float[])w.Clone();
-        for (int i = 0; i < r.Length; i++) r[i] += d[i];
-        return r;
+        return ModelSiteLoraVkHarness.Merge((float[])w.Clone(), s, V, H);   // plain: W + s dW; DoRA: g (.) (W + s dW)
     };
 
     [SkippableTheory]
@@ -147,17 +145,60 @@ public sealed unsafe class VulkanEncoderModelSiteLoraTests : IDisposable
         Assert.Contains("lm_head", ex.Message, StringComparison.Ordinal);
     }
 
+    // ── DoRA at the embedding site (#2333 phase 2): g on the host row, before the type / position sum ──────────────
+
+    private static readonly Site EmbD = Emb.WithMagnitude(V, H, 101);
+
     [SkippableTheory]
     [MemberData(nameof(Flavours))]
-    public void ADoraMagnitudeOnTheEmbeddingSite_IsRefusedByName(string flavour)
+    public void Dora_Embedding_MatchesTheMergedDoraModel(string flavour)
     {
-        var plain = Load(DimsOf(flavour));
-        using var ad = new LoraAdapter("dora", 5, 7.5f, [LoraAdapter.EmbedTokensSite]);
-        nint b = LoraAdapter.AllocAligned(Emb.B.Length), a = LoraAdapter.AllocAligned(Emb.A.Length), mag = LoraAdapter.AllocAligned(Emb.Out);
-        Emb.B.CopyTo(new Span<float>((void*)b, Emb.B.Length)); Emb.A.CopyTo(new Span<float>((void*)a, Emb.A.Length)); new Span<float>((void*)mag, Emb.Out).Fill(1f);
-        ad.AddLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite, new LoraLayerWeights(a, b, Emb.In, Emb.Out, SiteRank: 5, SiteScale: 1.5f, MagnitudeHandle: mag));
+        var d = DimsOf(flavour);
+        var plain = Load(d);
+        foreach (bool zero in new[] { false, true })
+        {
+            var site = zero ? EmbD with { Scale = 0f } : EmbD;
+            var merged = Load(d, EmbMerge(site));
+            using var ad = ToAdapter("dora", 5, 7.5f, site);
+            float[][] baseline = All(plain, null), oracle = All(merged, null), runtime = All(plain, ad);
+            float effect = WorstAll(oracle, baseline), err = WorstAll(oracle, runtime);
+            Console.WriteLine($"{flavour} DoRA embedding scale0={zero}: runtime vs merged {err:E3} (effect {effect:E3}, rows {Applied(plain)})");
+            Assert.True(effect > 1e-2f, $"fixture too weak (scale0={zero}): effect {effect:E2}");
+            Assert.True(err <= 0.02f * effect, $"{flavour} scale0={zero}: runtime vs merged {err:E3} (effect {effect:E3})");
+        }
+        Assert.True(Applied(plain) > 0);
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(FlavourDoraMutants))]
+    public void DoraMutant_BreaksTheMergedDoraOracle(string flavour, string mutantName)
+    {
+        var d = DimsOf(flavour);
+        var plain = Load(d);
+        var merged = Load(d, EmbMerge(EmbD));
+        using var ad = ToAdapter("dora", 5, 7.5f, EmbD);
+        float[][] oracle = All(merged, null), good = All(plain, ad);
+        SetMutant(plain, Enum.Parse<ModelSiteLoraMutant>(mutantName));
+        float[][] bad = All(plain, ad);
+        SetMutant(plain, ModelSiteLoraMutant.None);
+        float okErr = WorstAll(oracle, good), badErr = WorstAll(oracle, bad);
+        Console.WriteLine($"{flavour} DoRA {mutantName}: real {okErr:E3}, mutant {badErr:E3}");
+        Assert.True(badErr > 20f * Math.Max(okErr, 1e-5f) && badErr > 1e-2f, $"{mutantName}: not noticed (real {okErr:E3}, mutant {badErr:E3})");
+    }
+
+    public static IEnumerable<object[]> FlavourDoraMutants() => Flavours().SelectMany(f => new[] { ModelSiteLoraMutant.DoraDropG, ModelSiteLoraMutant.DoraShiftedG }.Select(m => new object[] { f[0], m.ToString() }));
+
+    [SkippableTheory]
+    [MemberData(nameof(Flavours))]
+    public void Dora_OnALayerSite_IsStillRefusedByName(string flavour)
+    {
+        var d = DimsOf(flavour);
+        var plain = Load(d);
+        using var ad = ToAdapter("mixed", 5, 7.5f, EmbD);
+        nint a = LoraAdapter.AllocAligned(H * 2), b = LoraAdapter.AllocAligned(H * 2), mag = LoraAdapter.AllocAligned(H);
+        new Span<float>((void*)a, H * 2).Fill(0.01f); new Span<float>((void*)b, H * 2).Fill(0.01f); new Span<float>((void*)mag, H).Fill(1f);
+        ad.AddLayerWeights(0, "q_proj", new LoraLayerWeights(a, b, H, H, SiteRank: 2, SiteScale: 1f, MagnitudeHandle: mag));
         var ex = Assert.Throws<LoraNotSupportedException>(() => Hidden(plain, Docs[0], ad));
-        Assert.Contains("embed_tokens", ex.Message, StringComparison.Ordinal);
         Assert.Contains("DoRA", ex.Message, StringComparison.Ordinal);
     }
 }

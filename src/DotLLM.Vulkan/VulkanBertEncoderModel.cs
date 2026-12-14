@@ -406,15 +406,15 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
     internal static bool IsVulkanLoraSiteName(string proj) => Array.IndexOf(VulkanLoraSiteNames, proj) >= 0;
 
     /// <summary>The site contract (#2215): default staging, no packed experts.</summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanBertEncoderModel), HostAppliedModelSites: true);
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanBertEncoderModel), HostAppliedModelSites: true, ModelSiteDora: true);
 
     private ILoraAdapter? _sitesValidated;
 
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        DotLLM.Core.Lora.LoraModelSites.Require(adapter, GetType().Name, Config.VocabSize, Config.HiddenSize, DotLLM.Core.Lora.ModelSiteSupport.EmbeddingOnly);   // #2333: embedding only (an encoder has no LM head); a DoRA magnitude is refused by site name
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, GetType().Name);   // #2171: the encoder delta kernels have no per-output magnitude scale
+        DotLLM.Core.Lora.LoraModelSites.Require(adapter, GetType().Name, Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.EmbeddingOnlyDora);   // #2333: embedding only (an encoder has no LM head); a DoRA magnitude is refused by site name
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, GetType().Name, VulkanModelSiteSupport.EmbeddingOnlyDora);   // #2171: the encoder delta kernels have no per-output magnitude scale (layer sites); the embedding site's DoRA applies on the host row (#2333)
         if (ReferenceEquals(adapter, _sitesValidated)) return;
         int h = Config.HiddenSize, ff = Config.IntermediateSize;
         EncoderLoraAdmission.RequireAcceptable(adapter, nameof(VulkanBertEncoderModel), _layers.Length, (layer, proj) =>
@@ -428,7 +428,7 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
                 "gate_proj" when l.Moe is null && _swiglu => (h, ff),
                 _ => null,
             };
-        }, DotLLM.Core.Lora.ModelSiteSupport.EmbeddingOnly, Config.VocabSize, Config.HiddenSize);
+        }, VulkanModelSiteSupport.EmbeddingOnlyDora, Config.VocabSize, Config.HiddenSize);
         EncoderLoraVk.RequireBudget(adapter, nameof(VulkanBertEncoderModel));
         _sitesValidated = adapter;
     }
@@ -533,7 +533,7 @@ public sealed unsafe class VulkanBertEncoderModel : IModel, IEmbeddingModel
 
     private void EmbedHost(int[] tokens, Half* dst, int h, ILoraAdapter? adapter = null)
     {
-        var site = EmbeddingLora.Resolve(adapter, Config.VocabSize, h);
+        var site = EmbeddingLora.Resolve(adapter, Config.VocabSize, h, _tokenEmbd, _tokenEmbdQt);
         Span<float> pos = h <= 4096 ? stackalloc float[h] : new float[h];
         Span<float> row = h <= 4096 ? stackalloc float[h] : new float[h];
         for (int t = 0; t < tokens.Length; t++)

@@ -306,15 +306,15 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
     internal static bool IsVulkanLoraSiteName(string proj) => Array.IndexOf(VulkanLoraSiteNames, proj) >= 0;
 
     /// <summary>The site contract (#2215): default staging, no packed experts.</summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanGemmaEmbeddingModel), HostAppliedModelSites: true);
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanGemmaEmbeddingModel), HostAppliedModelSites: true, ModelSiteDora: true);
 
     private ILoraAdapter? _sitesValidated;
 
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        DotLLM.Core.Lora.LoraModelSites.Require(adapter, GetType().Name, Config.VocabSize, _h, DotLLM.Core.Lora.ModelSiteSupport.EmbeddingOnly);   // #2333: embedding only (an encoder has no LM head); a DoRA magnitude is refused by site name
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, GetType().Name);   // #2171: the encoder delta kernels have no per-output magnitude scale
+        DotLLM.Core.Lora.LoraModelSites.Require(adapter, GetType().Name, Config.VocabSize, _h, VulkanModelSiteSupport.EmbeddingOnlyDora);   // #2333: embedding only (an encoder has no LM head); a DoRA magnitude is refused by site name
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, GetType().Name, VulkanModelSiteSupport.EmbeddingOnlyDora);   // #2171: layer-site DoRA stays refused; the embedding site's DoRA applies on the host row (#2333)
         if (ReferenceEquals(adapter, _sitesValidated)) return;
         EncoderLoraAdmission.RequireAcceptable(adapter, nameof(VulkanGemmaEmbeddingModel), _layers.Length, (_, proj) => proj switch
         {
@@ -324,7 +324,7 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
             "gate_proj" or "up_proj" => (_h, _ff),
             "down_proj" => (_ff, _h),
             _ => null,
-        }, DotLLM.Core.Lora.ModelSiteSupport.EmbeddingOnly, Config.VocabSize, _h);
+        }, VulkanModelSiteSupport.EmbeddingOnlyDora, Config.VocabSize, _h);
         EncoderLoraVk.RequireBudget(adapter, nameof(VulkanGemmaEmbeddingModel));
         _sitesValidated = adapter;
     }
@@ -407,7 +407,7 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
 
     private void EmbedHost(int[] tokens, ushort* dst, ILoraAdapter? adapter = null)
     {
-        var site = EmbeddingLora.Resolve(adapter, Config.VocabSize, _h);
+        var site = EmbeddingLora.Resolve(adapter, Config.VocabSize, _h, _tokenEmbd, _tokenEmbdQt);
         Span<float> row = _h <= 4096 ? stackalloc float[_h] : new float[_h];
         for (int t = 0; t < tokens.Length; t++)
         {
