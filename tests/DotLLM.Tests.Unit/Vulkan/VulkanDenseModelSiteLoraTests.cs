@@ -37,12 +37,13 @@ public sealed unsafe class VulkanDenseModelSiteLoraTests : IDisposable
     };
 
     /// <summary>Writes a model whose embedding table is <c>emb + embDelta</c> and whose head is <c>head + headDelta</c>; tied: the head tensor is omitted (it aliases the table) unless a delta forces a separate head.</summary>
-    private string Write(bool tied, float[]? embDelta, float[]? headDelta)
+    private string Write(bool tied, float[]? embDelta, float[]? headDelta, Site? embDora = null, Site? headDora = null)
     {
         var rng = new Random(42);
         var b = new SafetensorsFixtureBuilder();
         float[] emb = Rnd(rng, Vocab * Hidden, 0.2f), embUsed = (float[])emb.Clone();
         if (embDelta is not null) for (int i = 0; i < embUsed.Length; i++) embUsed[i] += embDelta[i];
+        if (embDora is not null) embUsed = embDora.DoraMergedTable(emb, Vocab, Hidden);   // DoRA: the merged table g (.) (W + s dW)
         b.AddFloat32("model.embed_tokens.weight", [Vocab, Hidden], embUsed);
         b.AddFloat32("model.norm.weight", [Hidden], Enumerable.Repeat(1f, Hidden).ToArray());
         for (int l = 0; l < Layers; l++)
@@ -57,13 +58,15 @@ public sealed unsafe class VulkanDenseModelSiteLoraTests : IDisposable
         if (!tied)
         {
             if (headDelta is not null) for (int i = 0; i < head.Length; i++) head[i] += headDelta[i];
+            if (headDora is not null) head = headDora.DoraMergedTable(head, Vocab, Hidden);
             b.AddFloat32("lm_head.weight", [Vocab, Hidden], head);
         }
-        else if (embDelta is not null || headDelta is not null)
+        else if (embDelta is not null || headDelta is not null || headDora is not null || embDora is not null)
         {
             // Tied model, oracle for adapters on the sites: the lookup table and the head are different tensors (peft wraps modules; nothing crosses over). The head is the BASE table plus the head delta.
             float[] h2 = (float[])emb.Clone();
             if (headDelta is not null) for (int i = 0; i < h2.Length; i++) h2[i] += headDelta[i];
+            if (headDora is not null) h2 = headDora.DoraMergedTable(h2, Vocab, Hidden);
             b.AddFloat32("lm_head.weight", [Vocab, Hidden], h2);
         }
         string path = Path.Combine(_scratch, $"m-{Guid.NewGuid():N}.safetensors");
@@ -80,15 +83,17 @@ public sealed unsafe class VulkanDenseModelSiteLoraTests : IDisposable
 
     private sealed record Rig(float EmbedScale, bool Tied, Site? Emb, Site? Head, float? Softcap = null)
     {
-        internal float[]? EmbDelta => Emb?.MergedTable(Vocab, Hidden);
-        internal float[]? HeadDelta => Head?.MergedTable(Vocab, Hidden);
+        internal float[]? EmbDelta => Emb is { Mag: null } ? Emb.MergedTable(Vocab, Hidden) : null;
+        internal float[]? HeadDelta => Head is { Mag: null } ? Head.MergedTable(Vocab, Hidden) : null;
+        internal Site? EmbDora => Emb is { Mag: not null } ? Emb : null;
+        internal Site? HeadDora => Head is { Mag: not null } ? Head : null;
     }
 
     /// <summary>The runtime adapter's logits, the merged model's logits (the oracle) and the base logits, on the Vulkan dense host.</summary>
     private (float[] Runtime, float[] Merged, float[] Baseline) RunRig(Rig rig, Action<VulkanTransformerModel>? tweak = null, Action<LoraAdapter>? extra = null)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
-        string basePath = Write(rig.Tied, null, null), mergedPath = Write(rig.Tied, rig.EmbDelta, rig.HeadDelta);
+        string basePath = Write(rig.Tied, null, null), mergedPath = Write(rig.Tied, rig.EmbDelta, rig.HeadDelta, rig.EmbDora, rig.HeadDora);
         var sites = new[] { rig.Emb, rig.Head }.Where(s => s is not null).Select(s => s!).ToArray();
         using var adapter = ToAdapter("sites", 2, 4f, sites);
         extra?.Invoke(adapter);
@@ -336,5 +341,84 @@ public sealed unsafe class VulkanDenseModelSiteLoraTests : IDisposable
             Assert.True(Worst(gotLora, adapterLast) <= 1e-5f, "ForwardBatch dropped or changed the per-request model-site adapter");
         }
         finally { foreach (var o in outs) o.Dispose(); }
+    }
+
+    // ── DoRA at the two model sites (#2333 phase 2) ─────────────────────────────────────────────────────────────────
+
+    private static readonly Site EmbD = Emb.WithMagnitude(Vocab, Hidden, 21);
+    private static readonly Site HeadD = Head.WithMagnitude(Vocab, Hidden, 22);
+
+    [SkippableFact] public void Dora_EmbeddingOnly_MatchesTheMergedDoraTable() => AssertOracle(new(1f, false, EmbD, null), "DoRA embedding");
+    [SkippableFact] public void Dora_HeadOnly_MatchesTheMergedDoraHead() => AssertOracle(new(1f, false, null, HeadD), "DoRA head");
+    [SkippableFact] public void Dora_BothSites_PlusEmbedScaleAndSoftCap_MatchTheMergedModel() => AssertOracle(new(2.5f, false, EmbD, HeadD, Softcap: 4f), "DoRA embedding+head, embed scale 2.5, soft-cap 4");
+    [SkippableFact] public void Dora_EmbeddingAndHead_OnTiedModel_EachSideReadsTheBaseTable() => AssertOracle(new(1f, true, EmbD, HeadD), "DoRA tied, both sites");
+    [SkippableFact] public void Dora_MixedWithPlainLora_OneSiteEach() { AssertOracle(new(1f, false, EmbD, Head), "DoRA embedding + plain head"); AssertOracle(new(1f, false, Emb, HeadD), "plain embedding + DoRA head"); }
+
+    /// <summary>peft: DoRA at scale 0 still rescales by g = m / ||W0|| (there is no "skip" path); the oracle's merged table at scale 0 is g W0, which differs from the base.</summary>
+    [SkippableFact]
+    public void Dora_AtScaleZero_StillRescales_NotTheBasePath()
+    {
+        var e0 = EmbD with { Scale = 0f }; var h0 = HeadD with { Scale = 0f };
+        AssertOracle(new(1f, false, e0, h0), "DoRA embedding+head at scale 0");   // AssertOracle also asserts the effect over the base is large
+        var rig = new Rig(1f, false, e0, h0);
+        var (runtime, _, baseline) = RunRig(rig);
+        Assert.True(Worst(runtime, baseline) > 5e-2f, "a DoRA site at scale 0 ran the base path");
+    }
+
+    public static IEnumerable<object[]> DoraMutants() =>
+        new[] { ("embedding", ModelSiteLoraMutant.DoraDropG), ("embedding", ModelSiteLoraMutant.DoraShiftedG), ("head", ModelSiteLoraMutant.DoraDropG), ("head", ModelSiteLoraMutant.DoraShiftedG) }
+            .Select(t => new object[] { t.Item1, t.Item2.ToString() });
+
+    /// <summary>A dropped g (plain LoRA) and a g read one feature off must each break the merged-DoRA oracle at their site.</summary>
+    [SkippableTheory]
+    [MemberData(nameof(DoraMutants))]
+    public void DoraMutant_BreaksTheMergedDoraOracle(string site, string mutantName)
+    {
+        var mutant = Enum.Parse<ModelSiteLoraMutant>(mutantName);
+        var rig = site == "embedding" ? new Rig(1f, false, EmbD, null) : new Rig(1f, false, null, HeadD);
+        var (good, merged, _) = RunRig(rig);
+        var (bad, _, _) = RunRig(rig, m => m.ModelSiteMutant = mutant);
+        float okErr = Worst(merged, good), badErr = Worst(merged, bad);
+        Console.WriteLine($"DoRA {site} {mutant}: oracle error real {okErr:E3}, mutant {badErr:E3}");
+        Assert.True(badErr > 100f * Math.Max(okErr, 1e-6f) && badErr > 1e-2f, $"{mutant} at {site}: the oracle did not notice it (real {okErr:E3}, mutant {badErr:E3})");
+    }
+
+    /// <summary>The proof hook: a DoRA run recorded exactly the g applications of its sites (embedding, head), a plain one none.</summary>
+    [SkippableFact]
+    public void Dora_AppliesG_AtExactlyTheDoraSites()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        string path = Write(false, null, null);
+        using var sf = SafetensorsFile.Open(path);
+        using var m = VulkanTransformerModel.LoadFromSafetensors(sf, Config(1f, false), spv);
+        using (var plain = ToAdapter("p", 2, 4f, Emb, Head)) Run(m, plain);
+        Assert.Equal((0L, 0L), m.ModelSiteDoraApplied);
+        using (var d = ToAdapter("d", 2, 4f, EmbD, Head)) Run(m, d);
+        Assert.True(m.ModelSiteDoraApplied.Embedding > 0 && m.ModelSiteDoraApplied.Head == 0, $"applied {m.ModelSiteDoraApplied}");
+        Assert.NotNull(m.ModelSiteG(LoraAdapter.EmbedTokensSite));
+        Assert.Equal(Hidden, m.ModelSiteG(LoraAdapter.EmbedTokensSite)!.Length);
+        using (var d2 = ToAdapter("d2", 2, 4f, EmbD, HeadD)) Run(m, d2);
+        Assert.Equal(Vocab, m.ModelSiteG(LoraAdapter.LmHeadSite)!.Length);
+    }
+
+    /// <summary>Layer-site DoRA stays refused by name (#2375) even when the model sites' magnitudes are admitted.</summary>
+    [SkippableFact]
+    public void Dora_OnALayerSite_IsStillRefusedByName_EvenBesideAModelSiteMagnitude()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        string path = Write(false, null, null);
+        using var sf = SafetensorsFile.Open(path);
+        using var m = VulkanTransformerModel.LoadFromSafetensors(sf, Config(1f, false), spv);
+        using var ad = ToAdapter("mixed", 2, 4f, EmbD, HeadD);
+        var rng = new Random(3);
+        float[] b = Rnd(rng, 7 * Hidden, 0.1f), a = Rnd(rng, Heads * HeadDim * 7, 0.1f), mag = Enumerable.Repeat(1f, Heads * HeadDim).ToArray();
+        nint bH = LoraAdapter.AllocAligned(b.Length), aH = LoraAdapter.AllocAligned(a.Length), mH = LoraAdapter.AllocAligned(mag.Length);
+        b.CopyTo(new Span<float>((void*)bH, b.Length)); a.CopyTo(new Span<float>((void*)aH, a.Length)); mag.CopyTo(new Span<float>((void*)mH, mag.Length));
+        ad.AddLayerWeights(1, "q_proj", new LoraLayerWeights(aH, bH, Hidden, Heads * HeadDim, SiteRank: 7, SiteScale: 0.5f, MagnitudeHandle: mH));
+        var ex = Assert.Throws<LoraNotSupportedException>(() => Run(m, ad));
+        Assert.Contains("DoRA", ex.Message, StringComparison.Ordinal);
+        // and a model-site-only DoRA adapter is admitted (it is applied, not refused)
+        using var ok = ToAdapter("ok", 2, 4f, EmbD, HeadD);
+        Run(m, ok);
     }
 }

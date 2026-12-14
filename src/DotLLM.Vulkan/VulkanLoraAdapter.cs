@@ -140,8 +140,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// <param name="PackExperts">Stage routed-expert sites (<c>mlp.experts.{j}.*</c>) packed per (layer, projection) instead of one pair per expert.</param>
     /// <param name="HostAppliedModelSites">The host applies the embed_tokens / lm_head entries (layer -2) from the adapter's host factors, so they are not staged on the device (#2333: the embedding encoders sum rows on the host).</param>
     /// <param name="OnlyModelSites">Stage ONLY the embed_tokens / lm_head entries (layer -2); the layer sites belong to the host's own uploader (Inkling 2, #2333).</param>
+    /// <param name="ModelSiteDora">The host applies DoRA at the embed_tokens / lm_head sites (#2333 phase 2): a magnitude on those two entries is admitted (the host computes <c>g</c> itself); a magnitude on any LAYER site is still refused.</param>
     /// <param name="ExpertNaming">How this host's routed-expert sites are spelled (a plain enum value, so the contract stays a value-equal cache key).</param>
-    public sealed record SiteContract(string Host, bool PackExperts = false, ExpertSiteNaming ExpertNaming = ExpertSiteNaming.Mlp, bool HostAppliedModelSites = false, bool OnlyModelSites = false);
+    public sealed record SiteContract(string Host, bool PackExperts = false, ExpertSiteNaming ExpertNaming = ExpertSiteNaming.Mlp, bool HostAppliedModelSites = false, bool OnlyModelSites = false, bool ModelSiteDora = false);
 
     /// <summary>The spelling of routed-expert sites: <see cref="Mlp"/> is <c>mlp.experts.{j}.{kind}</c>; <see cref="Olala"/> is <c>ffn_up_exps.{j}</c> / <c>ffn_down_exps.{j}</c> (#2166), grouped as kind <c>up</c> / <c>down</c>.</summary>
     public enum ExpertSiteNaming
@@ -184,7 +185,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
         ArgumentNullException.ThrowIfNull(contract);
         bool packExperts = contract.PackExperts;
         ArgumentNullException.ThrowIfNull(adapter);
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanLoraAdapter));   // #2171: the lora_delta_*_w16 kernels have no per-output scale yet
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanLoraAdapter), contract.ModelSiteDora ? new DotLLM.Core.Lora.ModelSiteSupport(true, true, Dora: true) : null);   // #2171: the lora_delta_*_w16 kernels have no per-output scale yet
         ArgumentNullException.ThrowIfNull(device);
         if (adapter.Rank <= 0)
             throw new ArgumentException("LoRA adapter rank must be positive.", nameof(adapter));

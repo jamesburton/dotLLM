@@ -1,5 +1,7 @@
 using System.Runtime.InteropServices;
+using DotLLM.Core.Configuration;
 using DotLLM.Core.Lora;
+using DotLLM.Models.Architectures;
 using DotLLM.Vulkan.Interop;
 using DotLLM.Vulkan.Kernels;
 
@@ -22,7 +24,28 @@ internal enum ModelSiteLoraMutant
     EmbeddingDoubled,
     /// <summary>The head delta is applied twice (a scale of 2).</summary>
     HeadDoubled,
+    /// <summary>DoRA: the per-feature scale <c>g</c> is not applied (the site runs as plain LoRA).</summary>
+    DoraDropG,
+    /// <summary>DoRA: <c>g</c> is read one feature off (<c>g[(c + 1) % n]</c>), the wrong axis alignment.</summary>
+    DoraShiftedG,
 }
+
+/// <summary>What the Vulkan hosts that apply DoRA at the model-level sites (#2333 phase 2) declare to <see cref="LoraModelSites.Require"/> and <see cref="LoraDora.RequireNoLayerSiteDora"/>.</summary>
+internal static class VulkanModelSiteSupport
+{
+    /// <summary>Embedding + LM head, with the DoRA scale applied at both.</summary>
+    internal static readonly ModelSiteSupport BothDora = new(true, true, Dora: true);
+
+    /// <summary>Embedding only (an encoder, an embedding-extraction entry), with the DoRA scale applied.</summary>
+    internal static readonly ModelSiteSupport EmbeddingOnlyDora = new(true, false, Dora: true);
+}
+
+/// <summary>A host-readable base table of a model-level site: <c>[vocab, hidden]</c> row-major, kept alive by the loaded weights (the GGUF / safetensors mapping).</summary>
+/// <param name="Ptr">Pointer to the table.</param>
+/// <param name="Qt">Storage type of the table.</param>
+/// <param name="Vocab">Vocabulary size (rows).</param>
+/// <param name="Hidden">Hidden size (columns).</param>
+internal readonly record struct ModelSiteTable(nint Ptr, QuantizationType Qt, int Vocab, int Hidden);
 
 /// <summary>Order mutants of a host whose embedding is scaled (Gemma): where the embedding delta joins. Test-only.</summary>
 internal enum ModelSiteLoraMutantOrder { None, EmbeddingAfterScale }
@@ -56,6 +79,23 @@ internal sealed class VulkanModelSiteLora : IDisposable
     private VulkanDevice.Buffer? _tokens;
     private long _tokensBytes;
     private (nint Hidden, nint X, nint Y, nint Tmp, nint Tok, VulkanLoraAdapter? Lora) _seen;
+    private VulkanModule? _scaleModule;
+    private ComputePipeline? _scalePipeline;
+    private nint _scalePool;
+    private DescriptorSetCache? _scaleCache;
+    private nint _scaleY;
+    private readonly Dictionary<string, (VulkanLoraAdapter Lora, VulkanDevice.Buffer G)> _g = new();
+    private readonly Dictionary<string, (VulkanLoraAdapter Lora, float[] G)> _gHost = new();   // test inspection
+
+    /// <summary>The host-readable base tables DoRA's <c>g</c> is computed from (<c>true</c> = the embedding table, <c>false</c> = the LM-head weight; a tied head returns the embedding table), or null when the host has not supplied them (a DoRA site is then refused by name, never run as plain LoRA).</summary>
+    internal Func<bool, ModelSiteTable?>? TableProvider { get; set; }
+
+    /// <summary>DoRA <c>g</c> applications recorded (embedding, head): a proof hook.</summary>
+    internal (long Embedding, long Head) AppliedDora => (_doraEmb, _doraHead);
+    private long _doraEmb, _doraHead;
+
+    /// <summary>The last host-side <c>g</c> computed for <paramref name="site"/> (test inspection), or null.</summary>
+    internal float[]? LastG(string site) => _gHost.TryGetValue(site, out var e) ? e.G : null;
     private bool _disposed;
 
     /// <summary>Test seam (mutants); never set in production.</summary>
@@ -84,9 +124,17 @@ internal sealed class VulkanModelSiteLora : IDisposable
     {
         if (lora is null || !lora.Has(LoraAdapter.ModelLayerIndex, site)) return null;
         var w = lora.Source.GetLayerWeights(LoraAdapter.ModelLayerIndex, site);
-        if (w is { } lw && lora.Source.ScaleFor(in lw) == 0f) return null;   // this site's own scale is zero: nothing to add (bit-identical to base)
+        if (w is { } lw && lora.Source.ScaleFor(in lw) == 0f && !lw.HasMagnitude) return null;   // this site's own scale is zero and it has no DoRA magnitude: nothing to do (bit-identical to base)
         return lora.Get(LoraAdapter.ModelLayerIndex, site);
     }
+
+    /// <summary>True when the site's own scale is non-zero (the LoRA delta contributes; a DoRA site at scale 0 still rescales by <c>g</c>, per peft).</summary>
+    private static bool DeltaActive(VulkanLoraAdapter lora, string site)
+        => lora.Source.GetLayerWeights(LoraAdapter.ModelLayerIndex, site) is { } lw && lora.Source.ScaleFor(in lw) != 0f;
+
+    /// <summary>True when <paramref name="site"/> of <paramref name="lora"/> carries a DoRA magnitude vector.</summary>
+    internal static bool HasMagnitude(VulkanLoraAdapter? lora, string site)
+        => lora is not null && lora.Source.GetLayerWeights(LoraAdapter.ModelLayerIndex, site) is { HasMagnitude: true };
 
     /// <summary>True when <paramref name="lora"/> stages a model-level site that adds something (a host's "no layer sites, run the base" shortcut must not fire for it).</summary>
     internal static bool AnyActive(VulkanLoraAdapter? lora) => ActiveEmbedding(lora) is not null || ActiveHead(lora) is not null;
@@ -99,9 +147,10 @@ internal sealed class VulkanModelSiteLora : IDisposable
     {
         ArgumentNullException.ThrowIfNull(lora);
         if (rows <= 0) throw new ArgumentOutOfRangeException(nameof(rows));
+        PrepareDora(lora);   // g for every DoRA site: computed on the host once per staged adapter, before anything is recorded
         int rank = 0;
-        if (ActiveEmbedding(lora) is { } e) rank = Math.Max(rank, e.Rank);
-        if (ActiveHead(lora) is { } h) rank = Math.Max(rank, h.Rank);
+        if (ActiveEmbedding(lora) is { } e && DeltaActive(lora, LoraAdapter.EmbedTokensSite)) rank = Math.Max(rank, e.Rank);
+        if (ActiveHead(lora) is { } h && DeltaActive(lora, LoraAdapter.LmHeadSite)) rank = Math.Max(rank, h.Rank);
         if (rank == 0) return;
         long need = (long)rows * rank * sizeof(float);
         if (_tmp is null || _tmpBytes < need)
@@ -115,11 +164,72 @@ internal sealed class VulkanModelSiteLora : IDisposable
         }
     }
 
+    /// <summary>
+    /// Computes (once per staged adapter and site) the DoRA <c>g</c> of each site with a magnitude vector from the host base table, range-checks it, packs it F16 and uploads it.
+    /// Refuses by name when the host supplied no table or the table type is not row-decodable (<see cref="ModelSiteDora"/>): never plain LoRA.
+    /// </summary>
+    private unsafe void PrepareDora(VulkanLoraAdapter lora)
+    {
+        foreach (string site in new[] { LoraAdapter.EmbedTokensSite, LoraAdapter.LmHeadSite })
+        {
+            if (!HasMagnitude(lora, site)) continue;
+            if (_g.TryGetValue(site, out var have) && ReferenceEquals(have.Lora, lora)) continue;
+            var table = TableProvider?.Invoke(site == LoraAdapter.EmbedTokensSite)
+                ?? throw new LoraNotSupportedException($"LoRA adapter '{lora.Source.Name}': the '{site}' site carries a DoRA magnitude, and this model has no host-readable base table to compute its scale from; refused rather than run as plain LoRA.");
+            float[] g = ModelSiteDora.ComputeG(lora.Source, site, table.Ptr, table.Qt, table.Vocab, table.Hidden);
+            var packed = new Half[(g.Length + 1) & ~1];
+            for (int i = 0; i < g.Length; i++) packed[i] = (Half)g[i];
+            long bytes = Math.Max(256, packed.Length * 2L);
+            VulkanLoraAdmission.EnsureFits(_device, $"model-site DoRA g ({site}, {g.Length} features)", bytes);
+            var buf = _device.Allocate(bytes);
+            _device.Upload(MemoryMarshal.AsBytes(packed.AsSpan()), buf);
+            if (_g.TryGetValue(site, out var old)) old.G.Dispose();
+            _g[site] = (lora, buf);
+            _gHost[site] = (lora, g);
+            _scaleCache?.Reset(); _scaleY = 0;
+        }
+    }
+
+    private unsafe void EnsureScale()
+    {
+        if (_scalePipeline is not null) return;
+        string path = Path.Combine(_spvDir, "lora_dora_scale.spv");
+        if (!File.Exists(path))
+            throw new FileNotFoundException($"Vulkan SPIR-V not found: {path}. Compile native/vulkan/shaders/lora_dora_scale.comp (glslc) into native/vulkan/spv.");
+        _scaleModule = VulkanModule.LoadFromFile(_device, path);
+        Span<VkDescriptorBinding> b = stackalloc VkDescriptorBinding[2];
+        b[0] = new VkDescriptorBinding(0); b[1] = new VkDescriptorBinding(1);
+        _scalePipeline = _scaleModule.CreateComputePipeline("main", b, pushConstantBytes: 4 * sizeof(uint));
+        _scalePool = KernelSupport.CreateDescriptorPool(_device, buffersPerSet: 2);
+        _scaleCache = new DescriptorSetCache(_device, _scalePool, _scalePipeline, buffersPerSet: 2);
+    }
+
+    /// <summary>Records <c>y[r, c] *= g[c]</c> over <paramref name="rows"/> x <paramref name="cols"/> F32 for <paramref name="site"/>'s DoRA scale (after the delta, in the same command buffer). A site without a magnitude records nothing.</summary>
+    private unsafe void ApplyG(nint cmdBuf, VulkanLoraAdapter lora, string site, VulkanDevice.Buffer y, int rows, int cols)
+    {
+        if (!HasMagnitude(lora, site) || Mutant == ModelSiteLoraMutant.DoraDropG || rows <= 0) return;
+        var g = _g.TryGetValue(site, out var e) && ReferenceEquals(e.Lora, lora) ? e.G : throw new InvalidOperationException("The DoRA scale was not prepared (VulkanModelSiteLora.Prepare).");
+        EnsureScale();
+        if (_scaleY != y.Handle) { _scaleCache!.Reset(); _scaleY = y.Handle; }
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);   // the base rows / logits and the delta are final
+        Span<nint> bufs = stackalloc nint[2] { g.Handle, y.Handle };
+        nint set = _scaleCache!.GetOrCreate(bufs);
+        VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, _scalePipeline!.Pipeline);
+        VulkanApi.vkCmdBindDescriptorSets(cmdBuf, VkPipelineBindPoint.Compute, _scalePipeline.Layout, 0, 1, set, 0, 0);
+        Span<uint> pc = stackalloc uint[4] { (uint)rows, (uint)cols, Mutant == ModelSiteLoraMutant.DoraShiftedG ? 1u : 0u, 0 };
+        fixed (uint* p = pc)
+            VulkanApi.vkCmdPushConstants(cmdBuf, _scalePipeline.Layout, VkShaderStageFlags.Compute, 0, 4 * sizeof(uint), (nint)p);
+        VulkanApi.vkCmdDispatch(cmdBuf, (uint)(((long)rows * cols + 255) / 256), 1, 1);
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        if (site == LoraAdapter.EmbedTokensSite) _doraEmb++; else _doraHead++;
+    }
+
     /// <summary>Drops every cached descriptor set (a buffer a set names was reallocated or freed).</summary>
     public void InvalidateDescriptorCaches()
     {
         foreach (var k in _kernels.Values) k.InvalidateDescriptorCache();
         _gatherCache?.Reset();
+        _scaleCache?.Reset(); _scaleY = 0;
         _seen = default;
     }
 
@@ -178,6 +288,12 @@ internal sealed class VulkanModelSiteLora : IDisposable
             throw new InvalidOperationException($"LoRA adapter '{lora.Source.Name}' embed_tokens factors {w.InputDim}x{w.OutputDim} do not match the embedding table {vocab}x{hiddenSize}.");
         int rows = tokenIds.Length;
         if (rows == 0) return false;
+        if (!DeltaActive(lora, LoraAdapter.EmbedTokensSite))
+        {
+            // scale 0 with a DoRA magnitude: peft still rescales by g = m / ||W0|| (no delta term)
+            ApplyG(cmdBuf, lora, LoraAdapter.EmbedTokensSite, hidden, rows, hiddenSize);
+            return true;
+        }
         EnsureGather();
         long tokBytes = (long)rows * sizeof(int);
         if (_tokens is null || _tokensBytes < tokBytes)
@@ -216,6 +332,7 @@ internal sealed class VulkanModelSiteLora : IDisposable
             Kernel(lora.Format).RecordStageA(cmdBuf, tmp, w.A, hidden, rows, hiddenSize, w.Rank);
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
         }
+        ApplyG(cmdBuf, lora, LoraAdapter.EmbedTokensSite, hidden, rows, hiddenSize);   // DoRA: g (.) (W[t] + s dW[t]) BEFORE the host's embedding scale
         AppliedEmbedding++;
         return true;
     }
@@ -230,6 +347,11 @@ internal sealed class VulkanModelSiteLora : IDisposable
         if (ActiveHead(lora) is not { } w) return false;
         if (w.InputDim != hiddenSize || w.OutputDim != vocab)
             throw new InvalidOperationException($"LoRA adapter '{lora.Source.Name}' lm_head factors {w.InputDim}x{w.OutputDim} do not match the head {hiddenSize}x{vocab}.");
+        if (!DeltaActive(lora, LoraAdapter.LmHeadSite))
+        {
+            ApplyG(cmdBuf, lora, LoraAdapter.LmHeadSite, y, rows, vocab);   // scale 0 + DoRA: logits = g (.) (W h), no delta term
+            return true;
+        }
         var tmp = _tmp;
         if (tmp is null || tmp.Size < (long)rows * w.Rank * sizeof(float))
             throw new InvalidOperationException("The model-site LoRA scratch was not prepared (VulkanModelSiteLora.Prepare) for this many rows.");
@@ -240,6 +362,7 @@ internal sealed class VulkanModelSiteLora : IDisposable
             Kernel(lora.Format).Record(cmdBuf, x, w.B, w.A, y, tmp, seqLen: rows, inputDim: hiddenSize, outputDim: vocab, rank: w.Rank);
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
         }
+        ApplyG(cmdBuf, lora, LoraAdapter.LmHeadSite, y, rows, vocab);   // DoRA: g (.) (W h + s A B h), on the raw logits before any soft-cap
         AppliedHead++;
         return true;
     }
@@ -256,5 +379,10 @@ internal sealed class VulkanModelSiteLora : IDisposable
         _gatherModule?.Dispose();
         _tmp?.Dispose();
         _tokens?.Dispose();
+        foreach (var e in _g.Values) e.G.Dispose();
+        _g.Clear();
+        if (_scalePool != 0) VulkanApi.vkDestroyDescriptorPool(_device.Handle, _scalePool, 0);
+        _scalePipeline?.Dispose();
+        _scaleModule?.Dispose();
     }
 }
