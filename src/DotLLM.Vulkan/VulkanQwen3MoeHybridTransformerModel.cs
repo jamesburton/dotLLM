@@ -4020,10 +4020,6 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     }
 
     /// <summary>
-    /// Quantizes the <paramref name="n"/> activation rows for the multi-column Q8_0 GEMV. The shared scratch may still be read by the
-    /// previous matmul, so a barrier precedes the quantize unless the caller already quantized this input (<paramref name="xqReady"/>).
-    /// </summary>
-    /// <summary>
     /// #2239: Q8_0 GDN alpha / beta GEMVs (1..8 rows) reuse the Q8_1 activation quantised for the qkv / gate GEMVs. On by default;
     /// <c>DOTLLM_VK_GDN_AB_SHAREQ=0</c> restores the per-GEMV quantise.
     /// </summary>
@@ -4032,6 +4028,10 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// <summary>GDN layers whose alpha / beta GEMVs read the shared Q8_1 row (#2239); test evidence that the path ran.</summary>
     internal long GdnAlphaBetaSharedQuantReads { get; private set; }
 
+    /// <summary>
+    /// Quantizes the <paramref name="n"/> activation rows for the multi-column Q8_0 GEMV. The shared scratch may still be read by the
+    /// previous matmul, so a barrier precedes the quantize unless the caller already quantized this input (<paramref name="xqReady"/>).
+    /// </summary>
     private bool SmallRowQ8Prepare(nint cmdBuf, VulkanDevice.Buffer input, int k, int n, bool xqReady)
     {
         if (xqReady) return true;
