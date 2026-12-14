@@ -304,12 +304,15 @@ public sealed class CudaMamba3MimoModelSiteLoraTests : CudaMamba3SisoModelSiteLo
 /// CUDA Olala host (#2332): <c>SyntheticOlalaGguf</c> (hidden 64, BF16 weights, every row block aligned) with the lookup and head tables rewritten to F32 vocabulary-301 tables. The device kernels here are Olala's own
 /// (<c>olala_lora_embed_gather</c>, <c>olala_lora_a_apply_f32y</c>), so the shared <see cref="CudaModelSiteLora.Mutant"/> seam is inert and the host's own <c>CudaOlalaLoraMutant</c> arms run instead.
 /// </summary>
-public sealed unsafe class CudaOlalaModelSiteLoraTests : CudaModelSiteLoraHostSuite
+public unsafe class CudaOlalaModelSiteLoraTests : CudaModelSiteLoraHostSuite
 {
     protected override int Hidden => SyntheticOlalaGguf.Hidden;
     protected override bool SupportsTied => false;   // Olala GGUFs always carry output.weight
     protected override float TableAmp => 0.5f;
-    protected override float RelTol => 3e-2f;        // BF16 residual stream
+    /// <summary>The F32-activation control arm (<c>olala_f32act.ptx</c>) gates the LOGIC at float-rounding level; the shipped BF16 arm is checked by <see cref="Bf16_ShippedArm_IsCloserToTheMergedOracleThanToTheBase"/> (a random 5-layer network amplifies BF16 rounding).</summary>
+    private bool _f32Control = true;
+    private bool F32Control => _f32Control;
+    protected override float RelTol => 3e-3f;
     protected override IEnumerable<string> InertMutants => Enum.GetNames<CudaModelSiteLora.Mutant>();
 
     private static void CopyMeta(GgufWriter w, string key, GgufMetadataValue v)
@@ -382,7 +385,8 @@ public sealed unsafe class CudaOlalaModelSiteLoraTests : CudaModelSiteLoraHostSu
         File.WriteAllBytes(path, Rewrite(SyntheticOlalaGguf.Build(), t));
         Owned.Add(new TempFileDisposer(path));
         var gguf = GgufFile.Open(path);
-        var host = CudaOlalaTransformerModel.LoadFromGguf(gguf, GgufModelConfigExtractor.Extract(gguf.Metadata), 0, ptx);
+        var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        var host = F32Control ? CudaOlalaTransformerModel.LoadF32ActivationControl(gguf, cfg, 0, ptx) : CudaOlalaTransformerModel.LoadFromGguf(gguf, cfg, 0, ptx);
         Owned.Add(gguf); Owned.Add(host);
         return host;
     }
@@ -413,6 +417,23 @@ public sealed unsafe class CudaOlalaModelSiteLoraTests : CudaModelSiteLoraHostSu
             finally { host.LoraMutant = CudaOlalaLoraMutant.None; }
             Console.WriteLine($"CudaOlalaModelSiteLoraTests own mutant {mutant}: deviates {err:E3} (tolerance {tol:E2})");
             Assert.True(err > 20 * tol, $"Olala mutant {mutant} survived: deviates only {err:E2} (tolerance {tol:E2})");
+        }
+    }
+
+    [SkippableFact]
+    public void Bf16_ShippedArm_IsCloserToTheMergedOracleThanToTheBase()
+    {
+        string ptx = Ready();
+        using var kit = new ModelSiteLoraKit(V, Hidden, true, true);
+        float[] emb = ModelSiteLoraKit.RandomTable(V, Hidden, TableAmp, 11), head = ModelSiteLoraKit.RandomTable(V, Hidden, TableAmp, 12);
+        _f32Control = false;
+        {
+            float[] expected = Run(B(ptx, ModelSiteLoraKit.Merge(emb, kit.EmbDelta), ModelSiteLoraKit.Merge(head, kit.HeadDelta)), null);
+            object m = B(ptx, emb, head);
+            float[] baseline = Run(m, null), actual = Run(m, kit.Adapter);
+            float toBase = ModelSiteLoraKit.Worst(expected, baseline), toOracle = ModelSiteLoraKit.Worst(expected, actual);
+            Console.WriteLine($"CudaOlalaModelSiteLoraTests BF16 shipped arm: effect {toBase:E3}, runtime-vs-merged {toOracle:E3}");
+            Assert.True(toOracle < 0.8f * toBase, $"BF16 arm: the adapter run ({toOracle:E3} from the merged oracle) is not closer than the base ({toBase:E3})");
         }
     }
 }
