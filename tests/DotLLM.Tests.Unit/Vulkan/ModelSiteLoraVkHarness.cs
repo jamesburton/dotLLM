@@ -81,9 +81,12 @@ internal static class ModelSiteLoraVkHarness
         var h = build(table, headW);
         using (h.Owner)
         {
-            float[] baseline = h.Run(null), allZero = h.Run(both0), a = h.Run(embZero), b = h.Run(headOnly);
-            Assert.Equal(baseline.Select(BitConverter.SingleToInt32Bits), allZero.Select(BitConverter.SingleToInt32Bits));
-            Assert.Equal(b.Select(BitConverter.SingleToInt32Bits), a.Select(BitConverter.SingleToInt32Bits));
+            float[] baseline = h.Run(null), baseline2 = h.Run(null), allZero = h.Run(both0), a = h.Run(embZero), b = h.Run(headOnly), b2 = h.Run(headOnly);
+            // The floor is the host's own run-to-run difference (0 on a deterministic host: then the arms must be bit-identical; a host with atomics may only promise that floor).
+            float floor = Math.Max(Worst(baseline, baseline2), Worst(b, b2));
+            Console.WriteLine($"scale-zero: run-to-run floor {floor:E3}, allZero vs base {Worst(baseline, allZero):E3}, embZero+head vs head {Worst(a, b):E3}");
+            Assert.True(Worst(baseline, allZero) <= floor, $"every site at scale 0 differs from the base run by {Worst(baseline, allZero):E3} (floor {floor:E3})");
+            Assert.True(Worst(a, b) <= floor, $"a zero-scale embedding site changed the head-only result by {Worst(a, b):E3} (floor {floor:E3})");
             Assert.True(Worst(baseline, b) > 1e-3f, "fixture: the non-zero site must move the logits");
         }
     }
