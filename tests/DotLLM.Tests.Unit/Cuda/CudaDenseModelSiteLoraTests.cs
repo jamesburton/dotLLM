@@ -109,7 +109,7 @@ public sealed unsafe class CudaDenseModelSiteLoraTests : IDisposable
         if (embed)
         {
             var w = adapter.GetLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite)!.Value;
-            int r = adapter.RankFor(in w); float s = adapter.ScaleFor(in w);
+            ILoraAdapter ia = adapter; int r = ia.RankFor(in w); float s = ia.ScaleFor(in w);
             float* A = (float*)w.AHandle, B = (float*)w.BHandle;   // A [hidden, r], B [r, vocab]
             for (int v = 0; v < Vocab; v++)
                 for (int o = 0; o < Hidden; o++)
@@ -121,7 +121,7 @@ public sealed unsafe class CudaDenseModelSiteLoraTests : IDisposable
         if (head)
         {
             var w = adapter.GetLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite)!.Value;
-            int r = adapter.RankFor(in w); float s = adapter.ScaleFor(in w);
+            ILoraAdapter ia = adapter; int r = ia.RankFor(in w); float s = ia.ScaleFor(in w);
             float* A = (float*)w.AHandle, B = (float*)w.BHandle;   // A [vocab, r], B [r, hidden]
             for (int v = 0; v < Vocab; v++)
                 for (int i = 0; i < Hidden; i++)

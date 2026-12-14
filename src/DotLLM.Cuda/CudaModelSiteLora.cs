@@ -189,7 +189,11 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
             throw new InvalidOperationException("Model-site LoRA scratch was not sized (EnsureScratch) before the forward.");
         for (int p = 0; p < passes; p++)
         {
-            if (f16) _kernels.LaunchLoraDeltaF16Act(x, b, a, _tmp, logits, rows, inDim, outDim, rank, scale, stream, CudaKernels.LoraTmpMode.F32);
+            if (f16)
+            {
+                _kernels.LaunchLoraDeltaF16ActReduce(x, b, _tmp, rows, inDim, rank, stream, CudaKernels.LoraTmpMode.F32, factorsBf16: false);
+                _kernels.LaunchLoraDeltaF16ActApply(_tmp, a, logits, rows, outDim, rankA, scale, stream, CudaKernels.LoraTmpMode.F32, factorsBf16: false);   // rankA != rank only under the HeadWrongARank mutant
+            }
             else _kernels.LaunchLoraDeltaF16(x, b, a, _tmp, logits, rows, inDim, outDim, rank, scale, stream, rankA, tmpBf16: false);
             Launches++;
         }
