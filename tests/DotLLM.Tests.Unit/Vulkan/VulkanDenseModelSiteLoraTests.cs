@@ -304,4 +304,37 @@ public sealed unsafe class VulkanDenseModelSiteLoraTests : IDisposable
         Assert.Contains(site, ex.Message, StringComparison.Ordinal);
         Assert.Contains("DoRA", ex.Message, StringComparison.Ordinal);
     }
+
+    /// <summary>
+    /// Gap-4 audit (#2333): a batched forward carrying a per-request adapter. The adapter request takes the per-sequence core (model sites included), the plain request the fused path:
+    /// the first must equal the single-sequence adapter forward and move off the base, the second must stay bit-equal to the base run.
+    /// </summary>
+    [SkippableFact]
+    public void ForwardBatch_PerRequestAdapter_CarriesTheModelSites_AndALoRAFreeRequestIsUntouched()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
+        string path = Write(tied: false, null, null);
+        using var adapter = ToAdapter("sites", 2, 4f, Emb, Head);
+        using var sf = SafetensorsFile.Open(path);
+        using var m = VulkanTransformerModel.LoadFromSafetensors(sf, Config(1f, false), spv);
+        int[] pos = Enumerable.Range(0, Tokens.Length).ToArray();
+        float[] Last(ITensor t) => new ReadOnlySpan<float>((void*)t.DataPointer, Vocab).ToArray();
+        using var kb = m.CreateKvCache(64); using var ka = m.CreateKvCache(64);
+        float[] baseLast, adapterLast;
+        using (var t = ((IModel)m).Forward(Tokens, pos, -1, kb, null)) baseLast = Last(t);
+        using (var t = ((IModel)m).Forward(Tokens, pos, -1, ka, adapter)) adapterLast = Last(t);
+        using var k1 = m.CreateKvCache(64); using var k2 = m.CreateKvCache(64);
+        var plain = new SequenceForwardRequest { TokenIds = Tokens, Positions = pos, KvCache = k1, LastTokenLogitsOnly = true };
+        var lora = new SequenceForwardRequest { TokenIds = Tokens, Positions = pos, KvCache = k2, Adapter = adapter, LastTokenLogitsOnly = true };
+        var outs = ((IModel)m).ForwardBatch([plain, lora], -1);
+        try
+        {
+            float[] gotPlain = Last(outs[0]), gotLora = Last(outs[1]);
+            Console.WriteLine($"ForwardBatch: plain vs base {Worst(gotPlain, baseLast):E3}, adapter vs single {Worst(gotLora, adapterLast):E3}, adapter effect {Worst(adapterLast, baseLast):E3}");
+            Assert.True(Worst(adapterLast, baseLast) > 5e-2f, "fixture too weak");
+            Assert.True(Worst(gotPlain, baseLast) <= 1e-5f, "the adapter leaked into the LoRA-free request");
+            Assert.True(Worst(gotLora, adapterLast) <= 1e-5f, "ForwardBatch dropped or changed the per-request model-site adapter");
+        }
+        finally { foreach (var o in outs) o.Dispose(); }
+    }
 }
