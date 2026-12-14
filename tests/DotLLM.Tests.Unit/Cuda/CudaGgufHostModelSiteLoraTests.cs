@@ -1,3 +1,5 @@
+using DotLLM.Models.SafeTensors;
+using DotLLM.Tests.Unit.Models.SafeTensors;
 using DotLLM.Tests.Unit.Models.Architectures;
 using DotLLM.Tests.Unit.Models.Qwen4Exp;
 using Xunit;
@@ -218,4 +220,78 @@ public sealed unsafe class CudaNemotronHModelSiteLoraTests : CudaModelSiteLoraHo
         using var r = ((IModel)m).Forward([3, 300, 7, 299, 1, 4, 9], Enumerable.Range(0, 7).ToArray(), -1, null, adapter);
         return new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray();
     }
+}
+
+/// <summary>CUDA Mamba-3 host (#2344, #2332), SISO shape (hidden 7): the fixture checkpoint written with vocabulary-301 tables (the CPU suite swaps handles after loading; the CUDA loader reads the file itself). The head always reads a separate tensor, so no tied case.</summary>
+public unsafe class CudaMamba3SisoModelSiteLoraTests : CudaModelSiteLoraHostSuite
+{
+    protected virtual bool Mimo => false;
+    protected override int Hidden => Mamba3LoraFixture.S(Mimo).Hidden;
+    protected override bool SupportsTied => false;
+    protected override float TableAmp => 0.5f;
+
+    private static void Ramp(SafetensorsFixtureBuilder b, string name, int[] shape, float amp, int seed)
+    {
+        long n = 1; foreach (int d in shape) n *= d;
+        var v = new float[n];
+        for (long i = 0; i < n; i++) v[i] = amp * MathF.Cos(0.61803398875f * (i + 1) + seed * 0.37f);
+        b.AddFloat32(name, shape, v);
+    }
+
+    /// <summary>The fixture's checkpoint with the lookup table and head replaced (same layer tensors, same ramps as <see cref="Mamba3LoraFixture.WriteFixture"/>).</summary>
+    private static void Write(Mamba3LoraFixture.Shape s, string path, SiteTables t)
+    {
+        var b = new SafetensorsFixtureBuilder();
+        int r = s.Mimo ? s.MimoRank : 1;
+        b.AddFloat32(Mamba3TensorMapping.TokenEmbedding, [t.Vocab, s.Hidden], t.Emb);
+        Ramp(b, Mamba3TensorMapping.FinalNorm, [s.Hidden], 0.5f, 1);
+        b.AddFloat32(Mamba3TensorMapping.LmHead, [t.Vocab, s.Hidden], t.Head ?? t.Emb);
+        for (int i = 0; i < Mamba3LoraFixture.Layers; i++)
+        {
+            int sb = 10 * (i + 1);
+            Ramp(b, Mamba3TensorMapping.LayerNorm(i), [s.Hidden], 0.5f, sb);
+            Ramp(b, Mamba3TensorMapping.InProj(i), [s.InProj, s.Hidden], 0.1f, sb + 1);
+            Ramp(b, Mamba3TensorMapping.OutProj(i), [s.Hidden, s.DInner], 1.0f, sb + 2);
+            Ramp(b, Mamba3TensorMapping.BNorm(i), [s.State], 0.5f, sb + 3);
+            Ramp(b, Mamba3TensorMapping.CNorm(i), [s.State], 0.5f, sb + 4);
+            Ramp(b, Mamba3TensorMapping.BBias(i), [s.Heads, r, s.State], 0.02f, sb + 5);
+            Ramp(b, Mamba3TensorMapping.CBias(i), [s.Heads, r, s.State], 0.02f, sb + 6);
+            Ramp(b, Mamba3TensorMapping.D(i), [s.Heads], 0.1f, sb + 7);
+            Ramp(b, Mamba3TensorMapping.DtBias(i), [s.Heads], 0.02f, sb + 8);
+            if (s.Mimo)
+            {
+                Ramp(b, Mamba3TensorMapping.MimoX(i), [s.Heads, s.MimoRank, s.HeadDim], 1.0f, sb + 9);
+                Ramp(b, Mamba3TensorMapping.MimoZ(i), [s.Heads, s.MimoRank, s.HeadDim], 1.0f, sb + 10);
+                Ramp(b, Mamba3TensorMapping.MimoO(i), [s.Heads, s.MimoRank, s.HeadDim], 1.0f, sb + 11);
+            }
+        }
+        b.WriteTo(path);
+    }
+
+    protected override object Build(SiteTables t, string ptx)
+    {
+        var s = Mamba3LoraFixture.S(Mimo);
+        string path = Path.Combine(Path.GetTempPath(), $"dotllm-cuda-m3site-{Environment.ProcessId}-{Guid.NewGuid():N}.safetensors");
+        Write(s, path, t);
+        Owned.Add(new TempFileDisposer(path));
+        var sf = SafetensorsFile.Open(path);
+        Owned.Add(sf);
+        var m = CudaMamba3TransformerModel.LoadFromSafetensors(sf, Mamba3LoraFixture.Config(s) with { VocabSize = t.Vocab }, 0, ptx);
+        Owned.Add(m);
+        return m;
+    }
+
+    protected override float[] Run(object model, ILoraAdapter? adapter)
+    {
+        var m = (CudaMamba3TransformerModel)model;
+        int[] prompt = [3, 300, 7, 2, 299, 1, 4];
+        using var r = ((IModel)m).Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, null, adapter);
+        return new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray();
+    }
+}
+
+/// <summary>CUDA Mamba-3 host, MIMO shape (hidden 6).</summary>
+public sealed class CudaMamba3MimoModelSiteLoraTests : CudaMamba3SisoModelSiteLoraTests
+{
+    protected override bool Mimo => true;
 }
