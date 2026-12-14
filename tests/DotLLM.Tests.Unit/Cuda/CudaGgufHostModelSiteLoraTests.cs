@@ -1,3 +1,4 @@
+using DotLLM.Tests.Unit.Models.Architectures;
 using DotLLM.Tests.Unit.Models.Qwen4Exp;
 using Xunit;
 using DotLLM.Core.Lora;
@@ -175,6 +176,46 @@ public sealed unsafe class CudaQwen4ExpModelSiteLoraTests : CudaModelSiteLoraHos
         m.ResetSequenceState();
         using var kv = m.CreateKvCache(Fx.Int("seq_len") + 8);
         using var r = ((IModel)m).Forward([1, 20, 7, 99, 4], [0, 1, 2, 3, 4], -1, kv, adapter);
+        return new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray();
+    }
+}
+
+/// <summary>CUDA Nemotron-H host (#2332): the 8-layer SSM / attention / FFN / MoE fixture of the GPU LoRA suites, vocabulary 301. The embedding delta joins on the host rows; the head on the device logits.</summary>
+public sealed unsafe class CudaNemotronHModelSiteLoraTests : CudaModelSiteLoraHostSuite
+{
+    protected override int Hidden => NemotronHLoraGpuFixture.Hidden;
+    protected override float TableAmp => 0.45f;
+    protected override bool EmbeddingOnHost => true;
+
+    private sealed class Pins(List<nint> ptrs) : IDisposable { public void Dispose() { foreach (nint p in ptrs) System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)p); } }
+
+    private static nint Pin(List<nint> ptrs, float[] data)
+    {
+        nint p = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)(data.Length * 4), 64);
+        data.CopyTo(new Span<float>((void*)p, data.Length));
+        ptrs.Add(p);
+        return p;
+    }
+
+    protected override object Build(SiteTables t, string ptx)
+    {
+        var fx = new NemotronHLoraGpuFixture();
+        Owned.Add(fx);
+        var ptrs = new List<nint>();
+        Owned.Add(new Pins(ptrs));
+        nint emb = Pin(ptrs, t.Emb), head = t.Head is null ? emb : Pin(ptrs, t.Head);
+        var m = CudaNemotronHTransformerModel.BuildFromPrebuiltWeights(fx.Config with { VocabSize = t.Vocab }, fx.Layers, fx.OutNorm, head, QuantizationType.F32, t.Vocab, Hidden, emb, QuantizationType.F32,
+            deviceId: 0, ptx, new DotLLM.Core.Moe.MoeOffloadOptions { Mode = DotLLM.Core.Moe.MoeOffloadMode.Off });
+        Owned.Add(m);
+        m.LoraTmpBf16Override = false;
+        return m;
+    }
+
+    protected override float[] Run(object model, ILoraAdapter? adapter)
+    {
+        var m = (CudaNemotronHTransformerModel)model;
+        ((IModel)m).ResetSequenceState();
+        using var r = ((IModel)m).Forward([3, 300, 7, 299, 1, 4, 9], Enumerable.Range(0, 7).ToArray(), -1, null, adapter);
         return new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray();
     }
 }
