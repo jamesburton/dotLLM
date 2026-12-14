@@ -44,7 +44,7 @@ public static class Mamba3Lora
     /// <param name="hidden">Hidden size (read when <paramref name="modelSites"/> is set).</param>
     public static void Validate(ILoraAdapter adapter, string modelName, int numLayers, Func<string, (int In, int Out)> siteShape, ModelSiteSupport? modelSites = null, int vocab = 0, int hidden = 0)
     {
-        LoraDora.RequireNone(adapter, modelName);   // no Mamba-3 host applies the DoRA per-output scale (#2171)
+        LoraDora.RequireNoLayerSiteDora(adapter, modelName, modelSites);   // no Mamba-3 host applies the DoRA per-output scale (#2171)
         var entries = adapter.EnumerateWeights()
             ?? throw new LoraNotSupportedException($"{modelName} needs an enumerable LoRA adapter so every target can be validated before compute.");
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");

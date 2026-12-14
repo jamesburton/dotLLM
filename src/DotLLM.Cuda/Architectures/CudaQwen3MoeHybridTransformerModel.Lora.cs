@@ -138,7 +138,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             // Qwen3.5 hosts admit a site they have no hook for), so a qwen4exp trunk stops here after confirming the device layers really hold the MoE sites it admitted.
             // An Edge0 skeleton loads on this host (#2183): its routed-expert / router sites are refused by name (#2260), and every MoE layer runs through the Edge0 pack, which has no hook for the shared expert either.
             if (_edge0 is not null) RequireNoEdge0MoeSites(adapter);
-            LoraDora.RequireNoLayerDora(adapter, nameof(CudaQwen3MoeHybridTransformerModel));   // layer-level / head-mixer DoRA stays refused (#2375); embed_tokens + lm_head apply it (#2333)
+            LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaQwen3MoeHybridTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // layer-level / head-mixer DoRA stays refused (#2375); embed_tokens + lm_head apply it (#2333)
             Qwen4ExpLoraContext.RequireAcceptable(new CudaDoraFreeLayerView(adapter), Config, _edge0 is null ? null : static _ => true, nameof(CudaQwen3MoeHybridTransformerModel), ModelSiteSupport.BothWithDora);   // #2332: embedding + LM head applied (DoRA too, #2333)
             if (adapter.EnumerateWeights() is { } entries)
                 foreach (var (layer, proj, _, _) in entries)
@@ -148,7 +148,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             _validatedAdapter = adapter;
             return;
         }
-        DotLLM.Core.Lora.LoraDora.RequireNoLayerDora(adapter, nameof(CudaQwen3MoeHybridTransformerModel));   // #2171; the two model sites apply DoRA (#2333), layer sites stay refused (#2375)
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaQwen3MoeHybridTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171; the two model sites apply DoRA (#2333), layer sites stay refused (#2375)
         LoraModelSites.Require(adapter, nameof(CudaQwen3MoeHybridTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);   // #2332
         Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(CudaQwen3MoeHybridTransformerModel), modelSitesApplied: true);
         if (_edge0 is not null) RequireNoEdge0MoeSites(adapter);   // #2183 / #2260: routed-expert and router sites have no hook on an Edge0 layer

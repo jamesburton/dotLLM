@@ -178,7 +178,7 @@ internal sealed unsafe class Qwen4ExpLoraContext(ComputeThreadPool? pool)
     /// </remarks>
     public static void RequireAcceptable(ILoraAdapter adapter, ModelConfig config, Func<int, bool>? isEdge0MoeLayer = null, string host = "qwen4exp", ModelSiteSupport? modelSites = null)
     {
-        LoraDora.RequireNone(adapter, host);   // #2171
+        LoraDora.RequireNoLayerSiteDora(adapter, host, modelSites);   // #2171
         // The embedding / LM-head sites (#2334): a host that applies them passes its ModelSiteSupport; every other host keeps refusing them (no silent drop).
         if (modelSites is { } ms) LoraModelSites.Require(adapter, host, config.VocabSize, config.HiddenSize, ms);
         try { Validate(adapter, config, modelSites is not null); }

@@ -22,6 +22,14 @@ namespace DotLLM.Vulkan;
 /// </summary>
 public sealed partial class VulkanMamba3TransformerModel
 {
+    /// <summary>The largest rank over the adapter's entries (layer and model sites): sizes the stage-1 tmp of a batched admission (#2333).</summary>
+    private static int MaxSiteRank(ILoraAdapter a)
+    {
+        int r = a.Rank;
+        if (a.EnumerateWeights() is { } e) foreach (var (_, _, _, w) in e) r = Math.Max(r, a.RankFor(in w));
+        return r;
+    }
+
     private string? _spvDir;
     private VulkanLoraAdapter.FactorFormat? _loraDefaultFormat;
     private VulkanLoraAdapterCache? _loraCache;
@@ -69,13 +77,14 @@ public sealed partial class VulkanMamba3TransformerModel
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        LoraDora.RequireNone(adapter, nameof(VulkanMamba3TransformerModel));   // DoRA is not additive: refused by name, first, before any field is read (#2171)
+        LoraModelSites.Require(adapter, nameof(VulkanMamba3TransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2344: a DoRA magnitude on a model site is refused by site name
+        LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanMamba3TransformerModel), VulkanModelSiteSupport.BothDora);   // DoRA is not additive: refused by name, first, before any field is read (#2171)
         if (ReferenceEquals(adapter, _loraValidated)) return;
         Mamba3Lora.Validate(adapter, nameof(VulkanMamba3TransformerModel), Config.NumLayers, proj =>
         {
             ref readonly var lw = ref _weights.Layers[0];
             return proj == "in_proj" ? (lw.InProjInputDim, lw.InProjOutputDim) : (lw.OutProjInputDim, lw.OutProjOutputDim);
-        });
+        }, VulkanModelSiteSupport.BothDora, Config.VocabSize, Config.HiddenSize);
         _loraValidated = adapter;
     }
 
@@ -106,7 +115,7 @@ public sealed partial class VulkanMamba3TransformerModel
         LoraKernel(vk.Format);
         LastLoraDeviceBytes = vk.DeviceBytes;
         bool changed = _loraCache.Epoch != before;
-        long neededBytes = (long)tokenIds.Length * vk.Rank * (Bf16TmpUsable(vk.Format) ? sizeof(ushort) : sizeof(float));
+        long neededBytes = (long)tokenIds.Length * Math.Max(vk.Rank, vk.MaxLayerSiteRank) * (Bf16TmpUsable(vk.Format) ? sizeof(ushort) : sizeof(float));
         if (_loraTmp is null || _loraTmpBytes < neededBytes)
         {
             // Admitted and allocated before the old tmp is released (#2140): a refusal or a failed allocation leaves the old, still valid tmp in place.
@@ -117,6 +126,7 @@ public sealed partial class VulkanMamba3TransformerModel
             _loraTmpBytes = neededBytes;
             changed = true;
         }
+        if (VulkanModelSiteLora.AnyActive(vk)) ModelSite.Prepare(vk, tokenIds.Length);   // #2344: the model sites' own F32 tmp, before anything is recorded
         if (changed) { InvalidateKernelCaches(); foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = null; }   // a recycled buffer handle must not bind a stale set
         if (!ReferenceEquals(_loraCachesFor, adapter)) { foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = adapter; }
         if (!ReferenceEquals(_zeroScaleSitesFor, adapter))
@@ -167,7 +177,7 @@ public sealed partial class VulkanMamba3TransformerModel
         var fmt = FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment());
         long tmp = 0;
         foreach (var r in requests)
-            if (Effective(r.Adapter) is { } a) tmp = Math.Max(tmp, (long)r.TokenIds.Length * a.Rank * (Bf16TmpUsable(fmt) ? sizeof(ushort) : sizeof(float)));
+            if (Effective(r.Adapter) is { } a) tmp = Math.Max(tmp, (long)r.TokenIds.Length * MaxSiteRank(a) * (Bf16TmpUsable(fmt) ? sizeof(ushort) : sizeof(float)));
         VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), fmt, LoraSiteContract, scratchBytes: Math.Max(0, tmp - _loraTmpBytes));
     }
 
@@ -178,7 +188,7 @@ public sealed partial class VulkanMamba3TransformerModel
     internal static bool IsVulkanLoraSiteName(string proj) => Mamba3Lora.IsSite(proj);
 
     /// <summary>This host's uploader contract (#2215): every admitted site is staged as its own pair; nothing is packed or applied elsewhere.</summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanMamba3TransformerModel));
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanMamba3TransformerModel), ModelSiteDora: true);
 
     /// <summary>
     /// Defence in depth over the #2215 uploader contract: every admitted site must have staged device factors before the forward records anything, so a site the
@@ -213,8 +223,24 @@ public sealed partial class VulkanMamba3TransformerModel
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
     }
 
+    private VulkanModelSiteLora? _modelSite;
+
+    /// <summary>The embedding / LM-head LoRA helper (#2344), created on first use.</summary>
+    private VulkanModelSiteLora ModelSite => _modelSite ??= new VulkanModelSiteLora(_device, _spvDir ?? throw new InvalidOperationException("Vulkan Mamba-3 was built without a SPIR-V directory."))
+    {
+        // DoRA's g is computed from the host-readable base tables (#2333 phase 2); a tied head reads the embedding table (the loader gives the head that pointer).
+        TableProvider = embedding => embedding ? _weights.SiteEmbedTable : _weights.SiteHeadTable,
+    };
+
+    /// <summary>Test seam: the model-site mutant of this host's helper.</summary>
+    internal ModelSiteLoraMutant ModelSiteMutant { get => ModelSite.Mutant; set => ModelSite.Mutant = value; }
+
+    /// <summary>Embedding / head delta chains recorded (proof hooks).</summary>
+    internal (long Embedding, long Head) ModelSiteApplied => (_modelSite?.AppliedEmbedding ?? 0, _modelSite?.AppliedHead ?? 0);
+
     private void DisposeLora()
     {
+        _modelSite?.Dispose();
         foreach (var k in _loraKernels) k?.Dispose();
         _loraTmp?.Dispose();
         _loraCache?.Dispose();

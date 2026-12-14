@@ -168,7 +168,7 @@ public static class Inkling2Lora
     /// <param name="modelSites">What the host applies of the embedding / LM-head sites (#2334); null = neither, and such an entry is refused.</param>
     public static void Validate(ILoraAdapter adapter, ModelConfig config, string modelName, ModelSiteSupport? modelSites = null)
     {
-        LoraDora.RequireNone(adapter, modelName);   // first: DoRA is not additive, and nothing below (Config included) may run for one
+        LoraDora.RequireNoLayerSiteDora(adapter, modelName, modelSites);   // first: DoRA is not additive, and nothing below (Config included) may run for one
         var entries = adapter.EnumerateWeights()
             ?? throw new LoraNotSupportedException($"{modelName} needs an enumerable LoRA adapter so every target can be validated before compute.");
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");

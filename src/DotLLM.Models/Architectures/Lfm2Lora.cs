@@ -17,7 +17,7 @@ internal static class Lfm2Lora
     public static void Validate(ILoraAdapter adapter, ModelConfig config, bool allowRoutedExperts = true, string host = nameof(Lfm2MoeTransformerModel), ModelSiteSupport? modelSites = null)
     {
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, host);   // #2171
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, host, modelSites);   // #2171
         var entries = adapter.EnumerateWeights()
             ?? throw new LoraNotSupportedException("LFM2 LoRA requires an enumerable adapter so every target can be validated before state changes.");
         if (modelSites is { } ms) LoraModelSites.Require(adapter, host, config.VocabSize, config.HiddenSize, ms);

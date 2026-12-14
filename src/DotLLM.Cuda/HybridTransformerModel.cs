@@ -553,7 +553,7 @@ public sealed unsafe class HybridTransformerModel : IModel
         if (adapter is null)
             return Forward(tokenIds, positions, deviceId, kvCache); // byte-equivalent
         // Validated BEFORE the zero-scale shortcut (#2131 review): an adapter this model cannot run is refused at weight 0 too, never silently accepted.
-        DotLLM.Core.Lora.LoraDora.RequireNoLayerDora(adapter, nameof(HybridTransformerModel));   // layer-site DoRA stays refused (#2375); the two model sites apply it (#2333)
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(HybridTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // layer-site DoRA stays refused (#2375); the two model sites apply it (#2333)
         if (!adapter.IsCompatible(Config))
             throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' is not compatible with the loaded model (layer count, hidden size, or per-projection dimensions mismatch).");
         if (LoraScale.IsZero(adapter))

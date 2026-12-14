@@ -275,7 +275,7 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
     /// <remarks>Read-only and cached per adapter (a decode step pays one table lookup): sites, shapes, region and rank on both stages' windows.</remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        DotLLM.Core.Lora.LoraDora.RequireNoLayerDora(adapter, nameof(CudaPipelineTransformerModel));   // #2171: first, so it names a layer-level DoRA before anything reads the model (#2375); the model sites apply it (#2333)
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaPipelineTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171: first, so it names a layer-level DoRA before anything reads the model (#2375); the model sites apply it (#2333)
         DrainReleasedLoraAdapters();   // #2143: adapters the registry released since (LoraAdapterLifetime); queues the frees only, so any thread
         if (LoraWindows.IsAdmitted(adapter)) return;   // the decode hot path: one table lookup
         LoraWindows.Admit(adapter, w =>

@@ -218,7 +218,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        LoraDora.RequireNoLayerDora(adapter, nameof(CudaNemotronHTransformerModel));   // #2171: first, so even an unbuilt host refuses a layer-level DoRA by name (#2375); the two model sites apply it (#2333)
+        LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaNemotronHTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171: first, so even an unbuilt host refuses a layer-level DoRA by name (#2375); the two model sites apply it (#2333)
         if (ReferenceEquals(adapter, _nemLoraValidated)) return;
         // #2332: the embedding / LM-head sites are admitted once by LoraModelSites.Require (embedding applied on the host rows, head by CudaModelSiteLora); the per-layer contract sees the layer sites only.
         LoraModelSites.Require(adapter, nameof(CudaNemotronHTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);

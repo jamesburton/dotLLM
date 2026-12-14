@@ -176,7 +176,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     private void ValidateLoraAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        DotLLM.Core.Lora.LoraDora.RequireNoLayerDora(adapter, nameof(CudaQwen3HybridDenseTransformerModel));   // #2171; layer-site DoRA stays refused (#2375), the two model sites apply it (#2333)
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaQwen3HybridDenseTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171; layer-site DoRA stays refused (#2375), the two model sites apply it (#2333)
         var entries = adapter.EnumerateWeights()
             ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites; the Qwen3.5 hybrid validates every site before compute.");
         var kinds = _layout.LayerKind;

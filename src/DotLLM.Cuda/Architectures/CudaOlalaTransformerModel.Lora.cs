@@ -121,7 +121,7 @@ public sealed unsafe partial class CudaOlalaTransformerModel
         ArgumentNullException.ThrowIfNull(adapter);
         if (ReferenceEquals(adapter, _loraValidated)) return;
         // #2332: the embedding / LM-head sites are admitted once by LoraModelSites.Require and applied below; the per-layer contract sees the layer sites only.
-        LoraDora.RequireNoLayerDora(adapter, nameof(CudaOlalaTransformerModel));   // a layer-level magnitude stays refused by name (#2375); embed_tokens + lm_head apply DoRA (#2333)
+        LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaOlalaTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // a layer-level magnitude stays refused by name (#2375); embed_tokens + lm_head apply DoRA (#2333)
         LoraModelSites.Require(adapter, nameof(CudaOlalaTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);
         OlalaLoraSites.Validate(new CudaDoraFreeLayerView(new LayerWindowLoraAdapter(adapter, 0, Config.NumLayers)), nameof(CudaOlalaTransformerModel), Config);
         _loraValidated = adapter;

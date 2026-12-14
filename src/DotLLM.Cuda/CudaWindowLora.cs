@@ -201,7 +201,7 @@ internal sealed unsafe class CudaWindowLora : IDisposable
     {
         if (vocab > 0 && hidden > 0)
             LoraModelSites.Require(window, nameof(CudaWindowLora), vocab, hidden, ModelSiteSupport.BothWithDora);   // #2332: shapes, F16-stageable dtypes; DoRA g at the two sites (#2333)
-        DotLLM.Core.Lora.LoraDora.RequireNoLayerDora(window, nameof(CudaWindowLora));   // #2171: the window forwards HasDora; the delta kernels have no per-output scale
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(window, nameof(CudaWindowLora), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171: the window forwards HasDora; the delta kernels have no per-output scale
         var entries = window.EnumerateWeights()
             ?? throw new LoraNotSupportedException($"LoRA adapter '{window.Name}' cannot enumerate its sites; the layer window validates every site before compute.");
         foreach (var (layer, proj, region, w) in entries)

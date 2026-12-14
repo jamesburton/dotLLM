@@ -6,7 +6,7 @@ namespace DotLLM.Cuda;
 
 /// <summary>
 /// A view of an adapter that reports <see cref="HasDora"/> = false, for the shared per-layer validators (<c>Lfm2Lora</c>, <c>Lfm3LoraSites</c>, <c>OlalaLoraSites</c>, ...) that refuse DoRA adapter-wide. Used by a CUDA host
-/// ONLY after its own <see cref="LoraDora.RequireNoLayerDora"/> has proved that no layer-level entry carries a magnitude, so the only magnitudes left are the two model-level ones the host applies
+/// ONLY after its own <see cref="LoraDora.RequireNoLayerSiteDora"/> has proved that no layer-level entry carries a magnitude, so the only magnitudes left are the two model-level ones the host applies
 /// itself (#2333); the layer validators never see those entries.
 /// </summary>
 /// <param name="inner">The adapter (or window of it).</param>
