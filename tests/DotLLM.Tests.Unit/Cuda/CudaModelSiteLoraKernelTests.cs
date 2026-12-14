@@ -238,17 +238,18 @@ public sealed unsafe class CudaModelSiteLoraKernelTests
 
     /// <summary>Every mutant of the applier must move the result away from the CPU reference (the controls that prove the parity tests above can fail).</summary>
     [SkippableTheory]
-    [InlineData(CudaModelSiteLora.Mutant.DropEmbedding, true)]
-    [InlineData(CudaModelSiteLora.Mutant.EmbeddingWrongToken, true)]
-    [InlineData(CudaModelSiteLora.Mutant.EmbeddingRowMajor, true)]
-    [InlineData(CudaModelSiteLora.Mutant.ScaleIgnored, true)]
-    [InlineData(CudaModelSiteLora.Mutant.ApplyTwice, true)]
-    [InlineData(CudaModelSiteLora.Mutant.DropHead, false)]
-    [InlineData(CudaModelSiteLora.Mutant.HeadWrongARank, false)]
-    [InlineData(CudaModelSiteLora.Mutant.ScaleIgnored, false)]
-    [InlineData(CudaModelSiteLora.Mutant.ApplyTwice, false)]
-    public void Mutants_AreCaught(CudaModelSiteLora.Mutant mutant, bool embedding)
+    [InlineData("DropEmbedding", true)]
+    [InlineData("EmbeddingWrongToken", true)]
+    [InlineData("EmbeddingRowMajor", true)]
+    [InlineData("ScaleIgnored", true)]
+    [InlineData("ApplyTwice", true)]
+    [InlineData("DropHead", false)]
+    [InlineData("HeadWrongARank", false)]
+    [InlineData("ScaleIgnored", false)]
+    [InlineData("ApplyTwice", false)]
+    public void Mutants_AreCaught(string mutantName, bool embedding)
     {
+        var mutant = Enum.Parse<CudaModelSiteLora.Mutant>(mutantName);
         using var rig = NewRig(); Skip.If(rig is null, "No CUDA GPU / lora_embed_gather.ptx");
         using var adapter = ModelSiteLoraFixture.Build("m", Vocab, Hidden, embed: true, head: true);
         var w = CudaModelSiteLora.StageSites(adapter)!;
