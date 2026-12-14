@@ -1008,6 +1008,9 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
     public ITensor ForwardHidden(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, ILoraAdapter? adapter)
     {
         if (adapter is null) return ForwardHidden(tokenIds, positions, deviceId);
+        // The embedding forward returns the final-normed hidden rows and never reaches the LM head: an adapter with a head site would lose it silently (#2334).
+        if (LoraModelSites.Head(adapter) is not null)
+            throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' adapts 'lm_head', but the embedding forward (ForwardHidden) returns the hidden rows before the LM head, so that site has no effect there; the adapter is refused rather than half applied.");
         ValidateAdapterForModel(adapter);
         LoraStage2.PrewarmAdapter(LoraAdapter.AsConcrete(adapter));
         _currentAdapter = adapter;
@@ -4326,23 +4329,13 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
         {
             List<string>? bad = null;
             var spellings = new HashSet<(int Layer, string Kind, bool Plural)>();
+            // Model-level sites (#2173, #2334): applied by EmbeddingLookup / RunLmHead and admitted through the shared check (shape, rank, unknown names, a DoRA magnitude this host
+            // does not apply). A bidirectional embedding tower (EmbeddingGemma) has no LM head: its head site is refused by name. DiffusionGemma self-conditioning needs no refusal: its soft
+            // embed reads embed_tokens.weight directly, which peft's wrapper returns UNADAPTED (BaseTunerLayer.weight -> base_layer.weight), so the base-table read IS the peft semantic.
+            LoraModelSites.Require(adapter, nameof(TransformerModel), Config.VocabSize, Config.HiddenSize, new ModelSiteSupport(Embedding: true, Head: !Config.BidirectionalAttention));
             foreach (var (layer, proj, _, w) in entries)
             {
-                if (layer == LoraAdapter.ModelLayerIndex)
-                {
-                    // Model-level sites (#2173): applied by EmbeddingLookup / RunLmHead. Refused by name where this model would read the base table unadapted.
-                    string? modelWhy = proj switch
-                    {
-                        LoraAdapter.EmbedTokensSite => _weights.SelfCond is not null
-                            ? "DiffusionGemma self-conditioning soft-embeds from the table directly and has no embedding-LoRA hook"
-                            : w.HasMagnitude ? "a DoRA magnitude on the embedding has no hook (it would run as plain LoRA)"
-                            : w.WeightDType == LoraWeightDType.Q8_0 ? "Q8_0 factors are not read per token" : null,
-                        LoraAdapter.LmHeadSite => null,
-                        _ => "unknown model-level site",
-                    };
-                    if (modelWhy is not null) (bad ??= []).Add($"'{proj}' ({modelWhy})");
-                    continue;
-                }
+                if (LoraModelSites.IsModelSiteEntry(layer)) continue;
                 if (proj.StartsWith("mlp.shared_expert.", StringComparison.Ordinal)) spellings.Add((layer, proj[(proj.LastIndexOf('.') + 1)..], false));
                 else if (proj.StartsWith("mlp.shared_experts.", StringComparison.Ordinal)) spellings.Add((layer, proj[(proj.LastIndexOf('.') + 1)..], true));
                 bool known = proj is "q_proj" or "k_proj" or "v_proj" or "o_proj" or "gate_proj" or "up_proj" or "down_proj"
