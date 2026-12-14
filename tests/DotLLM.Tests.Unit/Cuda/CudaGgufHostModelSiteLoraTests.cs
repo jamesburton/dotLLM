@@ -1,3 +1,4 @@
+using DotLLM.Engine.KvCache;
 using DotLLM.Cpu.Kernels;
 using DotLLM.Core.Tensors;
 using DotLLM.Models.Architectures;
@@ -435,5 +436,52 @@ public unsafe class CudaOlalaModelSiteLoraTests : CudaModelSiteLoraHostSuite
             Console.WriteLine($"CudaOlalaModelSiteLoraTests BF16 shipped arm: effect {toBase:E3}, runtime-vs-merged {toOracle:E3}");
             Assert.True(toOracle < 0.8f * toBase, $"BF16 arm: the adapter run ({toOracle:E3} from the merged oracle) is not closer than the base ({toBase:E3})");
         }
+    }
+}
+
+/// <summary>CUDA Qwen3.5 / 3.6 MoE hybrid host (#2332): the CPU suite's fixture (hidden 32, 4 layers, 5 experts) with vocabulary-301 tables; the head reads a separate pointer (or the lookup table's when tied).</summary>
+public sealed unsafe class CudaQwen3MoeHybridModelSiteLoraTests : CudaModelSiteLoraHostSuite
+{
+    protected override int Hidden => Qwen3MoeHybridLoraFixture.Hidden;
+    protected override float TableAmp => 0.2f;
+
+    private sealed class Pins(List<nint> ptrs) : IDisposable { public void Dispose() { foreach (nint p in ptrs) System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)p); } }
+
+    private static nint Pin(List<nint> ptrs, float[] data)
+    {
+        nint p = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)(data.Length * 4), 64);
+        data.CopyTo(new Span<float>((void*)p, data.Length));
+        ptrs.Add(p);
+        return p;
+    }
+
+    private sealed class Holder(CudaQwen3MoeHybridTransformerModel model, ModelConfig cfg) : IDisposable
+    {
+        public CudaQwen3MoeHybridTransformerModel Model { get; } = model;
+        public ModelConfig Config { get; } = cfg;
+        public void Dispose() => Model.Dispose();
+    }
+
+    protected override object Build(SiteTables t, string ptx)
+    {
+        var fx = Qwen3MoeHybridLoraFixture.Build(5);
+        Owned.Add(fx);
+        var ptrs = new List<nint>();
+        Owned.Add(new Pins(ptrs));
+        nint emb = Pin(ptrs, t.Emb), head = t.Head is null ? emb : Pin(ptrs, t.Head);
+        var cfg = fx.Config with { VocabSize = t.Vocab };
+        var m = CudaQwen3MoeHybridTransformerModel.BuildFromPrebuiltWeights(cfg, fx.Layers, fx.OutputNormWeight, emb, QuantizationType.F32, head, QuantizationType.F32, t.Vocab, Hidden, 0, ptx);
+        m.LoraTmpBf16Override = false;
+        return new Holder(m, cfg);
+    }
+
+    protected override float[] Run(object model, ILoraAdapter? adapter)
+    {
+        var h = (Holder)model;
+        h.Model.ResetSequenceState();   // the GDN recurrent state belongs to the model, not the KV cache
+        int[] tokens = [7, 300, 0, 150, 7, 299];
+        using var kv = new SimpleKvCache(h.Model.AttentionLayerCount, h.Config.NumKvHeads, h.Config.HeadDim, h.Config.MaxSequenceLength);
+        using var r = ((IModel)h.Model).Forward(tokens, Enumerable.Range(0, tokens.Length).ToArray(), -1, kv, adapter);
+        return new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray();
     }
 }
