@@ -531,6 +531,7 @@ public sealed unsafe class CudaHybridTransformerModelSiteLoraTests : CudaModelSi
     private const int Hid = 32, Heads = 2, KvHeads = 1, HeadDim = 16, Inter = 32, Layers = 4, MaxSeq = 16;
     protected override int Hidden => Hid;
     protected override bool HeadOnHost => true;
+    protected override float RelTol => 3e-3f;   // measured runtime-vs-merged 1.2e-3 (the F16 hidden-state stream); the head-scale mutant deviates 0.23
     protected override float TableAmp => 0.2f;
 
     private sealed class Fixture : IDisposable
