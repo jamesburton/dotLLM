@@ -83,14 +83,16 @@ public sealed class F16RoundingProbeTests : IDisposable
     }
 
     /// <summary>Per path: counts of inputs matching RNE / RTZ / neither, split into normal / subnormal / overflow range.</summary>
-    private (string Verdict, int Neither) Classify(string name, ushort[] got, uint[] bits, int[] sep)
+    private (string Verdict, int Neither) Classify(string name, ushort[] got, uint[] bits, int[] sep) => Classify(name, got, bits.Select(BitConverter.UInt32BitsToSingle).ToArray(), sep);
+
+    private (string Verdict, int Neither) Classify(string name, ushort[] got, float[] vals, int[] sep)
     {
         int[,] c = new int[3, 3];   // [range][rne, rtz, neither]
         int total = 0; string first = "";
-        for (int i = 0; i < bits.Length; i++)
+        for (int i = 0; i < vals.Length; i++)
         {
-            float f = BitConverter.UInt32BitsToSingle(bits[i]);
-            if (float.IsNaN(f)) { if (!IsHalfNaN(got[i])) { c[0, 2]++; if (first.Length == 0) first = $"NaN 0x{bits[i]:X8}->0x{got[i]:X4}"; } continue; }
+            float f = vals[i];
+            if (float.IsNaN(f)) { if (!IsHalfNaN(got[i])) { c[0, 2]++; if (first.Length == 0) first = $"NaN->0x{got[i]:X4}"; } continue; }
             ushort rne = BitConverter.HalfToUInt16Bits((Half)f), rtz = RtzBits(f);
             float a = MathF.Abs(f);
             int r = a >= 65520f ? 2 : (a < 6.103515625e-5f ? 1 : 0);
@@ -98,7 +100,7 @@ public sealed class F16RoundingProbeTests : IDisposable
             // inputs where the two modes agree are uninformative: they match both
             if (rne == rtz) continue;
             total++;
-            if (isRne) c[r, 0]++; else if (isRtz) c[r, 1]++; else { c[r, 2]++; if (first.Length == 0) first = $"0x{bits[i]:X8} ({f:R}) got 0x{got[i]:X4} rne 0x{rne:X4} rtz 0x{rtz:X4}"; }
+            if (isRne) c[r, 0]++; else if (isRtz) c[r, 1]++; else { c[r, 2]++; if (first.Length == 0) first = $"({f:R}) got 0x{got[i]:X4} rne 0x{rne:X4} rtz 0x{rtz:X4}"; }
         }
         int rneAll = c[0, 0] + c[1, 0] + c[2, 0], rtzAll = c[0, 1] + c[1, 1] + c[2, 1], neither = c[0, 2] + c[1, 2] + c[2, 2];
         string verdict = neither > 0 ? "OTHER" : rtzAll == 0 ? "RNE" : rneAll == 0 ? "RTZ" : "MIXED";
@@ -138,6 +140,86 @@ public sealed class F16RoundingProbeTests : IDisposable
         _output.WriteLine("verdicts: " + string.Join("; ", PathNames.Zip(v, (n, x) => $"{n} = {x}")));
         Assert.Equal("RNE", v[5]);
         Assert.Equal("RNE", v[6]);
+    }
+
+    private static ushort[] DownloadHalves(VulkanDevice dev, VulkanDevice.Buffer b, int n)
+    {
+        var raw = new float[(n + 1) / 2 + 1]; dev.Download(b, raw);
+        return MemoryMarshal.Cast<float, ushort>(raw.AsSpan())[..n].ToArray();
+    }
+
+    /// <summary>Computed-value contexts: the dequant mul-sub feeding the convert, a shared F16 tile, F16 arithmetic.</summary>
+    [SkippableFact]
+    public void Probe_ComputedValueContexts_ReportsRoundingModePerPath()
+    {
+        Skip.If(_dev is null, "No Vulkan device");
+        var dev = _dev!;
+        const int n = 1 << 20;
+        var rnd = new Random(2246);
+        var w = new uint[n * 4];
+        var mulSub = new float[n]; var mulOnly = new float[n]; var h16 = new float[n];
+        for (int i = 0; i < n; i++)
+        {
+            // a: 16 significant mantissa bits (so a * q is exact in F32); magnitude such that a * q lands in the half range incl. subnormals
+            int q = rnd.Next(1, 128) * (rnd.Next(2) == 0 ? 1 : -1);
+            float a = BitConverter.UInt32BitsToSingle(((uint)rnd.Next(0x70, 0x7B) << 23) | ((uint)rnd.Next(0, 1 << 16) << 7) | (rnd.Next(2) == 0 ? 0u : 0x80000000u));
+            float mn = (float)((double)a * q * (1 + (rnd.NextDouble() - 0.5) * 0.02));
+            w[i * 4] = BitConverter.SingleToUInt32Bits(a); w[i * 4 + 1] = (uint)q; w[i * 4 + 2] = BitConverter.SingleToUInt32Bits(mn);
+            mulSub[i] = (float)((double)q * a - mn); mulOnly[i] = (float)((double)q * a);
+            h16[i] = (float)((Half)a) * (float)((Half)q);   // product of two halves is exact in F32; the F16 multiply result then rounds once
+        }
+        using var k = new OlalaKernel(dev, _spv, "f16_round_probe_ctx", 5, 1);
+        var inB = dev.AllocateDeviceLocal(n * 16L); dev.Upload(MemoryMarshal.AsBytes(w.AsSpan()), inB);
+        var outs = Enumerable.Range(0, 4).Select(_ => dev.AllocateDeviceLocal(n * 4L)).ToArray();
+        using (var sub = dev.CreateSubmitContext())
+        {
+            sub.Begin();
+            KernelSupport.HostToComputeBarrier(sub.CommandBuffer);
+            k.Record(sub.CommandBuffer, [inB, outs[0], outs[1], outs[2], outs[3]], [(uint)n], (uint)((n + 63) / 64), 1, 1);
+            sub.SubmitAndWait();
+        }
+        var sep = new int[1];
+        var verdicts = new List<string>();
+        string[] names = ["float16_t(a*q-mn) store", "float16_t(a*q-mn) via shared F16 tile", "float16_t(a*q) store", "float16_t(a)*float16_t(q) (F16 mul)"];
+        float[][] refs = [mulSub, mulSub, mulOnly, h16];
+        _output.WriteLine($"f16_round_probe_ctx on {dev.DeviceName}, {n} groups");
+        for (int p = 0; p < 4; p++)
+        {
+            verdicts.Add(Classify(names[p], DownloadHalves(dev, outs[p], n), refs[p], sep).Verdict);
+            Assert.True(sep[0] > 20_000, $"{names[p]}: only {sep[0]} inputs separate RNE from RTZ");
+        }
+        inB.Dispose(); foreach (var o in outs) o.Dispose();
+        _output.WriteLine("verdicts: " + string.Join("; ", names.Zip(verdicts, (a, b) => $"{a} = {b}")));
+    }
+
+    /// <summary>Cooperative-matrix F32 -> F16 accumulator conversion.</summary>
+    [SkippableFact]
+    public void Probe_CooperativeMatrixConversion_ReportsRoundingMode()
+    {
+        Skip.If(_dev is null, "No Vulkan device");
+        var dev = _dev!;
+        var bits = Inputs();
+        int n = (bits.Length + 255) / 256 * 256;
+        var f = new float[n];
+        for (int i = 0; i < bits.Length; i++) f[i] = float.IsNaN(BitConverter.UInt32BitsToSingle(bits[i])) ? 0f : BitConverter.UInt32BitsToSingle(bits[i]);
+        string spv = Path.Combine(_spv, "f16_round_probe_cm.spv");
+        Skip.IfNot(File.Exists(spv), "probe not built");
+        using var k = new OlalaKernel(dev, _spv, "f16_round_probe_cm", 2, 0);
+        var inB = dev.AllocateDeviceLocal(n * 4L); dev.Upload(MemoryMarshal.AsBytes(f.AsSpan()), inB);
+        var outB = dev.AllocateDeviceLocal(n * 4L);
+        using (var sub = dev.CreateSubmitContext())
+        {
+            sub.Begin();
+            KernelSupport.HostToComputeBarrier(sub.CommandBuffer);
+            k.Record(sub.CommandBuffer, [inB, outB], [], (uint)(n / 256), 1, 1);
+            sub.SubmitAndWait();
+        }
+        var sep = new int[1];
+        _output.WriteLine($"f16_round_probe_cm on {dev.DeviceName}, {n} inputs");
+        var v = Classify("coopmat<float16_t>(acc F32) store", DownloadHalves(dev, outB, n), f, sep).Verdict;
+        Assert.True(sep[0] > 100_000, $"only {sep[0]} separating inputs");
+        _output.WriteLine("verdict: coopmat convert = " + v);
+        inB.Dispose(); outB.Dispose();
     }
 
     /// <summary>
