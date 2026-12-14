@@ -254,7 +254,26 @@ Every CPU host that has a token embedding and an LM head applies the two model-l
 **Tests** (namespace `DotLLM.Tests.Unit.Models.Lora`, classes containing `ModelSiteLora`): per host, a merged-weights oracle (vocab 301 unless the checkpoint fixes it), scale-0 bit identity with poisoned factors, per-site rank/scale, model-sites-only adapter, tied separation, refusals by name, and a mutant harness (`ModelSiteLora.SiteMutant`: dropped delta, wrong token row, scale ignored, transposed A, head row shift, dropped DoRA g) where each mutant must deviate by more than 20x the tolerance. Tolerance: 2e-4 x max(1, peak logit) (2e-3 with an F16 DoRA g).
 
 ### Model sites: CUDA hosts (#2332, #2344)
-<!-- section owned by the CUDA agent -->
+
+The `embed_tokens` and `lm_head` sites (key `(LoraAdapter.ModelLayerIndex, site)`) run on the CUDA hosts below. One shared applier, `CudaModelSiteLora`, does the work; the factors stay F16 on the device (no rank cap, admitted against free VRAM with `CudaAdmission.EnsureFits` before anything is enqueued) and the stage-1 scratch is F32.
+
+- **Embedding**: `lora_embed_gather.cu` copies column `token` of the down factor B `[rank, vocab]` into an F32 `[rows, rank]` scratch (an out-of-range token gathers zeros), then stage 2 (`A [hidden, rank]`, per-site scale) adds into the freshly looked-up rows, BEFORE any embed scale. A tied head still reads the base table. Hosts that embed on the CPU (Nemotron-H, the Qwen3.5 dense hybrid, the pipeline's host path) add the delta to the host rows with the shared `ModelSiteLora.AddEmbeddingRows` instead.
+- **Head**: the existing fused kernel (`lora_delta_f16` / `lora_delta_f16act`) adds `scale * A (B h)` on the RAW logits, right after the LM-head GEMV and before any logit divisor or soft cap. It reads the post-norm rows BEFORE a Hadamard rotation. Scale 0 (per site) skips all work, so the output is bit identical to the base.
+- **Model-sites-only adapters** run (a decode graph or step graph is never used while an adapter is active). A DoRA magnitude on a model site is refused by name (phase 1).
+
+| host | embedding | head | notes |
+|---|---|---|---|
+| `CudaTransformerModel` (cached F16, HP/IQ, Gemma F32, Gemma 4, MoE, MLA, `ForwardBatch`) | device gather, F16 or F32 rows | F16 or F32 logits, or the CPU head | Gemma: delta before the embed scale, before softcap |
+| `CudaQwen3HybridDenseTransformerModel` | host rows (after the Hadamard inverse) | device, F32 | the MTP / DFlash draft heads carry no adapter (draft only) |
+| `HybridQwen3HybridDenseTransformerModel` | GPU head half | CPU tail | through `LoraLayerWindows` (first window embeds, last runs the head) |
+| `CudaQwen3MoeHybridTransformerModel` (qwen35moe, Qwen4-Exp; Edge0 keeps refusing its MoE sites) | device gather before the 4-stream broadcast | per tile, on the head-mixer output | MTP draft head carries no adapter |
+| `CudaNemotronHTransformerModel` | host rows | device | |
+| `CudaMamba3TransformerModel`, `CudaLfm2MoeTransformerModel`, `CudaLfm3TransformerModel` | device gather | device | |
+| `CudaOlalaTransformerModel` | `olala_lora_embed_gather` (BF16 stream) | `olala_lora_a_apply_f32y` | |
+| `HybridTransformerModel` (CPU + GPU split) | GPU F16 rows (CPU rows when no GPU layer) | CPU tail via `ModelSiteLora.ApplyHead` | |
+| `CudaPipelineTransformerModel`, `HybridVulkanCudaTransformerModel` (CUDA half) | stage 0 | last stage / CUDA half | `CudaWindowLora.ApplyEmbedding` / `ApplyHead` |
+
+**Tests** (namespace `DotLLM.Tests.Unit.Cuda`, classes containing `ModelSiteLora`): `CudaModelSiteLoraKernelTests` (gather and head kernels against the CPU reference, mutants), `CudaDenseModelSiteLoraTests` (dense host end to end), and `CudaModelSiteLoraHostSuite` subclasses per GGUF host. Oracle: the same host over tables with the delta merged in (double). Tolerance: 5% of the adapter's effect on the dense host (measured 2e-3 absolute, the F16 stream), 6e-3 x peak logit on the F32-weight hosts (F16 factors against a kit that is not F16-exact), 3e-2 on Olala (BF16 stream). Every `CudaModelSiteLora.Mutant` (dropped site, wrong token, row-major B, scale ignored, applied twice, wrong A rank) must deviate by more than 20x the tolerance on the suites (4x the unmutated error on the dense host).
 
 ### Model sites: Vulkan hosts (#2333, #2344)
 <!-- section owned by the Vulkan agent -->
