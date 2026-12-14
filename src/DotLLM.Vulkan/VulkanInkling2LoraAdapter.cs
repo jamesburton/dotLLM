@@ -79,6 +79,7 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
         var byLayer = new List<(string Proj, LoraLayerWeights W)>?[numLayers];
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: embed_tokens / lm_head are staged by VulkanLoraAdapter (OnlyModelSites) and applied by the model
             // #2215: every entry is staged here (a per-layer unit, dense or expert-indexed); none is skipped by name. A region-scoped entry is refused by DispositionOf.
             if (VulkanLoraAdapter.DispositionOf(proj, region, VulkanInkling2TransformerModel.LoraSiteContract) != VulkanLoraAdapter.SiteDisposition.Upload)
                 throw new LoraNotSupportedException($"LoRA '{adapter.Name}': layer {layer} '{proj}' would not be staged by the Vulkan Inkling 2 uploader.");

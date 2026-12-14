@@ -832,7 +832,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             }
         }
         catch { result.Dispose(); throw; }
-        finally { _tapState = null; _recordSnap = false; _lora = null; }
+        finally { _tapState = null; _recordSnap = false; _lora = null; _msCur = null; }
         if (recordRows) { _recPos0 = _length; _recRows = T; _recR = T; }
         _length += T;
         return result;
@@ -918,8 +918,11 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         KernelSupport.HostToComputeBarrier(_cmd);
         _pendingW.Clear(); _pendingR.Clear();
 
-        var embK = Kernel("emb", "inkling2_embed", 4, 3);
-        Run(embK, 1u << 3, [(uint)H, (uint)_vocab, F(_eps)], (uint)Tc, 1, 1, _embedMat.Buf, _ids, _tokEmbNorm, _x0);
+        if (!RecordEmbeddingWithLora(ids))   // #2333: the embed_tokens site joins the table rows inside the gather, before token_embd_norm
+        {
+            var embK = Kernel("emb", "inkling2_embed", 4, 3);
+            Run(embK, 1u << 3, [(uint)H, (uint)_vocab, F(_eps)], (uint)Tc, 1, 1, _embedMat.Buf, _ids, _tokEmbNorm, _x0);
+        }
         if (hasImageRows)
         {
             var rowsK = Kernel("embrows", "inkling2_embed_rows", 3, 1);
@@ -1014,6 +1017,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             logits = _logits;
             long xOff = lastOnly ? (long)(Tc - 1) * H : 0;
             Gemv(_output, _n0, logits, logitRows, xOff, f32Out: true);
+            RecordHeadLora(_n0, logits, logitRows, xOff);   // #2333: the lm_head site, onto the raw logits before the soft-cap
             float cap = _c.FinalLogitSoftcap;
             if (cap != 0f)
             {
@@ -1227,7 +1231,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     {
         foreach (var k in _kernels.Values) k.Dispose();
         _kernels.Clear();
-        _loraCached?.Dispose(); _loraTmp?.Dispose();
+        _loraCached?.Dispose(); _loraTmp?.Dispose(); _msCache?.Dispose(); _msTmp?.Dispose(); _msTokens?.Dispose();
         DisposeDSpark();
         _submit.Dispose();
         _logits?.Dispose();

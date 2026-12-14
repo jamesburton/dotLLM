@@ -165,15 +165,20 @@ public static class Inkling2Lora
     /// <param name="adapter">The adapter to check.</param>
     /// <param name="config">The model configuration.</param>
     /// <param name="modelName">Model class name for the message.</param>
-    public static void Validate(ILoraAdapter adapter, ModelConfig config, string modelName)
+    /// <param name="modelSites">What the host applies of the embedding / LM-head sites (#2334); null = neither, and such an entry is refused.</param>
+    public static void Validate(ILoraAdapter adapter, ModelConfig config, string modelName, ModelSiteSupport? modelSites = null)
     {
         LoraDora.RequireNone(adapter, modelName);   // first: DoRA is not additive, and nothing below (Config included) may run for one
         var entries = adapter.EnumerateWeights()
             ?? throw new LoraNotSupportedException($"{modelName} needs an enumerable LoRA adapter so every target can be validated before compute.");
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");
+        if (modelSites is { } ms) LoraModelSites.Require(adapter, modelName, config.VocabSize, config.HiddenSize, ms);
         List<string>? bad = null;
         foreach (var (layer, proj, _, _) in entries)
+        {
+            if (modelSites is not null && LoraModelSites.IsModelSiteEntry(layer)) continue;   // embedding / LM head (#2334): admitted by LoraModelSites.Require above
             if (Classify(proj) == SiteKind.None) (bad ??= []).Add($"layer {layer} '{proj}'");
+        }
         if (bad is not null)
             throw new LoraNotSupportedException(
                 $"LoRA '{adapter.Name}': {modelName} has no apply site for these adapter targets: {Join(bad)}. Adaptable: q_proj / k_proj / v_proj / o_proj / gate_attn / attn_sink_proj / rel_proj, "
@@ -183,6 +188,7 @@ public static class Inkling2Lora
         int numLayers = config.NumLayers;
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (modelSites is not null && LoraModelSites.IsModelSiteEntry(layer)) continue;
             string site = $"LoRA '{adapter.Name}' layer {layer} '{proj}'";
             if (region != LoraRegion.Any) throw new LoraNotSupportedException($"{site}: region-scoped entries are not supported by {modelName}.");
             if ((uint)layer >= (uint)numLayers) throw new LoraNotSupportedException($"{site}: the model has {numLayers} layers.");
