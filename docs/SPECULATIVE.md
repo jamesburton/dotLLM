@@ -2113,3 +2113,33 @@ One model-resident process (`Qwen4ExpRowProbe hybab`, through the shipped `TextG
 `TokenSuffixAutomatonTests` (brute-force reference at every prefix, capped refresh, growth, truncate, a fixture whose repeated spans have different continuations so an "oldest occurrence" stub drafts different ids),
 `HybridDraftingTests` (forced-run extraction on a real regex constraint, arbitration, greedy identity with drafting on vs off through the MTP loop on the synthetic Qwen3.5 hybrid and the no-MTP loop on CPU qwen4exp, streaming and not, with and without an adapter).
 Mutants that each fail a named test are listed in PR #2290's description.
+
+## qwen4exp Vulkan: read-only verify + replay (issue #2291, phase 1)
+
+The Vulkan qwen4exp host (`VulkanQwen4ExpTransformerModel`) no longer keeps per-row F32 GDN state snapshots for the MTP verify. It now follows the dense hybrid host (#1194):
+
+- the verify scan runs with `writeState: false`, so the live GDN state and conv window are untouched;
+- every verify row's scan inputs (q|k|v|g|beta) and the conv windows are recorded (`Q4GdnReplayRecord`, about 1.8 MiB per row on the released size, against about 113 MiB per row of F32 state before);
+- the accepted rows (all of them, unless a rollback lowers the count) are replayed into the live state, in place, by the shipping multi-token scan at the head of the next forward (`PendingCommitRows`, flushed by `CheckpointRecurrentState` / `RestoreRecurrentState`). A full accept therefore costs no extra state copy;
+- default allocation at attach: 16 rows, about 29 MiB, down from about 452 MiB (4 snapshot rows). The record grows on demand and never shrinks.
+
+`Q4GdnRowSnapshots` is kept for the qwen35moe host, which still uses it.
+
+Tests (`VulkanQwen4ExpMtpTests`): after a 5-row verify rolled back to row 3 the live GDN state and conv window equal, bit for bit, a plain 4-row forward. Four mutants of the commit all die in the same test: skip the last accepted row, also replay the first rejected row, take the conv window from the wrong row, and the verify scan writing the state. The existing speculation suites (snapshot-path greedy identity, lazy restore, restore mutants, adapter rounds) pass unchanged: 13 + 23 tests.
+
+Same-process interleaved A/B on the Strix Halo iGPU (Qwen4-35B-A3B UD-Q4_K_M + Q8_0 MTP head, 96 tokens, greedy, 4 prompts x 3 reps, alternating arm order, bench-only branch `bench/2291-ab` carrying the legacy arm; identical drafts and acceptance counts in both arms). Decode tok/s, median (range), steady state:
+
+| K | prompt | replay (new) | legacy snapshots | plain |
+|---|---|---|---|---|
+| 2 | p0 | 59.6 | 58.9 | 48.8 |
+| 2 | p1 | 65.9 | 65.4 | 48.3 |
+| 2 | p2 | 66.5 | 65.9 | 48.4 |
+| 2 | p3 | 60.2 | 59.0 | 48.2 |
+| 4 | p0 | 53.2 | 52.1 | - |
+| 4 | p1 | 49.4 | 48.0 | - |
+| 4 | p2 | 48.5 | 47.7 | - |
+| 4 | p3 | 46.5 | 45.0 | - |
+
+So replay is +1 to +3% (never slower once warm) and frees about 420 MiB of device memory. The first rep of the "new" arm in each prompt (first arm of the first rep) read 30-48 tok/s: that is the cold clock ramp confound, the same arm sat at the median on reps 1 and 2, so it is not counted. Text vs plain greedy differs on these prompts in both arms (multi-row kernel near-ties, as already documented); acceptance counts are equal between the two MTP arms.
+
+CUDA qwen4exp still rolls back by checkpoint + replay forward (see above); the replay scan kernels (`gdn_scan_multi_f32` with `write_state`, `gdn_scan_replay_f32_d128`) exist and are used by the dense CUDA host.
