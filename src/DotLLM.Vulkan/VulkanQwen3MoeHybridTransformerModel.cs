@@ -1107,7 +1107,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     private unsafe void RecordGdnLayer(
         nint cmdBuf, int absoluteLayerIdx, VulkanQwen3MoeHybridWeights.GdnLayerBuffers gdnW,
         int seqLen, float eps, VulkanGdnStateCache gdnCache, GdnPostScanGateF32Kernel? postScanGateOverride = null,
-        Q4GdnRowSnapshots? snap = null)
+        Q4GdnRowSnapshots? snap = null, Q4GdnReplayRecord? rec = null)
     {
         int nVHead = _gdn.NVHead;
         int nKHead = _gdn.NKHead;
@@ -1171,7 +1171,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // concatenation copy), applies SiLU, and writes GdnConvInput; the new conv state is the last (dConv-1) qkv rows. Bit-identical to the
         // copy + conv + SiLU chain below, which short forwards (decode, verify) and DOTLLM_VK_GDN_CONV_FUSED=0 keep.
         var convOut = _state.GdnQkvBuf;
-        if (_kernels.GdnConvSilu is { } fusedConv && seqLen >= 8 && snap is null && dConv >= 2 && dConv <= GdnConvSiluF32Kernel.MaxConvWidth)
+        if (_kernels.GdnConvSilu is { } fusedConv && seqLen >= 8 && snap is null && rec is null && dConv >= 2 && dConv <= GdnConvSiluF32Kernel.MaxConvWidth)
         {
             fusedConv.Record(cmdBuf, convStateBuf, _state.GdnQkvBuf, gdnW.Conv1dWeight, gdnW.Conv1dBias, _state.GdnConvInput,
                 dConv: dConv, channels: convDim, seqLen: seqLen);
@@ -1213,8 +1213,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             {
                 KernelSupport.ComputeToTransferBarrier(cmdBuf);
                 ulong saveSrc = (ulong)((long)seqLen * convDimBytes);
-                RecordCopyBufferRange(cmdBuf, _state.GdnConvInput, convStateBuf,
-                    srcOffset: saveSrc, dstOffset: 0, size: (ulong)convStateBytes);
+                // A read-only verify (#2291) leaves the conv state to the commit: the windows of every row are recorded instead.
+                if (rec is null)
+                    RecordCopyBufferRange(cmdBuf, _state.GdnConvInput, convStateBuf,
+                        srcOffset: saveSrc, dstOffset: 0, size: (ulong)convStateBytes);
+                // Read-only verify (#2291): the conv window after row t is ConvInput rows t+1 .. t+dConv-1, so all of them lie in rows 1 .. rows+dConv-2: one copy.
+                if (rec is not null && rec.Rows > 0)
+                    RecordCopyBufferRange(cmdBuf, _state.GdnConvInput, rec.ConvRows,
+                        srcOffset: (ulong)convDimBytes, dstOffset: (ulong)rec.ConvOffset(gdnOrdinal, 0),
+                        size: (ulong)((long)rec.ConvRowCount(rec.Rows) * convDimBytes));
                 // Speculative verify (#820): the conv window after row r is ConvInput rows [r+1, r+dConv-1] (ConvInput = [state | qkv rows]).
                 if (snap is not null)
                     for (int r = 0; r < snap.Rows; r++)
@@ -1260,6 +1267,20 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // the per-sequence state matrix between tokens. Replaces the previous
         // host-driven O(seqLen) per-token dispatch + 6 D2D copies per token.
         // Same bit-parity guarantees as the per-token shader, by construction.
+        if (rec is not null && rec.Rows > 0)
+        {
+            // Read-only verify (#2291): record the scan inputs the commit replays into the untouched live state, then scan without writing the state.
+            KernelSupport.ComputeToTransferBarrier(cmdBuf);
+            RecordGdnRowRecs(cmdBuf, rec, gdnOrdinal, rec.Rows, toRecord: true);
+            KernelSupport.TransferToComputeBarrier(cmdBuf);
+            _kernels.GdnScanMultiToken.Record(cmdBuf,
+                state: gdnStateBuf,
+                q: _state.GdnQBuf, k: _state.GdnKBuf, v: _state.GdnVBuf,
+                g: _state.GdnAlphaBuf, beta: _state.GdnBetaBuf,
+                output: _state.GdnOut,
+                seqLen: seqLen, nVHead: nVHead, nKHead: nKHead, dState: dState, writeState: false);
+        }
+        else
         if (snap is not null && snap.Rows > 0)
             snap.Kernel.Record(cmdBuf,
                 state: gdnStateBuf,

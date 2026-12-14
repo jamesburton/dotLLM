@@ -1,3 +1,4 @@
+using DotLLM.Core.Models;
 using DotLLM.Core.Configuration;
 using DotLLM.Vulkan.Kernels;
 
@@ -40,8 +41,68 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     internal void Q4RecordEmbedding(nint cmdBuf, ReadOnlySpan<int> tokenIds) => RecordEmbeddingGather(cmdBuf, tokenIds);
 
     internal void Q4RecordGdn(nint cmdBuf, int layer, int seqLen, float eps, VulkanGdnStateCache gdnCache, GdnPostScanGateF32Kernel sigmoidGate,
-                              Q4GdnRowSnapshots? snap = null)
-        => RecordGdnLayer(cmdBuf, layer, _weights.Layers[layer].Gdn!.Value, seqLen, eps, gdnCache, sigmoidGate, snap);
+                              Q4GdnRowSnapshots? snap = null, Q4GdnReplayRecord? rec = null)
+        => RecordGdnLayer(cmdBuf, layer, _weights.Layers[layer].Gdn!.Value, seqLen, eps, gdnCache, sigmoidGate, snap, rec);
+
+    /// <summary>
+    /// Copies between the forward's scan-input buffers (q, k, v, g, beta) and GDN layer <paramref name="gdnOrdinal"/>'s region of <paramref name="rec"/>, rows 0 ..
+    /// <paramref name="rows"/>-1: into the record (<paramref name="toRecord"/>), or back out of it for a replay.
+    /// </summary>
+    private void RecordGdnRowRecs(nint cmdBuf, Q4GdnReplayRecord rec, int gdnOrdinal, int rows, bool toRecord)
+    {
+        int kDim = _gdn.NKHead * _gdn.DState, vDim = _gdn.NVHead * _gdn.DState, nV = _gdn.NVHead;
+        long off = rec.RecOffset(gdnOrdinal);
+        Span<(VulkanDevice.Buffer Buf, int Width)> parts =
+        [
+            (_state.GdnQBuf, kDim), (_state.GdnKBuf, kDim), (_state.GdnVBuf, vDim), (_state.GdnAlphaBuf, nV), (_state.GdnBetaBuf, nV),
+        ];
+        foreach (var (buf, width) in parts)
+        {
+            ulong size = (ulong)((long)rows * width * sizeof(float));
+            if (toRecord) RecordCopyBufferRange(cmdBuf, buf, rec.Rec, srcOffset: 0, dstOffset: (ulong)off, size: size);
+            else RecordCopyBufferRange(cmdBuf, rec.Rec, buf, srcOffset: (ulong)off, dstOffset: 0, size: size);
+            off += (long)rec.Capacity * width * sizeof(float);
+        }
+    }
+
+    /// <summary>
+    /// Records the commit of the first <paramref name="rows"/> recorded verify rows into the untouched live GDN state (#2291): each layer's conv window after row
+    /// <paramref name="convRow"/> (= <c>rows - 1</c>), then the shipping multi-token scan over the recorded inputs (its output is scratch). The state it leaves is the one the same scan would have
+    /// left over those rows, i.e. what a forward of <paramref name="rows"/> rows leaves. The scratch rows it borrows were sized by the verify forward that recorded them.
+    /// </summary>
+    internal void Q4RecordGdnReplay(nint cmdBuf, Q4GdnReplayRecord rec, VulkanGdnStateCache gdnCache, int rows, int convRow)
+    {
+        long convBytes = (long)gdnCache.ConvStateElements * sizeof(float);
+        int nVHead = _gdn.NVHead, nKHead = _gdn.NKHead, dState = _gdn.DState;
+        KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+        if (convBytes > 0)
+            for (int l = 0; l < gdnCache.NumGdnLayers; l++)
+                RecordCopyBufferRange(cmdBuf, rec.ConvRows, gdnCache.GetConvStateBuffer(l),
+                    srcOffset: (ulong)rec.ConvOffset(l, convRow), dstOffset: 0, size: (ulong)convBytes);
+        for (int l = 0; l < gdnCache.NumGdnLayers; l++)
+        {
+            if (l > 0) KernelSupport.ComputeToTransferBarrier(cmdBuf);   // the previous layer's scan has read the staging buffers
+            RecordGdnRowRecs(cmdBuf, rec, l, rows, toRecord: false);
+            KernelSupport.TransferToComputeBarrier(cmdBuf);
+            _kernels.GdnScanMultiToken.Record(cmdBuf,
+                state: gdnCache.GetGdnStateBuffer(l),
+                q: _state.GdnQBuf, k: _state.GdnKBuf, v: _state.GdnVBuf,
+                g: _state.GdnAlphaBuf, beta: _state.GdnBetaBuf,
+                output: _state.GdnOut,
+                seqLen: rows, nVHead: nVHead, nKHead: nKHead, dState: dState);
+        }
+        KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+    }
+
+    /// <summary>Device bytes of a <see cref="Q4GdnReplayRecord"/> for <paramref name="rows"/> rows over <paramref name="gdnLayers"/> GDN layers.</summary>
+    internal long Q4ReplayRecordBytes(int gdnLayers, int rows) => Q4GdnReplayRecord.Bytes(_gdn, gdnLayers, rows).Total;
+
+    /// <summary>Allocates a replay record for <paramref name="rows"/> rows (the caller drops the descriptor caches afterwards).</summary>
+    internal Q4GdnReplayRecord Q4CreateReplayRecord(VulkanDevice device, int gdnLayers, int rows)
+    {
+        var (rec, conv, _) = Q4GdnReplayRecord.Bytes(_gdn, gdnLayers, rows);
+        return new Q4GdnReplayRecord(_gdn, rows, device.AllocateDeviceLocal(Math.Max(rec, 4)), device.AllocateDeviceLocal(Math.Max(conv, 4)));
+    }
 
     /// <summary>GDN ordinal of absolute layer <paramref name="layer"/> (-1 for attention layers).</summary>
     internal int Q4GdnOrdinal(int layer) => _gdnLayerOrdinal[layer];
@@ -274,6 +335,61 @@ internal interface IQ4AttentionHook
 
     /// <summary>Kernels that convert the F32 K/V rows into an F16 cache (null when F16 caches are unsupported).</summary>
     Kernels.Qwen4ExpQsaKernels? F16Writer { get; }
+}
+
+/// <summary>
+/// Read-only verify record (#2291, as #1194 on the dense host): what a verify forward over <see cref="Capacity"/> rows keeps instead of a copy of the recurrent state.
+/// The scan reads the live GDN state and never writes it (nor the conv state); per layer and row the record holds the scan inputs (q | k | v | g | beta, in the scan's
+/// own F32) and, per layer, the ConvInput rows every row's conv window lies in. A rollback to row r replays rows 0..r into the live state in place with the shipping
+/// scan, so no per-row state copy exists (the old snapshots were ~113 MiB per row; this is ~1.8 MiB per row on Qwen4-35B-A3B).
+/// </summary>
+internal sealed class Q4GdnReplayRecord : IDisposable
+{
+    private readonly int _nK, _nV, _dState, _dConv;
+
+    public Q4GdnReplayRecord(GatedDeltaNetConfig gdn, int capacity, VulkanDevice.Buffer rec, VulkanDevice.Buffer convRows)
+    {
+        (_nK, _nV, _dState, _dConv) = (gdn.NKHead, gdn.NVHead, gdn.DState, gdn.DConv);
+        Capacity = capacity; Rec = rec; ConvRows = convRows;
+    }
+
+    /// <summary>Layer-major <c>[q | k | v | g | beta][Capacity rows]</c> scan inputs.</summary>
+    public VulkanDevice.Buffer Rec { get; }
+
+    /// <summary>Layer-major ConvInput rows <c>[ConvRowCount(Capacity)][convDim]</c>.</summary>
+    public VulkanDevice.Buffer ConvRows { get; }
+
+    /// <summary>Rows each layer's region holds.</summary>
+    public int Capacity { get; }
+
+    /// <summary>Rows the forward being recorded fills (0 = none being recorded).</summary>
+    public int Rows { get; set; }
+
+    private int ConvDim => (2 * _nK + _nV) * _dState;
+
+    /// <summary>Floats of scan input per row per layer.</summary>
+    public int FloatsPerRow => 2 * _nK * _dState + _nV * _dState + 2 * _nV;
+
+    /// <summary>ConvInput rows the conv windows of <paramref name="rows"/> rows span: rows 1 .. rows + dConv - 2.</summary>
+    public int ConvRowCount(int rows) => _dConv > 1 ? rows + _dConv - 2 : 0;
+
+    /// <summary>Byte offset in <see cref="Rec"/> of GDN layer <paramref name="gdnOrdinal"/>'s region.</summary>
+    public long RecOffset(int gdnOrdinal) => (long)gdnOrdinal * Capacity * FloatsPerRow * sizeof(float);
+
+    /// <summary>Byte offset in <see cref="ConvRows"/> of GDN layer <paramref name="gdnOrdinal"/>'s conv window after row <paramref name="row"/>.</summary>
+    public long ConvOffset(int gdnOrdinal, int row) => ((long)gdnOrdinal * ConvRowCount(Capacity) + row) * ConvDim * sizeof(float);
+
+    /// <summary>Device bytes for <paramref name="rows"/> rows over <paramref name="gdnLayers"/> layers: scan inputs, conv rows, total.</summary>
+    public static (long Rec, long Conv, long Total) Bytes(GatedDeltaNetConfig gdn, int gdnLayers, int rows)
+    {
+        int convDim = (2 * gdn.NKHead + gdn.NVHead) * gdn.DState;
+        int floats = 2 * gdn.NKHead * gdn.DState + gdn.NVHead * gdn.DState + 2 * gdn.NVHead;
+        long r = (long)gdnLayers * rows * floats * sizeof(float);
+        long c = (long)gdnLayers * (gdn.DConv > 1 ? rows + gdn.DConv - 2 : 0) * convDim * sizeof(float);
+        return (r, c, r + c);
+    }
+
+    public void Dispose() { Rec.Dispose(); ConvRows.Dispose(); }
 }
 
 /// <summary>

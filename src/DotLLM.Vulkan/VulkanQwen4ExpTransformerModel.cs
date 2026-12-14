@@ -59,6 +59,13 @@ public sealed class VulkanQwen4ExpSequenceState : IGdnState
     /// </summary>
     internal int PendingRestoreRow { get; set; } = -1;
 
+    /// <summary>
+    /// #2291: rows of the last read-only verify still to replay into the live GDN / conv state (-1 = none). A verify leaves the live state untouched; its accepted
+    /// rows are replayed at the head of the next forward's first command buffer (all of them unless a rollback lowered it), or by <c>FlushPendingRestore</c> before
+    /// anything reads the state outside a forward.
+    /// </summary>
+    internal int PendingCommitRows { get; set; } = -1;
+
     internal VulkanQwen4ExpSequenceState(VulkanGdnStateCache gdn, Func<VulkanNemotronHKvCache> kvFactory, Qwen4ExpPleState? ple,
         Func<VulkanQwen4ExpIndexerState> indexerFactory)
     {
@@ -69,6 +76,7 @@ public sealed class VulkanQwen4ExpSequenceState : IGdnState
     public void Reset()
     {
         PendingRestoreRow = -1;
+        PendingCommitRows = -1;
         Gdn.Reset();
         _kv?.Rollback(0);
         Ple?.Reset();
@@ -956,13 +964,14 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         // Speculative verify (#820): record the recurrent state after each of the first T-1 rows (GDN scan twin + conv windows + n-gram state).
         _snapValid = false;
         state.Ple?.InvalidateRows();
-        int recorded = snapRows > 0 ? Math.Min(snapRows, T - 1) : 0;
-        Q4GdnRowSnapshots? snap = null;
+        // #2291: read-only verify. EVERY row is recorded (the scan inputs and conv windows, ~1.8 MiB per row), the live GDN / conv state is left to the commit.
+        int recorded = snapRows > 0 && T > 1 ? Math.Min(snapRows, T) : 0;
+        Q4GdnReplayRecord? rec = null;
         if (recorded > 0)
         {
-            snap = EnsureRowSnapshots(recorded);
-            snap.Rows = recorded;
-            if (state.Ple is { } ps) ps.RecordRowCount = recorded;
+            rec = EnsureReplayRecord(recorded);
+            rec.Rows = recorded;
+            if (state.Ple is { } ps) ps.RecordRowCount = recorded - 1;   // the n-gram branch keeps the state after each of the first T-1 rows (the last is the live state)
         }
 
         var submit = _core.Q4Submit;
@@ -1045,7 +1054,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         bool pruneLast = LastLayerPrune && lastTokenLogitsOnly && explicitLastRow && !allRows && T > 1 && mtp is null && recorded == 0 && Trace is null && _tier is null
                         && adapter is null;   // #2252: an adapter forward keeps every row through the last layer (its deltas are staged and checked per full-row forward)
         Begin();
-        if (state.PendingRestoreRow >= 0) RecordPendingRestore(cmd, state);   // #2239 V3b: the previous round's rollback, in this submission
+        if (state.PendingRestoreRow >= 0 || state.PendingCommitRows >= 0) RecordPendingRestore(cmd, state);   // #2239 V3b / #2291: the previous round's commit or rollback, in this submission
         if (_tier is { } tier)
         {
             if (T != 1) throw new NotSupportedException("Tiered routed experts support single-row forwards only (MTP verify / batched rows need the resident bank).");
@@ -1165,7 +1174,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             // ── token mixer ──
             GrRead(_attnGr[il], _res, T, inject: true, Qwen4ExpLoraSites.AttnHc, il);
             if (Config.HybridLayout!.LayerKind[il] == HybridLayerKind.GatedDeltaNet)
-                _core.Q4RecordGdn(cmd, il, T, _eps, state.Gdn, _sigmoidGate, snap);
+                _core.Q4RecordGdn(cmd, il, T, _eps, state.Gdn, _sigmoidGate, rec: rec);
             else
                 _core.Q4RecordAttention(cmd, il, T, positions, kv);
             Barrier();
@@ -1313,7 +1322,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     {
         _qsa.Begin(null);
         if (state.Ple is { } ps) ps.RecordRowCount = 0;
-        if (recorded > 0) { _snapBase = positions[0]; _snapRowsRecorded = recorded; _snapValid = true; }
+        if (recorded > 0) { _snapBase = positions[0]; _snapRowsRecorded = recorded; _snapValid = true; state.PendingCommitRows = recorded; }   // #2291: every row accepted unless a rollback says otherwise
         if (mtp is not null && foldedCells >= 0)
             FinishFoldedAbsorb(mtp, tokenIds.Length, positions[0], foldedCells);   // recorded into the forward's own submission
         else if (mtp is not null)
@@ -1940,7 +1949,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _headGr.Dispose();
         _res?.Dispose(); _xn?.Dispose(); _low?.Dispose(); _mix?.Dispose(); _gains?.Dispose(); _headRes?.Dispose();
         _headIn?.Dispose(); _headLogits?.Dispose();
-        _snapGdn?.Dispose(); _snapKernel?.Dispose();
+        _replay?.Dispose();
         Interlocked.Exchange(ref _spareGdnCheckpoint, null)?.Dispose();
         Interlocked.Exchange(ref _sparePleHistCheckpoint, null)?.Dispose();
         _gr.Dispose(); _groupRms.Dispose(); _groupRmsOop?.Dispose(); _grNormInject?.Dispose(); _sigmoidGate.Dispose();
