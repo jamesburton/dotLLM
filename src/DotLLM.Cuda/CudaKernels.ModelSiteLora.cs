@@ -34,4 +34,22 @@ public sealed unsafe partial class CudaKernels
         void** a2 = stackalloc void*[] { &t2, &aArg, &yArg, &outArg, &rankArg, &rowsArg, &scaleArg, &bf };
         CudaDriverApi.cuLaunchKernel(_loraAApplyF16Func, (uint)((outDim + 127) / 128), rowTiles, 1, 128, 1, 1, 0, stream, (nint)a2, 0).ThrowOnError();
     }
+
+    /// <summary>True when the DoRA per-feature scale kernels (<c>lora_scale_cols_*</c>, #2333) are loaded.</summary>
+    public bool HasLoraScaleCols => _loraScaleColsF32Func != 0 && _loraScaleColsF16Func != 0;
+
+    /// <summary>
+    /// DoRA at a model-level site (#2333): <c>x[row, c] *= g[c]</c> over <paramref name="rows"/> x <paramref name="cols"/> with the F16 per-feature vector <paramref name="gF16"/>.
+    /// Embedding rows pass <c>cols = hidden</c>, head logits <c>cols = vocab</c>. <paramref name="mutant"/> is a test seam (1 = shifted g, 2 = reversed g).
+    /// </summary>
+    public void LaunchLoraScaleCols(nint x, nint gF16, int rows, int cols, bool xIsF16, nint stream, int mutant = 0)
+    {
+        nint func = xIsF16 ? _loraScaleColsF16Func : _loraScaleColsF32Func;
+        if (func == 0) throw new NotSupportedException("lora_embed_gather.ptx has no lora_scale_cols kernels (stale build); rebuild native/ptx.");
+        nint xArg = x, gArg = gF16; int rowsArg = rows, colsArg = cols, mArg = mutant;
+        void** args = stackalloc void*[] { &xArg, &gArg, &rowsArg, &colsArg, &mArg };
+        long n = (long)rows * cols;
+        uint gx = (uint)Math.Min(65535L, (n + 255) / 256);
+        CudaDriverApi.cuLaunchKernel(func, gx, 1, 1, 256, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
 }

@@ -30,6 +30,31 @@ public static class LoraDora
                 + "(attention and dense FFN sites); GPU, MoE, MLA and hybrid hosts are tracked under #2143. Use a plain LoRA adapter or merge the DoRA adapter offline.");
     }
 
+    /// <summary>
+    /// <see cref="RequireNone"/> for a host that applies DoRA at the two MODEL-level sites (embedding, LM head: ModelSiteDora-style <c>g</c> vectors, #2332) and nowhere else: refuses a DoRA
+    /// magnitude on any other entry (a layer site, the Qwen4-Exp head-mixer entries), by name. <see cref="ILoraAdapter.HasDora"/> is adapter-wide, so the entries are checked one by one.
+    /// </summary>
+    /// <param name="adapter">The adapter being admitted.</param>
+    /// <param name="host">Human-readable name of the component.</param>
+    /// <param name="include">Optional site-name filter: only matching entries are checked (a stager that takes only some entries).</param>
+    public static void RequireNoLayerDora(ILoraAdapter adapter, string host, Func<string, bool>? include = null)
+    {
+        ArgumentNullException.ThrowIfNull(adapter);
+        if (!adapter.HasDora) return;
+        var entries = adapter.EnumerateWeights();
+        if (entries is not null)
+        {
+            bool layerDora = false;
+            foreach (var (layer, proj, _, w) in entries)
+                if (w.HasMagnitude && layer != LoraAdapter.ModelLayerIndex && (include is null || include(proj))) { layerDora = true; break; }
+            if (!layerDora) return;
+        }
+        throw new LoraNotSupportedException(
+            $"LoRA adapter '{adapter.Name}' is a DoRA adapter (use_dora=true, per-output magnitude vectors) with a magnitude on a layer-level site, and {host} does not apply DoRA there yet (tracked in #2375): "
+            + "it would run those sites as plain LoRA and silently return the wrong model. DoRA at the embedding / LM-head model sites runs on the dense CPU TransformerModel and the CUDA hosts; "
+            + "use a plain LoRA adapter or merge the DoRA adapter offline.");
+    }
+
     /// <summary>The model-level form of <see cref="RequireNone"/>: refuses a DoRA adapter unless <paramref name="model"/> declares <see cref="IModel.SupportsDoraLora"/>.</summary>
     /// <param name="model">The model that would run the adapter.</param>
     /// <param name="adapter">The adapter.</param>

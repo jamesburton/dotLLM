@@ -6,6 +6,7 @@ using DotLLM.Core.PositionEncoding;
 using DotLLM.Core.Tensors;
 using DotLLM.Cuda;
 using DotLLM.Models.SafeTensors;
+using DotLLM.Tests.Unit.Models.Lora;
 using DotLLM.Tests.Unit.Models.SafeTensors;
 using Xunit;
 using Xunit.Abstractions;
@@ -65,12 +66,13 @@ public sealed unsafe class CudaDenseModelSiteLoraTests : IDisposable
     private static float[] Rnd(Random rng, int n, float s) => ModelSiteLoraFixture.Rnd(rng, n, s);
 
     /// <summary>A model whose table is <c>emb + embDelta</c> and whose head is <c>head + headDelta</c> (a tied model has no head tensor unless a side was moved: peft wraps modules, nothing crosses over).</summary>
-    private CudaTransformerModel Build(bool tied, float[]? embDelta, float[]? headDelta, bool crossApply = false, Func<ModelConfig, ModelConfig>? configure = null)
+    private CudaTransformerModel Build(bool tied, float[]? embDelta, float[]? headDelta, bool crossApply = false, Func<ModelConfig, ModelConfig>? configure = null, Func<float[], float[]>? embFn = null, Func<float[], float[]>? headFn = null)
     {
         var rng = new Random(42);
         var b = new SafetensorsFixtureBuilder();
         float[] emb = Rnd(rng, Vocab * Hidden, 0.2f), used = (float[])emb.Clone();
         if (embDelta is not null) for (int i = 0; i < used.Length; i++) used[i] += embDelta[i];
+        if (embFn is not null) used = embFn(emb);   // DoRA oracle: the table rebuilt as g (.) (W + dW)
         b.AddFloat32("model.embed_tokens.weight", [Vocab, Hidden], used);
         b.AddFloat32("model.norm.weight", [Hidden], Enumerable.Repeat(1f, Hidden).ToArray());
         for (int l = 0; l < Layers; l++)
@@ -86,6 +88,7 @@ public sealed unsafe class CudaDenseModelSiteLoraTests : IDisposable
         {
             float[] head = Rnd(rng, Vocab * Hidden, 0.2f);
             if (headDelta is not null) for (int i = 0; i < head.Length; i++) head[i] += headDelta[i];
+            if (headFn is not null) head = headFn(head);
             b.AddFloat32("lm_head.weight", [Vocab, Hidden], head);
         }
         else if (splitHead)
@@ -368,20 +371,99 @@ public sealed unsafe class CudaDenseModelSiteLoraTests : IDisposable
         else Assert.True(got > 0.2f * moved, $"mutant {mutant} not caught on the Gemma F32 path: {got:E3} (effect {moved:E3})");
     }
 
-    /// <summary>Refusals are by name and before any compute: wrong vocab, and a DoRA magnitude on a model site (phase 1).</summary>
+    /// <summary>Refusals are by name and before any compute: wrong vocab, and a DoRA magnitude on a LAYER site (DoRA at the model sites runs, #2333; layer sites stay refused, #2375).</summary>
     [SkippableFact]
-    public void WrongShapeAndDoraSites_AreRefusedByName()
+    public void WrongShapeAndLayerSiteDora_AreRefusedByName()
     {
         Skip.IfNot(Gate(out _), "No CUDA GPU / PTX");
         using var m = Build(false, null, null);
         using var wrong = ModelSiteLoraFixture.Build("wrong", Vocab + 7, Hidden, true, false);
         var ex = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(wrong));
         Assert.Contains("embed_tokens", ex.Message, StringComparison.Ordinal);
-        using var dora = new LoraAdapter("dora", 2, 4f, ["lm_head"]);
-        nint mag = LoraAdapter.AllocAligned(Vocab);
-        dora.AddLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite,
-            new LoraLayerWeights(LoraAdapter.AllocAligned(Vocab * 2), LoraAdapter.AllocAligned(2 * Hidden), Hidden, Vocab, MagnitudeHandle: mag));
-        var ex2 = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(dora));
+        // a magnitude on a layer site, next to a clean model-site pair: refused (the model sites alone would have been accepted)
+        using var kit = new ModelSiteLoraKit(Vocab, Hidden, true, true, dora: true);
+        Assert.Null(Record.Exception(() => m.RequireAdapterAcceptable(kit.Adapter)));   // model-site-only DoRA is accepted
+        using var kit2 = new ModelSiteLoraKit(Vocab, Hidden, true, true, dora: true);   // fresh adapter: admission is cached per instance
+        int qOut = Heads * HeadDim;
+        kit2.Adapter.AddLayerWeights(0, "self_attn.q_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(qOut * 2), LoraAdapter.AllocAligned(2 * Hidden), Hidden, qOut, MagnitudeHandle: LoraAdapter.AllocAligned(qOut)));
+        var ex2 = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(kit2.Adapter));
         Assert.Contains("DoRA", ex2.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("layer-level", ex2.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // ---- DoRA at the model sites (#2333 phase 2) -------------------------------------------------------------------------------------------------------------------------------------------------------
+    // Oracle: the SAME host on a model whose table / head is rebuilt as g (.) (W + dW) in double (ModelSiteLoraKit.DoraMerge*, independent of ModelSiteDora and of every kernel; peft DoraEmbeddingVariant /
+    // DoraLinearVariant). Magnitudes are spread 0.6..2.4 so g is far from 1: a dropped g moves the logits by an order of magnitude.
+
+    private static (ModelSiteLoraKit Kit, Func<float[], float[]>? EmbFn, Func<float[], float[]>? HeadFn) DoraKit(bool embed, bool head, float embScale = 1.5f, float headScale = 0.75f)
+    {
+        var kit = new ModelSiteLoraKit(Vocab, Hidden, embed, head, embRank: 5, embScale: embScale, headRank: 3, headScale: headScale, amp: 0.3f, seed: 11, dora: true);
+        return (kit, embed ? t => kit.DoraMergeEmbedding(t, Vocab, Hidden) : null, head ? t => kit.DoraMergeHead(t, Vocab, Hidden) : null);
+    }
+
+    private void AssertDoraMatchesMerged(bool embed, bool head, string tag, float embScale = 1.5f, float headScale = 0.75f)
+    {
+        var (kit, eFn, hFn) = DoraKit(embed, head, embScale, headScale);
+        using var _k = kit;
+        using var runtime = Build(false, null, null);
+        using var merged = Build(false, null, null, embFn: eFn, headFn: hFn);
+        float[] expected = Logits(merged, null), actual = Logits(runtime, kit.Adapter), baseline = Logits(runtime, null);
+        float moved = Worst(expected, baseline), err = Worst(expected, actual);
+        _out.WriteLine($"{tag}: effect {moved:E3}, runtime-vs-merged-DoRA {err:E3}, bounce bytes {runtime.ModelSiteLoraForTest.LastDoraBounceBytes}");
+        Assert.True(moved > 5e-2f, $"fixture too weak: the DoRA adapter moves the logits by only {moved:E2}");
+        Assert.True(err <= 0.05f * moved, $"{tag}: runtime vs merged DoRA {err:E3} (effect {moved:E3})");
+    }
+
+    [SkippableFact] public void Dora_EmbeddingAndHead_MatchMergedDoraWeights() { Skip.IfNot(Gate(out _), "No CUDA GPU / PTX"); AssertDoraMatchesMerged(true, true, "DoRA both"); }
+    [SkippableFact] public void Dora_EmbeddingOnly_MatchesMergedDoraWeights() { Skip.IfNot(Gate(out _), "No CUDA GPU / PTX"); AssertDoraMatchesMerged(true, false, "DoRA embedding only"); }
+    [SkippableFact] public void Dora_HeadOnly_MatchesMergedDoraWeights() { Skip.IfNot(Gate(out _), "No CUDA GPU / PTX"); AssertDoraMatchesMerged(false, true, "DoRA head only"); }
+
+    /// <summary>DoRA at scale 0 is NOT the base path (peft): g = m / ||W|| still rescales every feature. The oracle is the merged table g (.) W; the base model must differ from it.</summary>
+    [SkippableFact]
+    public void Dora_AtScaleZero_StillRescalesByMagnitudeOverNorm()
+    {
+        Skip.IfNot(Gate(out _), "No CUDA GPU / PTX");
+        AssertDoraMatchesMerged(true, true, "DoRA scale 0", embScale: 0f, headScale: 0f);
+    }
+
+    /// <summary>The g vector is built once per adapter (admission) and reused by every later forward, and the transient device-to-host table copy is exactly the two stored tables.</summary>
+    [SkippableFact]
+    public void Dora_GIsBuiltOncePerAdapter()
+    {
+        Skip.IfNot(Gate(out _), "No CUDA GPU / PTX");
+        var (kit, _, _) = DoraKit(true, true);
+        using var _k = kit;
+        using var runtime = Build(false, null, null);
+        _ = Logits(runtime, kit.Adapter);
+        long first = runtime.ModelSiteLoraForTest.LastDoraBounceBytes;
+        Assert.Equal((long)Vocab * Hidden * (sizeof(float) + sizeof(ushort)), first);   // this fixture's device tables (F32 embedding, F16 head), each copied once
+        _ = Logits(runtime, kit.Adapter);
+        Assert.Equal(first, runtime.ModelSiteLoraForTest.LastDoraBounceBytes);   // not recomputed
+    }
+
+    /// <summary>Wrong g must be caught: dropped (plain LoRA), shifted by one feature, in reverse order. Each at both sites.</summary>
+    [SkippableTheory]
+    [InlineData("DropDoraScale", true)]
+    [InlineData("DoraShiftedG", true)]
+    [InlineData("DoraReversedG", true)]
+    [InlineData("DropDoraScale", false)]
+    [InlineData("DoraShiftedG", false)]
+    [InlineData("DoraReversedG", false)]
+    public void Dora_Mutants_AreCaught(string mutantName, bool embedding)
+    {
+        var mutant = Enum.Parse<CudaModelSiteLora.Mutant>(mutantName);
+        Skip.IfNot(Gate(out _), "No CUDA GPU / PTX");
+        var (kit, eFn, hFn) = DoraKit(embedding, !embedding);
+        using var _k = kit;
+        using var runtime = Build(false, null, null);
+        using var merged = Build(false, null, null, embFn: eFn, headFn: hFn);
+        float[] expected = Logits(merged, null);
+        float good = Worst(expected, Logits(runtime, kit.Adapter)), moved = Worst(expected, Logits(runtime, null));
+        runtime.ModelSiteLoraForTest.Mutation = mutant;
+        float bad = Worst(expected, Logits(runtime, kit.Adapter));
+        runtime.ModelSiteLoraForTest.Mutation = CudaModelSiteLora.Mutant.None;
+        _out.WriteLine($"{mutant} ({(embedding ? "embedding" : "head")}): correct {good:E3}, mutant {bad:E3}, effect {moved:E3}");
+        Assert.True(good <= 0.05f * moved, $"unmutated run is not within tolerance ({good:E3}, effect {moved:E3})");
+        Assert.True(bad > 0.2f * moved && bad > 4f * good, $"mutant {mutant} was not caught: {bad:E3} vs correct {good:E3} (effect {moved:E3})");
     }
 }

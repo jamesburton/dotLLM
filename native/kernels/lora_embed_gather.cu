@@ -35,3 +35,34 @@ extern "C" __global__ void __launch_bounds__(128) lora_embed_gather_f16(
         tmp[(size_t)t * (size_t)rank + (size_t)r] = v;
     }
 }
+
+// DoRA at the model-level sites (issue #2333 phase 2): the per-feature magnitude scale g, applied after the LoRA delta.
+//
+//   x[row, c] *= g[c]        g [cols] F16 (ModelSiteDora, computed once per adapter at admission)
+//
+// Embedding rows: c = hidden column (g is per hidden column; the norm ran over the vocabulary axis). Head logits: c = vocab row (g is per vocab entry).
+// The scale is applied even when the LoRA scale is 0 (DoRA at scale 0 still rescales by m / ||W||). Indexing is size_t.
+// mutant: 1 = shifted g (g[c + 1], wrapping), 2 = reversed g (g[cols - 1 - c]: a wrong axis order). 0 in production.
+extern "C" __global__ void __launch_bounds__(256) lora_scale_cols_f32(
+    float* __restrict__ x, const half* __restrict__ g, const int rows, const int cols, const int mutant)
+{
+    const size_t n = (size_t)rows * (size_t)cols;
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n; i += (size_t)gridDim.x * 256)
+    {
+        int c = (int)(i % (size_t)cols);
+        if (mutant == 1) c = (c + 1) % cols; else if (mutant == 2) c = cols - 1 - c;
+        x[i] = x[i] * __half2float(g[c]);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) lora_scale_cols_f16(
+    half* __restrict__ x, const half* __restrict__ g, const int rows, const int cols, const int mutant)
+{
+    const size_t n = (size_t)rows * (size_t)cols;
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n; i += (size_t)gridDim.x * 256)
+    {
+        int c = (int)(i % (size_t)cols);
+        if (mutant == 1) c = (c + 1) % cols; else if (mutant == 2) c = cols - 1 - c;
+        x[i] = __float2half(__half2float(x[i]) * __half2float(g[c]));
+    }
+}

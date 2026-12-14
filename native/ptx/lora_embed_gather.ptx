@@ -133,4 +133,340 @@ $L__BB0_9:
 	ret;
 
 }
+	// .globl	lora_scale_cols_f32
+.visible .entry lora_scale_cols_f32(
+	.param .u64 lora_scale_cols_f32_param_0,
+	.param .u64 lora_scale_cols_f32_param_1,
+	.param .u32 lora_scale_cols_f32_param_2,
+	.param .u32 lora_scale_cols_f32_param_3,
+	.param .u32 lora_scale_cols_f32_param_4
+)
+.maxntid 256, 1, 1
+{
+	.reg .pred 	%p<10>;
+	.reg .b16 	%rs<4>;
+	.reg .f32 	%f<10>;
+	.reg .b32 	%r<22>;
+	.reg .b64 	%rd<51>;
+
+
+	ld.param.u64 	%rd22, [lora_scale_cols_f32_param_0];
+	ld.param.u64 	%rd23, [lora_scale_cols_f32_param_1];
+	ld.param.u32 	%r3, [lora_scale_cols_f32_param_2];
+	ld.param.u32 	%r1, [lora_scale_cols_f32_param_3];
+	ld.param.u32 	%r2, [lora_scale_cols_f32_param_4];
+	cvta.to.global.u64 	%rd1, %rd23;
+	cvta.to.global.u64 	%rd2, %rd22;
+	cvt.s64.s32 	%rd3, %r1;
+	mul.wide.s32 	%rd4, %r1, %r3;
+	mov.u32 	%r4, %ctaid.x;
+	mul.wide.u32 	%rd24, %r4, 256;
+	mov.u32 	%r5, %tid.x;
+	cvt.u64.u32 	%rd25, %r5;
+	add.s64 	%rd45, %rd24, %rd25;
+	setp.ge.u64 	%p1, %rd45, %rd4;
+	@%p1 bra 	$L__BB1_18;
+
+	mov.u32 	%r6, %nctaid.x;
+	mul.wide.u32 	%rd6, %r6, 256;
+	setp.eq.s32 	%p2, %r2, 1;
+	@%p2 bra 	$L__BB1_8;
+
+	setp.ne.s32 	%p3, %r2, 2;
+	@%p3 bra 	$L__BB1_13;
+
+	cvt.u32.u64 	%r7, %rd3;
+
+$L__BB1_4:
+	or.b64  	%rd26, %rd45, %rd3;
+	and.b64  	%rd27, %rd26, -4294967296;
+	setp.eq.s64 	%p4, %rd27, 0;
+	@%p4 bra 	$L__BB1_6;
+
+	rem.u64 	%rd46, %rd45, %rd3;
+	bra.uni 	$L__BB1_7;
+
+$L__BB1_6:
+	cvt.u32.u64 	%r8, %rd45;
+	rem.u32 	%r9, %r8, %r7;
+	cvt.u64.u32 	%rd46, %r9;
+
+$L__BB1_7:
+	cvt.u32.u64 	%r10, %rd46;
+	not.b32 	%r11, %r10;
+	add.s32 	%r12, %r11, %r1;
+	shl.b64 	%rd28, %rd45, 2;
+	add.s64 	%rd29, %rd2, %rd28;
+	ld.global.f32 	%f2, [%rd29];
+	mul.wide.s32 	%rd30, %r12, 2;
+	add.s64 	%rd31, %rd1, %rd30;
+	ld.global.nc.u16 	%rs1, [%rd31];
+	// begin inline asm
+	{  cvt.f32.f16 %f1, %rs1;}
+
+	// end inline asm
+	mul.f32 	%f3, %f2, %f1;
+	st.global.f32 	[%rd29], %f3;
+	add.s64 	%rd45, %rd45, %rd6;
+	setp.lt.u64 	%p5, %rd45, %rd4;
+	@%p5 bra 	$L__BB1_4;
+	bra.uni 	$L__BB1_18;
+
+$L__BB1_8:
+	cvt.u32.u64 	%r13, %rd3;
+
+$L__BB1_9:
+	or.b64  	%rd32, %rd45, %rd3;
+	and.b64  	%rd33, %rd32, -4294967296;
+	setp.eq.s64 	%p6, %rd33, 0;
+	@%p6 bra 	$L__BB1_11;
+
+	rem.u64 	%rd48, %rd45, %rd3;
+	bra.uni 	$L__BB1_12;
+
+$L__BB1_11:
+	cvt.u32.u64 	%r14, %rd45;
+	rem.u32 	%r15, %r14, %r13;
+	cvt.u64.u32 	%rd48, %r15;
+
+$L__BB1_12:
+	cvt.u32.u64 	%r16, %rd48;
+	add.s32 	%r17, %r16, 1;
+	rem.s32 	%r18, %r17, %r1;
+	shl.b64 	%rd34, %rd45, 2;
+	add.s64 	%rd35, %rd2, %rd34;
+	ld.global.f32 	%f5, [%rd35];
+	mul.wide.s32 	%rd36, %r18, 2;
+	add.s64 	%rd37, %rd1, %rd36;
+	ld.global.nc.u16 	%rs2, [%rd37];
+	// begin inline asm
+	{  cvt.f32.f16 %f4, %rs2;}
+
+	// end inline asm
+	mul.f32 	%f6, %f5, %f4;
+	st.global.f32 	[%rd35], %f6;
+	add.s64 	%rd45, %rd45, %rd6;
+	setp.lt.u64 	%p7, %rd45, %rd4;
+	@%p7 bra 	$L__BB1_9;
+	bra.uni 	$L__BB1_18;
+
+$L__BB1_13:
+	cvt.u32.u64 	%r19, %rd3;
+
+$L__BB1_14:
+	or.b64  	%rd38, %rd45, %rd3;
+	and.b64  	%rd39, %rd38, -4294967296;
+	setp.eq.s64 	%p8, %rd39, 0;
+	@%p8 bra 	$L__BB1_16;
+
+	rem.u64 	%rd50, %rd45, %rd3;
+	bra.uni 	$L__BB1_17;
+
+$L__BB1_16:
+	cvt.u32.u64 	%r20, %rd45;
+	rem.u32 	%r21, %r20, %r19;
+	cvt.u64.u32 	%rd50, %r21;
+
+$L__BB1_17:
+	shl.b64 	%rd40, %rd45, 2;
+	add.s64 	%rd41, %rd2, %rd40;
+	ld.global.f32 	%f8, [%rd41];
+	shl.b64 	%rd42, %rd50, 32;
+	shr.s64 	%rd43, %rd42, 31;
+	add.s64 	%rd44, %rd1, %rd43;
+	ld.global.nc.u16 	%rs3, [%rd44];
+	// begin inline asm
+	{  cvt.f32.f16 %f7, %rs3;}
+
+	// end inline asm
+	mul.f32 	%f9, %f8, %f7;
+	st.global.f32 	[%rd41], %f9;
+	add.s64 	%rd45, %rd45, %rd6;
+	setp.lt.u64 	%p9, %rd45, %rd4;
+	@%p9 bra 	$L__BB1_14;
+
+$L__BB1_18:
+	ret;
+
+}
+	// .globl	lora_scale_cols_f16
+.visible .entry lora_scale_cols_f16(
+	.param .u64 lora_scale_cols_f16_param_0,
+	.param .u64 lora_scale_cols_f16_param_1,
+	.param .u32 lora_scale_cols_f16_param_2,
+	.param .u32 lora_scale_cols_f16_param_3,
+	.param .u32 lora_scale_cols_f16_param_4
+)
+.maxntid 256, 1, 1
+{
+	.reg .pred 	%p<10>;
+	.reg .b16 	%rs<10>;
+	.reg .f32 	%f<10>;
+	.reg .b32 	%r<22>;
+	.reg .b64 	%rd<51>;
+
+
+	ld.param.u64 	%rd22, [lora_scale_cols_f16_param_0];
+	ld.param.u64 	%rd23, [lora_scale_cols_f16_param_1];
+	ld.param.u32 	%r3, [lora_scale_cols_f16_param_2];
+	ld.param.u32 	%r1, [lora_scale_cols_f16_param_3];
+	ld.param.u32 	%r2, [lora_scale_cols_f16_param_4];
+	cvta.to.global.u64 	%rd1, %rd23;
+	cvta.to.global.u64 	%rd2, %rd22;
+	cvt.s64.s32 	%rd3, %r1;
+	mul.wide.s32 	%rd4, %r1, %r3;
+	mov.u32 	%r4, %ctaid.x;
+	mul.wide.u32 	%rd24, %r4, 256;
+	mov.u32 	%r5, %tid.x;
+	cvt.u64.u32 	%rd25, %r5;
+	add.s64 	%rd45, %rd24, %rd25;
+	setp.ge.u64 	%p1, %rd45, %rd4;
+	@%p1 bra 	$L__BB2_18;
+
+	mov.u32 	%r6, %nctaid.x;
+	mul.wide.u32 	%rd6, %r6, 256;
+	setp.eq.s32 	%p2, %r2, 1;
+	@%p2 bra 	$L__BB2_8;
+
+	setp.ne.s32 	%p3, %r2, 2;
+	@%p3 bra 	$L__BB2_13;
+
+	cvt.u32.u64 	%r7, %rd3;
+
+$L__BB2_4:
+	or.b64  	%rd26, %rd45, %rd3;
+	and.b64  	%rd27, %rd26, -4294967296;
+	setp.eq.s64 	%p4, %rd27, 0;
+	@%p4 bra 	$L__BB2_6;
+
+	rem.u64 	%rd46, %rd45, %rd3;
+	bra.uni 	$L__BB2_7;
+
+$L__BB2_6:
+	cvt.u32.u64 	%r8, %rd45;
+	rem.u32 	%r9, %r8, %r7;
+	cvt.u64.u32 	%rd46, %r9;
+
+$L__BB2_7:
+	cvt.u32.u64 	%r10, %rd46;
+	not.b32 	%r11, %r10;
+	add.s32 	%r12, %r11, %r1;
+	shl.b64 	%rd28, %rd45, 1;
+	add.s64 	%rd29, %rd2, %rd28;
+	ld.global.u16 	%rs1, [%rd29];
+	// begin inline asm
+	{  cvt.f32.f16 %f1, %rs1;}
+
+	// end inline asm
+	mul.wide.s32 	%rd30, %r12, 2;
+	add.s64 	%rd31, %rd1, %rd30;
+	ld.global.nc.u16 	%rs2, [%rd31];
+	// begin inline asm
+	{  cvt.f32.f16 %f2, %rs2;}
+
+	// end inline asm
+	mul.f32 	%f3, %f1, %f2;
+	// begin inline asm
+	{  cvt.rn.f16.f32 %rs3, %f3;}
+
+	// end inline asm
+	st.global.u16 	[%rd29], %rs3;
+	add.s64 	%rd45, %rd45, %rd6;
+	setp.lt.u64 	%p5, %rd45, %rd4;
+	@%p5 bra 	$L__BB2_4;
+	bra.uni 	$L__BB2_18;
+
+$L__BB2_8:
+	cvt.u32.u64 	%r13, %rd3;
+
+$L__BB2_9:
+	or.b64  	%rd32, %rd45, %rd3;
+	and.b64  	%rd33, %rd32, -4294967296;
+	setp.eq.s64 	%p6, %rd33, 0;
+	@%p6 bra 	$L__BB2_11;
+
+	rem.u64 	%rd48, %rd45, %rd3;
+	bra.uni 	$L__BB2_12;
+
+$L__BB2_11:
+	cvt.u32.u64 	%r14, %rd45;
+	rem.u32 	%r15, %r14, %r13;
+	cvt.u64.u32 	%rd48, %r15;
+
+$L__BB2_12:
+	cvt.u32.u64 	%r16, %rd48;
+	add.s32 	%r17, %r16, 1;
+	rem.s32 	%r18, %r17, %r1;
+	shl.b64 	%rd34, %rd45, 1;
+	add.s64 	%rd35, %rd2, %rd34;
+	ld.global.u16 	%rs4, [%rd35];
+	// begin inline asm
+	{  cvt.f32.f16 %f4, %rs4;}
+
+	// end inline asm
+	mul.wide.s32 	%rd36, %r18, 2;
+	add.s64 	%rd37, %rd1, %rd36;
+	ld.global.nc.u16 	%rs5, [%rd37];
+	// begin inline asm
+	{  cvt.f32.f16 %f5, %rs5;}
+
+	// end inline asm
+	mul.f32 	%f6, %f4, %f5;
+	// begin inline asm
+	{  cvt.rn.f16.f32 %rs6, %f6;}
+
+	// end inline asm
+	st.global.u16 	[%rd35], %rs6;
+	add.s64 	%rd45, %rd45, %rd6;
+	setp.lt.u64 	%p7, %rd45, %rd4;
+	@%p7 bra 	$L__BB2_9;
+	bra.uni 	$L__BB2_18;
+
+$L__BB2_13:
+	cvt.u32.u64 	%r19, %rd3;
+
+$L__BB2_14:
+	or.b64  	%rd38, %rd45, %rd3;
+	and.b64  	%rd39, %rd38, -4294967296;
+	setp.eq.s64 	%p8, %rd39, 0;
+	@%p8 bra 	$L__BB2_16;
+
+	rem.u64 	%rd50, %rd45, %rd3;
+	bra.uni 	$L__BB2_17;
+
+$L__BB2_16:
+	cvt.u32.u64 	%r20, %rd45;
+	rem.u32 	%r21, %r20, %r19;
+	cvt.u64.u32 	%rd50, %r21;
+
+$L__BB2_17:
+	shl.b64 	%rd40, %rd45, 1;
+	add.s64 	%rd41, %rd2, %rd40;
+	ld.global.u16 	%rs7, [%rd41];
+	// begin inline asm
+	{  cvt.f32.f16 %f7, %rs7;}
+
+	// end inline asm
+	shl.b64 	%rd42, %rd50, 32;
+	shr.s64 	%rd43, %rd42, 31;
+	add.s64 	%rd44, %rd1, %rd43;
+	ld.global.nc.u16 	%rs8, [%rd44];
+	// begin inline asm
+	{  cvt.f32.f16 %f8, %rs8;}
+
+	// end inline asm
+	mul.f32 	%f9, %f7, %f8;
+	// begin inline asm
+	{  cvt.rn.f16.f32 %rs9, %f9;}
+
+	// end inline asm
+	st.global.u16 	[%rd41], %rs9;
+	add.s64 	%rd45, %rd45, %rd6;
+	setp.lt.u64 	%p9, %rd45, %rd4;
+	@%p9 bra 	$L__BB2_14;
+
+$L__BB2_18:
+	ret;
+
+}
 

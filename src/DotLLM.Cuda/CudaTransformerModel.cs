@@ -42,9 +42,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaTransformerModel));   // #2171: DoRA is not additive; the delta kernels have no per-output scale yet
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerDora(adapter, nameof(CudaTransformerModel));   // #2171: DoRA is not additive; the layer-site delta kernels have no per-output scale yet (#2375). The two model sites apply it (#2333).
         // #2332: the embedding and LM-head sites are applied by every forward of this host (CudaModelSiteLora); checked once here, and skipped by the per-layer validators below.
-        DotLLM.Core.Lora.LoraModelSites.Require(adapter, nameof(CudaTransformerModel), Config.VocabSize, Config.HiddenSize, DotLLM.Core.Lora.ModelSiteSupport.Both);
+        DotLLM.Core.Lora.LoraModelSites.Require(adapter, nameof(CudaTransformerModel), Config.VocabSize, Config.HiddenSize, DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);
         if (_isGemmaFamily)
         {
             ValidateF32DenseAdapter(adapter);
@@ -400,7 +400,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     private CudaModelSiteLora? _modelSite;   // #2332: embedding / LM-head LoRA (staged factors per adapter + the stage-1 scratch), created on first use
 
     /// <summary>The embedding / LM-head LoRA applier (#2332).</summary>
-    private CudaModelSiteLora ModelSite => _modelSite ??= new CudaModelSiteLora(_kernels);
+    private CudaModelSiteLora ModelSite => _modelSite ??= new CudaModelSiteLora(_kernels) { DoraTables = CudaModelSiteLora.TablesFromWeights(_weights, _cpuWeights) };
 
     /// <summary>Test seam: the model-site LoRA applier (mutants, launch counter).</summary>
     internal CudaModelSiteLora ModelSiteLoraForTest => ModelSite;
@@ -4167,7 +4167,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                         _cpuWeights.OutputInputDim);
                     // #2332: LM-head LoRA on the host logits (the head runs on the CPU here): the shared CPU reference, before any soft-cap
                     if (_currentAdapter is not null && ModelSiteWeights is not null)
-                        DotLLM.Models.Architectures.ModelSiteLora.ApplyHead(_currentAdapter, pNorm, (float*)result.DataPointer, 1, hiddenSize, vocabSize, null);
+                        DotLLM.Models.Architectures.ModelSiteLora.ApplyHead(_currentAdapter, pNorm, (float*)result.DataPointer, 1, hiddenSize, vocabSize, null, ModelSite.HostHeadG(_currentAdapter));
                 }
             }
             finally
@@ -4333,7 +4333,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                         _cpuWeights.OutputInputDim);
                     // #2332: LM-head LoRA on the host logits (the head runs on the CPU here): the shared CPU reference, before any soft-cap
                     if (_currentAdapter is not null && ModelSiteWeights is not null)
-                        DotLLM.Models.Architectures.ModelSiteLora.ApplyHead(_currentAdapter, pNorm, (float*)result.DataPointer, 1, hiddenSize, vocabSize, null);
+                        DotLLM.Models.Architectures.ModelSiteLora.ApplyHead(_currentAdapter, pNorm, (float*)result.DataPointer, 1, hiddenSize, vocabSize, null, ModelSite.HostHeadG(_currentAdapter));
                 }
             }
             finally

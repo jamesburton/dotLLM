@@ -81,6 +81,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
     private readonly CudaModule? _loraDeltaF16ActModule;
     private readonly CudaModule? _loraEmbedGatherModule;
     private readonly nint _loraBReduceF16ActFunc, _loraAApplyF16ActFunc;
+    private readonly nint _loraScaleColsF32Func, _loraScaleColsF16Func;   // lora_embed_gather.ptx: DoRA per-feature scale (#2333)
     private readonly nint _loraEmbedGatherFunc;   // lora_embed_gather_f16.ptx (#2332)
     private readonly CudaModule _quantizedGemvF32InModule;
     private readonly CudaModule? _quantizedGemvMmqModule;
@@ -846,6 +847,8 @@ public sealed unsafe partial class CudaKernels : IDisposable
         {
             _loraEmbedGatherModule = CudaModule.LoadFromFile(loraEmbedGatherPath);
             _loraEmbedGatherFunc = _loraEmbedGatherModule.TryGetFunction("lora_embed_gather_f16");
+            _loraScaleColsF32Func = _loraEmbedGatherModule.TryGetFunction("lora_scale_cols_f32");
+            _loraScaleColsF16Func = _loraEmbedGatherModule.TryGetFunction("lora_scale_cols_f16");
         }
         _quantizedGemvF32InModule = CudaModule.LoadFromFile(Path.Combine(ptxDir, "quantized_gemv_f32in.ptx"));
         _i2sGemvModule = CudaModule.LoadFromFile(Path.Combine(ptxDir, "i2_s_gemv.ptx"));

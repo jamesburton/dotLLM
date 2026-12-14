@@ -1,4 +1,8 @@
+using System.Runtime.InteropServices;
+using DotLLM.Core.Configuration;
 using DotLLM.Core.Lora;
+using DotLLM.Cpu.Kernels;
+using DotLLM.Models.Architectures;
 using DotLLM.Cuda.Interop;
 
 namespace DotLLM.Cuda;
@@ -39,6 +43,97 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
         EmbeddingWrongARank,
         /// <summary>The embedding delta joins AFTER the embedding scale (Gemma's sqrt(hidden)) instead of before it. Inert on a host without one.</summary>
         EmbeddingAfterScale,
+        /// <summary>DoRA: the per-feature scale g is not applied (the site runs as plain LoRA).</summary>
+        DropDoraScale,
+        /// <summary>DoRA: g is read shifted by one feature.</summary>
+        DoraShiftedG,
+        /// <summary>DoRA: g is read in reverse feature order (a wrong axis order).</summary>
+        DoraReversedG,
+    }
+
+    /// <summary>The F16 DoRA <c>g</c> of one model site: a host copy (for the host-side row / head paths) and a device copy (for the GPU paths).</summary>
+    internal sealed class DoraG : IDisposable
+    {
+        /// <summary>Features: hidden (embedding) or vocab (head).</summary>
+        public int Count { get; }
+        /// <summary>Host F16 vector (64-byte aligned native memory).</summary>
+        public nint Host { get; private set; }
+        /// <summary>Device F16 vector.</summary>
+        public nint Device { get; private set; }
+        internal DoraG(float[] g)
+        {
+            Count = g.Length;
+            Host = (nint)NativeMemory.AlignedAlloc((nuint)(g.Length * sizeof(ushort)), 64);
+            var h = (Half*)Host;
+            for (int i = 0; i < g.Length; i++) h[i] = (Half)g[i];
+            try
+            {
+                CudaAdmission.EnsureFits($"DoRA model-site g vector ({g.Length} features)", (long)g.Length * sizeof(ushort), remedies: "Free GPU memory");
+                CudaDriverApi.cuMemAlloc_v2(out nint d, (nuint)((long)g.Length * sizeof(ushort))).ThrowOnError();
+                Device = d;
+                CudaDriverApi.cuMemcpyHtoD_v2(d, Host, (nuint)((long)g.Length * sizeof(ushort))).ThrowOnError();
+            }
+            catch { Dispose(); throw; }
+        }
+        /// <inheritdoc/>
+        public void Dispose()
+        {
+            if (Host != 0) { NativeMemory.AlignedFree((void*)Host); Host = 0; }
+            if (Device != 0) { CudaDriverApi.cuMemFree_v2(Device); Device = 0; }
+        }
+    }
+
+    /// <summary>
+    /// A base table for the DoRA norms: its pointer, its storage type, and whether the pointer is a DEVICE address (the table lives only in VRAM: it is copied to a transient host buffer at
+    /// admission, freed right after, and the cost is recorded in <see cref="LastDoraBounceBytes"/>).
+    /// </summary>
+    internal readonly record struct DoraTable(nint Ptr, QuantizationType Qt, bool OnDevice = false);
+
+    /// <summary>Bytes of the transient device-to-host copy the last <see cref="EnsureDora"/> made (0 when every table was already host-readable). Test / diagnostic observable.</summary>
+    internal long LastDoraBounceBytes { get; private set; }
+
+    /// <summary>
+    /// The DoRA base-table provider of a host that keeps its tables on the device (and perhaps the CPU weights): host-readable CPU tables win, else the device tables the forward itself reads
+    /// (the F16 table, or the raw quantized one).
+    /// </summary>
+    /// <param name="w">The host's device weights.</param>
+    /// <param name="cpu">The host's retained CPU weights, or null.</param>
+    internal static Func<string, DoraTable?> TablesFromWeights(CudaWeights w, DotLLM.Models.Architectures.TransformerWeights? cpu) => site =>
+    {
+        if (site == LoraAdapter.EmbedTokensSite)
+        {
+            if (cpu is not null && cpu.TokenEmbedWeight != 0) return new DoraTable(cpu.TokenEmbedWeight, cpu.TokenEmbedQuantType);
+            if (w.TokenEmbedHost != 0) return new DoraTable(w.TokenEmbedHost, QuantizationType.F32);
+            return w.TokenEmbedDevice != 0 ? new DoraTable(w.TokenEmbedDevice, w.TokenEmbedQuantType, OnDevice: true) : null;
+        }
+        if (cpu is not null && cpu.OutputWeight != 0) return new DoraTable(cpu.OutputWeight, cpu.OutputQuantType);
+        if (w.OutputWeight != 0) return new DoraTable(w.OutputWeight, QuantizationType.F16, OnDevice: true);
+        return w.OutputWeightQuant != 0 ? new DoraTable(w.OutputWeightQuant, w.OutputQuantType, OnDevice: true) : null;
+    };
+
+    /// <summary>
+    /// The host's base tables for the DoRA norms (<c>g = m / ||W0 + s dW||</c> reads the base table once at admission): <c>embed_tokens</c> and <c>lm_head</c> name the site; null / a zero
+    /// pointer means this host cannot supply it and a DoRA magnitude on that site is refused by name.
+    /// </summary>
+    internal Func<string, DoraTable?>? DoraTables { get; set; }
+
+    private readonly List<(ILoraAdapter Adapter, DoraG? Emb, DoraG? Head)> _dora = [];
+
+    /// <summary>
+    /// The DoRA base-table provider of a GGUF-loaded host: <c>token_embd.weight</c> for the embedding site, <c>output.weight</c> (else the tied <c>token_embd.weight</c>) for the head, read in
+    /// place from the memory-mapped file the host keeps alive. Null when the host kept no <paramref name="gguf"/> (a DoRA magnitude is then refused by name).
+    /// </summary>
+    /// <param name="gguf">The host's GGUF file, or null.</param>
+    internal static Func<string, DoraTable?>? TablesFromGguf(DotLLM.Models.Gguf.GgufFile? gguf)
+    {
+        if (gguf is null) return null;
+        return site =>
+        {
+            var t = gguf.TensorsByName;
+            string name = site == LoraAdapter.LmHeadSite && t.ContainsKey("output.weight") ? "output.weight" : "token_embd.weight";
+            if (!t.TryGetValue(name, out var d)) return null;
+            return new DoraTable(new DotLLM.Models.Gguf.GgufDataBase(gguf).Of(in d), d.QuantizationType);
+        };
     }
 
     private readonly CudaKernels _kernels;
@@ -115,6 +210,8 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
     {
         for (int i = _cache.Count - 1; i >= 0; i--)
             if (LoraAdapterLifetime.SameAdapter(_cache[i].Adapter, released)) { _cache[i].Weights?.Dispose(); _cache.RemoveAt(i); }
+        for (int i = _dora.Count - 1; i >= 0; i--)
+            if (LoraAdapterLifetime.SameAdapter(_dora[i].Adapter, released)) { _dora[i].Emb?.Dispose(); _dora[i].Head?.Dispose(); _dora.RemoveAt(i); }
     }
 
     /// <summary>True when the kernels a model-site LoRA needs are loaded; throws a stale-PTX message otherwise.</summary>
@@ -134,6 +231,7 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
     /// <param name="rows">Rows of the largest embedding / head call.</param>
     public void EnsureScratch(ILoraAdapter adapter, int rows)
     {
+        EnsureDora(adapter);
         int maxRank = 0;
         foreach (var site in new[] { LoraModelSites.Embedding(adapter), LoraModelSites.Head(adapter) })
             if (site is { } w) maxRank = Math.Max(maxRank, adapter.RankFor(in w));
@@ -145,6 +243,88 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
         if (_tmp != 0) { CudaDriverApi.cuMemFree_v2(_tmp); _tmp = 0; _tmpBytes = 0; }
         CudaDriverApi.cuMemAlloc_v2(out _tmp, (nuint)need).ThrowOnError();
         _tmpBytes = need;
+    }
+
+    /// <summary>
+    /// DoRA at the model sites (#2333): builds, once per adapter object, the F16 <c>g</c> of each site that carries a magnitude vector, from the host's base table
+    /// (<see cref="ModelSiteDora.ComputeG(in LoraLayerWeights, string, nint, QuantizationType, int, int, int, float, DotLLM.Cpu.Threading.ComputeThreadPool?)"/>). Call before the forward enqueues anything:
+    /// a table type a row decode cannot read, a zero norm or a <c>g</c> beyond F16 range refuse here, by name. A no-op for a plain-LoRA adapter.
+    /// </summary>
+    /// <param name="adapter">The adapter.</param>
+    /// <exception cref="LoraNotSupportedException">The host has no base table for a DoRA site, or the table type is not row-decodable.</exception>
+    public void EnsureDora(ILoraAdapter adapter)
+    {
+        if (!adapter.HasDora) return;
+        int at = _dora.FindIndex(e => ReferenceEquals(e.Adapter, adapter));
+        if (at >= 0) { var hit = _dora[at]; _dora.RemoveAt(at); _dora.Add(hit); return; }
+        DoraG? emb = null, head = null;
+        LastDoraBounceBytes = 0;
+        try
+        {
+            foreach (var site in new[] { LoraAdapter.EmbedTokensSite, LoraAdapter.LmHeadSite })
+            {
+                if (adapter.GetLayerWeights(LoraAdapter.ModelLayerIndex, site) is not { HasMagnitude: true } w) continue;
+                bool isEmb = site == LoraAdapter.EmbedTokensSite;
+                var table = DoraTables?.Invoke(site);
+                if (table is not { Ptr: not 0 } t)
+                    throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}': DoRA at the '{site}' site needs the host base table to compute g = m / ||W + s dW||, and this host has none readable on the host (refused rather than run as plain LoRA).");
+                int vocab = isEmb ? w.InputDim : w.OutputDim, hidden = isEmb ? w.OutputDim : w.InputDim;
+                float[] g;
+                if (!t.OnDevice) g = ModelSiteDora.ComputeG(in w, site, t.Ptr, t.Qt, vocab, hidden, adapter.RankFor(in w), adapter.ScaleFor(in w));
+                else
+                {
+                    // the table lives only in VRAM: one transient host copy of its stored bytes (no expansion), freed right after the norms are read
+                    if (!ModelSiteDora.IsRowDecodable(t.Qt))
+                        throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}': DoRA at '{site}': the base table is stored as {t.Qt}, which a row decode does not read exactly; refused rather than run as plain LoRA.");
+                    long bytes = (long)vocab * Dequantize.RowByteSize(hidden, t.Qt);
+                    void* host = NativeMemory.AlignedAlloc((nuint)bytes, 64);
+                    try
+                    {
+                        CudaDriverApi.cuMemcpyDtoH_v2((nint)host, t.Ptr, (nuint)bytes).ThrowOnError();
+                        LastDoraBounceBytes += bytes;
+                        g = ModelSiteDora.ComputeG(in w, site, (nint)host, t.Qt, vocab, hidden, adapter.RankFor(in w), adapter.ScaleFor(in w));
+                    }
+                    finally { NativeMemory.AlignedFree(host); }
+                }
+                var dg = new DoraG(g);
+                if (isEmb) emb = dg; else head = dg;
+            }
+        }
+        catch { emb?.Dispose(); head?.Dispose(); throw; }
+        if (emb is null && head is null) return;
+        _dora.Add((adapter, emb, head));
+        if (_dora.Count > CacheSize) { _dora[0].Emb?.Dispose(); _dora[0].Head?.Dispose(); _dora.RemoveAt(0); }
+    }
+
+    /// <summary>
+    /// The DoRA <c>g</c> of <paramref name="source"/>'s <paramref name="site"/>, or null for a plain-LoRA site. A site that carries a magnitude but has no g (admission skipped) throws: it would run as plain LoRA.
+    /// </summary>
+    /// <param name="source">The adapter the staged factors came from (<see cref="CudaLoraWeightsF16.Source"/>).</param>
+    /// <param name="site">The model-site name.</param>
+    internal DoraG? DoraOf(ILoraAdapter? source, string site)
+    {
+        if (source is null || !source.HasDora) return null;
+        if (source.GetLayerWeights(LoraAdapter.ModelLayerIndex, site) is not { HasMagnitude: true }) return null;
+        for (int i = _dora.Count - 1; i >= 0; i--)
+            if (ReferenceEquals(_dora[i].Adapter, source) || LoraAdapterLifetime.SameAdapter(_dora[i].Adapter, source))
+                return (site == LoraAdapter.EmbedTokensSite ? _dora[i].Emb : _dora[i].Head)
+                    ?? throw new InvalidOperationException($"DoRA adapter '{source.Name}' has a magnitude on '{site}' but no g vector: the site would run as plain LoRA.");
+        throw new InvalidOperationException($"DoRA adapter '{source.Name}' has a magnitude on '{site}' but no g vector was built (EnsureDora was not called before the forward): the site would run as plain LoRA.");
+    }
+
+    /// <summary>Host F16 <c>g</c> of the embedding site of <paramref name="adapter"/> for the host-side row paths (<see cref="ModelSiteLora.AddEmbeddingRows"/>), 0 for plain LoRA.</summary>
+    /// <param name="adapter">The adapter.</param>
+    internal nint HostEmbeddingG(ILoraAdapter? adapter) => DoraOf(adapter, LoraAdapter.EmbedTokensSite)?.Host ?? 0;
+
+    /// <summary>Host F16 <c>g</c> of the head site of <paramref name="adapter"/> for the host-side head path (<see cref="ModelSiteLora.ApplyHead"/>), 0 for plain LoRA.</summary>
+    /// <param name="adapter">The adapter.</param>
+    internal nint HostHeadG(ILoraAdapter? adapter) => DoraOf(adapter, LoraAdapter.LmHeadSite)?.Host ?? 0;
+
+    private void ApplyDora(DoraG? g, nint x, int rows, bool f16, nint stream)
+    {
+        if (g is null || Mutation == Mutant.DropDoraScale) return;
+        int m = Mutation switch { Mutant.DoraShiftedG => 1, Mutant.DoraReversedG => 2, _ => 0 };
+        _kernels.LaunchLoraScaleCols(x, g.Device, rows, g.Count, f16, stream, m);
     }
 
     /// <summary>The <see cref="Mutant.EmbeddingAfterScale"/> mutant is active: a host that scales its embedding rows applies the delta after the scale instead of before it.</summary>
@@ -163,7 +343,8 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
     {
         if (w is null || Mutation == Mutant.DropEmbedding) return;
         if (!w.TryGet(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite, out nint a, out nint b, out int vocab, out int hiddenDim, out int rank, out float scale)) return;
-        if (scale == 0f) return;   // bit-identical to the base lookup
+        var dora = DoraOf(w.Source, LoraAdapter.EmbedTokensSite);   // DoRA: g (.) (row + delta), before any embedding scale; at scale 0 the delta is zero but g still applies
+        if (scale == 0f) { ApplyDora(dora, hidden, rows, hiddenIsF16, stream); return; }   // plain LoRA: bit-identical to the base lookup
         if (Mutation == Mutant.ScaleIgnored) scale = 1f;
         int gatherMutant = Mutation switch { Mutant.EmbeddingWrongToken => 1, Mutant.EmbeddingRowMajor => 2, _ => 0 };
         int rankA = Mutation == Mutant.EmbeddingWrongARank ? Math.Max(1, rank - 1) : rank;   // rankA != rank only under that mutant
@@ -177,6 +358,7 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
             else _kernels.LaunchLoraAApplyF16(_tmp, a, hidden, rows, hiddenDim, rankA, scale, stream);
             Launches++;
         }
+        ApplyDora(dora, hidden, rows, hiddenIsF16, stream);
     }
 
     /// <summary>
@@ -193,7 +375,8 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
     {
         if (w is null || Mutation == Mutant.DropHead) return;
         if (!w.TryGet(LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite, out nint a, out nint b, out int inDim, out int outDim, out int rank, out float scale)) return;
-        if (scale == 0f) return;
+        var dora = DoraOf(w.Source, LoraAdapter.LmHeadSite);   // DoRA: g (.) (W h + delta) on the raw logits; at scale 0 the delta is zero but g still applies
+        if (scale == 0f) { ApplyDora(dora, logits, rows, f16, stream); return; }
         if (Mutation == Mutant.ScaleIgnored) scale = 1f;
         int rankA = Mutation == Mutant.HeadWrongARank ? Math.Max(1, rank - 1) : rank;
         int passes = Mutation == Mutant.ApplyTwice ? 2 : 1;
@@ -209,11 +392,14 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
             else _kernels.LaunchLoraDeltaF16(x, b, a, _tmp, logits, rows, inDim, outDim, rank, scale, stream, rankA, tmpBf16: false);
             Launches++;
         }
+        ApplyDora(dora, logits, rows, f16, stream);
     }
 
     /// <inheritdoc/>
     public void Dispose()
     {
+        foreach (var (_, e, h) in _dora) { e?.Dispose(); h?.Dispose(); }
+        _dora.Clear();
         foreach (var (_, w) in _cache) w?.Dispose();
         _cache.Clear();
         if (_tmp != 0) { CudaDriverApi.cuMemFree_v2(_tmp); _tmp = 0; _tmpBytes = 0; }
