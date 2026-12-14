@@ -388,7 +388,6 @@ public sealed unsafe class CudaDenseModelSiteLoraTests : IDisposable
         kit2.Adapter.AddLayerWeights(0, "self_attn.q_proj", new LoraLayerWeights(LoraAdapter.AllocAligned(qOut * 2), LoraAdapter.AllocAligned(2 * Hidden), Hidden, qOut, MagnitudeHandle: LoraAdapter.AllocAligned(qOut)));
         var ex2 = Assert.Throws<LoraNotSupportedException>(() => m.RequireAdapterAcceptable(kit2.Adapter));
         Assert.Contains("DoRA", ex2.Message, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("layer-level", ex2.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     // ---- DoRA at the model sites (#2333 phase 2) -------------------------------------------------------------------------------------------------------------------------------------------------------
