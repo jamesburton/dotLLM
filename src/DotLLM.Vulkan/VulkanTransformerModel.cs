@@ -4579,7 +4579,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         bool resized = _state.EnsureCapacity(rows);
         // The absorbed kv_b chains use neither LoraDelta nor LoraDeltaSum, so their wide output (heads * (nope + v)) must not size those F32 scratches. The floor of 1 also
         // covers an experts-only adapter, which has no token-level site (the packed expert kernel keeps its stage-1 tmp in shared memory).
-        bool loraResized = _state.EnsureLoraScratch(vkLora.Rank, Math.Max(1, _mlaAbsorbed ? vkLora.MaxOutputDimExcept("kv_b_proj") : vkLora.MaxOutputDim));
+        bool loraResized = _state.EnsureLoraScratch(Math.Max(vkLora.Rank, vkLora.MaxLayerSiteRank), Math.Max(1, _mlaAbsorbed ? vkLora.MaxOutputDimExcept("kv_b_proj") : vkLora.MaxOutputDim));
         if (_mlaAbsorbed && vkLora.Has("kv_b_proj"))
             loraResized |= _state.EnsureMlaLoraHeadTmp(Config.NumAttentionHeads * vkLora.Rank * (MlaHeadTmpBf16 ? sizeof(ushort) : sizeof(float)));   // [seqLen, heads * rank] stage-1 scratch of the absorbed kv_b delta (#2158)
         if (resized || loraResized)
