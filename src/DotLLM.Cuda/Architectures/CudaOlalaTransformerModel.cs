@@ -433,8 +433,14 @@ public sealed unsafe partial class CudaOlalaTransformerModel : IModel
         fixed (int* p = ids) CudaDriverApi.cuMemcpyHtoD_v2(idDev, (nint)p, (nuint)(c * 4)).ThrowOnError();
         nint res = Scratch("res", c * H * act), mix = Scratch("mix", c * H * act);
 
-        _k.Embed(_embedKind, _embed, H, idDev, res, c, s);
-        ApplyModelEmbedding(idDev, res, c);   // #2332: embedding LoRA on the stored rows (no-op without an adapter)
+        if (EmbeddingLoraActive())
+        {
+            // #2332: the embedding delta joins the raw row BEFORE the L2 normalisation (HF applies normalize_embeddings_ngpt to the embedding module's output).
+            _k.EmbedRaw(_embedKind, _embed, H, idDev, res, c, s);
+            ApplyModelEmbedding(idDev, res, c);
+            _k.L2NormRows(res, H, c, s);
+        }
+        else _k.Embed(_embedKind, _embed, H, idDev, res, c, s);
         if (posBase == 0) Trace?.Invoke("embed", res, c, H);
         foreach (var b in _blocks)
         {

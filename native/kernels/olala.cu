@@ -401,7 +401,7 @@ extern "C" __global__ void __launch_bounds__(256) olala_geodesic(act_t* __restri
 }
 
 // ── embedding lookup + L2 normalisation (normalize_embeddings_ngpt). Dynamic smem: H floats. ──────────────────────────────
-template <int WT>
+template <int WT, bool NORM = true>
 __device__ __forceinline__ void embed_impl(const uint8_t* W, size_t rowBytes, const int* ids, act_t* out, int H)
 {
     extern __shared__ float srow[];
@@ -421,19 +421,39 @@ __device__ __forceinline__ void embed_impl(const uint8_t* W, size_t rowBytes, co
         srow[i] = v;
         ss += (double)v * (double)v;
     }
-    ss = blockSumD(ss, red);
-    float norm = fmaxf((float)sqrt(ss), 1e-12f);
+    // NORM = false (#2332): the raw lookup row, so the embedding LoRA delta can join BEFORE the L2 normalisation (olala_l2norm_rows).
+    float norm = 1.0f;
+    if (NORM)
+    {
+        ss = blockSumD(ss, red);
+        norm = fmaxf((float)sqrt(ss), 1e-12f);
+    }
     for (int i = threadIdx.x; i < H; i += blockDim.x) stA(out + (size_t)blockIdx.x * H + i, srow[i] / norm);
 }
 
 #define EMBED_KERNEL(NAME, WT)                                                                                                 \
     extern "C" __global__ void __launch_bounds__(256) NAME(const uint8_t* __restrict__ W, size_t rowBytes,                      \
         const int* __restrict__ ids, act_t* __restrict__ out, int H)                                                            \
-    { embed_impl<WT>(W, rowBytes, ids, out, H); }
+    { embed_impl<WT>(W, rowBytes, ids, out, H); }                                                                               \
+    extern "C" __global__ void __launch_bounds__(256) NAME##_raw(const uint8_t* __restrict__ W, size_t rowBytes,                \
+        const int* __restrict__ ids, act_t* __restrict__ out, int H)                                                            \
+    { embed_impl<WT, false>(W, rowBytes, ids, out, H); }
 
 EMBED_KERNEL(olala_embed_q8_0, WT_Q8_0)
 EMBED_KERNEL(olala_embed_bf16, WT_BF16)
 EMBED_KERNEL(olala_embed_f32, WT_F32)
+
+// In-place per-row L2 normalisation of the stored rows (the second half of olala_embed_*, after the embedding LoRA delta; #2332). One block per row.
+extern "C" __global__ void __launch_bounds__(256) olala_l2norm_rows(act_t* __restrict__ x, int H)
+{
+    __shared__ double red[32];
+    act_t* row = x + (size_t)blockIdx.x * H;
+    double ss = 0.0;
+    for (int i = threadIdx.x; i < H; i += blockDim.x) { double v = ldA(row + i); ss += v * v; }
+    ss = blockSumD(ss, red);
+    float norm = fmaxf((float)sqrt(ss), 1e-12f);
+    for (int i = threadIdx.x; i < H; i += blockDim.x) stA(row + i, ldA(row + i) / norm);
+}
 
 // ── Mamba-3 MIMO step, T tokens sequentially, one block (16 warps) per head. ───────────────────────────────────────────────
 // Per token (OlalaOps.Mamba3MimoStep): B/C RMSNorm (+bias, data-dependent rotation by the cumulative angle), then per P row

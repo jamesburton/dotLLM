@@ -19,9 +19,9 @@ internal enum OlalaWeightKind
 internal sealed unsafe class CudaOlalaKernels : IDisposable
 {
     private readonly CudaModule _module;
-    private readonly nint[] _gemv1 = new nint[4], _gemv8 = new nint[4], _moeUp = new nint[4], _moeDown = new nint[4], _embed = new nint[4];
+    private readonly nint[] _gemv1 = new nint[4], _gemv8 = new nint[4], _moeUp = new nint[4], _moeDown = new nint[4], _embed = new nint[4], _embedRaw = new nint[4];
     private readonly nint _route, _geodesic, _mamba, _tpaKv, _tpaCarry, _attn, _combine;
-    private readonly nint _loraB, _loraA, _loraMoeB, _loraMoeUp, _loraMoeDown, _loraEmbedGather, _loraAF32y;
+    private readonly nint _loraB, _loraA, _loraMoeB, _loraMoeUp, _loraMoeDown, _loraEmbedGather, _loraAF32y, _l2NormRows;
 
     private static readonly string[] Suffix = ["q8_0", "q6_k", "bf16", "f32"];
 
@@ -38,7 +38,7 @@ internal sealed unsafe class CudaOlalaKernels : IDisposable
                 _gemv8[i] = _module.GetFunction($"olala_gemv_{Suffix[i]}_t8");
                 _moeUp[i] = _module.GetFunction($"olala_moe_up_{Suffix[i]}");
                 _moeDown[i] = _module.GetFunction($"olala_moe_down_{Suffix[i]}");
-                if (i != (int)OlalaWeightKind.Q6_K) _embed[i] = _module.GetFunction($"olala_embed_{Suffix[i]}");
+                if (i != (int)OlalaWeightKind.Q6_K) { _embed[i] = _module.GetFunction($"olala_embed_{Suffix[i]}"); _embedRaw[i] = _module.GetFunction($"olala_embed_{Suffix[i]}_raw"); }
             }
             _route = _module.GetFunction("olala_route");
             _geodesic = _module.GetFunction("olala_geodesic");
@@ -51,6 +51,7 @@ internal sealed unsafe class CudaOlalaKernels : IDisposable
             _loraA = _module.GetFunction("olala_lora_a_apply");
             _loraEmbedGather = _module.GetFunction("olala_lora_embed_gather");   // #2332
             _loraAF32y = _module.GetFunction("olala_lora_a_apply_f32y");
+            _l2NormRows = _module.GetFunction("olala_l2norm_rows");
             _loraMoeB = _module.GetFunction("olala_lora_moe_b_reduce");
             _loraMoeUp = _module.GetFunction("olala_lora_moe_up_apply");
             _loraMoeDown = _module.GetFunction("olala_lora_moe_down_apply");
@@ -134,6 +135,21 @@ internal sealed unsafe class CudaOlalaKernels : IDisposable
         ulong rb = (ulong)RowBytes(kind, hidden);
         void** args = stackalloc void*[] { &w, &rb, &ids, &output, &hidden };
         Launch(_embed[(int)kind], (uint)tokens, 1, 256, (uint)(hidden * 4), stream, args);
+    }
+
+    /// <summary>The raw (un-normalised) lookup rows, for the embedding LoRA (#2332): the delta joins, then <see cref="L2NormRows"/> finishes what <see cref="Embed"/> does in one kernel.</summary>
+    public void EmbedRaw(OlalaWeightKind kind, nint w, int hidden, nint ids, nint output, int tokens, nint stream)
+    {
+        ulong rb = (ulong)RowBytes(kind, hidden);
+        void** args = stackalloc void*[] { &w, &rb, &ids, &output, &hidden };
+        Launch(_embedRaw[(int)kind], (uint)tokens, 1, 256, (uint)(hidden * 4), stream, args);
+    }
+
+    /// <summary>In-place per-row L2 normalisation of the stored rows.</summary>
+    public void L2NormRows(nint x, int hidden, int rows, nint stream)
+    {
+        void** args = stackalloc void*[] { &x, &hidden };
+        Launch(_l2NormRows, (uint)rows, 1, 256, 0, stream, args);
     }
 
     /// <summary>Mamba-3 MIMO step over <paramref name="tokens"/> tokens, one block per head; F32 state updated in place.</summary>

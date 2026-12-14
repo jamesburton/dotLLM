@@ -270,6 +270,9 @@ public sealed unsafe partial class CudaOlalaTransformerModel
         return true;
     }
 
+    private bool EmbeddingLoraActive()
+        => LoraActive && _loraWeights!.TryGet(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite, out _, out _, out _, out _, out _, out float scale) && SiteScale(scale) != 0f;
+
     /// <summary>
     /// The embedding LoRA on the stored activations (#2332): the F32 column gather of the down factor, then stage 2 on the BF16 (or F32 control) rows, before anything else touches them.
     /// A no-op without the site or at scale 0.
