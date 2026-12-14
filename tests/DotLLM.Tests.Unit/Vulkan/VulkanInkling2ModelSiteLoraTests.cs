@@ -55,8 +55,8 @@ public sealed unsafe class VulkanInkling2ModelSiteLoraTests : IDisposable
         SkipUnlessGpu();
         var b = Tables();
         float[] emb = (float[])b.Emb.Clone(), head = (float[])b.Head.Clone();
-        if (mergeEmb) { float[] d = (embSite ?? Emb).MergedTable(V, H); for (int i = 0; i < emb.Length; i++) emb[i] += d[i]; }
-        if (mergeHead) { float[] d = (headSite ?? Head).MergedTable(V, H); for (int i = 0; i < head.Length; i++) head[i] += d[i]; }
+        if (mergeEmb) emb = ModelSiteLoraVkHarness.Merge(emb, embSite ?? Emb, V, H);
+        if (mergeHead) head = ModelSiteLoraVkHarness.Merge(head, headSite ?? Head, V, H);
         var fx = new Inkling2LoraFixture { VocabOverride = V };
         _owned.Add(fx);
         fx.Tensors["token_embd.weight"] = ([H, V], emb);
@@ -235,19 +235,81 @@ public sealed unsafe class VulkanInkling2ModelSiteLoraTests : IDisposable
         Assert.True(textDiff > 1e-2f);
     }
 
+    // ── DoRA at the two model sites (#2333 phase 2) ─────────────────────────────────────────────────────────────────
+
+    private static readonly Site EmbD = Emb.WithMagnitude(V, H, 101), HeadD = Head.WithMagnitude(V, H, 102);
+
+    public static IEnumerable<object[]> DoraArms() =>
+        new[] { Inkling2ActFormat.F32, Inkling2ActFormat.F16, Inkling2ActFormat.Bf16 }.SelectMany(a => new[] { "embedding", "head", "both" }.Select(w => new object[] { a, w }));
+
+    private static (Site? E, Site? H) DoraOf(string which, bool zero = false)
+    {
+        Site? e = which != "head" ? EmbD : null, h = which != "embedding" ? HeadD : null;
+        if (zero) { e = e is null ? null : e with { Scale = 0f }; h = h is null ? null : h with { Scale = 0f }; }
+        return (e, h);
+    }
+
+    private static LoraAdapter DoraAdapter(Site? e, Site? h) => ToAdapter("i2-dora", 5, 7.5f, new[] { e, h }.Where(x => x is not null).Select(x => x!).ToArray());
+
+    /// <summary>g before token_embd_norm (embedding) and before the soft-cap (head), against a merged-DoRA GGUF; the Q8_0 base table is quantised in both arms.</summary>
     [SkippableTheory]
-    [InlineData("embed_tokens")]
-    [InlineData("lm_head")]
-    public void ADoraMagnitudeOnAModelSite_IsRefusedByName(string site)
+    [MemberData(nameof(DoraArms))]
+    public void Dora_MatchesTheMergedDoraModel(Inkling2ActFormat act, string which)
+    {
+        var (e, h) = DoraOf(which);
+        using var ad = DoraAdapter(e, h);
+        var hook = Build(act);
+        var merged = Build(act, mergeEmb: e is not null, mergeHead: h is not null, embSite: e, headSite: h);
+        var b = Go(hook.M, null); var hk = Go(hook.M, ad); var m = Go(merged.M, null);
+        float err = Worst(hk.Logits, m.Logits), effect = Worst(hk.Logits, b.Logits);
+        Console.WriteLine($"DoRA {which} [{act}]: hook vs merged {err:E3}, effect {effect:E3}, ratio {err / effect:E2}");
+        Assert.True(effect > 0.05f, $"fixture too weak: effect {effect:E2}");
+        Assert.True(err <= (act == Inkling2ActFormat.F32 ? 0.05f : 0.15f) * effect, $"DoRA {which} [{act}]: hook vs merged {err:E3} (effect {effect:E3})");
+    }
+
+    /// <summary>peft: DoRA at scale 0 still rescales (g = m / ||W||), it is not the base path.</summary>
+    [SkippableTheory]
+    [InlineData("embedding")]
+    [InlineData("head")]
+    public void Dora_AtScaleZero_StillRescales_NotTheBasePath(string which)
+    {
+        var (e, h) = DoraOf(which, zero: true);
+        using var ad = DoraAdapter(e, h);
+        var hook = Build(Inkling2ActFormat.F32);
+        var merged = Build(Inkling2ActFormat.F32, mergeEmb: e is not null, mergeHead: h is not null, embSite: e, headSite: h);
+        var b = Go(hook.M, null); var hk = Go(hook.M, ad); var m = Go(merged.M, null);
+        float err = Worst(hk.Logits, m.Logits), effect = Worst(hk.Logits, b.Logits);
+        Console.WriteLine($"DoRA scale 0 {which}: hook vs merged {err:E3}, effect over base {effect:E3}");
+        Assert.True(effect > 0.05f, $"a scale-0 DoRA site must still rescale: effect {effect:E2}");
+        Assert.True(err <= 0.05f * effect, $"scale-0 DoRA {which}: {err:E3} (effect {effect:E3})");
+    }
+
+    public static IEnumerable<object[]> DoraMutantCases() => ModelSiteLoraVkHarness.DoraMutantCases();
+
+    [SkippableTheory]
+    [MemberData(nameof(DoraMutantCases))]
+    public void DoraMutant_BreaksTheMergedDoraOracle(string mutantName, string which)
+    {
+        var (e, h) = DoraOf(which);
+        using var ad = DoraAdapter(e, h);
+        var hook = Build(Inkling2ActFormat.F32);
+        var merged = Build(Inkling2ActFormat.F32, mergeEmb: e is not null, mergeHead: h is not null, embSite: e, headSite: h);
+        var m = Go(merged.M, null); var b = Go(hook.M, null); var good = Go(hook.M, ad);
+        var bad = Go(hook.M, ad, Enum.Parse<ModelSiteLoraMutant>(mutantName));
+        float effect = Worst(good.Logits, b.Logits), okErr = Worst(good.Logits, m.Logits), badErr = Worst(bad.Logits, m.Logits);
+        Console.WriteLine($"DoRA {which} {mutantName}: real {okErr:E3}, mutant {badErr:E3}, effect {effect:E3}");
+        Assert.True(badErr > 4f * okErr && badErr > 0.25f * effect, $"{mutantName}: not noticed (real {okErr:E3}, mutant {badErr:E3}, effect {effect:E3})");
+    }
+
+    [SkippableFact]
+    public void Dora_OnALayerSite_IsStillRefusedByName()
     {
         var rig = Build(Inkling2ActFormat.F16);
-        var s = site == "embed_tokens" ? Emb : Head;
-        using var ad = new LoraAdapter("dora", s.Rank, s.Rank * s.Scale, [site]);
-        nint b = LoraAdapter.AllocAligned(s.B.Length), a = LoraAdapter.AllocAligned(s.A.Length), mag = LoraAdapter.AllocAligned(s.Out);
-        s.B.CopyTo(new Span<float>((void*)b, s.B.Length)); s.A.CopyTo(new Span<float>((void*)a, s.A.Length)); new Span<float>((void*)mag, s.Out).Fill(1f);
-        ad.AddLayerWeights(LoraAdapter.ModelLayerIndex, site, new LoraLayerWeights(a, b, s.In, s.Out, SiteRank: s.Rank, SiteScale: s.Scale, MagnitudeHandle: mag));
+        using var ad = DoraAdapter(EmbD, HeadD);
+        nint a = LoraAdapter.AllocAligned(H * 2), b = LoraAdapter.AllocAligned(H * 2), mag = LoraAdapter.AllocAligned(H);
+        new Span<float>((void*)mag, H).Fill(1f);
+        ad.AddLayerWeights(0, "attn_q", new LoraLayerWeights(a, b, H, H, SiteRank: 2, SiteScale: 1f, MagnitudeHandle: mag));
         var ex = Assert.Throws<LoraNotSupportedException>(() => Go(rig.M, ad));
-        Assert.Contains(site, ex.Message, StringComparison.Ordinal);
         Assert.Contains("DoRA", ex.Message, StringComparison.Ordinal);
     }
 }

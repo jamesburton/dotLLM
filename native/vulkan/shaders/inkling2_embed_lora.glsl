@@ -13,6 +13,7 @@ layout(set = 0, binding = 3, std430) writeonly buffer BufY   { ACT_T yout[]; };
 layout(set = 0, binding = 4, std430) readonly  buffer BufA   { uint aw[]; };
 layout(set = 0, binding = 5, std430) readonly  buffer BufB   { uint bw[]; };
 layout(set = 0, binding = 6, std430) readonly  buffer BufDId { uint dids[]; };
+layout(set = 0, binding = 7, std430) readonly  buffer BufDg  { uint gHalf[]; };   // DoRA g per hidden feature, F16 pairs; read only when gMode != 0 (#2333 phase 2)
 
 layout(push_constant) uniform PushConstants {
     uint H;
@@ -22,6 +23,7 @@ layout(push_constant) uniform PushConstants {
     uint fmt;
     uint vstride;
     float dscale;
+    uint gMode;   // 0: none; 1: row = g (.) (E + dscale dW) BEFORE the RMS norm; 2: g shifted by one feature (mutant seam)
 } pc;
 
 float loadFactor(bool fromA, uint e) {
@@ -48,7 +50,13 @@ float elem(uint id, uint k) {
 float elemL(uint id, uint did, uint k) {
     float acc = 0.0;
     for (uint r = 0u; r < pc.rank; ++r) acc = fma(loadFactor(true, k * pc.rank + r), loadFactor(false, r * pc.vstride + did), acc);
-    return elem(id, k) + pc.dscale * acc;
+    float v = elem(id, k) + pc.dscale * acc;
+    if (pc.gMode != 0u) {
+        uint e = pc.gMode == 2u ? (k + 1u) % pc.H : k;
+        vec2 gh = unpackHalf2x16(gHalf[e >> 1u]);
+        v *= (e & 1u) == 0u ? gh.x : gh.y;
+    }
+    return v;
 }
 
 void main() {

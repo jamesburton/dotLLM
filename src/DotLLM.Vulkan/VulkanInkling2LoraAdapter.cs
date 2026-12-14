@@ -96,7 +96,7 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
     /// </summary>
     public static void Admit(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, int numLayers, ulong maxRange)
     {
-        LoraDora.RequireNone(adapter, "the Vulkan Inkling 2 LoRA uploader");
+        LoraDora.RequireNoLayerSiteDora(adapter, "the Vulkan Inkling 2 LoRA uploader", VulkanModelSiteSupport.BothDora);   // model-site magnitudes are applied by the host (#2333)
         int rank = adapter.Rank;
         float scale = adapter.Alpha / rank;
         var byLayer = ByLayer(adapter, numLayers);
@@ -152,7 +152,7 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
     /// <param name="experts">Routed experts per layer.</param>
     public static VulkanInkling2LoraAdapter Upload(VulkanDevice device, ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, int numLayers, int experts)
     {
-        LoraDora.RequireNone(adapter, "the Vulkan Inkling 2 LoRA uploader");
+        LoraDora.RequireNoLayerSiteDora(adapter, "the Vulkan Inkling 2 LoRA uploader", VulkanModelSiteSupport.BothDora);
         Admit(adapter, format, numLayers, SlabRange(device));
         int rank = adapter.Rank;
         float scale = adapter.Alpha / rank;

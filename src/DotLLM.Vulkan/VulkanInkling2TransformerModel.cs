@@ -1231,7 +1231,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     {
         foreach (var k in _kernels.Values) k.Dispose();
         _kernels.Clear();
-        _loraCached?.Dispose(); _loraTmp?.Dispose(); _msCache?.Dispose(); _msTmp?.Dispose(); _msTokens?.Dispose();
+        _loraCached?.Dispose(); _loraTmp?.Dispose(); _msCache?.Dispose(); _msDora?.Dispose(); _msTmp?.Dispose(); _msTokens?.Dispose();
         DisposeDSpark();
         _submit.Dispose();
         _logits?.Dispose();
