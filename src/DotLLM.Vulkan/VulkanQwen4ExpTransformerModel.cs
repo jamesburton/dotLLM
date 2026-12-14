@@ -218,6 +218,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     }
 
     /// <summary>TEST SEAM (#2299): drops the kernel descriptor caches of the trunk and head cores (after the oracle scratch was (re)allocated).</summary>
+    /// <summary>GDN layers whose Q8_0 alpha / beta GEMVs read the shared qkv / gate Q8_1 row (#2239).</summary>
+    internal long GdnAlphaBetaSharedQuantReads => _core.GdnAlphaBetaSharedQuantReads;
     internal void InvalidateCoreCaches() { _core.Q4InvalidateCaches(); _mtp?.Core.Q4InvalidateCaches(); }
 
     /// <summary>Bytes per token of the K/V + indexer caches in THIS instance's K/V format (what the overflow message and the attach estimate charge).</summary>
