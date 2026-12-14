@@ -120,8 +120,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         catch (ArgumentException e) { throw new LoraNotSupportedException($"LoRA '{adapter.Name}': {e.Message}"); }
         if (ReferenceEquals(adapter, _loraValidated) && format == _loraValidatedFormat) return;
         Inkling2Lora.Validate(adapter, Config, nameof(VulkanInkling2TransformerModel), ModelSiteSupport.Both);
-        foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)
-            if (!IsVulkanLoraSiteName(proj))   // #2215: an admitted site must be a declared site name (the uploader contract test relies on it)
+        foreach (var (layerIx, proj, _, _) in adapter.EnumerateWeights()!)
+            if (!LoraModelSites.IsModelSiteEntry(layerIx) && !IsVulkanLoraSiteName(proj))   // #2215: an admitted site must be a declared site name (the uploader contract test relies on it)
                 throw new InvalidOperationException($"{nameof(VulkanInkling2TransformerModel)} admitted LoRA site '{proj}', which is missing from {nameof(VulkanLoraSiteNames)}.");
         VulkanInkling2LoraAdapter.Admit(adapter, format, _nPhys, VulkanInkling2LoraAdapter.SlabRange(_device));
         _loraValidated = adapter;
