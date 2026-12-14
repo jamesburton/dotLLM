@@ -530,6 +530,7 @@ public sealed partial class VulkanMamba3TransformerModel : IModel
         _state.ResetHiddenSlot();
         RecordEmbeddingGather(cmdBuf, tokenIds);
         KernelSupport.TransferToComputeBarrier(cmdBuf);
+        if (_currentLora is not null) ModelSite.ApplyEmbedding(cmdBuf, _currentLora, tokenIds, _state.HiddenState, Config.VocabSize, Config.HiddenSize);   // #2344
         _submit.SubmitAndWait();
 
         // Host-side scratch arrays for the per-token preprocessing — sized to seqLen and
@@ -853,6 +854,7 @@ public sealed partial class VulkanMamba3TransformerModel : IModel
             RecordMatmul(cmdBuf, _weights.LmHead, _weights.LmHeadDeviceQuantType,
                 _state.LastTokenHidden, _state.Logits,
                 outputDim: _weights.LmHeadOutputDim, inputDim: _weights.LmHeadInputDim, seqLen: 1);
+            if (_currentLora is not null) ModelSite.ApplyHead(cmdBuf, _currentLora, _state.LastTokenHidden, _state.Logits, 1, Config.HiddenSize, Config.VocabSize);   // #2344
             KernelSupport.ComputeToHostBarrier(cmdBuf);
         }
 

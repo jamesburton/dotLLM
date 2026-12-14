@@ -47,7 +47,10 @@ public static class Mamba3Lora
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");
         List<string>? bad = null;
         foreach (var (layer, proj, _, _) in entries)
+        {
+            if (LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2344: embed_tokens / lm_head belong to no layer; a host that applies them admits them with LoraModelSites.Require
             if (!IsSite(proj)) (bad ??= []).Add($"layer {layer} '{proj}'");
+        }
         if (bad is not null)
             throw new LoraNotSupportedException(
                 $"LoRA '{adapter.Name}': {modelName} has no apply site for these adapter targets: {string.Join(", ", bad.Take(8))}{(bad.Count > 8 ? $", and {bad.Count - 8} more" : "")}. "
@@ -55,6 +58,7 @@ public static class Mamba3Lora
                 + "The adapter is refused rather than half applied.");
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2344
             string site = $"LoRA '{adapter.Name}' layer {layer} '{proj}'";
             if (region != LoraRegion.Any) throw new LoraNotSupportedException($"{site}: region-scoped entries are not supported by {modelName}.");
             if ((uint)layer >= (uint)numLayers) throw new LoraNotSupportedException($"{site}: the model has {numLayers} layers.");

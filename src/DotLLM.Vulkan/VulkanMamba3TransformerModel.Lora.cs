@@ -69,6 +69,7 @@ public sealed partial class VulkanMamba3TransformerModel
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
+        LoraModelSites.Require(adapter, nameof(VulkanMamba3TransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2344: a DoRA magnitude on a model site is refused by site name
         LoraDora.RequireNone(adapter, nameof(VulkanMamba3TransformerModel));   // DoRA is not additive: refused by name, first, before any field is read (#2171)
         if (ReferenceEquals(adapter, _loraValidated)) return;
         Mamba3Lora.Validate(adapter, nameof(VulkanMamba3TransformerModel), Config.NumLayers, proj =>
@@ -106,7 +107,7 @@ public sealed partial class VulkanMamba3TransformerModel
         LoraKernel(vk.Format);
         LastLoraDeviceBytes = vk.DeviceBytes;
         bool changed = _loraCache.Epoch != before;
-        long neededBytes = (long)tokenIds.Length * vk.Rank * (Bf16TmpUsable(vk.Format) ? sizeof(ushort) : sizeof(float));
+        long neededBytes = (long)tokenIds.Length * Math.Max(vk.Rank, vk.MaxLayerSiteRank) * (Bf16TmpUsable(vk.Format) ? sizeof(ushort) : sizeof(float));
         if (_loraTmp is null || _loraTmpBytes < neededBytes)
         {
             // Admitted and allocated before the old tmp is released (#2140): a refusal or a failed allocation leaves the old, still valid tmp in place.
@@ -117,6 +118,7 @@ public sealed partial class VulkanMamba3TransformerModel
             _loraTmpBytes = neededBytes;
             changed = true;
         }
+        if (VulkanModelSiteLora.AnyActive(vk)) ModelSite.Prepare(vk, tokenIds.Length);   // #2344: the model sites' own F32 tmp, before anything is recorded
         if (changed) { InvalidateKernelCaches(); foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = null; }   // a recycled buffer handle must not bind a stale set
         if (!ReferenceEquals(_loraCachesFor, adapter)) { foreach (var k in _loraKernels) k?.InvalidateDescriptorCache(); _loraCachesFor = adapter; }
         if (!ReferenceEquals(_zeroScaleSitesFor, adapter))
@@ -213,8 +215,20 @@ public sealed partial class VulkanMamba3TransformerModel
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
     }
 
+    private VulkanModelSiteLora? _modelSite;
+
+    /// <summary>The embedding / LM-head LoRA helper (#2344), created on first use.</summary>
+    private VulkanModelSiteLora ModelSite => _modelSite ??= new VulkanModelSiteLora(_device, _spvDir ?? throw new InvalidOperationException("Vulkan Mamba-3 was built without a SPIR-V directory."));
+
+    /// <summary>Test seam: the model-site mutant of this host's helper.</summary>
+    internal ModelSiteLoraMutant ModelSiteMutant { get => ModelSite.Mutant; set => ModelSite.Mutant = value; }
+
+    /// <summary>Embedding / head delta chains recorded (proof hooks).</summary>
+    internal (long Embedding, long Head) ModelSiteApplied => (_modelSite?.AppliedEmbedding ?? 0, _modelSite?.AppliedHead ?? 0);
+
     private void DisposeLora()
     {
+        _modelSite?.Dispose();
         foreach (var k in _loraKernels) k?.Dispose();
         _loraTmp?.Dispose();
         _loraCache?.Dispose();
