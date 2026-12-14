@@ -964,14 +964,13 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         // Speculative verify (#820): record the recurrent state after each of the first T-1 rows (GDN scan twin + conv windows + n-gram state).
         _snapValid = false;
         state.Ple?.InvalidateRows();
-        // #2291: read-only verify. EVERY row is recorded (the scan inputs and conv windows, ~1.8 MiB per row), the live GDN / conv state is left to the commit.
-        int recorded = snapRows > 0 && T > 1 ? Math.Min(snapRows, T) : 0;
-        Q4GdnReplayRecord? rec = null;
+        int recorded = snapRows > 0 ? Math.Min(snapRows, LegacySnapshots ? T - 1 : T) : 0;
+        if (!LegacySnapshots && T <= 1) recorded = 0;
+        Q4GdnReplayRecord? rec = null; Q4GdnRowSnapshots? snap = null;
         if (recorded > 0)
         {
-            rec = EnsureReplayRecord(recorded);
-            rec.Rows = recorded;
-            if (state.Ple is { } ps) ps.RecordRowCount = recorded - 1;   // the n-gram branch keeps the state after each of the first T-1 rows (the last is the live state)
+            if (LegacySnapshots) { snap = EnsureRowSnapshots(recorded); snap.Rows = recorded; if (state.Ple is { } ps0) ps0.RecordRowCount = recorded; }
+            else { rec = EnsureReplayRecord(recorded); rec.Rows = recorded; if (state.Ple is { } ps) ps.RecordRowCount = recorded - 1; }
         }
 
         var submit = _core.Q4Submit;
@@ -1174,7 +1173,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             // ── token mixer ──
             GrRead(_attnGr[il], _res, T, inject: true, Qwen4ExpLoraSites.AttnHc, il);
             if (Config.HybridLayout!.LayerKind[il] == HybridLayerKind.GatedDeltaNet)
-                _core.Q4RecordGdn(cmd, il, T, _eps, state.Gdn, _sigmoidGate, rec: rec);
+                _core.Q4RecordGdn(cmd, il, T, _eps, state.Gdn, _sigmoidGate, snap, rec);
             else
                 _core.Q4RecordAttention(cmd, il, T, positions, kv);
             Barrier();
@@ -1322,7 +1321,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     {
         _qsa.Begin(null);
         if (state.Ple is { } ps) ps.RecordRowCount = 0;
-        if (recorded > 0) { _snapBase = positions[0]; _snapRowsRecorded = recorded; _snapValid = true; state.PendingCommitRows = recorded; }   // #2291: every row accepted unless a rollback says otherwise
+        if (recorded > 0) { _snapBase = positions[0]; _snapRowsRecorded = recorded; _snapValid = true; if (!LegacySnapshots) state.PendingCommitRows = recorded; }   // #2291: every row accepted unless a rollback says otherwise
         if (mtp is not null && foldedCells >= 0)
             FinishFoldedAbsorb(mtp, tokenIds.Length, positions[0], foldedCells);   // recorded into the forward's own submission
         else if (mtp is not null)
@@ -1949,7 +1948,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _headGr.Dispose();
         _res?.Dispose(); _xn?.Dispose(); _low?.Dispose(); _mix?.Dispose(); _gains?.Dispose(); _headRes?.Dispose();
         _headIn?.Dispose(); _headLogits?.Dispose();
-        _replay?.Dispose();
+        _replay?.Dispose(); _snapGdn?.Dispose(); _snapKernel?.Dispose();
         Interlocked.Exchange(ref _spareGdnCheckpoint, null)?.Dispose();
         Interlocked.Exchange(ref _sparePleHistCheckpoint, null)?.Dispose();
         _gr.Dispose(); _groupRms.Dispose(); _groupRmsOop?.Dispose(); _grNormInject?.Dispose(); _sigmoidGate.Dispose();

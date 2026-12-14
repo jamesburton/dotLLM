@@ -36,6 +36,11 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     private MtpHead? _mtp;
 
     // row snapshots
+    private GdnScanMultiTokenSnapshotF32Kernel? _snapKernel;
+    private Q4GdnRowSnapshots? _snapGdn;
+    private int _snapCapacity;
+    /// <summary>BENCH ONLY: true runs the pre-#2291 per-row F32 state snapshots (same process A/B arm).</summary>
+    internal static bool LegacySnapshots { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_LEGACY_SNAP") == "1";
     private Q4GdnReplayRecord? _replay;   // #2291: the read-only verify's record (scan inputs + conv rows), not a copy of the state
     private bool _snapValid;
     private int _snapBase, _snapRowsRecorded;
@@ -334,7 +339,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
             if (_core.Q4EnsureCapacity(AbsorbChunk)) { _gr.InvalidateDescriptorCache(); _argMax?.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
             _mtp = head;
             // Allocate the verify snapshots NOW: an out-of-memory belongs at attach time (where the caller declines speculation), not mid-decode.
-            if (SupportsRecurrentRowSnapshots) EnsureReplayRecord(DefaultSnapshotRows);
+            if (SupportsRecurrentRowSnapshots) { if (LegacySnapshots) EnsureRowSnapshots(4); else EnsureReplayRecord(DefaultSnapshotRows); }
             DraftLmHead();   // an opted-in draft LM-head copy is quantised and uploaded here, not inside the first draft step's recording
             if (Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_VERBOSE") == "1")
                 Console.Error.WriteLine($"[dotLLM] qwen4exp MTP head attached: {weightBytes / (1024.0 * 1024.0):F0} MiB of dense head weights");
@@ -401,7 +406,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
             };
             EnsureScratch(AbsorbChunk);
             if (_core.Q4EnsureCapacity(AbsorbChunk)) { _gr.InvalidateDescriptorCache(); _argMax?.InvalidateDescriptorCache(); _groupRms.InvalidateDescriptorCache(); _sigmoidGate.InvalidateDescriptorCache(); }
-            if (SupportsRecurrentRowSnapshots) EnsureReplayRecord(DefaultSnapshotRows);
+            if (SupportsRecurrentRowSnapshots) { if (LegacySnapshots) EnsureRowSnapshots(4); else EnsureReplayRecord(DefaultSnapshotRows); }
         }
         catch
         {
@@ -608,12 +613,14 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
             throw new NotSupportedException("The GDN snapshot scan kernel is unavailable (SupportsRecurrentRowSnapshots=false).");
         if (recurrentRowSnapshots) SnapshotForwards++;
         using var _ = ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly: false, mtp: RequireMtpState(mtpState),
-                                  snapRows: recurrentRowSnapshots ? tokenIds.Length : 0, allRows: true,
+                                  snapRows: recurrentRowSnapshots ? (LegacySnapshots ? Math.Max(tokenIds.Length - 1, 0) : tokenIds.Length) : 0, allRows: true,
                                   argMaxOut: argMaxIds.Slice(0, tokenIds.Length));
     }
 
     /// <inheritdoc/>
-    public bool SupportsRecurrentRowSnapshots => Config.GdnConfig is not null && _core.Q4Kernels.GdnScanMultiToken.SupportsReadOnly;
+    public bool SupportsRecurrentRowSnapshots => LegacySnapshots
+        ? _spvDir is not null && Config.GdnConfig is { } g && g.DState <= 128 && GdnScanMultiTokenSnapshotF32Kernel.IsAvailable(_spvDir)
+        : Config.GdnConfig is not null && _core.Q4Kernels.GdnScanMultiToken.SupportsReadOnly;
 
     /// <inheritdoc/>
     /// <remarks>
@@ -631,21 +638,22 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
             throw new NotSupportedException($"A row-snapshot verify forward of {tokenIds.Length} rows exceeds the {VulkanQwen4ExpIndexerState.MaxRowRestoreRows(_q4.IndexerBlockSize)} rows whose indexer tail the raw-key ring can restore (#2306).");
         SnapshotForwards++;
         return ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly: false, mtp: RequireMtpState(mtpState),
-                           snapRows: tokenIds.Length, allRows: true);
+                           snapRows: LegacySnapshots ? Math.Max(tokenIds.Length - 1, 0) : tokenIds.Length, allRows: true);
     }
 
     /// <inheritdoc/>
     public void RestoreRecurrentStateToRow(int row)
     {
-        if (!_snapValid || (uint)row >= (uint)_snapRowsRecorded)
+        if (!_snapValid || (uint)row > (uint)_snapRowsRecorded || (!LegacySnapshots && row == _snapRowsRecorded))
             throw new InvalidOperationException(
                 $"No recurrent snapshot for row {row}: the last ForwardWithRecurrentSnapshots recorded {(_snapValid ? _snapRowsRecorded : 0)} " +
                 "row(s), or a later forward invalidated them.");
-        if (row == _snapRowsRecorded - 1) return;   // every row accepted: the commit the verify queued already covers them
+        if (!LegacySnapshots && row == _snapRowsRecorded - 1) return;   // every row accepted: the commit the verify queued already covers them
+        if (LegacySnapshots && row == _snapRowsRecorded) return;
 
         long tr0 = System.Diagnostics.Stopwatch.GetTimestamp();
         var st = _defaultState;
-        st.PendingCommitRows = row + 1;   // #2291: replay only the accepted rows into the live GDN / conv state
+        if (!LegacySnapshots) st.PendingCommitRows = row + 1;   // #2291: replay only the accepted rows into the live GDN / conv state
         st.PendingRestoreRow = row;       // the n-gram history restore (and the test counters) follow the rollback
         if (!LazyRestore) FlushPendingRestore();
         st.Ple?.RestoreRow(row);
@@ -663,12 +671,39 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     /// </summary>
     public static bool LazyRestore { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_MTP_LAZY_RESTORE") != "0";
 
+    /// <summary>Records the pending snapshot-to-live copies of <paramref name="st"/> into <paramref name="cmd"/> and clears the mark.</summary>
+    private void RecordPendingRestoreLegacy(nint cmd, VulkanQwen4ExpSequenceState st)
+    {
+        int row = st.PendingRestoreRow;
+        if (row < 0) return;
+        var snap = _snapGdn ?? throw new InvalidOperationException("A recurrent restore is pending but the row snapshots are gone.");
+        long stateBytes = (long)st.Gdn.GdnStateElements * sizeof(float), convBytes = (long)st.Gdn.ConvStateElements * sizeof(float);
+        KernelSupport.ComputeTransferFullBarrier(cmd);
+        for (int l = 0; l < st.Gdn.NumGdnLayers; l++)
+        {
+            if (stateBytes > 0)
+                VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, snap.Gdn[l], st.Gdn.GetGdnStateBuffer(l), (ulong)(row * stateBytes), 0, (ulong)stateBytes);
+            if (convBytes > 0)
+                VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, snap.Conv[l], st.Gdn.GetConvStateBuffer(l), (ulong)(row * convBytes), 0, (ulong)convBytes);
+        }
+        if (st.PleOnDevice == true && st.PleDev is { } pd)
+        {
+            // #2239: the PLE conv history after verify row `row` = rows row+1 .. row+HistRows of [pre-verify history ; the verify forward's normed rows]. The pre-verify
+            // history is the ping-pong buffer the verify forward did NOT write; the normed rows are the (unchanged) PLE scratch.
+            _pleDev!.RecordHistory(cmd, pd.Other, pd.Live, VulkanQwen4ExpPleDevice.RestoreShift(row), pd.Fmt);
+        }
+        KernelSupport.ComputeTransferFullBarrier(cmd);
+        st.PendingRestoreRow = -1;
+        DeferredRestores++;
+    }
+
     /// <summary>
     /// Records the pending commit of the read-only verify's accepted rows (#2291) and, after a rollback, the n-gram history restore into <paramref name="cmd"/>, and clears
     /// the marks.
     /// </summary>
     private void RecordPendingRestore(nint cmd, VulkanQwen4ExpSequenceState st)
     {
+        if (LegacySnapshots) { RecordPendingRestoreLegacy(cmd, st); return; }
         int rollbackRow = st.PendingRestoreRow, commit = st.PendingCommitRows;
         if (commit >= 0)
         {
@@ -729,6 +764,55 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
         RecordPendingRestore(ctx.CommandBuffer, st);
         ctx.SubmitAndWait();
         if (rollback) DeferredRestores--;   // counted as an immediate restore
+    }
+
+    /// <summary>
+    /// #2239 V3b: the verify's snapshot scan mirrors the decode scan's arm (row-split at d_state 128). <c>DOTLLM_VK_Q4E_SNAP_MIRROR=0</c> (or setting this)
+    /// restores the old LDS-fused twin (A/B and identity diagnostics only: its state differs from 1-row decode by re-association ULPs).
+    /// </summary>
+    internal static bool SnapMirrorDecode { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_Q4E_SNAP_MIRROR") != "0";
+
+    private bool _snapKernelMirrors;
+
+    private GdnScanMultiTokenSnapshotF32Kernel CreateSnapKernel()
+    {
+        _snapKernelMirrors = SnapMirrorDecode;
+        return _snapKernelMirrors
+            ? GdnScanMultiTokenSnapshotF32Kernel.Create(_device, _spvDir!, _core.Q4Kernels.GdnScanMultiToken.ActiveVariant, Config.GdnConfig!.Value.DState)
+            : GdnScanMultiTokenSnapshotF32Kernel.Create(_device, _spvDir!);
+    }
+
+    private Q4GdnRowSnapshots EnsureRowSnapshots(int rows)
+    {
+        if (_snapKernel is not null && _snapKernelMirrors != SnapMirrorDecode)
+        {
+            _snapKernel.Dispose();
+            _snapKernel = CreateSnapKernel();
+            if (_snapGdn is { } old) _snapGdn = new Q4GdnRowSnapshots { Kernel = _snapKernel, Gdn = old.Gdn, Conv = old.Conv };
+        }
+        if (_snapGdn is { } cur && _snapCapacity >= rows) return cur;
+        if (_spvDir is null) throw new NotSupportedException("No SPIR-V directory: row snapshots are unavailable.");
+        FlushPendingRestore();   // the pending copies read the buffers about to be replaced
+        _snapGdn?.Dispose();
+        _snapGdn = null;
+        // #2239 V3b: mirror the arm the decode scan runs (row-split at d_state 128), as the hybrid host does since #1220. The default LDS-fused twin
+        // differs from the row-split decode scan by re-association ULPs, so every verify left a GDN state that 1-row decode would not have produced.
+        _snapKernel ??= CreateSnapKernel();
+        var gdn = _defaultState.Gdn;
+        int layers = gdn.NumGdnLayers;
+        long sb = (long)gdn.GdnStateElements * sizeof(float), cb = (long)gdn.ConvStateElements * sizeof(float);
+        var g = new VulkanDevice.Buffer[layers];
+        var c = new VulkanDevice.Buffer[layers];
+        for (int l = 0; l < layers; l++)
+        {
+            g[l] = _device.AllocateDeviceLocal(Math.Max(rows * sb, 4));
+            c[l] = _device.AllocateDeviceLocal(Math.Max(rows * cb, 4));
+        }
+        _snapGdn = new Q4GdnRowSnapshots { Kernel = _snapKernel, Gdn = g, Conv = c };
+        _snapCapacity = rows;
+        _snapKernel.InvalidateDescriptorCache();   // freed handles can be recycled into the new buffers
+        _core.Q4InvalidateCaches();
+        return _snapGdn;
     }
 
     /// <summary>
