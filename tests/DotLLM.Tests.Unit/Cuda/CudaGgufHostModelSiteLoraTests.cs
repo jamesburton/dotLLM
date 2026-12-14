@@ -72,7 +72,6 @@ public sealed unsafe class CudaLfm2MoeModelSiteLoraTests : CudaModelSiteLoraHost
             w.AddTensor(name, shape, (uint)QuantizationType.Q4_0, bytes);
         }
         Add("token_embd.weight", [32, t.Vocab]); Add("token_embd_norm.weight", [32], true);
-        if (t.Head is not null) Add("output.weight", [32, t.Vocab]);
         for (int l = 0; l < 5; l++)
         {
             string p = $"blk.{l}.";
@@ -82,6 +81,7 @@ public sealed unsafe class CudaLfm2MoeModelSiteLoraTests : CudaModelSiteLoraHost
             if (l <= 1) { Add(p + "ffn_gate.weight", [32, 64]); Add(p + "ffn_up.weight", [32, 64]); Add(p + "ffn_down.weight", [64, 32]); }
             else { Add(p + "ffn_gate_inp.weight", [32, 4]); Add(p + "exp_probs_b.bias", [4]); Bank(p + "ffn_gate_exps.weight", [32, 64, 4]); Bank(p + "ffn_up_exps.weight", [32, 64, 4]); Bank(p + "ffn_down_exps.weight", [64, 32, 4]); }
         }
+        if (t.Head is not null) Add("output.weight", [32, t.Vocab]);   // last: the random stream of every other tensor is the same with and without it
         return w.Build();
     }
 

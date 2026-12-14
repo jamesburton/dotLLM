@@ -119,6 +119,16 @@ public abstract unsafe class CudaModelSiteLoraHostSuite : IDisposable
     }
 
     [SkippableFact]
+    public void TiedCheckpoint_WithoutAnAdapter_EqualsAnUntiedCheckpointOfTheSameTable()
+    {
+        string ptx = Ready();
+        Skip.IfNot(SupportsTied, "this checkpoint family cannot be tied");
+        float[] t = Emb;
+        float[] tied = Run(B(ptx, t, null), null), untied = Run(B(ptx, t, t), null);
+        Assert.True(ModelSiteLoraKit.Worst(tied, untied) <= Tol(tied), $"precondition of the tied tests: tying must be the only difference ({ModelSiteLoraKit.Worst(tied, untied):E3}, tolerance {Tol(tied):E2})");
+    }
+
+    [SkippableFact]
     public void Fixture_DetectsEveryMutant()
     {
         string ptx = Ready();

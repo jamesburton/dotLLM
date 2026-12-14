@@ -73,7 +73,6 @@ internal static unsafe class SyntheticLfm3Gguf
 
         int H = g.Hidden, nh = g.Heads, nkv = g.KvHeads, hd = g.HeadDim, half = hd / 2;
         Mat("token_embd.weight", H, g.Vocab, proj);
-        if (g.UntiedHead) Mat("output.weight", H, g.Vocab, proj);
         Vec("output_norm.weight", Norm(H));
         // rope_freqs.weight: divisors for the global layers (1 = rotate, 1e30 = identity), llama.cpp lfm3.cpp.
         var factors = new float[half];
@@ -99,6 +98,7 @@ internal static unsafe class SyntheticLfm3Gguf
                 Mat(p + "attn_gate.weight", H, nh, proj);
             }
         }
+        if (g.UntiedHead) Mat("output.weight", H, g.Vocab, proj);   // last: the random stream of every other tensor is the same with and without it
         return w.Build();
     }
 
