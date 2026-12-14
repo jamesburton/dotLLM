@@ -98,9 +98,9 @@ public sealed unsafe partial class CudaOlalaTransformerModel
     {
         ArgumentNullException.ThrowIfNull(adapter);
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        // #2332: the embedding / LM-head apply path below (ApplyModelEmbedding / ApplyModelHead, olala.cu) is written and compiled but has NO end-to-end test: the only Olala fixture
-        // (hidden 14) is not block aligned for the CUDA loader. Until one exists the two sites stay refused by name here (OlalaLoraSites.Validate over the whole adapter): never a silent drop.
-        OlalaLoraSites.Validate(adapter, nameof(CudaOlalaTransformerModel), Config);
+        // #2332: the embedding / LM-head sites are admitted once by LoraModelSites.Require and applied below; the per-layer contract sees the layer sites only.
+        LoraModelSites.Require(adapter, nameof(CudaOlalaTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);
+        OlalaLoraSites.Validate(new LayerWindowLoraAdapter(adapter, 0, Config.NumLayers), nameof(CudaOlalaTransformerModel), Config);
         _loraValidated = adapter;
     }
 

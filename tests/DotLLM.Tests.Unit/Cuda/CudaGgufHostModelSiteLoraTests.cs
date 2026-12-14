@@ -1,3 +1,5 @@
+using DotLLM.Cpu.Kernels;
+using DotLLM.Core.Tensors;
 using DotLLM.Models.Architectures;
 using DotLLM.Models.SafeTensors;
 using DotLLM.Tests.Unit.Models.SafeTensors;
@@ -296,4 +298,121 @@ public unsafe class CudaMamba3SisoModelSiteLoraTests : CudaModelSiteLoraHostSuit
 public sealed class CudaMamba3MimoModelSiteLoraTests : CudaMamba3SisoModelSiteLoraTests
 {
     protected override bool Mimo => true;
+}
+
+/// <summary>
+/// CUDA Olala host (#2332): <c>SyntheticOlalaGguf</c> (hidden 64, BF16 weights, every row block aligned) with the lookup and head tables rewritten to F32 vocabulary-301 tables. The device kernels here are Olala's own
+/// (<c>olala_lora_embed_gather</c>, <c>olala_lora_a_apply_f32y</c>), so the shared <see cref="CudaModelSiteLora.Mutant"/> seam is inert and the host's own <c>CudaOlalaLoraMutant</c> arms run instead.
+/// </summary>
+public sealed unsafe class CudaOlalaModelSiteLoraTests : CudaModelSiteLoraHostSuite
+{
+    protected override int Hidden => SyntheticOlalaGguf.Hidden;
+    protected override bool SupportsTied => false;   // Olala GGUFs always carry output.weight
+    protected override float TableAmp => 0.5f;
+    protected override float RelTol => 3e-2f;        // BF16 residual stream
+    protected override IEnumerable<string> InertMutants => Enum.GetNames<CudaModelSiteLora.Mutant>();
+
+    private static void CopyMeta(GgufWriter w, string key, GgufMetadataValue v)
+    {
+        switch (v.Value)
+        {
+            case string s: w.AddString(key, s); break;
+            case uint u: w.AddUInt32(key, u); break;
+            case int i: w.AddInt32(key, i); break;
+            case ushort us: w.AddUInt16(key, us); break;
+            case float f: w.AddFloat32(key, f); break;
+            case bool b: w.AddBool(key, b); break;
+            case string[] sa: w.AddStringArray(key, sa); break;
+            case float[] fa: w.AddFloat32Array(key, fa); break;
+            case int[] ia: w.AddInt32Array(key, ia); break;
+            case bool[] ba: w.AddBoolArray(key, ba); break;
+            case ulong[] ua: w.AddUInt64Array(key, ua); break;
+            case ulong ul: w.AddMetadata(key, GgufValueType.UInt64, bw => bw.Write(ul)); break;
+            default: throw new NotSupportedException($"metadata {key}: {v.Value?.GetType().Name}");
+        }
+    }
+
+    private static long Pad32(long n) => (n + 31) / 32 * 32;
+
+    private static byte[] Rewrite(byte[] baseBytes, SiteTables t)
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"dotllm-cuda-olalabase-{Environment.ProcessId}-{Guid.NewGuid():N}.gguf");
+        File.WriteAllBytes(tmp, baseBytes);
+        try
+        {
+            using var src = GgufFile.Open(tmp);
+            var gw = new GgufWriter();
+            foreach (string key in src.Metadata.Keys.OrderBy(k => k, StringComparer.Ordinal))
+            {
+                if (key == "general.alignment") continue;
+                src.Metadata.TryGetValue(key, out var v);
+                if (key == "tokenizer.ggml.tokens") { gw.AddStringArray(key, Enumerable.Range(0, t.Vocab).Select(i => $"t{i}").ToArray()); continue; }
+                CopyMeta(gw, key, v);
+            }
+            foreach (var d in src.TensorsByName.Values)
+            {
+                var dims = new int[d.Shape.Rank];
+                for (int i = 0; i < dims.Length; i++) dims[i] = (int)d.Shape[i];
+                float[]? repl = d.Name == "token_embd.weight" ? t.Emb : d.Name == "output.weight" ? (t.Head ?? t.Emb) : null;
+                if (repl is not null)
+                {
+                    dims = [Hidden_, t.Vocab];
+                    var bytes = new byte[Pad32(repl.Length * 4L)];
+                    Buffer.BlockCopy(repl, 0, bytes, 0, repl.Length * 4);
+                    gw.AddTensor(d.Name, dims, (uint)QuantizationType.F32, bytes);
+                    continue;
+                }
+                long rows = 1;
+                for (int i = 1; i < d.Shape.Rank; i++) rows *= d.Shape[i];
+                long n = Dequantize.RowByteSize(d.Shape[0], d.QuantizationType) * rows;
+                var raw = new byte[Pad32(n)];
+                System.Runtime.InteropServices.Marshal.Copy(src.TensorDataPointer(d), raw, 0, (int)n);
+                gw.AddTensor(d.Name, dims, (uint)(int)d.QuantizationType, raw);
+            }
+            return gw.Build();
+        }
+        finally { try { File.Delete(tmp); } catch (IOException) { } }
+    }
+
+    private const int Hidden_ = SyntheticOlalaGguf.Hidden;
+
+    protected override object Build(SiteTables t, string ptx)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"dotllm-cuda-olalasite-{Environment.ProcessId}-{Guid.NewGuid():N}.gguf");
+        File.WriteAllBytes(path, Rewrite(SyntheticOlalaGguf.Build(), t));
+        Owned.Add(new TempFileDisposer(path));
+        var gguf = GgufFile.Open(path);
+        var host = CudaOlalaTransformerModel.LoadFromGguf(gguf, GgufModelConfigExtractor.Extract(gguf.Metadata), 0, ptx);
+        Owned.Add(gguf); Owned.Add(host);
+        return host;
+    }
+
+    protected override float[] Run(object model, ILoraAdapter? adapter)
+    {
+        var m = (CudaOlalaTransformerModel)model;
+        m.ResetSequenceState();
+        int[] prompt = [3, 300, 7, 299, 1, 4, 9];
+        using var r = ((IModel)m).Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, null, adapter);
+        return new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray();
+    }
+
+    [SkippableFact]
+    public void Olala_OwnMutants_AreCaught()
+    {
+        string ptx = Ready();
+        using var kit = new ModelSiteLoraKit(V, Hidden, true, true);
+        float[] expected = Run(B(ptx, ModelSiteLoraKit.Merge(ModelSiteLoraKit.RandomTable(V, Hidden, TableAmp, 11), kit.EmbDelta), ModelSiteLoraKit.Merge(ModelSiteLoraKit.RandomTable(V, Hidden, TableAmp, 12), kit.HeadDelta)), null);
+        var host = (CudaOlalaTransformerModel)B(ptx, ModelSiteLoraKit.RandomTable(V, Hidden, TableAmp, 11), ModelSiteLoraKit.RandomTable(V, Hidden, TableAmp, 12));
+        float tol = RelTol * Math.Max(1f, ModelSiteLoraKit.Peak(expected));
+        Assert.True(ModelSiteLoraKit.Worst(expected, Run(host, kit.Adapter)) <= tol, "unmutated run is out of tolerance");
+        foreach (var mutant in new[] { CudaOlalaLoraMutant.SkipEmbedding, CudaOlalaLoraMutant.SkipHead, CudaOlalaLoraMutant.EmbeddingWrongToken, CudaOlalaLoraMutant.EmbeddingRowMajor, CudaOlalaLoraMutant.ApplyTwice, CudaOlalaLoraMutant.DropScale, CudaOlalaLoraMutant.RankOffByOne })
+        {
+            host.LoraMutant = mutant;
+            float err;
+            try { err = ModelSiteLoraKit.Worst(expected, Run(host, kit.Adapter)); }
+            finally { host.LoraMutant = CudaOlalaLoraMutant.None; }
+            Console.WriteLine($"CudaOlalaModelSiteLoraTests own mutant {mutant}: deviates {err:E3} (tolerance {tol:E2})");
+            Assert.True(err > 20 * tol, $"Olala mutant {mutant} survived: deviates only {err:E2} (tolerance {tol:E2})");
+        }
+    }
 }
