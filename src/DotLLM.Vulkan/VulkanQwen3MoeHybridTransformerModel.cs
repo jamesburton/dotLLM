@@ -1130,12 +1130,17 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         RecordMatmul(cmdBuf, gdnW.GateWeight, gdnW.GateDeviceQuantType,
             _state.NormOutput, _state.GdnZBuf,
             outputDim: gdnW.GateOutputDim, inputDim: gdnW.GateInputDim, seqLen: seqLen, xqReady: gdnXq);
+        // #2239: Q8_0 alpha / beta (the real files' ssm_beta_alpha) read the Q8_1 row the qkv / gate GEMVs just quantised instead of each re-quantising it
+        // behind its own barrier (2 of the 263 one-row quantises per decode forward, x30 GDN layers). Same bytes, same kernels: bit-identical.
+        bool abXq = GdnAlphaBetaShareQuant && gdnXq && gdnW.AlphaDeviceQuantType == QuantizationType.Q8_0 && gdnW.BetaDeviceQuantType == QuantizationType.Q8_0
+            && gdnW.AlphaInputDim == gdnW.QkvInputDim && gdnW.BetaInputDim == gdnW.QkvInputDim;
+        if (abXq) GdnAlphaBetaSharedQuantReads++;
         RecordMatmul(cmdBuf, gdnW.AlphaWeight, gdnW.AlphaDeviceQuantType,
             _state.NormOutput, _state.GdnAlphaBuf,
-            outputDim: gdnW.AlphaOutputDim, inputDim: gdnW.AlphaInputDim, seqLen: seqLen);
+            outputDim: gdnW.AlphaOutputDim, inputDim: gdnW.AlphaInputDim, seqLen: seqLen, xqReady: abXq);
         RecordMatmul(cmdBuf, gdnW.BetaWeight, gdnW.BetaDeviceQuantType,
             _state.NormOutput, _state.GdnBetaBuf,
-            outputDim: gdnW.BetaOutputDim, inputDim: gdnW.BetaInputDim, seqLen: seqLen);
+            outputDim: gdnW.BetaOutputDim, inputDim: gdnW.BetaInputDim, seqLen: seqLen, xqReady: abXq);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         if (_currentLora is not null)   // #2121: the adapter's input is the post-attn-norm activation; the deltas land before the decay / sigmoid / conv
         {
@@ -4020,6 +4025,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 break;
         }
     }
+
+    /// <summary>
+    /// #2239: Q8_0 GDN alpha / beta GEMVs (1..8 rows) reuse the Q8_1 activation quantised for the qkv / gate GEMVs. On by default;
+    /// <c>DOTLLM_VK_GDN_AB_SHAREQ=0</c> restores the per-GEMV quantise.
+    /// </summary>
+    internal static bool GdnAlphaBetaShareQuant { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_GDN_AB_SHAREQ") != "0";
+
+    /// <summary>GDN layers whose alpha / beta GEMVs read the shared Q8_1 row (#2239); test evidence that the path ran.</summary>
+    internal long GdnAlphaBetaSharedQuantReads { get; private set; }
 
     /// <summary>
     /// Quantizes the <paramref name="n"/> activation rows for the multi-column Q8_0 GEMV. The shared scratch may still be read by the
