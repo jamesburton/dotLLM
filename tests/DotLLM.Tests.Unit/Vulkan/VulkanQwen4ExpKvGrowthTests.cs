@@ -14,52 +14,45 @@ namespace DotLLM.Tests.Unit.Vulkan;
 /// </summary>
 /// <remarks>
 /// Needs a Vulkan device (the cache owns device buffers), so it is gated like the other Vulkan tests (<c>DOTLLM_GPU_TESTS=1</c> while holding the
-/// GPU lock). Mutant: drop <c>growthLimit</c> from <c>CreateKvCache</c> and this test fails.
+/// GPU lock). The synthetic checkpoint's window is its own <c>context_length</c> (<see cref="SyntheticQwen4ExpGguf.ContextLength"/>, 64), so the test
+/// grows within <c>ContextCapacity</c> instead of assuming a size. GPU-free twin: <see cref="VulkanQwen4ExpKvGrowthLimitTests"/>.
+/// Mutant: drop <c>growthLimit</c> from <c>CreateKvCache</c> and this test fails.
 /// </remarks>
 [Trait("Category", "GPU")]
 [Collection(QwenMoeVulkanSwitchCollection.Name)]   // writes the process-wide LazyKv static
 public sealed class VulkanQwen4ExpKvGrowthTests
 {
-    private const string ContextEnv = "DOTLLM_VK_QWEN4EXP_CONTEXT";
-    private const int Window = 4096;
-
-    /// <summary>Runs <paramref name="body"/> on a synthetic model served with a <see cref="Window"/>-token window and the given lazy setting.</summary>
+    /// <summary>Runs <paramref name="body"/> on a synthetic model with the given lazy setting.</summary>
     private static void WithRig(bool lazy, Action<Q4eRig> body)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
-        string? oldEnv = Environment.GetEnvironmentVariable(ContextEnv);
         bool oldLazy = VulkanQwen4ExpTransformerModel.LazyKv;
-        Environment.SetEnvironmentVariable(ContextEnv, Window.ToString());
         VulkanQwen4ExpTransformerModel.LazyKv = lazy;
         try
         {
             using var rig = new Q4eRig(SyntheticQwen4ExpGguf.Build(), spvDir);
-            Assert.Equal(Window, rig.Vk.ContextCapacity);
             body(rig);
         }
-        finally
-        {
-            VulkanQwen4ExpTransformerModel.LazyKv = oldLazy;
-            Environment.SetEnvironmentVariable(ContextEnv, oldEnv);
-        }
+        finally { VulkanQwen4ExpTransformerModel.LazyKv = oldLazy; }
     }
 
-    /// <summary>A cache made for a short request grows to the window and not past it, in both the lazy and the eager format.</summary>
+    /// <summary>A cache made for a short request grows to the served window and not past it, in both the lazy and the eager format.</summary>
     [SkippableTheory]
     [InlineData(true)]
     [InlineData(false)]
     public void CreateKvCache_GrowsUpToTheServedWindow(bool lazy) => WithRig(lazy, rig =>
     {
+        int window = rig.Vk.ContextCapacity;
+        Assert.True(window > 40, $"the synthetic window ({window}) must leave room to grow from 16 past 40");
         using var kv = rig.Vk.CreateKvCache(16);
         Assert.Equal(16, kv.MaxLength);
 
-        Assert.True(kv.TryGrowTo(300));
-        Assert.Equal(300, kv.MaxLength);
-        Assert.True(kv.TryGrowTo(100));                     // never shrinks
-        Assert.Equal(300, kv.MaxLength);
-        Assert.True(kv.TryGrowTo(Window));
-        Assert.Equal(Window, kv.MaxLength);
-        Assert.False(kv.TryGrowTo(Window + 1));             // the window is the limit
-        Assert.Equal(Window, kv.MaxLength);
+        Assert.True(kv.TryGrowTo(8));                       // already holds it
+        Assert.True(kv.TryGrowTo(40));
+        Assert.Equal(40, kv.MaxLength);
+        Assert.True(kv.TryGrowTo(window));
+        Assert.Equal(window, kv.MaxLength);
+        Assert.False(kv.TryGrowTo(window + 1));             // the window is the limit
+        Assert.Equal(window, kv.MaxLength);
     });
 }
