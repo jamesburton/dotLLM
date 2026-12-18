@@ -1107,7 +1107,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     private unsafe void RecordGdnLayer(
         nint cmdBuf, int absoluteLayerIdx, VulkanQwen3MoeHybridWeights.GdnLayerBuffers gdnW,
         int seqLen, float eps, VulkanGdnStateCache gdnCache, GdnPostScanGateF32Kernel? postScanGateOverride = null,
-        Q4GdnRowSnapshots? snap = null)
+        Q4GdnRowSnapshots? snap = null, Q4GdnReplayRecord? rec = null)
     {
         int nVHead = _gdn.NVHead;
         int nKHead = _gdn.NKHead;
@@ -1171,7 +1171,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // concatenation copy), applies SiLU, and writes GdnConvInput; the new conv state is the last (dConv-1) qkv rows. Bit-identical to the
         // copy + conv + SiLU chain below, which short forwards (decode, verify) and DOTLLM_VK_GDN_CONV_FUSED=0 keep.
         var convOut = _state.GdnQkvBuf;
-        if (_kernels.GdnConvSilu is { } fusedConv && seqLen >= 8 && snap is null && dConv >= 2 && dConv <= GdnConvSiluF32Kernel.MaxConvWidth)
+        if (_kernels.GdnConvSilu is { } fusedConv && seqLen >= 8 && snap is null && rec is null && dConv >= 2 && dConv <= GdnConvSiluF32Kernel.MaxConvWidth)
         {
             fusedConv.Record(cmdBuf, convStateBuf, _state.GdnQkvBuf, gdnW.Conv1dWeight, gdnW.Conv1dBias, _state.GdnConvInput,
                 dConv: dConv, channels: convDim, seqLen: seqLen);
@@ -1213,8 +1213,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             {
                 KernelSupport.ComputeToTransferBarrier(cmdBuf);
                 ulong saveSrc = (ulong)((long)seqLen * convDimBytes);
-                RecordCopyBufferRange(cmdBuf, _state.GdnConvInput, convStateBuf,
-                    srcOffset: saveSrc, dstOffset: 0, size: (ulong)convStateBytes);
+                // A read-only verify (#2291) leaves the conv state to the commit: the windows of every row are recorded instead.
+                if (rec is null)
+                    RecordCopyBufferRange(cmdBuf, _state.GdnConvInput, convStateBuf,
+                        srcOffset: saveSrc, dstOffset: 0, size: (ulong)convStateBytes);
+                // Read-only verify (#2291): the conv window after row t is ConvInput rows t+1 .. t+dConv-1, so all of them lie in rows 1 .. rows+dConv-2: one copy.
+                if (rec is not null && rec.Rows > 0)
+                    RecordCopyBufferRange(cmdBuf, _state.GdnConvInput, rec.ConvRows,
+                        srcOffset: (ulong)convDimBytes, dstOffset: (ulong)rec.ConvOffset(gdnOrdinal, 0),
+                        size: (ulong)((long)rec.ConvRowCount(rec.Rows) * convDimBytes));
                 // Speculative verify (#820): the conv window after row r is ConvInput rows [r+1, r+dConv-1] (ConvInput = [state | qkv rows]).
                 if (snap is not null)
                     for (int r = 0; r < snap.Rows; r++)
@@ -1260,6 +1267,20 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // the per-sequence state matrix between tokens. Replaces the previous
         // host-driven O(seqLen) per-token dispatch + 6 D2D copies per token.
         // Same bit-parity guarantees as the per-token shader, by construction.
+        if (rec is not null && rec.Rows > 0)
+        {
+            // Read-only verify (#2291): record the scan inputs the commit replays into the untouched live state, then scan without writing the state.
+            KernelSupport.ComputeToTransferBarrier(cmdBuf);
+            RecordGdnRowRecs(cmdBuf, rec, gdnOrdinal, rec.Rows, toRecord: true);
+            KernelSupport.TransferToComputeBarrier(cmdBuf);
+            _kernels.GdnScanMultiToken.Record(cmdBuf,
+                state: gdnStateBuf,
+                q: _state.GdnQBuf, k: _state.GdnKBuf, v: _state.GdnVBuf,
+                g: _state.GdnAlphaBuf, beta: _state.GdnBetaBuf,
+                output: _state.GdnOut,
+                seqLen: seqLen, nVHead: nVHead, nKHead: nKHead, dState: dState, writeState: Q4MutantVerifyWritesState);
+        }
+        else
         if (snap is not null && snap.Rows > 0)
             snap.Kernel.Record(cmdBuf,
                 state: gdnStateBuf,
@@ -2810,8 +2831,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         nint cmdBuf, VulkanQwen3MoeMoeUpload.LayerBundle moeW,
         VulkanDevice.Buffer? postAttnNormWeight, int seqLen, int hidden, float eps, float blockCoresetTopP = 0f)
     {
-        if (_currentLora is not null && (moeW.Edge0 is not null || moeW.Edge0Mtp is not null) && LoraTargetsMoeSiteOf(_loraLayer))
-            throw new LoraNotSupportedException("A LoRA adapter cannot run on the MoE sites of an Edge0 latent-MoE layer (no delta hook).");   // admission refuses these up front; this is the safety net
+        if (_currentLora is not null && moeW.Edge0Mtp is not null && LoraTargetsMoeSiteOf(_loraLayer))
+            throw new LoraNotSupportedException("A LoRA adapter cannot run on an Edge0 MTP head layer (the head stays the base drafter; no delta hook).");   // unreachable through admission (the MTP block is no adapter layer); a safety net
         if (moeW.Edge0 is not null) { RecordEdge0MoeLayer(cmdBuf, moeW, seqLen); return; }   // Edge0 latent MoE (G3, #1981)
         if (moeW.Edge0Mtp is not null) { RecordEdge0MtpMoeLayer(cmdBuf, moeW, seqLen); return; }   // Edge0 MTP head experts (G6, #1990)
         int interm = moeW.IntermediateSize;
@@ -2819,8 +2840,6 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         int topK = moeW.NumExpertsPerTok;
         int expandedRows = seqLen * topK;
         bool lora = _currentLora is not null;
-        if (lora && moeW.Tier is not null)
-            throw new LoraNotSupportedException("A LoRA adapter cannot run on tiered routed experts (no delta hook); load the model without expert tiering.");
         // #2255: the Q5_K/Q6_K gate/up MMVQ and the multi-row Q5_K/Q6_K down (#2239 V2) are tested on qwen4exp only (no post-attention norm), so
         // Qwen3.5/3.6 and LFM2-MoE keep the pre-V2 kernels until they get per-model tests. DOTLLM_VK_MOE_KQUANT_ALL_HOSTS=1 opts them in.
         bool kqHost = postAttnNormWeight is null || KQuantAllHosts;
@@ -2888,9 +2907,18 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         if (moeW.Tier is { } tier)
         {
             if (seqLen != 1) throw new NotSupportedException("Tiered routed experts support single-row forwards only (prototype, #939).");
+            if (lora)
+            {
+                // #2162: the tier rewrites MoeTopkIndices in place with SLOT numbers; the adapter's expert-to-slot table is keyed by expert id, so keep a copy of the ids.
+                KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+                RecordCopyBufferRange(cmdBuf, _state.MoeTopkIndices, LoraExpertIds(topK), 0, 0, (ulong)(topK * sizeof(int)));
+                KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+                _loraIdsOverride = _loraExpertIds;
+            }
             cmdBuf = tier.AfterTopk(moeW.TierLayer, cmdBuf, _state.MoeTopkIndices);
             numE = moeW.BankExperts;
         }
+        else _loraIdsOverride = null;
 
         // Issue #637: prefill batches group the routed rows by expert and run each expert's weights through a coopmat GEMM once per
         // 16-row tile (the indexed kernels below re-read an expert's weights for every routed row). Resident Q4_K gate/up + Q5_K/Q6_K down only (UD-Q4_K_M mixes both down types).

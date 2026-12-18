@@ -228,6 +228,10 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
     /// KV-cache; pass null for a cacheless prefill.
     /// </remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache)
+        => ForwardOwned(tokenIds, positions, kvCache, owner: null);
+
+    // The owner (the applied adapter, null = base) travels as an argument: a split host holds no adapter field (LoraLayerWindows caches per adapter).
+    private ITensor ForwardOwned(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache, ILoraAdapter? owner)
     {
         if (tokenIds.Length != positions.Length)
             throw new ArgumentException("tokenIds and positions must have the same length.");
@@ -236,6 +240,9 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
             throw new ArgumentException(
                 $"Expected a {nameof(CudaPipelineKvCache)} from {nameof(CreateKvCache)}, got {kvCache.GetType().Name}.",
                 nameof(kvCache));
+
+        // #2359: the pipeline cache holds adapter-dependent K/V on both stages: bound to the adapter that wrote it before either stage touches it (position 0 rebinds).
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Bind(pipeline, owner, positions);
 
         int seqLen = tokenIds.Length;
 
@@ -291,13 +298,36 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
         RequireAdapterAcceptable(adapter);
+        var applied = KvAdapterOwnership.Applied(adapter);   // a zero-scale adapter is the base model's cache owner (#2359)
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Require(kvCache, applied, positions);   // before either stage stages anything
         var w = LoraWindows.Applied(adapter);   // null where the adapter has no entry on a stage's layers: that stage runs its base path
         if (w[0] is { } w0) _stage0.PrepareAdapter(w0);
         if (w[1] is { } w1) _stage1.PrepareAdapter(w1);
         _stage0.SelectAdapter(w[0]);
         _stage1.SelectAdapter(w[1]);
-        try { return Forward(tokenIds, positions, deviceId, kvCache); }
+        try { return ForwardOwned(tokenIds, positions, kvCache, applied); }
         finally { _stage0.SelectAdapter(null); _stage1.SelectAdapter(null); }
+    }
+
+    /// <summary>Test seam (#2359 mutant): turns the KV-cache adapter-ownership guard off.</summary>
+    internal bool LoraOwnershipGuardDisabled { get; set; }
+
+    /// <inheritdoc/>
+    /// <remarks>#2359: every cache of the batch is checked against its request's adapter before any request runs, then each request runs its own forward.</remarks>
+    public IReadOnlyList<ITensor> ForwardBatch(IReadOnlyList<SequenceForwardRequest> requests, int deviceId)
+    {
+        ArgumentNullException.ThrowIfNull(requests);
+        if (requests.Count == 0) return Array.Empty<ITensor>();
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.RequireBatch(requests);
+        var results = new ITensor[requests.Count];
+        for (int i = 0; i < requests.Count; i++)
+        {
+            var r = requests[i];
+            results[i] = r.LastTokenLogitsOnly
+                ? ((IModel)this).Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter, mtpState: null, lastTokenLogitsOnly: true)
+                : Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter);
+        }
+        return results;
     }
 
     /// <summary>
