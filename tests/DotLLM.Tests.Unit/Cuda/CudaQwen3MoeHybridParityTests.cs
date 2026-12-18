@@ -4,6 +4,7 @@ using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
 using DotLLM.Core.PositionEncoding;
 using DotLLM.Core.Tensors;
+using DotLLM.Cpu.Kernels;
 using DotLLM.Cuda;
 using DotLLM.Cuda.Architectures;
 using DotLLM.Cuda.Interop;
@@ -122,6 +123,68 @@ public sealed unsafe class CudaQwen3MoeHybridParityTests
         float[] cudaLast = RunCudaPrefillLastRow(fixture, tokenIds, positions, ptxDir!, useKvCache: false);
 
         AssertLogitsMatch(cpuLast, cudaLast);
+    }
+
+    /// <summary>
+    /// #2239 perturbation proof that the CUDA hybrid host really reads the Q8_0 router: the same fixture and tokens under the F32 router (the default) and the opt-in Q8_0 router (<c>DOTLLM_MOE_ROUTER=q8_0</c> semantics via the
+    /// override) must give DIFFERENT logits (a host that silently stayed on F32 would pass every parity test and fail only this), while each still matches the CPU model
+    /// that took the same router format.
+    /// </summary>
+    [SkippableFact]
+    public void CudaForward_Q8Router_IsActive_AndDiffersFromTheF32Router()
+    {
+        Skip.IfNot(IsCudaDriverPresent(), "No CUDA GPU available");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir == null, "PTX files not found");
+        int[] tokenIds = [5, 0, 3, 7];
+        int[] positions = [0, 1, 2, 3];
+        using var fixture = CudaQwen3MoeHybridFixture.Build(seed: 23);
+        float[] cudaF32, cudaQ8, cpuQ8;
+        try
+        {
+            MoeRouterNarrowing.FormatOverride = QuantizationType.F32;
+            cudaF32 = RunCudaPrefillLastRow(fixture, tokenIds, positions, ptxDir!, useKvCache: true);
+            MoeRouterNarrowing.FormatOverride = QuantizationType.Q8_0;
+            cudaQ8 = RunCudaPrefillLastRow(fixture, tokenIds, positions, ptxDir!, useKvCache: true);
+            cpuQ8 = RunCpuPrefillLastRow(fixture, tokenIds, positions, useKvCache: true);
+        }
+        finally { MoeRouterNarrowing.FormatOverride = null; }
+        double diff = 0; for (int i = 0; i < cudaQ8.Length; i++) diff = Math.Max(diff, Math.Abs(cudaQ8[i] - cudaF32[i]));
+        _out.WriteLine($"max |CUDA default - CUDA f32 router| = {diff:E3}");
+        Assert.True(diff > 0, "default and F32 router gave bit-identical logits: the CUDA hybrid host is not reading the Q8_0 router");
+        AssertLogitsMatch(cpuQ8, cudaQ8);
+    }
+
+    /// <summary>
+    /// #2239: with an exactly-BF16 F32 router the default is the BF16 router (2 bytes per element on device, <c>moe_router_bf16_f32in</c>). The CUDA logits must match the CPU model that took the
+    /// same default (BF16, <c>GemmBf16</c>), and must DIFFER (summation order) from the F32 router run (cuBLAS), which proves the BF16 kernel is the one running; a truncated-mantissa router
+    /// (a plausible wrong narrowing, forced through the kernel's mutant seam in <c>CudaMoeRouterBf16KernelTests</c>) is a separate, kernel-level control.
+    /// </summary>
+    [SkippableFact]
+    public void CudaForward_Bf16RouterDefault_IsActive_AndMatchesCpu()
+    {
+        Skip.IfNot(IsCudaDriverPresent(), "No CUDA GPU available");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir == null, "PTX files not found");
+        int[] tokenIds = [5, 0, 3, 7];
+        int[] positions = [0, 1, 2, 3];
+        using var fixture = CudaQwen3MoeHybridFixture.Build(seed: 23);
+        fixture.MaskRouterToExactBf16();
+        float[] cudaBf16, cudaF32, cpuBf16;
+        try
+        {
+            MoeRouterNarrowing.FormatOverride = null;
+            cudaBf16 = RunCudaPrefillLastRow(fixture, tokenIds, positions, ptxDir!, useKvCache: true);
+            cpuBf16 = RunCpuPrefillLastRow(fixture, tokenIds, positions, useKvCache: true);
+            MoeRouterNarrowing.FormatOverride = QuantizationType.F32;
+            cudaF32 = RunCudaPrefillLastRow(fixture, tokenIds, positions, ptxDir!, useKvCache: true);
+        }
+        finally { MoeRouterNarrowing.FormatOverride = null; }
+        double diff = 0; for (int i = 0; i < cudaBf16.Length; i++) diff = Math.Max(diff, Math.Abs(cudaBf16[i] - cudaF32[i]));
+        _out.WriteLine($"max |CUDA default(BF16) - CUDA f32 router| = {diff:E3}");
+        Assert.True(diff > 0, "default and F32 router gave bit-identical logits: the CUDA hybrid host is not running the BF16 router kernel");
+        AssertLogitsMatch(cpuBf16, cudaBf16);
+        AssertLogitsMatch(cudaF32, cudaBf16);   // lossless: the same router values, only the reduction order differs
     }
 
     // ─── Test 2: Mixed (GDN + full-attn) prefill ────────────────────────────────
@@ -552,6 +615,17 @@ public sealed unsafe class CudaQwen3MoeHybridParityTests
                 if (layer.Gdn is not { } g) continue;
                 MaskLow16(g.AlphaWeight, g.AlphaInputDim * g.AlphaOutputDim);
                 MaskLow16(g.BetaWeight, g.BetaInputDim * g.BetaOutputDim);
+            }
+        }
+
+        /// <summary>#2239: clears the low 16 bits of every MoE router weight so the F32 router is exactly BF16 (what the Qwen4-35B GGUF stores), which makes BF16 the lossless default format.</summary>
+        public void MaskRouterToExactBf16()
+        {
+            foreach (var layer in Layers)
+            {
+                if (layer.Moe is not { } m) continue;
+                var g = System.Runtime.InteropServices.MemoryMarshal.CreateSpan(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(m.Gate), m.Gate.Length);
+                for (int i = 0; i < g.Length; i++) g[i] = BitConverter.UInt32BitsToSingle(BitConverter.SingleToUInt32Bits(g[i]) & 0xFFFF0000u);
             }
         }
 
