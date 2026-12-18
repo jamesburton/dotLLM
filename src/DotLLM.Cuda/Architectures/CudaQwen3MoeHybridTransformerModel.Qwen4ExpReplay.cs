@@ -163,7 +163,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         };
         int convRow = ReplayMutation == ReplayMutant.ConvFromWrongRow ? Math.Max(row - 1, 0) : row;
         CommitRows(n, convRow, synchronize: false);
-        if (row < recorded - 1) RestoreSmallStates(row);   // the last row is the live indexer / n-gram state already
+        if (row < recorded - 1) RestoreSmallStates(row, recorded);   // the last row is the live indexer / n-gram state already
         _rowSnapshotValidRows = 0;
         _stream.Synchronize();
     }
@@ -269,13 +269,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     }
 
     /// <summary>Rolls the QSA indexers and the n-gram branches back to the state after verify row <paramref name="row"/> (the GDN state is handled by the replay).</summary>
-    private void RestoreSmallStates(int row)
+    private void RestoreSmallStates(int row, int recordedRows)
     {
         var q4 = _q4!;
         nint streamH = _stream.Handle;
         int bs = q4.IndexerBlockSize, idxDim = q4.Q4.IndexerKeyLength;
         long tailBytes = (long)bs * idxDim * q4.IndexerBytesPerElement;
-        int tokens = ReplayMutation == ReplayMutant.IndexerTailFullChunk ? _rowSnapshotValidRows : row + 1;
+        int tokens = ReplayMutation == ReplayMutant.IndexerTailFullChunk ? recordedRows : row + 1;
         for (int i = 0; i < q4.Indexers.Length; i++)
         {
             if (q4.Indexers[i] is { } ix)
