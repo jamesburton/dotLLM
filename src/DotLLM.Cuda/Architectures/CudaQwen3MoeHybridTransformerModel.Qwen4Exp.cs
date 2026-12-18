@@ -622,6 +622,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             throw new NotSupportedException("Qwen4Exp CUDA: an uncached forward must start at position 0 (it is an independent window); pass the KV handle from CreateKvCache to continue a sequence.");
 
         _context.MakeCurrent();
+        if (_rowSnapshotRequestRows == 0) CommitPendingRows(synchronize: false);   // #2291: the previous read-only verify's accepted rows go into the live state before this forward reads it
         if (positions[0] != 0)
         {
             foreach (var ix in q4.Indexers)
@@ -664,6 +665,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         _q4FixedEnd = positions[T - 1] + 1;
         if (Q4Mutation == Q4Mutant.PrepareAfterStateChange) ResetSequenceState();
         int chunk = Q4Scratch.Prepare(T, lastTokenLogitsOnly ? 1 : T, Q4ChunkRows, newSequence: positions[0] == 0);
+        if (_rowSnapshotRequestRows > 0 && chunk < T)
+            throw new NotSupportedException($"Qwen4Exp CUDA: a {T}-row read-only verify does not fit one {chunk}-row chunk; the per-row records are written by a single chunk.");
         using var inUse = Q4Scratch.Use();
         using var late = CountLateAllocations();
         if (takeOver) { _lastForwardKvCache = kvCache; _f16CacheCurrentLength = 0; }
@@ -852,6 +855,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         }
         nint streamH = _stream.Handle;
         long n = (long)tc * q4.Streams * Config.HiddenSize;
+        q4.PleState[layer]!.RecordRowCount = _rowSnapshotRequestRows;   // #2291: 0 outside a read-only verify; the host branch records the hash window + conv history after each row
         if (!q4.Reference)
         {
             // Compact: the BF16 residual goes to the host as is. Default (f32) widens / narrows there with exactly the device conversions (BF16 -> F32 is exact, F32 -> BF16 rounds
@@ -945,6 +949,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         _kernels.LaunchQ4ePleB(false, q4.Residual, pd.Val, pd.Gate, pd.Normed, pd.Live, pd.Tap, tc, hc, hidden, ple.ConvKernel, PleDeviceMutant == 7 ? ple.NgramSize - 1 : ple.NgramSize, pd.HistRows, s);   // mutant 7: taps one row too close
         _kernels.LaunchQ4ePleHist(pd.Live, pd.Normed, pd.Other, row, pd.HistRows, tc, s);
         if (PleDeviceMutant != 6) pd.Cur ^= 1;   // mutant 6: the ping-pong never flips
+        if (_rowSnapshotRequestRows > 0 && tc > 1) RecordPleRows(layer, pd, tc, s);
+        if (_rowSnapshotRequestRows > 0 && tc > 1) st.RecordTokenRows(tokens, tc - 1);   // #2291: the hash window after each of the first tc-1 rows; the conv history rolls back on the device (RestorePleDeviceRow)
         if (PleDeviceMutant != 3) Qwen4ExpPle.AdvanceHistory(st.TokenHistory, tokens);   // mutant 3: stale previous-token ids at decode
         pd.ForwardCount++;
     }
@@ -1191,6 +1197,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         Q4EnsureIndexerCapacity(ix, newTotal / bs + 1);
         int completed = newTotal / bs - first / bs;
         _kernels.LaunchQ4eIdxPool(q4.Reference, q4.Ik, ix.Tail, ix.Pooled, ix.KNorm, first, completed, bs, idxDim, eps, _ropeDim, _ropeTheta, streamH);
+        if (_rowSnapshotRequestRows > 0) RecordIndexerRows(layer, ix, first, tc, bs, idxDim, streamH);   // #2291: the pre-verify tail and the chunk's raw keys (what a row-r restore rebuilds the tail from)
         if (Q4Mutation != Q4Mutant.SkipIndexerTail) _kernels.LaunchQ4eIdxTail(q4.Reference, q4.Ik, ix.Tail, first, tc, bs, idxDim, streamH);
         ix.TokenCount = newTotal;
 

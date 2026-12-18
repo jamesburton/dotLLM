@@ -195,6 +195,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     public void ResetSequenceState()
     {
         _context.MakeCurrent();
+        _rowSnapshotValidRows = 0;   // #2291: a pending read-only verify belongs to the sequence being dropped
         _gdnCache.Reset();
         _q4?.ResetSequence();   // #2168: indexer token counts + n-gram history
     }
@@ -224,6 +225,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// </remarks>
     public object? CheckpointRecurrentState()
     {
+        CommitPendingRows(synchronize: false);   // #2291: the checkpoint must see the state the accepted verify rows leave
         object? gdn = CheckpointGdnState();
         return _q4 is null ? gdn : CheckpointQwen4Exp(gdn);   // #2168: + indexer tails and n-gram state
     }
@@ -246,6 +248,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     public void RestoreRecurrentState(object? checkpoint)
     {
         if (MtpSkipRestore) return;   // test mutant (#2185)
+        _rowSnapshotValidRows = 0;    // #2291: the state is overwritten below; the verify's recorded rows described the state it replaces
         if (checkpoint is Q4Checkpoint q4c)
         {
             RestoreGdnState(q4c.Gdn);
@@ -2389,10 +2392,15 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             LaunchSiluHostFallback(qkvBuf, (long)seqLen * convDim);
         }
 
-        // Save the trailing (DConv-1) rows of convInput back to the rolling state.
-        nint trailRowsSrc = convInput + (nint)((long)seqLen * convDim * sizeof(float));
-        CudaDriverApi.cuMemcpyDtoDAsync_v2(convStateDev, trailRowsSrc,
-            (nuint)convStateBytes, streamH).ThrowOnError();
+        // Save the trailing (DConv-1) rows of convInput back to the rolling state. A read-only verify (#2291) leaves the conv state to the commit and records every row's window instead.
+        int snapRows = GdnSnapshotRows(seqLen);
+        if (snapRows == 0)
+        {
+            nint trailRowsSrc = convInput + (nint)((long)seqLen * convDim * sizeof(float));
+            CudaDriverApi.cuMemcpyDtoDAsync_v2(convStateDev, trailRowsSrc,
+                (nuint)convStateBytes, streamH).ThrowOnError();
+        }
+        else RecordGdnConvRows(gdnOrdinal, convInput, snapRows, convDim, dConv, streamH);
 
         Q4Stage("gdn.conv");
         // ── 4. De-interleave Q/K/V from conv output, L2-normalise Q and K per head ──
@@ -2434,11 +2442,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         long gStepBytes = (long)nVHead * sizeof(float);
         long betaStepBytes = gStepBytes;
         long outStepBytes = vStepBytes;
+        // #2291: a read-only verify records the scan inputs the commit replays into the untouched live state.
+        if (snapRows > 0) RecordGdnScanInputs(gdnOrdinal, kBuf, vBuf, alphaBuf, betaBuf, snapRows, streamH);
         // #1222: one launch for all tokens, state in registers (bit-identical to the loop below).
         if (_kernels.CanGdnScanMultiF32(dState))
         {
             _kernels.LaunchGdnScanMultiF32(gdnStateDev, qBuf, kBuf, vBuf, alphaBuf, betaBuf, gdnOut,
-                nVHead, nKHead, seqLen, streamH);
+                nVHead, nKHead, seqLen, streamH, writeState: snapRows == 0 || ReplayMutation == ReplayMutant.VerifyWritesState);
         }
         else for (int t = 0; t < seqLen; t++)
         {
@@ -3640,6 +3650,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         _moeScratch.Dispose();
         DisposeMoeStreams();      // #2184: per-layout streaming rings + their shared page-locked span
         _moeHostLeg?.Dispose();   // #2184: CPU leg
+        FreeRowSnapshots();   // #2291
         _state.Dispose();
         Interlocked.Exchange(ref _spareGdnCheckpoint, null)?.Dispose();
         _gdnCache.Dispose();
