@@ -1,5 +1,8 @@
 using DotLLM.Core.Configuration;
+using DotLLM.Engine;
+using DotLLM.Engine.KvCache;
 using DotLLM.Engine.Samplers;
+using DotLLM.Models.Architectures;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -272,5 +275,61 @@ public sealed class SpeculativeAcceptanceDistributionTests(ITestOutputHelper out
         output.WriteLine($"k={k} {(pointMass ? "point-mass" : "sparse-q")}: tokens/round token-level {token:F4}, block {block:F4}, gain {100 * (block / token - 1):F2}%");
         Assert.True(block >= token - 0.01, $"block {block:F4} below token-level {token:F4}");
         if (!pointMass) Assert.True(block > token + 0.02, $"block {block:F4} should beat token-level {token:F4} on this fixture");
+    }
+
+    // ── MtpSpeculativeDecoder wiring ──
+
+    private const int WV = 16;
+
+    private static void SoftRow(int t, Span<float> row)
+    {
+        row.Fill(float.NegativeInfinity);
+        row[(t + 1) % WV] = MathF.Log(0.55f);
+        row[(t + 2) % WV] = MathF.Log(0.30f);
+        row[(t + 3) % WV] = MathF.Log(0.15f);
+    }
+
+    private static (int[] Counts, int BlockRounds) RunDecoder(bool? blockVerify, int trials, int k)
+    {
+        var counts = new int[27];
+        int blockRounds = 0;
+        for (int trial = 0; trial < trials; trial++)
+        {
+            var pipeline = new SamplerPipeline(new InferenceOptions { Temperature = 1.0f, Seed = 31000 + trial });
+            using var model = new MtpSpeculativeDecoderTests.MockMtpModel(t => 0, t => (t + 1) % WV, supportsMtp: true, targetRow: SoftRow);
+            var decoder = new MtpSpeculativeDecoder();
+            if (blockVerify.HasValue) decoder.BlockVerify = blockVerify.Value;
+            var ids = new List<int> { 0 };
+            using var kv = new SimpleKvCache(1, 1, 4, 256);
+            using var mtp = new CpuMtpState(8, 1, 4, maxSteps: 256);
+            int position = 0;
+            var buf = new int[k + 1];
+            while (ids.Count - 1 < 3)
+            {
+                var r = decoder.DraftAndVerify(model, kv, mtp, pipeline, ids, null, position, WV, k, buf);
+                for (int i = 0; i < r.AcceptedCount; i++) ids.Add(buf[i]);
+                position += r.AcceptedCount;
+            }
+            blockRounds += decoder.BlockRounds;
+            int a = (ids[1] - 0 + WV) % WV, b = (ids[2] - ids[1] + WV) % WV, c = (ids[3] - ids[2] + WV) % WV;
+            counts[(a - 1) * 9 + (b - 1) * 3 + (c - 1)]++;
+        }
+        return (counts, blockRounds);
+    }
+
+    [Fact]
+    public void Decoder_WithBlockVerify_FollowsTheTargetChain_AndIsOffByDefault()
+    {
+        const int Trials = 20000;
+        double[] step = [0.55, 0.30, 0.15];
+        var p = new double[27];
+        for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) for (int c = 0; c < 3; c++) p[a * 9 + b * 3 + c] = step[a] * step[b] * step[c];
+
+        var (on, onRounds) = RunDecoder(true, Trials, 3);
+        AssertChi("decoder block-verify joint", on, p, Trials);
+        Assert.True(onRounds >= Trials, $"block rounds {onRounds}");
+
+        var (off, offRounds) = RunDecoder(null, Trials / 4, 3);     // default: switch unset (the env var is not set in the test run)
+        if (Environment.GetEnvironmentVariable("DOTLLM_SPEC_BLOCK_VERIFY") != "1") Assert.Equal(0, offRounds);
     }
 }
