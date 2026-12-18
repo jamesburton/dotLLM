@@ -61,6 +61,24 @@ namespace DotLLM.Engine;
 /// </remarks>
 public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
 {
+    /// <summary>Env switch: <c>DOTLLM_SPEC_BLOCK_VERIFY=1</c> judges each sampled round's draft block jointly (<see cref="BlockVerifier"/>, #2290) instead of token by token. Off by default.</summary>
+    internal const string BlockVerifyEnvVar = "DOTLLM_SPEC_BLOCK_VERIFY";
+
+    /// <summary>
+    /// Use block verification (Sun et al., arXiv 2403.10444) for sampled (non-Gumbel, T &gt; 0) rounds with no constraint and host-side verify rows;
+    /// every other round keeps the token-level rule. Default off; <c>DOTLLM_SPEC_BLOCK_VERIFY=1</c> or the constructor turns it on.
+    /// </summary>
+    internal bool BlockVerify { get; set; } = Environment.GetEnvironmentVariable(BlockVerifyEnvVar) == "1";
+
+    /// <summary>Rounds verified by the block rule.</summary>
+    internal int BlockRounds { get; private set; }
+
+    /// <summary>Creates the decoder; <paramref name="blockVerify"/> overrides <c>DOTLLM_SPEC_BLOCK_VERIFY</c> when given.</summary>
+    public MtpSpeculativeDecoder(bool? blockVerify = null)
+    {
+        if (blockVerify.HasValue) BlockVerify = blockVerify.Value;
+    }
+
     /// <summary>Env switch that forces checkpoint + replay even on snapshot-capable models.</summary>
     internal const string DisableRowSnapshotsEnvVar = "DOTLLM_MTP_GDN_SNAPSHOTS";
 
@@ -360,6 +378,27 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
                 nint basePtr = targetLogits?.DataPointer ?? 0;
                 try
                 {
+                    bool blockRound = BlockVerify && stochastic && constraint == null && !deviceGumbel && !deviceGreedy
+                        && !pipeline.UsesGumbel && k > 0;
+                    if (blockRound)
+                    {
+                        // Block verification: every row's prepared distribution (history = generated + the drafts before it), then one joint decision.
+                        var rows = new double[k + 1][];
+                        for (int row = 0; row <= k; row++)
+                        {
+                            var rowLogits = new Span<float>((void*)(basePtr + (long)row * vocabSize * sizeof(float)), vocabSize);
+                            pipeline.PrepareDistribution(rowLogits, generatedIds);
+                            rows[row] = new double[vocabSize];
+                            BlockVerifier.SoftmaxDouble(rowLogits, rows[row]);
+                            if (row < k) generatedIds.Add(draftTokens[row]);
+                        }
+                        int tau = BlockVerifier.Verify(rows, draftTokens.AsSpan(0, k), null, pipeline.Rng, out int correction);
+                        for (int i = 0; i < tau; i++) outputBuffer[acceptedCount++] = draftTokens[i];
+                        outputBuffer[acceptedCount++] = correction;
+                        accepted = tau;
+                        BlockRounds++;
+                    }
+                    else
                     for (int row = 0; row <= k; row++)
                     {
                         int emitted;
