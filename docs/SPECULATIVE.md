@@ -2108,8 +2108,22 @@ One model-resident process (`Qwen4ExpRowProbe hybab`, through the shipped `TextG
 - Not measured here: llama.cpp `--spec-type draft-mtp` / lookup-cache arms, block verification (phase 2), CUDA (pending on framework).
 - Default: **on** for SAM since #2294 (James, 2026-12-13); `DOTLLM_SPEC_FORCED` stays off. Re-measured at current dev for that decision (below).
 
+### Block verification (opt-in, #2290)
+
+`BlockVerifier` implements Sun et al., "Block Verification Accelerates Speculative Decoding" (arXiv 2403.10444, Algorithm 2) as an alternative to the token-level exact rule. The rule judges the draft block jointly:
+running weight `p_i = min(p_{i-1} * Mb(X_i) / Ms(X_i), 1)`, acceptance probability `h_k = p_k` and `h_i = w_i / (w_i + 1 - p_i)` with `w_i = sum_x max(p_i Mb(x|X^i) - Ms(x|X^i), 0)`, and `tau` is the LARGEST `i`
+with `eta_i <= h_i` (the scan does not stop at a miss). The correction token is drawn from the residual `max(p_tau Mb - Ms, 0)` (or from `Mb` when `tau = k`). The emitted block is distributed exactly as the target's autoregressive sample.
+It works on the pipeline's real prepared distribution per verify row (no implicit truncation), softmaxed in double; drafts are point masses (the MTP head, suffix, forced sources) or a supplied sparse `DraftDistribution` per position.
+
+**Default off.** `DOTLLM_SPEC_BLOCK_VERIFY=1` or `new MtpSpeculativeDecoder { BlockVerify = true }` turns it on for `MtpSpeculativeDecoder` rounds that are sampled (T > 0), not Gumbel, have no decoding constraint and read the verify rows on the host; every other round (greedy, Gumbel, constrained, device-drawn rows) keeps the token-level rule unchanged.
+For a point-mass draft the block rule has almost nothing to gain (measured +0.1% tokens/round on the synthetic Markov fixture below); the paper's gain needs a draft distribution that is not a point mass.
+
+Measured on the synthetic 6-token Markov target in `SpeculativeAcceptanceDistributionTests` (60000 rounds, tokens emitted per round): point-mass drafts k = 3: 1.2519 token-level vs 1.2533 block (+0.11%); sparse top-3 draft distribution k = 3: 1.8120 vs 1.8546 (+2.35%), k = 5: 1.8814 vs 1.9767 (+5.07%). Synthetic, not a model measurement.
+
+`SpeculativeAcceptanceDistributionTests` also holds the T > 0 distribution tests of the existing token-level rule (`TryAcceptDraft`): single position per draft rank, and the joint of the first three emitted tokens over a Markov chain (40000 rounds, chi-square at 99.9%).
+
 ### Tests
 
 `TokenSuffixAutomatonTests` (brute-force reference at every prefix, capped refresh, growth, truncate, a fixture whose repeated spans have different continuations so an "oldest occurrence" stub drafts different ids),
 `HybridDraftingTests` (forced-run extraction on a real regex constraint, arbitration, greedy identity with drafting on vs off through the MTP loop on the synthetic Qwen3.5 hybrid and the no-MTP loop on CPU qwen4exp, streaming and not, with and without an adapter).
-Mutants that each fail a named test are listed in PR #2290's description.
+Mutants that each fail a named test are listed in PR #2294 (suffix / forced sources) and in the block-verification PR for `SpeculativeAcceptanceDistributionTests`.
