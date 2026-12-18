@@ -464,16 +464,19 @@ why; it is never served by another cache (#1888).
 | any | head dim not a power of two or above 256 | refused (#1897) |
 | any | per-layer KV widths, or a V head dim that differs from K | refused (#1898) |
 | any | MLA models (DeepSeek-V2/V3, GLM-4.7-Flash, Kimi): their attention keeps its own latent KV | refused (#1899) |
-| Qwen4-35B-A3B (`qwen4exp`) on CPU, CUDA, Vulkan | `serve` needs no `--no-paged` (this host never uses the paged pool); MTP head attaches in the same format; opt-in, F16 stays the default | runs in place (MSE), including the MTP head (#2299) |
+| Qwen4-35B-A3B (`qwen4exp`) on CPU, CUDA, Vulkan | `serve` needs no `--no-paged` (this host never uses the paged pool); MTP head attaches in the same format; the default on an explicit Vulkan device (tq8, #2299), opt-in on CPU and CUDA where F16 stays the default | runs in place (MSE), including the MTP head (#2299) |
 | any | other hybrid, recurrent and pipeline hosts, or a missing kernel | refused (#1900) |
 | any | speculative draft model, or an attaching MTP head (a host answers for its own head: the qwen4exp hosts accept it) | refused (#1901) |
 | any | `--cache-window > 0` | refused: a TurboQuant cache holds codes only, with no original-space window to keep |
 
 - **Qwen4-35B-A3B (`qwen4exp`, #2299)**: 10 QSA layers x 2 KV heads x head dim 256. Bytes per context token for the QSA K+V (the indexer's keys
   and the GDN state are separate): F16 20,480; q8_0 10,880 on CUDA (34-byte blocks) and 11,520 on Vulkan; **tq8 10,320; tq4 5,200**; the MTP head's own
-  K/V adds 520 at tq4 (one layer). F16 stays the default; TurboQuant is opt-in with `--cache-type-k tq4 --cache-type-v tq4` (or `tq8`), on CPU, Vulkan and
-  CUDA. The host owns its KV and never uses the paged pool, so `serve` needs no `--no-paged`. Below 8 bits startup prints a lower-precision warning:
-  tq4 is reported, not gated (tq8 passes the KL gate of 0.0389: Vulkan 0.0252 / 0.0197 at c256 / 8K, tq4 0.0287 / 0.0270). Kernels: CPU gather over codes; Vulkan
+  K/V adds 520 at tq4 (one layer). **Default (James, 2026-12-18): tq8 on Vulkan** when `--device vulkan[:N]` is explicit and neither a `--cache-type`/`--kv-quant` flag nor
+  `DOTLLM_VK_QWEN4EXP_KV` names a format (also not with `DOTLLM_VK_QWEN4EXP_QSA=0`, `--cache-window`, a draft model or an Edge0 skeleton); the load logs the choice and how
+  to get F16 (`--cache-type-k f16 --cache-type-v f16`, or `DOTLLM_VK_QWEN4EXP_KV=f16`). tq8 halves the KV (10,960 vs 21,120 B/token with the 640 B/token indexer, 0.52x), the KL is
+  F16-level and decode / pp512 are within run noise up to 32K (the #2299 measurement). `--device auto`, CUDA and CPU keep F16 (the CUDA grid is to be re-measured on the RTX 3060; `auto` is decided
+  after the load). TurboQuant stays opt-in there with `--cache-type-k tq4 --cache-type-v tq4` (or `tq8`). The host owns its KV and never uses the paged pool, so `serve` needs no `--no-paged`. Below 8 bits startup prints a lower-precision warning:
+  tq4 passes the KL gate of 0.0389 too (Vulkan 0.0287 / 0.0270 at c256 / 8K, +0.006 / +0.008 over F16) but is the only format visibly above F16; tq8 is 0.0252 / 0.0197. Kernels: CPU gather over codes; Vulkan
   `qsa_attention_kvtq` (per-head scalar twin: any width, any row count) plus the speed twins of #2299 V3 for tq4 / tq8 at head dim 256: `qsa_attention_gqa_kvtq`
   (1-15 rows, one KV head per workgroup, centroid table in LDS, the K norm scales the finished score and the V norm folds into the softmax weight),
   `qsa_dense_flash_kvtq_nosplit` (prefill below the QSA budget) and `qsa_attention_cm_kvtq` (prefill past it; 16 or more rows); the two matrix kernels decode

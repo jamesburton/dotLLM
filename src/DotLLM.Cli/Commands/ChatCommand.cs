@@ -515,6 +515,14 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
                 // THE shared dispatch (#790) behind serve/run/chat: resolves --device (auto = CUDA, then Vulkan, then CPU with a
                 // warning), loads per architecture (Vulkan #259, CUDA full/partial #729/#291, CPU hybrids), and refuses to turn an
                 // explicit GPU request into a CPU run.
+                // #2299: qwen4exp on an explicit Vulkan device stores tq8 K/V unless a flag or DOTLLM_VK_QWEN4EXP_KV chose a format.
+                if (DotLLM.Server.Qwen4ExpKv.DefaultFormat(config, DotLLM.Server.Qwen4ExpKv.BackendOfDevice(settings.Device), settings.CacheTypeK, settings.CacheTypeV,
+                        settings.CacheWindow, !string.IsNullOrEmpty(settings.SpeculativeModel), DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eDefaultKv)
+                {
+                    settings.CacheTypeK = q4eDefaultKv;
+                    settings.CacheTypeV = q4eDefaultKv;
+                    AnsiConsole.MarkupLine($"[dim]{Markup.Escape(DotLLM.Server.Qwen4ExpKv.DefaultNotice)}[/]");
+                }
                 // #2309: a qwen4exp K/V request that cannot run is refused before the weights load.
                 if (DotLLM.Cli.Helpers.KvStorageCli.Qwen4ExpRefusal(config, settings.CacheTypeK, settings.CacheTypeV, settings.CacheWindow, settings.Device,
                         isEdge0: DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eRefusal)

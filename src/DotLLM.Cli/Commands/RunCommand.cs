@@ -588,6 +588,16 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             // THE shared dispatch (#790) behind serve/run/chat: resolves --device (auto = CUDA, then Vulkan, then CPU with a
             // warning), loads per architecture (Vulkan #259, CUDA full/partial #729/#291, CPU hybrids), and refuses to turn an
             // explicit GPU request into a CPU run.
+            // #2299: qwen4exp on an explicit Vulkan device stores tq8 K/V unless a flag or DOTLLM_VK_QWEN4EXP_KV chose a format.
+            if (DotLLM.Server.Qwen4ExpKv.DefaultFormat(config, DotLLM.Server.Qwen4ExpKv.BackendOfDevice(settings.Device), kvStorageRequest.KeyText, kvStorageRequest.ValueText,
+                    settings.CacheWindow, !string.IsNullOrEmpty(settings.SpeculativeModel), DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eDefaultKv)
+            {
+                settings.CacheTypeK = q4eDefaultKv;
+                settings.CacheTypeV = q4eDefaultKv;
+                DotLLM.Cli.Helpers.KvStorageCli.TryBuild(settings.CacheTypeK, settings.CacheTypeV, settings.KvQuantK, settings.KvQuantV, settings.CacheWindow, out kvStorageRequest, out _);
+                if (!settings.Json) AnsiConsole.MarkupLine($"[dim]{Markup.Escape(DotLLM.Server.Qwen4ExpKv.DefaultNotice)}[/]");
+                else Console.Error.WriteLine(DotLLM.Server.Qwen4ExpKv.DefaultNotice);
+            }
             // #2309: a qwen4exp K/V request that cannot run is refused before the weights load (the post-load Apply repeats the backend-specific rules for an auto device).
             if (DotLLM.Cli.Helpers.KvStorageCli.Qwen4ExpRefusal(config, kvStorageRequest.KeyText, kvStorageRequest.ValueText, settings.CacheWindow, settings.Device,
                     isEdge0: DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eRefusal)
