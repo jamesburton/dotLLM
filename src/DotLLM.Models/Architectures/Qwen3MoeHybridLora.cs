@@ -130,8 +130,9 @@ public static class Qwen3MoeHybridLora
     /// <param name="hidden">Hidden size.</param>
     /// <param name="layerExperts">Per layer: routed expert count and expert intermediate size (experts 0 when the layer has none).</param>
     /// <param name="siteShape">Per (layer, non-expert site name): the base projection's (input, output) dims, or null when that layer has no such projection.</param>
+    /// <param name="expertWidth">Per layer: the width the routed experts' gate / up read and the down projection writes. Null = <paramref name="hidden"/>; an Edge0 latent-MoE layer runs its experts at the latent width (#2162).</param>
     public static void RequireFit(ILoraAdapter adapter, string modelName, int numLayers, int hidden, Func<int, (int Experts, int Intermediate)> layerExperts,
-        Func<int, string, (int In, int Out)?> siteShape)
+        Func<int, string, (int In, int Out)?> siteShape, Func<int, int>? expertWidth = null)
     {
         var entries = adapter.EnumerateWeights()!;
         foreach (var (layer, proj, region, w) in entries)
@@ -145,7 +146,8 @@ public static class Qwen3MoeHybridLora
                 var (experts, inter) = layerExperts(layer);
                 if (experts == 0) throw new LoraNotSupportedException($"{site}: layer {layer} has no routed experts.");
                 if (expert >= experts) throw new LoraNotSupportedException($"{site}: expert {expert} is outside the layer's {experts} experts.");
-                (inDim, outDim) = kind == "down_proj" ? (inter, hidden) : (hidden, inter);
+                int width = expertWidth?.Invoke(layer) ?? hidden;
+                (inDim, outDim) = kind == "down_proj" ? (inter, width) : (width, inter);
             }
             else
             {

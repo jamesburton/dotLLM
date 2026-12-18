@@ -53,6 +53,9 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
     // single-threaded per instance (forward state buffers, MLA caches are
     // also instance-scoped) so this is consistent with existing semantics.
     private ILoraAdapter? _currentAdapter;
+
+    /// <summary>Test seam (#2359 mutant): turns the dense KV-cache adapter-ownership guard off, so a test can show its refusals disappear with the guard.</summary>
+    internal bool LoraOwnershipGuardDisabled { get; set; }
     // Active attention-mask spec for the current Forward call. Set by the mask-aware
     // Forward overload, cleared back to Causal in the try/finally surrounding the call.
     // Same single-threaded-per-instance contract as _currentAdapter. Defaults to Causal
@@ -1272,6 +1275,8 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
         ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache,
         out DotLLM.Core.Diagnostics.ForwardAbortInfo abort)
     {
+        // #2359: a KV cache holds adapter-dependent K/V, so it is bound to the adapter that wrote it before anything of this forward touches it (position 0 rebinds).
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Bind(kvCache, KvAdapterOwnership.Applied(_currentAdapter), positions);
         var taps = _taps.Current;
         if (taps is not null)
             return RunLayersWithTaps(taps, tokenIds, positions, kvCache, out abort);
@@ -3756,6 +3761,10 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
             return new[] { ForwardWithAdapter(r0.TokenIds.Span, r0.Positions.Span,
                                               deviceId, r0.KvCache, r0.Adapter, r0.LastTokenLogitsOnly) };
         }
+
+        // #2359: every cache of the batch must be continuable by its request before ANY request runs (a refusal leaves every cache as it was); the fused packed
+        // path below never reaches the per-sequence core, so the batch binds here.
+        if (!LoraOwnershipGuardDisabled) { KvAdapterOwnership.RequireBatch(requests); KvAdapterOwnership.BindBatch(requests); }
 
         int hiddenSize = Config.HiddenSize;
         int vocabSize = Config.VocabSize;
