@@ -2147,3 +2147,16 @@ An earlier ungated 3-rep pass (before the throttle) gave medians 28-32 tok/s for
 **MTP under an adapter is correct on every backend but not faster on Vulkan.** Acceptance is as good as without an adapter (52-57 of 76-86 drafts), so the cost is the verify path: under an adapter the engine takes the host-argmax verify and rolls back through checkpoint + an adapter-carrying replay forward, because `ForwardWithRecurrentSnapshots`, `ForwardGreedyArgMax` and `ForwardGumbelSampled` have no adapter parameter (see above). Without an adapter the same host uses the read-only verify and the device argmax. Closing the gap needs an adapter parameter on those three forwards (issue #2291 phase 2 as written); until then the adaptive gate is what keeps adapter requests from getting slower.
 
 Output identity (greedy, vs the non-speculative arm of the same adapter state): identical on 1 of 4 prompts, first difference at generated token 2 / 89 / 89 on the others. The no-adapter MTP arm differs from plain in the same way (first difference at token 24 / 41 / 89 on three of four prompts, identical on the same prompt 2): this is the documented Vulkan multi-row near-tie behaviour (section "Vulkan: split-KV decode rows differ from verify rows"), not an adapter effect. Exact identity is gated by the CPU tests above (and by the CUDA/Vulkan suites at the fixture level).
+
+### Budget-matched 2-branch verify: gate measurement (issue #2291, phase 3) -- NO-GO
+
+Design under test: verify `[anchor, A1..A(k-1), B1]` where B1 is the head's runner-up for the first draft step (same row count as K drafts: branch A loses its last draft). The issue's gate: build only if the head's runner-up equals the token the target emits often enough to predict >= +5% tokens per round at the same row count.
+
+Measured with `Qwen4ExpRowProbe branchgate all 256 <k>` (4 campaign prompts, 256 greedy tokens each, Vulkan Strix Halo, UD-Q4_K_M + Q8_0 head, host-logits draft path so the head's top-2 is visible; `MtpSpeculativeDecoder.FirstDraftLogitsHook`, a diagnostics hook that is null in production), 2026-12-18:
+
+| K | rounds | tokens/round | first draft rejected | rejected and runner-up == target token | rounds accepting all K | predicted gain (B1 only, A trimmed by one) | upper bound without the trim cost |
+|---|---|---|---|---|---|---|---|
+| 3 | 434 | 2.346 | 13.8% | 8.5% of rounds (62% of rejections) | 10.1% | -0.7% | +3.6% |
+| 4 | 433 | 2.333 | 15.0% | 8.5% of rounds (57% of rejections) | 2.3% | +2.7% | +3.7% |
+
+A hit turns a one-token round into at least two (B1, then the target's token after it); trimming A by a row costs a round that accepted every draft its bonus token. Even crediting B a second accepted token on every hit (P(hit) x 2 = 17% of rounds, +7.3% tokens per round before any cost) the trim of two rows at K = 4 costs the 29 four-token and 10 five-token rounds one or two tokens each (-4.9% tokens per round) and the head's extra draft step costs wall time. The gate is not met: **not built**. The first draft is already accepted 85-86% of the time, so there is little for a second branch to recover.

@@ -150,6 +150,12 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
     }
 
     /// <summary>
+    /// Diagnostics only (#2291 phase 3 gate measurement): called with the head's raw logits of each round's first draft step. Setting it forces the logits (host) draft path
+    /// instead of the device argmax. Null (production) costs one null check per round.
+    /// </summary>
+    public Action<ReadOnlySpan<float>>? FirstDraftLogitsHook { get; set; }
+
+    /// <summary>
     /// Creates a new MTP self-speculative decoder.
     /// </summary>
     /// <param name="greedy">Kept for source compatibility. The decoder follows the <see cref="SamplerPipeline"/> it is given: a greedy pipeline
@@ -237,7 +243,7 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
             int draftToken = lastToken;
             // Issue #486: an unconstrained greedy draft needs only the argmax, which a GPU model can
             // reduce on the device. The decoder is greedy-only, so the constraint is the only gate.
-            bool draftArgMax = draftConstraint is null && UseDraftArgMax && targetModel.SupportsMtpArgMax;
+            bool draftArgMax = draftConstraint is null && UseDraftArgMax && FirstDraftLogitsHook is null && targetModel.SupportsMtpArgMax;
             if (external)
                 externalDrafts.Slice(0, k).CopyTo(draftTokens);
             try
@@ -259,6 +265,7 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
                         unsafe
                         {
                             var logitSpan = new Span<float>((void*)draftLogits.DataPointer, vocabSize);
+                            if (i == 0) FirstDraftLogitsHook?.Invoke(logitSpan);
                             if (draftConstraint != null)
                                 TokenMaskApplier.Apply(logitSpan, draftConstraint.GetAllowedTokens());
                             draftToken = TensorPrimitives.IndexOfMax((ReadOnlySpan<float>)logitSpan);
