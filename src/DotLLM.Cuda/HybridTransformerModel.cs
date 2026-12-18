@@ -81,6 +81,27 @@ public sealed unsafe class HybridTransformerModel : IModel
     // phase delta (Task 2) will read _currentAdapter separately. Null → adapter-less
     // path is byte-identical to the 4-arg Forward.
     private ILoraAdapter? _currentAdapter;
+
+    /// <summary>Test seam (#2359 mutant): turns the KV-cache adapter-ownership guard off.</summary>
+    internal bool LoraOwnershipGuardDisabled { get; set; }
+
+    /// <inheritdoc/>
+    /// <remarks>#2359: every cache of the batch is checked against its request's adapter before any request runs, then each request runs its own forward.</remarks>
+    public IReadOnlyList<ITensor> ForwardBatch(IReadOnlyList<SequenceForwardRequest> requests, int deviceId)
+    {
+        ArgumentNullException.ThrowIfNull(requests);
+        if (requests.Count == 0) return Array.Empty<ITensor>();
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.RequireBatch(requests);
+        var results = new ITensor[requests.Count];
+        for (int i = 0; i < requests.Count; i++)
+        {
+            var r = requests[i];
+            results[i] = r.LastTokenLogitsOnly
+                ? ((IModel)this).Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter, mtpState: null, lastTokenLogitsOnly: true)
+                : Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter);
+        }
+        return results;
+    }
     private CudaLoraWeights? _cudaLora;
     private CudaModelSiteLora? _modelSite;   // #2332: GPU-side embedding LoRA (factors staged separately: CudaLoraWeights holds layer sites only); the LM head is the CPU phase's, via the shared ModelSiteLora
 
@@ -556,6 +577,7 @@ public sealed unsafe class HybridTransformerModel : IModel
         DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(HybridTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // layer-site DoRA stays refused (#2375); the two model sites apply it (#2333)
         if (!adapter.IsCompatible(Config))
             throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' is not compatible with the loaded model (layer count, hidden size, or per-projection dimensions mismatch).");
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Require(kvCache, KvAdapterOwnership.Applied(adapter), positions);   // #2359: before the adapter is staged
         if (LoraScale.IsZero(adapter))
             return Forward(tokenIds, positions, deviceId, kvCache); // a zero-scale delta would still turn -0 into +0 (#2131): the base forward is bit-identical
 
@@ -611,6 +633,9 @@ public sealed unsafe class HybridTransformerModel : IModel
                            int deviceId, IKvCache? kvCache)
     {
         DrainReleasedLoraAdapters();   // #2143: a released adapter's staged copy goes under base-only traffic too (no-op inside an adapter forward)
+        // #2359: the cache holds adapter-dependent K/V on both halves: bound to the adapter that wrote it before anything of this forward touches it (position 0 rebinds).
+        // _currentAdapter is set only for an APPLIED adapter (a zero-scale one runs the base forward).
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Bind(kvCache, _currentAdapter, positions);
         _context.MakeCurrent();
         int maxSeq = Config.MaxSequenceLength;
         for (int i = 0; i < positions.Length; i++)

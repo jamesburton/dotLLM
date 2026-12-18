@@ -396,6 +396,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     // LoRA adapter staging — set by the 5-arg Forward overload. Read in the layer
     // loop to gate fused decode kernels off and apply the per-projection delta.
     private ILoraAdapter? _currentAdapter;
+
+    /// <summary>Test seam (#2359 mutant): turns the dense KV-cache adapter-ownership guard off, so a test can show its refusals disappear with the guard.</summary>
+    internal bool LoraOwnershipGuardDisabled { get; set; }
     private CudaLoraWeights? _cudaLora;
     private CudaModelSiteLora? _modelSite;   // #2332: embedding / LM-head LoRA (staged factors per adapter + the stage-1 scratch), created on first use
 
@@ -2752,6 +2755,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         DotLLM.Core.Diagnostics.AbortableTapKvGuard.RefuseAbortableBatch(_tapState?.Registry.Current);   // abort of request i would leave 0..i-1 committed (#1920 I-6)
         // Admit EVERY request's adapter before any device work or any request runs (#2159 review): a refusal on request i must not follow request 0's KV advance. One request validates in Forward.
         if (requests.Count > 1) ValidateBatchAdapters(requests);
+        // #2359: every cache of the batch must be continuable by its request before ANY request runs (a refusal leaves every cache as it was). Recorded per request by the forward.
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.RequireBatch(requests);
         _context.MakeCurrent();
         if (requests.Count == 1)
         {
@@ -2840,6 +2845,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
 
         RequireAdapterAcceptable(adapter);   // #2108: before any device work
         RequireLoraRoute(kvCache);
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Require(kvCache, KvAdapterOwnership.Applied(adapter), positions);   // #2359: before the adapter is staged
         if (LoraScale.IsZero(adapter))
             return Forward(tokenIds, positions, deviceId, kvCache);   // #2131: a zero delta would still turn -0 into +0; the base forward is bit-identical
         _context.MakeCurrent();

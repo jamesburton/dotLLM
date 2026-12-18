@@ -901,10 +901,11 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// </summary>
     /// <param name="bytes">Bytes about to be allocated.</param>
     /// <param name="what">What they are for, for the error message.</param>
+    /// <param name="releasedBytes">Bytes the caller frees before it allocates (#2351: asked before they are freed); they count as free.</param>
     /// <exception cref="DeviceMemoryAdmissionException">The allocation would not leave <see cref="VramReserveBytes"/> free.</exception>
-    internal void AdmitDeviceGrowth(long bytes, string what)
+    internal void AdmitDeviceGrowth(long bytes, string what, long releasedBytes = 0)
     {
-        long free = FreeVramOverride ?? QueryFreeDeviceBytes();
+        long free = (FreeVramOverride ?? QueryFreeDeviceBytes()) + releasedBytes;
         if (DeviceMemoryBudget.Fits(free, bytes, VramReserveBytes)) return;
         string message = DeviceMemoryBudget.DescribeRefusal(what, bytes, free, VramReserveBytes);
         Console.Error.WriteLine($"[dotllm] ERROR: {message}");
@@ -948,7 +949,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
             maxSteps: maxSequenceLength,
             keyFormat, valueFormat,
             virtualMemory: _kvVirtualMemory,   // issue #1095: grow in place where the trunk does
-            admitGrowth: AdmitDeviceGrowth);   // issue #1068: the head's KV grows with the context too
+            admitGrowth: (bytes, what) => AdmitDeviceGrowth(bytes, what));   // issue #1068: the head's KV grows with the context too
     }
 
     /// <summary>
@@ -1644,6 +1645,9 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         if (kvCache is not CudaHybridKvCacheHandle handle)
             return;
 
+        // #2351: the storage's owner and size are settled (admitted, then replaced) before the handle, the recurrent state or the cursor moves.
+        ClaimKvStorage(handle, positions[0], positions.Length);
+
         _f16CacheCurrentLength = HybridKvLengthBookkeeping.SyncToCommitted(
             _f16CacheCurrentLength, Span<int>.Empty, handle.CurrentLength);
 
@@ -1652,6 +1656,91 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
             if (positions[i] > maxPos) maxPos = positions[i];
         handle.Advance(maxPos + 1);
     }
+
+    /// <summary>
+    /// #2351: gives <paramref name="handle"/> the model's one K/V storage, asking admission BEFORE anything is freed, replaced or moved. The storage holds one sequence (the last
+    /// handle's); another handle takes it over only here, at position 0, and only once its storage is admitted, so a refusal leaves the previous owner's rows as they were.
+    /// A handle that is not the owner and does not start at 0 has lost its rows and throws instead of attending over another sequence's (a prefix restore makes its handle the
+    /// owner, see <c>RestorePrefixSnapshot</c>).
+    /// </summary>
+    private void ClaimKvStorage(CudaHybridKvCacheHandle handle, int firstPosition, int tokens)
+    {
+        if (_attentionLayerCount == 0) return;
+        bool owner = ReferenceEquals(handle, _lastForwardKvCache);
+        if (!owner && firstPosition != 0)
+            throw new InvalidOperationException($"CUDA hybrid model: this KV handle's rows are not in the model's K/V storage (it holds one sequence, and another handle has used it since), so it cannot continue at position {firstPosition}; start again at position 0.");
+        _context.MakeCurrent();
+        int numKvHeads = Config.NumKvHeads, headDim = Config.HeadDim;
+        if (owner)
+        {
+            EnsureF16KvCache(handle.MaxLength, numKvHeads, headDim);   // a refused growth throws here, with the rows kept
+            return;
+        }
+        PrewarmForwardScratch(tokens);   // scratch that grows inside the layer loop is allocated (and admitted) now, while the previous owner's rows are still whole
+        if (_f16KCache is null || handle.MaxLength > _f16CacheMaxSeqLen)
+        {
+            // In place only the added pages are allocated and nothing is freed; a copy-free replacement frees the old storage first, so its bytes count as free.
+            bool inPlace = KvGrowsInPlace;
+            AdmitDeviceGrowth(inPlace ? KvStorageGrowthBytes(handle.MaxLength) : ComputeKvBytes(handle.MaxLength),
+                $"KV cache ({KvStorageLabel}) for {handle.MaxLength} tokens", inPlace ? 0 : KvAllocatedBytes);   // throws with the old rows untouched
+            _lastForwardKvCache = null;   // from here on they are going: their handle must not continue
+        }
+        _f16CacheCurrentLength = 0;
+        EnsureF16KvCache(handle.MaxLength, numKvHeads, headDim);
+        _lastForwardKvCache = handle;
+    }
+
+    /// <summary>
+    /// #2351: allocates, through admission, the scratch a <paramref name="tokens"/>-row forward would otherwise grow inside its layer loop: the F16 weight-dequant scratch of the
+    /// widest projection that takes the dequant + cuBLAS route (<see cref="GemmUsesDequantScratch"/>, kept in step with <see cref="Gemm"/>). A forward that took another handle's
+    /// storage and was then refused by that growth had already cost the first handle its rows; asked here, the refusal comes before anything moves. Grow-only, so it is the
+    /// scratch the forward needs anyway, not an extra copy. The LM head's tile scratch (an all-rows logits forward over a head without a packed kernel) is still grown late.
+    /// </summary>
+    private void PrewarmForwardScratch(int tokens)
+    {
+        _context.MakeCurrent();
+        using var gate = CudaAdmission.GateAllocations($"forward scratch for a {tokens}-token sequence");
+        _state.EnsureCapacity(tokens);   // the per-row activation buffers the layer loop reads and writes
+        if (tokens <= 1) return;
+        long widest = 0;
+        void Consider(QuantizationType qt, int outDim, int inDim)
+        {
+            if (GemmUsesDequantScratch(qt, inDim, tokens)) widest = Math.Max(widest, (long)outDim * inDim);
+        }
+        foreach (var lw in _layers)
+        {
+            Consider(lw.GateQt, lw.GateOutputDim, lw.GateInputDim);
+            Consider(lw.UpQt, lw.UpOutputDim, lw.UpInputDim);
+            Consider(lw.DownQt, lw.DownOutputDim, lw.DownInputDim);
+            if (lw.Gdn is { } g)
+            {
+                Consider(g.QkvQt, g.QkvOutputDim, g.QkvInputDim);
+                Consider(g.GateQt, g.GateOutputDim, g.GateInputDim);
+                if (!g.GatesNarrowedToBf16)
+                {
+                    Consider(g.AlphaQt, g.AlphaOutputDim, g.AlphaInputDim);
+                    Consider(g.BetaQt, g.BetaOutputDim, g.BetaInputDim);
+                }
+                Consider(g.OutQt, g.OutOutputDim, g.OutInputDim);
+            }
+            if (lw.FullAttn is { } a)
+            {
+                Consider(a.QQt, a.QOutputDim, a.QInputDim);
+                Consider(a.KQt, a.KOutputDim, a.KInputDim);
+                Consider(a.VQt, a.VOutputDim, a.VInputDim);
+                Consider(a.OQt, a.OOutputDim, a.OInputDim);
+            }
+        }
+        if (widest > 0) EnsureDequantScratchF16Weight(widest);
+    }
+
+    /// <summary>Whether <see cref="Gemm"/> widens a <paramref name="qt"/> projection to F16 scratch for cuBLAS over <paramref name="seqLen"/> (&gt; 1) rows: the routes above it that read the blocks in place are mirrored here.</summary>
+    private bool GemmUsesDequantScratch(QuantizationType qt, int k, int seqLen)
+        => qt != QuantizationType.F32
+           && !Dp4aActive(qt, seqLen) && !Pq2_0MmqActive(qt, seqLen)
+           && !(qt == QuantizationType.Q2_0 && seqLen <= CudaKernels.Q2_0GemvMaxCols && (k % 64) == 0)
+           && !Q2_0MmqActive(qt, k, seqLen)
+           && !(qt == QuantizationType.PQ2_0 && CudaSmallSGemvDispatch.Covers(seqLen));
 
     // ──────────────────────────────────────────────────────────────────────
     //  Per-layer loaders (host → device upload of raw quant bytes)

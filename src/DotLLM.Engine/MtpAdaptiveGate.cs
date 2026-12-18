@@ -117,8 +117,12 @@ public sealed class MtpAdaptiveGate
         CostModel.Reset();
     }
 
-    /// <summary>True unless <see cref="DisableEnvVar"/> is <c>0</c>.</summary>
-    public static bool EnabledByEnvironment => Environment.GetEnvironmentVariable(DisableEnvVar) != "0";
+    /// <summary>
+    /// True unless <see cref="DisableEnvVar"/> is <c>0</c> or <see cref="DotLLM.Core.Configuration.DeterministicMode"/> is on (#2369: the gate, the calibration round, the
+    /// cost model's draft length and the mid-request fall-back all follow wall-clock timings, so the accept pattern, and with it the text, differs run to run).
+    /// </summary>
+    public static bool EnabledByEnvironment
+        => Environment.GetEnvironmentVariable(DisableEnvVar) != "0" && !DotLLM.Core.Configuration.DeterministicMode.Enabled;
 
     /// <summary>EMA of decode ms per token for plain decode; 0 until sampled.</summary>
     public double PlainMsPerToken { get { lock (_lock) return _plainMsPerToken; } }

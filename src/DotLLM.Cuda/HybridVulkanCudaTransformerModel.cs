@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Cuda.Interop;
@@ -394,6 +395,8 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
         RequireAdapterAcceptable(adapter);
+        var applied = KvAdapterOwnership.Applied(adapter);   // a zero-scale adapter is the base model's cache owner (#2359)
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Require(kvCache, applied, positions);   // before either half uploads or stages anything
         var w = LoraWindows.Applied(adapter);   // null where the adapter has no entry on a half's layers: that half runs its base path
         if (w[0] is { } vw) _vulkanModel.PrepareAdapter(vw, tokenIds.Length);
         if (w[1] is { } cw)
@@ -401,7 +404,28 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
             _context.MakeCurrent();
             _lora.PrepareOne(cw, Config, _kernels, _stream.Handle, _cudaState);
         }
-        return ForwardWindows(tokenIds, positions, kvCache, w[0], w[1]);
+        return ForwardWindows(tokenIds, positions, kvCache, w[0], w[1], applied);   // the owner is an argument: a split host holds no adapter field
+    }
+
+    /// <summary>Test seam (#2359 mutant): turns the KV-cache adapter-ownership guard off.</summary>
+    internal bool LoraOwnershipGuardDisabled { get; set; }
+
+    /// <inheritdoc/>
+    /// <remarks>#2359: every cache of the batch is checked against its request's adapter before any request runs, then each request runs its own forward.</remarks>
+    public IReadOnlyList<ITensor> ForwardBatch(IReadOnlyList<SequenceForwardRequest> requests, int deviceId)
+    {
+        ArgumentNullException.ThrowIfNull(requests);
+        if (requests.Count == 0) return Array.Empty<ITensor>();
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.RequireBatch(requests);
+        var results = new ITensor[requests.Count];
+        for (int i = 0; i < requests.Count; i++)
+        {
+            var r = requests[i];
+            results[i] = r.LastTokenLogitsOnly
+                ? ((IModel)this).Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter, mtpState: null, lastTokenLogitsOnly: true)
+                : Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter);
+        }
+        return results;
     }
 
     /// <summary>
@@ -432,10 +456,12 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
     }
 
     private ITensor ForwardWindows(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache,
-        DotLLM.Core.Lora.ILoraAdapter? vulkanWindow, DotLLM.Core.Lora.ILoraAdapter? cudaWindow)
+        DotLLM.Core.Lora.ILoraAdapter? vulkanWindow, DotLLM.Core.Lora.ILoraAdapter? cudaWindow, DotLLM.Core.Lora.ILoraAdapter? owner = null)
     {
         var vulkanCudaCache = kvCache as HybridVulkanCudaKvCache;
         int seqLen = tokenIds.Length;
+        // #2359: the cache holds adapter-dependent K/V on both halves: bound to the adapter that wrote it before either half touches it (position 0 rebinds).
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Bind(kvCache, owner, positions);
 
         // ── PHASE 1: Vulkan (embedding + layers 0..V-1), host download ──
         using var vulkanHiddenTensor = RunVulkanPhase(tokenIds, positions, vulkanCudaCache, vulkanWindow);
@@ -521,7 +547,23 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
             if (rw[1] is { } cw) (cudaWindows ??= []).Add(cw);
             if (rw[0] is { } vw) (vulkanWindows ??= []).Add((vw, r.TokenIds.Length));
         }
+        // #2359: every cache of the batch must be continuable by its request before any device runs; each is then bound as its request starts.
+        if (!LoraOwnershipGuardDisabled)
+        {
+            var firstOwner = new Dictionary<IKvCache, DotLLM.Core.Lora.ILoraAdapter?>(ReferenceEqualityComparer.Instance);
+            foreach (var r in requests)
+            {
+                var ap = KvAdapterOwnership.Applied(r.Adapter);
+                KvAdapterOwnership.Require(r.KvCache, ap, r.Positions);
+                if (r.KvCache is null) continue;
+                if (firstOwner.TryGetValue(r.KvCache, out var seen) && !ReferenceEquals(seen, ap))
+                    throw new LoraStateConflictException("The KV cache is used by two requests of one batch under different LoRA adapters (or one under the base model): sequence state is never shared across adapters.");
+                firstOwner[r.KvCache] = ap;
+            }
+        }
         if (cudaWindows is not null || vulkanWindows is not null) PrepareAdapters(cudaWindows ?? [], vulkanWindows ?? []);
+        if (!LoraOwnershipGuardDisabled)
+            foreach (var r in requests) KvAdapterOwnership.Bind(r.KvCache, KvAdapterOwnership.Applied(r.Adapter), r.Positions);
 
         var first = requests[0];
         var firstW = first.Adapter is { } fa ? LoraWindows.Applied(fa) : null;
