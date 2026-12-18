@@ -376,6 +376,7 @@ public sealed class VulkanQuantizedKvCache : IPrefixReusableKvCache, IPerLayerKv
             return false;
         }
         _currentLength = rows;
+        DotLLM.Core.Lora.LoraOwnership.Copy(src, this);   // the seeded rows carry the adapter that wrote them (#2359)
         return true;
     }
 

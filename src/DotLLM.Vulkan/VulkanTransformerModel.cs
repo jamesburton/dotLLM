@@ -2078,6 +2078,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     internal int DiffusionPromptKvDeviceLenForTests => _pkvStore?.PromptLen ?? 0;
     private VulkanLoraAdapter? _currentLora;
 
+    /// <summary>Test seam (#2359 mutant): turns the dense KV-cache adapter-ownership guard off, so a test can show its refusals disappear with the guard.</summary>
+    internal bool LoraOwnershipGuardDisabled { get; set; }
+
     // Adapters the registry released (#2143, LoraAdapterLifetime): their uploads are dropped at this model's next adapter-capable forward, on its own thread
     // (the cache used to keep every adapter ever used until the model was unloaded).
     private readonly LoraReleaseInbox _loraReleased = new();
@@ -4494,6 +4497,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             return Forward(tokenIds, positions, deviceId, kvCache);
 
         RequireAdapterAcceptable(adapter);   // #2108: sites, compatibility, absorbed-MLA kv_b and expert shapes, all before any device work
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Require(kvCache, KvAdapterOwnership.Applied(adapter), positions);   // #2359: before the factors are uploaded
         if (!_releasedUploads.IsEmpty) DrainReleasedUploads();   // #2143: on this model's thread, before anything of this forward is recorded
         if (LoraScale.IsZero(adapter))
             return Forward(tokenIds, positions, deviceId, kvCache);   // #2131: a zero delta would still turn -0 into +0; the base forward is bit-identical
@@ -4658,6 +4662,10 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         {
             return new[] { ForwardRequest(requests[0], deviceId) };
         }
+
+        // #2359: every cache of the batch must be continuable by its request before ANY request runs (a refusal leaves every cache as it was); the fused path below
+        // never reaches the per-sequence forward, so the batch binds here.
+        if (!LoraOwnershipGuardDisabled) { KvAdapterOwnership.RequireBatch(requests); KvAdapterOwnership.BindBatch(requests); }
 
         // #2131 review: every adapter of the batch is admitted (sites, then the device memory its upload needs) before ANY request runs, so a refusal never leaves earlier
         // requests' KV advanced. The stage-1 scratch growth is not pre-admitted (bounded by capacity x rank x 4 B per request; see EnsureLoraScratch).
@@ -5226,6 +5234,10 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
 
         int seqLen = tokenIds.Length;
         if (seqLen == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
+
+        // #2359: a KV cache holds adapter-dependent K/V, so it is bound to the adapter that wrote it before anything of this forward touches it (position 0 rebinds).
+        // _currentLora is set only for an APPLIED adapter (a zero-scale one runs the base forward), so its Source is the owner; null is the base model.
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Bind(kvCache, _currentLora?.Source, positions);
 
         var tapState = _tapState;
         var taps = tapState?.Registry.Current;   // read once: null (nothing attached) is the whole cost of an untapped forward
