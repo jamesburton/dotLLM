@@ -2144,6 +2144,23 @@ Mutant run: replaying a rejected round WITHOUT the adapter (`MtpSpeculativeDecod
 
 An earlier ungated 3-rep pass (before the throttle) gave medians 28-32 tok/s for MTP + adapter against 34-38 for plain + adapter (0.80-0.88x). With the shipped gate (`mtpAdaptive: true`, as the CLI and server construct `TextGenerator`) the first prompt measured 36.9 tok/s against 40.6 plain + adapter (0.91x): the gate bounds the loss but does not turn it into a win.
 
-**MTP under an adapter is correct on every backend but not faster on Vulkan.** Acceptance is as good as without an adapter (52-57 of 76-86 drafts), so the cost is the verify path: under an adapter the engine takes the host-argmax verify and rolls back through checkpoint + an adapter-carrying replay forward, because `ForwardWithRecurrentSnapshots`, `ForwardGreedyArgMax` and `ForwardGumbelSampled` have no adapter parameter (see above). Without an adapter the same host uses the read-only verify and the device argmax. Closing the gap needs an adapter parameter on those three forwards (issue #2291 phase 2 as written); until then the adaptive gate is what keeps adapter requests from getting slower.
+**Before this change MTP under an adapter was correct on every backend but not faster on Vulkan** (the table above). Acceptance was as good as without an adapter, so the cost was the verify path: under an adapter the engine took the host-argmax verify and rolled back through checkpoint + an adapter-carrying replay forward, because `ForwardWithRecurrentSnapshots`, `ForwardGreedyArgMax` and `ForwardGumbelSampled` had no adapter parameter.
+
+### Fast paths under an adapter (#2291 fast)
+
+`IModel` gains adapter-carrying overloads of the three forwards (`ForwardWithRecurrentSnapshots(..., adapter, mtpState)`, `ForwardGreedyArgMax(..., adapter, ...)`, `ForwardGumbelSampled(..., adapter, ..., filter, ...)`; a null adapter is the old overload, a non-null one throws unless the host claims `SupportsVerifyFastPathsWithAdapter`). `MtpSpeculativeDecoder` takes the row-snapshot, device-argmax and device-Gumbel paths under an adapter on a host that claims it, so a rejected round restores a row snapshot instead of replaying. Claimed by the CPU and Vulkan qwen4exp hosts (the snapshots record the adapter-applied trunk's state; the Vulkan Gumbel draw runs the host forward under the adapter). The CUDA qwen4exp host has none of the three forwards (it checkpoints and replays with or without an adapter), so it is already on the same path in both cases. Other hosts that have snapshots (dense/MoE hybrids) keep checkpoint + replay under an adapter until they claim the flag.
+
+Tests (`Qwen4ExpMtpAdapterChecks.FastPath_UnderAdapter_IsTaken_AndMatchesReplay`, CPU and Vulkan): per forward kind, the text equals the checkpoint + replay reference (and plain adapter greedy); the fast path was taken, shown by counters (`ReplaysAvoided > 0`, `Replays == 0`, `DeviceGreedyRounds` / `DeviceGumbelRounds` > 0, the model's own adapter-forward counter > 0) while the reference arm shows replays and all fast counters at zero; and a mutant that drops the adapter inside that one forward diverges (three mutants on Vulkan, one on CPU). The unit tests build the decoder directly, with no adaptive gate, so they are deterministic by construction (the gate is the part `DOTLLM_DETERMINISTIC=1`, #2380, pins).
+
+Real model, Vulkan, same session, same process, `lorab <prompt> 96 3 plain+lora,mtp+lora,mtp,plain` (arm order reversed on odd reps, 75 s idle between prompts, `mtpAdaptive: false`, `Strix:GPU` held), 2026-12-18, decode tok/s medians:
+
+| prompt | plain | MTP | plain + adapter | MTP + adapter | MTP+adapter / plain+adapter |
+|---|---|---|---|---|---|
+| p0 | 47.7 | 64.8 | 43.2 | 52.3 | 1.21x |
+| p1 | 47.6 | 57.3 | 42.6 | 54.3 | 1.27x |
+| p2 | 47.7 | 67.3 | 42.8 | 62.3 | 1.45x |
+| p3 | 47.5 | 61.4 | 43.1 | 58.3 | 1.35x |
+
+Before: 0.79-0.95x. Now 1.21-1.45x, against 1.2-1.4x for no-adapter MTP. Ranges are tight (for example p2 62.24-62.29). Output identity vs plain + adapter: identical on p2, first difference at generated token 2 / 89 / 89 on p0 / p1 / p3 (the same first-difference tokens as before this change, and the documented Vulkan multi-row near-tie behaviour, as without an adapter). Acceptance is unchanged (p0 49 of 93 drafts, p2 56 of 78).
 
 Output identity (greedy, vs the non-speculative arm of the same adapter state): identical on 1 of 4 prompts, first difference at generated token 2 / 89 / 89 on the others. The no-adapter MTP arm differs from plain in the same way (first difference at token 24 / 41 / 89 on three of four prompts, identical on the same prompt 2): this is the documented Vulkan multi-row near-tie behaviour (section "Vulkan: split-KV decode rows differ from verify rows"), not an adapter effect. Exact identity is gated by the CPU tests above (and by the CUDA/Vulkan suites at the fixture level).

@@ -103,7 +103,7 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
     internal const string DisableDeviceGreedyEnvVar = "DOTLLM_DEVICE_GREEDY_VERIFY";
 
     /// <summary>
-    /// Take a plain-greedy round's verify tokens from <see cref="IModel.ForwardGreedyArgMax"/> (#2239 V3b): the device reduces each row to its argmax
+    /// Take a plain-greedy round's verify tokens from <see cref="IModel.ForwardGreedyArgMax(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, IMtpState?, bool, Span{int})"/> (#2239 V3b): the device reduces each row to its argmax
     /// (the <c>IndexOfMax</c> contract) and only K+1 ids come back instead of K+1 vocabulary rows. Only when the pipeline is greedy with no processors and
     /// there is no constraint, so the emitted tokens are the ones the host argmax would pick. Defaults to on unless <c>DOTLLM_DEVICE_GREEDY_VERIFY=0</c>.
     /// </summary>
@@ -285,9 +285,10 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
             // accept/reject is known, and a sequential recurrence has no positions to roll back.
             // Either record the state after every row (#473) or checkpoint first so a partial
             // rejection can restore and replay the accepted prefix.
-            // Under an adapter the verify runs the adapter-aware forward; the row-snapshot and device-Gumbel variants have no adapter parameter, so they are skipped
-            // (the checkpoint / replay rollback below is the correct, adapter-carrying path).
-            bool rowSnapshots = adapter is null && UseRecurrentRowSnapshots && targetModel.SupportsRecurrentRowSnapshots;
+            // Under an adapter the fast paths (row snapshots, device argmax, device Gumbel) need the model's adapter-carrying overloads (#2291); a model that does not claim
+            // them verifies through the adapter-aware forward and rolls back through the checkpoint / replay below.
+            bool fastWithAdapter = adapter is null || targetModel.SupportsVerifyFastPathsWithAdapter;
+            bool rowSnapshots = fastWithAdapter && UseRecurrentRowSnapshots && targetModel.SupportsRecurrentRowSnapshots;
             gdnCheckpoint = !rowSnapshots && targetModel.SupportsRecurrentStateCheckpoint
                 ? targetModel.CheckpointRecurrentState()
                 : null;
@@ -315,14 +316,13 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
             // from the LM-head logits in place; only the ids come back. Row r's token index is generatedIds.Count + r (each emitted token joins
             // the history before the next row, and a row is only reached when the drafts before it held).
             Span<int> deviceSamples = stackalloc int[verifyLen <= 32 ? verifyLen : 0];   // device Gumbel draws or device greedy argmaxes
-            bool deviceGumbel = adapter is null && UseDeviceGumbel && constraint is null && verifyLen <= 32
+            bool deviceGumbel = fastWithAdapter && UseDeviceGumbel && constraint is null && verifyLen <= 32
                 && pipeline.DeviceGumbelSpec is { } gumbelSpec
                 && (gumbelSpec.Filter.IsNone || targetModel.SupportsDeviceGumbelFilter)
                 && targetModel.SupportsDeviceGumbelSampling && verifyLen <= targetModel.DeviceGumbelMaxRows;
 
             // #2239 V3b: a plain greedy round needs only each row's argmax; a model that reduces on the device returns K+1 ids instead of K+1 vocabulary rows.
-            // Like device Gumbel, ForwardGreedyArgMax has no adapter parameter (#2143): under an adapter the host-argmax verify runs the adapter-aware forward.
-            bool deviceGreedy = adapter is null && !deviceGumbel && UseDeviceGreedyVerify && constraint is null && !pipeline.IsStochastic && !pipeline.HasProcessors
+            bool deviceGreedy = fastWithAdapter && !deviceGumbel && UseDeviceGreedyVerify && constraint is null && !pipeline.IsStochastic && !pipeline.HasProcessors
                 && verifyLen <= 32 && targetModel.SupportsDeviceGreedyVerify;
 
             long verifyStart = EngineClock.GetTimestamp();
@@ -332,18 +332,18 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
                 ? null
                 : rowSnapshots
                     ? targetModel.ForwardWithRecurrentSnapshots(
-                        verifyTokens, verifyPositions, deviceId: -1, kvCacheTarget, mtpState)
+                        verifyTokens, verifyPositions, deviceId: -1, kvCacheTarget, adapter, mtpState)
                     : targetModel.Forward(
                         verifyTokens, verifyPositions, deviceId: -1, kvCacheTarget, adapter, mtpState);
             if (deviceGumbel)
             {
-                targetModel.ForwardGumbelSampled(verifyTokens, verifyPositions, deviceId: -1, kvCacheTarget, mtpState, rowSnapshots,
+                targetModel.ForwardGumbelSampled(verifyTokens, verifyPositions, deviceId: -1, kvCacheTarget, adapter, mtpState, rowSnapshots,
                     pipeline.GumbelSeed, generatedIds.Count, pipeline.DeviceGumbelSpec!.Value.InvTemperature, pipeline.DeviceGumbelSpec.Value.Filter, deviceSamples);
                 DeviceGumbelRounds++;
             }
             else if (deviceGreedy)
             {
-                targetModel.ForwardGreedyArgMax(verifyTokens, verifyPositions, deviceId: -1, kvCacheTarget, mtpState, rowSnapshots, deviceSamples);
+                targetModel.ForwardGreedyArgMax(verifyTokens, verifyPositions, deviceId: -1, kvCacheTarget, adapter, mtpState, rowSnapshots, deviceSamples);
                 DeviceGreedyRounds++;
             }
             verifyTicks += EngineClock.GetTimestamp() - verifyStart;

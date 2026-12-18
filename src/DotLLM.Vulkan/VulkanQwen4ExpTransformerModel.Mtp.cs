@@ -604,7 +604,38 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     /// <inheritdoc/>
     public void ForwardGreedyArgMax(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
                                     IMtpState? mtpState, bool recurrentRowSnapshots, Span<int> argMaxIds)
+        => ForwardGreedyArgMax(tokenIds, positions, deviceId, kvCache, adapter: null, mtpState, recurrentRowSnapshots, argMaxIds);
+
+    /// <inheritdoc/>
+    public bool SupportsVerifyFastPathsWithAdapter => true;
+
+    /// <summary>Test mutants (#2291): true drops the adapter in that verify forward (row snapshots / device argmax / device Gumbel). Always false in production.</summary>
+    internal bool DropAdapterInSnapshotForward { get; set; }
+    /// <inheritdoc cref="DropAdapterInSnapshotForward"/>
+    internal bool DropAdapterInGreedyForward { get; set; }
+    /// <inheritdoc cref="DropAdapterInSnapshotForward"/>
+    internal bool DropAdapterInGumbelForward { get; set; }
+
+    /// <summary>Counters (#2291): verify forwards of each fast kind that ran under a non-null adapter. Proof that the fast path, not checkpoint + replay, served an adapter request.</summary>
+    internal int AdapterSnapshotForwards { get; private set; }
+    /// <inheritdoc cref="AdapterSnapshotForwards"/>
+    internal int AdapterGreedyForwards { get; private set; }
+    /// <inheritdoc cref="AdapterSnapshotForwards"/>
+    internal int AdapterGumbelForwards { get; private set; }
+
+    /// <summary>Gumbel hook (#2291): counts and applies the Gumbel-forward mutant to the adapter the drawer's host forward runs under.</summary>
+    internal ILoraAdapter? AdapterForGumbelForward(ILoraAdapter? adapter)
     {
+        if (adapter is not null) AdapterGumbelForwards++;
+        return DropAdapterInGumbelForward ? null : adapter;
+    }
+
+    /// <inheritdoc/>
+    public void ForwardGreedyArgMax(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter,
+                                    IMtpState? mtpState, bool recurrentRowSnapshots, Span<int> argMaxIds)
+    {
+        if (adapter is not null) AdapterGreedyForwards++;
+        if (DropAdapterInGreedyForward) adapter = null;
         if (!SupportsDeviceGreedyVerify) throw new NotSupportedException("Device greedy verify is unavailable (no head, switched off, or argmax_rows_f32.spv missing).");
         if (argMaxIds.Length < tokenIds.Length) throw new ArgumentException("One id slot per row is needed.", nameof(argMaxIds));
         if (recurrentRowSnapshots && !SupportsRecurrentRowSnapshots)
@@ -612,7 +643,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
         if (recurrentRowSnapshots) SnapshotForwards++;
         using var _ = ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly: false, mtp: RequireMtpState(mtpState),
                                   snapRows: recurrentRowSnapshots ? Math.Max(tokenIds.Length - 1, 0) : 0, allRows: true,
-                                  argMaxOut: argMaxIds.Slice(0, tokenIds.Length));
+                                  adapter: adapter, argMaxOut: argMaxIds.Slice(0, tokenIds.Length));
     }
 
     /// <inheritdoc/>
@@ -627,14 +658,22 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     /// </remarks>
     public ITensor ForwardWithRecurrentSnapshots(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
                                                  IKvCache? kvCache, IMtpState? mtpState)
+        => ForwardWithRecurrentSnapshots(tokenIds, positions, deviceId, kvCache, adapter: null, mtpState);
+
+    /// <inheritdoc/>
+    /// <remarks>#2291: under an adapter the recorded snapshots (GDN state, conv windows, n-gram hash/conv rows, PLE history) are the adapter-applied trunk's, so a rejection restores a row, not a replay.</remarks>
+    public ITensor ForwardWithRecurrentSnapshots(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
+                                                 IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
     {
+        if (adapter is not null) AdapterSnapshotForwards++;
+        if (DropAdapterInSnapshotForward) adapter = null;
         if (!SupportsRecurrentRowSnapshots)
             throw new NotSupportedException("The GDN snapshot scan kernel is unavailable (SupportsRecurrentRowSnapshots=false).");
         if (tokenIds.Length > VulkanQwen4ExpIndexerState.MaxRowRestoreRows(_q4.IndexerBlockSize))
             throw new NotSupportedException($"A row-snapshot verify forward of {tokenIds.Length} rows exceeds the {VulkanQwen4ExpIndexerState.MaxRowRestoreRows(_q4.IndexerBlockSize)} rows whose indexer tail the raw-key ring can restore (#2306).");
         SnapshotForwards++;
         return ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly: false, mtp: RequireMtpState(mtpState),
-                           snapRows: Math.Max(tokenIds.Length - 1, 0), allRows: true);
+                           snapRows: Math.Max(tokenIds.Length - 1, 0), allRows: true, adapter: adapter);
     }
 
     /// <inheritdoc/>

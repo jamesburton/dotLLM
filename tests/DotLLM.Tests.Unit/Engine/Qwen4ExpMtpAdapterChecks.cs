@@ -13,6 +13,9 @@ using static DotLLM.Tests.Unit.Engine.RecurrentPrefixMtpHarness;
 
 namespace DotLLM.Tests.Unit.Engine;
 
+/// <summary>The three verify forwards that gained an adapter parameter (#2291 fast).</summary>
+public enum FastArm { Snapshots, DeviceGreedy, DeviceGumbel }
+
 /// <summary>A loaded qwen4exp host with an attached MTP head: the model, a KV factory (capacity in positions) and what must outlive it.</summary>
 internal sealed class LoadedQ4eMtp(IModel model, Func<int, IKvCache> newKv, params IDisposable?[] owned) : IDisposable
 {
@@ -200,5 +203,110 @@ internal static class Qwen4ExpMtpAdapterChecks
         Assert.True(rej > 0, "no rejection round: the checkpoint / restore / adapter replay path was not exercised");
         Assert.Equal(plain, spec);
         Assert.NotEqual(plain, mutant);
+    }
+
+    // ───────────── #2291 fast: the verify fast paths under an adapter ─────────────
+
+    /// <summary>
+    /// What a backend exposes to the checks: how many verify forwards of a kind ran under a non-null adapter (the model's own counter), and a switch that
+    /// drops the adapter in exactly that forward (the mutant).
+    /// </summary>
+    public sealed record FastHooks(Func<IModel, FastArm, int> AdapterForwards, Action<IModel, FastArm> DropAdapter);
+
+    private sealed record RoundsResult(List<int> Ids, int Rejections, int Drafted, int Replays, int ReplaysAvoided, int GreedyRounds, int GumbelRounds, int AdapterForwards);
+
+    private static List<int> PlainAdapterGreedy(string dir, Loader load, int start, int total)
+    {
+        using var p = load(dir, "f-plain");
+        using var adapter = Adapter(p.Config);
+        using var kv = p.NewKv(p.Config.MaxSequenceLength);
+        var plain = new List<int> { start };
+        for (int pos = 0; pos < total; pos++)
+            using (var l = p.Model.Forward([plain[^1]], [pos], -1, kv, adapter))
+                plain.Add(ArgMax(new ReadOnlySpan<float>(Copy(l, p.Config.VocabSize))));
+        return plain;
+    }
+
+    /// <summary>
+    /// Decoder rounds under an adapter, either on the fast path of <paramref name="arm"/> (<paramref name="fast"/>) or on the checkpoint + replay reference with
+    /// every fast flag off; <paramref name="drop"/> additionally drops the adapter inside that one forward.
+    /// </summary>
+    private static RoundsResult Rounds(string dir, Loader load, string tag, int k, FastArm arm, bool fast, FastHooks hooks, bool drop)
+    {
+        const int start = 3, total = 20;
+        using var m = load(dir, tag);
+        using var adapter = Adapter(m.Config);
+        var decoder = new MtpSpeculativeDecoder
+        {
+            UseRecurrentRowSnapshots = fast,
+            UseDeviceGreedyVerify = fast && arm == FastArm.DeviceGreedy,
+            UseDeviceGumbel = fast && arm == FastArm.DeviceGumbel,
+        };
+        if (drop) hooks.DropAdapter(m.Model, arm);
+        var opts = arm == FastArm.DeviceGumbel
+            ? new InferenceOptions { Temperature = 1f, Seed = 11, GumbelSampling = true }
+            : new InferenceOptions { Temperature = 0f };
+        var pipeline = new SamplerPipeline(opts);
+        using var kv = m.NewKv(m.Config.MaxSequenceLength);
+        using var mtp = m.Model.CreateMtpState(m.Config.MaxSequenceLength)!;
+        var ids = new List<int> { start };
+        using (var l = m.Model.Forward([start], [0], -1, kv, adapter, mtp, true))
+            ids.Add(ArgMax(new ReadOnlySpan<float>(Copy(l, m.Config.VocabSize))));
+        int pos = 1, rejections = 0, drafted = 0, guard = 0;
+        var buf = new int[k + 1];
+        while (ids.Count - 1 < total && guard++ < total * 4)
+        {
+            var res = decoder.DraftAndVerify(m.Model, kv, mtp, pipeline, ids, null, pos, m.Config.VocabSize, k, buf, allowZeroDraft: false, adapter: adapter);
+            Assert.True(res.AcceptedCount > 0);
+            drafted += res.DraftedCount;
+            if (res.AcceptedCount <= res.DraftedCount) rejections++;
+            for (int i = 0; i < res.AcceptedCount && ids.Count - 1 < total; i++) ids.Add(buf[i]);
+            pos += res.AcceptedCount;
+        }
+        return new RoundsResult(ids.Take(total + 1).ToList(), rejections, drafted, decoder.Replays, decoder.ReplaysAvoided,
+            decoder.DeviceGreedyRounds, decoder.DeviceGumbelRounds, hooks.AdapterForwards(m.Model, arm));
+    }
+
+    /// <summary>
+    /// Under an adapter, a rejected round rolls back through the SAME fast path as without one (#2291 fast): the recurrent row snapshot, with the device argmax or the
+    /// device Gumbel draw reducing the verify rows. Proves four things, each able to fail:
+    /// the text equals the checkpoint + replay reference (and, for greedy, plain adapter decode); the fast path ran (the decoder's own round counters and the model's
+    /// adapter-forward counter are positive, no replay was issued) while the reference arm shows the same counters at zero (they discriminate); and dropping the adapter
+    /// inside that one forward diverges (the mutant).
+    /// </summary>
+    public static void FastPath_UnderAdapter_IsTaken_AndMatchesReplay(string dir, Loader load, int k, FastArm arm, FastHooks hooks, ITestOutputHelper output)
+    {
+        using (var probe = load(dir, "f-probe"))
+        {
+            Assert.True(probe.Model.SupportsVerifyFastPathsWithAdapter, "the host must claim the adapter-carrying fast paths");
+            Assert.True(probe.Model.SupportsRecurrentRowSnapshots, "no row snapshots on this host: the comparison would be vacuous");
+            if (arm == FastArm.DeviceGreedy) Assert.True(probe.Model.SupportsDeviceGreedyVerify, "no device greedy verify on this host");
+            if (arm == FastArm.DeviceGumbel) Assert.True(probe.Model.SupportsDeviceGumbelSampling, "no device Gumbel draw on this host");
+        }
+
+        var fast = Rounds(dir, load, "f-fast", k, arm, fast: true, hooks, drop: false);
+        var reference = Rounds(dir, load, "f-ref", k, arm, fast: false, hooks, drop: false);
+        var mutant = Rounds(dir, load, "f-mut", k, arm, fast: true, hooks, drop: true);
+        output.WriteLine($"[{arm} k={k}]\nfast     =[{string.Join(",", fast.Ids)}] rej={fast.Rejections} drafted={fast.Drafted} replays={fast.Replays} avoided={fast.ReplaysAvoided} greedy={fast.GreedyRounds} gumbel={fast.GumbelRounds} adapterFwd={fast.AdapterForwards}\n" +
+            $"reference=[{string.Join(",", reference.Ids)}] replays={reference.Replays} avoided={reference.ReplaysAvoided} adapterFwd={reference.AdapterForwards}\nmutant   =[{string.Join(",", mutant.Ids)}]");
+
+        Assert.True(fast.Drafted > 0);
+        Assert.True(fast.Rejections > 0, "no rejection round: the rollback was not exercised");
+        Assert.Equal(reference.Ids, fast.Ids);
+        if (arm != FastArm.DeviceGumbel) Assert.Equal(PlainAdapterGreedy(dir, load, 3, 20), fast.Ids);
+
+        // The fast path was taken, shown by counters rather than inferred from the text.
+        Assert.Equal(0, fast.Replays);
+        Assert.True(fast.ReplaysAvoided > 0, "no row-snapshot restore under the adapter");
+        Assert.True(fast.AdapterForwards > 0, "the model's adapter-carrying forward never ran under the adapter");
+        if (arm == FastArm.DeviceGreedy) Assert.True(fast.GreedyRounds > 0, "no device-argmax verify round");
+        if (arm == FastArm.DeviceGumbel) Assert.True(fast.GumbelRounds > 0, "no device-Gumbel verify round");
+        // The reference arm is the old behaviour: replays, none of the fast counters.
+        Assert.True(reference.Replays > 0, "the reference arm issued no replay: its counters cannot discriminate");
+        Assert.Equal(0, reference.ReplaysAvoided);
+        Assert.Equal(0, reference.GreedyRounds + reference.GumbelRounds + reference.AdapterForwards);
+
+        // Mutant: the adapter dropped inside this one forward must change the text.
+        Assert.NotEqual(reference.Ids, mutant.Ids);
     }
 }

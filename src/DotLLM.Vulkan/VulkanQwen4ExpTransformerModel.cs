@@ -705,7 +705,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <inheritdoc/>
     /// <remarks>
     /// #2291: <c>Forward(..., adapter, mtpState)</c> records the adapter-applied trunk and the head absorbs its residual rows (the adapter scope ends after the head mixer, so the absorb and the
-    /// draft steps are the base head); under an adapter the engine verifies with the host-argmax forward and rolls back through checkpoint + adapter replay. Covered by
+    /// draft steps are the base head); the engine verifies with the same row-snapshot / device-argmax / device-Gumbel forwards as without an adapter (#2291 fast: they take the adapter), so a rejection restores a row. Covered by
     /// <c>VulkanQwen4ExpMtpAdapterTests</c> (greedy identity, a drop-the-adapter mutant that must diverge, zero-scale).
     /// </remarks>
     public bool SupportsMtpWithAdapter => true;

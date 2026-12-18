@@ -64,4 +64,15 @@ public sealed class Qwen4ExpMtpAdapterTests : IDisposable
     [InlineData(4)]
     public void DecoderRounds_UnderAdapter_MatchPlainAdapterGreedy(int k)
         => Qwen4ExpMtpAdapterChecks.DecoderRounds_UnderAdapter_MatchPlainAdapterGreedy(_dir, Load, k, _out);
+
+    private static readonly Qwen4ExpMtpAdapterChecks.FastHooks Hooks = new(
+        (m, arm) => arm == FastArm.Snapshots ? ((Qwen4ExpTransformerModel)m).AdapterSnapshotForwards : 0,
+        (m, arm) => { if (arm == FastArm.Snapshots) ((Qwen4ExpTransformerModel)m).DropAdapterInSnapshotForward = true; });
+
+    /// <summary>The CPU host has the row-snapshot forward only (no device argmax or draw): under an adapter it must be the path a rejection takes (#2291 fast).</summary>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(4)]
+    public void RowSnapshotVerify_UnderAdapter_IsTaken_AndMatchesReplay(int k)
+        => Qwen4ExpMtpAdapterChecks.FastPath_UnderAdapter_IsTaken_AndMatchesReplay(_dir, Load, k, FastArm.Snapshots, Hooks, _out);
 }
