@@ -2130,3 +2130,20 @@ adapter dropped from the verify diverge (the check is shown able to fail on ever
 `VulkanQwen4ExpMtpAdapterTests`, `CudaQwen4ExpMtpAdapterTests` (iterated on ZLUDA; the RTX 3060 filter is `CudaQwen4ExpMtpAdapterTests`).
 Mutant run: replaying a rejected round WITHOUT the adapter (`MtpSpeculativeDecoder`, one argument) fails both decoder-round and both greedy-identity cases.
 
+
+### Measured: real model, Vulkan (Strix Halo, UD-Q4_K_M + re-quantised Q8_0 head, 4 prompts x 96 greedy tokens)
+
+`Qwen4ExpRowProbe lorab all 96 1 plain,mtp,plain+lora,mtp+lora` (one model-resident process, a rank-8 random adapter of amplitude 0.02 on every GDN / attention projection, `mtpAdaptive: false`, so the arms are ungated), 2026-12-18, `Strix:GPU` + `cpu-bench` held, 2 minutes idle before the run (the box throttles within ~90 s of sustained decode: an earlier un-gapped 3-rep run fell to 11-16 tok/s from prompt 1 on and is not quoted for speed). Decode tok/s, one pass over the four prompts:
+
+| arm | tok/s (4 prompts) | drafts / accepted (p0) |
+|---|---|---|
+| plain | 45.8 - 47.2 | |
+| MTP (no adapter) | 54.9 - 63.8 (1.2-1.4x plain) | 81 / 55 |
+| plain + adapter | 41.8 - 42.7 | |
+| MTP + adapter | 33.1 - 40.3 (0.79-0.95x plain + adapter) | 86 / 52 |
+
+An earlier ungated 3-rep pass (before the throttle) gave medians 28-32 tok/s for MTP + adapter against 34-38 for plain + adapter (0.80-0.88x). With the shipped gate (`mtpAdaptive: true`, as the CLI and server construct `TextGenerator`) the first prompt measured 36.9 tok/s against 40.6 plain + adapter (0.91x): the gate bounds the loss but does not turn it into a win.
+
+**MTP under an adapter is correct on every backend but not faster on Vulkan.** Acceptance is as good as without an adapter (52-57 of 76-86 drafts), so the cost is the verify path: under an adapter the engine takes the host-argmax verify and rolls back through checkpoint + an adapter-carrying replay forward, because `ForwardWithRecurrentSnapshots`, `ForwardGreedyArgMax` and `ForwardGumbelSampled` have no adapter parameter (see above). Without an adapter the same host uses the read-only verify and the device argmax. Closing the gap needs an adapter parameter on those three forwards (issue #2291 phase 2 as written); until then the adaptive gate is what keeps adapter requests from getting slower.
+
+Output identity (greedy, vs the non-speculative arm of the same adapter state): identical on 1 of 4 prompts, first difference at generated token 2 / 89 / 89 on the others. The no-adapter MTP arm differs from plain in the same way (first difference at token 24 / 41 / 89 on three of four prompts, identical on the same prompt 2): this is the documented Vulkan multi-row near-tie behaviour (section "Vulkan: split-KV decode rows differ from verify rows"), not an adapter effect. Exact identity is gated by the CPU tests above (and by the CUDA/Vulkan suites at the fixture level).
