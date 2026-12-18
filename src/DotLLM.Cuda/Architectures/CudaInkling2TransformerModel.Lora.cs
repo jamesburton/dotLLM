@@ -1,0 +1,336 @@
+using DotLLM.Core.Attention;
+using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
+using DotLLM.Core.Tensors;
+using DotLLM.Cuda.Interop;
+using DotLLM.Models.Architectures;
+
+namespace DotLLM.Cuda.Architectures;
+
+/// <summary>
+/// An Inkling 2 runtime-LoRA adapter staged on the device (#2165, #2143): the factors of every site as resident F16 (<see cref="CudaLoraWeightsF16"/>: no F32 widen, scale <c>alpha / rank</c> applied in the kernel,
+/// F32 accumulation, any rank) plus, per layer and expert projection kind (gate, up, down), the two device pointer tables <c>[experts]</c> the indexed expert kernels read (<c>0</c> = expert not adapted).
+/// </summary>
+internal sealed unsafe class CudaInkling2LoraAdapter : IDisposable
+{
+    private readonly List<nint> _tables = [];
+    private readonly List<nint> _padded = [];   // zero-padded factor copies of mixed-rank expert groups
+    private bool _disposed;
+
+    /// <summary>The F16 factors of every site.</summary>
+    public CudaLoraWeightsF16 Weights { get; }
+
+    /// <summary>The adapter this staging was made from.</summary>
+    public ILoraAdapter Source => Weights.Source;
+
+    /// <summary>Largest rank over the live sites (the stage-1 scratch is sized by it); each site applies its OWN rank and scale (#2172 / #2207).</summary>
+    public int MaxRank { get; private set; }
+
+    /// <summary>(layer, kind) expert groups whose experts differ in rank or scale and were staged as zero-padded copies (test seam).</summary>
+    public int PaddedGroups { get; private set; }
+
+    /// <summary>True when at least one site has a non-zero scale; false keeps the exact base kernels everywhere.</summary>
+    public bool AnyLive { get; private set; }
+
+    /// <summary>Per (layer, expert kind) rank of the adapted experts of that group (all adapted experts of a group share one rank and scale; mixed ones are refused at staging).</summary>
+    public int[,] RankTab { get; }
+
+    /// <inheritdoc cref="RankTab"/>
+    public float[,] ScaleTab { get; }
+
+    /// <summary>Expert pointer tables, <c>[layer, kind]</c> (kind 0 gate, 1 up, 2 down): device address of an <c>[experts]</c> array of F16 factor addresses, or 0 when the layer has no adapted expert of that kind.</summary>
+    public nint[,] ATab { get; }
+
+    /// <inheritdoc cref="ATab"/>
+    public nint[,] BTab { get; }
+
+    /// <summary>Resident device bytes (factors + tables).</summary>
+    public long DeviceBytes { get; private set; }
+
+    private CudaInkling2LoraAdapter(CudaLoraWeightsF16 weights, int layers) { Weights = weights; ATab = new nint[layers, 3]; BTab = new nint[layers, 3]; RankTab = new int[layers, 3]; ScaleTab = new float[layers, 3]; DeviceBytes = weights.DeviceBytes; }
+
+    /// <summary>Device bytes <see cref="Stage"/> will need for <paramref name="adapter"/> (factors at F16 + the expert tables), for the admission check that runs before any upload.</summary>
+    public static long EstimateBytes(ILoraAdapter adapter, int layers, int experts)
+    {
+        long bytes = 0;
+        foreach (var (_, _, _, w) in adapter.EnumerateWeights()!) { int r = adapter.RankFor(in w); bytes += ((long)r * w.InputDim + (long)w.OutputDim * r) * sizeof(ushort); }
+        return bytes + (long)layers * 3 * 2 * experts * sizeof(ulong);
+    }
+
+    /// <summary>Stages every site of <paramref name="adapter"/> (already admitted by <c>Inkling2Lora.Validate</c>) on the current device.</summary>
+    public static CudaInkling2LoraAdapter Stage(ILoraAdapter adapter, int layers, int experts)
+    {
+        var weights = CudaLoraWeightsF16.Stage(adapter);
+        var staged = new CudaInkling2LoraAdapter(weights, layers);
+        try
+        {
+            string[] kinds = ["gate_proj", "up_proj", "down_proj"];
+            var names = Inkling2Lora.ExpertSiteNames(experts);
+            string[][] perKind = [names.Gate, names.Up, names.Down];
+            var a = new ulong[experts]; var b = new ulong[experts];
+            foreach (var (_, _, _, w) in adapter.EnumerateWeights()!)
+                if (adapter.ScaleFor(in w) != 0f) { staged.AnyLive = true; staged.MaxRank = Math.Max(staged.MaxRank, adapter.RankFor(in w)); }
+            for (int layer = 0; layer < layers; layer++)
+                for (int k = 0; k < 3; k++)
+                {
+                    var live = new List<(int E, nint A, nint B, int Rank, float Scale, int In, int Out)>();
+                    for (int e = 0; e < experts; e++)
+                        if (weights.TryGet(layer, perKind[k][e], out nint aDev, out nint bDev, out int inD, out int outD, out int siteRank, out float siteScale) && siteScale != 0f)
+                            live.Add((e, aDev, bDev, siteRank, siteScale, inD, outD));
+                    Array.Clear(a); Array.Clear(b);
+                    if (live.Count == 0) continue;
+                    bool mixed = live.Any(x => x.Rank != live[0].Rank || x.Scale != live[0].Scale);
+                    int groupRank = live.Max(x => x.Rank);
+                    if (!mixed) foreach (var x in live) { a[x.E] = (ulong)x.A; b[x.E] = (ulong)x.B; }
+                    else
+                    {
+                        // One indexed launch takes one rank and scale, so the experts of a group that differ get zero-padded copies (scale folded into A, group scale 1): exact, at the cost of one padded pair per live expert.
+                        long extra = live.Sum(x => ((long)groupRank * x.In + (long)x.Out * groupRank) * sizeof(ushort));
+                        CudaAdmission.EnsureFits($"Inkling 2 LoRA '{adapter.Name}' layer {layer} {kinds[k]} mixed-rank experts (padded to rank {groupRank})", extra, remedies: "Give the experts of a layer and projection one rank and scale, or use a lower rank.");
+                        foreach (var x in live)
+                        {
+                            var w = adapter.GetLayerWeights(layer, perKind[k][x.E], LoraRegion.Any) ?? throw new InvalidOperationException($"LoRA site '{perKind[k][x.E]}' vanished during staging.");
+                            var (pa, pb) = CudaLoraWeightsF16.UploadPadded(in w, x.Rank, x.Scale, groupRank, staged._padded);
+                            a[x.E] = (ulong)pa; b[x.E] = (ulong)pb;
+                            staged.DeviceBytes += ((long)groupRank * x.In + (long)x.Out * groupRank) * sizeof(ushort);
+                        }
+                        staged.PaddedGroups++;
+                    }
+                    staged.RankTab[layer, k] = groupRank; staged.ScaleTab[layer, k] = mixed ? 1f : live[0].Scale;
+                    staged.ATab[layer, k] = staged.UploadTable(a);
+                    staged.BTab[layer, k] = staged.UploadTable(b);
+                }
+        }
+        catch { staged.Dispose(); throw; }
+        return staged;
+    }
+
+    private nint UploadTable(ulong[] table)
+    {
+        long bytes = (long)table.Length * sizeof(ulong);
+        CudaDriverApi.cuMemAlloc_v2(out nint dev, (nuint)bytes).ThrowOnError();
+        _tables.Add(dev);
+        fixed (ulong* p = table) CudaDriverApi.cuMemcpyHtoD_v2(dev, (nint)p, (nuint)bytes).ThrowOnError();
+        DeviceBytes += bytes;
+        return dev;
+    }
+
+    /// <inheritdoc/>
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        foreach (nint t in _tables) CudaDriverApi.cuMemFree_v2(t);
+        foreach (nint t in _padded) CudaDriverApi.cuMemFree_v2(t);
+        _padded.Clear();
+        _tables.Clear();
+        Weights.Dispose();
+    }
+}
+
+/// <summary>
+/// Runtime LoRA on the CUDA Inkling 2 model (#2165, #2143): the mirror of the CPU reference and the Vulkan model, the same site contract (<see cref="Inkling2Lora"/>): every projection is an adapter site (the dense
+/// projections, the router, the routed experts gate / up / down and the loop controllers). Factors are resident F16 (<see cref="CudaInkling2LoraAdapter"/>), widened in registers, F32 accumulation; <b>no rank cap and
+/// no site-count cap</b>. A dense delta is the fused low-rank kernel of <c>native/kernels/lora_delta_f16.cu</c> (two stream-ordered launches through a stage-1 tmp that is BF16 by default, F32 with
+/// <c>DOTLLM_LORA_TMP=f32</c>; any other value is an error): <c>y += (alpha / rank) A (B x)</c> with one rounding to F16, right after the base projection. The routed experts use the indexed form of the same kernels:
+/// row p (a (token, slot) pair) picks the factors of its expert from the per-layer pointer table, an expert the adapter does not target contributes exactly zero, and the deltas join INSIDE the fused MoE kernels
+/// where the merged weight would act: the router delta before the sigmoid / selection bias / top-k; the gate / up deltas after the per-expert scale and before SITU; the down delta after the scale and before the routing
+/// weight. The layer key is the PHYSICAL layer, so a looped core layer is adapted on every pass; the loop controllers are adapted only where they run (passes after the first). A null adapter, an adapter whose
+/// <c>alpha / rank</c> is 0 and an adapter without entries run the exact base kernels (no LoRA variant, no launch).
+/// </summary>
+public sealed unsafe partial class CudaInkling2TransformerModel
+{
+    /// <inheritdoc/>
+    public bool SupportsRuntimeLora => true;
+
+    /// <summary>False: the image prefill is not implemented on CUDA at all yet (#2176); it never silently drops an adapter.</summary>
+    public bool SupportsImageLora => false;
+
+    private ILoraAdapter? _loraValidated;
+    private CudaInkling2LoraAdapter? _loraCached;
+    private CudaInkling2LoraAdapter? _lora;       // the adapter of the forward in flight (null = base kernels)
+    private nint _loraTmp, _rDelta, _guDelta, _dDelta, _nullTab;
+    private long _loraTmpBytes, _rDeltaBytes, _guDeltaBytes, _dDeltaBytes;
+
+    /// <summary>Test seam: the projection name skipped by <see cref="CudaInkling2Mutant.LoraSkipSite"/> (a trailing <c>*</c> matches a prefix).</summary>
+    internal string? LoraMutantSite { get; set; }
+
+    /// <summary>Test seam: stage-1 tmp storage (true = BF16, false = F32); null follows <c>DOTLLM_LORA_TMP</c> (BF16 by default).</summary>
+    internal bool? LoraTmpBf16Override { get; set; }
+
+    /// <summary>Test mutant: the BF16 stage-1 tmp is truncated instead of rounded to nearest even.</summary>
+    internal bool LoraTruncateTmpMutant { get; set; }
+
+    private static bool? s_tmpBf16Env;
+
+    private bool TmpBf16 => LoraTmpBf16Override ?? (s_tmpBf16Env ??= ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP")));
+
+    /// <summary>Parses <c>DOTLLM_LORA_TMP</c>: unset / empty / <c>bf16</c> = BF16 (the default, precision rule 1, #2142), <c>f32</c> = F32; any other value throws.</summary>
+    internal static bool ParseLoraTmpEnv(string? v) => string.IsNullOrWhiteSpace(v) || v.Equals("bf16", StringComparison.OrdinalIgnoreCase) ? true
+        : v.Equals("f32", StringComparison.OrdinalIgnoreCase) ? false
+        : throw new ArgumentException($"DOTLLM_LORA_TMP='{v}' is not one of f32, bf16.");
+
+    /// <summary>Delta stage launches issued (proof hook: the LoRA kernels ran), dense and expert-indexed.</summary>
+    internal long LoraDenseLaunches { get; private set; }
+
+    /// <summary>Indexed (routed-expert) delta stage launches issued.</summary>
+    internal long LoraExpertLaunches { get; private set; }
+
+    /// <summary>Device bytes of the adapter last staged.</summary>
+    internal long LastLoraDeviceBytes => _loraCached?.DeviceBytes ?? 0;
+
+    /// <inheritdoc/>
+    /// <remarks>Whole-adapter admission before any device work (<see cref="Inkling2Lora.Validate"/>); there is no rank or site-count limit.</remarks>
+    public void RequireAdapterAcceptable(ILoraAdapter adapter)
+    {
+        if (ReferenceEquals(adapter, _loraValidated)) return;
+        Inkling2Lora.Validate(adapter, Config, nameof(CudaInkling2TransformerModel));
+        _loraValidated = adapter;
+    }
+
+    /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
+        => ForwardCore(tokenIds, positions, deviceId, lastOnly: false, adapter);
+
+    /// <inheritdoc/>
+    /// <remarks>An MTP state means a speculative decoder (the DSpark drafter, #2177) which this model does not host: refused by name, never ignored.</remarks>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly)
+    {
+        if (mtpState is not null) throw new NotSupportedException(DrafterRefusal);
+        return ForwardCore(tokenIds, positions, deviceId, lastTokenLogitsOnly, adapter);
+    }
+
+    /// <summary>
+    /// Makes <paramref name="adapter"/> the active adapter of the next forward: admits it whole, stages it (cached for the last adapter used) and sizes the delta scratch. A null adapter, an adapter whose scale
+    /// <c>alpha / rank</c> is 0 and an adapter with no entries leave <c>_lora</c> null, i.e. the forward runs the exact base kernels.
+    /// </summary>
+    private void BeginLora(ILoraAdapter? adapter)
+    {
+        _lora = null;
+        if (adapter is null) return;
+        RequireAdapterAcceptable(adapter);
+        if (adapter.EnumerateWeights() is not { } entries || !entries.Any()) return;
+        if (!_k.HasLora) throw new NotSupportedException("CUDA Inkling 2 LoRA: lora_delta_f16.ptx lacks the F16-activation entry points (stale PTX directory); rebuild native/ptx (native/build_ptx.bat).");
+        if (!ReferenceEquals(_loraCached?.Source, adapter))
+        {
+            // A forward is synchronous (the stream is drained before it returns), so nothing in flight still reads the previous adapter's buffers.
+            _stream.Synchronize();
+            _loraCached?.Dispose();
+            _loraCached = null;
+            CudaAdmission.EnsureFits($"Inkling 2 LoRA adapter '{adapter.Name}' (rank {adapter.Rank}, per-site ranks and scales honoured)", CudaInkling2LoraAdapter.EstimateBytes(adapter, _nPhys, _experts),
+                remedies: "Use a lower-rank adapter or fewer adapted sites.");
+            _loraCached = CudaInkling2LoraAdapter.Stage(adapter, _nPhys, _experts);
+        }
+        var st = _loraCached!;
+        int rank = Math.Max(1, st.MaxRank);
+        long pairs = (long)_chunk * Math.Max(1, _topk);
+        EnsureLoraScratch(ref _loraTmp, ref _loraTmpBytes, Math.Max(pairs, _chunk) * rank * sizeof(float), "LoRA stage-1 tmp");
+        EnsureLoraScratch(ref _rDelta, ref _rDeltaBytes, (long)_chunk * _experts * sizeof(ushort) + 4, "LoRA router delta");
+        EnsureLoraScratch(ref _guDelta, ref _guDeltaBytes, pairs * 2 * _ff * sizeof(ushort) + 4, "LoRA gate/up delta");
+        EnsureLoraScratch(ref _dDelta, ref _dDeltaBytes, pairs * _H * sizeof(ushort) + 4, "LoRA down delta");
+        if (_nullTab == 0)
+        {
+            nint z = Alloc((long)_experts * sizeof(ulong));
+            CudaDriverApi.cuMemsetD8_v2(z, 0, (nuint)((long)_experts * sizeof(ulong))).ThrowOnError();
+            _nullTab = z;
+        }
+        _lora = st.AnyLive ? st : null;   // every site at scale 0: the exact base kernels run
+    }
+
+    /// <summary>A site's own scale, with the mutants that drop it (1) or swap it for a wrong one.</summary>
+    private float SiteScale(float siteScale) => Mutant switch
+    {
+        CudaInkling2Mutant.LoraDropScale => 1f,
+        CudaInkling2Mutant.LoraGlobalScale => _lora!.Weights.Scale,
+        _ => siteScale,
+    };
+
+    /// <summary>Test seam: expert groups of the staged adapter that needed zero-padded copies (experts of one layer and projection with different ranks or scales).</summary>
+    internal int LoraPaddedGroups => _loraCached?.PaddedGroups ?? 0;
+
+    private void EndLora() => _lora = null;
+
+    private void EnsureLoraScratch(ref nint p, ref long have, long need, string what)
+    {
+        if (p != 0 && have >= need) return;
+        CudaAdmission.EnsureFits($"Inkling 2 {what} ({need / 1048576.0:F1} MiB)", need, releasedBytes: have);
+        if (p != 0) { _stream.Synchronize(); CudaDriverApi.cuMemFree_v2(p); _allocs.Remove(p); _scratchBytes -= have; }
+        p = Alloc(need); have = need; _scratchBytes += need;
+    }
+
+    private nint LoraRouterScratch() => _rDelta;
+    private nint LoraGuScratch() => _guDelta;
+    private nint LoraDownScratch() => _dDelta;
+
+    private void DisposeLora()
+    {
+        _lora = null;
+        _loraCached?.Dispose();
+        _loraCached = null;
+        _loraValidated = null;
+    }
+
+    // ───────────────────────────── site lookup ─────────────────────────────
+
+    private static bool SiteMatches(string site, string? pattern)
+        => pattern is not null && (pattern.EndsWith('*') ? site.StartsWith(pattern.AsSpan(0, pattern.Length - 1), StringComparison.Ordinal) : site == pattern);
+
+    /// <summary>The layer the adapter is consulted at for this visit, or -1 when the (mutated) site is skipped. Production: always the physical layer (<paramref name="slotIx"/> is only the cache slot of this visit).</summary>
+    private int LoraLayerKey(int slotIx, int ip, string site)
+    {
+        switch (Mutant)
+        {
+            case CudaInkling2Mutant.LoraSkipSite: return SiteMatches(site, LoraMutantSite) ? -1 : ip;
+            case CudaInkling2Mutant.LoraSlotKeyed: return slotIx;
+            case CudaInkling2Mutant.LoraWrongLayer: return (ip + 2) % _nPhys;
+            case CudaInkling2Mutant.LoraPass0Only: return slotIx >= _nPhys ? -1 : ip;
+            default: return ip;
+        }
+    }
+
+    /// <summary>True when the active adapter has the dense site <paramref name="site"/> on this visit's layer.</summary>
+    private bool LoraHasDense(int slotIx, int ip, string site)
+    {
+        if (_lora is null) return false;
+        int layer = LoraLayerKey(slotIx, ip, site);
+        return layer >= 0 && layer < _nPhys && _lora.Weights.TryGet(layer, site, out _, out _, out _, out _, out _, out float s) && s != 0f;
+    }
+
+    /// <summary>
+    /// Dense site: <c>y[t, :] += (alpha / rank) A (B x[t, :])</c> for the <paramref name="rows"/> rows of <paramref name="x"/> ([rows, inDim], F16). No-op when there is no adapter or it has no entry for
+    /// (<paramref name="ip"/>, <paramref name="site"/>).
+    /// </summary>
+    private void LoraDense(int slotIx, int ip, string site, nint x, nint y, int rows, int inDim, int outDim)
+    {
+        if (_lora is null) return;
+        int layer = LoraLayerKey(slotIx, ip, site);
+        if (layer < 0 || layer >= _nPhys || !_lora.Weights.TryGet(layer, site, out nint a, out nint b, out int inD, out int outD, out int siteRank, out float siteScale) || siteScale == 0f) return;
+        if (inD != inDim || outD != outDim)
+            throw new InvalidOperationException($"LoRA site '{site}' of layer {layer}: factor shape {inD}x{outD} differs from the base projection {inDim}x{outDim} (admission should have refused it).");
+        float scale = SiteScale(siteScale);
+        _k.LoraDense(x, b, a, _loraTmp, y, rows, inDim, outDim, siteRank, scale, TmpBf16, _stream.Handle, LoraTruncateTmpMutant);
+        LoraDenseLaunches += 2;
+    }
+
+    /// <summary>The expert pointer tables of (this visit's layer, projection <paramref name="kind"/>); false when the adapter adapts no expert of that kind on the layer (or a mutant skips it).</summary>
+    private bool LoraExpertGroup(int slotIx, int ip, string kind, out nint aTab, out nint bTab, out int rank, out float scale)
+    {
+        aTab = bTab = 0; rank = 1; scale = 0f;
+        if (_lora is null) return false;
+        int layer = LoraLayerKey(slotIx, ip, "mlp.experts.*." + kind);
+        if (layer < 0 || layer >= _nPhys) return false;
+        int k = kind switch { "gate_proj" => 0, "up_proj" => 1, _ => 2 };
+        aTab = _lora.ATab[layer, k]; bTab = _lora.BTab[layer, k]; rank = Math.Max(1, _lora.RankTab[layer, k]); scale = SiteScale(_lora.ScaleTab[layer, k]);
+        return aTab != 0;
+    }
+
+    /// <summary>
+    /// Expert group: for each of the <paramref name="rows"/> (token, slot) rows the routed expert (<c>_sel</c>) picks its factors; <c>y[row, yOff + m] = (alpha / rank) A_e (B_e x[row / xDiv])</c>, exactly zero for an
+    /// expert the adapter does not target (a null table zero-fills the half of a fused row whose projection the adapter does not adapt).
+    /// </summary>
+    private void LoraExpert(nint bTab, nint aTab, int rank, float scale, nint x, nint y, int rows, int inDim, int outDim, int xDiv, int yStride, int yOff)
+    {
+        _k.LoraIndexed(x, _sel, bTab, aTab, _loraTmp, y, rows, inDim, outDim, rank, scale, xDiv, yStride, yOff, TmpBf16, _stream.Handle, LoraTruncateTmpMutant);
+        LoraExpertLaunches += 2;
+    }
+}

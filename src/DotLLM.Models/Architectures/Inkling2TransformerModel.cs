@@ -95,6 +95,8 @@ internal enum Inkling2Mutant
     LoraDownAfterRouteWeight,
     /// <summary>LoRA: the image prefill (<c>ForwardWithImages</c>) runs the base model.</summary>
     LoraDropOnImages,
+    /// <summary>LoRA: the sequence state is not bound to the adapter that advanced it (a cross-adapter continuation is no longer refused).</summary>
+    LoraNoOwnershipGuard,
 }
 
 /// <summary>Receives <c>(name, data, rows, cols)</c> tensors from <see cref="Inkling2TransformerModel"/>'s trace hook (tests / bisection).</summary>
@@ -422,7 +424,40 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         int layer = LoraLayerKey(slot, ip, proj);
         if (layer < 0) return;
         fixed (float* xp = x) fixed (float* yp = y)
+        {
+            if (LoraEmulateBf16Tmp && TryApplyLoraBf16Tmp(ad, layer, proj, xp, yp, T, inDim, outDim)) return;
             LoraProjection.Apply(ad, layer, proj, xp, yp, T, inDim, outDim, _pool);
+        }
+    }
+
+    /// <summary>Test seam: the CPU delta rounds its rank-sized stage-1 intermediate to BF16 (nearest even) like the CUDA default, so the CUDA BF16 tmp can be checked against a prediction instead of the F32 oracle.</summary>
+    internal bool LoraEmulateBf16Tmp { get; set; }
+
+    private static bool TryApplyLoraBf16Tmp(ILoraAdapter ad, int layer, string proj, float* x, float* y, int tokens, int input, int output)
+    {
+        if (ad.GetLayerWeights(layer, proj, LoraRegion.Any) is not { } w || w.HasMagnitude
+            || w.WeightDType != LoraWeightDType.F32 || w.ResolvedAWeightDType != LoraWeightDType.F32) return false;
+        if (w.InputDim != input || w.OutputDim != output) return false;
+        float scale = LoraAdapterMath.SiteScale(ad, in w);
+        int rank = LoraAdapterMath.SiteRank(ad, in w);
+        float* bF = (float*)w.BHandle, aF = (float*)w.AHandle;   // B [rank, in], A [out, rank]
+        var tmp = new float[rank];
+        for (int t = 0; t < tokens; t++)
+        {
+            for (int r = 0; r < rank; r++)
+            {
+                float s = 0f;
+                for (int k = 0; k < input; k++) s += bF[r * input + k] * x[t * input + k];
+                tmp[r] = DotLLM.Cpu.Kernels.OlalaOps.FromBf16(DotLLM.Cpu.Kernels.OlalaOps.ToBf16(s));
+            }
+            for (int m = 0; m < output; m++)
+            {
+                float acc = 0f;
+                for (int r = 0; r < rank; r++) acc += aF[m * rank + r] * tmp[r];
+                y[t * output + m] += scale * acc;
+            }
+        }
+        return true;
     }
 
     private static bool SiteMatches(string proj, string? pattern)
@@ -499,6 +534,8 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
                 throw new ArgumentException($"inkling2 keeps its own sequence state: positions[{i}] = {positions[i]} but the state is at {state.Length + i}.");
         if (state.Length + T > Config.MaxSequenceLength)
             throw new ArgumentOutOfRangeException(nameof(positions), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
+        // The conv windows and K/V are conditioned on the adapter that advanced them: continuing under another adapter, or the base model, is refused before anything runs (#2143).
+        if (Mutant != Inkling2Mutant.LoraNoOwnershipGuard) LoraOwnership.Bind(state, LoraOwnership.LiveOrNull(adapter), continuing: positions[0] > 0, hasHistory: state.Length > 0, "Inkling 2 sequence state");
         if (ReferenceEquals(state, _defaultState)) _defaultSeqAdapted = (positions[0] != 0 && _defaultSeqAdapted) || adapter is not null;   // see ForwardWithRecurrentSnapshots
 
         Inkling2Scratch sc = RentScratch();

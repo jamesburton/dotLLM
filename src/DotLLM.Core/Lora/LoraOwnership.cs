@@ -37,6 +37,18 @@ public static class LoraOwnership
         return stale;
     }
 
+    /// <summary>
+    /// The identity a forward under <paramref name="adapter"/> binds a sequence state to: the adapter, or <c>null</c> (the base model) when it is null, has no entries, or every site is at scale 0 (those forwards run
+    /// the exact base kernels, so the state they advance is the base model's).
+    /// </summary>
+    public static ILoraAdapter? LiveOrNull(ILoraAdapter? adapter)
+    {
+        if (adapter is null || adapter.EnumerateWeights() is not { } entries) return null;
+        foreach (var (_, _, _, w) in entries)
+            if (adapter.ScaleFor(in w) != 0f) return adapter;
+        return null;
+    }
+
     /// <summary>Forgets the owner of <paramref name="holder"/> (it was reset or emptied).</summary>
     public static void Clear(object holder) => s_owners.Remove(holder);
 
