@@ -1044,6 +1044,7 @@ public sealed partial class TextGenerator
                 int[] extBuffer = hybrid is null ? [] : ArrayPool<int>.Shared.Rent(extWindow);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(Math.Max(_mtpCandidates, extWindow) + 1);
                 var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG) : null;
+                mtpDecoder.DraftContinuation = mtpCtl;   // #2239 M2: confidence-gated draft length (a no-op unless the model reports draft confidence)
                 try
                 {
                     int step = 1;
@@ -1650,6 +1651,7 @@ public sealed partial class TextGenerator
                 int[] extBuffer = hybrid is null ? [] : ArrayPool<int>.Shared.Rent(extWindow);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(Math.Max(_mtpCandidates, extWindow) + 1);
                 var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG) : null;
+                mtpDecoder.DraftContinuation = mtpCtl;   // #2239 M2: confidence-gated draft length (a no-op unless the model reports draft confidence)
                 try
                 {
                     int step = 1;

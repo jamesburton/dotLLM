@@ -3042,7 +3042,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
 
     /// <summary>
     /// True when the model has an MTP head and the device argmax kernel loaded (issue #486): the
-    /// decoder then takes an unconstrained greedy draft token from <see cref="ForwardMtpArgMax"/>
+    /// decoder then takes an unconstrained greedy draft token from <see cref="ForwardMtpArgMax(IMtpState, int, int)"/>
     /// instead of copying the 248k-float logits row to the host every draft step.
     /// </summary>
     public bool SupportsMtpArgMax => !_disposed && (_dflash is not null || ((_mtpHead is not null || _mtpHeadDeferred) && EnsureMtpArgMax() is not null));
