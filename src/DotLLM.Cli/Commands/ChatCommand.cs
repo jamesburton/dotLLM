@@ -528,10 +528,21 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
                         isEdge0: DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eRefusal)
                     throw new DotLLM.Server.DeviceUnavailableException(q4eRefusal);
                 DotLLM.Server.DeviceLoadResult loaded;
+                // #2299: under `auto` the backend is known only after resolution; the loader plans tq8 when a candidate is Vulkan and the same skips hold.
+                bool q4eAutoDefault = DotLLM.Server.Qwen4ExpKv.IsAutoDevice(settings.Device)
+                    && DotLLM.Server.Qwen4ExpKv.DefaultFormat(config, DotLLM.Server.KvBackendKind.Vulkan, settings.CacheTypeK, settings.CacheTypeV,
+                        settings.CacheWindow, !string.IsNullOrEmpty(settings.SpeculativeModel), DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is not null;
                 (loaded, deviceOutcome) = DeviceCli.Load(gguf, config, settings.Device, settings.GpuLayers,
                     new ThreadingConfig(settings.Threads, settings.DecodeThreads, settings.NumaPin, settings.PCoreOnly),
                     resolvedPath, MoeOffloadCli.Build(settings.MoeValues), settings.PrefillChunkSize,
-                    DotLLM.Server.DeviceModelLoader.PlanKv(config, settings.CacheTypeK, settings.CacheTypeV, settings.CacheWindow));   // TurboQuant, and #2309 a qwen4exp q8_0 / f16 flag
+                    DotLLM.Server.DeviceModelLoader.PlanKv(config, settings.CacheTypeK, settings.CacheTypeV, settings.CacheWindow),   // TurboQuant, and #2309 a qwen4exp q8_0 / f16 flag
+                    q4eAutoDefault);
+                if (loaded.DefaultedKvFormat is { } q4eAutoKv)
+                {
+                    settings.CacheTypeK = q4eAutoKv;
+                    settings.CacheTypeV = q4eAutoKv;
+                    AnsiConsole.MarkupLine($"[dim]{Markup.Escape(DotLLM.Server.Qwen4ExpKv.DefaultNoticeFor(auto: true))}[/]");
+                }
                 model = loaded.Model;
                 vulkanKv = loaded.IsVulkan ? loaded.KvCacheFactory : null;   // CUDA/hybrid models build their caches from the model type below
                 if (settings.DFlash is not null)

@@ -67,14 +67,25 @@ public static class Qwen4ExpKv
     }
 
     /// <summary>The load-time line that names the chosen default and how to get F16 back.</summary>
-    public static string DefaultNotice =>
-        $"KV cache: Qwen4-35B-A3B on Vulkan defaults to {VulkanDefaultFormat} (TurboQuant 8-bit, 0.52x the F16 bytes, KL inside the gate, F16 speed; #2299). " +
+    public static string DefaultNotice => DefaultNoticeFor(auto: false);
+
+    /// <summary>The notice; <paramref name="auto"/> says the Vulkan backend was reached through <c>--device auto</c> (or no device).</summary>
+    /// <param name="auto">Whether the device was resolved by <c>auto</c>.</param>
+    /// <returns>The line.</returns>
+    public static string DefaultNoticeFor(bool auto) =>
+        $"KV cache: Qwen4-35B-A3B on Vulkan{(auto ? " (--device auto resolved to Vulkan)" : "")} defaults to {VulkanDefaultFormat} (TurboQuant 8-bit, 0.52x the F16 bytes, KL inside the gate, F16 speed; #2299). " +
         $"Pass --cache-type-k f16 --cache-type-v f16 (or set {VulkanEnvVar}=f16) for F16.";
 
     /// <summary>The default format, reading the two environment variables.</summary>
     public static string? DefaultFormat(ModelConfig config, KvBackendKind backend, string? keyText, string? valueText, int cacheWindow, bool hasDraftModel, bool isEdge0)
         => DefaultFormat(config, backend, keyText, valueText, cacheWindow, hasDraftModel, isEdge0,
             Environment.GetEnvironmentVariable(VulkanEnvVar), Environment.GetEnvironmentVariable(VulkanQsaEnvVar));
+
+    /// <summary>Whether <paramref name="device"/> is <c>auto</c> or unset, so the backend is only known once the load has resolved it.</summary>
+    /// <param name="device">The raw device flag.</param>
+    /// <returns>True for auto / no device.</returns>
+    public static bool IsAutoDevice(string? device)
+        => string.IsNullOrWhiteSpace(device) || (DeviceSpec.TryParse(device, out var spec, out _) && spec.Kind == DeviceKind.Auto);
 
     /// <summary>The backend an explicit <c>--device</c> value names; <see cref="KvBackendKind.Unknown"/> for <c>auto</c> or an unparseable value.</summary>
     /// <param name="device">The raw device flag.</param>

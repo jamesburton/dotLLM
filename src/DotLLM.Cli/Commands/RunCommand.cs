@@ -603,10 +603,23 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                     isEdge0: DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eRefusal)
                 throw new DotLLM.Server.DeviceUnavailableException(q4eRefusal);
             DotLLM.Server.DeviceLoadResult loaded;
+            // #2299: under `auto` the backend is known only after resolution; the loader plans tq8 when a candidate is Vulkan and the same skips hold.
+            bool q4eAutoDefault = DotLLM.Server.Qwen4ExpKv.IsAutoDevice(settings.Device)
+                && DotLLM.Server.Qwen4ExpKv.DefaultFormat(config, DotLLM.Server.KvBackendKind.Vulkan, kvStorageRequest.KeyText, kvStorageRequest.ValueText,
+                    settings.CacheWindow, !string.IsNullOrEmpty(settings.SpeculativeModel), DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is not null;
             (loaded, deviceOutcome) = DeviceCli.Load(gguf, config, settings.Device, settings.GpuLayers,
                 new ThreadingConfig(settings.Threads, settings.DecodeThreads, settings.NumaPin, settings.PCoreOnly),
                 resolvedPath, MoeOffloadCli.Build(settings.MoeValues), settings.PrefillChunkSize,
-                DotLLM.Server.DeviceModelLoader.PlanKv(config, kvStorageRequest.KeyText, kvStorageRequest.ValueText, settings.CacheWindow));   // TurboQuant, and #2309 a qwen4exp q8_0 / f16 flag
+                DotLLM.Server.DeviceModelLoader.PlanKv(config, kvStorageRequest.KeyText, kvStorageRequest.ValueText, settings.CacheWindow),   // TurboQuant, and #2309 a qwen4exp q8_0 / f16 flag
+                q4eAutoDefault);
+            if (loaded.DefaultedKvFormat is { } q4eAutoKv)
+            {
+                settings.CacheTypeK = q4eAutoKv;
+                settings.CacheTypeV = q4eAutoKv;
+                DotLLM.Cli.Helpers.KvStorageCli.TryBuild(settings.CacheTypeK, settings.CacheTypeV, settings.KvQuantK, settings.KvQuantV, settings.CacheWindow, out kvStorageRequest, out _);
+                if (!settings.Json) AnsiConsole.MarkupLine($"[dim]{Markup.Escape(DotLLM.Server.Qwen4ExpKv.DefaultNoticeFor(auto: true))}[/]");
+                else Console.Error.WriteLine(DotLLM.Server.Qwen4ExpKv.DefaultNoticeFor(auto: true));
+            }
             model = loaded.Model;
             if (DotLLM.Cli.Helpers.TensorOverlayCli.TryVerifyApplied(gguf) is { } notApplied)
             {

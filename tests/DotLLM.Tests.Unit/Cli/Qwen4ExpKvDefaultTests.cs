@@ -168,4 +168,51 @@ public sealed class Qwen4ExpKvDefaultTests : IDisposable
             Assert.Null(chat.CacheTypeK);
         }
     }
+
+    // ---- --device auto (and no device): decided where the backend is known ----
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("", true)]
+    [InlineData("auto", true)]
+    [InlineData("vulkan", false)]
+    [InlineData("cpu", false)]
+    [InlineData("gpu:0", false)]
+    public void IsAutoDevice_OnlyForAutoOrUnset(string? device, bool expected) => Assert.Equal(expected, Qwen4ExpKv.IsAutoDevice(device));
+
+    [Fact]
+    public void Auto_PlansTq8_OnlyForAVulkanCandidate()
+    {
+        var tq8 = DeviceModelLoader.PlanKv(Q4e, "tq8", "tq8", 0);
+        var user = DeviceModelLoader.PlanKv(Q4e, "q8_0", "q8_0", 0);
+        Assert.NotNull(tq8);
+        Assert.Equal(tq8, DeviceModelLoader.KvForCandidate(null, tq8, "vulkan"));
+        Assert.Equal(tq8, DeviceModelLoader.KvForCandidate(null, tq8, "vulkan:1"));
+        foreach (string d in new[] { "cpu", "gpu:0" })
+            Assert.Null(DeviceModelLoader.KvForCandidate(null, tq8, d));                       // auto landing on CUDA / CPU keeps F16
+        Assert.Equal(user, DeviceModelLoader.KvForCandidate(user, null, "vulkan"));            // not eligible (a flag was given): the request is untouched
+    }
+
+    [Fact]
+    public void Auto_MarksTheResult_OnlyWhenItLandedOnVulkan()
+    {
+        var tq8 = DeviceModelLoader.PlanKv(Q4e, "tq8", "tq8", 0);
+        Assert.Equal("tq8", DeviceModelLoader.WithDefaultedKv(new DeviceLoadResult(null!, null, "vulkan", null), tq8).DefaultedKvFormat);
+        Assert.Null(DeviceModelLoader.WithDefaultedKv(new DeviceLoadResult(null!, null, "cpu", null), tq8).DefaultedKvFormat);
+        Assert.Null(DeviceModelLoader.WithDefaultedKv(new DeviceLoadResult(null!, null, "gpu:0", null), tq8).DefaultedKvFormat);
+        Assert.Null(DeviceModelLoader.WithDefaultedKv(new DeviceLoadResult(null!, null, "vulkan", null), null).DefaultedKvFormat);   // ineligible (flag / env / skip)
+        Assert.Contains("--device auto resolved to Vulkan", Qwen4ExpKv.DefaultNoticeFor(auto: true));
+        Assert.DoesNotContain("--device auto", Qwen4ExpKv.DefaultNoticeFor(auto: false));
+    }
+
+    [Fact]
+    public void AutoEligibility_UsesTheSameSkipsAsAnExplicitVulkanDevice()
+    {
+        // run / chat ask DefaultFormat with the Vulkan backend for an auto device: the skips are the table above.
+        Assert.Equal("tq8", Def(KvBackendKind.Vulkan));
+        Assert.Null(Def(KvBackendKind.Vulkan, k: "f16", v: "f16"));
+        Assert.Null(Def(KvBackendKind.Vulkan, env: "f16"));
+        Assert.Null(Def(KvBackendKind.Vulkan, window: 8));
+        Assert.Null(Def(KvBackendKind.Vulkan, edge0: true));
+    }
 }
