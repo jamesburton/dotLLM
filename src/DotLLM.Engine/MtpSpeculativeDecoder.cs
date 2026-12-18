@@ -66,18 +66,12 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
 
     /// <summary>
     /// Use block verification (Sun et al., arXiv 2403.10444) for sampled (non-Gumbel, T &gt; 0) rounds with no constraint and host-side verify rows;
-    /// every other round keeps the token-level rule. Default off; <c>DOTLLM_SPEC_BLOCK_VERIFY=1</c> or the constructor turns it on.
+    /// every other round keeps the token-level rule. Default off; <c>DOTLLM_SPEC_BLOCK_VERIFY=1</c> or setting this property (object initialiser) turns it on.
     /// </summary>
     internal bool BlockVerify { get; set; } = Environment.GetEnvironmentVariable(BlockVerifyEnvVar) == "1";
 
     /// <summary>Rounds verified by the block rule.</summary>
     internal int BlockRounds { get; private set; }
-
-    /// <summary>Creates the decoder; <paramref name="blockVerify"/> overrides <c>DOTLLM_SPEC_BLOCK_VERIFY</c> when given.</summary>
-    public MtpSpeculativeDecoder(bool? blockVerify = null)
-    {
-        if (blockVerify.HasValue) BlockVerify = blockVerify.Value;
-    }
 
     /// <summary>Env switch that forces checkpoint + replay even on snapshot-capable models.</summary>
     internal const string DisableRowSnapshotsEnvVar = "DOTLLM_MTP_GDN_SNAPSHOTS";
