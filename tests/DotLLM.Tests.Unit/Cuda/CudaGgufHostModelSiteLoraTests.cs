@@ -744,28 +744,19 @@ public sealed unsafe class CudaHybridVulkanCudaModelSiteLoraTests : IDisposable
         }
         var (m, _) = Build(Emb, Head);
         float[] baseline = Run(m, null);
-        float[] actual;
-        try { actual = Run(m, kit.Adapter); }
-        catch (LoraNotSupportedException) { return; }   // the Vulkan half refuses the embedding site by name until it applies it: refusal is allowed, a silent change is not
+        float[] actual = Run(m, kit.Adapter);   // both halves apply the model sites (#2333): a refusal is a fault, not an allowed outcome
         Assert.True(baseline.AsSpan().SequenceEqual(actual), "scale 0 on both model sites must be bit identical to no adapter");
     }
 
     [SkippableFact]
-    public void EmbeddingSite_IsAppliedOrRefusedByName_NeverSilentlyDropped()
+    public void EmbeddingSite_IsApplied_NeverRefusedOrSilentlyDropped()
     {
         using var kit = new ModelSiteLoraKit(V, Hid, true, false);
         float[] expected = Run(Build(ModelSiteLoraKit.Merge(Emb, kit.EmbDelta), Head).Model, null);
         var (rt, _) = Build(Emb, Head);
         float[] baseline = Run(rt, null);
         Assert.True(ModelSiteLoraKit.Worst(expected, baseline) > 20 * Tol(expected), "fixture too weak");
-        float[] actual;
-        try { actual = Run(rt, kit.Adapter); }
-        catch (LoraNotSupportedException ex)
-        {
-            Assert.Contains("embed_tokens", ex.Message, StringComparison.Ordinal);
-            Console.WriteLine($"CudaHybridVulkanCudaModelSiteLoraTests embedding: refused by name ({ex.Message})");
-            return;
-        }
+        float[] actual = Run(rt, kit.Adapter);   // the Vulkan half applies the embedding site (#2333): a refusal fails the test
         Assert.True(ModelSiteLoraKit.Worst(expected, actual) <= Tol(expected), $"embedding silently wrong or dropped: {ModelSiteLoraKit.Worst(expected, actual):E3}");
     }
 
