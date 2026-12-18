@@ -553,23 +553,16 @@ public sealed unsafe class Qwen4ExpLoraTests : IDisposable
     /// naming them; the same layer's gated-residual / attention sites and another layer's MoE sites stay admissible. Every refusal is the typed <see cref="LoraNotSupportedException"/>.
     /// </summary>
     [Fact]
-    public void SharedAdmission_RefusesDora_AndOnlyTheMoeSitesOfAnEdge0Layer()
+    public void SharedAdmission_RefusesDora_AndAdmitsEveryMoeSiteOfAnEdge0Layer()
     {
         var (_, cfg) = Load("base.gguf");
-        static bool Edge0(int l) => l == 1;
         var (gIn, gOut) = Qwen4ExpLoraSites.Shape(cfg, "mlp.gate")!.Value;
         var (dIn, dOut) = Qwen4ExpLoraSites.Shape(cfg, "mlp_hyper_connection.input_mix_weight_down")!.Value;
         var router1 = OneSite(cfg, 1, "mlp.gate", gIn, gOut);
-        var ex = Assert.Throws<LoraNotSupportedException>(() => Qwen4ExpLoraContext.RequireAcceptable(router1, cfg, Edge0));
-        Assert.Contains("layer 1 'mlp.gate'", ex.Message);
-        Assert.Contains("Edge0", ex.Message);
-        int inter = cfg.Moe!.MoeIntermediateSize;
-        Assert.Contains("layer 1 'mlp.experts.2.down_proj'", Assert.Throws<LoraNotSupportedException>(() =>
-            Qwen4ExpLoraContext.RequireAcceptable(OneSite(cfg, 1, "mlp.experts.2.down_proj", inter, cfg.HiddenSize), cfg, Edge0)).Message);
-        // not over-refused: the Edge0 layer's mixer site, and the router of a non-Edge0 layer, are admitted; without a predicate the router on layer 1 is admitted too
-        Qwen4ExpLoraContext.RequireAcceptable(Adapter("ok", [new Site(1, "mlp_hyper_connection.input_mix_weight_down", dIn, dOut, new float[dOut * Rank], new float[Rank * dIn]),
-                                                             new Site(2, "mlp.gate", gIn, gOut, new float[gOut * Rank], new float[Rank * gIn])]), cfg, Edge0);
+        // #2260: every MoE site of an Edge0 layer is applied by every host, so admission has no per-layer refusal any more
         Qwen4ExpLoraContext.RequireAcceptable(router1, cfg);
+        Qwen4ExpLoraContext.RequireAcceptable(Adapter("ok", [new Site(1, "mlp_hyper_connection.input_mix_weight_down", dIn, dOut, new float[dOut * Rank], new float[Rank * dIn]),
+                                                             new Site(2, "mlp.gate", gIn, gOut, new float[gOut * Rank], new float[Rank * gIn])]), cfg);
         // DoRA is refused by the shared admission (before any site check)
         var dora = new LoraAdapter("dora", Rank, Alpha, ["mlp.gate"]);
         nint a = LoraAdapter.AllocAligned(gOut * Rank), b = LoraAdapter.AllocAligned(Rank * gIn), m = LoraAdapter.AllocAligned(gOut);

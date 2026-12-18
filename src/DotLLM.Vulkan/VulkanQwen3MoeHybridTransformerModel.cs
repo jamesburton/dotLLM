@@ -2810,8 +2810,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         nint cmdBuf, VulkanQwen3MoeMoeUpload.LayerBundle moeW,
         VulkanDevice.Buffer? postAttnNormWeight, int seqLen, int hidden, float eps, float blockCoresetTopP = 0f)
     {
-        if (_currentLora is not null && (moeW.Edge0 is not null || moeW.Edge0Mtp is not null) && LoraTargetsMoeSiteOf(_loraLayer))
-            throw new LoraNotSupportedException("A LoRA adapter cannot run on the MoE sites of an Edge0 latent-MoE layer (no delta hook).");   // admission refuses these up front; this is the safety net
+        if (_currentLora is not null && moeW.Edge0Mtp is not null && LoraTargetsMoeSiteOf(_loraLayer))
+            throw new LoraNotSupportedException("A LoRA adapter cannot run on an Edge0 MTP head layer (the head stays the base drafter; no delta hook).");   // unreachable through admission (the MTP block is no adapter layer); a safety net
         if (moeW.Edge0 is not null) { RecordEdge0MoeLayer(cmdBuf, moeW, seqLen); return; }   // Edge0 latent MoE (G3, #1981)
         if (moeW.Edge0Mtp is not null) { RecordEdge0MtpMoeLayer(cmdBuf, moeW, seqLen); return; }   // Edge0 MTP head experts (G6, #1990)
         int interm = moeW.IntermediateSize;
@@ -2819,8 +2819,6 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         int topK = moeW.NumExpertsPerTok;
         int expandedRows = seqLen * topK;
         bool lora = _currentLora is not null;
-        if (lora && moeW.Tier is not null)
-            throw new LoraNotSupportedException("A LoRA adapter cannot run on tiered routed experts (no delta hook); load the model without expert tiering.");
         // #2255: the Q5_K/Q6_K gate/up MMVQ and the multi-row Q5_K/Q6_K down (#2239 V2) are tested on qwen4exp only (no post-attention norm), so
         // Qwen3.5/3.6 and LFM2-MoE keep the pre-V2 kernels until they get per-model tests. DOTLLM_VK_MOE_KQUANT_ALL_HOSTS=1 opts them in.
         bool kqHost = postAttnNormWeight is null || KQuantAllHosts;
@@ -2888,9 +2886,18 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         if (moeW.Tier is { } tier)
         {
             if (seqLen != 1) throw new NotSupportedException("Tiered routed experts support single-row forwards only (prototype, #939).");
+            if (lora)
+            {
+                // #2162: the tier rewrites MoeTopkIndices in place with SLOT numbers; the adapter's expert-to-slot table is keyed by expert id, so keep a copy of the ids.
+                KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+                RecordCopyBufferRange(cmdBuf, _state.MoeTopkIndices, LoraExpertIds(topK), 0, 0, (ulong)(topK * sizeof(int)));
+                KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+                _loraIdsOverride = _loraExpertIds;
+            }
             cmdBuf = tier.AfterTopk(moeW.TierLayer, cmdBuf, _state.MoeTopkIndices);
             numE = moeW.BankExperts;
         }
+        else _loraIdsOverride = null;
 
         // Issue #637: prefill batches group the routed rows by expert and run each expert's weights through a coopmat GEMM once per
         // 16-row tile (the indexed kernels below re-read an expert's weights for every routed row). Resident Q4_K gate/up + Q5_K/Q6_K down only (UD-Q4_K_M mixes both down types).
