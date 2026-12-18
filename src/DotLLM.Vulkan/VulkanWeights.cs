@@ -2207,9 +2207,9 @@ internal sealed class VulkanWeights : IDisposable
         // exactly the bank's per-expert stride, so the whole bank is one contiguous
         // region: zero-copy import it in place when the driver allows, otherwise one
         // streamed copy. F32 banks pack per-expert host pointers (non-contiguous).
-        var w1Bank = UploadRoutedBankWhole(device, stage, routedW1Qt, moe.GateExpsRaw, moe.W1, perExpertW1Bytes, numE, $"{namePrefix}.ffn_gate_exps.weight");
-        var w2Bank = UploadRoutedBankWhole(device, stage, routedW2Qt, moe.DownExpsRaw, moe.W2, perExpertW2Bytes, numE, $"{namePrefix}.ffn_down_exps.weight");
-        var w3Bank = UploadRoutedBankWhole(device, stage, routedW3Qt, moe.UpExpsRaw, moe.W3, perExpertW3Bytes, numE, $"{namePrefix}.ffn_up_exps.weight");
+        var w1Bank = UploadRoutedBankWhole(device, stage, routedW1Qt, moe.GateExpsRaw, moe.GateExpsRawQt, moe.W1, perExpertW1Bytes, numE, $"{namePrefix}.ffn_gate_exps.weight");
+        var w2Bank = UploadRoutedBankWhole(device, stage, routedW2Qt, moe.DownExpsRaw, moe.DownExpsRawQt, moe.W2, perExpertW2Bytes, numE, $"{namePrefix}.ffn_down_exps.weight");
+        var w3Bank = UploadRoutedBankWhole(device, stage, routedW3Qt, moe.UpExpsRaw, moe.UpExpsRawQt, moe.W3, perExpertW3Bytes, numE, $"{namePrefix}.ffn_up_exps.weight");
         uploadedBytes += (perExpertW1Bytes + perExpertW2Bytes + perExpertW3Bytes) * numE;
 
         // #327: routed-expert banks bypass UploadMatrix (the only path that otherwise
@@ -2264,7 +2264,7 @@ internal sealed class VulkanWeights : IDisposable
                     if (sharedW1KeepQuant)
                         UploadRawBytes(device, stage, moe.SharedGateProjQ8Ptrs![s], perSharedW1Bytes, sharedW1[s]);
                     else
-                        UploadExpertBankSlot(device, stage, moe.SharedGateProj[s], perSharedW1Bytes, sharedW1[s], 0);
+                        UploadExpertBankSlot(device, stage, SharedF32Source(moe.SharedGateProj, moe.SharedGateRaw, moe.SharedGateRawQt, s, $"{namePrefix}.ffn_gate_shexp.weight"), perSharedW1Bytes, sharedW1[s], 0);
                     uploadedBytes += perSharedW1Bytes;
                 }
 
@@ -2280,7 +2280,7 @@ internal sealed class VulkanWeights : IDisposable
                     if (sharedW2KeepQuant)
                         UploadRawBytes(device, stage, moe.SharedDownProjQ8Ptrs![s], perSharedW2Bytes, sharedW2[s]);
                     else
-                        UploadExpertBankSlot(device, stage, moe.SharedDownProj[s], perSharedW2Bytes, sharedW2[s], 0);
+                        UploadExpertBankSlot(device, stage, SharedF32Source(moe.SharedDownProj, moe.SharedDownRaw, moe.SharedDownRawQt, s, $"{namePrefix}.ffn_down_shexp.weight"), perSharedW2Bytes, sharedW2[s], 0);
                     uploadedBytes += perSharedW2Bytes;
                 }
 
@@ -2296,7 +2296,7 @@ internal sealed class VulkanWeights : IDisposable
                     if (sharedW3KeepQuant)
                         UploadRawBytes(device, stage, moe.SharedUpProjQ8Ptrs![s], perSharedW3Bytes, sharedW3[s]);
                     else
-                        UploadExpertBankSlot(device, stage, moe.SharedUpProj[s], perSharedW3Bytes, sharedW3[s], 0);
+                        UploadExpertBankSlot(device, stage, SharedF32Source(moe.SharedUpProj, moe.SharedUpRaw, moe.SharedUpRawQt, s, $"{namePrefix}.ffn_up_shexp.weight"), perSharedW3Bytes, sharedW3[s], 0);
                     uploadedBytes += perSharedW3Bytes;
                 }
             }
@@ -2665,17 +2665,35 @@ internal sealed class VulkanWeights : IDisposable
         MoeLayerWeights.ValidateF32ExpertSource(f32Experts, numE, bankName);
     }
 
+    /// <summary>
+    /// Host source of shared expert <paramref name="s"/>'s F32 upload (#2143). The raw-view MoE loaders (Flint / MiMo / glm4moe: skipF32Dequant) leave the F32 host
+    /// pointers ZERO; reading them faulted at load (a NullReferenceException from the zero page) for any shared projection stored as F32. An F32 tensor on disk is its own
+    /// F32 source, so its raw view is used; anything else with no host copy is refused by name.
+    /// </summary>
+    private static nint SharedF32Source(nint[] f32, nint[] raw, QuantizationType rawQt, int s, string name)
+    {
+        if (s < f32.Length && f32[s] != 0) return f32[s];
+        if (rawQt == QuantizationType.F32 && s < raw.Length && raw[s] != 0) return raw[s];
+        throw new NotSupportedException(
+            $"Shared expert tensor '{name}' ({rawQt}) has no host F32 copy and no device kernel keeps it packed on this backend; refusing to upload a null host pointer.");
+    }
+
     private static VulkanDevice.Buffer UploadRoutedBankWhole(
         VulkanDevice device, VulkanStagingBuffer stage,
-        QuantizationType routedQt, nint raw, nint[] f32Experts,
+        QuantizationType routedQt, nint raw, QuantizationType rawQt, nint[] f32Experts,
         long perExpertBytes, int numE, string bankName)
     {
+        // #2143: an F32 bank on disk IS its own F32 source, expert-contiguous like a packed bank. The raw-view loaders (Flint / MiMo / glm4moe:
+        // skipF32Dequant) leave the per-expert host pointers zero, so take the raw view instead of refusing (or reading) them.
+        bool rawF32Source = routedQt == QuantizationType.F32 && rawQt == QuantizationType.F32 && raw != 0
+            && (f32Experts.Length < numE || f32Experts[0] == 0);
+
         // #427: refuse the F32 fallback when its host source is absent, rather than
         // reading a zero pointer and silently uploading garbage weights.
-        ValidateRoutedBankF32Source(routedQt, f32Experts, numE, bankName);
+        if (!rawF32Source) ValidateRoutedBankF32Source(routedQt, f32Experts, numE, bankName);
 
         long bankBytes = perExpertBytes * numE;
-        if (routedQt != QuantizationType.F32)
+        if (routedQt != QuantizationType.F32 || rawF32Source)
         {
             if (TryZeroCopyImport(device, raw, bankBytes, out var imported))
                 return imported!;

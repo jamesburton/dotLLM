@@ -70,6 +70,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// <summary>Test seam (mutant): upload with the <c>alpha / rank</c> scale dropped (applied as 1). Production never sets it.</summary>
     internal static bool TestDropScale { get; set; }
 
+    /// <summary>Test seam (mutant, #2207): stage sites at scale 0 even when the contract says <see cref="SiteContract.SkipZeroScale"/>, i.e. the pre-fix uploader. Never set in production.</summary>
+    internal static bool TestStageZeroScale { get; set; }
+
     /// <summary>Storage format of this adapter's device factors.</summary>
     public FactorFormat Format { get; private set; }
 
@@ -139,7 +142,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// <param name="Host">The calling host, named in refusals (not part of the cache key).</param>
     /// <param name="PackExperts">Stage routed-expert sites (<c>mlp.experts.{j}.*</c>) packed per (layer, projection) instead of one pair per expert.</param>
     /// <param name="ExpertNaming">How this host's routed-expert sites are spelled (a plain enum value, so the contract stays a value-equal cache key).</param>
-    public sealed record SiteContract(string Host, bool PackExperts = false, ExpertSiteNaming ExpertNaming = ExpertSiteNaming.Mlp);
+    /// <param name="SharedSplit">Shared experts of the host model (#2143): above 1, a fused DeepSeek-style <c>mlp.shared_experts.*</c> site is staged as n per-expert entries <c>"{site}#k"</c> (a plain value, so the contract stays value-equal).</param>
+    /// <param name="SkipZeroScale">Stage no site whose own effective scale (<see cref="ILoraAdapter.ScaleFor"/>) is exactly 0 (#2207): a zero delta adds nothing but turns -0 into +0, and a staged site would also bypass the host's fused / grouped base kernels, so a site at scale 0 keeps the base kernel (a plain value, part of the cache key).</param>
+    public sealed record SiteContract(string Host, bool PackExperts = false, ExpertSiteNaming ExpertNaming = ExpertSiteNaming.Mlp, int SharedSplit = 0, bool SkipZeroScale = false);
 
     /// <summary>The spelling of routed-expert sites: <see cref="Mlp"/> is <c>mlp.experts.{j}.{kind}</c>; <see cref="Olala"/> is <c>ffn_up_exps.{j}</c> / <c>ffn_down_exps.{j}</c> (#2166), grouped as kind <c>up</c> / <c>down</c>.</summary>
     public enum ExpertSiteNaming
@@ -181,6 +186,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
     {
         ArgumentNullException.ThrowIfNull(contract);
         bool packExperts = contract.PackExperts;
+        int sharedSplit = contract.SharedSplit;
         ArgumentNullException.ThrowIfNull(adapter);
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanLoraAdapter));   // #2171: the lora_delta_*_w16 kernels have no per-output scale yet
         ArgumentNullException.ThrowIfNull(device);
@@ -193,8 +199,8 @@ internal sealed class VulkanLoraAdapter : IDisposable
 
         // Sites first (no device work), so the whole upload can be admitted before any allocation.
         var sites = CollectSites(adapter, contract);   // #2215: every entry staged, packed or declared by the host; a region-scoped one throws here
-        var groups = packExperts ? CollectExpertGroups(adapter, contract.ExpertNaming) : new();
-        var (totalBytes, largest) = PlanBytes(sites, groups, adapter, format, maxRange);
+        var groups = packExperts ? CollectExpertGroups(adapter, contract.ExpertNaming, contract.SkipZeroScale) : new();
+        var (totalBytes, largest) = PlanBytes(sites, groups, adapter, format, maxRange, contract.SharedSplit);
         VulkanLoraAdmission.EnsureFits(device, $"LoRA adapter '{adapter.Name}' (rank {rank}, {format} factors)", totalBytes);
 
         var layers = new Dictionary<(int, string), LayerBuffers>();
@@ -207,7 +213,19 @@ internal sealed class VulkanLoraAdapter : IDisposable
                 using var staging = VulkanStagingBuffer.Create(device, Math.Max(largest, 4096));
                 foreach (var (layer, proj, w) in sites)
                 {
-                    var lb = UploadOne(device, staging, w, adapter.RankFor(in w), TestDropScale ? 1f : adapter.ScaleFor(in w), format);   // this site's own rank and scale (#2172)
+                    int siteRank = adapter.RankFor(in w);   // this site's own rank and scale (#2172)
+                    float siteScale = TestDropScale ? 1f : adapter.ScaleFor(in w);
+                    if (sharedSplit > 1 && proj.StartsWith("mlp.shared_experts.", StringComparison.Ordinal))
+                    {
+                        // #2143: DeepSeek-style fused shared-expert site (n experts concatenated); one entry per expert, "<site>#k".
+                        foreach (var (name, part) in UploadSharedSplit(device, staging, w, proj, siteRank, siteScale, format, sharedSplit))
+                        {
+                            layers[(layer, name)] = part;
+                            if (part.OutputDim > maxOutputDim) maxOutputDim = part.OutputDim;
+                        }
+                        continue;
+                    }
+                    var lb = UploadOne(device, staging, w, siteRank, siteScale, format);
                     layers[(layer, proj)] = lb;
                     if (lb.OutputDim > maxOutputDim) maxOutputDim = lb.OutputDim;
                 }
@@ -236,18 +254,29 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// every adapter it has not uploaded yet, before any request of the batch runs (#2131 review).
     /// </summary>
     internal static long PlannedDeviceBytes(ILoraAdapter adapter, FactorFormat format, SiteContract contract, ulong maxRange)
-        => PlanBytes(CollectSites(adapter, contract), contract.PackExperts ? CollectExpertGroups(adapter, contract.ExpertNaming) : new(), adapter, format, EffectiveMaxRange(maxRange)).Total;
+        => PlanBytes(CollectSites(adapter, contract), contract.PackExperts ? CollectExpertGroups(adapter, contract.ExpertNaming, contract.SkipZeroScale) : new(), adapter, format, EffectiveMaxRange(maxRange), contract.SharedSplit).Total;
 
     /// <summary><see cref="PlannedDeviceBytes(ILoraAdapter, FactorFormat, SiteContract, ulong)"/> under the default contract (<paramref name="packExperts"/>).</summary>
     internal static long PlannedDeviceBytes(ILoraAdapter adapter, FactorFormat format, bool packExperts, ulong maxRange)
         => PlannedDeviceBytes(adapter, format, new SiteContract(nameof(VulkanLoraAdapter), packExperts), maxRange);
 
     private static (long Total, long Largest) PlanBytes(List<(int Layer, string Proj, LoraLayerWeights W)> sites,
-        Dictionary<(int Layer, string Kind), List<(int Expert, LoraLayerWeights W)>> groups, ILoraAdapter adapter, FactorFormat format, ulong maxRange)
+        Dictionary<(int Layer, string Kind), List<(int Expert, LoraLayerWeights W)>> groups, ILoraAdapter adapter, FactorFormat format, ulong maxRange, int sharedSplit = 0)
     {
         long totalBytes = 0, largest = 0;
-        foreach (var (_, _, w) in sites)
+        foreach (var (_, proj, w) in sites)
         {
+            if (sharedSplit > 1 && proj.StartsWith("mlp.shared_experts.", StringComparison.Ordinal))
+            {
+                // #2143: n per-expert entries ("{proj}#k"), each a full pair of the slice; the shared half is staged once per expert.
+                int sr = adapter.RankFor(in w);
+                bool dn = proj.EndsWith("down_proj", StringComparison.Ordinal);
+                int sI = (dn ? w.InputDim : w.OutputDim) / sharedSplit;
+                long bs = FactorBytes((long)sr * (dn ? sI : w.InputDim), format), as_ = FactorBytes((long)(dn ? w.OutputDim : sI) * sr, format);
+                totalBytes += sharedSplit * (bs + as_);
+                largest = Math.Max(largest, Math.Max(bs, as_));
+                continue;
+            }
             int rank = adapter.RankFor(in w);   // per site (#2172)
             long b = FactorBytes((long)rank * w.InputDim, format), a = FactorBytes((long)w.OutputDim * rank, format);
             totalBytes += b + a;
@@ -285,6 +314,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
             {
                 // #2215: no name allow-list (it silently dropped every admitted site it did not know: Mamba-3 in_proj on #2182). Each entry is staged, packed or declared.
                 if (DispositionOf(proj, region, contract) != SiteDisposition.Upload) continue;   // packed (one buffer pair per (layer, projection)), or applied elsewhere by the host's own declaration
+                if (contract.SkipZeroScale && !TestStageZeroScale && adapter.ScaleFor(in w) == 0f) continue;   // a site at scale 0 keeps the base kernel (#2207)
                 sites.Add((layer, proj, w));
             }
             return sites;
@@ -429,15 +459,39 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// <summary>Number of packed expert buffers (descriptor-set accounting, one per buffer).</summary>
     public int PackedGroupCount => _packed.Values.Sum(p => p.Length);
 
+    private HashSet<int>? _expertLayers, _moeLayers;
+
+    private void BuildLayerSets()
+    {
+        var experts = new HashSet<int>();
+        var moe = new HashSet<int>();
+        foreach (var (layer, proj) in _layers.Keys)
+        {
+            bool e = proj.StartsWith("mlp.experts.", StringComparison.Ordinal);
+            if (e) experts.Add(layer);
+            if (e || proj is "mlp.shared_expert_gate" || proj.StartsWith("mlp.shared_expert", StringComparison.Ordinal)) moe.Add(layer);
+        }
+        foreach (var (layer, _) in _packed.Keys) { experts.Add(layer); moe.Add(layer); }
+        _moeLayers = moe;
+        _expertLayers = experts;
+    }
+
+    /// <summary>Whether the adapter targets routed experts of <paramref name="layer"/> (the grouped MoE arms, which cannot take the indexed delta, are bypassed for such a layer only).</summary>
+    public bool HasExpertSites(int layer) { if (_expertLayers is null) BuildLayerSets(); return _expertLayers!.Contains(layer); }
+
+    /// <summary>Whether the adapter targets a shared-expert, gate-vector or routed-expert site of <paramref name="layer"/> (NOT the router: its delta rides inside the fused single-token layer).</summary>
+    public bool HasMoeSites(int layer) { if (_moeLayers is null) BuildLayerSets(); return _moeLayers!.Contains(layer); }
+
     /// <summary>Number of per-site (non-packed) entries; each takes one descriptor set per delta stage.</summary>
     public int SiteCount => _layers.Count;
 
     /// <summary>Routed-expert entries grouped by (layer, projection kind), each list in enumeration order (slot order).</summary>
-    private static Dictionary<(int Layer, string Kind), List<(int Expert, LoraLayerWeights W)>> CollectExpertGroups(ILoraAdapter adapter, ExpertSiteNaming naming = ExpertSiteNaming.Mlp)
+    private static Dictionary<(int Layer, string Kind), List<(int Expert, LoraLayerWeights W)>> CollectExpertGroups(ILoraAdapter adapter, ExpertSiteNaming naming = ExpertSiteNaming.Mlp, bool skipZeroScale = false)
     {
         var groups = new Dictionary<(int Layer, string Kind), List<(int Expert, LoraLayerWeights W)>>();
         foreach (var (layer, proj, region, w) in adapter.EnumerateWeights() ?? [])
         {
+            if (skipZeroScale && !TestStageZeroScale && adapter.ScaleFor(in w) == 0f) continue;   // this site keeps the base kernel (#2207)
             if (naming == ExpertSiteNaming.Olala)
             {
                 if (region != LoraRegion.Any || !OlalaLoraSites.TryParseExpertSite(proj, out int oe, out bool oup)) continue;
@@ -604,6 +658,77 @@ internal sealed class VulkanLoraAdapter : IDisposable
             throw;
         }
         return new LayerBuffers(bBuf, aBuf, w.InputDim, w.OutputDim, rank);
+    }
+
+    /// <summary>
+    /// Splits a fused shared-expert site (<c>mlp.shared_experts.{gate,up,down}_proj</c>, HF's one MLP of width n * sharedIntermediate) into <paramref name="n"/> per-expert entries named
+    /// <c>"{proj}#{k}"</c>: expert k owns output rows [k*sI, (k+1)*sI) of gate / up (A rows) and input columns [k*sI, (k+1)*sI) of down (B columns). <c>alpha / rank</c> is folded into B.
+    /// Streamed through <paramref name="staging"/> like every other factor (no whole-factor managed array): the shared half of the pair (B of gate / up, A of down) is uploaded once per expert.
+    /// </summary>
+    private static List<(string Name, LayerBuffers Buffers)> UploadSharedSplit(VulkanDevice device, VulkanStagingBuffer staging, LoraLayerWeights w, string proj, int rank, float scale, FactorFormat format, int n)
+    {
+        bool down = proj.EndsWith("down_proj", StringComparison.Ordinal);
+        int fused = down ? w.InputDim : w.OutputDim;
+        if (fused % n != 0) throw new ArgumentException($"LoRA site '{proj}': fused width {fused} is not a multiple of the {n} shared experts.");
+        int sI = fused / n;
+        int inDim = down ? sI : w.InputDim, outDim = down ? w.OutputDim : sI;
+        var parts = new List<(string, LayerBuffers)>(n);
+        try
+        {
+            for (int k = 0; k < n; k++)
+            {
+                VulkanDevice.Buffer bBuf = device.AllocateDeviceLocal(FactorBytes((long)rank * inDim, format));
+                VulkanDevice.Buffer? aBuf = null;
+                try
+                {
+                    // B [rank, inDim], scale folded in: all of it for gate / up, the k-th column slice for down.
+                    StreamFactorSlice(staging, bBuf, w.BHandle, w.WeightDType, rank, w.InputDim, 0, down ? k * sI : 0, inDim, scale, format);
+                    // A [outDim, rank] verbatim: the k-th row slice for gate / up, all of it for down.
+                    aBuf = device.AllocateDeviceLocal(FactorBytes((long)outDim * rank, format));
+                    StreamFactorSlice(staging, aBuf, w.AHandle, w.ResolvedAWeightDType, w.OutputDim, rank, down ? 0 : k * sI, 0, rank, 1.0f, format, outDim);
+                }
+                catch { bBuf.Dispose(); aBuf?.Dispose(); throw; }
+                parts.Add(($"{proj}#{k}", new LayerBuffers(bBuf, aBuf, inDim, outDim, rank)));
+            }
+            staging.WaitAll();
+        }
+        catch { foreach (var (_, p) in parts) { p.B.Dispose(); p.A.Dispose(); } throw; }
+        return parts;
+    }
+
+    /// <summary>
+    /// <see cref="StreamFactor"/> for a rectangular slice of the source: <paramref name="dstRows"/> rows starting at source row <paramref name="rowStart"/> (default: all
+    /// <paramref name="srcRows"/>), columns [<paramref name="colStart"/>, <paramref name="colStart"/> + <paramref name="colCount"/>) of each <paramref name="srcRowElems"/>-wide source row.
+    /// A whole source row is dequantised into a row-sized scratch (Q8_0 blocks need it) and the slice narrowed straight into the mapped staging memory.
+    /// </summary>
+    private static unsafe void StreamFactorSlice(VulkanStagingBuffer staging, VulkanDevice.Buffer dst, nint src, LoraWeightDType dtype, int srcRows, int srcRowElems, int rowStart, int colStart, int colCount,
+        float scale, FactorFormat format, int dstRows = -1)
+    {
+        if (dstRows < 0) dstRows = srcRows;
+        if (rowStart < 0 || rowStart + dstRows > srcRows || colStart < 0 || colStart + colCount > srcRowElems)
+            throw new ArgumentOutOfRangeException(nameof(rowStart), $"LoRA factor slice rows [{rowStart}, {rowStart + dstRows}) x cols [{colStart}, {colStart + colCount}) is outside the {srcRows} x {srcRowElems} source.");
+        int eb = format == FactorFormat.F32 ? sizeof(float) : sizeof(ushort);
+        long srcRowBytes = dtype switch
+        {
+            LoraWeightDType.F32 => (long)srcRowElems * sizeof(float),
+            LoraWeightDType.F16 or LoraWeightDType.BF16 => (long)srcRowElems * sizeof(ushort),
+            LoraWeightDType.Q8_0 => (long)(srcRowElems / 32) * LoraAdapter.Q8_0BlockBytes,
+            _ => throw new NotSupportedException($"LoRA weight dtype {dtype} is not supported by VulkanLoraAdapter upload."),
+        };
+        float[] row = ArrayPool<float>.Shared.Rent(srcRowElems);
+        try
+        {
+            staging.UploadRows(dstRows, (long)colCount * eb, dst, 0, (chunk, firstRow, count) =>
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    long g = rowStart + firstRow + i;
+                    DequantAndScale((void*)(src + (nint)(g * srcRowBytes)), dtype, srcRowElems, 1, scale, row.AsSpan(0, srcRowElems));
+                    NarrowInto(row.AsSpan(colStart, colCount), format, (byte*)chunk + (long)i * colCount * eb);
+                }
+            });
+        }
+        finally { ArrayPool<float>.Shared.Return(row); }
     }
 
     /// <summary>
