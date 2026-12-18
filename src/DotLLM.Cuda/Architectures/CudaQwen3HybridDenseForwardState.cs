@@ -203,6 +203,7 @@ internal sealed unsafe class CudaQwen3HybridDenseForwardState : IDisposable
 
         int cap = RoundUpCapacity(seqLen);
         FreeSequenceBuffers();
+        _currentSeqLen = 0;   // an allocation below may be refused (#2351): never claim a capacity whose buffers are already freed
 
         HiddenState = AllocDevice((long)cap * _hiddenSize * sizeof(float));
         Residual = AllocDevice((long)cap * _hiddenSize * sizeof(float));
