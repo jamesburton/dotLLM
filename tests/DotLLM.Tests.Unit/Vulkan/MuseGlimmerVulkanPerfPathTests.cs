@@ -63,7 +63,7 @@ public sealed class MuseGlimmerVulkanPerfPathTests : IDisposable
     /// attention (q/k/v/gate) and FFN gate/up groups read an F16-output RMSNorm (their k is the fixture's hidden 256, so the test lowers
     /// the model's minimum-K hook to reach them; the down projection is at the production threshold). Against the F32
     /// path of the same model the logits must move (the activation is rounded to F16 once, so they cannot be bit-identical: a bit-identical
-    /// result means the path did not run) and must stay within 2 % of the logit range. A wrong half order, a wrong element count or a wrong
+    /// result means the path did not run) and must stay within 1e-5 of the logit range (Strix: 8e-7). A wrong half order, a wrong element count or a wrong
     /// input buffer moves them by O(1).
     /// </summary>
     [SkippableFact]
@@ -106,7 +106,7 @@ public sealed class MuseGlimmerVulkanPerfPathTests : IDisposable
     /// <summary>
     /// Lever 3 (opt-in): at 384 prefill rows every Q4_K projection runs on the int8-coopmat GEMM over Q8_1 activations (8 per layer:
     /// q/k/v/gate, o, gate/up, down). Against the F16-staged path the logits must move (int8 rounding; bit-identical means it did not run)
-    /// and stay within a small part of the logit range.
+    /// and stay within 1e-3 of the logit range (Strix: 1.1e-4).
     /// </summary>
     [SkippableFact]
     public void Int8CoopmatPrefill_Runs_AndStaysWithinQ8_1RoundingOfTheF16Path()
@@ -135,7 +135,48 @@ public sealed class MuseGlimmerVulkanPerfPathTests : IDisposable
             _output.WriteLine($"logit range {range:F4}, max |int8 - F16| {maxAbs:E3} ({maxAbs / range:E3} of range)");
             Assert.True(range > 0.5, $"logit range {range} too small");
             Assert.True(maxAbs > 0, "bit-identical: the int8 path did not run");
-            Assert.True(maxAbs < 2e-2 * range, $"int8 prefill differs from the F16 path by {maxAbs:E3} ({maxAbs / range:P2} of the logit range)");
+            Assert.True(maxAbs < 1e-3 * range, $"int8 prefill differs from the F16 path by {maxAbs:E3} ({maxAbs / range:P2} of the logit range)");
+        }
+    }
+
+    /// <summary>
+    /// Runtime LoRA on the int8 prefill: with an adapter on every site, the int8 path must fire (the F16 paths refuse LoRA, this one does not)
+    /// and match the same adapter on the F32-activation path; a dropped site would move the logits by far more than the int8 rounding.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("q_proj")]
+    [InlineData("attn_gate")]
+    [InlineData("o_proj")]
+    [InlineData("up_proj")]
+    [InlineData("down_proj")]
+    public void Int8CoopmatPrefill_AppliesLora(string site)
+    {
+        string? old = Environment.GetEnvironmentVariable(VulkanTransformerModel.Q4KPrefillQ8_1EnvVar);
+        Environment.SetEnvironmentVariable(VulkanTransformerModel.Q4KPrefillQ8_1EnvVar, "1");
+        VulkanTransformerModel model; GgufFile gguf;
+        try { (model, gguf) = Load(); } finally { Environment.SetEnvironmentVariable(VulkanTransformerModel.Q4KPrefillQ8_1EnvVar, old); }
+        using (gguf) using (model)
+        {
+            Skip.IfNot(model.Q4KPrefillQ8_1, "int8-coopmat Q4_K GEMM unavailable on this device.");
+            var cfg = new MuseGlimmerGgufTests.Cfg { Hidden = 256, Heads = 2, KvHeads = 1, HeadDim = 128, Ffn = 6144 };
+            using var ad = MuseGlimmerLoraKit.BuildAdapter(MuseGlimmerLoraKit.MakeFactors(cfg, [site], Enumerable.Range(0, Layers), seed: 11), cfg);
+            int[] toks = Tokens(384, 7);
+            int[] pos = Enumerable.Range(0, toks.Length).ToArray();
+            float[] Run(bool int8, bool lora)
+            {
+                model.Q4KPrefillQ8_1 = int8;
+                using ITensor l = model.Forward(toks, pos, -1, null, lora ? ad : null);
+                return Last(l);
+            }
+            double Dist(float[] a, float[] b) => a.Zip(b, (x, y) => (double)Math.Abs(x - y)).Max();
+            float[] reference = Run(false, true);
+            Assert.Equal(0, model.Q4KCm1DispatchCount);
+            float[] int8Lora = Run(true, true);
+            Assert.Equal(8L * Layers, model.Q4KCm1DispatchCount);
+            double match = Dist(int8Lora, reference), drop = Dist(Run(true, false), reference);
+            _output.WriteLine($"{site}: |int8 - F32 path| = {match:E3}, adapter dropped = {drop:E3}");
+            Assert.True(drop > 1e-2, $"{site}: the fixture cannot see the adapter ({drop:E3})");
+            Assert.True(match < 0.1 * drop, $"{site}: int8 path with LoRA differs by {match:E3}; dropping the adapter moves {drop:E3}");
         }
     }
 

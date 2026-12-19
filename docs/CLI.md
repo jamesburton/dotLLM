@@ -1449,6 +1449,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_VK_Q4_GEMM_SMALL` | DOTLLM_VK_Q4_GEMM_SMALL=0 keeps every shape on the 128x128 tile (A/B). | `MatMulQ4_0GemmCoopmatKernel.cs` |
 | `DOTLLM_VK_Q4_K_GEMM_LEGACY` | Environment variable that disables this kernel so the tiled F32 GEMM is used (A/B). | `MatMulQ4KGemmCoopmatKernel.cs` |
 | `DOTLLM_VK_Q4_K_GEMV_LEGACY` | Environment variable that selects the block-per-lane GEMV instead of the coalesced one (A/B). | `MatMulQ4KGemvF32Kernel.cs` |
+| `DOTLLM_VK_Q4_K_PREFILL_Q8_1` | #2425 lever 3, opt-in: 1 = Q4_K prefill quantises its activations to Q8_1 and runs the 128 x 128-tile int8-coopmat GEMM. | `VulkanTransformerModel.cs` |
 | `DOTLLM_VK_Q5_0_GEMM_LEGACY` | Environment variable that disables this kernel so the tiled F32 GEMM is used (A/B). | `MatMulQ5_0GemmCoopmatKernel.cs` |
 | `DOTLLM_VK_Q5_0_GEMV_LEGACY` | Environment variable that selects the block-per-lane GEMV instead of the coalesced one (A/B). | `MatMulQ5_0GemvF32Kernel.cs` |
 | `DOTLLM_VK_Q5_1_FAST` | DOTLLM_VK_Q5_1_FAST=0 keeps dense Q5_1 on the #1600 F32-in GEMV / GEMM (A/B against the #1613 MMVQ / MMQ / coopmat arms). | `VulkanTransformerModel.cs` |

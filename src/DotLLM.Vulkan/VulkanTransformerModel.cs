@@ -3344,7 +3344,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             model._matmulQ5_0GemmCoopmat = MatMulQ5_0GemmCoopmatKernel.Create(device, spvDir);
         if (Environment.GetEnvironmentVariable(Q4KPrefillQ8_1EnvVar) == "1" && model._quantizeQ8_1Rows is not null)
         {
-            model._matmulQ4KMmqCm1 = MatMulMmqCm1Kernel.TryCreateQ4KTileVariant(device, spvDir, tileM: 128, tileN: 128, threads512: true);
+            model._matmulQ4KMmqCm1 = MatMulMmqCm1Kernel.TryCreateQ4KLargeTile(device, spvDir);
             model.Q4KPrefillQ8_1 = model._matmulQ4KMmqCm1 is not null;
             if (!model.Q4KPrefillQ8_1) Console.Error.WriteLine($"[vulkan] {Q4KPrefillQ8_1EnvVar}=1 ignored: the int8-coopmat Q4_K GEMM is not available on this device.");
         }

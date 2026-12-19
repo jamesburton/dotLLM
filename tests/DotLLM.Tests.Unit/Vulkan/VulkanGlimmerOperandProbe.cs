@@ -34,9 +34,7 @@ public sealed class VulkanGlimmerOperandProbe
         using var quant = QuantizeQ8_1RowsKernel.TryCreate(device, spvDir);
         _out.WriteLine($"cm1 available: {cm1 is not null}, quantize available: {quant is not null}");
         var cmTiles = new List<(string Tag, MatMulMmqCm1Kernel K)>();
-        foreach (var (tm, tn, t512) in new[] { (64, 128, false), (128, 64, false), (128, 128, false), (128, 128, true) })
-            if (MatMulMmqCm1Kernel.TryCreateQ4KTileVariant(device, spvDir, tm, tn, t512) is { } kv)
-                cmTiles.Add(($"cm1 {tm}x{tn}{(t512 ? "t512" : "")}", kv));
+        if (MatMulMmqCm1Kernel.TryCreateQ4KLargeTile(device, spvDir) is { } largeTile) cmTiles.Add(("cm1 128x128", largeTile));
         using var cmTilesDispose = new DisposeAll(cmTiles.Select(t => (IDisposable)t.K));
 
         int[] ns = Environment.GetEnvironmentVariable("DOTLLM_GLIMMER_PROBE_N") is { Length: > 0 } nv

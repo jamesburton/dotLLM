@@ -229,13 +229,15 @@ public sealed class MatMulMmqCm1Kernel : IDisposable
     public int MTiles(int m) => (m + _tileM - 1) / _tileM;
 
     /// <summary>
-    /// #2425 lever-3 tile sweep: the dense Q4_K kernel compiled with a <paramref name="tileM"/> x <paramref name="tileN"/> tile
-    /// (<c>matmul_q4_k_mmq_cm1_{M}x{N}[_t512].spv</c>). Null when the device or shader is unavailable. Probe-only.
+    /// The dense Q4_K kernel with 128 x 128 tiles and 512 invocations (<c>matmul_q4_k_mmq_cm1_128x128_t512.spv</c>, #2425): at Muse Glimmer's
+    /// shapes and 512 rows 15.6-17.1 TFLOPS on the 8060S, against 8.1-9.1 for the 64 x 64 tile and 12.2-14.7 for the F16-activation coopmat
+    /// GEMM. Null when the device or the shader is unavailable.
     /// </summary>
-    internal static MatMulMmqCm1Kernel? TryCreateQ4KTileVariant(VulkanDevice device, string spvDir, int tileM, int tileN, bool threads512 = false)
+    internal static MatMulMmqCm1Kernel? TryCreateQ4KLargeTile(VulkanDevice device, string spvDir)
     {
+        const int LargeTile = 128;
         if (!IsSupportedOn(device, spvDir, QuantizationType.Q4_K) || !LayoutValidated(device, spvDir)) return null;
-        string path = Path.Combine(spvDir, $"matmul_q4_k_mmq_cm1_{tileM}x{tileN}{(threads512 ? "_t512" : "")}.spv");
+        string path = Path.Combine(spvDir, "matmul_q4_k_mmq_cm1_128x128_t512.spv");
         if (!File.Exists(path)) return null;
         var module = VulkanModule.LoadFromFile(device, path);
         ComputePipeline pipeline;
@@ -251,7 +253,7 @@ public sealed class MatMulMmqCm1Kernel : IDisposable
             throw;
         }
         nint pool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: 4);
-        return new MatMulMmqCm1Kernel(device, module, pipeline, pool, QuantizationType.Q4_K, grouped: false, tileN, tileM: tileM);
+        return new MatMulMmqCm1Kernel(device, module, pipeline, pool, QuantizationType.Q4_K, grouped: false, LargeTile, tileM: LargeTile);
     }
 
     internal void InvalidateDescriptorCache() => _descriptorCache.Reset();

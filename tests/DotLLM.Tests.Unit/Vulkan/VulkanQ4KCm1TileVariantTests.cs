@@ -6,31 +6,27 @@ using Xunit;
 namespace DotLLM.Tests.Unit.Vulkan;
 
 /// <summary>
-/// #2425 lever-3 tile sweep: every dense Q4_K int8-coopmat tile variant must reproduce the default 64 x 64 kernel (same integer
+/// #2425 lever 3: the dense Q4_K int8-coopmat kernel with 128 x 128 tiles must reproduce the default 64 x 64 kernel (same integer
 /// dot products per 32-element block, same per-block float combine; only the tiling differs) on random Q4_K weights and Q8_1 rows,
-/// with m and n not multiples of any tile, so the timings the probe reports are for a correct kernel.
+/// with m and n not multiples of any tile.
 /// </summary>
 [Trait("Category", "GPU")]
 [Collection("VulkanKernels")]
 public sealed class VulkanQ4KCm1TileVariantTests
 {
-    [SkippableTheory]
-    [InlineData(64, 128, false)]
-    [InlineData(128, 64, false)]
-    [InlineData(128, 128, false)]
-    [InlineData(128, 128, true)]
-    public void Variant_MatchesDefaultTile(int tileM, int tileN, bool t512)
+    [SkippableFact]
+    public void LargeTile_MatchesDefaultTile()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var device = VulkanDevice.Create();
         using var baseK = MatMulMmqCm1Kernel.TryCreate(device, spvDir, QuantizationType.Q4_K);
         Skip.If(baseK is null, "int8 coopmat unavailable");
-        using var v = MatMulMmqCm1Kernel.TryCreateQ4KTileVariant(device, spvDir, tileM, tileN, t512)
+        using var v = MatMulMmqCm1Kernel.TryCreateQ4KLargeTile(device, spvDir)
             ?? throw new Xunit.Sdk.XunitException("variant spv missing");
         using var quant = QuantizeQ8_1RowsKernel.TryCreate(device, spvDir) ?? throw new Xunit.Sdk.XunitException("quantize missing");
 
         const int m = 333, k = 1536, n = 201;
-        var rng = new Random(0x2425 + tileM + tileN);
+        var rng = new Random(0x2425);
         byte[] w = new byte[m * (k / 256) * 144];
         rng.NextBytes(w);
         for (int b = 0; b < w.Length / 144; b++)
@@ -65,6 +61,6 @@ public sealed class VulkanQ4KCm1TileVariantTests
         for (int i = 0; i < a.Length; i++) { ss += (double)a[i] * a[i]; maxDiff = Math.Max(maxDiff, Math.Abs(a[i] - b1[i])); }
         double rms = Math.Sqrt(ss / a.Length);
         Assert.True(rms > 1e-3, $"rms {rms}");
-        Assert.True(maxDiff <= 1e-5 * rms, $"{tileM}x{tileN}{(t512 ? "t512" : "")}: max |diff| {maxDiff:E3}, rms {rms:E3}");
+        Assert.True(maxDiff <= 1e-5 * rms, $"max |diff| {maxDiff:E3}, rms {rms:E3}");
     }
 }
