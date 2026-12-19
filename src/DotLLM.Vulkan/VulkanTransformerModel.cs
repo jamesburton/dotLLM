@@ -1099,7 +1099,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     // Device-resident Q8_0 token-embedding gather (issue #352). Non-null only when
     // VulkanWeights kept the embedding table in its raw Q8_0 layout instead of
     // widening it to F32; null => the legacy vkCmdCopyBuffer F32 row gather.
-    private readonly Q8_0EmbedGatherF32Kernel? _embedGatherQ8;
+    private readonly EmbedGatherF32Kernel? _embedGatherQ8;   // packed-table gather (Q8_0 #352; Q4_K/Q6_K/Q5_0/... #2410): the table is never widened
     // Unit-gamma (all-ones) [maxHeadDim] vector for Gemma-4's weight-less V-norm
     // (per-kv-head RMSNorm with no scale). Lazily allocated on first use.
     private VulkanDevice.Buffer? _gemma4OnesVec;
@@ -2311,7 +2311,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         VulkanSplitKvAttentionKernel? splitKvAttention,
         SwiGluF32Kernel swiglu, GeGluTanhF32Kernel? geglu, ReLU2GluF32Kernel? relu2glu,
         ScaleInplaceF32Kernel? embedScale,
-        Q8_0EmbedGatherF32Kernel? embedGatherQ8,
+        EmbedGatherF32Kernel? embedGatherQ8,
         AddKernel add,
         BiasAddF32Kernel biasAdd,
         AttentionMlaF32Kernel? mlaAttention, RopeMlaF32Kernel? mlaRope, MlaKvSplitF32Kernel? mlaKvSplit,
@@ -3100,9 +3100,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         // Device-resident Q8_0 embedding gather (issue #352) — created only when
         // the upload actually kept the table quantized, so a model whose embed
         // was widened (or stubbed for a pipeline stage) keeps the F32 copy path.
-        Q8_0EmbedGatherF32Kernel? embedGatherQ8 =
-            weights.TokenEmbedDeviceQuantType == QuantizationType.Q8_0
-                ? Q8_0EmbedGatherF32Kernel.Create(device, spvDir)
+        EmbedGatherF32Kernel? embedGatherQ8 =
+            weights.TokenEmbedDeviceQuantType != QuantizationType.F32
+                ? EmbedGatherF32Kernel.Create(device, spvDir, weights.TokenEmbedDeviceQuantType)
                 : null;
         var add = AddKernel.Create(device, spvDir);
         var biasAdd = BiasAddF32Kernel.Create(device, spvDir);

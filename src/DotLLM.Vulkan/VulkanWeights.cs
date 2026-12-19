@@ -719,7 +719,7 @@ internal sealed class VulkanWeights : IDisposable
         }
         else
         {
-            if (!KeepEmbedQ8_0OnDevice(weights.TokenEmbedQuantType, weights.HiddenSize, spvDir)
+            if (!KeepEmbedPackedOnDevice(weights.TokenEmbedQuantType, weights.HiddenSize, spvDir)
                 && VulkanChunkedRowTable.NeedsChunking(device, weights.VocabSize, (long)weights.HiddenSize * sizeof(float)))
             {
                 // #778: widened table over maxStorageBufferRange -> row chunks (CPU-widened per chunk).
@@ -1092,6 +1092,11 @@ internal sealed class VulkanWeights : IDisposable
     /// different capability from having a dense matmul kernel for it. Adding a
     /// type here without its gather shader silently corrupts every embedding row.
     /// </remarks>
+    internal static bool KeepEmbedPackedOnDevice(QuantizationType qt, int hiddenSize, string? spvDir)
+        => KeepEmbedQ8_0OnDevice(qt, hiddenSize, spvDir)
+           || (qt != QuantizationType.Q8_0 && Kernels.EmbedGatherF32Kernel.IsSupported(qt, hiddenSize, spvDir));
+
+    /// <summary>Q8_0-only predicate (#352); <see cref="KeepEmbedPackedOnDevice"/> is the one the upload uses.</summary>
     internal static bool KeepEmbedQ8_0OnDevice(QuantizationType qt, int hiddenSize, string? spvDir)
         => qt == QuantizationType.Q8_0
            && (hiddenSize % 32) == 0
@@ -1153,9 +1158,11 @@ internal sealed class VulkanWeights : IDisposable
         long fpBytes = elems * sizeof(float);
 
         // Device-resident Q8_0 table (issue #352) — no widening at all.
-        if (KeepEmbedQ8_0OnDevice(qt, hidden, spvDir))
+        if (KeepEmbedPackedOnDevice(qt, hidden, spvDir))
         {
-            deviceQt = QuantizationType.Q8_0;
+            // Q8_0 (#352) and every other format with a gather shader (Q4_K/Q6_K/Q5_0/...; Muse Glimmer's Q4_K table was a
+            // 4.96 GiB F32 expansion, #2410): the packed bytes are the device image, nothing is widened.
+            deviceQt = qt;
             long q8Bytes = Dequantize.RowByteSize(hidden, qt) * vocab;
             bool importedQ8 = TryZeroCopyImport(device, weights.TokenEmbedWeight, q8Bytes, out var q8Buf);
             if (!importedQ8)
@@ -1164,13 +1171,13 @@ internal sealed class VulkanWeights : IDisposable
                 // ≡ 2 (mod 4) — round up like every packed staging upload (#361).
                 q8Buf = AllocateAndUploadPacked(device, staging, weights.TokenEmbedWeight, q8Bytes);
             }
-            LastTokenEmbedDequantPath = importedQ8 ? "resident-q8_0-imported" : "resident-q8_0";
+            LastTokenEmbedDequantPath = (importedQ8 ? "resident-" + qt.ToString().ToLowerInvariant() + "-imported" : "resident-" + qt.ToString().ToLowerInvariant());
             uploadedBytes = q8Bytes;
             // #352 hand-off to #344: the widening paths below report via UploadMatrix, so
             // without this the one tensor the residency report exists to track would vanish
             // from it exactly when it stopped widening — reading as "not uploaded" rather
             // than "kept packed". Packed == uploaded here, which is the whole point.
-            _residencyReport.Add("token_embd.weight", qt, QuantizationType.Q8_0, q8Bytes, q8Bytes);
+            _residencyReport.Add("token_embd.weight", qt, qt, q8Bytes, q8Bytes);
             return q8Buf!;
         }
 
