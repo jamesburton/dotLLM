@@ -2775,7 +2775,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             // Q4_K MMVQ (issue #52) reuses quantizeQ8_1; it is an independent
             // weight-format path, so a missing Q4_K SPV must not disable Q8_0
             // MMVQ (and vice versa).
-            matmulQ4KMmvq = kQuantMmvq ? MatMulQ4KMmvqKernel.TryCreate(device, spvDir) : null;
+            matmulQ4KMmvq = UseQ4KMmvq(device) ? MatMulQ4KMmvqKernel.TryCreate(device, spvDir) : null;
             // Q6_K / Q5_K MMVQ (issue #338), Q2_K / Q3_K MMVQ (issue #339) — same
             // independent-path policy.
             matmulQ6KMmvq = kQuantMmvq ? MatMulQ6KMmvqKernel.TryCreate(device, spvDir) : null;
@@ -3612,6 +3612,21 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// </summary>
     internal static bool UseKQuantMmvq(VulkanDevice device) =>
         ResolveKQuantMmvq(device.VendorId, Environment.GetEnvironmentVariable(KQuantMmvqEnvVar));
+
+    /// <summary>
+    /// Whether Q4_K decode takes its dp4a MMVQ kernel. As <see cref="UseKQuantMmvq"/>, except that on AMD the 16-weights-per-lane shader
+    /// (#2425, <see cref="MatMulQ4KMmvqKernel.SixteenPerLaneEnvVar"/>) beats the F32-in GEMV that beat the 8-per-lane one (#801), so
+    /// Q4_K is wired there whenever that shader is selected. <c>DOTLLM_VULKAN_KQUANT_MMVQ=0</c> still turns it off.
+    /// </summary>
+    internal static bool UseQ4KMmvq(VulkanDevice device) =>
+        ResolveQ4KMmvq(device.VendorId, Environment.GetEnvironmentVariable(KQuantMmvqEnvVar),
+            Environment.GetEnvironmentVariable(MatMulQ4KMmvqKernel.SixteenPerLaneEnvVar));
+
+    /// <summary>Pure form of <see cref="UseQ4KMmvq"/>.</summary>
+    internal static bool ResolveQ4KMmvq(uint vendorId, string? kQuantMmvqEnv, string? k16Env) =>
+        kQuantMmvqEnv != "0"
+        && (ResolveKQuantMmvq(vendorId, kQuantMmvqEnv)
+            || vendorId == AmdVendorId && MatMulQ4KMmvqKernel.ResolveSixteenPerLane(vendorId, k16Env));
 
     /// <summary>Pure form of <see cref="UseKQuantMmvq"/> (vendor id + raw env value) so the policy table is testable without a device.</summary>
     internal static bool ResolveKQuantMmvq(uint vendorId, string? envValue) =>

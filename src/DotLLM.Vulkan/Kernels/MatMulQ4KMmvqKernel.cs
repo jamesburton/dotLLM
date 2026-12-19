@@ -68,16 +68,19 @@ public sealed class MatMulQ4KMmvqKernel : IDisposable
     /// falls back to <see cref="MatMulQ4KGemvF32Kernel"/> in either case.
     /// </summary>
     public static MatMulQ4KMmvqKernel? TryCreate(VulkanDevice device, string spvDir)
-        => TryCreate(device, spvDir, sixteenPerLane: Environment.GetEnvironmentVariable(SixteenPerLaneEnvVar) is { } v ? v == "1" : DefaultSixteenPerLane);
+        => TryCreate(device, spvDir, ResolveSixteenPerLane(device.VendorId, Environment.GetEnvironmentVariable(SixteenPerLaneEnvVar)));
 
     /// <summary>
-    /// #2425 D3: selects <c>matmul_q4_k_mmvq_k16.spv</c> (16 weights per lane, four loads per 16 weights) over the 8-per-lane layout.
-    /// <c>1</c> = on, <c>0</c> = off; unset = <see cref="DefaultSixteenPerLane"/>.
+    /// #2425 D3: selects <c>matmul_q4_k_mmvq_k16.spv</c> (16 weights per lane, four 16-byte loads per 16 weights) over the 8-per-lane
+    /// layout: <c>1</c> = on, <c>0</c> = off, unset = on for AMD (the only vendor it was measured on).
     /// </summary>
     public const string SixteenPerLaneEnvVar = "DOTLLM_VULKAN_Q4K_MMVQ_K16";
 
-    /// <summary>Default for <see cref="SixteenPerLaneEnvVar"/> when unset.</summary>
-    internal const bool DefaultSixteenPerLane = false;
+    private const uint AmdVendorId = 0x1002;
+
+    /// <summary>Pure policy behind <see cref="SixteenPerLaneEnvVar"/> (vendor id + raw env value).</summary>
+    internal static bool ResolveSixteenPerLane(uint vendorId, string? envValue) =>
+        envValue switch { "1" => true, "0" => false, _ => vendorId == AmdVendorId };
 
     /// <summary>True when this instance runs the 16-weights-per-lane shader (#2425).</summary>
     public bool SixteenPerLane { get; private init; }

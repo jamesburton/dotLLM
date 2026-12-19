@@ -26,6 +26,18 @@ public sealed class VulkanKQuantDecodeKernelSelectionTests(Q4KModelFixture fixtu
     public void Policy_Table(uint vendor, string? env, bool expected) =>
         Assert.Equal(expected, VulkanTransformerModel.ResolveKQuantMmvq(vendor, env));
 
+    /// <summary>#2425: Q4_K alone returns to MMVQ on AMD, and only through the 16-weights-per-lane shader; Q5_K/Q6_K keep the #801 policy above.</summary>
+    [Theory]
+    [InlineData(0x1002u, null, null, true)]     // AMD default: k16 MMVQ
+    [InlineData(0x1002u, null, "0", false)]     // k16 off: back to the F32-in GEMV, never the slow 8-per-lane MMVQ
+    [InlineData(0x1002u, "0", null, false)]     // K-quant MMVQ off wins
+    [InlineData(0x1002u, "0", "1", false)]
+    [InlineData(0x1002u, "1", "0", true)]       // forced on with the 8-per-lane shader (A/B arm)
+    [InlineData(0x10DEu, null, null, true)]     // other vendors: unchanged
+    [InlineData(0x10DEu, "0", null, false)]
+    public void Q4K_Policy_Table(uint vendor, string? kQuant, string? k16, bool expected) =>
+        Assert.Equal(expected, VulkanTransformerModel.ResolveQ4KMmvq(vendor, kQuant, k16));
+
     [SkippableFact]
     public void Model_WiresKQuantMmvq_PerPolicy()
     {
@@ -33,7 +45,7 @@ public sealed class VulkanKQuantDecodeKernelSelectionTests(Q4KModelFixture fixtu
         Skip.IfNot(intDot, "No integer-dot-product: MMVQ is never wired, so the default and override arms collapse.");
 
         bool defaultActive = BuildAndProbe(spvDir, env: null, out _);
-        Assert.Equal(VulkanTransformerModel.ResolveKQuantMmvq(vendor, null), defaultActive);
+        Assert.Equal(VulkanTransformerModel.ResolveQ4KMmvq(vendor, null, null), defaultActive);   // the fixture has Q4_K matrices
         Assert.True(BuildAndProbe(spvDir, env: "1", out _), "=1 must wire the K-quant MMVQ kernels.");
         Assert.False(BuildAndProbe(spvDir, env: "0", out _), "=0 must leave only the F32-in GEMVs.");
     }
