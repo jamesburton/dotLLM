@@ -54,6 +54,8 @@ public sealed class MuseGlimmerDFlashTests : IDisposable
         Assert.False(attachable.HasDFlashDrafter);
         attachable.AttachDFlashDrafter(WriteDrafter(0xBEEF, MuseDims()));
         Assert.True(attachable.HasDFlashDrafter);
+        // A block drafter is tried first by the engine's gate: the size prior (scratch bytes of a mapped 15 GiB file) would start the first request on plain decode.
+        Assert.Equal(long.MaxValue, opened.Model.MtpGatePriorBytes);
         Assert.Throws<InvalidOperationException>(() => attachable.AttachDFlashDrafter(WriteDrafter(0xBEEF, MuseDims())));
     }
 
