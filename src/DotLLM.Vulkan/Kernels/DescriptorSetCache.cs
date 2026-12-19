@@ -26,10 +26,8 @@ namespace DotLLM.Vulkan.Kernels;
 /// <c>Capacity = 256</c> we comfortably cover SmolLM-135M's 211 matmul
 /// descriptor variants per forward and still fit larger models; the
 /// linear scan cost is trivial compared to a single
-/// <c>vkAllocateDescriptorSets</c> round-trip. On overflow the cache
-/// resets its own backing pool and drops every entry — this is a slow
-/// path that only hits when a caller runs more than <c>Capacity</c>
-/// distinct buffer tuples per kernel.
+/// <c>vkAllocateDescriptorSets</c> round-trip. A cache that needs more than <c>Capacity</c> distinct tuples chains an
+/// overflow pool (#2143); only <see cref="Reset"/> frees sets.
 /// </para>
 /// <para>
 /// Raw handles are only a safe key while the buffer lives: drivers recycle <c>VkBuffer</c>
@@ -49,7 +47,7 @@ internal sealed class DescriptorSetCache
     /// (vkResetDescriptorPool) which freed descriptor sets still referenced by already-recorded
     /// dispatches — silent cross-layer corruption that a pipeline barrier could not fix (only a full
     /// submit between layers, which drains the queue). Keeping the two equal makes overflow unreachable
-    /// until a model genuinely needs more sets than the pool holds, at which point GetOrCreate fails loudly.
+    /// until a caller genuinely needs more sets than the pool holds; since #2143 the cache then chains an overflow pool and grows (never resets mid-pass).
     /// </summary>
     internal const int Capacity = (int)KernelSupport.DefaultMaxSetsPerPool;
 
@@ -67,14 +65,21 @@ internal sealed class DescriptorSetCache
     // Parallel arrays indexed by slot. _keys[i] holds MaxBuffersPerSet nints;
     // unused trailing slots are zero. _sets[i] is the descriptor set handle
     // populated for that key; 0 means empty.
-    private readonly nint[] _keys;
-    private readonly nint[] _sets;
+    private nint[] _keys;
+    private nint[] _sets;
     private int _count;
+
+    // Growth (#2143): the kernel's own pool holds Capacity sets. A caller that needs more distinct tuples in one forward (a LoRA adapter with thousands of
+    // routed-expert sites: one tuple per (layer, expert, projection)) used to throw MID-COMMAND-BUFFER. Allocating more sets never invalidates the ones
+    // already recorded, so the cache now chains overflow pools (device-owned, destroyed with the device) and grows its slot arrays; only Reset frees.
+    private readonly List<nint> _overflowPools = new();
+    private int _poolIndex;          // 0 = the kernel's pool, i = _overflowPools[i - 1]
+    private int _allocatedInPool;    // sets allocated from the current pool since the last Reset
 
     // Descriptor sets whose entries were evicted because one of their buffers was destroyed
     // (issue #467). Still allocated from _pool, so they are rewritten on the next miss rather
     // than allocating afresh — without reuse, per-request KV caches would exhaust the pool.
-    private readonly nint[] _freeSets;
+    private nint[] _freeSets;
     private int _freeCount;
 
     // The device's BufferDestroyEpoch this cache has evicted up to; see EvictDestroyed.
@@ -121,6 +126,36 @@ internal sealed class DescriptorSetCache
     /// <summary>Live entries. Exposed for tests.</summary>
     internal int Count => _count;
 
+    /// <summary>Overflow pools chained beyond the kernel's own (test hook, #2143).</summary>
+    internal int OverflowPoolCount => _overflowPools.Count;
+
+    /// <summary>
+    /// Allocates one set, moving to the next pool when the current one holds <see cref="Capacity"/> (every pool here is created with that many sets).
+    /// Never frees or resets anything, so it is safe mid-recording.
+    /// </summary>
+    private nint AllocateSet()
+    {
+        if (_allocatedInPool >= Capacity)
+        {
+            _poolIndex++;
+            if (_poolIndex > _overflowPools.Count)
+                _overflowPools.Add(_device.CreateOverflowDescriptorPool((uint)_buffersPerSet));
+            _allocatedInPool = 0;
+        }
+        nint pool = _poolIndex == 0 ? _pool : _overflowPools[_poolIndex - 1];
+        nint set = KernelSupport.AllocateDescriptorSet(_device, pool, _setLayout);
+        _allocatedInPool++;
+        return set;
+    }
+
+    private void GrowSlots()
+    {
+        int n = _sets.Length * 2;
+        Array.Resize(ref _keys, n * MaxBuffersPerSet);
+        Array.Resize(ref _sets, n);
+        Array.Resize(ref _freeSets, n);
+    }
+
     /// <summary>
     /// Returns a populated descriptor set for <paramref name="buffers"/> —
     /// allocates + writes one on first call, reuses it thereafter. The
@@ -153,23 +188,13 @@ internal sealed class DescriptorSetCache
                 return _sets[i];
         }
 
-        // Miss — write + insert, reusing an evicted set when there is one. Overflow is NOT recoverable mid-pass:
-        // resetting the pool here would free sets still referenced by dispatches
-        // already recorded in the open command buffer (silent corruption). Since
-        // Capacity == the pool's maxSets, reaching here means the model needs more
-        // concurrent descriptor sets than the pool holds — fail loudly so the pool
-        // size can be raised, rather than corrupting the forward.
-        if (_count >= Capacity)
-        {
-            throw new InvalidOperationException(
-                $"DescriptorSetCache overflow: more than Capacity={Capacity} distinct buffer tuples " +
-                $"(buffersPerSet={_buffersPerSet}) for one kernel in a single forward. Increase " +
-                $"{nameof(KernelSupport)}.{nameof(KernelSupport.DefaultMaxSetsPerPool)} (and this Capacity, kept equal to it).");
-        }
+        // Miss — write + insert, reusing an evicted set when there is one. Resetting a pool here would free sets still referenced by dispatches already
+        // recorded in the open command buffer (silent corruption), so a full cache GROWS instead (#2143): more slots, and sets from a chained overflow pool.
+        if (_count >= _sets.Length) GrowSlots();
 
         nint set = _freeCount > 0
             ? _freeSets[--_freeCount]
-            : KernelSupport.AllocateDescriptorSet(_device, _pool, _setLayout);
+            : AllocateSet();
         KernelSupport.WriteBufferBindings(_device, set, buffers, tailCount: _tailCount, tailFirstBinding: _tailFirstBinding);
         _device.RecordBuffersBound(buffers);
 
@@ -217,7 +242,7 @@ internal sealed class DescriptorSetCache
         nint set;
         if (_rangedFree.Count > 0) { set = _rangedFree[^1]; _rangedFree.RemoveAt(_rangedFree.Count - 1); }
         else if (_freeCount > 0) set = _freeSets[--_freeCount];
-        else set = KernelSupport.AllocateDescriptorSet(_device, _pool, _setLayout);
+        else set = AllocateSet();
         KernelSupport.WriteBufferBindings(_device, set, buffers, offsets);
         _device.RecordBuffersBound(buffers);
         _ranged[key] = set;
@@ -240,6 +265,9 @@ internal sealed class DescriptorSetCache
         {
             VulkanApi.vkResetDescriptorPool(_device.Handle, _pool, 0)
                 .ThrowOnError("vkResetDescriptorPool DescriptorSetCache");
+            foreach (nint extra in _overflowPools)   // kept for reuse; destroyed with the device
+                VulkanApi.vkResetDescriptorPool(_device.Handle, extra, 0)
+                    .ThrowOnError("vkResetDescriptorPool DescriptorSetCache overflow");
         }
         finally
         {
@@ -249,6 +277,8 @@ internal sealed class DescriptorSetCache
         Array.Clear(_sets);
         _count = 0;
         _freeCount = 0;
+        _poolIndex = 0;
+        _allocatedInPool = 0;
         _ranged.Clear();
         _rangedFree.Clear();
         _seenDestroyEpoch = _device.BufferDestroyEpoch;
