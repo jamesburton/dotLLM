@@ -186,6 +186,18 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
     /// <summary>Diagnostic seam (#2181): receives (slot, selected experts [T * K], their final routing weights [T * K]) after each routing step, so a backend's forward can be replayed with the CPU's exact selections.</summary>
     internal Action<int, int[], float[]>? RouteWeightTrace { get; set; }
 
+    /// <summary>Diagnostic seam (#2181): given (slot, rows of this call) returns the experts [rows * K] and routing weights [rows * K] to use instead of the CPU router's, so an F16-rounded CPU run can be held to the F32 CPU run's selections.</summary>
+    internal Func<int, int, (int[] Sel, float[] Weights)?>? ForcedRoute { get; set; }
+
+    /// <summary>Diagnostic seam (#2181): rounds every layer output to F16 (what the CUDA host stores), measuring how far the CPU itself moves under F16 activation storage. False in production.</summary>
+    internal bool RoundLayerOutputsToF16 { get; set; }
+
+    private Span<float> RoundSeam(Span<float> x)
+    {
+        if (RoundLayerOutputsToF16) for (int i = 0; i < x.Length; i++) x[i] = (float)(Half)x[i];
+        return x;
+    }
+
     private Inkling2TransformerModel(ModelConfig config, GgufFile? gguf, Layer[] layers, nint tokenEmbed, MatRef output,
                                      F32Ref tokEmbNorm, F32Ref outputNorm, F32Ref outputResQuery, Inkling2Options options,
                                      ComputeThreadPool? pool, bool ownsPool, List<nint> owned, long narrowedBytes, long f32ControllerBytes)
@@ -612,7 +624,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         int start = _c.LoopStart, end = _c.LoopEnd;
         int coreStart = _c.LoopPasses > 1 ? start : _nPhys;
 
-        for (int il = 0; il < coreStart; il++) { tap?.Capture(Mutant == Inkling2Mutant.TapEarlyPrelude ? visit + 1 : Mutant == Inkling2Mutant.TapLate ? visit - 1 : visit, cur, T); visit++; cur = ForwardLayer(il, il, cur, sc, default, null, T, pos0, st); Trace?.Invoke($"pre.l{il}", cur, T, H); }
+        for (int il = 0; il < coreStart; il++) { tap?.Capture(Mutant == Inkling2Mutant.TapEarlyPrelude ? visit + 1 : Mutant == Inkling2Mutant.TapLate ? visit - 1 : visit, cur, T); visit++; cur = RoundSeam(ForwardLayer(il, il, cur, sc, default, null, T, pos0, st)); Trace?.Invoke($"pre.l{il}", cur, T, H); }
 
         if (_c.LoopPasses > 1)
         {
@@ -653,11 +665,11 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
                         }
                     }
                     tap?.Capture(Mutant == Inkling2Mutant.TapBySlot ? slot : Mutant == Inkling2Mutant.TapLate ? visit - 1 : visit, cur, T); visit++;
-                    cur = ForwardLayer(slot, ip, cur, sc, messages, loop, T, pos0, st);
+                    cur = RoundSeam(ForwardLayer(slot, ip, cur, sc, messages, loop, T, pos0, st));
                     Trace?.Invoke($"pass{pass}.l{ip}", cur, T, H);
                 }
             }
-            for (int il = end; il < _nPhys; il++) { tap?.Capture(Mutant == Inkling2Mutant.TapLate ? visit - 1 : visit, cur, T); visit++; cur = ForwardLayer(il, il, cur, sc, default, null, T, pos0, st); Trace?.Invoke($"post.l{il}", cur, T, H); }
+            for (int il = end; il < _nPhys; il++) { tap?.Capture(Mutant == Inkling2Mutant.TapLate ? visit - 1 : visit, cur, T); visit++; cur = RoundSeam(ForwardLayer(il, il, cur, sc, default, null, T, pos0, st)); Trace?.Invoke($"post.l{il}", cur, T, H); }
         }
 
         // Output: depth mix with output_res_query, gain-ed RMS norm, LM head (unpadded rows only), final logit softcap.
@@ -1006,6 +1018,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             for (int i = 0; i < K; i++)
                 selWeight[t * K + i] = sig[selExpert[t * K + i]] / sum * _c.ExpertWeightsScale;
         }
+        if (ForcedRoute is { } forceRoute && forceRoute(slot, T) is { } fr) { fr.Sel.AsSpan().CopyTo(selExpert); fr.Weights.AsSpan().CopyTo(selWeight); }
         RouteWeightTrace?.Invoke(slot, selExpert.Slice(0, T * K).ToArray(), selWeight.Slice(0, T * K).ToArray());
         if (RouteTrace is { } routeTrace)
         {

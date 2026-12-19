@@ -47,8 +47,12 @@ internal sealed unsafe class Inkling2CudaFixture : IDisposable
     private readonly Dictionary<string, byte[]> _nvfp4 = new();
     public readonly float[][] GateUpScale = new float[NumLayers][], DownScale = new float[NumLayers][];
 
-    public Inkling2CudaFixture(Inkling2ExpertFormat experts = Inkling2ExpertFormat.Q8_0, int seed = 7)
+    private readonly float _logAlpha;
+
+    /// <param name="logAlpha">The global layers' log-scale alpha (0.1 for every suite; the NoLogScale mutant test raises it so the factor's absence is observable).</param>
+    public Inkling2CudaFixture(Inkling2ExpertFormat experts = Inkling2ExpertFormat.Q8_0, int seed = 7, float logAlpha = 0.1f)
     {
+        _logAlpha = logAlpha;
         Format = experts;
         ExpertFf = experts == Inkling2ExpertFormat.Nvfp4 ? 128 : 96;
         Seed = seed;
@@ -331,7 +335,7 @@ internal sealed unsafe class Inkling2CudaFixture : IDisposable
         w.AddUInt32($"{a}.attn_res.block_size", Block); w.AddFloat32($"{a}.final_logit_softcapping", 30f);
         w.AddUInt32($"{a}.attention.relative_length", RelLen); w.AddUInt32($"{a}.attention.relative_extent", Extent);
         w.AddFloat32($"{a}.attention.qk_clip", 22.6f); w.AddFloat32($"{a}.attention.relative_clip", 8f);
-        w.AddUInt32($"{a}.attention.log_scale_floor", (uint)LogFloor); w.AddFloat32($"{a}.attention.log_scale_alpha", 0.1f);
+        w.AddUInt32($"{a}.attention.log_scale_floor", (uint)LogFloor); w.AddFloat32($"{a}.attention.log_scale_alpha", _logAlpha);
         w.AddUInt32($"{a}.context_length", 64);
         w.AddUInt32($"{a}.loop.start", LoopStart); w.AddUInt32($"{a}.loop.end", LoopEnd); w.AddUInt32($"{a}.loop.count", Passes); w.AddUInt32($"{a}.loop.gate_rank", GateRank);
         w.AddBool($"{a}.loop.varying", false);

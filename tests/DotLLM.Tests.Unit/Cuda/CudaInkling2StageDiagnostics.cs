@@ -2,6 +2,7 @@ using System.Text;
 using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
+using DotLLM.Cuda.Architectures;
 using Xunit;
 using Xunit.Abstractions;
 using static DotLLM.Tests.Unit.Cuda.Inkling2CudaRig;
@@ -115,6 +116,9 @@ public sealed unsafe class CudaInkling2StageDiagnostics
         return Math.Sqrt(rn / (rd + 1e-12));
     }
 
+    /// <summary>Layer-output stages in visit order (<c>pre.l*</c>, <c>pass*.l*</c>, <c>post.l*</c>); the CPU's trace also holds embed, result_norm and per-slot attention/FFN rows, which would misalign the visit index.</summary>
+    private static List<string> LayerStages(List<string> order) => order.Where(n => n.StartsWith("pre.l") || n.StartsWith("pass") || n.StartsWith("post.l")).ToList();
+
     /// <summary>Routing slot of each stage after the embedding, in visit order (prelude, every pass of the loop, postlude), from the fixture's loop layout.</summary>
     private static List<int> VisitSlots()
     {
@@ -144,8 +148,17 @@ public sealed unsafe class CudaInkling2StageDiagnostics
             if (verbose || bad) sb.AppendLine($"  {name,-16} rel L2 {rel:E3}  worst row {w}{(bad ? "   <-- above flag" : "")}");
         }
         // routing: rows whose selected expert SET differs; K comes from the row count of THIS call (the config's NumExpertsPerTok is not the host's top-k).
-        var slots = VisitSlots(); var stageNames = cpu.Order.Where(n => n != "embed").ToList();
-        foreach (var (slot, sel) in cpu.Routes)
+        var slots = VisitSlots(); var stageNames = LayerStages(cpu.Order);
+        // the FIRST flip of a call in visit order is the one whose input was only perturbed by F16 noise; later flips may be downstream of it
+        int firstFlipVisit = int.MaxValue;
+        foreach (var (slot0, sel0) in cpu.Routes)
+        {
+            if (!cuda.Routes.TryGetValue(slot0, out var us0) || us0.Count != sel0.Count) continue;
+            int k0 = sel0.Count / tokens;
+            for (int r = 0; r < tokens; r++)
+                if (!sel0.Skip(r * k0).Take(k0).OrderBy(x => x).SequenceEqual(us0.Skip(r * k0).Take(k0).OrderBy(x => x))) { firstFlipVisit = Math.Min(firstFlipVisit, slots.IndexOf(slot0)); break; }
+        }
+        foreach (var (slot, sel) in cpu.Routes.OrderBy(kv => slots.IndexOf(kv.Key)))
         {
             if (!cuda.Routes.TryGetValue(slot, out var us) || us.Count != sel.Count) { sb.AppendLine($"  route slot {slot}: CUDA missing or different row count"); continue; }
             int k = sel.Count / tokens;
@@ -153,7 +166,7 @@ public sealed unsafe class CudaInkling2StageDiagnostics
             for (int r = 0; r < tokens; r++)
                 if (!sel.Skip(r * k).Take(k).OrderBy(x => x).SequenceEqual(us.Skip(r * k).Take(k).OrderBy(x => x))) diffRows.Add(r);
             if (diffRows.Count == 0) continue;
-            sb.AppendLine($"  route slot {slot}: {diffRows.Count} of {tokens} tokens select a different expert set (K={k}): tokens {string.Join(",", diffRows.Take(12))}");
+            sb.AppendLine($"  route slot {slot}{(slots.IndexOf(slot) == firstFlipVisit ? " [FIRST FLIP IN VISIT ORDER]" : " [downstream of the first flip]")}: {diffRows.Count} of {tokens} tokens select a different expert set (K={k}): tokens {string.Join(",", diffRows.Take(12))}");
             // the input of this slot's layer is the previous stage; its per-token error is the perturbation the router saw
             int visit = slots.IndexOf(slot);
             string? prevName = visit <= 0 ? "embed" : stageNames[visit - 1];
@@ -190,6 +203,60 @@ public sealed unsafe class CudaInkling2StageDiagnostics
         }
         _out.WriteLine($"SUMMARY {title}{(forced ? " [forced]" : "")}: worst stage rel L2 {worst:E2}; " + string.Join(" | ", firsts));
         return worst;
+    }
+
+    // ───────────── the CPU's own F16 floor (no GPU) ─────────────
+
+    private sealed record CpuOnly(Inkling2CudaFixture Fx, DotLLM.Models.Architectures.Inkling2TransformerModel Cpu, IDisposable File) : IDisposable
+    {
+        public void Dispose() { Cpu.Dispose(); File.Dispose(); Fx.Dispose(); }
+    }
+
+    private static CpuOnly BuildCpuOnly()
+    {
+        var fx = new Inkling2CudaFixture();
+        var file = DotLLM.Models.Gguf.GgufFile.Open(fx.WriteOracleGguf());
+        var cpu = DotLLM.Models.Architectures.Inkling2TransformerModel.LoadFromGguf(file, DotLLM.Models.Gguf.GgufModelConfigExtractor.Extract(file.Metadata), DotLLM.Core.Configuration.ThreadingConfig.SingleThreaded,
+            new DotLLM.Models.Architectures.Inkling2Options(ConvState: DotLLM.Models.Architectures.Inkling2ConvStateStorage.BF16));
+        return new CpuOnly(fx, cpu, file);
+    }
+
+    /// <summary>Per-call worst layer-stage rel L2 of the CPU with layer outputs rounded to F16 (and the F32 CPU run's routes forced) against the plain F32 CPU run.</summary>
+    private static double[] CpuF16Floor(CpuOnly c, List<Step> steps, ILoraAdapter? adapter, bool forceRoutes, int hidden)
+    {
+        var worst = new double[steps.Count];
+        using var st32 = c.Cpu.CreateState(); using var st16 = c.Cpu.CreateState();
+        for (int i = 0; i < steps.Count; i++)
+        {
+            var s = steps[i]; int[] pos = Enumerable.Range(s.Start, s.Ids.Length).ToArray();
+            var f32 = new Capture(); var f16 = new Capture();
+            c.Cpu.Trace = (n, d, r, cc) => f32.Add(n, d); c.Cpu.RouteWeightTrace = (slot, sel, w) => { f32.Route(slot, sel, null); f32.RouteWeights(slot, w); };
+            using (c.Cpu.ForwardWithState(s.Ids, pos, -1, st32, s.LastOnly, adapter)) { }
+            c.Cpu.Trace = (n, d, r, cc) => f16.Add(n, d); c.Cpu.RouteWeightTrace = null; c.Cpu.RoundLayerOutputsToF16 = true;
+            if (forceRoutes) c.Cpu.ForcedRoute = (slot, rows) => f32.Routes.TryGetValue(slot, out var sel) ? (sel.ToArray(), f32.Weights[slot].ToArray()) : null;
+            try { using (c.Cpu.ForwardWithState(s.Ids, pos, -1, st16, s.LastOnly, adapter)) { } }
+            finally { c.Cpu.Trace = null; c.Cpu.RoundLayerOutputsToF16 = false; c.Cpu.ForcedRoute = null; }
+            foreach (string name in LayerStages(f32.Order))
+                if (f16.Stages.TryGetValue(name, out var u)) worst[i] = Math.Max(worst[i], RelL2(f32.Stages[name], u, out _, hidden));
+        }
+        return worst;
+    }
+
+    private static readonly int[] Long20 = Long[..20];
+
+    /// <summary>Prints (and returns the per-call worst of) the CPU moving against ITSELF when every layer output is stored as F16, in the ring-wrap adapter scenario.</summary>
+    [Fact]
+    public void CpuOnly_F16ActivationFloor_RingWrapAdapter()
+    {
+        using var c = BuildCpuOnly();
+        using var adapter = c.Fx.BuildAdapter("all", c.Fx.AllSites(), 5, 7f);
+        var steps = Plan(Long20, Long[20..]);
+        double[] forced = CpuF16Floor(c, steps, adapter, true, Inkling2CudaFixture.Hidden);
+        double[] free = CpuF16Floor(c, steps, adapter, false, Inkling2CudaFixture.Hidden);
+        double[] baseForced = CpuF16Floor(c, steps, null, true, Inkling2CudaFixture.Hidden);
+        _out.WriteLine("call  adapter+forced  adapter+unforced  base+forced");
+        for (int i = 0; i < steps.Count; i++) _out.WriteLine($"{i,4}  {forced[i]:E2}        {free[i]:E2}         {baseForced[i]:E2}");
+        _out.WriteLine($"CPU F16 floor (adapter, routes forced): worst {forced.Max():E2}");
     }
 
     /// <summary>The decisive bound: with the CPU's expert selections replayed on CUDA, no stage may exceed this (the unforced baseline floor is about 2.5e-3).</summary>
@@ -267,6 +334,52 @@ public sealed unsafe class CudaInkling2StageDiagnostics
         using var adapter = rig.Fx.BuildAdapter("all", rig.Fx.AllSites(), 5, 7f);
         double worst = RunScenario("ringwrap/adapter", rig, Plan(Long[..20], Long[20..]), adapter, forced: true);
         Assert.True(worst < ForcedBound, $"with the CPU's routes forced a stage still diverges by {worst:E2}: a kernel / state fault, not a routing flip");
+    }
+
+    private static readonly string[] SiteGroups = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_attn", "attn_sink_proj", "rel_proj", "k_conv_proj", "v_conv_proj", "mlp.gate",
+        "experts:gate_proj", "experts:up_proj", "experts:down_proj", "controllers:attn", "controllers:k", "controllers:v", "controllers:mlp"];
+
+    private static bool InGroup((int Layer, string Proj) s, string g) =>
+        g.StartsWith("experts:", StringComparison.Ordinal) ? s.Proj.StartsWith("mlp.experts.", StringComparison.Ordinal) && s.Proj.EndsWith(g["experts:".Length..], StringComparison.Ordinal)
+        : g.StartsWith("controllers:", StringComparison.Ordinal) ? s.Proj.StartsWith("controllers." + g["controllers:".Length..] + ".", StringComparison.Ordinal)
+        : s.Proj == g;
+
+    /// <summary>
+    /// DIAGNOSTIC (#2181): the forced ring-wrap decode sits at 1.5e-2 on the 3060 while the CPU against ITSELF with F16 layer outputs and the same routes forced is 2.9e-3
+    /// (<see cref="CpuOnly_F16ActivationFloor_RingWrapAdapter"/>). This prints the forced worst stage with the base model, the all-sites adapter, each site group alone and the adapter with each group left out, so the stage / LoRA site that
+    /// carries the excess is named by one run.
+    /// </summary>
+    [SkippableFact]
+    public void Diag_RingWrapDecode_Forced_BySiteGroup()
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 4);
+        var plan = Plan(Long[..20], Long[20..]);
+        var all = rig.Fx.AllSites().ToArray();
+        var table = new List<string> { $"base                    {RunScenario("ringwrap/base", rig, plan, null, forced: true):E2}" };
+        using (var a = rig.Fx.BuildAdapter("all", all, 5, 7f)) table.Add($"all sites                {RunScenario("ringwrap/all", rig, plan, a, forced: true):E2}");
+        foreach (string g in SiteGroups)
+        {
+            using var only = rig.Fx.BuildAdapter("only", all.Where(x => InGroup(x, g)).ToArray(), 5, 7f);
+            using var without = rig.Fx.BuildAdapter("without", all.Where(x => !InGroup(x, g)).ToArray(), 5, 7f);
+            table.Add($"{g,-24} alone {RunScenario($"ringwrap/only {g}", rig, plan, only, forced: true):E2}   all-but {RunScenario($"ringwrap/without {g}", rig, plan, without, forced: true):E2}");
+        }
+        _out.WriteLine("RING-WRAP FORCED worst stage rel L2 by site group:" + Environment.NewLine + string.Join(Environment.NewLine, table));
+    }
+
+    /// <summary>The ring-indexing mutant must break the forced ring-wrap bound (base model: no adapter involved) while the real host holds it.</summary>
+    [SkippableFact]
+    public void Forced_RingWrapDecode_RingTooSmallMutant_BreaksTheBound()
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 4);
+        var plan = Plan(Long[..20], Long[20..]);
+        double real = RunScenario("ringwrap/base", rig, plan, null, forced: true);
+        rig.Cuda.Mutant = CudaInkling2Mutant.RingTooSmall;
+        double mutant;
+        try { mutant = RunScenario("ringwrap/base RingTooSmall", rig, plan, null, forced: true); }
+        finally { rig.Cuda.Mutant = CudaInkling2Mutant.None; }
+        _out.WriteLine($"ring-wrap forced worst: real {real:E2}, RingTooSmall mutant {mutant:E2}, bound {ForcedBound:E2}");
+        Assert.True(real < ForcedBound, $"the real host already exceeds the bound ({real:E2})");
+        Assert.True(mutant > 3 * ForcedBound, $"RingTooSmall survived: worst stage {mutant:E2} is not clearly above the bound {ForcedBound:E2}");
     }
 
     [SkippableTheory]

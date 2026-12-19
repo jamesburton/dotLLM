@@ -73,6 +73,8 @@ internal enum CudaInkling2Mutant
     NoControl,
     /// <summary>The in-batch conv history is read unrounded (the pre-#2039 behaviour).</summary>
     NoHistoryRounding,
+    /// <summary>The local layers' K/V ring is two positions smaller than window + chunk (a chunk overwrites keys its earliest token still reads).</summary>
+    RingTooSmall,
     /// <summary>LoRA: the site named by <see cref="CudaInkling2TransformerModel.LoraMutantSite"/> is skipped.</summary>
     LoraSkipSite,
     /// <summary>LoRA: the adapter is looked up by the cache SLOT instead of the physical layer.</summary>
@@ -873,7 +875,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         _k.Conv(_kRaw, lw.KConv, lw.Local ? 0 : _kDyn, ss.KConv, 0, _kc, _kvW, T, _nkv, stF16, round, s);
         _k.Conv(_vRaw, lw.VConv, lw.Local ? 0 : _vDyn, ss.VConv, 0, _vc, _kvW, T, _nkv, stF16, round, s);
 
-        int ringCap = lw.Local ? _ringCap : 0;
+        int ringCap = lw.Local ? (Mutant == CudaInkling2Mutant.RingTooSmall ? _ringCap - 2 : _ringCap) : 0;   // RingTooSmall: window + chunk - 2 positions, so a chunk's last write overwrites a key its first token still reads
         float alpha = Mutant == CudaInkling2Mutant.NoLogScale ? 0f : _c.LogScaleAlpha;
         _k.QkPrep(_q, _rel, _kc, _vc, lw.QClip, lw.RelClip, ss.K, ss.V, T, pos0, ringCap, !lw.Local, _c.QkClip, _c.RelativeClip, _eps, _c.LogScaleFloor, alpha, _nh, _nkv, _relLen, s);
         _k.Attention(_q, _rel, _sink, _gateB, ss.K, ss.V, lw.RelBias, _attn, T, pos0, _nh, _nkv, lw.Local, _c.SlidingWindow, ringCap, lw.Extent, s);

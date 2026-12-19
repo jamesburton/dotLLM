@@ -65,11 +65,11 @@ internal sealed unsafe class Inkling2CudaRig : IDisposable
     // ───────────────────────────── construction ─────────────────────────────
 
     /// <summary>Builds the rig. <paramref name="chunk"/> is the CUDA prefill chunk (a small value makes the 8-position window ring wrap and exercises carried state across chunks).</summary>
-    public static Inkling2CudaRig Build(Inkling2ExpertFormat format = Inkling2ExpertFormat.Q8_0, int chunk = 4, bool convStateF16 = false, bool roundHistory = true, int seed = 7)
+    public static Inkling2CudaRig Build(Inkling2ExpertFormat format = Inkling2ExpertFormat.Q8_0, int chunk = 4, bool convStateF16 = false, bool roundHistory = true, int seed = 7, float logAlpha = 0.1f)
     {
         string ptx = RequireGpu();
         var owned = new List<IDisposable>();
-        var fx = new Inkling2CudaFixture(format, seed);
+        var fx = new Inkling2CudaFixture(format, seed, logAlpha);
         owned.Add(fx);
         var cudaFile = GgufFile.Open(fx.WriteCudaGguf());
         owned.Add(cudaFile);

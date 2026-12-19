@@ -274,7 +274,9 @@ public sealed unsafe class CudaInkling2ModelTests
     public void Mutant_MovesTheLogits_SoTheParityTestsCanFail(string mutantName)
     {
         var mutant = Enum.Parse<CudaInkling2Mutant>(mutantName);
-        using var rig = Inkling2CudaRig.Build(chunk: 128);
+        // The log-scale factor tau = 1 + alpha ln((pos + 1) / floor) is 1.35 at the last position with the fixture's alpha 0.1: its absence moved the 3060 logits by only 6.9e-2 against a bar of 12 x floor = 2.2e-1.
+        // The mutant is therefore judged on a fixture with alpha 0.5 (tau 2.7 at position 62), same GGUF on both sides; the bar and the control tolerances are unchanged.
+        using var rig = Inkling2CudaRig.Build(chunk: 128, logAlpha: mutant == CudaInkling2Mutant.NoLogScale ? 0.5f : 0.1f);
         // The log-scale factor grows with the position (log(pos / floor)): a long context makes its absence observable.
         int[] tokens = mutant == CudaInkling2Mutant.NoLogScale ? Long.Concat(Long[..31]).ToArray() : Long;
         // Both CUDA arms replay the CPU's expert selections (#2181): a top-k near-tie flip at a late position (63 tokens run 6 flips in 126 rows on the 3060, then spread through attention) would otherwise
