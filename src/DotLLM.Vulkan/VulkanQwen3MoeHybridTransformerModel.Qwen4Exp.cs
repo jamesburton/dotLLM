@@ -140,7 +140,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         // Diagnostics only (#2239 S0), both off by default: the class suffix labels the MoE stage rows, the census logs per-layer counter deltas.
         if (MoeStageProfileEnabled) Q4MoeClass = Q4MoeClassLast = MoeClassLabel(bundle);
         _q4RouteLayer = layer;
-        if (!Q4CensusEnabled) { RecordMoeLayer(cmdBuf, bundle, postAttnNormWeight: null, seqLen, Config.HiddenSize, Config.NormEpsilon); Q4MoeClass = null; return; }
+        Q4Tap(cmdBuf, "moe.in", layer, _state.NormOutput, seqLen, Config.HiddenSize);   // #2290 test-only taps
+        if (!Q4CensusEnabled) { RecordMoeLayer(cmdBuf, bundle, postAttnNormWeight: null, seqLen, Config.HiddenSize, Config.NormEpsilon); Q4MoeClass = null; Q4Tap(cmdBuf, "moe.out", layer, _state.NormOutput, seqLen, Config.HiddenSize); return; }
         var moe0 = (long[])MoePathCounts.Clone(); var sr0 = (long[])SmallRowPathCounts.Clone(); long f0 = Q4MoeFusedLayers, c0 = Q4CombineFusedLayers;
         RecordMoeLayer(cmdBuf, bundle, postAttnNormWeight: null, seqLen, Config.HiddenSize, Config.NormEpsilon);
         var parts = new List<string>();

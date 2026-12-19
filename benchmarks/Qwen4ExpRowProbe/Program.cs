@@ -561,6 +561,59 @@ void Exec(string line, StringBuilder o)
                     SpecRun(tok.Encode(prompts[pi]).ToArray(), int.Parse(a[2]), int.Parse(a[3]), o, $"prompt{pi}");
             break;
         }
+        case "tapdiv":   // tapdiv <promptIdx> <R> <skip> <layer> : #2290 sub-layer taps of one layer, row 0 of an R-row verify forward vs the same token run 1-row (identical state): the first tap that differs
+        {
+            int pi = int.Parse(a[1]), R = int.Parse(a[2]), skip = int.Parse(a[3]), layer = int.Parse(a[4]);
+            var pids = tok.Encode(prompts[pi]).ToArray();
+            int cap = pids.Length + skip + R + 8;
+            var seq = new List<int>(pids);
+            model.ResetSequenceState();
+            using (var kv = model.CreateKvCache(cap))
+            {
+                var last = LastRow(model.Forward(pids, Enumerable.Range(0, pids.Length).ToArray(), -1, kv, true));
+                for (int i = 0; i < skip + R; i++) { int t = ArgMaxOf(last); seq.Add(t); last = LastRow(model.Forward([t], [seq.Count - 1], -1, kv, true)); }
+            }
+            int s0 = pids.Length + skip;
+            var toks = seq.GetRange(s0, R).ToArray();
+            var posn = Enumerable.Range(s0, R).ToArray();
+            void BuildPlain(VulkanNemotronHKvCache kvc)
+            {
+                model.Forward(pids, Enumerable.Range(0, pids.Length).ToArray(), -1, kvc, true).Dispose();
+                for (int q = pids.Length; q < s0; q++) model.Forward([seq[q]], [q], -1, kvc, true).Dispose();
+            }
+            List<(string Name, int Rows, int Width, float[] Data)> one, batch;
+            model.ResetSequenceState();
+            using (var kv = model.CreateKvCache(cap))
+            {
+                BuildPlain(kv);
+                model.TapLayer = layer;
+                model.Forward([toks[0]], [posn[0]], -1, kv, true).Dispose();
+                one = model.TakeTaps(); model.TapLayer = -1;
+            }
+            model.ResetSequenceState();
+            using (var kv = model.CreateKvCache(cap))
+            {
+                BuildPlain(kv);
+                model.TapLayer = layer;
+                model.ForwardWithRecurrentSnapshots(toks, posn, -1, kv, null).Dispose();
+                batch = model.TakeTaps(); model.TapLayer = -1;
+            }
+            o.AppendLine($"tapdiv prompt{pi} skip={skip} layer {layer} ({cfg.HybridLayout!.LayerKind[layer]}): row 0 of {R} rows vs 1-row, {one.Count} / {batch.Count} taps");
+            foreach (var t1 in one)
+            {
+                var tb = batch.FirstOrDefault(x => x.Name == t1.Name);
+                if (tb.Data is null) { o.AppendLine($"   {t1.Name,-22} (missing in the batch forward)"); continue; }
+                double mx = 0, mag = 0; int differ = 0;
+                for (int i = 0; i < t1.Width; i++)
+                {
+                    float x1 = t1.Data[i], x2 = tb.Data[i];
+                    if (x1 != x2) differ++;
+                    mx = Math.Max(mx, Math.Abs((double)x1 - x2)); mag = Math.Max(mag, Math.Abs(x1));
+                }
+                o.AppendLine($"   {t1.Name,-22} width {t1.Width,6} differing {differ,6}  maxdiff {mx,10:G3}  maxabs {mag,10:G3}  rel {mx / Math.Max(mag, 1e-30),10:G3}");
+            }
+            break;
+        }
         case "layerdiv":   // layerdiv <promptIdx> <R> <skip> : per-layer residual of row j of an R-row verify forward vs the same token run 1-row (identical state), first divergent layer
         {
             int pi = int.Parse(a[1]), R = int.Parse(a[2]), skip = a.Length > 3 ? int.Parse(a[3]) : 0;
