@@ -18,6 +18,8 @@ public sealed unsafe partial class CudaKernels
     private nint _moeEgGemvQ6KFunc;
     private nint _moeEgGemvQ8_0Func;
     private nint _moeEgGemvIQ2XxsFunc;
+    private nint _moeEgGemvQ5_0Func;
+    private nint _moeEgGemvIQ4NlFunc;
     private nint _moeWeightedSlotSumFunc;
 
     /// <summary>Resolves the <c>nemotron_moe.ptx</c> entry points; called once from the constructor.</summary>
@@ -29,23 +31,27 @@ public sealed unsafe partial class CudaKernels
         _moeEgGemvQ6KFunc = m.GetFunction("moe_eg_gemv_q6_k_f32");
         _moeEgGemvQ8_0Func = m.GetFunction("moe_eg_gemv_q8_0_f32");
         _moeEgGemvIQ2XxsFunc = m.GetFunction("moe_eg_gemv_iq2_xxs_f32");
+        _moeEgGemvQ5_0Func = m.GetFunction("moe_eg_gemv_q5_0_f32");
+        _moeEgGemvIQ4NlFunc = m.GetFunction("moe_eg_gemv_iq4_nl_f32");
         _moeWeightedSlotSumFunc = m.GetFunction("moe_weighted_slot_sum_f32");
     }
 
     /// <summary>Whether <see cref="LaunchMoeExpertGroupedGemvF32"/> has a kernel for expert banks stored as <paramref name="qt"/>.</summary>
     /// <param name="qt">Expert bank quantization type.</param>
-    /// <returns><see langword="true"/> for Q4_K, Q5_K, Q6_K, Q8_0 and IQ2_XXS.</returns>
+    /// <returns><see langword="true"/> for Q4_K, Q5_K, Q6_K, Q8_0, IQ2_XXS, Q5_0 and IQ4_NL (the last two: #2432, Nemotron-Labs Cascade-3).</returns>
     public static bool SupportsMoeExpertGroupedGemv(QuantizationType qt)
         => qt is QuantizationType.Q4_K or QuantizationType.Q5_K or QuantizationType.Q6_K
-            or QuantizationType.Q8_0 or QuantizationType.IQ2_XXS;
+            or QuantizationType.Q8_0 or QuantizationType.IQ2_XXS
+            or QuantizationType.Q5_0 or QuantizationType.IQ4_NL;
 
     /// <summary>
-    /// Contraction length granularity the expert-grouped GEMV needs for <paramref name="qt"/>: 32 for Q8_0
-    /// (whole blocks), 256 for the K-quants and IQ2_XXS (whole super-blocks).
+    /// Contraction length granularity the expert-grouped GEMV needs for <paramref name="qt"/>: 32 for the 32-element block
+    /// types Q8_0, Q5_0 and IQ4_NL (whole blocks), 256 for the K-quants and IQ2_XXS (whole super-blocks).
     /// </summary>
     /// <param name="qt">Expert bank quantization type.</param>
     /// <returns>The required divisor of K.</returns>
-    public static int MoeExpertGroupedKMultiple(QuantizationType qt) => qt == QuantizationType.Q8_0 ? 32 : 256;
+    public static int MoeExpertGroupedKMultiple(QuantizationType qt)
+        => qt is QuantizationType.Q8_0 or QuantizationType.Q5_0 or QuantizationType.IQ4_NL ? 32 : 256;
 
     /// <summary>
     /// Expert-grouped GEMV (issue #403): for every group <c>g</c> in <c>[0, groups)</c> and weight row <c>r</c> in
@@ -77,8 +83,10 @@ public sealed unsafe partial class CudaKernels
             QuantizationType.Q6_K => _moeEgGemvQ6KFunc,
             QuantizationType.Q8_0 => _moeEgGemvQ8_0Func,
             QuantizationType.IQ2_XXS => _moeEgGemvIQ2XxsFunc,
+            QuantizationType.Q5_0 => _moeEgGemvQ5_0Func,
+            QuantizationType.IQ4_NL => _moeEgGemvIQ4NlFunc,
             _ => throw new NotSupportedException(
-                $"The CUDA Nemotron-H MoE expert kernel has no {qt} variant (supported: Q4_K, Q5_K, Q6_K, Q8_0, IQ2_XXS)."),
+                $"The CUDA Nemotron-H MoE expert kernel has no {qt} variant (supported: Q4_K, Q5_K, Q6_K, Q8_0, IQ2_XXS, Q5_0, IQ4_NL)."),
         };
         int kMul = MoeExpertGroupedKMultiple(qt);
         if (k <= 0 || k % kMul != 0)
