@@ -89,6 +89,7 @@ No CLS token, no LayerScale, no q/k norm. `mm.2` is HF's `vision_projection` (it
 
 Oracle tool: `tools/glimmer-vision-oracle` (C against mtmd; images from `gen_images.py` are synthetic: text sign 896x504, shapes 640x480, gradient 336x336, bands 350x700).
 
+- **Headline (per-block attribution)**: each of the 50 blocks run on llama.cpp's own input adds only 1.5e-5..2.4e-4 relative L2 (window and global blocks alike, four images); the larger late-layer and projected gaps below are rounding amplified by the tower, not a defect (details in the follow-up section).
 - **Preprocessing**: normalised pixels are bit-identical to llama.cpp's `inp_raw` (max |diff| 0) on all four images, including the resized 640x480 -> 644x476 and 350x700 -> 364x700 (Lanczos).
 - **Tower, relative L2 vs llama.cpp per checkpoint** (window-permuted order): patch_embd..pre_ln 6e-8..1.4e-7; block 0 1.7e-4; block 24 2.3e-3..2.6e-3; blocks 31+ grow to 3e-2..6e-2 at block 33,
   encoder_out 5e-2 / 1.3e-1 / 1.97e-1 / 2.4e-1 and projected 3.9e-2 (gradient336), 1.05e-1 (text896x504), 1.9e-1 (bands350x700), 2.9e-1 (shapes640x480).
