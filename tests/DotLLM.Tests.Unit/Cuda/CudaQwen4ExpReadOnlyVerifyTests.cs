@@ -101,7 +101,7 @@ public sealed class CudaQwen4ExpReadOnlyVerifyTests : IDisposable
     private static readonly string[] Names = ["gdn", "conv", "indexer tail", "indexer count", "n-gram window", "n-gram history", "next logits"];
 
     /// <summary>The state after verify + rollback to row <paramref name="row"/> (the verify's rows 0..row accepted).</summary>
-    private State Rolled(Rig rig, int[] ids, int row, CudaQwen3MoeHybridTransformerModel.ReplayMutant mutant)
+    private State Rolled(Rig rig, int[] ids, int row, CudaQwen3MoeHybridTransformerModel.ReplayMutant mutant, int[]? verifyIds = null)
     {
         var cu = rig.Cu;
         cu.ReplayMutation = mutant;
@@ -110,7 +110,7 @@ public sealed class CudaQwen4ExpReadOnlyVerifyTests : IDisposable
             cu.ResetSequenceState();
             using var kv = cu.CreateKvCache(96);
             cu.Forward(ids.AsSpan(0, Pre), Pos(Pre), -1, kv).Dispose();
-            cu.ForwardWithRecurrentSnapshots(ids.AsSpan(Pre, Verify), Pos(Verify, Pre), -1, kv, null).Dispose();
+            cu.ForwardWithRecurrentSnapshots((verifyIds ?? ids).AsSpan(Pre, Verify), Pos(Verify, Pre), -1, kv, null).Dispose();
             kv.Rollback(Pre + row + 1);
             if (row < Verify - 1) cu.RestoreRecurrentStateToRow(row);   // all accepted: the commit is pending, the next forward applies it
             return Capture(rig, kv, Pre + row + 1, ids[Pre + row + 1]);
@@ -201,6 +201,44 @@ public sealed class CudaQwen4ExpReadOnlyVerifyTests : IDisposable
         Assert.True(Run(4).AsSpan().SequenceEqual(Run(4)), "a plain 4-row forward is not repeatable: the control is noise");
         bool same = FourAndFiveRowPlainForwardsAgreeAtRow3(rig, ids);
         _out.WriteLine($"[{precision}] row 3 of plain 4-row == row 3 of plain 5-row: {same}");
+    }
+
+    /// <summary>
+    /// DIAGNOSTIC (rollback fault vs row-count kernel difference). Both arms run the SAME 5-row verify kernels; only the REJECTED rows' tokens differ. After a rollback to row r the live state may depend only on rows 0..r,
+    /// so the two rolled states must be bit-identical in every component, on both precisions. A failure here is a rollback / replay defect (state leaking from rejected rows); a pass here together with a failure of
+    /// RolledBackState_IsBitIdenticalToAPlainForwardOfTheAcceptedRows means the plain r+1-row reference runs other kernels than the 5-row verify (#2290). The control arm runs the ReplayRejected mutant (replays every
+    /// recorded row) and must differ, so this comparison could have disagreed.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(CudaQwen4ExpPrecision.Reference)]
+    [InlineData(CudaQwen4ExpPrecision.Compact)]
+    public void Diag_RolledState_DependsOnlyOnTheAcceptedRows_SameKernels(CudaQwen4ExpPrecision precision)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var rig = NewRig(ptx, precision);
+        Skip.IfNot(rig.Cu.SupportsRecurrentRowSnapshots, "the GDN scan / replay kernels are not in the PTX");
+        int[] ids = Ids(Pre + Verify + 2, rig.Vocab, 21);
+        var failures = new List<string>();
+        for (int row = 0; row < Verify - 1; row++)
+        {
+            int[] other = (int[])ids.Clone();
+            for (int r = row + 1; r < Verify; r++) other[Pre + r] = 6 + (ids[Pre + r] - 6 + 7) % (rig.Vocab - 6);   // different rejected tokens; the capture still feeds ids' own next token
+            var a = Rolled(rig, ids, row, CudaQwen3MoeHybridTransformerModel.ReplayMutant.None);
+            var b = Rolled(rig, ids, row, CudaQwen3MoeHybridTransformerModel.ReplayMutant.None, other);
+            var m = Mismatch(a, b);
+            _out.WriteLine($"[{precision}] rolled to row {row}, rejected rows differ: " + string.Join(", ", Names.Select((n, i) => $"{n} {m[i]}")));
+            if (m.Any(x => x != 0)) failures.Add($"row {row}: " + string.Join(", ", Names.Select((n, i) => (n, c: m[i])).Where(t => t.c != 0).Select(t => $"{t.n} {t.c}")));
+            // control: the mutant that replays the rejected rows too must depend on them (it could have disagreed)
+            if (row == 1)
+            {
+                var ma = Rolled(rig, ids, row, CudaQwen3MoeHybridTransformerModel.ReplayMutant.ReplayRejected);
+                var mb = Rolled(rig, ids, row, CudaQwen3MoeHybridTransformerModel.ReplayMutant.ReplayRejected, other);
+                var mm = Mismatch(ma, mb);
+                _out.WriteLine($"[{precision}] control (ReplayRejected mutant) rolled to row {row}: " + string.Join(", ", Names.Select((n, i) => $"{n} {mm[i]}")));
+                Assert.True(mm.Take(3).Any(x => x != 0), "the ReplayRejected control agreed across different rejected rows: this comparison cannot see a rollback leak");
+            }
+        }
+        Assert.True(failures.Count == 0, "a rolled-back state depends on rejected rows (a rollback / replay defect, same kernels): " + string.Join("; ", failures));
     }
 
     [SkippableTheory]
