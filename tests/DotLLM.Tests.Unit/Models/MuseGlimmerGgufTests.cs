@@ -225,6 +225,17 @@ public sealed class MuseGlimmerGgufTests : IDisposable
 
     private static readonly int[] Prompt = [1, 17, 5, 44, 9, 71, 30, 8, 55, 12, 63, 21];
 
+    /// <summary>Writes the synthetic 4-layer [S,S,S,G] window-4 Muse Glimmer GGUF used by the device parity tests (#2410).</summary>
+    internal static void WriteSyntheticGguf(string path) => File.WriteAllBytes(path, Serialize(BuildWeights(new Cfg())));
+
+    /// <summary>Last-row logits of the independent double-precision reference over <paramref name="toks"/> for the same synthetic file.</summary>
+    internal static double[] ReferenceLastRowLogits(int[] toks) => Forward(BuildWeights(new Cfg()), toks, new Ref());
+
+    /// <summary>The same reference with one semantic knocked out, for the device tests' "the ablation is distinguishable" arms.</summary>
+    internal static double[] AblatedReferenceLastRowLogits(int[] toks, bool gate = true, bool ropeOnGlobal = false, bool softcapBeforeScale = false,
+        int? window = null, bool embeddingNorm = true, double postNormEps = 1e-8)
+        => Forward(BuildWeights(new Cfg()), toks, new Ref { Gate = gate, RopeOnGlobal = ropeOnGlobal, SoftcapBeforeScale = softcapBeforeScale, Window = window, EmbeddingNorm = embeddingNorm, PostNormEps = postNormEps });
+
     private static unsafe float[] LastRow(ITensor logits)
     {
         int rows = logits.Shape[0], vocab = logits.Shape[1]; var row = new float[vocab];

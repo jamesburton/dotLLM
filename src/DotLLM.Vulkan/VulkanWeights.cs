@@ -393,6 +393,11 @@ internal sealed class VulkanWeights : IDisposable
 
         public readonly VulkanDevice.Buffer? QBias, KBias, VBias, OBias;
 
+        /// <summary>Muse Glimmer sigmoid attention-output gate <c>[QDim x hidden]</c> (#2410), read in place in its GGUF quant type; null elsewhere.</summary>
+        public readonly VulkanDevice.Buffer? AttnGate;
+        public readonly QuantizationType AttnGateDeviceQuantType;
+        public readonly int AttnGateOutputDim, AttnGateInputDim;
+
         /// <summary>
         /// Per-head Q/K RMSNorm weights [headDim] (Gemma-4, Qwen3). Applied per
         /// head as <c>rmsnorm(rowCount = seqLen*numHeads, n = headDim)</c> before
@@ -489,8 +494,10 @@ internal sealed class VulkanWeights : IDisposable
             Gemma4LayerBuffers? gemma4 = null,
             VulkanDevice.Buffer? qNorm = null,
             VulkanDevice.Buffer? kNorm = null,
-            VulkanDevice.Buffer? attnSinks = null)
+            VulkanDevice.Buffer? attnSinks = null,
+            VulkanDevice.Buffer? attnGate = null, QuantizationType attnGateQt = QuantizationType.F32, int attnGateM = 0, int attnGateK = 0)
         {
+            AttnGate = attnGate; AttnGateDeviceQuantType = attnGateQt; AttnGateOutputDim = attnGateM; AttnGateInputDim = attnGateK;
             AttnSinks = attnSinks;
             AttnNormWeight = attnNorm;
             QNormWeight = qNorm;
@@ -520,6 +527,7 @@ internal sealed class VulkanWeights : IDisposable
             Q.Dispose(); K.Dispose(); V.Dispose(); O.Dispose();
             QBias?.Dispose(); KBias?.Dispose(); VBias?.Dispose(); OBias?.Dispose();
             QNormWeight?.Dispose(); KNormWeight?.Dispose();
+            AttnGate?.Dispose();
             AttnSinks?.Dispose();
             PostAttnNormWeight?.Dispose();
             PostFfnNormWeight?.Dispose();
@@ -827,6 +835,13 @@ internal sealed class VulkanWeights : IDisposable
                 kBias = UploadOptionalVec(device, vecStaging, lw.KBias);
                 vBias = UploadOptionalVec(device, vecStaging, lw.VBias);
             }
+            // Muse Glimmer (#2410): the gate GEMM reads the quantized blocks in place like every other projection.
+            VulkanDevice.Buffer? attnGate = null;
+            var attnGateDeviceQt = QuantizationType.F32;
+            long attnGateBytes = 0;
+            if (lw.AttnGateWeight != 0)
+                attnGate = UploadMatrix(device, staging, lw.AttnGateWeight, lw.AttnGateQuantType, lw.AttnGateOutputDim, lw.AttnGateInputDim,
+                    dequantToFp32, $"blk.{firstLayer + i}.attn_gate.weight", out attnGateDeviceQt, out attnGateBytes);
             var o = UploadMatrix(device, staging, lw.OWeight, lw.OQuantType, lw.OOutputDim, lw.OInputDim,
                 dequantToFp32, $"blk.{firstLayer + i}.attn_output.weight", out var oDeviceQt, out long oBytes);
             var oBias = UploadOptionalVec(device, vecStaging, lw.OBias);
@@ -988,9 +1003,10 @@ internal sealed class VulkanWeights : IDisposable
                 postAttnNorm, postFfnNorm,
                 attnSubNorm, ffnSubNorm,
                 mla, moe, gemma4,
-                qNorm, kNorm, attnSinks);
+                qNorm, kNorm, attnSinks,
+                attnGate, attnGateDeviceQt, lw.AttnGateOutputDim, lw.AttnGateInputDim);
 
-            totalBytes += qBytes + kBytes + vBytes + oBytes
+            totalBytes += qBytes + kBytes + vBytes + oBytes + attnGateBytes
                 + gateBytes + upBytes + downBytes;
         }
 
@@ -1607,6 +1623,8 @@ internal sealed class VulkanWeights : IDisposable
             max = Math.Max(max, UploadBytes(lw.KOutputDim, lw.KInputDim, lw.KQuantType, dequantToFp32));
             max = Math.Max(max, UploadBytes(lw.VOutputDim, lw.VInputDim, lw.VQuantType, dequantToFp32));
             max = Math.Max(max, UploadBytes(lw.OOutputDim, lw.OInputDim, lw.OQuantType, dequantToFp32));
+            if (lw.AttnGateWeight != 0)
+                max = Math.Max(max, UploadBytes(lw.AttnGateOutputDim, lw.AttnGateInputDim, lw.AttnGateQuantType, dequantToFp32));
             max = Math.Max(max, UploadBytes(lw.GateOutputDim, lw.GateInputDim, lw.GateQuantType, dequantToFp32));
             max = Math.Max(max, UploadBytes(lw.UpOutputDim, lw.UpInputDim, lw.UpQuantType, dequantToFp32));
             max = Math.Max(max, UploadBytes(lw.DownOutputDim, lw.DownInputDim, lw.DownQuantType, dequantToFp32));

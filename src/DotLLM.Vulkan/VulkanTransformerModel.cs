@@ -1074,6 +1074,11 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     private readonly bool _postNormOnly;   // OLMo 2: no pre-attention / pre-FFN norm
     private readonly float _residualScale;
     private readonly float _logitScale;
+    // Muse Glimmer (#2410): gated attention output, unscaled embedding RMS-norm, post-norm eps 1e-8, logit multiplier before the soft-cap.
+    private readonly bool _museGlimmer;
+    private readonly float _logitMultiplier = 1.0f;
+    private readonly float _postNormEps;
+    private SigmoidGateMulF32Kernel? _attnGateMul;
     // Device-resident Q8_0 token-embedding gather (issue #352). Non-null only when
     // VulkanWeights kept the embedding table in its raw Q8_0 layout instead of
     // widening it to F32; null => the legacy vkCmdCopyBuffer F32 row gather.
@@ -1724,6 +1729,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     internal bool IsDenseF16KvEligible =>
         Config.Architecture is DotLLM.Core.Configuration.Architecture.Llama or DotLLM.Core.Configuration.Architecture.Mistral
             or DotLLM.Core.Configuration.Architecture.Qwen or DotLLM.Core.Configuration.Architecture.Phi
+            or DotLLM.Core.Configuration.Architecture.MuseGlimmer   // #2410: plain GQA hd128, windowed + NoPE layers, QK-norm; no sinks
             or DotLLM.Core.Configuration.Architecture.Glm4Moe   // #1600: plain GQA hd128 + partial NeoX RoPE; the F16 twins take ropeDim
             or DotLLM.Core.Configuration.Architecture.Granite   // plain GQA SwiGLU; the Granite scalars act on the score scale (scaleOverride) and sublayer outputs, never on KV storage
         && Config.MlaConfig is null && Config.NumSharedKvLayers == 0 && !Config.HasDistinctValueHeadDim
@@ -2188,7 +2194,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// which address rows by absolute position. A pipeline stage keeps full rows (its cache slots are stage-local).
     /// </remarks>
     public bool SupportsCompactSlidingKv =>
-        Config.Architecture == DotLLM.Core.Configuration.Architecture.Flint && _firstLayer == 0 && !_headless && !_noTokenEmbed;
+        Config.Architecture is DotLLM.Core.Configuration.Architecture.Flint or DotLLM.Core.Configuration.Architecture.MuseGlimmer && _firstLayer == 0 && !_headless && !_noTokenEmbed;
 
     /// <summary>
     /// Creates a GPU-resident Q8_0/Q4_0 quantized KV-cache on this model's device. Pure-quantized
@@ -2415,6 +2421,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _postNormOnly = config.Architecture == DotLLM.Core.Configuration.Architecture.Olmo2;
         _residualScale = config.ResidualScale ?? 1.0f;
         _logitScale = config.LogitScale ?? 1.0f;
+        _museGlimmer = config.MuseGlimmer is not null;
+        _logitMultiplier = config.MuseGlimmer?.LogitScale ?? 1.0f;
+        _postNormEps = config.MuseGlimmer is not null ? MuseGlimmerConfig.PostNormEpsilon : config.NormEpsilon;
         _embedGatherQ8 = embedGatherQ8;
         _add = add;
         _biasAdd = biasAdd;
@@ -2503,7 +2512,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                     : (false, false, false),
                 skipMlaF32Dequant: VulkanWeights.PlanMlaAbsorbed(gguf, config),
             skipSharedExpertF32Dequant: VulkanWeights.PlanSharedExpertsPacked(gguf, config),
-                allowNvfp4Scales: true, allowGlm4MoeCpu: true);
+                allowNvfp4Scales: true, allowGlm4MoeCpu: true, allowMuseGlimmerCpu: true);
             return BuildModel(device, ownsDevice: true, config, cpuWeights, spvDir, gguf);
         }
         catch
@@ -3435,6 +3444,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             model.InitDenseKvF16Kernels(spvDir);
         if (model.IsDenseF16KvEligible && model.DefaultKvStorage.IsBlockQuantized())
             model.InitDenseBlockKvKernels(spvDir, model.DefaultKvStorage);   // #1884
+        if (config.MuseGlimmer is not null)
+            model._attnGateMul = SigmoidGateMulF32Kernel.Create(device, spvDir);
         if (config.Architecture == DotLLM.Core.Configuration.Architecture.GptOss)
             model.InitGptOss(spvDir);
         if (config.Architecture is DotLLM.Core.Configuration.Architecture.MiMoV2 or DotLLM.Core.Configuration.Architecture.Flint)
@@ -4208,8 +4219,11 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         // on the Vulkan backend yet" is simply untrue and sends the caller down a dead end
         // (issue #324).
         // glm4moe (#1600): the single-device model (allowGptOss) runs it; the pipeline / hybrid hosts keep the refusal.
-        if (!(allowGptOss && config.Architecture == DotLLM.Core.Configuration.Architecture.Glm4Moe))
+        if (!(allowGptOss && config.Architecture is DotLLM.Core.Configuration.Architecture.Glm4Moe or DotLLM.Core.Configuration.Architecture.MuseGlimmer))
             TransformerWeights.ThrowIfArchitectureNeedsDedicatedLoader(config);
+        // Muse Glimmer (#2410): the single-device model runs it; the pipeline-parallel and hybrid Vulkan+CUDA hosts wire none of the gate / ring.
+        if (config.Architecture == DotLLM.Core.Configuration.Architecture.MuseGlimmer && !allowGptOss)
+            throw new NotSupportedException(MuseGlimmerConfig.UnsupportedMessage("Vulkan pipeline-parallel / hybrid"));
 
         // MiMo-V2 (#936): V head_dim != QK head_dim, SWA ring + sinks, packed low-bit expert banks - none of it exists in the Vulkan
         // attention/KV/MoE paths. Loading through the dense model would run and be silently wrong.
@@ -5416,6 +5430,13 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 embScaleValue);
             BarrierComputeToCompute(cmdBuf);
         }
+        // Muse Glimmer: the embedding goes through an unscaled, weightless RMSNorm (llama.cpp build_norm(inpL, nullptr, nullptr, LLM_NORM_RMS)).
+        if (_museGlimmer && !seedFromHidden)
+        {
+            _rmsnorm.Record(cmdBuf, _state.HiddenState, Gemma4OnesVec(), _state.HiddenState,
+                rowCount: seqLen, n: hiddenSize, eps: eps);
+            BarrierComputeToCompute(cmdBuf);
+        }
         if (_currentLora is not null && !seedFromHidden && ModelSiteMutantOrder == ModelSiteLoraMutantOrder.EmbeddingAfterScale)
             ModelSite.ApplyEmbedding(cmdBuf, _currentLora, tokenIds, _state.HiddenState, Config.VocabSize, hiddenSize);   // mutant only: delta after the embedding scale
 
@@ -5596,6 +5617,13 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                     seqLen, lw.VInputDim, lw.VOutputDim);
             }
             RecordQkNorm(cmdBuf, lw, seqLen, numHeads, numKvHeads, headDim, eps);
+            if (lw.AttnGate is not null)
+            {
+                // Muse Glimmer: gate = attn_gate . attn_norm_out (NormOutput still holds the normed input); sigmoid is applied to the attention output below.
+                RecordMatmul(cmdBuf, lw.AttnGate, lw.AttnGateDeviceQuantType, _state.NormOutput, _state.FfnGate,
+                    lw.AttnGateOutputDim, lw.AttnGateInputDim, seqLen);
+                BarrierComputeToCompute(cmdBuf);
+            }
             ProfSample("qkv_proj");
             DpStamp(cmdBuf, DpCatQkv);
 
@@ -5786,6 +5814,13 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 attnOutBuf = _state.Q;
             }
 
+            // Muse Glimmer gated attention: attnOut *= sigmoid(gate) before the output projection.
+            if (lw.AttnGate is not null)
+            {
+                _attnGateMul!.Record(cmdBuf, attnOutBuf, _state.FfnGate, seqLen * lw.AttnGateOutputDim);
+                BarrierComputeToCompute(cmdBuf);
+            }
+
             // BitNet Sub-LN: in-place RMSNorm over the attention output before the
             // output projection. No-op for non-BitNet (AttnSubNormWeight null).
             if (lw.AttnSubNormWeight is { } attnSubNorm)
@@ -5840,7 +5875,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             if (lw.PostAttnNormWeight is { } postAttnNorm1)
             {
                 _rmsnorm.Record(cmdBuf, _state.NormOutput, postAttnNorm1, _state.NormOutput,
-                    rowCount: seqLen, n: hiddenSize, eps: eps);
+                    rowCount: seqLen, n: hiddenSize, eps: _postNormEps);
                 BarrierComputeToCompute(cmdBuf);
             }
 
@@ -6034,7 +6069,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             if (lw.PostFfnNormWeight is { } postFfnNorm1)
             {
                 _rmsnorm.Record(cmdBuf, _state.NormOutput, postFfnNorm1, _state.NormOutput,
-                    rowCount: seqLen, n: hiddenSize, eps: eps);
+                    rowCount: seqLen, n: hiddenSize, eps: _postNormEps);
                 BarrierComputeToCompute(cmdBuf);
             }
 
@@ -6520,7 +6555,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             var dest = new Span<float>((void*)result.DataPointer, seqLen * vocabSize);
             _device.Download(logitsBuf, dest);
             // Per-row Gemma final-logit soft-cap (no-op when FinalLogitSoftcap is null).
-            if ((Config.FinalLogitSoftcap is float cap && cap > 0f) || _logitScale != 1.0f)
+            if ((Config.FinalLogitSoftcap is float cap && cap > 0f) || _logitScale != 1.0f || _logitMultiplier != 1.0f)
                 for (int r = 0; r < seqLen; r++)
                     ApplyFinalLogitSoftcapHost(dest.Slice(r * vocabSize, vocabSize));
         }
@@ -6665,6 +6700,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         // Granite logit scale: logits are DIVIDED by logits_scaling (applied before any soft-cap; Granite has none).
         if (_logitScale != 1.0f)
             TensorPrimitives.Multiply(logits, 1.0f / _logitScale, logits);
+        // Muse Glimmer: logit_scale MULTIPLIES, before the soft-cap (llama.cpp: output * logit_scale, then cap * tanh(x / cap)).
+        if (_logitMultiplier != 1.0f)
+            TensorPrimitives.Multiply(logits, _logitMultiplier, logits);
         if (Config.FinalLogitSoftcap is not float cap || cap <= 0.0f) return;
         float inv = 1.0f / cap;
         TensorPrimitives.Multiply(logits, inv, logits);
@@ -6824,6 +6862,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _g4PleCombine?.InvalidateDescriptorCache();
         _relu2glu?.InvalidateDescriptorCache();
         _embedScale?.InvalidateDescriptorCache();
+        _attnGateMul?.InvalidateDescriptorCache();
         _embedGatherQ8?.InvalidateDescriptorCache();
         _add.InvalidateDescriptorCache();
         _biasAdd.InvalidateDescriptorCache();
@@ -11398,6 +11437,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _attentionQPosKvF16?.Dispose();
         _attentionQPosTiledKvF16?.Dispose();
         _gptOss?.Dispose();
+        _attnGateMul?.Dispose();
         _ropeYarnInvFreq?.Dispose();
         _rope.Dispose();
         _ropeInvFreq?.Dispose();
