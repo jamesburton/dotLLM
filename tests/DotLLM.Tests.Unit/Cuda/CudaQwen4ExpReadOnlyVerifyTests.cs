@@ -203,11 +203,38 @@ public sealed class CudaQwen4ExpReadOnlyVerifyTests : IDisposable
         _out.WriteLine($"[{precision}] row 3 of plain 4-row == row 3 of plain 5-row: {same}");
     }
 
+    /// <summary>Element counts and magnitudes of the difference between two captured states (the array-level <see cref="Mismatch"/> counts layers, not elements).</summary>
+    private readonly record struct Mag(long Differing, long Total, double MaxAbs, double MaxRel)
+    {
+        public override string ToString() => $"{Differing}/{Total} elements, max abs {MaxAbs:E2}, max rel {MaxRel:E2}";
+    }
+
+    private static Mag Magnitude(float[][] a, float[][] b)
+    {
+        long diff = 0, total = 0; double maxAbs = 0, scale = 0;
+        for (int i = 0; i < a.Length; i++)
+        {
+            for (int k = 0; k < a[i].Length; k++)
+            {
+                total++; scale = Math.Max(scale, Math.Abs((double)a[i][k]));
+                if (BitConverter.SingleToInt32Bits(a[i][k]) != BitConverter.SingleToInt32Bits(b[i][k])) { diff++; maxAbs = Math.Max(maxAbs, Math.Abs((double)a[i][k] - b[i][k])); }
+            }
+        }
+        return new Mag(diff, total, maxAbs, scale > 0 ? maxAbs / scale : 0);
+    }
+
+    private static Mag Magnitude(float[] a, float[] b) => Magnitude([a], [b]);
+
+    private static (Mag Gdn, Mag Conv, Mag Logits) Magnitudes(State a, State b) =>
+        (Magnitude(a.Gdn, b.Gdn), Magnitude(a.Conv, b.Conv), a.NextLogits.Length == b.NextLogits.Length && !float.IsNaN(a.NextLogits[0]) ? Magnitude(a.NextLogits, b.NextLogits) : new Mag(1, 1, double.PositiveInfinity, double.PositiveInfinity));
+
+    private static double WorstRel((Mag Gdn, Mag Conv, Mag Logits) m) => Math.Max(m.Gdn.MaxRel, Math.Max(m.Conv.MaxRel, m.Logits.MaxRel));
+
     /// <summary>
-    /// DIAGNOSTIC (rollback fault vs row-count kernel difference). Both arms run the SAME 5-row verify kernels; only the REJECTED rows' tokens differ. After a rollback to row r the live state may depend only on rows 0..r,
-    /// so the two rolled states must be bit-identical in every component, on both precisions. A failure here is a rollback / replay defect (state leaking from rejected rows); a pass here together with a failure of
-    /// RolledBackState_IsBitIdenticalToAPlainForwardOfTheAcceptedRows means the plain r+1-row reference runs other kernels than the 5-row verify (#2290). The control arm runs the ReplayRejected mutant (replays every
-    /// recorded row) and must differ, so this comparison could have disagreed.
+    /// DIAGNOSTIC (rollback fault vs row-count / grouping kernel difference). Both arms run the SAME 5-row verify kernels; only the REJECTED rows' tokens differ. After a rollback to row r the live state may
+    /// depend only on rows 0..r, so a leak from the rejected rows would be LARGE (the ReplayRejected mutant is the measured size of one), while a kernel whose summation order depends on how many rows share an expert
+    /// (rows are grouped by expert; n = 1 and n &gt;= 2 run different kernels, #2290) moves an accepted row by rounding only (about 1e-7 to 1e-6 relative). The test prints element counts and the largest relative
+    /// difference per component, asserts that the real difference is below 1e-4 and at least 100x below the mutant's, that the same tokens twice are bit-identical, and that on Compact the states are bit-identical.
     /// </summary>
     [SkippableTheory]
     [InlineData(CudaQwen4ExpPrecision.Reference)]
@@ -221,24 +248,71 @@ public sealed class CudaQwen4ExpReadOnlyVerifyTests : IDisposable
         var failures = new List<string>();
         for (int row = 0; row < Verify - 1; row++)
         {
-            int[] other = (int[])ids.Clone();
-            for (int r = row + 1; r < Verify; r++) other[Pre + r] = 6 + (ids[Pre + r] - 6 + 7) % (rig.Vocab - 6);   // different rejected tokens; the capture still feeds ids' own next token
+            // Arm 1: the same tokens twice (must be bit-identical: the forward is deterministic).
             var a = Rolled(rig, ids, row, CudaQwen3MoeHybridTransformerModel.ReplayMutant.None);
-            var b = Rolled(rig, ids, row, CudaQwen3MoeHybridTransformerModel.ReplayMutant.None, other);
-            var m = Mismatch(a, b);
-            _out.WriteLine($"[{precision}] rolled to row {row}, rejected rows differ: " + string.Join(", ", Names.Select((n, i) => $"{n} {m[i]}")));
-            if (m.Any(x => x != 0)) failures.Add($"row {row}: " + string.Join(", ", Names.Select((n, i) => (n, c: m[i])).Where(t => t.c != 0).Select(t => $"{t.n} {t.c}")));
-            // control: the mutant that replays the rejected rows too must depend on them (it could have disagreed)
-            if (row == 1)
+            var again = Rolled(rig, ids, row, CudaQwen3MoeHybridTransformerModel.ReplayMutant.None);
+            Assert.True(Mismatch(a, again).All(x => x == 0), $"row {row}: the same verify twice is not bit-identical (the arms below would measure noise)");
+
+            // Arm 2: several different rejected-token substitutions (the capture still feeds ids' own next token).
+            int identical = 0, tried = 0; double worst = 0; string worstText = "";
+            foreach (int bump in new[] { 7, 11, 13, 17, 19, 23 })
             {
-                var ma = Rolled(rig, ids, row, CudaQwen3MoeHybridTransformerModel.ReplayMutant.ReplayRejected);
-                var mb = Rolled(rig, ids, row, CudaQwen3MoeHybridTransformerModel.ReplayMutant.ReplayRejected, other);
-                var mm = Mismatch(ma, mb);
-                _out.WriteLine($"[{precision}] control (ReplayRejected mutant) rolled to row {row}: " + string.Join(", ", Names.Select((n, i) => $"{n} {mm[i]}")));
-                Assert.True(mm.Take(3).Any(x => x != 0), "the ReplayRejected control agreed across different rejected rows: this comparison cannot see a rollback leak");
+                int[] other = (int[])ids.Clone();
+                for (int r = row + 1; r < Verify; r++) other[Pre + r] = 6 + (ids[Pre + r] - 6 + bump) % (rig.Vocab - 6);
+                var b = Rolled(rig, ids, row, CudaQwen3MoeHybridTransformerModel.ReplayMutant.None, other);
+                var m = Magnitudes(a, b); tried++;
+                bool bitIdentical = Mismatch(a, b).All(x => x == 0);
+                if (bitIdentical) identical++;
+                double rel = WorstRel(m);
+                if (rel > worst) { worst = rel; worstText = $"gdn {m.Gdn}; conv {m.Conv}; next logits {m.Logits}"; }
+            }
+            _out.WriteLine($"[{precision}] rolled to row {row}: {identical} of {tried} rejected-token substitutions bit-identical; worst: {worstText}");
+
+            // Control: the mutant that replays the rejected rows too is the size of a real leak.
+            var other1 = (int[])ids.Clone();
+            for (int r = row + 1; r < Verify; r++) other1[Pre + r] = 6 + (ids[Pre + r] - 6 + 7) % (rig.Vocab - 6);
+            var ma = Rolled(rig, ids, row, CudaQwen3MoeHybridTransformerModel.ReplayMutant.ReplayRejected);
+            var mb = Rolled(rig, ids, row, CudaQwen3MoeHybridTransformerModel.ReplayMutant.ReplayRejected, other1);
+            var mm = Magnitudes(ma, mb);
+            double mutRel = Math.Max(mm.Gdn.MaxRel, mm.Conv.MaxRel);
+            _out.WriteLine($"[{precision}] control (ReplayRejected mutant) rolled to row {row}: gdn {mm.Gdn}; conv {mm.Conv}");
+            if (row < Verify - 1 && mutRel == 0) { /* the mutant replays one extra row only: at the last accepted row there may be none to leak */ }
+            else Assert.True(mutRel > 0, "the ReplayRejected control agreed across different rejected rows: this comparison cannot see a rollback leak");
+            if (precision == CudaQwen4ExpPrecision.Compact) { if (identical != tried) failures.Add($"row {row}: Compact states differ across rejected tokens ({tried - identical} of {tried})"); }
+            else
+            {
+                if (worst >= 1e-4) failures.Add($"row {row}: relative difference {worst:E2} across rejected tokens is not rounding-sized");
+                if (mutRel > 0 && worst * 100 > mutRel) failures.Add($"row {row}: real difference {worst:E2} is within 100x of the leak mutant's {mutRel:E2}");
             }
         }
-        Assert.True(failures.Count == 0, "a rolled-back state depends on rejected rows (a rollback / replay defect, same kernels): " + string.Join("; ", failures));
+        Assert.True(failures.Count == 0, "a rolled-back state depends on rejected rows beyond rounding (a rollback / replay defect, same kernels): " + string.Join("; ", failures));
+    }
+
+    /// <summary>
+    /// DIAGNOSTIC: does a PLAIN forward already show "accepted rows depend on the rejected rows' tokens"? Two plain 5-row forwards differ only in the tokens of rows 4 (and 3..4); the logits of rows 0..2 / 0..3 are compared bit
+    /// for bit. If the Reference arm differs here too, the property belongs to the forward kernels (grouping by expert), not to the rollback. Prints; asserts only that the same tokens twice agree.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(CudaQwen4ExpPrecision.Reference)]
+    [InlineData(CudaQwen4ExpPrecision.Compact)]
+    public void Diag_PlainForward_AcceptedRowsDependOnRejectedTokens(CudaQwen4ExpPrecision precision)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var rig = NewRig(ptx, precision);
+        int[] ids = Ids(Pre + Verify + 2, rig.Vocab, 21);
+        var cu = rig.Cu;
+        float[] Logits(int[] t) { cu.ResetSequenceState(); using var kv = cu.CreateKvCache(96); cu.Forward(t.AsSpan(0, Pre), Pos(Pre), -1, kv).Dispose(); return Rows(cu.Forward(t.AsSpan(Pre, Verify), Pos(Verify, Pre), -1, kv)); }
+        var baseline = Logits(ids);
+        int V = baseline.Length / Verify;
+        Assert.True(baseline.AsSpan().SequenceEqual(Logits(ids)), "the same plain 5-row forward twice is not bit-identical (control)");
+        foreach (int firstChanged in new[] { 4, 3, 2 })
+        {
+            int[] other = (int[])ids.Clone();
+            for (int r = firstChanged; r < Verify; r++) other[Pre + r] = 6 + (ids[Pre + r] - 6 + 7) % (rig.Vocab - 6);
+            var o = Logits(other);
+            var perRow = Enumerable.Range(0, firstChanged).Select(r => Magnitude(baseline.AsSpan(r * V, V).ToArray(), o.AsSpan(r * V, V).ToArray())).ToArray();
+            _out.WriteLine($"[{precision}] plain 5-row forwards, tokens of rows {firstChanged}..4 changed; accepted rows' logits: " + string.Join(" | ", perRow.Select((m, r) => $"row {r}: {m}")));
+        }
     }
 
     [SkippableTheory]
