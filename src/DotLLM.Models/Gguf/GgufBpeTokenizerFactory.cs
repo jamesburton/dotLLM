@@ -86,7 +86,9 @@ public static class GgufBpeTokenizerFactory
         // SPM/BPE models keep the historical BOS-agnostic Encode (their chat templates carry BOS).
         string arch = archName;
         // Ripple (#1643): resolved explicitly so a plain Encode() can never prepend BOS (the resolver forces false without a key).
-        if (arch is "gemma" or "gemma2" or "gemma3" or "gemma4" or "gemma-embedding" or "ricursive")
+        // Nemotron-H / Nemotron-H-MoE (#2432): Cascade-3's template carries no BOS but its GGUF says add_bos_token = true (tekken), so llama.cpp
+        // prepends <s> to every rendered prompt; Lightning declares false, and a template that already starts with <s> is deduplicated by Encode.
+        if (arch is "gemma" or "gemma2" or "gemma3" or "gemma4" or "gemma-embedding" or "ricursive" or "nemotron_h" or "nemotron_h_moe")
             tokenizer.AddBosToken = GgufAddBosResolver.Resolve(metadata);
         // EmbeddingGemma frames every text as <bos> ... <eos> (sentence-transformers tokenizer template; llama.cpp add_eos_token).
         if (arch == "gemma-embedding")
