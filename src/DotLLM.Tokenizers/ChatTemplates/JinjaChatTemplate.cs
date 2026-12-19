@@ -175,15 +175,19 @@ public sealed class JinjaChatTemplate : IChatTemplate
             var tools = new List<object?>();
             foreach (var tool in options.Tools)
             {
+                var functionDict = new Dictionary<string, object?>
+                {
+                    ["name"] = Guard(tool.Name),
+                    ["description"] = Guard(tool.Description),
+                    ["parameters"] = Guard(ParseJsonToDict(tool.ParametersSchema)),
+                };
+                // Only when the client sent it: an always-present key would show up in templates that loop over extra keys.
+                if (tool.Strict is { } strict)
+                    functionDict["strict"] = strict;
                 var toolDict = new Dictionary<string, object?>
                 {
                     ["type"] = "function",
-                    ["function"] = new Dictionary<string, object?>
-                    {
-                        ["name"] = Guard(tool.Name),
-                        ["description"] = Guard(tool.Description),
-                        ["parameters"] = Guard(ParseJsonToDict(tool.ParametersSchema)),
-                    }
+                    ["function"] = functionDict,
                 };
                 tools.Add(toolDict);
             }

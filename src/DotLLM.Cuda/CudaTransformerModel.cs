@@ -4797,8 +4797,10 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// <param name="host">Host name for the message.</param>
     /// <param name="allowFoldedGraniteScalars">The host applies a Granite attention multiplier that folds into RoPE
     /// (<see cref="ModelConfig.GraniteScalarsFoldIntoRope"/>, TwIL-8B) on every layer it runs (#1851).</param>
-    internal static void RejectGemmaForCompositeHost(ModelConfig config, string host, bool allowFoldedGraniteScalars = false)
+    /// <param name="allowMuseGlimmer">The host implements the Muse Glimmer body (gate, sandwich norms, embedding norm, NoPE layers, scale-then-softcap head) on every layer it runs (#2424).</param>
+    internal static void RejectGemmaForCompositeHost(ModelConfig config, string host, bool allowFoldedGraniteScalars = false, bool allowMuseGlimmer = false)
     {
+        if (allowMuseGlimmer && config.MuseGlimmer is not null) return;   // #2424: HybridTransformerModel implements the Muse body on both halves
         bool graniteScalars = config.HasGraniteScalars && !(allowFoldedGraniteScalars && config.GraniteScalarsFoldIntoRope);
         if (UsesF32DenseForward(config) || graniteScalars || config.QkNormWholeProjection
             || config.NoRopeLayers is { Count: > 0 })
