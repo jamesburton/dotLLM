@@ -83,7 +83,7 @@ public sealed partial class VulkanNemotronHTransformerModel
         var sites = new Dictionary<(int, string), int>();
         int n = 0;
         foreach (var (layer, proj, _, _) in adapter.EnumerateWeights()!)
-            if (!NemotronHLora.TryParseExpertSite(proj, out _, out _)) sites[(layer, proj)] = n++ / LoraSitesPerShard;
+            if (layer != LoraAdapter.ModelLayerIndex && !NemotronHLora.TryParseExpertSite(proj, out _, out _)) sites[(layer, proj)] = n++ / LoraSitesPerShard;   // model sites use the helper's own kernels (#2333)
         var packed = new Dictionary<(int, string, int), int>();
         int m = 0;
         for (int l = 0; l < Config.NumLayers; l++)
@@ -110,8 +110,24 @@ public sealed partial class VulkanNemotronHTransformerModel
         foreach (var k in _moeLoraPacked) k.InvalidateDescriptorCache();
     }
 
+    private VulkanModelSiteLora? _modelSite;
+
+    /// <summary>The embedding / LM-head LoRA helper (#2333), created on first use.</summary>
+    private VulkanModelSiteLora ModelSite => _modelSite ??= new VulkanModelSiteLora(_device, _spvDir)
+    {
+        // DoRA's g is computed from the host-readable base tables (#2333 phase 2); a tied head reads the embedding table (the loader gives the head that pointer).
+        TableProvider = embedding => embedding ? _weights.SiteEmbedTable : _weights.SiteHeadTable,
+    };
+
+    /// <summary>Test seam: the model-site mutant of this host's helper.</summary>
+    internal ModelSiteLoraMutant ModelSiteMutant { get => ModelSite.Mutant; set => ModelSite.Mutant = value; }
+
+    /// <summary>Embedding / head delta chains recorded (proof hooks).</summary>
+    internal (long Embedding, long Head) ModelSiteApplied => (_modelSite?.AppliedEmbedding ?? 0, _modelSite?.AppliedHead ?? 0);
+
     private void DisposeLoraKernels()
     {
+        _modelSite?.Dispose();
         foreach (var list in _loraKernels) { foreach (var k in list) k?.Dispose(); list.Clear(); }
         foreach (var k in _moeLoraPacked) k.Dispose();
         _moeLoraPacked.Clear();
@@ -126,14 +142,15 @@ public sealed partial class VulkanNemotronHTransformerModel
     internal static bool IsVulkanLoraSiteName(string proj) => NemotronHLora.Classify(proj) != NemotronHLora.SiteKind.None;
 
     /// <summary>This host's uploader contract (#2215): routed experts packed per (layer, projection), every other admitted site staged.</summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanNemotronHTransformerModel), PackExperts: true);
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanNemotronHTransformerModel), PackExperts: true, ModelSiteDora: true);
 
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        LoraDora.RequireNone(adapter, nameof(VulkanNemotronHTransformerModel));   // #2171: first, so even an unbuilt host refuses DoRA by name
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(VulkanNemotronHTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333: a DoRA magnitude on a model site is refused by site name
+        LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanNemotronHTransformerModel), VulkanModelSiteSupport.BothDora);   // #2171: first, so even an unbuilt host refuses DoRA by name
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        NemotronHLora.Validate(adapter, nameof(VulkanNemotronHTransformerModel), Config.NumLayers, LoraSiteShape);
+        NemotronHLora.Validate(adapter, nameof(VulkanNemotronHTransformerModel), Config.NumLayers, LoraSiteShape, VulkanModelSiteSupport.BothDora, Config.VocabSize, Config.HiddenSize);
         _loraValidated = adapter;
     }
 
@@ -181,7 +198,7 @@ public sealed partial class VulkanNemotronHTransformerModel
         long before = _loraCache.Epoch;   // an eviction + upload keeps Count but frees buffers: compare the epoch
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), LoraSiteContract);
         LoraKernel(vk.Format);
-        long needed = (long)maxRows * vk.Rank * LoraTmpElemBytes(vk.Format);
+        long needed = (long)maxRows * Math.Max(vk.Rank, vk.MaxLayerSiteRank) * LoraTmpElemBytes(vk.Format);   // a site's own rank can exceed the adapter default (#2172)
         bool changed = _loraCache.Epoch != before;
         if (_loraTmp is null || _loraTmpBytes < needed)
         {
@@ -194,6 +211,7 @@ public sealed partial class VulkanNemotronHTransformerModel
             _loraTmpBytes = needed;
             changed = true;
         }
+        if (VulkanModelSiteLora.AnyActive(vk)) ModelSite.Prepare(vk, maxRows);   // #2333: the model sites' own F32 tmp, before anything is recorded
         if (changed || !ReferenceEquals(_loraCachesFor, adapter))
         {
             ShardLoraSites(adapter, vk);

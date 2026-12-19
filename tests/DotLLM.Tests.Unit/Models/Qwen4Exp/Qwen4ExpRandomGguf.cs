@@ -49,6 +49,8 @@ internal sealed record Q4eQuant
     public QuantizationType HcUp { get; init; } = QuantizationType.F32;
     /// <summary>Gated-residual inject projections (F32 unless a fixture mirrors the real 35B file's Q8_0 <c>down_inject</c>, #2239 V4).</summary>
     public QuantizationType HcInject { get; init; } = QuantizationType.F32;
+    /// <summary>GDN alpha / beta projections (F32 unless a fixture mirrors the real 35B file's Q8_0 <c>ssm_beta_alpha</c>, #2239).</summary>
+    public QuantizationType GdnAlphaBeta { get; init; } = QuantizationType.F32;
     public QuantizationType Embed { get; init; } = QuantizationType.F32;
     public QuantizationType Table { get; init; } = QuantizationType.F32;
     public QuantizationType Indexer { get; init; } = QuantizationType.F32;
@@ -322,8 +324,8 @@ internal static class Qwen4ExpRandomGguf
                 var a = Randn(g.Nv, 0.25f, -0.7f);
                 for (int i = 0; i < a.Length; i++) a[i] = -MathF.Abs(a[i]) - 0.1f;   // decay base must be negative
                 Add(b + "ssm_a", [g.Nv], a, QuantizationType.F32);
-                Mat(b + "ssm_beta.weight", H, g.Nv, QuantizationType.F32);
-                Mat(b + "ssm_alpha.weight", H, g.Nv, QuantizationType.F32);
+                Mat(b + "ssm_beta.weight", H, g.Nv, q.GdnAlphaBeta);
+                Mat(b + "ssm_alpha.weight", H, g.Nv, q.GdnAlphaBeta);
                 Norm(b + "ssm_norm.weight", g.DState);
                 Mat(b + "ssm_out.weight", gdnV, H, q.Proj);
             }

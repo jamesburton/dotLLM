@@ -57,6 +57,8 @@ internal sealed class JinjaEvaluator
         ["replace"] = (input, args) => ReplaceFilter(input, args),
         ["selectattr"] = (input, args) => SelectAttrFilter(input, args),
         ["map"] = (input, args) => MapFilter(input, args),
+        // unique(case_sensitive=false): first occurrences in order; strings compare case-insensitively unless case_sensitive (Muse Glimmer's recipient list, #2405).
+        ["unique"] = (input, args) => UniqueFilter(input, args.Count > 0 && IsTruthy(args[0])),
         ["safe"] = (input, _) => input, // no-op: marks string as HTML-safe (irrelevant for LLM templates)
     };
 
@@ -677,6 +679,28 @@ internal sealed class JinjaEvaluator
         return expr.Negated ? !defined : defined;
     }
 
+    private static List<object?> UniqueFilter(object? input, bool caseSensitive)
+    {
+        var seen = new HashSet<object?>(caseSensitive ? EqualityComparer<object?>.Default : new CaseFoldComparer());
+        var result = new List<object?>();
+        if (input is IEnumerable e and not string)
+            foreach (var item in e)
+                if (seen.Add(item)) result.Add(item);
+        return result;
+    }
+
+    private sealed class CaseFoldComparer : IEqualityComparer<object?>
+    {
+        bool IEqualityComparer<object?>.Equals(object? x, object? y)
+            => x is string a && y is string b ? string.Equals(a, b, StringComparison.OrdinalIgnoreCase) : object.Equals(x, y);
+        public int GetHashCode(object? o) => o is string s ? StringComparer.OrdinalIgnoreCase.GetHashCode(s) : o?.GetHashCode() ?? 0;
+    }
+
+    private static bool SameAs(object? a, object? b)
+        => a is null ? b is null
+         : a is bool x ? b is bool y && x == y
+         : ReferenceEquals(a, b);
+
     private object? EvalIsTest(IsTestExpr expr)
     {
         var value = EvalExpr(expr.Target);
@@ -701,6 +725,8 @@ internal sealed class JinjaEvaluator
             "true" => value is true,
             "false" => value is false,
             "callable" => false, // we don't support callable test
+            // Jinja2 `sameas`: identity (`is`). Singletons (none, true, false) are the use case; an Undefined operand is never the same as a literal.
+            "sameas" => SameAs(value, expr.Argument is null ? Undefined : EvalExpr(expr.Argument)),
             _ => throw new JinjaException($"Unknown test: {expr.TestName}")
         };
         return expr.Negated ? !result : result;

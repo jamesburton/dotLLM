@@ -177,9 +177,14 @@ internal static unsafe class OlalaLoraFixture
     }
 
     /// <summary>Writes the fixture GGUF; when <paramref name="merge"/> is given its deltas are folded into the weights (the oracle).</summary>
-    public static void WriteGguf(string path, ILoraAdapter? merge = null)
+    public static void WriteGguf(string path, ILoraAdapter? merge = null, DotLLM.Tests.Unit.Models.Lora.SiteTables? sites = null)
     {
         var tensors = Tensors();
+        if (sites is not null)   // vocabulary-sized replacement tables for the model-site suites (#2334); a null head = tied checkpoint
+        {
+            tensors["token_embd.weight"] = new T([Hidden, sites.Vocab], sites.Emb);
+            if (sites.Head is null) tensors.Remove("output.weight"); else tensors["output.weight"] = new T([Hidden, sites.Vocab], sites.Head);
+        }
         if (merge is not null)
         {
             foreach (var (l, proj, _, w) in merge.EnumerateWeights()!)
@@ -200,7 +205,7 @@ internal static unsafe class OlalaLoraFixture
         }
         var g = new GgufWriter();
         g.AddString("general.architecture", "olala");
-        g.AddUInt32("olala.embedding_length", Hidden); g.AddUInt32("olala.block_count", Layers); g.AddUInt32("olala.vocab_size", Vocab);
+        g.AddUInt32("olala.embedding_length", Hidden); g.AddUInt32("olala.block_count", Layers); g.AddUInt32("olala.vocab_size", (uint)(sites?.Vocab ?? Vocab));
         g.AddUInt32("olala.context_length", 64);
         g.AddUInt32("olala.attention.head_count", Signal + Noise); g.AddUInt32("olala.attention.head_count_kv", Noise); g.AddUInt32("olala.attention.key_length", Hd);
         g.AddFloat32("olala.attention.layer_norm_rms_epsilon", 1e-6f); g.AddUInt32("olala.attention.sliding_window", Window);

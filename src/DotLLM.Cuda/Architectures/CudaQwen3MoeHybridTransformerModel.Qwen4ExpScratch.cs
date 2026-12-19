@@ -22,7 +22,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             m => Console.Error.WriteLine($"[dotllm] qwen4exp CUDA {m}{host.MemoryNote()}"));
     }
 
-    /// <summary>The automatic chunk once chosen (0 before the first forward longer than <see cref="Q4AutoDecisionRows"/>). It only ever shrinks, when a later forward needs buffers that no longer fit beside it.</summary>
+    /// <summary>The automatic chunk once chosen (0 before the first forward longer than <see cref="Q4AutoDecisionRows"/>). It shrinks when a later forward needs buffers that no longer fit beside it, and grows back one doubling at the start of a new sequence once the card has had room for a while (#2343, <see cref="PrefillScratchPlanner.GrowAfterForwards"/>).</summary>
     internal int Q4AutoChunkChosen => _q4Scratch?.ChosenRows ?? 0;
 
     /// <summary>Times the chosen chunk had to shrink.</summary>

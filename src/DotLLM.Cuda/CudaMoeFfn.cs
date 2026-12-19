@@ -1519,7 +1519,16 @@ public sealed unsafe class CudaMoeScratch : IDisposable
     private nint _groupedUpF16;       // [K_active_max, I_max] halfs
     private nint _groupedPtrArrays;   // 4 × K_active_max nints (8 bytes each)
     private nint _hostTopkIdx;        // pinned host [maxBatch] int32
-    private readonly Dictionary<CudaMoeLayerWeights, nint> _expertTables = new(ReferenceEqualityComparer.Instance);
+    // #2342: keyed by the bank (its expert count and first pointers), not by the CudaMoeLayerWeights object: a host that builds a new view of the same bank on every call (the
+    // qwen3moe-hybrid host) never hit the old reference-keyed cache and allocated one more table per layer per decoded token. The pointer lists are kept to check a hit.
+    private readonly record struct ExpertTableKey(int Experts, nint Gate0, nint Up0, nint Down0);
+    private sealed class ExpertTableEntry(nint table, nint[] gate, nint[] up, nint[] down)
+    {
+        public nint Table = table;
+        public readonly nint[] Gate = gate, Up = up, Down = down;
+    }
+    private readonly Dictionary<ExpertTableKey, ExpertTableEntry> _expertTables = new();
+    private readonly List<nint> _retiredExpertTables = new();
     private long _groupedActiveMax;   // K_active_max actually allocated for
     private long _groupedIMax;        // I_max actually allocated for
 
@@ -1588,8 +1597,14 @@ public sealed unsafe class CudaMoeScratch : IDisposable
     /// </summary>
     internal unsafe nint ExpertTable(CudaMoeLayerWeights weights)
     {
-        if (_expertTables.TryGetValue(weights, out nint table)) return table;
         int e = weights.NumExperts;
+        var key = new ExpertTableKey(e, e > 0 ? weights.GateProj[0] : 0, e > 0 ? weights.UpProj[0] : 0, e > 0 ? weights.DownProj[0] : 0);
+        bool known = _expertTables.TryGetValue(key, out var entry);
+        if (known && entry!.Gate.AsSpan().SequenceEqual(weights.GateProj.AsSpan(0, e))
+            && entry.Up.AsSpan().SequenceEqual(weights.UpProj.AsSpan(0, e)) && entry.Down.AsSpan().SequenceEqual(weights.DownProj.AsSpan(0, e)))
+            return entry.Table;   // allocation-free on the decode path: one lookup and 3 x E compares
+        // A bank whose first pointers match but whose others differ is another bank: a new table is built. The old one may still be read by queued work, so it is retired and freed with the scratch.
+        if (known) _retiredExpertTables.Add(entry!.Table);
         var host = new long[3 * e];
         for (int i = 0; i < e; i++)
         {
@@ -1598,10 +1613,10 @@ public sealed unsafe class CudaMoeScratch : IDisposable
             host[2 * e + i] = weights.DownProj[i];
         }
         long bytes = host.Length * sizeof(long);
-        CudaDriverApi.cuMemAlloc_v2(out table, (nuint)bytes).ThrowOnError();
+        CudaDriverApi.cuMemAlloc_v2(out nint table, (nuint)bytes).ThrowOnError();
         fixed (long* p = host)
             CudaDriverApi.cuMemcpyHtoD_v2(table, (nint)p, (nuint)bytes).ThrowOnError();
-        _expertTables[weights] = table;
+        _expertTables[key] = new ExpertTableEntry(table, weights.GateProj[..e], weights.UpProj[..e], weights.DownProj[..e]);
         return table;
     }
 
@@ -1834,7 +1849,9 @@ public sealed unsafe class CudaMoeScratch : IDisposable
     public void Dispose()
     {
         Free();
-        foreach (nint t in _expertTables.Values) CudaDriverApi.cuMemFree_v2(t);
+        foreach (var t in _expertTables.Values) CudaDriverApi.cuMemFree_v2(t.Table);
+        foreach (nint t in _retiredExpertTables) CudaDriverApi.cuMemFree_v2(t);
+        _retiredExpertTables.Clear();
         _expertTables.Clear();
         _capSeqLen = 0;
     }

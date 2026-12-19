@@ -1,0 +1,30 @@
+#version 450
+// F32 -> F16 rounding-mode probe, computed-value contexts (#2246): the dequant pattern float16_t(scl * float(q) - mn) (a mul-sub feeding the convert, which a backend may contract
+// or fuse with the convert), the same through a shared-memory F16 tile, and F16 arithmetic (float16_t * float16_t). Test-only. Input groups of 4 words: a (F32 bits), q (int), mn (F32 bits), pad.
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer BufIn   { uint inW[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufMulSub { float16_t outMulSub[]; };   // float16_t(a * float(q) - mn)
+layout(set = 0, binding = 2, std430) writeonly buffer BufShared { float16_t outShared[]; };   // same value through a shared F16 tile
+layout(set = 0, binding = 3, std430) writeonly buffer BufMulOnly { float16_t outMulOnly[]; };  // float16_t(a * float(q))
+layout(set = 0, binding = 4, std430) writeonly buffer BufH16Mul { float16_t outH16Mul[]; };   // float16_t(a) * float16_t(q) in F16 arithmetic
+layout(push_constant) uniform PushConstants { uint n; } pc;   // number of groups
+
+shared float16_t tile[64];
+
+void main() {
+    uint g = gl_GlobalInvocationID.x;
+    bool live = g < pc.n;
+    float a = 0.0, mn = 0.0; int q = 0;
+    if (live) { a = uintBitsToFloat(inW[g * 4u]); q = int(inW[g * 4u + 1u]); mn = uintBitsToFloat(inW[g * 4u + 2u]); }
+    float16_t v = float16_t(a * float(q) - mn);
+    tile[gl_LocalInvocationID.x] = float16_t(a * float(q) - mn);
+    barrier();
+    if (!live) return;
+    outMulSub[g] = v;
+    outShared[g] = tile[gl_LocalInvocationID.x];
+    outMulOnly[g] = float16_t(a * float(q));
+    outH16Mul[g] = float16_t(a) * float16_t(q);
+}

@@ -464,16 +464,19 @@ why; it is never served by another cache (#1888).
 | any | head dim not a power of two or above 256 | refused (#1897) |
 | any | per-layer KV widths, or a V head dim that differs from K | refused (#1898) |
 | any | MLA models (DeepSeek-V2/V3, GLM-4.7-Flash, Kimi): their attention keeps its own latent KV | refused (#1899) |
-| Qwen4-35B-A3B (`qwen4exp`) on CPU, CUDA, Vulkan | `serve` needs no `--no-paged` (this host never uses the paged pool); MTP head attaches in the same format; opt-in, F16 stays the default | runs in place (MSE), including the MTP head (#2299) |
+| Qwen4-35B-A3B (`qwen4exp`) on CPU, CUDA, Vulkan | `serve` needs no `--no-paged` (this host never uses the paged pool); MTP head attaches in the same format; the default on an explicit Vulkan device (tq8, #2299), opt-in on CPU and CUDA where F16 stays the default | runs in place (MSE), including the MTP head (#2299) |
 | any | other hybrid, recurrent and pipeline hosts, or a missing kernel | refused (#1900) |
 | any | speculative draft model, or an attaching MTP head (a host answers for its own head: the qwen4exp hosts accept it) | refused (#1901) |
 | any | `--cache-window > 0` | refused: a TurboQuant cache holds codes only, with no original-space window to keep |
 
 - **Qwen4-35B-A3B (`qwen4exp`, #2299)**: 10 QSA layers x 2 KV heads x head dim 256. Bytes per context token for the QSA K+V (the indexer's keys
   and the GDN state are separate): F16 20,480; q8_0 10,880 on CUDA (34-byte blocks) and 11,520 on Vulkan; **tq8 10,320; tq4 5,200**; the MTP head's own
-  K/V adds 520 at tq4 (one layer). F16 stays the default; TurboQuant is opt-in with `--cache-type-k tq4 --cache-type-v tq4` (or `tq8`), on CPU, Vulkan and
-  CUDA. The host owns its KV and never uses the paged pool, so `serve` needs no `--no-paged`. Below 8 bits startup prints a lower-precision warning:
-  tq4 is reported, not gated (tq8 passes the KL gate of 0.0389: Vulkan 0.0252 / 0.0197 at c256 / 8K, tq4 0.0287 / 0.0270). Kernels: CPU gather over codes; Vulkan
+  K/V adds 520 at tq4 (one layer). **Default (James, 2026-12-18): tq8 on Vulkan** when `--device vulkan[:N]` is explicit and neither a `--cache-type`/`--kv-quant` flag nor
+  `DOTLLM_VK_QWEN4EXP_KV` names a format (also not with `DOTLLM_VK_QWEN4EXP_QSA=0`, `--cache-window`, a draft model or an Edge0 skeleton); the load logs the choice and how
+  to get F16 (`--cache-type-k f16 --cache-type-v f16`, or `DOTLLM_VK_QWEN4EXP_KV=f16`). tq8 halves the KV (10,960 vs 21,120 B/token with the 640 B/token indexer, 0.52x), the KL is
+  F16-level and decode / pp512 are within run noise up to 32K (the #2299 measurement). `--device auto`, CUDA and CPU keep F16 (the CUDA grid is to be re-measured on the RTX 3060; `auto` is decided
+  after the load). TurboQuant stays opt-in there with `--cache-type-k tq4 --cache-type-v tq4` (or `tq8`). The host owns its KV and never uses the paged pool, so `serve` needs no `--no-paged`. Below 8 bits startup prints a lower-precision warning:
+  tq4 passes the KL gate of 0.0389 too (Vulkan 0.0287 / 0.0270 at c256 / 8K, +0.006 / +0.008 over F16) but is the only format visibly above F16; tq8 is 0.0252 / 0.0197. Kernels: CPU gather over codes; Vulkan
   `qsa_attention_kvtq` (per-head scalar twin: any width, any row count) plus the speed twins of #2299 V3 for tq4 / tq8 at head dim 256: `qsa_attention_gqa_kvtq`
   (1-15 rows, one KV head per workgroup, centroid table in LDS, the K norm scales the finished score and the V norm folds into the softmax weight),
   `qsa_dense_flash_kvtq_nosplit` (prefill below the QSA budget) and `qsa_attention_cm_kvtq` (prefill past it; 16 or more rows); the two matrix kernels decode
@@ -690,6 +693,32 @@ only plans (`TryPlan` / `Commit`); each backend carries out the move.
   32K 3.06 → 0.97 GiB, 262K 24.5 → 7.09 GiB.
 - Tests: `FlintVulkanCompactKvTests` (synthetic Flint, window 20: an overlapping in-ring compaction, a grown ring and direct decode
   compactions against the full-length F16 cache and the CPU compact cache; rollback within / past the margin; reset and reuse).
+
+### Muse Glimmer ring contract (#2410; CPU + Vulkan + CUDA)
+
+Muse Glimmer 1.5 has 39 sliding layers (window 2048, RoPE) and 13 global layers (NoPE), pattern [S, S, S, G]. At 1M context only the 13 global layers may grow.
+There is **one ring design on every device**: the compacting buffer of `SlidingWindowRows` (`DotLLM.Core.Attention`, #1169 / #1176), not modular
+indexing. A device port implements exactly this contract and no other layout:
+
+1. **Geometry.** `KvGeometry.FromConfig(config, compactSlidingWindows: true)` marks layer `l` windowed with `W = config.SlidingWindowOf(l)` (2048 on S layers, 0 on G).
+   Global layers use absolute rows, `maxSeqLen` capacity.
+2. **Rows.** A windowed layer owns `2 * (W - 1 + 64)` rows (`+ baseAlignment - 1` where the kernels tile from row 0: Vulkan 256 -> `SlidingWindowRows(..., baseAlignment: 256)`).
+   Row `r` holds absolute position `BaseOf(layer) + r`. Rows are stored **after RoPE** (S layers), so a move never re-rotates; G layers have no RoPE.
+3. **Append.** Before writing positions `[minPos, maxPos]`, call `TryPlan(layer, minPos, maxPos, currentLength, out move)`. If true, copy `move.Keep` rows from row
+   `move.Shift` to row 0 (overlap-safe: staging copy when ranges overlap; grow the buffer first when `move.Resize`), then `Commit(layer, move)`. Then write position `p` at row `p - BaseOf(layer)`.
+   `TryPlan` throws on a write below the base. This must be recorded on the device (no host round trip) in the same command stream / stream order as the write.
+4. **Attention positions.** Pass the kernel `positionOffset - base` and `seqKv - base`, where `base = BaseOf(layer)`. Masks are relative, so the window test is
+   `kv_rel > q_rel - W` unchanged (a key is visible iff `q_pos - k_pos < W`, the current key included: llama.cpp `LLAMA_SWA_TYPE_STANDARD`); the kernels need no ring awareness.
+   The flash-decode / split-KV partitioning must be computed on `seqKv - base` too.
+5. **Rollback / prefix reuse.** `CanTruncateTo(n)` is false once a windowed layer dropped rows a query at `n` needs (64-row margin); the prompt cache then treats a hit as a miss.
+   Truncating to 0 always works. Prefix-snapshot copy of a windowed layer starts at its base.
+6. **Quantized KV.** The ring must hold whatever the device's default KV format stores (Vulkan tq8 codes + norms #2299, CUDA F16), moved as stored; moving rows never re-quantizes.
+7. **Bytes.** KV per token per layer, F16: `2 (K,V) * 2 KV heads * 128 * 2 B = 1 KiB`. At 1M: 13 global layers = 13 GiB F16, plus 39 rings of ~4.2K rows = 0.16 GiB.
+8. **Tests every port needs.** (a) compact vs full-length cache, bit-identical (or within the dtype's rounding) attention across >= 2 compactions with a window smaller than the prompt;
+   (b) one oversized chunk (> ring free half); (c) decode-step compactions; (d) rollback inside and past the margin; (e) a prompt/context where `pos > 2 * (W - 1 + 64)` so the ring wraps.
+   Mutants: window off by one, base not subtracted, compaction copy range off by one (each must fail (a)).
+
+Reference implementations: CPU `SimpleKvCache` / `QuantizedKvCache`, Vulkan `VulkanKvCache.RecordUpdate`. The synthetic Muse Glimmer GGUF (`MuseGlimmerGgufTests`, window 4) is the fixture.
 
 ## Paged KV-Cache
 

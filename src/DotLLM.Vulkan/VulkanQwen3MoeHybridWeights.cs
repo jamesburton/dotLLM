@@ -22,6 +22,12 @@ namespace DotLLM.Vulkan;
 /// </remarks>
 internal sealed class VulkanQwen3MoeHybridWeights : IDisposable
 {
+    /// <summary>Host-readable base tables for the model-site DoRA <c>g</c> (#2333 phase 2): the embedding table and the LM-head weight, kept alive by the loaded model's mapping.</summary>
+    internal ModelSiteTable? SiteEmbedTable { get; set; }
+
+    /// <inheritdoc cref="SiteEmbedTable"/>
+    internal ModelSiteTable? SiteHeadTable { get; set; }
+
     /// <summary>Per-GDN-layer weight buffers (token-mixing sub-layer).</summary>
     internal readonly struct GdnLayerBuffers
     {
