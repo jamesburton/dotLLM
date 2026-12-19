@@ -288,3 +288,23 @@ public sealed class QuantizedKvHeadDimGuardTests
         finally { DotLLM.Cpu.Kernels.Attention.TestSkipHeadDimGuardForTests(false); }
     }
 }
+
+public sealed class QuantizedKvCtorHeadDimTests
+{
+    [Theory]
+    [InlineData(16)]
+    [InlineData(48)]
+    public void ScalarCtor_RejectsAStraddlingHeadDim(int headDim)
+    {
+        // 2 kv heads x 16 = 32 and 2 x 48 = 96 are whole rows, so the per-row check alone would accept them.
+        Assert.Throws<ArgumentException>(() => new DotLLM.Engine.KvCache.QuantizedKvCache(1, 2, headDim, 8, KvCacheDType.Q8_0, KvCacheDType.Q8_0, 0));
+        Assert.Throws<ArgumentException>(() => DotLLM.Engine.KvCache.QuantizedKvCache.ValidateHeadDim(KvCacheDType.Q4_0, KvCacheDType.F32, headDim));
+    }
+
+    [Fact]
+    public void ScalarCtor_AcceptsWholeBlockHeads_AndF32IsNotChecked()
+    {
+        using var c = new DotLLM.Engine.KvCache.QuantizedKvCache(1, 2, 32, 8, KvCacheDType.Q8_0, KvCacheDType.Q8_0, 0);
+        DotLLM.Engine.KvCache.QuantizedKvCache.ValidateHeadDim(KvCacheDType.F32, KvCacheDType.F32, 16);
+    }
+}

@@ -508,6 +508,7 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
             {
                 DotLLM.Cli.Helpers.KvStorageCli.Apply(model, kvRequest, n => Console.Error.WriteLine($"NOTICE: {n}"));
                 if (q4eCpuHonoured && benchKv.IsQuantized)
+                    DotLLM.Engine.KvCache.QuantizedKvCache.ValidateHeadDim(benchKv.KeyDType, benchKv.ValueDType, config.HeadDim);
                     kvFactory = size => new DotLLM.Engine.KvCache.QuantizedKvCache(
                         KvGeometry.FromConfig(config, model.SupportsCompactSlidingKv), size, benchKv.KeyDType, benchKv.ValueDType, benchKv.MixedPrecisionWindowSize);
             }

@@ -1117,12 +1117,14 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             else if (settings.Paged && kvConfig.IsQuantized)
             {
                 Console.Error.WriteLine("WARNING: Paged KV-cache supports q8_0 K+V only (uniform, non-hybrid models); using quantized simple cache.");
+                DotLLM.Engine.KvCache.QuantizedKvCache.ValidateHeadDim(kvConfig.KeyDType, kvConfig.ValueDType, config.HeadDim);
                 kvFactory = (cfg, size) => new DotLLM.Engine.KvCache.QuantizedKvCache(
                     DotLLM.Core.Attention.KvGeometry.FromConfig(cfg, model?.SupportsCompactSlidingKv == true), size,
                     kvConfig.KeyDType, kvConfig.ValueDType, kvConfig.MixedPrecisionWindowSize);
             }
             else if (kvConfig.IsQuantized)
             {
+                DotLLM.Engine.KvCache.QuantizedKvCache.ValidateHeadDim(kvConfig.KeyDType, kvConfig.ValueDType, config.HeadDim);
                 kvFactory = (cfg, size) => new DotLLM.Engine.KvCache.QuantizedKvCache(
                     DotLLM.Core.Attention.KvGeometry.FromConfig(cfg, model?.SupportsCompactSlidingKv == true), size,
                     kvConfig.KeyDType, kvConfig.ValueDType, kvConfig.MixedPrecisionWindowSize);
