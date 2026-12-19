@@ -42,6 +42,10 @@ public static partial class GgufModelConfigExtractor
         if (architecture == Architecture.Ricursive)
             return BuildRicursiveConfig(metadata, arch);
 
+        // Muse Glimmer (#2405): dense sandwich-norm + gated-attention transformer, SWA/NoPE pattern from a per-layer bool array; dedicated builder.
+        if (architecture == Architecture.MuseGlimmer)
+            return BuildMuseGlimmerConfig(metadata, arch);
+
         // Olala (#1970): Mamba-3 MIMO + differential TPA hybrid with a latent MoE per block; dedicated builder (per-layer letters, no RoPE).
         if (architecture == Architecture.Olala)
             return BuildOlalaConfig(metadata, arch);
@@ -1266,6 +1270,8 @@ public static partial class GgufModelConfigExtractor
             "glm4moe" => Architecture.Glm4Moe,
             // ricursiveAI Ripple-65B (#1643): community llama.cpp ports + PR #31692.
             "ricursive" => Architecture.Ricursive,
+            // Meta Muse Glimmer 1.5 (llama.cpp `muse-glimmer`, #2405).
+            "muse-glimmer" => Architecture.MuseGlimmer,
             // OVHcloud Olala-v1.0-mini-7A1B (OVH llama.cpp fork `olala`): Mamba-3 MIMO + differential TPA + latent MoE (#1970).
             "olala" => Architecture.Olala,
             // Thinking Machines Inkling-2-Mini (llama.cpp `inkling2_loop`; plain `inkling2` is the same graph without the loop) (#2026).

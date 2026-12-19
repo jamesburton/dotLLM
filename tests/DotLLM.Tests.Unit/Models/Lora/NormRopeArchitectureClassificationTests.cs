@@ -22,6 +22,7 @@ public sealed class NormRopeArchitectureClassificationTests
         [Architecture.Mixtral] = (QkLayout.Permuted, "legacy arch string mixtral; MixtralForCausalLM converts through LlamaModel"),
         [Architecture.Granite] = (QkLayout.Permuted, "granite.py GraniteModel(LlamaModel) inherits undo_permute = True"),
         [Architecture.GraniteMoe] = (QkLayout.Permuted, "granite.py GraniteMoeModel(GraniteModel) inherits undo_permute = True"),
+        [Architecture.MuseGlimmer] = (QkLayout.Permuted, "muse_glimmer.py MuseGlimmerModel._unpermute_for_rope inverts transformers' _permute_for_rope on q_proj / k_proj (HF rotate_half layout -> ggml NORM), llama.cpp 79513e8fb"),
         [Architecture.SmolLM3] = (QkLayout.Permuted, "llama.py SmolLM3Model(LlamaModel) inherits undo_permute = True"),
 #pragma warning disable CS0618
         [Architecture.DeepSeek] = (QkLayout.NotPermuted, "legacy placeholder, never loaded by dotLLM (its converter DeepseekModel would permute: classify again before enabling it)"),

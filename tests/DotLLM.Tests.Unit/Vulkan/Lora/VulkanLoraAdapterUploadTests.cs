@@ -160,6 +160,38 @@ public sealed class VulkanLoraAdapterUploadTests
     }
 
     /// <summary>
+    /// #2422: the scale is folded into B at upload (and A is staged verbatim), so a site at scale 0 with non-finite factors used to stage NaN (NaN * 0 = NaN) and the delta
+    /// dispatch then wrote NaN into the output. A scale-0 site now stages zeros and never reads its source. Control: the same NaN factors at the default scale stage NaN, so the
+    /// readback can see the poison.
+    /// </summary>
+    [SkippableFact]
+    public unsafe void Upload_ScaleZeroSite_StagesZeros_AndNeverReadsNaNFactors()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out _);
+        const int rank = 4, inputDim = 8, outputDim = 12;
+        using var adapter = new LoraAdapter("sz", rank, 8f, ["q_proj", "k_proj"]);
+        foreach (var (proj, siteScale) in new[] { ("q_proj", 0f), ("k_proj", float.NaN) })   // NaN: the adapter default alpha / rank
+        {
+            nint b = LoraAdapter.AllocAligned((long)rank * inputDim), a = LoraAdapter.AllocAligned((long)outputDim * rank);
+            new Span<float>((void*)b, rank * inputDim).Fill(float.NaN);
+            new Span<float>((void*)a, outputDim * rank).Fill(float.NaN);
+            adapter.AddLayerWeights(0, proj, new LoraLayerWeights(AHandle: a, BHandle: b, InputDim: inputDim, OutputDim: outputDim, SiteRank: rank, SiteScale: siteScale));
+        }
+        using var device = VulkanDevice.Create();
+        using var vk = VulkanLoraAdapter.Upload(device, adapter);
+        float[] Get(string proj, bool bFactor)
+        {
+            var lb = vk.Get(0, proj)!.Value;
+            var f = new float[bFactor ? rank * inputDim : outputDim * rank];
+            DownloadDeviceLocal(device, bFactor ? lb.B : lb.A, MemoryMarshal.AsBytes(f.AsSpan()));
+            return f;
+        }
+        Assert.All(Get("q_proj", true), v => Assert.Equal(0f, v));
+        Assert.All(Get("q_proj", false), v => Assert.Equal(0f, v));
+        Assert.Contains(Get("k_proj", true), v => float.IsNaN(v));   // control
+    }
+
+    /// <summary>
     /// Stages a device-local buffer into host memory by copying through a
     /// host-visible staging buffer + <c>vkCmdCopyBuffer</c>. Used by the
     /// upload round-trip test to verify the bytes that landed on device.

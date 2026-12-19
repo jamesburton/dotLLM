@@ -250,6 +250,31 @@ public sealed class LoraDeltaGemvFusedF32Kernel : IDisposable
         VulkanApi.vkCmdDispatch(cmdBuf, groupsX, (uint)seqLen, 1);
     }
 
+    /// <summary>
+    /// Records ONLY the A stage, <c>y[t, m] += sum_r A[m, r] * tmp[t, r]</c> (F32 accumulate, in place), for a <paramref name="tmp"/> some other kernel already filled
+    /// (the embedding-site gather, #2333). The kernel must have been created with an F32 tmp (<c>tmpBf16 == false</c>): the gathered tmp is an exact F32 copy.
+    /// </summary>
+    internal unsafe void RecordStageA(
+        nint cmdBuf, VulkanDevice.Buffer tmp, VulkanDevice.Buffer aWeight, VulkanDevice.Buffer y, int seqLen, int outputDim, int rank)
+    {
+        if (_tmpBf16) throw new InvalidOperationException("RecordStageA reads an F32 tmp; this kernel was created with a BF16 tmp.");
+        if (seqLen <= 0) throw new ArgumentOutOfRangeException(nameof(seqLen));
+        if (outputDim <= 0) throw new ArgumentOutOfRangeException(nameof(outputDim));
+        if (rank <= 0) throw new ArgumentOutOfRangeException(nameof(rank));
+        if (tmp.Size < (long)seqLen * rank * sizeof(float)) throw new ArgumentException("tmp buffer too small.", nameof(tmp));
+        if (aWeight.Size < (long)outputDim * rank * WeightBytes) throw new ArgumentException("aWeight buffer too small.", nameof(aWeight));
+        if (y.Size < (long)seqLen * outputDim * sizeof(float)) throw new ArgumentException("y buffer too small.", nameof(y));
+
+        Span<nint> buffersA = stackalloc nint[3] { tmp.Handle, aWeight.Handle, y.Handle };
+        nint setA = _descriptorCacheA.GetOrCreate(buffersA);
+        VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, _pipelineA.Pipeline);
+        VulkanApi.vkCmdBindDescriptorSets(cmdBuf, VkPipelineBindPoint.Compute, _pipelineA.Layout, 0, 1, setA, 0, 0);
+        Span<uint> pcA = stackalloc uint[4] { (uint)outputDim, (uint)rank, (uint)seqLen, (uint)Math.Max(_fmt, 0) };
+        fixed (uint* pcPtr = pcA)
+            VulkanApi.vkCmdPushConstants(cmdBuf, _pipelineA.Layout, VkShaderStageFlags.Compute, 0, (uint)(PcWords * sizeof(uint)), (nint)pcPtr);
+        VulkanApi.vkCmdDispatch(cmdBuf, (uint)((outputDim + WorkgroupTile - 1) / WorkgroupTile), (uint)seqLen, 1);
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {

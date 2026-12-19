@@ -409,6 +409,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // model is built: resident at load when they fit (#1224), else streamed per layer.
         var weights = VulkanQwen3MoeHybridWeights.Upload(device, config, cpuLayers, outputNormWeight,
             tokenEmbedPtr, tokenEmbedQt, outputPtr, outputQt, outputM, outputK);
+        weights.SiteEmbedTable = new ModelSiteTable(tokenEmbedPtr, tokenEmbedQt, config.VocabSize, config.HiddenSize); weights.SiteHeadTable = new ModelSiteTable(outputPtr, outputQt, config.VocabSize, config.HiddenSize);   // #2333
 
         var state = new VulkanQwen3MoeHybridForwardState(device, config, gdn, initialSeqLen: 1);
         var gdnCache = new VulkanGdnStateCache(device, gdn, gdnOrdinal);
@@ -522,6 +523,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // policy as BuildFromGguf.
         var weights = VulkanQwen3MoeHybridWeights.Upload(device, config, cpuLayers, outputNormWeight,
             tokenEmbedWeight, tokenEmbedQt, outputWeight, outputQt, outputM, outputK, hostTokenEmbedding);
+        weights.SiteEmbedTable = new ModelSiteTable(tokenEmbedWeight, tokenEmbedQt, config.VocabSize, config.HiddenSize); weights.SiteHeadTable = new ModelSiteTable(outputWeight, outputQt, config.VocabSize, config.HiddenSize);   // #2333
 
         var state = new VulkanQwen3MoeHybridForwardState(device, config, gdn, initialSeqLen: 1);
         var gdnCache = new VulkanGdnStateCache(device, gdn, gdnOrdinal);
@@ -846,6 +848,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         KernelSupport.HostToComputeBarrier(cmdBuf);
         RecordEmbeddingGather(cmdBuf, tokenIds);
         KernelSupport.TransferToComputeBarrier(cmdBuf);
+        if (_currentLora is not null) ModelSite.ApplyEmbedding(cmdBuf, _currentLora, tokenIds, _state.HiddenState, Config.VocabSize, hiddenSize);   // #2333
         _submit.SubmitAndWait();
         if (profActive) { _profEmbedMs += ProfElapsedMs(ref profT0); }
         if (taps is not null
@@ -928,6 +931,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         RecordMatmul(cmdBuf, _weights.OutputWeight, _weights.OutputDeviceQuantType,
             _state.NormOutput, logitsBuf,
             outputDim: _weights.OutputOutputDim, inputDim: _weights.OutputInputDim, seqLen: headRows);
+        if (_currentLora is not null) ModelSite.ApplyHead(cmdBuf, _currentLora, _state.NormOutput, logitsBuf, headRows, hiddenSize, vocabSize);   // #2333
         KernelSupport.ComputeToHostBarrier(cmdBuf);
         _submit.SubmitAndWait();
         if (profActive)
@@ -957,7 +961,13 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             _device.Download(logitsBuf, dest);
         }
         if (mtpCapture is not null)
-            AbsorbMtp(mtpCapture, tokenIds, positions);
+        {
+            // #2291: the head is the base head: its absorb must not see the adapter scope of an adapter-applied trunk.
+            var savedLora = _currentLora; var savedSource = _currentLoraSource;
+            _currentLora = null; _currentLoraSource = null;
+            try { AbsorbMtp(mtpCapture, tokenIds, positions); }
+            finally { _currentLora = savedLora; _currentLoraSource = savedSource; }
+        }
         return result;
     }
 
@@ -1107,7 +1117,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     private unsafe void RecordGdnLayer(
         nint cmdBuf, int absoluteLayerIdx, VulkanQwen3MoeHybridWeights.GdnLayerBuffers gdnW,
         int seqLen, float eps, VulkanGdnStateCache gdnCache, GdnPostScanGateF32Kernel? postScanGateOverride = null,
-        Q4GdnRowSnapshots? snap = null)
+        Q4GdnRowSnapshots? snap = null, Q4GdnReplayRecord? rec = null)
     {
         int nVHead = _gdn.NVHead;
         int nKHead = _gdn.NKHead;
@@ -1121,6 +1131,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         var convStateBuf = gdnCache.GetConvStateBuffer(gdnOrdinal);
         var gdnStateBuf = gdnCache.GetGdnStateBuffer(gdnOrdinal);
 
+        Q4Tap(cmdBuf, "gdn.in_norm", absoluteLayerIdx, _state.NormOutput, seqLen, Config.HiddenSize);   // #2290 test-only taps
         // ── 1. Projections ───────────────────────────────────────────────────
         bool gdnXq = (seqLen == 1 || SmallRowQ8(seqLen)) && gdnW.QkvDeviceQuantType == QuantizationType.Q8_0 && gdnW.GateDeviceQuantType == QuantizationType.Q8_0
             && gdnW.QkvInputDim == gdnW.GateInputDim && TryPrepareQ8Activations(cmdBuf, _state.NormOutput, gdnW.QkvInputDim, seqLen);
@@ -1130,12 +1141,17 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         RecordMatmul(cmdBuf, gdnW.GateWeight, gdnW.GateDeviceQuantType,
             _state.NormOutput, _state.GdnZBuf,
             outputDim: gdnW.GateOutputDim, inputDim: gdnW.GateInputDim, seqLen: seqLen, xqReady: gdnXq);
+        // #2239: Q8_0 alpha / beta (the real files' ssm_beta_alpha) read the Q8_1 row the qkv / gate GEMVs just quantised instead of each re-quantising it
+        // behind its own barrier (2 of the 263 one-row quantises per decode forward, x30 GDN layers). Same bytes, same kernels: bit-identical.
+        bool abXq = GdnAlphaBetaShareQuant && gdnXq && gdnW.AlphaDeviceQuantType == QuantizationType.Q8_0 && gdnW.BetaDeviceQuantType == QuantizationType.Q8_0
+            && gdnW.AlphaInputDim == gdnW.QkvInputDim && gdnW.BetaInputDim == gdnW.QkvInputDim;
+        if (abXq) GdnAlphaBetaSharedQuantReads++;
         RecordMatmul(cmdBuf, gdnW.AlphaWeight, gdnW.AlphaDeviceQuantType,
             _state.NormOutput, _state.GdnAlphaBuf,
-            outputDim: gdnW.AlphaOutputDim, inputDim: gdnW.AlphaInputDim, seqLen: seqLen);
+            outputDim: gdnW.AlphaOutputDim, inputDim: gdnW.AlphaInputDim, seqLen: seqLen, xqReady: abXq);
         RecordMatmul(cmdBuf, gdnW.BetaWeight, gdnW.BetaDeviceQuantType,
             _state.NormOutput, _state.GdnBetaBuf,
-            outputDim: gdnW.BetaOutputDim, inputDim: gdnW.BetaInputDim, seqLen: seqLen);
+            outputDim: gdnW.BetaOutputDim, inputDim: gdnW.BetaInputDim, seqLen: seqLen, xqReady: abXq);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         if (_currentLora is not null)   // #2121: the adapter's input is the post-attn-norm activation; the deltas land before the decay / sigmoid / conv
         {
@@ -1144,6 +1160,10 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             ApplyLoraVk(cmdBuf, absoluteLayerIdx, "in_proj_a", _state.NormOutput, _state.GdnAlphaBuf, seqLen, gdnW.AlphaInputDim, gdnW.AlphaOutputDim);
             ApplyLoraVk(cmdBuf, absoluteLayerIdx, "in_proj_b", _state.NormOutput, _state.GdnBetaBuf, seqLen, gdnW.BetaInputDim, gdnW.BetaOutputDim);
         }
+        Q4Tap(cmdBuf, "gdn.qkv_proj", absoluteLayerIdx, _state.GdnQkvBuf, seqLen, convDim);
+        Q4Tap(cmdBuf, "gdn.z_proj", absoluteLayerIdx, _state.GdnZBuf, seqLen, vDim);
+        Q4Tap(cmdBuf, "gdn.alpha_proj", absoluteLayerIdx, _state.GdnAlphaBuf, seqLen, nVHead);
+        Q4Tap(cmdBuf, "gdn.beta_proj", absoluteLayerIdx, _state.GdnBetaBuf, seqLen, nVHead);
         TmStage("gdn_proj", seqLen);
 
         // ── 2. Fused on-device decay g and sigmoid(β) ─────────────────────────
@@ -1157,6 +1177,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             seqLen: seqLen, nVHead: nVHead);
         _kernels.SigmoidInplace.Record(cmdBuf, _state.GdnBetaBuf, n: seqLen * nVHead);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        Q4Tap(cmdBuf, "gdn.decay_g", absoluteLayerIdx, _state.GdnAlphaBuf, seqLen, nVHead);
+        Q4Tap(cmdBuf, "gdn.beta_sigmoid", absoluteLayerIdx, _state.GdnBetaBuf, seqLen, nVHead);
         TmStage("gdn_decay", seqLen);
 
         // ── 3. Conv1d + SiLU ────────────────────────────────────────────────────
@@ -1166,7 +1188,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // concatenation copy), applies SiLU, and writes GdnConvInput; the new conv state is the last (dConv-1) qkv rows. Bit-identical to the
         // copy + conv + SiLU chain below, which short forwards (decode, verify) and DOTLLM_VK_GDN_CONV_FUSED=0 keep.
         var convOut = _state.GdnQkvBuf;
-        if (_kernels.GdnConvSilu is { } fusedConv && seqLen >= 8 && snap is null && dConv >= 2 && dConv <= GdnConvSiluF32Kernel.MaxConvWidth)
+        if (_kernels.GdnConvSilu is { } fusedConv && seqLen >= 8 && snap is null && rec is null && dConv >= 2 && dConv <= GdnConvSiluF32Kernel.MaxConvWidth)
         {
             fusedConv.Record(cmdBuf, convStateBuf, _state.GdnQkvBuf, gdnW.Conv1dWeight, gdnW.Conv1dBias, _state.GdnConvInput,
                 dConv: dConv, channels: convDim, seqLen: seqLen);
@@ -1208,8 +1230,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             {
                 KernelSupport.ComputeToTransferBarrier(cmdBuf);
                 ulong saveSrc = (ulong)((long)seqLen * convDimBytes);
-                RecordCopyBufferRange(cmdBuf, _state.GdnConvInput, convStateBuf,
-                    srcOffset: saveSrc, dstOffset: 0, size: (ulong)convStateBytes);
+                // A read-only verify (#2291) leaves the conv state to the commit: the windows of every row are recorded instead.
+                if (rec is null)
+                    RecordCopyBufferRange(cmdBuf, _state.GdnConvInput, convStateBuf,
+                        srcOffset: saveSrc, dstOffset: 0, size: (ulong)convStateBytes);
+                // Read-only verify (#2291): the conv window after row t is ConvInput rows t+1 .. t+dConv-1, so all of them lie in rows 1 .. rows+dConv-2: one copy.
+                if (rec is not null && rec.Rows > 0)
+                    RecordCopyBufferRange(cmdBuf, _state.GdnConvInput, rec.ConvRows,
+                        srcOffset: (ulong)convDimBytes, dstOffset: (ulong)rec.ConvOffset(gdnOrdinal, 0),
+                        size: (ulong)((long)rec.ConvRowCount(rec.Rows) * convDimBytes));
                 // Speculative verify (#820): the conv window after row r is ConvInput rows [r+1, r+dConv-1] (ConvInput = [state | qkv rows]).
                 if (snap is not null)
                     for (int r = 0; r < snap.Rows; r++)
@@ -1248,6 +1277,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         _kernels.GdnL2Normalize.Record(cmdBuf, _state.GdnQBuf, totalHeads: seqLen * nKHead, dState: dState, eps: 1e-6f);
         _kernels.GdnL2Normalize.Record(cmdBuf, _state.GdnKBuf, totalHeads: seqLen * nKHead, dState: dState, eps: 1e-6f);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        Q4Tap(cmdBuf, "gdn.q_l2", absoluteLayerIdx, _state.GdnQBuf, seqLen, kDim);
+        Q4Tap(cmdBuf, "gdn.k_l2", absoluteLayerIdx, _state.GdnKBuf, seqLen, kDim);
+        Q4Tap(cmdBuf, "gdn.v", absoluteLayerIdx, _state.GdnVBuf, seqLen, vDim);
         TmStage("gdn_split_l2", seqLen);
 
         // ── 5. GDN scan — single multi-token dispatch ────────────────────────
@@ -1255,6 +1287,20 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // the per-sequence state matrix between tokens. Replaces the previous
         // host-driven O(seqLen) per-token dispatch + 6 D2D copies per token.
         // Same bit-parity guarantees as the per-token shader, by construction.
+        if (rec is not null && rec.Rows > 0)
+        {
+            // Read-only verify (#2291): record the scan inputs the commit replays into the untouched live state, then scan without writing the state.
+            KernelSupport.ComputeToTransferBarrier(cmdBuf);
+            RecordGdnRowRecs(cmdBuf, rec, gdnOrdinal, rec.Rows, toRecord: true);
+            KernelSupport.TransferToComputeBarrier(cmdBuf);
+            _kernels.GdnScanMultiToken.Record(cmdBuf,
+                state: gdnStateBuf,
+                q: _state.GdnQBuf, k: _state.GdnKBuf, v: _state.GdnVBuf,
+                g: _state.GdnAlphaBuf, beta: _state.GdnBetaBuf,
+                output: _state.GdnOut,
+                seqLen: seqLen, nVHead: nVHead, nKHead: nKHead, dState: dState, writeState: Q4MutantVerifyWritesState);
+        }
+        else
         if (snap is not null && snap.Rows > 0)
             snap.Kernel.Record(cmdBuf,
                 state: gdnStateBuf,
@@ -1271,6 +1317,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             output: _state.GdnOut,
             seqLen: seqLen, nVHead: nVHead, nKHead: nKHead, dState: dState);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        Q4Tap(cmdBuf, "gdn.scan_out", absoluteLayerIdx, _state.GdnOut, seqLen, vDim);
         TmStage("gdn_scan", seqLen);
 
         // ── 6. Per-head RMSNorm × silu(z) gate (fused) ───────────────────────
@@ -1279,6 +1326,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             gdnOut: _state.GdnOut, z: _state.GdnZBuf, ssmNormWeight: gdnW.SsmNormWeight,
             seqLen: seqLen, nVHead: nVHead, dState: dState, eps: eps);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        Q4Tap(cmdBuf, "gdn.postgate", absoluteLayerIdx, _state.GdnOut, seqLen, vDim);
         TmStage("gdn_postgate", seqLen);
 
         // ── 7. ssm_out projection back into NormOutput ───────────────────────
@@ -1286,6 +1334,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             _state.GdnOut, _state.NormOutput,
             outputDim: gdnW.OutOutputDim, inputDim: gdnW.OutInputDim, seqLen: seqLen);
         if (_currentLora is not null) ApplyLoraVk(cmdBuf, absoluteLayerIdx, "out_proj", _state.GdnOut, _state.NormOutput, seqLen, gdnW.OutInputDim, gdnW.OutOutputDim);   // #2121: input is the gated scan output
+        Q4Tap(cmdBuf, "gdn.outproj", absoluteLayerIdx, _state.NormOutput, seqLen, Config.HiddenSize);
         TmStage("gdn_outproj", seqLen);
     }
 
@@ -1858,13 +1907,20 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     };
 
     /// <summary>
+    /// #2239 D3: the multi-row Q5_K indexed MMVQ (one-row decode: class C gate/up and the Q8_1 down) reads each super-block as uvec4s and unpacks word-parallel
+    /// (<c>moe_indexed_matmul_q5_k_mmvq_mr_v.comp</c>, bit-identical to the scalar-read shader, the one-row analogue of D5). <c>DOTLLM_VK_MOE_Q5K_MR_VEC=0</c> or
+    /// setting this (A/B) restores the scalar reads.
+    /// </summary>
+    internal static bool Q5KMrVec { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_Q5K_MR_VEC") != "0";
+
+    /// <summary>
     /// The Q5_K / Q6_K indexed MMVQ for <paramref name="qt"/>: the multi-row variant (NR output rows per workgroup, #2239 V2) when
     /// <paramref name="multiRow"/> and it exists and divides <paramref name="m"/>, else the one-row kernel. Counts the multi-row pick.
     /// </summary>
     private MoeIndexedMatmulKQuantMmvqKernel PickKQuantMmvq(QuantizationType qt, bool multiRow, int m)
     {
         bool q5 = qt == QuantizationType.Q5_K;
-        if (multiRow && KQuantMrEnabled && (q5 ? _kernels.MoeMmvqQ5KMr : _kernels.MoeMmvqQ6KMr) is { } mr && (m % mr.RowsPerGroup) == 0)
+        if (multiRow && KQuantMrEnabled && (q5 ? (Q5KMrVec ? _kernels.MoeMmvqQ5KMrVec ?? _kernels.MoeMmvqQ5KMr : _kernels.MoeMmvqQ5KMr) : _kernels.MoeMmvqQ6KMr) is { } mr && (m % mr.RowsPerGroup) == 0)
         {
             CountSmallRow(q5 ? SmallRowPath.MoeQ5KMr : SmallRowPath.MoeQ6KMr);
             return mr;
@@ -2798,8 +2854,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         nint cmdBuf, VulkanQwen3MoeMoeUpload.LayerBundle moeW,
         VulkanDevice.Buffer? postAttnNormWeight, int seqLen, int hidden, float eps, float blockCoresetTopP = 0f)
     {
-        if (_currentLora is not null && (moeW.Edge0 is not null || moeW.Edge0Mtp is not null) && LoraTargetsMoeSiteOf(_loraLayer))
-            throw new LoraNotSupportedException("A LoRA adapter cannot run on the MoE sites of an Edge0 latent-MoE layer (no delta hook).");   // admission refuses these up front; this is the safety net
+        if (_currentLora is not null && moeW.Edge0Mtp is not null && LoraTargetsMoeSiteOf(_loraLayer))
+            throw new LoraNotSupportedException("A LoRA adapter cannot run on an Edge0 MTP head layer (the head stays the base drafter; no delta hook).");   // unreachable through admission (the MTP block is no adapter layer); a safety net
         if (moeW.Edge0 is not null) { RecordEdge0MoeLayer(cmdBuf, moeW, seqLen); return; }   // Edge0 latent MoE (G3, #1981)
         if (moeW.Edge0Mtp is not null) { RecordEdge0MtpMoeLayer(cmdBuf, moeW, seqLen); return; }   // Edge0 MTP head experts (G6, #1990)
         int interm = moeW.IntermediateSize;
@@ -2807,8 +2863,6 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         int topK = moeW.NumExpertsPerTok;
         int expandedRows = seqLen * topK;
         bool lora = _currentLora is not null;
-        if (lora && moeW.Tier is not null)
-            throw new LoraNotSupportedException("A LoRA adapter cannot run on tiered routed experts (no delta hook); load the model without expert tiering.");
         // #2255: the Q5_K/Q6_K gate/up MMVQ and the multi-row Q5_K/Q6_K down (#2239 V2) are tested on qwen4exp only (no post-attention norm), so
         // Qwen3.5/3.6 and LFM2-MoE keep the pre-V2 kernels until they get per-model tests. DOTLLM_VK_MOE_KQUANT_ALL_HOSTS=1 opts them in.
         bool kqHost = postAttnNormWeight is null || KQuantAllHosts;
@@ -2844,6 +2898,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // Also the LFM2-MoE router hook (#2210): the delta lands before the selection bias + sigmoid top-k as well (one hook for both hosts; it used to be applied twice).
         if (_currentLora is not null && LoraMut != LoraMutantVk.RouterAfterTopk)
             ApplyLoraVk(cmdBuf, _loraLayer, Qwen3MoeHybridLora.RouterSite, _state.NormOutput, _state.MoeRouterLogits, seqLen, hidden, numE);
+        Q4Tap(cmdBuf, "moe.router_logits", _q4RouteLayer, _state.MoeRouterLogits, seqLen, numE);
         MoeStage("router");
 
         // 1b. Clover block expert coreset (preview forwards only, #1828): mask the router logits before the top-k.
@@ -2876,9 +2931,18 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         if (moeW.Tier is { } tier)
         {
             if (seqLen != 1) throw new NotSupportedException("Tiered routed experts support single-row forwards only (prototype, #939).");
+            if (lora)
+            {
+                // #2162: the tier rewrites MoeTopkIndices in place with SLOT numbers; the adapter's expert-to-slot table is keyed by expert id, so keep a copy of the ids.
+                KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+                RecordCopyBufferRange(cmdBuf, _state.MoeTopkIndices, LoraExpertIds(topK), 0, 0, (ulong)(topK * sizeof(int)));
+                KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+                _loraIdsOverride = _loraExpertIds;
+            }
             cmdBuf = tier.AfterTopk(moeW.TierLayer, cmdBuf, _state.MoeTopkIndices);
             numE = moeW.BankExperts;
         }
+        else _loraIdsOverride = null;
 
         // Issue #637: prefill batches group the routed rows by expert and run each expert's weights through a coopmat GEMM once per
         // 16-row tile (the indexed kernels below re-read an expert's weights for every routed row). Resident Q4_K gate/up + Q5_K/Q6_K down only (UD-Q4_K_M mixes both down types).
@@ -4013,6 +4077,15 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 break;
         }
     }
+
+    /// <summary>
+    /// #2239: Q8_0 GDN alpha / beta GEMVs (1..8 rows) reuse the Q8_1 activation quantised for the qkv / gate GEMVs. On by default;
+    /// <c>DOTLLM_VK_GDN_AB_SHAREQ=0</c> restores the per-GEMV quantise.
+    /// </summary>
+    internal static bool GdnAlphaBetaShareQuant { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_GDN_AB_SHAREQ") != "0";
+
+    /// <summary>GDN layers whose alpha / beta GEMVs read the shared Q8_1 row (#2239); test evidence that the path ran.</summary>
+    internal long GdnAlphaBetaSharedQuantReads { get; private set; }
 
     /// <summary>
     /// Quantizes the <paramref name="n"/> activation rows for the multi-column Q8_0 GEMV. The shared scratch may still be read by the

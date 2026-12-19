@@ -577,13 +577,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         int S = q4.Streams, H = Config.HiddenSize;
         Q4Ensure(ref q4.Residual, ref q4.ResidualBytes, (long)rows * S * H * q4.ResidualBytesPerElement, "Qwen4Exp residual streams");
         int e = q4.ScratchBytesPerElement;   // F16 (compact) or F32 (reference arm only)
-        Q4Ensure(ref q4.Xn, ref q4.XnBytes, (long)rows * S * H * e, "Qwen4Exp group-norm scratch");
-        Q4Ensure(ref q4.Mix, ref q4.MixBytes, (long)rows * S * H * e, "Qwen4Exp mix scratch");
-        Q4Ensure(ref q4.Low, ref q4.LowBytes, (long)rows * q4.LowRank * e, "Qwen4Exp low-rank scratch");
         Q4Ensure(ref q4.Gains, ref q4.GainsBytes, (long)rows * S * e, "Qwen4Exp write-gain scratch");
-        var cfg = q4.Q4;
-        Q4Ensure(ref q4.Iq, ref q4.IqBytes, (long)rows * cfg.IndexerHeadCount * cfg.IndexerKeyLength * e, "Qwen4Exp indexer query scratch");
-        Q4Ensure(ref q4.Ik, ref q4.IkBytes, (long)rows * cfg.IndexerKeyLength * e, "Qwen4Exp indexer key scratch");
+        EnsureQ4Arena(rows, ple: Q4ScratchForget != "ngram", mtp: _mtp is not null && Q4ScratchForget != "mtp");
     }
 
     private void Q4EnsureIndexerCapacity(Q4Indexer ix, int blocks)
@@ -668,7 +663,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         _q4FixedStream = T > 1;
         _q4FixedEnd = positions[T - 1] + 1;
         if (Q4Mutation == Q4Mutant.PrepareAfterStateChange) ResetSequenceState();
-        int chunk = Q4Scratch.Prepare(T, lastTokenLogitsOnly ? 1 : T, Q4ChunkRows);
+        int chunk = Q4Scratch.Prepare(T, lastTokenLogitsOnly ? 1 : T, Q4ChunkRows, newSequence: positions[0] == 0);
         using var inUse = Q4Scratch.Use();
         using var late = CountLateAllocations();
         if (takeOver) { _lastForwardKvCache = kvCache; _f16CacheCurrentLength = 0; }
@@ -732,6 +727,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         // ── embedding -> HiddenState (F32) -> 4 residual streams ──
         if (Q4StageProfile is not null) { _stream.Synchronize(); _q4StageT0 = System.Diagnostics.Stopwatch.GetTimestamp(); }
         Q4EmbedRows(tokens, tc);
+        ApplyModelEmbedding(tc);   // #2332: embedding LoRA on the F32 rows, before the 4-stream broadcast
         _kernels.LaunchQ4eBroadcast(reference, _state.HiddenState, q4.Residual, tc, S, H, streamH);
         Q4Stage("embed");
 
@@ -745,6 +741,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             // ── token mixer: GR read -> block -> GR write ──
             Q4GrRead(q4.AttnGr[il], tc, wantInject: true, Qwen4ExpLoraSites.AttnHc);
             Q4Stage("gr_read");
+            Q4EnterStage();
             if (lw.Gdn is { } gdnW) { ForwardGdnBody(gdnW, il, tc, H, eps); Q4Stage("gdn"); }
             else { ForwardQsaBody(lw.FullAttn!.Value, q4.Indexers[il]!, il, tc, positions, kvCache); Q4Stage("qsa"); }
             _kernels.LaunchQ4eWrite(reference, q4.Residual, _state.NormOutput, q4.Gains, tc, S, H, streamH);
@@ -753,8 +750,6 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             // ── MoE ──
             Q4GrRead(q4.FfnGr[il], tc, wantInject: true, Qwen4ExpLoraSites.MlpHc);
             Q4Stage("gr_read");
-            if (lw.Moe.SharedGateDevice is { Length: > 0 })
-                CudaDriverApi.cuMemcpyDtoDAsync_v2(_state.GateScratch, _state.NormOutput, (nuint)((long)tc * H * sizeof(float)), streamH).ThrowOnError();
             ForwardMoeBody(lw, il, tc, H);
             Q4Stage(IsCpuMoeLayer(lw) ? "moe_cpu_leg" : "moe");
             _kernels.LaunchQ4eWrite(reference, q4.Residual, _state.NormOutput, q4.Gains, tc, S, H, streamH);
@@ -776,6 +771,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             Q4GrReadFrom(q4.Head, resRows, n, wantInject: false, Qwen4ExpLoraSites.HeadHc);
             _state.EnsureLogitsCapacity(n);
             GemmLmHead(_outputDevice, _outputQt, _state.NormOutput, _state.Logits, _outputOutputDim, _outputInputDim, n);
+            ApplyModelHead(_state.NormOutput, n);   // #2332: LM-head LoRA on the raw logits of this tile
             Q4Stage("head");
             _stream.Synchronize();
             long bytes = (long)n * Config.VocabSize * sizeof(float);
@@ -799,6 +795,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         nint streamH = _stream.Handle;
         int S = q4.Streams, H = Config.HiddenSize;
         bool reference = q4.Reference, h = !reference;   // compact: the scratch is F16 and the GEMMs read / write it in place
+        Q4EnterStage();
         _kernels.LaunchQ4eGroupRmsNorm(reference, residual, gr.Norm, q4.Xn, rows * S, S, H, Config.NormEpsilon, streamH);
         Q4FakeQ8(q4.Xn, rows * S, H);
         Q4Gemm(gr.Down, gr.DownQt, q4.Xn, h, q4.Low, h, gr.DownOut, gr.DownIn, rows);
@@ -919,24 +916,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// <summary>Test hook: whether layer <paramref name="layer"/>'s n-gram table is mapped for the device kernels.</summary>
     internal bool PleDeviceResident(int layer) => _q4?.PleDev?[layer] is not null;
 
-    private void Q4EnsurePleScratch(Q4PleDevice pd, int rows)
-    {
-        int hc = _q4!.Streams, hidden = Config.HiddenSize;
-        Q4Ensure(ref pd.Emb, ref pd.EmbBytes, (long)rows * pd.NumHeads * pd.RowDim * sizeof(ushort), "Qwen4Exp n-gram embedding rows");
-        Q4Ensure(ref pd.Key, ref pd.KeyBytes, (long)rows * hc * hidden * sizeof(ushort), "Qwen4Exp n-gram key rows");
-        Q4Ensure(ref pd.Val, ref pd.ValBytes, (long)rows * hidden * sizeof(ushort), "Qwen4Exp n-gram value rows");
-        Q4Ensure(ref pd.Normed, ref pd.NormedBytes, (long)rows * hc * hidden * sizeof(float), "Qwen4Exp n-gram conv input rows");
-        Q4Ensure(ref pd.Gate, ref pd.GateBytes, (long)rows * hc * sizeof(float), "Qwen4Exp n-gram gates");
-        Q4Ensure(ref pd.Rows, ref pd.RowsBytes, (long)rows * pd.NumHeads * pd.RowBytes, "Qwen4Exp n-gram packed rows");
-    }
-
     private void Q4ApplyPleDevice(int layer, Q4PleDevice pd, Qwen4ExpPleBranch ple, ReadOnlySpan<int> tokens, int tc)
     {
         var q4 = _q4!;
         nint s = _stream.Handle;
         int hc = q4.Streams, hidden = Config.HiddenSize, row = hc * hidden;
         var st = q4.PleState[layer]!;
-        Q4EnsurePleScratch(pd, tc);
+        EnsureQ4Arena(tc, ple: true, mtp: false);   // no-op after the preparation
+        Q4EnterStage();
         // llama.cpp-style host get_rows BEFORE the graph: hash the ids, copy only the needed rows (still packed) out of the table mapping in place, upload them (rule 3: this
         // is the one PLE host bounce, numHeads * RowBytes per token = 1152 B on Qwen4-35B-A3B); the device decodes them.
         ReadOnlySpan<int> window = st.TokenHistory;

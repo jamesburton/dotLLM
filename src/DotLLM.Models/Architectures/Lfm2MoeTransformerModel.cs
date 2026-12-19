@@ -37,7 +37,7 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
     /// <remarks>Whole-adapter admission before any prefill (#2167, #2143): every entry must be a site this model applies, on the right layer kind, with the base projection's shape, so a scheduler or server refuses an unappliable adapter at admission instead of failing the batch it joins.</remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        try { Lfm2Lora.Validate(adapter, Config); }
+        try { Lfm2Lora.Validate(adapter, Config, modelSites: ModelSiteSupport.Both); }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException and not LoraNotSupportedException)
         { throw new LoraNotSupportedException(ex.Message); }
     }
@@ -333,7 +333,7 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
             if ((uint)positions[i] >= (uint)Config.MaxSequenceLength)
                 throw new ArgumentOutOfRangeException(nameof(positions), $"Position {positions[i]} at index {i} exceeds max sequence length {Config.MaxSequenceLength}.");
 
-        if (adapter is not null) Lfm2Lora.Validate(adapter, Config);
+        if (adapter is not null) Lfm2Lora.Validate(adapter, Config, modelSites: ModelSiteSupport.Both);
         // #1786: an uncached forward on the model-owned conv state that starts at position 0 is a new sequence: drop the
         // previous prompt's short-conv history first. A caller-threaded state is never touched.
         if (kvCache is null && state is null && positions[0] == 0)
@@ -389,6 +389,8 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
             // The head writes straight into the caller-owned result: no scratch logits buffer, no rows*V*4 copy (#1485).
             var result = UnmanagedTensor.Allocate(new TensorShape(rows, V), DType.Float32, deviceId);
             Gemm(_outputWeight, _outputQuantType, headIn, (float*)result.DataPointer, _outputOutputDim, _outputInputDim, rows);
+            // LM-head LoRA (#2334): the final-normed rows, added to the raw logits.
+            if (adapter is not null) ModelSiteLora.ApplyHead(adapter, headIn, (float*)result.DataPointer, rows, H, V, _threadPool);
             return result;
         }
         finally
@@ -562,6 +564,8 @@ public sealed unsafe partial class Lfm2MoeTransformerModel : IModel
             else
                 Dequantize.ToFloat32(_tokenEmbedWeight + (nint)((long)id * Dequantize.RowByteSize(H, qt)), H, qt, dest);
         }
+        // Embedding LoRA (#2334): a column gather of the down factor per token (LFM2 scales nothing here: the embedding norm is the head's token_embd_norm).
+        if (_activeAdapter is not null) ModelSiteLora.AddEmbeddingRows(_activeAdapter, tokenIds, hidden, H);
     }
 
     private static readonly bool LegacyPacked = Environment.GetEnvironmentVariable("DOTLLM_MOE_LEGACY_PACKED") != "0";

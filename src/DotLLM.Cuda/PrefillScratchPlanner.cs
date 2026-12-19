@@ -44,8 +44,29 @@ internal sealed class PrefillScratchPlanner(IPrefillScratchHost host, int maxRow
     private bool _held;
     private int _headWanted, _headTile;
 
-    /// <summary>The automatic chunk (0 until a forward longer than the decision threshold chose it). It only shrinks, so a run's chunking does not oscillate.</summary>
+    /// <summary>
+    /// The automatic chunk (0 until a forward longer than the decision threshold chose it). It shrinks whenever a forward needs buffers that no longer fit beside it, and may grow
+    /// back by one doubling (#2343), but only at the start of a new sequence and under the rule documented on <see cref="GrowAfterForwards"/>: it never changes within a sequence
+    /// because of growth, and a card that stays tight does not oscillate.
+    /// </summary>
     public int ChosenRows { get; private set; }
+
+    /// <summary>
+    /// Forwards that must run without a refusal after the chunk last shrank (or a growth failed) before a new sequence may try one doubling of it (#2343). Each failed attempt doubles
+    /// the wait (up to <see cref="MaxGrowBackoff"/> times this), so a card that stays tight pays for an attempt rarely; a growth that succeeds resets it.
+    /// </summary>
+    internal const int GrowAfterForwards = 8;
+
+    /// <summary>Upper bound of the failed-attempt backoff, as a multiple of <see cref="GrowAfterForwards"/>.</summary>
+    internal const int MaxGrowBackoff = 32;
+
+    private int _cleanForwards, _growWait = GrowAfterForwards;
+
+    /// <summary>Times the chunk grew back after a shrink.</summary>
+    public int Growths { get; private set; }
+
+    /// <summary>Growth attempts that found no room (each left the chunk as it was).</summary>
+    public int FailedGrowths { get; private set; }
 
     /// <summary>Times the chunk had to shrink after it was chosen.</summary>
     public int StepDowns { get; private set; }
@@ -73,17 +94,43 @@ internal sealed class PrefillScratchPlanner(IPrefillScratchHost host, int maxRow
     /// <param name="tokens">Rows of the forward.</param>
     /// <param name="headRows">Logit rows it returns.</param>
     /// <param name="pinnedRows">An explicit chunk (refused, never shrunk, and above the floor never at the price of the optional consumers), or 0 for the automatic one.</param>
+    /// <param name="newSequence">The forward starts a new sequence (position 0): the only moment the chunk may grow back (#2343), because a chunk that changes inside a sequence changes the GEMM shapes, and with them the last bits of the logits, between otherwise identical requests.</param>
     /// <exception cref="DeviceMemoryAdmissionException">Not even the smallest chunk fits.</exception>
-    public int Prepare(int tokens, int headRows, int pinnedRows)
+    public int Prepare(int tokens, int headRows, int pinnedRows, bool newSequence = false)
     {
         using var use = Use();   // the Ensure calls below go through the same admission that may ask for a Yield
-        bool pinned = pinnedRows > 0, decide = false;
+        bool pinned = pinnedRows > 0, decide = false, grow = false;
         int start, floor;
         if (pinned) start = floor = Math.Min(tokens, pinnedRows);
         else if (ChosenRows == 0 && tokens > decisionRows) { start = maxRows; floor = floorRows; decide = true; }
-        else { start = ChosenRows > 0 ? Math.Min(tokens, ChosenRows) : tokens; floor = Math.Min(start, floorRows); }
+        else
+        {
+            start = ChosenRows > 0 ? Math.Min(tokens, ChosenRows) : tokens; floor = Math.Min(start, floorRows);
+            // One doubling at a time, and only when this forward would run at the larger chunk (so the allocation proves exactly the chunk it will use).
+            grow = newSequence && ChosenRows > 0 && ChosenRows < maxRows && _cleanForwards >= _growWait && tokens >= Math.Min(maxRows, ChosenRows * 2);
+        }
 
-        int rows = StepDown(start, floor);
+        int rows;
+        if (grow)
+        {
+            int want = Math.Min(maxRows, ChosenRows * 2);
+            try
+            {
+                rows = StepDown(want, want, mayGiveUpOptional: false);   // never at the price of the optional consumers
+                ChosenRows = rows;
+                Growths++;
+                _cleanForwards = 0; _growWait = GrowAfterForwards;
+                log?.Invoke($"prefill chunk grew back to {rows} rows: the card has room again, and this is a new sequence");
+                PrepareHead(Math.Min(rows, headRows), rows);
+                return Math.Min(tokens, rows);
+            }
+            catch (DeviceMemoryAdmissionException)
+            {
+                FailedGrowths++;
+                _cleanForwards = 0; _growWait = Math.Min(_growWait * 2, GrowAfterForwards * MaxGrowBackoff);   // StepDown released the attempt: carry on at the current chunk
+            }
+        }
+        rows = StepDown(start, floor);
         if (decide)
         {
             ChosenRows = rows;
@@ -94,9 +141,11 @@ internal sealed class PrefillScratchPlanner(IPrefillScratchHost host, int maxRow
         else if (rows < start)
         {
             ChosenRows = rows;
+            _cleanForwards = 0;
             StepDowns++;
             log?.Invoke($"prefill chunk reduced to {rows} rows: the forward needs buffers that no longer fit beside {start} rows (the CPU/GPU expert split, and with it the last bits of the logits, can change)");
         }
+        if (!decide && rows >= start) _cleanForwards++;   // a forward that stepped down is not a clean one
         PrepareHead(Math.Min(rows, headRows), rows);
         return Math.Min(tokens, rows);
     }
@@ -131,6 +180,7 @@ internal sealed class PrefillScratchPlanner(IPrefillScratchHost host, int maxRow
             {
                 ChosenRows = rows;
                 StepDowns++;
+                _cleanForwards = 0;
                 log?.Invoke($"prefill chunk reduced to {rows} rows to make room for a larger context");
             }
             return true;

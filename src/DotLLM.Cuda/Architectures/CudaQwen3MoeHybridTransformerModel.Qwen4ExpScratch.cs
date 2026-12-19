@@ -13,10 +13,16 @@ namespace DotLLM.Cuda.Architectures;
 public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
 {
     private PrefillScratchPlanner? _q4Scratch;
-    internal PrefillScratchPlanner Q4Scratch => _q4Scratch ??= new PrefillScratchPlanner(new Q4ScratchHost(this), Q4AutoChunkMax, Q4AutoChunkFloor, Q4AutoDecisionRows, Q4HeadTileRows,
-        m => Console.Error.WriteLine($"[dotllm] qwen4exp CUDA {m}"));
+    internal PrefillScratchPlanner Q4Scratch => _q4Scratch ??= NewQ4Scratch();
 
-    /// <summary>The automatic chunk once chosen (0 before the first forward longer than <see cref="Q4AutoDecisionRows"/>). It only ever shrinks, when a later forward needs buffers that no longer fit beside it.</summary>
+    private PrefillScratchPlanner NewQ4Scratch()
+    {
+        var host = new Q4ScratchHost(this);
+        return new PrefillScratchPlanner(host, Q4AutoChunkMax, Q4AutoChunkFloor, Q4AutoDecisionRows, Q4HeadTileRows,
+            m => Console.Error.WriteLine($"[dotllm] qwen4exp CUDA {m}{host.MemoryNote()}"));
+    }
+
+    /// <summary>The automatic chunk once chosen (0 before the first forward longer than <see cref="Q4AutoDecisionRows"/>). It shrinks when a later forward needs buffers that no longer fit beside it, and grows back one doubling at the start of a new sequence once the card has had room for a while (#2343, <see cref="PrefillScratchPlanner.GrowAfterForwards"/>).</summary>
     internal int Q4AutoChunkChosen => _q4Scratch?.ChosenRows ?? 0;
 
     /// <summary>Times the chosen chunk had to shrink.</summary>
@@ -59,6 +65,19 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         private readonly Action<long> _gate;   // one delegate for every call: this runs per decode token, and the message is built only for a refusal
         private string _what = "";
         private int _rows;
+        private long _freeBeforeFixed = -1, _freeAfterFixed = -1;
+
+        /// <summary>
+        /// Free device memory around the last attempt of a multi-row forward before the chunk was chosen (#2349): before the streaming rings, after them, and now; and the stage
+        /// arena's size. Read only when a chunk decision is logged.
+        /// </summary>
+        public string MemoryNote()
+        {
+            static string Mib(long b) => b < 0 ? "?" : (b >> 20).ToString();
+            var a = m._q4Arena;
+            string arena = a is null ? "" : $", stage arena {Mib(a.Bytes)} MiB for {a.Rows} rows ({a.Bytes / 1024.0 / a.Rows:F1} KiB per row, {a.Shape.Sharing})";
+            return $"; device free: {Mib(_freeBeforeFixed)} MiB before the expert rings, {Mib(_freeAfterFixed)} MiB after them, {Mib(CudaAdmission.QueryFreeBytes() ?? -1)} MiB with this chunk's scratch{arena}";
+        }
 
         public Q4ScratchHost(CudaQwen3MoeHybridTransformerModel model) { m = model; _gate = Admit; }
 
@@ -72,8 +91,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
 
         public void EnsureFixed(bool scratchHeld)
         {
+            bool note = m.Q4AutoChunkChosen == 0 && m._q4FixedStream;   // multi-row forwards before the chunk is chosen only: no driver query per decode token
+            if (note) _freeBeforeFixed = CudaAdmission.QueryFreeBytes() ?? -1;
             using var gate = Gate("Qwen4Exp streaming rings / MTP cells", 0);
             m.EnsureQ4Fixed(scratchHeld);
+            if (note) _freeAfterFixed = CudaAdmission.QueryFreeBytes() ?? -1;
         }
 
         public void EnsureRows(int rows)
@@ -133,18 +155,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         if (dims.GateWiden > 0) EnsureGateWidenScratch(dims.GateWiden);
         if (!_q4eKvQ8 && _q4eTq is null) EnsureF16KvWriteStaging(rows, nKv * d);
 
-        // MoE: one scratch for the trunk and the MTP head's layer.
-        if (dims.MoeLayer >= 0) EnsureQ4Moe(_layers[dims.MoeLayer], rows);
-        if (_mtp is { } mh) EnsureQ4Moe(mh.Layer, rows);
-        if (dims.SharedIntermediate > 0) EnsureSharedExpertScratch(rows, H, dims.SharedIntermediate);
         if (rows > 1 && _q4FixedStream)
             foreach (var s in _moeStreams.Values)
                 if (s is { HasRing: true }) s.EnsureCpuOut((long)rows * H, _stream.Handle);
-
-        // n-gram branch
-        if (PleDeviceEnabled && !q4.Reference && q4.PleDev is { } ple && _kernels.HasQwen4ExpPleDevice && Q4ScratchForget != "ngram")
-            foreach (var pd in ple)
-                if (pd is not null) Q4EnsurePleScratch(pd, rows);
 
         // QSA: the pooled keys, the score matrix and the selection for every position this K/V can hold, and the grouped gather's partials for its 1..15-row calls.
         int bs = q4.IndexerBlockSize, budget = q4.BudgetBlocks, blocks = _q4KvTokens / bs;
@@ -181,14 +194,6 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         EnsureQ4HeadTile(1);   // every forward can return a row, and the one-row head is the head's last step down
     }
 
-    private void EnsureQ4Moe(in DeviceLayer lw, int rows)
-    {
-        if (lw.Moe.NumExperts <= 0 || _edge0 is not null) return;
-        // The view holds one pointer array per projection, so it is built only when the scratch really has to grow.
-        if (!_moeScratch.Covers(rows, lw.Moe.NumExperts, lw.Moe.NumExpertsPerTok, Config.HiddenSize, lw.Moe.IntermediateSize, 0))
-            _moeScratch.EnsureCapacity(rows, BuildRoutedMoeLayerWeights(lw.Moe, Config.HiddenSize, null));
-    }
-
     /// <summary>LM head scratch for tiles of <paramref name="rows"/> rows, in the sizes <see cref="GemmLmHead"/> asks for. One row reads the quantized head in place: no weight expansion.</summary>
     private void EnsureQ4HeadTile(int rows)
     {
@@ -211,31 +216,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         var q4 = _q4!;
         static void Drop(ref nint p, ref long have) { FreeIfNonZero(ref p); have = 0; }
         Drop(ref q4.Residual, ref q4.ResidualBytes);
-        Drop(ref q4.Xn, ref q4.XnBytes);
-        Drop(ref q4.Mix, ref q4.MixBytes);
-        Drop(ref q4.Low, ref q4.LowBytes);
         Drop(ref q4.Gains, ref q4.GainsBytes);
-        Drop(ref q4.Iq, ref q4.IqBytes);
-        Drop(ref q4.Ik, ref q4.IkBytes);
         Drop(ref q4.Scores, ref q4.ScoresBytes);
         Drop(ref q4.Sel, ref q4.SelBytes);
         Drop(ref q4.GqaPartial, ref q4.GqaPartialBytes);
-        if (q4.PleDev is { } ple)
-            foreach (var pd in ple)
-            {
-                if (pd is null) continue;
-                Drop(ref pd.Emb, ref pd.EmbBytes);
-                Drop(ref pd.Key, ref pd.KeyBytes);
-                Drop(ref pd.Val, ref pd.ValBytes);
-                Drop(ref pd.Normed, ref pd.NormedBytes);
-                Drop(ref pd.Gate, ref pd.GateBytes);
-                Drop(ref pd.Rows, ref pd.RowsBytes);
-            }
         if (_mtp is { } h)
         {
             Drop(ref h.Res, ref h.ResBytes);
             Drop(ref h.Pair, ref h.PairBytes);
-            Drop(ref h.Cat, ref h.CatBytes);
         }
         if (_edge0 is { } e0)
         {
@@ -250,9 +238,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         Drop(ref _dequantScratchF16Weight, ref _dequantScratchElems);
         Drop(ref _gateWidenScratch, ref _gateWidenScratchElems);
         Drop(ref _f16KvWriteStaging, ref _f16KvWriteStagingElems);
-        FreeSharedExpertScratch();
+        ReleaseQ4Arena();   // every stage's rows, the GDN, attention and expert buffers included (#2349)
         _state.ReleaseScratch();
-        _moeScratch.ReleaseScratch();
         _moeLoraStaged?.ReleaseTmp();
         foreach (var s in _moeStreams.Values) s?.ReleaseCpuOut();
     }
@@ -260,7 +247,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     // ───────────────────────────── the projections' scratch demand ─────────────────────────────
 
     /// <summary>Per-row F16 staging elements in / out and the F16 weight elements of the widest dequant + GEMM projection (multi-row and one-row calls), from the model's own weights.</summary>
-    private readonly record struct Q4ScratchDims(long In, long Out, long Dequant, long DequantOneRow, long GateWiden, int MoeLayer, int SharedIntermediate);
+    private readonly record struct Q4ScratchDims(long In, long Out, long Dequant, long DequantOneRow, long GateWiden, int SharedIntermediate,
+        int MoeExperts, int MoeTopK, int MoeIntermediate, bool MoeQuantized);
 
     private Q4ScratchDims? _q4Dims;
     private MtpHeadDevice? _q4DimsMtp;
@@ -274,7 +262,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         if (_q4Dims is { } cached && ReferenceEquals(_q4DimsMtp, _mtp)) return cached;
         var q4 = _q4!;
         bool h = !q4.Reference;   // compact arm: the mixer scratch is F16 and those projections need no staging
-        int H = Config.HiddenSize, moeLayer = -1, shared = 0;
+        int H = Config.HiddenSize, shared = 0, experts = 0, topK = 0, moeInter = 0;
+        bool moeQuantized = false;
         long inElems = _tokenEmbedQt is QuantizationType.F32 or QuantizationType.F16 or QuantizationType.Q8_0 ? 0 : H;
         long outElems = 0, dequant = 0, dequantOneRow = 0, widen = 0;
 
@@ -295,6 +284,14 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         }
         void AddLayer(in DeviceLayer lw)
         {
+            if (lw.Moe.NumExperts > 0)
+            {
+                // One set of expert buffers serves the trunk and the MTP head, whose expert counts differ.
+                experts = Math.Max(experts, lw.Moe.NumExperts);
+                topK = Math.Max(topK, lw.Moe.NumExpertsPerTok);
+                moeInter = Math.Max(moeInter, lw.Moe.IntermediateSize);
+                moeQuantized |= lw.Moe.GateExpsQt != QuantizationType.F32 || lw.Moe.UpExpsQt != QuantizationType.F32 || lw.Moe.DownExpsQt != QuantizationType.F32;
+            }
             if (lw.Gdn is { } g)
             {
                 Add(g.QkvDevice, g.QkvQt, g.QkvOutputDim, g.QkvInputDim);
@@ -326,7 +323,6 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         }
         for (int il = 0; il < _layers.Length; il++)
         {
-            if (moeLayer < 0 && _layers[il].Moe.NumExperts > 0) moeLayer = il;
             AddLayer(_layers[il]);
             AddMixer(q4.AttnGr[il]);
             AddMixer(q4.FfnGr[il]);
@@ -352,7 +348,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         }
         if (_edge0 is { } e0) Add(1, e0.Pack.LatentDenseType, H, e0.Pack.Latent, true, true);
         _q4DimsMtp = _mtp;
-        var dims = new Q4ScratchDims(inElems, outElems, dequant, dequantOneRow, widen, moeLayer, shared);
+        var dims = new Q4ScratchDims(inElems, outElems, dequant, dequantOneRow, widen, shared, experts, topK, moeInter, moeQuantized);
         _q4Dims = dims;
         return dims;
     }

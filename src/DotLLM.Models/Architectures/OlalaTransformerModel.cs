@@ -296,6 +296,8 @@ public sealed unsafe partial class OlalaTransformerModel : IModel
                     throw new ArgumentOutOfRangeException(nameof(tokenIds), $"Token ID {id} at position {t} is out of range [0, {_vocab}).");
                 var row = res.AsSpan(t * H, H);
                 Dequantize.ToFloat32(_tokenEmbed + (nint)(id * rowBytes), H, _tokenEmbedQt, row);
+                // Embedding LoRA (#2334): the delta joins the module output BEFORE the L2 normalisation (HF applies normalize_embeddings_ngpt to the embedding module's output).
+                if (_lora is { } embAdapter && LoraModelSites.Embedding(embAdapter) is { } ew) ModelSiteLora.AddEmbeddingRow(embAdapter, in ew, id, row);
                 OlalaOps.L2Normalize(row);
             }
             Trace?.Invoke("embed", res.AsSpan(0, T * H), T, H);
@@ -322,6 +324,10 @@ public sealed unsafe partial class OlalaTransformerModel : IModel
             var result = UnmanagedTensor.Allocate(new TensorShape(rows, _vocab), DType.Float32, deviceId);
             var logits = new Span<float>((void*)result.DataPointer, rows * _vocab);
             GemmSpan(_output, res.AsSpan(firstRow * H, rows * H), logits, rows);
+            // LM-head LoRA (#2334): the final residual rows (Olala has no final norm: the rows are unit vectors), added to the raw logits.
+            if (_lora is { } headAdapter)
+                fixed (float* hp = res) fixed (float* lp = logits)
+                    ModelSiteLora.ApplyHead(headAdapter, hp + (long)firstRow * H, lp, rows, H, _vocab, _pool);
             st.Length += T;
             return result;
         }
@@ -332,6 +338,11 @@ public sealed unsafe partial class OlalaTransformerModel : IModel
         }
     }
 
+    /// <summary>Test seam (#2422): a test that injects NaN on purpose (a control that proves its poison is observable) turns the Debug-only unit-norm assert off for the current thread.</summary>
+    [ThreadStatic] private static bool s_unitNormAssertOff;
+
+    internal static bool UnitNormAssertOff { get => s_unitNormAssertOff; set => s_unitNormAssertOff = value; }
+
     /// <summary>
     /// The embeddings are unit vectors and each geodesic update is a rotation (norm-preserving up to the 1e-6 clamp), so the residual
     /// stays at norm 1 after every block; a deviation means a geodesic / embedding bug without needing an oracle. Debug builds only.
@@ -339,6 +350,7 @@ public sealed unsafe partial class OlalaTransformerModel : IModel
     [Conditional("DEBUG")]
     private static void AssertUnitNorm(float[] res, int T, int H, int layer)
     {
+        if (s_unitNormAssertOff) return;
         for (int t = 0; t < T; t++)
         {
             double ss = 0;

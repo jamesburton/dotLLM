@@ -35,6 +35,7 @@ public sealed partial class TextGenerator
     private readonly PrefixTrieManager? _prefixTrieManager;
     private readonly IModel? _draftModel;
     private readonly PromptLookupOptions? _promptLookup;
+    private readonly bool _hybridStandalone;   // #2294: the sources were asked for explicitly, so they may speculate with no MTP round / prompt lookup
     private readonly HybridDraftOptions? _hybridDrafts;   // #2290: grammar-forced + suffix-automaton drafts, mixed with the MTP head per round
     private readonly Func<ModelConfig, int, Core.Attention.IKvCache>? _draftKvCacheFactory;
     private readonly int _speculativeCandidates;
@@ -416,8 +417,8 @@ public sealed partial class TextGenerator
     /// <param name="promptLookup">Enables prompt-lookup (n-gram) speculative decoding (issue #1293) with these settings: drafts are
     /// copied from earlier context and verified by <paramref name="model"/>, so greedy output is unchanged. Engages only when no
     /// draft model and no MTP round runs, decoding is effectively greedy and logprobs are not requested. Null (default) = off.</param>
-    /// <param name="hybridDrafts">Grammar-forced and suffix-automaton draft sources (issue #2290); null (default) reads <c>DOTLLM_SPEC_FORCED</c> /
-    /// <c>DOTLLM_SPEC_SAM</c>, and both off means no change. They run inside the MTP round (replacing the head's draft when they have one) or, with no MTP round, in a
+    /// <param name="hybridDrafts">Grammar-forced and suffix-automaton draft sources (issue #2290); null (default) = the suffix source ON inside every speculative round (#2294;
+    /// <c>DOTLLM_SPEC_SAM=0</c> turns it off) and the forced source as <c>DOTLLM_SPEC_FORCED</c> says. An explicit object or a source named in the environment may also speculate on its own. They run inside the MTP round (replacing the head's draft when they have one) or, with no MTP round, in a
     /// greedy verify loop like prompt lookup; both verify every draft with the target, adapter included.</param>
     /// <param name="prefixCacheHeadroomTokens">Extra positions a KV-cache that will be handed to <paramref name="prefixCache"/> is allocated
     /// with, so the next (longer) turn of the same conversation still fits it and reuses its prefix instead of missing on size
@@ -439,8 +440,11 @@ public sealed partial class TextGenerator
                           int prefixCacheHeadroomTokens = 0,
                           HybridDraftOptions? hybridDrafts = null)
     {
-        _hybridDrafts = hybridDrafts ?? HybridDraftOptions.FromEnvironment();
+        // #2294: the suffix source is ON by default inside any speculative round; DOTLLM_SPEC_SAM=0 (or an explicit Suffix: false) turns it off.
+        // Standalone (a greedy verify loop with no MTP round / prompt lookup) stays opt-in: an explicit options object or a source asked for by name.
+        _hybridDrafts = hybridDrafts ?? HybridDraftOptions.Default();
         if (_hybridDrafts is { Forced: false, Suffix: false }) _hybridDrafts = null;   // both sources off: nothing to arbitrate
+        _hybridStandalone = _hybridDrafts is not null && (hybridDrafts is not null || HybridDraftOptions.ExplicitlyRequested());
         ArgumentOutOfRangeException.ThrowIfNegative(prefixCacheHeadroomTokens);
         _prefixCacheHeadroomTokens = prefixCacheHeadroomTokens;
         promptLookup?.Validate();
@@ -930,7 +934,7 @@ public sealed partial class TextGenerator
                     greedy: true, seed: options.Seed);
                 Core.Attention.IKvCache? draftKvCache = useDraftSpec ? AllocateDraftKvCache(cacheSize) : null;
                 // #2290: the suffix automaton supersedes the n-gram index; a forced-only planner keeps the index for the rounds it has no forced run for.
-                HybridDraftPlanner? planner = useLookupSpec ? CreateHybridPlanner(promptIds, generatedIds) : null;
+                HybridDraftPlanner? planner = useLookupSpec && _hybridStandalone ? CreateHybridPlanner(promptIds, generatedIds) : null;
                 PromptLookupDrafter? lookup = useLookupSpec && _promptLookup is not null && planner?.Options.Suffix != true
                     ? CreatePromptLookupDrafter(promptIds, generatedIds, cacheSize) : null;
                 int specK = Math.Min(planner is null && lookup is null ? _speculativeCandidates : LookupWindow(planner, lookup), _model.MaxAllRowLogitsLength - 1);
@@ -1525,7 +1529,7 @@ public sealed partial class TextGenerator
                     greedy: true, seed: options.Seed);
                 Core.Attention.IKvCache? draftKvCache = useDraftSpec ? AllocateDraftKvCache(cacheSize) : null;
                 // #2290: the suffix automaton supersedes the n-gram index; a forced-only planner keeps the index for the rounds it has no forced run for.
-                HybridDraftPlanner? planner = useLookupSpec ? CreateHybridPlanner(promptIds, generatedIds) : null;
+                HybridDraftPlanner? planner = useLookupSpec && _hybridStandalone ? CreateHybridPlanner(promptIds, generatedIds) : null;
                 PromptLookupDrafter? lookup = useLookupSpec && _promptLookup is not null && planner?.Options.Suffix != true
                     ? CreatePromptLookupDrafter(promptIds, generatedIds, cacheSize) : null;
                 int specK = Math.Min(planner is null && lookup is null ? _speculativeCandidates : LookupWindow(planner, lookup), _model.MaxAllRowLogitsLength - 1);
@@ -2247,8 +2251,8 @@ public sealed partial class TextGenerator
     private bool UsePromptLookup(bool useDraftSpec, bool useMtp, bool captureLogprobs, DotLLM.Core.Configuration.InferenceOptions options,
         Core.Attention.IKvCache kvCache, ILoraAdapter? adapter)
     {
-        if ((_promptLookup is null && _hybridDrafts is null) || useDraftSpec || useMtp || captureLogprobs || !IsEffectivelyGreedy(options)
-            || SpeculationBlocked(_hybridDrafts is null ? "prompt lookup" : "forced/suffix drafting", kvCache, adapter))
+        if ((_promptLookup is null && !_hybridStandalone) || useDraftSpec || useMtp || captureLogprobs || !IsEffectivelyGreedy(options)
+            || SpeculationBlocked(_hybridStandalone ? "forced/suffix drafting" : "prompt lookup", kvCache, adapter))
             return false;
         _model.TrySetAllRowLogitsLimit(Math.Max(HybridWindow, _promptLookup?.DraftTokens ?? 0) + 1);
         return _model.MaxAllRowLogitsLength > 1;
@@ -2919,7 +2923,7 @@ public sealed partial class TextGenerator
         int chunkSize = configured > 0 ? Math.Min(configured, prefillLen) : prefillLen;
         int[] positionsArray = ArrayPool<int>.Shared.Rent(chunkSize);
         ITensor? logits = null;
-        PrefillPulse? pulse = RequestTimingLog.BeginPrefill(prefillLen); // null (free) unless timing logs are on (#1288)
+        PrefillPulse? pulse = RequestTimingLog.BeginPrefill(prefillLen, singlePass: chunkSize >= prefillLen); // null (free) unless timing logs are on (#1288)
         // (#1822) One tracker feeds the log pulse and /v1/status from the same count: per chunk, and per layer inside a CPU forward
         // (ForwardProgress), so a single-forward CPU prefill no longer reads 0/N until it ends. Null (no allocation) when both are off.
         var tracker = PrefillTracker.Create(pulse, RequestProgress.Current);

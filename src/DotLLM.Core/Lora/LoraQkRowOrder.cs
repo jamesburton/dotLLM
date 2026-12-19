@@ -39,7 +39,7 @@ public static class LoraQkRowOrders
     /// <param name="architecture">The architecture.</param>
     public static bool IsPermutingArchitecture(Architecture architecture)
         => architecture is Architecture.Llama or Architecture.Mistral or Architecture.Mixtral
-            or Architecture.Granite or Architecture.GraniteMoe or Architecture.SmolLM3;
+            or Architecture.Granite or Architecture.GraniteMoe or Architecture.SmolLM3 or Architecture.MuseGlimmer;
 
     /// <summary>The q/k row order of the base described by <paramref name="config"/>.</summary>
     /// <param name="config">The base model's configuration.</param>

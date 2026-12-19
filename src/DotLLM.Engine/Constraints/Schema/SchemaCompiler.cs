@@ -119,6 +119,7 @@ internal static class SchemaCompiler
         int[]? anyOfNodeIndices = null;
         int propertyTrieIndex = -1;
         int enumTrieIndex = -1;
+        int literalTrieIndex = -1;
         int maxLength = -1;
         int minLength = -1;
 
@@ -288,6 +289,20 @@ internal static class SchemaCompiler
             }
         }
 
+        // Non-string scalar enum/const members (numbers, true/false/null): trie over their raw JSON text
+        // so the tracker can pin the value character by character (#2320).
+        var literalTexts = new List<string>();
+        if (element.TryGetProperty("enum", out var litEnum) && litEnum.ValueKind == JsonValueKind.Array)
+            foreach (var val in litEnum.EnumerateArray())
+                AddLiteralText(val, literalTexts);
+        if (element.TryGetProperty("const", out var litConst))
+            AddLiteralText(litConst, literalTexts);
+        if (literalTexts.Count > 0)
+        {
+            literalTrieIndex = ctx.Tries.Count;
+            ctx.Tries.Add(new PropertyNameTrie(literalTexts));
+        }
+
         // Parse string length bounds
         if (element.TryGetProperty("maxLength", out var maxLp) && maxLp.TryGetInt32(out int ml) && ml >= 0)
             maxLength = ml;
@@ -308,6 +323,7 @@ internal static class SchemaCompiler
             AnyOfNodeIndices = anyOfNodeIndices,
             PropertyTrieIndex = propertyTrieIndex,
             EnumTrieIndex = enumTrieIndex,
+            LiteralTrieIndex = literalTrieIndex,
             MaxLength = maxLength,
             MinLength = minLength,
         };
@@ -326,6 +342,12 @@ internal static class SchemaCompiler
         "null" => JsonSchemaType.Null,
         _ => throw new ArgumentException($"Unknown JSON Schema type: {type}")
     };
+
+    private static void AddLiteralText(JsonElement val, List<string> texts)
+    {
+        if (val.ValueKind is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False or JsonValueKind.Null)
+            texts.Add(val.GetRawText());
+    }
 
     private static JsonSchemaType InferEnumTypes(JsonElement element)
     {

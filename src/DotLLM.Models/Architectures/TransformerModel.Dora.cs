@@ -81,6 +81,15 @@ public sealed unsafe partial class TransformerModel
         foreach (var (layer, proj, region, w) in entries)
         {
             if (!w.HasMagnitude) { (bad ??= []).Add($"layer {layer} '{proj}' has no magnitude vector"); continue; }
+            if (LoraModelSites.IsModelSiteEntry(layer))
+            {
+                // the embedding / LM-head sites (#2334): g from ModelSiteDora over the base table, which must be row-decodable
+                bool emb = proj == LoraAdapter.EmbedTokensSite;
+                var tqt = emb ? _weights.TokenEmbedQuantType : _weights.OutputQuantType;
+                nint tp = emb ? _weights.TokenEmbedWeight : _weights.OutputWeight;
+                if (tp == 0 || !ModelSiteDora.IsRowDecodable(tqt)) (bad ??= []).Add($"'{proj}' (base table type {tqt})");
+                continue;
+            }
             if (region != LoraRegion.Any || layer < 0 || Array.IndexOf(DoraDenseSites, proj) < 0)
             {
                 (bad ??= []).Add($"layer {layer} '{proj}' region {region}");
@@ -153,6 +162,20 @@ public sealed unsafe partial class TransformerModel
             foreach (var (layer, proj, _, w) in adapter.EnumerateWeights()!)
             {
                 if (!w.HasMagnitude) continue;
+                if (LoraModelSites.IsModelSiteEntry(layer))
+                {
+                    // embedding / LM head (#2334): one streaming pass over the base table through ModelSiteDora; g stored F16 like every other site
+                    bool emb = proj == LoraAdapter.EmbedTokensSite;
+                    nint table = emb ? _weights.TokenEmbedWeight : _weights.OutputWeight;
+                    var tqt = emb ? _weights.TokenEmbedQuantType : _weights.OutputQuantType;
+                    float[] gs = ModelSiteDora.ComputeG(in w, proj, table, tqt, Config.VocabSize, Config.HiddenSize, LoraAdapterMath.SiteRank(adapter, in w), LoraAdapterMath.SiteScale(adapter, in w), _threadPool);
+                    var gh = (Half*)NativeMemory.AlignedAlloc((nuint)(gs.Length * sizeof(ushort)), 64);
+                    set.G[(layer, proj)] = (nint)gh;
+                    for (int i = 0; i < gs.Length; i++) gh[i] = (Half)gs[i];
+                    set.StoredBytes += (long)gs.Length * sizeof(ushort);
+                    set.ElementsStreamed += (long)Config.VocabSize * Config.HiddenSize;
+                    continue;
+                }
                 if (!TryGetDoraBaseSite(layer, proj, out nint wPtr, out var qt, out int outDim, out int inDim, out _) || wPtr == 0)
                     throw new LoraNotSupportedException($"DoRA: no base weight for layer {layer} '{proj}'.");
                 if (w.OutputDim != outDim || w.InputDim != inDim)
@@ -244,6 +267,23 @@ public sealed unsafe partial class TransformerModel
             ArrayPool<float>.Shared.Return(gBuf);
             if (cbBuf is not null) ArrayPool<float>.Shared.Return(cbBuf);
         }
+    }
+
+    /// <summary>
+    /// The F16 DoRA <c>g</c> of the adapter's embedding / LM-head site (built at admission), or 0 when the adapter is plain LoRA at that site. A DoRA site whose g is missing throws
+    /// (it would run as plain LoRA).
+    /// </summary>
+    private nint ModelSiteDoraG(ILoraAdapter? adapter, string site)
+    {
+        if (adapter is null || !adapter.HasDora) return 0;
+        if (adapter.GetLayerWeights(LoraAdapter.ModelLayerIndex, site) is not { HasMagnitude: true }) return 0;
+        var concrete = LoraAdapter.AsConcrete(adapter)!;
+        lock (_doraLock)
+        {
+            if (_doraScales.TryGetValue(concrete, out var entry) && entry.ByScaleBits.TryGetValue(LoraAdapterMath.ScaleKey(adapter), out var set)
+                && set.G.TryGetValue((LoraAdapter.ModelLayerIndex, site), out nint g)) return g;
+        }
+        throw new InvalidOperationException($"DoRA adapter '{adapter.Name}' has a magnitude on '{site}' but no g vector was built for it: the site would run as plain LoRA (admission skipped).");
     }
 
     /// <summary>The stored F16 <c>g</c> of one site (built at admission), or null when none exists. Test/diagnostic seam (bit-exact comparison of two models).</summary>
