@@ -573,7 +573,6 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
             CopyIds(layer.GateExpsRaw, _gateBytes, dst, ids);
             CopyIds(layer.UpExpsRaw, _upBytes, dst + (nint)(_wave * _gateBytes), ids);
             CopyIds(layer.DownExpsRaw, _downBytes, dst + (nint)(_wave * (_gateBytes + _upBytes)), ids);
-            ExpertsStreamed += ids.Length;
             CudaDriverApi.cuEventRecord(_copyDone[slot], _copyStream).ThrowOnError();
         }
 
@@ -593,6 +592,7 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     // Copies the experts ids[i] of one bank to slot position i, one copy per run of consecutive ids.
     private void CopyIds(nint bankBase, long bytes, nint dst, ReadOnlySpan<int> ids)
     {
+        ExpertsStreamed += ids.Length;   // the counter counts bank copies (gate, up, down: one call each), as CopyRuns does for the prefix path; a once-per-wave count read 3x low (#2244 S7 test)
         int i = 0;
         while (i < ids.Length)
         {
