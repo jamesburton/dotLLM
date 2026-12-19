@@ -2459,7 +2459,28 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
     /// <inheritdoc/>
     public ITensor ForwardWithRecurrentSnapshots(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                                                  int deviceId, IKvCache? kvCache, IMtpState? mtpState)
+        => ForwardWithRecurrentSnapshots(tokenIds, positions, deviceId, kvCache, adapter: null, mtpState);
+
+    /// <inheritdoc/>
+    public bool SupportsVerifyFastPathsWithAdapter => true;
+
+    /// <summary>Test mutants (#2291): true drops the adapter in that verify forward (row snapshots / device Gumbel). Always false in production.</summary>
+    internal bool DropAdapterInSnapshotForward { get; set; }
+    /// <inheritdoc cref="DropAdapterInSnapshotForward"/>
+    internal bool DropAdapterInGumbelForward { get; set; }
+
+    /// <summary>Counters (#2291): verify forwards of each fast kind that ran under a non-null adapter.</summary>
+    internal int AdapterSnapshotForwards { get; private set; }
+    /// <inheritdoc cref="AdapterSnapshotForwards"/>
+    internal int AdapterGumbelForwards { get; private set; }
+
+    /// <inheritdoc/>
+    /// <remarks>#2291: the adapter-applied trunk's scan inputs and conv windows are what is recorded, so the replay at the next forward (or on a rollback) commits the adapted state.</remarks>
+    public ITensor ForwardWithRecurrentSnapshots(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
+                                                 int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
     {
+        if (adapter is not null) AdapterSnapshotForwards++;
+        if (DropAdapterInSnapshotForward) adapter = null;
         if (!SupportsRecurrentRowSnapshots)
             throw new NotSupportedException($"{GetType().Name}: the GDN scan arm cannot run read-only (SupportsRecurrentRowSnapshots=false).");
         int rows = tokenIds.Length;
@@ -2470,7 +2491,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         ITensor logits;
         try
         {
-            logits = Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState: mtpState);
+            logits = ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, mtpState);
         }
         finally
         {

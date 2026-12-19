@@ -35,9 +35,12 @@ internal static class AdapterSpeculationChecks
         public void Dispose() { (Model as IDisposable)?.Dispose(); Gguf.Dispose(); }
     }
 
-    private static Loaded Load(string dir, string name, Backend backend)
+    private static Loaded Load(string dir, string name, Backend backend, bool wide = false)
     {
-        var gguf = GgufFile.Open(SyntheticQwen35HybridDenseMtpGguf.Write(Path.Combine(dir, name), withMtp: true, contextLength: 256));
+        // wide: the Bonsai-2 widths (GDN dState 128, 4 value heads over 2 key heads) that the CUDA read-only verify's register scan needs (#1194).
+        var gguf = GgufFile.Open(wide
+            ? SyntheticQwen35HybridDenseMtpGguf.Write(Path.Combine(dir, name), withMtp: true, contextLength: 256, pq2_0Projections: true, gdnKeyHeads: 2, gdnValueHeads: 4)
+            : SyntheticQwen35HybridDenseMtpGguf.Write(Path.Combine(dir, name), withMtp: true, contextLength: 256));
         var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
         var (model, kv) = backend(gguf, config);
         // As TextGenerator does before a speculative verify: GPU hosts return only the last row past a small default bound.
@@ -277,5 +280,87 @@ internal static class AdapterSpeculationChecks
         for (int r = 0; r <= Accepted; r++) Assert.Equal(seq[prompt.Length + r], verifyArgMax[r]);
         Assert.Equal(ArgMax(want), ArgMax(good));
         Assert.True(badDiff > 10 * Math.Max(goodDiff, 1e-6), $"a base-model replay was indistinguishable ({badDiff:E3}): the check could not fail");
+    }
+
+    // ───────────── #2291 fast: the verify fast paths under an adapter (dense hybrid hosts) ─────────────
+
+    private sealed record FastRun(List<int> Ids, int Rejections, int Drafted, int Replays, int ReplaysAvoided, int GumbelRounds, int AdapterForwards);
+
+    private static FastRun FastRounds(string dir, string file, Backend backend, int k, FastArm arm, bool fast, Qwen4ExpMtpAdapterChecks.FastHooks hooks, bool drop, bool wide)
+    {
+        const int start = 3, total = 20;
+        using var m = Load(dir, file, backend, wide);
+        using var adapter = Adapter(m.Config);
+        var decoder = new MtpSpeculativeDecoder
+        {
+            UseRecurrentRowSnapshots = fast,
+            UseDeviceGreedyVerify = false,
+            UseDeviceGumbel = fast && arm == FastArm.DeviceGumbel,
+        };
+        if (drop) hooks.DropAdapter(m.Model, arm);
+        var opts = arm == FastArm.DeviceGumbel
+            ? new InferenceOptions { Temperature = 0.05f, Seed = 11, GumbelSampling = true }   // cold enough that the logits, not the noise, pick the token: the adapter-drop mutant must be observable
+            : new InferenceOptions { Temperature = 0f };
+        var pipeline = new SamplerPipeline(opts);
+        using var kv = m.NewKv(m.Config.MaxSequenceLength);
+        using var mtp = m.Model.CreateMtpState()!;
+        var ids = new List<int> { start };
+        using (var l = m.Model.Forward([start], [0], -1, kv, adapter, mtp))
+            ids.Add(ArgMax(new ReadOnlySpan<float>(Copy(l, m.Config.VocabSize))));
+        int pos = 1, rejections = 0, drafted = 0, guard = 0;
+        var buf = new int[k + 1];
+        while (ids.Count - 1 < total && guard++ < total * 4)
+        {
+            var res = decoder.DraftAndVerify(m.Model, kv, mtp, pipeline, ids, null, pos, m.Config.VocabSize, k, buf, allowZeroDraft: false, adapter: adapter);
+            Assert.True(res.AcceptedCount > 0);
+            drafted += res.DraftedCount;
+            if (res.AcceptedCount <= res.DraftedCount) rejections++;
+            for (int i = 0; i < res.AcceptedCount && ids.Count - 1 < total; i++) ids.Add(buf[i]);
+            pos += res.AcceptedCount;
+        }
+        return new FastRun(ids.Take(total + 1).ToList(), rejections, drafted, decoder.Replays, decoder.ReplaysAvoided, decoder.DeviceGumbelRounds, hooks.AdapterForwards(m.Model, arm));
+    }
+
+    /// <summary>
+    /// Under an adapter a rejected round takes the row-snapshot (and, where the host has it, device-Gumbel) path as without one (#2291 fast): the text equals the
+    /// checkpoint + replay reference (and plain adapter greedy for the greedy arm); the decoder's counters and the model's adapter-forward counter show the fast path
+    /// ran while the reference arm shows the opposite; the adapter dropped inside that one forward diverges.
+    /// </summary>
+    public static void FastPath_UnderAdapter_IsTaken_AndMatchesReplay(string dir, Backend backend, int k, FastArm arm, Qwen4ExpMtpAdapterChecks.FastHooks hooks, ITestOutputHelper output, bool wide = false)
+    {
+        using (var probe = Load(dir, "f-probe.gguf", backend, wide))
+        {
+            Assert.True(probe.Model.SupportsVerifyFastPathsWithAdapter, "the host must claim the adapter-carrying fast paths");
+            Assert.True(probe.Model.SupportsRecurrentRowSnapshots, "no row snapshots on this host: the comparison would be vacuous");
+            if (arm == FastArm.DeviceGumbel) Assert.True(probe.Model.SupportsDeviceGumbelSampling, "no device Gumbel draw on this host");
+        }
+        var fast = FastRounds(dir, "f-fast.gguf", backend, k, arm, true, hooks, false, wide);
+        var reference = FastRounds(dir, "f-ref.gguf", backend, k, arm, false, hooks, false, wide);
+        var mutant = FastRounds(dir, "f-mut.gguf", backend, k, arm, true, hooks, true, wide);
+        output.WriteLine($"[{arm} k={k}]\nfast     =[{string.Join(",", fast.Ids)}] rej={fast.Rejections} drafted={fast.Drafted} replays={fast.Replays} avoided={fast.ReplaysAvoided} gumbel={fast.GumbelRounds} adapterFwd={fast.AdapterForwards}\n" +
+            $"reference=[{string.Join(",", reference.Ids)}] replays={reference.Replays} avoided={reference.ReplaysAvoided} adapterFwd={reference.AdapterForwards}\nmutant   =[{string.Join(",", mutant.Ids)}]");
+
+        Assert.True(fast.Drafted > 0);
+        Assert.True(fast.Rejections > 0, "no rejection round: the rollback was not exercised");
+        Assert.Equal(reference.Ids, fast.Ids);
+        if (arm != FastArm.DeviceGumbel)
+        {
+            using var p = Load(dir, "f-plain.gguf", backend, wide);
+            using var adapter = Adapter(p.Config);
+            using var kv = p.NewKv(p.Config.MaxSequenceLength);
+            var plain = new List<int> { 3 };
+            for (int pos = 0; pos < 20; pos++)
+                using (var l = p.Model.Forward([plain[^1]], [pos], -1, kv, adapter))
+                    plain.Add(ArgMax(new ReadOnlySpan<float>(Copy(l, p.Config.VocabSize))));
+            Assert.Equal(plain, fast.Ids);
+        }
+        Assert.Equal(0, fast.Replays);
+        Assert.True(fast.ReplaysAvoided > 0, "no row-snapshot restore under the adapter");
+        Assert.True(fast.AdapterForwards > 0, "the model's adapter-carrying forward never ran under the adapter");
+        if (arm == FastArm.DeviceGumbel) Assert.True(fast.GumbelRounds > 0, "no device-Gumbel verify round");
+        Assert.True(reference.Replays > 0, "the reference arm issued no replay: its counters cannot discriminate");
+        Assert.Equal(0, reference.ReplaysAvoided);
+        Assert.Equal(0, reference.GumbelRounds + reference.AdapterForwards);
+        Assert.NotEqual(reference.Ids, mutant.Ids);
     }
 }
