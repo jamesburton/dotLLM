@@ -72,7 +72,7 @@ internal static class ChunkCacheCli
     /// <remarks>
     /// With <c>--json</c>, a failure that produces no result writes <c>{"error": {"code", "exit_code", "message"}}</c> on stdout
     /// (codes: <c>usage</c>, <c>strict</c>, <c>store_busy</c>, <c>store_owned</c>, <c>ledger_unreadable</c>, <c>server_error</c>,
-    /// <c>server_unreachable</c>, <c>symbol_not_found</c>, <c>error</c>, <c>internal</c>), with a non-zero exit; the
+    /// <c>server_unreachable</c>, <c>chunker_unsupported</c>, <c>symbol_not_found</c>, <c>error</c>, <c>internal</c>), with a non-zero exit; the
     /// human-readable message still goes to stderr. No message or document ever contains the API key.
     /// </remarks>
     public static int Run(string[] args, TextWriter output, TextWriter error, string? workingDirectory = null,
@@ -125,6 +125,10 @@ internal static class ChunkCacheCli
         catch (ChunkStoreLockTimeoutException ex)
         {
             return Fail(ExitCodes.Error, "store_busy", $"error: store busy: {ex.Message}", ex);
+        }
+        catch (ChunkerUnsupportedException ex)
+        {
+            return Fail(ExitCodes.Error, "chunker_unsupported", $"error: {ex.Message}", ex);
         }
         catch (StoreOwnedException ex)
         {

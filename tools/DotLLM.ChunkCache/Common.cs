@@ -24,10 +24,11 @@ internal static class Common
         $"{CheckChunkerName(args, args.Value("chunker") ?? "symbol")}-{args.Int("chunk-tokens", 512, 1, 1 << 20)}";
 
     /// <summary>
-    /// Connects to <c>--server</c> when given: reads the server's model identity and makes <paramref name="model"/> name its
-    /// index by it. Null without <c>--server</c>.
+    /// Connects to <c>--server</c> when given: one capabilities read, then the check that the server lists the run's chunker
+    /// (<see cref="ServerIdentity.RequireWireChunker"/>). Done BEFORE the model is opened, so a refused run does not pay for the GGUF.
+    /// Null without <c>--server</c>. The caller opens the model next and calls <see cref="AdoptServer"/>.
     /// </summary>
-    public static ServerConnection? ConnectServer(CliContext ctx, CliArgs args, ModelHandle model)
+    public static ServerConnection? ConnectServer(CliContext ctx, CliArgs args)
     {
         string? url = args.Value("server");
         if (url is null) return null;
@@ -35,9 +36,8 @@ internal static class Common
         try
         {
             ServerIdentity identity = conn.GetIdentityAsync().GetAwaiter().GetResult();
-            model.AdoptServerIdentity(identity, conn.BaseUrl);
+            identity.RequireWireChunker(ChunkerName(args), conn.BaseUrl);
             conn.Identity = identity;
-            ctx.Info($"server {conn.BaseUrl}: model {ModelHandle.Short(identity.ModelId!)}, producer {ModelHandle.Short(identity.Producer!)}");
             return conn;
         }
         catch
@@ -45,6 +45,14 @@ internal static class Common
             conn.Dispose();
             throw;
         }
+    }
+
+    /// <summary>Makes <paramref name="model"/> name its index by the identity <paramref name="server"/> reported (no-op without a server).</summary>
+    public static void AdoptServer(CliContext ctx, ServerConnection? server, ModelHandle model)
+    {
+        if (server?.Identity is not { } identity) return;
+        model.AdoptServerIdentity(identity, server.BaseUrl);
+        ctx.Info($"server {server.BaseUrl}: model {ModelHandle.Short(identity.ModelId!)}, producer {ModelHandle.Short(identity.Producer!)}");
     }
 
     /// <summary>

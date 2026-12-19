@@ -50,6 +50,121 @@ public sealed class ChunkBoundaryTests
         }
     }
 
+    // ---- A real byte-level BPE (TinyByteLevelBpe) and CRLF files ----------------------------------------------------------
+
+    // Newline runs of 2 and 3, 4- and 8-space indentation, " int" / " public" / " return" pieces, ");" and "()".
+    private static readonly string RealSource = """
+        using System;
+
+        namespace Demo.Edges;
+
+        /// <summary>A holder.</summary>
+        public sealed class Holder
+        {
+            private int _count;
+
+            public int Add(int a, int b)
+            {
+                int sum = a + b;
+                return sum;
+            }
+
+
+            public int Twice(int a) => a * 2;
+
+
+
+            public void Reset()
+            {
+                if (_count > 0)
+                {
+                    _count = 0;
+                    Console.WriteLine();
+                }
+            }
+
+            public int Count() => _count;
+        }
+
+        """.ReplaceLineEndings("\n");
+
+    // Every limit is at least as long as the longest line of RealSource, so no line is cut into token slices. (A line longer than the
+    // limit becomes slices that are not wire chunks, left alone by design, see SymbolChunker_TokenSlicesOfAnOverlongLine_AreLeftAlone:
+    // at a limit of 24 or 32 a line such as "Twice" is one and the edge after its last slice does merge.)
+    public static TheoryData<int> RealLimits => new() { 48, 64, 96 };
+
+    private static IReadOnlyList<Chunk> AssertAllWireEligible(IReadOnlyList<Chunk> chunks)
+    {
+        Assert.All(chunks, c => Assert.True(c.WireEligible, $"{c.Id} is a token slice"));
+        return chunks;
+    }
+
+    [Fact]
+    public void TinyBpe_Control_MergesWhatTheFixtureNeeds_AndTheDetectorBitesOnIt()
+    {
+        ITokenizer tok = TinyByteLevelBpe.Create();
+        Assert.Single(tok.Encode("\n\n"));
+        Assert.Single(tok.Encode("\n\n\n"));
+        Assert.Single(tok.Encode("\r\n"));
+        Assert.Single(tok.Encode("\r\n\r\n"));
+        Assert.Single(tok.Encode(" int"));
+        Assert.Single(tok.Encode(" public"));
+        Assert.Single(tok.Encode("    ")); // indentation run
+        Assert.Equal(2, tok.Encode("int ").Length); // "int" + " ": the merges are not blanket
+        Assert.False(ChunkBoundary.IsStable(tok, "a\n", "\nb"));          // a newline split over an edge merges
+        Assert.False(ChunkBoundary.IsStable(tok, "a\r\n", "\r\nb"));      // and so does a CRLF pair
+        Assert.True(ChunkBoundary.IsStable(tok, "a\n", "b"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RealBpe_Control_ANaiveSplitAtEveryLineStart_HasUnstableEdges_OnRealSource(bool crlf)
+    {
+        // The edge fixtures can fail: on the same source, cutting at every line start merges across the blank-line runs
+        // (LF: "\n"+"\n"; CRLF: "\r\n"+"\r\n"), which the chunkers avoid.
+        ITokenizer tok = TinyByteLevelBpe.Create();
+        string text = crlf ? RealSource.Replace("\n", "\r\n", StringComparison.Ordinal) : RealSource;
+        int unstable = ChunkEdgeCensusTests.NaiveLineSplitUnstableEdges(tok, text);
+        Assert.True(unstable >= 2, $"crlf={crlf}: {unstable} unstable edges"); // RealSource has a two- and a three-blank-line run as well
+    }
+
+    [Theory]
+    [MemberData(nameof(RealLimits))]
+    public void RealBpe_LF_BothChunkers_EdgesAreTokenStable(int n)
+    {
+        ITokenizer tok = TinyByteLevelBpe.Create();
+        var file = new SourceFile("f.cs", RealSource);
+        AssertEdgesStable(tok, file, AssertAllWireEligible(new SymbolChunker(tok, n).Chunk(file)), n);
+        AssertEdgesStable(tok, file, AssertAllWireEligible(new LinesChunker(tok, n).Chunk(file)), n);
+    }
+
+    [Theory]
+    [MemberData(nameof(RealLimits))]
+    public void RealBpe_CRLF_BothChunkers_EdgesAreTokenStable(int n)
+    {
+        ITokenizer tok = TinyByteLevelBpe.Create();
+        string crlf = RealSource.Replace("\n", "\r\n", StringComparison.Ordinal);
+        Assert.Equal(RealSource.Count(c => c == '\n'), crlf.Count(c => c == '\r')); // control: every line ends CRLF, no bare LF
+        var file = new SourceFile("f.cs", crlf);
+        AssertEdgesStable(tok, file, AssertAllWireEligible(new SymbolChunker(tok, n).Chunk(file)), n);
+        AssertEdgesStable(tok, file, AssertAllWireEligible(new LinesChunker(tok, n).Chunk(file)), n);
+    }
+
+    [Theory]
+    [MemberData(nameof(RealLimits))]
+    public void RealBpe_CRLF_ChunksNeverSplitACrLfPair(int n)
+    {
+        ITokenizer tok = TinyByteLevelBpe.Create();
+        var file = new SourceFile("f.cs", RealSource.Replace("\n", "\r\n", StringComparison.Ordinal));
+        foreach (IChunker chunker in new IChunker[] { new SymbolChunker(tok, n), new LinesChunker(tok, n) })
+        {
+            IReadOnlyList<Chunk> chunks = chunker.Chunk(file);
+            Assert.True(chunks.Count >= 2);
+            Assert.All(chunks.Skip(1), c => Assert.NotEqual('\n', file.Text[c.StartOffset])); // no chunk starts on the LF of a pair
+        }
+    }
+
     [Fact]
     public void IsStable_DetectsANewlineMerge_AndTheJoiner()
     {
