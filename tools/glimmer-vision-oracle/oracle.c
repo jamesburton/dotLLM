@@ -110,7 +110,7 @@ int main(int argc, char ** argv) {
     mcp.use_gpu = false; mcp.n_threads = threads; mcp.print_timings = false;
     mcp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED; mcp.warmup = false;
     if (max_tok > 0) mcp.image_max_tokens = max_tok;
-    mcp.cb_eval = cb_eval; mcp.cb_eval_user_data = NULL;
+    if (!getenv("GLIMMER_NO_TRACE")) { mcp.cb_eval = cb_eval; mcp.cb_eval_user_data = NULL; }
     mtmd_context * mctx = mtmd_init_from_file(mmproj, model, mcp);
     if (!mctx) { fprintf(stderr, "mtmd init failed\n"); return 1; }
 
