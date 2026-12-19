@@ -228,6 +228,13 @@ public sealed class MuseGlimmerGgufTests : IDisposable
     /// <summary>Writes the synthetic 4-layer [S,S,S,G] window-4 Muse Glimmer GGUF used by the device parity tests (#2410).</summary>
     internal static void WriteSyntheticGguf(string path) => File.WriteAllBytes(path, Serialize(BuildWeights(new Cfg())));
 
+    /// <summary>As <see cref="WriteSyntheticGguf"/> with attn_output / ffn_down shrunk 1e-3x, so the 1e-8 post-norm epsilon is observable.</summary>
+    internal static void WriteTinySublayerGguf(string path) => File.WriteAllBytes(path, Serialize(BuildWeights(new Cfg { SublayerScale = 1e-3f })));
+
+    /// <summary>Reference for <see cref="WriteTinySublayerGguf"/> with the given post-norm epsilon.</summary>
+    internal static double[] TinySublayerReference(int[] toks, double postNormEps = 1e-8)
+        => Forward(BuildWeights(new Cfg { SublayerScale = 1e-3f }), toks, new Ref { PostNormEps = postNormEps });
+
     /// <summary>Last-row logits of the independent double-precision reference over <paramref name="toks"/> for the same synthetic file.</summary>
     internal static double[] ReferenceLastRowLogits(int[] toks) => Forward(BuildWeights(new Cfg()), toks, new Ref());
 

@@ -2552,7 +2552,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 : (false, false, false),
             skipMlaF32Dequant: VulkanWeights.PlanMlaAbsorbed(gguf, config),
             skipSharedExpertF32Dequant: VulkanWeights.PlanSharedExpertsPacked(gguf, config),
-            allowNvfp4Scales: true, allowGlm4MoeCpu: true);
+            allowNvfp4Scales: true, allowGlm4MoeCpu: true, allowMuseGlimmerCpu: true);
         return BuildModel(device, ownsDevice: false, config, cpuWeights, spvDir, gguf);
     }
 

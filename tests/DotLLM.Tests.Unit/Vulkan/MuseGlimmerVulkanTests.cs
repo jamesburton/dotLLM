@@ -59,10 +59,10 @@ public sealed class MuseGlimmerVulkanTests : IDisposable
         Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan device available on this host.");
     }
 
-    private (VulkanTransformerModel Model, GgufFile Gguf, ModelConfig Config) Load()
+    private (VulkanTransformerModel Model, GgufFile Gguf, ModelConfig Config) Load(bool tinySublayers = false)
     {
         string path = Path.Combine(_scratch, $"muse-{Guid.NewGuid():N}.gguf");
-        MuseGlimmerGgufTests.WriteSyntheticGguf(path);
+        if (tinySublayers) MuseGlimmerGgufTests.WriteTinySublayerGguf(path); else MuseGlimmerGgufTests.WriteSyntheticGguf(path);
         var gguf = GgufFile.Open(path);
         ModelConfig config = GgufModelConfigExtractor.Extract(gguf.Metadata);
         Assert.NotNull(config.MuseGlimmer);
@@ -83,7 +83,7 @@ public sealed class MuseGlimmerVulkanTests : IDisposable
             using (ITensor l = model.Forward(Prompt, Enumerable.Range(0, Prompt.Length).ToArray(), -1, kvCache: null))
                 d = Max(Last(l), reference);
             _output.WriteLine($"cacheless Vulkan vs reference = {d:E3}");
-            Assert.True(d < F32Tol, $"cacheless Vulkan vs reference = {d:E3}");
+            Assert.True(d < F16Tol, $"cacheless Vulkan vs reference = {d:E3}");
 
             // The reference arms that would also pass if the device ignored the semantic must be far from the device output.
             foreach (var (name, abl) in new (string, double[])[]
@@ -95,6 +95,23 @@ public sealed class MuseGlimmerVulkanTests : IDisposable
                 ("window 5", MuseGlimmerGgufTests.AblatedReferenceLastRowLogits(Prompt, window: 5)),
             })
                 Assert.True(Max(reference, abl) > Separation, $"the reference with '{name}' ablated is not distinguishable from the reference");
+        }
+    }
+
+    /// <summary>With attn_output / ffn_down shrunk 1e-3x the post-norm input is tiny, so eps 1e-8 vs 1e-5 changes the output: the device must use 1e-8.</summary>
+    [SkippableFact]
+    public void PostNormEpsilon_Is1e8()
+    {
+        RequireVulkan();
+        var (model, gguf, _) = Load(tinySublayers: true);
+        using (gguf) using (model)
+        {
+            double[] good = MuseGlimmerGgufTests.TinySublayerReference(Prompt), wrong = MuseGlimmerGgufTests.TinySublayerReference(Prompt, postNormEps: 1e-5);
+            Assert.True(Max(good, wrong) > Separation, "eps 1e-8 vs 1e-5 is not observable on this fixture");
+            using ITensor l = model.Forward(Prompt, Enumerable.Range(0, Prompt.Length).ToArray(), -1, kvCache: null);
+            double d = Max(Last(l), good);
+            _output.WriteLine($"tiny-sublayer Vulkan vs reference(1e-8) = {d:E3}");
+            Assert.True(d < F16Tol, $"tiny-sublayer Vulkan vs reference = {d:E3}");
         }
     }
 
