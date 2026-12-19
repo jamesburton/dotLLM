@@ -501,8 +501,8 @@ internal sealed class VulkanLoraAdapter : IDisposable
                         slotOf[expert] = slot;
                         int siteRank = adapter.RankFor(in w);
                         float siteScale = TestDropScale ? 1f : adapter.ScaleFor(in w);
-                        StreamFactor(staging, b, slot * bPer, w.BHandle, w.WeightDType, siteRank, inDim, siteScale, format, dstRows: rank);                      // rows beyond siteRank stay zero
-                        StreamFactor(staging, a, slot * aPer, w.AHandle, w.ResolvedAWeightDType, outDim, siteRank, 1.0f, format, dstRowElems: rank);            // columns beyond siteRank stay zero
+                        StreamFactor(staging, b, slot * bPer, w.BHandle, w.WeightDType, siteRank, inDim, siteScale, format, dstRows: rank, zero: siteScale == 0f);                      // rows beyond siteRank stay zero
+                        StreamFactor(staging, a, slot * aPer, w.AHandle, w.ResolvedAWeightDType, outDim, siteRank, 1.0f, format, dstRowElems: rank, zero: siteScale == 0f);            // columns beyond siteRank stay zero
                     }
                     s = device.AllocateDeviceLocal(slotOf.Length * (long)sizeof(int));
                     staging.UploadFloats(System.Runtime.InteropServices.MemoryMarshal.Cast<int, float>(slotOf.AsSpan()), s);   // raw 32-bit copy of the int table
@@ -525,7 +525,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// (one row of floats plus the staging slots) whatever the rank.
     /// </summary>
     private static unsafe void StreamFactor(VulkanStagingBuffer staging, VulkanDevice.Buffer dst, long dstElemOffset, nint src, LoraWeightDType dtype, int rows, int rowElems,
-        float scale, FactorFormat format, int dstRows = -1, int dstRowElems = -1)
+        float scale, FactorFormat format, int dstRows = -1, int dstRowElems = -1, bool zero = false)
     {
         if (dstRows < 0) dstRows = rows;
         if (dstRowElems < 0) dstRowElems = rowElems;
@@ -547,7 +547,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
                 {
                     var r = row.AsSpan(0, dstRowElems);
                     long g = firstRow + i;
-                    if (g >= rows) r.Clear();
+                    if (g >= rows || zero) r.Clear();   // a site at scale 0 stages zeros and never reads its source: 0 * NaN would leak a non-finite factor into the output (#2422)
                     else
                     {
                         DequantAndScale((void*)(src + (nint)(g * srcRowBytes)), dtype, rowElems, 1, scale, r[..rowElems]);
@@ -598,9 +598,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
         VulkanDevice.Buffer? aBuf = null;
         try
         {
-            StreamFactor(staging, bBuf, 0, w.BHandle, w.WeightDType, rank, w.InputDim, scale, format);
+            StreamFactor(staging, bBuf, 0, w.BHandle, w.WeightDType, rank, w.InputDim, scale, format, zero: scale == 0f);
             aBuf = device.AllocateDeviceLocal(FactorBytes((long)w.OutputDim * rank, format));
-            StreamFactor(staging, aBuf, 0, w.AHandle, w.ResolvedAWeightDType, w.OutputDim, rank, 1.0f, format);
+            StreamFactor(staging, aBuf, 0, w.AHandle, w.ResolvedAWeightDType, w.OutputDim, rank, 1.0f, format, zero: scale == 0f);
         }
         catch
         {

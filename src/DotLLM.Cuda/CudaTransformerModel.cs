@@ -131,6 +131,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// <summary>Test observable: forwards that ran <see cref="ForwardHighPrecision"/>.</summary>
     internal long HighPrecisionForwards { get; private set; }
 
+    /// <summary>Test-only mutant (#2421): lets a Muse Glimmer model take the Muse-blind high-precision IQ forward again.</summary>
+    internal static bool MuseAllowHighPrecisionMutant { get; set; }
+
     /// <summary>Test observable: the adapter whose F16 factors are staged (<c>null</c> when none) and their device bytes.</summary>
     internal (ILoraAdapter? Source, long DeviceBytes) StagedLoraForTest => (_cudaLora?.Source, _cudaLora?.DeviceBytes ?? 0);
 
@@ -382,6 +385,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     private readonly float _museFinalSoftcap;
 
     // Test-only mutants (#2411, "prove the test can fail"): each breaks exactly one Muse Glimmer semantic. Static, set by a test around a fresh model; never set in production.
+    internal static bool MuseWindowMutant;             // sliding window one row too wide (#2414)
+    internal static bool MuseRowBaseMutant;            // attention ignores the ring row base (#2414)
     internal static bool MuseGateOffMutant;            // skip the sigmoid output gate
     internal static bool MuseNopeAsRopeMutant;         // rotate the global (NoPE) layers too
     internal static bool MuseLogitOrderMutant;         // soft-cap THEN logit_scale (wrong order)
@@ -1005,7 +1010,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         _g3Attention = new CudaG3Attention(kernels);
         _flashAttention = new CudaFlashAttention(kernels);
         _denseDecodeV2 = new CudaDenseDecodeV2(kernels, config.NumAttentionHeads, config.NumKvHeads, config.HeadDim);
-        _useHighPrecisionForward = ShouldUseHighPrecisionForward(weights);
+        _useHighPrecisionForward = ShouldUseHighPrecisionForward(weights, config);
         // The gemma4 forward runs the F32 path and uses the host LM head (the tied
         // vocab x hidden table is too large to expand to F32 device scratch), so it
         // also needs the CPU weights retained.
@@ -1452,7 +1457,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
 
         // The F32 activation shadows are read only by the Gemma and high-precision I-quant forwards (#1211); the
         // conditions mirror the constructor's choice of forward.
-        bool f32Activations = ShouldUseHighPrecisionForward(weights) || weights.Gemma4Layers is not null
+        bool f32Activations = ShouldUseHighPrecisionForward(weights, config) || weights.Gemma4Layers is not null
             || UsesF32DenseForward(config);
         state = new CudaForwardState(
             config.HiddenSize, config.NumAttentionHeads, stateKvHeads,
@@ -1926,6 +1931,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             int slidingWindow = CudaSlidingWindowResolver.Resolve(
                 Config.SlidingWindowSize, Config.SlidingWindowPattern,
                 Config.PerLayerSlidingWindow, layer);
+            if (_isMuse && MuseWindowMutant && slidingWindow > 0) slidingWindow++;   // test-only: window off by one
 
             // When a LoRA adapter is active, every fused decode kernel below is bypassed.
             // Declared at the top of the loop (before the MLA `goto FfnBlock`) so it is
@@ -2125,17 +2131,20 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                     layerRopeDim, _ropeTheta, effectiveRopeType,
                     s, _kernels, _ropeYarnInvFreq, _ropeYarnMscale);
                 MarkProfile(ProfileCategory.RopeAndExtras);
-                int seqKv = cudaKvCache.CurrentLength;
+                // Compact ring (#2414): row 0 holds position `rowBase`, so the kernels see rebased lengths and offsets.
+                int rowBase = cudaKvCache.BaseOf(layer);
+                int seqKv = cudaKvCache.CurrentLength - (MuseRowBaseMutant ? 0 : rowBase);
+                int posOff = positions[0] - (MuseRowBaseMutant ? 0 : rowBase);
                 MarkProfile(ProfileCategory.KvUpdate);
 
                 // #1922: split-KV tensor-core decode at depth; otherwise the scalar attention_f16.
                 if (!_denseDecodeV2.TryRun(qPtr, cudaKvCache.GetKeysPtr(layer), cudaKvCache.GetValuesPtr(layer),
-                        KvCacheDType.F32, KvCacheDType.F32, _state.AttnOutput, seqLen, seqKv, positions[0], slidingWindow,
+                        KvCacheDType.F32, KvCacheDType.F32, _state.AttnOutput, seqLen, seqKv, posOff, slidingWindow,
                         lw.AttnSinksDevice, window: 0, numHeads, numKvHeads, headDim, s))
                     _kernels.LaunchAttention(qPtr, cudaKvCache.GetKeysPtr(layer),
                         cudaKvCache.GetValuesPtr(layer), _state.AttnOutput,
                         seqLen, seqKv, numHeads, numKvHeads, headDim,
-                        positions[0], slidingWindow, s, lw.AttnSinksDevice);
+                        posOff, slidingWindow, s, lw.AttnSinksDevice);
             }
             else
             {
@@ -2247,11 +2256,12 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 else if (kvCache is CudaKvCache cudaKvCache)
                 {
                     cudaKvCache.UpdateDevice(kPtr, vPtr, positions, seqLen, layer, s);
-                    int seqKv = cudaKvCache.CurrentLength;
+                    int rowBase = MuseRowBaseMutant ? 0 : cudaKvCache.BaseOf(layer);   // compact ring (#2414)
+                    int seqKv = cudaKvCache.CurrentLength - rowBase;
                     MarkProfile(ProfileCategory.KvUpdate);
 
                     DispatchAttention(cudaKvCache.GetKeysPtr(layer), cudaKvCache.GetValuesPtr(layer),
-                        seqKv, positions[0], offsetG3: true);
+                        seqKv, positions[0] - rowBase, offsetG3: true);
                 }
                 else if (kvCache is CudaPagedKvCache cudaPagedKvCache)
                 {
@@ -4061,9 +4071,12 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 or QuantizationType.IQ3_XXS or QuantizationType.IQ3_S or QuantizationType.IQ1_S;
     }
 
-    private static bool ShouldUseHighPrecisionForward(CudaWeights weights)
+    internal static bool ShouldUseHighPrecisionForward(CudaWeights weights, ModelConfig config)
     {
         if (!EnableHighPrecisionIQuants) return false;
+        // #2421: the F32 high-precision forward has none of the Muse Glimmer ops (gated attention, sandwich norms,
+        // weightless embedding norm, NoPE/SWA layers, logit_scale before soft-cap). Muse always takes the F16 path.
+        if (config.MuseGlimmer is not null && !MuseAllowHighPrecisionMutant) return false;
         if (IsIQuant(weights.OutputQuantType))
             return true;
 
@@ -5441,6 +5454,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             return;
         if (!_cudaLora.TryGet(layer, proj, out nint aF16, out nint bF16, out int inputDim, out int outputDim, out int rank, out float scale))
             return;
+        if (scale == 0f) return;   // a site at scale 0 keeps the base output bit-identical on every route (cuBLAS alpha 0 would still turn -0 into +0 and 0 * NaN into NaN, #2422)
 
         // No rank cap (#2143): LoraTmp was grown to this adapter's rank when it was staged (EnsureLoraRank).
 
@@ -5541,7 +5555,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         _context.MakeCurrent();
         // The context travels with the cache (#1594): a retained prefix-cache entry is grown, seeded and disposed later, maybe on
         // another thread, and the current context is per thread. The constructor admits it against free VRAM (#1848).
-        var cache = AdmitReleasingG3(() => new CudaKvCache(Core.Attention.KvGeometry.FromConfig(Config), maxSeqLen, _context));
+        var cache = AdmitReleasingG3(() => new CudaKvCache(Core.Attention.KvGeometry.FromConfig(Config, compactSlidingWindows: _isMuse), maxSeqLen, _context));
         _spillMonitor.Check($"KV cache (f16) allocated for {maxSeqLen} tokens");
         return cache;
     }
@@ -5752,7 +5766,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         }
         Core.Attention.IKvCache cache = AdmitReleasingG3<Core.Attention.IKvCache>(() => config.IsQuantized
             ? new CudaQuantizedKvCache(geom, maxSeqLen, config, _context, inPlaceAttentionLoaded: _kernels.HasAttentionKvq)
-            : new CudaKvCache(geom, maxSeqLen, _context));
+            : new CudaKvCache(_isMuse ? Core.Attention.KvGeometry.FromConfig(Config, compactSlidingWindows: true) : geom, maxSeqLen, _context));
         _spillMonitor.Check($"KV cache ({config.KeyDType}/{config.ValueDType}) allocated for {maxSeqLen} tokens");
         return cache;
     }
