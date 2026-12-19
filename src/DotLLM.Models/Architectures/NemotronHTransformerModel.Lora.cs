@@ -50,7 +50,7 @@ public sealed unsafe partial class NemotronHTransformerModel
     {
         LoraDora.RequireNone(adapter, nameof(NemotronHTransformerModel));   // #2171: first, so even an unbuilt host refuses DoRA by name
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        NemotronHLora.Validate(adapter, nameof(NemotronHTransformerModel), _layers.Length, LoraSiteShape);
+        NemotronHLora.Validate(adapter, nameof(NemotronHTransformerModel), _layers.Length, LoraSiteShape, ModelSiteSupport.Both, Config.VocabSize, Config.HiddenSize);
         _loraValidated = adapter;
     }
 

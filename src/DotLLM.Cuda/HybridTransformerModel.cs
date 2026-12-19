@@ -70,6 +70,9 @@ public sealed unsafe class HybridTransformerModel : IModel
     private readonly int _gpuRopeType;
     private readonly RoPEType _cpuRopeType;
     private readonly int? _slidingWindowSize;
+    // Test-only mutants (#2424): each breaks one Muse semantic on one half; the parity test must see the output leave its band.
+    internal static bool MuseCpuGateOffMutant, MuseGpuGateOffMutant, MuseCpuNopeAsRopeMutant, MuseGpuNopeAsRopeMutant, MuseHeadOrderMutant, MuseCpuGlobalWindowMutant;
+    private readonly bool _isMuse;   // #2424: gated attention, sandwich post-norms, embedding norm, NoPE layers, scale-then-softcap head
     private readonly float _cpuQPrescale;
     private int _f16TailLogged;
     private nint _fp16TransferBuffer;
@@ -81,7 +84,32 @@ public sealed unsafe class HybridTransformerModel : IModel
     // phase delta (Task 2) will read _currentAdapter separately. Null → adapter-less
     // path is byte-identical to the 4-arg Forward.
     private ILoraAdapter? _currentAdapter;
+
+    /// <summary>Test seam (#2359 mutant): turns the KV-cache adapter-ownership guard off.</summary>
+    internal bool LoraOwnershipGuardDisabled { get; set; }
+
+    /// <inheritdoc/>
+    /// <remarks>#2359: every cache of the batch is checked against its request's adapter before any request runs, then each request runs its own forward.</remarks>
+    public IReadOnlyList<ITensor> ForwardBatch(IReadOnlyList<SequenceForwardRequest> requests, int deviceId)
+    {
+        ArgumentNullException.ThrowIfNull(requests);
+        if (requests.Count == 0) return Array.Empty<ITensor>();
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.RequireBatch(requests);
+        var results = new ITensor[requests.Count];
+        for (int i = 0; i < requests.Count; i++)
+        {
+            var r = requests[i];
+            results[i] = r.LastTokenLogitsOnly
+                ? ((IModel)this).Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter, mtpState: null, lastTokenLogitsOnly: true)
+                : Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter);
+        }
+        return results;
+    }
     private CudaLoraWeights? _cudaLora;
+    private CudaModelSiteLora? _modelSite;   // #2332: GPU-side embedding LoRA (factors staged separately: CudaLoraWeights holds layer sites only); the LM head is the CPU phase's, via the shared ModelSiteLora
+
+    /// <summary>Test seam: the embedding LoRA applier (mutants, launch count).</summary>
+    internal CudaModelSiteLora? ModelSiteLoraForTest => _modelSite;
     private readonly LoraReleaseInbox _loraReleased = new();   // #2143: adapters the registry released, freed at the next adapter forward
 
     /// <inheritdoc/>
@@ -130,6 +158,9 @@ public sealed unsafe class HybridTransformerModel : IModel
         _gpuRopeType = gpuRopeType;
         _cpuRopeType = cpuRopeType;
         _slidingWindowSize = slidingWindowSize;
+        _isMuse = config.MuseGlimmer is not null;
+        if (_isMuse && !_kernels.HasMuseGlimmerKernels)
+            throw new InvalidOperationException("Muse Glimmer on the hybrid host needs muse_glimmer.ptx.");
         VramWarning = vramWarning;
         // #1851: a Granite attention multiplier that folds into RoPE (TwIL-8B). The GPU half gets it from the RoPE mscale
         // (CudaWeights); the CPU tail's attention kernels hard-code 1/sqrt(headDim), so Q is pre-scaled there, as on the CPU host.
@@ -155,7 +186,7 @@ public sealed unsafe class HybridTransformerModel : IModel
         GgufFile gguf, ModelConfig config, int numGpuLayers,
         int deviceId, ThreadingConfig threading)
     {
-        CudaTransformerModel.RejectGemmaForCompositeHost(config, nameof(HybridTransformerModel), allowFoldedGraniteScalars: true);
+        CudaTransformerModel.RejectGemmaForCompositeHost(config, nameof(HybridTransformerModel), allowFoldedGraniteScalars: true, allowMuseGlimmer: true);
         if (numGpuLayers <= 0 || numGpuLayers >= config.NumLayers)
             throw new ArgumentOutOfRangeException(nameof(numGpuLayers),
                 $"numGpuLayers must be between 1 and {config.NumLayers - 1} for hybrid mode. " +
@@ -164,7 +195,7 @@ public sealed unsafe class HybridTransformerModel : IModel
         // 1. Load CPU weights (mmap references only). #383: this is created before any GPU
         // resource, so a failure below must dispose it explicitly — it isn't reachable from
         // any partially-built model instance.
-        var cpuWeights = TransformerWeights.LoadFromGguf(gguf, config);
+        var cpuWeights = TransformerWeights.LoadFromGguf(gguf, config, allowMuseGlimmerCpu: config.MuseGlimmer is not null);
         try
         {
             cpuWeights.RepackWeights();
@@ -331,7 +362,7 @@ public sealed unsafe class HybridTransformerModel : IModel
     {
         ArgumentNullException.ThrowIfNull(cpuWeights);
         ArgumentNullException.ThrowIfNull(config);
-        CudaTransformerModel.RejectGemmaForCompositeHost(config, nameof(HybridTransformerModel), allowFoldedGraniteScalars: true);
+        CudaTransformerModel.RejectGemmaForCompositeHost(config, nameof(HybridTransformerModel), allowFoldedGraniteScalars: true, allowMuseGlimmer: true);
         if (numGpuLayers <= 0 || numGpuLayers >= config.NumLayers)
             throw new ArgumentOutOfRangeException(nameof(numGpuLayers),
                 $"numGpuLayers must be between 1 and {config.NumLayers - 1} for hybrid mode. " +
@@ -526,7 +557,10 @@ public sealed unsafe class HybridTransformerModel : IModel
     private void DrainReleasedLora()
     {
         while (_loraReleased is not null && _loraReleased.TryTake(out var released))
+        {
             if (DotLLM.Core.Lora.LoraAdapterLifetime.SameAdapter(_cudaLora?.Source, released)) { _cudaLora!.Dispose(); _cudaLora = null; }
+            _modelSite?.Release(released);
+        }
     }
 
     /// <inheritdoc/>
@@ -546,15 +580,26 @@ public sealed unsafe class HybridTransformerModel : IModel
         if (adapter is null)
             return Forward(tokenIds, positions, deviceId, kvCache); // byte-equivalent
         // Validated BEFORE the zero-scale shortcut (#2131 review): an adapter this model cannot run is refused at weight 0 too, never silently accepted.
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(HybridTransformerModel));
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(HybridTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // layer-site DoRA stays refused (#2375); the two model sites apply it (#2333)
         if (!adapter.IsCompatible(Config))
             throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' is not compatible with the loaded model (layer count, hidden size, or per-projection dimensions mismatch).");
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Require(kvCache, KvAdapterOwnership.Applied(adapter), positions);   // #2359: before the adapter is staged
         if (LoraScale.IsZero(adapter))
             return Forward(tokenIds, positions, deviceId, kvCache); // a zero-scale delta would still turn -0 into +0 (#2131): the base forward is bit-identical
 
+        // #2332: the embedding and LM-head sites are applied (the GPU embedding rows / the CPU head); both are admitted once, by shape, with the per-layer check below.
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(HybridTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);
         _context.MakeCurrent();
         // #2143: a staged adapter the registry has since released is freed here, on this model's thread (LoraAdapterLifetime).
         if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();
+        if (LoraModelSites.Embedding(adapter) is not null || adapter.HasDora)
+        {
+            _modelSite ??= new CudaModelSiteLora(_kernels) { DoraTables = CudaModelSiteLora.TablesFromCpu(_cpuWeights) };
+            _modelSite.RequireKernels(nameof(HybridTransformerModel), f16Activations: true);
+            _modelSite.EnsureDora(adapter);   // #2333: g from the host tables, before anything is enqueued
+            _modelSite.Stage(adapter, tokenIds.Length);   // admitted against free VRAM before anything is enqueued
+            _loraReleased?.Watch(adapter);
+        }
         // #2143: grow the rank scratch first (admitted, allocate-then-free: a refusal leaves the previous adapter staged and usable), then replace a different adapter's
         // factors, forgetting the old ones BEFORE staging so a staging failure leaves no adapter staged rather than a disposed one whose Source still matches.
         _gpuState.EnsureLoraRank(adapter.Rank);
@@ -594,6 +639,9 @@ public sealed unsafe class HybridTransformerModel : IModel
                            int deviceId, IKvCache? kvCache)
     {
         DrainReleasedLoraAdapters();   // #2143: a released adapter's staged copy goes under base-only traffic too (no-op inside an adapter forward)
+        // #2359: the cache holds adapter-dependent K/V on both halves: bound to the adapter that wrote it before anything of this forward touches it (position 0 rebinds).
+        // _currentAdapter is set only for an APPLIED adapter (a zero-scale one runs the base forward).
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Bind(kvCache, _currentAdapter, positions);
         _context.MakeCurrent();
         int maxSeq = Config.MaxSequenceLength;
         for (int i = 0; i < positions.Length; i++)
@@ -656,6 +704,12 @@ public sealed unsafe class HybridTransformerModel : IModel
             _gpuWeights.TokenEmbedDevice, _gpuWeights.TokenEmbedQuantType,
             _gpuState.TokenIdsDevice, _gpuState.HiddenState,
             seqLen, hiddenSize, s);
+        // #2332: embedding LoRA on the F16 rows, before the residual copy and the first norm read them (no-op without an adapter / the site / at scale 0).
+        if (_currentAdapter is not null)
+            _modelSite?.ApplyEmbedding(_modelSite.Lookup(_currentAdapter), _gpuState.TokenIdsDevice, _gpuState.HiddenState, hiddenIsF16: true, seqLen, s);
+        // Muse Glimmer (#2424): unscaled, weightless RMS-norm of the embedding row (a unit gain here), as CudaTransformerModel does.
+        if (_isMuse && gpuLayers > 0)
+            _kernels.LaunchRmsNorm(_gpuState.HiddenState, _gpuWeights.MuseEmbedUnitGain, _gpuState.HiddenState, hiddenSize, eps, seqLen, s);
 
         // 3. Layer 0 setup: copy hidden→residual, RmsNorm→NormOutput
         long hiddenBytes = (long)seqLen * hiddenSize * h;
@@ -693,6 +747,11 @@ public sealed unsafe class HybridTransformerModel : IModel
             ProjectGpu(lw.VQuant, lw.VQuantType, lw.V, _gpuState.NormOutput, _gpuState.V,
                 lw.VOutputDim, lw.VInputDim, seqLen);
 
+            // Muse Glimmer (#2424): the attention output gate, computed on the normed layer input (consumed after attention).
+            if (_isMuse)
+                ProjectGpu(lw.AttnGateQuant, lw.AttnGateQuantType, lw.AttnGateF16, _gpuState.NormOutput, _gpuState.FfnGate,
+                    lw.AttnGateOutputDim, lw.AttnGateInputDim, seqLen);
+
             if (lw.QBias != 0) _kernels.LaunchBiasAdd(_gpuState.Q, lw.QBias, lw.QOutputDim, seqLen, s);
             if (lw.KBias != 0) _kernels.LaunchBiasAdd(_gpuState.K, lw.KBias, lw.KOutputDim, seqLen, s);
             if (lw.VBias != 0) _kernels.LaunchBiasAdd(_gpuState.V, lw.VBias, lw.VOutputDim, seqLen, s);
@@ -715,9 +774,10 @@ public sealed unsafe class HybridTransformerModel : IModel
                 _kernels.LaunchPerHeadRmsNorm(_gpuState.K, lw.KNormWeight, eps, numKvHeads, headDim, seqLen, s);
 
             // Dense-YaRN scaling (#366) rides on the weights bundle; (0, 1.0f) when inactive.
-            _kernels.LaunchRoPE(_gpuState.Q, _gpuState.K, _gpuState.PositionsDevice,
-                seqLen, numHeads, numKvHeads, headDim, _ropeDim, _ropeTheta, _gpuRopeType, s,
-                _gpuWeights.RopeYarnInvFreqDevice, _gpuWeights.RopeYarnMscale);
+            if (!Config.IsNoRopeLayer(layer) || MuseGpuNopeAsRopeMutant)   // NoPE layers (Muse global layers) rotate nothing
+                _kernels.LaunchRoPE(_gpuState.Q, _gpuState.K, _gpuState.PositionsDevice,
+                    seqLen, numHeads, numKvHeads, headDim, _ropeDim, _ropeTheta, _gpuRopeType, s,
+                    _gpuWeights.RopeYarnInvFreqDevice, _gpuWeights.RopeYarnMscale);
 
             // KV-cache update + Attention
             var gpuKvCache = hybridKvCache?.GpuCache;
@@ -750,6 +810,9 @@ public sealed unsafe class HybridTransformerModel : IModel
                     lw.AttnSinksDevice);
             }
 
+            if (_isMuse && !MuseGpuGateOffMutant)
+                _kernels.LaunchSigmoidGateMulF16(_gpuState.AttnOutput, _gpuState.FfnGate, seqLen * numHeads * headDim, s);
+
             // Optional attention Sub-LN (BitNet): RMSNorm over the attention output before o_proj.
             if (lw.AttnSubNormWeight != 0)
                 _kernels.LaunchRmsNorm(_gpuState.AttnOutput, lw.AttnSubNormWeight, _gpuState.AttnOutput,
@@ -766,6 +829,9 @@ public sealed unsafe class HybridTransformerModel : IModel
             // Applied after the O bias and BEFORE the fused residual add. Mirrors M2.
             if (_currentAdapter is not null)
                 ApplyLoraDeltaDeviceGpu(layer, "o_proj", _gpuState.AttnOutput, _gpuState.NormOutput, seqLen);
+            if (_isMuse)   // sandwich post-attention norm (epsilon 1e-8), before the residual add
+                _kernels.LaunchRmsNorm(_gpuState.NormOutput, lw.PostAttnNormWeight, _gpuState.NormOutput, hiddenSize,
+                    MuseGlimmerConfig.PostNormEpsilon, seqLen, s);
 
             // ── FUSED: attention residual + FFN norm ──
             // BitNet carries the residual in FP32 to avoid FP16 overflow.
@@ -824,6 +890,9 @@ public sealed unsafe class HybridTransformerModel : IModel
             // output). Applied after the down bias and BEFORE the FFN residual add. Mirrors M2.
             if (_currentAdapter is not null)
                 ApplyLoraDeltaDeviceGpu(layer, "down_proj", _gpuState.SiluOutput, _gpuState.NormOutput, seqLen);
+            if (_isMuse)   // sandwich post-FFN norm
+                _kernels.LaunchRmsNorm(_gpuState.NormOutput, lw.PostFfnNormWeight, _gpuState.NormOutput, hiddenSize,
+                    MuseGlimmerConfig.PostNormEpsilon, seqLen, s);
 
             // ── FUSED: FFN residual + next layer setup ──
             if (layer < gpuLayers - 1)
@@ -909,7 +978,13 @@ public sealed unsafe class HybridTransformerModel : IModel
 
             // If no GPU layers, we need to do embedding lookup on CPU
             if (gpuLayers == 0)
+            {
                 EmbeddingLookupCpu(tokenIds, hidden, hiddenSize);
+                if (_isMuse)
+                    for (int t = 0; t < seqLen; t++)
+                        RmsNorm.ExecuteUnit(new Span<float>(hidden + t * hiddenSize, hiddenSize), eps, new Span<float>(hidden + t * hiddenSize, hiddenSize));
+                if (_currentAdapter is not null) DotLLM.Models.Architectures.ModelSiteLora.AddEmbeddingRows(_currentAdapter, tokenIds, hidden, hiddenSize, _modelSite?.HostEmbeddingG(_currentAdapter) ?? 0);   // #2332
+            }
 
             var repackedLayers = _cpuWeights.RepackedLayers;
 
@@ -926,7 +1001,8 @@ public sealed unsafe class HybridTransformerModel : IModel
                 // style) path in both the attention and FFN blocks below — exactly
                 // as TransformerModel does. Adapter-less path keeps the fused fast
                 // path → byte-identical to the 4-arg Forward.
-                bool adapterActive = _currentAdapter is not null;
+                bool adapterActive = _currentAdapter is not null || _isMuse;   // Muse: the gate GEMM reads the materialised normOut
+                int? layerWindow = _isMuse && !MuseCpuGlobalWindowMutant ? Config.SlidingWindowOf(layer) : _slidingWindowSize;
 
                 // a. Copy hiddenState → residual
                 new Span<float>(hidden, seqLen * hiddenSize)
@@ -986,6 +1062,14 @@ public sealed unsafe class HybridTransformerModel : IModel
                         IsCompatiblePreQuant(lw.QQuantType, lw.KQuantType) ? preQuantNorm : null, in rwK);
                     GemmInterleaved(lw.VWeight, lw.VQuantType, normOut, v, lw.VOutputDim, lw.VInputDim, seqLen,
                         IsCompatiblePreQuant(lw.QQuantType, lw.VQuantType) ? preQuantNorm : null, in rwV);
+                    if (lw.AttnGateWeight != 0 && !MuseCpuGateOffMutant)   // Muse gate: sigmoid(W_gate . normOut), multiplied into the attention output below
+                    {
+                        var rwGate = rl?.AttnGate ?? default;
+                        GemmInterleaved(lw.AttnGateWeight, lw.AttnGateQuantType, normOut, ffnGate, lw.AttnGateOutputDim, lw.AttnGateInputDim, seqLen,
+                            IsCompatiblePreQuant(lw.QQuantType, lw.AttnGateQuantType) ? preQuantNorm : null, in rwGate);
+                        TensorPrimitives.Sigmoid(new ReadOnlySpan<float>(ffnGate, seqLen * lw.AttnGateOutputDim),
+                                                 new Span<float>(ffnGate, seqLen * lw.AttnGateOutputDim));
+                    }
                 }
 
                 // Optional bias
@@ -1010,12 +1094,13 @@ public sealed unsafe class HybridTransformerModel : IModel
                 if (lw.KNormWeight is not null)
                     ApplyPerHeadNorm(lw.KNormWeight, k, numKvHeads, headDim, seqLen, eps);
 
-                // RoPE
-                RoPE.Execute(
-                    new Span<float>(q, seqLen * numHeads * headDim),
-                    new Span<float>(k, seqLen * kvStride),
-                    positions, numHeads, numKvHeads, headDim, _ropeDim,
-                    _cpuState.CosTable, _cpuState.SinTable, _cpuRopeType);
+                // RoPE (NoPE layers rotate nothing)
+                if (!Config.IsNoRopeLayer(layer) || MuseCpuNopeAsRopeMutant)
+                    RoPE.Execute(
+                        new Span<float>(q, seqLen * numHeads * headDim),
+                        new Span<float>(k, seqLen * kvStride),
+                        positions, numHeads, numKvHeads, headDim, _ropeDim,
+                        _cpuState.CosTable, _cpuState.SinTable, _cpuRopeType);
 
                 // Non-default score scale (#1851, folded Granite multiplier): the CPU attention kernels use 1/sqrt(headDim).
                 if (_cpuQPrescale != 1f)
@@ -1037,13 +1122,13 @@ public sealed unsafe class HybridTransformerModel : IModel
                         // head_dim not a multiple of 32 (#1851): F16 rows read in place.
                         Attention.ExecuteContiguousRows(q, f16Tail.KeysOf(cpuLocalLayer), f16Tail.ValuesOf(cpuLocalLayer),
                             Attention.KvRowFormat.F16, f16Tail.RowBytes, attnOut, seqLen, seqKv, numHeads, numKvHeads, headDim,
-                            positions[0], _threadPool, _slidingWindowSize);
+                            positions[0], _threadPool, layerWindow);
                     }
                     else if (hybridKvCache.CpuCache is IQuantizedKvCache qkvCache)
                     {
                         Attention.Execute(q, qkvCache, cpuLocalLayer, attnOut,
                             seqLen, seqKv, numHeads, numKvHeads, headDim, positions[0], _threadPool,
-                            _slidingWindowSize);
+                            layerWindow);
                     }
                     else
                     {
@@ -1052,15 +1137,19 @@ public sealed unsafe class HybridTransformerModel : IModel
 
                         Attention.Execute(q, (float*)cachedK.DataPointer, (float*)cachedV.DataPointer, attnOut,
                             seqLen, seqKv, numHeads, numKvHeads, headDim, positions[0], _threadPool,
-                            _slidingWindowSize);
+                            layerWindow);
                     }
                 }
                 else
                 {
                     Attention.Execute(q, k, v, attnOut,
                         seqLen, seqLen, numHeads, numKvHeads, headDim, 0, _threadPool,
-                        _slidingWindowSize);
+                        layerWindow);
                 }
+
+                if (lw.AttnGateWeight != 0 && !MuseCpuGateOffMutant)   // gated attention: attnOut *= sigmoid(gate) before o_proj
+                    TensorPrimitives.Multiply(new ReadOnlySpan<float>(attnOut, seqLen * numHeads * headDim),
+                        new ReadOnlySpan<float>(ffnGate, seqLen * lw.AttnGateOutputDim), new Span<float>(attnOut, seqLen * numHeads * headDim));
 
                 // Optional attention Sub-LN (BitNet): RMSNorm over the attention output before o_proj.
                 if (lw.AttnSubNormWeight is not null)
@@ -1086,6 +1175,11 @@ public sealed unsafe class HybridTransformerModel : IModel
                 // (the O output). Applied after the O bias and BEFORE the residual add.
                 if (_currentAdapter is not null)
                     ApplyLoraDeltaCpu(layer, "o_proj", attnOut, normOut, seqLen, lw.OInputDim, lw.OOutputDim);
+
+                if (lw.PostAttnNormWeight is float[] postAttnNorm)   // Muse sandwich norm (epsilon 1e-8)
+                    for (int t = 0; t < seqLen; t++)
+                        RmsNorm.Execute(new ReadOnlySpan<float>(normOut + t * hiddenSize, hiddenSize), postAttnNorm,
+                            MuseGlimmerConfig.PostNormEpsilon, new Span<float>(normOut + t * hiddenSize, hiddenSize));
 
                 // Residual add
                 for (int t = 0; t < seqLen; t++)
@@ -1195,6 +1289,11 @@ public sealed unsafe class HybridTransformerModel : IModel
                 if (_currentAdapter is not null)
                     ApplyLoraDeltaCpu(layer, "down_proj", siluOut, normOut, seqLen, lw.DownInputDim, lw.DownOutputDim);
 
+                if (lw.PostFfnNormWeight is float[] postFfnNorm)
+                    for (int t = 0; t < seqLen; t++)
+                        RmsNorm.Execute(new ReadOnlySpan<float>(normOut + t * hiddenSize, hiddenSize), postFfnNorm,
+                            MuseGlimmerConfig.PostNormEpsilon, new Span<float>(normOut + t * hiddenSize, hiddenSize));
+
                 // Residual add
                 for (int t = 0; t < seqLen; t++)
                 {
@@ -1227,6 +1326,30 @@ public sealed unsafe class HybridTransformerModel : IModel
                 var rwOutput = _cpuWeights.RepackedOutput ?? default;
                 GemvInterleaved(_cpuWeights.OutputWeight, _cpuWeights.OutputQuantType,
                     lastHidden, logits, _cpuWeights.OutputOutputDim, _cpuWeights.OutputInputDim, in rwOutput);
+                // #2332: LM-head LoRA on the raw logits of the final-normed last row (the shared CPU reference; no-op without the site / at scale 0).
+                if (_currentAdapter is not null)
+                    DotLLM.Models.Architectures.ModelSiteLora.ApplyHead(_currentAdapter, lastHidden, logits, 1, hiddenSize, vocabSize, _threadPool, _modelSite?.HostHeadG(_currentAdapter) ?? 0);
+                if (_isMuse && Config.MuseGlimmer is { } muse)
+                {
+                    // logits *= logit_scale BEFORE the soft-cap (llama.cpp order), then cap * tanh(x / cap).
+                    var lg = new Span<float>(logits, vocabSize);
+                    float cap0 = Config.FinalLogitSoftcap is float c0 && c0 > 0f ? c0 : 0f;
+                    if (MuseHeadOrderMutant && cap0 > 0f)   // soft-cap before the scale: wrong order
+                    {
+                        TensorPrimitives.Multiply(lg, 1f / cap0, lg); TensorPrimitives.Tanh(lg, lg); TensorPrimitives.Multiply(lg, cap0, lg);
+                        TensorPrimitives.Multiply(lg, muse.LogitScale, lg);
+                    }
+                    else
+                    {
+                        TensorPrimitives.Multiply(lg, muse.LogitScale, lg);
+                        if (cap0 > 0f)
+                        {
+                            TensorPrimitives.Multiply(lg, 1f / cap0, lg);
+                            TensorPrimitives.Tanh(lg, lg);
+                            TensorPrimitives.Multiply(lg, cap0, lg);
+                        }
+                    }
+                }
             }
 
             // Return [1, vocabSize]
@@ -1716,6 +1839,7 @@ public sealed unsafe class HybridTransformerModel : IModel
         _spillMonitor.Dispose();
         _context.MakeCurrent();
         _cudaLora?.Dispose();
+        _modelSite?.Dispose();
         _gpuState.Dispose();
         _gpuWeights.Dispose();
         _kernels.Dispose();

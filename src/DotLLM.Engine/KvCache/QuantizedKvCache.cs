@@ -433,6 +433,7 @@ public sealed unsafe class QuantizedKvCache : IQuantizedKvCache, IPerLayerKvCach
         }
         _currentLength = rows;
         _quantizedLength = rows;
+        DotLLM.Core.Lora.LoraOwnership.Copy(src, this);   // the seeded rows carry the adapter that wrote them (#2359)
         return true;
     }
 

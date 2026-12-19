@@ -134,14 +134,17 @@ public static class SyntheticQwen35HybridDenseMtpGguf
     /// Issue #1276: omit <c>output.weight</c> so the lm_head is tied to <c>token_embd</c> (the
     /// Bonsai 2 small-model / <c>prism.hadamard</c> v2 layout).
     /// </param>
+    /// <param name="vocabOverride">Issue #2334: vocabulary size of <c>token_embd</c> / <c>output</c> (default <see cref="VocabSize"/>); model-site LoRA suites use a non-tile-multiple vocabulary.</param>
+    /// <param name="editTensor">Issue #2334: rewrites an F32 matrix (by tensor name) after it is drawn, for merged-weights oracles; the random stream is unchanged. F32 matrices only.</param>
     public static byte[] Build(uint seed = 0xC0FFEEu, bool withMtp = true, bool mtpHasOwnHeadTensors = true,
         int fullAttnInterval = FullAttnInterval, int blockCount = BlockCount,
         int contextLength = ContextLength, int gdnKeyHeads = NKHead, int gdnValueHeads = NVHead,
         bool pq2_0Projections = false, bool q8_0MtpHead = false,
         int? headDim = null, int? ropeDim = null, float? ropeFreqBase = null,
         int attentionHeads = NumAttentionHeads, int kvHeads = NumKvHeads, bool headOnly = false,
-        bool tiedOutput = false, bool q2_0Projections = false)
+        bool tiedOutput = false, bool q2_0Projections = false, int? vocabOverride = null, Func<string, float[], float[]>? editTensor = null)
     {
+        s_edit = editTensor;   // model-site LoRA suites (#2334): rewrite an F32 matrix after it is drawn (the random stream is unchanged)
         if (headOnly && !withMtp)
             throw new ArgumentException("A head-only fixture needs withMtp.", nameof(headOnly));
         if (gdnKeyHeads <= 0 || gdnValueHeads <= 0 || gdnValueHeads % gdnKeyHeads != 0)
@@ -175,7 +178,7 @@ public static class SyntheticQwen35HybridDenseMtpGguf
         w.AddUInt32($"{arch}.attention.key_length", (uint)d.HeadDim);
         w.AddUInt32($"{arch}.feed_forward_length", (uint)d.Ffn);
         w.AddFloat32($"{arch}.attention.layer_norm_rms_epsilon", 1e-5f);
-        int vocabSize = q2_0Projections ? Q2_0VocabSize : VocabSize;
+        int vocabSize = vocabOverride ?? (q2_0Projections ? Q2_0VocabSize : VocabSize);
         w.AddUInt32($"{arch}.vocab_size", (uint)vocabSize);
         w.AddFloat32($"{arch}.rope.freq_base", ropeFreqBase ?? 10000.0f);
         w.AddUInt32($"{arch}.rope.dimension_count", (uint)rotary);
@@ -209,6 +212,8 @@ public static class SyntheticQwen35HybridDenseMtpGguf
         AddProjection(w, rng, "token_embd.weight", inK: d.Hidden, outM: vocabSize, 0.05f, pq2);
         if (!tiedOutput)
             AddProjection(w, rng, "output.weight", inK: d.Hidden, outM: vocabSize, 0.05f, pq2);
+        else if (editTensor is not null)
+            for (long i = 0, n = (long)d.Hidden * vocabSize; i < n; i++) rng.NextSigned(0.05f);   // #2334: keep the random stream identical to the untied fixture (the drawn head is discarded)
         AddNorm(w, rng, "output_norm.weight", d.Hidden);
 
         // Head-only: the trunk layers are still drawn (so the head's weights match the embedded fixture) but written nowhere.
@@ -331,6 +336,7 @@ public static class SyntheticQwen35HybridDenseMtpGguf
         w.AddTensor(name, [inK, outM], (uint)QuantizationType.PQ2_0, buf);
     }
 
+    [ThreadStatic] private static Func<string, float[], float[]>? s_edit;   // see Build(editTensor)
     [ThreadStatic] private static bool s_q2_0;   // set by Build for the duration of one fixture (issue #2079)
 
     /// <summary>Upstream-ggml Q2_0 matrix (18 B per 64: fp16 d + 16 code bytes; random codes incl. 3). Under 4096 elements stays F32 (type-42 extent ambiguity).</summary>
@@ -457,6 +463,7 @@ public static class SyntheticQwen35HybridDenseMtpGguf
     {
         var f = new float[(long)inK * outM];
         for (long i = 0; i < f.LongLength; i++) f[i] = rng.NextSigned(scale);
+        if (s_edit is not null) f = s_edit(name, f);
         AddF32Tensor(w, name, [inK, outM], f);
     }
 

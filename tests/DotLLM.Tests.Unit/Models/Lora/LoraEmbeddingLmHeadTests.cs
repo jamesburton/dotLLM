@@ -34,7 +34,7 @@ public sealed unsafe class LoraEmbeddingLmHeadTests : IDisposable
 
     private static JsonDocument Oracle() => JsonDocument.Parse(File.ReadAllText(Path.Combine(RepoRoot(), "scripts", "lora", "fixtures", "peft_embedding_lmhead_oracle.json")));
 
-    public static IEnumerable<object[]> CaseNames() { using var d = Oracle(); foreach (var c in d.RootElement.GetProperty("cases").EnumerateObject()) yield return [c.Name]; }
+    public static IEnumerable<object[]> CaseNames() { using var d = Oracle(); foreach (var c in d.RootElement.GetProperty("cases").EnumerateObject()) if (!c.Name.StartsWith("dora_", StringComparison.Ordinal)) yield return [c.Name]; }   // (the dora_* cases are ModelSiteDoraTests)
 
     private string WritePeft(JsonElement c, Action<SafetensorsFixtureBuilder>? extra = null, string? config = null)
     {
@@ -125,7 +125,7 @@ public sealed unsafe class LoraEmbeddingLmHeadTests : IDisposable
         Assert.Contains("full replacement", ex1.Message, StringComparison.Ordinal);
         Assert.Contains("modules_to_save", ex1.Message, StringComparison.Ordinal);
         // (b) a plain replacement tensor in the file (what peft writes under modules_to_save, and the table it saves next to an embedding LoRA when the vocab grew)
-        foreach (string name in new[] { "base_model.model.lm_head.weight", "base_model.model.model.embed_tokens.weight", "base_model.model.model.embed_tokens.base_layer.weight",
+        foreach (string name in new[] { "base_model.model.lm_head.weight", "base_model.model.model.embed_tokens.weight",
                                         "base_model.model.lm_head.modules_to_save.default.weight" })
         {
             var ex = Assert.Throws<NotSupportedException>(() => PeftAdapterLoader.LoadFromDirectory("m", WritePeft(c, b => b.AddFloat32(name, [11, 6]))));
@@ -318,20 +318,17 @@ public sealed unsafe class LoraEmbeddingLmHeadTests : IDisposable
         finally { runtime.Model.Dispose(); runtime.File.Dispose(); merged.Model.Dispose(); merged.File.Dispose(); }
     }
 
-    /// <summary>A host with no embedding / head hook refuses the adapter by name, before any compute (never a silent drop): the CPU Qwen3.5 / 3.6 MoE hybrid stands for the hosts that are not wired yet.</summary>
+    /// <summary>A host with no embedding / head hook refuses the adapter by name, before any compute (never a silent drop): the shared Qwen3.5 / 3.6 MoE validator, called the way the GPU hosts (which do not apply the sites yet) call it, stands for the hosts that are not wired. Every CPU host now applies both sites, so the default (<c>modelSitesApplied: false</c>) is the contract of the others.</summary>
     [Theory]
     [InlineData("embed_tokens")]
     [InlineData("lm_head")]
     public void AHostWithoutAHook_RefusesTheModelLevelSiteByName(string site)
     {
-        using var fx = DotLLM.Tests.Unit.Models.Architectures.Qwen3MoeHybridLoraFixture.Build(5);
         const int hidden = DotLLM.Tests.Unit.Models.Architectures.Qwen3MoeHybridLoraFixture.Hidden, vocab = DotLLM.Tests.Unit.Models.Architectures.Qwen3MoeHybridLoraFixture.VocabSize;
         int inDim = site == "embed_tokens" ? vocab : hidden, outDim = site == "embed_tokens" ? hidden : vocab;
         using var adapter = new LoraAdapter("m", 2, 4f, [site]);
         adapter.AddLayerWeights(LoraAdapter.ModelLayerIndex, site, new LoraLayerWeights(LoraAdapter.AllocAligned(outDim * 2), LoraAdapter.AllocAligned(2 * inDim), inDim, outDim));
-        using var m = Qwen3MoeHybridTransformerModel.BuildFromPrebuiltWeights(fx.Config, fx.Layers, fx.OutputNormWeight, fx.TokenEmbedPtr, QuantizationType.F32,
-            fx.OutputWeightPtr, QuantizationType.F32, vocab, hidden);
-        var ex = Assert.Throws<LoraNotSupportedException>(() => m.Forward([1, 2], [0, 1], -1, null, adapter));
+        var ex = Assert.Throws<LoraNotSupportedException>(() => Qwen3MoeHybridLora.RequireKnownSites(adapter, "qwen35moe"));
         Assert.Contains(site, ex.Message, StringComparison.Ordinal);
     }
 

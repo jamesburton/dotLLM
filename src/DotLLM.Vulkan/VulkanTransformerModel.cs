@@ -87,7 +87,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
         if (_loraAdmitted is not null && _loraAdmitted.TryGetValue(adapter, out _)) { _loraValidated = adapter; return; }
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanTransformerModel));   // #2171
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(VulkanTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333: embed_tokens / lm_head applied below; a DoRA magnitude on them is refused by site name
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanTransformerModel), VulkanModelSiteSupport.BothDora);   // #2171; #2375: layer-site DoRA stays refused, a magnitude on embed_tokens / lm_head is applied (g)
         if (_mlaAbsorbed && MlaLoraHeadTmpBf16Override is null) _ = MlaTmpEnvBf16;   // a bad DOTLLM_LORA_TMP fails here (ArgumentException), not mid-forward (#2221)
         if (_weights is null) return;   // not constructed (reflection): class-level capability only
         var layers = _weights.Layers;
@@ -106,6 +107,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         List<string>? bad = null;
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: the embedding / LM-head sites belong to no layer (admitted by LoraModelSites.Require above)
             string? why = region != LoraRegion.Any ? (IsGemma4Backbone
                     ? "region-scoped (diffusion encoder / decoder) entries have no Vulkan hook: the delta would need a per-row-range split of every site; the CPU model applies them"
                     : "region-scoped entries are not supported")
@@ -142,7 +144,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// device-free test can check that each admitted site is staged, never skipped.
     /// </summary>
     internal static readonly string[] VulkanLoraSiteNames =
-        ["q_proj", "k_proj", "v_proj", "o_proj", "q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "gate_proj", "up_proj", "down_proj",
+        ["q_proj", "k_proj", "v_proj", "o_proj", "attn_gate", "q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "gate_proj", "up_proj", "down_proj",
          "mlp.experts.0.gate_proj", "mlp.experts.0.up_proj", "mlp.experts.0.down_proj"];
 
     /// <summary>True when <paramref name="proj"/> is one of <see cref="VulkanLoraSiteNames"/> (any expert index).</summary>
@@ -153,7 +155,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// This host's uploader contract (#2215): routed experts packed per (layer, projection) for the packed expert kernel (#2131: <see cref="VulkanLoraAdapter.GetExperts"/> is the
     /// only expert lookup this host makes, so an unpacked contract would stage them where nothing reads them), every other admitted site staged; nothing is applied elsewhere.
     /// </summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanTransformerModel), PackExperts: true);
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanTransformerModel), PackExperts: true, ModelSiteDora: true);
 
     private static LoraNotSupportedException NotCompatible(ILoraAdapter adapter)
         => new($"LoRA adapter '{adapter.Name}' is not compatible with the loaded model (layer count, hidden size, or per-projection dimensions mismatch).");
@@ -209,6 +211,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 return mla is not null ? "MLA layers have no k_proj / v_proj" : null;
             case "o_proj":
                 return null;
+            case "attn_gate":   // #2418: muse-glimmer's gated-attention gate (hidden -> heads * head_dim); the shape is checked by IsCompatible below
+                return lw.AttnGate is not null ? null : "this layer has no attention gate (only muse-glimmer does)";
             case "gate_proj" or "up_proj" or "down_proj":
                 return lw.Moe is not null ? "MoE layer: the dense FFN has no site, routed experts are adapted as mlp.experts.{j}.*" : null;
         }
@@ -696,6 +700,23 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         return v is null ? 8 : int.TryParse(v, out int n) && n >= 0 ? n : 8;
     }
 
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Issue #1723: the engine splits a long prompt here so progress moves and cancellation is observed between chunks.
+    /// Diffusion (non-causal) models are one bidirectional pass and cannot be tiled: 0.
+    /// </remarks>
+    public int PreferredPrefillChunkTokens
+    {
+        get
+        {
+            if (Config.DiffusionConfig is not null) return 0;
+            int chunk = _prefillChunkTokens ??= VulkanPrefillChunk.Resolve(_device);
+            int hard = MaxPrefillForwardTokens;   // in-place TurboQuant KV bounds a forward (#1892)
+            return hard > 0 ? (chunk > 0 ? Math.Min(chunk, hard) : hard) : chunk;
+        }
+    }
+    private int? _prefillChunkTokens;
+
     // Prefill host-synced submit splitting (#1760). 0 (default) = the whole prefill forward is ONE command buffer.
     // N > 0 = every N layers (seqLen > 1, autoregressive forwards) the recorded work is submitted and fence-waited,
     // then recording continues on a fresh command buffer. Same ordering semantics as the per-stage splits of
@@ -1072,10 +1093,15 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     private readonly bool _postNormOnly;   // OLMo 2: no pre-attention / pre-FFN norm
     private readonly float _residualScale;
     private readonly float _logitScale;
+    // Muse Glimmer (#2410): gated attention output, unscaled embedding RMS-norm, post-norm eps 1e-8, logit multiplier before the soft-cap.
+    private readonly bool _museGlimmer;
+    private readonly float _logitMultiplier = 1.0f;
+    private readonly float _postNormEps;
+    private SigmoidGateMulF32Kernel? _attnGateMul;
     // Device-resident Q8_0 token-embedding gather (issue #352). Non-null only when
     // VulkanWeights kept the embedding table in its raw Q8_0 layout instead of
     // widening it to F32; null => the legacy vkCmdCopyBuffer F32 row gather.
-    private readonly Q8_0EmbedGatherF32Kernel? _embedGatherQ8;
+    private readonly EmbedGatherF32Kernel? _embedGatherQ8;   // packed-table gather (Q8_0 #352; Q4_K/Q6_K/Q5_0/... #2410): the table is never widened
     // Unit-gamma (all-ones) [maxHeadDim] vector for Gemma-4's weight-less V-norm
     // (per-kv-head RMSNorm with no scale). Lazily allocated on first use.
     private VulkanDevice.Buffer? _gemma4OnesVec;
@@ -1272,14 +1298,11 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// <remarks>
     /// With in-place TurboQuant KV active (issue #1892) a forward is bounded by <see cref="MaxTurboQuantRowsPerForward"/> rows, so the
     /// model asks the engine to prefill in chunks of at most that many: a long prompt is chunked instead of reaching the guard in
-    /// <c>Forward</c>. 0 (one pass) otherwise. It is also the HARD limit <see cref="MaxPrefillForwardTokens"/>, which the engine
+    /// <c>Forward</c>. 0 (no hard limit) otherwise. This is the HARD limit; <see cref="PreferredPrefillChunkTokens"/> (the default chunk, #1723) never exceeds it. The engine
     /// applies to an explicit chunk size and to the scheduler.
     /// </remarks>
-    public int PreferredPrefillChunkTokens =>
+    public int MaxPrefillForwardTokens =>
         DefaultKvStorage == VulkanKvStorage.Tq ? MaxTurboQuantRowsPerForward(Config.NumAttentionHeads, Config.NumKvHeads) : 0;
-
-    /// <inheritdoc/>
-    public int MaxPrefillForwardTokens => PreferredPrefillChunkTokens;
 
     /// <summary>Head vectors (rows x KV heads) one forward may write to a TurboQuant cache: the guaranteed <c>maxComputeWorkGroupCount</c> per dimension.</summary>
     internal const int MaxTurboQuantVectorsPerForward = 65535;
@@ -1722,6 +1745,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     internal bool IsDenseF16KvEligible =>
         Config.Architecture is DotLLM.Core.Configuration.Architecture.Llama or DotLLM.Core.Configuration.Architecture.Mistral
             or DotLLM.Core.Configuration.Architecture.Qwen or DotLLM.Core.Configuration.Architecture.Phi
+            or DotLLM.Core.Configuration.Architecture.MuseGlimmer   // #2410: plain GQA hd128, windowed + NoPE layers, QK-norm; no sinks
             or DotLLM.Core.Configuration.Architecture.Glm4Moe   // #1600: plain GQA hd128 + partial NeoX RoPE; the F16 twins take ropeDim
             or DotLLM.Core.Configuration.Architecture.Granite   // plain GQA SwiGLU; the Granite scalars act on the score scale (scaleOverride) and sublayer outputs, never on KV storage
         && Config.MlaConfig is null && Config.NumSharedKvLayers == 0 && !Config.HasDistinctValueHeadDim
@@ -2078,6 +2102,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     internal int DiffusionPromptKvDeviceLenForTests => _pkvStore?.PromptLen ?? 0;
     private VulkanLoraAdapter? _currentLora;
 
+    /// <summary>Test seam (#2359 mutant): turns the dense KV-cache adapter-ownership guard off, so a test can show its refusals disappear with the guard.</summary>
+    internal bool LoraOwnershipGuardDisabled { get; set; }
+
     // Adapters the registry released (#2143, LoraAdapterLifetime): their uploads are dropped at this model's next adapter-capable forward, on its own thread
     // (the cache used to keep every adapter ever used until the model was unloaded).
     private readonly LoraReleaseInbox _loraReleased = new();
@@ -2183,7 +2210,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// which address rows by absolute position. A pipeline stage keeps full rows (its cache slots are stage-local).
     /// </remarks>
     public bool SupportsCompactSlidingKv =>
-        Config.Architecture == DotLLM.Core.Configuration.Architecture.Flint && _firstLayer == 0 && !_headless && !_noTokenEmbed;
+        Config.Architecture is DotLLM.Core.Configuration.Architecture.Flint or DotLLM.Core.Configuration.Architecture.MuseGlimmer && _firstLayer == 0 && !_headless && !_noTokenEmbed;
 
     /// <summary>
     /// Creates a GPU-resident Q8_0/Q4_0 quantized KV-cache on this model's device. Pure-quantized
@@ -2286,7 +2313,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         VulkanSplitKvAttentionKernel? splitKvAttention,
         SwiGluF32Kernel swiglu, GeGluTanhF32Kernel? geglu, ReLU2GluF32Kernel? relu2glu,
         ScaleInplaceF32Kernel? embedScale,
-        Q8_0EmbedGatherF32Kernel? embedGatherQ8,
+        EmbedGatherF32Kernel? embedGatherQ8,
         AddKernel add,
         BiasAddF32Kernel biasAdd,
         AttentionMlaF32Kernel? mlaAttention, RopeMlaF32Kernel? mlaRope, MlaKvSplitF32Kernel? mlaKvSplit,
@@ -2410,6 +2437,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _postNormOnly = config.Architecture == DotLLM.Core.Configuration.Architecture.Olmo2;
         _residualScale = config.ResidualScale ?? 1.0f;
         _logitScale = config.LogitScale ?? 1.0f;
+        _museGlimmer = config.MuseGlimmer is not null;
+        _logitMultiplier = config.MuseGlimmer?.LogitScale ?? 1.0f;
+        _postNormEps = config.MuseGlimmer is not null ? MuseGlimmerConfig.PostNormEpsilon : config.NormEpsilon;
         _embedGatherQ8 = embedGatherQ8;
         _add = add;
         _biasAdd = biasAdd;
@@ -2498,7 +2528,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                     : (false, false, false),
                 skipMlaF32Dequant: VulkanWeights.PlanMlaAbsorbed(gguf, config),
             skipSharedExpertF32Dequant: VulkanWeights.PlanSharedExpertsPacked(gguf, config),
-                allowNvfp4Scales: true, allowGlm4MoeCpu: true);
+                allowNvfp4Scales: true, allowGlm4MoeCpu: true, allowMuseGlimmerCpu: true);
             return BuildModel(device, ownsDevice: true, config, cpuWeights, spvDir, gguf);
         }
         catch
@@ -2538,7 +2568,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 : (false, false, false),
             skipMlaF32Dequant: VulkanWeights.PlanMlaAbsorbed(gguf, config),
             skipSharedExpertF32Dequant: VulkanWeights.PlanSharedExpertsPacked(gguf, config),
-            allowNvfp4Scales: true, allowGlm4MoeCpu: true);
+            allowNvfp4Scales: true, allowGlm4MoeCpu: true, allowMuseGlimmerCpu: true);
         return BuildModel(device, ownsDevice: false, config, cpuWeights, spvDir, gguf);
     }
 
@@ -3072,9 +3102,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         // Device-resident Q8_0 embedding gather (issue #352) — created only when
         // the upload actually kept the table quantized, so a model whose embed
         // was widened (or stubbed for a pipeline stage) keeps the F32 copy path.
-        Q8_0EmbedGatherF32Kernel? embedGatherQ8 =
-            weights.TokenEmbedDeviceQuantType == QuantizationType.Q8_0
-                ? Q8_0EmbedGatherF32Kernel.Create(device, spvDir)
+        EmbedGatherF32Kernel? embedGatherQ8 =
+            weights.TokenEmbedDeviceQuantType != QuantizationType.F32
+                ? EmbedGatherF32Kernel.Create(device, spvDir, weights.TokenEmbedDeviceQuantType)
                 : null;
         var add = AddKernel.Create(device, spvDir);
         var biasAdd = BiasAddF32Kernel.Create(device, spvDir);
@@ -3430,6 +3460,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             model.InitDenseKvF16Kernels(spvDir);
         if (model.IsDenseF16KvEligible && model.DefaultKvStorage.IsBlockQuantized())
             model.InitDenseBlockKvKernels(spvDir, model.DefaultKvStorage);   // #1884
+        if (config.MuseGlimmer is not null)
+            model._attnGateMul = SigmoidGateMulF32Kernel.Create(device, spvDir);
         if (config.Architecture == DotLLM.Core.Configuration.Architecture.GptOss)
             model.InitGptOss(spvDir);
         if (config.Architecture is DotLLM.Core.Configuration.Architecture.MiMoV2 or DotLLM.Core.Configuration.Architecture.Flint)
@@ -4203,8 +4235,11 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         // on the Vulkan backend yet" is simply untrue and sends the caller down a dead end
         // (issue #324).
         // glm4moe (#1600): the single-device model (allowGptOss) runs it; the pipeline / hybrid hosts keep the refusal.
-        if (!(allowGptOss && config.Architecture == DotLLM.Core.Configuration.Architecture.Glm4Moe))
+        if (!(allowGptOss && config.Architecture is DotLLM.Core.Configuration.Architecture.Glm4Moe or DotLLM.Core.Configuration.Architecture.MuseGlimmer))
             TransformerWeights.ThrowIfArchitectureNeedsDedicatedLoader(config);
+        // Muse Glimmer (#2410): the single-device model runs it; the pipeline-parallel and hybrid Vulkan+CUDA hosts wire none of the gate / ring.
+        if (config.Architecture == DotLLM.Core.Configuration.Architecture.MuseGlimmer && !allowGptOss)
+            throw new NotSupportedException(MuseGlimmerConfig.UnsupportedMessage("Vulkan pipeline-parallel / hybrid"));
 
         // MiMo-V2 (#936): V head_dim != QK head_dim, SWA ring + sinks, packed low-bit expert banks - none of it exists in the Vulkan
         // attention/KV/MoE paths. Loading through the dense model would run and be silently wrong.
@@ -4494,6 +4529,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             return Forward(tokenIds, positions, deviceId, kvCache);
 
         RequireAdapterAcceptable(adapter);   // #2108: sites, compatibility, absorbed-MLA kv_b and expert shapes, all before any device work
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Require(kvCache, KvAdapterOwnership.Applied(adapter), positions);   // #2359: before the factors are uploaded
         if (!_releasedUploads.IsEmpty) DrainReleasedUploads();   // #2143: on this model's thread, before anything of this forward is recorded
         if (LoraScale.IsZero(adapter))
             return Forward(tokenIds, positions, deviceId, kvCache);   // #2131: a zero delta would still turn -0 into +0; the base forward is bit-identical
@@ -4519,6 +4555,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         int seqLen = tokenIds.Length;
         if (seqLen == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
         EnsureLoraForwardScratch(vkLora, seqLen);
+        if (VulkanModelSiteLora.AnyActive(vkLora)) ModelSite.Prepare(vkLora, seqLen);   // #2333: the model sites' own F32 tmp, sized before anything is recorded
         // The LoRA delta kernels' descriptor caches hold DescriptorSetCache.Capacity sets and never evict (an overflow throws MID-forward); one adapter's sites fit (admission checks it),
         // the sets of a previous adapter are dead weight, so switching adapters starts from empty caches (~4 cached adapters used to overflow them).
         if (!ReferenceEquals(_loraCachesFor, adapter) || uploadsChanged)
@@ -4565,6 +4602,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (LoraScale.IsZero(adapter)) return;   // #2131: the forward runs the base path for it; nothing to upload
         var vkLora = _loraCache.GetOrAdd(adapter, ChooseLoraFactorFormat(adapter), LoraSiteContract, keep);   // the forward's own key (#2215, #2159): one upload
         EnsureLoraForwardScratch(vkLora, rows);
+        if (VulkanModelSiteLora.AnyActive(vkLora)) ModelSite.Prepare(vkLora, rows);   // #2333
     }
 
     private IReadOnlySet<ILoraAdapter>? _loraPinned;   // the windows of the batch PrepareAdapter last prepared (#2143); null outside a batch
@@ -4575,7 +4613,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         bool resized = _state.EnsureCapacity(rows);
         // The absorbed kv_b chains use neither LoraDelta nor LoraDeltaSum, so their wide output (heads * (nope + v)) must not size those F32 scratches. The floor of 1 also
         // covers an experts-only adapter, which has no token-level site (the packed expert kernel keeps its stage-1 tmp in shared memory).
-        bool loraResized = _state.EnsureLoraScratch(vkLora.Rank, Math.Max(1, _mlaAbsorbed ? vkLora.MaxOutputDimExcept("kv_b_proj") : vkLora.MaxOutputDim));
+        bool loraResized = _state.EnsureLoraScratch(Math.Max(vkLora.Rank, vkLora.MaxLayerSiteRank), Math.Max(1, _mlaAbsorbed ? vkLora.MaxOutputDimExcept("kv_b_proj") : vkLora.MaxOutputDim));
         if (_mlaAbsorbed && vkLora.Has("kv_b_proj"))
             loraResized |= _state.EnsureMlaLoraHeadTmp(Config.NumAttentionHeads * vkLora.Rank * (MlaHeadTmpBf16 ? sizeof(ushort) : sizeof(float)));   // [seqLen, heads * rank] stage-1 scratch of the absorbed kv_b delta (#2158)
         if (resized || loraResized)
@@ -4658,6 +4696,10 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         {
             return new[] { ForwardRequest(requests[0], deviceId) };
         }
+
+        // #2359: every cache of the batch must be continuable by its request before ANY request runs (a refusal leaves every cache as it was); the fused path below
+        // never reaches the per-sequence forward, so the batch binds here.
+        if (!LoraOwnershipGuardDisabled) { KvAdapterOwnership.RequireBatch(requests); KvAdapterOwnership.BindBatch(requests); }
 
         // #2131 review: every adapter of the batch is admitted (sites, then the device memory its upload needs) before ANY request runs, so a refusal never leaves earlier
         // requests' KV advanced. The stage-1 scratch growth is not pre-admitted (bounded by capacity x rank x 4 B per request; see EnsureLoraScratch).
@@ -5227,6 +5269,10 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         int seqLen = tokenIds.Length;
         if (seqLen == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
 
+        // #2359: a KV cache holds adapter-dependent K/V, so it is bound to the adapter that wrote it before anything of this forward touches it (position 0 rebinds).
+        // _currentLora is set only for an APPLIED adapter (a zero-scale one runs the base forward), so its Source is the owner; null is the base model.
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Bind(kvCache, _currentLora?.Source, positions);
+
         var tapState = _tapState;
         var taps = tapState?.Registry.Current;   // read once: null (nothing attached) is the whole cost of an untapped forward
         int tapKvEntry = -1;
@@ -5384,6 +5430,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         {
             RecordEmbeddingGather(cmdBuf, tokenIds);
             BarrierAfterEmbeddingGather(cmdBuf);
+            // #2333: the embed_tokens LoRA delta joins the gathered base rows BEFORE the Gemma embedding scale (PEFT: the scale multiplies the adapted lookup).
+            if (_currentLora is not null && ModelSiteMutantOrder != ModelSiteLoraMutantOrder.EmbeddingAfterScale)
+                ModelSite.ApplyEmbedding(cmdBuf, _currentLora, tokenIds, _state.HiddenState, Config.VocabSize, hiddenSize);
         }
 
         // Gemma sqrt(hidden) embedding scaling — multiply the gathered
@@ -5397,6 +5446,15 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 embScaleValue);
             BarrierComputeToCompute(cmdBuf);
         }
+        // Muse Glimmer: the embedding goes through an unscaled, weightless RMSNorm (llama.cpp build_norm(inpL, nullptr, nullptr, LLM_NORM_RMS)).
+        if (_museGlimmer && !seedFromHidden)
+        {
+            _rmsnorm.Record(cmdBuf, _state.HiddenState, Gemma4OnesVec(), _state.HiddenState,
+                rowCount: seqLen, n: hiddenSize, eps: eps);
+            BarrierComputeToCompute(cmdBuf);
+        }
+        if (_currentLora is not null && !seedFromHidden && ModelSiteMutantOrder == ModelSiteLoraMutantOrder.EmbeddingAfterScale)
+            ModelSite.ApplyEmbedding(cmdBuf, _currentLora, tokenIds, _state.HiddenState, Config.VocabSize, hiddenSize);   // mutant only: delta after the embedding scale
 
         // DiffusionGemma region embedding: the canvas rows [P, seqLen) get an
         // EXTRA weight-less rms_norm (no scale) — the zero-self-conditioning path
@@ -5575,6 +5633,16 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                     seqLen, lw.VInputDim, lw.VOutputDim);
             }
             RecordQkNorm(cmdBuf, lw, seqLen, numHeads, numKvHeads, headDim, eps);
+            if (lw.AttnGate is not null)
+            {
+                // Muse Glimmer: gate = attn_gate . attn_norm_out (NormOutput still holds the normed input); sigmoid is applied to the attention output below.
+                RecordMatmul(cmdBuf, lw.AttnGate, lw.AttnGateDeviceQuantType, _state.NormOutput, _state.FfnGate,
+                    lw.AttnGateOutputDim, lw.AttnGateInputDim, seqLen);
+                BarrierComputeToCompute(cmdBuf);
+                // Runtime LoRA on the gate (#2418): the delta joins the pre-sigmoid logits, where the merged-weights model has it.
+                if (_currentLora is not null)
+                    MaybeApplyLoraDelta(cmdBuf, layer, "attn_gate", _state.NormOutput, _state.FfnGate, seqLen, lw.AttnGateInputDim, lw.AttnGateOutputDim);
+            }
             ProfSample("qkv_proj");
             DpStamp(cmdBuf, DpCatQkv);
 
@@ -5765,6 +5833,13 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 attnOutBuf = _state.Q;
             }
 
+            // Muse Glimmer gated attention: attnOut *= sigmoid(gate) before the output projection.
+            if (lw.AttnGate is not null)
+            {
+                _attnGateMul!.Record(cmdBuf, attnOutBuf, _state.FfnGate, seqLen * lw.AttnGateOutputDim);
+                BarrierComputeToCompute(cmdBuf);
+            }
+
             // BitNet Sub-LN: in-place RMSNorm over the attention output before the
             // output projection. No-op for non-BitNet (AttnSubNormWeight null).
             if (lw.AttnSubNormWeight is { } attnSubNorm)
@@ -5819,7 +5894,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             if (lw.PostAttnNormWeight is { } postAttnNorm1)
             {
                 _rmsnorm.Record(cmdBuf, _state.NormOutput, postAttnNorm1, _state.NormOutput,
-                    rowCount: seqLen, n: hiddenSize, eps: eps);
+                    rowCount: seqLen, n: hiddenSize, eps: _postNormEps);
                 BarrierComputeToCompute(cmdBuf);
             }
 
@@ -6013,7 +6088,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             if (lw.PostFfnNormWeight is { } postFfnNorm1)
             {
                 _rmsnorm.Record(cmdBuf, _state.NormOutput, postFfnNorm1, _state.NormOutput,
-                    rowCount: seqLen, n: hiddenSize, eps: eps);
+                    rowCount: seqLen, n: hiddenSize, eps: _postNormEps);
                 BarrierComputeToCompute(cmdBuf);
             }
 
@@ -6158,6 +6233,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         RecordMatmul(cmdBuf, _weights.OutputWeight, _weights.OutputDeviceQuantType,
             _state.NormOutput, _state.Logits,
             _weights.OutputOutputDim, _weights.OutputInputDim, seqLen: 1);
+        if (_currentLora is not null) ModelSite.ApplyHead(cmdBuf, _currentLora, _state.NormOutput, _state.Logits, 1, hiddenSize, vocabSize);   // #2333: lm_head delta on the RAW logits (the soft-cap runs on the host after the download)
 
         // 4. COMPUTE→HOST barrier for the vocab-row download that follows, submit, wait.
         DpStamp(cmdBuf, DpCatLmHead);
@@ -6332,8 +6408,12 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     internal static int EmbedPackTokenBudget =>
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_EMBED_PACK_TOKENS"), out int v) && v > 0 ? v : 1024;
 
-    private ITensor RunPackedEmbedForward(IReadOnlyList<int[]> docs, int from, int count, EmbedRows rows)
+    /// <summary>Proof hook (#2333): packed multi-document embedding forwards run.</summary>
+    internal long PackedEmbedForwards { get; private set; }
+
+    private ITensor RunPackedEmbedForward(IReadOnlyList<int[]> docs, int from, int count, EmbedRows rows, ILoraAdapter? adapter = null)
     {
+        PackedEmbedForwards++;
         int total = 0;
         for (int i = 0; i < count; i++) total += docs[from + i].Length;
         var tokens = new int[total]; var positions = new int[total];
@@ -6350,11 +6430,11 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             || Config.DiffusionConfig is not null || _diffusionMaskMode != AttentionMaskMode.Causal)
             throw new NotSupportedException($"{Config.Architecture}: embedding extraction is not available on this Vulkan model variant.");
         _embedRows = rows; _embedSegLens = segs;
-        try { return Forward(tokens, positions, deviceId: 0, kvCache: null); }
+        try { return adapter is null ? Forward(tokens, positions, deviceId: 0, kvCache: null) : Forward(tokens, positions, deviceId: 0, kvCache: null, adapter); }
         finally { _embedRows = EmbedRows.None; _embedSegLens = null; }
     }
 
-    private ITensor RunEmbedForward(ReadOnlySpan<int> tokenIds, EmbedRows rows)
+    private ITensor RunEmbedForward(ReadOnlySpan<int> tokenIds, EmbedRows rows, ILoraAdapter? adapter = null)
     {
         if (_headless || _noTokenEmbed || _seedHiddenRows is not null || _pkvPhase != DiffusionKvPhase.None
             || Config.DiffusionConfig is not null || _diffusionMaskMode != AttentionMaskMode.Causal)
@@ -6363,14 +6443,49 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         var positions = new int[tokenIds.Length];
         for (int i = 0; i < positions.Length; i++) positions[i] = i;
         _embedRows = rows;
-        try { return Forward(tokenIds, positions, deviceId: 0, kvCache: null); }
+        try { return adapter is null ? Forward(tokenIds, positions, deviceId: 0, kvCache: null) : Forward(tokenIds, positions, deviceId: 0, kvCache: null, adapter); }
         finally { _embedRows = EmbedRows.None; }
+    }
+
+    /// <summary>
+    /// Admission of an adapter on the embedding-extraction entries (#2333): the layer sites and the token-embedding site apply (the same hooks as the LM forward); an <c>lm_head</c> entry is
+    /// refused by name, because these entries never run the LM head (a delta on it would be silently dropped).
+    /// </summary>
+    private void RequireEmbeddingAdapter(ILoraAdapter adapter)
+    {
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(VulkanTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.EmbeddingOnlyDora);
+        RequireAdapterAcceptable(adapter);
+    }
+
+    /// <inheritdoc/>
+    public ITensor ForwardHidden(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, ILoraAdapter? adapter)
+    {
+        if (adapter is null) return ForwardHidden(tokenIds, positions, deviceId);
+        RequireEmbeddingAdapter(adapter);
+        for (int i = 0; i < positions.Length; i++)
+            if (positions[i] != i)
+                throw new NotSupportedException("Vulkan ForwardHidden supports only positions 0..n-1 (cacheless embedding forward).");
+        return RunEmbedForward(tokenIds, EmbedRows.All, adapter);
+    }
+
+    /// <inheritdoc/>
+    public void ForwardHiddenBatch(IReadOnlyList<int[]> sequences, IEmbeddingModel.HiddenStateConsumer consume, int deviceId, ILoraAdapter? adapter)
+        => ForwardHiddenForPooling(sequences, PoolingType.Mean, consume, deviceId, adapter);   // PoolingType.Mean = every row (the consumer pools)
+
+    /// <inheritdoc/>
+    /// <remarks>The adapter applies to the packed multi-document forward too (layer sites are row-wise and the embedding site gathers per token row, so segments do not interact).</remarks>
+    public unsafe void ForwardHiddenForPooling(IReadOnlyList<int[]> sequences, PoolingType pooling,
+        IEmbeddingModel.HiddenStateConsumer consume, int deviceId, ILoraAdapter? adapter)
+    {
+        if (adapter is null) { ForwardHiddenForPooling(sequences, pooling, consume, deviceId); return; }
+        RequireEmbeddingAdapter(adapter);
+        ForwardHiddenForPoolingCore(sequences, pooling, consume, adapter);
     }
 
     /// <inheritdoc/>
     /// <remarks>
     /// Post-final-norm hidden state of every position (llama.cpp's <c>result_norm</c>); the LM head is not run. Mean pooling needs
-    /// every row; last/cls pooling should go through <see cref="ForwardHiddenForPooling"/>, which reads back one row.
+    /// every row; last/cls pooling should go through <c>ForwardHiddenForPooling</c>, which reads back one row.
     /// Validated against the CPU path for Qwen3-Embedding only; other architectures share the graph but are unvalidated.
     /// </remarks>
     public ITensor ForwardHidden(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)
@@ -6382,8 +6497,12 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     }
 
     /// <inheritdoc/>
-    public unsafe void ForwardHiddenForPooling(IReadOnlyList<int[]> sequences, PoolingType pooling,
+    public void ForwardHiddenForPooling(IReadOnlyList<int[]> sequences, PoolingType pooling,
         IEmbeddingModel.HiddenStateConsumer consume, int deviceId)
+        => ForwardHiddenForPoolingCore(sequences, pooling, consume, null);
+
+    private unsafe void ForwardHiddenForPoolingCore(IReadOnlyList<int[]> sequences, PoolingType pooling,
+        IEmbeddingModel.HiddenStateConsumer consume, ILoraAdapter? adapter)
     {
         var rows = pooling switch { PoolingType.Last => EmbedRows.Last, PoolingType.Cls => EmbedRows.First, _ => EmbedRows.All };
         bool pack = sequences.Count > 1 && CanPackEmbeddings();
@@ -6398,12 +6517,12 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                     tokens += sequences[i + n++].Length;
             if (n == 1)
             {
-                using var hidden = RunEmbedForward(sequences[i], rows);
+                using var hidden = RunEmbedForward(sequences[i], rows, adapter);
                 consume(i, new ReadOnlySpan<float>((void*)hidden.DataPointer, (int)(hidden.Shape[0] * hidden.Shape[1])));
             }
             else
             {
-                using var hidden = RunPackedEmbedForward(sequences, i, n, rows);
+                using var hidden = RunPackedEmbedForward(sequences, i, n, rows, adapter);
                 int h = Config.HiddenSize;
                 var all = new ReadOnlySpan<float>((void*)hidden.DataPointer, (int)(hidden.Shape[0] * hidden.Shape[1]));
                 long start = 0;
@@ -6443,6 +6562,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         RecordMatmul(cmdBuf, _weights.OutputWeight, _weights.OutputDeviceQuantType,
             _state.NormOutput, logitsBuf,
             _weights.OutputOutputDim, _weights.OutputInputDim, seqLen: seqLen);
+        if (_currentLora is not null) ModelSite.ApplyHead(cmdBuf, _currentLora, _state.NormOutput, logitsBuf, seqLen, hiddenSize, vocabSize);   // #2333: every row of the all-row head
 
         KernelSupport.ComputeToHostBarrier(cmdBuf);
         _submit.SubmitAndWait();
@@ -6454,7 +6574,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             var dest = new Span<float>((void*)result.DataPointer, seqLen * vocabSize);
             _device.Download(logitsBuf, dest);
             // Per-row Gemma final-logit soft-cap (no-op when FinalLogitSoftcap is null).
-            if ((Config.FinalLogitSoftcap is float cap && cap > 0f) || _logitScale != 1.0f)
+            if ((Config.FinalLogitSoftcap is float cap && cap > 0f) || _logitScale != 1.0f || _logitMultiplier != 1.0f)
                 for (int r = 0; r < seqLen; r++)
                     ApplyFinalLogitSoftcapHost(dest.Slice(r * vocabSize, vocabSize));
         }
@@ -6599,6 +6719,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         // Granite logit scale: logits are DIVIDED by logits_scaling (applied before any soft-cap; Granite has none).
         if (_logitScale != 1.0f)
             TensorPrimitives.Multiply(logits, 1.0f / _logitScale, logits);
+        // Muse Glimmer: logit_scale MULTIPLIES, before the soft-cap (llama.cpp: output * logit_scale, then cap * tanh(x / cap)).
+        if (_logitMultiplier != 1.0f)
+            TensorPrimitives.Multiply(logits, _logitMultiplier, logits);
         if (Config.FinalLogitSoftcap is not float cap || cap <= 0.0f) return;
         float inv = 1.0f / cap;
         TensorPrimitives.Multiply(logits, inv, logits);
@@ -6758,6 +6881,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _g4PleCombine?.InvalidateDescriptorCache();
         _relu2glu?.InvalidateDescriptorCache();
         _embedScale?.InvalidateDescriptorCache();
+        _attnGateMul?.InvalidateDescriptorCache();
         _embedGatherQ8?.InvalidateDescriptorCache();
         _add.InvalidateDescriptorCache();
         _biasAdd.InvalidateDescriptorCache();
@@ -11252,6 +11376,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _weights.Dispose();
 
         _loraDeltaGemvFused?.Dispose();
+        _modelSite?.Dispose();
         DisposeLoraW16Kernels();
         _moeSigmoidGatedAdd?.Dispose();
         _moeBroadcast?.Dispose();
@@ -11331,6 +11456,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _attentionQPosKvF16?.Dispose();
         _attentionQPosTiledKvF16?.Dispose();
         _gptOss?.Dispose();
+        _attnGateMul?.Dispose();
         _ropeYarnInvFreq?.Dispose();
         _rope.Dispose();
         _ropeInvFreq?.Dispose();

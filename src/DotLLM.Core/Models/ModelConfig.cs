@@ -360,6 +360,12 @@ public record ModelConfig
     public RicursiveConfig? Ricursive { get; init; }
 
     /// <summary>
+    /// Muse Glimmer (<c>muse-glimmer</c>) head and norm parameters. Non-null iff <see cref="Architecture"/> is
+    /// <see cref="DotLLM.Core.Configuration.Architecture.MuseGlimmer"/>; null for every other architecture. See <see cref="MuseGlimmerConfig"/>.
+    /// </summary>
+    public MuseGlimmerConfig? MuseGlimmer { get; init; }
+
+    /// <summary>
     /// OVHcloud Olala parameters (Mamba-3 MIMO + differential TPA + latent MoE); non-null only when <see cref="Architecture"/> is
     /// <see cref="DotLLM.Core.Configuration.Architecture.Olala"/>. See <see cref="OlalaConfig"/>.
     /// </summary>

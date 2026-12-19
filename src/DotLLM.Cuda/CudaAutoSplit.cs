@@ -56,7 +56,7 @@ public static class CudaAutoSplit
         if (GpuOffloadPlanner.AutoSplitBlocker(config, sinks) is { } reason) return reason;
         try
         {
-            CudaTransformerModel.RejectGemmaForCompositeHost(config, nameof(HybridTransformerModel), allowFoldedGraniteScalars: true);
+            CudaTransformerModel.RejectGemmaForCompositeHost(config, nameof(HybridTransformerModel), allowFoldedGraniteScalars: true, allowMuseGlimmer: true);
         }
         catch (NotSupportedException)
         {

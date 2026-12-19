@@ -245,6 +245,9 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
     /// <summary>Multi-row (NR output rows per workgroup) Q5_K indexed MMVQ for 2..8-row verify forwards (#2239 V2). Null = off or SPV missing.</summary>
     public MoeIndexedMatmulKQuantMmvqKernel? MoeMmvqQ5KMr { get; private set; }
 
+    /// <summary>#2239 D3: <see cref="MoeMmvqQ5KMr"/> with vectorised (uvec4) super-block reads; bit-identical. Null when the multi-row kernels are off.</summary>
+    public MoeIndexedMatmulKQuantMmvqKernel? MoeMmvqQ5KMrVec { get; private set; }
+
     /// <summary>Token-grouped indexed MMVQ (#2239 multi-row experts): 2..8-row steps read each selected expert's weights once for all tokens selecting it.</summary>
     public MoeIndexedMatmulTokenGroupedKernel? MoeTgQ4K { get; private set; }
     /// <inheritdoc cref="MoeTgQ4K"/>
@@ -1152,6 +1155,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
             if (kMrEnv != 0 && kMrEnv != 1)
             {
                 kernels.MoeMmvqQ5KMr = MoeIndexedMatmulKQuantMmvqKernel.TryCreate(device, spvDir, MoeGroupedKQuant.Q5_K, kMrEnv > 1 ? kMrEnv : 2);
+                kernels.MoeMmvqQ5KMrVec = MoeIndexedMatmulKQuantMmvqKernel.TryCreate(device, spvDir, MoeGroupedKQuant.Q5_K, kMrEnv > 1 ? kMrEnv : 2, vectorized: true);
                 kernels.MoeMmvqQ6KMr = MoeIndexedMatmulKQuantMmvqKernel.TryCreate(device, spvDir, MoeGroupedKQuant.Q6_K, kMrEnv > 1 ? kMrEnv : 2);
             }
             kernels.MoeMmvqQ5_1 = MoeIndexedMatmulQ5_1MmvqKernel.TryCreate(device, spvDir);
@@ -1358,6 +1362,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         SwiGluQuantizeFused?.InvalidateDescriptorCache();
         MoeMmvqQ5K?.InvalidateDescriptorCache();
         MoeMmvqQ5KMr?.InvalidateDescriptorCache();
+        MoeMmvqQ5KMrVec?.InvalidateDescriptorCache();
         MoeMmvqQ6KMr?.InvalidateDescriptorCache();
         MoeTgQ4K?.InvalidateDescriptorCache(); MoeTgQ5K?.InvalidateDescriptorCache(); MoeTgQ6K?.InvalidateDescriptorCache(); MoeTgIq4Xs?.InvalidateDescriptorCache();
         foreach (var k in _moeTgByRows.Values) k?.InvalidateDescriptorCache();
@@ -1400,7 +1405,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         MoeIndexedMatmulQ5_1?.Dispose(); MoeIndexedMatmulQ8_0?.Dispose(); MoeMmvqQ5_1?.Dispose(); MoeMmvqQ8_0?.Dispose(); MatMulQ4_0Mmvq?.Dispose(); MatMulQ4_0GemmCoopmat?.Dispose(); MoeMmvqQ4KMr?.Dispose(); MoeMmvqQ5_1Mr?.Dispose();
         MoeGroupedQ5_1?.Dispose(); MoeGroupedQ8_0?.Dispose(); MoeGroupedQ4K16?.Dispose(); MoeGroupedQ5K16?.Dispose();
         MoeQ5KDownF32In?.Dispose(); GrDownInjectPair?.Dispose();
-        QGateDeinterleave?.Dispose(); GdnQkvSplit?.Dispose(); SwiGluQuantizeFused?.Dispose(); RmsNormQuantizeFused?.Dispose(); MatMulQ8Mmvq?.Dispose(); MatMulQ8MmvqWideRows?.Dispose(); MatMulQ8MmvqWideKSplit?.Dispose(); MoeMmvqQ6K?.Dispose(); MoeMmvqQ5K?.Dispose(); MoeMmvqQ5KMr?.Dispose(); MoeMmvqQ6KMr?.Dispose(); MoeMmvqQ4K?.Dispose();
+        QGateDeinterleave?.Dispose(); GdnQkvSplit?.Dispose(); SwiGluQuantizeFused?.Dispose(); RmsNormQuantizeFused?.Dispose(); MatMulQ8Mmvq?.Dispose(); MatMulQ8MmvqWideRows?.Dispose(); MatMulQ8MmvqWideKSplit?.Dispose(); MoeMmvqQ6K?.Dispose(); MoeMmvqQ5K?.Dispose(); MoeMmvqQ5KMr?.Dispose(); MoeMmvqQ5KMrVec?.Dispose(); MoeMmvqQ6KMr?.Dispose(); MoeMmvqQ4K?.Dispose();
         MoeTgQ4K?.Dispose(); MoeTgQ5K?.Dispose(); MoeTgQ6K?.Dispose(); MoeTgIq4Xs?.Dispose();
         foreach (var k in _moeTgByRows.Values) k?.Dispose();
         foreach (var k in _moeTgF32InByRows.Values) k?.Dispose();

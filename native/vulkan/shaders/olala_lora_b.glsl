@@ -32,6 +32,7 @@ layout(push_constant) uniform PushConstants {
     uint topk;
     uint numExperts;
     uint fmt;      // factor storage: 0 F16, 1 BF16, 2 F32
+    uint xOff;     // element offset of x row 0 (the LM-head site reads the last row of a chunk, #2333); 0 for every other site
 } pc;
 
 float loadB(uint e) {
@@ -76,7 +77,7 @@ void main() {
     float acc[RT];
     [[unroll]] for (uint i = 0u; i < RT; ++i) acc[i] = 0.0;
     uint bBase = uint(slot) * pc.rank * pc.inDim + r0 * pc.inDim;
-    uint xBase = xRow * pc.inDim;
+    uint xBase = pc.xOff + xRow * pc.inDim;
     for (uint k = lane; k < pc.inDim; k += WG) {
         float xv = actToF(xin[xBase + k]);
         [[unroll]] for (uint i = 0u; i < RT; ++i)
