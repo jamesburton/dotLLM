@@ -2310,4 +2310,19 @@ rank 256 / top-k 16, sliding window 2048) drafts for the `muse-glimmer` dense tr
   text, shifted taps change the drafts. CPU is verified; CUDA (`CudaMuseGlimmerDFlashTests`, plus `CudaDFlashTests`, `CudaAllRowLogitsTests`) and
   Vulkan (`VulkanMuseGlimmerDFlashTests`) need a GPU window.
 
-Real-model figures (Q4_K target, CPU, greedy): see the PR for the batched run (acceptance per prompt, zero-context mutant, embed-norm A/B).
+Real-model figures (Muse-Glimmer-1.5-30B-INT4-Q4_K + the 1.9 GB DFlash2 Q4_K drafter, Strix CPU, greedy, 64-token arms capped by the model's own end of turn,
+`DOTLLM_MTP_ADAPTIVE=0`, K=15; `.docs/dflash_cpu_bench.sh`, 100 s idle between arms, CPU load 5-16% at each start, start temperature 78-98 C so
+several arms are thermally throttled). Generated text equals plain greedy decode on 4 of 4 prompts and on every mutant arm.
+
+| prompt | tokens | drafts | tokens/round | plain tok/s | DFlash tok/s | zero-context drafts | embed-norm drafts |
+|---|---|---|---|---|---|---|---|
+| 1 Fibonacci function | 63 | 11 | 5.7 | 5.97 | 6.9 | 57 (1.1/round) | 13 (4.8/round) |
+| 2 sky is blue | 60 | 24 | 2.5 | 5.68 | 2.7 | n/a | n/a |
+| 3 list the planets | 28 | 5 | 5.6 | 3.83 (98 C start) | 6.5 | 25 (1.1/round) | 6 (4.7/round) |
+| 4 French translation | 20 | 14 | 1.4 | 5.57 | 1.8 | n/a | n/a |
+
+The zero-context mutant (taps zeroed before injection) collapses acceptance to the floor (about one token per round) with identical text, so the
+acceptance seen in the normal arm comes from the injected target layer inputs. The embed-norm A/B (unit RMSNorm on the block embedding) is
+slightly worse (13 vs 11 and 6 vs 5 drafts), which supports the raw `tok_embd` rows chosen above. On CPU a draft costs about 270-310 ms and an
+inject about 10-15 ms per row batch, so DFlash wins only where acceptance is high (prompts 1 and 3, up to 1.15x plain at the same temperature; prompt 3's
+plain arm started hot, so its 1.7x is not comparable) and loses where it is low (prompts 2 and 4: 0.47x and 0.32x). Timings are indicative only (thermal state varied by 20 C).
