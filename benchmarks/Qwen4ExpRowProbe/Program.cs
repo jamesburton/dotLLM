@@ -546,6 +546,9 @@ void Exec(string line, StringBuilder o)
         case "hybab":   // hybab <copy|json|prose> <tokens> <reps> <arm,arm,...> : #2290 forced/suffix drafting vs MTP, interleaved, through TextGenerator (needs `attach`)
             HybridAb.Run(model, tok, a, o);
             break;
+        case "lorab":   // lorab <promptIdx|all> <tokens> <reps> <arm,arm,...> [amp] : #2291 MTP under a LoRA adapter vs plain under it, interleaved, through TextGenerator (needs `attach`)
+            AdapterAb.Run(model, tok, prompts, a, o);
+            break;
         case "forcedscan":   // forcedscan <tokens> : #2290 fraction of JSON-schema steps with exactly one legal token along the model's own output
             HybridAb.ForcedScan(model, tok, a, o);
             break;

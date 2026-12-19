@@ -60,6 +60,13 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
     /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
     public bool SupportsSpeculativeVerifyWithAdapter => true;
 
+    /// <inheritdoc/>
+    /// <remarks>
+    /// #2291: <c>Forward(..., adapter, mtpState)</c> runs the adapter-applied trunk and the head absorbs its residual rows; the head itself is the base head (it only proposes), so a
+    /// rejected round restores the checkpoint and replays under the adapter. Covered by <c>Qwen4ExpMtpAdapterTests</c> (identity, a drop-the-adapter mutant that must diverge, zero-scale).
+    /// </remarks>
+    public bool SupportsMtpWithAdapter => true;
+
     private readonly record struct MatRef(nint Ptr, QuantizationType Qt, int In, int Out);
 
     private sealed class GrWeights
@@ -1186,10 +1193,26 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
     /// <inheritdoc/>
     public ITensor ForwardWithRecurrentSnapshots(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
                                                  IKvCache? kvCache, IMtpState? mtpState)
+        => ForwardWithRecurrentSnapshots(tokenIds, positions, deviceId, kvCache, adapter: null, mtpState);
+
+    /// <inheritdoc/>
+    public bool SupportsVerifyFastPathsWithAdapter => true;
+
+    /// <summary>Test mutant (#2291): true drops the adapter in the row-snapshot verify forward. Always false in production.</summary>
+    internal bool DropAdapterInSnapshotForward { get; set; }
+
+    /// <summary>Counter (#2291): row-snapshot verify forwards that ran under a non-null adapter. Proof that the fast path, not checkpoint + replay, served an adapter request.</summary>
+    internal int AdapterSnapshotForwards { get; private set; }
+
+    /// <inheritdoc/>
+    /// <remarks>#2291: the adapter reaches every projection of the verify forward, so the recorded rows (keys, decays, deltas, conv windows) are the adapter-applied trunk's and a restore is exact under the adapter.</remarks>
+    public ITensor ForwardWithRecurrentSnapshots(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
+                                                 IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
     {
         var mtp = RequireMtpState(mtpState);
         int rows = Math.Max(tokenIds.Length - 1, 0);
-        var logits = ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly: false, snapRows: rows, mtp: mtp);
+        if (adapter is not null) AdapterSnapshotForwards++;
+        var logits = ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly: false, snapRows: rows, mtp: mtp, adapter: DropAdapterInSnapshotForward ? null : adapter);
         _snapBase = positions[0];
         _snapRowsRecorded = rows;
         _snapValid = true;

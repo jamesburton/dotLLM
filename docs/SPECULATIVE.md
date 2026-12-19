@@ -2073,8 +2073,8 @@ host grows its recurrent-snapshot scratch by about 113 MiB per extra verify row,
   is distribution-correct for it, forced tokens included (`p = 1` after the mask).
 - without an MTP round (CPU qwen4exp, and any MTP-less model): `SpeculativeDecoder.PlannedAndVerify`, greedy requests only (same gate as prompt lookup). The suffix source supersedes the n-gram
   prompt-lookup index when both are configured; a forced-only configuration keeps the index for the rounds with no forced run. `dotllm serve` keeps a model with either
-  source on the serial `TextGenerator` path (no continuous-batching scheduler), as it does for prompt lookup. Under a LoRA adapter this needs `IModel.SupportsSpeculativeVerifyWithAdapter` (CPU qwen4exp: yes; Vulkan and CUDA qwen4exp: no, so the source is refused with a logged reason, never verified against the base weights: #2291).
-  MTP rounds under an adapter stay off on qwen4exp for the same reason (#2291), so on those hosts the adapter case is covered once #2291 lands.
+  source on the serial `TextGenerator` path (no continuous-batching scheduler), as it does for prompt lookup. Under a LoRA adapter this needs `IModel.SupportsSpeculativeVerifyWithAdapter` (CPU, Vulkan and CUDA qwen4exp: yes since #2290/#2143, so the verify runs the adapter-applied target; a host that does not claim it refuses the source with a logged reason, never verified against the base weights).
+  MTP rounds under an adapter run on all three qwen4exp hosts since #2291 (`IModel.SupportsMtpWithAdapter`, section "qwen4exp MTP under a LoRA adapter" below).
 
 Rounds drafted by these sources stay out of the MTP adaptive gate's cost model and K statistics (they say nothing about the head).
 
@@ -2108,8 +2108,118 @@ One model-resident process (`Qwen4ExpRowProbe hybab`, through the shipped `TextG
 - Not measured here: llama.cpp `--spec-type draft-mtp` / lookup-cache arms, block verification (phase 2), CUDA (pending on framework).
 - Default: **on** for SAM since #2294 (James, 2026-12-13); `DOTLLM_SPEC_FORCED` stays off. Re-measured at current dev for that decision (below).
 
+### Block verification (opt-in, #2290)
+
+`BlockVerifier` implements Sun et al., "Block Verification Accelerates Speculative Decoding" (arXiv 2403.10444, Algorithm 2) as an alternative to the token-level exact rule. The rule judges the draft block jointly:
+running weight `p_i = min(p_{i-1} * Mb(X_i) / Ms(X_i), 1)`, acceptance probability `h_k = p_k` and `h_i = w_i / (w_i + 1 - p_i)` with `w_i = sum_x max(p_i Mb(x|X^i) - Ms(x|X^i), 0)`, and `tau` is the LARGEST `i`
+with `eta_i <= h_i` (the scan does not stop at a miss). The correction token is drawn from the residual `max(p_tau Mb - Ms, 0)` (or from `Mb` when `tau = k`). The emitted block is distributed exactly as the target's autoregressive sample.
+It works on the pipeline's real prepared distribution per verify row (no implicit truncation), softmaxed in double; drafts are point masses (the MTP head, suffix, forced sources) or a supplied sparse `DraftDistribution` per position.
+
+**Default off.** `DOTLLM_SPEC_BLOCK_VERIFY=1` or `new MtpSpeculativeDecoder { BlockVerify = true }` turns it on for `MtpSpeculativeDecoder` rounds that are sampled (T > 0), not Gumbel, have no decoding constraint and read the verify rows on the host; every other round (greedy, Gumbel, constrained, device-drawn rows) keeps the token-level rule unchanged.
+For a point-mass draft the block rule has almost nothing to gain (measured +0.1% tokens/round on the synthetic Markov fixture below); the paper's gain needs a draft distribution that is not a point mass.
+
+Measured on the synthetic 6-token Markov target in `SpeculativeAcceptanceDistributionTests` (60000 rounds, tokens emitted per round): point-mass drafts k = 3: 1.2519 token-level vs 1.2533 block (+0.11%); sparse top-3 draft distribution k = 3: 1.8120 vs 1.8546 (+2.35%), k = 5: 1.8814 vs 1.9767 (+5.07%). Synthetic, not a model measurement.
+
+`SpeculativeAcceptanceDistributionTests` also holds the T > 0 distribution tests of the existing token-level rule (`TryAcceptDraft`): single position per draft rank, and the joint of the first three emitted tokens over a Markov chain (40000 rounds, chi-square at 99.9%).
+
 ### Tests
 
 `TokenSuffixAutomatonTests` (brute-force reference at every prefix, capped refresh, growth, truncate, a fixture whose repeated spans have different continuations so an "oldest occurrence" stub drafts different ids),
 `HybridDraftingTests` (forced-run extraction on a real regex constraint, arbitration, greedy identity with drafting on vs off through the MTP loop on the synthetic Qwen3.5 hybrid and the no-MTP loop on CPU qwen4exp, streaming and not, with and without an adapter).
-Mutants that each fail a named test are listed in PR #2290's description.
+Mutants that each fail a named test are listed in PR #2294 (suffix / forced sources) and in the block-verification PR for `SpeculativeAcceptanceDistributionTests`.
+
+## qwen4exp Vulkan: read-only verify + replay (issue #2291, phase 1)
+
+The Vulkan qwen4exp host (`VulkanQwen4ExpTransformerModel`) no longer keeps per-row F32 GDN state snapshots for the MTP verify. It now follows the dense hybrid host (#1194):
+
+- the verify scan runs with `writeState: false`, so the live GDN state and conv window are untouched;
+- every verify row's scan inputs (q|k|v|g|beta) and the conv windows are recorded (`Q4GdnReplayRecord`, about 1.8 MiB per row on the released size, against about 113 MiB per row of F32 state before);
+- the accepted rows (all of them, unless a rollback lowers the count) are replayed into the live state, in place, by the shipping multi-token scan at the head of the next forward (`PendingCommitRows`, flushed by `CheckpointRecurrentState` / `RestoreRecurrentState`). A full accept therefore costs no extra state copy;
+- default allocation at attach: 16 rows, about 29 MiB, down from about 452 MiB (4 snapshot rows). The record grows on demand and never shrinks.
+
+`Q4GdnRowSnapshots` is kept for the qwen35moe host, which still uses it.
+
+Tests (`VulkanQwen4ExpMtpTests`): after a 5-row verify rolled back to row 3 the live GDN state and conv window equal, bit for bit, a plain 4-row forward. Four mutants of the commit all die in the same test: skip the last accepted row, also replay the first rejected row, take the conv window from the wrong row, and the verify scan writing the state. The existing speculation suites (snapshot-path greedy identity, lazy restore, restore mutants, adapter rounds) pass unchanged: 13 + 23 tests.
+
+Same-process interleaved A/B on the Strix Halo iGPU (Qwen4-35B-A3B UD-Q4_K_M + Q8_0 MTP head, 96 tokens, greedy, 4 prompts x 3 reps, alternating arm order, bench-only branch `bench/2291-ab` carrying the legacy arm; identical drafts and acceptance counts in both arms). Decode tok/s, median (range), steady state:
+
+| K | prompt | replay (new) | legacy snapshots | plain |
+|---|---|---|---|---|
+| 2 | p0 | 59.6 | 58.9 | 48.8 |
+| 2 | p1 | 65.9 | 65.4 | 48.3 |
+| 2 | p2 | 66.5 | 65.9 | 48.4 |
+| 2 | p3 | 60.2 | 59.0 | 48.2 |
+| 4 | p0 | 53.2 | 52.1 | - |
+| 4 | p1 | 49.4 | 48.0 | - |
+| 4 | p2 | 48.5 | 47.7 | - |
+| 4 | p3 | 46.5 | 45.0 | - |
+
+So replay is +1 to +3% (never slower once warm) and frees about 420 MiB of device memory. The first rep of the "new" arm in each prompt (first arm of the first rep) read 30-48 tok/s: that is the cold clock ramp confound, the same arm sat at the median on reps 1 and 2, so it is not counted. Text vs plain greedy differs on these prompts in both arms (multi-row kernel near-ties, as already documented); acceptance counts are equal between the two MTP arms.
+
+CUDA qwen4exp still rolls back by checkpoint + replay forward (see above); the replay scan kernels (`gdn_scan_multi_f32` with `write_state`, `gdn_scan_replay_f32_d128`) exist and are used by the dense CUDA host.
+
+## qwen4exp MTP under a LoRA adapter (issue #2291, phase 2)
+
+The qwen4exp hosts (CPU `Qwen4ExpTransformerModel`, `VulkanQwen4ExpTransformerModel`, CUDA `CudaQwen3MoeHybridTransformerModel` with a qwen4exp trunk) claim `IModel.SupportsMtpWithAdapter`. Until then an adapter
+request decoded plain on CPU and Vulkan (the engine's `SpeculationSupport.MtpAdapterBlocker`), and the CUDA host threw `NotSupportedException` for an MTP state with an adapter. Nothing else was missing: every verify
+forward already took the adapter (`SupportsSpeculativeVerifyWithAdapter`, #2143 / #2290), the head already absorbed the adapter-applied trunk's residual rows, and a rejected round already rolls back through
+checkpoint + adapter-carrying replay (the engine skips the row-snapshot and device-argmax / device-Gumbel verify variants under an adapter: they have no adapter parameter).
+
+What is and is not adapted, unchanged by this change: the trunk (every adaptable site, the CPU leg's experts included) is; the MTP head is **not** (it consumes the adapter-applied residual, so a head trained on the base
+model may mis-predict more: it costs acceptance, never correctness; the verify decides every token). A zero-scale adapter takes the un-adapted path and equals the base request with MTP in tokens and counters.
+
+Tests (one shared implementation, `Qwen4ExpMtpAdapterChecks`, run within each backend): the MTP-capturing forward under an adapter returns the adapter forward's rows and advances the MTP state; greedy output
+under an adapter with MTP on equals MTP off (streaming and not) while MTP engages (drafts > 0) and the adapter changes the output; decoder rounds across rejections equal plain adapter decode while the same rounds with the
+adapter dropped from the verify diverge (the check is shown able to fail on every backend); zero-scale equality of ids and draft / accepted / step counts. `Qwen4ExpMtpAdapterTests` (CPU),
+`VulkanQwen4ExpMtpAdapterTests`, `CudaQwen4ExpMtpAdapterTests` (iterated on ZLUDA; the RTX 3060 filter is `CudaQwen4ExpMtpAdapterTests`).
+Mutant run: replaying a rejected round WITHOUT the adapter (`MtpSpeculativeDecoder`, one argument) fails both decoder-round and both greedy-identity cases.
+
+
+### Measured: real model, Vulkan (Strix Halo, UD-Q4_K_M + re-quantised Q8_0 head, 4 prompts x 96 greedy tokens)
+
+`Qwen4ExpRowProbe lorab all 96 1 plain,mtp,plain+lora,mtp+lora` (one model-resident process, a rank-8 random adapter of amplitude 0.02 on every GDN / attention projection, `mtpAdaptive: false`, so the arms are ungated), 2026-12-18, `Strix:GPU` + `cpu-bench` held, 2 minutes idle before the run (the box throttles within ~90 s of sustained decode: an earlier un-gapped 3-rep run fell to 11-16 tok/s from prompt 1 on and is not quoted for speed). Decode tok/s, one pass over the four prompts:
+
+| arm | tok/s (4 prompts) | drafts / accepted (p0) |
+|---|---|---|
+| plain | 45.8 - 47.2 | |
+| MTP (no adapter) | 54.9 - 63.8 (1.2-1.4x plain) | 81 / 55 |
+| plain + adapter | 41.8 - 42.7 | |
+| MTP + adapter | 33.1 - 40.3 (0.79-0.95x plain + adapter) | 86 / 52 |
+
+An earlier ungated 3-rep pass (before the throttle) gave medians 28-32 tok/s for MTP + adapter against 34-38 for plain + adapter (0.80-0.88x). With the shipped gate (`mtpAdaptive: true`, as the CLI and server construct `TextGenerator`) the first prompt measured 36.9 tok/s against 40.6 plain + adapter (0.91x): the gate bounds the loss but does not turn it into a win.
+
+**Before this change MTP under an adapter was correct on every backend but not faster on Vulkan** (the table above). Acceptance was as good as without an adapter, so the cost was the verify path: under an adapter the engine took the host-argmax verify and rolled back through checkpoint + an adapter-carrying replay forward, because `ForwardWithRecurrentSnapshots`, `ForwardGreedyArgMax` and `ForwardGumbelSampled` had no adapter parameter.
+
+### Fast paths under an adapter (#2291 fast)
+
+`IModel` gains adapter-carrying overloads of the three forwards (`ForwardWithRecurrentSnapshots(..., adapter, mtpState)`, `ForwardGreedyArgMax(..., adapter, ...)`, `ForwardGumbelSampled(..., adapter, ..., filter, ...)`; a null adapter is the old overload, a non-null one throws unless the host claims `SupportsVerifyFastPathsWithAdapter`). `MtpSpeculativeDecoder` takes the row-snapshot, device-argmax and device-Gumbel paths under an adapter on a host that claims it, so a rejected round restores a row snapshot instead of replaying. Claimed by the CPU and Vulkan qwen4exp hosts (the snapshots record the adapter-applied trunk's state; the Vulkan Gumbel draw runs the host forward under the adapter). The CUDA qwen4exp host has none of the three forwards (it checkpoints and replays with or without an adapter), so it is already on the same path in both cases. The Qwen3.5 dense hybrid hosts claim it too: CPU, Vulkan (row snapshots and the in-place device Gumbel draw) and CUDA (row snapshots; the register-scan fixture widths are needed, `wide` in `AdapterSpeculationChecks`). The Vulkan qwen35moe host has row snapshots but refuses MTP under an adapter altogether (`SupportsMtpWithAdapter` false), so the question does not arise there; the CPU qwen35moe and the CUDA qwen35moe/qwen4exp host have no row-snapshot forward. Inkling2 and Nemotron-H keep their own refusals (DSpark / DFlash).
+
+Tests (`Qwen4ExpMtpAdapterChecks.FastPath_UnderAdapter_IsTaken_AndMatchesReplay`, CPU and Vulkan): per forward kind, the text equals the checkpoint + replay reference (and plain adapter greedy); the fast path was taken, shown by counters (`ReplaysAvoided > 0`, `Replays == 0`, `DeviceGreedyRounds` / `DeviceGumbelRounds` > 0, the model's own adapter-forward counter > 0) while the reference arm shows replays and all fast counters at zero; and a mutant that drops the adapter inside that one forward diverges (three mutants on Vulkan, one on CPU). The unit tests build the decoder directly, with no adaptive gate, so they are deterministic by construction (the gate is the part `DOTLLM_DETERMINISTIC=1`, #2380, pins).
+
+Real model, Vulkan, same session, same process, `lorab <prompt> 96 3 plain+lora,mtp+lora,mtp,plain` (arm order reversed on odd reps, 75 s idle between prompts, `mtpAdaptive: false`, `Strix:GPU` held), 2026-12-18, decode tok/s medians:
+
+| prompt | plain | MTP | plain + adapter | MTP + adapter | MTP+adapter / plain+adapter |
+|---|---|---|---|---|---|
+| p0 | 47.7 | 64.8 | 43.2 | 52.3 | 1.21x |
+| p1 | 47.6 | 57.3 | 42.6 | 54.3 | 1.27x |
+| p2 | 47.7 | 67.3 | 42.8 | 62.3 | 1.45x |
+| p3 | 47.5 | 61.4 | 43.1 | 58.3 | 1.35x |
+
+Before: 0.79-0.95x. Now 1.21-1.45x, against 1.2-1.4x for no-adapter MTP. Ranges are tight (for example p2 62.24-62.29). Output identity vs plain + adapter: identical on p2, first difference at generated token 2 / 89 / 89 on p0 / p1 / p3 (the same first-difference tokens as before this change, and the documented Vulkan multi-row near-tie behaviour, as without an adapter). Acceptance is unchanged (p0 49 of 93 drafts, p2 56 of 78).
+
+Real hybrid model, Vulkan (Strix Halo): Ternary Bonsai 2.5 27B PQ2_0-mtp (Qwen3.5 dense hybrid, GDN + attention, embedded MTP head) with the real AtomicChat abliteration LoRA (`dotllm run prism-ml/Ternary-Bonsai-2.5-27B-GGUF --variant abliterated:atomicchat-lora -d vulkan -n 128 -t 0 --json`, `DOTLLM_DETERMINISTIC=1`, one process per run, 40 s idle between runs, arms rotated across three orderings, `Strix:GPU` held). The replay arm is the old behaviour, forced with `DOTLLM_MTP_GDN_SNAPSHOTS=0` (checkpoint + adapter replay). Decode tok/s:
+
+| arm | runs | median |
+|---|---|---|
+| plain + adapter (`--no-mtp`) | 16.6, 15.3, 18.2 | 16.6 |
+| MTP + adapter, row-snapshot fast path | 21.9, 22.6, 20.8 | 21.9 |
+| MTP + adapter, checkpoint + replay | 15.4, 15.3, 16.9 | 15.4 |
+
+Fast path 1.32x plain + adapter and 1.42x the replay path (replay alone is 0.93x plain: the loss this change removes). Drafts / accepted are 57 / 29 in all six MTP runs; all nine runs produce the same 128-token text.
+
+Output identity (greedy, vs the non-speculative arm of the same adapter state): identical on 1 of 4 prompts, first difference at generated token 2 / 89 / 89 on the others. The no-adapter MTP arm differs from plain in the same way (first difference at token 24 / 41 / 89 on three of four prompts, identical on the same prompt 2): this is the documented Vulkan multi-row near-tie behaviour (section "Vulkan: split-KV decode rows differ from verify rows"), not an adapter effect. Exact identity is gated by the CPU tests above (and by the CUDA/Vulkan suites at the fixture level).
+
+### qwen35moe under an adapter (#2291)
+
+MTP under a LoRA adapter works on the qwen35moe CPU and Vulkan hosts (the CUDA qwen35moe path has no MTP head). The adapter-applied trunk runs and the base head only proposes. On Vulkan the row-snapshot verify forward carries the adapter (`SupportsVerifyFastPathsWithAdapter`), so a rejection restores a row instead of replaying: proven by counters (0 replays, 15-16 snapshot restores vs 15-16 replays in the reference arm, identical text) with a drop-the-adapter mutant that diverges. The CPU host has no row-snapshot forward and rolls back by checkpoint + adapter replay; this host has no device argmax or Gumbel verify. No real qwen35moe model with a head exists locally, so there is no real-model A/B.
+
