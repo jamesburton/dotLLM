@@ -5,6 +5,7 @@ using DotLLM.Core.Tensors;
 using DotLLM.Models;
 using DotLLM.Models.Architectures;
 using Xunit;
+using Xunit.Abstractions;
 using Cfg = DotLLM.Tests.Unit.Models.MuseGlimmerGgufTests.Cfg;
 using W = DotLLM.Tests.Unit.Models.MuseGlimmerGgufTests.W;
 
@@ -18,11 +19,12 @@ namespace DotLLM.Tests.Unit.Models;
 public sealed class MuseGlimmerLoraTests : IDisposable
 {
     private readonly string _scratch = Path.Combine(Path.GetTempPath(), $"dotllm-muse-lora-{Guid.NewGuid():N}");
-    public MuseGlimmerLoraTests() => Directory.CreateDirectory(_scratch);
+    private readonly ITestOutputHelper _out;
+    public MuseGlimmerLoraTests(ITestOutputHelper output) { _out = output; Directory.CreateDirectory(_scratch); }
     public void Dispose() { try { Directory.Delete(_scratch, recursive: true); } catch { /* best-effort */ } }
 
-    private const double Tol = 2e-3;          // F32 runtime delta vs F32 merged weights (the CPU parity band of MuseGlimmerGgufTests)
-    private const double Separation = 5e-2;   // a dropped / misplaced adapter must be at least this far from the merged model
+    private const double Tol = 1e-4;          // F32 runtime delta vs F32 merged weights: measured 3e-6 .. 1.2e-5 (rounding of W+dW vs W.x + dW.x), the mutants sit at 5.6 .. 9.5
+    private const double Separation = 1.0;    // a dropped / misplaced adapter must be at least this far from the merged model (measured 5.6 .. 9.5, 1e5x the match)
     private static readonly int[] Prompt = MuseGlimmerGgufTests.Prompt;
     private static readonly int[] AllLayers = [0, 1, 2, 3];
 
@@ -57,13 +59,14 @@ public sealed class MuseGlimmerLoraTests : IDisposable
         var c = new Cfg(); var wts = MuseGlimmerGgufTests.BuildWeights(c);
         var f = MuseGlimmerLoraKit.MakeFactors(c, [site], AllLayers, seed: 1000 + site.Length * 7 + site[0]);
         var merged = Run(MuseGlimmerLoraKit.Merge(wts, f));
-        using (var ad = MuseGlimmerLoraKit.BuildAdapter(f, c))
-            Assert.True(Dist(Run(wts, ad), merged) < Tol, $"{site}: runtime LoRA differs from the merged-weights model");
-        // the site is observable: dropping the adapter (the base model) is far from the merged model
-        Assert.True(Dist(Run(wts), merged) > Separation, $"{site}: the fixture cannot see this site (drop-adapter mutant survives)");
-        // wrong-layer mutant: the same factors one layer over
-        using (var wrong = MuseGlimmerLoraKit.BuildAdapter(MuseGlimmerLoraKit.ShiftLayers(f, c.Layers, 1), c))
-            Assert.True(Dist(Run(wts, wrong), merged) > Separation, $"{site}: a wrong-layer adapter still matches (wrong-layer mutant survives)");
+        double match, drop, wrongLayer;
+        using (var ad = MuseGlimmerLoraKit.BuildAdapter(f, c)) match = Dist(Run(wts, ad), merged);
+        drop = Dist(Run(wts), merged);   // the site is observable: dropping the adapter (the base model) is far from the merged model
+        using (var wrong = MuseGlimmerLoraKit.BuildAdapter(MuseGlimmerLoraKit.ShiftLayers(f, c.Layers, 1), c)) wrongLayer = Dist(Run(wts, wrong), merged);   // wrong-layer mutant: the same factors one layer over
+        _out.WriteLine($"{site}: |lora - merged| = {match:E3}  drop = {drop:E3}  wrong-layer = {wrongLayer:E3}");
+        Assert.True(match < Tol, $"{site}: runtime LoRA differs from the merged-weights model");
+        Assert.True(drop > Separation, $"{site}: the fixture cannot see this site (drop-adapter mutant survives)");
+        Assert.True(wrongLayer > Separation, $"{site}: a wrong-layer adapter still matches (wrong-layer mutant survives)");
     }
 
     [Fact]
