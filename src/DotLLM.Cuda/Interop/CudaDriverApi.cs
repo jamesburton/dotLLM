@@ -206,6 +206,7 @@ internal static partial class CudaDriverApi
         if (r == 0 && CudaMemTrace.Enabled)
             CudaMemTrace.OnAlloc(devicePtr, (long)bytesize);
         if (r == 0) TestLedger?.TryAdd(devicePtr, (long)bytesize);
+        if (r == 0 && DeviceMemoryBudget.SimulatedBudgetBytes() is not null) RecordBudgetAllocation(devicePtr, (long)bytesize);
         if (r == 0 && TestPoisonAllocations)
             cuMemsetD8_v2(devicePtr, 0xFF, bytesize).ThrowOnError();   // 0xFFFF / 0xFFFFFFFF: NaN in F16 and F32
         return r;
@@ -228,7 +229,18 @@ internal static partial class CudaDriverApi
         if (CudaMemTrace.Enabled)
             CudaMemTrace.OnFree(devicePtr);
         TestLedger?.TryRemove(devicePtr, out _);
+        if (s_budgetAllocs.TryRemove(devicePtr, out var rec)) DeviceMemoryBudget.RecordDeviceAllocation(rec.Device, -rec.Bytes);
         return cuMemFreeNative(devicePtr);
+    }
+
+    // #2428: allocations recorded for DOTLLM_VRAM_BUDGET_MB ledger mode (unified-memory devices): pointer -> (device, bytes).
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<nint, (int Device, long Bytes)> s_budgetAllocs = new();
+
+    private static void RecordBudgetAllocation(nint key, long bytes)
+    {
+        if (cuCtxGetDevice(out int device) != 0 || !DeviceMemoryBudget.IsLedgerMode(device)) return;
+        s_budgetAllocs[key] = (device, bytes);
+        DeviceMemoryBudget.RecordDeviceAllocation(device, bytes);
     }
 
     // ── Virtual memory management (issue #1080) ─────────────────────
@@ -311,6 +323,7 @@ internal static partial class CudaDriverApi
         int r = cuMemCreateNative(out handle, size, prop, flags);
         if (r == 0 && CudaMemTrace.Enabled)
             CudaMemTrace.OnAlloc((nint)handle, (long)size);
+        if (r == 0 && DeviceMemoryBudget.SimulatedBudgetBytes() is not null) RecordBudgetAllocation(-(nint)handle - 1, (long)size);   // negative keys: physical handles never alias device pointers
         return r;
     }
 
@@ -321,6 +334,7 @@ internal static partial class CudaDriverApi
     {
         if (CudaMemTrace.Enabled)
             CudaMemTrace.OnFree((nint)handle);
+        if (s_budgetAllocs.TryRemove(-(nint)handle - 1, out var rec)) DeviceMemoryBudget.RecordDeviceAllocation(rec.Device, -rec.Bytes);
         return cuMemReleaseNative(handle);
     }
 

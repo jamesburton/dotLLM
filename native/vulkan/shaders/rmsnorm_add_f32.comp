@@ -1,0 +1,83 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// rmsnorm_add_f32 (#2425): the sandwich-norm tail in one pass, out = residual + rmsnorm(x) * weight. Same reduction as rmsnorm_f32_sg
+// (F32 sum of squares) and the same per-element arithmetic as the two-pass rmsnorm_f32_sg + add_f32 (the normed value is rounded to F32
+// before the add: `precise` forbids contracting the multiply into an FMA with the add), so the result is bit-identical to the two passes.
+// One workgroup per row; out may not alias x (it may alias residual: each element is read before it is written by the same invocation).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufIn     { float input_[]; };   // [rowCount * n]
+layout(set = 0, binding = 1, std430) readonly  buffer BufWeight { float weight[]; };   // [n]
+layout(set = 0, binding = 2, std430) readonly  buffer BufRes    { float residual[]; }; // [rowCount * n]
+layout(set = 0, binding = 3, std430) writeonly buffer BufOut    { float output_[]; };  // [rowCount * n]
+
+layout(push_constant) uniform PushConstants {
+    uint  n;    // row length
+    float eps;  // epsilon added under the sqrt
+} pc;
+
+// Max subgroups per workgroup at WG=256:
+//   subgroupSize=4   -> 64 partials
+//   subgroupSize=32  -> 8  partials
+//   subgroupSize=64  -> 4  partials
+// 64 slots covers every sane configuration and costs 256 bytes of shared mem.
+shared float partials[64];
+
+// Single slot used to broadcast the final rinv from subgroup 0 lane 0 to every
+// invocation. Sized to one float = 4 bytes.
+shared float rinvBroadcast;
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint threads = gl_WorkGroupSize.x;
+    uint rowBase = row * pc.n;
+
+    // 1. Per-thread partial sum of squares.
+    float sumSq = 0.0;
+    for (uint i = tid; i < pc.n; i += threads) {
+        float v = input_[rowBase + i];
+        sumSq += v * v;
+    }
+
+    // 2. Subgroup-scoped reduction: every lane in a subgroup ends up holding
+    //    the subgroup's total. No barrier required — subgroups execute in
+    //    lockstep on every modern GPU.
+    float subgroupSum = subgroupAdd(sumSq);
+
+    // 3. Lane 0 of each subgroup publishes the partial.
+    if (subgroupElect()) {
+        partials[gl_SubgroupID] = subgroupSum;
+    }
+    barrier();
+
+    // 4. Subgroup 0 loads the partials and reduces them. Any thread outside
+    //    the partial range contributes 0 so the cross-subgroup subgroupAdd
+    //    still produces the correct total.
+    //
+    //    We intentionally use subgroupAdd again (not a scalar loop on lane 0):
+    //    on RDNA3 the 4 partials reduce in a single SALU instruction sequence,
+    //    and on NVIDIA's 8-lane case it's a single shuffle-tree.
+    float totalSumSq = 0.0;
+    if (gl_SubgroupID == 0u) {
+        float x = (gl_SubgroupInvocationID < gl_NumSubgroups)
+                ? partials[gl_SubgroupInvocationID]
+                : 0.0;
+        float reduced = subgroupAdd(x);
+        if (subgroupElect()) {
+            float meanSq = reduced / float(pc.n);
+            rinvBroadcast = inversesqrt(meanSq + pc.eps);
+        }
+    }
+    barrier();
+    float rinv = rinvBroadcast;
+
+    // 5. Scale and write out — same as the reference shader.
+    for (uint i = tid; i < pc.n; i += threads) {
+        precise float normed = input_[rowBase + i] * rinv * weight[i];
+        output_[rowBase + i] = residual[rowBase + i] + normed;
+    }
+}

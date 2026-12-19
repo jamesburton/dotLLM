@@ -996,7 +996,7 @@ PRs #1103, #1122, #1125, #1126.
 | VX5 | Vulkan | shared-expert / expert-bank F32 fallbacks; legacy MLA F32 | up to ≈265 GB if they fall through | open | #1140 |
 | F374 | Vulkan | 16-bit storage / `shaderFloat16` / `shaderInt8` never enabled | — | **fixed on dev** (972d5c53, PR #1122) | #374 |
 | Q1 | Vulkan qwen4exp | shared experts widened to F16 | +0.34 GiB | open | #1145 |
-| Q2 | Vulkan qwen4exp | router BF16 → F32 | +0.117 GiB | open | #1145 |
+| Q2 | Vulkan qwen4exp | router BF16 → F32 | +0.117 GiB | **fixed (#2239)**: BF16 is the default on every device when the router is exactly BF16 (lossless; the Qwen4-35B GGUF is), read in place; Q8_0 is an opt-in (`DOTLLM_MOE_ROUTER=q8_0`, flips ~4% of expert sets), F32 an A/B toggle (section 7a) | #1145, #2239 |
 | Q3 | Vulkan qwen4exp | PLE BF16 → F32 device + host copy | +0.061 GiB device, +0.122 GiB host | open | #1145 |
 | Q4 | Vulkan qwen4exp | `hc_*_inject` BF16 → F32 | +7.5 MiB | open | #1145 |
 | Q5 | Vulkan qwen4exp | QSA KV F32 default; indexer keys F32 | K/V: **fixed by #2239 P1** (F16 default, Qwen4-35B 40 → 20 KiB/token; `q8_0` opt-in 11.25 KiB, #2254); indexer keys still F32; **TurboQuant (#2299 F1)**: `--cache-type-k/-v tq4` stores 5,200 B/token (tq8 10,320; q8_0 on this host 11,520), codes + F16 norms read in place; **decision (James, 2026-12-18, #2299): tq8 is the default on Vulkan** (0.52x the F16 bytes incl. the 640 B/token indexer; KL 0.0252 / 0.0197 vs F16 0.0229 / 0.0192, gate 0.0389; decode and pp512 within noise to 32K), F16 stays one flag away (`--cache-type f16`, `DOTLLM_VK_QWEN4EXP_KV=f16`); tq4 is gated (0.0287 / 0.0270) but opt-in | QSA-layer K/V done; indexer keys and the MTP head's own K/V (Q9) open | #1145, #2239, #2254 |
@@ -1021,6 +1021,36 @@ New issues filed by this study: #1134–#1146 (inventory), #1148–#1151 (Vulkan
 | #1151 | F16 KV for the dense Vulkan host (F32 today) |
 
 ---
+
+
+### 7a. MoE router (`ffn_gate_inp`), #2239
+
+The router is a small matrix (Qwen4-35B: 256 x 2048, 2 MiB F32 per layer) read at every MoE layer of every token. **The default is BF16 on CPU, CUDA and Vulkan, applied only when it is lossless**: the Qwen4-35B-A3B GGUF declares the router F32, but 100% of its values are exactly BF16 (the low 16 bits of every word are zero, checked on every layer), so the BF16 copy is the checkpoint's own information at 1 MiB per layer (40 MiB per decoded token across 40 layers instead of 80). A router that would round (some low bit set) keeps F32 and is reported, never silently rounded: narrowing it needs an explicit opt-in or a sign-off. The format is chosen in one place (`MoeRouterNarrowing.Resolve`) so the three devices cannot disagree; the weights are read in place (no wider copy exists on any device) and every kernel takes **F32 activations and accumulates in F32 at every row count**.
+
+`DOTLLM_MOE_ROUTER` (legacy `DOTLLM_VK_MOE_ROUTER`): unset = BF16 when lossless else F32; `f32` forces F32 (A/B); `bf16` / `f16` force that format by rounding (diagnostic); `q8_0` opts in to the Q8_0 router (needs `hidden % 32 == 0`). Hosts opted in: Qwen3.5/3.6 MoE hybrid, LFM2-MoE, qwen4exp (+ MTP heads) on all three devices, and the CPU-placed layers of the Vulkan hybrid. Generic MoE hosts (Mixtral, Qwen3-MoE, gpt-oss, OLMoE, DeepSeek, Nemotron-H) stay F32; Edge0 already stores its router BF16.
+
+| device | storage (default) | kernel | notes |
+|---|---|---|---|
+| CPU | BF16 host copy built once per layer (`MoeLayerWeights.GateBf16`, 64-byte aligned, 2 bytes/element) | `MatMul.GemmBf16` (weights widened in registers, F32 accumulate) | the host F32 router stays as the mmap view / array it already was (not duplicated) |
+| CUDA | BF16 device buffer (`CudaMoeLayerWeights.RouterQuantType = BF16`) | `moe_router_bf16_f32in`, one launch for all tokens (`blockIdx.y` = token) | no F32 device copy; build-verified here under ZLUDA, RTX 3060 filter in the PR |
+| Vulkan | BF16 device buffer (`UploadRouter`, 1.0 MiB per layer) | 1 row `MatMulBf16` GEMV, 2..8 (16 wide) `MatMulBf16Multi`, above that `matmul_bf16_tiled64` (64 x 32 register-blocked tile, the BF16 twin of the F32 router GEMM) | the first BF16 prefill GEMM was the 16 x 16 tile and cost +14% on pp512; the 64 x 32 tile restores parity |
+
+**Real-model measurements, Qwen4-35B-A3B UD-Q4_K_M, wiki-c256 (2026-12-13, Strix Radeon 8060S / Zen 5):**
+
+Vulkan KL vs the llama.cpp CPU oracle (gate 0.0389), one process per arm (`DOTLLM_MOE_ROUTER`):
+
+| arm | c256 | 8K | pp512 geometry | decode rows 1 / 3 / 5 | top-8 sets changed on identical router input, 64-row prefill / 1-row decode | router bytes per token |
+|---|---|---|---|---|---|---|
+| F32 | 0.02288 | 0.01911 | 0.01911 | 0.0206 / 0.0204 / 0.0206 | reference | 80 MiB |
+| **BF16 (default)** | 0.02288 | 0.01911 | 0.01923 | 0.0227 / 0.0191 / 0.0197 | **0 / 0** (30,720 + 10,240 sites) | 40 MiB |
+| F16 | 0.02408 | 0.01947 | 0.01947 | 0.0240 / 0.0213 / 0.0198 | 0.07% / 0 | 40 MiB |
+| Q8_0 (opt-in) | 0.02632 | 0.01850 | 0.01850 | 0.0212 / 0.0196 / 0.0205 | 3.6% / 4.2% (every change at a k/(k+1) gap below 0.032) | 21.3 MiB |
+
+Decode-row differences of about 0.002 between arms are accumulation-order noise digitised by the Q8 activations, not routing. CPU: same-input top-8 sets changed **0 of 10,240** (layer, token) sites, router logits agree to 4e-6 relative; whole-forward KL BF16 0.02178 vs F32 0.02216 (top-1 92.6% vs 93.4%). A whole-forward expert-set comparison flips 26.3% of sets on the CPU **for a lossless format**: the CPU quantises activations to Q8 in every matmul, so a 1e-7 reduction-order difference at layer 0 is digitised into different values downstream. That figure measures drift, not the router format, and is why the earlier "76.6% identical" CPU number for Q8_0 could not be compared with the Vulkan same-input flip rates; the same-input measurement is the one that isolates the format. A mutant that rounds the BF16 router to 2 mantissa bits flips 30.3% of the same-input sets on the same data (killed).
+
+Speed (Vulkan, in-process interleaved A/B on the warm real model, order reversed every pass, `Qwen4Exp35BRouterSpeedAbTests`, 25 reps, min / median ms for one 512-row forward): F32 415 / 649, BF16 418 / 652 (parity; Q8_0 413 / 640, F16 420 / 655). Before the tiled-64 BF16 GEMM, BF16 was 458 / 494 against F32 400 / 420 (+14%). 1-row decode: all formats within 1 ms of 52-55 ms. Process-per-arm `dotllm bench` runs show decode within the 40% UMA spread for every arm.
+
+Mutants (committed before mutating): CPU `ToBf16` truncating instead of rounding (killed by `ToBf16_RoundsToNearestEven_NotTruncation`; invisible to exact data, which is why that test uses inexact inputs); CPU BF16 copy built F32-wide (4 bytes/element) killed by `ResidentBytes_AreTwoPerElement...` and the Route test; exactness check removed (killed by the resolver and resident-bytes tests); router skipped (killed); CUDA kernel mutants (truncated mantissa 4.9e-2, dropped sign 1.4-1.7 vs 9e-8 for the real kernel, ZLUDA); CPU real-model 2-mantissa-bit router (30.3% flips). Cross-device: CUDA vs CPU hybrid parity 23/23 default and 17/17 under `DOTLLM_MOE_ROUTER=bf16` (ZLUDA); the RTX 3060 filter is in the PR body.
 
 ## 8. Not measured
 
