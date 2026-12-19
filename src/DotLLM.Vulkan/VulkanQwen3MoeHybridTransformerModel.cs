@@ -961,7 +961,13 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             _device.Download(logitsBuf, dest);
         }
         if (mtpCapture is not null)
-            AbsorbMtp(mtpCapture, tokenIds, positions);
+        {
+            // #2291: the head is the base head: its absorb must not see the adapter scope of an adapter-applied trunk.
+            var savedLora = _currentLora; var savedSource = _currentLoraSource;
+            _currentLora = null; _currentLoraSource = null;
+            try { AbsorbMtp(mtpCapture, tokenIds, positions); }
+            finally { _currentLora = savedLora; _currentLoraSource = savedSource; }
+        }
         return result;
     }
 

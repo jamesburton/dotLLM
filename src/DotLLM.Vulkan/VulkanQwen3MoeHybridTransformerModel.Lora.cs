@@ -37,6 +37,13 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// </remarks>
     public bool SupportsSpeculativeVerifyWithAdapter => true;
 
+    /// <inheritdoc/>
+    /// <remarks>
+    /// #2291: <c>Forward(..., adapter, mtpState)</c> records the adapter-applied trunk and captures its post-final-norm rows; the head's absorb and draft steps are the base head (it only proposes)
+    /// and run outside the adapter scope. The head is opt-in on this host (<c>DOTLLM_VK_QWEN35MOE_MTP=1</c>); the flag is moot without it. A rejected round restores the checkpoint and replays under the adapter.
+    /// </remarks>
+    public bool SupportsMtpWithAdapter => true;
+
     private VulkanLoraAdapter.FactorFormat? _loraDefaultFormat;   // read from the environment on first adapter use (a bad value must not fail a model load without an adapter)
     private VulkanLoraAdapterCache? _loraCache;
     private VulkanLoraAdapter? _currentLora;
@@ -216,12 +223,11 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         RequireAdapterAcceptable(adapter);
         // #2131: a zero scale makes every delta zero, but dispatching it still turns -0 into +0 and bypasses the fused routes; the base forward is the bit-identical answer.
         if (ZeroScaleRunsBase && LoraScale.IsZero(adapter)) return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState);
-        if (mtpState is not null)
-            throw new LoraNotSupportedException("VulkanQwen3MoeHybridTransformerModel: the MTP/DFlash verify forwards do not apply a LoRA adapter; run the request without MTP.");
         if (tokenIds.Length == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
 
+        // #2291: with an MTP state the adapter-applied trunk runs and the hidden rows are captured; the head's absorb (the base head) runs outside the adapter scope.
         LoraBegin(adapter, tokenIds.Length);
-        try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState: null); }
+        try { return Forward(tokenIds, positions, deviceId, kvCache, gdnState, mtpState); }
         finally { LoraEnd(); }
     }
 

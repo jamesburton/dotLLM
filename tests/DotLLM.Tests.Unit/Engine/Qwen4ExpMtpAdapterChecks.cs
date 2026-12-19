@@ -40,7 +40,10 @@ internal static class Qwen4ExpMtpAdapterChecks
     public delegate LoadedQ4eMtp Loader(string dir, string tag);
 
     /// <summary>The adapter every arm uses: all sites of the tiny fixture, strong enough to change greedy decoding.</summary>
-    public static LoraAdapter Adapter(ModelConfig config) => SyntheticLoraAdapters.Qwen4Exp(config, "q4e-mtp-style", seed: 7);
+    public static LoraAdapter Adapter(ModelConfig config)
+        => config.Architecture == Architecture.Qwen3MoeHybrid
+            ? SyntheticLoraAdapters.Qwen35MoeFromConfig(config, "q35moe-mtp-style", seed: 7)   // #2291: the same checks run on the qwen35moe hosts
+            : SyntheticLoraAdapters.Qwen4Exp(config, "q4e-mtp-style", seed: 7);
 
     private static InferenceOptions Opts(int max = 32) => new() { Temperature = 0f, RepetitionPenalty = 1f, MaxTokens = max };
 
@@ -63,7 +66,7 @@ internal static class Qwen4ExpMtpAdapterChecks
         using var adapter = Adapter(a.Config);
         Assert.True(a.Model.SupportsMtp, "the fixture's head did not attach");
         int vocab = a.Config.VocabSize;
-        int[] tokens = [11, 5, 33, 7, 2, 9, 4];
+        int[] tokens = new[] { 11, 5, 33, 7, 2, 9, 4 }.Select(t => t % vocab).ToArray();
         int[] positions = Enumerable.Range(0, tokens.Length).ToArray();
 
         using var mtp = a.Model.CreateMtpState(64)!;
