@@ -1318,8 +1318,11 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                 // Fallback when the cache reported no bytes: the shared estimate, rings included (#2440), not slots x context x row.
                 var geom = DotLLM.Core.Attention.KvGeometry.FromConfig(config, model.SupportsCompactSlidingKv);
                 int elem = model is DotLLM.Cuda.CudaTransformerModel ? sizeof(ushort) : sizeof(float);
+                // An unchunked prompt regrows every ring to the prompt length (CPU: preferred chunk 0), which the peak includes.
+                int append = settings.PrefillChunkSize > 0 ? Math.Min(settings.PrefillChunkSize, promptLen)
+                    : model.PreferredPrefillChunkTokens > 0 ? Math.Min(model.PreferredPrefillChunkTokens, promptLen) : promptLen;
                 kvCacheBytes = DotLLM.Core.Attention.KvMemoryEstimate.Estimate(geom, cacheSize,
-                    DotLLM.Core.Attention.KvLayouts.Dense(geom, elem), DotLLM.Core.Attention.KvMoveScratch.None).SteadyBytes;
+                    DotLLM.Core.Attention.KvLayouts.Dense(geom, elem), DotLLM.Core.Attention.KvMoveScratch.None, appendRows: append).PeakBytes;
             }
             // R4-interleaved buffers are a second, committed copy of the weights held alongside
             // the mapped file — counting only the mapping understates the footprint by ~2x.

@@ -1,3 +1,4 @@
+using DotLLM.Core.Configuration;
 using System.Numerics.Tensors;
 using System.Runtime.InteropServices;
 using DotLLM.Core.Attention;
@@ -817,19 +818,43 @@ public sealed class VulkanKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCac
     {
         if (GrowthAdmissionOverride is { } admit) return admit(device, bytes);
         if (string.Equals(Environment.GetEnvironmentVariable("DOTLLM_VK_ALLOW_OVERCOMMIT"), "1", StringComparison.Ordinal)) return true;
+        return GrowthFreeBytes(device) is long free && bytes <= free;   // no reading, no growth: the caller falls back to a miss
+    }
+
+    /// <summary>
+    /// Device bytes a growth may still take: what the device can hold resident (UMA: capped at the OS limit), minus what this process and other
+    /// processes already hold there (as the MTP-head attach, #880). <see langword="null"/> when there is no reading.
+    /// </summary>
+    internal static long? GrowthFreeBytes(VulkanDevice device)
+    {
         try
         {
-            // As the MTP-head attach (#880): what the device can hold resident (UMA: capped at the OS limit), minus what this process and
-            // other processes already hold there.
             long usable = VulkanMemoryCapacity.UsableCapacityBytes(device.ResidentCapacityBytes(),
                 GC.GetGCMemoryInfo().TotalAvailableMemoryBytes, device.PhysicalDeviceTypeValue);
             long others = device.ReadOtherProcessPressure()?.OtherBytes ?? 0;
-            return bytes <= usable - device.ResidentLiveBytes() - others;
+            return usable - device.ResidentLiveBytes() - others;
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            return false;   // no reading, no growth: the caller falls back to a miss
+            return null;
         }
+    }
+
+    /// <summary>
+    /// Admits the ring growth <see cref="EnsureWindowCapacity"/> is about to make (#2440): the growth of every windowed layer in the forward, plus
+    /// the one new buffer alive beside its old one. Refused with the CUDA wording (<see cref="DeviceMemoryBudget.DescribeRefusal"/>) instead of letting
+    /// the driver spill into shared memory, which on this UMA host has cost the GPU. Pure arithmetic over the planned sizes, so tests drive it.
+    /// </summary>
+    /// <param name="device">The device.</param>
+    /// <param name="growthBytes">Sum over the grown buffers of new size minus old size.</param>
+    /// <param name="largestNewBufferBytes">The biggest single new buffer.</param>
+    /// <exception cref="DeviceMemoryAdmissionException">The growth does not fit.</exception>
+    internal static void AdmitRingGrowth(VulkanDevice device, long growthBytes, long largestNewBufferBytes)
+    {
+        long required = Math.Max(0, growthBytes) + largestNewBufferBytes;
+        if (AdmitGrowth(device, required)) return;
+        long free = GrowthFreeBytes(device) ?? 0;
+        throw new DeviceMemoryAdmissionException(DeviceMemoryBudget.DescribeRefusal("KV ring regrow", required, free, 0), required, free, 0);
     }
 
     /// <summary>
@@ -846,6 +871,31 @@ public sealed class VulkanKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCac
         int minPos = int.MaxValue;
         foreach (int p in positions) minPos = Math.Min(minPos, p);
         bool resized = false;
+
+        // Admit the whole growth before any buffer is replaced (TryPlan does not mutate): a refusal leaves the cache as it was.
+        long growth = 0, largestNew = 0;
+        for (int l = 0; l < _numLayers; l++)
+        {
+            if (!_rows.TryPlan(l, minPos, maxPos, _currentLength, out var pm) || !pm.Resize) continue;
+            void Add(VulkanDevice.Buffer old, long rowBytes, long extra = 0, bool round4 = false)
+            {
+                long size = pm.Capacity * rowBytes + extra;
+                if (round4) size = (size + 3) / 4 * 4;
+                growth += size - old.Size;
+                largestNew = Math.Max(largestNew, size);
+            }
+            if (_storage == VulkanKvStorage.Tq)
+            {
+                Add(_keys[l], TqRowBytes(codeSide: true), 4); Add(_values[l], TqRowBytes(codeSide: true), 4);
+                Add(_keyNorms![l], TqRowBytes(codeSide: false), 0, true); Add(_valueNorms![l], TqRowBytes(codeSide: false), 0, true);
+            }
+            else
+            {
+                Add(_keys[l], _storage.KeyRowBytes(_kvStride[l])); Add(_values[l], _storage.ValueRowBytes(_kvStride[l]));
+            }
+        }
+        if (largestNew > 0) AdmitRingGrowth(_device, growth, largestNew);
+
         for (int l = 0; l < _numLayers; l++)
         {
             if (!_rows.TryPlan(l, minPos, maxPos, _currentLength, out var m) || !m.Resize) continue;
