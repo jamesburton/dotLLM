@@ -32,10 +32,10 @@ public sealed class CudaMuseGlimmerParityTests : IDisposable
         try { Directory.Delete(_scratch, recursive: true); } catch { /* best-effort */ }
     }
 
-    // CUDA is an F16 forward (weights upload as F16, F16 activations) against a double reference; the CPU test's F32 band is 2e-3.
-    private const double Tol = 3e-2;
-    // An observable mutant must leave the band by this much (the CPU fixture separates every ablation by > 5e-2 in F32).
-    private const double Separation = 5e-2;
+    // CUDA is an F16 forward (weights upload as F16, F16 activations; measured 3.4e-2 / 4.8e-2 with F32 residual) against a double reference; the CPU test band is 2e-3.
+    private const double Tol = 1e-1;
+    // Measured mutant distances are 3.0 to 9.9, i.e. 30x the F16 noise; require > 1.0.
+    private const double Separation = 1.0;
 
     private static void ResetMutants()
     {
