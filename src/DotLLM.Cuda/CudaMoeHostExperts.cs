@@ -181,6 +181,12 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
             stream).ThrowOnError();
     }
 
+    /// <summary>#2292: prefetch the next CPU-expert layer's first experts at the end of this one (qwen4exp prefill). <c>DOTLLM_CUDA_CPU_MOE_PREFETCH=0</c> turns it off (A/B).</summary>
+    internal static bool PrefetchEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_CUDA_CPU_MOE_PREFETCH") != "0";
+
+    /// <summary>Rows a forward needs before the prefetch pays: at fewer, most experts of a layer have no rows and the copies would be wasted link time (prefetch waste).</summary>
+    internal static int PrefetchMinRows { get; set; } = 256;
+
     /// <summary>
     /// Runs the CPU leg of a split layer (#2292) concurrently with the host's GPU wave submission; <c>DOTLLM_CUDA_CPU_MOE_OVERLAP=0</c> keeps
     /// the serial order (waves submitted, then the CPU leg) for A/B. The CPU and GPU expert sets are disjoint and joined by one add after both,
