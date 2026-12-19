@@ -381,6 +381,13 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     // (attn_gate GEMV on the normed block input, multiplied into the attention output before attn_output), post-attention / post-FFN sandwich norms with
     // epsilon 1e-8 ahead of the residual adds, NoPE on the global layers, and logits scaled by logit_scale BEFORE the soft-cap.
     private readonly bool _isMuse;
+
+    /// <summary>
+    /// A Muse model's prompt is prefilled in forwards of at most the rows a sliding-window ring takes without growing (#2440,
+    /// <see cref="Core.Attention.SlidingWindowRows.MaxAppendWithoutGrowth"/>, 2111 rows at W = 2048). One pass over a long prompt would regrow every windowed layer
+    /// to the prompt length in the same forward (39 layers for Muse Glimmer), a device allocation no admission had sized. 0 for every other model.
+    /// </summary>
+    public int PreferredPrefillChunkTokens => _isMuse ? Core.Attention.SlidingWindowRows.MaxAppendWithoutGrowth(Core.Attention.KvGeometry.FromConfig(Config, compactSlidingWindows: true)) : 0;
     private readonly float _museLogitScale;
     private readonly float _museFinalSoftcap;
 
@@ -5965,7 +5972,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             g3PlaneMaxBytes: G3PlaneChargeBytes(g3Serves && _g3Attention.MayRun, prefillChunkTokens, Config.NumAttentionHeads),
             perTokenBytes: DenseContextBytesPerToken(denseGeometry, kv, _state.ActivationBytesPerToken, chunked, Config.HeadDim),
             NativeMaxSequenceLength,
-            kvFixedBytes: DenseContextKvFixedBytes(denseGeometry, kv, prefillChunkTokens));
+            kvFixedBytes: DenseContextKvFixedBytes(denseGeometry, kv, prefillChunkTokens > 0 ? prefillChunkTokens : PreferredPrefillChunkTokens));
     }
 
     /// <summary>

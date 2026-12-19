@@ -96,6 +96,34 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
             config.Architecture == Architecture.Qwen4Exp && Q4eKvQ8For(options.KvRequest));
 
     /// <summary>
+    /// Device bytes kept free by the placement (#2357): the reserve (default 512 MiB), the K/V cache of the served context and, for qwen4exp, <paramref name="floorScratchBytes"/>
+    /// (<see cref="Q4FloorScratchBytes"/>), the scratch of the smallest prefill chunk. Without that last term a card the weights nearly fill was planned with no CPU-expert layers,
+    /// loaded, and then threw <see cref="DeviceMemoryAdmissionException"/> at the chunk floor in the middle of the first long prefill.
+    /// </summary>
+    internal static long PlannerReserveBytes(MoeOffloadOptions options, long kvBytes, long floorScratchBytes)
+        => (options.ReserveMib ?? 512) * 1048576L + kvBytes + floorScratchBytes;
+
+    /// <summary>
+    /// What a qwen4exp forward at the chunk floor (128 rows) allocates beyond the weights and the K/V cache, estimated from the file (#2357, sized after the shared stage arena of #2349):
+    /// the row scratch (at most <c>175 KiB</c> per row at hidden 2048, the bound <c>CudaQwen4ExpScratchBytesTests</c> pins from the live allocations; scaled by hidden size) for 128 rows, plus the
+    /// F16 weight-dequant scratch of the widest non-routed projection of the file (2 bytes per element; 32 MiB on the 35B), plus a stated margin of 25 % and 32 MiB for the
+    /// streaming rings' CPU-leg staging, the one-row LM head and the indexer pools. <c>CudaQwen4ExpLoadProofTests</c> compares it with the live allocations at 128 rows. The load then
+    /// proves the floor by allocating it (<see cref="ProveMinimumForward"/>), so an under-estimate is a clear refusal at load, never a failure mid-prefill.
+    /// </summary>
+    internal static long Q4FloorScratchBytes(GgufFile gguf, ModelConfig config)
+    {
+        long rowBytes = Q4AutoChunkFloor * (175L * 1024 * config.HiddenSize / 2048);
+        long dequantElems = 0;
+        foreach (var t in gguf.Tensors)
+        {
+            string n = t.Name;
+            if (!n.StartsWith("blk.", StringComparison.Ordinal) || n.Contains("_exps.", StringComparison.Ordinal) || n.Contains("ffn_gate_inp.", StringComparison.Ordinal) || t.Shape.Rank != 2) continue;
+            dequantElems = Math.Max(dequantElems, t.Shape.ElementCount);
+        }
+        return (rowBytes + dequantElems * sizeof(ushort)) * 5 / 4 + (32L << 20);
+    }
+
+    /// <summary>
     /// Decides the CPU-expert layers before any upload (#2184). Explicit <c>--cpu-moe</c> / <c>--n-cpu-moe</c> win; <c>auto</c> keeps the fewest leading
     /// layers' experts on the CPU that bring the device weights plus the reserve (default 512 MiB) plus an F16 KV cache for the served context (default
     /// 4096 tokens, attention layers only) under the free device memory, and leaves room for the GPU leg's expert ring once any layer is on the CPU.
@@ -107,7 +135,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         CudaDriverApi.cuMemGetInfo_v2(out nuint free, out _).ThrowOnError();
         int ctx = Math.Min(options.ContextTokens ?? 4096, config.MaxSequenceLength);
         long kvBytes = PlannerKvBytes(config, attentionLayers, ctx, options);
-        long reserve = (options.ReserveMib ?? 512) * 1048576L + kvBytes;
+        long reserve = PlannerReserveBytes(options, kvBytes, qwen4Exp ? Q4FloorScratchBytes(gguf, config) : 0);
         long ringBytes = CudaTransformerModel.StreamCpuExperts && config.Moe is { NumExperts: > 0 } moe
             ? CudaMoeExpertStream.RingBytes(routed.Max() / moe.NumExperts) * DistinctMoeLayouts(gguf.TensorsByName, config.NumLayers)
             : 0;

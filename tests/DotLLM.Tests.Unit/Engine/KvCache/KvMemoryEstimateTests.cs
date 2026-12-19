@@ -101,9 +101,11 @@ public sealed class KvMemoryEstimateTests
         var chunked = KvMemoryEstimate.Estimate(geom, 9000, layout, KvMoveScratch.None, appendRows: 2048);   // a prefill chunk far past the ring
         Assert.Equal(0, none.ResizePeakExtraBytes);
         Assert.Equal(none.SteadyBytes, chunked.SteadyBytes);   // steady state is the same ring
-        // The regrown ring holds the whole chunk plus the kept window; the old buffer is still alive while it is filled.
+        // Every windowed layer regrows to the chunk plus the kept window in the same forward; one more buffer (old beside new) is alive on top.
         long grownRows = 2048 + (Window - 1 + SlidingWindowRows.Margin);
-        Assert.Equal(grownRows * layout.RowBytes(0), chunked.ResizePeakExtraBytes);
+        long capRows = new SlidingWindowRows(geom, 9000).CapacityOf(0);
+        int windowed = Enumerable.Range(0, Layers).Count(l => geom.SlidingWindowOf(l) > 0);
+        Assert.Equal(windowed * (grownRows - capRows) * layout.RowBytes(0) + grownRows * layout.RowBytes(0), chunked.ResizePeakExtraBytes);
         Assert.Equal(chunked.ResidentBytes + chunked.ResizePeakExtraBytes, chunked.PeakBytes);
     }
 
@@ -163,5 +165,103 @@ public sealed class KvMemoryEstimateTests
         // ...and what it admits really fits: the exact peak at that context stays inside the budget.
         long exact = KvMemoryEstimate.Estimate(geom, fit.MaxContext, KvLayouts.Dense(geom, sizeof(ushort)), KvMoveScratch.Transient, appendRows: 512).PeakBytes;
         Assert.True(exact <= free, $"admitted {fit.MaxContext} tokens needing {exact} of {free}");
+    }
+
+    // Plays every layer of the cache through SlidingWindowRows.TryPlan for a stream of appends and returns the most bytes ever alive:
+    // every layer's current buffer, plus the NEW buffer while a layer regrows (old and new at once), plus the compaction scratch.
+    private static long SimulatedPeak(KvGeometry geom, int maxSeqLen, bool growOnly, int align, int[] appends, KvLayout layout, KvMoveScratch scratch)
+    {
+        var rows = new SlidingWindowRows(geom, maxSeqLen, growOnly, align);
+        long Live()
+        {
+            long b = layout.FixedBytes;
+            for (int l = 0; l < geom.LayerCount; l++) b += layout.LayerBytes(l, rows.CapacityOf(l));
+            return b;
+        }
+        long persistent = 0;
+        if (scratch == KvMoveScratch.Persistent)
+            for (int l = 0; l < geom.LayerCount; l++) persistent = Math.Max(persistent, rows.MaxKeptRows(l) * layout.RowBytes(l));
+        long peak = Live() + persistent;
+        int length = 0;
+        foreach (int a in appends)
+        {
+            for (int l = 0; l < geom.LayerCount; l++)
+            {
+                if (!rows.TryPlan(l, length, length + a - 1, length, out var m)) continue;
+                long during = Live() + persistent;
+                if (m.Resize) during += layout.LayerBytes(l, m.Capacity);                          // old and new buffer alive together
+                else if (scratch == KvMoveScratch.Transient && m.Shift < m.Keep) during += m.Keep * layout.RowBytes(l);   // overlapping move stages
+                peak = Math.Max(peak, during);
+                rows.Commit(l, m);
+                peak = Math.Max(peak, Live() + persistent);
+            }
+            length += a;
+        }
+        return peak;
+    }
+
+    [Theory]
+    [InlineData(KvMoveScratch.Persistent, 256, true)]    // Vulkan: grow-only, tile-aligned
+    [InlineData(KvMoveScratch.Transient, 1, false)]      // CUDA: rings shrink back at the next compaction
+    [InlineData(KvMoveScratch.None, 1, false)]           // CPU
+    public void Estimate_IsAtLeastTheSimulatedPeak_OfEveryLayerRegrowingInOneForward(KvMoveScratch scratch, int align, bool growOnly)
+    {
+        var geom = Pattern();
+        var layout = KvLayouts.Dense(geom, sizeof(ushort));
+        const int max = 60_000;
+        int[][] streams =
+        [
+            [8, 64, 1, 1, 1, 1],                      // small appends only
+            [4, 3000, 1, 1, 8, 3000, 1],              // one 3000-row append (past the ring's free part) amid decode
+            [5000, 1, 1, 1],                          // whole short prompt, then decode
+            [45_000, 1, 1, 1],                        // whole long prompt in one forward
+        ];
+        foreach (int[] appends in streams)
+        {
+            long sim = SimulatedPeak(geom, max, growOnly, align, appends, layout, scratch);
+            long est = KvMemoryEstimate.Estimate(geom, max, layout, scratch, align, growOnly, appendRows: appends.Max()).PeakBytes;
+            Assert.True(est >= sim, $"[{string.Join(",", appends)}] estimate {est} < simulated peak {sim}");
+        }
+    }
+
+    [Fact]
+    public void Estimate_ChargesTheGrowthOfAllWindowedLayers_NotOneRing()
+    {
+        var geom = Pattern();
+        var layout = KvLayouts.Dense(geom, sizeof(ushort));
+        var none = KvMemoryEstimate.Estimate(geom, 60_000, layout, KvMoveScratch.None);
+        var big = KvMemoryEstimate.Estimate(geom, 60_000, layout, KvMoveScratch.None, appendRows: 3000);
+        int windowed = Enumerable.Range(0, Layers).Count(l => geom.SlidingWindowOf(l) > 0);
+        long grownRows = 3000 + (Window - 1 + SlidingWindowRows.Margin);
+        long capRows = new SlidingWindowRows(geom, 60_000).CapacityOf(0);
+        long expectedSum = windowed * (grownRows - capRows) * layout.RowBytes(0);
+        Assert.True(big.ResizePeakExtraBytes >= expectedSum, $"{big.ResizePeakExtraBytes} < {expectedSum}");
+        Assert.Equal(0, none.ResizePeakExtraBytes);
+    }
+
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(256, true)]
+    public void AnAppendOfMaxAppendWithoutGrowth_NeverRegrowsARing_AndOneMoreDoes(int align, bool growOnly)
+    {
+        var geom = Pattern();
+        int bound = SlidingWindowRows.MaxAppendWithoutGrowth(geom);
+        Assert.Equal(Window - 1 + SlidingWindowRows.Margin, bound);
+        long Resizes(int append)
+        {
+            var rows = new SlidingWindowRows(geom, 60_000, growOnly, align);
+            int length = 0, resizes = 0;
+            for (int step = 0; step < 12; step++)
+            {
+                for (int l = 0; l < Layers; l++)
+                    if (rows.TryPlan(l, length, length + append - 1, length, out var m)) { if (m.Resize) resizes++; rows.Commit(l, m); }
+                length += append;
+            }
+            return resizes;
+        }
+        Assert.Equal(0, Resizes(bound));
+        Assert.True(Resizes(bound + 1 + align) > 0);
+        // ...and then the estimate at that append size charges no growth, so the admission it feeds is exact.
+        Assert.Equal(0, KvMemoryEstimate.Estimate(geom, 60_000, KvLayouts.Dense(geom, 2), KvMoveScratch.None, align, growOnly, appendRows: bound).ResizePeakExtraBytes);
     }
 }

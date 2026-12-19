@@ -222,6 +222,45 @@ public sealed class VulkanKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCac
     /// <param name="invSqrtD">The codec's exact 1/sqrt(headDim).</param>
     public VulkanKvCache(VulkanDevice device, int numLayers, int maxSeqLen, TurboQuantLayout layout,
         ReadOnlySpan<float> centroids, ReadOnlySpan<float> signsK, ReadOnlySpan<float> signsV, float invSqrtD)
+        : this(device, numLayers, maxSeqLen, layout, centroids, signsK, signsV, invSqrtD, rows: null)
+    {
+    }
+
+    /// <summary>
+    /// As the uniform TurboQuant constructor, for a <paramref name="geometry"/> with sliding windows: those layers keep a compact ring of
+    /// CODES and NORMS (the same <see cref="SlidingWindowRows"/> arithmetic as every other compact cache, issue #2430), so a window-W layer
+    /// holds about <c>2 x (W - 1 + 64)</c> rows of <c>numKvHeads x (4 x CodeUintsPerVec + NormBytes)</c> bytes instead of the whole context.
+    /// The rows stay quantized: attention reads the codes in place, nothing wider is stored. Layers without a window, or a geometry
+    /// without windows, behave exactly as in the uniform constructor.
+    /// </summary>
+    /// <param name="device">The device.</param>
+    /// <param name="geometry">Per-layer KV geometry (layer count, sliding windows); its strides must match <paramref name="layout"/>.</param>
+    /// <param name="maxSeqLen">Positions per full-length layer.</param>
+    /// <param name="layout">Code and norm layout.</param>
+    /// <param name="centroids">The <c>2^mseBits</c> centroids, already scaled by 1/sqrt(d).</param>
+    /// <param name="signsK">K rotation signs.</param>
+    /// <param name="signsV">V rotation signs.</param>
+    /// <param name="invSqrtD">The codec's exact 1/sqrt(headDim).</param>
+    public VulkanKvCache(VulkanDevice device, KvGeometry geometry, int maxSeqLen, TurboQuantLayout layout,
+        ReadOnlySpan<float> centroids, ReadOnlySpan<float> signsK, ReadOnlySpan<float> signsV, float invSqrtD)
+        : this(device, geometry.LayerCount, maxSeqLen, layout, centroids, signsK, signsV, invSqrtD, TqRows(geometry, maxSeqLen, layout))
+    {
+    }
+
+    private static SlidingWindowRows? TqRows(KvGeometry geometry, int maxSeqLen, TurboQuantLayout layout)
+    {
+        for (int l = 0; l < geometry.LayerCount; l++)
+            if (geometry.KvStrideOf(l) != layout.NumKvHeads * layout.HeadDim)
+                throw new ArgumentException($"Layer {l}'s KV stride {geometry.KvStrideOf(l)} does not match the TurboQuant layout ({layout.NumKvHeads} x {layout.HeadDim}).", nameof(geometry));
+        if (!geometry.HasSlidingWindows) return null;
+        // vkCmdCopyBuffer offsets must be 4-aligned: a ring move shifts whole rows, so a row of norms must be whole words.
+        if (((long)layout.NumKvHeads * layout.NormBytes & 3) != 0)
+            throw new NotSupportedException($"A compact TurboQuant ring needs whole-word norm rows (numKvHeads x NormBytes % 4 == 0); got {layout.NumKvHeads} x {layout.NormBytes}.");
+        return new SlidingWindowRows(geometry, maxSeqLen, growOnly: true, baseAlignment: KvTileRows);
+    }
+
+    private VulkanKvCache(VulkanDevice device, int numLayers, int maxSeqLen, TurboQuantLayout layout,
+        ReadOnlySpan<float> centroids, ReadOnlySpan<float> signsK, ReadOnlySpan<float> signsV, float invSqrtD, SlidingWindowRows? rows)
     {
         ArgumentNullException.ThrowIfNull(device);
         if (numLayers <= 0) throw new ArgumentOutOfRangeException(nameof(numLayers));
@@ -241,20 +280,29 @@ public sealed class VulkanKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCac
         _elemBytes = 0;   // no element size: the host-staged element paths refuse TurboQuant
         _tqLayout = layout;
         _tqInvSqrtD = invSqrtD;
+        _rows = rows;
         _keys = new VulkanDevice.Buffer[numLayers];
         _values = new VulkanDevice.Buffer[numLayers];
         _keyNorms = new VulkanDevice.Buffer[numLayers];
         _valueNorms = new VulkanDevice.Buffer[numLayers];
-        long codeBytes = layout.CodeBytesPerLayer(maxSeqLen);   // includes the guard word of the straddle read
-        long normBytes = Kernels.TqKvTwin.NormBufferBytes((long)maxSeqLen * layout.NumKvHeads, layout.Norm);
         try
         {
             for (int i = 0; i < numLayers; i++)
             {
+                int cap = rows?.CapacityOf(i) ?? maxSeqLen;   // a windowed layer holds its ring, not the context
+                long codeBytes = layout.CodeBytesPerLayer(cap);   // includes the guard word of the straddle read
+                long normBytes = Kernels.TqKvTwin.NormBufferBytes((long)cap * layout.NumKvHeads, layout.Norm);
                 _keys[i] = device.AllocateDeviceLocal(codeBytes);
                 _values[i] = device.AllocateDeviceLocal(codeBytes);
                 _keyNorms[i] = device.AllocateDeviceLocal(normBytes);
                 _valueNorms[i] = device.AllocateDeviceLocal(normBytes);
+            }
+            if (rows is not null)
+            {
+                // K codes, V codes, K norms and V norms of the largest possible compaction stage side by side.
+                long perRow = TqRowBytes(codeSide: true) * 2 + TqRowBytes(codeSide: false) * 2, scratch = 0;
+                for (int i = 0; i < numLayers; i++) scratch = Math.Max(scratch, rows.MaxKeptRows(i) * perRow);
+                _moveScratch = device.AllocateDeviceLocal(scratch);
             }
             _tqCentroids = device.Allocate((long)centroids.Length * sizeof(float));
             _tqSignsK = device.Allocate((long)layout.HeadDim * sizeof(float));
@@ -270,6 +318,10 @@ public sealed class VulkanKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCac
             throw;
         }
     }
+
+    /// <summary>Bytes of one cached position on one side: the packed codes (<paramref name="codeSide"/>) or the norms of all KV heads.</summary>
+    private long TqRowBytes(bool codeSide)
+        => codeSide ? (long)_tqLayout.NumKvHeads * _tqLayout.CodeUintsPerVec * sizeof(uint) : (long)_tqLayout.NumKvHeads * _tqLayout.NormBytes;
 
     /// <summary>The TurboQuant layout of a <see cref="VulkanKvStorage.Tq"/> cache (issue #1892); null for every other storage.</summary>
     public TurboQuantLayout? TurboQuantLayout => _storage == VulkanKvStorage.Tq ? _tqLayout : null;
@@ -454,10 +506,17 @@ public sealed class VulkanKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCac
                 throw new NotSupportedException(
                     "A TurboQuant KV cache is written at contiguous positions only; the row-scatter writer (selective recompute, chunk-KV reuse) is step 4 of #1887.");
             var l = _tqLayout;
+            // Compact sliding-window slot (#2430): compact the codes and norms on the device first, then encode at row = position - base.
+            int tqRowBase = 0;
+            if (_rows is not null && _rows.IsWindowed(layerIndex))
+            {
+                RecordWindowMoveTq(cmdBuf, layerIndex, positions[0], tqMax);
+                tqRowBase = _rows.BaseOf(layerIndex);
+            }
             tqWriter.Record(cmdBuf, kDev, _tqCentroids!, _tqSignsK!, _keys[layerIndex], _keyNorms![layerIndex],
-                seqLen, l.HeadDim, l.NumKvHeads, l.MseBits, l.CodeUintsPerVec, positions[0], _tqInvSqrtD, l.Norm);
+                seqLen, l.HeadDim, l.NumKvHeads, l.MseBits, l.CodeUintsPerVec, positions[0] - tqRowBase, _tqInvSqrtD, l.Norm);
             tqWriter.Record(cmdBuf, vDev, _tqCentroids!, _tqSignsV!, _values[layerIndex], _valueNorms![layerIndex],
-                seqLen, l.HeadDim, l.NumKvHeads, l.MseBits, l.CodeUintsPerVec, positions[0], _tqInvSqrtD, l.Norm);
+                seqLen, l.HeadDim, l.NumKvHeads, l.MseBits, l.CodeUintsPerVec, positions[0] - tqRowBase, _tqInvSqrtD, l.Norm);
             if (tqMax + 1 > _currentLength) _currentLength = tqMax + 1;
             return;
         }
@@ -790,6 +849,16 @@ public sealed class VulkanKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCac
         for (int l = 0; l < _numLayers; l++)
         {
             if (!_rows.TryPlan(l, minPos, maxPos, _currentLength, out var m) || !m.Resize) continue;
+            if (_storage == VulkanKvStorage.Tq)
+            {
+                _keys[l] = Regrow(_keys[l], m, TqRowBytes(codeSide: true), extraBytes: 4);   // + the guard word of the straddle read
+                _values[l] = Regrow(_values[l], m, TqRowBytes(codeSide: true), extraBytes: 4);
+                _keyNorms![l] = Regrow(_keyNorms[l], m, TqRowBytes(codeSide: false), roundTo4: true);
+                _valueNorms![l] = Regrow(_valueNorms![l], m, TqRowBytes(codeSide: false), roundTo4: true);
+                _rows.Commit(l, m);
+                resized = true;
+                continue;
+            }
             _keys[l] = Regrow(_keys[l], m, _storage.KeyRowBytes(_kvStride[l]));
             _values[l] = Regrow(_values[l], m, _storage.ValueRowBytes(_kvStride[l]));
             _rows.Commit(l, m);
@@ -797,9 +866,11 @@ public sealed class VulkanKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCac
         }
         return resized;
 
-        VulkanDevice.Buffer Regrow(VulkanDevice.Buffer old, WindowMove m, long rowBytes)
+        VulkanDevice.Buffer Regrow(VulkanDevice.Buffer old, WindowMove m, long rowBytes, long extraBytes = 0, bool roundTo4 = false)
         {
-            var grown = _device.AllocateDeviceLocal(m.Capacity * rowBytes);
+            long size = m.Capacity * rowBytes + extraBytes;
+            if (roundTo4) size = (size + 3) / 4 * 4;
+            var grown = _device.AllocateDeviceLocal(size);
             if (m.Keep > 0)
                 _device.CopyBufferRangeSynchronous(old, grown, (ulong)(m.Shift * rowBytes), 0, (ulong)(m.Keep * rowBytes));
             old.Dispose();
@@ -836,6 +907,74 @@ public sealed class VulkanKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCac
                 LegacyBarrier(cmdBuf);
                 CopyRange(cmdBuf, s, k, 0, 0, bytesK, first: false);
                 CopyRange(cmdBuf, s, v, bytesK, 0, bytesV, first: false);
+            }
+
+            LegacyBarrier(cmdBuf);
+        }
+
+        _rows.Commit(layer, m);
+    }
+
+    /// <summary>One buffer-to-buffer copy of a TurboQuant ring move: buffer 0 K codes, 1 V codes, 2 K norms, 3 V norms.</summary>
+    internal readonly record struct TqMoveCopy(int Buffer, ulong SrcOffset, ulong DstOffset, ulong Bytes);
+
+    /// <summary>The copies of one TurboQuant ring compaction; <see cref="ToScratch"/> is the whole move when not <see cref="Staged"/>.</summary>
+    internal readonly record struct TqMovePlan(bool Staged, TqMoveCopy[] ToScratch, TqMoveCopy[] FromScratch);
+
+    /// <summary>
+    /// Plans the compaction of a TurboQuant slot (#2430), pure arithmetic: the kept rows of the four buffers move to row 0, each at its own row
+    /// width. When source and destination do not overlap (<c>Shift &gt;= Keep</c>) every buffer is copied in place; otherwise all four are staged
+    /// through the scratch side by side (K codes, V codes, K norms, V norms) and copied back, because <c>vkCmdCopyBuffer</c> forbids overlap.
+    /// </summary>
+    internal static TqMovePlan PlanTqMove(WindowMove m, ulong codeRowBytes, ulong normRowBytes)
+    {
+        ulong[] row = [codeRowBytes, codeRowBytes, normRowBytes, normRowBytes];
+        var first = new TqMoveCopy[4];
+        if (m.Shift >= m.Keep)
+        {
+            for (int i = 0; i < 4; i++) first[i] = new(i, (ulong)m.Shift * row[i], 0, (ulong)m.Keep * row[i]);
+            return new(false, first, []);
+        }
+
+        var back = new TqMoveCopy[4];
+        ulong at = 0;
+        for (int i = 0; i < 4; i++)
+        {
+            ulong bytes = (ulong)m.Keep * row[i];
+            first[i] = new(i, (ulong)m.Shift * row[i], at, bytes);
+            back[i] = new(i, at, 0, bytes);
+            at += bytes;
+        }
+
+        return new(true, first, back);
+    }
+
+    /// <summary>
+    /// <see cref="RecordWindowMove"/> for a TurboQuant slot (#2430): the kept rows of all four buffers (K codes, V codes, K norms, V norms)
+    /// move to row 0, each at its own row width; an overlapping move stages the four through the scratch, side by side.
+    /// </summary>
+    private void RecordWindowMoveTq(nint cmdBuf, int layer, int minPos, int maxPos)
+    {
+        if (!_rows!.TryPlan(layer, minPos, maxPos, _currentLength, out var m)) return;
+        if (m.Resize)
+            throw new InvalidOperationException(
+                $"Layer {layer}'s sliding-window ring is too small for positions {minPos}..{maxPos}; call {nameof(EnsureWindowCapacity)} before recording.");
+        if (m.Shift > 0 && m.Keep > 0)
+        {
+            nint[] bufs = [_keys[layer].Handle, _values[layer].Handle, _keyNorms![layer].Handle, _valueNorms![layer].Handle];
+            var plan = PlanTqMove(m, (ulong)TqRowBytes(codeSide: true), (ulong)TqRowBytes(codeSide: false));
+            nint scratch = plan.Staged ? _moveScratch!.Handle : 0;
+            bool first = true;
+            foreach (var c in plan.ToScratch)
+            {
+                CopyRange(cmdBuf, bufs[c.Buffer], plan.Staged ? scratch : bufs[c.Buffer], c.SrcOffset, c.DstOffset, c.Bytes, first);
+                first = false;
+            }
+            if (plan.Staged)
+            {
+                LegacyBarrier(cmdBuf);
+                foreach (var c in plan.FromScratch)
+                    CopyRange(cmdBuf, scratch, bufs[c.Buffer], c.SrcOffset, c.DstOffset, c.Bytes, first: false);
             }
 
             LegacyBarrier(cmdBuf);
