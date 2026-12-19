@@ -33,6 +33,41 @@ public static class DeviceMemoryBudget
     public const string SimulatedBudgetEnvVar = "DOTLLM_VRAM_BUDGET_MB";
 
     private static readonly ConcurrentDictionary<int, long> s_simulatedBaselineFree = new();
+    // Ledger mode (#2428): on a unified-memory device the measured free memory also moves with host allocations (the CPU tail of a
+    // split, mmap'd weights), so charging "baseline - free" refuses every split. In ledger mode only the device allocations this
+    // process makes (cuMemAlloc / cuMemCreate, recorded by the driver wrapper) count against the budget: a simulated discrete card.
+    private static readonly ConcurrentDictionary<int, bool> s_ledgerMode = new();
+    private static readonly ConcurrentDictionary<int, long> s_ledgerBytes = new();
+
+    /// <summary>Test / UMA switch: charge only recorded device allocations on <paramref name="device"/> (<see cref="RecordDeviceAllocation"/>).</summary>
+    /// <param name="device">Device ordinal.</param>
+    /// <param name="enabled">Ledger mode on or off.</param>
+    public static void SetLedgerMode(int device, bool enabled)
+    {
+        s_ledgerMode[device] = enabled;
+        if (enabled) s_ledgerBytes[device] = 0;
+    }
+
+    /// <summary>True when <paramref name="device"/> charges recorded allocations only.</summary>
+    /// <param name="device">Device ordinal.</param>
+    /// <returns>Whether ledger mode is on.</returns>
+    public static bool IsLedgerMode(int device) => s_ledgerMode.TryGetValue(device, out bool on) && on;
+
+    /// <summary>Adds (or, negative, removes) device bytes to the ledger. No-op outside ledger mode.</summary>
+    /// <param name="device">Device ordinal.</param>
+    /// <param name="deltaBytes">Bytes allocated (positive) or freed (negative).</param>
+    public static void RecordDeviceAllocation(int device, long deltaBytes)
+    {
+        if (IsLedgerMode(device)) s_ledgerBytes.AddOrUpdate(device, deltaBytes, (_, v) => v + deltaBytes);
+    }
+
+    /// <summary>Pure arithmetic of ledger mode: <c>clamp(budget - ledgerBytes, 0, free)</c>.</summary>
+    /// <param name="budgetBytes">Simulated budget.</param>
+    /// <param name="ledgerBytes">Device bytes this process allocated.</param>
+    /// <param name="freeBytes">Measured free bytes.</param>
+    /// <returns>The simulated free bytes.</returns>
+    public static long SimulatedFreeFromLedger(long budgetBytes, long ledgerBytes, long freeBytes)
+        => Math.Clamp(budgetBytes - Math.Max(0, ledgerBytes), 0, Math.Max(0, freeBytes));
     private static long s_loggedSimulatedBudget = -1;
 
     /// <summary>
@@ -72,9 +107,9 @@ public static class DeviceMemoryBudget
     /// <param name="freeBytes">Measured free bytes.</param>
     /// <returns>The free bytes to plan with.</returns>
     public static long ClampSimulatedFree(int device, long freeBytes)
-        => SimulatedBudgetBytes() is { } budget
-            ? SimulatedFree(budget, s_simulatedBaselineFree.GetOrAdd(device, freeBytes), freeBytes)
-            : freeBytes;
+        => SimulatedBudgetBytes() is not { } budget ? freeBytes
+            : IsLedgerMode(device) ? SimulatedFreeFromLedger(budget, s_ledgerBytes.GetValueOrDefault(device), freeBytes)
+            : SimulatedFree(budget, s_simulatedBaselineFree.GetOrAdd(device, freeBytes), freeBytes);
 
     /// <summary>
     /// Device capacity (heap or total size) as a planner should see it: at most the <see cref="SimulatedBudgetEnvVar"/> budget.
