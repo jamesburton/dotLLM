@@ -150,6 +150,31 @@ public class JinjaCascade3ReferenceRenderTests
         Assert.Contains("Paris", one.Arguments, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// A function-level <c>strict</c> in an OpenAI request survives the real server path (JSON, source-generated context, <c>RequestConverter</c>) and renders as HF
+    /// does; a request without it renders no <c>strict</c> element.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Strict_ReachesTheTemplate_ThroughTheServerPath(bool withStrict)
+    {
+        var c = Case(StrictCase);
+        string tools = c.GetProperty("context").GetProperty("tools").GetRawText();
+        if (!withStrict) tools = tools.Replace("\"strict\":true", "\"x\":1", StringComparison.Ordinal).Replace("\"strict\": true", "\"x\": 1", StringComparison.Ordinal);
+        string json = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":" + tools + "}";
+        var req = System.Text.Json.JsonSerializer.Deserialize(json, DotLLM.Server.ServerJsonContext.Default.ChatCompletionRequest)!;
+        var defs = DotLLM.Server.RequestConverter.ToTools(req.Tools)!;
+        Assert.Equal(withStrict ? true : (bool?)null, defs[0].Strict);
+
+        var t = new JinjaChatTemplate(ReferenceRenderCases.Fixture(Template), "<s>", "<|im_end|>");
+        string rendered = t.Apply([new ChatMessage { Role = "user", Content = "x" }], new ChatTemplateOptions { AddGenerationPrompt = true, Tools = defs });
+        if (withStrict)
+            Assert.Equal(c.GetProperty("expected").GetString(), rendered);
+        else
+            Assert.DoesNotContain("<strict>", rendered, StringComparison.Ordinal);
+    }
+
     private static bool JsonEquals(JsonElement a, JsonElement b)
     {
         if (a.ValueKind != b.ValueKind)

@@ -382,6 +382,10 @@ public sealed record ToolFunctionDto
 
     [JsonPropertyName("parameters")]
     public JsonElement? Parameters { get; init; }
+
+    /// <summary>OpenAI <c>strict</c>; nullable (no initializer: source-generated JSON drops initializers on init properties).</summary>
+    [JsonPropertyName("strict")]
+    public bool? Strict { get; init; }
 }
 
 /// <summary>
