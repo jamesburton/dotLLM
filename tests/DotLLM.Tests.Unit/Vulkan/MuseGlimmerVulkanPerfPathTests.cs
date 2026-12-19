@@ -104,6 +104,42 @@ public sealed class MuseGlimmerVulkanPerfPathTests : IDisposable
     }
 
     /// <summary>
+    /// Lever 3 (opt-in): at 384 prefill rows every Q4_K projection runs on the int8-coopmat GEMM over Q8_1 activations (8 per layer:
+    /// q/k/v/gate, o, gate/up, down). Against the F16-staged path the logits must move (int8 rounding; bit-identical means it did not run)
+    /// and stay within a small part of the logit range.
+    /// </summary>
+    [SkippableFact]
+    public void Int8CoopmatPrefill_Runs_AndStaysWithinQ8_1RoundingOfTheF16Path()
+    {
+        string? old = Environment.GetEnvironmentVariable(VulkanTransformerModel.Q4KPrefillQ8_1EnvVar);
+        Environment.SetEnvironmentVariable(VulkanTransformerModel.Q4KPrefillQ8_1EnvVar, "1");
+        VulkanTransformerModel model; GgufFile gguf;
+        try { (model, gguf) = Load(); } finally { Environment.SetEnvironmentVariable(VulkanTransformerModel.Q4KPrefillQ8_1EnvVar, old); }
+        using (gguf) using (model)
+        {
+            Skip.IfNot(model.Q4KPrefillQ8_1, "int8-coopmat Q4_K GEMM unavailable on this device.");
+            int[] toks = Tokens(384, 7);
+            int[] pos = Enumerable.Range(0, toks.Length).ToArray();
+            float[] Run(bool int8)
+            {
+                model.Q4KPrefillQ8_1 = int8;
+                using ITensor l = model.Forward(toks, pos, -1, kvCache: null);
+                return Last(l);
+            }
+            float[] f16 = Run(false);
+            Assert.Equal(0, model.Q4KCm1DispatchCount);
+            float[] i8 = Run(true);
+            Assert.Equal(8L * Layers, model.Q4KCm1DispatchCount);
+            double range = f16.Max() - f16.Min(), maxAbs = 0;
+            for (int i = 0; i < f16.Length; i++) maxAbs = Math.Max(maxAbs, Math.Abs(f16[i] - i8[i]));
+            _output.WriteLine($"logit range {range:F4}, max |int8 - F16| {maxAbs:E3} ({maxAbs / range:E3} of range)");
+            Assert.True(range > 0.5, $"logit range {range} too small");
+            Assert.True(maxAbs > 0, "bit-identical: the int8 path did not run");
+            Assert.True(maxAbs < 2e-2 * range, $"int8 prefill differs from the F16 path by {maxAbs:E3} ({maxAbs / range:P2} of the logit range)");
+        }
+    }
+
+    /// <summary>
     /// Decode lever D1: the attention-gate GEMV joins the shared Q/K/V group, reading the same Q8_1 row as Q/K/V. Same quantised bits, same
     /// kernel: decode logits must be bit-identical to the standalone gate, and the counter proves the grouped gate ran.
     /// </summary>

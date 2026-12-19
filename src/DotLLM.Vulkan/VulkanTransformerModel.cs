@@ -503,6 +503,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     private MatMulQ4_1MmqKernel? _matmulQ4_1Mmq;
     // Q4_0 prefill on Q8_1 activations (#1447): the same int8-coopmat / dp4a pair, d * d_x * dot(q - 8, x).
     private MatMulMmqCm1Kernel? _matmulQ4_0MmqCm1;
+    // Q4_K prefill on Q8_1 activations with 128 x 128 int8-coopmat tiles (#2425 lever 3; opt-in).
+    private MatMulMmqCm1Kernel? _matmulQ4KMmqCm1;
     private MatMulQ4_0MmqKernel? _matmulQ4_0Mmq;
     // Same for Q3_K (issue #598).
     private MatMulQ3KGemmCoopmatKernel? _matmulQ3KGemmCoopmat;
@@ -3340,6 +3342,12 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (Environment.GetEnvironmentVariable(DisableQ5_0CoopmatEnvVar) != "1"
             && MatMulQ5_0GemmCoopmatKernel.IsSupportedOn(device, spvDir))
             model._matmulQ5_0GemmCoopmat = MatMulQ5_0GemmCoopmatKernel.Create(device, spvDir);
+        if (Environment.GetEnvironmentVariable(Q4KPrefillQ8_1EnvVar) == "1" && model._quantizeQ8_1Rows is not null)
+        {
+            model._matmulQ4KMmqCm1 = MatMulMmqCm1Kernel.TryCreateQ4KTileVariant(device, spvDir, tileM: 128, tileN: 128, threads512: true);
+            model.Q4KPrefillQ8_1 = model._matmulQ4KMmqCm1 is not null;
+            if (!model.Q4KPrefillQ8_1) Console.Error.WriteLine($"[vulkan] {Q4KPrefillQ8_1EnvVar}=1 ignored: the int8-coopmat Q4_K GEMM is not available on this device.");
+        }
         if (VulkanQwen3MoeMoeUpload.Q4_0NativeEnabled && File.Exists(Path.Combine(spvDir, "matmul_q4_0_f32_gemv.spv")))
         {
             model._matmulQ4_0 = MatMulQ4_0GemvF32Kernel.Create(device, spvDir);
@@ -6804,6 +6812,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _matmulQ4_1MmqCm1?.InvalidateDescriptorCache();
         _matmulQ4_1Mmq?.InvalidateDescriptorCache();
         _matmulQ4_0MmqCm1?.InvalidateDescriptorCache();
+        _matmulQ4KMmqCm1?.InvalidateDescriptorCache();
         _matmulQ4_0Mmq?.InvalidateDescriptorCache();
         _matmulQ2K.InvalidateDescriptorCache();
         _matmulQ2KGemm.InvalidateDescriptorCache();
@@ -9764,7 +9773,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         nint cmdBuf, VulkanDevice.Buffer input, VulkanDevice.Buffer normWeight, VulkanDevice.Buffer normOut,
         int inputDim, int seqLen, float eps, ReadOnlySpan<MmvqGroupProjection> projections)
     {
-        if (!F16ActivationDownEnabled || seqLen < F16ActMinSeqLen || _currentLora is not null || !_rmsnorm.HasF16Out
+        if (!F16ActivationDownEnabled || seqLen < F16ActMinSeqLen || _currentLora is not null || !_rmsnorm.HasF16Out || Q4KCm1Applies(seqLen, inputDim)
             || inputDim < F16ActivationMinK || (inputDim % 256) != 0 || !PreferQ4KCoopmat(seqLen)
             || _matmulQ4KGemmCoopmat!.F16Activation is not { } f16Gemm)
             return false;
@@ -10016,13 +10025,14 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         foreach (var p in projections)
         {
             if (SmallRowGemvApplies(p.WeightQt, inputDim, seqLen)) return false;   // #996: each projection goes through RecordMatmul's multi-column GEMV
-            if (p.WeightQt == QuantType.Q4_K && PreferQ4KCoopmat(seqLen)) return false;
+            if (p.WeightQt == QuantType.Q4_K && PreferQ4KCoopmat(seqLen) && !Q4KCm1Applies(seqLen, inputDim)) return false;
             if (p.WeightQt == QuantType.Q6_K && PreferQ6KCoopmat(seqLen)) return false;
             if (p.WeightQt == QuantType.Q2_K && PreferQ2KCoopmat(seqLen)) return false;
             if (p.WeightQt == QuantType.Q5_K && PreferQ5KCoopmat(seqLen)) return false;
             if (p.WeightQt == QuantType.Q3_K && PreferQ3KCoopmat(seqLen)) return false;
             if (p.WeightQt == QuantType.IQ4_XS && PreferIq4XsCoopmat(seqLen)) return false;
             if (p.WeightQt == QuantType.Q8_0 && PreferQ8_0Coopmat(seqLen)) return false;   // #1150: the coopmat reads F32 activations
+            if (p.WeightQt == QuantType.Q4_K && _matmulQ4KMmq is null && !Q4KCm1Applies(seqLen, inputDim)) return false;
             if (!HasMmqPrefillKernel(p.WeightQt, inputDim)) return false;
         }
         return true;
@@ -10039,7 +10049,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         QuantType.Q8_0 => _matmulQ8Mmq is not null && (inputDim % MatMulQ8_0MmqKernel.Q8_0GroupSize) == 0,
         QuantType.Q2_K => _matmulQ2KMmq is not null && (inputDim % MatMulQ2KMmqKernel.Q2KGroupSize) == 0,
         QuantType.Q3_K => _matmulQ3KMmq is not null && (inputDim % MatMulQ3KMmqKernel.Q3KGroupSize) == 0,
-        QuantType.Q4_K => _matmulQ4KMmq is not null && (inputDim % MatMulQ4KMmqKernel.Q4KGroupSize) == 0,
+        QuantType.Q4_K => (_matmulQ4KMmq is not null || Q4KPrefillQ8_1) && (inputDim % MatMulQ4KMmqKernel.Q4KGroupSize) == 0,
         QuantType.Q5_K => _matmulQ5KMmq is not null && (inputDim % MatMulQ5KMmqKernel.Q5KGroupSize) == 0,
         QuantType.Q6_K => _matmulQ6KMmq is not null && (inputDim % MatMulQ6KMmqKernel.Q6KGroupSize) == 0,
         QuantType.IQ4_XS => _matmulIq4XsMmq is not null && (inputDim % MatMulIq4XsMmqKernel.Iq4XsGroupSize) == 0,
@@ -10077,6 +10087,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 break;
             case QuantType.Q3_K:
                 _matmulQ3KMmq!.Record(cmdBuf, weights, xq, xds, output, m: outputDim, k: inputDim, n: seqLen);
+                break;
+            case QuantType.Q4_K when Q4KCm1Applies(seqLen, inputDim):
+                RecordQ4KCm1PreQuantized(cmdBuf, weights, output, outputDim, inputDim, seqLen);
                 break;
             case QuantType.Q4_K:
                 _matmulQ4KMmq!.Record(cmdBuf, weights, xq, xds, output, m: outputDim, k: inputDim, n: seqLen);
@@ -10283,6 +10296,31 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         Q4_1MmqDispatchCount++;
     }
 
+    /// <summary>#2425 lever 3, opt-in: <c>1</c> = Q4_K prefill quantises its activations to Q8_1 and runs the 128 x 128-tile int8-coopmat GEMM.</summary>
+    public const string Q4KPrefillQ8_1EnvVar = "DOTLLM_VK_Q4_K_PREFILL_Q8_1";
+
+    /// <summary>
+    /// Whether the dense Q4_K prefill runs on Q8_1 activations and int8 cooperative matrices (llama.cpp's contract) instead of the F16 coopmat
+    /// GEMM (#2425; test hook for same-process A/B). Effective only where <see cref="Q4KPrefillQ8_1EnvVar"/> created the kernel. The norm and
+    /// the SwiGLU keep their F32 outputs on this path, so LoRA deltas read them unchanged.
+    /// </summary>
+    internal bool Q4KPrefillQ8_1 { get; set; }
+
+    /// <summary>Q4_K prefill projections that ran on the int8-coopmat GEMM (#2425; test hook).</summary>
+    internal long Q4KCm1DispatchCount { get; private set; }
+
+    private bool Q4KCm1Applies(int seqLen, int inputDim)
+        => Q4KPrefillQ8_1 && _matmulQ4KMmqCm1 is { } cm1 && _quantizeQ8_1Rows is not null && PreferQ4KCoopmat(seqLen)
+            && cm1.SupportsK(inputDim) && _state.Q8_1RowsFit(seqLen, inputDim);
+
+    /// <summary>The Q4_K int8-coopmat GEMM (#2425) on the already quantised rows scratch.</summary>
+    private void RecordQ4KCm1PreQuantized(nint cmdBuf, VulkanDevice.Buffer weights, VulkanDevice.Buffer output, int outputDim, int inputDim, int seqLen)
+    {
+        _matmulQ4KMmqCm1!.Record(cmdBuf, weights, _state.Q8_1XqRows!, _state.Q8_1XdsRows!, output, m: outputDim, k: inputDim, n: seqLen);
+        ProfNote("q4_k_mmq_cm1", outputDim, inputDim, seqLen);
+        Q4KCm1DispatchCount++;
+    }
+
     /// <summary>Load-time default of <see cref="Q4_0PrefillQ8_1"/>: <c>1</c> = on, <c>0</c> = off (kernels not even created), unset = on.</summary>
     public const string Q4_0PrefillQ8_1EnvVar = "DOTLLM_VK_Q4_0_PREFILL_Q8_1";
 
@@ -10452,7 +10490,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     private bool TryRecordF16ActivationDown(nint cmdBuf, in VulkanWeights.LayerBuffers lw, int seqLen, int intermediate)
     {
         if (!F16ActivationDownEnabled || seqLen < F16ActMinSeqLen || _geglu is not null || _relu2glu is not null || lw.FfnSubNormWeight is not null
-            || _currentLora is not null || !_swiglu.HasF16Out || lw.DownInputDim != intermediate)
+            || _currentLora is not null || !_swiglu.HasF16Out || lw.DownInputDim != intermediate || Q4KCm1Applies(seqLen, lw.DownInputDim))
             return false;
         if (lw.DownDeviceQuantType != QuantType.Q4_K || lw.DownInputDim < F16ActivationMinK || (lw.DownInputDim % 256) != 0
             || !PreferQ4KCoopmat(seqLen) || _matmulQ4KGemmCoopmat!.F16Activation is not { } f16Gemm)
@@ -10804,6 +10842,14 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                     _matmulQ4K.Record(cmdBuf, weights, input, output,
                         m: outputDim, k: inputDim);
                 }
+            }
+            else if (Q4KCm1Applies(seqLen, inputDim))
+            {
+                // The rows scratch is shared: order this quantize after any GEMM still reading it.
+                BarrierComputeToCompute(cmdBuf);
+                _quantizeQ8_1Rows!.Record(cmdBuf, input, _state.Q8_1XqRows!, _state.Q8_1XdsRows!, n: seqLen, k: inputDim);
+                BarrierComputeToCompute(cmdBuf);
+                RecordQ4KCm1PreQuantized(cmdBuf, weights, output, outputDim, inputDim, seqLen);
             }
             else if (PreferQ4KCoopmat(seqLen) && (inputDim % 256) == 0)
             {
@@ -11670,6 +11716,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _matmulQ4_1MmqCm1?.Dispose();
         _matmulQ4_1Mmq?.Dispose();
         _matmulQ4_0MmqCm1?.Dispose();
+        _matmulQ4KMmqCm1?.Dispose();
         _matmulQ4_0Mmq?.Dispose();
         _matmulQ8Mmq?.Dispose();
         _matmulQ8MmqResidual?.Dispose();
