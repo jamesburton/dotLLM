@@ -628,7 +628,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
 
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
-        => Qwen4ExpLoraContext.RequireAcceptable(adapter, Config, nameof(Qwen4ExpTransformerModel), _edge0Pack?.Latent ?? 0);
+        => Qwen4ExpLoraContext.RequireAcceptable(adapter, Config, nameof(Qwen4ExpTransformerModel), _edge0Pack?.Latent ?? 0, ModelSiteSupport.Both);   // #2334: EmbedTokens / the head apply the two model-level sites
 
     private ILoraAdapter? _validatedAdapter;
     private readonly Qwen4ExpLoraContext _lora;
@@ -826,6 +826,11 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
             var result = UnmanagedTensor.Allocate(new TensorShape(rows, vocab), DType.Float32, deviceId);
             var logits = new Span<float>((void*)result.DataPointer, rows * vocab);
             GemmSpan(_output, h.AsSpan(firstRow * H, rows * H), logits, rows, _threadPool);
+            // LM-head LoRA (#2334): the head-mixer rows the head projected (last-row-only or all), added to the raw logits.
+            if (_lora.Adapter is { } headAdapter)
+                fixed (float* hp = h)
+                fixed (float* lp = logits)
+                    ModelSiteLora.ApplyHead(headAdapter, hp + (long)firstRow * H, lp, rows, H, vocab, _threadPool);
             int firstPosition = state.Length;
             state.Length += T;
             if (mtp is not null) AbsorbMtp(mtp, tokenIds, firstPosition, kvCache);
@@ -867,7 +872,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
         }
     }
 
-    private void EmbedTokens(ReadOnlySpan<int> tokenIds, float[] dest, ReadOnlySpan<float> externalEmbeddings = default)
+    private void EmbedTokens(ReadOnlySpan<int> tokenIds, float[] dest, ReadOnlySpan<float> externalEmbeddings = default, bool applyLora = true)
     {
         int H = _hidden, nextExternal = 0;
         for (int t = 0; t < tokenIds.Length; t++)
@@ -882,6 +887,9 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
                 throw new ArgumentOutOfRangeException(nameof(tokenIds), $"Token ID {id} at position {t} is out of range [0, {Config.VocabSize}).");
             long rowBytes = Dequantize.RowByteSize(H, _tokenEmbedQt);
             Dequantize.ToFloat32(_tokenEmbed + (nint)(id * rowBytes), H, _tokenEmbedQt, dest.AsSpan(t * H, H));
+            // Embedding LoRA (#2334): a column gather of the down factor for this TOKEN row (an external image row is not a token lookup and takes no delta).
+            if (applyLora && _lora.Adapter is { } embAdapter && LoraModelSites.Embedding(embAdapter) is { } ew)
+                ModelSiteLora.AddEmbeddingRow(embAdapter, in ew, id, dest.AsSpan(t * H, H));
         }
     }
 

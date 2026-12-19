@@ -572,6 +572,50 @@ public sealed unsafe class Qwen4ExpLoraTests : IDisposable
     }
 
     /// <summary>
+    /// #2333 x #2260 (merge of #2384 and #2195): ONE adapter that carries Edge0 latent-MoE sites (router, routed experts at the latent width) AND the embedding / LM-head model sites is admitted whole
+    /// by a host that applies both. Neither refusal may come back: the Edge0 MoE sites (dev) and the model sites (this branch) are both applied, so a refusal of either is a fault.
+    /// Controls: the same adapter against a host that does not apply the model sites IS refused naming them (the model-site check is live), and the routed experts at the HIDDEN width
+    /// are refused on an Edge0 model (the latent-width check is live).
+    /// </summary>
+    [Fact]
+    public void SharedAdmission_AppliesEdge0MoeSites_AndModelSites_TogetherWithoutRefusing()
+    {
+        var (_, cfg) = Load("base.gguf");
+        const int latent = 16;
+        int hidden = cfg.HiddenSize, vocab = cfg.VocabSize, inter = cfg.Moe!.MoeIntermediateSize;
+        var (gIn, gOut) = Qwen4ExpLoraSites.Shape(cfg, "mlp.gate")!.Value;
+        var rng = new Random(77);
+        float[] R(int n) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2 - 1) * 0.1f; return a; }
+
+        LoraAdapter Build(string name, int expertWidth)
+        {
+            var ad = new LoraAdapter(name, Rank, Alpha, ["mlp.gate", "mlp.experts.3.gate_proj", "mlp.experts.5.down_proj", LoraAdapter.EmbedTokensSite, LoraAdapter.LmHeadSite]);
+            void Add(int layer, string proj, int inDim, int outDim)
+            {
+                nint a = LoraAdapter.AllocAligned(outDim * Rank), b = LoraAdapter.AllocAligned(Rank * inDim);
+                R(outDim * Rank).AsSpan().CopyTo(new Span<float>((void*)a, outDim * Rank));
+                R(Rank * inDim).AsSpan().CopyTo(new Span<float>((void*)b, Rank * inDim));
+                ad.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, inDim, outDim));
+            }
+            Add(1, "mlp.gate", gIn, gOut);
+            Add(1, "mlp.experts.3.gate_proj", expertWidth, inter);
+            Add(2, "mlp.experts.5.down_proj", inter, expertWidth);
+            Add(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite, vocab, hidden);
+            Add(LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite, hidden, vocab);
+            _d.Add(ad);
+            return ad;
+        }
+
+        var both = Build("edge0+model", latent);
+        Qwen4ExpLoraContext.RequireAcceptable(both, cfg, "test-host", latent, ModelSiteSupport.Both);   // must not throw
+
+        var noModelSites = Assert.Throws<LoraNotSupportedException>(() => Qwen4ExpLoraContext.RequireAcceptable(both, cfg, "test-host", latent));
+        Assert.Contains("embed_tokens", noModelSites.Message);
+        var hiddenWidth = Build("edge0-hidden-width", hidden);
+        Assert.Throws<LoraNotSupportedException>(() => Qwen4ExpLoraContext.RequireAcceptable(hiddenWidth, cfg, "test-host", latent, ModelSiteSupport.Both));
+    }
+
+    /// <summary>
     /// A refused adapter on an uncached position-0 forward leaves the model-owned sequence as it was (#2252 review: admission runs before the state reset): the base sequence it
     /// interrupted continues and equals the uninterrupted run.
     /// </summary>

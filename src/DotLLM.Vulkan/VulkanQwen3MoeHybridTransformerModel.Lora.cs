@@ -243,6 +243,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// <summary>Ends the adapter scope opened by <see cref="LoraBegin"/>: the following recordings are the base model's.</summary>
     internal void LoraEnd() { _currentLora = null; _currentLoraSource = null; }
 
+    /// <summary>The device factors of the adapter scope opened by <see cref="LoraBegin"/> (null outside one): read by a host whose model-level sites are recorded after it ended the scope (#2333).</summary>
+    internal VulkanLoraAdapter? CurrentVkLora => _currentLora;
+
     /// <summary>
     /// Uploads (cached per adapter) the factors of <paramref name="adapter"/>, creates the delta kernel for their format, sizes the shared stage-1 tmp for <paramref name="rows"/> rows,
     /// and drops every descriptor cache that could hold a stale set (a recycled buffer handle, or a different adapter). Shared by this model's own forward and by the layer-less host
@@ -261,7 +264,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         if (vk.PackedGroupCount > 0) _moeLoraPacked ??= MoeIndexedLoraDeltaW16Kernel.Create(_device, _kernels.SpvDir);
         LastLoraDeviceBytes = vk.DeviceBytes;
         LastLoraAllocatedBytes = vk.DeviceAllocatedBytes;
-        long neededBytes = (long)rows * vk.Rank * LoraTmpElemBytes(vk.Format);
+        long neededBytes = (long)rows * Math.Max(vk.Rank, vk.MaxLayerSiteRank) * LoraTmpElemBytes(vk.Format);   // a site's own rank can exceed the adapter default (#2172)
         bool changed = _loraCache.Epoch != before;
         if (_loraTmp is null || _loraTmpBytes < neededBytes)
         {
@@ -273,6 +276,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
             _loraTmpBytes = neededBytes;
             changed = true;
         }
+        if (VulkanModelSiteLora.AnyActive(vk)) ModelSite.Prepare(vk, rows);   // #2333: the model sites' own F32 tmp, before anything is recorded
         bool switched = _loraCachesFor is not null && !ReferenceEquals(_loraCachesFor, adapter);
         if (changed) { _kernels.InvalidateAll(); _iqF16Prefill?.InvalidateDescriptorCache(); InvalidateLoraCaches(); }   // a recycled buffer handle must not bind a stale set
         // The delta kernels' descriptor-set caches hold 1024 sets each and never evict (an overflow throws MID-forward, after the recurrent state advanced). One adapter's sites fit (admission
@@ -296,7 +300,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     internal static bool IsVulkanLoraSiteName(string proj) => Qwen3MoeHybridLora.Classify(proj) != Qwen3MoeHybridLora.SiteKind.None;
 
     /// <summary>This host's uploader contract (#2215): routed experts packed per (layer, projection), every other admitted site staged; nothing is applied elsewhere.</summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanQwen3MoeHybridTransformerModel), PackExperts: true);
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanQwen3MoeHybridTransformerModel), PackExperts: true, ModelSiteDora: true);
 
     /// <inheritdoc/>
     /// <remarks>
@@ -307,14 +311,16 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanQwen3MoeHybridTransformerModel));   // #2171
-        Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(VulkanQwen3MoeHybridTransformerModel));
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(VulkanQwen3MoeHybridTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanQwen3MoeHybridTransformerModel), VulkanModelSiteSupport.BothDora);   // #2171
+        Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(VulkanQwen3MoeHybridTransformerModel), modelSitesApplied: true);
         RequireDeviceFit(adapter, "Qwen3.5 MoE hybrid", _residentMoeBundles, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), _device);
         var moe = Config.Moe!;
         Qwen3MoeHybridLora.RequireFit(adapter, nameof(VulkanQwen3MoeHybridTransformerModel), Config.NumLayers, Config.HiddenSize,
             layer => moe.IsMoeLayer(layer) ? (moe.NumExperts, moe.MoeIntermediateSize) : (0, 0),
             NonExpertSiteShape,
-            expertWidth: layer => (uint)layer < (uint)_residentMoeBundles.Length && _residentMoeBundles[layer]?.Edge0 is { } e0 ? e0.Latent : Config.HiddenSize);   // Edge0 experts run at the latent width (#2162)
+            expertWidth: layer => (uint)layer < (uint)_residentMoeBundles.Length && _residentMoeBundles[layer]?.Edge0 is { } e0 ? e0.Latent : Config.HiddenSize,   // Edge0 experts run at the latent width (#2162)
+            modelSitesApplied: true);
         _loraValidated = adapter;
     }
 
@@ -482,6 +488,21 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         VulkanLoraAdmission.AdmitBatch(_device, _loraCache, requests.Select(r => r.Adapter), fmt, contract ?? LoraSiteContract, scratchBytes: Math.Max(0, tmp - _loraTmpBytes));
     }
 
+    private VulkanModelSiteLora? _modelSite;
+
+    /// <summary>The embedding / LM-head LoRA helper (#2333), created on first use.</summary>
+    internal VulkanModelSiteLora ModelSite => _modelSite ??= new VulkanModelSiteLora(_device, _kernels.SpvDir)
+    {
+        // DoRA's g is computed from the host-readable base tables (#2333 phase 2); a tied head reads the embedding table (the loader gives the head that pointer).
+        TableProvider = embedding => embedding ? _weights.SiteEmbedTable : _weights.SiteHeadTable,
+    };
+
+    /// <summary>Test seam: the model-site mutant of this host's helper.</summary>
+    internal ModelSiteLoraMutant ModelSiteMutant { get => ModelSite.Mutant; set => ModelSite.Mutant = value; }
+
+    /// <summary>Embedding / head delta chains recorded (proof hooks).</summary>
+    internal (long Embedding, long Head) ModelSiteApplied => (_modelSite?.AppliedEmbedding ?? 0, _modelSite?.AppliedHead ?? 0);
+
     // #2162: tiered layers rewrite MoeTopkIndices with slot numbers after the top-k; the adapter's expert-to-slot table is keyed by EXPERT id, so a tiered layer copies the ids into
     // this (topK-int) buffer first and the packed delta reads it. Null outside a tiered layer.
     private VulkanDevice.Buffer? _loraExpertIds;
@@ -503,6 +524,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
 
     private void DisposeLora()
     {
+        _modelSite?.Dispose();
         _loraExpertIds?.Dispose();
         foreach (var k in _loraKernels) k?.Dispose();
         _moeLoraPacked?.Dispose();

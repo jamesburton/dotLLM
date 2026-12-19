@@ -23,6 +23,10 @@ public sealed unsafe partial class CudaLfm3TransformerModel
     private nint _loraTmp;                   // [rows, rank], F32 or BF16
     private long _loraTmpBytes;
     private ILoraAdapter? _loraValidated;
+    private CudaModelSiteLora? _modelSite;   // #2332: embedding / LM-head LoRA (the factors are _loraWeights' (ModelLayerIndex, site) entries)
+
+    /// <summary>Test seam: the embedding / LM-head LoRA applier (mutants, launch count).</summary>
+    internal CudaModelSiteLora? ModelSiteLoraForTest => _modelSite;
     private readonly object _stateOwner = new();   // identity of the model-owned conv state for LoraOwnership
 
     /// <inheritdoc/>
@@ -34,7 +38,10 @@ public sealed unsafe partial class CudaLfm3TransformerModel
     {
         ArgumentNullException.ThrowIfNull(adapter);
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        Lfm3LoraSites.Validate(adapter, nameof(CudaLfm3TransformerModel), Config);
+        // #2332: the embedding / LM-head sites are admitted once by LoraModelSites.Require and applied by CudaModelSiteLora; the per-layer contract sees the layer sites only.
+        LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaLfm3TransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // layer-site DoRA stays refused (#2375); the two model sites apply it (#2333)
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(CudaLfm3TransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);
+        Lfm3LoraSites.Validate(new CudaDoraFreeLayerView(new LayerWindowLoraAdapter(adapter, 0, Config.NumLayers)), nameof(CudaLfm3TransformerModel), Config);
         _loraValidated = adapter;
     }
 
@@ -63,6 +70,9 @@ public sealed unsafe partial class CudaLfm3TransformerModel
             _loraWeights = staged;
             old?.Dispose();
         }
+        _modelSite ??= new CudaModelSiteLora(_kernels) { DoraTables = CudaModelSiteLora.TablesFromHostTables(() => _cpu.TokenEmbed, () => (_cpu.Output.Ptr, _cpu.Output.Qt)) };
+        _modelSite.RequireKernels(nameof(CudaLfm3TransformerModel), f16Activations: false);
+        _modelSite.EnsureScratch(adapter, maxRows);   // #2332: embedding gather / head stage-1 scratch, admitted before the forward
         int maxRank = 1;
         foreach (var (_, _, _, w) in adapter.EnumerateWeights()!) maxRank = Math.Max(maxRank, adapter.RankFor(in w));   // the stage-1 scratch holds the widest site
         long needBytes = Math.Max((long)maxRows * maxRank * (LoraTmpBf16 ? sizeof(ushort) : sizeof(float)), 4);
@@ -156,6 +166,7 @@ public sealed unsafe partial class CudaLfm3TransformerModel
 
     private void DisposeLora()
     {
+        _modelSite?.Dispose();
         _loraWeights?.Dispose();
         if (_loraTmp != 0) { CudaDriverApi.cuMemFree_v2(_loraTmp); _loraTmp = 0; }
     }

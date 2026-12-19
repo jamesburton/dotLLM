@@ -156,16 +156,21 @@ public static class OlalaLoraSites
     /// <param name="adapter">The adapter.</param>
     /// <param name="modelName">Model name for the message.</param>
     /// <param name="config">Olala model configuration.</param>
-    public static void Validate(ILoraAdapter adapter, string modelName, ModelConfig config)
+    /// <param name="modelSites">What the host applies of the embedding / LM-head sites (#2334); null = neither, and such an entry is refused.</param>
+    public static void Validate(ILoraAdapter adapter, string modelName, ModelConfig config, ModelSiteSupport? modelSites = null)
     {
         ArgumentNullException.ThrowIfNull(adapter);
-        LoraDora.RequireNone(adapter, modelName);   // #2171: DoRA is not additive; no Olala host applies the per-output magnitude scale
+        LoraDora.RequireNoLayerSiteDora(adapter, modelName, modelSites);   // #2171: DoRA is not additive; no Olala host applies the per-output magnitude scale
         var entries = adapter.EnumerateWeights()
             ?? throw new LoraNotSupportedException($"{modelName} needs an enumerable LoRA adapter so every target can be validated before compute.");
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");
+        if (modelSites is { } ms) LoraModelSites.Require(adapter, modelName, config.VocabSize, config.HiddenSize, ms);
         List<string>? bad = null;
         foreach (var (layer, proj, _, _) in entries)
+        {
+            if (modelSites is not null && LoraModelSites.IsModelSiteEntry(layer)) continue;   // embedding / LM head (#2334): admitted by LoraModelSites.Require above
             if (Classify(proj) == SiteKind.None) (bad ??= []).Add($"layer {layer} '{proj}'");
+        }
         if (bad is not null)
             throw new LoraNotSupportedException(
                 $"LoRA '{adapter.Name}': {modelName} has no apply site for these adapter targets: {string.Join(", ", bad.Take(8))}{(bad.Count > 8 ? $", and {bad.Count - 8} more" : "")}. Adaptable: M layers ssm_in / ssm_in_dyn, "
@@ -174,6 +179,7 @@ public static class OlalaLoraSites
                 + "the geodesic scalars, the embedding and the LM head cannot be adapted. The adapter is refused rather than half applied.");
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (modelSites is not null && LoraModelSites.IsModelSiteEntry(layer)) continue;
             string site = $"LoRA '{adapter.Name}' layer {layer} '{proj}'";
             if (region != LoraRegion.Any) throw new LoraNotSupportedException($"{site}: region-scoped entries are not supported by {modelName}.");
             if ((uint)layer >= (uint)config.NumLayers) throw new LoraNotSupportedException($"{site}: the model has {config.NumLayers} layers.");

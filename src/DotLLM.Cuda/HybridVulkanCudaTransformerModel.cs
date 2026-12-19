@@ -100,6 +100,7 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
         _ropeTheta = ropeTheta;
         _ropeDim = ropeDim;
         _ropeType = ropeType;
+        _lora.DoraTables = CudaModelSiteLora.TablesFromWeights(cudaWeights, null);   // #2333: the CUDA half's LM-head norms (g) come from its device head table
     }
 
     /// <summary>
@@ -363,6 +364,9 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
     }
     private readonly CudaWindowLora _lora = new();
 
+    /// <summary>Test seam (#2333): the Vulkan half, to drive its model-site mutant seam and read its DoRA counters.</summary>
+    internal VulkanTransformerModel VulkanHalfForTest => _vulkanModel;
+
     /// <inheritdoc/>
     /// <remarks>#2143: hands each adapter the registry released (watched by root when it was admitted) to this host's release, which queues the free of every device copy of
     /// it (any view) for that device's forward thread; the copies go at the device's next adapter forward. Also runs at every admission. Thread-safe.</remarks>
@@ -375,13 +379,13 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
     /// <remarks>Read-only and cached per adapter: the Vulkan half's per-site check of its window and the CUDA half's sites, shapes and rank.</remarks>
     public void RequireAdapterAcceptable(DotLLM.Core.Lora.ILoraAdapter adapter)
     {
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(HybridVulkanCudaTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(HybridVulkanCudaTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171: first; embedding (Vulkan half) / LM-head (CUDA half) DoRA applies (#2333), a layer-site magnitude is refused by name (#2375)
         DrainReleasedLoraAdapters();   // #2143: adapters the registry released since (LoraAdapterLifetime); queues the frees only, so any thread
         if (LoraWindows.IsAdmitted(adapter)) return;   // the decode hot path: one table lookup
         LoraWindows.Admit(adapter, w =>
         {
             _vulkanModel.RequireAdapterAcceptable(w[0]);
-            CudaWindowLora.Validate(w[1], Config.NumLayers - _numVulkanLayers, _cudaWeights);
+            CudaWindowLora.Validate(w[1], Config.NumLayers - _numVulkanLayers, _cudaWeights, Config.VocabSize, Config.HiddenSize);   // #2332: the CUDA half runs the LM head
         });
     }
 
@@ -778,6 +782,7 @@ public sealed unsafe class HybridVulkanCudaTransformerModel : IModel
         Project(_cudaWeights.OutputWeightQuant, _cudaWeights.OutputQuantType, _cudaWeights.OutputWeight,
             _cudaState.NormOutput, _cudaState.LogitsF16,
             _cudaWeights.OutputOutputDim, _cudaWeights.OutputInputDim, 1, s, cublasH);
+        _lora.ApplyHead(_cudaState.NormOutput, _cudaState.LogitsF16, 1, s);   // #2332: LM-head LoRA on the raw logits (no-op without a selected window / the site)
 
         _kernels.LaunchConvertF16ToF32(_cudaState.LogitsF16, _cudaState.LogitsF32, vocabSize, s);
     }

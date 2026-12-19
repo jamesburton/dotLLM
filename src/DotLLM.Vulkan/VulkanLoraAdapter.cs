@@ -138,8 +138,11 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// </summary>
     /// <param name="Host">The calling host, named in refusals (not part of the cache key).</param>
     /// <param name="PackExperts">Stage routed-expert sites (<c>mlp.experts.{j}.*</c>) packed per (layer, projection) instead of one pair per expert.</param>
+    /// <param name="HostAppliedModelSites">The host applies the embed_tokens / lm_head entries (layer -2) from the adapter's host factors, so they are not staged on the device (#2333: the embedding encoders sum rows on the host).</param>
+    /// <param name="OnlyModelSites">Stage ONLY the embed_tokens / lm_head entries (layer -2); the layer sites belong to the host's own uploader (Inkling 2, #2333).</param>
+    /// <param name="ModelSiteDora">The host applies DoRA at the embed_tokens / lm_head sites (#2333 phase 2): a magnitude on those two entries is admitted (the host computes <c>g</c> itself); a magnitude on any LAYER site is still refused.</param>
     /// <param name="ExpertNaming">How this host's routed-expert sites are spelled (a plain enum value, so the contract stays a value-equal cache key).</param>
-    public sealed record SiteContract(string Host, bool PackExperts = false, ExpertSiteNaming ExpertNaming = ExpertSiteNaming.Mlp);
+    public sealed record SiteContract(string Host, bool PackExperts = false, ExpertSiteNaming ExpertNaming = ExpertSiteNaming.Mlp, bool HostAppliedModelSites = false, bool OnlyModelSites = false, bool ModelSiteDora = false);
 
     /// <summary>The spelling of routed-expert sites: <see cref="Mlp"/> is <c>mlp.experts.{j}.{kind}</c>; <see cref="Olala"/> is <c>ffn_up_exps.{j}</c> / <c>ffn_down_exps.{j}</c> (#2166), grouped as kind <c>up</c> / <c>down</c>.</summary>
     public enum ExpertSiteNaming
@@ -182,7 +185,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
         ArgumentNullException.ThrowIfNull(contract);
         bool packExperts = contract.PackExperts;
         ArgumentNullException.ThrowIfNull(adapter);
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(VulkanLoraAdapter));   // #2171: the lora_delta_*_w16 kernels have no per-output scale yet
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanLoraAdapter), contract.ModelSiteDora ? new DotLLM.Core.Lora.ModelSiteSupport(true, true, Dora: true) : null);   // #2171: the lora_delta_*_w16 kernels have no per-output scale yet
         ArgumentNullException.ThrowIfNull(device);
         if (adapter.Rank <= 0)
             throw new ArgumentException("LoRA adapter rank must be positive.", nameof(adapter));
@@ -209,7 +212,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
                 {
                     var lb = UploadOne(device, staging, w, adapter.RankFor(in w), TestDropScale ? 1f : adapter.ScaleFor(in w), format);   // this site's own rank and scale (#2172)
                     layers[(layer, proj)] = lb;
-                    if (lb.OutputDim > maxOutputDim) maxOutputDim = lb.OutputDim;
+                    if (layer != LoraAdapter.ModelLayerIndex && lb.OutputDim > maxOutputDim) maxOutputDim = lb.OutputDim;   // model sites (vocab-wide) never size the shared per-layer delta scratch (#2333): VulkanModelSiteLora owns theirs
                 }
                 foreach (var ((layer, kind), list) in groups)
                     packed[(layer, kind)] = PackGroup(device, staging, layer, kind, list, adapter, format, maxRange);
@@ -284,6 +287,8 @@ internal sealed class VulkanLoraAdapter : IDisposable
             foreach (var (layer, proj, region, w) in entries)
             {
                 // #2215: no name allow-list (it silently dropped every admitted site it did not know: Mamba-3 in_proj on #2182). Each entry is staged, packed or declared.
+                if (contract.OnlyModelSites && !LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: the host stages its layer sites itself
+                if (contract.HostAppliedModelSites && LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: applied on the host, never staged
                 if (DispositionOf(proj, region, contract) != SiteDisposition.Upload) continue;   // packed (one buffer pair per (layer, projection)), or applied elsewhere by the host's own declaration
                 sites.Add((layer, proj, w));
             }
@@ -717,11 +722,17 @@ internal sealed class VulkanLoraAdapter : IDisposable
         return _layers.TryGetValue((layerIndex, projName), out var lb) ? lb : null;
     }
 
+    /// <summary>Largest per-site rank over every uploaded layer entry (model sites excluded: they size their own scratch), 0 when there is none.</summary>
+    public int MaxLayerSiteRank { get { int m = 0; foreach (var (key, lb) in _layers) if (key.Layer != LoraAdapter.ModelLayerIndex && lb.Rank > m) m = lb.Rank; return m; } }
+
+    /// <summary>Largest per-site rank over the embed_tokens / lm_head entries (#2333), 0 when there is none.</summary>
+    public int MaxModelSiteRank { get { int m = 0; foreach (var (key, lb) in _layers) if (key.Layer == LoraAdapter.ModelLayerIndex && lb.Rank > m) m = lb.Rank; return m; } }
+
     /// <summary>Largest output dim over every uploaded entry except <paramref name="projName"/> (0 when there is none).</summary>
     public int MaxOutputDimExcept(string projName)
     {
         int m = 0;
-        foreach (var (key, lb) in _layers) if (key.Proj != projName && lb.OutputDim > m) m = lb.OutputDim;
+        foreach (var (key, lb) in _layers) if (key.Proj != projName && key.Layer != LoraAdapter.ModelLayerIndex && lb.OutputDim > m) m = lb.OutputDim;   // model sites excluded (#2333)
         return m;
     }
 

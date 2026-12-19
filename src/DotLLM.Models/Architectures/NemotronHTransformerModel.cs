@@ -781,6 +781,9 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
 
         Gemm(_outputWeight, _outputQuantType, hidden + (long)firstRow * hiddenSize, logitsDest,
              _outputOutputDim, _outputInputDim, headRows, preQuantizedInput: null);
+        // LM-head LoRA (#2334): the final-normed rows the head projected, added to the raw logits.
+        if (_lora is not null)
+            ModelSiteLora.ApplyHead(_lora, hidden + (long)firstRow * hiddenSize, logitsDest, headRows, hiddenSize, Config.VocabSize, _threadPool);
     }
 
     /// <summary>
@@ -1500,6 +1503,8 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
                 Dequantize.ToFloat32(rowPtr, hiddenSize, qt, destSpan);
             }
         }
+        // Embedding LoRA (#2334): a column gather of the down factor per token (this host has no embedding scale).
+        if (_lora is not null) ModelSiteLora.AddEmbeddingRows(_lora, tokenIds, hidden, hiddenSize);
     }
 
     /// <summary>

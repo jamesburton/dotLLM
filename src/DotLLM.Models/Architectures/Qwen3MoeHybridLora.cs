@@ -104,14 +104,18 @@ public static class Qwen3MoeHybridLora
     /// <summary>The site-name half of <see cref="Validate"/> (needs no model state): refuses an adapter with any entry that has no hook, naming the sites.</summary>
     /// <param name="adapter">The adapter to check.</param>
     /// <param name="modelName">Model name for the message.</param>
-    public static void RequireKnownSites(ILoraAdapter adapter, string modelName)
+    /// <param name="modelSitesApplied">True when the host applies the two MODEL-level sites (embedding, LM head, #2334): those entries are then skipped here (the host calls <see cref="LoraModelSites.Require"/>); false keeps them refused by name.</param>
+    public static void RequireKnownSites(ILoraAdapter adapter, string modelName, bool modelSitesApplied = false)
     {
         var entries = adapter.EnumerateWeights()
             ?? throw new LoraNotSupportedException($"{modelName} needs an enumerable LoRA adapter so every target can be validated before compute.");
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");
         List<string>? bad = null;
         foreach (var (layer, proj, _, _) in entries)
+        {
+            if (modelSitesApplied && LoraModelSites.IsModelSiteEntry(layer)) continue;   // the host applies the embedding / head sites and admits them through LoraModelSites.Require
             if (Classify(proj) == SiteKind.None) (bad ??= []).Add($"layer {layer} '{proj}'");
+        }
         if (bad is not null)
         {
             string sites = string.Join(", ", bad.Take(8)) + (bad.Count > 8 ? $", and {bad.Count - 8} more" : "");
@@ -130,13 +134,15 @@ public static class Qwen3MoeHybridLora
     /// <param name="hidden">Hidden size.</param>
     /// <param name="layerExperts">Per layer: routed expert count and expert intermediate size (experts 0 when the layer has none).</param>
     /// <param name="siteShape">Per (layer, non-expert site name): the base projection's (input, output) dims, or null when that layer has no such projection.</param>
+    /// <param name="modelSitesApplied">See <see cref="RequireKnownSites"/>.</param>
     /// <param name="expertWidth">Per layer: the width the routed experts' gate / up read and the down projection writes. Null = <paramref name="hidden"/>; an Edge0 latent-MoE layer runs its experts at the latent width (#2162).</param>
     public static void RequireFit(ILoraAdapter adapter, string modelName, int numLayers, int hidden, Func<int, (int Experts, int Intermediate)> layerExperts,
-        Func<int, string, (int In, int Out)?> siteShape, Func<int, int>? expertWidth = null)
+        Func<int, string, (int In, int Out)?> siteShape, Func<int, int>? expertWidth = null, bool modelSitesApplied = false)
     {
         var entries = adapter.EnumerateWeights()!;
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (modelSitesApplied && LoraModelSites.IsModelSiteEntry(layer)) continue;
             string site = $"LoRA '{adapter.Name}' layer {layer} '{proj}'";
             if (region != LoraRegion.Any) throw new LoraNotSupportedException($"{site}: region-scoped entries are not supported by {modelName}.");
             if ((uint)layer >= (uint)numLayers) throw new LoraNotSupportedException($"{site}: the model has {numLayers} layers.");

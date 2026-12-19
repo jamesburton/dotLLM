@@ -1,0 +1,271 @@
+{
+ "peft_version": "0.18.1",
+ "transformers_version": "4.57.6",
+ "rank": 3,
+ "families": {
+  "mamba": {
+   "vocab": 23,
+   "hidden": 16,
+   "tensors": {
+    "base_model.model.backbone.embeddings.base_layer.weight": [
+     23,
+     16
+    ],
+    "base_model.model.backbone.embeddings.lora_embedding_A": [
+     3,
+     23
+    ],
+    "base_model.model.backbone.embeddings.lora_embedding_B": [
+     16,
+     3
+    ],
+    "base_model.model.lm_head.base_layer.weight": [
+     23,
+     16
+    ],
+    "base_model.model.lm_head.lora_A.weight": [
+     3,
+     16
+    ],
+    "base_model.model.lm_head.lora_B.weight": [
+     23,
+     3
+    ]
+   }
+  },
+  "lfm2": {
+   "vocab": 23,
+   "hidden": 16,
+   "tensors": {
+    "base_model.model.lm_head.base_layer.weight": [
+     23,
+     16
+    ],
+    "base_model.model.lm_head.lora_A.weight": [
+     3,
+     16
+    ],
+    "base_model.model.lm_head.lora_B.weight": [
+     23,
+     3
+    ],
+    "base_model.model.model.embed_tokens.base_layer.weight": [
+     23,
+     16
+    ],
+    "base_model.model.model.embed_tokens.lora_embedding_A": [
+     3,
+     23
+    ],
+    "base_model.model.model.embed_tokens.lora_embedding_B": [
+     16,
+     3
+    ]
+   }
+  },
+  "qwen3": {
+   "vocab": 23,
+   "hidden": 16,
+   "tensors": {
+    "base_model.model.lm_head.base_layer.weight": [
+     23,
+     16
+    ],
+    "base_model.model.lm_head.lora_A.weight": [
+     3,
+     16
+    ],
+    "base_model.model.lm_head.lora_B.weight": [
+     23,
+     3
+    ],
+    "base_model.model.model.embed_tokens.base_layer.weight": [
+     23,
+     16
+    ],
+    "base_model.model.model.embed_tokens.lora_embedding_A": [
+     3,
+     23
+    ],
+    "base_model.model.model.embed_tokens.lora_embedding_B": [
+     16,
+     3
+    ]
+   }
+  },
+  "qwen3_tower_bare": {
+   "vocab": 23,
+   "hidden": 16,
+   "tensors": {
+    "base_model.model.embed_tokens.base_layer.weight": [
+     23,
+     16
+    ],
+    "base_model.model.embed_tokens.lora_embedding_A": [
+     3,
+     23
+    ],
+    "base_model.model.embed_tokens.lora_embedding_B": [
+     16,
+     3
+    ]
+   }
+  },
+  "gemma3_text_tower_bare": {
+   "vocab": 23,
+   "hidden": 16,
+   "tensors": {
+    "base_model.model.embed_tokens.base_layer.weight": [
+     23,
+     16
+    ],
+    "base_model.model.embed_tokens.lora_embedding_A": [
+     3,
+     23
+    ],
+    "base_model.model.embed_tokens.lora_embedding_B": [
+     16,
+     3
+    ]
+   }
+  },
+  "bert": {
+   "vocab": 23,
+   "hidden": 16,
+   "tensors": {
+    "base_model.model.embeddings.word_embeddings.lora_embedding_A": [
+     3,
+     23
+    ],
+    "base_model.model.embeddings.word_embeddings.lora_embedding_B": [
+     16,
+     3
+    ]
+   }
+  },
+  "bert_mlm": {
+   "vocab": 23,
+   "hidden": 16,
+   "tensors": {
+    "base_model.model.bert.embeddings.word_embeddings.lora_embedding_A": [
+     3,
+     23
+    ],
+    "base_model.model.bert.embeddings.word_embeddings.lora_embedding_B": [
+     16,
+     3
+    ]
+   }
+  },
+  "olala": {
+   "vocab": 23,
+   "hidden": 10,
+   "tensors": {
+    "base_model.model.lm_head.lora_A.weight": [
+     3,
+     10
+    ],
+    "base_model.model.lm_head.lora_B.weight": [
+     23,
+     3
+    ],
+    "base_model.model.model.embedding.lora_embedding_A": [
+     3,
+     23
+    ],
+    "base_model.model.model.embedding.lora_embedding_B": [
+     10,
+     3
+    ]
+   }
+  },
+  "inkling2": {
+   "vocab": 23,
+   "hidden": 10,
+   "tensors": {
+    "base_model.model.model.llm.embed.lora_embedding_A": [
+     3,
+     23
+    ],
+    "base_model.model.model.llm.embed.lora_embedding_B": [
+     10,
+     3
+    ],
+    "base_model.model.model.llm.unembed.lora_A.weight": [
+     3,
+     10
+    ],
+    "base_model.model.model.llm.unembed.lora_B.weight": [
+     23,
+     3
+    ]
+   }
+  },
+  "nemotron_h": {
+   "vocab": 23,
+   "hidden": 10,
+   "tensors": {
+    "base_model.model.backbone.embeddings.lora_embedding_A": [
+     3,
+     23
+    ],
+    "base_model.model.backbone.embeddings.lora_embedding_B": [
+     10,
+     3
+    ],
+    "base_model.model.lm_head.lora_A.weight": [
+     3,
+     10
+    ],
+    "base_model.model.lm_head.lora_B.weight": [
+     23,
+     3
+    ]
+   }
+  },
+  "mamba3": {
+   "vocab": 23,
+   "hidden": 10,
+   "tensors": {
+    "base_model.model.backbone.embeddings.lora_embedding_A": [
+     3,
+     23
+    ],
+    "base_model.model.backbone.embeddings.lora_embedding_B": [
+     10,
+     3
+    ],
+    "base_model.model.lm_head.lora_A.weight": [
+     3,
+     10
+    ],
+    "base_model.model.lm_head.lora_B.weight": [
+     23,
+     3
+    ]
+   }
+  },
+  "qwen35_multimodal": {
+   "vocab": 23,
+   "hidden": 10,
+   "tensors": {
+    "base_model.model.lm_head.lora_A.weight": [
+     3,
+     10
+    ],
+    "base_model.model.lm_head.lora_B.weight": [
+     23,
+     3
+    ],
+    "base_model.model.model.language_model.embed_tokens.lora_embedding_A": [
+     3,
+     23
+    ],
+    "base_model.model.model.language_model.embed_tokens.lora_embedding_B": [
+     10,
+     3
+    ]
+   }
+  }
+ }
+}
