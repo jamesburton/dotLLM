@@ -349,6 +349,25 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         Assert.True(MaxAbsDiff(logits, Forward(wts, Prompt, ablated)) > Separation, $"ablation {ablated} is not observable");
     }
 
+    /// <summary>#2421: an IQ4_NL-projection Glimmer file on the CPU host takes the generic path (no IQ-specific whole-forward) and matches the reference over the round-tripped weights.</summary>
+    [Fact]
+    public void IqQuantGlimmer_Cpu_Cacheless_MatchesReferenceOverDequantizedWeights()
+    {
+        var wts = BuildWeights(new Cfg());
+        string path = Path.Combine(_scratch, $"muse-iq-{Guid.NewGuid():N}.gguf");
+        File.WriteAllBytes(path, Serialize(wts, iq4nlProjections: true));
+        var (model, gguf, _) = ModelLoader.LoadFromGguf(path, ThreadingConfig.SingleThreaded);
+        using (gguf) using (model)
+        {
+            using ITensor lg = model.Forward(Prompt, Enumerable.Range(0, Prompt.Length).ToArray(), -1, null);
+            var reference = Forward(DequantizeProjections(wts), Prompt, new Ref());
+            double d = MaxAbsDiff(LastRow(lg), reference);
+            Assert.True(d < 5e-2, $"max diff {d:E3}");   // the CPU quantizes activations to Q8_1 for the packed dot
+            // Control: the un-quantized reference is farther off, so the test sees the weights really are IQ4_NL.
+            Assert.True(MaxAbsDiff(LastRow(lg), Forward(wts, Prompt, new Ref())) > d);
+        }
+    }
+
     [Fact]
     public void Forward_IncrementalDecodeWithKvCache_MatchesPrefill()
     {
