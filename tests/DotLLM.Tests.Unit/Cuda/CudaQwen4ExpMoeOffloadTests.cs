@@ -134,7 +134,7 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
         Assert.True(m.RelRes < (variant == CudaQwen4ExpParityTests.RealMixVariant ? ResidentRelL2Mix : ResidentRelL2), $"CPU-expert layers diverge from the resident CUDA model: relL2 {m.RelRes:E3}");
     }
 
-    private OffloadMeasure Measure(string ptx, int variant, int cpuLayers, bool stream)
+    private OffloadMeasure Measure(string ptx, int variant, int cpuLayers, bool stream, Func<int, bool[]>? mask = null)
     {
         bool saved = CudaTransformerModelStreamSwitch.Get();
         CudaTransformerModelStreamSwitch.Set(stream);
@@ -142,7 +142,8 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
         {
             // Force both legs: on a fixture this small the cost model keeps every expert on the CPU, which would leave the streaming leg unexercised.
             DotLLM.Cuda.CudaMoeExpertStream.TestWaveExperts = 2;
-            DotLLM.Cuda.CudaMoeExpertStream.TestSplit = experts => experts / 2;
+            if (mask is null) DotLLM.Cuda.CudaMoeExpertStream.TestSplit = experts => experts / 2;
+            else DotLLM.Cuda.CudaMoeExpertStream.TestMask = mask;   // #2292: a GPU set that is not an id prefix
         }
         try
         {
@@ -212,7 +213,54 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
             CudaTransformerModelStreamSwitch.Set(saved);
             DotLLM.Cuda.CudaMoeExpertStream.TestWaveExperts = null;
             DotLLM.Cuda.CudaMoeExpertStream.TestSplit = null;
+            DotLLM.Cuda.CudaMoeExpertStream.TestMask = null;
         }
+    }
+
+    /// <summary>#2292: every third expert (ids 1, 4, 7, ...) on the GPU: not an id prefix, and no two GPU ids consecutive, so every wave copies expert by expert.</summary>
+    private static bool[] EveryThird(int experts) => Enumerable.Range(0, experts).Select(e => e % 3 == 1).ToArray();
+
+    /// <summary>
+    /// #2292: a GPU expert set that is a mask, not an id prefix (the rows order's general case), streamed in waves over the compacted ids while the CPU leg
+    /// computes the complement: same bounds against the CPU oracle and the all-resident model as the prefix split. Needs page-locking, or
+    /// <c>DOTLLM_CUDA_MOE_STREAM_PAGEABLE=1</c> (ZLUDA: synchronous copies, correctness only).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(4, 2)]
+    [InlineData(CudaQwen4ExpParityTests.RealMixVariant, 2)]
+    [InlineData(4, MoeOffloadOptions.AllLayers)]
+    public void MaskedSplit_MatchesCpuOracle_AndResident(int variant, int cpuLayers)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        long nonPrefix0 = CudaMoeExpertStream.MaskNonPrefixCalls;
+        var m = Measure(ptx, variant, cpuLayers, stream: true, mask: EveryThird);
+        long nonPrefix = CudaMoeExpertStream.MaskNonPrefixCalls - nonPrefix0;
+        output.WriteLine($"MASK split calls with a non-prefix GPU set: {nonPrefix}");
+        Skip.If(m.Streamed == 0, "no expert was streamed (page-locking unavailable: set DOTLLM_CUDA_MOE_STREAM_PAGEABLE=1 on ZLUDA)");
+        Assert.True(m.Computed > 0, "the CPU leg computed no experts");
+        Assert.True(nonPrefix > 0, "no split layer call had a non-prefix GPU set: the mask path was not exercised");
+        AssertWithinBounds(variant, m);
+    }
+
+    /// <summary>
+    /// #2292 negative controls for the mask split, each on the masked run above: (1) the CPU leg ignores the mask and recomputes the GPU's experts
+    /// (double count); (2) a copied wave points each expert at its neighbour's slot position. Both must trip the bounds.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void MaskedSplit_Mutants_TripTheGate(int mutant)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        if (mutant == 1) CudaMoeHostExperts.TestMaskMutant = true; else CudaMoeExpertStream.TestWavePositionMutant = true;
+        try
+        {
+            var m = Measure(ptx, 4, 2, stream: true, mask: EveryThird);
+            Skip.If(m.Streamed == 0, "no expert was streamed (set DOTLLM_CUDA_MOE_STREAM_PAGEABLE=1 on ZLUDA)");
+            output.WriteLine($"MASK mutant {mutant}: relL2 vs CPU {m.RelCpu:E3}, KL {m.KlCpu:E3}, vs resident {m.RelRes:E3}");
+            Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => AssertWithinBounds(4, m));
+        }
+        finally { CudaMoeHostExperts.TestMaskMutant = false; CudaMoeExpertStream.TestWavePositionMutant = false; }
     }
 
     /// <summary>Per-stage decode time on a K-quant fixture, all experts resident and on the CPU leg (split-submit; for the perf campaign, no gate).</summary>
