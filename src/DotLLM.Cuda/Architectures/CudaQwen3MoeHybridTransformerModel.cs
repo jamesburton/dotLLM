@@ -2718,46 +2718,83 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         _lastForwardKvCache = handle;
     }
 
+    /// <summary>One projection the layer loop runs through <see cref="Gemm"/> (or <see cref="SharedGemm"/> when <paramref name="Shared"/>).</summary>
+    internal readonly record struct ProjectionShape(QuantizationType Qt, int OutDim, int InDim, bool Shared);
+
+    /// <summary>
+    /// The scratch a <paramref name="tokens"/>-row forward grows through <see cref="Gemm"/> / <see cref="SharedGemm"/> (#2351, #2292), in F16 elements: the widest weight dequant (<c>m*k</c>), the activation
+    /// staging in (<c>tokens*k</c>, or the q8 staging of an in-place shared-expert MMQ, rows x (k + k/32 x 4) bytes) and out (<c>tokens*m</c>). One row is the GEMV path (no scratch of this kind) and F32 goes
+    /// straight to cuBLAS. <paramref name="sharedInPlace"/> says whether a shared-expert projection of that type and shape is taken in place (no dequant, no output staging).
+    /// </summary>
+    internal static (long Weight, long ActIn, long ActOut) PlanProjectionScratch(int tokens, IEnumerable<ProjectionShape> projections, Func<QuantizationType, int, int, bool> sharedInPlace)
+    {
+        long weight = 0, actIn = 0, actOut = 0;
+        if (tokens <= 1) return (0, 0, 0);
+        foreach (var p in projections)
+        {
+            if (p.Qt == QuantizationType.F32) continue;
+            if (p.Shared && p.Qt != QuantizationType.F16 && sharedInPlace(p.Qt, p.OutDim, p.InDim))
+            {
+                actIn = Math.Max(actIn, (CudaKernels.MmqSingleScratchBytes(tokens, p.InDim) + 1) / 2);
+                continue;
+            }
+            weight = Math.Max(weight, (long)p.OutDim * p.InDim);
+            actIn = Math.Max(actIn, (long)tokens * p.InDim);
+            actOut = Math.Max(actOut, (long)tokens * p.OutDim);
+        }
+        return (weight, actIn, actOut);
+    }
+
     /// <summary>
     /// #2351: allocates, through admission, the scratch a <paramref name="tokens"/>-row forward would otherwise grow inside its layer loop (the routed-MoE row scratch, which asks
-    /// no admission of its own, and the F16 weight-dequant scratch of the widest quantized token-mixer projection over more than one row), so a refusal or a failed allocation
-    /// comes before another handle's rows are replaced. Grow-only: the scratch the forward needs anyway. The qwen4exp and Edge0 paths size and admit theirs up front already
-    /// (<c>Q4Scratch</c>), so they are skipped.
+    /// no admission of its own, the F16 weight-dequant scratch of the widest quantized projection over more than one row, and the F16 activation staging of those projections), so a
+    /// refusal or a failed allocation comes before another handle's rows are replaced. The projections are the token mixers' and the shared experts' (#2292: a shared expert that
+    /// <see cref="SharedGemm"/> takes in place stages its q8 activations in the same F16 input scratch, rows x 1.125 K bytes, which the rows x K halfs planned here cover; one it widens needs
+    /// the dequant scratch like any other). Grow-only: the scratch the forward needs anyway. The qwen4exp and Edge0 paths size and admit theirs up front already (<c>Q4Scratch</c>), so they are skipped.
     /// </summary>
+    internal void PrewarmForwardScratchForTest(int tokens) => PrewarmForwardScratch(tokens);
+
     private void PrewarmForwardScratch(int tokens)
     {
         if (_q4 is not null || _edge0 is not null) return;
         _context.MakeCurrent();
         using var gate = CudaAdmission.GateAllocations($"forward scratch for a {tokens}-token sequence");
         _state.EnsureCapacity(tokens);   // the per-row activation buffers the layer loop reads and writes
-        long widest = 0;
-        void Consider(QuantizationType qt, int outDim, int inDim)
-        {
-            if (tokens > 1 && qt != QuantizationType.F32) widest = Math.Max(widest, (long)outDim * inDim);
-        }
+        var projections = new List<ProjectionShape>();
+        void Add(QuantizationType qt, int outDim, int inDim, bool shared = false) => projections.Add(new ProjectionShape(qt, outDim, inDim, shared));
         foreach (var lw in _layers)
         {
             if (lw.Gdn is { } g)
             {
-                Consider(g.QkvQt, g.QkvOutputDim, g.QkvInputDim);
-                Consider(g.GateQt, g.GateOutputDim, g.GateInputDim);
+                Add(g.QkvQt, g.QkvOutputDim, g.QkvInputDim);
+                Add(g.GateQt, g.GateOutputDim, g.GateInputDim);
                 if (!g.GatesNarrowedToBf16)
                 {
-                    Consider(g.AlphaQt, g.AlphaOutputDim, g.AlphaInputDim);
-                    Consider(g.BetaQt, g.BetaOutputDim, g.BetaInputDim);
+                    Add(g.AlphaQt, g.AlphaOutputDim, g.AlphaInputDim);
+                    Add(g.BetaQt, g.BetaOutputDim, g.BetaInputDim);
                 }
-                Consider(g.OutQt, g.OutOutputDim, g.OutInputDim);
+                Add(g.OutQt, g.OutOutputDim, g.OutInputDim);
             }
             if (lw.FullAttn is { } a)
             {
-                Consider(a.QQt, a.QOutputDim, a.QInputDim);
-                Consider(a.KQt, a.KOutputDim, a.KInputDim);
-                Consider(a.VQt, a.VOutputDim, a.VInputDim);
-                Consider(a.OQt, a.OOutputDim, a.OInputDim);
+                Add(a.QQt, a.QOutputDim, a.QInputDim);
+                Add(a.KQt, a.KOutputDim, a.KInputDim);
+                Add(a.VQt, a.VOutputDim, a.VInputDim);
+                Add(a.OQt, a.OOutputDim, a.OInputDim);
             }
             if (lw.Moe.NumExperts > 0)
                 _moeScratch.EnsureCapacity(tokens, BuildRoutedMoeLayerWeights(lw.Moe, Config.HiddenSize, IsCpuMoeLayer(lw) ? lw.MoeHost : null));
+            if (lw.Moe.NumExperts > 0 && lw.Moe.SharedRaw)
+            {
+                int sI = lw.Moe.SharedIntermediateSize, hid = Config.HiddenSize;
+                Add(lw.Moe.SharedGateQt, sI, hid, shared: true);
+                Add(lw.Moe.SharedUpQt, sI, hid, shared: true);
+                Add(lw.Moe.SharedDownQt, hid, sI, shared: true);
+            }
         }
+        var (widest, actIn, actOut) = PlanProjectionScratch(tokens, projections, (qt, m, k) => !DisableSharedMmq && CudaKernels.MoeMmqShapeOk(m, k) && _kernels.HasMoeMmq(qt));
+        if (actIn > 0) EnsureActivF16InScratch(actIn);
+        if (actOut > 0) EnsureActivF16OutScratch(actOut);
         if (widest > 0) EnsureDequantScratchF16Weight(widest);
     }
 
@@ -3431,9 +3468,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         _kernels.LaunchConvertF16ToF32(_activF16OutScratch, y, activOutElems, streamH);
     }
 
+    /// <summary>Test observable (#2351 / #2292): how many times a forward scratch (F16 activation in / out, F16 weight dequant) was grown. A forward after <see cref="PrewarmForwardScratch"/> must not move it.</summary>
+    internal long ForwardScratchGrowths { get; private set; }
+
     private void EnsureActivF16InScratch(long halfs)
     {
         if (halfs <= _activF16InScratchElems) return;
+        ForwardScratchGrowths++;
         FreeIfNonZero(ref _activF16InScratch);
         _activF16InScratchElems = 0;
         _activF16InScratch = AllocDevice(halfs * sizeof(ushort));
@@ -3443,6 +3484,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     private void EnsureActivF16OutScratch(long halfs)
     {
         if (halfs <= _activF16OutScratchElems) return;
+        ForwardScratchGrowths++;
         FreeIfNonZero(ref _activF16OutScratch);
         _activF16OutScratchElems = 0;
         _activF16OutScratch = AllocDevice(halfs * sizeof(ushort));
@@ -3454,6 +3496,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     private void EnsureDequantScratchF16Weight(long halfs)
     {
         if (halfs <= _dequantScratchElems) return;
+        ForwardScratchGrowths++;
         // Round up to a whole K-quant super-block: dequant_q{2,3,4,5,6}_k_f16 are driven by a
         // super-block count and each block unconditionally writes all 256 of its elements, with no
         // per-element tail guard. Every block-quantised GGUF tensor has a row length that is a
