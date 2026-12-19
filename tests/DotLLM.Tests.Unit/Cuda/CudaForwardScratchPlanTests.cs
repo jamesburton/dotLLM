@@ -12,6 +12,7 @@ namespace DotLLM.Tests.Unit.Cuda;
 /// GPU. Before this plan the prewarm covered only the token mixers' weight dequant: the activation staging and the shared experts' scratch still grew inside the layer loop, after admission. Mutants
 /// (each must fail): the shared projections left out of the plan; the activation staging left out; an in-place shared expert planned as a dequant.
 /// </summary>
+[Collection(CudaCollection.Name)]   // serial: the plan-mutant seam is a static
 public sealed class CudaForwardScratchPlanTests
 {
     private static readonly Func<QuantizationType, int, int, bool> InPlace = (_, m, k) => CudaKernels.MoeMmqShapeOk(m, k);
@@ -19,6 +20,53 @@ public sealed class CudaForwardScratchPlanTests
 
     private static (long Weight, long ActIn, long ActOut) Plan(int tokens, Shape[] p, Func<QuantizationType, int, int, bool>? inPlace = null)
         => CudaQwen3MoeHybridTransformerModel.PlanProjectionScratch(tokens, p, inPlace ?? InPlace);
+
+    /// <summary>An independent oracle of the plan: widest m*k, tokens * widest k, tokens * widest m over the non-F32, non-in-place projections, plus the q8 staging of in-place shared experts.</summary>
+    private static (long, long, long) Oracle(int tokens, Shape[] ps, Func<QuantizationType, int, int, bool> inPlace)
+    {
+        long w = 0, i = 0, o = 0;
+        foreach (var p in ps)
+        {
+            if (p.Qt == QuantizationType.F32) continue;
+            if (p.Shared && p.Qt != QuantizationType.F16 && inPlace(p.Qt, p.OutDim, p.InDim)) { i = Math.Max(i, (CudaKernels.MmqSingleScratchBytes(tokens, p.InDim) + 1) / 2); continue; }
+            w = Math.Max(w, (long)p.OutDim * p.InDim); i = Math.Max(i, (long)tokens * p.InDim); o = Math.Max(o, (long)tokens * p.OutDim);
+        }
+        return (w, i, o);
+    }
+
+    // Widest m*k, widest k and widest m come from three different projections, plus a shared expert in place and one widened.
+    private static readonly Shape[] Mixed =
+    [
+        new Shape(QuantizationType.Q8_0, 1024, 64, false), new Shape(QuantizationType.Q4_K, 64, 1024, false), new Shape(QuantizationType.Q6_K, 512, 512, false),
+        new Shape(QuantizationType.Q4_K, 512, 2048, true), new Shape(QuantizationType.Q4_K, 520, 256, true),
+    ];
+
+    [Fact]
+    public void PlanEqualsTheIndependentOracle_WhenTheWidestsComeFromDifferentProjections()
+    {
+        foreach (int tokens in new[] { 2, 16, 4096 })
+            foreach (var inPlace in new[] { InPlace, Never })
+                Assert.Equal(Oracle(tokens, Mixed, inPlace), Plan(tokens, Mixed, inPlace));
+    }
+
+    /// <summary>Each plan mutant (the test seam in PlanProjectionScratch) must move the plan off the oracle on the Mixed set, i.e. the assertion above fails under it.</summary>
+    [Theory]
+    [InlineData(1, "the largest projection left out")]
+    [InlineData(2, "sized for one row instead of the chunk")]
+    [InlineData(3, "the output staging dropped")]
+    [InlineData(4, "the weight dequant dropped")]
+    public void PlanMutants_AreCaughtByTheOracleComparison(int mutant, string what)
+    {
+        var expected = Oracle(16, Mixed, Never);
+        Assert.Equal(expected, Plan(16, Mixed, Never));   // control: unmutated agrees, so a difference below is the mutant
+        try
+        {
+            CudaQwen3MoeHybridTransformerModel.PlanMutantForTest = mutant;
+            Assert.NotEqual(expected, Plan(16, Mixed, Never));
+        }
+        finally { CudaQwen3MoeHybridTransformerModel.PlanMutantForTest = 0; }
+        _ = what;
+    }
 
     [Fact]
     public void OneRow_And_F32_NeedNoScratch()

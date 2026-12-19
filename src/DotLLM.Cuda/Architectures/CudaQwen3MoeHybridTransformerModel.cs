@@ -2745,20 +2745,30 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     {
         long weight = 0, actIn = 0, actOut = 0;
         if (tokens <= 1) return (0, 0, 0);
+        int mutant = PlanMutantForTest;
+        int rows = mutant == 2 ? 1 : tokens;   // test seam: 2 = size for one row instead of the chunk
+        ProjectionShape? skip = null;
+        if (mutant == 1) foreach (var p in projections) if (p.Qt != QuantizationType.F32 && (skip is null || (long)p.OutDim * p.InDim > (long)skip.Value.OutDim * skip.Value.InDim)) skip = p;   // 1 = leave out the largest projection
         foreach (var p in projections)
         {
             if (p.Qt == QuantizationType.F32) continue;
+            if (skip is { } sk && p == sk) continue;
             if (p.Shared && p.Qt != QuantizationType.F16 && sharedInPlace(p.Qt, p.OutDim, p.InDim))
             {
-                actIn = Math.Max(actIn, (CudaKernels.MmqSingleScratchBytes(tokens, p.InDim) + 1) / 2);
+                actIn = Math.Max(actIn, (CudaKernels.MmqSingleScratchBytes(rows, p.InDim) + 1) / 2);
                 continue;
             }
             weight = Math.Max(weight, (long)p.OutDim * p.InDim);
-            actIn = Math.Max(actIn, (long)tokens * p.InDim);
-            actOut = Math.Max(actOut, (long)tokens * p.OutDim);
+            actIn = Math.Max(actIn, (long)rows * p.InDim);
+            actOut = Math.Max(actOut, (long)rows * p.OutDim);
         }
+        if (mutant == 3) actOut = 0;   // 3 = drop one buffer (the output staging)
+        if (mutant == 4) weight = 0;   // 4 = drop another (the weight dequant)
         return (weight, actIn, actOut);
     }
+
+    /// <summary>Test seam for <see cref="PlanProjectionScratch"/> (0 in production): 1 leave out the largest projection, 2 size for one row, 3 drop the output staging, 4 drop the weight dequant.</summary>
+    internal static int PlanMutantForTest;
 
     /// <summary>
     /// #2351: allocates, through admission, the scratch a <paramref name="tokens"/>-row forward would otherwise grow inside its layer loop (the routed-MoE row scratch, which asks
