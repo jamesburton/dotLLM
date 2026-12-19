@@ -19,7 +19,7 @@ namespace DotLLM.Tests.Unit.Vulkan;
 [Trait("Category", "GPU")]
 public sealed class MuseGlimmerVulkanLoraTests : IDisposable
 {
-    private const double Tol = 5e-2, Separation = 2e-1;   // measured values are in the test output of each run
+    private const double Tol = 1e-2, Separation = 2.0;   // Strix Vulkan measured: match 0 .. 1.3e-3 (F32 factors), drop-adapter 5.65 .. 9.78, wrong-layer 6.1 .. 9.5
     private static readonly int[] AllLayers = [0, 1, 2, 3];
     private static readonly int[] Prompt = MuseGlimmerGgufTests.Prompt;
     private readonly ITestOutputHelper _out;
