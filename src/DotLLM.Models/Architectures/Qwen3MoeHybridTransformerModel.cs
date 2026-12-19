@@ -1016,11 +1016,12 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
     {
         if (ReferenceEquals(adapter, _validatedAdapter)) return;
         DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(Qwen3MoeHybridTransformerModel));   // #2171
-        Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(Qwen3MoeHybridTransformerModel));
+        Qwen3MoeHybridLora.RequireKnownSites(adapter, nameof(Qwen3MoeHybridTransformerModel), modelSitesApplied: true);
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(Qwen3MoeHybridTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.Both);   // #2334: EmbedTokens / RunOutputHead apply them
         var moe = Config.Moe!;
         Qwen3MoeHybridLora.RequireFit(adapter, nameof(Qwen3MoeHybridTransformerModel), Config.NumLayers, Config.HiddenSize,
             layer => moe.IsMoeLayer(layer) ? (moe.NumExperts, moe.MoeIntermediateSize) : (0, 0),
-            NonExpertSiteShape);
+            NonExpertSiteShape, modelSitesApplied: true);
         _validatedAdapter = adapter;
     }
 
@@ -1266,6 +1267,9 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
         float* logits = (float*)result.DataPointer;
         Gemm(_outputWeight, _outputQuantType, headIn, logits,
              _outputOutputDim, _outputInputDim, headRows, preQuantizedInput: null);
+        // LM-head LoRA (#2334): the final-normed rows the head projected (full or last-row-only), added to the raw logits.
+        if (_currentAdapter is not null)
+            ModelSiteLora.ApplyHead(_currentAdapter, headIn, logits, headRows, hiddenSize, vocabSize, _threadPool);
 
         if (TensorDump.Enabled)
             TensorDump.Dump2D("result_output", logits, headRows, vocabSize);
@@ -2004,6 +2008,10 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
                 Dequantize.ToFloat32(embPtr + (nint)((long)tokenId * rowBytes), hiddenSize, qt, destSpan);
             }
         }
+
+        // Embedding LoRA (#2334): a column gather of the down factor per token, added to the base rows (this host has no embedding scale).
+        if (_currentAdapter is not null)
+            ModelSiteLora.AddEmbeddingRows(_currentAdapter, tokenIds, hidden, hiddenSize);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -1,0 +1,4 @@
+#version 450
+// F32 -> F16 rounding-mode probe, default conversions (#2246). Body: f16_round_probe.glsl.
+#extension GL_GOOGLE_include_directive : require
+#include "f16_round_probe.glsl"

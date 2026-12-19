@@ -113,5 +113,5 @@ public static class DraftModelLoader
     private static bool UsesDenseHost(Architecture architecture)
         => architecture is not (Architecture.Qwen3MoeHybrid or Architecture.Qwen3HybridDense or Architecture.NemotronH
             or Architecture.NemotronHMoe or Architecture.Lfm2Moe or Architecture.Lfm3 or Architecture.Qwen4Exp
-            or Architecture.Mamba3 or Architecture.Olala or Architecture.Inkling2 or Architecture.Ricursive);
+            or Architecture.Mamba3 or Architecture.Olala or Architecture.Inkling2 or Architecture.Ricursive or Architecture.MuseGlimmer);
 }

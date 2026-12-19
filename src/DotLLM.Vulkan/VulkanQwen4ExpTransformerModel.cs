@@ -59,6 +59,13 @@ public sealed class VulkanQwen4ExpSequenceState : IGdnState
     /// </summary>
     internal int PendingRestoreRow { get; set; } = -1;
 
+    /// <summary>
+    /// #2291: rows of the last read-only verify still to replay into the live GDN / conv state (-1 = none). A verify leaves the live state untouched; its accepted
+    /// rows are replayed at the head of the next forward's first command buffer (all of them unless a rollback lowered it), or by <c>FlushPendingRestore</c> before
+    /// anything reads the state outside a forward.
+    /// </summary>
+    internal int PendingCommitRows { get; set; } = -1;
+
     internal VulkanQwen4ExpSequenceState(VulkanGdnStateCache gdn, Func<VulkanNemotronHKvCache> kvFactory, Qwen4ExpPleState? ple,
         Func<VulkanQwen4ExpIndexerState> indexerFactory)
     {
@@ -69,6 +76,7 @@ public sealed class VulkanQwen4ExpSequenceState : IGdnState
     public void Reset()
     {
         PendingRestoreRow = -1;
+        PendingCommitRows = -1;
         Gdn.Reset();
         _kv?.Rollback(0);
         Ple?.Reset();
@@ -218,6 +226,8 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     }
 
     /// <summary>TEST SEAM (#2299): drops the kernel descriptor caches of the trunk and head cores (after the oracle scratch was (re)allocated).</summary>
+    /// <summary>GDN layers whose Q8_0 alpha / beta GEMVs read the shared qkv / gate Q8_1 row (#2239).</summary>
+    internal long GdnAlphaBetaSharedQuantReads => _core.GdnAlphaBetaSharedQuantReads;
     internal void InvalidateCoreCaches() { _core.Q4InvalidateCaches(); _mtp?.Core.Q4InvalidateCaches(); }
 
     /// <summary>Bytes per token of the K/V + indexer caches in THIS instance's K/V format (what the overflow message and the attach estimate charge).</summary>
@@ -390,6 +400,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
 
     /// <summary>Test/diagnostic hook: receives <c>(name, data, rows, cols)</c> after each block (residual) (null = off, zero cost).</summary>
     internal Action<string, float[], int, int>? Trace { get; set; }
+
+    /// <summary>Test-only (#2290): the layer whose sub-layer taps the next forward captures (-1 = none); read them with <see cref="TakeTaps"/>.</summary>
+    internal int TapLayer { get => _core.Q4TapLayer; set => _core.Q4TapLayer = value; }
+
+    /// <summary>The slots captured at <see cref="TapLayer"/> by the forward that just returned; clears them.</summary>
+    internal List<(string Name, int Rows, int Width, float[] Data)> TakeTaps() => _core.Q4TakeTaps();
 
     /// <summary>Device storage type of every layer's routed gate / down / up bank (F32 = widened because no resident kernel exists for the source quant).</summary>
     internal IReadOnlyList<(Core.Configuration.QuantizationType Gate, Core.Configuration.QuantizationType Down, Core.Configuration.QuantizationType Up)> ExpertBankDeviceTypes
@@ -703,6 +719,14 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// </remarks>
     public bool SupportsSpeculativeVerifyWithAdapter => true;
 
+    /// <inheritdoc/>
+    /// <remarks>
+    /// #2291: <c>Forward(..., adapter, mtpState)</c> records the adapter-applied trunk and the head absorbs its residual rows (the adapter scope ends after the head mixer, so the absorb and the
+    /// draft steps are the base head); the engine verifies with the same row-snapshot / device-argmax / device-Gumbel forwards as without an adapter (#2291 fast: they take the adapter), so a rejection restores a row. Covered by
+    /// <c>VulkanQwen4ExpMtpAdapterTests</c> (greedy identity, a drop-the-adapter mutant that must diverge, zero-scale).
+    /// </remarks>
+    public bool SupportsMtpWithAdapter => true;
+
     private ILoraAdapter? _loraAdmitted;
 
     /// <summary>
@@ -724,7 +748,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         => Array.IndexOf(VulkanLoraSiteNames, proj) >= 0 || proj.StartsWith("mlp.experts.", StringComparison.Ordinal);
 
     /// <summary>This host's uploader contract (#2215): routed experts packed per (layer, projection), every other admitted site staged (the driven Qwen3.5 core applies them).</summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanQwen4ExpTransformerModel), PackExperts: true);
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanQwen4ExpTransformerModel), PackExperts: true, ModelSiteDora: true);
 
     /// <summary>Test seam (mutants, proof counters): the shared Qwen3.5 MoE hybrid core's LoRA hooks drive this model's layers.</summary>
     internal VulkanQwen3MoeHybridTransformerModel.LoraMutantVk LoraMut { get => _core.LoraMut; set => _core.LoraMut = value; }
@@ -735,6 +759,14 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <summary>Test seam: store the stage-1 scratch as BF16 (null = <c>DOTLLM_LORA_TMP</c>).</summary>
     internal bool? LoraTmpBf16 { get => _core.LoraTmpBf16Override; set => _core.LoraTmpBf16Override = value; }
 
+    /// <summary>Test seam: the model-site mutant of the shared host's embedding / LM-head helper (#2333).</summary>
+    internal ModelSiteLoraMutant ModelSiteMutant { get => _core.ModelSite.Mutant; set => _core.ModelSite.Mutant = value; }
+
+    /// <summary>Embedding / head delta chains recorded (proof hook, #2333).</summary>
+    internal long ModelSiteMidRecordingResets => _core.ModelSite.MidRecordingResets;
+
+    internal (long Embedding, long Head) ModelSiteApplied => (_core.ModelSite.AppliedEmbedding, _core.ModelSite.AppliedHead);
+
     /// <summary>Proof counters: token-level delta dispatches, expert delta dispatches, decode forwards that took the adapter-aware route instead of the fused single-token MoE chain.</summary>
     internal long LoraSiteDispatches => _core.LoraSiteDispatches;
     internal long LoraExpertDispatches => _core.LoraExpertDispatches;
@@ -744,14 +776,14 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <remarks>Whole-adapter admission before any device work: site names, layer kinds and shapes (the CPU model's checks) and the device's rank, descriptor and expert-layout limits.</remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(VulkanQwen4ExpTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333: a DoRA magnitude on a model site is refused by site name
         if (ReferenceEquals(adapter, _loraAdmitted)) return;
-        Qwen4ExpLoraContext.RequireAcceptable(adapter, Config,
-            l => (uint)l < (uint)_moe.Length && _moe[l] is { } b && (b.Edge0 is not null || b.Edge0Mtp is not null), nameof(VulkanQwen4ExpTransformerModel));
+        Qwen4ExpLoraContext.RequireAcceptable(adapter, Config, nameof(VulkanQwen4ExpTransformerModel), _edge0Pack?.Latent ?? 0, VulkanModelSiteSupport.BothDora);
         // #2215: every admitted name must be one this host declares (VulkanLoraSiteNames, staged under LoraSiteContract), so a site the CPU contract grows without a Vulkan hook is
         // refused here instead of being uploaded and never read.
         if (adapter.EnumerateWeights() is { } entries)
             foreach (var (layer, proj, _, _) in entries)
-                if (!IsVulkanLoraSiteName(proj))
+                if (!LoraModelSites.IsModelSiteEntry(layer) && !IsVulkanLoraSiteName(proj))
                     throw new LoraNotSupportedException(
                         $"LoRA adapter '{adapter.Name}' layer {layer} projection '{proj}': admitted by the qwen4exp site contract but not a Vulkan qwen4exp LoRA site; the adapter is refused rather than half applied.");
         _core.Q4RequireLoraDeviceFit(adapter, "qwen4exp", _moe);
@@ -957,13 +989,14 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         // Speculative verify (#820): record the recurrent state after each of the first T-1 rows (GDN scan twin + conv windows + n-gram state).
         _snapValid = false;
         state.Ple?.InvalidateRows();
-        int recorded = snapRows > 0 ? Math.Min(snapRows, T - 1) : 0;
-        Q4GdnRowSnapshots? snap = null;
+        // #2291: read-only verify. EVERY row is recorded (the scan inputs and conv windows, ~1.8 MiB per row), the live GDN / conv state is left to the commit.
+        int recorded = snapRows > 0 && T > 1 ? Math.Min(snapRows, T) : 0;
+        Q4GdnReplayRecord? rec = null;
         if (recorded > 0)
         {
-            snap = EnsureRowSnapshots(recorded);
-            snap.Rows = recorded;
-            if (state.Ple is { } ps) ps.RecordRowCount = recorded;
+            rec = EnsureReplayRecord(recorded);
+            rec.Rows = recorded;
+            if (state.Ple is { } ps) ps.RecordRowCount = recorded - 1;   // the n-gram branch keeps the state after each of the first T-1 rows (the last is the live state)
         }
 
         var submit = _core.Q4Submit;
@@ -1046,7 +1079,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         bool pruneLast = LastLayerPrune && lastTokenLogitsOnly && explicitLastRow && !allRows && T > 1 && mtp is null && recorded == 0 && Trace is null && _tier is null
                         && adapter is null;   // #2252: an adapter forward keeps every row through the last layer (its deltas are staged and checked per full-row forward)
         Begin();
-        if (state.PendingRestoreRow >= 0) RecordPendingRestore(cmd, state);   // #2239 V3b: the previous round's rollback, in this submission
+        if (state.PendingRestoreRow >= 0 || state.PendingCommitRows >= 0) RecordPendingRestore(cmd, state);   // #2239 V3b / #2291: the previous round's commit or rollback, in this submission
         if (_tier is { } tier)
         {
             if (T != 1) throw new NotSupportedException("Tiered routed experts support single-row forwards only (MTP verify / batched rows need the resident bank).");
@@ -1077,6 +1110,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         if (pleDevice) RecordPleDeviceStart(cmd, tokenIds, state, T);
         RecordEmbedding(cmd, tokenIds);
         Barrier();
+        if (_core.CurrentVkLora is { } embLora) _core.ModelSite.ApplyEmbedding(cmd, embLora, tokenIds, st.HiddenState, _vocab, H);   // #2333: before the stream broadcast (and any PLE step)
         _core.Q4Stage("embed");
         _gr.RecordBroadcast(cmd, _res, st.HiddenState, T, S, H);
         Barrier();
@@ -1164,12 +1198,15 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             }
 
             // ── token mixer ──
+            _core.Q4Tap(cmd, "blk.res_in", il, _res, T, row);   // #2290 test-only taps (null / -1 in production)
             GrRead(_attnGr[il], _res, T, inject: true, Qwen4ExpLoraSites.AttnHc, il);
+            _core.Q4Tap(cmd, "blk.mixer_in", il, st.NormOutput, T, H);
             if (Config.HybridLayout!.LayerKind[il] == HybridLayerKind.GatedDeltaNet)
-                _core.Q4RecordGdn(cmd, il, T, _eps, state.Gdn, _sigmoidGate, snap);
+                _core.Q4RecordGdn(cmd, il, T, _eps, state.Gdn, _sigmoidGate, rec: rec);
             else
                 _core.Q4RecordAttention(cmd, il, T, positions, kv);
             Barrier();
+            _core.Q4Tap(cmd, "blk.mixer_out", il, st.NormOutput, T, H);
             // #2239 P6: the token mixer above has written this layer's KV / recurrent / indexer state for every row. Everything after it in the LAST
             // layer only feeds the head, which reads one row: compact that row (residual, block output, inject gains) to row 0 and run the rest at 1 row.
             bool lastRowHere = pruneLast && il == Config.NumLayers - 1;
@@ -1186,16 +1223,19 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             _gr.RecordWrite(cmd, _res, st.NormOutput, _gains, Tl, S, H);
             Barrier();
             _core.Q4Stage("gr_write_x");
+            _core.Q4Tap(cmd, "blk.res_post_mixer", il, _res, Tl, row);
             if (splitHalves) SplitHalf();
 
             // ── MoE ──
             GrRead(_ffnGr[il], _res, Tl, inject: true, Qwen4ExpLoraSites.MlpHc, il);
+            _core.Q4Tap(cmd, "blk.ffn_in", il, st.NormOutput, Tl, H);
             _core.Q4RecordMoe(cmd, _moe[il], Tl, il);
             Barrier();
             _core.Q4Stage("moe_total");
             _gr.RecordWrite(cmd, _res, st.NormOutput, _gains, Tl, S, H);
             Barrier();
             _core.Q4Stage("gr_write_x");
+            _core.Q4Tap(cmd, "blk.res_post_moe", il, _res, Tl, row);
             if (splitHalves) SplitHalf();
             if (il == splitAt)
             {
@@ -1226,10 +1266,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             VulkanQwen3MoeHybridTransformerModel.Q4Copy(cmd, _res, _headRes, pruneLast ? 0UL : (ulong)((T - 1) * rowBytes), 0, (ulong)rowBytes);   // pruned: the last layer left its row at row 0
             Barrier();
             GrRead(_headGr, _headRes, 1, inject: false, Qwen4ExpLoraSites.HeadHc, Qwen4ExpLoraSites.HeadLayer);
+            var siteLora = _core.CurrentVkLora;   // the scope ends before the LM head (the head mixer was its last token-level site); the model-level lm_head site still needs the factors (#2333)
             if (adapter is not null) _core.LoraEnd();
             _core.Q4Stage("head_gr");
             _core.Q4RecordMatmul(cmd, w0.OutputWeight, w0.OutputDeviceQuantType, st.NormOutput, st.Logits,
                 outputDim: w0.OutputOutputDim, inputDim: w0.OutputInputDim, seqLen: 1);
+            if (siteLora is not null) _core.ModelSite.ApplyHead(cmd, siteLora, st.NormOutput, st.Logits, 1, H, _vocab);   // #2333: lm_head delta on the raw logits
             _core.Q4Stage("lm_head");
             bool argMax1 = !argMaxOut.IsEmpty;   // a 1-row verify (k = 0 calibration round, or k clamped to 0 at the end of the context)
             if (argMax1)
@@ -1253,6 +1295,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         // All rows: head mixer over all T rows, then the LM head in chunks so the device logits scratch stays small
         // (a 2K window x 248K vocab is 2 GB; the host result tensor is the only full-size allocation).
         GrRead(_headGr, _res, T, inject: false, Qwen4ExpLoraSites.HeadHc, Qwen4ExpLoraSites.HeadLayer);
+        var chunkSiteLora = _core.CurrentVkLora;   // #2333
         if (adapter is not null) _core.LoraEnd();
         _core.Q4Stage("head_gr");
         const int Chunk = 32;
@@ -1270,6 +1313,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
                 Barrier();
                 _core.Q4RecordMatmul(cmd, w0.OutputWeight, w0.OutputDeviceQuantType, _headIn!, _headLogits!,
                     outputDim: w0.OutputOutputDim, inputDim: w0.OutputInputDim, seqLen: n);
+                if (chunkSiteLora is not null) _core.ModelSite.ApplyHead(cmd, chunkSiteLora, _headIn!, _headLogits!, n, H, _vocab);   // #2333
                 _core.Q4Stage("lm_head");
                 if (argMax)
                 {
@@ -1314,7 +1358,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     {
         _qsa.Begin(null);
         if (state.Ple is { } ps) ps.RecordRowCount = 0;
-        if (recorded > 0) { _snapBase = positions[0]; _snapRowsRecorded = recorded; _snapValid = true; }
+        if (recorded > 0) { _snapBase = positions[0]; _snapRowsRecorded = recorded; _snapValid = true; state.PendingCommitRows = recorded; }   // #2291: every row accepted unless a rollback says otherwise
         if (mtp is not null && foldedCells >= 0)
             FinishFoldedAbsorb(mtp, tokenIds.Length, positions[0], foldedCells);   // recorded into the forward's own submission
         else if (mtp is not null)
@@ -1941,7 +1985,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         _headGr.Dispose();
         _res?.Dispose(); _xn?.Dispose(); _low?.Dispose(); _mix?.Dispose(); _gains?.Dispose(); _headRes?.Dispose();
         _headIn?.Dispose(); _headLogits?.Dispose();
-        _snapGdn?.Dispose(); _snapKernel?.Dispose();
+        _replay?.Dispose();
         Interlocked.Exchange(ref _spareGdnCheckpoint, null)?.Dispose();
         Interlocked.Exchange(ref _sparePleHistCheckpoint, null)?.Dispose();
         _gr.Dispose(); _groupRms.Dispose(); _groupRmsOop?.Dispose(); _grNormInject?.Dispose(); _sigmoidGate.Dispose();

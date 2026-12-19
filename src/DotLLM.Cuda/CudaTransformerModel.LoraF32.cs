@@ -40,6 +40,7 @@ public sealed unsafe partial class CudaTransformerModel
         List<string>? bad = null;
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (LoraModelSites.IsModelSiteEntry(layer)) continue;   // the embedding / LM-head sites: admitted by LoraModelSites.Require, applied by CudaModelSiteLora (#2332)
             string? why = null;
             if (region != LoraRegion.Any) why = "region-scoped entries are not supported";
             else if ((uint)layer >= (uint)_weights.Layers.Length) why = $"the model has {_weights.Layers.Length} layers";
@@ -77,7 +78,7 @@ public sealed unsafe partial class CudaTransformerModel
         if (_loraReleased is { IsEmpty: false }) DrainReleasedLora();   // #2143: a released adapter's copy goes first, on this model's thread
         if (!ReferenceEquals(_loraF16?.Source, adapter))
         {
-            var staged = CudaLoraWeightsF16.Stage(adapter);   // if it throws, the previous adapter is still live
+            var staged = CudaLoraWeightsF16.Stage(adapter, static p => !CudaModelSiteLora.IsModelSite(p));   // the model-level sites are staged once by CudaModelSiteLora (#2332); if it throws, the previous adapter is still live
             var old = _loraF16;
             _loraF16 = staged;
             old?.Dispose();
@@ -112,7 +113,7 @@ public sealed unsafe partial class CudaTransformerModel
             adapters++;
             tmp = Math.Max(tmp, (long)r.TokenIds.Length * a.Rank * tmpElem);
             if (ReferenceEquals(staged, a)) continue;
-            long bytes = CudaLoraWeightsF16.PlannedBytes(a);
+            long bytes = CudaLoraWeightsF16.PlannedBytes(a, static p => !CudaModelSiteLora.IsModelSite(p));
             extra += bytes;                 // the new factors, while the previous adapter's are still resident
             peak = Math.Max(peak, extra);
             extra -= stagedBytes;           // then the previous adapter's are released

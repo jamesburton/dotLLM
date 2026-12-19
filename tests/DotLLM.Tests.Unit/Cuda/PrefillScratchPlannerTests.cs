@@ -99,10 +99,10 @@ public sealed class PrefillScratchPlannerTests
         public bool GiveUpOptional() { RingOff = true; return Live.Remove("ring"); }
 
         /// <summary>One forward in the model's order: K/V capacity, preparation, state, then every chunk's buffers.</summary>
-        public int Forward(int tokens, bool allRows = false, int pinned = 0)
+        public int Forward(int tokens, bool allRows = false, int pinned = 0, bool newSequence = false)
         {
             if (mutant == Mutant.PrepareAfterMutation) KvLength += tokens;
-            int chunk = Planner.Prepare(tokens, allRows ? tokens : 1, pinned);
+            int chunk = Planner.Prepare(tokens, allRows ? tokens : 1, pinned, newSequence);
             if (mutant != Mutant.PrepareAfterMutation) KvLength += tokens;
             using var use = Planner.Use();
             if (!RingOff && tokens > 1) Touch("ring", 230 * MiB);
@@ -322,6 +322,80 @@ public sealed class PrefillScratchPlannerTests
 
         static int Chunk(long free, Mutant m) { try { return Card.New(free, m).Forward(2048); } catch (DeviceMemoryAdmissionException) { return 0; } }
         Assert.Contains(Enumerable.Range(0, 340).Select(i => 200L + 7 * i), free => Chunk(free, Mutant.LeakOnRelease) < Chunk(free, Mutant.None));   // and it costs chunk size on some cards
+    }
+
+    // ── #2343: the chunk grows back after a transient squeeze, by one doubling, only at the start of a new sequence ──
+
+    private const int K = PrefillScratchPlanner.GrowAfterForwards;
+
+    /// <summary>A card that had room, a squeeze that stepped the chunk down, the squeeze gone: the chunk regrows one doubling per new sequence once K forwards ran clean, never inside a sequence.</summary>
+    [Fact]
+    public void Chunk_recovers_after_a_transient_squeeze_one_doubling_at_a_new_sequence()
+    {
+        var c = Card.New(4096);
+        Assert.Equal(2048, c.Forward(2048, newSequence: true));
+        Assert.True(c.Planner.Yield());   // the scratch is idle between forwards, and another process takes the memory it gave back
+        c.Budget = 936 * MiB;             // 512 rows is what fits
+        Assert.Equal(512, c.Forward(2048, newSequence: true));
+        Assert.Equal(1, c.Planner.StepDowns);
+        c.Budget = 4096 * MiB;  // and lets go
+
+        for (int i = 0; i < K - 1; i++) Assert.Equal(512, c.Forward(2048, newSequence: i % 2 == 0));   // not yet: the wait is K clean forwards, new sequence or not
+        Assert.Equal(512, c.Forward(2048, newSequence: true));
+        // K clean forwards ran: a forward that is NOT a new sequence still keeps the chunk, however long the wait was
+        Assert.Equal(512, c.Forward(2048, newSequence: false));
+        Assert.Equal(512, c.Planner.ChosenRows);
+        Assert.Equal(1024, c.Forward(2048, newSequence: true));   // the new sequence takes one doubling...
+        Assert.Equal(1024, c.Forward(2048, newSequence: true));   // ...and not another before K more clean forwards
+        for (int i = 0; i < K; i++) c.Forward(2048);
+        Assert.Equal(1024, c.Planner.ChosenRows);
+        Assert.Equal(2048, c.Forward(2048, newSequence: true));
+        Assert.Equal(2, c.Planner.Growths);
+        Assert.Equal(2048, c.Forward(2048, newSequence: true));   // at the ceiling
+        Assert.True(c.Free >= Reserve);
+        Assert.False(c.RingOff);
+    }
+
+    /// <summary>A short prompt cannot prove the larger chunk, so it neither grows the chunk nor spends the wait.</summary>
+    [Fact]
+    public void A_forward_that_would_not_use_the_larger_chunk_does_not_grow_it()
+    {
+        var c = Card.New(936);
+        Assert.Equal(512, c.Forward(2048));
+        c.Budget = 4096 * MiB;
+        for (int i = 0; i < 3 * K; i++) Assert.Equal(512, c.Forward(600, newSequence: true));   // 600 < 1024
+        Assert.Equal(0, c.Planner.Growths);
+        Assert.Equal(0, c.Planner.FailedGrowths);
+        Assert.Equal(1024, c.Forward(2048, newSequence: true));
+    }
+
+    /// <summary>A card that stays tight: the attempts back off, the chunk never moves, nothing is left allocated by a failed attempt and the streaming ring is never given up for it.</summary>
+    [Fact]
+    public void A_permanently_tight_card_does_not_oscillate()
+    {
+        var c = Card.New(936);   // 512 rows fit, 1024 do not
+        Assert.Equal(512, c.Forward(2048, newSequence: true));
+        long live = c.Live.Values.Sum();
+        for (int seq = 0; seq < 400; seq++)
+        {
+            Assert.Equal(512, c.Forward(2048, newSequence: true));
+            Assert.Equal(512, c.Planner.ChosenRows);
+            Assert.Equal(live, c.Live.Values.Sum());   // a failed attempt left exactly the scratch it found
+            Assert.False(c.RingOff);
+        }
+        Assert.Equal(0, c.Planner.Growths);
+        Assert.Equal(0, c.Planner.StepDowns);
+        Assert.InRange(c.Planner.FailedGrowths, 1, 8);   // 400 forwards: the wait doubles up to 32 x K, so only a handful of attempts
+    }
+
+    /// <summary>An explicit chunk is the user's: never grown. A chunk that was never chosen (short prompts) has nothing to grow back.</summary>
+    [Fact]
+    public void Pinned_or_undecided_chunks_do_not_grow()
+    {
+        var c = Card.New(4096);
+        for (int i = 0; i < 3 * K; i++) Assert.Equal(1024, c.Forward(2048, pinned: 1024, newSequence: true));
+        Assert.Equal(0, c.Planner.ChosenRows);
+        Assert.Equal(0, c.Planner.Growths);
     }
 
     [Fact]

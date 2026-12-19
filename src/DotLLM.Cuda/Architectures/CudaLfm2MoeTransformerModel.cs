@@ -269,6 +269,7 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel : IModel
         fixed (int* p = positions) CudaDriverApi.cuMemcpyHtoD_v2(posDev, (nint)p, (nuint)(t * 4)).ThrowOnError();
         if (_embedLookupQt == QuantizationType.Q4_0) _lfm.EmbeddingQ4(_embedLookup, idDev, hidden, h, t, _stream.Handle);
         else _kernels.LaunchEmbeddingLookupF32(_embedLookup, _embedLookupQt, idDev, hidden, t, h, _stream.Handle);
+        if (_lora is { } msl) _modelSite!.ApplyEmbedding(msl.Weights, idDev, hidden, hiddenIsF16: false, t, _stream.Handle);   // #2332: embedding LoRA (this model has no embedding scale)
         long hb = (long)t * h * 4; float eps = Config.NormEpsilon;
         for (int i = 0; i < _layers.Length; i++)
         {
@@ -304,7 +305,9 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel : IModel
         }
         int rows = lastOnly ? 1 : t; nint headIn = hidden + (nint)((long)(t - rows) * h * 4);
         _kernels.LaunchRmsNormF32(headIn, _outputNorm, headIn, h, eps, rows, _stream.Handle);
-        nint logits = Scratch("logits", (long)rows * Config.VocabSize * 4); Project(_output, headIn, logits, rows); _stream.Synchronize();
+        nint logits = Scratch("logits", (long)rows * Config.VocabSize * 4); Project(_output, headIn, logits, rows);
+        if (_lora is { } mslh) _modelSite!.ApplyHead(mslh.Weights, headIn, logits, f16: false, rows, _stream.Handle);   // #2332: LM-head LoRA on the raw logits
+        _stream.Synchronize();
         var result = UnmanagedTensor.Allocate(new TensorShape(rows, Config.VocabSize), DType.Float32, -1);
         try { CudaDriverApi.cuMemcpyDtoH_v2(result.DataPointer, logits, (nuint)((long)rows * Config.VocabSize * 4)).ThrowOnError(); }
         catch { result.Dispose(); throw; }

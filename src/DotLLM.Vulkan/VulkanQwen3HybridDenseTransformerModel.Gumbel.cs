@@ -1,3 +1,4 @@
+using DotLLM.Core.Lora;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Models;
 using DotLLM.Vulkan.Kernels;
@@ -60,7 +61,17 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
     public void ForwardGumbelSampled(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
         IMtpState? mtpState, bool recurrentRowSnapshots, ulong seed, int firstTokenIndex, float invTemperature, GumbelFilter filter,
         Span<int> sampledIds)
+        => ForwardGumbelSampled(tokenIds, positions, deviceId, kvCache, adapter: null, mtpState, recurrentRowSnapshots, seed, firstTokenIndex,
+            invTemperature, filter, sampledIds);
+
+    /// <inheritdoc/>
+    /// <remarks>#2291: the forward whose LM-head rows are drawn on the device runs under the adapter, so the draw is over the adapter-applied logits.</remarks>
+    public void ForwardGumbelSampled(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter,
+        IMtpState? mtpState, bool recurrentRowSnapshots, ulong seed, int firstTokenIndex, float invTemperature, GumbelFilter filter,
+        Span<int> sampledIds)
     {
+        if (adapter is not null) AdapterGumbelForwards++;
+        if (DropAdapterInGumbelForward) adapter = null;
         int rows = tokenIds.Length;
         if (!filter.IsNone && !SupportsDeviceGumbelFilter)
             throw new NotSupportedException($"{nameof(VulkanQwen3HybridDenseTransformerModel)}: no filtered device Gumbel sampling.");
@@ -84,8 +95,8 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel
         try
         {
             using var placeholder = recurrentRowSnapshots
-                ? ForwardWithRecurrentSnapshots(tokenIds, positions, deviceId, kvCache, mtpState)
-                : Forward(tokenIds, positions, deviceId, kvCache, adapter: null, mtpState);
+                ? ForwardWithRecurrentSnapshots(tokenIds, positions, deviceId, kvCache, adapter, mtpState)
+                : Forward(tokenIds, positions, deviceId, kvCache, adapter, mtpState);
         }
         finally
         {
