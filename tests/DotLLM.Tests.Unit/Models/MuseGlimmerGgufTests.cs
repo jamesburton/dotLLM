@@ -1,0 +1,322 @@
+using System.Runtime.InteropServices;
+using Architecture = DotLLM.Core.Configuration.Architecture;
+using DotLLM.Core.Attention;
+using DotLLM.Core.Configuration;
+using DotLLM.Core.Models;
+using DotLLM.Engine.KvCache;
+using DotLLM.Core.Tensors;
+using DotLLM.Models;
+using DotLLM.Models.Gguf;
+using Xunit;
+
+namespace DotLLM.Tests.Unit.Models;
+
+/// <summary>
+/// GGUF <c>muse-glimmer</c> on the CPU backend (#2405). The forward is compared against an independent double-precision reference
+/// written from llama.cpp's <c>muse-glimmer.cpp</c> (commit 79513e8fb). Every semantic the architecture adds has an ablation arm: the reference
+/// is re-run with that one feature changed and the test asserts the ablated logits differ from the real model by far more than the parity
+/// tolerance, so the fixture can tell right from wrong (and a production mutant that makes the model behave like an ablation fails the parity test).
+/// </summary>
+public sealed class MuseGlimmerGgufTests : IDisposable
+{
+    private readonly string _scratch = Path.Combine(Path.GetTempPath(), $"dotllm-muse-{Guid.NewGuid():N}");
+    public MuseGlimmerGgufTests() => Directory.CreateDirectory(_scratch);
+    public void Dispose() { try { Directory.Delete(_scratch, recursive: true); } catch { /* best-effort */ } }
+
+    // 3 sliding : 1 global, window 4, prompt 12 tokens: the window cuts keys on the sliding layers; the global layer sees all 12.
+    private sealed record Cfg
+    {
+        public int Layers = 4, Hidden = 64, Heads = 4, KvHeads = 2, HeadDim = 16, Ffn = 96, Vocab = 96, Window = 4;
+        public float RopeBase = 10000f, NormEps = 1e-5f, LogitScale = 3.0f, Softcap = 5.0f;
+        public float SublayerScale = 1f;   // < 1 shrinks attn_output / ffn_down so the post-norm epsilon is observable
+        public bool[] Sliding = [true, true, true, false];
+        public uint Seed = 0x6d757365;
+    }
+
+    private sealed class Layer
+    {
+        public required float[] AttnNorm, Q, K, V, Gate, O, QNorm, KNorm, PostAttnNorm, FfnNorm, FfnGate, FfnUp, FfnDown, PostFfnNorm;
+    }
+
+    private sealed class W
+    {
+        public required Cfg C;
+        public required float[] Embd, OutNorm, Output;
+        public required Layer[] Layers;
+    }
+
+    private static W BuildWeights(Cfg c)
+    {
+        var rng = new SyntheticGemma4Gguf.Xorshift(c.Seed);
+        float[] Mat(long n, float s) { var f = new float[n]; for (long i = 0; i < n; i++) f[i] = rng.NextSigned(s); return f; }
+        float[] Norm(int n) { var f = new float[n]; for (int i = 0; i < n; i++) f[i] = 1.0f + rng.NextSigned(0.3f); return f; }
+        int qd = c.Heads * c.HeadDim, kvd = c.KvHeads * c.HeadDim;
+        var layers = new Layer[c.Layers];
+        for (int l = 0; l < c.Layers; l++)
+            layers[l] = new Layer
+            {
+                AttnNorm = Norm(c.Hidden), Q = Mat((long)qd * c.Hidden, 0.6f), K = Mat((long)kvd * c.Hidden, 0.6f), V = Mat((long)kvd * c.Hidden, 0.5f),
+                Gate = Mat((long)qd * c.Hidden, 0.8f),   // large enough that sigmoid is far from 1 and 0.5: the gate visibly changes the output
+                O = Mat((long)c.Hidden * qd, 0.4f * c.SublayerScale), QNorm = Norm(c.HeadDim), KNorm = Norm(c.HeadDim),
+                PostAttnNorm = Norm(c.Hidden), FfnNorm = Norm(c.Hidden),
+                FfnGate = Mat((long)c.Ffn * c.Hidden, 0.3f), FfnUp = Mat((long)c.Ffn * c.Hidden, 0.3f),
+                FfnDown = Mat((long)c.Hidden * c.Ffn, 0.3f * c.SublayerScale), PostFfnNorm = Norm(c.Hidden),
+            };
+        return new W { C = c, Embd = Mat((long)c.Vocab * c.Hidden, 0.5f), OutNorm = Norm(c.Hidden), Output = Mat((long)c.Vocab * c.Hidden, 0.5f), Layers = layers };
+    }
+
+    private static byte[] Serialize(W wts)
+    {
+        var c = wts.C;
+        const string arch = "muse-glimmer";
+        var w = new GgufWriter();
+        w.AddString("general.architecture", arch);
+        w.AddString("general.name", "synthetic-muse-glimmer");
+        w.AddUInt32("general.alignment", 32);
+        w.AddUInt32($"{arch}.context_length", 256);
+        w.AddUInt32($"{arch}.embedding_length", (uint)c.Hidden);
+        w.AddUInt32($"{arch}.block_count", (uint)c.Layers);
+        w.AddUInt32($"{arch}.feed_forward_length", (uint)c.Ffn);
+        w.AddUInt32($"{arch}.attention.head_count", (uint)c.Heads);
+        w.AddUInt32($"{arch}.attention.head_count_kv", (uint)c.KvHeads);
+        w.AddUInt32($"{arch}.attention.key_length", (uint)c.HeadDim);
+        w.AddUInt32($"{arch}.attention.value_length", (uint)c.HeadDim);
+        w.AddFloat32($"{arch}.attention.layer_norm_rms_epsilon", c.NormEps);
+        w.AddFloat32($"{arch}.rope.freq_base", c.RopeBase);
+        w.AddUInt32($"{arch}.rope.dimension_count", (uint)c.HeadDim);
+        w.AddUInt32($"{arch}.attention.sliding_window", (uint)c.Window);
+        w.AddFloat32($"{arch}.final_logit_softcapping", c.Softcap);
+        w.AddFloat32($"{arch}.logit_scale", c.LogitScale);
+        w.AddBoolArray($"{arch}.attention.sliding_window_pattern", c.Sliding);
+        w.AddString("tokenizer.ggml.model", "llama");
+        var tokens = new string[c.Vocab]; var types = new int[c.Vocab];
+        for (int i = 0; i < c.Vocab; i++) { tokens[i] = i switch { 0 => "<unk>", 1 => "<s>", 2 => "</s>", _ => $"tok{i}" }; types[i] = i == 0 ? 2 : i is 1 or 2 ? 3 : 1; }
+        w.AddStringArray("tokenizer.ggml.tokens", tokens);
+        w.AddFloat32Array("tokenizer.ggml.scores", new float[c.Vocab]);
+        w.AddInt32Array("tokenizer.ggml.token_type", types);
+        w.AddUInt32("tokenizer.ggml.bos_token_id", 1);
+        w.AddUInt32("tokenizer.ggml.eos_token_id", 2);
+        w.AddUInt32("tokenizer.ggml.unknown_token_id", 0);
+
+        void Mat(string name, float[] f, params int[] dims) => w.AddTensor(name, dims, (uint)QuantizationType.F32, MemoryMarshal.AsBytes(f.AsSpan()).ToArray());
+        int qd = c.Heads * c.HeadDim, kvd = c.KvHeads * c.HeadDim;
+        Mat("token_embd.weight", wts.Embd, c.Hidden, c.Vocab);
+        for (int l = 0; l < c.Layers; l++)
+        {
+            var L = wts.Layers[l]; string p = $"blk.{l}";
+            Mat($"{p}.attn_norm.weight", L.AttnNorm, c.Hidden);
+            Mat($"{p}.attn_q.weight", L.Q, c.Hidden, qd);
+            Mat($"{p}.attn_k.weight", L.K, c.Hidden, kvd);
+            Mat($"{p}.attn_v.weight", L.V, c.Hidden, kvd);
+            Mat($"{p}.attn_gate.weight", L.Gate, c.Hidden, qd);
+            Mat($"{p}.attn_output.weight", L.O, qd, c.Hidden);
+            Mat($"{p}.attn_q_norm.weight", L.QNorm, c.HeadDim);
+            Mat($"{p}.attn_k_norm.weight", L.KNorm, c.HeadDim);
+            Mat($"{p}.post_attention_norm.weight", L.PostAttnNorm, c.Hidden);
+            Mat($"{p}.ffn_norm.weight", L.FfnNorm, c.Hidden);
+            Mat($"{p}.ffn_gate.weight", L.FfnGate, c.Hidden, c.Ffn);
+            Mat($"{p}.ffn_up.weight", L.FfnUp, c.Hidden, c.Ffn);
+            Mat($"{p}.ffn_down.weight", L.FfnDown, c.Ffn, c.Hidden);
+            Mat($"{p}.post_ffw_norm.weight", L.PostFfnNorm, c.Hidden);
+        }
+        Mat("output_norm.weight", wts.OutNorm, c.Hidden);
+        Mat("output.weight", wts.Output, c.Hidden, c.Vocab);
+        return w.Build();
+    }
+
+    /// <summary>One knob per semantic; the default instance is llama.cpp's behaviour.</summary>
+    private sealed record Ref
+    {
+        public bool Gate = true;
+        public bool RopeOnGlobal = false;          // llama.cpp: global layers are NoPE
+        public bool SoftcapBeforeScale = false;    // llama.cpp: scale THEN softcap
+        public int? Window = null;                 // null = cfg window, distance < window is visible
+        public bool EmbeddingNorm = true;
+        public double PostNormEps = 1e-8;
+        public bool Softcap = true;
+    }
+
+    private static double[] Forward(W wts, int[] toks, Ref r)
+    {
+        var c = wts.C; int H = c.Hidden, hd = c.HeadDim, nh = c.Heads, nkv = c.KvHeads, T = toks.Length, group = nh / nkv;
+        int window = r.Window ?? c.Window;
+        double[] RmsNorm(double[] x, float[]? w, double eps)
+        {
+            double ms = 0; foreach (var v in x) ms += v * v; ms /= x.Length; double s = 1.0 / Math.Sqrt(ms + eps);
+            var o = new double[x.Length]; for (int i = 0; i < x.Length; i++) o[i] = x[i] * s * (w is null ? 1.0 : w[i]); return o;
+        }
+        double[] MatVec(float[] m, int outD, int inD, double[] x)
+        {
+            var o = new double[outD]; for (int i = 0; i < outD; i++) { double a = 0; for (int j = 0; j < inD; j++) a += (double)m[(long)i * inD + j] * x[j]; o[i] = a; } return o;
+        }
+        void Rope(double[] v, int off, int pos)   // NORM: adjacent pairs (2i, 2i+1), llama.cpp LLAMA_ROPE_TYPE_NORM
+        {
+            for (int i = 0; i < hd / 2; i++)
+            {
+                double th = pos * Math.Pow(c.RopeBase, -2.0 * i / hd), cs = Math.Cos(th), sn = Math.Sin(th);
+                double a = v[off + 2 * i], b = v[off + 2 * i + 1];
+                v[off + 2 * i] = a * cs - b * sn; v[off + 2 * i + 1] = a * sn + b * cs;
+            }
+        }
+        var x = new double[T][];
+        for (int t = 0; t < T; t++)
+        {
+            var e = new double[H]; for (int i = 0; i < H; i++) e[i] = wts.Embd[(long)toks[t] * H + i];
+            x[t] = r.EmbeddingNorm ? RmsNorm(e, null, c.NormEps) : e;
+        }
+        for (int l = 0; l < c.Layers; l++)
+        {
+            var L = wts.Layers[l]; bool sliding = c.Sliding[l];
+            var q = new double[T][]; var k = new double[T][]; var v = new double[T][]; var g = new double[T][];
+            for (int t = 0; t < T; t++)
+            {
+                var n = RmsNorm(x[t], L.AttnNorm, c.NormEps);
+                q[t] = MatVec(L.Q, nh * hd, H, n); k[t] = MatVec(L.K, nkv * hd, H, n); v[t] = MatVec(L.V, nkv * hd, H, n);
+                g[t] = MatVec(L.Gate, nh * hd, H, n);
+                for (int h = 0; h < nh; h++) { var s = RmsNorm(q[t][(h * hd)..((h + 1) * hd)], L.QNorm, c.NormEps); Array.Copy(s, 0, q[t], h * hd, hd); }
+                for (int h = 0; h < nkv; h++) { var s = RmsNorm(k[t][(h * hd)..((h + 1) * hd)], L.KNorm, c.NormEps); Array.Copy(s, 0, k[t], h * hd, hd); }
+                if (sliding || r.RopeOnGlobal)
+                {
+                    for (int h = 0; h < nh; h++) Rope(q[t], h * hd, t);
+                    for (int h = 0; h < nkv; h++) Rope(k[t], h * hd, t);
+                }
+            }
+            for (int t = 0; t < T; t++)
+            {
+                var ao = new double[nh * hd];
+                for (int h = 0; h < nh; h++)
+                {
+                    int kh = h / group; var sc = new List<(int j, double s)>();
+                    for (int j = 0; j <= t; j++)
+                    {
+                        if (sliding && t - j >= window) continue;   // llama.cpp LLAMA_SWA_TYPE_STANDARD: masked when pos - p0 >= n_swa
+                        double d = 0; for (int i = 0; i < hd; i++) d += q[t][h * hd + i] * k[j][kh * hd + i];
+                        sc.Add((j, d / Math.Sqrt(hd)));
+                    }
+                    double m = sc.Max(p => p.s), z = sc.Sum(p => Math.Exp(p.s - m));
+                    foreach (var (j, s) in sc) { double p = Math.Exp(s - m) / z; for (int i = 0; i < hd; i++) ao[h * hd + i] += p * v[j][kh * hd + i]; }
+                }
+                if (r.Gate) for (int i = 0; i < ao.Length; i++) ao[i] *= 1.0 / (1.0 + Math.Exp(-g[t][i]));
+                var o = MatVec(L.O, H, nh * hd, ao);
+                o = RmsNorm(o, L.PostAttnNorm, r.PostNormEps);
+                for (int i = 0; i < H; i++) x[t][i] += o[i];
+            }
+            for (int t = 0; t < T; t++)
+            {
+                var n = RmsNorm(x[t], L.FfnNorm, c.NormEps);
+                var gt = MatVec(L.FfnGate, c.Ffn, H, n); var up = MatVec(L.FfnUp, c.Ffn, H, n);
+                for (int i = 0; i < c.Ffn; i++) gt[i] = gt[i] / (1.0 + Math.Exp(-gt[i])) * up[i];
+                var d = MatVec(L.FfnDown, H, c.Ffn, gt);
+                d = RmsNorm(d, L.PostFfnNorm, r.PostNormEps);
+                for (int i = 0; i < H; i++) x[t][i] += d[i];
+            }
+        }
+        var fin = RmsNorm(x[T - 1], wts.OutNorm, c.NormEps);
+        var logits = MatVec(wts.Output, c.Vocab, H, fin);
+        for (int i = 0; i < logits.Length; i++)
+        {
+            if (!r.Softcap) { logits[i] *= c.LogitScale; continue; }
+            logits[i] = r.SoftcapBeforeScale
+                ? c.Softcap * Math.Tanh(logits[i] / c.Softcap) * c.LogitScale        // wrong order: cap then scale
+                : c.Softcap * Math.Tanh(logits[i] * c.LogitScale / c.Softcap);        // llama.cpp: scale, then cap
+        }
+        return logits;
+    }
+
+    private static readonly int[] Prompt = [1, 17, 5, 44, 9, 71, 30, 8, 55, 12, 63, 21];
+
+    private static unsafe float[] LastRow(ITensor logits)
+    {
+        int rows = logits.Shape[0], vocab = logits.Shape[1]; var row = new float[vocab];
+        new ReadOnlySpan<float>((float*)logits.DataPointer + (long)(rows - 1) * vocab, vocab).CopyTo(row); return row;
+    }
+
+    private (float[] Logits, ModelConfig Config) RunCpu(W wts, int[]? prompt = null)
+    {
+        prompt ??= Prompt;
+        string path = Path.Combine(_scratch, $"muse-{Guid.NewGuid():N}.gguf");
+        File.WriteAllBytes(path, Serialize(wts));
+        var (model, gguf, config) = ModelLoader.LoadFromGguf(path, ThreadingConfig.SingleThreaded);
+        using (gguf) using (model)
+        {
+            using ITensor logits = model.Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), deviceId: -1);
+            return (LastRow(logits), config);
+        }
+    }
+
+    private static double MaxAbsDiff(float[] a, double[] b) { double m = 0; for (int i = 0; i < a.Length; i++) m = Math.Max(m, Math.Abs(a[i] - b[i])); return m; }
+
+    private const double Tol = 2e-3;       // parity tolerance (F32 model vs double reference)
+    private const double Separation = 5e-2; // an ablated reference must be at least this far from the real model
+
+    [Fact]
+    public void Extract_MapsGateNopeSwaPatternAndHead()
+    {
+        var wts = BuildWeights(new Cfg());
+        var (_, cfg) = RunCpu(wts);
+        Assert.Equal(Architecture.MuseGlimmer, cfg.Architecture);
+        Assert.Equal(RoPEType.Norm, cfg.RoPEConfig!.Value.Type);
+        Assert.Equal(new[] { 3 }, cfg.NoRopeLayers!.ToArray());                       // global layers are NoPE
+        Assert.Equal(new int?[] { 4, 4, 4, null }, cfg.PerLayerSlidingWindow!.ToArray());
+        Assert.Equal(5.0f, cfg.FinalLogitSoftcap);
+        Assert.Equal(3.0f, cfg.MuseGlimmer!.LogitScale);
+        Assert.Null(cfg.EmbeddingScale);                                                // no sqrt(hidden) scale: an unscaled RMS-norm instead
+        Assert.True(cfg.UseQkNorm);
+    }
+
+    [Fact]
+    public void Forward_MatchesIndependentReference()
+    {
+        var wts = BuildWeights(new Cfg());
+        var (logits, _) = RunCpu(wts);
+        Assert.True(MaxAbsDiff(logits, Forward(wts, Prompt, new Ref())) < Tol);
+    }
+
+    [Fact]
+    public void Forward_MatchesReference_WhenSublayersAreTiny_PostNormEpsilonIs1e8()
+    {
+        var wts = BuildWeights(new Cfg { SublayerScale = 1e-4f });
+        var (logits, _) = RunCpu(wts);
+        Assert.True(MaxAbsDiff(logits, Forward(wts, Prompt, new Ref())) < Tol);
+        Assert.True(MaxAbsDiff(logits, Forward(wts, Prompt, new Ref { PostNormEps = 1e-5 })) > Separation, "fixture cannot see the post-norm epsilon");
+    }
+
+    [Fact] public void Ablation_GateOff_IsDistinguishable() => AssertSeparated(new Ref { Gate = false });
+    [Fact] public void Ablation_RopeOnGlobalLayers_IsDistinguishable() => AssertSeparated(new Ref { RopeOnGlobal = true });
+    [Fact] public void Ablation_SoftcapBeforeScale_IsDistinguishable() => AssertSeparated(new Ref { SoftcapBeforeScale = true });
+    [Fact] public void Ablation_NoSoftcap_IsDistinguishable() => AssertSeparated(new Ref { Softcap = false });
+    [Fact] public void Ablation_NoEmbeddingNorm_IsDistinguishable() => AssertSeparated(new Ref { EmbeddingNorm = false });
+    [Fact] public void Ablation_WiderWindow_IsDistinguishable() => AssertSeparated(new Ref { Window = 5 });   // off-by-one in the SWA mask
+    [Fact] public void Ablation_NarrowerWindow_IsDistinguishable() => AssertSeparated(new Ref { Window = 3 });
+    [Fact] public void Ablation_NoWindow_IsDistinguishable() => AssertSeparated(new Ref { Window = 1000 });
+
+    private void AssertSeparated(Ref ablated)
+    {
+        var wts = BuildWeights(new Cfg());
+        var (logits, _) = RunCpu(wts);
+        Assert.True(MaxAbsDiff(logits, Forward(wts, Prompt, new Ref())) < Tol);   // control: the real reference still matches
+        Assert.True(MaxAbsDiff(logits, Forward(wts, Prompt, ablated)) > Separation, $"ablation {ablated} is not observable");
+    }
+
+    [Fact]
+    public void Forward_IncrementalDecodeWithKvCache_MatchesPrefill()
+    {
+        var wts = BuildWeights(new Cfg());
+        string path = Path.Combine(_scratch, $"muse-{Guid.NewGuid():N}.gguf");
+        File.WriteAllBytes(path, Serialize(wts));
+        var (model, gguf, config) = ModelLoader.LoadFromGguf(path, ThreadingConfig.SingleThreaded);
+        using (gguf) using (model)
+        {
+            using var cache = new SimpleKvCache(KvGeometry.FromConfig(config), Prompt.Length + 1);
+            float[] last = [];
+            // 8-token prefill, then single-token decode steps (the decode path takes the non-fused QKV branch because of the gate).
+            using (model.Forward(Prompt[..8], Enumerable.Range(0, 8).ToArray(), -1, cache)) { }
+            for (int t = 8; t < Prompt.Length; t++)
+            {
+                using ITensor lg = model.Forward(Prompt.AsSpan(t, 1), [t], -1, cache);
+                last = LastRow(lg);
+            }
+            Assert.True(MaxAbsDiff(last, Forward(wts, Prompt, new Ref())) < Tol);
+        }
+    }
+}
