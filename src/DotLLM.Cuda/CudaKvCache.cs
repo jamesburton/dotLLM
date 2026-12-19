@@ -132,6 +132,15 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
     /// <summary>True when windowed layers keep only their recent rows (compact ring, #2414).</summary>
     internal bool HasSlidingWindows => _rows is not null;
 
+    /// <summary>True when writing position <paramref name="position"/> would compact or reallocate any windowed layer.</summary>
+    internal bool WouldCompact(int position)
+    {
+        if (_rows is null) return false;
+        for (int l = 0; l < _numLayers; l++)
+            if (_rows.TryPlan(l, position, position, _currentLength, out _)) return true;
+        return false;
+    }
+
     /// <summary>Position held in row 0 of <paramref name="layerIndex"/> (0 for a full layer or a cache without windows).</summary>
     /// <param name="layerIndex">Layer index.</param>
     /// <returns>The row base: attention kernels get <c>positionOffset - base</c> and <c>seqKv - base</c>.</returns>

@@ -64,6 +64,8 @@ public sealed class CudaMuseGlimmerRingKvTests : IDisposable
     {
         public readonly CudaTransformerModel Model; private readonly IDisposable _gguf;
         public readonly CudaKvCache Compact, Full;
+        /// <summary>Armed only around the compact-cache forward, so a model-wide mutant leaves the full-cache control unmutated.</summary>
+        public Action? ArmCompact, DisarmCompact;
         public Rig(string path, int maxLen)
         {
             var (m, g, _) = CudaModelLoader.LoadFromGguf(path);
@@ -77,7 +79,10 @@ public sealed class CudaMuseGlimmerRingKvTests : IDisposable
         public double Step(int[] all, int from, int count)
         {
             var toks = all.AsSpan(from, count).ToArray(); var pos = Enumerable.Range(from, count).ToArray();
-            using var a = Model.Forward(toks, pos, 0, Compact);
+            ArmCompact?.Invoke();
+            ITensor a0;
+            try { a0 = Model.Forward(toks, pos, 0, Compact); } finally { DisarmCompact?.Invoke(); }
+            using var a = a0;
             using var b = Model.Forward(toks, pos, 0, Full);
             return Max(LastRow(a), LastRow(b));
         }
@@ -169,7 +174,22 @@ public sealed class CudaMuseGlimmerRingKvTests : IDisposable
     }
 
     [SkippableFact] public void Mutant_RowBaseNotApplied_Dies() => AssertDecodeMutantDies(() => CudaTransformerModel.MuseRowBaseMutant = true);
-    [SkippableFact] public void Mutant_WindowOffByOne_Dies() => AssertDecodeMutantDies(() => CudaTransformerModel.MuseWindowMutant = true);
+    [SkippableFact]
+    public void Mutant_WindowOffByOne_Dies()
+    {
+        Skip.IfNot(CudaPresent(), "No CUDA GPU available");
+        var toks = Tokens(420);
+        try
+        {
+            using var r = NewRig(448);
+            r.ArmCompact = () => CudaTransformerModel.MuseWindowMutant = true;   // the full-cache control stays unmutated
+            r.DisarmCompact = () => CudaTransformerModel.MuseWindowMutant = false;
+            double worst = RunDecodeScenario(r, toks);
+            _out.WriteLine($"mutated worst |compact - full| = {worst:E3}");
+            Assert.True(worst > Separation, $"mutant is not observable: {worst:E3}");
+        }
+        finally { Reset(); }
+    }
     [SkippableFact] public void Mutant_CompactionCopyRangeOffByOne_Dies() => AssertDecodeMutantDies(() => CudaKvCache.CompactCopyMutant = true);
 
     private void AssertDecodeMutantDies(Action arm)
