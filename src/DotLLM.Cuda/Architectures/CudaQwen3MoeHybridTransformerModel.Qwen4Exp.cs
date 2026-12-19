@@ -408,6 +408,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                     throw new NotSupportedException("A q8_0 K/V cache (--cache-type-k/-v q8_0 or DOTLLM_CUDA_QWEN4EXP_KV=q8_0): qwen4exp.ptx has no Q8_0 K/V kernels (stale build); rebuild native/ptx with native/build.ps1.");
                 model._q4eKvQ8 = true;
             }
+            if (edge0Pack is null)
+            {
+                int ctx = Math.Min(moeOffload?.ContextTokens ?? 4096, config.MaxSequenceLength);
+                model.ProveMinimumForward(ctx, PlannerKvBytes(config, model._attentionLayerCount, ctx, moeOffload ?? new MoeOffloadOptions()));
+            }
             return model;
         }
         catch
