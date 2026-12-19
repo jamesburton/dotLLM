@@ -2194,9 +2194,11 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             throw new NotSupportedException($"{Config.Architecture} on this Vulkan model reads cached rows by absolute position; it cannot take a compact sliding-window cache.");
         if (storage == VulkanKvStorage.Tq)
         {
-            // #1892: codes + norms only. Full-length rows on every layer (a compact sliding-window ring of codes is not built; windowed
-            // layers still attend only their window).
+            // #1892: codes + norms only, never a wider copy. Muse Glimmer (#2430) keeps a compact ring of codes and norms on its sliding
+            // layers; every other architecture keeps full-length rows (windowed layers still attend only their window).
             var c = _tqKv ?? throw new NotSupportedException("TurboQuant KV needs TryUseInPlaceTurboQuantKv (the codec constants) first.");
+            if (compactSlidingWindows && Config.Architecture == DotLLM.Core.Configuration.Architecture.MuseGlimmer)
+                return new(_device, KvGeometry.FromConfig(Config, true), maxSeqLen, c.Layout, c.Centroids, c.SignsK, c.SignsV, c.InvSqrtD);
             return new(_device, Config.NumLayers, maxSeqLen, c.Layout, c.Centroids, c.SignsK, c.SignsV, c.InvSqrtD);
         }
         return new(_device, KvGeometry.FromConfig(Config, compactSlidingWindows), maxSeqLen, storage);
