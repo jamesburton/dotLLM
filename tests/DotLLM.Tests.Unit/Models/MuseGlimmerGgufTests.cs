@@ -65,7 +65,7 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         return new W { C = c, Embd = Mat((long)c.Vocab * c.Hidden, 0.5f), OutNorm = Norm(c.Hidden), Output = Mat((long)c.Vocab * c.Hidden, 0.5f), Layers = layers };
     }
 
-    internal static byte[] Serialize(W wts)
+    internal static byte[] Serialize(W wts, bool iq4nlProjections = false)
     {
         var c = wts.C;
         const string arch = "muse-glimmer";
@@ -99,29 +99,80 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         w.AddUInt32("tokenizer.ggml.unknown_token_id", 0);
 
         void Mat(string name, float[] f, params int[] dims) => w.AddTensor(name, dims, (uint)QuantizationType.F32, MemoryMarshal.AsBytes(f.AsSpan()).ToArray());
+        // #2421: the eight per-layer projections as IQ4_NL (an IQ-quant file); the norms, embedding and output head stay F32.
+        void Proj(string name, float[] f, int inK, int outM)
+        {
+            if (!iq4nlProjections) { Mat(name, f, inK, outM); return; }
+            w.AddTensor(name, [inK, outM], (uint)QuantizationType.IQ4_NL, Iq4Nl.Quantize(f, out _));
+        }
         int qd = c.Heads * c.HeadDim, kvd = c.KvHeads * c.HeadDim;
         Mat("token_embd.weight", wts.Embd, c.Hidden, c.Vocab);
         for (int l = 0; l < c.Layers; l++)
         {
             var L = wts.Layers[l]; string p = $"blk.{l}";
             Mat($"{p}.attn_norm.weight", L.AttnNorm, c.Hidden);
-            Mat($"{p}.attn_q.weight", L.Q, c.Hidden, qd);
-            Mat($"{p}.attn_k.weight", L.K, c.Hidden, kvd);
-            Mat($"{p}.attn_v.weight", L.V, c.Hidden, kvd);
-            Mat($"{p}.attn_gate.weight", L.Gate, c.Hidden, qd);
-            Mat($"{p}.attn_output.weight", L.O, qd, c.Hidden);
+            Proj($"{p}.attn_q.weight", L.Q, c.Hidden, qd);
+            Proj($"{p}.attn_k.weight", L.K, c.Hidden, kvd);
+            Proj($"{p}.attn_v.weight", L.V, c.Hidden, kvd);
+            Proj($"{p}.attn_gate.weight", L.Gate, c.Hidden, qd);
+            Proj($"{p}.attn_output.weight", L.O, qd, c.Hidden);
             Mat($"{p}.attn_q_norm.weight", L.QNorm, c.HeadDim);
             Mat($"{p}.attn_k_norm.weight", L.KNorm, c.HeadDim);
             Mat($"{p}.post_attention_norm.weight", L.PostAttnNorm, c.Hidden);
             Mat($"{p}.ffn_norm.weight", L.FfnNorm, c.Hidden);
-            Mat($"{p}.ffn_gate.weight", L.FfnGate, c.Hidden, c.Ffn);
-            Mat($"{p}.ffn_up.weight", L.FfnUp, c.Hidden, c.Ffn);
-            Mat($"{p}.ffn_down.weight", L.FfnDown, c.Ffn, c.Hidden);
+            Proj($"{p}.ffn_gate.weight", L.FfnGate, c.Hidden, c.Ffn);
+            Proj($"{p}.ffn_up.weight", L.FfnUp, c.Hidden, c.Ffn);
+            Proj($"{p}.ffn_down.weight", L.FfnDown, c.Ffn, c.Hidden);
             Mat($"{p}.post_ffw_norm.weight", L.PostFfnNorm, c.Hidden);
         }
         Mat("output_norm.weight", wts.OutNorm, c.Hidden);
         Mat("output.weight", wts.Output, c.Hidden, c.Vocab);
         return w.Build();
+    }
+
+
+    /// <summary>IQ4_NL block quantizer (32 values: Half scale then 16 nibble bytes, low nibbles = elements 0..15), for the #2421 IQ-quant Glimmer fixture.</summary>
+    internal static class Iq4Nl
+    {
+        private static readonly sbyte[] KValues = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+        /// <summary>Quantizes <paramref name="f"/> (rows of a multiple of 32); <paramref name="dequantized"/> is exactly what a reader decodes.</summary>
+        public static byte[] Quantize(float[] f, out float[] dequantized)
+        {
+            const int B = 32, Bytes = 18;
+            if (f.Length % B != 0) throw new ArgumentException("length is not a multiple of 32");
+            var bytes = new byte[f.Length / B * Bytes]; dequantized = new float[f.Length];
+            for (int blk = 0; blk < f.Length / B; blk++)
+            {
+                float amax = 0; for (int j = 0; j < B; j++) amax = Math.Max(amax, Math.Abs(f[blk * B + j]));
+                Half d = (Half)(amax / 127f); float df = (float)d;
+                BitConverter.TryWriteBytes(bytes.AsSpan(blk * Bytes, 2), d);
+                for (int j = 0; j < B; j++)
+                {
+                    float x = df == 0 ? 0 : f[blk * B + j] / df; int best = 0; float bd = float.MaxValue;
+                    for (int k = 0; k < 16; k++) { float e = Math.Abs(x - KValues[k]); if (e < bd) { bd = e; best = k; } }
+                    int o = blk * Bytes + 2 + (j % 16);
+                    bytes[o] |= (byte)(j < 16 ? best : best << 4);
+                    dequantized[blk * B + j] = df * KValues[best];
+                }
+            }
+            return bytes;
+        }
+    }
+
+    /// <summary>The same weights as <see cref="Serialize"/> with <c>iq4nlProjections</c>, but with every projection replaced by its IQ4_NL round trip: the reference's input.</summary>
+    internal static W DequantizeProjections(W src)
+    {
+        float[] D(float[] f) { Iq4Nl.Quantize(f, out var d); return d; }
+        return new W
+        {
+            C = src.C, Embd = src.Embd, OutNorm = src.OutNorm, Output = src.Output,
+            Layers = src.Layers.Select(L => new Layer
+            {
+                AttnNorm = L.AttnNorm, Q = D(L.Q), K = D(L.K), V = D(L.V), Gate = D(L.Gate), O = D(L.O), QNorm = L.QNorm, KNorm = L.KNorm,
+                PostAttnNorm = L.PostAttnNorm, FfnNorm = L.FfnNorm, FfnGate = D(L.FfnGate), FfnUp = D(L.FfnUp), FfnDown = D(L.FfnDown), PostFfnNorm = L.PostFfnNorm,
+            }).ToArray(),
+        };
     }
 
     /// <summary>One knob per semantic; the default instance is llama.cpp's behaviour.</summary>
@@ -225,6 +276,24 @@ public sealed class MuseGlimmerGgufTests : IDisposable
 
     internal static readonly int[] Prompt = [1, 17, 5, 44, 9, 71, 30, 8, 55, 12, 63, 21];
 
+    /// <summary>Writes the synthetic 4-layer [S,S,S,G] window-4 Muse Glimmer GGUF used by the device parity tests (#2410).</summary>
+    internal static void WriteSyntheticGguf(string path) => File.WriteAllBytes(path, Serialize(BuildWeights(new Cfg())));
+
+    /// <summary>As <see cref="WriteSyntheticGguf"/> with attn_output / ffn_down shrunk 1e-3x, so the 1e-8 post-norm epsilon is observable.</summary>
+    internal static void WriteTinySublayerGguf(string path) => File.WriteAllBytes(path, Serialize(BuildWeights(new Cfg { SublayerScale = 1e-3f })));
+
+    /// <summary>Reference for <see cref="WriteTinySublayerGguf"/> with the given post-norm epsilon.</summary>
+    internal static double[] TinySublayerReference(int[] toks, double postNormEps = 1e-8)
+        => Forward(BuildWeights(new Cfg { SublayerScale = 1e-3f }), toks, new Ref { PostNormEps = postNormEps });
+
+    /// <summary>Last-row logits of the independent double-precision reference over <paramref name="toks"/> for the same synthetic file.</summary>
+    internal static double[] ReferenceLastRowLogits(int[] toks) => Forward(BuildWeights(new Cfg()), toks, new Ref());
+
+    /// <summary>The same reference with one semantic knocked out, for the device tests' "the ablation is distinguishable" arms.</summary>
+    internal static double[] AblatedReferenceLastRowLogits(int[] toks, bool gate = true, bool ropeOnGlobal = false, bool softcapBeforeScale = false,
+        int? window = null, bool embeddingNorm = true, double postNormEps = 1e-8)
+        => Forward(BuildWeights(new Cfg()), toks, new Ref { Gate = gate, RopeOnGlobal = ropeOnGlobal, SoftcapBeforeScale = softcapBeforeScale, Window = window, EmbeddingNorm = embeddingNorm, PostNormEps = postNormEps });
+
     private static unsafe float[] LastRow(ITensor logits)
     {
         int rows = logits.Shape[0], vocab = logits.Shape[1]; var row = new float[vocab];
@@ -296,6 +365,59 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         var (logits, _) = RunCpu(wts);
         Assert.True(MaxAbsDiff(logits, Forward(wts, Prompt, new Ref())) < Tol);   // control: the real reference still matches
         Assert.True(MaxAbsDiff(logits, Forward(wts, Prompt, ablated)) > Separation, $"ablation {ablated} is not observable");
+    }
+
+    /// <summary>
+    /// Compact sliding-window KV (#1169): the window-4 layers keep a 134-row buffer, so a 200-token stream compacts the ring (the base advances) and a
+    /// single 150-token chunk overflows it. Both must match the independent full-sequence reference, which sees every position.
+    /// </summary>
+    [Theory]
+    [InlineData(8, true)]    // short prefill, then 192 single-token decodes: compaction at the 134-row boundary
+    [InlineData(150, true)]  // one chunk larger than the ring, then 50 decodes
+    [InlineData(8, false)]   // full-length baseline (must also match; proves the reference, not the ring)
+    public void Forward_CompactRingKv_MatchesReference_AcrossCompactions(int prefill, bool compact)
+    {
+        var rng = new Random(7);
+        int[] toks = Enumerable.Range(0, 200).Select(_ => rng.Next(1, 96)).ToArray();
+        var wts = BuildWeights(new Cfg());
+        string path = Path.Combine(_scratch, $"muse-{Guid.NewGuid():N}.gguf");
+        File.WriteAllBytes(path, Serialize(wts));
+        var (model, gguf, config) = ModelLoader.LoadFromGguf(path, ThreadingConfig.SingleThreaded);
+        using (gguf) using (model)
+        {
+            Assert.True(model.SupportsCompactSlidingKv);
+            var geo = KvGeometry.FromConfig(config, compact);
+            using var cache = new SimpleKvCache(geo, toks.Length + 1);
+            if (compact) Assert.True(((IWindowedKvCache)cache).RowBaseOf(0) == 0 && geo.SlidingWindowOf(0) == 4);
+            using (model.Forward(toks[..prefill], Enumerable.Range(0, prefill).ToArray(), -1, cache)) { }
+            float[] last = [];
+            for (int t = prefill; t < toks.Length; t++)
+            {
+                using ITensor lg = model.Forward(toks.AsSpan(t, 1), [t], -1, cache);
+                last = LastRow(lg);
+            }
+            if (compact) Assert.True(((IWindowedKvCache)cache).RowBaseOf(0) > 0, "the ring never compacted: the test would not see the base logic");
+            Assert.True(MaxAbsDiff(last, Forward(wts, toks, new Ref())) < Tol);
+        }
+    }
+
+    /// <summary>#2421: an IQ4_NL-projection Glimmer file on the CPU host takes the generic path (no IQ-specific whole-forward) and matches the reference over the round-tripped weights.</summary>
+    [Fact]
+    public void IqQuantGlimmer_Cpu_Cacheless_MatchesReferenceOverDequantizedWeights()
+    {
+        var wts = BuildWeights(new Cfg());
+        string path = Path.Combine(_scratch, $"muse-iq-{Guid.NewGuid():N}.gguf");
+        File.WriteAllBytes(path, Serialize(wts, iq4nlProjections: true));
+        var (model, gguf, _) = ModelLoader.LoadFromGguf(path, ThreadingConfig.SingleThreaded);
+        using (gguf) using (model)
+        {
+            using ITensor lg = model.Forward(Prompt, Enumerable.Range(0, Prompt.Length).ToArray(), -1, null);
+            var reference = Forward(DequantizeProjections(wts), Prompt, new Ref());
+            double d = MaxAbsDiff(LastRow(lg), reference);
+            Assert.True(d < 5e-2, $"max diff {d:E3}");   // the CPU quantizes activations to Q8_1 for the packed dot
+            // Control: the un-quantized reference is farther off, so the test sees the weights really are IQ4_NL.
+            Assert.True(MaxAbsDiff(LastRow(lg), Forward(wts, Prompt, new Ref())) > d);
+        }
     }
 
     [Fact]

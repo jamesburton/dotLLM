@@ -1469,7 +1469,7 @@ internal sealed class TransformerWeights : IDisposable
     /// (every other caller ignores overlays, which the CLI then reports as "not applied"). Null = the unchanged pre-overlay load.</param>
     /// <param name="allowGlm4MoeCpu">True only for the CPU <c>TransformerModel</c> (#1599): admits <c>glm4moe</c>, which only that model
     /// can run. Every other caller (Vulkan, CUDA, hybrid hosts) leaves it false and keeps the loud refusal.</param>
-    /// <param name="allowMuseGlimmerCpu">True only for the CPU <c>TransformerModel</c> (#2405): admits <c>muse-glimmer</c> (gated attention, embedding
+    /// <param name="allowMuseGlimmerCpu">True only for the CPU <c>TransformerModel</c> (#2405) and the single-device Vulkan model (#2410): admits <c>muse-glimmer</c> (gated attention, embedding
     /// RMS-norm, post-norm epsilon, scale-then-softcap head). Every other caller keeps the loud refusal.</param>
     public static TransformerWeights LoadFromGguf(GgufFile gguf, ModelConfig config,
                                                     bool skipF32MoeDequant = false,
