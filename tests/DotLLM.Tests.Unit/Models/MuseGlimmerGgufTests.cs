@@ -24,7 +24,7 @@ public sealed class MuseGlimmerGgufTests : IDisposable
     public void Dispose() { try { Directory.Delete(_scratch, recursive: true); } catch { /* best-effort */ } }
 
     // 3 sliding : 1 global, window 4, prompt 12 tokens: the window cuts keys on the sliding layers; the global layer sees all 12.
-    private sealed record Cfg
+    internal sealed record Cfg
     {
         public int Layers = 4, Hidden = 64, Heads = 4, KvHeads = 2, HeadDim = 16, Ffn = 96, Vocab = 96, Window = 4;
         public float RopeBase = 10000f, NormEps = 1e-5f, LogitScale = 3.0f, Softcap = 5.0f;
@@ -34,19 +34,19 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         public bool Q4KProjections = false;   // #2425: every projection as random Q4_K blocks (device-path tests only; the reference reads F32)
     }
 
-    private sealed class Layer
+    internal sealed class Layer
     {
         public required float[] AttnNorm, Q, K, V, Gate, O, QNorm, KNorm, PostAttnNorm, FfnNorm, FfnGate, FfnUp, FfnDown, PostFfnNorm;
     }
 
-    private sealed class W
+    internal sealed class W
     {
         public required Cfg C;
         public required float[] Embd, OutNorm, Output;
         public required Layer[] Layers;
     }
 
-    private static W BuildWeights(Cfg c)
+    internal static W BuildWeights(Cfg c)
     {
         var rng = new SyntheticGemma4Gguf.Xorshift(c.Seed);
         float[] Mat(long n, float s) { var f = new float[n]; for (long i = 0; i < n; i++) f[i] = rng.NextSigned(s); return f; }
@@ -66,7 +66,7 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         return new W { C = c, Embd = Mat((long)c.Vocab * c.Hidden, 0.5f), OutNorm = Norm(c.Hidden), Output = Mat((long)c.Vocab * c.Hidden, 0.5f), Layers = layers };
     }
 
-    private static byte[] Serialize(W wts)
+    internal static byte[] Serialize(W wts, bool iq4nlProjections = false)
     {
         var c = wts.C;
         const string arch = "muse-glimmer";
@@ -74,7 +74,7 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         w.AddString("general.architecture", arch);
         w.AddString("general.name", "synthetic-muse-glimmer");
         w.AddUInt32("general.alignment", 32);
-        w.AddUInt32($"{arch}.context_length", 256);
+        w.AddUInt32($"{arch}.context_length", 1024);
         w.AddUInt32($"{arch}.embedding_length", (uint)c.Hidden);
         w.AddUInt32($"{arch}.block_count", (uint)c.Layers);
         w.AddUInt32($"{arch}.feed_forward_length", (uint)c.Ffn);
@@ -109,24 +109,30 @@ public sealed class MuseGlimmerGgufTests : IDisposable
             }
             w.AddTensor(name, dims, (uint)QuantizationType.F32, MemoryMarshal.AsBytes(f.AsSpan()).ToArray());
         }
+        // #2421: the eight per-layer projections as IQ4_NL (an IQ-quant file); the norms, embedding and output head stay F32.
+        void Proj(string name, float[] f, int inK, int outM)
+        {
+            if (!iq4nlProjections) { Mat(name, f, inK, outM); return; }
+            w.AddTensor(name, [inK, outM], (uint)QuantizationType.IQ4_NL, Iq4Nl.Quantize(f, out _));
+        }
         int qd = c.Heads * c.HeadDim, kvd = c.KvHeads * c.HeadDim;
         Mat("token_embd.weight", wts.Embd, c.Hidden, c.Vocab);
         for (int l = 0; l < c.Layers; l++)
         {
             var L = wts.Layers[l]; string p = $"blk.{l}";
             Mat($"{p}.attn_norm.weight", L.AttnNorm, c.Hidden);
-            Mat($"{p}.attn_q.weight", L.Q, c.Hidden, qd);
-            Mat($"{p}.attn_k.weight", L.K, c.Hidden, kvd);
-            Mat($"{p}.attn_v.weight", L.V, c.Hidden, kvd);
-            Mat($"{p}.attn_gate.weight", L.Gate, c.Hidden, qd);
-            Mat($"{p}.attn_output.weight", L.O, qd, c.Hidden);
+            Proj($"{p}.attn_q.weight", L.Q, c.Hidden, qd);
+            Proj($"{p}.attn_k.weight", L.K, c.Hidden, kvd);
+            Proj($"{p}.attn_v.weight", L.V, c.Hidden, kvd);
+            Proj($"{p}.attn_gate.weight", L.Gate, c.Hidden, qd);
+            Proj($"{p}.attn_output.weight", L.O, qd, c.Hidden);
             Mat($"{p}.attn_q_norm.weight", L.QNorm, c.HeadDim);
             Mat($"{p}.attn_k_norm.weight", L.KNorm, c.HeadDim);
             Mat($"{p}.post_attention_norm.weight", L.PostAttnNorm, c.Hidden);
             Mat($"{p}.ffn_norm.weight", L.FfnNorm, c.Hidden);
-            Mat($"{p}.ffn_gate.weight", L.FfnGate, c.Hidden, c.Ffn);
-            Mat($"{p}.ffn_up.weight", L.FfnUp, c.Hidden, c.Ffn);
-            Mat($"{p}.ffn_down.weight", L.FfnDown, c.Ffn, c.Hidden);
+            Proj($"{p}.ffn_gate.weight", L.FfnGate, c.Hidden, c.Ffn);
+            Proj($"{p}.ffn_up.weight", L.FfnUp, c.Hidden, c.Ffn);
+            Proj($"{p}.ffn_down.weight", L.FfnDown, c.Ffn, c.Hidden);
             Mat($"{p}.post_ffw_norm.weight", L.PostFfnNorm, c.Hidden);
         }
         Mat("output_norm.weight", wts.OutNorm, c.Hidden);
@@ -134,8 +140,53 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         return w.Build();
     }
 
+
+    /// <summary>IQ4_NL block quantizer (32 values: Half scale then 16 nibble bytes, low nibbles = elements 0..15), for the #2421 IQ-quant Glimmer fixture.</summary>
+    internal static class Iq4Nl
+    {
+        private static readonly sbyte[] KValues = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+        /// <summary>Quantizes <paramref name="f"/> (rows of a multiple of 32); <paramref name="dequantized"/> is exactly what a reader decodes.</summary>
+        public static byte[] Quantize(float[] f, out float[] dequantized)
+        {
+            const int B = 32, Bytes = 18;
+            if (f.Length % B != 0) throw new ArgumentException("length is not a multiple of 32");
+            var bytes = new byte[f.Length / B * Bytes]; dequantized = new float[f.Length];
+            for (int blk = 0; blk < f.Length / B; blk++)
+            {
+                float amax = 0; for (int j = 0; j < B; j++) amax = Math.Max(amax, Math.Abs(f[blk * B + j]));
+                Half d = (Half)(amax / 127f); float df = (float)d;
+                BitConverter.TryWriteBytes(bytes.AsSpan(blk * Bytes, 2), d);
+                for (int j = 0; j < B; j++)
+                {
+                    float x = df == 0 ? 0 : f[blk * B + j] / df; int best = 0; float bd = float.MaxValue;
+                    for (int k = 0; k < 16; k++) { float e = Math.Abs(x - KValues[k]); if (e < bd) { bd = e; best = k; } }
+                    int o = blk * Bytes + 2 + (j % 16);
+                    bytes[o] |= (byte)(j < 16 ? best : best << 4);
+                    dequantized[blk * B + j] = df * KValues[best];
+                }
+            }
+            return bytes;
+        }
+    }
+
+    /// <summary>The same weights as <see cref="Serialize"/> with <c>iq4nlProjections</c>, but with every projection replaced by its IQ4_NL round trip: the reference's input.</summary>
+    internal static W DequantizeProjections(W src)
+    {
+        float[] D(float[] f) { Iq4Nl.Quantize(f, out var d); return d; }
+        return new W
+        {
+            C = src.C, Embd = src.Embd, OutNorm = src.OutNorm, Output = src.Output,
+            Layers = src.Layers.Select(L => new Layer
+            {
+                AttnNorm = L.AttnNorm, Q = D(L.Q), K = D(L.K), V = D(L.V), Gate = D(L.Gate), O = D(L.O), QNorm = L.QNorm, KNorm = L.KNorm,
+                PostAttnNorm = L.PostAttnNorm, FfnNorm = L.FfnNorm, FfnGate = D(L.FfnGate), FfnUp = D(L.FfnUp), FfnDown = D(L.FfnDown), PostFfnNorm = L.PostFfnNorm,
+            }).ToArray(),
+        };
+    }
+
     /// <summary>One knob per semantic; the default instance is llama.cpp's behaviour.</summary>
-    private sealed record Ref
+    internal sealed record Ref
     {
         public bool Gate = true;
         public bool RopeOnGlobal = false;          // llama.cpp: global layers are NoPE
@@ -146,7 +197,7 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         public bool Softcap = true;
     }
 
-    private static double[] Forward(W wts, int[] toks, Ref r)
+    internal static double[] Forward(W wts, int[] toks, Ref r)
     {
         var c = wts.C; int H = c.Hidden, hd = c.HeadDim, nh = c.Heads, nkv = c.KvHeads, T = toks.Length, group = nh / nkv;
         int window = r.Window ?? c.Window;
@@ -233,14 +284,14 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         return logits;
     }
 
-    private static readonly int[] Prompt = [1, 17, 5, 44, 9, 71, 30, 8, 55, 12, 63, 21];
+    internal static readonly int[] Prompt = [1, 17, 5, 44, 9, 71, 30, 8, 55, 12, 63, 21];
+
+    private static uint Fnv(string s) { uint h = 2166136261; foreach (char ch in s) h = (h ^ ch) * 16777619; return h | 1u; }
 
     /// <summary>
     /// Random Q4_K blocks for a <paramref name="k"/> x <paramref name="m"/> matrix: random scales / mins / quants with small super-block
     /// d and dmin (as the Vulkan Q4_K kernel tests build them), so every element is a valid, bounded weight.
     /// </summary>
-    private static uint Fnv(string s) { uint h = 2166136261; foreach (char ch in s) h = (h ^ ch) * 16777619; return h | 1u; }
-
     private static byte[] RandomQ4K(int k, int m, uint seed)
     {
         if (k % 256 != 0) throw new ArgumentException($"Q4_K needs k % 256 == 0, got {k}");
@@ -308,7 +359,7 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         }
     }
 
-    private static double MaxAbsDiff(float[] a, double[] b) { double m = 0; for (int i = 0; i < a.Length; i++) m = Math.Max(m, Math.Abs(a[i] - b[i])); return m; }
+    internal static double MaxAbsDiff(float[] a, double[] b) { double m = 0; for (int i = 0; i < a.Length; i++) m = Math.Max(m, Math.Abs(a[i] - b[i])); return m; }
 
     private const double Tol = 2e-3;       // parity tolerance (F32 model vs double reference)
     private const double Separation = 5e-2; // an ablated reference must be at least this far from the real model
@@ -393,6 +444,25 @@ public sealed class MuseGlimmerGgufTests : IDisposable
             }
             if (compact) Assert.True(((IWindowedKvCache)cache).RowBaseOf(0) > 0, "the ring never compacted: the test would not see the base logic");
             Assert.True(MaxAbsDiff(last, Forward(wts, toks, new Ref())) < Tol);
+        }
+    }
+
+    /// <summary>#2421: an IQ4_NL-projection Glimmer file on the CPU host takes the generic path (no IQ-specific whole-forward) and matches the reference over the round-tripped weights.</summary>
+    [Fact]
+    public void IqQuantGlimmer_Cpu_Cacheless_MatchesReferenceOverDequantizedWeights()
+    {
+        var wts = BuildWeights(new Cfg());
+        string path = Path.Combine(_scratch, $"muse-iq-{Guid.NewGuid():N}.gguf");
+        File.WriteAllBytes(path, Serialize(wts, iq4nlProjections: true));
+        var (model, gguf, _) = ModelLoader.LoadFromGguf(path, ThreadingConfig.SingleThreaded);
+        using (gguf) using (model)
+        {
+            using ITensor lg = model.Forward(Prompt, Enumerable.Range(0, Prompt.Length).ToArray(), -1, null);
+            var reference = Forward(DequantizeProjections(wts), Prompt, new Ref());
+            double d = MaxAbsDiff(LastRow(lg), reference);
+            Assert.True(d < 5e-2, $"max diff {d:E3}");   // the CPU quantizes activations to Q8_1 for the packed dot
+            // Control: the un-quantized reference is farther off, so the test sees the weights really are IQ4_NL.
+            Assert.True(MaxAbsDiff(LastRow(lg), Forward(wts, Prompt, new Ref())) > d);
         }
     }
 

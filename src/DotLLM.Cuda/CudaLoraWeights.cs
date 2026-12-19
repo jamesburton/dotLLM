@@ -27,7 +27,8 @@ public sealed unsafe class CudaLoraWeights : IDisposable
     private static readonly string[] ProjNames =
     [
         "q_proj", "k_proj", "v_proj", "o_proj",
-        "gate_proj", "up_proj", "down_proj"
+        "gate_proj", "up_proj", "down_proj",
+        "attn_gate"   // muse-glimmer gated attention (#2418); staged only when the adapter carries it
     ];
 
     private readonly Dictionary<(int Layer, string Proj), (nint AF16, nint BF16, int InputDim, int OutputDim, int Rank, float Scale)> _buffers;
