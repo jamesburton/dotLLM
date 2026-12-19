@@ -63,7 +63,7 @@ public sealed unsafe partial class TransformerModel
     /// </summary>
     public (double Milliseconds, long StoredBytes, long WeightElements) LastDoraNormPass { get; private set; }
 
-    private static readonly string[] DoraDenseSites = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"];
+    private static readonly string[] DoraDenseSites = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj", "attn_gate"];
 
     /// <summary>
     /// Refuses (by name, never a silent drop) every DoRA adapter shape this host cannot apply exactly: MoE / MLA / diffusion models, entries that are not one
@@ -130,6 +130,7 @@ public sealed unsafe partial class TransformerModel
             case "gate_proj": weight = lw.GateWeight; qt = lw.GateQuantType; outputDim = lw.GateOutputDim; inputDim = lw.GateInputDim; bias = lw.GateBias; return true;
             case "up_proj": weight = lw.UpWeight; qt = lw.UpQuantType; outputDim = lw.UpOutputDim; inputDim = lw.UpInputDim; bias = lw.UpBias; return true;
             case "down_proj": weight = lw.DownWeight; qt = lw.DownQuantType; outputDim = lw.DownOutputDim; inputDim = lw.DownInputDim; bias = lw.DownBias; return true;
+            case "attn_gate": weight = lw.AttnGateWeight; qt = lw.AttnGateQuantType; outputDim = lw.AttnGateOutputDim; inputDim = lw.AttnGateInputDim; bias = null; return true;   // muse-glimmer gated attention (#2375): the DoRA scale joins the pre-sigmoid logits like the delta
             default: return false;
         }
     }

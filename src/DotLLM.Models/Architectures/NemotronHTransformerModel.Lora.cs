@@ -16,6 +16,8 @@ internal enum NemotronHLoraMutant
     WrongLayer,
     /// <summary>The ssm_in / ssm_out delta is added BEFORE the per-tensor output scale, so the scale multiplies it too.</summary>
     SsmDeltaBeforeScale,
+    /// <summary>DoRA (#2375): <c>g</c> scales the LoRA delta only (<c>base + g*delta</c>) instead of base plus delta.</summary>
+    DoraDeltaOnly,
 }
 
 /// <summary>
@@ -46,11 +48,27 @@ public sealed unsafe partial class NemotronHTransformerModel
     public bool SupportsRuntimeLora => true;
 
     /// <inheritdoc/>
+    public bool SupportsDoraLora => true;   // #2375: every adapted site, routed experts and the two model sites included
+
+    private DoraScaleCache? _doraCache;
+    private DoraScaleCache Dora => _doraCache ??= CreateDoraCache();
+
+    private DoraScaleCache CreateDoraCache()
+    {
+        var c = new DoraScaleCache(_threadPool);
+        c.SetModelTables(_tokenEmbedWeight, _tokenEmbedQuantType, _outputWeight, _outputQuantType, Config.VocabSize, Config.HiddenSize);
+        return c;
+    }
+
+    /// <summary>Test seam: the DoRA store (mutants, stored g).</summary>
+    internal DoraScaleCache DoraStore => Dora;
+
+    /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        LoraDora.RequireNone(adapter, nameof(NemotronHTransformerModel));   // #2171: first, so even an unbuilt host refuses DoRA by name
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        NemotronHLora.Validate(adapter, nameof(NemotronHTransformerModel), _layers.Length, LoraSiteShape, ModelSiteSupport.Both, Config.VocabSize, Config.HiddenSize);
+        NemotronHLora.Validate(adapter, nameof(NemotronHTransformerModel), _layers.Length, LoraSiteShape, ModelSiteSupport.BothWithDora, Config.VocabSize, Config.HiddenSize, appliesDora: true);
+        Dora.Ensure(adapter, nameof(NemotronHTransformerModel), ResolveDoraBase);   // #2375: g once per (adapter, scale), from the base weights read in place
         _loraValidated = adapter;
     }
 
@@ -108,7 +126,55 @@ public sealed unsafe partial class NemotronHTransformerModel
         if (ad is null) return;
         int layer = LoraKey(proj);
         if (layer < 0) return;
-        LoraProjection.Apply(ad, layer, proj, x, y, n, inDim, outDim, _threadPool);
+        nint g = ad.HasDora ? Dora.Get(ad, layer, proj) : 0;   // DoRA (#2375): 0 for a plain site; a magnitude site without a built g throws
+        if (g == 0) { LoraProjection.Apply(ad, layer, proj, x, y, n, inDim, outDim, _threadPool); return; }
+        if (LoraMutant == NemotronHLoraMutant.DoraDeltaOnly)
+        {
+            // wrong on purpose: y = base + g * delta
+            var baseRows = new float[(long)n * outDim];
+            new ReadOnlySpan<float>(y, baseRows.Length).CopyTo(baseRows);
+            LoraProjection.Apply(ad, layer, proj, x, y, n, inDim, outDim, _threadPool, allowDora: true);
+            var gv = new float[outDim];
+            System.Numerics.Tensors.TensorPrimitives.ConvertToSingle(new ReadOnlySpan<Half>((Half*)g, outDim), gv);
+            for (int t = 0; t < n; t++)
+                for (int j = 0; j < outDim; j++) { long i = (long)t * outDim + j; y[i] = baseRows[i] + gv[j] * (y[i] - baseRows[i]); }
+            return;
+        }
+        LoraProjection.Apply(ad, layer, proj, x, y, n, inDim, outDim, _threadPool, allowDora: true);
+        DoraScaleCache.Epilogue(g, default, y, n, outDim);   // g scales base + delta (no linear projection of Nemotron-H has a bias)
+    }
+
+    /// <summary>The base projection of an adapted site, for the DoRA norm pass: weight pointer, type, shape and the per-tensor output scale the forward applies (<c>ssm_in.scale</c> / <c>ssm_out.scale</c>).</summary>
+    private DoraBaseSite? ResolveDoraBase(int layer, string proj)
+    {
+        if ((uint)layer >= (uint)_layers.Length) return null;
+        var lw = _layers[layer];
+        int h = Config.HiddenSize;
+        if (NemotronHLora.TryParseExpertSite(proj, out int e, out string kind))
+        {
+            if (lw.Moe is not { } m || e >= m.NumExperts) return null;
+            int ed = NemotronHMoeExpertCompute.ExpertDim(m, h);
+            return kind == "up_proj"
+                ? new DoraBaseSite(NemotronHMoeExpertCompute.UpPointer(m, e), m.UpExpsQuantType, m.MoeIntermediateSize, ed)
+                : new DoraBaseSite(NemotronHMoeExpertCompute.DownPointer(m, e), m.DownExpsQuantType, ed, m.MoeIntermediateSize);
+        }
+        switch (proj)
+        {
+            case "in_proj": return lw.Ssm is { } s ? new DoraBaseSite(s.InWeight, s.InQuantType, s.InOutputDim, s.InInputDim, s.InScale) : null;
+            case "out_proj": return lw.Ssm is { } s2 ? new DoraBaseSite(s2.OutWeight, s2.OutQuantType, s2.OutOutputDim, s2.OutInputDim, s2.OutScale) : null;
+            case "q_proj": return lw.Attention is { } a ? new DoraBaseSite(a.QWeight, a.QQuantType, a.QOutputDim, a.QInputDim) : null;
+            case "k_proj": return lw.Attention is { } a2 ? new DoraBaseSite(a2.KWeight, a2.KQuantType, a2.KOutputDim, a2.KInputDim) : null;
+            case "v_proj": return lw.Attention is { } a3 ? new DoraBaseSite(a3.VWeight, a3.VQuantType, a3.VOutputDim, a3.VInputDim) : null;
+            case "o_proj": return lw.Attention is { } a4 ? new DoraBaseSite(a4.OWeight, a4.OQuantType, a4.OOutputDim, a4.OInputDim) : null;
+            case "up_proj": return lw.Ffn is { } f ? new DoraBaseSite(f.UpWeight, f.UpQuantType, f.UpOutputDim, f.UpInputDim) : null;
+            case "down_proj": return lw.Ffn is { } f2 ? new DoraBaseSite(f2.DownWeight, f2.DownQuantType, f2.DownOutputDim, f2.DownInputDim) : null;
+            case NemotronHLora.Router: return lw.Moe is { } m1 ? new DoraBaseSite(m1.GateInpWeight, m1.GateInpQuantType, m1.NumExperts, h) : null;
+            case NemotronHLora.LatentDown: return lw.Moe is { HasLatent: true } m2 ? new DoraBaseSite(m2.LatentDownWeight, m2.LatentDownQuantType, m2.LatentSize, h) : null;
+            case NemotronHLora.LatentUp: return lw.Moe is { HasLatent: true } m3 ? new DoraBaseSite(m3.LatentUpWeight, m3.LatentUpQuantType, h, m3.LatentSize) : null;
+            case NemotronHLora.SharedUp: return lw.Moe is { } m4 ? new DoraBaseSite(m4.UpShexpWeight, m4.UpShexpQuantType, m4.SharedIntermediateSize, h) : null;
+            case NemotronHLora.SharedDown: return lw.Moe is { } m5 ? new DoraBaseSite(m5.DownShexpWeight, m5.DownShexpQuantType, h, m5.SharedIntermediateSize) : null;
+            default: return null;
+        }
     }
 
     private int LoraKey(string proj)
@@ -131,9 +197,10 @@ public sealed unsafe partial class NemotronHTransformerModel
         int nExperts = _layers[_loraLayer].Moe!.NumExperts;
         if (_loraExperts is not { } names || names.Up.Length < nExperts) _loraExperts = names = NemotronHLora.ExpertSiteNames(nExperts);   // per-layer expert counts vary (Bolt)
         int up = LoraKey(names.Up[expert]), down = LoraKey(names.Down[expert]);
-        return new NemotronHMoeLora(_lora, up, down, names.Up[expert], names.Down[expert]);
+        nint upG = up >= 0 && _lora.HasDora ? Dora.Get(_lora, up, names.Up[expert]) : 0, downG = down >= 0 && _lora.HasDora ? Dora.Get(_lora, down, names.Down[expert]) : 0;
+        return new NemotronHMoeLora(_lora, up, down, names.Up[expert], names.Down[expert], upG, downG);
     }
 }
 
-/// <summary>The adapter hooks of one routed-expert compute: layers (negative = skipped) and site names of its up and down projections.</summary>
-internal readonly record struct NemotronHMoeLora(ILoraAdapter? Adapter, int UpLayer, int DownLayer, string? UpSite, string? DownSite);
+/// <summary>The adapter hooks of one routed-expert compute: layers (negative = skipped) and site names of its up and down projections, plus their DoRA F16 <c>g</c> (0 = plain LoRA site, #2375).</summary>
+internal readonly record struct NemotronHMoeLora(ILoraAdapter? Adapter, int UpLayer, int DownLayer, string? UpSite, string? DownSite, nint UpG = 0, nint DownG = 0);
