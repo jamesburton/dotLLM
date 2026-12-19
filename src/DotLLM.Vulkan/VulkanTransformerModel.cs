@@ -529,7 +529,19 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     // decode steps to keep command-buffer recording allocation-free (the element
     // type holds a managed VulkanDevice.Buffer, so a Span collection-expression
     // would heap-allocate per call). Recording is single-threaded per model.
-    private readonly MmvqGroupProjection[] _mmvqGroupScratch = new MmvqGroupProjection[3];
+    private readonly MmvqGroupProjection[] _mmvqGroupScratch = new MmvqGroupProjection[4];
+
+    /// <summary>
+    /// #2425 D1: Muse Glimmer's attention-gate projection reads the same post-attn-norm row as Q/K/V, so it joins their shared-input group
+    /// (one Q8_1 quantise at decode instead of a second one behind two barriers). Opt out with <c>DOTLLM_VULKAN_GATE_IN_QKV_GROUP=0</c>.
+    /// </summary>
+    private static readonly bool GateInQkvGroup = Environment.GetEnvironmentVariable("DOTLLM_VULKAN_GATE_IN_QKV_GROUP") != "0";
+
+    /// <summary>Forwards whose attention gate was recorded inside the shared Q/K/V group (#2425; test hook).</summary>
+    internal long GateInQkvGroupCount { get; private set; }
+
+    /// <summary>Per-instance switch for <see cref="GateInQkvGroup"/> (#2425; test hook for same-process A/B).</summary>
+    internal bool GateInQkvGroupEnabled { get; set; } = GateInQkvGroup;
     // dp4a MMQ prefill path (issue #50) — both null when the device lacks
     // integer-dot-product support, the SPVs are missing, or the MMQ env-var
     // opt-out is set; RecordMatmul then falls back to the coopmat / scalar
@@ -602,6 +614,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     private MatMulQ4_1MmqKernel? _matmulQ4_1Mmq;
     // Q4_0 prefill on Q8_1 activations (#1447): the same int8-coopmat / dp4a pair, d * d_x * dot(q - 8, x).
     private MatMulMmqCm1Kernel? _matmulQ4_0MmqCm1;
+    // Q4_K prefill on Q8_1 activations with 128 x 128 int8-coopmat tiles (#2425 lever 3; opt-in).
+    private MatMulMmqCm1Kernel? _matmulQ4KMmqCm1;
     private MatMulQ4_0MmqKernel? _matmulQ4_0Mmq;
     // Same for Q3_K (issue #598).
     private MatMulQ3KGemmCoopmatKernel? _matmulQ3KGemmCoopmat;
@@ -2886,7 +2900,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             // Q4_K MMVQ (issue #52) reuses quantizeQ8_1; it is an independent
             // weight-format path, so a missing Q4_K SPV must not disable Q8_0
             // MMVQ (and vice versa).
-            matmulQ4KMmvq = kQuantMmvq ? MatMulQ4KMmvqKernel.TryCreate(device, spvDir) : null;
+            matmulQ4KMmvq = UseQ4KMmvq(device) ? MatMulQ4KMmvqKernel.TryCreate(device, spvDir) : null;
             // Q6_K / Q5_K MMVQ (issue #338), Q2_K / Q3_K MMVQ (issue #339) — same
             // independent-path policy.
             matmulQ6KMmvq = kQuantMmvq ? MatMulQ6KMmvqKernel.TryCreate(device, spvDir) : null;
@@ -3455,6 +3469,12 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (Environment.GetEnvironmentVariable(DisableQ5_0CoopmatEnvVar) != "1"
             && MatMulQ5_0GemmCoopmatKernel.IsSupportedOn(device, spvDir))
             model._matmulQ5_0GemmCoopmat = MatMulQ5_0GemmCoopmatKernel.Create(device, spvDir);
+        if (Environment.GetEnvironmentVariable(Q4KPrefillQ8_1EnvVar) == "1" && model._quantizeQ8_1Rows is not null)
+        {
+            model._matmulQ4KMmqCm1 = MatMulMmqCm1Kernel.TryCreateQ4KLargeTile(device, spvDir);
+            model.Q4KPrefillQ8_1 = model._matmulQ4KMmqCm1 is not null;
+            if (!model.Q4KPrefillQ8_1) Console.Error.WriteLine($"[vulkan] {Q4KPrefillQ8_1EnvVar}=1 ignored: the int8-coopmat Q4_K GEMM is not available on this device.");
+        }
         if (VulkanQwen3MoeMoeUpload.Q4_0NativeEnabled && File.Exists(Path.Combine(spvDir, "matmul_q4_0_f32_gemv.spv")))
         {
             model._matmulQ4_0 = MatMulQ4_0GemvF32Kernel.Create(device, spvDir);
@@ -3729,6 +3749,21 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// </summary>
     internal static bool UseKQuantMmvq(VulkanDevice device) =>
         ResolveKQuantMmvq(device.VendorId, Environment.GetEnvironmentVariable(KQuantMmvqEnvVar));
+
+    /// <summary>
+    /// Whether Q4_K decode takes its dp4a MMVQ kernel: <see cref="UseKQuantMmvq"/>, or on AMD the opt-in 16-weights-per-lane shader
+    /// (#2425, <see cref="MatMulQ4KMmvqKernel.SixteenPerLaneEnvVar"/> = 1). The AMD default stays the F32-in GEMV (#801) until the new
+    /// shader is measured on more than one model. <c>DOTLLM_VULKAN_KQUANT_MMVQ=0</c> turns both off.
+    /// </summary>
+    internal static bool UseQ4KMmvq(VulkanDevice device) =>
+        ResolveQ4KMmvq(device.VendorId, Environment.GetEnvironmentVariable(KQuantMmvqEnvVar),
+            Environment.GetEnvironmentVariable(MatMulQ4KMmvqKernel.SixteenPerLaneEnvVar));
+
+    /// <summary>Pure form of <see cref="UseQ4KMmvq"/>.</summary>
+    internal static bool ResolveQ4KMmvq(uint vendorId, string? kQuantMmvqEnv, string? k16Env) =>
+        kQuantMmvqEnv != "0"
+        && (ResolveKQuantMmvq(vendorId, kQuantMmvqEnv)
+            || MatMulQ4KMmvqKernel.ResolveSixteenPerLane(k16Env));
 
     /// <summary>Pure form of <see cref="UseKQuantMmvq"/> (vendor id + raw env value) so the policy table is testable without a device.</summary>
     internal static bool ResolveKQuantMmvq(uint vendorId, string? envValue) =>
@@ -5694,6 +5729,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             // shader writes BOTH the normalised hidden state (for K/V to
             // read) AND the Q matmul output. Falls back to the standalone
             // pair on prefill, non-Q8_0 weights, or oversized hidden.
+            bool gateRecorded = false;
             if (_postNormOnly)
             {
                 // OLMo 2: NO pre-attention norm — the projections read the raw residual stream.
@@ -5730,9 +5766,21 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 _mmvqGroupScratch[0] = new(lw.Q, lw.QDeviceQuantType, _state.Q, lw.QOutputDim);
                 _mmvqGroupScratch[1] = new(lw.K, lw.KDeviceQuantType, _state.K, lw.KOutputDim);
                 _mmvqGroupScratch[2] = new(lw.V, lw.VDeviceQuantType, _state.V, lw.VOutputDim);
+                int groupSize = 3;
+                // #2425 D1: the gate writes FfnGate, which nothing below touches before the gate apply (bias, LoRA, QK-norm and RoPE
+                // only write Q/K/V), so recording it here is order-equivalent to the standalone RecordMatmul further down.
+                if (lw.AttnGate is not null && GateInQkvGroupEnabled && lw.AttnGateInputDim == lw.QInputDim)
+                {
+                    _mmvqGroupScratch[3] = new(lw.AttnGate, lw.AttnGateDeviceQuantType, _state.FfnGate, lw.AttnGateOutputDim);
+                    groupSize = 4;
+                    gateRecorded = true;
+                    GateInQkvGroupCount++;
+                }
+                // F16 normOut only when no F32 reader of NormOutput follows: the gate (if any) must be in the group (LoRA is refused inside).
+                bool attnF16 = lw.AttnGate is null || gateRecorded;
                 RecordNormedSharedInputMmvqGroup(cmdBuf, _state.HiddenState, lw.AttnNormWeight,
                     _state.NormOutput, lw.QInputDim, seqLen, eps,
-                    _mmvqGroupScratch.AsSpan(0, 3));
+                    _mmvqGroupScratch.AsSpan(0, groupSize), allowF16Activation: attnF16);
             }
 
             // Optional QKV biases — kernel path keeps the whole forward in
@@ -5761,16 +5809,17 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                     seqLen, lw.VInputDim, lw.VOutputDim);
             }
             RecordQkNorm(cmdBuf, lw, seqLen, numHeads, numKvHeads, headDim, eps);
-            if (lw.AttnGate is not null)
+            if (lw.AttnGate is not null && !gateRecorded)
             {
                 // Muse Glimmer: gate = attn_gate . attn_norm_out (NormOutput still holds the normed input); sigmoid is applied to the attention output below.
                 RecordMatmul(cmdBuf, lw.AttnGate, lw.AttnGateDeviceQuantType, _state.NormOutput, _state.FfnGate,
                     lw.AttnGateOutputDim, lw.AttnGateInputDim, seqLen);
                 BarrierComputeToCompute(cmdBuf);
-                // Runtime LoRA on the gate (#2418): the delta joins the pre-sigmoid logits, where the merged-weights model has it.
-                if (_currentLora is not null)
-                    MaybeApplyLoraDelta(cmdBuf, layer, "attn_gate", _state.NormOutput, _state.FfnGate, seqLen, lw.AttnGateInputDim, lw.AttnGateOutputDim);
             }
+            // Runtime LoRA on the gate (#2418): the delta joins the pre-sigmoid logits, where the merged-weights model has it. Outside the block
+            // above, so that it also applies when the gate was recorded in the QKV group (#2425 D1).
+            if (lw.AttnGate is not null && _currentLora is not null)
+                MaybeApplyLoraDelta(cmdBuf, layer, "attn_gate", _state.NormOutput, _state.FfnGate, seqLen, lw.AttnGateInputDim, lw.AttnGateOutputDim);
             ProfSample("qkv_proj");
             DpStamp(cmdBuf, DpCatQkv);
 
@@ -6019,7 +6068,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             // attention sublayer output (NormOutput) BEFORE the residual add.
             // In-place row-wise norm. No-op for non-Gemma (PostAttnNormWeight
             // null) — the standard two-norm residual is byte-identical.
-            if (lw.PostAttnNormWeight is { } postAttnNorm1)
+            // #2425 D2: post-norm + residual add in one pass (bit-identical) when nothing sits between them.
+            bool attnTailFused = !oProjFused && TryRecordNormResidualTail(cmdBuf, lw.PostAttnNormWeight, seqLen, hiddenSize);
+            if (!attnTailFused && lw.PostAttnNormWeight is { } postAttnNorm1)
             {
                 _rmsnorm.Record(cmdBuf, _state.NormOutput, postAttnNorm1, _state.NormOutput,
                     rowCount: seqLen, n: hiddenSize, eps: _postNormEps);
@@ -6043,7 +6094,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             // ordering the FFN rmsnorm needs to see the new hidden state.
             // Issue #379: skipped entirely when oProjFused already wrote
             // Residual + matmul(...) straight into AddScratch above.
-            if (!oProjFused)
+            if (!oProjFused && !attnTailFused)
                 _add.Record(cmdBuf, _state.Residual, _state.NormOutput, _state.AddScratch, seqLen * hiddenSize);
             _state.RotateHiddenSlot();
             BarrierComputeToCompute(cmdBuf);
@@ -6122,7 +6173,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 _mmvqGroupScratch[1] = new(lw.Up, lw.UpDeviceQuantType, _state.FfnUp, lw.UpOutputDim);
                 RecordNormedSharedInputMmvqGroup(cmdBuf, _state.HiddenState, lw.FfnNormWeight,
                     _state.NormOutput, lw.GateInputDim, seqLen, eps,
-                    _mmvqGroupScratch.AsSpan(0, 2));
+                    _mmvqGroupScratch.AsSpan(0, 2), allowF16Activation: true);
             }
 
             BarrierComputeToCompute(cmdBuf);
@@ -6163,15 +6214,21 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 // gated squared-ReLU (BitNet) when _relu2glu is non-null, otherwise
                 // the standard SwiGLU. All fuse gate*act + up into SiluOutput; only
                 // the gate non-linearity differs.
-                if (_geglu is not null)
+                // #2425: the F16-activation ffn-down records the activation and the GEMM itself.
+                bool f16Down = TryRecordF16ActivationDown(cmdBuf, lw, seqLen, layerInterm);
+                if (f16Down) { }
+                else if (_geglu is not null)
                     _geglu.Record(cmdBuf, _state.FfnGate, _state.FfnUp, _state.SiluOutput, seqLen * layerInterm);
                 else if (_relu2glu is not null)
                     _relu2glu.Record(cmdBuf, _state.FfnGate, _state.FfnUp, _state.SiluOutput, seqLen * layerInterm);
                 else
                     _swiglu.Record(cmdBuf, _state.FfnGate, _state.FfnUp, _state.SiluOutput, seqLen * layerInterm);
-                BarrierComputeToCompute(cmdBuf);
-                ProfSample("ffn_act");
-                DpStamp(cmdBuf, DpCatAct);
+                if (!f16Down)
+                {
+                    BarrierComputeToCompute(cmdBuf);
+                    ProfSample("ffn_act");
+                    DpStamp(cmdBuf, DpCatAct);
+                }
 
                 // BitNet Sub-LN: in-place RMSNorm over the gated FFN intermediate before
                 // the down projection. No-op for non-BitNet (FfnSubNormWeight null).
@@ -6186,7 +6243,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 // into this matmul's final store under the same qualification
                 // rules as the o_proj site above (Q8_0, no bias / LoRA / Gemma
                 // post-ffn-norm in between).
-                downProjFused = lw.DownBias is null && _currentLora is null && lw.PostFfnNormWeight is null
+                downProjFused = !f16Down && lw.DownBias is null && _currentLora is null && lw.PostFfnNormWeight is null
                     && _residualScale == 1.0f
                     && TryRecordMatmulWithResidualQ8_0(cmdBuf, lw.Down, lw.DownDeviceQuantType,
                         _state.SiluOutput, _state.Residual, _state.AddScratch,
@@ -6194,9 +6251,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
 
                 if (!downProjFused)
                 {
-                    RecordMatmul(cmdBuf, lw.Down, lw.DownDeviceQuantType, _state.SiluOutput, _state.NormOutput,
-                        lw.DownOutputDim, lw.DownInputDim, seqLen);
-
+                    if (!f16Down)
+                        RecordMatmul(cmdBuf, lw.Down, lw.DownDeviceQuantType, _state.SiluOutput, _state.NormOutput,
+                            lw.DownOutputDim, lw.DownInputDim, seqLen);
                     BarrierComputeToCompute(cmdBuf);
                     if (lw.DownBias is not null)
                     {
@@ -6221,7 +6278,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             // Gemma four-norm layout: post-FFN RMSNorm applied to the FFN
             // sublayer output (NormOutput) BEFORE the residual add. In-place
             // row-wise norm. No-op for non-Gemma (PostFfnNormWeight null).
-            if (lw.PostFfnNormWeight is { } postFfnNorm1)
+            bool ffnTailFused = !downProjFused && TryRecordNormResidualTail(cmdBuf, lw.PostFfnNormWeight, seqLen, hiddenSize);
+            if (!ffnTailFused && lw.PostFfnNormWeight is { } postFfnNorm1)
             {
                 _rmsnorm.Record(cmdBuf, _state.NormOutput, postFfnNorm1, _state.NormOutput,
                     rowCount: seqLen, n: hiddenSize, eps: _postNormEps);
@@ -6240,7 +6298,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             // wrote. See residual add #1 comment above for why no copy is
             // needed. Issue #379: skipped when downProjFused already wrote
             // Residual + matmul(...) straight into AddScratch above.
-            if (!downProjFused)
+            if (!downProjFused && !ffnTailFused)
                 _add.Record(cmdBuf, _state.Residual, _state.NormOutput, _state.AddScratch, seqLen * hiddenSize);
             _state.RotateHiddenSlot();
             ProfSample("norm_resid");
@@ -6895,6 +6953,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _matmulQ4_1MmqCm1?.InvalidateDescriptorCache();
         _matmulQ4_1Mmq?.InvalidateDescriptorCache();
         _matmulQ4_0MmqCm1?.InvalidateDescriptorCache();
+        _matmulQ4KMmqCm1?.InvalidateDescriptorCache();
         _matmulQ4_0Mmq?.InvalidateDescriptorCache();
         _matmulQ2K.InvalidateDescriptorCache();
         _matmulQ2KGemm.InvalidateDescriptorCache();
@@ -10039,8 +10098,12 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     private void RecordNormedSharedInputMmvqGroup(
         nint cmdBuf, VulkanDevice.Buffer input, VulkanDevice.Buffer normWeight,
         VulkanDevice.Buffer normOut, int inputDim, int seqLen, float eps,
-        ReadOnlySpan<MmvqGroupProjection> projections)
+        ReadOnlySpan<MmvqGroupProjection> projections, bool allowF16Activation = false)
     {
+        // #2425 lever 2: prefill group whose every member is a wide-K Q4_K coopmat GEMM: the norm writes F16 (packed halves into normOut)
+        // and each GEMM reads it through its F16-activation twin. The caller vouches (allowF16Activation) that nothing later reads normOut as F32.
+        if (allowF16Activation && TryRecordF16ActivationGroup(cmdBuf, input, normWeight, normOut, inputDim, seqLen, eps, projections))
+            return;
         if (_rmsnormQuantQ8Fused is not null && CanShareMmvqQuant(inputDim, seqLen, projections))
         {
             _rmsnormQuantQ8Fused.Record(cmdBuf, input, normWeight, normOut,
@@ -10054,6 +10117,34 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             rowCount: seqLen, n: inputDim, eps: eps);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         RecordSharedInputMmvqGroup(cmdBuf, normOut, inputDim, seqLen, projections);
+    }
+
+    /// <summary>Prefill norm + projection groups that ran on the F16-activation GEMMs (#2425; test hook).</summary>
+    internal long F16ActivationGroupCount { get; private set; }
+
+    /// <summary>Smallest contraction width for the F16-activation paths (#2425; default <see cref="CoopmatF16Gemm.MinK"/>, lowered only by tests).</summary>
+    internal int F16ActivationMinK { get; set; } = CoopmatF16Gemm.MinK;
+
+    private bool TryRecordF16ActivationGroup(
+        nint cmdBuf, VulkanDevice.Buffer input, VulkanDevice.Buffer normWeight, VulkanDevice.Buffer normOut,
+        int inputDim, int seqLen, float eps, ReadOnlySpan<MmvqGroupProjection> projections)
+    {
+        if (!F16ActivationDownEnabled || seqLen < F16ActMinSeqLen || _currentLora is not null || !_rmsnorm.HasF16Out || Q4KCm1Applies(seqLen, inputDim)
+            || inputDim < F16ActivationMinK || (inputDim % 256) != 0 || !PreferQ4KCoopmat(seqLen)
+            || _matmulQ4KGemmCoopmat!.F16Activation is not { } f16Gemm)
+            return false;
+        foreach (var p in projections)
+            if (p.WeightQt != QuantType.Q4_K) return false;
+        _rmsnorm.RecordF16Out(cmdBuf, input, normWeight, normOut, seqLen, inputDim, eps);
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        // No inter-GEMM barrier: every GEMM only reads normOut and writes its own output.
+        foreach (var p in projections)
+        {
+            f16Gemm.Record(cmdBuf, p.Weights, normOut, p.Output, m: p.OutputDim, k: inputDim, n: seqLen);
+            ProfNote("q4_k_coopmat_f16act", p.OutputDim, inputDim, seqLen);
+        }
+        F16ActivationGroupCount++;
+        return true;
     }
 
     private void RecordSharedInputMmvqGroup(
@@ -10290,13 +10381,14 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         foreach (var p in projections)
         {
             if (SmallRowGemvApplies(p.WeightQt, inputDim, seqLen)) return false;   // #996: each projection goes through RecordMatmul's multi-column GEMV
-            if (p.WeightQt == QuantType.Q4_K && PreferQ4KCoopmat(seqLen)) return false;
+            if (p.WeightQt == QuantType.Q4_K && PreferQ4KCoopmat(seqLen) && !Q4KCm1Applies(seqLen, inputDim)) return false;
             if (p.WeightQt == QuantType.Q6_K && PreferQ6KCoopmat(seqLen)) return false;
             if (p.WeightQt == QuantType.Q2_K && PreferQ2KCoopmat(seqLen)) return false;
             if (p.WeightQt == QuantType.Q5_K && PreferQ5KCoopmat(seqLen)) return false;
             if (p.WeightQt == QuantType.Q3_K && PreferQ3KCoopmat(seqLen)) return false;
             if (p.WeightQt == QuantType.IQ4_XS && PreferIq4XsCoopmat(seqLen)) return false;
             if (p.WeightQt == QuantType.Q8_0 && PreferQ8_0Coopmat(seqLen)) return false;   // #1150: the coopmat reads F32 activations
+            if (p.WeightQt == QuantType.Q4_K && _matmulQ4KMmq is null && !Q4KCm1Applies(seqLen, inputDim)) return false;
             if (!HasMmqPrefillKernel(p.WeightQt, inputDim)) return false;
         }
         return true;
@@ -10313,7 +10405,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         QuantType.Q8_0 => _matmulQ8Mmq is not null && (inputDim % MatMulQ8_0MmqKernel.Q8_0GroupSize) == 0,
         QuantType.Q2_K => _matmulQ2KMmq is not null && (inputDim % MatMulQ2KMmqKernel.Q2KGroupSize) == 0,
         QuantType.Q3_K => _matmulQ3KMmq is not null && (inputDim % MatMulQ3KMmqKernel.Q3KGroupSize) == 0,
-        QuantType.Q4_K => _matmulQ4KMmq is not null && (inputDim % MatMulQ4KMmqKernel.Q4KGroupSize) == 0,
+        QuantType.Q4_K => (_matmulQ4KMmq is not null || Q4KPrefillQ8_1) && (inputDim % MatMulQ4KMmqKernel.Q4KGroupSize) == 0,
         QuantType.Q5_K => _matmulQ5KMmq is not null && (inputDim % MatMulQ5KMmqKernel.Q5KGroupSize) == 0,
         QuantType.Q6_K => _matmulQ6KMmq is not null && (inputDim % MatMulQ6KMmqKernel.Q6KGroupSize) == 0,
         QuantType.IQ4_XS => _matmulIq4XsMmq is not null && (inputDim % MatMulIq4XsMmqKernel.Iq4XsGroupSize) == 0,
@@ -10351,6 +10443,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 break;
             case QuantType.Q3_K:
                 _matmulQ3KMmq!.Record(cmdBuf, weights, xq, xds, output, m: outputDim, k: inputDim, n: seqLen);
+                break;
+            case QuantType.Q4_K when Q4KCm1Applies(seqLen, inputDim):
+                RecordQ4KCm1PreQuantized(cmdBuf, weights, output, outputDim, inputDim, seqLen);
                 break;
             case QuantType.Q4_K:
                 _matmulQ4KMmq!.Record(cmdBuf, weights, xq, xds, output, m: outputDim, k: inputDim, n: seqLen);
@@ -10557,6 +10652,31 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         Q4_1MmqDispatchCount++;
     }
 
+    /// <summary>#2425 lever 3, opt-in: <c>1</c> = Q4_K prefill quantises its activations to Q8_1 and runs the 128 x 128-tile int8-coopmat GEMM.</summary>
+    public const string Q4KPrefillQ8_1EnvVar = "DOTLLM_VK_Q4_K_PREFILL_Q8_1";
+
+    /// <summary>
+    /// Whether the dense Q4_K prefill runs on Q8_1 activations and int8 cooperative matrices (llama.cpp's contract) instead of the F16 coopmat
+    /// GEMM (#2425; test hook for same-process A/B). Effective only where <see cref="Q4KPrefillQ8_1EnvVar"/> created the kernel. The norm and
+    /// the SwiGLU keep their F32 outputs on this path, so LoRA deltas read them unchanged.
+    /// </summary>
+    internal bool Q4KPrefillQ8_1 { get; set; }
+
+    /// <summary>Q4_K prefill projections that ran on the int8-coopmat GEMM (#2425; test hook).</summary>
+    internal long Q4KCm1DispatchCount { get; private set; }
+
+    private bool Q4KCm1Applies(int seqLen, int inputDim)
+        => Q4KPrefillQ8_1 && _matmulQ4KMmqCm1 is { } cm1 && _quantizeQ8_1Rows is not null && PreferQ4KCoopmat(seqLen)
+            && cm1.SupportsK(inputDim) && _state.Q8_1RowsFit(seqLen, inputDim);
+
+    /// <summary>The Q4_K int8-coopmat GEMM (#2425) on the already quantised rows scratch.</summary>
+    private void RecordQ4KCm1PreQuantized(nint cmdBuf, VulkanDevice.Buffer weights, VulkanDevice.Buffer output, int outputDim, int inputDim, int seqLen)
+    {
+        _matmulQ4KMmqCm1!.Record(cmdBuf, weights, _state.Q8_1XqRows!, _state.Q8_1XdsRows!, output, m: outputDim, k: inputDim, n: seqLen);
+        ProfNote("q4_k_mmq_cm1", outputDim, inputDim, seqLen);
+        Q4KCm1DispatchCount++;
+    }
+
     /// <summary>Load-time default of <see cref="Q4_0PrefillQ8_1"/>: <c>1</c> = on, <c>0</c> = off (kernels not even created), unset = on.</summary>
     public const string Q4_0PrefillQ8_1EnvVar = "DOTLLM_VK_Q4_0_PREFILL_Q8_1";
 
@@ -10701,6 +10821,68 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _matmulTern.Record(cmdBuf, weights, _state.Q8_1XqRows!, _state.Q8_1XdsRows!, output, m: outputDim, k: inputDim, n: seqLen);
         TernDenseDispatchCount++;
         ProfNote("tern_b64_mmvq", outputDim, inputDim, seqLen);
+    }
+
+    /// <summary>Smallest prefill row count for the F16-activation ffn-down (#2425; same switch and default as the hybrid host).</summary>
+    private static readonly int F16ActMinSeqLen =
+        int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_F16_ACT_MIN_N"), out int f16n) && f16n > 0 ? f16n : 384;
+
+    /// <summary>Prefill ffn-down projections that ran on the F16-activation GEMM (#2425; test hook).</summary>
+    internal long F16ActivationDownCount { get; private set; }
+
+    /// <summary>Per-instance switch for the F16-activation ffn-down (#2425; test hook for same-process A/B; the env opt-out removes the kernel).</summary>
+    internal bool F16ActivationDownEnabled { get; set; } = true;
+
+    /// <summary>Whether this device has the F16-output SwiGLU and the F16-activation Q4_K coopmat GEMM (#2425; test hook).</summary>
+    internal bool HasF16ActivationDownKernels => _swiglu.HasF16Out && _matmulQ4KGemmCoopmat?.F16Activation is not null;
+
+    /// <summary>
+    /// #2425 lever 2: wide-K Q4_K down projection at prefill. The SwiGLU writes F16 (packed halves into <c>SiluOutput</c>) and the
+    /// F16-activation twin of the Q4_K coopmat GEMM reads it: half the activation traffic of the F32 operand, which at k = 19968 and
+    /// 512 rows (40.9 MB) does not fit the Infinity Cache. Equivalent, not bit-identical (the coopmat GEMM stages B as F16 anyway).
+    /// Removes an F32 hot-path store (CLAUDE.md precision rule 1). Plain SwiGLU only; LoRA, BitNet sub-norm and the other GLUs keep F32.
+    /// Opt out with <c>DOTLLM_VK_F16_ACT=0</c>. Records the activation and the GEMM; the caller adds the trailing barrier.
+    /// </summary>
+    private bool TryRecordF16ActivationDown(nint cmdBuf, in VulkanWeights.LayerBuffers lw, int seqLen, int intermediate)
+    {
+        if (!F16ActivationDownEnabled || seqLen < F16ActMinSeqLen || _geglu is not null || _relu2glu is not null || lw.FfnSubNormWeight is not null
+            || _currentLora is not null || !_swiglu.HasF16Out || lw.DownInputDim != intermediate || Q4KCm1Applies(seqLen, lw.DownInputDim))
+            return false;
+        if (lw.DownDeviceQuantType != QuantType.Q4_K || lw.DownInputDim < F16ActivationMinK || (lw.DownInputDim % 256) != 0
+            || !PreferQ4KCoopmat(seqLen) || _matmulQ4KGemmCoopmat!.F16Activation is not { } f16Gemm)
+            return false;
+        _swiglu.RecordF16Out(cmdBuf, _state.FfnGate, _state.FfnUp, _state.SiluOutput, checked(seqLen * intermediate));
+        BarrierComputeToCompute(cmdBuf);
+        ProfSample("ffn_act");
+        DpStamp(cmdBuf, DpCatAct);
+        f16Gemm.Record(cmdBuf, lw.Down, _state.SiluOutput, _state.NormOutput, m: lw.DownOutputDim, k: lw.DownInputDim, n: seqLen);
+        ProfNote("q4_k_coopmat_f16act", lw.DownOutputDim, lw.DownInputDim, seqLen);
+        F16ActivationDownCount++;
+        return true;
+    }
+
+    /// <summary>Post-norm + residual tails recorded as one fused pass (#2425 D2; test hook).</summary>
+    internal long NormResidualTailCount { get; private set; }
+
+    /// <summary>Per-instance switch for the fused post-norm + residual tail (#2425; test hook; <c>DOTLLM_VULKAN_DISABLE_RMSNORM_ADD=1</c> removes the kernel).</summary>
+    internal bool NormResidualTailEnabled { get; set; } = true;
+
+    /// <summary>Whether the fused norm + residual kernel exists on this device (#2425; test hook).</summary>
+    internal bool HasNormResidualTailKernel => _rmsnorm.HasResidualAdd;
+
+    /// <summary>
+    /// #2425 D2: sandwich-norm tail <c>AddScratch = Residual + rmsnorm(NormOutput) * w</c> (eps = the post-norm epsilon) in one dispatch instead
+    /// of an in-place norm, a barrier and the residual add. Bit-identical to the two passes. Declined (nothing recorded) without a post-norm
+    /// weight, with the Granite residual multiplier in between, or without the kernel.
+    /// </summary>
+    private bool TryRecordNormResidualTail(nint cmdBuf, VulkanDevice.Buffer? postNormWeight, int seqLen, int hiddenSize)
+    {
+        if (postNormWeight is null || !NormResidualTailEnabled || _residualScale != 1.0f || !_rmsnorm.HasResidualAdd)
+            return false;
+        _rmsnorm.RecordResidualAdd(cmdBuf, _state.NormOutput, postNormWeight, _state.Residual, _state.AddScratch,
+            rowCount: seqLen, n: hiddenSize, eps: _postNormEps);
+        NormResidualTailCount++;
+        return true;
     }
 
     private void RecordMatmul(
@@ -11016,6 +11198,14 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                     _matmulQ4K.Record(cmdBuf, weights, input, output,
                         m: outputDim, k: inputDim);
                 }
+            }
+            else if (Q4KCm1Applies(seqLen, inputDim))
+            {
+                // The rows scratch is shared: order this quantize after any GEMM still reading it.
+                BarrierComputeToCompute(cmdBuf);
+                _quantizeQ8_1Rows!.Record(cmdBuf, input, _state.Q8_1XqRows!, _state.Q8_1XdsRows!, n: seqLen, k: inputDim);
+                BarrierComputeToCompute(cmdBuf);
+                RecordQ4KCm1PreQuantized(cmdBuf, weights, output, outputDim, inputDim, seqLen);
             }
             else if (PreferQ4KCoopmat(seqLen) && (inputDim % 256) == 0)
             {
@@ -11887,6 +12077,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _matmulQ4_1MmqCm1?.Dispose();
         _matmulQ4_1Mmq?.Dispose();
         _matmulQ4_0MmqCm1?.Dispose();
+        _matmulQ4KMmqCm1?.Dispose();
         _matmulQ4_0Mmq?.Dispose();
         _matmulQ8Mmq?.Dispose();
         _matmulQ8MmqResidual?.Dispose();

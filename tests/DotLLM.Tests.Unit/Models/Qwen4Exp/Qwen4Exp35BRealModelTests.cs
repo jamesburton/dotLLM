@@ -2,6 +2,7 @@ using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
 using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Tensors;
+using DotLLM.Cpu.Kernels;
 using DotLLM.Models;
 using DotLLM.Models.Architectures;
 using DotLLM.Models.Gguf;
@@ -167,6 +168,119 @@ public sealed class Qwen4Exp35BRealModelTests
         var s = ScoreCpu("wiki-c256.kld", int.MaxValue, 32);
         Assert.True(s.MeanKl < CpuGateFactor * NoiseFloorKl, $"mean KL {s.MeanKl:E3} above {CpuGateFactor} x the noise floor {NoiseFloorKl}");
         Assert.True(s.Top1 > 0.9, $"top-1 {s.Top1:P1} too low");
+    }
+
+    /// <summary>
+    /// #2239 / #1107 rule 1 (CPU, real model): the BF16 router (the default; the GGUF's F32 router is exactly BF16, so it is lossless) against the F32 router on IDENTICAL inputs. The F32 model
+    /// runs wiki-c256; at every MoE layer and token the router input and F32 logits are captured (<c>MoeSwiGluMlp.RouterLogitsTap</c>) and the BF16 router (<c>MatMul.GemmBf16</c>, the production
+    /// kernel on the production BF16 bytes) is evaluated on the same row, so a changed top-8 set is caused by the router format alone, not by drift propagated through the 40 layers
+    /// (which the CPU's Q8 activations digitise: a whole-forward comparison flips ~26% of sets from 1e-7 noise, see the second test). Also: KL of the default (BF16) run vs the oracle.
+    /// </summary>
+    [SkippableFact]
+    public unsafe void Cpu_Bf16Router_SameInputExpertSelection_MatchesF32()
+    {
+        SkipUnlessReady("wiki-c256.kld", gpu: false);
+        long sites = 0, flipped = 0; double maxLogitRel = 0;
+        string gguf = FindGguf()!;
+        using var ggufFile = GgufFile.Open(gguf);
+        var cfg = GgufModelConfigExtractor.Extract(ggufFile.Metadata);
+        int E = cfg.Moe!.NumExperts, K = cfg.Moe.NumExpertsPerTok, H = cfg.HiddenSize;
+        var layerRouters = new Dictionary<int, nint>();   // BF16 bytes per call order are rebuilt below from the F32 logits' own router (read from the model)
+        using var model = Qwen4ExpTransformerModel.LoadFromGguf(ggufFile, cfg, ThreadingConfig.Auto);
+        // build the BF16 copies of every layer's router exactly as the hosts do
+        var bf16Layers = new List<(MoeRouterNarrowing.Q8Router? Slot, nint Ptr)>();
+        MoeRouterNarrowing.FormatOverride = QuantizationType.F32;   // reference run
+        int callIndex = 0;
+        var kl = Inkling2RealModelTests.LoadKlRef(Path.Combine(OracleDir, "wiki-c256.kld"))!;
+        MoeSwiGluMlp.RouterLogitsTap = (hidden, logits, seqLen, ne) =>
+        {
+            // The router of this layer: Route is called layer by layer in order, 40 MoE layers per forward chunk
+            int layer = callIndex++ % cfg.NumLayers;
+            nint bf = bf16Layers.Count > layer ? bf16Layers[layer].Ptr : 0;
+            if (bf == 0) return;
+            var mine = new float[seqLen * ne];
+            fixed (float* h = hidden) fixed (float* m = mine) MatMul.GemmBf16(bf, h, m, ne, H, seqLen, null);
+            for (int t = 0; t < seqLen; t++)
+            {
+                var a = logits.Slice(t * ne, ne); var b = mine.AsSpan(t * ne, ne);
+                sites++;
+                if (!TopSet(a, K).SequenceEqual(TopSet(b, K))) flipped++;
+                for (int e = 0; e < ne; e++) maxLogitRel = Math.Max(maxLogitRel, Math.Abs(a[e] - b[e]) / (Math.Abs(a[e]) + 1e-3));
+            }
+        };
+        try
+        {
+            // populate bf16Layers by asking each layer's weights for its BF16 copy (the model keeps them private; rebuild from the oracle-independent source: the GGUF tensor)
+            for (int il = 0; il < cfg.NumLayers; il++)
+            {
+                var d = ggufFile.TensorsByName.TryGetValue($"blk.{il}.ffn_gate_inp.weight", out var td) ? td : default;
+                if (d.Equals(default(GgufTensorDescriptor))) { bf16Layers.Add((null, 0)); continue; }
+                var f = new float[(long)E * H];
+                Dequantize.ToFloat32(ggufFile.TensorDataPointer(d), f.Length, d.QuantizationType, f);
+                Assert.True(MoeRouterNarrowing.IsExactlyBf16(f), $"layer {il}: the real router is not exactly BF16");
+                MoeRouterNarrowing.Q8Router? slot = null; int dec = 0;
+                MoeRouterNarrowing.FormatOverride = QuantizationType.BF16;
+                nint p = MoeRouterNarrowing.GetBf16(f, E, H, ref slot, ref dec);
+                MoeRouterNarrowing.FormatOverride = QuantizationType.F32;
+                bf16Layers.Add((slot, p));
+            }
+            var ids = kl.Tokens.AsSpan(0, kl.NCtx).ToArray();
+            for (int at = 0; at < kl.NCtx; at += 32)
+            {
+                if (at == 0) model.ResetSequenceState();
+                int len = Math.Min(32, kl.NCtx - at);
+                using var t = model.Forward(ids.AsSpan(at, len).ToArray(), Enumerable.Range(at, len).ToArray(), -1);
+            }
+        }
+        finally { MoeSwiGluMlp.RouterLogitsTap = null; MoeRouterNarrowing.FormatOverride = null; }
+        _output.WriteLine($"CPU same-input router BF16 vs F32 (wiki-c256 chunk 0, 32-row forwards): top-{K} sets changed {flipped} of {sites} sites ({100.0 * flipped / Math.Max(1, sites):F4}%); max |dlogit|/(|logit|+1e-3) {maxLogitRel:E2}");
+        Assert.True(sites > 1000, $"only {sites} sites captured");
+        Assert.Equal(0, flipped);
+    }
+
+    private static int[] TopSet(ReadOnlySpan<float> logits, int k)
+    {
+        var idx = Enumerable.Range(0, logits.Length).ToArray(); var copy = logits.ToArray();
+        Array.Sort(idx, (a, b) => { int c = copy[b].CompareTo(copy[a]); return c != 0 ? c : a.CompareTo(b); });
+        var top = idx.AsSpan(0, k).ToArray(); Array.Sort(top); return top;
+    }
+
+    /// <summary>
+    /// #2239: KL of the default (BF16) CPU router vs the oracle, beside the F32 router, on wiki-c256. Whole-forward expert-set changes are printed for information only: the CPU quantises activations to
+    /// Q8 in every matmul, so a 1e-7 reduction-order difference at layer 0 is digitised into different values later and flips ~a quarter of the top-8 sets even though the router weights are identical
+    /// (the same-input test above is the router-format measurement). The assertion is on KL.
+    /// </summary>
+    [SkippableFact]
+    public void Cpu_Bf16RouterDefault_KeepsTheKl_WholeForwardFlipsAreDriftNotFormat()
+    {
+        SkipUnlessReady("wiki-c256.kld", gpu: false);
+        List<int[]> Capture(QuantizationType? forced, out KlScore score)
+        {
+            var trace = new List<int[]>();
+            Qwen4ExpTransformerModel.RoutingTrace = (layer, rows, k, assign) => trace.Add([layer, rows, k, .. assign.ToArray()]);
+            MoeRouterNarrowing.FormatOverride = forced;
+            try { score = ScoreCpu("wiki-c256.kld", int.MaxValue, 32); }
+            finally { Qwen4ExpTransformerModel.RoutingTrace = null; MoeRouterNarrowing.FormatOverride = null; }
+            return trace;
+        }
+        var bf = Capture(null, out var sBf);                         // default: BF16 (lossless)
+        var f32 = Capture(QuantizationType.F32, out var sF32);       // reference
+        Assert.Equal(f32.Count, bf.Count);
+        long sites = 0, flipped = 0; double overlapSum = 0;
+        for (int i = 0; i < f32.Count; i++)
+        {
+            var a = f32[i]; var b = bf[i]; int rows = a[1], k = a[2];
+            for (int r = 0; r < rows; r++)
+            {
+                var sa = a.AsSpan(3 + r * k, k).ToArray(); var sb = b.AsSpan(3 + r * k, k).ToArray();
+                Array.Sort(sa); Array.Sort(sb); sites++;
+                int common = sa.Intersect(sb).Count(); overlapSum += (double)common / k;
+                if (common != k) flipped++;
+            }
+        }
+        _output.WriteLine($"CPU whole-forward router BF16(default) vs F32: top-8 sets changed {flipped} of {sites} ({100.0 * flipped / sites:F2}%), mean overlap {overlapSum / sites:P2}; KL BF16 {sBf.MeanKl:E4} vs F32 {sF32.MeanKl:E4}, top-1 {sBf.Top1:P2} vs {sF32.Top1:P2}");
+        Assert.True(sBf.MeanKl < CpuGateFactor * NoiseFloorKl, $"BF16 router CPU KL {sBf.MeanKl:E3} above the gate");
+        Assert.True(Math.Abs(sBf.MeanKl - sF32.MeanKl) < 0.002, $"KL moved by more than the run-to-run spread: BF16 {sBf.MeanKl:E4} vs F32 {sF32.MeanKl:E4}");
     }
 
     /// <summary>The gate has to be able to fail: a wrong n-gram hash (loads fine, wrong PLE rows) must score above the CPU gate. Also runs with <c>DOTLLM_Q4E_DIAG_NOISE=0.05</c> on the gate test above.</summary>
