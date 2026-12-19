@@ -401,6 +401,12 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     /// <summary>Test/diagnostic hook: receives <c>(name, data, rows, cols)</c> after each block (residual) (null = off, zero cost).</summary>
     internal Action<string, float[], int, int>? Trace { get; set; }
 
+    /// <summary>Test-only (#2290): the layer whose sub-layer taps the next forward captures (-1 = none); read them with <see cref="TakeTaps"/>.</summary>
+    internal int TapLayer { get => _core.Q4TapLayer; set => _core.Q4TapLayer = value; }
+
+    /// <summary>The slots captured at <see cref="TapLayer"/> by the forward that just returned; clears them.</summary>
+    internal List<(string Name, int Rows, int Width, float[] Data)> TakeTaps() => _core.Q4TakeTaps();
+
     /// <summary>Device storage type of every layer's routed gate / down / up bank (F32 = widened because no resident kernel exists for the source quant).</summary>
     internal IReadOnlyList<(Core.Configuration.QuantizationType Gate, Core.Configuration.QuantizationType Down, Core.Configuration.QuantizationType Up)> ExpertBankDeviceTypes
         => _moe.Select(m => (m.W1QuantType, m.W2QuantType, m.W3QuantType)).ToArray();
@@ -1189,12 +1195,15 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             }
 
             // ── token mixer ──
+            _core.Q4Tap(cmd, "blk.res_in", il, _res, T, row);   // #2290 test-only taps (null / -1 in production)
             GrRead(_attnGr[il], _res, T, inject: true, Qwen4ExpLoraSites.AttnHc, il);
+            _core.Q4Tap(cmd, "blk.mixer_in", il, st.NormOutput, T, H);
             if (Config.HybridLayout!.LayerKind[il] == HybridLayerKind.GatedDeltaNet)
                 _core.Q4RecordGdn(cmd, il, T, _eps, state.Gdn, _sigmoidGate, rec: rec);
             else
                 _core.Q4RecordAttention(cmd, il, T, positions, kv);
             Barrier();
+            _core.Q4Tap(cmd, "blk.mixer_out", il, st.NormOutput, T, H);
             // #2239 P6: the token mixer above has written this layer's KV / recurrent / indexer state for every row. Everything after it in the LAST
             // layer only feeds the head, which reads one row: compact that row (residual, block output, inject gains) to row 0 and run the rest at 1 row.
             bool lastRowHere = pruneLast && il == Config.NumLayers - 1;
@@ -1211,16 +1220,19 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
             _gr.RecordWrite(cmd, _res, st.NormOutput, _gains, Tl, S, H);
             Barrier();
             _core.Q4Stage("gr_write_x");
+            _core.Q4Tap(cmd, "blk.res_post_mixer", il, _res, Tl, row);
             if (splitHalves) SplitHalf();
 
             // ── MoE ──
             GrRead(_ffnGr[il], _res, Tl, inject: true, Qwen4ExpLoraSites.MlpHc, il);
+            _core.Q4Tap(cmd, "blk.ffn_in", il, st.NormOutput, Tl, H);
             _core.Q4RecordMoe(cmd, _moe[il], Tl, il);
             Barrier();
             _core.Q4Stage("moe_total");
             _gr.RecordWrite(cmd, _res, st.NormOutput, _gains, Tl, S, H);
             Barrier();
             _core.Q4Stage("gr_write_x");
+            _core.Q4Tap(cmd, "blk.res_post_moe", il, _res, Tl, row);
             if (splitHalves) SplitHalf();
             if (il == splitAt)
             {

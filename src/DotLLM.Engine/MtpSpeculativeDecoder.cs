@@ -152,6 +152,12 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
     private long _traceDraft, _traceVerify, _traceRound;
 
     /// <summary><c>DOTLLM_MTP_TRACE=1</c> (#1220): every 16 rounds, the mean draft / verify / whole-round wall time and tokens per round.</summary>
+    /// <summary>Diagnostics hook (#2290): every verify round's token ids, positions and the full logits rows the host returned (the history is the generated ids before the round). Rounds that reduce on the device (greedy / Gumbel fast paths) return no logits and do not call it: set <c>DOTLLM_DEVICE_GREEDY_VERIFY=0</c>. Null in production; not thread-safe.</summary>
+    public delegate void VerifyRowsObserver(IReadOnlyList<int> generatedIds, ReadOnlySpan<int> verifyTokens, ReadOnlySpan<int> verifyPositions, ReadOnlySpan<float> logitsRows, int vocabSize);
+
+    /// <summary>The observer of <see cref="VerifyRowsObserver"/>; null in production.</summary>
+    public static VerifyRowsObserver? VerifyObserver { get; set; }
+
     private void TraceRound(long draftTicks, long verifyTicks, long roundTicks, int tokens)
     {
         _traceRounds++; _traceTokens += tokens; _traceDraft += draftTicks; _traceVerify += verifyTicks; _traceRound += roundTicks;
@@ -347,6 +353,8 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
                         verifyTokens, verifyPositions, deviceId: -1, kvCacheTarget, adapter, mtpState)
                     : targetModel.Forward(
                         verifyTokens, verifyPositions, deviceId: -1, kvCacheTarget, adapter, mtpState);
+            if (VerifyObserver is { } observer && targetLogits is not null)
+                unsafe { observer(generatedIds, verifyTokens, verifyPositions, new ReadOnlySpan<float>((void*)targetLogits.DataPointer, targetLogits.Shape[0] * vocabSize), vocabSize); }
             if (deviceGumbel)
             {
                 targetModel.ForwardGumbelSampled(verifyTokens, verifyPositions, deviceId: -1, kvCacheTarget, adapter, mtpState, rowSnapshots,

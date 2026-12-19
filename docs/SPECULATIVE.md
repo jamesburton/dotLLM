@@ -2223,3 +2223,66 @@ Output identity (greedy, vs the non-speculative arm of the same adapter state): 
 
 MTP under a LoRA adapter works on the qwen35moe CPU and Vulkan hosts (the CUDA qwen35moe path has no MTP head). The adapter-applied trunk runs and the base head only proposes. On Vulkan the row-snapshot verify forward carries the adapter (`SupportsVerifyFastPathsWithAdapter`), so a rejection restores a row instead of replaying: proven by counters (0 replays, 15-16 snapshot restores vs 15-16 replays in the reference arm, identical text) with a drop-the-adapter mutant that diverges. The CPU host has no row-snapshot forward and rolls back by checkpoint + adapter replay; this host has no device argmax or Gumbel verify. No real qwen35moe model with a head exists locally, so there is no real-model A/B.
 
+### Greedy identity on the real Qwen4-35B-A3B, six prompts (#2290)
+
+`dotllm run ... -d vulkan -t 0 -n 128 --json` with `DOTLLM_DETERMINISTIC=1`, UD-Q4_K_M + Q8_0 head, default tq8 KV. MTP, MTP + SAM and forced drafting always give the same text as each other; plain decode differs from MTP on 5 of 6 prompts (code, prose, German, Chinese, JSON schema), the repetitive prompt is identical in every arm. The decisive check is `Qwen4ExpRowProbe vrows` (`DOTLLM_DEVICE_GREEDY_VERIFY=0`, `DOTLLM_PROBE_TQ=8` for the tq8 KV): `MtpSpeculativeDecoder.VerifyObserver` (null in production) hands over the exact verify-row logits of the round, which are compared with a 1-row decode of the same context.
+
+| case (KV) | gen. idx of first difference | 1-row top-2 gap | verify-row top-2 gap | max abs logit delta, top-20 / vocabulary |
+|---|---|---|---|---|
+| code (f16) | 65 | +0.080 | -0.044 | 0.57 / 0.81 |
+| prose (f16) | 21 | +0.059 | -0.078 | 0.63 / 0.78 |
+| German (f16) | 23 | +0.159 | -0.398 | 0.70 / 1.09 |
+| Chinese (f16) | 19 | +0.501 | -0.150 | 1.26 / 1.67 |
+| Chinese (tq8) | 16 | +1.100 | -0.096 | 1.33 / 2.85 |
+| JSON schema (tq8) | 34 | +0.352 | -0.394 | 1.04 / 1.22 |
+
+Every divergence is a top-2 whose gap the verify forward's logits move by more than the gap (the verify row's top-1 is the MTP token each time). The shift, 0.6-1.3 on the top-20 (tails to 2.9 over the vocabulary), matches the #909 measurement (mean max 0.54-0.63, tails to 1.6).
+`layerdiv` (default config, UD-Q4_K_M, prompts 0/1/3, 3 verify rows vs 1-row on identical state): a 1-row verify forward through `ForwardWithRecurrentSnapshots` is bit-identical to plain decode in all 40 layers, a 2-row one differs from layer 0 on (relative 2e-3..2.7e-2 at the largest residual element) and the absolute difference then stays flat through layers 0-7 (no later jump). So the row-count dependence enters at the first layer; with `DOTLLM_VK_Q4E_MOE_FUSED=0 DOTLLM_VK_Q4E_COMBINE_FUSED=0` layer 0 is still 1.9e-3..2.6e-2, not the 1.9e-7 the #909 write-up recorded, so the fused single-token MoE chain is no longer the (only) first-order source at layer 0 on current dev; which op it is has not been isolated (the host has no sub-layer taps).
+
+**Forced drafting never engages on a real BPE vocabulary.** `--json` now reports `speculative_sources` (forced / suffix rounds, drafted, accepted) and the `run` panel prints the same line. On the JSON-schema prompt and on a GBNF grammar made of literal text, `DOTLLM_SPEC_FORCED=1` gave 0 forced rounds: the mask never has exactly one legal token because every prefix of a literal is also a token (the documented 0.0% of single-legal-token states). Forced drafting needs a canonical-tokenisation rule to fire on such vocabularies.
+
+### Naming the op: layer-0 sub-layer taps (#2290)
+
+`Qwen4ExpRowProbe tapdiv <prompt> <R> <skip> <layer>` runs a 1-row forward and an R-row
+`ForwardWithRecurrentSnapshots` of the same token and context and compares row 0 tap by tap.
+Taps (`Q4Tap`, `VulkanQwen3MoeHybridTransformerModel.SubLayerTaps.cs`) are null in production
+(`Q4TapLayer = -1`): residual in, GrRead output, GDN in-proj/scan/gate/out-proj outputs,
+router logits, MoE in/out, post-mixer and post-MoE residuals. Control: R=1 is bit-identical on
+all 21 taps. Layer 0, UD-Q4_K_M, Vulkan, Strix Halo.
+
+| tap (row 0, R=2/3 vs 1 row) | default | `GR_DOWN_INJECT_PAIR=0` | `PAIR=0 MOE_FUSED=0 COMBINE_FUSED=0` |
+|---|---|---|---|
+| `blk.res_in` | identical | identical | identical |
+| `blk.mixer_in` (GrRead) | max abs 4.3e-3..0.24 (rel 5e-4..4e-2) | 4.8e-7 (rel ~1e-7) | 4.8e-7 (rel ~1e-7) |
+| `gdn.scan_out` | rel 1.5e-4..2.5e-3 | 4e-9 | 4e-9..7e-9 |
+| `blk.ffn_in` | rel 7e-3..1.6e-2 | ~4e-7 | 2e-7..4e-7 |
+| `moe.out` | rel 2.4e-3..2.7e-2 | 9e-4..1.2e-3 (rel ~1e-3) | 6e-8..1.2e-7 (rel ~1e-7) |
+| `blk.res_post_moe` | rel 2e-3..2.7e-2 | rel 7e-4..1.3e-3 | rel ~1.2e-7..1.9e-7 |
+
+Two row-count-dependent kernel selections, both expected kernel differences (not a norm, scan
+or router bug; scan and router are row-independent given identical inputs):
+
+1. **GrRead down+inject** (first jump, ~1e-7 to ~1e-3..1e-1). At n=1 the pair path
+   (`Q4RecordGrDownInjectPair`, #2239 D2, 2026-12-05, `DOTLLM_VK_Q4E_GR_DOWN_INJECT_PAIR`) is one
+   GEMV on the F32 normalised activations; at n>=2 the activations are quantised to Q8_1
+   (`Q4PrepareQ8Rows`) and fed to the GEMMs. Newer than #909, which is why #909 recorded 1.9e-7
+   at layer 0 and the figure is no longer reproducible with only the MoE switches off.
+2. **MoE** (second jump, ~1e-3): fused single-token chain at n=1 vs the indexed/grouped
+   Q8_1-activation path at n>=2 (#909 item 3).
+
+With both selections forced to the multi-row family every tap is ULP-level (<=2e-7 rel).
+So verify rows differ from decode by the Q8_1 activation digitisation, which is why near-tie
+greedy positions flip (see the six-prompt table above). Making identity exact would mean
+running n=1 through the Q8_1 family (switches above), at a decode-speed cost.
+
+CUDA (code reading only, not measured): `Q4GrReadFrom` has no F32 pair special case (Q4FakeQ8
+rounding for every row count), but `Q4Gemm` switches at rows==1 from the quantised GEMV
+(MMQ/GEMV) to dequant-to-F16 + cuBLAS at rows>1, so it has an n=1 vs n>=2 kernel-family split
+of a different kind.
+
+End to end with all three switches forced to the multi-row family (`PAIR=0 MOE_FUSED=0 COMBINE_FUSED=0`,
+prompts 1-4, 128 greedy tokens, default tq8 KV): plain and MTP text still differ on all four
+(first differing character 414, 85, 130, 29). Removing the two large selections does not restore
+identity: the residual ULP-level row-shape drift (<=2e-7 per tap) is digitised by Q8 activation
+quantisation in the 39 later layers, the #909 mechanism. Identity under MTP is therefore not
+achievable without a row-count-invariant kernel set; it is a documented expected difference.

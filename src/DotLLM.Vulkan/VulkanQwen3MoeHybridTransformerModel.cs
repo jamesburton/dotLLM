@@ -1131,6 +1131,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         var convStateBuf = gdnCache.GetConvStateBuffer(gdnOrdinal);
         var gdnStateBuf = gdnCache.GetGdnStateBuffer(gdnOrdinal);
 
+        Q4Tap(cmdBuf, "gdn.in_norm", absoluteLayerIdx, _state.NormOutput, seqLen, Config.HiddenSize);   // #2290 test-only taps
         // ── 1. Projections ───────────────────────────────────────────────────
         bool gdnXq = (seqLen == 1 || SmallRowQ8(seqLen)) && gdnW.QkvDeviceQuantType == QuantizationType.Q8_0 && gdnW.GateDeviceQuantType == QuantizationType.Q8_0
             && gdnW.QkvInputDim == gdnW.GateInputDim && TryPrepareQ8Activations(cmdBuf, _state.NormOutput, gdnW.QkvInputDim, seqLen);
@@ -1159,6 +1160,10 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             ApplyLoraVk(cmdBuf, absoluteLayerIdx, "in_proj_a", _state.NormOutput, _state.GdnAlphaBuf, seqLen, gdnW.AlphaInputDim, gdnW.AlphaOutputDim);
             ApplyLoraVk(cmdBuf, absoluteLayerIdx, "in_proj_b", _state.NormOutput, _state.GdnBetaBuf, seqLen, gdnW.BetaInputDim, gdnW.BetaOutputDim);
         }
+        Q4Tap(cmdBuf, "gdn.qkv_proj", absoluteLayerIdx, _state.GdnQkvBuf, seqLen, convDim);
+        Q4Tap(cmdBuf, "gdn.z_proj", absoluteLayerIdx, _state.GdnZBuf, seqLen, vDim);
+        Q4Tap(cmdBuf, "gdn.alpha_proj", absoluteLayerIdx, _state.GdnAlphaBuf, seqLen, nVHead);
+        Q4Tap(cmdBuf, "gdn.beta_proj", absoluteLayerIdx, _state.GdnBetaBuf, seqLen, nVHead);
         TmStage("gdn_proj", seqLen);
 
         // ── 2. Fused on-device decay g and sigmoid(β) ─────────────────────────
@@ -1172,6 +1177,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             seqLen: seqLen, nVHead: nVHead);
         _kernels.SigmoidInplace.Record(cmdBuf, _state.GdnBetaBuf, n: seqLen * nVHead);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        Q4Tap(cmdBuf, "gdn.decay_g", absoluteLayerIdx, _state.GdnAlphaBuf, seqLen, nVHead);
+        Q4Tap(cmdBuf, "gdn.beta_sigmoid", absoluteLayerIdx, _state.GdnBetaBuf, seqLen, nVHead);
         TmStage("gdn_decay", seqLen);
 
         // ── 3. Conv1d + SiLU ────────────────────────────────────────────────────
@@ -1270,6 +1277,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         _kernels.GdnL2Normalize.Record(cmdBuf, _state.GdnQBuf, totalHeads: seqLen * nKHead, dState: dState, eps: 1e-6f);
         _kernels.GdnL2Normalize.Record(cmdBuf, _state.GdnKBuf, totalHeads: seqLen * nKHead, dState: dState, eps: 1e-6f);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        Q4Tap(cmdBuf, "gdn.q_l2", absoluteLayerIdx, _state.GdnQBuf, seqLen, kDim);
+        Q4Tap(cmdBuf, "gdn.k_l2", absoluteLayerIdx, _state.GdnKBuf, seqLen, kDim);
+        Q4Tap(cmdBuf, "gdn.v", absoluteLayerIdx, _state.GdnVBuf, seqLen, vDim);
         TmStage("gdn_split_l2", seqLen);
 
         // ── 5. GDN scan — single multi-token dispatch ────────────────────────
@@ -1307,6 +1317,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             output: _state.GdnOut,
             seqLen: seqLen, nVHead: nVHead, nKHead: nKHead, dState: dState);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        Q4Tap(cmdBuf, "gdn.scan_out", absoluteLayerIdx, _state.GdnOut, seqLen, vDim);
         TmStage("gdn_scan", seqLen);
 
         // ── 6. Per-head RMSNorm × silu(z) gate (fused) ───────────────────────
@@ -1315,6 +1326,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             gdnOut: _state.GdnOut, z: _state.GdnZBuf, ssmNormWeight: gdnW.SsmNormWeight,
             seqLen: seqLen, nVHead: nVHead, dState: dState, eps: eps);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        Q4Tap(cmdBuf, "gdn.postgate", absoluteLayerIdx, _state.GdnOut, seqLen, vDim);
         TmStage("gdn_postgate", seqLen);
 
         // ── 7. ssm_out projection back into NormOutput ───────────────────────
@@ -1322,6 +1334,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             _state.GdnOut, _state.NormOutput,
             outputDim: gdnW.OutOutputDim, inputDim: gdnW.OutInputDim, seqLen: seqLen);
         if (_currentLora is not null) ApplyLoraVk(cmdBuf, absoluteLayerIdx, "out_proj", _state.GdnOut, _state.NormOutput, seqLen, gdnW.OutInputDim, gdnW.OutOutputDim);   // #2121: input is the gated scan output
+        Q4Tap(cmdBuf, "gdn.outproj", absoluteLayerIdx, _state.NormOutput, seqLen, Config.HiddenSize);
         TmStage("gdn_outproj", seqLen);
     }
 
@@ -2885,6 +2898,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // Also the LFM2-MoE router hook (#2210): the delta lands before the selection bias + sigmoid top-k as well (one hook for both hosts; it used to be applied twice).
         if (_currentLora is not null && LoraMut != LoraMutantVk.RouterAfterTopk)
             ApplyLoraVk(cmdBuf, _loraLayer, Qwen3MoeHybridLora.RouterSite, _state.NormOutput, _state.MoeRouterLogits, seqLen, hidden, numE);
+        Q4Tap(cmdBuf, "moe.router_logits", _q4RouteLayer, _state.MoeRouterLogits, seqLen, numE);
         MoeStage("router");
 
         // 1b. Clover block expert coreset (preview forwards only, #1828): mask the router logits before the top-k.
