@@ -35,6 +35,7 @@ baseline, `b87ca7225` = the PrismML llama.cpp fork (CUDA; the only llama.cpp tha
 | Nemotron 3.5 Bolt 74B-A9B (AtomicChat quants) | CPU, Core Ultra 7 155H | pp512 / tg128 | 0.22-0.41 / 0.37-1.02 | [4.1](#41-nemotron-35-bolt-74b-a9b-cpu) |
 | Nemotron 3.5 Bolt 24GB + LiLiCorr | Vulkan, Strix Halo | plain / speculative | 1.02-1.04 / 0.74-0.78 | [2.3](#23-nemotron-35-bolt-24gb-vulkan-strix-halo) |
 | Qwen3.6-35B-A3B UD-Q4_K_M | Vulkan, Strix Halo | plain / MTP K=2..4 (opt-in) | 0.88 / 0.62-0.85 (superseded, see 2.4) | [2.4](#24-qwen36-35b-a3b-vulkan-strix-halo) |
+| Muse Glimmer 1.5 30B INT4 Q4_K, Devstral-24B Q4_K_M, Llama-3.1-8B Q4_K_M (2026-12-19, llama.cpp `79513e8`) | Vulkan, Strix Halo 8060S | pp512, defaults / with opt-in `DOTLLM_VK_Q4_K_PREFILL_Q8_1=1` (medians) | 0.65 / 0.86, 0.48 / 0.67, 0.64 / 0.77 (Llama: round 1 only) | PR #2436 |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo 8060S | pp512 / pp2048 / tg128 | 0.86 / 0.72 / 0.94-0.96 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo | pp16384 / pp32768 / tg @32K | before #1572: **0.31 / 0.21 / 0.47**; after the sliding-window fix and #1666 (contended session, 2.10): ~0.5-0.63 / ~0.46-0.48 / ~1.1 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo, **2026-11-09 re-measure after #1687** | pp16384 / pp32768 / tg64 @16K | **0.89 / 0.91 / 0.80** (supersedes the two rows above for the deep rows) | [2.11](#211-bench-round-2026-11-09-twil-8b-lfm3-pr-replays) |
