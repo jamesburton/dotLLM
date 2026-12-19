@@ -34,6 +34,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// </remarks>
     public bool SupportsSpeculativeVerifyWithAdapter => true;
 
+    /// <inheritdoc/>
+    /// <remarks>
+    /// #2291: on a qwen4exp trunk with an attached head, <c>Forward(..., adapter, mtpState)</c> runs the adapter-applied trunk and the head absorbs its residual rows (the head is the base head: it only
+    /// proposes). qwen35moe and Edge0 have no head on this host, so the flag is moot there (<see cref="SupportsMtp"/> is false). Covered by <c>CudaQwen4ExpMtpTests</c>.
+    /// </remarks>
+    public bool SupportsMtpWithAdapter => true;
+
     /// <summary>Test seam: a deliberately wrong delta (mutants); <see cref="CudaMoeLoraHook.Mutant.None"/> in production.</summary>
     internal CudaMoeLoraHook.Mutant LoraMutation { get; set; }
 
