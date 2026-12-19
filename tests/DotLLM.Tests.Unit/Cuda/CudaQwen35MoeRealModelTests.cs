@@ -117,4 +117,45 @@ public sealed unsafe class CudaQwen35MoeRealModelTests(ITestOutputHelper output)
         Assert.True(afterDecode > (64L << 20), "the run left less than 64 MiB free: the plan's reserve did not cover the prefill scratch");
         Assert.True(cuda.CpuMoeExpertsStreamed > 0, "no expert was streamed to the GPU over a 512-token prefill");
     }
+
+    /// <summary>
+    /// #2353: pp2048 full-attention Q/Gate split stage profile on the real qwen35moe model (set <c>DOTLLM_N_CPU_MOE=27</c> for a 12 GB card), per-head copies (A) against the
+    /// one-launch split (B), same session, A B B A. Reported for the perf campaign, no gate; the stages synchronise, so read it for where the time goes.
+    /// </summary>
+    [SkippableFact]
+    public void Cuda_QGateSplit_Pp2048StageProfile_AB_IsReported()
+    {
+        const int T = 2048;
+        SkipUnlessReady("", out string ptx);
+        using var gguf = GgufFile.Open(FindGguf()!);
+        using var cuda = Load(gguf, ptx, -1, T + 64, out var cfg);
+        int[] ids = Enumerable.Range(0, T).Select(i => 1000 + 37 * i % 20000).ToArray();
+        int[] pos = Enumerable.Range(0, T).ToArray();
+        var totals = new Dictionary<bool, List<Dictionary<string, double>>> { [false] = [], [true] = [] };
+        bool prior = CudaQwen3MoeHybridTransformerModel.FullAttnQGateSplitPerHeadCopies;
+        try
+        {
+            foreach (bool perHead in new[] { true, true, false, false, false, false, true, true })   // first of each arm is a warm-up, dropped below
+            {
+                CudaQwen3MoeHybridTransformerModel.FullAttnQGateSplitPerHeadCopies = perHead;
+                using var kv = cuda.CreateKvCache(T + 64);
+                var prof = new Dictionary<string, double>();
+                cuda.Q4StageProfile = prof;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                using (cuda.Forward(ids, pos, -1, kv, lastTokenLogitsOnly: true)) { }
+                cuda.Q4StageProfile = null;
+                prof["wall"] = sw.Elapsed.TotalMilliseconds;
+                totals[perHead].Add(prof);
+            }
+        }
+        finally { CudaQwen3MoeHybridTransformerModel.FullAttnQGateSplitPerHeadCopies = prior; }
+        foreach (bool perHead in new[] { true, false })
+        {
+            var runs = totals[perHead].Skip(1).ToList();
+            output.WriteLine($"[{(perHead ? "A per-head cuMemcpyDtoDAsync" : "B one gather launch")}] {runs.Count} profiled runs, mean ms per pp{T}:");
+            foreach (string k in runs.SelectMany(r => r.Keys).Distinct().Where(k => k.StartsWith("fa.", StringComparison.Ordinal) || k == "wall").OrderBy(k => k))
+                output.WriteLine($"  {k,-10} {runs.Average(r => r.GetValueOrDefault(k)),9:F1}");
+        }
+        Assert.True(totals[false][^1].ContainsKey("fa.split"), "no fa.split stage was recorded: the qwen35moe full-attention body did not run");
+    }
 }
