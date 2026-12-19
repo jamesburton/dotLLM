@@ -153,6 +153,9 @@ internal sealed unsafe class DFlashMtpState : IMtpState
         => TensorPrimitives.ConvertToHalf(hidden,
             new Span<Half>(_taps + (long)row * _drafter.TapRowWidth + (long)slot * _drafter.HiddenSize, _drafter.HiddenSize));
 
+    /// <summary>Test seam: the F16 tap row <paramref name="row"/> (<see cref="DFlashDrafter.TapRowWidth"/> wide) of the last forward, before it is trimmed.</summary>
+    internal ReadOnlySpan<Half> TapRowForTest(int row) => new(_taps + (long)row * _drafter.TapRowWidth, _drafter.TapRowWidth);
+
     /// <summary>Injects the first <paramref name="positions"/>.Length captured rows (llama.cpp's KV-injection pass).</summary>
     /// <param name="positions">Position of each captured row.</param>
     public void InjectCaptured(ReadOnlySpan<int> positions)
