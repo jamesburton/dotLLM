@@ -140,4 +140,45 @@ public sealed class MuseGlimmerVulkanPerfPathTests : IDisposable
                 Assert.Equal(standalone[s], grouped[s]);
         }
     }
+
+    /// <summary>
+    /// Decode lever D2: the sandwich tail (post-norm with eps 1e-8, then the residual add) as one fused pass. Same reduction and the same
+    /// rounding of the normed value before the add, so prefill and decode logits must be bit-identical to the two-pass form; the counter
+    /// proves the fused pass ran (two tails per layer per forward). Uses the tiny-sublayer file too, where the 1e-8 epsilon is observable.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NormResidualTail_IsBitIdenticalToTheTwoPassForm(bool tinySublayers)
+    {
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_SKIP_VULKAN") == "1", "DOTLLM_SKIP_VULKAN=1");
+        Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan device available on this host.");
+        string path = Path.Combine(_scratch, $"muse-{Guid.NewGuid():N}.gguf");
+        if (tinySublayers) MuseGlimmerGgufTests.WriteTinySublayerGguf(path); else MuseGlimmerGgufTests.WriteQ4KLargeFfnGguf(path);
+        using var gguf = GgufFile.Open(path);
+        using var model = VulkanTransformerModel.LoadFromGguf(gguf, GgufModelConfigExtractor.Extract(gguf.Metadata), SpvDir());
+        Skip.IfNot(model.HasNormResidualTailKernel, "fused norm + residual kernel unavailable on this device");
+        int[] toks = Tokens(70, 5);
+        float[][] Run(bool fused)
+        {
+            model.NormResidualTailEnabled = fused;
+            using var cache = model.CreateKvCache(toks.Length + 1, false, VulkanKvStorage.F16);
+            var outs = new List<float[]>();
+            using (ITensor lg = model.Forward(toks[..64], Enumerable.Range(0, 64).ToArray(), -1, cache)) outs.Add(Last(lg));
+            for (int t = 64; t < toks.Length; t++)
+            {
+                using ITensor lg = model.Forward(toks.AsSpan(t, 1), [t], -1, cache);
+                outs.Add(Last(lg));
+            }
+            return outs.ToArray();
+        }
+        long c0 = model.NormResidualTailCount;
+        float[][] twoPass = Run(false);
+        Assert.Equal(c0, model.NormResidualTailCount);
+        float[][] fused = Run(true);
+        Assert.Equal(c0 + 2L * Layers * (1 + toks.Length - 64), model.NormResidualTailCount);
+        Assert.True(twoPass[^1].Max() - twoPass[^1].Min() > 0.1, "logit range too small");
+        for (int s = 0; s < twoPass.Length; s++)
+            Assert.Equal(twoPass[s], fused[s]);
+    }
 }

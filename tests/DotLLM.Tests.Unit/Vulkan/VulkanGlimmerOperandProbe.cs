@@ -98,3 +98,75 @@ public sealed class VulkanGlimmerOperandProbe
         }
     }
 }
+
+/// <summary>
+/// #2425 D3, opt-in (<c>DOTLLM_GEMM_SHAPE_PROBE=1</c>): Q4_K MMVQ decode GEMV bandwidth at the Muse Glimmer shapes, alone and as the
+/// model overlaps them (gate + up back to back with no barrier). Weights device-local and rotated across copies so the 32 MB cache cannot
+/// serve a repeat; GB/s = weight bytes / time.
+/// </summary>
+[Trait("Category", "GPU")]
+[Collection("VulkanKernels")]
+public sealed class VulkanGlimmerMmvqProbe
+{
+    private readonly ITestOutputHelper _out;
+    public VulkanGlimmerMmvqProbe(ITestOutputHelper output) => _out = output;
+
+    [SkippableFact]
+    public void Probe_GlimmerGemvBandwidth()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_GEMM_SHAPE_PROBE") == "1", "opt-in probe");
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var device = VulkanDevice.Create();
+        using var mmvq = MatMulQ4KMmvqKernel.TryCreate(device, spvDir);
+        Skip.If(mmvq is null, "Q4_K MMVQ unavailable");
+        (string Name, int M, int K, int Copies)[] shapes =
+        [
+            ("ffn gate/up", 19968, 6656, 3),
+            ("ffn down   ", 6656, 19968, 3),
+            ("attn q/gate", 4096, 6656, 8),
+            ("attn o     ", 6656, 4096, 8),
+            ("lm head    ", 202048, 6656, 1),
+        ];
+        foreach (var (name, m, k, copies) in shapes)
+        {
+            long wBytes = (long)m * (k / 256) * 144;
+            var ws = Enumerable.Range(0, copies).Select(_ => device.AllocateDeviceLocal((wBytes + 3) & ~3L)).ToArray();
+            using var xq = device.AllocateDeviceLocal(QuantizeQ8_1Kernel.PackedBytes(k));
+            using var xds = device.AllocateDeviceLocal(QuantizeQ8_1Kernel.ScaleBytes(k));
+            var outs = Enumerable.Range(0, 2).Select(_ => device.AllocateDeviceLocal((long)m * 4)).ToArray();
+            try
+            {
+                double Time(bool pair)
+                {
+                    const int Reps = 12;
+                    double best = double.MaxValue;
+                    for (int trial = 0; trial < 4; trial++)
+                    {
+                        using var ctx = device.CreateSubmitContext();
+                        ctx.Begin();
+                        for (int r = 0; r < Reps; r++)
+                        {
+                            mmvq!.Record(ctx.CommandBuffer, ws[r % copies], xq, xds, outs[0], m, k);
+                            if (pair) mmvq.Record(ctx.CommandBuffer, ws[(r + 1) % copies], xq, xds, outs[1], m, k);
+                            KernelSupport.ComputeToComputeBarrier(ctx.CommandBuffer);
+                        }
+                        var sw = Stopwatch.StartNew();
+                        ctx.SubmitAndWait();
+                        best = Math.Min(best, sw.Elapsed.TotalMilliseconds / Reps);
+                    }
+                    return best;
+                }
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    double t1 = Time(false), t2 = copies > 1 ? Time(true) : double.NaN;
+                    _out.WriteLine($"pass {pass} {name} m={m,6} k={k,5} {wBytes / 1048576.0,6:F1} MiB | alone {t1,7:F3} ms {wBytes / (t1 * 1e-3) / 1e9,6:F1} GB/s"
+                        + (copies > 1 ? $" | pair {t2,7:F3} ms {2 * wBytes / (t2 * 1e-3) / 1e9,6:F1} GB/s" : ""));
+                }
+            }
+            finally
+            {
+                foreach (var b in ws.Concat(outs)) b.Dispose();
+            }
+        }
+    }
+}

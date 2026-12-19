@@ -5911,7 +5911,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             // attention sublayer output (NormOutput) BEFORE the residual add.
             // In-place row-wise norm. No-op for non-Gemma (PostAttnNormWeight
             // null) — the standard two-norm residual is byte-identical.
-            if (lw.PostAttnNormWeight is { } postAttnNorm1)
+            // #2425 D2: post-norm + residual add in one pass (bit-identical) when nothing sits between them.
+            bool attnTailFused = !oProjFused && TryRecordNormResidualTail(cmdBuf, lw.PostAttnNormWeight, seqLen, hiddenSize);
+            if (!attnTailFused && lw.PostAttnNormWeight is { } postAttnNorm1)
             {
                 _rmsnorm.Record(cmdBuf, _state.NormOutput, postAttnNorm1, _state.NormOutput,
                     rowCount: seqLen, n: hiddenSize, eps: _postNormEps);
@@ -5935,7 +5937,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             // ordering the FFN rmsnorm needs to see the new hidden state.
             // Issue #379: skipped entirely when oProjFused already wrote
             // Residual + matmul(...) straight into AddScratch above.
-            if (!oProjFused)
+            if (!oProjFused && !attnTailFused)
                 _add.Record(cmdBuf, _state.Residual, _state.NormOutput, _state.AddScratch, seqLen * hiddenSize);
             _state.RotateHiddenSlot();
             BarrierComputeToCompute(cmdBuf);
@@ -6111,7 +6113,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             // Gemma four-norm layout: post-FFN RMSNorm applied to the FFN
             // sublayer output (NormOutput) BEFORE the residual add. In-place
             // row-wise norm. No-op for non-Gemma (PostFfnNormWeight null).
-            if (lw.PostFfnNormWeight is { } postFfnNorm1)
+            bool ffnTailFused = !downProjFused && TryRecordNormResidualTail(cmdBuf, lw.PostFfnNormWeight, seqLen, hiddenSize);
+            if (!ffnTailFused && lw.PostFfnNormWeight is { } postFfnNorm1)
             {
                 _rmsnorm.Record(cmdBuf, _state.NormOutput, postFfnNorm1, _state.NormOutput,
                     rowCount: seqLen, n: hiddenSize, eps: _postNormEps);
@@ -6130,7 +6133,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             // wrote. See residual add #1 comment above for why no copy is
             // needed. Issue #379: skipped when downProjFused already wrote
             // Residual + matmul(...) straight into AddScratch above.
-            if (!downProjFused)
+            if (!downProjFused && !ffnTailFused)
                 _add.Record(cmdBuf, _state.Residual, _state.NormOutput, _state.AddScratch, seqLen * hiddenSize);
             _state.RotateHiddenSlot();
             ProfSample("norm_resid");
@@ -10440,6 +10443,30 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         f16Gemm.Record(cmdBuf, lw.Down, _state.SiluOutput, _state.NormOutput, m: lw.DownOutputDim, k: lw.DownInputDim, n: seqLen);
         ProfNote("q4_k_coopmat_f16act", lw.DownOutputDim, lw.DownInputDim, seqLen);
         F16ActivationDownCount++;
+        return true;
+    }
+
+    /// <summary>Post-norm + residual tails recorded as one fused pass (#2425 D2; test hook).</summary>
+    internal long NormResidualTailCount { get; private set; }
+
+    /// <summary>Per-instance switch for the fused post-norm + residual tail (#2425; test hook; <c>DOTLLM_VULKAN_DISABLE_RMSNORM_ADD=1</c> removes the kernel).</summary>
+    internal bool NormResidualTailEnabled { get; set; } = true;
+
+    /// <summary>Whether the fused norm + residual kernel exists on this device (#2425; test hook).</summary>
+    internal bool HasNormResidualTailKernel => _rmsnorm.HasResidualAdd;
+
+    /// <summary>
+    /// #2425 D2: sandwich-norm tail <c>AddScratch = Residual + rmsnorm(NormOutput) * w</c> (eps = the post-norm epsilon) in one dispatch instead
+    /// of an in-place norm, a barrier and the residual add. Bit-identical to the two passes. Declined (nothing recorded) without a post-norm
+    /// weight, with the Granite residual multiplier in between, or without the kernel.
+    /// </summary>
+    private bool TryRecordNormResidualTail(nint cmdBuf, VulkanDevice.Buffer? postNormWeight, int seqLen, int hiddenSize)
+    {
+        if (postNormWeight is null || !NormResidualTailEnabled || _residualScale != 1.0f || !_rmsnorm.HasResidualAdd)
+            return false;
+        _rmsnorm.RecordResidualAdd(cmdBuf, _state.NormOutput, postNormWeight, _state.Residual, _state.AddScratch,
+            rowCount: seqLen, n: hiddenSize, eps: _postNormEps);
+        NormResidualTailCount++;
         return true;
     }
 

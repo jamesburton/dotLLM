@@ -35,6 +35,10 @@ public sealed class RmsNormF32Kernel : IDisposable
     private ComputePipeline? _f16Pipeline;
     private nint _f16Pool;
     private DescriptorSetCache? _f16Cache;
+    private VulkanModule? _addModule;
+    private ComputePipeline? _addPipeline;
+    private nint _addPool;
+    private DescriptorSetCache? _addCache;
 
     /// <summary>
     /// True when this kernel dispatches the <c>rmsnorm_f32_sg.spv</c>
@@ -127,7 +131,66 @@ public sealed class RmsNormF32Kernel : IDisposable
             device, sharedModule, sharedPipeline,
             subgroupModule, subgroupPipeline, pool, useSubgroup);
         kernel.TryCreateF16Out(device, spvDir);
+        kernel.TryCreateResidualAdd(device, spvDir);
         return kernel;
+    }
+
+    /// <summary>
+    /// True when the fused norm + residual pass (<see cref="RecordResidualAdd"/>) is available (#2425). Created only alongside the subgroup
+    /// variant, whose arithmetic it repeats exactly, so it is bit-identical to <see cref="Record"/> followed by the residual add.
+    /// </summary>
+    internal bool HasResidualAdd => _addPipeline is not null;
+
+    private void TryCreateResidualAdd(VulkanDevice device, string spvDir)
+    {
+        if (!_useSubgroup || Environment.GetEnvironmentVariable("DOTLLM_VULKAN_DISABLE_RMSNORM_ADD") == "1") return;
+        string path = Path.Combine(spvDir, "rmsnorm_add_f32.spv");
+        if (!File.Exists(path)) return;
+        var module = VulkanModule.LoadFromFile(device, path);
+        try
+        {
+            Span<VkDescriptorBinding> bindings = stackalloc VkDescriptorBinding[4];
+            for (int i = 0; i < 4; i++) bindings[i] = new VkDescriptorBinding((uint)i);
+            _addPipeline = module.CreateComputePipeline("main", bindings, PushConstantBytes);
+            _addPool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: 4);
+            _addCache = new DescriptorSetCache(device, _addPool, _addPipeline, buffersPerSet: 4);
+            _addModule = module;
+        }
+        catch
+        {
+            module.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Sandwich-norm tail in one pass (#2425): <c>output = residual + rmsnorm(input) * weight</c>, bit-identical to <see cref="Record"/>
+    /// into a scratch followed by the residual add. <paramref name="output"/> must not alias <paramref name="input"/>.
+    /// </summary>
+    internal unsafe void RecordResidualAdd(
+        nint cmdBuf, VulkanDevice.Buffer input, VulkanDevice.Buffer weight, VulkanDevice.Buffer residual, VulkanDevice.Buffer output,
+        int rowCount, int n, float eps)
+    {
+        if (_addPipeline is null) throw new InvalidOperationException("Fused RMSNorm + residual is unavailable.");
+        if (rowCount <= 0) throw new ArgumentOutOfRangeException(nameof(rowCount));
+        if (n <= 0) throw new ArgumentOutOfRangeException(nameof(n));
+        if (input.Handle == output.Handle) throw new ArgumentException("output must not alias input.", nameof(output));
+        long bytes = (long)n * sizeof(float) * rowCount;
+        if (input.Size < bytes) throw new ArgumentException("Input buffer too small.", nameof(input));
+        if (residual.Size < bytes) throw new ArgumentException("Residual buffer too small.", nameof(residual));
+        if (output.Size < bytes) throw new ArgumentException("Output buffer too small.", nameof(output));
+        if (weight.Size < (long)n * sizeof(float)) throw new ArgumentException("Weight buffer too small.", nameof(weight));
+
+        Span<nint> buffers = stackalloc nint[4] { input.Handle, weight.Handle, residual.Handle, output.Handle };
+        nint set = _addCache!.GetOrCreate(buffers);
+        VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, _addPipeline.Pipeline);
+        VulkanApi.vkCmdBindDescriptorSets(cmdBuf, VkPipelineBindPoint.Compute, _addPipeline.Layout, 0, 1, set, 0, 0);
+        Span<byte> pcBytes = stackalloc byte[PushConstantBytes];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(pcBytes, (uint)n);
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(pcBytes[4..], eps);
+        fixed (byte* pcPtr = pcBytes)
+            VulkanApi.vkCmdPushConstants(cmdBuf, _addPipeline.Layout, VkShaderStageFlags.Compute, 0, PushConstantBytes, (nint)pcPtr);
+        VulkanApi.vkCmdDispatch(cmdBuf, (uint)rowCount, 1, 1);
     }
 
     /// <summary>True when the F16-output variant (<see cref="RecordF16Out"/>) is available (#2425: subgroup arithmetic, SPIR-V present, not disabled by <c>DOTLLM_VK_F16_ACT=0</c>).</summary>
@@ -200,6 +263,7 @@ public sealed class RmsNormF32Kernel : IDisposable
     {
         _descriptorCache.Reset();
         _f16Cache?.Reset();
+        _addCache?.Reset();
     }
 
     /// <summary>
@@ -273,6 +337,10 @@ public sealed class RmsNormF32Kernel : IDisposable
             VulkanApi.vkDestroyDescriptorPool(_device.Handle, _f16Pool, 0);
         _f16Pipeline?.Dispose();
         _f16Module?.Dispose();
+        if (_addPool != 0)
+            VulkanApi.vkDestroyDescriptorPool(_device.Handle, _addPool, 0);
+        _addPipeline?.Dispose();
+        _addModule?.Dispose();
         _subgroupPipeline?.Dispose();
         _subgroupModule?.Dispose();
         _sharedPipeline.Dispose();
