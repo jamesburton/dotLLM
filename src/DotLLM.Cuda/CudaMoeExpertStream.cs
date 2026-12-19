@@ -44,6 +44,30 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     /// <summary>Test hook: forces the split point (given the expert count) instead of the cost model.</summary>
     internal static Func<int, int>? TestSplit { get; set; }
 
+    /// <summary>Test hook (#2292): forces the GPU expert set (true = GPU) instead of the cost model; prefetched experts stay on the GPU.</summary>
+    internal static Func<int, bool[]>? TestMask { get; set; }
+
+    /// <summary>Test mutant (#2292): a wave copied by the mask path points each expert at its neighbour's slot position.</summary>
+    internal static bool TestWavePositionMutant { get; set; }
+
+    /// <summary><c>DOTLLM_CUDA_MOE_STREAM_PAGEABLE=1</c>: stream from pageable memory when page-locking fails (diagnostic; correctness only, no overlap).</summary>
+    internal static bool AllowPageable { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_CUDA_MOE_STREAM_PAGEABLE") == "1";
+
+    /// <summary>
+    /// #2292: how the GPU expert set is chosen, from <c>DOTLLM_CUDA_MOE_SPLIT_ORDER</c>: <c>rows</c> (default) puts the experts with the most rows on
+    /// the GPU (each streamed expert costs the same link time but saves CPU time in proportion to its rows); <c>id</c> is the old id prefix.
+    /// </summary>
+    internal static MoeSplitOrder OrderByDefault { get; set; } =
+        string.Equals(Environment.GetEnvironmentVariable("DOTLLM_CUDA_MOE_SPLIT_ORDER"), "id", StringComparison.OrdinalIgnoreCase) ? MoeSplitOrder.Id : MoeSplitOrder.Rows;
+
+    private static long s_maskCalls, s_maskNonPrefixCalls;
+
+    /// <summary>Split layer calls planned so far, process-wide (test observable).</summary>
+    internal static long MaskCalls => Interlocked.Read(ref s_maskCalls);
+
+    /// <summary>Of those, calls whose GPU set was not an id prefix (proof the rows order changed the set; test observable).</summary>
+    internal static long MaskNonPrefixCalls => Interlocked.Read(ref s_maskNonPrefixCalls);
+
     /// <summary>Ring slots.</summary>
     internal const int Slots = 8;
 
@@ -58,6 +82,11 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     private RegisteredSpan? _borrowedRegistration;
     private long _firstRunBytes;
     private readonly nint[] _gatePtr, _upPtr, _downPtr;
+    // #2292: the GPU set of the current split layer call (true = GPU) and its ids, ascending; reused per call (the CPU leg reads the mask until joined).
+    private readonly bool[] _gpuMask;
+    private readonly int[] _gpuIds;
+    private int _gpuCount;
+    private readonly MoeSplitOrder _order = OrderByDefault;
     private readonly nint[] _copyDone = new nint[Slots], _computeDone = new nint[Slots];
     private readonly Action<string> _log;
     private nint _copyStream;
@@ -86,6 +115,8 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
         _upBytes = upBytes;
         _downBytes = downBytes;
         _gatePtr = new nint[numExperts];
+        _gpuMask = new bool[numExperts];
+        _gpuIds = new int[numExperts];
         _upPtr = new nint[numExperts];
         _downPtr = new nint[numExperts];
         _log = log;
@@ -176,6 +207,16 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
         foreach (var (start, end) in MergePageRuns(ranges))
         {
             int rc = CudaDriverApi.cuMemHostRegister_v2((nint)start, (nuint)(end - start), CudaDriverApi.CU_MEMHOSTREGISTER_READ_ONLY);
+            if (rc != 0 && AllowPageable)
+            {
+                // Diagnostic only (#2292): copy from pageable memory. The driver stages such copies synchronously, so there is no link/compute overlap
+                // and no speed meaning; it lets a device that cannot page-lock mapped files (ZLUDA: error 801) run the streamed split for correctness.
+                // Unregistering a run that was never registered returns an error that UnregisterSpan ignores.
+                if (span.Runs.Count == 0) log($"MoE expert streaming: page-locking failed (CUDA error {rc}); DOTLLM_CUDA_MOE_STREAM_PAGEABLE=1 streams from pageable memory (synchronous copies: correctness only).");
+                span.Runs.Add(((nint)start, end - start));
+                span.Bytes += end - start;
+                continue;
+            }
             if (rc != 0)
             {
                 log($"MoE expert streaming off: page-locking the mapped experts failed (CUDA error {rc}); prefill keeps them on the CPU.");
@@ -329,6 +370,9 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
             _cost.ObserveLink(probeBytes / Math.Max(sw.Elapsed.TotalMilliseconds, 1e-3));
         }
         _log(_cost.Describe());
+        _log(_order == MoeSplitOrder.Rows
+            ? $"MoE expert split order: rows (DOTLLM_CUDA_MOE_SPLIT_ORDER={Environment.GetEnvironmentVariable("DOTLLM_CUDA_MOE_SPLIT_ORDER") ?? "unset"}): the experts with the most rows go to the GPU (#2292)."
+            : "MoE expert split order: id (DOTLLM_CUDA_MOE_SPLIT_ORDER=id): an id prefix goes to the GPU (#2292).");
         return true;
     }
 
@@ -405,40 +449,165 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
         return best;
     }
 
-    /// <summary>Records a CPU leg run for the cost model.</summary>
-    internal void ObserveCpu(double ms, int assignments)
-    {
-        _cost.ObserveCpu(ms, assignments);
-    }
+    /// <summary>The GPU set planned by <see cref="PlanMask"/> (true = GPU), valid until the next call.</summary>
+    internal bool[] GpuMask => _gpuMask;
+
+    /// <summary>The GPU set's expert ids, ascending: the prefetched experts first (rows or not), then the planned experts with rows.</summary>
+    internal ReadOnlySpan<int> GpuIds => _gpuIds.AsSpan(0, _gpuCount);
 
     /// <summary>
-    /// Makes experts <c>[begin, end)</c> of <paramref name="layer"/> resident in a slot (a prefetched wave, or a new copy
-    /// of the experts that have rows), makes <paramref name="computeStream"/> wait for it, and points
-    /// <see cref="Gate"/> / <see cref="Up"/> / <see cref="Down"/> at it. Pair with <see cref="EndWave"/>.
+    /// Plans the GPU set of a split layer call (#2292) into <see cref="GpuMask"/> / <see cref="GpuIds"/> and returns the number of ids. Experts
+    /// <c>[0, minSplit)</c> are already prefetched and stay on the GPU. 0 = keep the layer on the CPU leg.
     /// </summary>
-    internal int BeginWave(MoeLayerWeights layer, int begin, int end, ReadOnlySpan<int> offsets, nint computeStream)
+    /// <param name="offsets">Assignment prefix sums per expert, <c>[numExperts + 1]</c>.</param>
+    /// <param name="minSplit">Experts already prefetched.</param>
+    internal int PlanMask(ReadOnlySpan<int> offsets, int minSplit)
     {
-        int slot;
-        if (_prefetched.Count > 0 && ReferenceEquals(_prefetched.Peek().Layer, layer) && _prefetched.Peek().Begin == begin)
+        Array.Clear(_gpuMask);
+        if (TestMask is { } forced)
         {
-            var p = _prefetched.Dequeue();
-            slot = p.Slot;
+            var m = forced(_numExperts);
+            for (int e = 0; e < _numExperts; e++) _gpuMask[e] = e < minSplit || m[e];
+        }
+        else if (TestSplit is not null || _order == MoeSplitOrder.Id)
+        {
+            int split = PlanSplit(offsets, minSplit);
+            for (int e = 0; e < split; e++) _gpuMask[e] = true;
         }
         else
         {
-            slot = EnqueueCopy(layer, begin, end, offsets);
+            PlanMaskByRows(offsets, _numExperts, minSplit, ExpertBytes / _cost.LinkBytesPerMs, _cost.CpuMsPerAssignment, _gpuMask);
+        }
+
+        // Ids: every prefetched expert (its slot already holds the whole wave), then the GPU experts with rows.
+        int n = 0;
+        bool prefix = true, seenOff = false;
+        for (int e = 0; e < _numExperts; e++)
+        {
+            bool rows = offsets[e + 1] > offsets[e];
+            if (_gpuMask[e] && (e < minSplit || rows)) _gpuIds[n++] = e;
+            if (!_gpuMask[e] && rows) seenOff = true;
+            else if (_gpuMask[e] && rows && seenOff) prefix = false;
+        }
+        bool anyRows = false;
+        for (int i = 0; i < n && !anyRows; i++) anyRows = offsets[_gpuIds[i] + 1] > offsets[_gpuIds[i]];
+        _gpuCount = anyRows || minSplit > 0 ? n : 0;
+        Interlocked.Increment(ref s_maskCalls);
+        if (_gpuCount > 0 && !prefix) Interlocked.Increment(ref s_maskNonPrefixCalls);
+        return _gpuCount;
+    }
+
+    /// <summary>
+    /// The rows order (#2292): with experts <c>[0, minSplit)</c> fixed on the GPU, the remaining experts with rows go to the GPU in descending row
+    /// count (ties: lower id first) while that lowers <c>max(GPU link time, CPU time)</c>; the GPU leg costs <paramref name="expertMs"/> per expert
+    /// with rows, the CPU leg <paramref name="cpuMsPerAssignment"/> per assignment. A pure function of the routing and the two constants.
+    /// </summary>
+    /// <param name="offsets">Assignment prefix sums per expert, <c>[numExperts + 1]</c>.</param>
+    /// <param name="numExperts">Experts.</param>
+    /// <param name="minSplit">Experts already on the GPU (prefetched).</param>
+    /// <param name="expertMs">Link time of one expert.</param>
+    /// <param name="cpuMsPerAssignment">CPU time of one routed assignment.</param>
+    /// <param name="mask">Output, true = GPU; cleared first.</param>
+    /// <returns>Experts with rows on the GPU.</returns>
+    internal static int PlanMaskByRows(ReadOnlySpan<int> offsets, int numExperts, int minSplit, double expertMs, double cpuMsPerAssignment, Span<bool> mask)
+    {
+        mask[..numExperts].Clear();
+        int gpuActive = 0, cpuAssign = 0;
+        Span<int> cand = numExperts <= 1024 ? stackalloc int[numExperts] : new int[numExperts];
+        int nc = 0;
+        for (int e = 0; e < numExperts; e++)
+        {
+            int rows = offsets[e + 1] - offsets[e];
+            if (e < minSplit) { mask[e] = true; if (rows > 0) gpuActive++; continue; }
+            if (rows == 0) continue;
+            cand[nc++] = e;
+            cpuAssign += rows;
+        }
+        // Descending rows, ascending id on ties: insertion sort on a few hundred ids is cheap next to a layer.
+        for (int i = 1; i < nc; i++)
+        {
+            int x = cand[i], rx = offsets[x + 1] - offsets[x], j = i - 1;
+            while (j >= 0)
+            {
+                int y = cand[j], ry = offsets[y + 1] - offsets[y];
+                if (ry > rx || (ry == rx && y < x)) break;
+                cand[j + 1] = y; j--;
+            }
+            cand[j + 1] = x;
+        }
+        double best = Math.Max(gpuActive * expertMs, cpuAssign * cpuMsPerAssignment);
+        int take = 0, cpu = cpuAssign;
+        for (int i = 0; i < nc; i++)
+        {
+            cpu -= offsets[cand[i] + 1] - offsets[cand[i]];
+            double cost = Math.Max((gpuActive + i + 1) * expertMs, cpu * cpuMsPerAssignment);
+            if (cost < best) { best = cost; take = i + 1; }   // strict: ties keep fewer experts (less link traffic)
+        }
+        for (int i = 0; i < take; i++) mask[cand[i]] = true;
+        return gpuActive + take;
+    }
+
+    /// <summary>
+    /// Makes the experts <paramref name="ids"/> (ascending, at most <see cref="WaveExperts"/>) of <paramref name="layer"/> resident in a slot, at
+    /// positions 0.. in list order (a prefetched wave when it holds exactly these ids), makes <paramref name="computeStream"/> wait for it and points
+    /// <see cref="Gate"/> / <see cref="Up"/> / <see cref="Down"/> at it (#2292). Pair with <see cref="EndWave"/>.
+    /// </summary>
+    internal int BeginWave(MoeLayerWeights layer, ReadOnlySpan<int> ids, nint computeStream)
+    {
+        int slot;
+        bool contiguous = ids[^1] - ids[0] == ids.Length - 1;
+        bool prefetched = false;
+        if (contiguous && _prefetched.Count > 0 && ReferenceEquals(_prefetched.Peek().Layer, layer) && _prefetched.Peek().Begin == ids[0]
+            && _prefetched.Peek().End == ids[^1] + 1)
+        {
+            slot = _prefetched.Dequeue().Slot;
+            prefetched = true;
+        }
+        else
+        {
+            long wave = _nextWave++;
+            slot = (int)(wave % Slots);
+            if (wave >= Slots)
+                CudaDriverApi.cuStreamWaitEvent(_copyStream, _computeDone[slot], 0).ThrowOnError();
+            nint dst = SlotBase(slot);
+            CopyIds(layer.GateExpsRaw, _gateBytes, dst, ids);
+            CopyIds(layer.UpExpsRaw, _upBytes, dst + (nint)(_wave * _gateBytes), ids);
+            CopyIds(layer.DownExpsRaw, _downBytes, dst + (nint)(_wave * (_gateBytes + _upBytes)), ids);
+            ExpertsStreamed += ids.Length;
+            CudaDriverApi.cuEventRecord(_copyDone[slot], _copyStream).ThrowOnError();
         }
 
         CudaDriverApi.cuStreamWaitEvent(computeStream, _copyDone[slot], 0).ThrowOnError();
         nint b = SlotBase(slot);
-        for (int e = begin; e < end; e++)
+        for (int i = 0; i < ids.Length; i++)
         {
-            long j = e - begin;
+            long j = TestWavePositionMutant && !prefetched && ids.Length > 1 ? (i + 1) % ids.Length : i;
+            int e = ids[i];
             _gatePtr[e] = b + (nint)(j * _gateBytes);
             _upPtr[e] = b + (nint)(_wave * _gateBytes + j * _upBytes);
             _downPtr[e] = b + (nint)(_wave * (_gateBytes + _upBytes) + j * _downBytes);
         }
         return slot;
+    }
+
+    // Copies the experts ids[i] of one bank to slot position i, one copy per run of consecutive ids.
+    private void CopyIds(nint bankBase, long bytes, nint dst, ReadOnlySpan<int> ids)
+    {
+        int i = 0;
+        while (i < ids.Length)
+        {
+            int r = i + 1;
+            while (r < ids.Length && ids[r] == ids[r - 1] + 1) r++;
+            CudaDriverApi.cuMemcpyHtoDAsync_v2(dst + (nint)(i * bytes), bankBase + (nint)((long)ids[i] * bytes),
+                (nuint)((r - i) * bytes), _copyStream).ThrowOnError();
+            i = r;
+        }
+    }
+
+    /// <summary>Records a CPU leg run for the cost model.</summary>
+    internal void ObserveCpu(double ms, int assignments)
+    {
+        _cost.ObserveCpu(ms, assignments);
     }
 
     /// <summary>Marks the slot's compute as enqueued, so a later copy may reuse it.</summary>
@@ -579,4 +748,13 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
         if (_cpuOutHost != 0) CudaDriverApi.cuMemFreeHost(_cpuOutHost);
         _ring = _cpuOutDevice = _cpuOutHost = 0;
     }
+}
+
+/// <summary>How a CPU-expert layer's GPU expert set is chosen (#2292).</summary>
+internal enum MoeSplitOrder
+{
+    /// <summary>The experts with the most rows (the default).</summary>
+    Rows,
+    /// <summary>An id prefix (the pre-#2292 split).</summary>
+    Id,
 }
