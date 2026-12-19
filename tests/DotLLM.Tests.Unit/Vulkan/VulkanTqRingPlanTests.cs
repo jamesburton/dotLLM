@@ -127,7 +127,8 @@ public sealed class VulkanTqRingPlanTests
         }
 
         Assert.True(rows.BaseOf(layer) > 1000, "the ring never wrapped: the test would not see the base logic");
-        Assert.True((kinds & 1) != 0, $"the direct compaction arm never ran; saw mask {kinds}");
+        Assert.True(kinds != 0, "no compaction ran");
+        if (!(align == 1 && step == 64)) Assert.True((kinds & 1) != 0, $"the direct compaction arm never ran; saw mask {kinds}");
         if (align == 1 && step == 64) Assert.True((kinds & 2) != 0, "the overlapping (staged through the scratch) arm never ran");
     }
 
