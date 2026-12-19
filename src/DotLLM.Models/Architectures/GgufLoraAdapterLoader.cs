@@ -82,7 +82,7 @@ public static unsafe class GgufLoraAdapterLoader
         // LFM2 / LFM2-MoE / LFM3 (#2167): the short-conv projections, and LFM3's per-head attention gate (distinct from the Qwen3.5 attn_gate = GDN in_proj_z).
         "shortconv.in_proj" => "in_proj",
         "shortconv.out_proj" => "out_proj",
-        "attn_gate" when adapterArchitecture == "lfm3" => "attn_gate",
+        "attn_gate" when adapterArchitecture is "lfm3" or "muse-glimmer" => "attn_gate",   // muse-glimmer (#2418): the gated-attention gate, not the GDN in_proj_z
         "attn_q" => "q_proj",
         "attn_k" => "k_proj",
         "attn_v" => "v_proj",

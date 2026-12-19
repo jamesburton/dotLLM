@@ -14,6 +14,7 @@ internal sealed class CudaDoraFreeLayerView(ILoraAdapter inner) : ILoraAdapterVi
 {
     /// <inheritdoc/>
     public ILoraAdapter Inner => inner;
+    public bool NarrowsAdmission => true;   // reports no DoRA: an admission validator must never be handed it (#2401)
     /// <inheritdoc/>
     public void Dispose() { }   // a view owns nothing
     /// <inheritdoc/>

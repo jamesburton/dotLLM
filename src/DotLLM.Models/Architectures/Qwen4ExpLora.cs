@@ -110,17 +110,18 @@ internal sealed unsafe class Qwen4ExpLoraContext(ComputeThreadPool? pool)
     /// </summary>
     public static void Validate(ILoraAdapter adapter, ModelConfig config, bool modelSitesApplied = false, int edge0Latent = 0)
     {
-        if (adapter is not LoraAdapter concrete) return;   // an adapter type that cannot be enumerated is checked site by site at apply time
+        var entries = LoraAdmission.RequireEnumerable(adapter, "qwen4exp");   // #2401: whole adapter or a typed refusal; a non-concrete adapter was silently skipped here
         var layout = config.HybridLayout!;
         var gdn = config.GdnConfig!.Value;
         var moe = config.Moe!;
         int hidden = config.HiddenSize, nH = config.NumAttentionHeads, d = config.HeadDim;
         int convDim = (2 * gdn.NKHead + gdn.NVHead) * gdn.DState, vDim = gdn.NVHead * gdn.DState;
 
-        foreach (var ((layer, proj), w) in concrete.LayerWeights)
+        foreach (var (layer, proj, region, w) in entries)
         {
             if (modelSitesApplied && LoraModelSites.IsModelSiteEntry(layer)) continue;   // embedding / LM head (#2334): admitted by LoraModelSites.Require
             string site = $"LoRA adapter '{adapter.Name}' layer {layer} projection '{proj}'";
+            if (region != LoraRegion.Any) throw new ArgumentException($"{site}: region-scoped entries are not supported by qwen4exp (a text-only model: the region would be silently dropped).");
             if (Qwen4ExpLoraSites.IsHyperConnection(proj) && proj.StartsWith(Qwen4ExpLoraSites.HeadHc, StringComparison.Ordinal))
             {
                 // The head mixer is model level: it lives at the sentinel layer and nowhere else.

@@ -40,8 +40,8 @@ public sealed unsafe partial class CudaLfm3TransformerModel
         if (ReferenceEquals(adapter, _loraValidated)) return;
         // #2332: the embedding / LM-head sites are admitted once by LoraModelSites.Require and applied by CudaModelSiteLora; the per-layer contract sees the layer sites only.
         LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaLfm3TransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // layer-site DoRA stays refused (#2375); the two model sites apply it (#2333)
-        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(CudaLfm3TransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);
-        Lfm3LoraSites.Validate(new CudaDoraFreeLayerView(new LayerWindowLoraAdapter(adapter, 0, Config.NumLayers)), nameof(CudaLfm3TransformerModel), Config);
+        // #2401: the REAL adapter, never a view (a window drops out-of-range layers unseen); Validate also admits the two model sites.
+        Lfm3LoraSites.Validate(adapter, nameof(CudaLfm3TransformerModel), Config, ModelSiteSupport.BothWithDora);
         _loraValidated = adapter;
     }
 

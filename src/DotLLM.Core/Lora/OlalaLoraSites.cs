@@ -161,8 +161,7 @@ public static class OlalaLoraSites
     {
         ArgumentNullException.ThrowIfNull(adapter);
         LoraDora.RequireNoLayerSiteDora(adapter, modelName, modelSites);   // #2171: DoRA is not additive; no Olala host applies the per-output magnitude scale
-        var entries = adapter.EnumerateWeights()
-            ?? throw new LoraNotSupportedException($"{modelName} needs an enumerable LoRA adapter so every target can be validated before compute.");
+        var entries = LoraAdmission.RequireEnumerable(adapter, modelName);   // whole adapter or a typed refusal (#2401)
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");
         if (modelSites is { } ms) LoraModelSites.Require(adapter, modelName, config.VocabSize, config.HiddenSize, ms);
         List<string>? bad = null;

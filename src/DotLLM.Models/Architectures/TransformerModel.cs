@@ -1988,6 +1988,8 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                 var rwAttnGate = rl?.AttnGate ?? default;
                 GemmInterleaved(lw.AttnGateWeight, lw.AttnGateQuantType, normOut, ffnGate, lw.AttnGateOutputDim, lw.AttnGateInputDim, seqLen,
                     preQ_gate, in rwAttnGate);
+                // Runtime LoRA on the gate (#2418): the delta joins the pre-sigmoid logits, exactly where the merged-weights model has it.
+                ApplyLoraDelta(layer, "attn_gate", normOut, ffnGate, seqLen, lw.AttnGateInputDim, lw.AttnGateOutputDim, preQ_gate, lw.AttnGateQuantType);
                 TensorPrimitives.Sigmoid(new ReadOnlySpan<float>(ffnGate, seqLen * lw.AttnGateOutputDim),
                                          new Span<float>(ffnGate, seqLen * lw.AttnGateOutputDim));
             }
@@ -4392,6 +4394,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                                  or "mlp.gate" or "mlp.shared_expert_gate"
                                  or "mlp.shared_expert.gate_proj" or "mlp.shared_expert.up_proj" or "mlp.shared_expert.down_proj"
                                  or "mlp.shared_experts.gate_proj" or "mlp.shared_experts.up_proj" or "mlp.shared_experts.down_proj"
+                             || (proj == "attn_gate" && Config.MuseGlimmer is not null)   // #2418: the gated-attention gate (muse-glimmer); no other model has the site
                              || Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out _);
                 if (!known) { (bad ??= []).Add($"layer {layer} '{proj}'"); continue; }
                 if (MoeSiteRefusal(layer, proj, w) is { } why) (bad ??= []).Add($"layer {layer} '{proj}' ({why})");
