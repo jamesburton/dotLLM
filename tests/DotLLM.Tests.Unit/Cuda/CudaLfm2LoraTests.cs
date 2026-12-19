@@ -167,6 +167,22 @@ public sealed unsafe class CudaLfm2LoraTests(ITestOutputHelper output) : IDispos
         Assert.Equal(baseline, Run(model, kv, null));
     }
 
+
+    [SkippableFact]
+    public void PROBE_KProj_Rank17_Seeds()
+    {
+        var (model, kv, _) = Load("base.gguf");
+        float[] baseline = Run(model, kv, null);
+        for (int seed = 2210; seed < 2234; seed++)
+        {
+            var ad = MakeAdapter(17, 17 * 0.5f, OnlySite("k_proj"), seed);
+            var (merged, mkv, _) = Load($"merged{seed}.gguf", MergeEdit(ad));
+            float[] runtime = Run(model, kv, ad), expected = Run(merged, mkv, null);
+            int nBig = 0; for (int i = 0; i < expected.Length; i++) if (MathF.Abs(expected[i] - runtime[i]) > 1e-5f) nBig++;
+            output.WriteLine($"PROBE seed {seed}: err {MaxDiff(expected, runtime):E3} tol {Tol(expected):E3} elems>1e-5 {nBig}/{expected.Length}");
+        }
+    }
+
     public static IEnumerable<object[]> MoeSiteClasses() =>
     [
         ["router", true, new[] { "gate_proj" }, Array.Empty<int>()],
