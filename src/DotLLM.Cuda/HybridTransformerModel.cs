@@ -71,7 +71,7 @@ public sealed unsafe class HybridTransformerModel : IModel
     private readonly RoPEType _cpuRopeType;
     private readonly int? _slidingWindowSize;
     // Test-only mutants (#2424): each breaks one Muse semantic on one half; the parity test must see the output leave its band.
-    internal static bool MuseCpuGateOffMutant, MuseGpuGateOffMutant, MuseCpuNopeAsRopeMutant, MuseGpuNopeAsRopeMutant, MuseHeadOrderMutant, MuseCpuGlobalWindowMutant;
+    internal static bool MuseHybridRowBaseMutant, MuseCpuGateOffMutant, MuseGpuGateOffMutant, MuseCpuNopeAsRopeMutant, MuseGpuNopeAsRopeMutant, MuseHeadOrderMutant, MuseCpuGlobalWindowMutant;
     private readonly bool _isMuse;   // #2424: gated attention, sandwich post-norms, embedding norm, NoPE layers, scale-then-softcap head
     private readonly float _cpuQPrescale;
     private int _f16TailLogged;
@@ -502,9 +502,27 @@ public sealed unsafe class HybridTransformerModel : IModel
     /// Creates a <see cref="HybridKvCache"/> for this model: F16 device KV for the GPU layers and Q8_0 host KV for the CPU tail
     /// (#1851; the tail was an FP32 <see cref="SimpleKvCache"/>, 4x the bytes, against rule 1).
     /// </summary>
-    public HybridKvCache CreateKvCache(int maxSeqLen)
+    public HybridKvCache CreateKvCache(int maxSeqLen) => CreateKvCache(maxSeqLen, compactWindows: _isMuse);
+
+    /// <summary>
+    /// <see cref="CreateKvCache(int)"/> with the sliding-window rows of both halves compacted (#2428, <c>docs/KV_CACHE.md</c> "Muse Glimmer ring contract"):
+    /// the GPU head is a <see cref="CudaKvCache"/> and the CPU tail a <see cref="QuantizedKvCache"/> over the matching slice of the model's windowed geometry.
+    /// <paramref name="compactWindows"/> false keeps full-history rows on both halves (the test control).
+    /// </summary>
+    internal HybridKvCache CreateKvCache(int maxSeqLen, bool compactWindows)
     {
         _context.MakeCurrent();
+        if (compactWindows && _isMuse)
+        {
+            var geom = Core.Attention.KvGeometry.FromConfig(Config, compactSlidingWindows: true);
+            var gpuRing = new CudaKvCache(geom.Slice(0, _numGpuLayers), maxSeqLen, _context);
+            try
+            {
+                var tailRing = new QuantizedKvCache(geom.Slice(_numGpuLayers, Config.NumLayers - _numGpuLayers), maxSeqLen, CpuTailKvDType, CpuTailKvDType, windowSize: 0);
+                return new HybridKvCache(gpuRing, tailRing, _numGpuLayers);
+            }
+            catch { gpuRing.Dispose(); throw; }
+        }
         var gpu = new CudaKvCache(_numGpuLayers, Config.NumKvHeads, Config.HeadDim, maxSeqLen);
         try
         {
@@ -784,13 +802,14 @@ public sealed unsafe class HybridTransformerModel : IModel
             if (gpuKvCache != null)
             {
                 gpuKvCache.UpdateDevice(_gpuState.K, _gpuState.V, positions, seqLen, layer, s);
-                int seqKv = gpuKvCache.CurrentLength;
+                int rowBase = MuseHybridRowBaseMutant ? 0 : gpuKvCache.BaseOf(layer);   // compact ring (#2428): row 0 holds position rowBase
+                int seqKv = gpuKvCache.CurrentLength - rowBase;
                 // lw.AttnSinksDevice (#365): 0 unless the GGUF carried `attn_sinks.weight`, so this
                 // is bit-identical for every model that has no sinks. See the else branch for why
                 // this class cannot currently reach a sink-bearing model in practice.
                 _kernels.LaunchAttention(_gpuState.Q, gpuKvCache.GetKeysPtr(layer),
                     gpuKvCache.GetValuesPtr(layer), _gpuState.AttnOutput,
-                    seqLen, seqKv, numHeads, numKvHeads, headDim, positions[0], slidingWindow, s,
+                    seqLen, seqKv, numHeads, numKvHeads, headDim, positions[0] - rowBase, slidingWindow, s,
                     lw.AttnSinksDevice);
             }
             else
