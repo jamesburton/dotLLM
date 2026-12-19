@@ -42,4 +42,11 @@ public sealed class VulkanMuseGlimmerDFlashTests : IDisposable
         Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan device available");
         MuseGlimmerDFlashKit.AssertGates(Open, _dir, _out);
     }
+
+    [SkippableFact]
+    public void PauseAndResume_Vulkan()
+    {
+        Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan device available");
+        MuseGlimmerDFlashKit.AssertPauseResume(Open, _dir, _out);
+    }
 }

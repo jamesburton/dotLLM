@@ -130,4 +130,104 @@ internal static class MuseGlimmerDFlashKit
         }
         Assert.True(differs, "shifting the tapped layers never changed a draft: the taps do not reach the drafter");
     }
+
+    // ── Pausing and resuming drafting inside a request (#2430) ────────────────────────────────────────────────────────
+
+    private static int[] DraftChain(Opener open, Host host, int[] ids, int position, string drafterPath, DFlashMtpState? borrowed)
+    {
+        var model = host.Model;
+        int k = model.MtpPreferredDraftTokens;
+        var chain = new int[k];
+        int token = ids[position];
+        for (int i = 0; i < k; i++) { token = model.ForwardMtpArgMax(borrowed!, token, position + i); chain[i] = token; }
+        borrowed!.Rollback(position);
+        return chain;
+    }
+
+    /// <summary>
+    /// Runs open rounds, then a paused stretch (zero-draft rounds, or plain forwards that skip the drafter when <paramref name="injectWhileClosed"/> is false), and
+    /// returns the first draft chain after it with the ids decoded so far. Open rounds and zero-draft rounds are exactly what the generator's round controller issues.
+    /// </summary>
+    private static (List<int> Ids, int[] Drafts, int Position) RunPaused(Opener open, string trunk, string drafterPath, List<int> greedy, bool injectWhileClosed)
+    {
+        using var host = open(trunk);
+        var (model, config, kv) = (host.Model, host.Config, host.Kv);
+        ((IDFlashDraftAttachable)model).AttachDFlashDrafter(drafterPath);
+        model.TrySetAllRowLogitsLimit(Block);
+        using var mtp = (DFlashMtpState)model.CreateMtpState()!;
+        var ids = new List<int>(Prompt);
+        using (var l = model.Forward(Prompt, Enumerable.Range(0, Prompt.Length).ToArray(), -1, kv, adapter: null, mtp)) ids.Add(ArgMaxLast(l, config.VocabSize));
+        var decoder = new MtpSpeculativeDecoder(greedy: true);
+        var pipeline = new SamplerPipeline(new InferenceOptions { Temperature = 0f });
+        var outBuf = new int[Block + 1];
+        int Round(int k)
+        {
+            var r = decoder.DraftAndVerify(model, kv, mtp, pipeline, ids, null, ids.Count - 1, config.VocabSize, k, outBuf, allowZeroDraft: true, adapter: null);
+            for (int i = 0; i < r.AcceptedCount; i++) ids.Add(outBuf[i]);
+            return r.AcceptedCount;
+        }
+        while (ids.Count < Prompt.Length + 8) Round(Block - 1);            // open
+        while (ids.Count < Prompt.Length + 8 + 14)                          // paused
+        {
+            if (injectWhileClosed) Assert.Equal(1, Round(0));
+            else
+            {
+                int pos = ids.Count - 1;
+                using var l = model.Forward([ids[^1]], [pos], -1, kv);
+                ids.Add(ArgMaxLast(l, config.VocabSize));
+            }
+        }
+        int position = ids.Count - 1;
+        Assert.Equal(greedy.Take(ids.Count), ids);
+        var drafts = DraftChain(open, host, [.. ids], position, drafterPath, mtp);
+        if (injectWhileClosed)
+        {
+            // Resumed: two open rounds, still token-identical to plain greedy.
+            Round(Block - 1); Round(Block - 1);
+            Assert.Equal(greedy.Take(ids.Count), ids);
+        }
+        return (ids, drafts, position);
+    }
+
+    /// <summary>The draft chain a drafter that was handed every row of the text up to <paramref name="position"/> in one prefill proposes there.</summary>
+    private static int[] FullyInjectedDrafts(Opener open, string trunk, string drafterPath, List<int> ids, int position)
+    {
+        using var host = open(trunk);
+        var (model, kv) = (host.Model, host.Kv);
+        ((IDFlashDraftAttachable)model).AttachDFlashDrafter(drafterPath);
+        model.TrySetAllRowLogitsLimit(Block);
+        using var mtp = (DFlashMtpState)model.CreateMtpState()!;
+        using (model.Forward(ids.Take(position).ToArray(), Enumerable.Range(0, position).ToArray(), -1, kv, adapter: null, mtp)) { }
+        return DraftChain(open, host, [.. ids], position, drafterPath, mtp);
+    }
+
+    /// <summary>
+    /// Pause and resume gates (every host): the text stays plain-greedy through open, paused and open rounds, and after a paused stretch the drafter proposes what a drafter
+    /// that was fed every row would (no stale context). The control arm (paused stretch that skips the drafter) must differ or be refused for some seed, or the check could not fail.
+    /// </summary>
+    internal static void AssertPauseResume(Opener open, string dir, ITestOutputHelper output)
+    {
+        string trunk = WriteTrunk(dir);
+        var greedy = PlainGreedy(open, trunk);
+        bool controlDiffered = false;
+        for (uint seed = 0xBEEFu; seed < 0xBEEFu + 6; seed++)
+        {
+            string drafter = WriteDrafter(dir, seed, MuseDims());
+            var (ids, drafts, position) = RunPaused(open, trunk, drafter, greedy, injectWhileClosed: true);
+            Assert.Equal(FullyInjectedDrafts(open, trunk, drafter, ids, position), drafts);
+            bool differs;
+            try
+            {
+                var (staleIds, stale, stalePos) = RunPaused(open, trunk, drafter, greedy, injectWhileClosed: false);
+                differs = !FullyInjectedDrafts(open, trunk, drafter, staleIds, stalePos).SequenceEqual(stale);
+            }
+            catch (InvalidOperationException e) when (e.Message.Contains("no block", StringComparison.Ordinal) || e.Message.Contains("context", StringComparison.Ordinal))
+            {
+                differs = true;   // the drafter refuses a context with a hole in it: loud, not silent
+            }
+            output.WriteLine($"seed {seed:X}: drafts after the pause [{string.Join(",", drafts)}]; skipping injection {(differs ? "is caught (different drafts or refused)" : "does not change them")}");
+            controlDiffered |= differs;
+        }
+        Assert.True(controlDiffered, "a paused stretch that skipped the drafter never changed the drafts: the stale-context check could not fail");
+    }
 }

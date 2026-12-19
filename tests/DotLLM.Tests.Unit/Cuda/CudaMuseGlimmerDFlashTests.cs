@@ -34,4 +34,11 @@ public sealed class CudaMuseGlimmerDFlashTests : IDisposable
         Skip.IfNot(CudaPresent(), "No CUDA GPU available");
         MuseGlimmerDFlashKit.AssertGates(Open, _dir, _out);
     }
+
+    [SkippableFact]
+    public void PauseAndResume_Cuda()
+    {
+        Skip.IfNot(CudaPresent(), "No CUDA GPU available");
+        MuseGlimmerDFlashKit.AssertPauseResume(Open, _dir, _out);
+    }
 }
