@@ -136,9 +136,10 @@ public sealed class MuseGlimmerVisionEndToEndTests : IClassFixture<GlimmerTextFi
         finally { model.ImageRowsBypassEmbeddingNormMutant = false; }
     }
 
-    private static ImageEmbeddings Encode(DecodedImage image)
+    private static ImageEmbeddings Encode(DecodedImage image, bool zeroPadding = false)
     {
         using var enc = MuseGlimmerVisionEncoder.Load(GlimmerVisionFixtures.ResolveMmproj(), ThreadingConfig.Auto);
+        enc.PosembZeroPadding = zeroPadding;
         return enc.Encode(image);
     }
 
@@ -171,6 +172,19 @@ public sealed class MuseGlimmerVisionEndToEndTests : IClassFixture<GlimmerTextFi
         Assert.True(r.SameTop, "first generated token differs");
         Assert.True(r.Kl < 1e-5, $"first-position KL {r.Kl:E2}");
         Assert.True(r.Mismatch <= 3, $"{r.Mismatch} greedy mismatches (first at {r.FirstMismatch})");
+    }
+
+    /// <summary>Text effect of the border convention: the same image encoded with HF zero padding instead of llama.cpp's clamp, against the (clamping) llama.cpp oracle.</summary>
+    [SkippableTheory]
+    [InlineData("text896x504", "text896x504")]
+    [InlineData("shapes640x480", "shapes640x480")]
+    [InlineData("bands350x700", "bands350x700")]
+    public void Report_PosembZeroPadding_TextEffect(string caseName, string imageName)
+    {
+        var o = Load(caseName, imageName);
+        using var clamp = Encode(o.Image); using var zero = Encode(o.Image, true);
+        var a = Run(o, clamp); var b = Run(o, zero);
+        _out.WriteLine($"{caseName}: first-position KL vs llama.cpp: clamp {a.Kl:E2} / hf {b.Kl:E2}; greedy mismatches clamp {a.Mismatch} / hf {b.Mismatch} of {o.Gen.Length}");
     }
 
     /// <summary>The text side in isolation: llama.cpp's F32 image embeddings (as F16 rows) into the dotLLM text model.</summary>

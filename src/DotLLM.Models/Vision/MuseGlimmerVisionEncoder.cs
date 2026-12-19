@@ -85,8 +85,14 @@ public sealed unsafe class MuseGlimmerVisionEncoder : IImageEncoder
     /// <summary>Test seam: deliberately wrong behaviour.</summary>
     internal MuseGlimmerVisionMutant Mutant { get; set; }
 
+    /// <summary>Position-table resampling at the borders: false = clamp (llama.cpp / ggml upscale), true = zero padding (HF <c>F.grid_sample(padding_mode="zeros")</c>, how the model was trained). See docs/MUSE_GLIMMER_VISION.md.</summary>
+    internal bool PosembZeroPadding { get; set; }
+
     /// <summary>Test seam: preprocessing with bicubic instead of Lanczos.</summary>
     internal bool BicubicResizeMutant { get; set; }
+
+    /// <summary>Test seam: when it returns an array for block <c>il</c>, that hidden state (permuted order, n x hidden) REPLACES the block's input, so each block can be run on llama.cpp's own input (per-block error attribution, #2439).</summary>
+    internal Func<int, float[]?>? BlockInputOverride { get; set; }
 
     /// <summary>Test seam: receives named intermediate tensors using llama.cpp's checkpoint names.</summary>
     internal Inkling2TraceSink? Trace { get; set; }
@@ -268,14 +274,14 @@ public sealed unsafe class MuseGlimmerVisionEncoder : IImageEncoder
         fixed (float* a = patches) fixed (float* c = patchEmb)
         {
             MatMul.GemmF32((float*)_patch0, a, c, E, 3 * P * P, n, _pool);
-            if (_lora is { } p0) p0.Apply(0, VisionLoraSites.PatchEmbd, a, c, n, 3 * P * P, E);
+            ApplySite(0, VisionLoraSites.PatchEmbd, a, c, n, 3 * P * P, E);
             if (Mutant != MuseGlimmerVisionMutant.PatchW0Only)
             {
                 var second = _arena.Alloc<float>(n * E);
                 fixed (float* c2 = second)
                 {
                     MatMul.GemmF32((float*)_patch1, a, c2, E, 3 * P * P, n, _pool);
-                    if (_lora is { } p1) p1.Apply(0, VisionLoraSites.PatchEmbd1, a, c2, n, 3 * P * P, E);
+                    ApplySite(0, VisionLoraSites.PatchEmbd1, a, c2, n, 3 * P * P, E);
                 }
                 TensorPrimitives.Add(patchEmb.Slice(0, n * E), second.Slice(0, n * E), patchEmb.Slice(0, n * E));
             }
@@ -312,6 +318,7 @@ public sealed unsafe class MuseGlimmerVisionEncoder : IImageEncoder
         {
             ct.ThrowIfCancellationRequested();
             var b = _blocks[il];
+            if (BlockInputOverride?.Invoke(il) is { } injected) injected.AsSpan(0, n * E).CopyTo(x);
             bool global = Mutant == MuseGlimmerVisionMutant.GlobalPatternOffByOne
                 ? (il == _nLayer - 1) || (il % SparseFactor == 0 && il > 0)
                 : (il == _nLayer - 1) || ((il + 1) % SparseFactor == 0);
@@ -363,15 +370,15 @@ public sealed unsafe class MuseGlimmerVisionEncoder : IImageEncoder
         // 5. projector: mm.0 -> erf GELU -> mm.1 -> erf GELU -> mm.2 (no biases)
         var m0 = _arena.Alloc<float>(nm * _mm0.Out);
         GemmMat(_mm0, merged, m0, nm);
-        if (_lora is { } l0) fixed (float* a = merged) fixed (float* c = m0) l0.Apply(0, VisionLoraSites.Mm0, a, c, nm, _mm0.In, _mm0.Out);
+        fixed (float* a = merged) fixed (float* c = m0) ApplySite(0, VisionLoraSites.Mm0, a, c, nm, _mm0.In, _mm0.Out);
         Gelu(m0, nm * _mm0.Out);
         var m1 = _arena.Alloc<float>(nm * _mm1.Out);
         GemmMat(_mm1, m0, m1, nm);
-        if (_lora is { } l1) fixed (float* a = m0) fixed (float* c = m1) l1.Apply(0, VisionLoraSites.Mm1, a, c, nm, _mm1.In, _mm1.Out);
+        fixed (float* a = m0) fixed (float* c = m1) ApplySite(0, VisionLoraSites.Mm1, a, c, nm, _mm1.In, _mm1.Out);
         if (Mutant != MuseGlimmerVisionMutant.MissingSecondGelu) Gelu(m1, nm * _mm1.Out);
         var outF = _arena.Alloc<float>(nm * _outDim);
         GemmMat(_mm2, m1, outF, nm);
-        if (_lora is { } l2) fixed (float* a = m1) fixed (float* c = outF) l2.Apply(0, VisionLoraSites.Mm2, a, c, nm, _mm2.In, _mm2.Out);
+        fixed (float* a = m1) fixed (float* c = outF) ApplySite(0, VisionLoraSites.Mm2, a, c, nm, _mm2.In, _mm2.Out);
         Trace?.Invoke("projected", outF, nm, _outDim);
 
         var result = new ImageEmbeddings(mw, mh, _outDim, hash);
@@ -428,10 +435,27 @@ public sealed unsafe class MuseGlimmerVisionEncoder : IImageEncoder
         }
     }
 
+    /// <summary>Test seam: dense scaled delta (<c>scale * B * A</c>, row-major [out][in]) per (block, site), added as if merged into the base weight. Used with NO adapter to prove the factored LoRA path equals merged weights.</summary>
+    internal Func<int, string, float[]?>? MergedDelta { get; set; }
+
+    private void ApplySite(int index, string site, float* x, float* y, int rows, int inDim, int outDim)
+    {
+        _lora?.Apply(index, site, x, y, rows, inDim, outDim);
+        if (MergedDelta?.Invoke(index, site) is not { } d) return;
+        if (d.Length != (long)inDim * outDim) throw new InvalidOperationException($"merged delta of {site} has {d.Length} elements, expected {(long)inDim * outDim}");
+        for (int r = 0; r < rows; r++)
+            for (int o = 0; o < outDim; o++)
+            {
+                double acc = 0;
+                for (int i = 0; i < inDim; i++) acc += (double)x[(long)r * inDim + i] * d[(long)o * inDim + i];
+                y[(long)r * outDim + o] += (float)acc;
+            }
+    }
+
     private void Linear(Mat w, float* bias, Span<float> input, Span<float> output, int n, int index, string site)
     {
         GemmMat(w, input, output, n);
-        if (_lora is { } l) fixed (float* a = input) fixed (float* c = output) l.Apply(index, site, a, c, n, w.In, w.Out);
+        fixed (float* a = input) fixed (float* c = output) ApplySite(index, site, a, c, n, w.In, w.Out);
         var job = new Job { A = bias, C = (float*)Unsafe.AsPointer(ref output[0]), I0 = w.Out, I1 = n };
         Run(n, &BiasWorker, &job);
     }
@@ -517,16 +541,20 @@ public sealed unsafe class MuseGlimmerVisionEncoder : IImageEncoder
             float fy = (y + 0.5f) / sf1 - 0.5f;
             int y0 = (int)MathF.Floor(fy), y1 = y0 + 1;
             float dy = Math.Clamp(fy - y0, 0f, 1f);
+            float wy0 = 1 - dy, wy1 = dy;
+            if (PosembZeroPadding) { if (y0 < 0) wy0 = 0; if (y1 > ns - 1) wy1 = 0; }   // HF grid_sample(padding_mode="zeros"): out-of-range taps contribute nothing
             y0 = Math.Clamp(y0, 0, ns - 1); y1 = Math.Clamp(y1, 0, ns - 1);
             for (int xx = 0; xx < gw; xx++)
             {
                 float fx = (xx + 0.5f) / sf0 - 0.5f;
                 int x0 = (int)MathF.Floor(fx), x1 = x0 + 1;
                 float dx = Math.Clamp(fx - x0, 0f, 1f);
+                float wx0 = 1 - dx, wx1 = dx;
+                if (PosembZeroPadding) { if (x0 < 0) wx0 = 0; if (x1 > ns - 1) wx1 = 0; }
                 x0 = Math.Clamp(x0, 0, ns - 1); x1 = Math.Clamp(x1, 0, ns - 1);
                 int Row(int px, int py) => transposed ? px * ns + py : py * ns + px;
                 float* ra = tab + (long)Row(x0, y0) * E, rb = tab + (long)Row(x1, y0) * E, rc = tab + (long)Row(x0, y1) * E, rd = tab + (long)Row(x1, y1) * E;
-                float wa = (1 - dx) * (1 - dy), wb = dx * (1 - dy), wc = (1 - dx) * dy, wd = dx * dy;
+                float wa = wx0 * wy0, wb = wx1 * wy0, wc = wx0 * wy1, wd = wx1 * wy1;
                 int p = y * gw + xx;
                 var o = dst.Slice(p * E, E); var pe = patchEmb.Slice(p * E, E);
                 for (int c = 0; c < E; c++) o[c] = pe[c] + (ra[c] * wa + rb[c] * wb + rc[c] * wc + rd[c] * wd);

@@ -168,6 +168,8 @@ public sealed class MuseGlimmerVisionParityTests
     [SkippableTheory]
     [InlineData("gradient336")]
     [InlineData("shapes640x480")]
+    [InlineData("text896x504")]
+    [InlineData("bands350x700")]
     public void Report_OneLsbSensitivity(string name)
     {
         var mmproj = GlimmerVisionFixtures.ResolveMmproj();
@@ -235,6 +237,94 @@ public sealed class MuseGlimmerVisionParityTests
         var bad = Violations(trace, o);
         _out.WriteLine($"bicubic: {bad.Count} over gate; first: {(bad.Count > 0 ? bad[0] : "none")}");
         Assert.True(bad.Count > 0, "a bicubic resize passed every parity gate");
+    }
+
+    /// <summary>
+    /// Per-block error attribution (#2439): every block N runs on llama.cpp's OWN input (its <c>layer_out-(N-1)</c>; <c>pre_ln</c> for block 0) and its output is compared with
+    /// llama.cpp's <c>layer_out-N</c>. The printed number is the error that block alone adds. Rounding-level noise shows as a flat series; a bug in one block type (window vs global)
+    /// shows as that type standing out.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("gradient336")]
+    [InlineData("shapes640x480")]
+    [InlineData("text896x504")]
+    [InlineData("bands350x700")]
+    public void PerBlock_ErrorOnOracleInput_IsFlat(string name)
+    {
+        var mmproj = GlimmerVisionFixtures.ResolveMmproj();
+        var o = GlimmerVisionFixtures.LoadOracle(name);
+        var inputs = new float[50][];
+        inputs[0] = o.Tensor("pre_ln");
+        for (int i = 1; i < 50; i++) inputs[i] = o.Tensor($"layer_out-{i - 1}");
+        using var enc = MuseGlimmerVisionEncoder.Load(mmproj, ThreadingConfig.Auto);
+        enc.BlockInputOverride = il => inputs[il];
+        var mine = new Dictionary<string, float[]>();
+        enc.Trace = (n, d, r, c) => { if (n.StartsWith("layer_out-", StringComparison.Ordinal)) mine[n] = d.ToArray(); };
+        using var emb = enc.Encode(o.Image);
+        double worstWindow = 0, worstGlobal = 0; var sb = new System.Text.StringBuilder();
+        for (int il = 0; il < 50; il++)
+        {
+            double rel = GlimmerVisionFixtures.RelL2(mine[$"layer_out-{il}"], o.Tensor($"layer_out-{il}"));
+            bool global = il == 49 || (il + 1) % 4 == 0;
+            if (global) worstGlobal = Math.Max(worstGlobal, rel); else worstWindow = Math.Max(worstWindow, rel);
+            sb.Append($"{il}{(global ? "g" : "w")}:{rel:E1} ");
+        }
+        _out.WriteLine($"{name} per-block added error (g = global, w = window): {sb}");
+        _out.WriteLine($"{name}: worst window block {worstWindow:E2}, worst global block {worstGlobal:E2}");
+        Assert.True(worstWindow < 5e-3 && worstGlobal < 5e-3, $"a block adds more than rounding noise: window {worstWindow:E2}, global {worstGlobal:E2}");
+    }
+
+    /// <summary>
+    /// Position-table resampling against numpy reproductions of both conventions (<c>tools/glimmer-vision-oracle/hf_posemb.py</c>, written from transformers' <c>vision_utils</c>):
+    /// the default (clamp) path equals the clamp golden, and the zero-padding path equals the HF golden, so the switch is a faithful HF reproduction. They differ only on border patches.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("shapes640x480")]
+    [InlineData("text896x504")]
+    [InlineData("bands350x700")]
+    public void Posemb_BothConventions_MatchNumpyGoldens(string name)
+    {
+        var mmproj = GlimmerVisionFixtures.ResolveMmproj();
+        var o = GlimmerVisionFixtures.LoadOracle(name);
+        string hfPath = Path.Combine(o.Dir, "..", $"hf_posemb_{name}.f32"), clPath = Path.Combine(o.Dir, "..", $"clamp_posemb_{name}.f32");
+        Skip.If(!File.Exists(hfPath) || !File.Exists(clPath), "numpy position-embedding goldens missing (tools/glimmer-vision-oracle/hf_posemb.py)");
+        static float[] F32(string p) { var b = File.ReadAllBytes(p); var r = new float[b.Length / 4]; Buffer.BlockCopy(b, 0, r, 0, b.Length); return r; }
+        var hf = F32(hfPath); var cl = F32(clPath);
+        foreach (bool zero in new[] { false, true })
+        {
+            using var enc = MuseGlimmerVisionEncoder.Load(mmproj, ThreadingConfig.Auto);
+            enc.PosembZeroPadding = zero;
+            float[]? pe = null, ap = null;
+            enc.Trace = (n, d, r, c) => { if (n == "patch_embd") pe = d.ToArray(); else if (n == "after_posemb") ap = d.ToArray(); };
+            using var emb = enc.Encode(o.Image);
+            var diff = new float[pe!.Length];
+            for (int i = 0; i < diff.Length; i++) diff[i] = ap![i] - pe[i];
+            double toOwn = GlimmerVisionFixtures.RelL2(diff, zero ? hf : cl), toOther = GlimmerVisionFixtures.RelL2(diff, zero ? cl : hf);
+            _out.WriteLine($"{name} zeroPadding={zero}: relL2 to its own golden {toOwn:E2}, to the other convention {toOther:E2}");
+            Assert.True(toOwn < 1e-5, $"{name} zero={zero}: {toOwn}");
+            Assert.True(toOther > 10 * toOwn, "the two conventions are not distinguishable on this image");
+        }
+    }
+
+    /// <summary>Effect of the border convention on the tower output: projected relL2 between our two modes, and each mode against llama.cpp (which clamps).</summary>
+    [SkippableTheory]
+    [InlineData("shapes640x480")]
+    [InlineData("text896x504")]
+    [InlineData("bands350x700")]
+    public void Report_PosembZeroPadding_ProjectedEffect(string name)
+    {
+        var mmproj = GlimmerVisionFixtures.ResolveMmproj();
+        var o = GlimmerVisionFixtures.LoadOracle(name);
+        var res = new Dictionary<bool, float[]>();
+        foreach (bool zero in new[] { false, true })
+        {
+            using var enc = MuseGlimmerVisionEncoder.Load(mmproj, ThreadingConfig.Auto);
+            enc.PosembZeroPadding = zero;
+            enc.Trace = (n, d, r, c) => { if (n == "projected") res[zero] = d.ToArray(); };
+            using var emb = enc.Encode(o.Image);
+        }
+        var ora = o.Embd();
+        _out.WriteLine($"{name}: projected relL2 hf-vs-clamp (ours) {GlimmerVisionFixtures.RelL2(res[true], res[false]):E2}; vs llama.cpp: clamp {GlimmerVisionFixtures.RelL2(res[false], ora):E2}, hf {GlimmerVisionFixtures.RelL2(res[true], ora):E2}");
     }
 
     private static double RoundTripRel(ImageEmbeddings e, float[] f32)
