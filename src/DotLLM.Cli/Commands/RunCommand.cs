@@ -1287,7 +1287,16 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             else if (timings.KvCacheBytes > 0)
                 kvCacheBytes = timings.KvCacheBytes;
             else if (kvConfig.IsTurboQuantAny)
-                kvCacheBytes = DotLLM.Core.Attention.TurboQuantInPlaceSupport.KvBytesPerToken(config, kvConfig) * cacheSize;   // codes + norms, not F16 (#1892)
+            {
+                // Codes + norms, not F16 (#1892); rings, guard words and scratch through the shared estimate when the cache keeps compact windows (#2440).
+                var tqGeom = DotLLM.Core.Attention.KvGeometry.FromConfig(config, model.SupportsCompactSlidingKv);
+                var tqLayout = new DotLLM.Core.Attention.TurboQuantLayout(config.HeadDim, config.NumKvHeads, kvConfig.TurboQuantBits,
+                    DotLLM.Core.Attention.TurboQuantLayout.DefaultNorm);
+                kvCacheBytes = tqGeom.HasSlidingWindows && tqGeom.IsUniform
+                    ? DotLLM.Core.Attention.KvMemoryEstimate.Estimate(tqGeom, cacheSize, DotLLM.Core.Attention.KvLayouts.TurboQuant(tqLayout),
+                        DotLLM.Core.Attention.KvMoveScratch.Persistent, 256, growOnly: true).ResidentBytes
+                    : DotLLM.Core.Attention.TurboQuantInPlaceSupport.KvBytesPerToken(config, kvConfig) * cacheSize;
+            }
             else if (kvConfig.IsQuantized)
                 kvCacheBytes = ComputeQuantizedKvBytes(config, cacheSize, kvConfig);
             else
