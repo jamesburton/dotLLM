@@ -162,10 +162,45 @@ public sealed class CudaQwen4ExpReadOnlyVerifyTests : IDisposable
             Assert.True(m[3] == 0 && m[4] == 0, $"row {row}: the indexer count / n-gram window differ from the plain forward ({m[3]}, {m[4]})");
             if (m.Take(3).Concat(m.Skip(5)).Any(x => x != 0)) bad.Add($"row {row}: " + string.Join(", ", Names.Select((n, i) => (n, c: m[i])).Where(t => t.c != 0).Select(t => $"{t.n} {t.c}")));
         }
-        // Row 3 is the same-kernel row on the fixtures measured so far (the 4- and 5-row paths agree); rows 0..2 are reported when their reference runs other kernels.
-        Assert.True(!bad.Any(b => b.StartsWith("row 3")), "row 3 differs from the plain 4-row forward: " + string.Join("; ", bad));
+        // Row 3 is asserted only where the control proves the 4- and 5-row plain forwards run the same kernels (their row-3 logits are bit-identical): on the Reference arm they do NOT
+        // (see PlainForward_FourAndFiveRows_ControlForTheRow3Assertion), so the 4-row plain reference is a different computation and a difference there is the #2290 row-count effect, not a rollback defect.
+        bool row3SameKernels = FourAndFiveRowPlainForwardsAgreeAtRow3(rig, ids);
+        _out.WriteLine($"[{precision}] plain 4-row and 5-row forwards bit-identical at row 3 (same kernels): {row3SameKernels}");
+        if (row3SameKernels) Assert.True(!bad.Any(b => b.StartsWith("row 3")), "row 3 differs from the plain 4-row forward: " + string.Join("; ", bad));
         if (bad.Count > 0) _out.WriteLine($"[{precision}] rows whose plain reference runs other row-count kernels: " + string.Join("; ", bad));
         _ = before;
+    }
+
+    /// <summary>True when row 3 of a plain 5-row forward is bit-identical to row 3 (the last row) of a plain 4-row forward over the same prefix: the two row counts then run the same kernels.</summary>
+    private static bool FourAndFiveRowPlainForwardsAgreeAtRow3(Rig rig, int[] ids)
+    {
+        var cu = rig.Cu;
+        float[] Logits(int rows)
+        {
+            cu.ResetSequenceState();
+            using var kv = cu.CreateKvCache(96);
+            cu.Forward(ids.AsSpan(0, Pre), Pos(Pre), -1, kv).Dispose();
+            var all = Rows(cu.Forward(ids.AsSpan(Pre, rows), Pos(rows, Pre), -1, kv));
+            int v = all.Length / rows;
+            return all.AsSpan(3 * v, v).ToArray();
+        }
+        return Logits(4).AsSpan().SequenceEqual(Logits(5));
+    }
+
+    [SkippableTheory]
+    [InlineData(CudaQwen4ExpPrecision.Reference)]
+    [InlineData(CudaQwen4ExpPrecision.Compact)]
+    public void PlainForward_FourAndFiveRows_ControlForTheRow3Assertion(CudaQwen4ExpPrecision precision)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var rig = NewRig(ptx, precision);
+        int[] ids = Ids(Pre + Verify + 2, rig.Vocab, 21);
+        // Deterministic: the same row count twice is bit-identical (so a difference between 4 and 5 rows is the row count, not noise).
+        var cu = rig.Cu;
+        float[] Run(int rows) { cu.ResetSequenceState(); using var kv = cu.CreateKvCache(96); cu.Forward(ids.AsSpan(0, Pre), Pos(Pre), -1, kv).Dispose(); var a = Rows(cu.Forward(ids.AsSpan(Pre, rows), Pos(rows, Pre), -1, kv)); int v = a.Length / rows; return a.AsSpan(3 * v, v).ToArray(); }
+        Assert.True(Run(4).AsSpan().SequenceEqual(Run(4)), "a plain 4-row forward is not repeatable: the control is noise");
+        bool same = FourAndFiveRowPlainForwardsAgreeAtRow3(rig, ids);
+        _out.WriteLine($"[{precision}] row 3 of plain 4-row == row 3 of plain 5-row: {same}");
     }
 
     [SkippableTheory]
