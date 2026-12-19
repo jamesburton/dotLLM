@@ -622,6 +622,9 @@ public sealed class MtpSpeculativeDecoderTests
         /// <summary>Called at the start of every draft step.</summary>
         public Action? OnDraftStep { get; init; }
 
+        /// <summary>The states this model creates report <see cref="IMtpState.KeepsContextWhilePlain"/> (block-drafter behaviour: drafting can pause and resume in a request).</summary>
+        public bool KeepsContextWhilePlain { get; init; }
+
         /// <param name="targetFn">Trunk argmax for an input token.</param>
         /// <param name="mtpFn">Draft argmax for an input token (ignored when <paramref name="draftRow"/> is set).</param>
         /// <param name="supportsMtp">Whether the model reports an MTP head.</param>
@@ -738,7 +741,7 @@ public sealed class MtpSpeculativeDecoderTests
         public IMtpState? CreateMtpState() => CreateMtpState(MaxSequenceLength);
 
         public IMtpState? CreateMtpState(int maxSequenceLength) =>
-            _supportsMtp ? new CpuMtpState(HiddenSize, MtpNumKvHeads, MtpHeadDim, maxSequenceLength) : null;
+            _supportsMtp ? new CpuMtpState(HiddenSize, MtpNumKvHeads, MtpHeadDim, maxSequenceLength) { KeepsContextWhilePlain = KeepsContextWhilePlain } : null;
 
         /// <summary>Trunk forwards run so far (any overload).</summary>
         public int TrunkForwardCount { get; private set; }

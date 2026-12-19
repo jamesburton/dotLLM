@@ -23,6 +23,9 @@ namespace DotLLM.Models.Architectures;
 /// </remarks>
 public sealed unsafe class CpuMtpState : IMtpState, IDisposable
 {
+    /// <summary>Test seam: report <see cref="IMtpState.KeepsContextWhilePlain"/> (the mock drafters of the gate tests stand in for a block drafter).</summary>
+    public bool KeepsContextWhilePlain { get; set; }
+
     private readonly int _hiddenSize;
     private readonly int _numKvHeads;
     private readonly int _headDim;

@@ -1043,7 +1043,7 @@ public sealed partial class TextGenerator
                 int extWindow = HybridWindow;
                 int[] extBuffer = hybrid is null ? [] : ArrayPool<int>.Shared.Rent(extWindow);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(Math.Max(_mtpCandidates, extWindow) + 1);
-                var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG) : null;
+                var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG, keepContextWhenClosed: mtpState!.KeepsContextWhilePlain) : null;
                 try
                 {
                     int step = 1;
@@ -1055,7 +1055,8 @@ public sealed partial class TextGenerator
                         if (pos >= cacheSize) break;
 
                         // The measured MTP round cost per token is above plain decode's: finish this request on the plain loop below.
-                        if (mtpCtl is not null && mtpCtl.ShouldFallBack(mtpGate!.PlainMsPerToken)) { mtpFallbackStep = step; mtpCtl.RecordFallback(); break; }
+                        if (mtpCtl is { KeepsContextWhenClosed: true }) mtpCtl.UpdateClosedState(mtpGate!.PlainMsPerToken);   // block drafters: pause and re-probe in place (#2430)
+                        else if (mtpCtl is not null && mtpCtl.ShouldFallBack(mtpGate!.PlainMsPerToken)) { mtpFallbackStep = step; mtpCtl.RecordFallback(); break; }
 
                         int remaining = maxTokens - step;
                         int k = mtpCtl?.NextK(remaining) ?? Math.Min(_mtpCandidates, remaining);
@@ -1649,7 +1650,7 @@ public sealed partial class TextGenerator
                 int extWindow = HybridWindow;
                 int[] extBuffer = hybrid is null ? [] : ArrayPool<int>.Shared.Rent(extWindow);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(Math.Max(_mtpCandidates, extWindow) + 1);
-                var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG) : null;
+                var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG, keepContextWhenClosed: mtpState!.KeepsContextWhilePlain) : null;
                 try
                 {
                     int step = 1;
@@ -1661,7 +1662,8 @@ public sealed partial class TextGenerator
                         if (pos >= cacheSize) break;
 
                         // See the non-streaming loop: fall back to plain decode when MTP measures slower.
-                        if (mtpCtl is not null && mtpCtl.ShouldFallBack(mtpGate!.PlainMsPerToken)) { mtpFallbackStep = step; mtpCtl.RecordFallback(); break; }
+                        if (mtpCtl is { KeepsContextWhenClosed: true }) mtpCtl.UpdateClosedState(mtpGate!.PlainMsPerToken);   // block drafters: pause and re-probe in place (#2430)
+                        else if (mtpCtl is not null && mtpCtl.ShouldFallBack(mtpGate!.PlainMsPerToken)) { mtpFallbackStep = step; mtpCtl.RecordFallback(); break; }
 
                         int remaining = maxTokens - step;
                         int kk = mtpCtl?.NextK(remaining) ?? Math.Min(_mtpCandidates, remaining);

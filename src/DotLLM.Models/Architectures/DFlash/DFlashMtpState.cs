@@ -18,6 +18,9 @@ namespace DotLLM.Models.Architectures.DFlash;
 /// </remarks>
 internal sealed unsafe class DFlashMtpState : IMtpState
 {
+    /// <inheritdoc/>
+    public bool KeepsContextWhilePlain => true;
+
     private readonly DFlashDrafter _drafter;
     private readonly int _kvDim;
     private nint _ring;            // [layer][K|V][capacity][kvDim] Half
