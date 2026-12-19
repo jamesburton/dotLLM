@@ -319,6 +319,35 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         : site.StartsWith("controllers:", StringComparison.Ordinal) ? fx.BuildGridAdapter($"{layer}-{site}", SitesOf(layer, site), 5, gain: 10)
         : fx.BuildGridAdapter($"{layer}-{site}", SitesOf(layer, site), 16, nnzPerRow: 7, gain: 10);
 
+    /// <summary>DIAGNOSTIC (#2412, remove before merge): which tokens' top-k selections differ between the hook and the merged model at layer 1 under BF16 / F16 / F32, and how many.</summary>
+    [SkippableTheory]
+    [InlineData(Inkling2ActFormat.Bf16)]
+    [InlineData(Inkling2ActFormat.F16)]
+    [InlineData(Inkling2ActFormat.F32)]
+    public void PROBE_Layer1_VConv_SelectionFlips(Inkling2ActFormat act)
+    {
+        var fx = Fx();
+        using var adapter = SiteAdapter(fx, 1, "v_conv_proj");
+        var opt = Opt(act, 128);
+        var m = Vk(fx, opt);
+        Traced b = VkTraced(m, null), h = VkTraced(m, adapter);
+        var mfx = FxLike(fx); mfx.Merge(adapter);
+        Traced o = VkTraced(Vk(mfx, opt), null);
+        int K = Inkling2LoraFixture.TopK;
+        foreach (int slot in new[] { 0, 1, 2 })
+        {
+            if (!h.Sel.ContainsKey(slot)) continue;
+            int tokens = h.Sel[slot].Count / K, flips = 0, baseVsMerged = 0; var which = new List<string>();
+            for (int t = 0; t < tokens; t++)
+            {
+                var hs = h.Sel[slot].GetRange(t * K, K).Order().ToArray(); var os = o.Sel[slot].GetRange(t * K, K).Order().ToArray(); var bs = b.Sel[slot].GetRange(t * K, K).Order().ToArray();
+                if (!hs.SequenceEqual(os)) { flips++; which.Add($"t{t}:hook[{string.Join(',', hs)}] merged[{string.Join(',', os)}] base[{string.Join(',', bs)}]"); }
+                if (!bs.SequenceEqual(os)) baseVsMerged++;
+            }
+            _output.WriteLine($"PROBE {act} slot {slot}: {flips}/{tokens} tokens hook!=merged, {baseVsMerged} base!=merged; {string.Join(" | ", which.Take(6))}");
+        }
+    }
+
     /// <summary>One site (an expert kind = every expert of the layer; a controller kind = its down / gain / forget) on one layer, alone: hook == merged at that layer's output.</summary>
     [SkippableTheory]
     [MemberData(nameof(SiteLayerActCases))]

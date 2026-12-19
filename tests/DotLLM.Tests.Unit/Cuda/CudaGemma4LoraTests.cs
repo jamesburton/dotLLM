@@ -77,6 +77,31 @@ public sealed class CudaGemma4LoraTests : IDisposable
             return Last(Kit.Flat(t), m.Config.VocabSize);
         });
 
+    /// <summary>Allowed distance between the device BF16-tmp arm and the CPU BF16 emulation (#2412): floor + 3 x CUDA-vs-CPU drift + 2 x the single-rounding shift (two independent roundings).</summary>
+    private static float Bf16EmulationBound(float drift, float pTmp) => Floor + DriftMult * drift + 2f * pTmp;
+
+    /// <summary>
+    /// Mutant for <see cref="Bf16EmulationBound"/> (CPU only): the "device" arm is the CPU BF16 run of an adapter whose scale is wrong. The bound, computed with a drift
+    /// 7x the 1.36e-3 measured on ZLUDA, must reject a half-scale, a 0.8-scale and a 0.95-scale arm (measured distances 0.78, 0.59, 0.15 against a bound of 0.062: the fixture amplifies a scale error ~3x).
+    /// </summary>
+    [Theory]
+    [InlineData(0.5f, true)]
+    [InlineData(0.8f, true)]
+    [InlineData(0.95f, true)]
+    public void Bf16EmulationBound_RejectsAWrongScaleArm(float scaleFactor, bool mustReject)
+    {
+        var cfg = Kit.MoeCfg; var spec = new Kit.Spec(Ffn: false);
+        string basePath = Write(Build(cfg, false));
+        using var adapter = Kit.BuildAdapter("bf16-bound-mutant", cfg, spec);
+        using var wrong = Kit.BuildAdapter("bf16-bound-mutant-wrong", cfg, spec with { Alpha = spec.Alpha * scaleFactor });
+        float[] cpuAd = Cpu(basePath, adapter, Tok, Pos);
+        float[] emu = Kit.CpuRun(basePath, adapter, false, Tok, Pos, bf16Tmp: true);
+        float[] wrongArm = Kit.CpuRun(basePath, wrong, false, Tok, Pos, bf16Tmp: true);
+        float pTmp = Kit.MaxDiff(cpuAd, emu), bound = Bf16EmulationBound(1e-2f, pTmp), dist = Kit.MaxDiff(wrongArm, emu);
+        _out.WriteLine($"scale x{scaleFactor}: wrong-arm distance {dist:E3} vs bound {bound:E3} (pTmp {pTmp:E3})");
+        if (mustReject) Assert.True(dist > bound, $"a x{scaleFactor} scale arm ({dist:E3}) is admitted by the bound {bound:E3}");
+    }
+
     private sealed record Arms(float[] CuBase, float[] CuAd, float[] CuMerged, float[] CpuBase, float[] CpuAd, float Effect, float Drift, float Bound);
 
     private Arms Compare(SyntheticGemma4Config cfg, bool diffusion, Kit.Spec spec, string what)
@@ -116,8 +141,8 @@ public sealed class CudaGemma4LoraTests : IDisposable
         // #2412: this compares TWO independent BF16 roundings of the stage-1 tmp (the device's and the CPU emulation's), each within one rounding shift pTmp of the common F32 result, so by the
         // triangle inequality they can differ by up to 2 x pTmp (plus the F32-arm CUDA-vs-CPU disagreement already bounded by `bound`). The former bound (Floor + drift + 2% of the effect) allowed
         // only ~1 x pTmp (pTmp measured 1.52e-2 = 2.04% of the effect on the attention-only fixture, 2.6e-2 measured against a 2.09e-2 bound, 1.23x over): wrong by construction, not tight.
-        // The mutant-sensitive assertions are the two below (BF16 differs from F32, and by no more than 3 x pTmp) and the site-level gates elsewhere.
-        float bf16Bound = Floor + DriftMult * drift + 2f * pTmp;
+        // Mutant: Bf16EmulationBound_RejectsAWrongScaleArm (half, 0.8 and 0.95 scale arms are all rejected by this bound). The two assertions below pin BF16 != F32 and BF16-vs-F32 <= 3 x pTmp.
+        float bf16Bound = Bf16EmulationBound(drift, pTmp);
         Assert.True(bfVsEmu <= bf16Bound, $"{what}: CUDA BF16-tmp adapter vs the CPU BF16-tmp emulation {bfVsEmu:E3} > {bf16Bound:E3} (2 x predicted rounding shift {pTmp:E3} + floor + drift): the shift is not the predicted rounding");
         Assert.True(bfVsF32 <= 3 * pTmp + Floor, $"{what}: BF16 vs F32 tmp on CUDA moved the logits by {bfVsF32:E3} > 3 x predicted {pTmp:E3}");
         Assert.True(bfVsF32 > 0f, $"{what}: the BF16 tmp arm must differ from the F32 arm, else the override is not live");
