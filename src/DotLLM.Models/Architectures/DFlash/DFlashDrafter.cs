@@ -26,6 +26,9 @@ internal sealed unsafe class DFlashDrafter : IDisposable
 {
     private const int InjectChunkRows = 64;
 
+    /// <summary>Mutant (#2404), also <c>DOTLLM_DFLASH_ZERO_CONTEXT=1</c>: zeroes the captured target features, so the drafter drafts blind. Output must stay the target's greedy text; only acceptance may fall.</summary>
+    internal static bool ZeroContextMutant { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_DFLASH_ZERO_CONTEXT") == "1";
+
     private readonly GgufFile? _ownedFile;
     private readonly IDFlashBackend _backend;
 
@@ -413,6 +416,7 @@ internal sealed unsafe class DFlashDrafter : IDisposable
         {
             int n = Math.Min(InjectChunkRows, positions.Length - start);
             var pos = positions.Slice(start, n);
+            if (ZeroContextMutant) new Span<Half>(taps + (long)start * width, n * width).Clear();   // mutant: the drafter sees no target context
             _backend.LoadTaps(taps + (long)start * width, n * width, _taps32);
             Gemm(_fc, _taps32, _feat, n);
             _backend.RmsNorm(_feat, _feat, n, _encNorm);
