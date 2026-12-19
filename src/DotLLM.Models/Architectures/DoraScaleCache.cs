@@ -1,0 +1,303 @@
+using System.Buffers;
+using System.Diagnostics;
+using System.Numerics.Tensors;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
+using DotLLM.Cpu.Kernels;
+using DotLLM.Cpu.Threading;
+
+namespace DotLLM.Models.Architectures;
+
+/// <summary>The base projection a DoRA site adapts: where its weight lives and what the host multiplies by.</summary>
+/// <param name="Weight">Host pointer to the weight, row-major <c>OutputDim</c> rows of <c>InputDim</c> elements in <paramref name="QuantType"/> (read in place, never copied).</param>
+/// <param name="QuantType">Storage type; must be row-decodable (<see cref="DoraScaleCache.RowDecodable"/>).</param>
+/// <param name="OutputDim">Output features (rows).</param>
+/// <param name="InputDim">Input features (row length).</param>
+/// <param name="BaseScale">Per-tensor multiplier the host applies to the base projection output (Nemotron-H <c>ssm_in.scale</c>), 1 otherwise.</param>
+internal readonly record struct DoraBaseSite(nint Weight, QuantizationType QuantType, int OutputDim, int InputDim, float BaseScale = 1f);
+
+/// <summary>
+/// Shared DoRA scale store for the CPU hosts other than the dense <see cref="TransformerModel"/> (#2375, part of #2143). One instance per host.
+/// </summary>
+/// <remarks>
+/// <para>
+/// For every adapter site that carries a magnitude vector <c>m</c> it forms <c>g = m / ||BaseScale * W0 + s*B*A||</c> (row norm over the INPUT features, peft
+/// <c>get_weight_norm</c>) ONCE per (adapter instance, effective scale) at admission, streaming the base weight row by row through <see cref="DoraScale"/> (no weight
+/// copy), and stores it F16 (2 bytes per output feature; F16 was measured against BF16 and 8-bit in docs/LORA.md, DoRA section). The set is keyed by the adapter
+/// INSTANCE first, so an adapter switch can never read another adapter's <c>g</c>; it is freed with the adapter's table entry or with the host.
+/// </para>
+/// <para>
+/// The host names its sites (layer, name) and resolves each to a <see cref="DoraBaseSite"/>; the embedding / LM-head sites (layer <see cref="LoraAdapter.ModelLayerIndex"/>)
+/// go through <see cref="ModelSiteDora"/> over the tables given to <see cref="SetModelTables"/>. A site whose base is not row-decodable, or that the host cannot resolve, is
+/// REFUSED at admission (<see cref="LoraNotSupportedException"/> naming it), never run as plain LoRA.
+/// </para>
+/// </remarks>
+internal sealed unsafe class DoraScaleCache : IDisposable
+{
+    internal sealed class ScaleSet : IDisposable
+    {
+        public readonly Dictionary<(int Layer, string Site), nint> G = [];
+        public long StoredBytes;
+        public long ElementsStreamed;
+        public double BuildMilliseconds;
+        public void Dispose()
+        {
+            foreach (var p in G.Values) NativeMemory.AlignedFree((void*)p);
+            G.Clear();
+            GC.SuppressFinalize(this);
+        }
+        ~ScaleSet() { foreach (var p in G.Values) NativeMemory.AlignedFree((void*)p); }
+    }
+
+    private sealed class Entry { public readonly Dictionary<int, ScaleSet> ByScaleBits = []; }
+
+    private readonly ConditionalWeakTable<LoraAdapter, Entry> _entries = new();
+    private readonly object _lock = new();
+    private readonly ComputeThreadPool? _pool;
+    private (nint Embed, QuantizationType EmbedType, nint Head, QuantizationType HeadType, int Vocab, int Hidden)? _tables;
+
+    /// <summary>Test seam: a deliberately wrong implementation the mutant tests prove the oracles can fail against.</summary>
+    internal enum DoraMutant { None, IgnoreMagnitude, DeltaOnlyNorm, WrongAxis, StaleAcrossAdapters }
+
+    /// <summary>The active mutant (None in production).</summary>
+    internal DoraMutant Mutant { get; set; }
+
+    private ScaleSet? _staleSet;   // StaleAcrossAdapters mutant: the first set ever built, served for every adapter
+
+    /// <summary>Creates a store whose norm passes run on <paramref name="pool"/> (null = serial).</summary>
+    public DoraScaleCache(ComputeThreadPool? pool) => _pool = pool;
+
+    /// <summary>Gives the store the embedding / LM-head tables the model-site <c>g</c> is computed from (a tied head passes the embedding table twice).</summary>
+    public void SetModelTables(nint embed, QuantizationType embedType, nint head, QuantizationType headType, int vocab, int hidden)
+        => _tables = (embed, embedType, head, headType, vocab, hidden);
+
+    /// <summary>The wall-clock of the most recent norm pass, its stored bytes and streamed weight elements (diagnostic).</summary>
+    public (double Milliseconds, long StoredBytes, long WeightElements) LastPass { get; private set; }
+
+    /// <summary>Base types whose logical weight is exactly what <see cref="Dequantize.ToFloat32"/> decodes from a ROW pointer.</summary>
+    public static bool RowDecodable(QuantizationType qt) => qt is
+        QuantizationType.F32 or QuantizationType.F16 or QuantizationType.BF16 or QuantizationType.Q8_0 or QuantizationType.Q4_0 or QuantizationType.Q4_1
+        or QuantizationType.Q5_0 or QuantizationType.Q5_1 or QuantizationType.Q2_K or QuantizationType.Q3_K or QuantizationType.Q4_K or QuantizationType.Q5_K
+        or QuantizationType.Q6_K or QuantizationType.IQ4_NL or QuantizationType.IQ4_XS;
+
+    /// <summary>
+    /// Admission: checks every magnitude site of <paramref name="adapter"/> resolves to a row-decodable base of the adapter's shape, then builds (once per adapter and
+    /// effective scale) its <c>g</c> vectors. No-op for a plain LoRA adapter. Throws <see cref="LoraNotSupportedException"/> naming the offending sites; nothing is half-built.
+    /// </summary>
+    /// <param name="adapter">The adapter being admitted.</param>
+    /// <param name="host">Host name for messages.</param>
+    /// <param name="resolve">Maps (layer, site) to the base projection, or null when the host has no such projection.</param>
+    public void Ensure(ILoraAdapter adapter, string host, Func<int, string, DoraBaseSite?> resolve)
+    {
+        if (!adapter.HasDora) return;
+        var concrete = LoraAdapter.AsConcrete(adapter)
+            ?? throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' is a DoRA adapter of an unknown implementation ({adapter.GetType().Name}); only the loaded {nameof(LoraAdapter)} (optionally scaled) can be admitted by {host}.");
+        var entries = adapter.EnumerateWeights()
+            ?? throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' is a DoRA adapter that cannot enumerate its tensors; {host} cannot admit it.");
+        int key = LoraAdapterMath.ScaleKey(adapter);
+        lock (_lock)
+        {
+            var entry = _entries.GetOrCreateValue(concrete);
+            if (entry.ByScaleBits.ContainsKey(key)) return;
+            List<string>? bad = null;
+            foreach (var (layer, proj, region, w) in entries)
+            {
+                if (!w.HasMagnitude) { (bad ??= []).Add($"layer {layer} '{proj}' has no magnitude vector"); continue; }
+                if (region != LoraRegion.Any) { (bad ??= []).Add($"layer {layer} '{proj}' region {region}"); continue; }
+                if (LoraModelSites.IsModelSiteEntry(layer))
+                {
+                    bool emb = proj == LoraAdapter.EmbedTokensSite;
+                    if (_tables is not { } t || (emb ? t.Embed : t.Head) == 0 || !ModelSiteDora.IsRowDecodable(emb ? t.EmbedType : t.HeadType))
+                        (bad ??= []).Add($"'{proj}' (base table not row-decodable or not resident)");
+                    continue;
+                }
+                if (resolve(layer, proj) is not { } b) { (bad ??= []).Add($"layer {layer} '{proj}' (no base projection)"); continue; }
+                if (b.Weight == 0 || !RowDecodable(b.QuantType)) { (bad ??= []).Add($"layer {layer} '{proj}' (base weight type {b.QuantType})"); continue; }
+                if (w.OutputDim != b.OutputDim || w.InputDim != b.InputDim)
+                    (bad ??= []).Add($"layer {layer} '{proj}' (adapter {w.InputDim}x{w.OutputDim} vs base {b.InputDim}x{b.OutputDim})");
+            }
+            if (bad is not null)
+                throw new LoraNotSupportedException(
+                    $"LoRA adapter '{adapter.Name}' is a DoRA adapter and {host} cannot apply it at: {string.Join("; ", bad.Take(8))}{(bad.Count > 8 ? $"; and {bad.Count - 8} more" : "")}. "
+                    + "DoRA runs over row-decodable base weights (F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q2_K..Q6_K/IQ4_NL/IQ4_XS); other types (I2_S / NVFP4 with a per-tensor scale outside the row, "
+                    + "factorized / packed layouts) are refused rather than partly applied.");
+
+            var set = Build(adapter, entries, resolve, host);
+            entry.ByScaleBits[key] = set;
+            _staleSet ??= set;
+            LastPass = (set.BuildMilliseconds, set.StoredBytes, set.ElementsStreamed);
+            Console.Error.WriteLine($"[dora] '{adapter.Name}' on {host}: row-norm pass {set.BuildMilliseconds:F0} ms over {set.ElementsStreamed:N0} weight elements, {set.StoredBytes:N0} B of F16 g");
+        }
+    }
+
+    private ScaleSet Build(ILoraAdapter adapter, IEnumerable<(int Layer, string Proj, LoraRegion Region, LoraLayerWeights W)> entries, Func<int, string, DoraBaseSite?> resolve, string host)
+    {
+        var set = new ScaleSet();
+        long t0 = Stopwatch.GetTimestamp();
+        float* norms = null;
+        int normsCap = 0;
+        try
+        {
+            foreach (var (layer, proj, _, w) in entries)
+            {
+                if (!w.HasMagnitude) continue;
+                int rank = LoraAdapterMath.SiteRank(adapter, in w);
+                float scale = LoraAdapterMath.SiteScale(adapter, in w);
+                if (LoraModelSites.IsModelSiteEntry(layer))
+                {
+                    var t = _tables!.Value;
+                    bool emb = proj == LoraAdapter.EmbedTokensSite;
+                    float[] gs = ModelSiteDora.ComputeG(in w, proj, emb ? t.Embed : t.Head, emb ? t.EmbedType : t.HeadType, t.Vocab, t.Hidden, rank, scale, _pool);
+                    var gh = (Half*)NativeMemory.AlignedAlloc((nuint)(gs.Length * sizeof(ushort)), 64);
+                    set.G[(layer, proj)] = (nint)gh;
+                    for (int i = 0; i < gs.Length; i++) gh[i] = (Half)gs[i];
+                    set.StoredBytes += (long)gs.Length * sizeof(ushort);
+                    set.ElementsStreamed += (long)t.Vocab * t.Hidden;
+                    continue;
+                }
+                var b = resolve(layer, proj)!.Value;
+                int outDim = b.OutputDim, inDim = b.InputDim;
+                if (normsCap < outDim)
+                {
+                    if (norms != null) NativeMemory.AlignedFree(norms);
+                    norms = (float*)NativeMemory.AlignedAlloc((nuint)(outDim * sizeof(float)), 64);
+                    normsCap = outDim;
+                }
+                // Mutants: the delta omitted from the norm (norm of W0 only), or the norm over the OUTPUT axis (column norms; only well-defined on the square sites a test uses).
+                float normScale = Mutant == DoraMutant.DeltaOnlyNorm ? 0f : scale;
+                DoraScale.ComputeRowNorms((byte*)b.Weight, b.QuantType, outDim, inDim, (void*)w.AHandle, w.ResolvedAWeightDType, (void*)w.BHandle, w.WeightDType,
+                                              rank, normScale, norms, _pool, b.BaseScale);
+                if (Mutant == DoraMutant.WrongAxis) ColumnNorms(b, w, rank, normScale, norms);   // overwrites norms[0..min(out, in)) with the column norms
+
+                var g = (Half*)NativeMemory.AlignedAlloc((nuint)(outDim * sizeof(ushort)), 64);
+                set.G[(layer, proj)] = (nint)g;   // owned by the set from here on (freed even if a row below throws)
+                float* m = (float*)w.MagnitudeHandle;
+                for (int o = 0; o < outDim; o++)
+                {
+                    float n = norms[o];
+                    float mv = Mutant == DoraMutant.IgnoreMagnitude ? 1f : m[o];
+                    float gv = mv / n;
+                    if (!(n > 0f) || !float.IsFinite(gv) || MathF.Abs(gv) > (float)Half.MaxValue)
+                        throw new InvalidDataException(
+                            $"DoRA adapter '{adapter.Name}' layer {layer} '{proj}' row {o}: ||W0 + s*B*A|| = {n}, magnitude = {m[o]}, g = {gv} is not representable "
+                            + "(a zero-norm row, or a scale beyond F16 range).");
+                    g[o] = (Half)gv;
+                }
+                set.StoredBytes += (long)outDim * sizeof(ushort);
+                set.ElementsStreamed += (long)outDim * inDim;
+            }
+        }
+        catch
+        {
+            set.Dispose();
+            throw;
+        }
+        finally
+        {
+            if (norms != null) NativeMemory.AlignedFree(norms);
+        }
+        set.BuildMilliseconds = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+        return set;
+    }
+
+    /// <summary>Mutant helper only: for each output o below min(out, in), the norm over the OUTPUT axis (column o of K*W0 + s*B*A) instead of the row norm: the wrong axis.</summary>
+    private static void ColumnNorms(DoraBaseSite b, in LoraLayerWeights w, int rank, float scale, float* norms)
+    {
+        int outDim = b.OutputDim, inDim = b.InputDim, n = Math.Min(outDim, inDim);
+        var acc = new double[n];
+        float[] row = new float[inDim];
+        for (int o = 0; o < outDim; o++)
+        {
+            Dequantize.ToFloat32(b.Weight + (nint)(o * Dequantize.RowByteSize(inDim, b.QuantType)), inDim, b.QuantType, row);
+            for (int i = 0; i < n; i++)
+            {
+                double v = row[i] * (double)b.BaseScale;
+                for (int r = 0; r < rank; r++)
+                    v += scale * ModelSiteLora.ReadFactor(w.AHandle, w.ResolvedAWeightDType, (long)o * rank + r) * ModelSiteLora.ReadFactor(w.BHandle, w.WeightDType, (long)r * inDim + i);
+                acc[i] += v * v;
+            }
+        }
+        for (int i = 0; i < n; i++) norms[i] = (float)Math.Sqrt(acc[i]);
+    }
+
+    /// <summary>
+    /// The F16 <c>g</c> of (<paramref name="layer"/>, <paramref name="site"/>) for <paramref name="adapter"/> at its effective scale, or 0 when the adapter does not
+    /// carry a magnitude there (plain LoRA site or no entry). A magnitude site whose <c>g</c> was never built throws: it would run as plain LoRA.
+    /// </summary>
+    public nint Get(ILoraAdapter? adapter, int layer, string site)
+    {
+        if (adapter is null || !adapter.HasDora) return 0;
+        if (adapter.GetLayerWeights(layer, site) is not { HasMagnitude: true }) return 0;
+        var concrete = LoraAdapter.AsConcrete(adapter)!;
+        ScaleSet? set = null;
+        lock (_lock)
+        {
+            if (Mutant == DoraMutant.StaleAcrossAdapters) set = _staleSet;
+            else if (_entries.TryGetValue(concrete, out var entry)) entry.ByScaleBits.TryGetValue(LoraAdapterMath.ScaleKey(adapter), out set);
+        }
+        if (set is not null && set.G.TryGetValue((layer, site), out nint g)) return g;
+        throw new InvalidOperationException(
+            $"DoRA adapter '{adapter.Name}' has a magnitude on layer {layer} '{site}' but no g vector was built for it: the site would run as plain LoRA (admission skipped).");
+    }
+
+    /// <summary>The stored F16 <c>g</c> of one site, or null. Test seam.</summary>
+    internal Half[]? Snapshot(ILoraAdapter adapter, int layer, string site, int outDim)
+    {
+        var concrete = LoraAdapter.AsConcrete(adapter);
+        if (concrete is null) return null;
+        lock (_lock)
+        {
+            if (!_entries.TryGetValue(concrete, out var entry) || !entry.ByScaleBits.TryGetValue(LoraAdapterMath.ScaleKey(adapter), out var set)
+                || !set.G.TryGetValue((layer, site), out nint g)) return null;
+            return new ReadOnlySpan<Half>((Half*)g, outDim).ToArray();
+        }
+    }
+
+    /// <inheritdoc/>
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            foreach (var (_, entry) in _entries)
+                foreach (var set in entry.ByScaleBits.Values) set.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// The DoRA epilogue <c>y = g * y + (1 - g) * b</c> per row of <paramref name="y"/> (<c>[rows, outDim]</c>, already holding <c>base + bias + delta</c>); <paramref name="bias"/> null means no bias
+    /// (<c>y *= g</c>). The scale multiplies base PLUS delta, never the delta alone.
+    /// </summary>
+    public static void Epilogue(nint gPtr, ReadOnlySpan<float> bias, float* y, int rows, int outDim)
+    {
+        float[] gBuf = ArrayPool<float>.Shared.Rent(outDim);
+        try
+        {
+            var g = gBuf.AsSpan(0, outDim);
+            TensorPrimitives.ConvertToSingle(new ReadOnlySpan<Half>((Half*)gPtr, outDim), g);
+            if (bias.IsEmpty)
+            {
+                for (int t = 0; t < rows; t++)
+                {
+                    var row = new Span<float>(y + (long)t * outDim, outDim);
+                    TensorPrimitives.Multiply(row, g, row);
+                }
+                return;
+            }
+            float[] cbBuf = ArrayPool<float>.Shared.Rent(outDim);
+            try
+            {
+                var cb = cbBuf.AsSpan(0, outDim);
+                for (int j = 0; j < outDim; j++) cb[j] = (1f - g[j]) * bias[j];
+                for (int t = 0; t < rows; t++)
+                {
+                    var row = new Span<float>(y + (long)t * outDim, outDim);
+                    TensorPrimitives.MultiplyAdd(row, g, cb, row);
+                }
+            }
+            finally { ArrayPool<float>.Shared.Return(cbBuf); }
+        }
+        finally { ArrayPool<float>.Shared.Return(gBuf); }
+    }
+}

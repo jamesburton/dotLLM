@@ -20,7 +20,7 @@ namespace DotLLM.Tests.Unit.Models.Architectures;
 /// and non-trivial <c>ssm_in.scale</c> / <c>ssm_out.scale</c>. Rank 5, alpha 7 (scale 1.4). Seeds are FNV-1a over the site name.
 /// </summary>
 [Collection("NemotronHMoeStatics")]
-public sealed unsafe class NemotronHLoraTests : IDisposable
+public sealed unsafe partial class NemotronHLoraTests : IDisposable
 {
     private const int Vocab = 16, Hidden = 16, Heads = 2, KvHeads = 1, HeadDim = 10, FfnInter = 28, Experts = 4, TopK = 2, MoeInter = 12, SharedInter = 14, Latent = 6;
     private const int DConv = 4, DInner = 24, DState = 4, NGroup = 1, NHead = 3;
