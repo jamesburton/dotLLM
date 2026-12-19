@@ -461,6 +461,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
             nint tokNorm = F32(Inkling2Tensors.TokenEmbdNorm), outNorm = F32(Inkling2Tensors.OutputNorm), outRes = F32(Inkling2Tensors.OutputResQuery);
 
             model = new CudaInkling2TransformerModel(config, context, stream, kernels, gguf, opt, layers, embed, output, tokNorm, outNorm, outRes, allocs, bytes, controllerBytes);
+            model._ptxDir = ptxDir;
             model.AllocateScratch();
             model.AllocateSlots();
             stream.Synchronize();
@@ -680,7 +681,8 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
     {
         int Tc = ids.Length, H = _H;
         fixed (int* ip = ids) CudaDriverApi.cuMemcpyHtoD_v2(_ids, (nint)ip, (nuint)((long)Tc * sizeof(int))).ThrowOnError();
-        _k.Embed(_embed.Ptr, _ids, _tokEmbNorm, _x0, H, _vocab, _eps, Tc, _stream.Handle);
+        if (ModelSiteLive(LoraAdapter.EmbedTokensSite)) RecordEmbeddingWithLora(Tc, H);   // #2165: the delta joins the raw row before token_embd_norm
+        else _k.Embed(_embed.Ptr, _ids, _tokEmbNorm, _x0, H, _vocab, _eps, Tc, _stream.Handle);
 
         var stack = new List<int>();
         int nextSlot = 0;
@@ -754,6 +756,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
             }
             nint x = H2(_n0, lastOnly ? (long)(Tc - 1) * H : 0);
             _k.Gemm(_output.Wt, _output.Ptr, x, _logits, _vocab, H, logitRows, true, _stream.Handle);
+            ApplyModelHead(x, logitRows);   // #2165: LM-head LoRA on the raw logits, before the soft-cap
             float cap = _c.FinalLogitSoftcap;
             if (cap != 0f) _k.Softcap(_logits, (long)logitRows * _vocab, cap, _stream.Handle);
         }
@@ -950,6 +953,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         CudaDriverApi.cuCtxSetCurrent(_context.Handle);
         CudaDriverApi.cuStreamSynchronize(_stream.Handle);
         DisposeLora();
+        DisposeModelSites();
         foreach (nint p in _allocs) CudaDriverApi.cuMemFree_v2(p);
         _allocs.Clear();
         _k.Dispose(); _stream.Dispose(); _context.Dispose();

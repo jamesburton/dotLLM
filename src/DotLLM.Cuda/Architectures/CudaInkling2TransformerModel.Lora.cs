@@ -184,7 +184,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        Inkling2Lora.Validate(adapter, Config, nameof(CudaInkling2TransformerModel));
+        Inkling2Lora.Validate(adapter, Config, nameof(CudaInkling2TransformerModel), ModelSiteSupport.Both);   // #2165: the embedding and LM-head sites apply (ModelSites.cs); model-site DoRA is refused by name, as on the CPU host
         _loraValidated = adapter;
     }
 
@@ -235,6 +235,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel
             _nullTab = z;
         }
         _lora = st.AnyLive ? st : null;   // every site at scale 0: the exact base kernels run
+        if (_lora is not null) PrepareModelSites(adapter);   // embedding / LM-head scratch, admitted before anything is enqueued
     }
 
     /// <summary>A site's own scale, with the mutants that drop it (1) or swap it for a wrong one.</summary>
