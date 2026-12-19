@@ -53,6 +53,12 @@ public sealed unsafe partial class CudaTransformerModel : IDFlashDraftAttachable
         _dflash = drafter;
     }
 
+    /// <summary>
+    /// A block drafter is tried first: its cost does not scale with the target's weight bytes (the size prior of <see cref="MtpAdaptiveGate"/> would start a 15 GiB
+    /// file mapped from disk on plain decode because its scratch is small), and the in-request round controller drops it when it measures as a loss (#2430).
+    /// </summary>
+    public long MtpGatePriorBytes => _dflash is not null ? long.MaxValue : ComputeMemoryBytes;
+
     /// <inheritdoc/>
     public bool SupportsMtp => _dflash is not null;
 
