@@ -44,6 +44,7 @@ public sealed class CudaMuseGlimmerHybridTests : IDisposable
         HybridTransformerModel.MuseGpuNopeAsRopeMutant = false;
         HybridTransformerModel.MuseHeadOrderMutant = false;
         HybridTransformerModel.MuseCpuGlobalWindowMutant = false;
+        HybridTransformerModel.MuseHybridRowBaseMutant = false;
     }
 
     private static bool CudaPresent() { try { return CudaDevice.IsAvailable(); } catch { return false; } }
@@ -135,5 +136,99 @@ public sealed class CudaMuseGlimmerHybridTests : IDisposable
             Assert.True(d > Separation, $"mutant is not observable: {d:E3}");
         }
         finally { Reset(); }
+    }
+
+    // ── Ring KV on both halves (#2428) ──────────────────────────────────────────────────────────────────────────────────────────────
+    // The same split model over a compact cache (GPU head: CudaKvCache ring; CPU tail: QuantizedKvCache ring) and a full-history cache. Window 4 makes
+    // each windowed layer hold 2*(4-1+64) = 134 rows, so 420 positions wrap it. Both caches run the same kernels; only which rows exist differs.
+
+    private const double RingBand = 2e-3;
+    private const double RingSeparation = 1e-1;
+
+    private static int[] Tokens(int n)
+    {
+        var t = new int[n]; uint x = 0x2545F491;
+        for (int i = 0; i < n; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; t[i] = 1 + (int)(x % 95); }
+        return t;
+    }
+
+    private sealed class RingRig : IDisposable
+    {
+        public readonly HybridTransformerModel Model; private readonly GgufFile _gguf;
+        public readonly HybridKvCache Compact, Full;
+        public Action? ArmCompact, DisarmCompact;
+        public RingRig(Func<MuseGlimmerGgufTests.W, int, (IModel, Func<int, IKvCache>, GgufFile)> load, MuseGlimmerGgufTests.W wts, int gpuLayers, int maxLen)
+        {
+            var (m, _, g) = load(wts, gpuLayers);
+            Model = (HybridTransformerModel)m; _gguf = g;
+            Compact = Model.CreateKvCache(maxLen, compactWindows: true);
+            Full = Model.CreateKvCache(maxLen, compactWindows: false);
+        }
+        public void Dispose() { Compact.Dispose(); Full.Dispose(); Model.Dispose(); _gguf.Dispose(); }
+
+        public double Step(int[] all, int from, int count)
+        {
+            var toks = all.AsSpan(from, count).ToArray(); var pos = Enumerable.Range(from, count).ToArray();
+            ArmCompact?.Invoke();
+            ITensor a0;
+            try { a0 = Model.Forward(toks, pos, 0, Compact); } finally { DisarmCompact?.Invoke(); }
+            using var a = a0;
+            using var b = Model.Forward(toks, pos, 0, Full);
+            var ra = LastRow(a); var rb = LastRow(b); double d = 0;
+            for (int i = 0; i < ra.Length; i++) d = Math.Max(d, Math.Abs(ra[i] - rb[i]));
+            return d;
+        }
+    }
+
+    private RingRig NewRing(int maxLen, int gpuLayers = 2)
+        => new((w, n) => { var l = Load(w, n); return (l.Model, l.Kv, l.Gguf); }, MuseGlimmerGgufTests.BuildWeights(new Cfg()), gpuLayers, maxLen);
+
+    private static double RunDecode(RingRig r, int[] toks)
+    {
+        double worst = r.Step(toks, 0, 40);
+        for (int t = 40; t < toks.Length; t++) worst = Math.Max(worst, r.Step(toks, t, 1));
+        return worst;
+    }
+
+    [SkippableFact]
+    public void Ring_DecodeAcrossWraps_CompactEqualsFull_OnBothHalves()
+    {
+        Skip.IfNot(CudaPresent(), "No CUDA GPU available");
+        var toks = Tokens(420);
+        using var r = NewRing(448);
+        double worst = RunDecode(r, toks);
+        _out.WriteLine($"worst |compact - full| = {worst:E3}; GPU bases {r.Compact.GpuCache.BaseOf(0)},{r.Compact.GpuCache.BaseOf(1)}; CPU base {((IWindowedKvCache)r.Compact.CpuCache).RowBaseOf(0)}");
+        Assert.True(r.Compact.GpuCache.BaseOf(0) > 2 * 134, "the GPU ring must have wrapped past 2x capacity");
+        Assert.True(((IWindowedKvCache)r.Compact.CpuCache).RowBaseOf(0) > 2 * 134, "the CPU ring must have wrapped past 2x capacity");
+        Assert.True(worst < RingBand, $"{worst:E3}");
+    }
+
+    [SkippableFact]
+    public void Ring_OversizedChunk_ThenDecode_CompactEqualsFull()
+    {
+        Skip.IfNot(CudaPresent(), "No CUDA GPU available");
+        var toks = Tokens(420);
+        using var r = NewRing(448);
+        double worst = r.Step(toks, 0, 300);
+        for (int t = 300; t < 420; t++) worst = Math.Max(worst, r.Step(toks, t, 1));
+        Assert.True(worst < RingBand, $"{worst:E3}");
+    }
+
+    [SkippableFact] public void Ring_Mutant_GpuRowBaseNotApplied_Dies() => AssertRingDies(r => { r.ArmCompact = () => HybridTransformerModel.MuseHybridRowBaseMutant = true; r.DisarmCompact = () => HybridTransformerModel.MuseHybridRowBaseMutant = false; });
+    [SkippableFact] public void Ring_Mutant_CpuRowBaseNotApplied_Dies() => AssertRingDies(r => { r.ArmCompact = () => DotLLM.Cpu.Kernels.Attention.TestIgnoreRowBaseForTests(true); r.DisarmCompact = () => DotLLM.Cpu.Kernels.Attention.TestIgnoreRowBaseForTests(false); });
+
+    private void AssertRingDies(Action<RingRig> arm)
+    {
+        Skip.IfNot(CudaPresent(), "No CUDA GPU available");
+        var toks = Tokens(420);
+        try
+        {
+            using var r = NewRing(448);
+            arm(r);
+            double worst = RunDecode(r, toks);
+            _out.WriteLine($"mutated worst |compact - full| = {worst:E3}");
+            Assert.True(worst > RingSeparation, $"mutant is not observable: {worst:E3}");
+        }
+        finally { Reset(); DotLLM.Cpu.Kernels.Attention.TestIgnoreRowBaseForTests(false); }
     }
 }

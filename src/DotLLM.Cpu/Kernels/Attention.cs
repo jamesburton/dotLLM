@@ -18,6 +18,10 @@ namespace DotLLM.Cpu.Kernels;
 /// </summary>
 public static class Attention
 {
+    /// <summary>Test-only mutant (#2428): the quantized-cache attention ignores the compact-window row base.</summary>
+    internal static bool TestIgnoreRowBase;
+    internal static void TestIgnoreRowBaseForTests(bool on) => TestIgnoreRowBase = on;
+
     /// <summary>Stackalloc threshold in bytes. Above this, use ArrayPool.</summary>
     private const int StackAllocThreshold = 8192;
 
@@ -1812,7 +1816,7 @@ public static class Attention
         int quantLen = kvCache.QuantizedLength;
         int windowLen = kvCache.WindowLength;
         // Compact sliding-window layer (#1169): row 0 holds position rowBase. Masks are relative, so shift both.
-        int rowBase = (kvCache as IWindowedKvCache)?.RowBaseOf(layerIndex) ?? 0;
+        int rowBase = TestIgnoreRowBase ? 0 : (kvCache as IWindowedKvCache)?.RowBaseOf(layerIndex) ?? 0;   // TestIgnoreRowBase: test-only mutant (#2428)
         quantLen -= rowBase;
         positionOffset -= rowBase;
 
