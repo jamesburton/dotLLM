@@ -196,10 +196,12 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         {
             // BF16 (floor 1e-2): the layer-0 sink and router and the layer-1 q / k / k_conv deltas move their layer by under 3x the floor (measured 0.009-0.024), and the layer-1 v
             // delta sits on a top-k near tie that BF16 rounding flips (selections differ): those run on F16 only.
+            // #2412: so does the layer-1 v_conv_proj delta (measured with the flip diagnostic on this fixture: BF16 keeps token 5 of slot 1 and token 8 of slot 2 on the BASE selection while the merged model's
+            // exact weights cross the tie; F16 and F32 show 0 hook-vs-merged flips), so BF16 has no layer-1 case here and F16 / F32 carry it.
             bool bf = act == Inkling2ActFormat.Bf16;
             foreach (var c in SiteLayerCases())
                 if ((int)c[0] == 0 && !(bf && (string)c[1] is "attn_sink_proj" or "mlp.gate")) yield return [c[0], c[1], act];
-            foreach (string s in bf ? new[] { "v_conv_proj" } : new[] { "q_proj", "k_proj", "v_proj", "k_conv_proj", "v_conv_proj" }) yield return [1, s, act];
+            foreach (string s in bf ? Array.Empty<string>() : new[] { "q_proj", "k_proj", "v_proj", "k_conv_proj", "v_conv_proj" }) yield return [1, s, act];
             foreach (string s in new[] { "experts:gate_proj", "experts:up_proj", "experts:down_proj", "mlp.gate", "controllers:*" }) yield return [3, s, act];
         }
     }
@@ -318,35 +320,6 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         => site.StartsWith("experts:", StringComparison.Ordinal) ? fx.BuildGridAdapter($"{layer}-{site}", SitesOf(layer, site), 5, gain: 3)
         : site.StartsWith("controllers:", StringComparison.Ordinal) ? fx.BuildGridAdapter($"{layer}-{site}", SitesOf(layer, site), 5, gain: 10)
         : fx.BuildGridAdapter($"{layer}-{site}", SitesOf(layer, site), 16, nnzPerRow: 7, gain: 10);
-
-    /// <summary>DIAGNOSTIC (#2412, remove before merge): which tokens' top-k selections differ between the hook and the merged model at layer 1 under BF16 / F16 / F32, and how many.</summary>
-    [SkippableTheory]
-    [InlineData(Inkling2ActFormat.Bf16)]
-    [InlineData(Inkling2ActFormat.F16)]
-    [InlineData(Inkling2ActFormat.F32)]
-    public void PROBE_Layer1_VConv_SelectionFlips(Inkling2ActFormat act)
-    {
-        var fx = Fx();
-        using var adapter = SiteAdapter(fx, 1, "v_conv_proj");
-        var opt = Opt(act, 128);
-        var m = Vk(fx, opt);
-        Traced b = VkTraced(m, null), h = VkTraced(m, adapter);
-        var mfx = FxLike(fx); mfx.Merge(adapter);
-        Traced o = VkTraced(Vk(mfx, opt), null);
-        int K = Inkling2LoraFixture.TopK;
-        foreach (int slot in new[] { 0, 1, 2 })
-        {
-            if (!h.Sel.ContainsKey(slot)) continue;
-            int tokens = h.Sel[slot].Count / K, flips = 0, baseVsMerged = 0; var which = new List<string>();
-            for (int t = 0; t < tokens; t++)
-            {
-                var hs = h.Sel[slot].GetRange(t * K, K).Order().ToArray(); var os = o.Sel[slot].GetRange(t * K, K).Order().ToArray(); var bs = b.Sel[slot].GetRange(t * K, K).Order().ToArray();
-                if (!hs.SequenceEqual(os)) { flips++; which.Add($"t{t}:hook[{string.Join(',', hs)}] merged[{string.Join(',', os)}] base[{string.Join(',', bs)}]"); }
-                if (!bs.SequenceEqual(os)) baseVsMerged++;
-            }
-            _output.WriteLine($"PROBE {act} slot {slot}: {flips}/{tokens} tokens hook!=merged, {baseVsMerged} base!=merged; {string.Join(" | ", which.Take(6))}");
-        }
-    }
 
     /// <summary>One site (an expert kind = every expert of the layer; a controller kind = its down / gain / forget) on one layer, alone: hook == merged at that layer's output.</summary>
     [SkippableTheory]
