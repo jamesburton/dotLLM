@@ -704,7 +704,15 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// Diffusion (non-causal) models are one bidirectional pass and cannot be tiled: 0.
     /// </remarks>
     public int PreferredPrefillChunkTokens
-        => Config.DiffusionConfig is not null ? 0 : _prefillChunkTokens ??= VulkanPrefillChunk.Resolve(_device);
+    {
+        get
+        {
+            if (Config.DiffusionConfig is not null) return 0;
+            int chunk = _prefillChunkTokens ??= VulkanPrefillChunk.Resolve(_device);
+            int hard = MaxPrefillForwardTokens;   // in-place TurboQuant KV bounds a forward (#1892)
+            return hard > 0 ? (chunk > 0 ? Math.Min(chunk, hard) : hard) : chunk;
+        }
+    }
     private int? _prefillChunkTokens;
 
     // Prefill host-synced submit splitting (#1760). 0 (default) = the whole prefill forward is ONE command buffer.
@@ -1288,14 +1296,11 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// <remarks>
     /// With in-place TurboQuant KV active (issue #1892) a forward is bounded by <see cref="MaxTurboQuantRowsPerForward"/> rows, so the
     /// model asks the engine to prefill in chunks of at most that many: a long prompt is chunked instead of reaching the guard in
-    /// <c>Forward</c>. 0 (one pass) otherwise. It is also the HARD limit <see cref="MaxPrefillForwardTokens"/>, which the engine
+    /// <c>Forward</c>. 0 (no hard limit) otherwise. This is the HARD limit; <see cref="PreferredPrefillChunkTokens"/> (the default chunk, #1723) never exceeds it. The engine
     /// applies to an explicit chunk size and to the scheduler.
     /// </remarks>
-    public int PreferredPrefillChunkTokens =>
+    public int MaxPrefillForwardTokens =>
         DefaultKvStorage == VulkanKvStorage.Tq ? MaxTurboQuantRowsPerForward(Config.NumAttentionHeads, Config.NumKvHeads) : 0;
-
-    /// <inheritdoc/>
-    public int MaxPrefillForwardTokens => PreferredPrefillChunkTokens;
 
     /// <summary>Head vectors (rows x KV heads) one forward may write to a TurboQuant cache: the guaranteed <c>maxComputeWorkGroupCount</c> per dimension.</summary>
     internal const int MaxTurboQuantVectorsPerForward = 65535;
