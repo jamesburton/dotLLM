@@ -566,6 +566,8 @@ public sealed unsafe partial class CudaKernels : IDisposable
     private readonly nint _sigmoidF32Func;
     private readonly nint _siluF32Func;
     private readonly nint _sigmoidMulF32Func;
+    private readonly CudaModule? _museGlimmerModule;      // #2411: muse_glimmer.ptx (gated-attention output gate)
+    private readonly nint _sigmoidGateMulF16Func;
     private readonly nint _deinterleaveQGateF32Func;
     private readonly nint _deinterleaveGdnQkvF32Func;
     private readonly nint _dequantQ6_KF32Func;
@@ -1558,6 +1560,15 @@ public sealed unsafe partial class CudaKernels : IDisposable
             _deinterleaveGdnQkvF32Func = _elementwiseF32Module.TryGetFunction("deinterleave_gdn_qkv_f32");
         }
 
+        // Muse Glimmer (#2411): F16 sigmoid(gate) * attention-output kernel. Optional so a stale PTX directory still loads;
+        // HasMuseGlimmerKernels gates the forward.
+        string museGlimmerPath = Path.Combine(ptxDir, "muse_glimmer.ptx");
+        if (File.Exists(museGlimmerPath))
+        {
+            _museGlimmerModule = CudaModule.LoadFromFile(museGlimmerPath);
+            _sigmoidGateMulF16Func = _museGlimmerModule.TryGetFunction("sigmoid_gate_mul_f16");
+        }
+
         // Gemma-4 (DiffusionGemma AR) F32 helper kernels — optional PTX. Absent on
         // stale builds until native/build.{sh,ps1} regenerates it (no nvcc here on
         // the AMD dev box; regenerated on the CUDA box). HasGemma4Kernels gates the
@@ -2110,6 +2121,24 @@ public sealed unsafe partial class CudaKernels : IDisposable
     /// </summary>
     public bool HasElementwiseF32 =>
         _sigmoidF32Func != 0 && _siluF32Func != 0 && _sigmoidMulF32Func != 0;
+
+    /// <summary>True when muse_glimmer.ptx (the F16 gated-attention output gate, #2411) is loaded.</summary>
+    public bool HasMuseGlimmerKernels => _sigmoidGateMulF16Func != 0;
+
+    /// <summary>
+    /// Muse Glimmer gated attention (#2411): <c>a[i] = a[i] * sigmoid(g[i])</c> in place over <paramref name="n"/> F16 elements
+    /// (<paramref name="a"/> the attention output, <paramref name="g"/> the <c>attn_gate</c> projection of the normed block input).
+    /// </summary>
+    public void LaunchSigmoidGateMulF16(nint a, nint g, int n, nint stream)
+    {
+        if (n <= 0) return;
+        nint aArg = a, gArg = g;
+        int nArg = n;
+        void** args = stackalloc void*[] {&aArg, &gArg, &nArg};
+        CudaDriverApi.cuLaunchKernel(_sigmoidGateMulF16Func,
+                (uint)((n + 255) / 256), 1, 1, 256, 1, 1,
+                0, stream, (nint)args, 0).ThrowOnError();
+    }
 
     /// <summary>
     /// True when the gather-kernel de-interleave replacements for the hybrid-model decode
@@ -9383,6 +9412,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
         _groupRmsNormF32Module?.Dispose();
         _reluSquaredInplaceF32Module?.Dispose();
         _elementwiseF32Module?.Dispose();
+        _museGlimmerModule?.Dispose();
         _gemma4F32Module?.Dispose();
     }
 }

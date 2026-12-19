@@ -24,7 +24,7 @@ public sealed class MuseGlimmerGgufTests : IDisposable
     public void Dispose() { try { Directory.Delete(_scratch, recursive: true); } catch { /* best-effort */ } }
 
     // 3 sliding : 1 global, window 4, prompt 12 tokens: the window cuts keys on the sliding layers; the global layer sees all 12.
-    private sealed record Cfg
+    internal sealed record Cfg
     {
         public int Layers = 4, Hidden = 64, Heads = 4, KvHeads = 2, HeadDim = 16, Ffn = 96, Vocab = 96, Window = 4;
         public float RopeBase = 10000f, NormEps = 1e-5f, LogitScale = 3.0f, Softcap = 5.0f;
@@ -33,19 +33,19 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         public uint Seed = 0x6d757365;
     }
 
-    private sealed class Layer
+    internal sealed class Layer
     {
         public required float[] AttnNorm, Q, K, V, Gate, O, QNorm, KNorm, PostAttnNorm, FfnNorm, FfnGate, FfnUp, FfnDown, PostFfnNorm;
     }
 
-    private sealed class W
+    internal sealed class W
     {
         public required Cfg C;
         public required float[] Embd, OutNorm, Output;
         public required Layer[] Layers;
     }
 
-    private static W BuildWeights(Cfg c)
+    internal static W BuildWeights(Cfg c)
     {
         var rng = new SyntheticGemma4Gguf.Xorshift(c.Seed);
         float[] Mat(long n, float s) { var f = new float[n]; for (long i = 0; i < n; i++) f[i] = rng.NextSigned(s); return f; }
@@ -65,7 +65,7 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         return new W { C = c, Embd = Mat((long)c.Vocab * c.Hidden, 0.5f), OutNorm = Norm(c.Hidden), Output = Mat((long)c.Vocab * c.Hidden, 0.5f), Layers = layers };
     }
 
-    private static byte[] Serialize(W wts)
+    internal static byte[] Serialize(W wts)
     {
         var c = wts.C;
         const string arch = "muse-glimmer";
@@ -125,7 +125,7 @@ public sealed class MuseGlimmerGgufTests : IDisposable
     }
 
     /// <summary>One knob per semantic; the default instance is llama.cpp's behaviour.</summary>
-    private sealed record Ref
+    internal sealed record Ref
     {
         public bool Gate = true;
         public bool RopeOnGlobal = false;          // llama.cpp: global layers are NoPE
@@ -136,7 +136,7 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         public bool Softcap = true;
     }
 
-    private static double[] Forward(W wts, int[] toks, Ref r)
+    internal static double[] Forward(W wts, int[] toks, Ref r)
     {
         var c = wts.C; int H = c.Hidden, hd = c.HeadDim, nh = c.Heads, nkv = c.KvHeads, T = toks.Length, group = nh / nkv;
         int window = r.Window ?? c.Window;
@@ -223,7 +223,7 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         return logits;
     }
 
-    private static readonly int[] Prompt = [1, 17, 5, 44, 9, 71, 30, 8, 55, 12, 63, 21];
+    internal static readonly int[] Prompt = [1, 17, 5, 44, 9, 71, 30, 8, 55, 12, 63, 21];
 
     private static unsafe float[] LastRow(ITensor logits)
     {
@@ -244,7 +244,7 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         }
     }
 
-    private static double MaxAbsDiff(float[] a, double[] b) { double m = 0; for (int i = 0; i < a.Length; i++) m = Math.Max(m, Math.Abs(a[i] - b[i])); return m; }
+    internal static double MaxAbsDiff(float[] a, double[] b) { double m = 0; for (int i = 0; i < a.Length; i++) m = Math.Max(m, Math.Abs(a[i] - b[i])); return m; }
 
     private const double Tol = 2e-3;       // parity tolerance (F32 model vs double reference)
     private const double Separation = 5e-2; // an ablated reference must be at least this far from the real model
