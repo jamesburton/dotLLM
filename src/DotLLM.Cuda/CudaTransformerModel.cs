@@ -5448,6 +5448,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             return;
         if (!_cudaLora.TryGet(layer, proj, out nint aF16, out nint bF16, out int inputDim, out int outputDim, out int rank, out float scale))
             return;
+        if (scale == 0f) return;   // a site at scale 0 keeps the base output bit-identical on every route (cuBLAS alpha 0 would still turn -0 into +0 and 0 * NaN into NaN, #2422)
 
         // No rank cap (#2143): LoraTmp was grown to this adapter's rank when it was staged (EnsureLoraRank).
 

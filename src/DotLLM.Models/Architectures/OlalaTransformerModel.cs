@@ -338,6 +338,11 @@ public sealed unsafe partial class OlalaTransformerModel : IModel
         }
     }
 
+    /// <summary>Test seam (#2422): a test that injects NaN on purpose (a control that proves its poison is observable) turns the Debug-only unit-norm assert off for the current thread.</summary>
+    [ThreadStatic] private static bool s_unitNormAssertOff;
+
+    internal static bool UnitNormAssertOff { get => s_unitNormAssertOff; set => s_unitNormAssertOff = value; }
+
     /// <summary>
     /// The embeddings are unit vectors and each geodesic update is a rotation (norm-preserving up to the 1e-6 clamp), so the residual
     /// stays at norm 1 after every block; a deviation means a geodesic / embedding bug without needing an oracle. Debug builds only.
@@ -345,6 +350,7 @@ public sealed unsafe partial class OlalaTransformerModel : IModel
     [Conditional("DEBUG")]
     private static void AssertUnitNorm(float[] res, int T, int H, int layer)
     {
+        if (s_unitNormAssertOff) return;
         for (int t = 0; t < T; t++)
         {
             double ss = 0;
