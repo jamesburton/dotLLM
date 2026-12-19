@@ -36,7 +36,8 @@ public sealed unsafe class NemotronHDoraPrecisionRealModelTests
         int[] prompt = ids.Take(512).ToArray();
         int[] pos = Enumerable.Range(0, 512).ToArray();
 
-        foreach (var (label, lo, hi) in new[] { ("near-1 (0.98..1.02 x norm)", 0.98, 1.02), ("trained-like (0.8..1.25 x norm)", 0.8, 1.25) })
+        string only = Environment.GetEnvironmentVariable("DOTLLM_DORA_SCENARIO") ?? "";   // "near" or "trained" runs one scenario (each takes ~10 min on CPU)
+        foreach (var (label, lo, hi) in new[] { ("near-1 (0.98..1.02 x norm)", 0.98, 1.02), ("trained-like (0.8..1.25 x norm)", 0.8, 1.25) }.Where(s => only == "" || s.Item1.StartsWith(only, StringComparison.Ordinal)))
         {
             using var ad = Build(model, vocab, hidden, lo, hi);
             using (((IModel)model).Forward(prompt.Take(4).ToArray(), pos.Take(4).ToArray(), -1, null, ad)) { }   // admission + g build
@@ -49,7 +50,7 @@ public sealed unsafe class NemotronHDoraPrecisionRealModelTests
 
             double maxRel(float[] g, Func<float, float> round) => g.Max(v => Math.Abs(round(v) - v) / Math.Abs(v));
             Func<float, float> f16 = v => (float)(Half)v, f16m1 = v => 1f + (float)(Half)(v - 1f);
-            _out.WriteLine($"[{label}] g range emb {exEmb.Min():F3}..{exEmb.Max():F3}, head {exHead.Min():F3}..{exHead.Max():F3}; max rel rounding: F16 {Math.Max(maxRel(exEmb, f16), maxRel(exHead, f16)):E2}, 1+F16(g-1) {Math.Max(maxRel(exEmb, f16m1), maxRel(exHead, f16m1)):E2}");
+            Log($"[{label}] g range emb {exEmb.Min():F3}..{exEmb.Max():F3}, head {exHead.Min():F3}..{exHead.Max():F3}; max rel rounding: F16 {Math.Max(maxRel(exEmb, f16), maxRel(exHead, f16)):E2}, 1+F16(g-1) {Math.Max(maxRel(exEmb, f16m1), maxRel(exHead, f16m1)):E2}");
 
             float[] RunWith(Dictionary<nint, float[]>? ov)
             {
@@ -72,11 +73,13 @@ public sealed unsafe class NemotronHDoraPrecisionRealModelTests
             var (klF16, idF16, mdF16) = Compare(exact, prod, vocab);
             var (klM1, idM1, mdM1) = Compare(exact, m1, vocab);
             var (klPl, idPl, _) = Compare(exact, plain, vocab);
-            _out.WriteLine($"[{label}] KL(exact||F16 g) mean {klF16:E2}, greedy identity {idF16:P2}, max|dlogit| {mdF16:E2}");
-            _out.WriteLine($"[{label}] KL(exact||1+F16(g-1)) mean {klM1:E2}, greedy identity {idM1:P2}, max|dlogit| {mdM1:E2}");
-            _out.WriteLine($"[{label}] control: KL(exact DoRA||no adapter) mean {klPl:E2}, greedy identity {idPl:P2} (the effect the rounding is judged against)");
+            Log($"[{label}] KL(exact||F16 g) mean {klF16:E2}, greedy identity {idF16:P2}, max|dlogit| {mdF16:E2}");
+            Log($"[{label}] KL(exact||1+F16(g-1)) mean {klM1:E2}, greedy identity {idM1:P2}, max|dlogit| {mdM1:E2}");
+            Log($"[{label}] control: KL(exact DoRA||no adapter) mean {klPl:E2}, greedy identity {idPl:P2} (the effect the rounding is judged against)");
         }
     }
+
+    private void Log(string s) { _out.WriteLine(s); Console.Error.WriteLine(s); Console.Error.Flush(); }   // stderr: visible while the (long) run is still going
 
     private static (double Kl, double Identity, double MaxDiff) Compare(float[] refLogits, float[] other, int vocab)
     {
