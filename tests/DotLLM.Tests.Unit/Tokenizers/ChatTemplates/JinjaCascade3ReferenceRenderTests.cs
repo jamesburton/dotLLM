@@ -3,6 +3,7 @@ using DotLLM.Models.Gguf;
 using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Tokenizers;
 using DotLLM.Tokenizers.ChatTemplates;
+using DotLLM.Tokenizers.Reasoning;
 using DotLLM.Tokenizers.ToolCallParsers;
 using Xunit;
 using Architecture = DotLLM.Core.Configuration.Architecture;
@@ -119,6 +120,34 @@ public class JinjaCascade3ReferenceRenderTests
             using var got = JsonDocument.Parse(parsed[i].Arguments);
             Assert.True(JsonEquals(want.RootElement, got.RootElement), $"call {i}: wanted {original[i].Arguments}, parser gave {parsed[i].Arguments}");
         }
+    }
+
+    /// <summary>
+    /// Thinking is on by default: the generation prompt ends in an open <c>&lt;think&gt;</c>, so the server's splitter starts in reasoning; with
+    /// <c>enable_thinking=false</c> the prompt ends in <c>&lt;think&gt;&lt;/think&gt;</c> and the output is all content. A tool call that follows the
+    /// reasoning lands in content and parses.
+    /// </summary>
+    [Theory]
+    [InlineData("user_default", true)]
+    [InlineData("user_thinking_explicit_on", true)]
+    [InlineData("user_thinking_off", false)]
+    [InlineData("tool_call_single_result_gen", true)]
+    [InlineData("tools_thinking_off", false)]
+    public void ReasoningSplit_FollowsTheGenerationPrompt(string caseName, bool opensThinking)
+    {
+        string prompt = Case(caseName).GetProperty("expected").GetString()!;
+        Assert.Equal(opensThinking, ReasoningFormats.PromptOpensThinking(prompt));
+        Assert.Equal(ReasoningMarkup.Think, ReasoningMarkups.Detect(ReferenceRenderCases.Fixture(Template)));
+
+        const string call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+        string output = (opensThinking ? "need the weather</think>\n\n" : "") + "Checking.\n" + call;
+        var (reasoning, content, _) = ReasoningSplitter.Split(output, startInReasoning: opensThinking);
+        Assert.Equal(opensThinking ? "need the weather" : "", reasoning);
+        Assert.StartsWith("Checking.", content, StringComparison.Ordinal);
+        var parsed = ToolCallParserFactory.Create(Architecture.NemotronHMoe, ReferenceRenderCases.Fixture(Template)).TryParse(content);
+        var one = Assert.Single(parsed!);
+        Assert.Equal("get_weather", one.FunctionName);
+        Assert.Contains("Paris", one.Arguments, StringComparison.Ordinal);
     }
 
     private static bool JsonEquals(JsonElement a, JsonElement b)
