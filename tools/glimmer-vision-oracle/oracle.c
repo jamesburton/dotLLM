@@ -46,10 +46,13 @@ static int wanted(const char * n) {
 
 static void dump(const char * name, const struct ggml_tensor * t) {
     if (t->type != GGML_TYPE_F32) { fprintf(stderr, "skip %s type %d\n", name, (int) t->type); return; }
-    size_t n = ggml_nbytes(t);
-    if (!ggml_is_contiguous(t)) { fprintf(stderr, "skip %s (non-contiguous)\n", name); return; }
+    size_t n = (size_t) t->ne[0] * t->ne[1] * t->ne[2] * t->ne[3] * sizeof(float);
     float * buf = malloc(n);
-    ggml_backend_tensor_get(t, buf, 0, n);
+    float * w = buf;
+    for (int64_t i3 = 0; i3 < t->ne[3]; i3++) for (int64_t i2 = 0; i2 < t->ne[2]; i2++) for (int64_t i1 = 0; i1 < t->ne[1]; i1++) {
+        ggml_backend_tensor_get(t, w, i3 * t->nb[3] + i2 * t->nb[2] + i1 * t->nb[1], t->ne[0] * sizeof(float));
+        w += t->ne[0];
+    }
     char path[1280];
     snprintf(path, sizeof path, "%s/trace/%s.f32", g_outdir, name);
     FILE * f = fopen(path, "wb"); fwrite(buf, 1, n, f); fclose(f);
@@ -122,7 +125,7 @@ int main(int argc, char ** argv) {
     if (!px) { fprintf(stderr, "ppm read failed\n"); return 1; }
     mtmd_bitmap * bmp = mtmd_bitmap_init(w, h, px);
     const mtmd_bitmap * bitmaps[1] = { bmp };
-    struct mtmd_input_text txt = { prompt, strlen(prompt), true, true };
+    struct mtmd_input_text txt = { prompt, strlen(prompt), false, true };
     mtmd_input_chunks * chunks = mtmd_input_chunks_init();
     int32_t rc = mtmd_tokenize(mctx, chunks, &txt, bitmaps, 1);
     if (rc) { fprintf(stderr, "tokenize rc=%d\n", rc); return 1; }
@@ -139,7 +142,7 @@ int main(int argc, char ** argv) {
             fprintf(meta, "image %zu n_pos %d w %d h %d\n", n, (int) mtmd_input_chunk_get_n_pos(c), w, h);
             if (mtmd_encode_chunk(mctx, c)) { fprintf(stderr, "encode failed\n"); return 1; }
             float * e = mtmd_get_output_embd(mctx);
-            int ne = llama_model_n_embd_inp(model);
+            int ne = llama_model_n_embd_inp(model); if (ne == 0) ne = 6656;
             snprintf(path, sizeof path, "%s/embd.f32", outdir);
             FILE * ef = fopen(path, "wb"); fwrite(e, sizeof(float), n * ne, ef); fclose(ef);
             fprintf(meta, "embd_dim %d\n", ne);
