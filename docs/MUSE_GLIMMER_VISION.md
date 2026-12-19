@@ -107,7 +107,7 @@ Oracle tool: `tools/glimmer-vision-oracle` (C against mtmd; images from `gen_ima
 - **Per-block attribution** (`PerBlock_ErrorOnOracleInput_IsFlat`): each block N run on llama.cpp's own input adds 1.5e-5..2.4e-4 (window and global alike; worst window 2.2e-4, worst global 2.4e-4, all four images,
   blocks 24-49 included, peaking at blocks 30-32 and 48). No block or block type stands out, so the late-layer gap is amplified rounding, not a bug.
 - **Noise floor, llama.cpp's own** (one source byte +1, encode-only oracle): projected relL2 3.0e-2 (gradient), 1.95e-1 (shapes), 1.09e-1 (text), 2.96e-1 (bands); ours under the same change: 4.2e-2 / 1.7e-1 / 7.0e-2 / 2.0e-1.
-  Our gap to llama.cpp (3.9e-2 / 2.9e-1 / 1.05e-1 / 1.9e-1) sits inside the range two correct engines scatter by.
+  Our gap to llama.cpp (3.9e-2 / 2.9e-1 / 1.05e-1 / 1.9e-1) is within about 1.5x of llama.cpp's own floor on every image (shapes: 2.9e-1 against 1.95e-1, about 1.5x, i.e. above it). The per-block run above is the evidence that carries the conclusion: no block adds more than rounding noise.
 - **Position-table borders**: HF resamples the 32x32 table with `grid_sample(align_corners=False, padding_mode="zeros")`, llama.cpp clamps. Reproduced in numpy from transformers' `vision_utils`
   (`tools/glimmer-vision-oracle/hf_posemb.py`; our code matches it to 1e-6). They differ only on border patches when the grid is larger than 32 on an axis (edge taps get weight 0.75 vs 1.0, corners 0.56):
   position-embedding relL2 3.3e-2..4.7e-2 overall, up to 29% on a border patch; projected output 2.7e-1..4.8e-1 between the two; text: first-position KL vs llama.cpp 1.7e-7/1.1e-7 (shapes), 3.0e-7/4.9e-7 (text),
