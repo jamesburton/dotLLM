@@ -344,6 +344,57 @@ public sealed unsafe class CudaQwen4ExpLoraTests : IDisposable
         return r2;
     }
 
+    /// <summary>
+    /// #2292: with an adapter on routed experts the MoE body takes the per-expert loop, whose multi-row Q4_K projections used to widen the expert to F32
+    /// (rule 2). They now read the blocks in place. Resident kq256 (Q4_K experts), 24-row prefill: MMQ arm vs widen arm (<see cref="CudaKernels.DisableMoeMmq"/>),
+    /// both against the CPU oracle with the same adapter; the path counters prove each arm; a decode mutant must move the logits far more.
+    /// </summary>
+    [SkippableFact]
+    public void ExpertLora_PerExpertLoop_ReadsTheBlocksInPlace()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        string path = Path.Combine(_dir, "kq256.gguf");
+        if (!File.Exists(path)) File.WriteAllBytes(path, CudaQwen4ExpParityTests.Build(4));
+        var (cm, cg, _) = DotLLM.Models.ModelLoader.LoadFromGguf(path);
+        _d.Add(cg); _d.Add(cm);
+        var cpu = (Qwen4ExpTransformerModel)cm;
+        var gpu = Q4eCudaRig.LoadCuda(path, ptx, CudaQwen4ExpPrecision.Reference, out var rg);
+        _d.Add(rg); _d.Add(gpu);
+        gpu.LoraTmpBf16Override = false;
+        var adapter = Adapter("experts-mmq", ExpertOnlySites(cpu.Config, seed: 5), CpuLegAlpha);
+        int T = 24; int[] ids = DotLLM.Tests.Unit.Vulkan.VulkanQwen4ExpParityTests.Ids(T, cpu.Config.VocabSize, seed: 13);
+        float[] cpuAd = CpuRun(cpu, ids, adapter);
+        bool prior = CudaKernels.DisableMoeMmq;
+        try
+        {
+            var s0 = CudaMoeFfn.ProjectionSnapshot();
+            CudaKernels.DisableMoeMmq = false;
+            float[] on = GpuRun(gpu, ids, adapter);
+            var s1 = CudaMoeFfn.ProjectionSnapshot();
+            CudaKernels.DisableMoeMmq = true;
+            float[] off = GpuRun(gpu, ids, adapter);
+            var s2 = CudaMoeFfn.ProjectionSnapshot();
+            CudaKernels.DisableMoeMmq = false;
+            CudaKernels.TestMoeMmqMutant = 1;
+            float[] bad;
+            try { bad = GpuRun(gpu, ids, adapter); }
+            finally { CudaKernels.TestMoeMmqMutant = 0; }
+
+            long onIn = CudaMoeFfn.ProjectionCount(QuantizationType.Q4_K, CudaMoeFfn.ProjectionPath.InPlace, s0) - CudaMoeFfn.ProjectionCount(QuantizationType.Q4_K, CudaMoeFfn.ProjectionPath.InPlace, s1);
+            long onW = CudaMoeFfn.ProjectionCount(QuantizationType.Q4_K, CudaMoeFfn.ProjectionPath.Widen, s0) - CudaMoeFfn.ProjectionCount(QuantizationType.Q4_K, CudaMoeFfn.ProjectionPath.Widen, s1);
+            long offIn = CudaMoeFfn.ProjectionCount(QuantizationType.Q4_K, CudaMoeFfn.ProjectionPath.InPlace, s1) - CudaMoeFfn.ProjectionCount(QuantizationType.Q4_K, CudaMoeFfn.ProjectionPath.InPlace, s2);
+            long offW = CudaMoeFfn.ProjectionCount(QuantizationType.Q4_K, CudaMoeFfn.ProjectionPath.Widen, s1) - CudaMoeFfn.ProjectionCount(QuantizationType.Q4_K, CudaMoeFfn.ProjectionPath.Widen, s2);
+            double onCpu = RelL2(cpuAd, on), offCpu = RelL2(cpuAd, off), onOff = RelL2(off, on), mut = RelL2(off, bad);
+            _out.WriteLine($"EXPERT-PATHS LoRA on arm Q4_K in-place {onIn} widen {onW}; off arm in-place {offIn} widen {offW}");
+            _out.WriteLine($"LoRA experts: relL2 vs CPU oracle MMQ {onCpu:E3}, widen {offCpu:E3}; MMQ vs widen {onOff:E3}; mutant 1 vs widen {mut:E3}");
+            Assert.True(onIn > 0 && onW == 0, $"the adapted MMQ arm ran {onIn} in-place and {onW} widen Q4_K projections");
+            Assert.True(offW > 0 && offIn == 0, $"the adapted widen arm ran {offIn} in-place and {offW} widen Q4_K projections");
+            Assert.True(onCpu < 1.5 * offCpu + 1e-3, $"MMQ is further from the CPU oracle ({onCpu:E3}) than the widen path ({offCpu:E3})");
+            Assert.True(mut > 10 * onOff && mut > 2e-2, $"mutant relL2 {mut:E3} not separated from the on/off difference {onOff:E3}");
+        }
+        finally { CudaKernels.DisableMoeMmq = prior; }
+    }
+
     private static double L2(float[] a) { double s = 0; foreach (float v in a) s += (double)v * v; return Math.Sqrt(s); }
 
     // relL2 of the effect difference: max-abs is dominated by single logits, while a partial failure of the adapter moves every row.

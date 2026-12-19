@@ -1128,6 +1128,8 @@ public sealed unsafe partial class CudaKernels : IDisposable
             }
         }
 
+        LoadMoeMmq(ptxDir);   // #2292: in-place K-quant / IQ4_XS expert prefill GEMM (sm_86+, optional)
+
         _rmsnormFunc = _rmsnormModule.GetFunction("rmsnorm_f16");
         _rmsnormF32Func = _rmsnormF32Module.GetFunction("rmsnorm_f32");
         _quantizedGemvQ8_0F32InFunc = _quantizedGemvF32InModule.GetFunction("quantized_gemv_q8_0_f32in");
@@ -9389,6 +9391,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
         _pq2_0MmqMmaModule?.Dispose();
         _q2_0MmqDp4aModule?.Dispose();
         _q2_0MmqMmaModule?.Dispose();
+        _moeMmqModule?.Dispose();
         _kvWriteModule?.Dispose();
         _fusedRopeKvWriteModule?.Dispose();
         _attentionMlaModule?.Dispose();
