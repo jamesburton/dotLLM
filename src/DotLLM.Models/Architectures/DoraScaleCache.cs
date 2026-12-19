@@ -95,13 +95,15 @@ internal sealed unsafe class DoraScaleCache : IDisposable
     /// <param name="adapter">The adapter being admitted.</param>
     /// <param name="host">Host name for messages.</param>
     /// <param name="resolve">Maps (layer, site) to the base projection, or null when the host has no such projection.</param>
-    public void Ensure(ILoraAdapter adapter, string host, Func<int, string, DoraBaseSite?> resolve)
+    /// <param name="layerSitesOnly">Skip the embed_tokens / lm_head entries (the host computes those two g vectors itself).</param>
+    public void Ensure(ILoraAdapter adapter, string host, Func<int, string, DoraBaseSite?> resolve, bool layerSitesOnly = false)
     {
         if (!adapter.HasDora) return;
         var concrete = LoraAdapter.AsConcrete(adapter)
             ?? throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' is a DoRA adapter of an unknown implementation ({adapter.GetType().Name}); only the loaded {nameof(LoraAdapter)} (optionally scaled) can be admitted by {host}.");
         var entries = adapter.EnumerateWeights()
             ?? throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' is a DoRA adapter that cannot enumerate its tensors; {host} cannot admit it.");
+        if (layerSitesOnly) entries = entries.Where(e => !LoraModelSites.IsModelSiteEntry(e.Layer)).ToList();   // the host builds the embed_tokens / lm_head g itself
         int key = LoraAdapterMath.ScaleKey(adapter);
         lock (_buildLock)
         {

@@ -88,7 +88,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (ReferenceEquals(adapter, _loraValidated)) return;
         if (_loraAdmitted is not null && _loraAdmitted.TryGetValue(adapter, out _)) { _loraValidated = adapter; return; }
         if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(VulkanTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333: embed_tokens / lm_head applied below; a DoRA magnitude on them is refused by site name
-        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanTransformerModel), VulkanModelSiteSupport.BothDora);   // #2171; #2375: layer-site DoRA stays refused, a magnitude on embed_tokens / lm_head is applied (g)
+        if (adapter.HasDora) RequireDoraAcceptable(adapter);   // #2375: dense layer sites apply DoRA (g once per adapter, epilogue after the delta); everything else is refused by name there
         if (_mlaAbsorbed && MlaLoraHeadTmpBf16Override is null) _ = MlaTmpEnvBf16;   // a bad DOTLLM_LORA_TMP fails here (ArgumentException), not mid-forward (#2221)
         if (_weights is null) return;   // not constructed (reflection): class-level capability only
         var layers = _weights.Layers;
@@ -174,7 +174,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// This host's uploader contract (#2215): routed experts packed per (layer, projection) for the packed expert kernel (#2131: <see cref="VulkanLoraAdapter.GetExperts"/> is the
     /// only expert lookup this host makes, so an unpacked contract would stage them where nothing reads them), every other admitted site staged; nothing is applied elsewhere.
     /// </summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanTransformerModel), PackExperts: true, SkipZeroScale: true, ModelSiteDora: true);
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanTransformerModel), PackExperts: true, SkipZeroScale: true, ModelSiteDora: true, LayerSiteDora: true);
 
     /// <summary>This model's contract: <see cref="LoraSiteContract"/> plus its shared-expert count, so a fused plural shared site is split per expert at upload (#2143).</summary>
     private readonly VulkanLoraAdapter.SiteContract _loraSiteContract;
@@ -4682,6 +4682,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         int seqLen = tokenIds.Length;
         if (seqLen == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
         EnsureLoraForwardScratch(vkLora, seqLen);
+        PrepareLayerDora(vkLora);   // #2375: DoRA g of the layer sites, uploaded once per staged adapter
         if (VulkanModelSiteLora.AnyActive(vkLora)) ModelSite.Prepare(vkLora, seqLen);   // #2333: the model sites' own F32 tmp, sized before anything is recorded
         // The LoRA delta kernels' descriptor caches grow without bound within a forward (#2143: chained pools, no mid-forward throw) but never evict, so the sets of a previous adapter are dead weight:
         // switching adapters starts from empty caches.
@@ -4729,6 +4730,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (LoraScale.IsZero(adapter)) return;   // #2131: the forward runs the base path for it; nothing to upload
         var vkLora = _loraCache.GetOrAdd(adapter, ChooseLoraFactorFormat(adapter), _loraSiteContract, keep);   // the forward's own key (#2215, #2159): one upload
         EnsureLoraForwardScratch(vkLora, rows);
+        PrepareLayerDora(vkLora);   // #2375
         if (VulkanModelSiteLora.AnyActive(vkLora)) ModelSite.Prepare(vkLora, rows);   // #2333
     }
 
@@ -9919,7 +9921,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// path needs a separate scale parameter.
     /// </para>
     /// </remarks>
-    private void MaybeApplyLoraDelta(
+    private void MaybeApplyLoraDeltaOnly(
         nint cmdBuf, int layer, string projName,
         VulkanDevice.Buffer x, VulkanDevice.Buffer y,
         int seqLen, int inputDim, int outputDim)
@@ -11733,6 +11735,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _weights.Dispose();
 
         _loraDeltaGemvFused?.Dispose();
+        _doraEpilogue?.Dispose();
+        _doraCache?.Dispose();
         _modelSite?.Dispose();
         DisposeLoraW16Kernels();
         _moeSigmoidGatedAdd?.Dispose();
