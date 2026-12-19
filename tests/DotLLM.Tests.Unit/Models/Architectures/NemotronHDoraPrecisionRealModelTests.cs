@@ -81,6 +81,30 @@ public sealed unsafe class NemotronHDoraPrecisionRealModelTests
 
     private void Log(string s) { _out.WriteLine(s); Console.Error.WriteLine(s); Console.Error.Flush(); }   // stderr: visible while the (long) run is still going
 
+    [SkippableFact]
+    public void Timing_64Tokens_BasePlainLoraDora()
+    {
+        string? path = Environment.GetEnvironmentVariable("DOTLLM_NEMOTRON_H_GGUF");
+        Skip.If(string.IsNullOrWhiteSpace(path) || !File.Exists(path), "Set DOTLLM_NEMOTRON_H_GGUF to a nemotron_h GGUF.");
+        using var gguf = CheckpointGuard.LoadOrSkip(path!, "Nemotron-H GGUF", () => GgufFile.Open(path!));
+        var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        using var model = NemotronHTransformerModel.LoadFromGguf(gguf, config);
+        int[] ids = Enumerable.Range(0, 64).Select(i => 100 + i * 7 % 5000).ToArray(), pos = Enumerable.Range(0, 64).ToArray();
+        using var dora = Build(model, config.VocabSize, config.HiddenSize, 0.9, 1.1);
+        var plain = new LoraAdapter("plain", dora.Rank, dora.Alpha, ["x"]);
+        foreach (var site in new[] { LoraAdapter.EmbedTokensSite, LoraAdapter.LmHeadSite })
+        { var w = dora.GetLayerWeights(LoraAdapter.ModelLayerIndex, site)!.Value; plain.AddLayerWeights(LoraAdapter.ModelLayerIndex, site, w with { MagnitudeHandle = 0 }); }
+        Log($"[timing] threads={Environment.ProcessorCount}, {(typeof(NemotronHDoraPrecisionRealModelTests).Assembly.GetCustomAttributes(typeof(System.Diagnostics.DebuggableAttribute), false).Cast<System.Diagnostics.DebuggableAttribute>().Any(d => d.IsJITOptimizerDisabled) ? "Debug" : "Release")} build");
+        foreach (var (name, ad) in new (string, ILoraAdapter?)[] { ("base", null), ("plain LoRA", plain), ("DoRA (first call: g build)", dora), ("DoRA (warm)", dora), ("base (again)", null), ("plain LoRA (warm)", plain) })
+        {
+            model.ResetSequenceState();
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            using (((IModel)model).Forward(ids, pos, -1, null, ad)) { }
+            double s = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalSeconds;
+            Log($"[timing] {name}: {s:F2} s for 64 tokens = {64 / s:F1} tok/s");
+        }
+    }
+
     private static (double Kl, double Identity, double MaxDiff) Compare(float[] refLogits, float[] other, int vocab)
     {
         int rows = refLogits.Length / vocab; double kl = 0, md = 0; int same = 0;
