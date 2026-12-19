@@ -16,7 +16,7 @@ public abstract class KvQuantSettings : CommandSettings
     /// <summary>KV key storage format.</summary>
     [CommandOption("--kv-quant-k")]
     [Description("KV-cache key storage: f16, q8_0, q4_0, or TurboQuant tq1..tq8 (both sides the same tq format). Synonym of --cache-type-k. For the CUDA hybrid-dense " +
-                 "model (Bonsai-2 / qwen35) overrides DOTLLM_HYBRID_KV; quantized KV needs numKvHeads*headDim % 32 == 0.")]
+                 "model (Bonsai-2 / qwen35) overrides DOTLLM_HYBRID_KV; quantized KV needs numKvHeads*headDim % 32 == 0. The CPU q8_0/q4_0 cache (run, chat, serve, bench, perplexity) also needs head_dim % 32 == 0 and refuses at startup otherwise.")]
     public string? KvQuantK { get; set; }
 
     /// <summary>KV value storage format.</summary>
@@ -71,7 +71,7 @@ internal static class KvStorageCli
         "KV-cache KEY storage: f32, f16, q8_0 or q4_0 (bytes/element 4, 2, 1.0625, 0.5625). Synonym of --kv-quant-k where that exists " +
         "(give only one; conflicting values are an error). Unset: the backend default - F32 in the contiguous CPU cache (run/chat), F16 in GPU caches, " +
         "Q8_0 blocks in the paged CPU cache (pass f16 for BOTH K and V to keep F16 there). On the CUDA hybrid-dense model (Bonsai-2, Qwen3.5/3.6) " +
-        "f32 means 'not given' (DOTLLM_HYBRID_KV applies) and quantized KV needs numKvHeads*headDim % 32 == 0. 'run' and 'bench' warn when the " +
+        "f32 means 'not given' (DOTLLM_HYBRID_KV applies) and quantized KV needs numKvHeads*headDim % 32 == 0. The CPU q8_0/q4_0 cache also needs head_dim % 32 == 0 (one head is read at a time; refused at startup otherwise). 'run' and 'bench' warn when the " +
         "model/backend cannot honour a format. TurboQuant (tq, tq1..tq8; pass the same value for -k and -v) is read in place, as codes plus " +
         "norms with no decoded history, on the CPU, dense CUDA and Vulkan hosts for serve (--no-paged), run, chat and bench, and on Qwen4-35B-A3B (qwen4exp) on CPU, CUDA and Vulkan (opt-in on CPU and CUDA, where F16 stays the default; on an explicit Vulkan device with no flag and no DOTLLM_VK_QWEN4EXP_KV the default is tq8, pass f16 for BOTH K and V for F16; serve needs no --no-paged there); other hybrid, recurrent, MLA and pipeline hosts " +
         "refuse it (#1887). The QJL form (trailing q) runs on the CPU only (#1894). Sizing: docs/CLI.md#kv-cache-sizing.";
@@ -157,6 +157,13 @@ internal static class KvStorageCli
             };
         return DotLLM.Server.Qwen4ExpKv.Refusal(keyText, valueText, cacheWindow, backend, isEdge0, out _);
     }
+
+    /// <summary>
+    /// Whether <c>bench</c> builds the engine's CPU <see cref="DotLLM.Engine.KvCache.QuantizedKvCache"/> itself (#2309): only Qwen4-35B-A3B on the CPU, and only for
+    /// a q8_0 / q4_0 request. Every other model and backend owns its cache (or ignores the flag with a warning).
+    /// </summary>
+    internal static bool UsesEngineQuantizedCache(DotLLM.Core.Configuration.Architecture architecture, string backend, KvCacheConfig kv)
+        => architecture == DotLLM.Core.Configuration.Architecture.Qwen4Exp && backend == "cpu" && kv.IsQuantized;
 
     /// <summary>
     /// The KV configuration of a parsed request, with a TurboQuant side's bit width and QJL flag (#1892): run, chat and bench used to drop

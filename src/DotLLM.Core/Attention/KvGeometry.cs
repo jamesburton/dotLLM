@@ -37,6 +37,31 @@ public readonly struct KvGeometry
     }
 
     /// <summary>
+    /// The geometry of <paramref name="count"/> consecutive layers starting at <paramref name="first"/> (#2428): the GPU head or the CPU tail of a
+    /// split host. Strides and per-slot windows are carried over; layer <c>first</c> becomes slot 0. Not for hybrid-layout (slot-mapped) geometries.
+    /// </summary>
+    /// <param name="first">First layer of the slice.</param>
+    /// <param name="count">Layers in the slice.</param>
+    /// <returns>The sliced geometry.</returns>
+    public KvGeometry Slice(int first, int count)
+    {
+        if (HasLayerSlotMap) throw new System.NotSupportedException("A slot-mapped (hybrid-layout) KV geometry cannot be sliced.");
+        if (first < 0 || count <= 0 || first + count > LayerCount)
+            throw new System.ArgumentOutOfRangeException(nameof(count), $"slice [{first}, {first + count}) is outside {LayerCount} layers.");
+        var strides = new int[count];
+        System.Array.Copy(_kvStridePerLayer, first, strides, 0, count);
+        int[]? windows = null;
+        if (_slidingWindowPerSlot is not null)
+        {
+            windows = new int[count];
+            System.Array.Copy(_slidingWindowPerSlot, first, windows, 0, count);
+        }
+        bool uniform = true;
+        for (int i = 1; i < count; i++) if (strides[i] != strides[0]) { uniform = false; break; }
+        return new KvGeometry(strides, uniform, uniform ? strides[0] : 0, null, windows);
+    }
+
+    /// <summary>
     /// True when at least one slot is a compact sliding-window slot (see <see cref="SlidingWindowOf"/>). Only geometries
     /// built with <c>FromConfig(config, compactSlidingWindows: true)</c> carry windows.
     /// </summary>

@@ -88,6 +88,12 @@ public sealed class CudaMoeLayerWeights
     public nint Router { get; }
 
     /// <summary>
+    /// Storage type of <see cref="Router"/> (#2239 / #1107 rule 1): <see cref="QuantizationType.F32"/> (default) or <see cref="QuantizationType.Q8_0"/>, read in place by
+    /// <c>moe_router_q8_0_f32in</c> (F32 activations, F32 accumulate). Only the hosts that opt in (see <c>MoeRouterNarrowing</c>) upload Q8_0.
+    /// </summary>
+    public QuantizationType RouterQuantType { get; }
+
+    /// <summary>
     /// Per-routed-expert device pointers — length <see cref="NumExperts"/>. Meaning depends on
     /// <see cref="Precision"/>: F32 → row-major F32 <c>gate_proj</c> weight; Quantized → raw GGUF
     /// quant bytes; <see cref="MoePrecision.BitNetI2S"/> → a self-contained per-expert I2_S
@@ -259,7 +265,8 @@ public sealed class CudaMoeLayerWeights
         nint gateExpsBiasF32 = 0,
         nint upExpsBiasF32 = 0,
         nint downExpsBiasF32 = 0,
-        bool useSwiGluOai = false)
+        bool useSwiGluOai = false,
+        QuantizationType routerQuantType = QuantizationType.F32)
     {
         if (numExperts <= 0) throw new ArgumentOutOfRangeException(nameof(numExperts));
         if (numExpertsPerTok <= 0 || numExpertsPerTok > numExperts)
@@ -310,5 +317,6 @@ public sealed class CudaMoeLayerWeights
         UpExpsBiasF32 = upExpsBiasF32;
         DownExpsBiasF32 = downExpsBiasF32;
         UseSwiGluOai = useSwiGluOai;
+        RouterQuantType = routerQuantType;
     }
 }
