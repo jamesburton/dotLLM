@@ -101,7 +101,7 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
         // #1848: admitted against free VRAM before anything is allocated. Under WDDM a cache past dedicated VRAM is not refused by
         // the driver, it lands in shared system memory and every attention read crosses PCIe. The refusal names the remedies; the
         // engine evicts retained prefix entries and retries before it gives up (TextGenerator.AllocateKvCache).
-        CudaAdmission.EnsureFits($"KV cache (f16) for {maxSeqLen} tokens", BytesFor(geometry, maxSeqLen));
+        CudaAdmission.EnsureFits($"KV cache (f16) for {maxSeqLen} tokens", EstimateKv(geometry, maxSeqLen).PeakBytes);   // rings + the compaction staging peak (#2440)
 
         for (int i = 0; i < _numLayers; i++)
         {
@@ -117,14 +117,25 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
     /// <param name="geometry">Per-layer KV row widths.</param>
     /// <param name="maxSeqLen">Positions.</param>
     /// <returns>Bytes.</returns>
-    internal static long BytesFor(KvGeometry geometry, int maxSeqLen)
-    {
-        long bytes = 0;
-        var rows = geometry.HasSlidingWindows ? new SlidingWindowRows(geometry, maxSeqLen) : null;
-        for (int i = 0; i < geometry.LayerCount; i++)
-            bytes += 2L * (rows?.CapacityOf(i) ?? maxSeqLen) * geometry.KvStrideOf(i) * sizeof(ushort);
-        return bytes;
-    }
+    internal static long BytesFor(KvGeometry geometry, int maxSeqLen) => EstimateKv(geometry, maxSeqLen).SteadyBytes;
+
+    /// <summary>
+    /// The shared KV estimate (#2440) of an F16 cache: rings for windowed layers, and the staging buffer an overlapping compaction allocates
+    /// for a moment (<see cref="KvMoveScratch.Transient"/>) plus the old and new buffer a regrow holds together, in <see cref="KvEstimate.PeakBytes"/>.
+    /// </summary>
+    /// <param name="geometry">Per-layer geometry (compact windows when the cache will be).</param>
+    /// <param name="maxSeqLen">Positions.</param>
+    /// <param name="appendRows">Largest append (the prefill chunk); 0 charges no regrow.</param>
+    /// <returns>The estimate.</returns>
+    internal static KvEstimate EstimateKv(KvGeometry geometry, int maxSeqLen, int appendRows = 0)
+        => KvMemoryEstimate.Estimate(geometry, maxSeqLen, KvLayouts.Dense(geometry, sizeof(ushort)), KvMoveScratch.Transient, appendRows: appendRows);
+
+    /// <summary><see cref="EstimateKv"/> as <c>fixed + perToken x context</c> for the dense context fit.</summary>
+    /// <param name="geometry">Per-layer geometry (compact windows when the cache will be).</param>
+    /// <param name="appendRows">Largest append.</param>
+    /// <returns>The linear model.</returns>
+    internal static KvLinearEstimate LinearKv(KvGeometry geometry, int appendRows = 0)
+        => KvMemoryEstimate.Linear(geometry, KvLayouts.Dense(geometry, sizeof(ushort)), KvMoveScratch.Transient, appendRows: appendRows);
 
     /// <summary>Test-only mutant: the compaction copies one row too few (drops the newest kept row).</summary>
     internal static bool CompactCopyMutant;

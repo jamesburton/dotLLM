@@ -1291,9 +1291,13 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             else if (kvConfig.IsQuantized)
                 kvCacheBytes = ComputeQuantizedKvBytes(config, cacheSize, kvConfig);
             else
-                kvCacheBytes = (long)DotLLM.Core.Attention.KvGeometry.SlotCount(config) * 2 * cacheSize
-                    * config.NumKvHeads * config.HeadDim
-                    * (model is DotLLM.Cuda.CudaTransformerModel ? sizeof(ushort) : sizeof(float));
+            {
+                // Fallback when the cache reported no bytes: the shared estimate, rings included (#2440), not slots x context x row.
+                var geom = DotLLM.Core.Attention.KvGeometry.FromConfig(config, model.SupportsCompactSlidingKv);
+                int elem = model is DotLLM.Cuda.CudaTransformerModel ? sizeof(ushort) : sizeof(float);
+                kvCacheBytes = DotLLM.Core.Attention.KvMemoryEstimate.Estimate(geom, cacheSize,
+                    DotLLM.Core.Attention.KvLayouts.Dense(geom, elem), DotLLM.Core.Attention.KvMoveScratch.None).SteadyBytes;
+            }
             // R4-interleaved buffers are a second, committed copy of the weights held alongside
             // the mapped file — counting only the mapping understates the footprint by ~2x.
             long repackedBytes = model.RepackedWeightBytes;
