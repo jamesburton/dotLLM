@@ -34,6 +34,40 @@ public sealed class LoraNotSupportedException : NotSupportedException
 public static class LoraAdmission
 {
     /// <summary>
+    /// Every entry of <paramref name="adapter"/> for whole-adapter validation (#2401). Admission validates the adapter the caller loaded; a validator that is handed something it
+    /// cannot see in full must refuse, never pass quietly. Two silent-pass shapes existed: a validator that returned early for any adapter that was not a concrete
+    /// <see cref="LoraAdapter"/> (qwen4exp, #2384), and hosts that wrapped the adapter in a narrowing view (<see cref="LayerWindowLoraAdapter"/> drops every entry outside its
+    /// window, so an out-of-range layer was never seen; a DoRA-free view hides DoRA). Seeing through a narrowing view is impossible (the dropped entries are gone), so the
+    /// structural choice is to refuse such a view and an adapter that cannot enumerate, naming the host, and to have every host pass the real adapter. Faithful views
+    /// (<see cref="ScaledLoraAdapter"/>) enumerate every entry and are accepted.
+    /// </summary>
+    /// <param name="adapter">The adapter being admitted.</param>
+    /// <param name="host">Host / model name for the refusal.</param>
+    /// <returns>All entries (layer, projection, region, weights).</returns>
+    /// <exception cref="LoraNotSupportedException"><paramref name="adapter"/> (or a view in its chain) hides entries or properties from admission, or cannot enumerate.</exception>
+    public static IReadOnlyList<(int Layer, string Proj, LoraRegion Region, LoraLayerWeights Weights)> RequireEnumerable(ILoraAdapter adapter, string host)
+    {
+        ArgumentNullException.ThrowIfNull(adapter);
+        RequireWhole(adapter, host);
+        return adapter.EnumerateWeights()
+            ?? throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}': {host} needs an enumerable adapter so every target can be validated before compute.");
+    }
+
+    /// <summary>Refuses a narrowing view anywhere in <paramref name="adapter"/>'s view chain (see <see cref="ILoraAdapterView.NarrowsAdmission"/>).</summary>
+    /// <param name="adapter">The adapter being admitted.</param>
+    /// <param name="host">Host / model name for the refusal.</param>
+    /// <exception cref="LoraNotSupportedException">A view in the chain narrows what admission can see.</exception>
+    public static void RequireWhole(ILoraAdapter adapter, string host)
+    {
+        ArgumentNullException.ThrowIfNull(adapter);
+        for (var a = adapter; a is ILoraAdapterView view; a = view.Inner)
+            if (view.NarrowsAdmission)
+                throw new LoraNotSupportedException(
+                    $"LoRA adapter '{adapter.Name}': {host} was asked to validate through a {view.GetType().Name}, which hides entries or properties from admission "
+                    + "(an out-of-range layer or a DoRA magnitude would pass unseen). Admission validates the adapter as loaded; pass the real adapter.");
+    }
+
+    /// <summary>
     /// Throws <see cref="LoraNotSupportedException"/> when <paramref name="adapter"/> is non-null and
     /// <paramref name="model"/> does not report <see cref="IModel.SupportsRuntimeLora"/>. A null adapter
     /// always passes. This runs BEFORE any prefill, so a refusal never leaves a half-advanced KV cache.

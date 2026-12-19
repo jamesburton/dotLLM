@@ -31,7 +31,7 @@ layout(push_constant) uniform PushConstants {
 
 shared float vs[128];
 
-uint16_t toHalfBits(float v) { return uint16_t(packHalf2x16(vec2(v, 0.0)) & 0xFFFFu); }
+uint16_t toHalfBits(float v) { return uint16_t(f16BitsRne(v)); }
 
 void main() {
     uint d = gl_LocalInvocationID.x;

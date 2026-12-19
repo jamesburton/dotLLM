@@ -81,6 +81,8 @@ internal sealed class EncoderLoraVk : IDisposable
                 $"LoRA adapter '{adapter.Name}': {entries.Count} sites exceed the {DescriptorSetCache.Capacity} descriptor sets one Vulkan delta kernel can hold on {modelName}; the adapter is refused rather than failing mid-forward.");
     }
 
+    private static readonly VulkanLoraAdapter.SiteContract s_contract = new(nameof(EncoderLoraVk), HostAppliedModelSites: true, ModelSiteDora: true);
+
     /// <summary>
     /// Makes <paramref name="adapter"/> the active adapter for the forward about to be recorded: uploads its factors (cached per adapter instance), picks the kernel variant, grows the
     /// stage-1 tmp to <paramref name="maxRows"/> rows, and starts the delta kernels' descriptor caches from empty when the adapter (or a re-created buffer) changed. A null adapter clears it.
@@ -93,7 +95,7 @@ internal sealed class EncoderLoraVk : IDisposable
             throw new LoraNotSupportedException("The Vulkan encoders apply 16-bit LoRA factors only (DOTLLM_VK_LORA_FACTORS = f16 | bf16): the F32-factor control has no F16-activation delta kernel.");
         _cache ??= new VulkanLoraAdapterCache(_device);
         int before = _cache.Count;
-        var vk = _cache.GetOrAdd(adapter, format);
+        var vk = _cache.GetOrAdd(adapter, format, s_contract);   // the encoder's embedding site (and its DoRA g) is applied on the host row, not staged (#2333)
         bool tmp16 = WantTmpBf16();
         int ki = (int)format * 2 + (tmp16 ? 1 : 0);
         var kernel = _kernels[ki] ??= LoraDeltaF16ActKernel.Create(_device, _spvDir, (int)format, tmp16);

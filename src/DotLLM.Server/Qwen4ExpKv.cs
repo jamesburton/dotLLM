@@ -34,6 +34,67 @@ public static class Qwen4ExpKv
     /// <summary>The legacy Vulkan variable (<c>f32</c> | <c>f16</c> | <c>q8_0</c>), read only when no flag was given.</summary>
     public const string VulkanEnvVar = "DOTLLM_VK_QWEN4EXP_KV";
 
+    /// <summary>The K/V format a Vulkan qwen4exp load stores when no flag and no environment variable names one (#2299, James 2026-12-18).</summary>
+    public const string VulkanDefaultFormat = "tq8";
+
+    /// <summary>The legacy Vulkan attention switch; <c>0</c> turns the QSA kernels off, which only an F32 cache can serve.</summary>
+    public const string VulkanQsaEnvVar = "DOTLLM_VK_QWEN4EXP_QSA";
+
+    /// <summary>
+    /// The default K/V flag value (<see cref="VulkanDefaultFormat"/>, both sides) for a Vulkan qwen4exp load, or null when the default does not apply (#2299). It applies only to
+    /// Qwen4-35B-A3B on an EXPLICIT Vulkan backend with neither a K nor a V flag, no <c>DOTLLM_VK_QWEN4EXP_KV</c>, QSA not switched off, no <c>--cache-window</c>, no draft
+    /// model and not an Edge0 skeleton: every one of those would either be an explicit choice or a TurboQuant refusal. CUDA, CPU and an <c>auto</c> device keep F16 (the CUDA
+    /// grid is to be re-measured; <c>auto</c> is decided after the load). An explicit <c>--cache-type f16</c> is a flag, so it wins.
+    /// </summary>
+    /// <param name="config">The model configuration.</param>
+    /// <param name="backend">The backend the device flag names.</param>
+    /// <param name="keyText">The K flag as given (any synonym), or null.</param>
+    /// <param name="valueText">The V flag as given, or null.</param>
+    /// <param name="cacheWindow">The <c>--cache-window</c> value.</param>
+    /// <param name="hasDraftModel">Whether <c>--speculative-model</c> was given.</param>
+    /// <param name="isEdge0">Whether the checkpoint is an Edge0 skeleton.</param>
+    /// <param name="vulkanKvEnv">The value of <see cref="VulkanEnvVar"/>, or null when unset.</param>
+    /// <param name="qsaEnv">The value of <see cref="VulkanQsaEnvVar"/>, or null when unset.</param>
+    /// <returns>The format text for both sides, or null.</returns>
+    public static string? DefaultFormat(ModelConfig config, KvBackendKind backend, string? keyText, string? valueText, int cacheWindow,
+        bool hasDraftModel, bool isEdge0, string? vulkanKvEnv, string? qsaEnv)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        if (config.Architecture != Architecture.Qwen4Exp || backend != KvBackendKind.Vulkan || isEdge0) return null;
+        if (!string.IsNullOrWhiteSpace(keyText) || !string.IsNullOrWhiteSpace(valueText)) return null;
+        if (vulkanKvEnv is not null || qsaEnv == "0" || cacheWindow > 0 || hasDraftModel) return null;
+        return VulkanDefaultFormat;
+    }
+
+    /// <summary>The load-time line that names the chosen default and how to get F16 back.</summary>
+    public static string DefaultNotice => DefaultNoticeFor(auto: false);
+
+    /// <summary>The notice; <paramref name="auto"/> says the Vulkan backend was reached through <c>--device auto</c> (or no device).</summary>
+    /// <param name="auto">Whether the device was resolved by <c>auto</c>.</param>
+    /// <returns>The line.</returns>
+    public static string DefaultNoticeFor(bool auto) =>
+        $"KV cache: Qwen4-35B-A3B on Vulkan{(auto ? " (--device auto resolved to Vulkan)" : "")} defaults to {VulkanDefaultFormat} (TurboQuant 8-bit, 0.52x the F16 bytes, KL inside the gate, F16 speed; #2299). " +
+        $"Pass --cache-type-k f16 --cache-type-v f16 (or set {VulkanEnvVar}=f16) for F16.";
+
+    /// <summary>The default format, reading the two environment variables.</summary>
+    public static string? DefaultFormat(ModelConfig config, KvBackendKind backend, string? keyText, string? valueText, int cacheWindow, bool hasDraftModel, bool isEdge0)
+        => DefaultFormat(config, backend, keyText, valueText, cacheWindow, hasDraftModel, isEdge0,
+            Environment.GetEnvironmentVariable(VulkanEnvVar), Environment.GetEnvironmentVariable(VulkanQsaEnvVar));
+
+    /// <summary>Whether <paramref name="device"/> is <c>auto</c> or unset, so the backend is only known once the load has resolved it.</summary>
+    /// <param name="device">The raw device flag.</param>
+    /// <returns>True for auto / no device.</returns>
+    public static bool IsAutoDevice(string? device)
+        => string.IsNullOrWhiteSpace(device) || (DeviceSpec.TryParse(device, out var spec, out _) && spec.Kind == DeviceKind.Auto);
+
+    /// <summary>The backend an explicit <c>--device</c> value names; <see cref="KvBackendKind.Unknown"/> for <c>auto</c> or an unparseable value.</summary>
+    /// <param name="device">The raw device flag.</param>
+    /// <returns>The backend.</returns>
+    public static KvBackendKind BackendOfDevice(string? device)
+        => !string.IsNullOrWhiteSpace(device) && DeviceSpec.TryParse(device, out var spec, out _)
+            ? spec.Kind switch { DeviceKind.Cpu => KvBackendKind.Cpu, DeviceKind.Cuda => KvBackendKind.Cuda, DeviceKind.Vulkan => KvBackendKind.Vulkan, _ => KvBackendKind.Unknown }
+            : KvBackendKind.Unknown;
+
     private static bool TryParse(string? text, out KvCacheDType? dtype)
     {
         dtype = null;

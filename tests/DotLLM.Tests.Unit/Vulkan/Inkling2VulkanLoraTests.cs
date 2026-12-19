@@ -196,10 +196,12 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         {
             // BF16 (floor 1e-2): the layer-0 sink and router and the layer-1 q / k / k_conv deltas move their layer by under 3x the floor (measured 0.009-0.024), and the layer-1 v
             // delta sits on a top-k near tie that BF16 rounding flips (selections differ): those run on F16 only.
+            // #2412: so does the layer-1 v_conv_proj delta (measured with the flip diagnostic on this fixture: BF16 keeps token 5 of slot 1 and token 8 of slot 2 on the BASE selection while the merged model's
+            // exact weights cross the tie; F16 and F32 show 0 hook-vs-merged flips), so BF16 has no layer-1 case here and F16 / F32 carry it.
             bool bf = act == Inkling2ActFormat.Bf16;
             foreach (var c in SiteLayerCases())
                 if ((int)c[0] == 0 && !(bf && (string)c[1] is "attn_sink_proj" or "mlp.gate")) yield return [c[0], c[1], act];
-            foreach (string s in bf ? new[] { "v_conv_proj" } : new[] { "q_proj", "k_proj", "v_proj", "k_conv_proj", "v_conv_proj" }) yield return [1, s, act];
+            foreach (string s in bf ? Array.Empty<string>() : new[] { "q_proj", "k_proj", "v_proj", "k_conv_proj", "v_conv_proj" }) yield return [1, s, act];
             foreach (string s in new[] { "experts:gate_proj", "experts:up_proj", "experts:down_proj", "mlp.gate", "controllers:*" }) yield return [3, s, act];
         }
     }

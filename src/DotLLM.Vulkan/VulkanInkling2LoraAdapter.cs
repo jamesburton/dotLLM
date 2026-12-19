@@ -79,6 +79,7 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
         var byLayer = new List<(string Proj, LoraLayerWeights W)>?[numLayers];
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: embed_tokens / lm_head are staged by VulkanLoraAdapter (OnlyModelSites) and applied by the model
             // #2215: every entry is staged here (a per-layer unit, dense or expert-indexed); none is skipped by name. A region-scoped entry is refused by DispositionOf.
             if (VulkanLoraAdapter.DispositionOf(proj, region, VulkanInkling2TransformerModel.LoraSiteContract) != VulkanLoraAdapter.SiteDisposition.Upload)
                 throw new LoraNotSupportedException($"LoRA '{adapter.Name}': layer {layer} '{proj}' would not be staged by the Vulkan Inkling 2 uploader.");
@@ -95,7 +96,7 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
     /// </summary>
     public static void Admit(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, int numLayers, ulong maxRange)
     {
-        LoraDora.RequireNone(adapter, "the Vulkan Inkling 2 LoRA uploader");
+        LoraDora.RequireNoLayerSiteDora(adapter, "the Vulkan Inkling 2 LoRA uploader", VulkanModelSiteSupport.BothDora);   // model-site magnitudes are applied by the host (#2333)
         int rank = adapter.Rank;
         float scale = adapter.Alpha / rank;
         var byLayer = ByLayer(adapter, numLayers);
@@ -151,7 +152,7 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
     /// <param name="experts">Routed experts per layer.</param>
     public static VulkanInkling2LoraAdapter Upload(VulkanDevice device, ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, int numLayers, int experts)
     {
-        LoraDora.RequireNone(adapter, "the Vulkan Inkling 2 LoRA uploader");
+        LoraDora.RequireNoLayerSiteDora(adapter, "the Vulkan Inkling 2 LoRA uploader", VulkanModelSiteSupport.BothDora);
         Admit(adapter, format, numLayers, SlabRange(device));
         int rank = adapter.Rank;
         float scale = adapter.Alpha / rank;

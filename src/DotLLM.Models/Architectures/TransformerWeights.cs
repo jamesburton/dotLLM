@@ -846,6 +846,19 @@ internal readonly struct TransformerLayerWeights
     /// </summary>
     public readonly Gemma3nLayerWeights? Gemma3n;
 
+    // ──────────────────── Gated attention (Muse Glimmer) ────────────────────
+    // `attn_gate.weight` [AttnGateOutputDim = numHeads*headDim, AttnGateInputDim = hidden]: the elementwise sigmoid output gate.
+    // gate = sigmoid(AttnGate · attn_norm_out) multiplies the attention output (pre-o_proj) elementwise. Zero when absent.
+
+    /// <summary>Gated-attention projection <c>attn_gate.weight</c> (raw mmap view, native quant). Zero when the layer has no gate.</summary>
+    public readonly nint AttnGateWeight;
+    /// <summary>Quant type of <see cref="AttnGateWeight"/>.</summary>
+    public readonly QuantizationType AttnGateQuantType;
+    /// <summary>Output rows of <see cref="AttnGateWeight"/> (numHeads * headDim).</summary>
+    public readonly int AttnGateOutputDim;
+    /// <summary>Input width of <see cref="AttnGateWeight"/> (hidden).</summary>
+    public readonly int AttnGateInputDim;
+
     // ──────────────────── Per-Layer Embeddings (PLE) ────────────────────
     // Gemma-4 dense text tower (E2B/E4B) only. Non-zero/non-null iff the model
     // config carries PerLayerEmbedding. The forward pass, after the MLP residual
@@ -879,7 +892,8 @@ internal readonly struct TransformerLayerWeights
         float[]? attnSubNormWeight = null, float[]? ffnSubNormWeight = null,
         nint pleGateWeight = 0, nint pleProjWeight = 0, float[]? plePostNormWeight = null,
         float[]? attnSinks = null,
-        Gemma3nLayerWeights? gemma3n = null)
+        Gemma3nLayerWeights? gemma3n = null,
+        nint attnGateWeight = 0, QuantizationType attnGateQuantType = QuantizationType.F32, int attnGateOutputDim = 0, int attnGateInputDim = 0)
     {
         AttnNormWeight = attnNormWeight;
         QNormWeight = qNormWeight;
@@ -904,6 +918,7 @@ internal readonly struct TransformerLayerWeights
         PlePostNormWeight = plePostNormWeight;
         AttnSinks = attnSinks;
         Gemma3n = gemma3n;
+        AttnGateWeight = attnGateWeight; AttnGateQuantType = attnGateQuantType; AttnGateOutputDim = attnGateOutputDim; AttnGateInputDim = attnGateInputDim;
     }
 }
 
@@ -1107,16 +1122,18 @@ internal sealed class MlaLayerWeights
 internal sealed class RepackedLayerWeights : IDisposable
 {
     public WeightRepacking.RepackedWeight Q, K, V, O, Gate, Up, Down;
+    /// <summary>R4 view of the gated-attention projection (muse-glimmer); default when the layer has no gate.</summary>
+    public WeightRepacking.RepackedWeight AttnGate;
 
     /// <summary>Total unmanaged bytes held by this layer's R4 buffers. Unrepacked projections contribute 0.</summary>
     public long AllocatedBytes =>
         Q.AllocatedBytes + K.AllocatedBytes + V.AllocatedBytes + O.AllocatedBytes
-        + Gate.AllocatedBytes + Up.AllocatedBytes + Down.AllocatedBytes;
+        + Gate.AllocatedBytes + Up.AllocatedBytes + Down.AllocatedBytes + AttnGate.AllocatedBytes;
 
     public void Dispose()
     {
         Q.Dispose(); K.Dispose(); V.Dispose(); O.Dispose();
-        Gate.Dispose(); Up.Dispose(); Down.Dispose();
+        Gate.Dispose(); Up.Dispose(); Down.Dispose(); AttnGate.Dispose();
     }
 }
 
@@ -1398,6 +1415,9 @@ internal sealed class TransformerWeights : IDisposable
             DotLLM.Core.Configuration.Architecture.Ricursive =>
                 "it has no forward pass yet (config + tensor census + tokenizer only, issue #1643): its value residual, separate sigmoid "
                 + "output gate, sandwich norms, NoPE full-attention layers and SwiGLU clamp are not implemented by the dense path",
+            DotLLM.Core.Configuration.Architecture.MuseGlimmer =>
+                "it has a separate sigmoid attention-output gate (attn_gate), an unscaled embedding RMS-norm, a post-norm epsilon of 1e-8 and a "
+                + "scale-then-softcap head that only the CPU TransformerModel implements (issue #2405); Vulkan and CUDA ports are tracked in epic #2404",
             DotLLM.Core.Configuration.Architecture.Olala =>
                 "it is a Mamba-3 MIMO / differential tensor-product-attention hybrid with a latent MoE and geodesic residuals "
                 + "(ssm_in/ssm_in_dyn/attn_wa_*/attn_wb_*/ffn_latent_* tensors, no attn_norm/ffn_norm); it has a dedicated CPU model "
@@ -1449,6 +1469,8 @@ internal sealed class TransformerWeights : IDisposable
     /// (every other caller ignores overlays, which the CLI then reports as "not applied"). Null = the unchanged pre-overlay load.</param>
     /// <param name="allowGlm4MoeCpu">True only for the CPU <c>TransformerModel</c> (#1599): admits <c>glm4moe</c>, which only that model
     /// can run. Every other caller (Vulkan, CUDA, hybrid hosts) leaves it false and keeps the loud refusal.</param>
+    /// <param name="allowMuseGlimmerCpu">True only for the CPU <c>TransformerModel</c> (#2405) and the single-device Vulkan model (#2410): admits <c>muse-glimmer</c> (gated attention, embedding
+    /// RMS-norm, post-norm epsilon, scale-then-softcap head). Every other caller keeps the loud refusal.</param>
     public static TransformerWeights LoadFromGguf(GgufFile gguf, ModelConfig config,
                                                     bool skipF32MoeDequant = false,
                                                     Func<int, (bool SkipGate, bool SkipUp, bool SkipDown)>? moeBankSkipSelector = null,
@@ -1457,10 +1479,13 @@ internal sealed class TransformerWeights : IDisposable
                                                     bool skipSharedExpertF32Dequant = false,
                                                     bool allowNvfp4Scales = false,
                                                     bool allowGlm4MoeCpu = false,
-                                                    TensorOverlay? overlay = null)
+                                                    TensorOverlay? overlay = null,
+                                                    bool allowMuseGlimmerCpu = false)
     {
         // glm4moe (#1599): only the CPU TransformerModel (allowGlm4MoeCpu) has a forward pass for it; Vulkan/CUDA keep the refusal.
-        if (!(allowGlm4MoeCpu && config.Architecture == DotLLM.Core.Configuration.Architecture.Glm4Moe))
+        // muse-glimmer (#2405): same rule; only the CPU TransformerModel implements the gate / embedding norm / post-norm epsilon.
+        if (!(allowGlm4MoeCpu && config.Architecture == DotLLM.Core.Configuration.Architecture.Glm4Moe)
+            && !(allowMuseGlimmerCpu && config.Architecture == DotLLM.Core.Configuration.Architecture.MuseGlimmer))
             ThrowIfArchitectureNeedsDedicatedLoader(config);
 
         var dataBase = new GgufDataBase(gguf);
@@ -1712,6 +1737,7 @@ internal sealed class TransformerWeights : IDisposable
                 Gate = isMoe ? default : TryRepack(lw.GateWeight, lw.GateQuantType, lw.GateOutputDim, lw.GateInputDim),
                 Up = isMoe ? default : TryRepack(lw.UpWeight, lw.UpQuantType, lw.UpOutputDim, lw.UpInputDim),
                 Down = isMoe ? default : TryRepack(lw.DownWeight, lw.DownQuantType, lw.DownOutputDim, lw.DownInputDim),
+                AttnGate = lw.AttnGateWeight == 0 ? default : TryRepack(lw.AttnGateWeight, lw.AttnGateQuantType, lw.AttnGateOutputDim, lw.AttnGateInputDim),
             };
         }
         RepackedLayers = repacked;
@@ -1879,6 +1905,17 @@ internal sealed class TransformerWeights : IDisposable
         // Optional per-head attention sinks (gpt-oss): F32 [numHeads] scalar logits.
         float[]? attnSinks = LoadOptionalBias(dataBase, tensors, $"{prefix}.attn_sinks.weight");
 
+        // Gated attention (muse-glimmer, #2405): `attn_gate.weight` [hidden -> numHeads*headDim], required on every layer of that architecture
+        // (kept in its native quant, read in place). Absent / zero on every other architecture.
+        nint gateAttnPtr = 0; QuantizationType gateAttnQt = QuantizationType.F32; int gateAttnM = 0, gateAttnK = 0;
+        if (config.Architecture == DotLLM.Core.Configuration.Architecture.MuseGlimmer)
+        {
+            (gateAttnPtr, gateAttnQt, gateAttnM, gateAttnK) = LoadLinear(dataBase, tensors[$"{prefix}.attn_gate.weight"]);
+            if (gateAttnM != config.NumAttentionHeads * layerHeadDim || gateAttnK != hiddenSize)
+                throw new InvalidDataException(
+                    $"{prefix}.attn_gate.weight is [{gateAttnK} -> {gateAttnM}]; expected [{hiddenSize} -> {config.NumAttentionHeads * layerHeadDim}].");
+        }
+
         // FFN norm — gpt-oss names its pre-FFN norm "post_attention_norm"
         // (llama.cpp LLM_TENSOR_ATTN_POST_NORM); it plays the same role as
         // ffn_norm (applied to the post-attention residual before the FFN/MoE).
@@ -1907,7 +1944,8 @@ internal sealed class TransformerWeights : IDisposable
         if (config.Architecture is DotLLM.Core.Configuration.Architecture.Gemma2
                                 or DotLLM.Core.Configuration.Architecture.Gemma3
                                 or DotLLM.Core.Configuration.Architecture.GemmaEmbedding
-                                or DotLLM.Core.Configuration.Architecture.Olmo2)
+                                or DotLLM.Core.Configuration.Architecture.Olmo2
+                                or DotLLM.Core.Configuration.Architecture.MuseGlimmer)
         {
             postAttnNorm = DequantizeNorm(dataBase, tensors[$"{prefix}.post_attention_norm.weight"], hiddenSize);
             postFfnNorm = DequantizeNorm(dataBase, tensors[$"{prefix}.post_ffw_norm.weight"], hiddenSize);
@@ -2041,7 +2079,8 @@ internal sealed class TransformerWeights : IDisposable
             qNormWeight, kNormWeight,
             postAttnNormWeight: postAttnNorm, postFfnNormWeight: postFfnNorm,
             attnSubNormWeight: attnSubNormWeight, ffnSubNormWeight: ffnSubNormWeight,
-            attnSinks: attnSinks);
+            attnSinks: attnSinks,
+            attnGateWeight: gateAttnPtr, attnGateQuantType: gateAttnQt, attnGateOutputDim: gateAttnM, attnGateInputDim: gateAttnK);
     }
 
     /// <summary>

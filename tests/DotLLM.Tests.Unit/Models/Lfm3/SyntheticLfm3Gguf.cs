@@ -18,6 +18,8 @@ internal sealed record Lfm3Geometry
     public int HeadDim { get; init; } = 32;
     public int Ffn { get; init; } = 96;
     public int Vocab { get; init; } = 100;
+    /// <summary>Also write a separate <c>output.weight</c> (an untied checkpoint, #2332 model-site LoRA tests).</summary>
+    public bool UntiedHead { get; init; }
     public int Context { get; init; } = 256;
     public int LCache { get; init; } = 4;
     public int Window { get; init; } = 8;
@@ -96,6 +98,7 @@ internal static unsafe class SyntheticLfm3Gguf
                 Mat(p + "attn_gate.weight", H, nh, proj);
             }
         }
+        if (g.UntiedHead) Mat("output.weight", H, g.Vocab, proj);   // last: the random stream of every other tensor is the same with and without it
         return w.Build();
     }
 

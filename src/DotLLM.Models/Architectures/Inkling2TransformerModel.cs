@@ -404,7 +404,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        Inkling2Lora.Validate(adapter, Config, nameof(Inkling2TransformerModel));
+        Inkling2Lora.Validate(adapter, Config, nameof(Inkling2TransformerModel), ModelSiteSupport.Both);
         _loraValidated = adapter;
     }
 
@@ -599,6 +599,8 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
                 throw new ArgumentOutOfRangeException(nameof(tokenIds), $"Token ID {id} at position {t} is out of range [0, {_vocab}).");
             var row = cur.Slice(t * H, H);
             Dequantize.ToFloat32(_tokenEmbed + (nint)(id * rowBytes), H, embType, row);
+            // Embedding LoRA (#2334): the delta joins the embedding module's output BEFORE the gain-ed token norm (image rows above skip both, they are not token lookups).
+            if (sc.Adapter is { } embAdapter && LoraModelSites.Embedding(embAdapter) is { } ew) ModelSiteLora.AddEmbeddingRow(embAdapter, in ew, id, row);
             Inkling2Ops.RmsNorm(row, _tokEmbNorm.Span, _eps, row);
         }
         Trace?.Invoke("embed", cur, T, H);
@@ -670,6 +672,10 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         fixed (float* xp = &mixed[firstRow * H])
         fixed (float* yp = logits)
             Gemm(_output.Ptr, _output.Qt, xp, yp, _vocab, H, rows, _pool);
+        // LM-head LoRA (#2334): the final normed rows, added to the raw logits BEFORE the final logit soft-cap.
+        if (sc.Adapter is { } headAdapter)
+            fixed (float* hp = &mixed[firstRow * H]) fixed (float* lp = logits)
+                ModelSiteLora.ApplyHead(headAdapter, hp, lp, rows, H, _vocab, _pool);
         float cap = _c.FinalLogitSoftcap;
         if (cap != 0f && Mutant != Inkling2Mutant.NoFinalSoftcap)
             for (int i = 0; i < logits.Length; i++) logits[i] = MathF.Tanh(logits[i] * (1f / cap)) * cap;

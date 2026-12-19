@@ -81,7 +81,7 @@ public sealed unsafe class Lfm3TransformerModel : IModel
     {
         int entries = LoraAdapter.EntryCountOf(adapter);
         if (ReferenceEquals(adapter, _loraValidated) && entries == _loraValidatedEntries) return;
-        Lfm3LoraSites.Validate(adapter, nameof(Lfm3TransformerModel), Config);
+        Lfm3LoraSites.Validate(adapter, nameof(Lfm3TransformerModel), Config, ModelSiteSupport.Both);
         _loraValidated = adapter;
         _loraValidatedEntries = entries;
     }
@@ -477,6 +477,8 @@ public sealed unsafe class Lfm3TransformerModel : IModel
             if (TensorDump.Enabled) TensorDump.Dump2D("result_norm", headIn, rows, H);
             var result = UnmanagedTensor.Allocate(new TensorShape(rows, V), DType.Float32, deviceId);
             Gemm(_outputWeight, _outputQuantType, headIn, (float*)result.DataPointer, _outputOutputDim, _outputInputDim, rows);
+            // LM-head LoRA (#2334): the final-normed rows, added to the raw logits.
+            if (_activeAdapter is not null) ModelSiteLora.ApplyHead(_activeAdapter, headIn, (float*)result.DataPointer, rows, H, V, _threadPool);
             return result;
         }
         finally
@@ -659,6 +661,8 @@ public sealed unsafe class Lfm3TransformerModel : IModel
             else
                 Dequantize.ToFloat32(_tokenEmbedWeight + (nint)((long)id * Dequantize.RowByteSize(H, qt)), H, qt, dest);
         }
+        // Embedding LoRA (#2334): a column gather of the down factor per token.
+        if (_activeAdapter is not null) ModelSiteLora.AddEmbeddingRows(_activeAdapter, tokenIds, hidden, H);
     }
 
     private static readonly bool LegacyPacked = Environment.GetEnvironmentVariable("DOTLLM_MOE_LEGACY_PACKED") != "0";

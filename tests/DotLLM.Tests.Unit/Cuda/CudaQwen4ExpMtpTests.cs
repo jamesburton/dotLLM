@@ -506,27 +506,4 @@ public sealed class CudaQwen4ExpMtpTests : IDisposable
         _out.WriteLine($"CPU-leg head vs resident head: draft relL2 {rel:E2}");
         Assert.True(rel < 1e-3f);
     }
-
-    [SkippableFact]
-    public void MtpUnderAnAdapter_IsRefusedByName()
-    {
-        Q4eCudaEnv.SkipUnlessReady(out string ptx);
-        var rig = NewRig(ptx, CudaQwen4ExpPrecision.Compact, Q4eQuant.F32);
-        using var st = rig.Cu.CreateMtpState(64)!;
-        var adapter = new FakeAdapter();
-        var ex = Assert.Throws<NotSupportedException>(() =>
-            rig.Cu.Forward([7, 8], [0, 1], -1, rig.Cu.CreateKvCache(64), adapter, st, false).Dispose());
-        Assert.Contains("LoRA", ex.Message);
-    }
-
-    private sealed class FakeAdapter : DotLLM.Core.Lora.ILoraAdapter
-    {
-        public string Name => "fake";
-        public int Rank => 1;
-        public float Alpha => 1f;
-        public IReadOnlyList<string> TargetModules => [];
-        public DotLLM.Core.Lora.LoraLayerWeights? GetLayerWeights(int layerIndex, string projName, DotLLM.Core.Lora.LoraRegion region = DotLLM.Core.Lora.LoraRegion.Any) => null;
-        public bool IsCompatible(ModelConfig baseConfig) => true;
-        public void Dispose() { }
-    }
 }

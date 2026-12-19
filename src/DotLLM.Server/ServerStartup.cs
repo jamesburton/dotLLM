@@ -781,6 +781,14 @@ public static class ServerStartup
         // A draft that cannot load must fail NOW, not after the target (up to tens of GiB) is resident, and not as a "device" failure (#1319).
         ValidateSpeculativeDraftEarly(options, config);
 
+        // #2299: qwen4exp on an explicit Vulkan device stores tq8 K/V unless a flag or DOTLLM_VK_QWEN4EXP_KV chose a format.
+        if (Qwen4ExpKv.DefaultFormat(config, Qwen4ExpKv.BackendOfDevice(options.Device), options.CacheTypeK, options.CacheTypeV, 0,
+                !string.IsNullOrEmpty(options.SpeculativeModel), DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eDefaultKv)
+        {
+            options = options with { CacheTypeK = q4eDefaultKv, CacheTypeV = q4eDefaultKv };
+            Console.WriteLine($"[dotllm] {Qwen4ExpKv.DefaultNotice}");
+        }
+
         // #1888: a TurboQuant KV request that cannot run for real fails now, before the weights load.
         if (PreLoadTurboQuantRefusal(options, config, DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } tqRefusal)
         {

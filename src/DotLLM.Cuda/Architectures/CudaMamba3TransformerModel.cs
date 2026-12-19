@@ -679,6 +679,7 @@ public sealed unsafe partial class CudaMamba3TransformerModel : IModel
 
             _kernels.LaunchEmbeddingLookupF32(_tokenEmbedDevice, QuantizationType.F32,
                 tokenIdsDevice, _hidden, seqLen, hiddenSize, s);
+            if (_lora is { } mslE) _modelSite!.ApplyEmbedding(mslE.Weights, tokenIdsDevice, _hidden, hiddenIsF16: false, seqLen, s);   // #2344: embedding LoRA (no embedding scale on this model)
 
             // 2. Layers.
             for (int layer = 0; layer < _numLayers; layer++)
@@ -818,6 +819,7 @@ public sealed unsafe partial class CudaMamba3TransformerModel : IModel
             _kernels.LaunchRmsNormF32(_lastHiddenDevice, _finalNormDevice, _lastHiddenDevice, hiddenSize, eps, rows: 1, s);
 
             CudaGemm.GemvF32(_cublas.Handle, _lmHeadDevice, _lastHiddenDevice, _logitsDevice, vocabSize, hiddenSize, s);
+            if (_lora is { } mslH) _modelSite!.ApplyHead(mslH.Weights, _lastHiddenDevice, _logitsDevice, f16: false, 1, s);   // #2344: LM-head LoRA on the raw logits (a tied table stays the base head)
 
             var shape = new TensorShape(1, vocabSize);
             var result = UnmanagedTensor.Allocate(shape, DType.Float32, deviceId);
