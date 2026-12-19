@@ -78,6 +78,33 @@ public sealed class VulkanKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCac
     public int MaxLength => _maxSeqLen;
 
     /// <summary>
+    /// The shared KV estimate (#2440) of a cache of <paramref name="maxSeqLen"/> positions in <paramref name="storage"/>: per-layer ring capacities
+    /// (grow-only, tile-aligned), the persistent compaction scratch, and the regrow peak.
+    /// </summary>
+    /// <param name="geometry">Per-layer geometry (compact windows when the cache will be).</param>
+    /// <param name="maxSeqLen">Positions.</param>
+    /// <param name="storage">Row format (F16, F32, Q8_0, Q4_0; TurboQuant goes through <see cref="EstimateTq"/>).</param>
+    /// <param name="appendRows">Largest append (the prefill chunk), 0 charges no regrow.</param>
+    /// <returns>The estimate.</returns>
+    internal static KvEstimate Estimate(KvGeometry geometry, int maxSeqLen, VulkanKvStorage storage, int appendRows = 0)
+    {
+        var g = geometry;
+        var layout = new KvLayout(
+            (l, rows) => (long)rows * (storage.KeyRowBytes(g.KvStrideOf(l)) + storage.ValueRowBytes(g.KvStrideOf(l))),
+            l => storage.KeyRowBytes(g.KvStrideOf(l)) + storage.ValueRowBytes(g.KvStrideOf(l)));
+        return KvMemoryEstimate.Estimate(g, maxSeqLen, layout, KvMoveScratch.Persistent, KvTileRows, growOnly: true, appendRows: appendRows);
+    }
+
+    /// <summary><see cref="Estimate"/> for the in-place TurboQuant cache: codes with their guard word, norms rounded to whole words, constant tables.</summary>
+    /// <param name="geometry">Per-layer geometry (compact windows when the cache will be).</param>
+    /// <param name="maxSeqLen">Positions.</param>
+    /// <param name="layout">TurboQuant layout.</param>
+    /// <param name="appendRows">Largest append.</param>
+    /// <returns>The estimate.</returns>
+    internal static KvEstimate EstimateTq(KvGeometry geometry, int maxSeqLen, TurboQuantLayout layout, int appendRows = 0)
+        => KvMemoryEstimate.Estimate(geometry, maxSeqLen, KvLayouts.TurboQuant(layout), KvMoveScratch.Persistent, KvTileRows, growOnly: true, appendRows: appendRows);
+
+    /// <summary>
     /// Device bytes this cache holds now (<see cref="IDeviceResidentKvCache"/>): every layer's K and V buffer plus the compaction
     /// scratch. Being device-resident is what lets a prefix hit whose growth is refused evict the other retained entry and retry
     /// (issue #1843, as on CUDA) instead of re-prefilling the conversation.
