@@ -28,7 +28,7 @@ public static class EncoderLoraAdmission
     {
         ArgumentNullException.ThrowIfNull(adapter);
         ArgumentNullException.ThrowIfNull(siteShape);
-        if (adapter.EnumerateWeights() is not { } entries) return;   // an adapter that cannot enumerate is checked site by site at apply time
+        var entries = LoraAdmission.RequireEnumerable(adapter, modelName);   // #2401: an adapter that cannot enumerate is refused, not passed
         if (modelSites is { } ms) LoraModelSites.Require(adapter, modelName, vocab, hidden, ms);
         var bad = new List<string>();
         foreach (var (layer, proj, region, w) in entries)

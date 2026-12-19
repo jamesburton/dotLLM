@@ -107,8 +107,7 @@ public static class Qwen3MoeHybridLora
     /// <param name="modelSitesApplied">True when the host applies the two MODEL-level sites (embedding, LM head, #2334): those entries are then skipped here (the host calls <see cref="LoraModelSites.Require"/>); false keeps them refused by name.</param>
     public static void RequireKnownSites(ILoraAdapter adapter, string modelName, bool modelSitesApplied = false)
     {
-        var entries = adapter.EnumerateWeights()
-            ?? throw new LoraNotSupportedException($"{modelName} needs an enumerable LoRA adapter so every target can be validated before compute.");
+        var entries = LoraAdmission.RequireEnumerable(adapter, modelName);   // whole adapter or a typed refusal (#2401)
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");
         List<string>? bad = null;
         foreach (var (layer, proj, _, _) in entries)
@@ -139,7 +138,7 @@ public static class Qwen3MoeHybridLora
     public static void RequireFit(ILoraAdapter adapter, string modelName, int numLayers, int hidden, Func<int, (int Experts, int Intermediate)> layerExperts,
         Func<int, string, (int In, int Out)?> siteShape, Func<int, int>? expertWidth = null, bool modelSitesApplied = false)
     {
-        var entries = adapter.EnumerateWeights()!;
+        var entries = LoraAdmission.RequireEnumerable(adapter, modelName);   // #2401: never an NRE or a quiet pass
         foreach (var (layer, proj, region, w) in entries)
         {
             if (modelSitesApplied && LoraModelSites.IsModelSiteEntry(layer)) continue;

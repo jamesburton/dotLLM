@@ -45,6 +45,11 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171: DoRA is not additive; the layer-site delta kernels have no per-output scale yet (#2375). The two model sites apply it (#2333).
         // #2332: the embedding and LM-head sites are applied by every forward of this host (CudaModelSiteLora); checked once here, and skipped by the per-layer validators below.
         if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) DotLLM.Core.Lora.LoraModelSites.Require(adapter, nameof(CudaTransformerModel), Config.VocabSize, Config.HiddenSize, DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);
+        // Muse Glimmer (#2418): q/k/v/o, the gated-attention gate (attn_gate) and the dense gate/up/down are applied by the generic F16 layer loop below; the shape check
+        // (an attn_gate that is not hidden -> heads * head_dim, a q/k/v of another width) is the shared IsCompatible one, which this loop does not otherwise run.
+        if (_isMuse && !adapter.IsCompatible(Config))
+            throw new DotLLM.Core.Lora.LoraNotSupportedException(
+                $"LoRA adapter '{adapter.Name}' does not fit this muse-glimmer model (layer count, hidden size or per-projection dimensions differ): it was loaded for another model.");
         if (_isGemmaFamily)
         {
             ValidateF32DenseAdapter(adapter);
@@ -76,6 +81,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 {
                     _ when mla && IsMlaAttentionProj(proj) => MlaSiteRefusal(layer, proj, w.InputDim, w.OutputDim),   // #2143: q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o are applied, per-site checked
                     "q_proj" or "k_proj" or "v_proj" or "o_proj" => null,
+                    "attn_gate" => _isMuse ? null : "only muse-glimmer has the gated-attention gate site",   // #2418
                     "gate_proj" or "up_proj" or "down_proj" => moe is not null && (uint)layer < (uint)moe.Length && moe[layer] is not null
                         ? "this is a MoE layer: its dense FFN has no site, the routed experts are adapted as mlp.experts.{j}.*" : null,
                     _ => MoeSiteRefusal(layer, proj, w),
@@ -366,6 +372,21 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     // (ForwardGemmaF32) over the standard FP16 CudaKvCache. Norm gains are kept as F32 device
     // vectors (the generic loader only uploads F16 copies).
     private readonly bool _isGemmaFamily;
+
+    // ── Muse Glimmer (#2411) ──
+    // Runs the GENERIC F16 layer loop (quantized weights read in place, F16 KV) with: a weightless RMSNorm on the embedding rows, a sigmoid output gate
+    // (attn_gate GEMV on the normed block input, multiplied into the attention output before attn_output), post-attention / post-FFN sandwich norms with
+    // epsilon 1e-8 ahead of the residual adds, NoPE on the global layers, and logits scaled by logit_scale BEFORE the soft-cap.
+    private readonly bool _isMuse;
+    private readonly float _museLogitScale;
+    private readonly float _museFinalSoftcap;
+
+    // Test-only mutants (#2411, "prove the test can fail"): each breaks exactly one Muse Glimmer semantic. Static, set by a test around a fresh model; never set in production.
+    internal static bool MuseGateOffMutant;            // skip the sigmoid output gate
+    internal static bool MuseNopeAsRopeMutant;         // rotate the global (NoPE) layers too
+    internal static bool MuseLogitOrderMutant;         // soft-cap THEN logit_scale (wrong order)
+    internal static bool MuseEmbedNormOffMutant;       // skip the weightless embedding RMSNorm
+    internal static bool MusePostNormEpsMutant;        // post-norm eps = model eps instead of 1e-8
     private GemmaNormSet[]? _gemmaNorms;
     private nint _gemmaOutputNormF32;
     private nint _gemmaKvScratchK;
@@ -989,6 +1010,15 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         // vocab x hidden table is too large to expand to F32 device scratch), so it
         // also needs the CPU weights retained.
         _isGemmaFamily = UsesF32DenseForward(config);
+        _isMuse = config.MuseGlimmer is not null;
+        if (_isMuse)
+        {
+            _museLogitScale = config.MuseGlimmer!.LogitScale;
+            _museFinalSoftcap = config.FinalLogitSoftcap ?? 0f;
+            if (!kernels.HasMuseGlimmerKernels || !kernels.HasGemma4Kernels)
+                throw new InvalidOperationException(
+                    "Muse Glimmer on CUDA needs muse_glimmer.ptx and gemma4_f32.ptx (native/build.{sh,ps1} regenerates them); the PTX directory has a stale build.");
+        }
         if (_useHighPrecisionForward || _isGemma4 || _isGemmaFamily)
         {
             _cpuWeights = cpuWeights;
@@ -1057,7 +1087,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         // tensors. Saves ~2.2 GB host RAM per V2-Lite Q4_K_M MoE layer
         // (the GPU loader takes the raw view; the CPU MoeSwiGluMlp oracle
         // is never called on a CudaTransformerModel anyway).
-        var cpuWeights = TransformerWeights.LoadFromGguf(gguf, config, skipF32MoeDequant: true);
+        var cpuWeights = TransformerWeights.LoadFromGguf(gguf, config, skipF32MoeDequant: true,
+            allowMuseGlimmerCpu: config.Architecture == Architecture.MuseGlimmer);   // #2411: this host runs it (the flag name predates the GPU ports)
 
         // VRAM estimate uses GGUF quant info — cheaper than walking cpuWeights.
         long estimatedWeightBytes = 0;
@@ -1380,7 +1411,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
 
         // BitNet's residual stream exceeds FP16 range in deep layers, so it carries the
         // residual in FP32 (overflow→NaN otherwise).
-        bool useFp32Residual = config.Architecture == Architecture.BitNet;
+        // Muse Glimmer: F16 residual by default (CLAUDE.md precision rule 1); DOTLLM_CUDA_MUSE_F32_RESIDUAL=1 is a diagnostic arm that carries it in F32 (#2411).
+        bool useFp32Residual = config.Architecture == Architecture.BitNet
+            || (config.Architecture == Architecture.MuseGlimmer && Environment.GetEnvironmentVariable("DOTLLM_CUDA_MUSE_F32_RESIDUAL") == "1");
 
         // G1: default the FP16-accumulate prefill GEMM on for GeForce Ampere with quantized weights —
         // validated quality-safe (decode-mode perplexity ±0.000%, prefill −0.079% on Llama-3.2-1B Q8_0)
@@ -1823,13 +1856,16 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 seqLen, hiddenSize, s);
         if (_currentAdapter is not null)   // #2332: embedding LoRA, on the freshly gathered rows, before the PostEmbedding tap (the tap sees the adapted embedding)
             ModelSite.ApplyEmbedding(ModelSiteWeights, _state.TokenIdsDevice, _state.HiddenState, hiddenIsF16: true, seqLen, s);
+        // Muse Glimmer: unscaled, weightless RMSNorm of the embedding rows (llama.cpp build_norm(inpL, nullptr, nullptr, LLM_NORM_RMS)); in place, before the residual copy.
+        if (_isMuse && !MuseEmbedNormOffMutant)
+            _kernels.LaunchRmsNorm(_state.HiddenState, _weights.MuseEmbedUnitGain, _state.HiddenState, hiddenSize, eps, seqLen, s);
         MarkProfile(ProfileCategory.Embed);
         // Tap: the embedding, F16 and unscaled (a Flint stream is scaled only from layer 0's attention add on).
         if (ts is not null && !ts.TapSite(HookPoint.PostEmbedding, -1, true, seqLen, _state.HiddenState, h, 1f, s, out tapAt))
             return TapAborted(tapAt);
 
         // FP32 residual stream for BitNet (its residual magnitude exceeds FP16's ~65504 ceiling).
-        bool fp32Res = _state.ResidualF32 != 0 && isBitNet;
+        bool fp32Res = _state.ResidualF32 != 0 && (isBitNet || _isMuse);
 
         // Power-of-two scaled F16 residual stream (#1191): Flint's residual reaches ~3.5e4 on real text (half the F16 range). Every
         // residual read is an RMSNorm (scale-invariant once eps is scaled by resScale^2), so carrying residual * resScale is exact.
@@ -2004,6 +2040,11 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             }
             MarkProfile(ProfileCategory.QkvProj);
 
+            // Muse Glimmer gated attention: gate = attn_gate . attn_norm_out, from the same normed block input as Q/K/V (NormOutput is untouched until the O projection).
+            // Kept in the FFN gate scratch (F16, seqLen x intermediate >= seqLen x numHeads x headDim, unused until the FFN) and applied below.
+            if (_isMuse)
+                Project(lw.AttnGateQuant, lw.AttnGateQuantType, lw.AttnGateF16, _state.NormOutput, _state.FfnGate, lw.AttnGateOutputDim, lw.AttnGateInputDim, seqLen);
+
             // Optional biases (FP16)
             if (lw.QBias != 0 && !DebugSkipBias) _kernels.LaunchBiasAdd(qPtr, lw.QBias, lw.QOutputDim, seqLen, s);
             if (lw.KBias != 0 && !DebugSkipBias) _kernels.LaunchBiasAdd(kPtr, lw.KBias, lw.KOutputDim, seqLen, s);
@@ -2019,6 +2060,10 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 ApplyLoraDeltaDevice(layer, "k_proj", _state.NormOutput, _state.K, seqLen);
                 ApplyLoraDeltaDevice(layer, "v_proj", _state.NormOutput, _state.V, seqLen);
             }
+
+            // Muse Glimmer gate LoRA (#2418): the delta joins the pre-sigmoid gate logits (FfnGate holds attn_gate . NormOutput), the same place the merged-weights model has it.
+            if (adapterActive && _isMuse)
+                ApplyLoraDeltaDevice(layer, "attn_gate", _state.NormOutput, _state.FfnGate, seqLen);
 
             // Optional QK-norms (FP16)
             if (lw.QNormWeight != 0)
@@ -2050,7 +2095,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
 
             // NoPE layers (Flint's full-attention layers, #1172): rotate nothing. The fused kernel with rope_dim 0
             // copies all of K as its "tail", so the KV write is unchanged.
-            bool noRope = Config.IsNoRopeLayer(layer);
+            bool noRope = Config.IsNoRopeLayer(layer) && !(_isMuse && MuseNopeAsRopeMutant);
             int layerRopeDim = noRope ? 0 : _ropeDim;
 
             if (useFusedRopeKv && capturing)
@@ -2270,6 +2315,10 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             }
             MarkProfile(ProfileCategory.Attention);
 
+            // Muse Glimmer: attention output *= sigmoid(gate), before attn_output.
+            if (_isMuse && !MuseGateOffMutant)
+                _kernels.LaunchSigmoidGateMulF16(_state.AttnOutput, _state.FfnGate, seqLen * numHeads * headDim, s);
+
             // Optional attention Sub-LN (BitNet): RMSNorm over the attention output [numHeads·headDim]
             // before the output projection. No-op for non-BitNet models (weight == 0).
             // When an adapter is active we MUST take the unfused path so that, at delta
@@ -2311,6 +2360,11 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             // (NormOutput). Applied after the O bias and BEFORE the fused residual add.
             if (adapterActive)
                 ApplyLoraDeltaDevice(layer, "o_proj", _state.AttnOutput, _state.NormOutput, seqLen);
+
+            // Muse Glimmer sandwich norm: RMSNorm of the attention output (epsilon 1e-8, hard-coded in llama.cpp) before the residual add.
+            if (_isMuse)
+                _kernels.LaunchRmsNorm(_state.NormOutput, lw.PostAttnNormWeight, _state.NormOutput, hiddenSize,
+                    MusePostNormEpsMutant ? eps : MuseGlimmerConfig.PostNormEpsilon, seqLen, s);
 
             // ── FUSED: attention residual + FFN norm ──
             // residual = residual + NormOutput, NormOutput = rmsnorm(new_residual, ffnNormWeight).
@@ -2454,6 +2508,11 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             if (adapterActive)
                 ApplyLoraDeltaDevice(layer, "down_proj", _state.SiluOutput, _state.NormOutput, seqLen);
 
+            // Muse Glimmer sandwich norm after the FFN (epsilon 1e-8), before the residual add.
+            if (_isMuse)
+                _kernels.LaunchRmsNorm(_state.NormOutput, lw.PostFfnNormWeight, _state.NormOutput, hiddenSize,
+                    MusePostNormEpsMutant ? eps : MuseGlimmerConfig.PostNormEpsilon, seqLen, s);
+
         EndOfLayer:
             // ── FUSED: FFN residual + next layer's attention norm ──
             // GQA path needs the next layer's AttnNorm pre-applied to NormOutput
@@ -2571,6 +2630,21 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
 
         if (logitRows == 1)
             _kernels.LaunchConvertF16ToF32(_state.LogitsF16, _state.LogitsF32, vocabSize, s);
+        // Muse Glimmer head: z = logit_scale * z, THEN cap * tanh(z / cap) (llama.cpp ggml_scale then ggml_scale/tanh/scale). One row here; the multi-row exit
+        // widens on the host and applies MuseHeadHost to the downloaded rows below. A batched / captured decode ends at LogitsF32, so this covers it too.
+        if (_isMuse && logitRows == 1)
+        {
+            if (MuseLogitOrderMutant)
+            {
+                if (_museFinalSoftcap > 0f) _kernels.LaunchSoftcapInplaceF32(_state.LogitsF32, vocabSize, _museFinalSoftcap, s);
+                _kernels.LaunchScaleInplaceF32(_state.LogitsF32, vocabSize, _museLogitScale, s);
+            }
+            else
+            {
+                _kernels.LaunchScaleInplaceF32(_state.LogitsF32, vocabSize, _museLogitScale, s);
+                if (_museFinalSoftcap > 0f) _kernels.LaunchSoftcapInplaceF32(_state.LogitsF32, vocabSize, _museFinalSoftcap, s);
+            }
+        }
         MarkProfile(ProfileCategory.Convert);
 
         if (ProfilingEnabled)
@@ -2654,6 +2728,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 (nuint)(vocabSize * sizeof(float))).ThrowOnError();
         else
             DownloadRowLogits(result.DataPointer, logitRows * vocabSize);
+
+        if (_isMuse && logitRows > 1)
+            MuseHeadHost(new Span<float>((void*)result.DataPointer, logitRows * vocabSize));
 
         if (ts is not null && !ts.Immediate)
         {
@@ -4746,8 +4823,6 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             throw new NotSupportedException(ModelConfig.Glm4MoeUnsupportedMessage("CUDA"));
         if (config.Architecture == Architecture.Ricursive)
             throw new NotSupportedException(RicursiveConfig.UnsupportedMessage("CUDA"));
-        if (config.Architecture == Architecture.MuseGlimmer)
-            throw new NotSupportedException(MuseGlimmerConfig.UnsupportedMessage("CUDA"));
         if (config.Architecture == Architecture.Olala)
             throw new NotSupportedException(
                 "The olala architecture (OVHcloud Olala) cannot run on the generic CudaTransformerModel: it has Mamba-3 MIMO and differential-TPA mixers, "

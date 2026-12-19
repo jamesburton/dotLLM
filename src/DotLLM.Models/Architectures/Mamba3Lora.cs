@@ -45,8 +45,7 @@ public static class Mamba3Lora
     public static void Validate(ILoraAdapter adapter, string modelName, int numLayers, Func<string, (int In, int Out)> siteShape, ModelSiteSupport? modelSites = null, int vocab = 0, int hidden = 0)
     {
         LoraDora.RequireNoLayerSiteDora(adapter, modelName, modelSites);   // no Mamba-3 host applies the DoRA per-output scale (#2171)
-        var entries = adapter.EnumerateWeights()
-            ?? throw new LoraNotSupportedException($"{modelName} needs an enumerable LoRA adapter so every target can be validated before compute.");
+        var entries = LoraAdmission.RequireEnumerable(adapter, modelName);   // whole adapter or a typed refusal (#2401)
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");
         if (modelSites is { } ms) LoraModelSites.Require(adapter, modelName, vocab, hidden, ms);
         List<string>? bad = null;

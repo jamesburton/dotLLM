@@ -20,6 +20,9 @@ public sealed class LayerWindowLoraAdapter(ILoraAdapter inner, int first, int co
     /// <summary>The wrapped full adapter.</summary>
     public ILoraAdapter Inner => inner;
 
+    /// <inheritdoc/>
+    public bool NarrowsAdmission => true;   // entries outside the window are dropped (#2401)
+
     /// <summary>First global layer of the window.</summary>
     public int First => first;
 
