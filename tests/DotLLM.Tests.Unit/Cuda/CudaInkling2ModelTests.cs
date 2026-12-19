@@ -277,15 +277,48 @@ public sealed unsafe class CudaInkling2ModelTests
         using var rig = Inkling2CudaRig.Build(chunk: 128);
         // The log-scale factor grows with the position (log(pos / floor)): a long context makes its absence observable.
         int[] tokens = mutant == CudaInkling2Mutant.NoLogScale ? Long.Concat(Long[..31]).ToArray() : Long;
-        float[] cpu = CpuRun(rig.Cpu, tokens), good = rig.CudaRun(tokens);
+        // Both CUDA arms replay the CPU's expert selections (#2181): a top-k near-tie flip at a late position (63 tokens run 6 flips in 126 rows on the 3060, then spread through attention) would otherwise
+        // fail the CONTROL arm for a reason unrelated to the mutant. The mutants still move everything else; the router is covered by Routing_MatchesTheCpuOnMostRows.
+        var (cpu, routes) = CpuRunRouted(rig.Cpu, tokens);
+        float[] good = rig.CudaRunForced(tokens, routes);
         AssertClose(cpu, good, AbsTol, RelTol, "control (the real implementation)");
         rig.Cuda.Mutant = mutant;
-        float[] bad = rig.CudaRun(tokens);
+        float[] bad = rig.CudaRunForced(tokens, routes);
         rig.Cuda.Mutant = CudaInkling2Mutant.None;
         float moved = MaxDiff(good, bad);
         float floor = MaxDiff(cpu, good), bar = MathF.Max(MutantFloorBars * floor, AbsTol);
         _out.WriteLine($"{mutant}: moves the logits by {moved:E3} (floor {floor:E3}, bar {bar:E3})");
         Assert.True(moved > bar, $"{mutant} survived: it moved the logits by only {moved:E3}");
+    }
+
+    /// <summary>
+    /// The router kernel itself, now that several parity tests replay the CPU's selections (#2181): on the 63-token prompt and a decode, at least 90% of the (slot, token) expert sets must equal the CPU's.
+    /// The 3060 measured 15 differing of 504 (97%): near-tie flips, scattered, never systematic. A real router defect (wrong bias, sign, top-k order) moves far more.
+    /// </summary>
+    [SkippableFact]
+    public void Routing_MatchesTheCpuOnMostRows()
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 128);
+        int[] tokens = Long.Concat(Long[..31]).ToArray();
+        var cpuSel = new SortedDictionary<int, List<int>>(); var cudaSel = new SortedDictionary<int, List<int>>();
+        rig.Cpu.RouteTrace = (slot, sel, _) => { if (!cpuSel.TryGetValue(slot, out var l)) cpuSel[slot] = l = []; l.AddRange(sel); };
+        rig.Cuda.RouteTrace = (slot, sel, _) => { if (!cudaSel.TryGetValue(slot, out var l)) cudaSel[slot] = l = []; l.AddRange(sel); };
+        try { _ = CpuRun(rig.Cpu, tokens); _ = rig.CudaRun(tokens); }
+        finally { rig.Cpu.RouteTrace = null; rig.Cuda.RouteTrace = null; }
+        int total = 0, same = 0;
+        foreach (var (slot, sel) in cpuSel)
+        {
+            Assert.True(cudaSel.TryGetValue(slot, out var us) && us.Count == sel.Count, $"slot {slot}: the CUDA host routed a different number of rows");
+            int k = sel.Count / tokens.Length;
+            for (int t = 0; t < tokens.Length; t++)
+            {
+                total++;
+                if (sel.Skip(t * k).Take(k).OrderBy(x => x).SequenceEqual(us!.Skip(t * k).Take(k).OrderBy(x => x))) same++;
+            }
+        }
+        _out.WriteLine($"routing: {same} of {total} (slot, token) expert sets equal the CPU's ({(double)same / total:P1})");
+        Assert.True(total >= tokens.Length * 4, "too few routed rows were captured");
+        Assert.True(same >= 0.9 * total, $"only {same} of {total} routed rows select the CPU's experts: a router defect, not near-tie flips");
     }
 
     /// <summary>Unrounded in-batch conv history (the pre-#2039 behaviour) is below the parity band by design; the row-invariance gate is what kills it: the batch and sequential rows then differ.</summary>

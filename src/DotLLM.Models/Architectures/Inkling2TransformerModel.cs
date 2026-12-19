@@ -183,6 +183,9 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
     /// <summary>Test/diagnostic hook (#2143): each MoE slot's expert selection <c>[T, top-k]</c> and selection scores <c>sigmoid(logit) + bias</c> <c>[T, E]</c> (null = off, zero cost).</summary>
     internal Action<int, int[], float[]>? RouteTrace { get; set; }
 
+    /// <summary>Diagnostic seam (#2181): receives (slot, selected experts [T * K], their final routing weights [T * K]) after each routing step, so a backend's forward can be replayed with the CPU's exact selections.</summary>
+    internal Action<int, int[], float[]>? RouteWeightTrace { get; set; }
+
     private Inkling2TransformerModel(ModelConfig config, GgufFile? gguf, Layer[] layers, nint tokenEmbed, MatRef output,
                                      F32Ref tokEmbNorm, F32Ref outputNorm, F32Ref outputResQuery, Inkling2Options options,
                                      ComputeThreadPool? pool, bool ownsPool, List<nint> owned, long narrowedBytes, long f32ControllerBytes)
@@ -1003,6 +1006,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             for (int i = 0; i < K; i++)
                 selWeight[t * K + i] = sig[selExpert[t * K + i]] / sum * _c.ExpertWeightsScale;
         }
+        RouteWeightTrace?.Invoke(slot, selExpert.Slice(0, T * K).ToArray(), selWeight.Slice(0, T * K).ToArray());
         if (RouteTrace is { } routeTrace)
         {
             var scores = new float[T * E];

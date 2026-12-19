@@ -683,6 +683,9 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
     /// <summary>Diagnostic seam: receives (slot, selected experts [T * topk], empty scores) after each routing step. Null in production.</summary>
     internal Action<int, int[], float[]>? RouteTrace { get; set; }
 
+    /// <summary>Diagnostic seam (#2181): given (slot, first position of the chunk, rows), returns the experts [rows * topk] and routing weights [rows * topk] to use INSTEAD of the router kernel's, or null to keep the kernel's. Replays the CPU's exact selections so a divergence can be attributed to a top-k near-tie flip rather than a kernel fault. Null in production.</summary>
+    internal Func<int, int, int, (int[] Sel, float[] Weights)?>? ForcedRoute { get; set; }
+
     /// <summary>Diagnostic seam: downloads the first <paramref name="rows"/> rows of an F16 activation buffer and hands them to <see cref="Trace"/> (a stage-by-stage comparison against the CPU's trace). Zero cost when unset.</summary>
     private void TraceAct(string name, nint dev, int rows)
     {
@@ -895,11 +898,11 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         if (hasMsg) Control(_mixed2, loop!, 3, lw.FfnNorm, _mn, T, slotIx, ip);
         else Rms(_mixed2, lw.FfnNorm, _mn, T, _eps);
 
-        RecordMoe(slotIx, ip, lw, T);
+        RecordMoe(slotIx, ip, lw, T, pos0);
         _k.Conv(_moe, lw.FfnPostConv, 0, ss.FfnConv, _ffnInp, outBuf, H, T, 1, stF16, round, s);
     }
 
-    private void RecordMoe(int slotIx, int ip, Layer lw, int T)
+    private void RecordMoe(int slotIx, int ip, Layer lw, int T, int pos0)
     {
         nint s = _stream.Handle;
         int H = _H, P = T * _topk;
@@ -912,6 +915,14 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
             LoraDense(slotIx, ip, Inkling2Lora.Router, _mn, rDelta, T, H, _experts);
         }
         _k.Route(lw.Router, _mn, lw.ExpBias, rDelta, _sel, _selW, H, _experts, _topk, _c.ExpertWeightsScale, T, s);
+        if (ForcedRoute is { } forced && forced(slotIx, pos0, T) is { } fr)
+        {
+            _stream.Synchronize();
+            var hw = new Half[T * _topk];
+            for (int i = 0; i < hw.Length; i++) hw[i] = (Half)fr.Weights[i];
+            fixed (int* pSel = fr.Sel) CudaDriverApi.cuMemcpyHtoD_v2(_sel, (nint)pSel, (nuint)((long)T * _topk * sizeof(int))).ThrowOnError();
+            fixed (Half* pW = hw) CudaDriverApi.cuMemcpyHtoD_v2(_selW, (nint)pW, (nuint)((long)T * _topk * sizeof(ushort))).ThrowOnError();
+        }
         if (RouteTrace is { } routeTrace)   // diagnostic seam: the selected experts of this chunk (scores are not kept on the device)
         {
             _stream.Synchronize();

@@ -71,10 +71,20 @@ public sealed unsafe class CudaInkling2LoraTests
     /// <summary>The base noise floor: the largest CUDA-vs-CPU logit mismatch of the BASE model on the prompt.</summary>
     private static float Floor(Inkling2CudaRig rig) => MaxAbs(Sub(rig.CudaRun(Prompt), CpuRun(rig.Cpu, Prompt)));
 
-    private (float Effect, float Err, float Floor, float CudaDelta) MeasureDelta(Inkling2CudaRig rig, ILoraAdapter adapter, int[] tokens)
+    /// <summary>
+    /// With <paramref name="forceRoutes"/> the CUDA forwards replay the CPU's expert selections and routing weights (base with the base routes, adapted with the adapted ones): a top-k near-tie flip, seeded by the ordinary ~2.5e-3
+    /// F16 / Q8 activation error and worth a whole expert swap, then cannot masquerade as an adapter mismatch (#2181; the 3060 stage tables show every stage near the floor until the first flipped row). Every other kernel is the real one.
+    /// The router itself is still covered: not forced for the router group, and by <c>CudaInkling2ModelTests.Routing_MatchesTheCpuOnMostRows</c>.
+    /// </summary>
+    private (float Effect, float Err, float Floor, float CudaDelta) MeasureDelta(Inkling2CudaRig rig, ILoraAdapter adapter, int[] tokens, bool forceRoutes = false)
     {
-        float[] cb = CpuRun(rig.Cpu, tokens), ca = CpuRun(rig.Cpu, tokens, adapter);
-        float[] ub = rig.CudaRun(tokens), ua = rig.CudaRun(tokens, adapter);
+        float[] cb, ca, ub, ua;
+        if (forceRoutes)
+        {
+            var (b, rb) = CpuRunRouted(rig.Cpu, tokens); var (a, ra) = CpuRunRouted(rig.Cpu, tokens, adapter);
+            cb = b; ca = a; ub = rig.CudaRunForced(tokens, rb); ua = rig.CudaRunForced(tokens, ra, adapter);
+        }
+        else { cb = CpuRun(rig.Cpu, tokens); ca = CpuRun(rig.Cpu, tokens, adapter); ub = rig.CudaRun(tokens); ua = rig.CudaRun(tokens, adapter); }
         float[] dCpu = Sub(ca, cb), dCuda = Sub(ua, ub);
         return (MaxAbs(dCpu), MaxAbs(Sub(dCuda, dCpu)), MaxAbs(Sub(ub, cb)), MaxAbs(dCuda));
     }
@@ -91,14 +101,14 @@ public sealed unsafe class CudaInkling2LoraTests
     }
 
     /// <summary>The same comparison at several amplitudes (see <see cref="AmpsFor"/>): every amplitude must be observable, and at least two of three must sit within the floor-based bound. Floor, effect and mismatch are printed per amplitude.</summary>
-    private void CompareMajority(Inkling2CudaRig rig, Func<float, ILoraAdapter> build, float[] amps, string what, int[]? tokens = null)
+    private void CompareMajority(Inkling2CudaRig rig, Func<float, ILoraAdapter> build, float[] amps, string what, int[]? tokens = null, bool forceRoutes = false)
     {
         int clean = 0;
         var cells = new List<string>();
         foreach (float amp in amps)
         {
             using var adapter = (IDisposable)build(amp);
-            var (effect, err, floor, cudaDelta) = MeasureDelta(rig, (ILoraAdapter)adapter, tokens ?? Prompt);
+            var (effect, err, floor, cudaDelta) = MeasureDelta(rig, (ILoraAdapter)adapter, tokens ?? Prompt, forceRoutes);
             bool ok = err <= Bound(floor, effect) && cudaDelta > 0.5f * effect;
             _out.WriteLine($"{what} amp {amp}: floor {floor:G3}, CPU effect {effect:G4}, CUDA effect {cudaDelta:G4}, mismatch {err:G3} ({err / effect:P1}), bound {Bound(floor, effect):G3} -> {(ok ? "clean" : "FLIP/MISMATCH")}");
             Assert.True(effect > Observable * floor && effect > MinEffect, $"{what} amp {amp}: not observable: effect {effect} against {Observable}x the base parity floor {floor}");
@@ -115,7 +125,8 @@ public sealed unsafe class CudaInkling2LoraTests
     public void SiteGroup_MatchesTheCpuDelta(string group)
     {
         using var rig = Inkling2CudaRig.Build(chunk: 128);
-        CompareMajority(rig, a => rig.Fx.BuildAdapter("g", SitesOfGroup(rig.Fx, group), 5, Alpha, amplitude: a), AmpsFor(group), group);
+        // The router group changes the router itself, so its selections must stay the CUDA kernel's; every other group replays the CPU's routes (see MeasureDelta).
+        CompareMajority(rig, a => rig.Fx.BuildAdapter("g", SitesOfGroup(rig.Fx, group), 5, Alpha, amplitude: a), AmpsFor(group), group, forceRoutes: group != "mlp.gate");
     }
 
     [SkippableTheory]
@@ -205,8 +216,9 @@ public sealed unsafe class CudaInkling2LoraTests
         using var rig = Inkling2CudaRig.Build(chunk: 4);
         using var adapter = rig.Fx.BuildAdapter("all", rig.Fx.AllSites(), 5, Alpha);
         int[] prompt = Long[..20], steps = Long[20..];
-        float[] cb = CpuDecode(rig.Cpu, prompt, steps), ca = CpuDecode(rig.Cpu, prompt, steps, adapter);
-        float[] ub = rig.CudaDecode(prompt, steps), ua = rig.CudaDecode(prompt, steps, adapter);
+        // The CUDA decodes replay the CPU's expert selections call by call (#2181): a near-tie flip is a whole expert swap and is not what this test measures; the router is covered by Routing_MatchesTheCpuOnMostRows.
+        var (cb, rb) = CpuDecodeRouted(rig.Cpu, prompt, steps); var (ca, ra) = CpuDecodeRouted(rig.Cpu, prompt, steps, adapter);
+        float[] ub = rig.CudaDecodeForced(prompt, steps, rb), ua = rig.CudaDecodeForced(prompt, steps, ra, adapter);
         float effect = MaxAbs(Sub(ca, cb)), err = MaxAbs(Sub(Sub(ua, ub), Sub(ca, cb))), floor = MaxAbs(Sub(ub, cb));
         _out.WriteLine($"decode: floor {floor:G3}, effect {effect:G4}, delta mismatch {err:G3} ({err / effect:P1}), bound {Bound(floor, effect):G3}");
         Assert.True(effect > Observable * floor);

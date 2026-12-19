@@ -149,6 +149,90 @@ internal sealed unsafe class Inkling2CudaRig : IDisposable
         return rows.ToArray();
     }
 
+    // ───────────────────────────── CPU routes, replayed on CUDA (#2181) ─────────────────────────────
+
+    /// <summary>The experts the CPU reference selected (and their routing weights) per routing slot, for one forward call: what <see cref="CudaRunForced"/> replays on the CUDA host.</summary>
+    public sealed class CpuRoutes
+    {
+        public readonly SortedDictionary<int, List<int>> Sel = [];
+        public readonly SortedDictionary<int, List<float>> Weights = [];
+        public int TopK;
+        internal void Add(int slot, int[] sel, float[] w, int rows)
+        {
+            if (!Sel.TryGetValue(slot, out var l)) { Sel[slot] = l = []; Weights[slot] = []; }
+            l.AddRange(sel); Weights[slot].AddRange(w);
+            TopK = rows > 0 ? sel.Length / rows : TopK;
+        }
+        /// <summary>The CPU's choice for rows <paramref name="row0"/>.. of <paramref name="slot"/>, or null when this slot was not routed on the CPU (the router kernel then decides).</summary>
+        public (int[] Sel, float[] Weights)? Slice(int slot, int row0, int rows)
+        {
+            if (!Sel.TryGetValue(slot, out var l) || TopK == 0) return null;
+            return (l.Skip(row0 * TopK).Take(rows * TopK).ToArray(), Weights[slot].Skip(row0 * TopK).Take(rows * TopK).ToArray());
+        }
+    }
+
+    /// <summary>CPU logits of every row on a fresh sequence, with the routes the CPU took.</summary>
+    public static (float[] Logits, CpuRoutes Routes) CpuRunRouted(Inkling2TransformerModel m, int[] tokens, ILoraAdapter? adapter = null, bool lastOnly = false)
+    {
+        var routes = new CpuRoutes();
+        m.RouteWeightTrace = (slot, sel, w) => routes.Add(slot, sel, w, tokens.Length);
+        try { return (CpuRun(m, tokens, adapter, lastOnly), routes); }
+        finally { m.RouteWeightTrace = null; }
+    }
+
+    /// <summary>CUDA logits of every row with the router replaced by the CPU's selections and weights (every other kernel is the real one).</summary>
+    public float[] CudaRunForced(int[] tokens, CpuRoutes routes, ILoraAdapter? adapter = null, bool lastOnly = false)
+    {
+        Cuda.ForcedRoute = (slot, pos0, t) => routes.Slice(slot, pos0, t);
+        try { return CudaRun(tokens, adapter, lastOnly); }
+        finally { Cuda.ForcedRoute = null; }
+    }
+
+    /// <summary>CPU decode rows with the routes of every call (the prefill first, then one per step).</summary>
+    public static (float[] Rows, List<CpuRoutes> Calls) CpuDecodeRouted(Inkling2TransformerModel m, int[] prompt, int[] steps, ILoraAdapter? adapter = null)
+    {
+        var calls = new List<CpuRoutes>();
+        using var st = m.CreateState();
+        var cur = new CpuRoutes(); int curRows = prompt.Length;
+        m.RouteWeightTrace = (slot, sel, w) => cur.Add(slot, sel, w, curRows);
+        try
+        {
+            using (var _ = m.ForwardWithState(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, st, true, adapter)) { }
+            calls.Add(cur);
+            var rows = new List<float>();
+            for (int i = 0; i < steps.Length; i++)
+            {
+                cur = new CpuRoutes(); curRows = 1;
+                using var r = m.ForwardWithState([steps[i]], [prompt.Length + i], -1, st, false, adapter);
+                rows.AddRange(Copy(r));
+                calls.Add(cur);
+            }
+            return (rows.ToArray(), calls);
+        }
+        finally { m.RouteWeightTrace = null; }
+    }
+
+    /// <summary>CUDA decode rows (the shape of <see cref="CpuDecodeRouted"/>) replaying the CPU's routes call by call.</summary>
+    public float[] CudaDecodeForced(int[] prompt, int[] steps, List<CpuRoutes> calls, ILoraAdapter? adapter = null)
+    {
+        Cuda.ResetSequenceState();
+        int call = 0, start = 0;
+        Cuda.ForcedRoute = (slot, pos0, t) => calls[call].Slice(slot, pos0 - start, t);
+        try
+        {
+            using (var _ = ((IModel)Cuda).Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, null, adapter, null, true)) { }
+            var rows = new List<float>();
+            for (int i = 0; i < steps.Length; i++)
+            {
+                call = i + 1; start = prompt.Length + i;
+                using var r = ((IModel)Cuda).Forward([steps[i]], [prompt.Length + i], -1, null, adapter, null, false);
+                rows.AddRange(Copy(r));
+            }
+            return rows.ToArray();
+        }
+        finally { Cuda.ForcedRoute = null; }
+    }
+
     // ───────────────────────────── comparisons ─────────────────────────────
 
     public static float MaxAbs(float[] a) { float m = 0; foreach (float v in a) m = Math.Max(m, Math.Abs(v)); return m; }
