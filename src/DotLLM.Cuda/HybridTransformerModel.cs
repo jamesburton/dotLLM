@@ -769,6 +769,9 @@ public sealed unsafe class HybridTransformerModel : IModel
             if (_isMuse)
                 ProjectGpu(lw.AttnGateQuant, lw.AttnGateQuantType, lw.AttnGateF16, _gpuState.NormOutput, _gpuState.FfnGate,
                     lw.AttnGateOutputDim, lw.AttnGateInputDim, seqLen);
+            // Gate LoRA (#2428): the delta joins the pre-sigmoid gate logits, where the merged-weights model has it (CudaTransformerModel, #2418).
+            if (_isMuse && _currentAdapter is not null)
+                ApplyLoraDeltaDeviceGpu(layer, "attn_gate", _gpuState.NormOutput, _gpuState.FfnGate, seqLen);
 
             if (lw.QBias != 0) _kernels.LaunchBiasAdd(_gpuState.Q, lw.QBias, lw.QOutputDim, seqLen, s);
             if (lw.KBias != 0) _kernels.LaunchBiasAdd(_gpuState.K, lw.KBias, lw.KOutputDim, seqLen, s);
@@ -1086,6 +1089,8 @@ public sealed unsafe class HybridTransformerModel : IModel
                         var rwGate = rl?.AttnGate ?? default;
                         GemmInterleaved(lw.AttnGateWeight, lw.AttnGateQuantType, normOut, ffnGate, lw.AttnGateOutputDim, lw.AttnGateInputDim, seqLen,
                             IsCompatiblePreQuant(lw.QQuantType, lw.AttnGateQuantType) ? preQuantNorm : null, in rwGate);
+                        if (_currentAdapter is not null)   // gate LoRA on the pre-sigmoid logits (#2428)
+                            ApplyLoraDeltaCpu(layer, "attn_gate", normOut, ffnGate, seqLen, lw.AttnGateInputDim, lw.AttnGateOutputDim);
                         TensorPrimitives.Sigmoid(new ReadOnlySpan<float>(ffnGate, seqLen * lw.AttnGateOutputDim),
                                                  new Span<float>(ffnGate, seqLen * lw.AttnGateOutputDim));
                     }
