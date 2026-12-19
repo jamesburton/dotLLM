@@ -87,7 +87,7 @@ public sealed class Cascade3TokenizerParityTests
 
     /// <summary>
     /// The fixture can tell pre-tokenizers apart: with the same vocabulary and merges, the pixtral (llama3 group) and default (GPT-2) pipelines
-    /// produce different ids on the digit/camel/slash cases. Without this a passing parity test could be a fixture without discriminating text.
+    /// produce different ids on the scripts/marks (pixtral) and camel/CRLF/code (default) cases. Without this a passing parity test could be a fixture without discriminating text.
     /// </summary>
     [SkippableFact]
     public void Fixture_DiscriminatesTekkenFromPixtralAndDefault()
@@ -112,9 +112,15 @@ public sealed class Cascade3TokenizerParityTests
         }
         _output.WriteLine("tekken != pixtral on: " + string.Join(", ", differsFromPixtral));
         _output.WriteLine("tekken != default on: " + string.Join(", ", differsFromDefault));
-        Assert.Contains("digits_groups", differsFromPixtral);
-        Assert.Contains("digits_groups", differsFromDefault);
+        // Measured, not assumed: the tekken vocabulary has only single-digit number tokens, so splitting digits one by one (tekken) or in groups of
+        // three (pixtral/llama3) yields the SAME ids, and camel-case runs merge identically too. Tekken and pixtral differ here only where combining
+        // marks / non-Latin scripts decide the split. The default (GPT-2) pipeline differs on code, CR/LF, punctuation and camel case.
+        Assert.Contains("unicode_scripts", differsFromPixtral);
+        Assert.Contains("combining_marks", differsFromPixtral);
+        Assert.DoesNotContain("digits_groups", differsFromPixtral);
         Assert.Contains("camel_and_caps", differsFromDefault);
+        Assert.Contains("crlf", differsFromDefault);
+        Assert.Contains("code", differsFromDefault);
     }
 
     private static BpeTokenizer LoadWithPre(GgufMetadata md, string pre)

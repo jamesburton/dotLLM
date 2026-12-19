@@ -29,13 +29,15 @@ weather = {"type": "function", "function": {"name": "get_weather", "description"
                "days": {"type": "integer"}}, "required": ["city"]}}}
 nested = {"type": "function", "function": {"name": "create_event", "description": "Create a calendar event",
           "parameters": {"type": "object", "properties": {
-              "title": {"type": "string"},
+              "title": {"type": "string"}, "note": {"type": "string"}, "n": {"type": "integer"}, "ok": {"type": "boolean"},
               "attendees": {"type": "array", "items": {"type": "string"}, "description": "Emails"},
               "when": {"type": "object", "properties": {"start": {"type": "string"}, "all_day": {"type": "boolean"}},
                        "required": ["start"], "additionalProperties": False}},
               "required": ["title", "when"], "additionalProperties": False}}}
-extra = {"type": "function", "function": {"name": "search", "description": "Search", "strict": True,
+extra = {"type": "function", "function": {"name": "search", "description": "Search",
          "parameters": {"type": "object", "properties": {"q": {"type": "string", "default": "x", "minLength": 2}}, "required": ["q"]}}}
+strict = {"type": "function", "function": {"name": "search", "description": "Search", "strict": True,
+          "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}}}
 G = {"add_generation_prompt": True}
 think_hist = [U("q1"), A("a1", reasoning_content="  thought one \n"), U("q2"), A("a2", reasoning_content="thought two"), U("q3")]
 inline_hist = [U("q1"), A("<think>inline thought</think>\n\nanswer one"), U("q2"), A("<think>unclosed"), U("q3")]
@@ -63,6 +65,7 @@ cases = [
     ("tools_thinking_off", {"messages": [U("Weather in Paris?")], "tools": [weather], "enable_thinking": False, **G}),
     ("tools_nested_schema", {"messages": [U("Book it")], "tools": [nested, weather], **G}),
     ("tools_extra_keys", {"messages": [U("x")], "tools": [extra], **G}),
+    ("tools_function_level_extra_key_strict", {"messages": [U("x")], "tools": [strict], **G}),   # evaluator arm only: ToolDefinition has no `strict`
     ("tools_empty_list", {"messages": [U("x")], "tools": [], **G}),
     ("tool_call_roundtrip", {"messages": tc_hist[:3] + [U("thanks")], "tools": [weather], **G}),
     ("tool_call_single_result_gen", {"messages": tc_hist[:3], "tools": [weather], **G}),
