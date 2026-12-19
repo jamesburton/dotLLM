@@ -129,6 +129,72 @@ public sealed class VulkanMoeGroupedIqCoopmatTests
     }
 
     /// <summary>
+    /// #2432: a STRUCTURED IQ4_NL bank that pins every codebook entry, the nibble order and the expert stride on their own. The random-byte
+    /// theory above cannot see a single wrong codebook entry (one entry off by 1 moves the output by ~0.4% of its rms, inside the F16-operand
+    /// envelope; that mutant survived it). Here row <c>16p + i</c> of expert <c>e</c> holds the same code in every weight of its pattern: pattern 0
+    /// all nibbles <c>i</c>, pattern 1 low nibbles <c>i</c> over high nibbles <c>15 - i</c>, pattern 2 the reverse, pattern 3 low <c>i</c> over high 0.
+    /// The activation is 1 on the low half of every block and 3 on the high half, so a swapped nibble order changes the sum. Every output
+    /// row is then a single product, checked to 2e-3 relative against the CPU dequant dotted in double; the two experts carry different block
+    /// scales, so a wrong expert offset reads the other scale.
+    /// </summary>
+    [SkippableFact]
+    public void Grouped_Iq4Nl_StructuredBank_EveryCodebookEntryNibbleOrderAndExpertStride()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var device = VulkanDevice.Create();
+        Skip.IfNot(MoeGroupedMatmulIqCoopmatKernel.IsSupportedOn(device, spvDir, MoeIqQuant.IQ4_NL), "coopmat / native wave64 / SPIR-V unavailable.");
+
+        const int m = 64, k = 128, E = 2;
+        int[] counts = [3, 5];
+        int rows = counts.Sum();
+        uint[] offsets = [0u, 3u, 8u];
+        int[] expertOfRow = [0, 0, 0, 1, 1, 1, 1, 1];
+        int rowBytes = (k / 32) * 18;
+        byte[] bank = new byte[(long)E * m * rowBytes];
+        for (int e = 0; e < E; e++)
+            for (int r = 0; r < m; r++)
+            {
+                int pattern = r / 16, i = r % 16;
+                for (int blk = 0; blk < k / 32; blk++)
+                {
+                    long off = ((long)e * m + r) * rowBytes + blk * 18L;
+                    BitConverter.TryWriteBytes(bank.AsSpan((int)off, 2), (Half)(0.01f * (e + 1)));
+                    for (int j = 0; j < 16; j++)
+                    {
+                        int lo = pattern == 2 ? 15 - i : i;
+                        int hi = pattern switch { 0 => i, 1 => 15 - i, 2 => i, _ => 0 };
+                        bank[off + 2 + j] = (byte)(lo | (hi << 4));
+                    }
+                }
+            }
+        float[] x = new float[(long)rows * k];
+        for (int t = 0; t < rows; t++)
+            for (int c = 0; c < k; c++) x[(long)t * k + c] = (c % 32) < 16 ? 1.0f : 3.0f;
+
+        using var bufW = device.Allocate((bank.Length + 3L) & ~3L);
+        using var bufX = device.Allocate((long)rows * k * sizeof(float));
+        using var bufOff = device.Allocate(MoeBuildTileListKernel.OffsetsBufferUints(E, rows) * sizeof(uint));
+        using var bufY = device.Allocate((long)rows * m * sizeof(float));
+        device.Upload(bank, bufW);
+        device.Upload(x, bufX);
+        device.Upload(MemoryMarshal.AsBytes<uint>(offsets), bufOff);
+        using var kernel = MoeGroupedMatmulIqCoopmatKernel.Create(device, spvDir, MoeIqQuant.IQ4_NL);
+        kernel.Launch(bufW, bufX, bufOff, bufY, m, k, rows, E, maxRowsPerExpert: counts.Max());
+        float[] y = new float[(long)rows * m];
+        device.Download(bufY, y);
+
+        float[] expected = CpuOracle(bank, QuantizationType.IQ4_NL, expertOfRow, x, m, k, rows, rowBytes);
+        float worstRel = 0;
+        for (int i = 0; i < y.Length; i++)
+        {
+            float rel = MathF.Abs(y[i] - expected[i]) / MathF.Max(MathF.Abs(expected[i]), 1e-2f);
+            worstRel = MathF.Max(worstRel, rel);
+            Assert.True(rel <= 2e-3f, $"row {i / m} col {i % m} (expert {expertOfRow[i / m]}, pattern {(i % m) / 16}, code {(i % m) % 16}): got {y[i]:G9}, expected {expected[i]:G9}");
+        }
+        Assert.True(expected.Max(MathF.Abs) > 1.0f && expected.Min() < -1.0f, "reference must span both signs and a real magnitude");
+    }
+
+    /// <summary>
     /// Issue #1348: the 32-token-tile variants must reproduce the 16-token kernel BIT FOR BIT (each output element sees the same K-ordered MMA
     /// chain; only the number of token columns per workgroup changed) and stay inside the CPU-dequant envelope. Expert row counts straddle the
     /// 16/32 tile edges (15, 16, 17, 31, 32, 33, 48, 64, 100, 128) so the skipped second half, the full second half and the ragged tail are all hit.
