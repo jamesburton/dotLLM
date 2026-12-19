@@ -33,6 +33,11 @@ public sealed class VulkanGlimmerOperandProbe
         using var cm1 = MatMulMmqCm1Kernel.TryCreate(device, spvDir, QuantizationType.Q4_K);
         using var quant = QuantizeQ8_1RowsKernel.TryCreate(device, spvDir);
         _out.WriteLine($"cm1 available: {cm1 is not null}, quantize available: {quant is not null}");
+        var cmTiles = new List<(string Tag, MatMulMmqCm1Kernel K)>();
+        foreach (var (tm, tn, t512) in new[] { (64, 128, false), (128, 64, false), (128, 128, false), (128, 128, true) })
+            if (MatMulMmqCm1Kernel.TryCreateQ4KTileVariant(device, spvDir, tm, tn, t512) is { } kv)
+                cmTiles.Add(($"cm1 {tm}x{tn}{(t512 ? "t512" : "")}", kv));
+        using var cmTilesDispose = new DisposeAll(cmTiles.Select(t => (IDisposable)t.K));
 
         int[] ns = Environment.GetEnvironmentVariable("DOTLLM_GLIMMER_PROBE_N") is { Length: > 0 } nv
             ? nv.Split(',').Select(int.Parse).ToArray() : [512, 256];
@@ -82,6 +87,8 @@ public sealed class VulkanGlimmerOperandProbe
                     {
                         double tq = Time((cb, i) => cm1.Record(cb, w, xq[i], xds[i], c, m, k, n));
                         line += $" | q8_1 cm1 {T(tq)}";
+                        foreach (var (tag, kv) in cmTiles)
+                            line += $" | {tag} {T(Time((cb, i) => kv.Record(cb, w, xq[i], xds[i], c, m, k, n)))}";
                     }
                     if (quant is not null)
                     {
@@ -173,4 +180,10 @@ public sealed class VulkanGlimmerMmvqProbe
             }
         }
     }
+}
+
+internal sealed class DisposeAll(IEnumerable<IDisposable> items) : IDisposable
+{
+    private readonly List<IDisposable> _items = items.ToList();
+    public void Dispose() { foreach (var d in _items) d.Dispose(); }
 }
