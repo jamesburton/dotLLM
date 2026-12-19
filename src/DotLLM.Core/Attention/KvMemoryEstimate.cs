@@ -52,7 +52,7 @@ public static class KvMemoryEstimate
         ArgumentNullException.ThrowIfNull(layout);
         ArgumentOutOfRangeException.ThrowIfNegative(maxSeqLen);
         var rows = geometry.HasSlidingWindows ? new SlidingWindowRows(geometry, maxSeqLen, growOnly, baseAlignment) : null;
-        long steady = 0, scratchBytes = 0, resizeExtra = 0;
+        long steady = 0, scratchBytes = 0, growthSum = 0, oldestMoving = 0;
         for (int l = 0; l < geometry.LayerCount; l++)
         {
             int cap = rows?.CapacityOf(l) ?? maxSeqLen;
@@ -62,14 +62,21 @@ public static class KvMemoryEstimate
             if (scratch != KvMoveScratch.None)
                 scratchBytes = Math.Max(scratchBytes, rows.MaxKeptRows(l) * layout.RowBytes(l));
 
-            // The largest ring a single append can ask for (SlidingWindowRows.TryPlan: capacity = maxPos - newBase + 1).
+            // The largest ring one append can ask for (SlidingWindowRows.TryPlan: capacity = maxPos - newBase + 1). EVERY windowed layer regrows in the
+            // same forward and keeps the bigger buffer (CUDA until a later compaction shrinks it, Vulkan for good), so the growth of all of them adds up.
             int w = geometry.SlidingWindowOf(l);
             long grown = Math.Min(maxSeqLen, (long)appendRows + (w - 1 + SlidingWindowRows.Margin) + (baseAlignment - 1));
             if (appendRows > 0 && grown > cap)
-                resizeExtra = Math.Max(resizeExtra, layout.LayerBytes(l, (int)grown));
+            {
+                growthSum += layout.LayerBytes(l, (int)grown) - layout.LayerBytes(l, cap);
+                // The layer being moved holds its old and its new buffer at once. Its old buffer may already be a grown one (appends after a growth), so
+                // the bound is the grown size, not the base capacity.
+                oldestMoving = Math.Max(oldestMoving, layout.LayerBytes(l, (int)grown));
+            }
         }
 
         steady += layout.FixedBytes;
+        long resizeExtra = growthSum > 0 ? growthSum + oldestMoving : 0;
         return new KvEstimate(steady, scratch == KvMoveScratch.Persistent ? scratchBytes : 0, scratch == KvMoveScratch.Transient ? scratchBytes : 0, resizeExtra);
     }
 

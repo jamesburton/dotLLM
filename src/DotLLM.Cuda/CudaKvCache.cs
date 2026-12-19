@@ -101,7 +101,7 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
         // #1848: admitted against free VRAM before anything is allocated. Under WDDM a cache past dedicated VRAM is not refused by
         // the driver, it lands in shared system memory and every attention read crosses PCIe. The refusal names the remedies; the
         // engine evicts retained prefix entries and retries before it gives up (TextGenerator.AllocateKvCache).
-        CudaAdmission.EnsureFits($"KV cache (f16) for {maxSeqLen} tokens", EstimateKv(geometry, maxSeqLen).PeakBytes);   // rings + the compaction staging peak (#2440)
+        CudaAdmission.EnsureFits($"KV cache (f16) for {maxSeqLen} tokens", EstimateKv(geometry, maxSeqLen, SlidingWindowRows.MaxAppendWithoutGrowth(geometry)).PeakBytes);   // rings + the compaction staging peak (#2440)
 
         for (int i = 0; i < _numLayers; i++)
         {
@@ -181,6 +181,8 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
         nint src = buffer + (nint)((long)m.Shift * rowBytes);
         if (m.Resize)
         {
+            // A ring that outgrows its buffer (an append past MaxAppendWithoutGrowth) is admitted here, so it is refused instead of spilling into system memory (#2440).
+            CudaAdmission.EnsureFits("KV ring regrow", (long)m.Capacity * rowBytes);
             CudaDriverApi.cuMemAlloc_v2(out nint nb, (nuint)((long)m.Capacity * rowBytes)).ThrowOnError();
             if (keep > 0) CudaDriverApi.cuMemcpyDtoD_v2(nb, src, keep).ThrowOnError();
             CudaDriverApi.cuMemFree_v2(buffer);
