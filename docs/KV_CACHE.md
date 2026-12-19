@@ -694,6 +694,32 @@ only plans (`TryPlan` / `Commit`); each backend carries out the move.
 - Tests: `FlintVulkanCompactKvTests` (synthetic Flint, window 20: an overlapping in-ring compaction, a grown ring and direct decode
   compactions against the full-length F16 cache and the CPU compact cache; rollback within / past the margin; reset and reuse).
 
+### Muse Glimmer ring contract (#2410; CPU + Vulkan + CUDA)
+
+Muse Glimmer 1.5 has 39 sliding layers (window 2048, RoPE) and 13 global layers (NoPE), pattern [S, S, S, G]. At 1M context only the 13 global layers may grow.
+There is **one ring design on every device**: the compacting buffer of `SlidingWindowRows` (`DotLLM.Core.Attention`, #1169 / #1176), not modular
+indexing. A device port implements exactly this contract and no other layout:
+
+1. **Geometry.** `KvGeometry.FromConfig(config, compactSlidingWindows: true)` marks layer `l` windowed with `W = config.SlidingWindowOf(l)` (2048 on S layers, 0 on G).
+   Global layers use absolute rows, `maxSeqLen` capacity.
+2. **Rows.** A windowed layer owns `2 * (W - 1 + 64)` rows (`+ baseAlignment - 1` where the kernels tile from row 0: Vulkan 256 -> `SlidingWindowRows(..., baseAlignment: 256)`).
+   Row `r` holds absolute position `BaseOf(layer) + r`. Rows are stored **after RoPE** (S layers), so a move never re-rotates; G layers have no RoPE.
+3. **Append.** Before writing positions `[minPos, maxPos]`, call `TryPlan(layer, minPos, maxPos, currentLength, out move)`. If true, copy `move.Keep` rows from row
+   `move.Shift` to row 0 (overlap-safe: staging copy when ranges overlap; grow the buffer first when `move.Resize`), then `Commit(layer, move)`. Then write position `p` at row `p - BaseOf(layer)`.
+   `TryPlan` throws on a write below the base. This must be recorded on the device (no host round trip) in the same command stream / stream order as the write.
+4. **Attention positions.** Pass the kernel `positionOffset - base` and `seqKv - base`, where `base = BaseOf(layer)`. Masks are relative, so the window test is
+   `kv_rel > q_rel - W` unchanged (a key is visible iff `q_pos - k_pos < W`, the current key included: llama.cpp `LLAMA_SWA_TYPE_STANDARD`); the kernels need no ring awareness.
+   The flash-decode / split-KV partitioning must be computed on `seqKv - base` too.
+5. **Rollback / prefix reuse.** `CanTruncateTo(n)` is false once a windowed layer dropped rows a query at `n` needs (64-row margin); the prompt cache then treats a hit as a miss.
+   Truncating to 0 always works. Prefix-snapshot copy of a windowed layer starts at its base.
+6. **Quantized KV.** The ring must hold whatever the device's default KV format stores (Vulkan tq8 codes + norms #2299, CUDA F16), moved as stored; moving rows never re-quantizes.
+7. **Bytes.** KV per token per layer, F16: `2 (K,V) * 2 KV heads * 128 * 2 B = 1 KiB`. At 1M: 13 global layers = 13 GiB F16, plus 39 rings of ~4.2K rows = 0.16 GiB.
+8. **Tests every port needs.** (a) compact vs full-length cache, bit-identical (or within the dtype's rounding) attention across >= 2 compactions with a window smaller than the prompt;
+   (b) one oversized chunk (> ring free half); (c) decode-step compactions; (d) rollback inside and past the margin; (e) a prompt/context where `pos > 2 * (W - 1 + 64)` so the ring wraps.
+   Mutants: window off by one, base not subtracted, compaction copy range off by one (each must fail (a)).
+
+Reference implementations: CPU `SimpleKvCache` / `QuantizedKvCache`, Vulkan `VulkanKvCache.RecordUpdate`. The synthetic Muse Glimmer GGUF (`MuseGlimmerGgufTests`, window 4) is the fixture.
+
 ## Paged KV-Cache
 
 Inspired by OS virtual memory paging. This is the **memory management** half of PagedAttention (vLLM): block-based allocation, ref counting, CoW. The **kernel** half (attention reading non-contiguous blocks directly) is the default on CPU since #1268 (the attention kernel reads F16/Q8_0 blocks in place, prefill and decode) and the default for CUDA decode since #1839 (issue #200's kernel; `DOTLLM_ATTN_PAGED_NATIVE=0` opts out; prefill still gathers — see the CUDA section below; #1270 tracks the CUDA follow-up). Any future Vulkan paged cache still needs it.

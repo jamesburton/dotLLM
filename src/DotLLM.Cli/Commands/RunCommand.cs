@@ -1419,7 +1419,10 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                     repackedBytes > 0 ? "(memory-mapped, +repacked below)" : "(memory-mapped)")));
                 if (repackedBytes > 0)
                     bodyLines.Add(new Markup(MemLine("Repacked (R4)", repackedBytes, "(committed)")));
-                bodyLines.Add(new Markup(MemLine("Compute", computeBytes, null)));
+                // A GPU model reports its device-side weight image here too (ComputeMemoryBytes = scratch + uploaded weights), so on UMA
+                // (zero-copy import) or a resident copy it overlaps the "Weights" line; say so rather than leave a silent double count (#2410).
+                bodyLines.Add(new Markup(MemLine("Compute", computeBytes,
+                    computeBytes >= modelWeightsBytes && modelWeightsBytes > 0 ? "(incl. device weight image)" : null)));
                 string kvLabel = hybridKv is not null
                     ? $"({cacheSize} slots, {hybridKv.Value.Text})"
                     : kvConfig.IsTurboQuantAny

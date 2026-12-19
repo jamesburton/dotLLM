@@ -276,6 +276,24 @@ public sealed class MuseGlimmerGgufTests : IDisposable
 
     internal static readonly int[] Prompt = [1, 17, 5, 44, 9, 71, 30, 8, 55, 12, 63, 21];
 
+    /// <summary>Writes the synthetic 4-layer [S,S,S,G] window-4 Muse Glimmer GGUF used by the device parity tests (#2410).</summary>
+    internal static void WriteSyntheticGguf(string path) => File.WriteAllBytes(path, Serialize(BuildWeights(new Cfg())));
+
+    /// <summary>As <see cref="WriteSyntheticGguf"/> with attn_output / ffn_down shrunk 1e-3x, so the 1e-8 post-norm epsilon is observable.</summary>
+    internal static void WriteTinySublayerGguf(string path) => File.WriteAllBytes(path, Serialize(BuildWeights(new Cfg { SublayerScale = 1e-3f })));
+
+    /// <summary>Reference for <see cref="WriteTinySublayerGguf"/> with the given post-norm epsilon.</summary>
+    internal static double[] TinySublayerReference(int[] toks, double postNormEps = 1e-8)
+        => Forward(BuildWeights(new Cfg { SublayerScale = 1e-3f }), toks, new Ref { PostNormEps = postNormEps });
+
+    /// <summary>Last-row logits of the independent double-precision reference over <paramref name="toks"/> for the same synthetic file.</summary>
+    internal static double[] ReferenceLastRowLogits(int[] toks) => Forward(BuildWeights(new Cfg()), toks, new Ref());
+
+    /// <summary>The same reference with one semantic knocked out, for the device tests' "the ablation is distinguishable" arms.</summary>
+    internal static double[] AblatedReferenceLastRowLogits(int[] toks, bool gate = true, bool ropeOnGlobal = false, bool softcapBeforeScale = false,
+        int? window = null, bool embeddingNorm = true, double postNormEps = 1e-8)
+        => Forward(BuildWeights(new Cfg()), toks, new Ref { Gate = gate, RopeOnGlobal = ropeOnGlobal, SoftcapBeforeScale = softcapBeforeScale, Window = window, EmbeddingNorm = embeddingNorm, PostNormEps = postNormEps });
+
     private static unsafe float[] LastRow(ITensor logits)
     {
         int rows = logits.Shape[0], vocab = logits.Shape[1]; var row = new float[vocab];
@@ -347,6 +365,40 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         var (logits, _) = RunCpu(wts);
         Assert.True(MaxAbsDiff(logits, Forward(wts, Prompt, new Ref())) < Tol);   // control: the real reference still matches
         Assert.True(MaxAbsDiff(logits, Forward(wts, Prompt, ablated)) > Separation, $"ablation {ablated} is not observable");
+    }
+
+    /// <summary>
+    /// Compact sliding-window KV (#1169): the window-4 layers keep a 134-row buffer, so a 200-token stream compacts the ring (the base advances) and a
+    /// single 150-token chunk overflows it. Both must match the independent full-sequence reference, which sees every position.
+    /// </summary>
+    [Theory]
+    [InlineData(8, true)]    // short prefill, then 192 single-token decodes: compaction at the 134-row boundary
+    [InlineData(150, true)]  // one chunk larger than the ring, then 50 decodes
+    [InlineData(8, false)]   // full-length baseline (must also match; proves the reference, not the ring)
+    public void Forward_CompactRingKv_MatchesReference_AcrossCompactions(int prefill, bool compact)
+    {
+        var rng = new Random(7);
+        int[] toks = Enumerable.Range(0, 200).Select(_ => rng.Next(1, 96)).ToArray();
+        var wts = BuildWeights(new Cfg());
+        string path = Path.Combine(_scratch, $"muse-{Guid.NewGuid():N}.gguf");
+        File.WriteAllBytes(path, Serialize(wts));
+        var (model, gguf, config) = ModelLoader.LoadFromGguf(path, ThreadingConfig.SingleThreaded);
+        using (gguf) using (model)
+        {
+            Assert.True(model.SupportsCompactSlidingKv);
+            var geo = KvGeometry.FromConfig(config, compact);
+            using var cache = new SimpleKvCache(geo, toks.Length + 1);
+            if (compact) Assert.True(((IWindowedKvCache)cache).RowBaseOf(0) == 0 && geo.SlidingWindowOf(0) == 4);
+            using (model.Forward(toks[..prefill], Enumerable.Range(0, prefill).ToArray(), -1, cache)) { }
+            float[] last = [];
+            for (int t = prefill; t < toks.Length; t++)
+            {
+                using ITensor lg = model.Forward(toks.AsSpan(t, 1), [t], -1, cache);
+                last = LastRow(lg);
+            }
+            if (compact) Assert.True(((IWindowedKvCache)cache).RowBaseOf(0) > 0, "the ring never compacted: the test would not see the base logic");
+            Assert.True(MaxAbsDiff(last, Forward(wts, toks, new Ref())) < Tol);
+        }
     }
 
     /// <summary>#2421: an IQ4_NL-projection Glimmer file on the CPU host takes the generic path (no IQ-specific whole-forward) and matches the reference over the round-tripped weights.</summary>
