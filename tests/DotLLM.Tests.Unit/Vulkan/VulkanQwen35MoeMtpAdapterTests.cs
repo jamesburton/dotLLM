@@ -85,4 +85,18 @@ public sealed class VulkanQwen35MoeMtpAdapterTests : IDisposable
         RequireVulkan();
         Qwen4ExpMtpAdapterChecks.DecoderRounds_UnderAdapter_MatchPlainAdapterGreedy(_dir, Load, k, _out);
     }
+
+    private static readonly Qwen4ExpMtpAdapterChecks.FastHooks Hooks = new(
+        (m, _) => ((VulkanQwen3MoeHybridTransformerModel)m).AdapterSnapshotForwards,
+        (m, _) => ((VulkanQwen3MoeHybridTransformerModel)m).DropAdapterInSnapshotForward = true);
+
+    /// <summary>#2291: under an adapter a rejection restores a row snapshot instead of replaying, proven by counters; dropping the adapter in that forward diverges.</summary>
+    [SkippableTheory]
+    [InlineData(2)]
+    [InlineData(4)]
+    public void SnapshotFastPath_UnderAdapter_IsTaken_AndMatchesReplay(int k)
+    {
+        RequireVulkan();
+        Qwen4ExpMtpAdapterChecks.FastPath_UnderAdapter_IsTaken_AndMatchesReplay(_dir, Load, k, FastArm.Snapshots, Hooks, _out);
+    }
 }

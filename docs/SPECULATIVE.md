@@ -2218,3 +2218,8 @@ Real hybrid model, Vulkan (Strix Halo): Ternary Bonsai 2.5 27B PQ2_0-mtp (Qwen3.
 Fast path 1.32x plain + adapter and 1.42x the replay path (replay alone is 0.93x plain: the loss this change removes). Drafts / accepted are 57 / 29 in all six MTP runs; all nine runs produce the same 128-token text.
 
 Output identity (greedy, vs the non-speculative arm of the same adapter state): identical on 1 of 4 prompts, first difference at generated token 2 / 89 / 89 on the others. The no-adapter MTP arm differs from plain in the same way (first difference at token 24 / 41 / 89 on three of four prompts, identical on the same prompt 2): this is the documented Vulkan multi-row near-tie behaviour (section "Vulkan: split-KV decode rows differ from verify rows"), not an adapter effect. Exact identity is gated by the CPU tests above (and by the CUDA/Vulkan suites at the fixture level).
+
+### qwen35moe under an adapter (#2291)
+
+MTP under a LoRA adapter works on the qwen35moe CPU and Vulkan hosts (the CUDA qwen35moe path has no MTP head). The adapter-applied trunk runs and the base head only proposes. On Vulkan the row-snapshot verify forward carries the adapter (`SupportsVerifyFastPathsWithAdapter`), so a rejection restores a row instead of replaying: proven by counters (0 replays, 15-16 snapshot restores vs 15-16 replays in the reference arm, identical text) with a drop-the-adapter mutant that diverges. The CPU host has no row-snapshot forward and rolls back by checkpoint + adapter replay; this host has no device argmax or Gumbel verify. No real qwen35moe model with a head exists locally, so there is no real-model A/B.
+
