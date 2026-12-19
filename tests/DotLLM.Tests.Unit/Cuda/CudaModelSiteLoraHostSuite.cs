@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
 using DotLLM.Cuda;
 using DotLLM.Models.Architectures;
 using DotLLM.Tests.Unit.Models.Lora;
@@ -272,6 +273,70 @@ public abstract unsafe class CudaModelSiteLoraHostSuite : IDisposable
         bad.AddLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite, new LoraLayerWeights(LoraAdapter.AllocAligned(Hidden * 3), LoraAdapter.AllocAligned(3 * (V - 1)), V - 1, Hidden));
         object m = B(ptx, Emb, Head);
         Assert.ThrowsAny<LoraNotSupportedException>(() => Run(m, bad));
+    }
+
+    /// <summary>The host validates LAYER sites through a shared whole-adapter validator (#2401): the two admission tests below run. Hosts with their own admission leave it false.</summary>
+    protected virtual bool ValidatesLayerSites => false;
+
+    /// <summary>Admission only (no forward): <c>IModel.RequireAdapterAcceptable</c>, the call every server / CLI request makes before prefill.</summary>
+    protected void Admit(object model, ILoraAdapter adapter) => ((IModel)model).RequireAdapterAcceptable(adapter);
+
+    private static readonly string[] ProbeSites =
+    [
+        "q_proj", "k_proj", "v_proj", "o_proj", "in_proj", "out_proj", "gate_proj", "up_proj", "down_proj", "mlp.gate",
+        "mlp.experts.0.gate_proj", "mlp.experts.0.up_proj", "mlp.experts.0.down_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj", "mlp.latent_down", "mlp.latent_up",
+        "in_proj_qkv", "ssm_in", "ssm_in_dyn", "attn_output", "attn_q", "ffn_gate_inp", "ffn_latent_down", "ffn_up_shexp", "ffn_up_exps.0",
+    ];
+
+    private LoraAdapter OneSite(string name, int layer, string proj, int inDim, int outDim)
+    {
+        var a = new LoraAdapter(name, 2, 4f, [proj]);
+        a.AddLayerWeights(layer, proj, new LoraLayerWeights(LoraAdapter.AllocAligned((long)outDim * 2), LoraAdapter.AllocAligned(2L * inDim), inDim, outDim));
+        Owned.Add(a);
+        return a;
+    }
+
+    /// <summary>
+    /// #2401: a layer site of a wrong shape (a width the model does not have on ANY layer) is refused at admission with <see cref="LoraNotSupportedException"/>, before any forward,
+    /// by the shape check itself: at least one probed (layer, site) reaches it, and no probed pair is admitted. The shape is read off the refusal text (<c>AxB</c>).
+    /// </summary>
+    [SkippableFact]
+    public void AWrongShapeLayerSite_IsRefusedAtAdmission_ByTheShapeCheck()
+    {
+        string ptx = Ready();
+        Skip.IfNot(ValidatesLayerSites, "this host's layer admission is not a shared whole-adapter validator");
+        object m = B(ptx, Emb, Head);
+        int w = Hidden + 3;   // no projection of any fixture is this wide on both axes
+        int shapeRefusals = 0;
+        for (int layer = 0; layer < 8; layer++)
+            foreach (string proj in ProbeSites)
+            {
+                var ad = OneSite("ws", layer, proj, w, w);
+                var ex = Assert.Throws<LoraNotSupportedException>(() => Admit(m, ad));
+                if (ex.Message.Contains($"{w}x{w}", StringComparison.Ordinal)) shapeRefusals++;
+            }
+        Assert.True(shapeRefusals > 0, "no probed (layer, site) reached the shape check: extend ProbeSites for this host");
+    }
+
+    /// <summary>
+    /// #2401: an entry on a layer the model does not have is refused at admission. The hosts used to hand their validator a layer window, which DROPS every entry outside it, so this
+    /// adapter was admitted unseen. Also pins the structural guard: the same adapter re-wrapped the way the hosts used to (a DoRA-free view over a layer window, the mutant)
+    /// is refused by <see cref="LoraAdmission.RequireWhole"/> instead of being checked on a narrowed copy.
+    /// </summary>
+    [SkippableFact]
+    public void AnOutOfRangeLayer_IsRefusedAtAdmission_AndAReWrappedAdapterIsRefusedByTheGuard()
+    {
+        string ptx = Ready();
+        Skip.IfNot(ValidatesLayerSites, "this host's layer admission is not a shared whole-adapter validator");
+        object m = B(ptx, Emb, Head);
+        foreach (string proj in new[] { "in_proj", "q_proj", "ssm_in", "attn_q" })
+        {
+            var ad = OneSite("oor", 10_000, proj, Hidden, Hidden);
+            Assert.Throws<LoraNotSupportedException>(() => Admit(m, ad));
+            var rewrapped = new CudaDoraFreeLayerView(new LayerWindowLoraAdapter(ad, 0, 4));
+            Assert.Empty(rewrapped.EnumerateWeights()!);   // the mutant: the window dropped the entry, so a validator handed this saw an EMPTY adapter and admitted it
+            Assert.Throws<LoraNotSupportedException>(() => LoraAdmission.RequireWhole(rewrapped, "host"));
+        }
     }
 
     public void Dispose()

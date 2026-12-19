@@ -221,8 +221,8 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
         LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaNemotronHTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171: first, so even an unbuilt host refuses a layer-level DoRA by name (#2375); the two model sites apply it (#2333)
         if (ReferenceEquals(adapter, _nemLoraValidated)) return;
         // #2332: the embedding / LM-head sites are admitted once by LoraModelSites.Require (embedding applied on the host rows, head by CudaModelSiteLora); the per-layer contract sees the layer sites only.
-        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(CudaNemotronHTransformerModel), Config.VocabSize, Config.HiddenSize, ModelSiteSupport.BothWithDora);
-        NemotronHLora.Validate(new CudaDoraFreeLayerView(new LayerWindowLoraAdapter(adapter, 0, _layers.Length)), nameof(CudaNemotronHTransformerModel), _layers.Length, LoraSiteShape);
+        // #2401: the REAL adapter, never a view (a window drops out-of-range layers unseen); Validate also admits the two model sites.
+        NemotronHLora.Validate(adapter, nameof(CudaNemotronHTransformerModel), _layers.Length, LoraSiteShape, ModelSiteSupport.BothWithDora, Config.VocabSize, Config.HiddenSize);
         _nemLoraValidated = adapter;
     }
 
