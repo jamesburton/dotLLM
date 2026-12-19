@@ -159,7 +159,7 @@ public sealed class MuseGlimmerVulkanPerfPathTests : IDisposable
         {
             Skip.IfNot(model.Q4KPrefillQ8_1, "int8-coopmat Q4_K GEMM unavailable on this device.");
             var cfg = new MuseGlimmerGgufTests.Cfg { Hidden = 256, Heads = 2, KvHeads = 1, HeadDim = 128, Ffn = 6144 };
-            using var ad = MuseGlimmerLoraKit.BuildAdapter(MuseGlimmerLoraKit.MakeFactors(cfg, [site], Enumerable.Range(0, Layers), seed: 11), cfg);
+            using var ad = MuseGlimmerLoraKit.BuildAdapter(MuseGlimmerLoraKit.MakeFactors(cfg, [site], Enumerable.Range(0, Layers), seed: 11, amplitude: 3f), cfg);
             int[] toks = Tokens(384, 7);
             int[] pos = Enumerable.Range(0, toks.Length).ToArray();
             float[] Run(bool int8, bool lora)
