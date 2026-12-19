@@ -1,0 +1,148 @@
+using System.Buffers;
+using System.Numerics.Tensors;
+using System.Runtime.InteropServices;
+using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
+using DotLLM.Cpu.Kernels;
+using DotLLM.Cpu.Threading;
+
+namespace DotLLM.Models.Architectures;
+
+/// <summary>
+/// DoRA (<c>use_dora=true</c>) at the two MODEL-level LoRA sites (#2334): the per-feature scale <c>g = m / ||W0 + s * dW||</c> of the token embedding and of the LM head, computed once per
+/// (adapter, effective scale) at admission. Backend-neutral: GPU hosts upload the returned vector, the CPU host stores it F16 and applies it.
+/// </summary>
+/// <remarks>
+/// <para>
+/// peft 0.18.1 (<c>DoraEmbeddingVariant</c> / <c>DoraLinearLayer</c>, verified against real peft by <c>scripts/lora/peft_embedding_lmhead_oracle.py</c>):
+/// </para>
+/// <list type="bullet">
+/// <item>Embedding (<c>fan_in_fan_out=True</c>): the table <c>W [vocab, hidden]</c> is transposed, so the norm runs over the VOCAB axis, one value per HIDDEN column:
+/// <c>g[h] = m[h] / sqrt(sum_t (W[t,h] + s * dW[t,h])^2)</c>, <c>dW[t,:] = A[:, :] . B[:, t]</c>. The adapted row is <c>g (.) (W[t] + s * dW[t])</c>, then the host's embedding scale
+/// (peft applies <c>embed_scale</c> AFTER the norm, to the DoRA result too).</item>
+/// <item>LM head (an ordinary Linear): one value per VOCAB row, the norm over the hidden axis: <c>g[v] = m[v] / ||W[v,:] + s * dW[v,:]||</c>; the adapted logits are
+/// <c>g (.) (W h + s A (B h))</c>.</item>
+/// </list>
+/// <para>
+/// The base table is read once, row by row, through the kernels' own dequantizers and never expanded or copied. Accumulation is F32 per row and F64 across rows (a vocabulary of 10^5-10^6 rows
+/// reduced in F32 would lose the low bits of the norm); the result is a per-feature vector, not tensor storage.
+/// </para>
+/// </remarks>
+public static unsafe class ModelSiteDora
+{
+    /// <summary>The base-table storage types a row decode reads exactly (the same allow-list as the dense DoRA sites).</summary>
+    /// <param name="qt">Base table type.</param>
+    /// <returns>Whether <see cref="Dequantize.ToFloat32"/> decodes a row of this type from a row pointer.</returns>
+    public static bool IsRowDecodable(QuantizationType qt) => qt is
+        QuantizationType.F32 or QuantizationType.F16 or QuantizationType.BF16 or QuantizationType.Q8_0 or QuantizationType.Q4_0 or QuantizationType.Q4_1
+        or QuantizationType.Q5_0 or QuantizationType.Q5_1 or QuantizationType.Q2_K or QuantizationType.Q3_K or QuantizationType.Q4_K or QuantizationType.Q5_K
+        or QuantizationType.Q6_K or QuantizationType.IQ4_NL or QuantizationType.IQ4_XS;
+
+    /// <summary>
+    /// <c>g</c> of a model site read through <paramref name="adapter"/> (its own rank and scale, <see cref="LoraAdapterMath"/>).
+    /// </summary>
+    /// <param name="adapter">The adapter.</param>
+    /// <param name="site"><see cref="LoraAdapter.EmbedTokensSite"/> or <see cref="LoraAdapter.LmHeadSite"/>.</param>
+    /// <param name="table">Base table pointer: <c>[vocab, hidden]</c> row-major (the embedding table, or the head weight; for a tied checkpoint both are the same table).</param>
+    /// <param name="qt">Storage type of <paramref name="table"/>.</param>
+    /// <param name="vocab">Vocabulary size (rows).</param>
+    /// <param name="hidden">Hidden size (columns).</param>
+    /// <param name="pool">Row-parallel pool for the head pass, or null.</param>
+    /// <returns>The <c>g</c> vector: <paramref name="hidden"/> floats for the embedding, <paramref name="vocab"/> floats for the head.</returns>
+    public static float[] ComputeG(ILoraAdapter adapter, string site, nint table, QuantizationType qt, int vocab, int hidden, ComputeThreadPool? pool = null)
+    {
+        ArgumentNullException.ThrowIfNull(adapter);
+        var w = adapter.GetLayerWeights(LoraAdapter.ModelLayerIndex, site)
+            ?? throw new ArgumentException($"Adapter '{adapter.Name}' has no '{site}' site.", nameof(site));
+        return ComputeG(in w, site, table, qt, vocab, hidden, LoraAdapterMath.SiteRank(adapter, in w), LoraAdapterMath.SiteScale(adapter, in w), pool);
+    }
+
+    /// <summary>
+    /// <c>g</c> of a model site with an explicit rank and scale.
+    /// </summary>
+    /// <param name="site">The site's factors and magnitude vector (<see cref="LoraLayerWeights.MagnitudeHandle"/>, F32, <c>hidden</c> floats for the embedding / <c>vocab</c> for the head).</param>
+    /// <param name="siteName"><see cref="LoraAdapter.EmbedTokensSite"/> or <see cref="LoraAdapter.LmHeadSite"/>.</param>
+    /// <param name="table">Base table pointer, <c>[vocab, hidden]</c> row-major.</param>
+    /// <param name="qt">Storage type of <paramref name="table"/>.</param>
+    /// <param name="vocab">Vocabulary size.</param>
+    /// <param name="hidden">Hidden size.</param>
+    /// <param name="rank">The site's LoRA rank.</param>
+    /// <param name="scale">The site's effective scale (<c>alpha / rank</c>, or its own).</param>
+    /// <param name="pool">Row-parallel pool for the head pass, or null.</param>
+    /// <returns>The <c>g</c> vector (see the other overload).</returns>
+    /// <exception cref="LoraNotSupportedException">The table type is not row-decodable, or the site has no magnitude vector.</exception>
+    /// <exception cref="InvalidDataException">A zero / non-finite norm, or a <c>g</c> beyond F16 range (the host stores it F16).</exception>
+    public static float[] ComputeG(in LoraLayerWeights site, string siteName, nint table, QuantizationType qt, int vocab, int hidden, int rank, float scale, ComputeThreadPool? pool = null)
+    {
+        if (!site.HasMagnitude) throw new LoraNotSupportedException($"DoRA: the '{siteName}' site has no magnitude vector.");
+        if (!IsRowDecodable(qt))
+            throw new LoraNotSupportedException($"DoRA: the '{siteName}' base table is stored as {qt}, which a row decode does not read exactly (per-tensor scale outside the row, or a packed format); refused rather than run as plain LoRA.");
+        if (table == 0 || vocab <= 0 || hidden <= 0 || rank <= 0) throw new ArgumentOutOfRangeException(nameof(table), "Table, vocabulary, hidden size and rank must be set.");
+        bool embedding = siteName == LoraAdapter.EmbedTokensSite;
+        if (!embedding && siteName != LoraAdapter.LmHeadSite) throw new ArgumentException($"'{siteName}' is not a model site.", nameof(siteName));
+        int features = embedding ? hidden : vocab;
+        if (embedding ? (site.InputDim != vocab || site.OutputDim != hidden) : (site.InputDim != hidden || site.OutputDim != vocab))
+            throw new InvalidOperationException($"DoRA: the '{siteName}' factors are {site.InputDim}x{site.OutputDim}, the model table is {vocab}x{hidden}.");
+
+        var norms = new float[features];
+        if (embedding) ColumnNorms(in site, table, qt, vocab, hidden, rank, scale, norms);
+        else
+            fixed (float* n = norms)
+                DoraScale.ComputeRowNorms((byte*)table, qt, vocab, hidden, (void*)site.AHandle, site.ResolvedAWeightDType, (void*)site.BHandle, site.WeightDType, rank, scale, n, pool);
+
+        var g = new float[features];
+        float* m = (float*)site.MagnitudeHandle;
+        for (int i = 0; i < features; i++)
+        {
+            float n = norms[i], gv = m[i] / n;
+            if (!(n > 0f) || !float.IsFinite(gv) || MathF.Abs(gv) > (float)Half.MaxValue)
+                throw new InvalidDataException($"DoRA '{siteName}' feature {i}: ||W0 + s*dW|| = {n}, magnitude = {m[i]}, g = {gv} is not representable (a zero-norm feature, or a scale beyond F16 range).");
+            g[i] = gv;
+        }
+        return g;
+    }
+
+    /// <summary>Per-hidden-column L2 norm of <c>W0 + s * dW</c> over the vocabulary axis, streaming the table once.</summary>
+    private static void ColumnNorms(in LoraLayerWeights site, nint table, QuantizationType qt, int vocab, int hidden, int rank, float scale, float[] norms)
+    {
+        // up factor A [hidden, rank] widened once (hidden * rank floats, transient); down factor B [rank, vocab] is read per token column.
+        var aF = new float[(long)hidden * rank];
+        var aDt = site.ResolvedAWeightDType;
+        for (long i = 0; i < aF.Length; i++) aF[i] = ModelSiteLora.ReadFactor(site.AHandle, aDt, i);
+        var bDt = site.WeightDType;
+        nint bHandle = site.BHandle;
+        long rowBytes = Dequantize.RowByteSize(hidden, qt);
+
+        int chunk = Math.Max(1, vocab / (Environment.ProcessorCount * 4));
+        int chunks = (vocab + chunk - 1) / chunk;
+        var partials = new double[chunks][];
+        Parallel.For(0, chunks, c =>
+        {
+            var acc = new double[hidden];
+            float[] row = ArrayPool<float>.Shared.Rent(hidden), coef = ArrayPool<float>.Shared.Rent(rank);
+            try
+            {
+                int hi = Math.Min(vocab, (c + 1) * chunk);
+                for (int t = c * chunk; t < hi; t++)
+                {
+                    Dequantize.ToFloat32(table + (nint)(t * rowBytes), hidden, qt, row.AsSpan(0, hidden));
+                    for (int k = 0; k < rank; k++) coef[k] = ModelSiteLora.ReadFactor(bHandle, bDt, (long)k * vocab + t);
+                    var cs = new ReadOnlySpan<float>(coef, 0, rank);
+                    for (int o = 0; o < hidden; o++)
+                    {
+                        float w = row[o] + scale * TensorPrimitives.Dot(new ReadOnlySpan<float>(aF, o * rank, rank), cs);
+                        acc[o] += (double)w * w;
+                    }
+                }
+            }
+            finally { ArrayPool<float>.Shared.Return(row); ArrayPool<float>.Shared.Return(coef); }
+            partials[c] = acc;
+        });
+        for (int o = 0; o < hidden; o++)
+        {
+            double s = 0;
+            for (int c = 0; c < chunks; c++) s += partials[c][o];
+            norms[o] = (float)Math.Sqrt(s);
+        }
+    }
+}

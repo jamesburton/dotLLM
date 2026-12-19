@@ -2083,6 +2083,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // it, so Rollback(n > 0) always threw (surfaced by the MTP replay path on real hardware).
         if (kvCache is CudaHybridKvCacheHandle handle)
         {
+            // #2351: the storage's owner and size are settled (admitted, then replaced) before the handle or any state moves.
+            ClaimKvStorage(handle, positions[0], positions.Length);
+
             // Issue #478: the handle's length before this call is the committed prefix. After a
             // speculative rollback the model's own cursor still sits at the old maximum, and every
             // later forward would convert and attend over the rejected rows until the sequence
@@ -2130,6 +2133,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         {
             Q4EmbedRows(tokenIds, seqLen);   // #2261: F32 / F16 / Q8_0 gather directly; a block-quantized table dequantizes only the looked-up rows (no F32 copy of the vocab table)
         }
+        ApplyModelEmbedding(seqLen);   // #2332: embedding LoRA on the gathered rows (no-op without an adapter)
 
         if (ts is not null && !ts.TapSite(DotLLM.Core.Diagnostics.HookPoint.PostEmbedding, -1, true, seqLen,
                 _state.HiddenState, sizeof(float), 1f, streamH, out tapAt))
@@ -2171,6 +2175,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             return TapAborted(tapAt);
         GemmLmHead(_outputDevice, _outputQt, lmHeadInput, _state.Logits,
              _outputOutputDim, _outputInputDim, logitsRows);
+        ApplyModelHead(lmHeadInput, logitsRows);   // #2332: LM-head LoRA on the raw logits
         if (DebugTrace) LogVram("after lm-head");
 
         // Sync and D2H the logits.
@@ -2685,6 +2690,77 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// K/V come out of GEMM already F16; here we have F32 RoPE output so a thin
     /// owned cache is simpler than threading dtypes through the dense cache.
     /// </remarks>
+    /// <summary>
+    /// #2351: gives <paramref name="handle"/> the model's one K/V storage, asking admission BEFORE anything is freed, replaced or moved. The storage holds one sequence (the last
+    /// handle's); another handle takes it over only here, at position 0, and only once its storage is admitted, so a refusal leaves the previous owner's rows as they were.
+    /// A handle that is not the owner and does not start at 0 has lost its rows and throws instead of attending over another sequence's.
+    /// </summary>
+    private void ClaimKvStorage(CudaHybridKvCacheHandle handle, int firstPosition, int tokens)
+    {
+        if (_attentionLayerCount == 0) return;
+        bool owner = ReferenceEquals(handle, _lastForwardKvCache);
+        if (!owner && firstPosition != 0)
+            throw new InvalidOperationException($"CUDA hybrid model: this KV handle's rows are not in the model's K/V storage (it holds one sequence, and another handle has used it since), so it cannot continue at position {firstPosition}; start again at position 0.");
+        _context.MakeCurrent();
+        if (owner)
+        {
+            EnsureF16KvCache(handle.MaxLength, Config.NumKvHeads, Config.HeadDim);   // a refused growth throws here, with the rows kept
+            return;
+        }
+        PrewarmForwardScratch(tokens);   // scratch that grows inside the layer loop is allocated (and admitted) now, while the previous owner's rows are still whole
+        if (_f16KCache is null || handle.MaxLength > _f16CacheMaxSeqLen)
+        {
+            AdmitKvReplacement(handle.MaxLength);   // throws with the old rows untouched
+            _lastForwardKvCache = null;             // from here on they are going: their handle must not continue
+        }
+        _f16CacheCurrentLength = 0;
+        EnsureF16KvCache(handle.MaxLength, Config.NumKvHeads, Config.HeadDim);
+        _lastForwardKvCache = handle;
+    }
+
+    /// <summary>
+    /// #2351: allocates, through admission, the scratch a <paramref name="tokens"/>-row forward would otherwise grow inside its layer loop (the routed-MoE row scratch, which asks
+    /// no admission of its own, and the F16 weight-dequant scratch of the widest quantized token-mixer projection over more than one row), so a refusal or a failed allocation
+    /// comes before another handle's rows are replaced. Grow-only: the scratch the forward needs anyway. The qwen4exp and Edge0 paths size and admit theirs up front already
+    /// (<c>Q4Scratch</c>), so they are skipped.
+    /// </summary>
+    private void PrewarmForwardScratch(int tokens)
+    {
+        if (_q4 is not null || _edge0 is not null) return;
+        _context.MakeCurrent();
+        using var gate = CudaAdmission.GateAllocations($"forward scratch for a {tokens}-token sequence");
+        _state.EnsureCapacity(tokens);   // the per-row activation buffers the layer loop reads and writes
+        long widest = 0;
+        void Consider(QuantizationType qt, int outDim, int inDim)
+        {
+            if (tokens > 1 && qt != QuantizationType.F32) widest = Math.Max(widest, (long)outDim * inDim);
+        }
+        foreach (var lw in _layers)
+        {
+            if (lw.Gdn is { } g)
+            {
+                Consider(g.QkvQt, g.QkvOutputDim, g.QkvInputDim);
+                Consider(g.GateQt, g.GateOutputDim, g.GateInputDim);
+                if (!g.GatesNarrowedToBf16)
+                {
+                    Consider(g.AlphaQt, g.AlphaOutputDim, g.AlphaInputDim);
+                    Consider(g.BetaQt, g.BetaOutputDim, g.BetaInputDim);
+                }
+                Consider(g.OutQt, g.OutOutputDim, g.OutInputDim);
+            }
+            if (lw.FullAttn is { } a)
+            {
+                Consider(a.QQt, a.QOutputDim, a.QInputDim);
+                Consider(a.KQt, a.KOutputDim, a.KInputDim);
+                Consider(a.VQt, a.VOutputDim, a.VInputDim);
+                Consider(a.OQt, a.OOutputDim, a.OInputDim);
+            }
+            if (lw.Moe.NumExperts > 0)
+                _moeScratch.EnsureCapacity(tokens, BuildRoutedMoeLayerWeights(lw.Moe, Config.HiddenSize, IsCpuMoeLayer(lw) ? lw.MoeHost : null));
+        }
+        if (widest > 0) EnsureDequantScratchF16Weight(widest);
+    }
+
     private void EnsureF16KvCache(int maxSeqLen, int numKvHeads, int headDim)
     {
         if (_q4eTq is not null) { EnsureTqKvCache(maxSeqLen); return; }   // #2299: codes + norms

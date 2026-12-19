@@ -309,7 +309,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IMtpHeadAttachable
         float[] outp = ArrayPool<float>.Shared.Rent(n * row);
         try
         {
-            EmbedTokens(tokens, emb);
+            EmbedTokens(tokens, emb, applyLora: false);   // the MTP head is adapter-blind (no layer site reaches it either, #2334)
             for (int t = 0; t < n; t++)
                 RmsNorm.Execute(emb.AsSpan(t * H, H), head.Enorm, _eps, emb.AsSpan(t * H, H));
             if (MtpHnormPerStream)

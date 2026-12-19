@@ -153,6 +153,36 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
         }
     }
 
+    /// <summary>Test mutant (#2291): true drops the adapter in the row-snapshot verify forward. Always false in production.</summary>
+    internal bool DropAdapterInSnapshotForward { get; set; }
+
+    /// <summary>Counter (#2291): row-snapshot verify forwards that ran under a non-null adapter.</summary>
+    internal int AdapterSnapshotForwards { get; private set; }
+
+    /// <inheritdoc/>
+    /// <remarks>#2291: the adapter-applied trunk's scan inputs and conv windows are what is recorded, so a rollback to a row restores the adapted state; the head absorbs outside the adapter scope.</remarks>
+    public ITensor ForwardWithRecurrentSnapshots(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter, IMtpState? mtpState)
+    {
+        if (adapter is not null) AdapterSnapshotForwards++;
+        if (DropAdapterInSnapshotForward) adapter = null;
+        var scan = _rowSnapScan ?? throw new NotSupportedException($"{GetType().Name}: no GDN snapshot scan kernel (SupportsRecurrentRowSnapshots=false).");
+        int rows = Math.Max(tokenIds.Length - 1, 0);
+        EnsureRowSnapshotCapacity(scan, rows);
+        _rowSnaps!.Rows = rows;
+        try
+        {
+            var logits = adapter is null
+                ? Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState)
+                : ForwardAdapter(tokenIds, positions, deviceId, kvCache, gdnState: null, adapter, mtpState);
+            _rowSnapValid = rows;
+            return logits;
+        }
+        finally
+        {
+            _rowSnaps.Rows = 0;
+        }
+    }
+
     /// <inheritdoc/>
     public void RestoreRecurrentStateToRow(int row)
     {

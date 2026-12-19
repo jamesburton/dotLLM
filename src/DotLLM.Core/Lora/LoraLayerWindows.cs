@@ -66,7 +66,7 @@ public sealed class LoraLayerWindows
         return _table.GetValue(adapter, a =>
         {
             var w = new LayerWindowLoraAdapter[_bounds.Length - 1];
-            for (int i = 0; i < w.Length; i++) w[i] = new LayerWindowLoraAdapter(a, _bounds[i], _bounds[i + 1] - _bounds[i]);
+            for (int i = 0; i < w.Length; i++) w[i] = new LayerWindowLoraAdapter(a, _bounds[i], _bounds[i + 1] - _bounds[i], ownsEmbedding: i == 0, ownsHead: i == w.Length - 1);   // the first device embeds, the last runs the head (#2332-#2334)
             return new Entry(w);
         });
     }

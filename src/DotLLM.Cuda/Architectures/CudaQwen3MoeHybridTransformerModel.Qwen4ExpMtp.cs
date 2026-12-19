@@ -317,12 +317,10 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     {
         var st = RequireMtpState(mtpState);
         if (st is null) return ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, lastTokenLogitsOnly);
-        // The engine never speculates under an adapter (the draft head is not adapted, and a verify under an adapter is not the plain greedy of the adapted model);
-        // a caller that tries gets a named refusal, as on the Vulkan host, instead of a head that silently pairs adapted residuals with an un-adapted head.
-        if (adapter is not null && !DotLLM.Core.Lora.LoraScale.IsZero(adapter))
-            throw new NotSupportedException("Qwen4Exp CUDA: MTP speculation does not run under a LoRA adapter (the engine blocks it); pass no MTP state with an adapter.");
+        // #2291: a forward under an adapter runs the adapter-applied trunk (the experts' deltas, the CPU leg's included) and the head absorbs ITS residual rows; the head itself is the
+        // base head (draft steps run outside the adapter scope, the absorb touches no adapted site), so it only proposes and the verify decides every token.
         _fwdMtp = st;
-        try { return ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, null, lastTokenLogitsOnly); }
+        try { return ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, lastTokenLogitsOnly); }
         finally { _fwdMtp = null; }
     }
 

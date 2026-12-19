@@ -59,17 +59,24 @@ CASES = {
     "both_gemma_scaled": dict(scale=2.5, tie=False, targets=["embed_tokens", "lm_head"], r=4, alpha=10),
     "embed_only_tied": dict(scale=1.0, tie=True, targets=["embed_tokens"], r=3, alpha=6),
     "head_only_tied": dict(scale=1.0, tie=True, targets=["lm_head"], r=3, alpha=6),
+    # DoRA (#2334): peft 0.18.1 DoraEmbeddingVariant / DoraLinearLayer. embedding g = m / ||W[:,h] + s dW[:,h]|| over the VOCAB axis (fan_in_fan_out), head g = m / ||W[v,:] + s dW[v,:]||.
+    "dora_both_plain": dict(scale=1.0, tie=False, targets=["embed_tokens", "lm_head"], r=3, alpha=6, dora=True),
+    "dora_both_gemma_scaled": dict(scale=2.5, tie=False, targets=["embed_tokens", "lm_head"], r=4, alpha=10, dora=True),
+    "dora_embed_only_tied": dict(scale=1.0, tie=True, targets=["embed_tokens"], r=3, alpha=6, dora=True),
+    "dora_head_only_tied": dict(scale=1.0, tie=True, targets=["lm_head"], r=3, alpha=6, dora=True),
 }
 
 
 def build(name, spec, out):
     torch.manual_seed(7 + len(name))
     base = Tiny(spec["scale"], spec["tie"])
-    cfg = LoraConfig(target_modules=spec["targets"], r=spec["r"], lora_alpha=spec["alpha"], init_lora_weights=False, lora_dropout=0.0)
+    cfg = LoraConfig(target_modules=spec["targets"], r=spec["r"], lora_alpha=spec["alpha"], init_lora_weights=False, lora_dropout=0.0, use_dora=bool(spec.get("dora", False)))
     model = get_peft_model(base, cfg)
     g = torch.Generator().manual_seed(5)
     for n, p in model.named_parameters():
-        if "lora_" in n:
+        if "lora_magnitude" in n:
+            p.data = (torch.rand(p.shape, generator=g) * 2.0 + 0.5).float()   # a real DoRA magnitude is a positive row norm; spread it so g is far from 1
+        elif "lora_" in n:
             p.data = (torch.randn(p.shape, generator=g) * 0.5).float()
     tokens = torch.tensor(TOKENS)
     hid = torch.randn(4, HIDDEN, generator=g)
@@ -86,6 +93,32 @@ def build(name, spec, out):
         record["head_delta_rows"] = (h1 - h0).double().flatten().tolist()
         record["head_in"] = hid.double().flatten().tolist()
         record["base_embed_rows"] = e0.double().flatten().tolist()
+        if spec.get("dora"):
+            # the adapted (not delta) outputs, the frozen base tables and the g peft's own forward implies, so the C# g is checked against peft and not against a formula of ours
+            record["embed_adapted_rows"] = e1.double().flatten().tolist() if "embed_tokens" in spec["targets"] else None
+            record["head_adapted_out"] = h1.double().flatten().tolist() if "lm_head" in spec["targets"] else None
+            record["head_base_out"] = h0.double().flatten().tolist()
+            record["embed_table"] = (emb.get_base_layer() if hasattr(emb, "get_base_layer") else emb).weight.double().flatten().tolist()
+            record["head_weight"] = (head.get_base_layer() if hasattr(head, "get_base_layer") else head).weight.double().flatten().tolist()
+            record["embed_scale"] = float(spec["scale"])
+            if "embed_tokens" in spec["targets"]:
+                # g from peft's DoraEmbeddingLayer.get_weight_norm, reproduced on the saved tensors: norm over the vocab axis of W^T + s (A @ B)^T
+                A = emb.lora_embedding_A["default"].double(); B = emb.lora_embedding_B["default"].double(); s = emb.scaling["default"]
+                W = (emb.get_base_layer() if hasattr(emb, "get_base_layer") else emb).weight.double()
+                norm = (W.T + s * (A.T @ B.T).T).norm(dim=1)
+                gE = emb.lora_magnitude_vector["default"].weight.double() / norm
+                record["embed_g"] = gE.tolist()
+                # peft's forward must equal g * (W[t] + s dW[t]) * embed_scale
+                mine = gE[None, :] * (W[tokens] + s * (A.T @ B.T)[tokens]) * spec["scale"]
+                assert torch.allclose(mine, e1.double(), atol=1e-5), "embedding DoRA formula disagrees with peft"
+            if "lm_head" in spec["targets"]:
+                A = head.lora_A["default"].weight.double(); B = head.lora_B["default"].weight.double(); s = head.scaling["default"]
+                W = (head.get_base_layer() if hasattr(head, "get_base_layer") else head).weight.double()
+                norm = (W + s * (B @ A)).norm(dim=1)
+                gH = head.lora_magnitude_vector["default"].weight.double() / norm
+                record["head_g"] = gH.tolist()
+                mine = gH[None, :] * (hid.double() @ (W + s * (B @ A)).T)
+                assert torch.allclose(mine, h1.double(), atol=1e-5), "head DoRA formula disagrees with peft"
     with tempfile.TemporaryDirectory() as d:
         model.save_pretrained(d)
         with open(os.path.join(d, "adapter_config.json")) as f:

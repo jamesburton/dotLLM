@@ -112,6 +112,9 @@ public sealed record DevicePlan(DeviceSpec Spec, IReadOnlyList<string> Candidate
 /// <param name="Warning">Prominent warning (auto fell back to CPU), else null.</param>
 public sealed record DeviceLoadResult(IModel Model, Func<int, IKvCache>? KvCacheFactory, string ResolvedDevice, string? Warning)
 {
+    /// <summary>The K/V format flag text (both sides) the load applied because no flag named one and the device resolved to Vulkan for qwen4exp (#2299), else null. The caller records it in its settings before building its KV configuration.</summary>
+    public string? DefaultedKvFormat { get; init; }
+
     /// <summary>True when <see cref="ResolvedDevice"/> is the Vulkan backend.</summary>
     public bool IsVulkan => ResolvedDevice.StartsWith("vulkan", StringComparison.Ordinal);
 }
@@ -343,15 +346,38 @@ public static class DeviceModelLoader
     /// <param name="moeOffload">Routed-expert offload (CUDA <c>nemotron_h_moe</c>, #1070); null = defaults plus environment.</param>
     /// <param name="prefillChunkTokens">The <c>--prefill-chunk-size</c> value (0 = the split default) an automatic split plans for (#1851).</param>
     /// <param name="kv">The requested KV storage: an automatic split plans a TurboQuant cache's real bytes (#1892). Null = F16.</param>
+    /// <param name="qwen4ExpKvDefaultOnVulkan">The tq8 default of #2299 is eligible (qwen4exp, no K/V flag, no env override, no window / draft model, not Edge0): a Vulkan candidate of an <c>auto</c> device loads with it and the result carries <see cref="DeviceLoadResult.DefaultedKvFormat"/>.</param>
     /// <returns>The load result.</returns>
     public static DeviceLoadResult Load(
         GgufFile gguf, ModelConfig config, string requestedDevice, int? requestedGpuLayers,
         ThreadingConfig threading, long modelBytes, string modelName, Action<string> log, Action<string> warn,
-        MoeOffloadOptions? moeOffload = null, int prefillChunkTokens = 0, KvCacheConfig? kv = null)
-        => LoadWith(gguf, config, requestedDevice, requestedGpuLayers, threading, modelBytes, modelName, log, warn,
+        MoeOffloadOptions? moeOffload = null, int prefillChunkTokens = 0, KvCacheConfig? kv = null, bool qwen4ExpKvDefaultOnVulkan = false)
+    {
+        // #2299: under `auto` the backend is known only here, per candidate. A qwen4exp load that would take the tq8 default on Vulkan plans (and fixes) tq8
+        // when - and only when - the candidate is Vulkan; the caller says it is eligible (no flag, no env, no window, no draft model, not Edge0).
+        var tq8 = qwen4ExpKvDefaultOnVulkan ? PlanKv(config, Qwen4ExpKv.VulkanDefaultFormat, Qwen4ExpKv.VulkanDefaultFormat, 0) : null;
+        var res = LoadWith(gguf, config, requestedDevice, requestedGpuLayers, threading, modelBytes, modelName, log, warn,
             Endpoints.DeviceEndpoint.Describe(),
-            (device, layers) => LoadExact(gguf, config, device, layers, threading, log, warn, moeOffload, prefillChunkTokens, kv), moeOffload,
+            (device, layers) => LoadExact(gguf, config, device, layers, threading, log, warn, moeOffload, prefillChunkTokens,
+                KvForCandidate(kv, tq8, device)), moeOffload,
             c => DotLLM.Cuda.CudaAutoSplit.Blocker(gguf, c));
+        return WithDefaultedKv(res, tq8);
+    }
+
+    /// <summary>The KV request one <c>auto</c> candidate loads with (#2299): the tq8 default only on a Vulkan candidate, the caller's request (possibly null) on every other.</summary>
+    /// <param name="kv">The caller's request.</param>
+    /// <param name="tq8">The tq8 request, or null when the default is not eligible.</param>
+    /// <param name="device">The candidate's canonical device.</param>
+    /// <returns>The request to load with.</returns>
+    internal static KvCacheConfig? KvForCandidate(KvCacheConfig? kv, KvCacheConfig? tq8, string device)
+        => tq8 is not null && DeviceSpec.Parse(device).Kind == DeviceKind.Vulkan ? tq8 : kv;
+
+    /// <summary>Marks a load result that ran the tq8 default (eligible, and it landed on Vulkan) so the caller can record the format.</summary>
+    /// <param name="res">The load result.</param>
+    /// <param name="tq8">The tq8 request, or null when the default was not eligible.</param>
+    /// <returns>The result, with <see cref="DeviceLoadResult.DefaultedKvFormat"/> set when the default applied.</returns>
+    internal static DeviceLoadResult WithDefaultedKv(DeviceLoadResult res, KvCacheConfig? tq8)
+        => tq8 is not null && res.IsVulkan ? res with { DefaultedKvFormat = Qwen4ExpKv.VulkanDefaultFormat } : res;
 
     /// <summary>
     /// True when a CUDA load of this model may keep its routed experts on the host (#1070: <c>nemotron_h_moe</c>; #2184 / #2261: the Qwen3.5 / 3.6 MoE hybrid and <c>qwen4exp</c> CPU leg; with

@@ -2925,7 +2925,7 @@ public sealed partial class TextGenerator
         int chunkSize = configured > 0 ? Math.Min(configured, prefillLen) : prefillLen;
         int[] positionsArray = ArrayPool<int>.Shared.Rent(chunkSize);
         ITensor? logits = null;
-        PrefillPulse? pulse = RequestTimingLog.BeginPrefill(prefillLen); // null (free) unless timing logs are on (#1288)
+        PrefillPulse? pulse = RequestTimingLog.BeginPrefill(prefillLen, singlePass: chunkSize >= prefillLen); // null (free) unless timing logs are on (#1288)
         // (#1822) One tracker feeds the log pulse and /v1/status from the same count: per chunk, and per layer inside a CPU forward
         // (ForwardProgress), so a single-forward CPU prefill no longer reads 0/N until it ends. Null (no allocation) when both are off.
         var tracker = PrefillTracker.Create(pulse, RequestProgress.Current);
