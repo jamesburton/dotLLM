@@ -273,6 +273,10 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
     public void Cuda_Kl_8kIn2048RowCalls_Chunk512_And_Chunk2048_BothWithinTheGate()
     {
         SkipUnlessReady("wiki-c8192.kld", out string ptx);
+        // #2357: a pinned chunk is refused, never shrunk, so on a 12 GB card the pinned 512 and 2048 arms only run with the experts placed by hand.
+        // Without DOTLLM_N_CPU_MOE the automatic placement keeps room for the floor chunk only; a stated skip, not a pass (the automatic-chunk arm below covers the default).
+        Skip.If(string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DOTLLM_N_CPU_MOE")),
+            "pinned 512 / 2048-row chunks are refused (never shrunk) on a 12 GB card unless the experts are placed by hand: set DOTLLM_N_CPU_MOE=31 (the default placement is covered by Cuda_Kl_8kIn2048RowCalls_AutomaticChunk_IsWithinTheGate)");
         var a = ScoreCuda(ptx, "wiki-c8192.kld", 1, 128, 8192, out _, out _, chunkRows: 512, prefillSub: 2048);
         var b = ScoreCuda(ptx, "wiki-c8192.kld", 1, 128, 8192, out _, out _, chunkRows: 2048, prefillSub: 2048);
         double gate = CudaGateFactor * Qwen4Exp35BRealModelTests.NoiseFloorKl;
