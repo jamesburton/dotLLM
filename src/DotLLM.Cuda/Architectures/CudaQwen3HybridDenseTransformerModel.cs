@@ -698,8 +698,25 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// <inheritdoc/>
     public ITensor ForwardWithRecurrentSnapshots(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                                                  int deviceId, IKvCache? kvCache, IMtpState? mtpState)
+        => ForwardWithRecurrentSnapshots(tokenIds, positions, deviceId, kvCache, adapter: null, mtpState);
+
+    /// <inheritdoc/>
+    public bool SupportsVerifyFastPathsWithAdapter => true;
+
+    /// <summary>Test mutant (#2291): true drops the adapter in the row-snapshot verify forward. Always false in production.</summary>
+    internal bool DropAdapterInSnapshotForward { get; set; }
+
+    /// <summary>Counter (#2291): row-snapshot verify forwards that ran under a non-null adapter.</summary>
+    internal int AdapterSnapshotForwards { get; private set; }
+
+    /// <inheritdoc/>
+    /// <remarks>#2291: the recorded scan inputs and conv windows are the adapter-applied trunk's.</remarks>
+    public ITensor ForwardWithRecurrentSnapshots(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
+                                                 int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (adapter is not null) AdapterSnapshotForwards++;
+        if (DropAdapterInSnapshotForward) adapter = null;
         if (!SupportsRecurrentRowSnapshots)
             throw new NotSupportedException($"{GetType().Name}: no read-only GDN verify on this device/kernel set (SupportsRecurrentRowSnapshots=false).");
         CommitPendingRows(synchronize: false);   // before the records are reused or regrown
@@ -710,8 +727,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         ITensor logits;
         try
         {
-            logits = ForwardCore(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly: false,
-                                 mtpState: mtpState);
+            logits = ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, mtpState, lastTokenLogitsOnly: false);
         }
         finally
         {

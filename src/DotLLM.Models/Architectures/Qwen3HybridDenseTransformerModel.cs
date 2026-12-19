@@ -1669,7 +1669,24 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
     /// <inheritdoc/>
     public ITensor ForwardWithRecurrentSnapshots(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                                                  int deviceId, IKvCache? kvCache, IMtpState? mtpState)
+        => ForwardWithRecurrentSnapshots(tokenIds, positions, deviceId, kvCache, adapter: null, mtpState);
+
+    /// <inheritdoc/>
+    public bool SupportsVerifyFastPathsWithAdapter => true;
+
+    /// <summary>Test mutant (#2291): true drops the adapter in the row-snapshot verify forward. Always false in production.</summary>
+    internal bool DropAdapterInSnapshotForward { get; set; }
+
+    /// <summary>Counter (#2291): row-snapshot verify forwards that ran under a non-null adapter.</summary>
+    internal int AdapterSnapshotForwards { get; private set; }
+
+    /// <inheritdoc/>
+    /// <remarks>#2291: the adapter reaches every projection of the verify forward, so the recorded keys, decays, deltas and conv windows are the adapter-applied trunk's and a restore is exact under it.</remarks>
+    public ITensor ForwardWithRecurrentSnapshots(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
+                                                 int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
     {
+        if (adapter is not null) AdapterSnapshotForwards++;
+        if (DropAdapterInSnapshotForward) adapter = null;
         CommitPendingRows();   // before the records are reused or regrown
         int rows = tokenIds.Length;
         EnsureRowSnapshotCapacity(rows);
@@ -1677,7 +1694,7 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
         ITensor logits;
         try
         {
-            logits = Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState);
+            logits = ForwardLora(tokenIds, positions, deviceId, kvCache, adapter, mtpState, lastTokenLogitsOnly: false);
         }
         finally
         {
