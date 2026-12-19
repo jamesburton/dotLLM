@@ -29,7 +29,7 @@ public sealed class MuseGlimmerDFlashTests : IDisposable
     public MuseGlimmerDFlashTests(ITestOutputHelper output) { _out = output; Directory.CreateDirectory(_dir); }
     public void Dispose() { try { Directory.Delete(_dir, recursive: true); } catch { /* best-effort */ } }
 
-    private static MuseGlimmerDFlashKit.Host Open(string trunk)
+    internal static MuseGlimmerDFlashKit.Host Open(string trunk)
     {
         var (model, gguf, config) = ModelLoader.LoadFromGguf(trunk, ThreadingConfig.SingleThreaded);
         return new MuseGlimmerDFlashKit.Host(model, config, new SimpleKvCache(KvGeometry.FromConfig(config), 160), gguf);

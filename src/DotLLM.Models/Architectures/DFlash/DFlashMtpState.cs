@@ -37,6 +37,8 @@ internal sealed unsafe class DFlashMtpState : IMtpState
 
     // DOTLLM_DFLASH_TRACE=1: per-request draft / inject wall time on stderr at dispose.
     private static readonly bool Trace = Environment.GetEnvironmentVariable("DOTLLM_DFLASH_TRACE") == "1";
+    // DOTLLM_DFLASH_TRACE=2: one line per drafted block (position, last token, draft ids) for cross-host comparison.
+    private static readonly bool TraceDrafts = Environment.GetEnvironmentVariable("DOTLLM_DFLASH_TRACE") == "2";
     private long _draftTicks, _injectTicks;
     private int _drafts, _injects, _injectRows;
     private static readonly int[] CoverageCuts = [16384, 32768, 65536, 98304, 131072, 151936];
@@ -210,6 +212,7 @@ internal sealed unsafe class DFlashMtpState : IMtpState
                     _tallyTotal++;
                     for (int c = 0; c < CoverageCuts.Length; c++) if (t < CoverageCuts[c]) _tally[c]++;
                 }
+            if (TraceDrafts) Console.Error.WriteLine($"[dflash-draft] pos={position} last={tokenId} drafts=[{string.Join(",", _draft.AsSpan(0, _draftCount).ToArray())}]");
             _draftStart = position;
             return _draft[0];
         }

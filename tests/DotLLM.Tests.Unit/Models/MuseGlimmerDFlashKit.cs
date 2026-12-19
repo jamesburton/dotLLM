@@ -230,4 +230,33 @@ internal static class MuseGlimmerDFlashKit
         }
         Assert.True(controlDiffered, "a paused stretch that skipped the drafter never changed the drafts: the stale-context check could not fail");
     }
+
+    /// <summary>
+    /// Cross-host agreement (#2430): the same synthetic trunk, drafter and token history must give the same first draft token on this host as on the CPU host. Identity with
+    /// plain greedy cannot see a drafter that proposes garbage (a rejected draft costs nothing in correctness), only acceptance can; this fails when a GPU host feeds its
+    /// drafter the wrong context, head or embedding. Compared at several positions over several seeds; sub-ULP ties may differ, a systematic error cannot hide.
+    /// </summary>
+    internal static void AssertDraftsMatchCpu(Opener open, Opener cpuOpen, string dir, ITestOutputHelper output)
+    {
+        string trunk = WriteTrunk(dir);
+        int total = 0, agree = 0, first = 0, firstAgree = 0;
+        for (uint seed = 0xBEEFu; seed < 0xBEEFu + 6; seed++)
+        {
+            string drafter = WriteDrafter(dir, seed, MuseDims());
+            var greedyHost = PlainGreedy(open, trunk);
+            var greedyCpu = PlainGreedy(cpuOpen, trunk);
+            if (!greedyHost.Take(Prompt.Length + 24).SequenceEqual(greedyCpu.Take(Prompt.Length + 24))) continue;   // trunk numerics diverged: not this test's subject
+            foreach (int extra in new[] { 4, 10, 18 })
+            {
+                int position = Prompt.Length + extra;
+                var onHost = FullyInjectedDrafts(open, trunk, drafter, greedyHost, position);
+                var onCpu = FullyInjectedDrafts(cpuOpen, trunk, drafter, greedyCpu, position);
+                for (int i = 0; i < onHost.Length; i++) { total++; if (onHost[i] == onCpu[i]) agree++; }
+                first++; if (onHost[0] == onCpu[0]) firstAgree++;
+            }
+        }
+        output.WriteLine($"first draft token agrees {firstAgree}/{first}, whole chains {agree}/{total}");
+        Assert.True(first >= 6, $"too few comparable positions ({first}): the trunks diverged on most seeds");
+        Assert.True(firstAgree >= first * 0.8, $"the first draft token agrees with the CPU host on only {firstAgree}/{first} positions: this host feeds the drafter a different context, embedding or head");
+    }
 }
