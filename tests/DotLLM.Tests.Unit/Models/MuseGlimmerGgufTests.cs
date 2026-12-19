@@ -65,7 +65,7 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         return new W { C = c, Embd = Mat((long)c.Vocab * c.Hidden, 0.5f), OutNorm = Norm(c.Hidden), Output = Mat((long)c.Vocab * c.Hidden, 0.5f), Layers = layers };
     }
 
-    internal static byte[] Serialize(W wts)
+    internal static byte[] Serialize(W wts, bool iq4nlProjections = false)
     {
         var c = wts.C;
         const string arch = "muse-glimmer";
@@ -99,29 +99,80 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         w.AddUInt32("tokenizer.ggml.unknown_token_id", 0);
 
         void Mat(string name, float[] f, params int[] dims) => w.AddTensor(name, dims, (uint)QuantizationType.F32, MemoryMarshal.AsBytes(f.AsSpan()).ToArray());
+        // #2421: the eight per-layer projections as IQ4_NL (an IQ-quant file); the norms, embedding and output head stay F32.
+        void Proj(string name, float[] f, int inK, int outM)
+        {
+            if (!iq4nlProjections) { Mat(name, f, inK, outM); return; }
+            w.AddTensor(name, [inK, outM], (uint)QuantizationType.IQ4_NL, Iq4Nl.Quantize(f, out _));
+        }
         int qd = c.Heads * c.HeadDim, kvd = c.KvHeads * c.HeadDim;
         Mat("token_embd.weight", wts.Embd, c.Hidden, c.Vocab);
         for (int l = 0; l < c.Layers; l++)
         {
             var L = wts.Layers[l]; string p = $"blk.{l}";
             Mat($"{p}.attn_norm.weight", L.AttnNorm, c.Hidden);
-            Mat($"{p}.attn_q.weight", L.Q, c.Hidden, qd);
-            Mat($"{p}.attn_k.weight", L.K, c.Hidden, kvd);
-            Mat($"{p}.attn_v.weight", L.V, c.Hidden, kvd);
-            Mat($"{p}.attn_gate.weight", L.Gate, c.Hidden, qd);
-            Mat($"{p}.attn_output.weight", L.O, qd, c.Hidden);
+            Proj($"{p}.attn_q.weight", L.Q, c.Hidden, qd);
+            Proj($"{p}.attn_k.weight", L.K, c.Hidden, kvd);
+            Proj($"{p}.attn_v.weight", L.V, c.Hidden, kvd);
+            Proj($"{p}.attn_gate.weight", L.Gate, c.Hidden, qd);
+            Proj($"{p}.attn_output.weight", L.O, qd, c.Hidden);
             Mat($"{p}.attn_q_norm.weight", L.QNorm, c.HeadDim);
             Mat($"{p}.attn_k_norm.weight", L.KNorm, c.HeadDim);
             Mat($"{p}.post_attention_norm.weight", L.PostAttnNorm, c.Hidden);
             Mat($"{p}.ffn_norm.weight", L.FfnNorm, c.Hidden);
-            Mat($"{p}.ffn_gate.weight", L.FfnGate, c.Hidden, c.Ffn);
-            Mat($"{p}.ffn_up.weight", L.FfnUp, c.Hidden, c.Ffn);
-            Mat($"{p}.ffn_down.weight", L.FfnDown, c.Ffn, c.Hidden);
+            Proj($"{p}.ffn_gate.weight", L.FfnGate, c.Hidden, c.Ffn);
+            Proj($"{p}.ffn_up.weight", L.FfnUp, c.Hidden, c.Ffn);
+            Proj($"{p}.ffn_down.weight", L.FfnDown, c.Ffn, c.Hidden);
             Mat($"{p}.post_ffw_norm.weight", L.PostFfnNorm, c.Hidden);
         }
         Mat("output_norm.weight", wts.OutNorm, c.Hidden);
         Mat("output.weight", wts.Output, c.Hidden, c.Vocab);
         return w.Build();
+    }
+
+
+    /// <summary>IQ4_NL block quantizer (32 values: Half scale then 16 nibble bytes, low nibbles = elements 0..15), for the #2421 IQ-quant Glimmer fixture.</summary>
+    internal static class Iq4Nl
+    {
+        private static readonly sbyte[] KValues = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+        /// <summary>Quantizes <paramref name="f"/> (rows of a multiple of 32); <paramref name="dequantized"/> is exactly what a reader decodes.</summary>
+        public static byte[] Quantize(float[] f, out float[] dequantized)
+        {
+            const int B = 32, Bytes = 18;
+            if (f.Length % B != 0) throw new ArgumentException("length is not a multiple of 32");
+            var bytes = new byte[f.Length / B * Bytes]; dequantized = new float[f.Length];
+            for (int blk = 0; blk < f.Length / B; blk++)
+            {
+                float amax = 0; for (int j = 0; j < B; j++) amax = Math.Max(amax, Math.Abs(f[blk * B + j]));
+                Half d = (Half)(amax / 127f); float df = (float)d;
+                BitConverter.TryWriteBytes(bytes.AsSpan(blk * Bytes, 2), d);
+                for (int j = 0; j < B; j++)
+                {
+                    float x = df == 0 ? 0 : f[blk * B + j] / df; int best = 0; float bd = float.MaxValue;
+                    for (int k = 0; k < 16; k++) { float e = Math.Abs(x - KValues[k]); if (e < bd) { bd = e; best = k; } }
+                    int o = blk * Bytes + 2 + (j % 16);
+                    bytes[o] |= (byte)(j < 16 ? best : best << 4);
+                    dequantized[blk * B + j] = df * KValues[best];
+                }
+            }
+            return bytes;
+        }
+    }
+
+    /// <summary>The same weights as <see cref="Serialize"/> with <c>iq4nlProjections</c>, but with every projection replaced by its IQ4_NL round trip: the reference's input.</summary>
+    internal static W DequantizeProjections(W src)
+    {
+        float[] D(float[] f) { Iq4Nl.Quantize(f, out var d); return d; }
+        return new W
+        {
+            C = src.C, Embd = src.Embd, OutNorm = src.OutNorm, Output = src.Output,
+            Layers = src.Layers.Select(L => new Layer
+            {
+                AttnNorm = L.AttnNorm, Q = D(L.Q), K = D(L.K), V = D(L.V), Gate = D(L.Gate), O = D(L.O), QNorm = L.QNorm, KNorm = L.KNorm,
+                PostAttnNorm = L.PostAttnNorm, FfnNorm = L.FfnNorm, FfnGate = D(L.FfnGate), FfnUp = D(L.FfnUp), FfnDown = D(L.FfnDown), PostFfnNorm = L.PostFfnNorm,
+            }).ToArray(),
+        };
     }
 
     /// <summary>One knob per semantic; the default instance is llama.cpp's behaviour.</summary>
