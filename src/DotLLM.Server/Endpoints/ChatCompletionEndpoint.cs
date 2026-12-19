@@ -197,7 +197,14 @@ public static class ChatCompletionEndpoint
                 // one generated token, checked before the encode (ImageInput), and max_tokens is clamped to what is left after the widening.
                 int ctx = view.Config!.MaxSequenceLength;
                 imageEmbeddings = await ImageInput.EncodeAsync(state, imageUrls, ctx - promptTokenCount - 1, ct, adapter);
-                options = ImageInput.WithImages(options, imageEmbeddings, placeholder[0], ctx, promptTokenCount);
+                int? imgStart = null, imgEnd = null;
+                if (DotLLM.Models.Vision.VisionSupport.ImageBoundaryTexts(view.Config!.Architecture) is { } bounds)
+                {
+                    var st = view.Tokenizer.Encode(bounds.Start); var en = view.Tokenizer.Encode(bounds.End);
+                    if (st.Length != 1 || en.Length != 1) throw new ImageInputException("The tokenizer does not define the image start / end tokens.");
+                    imgStart = st[0]; imgEnd = en[0];
+                }
+                options = ImageInput.WithImages(options, imageEmbeddings, placeholder[0], ctx, promptTokenCount, imgStart, imgEnd);
             }
             catch (ImageInputException ex)
             {

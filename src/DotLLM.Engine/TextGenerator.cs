@@ -2892,7 +2892,7 @@ public sealed partial class TextGenerator
                         : "Image embeddings were encoded under a different vision-tower LoRA adapter than the request's: re-encode.");
         if (options.ImagePlaceholderTokenId is not { } placeholder)
             throw new ArgumentException("InferenceOptions.Images requires ImagePlaceholderTokenId.", nameof(options));
-        var (expanded, starts) = DotLLM.Core.Vision.ImagePlaceholders.Expand(promptIds, placeholder, images.Select(i => i.Tokens).ToArray());
+        var (expanded, starts) = DotLLM.Core.Vision.ImagePlaceholders.Expand(promptIds, placeholder, images.Select(i => i.Tokens).ToArray(), options.ImageStartTokenId, options.ImageEndTokenId);
         var spans = new List<DotLLM.Core.Vision.ImageSpan>(images.Count);
         for (int i = 0; i < images.Count; i++) spans.Add(new DotLLM.Core.Vision.ImageSpan(starts[i], images[i]));
         _requestImages = spans;
