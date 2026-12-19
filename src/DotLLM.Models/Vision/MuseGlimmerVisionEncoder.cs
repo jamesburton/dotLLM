@@ -85,8 +85,11 @@ public sealed unsafe class MuseGlimmerVisionEncoder : IImageEncoder
     /// <summary>Test seam: deliberately wrong behaviour.</summary>
     internal MuseGlimmerVisionMutant Mutant { get; set; }
 
-    /// <summary>Position-table resampling at the borders: false = clamp (llama.cpp / ggml upscale), true = zero padding (HF <c>F.grid_sample(padding_mode="zeros")</c>, how the model was trained). See docs/MUSE_GLIMMER_VISION.md.</summary>
-    internal bool PosembZeroPadding { get; set; }
+    /// <summary>Position-table resampling at the borders: true (default) = zero padding (HF <c>F.grid_sample(padding_mode="zeros")</c>, how the model was trained); false = clamp (llama.cpp / ggml upscale, env DOTLLM_GLIMMER_POSEMB=clamp). See docs/MUSE_GLIMMER_VISION.md.</summary>
+    internal bool PosembZeroPadding { get; set; } = !string.Equals(Environment.GetEnvironmentVariable(PosembEnvVar), "clamp", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary><c>DOTLLM_GLIMMER_POSEMB=clamp</c> selects llama.cpp's clamped border resampling; the default is HF's zero padding (the training convention).</summary>
+    internal const string PosembEnvVar = "DOTLLM_GLIMMER_POSEMB";
 
     /// <summary>Test seam: preprocessing with bicubic instead of Lanczos.</summary>
     internal bool BicubicResizeMutant { get; set; }

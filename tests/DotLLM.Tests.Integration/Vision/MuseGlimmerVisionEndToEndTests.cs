@@ -136,7 +136,7 @@ public sealed class MuseGlimmerVisionEndToEndTests : IClassFixture<GlimmerTextFi
         finally { model.ImageRowsBypassEmbeddingNormMutant = false; }
     }
 
-    private static ImageEmbeddings Encode(DecodedImage image, bool zeroPadding = false)
+    private static ImageEmbeddings Encode(DecodedImage image, bool zeroPadding = false)   // oracle comparisons use llama.cpp's clamp unless asked
     {
         using var enc = MuseGlimmerVisionEncoder.Load(GlimmerVisionFixtures.ResolveMmproj(), ThreadingConfig.Auto);
         enc.PosembZeroPadding = zeroPadding;

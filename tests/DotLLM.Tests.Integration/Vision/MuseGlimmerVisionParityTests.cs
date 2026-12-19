@@ -102,6 +102,7 @@ public sealed class MuseGlimmerVisionParityTests
     {
         using var enc = MuseGlimmerVisionEncoder.Load(mmproj, ThreadingConfig.Auto);
         enc.Mutant = mutant; enc.BicubicResizeMutant = bicubic; enc.Im2colF16Rounding = im2colF16;
+        enc.PosembZeroPadding = false;   // the oracle (llama.cpp) clamps; the default (HF zero padding) is compared separately
         var keep = new HashSet<string>(Checkpoints);
         var trace = new Dictionary<string, float[]>();
         enc.Trace = (name, data, rows, cols) => { if (keep.Contains(name)) trace[name] = data.ToArray(); };
@@ -258,6 +259,7 @@ public sealed class MuseGlimmerVisionParityTests
         for (int i = 1; i < 50; i++) inputs[i] = o.Tensor($"layer_out-{i - 1}");
         using var enc = MuseGlimmerVisionEncoder.Load(mmproj, ThreadingConfig.Auto);
         enc.BlockInputOverride = il => inputs[il];
+        enc.PosembZeroPadding = false;
         var mine = new Dictionary<string, float[]>();
         enc.Trace = (n, d, r, c) => { if (n.StartsWith("layer_out-", StringComparison.Ordinal)) mine[n] = d.ToArray(); };
         using var emb = enc.Encode(o.Image);
@@ -271,7 +273,7 @@ public sealed class MuseGlimmerVisionParityTests
         }
         _out.WriteLine($"{name} per-block added error (g = global, w = window): {sb}");
         _out.WriteLine($"{name}: worst window block {worstWindow:E2}, worst global block {worstGlobal:E2}");
-        Assert.True(worstWindow < 5e-3 && worstGlobal < 5e-3, $"a block adds more than rounding noise: window {worstWindow:E2}, global {worstGlobal:E2}");
+        Assert.True(worstWindow < 1e-3 && worstGlobal < 1e-3, $"a block adds more than rounding noise: window {worstWindow:E2}, global {worstGlobal:E2}");
     }
 
     /// <summary>

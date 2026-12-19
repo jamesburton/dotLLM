@@ -117,13 +117,24 @@ public sealed class MuseGlimmerVisionLoraTests
         return new DecodedImage(W, H, rgb);
     }
 
+    /// <summary>All traces of the last <see cref="Project"/> run (patch_embd, layer_out-N, projected).</summary>
+    private static Dictionary<string, float[]> _last = new();
+
     private static float[] Project(MuseGlimmerVisionEncoder enc, DecodedImage img, ILoraAdapter? adapter)
     {
-        float[]? proj = null;
-        enc.Trace = (n, d, r, c) => { if (n == "projected") proj = d.ToArray(); };
+        var t = new Dictionary<string, float[]>();
+        enc.Trace = (n, d, r, c) => { if (n is "projected" or "patch_embd" || n.StartsWith("layer_out-", StringComparison.Ordinal)) t[n] = d.ToArray(); };
         using var e = enc.Encode(img, adapter);
-        return proj!;
+        _last = t;
+        return t["projected"];
     }
+
+    /// <summary>
+    /// The checkpoint a site's delta is judged at: the tower amplifies rounding-level differences by up to ~5000x from block 0 to the projector (a 2e-5 gap after block 0 becomes 0.1 at the
+    /// output, see Report_OneLsbSensitivity), so comparing factored with merged at the end would measure amplification. The first checkpoint at or after the site is the exact comparison.
+    /// </summary>
+    private static string Checkpoint(Site s) => s.Name == VisionLoraSites.PatchEmbd ? "patch_embd"
+        : VisionLoraSites.IsBlockSite(s.Name) ? $"layer_out-{s.Index}" : "projected";
 
     [SkippableFact]
     public void EverySite_FactoredPeftLora_EqualsMergedDelta()
@@ -131,7 +142,8 @@ public sealed class MuseGlimmerVisionLoraTests
         var mmproj = GlimmerVisionFixtures.ResolveMmproj();
         var img = TestImage();
         using var enc = MuseGlimmerVisionEncoder.Load(mmproj, ThreadingConfig.Auto);
-        var baseProj = Project(enc, img, null);
+        Project(enc, img, null);
+        var baseTrace = _last;
         int seed = 100, n = 0;
         foreach (var s in Sites())
         {
@@ -142,14 +154,17 @@ public sealed class MuseGlimmerVisionLoraTests
                 using var adapter = PeftAdapterLoader.LoadFromDirectory("glimmer-test", dir);
                 var visionSites = adapter.EnumerateVisionWeights().Select(e => (e.Index, e.Site)).ToArray();
                 Assert.Equal([(s.Index, s.Name)], visionSites);   // exactly the expected site, nothing else, nothing dropped
-                var factored = Project(enc, img, adapter);
+                Project(enc, img, adapter);
+                var factoredTrace = _last;
                 enc.MergedDelta = (i, site) => i == s.Index && site == s.Name ? delta : null;
-                var merged = Project(enc, img, null);
+                Project(enc, img, null);
+                var mergedTrace = _last;
                 enc.MergedDelta = null;
-                double gap = GlimmerVisionFixtures.RelL2(factored, merged), effect = GlimmerVisionFixtures.RelL2(factored, baseProj);
-                _out.WriteLine($"{s.Module}: factored vs merged relL2 {gap:E2}; adapter effect vs base {effect:E2}");
+                string cp = Checkpoint(s);
+                double gap = GlimmerVisionFixtures.RelL2(factoredTrace[cp], mergedTrace[cp]), effect = GlimmerVisionFixtures.RelL2(factoredTrace[cp], baseTrace[cp]);
+                _out.WriteLine($"{s.Module} @ {cp}: factored vs merged relL2 {gap:E2}; adapter effect vs base {effect:E2}");
                 Assert.True(effect > 1e-4, $"{s.Module}: the adapter had no visible effect ({effect:E2})");
-                Assert.True(gap < Math.Max(1e-4, effect * 1e-2), $"{s.Module}: factored LoRA differs from merged weights by {gap:E2} (effect {effect:E2})");
+                Assert.True(gap < Math.Max(1e-5, effect * 1e-3), $"{s.Module}: factored LoRA differs from merged weights by {gap:E2} (effect {effect:E2})");
                 n++;
             }
             finally { Directory.Delete(dir, true); }
@@ -175,11 +190,12 @@ public sealed class MuseGlimmerVisionLoraTests
             using var adapter = PeftAdapterLoader.LoadFromDirectory("glimmer-test", dir);
             using var enc = MuseGlimmerVisionEncoder.Load(mmproj, ThreadingConfig.Auto);
             enc.LoraMutant = mutant;
-            var bad = Project(enc, img, adapter);
+            Project(enc, img, adapter);
+            var _lastBad = _last["projected"];
             enc.LoraMutant = VisionLoraMutant.None;
             enc.MergedDelta = (i, site) => i == s.Index && site == s.Name ? delta : null;
             var merged = Project(enc, img, null);
-            double gap = GlimmerVisionFixtures.RelL2(bad, merged);
+            double gap = GlimmerVisionFixtures.RelL2(_lastBad, merged);
             _out.WriteLine($"{mutant}: relL2 to merged {gap:E2}");
             Assert.True(gap > 1e-3, $"mutant {mutant} matched the merged weights (gap {gap:E2})");
         }
