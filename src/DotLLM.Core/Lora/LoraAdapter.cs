@@ -332,6 +332,10 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
                 };
             }
 
+            // Muse Glimmer (#2418): the gated-attention gate, sigmoid(attn_gate . attn_norm_out) over the heads x head_dim attention output. Hidden -> heads * head_dim.
+            if (proj == "attn_gate" && baseConfig.MuseGlimmer is not null)
+                return w.InputDim == baseConfig.HiddenSize && w.OutputDim == qOut;
+
             // Qwen3.5 / 3.6 MoE hybrid FFN sites (#2143): shared expert, router, shared-expert gate vector.
             if (baseConfig.Moe is { } moe)
             {

@@ -45,7 +45,11 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171: DoRA is not additive; the layer-site delta kernels have no per-output scale yet (#2375). The two model sites apply it (#2333).
         // #2332: the embedding and LM-head sites are applied by every forward of this host (CudaModelSiteLora); checked once here, and skipped by the per-layer validators below.
         if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) DotLLM.Core.Lora.LoraModelSites.Require(adapter, nameof(CudaTransformerModel), Config.VocabSize, Config.HiddenSize, DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);
-        if (_isMuse) throw MuseAdapterRefusal(adapter);
+        // Muse Glimmer (#2418): q/k/v/o, the gated-attention gate (attn_gate) and the dense gate/up/down are applied by the generic F16 layer loop below; the shape check
+        // (an attn_gate that is not hidden -> heads * head_dim, a q/k/v of another width) is the shared IsCompatible one, which this loop does not otherwise run.
+        if (_isMuse && !adapter.IsCompatible(Config))
+            throw new DotLLM.Core.Lora.LoraNotSupportedException(
+                $"LoRA adapter '{adapter.Name}' does not fit this muse-glimmer model (layer count, hidden size or per-projection dimensions differ): it was loaded for another model.");
         if (_isGemmaFamily)
         {
             ValidateF32DenseAdapter(adapter);
@@ -77,6 +81,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 {
                     _ when mla && IsMlaAttentionProj(proj) => MlaSiteRefusal(layer, proj, w.InputDim, w.OutputDim),   // #2143: q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o are applied, per-site checked
                     "q_proj" or "k_proj" or "v_proj" or "o_proj" => null,
+                    "attn_gate" => _isMuse ? null : "only muse-glimmer has the gated-attention gate site",   // #2418
                     "gate_proj" or "up_proj" or "down_proj" => moe is not null && (uint)layer < (uint)moe.Length && moe[layer] is not null
                         ? "this is a MoE layer: its dense FFN has no site, the routed experts are adapted as mlp.experts.{j}.*" : null,
                     _ => MoeSiteRefusal(layer, proj, w),
@@ -125,6 +130,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
 
     /// <summary>Test observable: forwards that ran <see cref="ForwardHighPrecision"/>.</summary>
     internal long HighPrecisionForwards { get; private set; }
+
+    /// <summary>Test-only mutant (#2421): lets a Muse Glimmer model take the Muse-blind high-precision IQ forward again.</summary>
+    internal static bool MuseAllowHighPrecisionMutant { get; set; }
 
     /// <summary>Test observable: the adapter whose F16 factors are staged (<c>null</c> when none) and their device bytes.</summary>
     internal (ILoraAdapter? Source, long DeviceBytes) StagedLoraForTest => (_cudaLora?.Source, _cudaLora?.DeviceBytes ?? 0);
@@ -1002,7 +1010,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         _g3Attention = new CudaG3Attention(kernels);
         _flashAttention = new CudaFlashAttention(kernels);
         _denseDecodeV2 = new CudaDenseDecodeV2(kernels, config.NumAttentionHeads, config.NumKvHeads, config.HeadDim);
-        _useHighPrecisionForward = ShouldUseHighPrecisionForward(weights);
+        _useHighPrecisionForward = ShouldUseHighPrecisionForward(weights, config);
         // The gemma4 forward runs the F32 path and uses the host LM head (the tied
         // vocab x hidden table is too large to expand to F32 device scratch), so it
         // also needs the CPU weights retained.
@@ -1449,7 +1457,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
 
         // The F32 activation shadows are read only by the Gemma and high-precision I-quant forwards (#1211); the
         // conditions mirror the constructor's choice of forward.
-        bool f32Activations = ShouldUseHighPrecisionForward(weights) || weights.Gemma4Layers is not null
+        bool f32Activations = ShouldUseHighPrecisionForward(weights, config) || weights.Gemma4Layers is not null
             || UsesF32DenseForward(config);
         state = new CudaForwardState(
             config.HiddenSize, config.NumAttentionHeads, stateKvHeads,
@@ -2058,6 +2066,10 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 ApplyLoraDeltaDevice(layer, "k_proj", _state.NormOutput, _state.K, seqLen);
                 ApplyLoraDeltaDevice(layer, "v_proj", _state.NormOutput, _state.V, seqLen);
             }
+
+            // Muse Glimmer gate LoRA (#2418): the delta joins the pre-sigmoid gate logits (FfnGate holds attn_gate . NormOutput), the same place the merged-weights model has it.
+            if (adapterActive && _isMuse)
+                ApplyLoraDeltaDevice(layer, "attn_gate", _state.NormOutput, _state.FfnGate, seqLen);
 
             // Optional QK-norms (FP16)
             if (lw.QNormWeight != 0)
@@ -4059,9 +4071,12 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 or QuantizationType.IQ3_XXS or QuantizationType.IQ3_S or QuantizationType.IQ1_S;
     }
 
-    private static bool ShouldUseHighPrecisionForward(CudaWeights weights)
+    internal static bool ShouldUseHighPrecisionForward(CudaWeights weights, ModelConfig config)
     {
         if (!EnableHighPrecisionIQuants) return false;
+        // #2421: the F32 high-precision forward has none of the Muse Glimmer ops (gated attention, sandwich norms,
+        // weightless embedding norm, NoPE/SWA layers, logit_scale before soft-cap). Muse always takes the F16 path.
+        if (config.MuseGlimmer is not null && !MuseAllowHighPrecisionMutant) return false;
         if (IsIQuant(weights.OutputQuantType))
             return true;
 
@@ -5441,6 +5456,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             return;
         if (!_cudaLora.TryGet(layer, proj, out nint aF16, out nint bF16, out int inputDim, out int outputDim, out int rank, out float scale))
             return;
+        if (scale == 0f) return;   // a site at scale 0 keeps the base output bit-identical on every route (cuBLAS alpha 0 would still turn -0 into +0 and 0 * NaN into NaN, #2422)
 
         // No rank cap (#2143): LoraTmp was grown to this adapter's rank when it was staged (EnsureLoraRank).
 

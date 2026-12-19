@@ -27,9 +27,4 @@ public sealed unsafe partial class CudaTransformerModel
             logits[i] = cap > 0f ? cap * MathF.Tanh(z / cap) : z;
         }
     }
-
-    /// <summary>Refusal for a LoRA adapter on the Muse Glimmer CUDA host: its <c>attn_gate</c> site has no device delta yet (never silently dropped, #2108).</summary>
-    private static LoraNotSupportedException MuseAdapterRefusal(ILoraAdapter adapter)
-        => new($"LoRA '{adapter.Name}': the CUDA muse-glimmer host does not apply runtime LoRA yet (the attn_gate site and the q/k/v/o/gate/up/down sites of its gated, sandwich-normed layers are "
-             + "not wired on the device; epic #2404 item 'runtime LoRA on every site'). The adapter is refused rather than silently dropped; use --device cpu.");
 }
