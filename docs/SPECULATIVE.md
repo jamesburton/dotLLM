@@ -2286,3 +2286,28 @@ prompts 1-4, 128 greedy tokens, default tq8 KV): plain and MTP text still differ
 identity: the residual ULP-level row-shape drift (<=2e-7 per tap) is digitised by Q8 activation
 quantisation in the 39 later layers, the #909 mechanism. Identity under MTP is therefore not
 achievable without a row-count-invariant kernel set; it is a documented expected difference.
+
+### Muse Glimmer 1.5 on CPU, CUDA and Vulkan (#2430, epic #2404)
+
+`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (arch `dflash`, 5 layers, hidden 6656, 32/8 heads x 128, block 16, conv kernel 2 / group 16, selector
+rank 256 / top-k 16, sliding window 2048) drafts for the `muse-glimmer` dense trunk. It rides the existing DFlash2 drafter and the MTP slot
+(`MtpSpeculativeDecoder` verifies and rolls back); what this adds is the attach on the generic dense hosts, which had no DFlash support:
+
+- **Taps.** The drafter conditions on the target's layer *inputs* (`target_layers` [2,14,26,38,50] are inputs, i.e. `PostLayer` of layer-1, as in
+  the GGUF's llama.cpp convention), delivered through `IHiddenStateTapHost` (`TapRows.All`, F32 rows) on all three hosts. A shifted tap changes the
+  drafts and an independent tap reproduces the state's rows (`MuseGlimmerDFlashKit` and `MuseGlimmerDFlashTests`, mutant-checked).
+- **Embedding and head.** The block embedding is the target's raw `token_embd` row (no embedding RMSNorm, no scale) and the head is the target's
+  `output` matrix with no `logit_scale` and no soft-cap, as in llama.cpp `dflash.cpp`. `DOTLLM_DFLASH_EMBED_NORM=1` (CPU) applies the unit RMSNorm
+  for an A/B; `DOTLLM_DFLASH_ZERO_CONTEXT=1` zeroes the injected taps (a mutant: acceptance must collapse, text must not change).
+- **Precision rules.** Q4_K matrices are read in place on every host. The BF16 convolution / selector projections are read in place too: CUDA has
+  `dflash_gemv_bf16_multi_f32` / `dflash_gemv_f16_multi_f32` (widened in registers, 2 bytes per element on the device; the earlier widen-to-F32 scratch
+  was removed), Vulkan keeps BF16 and Q4_K native on the device (an upload that would widen to F32 throws instead). The CUDA head is F16 on the
+  device, widened on the host.
+- **Row cap.** A 16-row block verifies 16 rows, so the CUDA all-row logits cap `MaxLogitRows` went 8 -> 16: the F16 row-logits buffer grows from
+  8 x vocab x 2 to 16 x vocab x 2 bytes (Muse vocab 202,048: 3.2 MiB -> 6.2 MiB, +3.1 MiB; allocated on the first multi-row forward only). The
+  Vulkan generic host lifts its tap guard for all-row heads (a DFlash verify taps layer inputs only; PreFinalNorm / PreLmHead taps still refuse).
+- **Tests.** The same synthetic gates run on each host: token identity with plain greedy with both accepts and rejects, zeroed-fc drafter keeps the
+  text, shifted taps change the drafts. CPU is verified; CUDA (`CudaMuseGlimmerDFlashTests`, plus `CudaDFlashTests`, `CudaAllRowLogitsTests`) and
+  Vulkan (`VulkanMuseGlimmerDFlashTests`) need a GPU window.
+
+Real-model figures (Q4_K target, CPU, greedy): see the PR for the batched run (acceptance per prompt, zero-context mutant, embed-norm A/B).

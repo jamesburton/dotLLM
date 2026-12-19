@@ -651,7 +651,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// Most rows one forward projects through the LM head. Each row is its own in-place GEMV: a batched projection of a quantized
     /// LM head would expand the whole vocab x hidden matrix into a scratch sized for layer projections (#1099).
     /// </summary>
-    internal const int MaxLogitRows = 8;
+    internal const int MaxLogitRows = 16;   // a DFlash2 block verifies 16 rows (#2430)
 
     /// <summary>Whether this model's F16 GEMMs accumulate in FP16 (#2295). Test seam.</summary>
     internal bool UsesFp16Accumulate => CudaGemm.Uses16F(_cublas.Handle);
@@ -6049,6 +6049,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         if (_disposed) return;   // idempotent: a refusal path and a finally may both dispose (#1892)
         _disposed = true;
         _context.MakeCurrent();
+        DisposeDFlash();            // the drafter first: its buffers and kernels use this model's stream
         _tapState?.Dispose();   // after MakeCurrent: cuMemFreeHost needs the context
         CudaMemTrace.Dump("CudaTransformerModel.Dispose");
         ReportLaunchProfile();

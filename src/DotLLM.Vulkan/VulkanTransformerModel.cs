@@ -3273,6 +3273,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             ropeTheta, ropeDim, ropeVariant, slidingWindow,
             mlaNumHeads, mlaQkNope, mlaQkRope, mlaVHead,
             mlaScale, mlaRopeTheta);
+        model.DFlashSpvDir = spvDir;
         model._loraSpvDir = spvDir;
         if (hasMoe && config.Moe is { SigmoidGating: true })
             model._moeTopkSigmoid = MoeTopKSigmoidBiasF32Kernel.Create(device, spvDir);
@@ -11359,6 +11360,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
 
         _tapState?.Dispose();
         _g4mtp?.Dispose();
+        DisposeDFlash();
         _diffusionLogits?.Dispose();
         _diffusionScSig?.Dispose();
         _pkvStore?.Dispose();

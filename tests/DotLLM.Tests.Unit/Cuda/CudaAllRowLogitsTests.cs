@@ -144,7 +144,10 @@ public sealed class CudaAllRowLogitsTests(ITestOutputHelper output)
         Assert.Equal(CudaTransformerModel.MaxLogitRows, model.MaxAllRowLogitsLength);
         using (var cache = model.CreateKvCache(64))
         {
-            using ITensor longer = model.Forward(prefix.AsSpan(0, 9), prefixPositions.AsSpan(0, 9), -1, cache);
+            // One token past the cap (MaxLogitRows is 16 since #2430: a DFlash2 block verifies 16 rows).
+            int over = CudaTransformerModel.MaxLogitRows + 1;
+            int[] longTokens = Enumerable.Range(0, over).Select(i => prefix[i % prefix.Length]).ToArray();
+            using ITensor longer = model.Forward(longTokens, Enumerable.Range(0, over).ToArray(), -1, cache);
             Assert.Equal(vocab, longer.ElementCount);
         }
     }
