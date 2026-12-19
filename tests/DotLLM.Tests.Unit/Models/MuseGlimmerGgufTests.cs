@@ -73,7 +73,7 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         w.AddString("general.architecture", arch);
         w.AddString("general.name", "synthetic-muse-glimmer");
         w.AddUInt32("general.alignment", 32);
-        w.AddUInt32($"{arch}.context_length", 256);
+        w.AddUInt32($"{arch}.context_length", 1024);
         w.AddUInt32($"{arch}.embedding_length", (uint)c.Hidden);
         w.AddUInt32($"{arch}.block_count", (uint)c.Layers);
         w.AddUInt32($"{arch}.feed_forward_length", (uint)c.Ffn);
