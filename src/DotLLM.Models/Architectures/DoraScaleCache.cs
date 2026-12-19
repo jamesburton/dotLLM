@@ -54,9 +54,15 @@ internal sealed unsafe class DoraScaleCache : IDisposable
     private sealed class Entry { public readonly Dictionary<int, ScaleSet> ByScaleBits = []; }
 
     private readonly ConditionalWeakTable<LoraAdapter, Entry> _entries = new();
-    private readonly object _lock = new();
+    private readonly object _lock = new();        // lookups and publishing only: never held across a norm pass, so serving other adapters is never blocked
+    private const int GElementBytes = sizeof(ushort);
+    private const string GFormat = "F16";
+    private static void StoreG(nint g, int i, float v) => ((Half*)g)[i] = (Half)v;
+
+    private readonly object _buildLock = new();   // one norm pass at a time
     private readonly ComputeThreadPool? _pool;
     private (nint Embed, QuantizationType EmbedType, nint Head, QuantizationType HeadType, int Vocab, int Hidden)? _tables;
+    internal (nint Embed, QuantizationType EmbedType, nint Head, QuantizationType HeadType, int Vocab, int Hidden)? TablesForTest => _tables;
 
     /// <summary>Test seam: a deliberately wrong implementation the mutant tests prove the oracles can fail against.</summary>
     internal enum DoraMutant { None, IgnoreMagnitude, DeltaOnlyNorm, WrongAxis, StaleAcrossAdapters }
@@ -97,10 +103,9 @@ internal sealed unsafe class DoraScaleCache : IDisposable
         var entries = adapter.EnumerateWeights()
             ?? throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' is a DoRA adapter that cannot enumerate its tensors; {host} cannot admit it.");
         int key = LoraAdapterMath.ScaleKey(adapter);
-        lock (_lock)
+        lock (_buildLock)
         {
-            var entry = _entries.GetOrCreateValue(concrete);
-            if (entry.ByScaleBits.ContainsKey(key)) return;
+            lock (_lock) { if (_entries.GetOrCreateValue(concrete).ByScaleBits.ContainsKey(key)) return; }
             List<string>? bad = null;
             foreach (var (layer, proj, region, w) in entries)
             {
@@ -125,10 +130,9 @@ internal sealed unsafe class DoraScaleCache : IDisposable
                     + "factorized / packed layouts) are refused rather than partly applied.");
 
             var set = Build(adapter, entries, resolve, host);
-            entry.ByScaleBits[key] = set;
-            _staleSet ??= set;
+            lock (_lock) { _entries.GetOrCreateValue(concrete).ByScaleBits[key] = set; _staleSet ??= set; }
             LastPass = (set.BuildMilliseconds, set.StoredBytes, set.ElementsStreamed);
-            Console.Error.WriteLine($"[dora] '{adapter.Name}' on {host}: row-norm pass {set.BuildMilliseconds:F0} ms over {set.ElementsStreamed:N0} weight elements, {set.StoredBytes:N0} B of F16 g");
+            Console.Error.WriteLine($"[dora] '{adapter.Name}' on {host}: row-norm pass {set.BuildMilliseconds:F0} ms over {set.ElementsStreamed:N0} weight elements, {set.StoredBytes:N0} B of {GFormat} g");
         }
     }
 
@@ -136,6 +140,10 @@ internal sealed unsafe class DoraScaleCache : IDisposable
     {
         var set = new ScaleSet();
         long t0 = Stopwatch.GetTimestamp();
+        // The norm pass runs on its OWN pool (half the cores): the model's pool serves forwards and must never be entered from an admission thread.
+        using var pool = new ComputeThreadPool(Math.Max(2, Environment.ProcessorCount / 2));
+        int totalSites = 0, doneSites = 0; long lastLog = t0;
+        foreach (var (_, _, _, w0) in entries) if (w0.HasMagnitude) totalSites++;
         float* norms = null;
         int normsCap = 0;
         try
@@ -143,17 +151,22 @@ internal sealed unsafe class DoraScaleCache : IDisposable
             foreach (var (layer, proj, _, w) in entries)
             {
                 if (!w.HasMagnitude) continue;
+                if (doneSites++ > 0 && Stopwatch.GetElapsedTime(lastLog).TotalSeconds >= 5)
+                {
+                    lastLog = Stopwatch.GetTimestamp();
+                    Console.Error.WriteLine($"[dora] '{adapter.Name}' on {host}: norm pass {100.0 * doneSites / totalSites:F0}% ({doneSites}/{totalSites} sites, {Stopwatch.GetElapsedTime(t0).TotalSeconds:F0} s)");
+                }
                 int rank = LoraAdapterMath.SiteRank(adapter, in w);
                 float scale = LoraAdapterMath.SiteScale(adapter, in w);
                 if (LoraModelSites.IsModelSiteEntry(layer))
                 {
                     var t = _tables!.Value;
                     bool emb = proj == LoraAdapter.EmbedTokensSite;
-                    float[] gs = ModelSiteDora.ComputeG(in w, proj, emb ? t.Embed : t.Head, emb ? t.EmbedType : t.HeadType, t.Vocab, t.Hidden, rank, scale, _pool);
-                    var gh = (Half*)NativeMemory.AlignedAlloc((nuint)(gs.Length * sizeof(ushort)), 64);
-                    set.G[(layer, proj)] = (nint)gh;
-                    for (int i = 0; i < gs.Length; i++) gh[i] = (Half)gs[i];
-                    set.StoredBytes += (long)gs.Length * sizeof(ushort);
+                    float[] gs = ModelSiteDora.ComputeG(in w, proj, emb ? t.Embed : t.Head, emb ? t.EmbedType : t.HeadType, t.Vocab, t.Hidden, rank, scale, pool);
+                    nint gh = (nint)NativeMemory.AlignedAlloc((nuint)(gs.Length * GElementBytes), 64);
+                    set.G[(layer, proj)] = gh;
+                    for (int i = 0; i < gs.Length; i++) StoreG(gh, i, gs[i]);
+                    set.StoredBytes += (long)gs.Length * GElementBytes;
                     set.ElementsStreamed += (long)t.Vocab * t.Hidden;
                     continue;
                 }
@@ -168,11 +181,11 @@ internal sealed unsafe class DoraScaleCache : IDisposable
                 // Mutants: the delta omitted from the norm (norm of W0 only), or the norm over the OUTPUT axis (column norms; only well-defined on the square sites a test uses).
                 float normScale = Mutant == DoraMutant.DeltaOnlyNorm ? 0f : scale;
                 DoraScale.ComputeRowNorms((byte*)b.Weight, b.QuantType, outDim, inDim, (void*)w.AHandle, w.ResolvedAWeightDType, (void*)w.BHandle, w.WeightDType,
-                                              rank, normScale, norms, _pool, b.BaseScale);
+                                              rank, normScale, norms, pool, b.BaseScale);
                 if (Mutant == DoraMutant.WrongAxis) ColumnNorms(b, w, rank, normScale, norms);   // overwrites norms[0..min(out, in)) with the column norms
 
-                var g = (Half*)NativeMemory.AlignedAlloc((nuint)(outDim * sizeof(ushort)), 64);
-                set.G[(layer, proj)] = (nint)g;   // owned by the set from here on (freed even if a row below throws)
+                nint g = (nint)NativeMemory.AlignedAlloc((nuint)(outDim * GElementBytes), 64);
+                set.G[(layer, proj)] = g;   // owned by the set from here on (freed even if a row below throws)
                 float* m = (float*)w.MagnitudeHandle;
                 for (int o = 0; o < outDim; o++)
                 {
@@ -183,9 +196,9 @@ internal sealed unsafe class DoraScaleCache : IDisposable
                         throw new InvalidDataException(
                             $"DoRA adapter '{adapter.Name}' layer {layer} '{proj}' row {o}: ||W0 + s*B*A|| = {n}, magnitude = {m[o]}, g = {gv} is not representable "
                             + "(a zero-norm row, or a scale beyond F16 range).");
-                    g[o] = (Half)gv;
+                    StoreG(g, o, gv);
                 }
-                set.StoredBytes += (long)outDim * sizeof(ushort);
+                set.StoredBytes += (long)outDim * GElementBytes;
                 set.ElementsStreamed += (long)outDim * inDim;
             }
         }
