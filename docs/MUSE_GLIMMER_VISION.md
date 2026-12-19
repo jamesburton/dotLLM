@@ -1,0 +1,86 @@
+# Muse Glimmer 1.5: image input (issue #2439, epic #2404)
+
+Sources (all read, the first is executable and is the oracle):
+
+- **llama.cpp 79513e8 (2026-12-19)** `tools/mtmd/models/muse-glimmer.cpp` (graph), `mtmd-image.cpp` `mtmd_image_preprocessor_muse_glimmer`
+  (preprocessing), `mtmd-subcontext.cpp` (host-side permutations and masks), `mtmd-model.cpp` (hparams), `mtmd.cpp` (image markers),
+  `src/models/muse-glimmer.cpp` (text graph).
+- **transformers 5.22.1** `models/muse_glimmer/` (`modeling_muse_glimmer.py`, `processing_muse_glimmer.py`, `configuration_*`); read as text, not run
+  (no PyTorch here), so HF is a second opinion on structure, llama.cpp is the numeric reference.
+- `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (`meta-models/Muse-Glimmer-1.5-30B-GGUF`, 1.7 GB), metadata and tensor table dumped with the `gguf` reader.
+
+## The file
+
+`general.architecture = clip`, `clip.vision.projector_type = muse-glimmer-1.5` (the older `muse-glimmer` differs only in the position-embedding axis swap and in video constants).
+`patch_size 14`, `image_size 896` (the 32x32 position grid), `embedding_length 1536`, `feed_forward_length 8960`, `block_count 50`, `head_count 16` (head dim **96**),
+`layer_norm_epsilon 1e-5`, `spatial_merge_size 2`, `projection_dim 6656`, `image_mean = image_std = 0.5`, `clip.use_gelu` (llama.cpp uses exact erf GELU for this projector).
+
+| tensor | type | shape (ne0, ne1) |
+|---|---|---|
+| `v.patch_embd.weight`, `v.patch_embd.weight.1` | F32 | 14 x 14 x 3 x 1536 (two temporal taps) |
+| `v.position_embd.weight` | F32 | 1536 x 1024 (32 x 32 grid) |
+| `v.pre_ln.{weight,bias}`, `v.post_ln.{weight,bias}` | F32 | 1536 |
+| `v.blk.N.ln1/ln2.{weight,bias}` | F32 | 1536 |
+| `v.blk.N.attn_{q,k,out}.weight`, `ffn_up.weight` | **Q4_1** | 1536 x 1536 / 1536 x 8960 |
+| `v.blk.N.attn_v.weight`, `ffn_down.weight` | **Q8_0** | 1536 x 1536 / 8960 x 1536 |
+| `v.blk.N.{attn_q,attn_k,attn_v,attn_out,ffn_up,ffn_down}.bias` | F32 | |
+| `mm.0.weight` / `mm.1.weight` / `mm.2.weight` | BF16 | 6144 x 4096 / 4096 x 4096 / 4096 x 6656, no biases |
+
+No CLS token, no LayerScale, no q/k norm. `mm.2` is HF's `vision_projection` (it lives on the LLM side of the checkpoint); `mm.0` / `mm.1` are the adapter `fc1` / `fc2`.
+
+## Preprocessing (`mtmd_image_preprocessor_muse_glimmer::preprocess`)
+
+1. Cell = `patch_size * merge = 28` px. `max_tokens = image_max_pixels / (14*14*4)`. llama.cpp caps this at **1024 merged tokens** by default (`set_default_max_tokens(32*32)`, tunable
+   with `--image-max-tokens`); the HF processor allows **4096** (`max_image_tokens`). dotLLM defaults to llama.cpp's 1024 (the cost of the ViT is quadratic in global layers: ~4096 patches
+   at 1024 tokens, ~16384 at 4096) and exposes the cap. The two agree for every image below ~800k pixels.
+2. Grid (`muse_glimmer_grid_size`, "aspect-ratio-preserving size" of transformers): `nph = H/28`, `npw = W/28` (doubles); if `nph*npw > max_tokens`, `nph = sqrt(max_tokens/ratio)`,
+   `npw = nph*ratio` (`ratio = npw/nph`). Candidates are `{floor, ceil}` of each; keep those with `nph*npw <= max_tokens` and `nph, npw >= 1`; pick the one minimising
+   `|nph/npw - H/W|`, ties to the larger token count. If none fits: round and clamp to >= 1. Target = `(npw*28, nph*28)`.
+3. **Stretch-resize** (no padding, no crop) to the target with **Pillow Lanczos** (support 3, `sinc(x)*sinc(x/3)`, two separable passes, 22-bit fixed weights, a pass is skipped when that
+   dimension is unchanged; equal size = copy). 8-bit in, 8-bit out.
+4. Normalise in float: `v = u8 / 255f; v = (v - 0.5f) / 0.5f`, interleaved RGB (HWC).
+
+## Tower (`mtmd_graph_muse_glimmer::build`, `build_vit`)
+
+1. **Patch embedding**: `conv2d(w0, img) + conv2d(w1, img)` (14x14 stride 14, no bias): the temporal Conv3d (pt = 2) of a still image sees the same frame twice, so the two taps are
+   applied to the same pixels and summed. A video feeds frame 0 / frame 1 (not part of this issue).
+2. **Position embedding**: the 32x32 table is bilinearly resampled to `(npw, nph)` (ggml `GGML_SCALE_MODE_BILINEAR`, half-pixel centres, edge clamp, no antialias) and added. For the
+   `muse-glimmer` (1.0) projector the width/height are swapped (`swap_pos_wh`); **not** for `muse-glimmer-1.5`. (HF uses `F.grid_sample(align_corners=False, padding_mode="zeros")`;
+   the edge behaviour of "zeros" differs from clamp. llama.cpp is the reference here and the non-square oracle case decides; HF could not be executed.)
+3. **Window permutation** `sp_perm`: patches are grouped into 32x32-patch windows (448 px), windows row-major, patches raster order inside a window, **partial edge windows kept short**.
+   llama.cpp: `x = get_rows(x + pos_embd, sp_perm)`, then `build_vit` runs `pre_ln` (HF permutes after `ln_pre`; token-wise, so the two commute). RoPE positions are the *original* positions of each
+   permuted token, **1-indexed**: `pos_w = x + 1`, `pos_h = y + 1`.
+4. `pre_ln` (LayerNorm eps 1e-5, weight+bias), then **50 blocks** `x += attn(LN1(x))`, `x += ffn(LN2(x))`:
+   - q/k/v with biases (head dim 96, 16 heads), **2D RoPE** theta 1e4: the first 48 dims rotate with the width position, the last 48 with the height position, adjacent pairs (ggml
+     `rope_ext` mode 0, `n_dims = 48` each, `interleave_freq = false`: frequency `i` of a half is `theta^(-2i/48)`, `i = 0..23`), scale `1/sqrt(96)`.
+   - Layers `il` with `(il+1) % 4 == 0` and the last layer (3, 7, ..., 47 and 49) are **global** (all tokens); all others attend **only inside their window** (block-diagonal mask in
+     permuted order).
+   - FFN: `down(gelu_erf(up(x)))` with biases.
+5. `x = get_rows(x, inv_perm)` (back to raster), then **`post_ln`** (LayerNorm).
+6. **Pixel shuffle** (merge 2): for each merged cell `(oy, ox)` gather the 4 patches `(2oy+ry, 2ox+rx)`, `ry` slowest, `rx` fastest; the output row is **channel-outer**:
+   `out[c*4 + s] = x[patch_s][c]` (HF: `.view(-1, 4, dim).permute(0, 2, 1).reshape(-1, 4*dim)`). 6144 values per merged token.
+7. **Projector**: `mm.0` (6144 -> 4096) -> erf GELU -> `mm.1` (4096 -> 4096) -> erf GELU -> `mm.2` (4096 -> 6656). No biases. Result = llama.cpp `projected`.
+8. Tokens = `(npw/2) * (nph/2)`, raster order of the merged grid (x fastest).
+
+## Into the text model
+
+- Prompt layout (HF `replace_image_token`, llama.cpp `img_beg/img_end`): `<|image_start|>` + N x `<|patch|>` + `<|image_end|>`. The GGUF chat template renders **one `<|patch|>`**
+  (token 200092) per image part; the engine widens it to N and wraps it in `<|image_start|>` / `<|image_end|>`. llama.cpp tokenises `<__media__>` to the same ids.
+- **The image rows are RMS-normalised exactly like token embeddings.** llama.cpp applies the weight-less RMS norm (`embd_norm`) to `inpL` after `build_inp_embd`, whichever way
+  `inpL` was produced; HF applies `perception_emb_norm` (weight-less RMSNorm, eps = text rms eps) to the projected features before scattering them into `inputs_embeds`
+  (whose token rows are themselves normed). This is the opposite of Inkling 2 (rows bypass `token_embd_norm`). The encoder therefore returns the **pre-norm** projector output
+  (comparable to llama.cpp `projected`), and `TransformerModel.ForwardWithImages` injects the rows *before* the embedding norm. The Gemma-style embedding scale does not exist for
+  this model; embedding LoRA must not touch image rows.
+- Positions: plain 1-D sequential positions, `n_pos == n_tokens` (`MTMD_POS_TYPE_NORMAL`); image rows are **causal** (`mtmd_decode_use_non_causal` is false for this projector).
+- **SWA-2048 ring**: image rows are ordinary rows of a causal sequence. A local (SWA) layer sees the previous 2048 positions (`LLAMA_SWA_TYPE_STANDARD`), so in a 4096-token image the
+  first rows have left the window of the local layers by its end; the 13 global NoPE layers still see all of them. The default 1024-token cap keeps one image inside one window.
+  No special handling beyond the existing ring; a test pushes an image prompt past 2048 positions.
+- Speculation (DFlash-2 / MTP) is not run on an image sequence (the image prefill carries no draft state), as for the other vision models.
+
+## Memory and precision (CLAUDE.md rules)
+
+- Q4_1 / Q8_0 / BF16 matrices are read in place from the mmap'd mmproj (packed Q4_1 and Q8_0 GEMMs, BF16 GEMM); nothing is expanded. Biases, norms, `patch_embd`, `position_embd` stay F32 in
+  the file (read in place; 2 x 4.1 MB patch kernels and a 6.3 MB position table, the same arm as Inkling 2's `DOTLLM_VISION_EMBD_PRECISION` is offered).
+- Activations are per-call F32 transients in the encoder's native arena (not stored tensors, released after the call down to a cap, like the other towers).
+- The stored result is `ImageEmbeddings` F16, `tokens x 6656 x 2` bytes (13.3 KB per token; 13.6 MB for a 1024-token image). The source is the F32 projector output; this is a
+  **narrowing** of the transient, not a widening of stored data. The pre-norm values are range-checked against the F16 ceiling in the validation (see the PR).
