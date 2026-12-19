@@ -227,7 +227,9 @@ public sealed class CudaMuseGlimmerHybridTests : IDisposable
             arm(r);
             double worst = RunDecode(r, toks);
             _out.WriteLine($"mutated worst |compact - full| = {worst:E3}");
-            Assert.True(worst > RingSeparation, $"mutant is not observable: {worst:E3}");
+            // A NaN is a detected difference (the mutant masks every key), but only because the unmutated arms are asserted finite and within RingBand by
+            // Ring_DecodeAcrossWraps_CompactEqualsFull_OnBothHalves / Ring_OversizedChunk_ThenDecode_CompactEqualsFull (NaN < RingBand is false).
+            Assert.True(double.IsNaN(worst) || worst > RingSeparation, $"mutant is not observable: {worst:E3}");
         }
         finally { Reset(); DotLLM.Cpu.Kernels.Attention.TestIgnoreRowBaseForTests(false); }
     }
