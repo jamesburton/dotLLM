@@ -1,5 +1,6 @@
 using DotLLM.Core.Attention;
 using DotLLM.Core.Diagnostics;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Cuda.Interop;
@@ -95,6 +96,9 @@ public sealed unsafe partial class CudaTransformerModel
     private ITensor? ForwardInternal(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                                      int deviceId, IKvCache? kvCache, bool suppressGraphCapture, nint deferredHostDest)
     {
+        // #2359: a KV cache holds adapter-dependent K/V, so it is bound to the adapter that wrote it before anything of this forward touches it (position 0 rebinds).
+        // _currentAdapter is the APPLIED adapter (null for the base model and for a zero-scale adapter, which runs the base forward).
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Bind(kvCache, _currentAdapter, positions);
         var ts = _tapState;
         var taps = ts?.Registry.Current;   // read once: null (nothing attached) is the whole cost of an untapped forward
         if (taps is null || _moeGraphCapturing || tokenIds.Length == 0 || tokenIds.Length != positions.Length)

@@ -38,6 +38,7 @@ const uint GROUP_PAD = (GROUP + 1u) & ~1u;   // the final reduce moves heads in 
 #define PASSES       (TILE_KV / SLOTS)
 #define NEG_INF      (-3.4e38)
 
+#include "f16_rne.glsl"
 layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly  buffer BufQ       { float q[]; };       // [1, numHeads * head_dim]
@@ -388,8 +389,8 @@ void main() {
                     float rs = runSum[g];
                     vec4 o4 = clamp(sum * (rs > 0.0 ? 1.0 / rs : 0.0), vec4(-65504.0), vec4(65504.0));
                     uint ow = row * (hd >> 1u) + c * 2u;
-                    partOutW[ow] = packHalf2x16(o4.xy);
-                    partOutW[ow + 1u] = packHalf2x16(o4.zw);
+                    partOutW[ow] = packHalf2x16Rne(o4.xy);
+                    partOutW[ow + 1u] = packHalf2x16Rne(o4.zw);
                 } else {
                     uint o = row * hd + c * 4u;
                     partOutW[o] = floatBitsToUint(sum.x);
