@@ -1,3 +1,6 @@
+using DotLLM.Models.Gguf;
+using DotLLM.Tests.Integration.Fixtures;
+using DotLLM.Tokenizers;
 using DotLLM.Tokenizers.ChatTemplates;
 using Xunit;
 
@@ -18,6 +21,23 @@ public class JinjaMuseGlimmerReferenceRenderTests
     [Theory]
     [MemberData(nameof(CaseNames))]
     public void Render_MatchesTransformers(string caseName) => ReferenceRenderCases.AssertMatches(Template, Cases, caseName, viaChatTemplate: true);
+
+    /// <summary>The real GGUF's embedded template parses (a failure silently falls back to the plain transcript in the CLI) and renders the default effort.</summary>
+    [SkippableFact]
+    public void RealGguf_TemplateParses_AndDefaultsToXhigh()
+    {
+        var fx = TestFixtureResolver.ResolveFile("DOTLLM_MUSE_GLIMMER_GGUF", "meta-models", "Muse-Glimmer-1.5-30B-GGUF", "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
+        Skip.IfNot(fx.Found, fx.SkipMessage("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf (15.7 GB)"));
+        using var gguf = GgufFile.Open(fx.Path!);
+        var tok = GgufBpeTokenizerFactory.Load(gguf.Metadata);
+        var t = GgufChatTemplateFactory.TryCreate(gguf.Metadata, tok, DotLLM.Core.Configuration.Architecture.MuseGlimmer);
+        Assert.NotNull(t);
+        string s = t.Apply([new ChatMessage { Role = "user", Content = "Hi" }], new ChatTemplateOptions());
+        Assert.StartsWith("<|begin_of_text|><|start|>system<|message|>", s, StringComparison.Ordinal);
+        Assert.Contains("Reasoning strength: 512.", s, StringComparison.Ordinal);
+        Assert.EndsWith("<|start|>user<|message|>Hi<|eot|><|start|>assistant", s, StringComparison.Ordinal);
+        Assert.Contains("Reasoning strength: 8.", t.Apply([new ChatMessage { Role = "user", Content = "Hi" }], new ChatTemplateOptions { ReasoningEffort = "low" }), StringComparison.Ordinal);
+    }
 
     [Theory]
     [InlineData("{{ ['b','A','a','b'] | unique | join(',') }}", "b,A")]                          // case-insensitive by default, first wins
