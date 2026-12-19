@@ -219,6 +219,9 @@ public static class VulkanModelLoader
             case Architecture.Ricursive:
                 throw new NotSupportedException(RicursiveConfig.UnsupportedMessage("Vulkan"));
 
+            case Architecture.MuseGlimmer:
+                throw new NotSupportedException(MuseGlimmerConfig.UnsupportedMessage("Vulkan"));
+
             case Architecture.Olala:
             {
                 // OVHcloud Olala (#1983): Mamba-3 MIMO + differential TPA + latent MoE; BF16 activations, F32 recurrent state, weights read in place.

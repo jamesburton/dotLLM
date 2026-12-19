@@ -102,6 +102,11 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
     private readonly bool _postNormOnly;    // OLMo 2: no pre-attention / pre-FFN norm
     private readonly float _residualScale;   // Granite residual multiplier (1 = none)
     private readonly float _logitScale;      // Granite logit divisor (1 = none)
+    // Muse Glimmer (#2405): logits are MULTIPLIED by logit_scale before the soft-cap (1 = none); the token embeddings go through an unscaled
+    // RMS-norm; the post-attention / post-FFN norms use MuseGlimmerConfig.PostNormEpsilon instead of the model epsilon (== eps elsewhere).
+    private readonly float _logitMultiplier;
+    private readonly bool _embeddingRmsNorm;
+    private readonly float _postNormEps;
     // True when the dense FFN must use the GeGLU (tanh-approximate GELU) gate
     // activation instead of SwiGLU (SiLU). Gemma sets ActivationFunction =
     // GELUTanh; every other dense architecture keeps SwiGLU.
@@ -238,6 +243,9 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
         _postNormOnly = config.Architecture == DotLLM.Core.Configuration.Architecture.Olmo2;
         _residualScale = config.ResidualScale ?? 1.0f;
         _logitScale = config.LogitScale ?? 1.0f;
+        _logitMultiplier = config.MuseGlimmer?.LogitScale ?? 1.0f;
+        _embeddingRmsNorm = config.MuseGlimmer is not null;
+        _postNormEps = config.MuseGlimmer is not null ? MuseGlimmerConfig.PostNormEpsilon : config.NormEpsilon;
         _useGeGLU = config.ActivationFunction == ActivationFunction.GELUTanh;
         _canUsePackedBatch = CanUsePackedBatch(config, weights);
         _taps = new DotLLM.Core.Diagnostics.HiddenStateTapRegistry(config.NumLayers);
@@ -267,6 +275,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
         var weights = TransformerWeights.LoadFromGguf(gguf, config, moeBankSkipSelector: skipRoutedF32, allowNanoQuant: true,
                                                       allowNvfp4Scales: true,
                                                       allowGlm4MoeCpu: true, // glm4moe CPU forward (#1599)
+                                                      allowMuseGlimmerCpu: true, // muse-glimmer CPU forward (#2405)
                                                       overlay: gguf.Overlay); // --tensor-overlay (#1706); null = unchanged load
         // Route through the shared state builder so the GGUF path gets the same
         // per-attention-type RoPE tables, partial-rotary handling, and distinct
@@ -1883,6 +1892,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
             // kernel via SupportsFusedDecode keeps this in step with the kernel's own tables
             // rather than duplicating a type list that goes stale.
             if (seqLen == 1 && _threadPool != null && !adapterActive && !_postNormOnly
+                && lw.AttnGateWeight == 0   // the gate needs the materialised normed input (normOut), which the fused RmsNormQuantize path skips
                 && MatMul.SupportsFusedDecode(lw.QQuantType)
                 && MatMul.SupportsFusedDecode(lw.KQuantType)
                 && MatMul.SupportsFusedDecode(lw.VQuantType))
@@ -1967,6 +1977,19 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                                preQ_k, lw.KQuantType);
                 ApplyLoraDelta(layer, "v_proj", normOut, v, seqLen, lw.VInputDim, lw.VOutputDim,
                                preQ_v, lw.VQuantType);
+            }
+
+            // Gated attention (muse-glimmer, #2405): gate = sigmoid(attn_gate · attn_norm_out), computed from the same normed block input as Q/K/V and
+            // kept in the FFN gate scratch (unused until the FFN; capacity seqLen * intermediate >= seqLen * numHeads * headDim). Applied to the attention
+            // output below, before o_proj.
+            if (lw.AttnGateWeight != 0)
+            {
+                byte* preQ_gate = (preQuantNormQkv is not null && IsCompatiblePreQuant(lw.QQuantType, lw.AttnGateQuantType)) ? preQuantNormQkv : null;
+                var rwAttnGate = rl?.AttnGate ?? default;
+                GemmInterleaved(lw.AttnGateWeight, lw.AttnGateQuantType, normOut, ffnGate, lw.AttnGateOutputDim, lw.AttnGateInputDim, seqLen,
+                    preQ_gate, in rwAttnGate);
+                TensorPrimitives.Sigmoid(new ReadOnlySpan<float>(ffnGate, seqLen * lw.AttnGateOutputDim),
+                                         new Span<float>(ffnGate, seqLen * lw.AttnGateOutputDim));
             }
 
             // V head dim != Q/K head dim (MiMo-V2: K 192, V 128). CPU reference realisation: zero-pad each V head to the
@@ -2075,6 +2098,11 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
             if (Config.AttentionValueScale is float valueScale)
                 TensorPrimitives.Multiply(new Span<float>(attnOut, seqLen * oInStride), valueScale, new Span<float>(attnOut, seqLen * oInStride));
 
+            // Gated attention: attnOut *= sigmoid(gate) elementwise, before o_proj (the gate was computed above into ffnGate).
+            if (lw.AttnGateWeight != 0)
+                TensorPrimitives.Multiply(new ReadOnlySpan<float>(attnOut, seqLen * oInStride), new ReadOnlySpan<float>(ffnGate, seqLen * lw.AttnGateOutputDim),
+                                          new Span<float>(attnOut, seqLen * oInStride));
+
             // Optional attention sub-norm (BitNet Sub-LN): RMSNorm over the attention output
             // before the output projection. In-place per token. No-op for non-BitNet models.
             if (lw.AttnSubNormWeight is not null)
@@ -2113,7 +2141,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                 for (int t = 0; t < seqLen; t++)
                     RmsNorm.Execute(
                         new ReadOnlySpan<float>(normOut + t * hiddenSize, hiddenSize),
-                        postAttnNorm, eps,
+                        postAttnNorm, _postNormEps,
                         new Span<float>(normOut + t * hiddenSize, hiddenSize));
             }
 
@@ -2424,7 +2452,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                 for (int t = 0; t < seqLen; t++)
                     RmsNorm.Execute(
                         new ReadOnlySpan<float>(normOut + t * hiddenSize, hiddenSize),
-                        postFfnNorm, eps,
+                        postFfnNorm, _postNormEps,
                         new Span<float>(normOut + t * hiddenSize, hiddenSize));
             }
 
@@ -3703,6 +3731,17 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private unsafe void ApplyFinalLogitSoftcap(float* logits, long count)
     {
+        // Muse Glimmer: logits *= logit_scale BEFORE the soft-cap (llama.cpp ggml_scale(cur, f_logit_scale), then scale(1/cap) / tanh / scale(cap)).
+        if (_logitMultiplier != 1.0f)
+        {
+            for (long o = 0; o < count; )
+            {
+                int c = (int)Math.Min(count - o, int.MaxValue);
+                var sp = new Span<float>(logits + o, c);
+                TensorPrimitives.Multiply(sp, _logitMultiplier, sp);
+                o += c;
+            }
+        }
         // Granite logit scale: logits are DIVIDED by logits_scaling (llama.cpp ggml_scale(cur, 1/f_logit_scale)).
         if (_logitScale != 1.0f)
         {
@@ -3973,6 +4012,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
             || config.ActivationFunction == ActivationFunction.ReluSquared // BitNet ReLU²
             || config.Gemma3n is not null                                  // AltUp stream stack
             || config.DiffusionConfig is not null                          // diffusion region embedding
+            || config.MuseGlimmer is not null                              // gated attention / embedding norm / post-norm eps (#2405)
             || config.NumSharedKvLayers > 0                                // Gemma 4 shared-KV layers
             || weights.PerLayerEmbedding is not null)                      // Gemma 4 per-layer embeddings
             return false;
@@ -5214,6 +5254,10 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
             // (_embeddingScale == 1.0f), so non-Gemma output is bit-identical.
             if (_embeddingScale != 1.0f)
                 TensorPrimitives.Multiply(destSpan, _embeddingScale, destSpan);
+
+            // Muse Glimmer: unscaled, weight-less RMS-norm of the embedding row (llama.cpp build_norm(inpL, nullptr, nullptr, LLM_NORM_RMS)).
+            if (_embeddingRmsNorm)
+                RmsNorm.ExecuteUnit(destSpan, Config.NormEpsilon, destSpan);
         }
     }
 
