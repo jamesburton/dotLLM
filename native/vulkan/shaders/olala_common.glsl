@@ -1,3 +1,4 @@
+#include "f16_rne.glsl"   // explicit RNE F16 conversions (#2246)
 // Shared helpers of the Olala (OVHcloud) Vulkan kernels (#1983). Included after `#version 450` and GL_GOOGLE_include_directive.
 //
 // Activation storage. Olala's activations reach 1e9..1e14 (docs/OLALA.md section 3), so F16 storage overflows; stored activations are BF16

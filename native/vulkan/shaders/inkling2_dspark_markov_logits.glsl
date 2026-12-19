@@ -58,7 +58,7 @@ void main() {
 #endif
             if (pc.cap > 0.0) x = pc.cap * tanhF(x / pc.cap);
 #ifdef LOGITS_F16
-            base16[pc.baseOff + v] = uint16_t(packHalf2x16(vec2(x, 0.0)) & 0xFFFFu);
+            base16[pc.baseOff + v] = uint16_t(f16BitsRne(x));
 #else
             base[pc.baseOff + v] = x;
 #endif

@@ -203,65 +203,6 @@ public sealed class CudaQwen4ExpEdge0Tests
         using var _ = cuda.Forward(ids, Enumerable.Range(0, T).ToArray(), -1, cuda.CreateKvCache(cuda.Config.MaxSequenceLength));
         Assert.Equal(Enumerable.Range(0, cuda.Config.NumLayers), layers);
     }
-
-    /// <summary>
-    /// #2260: an adapter with a routed-expert target is refused whole, by name, before any device work; one with only Gated-DeltaNet targets is accepted and changes the logits (nothing dropped).
-    /// </summary>
-    [SkippableFact]
-    public unsafe void Lora_ExpertSites_AreRefusedByName_NonMoeSitesStillApply()
-    {
-        Q4eCudaEnv.SkipUnlessReady(out string ptx);
-        using var rig = new Edge0ModelRig();
-        using var cuda = LoadCuda(rig, ptx, CudaQwen4ExpPrecision.Reference, null, out var cg);
-        using var _cg = cg;
-        var cfg = cuda.Config;
-        int hidden = cfg.HiddenSize, inter = cfg.Moe!.MoeIntermediateSize;
-        var gdn = cfg.GdnConfig!.Value;
-        int vDim = gdn.NVHead * gdn.DState;
-        const int rank = 4;
-        var rng = new Random(9);
-        var owned = new List<LoraAdapter>();
-        try
-        {
-            LoraAdapter Make(string name, params (int Layer, string Proj, int In, int Out)[] sites)
-            {
-                var ad = new LoraAdapter(name, rank, 4f, sites.Select(s => s.Proj).Distinct().ToList());
-                foreach (var s in sites)
-                {
-                    nint a = LoraAdapter.AllocAligned(s.Out * rank), b = LoraAdapter.AllocAligned(rank * s.In);
-                    var sa = new Span<float>((void*)a, s.Out * rank); var sb = new Span<float>((void*)b, rank * s.In);
-                    for (int i = 0; i < sa.Length; i++) sa[i] = (float)(Half)((float)(rng.NextDouble() * 2 - 1) * 0.5f);
-                    for (int i = 0; i < sb.Length; i++) sb[i] = (float)(Half)((float)(rng.NextDouble() * 2 - 1) * 0.1f);
-                    ad.AddLayerWeights(s.Layer, s.Proj, new LoraLayerWeights(a, b, s.In, s.Out));
-                }
-                owned.Add(ad);
-                return ad;
-            }
-
-            var withExpert = Make("with-expert", (1, "mlp.experts.3.gate_proj", hidden, inter), (0, "in_proj_z", hidden, vDim));
-            var ex = Assert.Throws<LoraNotSupportedException>(() => cuda.RequireAdapterAcceptable(withExpert));
-            Assert.Contains("mlp.experts.3.gate_proj", ex.Message);
-            Assert.Contains("2260", ex.Message);
-            var ids = VulkanQwen4ExpParityTests.Ids(8, cfg.VocabSize, seed: 3);
-            var pos = Enumerable.Range(0, 8).ToArray();
-            Assert.Throws<LoraNotSupportedException>(() => cuda.Forward(ids, pos, -1, null, withExpert));
-
-            var gdnOnly = Make("gdn-only", (0, "in_proj_z", hidden, vDim), (1, "in_proj_z", hidden, vDim));
-            cuda.RequireAdapterAcceptable(gdnOnly);
-            float[] Run(ILoraAdapter? ad)
-            {
-                cuda.ResetSequenceState();
-                using var t = cuda.Forward(ids, pos, -1, null, ad);
-                return Row(t, 7);
-            }
-            var baseRow = Run(null);
-            var adaptedRow = Run(gdnOnly);
-            var (rel, _, _) = VulkanQwen4ExpParityTests.Compare(baseRow, adaptedRow);
-            _out.WriteLine($"gdn-only adapter effect: relL2 {rel:E3}");
-            Assert.True(rel > 1e-3, $"the Gated-DeltaNet adapter did not change the logits (relL2 {rel:E3}): a non-MoE site was dropped");
-        }
-        finally { foreach (var a in owned) a.Dispose(); }
-    }
 }
 
 /// <summary>

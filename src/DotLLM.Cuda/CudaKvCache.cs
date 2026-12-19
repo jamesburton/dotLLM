@@ -437,6 +437,7 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
             CudaDriverApi.cuMemcpyDtoD_v2(_values[i], src._values[i], bytes).ThrowOnError();
         }
         _currentLength = rows;
+        DotLLM.Core.Lora.LoraOwnership.Copy(src, this);   // the seeded rows carry the adapter that wrote them (#2359)
         return true;
     }
 

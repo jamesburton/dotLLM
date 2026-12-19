@@ -494,9 +494,14 @@ public sealed unsafe class HybridVulkanCudaParityTests
             DotLLM.Core.Lora.LoraAdapter.AllocAligned((long)2 * qOut), DotLLM.Core.Lora.LoraAdapter.AllocAligned(64), HiddenSize, qOut,
             WeightDType: DotLLM.Core.Lora.LoraWeightDType.Q8_0));
         model.RequireAdapterAcceptable(bad);   // admission passes: only CUDA staging can refuse it
-        var ex = Assert.Throws<DotLLM.Core.Lora.LoraNotSupportedException>(() => model.Forward(decIds, decPos, 0, kv, bad));
+        // #2359: continuing the base-owned cache under an adapter is refused earlier (ownership); the staging refusal is exercised on a sequence the adapter may own (position 0).
+        using var kv2 = model.CreateKvCache(MaxSeqLen);
+        var hkv2 = (HybridVulkanCudaKvCache)kv2;
+        var ex = Assert.Throws<DotLLM.Core.Lora.LoraNotSupportedException>(() => model.Forward(preIds, prePos, 0, kv2, bad));
         _out.WriteLine($"refusal: {ex.Message}");
-        Assert.Equal(lenV, hkv.VulkanCache.CurrentLength);   // the Vulkan half did not run
+        Assert.Equal(0, hkv2.VulkanCache.CurrentLength);   // the Vulkan half did not run
+        Assert.Equal(0, hkv2.CudaCache.CurrentLength);
+        Assert.Equal(lenV, hkv.VulkanCache.CurrentLength);
         Assert.Equal(lenC, hkv.CudaCache.CurrentLength);
 
         float[] hDec;
