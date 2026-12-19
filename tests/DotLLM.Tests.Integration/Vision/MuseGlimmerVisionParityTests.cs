@@ -93,9 +93,8 @@ public sealed class MuseGlimmerVisionParityTests
 
     /// <summary>Runs the encoder with a trace sink keeping the named checkpoints and returns them, plus the encoder's embeddings.</summary>
     internal static (Dictionary<string, float[]> Trace, ImageEmbeddings Emb, float MaxAbs) Run(string mmproj, GlimmerVisionFixtures.Oracle o, MuseGlimmerVisionMutant mutant = MuseGlimmerVisionMutant.None,
-        bool bicubic = false, bool im2colF16 = false)
+        bool bicubic = false, bool im2colF16 = true)
     {
-        im2colF16 |= Environment.GetEnvironmentVariable("GLIMMER_IM2COL_F16") == "1";
         return RunCore(mmproj, o, mutant, bicubic, im2colF16);
     }
 
@@ -162,6 +161,76 @@ public sealed class MuseGlimmerVisionParityTests
         Assert.True(maxAbs < 20000f, $"projected max {maxAbs} leaves little F16 head-room");
     }
 
+    /// <summary>
+    /// The noise floor of the comparison: the same encoder on the image with ONE source byte changed by 1 LSB. The tower amplifies tiny input differences (massive-activation
+    /// tokens from block ~31), so the oracle gap of <see cref="Encoder_MatchesLlamaCpp"/> is only meaningful against this number.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("gradient336")]
+    [InlineData("shapes640x480")]
+    public void Report_OneLsbSensitivity(string name)
+    {
+        var mmproj = GlimmerVisionFixtures.ResolveMmproj();
+        var o = GlimmerVisionFixtures.LoadOracle(name);
+        var (t0, e0, _) = Run(mmproj, o); e0.Dispose();
+        var rgb = (byte[])o.Image.Rgb.Clone();
+        int at = (o.Image.Width * (o.Image.Height / 2) + o.Image.Width / 2) * 3 + 1;
+        rgb[at] = (byte)(rgb[at] == 255 ? 254 : rgb[at] + 1);
+        var o2 = new GlimmerVisionFixtures.Oracle { Name = o.Name, Image = new DecodedImage(o.Image.Width, o.Image.Height, rgb), Dir = o.Dir, Index = o.Index, ImageTokens = o.ImageTokens };
+        var (t1, e1, _) = Run(mmproj, o2); e1.Dispose();
+        foreach (string cp in new[] { "pre_ln", "layer_out-0", "layer_out-24", "layer_out-33", "layer_out-49", "encoder_out", "projected" })
+            _out.WriteLine($"{name} 1-LSB {cp}: relL2 {GlimmerVisionFixtures.RelL2(t1[cp], t0[cp]):E3}");
+    }
+
+    /// <summary>Checkpoints of <paramref name="trace"/> that exceed their <see cref="Gate"/> against the oracle.</summary>
+    private static List<string> Violations(Dictionary<string, float[]> trace, GlimmerVisionFixtures.Oracle o)
+    {
+        var bad = new List<string>();
+        foreach (string cp in Checkpoints)
+        {
+            if (!trace.TryGetValue(cp, out var mine) || !o.Index.ContainsKey(cp)) continue;
+            double rel = GlimmerVisionFixtures.RelL2(mine, o.Tensor(cp));
+            if (rel >= Gate(cp)) bad.Add($"{cp}={rel:E2}");
+        }
+        return bad;
+    }
+
+    /// <summary>
+    /// Prove the gate can fail: every wrong implementation (one deliberate mutation of the encoder or the preprocessing) must trip at least one checkpoint gate. The first tripped
+    /// checkpoint is reported, which shows the gate localises the fault.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(MuseGlimmerVisionMutant.NoWindows)]
+    [InlineData(MuseGlimmerVisionMutant.GlobalPatternOffByOne)]
+    [InlineData(MuseGlimmerVisionMutant.RopeAxesSwapped)]
+    [InlineData(MuseGlimmerVisionMutant.PosembTransposed)]
+    [InlineData(MuseGlimmerVisionMutant.ShuffleConcat)]
+    [InlineData(MuseGlimmerVisionMutant.PatchW0Only)]
+    [InlineData(MuseGlimmerVisionMutant.MissingSecondGelu)]
+    [InlineData(MuseGlimmerVisionMutant.NoPostLn)]
+    [InlineData(MuseGlimmerVisionMutant.RopeNeox)]
+    [InlineData(MuseGlimmerVisionMutant.GeluTanh)]
+    public void Mutant_IsDetected(MuseGlimmerVisionMutant mutant)
+    {
+        var mmproj = GlimmerVisionFixtures.ResolveMmproj();
+        var o = GlimmerVisionFixtures.LoadOracle("shapes640x480");
+        var (trace, emb, _) = Run(mmproj, o, mutant); emb.Dispose();
+        var bad = Violations(trace, o);
+        _out.WriteLine($"{mutant}: {bad.Count} checkpoint(s) over gate; first: {(bad.Count > 0 ? bad[0] : "none")}");
+        Assert.True(bad.Count > 0, $"mutant {mutant} passed every parity gate");
+    }
+
+    [SkippableFact]
+    public void Mutant_BicubicResize_IsDetected()
+    {
+        var mmproj = GlimmerVisionFixtures.ResolveMmproj();
+        var o = GlimmerVisionFixtures.LoadOracle("shapes640x480");   // resized 640x480 -> 644x476, so the filter matters
+        var (trace, emb, _) = Run(mmproj, o, bicubic: true); emb.Dispose();
+        var bad = Violations(trace, o);
+        _out.WriteLine($"bicubic: {bad.Count} over gate; first: {(bad.Count > 0 ? bad[0] : "none")}");
+        Assert.True(bad.Count > 0, "a bicubic resize passed every parity gate");
+    }
+
     private static double RoundTripRel(ImageEmbeddings e, float[] f32)
     {
         var h = new float[f32.Length];
@@ -169,11 +238,19 @@ public sealed class MuseGlimmerVisionParityTests
         return GlimmerVisionFixtures.RelL2(h, f32);
     }
 
-    /// <summary>Relative-L2 gate per checkpoint (set from the measured noise floor of the two quantised-activation paths, see the PR table).</summary>
-    internal static double Gate(string checkpoint) => checkpoint switch
+    /// <summary>
+    /// Relative-L2 gate per checkpoint. Blocks 0..24 track llama.cpp at 2e-4..3e-3 (the two engines quantise activations to Q8_1 at different reduction orders); from block ~31 the
+    /// tower amplifies any perturbation (massive-activation tokens), so the later checkpoints are gated at the measured one-LSB-of-input noise floor
+    /// (<see cref="Report_OneLsbSensitivity"/>: encoder_out 5e-2..1.5e-1, projected 4e-2..1.7e-1) with margin. The sharp end-to-end gate is greedy text.
+    /// </summary>
+    internal static double Gate(string checkpoint)
     {
-        "patch_embd" or "after_posemb" or "after_sp_perm" or "pre_ln" => 2e-5,
-        "projected" or "encoder_out" or "after_inv_perm" => 0.05,
-        _ => 0.03,
-    };
+        if (checkpoint is "patch_embd" or "after_posemb" or "after_sp_perm" or "pre_ln") return 2e-5;
+        if (checkpoint.StartsWith("layer_out-", StringComparison.Ordinal))
+        {
+            int i = int.Parse(checkpoint.AsSpan(10));
+            return i <= 24 ? 1e-2 : i <= 30 ? 3e-2 : 0.3;
+        }
+        return 0.5;   // after_inv_perm, encoder_out, projected
+    }
 }

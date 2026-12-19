@@ -91,8 +91,8 @@ public sealed unsafe class MuseGlimmerVisionEncoder : IImageEncoder
     /// <summary>Test seam: receives named intermediate tensors using llama.cpp's checkpoint names.</summary>
     internal Inkling2TraceSink? Trace { get; set; }
 
-    /// <summary>When true the F16 rounding of the im2col input (the Inkling 2 arm) is applied before the patch GEMM; parity A/B arm, off by default.</summary>
-    internal bool Im2colF16Rounding { get; set; }
+    /// <summary>The patch GEMM input is rounded to F16 first, as llama.cpp does (its im2col emits F16): measured layer-0 relL2 1.7e-4 vs 8.5e-4 without (#2439). Off only as an A/B arm.</summary>
+    internal bool Im2colF16Rounding { get; set; } = true;
 
     /// <summary>The merged-token cap in force.</summary>
     public int MaxTokens => _maxTokens;
