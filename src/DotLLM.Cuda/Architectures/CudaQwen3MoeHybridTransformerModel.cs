@@ -2501,6 +2501,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     //  Full GQA attention body
     // ──────────────────────────────────────────────────────────────────────
 
+    /// <summary>Measurement seam (#2353): true restores the per-head copy loop so a same-session A/B against the one-launch Q/Gate split is possible. Off in production.</summary>
+    internal static bool FullAttnQGateSplitPerHeadCopies { get; set; }
+
     /// <summary>
     /// Full GQA attention (qwen35moe variant) — Q+Gate fused projection, QK-norm, partial-rotary
     /// RoPE (NeoX pair pattern), GQA SDPA, and a post-attention sigmoid(gate) elementwise
@@ -2524,6 +2527,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         nint gate = _state.GateScratch;
         nint attnOut = _state.AttnOutput;
 
+        Q4Stage("fa.pre");   // closes the previous stage so fa.qgproj below times only this body (profiling only)
         // ── 1. Fused Q+Gate projection ──
         Gemm(attn.QDevice, attn.QQt, normOut, qgBuf, attn.QOutputDim, attn.QInputDim, seqLen);
         ApplyLoraSite("q_proj", normOut, qgBuf, seqLen);   // #2121: on the FUSED [q | gate] output, before the de-interleave
@@ -2532,24 +2536,35 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // ── 2. De-interleave QG → Q and Gate. Per-token layout:
         //       [Q_h0(headDim), Gate_h0(headDim), Q_h1(headDim), Gate_h1(headDim), ...]
         //    Each head is 2*headDim contiguous floats with Q first, Gate second.
-        long perTokenQgBytes = (long)qgElems * sizeof(float);
-        long perTokenQBytes = (long)qElems * sizeof(float);
-        long perHeadBytes = (long)headDim * sizeof(float);
-        for (int t = 0; t < seqLen; t++)
+        Q4Stage("fa.qgproj");
+        // #2353: one gather launch for all tokens and heads (the kernel the dense hybrid host uses), instead of two
+        // cuMemcpyDtoDAsync per head per token. Pure copies, so bit-identical to the loop kept below as the stale-PTX fallback.
+        if (_kernels.HasDeinterleaveF32 && !FullAttnQGateSplitPerHeadCopies)
         {
-            nint qgRow = qgBuf + (nint)(t * perTokenQgBytes);
-            nint qRow = q + (nint)(t * perTokenQBytes);
-            nint gRow = gate + (nint)(t * perTokenQBytes);
-            for (int h = 0; h < numHeads; h++)
+            _kernels.LaunchDeinterleaveQGateF32(qgBuf, q, gate, numHeads, headDim, seqLen, streamH);
+        }
+        else
+        {
+            long perTokenQgBytes = (long)qgElems * sizeof(float);
+            long perTokenQBytes = (long)qElems * sizeof(float);
+            long perHeadBytes = (long)headDim * sizeof(float);
+            for (int t = 0; t < seqLen; t++)
             {
-                nint qgHead = qgRow + (nint)(h * 2 * perHeadBytes);
-                nint qHead = qRow + (nint)(h * perHeadBytes);
-                nint gHead = gRow + (nint)(h * perHeadBytes);
-                CudaDriverApi.cuMemcpyDtoDAsync_v2(qHead, qgHead, (nuint)perHeadBytes, streamH).ThrowOnError();
-                CudaDriverApi.cuMemcpyDtoDAsync_v2(gHead, qgHead + (nint)perHeadBytes,
-                    (nuint)perHeadBytes, streamH).ThrowOnError();
+                nint qgRow = qgBuf + (nint)(t * perTokenQgBytes);
+                nint qRow = q + (nint)(t * perTokenQBytes);
+                nint gRow = gate + (nint)(t * perTokenQBytes);
+                for (int h = 0; h < numHeads; h++)
+                {
+                    nint qgHead = qgRow + (nint)(h * 2 * perHeadBytes);
+                    nint qHead = qRow + (nint)(h * perHeadBytes);
+                    nint gHead = gRow + (nint)(h * perHeadBytes);
+                    CudaDriverApi.cuMemcpyDtoDAsync_v2(qHead, qgHead, (nuint)perHeadBytes, streamH).ThrowOnError();
+                    CudaDriverApi.cuMemcpyDtoDAsync_v2(gHead, qgHead + (nint)perHeadBytes,
+                        (nuint)perHeadBytes, streamH).ThrowOnError();
+                }
             }
         }
+        Q4Stage("fa.split");
         DumpDevice2D($"blk.{layer}.fa_q_split", q, seqLen, numHeads * headDim);
         DumpDevice2D($"blk.{layer}.fa_gate_split", gate, seqLen, numHeads * headDim);
 
