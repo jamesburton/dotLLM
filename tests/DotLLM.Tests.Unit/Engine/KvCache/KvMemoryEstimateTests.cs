@@ -1,5 +1,7 @@
 using DotLLM.Core.Attention;
+using System.Runtime.InteropServices;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Tensors;
 using DotLLM.Cuda;
 using DotLLM.Engine.KvCache;
 using Xunit;
@@ -10,7 +12,7 @@ namespace DotLLM.Tests.Unit.Engine.KvCache;
 /// The shared KV estimate (#2440) against the bytes the caches actually allocate, per format. Before it, the printed line, the context fit and
 /// the admission check charged <c>slots x context x row</c>: full-length rows on layers that are rings, so a context that fits was refused.
 /// </summary>
-public sealed class KvMemoryEstimateTests
+public sealed unsafe class KvMemoryEstimateTests
 {
     // Muse-Glimmer-shaped: [window, window, window, full] repeating; the stride and window are small so the CPU caches stay tiny.
     private const int Layers = 12;
@@ -263,5 +265,32 @@ public sealed class KvMemoryEstimateTests
         Assert.True(Resizes(bound + 1 + align) > 0);
         // ...and then the estimate at that append size charges no growth, so the admission it feeds is exact.
         Assert.Equal(0, KvMemoryEstimate.Estimate(geom, 60_000, KvLayouts.Dense(geom, 2), KvMoveScratch.None, align, growOnly, appendRows: bound).ResizePeakExtraBytes);
+    }
+
+    [Fact]
+    public void Cpu_UnchunkedLongPrompt_RegrowsEveryRing_AndTheEstimateCoversIt()
+    {
+        var geom = Pattern();
+        const int ctx = 9000, prompt = 3000;                      // past the ring's free part (Window - 1 + Margin = 191 rows)
+        using var cache = new SimpleKvCache(geom, ctx);
+        long before = cache.AllocatedBytes;
+        int[] positions = Enumerable.Range(0, prompt).ToArray();
+        nint k = (nint)NativeMemory.AllocZeroed((nuint)(prompt * Stride * sizeof(float)));
+        nint v = (nint)NativeMemory.AllocZeroed((nuint)(prompt * Stride * sizeof(float)));
+        try
+        {
+            for (int l = 0; l < Layers; l++)
+                cache.Update(new TensorRef(prompt, Stride, DType.Float32, -1, k), new TensorRef(prompt, Stride, DType.Float32, -1, v), positions, l);
+        }
+        finally { NativeMemory.Free((void*)k); NativeMemory.Free((void*)v); }
+
+        long after = cache.AllocatedBytes;
+        Assert.True(after > before, "the long append must have grown the rings");
+        var layout = KvLayouts.Dense(geom, sizeof(float));
+        var e = KvMemoryEstimate.Estimate(geom, ctx, layout, KvMoveScratch.None, appendRows: prompt);
+        Assert.Equal(before, e.SteadyBytes);
+        // What the cache holds after the prompt is inside what the estimate charges, and the peak (old beside new) is above it.
+        Assert.True(after <= e.SteadyBytes + e.ResizePeakExtraBytes, $"allocated {after} > estimate {e.SteadyBytes + e.ResizePeakExtraBytes}");
+        Assert.True(e.PeakBytes > after);
     }
 }

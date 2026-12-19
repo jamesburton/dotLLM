@@ -56,4 +56,32 @@ public sealed class VulkanKvEstimateTests
         var e = VulkanKvCache.EstimateTq(geom, ctx, layout);
         Assert.Equal(cache.DeviceBytes, e.ResidentBytes);
     }
+
+    [SkippableFact]
+    public void RingRegrow_IsAdmitted_ARefusalLeavesTheCacheUntouched_AndAnAdmittedGrowthIsWhatTheEstimateChargesAtMost()
+    {
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_SKIP_VULKAN") == "1", "DOTLLM_SKIP_VULKAN=1");
+        Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan device");
+        var geom = Pattern();
+        const int ctx = 9000;
+        using var dev = VulkanDevice.Create();
+        using var cache = new VulkanKvCache(dev, geom, ctx, VulkanKvStorage.F16);
+        long before = cache.DeviceBytes;
+        int[] positions = Enumerable.Range(0, 3000).ToArray();   // far past the ring's free part: every windowed layer must grow
+
+        VulkanKvCache.GrowthAdmissionOverride = (_, _) => false;
+        try
+        {
+            Assert.Throws<DotLLM.Core.Configuration.DeviceMemoryAdmissionException>(() => cache.EnsureWindowCapacity(positions));
+            Assert.Equal(before, cache.DeviceBytes);                 // refused before any buffer was replaced
+        }
+        finally { VulkanKvCache.GrowthAdmissionOverride = null; }
+
+        VulkanKvCache.GrowthAdmissionOverride = (_, _) => true;
+        try { Assert.True(cache.EnsureWindowCapacity(positions)); }
+        finally { VulkanKvCache.GrowthAdmissionOverride = null; }
+        var e = VulkanKvCache.Estimate(geom, ctx, VulkanKvStorage.F16, appendRows: 3000);
+        Assert.True(cache.DeviceBytes > before);
+        Assert.True(cache.DeviceBytes <= e.ResidentBytes + e.ResizePeakExtraBytes, $"{cache.DeviceBytes} > estimate {e.ResidentBytes + e.ResizePeakExtraBytes}");
+    }
 }
