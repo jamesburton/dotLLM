@@ -45,7 +45,11 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171: DoRA is not additive; the layer-site delta kernels have no per-output scale yet (#2375). The two model sites apply it (#2333).
         // #2332: the embedding and LM-head sites are applied by every forward of this host (CudaModelSiteLora); checked once here, and skipped by the per-layer validators below.
         if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) DotLLM.Core.Lora.LoraModelSites.Require(adapter, nameof(CudaTransformerModel), Config.VocabSize, Config.HiddenSize, DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);
-        if (_isMuse) throw MuseAdapterRefusal(adapter);
+        // Muse Glimmer (#2418): q/k/v/o, the gated-attention gate (attn_gate) and the dense gate/up/down are applied by the generic F16 layer loop below; the shape check
+        // (an attn_gate that is not hidden -> heads * head_dim, a q/k/v of another width) is the shared IsCompatible one, which this loop does not otherwise run.
+        if (_isMuse && !adapter.IsCompatible(Config))
+            throw new DotLLM.Core.Lora.LoraNotSupportedException(
+                $"LoRA adapter '{adapter.Name}' does not fit this muse-glimmer model (layer count, hidden size or per-projection dimensions differ): it was loaded for another model.");
         if (_isGemmaFamily)
         {
             ValidateF32DenseAdapter(adapter);
@@ -77,6 +81,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 {
                     _ when mla && IsMlaAttentionProj(proj) => MlaSiteRefusal(layer, proj, w.InputDim, w.OutputDim),   // #2143: q_a / q_b / q / kv_a_proj_with_mqa / kv_b / o are applied, per-site checked
                     "q_proj" or "k_proj" or "v_proj" or "o_proj" => null,
+                    "attn_gate" => _isMuse ? null : "only muse-glimmer has the gated-attention gate site",   // #2418
                     "gate_proj" or "up_proj" or "down_proj" => moe is not null && (uint)layer < (uint)moe.Length && moe[layer] is not null
                         ? "this is a MoE layer: its dense FFN has no site, the routed experts are adapted as mlp.experts.{j}.*" : null,
                     _ => MoeSiteRefusal(layer, proj, w),
@@ -2055,6 +2060,10 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 ApplyLoraDeltaDevice(layer, "k_proj", _state.NormOutput, _state.K, seqLen);
                 ApplyLoraDeltaDevice(layer, "v_proj", _state.NormOutput, _state.V, seqLen);
             }
+
+            // Muse Glimmer gate LoRA (#2418): the delta joins the pre-sigmoid gate logits (FfnGate holds attn_gate . NormOutput), the same place the merged-weights model has it.
+            if (adapterActive && _isMuse)
+                ApplyLoraDeltaDevice(layer, "attn_gate", _state.NormOutput, _state.FfnGate, seqLen);
 
             // Optional QK-norms (FP16)
             if (lw.QNormWeight != 0)

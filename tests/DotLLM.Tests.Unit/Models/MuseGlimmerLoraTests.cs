@@ -3,6 +3,7 @@ using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Models;
+using DotLLM.Models.Architectures;
 using Xunit;
 using Cfg = DotLLM.Tests.Unit.Models.MuseGlimmerGgufTests.Cfg;
 using W = DotLLM.Tests.Unit.Models.MuseGlimmerGgufTests.W;
@@ -104,5 +105,25 @@ public sealed class MuseGlimmerLoraTests : IDisposable
         unsafe { ad.AddLayerWeights(0, "attn_gate", new LoraLayerWeights(LoraAdapter.AllocAligned(c.Ffn * MuseGlimmerLoraKit.Rank), LoraAdapter.AllocAligned(MuseGlimmerLoraKit.Rank * c.Hidden), c.Hidden, c.Ffn)); }
         using var _ = ad;
         Assert.Throws<LoraNotSupportedException>(() => Run(wts, ad));
+    }
+
+    /// <summary>q/k rows: the synthetic base is a llama.cpp GGUF (permuted order), so a Hugging Face-order adapter must be refused and a permuted one accepted (#2200 classification).</summary>
+    [Fact]
+    public void QkRowOrder_IsEnforcedAgainstTheGgufBase()
+    {
+        var c = new Cfg(); var wts = MuseGlimmerGgufTests.BuildWeights(c);
+        var f = MuseGlimmerLoraKit.MakeFactors(c, ["q_proj", "k_proj"], [0], seed: 4);
+        using var hf = MuseGlimmerLoraKit.BuildAdapter(f, c, order: LoraQkRowOrder.HuggingFace);
+        Assert.Throws<LoraNotSupportedException>(() => Run(wts, hf));
+        using var ok = MuseGlimmerLoraKit.BuildAdapter(f, c, order: LoraQkRowOrder.LlamaCppPermuted);
+        Run(wts, ok);   // admitted and applied
+    }
+
+    /// <summary>The llama.cpp LoRA GGUF names the gate <c>attn_gate</c>; for this architecture that is the attention gate, not the Gated-DeltaNet <c>in_proj_z</c> the generic map assigns it.</summary>
+    [Fact]
+    public void GgufAdapterSiteMap_ReadsAttnGateAsTheAttentionGate()
+    {
+        Assert.Equal("attn_gate", GgufLoraAdapterLoader.MapSite("attn_gate", "muse-glimmer"));
+        Assert.Equal("in_proj_z", GgufLoraAdapterLoader.MapSite("attn_gate", "qwen35"));   // control: the generic reading is unchanged for other families
     }
 }
