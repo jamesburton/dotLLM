@@ -101,3 +101,18 @@ Oracle tool: `tools/glimmer-vision-oracle` (C against mtmd; images from `gen_ima
   PosembTransposed [after_posemb], PatchW0Only [after_posemb], MissingSecondGelu [projected], ShuffleConcat [encoder_out], NoPostLn (refused by the encoder's F16-range guard, max 1.2e6), bicubic resize [after_posemb];
   image rows bypassing the embedding norm: KL 1.1e-7 -> 2.2e-5, 3/40 greedy mismatches; no image start/end tokens: KL 3.5e-6, 2/40 mismatches. **GeluTanh survives the end-to-end gate** (below the noise) and is
   killed at op level by `MuseGlimmerGeluTests`.
+
+## Follow-up measurements (review round)
+
+- **Per-block attribution** (`PerBlock_ErrorOnOracleInput_IsFlat`): each block N run on llama.cpp's own input adds 1.5e-5..2.4e-4 (window and global alike; worst window 2.2e-4, worst global 2.4e-4, all four images,
+  blocks 24-49 included, peaking at blocks 30-32 and 48). No block or block type stands out, so the late-layer gap is amplified rounding, not a bug.
+- **Noise floor, llama.cpp's own** (one source byte +1, encode-only oracle): projected relL2 3.0e-2 (gradient), 1.95e-1 (shapes), 1.09e-1 (text), 2.96e-1 (bands); ours under the same change: 4.2e-2 / 1.7e-1 / 7.0e-2 / 2.0e-1.
+  Our gap to llama.cpp (3.9e-2 / 2.9e-1 / 1.05e-1 / 1.9e-1) sits inside the range two correct engines scatter by.
+- **Position-table borders**: HF resamples the 32x32 table with `grid_sample(align_corners=False, padding_mode="zeros")`, llama.cpp clamps. Reproduced in numpy from transformers' `vision_utils`
+  (`tools/glimmer-vision-oracle/hf_posemb.py`; our code matches it to 1e-6). They differ only on border patches when the grid is larger than 32 on an axis (edge taps get weight 0.75 vs 1.0, corners 0.56):
+  position-embedding relL2 3.3e-2..4.7e-2 overall, up to 29% on a border patch; projected output 2.7e-1..4.8e-1 between the two; text: first-position KL vs llama.cpp 1.7e-7/1.1e-7 (shapes), 3.0e-7/4.9e-7 (text),
+  8.1e-7/6.6e-7 (bands), greedy mismatches 1/0, 0/1, 2/1 (clamp/HF): **not measurable at the text level on these images**. The tower defaults to the HF convention (training); `DOTLLM_GLIMMER_POSEMB=clamp` reproduces llama.cpp for parity.
+  The oracle comparisons in the tests run in clamp mode.
+- **Vision LoRA** (`MuseGlimmerVisionLoraTests`): PEFT names of `modeling_muse_glimmer.py` map to sites (`vision_tower.patch_embedder.patch_embedding` -> patch_embd with the two temporal halves of lora_A folded,
+  `layers.N.attn.q_proj|k_proj|v_proj|proj`, `mlp.fc1|fc2`, `vision_adapter.fc1|fc2` -> mm.0 / mm.1, `vision_projection` -> mm.2). Every site tested at blocks 0/3/17/49 equals the dense merged delta at the site checkpoint
+  (1e-10..1e-5); unmapped vision tensors, DoRA magnitude vectors, a block index past 49 and a wrong input width are refused naming the tensor / site.
