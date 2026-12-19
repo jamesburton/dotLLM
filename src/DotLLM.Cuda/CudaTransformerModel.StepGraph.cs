@@ -62,7 +62,8 @@ public sealed unsafe partial class CudaTransformerModel
         if (!StepGraphEnabled || !UseGraphCapture || suppressGraphCapture || deferredHostDest != 0
             || rows != 1 || isMla || isMoe || ProfilingEnabled || _currentAdapter is not null || DebugCaptureAttnLayer >= 0
             || ResidualModifier is not null   // #1919: a graph replay never reaches the per-layer PostLayer residual-modifier call
-            || _weights.TokenEmbedHost != 0)
+            || _weights.TokenEmbedHost != 0
+            || _isMuse)   // #2411: eager decode until the step graph is validated for the Muse body
             return false;
         bool admitted = kvCache switch
         {
