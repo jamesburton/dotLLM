@@ -312,7 +312,9 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
         string seedText = Environment.GetEnvironmentVariable("DOTLLM_BENCH_SEED_FILE") is { Length: > 0 } seedFile
             ? File.ReadAllText(seedFile)
             : settings.SeedPrompt;
-        int[] seedTokens = tokenizer.Encode(seedText).ToArray();
+        // Encode prepends BOS for add_bos tokenizers; tiling the seed would repeat that BOS every seed-length. Tile the raw ids and put one BOS in front.
+        int[] seedTokens = tokenizer.EncodeRaw(seedText).ToArray();
+        bool seedHasBos = tokenizer.Encode(seedText).Length > seedTokens.Length;
         if (seedTokens.Length == 0)
         {
             WriteError(settings, "Seed prompt produced no tokens.");
@@ -347,6 +349,7 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
                 Console.Error.WriteLine($"WARNING: prompt clamped to {promptLen} tokens.");
         }
         int[] promptTokens = BenchStats.TilePrompt(seedTokens, promptLen);
+        if (seedHasBos) promptTokens[0] = tokenizer.BosTokenId;
         // #2348: llama-bench's prompt, one per rep (warm-up reps first) from a single stream.
         int[][]? promptsPerRep = null;
         if (settings.RandomIds)
