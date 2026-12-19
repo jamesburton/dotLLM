@@ -18,8 +18,7 @@ internal static class Lfm2Lora
     {
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");
         DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, host, modelSites);   // #2171
-        var entries = adapter.EnumerateWeights()
-            ?? throw new LoraNotSupportedException("LFM2 LoRA requires an enumerable adapter so every target can be validated before state changes.");
+        var entries = LoraAdmission.RequireEnumerable(adapter, host);   // whole adapter or a typed refusal (#2401)
         if (modelSites is { } ms) LoraModelSites.Require(adapter, host, config.VocabSize, config.HiddenSize, ms);
         foreach (var (layer, proj, region, w) in entries)
         {

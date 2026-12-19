@@ -41,7 +41,7 @@ public static class LoraModelSites
     /// <param name="adapter">The adapter.</param>
     public static bool HasModelEntries(ILoraAdapter adapter)
     {
-        if (adapter.EnumerateWeights() is not { } entries) return false;
+        if (adapter.EnumerateWeights() is not { } entries) return true;   // cannot tell: assume it does, so the host runs Require, which refuses an adapter it cannot enumerate (#2401)
         foreach (var e in entries) if (e.Layer == LoraAdapter.ModelLayerIndex) return true;
         return false;
     }
@@ -64,7 +64,8 @@ public static class LoraModelSites
     public static void Require(ILoraAdapter adapter, string host, int vocab, int hidden, ModelSiteSupport support)
     {
         ArgumentNullException.ThrowIfNull(adapter);
-        if (adapter.EnumerateWeights() is not { } entries) return;
+        var entries = adapter.EnumerateWeights()
+            ?? throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}': {host} needs an enumerable adapter so its embedding / LM-head sites can be validated (#2401).");
         List<string>? bad = null;
         foreach (var (layer, proj, region, w) in entries)
         {
