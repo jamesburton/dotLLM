@@ -107,7 +107,7 @@ internal sealed unsafe class CudaDFlashBackend(ICudaDFlashHost m, CudaDFlashKern
         long xRow = (long)w.In * sizeof(float), yRow = (long)w.Out * sizeof(float);
         if (CudaDFlashKernels.HasGemvMulti(w.Qt))
         {
-            // K-quants: every weight block read once per 8 rows, straight from the stored blocks.
+            // K-quants and the 16-bit types (BF16 / F16, widened in registers): every weight read once per 8 rows, straight from the stored bytes.
             for (int r = 0; r < rows; r += CudaDFlashKernels.MaxGemvColumns)
                 k.LaunchGemvMulti(w.Qt, dev, x + (nint)(r * xRow), y + (nint)(r * yRow), w.Out, w.In,
                     Math.Min(CudaDFlashKernels.MaxGemvColumns, rows - r), m.Stream.Handle);

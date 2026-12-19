@@ -166,7 +166,16 @@ public sealed partial class VulkanTransformerModel : IDFlashDraftAttachable, IDF
 
     VulkanDevice.Buffer IVulkanDFlashHost.UploadDFlashMatrix(VulkanStagingBuffer stage, in DFlashDrafter.Matrix w,
         out QuantizationType deviceQt, out long bytes)
-        => VulkanQwen3MoeHybridWeights.UploadProjectionMatrix(_device, stage, w.Ptr, w.Qt, w.Out, w.In, forceF32: false, out deviceQt, out bytes);
+    {
+        var buf = VulkanQwen3MoeHybridWeights.UploadProjectionMatrix(_device, stage, w.Ptr, w.Qt, w.Out, w.In, forceF32: false, out deviceQt, out bytes);
+        // CLAUDE.md precision rule 2: a quantized / 16-bit drafter matrix must stay in its stored type on the device. A silent widening to F32 is a defect, not a fallback.
+        if (deviceQt == QuantizationType.F32 && w.Qt != QuantizationType.F32)
+        {
+            buf.Dispose();
+            throw new NotSupportedException($"The DFlash drafter matrix ({w.Out}x{w.In}, {w.Qt}) would be widened to F32 on the device ({bytes} bytes); no in-place kernel covers it.");
+        }
+        return buf;
+    }
 
     void IVulkanDFlashHost.RecordDFlashMatmul(nint cmd, VulkanDevice.Buffer w, QuantizationType qt, VulkanDevice.Buffer x, VulkanDevice.Buffer y,
         int outDim, int inDim, int rows, float scale)

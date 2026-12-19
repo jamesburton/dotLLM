@@ -12,16 +12,14 @@ namespace DotLLM.Cuda;
 /// <summary>
 /// DFlash2 block drafting on the dense CUDA host, for Muse Glimmer 1.5 (#2430, epic #2404). Same shape as the CPU host: the drafter takes the MTP
 /// slot, the target's layer inputs arrive through the hidden-state tap host (F32 rows, widened from the F16 / F32-residual stream), and the shared
-/// <see cref="CudaDFlashBackend"/> runs the drafter on this model's stream with its weights as stored (Q4_K read in place; the two BF16 families, the
-/// convolution projections and the selector hidden map, are widened one matrix at a time into a bounded grow-only F32 scratch).
+/// <see cref="CudaDFlashBackend"/> runs the drafter on this model's stream with its weights as stored (Q4_K and the BF16 convolution / selector
+/// projections are read in place, widened in registers by the drafter's multi-column kernels).
 /// </summary>
 public sealed unsafe partial class CudaTransformerModel : IDFlashDraftAttachable, IDFlashTargetOps, ICudaDFlashHost
 {
     private DFlashDrafter? _dflash;
     private int[] _dflashSlotForLayerInput = [];
     private HiddenStateTapSubscription? _dflashTapSub;
-    private nint _dflashWiden;          // F32 scratch of one widened matrix (BF16 projections), grow-only
-    private long _dflashWidenElems;
     private nint _dflashHeadIn;         // F16 [rows, hidden]
     private nint _dflashLogitsF16;      // F16 [rows, limit]
     private long _dflashLogitsElems;
@@ -185,26 +183,18 @@ public sealed unsafe partial class CudaTransformerModel : IDFlashDraftAttachable
 
     void ICudaDFlashHost.DFlashGemm(nint weight, QuantizationType qt, nint x, nint y, int m, int k, int rows)
     {
-        if (qt is not (QuantizationType.BF16 or QuantizationType.F16 or QuantizationType.F32))
-            throw new NotSupportedException($"The CUDA Muse DFlash drafter has no projection for {qt} weights (Q4_K / Q6_K run in place; BF16 / F16 / F32 are widened).");
-        nint s = _stream.Handle;
-        if (qt == QuantizationType.F32) { CudaGemm.LinearF32(_cublas.Handle, x, weight, y, rows, k, m, s); return; }
-        long elems = (long)m * k;
-        if (elems > _dflashWidenElems)
-        {
-            if (_dflashWiden != 0) { _stream.Synchronize(); CudaDriverApi.cuMemFree_v2(_dflashWiden); }
-            CudaDriverApi.cuMemAlloc_v2(out _dflashWiden, (nuint)(elems * sizeof(float))).ThrowOnError();
-            _dflashWidenElems = elems;
-        }
-        _kernels.LaunchDequantToF32(weight, qt, _dflashWiden, checked((int)elems), s);   // BF16 / F16 to F32 is exact
-        CudaGemm.LinearF32(_cublas.Handle, x, _dflashWiden, y, rows, k, m, s);
+        // Q4_K / Q6_K / BF16 / F16 run in the drafter's multi-column kernels (read in place, widened in registers); only F32 weights, which the model
+        // itself declares, come here: cuBLAS reads them in place. Nothing is expanded into a wider stored copy (CLAUDE.md precision rule 2).
+        if (qt != QuantizationType.F32)
+            throw new NotSupportedException($"The CUDA Muse DFlash drafter has no in-place projection for {qt} weights (Q4_K / Q6_K / BF16 / F16 run in place; F32 through cuBLAS).");
+        CudaGemm.LinearF32(_cublas.Handle, x, weight, y, rows, k, m, _stream.Handle);
     }
 
     private void DisposeDFlash()
     {
         _dflash?.Dispose();
-        foreach (nint p in new[] { _dflashWiden, _dflashHeadIn, _dflashLogitsF16 })
+        foreach (nint p in new[] { _dflashHeadIn, _dflashLogitsF16 })
             if (p != 0) CudaDriverApi.cuMemFree_v2(p);
-        _dflashWiden = _dflashHeadIn = _dflashLogitsF16 = 0;
+        _dflashHeadIn = _dflashLogitsF16 = 0;
     }
 }
