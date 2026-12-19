@@ -181,7 +181,7 @@ public sealed class CudaMuseGlimmerHybridTests : IDisposable
     }
 
     private RingRig NewRing(int maxLen, int gpuLayers = 2)
-        => new((w, n) => { var l = Load(w, n); return (l.Model, l.Kv, l.Gguf); }, MuseGlimmerGgufTests.BuildWeights(new Cfg()), gpuLayers, maxLen);
+        => new((w, n) => { var l = Load(w, n); return (l.Model, l.Kv, l.Gguf); }, MuseGlimmerGgufTests.BuildWeights(new Cfg { HeadDim = 32 }), gpuLayers, maxLen);
 
     private static double RunDecode(RingRig r, int[] toks)
     {
@@ -230,5 +230,25 @@ public sealed class CudaMuseGlimmerHybridTests : IDisposable
             Assert.True(worst > RingSeparation, $"mutant is not observable: {worst:E3}");
         }
         finally { Reset(); DotLLM.Cpu.Kernels.Attention.TestIgnoreRowBaseForTests(false); }
+    }
+}
+
+public sealed class CudaMuseGlimmerHybridRingGateTests
+{
+    // CPU-only (#2428): the ring's CPU half is Q8_0, so a head_dim that is not a multiple of 32 must not select it. Without the gate the
+    // CPU tail dequantized half blocks in Attention.ExecuteHeadGroup and FailFast-ed the testhost.
+    [Theory]
+    [InlineData(16, false)]
+    [InlineData(48, false)]
+    [InlineData(32, true)]
+    [InlineData(128, true)]
+    public void RingNeedsAQ8BlockPerHead(int headDim, bool expected)
+        => Assert.Equal(expected, HybridTransformerModel.CanCompactMuseWindows(isMuse: true, compactRequested: true, headDim));
+
+    [Fact]
+    public void NonMuseOrNotRequested_NeverCompacts()
+    {
+        Assert.False(HybridTransformerModel.CanCompactMuseWindows(false, true, 128));
+        Assert.False(HybridTransformerModel.CanCompactMuseWindows(true, false, 128));
     }
 }

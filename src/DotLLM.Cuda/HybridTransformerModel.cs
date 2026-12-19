@@ -488,6 +488,14 @@ public sealed unsafe class HybridTransformerModel : IModel
     /// </summary>
     public static bool TailUsesQ8_0(int headDim) => headDim % QuantFormat.LegacyGroupSize == 0;
 
+    /// <summary>
+    /// Whether the compacting ring can be used for this model (#2428): the CPU half's ring is a Q8_0 <see cref="QuantizedKvCache"/>, which needs
+    /// <see cref="TailUsesQ8_0"/>. A Muse model whose head_dim is not a multiple of 32 keeps full-history rows on both halves (F16 tail) instead of
+    /// handing the quantized attention a half block (which threw on a worker thread and killed the process).
+    /// </summary>
+    internal static bool CanCompactMuseWindows(bool isMuse, bool compactRequested, int headDim)
+        => isMuse && compactRequested && TailUsesQ8_0(headDim);
+
     /// <summary>Test control (#1851): the pre-#1851 FP32 tail KV, to separate the Q8_0 tail's error from the split's.</summary>
     internal HybridKvCache CreateKvCacheWithF32TailForTests(int maxSeqLen)
     {
@@ -512,7 +520,7 @@ public sealed unsafe class HybridTransformerModel : IModel
     internal HybridKvCache CreateKvCache(int maxSeqLen, bool compactWindows)
     {
         _context.MakeCurrent();
-        if (compactWindows && _isMuse)
+        if (CanCompactMuseWindows(_isMuse, compactWindows, Config.HeadDim))
         {
             var geom = Core.Attention.KvGeometry.FromConfig(Config, compactSlidingWindows: true);
             var gpuRing = new CudaKvCache(geom.Slice(0, _numGpuLayers), maxSeqLen, _context);
