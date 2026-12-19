@@ -84,3 +84,20 @@ No CLS token, no LayerScale, no q/k norm. `mm.2` is HF's `vision_projection` (it
 - Activations are per-call F32 transients in the encoder's native arena (not stored tensors, released after the call down to a cap, like the other towers).
 - The stored result is `ImageEmbeddings` F16, `tokens x 6656 x 2` bytes (13.3 KB per token; 13.6 MB for a 1024-token image). The source is the F32 projector output; this is a
   **narrowing** of the transient, not a widening of stored data. The pre-norm values are range-checked against the F16 ceiling in the validation (see the PR).
+
+## Validation (CPU, Strix Halo; oracle = llama.cpp 79513e8 CPU, same GGUF + mmproj)
+
+Oracle tool: `tools/glimmer-vision-oracle` (C against mtmd; images from `gen_images.py` are synthetic: text sign 896x504, shapes 640x480, gradient 336x336, bands 350x700).
+
+- **Preprocessing**: normalised pixels are bit-identical to llama.cpp's `inp_raw` (max |diff| 0) on all four images, including the resized 640x480 -> 644x476 and 350x700 -> 364x700 (Lanczos).
+- **Tower, relative L2 vs llama.cpp per checkpoint** (window-permuted order): patch_embd..pre_ln 6e-8..1.4e-7; block 0 1.7e-4; block 24 2.3e-3..2.6e-3; blocks 31+ grow to 3e-2..6e-2 at block 33,
+  encoder_out 5e-2 / 1.3e-1 / 1.97e-1 / 2.4e-1 and projected 3.9e-2 (gradient336), 1.05e-1 (text896x504), 1.9e-1 (bands350x700), 2.9e-1 (shapes640x480).
+  **This is the noise floor, not a defect**: changing ONE source byte by 1 LSB moves our own projected output by 4.2e-2 (gradient336) / 1.7e-1 (shapes640x480) and block 33 by 3e-2..8e-2 (`Report_OneLsbSensitivity`),
+  the same size as the gap to llama.cpp. The tower amplifies perturbations from block ~31 (massive activations); the two engines quantise activations to Q8_1 with different reduction orders.
+  The F16 rounding of the patch-GEMM input (llama.cpp's im2col is F16) is on by default: block-0 error 1.7e-4 vs 8.5e-4 without. max|projected| 162 / 210 / 345 / 796 (F16 ceiling 65504).
+- **End to end (CPU text host, Q4_K)**: first-position KL 3.0e-7 / 1.7e-7 / 8.1e-7; greedy text teacher-forced over 40 tokens: 0 / 1 / 2 mismatches with our encoder (near-tie flips from the noise above),
+  **0 / 0 with llama.cpp's own embeddings** (text896x504, shapes640x480; KL 1.1e-7 / 6.2e-8). The model reads the sign ("OPEN 24/7 Coffee and tea Room 4217, Level 3") in both engines.
+- **Mutants** (gates fail on every wrong implementation, first tripped checkpoint in brackets): NoWindows [block 0], GlobalPatternOffByOne [block 3], RopeAxesSwapped [block 0], RopeNeox [block 0],
+  PosembTransposed [after_posemb], PatchW0Only [after_posemb], MissingSecondGelu [projected], ShuffleConcat [encoder_out], NoPostLn (refused by the encoder's F16-range guard, max 1.2e6), bicubic resize [after_posemb];
+  image rows bypassing the embedding norm: KL 1.1e-7 -> 2.2e-5, 3/40 greedy mismatches; no image start/end tokens: KL 3.5e-6, 2/40 mismatches. **GeluTanh survives the end-to-end gate** (below the noise) and is
+  killed at op level by `MuseGlimmerGeluTests`.
