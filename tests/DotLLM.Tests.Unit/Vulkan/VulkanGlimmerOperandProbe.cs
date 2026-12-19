@@ -60,6 +60,37 @@ public sealed class VulkanGlimmerOperandProbe
             var b16 = Enumerable.Range(0, rot).Select(_ => device.AllocateDeviceLocal((long)n * k * 2)).ToArray();
             var xq = Enumerable.Range(0, rot).Select(_ => device.AllocateDeviceLocal(QuantizeQ8_1RowsKernel.PackedBytes(n, k))).ToArray();
             var xds = Enumerable.Range(0, rot).Select(_ => device.AllocateDeviceLocal(QuantizeQ8_1RowsKernel.ScaleBytes(n, k))).ToArray();
+            {
+                // Random Q4_K weights and activations (zero pages draw less power and can clock higher on this iGPU).
+                var rng = new Random(0x2425 + m + k);
+                byte[] host = new byte[(wBytes + 3) & ~3L];
+                rng.NextBytes(host);
+                for (long b = 0; b < wBytes / 144; b++)
+                {
+                    BitConverter.TryWriteBytes(host.AsSpan((int)(b * 144), 2), (Half)0.002f);
+                    BitConverter.TryWriteBytes(host.AsSpan((int)(b * 144 + 2), 2), (Half)0.001f);
+                }
+                using (var staging = device.Allocate(host.Length)) device.UploadToDeviceLocal(host, staging, w);
+                float[] act = new float[(long)n * k];
+                for (int i = 0; i < act.Length; i++) act[i] = rng.NextSingle() * 2f - 1f;
+                byte[] actBytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(act.AsSpan()).ToArray();
+                Half[] actH = act.Select(v => (Half)v).ToArray();
+                byte[] actHBytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(actH.AsSpan()).ToArray();
+                using var st32 = device.Allocate(actBytes.Length);
+                using var st16 = device.Allocate(actHBytes.Length);
+                for (int i = 0; i < rot; i++)
+                {
+                    device.UploadToDeviceLocal(actBytes, st32, b32[i]);
+                    device.UploadToDeviceLocal(actHBytes, st16, b16[i]);
+                }
+                if (quant is not null)
+                {
+                    using var ctx = device.CreateSubmitContext();
+                    ctx.Begin();
+                    for (int i = 0; i < rot; i++) quant.Record(ctx.CommandBuffer, b32[i], xq[i], xds[i], n, k);
+                    ctx.SubmitAndWait();
+                }
+            }
             try
             {
                 double Time(Action<nint, int> rec)
@@ -142,6 +173,19 @@ public sealed class VulkanGlimmerMmvqProbe
             using var xq = device.AllocateDeviceLocal(QuantizeQ8_1Kernel.PackedBytes(k));
             using var xds = device.AllocateDeviceLocal(QuantizeQ8_1Kernel.ScaleBytes(k));
             var outs = Enumerable.Range(0, 2).Select(_ => device.AllocateDeviceLocal((long)m * 4)).ToArray();
+            // Real-looking Q4_K bytes (random quants and scales, small finite d / dmin), not the allocator's zero pages.
+            {
+                var rng = new Random(0x2425);
+                byte[] host = new byte[(wBytes + 3) & ~3L];
+                rng.NextBytes(host);
+                for (long b = 0; b < wBytes / 144; b++)
+                {
+                    BitConverter.TryWriteBytes(host.AsSpan((int)(b * 144), 2), (Half)0.002f);
+                    BitConverter.TryWriteBytes(host.AsSpan((int)(b * 144 + 2), 2), (Half)0.001f);
+                }
+                using var staging = device.Allocate(host.Length);
+                foreach (var wb in ws) device.UploadToDeviceLocal(host, staging, wb);
+            }
             try
             {
                 double Time(MatMulQ4KMmvqKernel mmvq, bool pair)
