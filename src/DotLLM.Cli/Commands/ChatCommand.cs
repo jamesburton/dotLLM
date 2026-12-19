@@ -964,13 +964,26 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         while (true)
         {
             string input;
-            try
+            if (Console.IsInputRedirected)
             {
-                input = AnsiConsole.Prompt(new TextPrompt<string>(">>>").AllowEmpty());
+                // Spectre's TextPrompt needs an interactive console and throws on piped stdin, which used to end the session
+                // silently with no output at all (#2410). Piped input is read line by line; EOF ends the session.
+                AnsiConsole.Markup(">>> ");
+                string? line = Console.In.ReadLine();
+                AnsiConsole.WriteLine();
+                if (line is null) break;
+                input = line;
             }
-            catch (InvalidOperationException)
+            else
             {
-                break; // stdin redirected or closed
+                try
+                {
+                    input = AnsiConsole.Prompt(new TextPrompt<string>(">>>").AllowEmpty());
+                }
+                catch (InvalidOperationException)
+                {
+                    break; // stdin closed
+                }
             }
 
             input = input.Trim();
