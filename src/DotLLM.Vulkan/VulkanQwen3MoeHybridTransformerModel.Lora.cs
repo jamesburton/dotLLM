@@ -44,6 +44,10 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel
     /// </remarks>
     public bool SupportsMtpWithAdapter => true;
 
+    /// <inheritdoc/>
+    /// <remarks>#2291: the row-snapshot verify forward carries the adapter (this host has no device argmax or Gumbel verify).</remarks>
+    public bool SupportsVerifyFastPathsWithAdapter => true;
+
     private VulkanLoraAdapter.FactorFormat? _loraDefaultFormat;   // read from the environment on first adapter use (a bad value must not fail a model load without an adapter)
     private VulkanLoraAdapterCache? _loraCache;
     private VulkanLoraAdapter? _currentLora;
