@@ -22,10 +22,15 @@ public sealed record IgpuTier(string Device, string Name, long FreeBytes, long R
 /// <param name="ActivationTokens">Tokens of the largest forward the scratch must hold (the prefill, or its chunk).</param>
 /// <param name="HeadBytes">The final norm and LM head: on the dGPU only when every layer is; otherwise on the tail.</param>
 /// <param name="Igpu">The iGPU tier, or <see langword="null"/> when there is none.</param>
+/// <param name="KvBytesOfLayers">
+/// KV bytes (peak, <see cref="Attention.KvMemoryEstimate"/>) of layers <c>[first, first + count)</c> at <see cref="ContextTokens"/>, for a host whose
+/// KV is not uniform per layer: Muse Glimmer's compact rings, where windowed layers cost a fixed ring and only the global ones grow with the context
+/// (#2440). <see langword="null"/>: every layer costs <see cref="KvBytesPerTokenPerLayer"/> x context (full-length rows).
+/// </param>
 public sealed record LayerSplitInput(
     long DgpuFreeBytes, long ReserveBytes, long DgpuFixedBytes, IReadOnlyList<long> LayerWeightBytes,
     long KvBytesPerTokenPerLayer, int ContextTokens, long ActivationBytesPerToken, int ActivationTokens,
-    long HeadBytes, IgpuTier? Igpu);
+    long HeadBytes, IgpuTier? Igpu, Func<int, int, long>? KvBytesOfLayers = null);
 
 /// <summary>The placement <see cref="LayerSplitPlanner.Plan"/> chose.</summary>
 /// <param name="DgpuLayers">Layers <c>[0, DgpuLayers)</c> on the dGPU (CUDA).</param>
@@ -73,11 +78,13 @@ public static class LayerSplitPlanner
 
         long ctx = Math.Max(0, input.ContextTokens);
         long kvPerLayer = input.KvBytesPerTokenPerLayer * ctx;
+        long Kv(int first, int count) => count <= 0 ? 0 : input.KvBytesOfLayers?.Invoke(first, count) ?? kvPerLayer * count;
         long budget = input.DgpuFreeBytes - input.ReserveBytes;
         long once = input.DgpuFixedBytes + input.ActivationBytesPerToken * Math.Max(0, input.ActivationTokens);
 
         long all = once + input.HeadBytes;
-        for (int l = 0; l < total; l++) all += input.LayerWeightBytes[l] + kvPerLayer;
+        for (int l = 0; l < total; l++) all += input.LayerWeightBytes[l];
+        all += Kv(0, total);
 
         string figures = $"{Mib(input.DgpuFreeBytes)} MiB free, {Mib(input.ReserveBytes)} MiB reserve, {Mib(once)} MiB embedding + scratch, " +
                          $"{Mib(kvPerLayer)} MiB f16 KV per layer for {ctx} tokens";
@@ -85,13 +92,14 @@ public static class LayerSplitPlanner
             return new(total, 0, 0, null, $"every layer fits on the dGPU ({Mib(all)} MiB needed; {figures})");
 
         // Largest prefix that fits. The tail always keeps the head, so at most total - 1 layers go to the dGPU.
-        long used = once;
+        long weights = once;   // fixed + the prefix's weights; the KV of the prefix is added per candidate size (rings are not additive per layer)
         int n = 0;
-        while (n < total - 1 && used + input.LayerWeightBytes[n] + kvPerLayer <= budget)
+        while (n < total - 1 && weights + input.LayerWeightBytes[n] + Kv(0, n + 1) <= budget)
         {
-            used += input.LayerWeightBytes[n] + kvPerLayer;
+            weights += input.LayerWeightBytes[n];
             n++;
         }
+        long used = weights + Kv(0, n);
 
         int rest = total - n;
         string why = n == 0
@@ -101,7 +109,8 @@ public static class LayerSplitPlanner
         if (input.Igpu is { } igpu && n > 0)
         {
             long tail = input.HeadBytes;
-            for (int l = n; l < total; l++) tail += input.LayerWeightBytes[l] + kvPerLayer;
+            for (int l = n; l < total; l++) tail += input.LayerWeightBytes[l];
+            tail += Kv(n, total - n);
             bool fits = tail <= igpu.FreeBytes - igpu.ReserveBytes;
             if (fits && igpu.Supported)
                 return new(n, rest, 0, igpu.Device,
