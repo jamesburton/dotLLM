@@ -276,8 +276,7 @@ public sealed class CudaQwen4ExpReadOnlyVerifyTests : IDisposable
             var mm = Magnitudes(ma, mb);
             double mutRel = Math.Max(mm.Gdn.MaxRel, mm.Conv.MaxRel);
             _out.WriteLine($"[{precision}] control (ReplayRejected mutant) rolled to row {row}: gdn {mm.Gdn}; conv {mm.Conv}");
-            if (row < Verify - 1 && mutRel == 0) { /* the mutant replays one extra row only: at the last accepted row there may be none to leak */ }
-            else Assert.True(mutRel > 0, "the ReplayRejected control agreed across different rejected rows: this comparison cannot see a rollback leak");
+            Assert.True(mutRel > 0, "the ReplayRejected control agreed across different rejected rows: this comparison cannot see a rollback leak");
             if (precision == CudaQwen4ExpPrecision.Compact) { if (identical != tried) failures.Add($"row {row}: Compact states differ across rejected tokens ({tried - identical} of {tried})"); }
             else
             {
