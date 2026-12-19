@@ -1835,9 +1835,9 @@ public static class Attention
         int quantLen = kvCache.QuantizedLength;
         int windowLen = kvCache.WindowLength;
         // Compact sliding-window layer (#1169): row 0 holds position rowBase. Masks are relative, so shift both.
-        int rowBase = TestIgnoreRowBase ? 0 : (kvCache as IWindowedKvCache)?.RowBaseOf(layerIndex) ?? 0;   // TestIgnoreRowBase: test-only mutant (#2428)
-        quantLen -= rowBase;
-        positionOffset -= rowBase;
+        int rowBase = (kvCache as IWindowedKvCache)?.RowBaseOf(layerIndex) ?? 0;
+        quantLen -= rowBase;   // always: it bounds the rows read, so the mutant below stays inside the ring
+        positionOffset -= TestIgnoreRowBase ? 0 : rowBase;   // TestIgnoreRowBase: test-only mutant (#2428), the query position is not shifted into row space
 
         // Per-layer quantized row bytes: equals the scalar property for every uniform
         // model; for Gemma-4 the sliding/global layers carry distinct widths. The
