@@ -121,7 +121,7 @@ public static class GpuOffloadPlanner
             return "MoE layers are not supported by the GPU/CPU layer split (expert offload covers MoE: --moe-offload)";
         if (config.MlaConfig is not null)
             return "MLA attention is not supported by the GPU/CPU layer split";
-        if (config.SlidingWindowPattern > 0 || config.PerLayerSlidingWindow is { Count: > 0 })
+        if ((config.SlidingWindowPattern > 0 || config.PerLayerSlidingWindow is { Count: > 0 }) && config.MuseGlimmer is null)   // Muse: the CPU tail resolves each layer's window (#2424)
             return "per-layer sliding-window attention is not implemented on the CPU tail (#432)";
         if (config.RoPEConfig is { IsDenseYarnActive: true })
             return "YaRN RoPE scaling is not implemented on the CPU tail (#432)";
