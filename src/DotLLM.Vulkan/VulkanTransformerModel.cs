@@ -5623,9 +5623,11 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                     gateRecorded = true;
                     GateInQkvGroupCount++;
                 }
+                // F16 normOut only when no F32 reader of NormOutput follows: the gate (if any) must be in the group (LoRA is refused inside).
+                bool attnF16 = lw.AttnGate is null || gateRecorded;
                 RecordNormedSharedInputMmvqGroup(cmdBuf, _state.HiddenState, lw.AttnNormWeight,
                     _state.NormOutput, lw.QInputDim, seqLen, eps,
-                    _mmvqGroupScratch.AsSpan(0, groupSize));
+                    _mmvqGroupScratch.AsSpan(0, groupSize), allowF16Activation: attnF16);
             }
 
             // Optional QKV biases — kernel path keeps the whole forward in
@@ -6004,7 +6006,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 _mmvqGroupScratch[1] = new(lw.Up, lw.UpDeviceQuantType, _state.FfnUp, lw.UpOutputDim);
                 RecordNormedSharedInputMmvqGroup(cmdBuf, _state.HiddenState, lw.FfnNormWeight,
                     _state.NormOutput, lw.GateInputDim, seqLen, eps,
-                    _mmvqGroupScratch.AsSpan(0, 2));
+                    _mmvqGroupScratch.AsSpan(0, 2), allowF16Activation: true);
             }
 
             BarrierComputeToCompute(cmdBuf);
@@ -9707,8 +9709,12 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     private void RecordNormedSharedInputMmvqGroup(
         nint cmdBuf, VulkanDevice.Buffer input, VulkanDevice.Buffer normWeight,
         VulkanDevice.Buffer normOut, int inputDim, int seqLen, float eps,
-        ReadOnlySpan<MmvqGroupProjection> projections)
+        ReadOnlySpan<MmvqGroupProjection> projections, bool allowF16Activation = false)
     {
+        // #2425 lever 2: prefill group whose every member is a wide-K Q4_K coopmat GEMM: the norm writes F16 (packed halves into normOut)
+        // and each GEMM reads it through its F16-activation twin. The caller vouches (allowF16Activation) that nothing later reads normOut as F32.
+        if (allowF16Activation && TryRecordF16ActivationGroup(cmdBuf, input, normWeight, normOut, inputDim, seqLen, eps, projections))
+            return;
         if (_rmsnormQuantQ8Fused is not null && CanShareMmvqQuant(inputDim, seqLen, projections))
         {
             _rmsnormQuantQ8Fused.Record(cmdBuf, input, normWeight, normOut,
@@ -9722,6 +9728,34 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             rowCount: seqLen, n: inputDim, eps: eps);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         RecordSharedInputMmvqGroup(cmdBuf, normOut, inputDim, seqLen, projections);
+    }
+
+    /// <summary>Prefill norm + projection groups that ran on the F16-activation GEMMs (#2425; test hook).</summary>
+    internal long F16ActivationGroupCount { get; private set; }
+
+    /// <summary>Smallest contraction width for the F16-activation paths (#2425; default <see cref="CoopmatF16Gemm.MinK"/>, lowered only by tests).</summary>
+    internal int F16ActivationMinK { get; set; } = CoopmatF16Gemm.MinK;
+
+    private bool TryRecordF16ActivationGroup(
+        nint cmdBuf, VulkanDevice.Buffer input, VulkanDevice.Buffer normWeight, VulkanDevice.Buffer normOut,
+        int inputDim, int seqLen, float eps, ReadOnlySpan<MmvqGroupProjection> projections)
+    {
+        if (!F16ActivationDownEnabled || seqLen < F16ActMinSeqLen || _currentLora is not null || !_rmsnorm.HasF16Out
+            || inputDim < F16ActivationMinK || (inputDim % 256) != 0 || !PreferQ4KCoopmat(seqLen)
+            || _matmulQ4KGemmCoopmat!.F16Activation is not { } f16Gemm)
+            return false;
+        foreach (var p in projections)
+            if (p.WeightQt != QuantType.Q4_K) return false;
+        _rmsnorm.RecordF16Out(cmdBuf, input, normWeight, normOut, seqLen, inputDim, eps);
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        // No inter-GEMM barrier: every GEMM only reads normOut and writes its own output.
+        foreach (var p in projections)
+        {
+            f16Gemm.Record(cmdBuf, p.Weights, normOut, p.Output, m: p.OutputDim, k: inputDim, n: seqLen);
+            ProfNote("q4_k_coopmat_f16act", p.OutputDim, inputDim, seqLen);
+        }
+        F16ActivationGroupCount++;
+        return true;
     }
 
     private void RecordSharedInputMmvqGroup(
@@ -10396,7 +10430,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (!F16ActivationDownEnabled || seqLen < F16ActMinSeqLen || _geglu is not null || _relu2glu is not null || lw.FfnSubNormWeight is not null
             || _currentLora is not null || !_swiglu.HasF16Out || lw.DownInputDim != intermediate)
             return false;
-        if (lw.DownDeviceQuantType != QuantType.Q4_K || lw.DownInputDim < CoopmatF16Gemm.MinK || (lw.DownInputDim % 256) != 0
+        if (lw.DownDeviceQuantType != QuantType.Q4_K || lw.DownInputDim < F16ActivationMinK || (lw.DownInputDim % 256) != 0
             || !PreferQ4KCoopmat(seqLen) || _matmulQ4KGemmCoopmat!.F16Activation is not { } f16Gemm)
             return false;
         _swiglu.RecordF16Out(cmdBuf, _state.FfnGate, _state.FfnUp, _state.SiluOutput, checked(seqLen * intermediate));

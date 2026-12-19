@@ -59,7 +59,9 @@ public sealed class MuseGlimmerVulkanPerfPathTests : IDisposable
     }
 
     /// <summary>
-    /// Lever 2: at 384 prefill rows the Q4_K ffn-down (k = 6144) runs on the F16-activation GEMM fed by the F16-output SwiGLU. Against the F32
+    /// Lever 2: at 384 prefill rows the Q4_K ffn-down (k = 6144) runs on the F16-activation GEMM fed by the F16-output SwiGLU, and the
+    /// attention (q/k/v/gate) and FFN gate/up groups read an F16-output RMSNorm (their k is the fixture's hidden 256, so the test lowers
+    /// the model's minimum-K hook to reach them; the down projection is at the production threshold). Against the F32
     /// path of the same model the logits must move (the activation is rounded to F16 once, so they cannot be bit-identical: a bit-identical
     /// result means the path did not run) and must stay within 2 % of the logit range. A wrong half order, a wrong element count or a wrong
     /// input buffer moves them by O(1).
@@ -71,19 +73,22 @@ public sealed class MuseGlimmerVulkanPerfPathTests : IDisposable
         using (gguf) using (model)
         {
             Skip.IfNot(model.HasF16ActivationDownKernels, "F16-activation GEMM / F16-out SwiGLU not available on this device.");
+            model.F16ActivationMinK = 256;
             int[] toks = Tokens(384, 7);
             int[] pos = Enumerable.Range(0, toks.Length).ToArray();
 
             model.F16ActivationDownEnabled = false;
-            long c0 = model.F16ActivationDownCount;
+            long c0 = model.F16ActivationDownCount, g0 = model.F16ActivationGroupCount;
             float[] f32;
             using (ITensor l = model.Forward(toks, pos, -1, kvCache: null)) f32 = Last(l);
             Assert.Equal(c0, model.F16ActivationDownCount);
+            Assert.Equal(g0, model.F16ActivationGroupCount);
 
             model.F16ActivationDownEnabled = true;
             float[] f16;
             using (ITensor l = model.Forward(toks, pos, -1, kvCache: null)) f16 = Last(l);
             Assert.Equal(c0 + Layers, model.F16ActivationDownCount);
+            Assert.Equal(g0 + 2 * Layers, model.F16ActivationGroupCount);   // attn q/k/v/gate and ffn gate/up, every layer
 
             // Below the row threshold the path must not fire.
             using (model.Forward(toks[..64], pos[..64], -1, kvCache: null)) { }
