@@ -25,9 +25,9 @@ public sealed class CudaMuseGlimmerLoraTests : IDisposable
     public CudaMuseGlimmerLoraTests(ITestOutputHelper output) { _out = output; Directory.CreateDirectory(_scratch); }
     public void Dispose() { try { Directory.Delete(_scratch, recursive: true); } catch { /* best-effort */ } }
 
-    // Same-device F16 comparison: the delta path rounds (x.B) to bf16 and the sum to F16, the merged model rounds W+dW to F16. Measured in the test output.
-    private const double Tol = 5e-2;
-    private const double Separation = 2e-1;
+    // Same-device F16 comparison (ZLUDA, Strix): measured match 2.5e-2 .. 6.4e-2, drop-adapter 5.7 .. 9.8, wrong-layer 6.1 .. 9.5 (tolerance ~2x the worst match, separation 3x below the closest mutant).
+    private const double Tol = 1.2e-1;
+    private const double Separation = 2.0;
     private static readonly int[] AllLayers = [0, 1, 2, 3];
     private static readonly int[] Prompt = MuseGlimmerGgufTests.Prompt;
 
