@@ -37,11 +37,13 @@ public sealed class MatMulMmqCm1Kernel : IDisposable
     private readonly bool _grouped;
     private readonly bool _gateUp;
     private readonly int _tileN;
+    private readonly int _tileM;
     private bool _disposed;
 
     private MatMulMmqCm1Kernel(VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool, QuantizationType quant, bool grouped,
-        int tileN, bool gateUp = false)
+        int tileN, bool gateUp = false, int tileM = Tile)
     {
+        _tileM = tileM;
         _gateUp = gateUp;
         _tileN = tileN;
         _device = device;
@@ -224,7 +226,33 @@ public sealed class MatMulMmqCm1Kernel : IDisposable
     /// <summary>Weight-row tiles of an <paramref name="m"/>-row weight (the x extent of the grid).</summary>
     /// <param name="m">Weight rows.</param>
     /// <returns><c>ceil(m / 64)</c>.</returns>
-    public int MTiles(int m) => (m + Tile - 1) / Tile;
+    public int MTiles(int m) => (m + _tileM - 1) / _tileM;
+
+    /// <summary>
+    /// #2425 lever-3 tile sweep: the dense Q4_K kernel compiled with a <paramref name="tileM"/> x <paramref name="tileN"/> tile
+    /// (<c>matmul_q4_k_mmq_cm1_{M}x{N}[_t512].spv</c>). Null when the device or shader is unavailable. Probe-only.
+    /// </summary>
+    internal static MatMulMmqCm1Kernel? TryCreateQ4KTileVariant(VulkanDevice device, string spvDir, int tileM, int tileN, bool threads512 = false)
+    {
+        if (!IsSupportedOn(device, spvDir, QuantizationType.Q4_K) || !LayoutValidated(device, spvDir)) return null;
+        string path = Path.Combine(spvDir, $"matmul_q4_k_mmq_cm1_{tileM}x{tileN}{(threads512 ? "_t512" : "")}.spv");
+        if (!File.Exists(path)) return null;
+        var module = VulkanModule.LoadFromFile(device, path);
+        ComputePipeline pipeline;
+        try
+        {
+            Span<VkDescriptorBinding> bindings = stackalloc VkDescriptorBinding[4];
+            for (int i = 0; i < bindings.Length; i++) bindings[i] = new VkDescriptorBinding((uint)i);
+            pipeline = module.CreateComputePipeline("main", bindings, PushConstantBytes, requiredSubgroupSize: 64);
+        }
+        catch
+        {
+            module.Dispose();
+            throw;
+        }
+        nint pool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: 4);
+        return new MatMulMmqCm1Kernel(device, module, pipeline, pool, QuantizationType.Q4_K, grouped: false, tileN, tileM: tileM);
+    }
 
     internal void InvalidateDescriptorCache() => _descriptorCache.Reset();
 

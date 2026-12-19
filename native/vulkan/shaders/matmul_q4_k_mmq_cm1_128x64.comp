@@ -1,0 +1,12 @@
+#version 450
+// Q4_K weights x Q8_1 activations on int8 cooperative matrices, 128 weight rows x 64 token rows per tile (#2425 lever-3 tile sweep;
+// the default 64 x 64 tile decodes every weight 8x per 512 rows). See mmq_cm1_main.glsl and matmul_q4_1_mmq_cm1.comp.
+#extension GL_GOOGLE_include_directive : require
+#define MMQ_Q4_K 1
+#define MMQ_BM 128u
+#define MMQ_BN 64u
+#define MMQ_WM 32u
+#define MMQ_WN 64u
+#define MMQ_THREADS 256
+#define MMQ_BK_STEP 3u
+#include "mmq_cm1_main.glsl"

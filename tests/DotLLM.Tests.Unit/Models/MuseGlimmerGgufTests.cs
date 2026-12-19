@@ -31,6 +31,7 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         public float SublayerScale = 1f;   // < 1 shrinks attn_output / ffn_down so the post-norm epsilon is observable
         public bool[] Sliding = [true, true, true, false];
         public uint Seed = 0x6d757365;
+        public bool Q4KProjections = false;   // #2425: every projection as random Q4_K blocks (device-path tests only; the reference reads F32)
     }
 
     internal sealed class Layer
@@ -98,7 +99,16 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         w.AddUInt32("tokenizer.ggml.eos_token_id", 2);
         w.AddUInt32("tokenizer.ggml.unknown_token_id", 0);
 
-        void Mat(string name, float[] f, params int[] dims) => w.AddTensor(name, dims, (uint)QuantizationType.F32, MemoryMarshal.AsBytes(f.AsSpan()).ToArray());
+        void Mat(string name, float[] f, params int[] dims)
+        {
+            // Projections (2-D, named attn_q/k/v/gate/output, ffn_*) as random Q4_K when asked; norms, embedding and head stay F32.
+            if (c.Q4KProjections && dims.Length == 2 && name.StartsWith("blk.", StringComparison.Ordinal) && !name.Contains("norm", StringComparison.Ordinal))
+            {
+                w.AddTensor(name, dims, (uint)QuantizationType.Q4_K, RandomQ4K(dims[0], dims[1], Fnv(name) ^ c.Seed));
+                return;
+            }
+            w.AddTensor(name, dims, (uint)QuantizationType.F32, MemoryMarshal.AsBytes(f.AsSpan()).ToArray());
+        }
         // #2421: the eight per-layer projections as IQ4_NL (an IQ-quant file); the norms, embedding and output head stay F32.
         void Proj(string name, float[] f, int inK, int outM)
         {
@@ -275,6 +285,42 @@ public sealed class MuseGlimmerGgufTests : IDisposable
     }
 
     internal static readonly int[] Prompt = [1, 17, 5, 44, 9, 71, 30, 8, 55, 12, 63, 21];
+
+    private static uint Fnv(string s) { uint h = 2166136261; foreach (char ch in s) h = (h ^ ch) * 16777619; return h | 1u; }
+
+    /// <summary>
+    /// Random Q4_K blocks for a <paramref name="k"/> x <paramref name="m"/> matrix: random scales / mins / quants with small super-block
+    /// d and dmin (as the Vulkan Q4_K kernel tests build them), so every element is a valid, bounded weight.
+    /// </summary>
+    private static byte[] RandomQ4K(int k, int m, uint seed)
+    {
+        if (k % 256 != 0) throw new ArgumentException($"Q4_K needs k % 256 == 0, got {k}");
+        var rng = new SyntheticGemma4Gguf.Xorshift(seed);
+        long blocks = (long)m * (k / 256);
+        var b = new byte[blocks * QuantFormat.Q4_KBlockBytes];
+        for (long i = 0; i < b.Length; i += 4)
+        {
+            uint r = rng.NextUInt();
+            for (int j = 0; j < 4 && i + j < b.Length; j++) b[i + j] = (byte)(r >> (8 * j));
+        }
+        for (long blk = 0; blk < blocks; blk++)
+        {
+            int o = (int)(blk * QuantFormat.Q4_KBlockBytes);
+            BitConverter.TryWriteBytes(b.AsSpan(o, 2), (Half)(0.0001f + (rng.NextSigned(1f) + 1f) * 0.00015f));
+            BitConverter.TryWriteBytes(b.AsSpan(o + 2, 2), (Half)(0.0001f + (rng.NextSigned(1f) + 1f) * 0.00015f));
+        }
+        return b;
+    }
+
+    /// <summary>
+    /// #2425: a Glimmer file whose shapes reach the dense Vulkan host's large-K prefill paths: hidden 256, q width 256, FFN 6144 (at or above
+    /// <c>CoopmatF16Gemm.MinK</c>), every projection Q4_K. Head scale 0.05 / cap 30 keep the logits in tanh's linear range so a wrong
+    /// activation shows in them. Device-only: there is no reference for the random Q4_K weights; tests compare device paths with each other.
+    /// </summary>
+    internal static void WriteQ4KLargeFfnGguf(string path) => File.WriteAllBytes(path, Serialize(BuildWeights(new Cfg
+    {
+        Hidden = 256, Heads = 2, KvHeads = 1, HeadDim = 128, Ffn = 6144, Q4KProjections = true, LogitScale = 0.05f, Softcap = 30f,
+    })));
 
     /// <summary>Writes the synthetic 4-layer [S,S,S,G] window-4 Muse Glimmer GGUF used by the device parity tests (#2410).</summary>
     internal static void WriteSyntheticGguf(string path) => File.WriteAllBytes(path, Serialize(BuildWeights(new Cfg())));
