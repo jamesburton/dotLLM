@@ -677,6 +677,25 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
 
     private nint PickOther(nint cur) => cur == _x0 ? _x1 : _x0;
 
+    /// <summary>Diagnostic seam (stage-by-stage comparison against the CPU's <c>Trace</c>): receives (stage name, F32 rows, rows, cols) after the embedding, every layer visit and the final norm. Null in production.</summary>
+    internal Action<string, float[], int, int>? Trace { get; set; }
+
+    /// <summary>Diagnostic seam: receives (slot, selected experts [T * topk], empty scores) after each routing step. Null in production.</summary>
+    internal Action<int, int[], float[]>? RouteTrace { get; set; }
+
+    /// <summary>Diagnostic seam: downloads the first <paramref name="rows"/> rows of an F16 activation buffer and hands them to <see cref="Trace"/> (a stage-by-stage comparison against the CPU's trace). Zero cost when unset.</summary>
+    private void TraceAct(string name, nint dev, int rows)
+    {
+        if (Trace is not { } trace) return;
+        _stream.Synchronize();
+        int n = rows * _H;
+        var half = new Half[n];
+        fixed (Half* ph = half) CudaDriverApi.cuMemcpyDtoH_v2((nint)ph, dev, (nuint)((long)n * sizeof(ushort))).ThrowOnError();
+        var f = new float[n];
+        for (int i = 0; i < n; i++) f[i] = (float)half[i];
+        trace(name, f, rows, _H);
+    }
+
     private void RunChunk(ReadOnlySpan<int> ids, int basePos, int logitRows, bool lastOnly, Span<float> logitsDst)
     {
         int Tc = ids.Length, H = _H;
@@ -684,6 +703,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         if (ModelSiteLive(LoraAdapter.EmbedTokensSite)) RecordEmbeddingWithLora(Tc, H);   // #2165: the delta joins the raw row before token_embd_norm
         else _k.Embed(_embed.Ptr, _ids, _tokEmbNorm, _x0, H, _vocab, _eps, Tc, _stream.Handle);
 
+        TraceAct("embed", _x0, Tc);
         var stack = new List<int>();
         int nextSlot = 0;
         int start = _c.LoopStart, end = _c.LoopEnd, passes = _c.LoopPasses;
@@ -696,6 +716,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
             nint outBuf = passes > 1 && il == coreStart - 1 ? _pre : PickOther(cur);
             RecordLayer(il, il, cur, outBuf, null, Tc, basePos, stack, ref nextSlot);
             cur = outBuf;
+            TraceAct($"pre.l{il}", cur, Tc);
         }
 
         if (passes > 1)
@@ -730,6 +751,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
                     if (outBuf == cur) outBuf = PickOther(cur);
                     RecordLayer(slot, ip, cur, outBuf, loop, Tc, basePos, stack, ref nextSlot);
                     cur = outBuf;
+                    TraceAct($"pass{pass}.l{ip}", cur, Tc);
                 }
             }
             for (int il = end; il < _nPhys; il++)
@@ -737,12 +759,14 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
                 nint outBuf = PickOther(cur);
                 RecordLayer(il, il, cur, outBuf, null, Tc, basePos, stack, ref nextSlot);
                 cur = outBuf;
+                TraceAct($"post.l{il}", cur, Tc);
             }
         }
 
         // Output: depth mix with output_res_query, gain-ed RMS norm, LM head (unpadded rows only), final logit softcap.
         Mix(stack, cur, _outputResQuery, false, 1, Tc, _mixed2);
         Rms(_mixed2, _outputNorm, _n0, Tc, _eps);
+        TraceAct("result_norm", _n0, Tc);
 
         if (logitRows > 0)
         {
@@ -888,6 +912,13 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
             LoraDense(slotIx, ip, Inkling2Lora.Router, _mn, rDelta, T, H, _experts);
         }
         _k.Route(lw.Router, _mn, lw.ExpBias, rDelta, _sel, _selW, H, _experts, _topk, _c.ExpertWeightsScale, T, s);
+        if (RouteTrace is { } routeTrace)   // diagnostic seam: the selected experts of this chunk (scores are not kept on the device)
+        {
+            _stream.Synchronize();
+            var sel = new int[T * _topk];
+            fixed (int* pSel = sel) CudaDriverApi.cuMemcpyDtoH_v2((nint)pSel, _sel, (nuint)((long)sel.Length * sizeof(int))).ThrowOnError();
+            routeTrace(slotIx, sel, []);
+        }
 
         nint guScale = Mutant == CudaInkling2Mutant.NoExpertScale ? 0 : lw.GateUpScale;
         nint dnScale = Mutant == CudaInkling2Mutant.NoExpertScale ? 0 : lw.DownScale;
