@@ -144,7 +144,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// device-free test can check that each admitted site is staged, never skipped.
     /// </summary>
     internal static readonly string[] VulkanLoraSiteNames =
-        ["q_proj", "k_proj", "v_proj", "o_proj", "q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "gate_proj", "up_proj", "down_proj",
+        ["q_proj", "k_proj", "v_proj", "o_proj", "attn_gate", "q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "gate_proj", "up_proj", "down_proj",
          "mlp.experts.0.gate_proj", "mlp.experts.0.up_proj", "mlp.experts.0.down_proj"];
 
     /// <summary>True when <paramref name="proj"/> is one of <see cref="VulkanLoraSiteNames"/> (any expert index).</summary>
@@ -211,6 +211,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 return mla is not null ? "MLA layers have no k_proj / v_proj" : null;
             case "o_proj":
                 return null;
+            case "attn_gate":   // #2418: muse-glimmer's gated-attention gate (hidden -> heads * head_dim); the shape is checked by IsCompatible below
+                return lw.AttnGate is not null ? null : "this layer has no attention gate (only muse-glimmer does)";
             case "gate_proj" or "up_proj" or "down_proj":
                 return lw.Moe is not null ? "MoE layer: the dense FFN has no site, routed experts are adapted as mlp.experts.{j}.*" : null;
         }
@@ -5637,6 +5639,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                 RecordMatmul(cmdBuf, lw.AttnGate, lw.AttnGateDeviceQuantType, _state.NormOutput, _state.FfnGate,
                     lw.AttnGateOutputDim, lw.AttnGateInputDim, seqLen);
                 BarrierComputeToCompute(cmdBuf);
+                // Runtime LoRA on the gate (#2418): the delta joins the pre-sigmoid logits, where the merged-weights model has it.
+                if (_currentLora is not null)
+                    MaybeApplyLoraDelta(cmdBuf, layer, "attn_gate", _state.NormOutput, _state.FfnGate, seqLen, lw.AttnGateInputDim, lw.AttnGateOutputDim);
             }
             ProfSample("qkv_proj");
             DpStamp(cmdBuf, DpCatQkv);
