@@ -298,6 +298,40 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         Assert.True(MaxAbsDiff(logits, Forward(wts, Prompt, ablated)) > Separation, $"ablation {ablated} is not observable");
     }
 
+    /// <summary>
+    /// Compact sliding-window KV (#1169): the window-4 layers keep a 134-row buffer, so a 200-token stream compacts the ring (the base advances) and a
+    /// single 150-token chunk overflows it. Both must match the independent full-sequence reference, which sees every position.
+    /// </summary>
+    [Theory]
+    [InlineData(8, true)]    // short prefill, then 192 single-token decodes: compaction at the 134-row boundary
+    [InlineData(150, true)]  // one chunk larger than the ring, then 50 decodes
+    [InlineData(8, false)]   // full-length baseline (must also match; proves the reference, not the ring)
+    public void Forward_CompactRingKv_MatchesReference_AcrossCompactions(int prefill, bool compact)
+    {
+        var rng = new Random(7);
+        int[] toks = Enumerable.Range(0, 200).Select(_ => rng.Next(1, 96)).ToArray();
+        var wts = BuildWeights(new Cfg());
+        string path = Path.Combine(_scratch, $"muse-{Guid.NewGuid():N}.gguf");
+        File.WriteAllBytes(path, Serialize(wts));
+        var (model, gguf, config) = ModelLoader.LoadFromGguf(path, ThreadingConfig.SingleThreaded);
+        using (gguf) using (model)
+        {
+            Assert.True(model.SupportsCompactSlidingKv);
+            var geo = KvGeometry.FromConfig(config, compact);
+            using var cache = new SimpleKvCache(geo, toks.Length + 1);
+            if (compact) Assert.True(((IWindowedKvCache)cache).RowBaseOf(0) == 0 && geo.SlidingWindowOf(0) == 4);
+            using (model.Forward(toks[..prefill], Enumerable.Range(0, prefill).ToArray(), -1, cache)) { }
+            float[] last = [];
+            for (int t = prefill; t < toks.Length; t++)
+            {
+                using ITensor lg = model.Forward(toks.AsSpan(t, 1), [t], -1, cache);
+                last = LastRow(lg);
+            }
+            if (compact) Assert.True(((IWindowedKvCache)cache).RowBaseOf(0) > 0, "the ring never compacted: the test would not see the base logic");
+            Assert.True(MaxAbsDiff(last, Forward(wts, toks, new Ref())) < Tol);
+        }
+    }
+
     [Fact]
     public void Forward_IncrementalDecodeWithKvCache_MatchesPrefill()
     {
