@@ -76,7 +76,8 @@ public sealed class GpuOffloadPlannerTests
             try { TransformerWeights.ThrowIfArchitectureNeedsDedicatedLoader(ConfigFor(arch)); needsDedicated = false; }
             catch (NotSupportedException) { needsDedicated = true; }
 
-            bool hasOwnSplitLoader = arch == Architecture.Qwen3HybridDense;
+            // Muse Glimmer: the guard refuses it for plain dense hosts, but the split host loads it explicitly (allowMuseGlimmerCpu, #2424) and runs its body on both halves.
+            bool hasOwnSplitLoader = arch is Architecture.Qwen3HybridDense or Architecture.MuseGlimmer;
             Assert.True(
                 GpuOffloadPlanner.SupportsPartialOffload(arch) == (!needsDedicated || hasOwnSplitLoader),
                 $"{arch}: needsDedicatedLoader={needsDedicated}, planner says {GpuOffloadPlanner.SupportsPartialOffload(arch)}");
