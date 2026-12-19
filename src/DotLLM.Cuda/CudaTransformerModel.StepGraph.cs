@@ -63,7 +63,7 @@ public sealed unsafe partial class CudaTransformerModel
             || rows != 1 || isMla || isMoe || ProfilingEnabled || _currentAdapter is not null || DebugCaptureAttnLayer >= 0
             || ResidualModifier is not null   // #1919: a graph replay never reaches the per-layer PostLayer residual-modifier call
             || _weights.TokenEmbedHost != 0
-            || _isMuse)   // #2411: eager decode until the step graph is validated for the Muse body
+            || (_isMuse && !MuseStepGraphAdmits(kvCache, position)))   // #2414: opt-in (DOTLLM_CUDA_MUSE_STEP_GRAPH=1), never across a ring compaction
             return false;
         bool admitted = kvCache switch
         {
@@ -74,6 +74,12 @@ public sealed unsafe partial class CudaTransformerModel
         };
         return admitted && !(_stepGraphFailedOn is { } f && f.Equals(StepGraphKey(kvCache!, position)));
     }
+
+    internal static bool MuseStepGraphOptIn = Environment.GetEnvironmentVariable("DOTLLM_CUDA_MUSE_STEP_GRAPH") == "1";
+
+    // A ring compaction allocates and copies synchronously, which cannot happen inside a capture: that step stays eager.
+    private static bool MuseStepGraphAdmits(IKvCache? kvCache, int position)
+        => MuseStepGraphOptIn && kvCache is CudaKvCache c && !c.WouldCompact(position);
 
     /// <summary>
     /// Which quantized caches the step graph may capture (#1922 review I1): pure quantized only. The windowed cache's eager update
