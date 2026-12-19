@@ -170,19 +170,33 @@ public sealed unsafe class CudaQwen3MoeHybridParityTests
         int[] positions = [0, 1, 2, 3];
         using var fixture = CudaQwen3MoeHybridFixture.Build(seed: 23);
         fixture.MaskRouterToExactBf16();
-        float[] cudaBf16, cudaF32, cpuBf16;
+        float[] cudaBf16, cudaF32, cpuBf16, cudaMutated;
+        long launchesDefault, launchesF32;
         try
         {
             MoeRouterNarrowing.FormatOverride = null;
+            long l0 = CudaKernels.MoeRouterBf16Launches;
             cudaBf16 = RunCudaPrefillLastRow(fixture, tokenIds, positions, ptxDir!, useKvCache: true);
+            launchesDefault = CudaKernels.MoeRouterBf16Launches - l0;
             cpuBf16 = RunCpuPrefillLastRow(fixture, tokenIds, positions, useKvCache: true);
             MoeRouterNarrowing.FormatOverride = QuantizationType.F32;
+            long l1 = CudaKernels.MoeRouterBf16Launches;
             cudaF32 = RunCudaPrefillLastRow(fixture, tokenIds, positions, ptxDir!, useKvCache: true);
+            launchesF32 = CudaKernels.MoeRouterBf16Launches - l1;
+            // Perturbation: the BF16 kernel with a deliberately wrong narrowing (sign dropped) on the default path must move the logits, proving the kernel sits in this forward and the fixture can see it.
+            MoeRouterNarrowing.FormatOverride = null;
+            CudaKernels.MoeRouterBf16MutantOverrideForTest = 2;
+            cudaMutated = RunCudaPrefillLastRow(fixture, tokenIds, positions, ptxDir!, useKvCache: true);
         }
-        finally { MoeRouterNarrowing.FormatOverride = null; }
+        finally { MoeRouterNarrowing.FormatOverride = null; CudaKernels.MoeRouterBf16MutantOverrideForTest = 0; }
         double diff = 0; for (int i = 0; i < cudaBf16.Length; i++) diff = Math.Max(diff, Math.Abs(cudaBf16[i] - cudaF32[i]));
         _out.WriteLine($"max |CUDA default(BF16) - CUDA f32 router| = {diff:E3}");
-        Assert.True(diff > 0, "default and F32 router gave bit-identical logits: the CUDA hybrid host is not running the BF16 router kernel");
+        double mdiff = 0; for (int i = 0; i < cudaBf16.Length; i++) mdiff = Math.Max(mdiff, Math.Abs(cudaBf16[i] - cudaMutated[i]));
+        _out.WriteLine($"bf16 kernel launches: default {launchesDefault}, f32 override {launchesF32}; max |default - sign-dropped mutant| = {mdiff:E3}");
+        // The BF16 kernel and cuBLAS may legitimately agree bit for bit on a K=32 fixture (one warp-sized reduction), so selection is proved by launch counts and by a perturbation, not by diff > 0.
+        Assert.True(launchesDefault > 0, "the default path never launched the BF16 router kernel");
+        Assert.Equal(0, launchesF32);
+        Assert.True(mdiff > 0, "a sign-dropped BF16 router did not move the logits: the BF16 kernel is not in the forward or the fixture cannot see it");
         AssertLogitsMatch(cpuBf16, cudaBf16);
         AssertLogitsMatch(cudaF32, cudaBf16);   // lossless: the same router values, only the reduction order differs
     }

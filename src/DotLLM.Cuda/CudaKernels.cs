@@ -2512,6 +2512,12 @@ public sealed unsafe partial class CudaKernels : IDisposable
         CudaDriverApi.cuLaunchKernel(_loraAApplyF16ActFunc, (uint)((outDim + 127) / 128), rowTiles, 1, 128, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 
+    private static long _moeRouterBf16Launches;
+    /// <summary>Test seam (#2239): number of <see cref="LaunchMoeRouterBf16"/> launches in this process, to prove a host selected the BF16 router kernel without relying on its numerics differing from cuBLAS.</summary>
+    internal static long MoeRouterBf16Launches => Interlocked.Read(ref _moeRouterBf16Launches);
+    /// <summary>Test seam (#2239): forces the BF16 router kernel's mutant (1 = truncate mantissa, 2 = drop sign) on every launch that passes none; 0 in production.</summary>
+    internal static int MoeRouterBf16MutantOverrideForTest;
+
     /// <summary>True when the BF16 router kernel (<c>moe_router_bf16_f32in</c> in moe_router_q8_0.ptx) is loaded.</summary>
     public bool HasMoeRouterBf16 => _moeRouterBf16Func != 0;
 
@@ -2522,8 +2528,9 @@ public sealed unsafe partial class CudaKernels : IDisposable
     public void LaunchMoeRouterBf16(nint routerBf16, nint xF32, nint logitsF32, int experts, int hidden, int tokens, nint stream, int mutant = 0)
     {
         if (_moeRouterBf16Func == 0) throw new NotSupportedException("moe_router_bf16_f32in is missing from moe_router_q8_0.ptx (stale PTX directory); rebuild native/ptx or set DOTLLM_MOE_ROUTER=f32.");
+        Interlocked.Increment(ref _moeRouterBf16Launches);
         nint wArg = routerBf16, xArg = xF32, yArg = logitsF32;
-        int nArg = experts, kArg = hidden, mArg = mutant;
+        int nArg = experts, kArg = hidden, mArg = mutant != 0 ? mutant : MoeRouterBf16MutantOverrideForTest;
         void** args = stackalloc void*[] { &wArg, &xArg, &yArg, &nArg, &kArg, &mArg };
         CudaDriverApi.cuLaunchKernel(_moeRouterBf16Func, (uint)experts, (uint)tokens, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
