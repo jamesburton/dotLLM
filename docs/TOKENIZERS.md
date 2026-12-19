@@ -38,6 +38,13 @@ pipeline is selected in `TiktokenPreTokenizer.GetRegexes`.
   splits every digit — and Qwen 3.5 additionally folds combining marks into the letter run
   (`[\p{L}\p{M}]+`). Any `pre` value not in this table throws; see the policy above.
 
+**Nemotron-Labs Cascade-3 (`nemotron_h_moe`, `pre = tekken`, `add_bos_token = true`; #2432).** The ChatML template renders no `<s>`, so the
+tokenizer supplies the single BOS: `GgufBpeTokenizerFactory` applies `GgufAddBosResolver` for `nemotron_h`/`nemotron_h_moe` (Lightning declares false; a template that already starts
+with `<s>` is deduplicated by `Encode`). Ids match llama.cpp `llama-tokenize` and HF `tokenizer.json` on `Fixtures/cascade3-tokenizer-cases.json`. The tekken vocabulary has only
+single-digit number tokens, so tekken and pixtral ids coincide on digits; they differ only on combining marks / non-Latin scripts, which is what the parity test pins. The template
+tool format is Qwen3-Coder XML (`QwenXmlToolCallParser`). Known gap: `ToolDefinition` drops a function-level `strict`, which HF renders as `<strict>True</strict>`.
+
+
 ### SentencePiece BPE (Llama 2)
 
 - Unicode code-point level (not byte-level).
