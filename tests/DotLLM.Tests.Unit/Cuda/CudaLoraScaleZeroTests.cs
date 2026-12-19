@@ -5,6 +5,7 @@ using DotLLM.Core.PositionEncoding;
 using DotLLM.Core.Tensors;
 using DotLLM.Cuda;
 using DotLLM.Models.SafeTensors;
+using DotLLM.Tests.Unit.Models.SafeTensors;
 using Xunit;
 using Architecture = DotLLM.Core.Configuration.Architecture;
 
@@ -23,14 +24,14 @@ public sealed unsafe class CudaLoraScaleZeroTests : IDisposable
     public CudaLoraScaleZeroTests() => Directory.CreateDirectory(_scratch);
     public void Dispose() { try { Directory.Delete(_scratch, true); } catch { /* best-effort */ } }
 
-    private const int H = 16, Layers = 2, Heads = 2, HD = 8, V = 8, Inter = 24, E = 4, Rank = 4;
+    private const int H = 16, Layers = 2, Heads = 2, HD = 8, V = 8, Inter = 24, Rank = 4;
 
     private static ModelConfig Config() => new()
     {
-        Architecture = Architecture.Mixtral, VocabSize = V, HiddenSize = H, IntermediateSize = Inter, NumLayers = Layers, NumAttentionHeads = Heads, NumKvHeads = Heads, HeadDim = HD,
+        Architecture = Architecture.Llama, VocabSize = V, HiddenSize = H, IntermediateSize = Inter, NumLayers = Layers, NumAttentionHeads = Heads, NumKvHeads = Heads, HeadDim = HD,
         MaxSequenceLength = 16, AttentionType = AttentionType.GQA, PositionEncodingType = PositionEncodingType.RoPE,
         RoPEConfig = new RoPEConfig(Theta: 1_000_000.0f, DimensionCount: HD, Type: RoPEType.Norm), ActivationFunction = ActivationFunction.SiLU, NormType = NormType.RMSNorm,
-        NormEpsilon = 1e-5f, TiedEmbeddings = false, Moe = new MoeConfig { NumExperts = E, NumExpertsPerTok = 2, MoeIntermediateSize = Inter }, ChatTemplate = null,
+        NormEpsilon = 1e-5f, TiedEmbeddings = false, ChatTemplate = null,
     };
 
     private static bool CudaPresent() { try { return CudaDevice.IsAvailable(); } catch { return false; } }
@@ -43,6 +44,30 @@ public sealed unsafe class CudaLoraScaleZeroTests : IDisposable
             if (Directory.Exists(full) && Directory.GetFiles(full, "*.ptx").Length > 0) return full;
         }
         return null;
+    }
+
+    private static string WriteDense(string dir)
+    {
+        string path = Path.Combine(dir, $"dense-{Guid.NewGuid():N}.safetensors");
+        var b = new SafetensorsFixtureBuilder();
+        void Add(string name, int[] shape, float amp, int seed, float center = 0f, float jitter = 0f)
+        {
+            long n = 1; foreach (int d in shape) n *= d;
+            var v = new float[n];
+            for (long i = 0; i < n; i++) v[i] = jitter > 0 ? center + jitter * Hash(seed, i) : amp * Hash(seed, i);
+            b.AddFloat32(name, shape, v);
+        }
+        Add("model.embed_tokens.weight", [V, H], 0.3f, 1); Add("model.norm.weight", [H], 1f, 2, 1f, 0.05f); Add("lm_head.weight", [V, H], 0.3f, 3);
+        for (int l = 0; l < Layers; l++)
+        {
+            int s = 100 * (l + 1); string p = $"model.layers.{l}";
+            Add($"{p}.input_layernorm.weight", [H], 0, s, 1f, 0.05f); Add($"{p}.post_attention_layernorm.weight", [H], 0, s + 1, 1f, 0.05f);
+            Add($"{p}.self_attn.q_proj.weight", [Heads * HD, H], 0.2f, s + 2); Add($"{p}.self_attn.k_proj.weight", [Heads * HD, H], 0.2f, s + 3);
+            Add($"{p}.self_attn.v_proj.weight", [Heads * HD, H], 0.2f, s + 4); Add($"{p}.self_attn.o_proj.weight", [H, Heads * HD], 0.2f, s + 5);
+            Add($"{p}.mlp.gate_proj.weight", [Inter, H], 0.2f, s + 6); Add($"{p}.mlp.up_proj.weight", [Inter, H], 0.2f, s + 7); Add($"{p}.mlp.down_proj.weight", [H, Inter], 0.2f, s + 8);
+        }
+        b.WriteTo(path);
+        return path;
     }
 
     private static float Hash(int seed, long i) => MathF.Sin(0.61803398875f * (i + 1) + seed * 0.37f);
@@ -95,7 +120,7 @@ public sealed unsafe class CudaLoraScaleZeroTests : IDisposable
     public void ScaleZeroSite_NeverReadsItsFactors_OnEveryRoute(bool cublas)
     {
         Skip.IfNot(CudaPresent(), "No CUDA GPU"); string? ptx = Ptx(); Skip.If(ptx is null, "PTX not found");
-        string path = CudaLoraAnyRankTests.WriteMixtral(_scratch);
+        string path = WriteDense(_scratch);
         bool saved = CudaTransformerModel.CublasLoraDelta;
         CudaTransformerModel.CublasLoraDelta = cublas;
         try
