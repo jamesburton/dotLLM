@@ -117,8 +117,9 @@ public sealed class VulkanGlimmerMmvqProbe
         Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_GEMM_SHAPE_PROBE") == "1", "opt-in probe");
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var device = VulkanDevice.Create();
-        using var mmvq = MatMulQ4KMmvqKernel.TryCreate(device, spvDir);
-        Skip.If(mmvq is null, "Q4_K MMVQ unavailable");
+        using var mmvq8 = MatMulQ4KMmvqKernel.TryCreate(device, spvDir, sixteenPerLane: false);
+        using var mmvq16 = MatMulQ4KMmvqKernel.TryCreate(device, spvDir, sixteenPerLane: true);
+        Skip.If(mmvq8 is null || mmvq16 is null, "Q4_K MMVQ unavailable");
         (string Name, int M, int K, int Copies)[] shapes =
         [
             ("ffn gate/up", 19968, 6656, 3),
@@ -136,7 +137,7 @@ public sealed class VulkanGlimmerMmvqProbe
             var outs = Enumerable.Range(0, 2).Select(_ => device.AllocateDeviceLocal((long)m * 4)).ToArray();
             try
             {
-                double Time(bool pair)
+                double Time(MatMulQ4KMmvqKernel mmvq, bool pair)
                 {
                     const int Reps = 12;
                     double best = double.MaxValue;
@@ -146,7 +147,7 @@ public sealed class VulkanGlimmerMmvqProbe
                         ctx.Begin();
                         for (int r = 0; r < Reps; r++)
                         {
-                            mmvq!.Record(ctx.CommandBuffer, ws[r % copies], xq, xds, outs[0], m, k);
+                            mmvq.Record(ctx.CommandBuffer, ws[r % copies], xq, xds, outs[0], m, k);
                             if (pair) mmvq.Record(ctx.CommandBuffer, ws[(r + 1) % copies], xq, xds, outs[1], m, k);
                             KernelSupport.ComputeToComputeBarrier(ctx.CommandBuffer);
                         }
@@ -158,9 +159,12 @@ public sealed class VulkanGlimmerMmvqProbe
                 }
                 for (int pass = 0; pass < 2; pass++)
                 {
-                    double t1 = Time(false), t2 = copies > 1 ? Time(true) : double.NaN;
-                    _out.WriteLine($"pass {pass} {name} m={m,6} k={k,5} {wBytes / 1048576.0,6:F1} MiB | alone {t1,7:F3} ms {wBytes / (t1 * 1e-3) / 1e9,6:F1} GB/s"
-                        + (copies > 1 ? $" | pair {t2,7:F3} ms {2 * wBytes / (t2 * 1e-3) / 1e9,6:F1} GB/s" : ""));
+                    foreach (var (tag, kern) in new[] { ("k8 ", mmvq8!), ("k16", mmvq16!) })
+                    {
+                        double t1 = Time(kern, false), t2 = copies > 1 ? Time(kern, true) : double.NaN;
+                        _out.WriteLine($"pass {pass} {tag} {name} m={m,6} k={k,5} {wBytes / 1048576.0,6:F1} MiB | alone {t1,7:F3} ms {wBytes / (t1 * 1e-3) / 1e9,6:F1} GB/s"
+                            + (copies > 1 ? $" | pair {t2,7:F3} ms {2 * wBytes / (t2 * 1e-3) / 1e9,6:F1} GB/s" : ""));
+                    }
                 }
             }
             finally

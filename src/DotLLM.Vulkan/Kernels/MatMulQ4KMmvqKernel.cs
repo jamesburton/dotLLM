@@ -68,11 +68,27 @@ public sealed class MatMulQ4KMmvqKernel : IDisposable
     /// falls back to <see cref="MatMulQ4KGemvF32Kernel"/> in either case.
     /// </summary>
     public static MatMulQ4KMmvqKernel? TryCreate(VulkanDevice device, string spvDir)
+        => TryCreate(device, spvDir, sixteenPerLane: Environment.GetEnvironmentVariable(SixteenPerLaneEnvVar) is { } v ? v == "1" : DefaultSixteenPerLane);
+
+    /// <summary>
+    /// #2425 D3: selects <c>matmul_q4_k_mmvq_k16.spv</c> (16 weights per lane, four loads per 16 weights) over the 8-per-lane layout.
+    /// <c>1</c> = on, <c>0</c> = off; unset = <see cref="DefaultSixteenPerLane"/>.
+    /// </summary>
+    public const string SixteenPerLaneEnvVar = "DOTLLM_VULKAN_Q4K_MMVQ_K16";
+
+    /// <summary>Default for <see cref="SixteenPerLaneEnvVar"/> when unset.</summary>
+    internal const bool DefaultSixteenPerLane = false;
+
+    /// <summary>True when this instance runs the 16-weights-per-lane shader (#2425).</summary>
+    public bool SixteenPerLane { get; private init; }
+
+    /// <summary>Creates the kernel with an explicit layout choice (tests and probes A/B both in one process).</summary>
+    public static MatMulQ4KMmvqKernel? TryCreate(VulkanDevice device, string spvDir, bool sixteenPerLane)
     {
         if (!device.HasIntegerDotProduct)
             return null;
 
-        string path = Path.Combine(spvDir, "matmul_q4_k_mmvq.spv");
+        string path = Path.Combine(spvDir, sixteenPerLane ? "matmul_q4_k_mmvq_k16.spv" : "matmul_q4_k_mmvq.spv");
         if (!File.Exists(path))
             return null;
 
@@ -106,7 +122,7 @@ public sealed class MatMulQ4KMmvqKernel : IDisposable
         }
 
         nint pool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: 4);
-        return new MatMulQ4KMmvqKernel(device, module, pipeline, pool);
+        return new MatMulQ4KMmvqKernel(device, module, pipeline, pool) { SixteenPerLane = sixteenPerLane };
     }
 
     /// <summary>Drops every cached descriptor set; call when scratch buffers have been re-allocated.</summary>
