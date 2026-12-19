@@ -33,6 +33,9 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
     // (e.g. the cross-device handoff): host↔device staging makes this current first so a copy targets
     // the right GPU. Null = legacy single-device callers operate on the ambient current context.
     private readonly CudaContext? _context;
+    // Compact sliding-window rows (#2414, docs/KV_CACHE.md "Muse Glimmer ring contract"). Null unless the geometry carries windows.
+    // A windowed layer holds 2*(W-1+Margin) rows, row 0 = position BaseOf(layer); a position p lives in row p - BaseOf(layer).
+    private readonly SlidingWindowRows? _rows;
 
     /// <inheritdoc/>
     public int CurrentLength => _currentLength;
@@ -41,7 +44,7 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
     public int MaxLength => _maxSeqLen;
 
     /// <inheritdoc/>
-    public long DeviceBytes => BytesFor(_geom, _maxSeqLen);
+    public long DeviceBytes => _rows is null ? BytesFor(_geom, _maxSeqLen) : _rows.AllocatedBytes(l => 2L * Stride(l) * sizeof(ushort));
 
     /// <inheritdoc/>
     int IPerLayerKvCache.LayerCount => _numLayers;
@@ -90,6 +93,7 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
         _context = context;
         _keys = new nint[_numLayers];
         _values = new nint[_numLayers];
+        if (geometry.HasSlidingWindows) _rows = new SlidingWindowRows(geometry, maxSeqLen);
 
         // Bind the target device before allocating so the buffers land on this cache's GPU.
         _context?.MakeCurrent();
@@ -101,7 +105,7 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
 
         for (int i = 0; i < _numLayers; i++)
         {
-            long bytesPerLayer = (long)maxSeqLen * geometry.KvStrideOf(i) * sizeof(ushort); // FP16
+            long bytesPerLayer = (long)(_rows?.CapacityOf(i) ?? maxSeqLen) * geometry.KvStrideOf(i) * sizeof(ushort); // FP16
             CudaDriverApi.cuMemAlloc_v2(out _keys[i], (nuint)bytesPerLayer).ThrowOnError();
             CudaDriverApi.cuMemAlloc_v2(out _values[i], (nuint)bytesPerLayer).ThrowOnError();
         }
@@ -116,9 +120,76 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
     internal static long BytesFor(KvGeometry geometry, int maxSeqLen)
     {
         long bytes = 0;
+        var rows = geometry.HasSlidingWindows ? new SlidingWindowRows(geometry, maxSeqLen) : null;
         for (int i = 0; i < geometry.LayerCount; i++)
-            bytes += 2L * maxSeqLen * geometry.KvStrideOf(i) * sizeof(ushort);
+            bytes += 2L * (rows?.CapacityOf(i) ?? maxSeqLen) * geometry.KvStrideOf(i) * sizeof(ushort);
         return bytes;
+    }
+
+    /// <summary>Test-only mutant: the compaction copies one row too few (drops the newest kept row).</summary>
+    internal static bool CompactCopyMutant;
+
+    /// <summary>True when windowed layers keep only their recent rows (compact ring, #2414).</summary>
+    internal bool HasSlidingWindows => _rows is not null;
+
+    /// <summary>True when writing position <paramref name="position"/> would compact or reallocate any windowed layer.</summary>
+    internal bool WouldCompact(int position)
+    {
+        if (_rows is null) return false;
+        for (int l = 0; l < _numLayers; l++)
+            if (_rows.TryPlan(l, position, position, _currentLength, out _)) return true;
+        return false;
+    }
+
+    /// <summary>Position held in row 0 of <paramref name="layerIndex"/> (0 for a full layer or a cache without windows).</summary>
+    /// <param name="layerIndex">Layer index.</param>
+    /// <returns>The row base: attention kernels get <c>positionOffset - base</c> and <c>seqKv - base</c>.</returns>
+    internal int BaseOf(int layerIndex) => _rows?.BaseOf(layerIndex) ?? 0;
+
+    /// <summary>
+    /// Makes positions <c>[minPos, maxPos]</c> of a windowed layer addressable: compacts the kept rows to the front of the layer's
+    /// buffers (staging copy when the ranges overlap) or reallocates them, then records the new base. No-op without windows.
+    /// Must run before a write at those positions; rows are then written at <c>pos - BaseOf(layer)</c>.
+    /// </summary>
+    internal void PrepareRows(int layer, int minPos, int maxPos)
+    {
+        if (_rows is null || !_rows.TryPlan(layer, minPos, maxPos, _currentLength, out var m)) return;
+        _context?.MakeCurrent();
+        long rowBytes = (long)Stride(layer) * sizeof(ushort);
+        MoveRows(ref _keys[layer], m, rowBytes);
+        MoveRows(ref _values[layer], m, rowBytes);
+        if (m.Resize) _generation++;
+        _rows.Commit(layer, m);
+    }
+
+    // Moves m.Keep rows from row m.Shift to row 0, into a fresh buffer of m.Capacity rows when m.Resize. Legacy-stream copies wait on
+    // the model's (blocking) stream, so no earlier write on the old rows is still in flight.
+    private static void MoveRows(ref nint buffer, in WindowMove m, long rowBytes)
+    {
+        nuint keep = (nuint)((long)(m.Keep - (CompactCopyMutant && m.Keep > 0 ? 1 : 0)) * rowBytes);   // mutant: copy range one row short
+        nint src = buffer + (nint)((long)m.Shift * rowBytes);
+        if (m.Resize)
+        {
+            CudaDriverApi.cuMemAlloc_v2(out nint nb, (nuint)((long)m.Capacity * rowBytes)).ThrowOnError();
+            if (keep > 0) CudaDriverApi.cuMemcpyDtoD_v2(nb, src, keep).ThrowOnError();
+            CudaDriverApi.cuMemFree_v2(buffer);
+            buffer = nb;
+        }
+        else if (keep > 0 && m.Shift > 0)
+        {
+            if (m.Shift >= m.Keep)
+                CudaDriverApi.cuMemcpyDtoD_v2(buffer, src, keep).ThrowOnError();   // disjoint
+            else
+            {
+                CudaDriverApi.cuMemAlloc_v2(out nint tmp, keep).ThrowOnError();   // overlapping: stage
+                try
+                {
+                    CudaDriverApi.cuMemcpyDtoD_v2(tmp, src, keep).ThrowOnError();
+                    CudaDriverApi.cuMemcpyDtoD_v2(buffer, tmp, keep).ThrowOnError();
+                }
+                finally { CudaDriverApi.cuMemFree_v2(tmp); }
+            }
+        }
     }
 
     /// <summary>
@@ -136,6 +207,14 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
     {
         long rowBytes = (long)Stride(layerIndex) * sizeof(ushort); // FP16 KV-cache
 
+        if (_rows is not null && seqLen > 0)
+        {
+            int lo = positions[0], hi = positions[0];
+            for (int i = 1; i < seqLen; i++) { if (positions[i] < lo) lo = positions[i]; if (positions[i] > hi) hi = positions[i]; }
+            PrepareRows(layerIndex, lo, hi);
+        }
+        int rowBase = BaseOf(layerIndex);
+
         // Detect contiguous positions for bulk copy (common case: prefill or sequential decode)
         bool contiguous = seqLen > 0;
         for (int i = 0; i < seqLen; i++)
@@ -151,8 +230,8 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
         {
             // Bulk copy: single D2D transfer for all positions
             long bulkBytes = (long)seqLen * rowBytes;
-            nint kDst = _keys[layerIndex] + (nint)(positions[0] * rowBytes);
-            nint vDst = _values[layerIndex] + (nint)(positions[0] * rowBytes);
+            nint kDst = _keys[layerIndex] + (nint)((long)(positions[0] - rowBase) * rowBytes);
+            nint vDst = _values[layerIndex] + (nint)((long)(positions[0] - rowBase) * rowBytes);
             CudaDriverApi.cuMemcpyDtoDAsync_v2(kDst, keysDevice, (nuint)bulkBytes, stream).ThrowOnError();
             CudaDriverApi.cuMemcpyDtoDAsync_v2(vDst, valuesDevice, (nuint)bulkBytes, stream).ThrowOnError();
         }
@@ -162,8 +241,8 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
             for (int i = 0; i < seqLen; i++)
             {
                 int pos = positions[i];
-                nint kDst = _keys[layerIndex] + (nint)(pos * rowBytes);
-                nint vDst = _values[layerIndex] + (nint)(pos * rowBytes);
+                nint kDst = _keys[layerIndex] + (nint)((long)(pos - rowBase) * rowBytes);
+                nint vDst = _values[layerIndex] + (nint)((long)(pos - rowBase) * rowBytes);
                 nint kSrc = keysDevice + (nint)(i * rowBytes);
                 nint vSrc = valuesDevice + (nint)(i * rowBytes);
                 CudaDriverApi.cuMemcpyDtoDAsync_v2(kDst, kSrc, (nuint)rowBytes, stream).ThrowOnError();
@@ -198,6 +277,12 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
             throw new ArgumentOutOfRangeException(nameof(positions),
                 $"Position {pos} exceeds max KV-cache length {_maxSeqLen}.");
 
+        if (_rows is not null)
+        {
+            // The kernel indexes by the device position, which is absolute; a rebased row needs the host-known base.
+            UpdateDevice(keysDevice, valuesDevice, positions, seqLen, layerIndex, stream);
+            return;
+        }
         kernels.LaunchKvCacheUpdatePos(
             keysDevice, valuesDevice, _keys[layerIndex], _values[layerIndex],
             positionsDevice, Stride(layerIndex), stream);
@@ -231,6 +316,8 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
         nint newKeyDevice, nint newValueDevice,
         int layerIndex, nint posPtrDevice, nint stream, CudaKernels kernels)
     {
+        if (_rows is not null)
+            throw new NotSupportedException("Device-scalar graph KV writes are not supported over compact sliding-window rows (#2414).");
         int stride = Stride(layerIndex);
         kernels.LaunchKvWriteOneF16(newKeyDevice, _keys[layerIndex], stride, posPtrDevice, stream);
         kernels.LaunchKvWriteOneF16(newValueDevice, _values[layerIndex], stride, posPtrDevice, stream);
@@ -285,10 +372,11 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
             throw new ArgumentOutOfRangeException(nameof(position),
                 $"Position {position} exceeds max KV-cache length {_maxSeqLen}.");
 
+        PrepareRows(layerIndex, position, position);
         kernels.LaunchFusedRopeKvWriteF16(
             qSrc, kSrc, vSrc,
             _keys[layerIndex], _values[layerIndex],
-            positionsDevice, position,
+            positionsDevice, position - BaseOf(layerIndex),
             numHeads, numKvHeads, headDim,
             ropeDim, Stride(layerIndex), ropeTheta, ropeType,
             stream, ropeInvFreq, ropeMscale);
@@ -345,6 +433,7 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
         if ((uint)length > (uint)_currentLength)
             throw new ArgumentOutOfRangeException(nameof(length));
         _currentLength = length;
+        if (length == 0) _rows?.Reset();
         WasRolledBack = true;
     }
 
@@ -358,7 +447,7 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
 
     /// <inheritdoc/>
     /// <remarks>Every layer holds the full history, so any cut within <see cref="CurrentLength"/> leaves the rows below it intact.</remarks>
-    public bool CanTruncateTo(int length) => (uint)length <= (uint)_currentLength;
+    public bool CanTruncateTo(int length) => (uint)length <= (uint)_currentLength && (_rows?.CanTruncateTo(length) ?? true);
 
     /// <summary>
     /// Raises <see cref="MaxLength"/> to <paramref name="maxLength"/> keeping the <see cref="CurrentLength"/> committed rows (issue
@@ -375,6 +464,7 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
     {
         if (maxLength <= _maxSeqLen) return true;
         _context?.MakeCurrent();
+        if (_rows is not null) return TryGrowWindowed(maxLength);
 
         long[] rowBytes = new long[_numLayers]; // planning path, once per growth
         for (int i = 0; i < _numLayers; i++) rowBytes[i] = 2L * Stride(i) * sizeof(ushort); // K + V, FP16
@@ -412,6 +502,36 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
         return true;
     }
 
+    // Windowed layers keep their ring; only the full layers (window 0) reallocate to the new length.
+    private bool TryGrowWindowed(int maxLength)
+    {
+        for (int layer = 0; layer < _numLayers; layer++)
+        {
+            if (_rows!.IsWindowed(layer)) continue;
+            long strideBytes = (long)Stride(layer) * sizeof(ushort);
+            nuint bytes = (nuint)((long)maxLength * strideBytes);
+            nuint keep = (nuint)((long)_currentLength * strideBytes);
+            long extra = 2L * ((long)maxLength - _maxSeqLen) * strideBytes + 2L * (long)_currentLength * strideBytes;
+            if (!CudaKvGrowth.Admit(extra)) return false;
+            CudaDriverApi.cuMemAlloc_v2(out nint nk, bytes).ThrowOnError();
+            CudaDriverApi.cuMemAlloc_v2(out nint nv, bytes).ThrowOnError();
+            if (keep > 0)
+            {
+                CudaDriverApi.cuMemcpyDtoD_v2(nk, _keys[layer], keep).ThrowOnError();
+                CudaDriverApi.cuMemcpyDtoD_v2(nv, _values[layer], keep).ThrowOnError();
+            }
+            CudaDriverApi.cuMemFree_v2(_keys[layer]);
+            CudaDriverApi.cuMemFree_v2(_values[layer]);
+            _keys[layer] = nk;
+            _values[layer] = nv;
+        }
+        _maxSeqLen = maxLength;
+        _rows!.SetFullCapacity(maxLength);
+        _generation++;
+        CudaKvGrowth.RecordGrowth();
+        return true;
+    }
+
     /// <summary>
     /// Copies rows <c>[0, rows)</c> of every layer from another <see cref="CudaKvCache"/> of the same geometry into this cache, device
     /// to device in F16 (the #1780 protected-entry seed on CUDA, issue #1594), and sets <see cref="CurrentLength"/> to
@@ -423,7 +543,7 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
     /// <returns>Whether the rows were copied.</returns>
     public bool TrySeedPrefixFrom(IKvCache source, int rows)
     {
-        if (source is not CudaKvCache src || ReferenceEquals(src, this)) return false;
+        if (source is not CudaKvCache src || ReferenceEquals(src, this) || _rows is not null || src._rows is not null) return false;
         if (rows <= 0 || rows > src._currentLength || rows > _maxSeqLen) return false;
         if (src._numLayers != _numLayers || !ReferenceEquals(src._context, _context)) return false;
         for (int i = 0; i < _numLayers; i++)
@@ -437,6 +557,7 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
             CudaDriverApi.cuMemcpyDtoD_v2(_values[i], src._values[i], bytes).ThrowOnError();
         }
         _currentLength = rows;
+        DotLLM.Core.Lora.LoraOwnership.Copy(src, this);   // the seeded rows carry the adapter that wrote them (#2359)
         return true;
     }
 
@@ -450,6 +571,7 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
     {
         if ((uint)layerIndex >= (uint)_numLayers)
             throw new ArgumentOutOfRangeException(nameof(layerIndex));
+        if (_rows is not null) throw new NotSupportedException("Host staging is not supported over compact sliding-window rows (#2414).");
         return _currentLength * Stride(layerIndex);
     }
 
@@ -458,6 +580,7 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
     {
         if ((uint)layerIndex >= (uint)_numLayers)
             throw new ArgumentOutOfRangeException(nameof(layerIndex));
+        if (_rows is not null) throw new NotSupportedException("Host staging is not supported over compact sliding-window rows (#2414).");
         int count = _currentLength * Stride(layerIndex);
         if (count == 0) return;
         if (keys.Length < count || values.Length < count)
@@ -487,6 +610,7 @@ public sealed class CudaKvCache : IKvCache, IPerLayerKvCache, IHostStagedKvCache
     {
         if ((uint)layerIndex >= (uint)_numLayers)
             throw new ArgumentOutOfRangeException(nameof(layerIndex));
+        if (_rows is not null) throw new NotSupportedException("Host staging is not supported over compact sliding-window rows (#2414).");
         if (length <= 0) return;
         if (length > _maxSeqLen)
             throw new ArgumentOutOfRangeException(nameof(length), $"length {length} exceeds cache MaxLength {_maxSeqLen}.");

@@ -1,0 +1,18 @@
+#version 450
+// F32 -> F16 rounding-mode probe, cooperative-matrix conversions (#2246): a 16x16 F32 accumulator tile converted to coopmat<float16_t> as an Accumulator-use matrix, then stored to an F16 buffer. One 64-thread workgroup (one gfx1151 wave) per 256 inputs. Test-only.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer BufIn   { float inF[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufAcc { float16_t outAcc[]; };   // coopmat<float16_t, Accumulator>(acc)
+
+void main() {
+    uint base = gl_WorkGroupID.x * 256u;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+    coopMatLoad(acc, inF, base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> h = coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc);
+    coopMatStore(h, outAcc, base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+}

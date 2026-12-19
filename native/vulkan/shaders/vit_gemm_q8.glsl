@@ -148,7 +148,7 @@ void main() {
         for (uint j = 0u; j < 4u; ++j) {
             uint o = t * pc.M + mb + j;
             if (EPI == 2u) yout[o] = fToAct(actToF(yout[o]) + lscale[mb + j] * v[j]);
-            else if (EPI == 5u) yh[o] = uint16_t(packHalf2x16(vec2(v[j], 0.0)) & 0xFFFFu);
+            else if (EPI == 5u) yh[o] = uint16_t(f16BitsRne(v[j]));
             else yout[o] = fToAct(v[j]);
         }
     }

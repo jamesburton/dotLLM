@@ -234,6 +234,22 @@ Facts below come from the vendor `modeling_ricursive.py` / `configuration_ricurs
   compares HF torch / llama.cpp CPU / dotLLM CPU (max |dlogit| 1.9e-5, KL 8.6e-12, top-1 100%; decode through the per-layer-strided KV cache
   matches too). `MiMoV2SyntheticGoldenTests` is the hermetic variant (C#-written GGUF vs llama.cpp golden logits, plus mutants).
 
+### Muse Glimmer 1.5 (`muse-glimmer`, Meta) - CPU (#2405), epic #2404
+
+- **Host**: the generic CPU `TransformerModel` (no new class). Oracle: llama.cpp `src/models/muse-glimmer.cpp` at 79513e8fb. Vulkan / CUDA refuse (`MuseGlimmerConfig.UnsupportedMessage`).
+- **Shape (30B INT4 Q4_K)**: 52 dense layers, hidden 6656, SwiGLU FFN 19968, vocab 202048, 32 Q / 2 KV heads, head_dim 128, untied output. Every layer pattern [SWA, SWA, SWA, global] (GGUF `muse-glimmer.attention.sliding_window_pattern`, one bool per layer), window 2048 (keys visible while distance < window).
+- **Position**: interleaved-pair RoPE (`RoPEType.Norm`), theta `rope.freq_base_swa` (else `rope.freq_base`, 500000) on the SWA layers only; global layers are **NoPE** (`NoRopeLayers`). No rope scaling.
+- **Semantics that differ from other hosts** (all taken from llama.cpp, none are in the HF config the same way):
+  - The embedding goes through an **unscaled, weightless RMSNorm** (no `sqrt(hidden)` scale).
+  - `attn_norm` / `ffn_norm` weights have the `+1` folded in by the converter. `qk_scale_factor` (3.87 in HF) is **folded into `attn_q_norm`** by the converter; `attn_k_norm` is identity; the kernel scale stays `1/sqrt(head_dim)`. There is no runtime constant to apply.
+  - **Gated attention**: `gate = sigmoid(attn_gate . attn_norm_out)` (6656 -> 4096, computed from the *normed layer input*, not the attention output), multiplied elementwise into the attention output before `attn_output`.
+  - **Sandwich norms** (`post_attention_norm`, `post_ffw_norm`) use a hard-coded epsilon **1e-8** (`MuseGlimmerConfig.PostNormEpsilon`), not `layer_norm_rms_epsilon` (1e-5). Applied before the residual add.
+  - **Head**: `logits = logit_scale * (output . h)` first, then `cap * tanh(x / cap)` with `final_logit_softcapping` 20. Scale-then-cap order matters.
+- **Tokenizer**: GPT-4o style BPE, `tokenizer.ggml.pre = inkling2` (not `llama4`); `Gpt4oPipeline`. BOS 200000 (`add_bos_token = true`). Ids identical to `llama-tokenize` on English, code, Chinese, emoji, digits and special-token prompts.
+- **Chat template**: Jinja with `reasoning_effort` (default `xhigh` = "Reasoning strength: 512"), `reasoning_effort_map`, deferred-tool namespaces. Needed two engine additions: the `sameas` test with an unparenthesised argument (`d is sameas false`) and the `unique` filter. Before them the template failed to parse and the CLI silently fell back to the plain transcript. Golden renders: `Fixtures/generate_muse_glimmer_render_cases.py`.
+- **Validation** (Strix, CPU, same text, llama.cpp `-ngl 0`): KL(llama.cpp || dotLLM) 2.12e-3 over 1530 scored positions at ctx 512 (top-1 98.2 %), 2.20e-3 over 4094 positions at ctx 4096 (top-1 97.9 %; exercises the 2048 window and NoPE). Recipe: `llama-perplexity --kl-divergence-base` + `dotllm perplexity --tokens-file ... --bos` with `DOTLLM_PPL_LOGITS_DUMP` and `DOTLLM_PPL_LOGITS_DUMP_SCORED_ONLY=1`, then `scripts/kld_compare.py --scored-only`.
+- **Unit tests**: `MuseGlimmerGgufTests` builds a synthetic GGUF and compares with an independent double-precision reference whose knobs (gate, rope on global, softcap before scale, window, embedding norm, post-norm eps) each have a distinguishing arm.
+
 ### Recursive Flint (`flint`) - CPU (#1158), tracker #1157
 - GGUF arch string: `flint` (llama.cpp `LLM_ARCH_FLINT`, `src/models/flint.cpp`, ggml-org/llama.cpp#30928); HF `FlintForCausalLM`
   (no transformers modeling code; references are llama.cpp, SGLang, vLLM, MLX `rec`). 39.8B total / ~2.5B active, 49 layers, hidden 2048.

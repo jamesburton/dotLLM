@@ -396,6 +396,9 @@ internal sealed class JinjaParser
                     {
                         string testName = (string)Current().Value!;
                         Advance();
+                        // Jinja2 tests with one argument may take it without parentheses: `x is sameas false` (Muse Glimmer's template).
+                        if (testName == "sameas")
+                            return new IsTestExpr(left, testName, negated, ParseAddition());
                         return new IsTestExpr(left, testName, negated);
                     }
 

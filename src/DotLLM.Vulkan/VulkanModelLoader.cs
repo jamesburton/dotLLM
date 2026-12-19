@@ -219,6 +219,9 @@ public static class VulkanModelLoader
             case Architecture.Ricursive:
                 throw new NotSupportedException(RicursiveConfig.UnsupportedMessage("Vulkan"));
 
+            // muse-glimmer (#2410) falls through to `default`: the generic VulkanTransformerModel runs its gated attention, unscaled embedding norm,
+            // 1e-8 post-norms, NoPE layers, compact sliding-window ring and the scale-then-cap head.
+
             case Architecture.Olala:
             {
                 // OVHcloud Olala (#1983): Mamba-3 MIMO + differential TPA + latent MoE; BF16 activations, F32 recurrent state, weights read in place.

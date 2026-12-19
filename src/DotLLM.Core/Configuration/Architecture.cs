@@ -571,5 +571,15 @@ public enum Architecture
     /// <c>inkling2_loop</c>) a layer range that runs three times with shared weights and rank-64 cross-pass controllers. Extra
     /// parameters live in <see cref="DotLLM.Core.Models.ModelConfig.Inkling2"/>. See <c>docs/INKLING2.md</c>.
     /// </summary>
-    Inkling2
+    Inkling2,
+
+    /// <summary>
+    /// Meta Muse Glimmer 1.5 (llama.cpp <c>muse-glimmer</c>): a dense 52-layer transformer with Gemma-style sandwich norms (four RMSNorms per
+    /// block), per-head Q/K RMS-norm, a separate elementwise sigmoid output gate (<c>attn_gate</c>, input = the normed block input) applied
+    /// before <c>o_proj</c>, a 3 sliding-window (NORM RoPE) : 1 global (NoPE) layer pattern, an unscaled RMS-norm of the token embeddings, and a
+    /// head that multiplies the logits by <c>logit_scale</c> and then soft-caps them. Extra parameters live in
+    /// <see cref="DotLLM.Core.Models.ModelConfig.MuseGlimmer"/>. CPU only (issue #2405); Vulkan and CUDA refuse with
+    /// <see cref="DotLLM.Core.Models.MuseGlimmerConfig.UnsupportedMessage"/>.
+    /// </summary>
+    MuseGlimmer
 }

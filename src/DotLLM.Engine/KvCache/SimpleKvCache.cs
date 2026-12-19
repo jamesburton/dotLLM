@@ -326,6 +326,7 @@ public sealed unsafe class SimpleKvCache : IKvCache, IPerLayerKvCache, IWindowed
             Buffer.MemoryCopy((void*)src._values[i], (void*)_values[i], bytes, bytes);
         }
         _currentLength = rows;
+        DotLLM.Core.Lora.LoraOwnership.Copy(src, this);   // the seeded rows carry the adapter that wrote them (#2359)
         return true;
     }
 

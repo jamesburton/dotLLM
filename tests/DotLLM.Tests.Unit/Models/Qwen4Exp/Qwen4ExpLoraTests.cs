@@ -553,29 +553,66 @@ public sealed unsafe class Qwen4ExpLoraTests : IDisposable
     /// naming them; the same layer's gated-residual / attention sites and another layer's MoE sites stay admissible. Every refusal is the typed <see cref="LoraNotSupportedException"/>.
     /// </summary>
     [Fact]
-    public void SharedAdmission_RefusesDora_AndOnlyTheMoeSitesOfAnEdge0Layer()
+    public void SharedAdmission_RefusesDora_AndAdmitsEveryMoeSiteOfAnEdge0Layer()
     {
         var (_, cfg) = Load("base.gguf");
-        static bool Edge0(int l) => l == 1;
         var (gIn, gOut) = Qwen4ExpLoraSites.Shape(cfg, "mlp.gate")!.Value;
         var (dIn, dOut) = Qwen4ExpLoraSites.Shape(cfg, "mlp_hyper_connection.input_mix_weight_down")!.Value;
         var router1 = OneSite(cfg, 1, "mlp.gate", gIn, gOut);
-        var ex = Assert.Throws<LoraNotSupportedException>(() => Qwen4ExpLoraContext.RequireAcceptable(router1, cfg, Edge0));
-        Assert.Contains("layer 1 'mlp.gate'", ex.Message);
-        Assert.Contains("Edge0", ex.Message);
-        int inter = cfg.Moe!.MoeIntermediateSize;
-        Assert.Contains("layer 1 'mlp.experts.2.down_proj'", Assert.Throws<LoraNotSupportedException>(() =>
-            Qwen4ExpLoraContext.RequireAcceptable(OneSite(cfg, 1, "mlp.experts.2.down_proj", inter, cfg.HiddenSize), cfg, Edge0)).Message);
-        // not over-refused: the Edge0 layer's mixer site, and the router of a non-Edge0 layer, are admitted; without a predicate the router on layer 1 is admitted too
-        Qwen4ExpLoraContext.RequireAcceptable(Adapter("ok", [new Site(1, "mlp_hyper_connection.input_mix_weight_down", dIn, dOut, new float[dOut * Rank], new float[Rank * dIn]),
-                                                             new Site(2, "mlp.gate", gIn, gOut, new float[gOut * Rank], new float[Rank * gIn])]), cfg, Edge0);
+        // #2260: every MoE site of an Edge0 layer is applied by every host, so admission has no per-layer refusal any more
         Qwen4ExpLoraContext.RequireAcceptable(router1, cfg);
+        Qwen4ExpLoraContext.RequireAcceptable(Adapter("ok", [new Site(1, "mlp_hyper_connection.input_mix_weight_down", dIn, dOut, new float[dOut * Rank], new float[Rank * dIn]),
+                                                             new Site(2, "mlp.gate", gIn, gOut, new float[gOut * Rank], new float[Rank * gIn])]), cfg);
         // DoRA is refused by the shared admission (before any site check)
         var dora = new LoraAdapter("dora", Rank, Alpha, ["mlp.gate"]);
         nint a = LoraAdapter.AllocAligned(gOut * Rank), b = LoraAdapter.AllocAligned(Rank * gIn), m = LoraAdapter.AllocAligned(gOut);
         dora.AddLayerWeights(2, "mlp.gate", new LoraLayerWeights(a, b, gIn, gOut, MagnitudeHandle: m));
         _d.Add(dora);
         Assert.Contains("DoRA", Assert.Throws<LoraNotSupportedException>(() => Qwen4ExpLoraContext.RequireAcceptable(dora, cfg)).Message);
+    }
+
+    /// <summary>
+    /// #2333 x #2260 (merge of #2384 and #2195): ONE adapter that carries Edge0 latent-MoE sites (router, routed experts at the latent width) AND the embedding / LM-head model sites is admitted whole
+    /// by a host that applies both. Neither refusal may come back: the Edge0 MoE sites (dev) and the model sites (this branch) are both applied, so a refusal of either is a fault.
+    /// Controls: the same adapter against a host that does not apply the model sites IS refused naming them (the model-site check is live), and the routed experts at the HIDDEN width
+    /// are refused on an Edge0 model (the latent-width check is live).
+    /// </summary>
+    [Fact]
+    public void SharedAdmission_AppliesEdge0MoeSites_AndModelSites_TogetherWithoutRefusing()
+    {
+        var (_, cfg) = Load("base.gguf");
+        const int latent = 16;
+        int hidden = cfg.HiddenSize, vocab = cfg.VocabSize, inter = cfg.Moe!.MoeIntermediateSize;
+        var (gIn, gOut) = Qwen4ExpLoraSites.Shape(cfg, "mlp.gate")!.Value;
+        var rng = new Random(77);
+        float[] R(int n) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2 - 1) * 0.1f; return a; }
+
+        LoraAdapter Build(string name, int expertWidth)
+        {
+            var ad = new LoraAdapter(name, Rank, Alpha, ["mlp.gate", "mlp.experts.3.gate_proj", "mlp.experts.5.down_proj", LoraAdapter.EmbedTokensSite, LoraAdapter.LmHeadSite]);
+            void Add(int layer, string proj, int inDim, int outDim)
+            {
+                nint a = LoraAdapter.AllocAligned(outDim * Rank), b = LoraAdapter.AllocAligned(Rank * inDim);
+                R(outDim * Rank).AsSpan().CopyTo(new Span<float>((void*)a, outDim * Rank));
+                R(Rank * inDim).AsSpan().CopyTo(new Span<float>((void*)b, Rank * inDim));
+                ad.AddLayerWeights(layer, proj, new LoraLayerWeights(a, b, inDim, outDim));
+            }
+            Add(1, "mlp.gate", gIn, gOut);
+            Add(1, "mlp.experts.3.gate_proj", expertWidth, inter);
+            Add(2, "mlp.experts.5.down_proj", inter, expertWidth);
+            Add(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite, vocab, hidden);
+            Add(LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite, hidden, vocab);
+            _d.Add(ad);
+            return ad;
+        }
+
+        var both = Build("edge0+model", latent);
+        Qwen4ExpLoraContext.RequireAcceptable(both, cfg, "test-host", latent, ModelSiteSupport.Both);   // must not throw
+
+        var noModelSites = Assert.Throws<LoraNotSupportedException>(() => Qwen4ExpLoraContext.RequireAcceptable(both, cfg, "test-host", latent));
+        Assert.Contains("embed_tokens", noModelSites.Message);
+        var hiddenWidth = Build("edge0-hidden-width", hidden);
+        Assert.Throws<LoraNotSupportedException>(() => Qwen4ExpLoraContext.RequireAcceptable(hiddenWidth, cfg, "test-host", latent, ModelSiteSupport.Both));
     }
 
     /// <summary>
