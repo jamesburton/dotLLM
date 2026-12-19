@@ -66,7 +66,7 @@ public static class RequestConverter
             result[i] = new ToolDefinition(
                 d.Function.Name,
                 d.Function.Description ?? "",
-                d.Function.Parameters?.GetRawText() ?? "{}");
+                d.Function.Parameters?.GetRawText() ?? "{}") { Strict = d.Function.Strict };
         }
         return result;
     }
