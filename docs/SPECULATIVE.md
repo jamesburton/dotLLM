@@ -2223,3 +2223,20 @@ Output identity (greedy, vs the non-speculative arm of the same adapter state): 
 
 MTP under a LoRA adapter works on the qwen35moe CPU and Vulkan hosts (the CUDA qwen35moe path has no MTP head). The adapter-applied trunk runs and the base head only proposes. On Vulkan the row-snapshot verify forward carries the adapter (`SupportsVerifyFastPathsWithAdapter`), so a rejection restores a row instead of replaying: proven by counters (0 replays, 15-16 snapshot restores vs 15-16 replays in the reference arm, identical text) with a drop-the-adapter mutant that diverges. The CPU host has no row-snapshot forward and rolls back by checkpoint + adapter replay; this host has no device argmax or Gumbel verify. No real qwen35moe model with a head exists locally, so there is no real-model A/B.
 
+### Greedy identity on the real Qwen4-35B-A3B, six prompts (#2290)
+
+`dotllm run ... -d vulkan -t 0 -n 128 --json` with `DOTLLM_DETERMINISTIC=1`, UD-Q4_K_M + Q8_0 head, default tq8 KV. MTP, MTP + SAM and forced drafting always give the same text as each other; plain decode differs from MTP on 5 of 6 prompts (code, prose, German, Chinese, JSON schema), the repetitive prompt is identical in every arm. The decisive check is `Qwen4ExpRowProbe vrows` (`DOTLLM_DEVICE_GREEDY_VERIFY=0`, `DOTLLM_PROBE_TQ=8` for the tq8 KV): `MtpSpeculativeDecoder.VerifyObserver` (null in production) hands over the exact verify-row logits of the round, which are compared with a 1-row decode of the same context.
+
+| case (KV) | gen. idx of first difference | 1-row top-2 gap | verify-row top-2 gap | max abs logit delta, top-20 / vocabulary |
+|---|---|---|---|---|
+| code (f16) | 65 | +0.080 | -0.044 | 0.57 / 0.81 |
+| prose (f16) | 21 | +0.059 | -0.078 | 0.63 / 0.78 |
+| German (f16) | 23 | +0.159 | -0.398 | 0.70 / 1.09 |
+| Chinese (f16) | 19 | +0.501 | -0.150 | 1.26 / 1.67 |
+| Chinese (tq8) | 16 | +1.100 | -0.096 | 1.33 / 2.85 |
+| JSON schema (tq8) | 34 | +0.352 | -0.394 | 1.04 / 1.22 |
+
+Every divergence is a top-2 whose gap the verify forward's logits move by more than the gap (the verify row's top-1 is the MTP token each time). The shift, 0.6-1.3 on the top-20 (tails to 2.9 over the vocabulary), matches the #909 measurement (mean max 0.54-0.63, tails to 1.6).
+`layerdiv` (default config, UD-Q4_K_M, prompts 0/1/3, 3 verify rows vs 1-row on identical state): a 1-row verify forward through `ForwardWithRecurrentSnapshots` is bit-identical to plain decode in all 40 layers, a 2-row one differs from layer 0 on (relative 2e-3..2.7e-2 at the largest residual element) and the absolute difference then stays flat through layers 0-7 (no later jump). So the row-count dependence enters at the first layer; with `DOTLLM_VK_Q4E_MOE_FUSED=0 DOTLLM_VK_Q4E_COMBINE_FUSED=0` layer 0 is still 1.9e-3..2.6e-2, not the 1.9e-7 the #909 write-up recorded, so the fused single-token MoE chain is no longer the (only) first-order source at layer 0 on current dev; which op it is has not been isolated (the host has no sub-layer taps).
+
+**Forced drafting never engages on a real BPE vocabulary.** `--json` now reports `speculative_sources` (forced / suffix rounds, drafted, accepted) and the `run` panel prints the same line. On the JSON-schema prompt and on a GBNF grammar made of literal text, `DOTLLM_SPEC_FORCED=1` gave 0 forced rounds: the mask never has exactly one legal token because every prefix of a literal is also a token (the documented 0.0% of single-legal-token states). Forced drafting needs a canonical-tokenisation rule to fire on such vocabularies.

@@ -1364,6 +1364,13 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                         SpeculativeDraftTokens = timings.SpeculativeDraftTokens,
                         SpeculativeAcceptedTokens = timings.SpeculativeAcceptedTokens,
                         SpeculativeAcceptanceRate = timings.SpeculativeAcceptanceRate,
+                        SpeculativeSources = generator.LastDraftPlanner is { } sp
+                            ? new RunDraftSourcesDto
+                            {
+                                ForcedRounds = sp.ForcedRounds, ForcedDrafted = sp.ForcedDrafted, ForcedAccepted = sp.ForcedAccepted,
+                                SuffixRounds = sp.SuffixRounds, SuffixDrafted = sp.SuffixDrafted, SuffixAccepted = sp.SuffixAccepted,
+                            }
+                            : null,
                     },
                     Memory = new RunMemoryDto
                     {
@@ -1431,6 +1438,9 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                     bodyLines.Add(new Markup("  [yellow]hint:[/] [dim]the model emitted its end-of-turn token immediately. `run` is raw completion with no chat template; " +
                         "instruction-tuned models (Gemma, Llama-Instruct, Qwen-Instruct...) do this on a bare question (llama.cpp does too). " +
                         "Use `dotllm chat`, `dotllm serve`, or `--tools` (which applies the chat template).[/]"));
+
+                if (generator.LastDraftPlanner is { } srcPlanner)   // #2290: which draft source proposed what (the rest of the speculative totals is the MTP head)
+                    bodyLines.Add(new Markup($"  [dim]{Markup.Escape(srcPlanner.Describe())}[/]"));
 
                 var backendBits = $"sampler: {samplerPath}";
                 if (decodeGraph is not null)
