@@ -80,10 +80,20 @@ public static class LoraAdmission
         if (VisionLoraSites.IsVisionOnly(adapter))
         {
             // Nothing for the text graph to apply (the engine runs it without the adapter): any image-input model serves it, applying text adapters or not.
-            if (model is DotLLM.Core.Vision.IImageInputModel) return;
+            // The INSTANCE must take images as configured (EnsureImagesSupported), not just implement the interface: a generic dense host implements it for every architecture,
+            // and an adapter admitted there would silently do nothing (#2439 review).
             var (vi, vs, _) = adapter.EnumerateVisionWeights()[0];
-            throw new LoraNotSupportedException(
-                $"LoRA adapter '{adapter.Name}' targets the vision tower / projector ({VisionLoraSites.TensorName(vi, vs)}, ...) but {model.GetType().Name} takes no image input.");
+            string site = VisionLoraSites.TensorName(vi, vs);
+            if (model is not DotLLM.Core.Vision.IImageInputModel imageModel)
+                throw new LoraNotSupportedException(
+                    $"LoRA adapter '{adapter.Name}' targets the vision tower / projector ({site}, ...) but {model.GetType().Name} takes no image input.");
+            try { imageModel.EnsureImagesSupported(); }
+            catch (NotSupportedException ex)
+            {
+                throw new LoraNotSupportedException(
+                    $"LoRA adapter '{adapter.Name}' targets the vision tower / projector ({site}, ...) but this {model.GetType().Name} cannot take image input as configured: {ex.Message}");
+            }
+            return;
         }
         if (!model.SupportsRuntimeLora) throw new LoraNotSupportedException(model.GetType());
         LoraQkRowOrders.RequireMatches(model.Config, adapter);   // q/k rows in the base's order, or the delta lands on the wrong rows (#2200)
