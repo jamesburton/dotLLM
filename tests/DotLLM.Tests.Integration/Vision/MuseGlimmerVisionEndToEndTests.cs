@@ -169,8 +169,10 @@ public sealed class MuseGlimmerVisionEndToEndTests : IClassFixture<GlimmerTextFi
         _out.WriteLine("oracle: " + string.Join(' ', o.Gen));
         // The tower amplifies one-LSB input noise to 4e-2..1.7e-1 at the projector output (MuseGlimmerVisionParityTests.Report_OneLsbSensitivity), so a teacher-forced step can flip
         // on a near-tie: measured 0 / 1 / 2 of 40 mismatches (first-position KL 3e-7 / 2e-7 / 8e-7). The sharp text-side gate is the oracle-embeddings arm below (0 mismatches).
+        // Gate of the shipping arm: KL < 5e-6 (measured max 1.0e-6) kills the bypass-norm mutant (2.2e-5) but NOT the missing-boundary one (3.5e-6): that one, and a bypass, are killed by the
+        // required oracle-embeddings gate (OracleEmbeddings_TextSide_Matches: KL < 1e-6 and 0 mismatches), which has no encoder noise in it.
         Assert.True(r.SameTop, "first generated token differs");
-        Assert.True(r.Kl < 1e-5, $"first-position KL {r.Kl:E2}");
+        Assert.True(r.Kl < 5e-6, $"first-position KL {r.Kl:E2}");
         Assert.True(r.Mismatch <= 3, $"{r.Mismatch} greedy mismatches (first at {r.FirstMismatch})");
     }
 
@@ -191,16 +193,19 @@ public sealed class MuseGlimmerVisionEndToEndTests : IClassFixture<GlimmerTextFi
     [SkippableTheory]
     [InlineData("text896x504", "text896x504")]
     [InlineData("shapes640x480", "shapes640x480")]
-    public void OracleEmbeddings_TextSide_Matches(string caseName, string imageName)
+    
+public void OracleEmbeddings_TextSide_Matches(string caseName, string imageName)
     {
         var o = Load(caseName, imageName);
         using var shape = Encode(o.Image);
         using var emb = OracleEmbeddings(o, shape);
         var r = Run(o, emb);
         _out.WriteLine($"{caseName} [oracle embeddings]: first-position KL {r.Kl:E2} top1 {r.SameTop}; greedy mismatches {r.Mismatch}/{o.Gen.Length}");
-        Assert.True(r.SameTop);
-        Assert.Equal(0, r.Mismatch);
+        Assert.True(OracleGate(r), $"KL {r.Kl:E2}, top1 {r.SameTop}, mismatches {r.Mismatch}");
     }
+
+    /// <summary>The required text-side gate: llama.cpp's own embeddings must reproduce its first-position distribution (KL &lt; 1e-6; measured 6e-8..1.1e-7) and its greedy text exactly.</summary>
+    internal static bool OracleGate(Result r) => r.SameTop && r.Kl < 1e-6 && r.Mismatch == 0;
 
     /// <summary>A prompt past the 2048-position SWA window (image rows then fall out of the local layers' ring but stay visible to the global NoPE layers) and prefilled in uneven chunks.</summary>
     [SkippableTheory]
@@ -230,6 +235,7 @@ public sealed class MuseGlimmerVisionEndToEndTests : IClassFixture<GlimmerTextFi
         var good = Run(o, emb);
         var bad = Run(o, emb, boundaries: mutant != "noBoundaries", bypassNorm: mutant == "bypassNorm");
         _out.WriteLine($"{mutant}: KL {bad.Kl:E2} (correct {good.Kl:E2}), top1 {bad.SameTop}, greedy mismatches {bad.Mismatch}/{o.Gen.Length}");
-        Assert.True(bad.Kl > 20 * Math.Max(good.Kl, 1e-5) || !bad.SameTop || bad.Mismatch > 0, $"mutant {mutant} was not detected");
+        Assert.True(OracleGate(good), "the correct implementation fails the oracle-embeddings gate");
+        Assert.False(OracleGate(bad), $"mutant {mutant} passed the oracle-embeddings gate");
     }
 }
