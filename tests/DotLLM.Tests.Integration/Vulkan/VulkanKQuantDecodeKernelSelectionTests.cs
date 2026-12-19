@@ -26,10 +26,11 @@ public sealed class VulkanKQuantDecodeKernelSelectionTests(Q4KModelFixture fixtu
     public void Policy_Table(uint vendor, string? env, bool expected) =>
         Assert.Equal(expected, VulkanTransformerModel.ResolveKQuantMmvq(vendor, env));
 
-    /// <summary>#2425: Q4_K alone returns to MMVQ on AMD, and only through the 16-weights-per-lane shader; Q5_K/Q6_K keep the #801 policy above.</summary>
+    /// <summary>#2425: on AMD the 16-weights-per-lane shader is an opt-in for Q4_K only; the default and Q5_K/Q6_K keep the #801 policy above.</summary>
     [Theory]
-    [InlineData(0x1002u, null, null, true)]     // AMD default: k16 MMVQ
-    [InlineData(0x1002u, null, "0", false)]     // k16 off: back to the F32-in GEMV, never the slow 8-per-lane MMVQ
+    [InlineData(0x1002u, null, null, false)]    // AMD default: F32-in GEMV (#801)
+    [InlineData(0x1002u, null, "1", true)]      // opt-in
+    [InlineData(0x1002u, null, "0", false)]
     [InlineData(0x1002u, "0", null, false)]     // K-quant MMVQ off wins
     [InlineData(0x1002u, "0", "1", false)]
     [InlineData(0x1002u, "1", "0", true)]       // forced on with the 8-per-lane shader (A/B arm)

@@ -99,7 +99,7 @@ public sealed class MuseGlimmerVulkanPerfPathTests : IDisposable
             _output.WriteLine($"logit range {range:F4}, max |F16 - F32| {maxAbs:E3} ({maxAbs / range:E3} of range)");
             Assert.True(range > 0.5, $"logit range {range} too small for the comparison to mean anything");
             Assert.True(maxAbs > 0, "F16 and F32 paths are bit-identical: the F16-activation path did not change the arithmetic (did it run?)");
-            Assert.True(maxAbs < 0.02 * range, $"F16-activation down differs from the F32 path by {maxAbs:E3} ({maxAbs / range:P2} of the logit range)");
+            Assert.True(maxAbs < 1e-5 * range, $"F16-activation down differs from the F32 path by {maxAbs:E3} ({maxAbs / range:P2} of the logit range)");
         }
     }
 

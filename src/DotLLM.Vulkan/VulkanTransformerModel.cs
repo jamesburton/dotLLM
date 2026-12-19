@@ -3614,9 +3614,9 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         ResolveKQuantMmvq(device.VendorId, Environment.GetEnvironmentVariable(KQuantMmvqEnvVar));
 
     /// <summary>
-    /// Whether Q4_K decode takes its dp4a MMVQ kernel. As <see cref="UseKQuantMmvq"/>, except that on AMD the 16-weights-per-lane shader
-    /// (#2425, <see cref="MatMulQ4KMmvqKernel.SixteenPerLaneEnvVar"/>) beats the F32-in GEMV that beat the 8-per-lane one (#801), so
-    /// Q4_K is wired there whenever that shader is selected. <c>DOTLLM_VULKAN_KQUANT_MMVQ=0</c> still turns it off.
+    /// Whether Q4_K decode takes its dp4a MMVQ kernel: <see cref="UseKQuantMmvq"/>, or on AMD the opt-in 16-weights-per-lane shader
+    /// (#2425, <see cref="MatMulQ4KMmvqKernel.SixteenPerLaneEnvVar"/> = 1). The AMD default stays the F32-in GEMV (#801) until the new
+    /// shader is measured on more than one model. <c>DOTLLM_VULKAN_KQUANT_MMVQ=0</c> turns both off.
     /// </summary>
     internal static bool UseQ4KMmvq(VulkanDevice device) =>
         ResolveQ4KMmvq(device.VendorId, Environment.GetEnvironmentVariable(KQuantMmvqEnvVar),
@@ -3626,7 +3626,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     internal static bool ResolveQ4KMmvq(uint vendorId, string? kQuantMmvqEnv, string? k16Env) =>
         kQuantMmvqEnv != "0"
         && (ResolveKQuantMmvq(vendorId, kQuantMmvqEnv)
-            || vendorId == AmdVendorId && MatMulQ4KMmvqKernel.ResolveSixteenPerLane(vendorId, k16Env));
+            || MatMulQ4KMmvqKernel.ResolveSixteenPerLane(k16Env));
 
     /// <summary>Pure form of <see cref="UseKQuantMmvq"/> (vendor id + raw env value) so the policy table is testable without a device.</summary>
     internal static bool ResolveKQuantMmvq(uint vendorId, string? envValue) =>
