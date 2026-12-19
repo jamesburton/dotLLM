@@ -197,7 +197,8 @@ public sealed class MuseGlimmerVisionParityTests
 
     /// <summary>
     /// Prove the gate can fail: every wrong implementation (one deliberate mutation of the encoder or the preprocessing) must trip at least one checkpoint gate. The first tripped
-    /// checkpoint is reported, which shows the gate localises the fault.
+    /// checkpoint is reported, which shows the gate localises the fault. <c>GeluTanh</c> is NOT here: it survives (its effect is below the tower's activation noise); it is killed
+    /// at op level by <c>MuseGlimmerGeluTests</c>. <c>NoPostLn</c> is caught by the encoder's own F16-range guard.
     /// </summary>
     [SkippableTheory]
     [InlineData(MuseGlimmerVisionMutant.NoWindows)]
@@ -209,12 +210,17 @@ public sealed class MuseGlimmerVisionParityTests
     [InlineData(MuseGlimmerVisionMutant.MissingSecondGelu)]
     [InlineData(MuseGlimmerVisionMutant.NoPostLn)]
     [InlineData(MuseGlimmerVisionMutant.RopeNeox)]
-    [InlineData(MuseGlimmerVisionMutant.GeluTanh)]
     public void Mutant_IsDetected(MuseGlimmerVisionMutant mutant)
     {
         var mmproj = GlimmerVisionFixtures.ResolveMmproj();
         var o = GlimmerVisionFixtures.LoadOracle("shapes640x480");
-        var (trace, emb, _) = Run(mmproj, o, mutant); emb.Dispose();
+        Dictionary<string, float[]> trace;
+        try { var (t, emb, _) = Run(mmproj, o, mutant); emb.Dispose(); trace = t; }
+        catch (InvalidOperationException ex) when (ex.Message.Contains("F16 range"))
+        {
+            _out.WriteLine($"{mutant}: refused by the encoder's F16 overflow guard ({ex.Message})");   // detected: the encoder itself rejects the output
+            return;
+        }
         var bad = Violations(trace, o);
         _out.WriteLine($"{mutant}: {bad.Count} checkpoint(s) over gate; first: {(bad.Count > 0 ? bad[0] : "none")}");
         Assert.True(bad.Count > 0, $"mutant {mutant} passed every parity gate");
