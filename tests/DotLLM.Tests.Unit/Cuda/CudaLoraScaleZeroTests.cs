@@ -12,9 +12,10 @@ using Architecture = DotLLM.Core.Configuration.Architecture;
 namespace DotLLM.Tests.Unit.Cuda;
 
 /// <summary>
-/// #2422: on the dense CUDA host a LoRA site at scale 0 never reads its factors, on every delta route: the fused kernel (rows at most 64), and the cuBLAS GEMM (prefill) and GEMV
-/// (decode) routes, which used to multiply by alpha 0 (0 * NaN = NaN, -0 becomes +0). The sites carry NaN factors; the output must be bit-identical to the adapter that omits them.
-/// A scale-1 control with the same NaN factors must go non-finite, so the poison is observable on each route.
+/// #2422: on the dense CUDA host a LoRA site at scale 0 never reads its factors, on the fused delta route (at most 64 rows) and on the cuBLAS GEMM / GEMV routes. Sites carry NaN
+/// factors; the output must be bit-identical to the adapter that omits them, and a scale-1 control with the same NaN must go non-finite. Mutants (measured, Strix ZLUDA): removing
+/// the fused-route guard fails the fused arm; removing the cuBLAS-route guard does NOT fail the cuBLAS arm, because BLAS alpha = 0 is a quick return that never reads A or x (so the
+/// guard there only saves two launches; it is not a leak fix), which is why this arm is a regression guard for the route, not proof of the guard.
 /// </summary>
 [Trait("Category", "GPU")]
 [Collection(CudaCollection.Name)]
