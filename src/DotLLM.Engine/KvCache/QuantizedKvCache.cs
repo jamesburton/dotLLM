@@ -106,6 +106,9 @@ public sealed unsafe class QuantizedKvCache : IQuantizedKvCache, IPerLayerKvCach
         : this(KvGeometry.Uniform(numLayers, numKvHeads, headDim), maxSeqLen,
                keyDType, valueDType, windowSize)
     {
+        // Attention dequantizes one head (headDim elements) at a time, so a block must not straddle heads (#2428).
+        if (headDim % BlockSize != 0 && (keyDType is KvCacheDType.Q8_0 or KvCacheDType.Q4_0 || valueDType is KvCacheDType.Q8_0 or KvCacheDType.Q4_0))
+            throw new ArgumentException($"headDim ({headDim}) must be a multiple of {BlockSize} for a Q8_0/Q4_0 KV cache: attention reads one head at a time.", nameof(headDim));
     }
 
     /// <summary>

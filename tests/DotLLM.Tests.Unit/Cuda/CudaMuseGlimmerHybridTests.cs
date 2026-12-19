@@ -252,3 +252,39 @@ public sealed class CudaMuseGlimmerHybridRingGateTests
         Assert.False(HybridTransformerModel.CanCompactMuseWindows(true, false, 128));
     }
 }
+
+public sealed class QuantizedKvHeadDimGuardTests
+{
+    private static unsafe void CallAttention(int headDim, KvCacheDType dt)
+    {
+        var cache = new DotLLM.Engine.KvCache.QuantizedKvCache(KvGeometry.Uniform(1, 2, headDim), 8, dt, dt, windowSize: 0);
+        int qd = 2 * headDim;
+        var q = new float[qd]; var o = new float[qd];
+        fixed (float* qp = q) fixed (float* op = o)
+            DotLLM.Cpu.Kernels.Attention.Execute(qp, cache, 0, op, 1, 1, 2, 2, headDim, 0, null);
+    }
+
+    [Theory]
+    [InlineData(16, KvCacheDType.Q8_0)]
+    [InlineData(16, KvCacheDType.Q4_0)]
+    [InlineData(48, KvCacheDType.Q8_0)]
+    public void StraddlingHeadDim_IsRejectedOnTheCallingThread(int headDim, KvCacheDType dt)
+    {
+        var ex = Assert.Throws<ArgumentException>(() => CallAttention(headDim, dt));
+        Assert.Contains("multiple of 32", ex.Message);
+        Assert.Contains("head_dim", ex.Message);
+    }
+
+    [Fact]
+    public void Mutant_GuardSkipped_NoHeadDimMessage()
+    {
+        DotLLM.Cpu.Kernels.Attention.TestSkipHeadDimGuardForTests(true);
+        try
+        {
+            // The scalar cache constructor already refuses it; the attention guard is the second line for geometry-built caches.
+            var ex = Record.Exception(() => CallAttention(16, KvCacheDType.Q8_0));
+            Assert.True(ex is null || !ex.Message.Contains("head_dim"), "the mutant must not produce the guard's message");
+        }
+        finally { DotLLM.Cpu.Kernels.Attention.TestSkipHeadDimGuardForTests(false); }
+    }
+}

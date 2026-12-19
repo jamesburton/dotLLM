@@ -22,6 +22,24 @@ public static class Attention
     internal static bool TestIgnoreRowBase;
     internal static void TestIgnoreRowBaseForTests(bool on) => TestIgnoreRowBase = on;
 
+    /// <summary>Test-only mutant (#2428): skips the head-dim guard of <see cref="ExecuteQuantizedCore"/>.</summary>
+    internal static bool TestSkipHeadDimGuard;
+    internal static void TestSkipHeadDimGuardForTests(bool on) => TestSkipHeadDimGuard = on;
+
+    /// <summary>
+    /// A Q8_0 / Q4_0 KV cache is read one head at a time (<c>headDim</c> elements), so a head must be a whole number of 32-element blocks.
+    /// A cache whose row is a multiple of 32 but whose head is not (2 heads x 16) passes the cache constructor and would otherwise fail on a
+    /// worker thread, which kills the process. Throws on the calling thread instead.
+    /// </summary>
+    private static void RejectStraddlingQuantizedHead(IQuantizedKvCache kvCache, int headDim)
+    {
+        if (TestSkipHeadDimGuard || headDim % 32 == 0) return;
+        if (kvCache.KeyDType is KvCacheDType.Q8_0 or KvCacheDType.Q4_0 || kvCache.ValueDType is KvCacheDType.Q8_0 or KvCacheDType.Q4_0)
+            throw new ArgumentException(
+                $"A {kvCache.KeyDType}/{kvCache.ValueDType} KV cache needs head_dim to be a multiple of 32 (got {headDim}): attention dequantizes one head at a time and a " +
+                "quantization block must not straddle two heads. Use an F32/F16 KV cache for this model.", nameof(kvCache));
+    }
+
     /// <summary>Stackalloc threshold in bytes. Above this, use ArrayPool.</summary>
     private const int StackAllocThreshold = 8192;
 
@@ -1810,6 +1828,7 @@ public static class Attention
                                        int? slidingWindowSize, float softCap, float[]? sinks)
     {
         ValidateHeads(numHeads, numKvHeads, headDim);
+        RejectStraddlingQuantizedHead(kvCache, headDim);
 
         int kvStride = numKvHeads * headDim;
 
