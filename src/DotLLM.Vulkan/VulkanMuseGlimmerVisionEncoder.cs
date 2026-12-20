@@ -326,8 +326,9 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
 
     private void Gemm(Mat w, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int rows, uint epi, VulkanDevice.Buffer? bias, bool barrier = true)
     {
-        int tile = _coopmat ? 128 : 64;
-        Run(Kernel(_coopmat ? "gvit_gemm_cm" : "gvit_gemm", 5, 3, epi, w.Wt), [(uint)w.Out, (uint)w.In, (uint)rows], (uint)((w.Out + tile - 1) / tile), (uint)((rows + tile - 1) / tile), 1, barrier,
+        bool cm = _coopmat && _act == Inkling2ActFormat.F16;   // the cooperative-matrix tile stages its inputs in F16: the BF16 arm exists for its range, so it takes the F32-staged scalar tile
+        int tile = cm ? 128 : 64;
+        Run(Kernel(cm ? "gvit_gemm_cm" : "gvit_gemm", 5, 3, epi, w.Wt), [(uint)w.Out, (uint)w.In, (uint)rows], (uint)((w.Out + tile - 1) / tile), (uint)((rows + tile - 1) / tile), 1, barrier,
             w.Buf, x, y, bias ?? _dummy, epi == EpiRope ? _rope : _dummy);
     }
 

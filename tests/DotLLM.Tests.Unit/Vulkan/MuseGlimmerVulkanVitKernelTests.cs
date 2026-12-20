@@ -171,7 +171,6 @@ public sealed class MuseGlimmerVulkanVitKernelTests : IDisposable
     [InlineData(false, true)]
     [InlineData(true, true)]
     [InlineData(false, false)]
-    [InlineData(true, false)]
     public void Gemm_MatchesDoubleReference(bool coopmat, bool f16)
     {
         if (coopmat) Skip.IfNot(F16GemmCoopmatVariant.Blocked128x128x4.IsSupportedOn(Dev, Inkling2VulkanTests.SpvDir()), "no 64-lane cooperative-matrix device");
