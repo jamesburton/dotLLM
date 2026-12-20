@@ -546,8 +546,10 @@ public sealed class Inkling2VisionPlumbingTests
     }
 
     /// <summary>#2447: the CPU-prefill / device-decode strategy takes token ids only, so an image request must not go through it (it would answer from the placeholder rows).</summary>
-    [Fact]
-    public void ImageRequest_SkipsTheHybridPrefillStrategy_WhileATextRequestUsesIt()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ImageRequest_SkipsTheHybridPrefillStrategy_WhileATextRequestUsesIt(bool streaming)
     {
         var model = new RowCountingImageModel();
         var prefill = new RowCountingImageModel();
@@ -555,12 +557,17 @@ public sealed class Inkling2VisionPlumbingTests
         var strategy = new DotLLM.Engine.Strategies.HybridPrefillDecodeStrategy(prefill, model, (src, dst) => { handoffs++; throw new InvalidOperationException("handoff reached"); }, crossoverTokens: 256);
         var gen = new TextGenerator(model, new WordTokenizer(), kvCacheFactory: (cfg, size) => new SimpleKvCache(KvGeometry.FromConfig(cfg, false), size), hybridStrategy: strategy);
         using var emb = new ImageEmbeddings(2, 1, 8, "img");
-        gen.Generate("3 9 4", new InferenceOptions { MaxTokens = 2, Temperature = 0, Images = [emb], ImagePlaceholderTokenId = 9 });
+        async Task Run(string prompt, InferenceOptions o)
+        {
+            if (streaming) await foreach (var _ in gen.GenerateStreamingTokensAsync(prompt, o)) { }
+            else gen.Generate(prompt, o);
+        }
+        await Run("3 9 4", new InferenceOptions { MaxTokens = 2, Temperature = 0, Images = [emb], ImagePlaceholderTokenId = 9 });
         Assert.Equal(1, model.ImageCalls);
         Assert.Equal(0, prefill.PlainCalls);
         Assert.Equal(0, handoffs);
 
-        var ex = Record.Exception(() => gen.Generate("3 4", new InferenceOptions { MaxTokens = 2, Temperature = 0 }));   // control: the strategy is live for text
+        var ex = await Record.ExceptionAsync(() => Run("3 4", new InferenceOptions { MaxTokens = 2, Temperature = 0 }));   // control: the strategy is live for text
         Assert.Equal("handoff reached", ex?.Message);
         Assert.Equal(1, prefill.PlainCalls);
     }
