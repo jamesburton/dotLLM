@@ -51,7 +51,7 @@ public sealed unsafe partial class NemotronHTransformerModel
     public bool SupportsDoraLora => true;   // #2375: every adapted site, routed experts and the two model sites included
 
     private DoraScaleCache? _doraCache;
-    private DoraScaleCache Dora => _doraCache ??= CreateDoraCache();
+    private DoraScaleCache Dora => LazyInitializer.EnsureInitialized(ref _doraCache, CreateDoraCache)!;   // one cache even for concurrent first admissions
 
     private DoraScaleCache CreateDoraCache()
     {
