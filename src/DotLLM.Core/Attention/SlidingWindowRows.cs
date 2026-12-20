@@ -177,6 +177,24 @@ public sealed class SlidingWindowRows
     /// <returns>The row bound.</returns>
     public int MaxKeptRows(int layer) => _window[layer] > 0 ? _window[layer] - 1 + Margin + _baseAlignment - 1 : 0;
 
+    /// <summary>
+    /// The most rows one append may carry before any ring has to GROW (#2440): a ring keeps at most <c>W - 1 + Margin</c> rows through a compaction, so an
+    /// append of up to that many rows always fits the default capacity <c>2 * (W - 1 + Margin)</c>, whatever the base alignment adds. The smallest over the
+    /// windowed slots; 0 when no slot is windowed. A host that chunks its prefill at this size never regrows a ring.
+    /// </summary>
+    /// <param name="geometry">Per-slot geometry.</param>
+    /// <returns>Rows, or 0.</returns>
+    public static int MaxAppendWithoutGrowth(KvGeometry geometry)
+    {
+        int rows = 0;
+        for (int i = 0; i < geometry.LayerCount; i++)
+        {
+            int w = geometry.SlidingWindowOf(i);
+            if (w > 0) rows = rows == 0 ? w - 1 + Margin : Math.Min(rows, w - 1 + Margin);
+        }
+        return rows;
+    }
+
     /// <summary>Moves every base back to 0; valid only when the cache is empty.</summary>
     public void Reset() => Array.Clear(_base);
 
