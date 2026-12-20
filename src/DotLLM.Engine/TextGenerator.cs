@@ -666,6 +666,7 @@ public sealed partial class TextGenerator
             _model.TrySetAllRowLogitsLimit(Math.Max(_mtpCandidates, HybridWindow) + 1);
         bool useHybrid = _hybridStrategy is not null
             && _hybridStrategy.ShouldRunHybrid(promptLen)
+            && _requestImages is null   // #2447: the split prefill takes token ids only, so it would answer from the placeholder rows
             && cachedTokenCount == 0
             && _draftModel is null
             && !useMtp;
@@ -1336,6 +1337,7 @@ public sealed partial class TextGenerator
             _model.TrySetAllRowLogitsLimit(Math.Max(_mtpCandidates, HybridWindow) + 1);
         bool useHybrid = _hybridStrategy is not null
             && _hybridStrategy.ShouldRunHybrid(promptLen)
+            && _requestImages is null   // #2447: the split prefill takes token ids only, so it would answer from the placeholder rows
             && cachedTokenCount == 0
             && _draftModel is null
             && !useMtp;
@@ -2218,7 +2220,9 @@ public sealed partial class TextGenerator
     // Where rollback or an adapter-carrying verify cannot be honoured (SpeculationSupport.RequestBlocker), decode plain: said once per distinct reason (#2030, #2143).
     private bool SpeculationBlocked(string source, Core.Attention.IKvCache kvCache, ILoraAdapter? adapter)
     {
-        if (SpeculationSupport.RequestBlocker(_model, kvCache, adapter is not null) is not { } reason)
+        // An image request decodes plain (#2447), as it does for MTP: a draft model would prefill the placeholder ids, and an n-gram index would be built over them.
+        string? reason = _requestImages is not null ? "the request carries image input" : SpeculationSupport.RequestBlocker(_model, kvCache, adapter is not null);
+        if (reason is null)
             return false;
         if (_reportedSpeculationBlockers.TryAdd($"{source}: {reason}", true))
             Console.Error.WriteLine($"[spec] {source} ignored: {reason}; decoding without speculation.");
