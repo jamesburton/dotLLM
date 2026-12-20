@@ -39,6 +39,7 @@ internal sealed unsafe class DoraScaleCache : IDisposable
     internal sealed class ScaleSet : IDisposable
     {
         public readonly Dictionary<(int Layer, string Site), nint> G = [];
+        public readonly List<(string Tensor, DoraGRule.Stats Stats)> ZeroRows = [];
         public long StoredBytes;
         public long ElementsStreamed;
         public double BuildMilliseconds;
@@ -69,6 +70,12 @@ internal sealed unsafe class DoraScaleCache : IDisposable
 
     /// <summary>The active mutant (None in production).</summary>
     internal DoraMutant Mutant { get; set; }
+
+    /// <summary>The zero-norm-row report of the most recent norm pass that found any (null otherwise). Diagnostic and test seam.</summary>
+    internal string? LastZeroRowReport { get; private set; }
+
+    /// <summary>Measurement seam: threads of the norm pass pool (0 = half the logical processors).</summary>
+    internal static int NormPassThreadsOverride;
 
     private ScaleSet? _staleSet;   // StaleAcrossAdapters mutant: the first set ever built, served for every adapter
 
@@ -134,6 +141,8 @@ internal sealed unsafe class DoraScaleCache : IDisposable
             var set = Build(adapter, entries, resolve, host);
             lock (_lock) { _entries.GetOrCreateValue(concrete).ByScaleBits[key] = set; _staleSet ??= set; }
             LastPass = (set.BuildMilliseconds, set.StoredBytes, set.ElementsStreamed);
+            LastZeroRowReport = DoraGRule.Report(adapter.Name, host, set.ZeroRows);
+            if (LastZeroRowReport is { } zr) Console.Error.WriteLine(zr);
             Console.Error.WriteLine($"[dora] '{adapter.Name}' on {host}: row-norm pass {set.BuildMilliseconds:F0} ms over {set.ElementsStreamed:N0} weight elements, {set.StoredBytes:N0} B of {GFormat} g");
         }
     }
@@ -143,7 +152,7 @@ internal sealed unsafe class DoraScaleCache : IDisposable
         var set = new ScaleSet();
         long t0 = Stopwatch.GetTimestamp();
         // The norm pass runs on its OWN pool (half the cores): the model's pool serves forwards and must never be entered from an admission thread.
-        using var pool = new ComputeThreadPool(Math.Max(2, Environment.ProcessorCount / 2));
+        using var pool = new ComputeThreadPool(Math.Max(2, NormPassThreadsOverride > 0 ? NormPassThreadsOverride : Environment.ProcessorCount / 2));
         int totalSites = 0, doneSites = 0; long lastLog = t0;
         foreach (var (_, _, _, w0) in entries) if (w0.HasMagnitude) totalSites++;
         float* norms = null;
@@ -188,18 +197,13 @@ internal sealed unsafe class DoraScaleCache : IDisposable
 
                 nint g = (nint)NativeMemory.AlignedAlloc((nuint)(outDim * GElementBytes), 64);
                 set.G[(layer, proj)] = g;   // owned by the set from here on (freed even if a row below throws)
-                float* m = (float*)w.MagnitudeHandle;
-                for (int o = 0; o < outDim; o++)
-                {
-                    float n = norms[o];
-                    float mv = Mutant == DoraMutant.IgnoreMagnitude ? 1f : m[o];
-                    float gv = mv / n;
-                    if (!(n > 0f) || !float.IsFinite(gv) || MathF.Abs(gv) > (float)Half.MaxValue)
-                        throw new InvalidDataException(
-                            $"DoRA adapter '{adapter.Name}' layer {layer} '{proj}' row {o}: ||W0 + s*B*A|| = {n}, magnitude = {m[o]}, g = {gv} is not representable "
-                            + "(a zero-norm row, or a scale beyond F16 range).");
-                    StoreG(g, o, gv);
-                }
+                float[]? ones = null;
+                if (Mutant == DoraMutant.IgnoreMagnitude) { ones = new float[outDim]; Array.Fill(ones, 1f); }
+                var gTmp = new float[outDim];
+                var st = DoraGRule.Resolve($"adapter '{adapter.Name}' layer {layer} '{proj}'", new ReadOnlySpan<float>(norms, outDim),
+                    ones ?? new ReadOnlySpan<float>((float*)w.MagnitudeHandle, outDim), gTmp);   // shared rule: zero-norm rows (#2375)
+                if (st.ZeroRows > 0) set.ZeroRows.Add(($"layer {layer} '{proj}'", st));
+                for (int o = 0; o < outDim; o++) StoreG(g, o, gTmp[o]);
                 set.StoredBytes += (long)outDim * GElementBytes;
                 set.ElementsStreamed += (long)outDim * inDim;
             }

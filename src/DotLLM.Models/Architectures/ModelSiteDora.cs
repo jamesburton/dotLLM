@@ -91,14 +91,8 @@ public static unsafe class ModelSiteDora
                 DoraScale.ComputeRowNorms((byte*)table, qt, vocab, hidden, (void*)site.AHandle, site.ResolvedAWeightDType, (void*)site.BHandle, site.WeightDType, rank, scale, n, pool);
 
         var g = new float[features];
-        float* m = (float*)site.MagnitudeHandle;
-        for (int i = 0; i < features; i++)
-        {
-            float n = norms[i], gv = m[i] / n;
-            if (!(n > 0f) || !float.IsFinite(gv) || MathF.Abs(gv) > (float)Half.MaxValue)
-                throw new InvalidDataException($"DoRA '{siteName}' feature {i}: ||W0 + s*dW|| = {n}, magnitude = {m[i]}, g = {gv} is not representable (a zero-norm feature, or a scale beyond F16 range).");
-            g[i] = gv;
-        }
+        var st = DoraGRule.Resolve($"'{siteName}' feature", norms, new ReadOnlySpan<float>((float*)site.MagnitudeHandle, features), g);   // shared zero-norm rule (#2375)
+        if (DoraGRule.Report(siteName, "model site", st.ZeroRows > 0 ? [(siteName, st)] : []) is { } zr) Console.Error.WriteLine(zr);
         return g;
     }
 
