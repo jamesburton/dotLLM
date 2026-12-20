@@ -73,7 +73,7 @@ public sealed class MuseGlimmerVulkanHostEndToEndTests : IClassFixture<GlimmerVu
         var o = MuseGlimmerVisionEndToEndTests.Load(name, name);
         using var emb = OracleRows(o);
         var r = Run(o, emb, chunk, "oracle embeddings");
-        Assert.True(r.SameTop, "first generated token differs");
+        Assert.True(MuseGlimmerVisionEndToEndTests.OracleGate(r), $"KL {r.Kl:E2}, top1 {r.SameTop}, mismatches {r.Mismatch}");   // the CPU host's own gate (measured here: KL 4e-8..5.2e-7, 0 mismatches)
     }
 
     /// <summary>The image rows leave the 2048-position window of the local layers and the prompt is longer than a chunk.</summary>
@@ -86,7 +86,7 @@ public sealed class MuseGlimmerVulkanHostEndToEndTests : IClassFixture<GlimmerVu
         using var emb = OracleRows(o);
         Assert.True(o.Before.Length + emb.Tokens + o.After.Length > 2048);
         var r = Run(o, emb, chunk, "oracle embeddings");
-        Assert.True(r.SameTop, "first generated token differs");
+        Assert.True(MuseGlimmerVisionEndToEndTests.OracleGate(r), $"KL {r.Kl:E2}, top1 {r.SameTop}, mismatches {r.Mismatch}");   // the CPU host's own gate (measured here: KL 4e-8..5.2e-7, 0 mismatches)
     }
 
     /// <summary>The shipping configuration of PR A: the CPU vision encoder feeding the Vulkan text host.</summary>
@@ -100,7 +100,7 @@ public sealed class MuseGlimmerVulkanHostEndToEndTests : IClassFixture<GlimmerVu
         _fx.Model();
         using var emb = MuseGlimmerVisionEndToEndTests.Encode(o.Image);
         var r = Run(o, emb, 512, "CPU encoder");
-        Assert.True(r.SameTop, "first generated token differs");
+        Assert.True(r is { SameTop: true, Mismatch: <= 3 } && r.Kl < 5e-6, $"KL {r.Kl:E2}, top1 {r.SameTop}, mismatches {r.Mismatch}");   // the CPU host's shipping gate
     }
 
     /// <summary>Wrong injections on the real model.</summary>
@@ -117,7 +117,8 @@ public sealed class MuseGlimmerVulkanHostEndToEndTests : IClassFixture<GlimmerVu
         try
         {
             var bad = Run(o, emb, 512, mutant);
-            Assert.True(bad.Kl > 4 * good.Kl, $"mutant {mutant}: KL {bad.Kl:E2} vs correct {good.Kl:E2}");
+            Assert.True(MuseGlimmerVisionEndToEndTests.OracleGate(good), "the correct injection fails the gate");
+            Assert.False(MuseGlimmerVisionEndToEndTests.OracleGate(bad), $"mutant {mutant} passed the gate");
         }
         finally { model.ImageMutant = VulkanTransformerModel.ImageInjectMutant.None; }
     }
