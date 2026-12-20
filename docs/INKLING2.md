@@ -967,7 +967,7 @@ Control `ctrl` (loop controller) is the only class whose F16 storage is nearly f
 ## 17. CUDA forward (issue #2165, epic #2025, LoRA epic #2143)
 
 `CudaInkling2TransformerModel` (+ `.Lora`) + `native/kernels/inkling2.cu` (+ the F16-activation entry points appended to `native/kernels/lora_delta_f16.cu`). The kernels are a close port of the Vulkan shaders (sections 11 and 12c); the host
-mirrors `VulkanInkling2TransformerModel.RecordLayer`. **Status: implemented, build-verified on the Strix dev box, unverified on hardware** (no NVIDIA GPU there): the RTX 3060 runner has not reported. Scope of this port: text prefill + decode with KV,
+mirrors `VulkanInkling2TransformerModel.RecordLayer`. **Status: implemented; the synthetic parity, mutant, kernel and LoRA tests pass on an RTX 3060 (2026-12-20); the real model and its speed have not been run on CUDA.** Scope of this port: text prefill + decode with KV,
 `ForwardBatch` (one request), the loop weights, the NVFP4 / Q8_0 expert paths, runtime LoRA on every site (docs/LORA.md). Refused by name on CUDA, never run as something else: image input (#2176) and the MTP/DSpark drafter (#2177).
 
 **Precision (CLAUDE.md rules 1 and 2).** Activations are stored F16 and every kernel accumulates in F32 registers / shared memory, rounding once on store (the Vulkan default since #2075; the largest activation measured is 453 against F16's 65,504, and a

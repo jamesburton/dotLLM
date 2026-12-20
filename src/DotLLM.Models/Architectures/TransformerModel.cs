@@ -1424,6 +1424,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
         if (hiddenIn.IsEmpty)
         {
             EmbeddingLookup(tokenIds, hidden, hiddenSize, _currentAdapter);
+            if (_imageSpans is not null) InjectImageRows(hidden, hiddenSize, positions);   // #2439: image rows replace the token rows, then take the embedding norm
             if (s_diagEmbedNoise != 0f)
             {
                 var nr = new Random(1234);
