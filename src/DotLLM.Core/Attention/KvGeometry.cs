@@ -211,6 +211,24 @@ public readonly struct KvGeometry
         return windows is null ? g : new KvGeometry(g._kvStridePerLayer, g.IsUniform, g.UniformStride, g._slotForLayer, windows);
     }
 
+    /// <summary>
+    /// A geometry from explicit per-slot row widths and sliding windows (0 = the slot holds every position), for sizing what-ifs and tests
+    /// that have no <see cref="ModelConfig"/>.
+    /// </summary>
+    /// <param name="kvStridePerSlot">Row width of each slot.</param>
+    /// <param name="slidingWindowPerSlot">Window of each slot, 0 for a full slot.</param>
+    /// <returns>The geometry (without windows when every entry is 0).</returns>
+    public static KvGeometry PerLayerWithWindows(int[] kvStridePerSlot, int[] slidingWindowPerSlot)
+    {
+        System.ArgumentNullException.ThrowIfNull(slidingWindowPerSlot);
+        var g = PerLayer(kvStridePerSlot);
+        if (slidingWindowPerSlot.Length != kvStridePerSlot.Length)
+            throw new System.ArgumentException("One window per slot.", nameof(slidingWindowPerSlot));
+        return System.Array.Exists(slidingWindowPerSlot, w => w > 0)
+            ? new KvGeometry(g._kvStridePerLayer, g.IsUniform, g.UniformStride, null, (int[])slidingWindowPerSlot.Clone())
+            : g;
+    }
+
     private static KvGeometry FromConfigCore(ModelConfig config)
     {
         System.ArgumentNullException.ThrowIfNull(config);

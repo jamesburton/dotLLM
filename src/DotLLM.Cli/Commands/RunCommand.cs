@@ -1301,13 +1301,29 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             else if (timings.KvCacheBytes > 0)
                 kvCacheBytes = timings.KvCacheBytes;
             else if (kvConfig.IsTurboQuantAny)
-                kvCacheBytes = DotLLM.Core.Attention.TurboQuantInPlaceSupport.KvBytesPerToken(config, kvConfig) * cacheSize;   // codes + norms, not F16 (#1892)
+            {
+                // Codes + norms, not F16 (#1892); rings, guard words and scratch through the shared estimate when the cache keeps compact windows (#2440).
+                var tqGeom = DotLLM.Core.Attention.KvGeometry.FromConfig(config, model.SupportsCompactSlidingKv);
+                var tqLayout = new DotLLM.Core.Attention.TurboQuantLayout(config.HeadDim, config.NumKvHeads, kvConfig.TurboQuantBits,
+                    DotLLM.Core.Attention.TurboQuantLayout.DefaultNorm);
+                kvCacheBytes = tqGeom.HasSlidingWindows && tqGeom.IsUniform
+                    ? DotLLM.Core.Attention.KvMemoryEstimate.Estimate(tqGeom, cacheSize, DotLLM.Core.Attention.KvLayouts.TurboQuant(tqLayout),
+                        DotLLM.Core.Attention.KvMoveScratch.Persistent, 256, growOnly: true).ResidentBytes
+                    : DotLLM.Core.Attention.TurboQuantInPlaceSupport.KvBytesPerToken(config, kvConfig) * cacheSize;
+            }
             else if (kvConfig.IsQuantized)
                 kvCacheBytes = ComputeQuantizedKvBytes(config, cacheSize, kvConfig);
             else
-                kvCacheBytes = (long)DotLLM.Core.Attention.KvGeometry.SlotCount(config) * 2 * cacheSize
-                    * config.NumKvHeads * config.HeadDim
-                    * (model is DotLLM.Cuda.CudaTransformerModel ? sizeof(ushort) : sizeof(float));
+            {
+                // Fallback when the cache reported no bytes: the shared estimate, rings included (#2440), not slots x context x row.
+                var geom = DotLLM.Core.Attention.KvGeometry.FromConfig(config, model.SupportsCompactSlidingKv);
+                int elem = model is DotLLM.Cuda.CudaTransformerModel ? sizeof(ushort) : sizeof(float);
+                // An unchunked prompt regrows every ring to the prompt length (CPU: preferred chunk 0), which the peak includes.
+                int append = settings.PrefillChunkSize > 0 ? Math.Min(settings.PrefillChunkSize, promptLen)
+                    : model.PreferredPrefillChunkTokens > 0 ? Math.Min(model.PreferredPrefillChunkTokens, promptLen) : promptLen;
+                kvCacheBytes = DotLLM.Core.Attention.KvMemoryEstimate.Estimate(geom, cacheSize,
+                    DotLLM.Core.Attention.KvLayouts.Dense(geom, elem), DotLLM.Core.Attention.KvMoveScratch.None, appendRows: append).PeakBytes;
+            }
             // R4-interleaved buffers are a second, committed copy of the weights held alongside
             // the mapped file — counting only the mapping understates the footprint by ~2x.
             long repackedBytes = model.RepackedWeightBytes;

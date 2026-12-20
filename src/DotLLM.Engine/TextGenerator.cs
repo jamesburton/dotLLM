@@ -3106,6 +3106,9 @@ public sealed partial class TextGenerator
         KvCache.SimpleKvCache simple => simple.AllocatedBytes,
         KvCache.QuantizedKvCache quantized => quantized.AllocatedBytes,
         KvCache.PagedKvCache paged => paged.AllocatedBytes,
-        _ => 0 // GPU caches — AllocatedBytes is on the concrete type, accessed by CLI directly
+        // Device caches report what they actually allocated (rings, compaction scratch, guard words), so the printed figure is the real
+        // one and not a full-length estimate (#2440).
+        Core.Attention.IDeviceResidentKvCache device => device.DeviceBytes,
+        _ => 0
     };
 }
