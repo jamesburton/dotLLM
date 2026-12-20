@@ -46,6 +46,7 @@ public sealed unsafe partial class NemotronHLoraTests
     [Theory]
     [InlineData(0.0)]      // case 1: m = 0
     [InlineData(0.005)]    // case 2: m = 0.5 % of the median row norm
+    [InlineData(0.009)]    // just under the 1 % threshold
     public void ZeroRow_SmallOrZeroMagnitude_IsAccepted_WithGOne_AndMatchesTheMergedOracle(double frac)
     {
         var rig = MakeZeroRig(zeroDelta: true, mag: frac);
@@ -59,20 +60,27 @@ public sealed unsafe partial class NemotronHLoraTests
         Assert.Contains(frac == 0 ? "0 of them carry a nonzero magnitude" : "1 of them carry a nonzero magnitude", model.DoraStore.LastZeroRowReport!);
         // the pre-fix behaviour (any zero-norm row refused) fails this very case
         DoraGRule.Mutant = DoraGRule.ZeroRowMutant.RefuseAllZeroRows;
-        try { var m2 = Model(MakeZeroRig(true, frac).Fx); var ad2 = MakeZeroRig(true, frac).Ad; Assert.Throws<InvalidDataException>(() => Run(m2, ad2, true)); }
+        try { var m2 = Model(MakeZeroRig(true, frac).Fx); var ad2 = MakeZeroRig(true, frac).Ad; Assert.Throws<LoraNotSupportedException>(() => Run(m2, ad2, true)); }
         finally { DoraGRule.Mutant = DoraGRule.ZeroRowMutant.None; }
     }
 
-    [Fact]
-    public void ZeroRow_LargeMagnitude_IsRefusedByName_AndAcceptAnythingWouldNotBe()
+    [Theory]
+    [InlineData(0.011)]    // just over the 1 % threshold: refused (0.9 % above is accepted, so the threshold itself is pinned)
+    [InlineData(0.5)]
+    public void ZeroRow_LargeMagnitude_IsRefusedByName_AtAdmission_AndAcceptAnythingWouldNotBe(double frac)
     {
-        var rig = MakeZeroRig(zeroDelta: true, mag: 0.5);
+        var rig = MakeZeroRig(zeroDelta: true, mag: frac);
         var model = Model(rig.Fx);
-        var ex = Assert.Throws<InvalidDataException>(() => Run(model, rig.Ad, true));
+        // admission level (what the server calls before a request): a client error type, naming the tensor and row
+        var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(rig.Ad));
         _output.WriteLine(ex.Message);
-        Assert.Contains("in_proj", ex.Message); Assert.Contains($"row {ZeroRow}", ex.Message); Assert.Contains("does not belong to this model", ex.Message);
+        Assert.Contains("in_proj", ex.Message); Assert.Contains($"layer {rig.Layer}", ex.Message); Assert.Contains($"row {ZeroRow}", ex.Message); Assert.Contains("does not belong to this model", ex.Message);
+        // no state changed: nothing published, nothing reported, the site still has no g (it would run as plain LoRA if it were ever applied)
+        Assert.Null(model.DoraStore.Snapshot(rig.Ad, rig.Layer, "in_proj", InProj));
+        Assert.Null(model.DoraStore.LastZeroRowReport);
+        Assert.Throws<InvalidOperationException>(() => model.DoraStore.Get(rig.Ad, rig.Layer, "in_proj"));
         DoraGRule.Mutant = DoraGRule.ZeroRowMutant.AcceptAnyMagnitude;   // the too-permissive wrong rule: no refusal, so the assertion above is what catches it
-        try { var rig2 = MakeZeroRig(true, 0.5); var m2 = Model(rig2.Fx); _ = Run(m2, rig2.Ad, true); }   // does not throw
+        try { var rig2 = MakeZeroRig(true, frac); var m2 = Model(rig2.Fx); _ = Run(m2, rig2.Ad, true); }   // does not throw
         finally { DoraGRule.Mutant = DoraGRule.ZeroRowMutant.None; }
     }
 
@@ -86,7 +94,7 @@ public sealed unsafe partial class NemotronHLoraTests
         // the norm WITHOUT the delta is 0 for this row with a big m: refused, so this path is not a special case that could be skipped
         var rig2 = MakeZeroRig(false, 0); var model = Model(rig2.Fx);
         model.DoraStore.Mutant = DoraScaleCache.DoraMutant.DeltaOnlyNorm;
-        Assert.Throws<InvalidDataException>(() => Run(model, rig2.Ad, true));
+        Assert.Throws<LoraNotSupportedException>(() => Run(model, rig2.Ad, true));
     }
 
     [Theory]

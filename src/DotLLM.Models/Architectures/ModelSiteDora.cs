@@ -71,7 +71,7 @@ public static unsafe class ModelSiteDora
     /// <param name="pool">Row-parallel pool for the head pass, or null.</param>
     /// <returns>The <c>g</c> vector (see the other overload).</returns>
     /// <exception cref="LoraNotSupportedException">The table type is not row-decodable, or the site has no magnitude vector.</exception>
-    /// <exception cref="InvalidDataException">A zero / non-finite norm, or a <c>g</c> beyond F16 range (the host stores it F16).</exception>
+    /// <exception cref="LoraNotSupportedException">A zero / non-finite norm, or a <c>g</c> beyond F16 range (the host stores it F16).</exception>
     public static float[] ComputeG(in LoraLayerWeights site, string siteName, nint table, QuantizationType qt, int vocab, int hidden, int rank, float scale, ComputeThreadPool? pool = null)
     {
         if (!site.HasMagnitude) throw new LoraNotSupportedException($"DoRA: the '{siteName}' site has no magnitude vector.");
