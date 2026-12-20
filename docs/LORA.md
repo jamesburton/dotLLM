@@ -731,7 +731,7 @@ The norm is therefore of the weights the model really multiplies by (the dequant
 (`dequantize_module_weight`). Expansion `||W0||^2 + 2s<W0,BA> + s^2||BA||^2` was not used: the cross term needs `<W0_o, B_r>` for every row, i.e. the same weight stream, so
 caching `||W0||^2` per model saves only the sum of squares, not the pass. `g = m / norm` is stored **F16** (`2*out` B/site) beside the adapter's cache entry
 (`ConditionalWeakTable` on the concrete adapter, keyed by `ScaleKey`; all reads under one lock) and freed with the model. A zero-norm row or a `g` beyond F16 range is an
-`InvalidDataException` naming layer / site / row.
+`LoraNotSupportedException` (a client error at admission) naming layer / site / row.
 
 **Application.** `ApplyLoraDelta` adds the delta exactly as for LoRA, then `y = g * y + (1 - g) * b` per token (`ApplyDoraScale`; `b` = the site's bias, so the bias
 is added back unscaled; no extra activation buffer; `(1-g)*b` is formed per call from the F16 `g`). A site the adapter targets but whose `g` is missing throws, never skips.
