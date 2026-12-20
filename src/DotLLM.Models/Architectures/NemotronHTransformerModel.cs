@@ -702,6 +702,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         float* attnOut = (float*)_state.AttnOutput;
 
         EmbedTokens(tokenIds, hidden, hiddenSize);
+        Diag0(0, "embd", hidden, (long)tokenIds.Length * hiddenSize);
 
         if (NemotronHDiagnostics.TraceLayers)
             NemotronHDiagnostics.DumpStats("embed[last]", hidden + (seqLen - 1) * hiddenSize, hiddenSize);
@@ -711,6 +712,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         {
             var lw = _layers[layer];
             _loraLayer = layer;
+            InjectDiag(layer, hidden, (long)seqLen * hiddenSize);
             if (taps is not null) CaptureDFlashTaps(taps, layer, hidden, seqLen, tapRow0);
 
             // Save residual snapshot and pre-norm into normOut (shared by all three sub-layers).
@@ -779,6 +781,30 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
                     }
                 }
             }
+            if (s_diagNoiseAll)
+            {
+                // #2432 amplification test (diagnostic, default off): per-layer noise of the size measured between
+                // dotLLM and llama.cpp on identical input (relative to the layer's own contribution): MoE 1.2e-3,
+                // attention 3e-3, layer-0 SSM 2.3e-3, other SSM layers none (1e-5).
+                float rel = kindTag == 'M' ? 1.2e-3f : kindTag == 'A' ? 3e-3f : layer == 0 ? 2.3e-3f : 0f;
+                if (rel > 0f)
+                {
+                    var rng = new Random(777 + layer);
+                    for (int t = 0; t < seqLen; t++)
+                    {
+                        float* row = hidden + t * hiddenSize; float* res = residual + t * hiddenSize;
+                        double ss = 0; for (int i = 0; i < hiddenSize; i++) { double d = row[i] - res[i]; ss += d * d; }
+                        float sigma = rel * (float)Math.Sqrt(ss / hiddenSize);
+                        for (int i = 0; i < hiddenSize; i++)
+                        {
+                            double u1 = 1.0 - rng.NextDouble(), u2 = rng.NextDouble();
+                            row[i] += sigma * (float)(Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2 * Math.PI * u2));
+                        }
+                    }
+                }
+            }
+            if (layer == 0) Diag0(0, "block_out", hidden, (long)seqLen * hiddenSize);
+            DumpOutDiag(layer, hidden, (long)seqLen * hiddenSize);
             if (NemotronHDiagnostics.TraceLayers)
             {
                 // llama-eval-callback style (#2432): sum over every token, first 3 of token 0, last 3 of the last token.
@@ -1307,6 +1333,35 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         float.TryParse(Environment.GetEnvironmentVariable("DOTLLM_DIAG_L0_NOISE"), System.Globalization.NumberStyles.Float,
             System.Globalization.CultureInfo.InvariantCulture, out float v) ? v : 0f;
 
+    private static readonly string? s_diagDumpDir = Environment.GetEnvironmentVariable("DOTLLM_DIAG_DUMP_DIR");
+
+    /// <summary>#2432 diagnostic, default off: raw F32 dump of a layer-0 sub-op to DOTLLM_DIAG_DUMP_DIR.</summary>
+    private static void Diag0(int layer, string name, float* p, long n)
+    {
+        if (s_diagDumpDir is null || layer != 0) return;
+        var bytes = new ReadOnlySpan<byte>(p, checked((int)(n * sizeof(float))));
+        File.WriteAllBytes(Path.Combine(s_diagDumpDir, name + ".f32"), bytes.ToArray());
+    }
+
+    private static readonly string? s_diagInjectDir = Environment.GetEnvironmentVariable("DOTLLM_DIAG_INJECT_DIR");
+
+    /// <summary>#2432 diagnostic, default off: replaces the layer input with a file written by another engine, so the layer's own error is measured on identical input.</summary>
+    private static void InjectDiag(int layer, float* hidden, long n)
+    {
+        if (s_diagInjectDir is null) return;
+        var bytes = File.ReadAllBytes(Path.Combine(s_diagInjectDir, $"in_{layer}.f32"));
+        if (bytes.Length != n * sizeof(float)) throw new InvalidOperationException($"inject file for layer {layer}: {bytes.Length} bytes, expected {n * sizeof(float)}");
+        fixed (byte* b = bytes) new ReadOnlySpan<float>(b, (int)n).CopyTo(new Span<float>(hidden, (int)n));
+    }
+
+    private static void DumpOutDiag(int layer, float* hidden, long n)
+    {
+        if (s_diagDumpDir is null) return;
+        File.WriteAllBytes(Path.Combine(s_diagDumpDir, $"out_{layer}.f32"), new ReadOnlySpan<byte>(hidden, checked((int)(n * sizeof(float)))).ToArray());
+    }
+
+    private static readonly bool s_diagNoiseAll = Environment.GetEnvironmentVariable("DOTLLM_DIAG_NOISE_ALL") == "1";
+
     private static double SumAll(float* p, long n) { double s = 0; for (long i = 0; i < n; i++) s += p[i]; return s; }
 
     /// <summary>
@@ -1345,6 +1400,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
             NemotronHDiagnostics.DumpStats($"L{absoluteLayerIndex:D2}S ssm.normOut[last]",
                 normOut + (seqLen - 1) * hiddenSize, hiddenSize);
 
+        Diag0(absoluteLayerIndex, "normOut", normOut, (long)seqLen * hiddenSize);
         // 1. ssm_in GEMM
         Gemm(ssmW.InWeight, ssmW.InQuantType, normOut, zxbcdt,
              inProjDim, hiddenSize, seqLen, preQuantizedInput: null);
@@ -1359,6 +1415,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
             Lora("in_proj", normOut, zxbcdt, seqLen, hiddenSize, inProjDim);
         }
 
+        Diag0(absoluteLayerIndex, "zxbcdt", zxbcdt, (long)seqLen * inProjDim);
         if (traceSsm)
         {
             int off = (seqLen - 1) * inProjDim;
@@ -1396,6 +1453,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
             new ReadOnlySpan<float>(xbc, xbcElems),
             new Span<float>(xbc, xbcElems));
 
+        Diag0(absoluteLayerIndex, "xbc_post_silu", xbc, xbcElems);
         if (traceSsm)
             NemotronHDiagnostics.DumpStats($"L{absoluteLayerIndex:D2}S ssm.xbc_post_silu[last]",
                 xbc + (seqLen - 1) * convDim, convDim);
@@ -1418,6 +1476,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
             TensorPrimitives.Add(src, ssmW.DtBias, dst);
         }
 
+        Diag0(absoluteLayerIndex, "dt_plus_bias", dtBuf, (long)seqLen * nHead);
         // 6. Selective scan — pack contiguous x/B/C into long-lived state buffers.
         // xbc row layout is [x (dInner) | B (bcDim) | C (bcDim)]; the scan kernel wants each
         // of those as its own contiguous [T, ...] buffer, so split them per token.
@@ -1449,6 +1508,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
             seqLen: seqLen,
             pool: _threadPool); // #1042: heads split across the pool, bit-identical to serial
 
+        Diag0(absoluteLayerIndex, "y_post_scan", yBuf, xElems);
         if (traceSsm)
             NemotronHDiagnostics.DumpStats($"L{absoluteLayerIndex:D2}S ssm.y_post_scan[last]",
                 yBuf + (seqLen - 1) * dInner, dInner);
@@ -1468,6 +1528,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
             }
         }
 
+        Diag0(absoluteLayerIndex, "y_post_D", yBuf, xElems);
         if (traceSsm)
             NemotronHDiagnostics.DumpStats($"L{absoluteLayerIndex:D2}S ssm.y_post_D[last]",
                 yBuf + (seqLen - 1) * dInner, dInner);
@@ -1480,6 +1541,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
             FusedOps.SwiGLU(z, yRow, yRow);
         }
 
+        Diag0(absoluteLayerIndex, "y_post_swiglu", yBuf, xElems);
         if (traceSsm)
             NemotronHDiagnostics.DumpStats($"L{absoluteLayerIndex:D2}S ssm.y_post_swiglu[last]",
                 yBuf + (seqLen - 1) * dInner, dInner);
@@ -1498,6 +1560,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
             }
         }
 
+        Diag0(absoluteLayerIndex, "y_post_groupnorm", yBuf, xElems);
         if (traceSsm)
             NemotronHDiagnostics.DumpStats($"L{absoluteLayerIndex:D2}S ssm.y_post_groupnorm[last]",
                 yBuf + (seqLen - 1) * dInner, dInner);
@@ -1516,6 +1579,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
             Lora("out_proj", yBuf, normOut, seqLen, dInner, hiddenSize);
         }
 
+        Diag0(absoluteLayerIndex, "ssm_out", normOut, (long)seqLen * hiddenSize);
         if (traceSsm)
             NemotronHDiagnostics.DumpStats($"L{absoluteLayerIndex:D2}S ssm.out[last]",
                 normOut + (seqLen - 1) * hiddenSize, hiddenSize);
