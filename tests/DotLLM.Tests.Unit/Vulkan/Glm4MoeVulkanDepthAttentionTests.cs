@@ -74,7 +74,7 @@ public sealed class Glm4MoeVulkanDepthAttentionTests
 
     private static string? ResolveModel()
     {
-        string? p = Environment.GetEnvironmentVariable("DOTLLM_GLM4MOE_GGUF");
+        string? p = TestModelSizeCap.EnvPath("DOTLLM_GLM4MOE_GGUF");
         if (!string.IsNullOrEmpty(p) && File.Exists(p)) return p;
         var loc = TestFixtureResolver.ResolveFile(
             "DOTLLM_GLM45_AIR_REAP_GGUF", "bartowski", "cerebras_GLM-4.5-Air-REAP-82B-A12B-GGUF", "cerebras_GLM-4.5-Air-REAP-82B-A12B-IQ4_XS.gguf");

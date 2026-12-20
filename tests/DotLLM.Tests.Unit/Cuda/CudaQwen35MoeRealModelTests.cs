@@ -24,7 +24,7 @@ public sealed unsafe class CudaQwen35MoeRealModelTests(ITestOutputHelper output)
 {
     private static string? FindGguf()
     {
-        string? env = Environment.GetEnvironmentVariable("DOTLLM_HOLO4_35B_GGUF");
+        string? env = TestModelSizeCap.EnvPath("DOTLLM_HOLO4_35B_GGUF");
         if (!string.IsNullOrEmpty(env)) return File.Exists(env) ? TestModelSizeCap.Gate(env) : null;   // #2450
         string p = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "models", "Hcompany", "Holo4-35B-A3B-GGUF", "q4_k_m.gguf");
         return File.Exists(p) ? TestModelSizeCap.Gate(p) : null;

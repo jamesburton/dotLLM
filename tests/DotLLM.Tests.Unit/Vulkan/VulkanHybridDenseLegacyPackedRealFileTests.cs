@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
@@ -60,7 +61,7 @@ public sealed class VulkanHybridDenseLegacyPackedRealFileTests(ITestOutputHelper
     [SkippableFact]
     public void Q4_0Attention_StaysPacked_SameGreedyTokens()
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_TEV1_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_TEV1_GGUF");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), "DOTLLM_TEV1_GGUF not set");
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
 

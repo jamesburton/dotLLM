@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Runtime.InteropServices;
 using DotLLM.Core.Tensors;
 using DotLLM.Cuda;
@@ -41,7 +42,7 @@ public class CudaQwen3HybridDenseFlashPrefillHd256Test
     public void FlashPrefill_MatchesF32Prefill_OnRealWeights()
     {
         Skip.IfNot(IsCudaDriverPresent(), "No CUDA GPU available");
-        string? path = Environment.GetEnvironmentVariable(ModelPathEnvVar);
+        string? path = TestModelSizeCap.EnvPath(ModelPathEnvVar);
         Skip.If(string.IsNullOrWhiteSpace(path) || !File.Exists(path), $"Set {ModelPathEnvVar} to a Bonsai-2 PQ2_0 GGUF.");
         string? ptxDir = FindPtxDir();
         Skip.If(ptxDir is null, "PTX files not found");

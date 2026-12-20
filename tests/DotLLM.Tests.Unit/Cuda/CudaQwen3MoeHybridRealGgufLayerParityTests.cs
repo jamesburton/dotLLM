@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using DotLLM.Core.Configuration;
@@ -425,7 +426,7 @@ public sealed unsafe class CudaQwen3MoeHybridRealGgufLayerParityTests
             return null;
         }
 
-        string ggufPath = Environment.GetEnvironmentVariable(GgufPathEnvVar) ?? DefaultGgufPath;
+        string ggufPath = TestModelSizeCap.EnvPath(GgufPathEnvVar) ?? DefaultGgufPath;
         if (!File.Exists(ggufPath))
         {
             _output.WriteLine($"Skip: GGUF not at {ggufPath}. Set {GgufPathEnvVar} or place at default.");

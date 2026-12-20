@@ -27,7 +27,7 @@ public sealed class Gemma4E4BCudaRealModelParityTests
     public unsafe void Cuda_E4B_MatchesCpuReference()
     {
         Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA device.");
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_GEMMA4E4B_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_GEMMA4E4B_GGUF");
         string? refFile = Environment.GetEnvironmentVariable("DOTLLM_GEMMA4E4B_REF");
         Skip.If(string.IsNullOrWhiteSpace(path) || !File.Exists(path), "Set DOTLLM_GEMMA4E4B_GGUF.");
         TestModelSizeCap.SkipIfOver(path);   // #2450

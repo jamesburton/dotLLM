@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Models.Gguf;
 using DotLLM.Tokenizers;
 using DotLLM.Vulkan;
@@ -58,7 +59,7 @@ public sealed class VulkanQwen4ExpRealHeadKvTests
     [SkippableFact]
     public void HeadKv_F16_TracksF32_AtHd256_OnTheRealHead()
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_QWEN4EXP_REAL_GGUF"), head = Environment.GetEnvironmentVariable("DOTLLM_QWEN4EXP_REAL_HEAD"),
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_QWEN4EXP_REAL_GGUF"), head = Environment.GetEnvironmentVariable("DOTLLM_QWEN4EXP_REAL_HEAD"),
             text = Environment.GetEnvironmentVariable("DOTLLM_QWEN4EXP_TEXT");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path) || string.IsNullOrEmpty(head) || !File.Exists(head) || string.IsNullOrEmpty(text) || !File.Exists(text),
             "DOTLLM_QWEN4EXP_REAL_GGUF / _REAL_HEAD / _TEXT not set");

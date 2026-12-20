@@ -31,7 +31,7 @@ public sealed class Inkling2RealModelTests
 
     internal static string? FindGguf()
     {
-        string? env = Environment.GetEnvironmentVariable("DOTLLM_INKLING2_NVFP4_GGUF");
+        string? env = TestModelSizeCap.EnvPath("DOTLLM_INKLING2_NVFP4_GGUF");
         if (!string.IsNullOrEmpty(env) && File.Exists(env)) return TestModelSizeCap.Gate(env);   // #2450
         string hub = Environment.GetEnvironmentVariable("HF_HUB_CACHE")
             ?? Path.Combine(Environment.GetEnvironmentVariable("HF_HOME") is { Length: > 0 } h ? h : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache", "huggingface"), "hub");

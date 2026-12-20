@@ -50,7 +50,7 @@ public sealed unsafe class CudaDenseDecodeQualityGateTests
     [SkippableFact]
     public void TeacherForced_DenseV2_vs_Scalar()
     {
-        string? modelPath = Environment.GetEnvironmentVariable("DOTLLM_DENSE_DECODE_GATE_GGUF");
+        string? modelPath = TestModelSizeCap.EnvPath("DOTLLM_DENSE_DECODE_GATE_GGUF");
         string? textPath = Environment.GetEnvironmentVariable("DOTLLM_DENSE_DECODE_GATE_TEXT");
         Skip.If(string.IsNullOrEmpty(modelPath) || !File.Exists(modelPath), "set DOTLLM_DENSE_DECODE_GATE_GGUF");
         Skip.If(string.IsNullOrEmpty(textPath) || !File.Exists(textPath), "set DOTLLM_DENSE_DECODE_GATE_TEXT");

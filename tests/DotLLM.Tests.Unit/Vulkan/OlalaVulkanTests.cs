@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
@@ -187,13 +188,13 @@ public sealed class OlalaVulkanTests
 
     private static string? FindGguf(string envVar, string file)
     {
-        string? env = Environment.GetEnvironmentVariable(envVar);
+        string? env = TestModelSizeCap.EnvPath(envVar);
         if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
         string hub = Environment.GetEnvironmentVariable("HF_HUB_CACHE")
             ?? Path.Combine(Environment.GetEnvironmentVariable("HF_HOME") is { Length: > 0 } h ? h : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache", "huggingface"), "hub");
         string snaps = Path.Combine(hub, "models--OVHaiLLM--Olala-v1.0-mini-7A1B-GGUF", "snapshots");
         if (!Directory.Exists(snaps)) return null;
-        foreach (var d in Directory.GetDirectories(snaps)) { string p = Path.Combine(d, file); if (File.Exists(p)) return p; }
+        foreach (var d in Directory.GetDirectories(snaps)) { string p = Path.Combine(d, file); if (File.Exists(p)) return TestModelSizeCap.Gate(p); }
         return null;
     }
 

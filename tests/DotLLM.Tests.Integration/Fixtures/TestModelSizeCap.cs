@@ -95,6 +95,25 @@ internal static class TestModelSizeCap
     /// <summary>The path when within the cap, else <c>null</c> (counts as "not found" for callers that already skip on null).</summary>
     internal static string? Gate(string? path) => CheckPath(path) is null ? path : null;
 
+    /// <summary>
+    /// Drop-in for <c>Environment.GetEnvironmentVariable(name)</c> on a variable that names a model file or
+    /// directory: identical when the cap is unset or the target is within it; <c>null</c> (so the caller's
+    /// existing "variable not set" skip fires) when the target is over the cap. The refusal is written to
+    /// stderr naming the variable, because the caller's own skip message will not mention the cap.
+    /// </summary>
+    internal static string? EnvPath(string name)
+    {
+        string? value = Environment.GetEnvironmentVariable(name);
+        if (string.IsNullOrEmpty(value))
+            return value;
+        if (CheckPath(value) is { } refusal)
+        {
+            Console.Error.WriteLine($"[test-size-cap] {name}: {refusal}");
+            return null;
+        }
+        return value;
+    }
+
     /// <summary>Throws <see cref="Xunit.SkipException"/> naming the cap when <paramref name="path"/> is over it. For <c>[SkippableFact]</c> tests.</summary>
     internal static void SkipIfOver(string? path)
     {

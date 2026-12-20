@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Diagnostics;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
@@ -43,7 +44,7 @@ public sealed class LladaDiffusionGgufTests
 
     private static string? TryResolveModelPath()
     {
-        string? path = Environment.GetEnvironmentVariable(ModelPathEnvVar);
+        string? path = TestModelSizeCap.EnvPath(ModelPathEnvVar);
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
             return null;
         return path;

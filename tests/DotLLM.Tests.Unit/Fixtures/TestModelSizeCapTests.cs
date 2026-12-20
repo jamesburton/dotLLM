@@ -1,6 +1,7 @@
 using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Tests.Unit.Models.Architectures;
 using DotLLM.Tests.Unit.Models.Qwen4Exp;
+using System.Runtime.InteropServices;
 using Xunit;
 
 namespace DotLLM.Tests.Unit.Fixtures;
@@ -14,7 +15,7 @@ public sealed class TestModelSizeCapCollection { public const string Name = "Tes
 /// mutate are process-wide, hence the non-parallel collection.
 /// </summary>
 [Collection(TestModelSizeCapCollection.Name)]
-public sealed class TestModelSizeCapTests : IDisposable
+public sealed partial class TestModelSizeCapTests : IDisposable
 {
     private const long MiB = 1024 * 1024;
     private const string Cap = TestModelSizeCap.EnvVar;
@@ -226,5 +227,42 @@ public sealed class TestModelSizeCapTests : IDisposable
             Assert.True(TestModelSizeCap.TotalBytes(c, out _) <= cap, $"{c} is above the 4 GiB cap but was returned");
         foreach (string p in admitted)
             Assert.True(TestModelSizeCap.TotalBytes(p, out _) <= cap, $"{p} admitted above the cap");
+    }
+
+    [LibraryImport("kernel32.dll", EntryPoint = "CreateHardLinkW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CreateHardLinkWin(string newName, string existing, nint securityAttributes);
+
+    [SkippableFact]
+    public void SizeLookup_FollowsAHardLink()
+    {
+        string target = MakeFile("hl/real.gguf", 12 * MiB);
+        string link = Path.Combine(_root, "hl", "linked.gguf");
+        bool ok = OperatingSystem.IsWindows()
+            ? CreateHardLinkWin(link, target, 0)
+            : System.Diagnostics.Process.Start("ln", [target, link])!.WaitForExit(5000);
+        Skip.IfNot(ok && File.Exists(link), "could not create a hardlink on this machine");
+        Assert.Equal(12 * MiB, TestModelSizeCap.TotalBytes(link, out _));
+        SetCapGb(Cap5MiB);
+        Assert.NotNull(TestModelSizeCap.CheckPath(link));
+    }
+
+    [SkippableFact]
+    public void SizeLookup_FollowsASymlink_LikeAnHfCacheSnapshotEntry()
+    {
+        // HF hub snapshots hold symlinks into blobs/: the link's own length is not the model's size.
+        string blob = MakeFile("hf/blobs/abc123", 12 * MiB);
+        string link = Path.Combine(_root, "hf", "snapshots", "s1", "model.gguf");
+        Directory.CreateDirectory(Path.GetDirectoryName(link)!);
+        try { File.CreateSymbolicLink(link, blob); }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException)
+        {
+            Skip.If(true, "symlink creation not permitted on this machine (needs Developer Mode or admin): " + e.Message);
+        }
+        Assert.Equal(12 * MiB, TestModelSizeCap.TotalBytes(link, out _));
+        SetCapGb(Cap5MiB);
+        Assert.NotNull(TestModelSizeCap.CheckPath(link));
+        SetCapGb("1");
+        Assert.Null(TestModelSizeCap.CheckPath(link));
     }
 }

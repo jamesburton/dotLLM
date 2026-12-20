@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Models.Architectures;
 using DotLLM.Models.Gguf;
 using DotLLM.Vulkan;
@@ -60,7 +61,7 @@ public sealed class VulkanEmbedGpuDequantParityTests
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
 
-        string modelPath = Environment.GetEnvironmentVariable("DOTLLM_VULKAN_EMBED_PARITY_MODEL")
+        string modelPath = TestModelSizeCap.EnvPath("DOTLLM_VULKAN_EMBED_PARITY_MODEL")
             ?? "C:/Development/gguf-cache/Llama-3.2-3B-Instruct-IQ4_XS.gguf"; // Q6_K token_embd
         Skip.If(!File.Exists(modelPath), $"Parity model not found at {modelPath}");
 

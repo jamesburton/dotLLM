@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Models;
 using DotLLM.Core.Moe;
 using DotLLM.Core.Tensors;
@@ -36,7 +37,7 @@ public sealed class CudaNemotronHBoltBlk9OffloadRealModelTests(ITestOutputHelper
     [InlineData(4, false)]
     public void Blk9_OffloadMatchesResidentBitForBit(int blockTokens, bool pinned)
     {
-        string? path = Environment.GetEnvironmentVariable(EnvVar);
+        string? path = TestModelSizeCap.EnvPath(EnvVar);
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), $"{EnvVar} not set or file missing");
         Skip.IfNot(CudaNemotronMoeTestSupport.IsCudaAvailable(), "No CUDA GPU available");
         string? ptxDir = CudaNemotronMoeTestSupport.FindPtxDir();

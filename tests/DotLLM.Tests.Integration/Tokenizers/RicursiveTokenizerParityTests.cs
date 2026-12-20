@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -24,7 +25,7 @@ public sealed class RicursiveTokenizerParityTests(ITestOutputHelper output)
 {
     private static string? HeaderPath()
     {
-        string? env = Environment.GetEnvironmentVariable("DOTLLM_RICURSIVE_GGUF_HEADER");
+        string? env = TestModelSizeCap.EnvPath("DOTLLM_RICURSIVE_GGUF_HEADER");
         if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
         string p = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "test-cache",
                                 "ricursive-headers", "atomicchat-q4km.head.gguf");
