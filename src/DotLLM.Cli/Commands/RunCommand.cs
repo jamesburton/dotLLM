@@ -37,7 +37,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         public string? Prompt { get; set; }
 
         [CommandOption("--image")]
-        [Description("Image file (PNG or binary PPM) to include in the prompt; repeatable. Needs a vision model (Inkling 2 or Bonsai 2.5) and its mmproj GGUF " +
+        [Description("Image file (PNG or binary PPM) to include in the prompt; repeatable. Needs a vision model (Inkling 2, Bonsai 2.5 or Muse Glimmer 1.5) and its mmproj GGUF " +
                      "(--mmproj, or an *mmproj*.gguf next to the model). The prompt is wrapped as one user turn: the images first, then the text.")]
         public string[] Images { get; set; } = Array.Empty<string>();
 
@@ -856,7 +856,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             {
                 if (model is DotLLM.Core.Vision.IImageInputModel imageCapable) imageCapable.EnsureImagesSupported();   // before the encode
                 if (model is not DotLLM.Core.Vision.IImageInputModel)
-                    throw new NotSupportedException($"--image: the {config.Architecture} model does not accept image input (supported: Inkling 2 and Bonsai 2.5 / Qwen3.5+ hybrid with a Qwen3-VL mmproj).");
+                    throw new NotSupportedException($"--image: the {config.Architecture} model does not accept image input (supported: Inkling 2, Bonsai 2.5 / Qwen3.5+ hybrid with a Qwen3-VL mmproj, and Muse Glimmer 1.5 with its mmproj).");
                 if (gguf is null) throw new NotSupportedException("--image needs a GGUF model with an embedded chat template.");
                 // A LoRA adapter rides the image prefill (#2097) on a model that applies it there; any other model would silently run the base model: refuse, as the server does.
                 if (loraAdapter is not null && !DotLLM.Core.Lora.VisionLoraSites.IsVisionOnly(loraAdapter) && model is not DotLLM.Core.Vision.IImageInputModel { SupportsImageLora: true })
@@ -954,7 +954,11 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             Threading = threadingInfo,
             Images = imageEmbeddings,
             ImagePlaceholderTokenId = imageEmbeddings is null ? null : tokenizer.Encode(DotLLM.Models.Vision.VisionSupport.ImagePlaceholderText(config.Architecture)) is { Length: 1 } ph ? ph[0]
-                : throw new InvalidOperationException("the tokenizer does not map the image placeholder to a single token")
+                : throw new InvalidOperationException("the tokenizer does not map the image placeholder to a single token"),
+            ImageStartTokenId = imageEmbeddings is null || DotLLM.Models.Vision.VisionSupport.ImageBoundaryTexts(config.Architecture) is not { } bs ? null
+                : tokenizer.Encode(bs.Start) is { Length: 1 } sId ? sId[0] : throw new InvalidOperationException("the tokenizer does not map the image start marker to a single token"),
+            ImageEndTokenId = imageEmbeddings is null || DotLLM.Models.Vision.VisionSupport.ImageBoundaryTexts(config.Architecture) is not { } be ? null
+                : tokenizer.Encode(be.End) is { Length: 1 } eId ? eId[0] : throw new InvalidOperationException("the tokenizer does not map the image end marker to a single token")
         };
 
         if (!settings.Json)
