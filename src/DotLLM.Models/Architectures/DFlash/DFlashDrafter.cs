@@ -99,7 +99,18 @@ internal sealed unsafe class DFlashDrafter : IDisposable
     public int DraftTokensPerRound
         => DraftTokensOverride is { } o && o >= 1 ? Math.Min(o, BlockSize - 1)
             : int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_DFLASH_DRAFT"), out int n) && n >= 1
-                ? Math.Min(n, BlockSize - 1) : BlockSize - 1;
+                ? Math.Min(n, BlockSize - 1)
+                : RequestedDrafts >= 1 ? Math.Min(RequestedDrafts, BlockSize - 1)
+                : DefaultDrafts >= 1 ? Math.Min(DefaultDrafts, BlockSize - 1) : BlockSize - 1;
+
+    /// <summary>
+    /// The host's default draft width when the user chose none (0 = the whole block). Measured per host: on Vulkan Muse Glimmer 8 beat 15 (a 16-row verify costs
+    /// 1.6 to 1.8 plain steps against 1.2 to 1.5 for 8 rows, while acceptance beyond the 8th draft is rare) (#2430).
+    /// </summary>
+    public int DefaultDrafts { get; set; }
+
+    /// <summary>A caller's explicit K (<c>--speculative-k</c>): always wins over <see cref="DefaultDrafts"/>; the <c>DOTLLM_DFLASH_DRAFT</c> environment variable wins over both.</summary>
+    public int RequestedDrafts { get; set; }
 
     /// <summary>Tests: a draft width for the constructing/calling thread (the environment variable is process-wide).</summary>
     [ThreadStatic] internal static int? DraftTokensOverride;

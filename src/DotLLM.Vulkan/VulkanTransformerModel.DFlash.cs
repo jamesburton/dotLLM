@@ -17,7 +17,7 @@ namespace DotLLM.Vulkan;
 /// device with its weights as stored, and the drafter takes the MTP slot of <see cref="IModel"/>, which the MTP members of this host
 /// (<c>VulkanTransformerModel.Gemma4Mtp.cs</c>) route to it when one is attached.
 /// </summary>
-public sealed partial class VulkanTransformerModel : IDFlashDraftAttachable, IDFlashTargetOps, IVulkanDFlashHost
+public sealed partial class VulkanTransformerModel : IDFlashDraftAttachable, IDFlashTargetOps, IVulkanDFlashHost, IMtpDraftWidth
 {
     private DFlashDrafter? _dflash;
     private VulkanDFlashBackend? _dflashGpu;
@@ -32,6 +32,15 @@ public sealed partial class VulkanTransformerModel : IDFlashDraftAttachable, IDF
 
     /// <inheritdoc/>
     public int MtpMaxDraftTokens => _dflash is null ? int.MaxValue : _dflash.DraftTokensPerRound;
+
+    /// <summary>Default drafts per round for the Muse drafter on Vulkan: 8 beat the full block's 15 on every measured prompt (a 16-row verify is the largest cost) (#2430).</summary>
+    internal const int DFlashDefaultDrafts = 8;
+
+    /// <inheritdoc/>
+    public void SetMtpDraftWidth(int k)
+    {
+        if (_dflash is { } d) d.RequestedDrafts = k;
+    }
 
     /// <inheritdoc/>
     public void AttachDFlashDrafter(string path)
@@ -55,6 +64,7 @@ public sealed partial class VulkanTransformerModel : IDFlashDraftAttachable, IDF
             if (slots[input] >= 0) layers.Add(input - 1);
         if (layers.Count > 0) points.Add(HookPoint.PostLayer);
         _dflashTapSub = new HiddenStateTapSubscription(layers.ToArray(), points.ToArray(), TapRows.All);
+        drafter.DefaultDrafts = DFlashDefaultDrafts;
         _dflash = drafter;
         // Sized now so a draft never grows them mid-recording (a grow flushes the recorded draft early).
         if (_state.EnsureCapacity(drafter.BlockSize)) InvalidateKernelCaches();

@@ -463,6 +463,9 @@ public sealed partial class TextGenerator
         // Diagnostic (#2239): forces the MTP K regardless of flags.
         if (int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_MTP_K"), out int envK) && envK >= 1)
             _mtpCandidates = Math.Min(envK, MtpCostModel.MaxK);
+        // An explicit K widens a block drafter whose default is narrower (#2430): done before the cap below.
+        if ((speculativeCandidates is not null || envK >= 1) && model is DotLLM.Core.Models.IMtpDraftWidth widthModel && model.SupportsMtp)
+            widthModel.SetMtpDraftWidth(_mtpCandidates);
         if (model.SupportsMtp && _mtpCandidates > model.MtpMaxDraftTokens)
         {
             Console.Error.WriteLine($"[mtp] K={_mtpCandidates} exceeds the {model.MtpMaxDraftTokens} drafts this model's drafter produces per round; using K={model.MtpMaxDraftTokens}.");

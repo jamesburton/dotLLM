@@ -47,6 +47,25 @@ public sealed class MuseGlimmerDFlashTests : IDisposable
     public void PauseAndResume_Cpu() => MuseGlimmerDFlashKit.AssertPauseResume(Open, _dir, _out);
 
     [Fact]
+    public void DraftWidth_HostDefaultThenCallersExplicitK()
+    {
+        // The Vulkan host defaults to 8 drafts (#2430); a caller's explicit K must still win in both directions, and the environment variable beats both.
+        using var host = Open(WriteTrunk());
+        ((IDFlashDraftAttachable)host.Model).AttachDFlashDrafter(WriteDrafter(0xBEEF, MuseDims()));
+        using var mtp = (DFlashMtpState)host.Model.CreateMtpState()!;
+        var d = mtp.Drafter;
+        Assert.Equal(MuseGlimmerDFlashKit.Block - 1, d.DraftTokensPerRound);
+        d.DefaultDrafts = 2;
+        Assert.Equal(2, d.DraftTokensPerRound);
+        d.RequestedDrafts = MuseGlimmerDFlashKit.Block - 1;   // wider than the default: the explicit K wins
+        Assert.Equal(MuseGlimmerDFlashKit.Block - 1, d.DraftTokensPerRound);
+        d.RequestedDrafts = 1;                                  // narrower: wins too
+        Assert.Equal(1, d.DraftTokensPerRound);
+        d.RequestedDrafts = 99;                                 // capped at the block
+        Assert.Equal(MuseGlimmerDFlashKit.Block - 1, d.DraftTokensPerRound);
+    }
+
+    [Fact]
     public void OpenRoundsInject_Cpu() => MuseGlimmerDFlashKit.AssertOpenRoundsInject(Open, _dir, _out);
 
     [Fact]
