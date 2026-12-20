@@ -408,6 +408,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
                     throw new NotSupportedException("A q8_0 K/V cache (--cache-type-k/-v q8_0 or DOTLLM_CUDA_QWEN4EXP_KV=q8_0): qwen4exp.ptx has no Q8_0 K/V kernels (stale build); rebuild native/ptx with native/build.ps1.");
                 model._q4eKvQ8 = true;
             }
+            if (edge0Pack is null)
+            {
+                int ctx = Math.Min(moeOffload?.ContextTokens ?? 4096, config.MaxSequenceLength);
+                model.ProveMinimumForward(ctx, PlannerKvBytes(config, model._attentionLayerCount, ctx, moeOffload ?? new MoeOffloadOptions()));
+            }
             return model;
         }
         catch
@@ -727,6 +732,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         // ── embedding -> HiddenState (F32) -> 4 residual streams ──
         if (Q4StageProfile is not null) { _stream.Synchronize(); _q4StageT0 = System.Diagnostics.Stopwatch.GetTimestamp(); }
         Q4EmbedRows(tokens, tc);
+        ApplyModelEmbedding(tc);   // #2332: embedding LoRA on the F32 rows, before the 4-stream broadcast
         _kernels.LaunchQ4eBroadcast(reference, _state.HiddenState, q4.Residual, tc, S, H, streamH);
         Q4Stage("embed");
 
@@ -770,6 +776,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
             Q4GrReadFrom(q4.Head, resRows, n, wantInject: false, Qwen4ExpLoraSites.HeadHc);
             _state.EnsureLogitsCapacity(n);
             GemmLmHead(_outputDevice, _outputQt, _state.NormOutput, _state.Logits, _outputOutputDim, _outputInputDim, n);
+            ApplyModelHead(_state.NormOutput, n);   // #2332: LM-head LoRA on the raw logits of this tile
             Q4Stage("head");
             _stream.Synchronize();
             long bytes = (long)n * Config.VocabSize * sizeof(float);

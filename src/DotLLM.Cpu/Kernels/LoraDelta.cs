@@ -57,7 +57,7 @@ public static unsafe class LoraDelta
                              int seqLen, int inputDim, int outputDim, int rank, float scale,
                              nint aTransposedHandle = 0)
     {
-        if (seqLen <= 0 || rank <= 0) return;
+        if (seqLen <= 0 || rank <= 0 || scale == 0f) return;   // a site at scale 0 adds nothing and never reads its factors: 0 * NaN would leak (#2422)
 
         // Stage 1: tmp[t, r] = sum_i x[t, i] · B[r, i].
         // GemmF32 contracts as C[N, M] = B[N, K] × A[M, K]^T, so we pass
@@ -128,7 +128,7 @@ public static unsafe class LoraDelta
                              LoraWeightDType bDType, LoraWeightDType aDType,
                              nint aTransposedHandle = 0)
     {
-        if (seqLen <= 0 || rank <= 0) return;
+        if (seqLen <= 0 || rank <= 0 || scale == 0f) return;   // a site at scale 0 adds nothing and never reads its factors: 0 * NaN would leak (#2422)
 
         // Fast path: both F32 — go straight to the existing kernel without
         // copies. Common when callers haven't migrated to the dtype-aware path.
@@ -362,7 +362,7 @@ public static unsafe class LoraDelta
         LoraWeightDType aDType, ComputeThreadPool? pool = null,
         nint aTransposedHandle = 0)
     {
-        if (seqLen <= 0 || rank <= 0) return;
+        if (seqLen <= 0 || rank <= 0 || scale == 0f) return;   // a site at scale 0 adds nothing and never reads its factors: 0 * NaN would leak (#2422)
         if (inputDim % 32 != 0)
             throw new ArgumentException(
                 $"Q8_0 LoRA with pre-quantised x requires inputDim multiple of 32, got {inputDim}.",

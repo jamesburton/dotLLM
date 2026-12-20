@@ -14,9 +14,10 @@ public sealed unsafe class Lfm2LoraTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "dotllm-lfm-lora-" + Guid.NewGuid().ToString("N"));
     private readonly List<IDisposable> _owned = [];
-    internal static ModelConfig Config => new()
+    internal static ModelConfig Config => ConfigFor(48);
+    internal static ModelConfig ConfigFor(int vocab) => new()
     {
-        Architecture = Architecture.Lfm2Moe, HiddenSize = 32, VocabSize = 48, IntermediateSize = 64,
+        Architecture = Architecture.Lfm2Moe, HiddenSize = 32, VocabSize = vocab, IntermediateSize = 64,
         NumLayers = 3, NumAttentionHeads = 4, NumKvHeads = 2, HeadDim = 8, MaxSequenceLength = 32,
         ShortConvCacheLength = 3, HybridLayout = new() { LayerKind = [HybridLayerKind.ShortConv, HybridLayerKind.Attention, HybridLayerKind.ShortConv], HeadCountKv = [0, 2, 0], FeedForwardLength = [64, 64, 64] },
         Moe = new() { NumExperts = 2, NumExpertsPerTok = 2, MoeIntermediateSize = 64, MlpOnlyLayers = [0], SigmoidGating = true, NormTopKProb = true }
@@ -33,7 +34,7 @@ public sealed unsafe class Lfm2LoraTests : IDisposable
         _ when site.EndsWith("down_proj") => (2, 64, 32, "ffn_down_exps", 2048),
         _ => (2, 32, 64, site.EndsWith("gate_proj") ? "ffn_gate_exps" : "ffn_up_exps", 2048)
     };
-    internal static byte[] Build(Func<string, float[], float[]>? edit = null)
+    internal static byte[] Build(Func<string, float[], float[]>? edit = null, int vocab = 48, bool withHead = false)
     {
         var w = new GgufWriter(); var rng = new Random(1027);
         void Add(string name, int[] shape, bool norm = false)
@@ -44,7 +45,7 @@ public sealed unsafe class Lfm2LoraTests : IDisposable
             var bytes = new byte[n * 4]; Buffer.BlockCopy(values, 0, bytes, 0, bytes.Length);
             w.AddTensor(name, shape, (uint)QuantizationType.F32, bytes);
         }
-        Add("token_embd.weight", [32, 48]); Add("token_embd_norm.weight", [32], true);
+        Add("token_embd.weight", [32, vocab]); Add("token_embd_norm.weight", [32], true);
         for (int l = 0; l < 3; l++)
         {
             string p = $"blk.{l}."; Add(p + "attn_norm.weight", [32], true); Add(p + "ffn_norm.weight", [32], true);
@@ -53,6 +54,7 @@ public sealed unsafe class Lfm2LoraTests : IDisposable
             if (l == 0) { Add(p + "ffn_gate.weight", [32, 64]); Add(p + "ffn_up.weight", [32, 64]); Add(p + "ffn_down.weight", [64, 32]); }
             else { Add(p + "ffn_gate_inp.weight", [32, 2]); Add(p + "ffn_gate_exps.weight", [32, 64, 2]); Add(p + "ffn_up_exps.weight", [32, 64, 2]); Add(p + "ffn_down_exps.weight", [64, 32, 2]); }
         }
+        if (withHead) Add("output.weight", [32, vocab]);   // model-site suites (#2334): an untied checkpoint (added LAST so the other tensors draw the same random values tied or not)
         return w.Build();
     }
     private Lfm2MoeTransformerModel Load(string name, Func<string, float[], float[]>? edit = null)

@@ -412,6 +412,7 @@ public static unsafe partial class PeftAdapterLoader
         // are factorized into per-expert entries after the collection pass.
         var wrapperPending = new Dictionary<(int Layer, LoraRegion Region, bool Inner), PendingPair>();
         var unrecognised = new List<string>();
+        var baseTableCopies = new List<SafetensorsTensorDescriptor>();
         // Vision-tower / projector pairs (#2170), keyed by (index, site), plus tensors under the vision tower that no site maps to.
         var visionPending = new Dictionary<(int Index, string Site), PendingPair>();
         var visionRefused = new List<string>();
@@ -419,9 +420,28 @@ public static unsafe partial class PeftAdapterLoader
         foreach (var tensor in file.Tensors)
         {
             // DoRA is not additive and no vision host applies the per-output magnitude: a vision-tower magnitude vector is refused by name (#2171, #2170), never dropped.
-            if (MagnitudeSuffixRegex.IsMatch(tensor.Name) && VisionMagnitudeRegex.IsMatch(tensor.Name))
+            if (MagnitudeSuffixRegex.IsMatch(tensor.Name) && (VisionMagnitudeRegex.IsMatch(tensor.Name) || GlimmerVisionRootRegex.IsMatch(tensor.Name)))
                 throw new NotSupportedException(
                     $"PEFT adapter has a DoRA magnitude vector on the vision tower ('{tensor.Name}'): DoRA is not supported on vision-tower / projector sites, which would run as plain LoRA.");
+            if (GlimmerVisionPathRegex.Match(tensor.Name) is { Success: true } gm)
+            {
+                // Muse Glimmer 1.5 (HF modeling_muse_glimmer.py): vision_tower.{patch_embedder.patch_embedding, layers.N.attn.{q,k,v}_proj|proj, layers.N.mlp.fc1|fc2}, vision_adapter.fc1|fc2, vision_projection
+                if (!TryMapGlimmerVisionPath(gm.Groups["root"].Value, gm.Groups["path"].Value, out int gIndex, out string gSite)) { visionRefused.Add(tensor.Name); continue; }
+                var gk = (gIndex, gSite);
+                if (!visionPending.TryGetValue(gk, out var gp)) visionPending[gk] = gp = new PendingPair();
+                gp.FoldTemporal = gSite == VisionLoraSites.PatchEmbd;
+                if (gm.Groups["which"].Value == "A")
+                {
+                    if (gp.AAssigned) throw new InvalidDataException($"PEFT adapter has duplicate lora_A entry for vision {VisionLoraSites.TensorName(gIndex, gSite)}.");
+                    gp.AAssigned = true; gp.ATensor = tensor;
+                }
+                else
+                {
+                    if (gp.BAssigned) throw new InvalidDataException($"PEFT adapter has duplicate lora_B entry for vision {VisionLoraSites.TensorName(gIndex, gSite)}.");
+                    gp.BAssigned = true; gp.BTensor = tensor;
+                }
+                continue;
+            }
             if (VisionPathRegex.Match(tensor.Name) is { Success: true } vm)
             {
                 if (!TryMapVisionPath(vm.Groups["path"].Value, out int vIndex, out string vSite)) { visionRefused.Add(tensor.Name); continue; }
@@ -441,8 +461,15 @@ public static unsafe partial class PeftAdapterLoader
             }
             // Embedding / lm_head LoRA (#2173) are model-level sites, applied by the host; a modules_to_save / trainable-token replacement weight is refused by name. They were
             // silently skipped here before (an adapter that changed the embedding ran with the change dropped).
-            if (TryClaimModelSiteTensor(adapter.Name, tensor, pending)) continue;
+            if (TryClaimModelSiteTensor(adapter.Name, tensor, pending, baseTableCopies)) continue;
 
+            if (MagnitudeSuffixRegex.Match(tensor.Name) is { Success: true } siteMagMatch && TryModelSiteOfMagnitude(tensor.Name, siteMagMatch.Index) is { } magSite)
+            {
+                // DoRA magnitude of the embedding / LM head (#2334): keyed like the site's factor pair
+                if (!magnitudes.TryAdd((LoraAdapter.ModelLayerIndex, magSite, LoraRegion.Any), tensor))
+                    throw new InvalidDataException($"PEFT adapter has duplicate lora_magnitude_vector entry for '{magSite}'.");
+                continue;
+            }
             if (MagnitudeSuffixRegex.Match(tensor.Name) is { Success: true } magMatch)
             {
                 // DoRA magnitude vector: resolve its site by pretending it is the site's lora_A tensor.
@@ -635,9 +662,11 @@ public static unsafe partial class PeftAdapterLoader
             }
         }
 
+        RequireBaseTableCopiesMatch(adapter.Name, baseTableCopies, pending);
+
         if (visionRefused.Count > 0)
             throw new NotSupportedException(
-                "PEFT adapter targets vision-tower modules that have no LoRA site in dotLLM (supported: visual.patch_embed.proj, visual.blocks.{i}.attn.qkv / attn.proj / mlp.linear_fc1 / mlp.linear_fc2, "
+                "PEFT adapter targets vision-tower modules that have no LoRA site in dotLLM (supported: Muse Glimmer vision_tower.patch_embedder.patch_embedding / layers.{i}.attn.q_proj|k_proj|v_proj|proj / mlp.fc1|fc2, vision_adapter.fc1|fc2, vision_projection; Qwen3-VL visual.patch_embed.proj, visual.blocks.{i}.attn.qkv / attn.proj / mlp.linear_fc1 / mlp.linear_fc2, "
                 + "visual.merger.linear_fc1 / linear_fc2; deepstack mergers and the norms are not adaptable). Refused: " + string.Join(", ", visionRefused.Take(5)));
 
         if (unrecognised.Count > 0)
@@ -658,7 +687,7 @@ public static unsafe partial class PeftAdapterLoader
                 throw new InvalidDataException($"PEFT adapter has only one of lora_A / lora_B for vision {VisionLoraSites.TensorName(vIndex, vSite)}.");
             // This site's own rank and scale like every text site (#2172): rank_pattern / alpha_pattern / use_rslora resolve per module; the tensors must agree.
             var vres = rules.Resolve(PeftSiteRules.ModuleKey(vp.ATensor.Name));
-            var vlw = LoadVisionPair(file, vp, vres.Rank, vIndex, vSite, preserveSourceDType);
+            var vlw = LoadVisionPair(file, vp, vres.Rank, vIndex, vSite, preserveSourceDType, vp.FoldTemporal);
             float vScale = (float)vres.Scale;
             bool vUniform = vres.Rank == adapterRank && vScale == adapter.Alpha / adapter.Rank;
             adapter.AddVisionWeights(vIndex, vSite, vUniform ? vlw : vlw with { SiteRank = vres.Rank, SiteScale = vScale });
@@ -923,6 +952,42 @@ public static unsafe partial class PeftAdapterLoader
         @"^(?:base_model\.(?:model\.)?)?(?:model\.)?visual\.(?<path>.+?)\.lora_(?<which>A|B)(?:\.default)?\.weight$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    private static readonly Regex GlimmerVisionPathRegex = new(
+        @"^(?:base_model\.(?:model\.)?)?(?:model\.)?(?<root>vision_tower|vision_adapter|vision_projection)(?:\.(?<path>.+?))?\.lora_(?<which>A|B)(?:\.default)?\.weight$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex GlimmerVisionRootRegex = new(@"^(?:base_model\.(?:model\.)?)?(?:model\.)?(?:vision_tower|vision_adapter|vision_projection)\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex GlimmerBlockRegex = new(@"^layers\.(?<i>\d+)\.(?<m>attn\.q_proj|attn\.k_proj|attn\.v_proj|attn\.proj|mlp\.fc1|mlp\.fc2)$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>Maps a Muse Glimmer HF module (root + path) to a vision LoRA site; false for modules with no site (norms, position table, rotary).</summary>
+    internal static bool TryMapGlimmerVisionPath(string root, string path, out int index, out string site)
+    {
+        index = 0; site = "";
+        switch (root)
+        {
+            case "vision_projection": if (path.Length != 0) return false; site = VisionLoraSites.Mm2; return true;
+            case "vision_adapter":
+                if (path == "fc1") { site = VisionLoraSites.Mm0; return true; }
+                if (path == "fc2") { site = VisionLoraSites.Mm1; return true; }
+                return false;
+        }
+        if (path == "patch_embedder.patch_embedding") { site = VisionLoraSites.PatchEmbd; return true; }
+        var m = GlimmerBlockRegex.Match(path);
+        if (!m.Success) return false;
+        index = int.Parse(m.Groups["i"].Value, System.Globalization.CultureInfo.InvariantCulture);
+        site = m.Groups["m"].Value switch
+        {
+            "attn.q_proj" => VisionLoraSites.AttnQ,
+            "attn.k_proj" => VisionLoraSites.AttnK,
+            "attn.v_proj" => VisionLoraSites.AttnV,
+            "attn.proj" => VisionLoraSites.AttnOut,
+            "mlp.fc1" => VisionLoraSites.FfnUp,
+            _ => VisionLoraSites.FfnDown,
+        };
+        return true;
+    }
+
     private static readonly Regex VisionMagnitudeRegex = new(@"^(?:base_model\.(?:model\.)?)?(?:model\.)?visual\.", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static readonly Regex VisionBlockRegex = new(@"^blocks\.(?<i>\d+)\.(?<m>attn\.qkv|attn\.proj|mlp\.linear_fc1|mlp\.linear_fc2)$",
@@ -951,7 +1016,7 @@ public static unsafe partial class PeftAdapterLoader
         return true;
     }
 
-    private static LoraLayerWeights LoadVisionPair(SafetensorsFile file, PendingPair pair, int rank, int index, string site, bool preserveSourceDType)
+    private static LoraLayerWeights LoadVisionPair(SafetensorsFile file, PendingPair pair, int rank, int index, string site, bool preserveSourceDType, bool foldTemporal = false)
     {
         string label = VisionLoraSites.TensorName(index, site);
         var aT = pair.ATensor; var bT = pair.BTensor;
@@ -1004,6 +1069,34 @@ public static unsafe partial class PeftAdapterLoader
         if (aT.Shape.Length != 2 || bT.Shape.Length != 2) throw new InvalidDataException($"PEFT vision LoRA {label}: unexpected lora tensor rank ({aT.Shape.Length}-D / {bT.Shape.Length}-D).");
         int inputDim = aT.Shape[1];
         long bElems = (long)rank * inputDim;
+        if (foldTemporal)
+        {
+            // Muse Glimmer patch Linear over [t][c][ky][kx] (HF patchify "temporal, channel"): delta = B . (A_0 + A_1) over the single-frame im2col row [c][ky][kx]
+            const int Temporal = 2;
+            if (inputDim % Temporal != 0) throw new InvalidDataException($"PEFT vision LoRA {label}: lora_A input dimension {inputDim} is not a multiple of the {Temporal} temporal taps.");
+            int half = inputDim / Temporal;
+            nint bFold = LoraAdapter.AllocAligned((long)rank * half), aFold = LoraAdapter.AllocAligned(bElemsOut);
+            try
+            {
+                float* tmp = (float*)LoraAdapter.AllocAligned(bElems);
+                try
+                {
+                    CopyTensorAsF32(file, aT, tmp, bElems);
+                    float* d = (float*)bFold;
+                    for (int r = 0; r < rank; r++)
+                        for (int j = 0; j < half; j++) d[(long)r * half + j] = tmp[(long)r * inputDim + j] + tmp[(long)r * inputDim + half + j];
+                }
+                finally { System.Runtime.InteropServices.NativeMemory.AlignedFree(tmp); }
+                CopyTensorAsF32(file, bT, (float*)aFold, bElemsOut);
+            }
+            catch
+            {
+                System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)aFold);
+                System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)bFold);
+                throw;
+            }
+            return new LoraLayerWeights(aFold, bFold, half, outputDim, LoraWeightDType.F32);
+        }
         if (preserveSourceDType && aT.DType == bT.DType && aT.DType is SafetensorsDType.F16 or SafetensorsDType.BF16)
         {
             var dt = aT.DType == SafetensorsDType.F16 ? LoraWeightDType.F16 : LoraWeightDType.BF16;
@@ -1407,5 +1500,7 @@ public static unsafe partial class PeftAdapterLoader
         public bool BAssigned;
         public SafetensorsTensorDescriptor ATensor;
         public SafetensorsTensorDescriptor BTensor;
+        /// <summary>Muse Glimmer patch embedding: lora_A is [r, T*C*kh*kw] (temporal outermost); the T slices fold by summation (a still image feeds each the same frame).</summary>
+        public bool FoldTemporal;
     }
 }

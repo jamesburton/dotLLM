@@ -37,7 +37,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         public string? Prompt { get; set; }
 
         [CommandOption("--image")]
-        [Description("Image file (PNG or binary PPM) to include in the prompt; repeatable. Needs a vision model (Inkling 2 or Bonsai 2.5) and its mmproj GGUF " +
+        [Description("Image file (PNG or binary PPM) to include in the prompt; repeatable. Needs a vision model (Inkling 2, Bonsai 2.5 or Muse Glimmer 1.5) and its mmproj GGUF " +
                      "(--mmproj, or an *mmproj*.gguf next to the model). The prompt is wrapped as one user turn: the images first, then the text.")]
         public string[] Images { get; set; } = Array.Empty<string>();
 
@@ -588,15 +588,38 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             // THE shared dispatch (#790) behind serve/run/chat: resolves --device (auto = CUDA, then Vulkan, then CPU with a
             // warning), loads per architecture (Vulkan #259, CUDA full/partial #729/#291, CPU hybrids), and refuses to turn an
             // explicit GPU request into a CPU run.
+            // #2299: qwen4exp on an explicit Vulkan device stores tq8 K/V unless a flag or DOTLLM_VK_QWEN4EXP_KV chose a format.
+            if (DotLLM.Server.Qwen4ExpKv.DefaultFormat(config, DotLLM.Server.Qwen4ExpKv.BackendOfDevice(settings.Device), kvStorageRequest.KeyText, kvStorageRequest.ValueText,
+                    settings.CacheWindow, !string.IsNullOrEmpty(settings.SpeculativeModel), DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eDefaultKv)
+            {
+                settings.CacheTypeK = q4eDefaultKv;
+                settings.CacheTypeV = q4eDefaultKv;
+                DotLLM.Cli.Helpers.KvStorageCli.TryBuild(settings.CacheTypeK, settings.CacheTypeV, settings.KvQuantK, settings.KvQuantV, settings.CacheWindow, out kvStorageRequest, out _);
+                if (!settings.Json) AnsiConsole.MarkupLine($"[dim]{Markup.Escape(DotLLM.Server.Qwen4ExpKv.DefaultNotice)}[/]");
+                else Console.Error.WriteLine(DotLLM.Server.Qwen4ExpKv.DefaultNotice);
+            }
             // #2309: a qwen4exp K/V request that cannot run is refused before the weights load (the post-load Apply repeats the backend-specific rules for an auto device).
             if (DotLLM.Cli.Helpers.KvStorageCli.Qwen4ExpRefusal(config, kvStorageRequest.KeyText, kvStorageRequest.ValueText, settings.CacheWindow, settings.Device,
                     isEdge0: DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eRefusal)
                 throw new DotLLM.Server.DeviceUnavailableException(q4eRefusal);
             DotLLM.Server.DeviceLoadResult loaded;
+            // #2299: under `auto` the backend is known only after resolution; the loader plans tq8 when a candidate is Vulkan and the same skips hold.
+            bool q4eAutoDefault = DotLLM.Server.Qwen4ExpKv.IsAutoDevice(settings.Device)
+                && DotLLM.Server.Qwen4ExpKv.DefaultFormat(config, DotLLM.Server.KvBackendKind.Vulkan, kvStorageRequest.KeyText, kvStorageRequest.ValueText,
+                    settings.CacheWindow, !string.IsNullOrEmpty(settings.SpeculativeModel), DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is not null;
             (loaded, deviceOutcome) = DeviceCli.Load(gguf, config, settings.Device, settings.GpuLayers,
                 new ThreadingConfig(settings.Threads, settings.DecodeThreads, settings.NumaPin, settings.PCoreOnly),
                 resolvedPath, MoeOffloadCli.Build(settings.MoeValues), settings.PrefillChunkSize,
-                DotLLM.Server.DeviceModelLoader.PlanKv(config, kvStorageRequest.KeyText, kvStorageRequest.ValueText, settings.CacheWindow));   // TurboQuant, and #2309 a qwen4exp q8_0 / f16 flag
+                DotLLM.Server.DeviceModelLoader.PlanKv(config, kvStorageRequest.KeyText, kvStorageRequest.ValueText, settings.CacheWindow),   // TurboQuant, and #2309 a qwen4exp q8_0 / f16 flag
+                q4eAutoDefault);
+            if (loaded.DefaultedKvFormat is { } q4eAutoKv)
+            {
+                settings.CacheTypeK = q4eAutoKv;
+                settings.CacheTypeV = q4eAutoKv;
+                DotLLM.Cli.Helpers.KvStorageCli.TryBuild(settings.CacheTypeK, settings.CacheTypeV, settings.KvQuantK, settings.KvQuantV, settings.CacheWindow, out kvStorageRequest, out _);
+                if (!settings.Json) AnsiConsole.MarkupLine($"[dim]{Markup.Escape(DotLLM.Server.Qwen4ExpKv.DefaultNoticeFor(auto: true))}[/]");
+                else Console.Error.WriteLine(DotLLM.Server.Qwen4ExpKv.DefaultNoticeFor(auto: true));
+            }
             model = loaded.Model;
             if (DotLLM.Cli.Helpers.TensorOverlayCli.TryVerifyApplied(gguf) is { } notApplied)
             {
@@ -610,7 +633,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                     throw new NotSupportedException($"--dflash: {model.GetType().Name} cannot drive a DFlash drafter (qwen35 targets on CPU, CUDA or Vulkan only for now).");
                 dflashTarget.AttachDFlashDrafter(settings.DFlash);
             }
-            else if (!settings.NoMtp && (settings.DSpark is not null || model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost))
+            else if (!settings.NoMtp && (settings.DSpark is not null || model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost or DotLLM.Models.Architectures.DSpark.IInkling2DrafterRefusal))
             {
                 // Inkling 2 DSpark drafter (#2039): explicit --dspark is fatal on failure, an auto-detected sibling is logged and ignored.
                 try
@@ -833,7 +856,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             {
                 if (model is DotLLM.Core.Vision.IImageInputModel imageCapable) imageCapable.EnsureImagesSupported();   // before the encode
                 if (model is not DotLLM.Core.Vision.IImageInputModel)
-                    throw new NotSupportedException($"--image: the {config.Architecture} model does not accept image input (supported: Inkling 2 and Bonsai 2.5 / Qwen3.5+ hybrid with a Qwen3-VL mmproj).");
+                    throw new NotSupportedException($"--image: the {config.Architecture} model does not accept image input (supported: Inkling 2, Bonsai 2.5 / Qwen3.5+ hybrid with a Qwen3-VL mmproj, and Muse Glimmer 1.5 with its mmproj).");
                 if (gguf is null) throw new NotSupportedException("--image needs a GGUF model with an embedded chat template.");
                 // A LoRA adapter rides the image prefill (#2097) on a model that applies it there; any other model would silently run the base model: refuse, as the server does.
                 if (loraAdapter is not null && !DotLLM.Core.Lora.VisionLoraSites.IsVisionOnly(loraAdapter) && model is not DotLLM.Core.Vision.IImageInputModel { SupportsImageLora: true })
@@ -931,7 +954,11 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             Threading = threadingInfo,
             Images = imageEmbeddings,
             ImagePlaceholderTokenId = imageEmbeddings is null ? null : tokenizer.Encode(DotLLM.Models.Vision.VisionSupport.ImagePlaceholderText(config.Architecture)) is { Length: 1 } ph ? ph[0]
-                : throw new InvalidOperationException("the tokenizer does not map the image placeholder to a single token")
+                : throw new InvalidOperationException("the tokenizer does not map the image placeholder to a single token"),
+            ImageStartTokenId = imageEmbeddings is null || DotLLM.Models.Vision.VisionSupport.ImageBoundaryTexts(config.Architecture) is not { } bs ? null
+                : tokenizer.Encode(bs.Start) is { Length: 1 } sId ? sId[0] : throw new InvalidOperationException("the tokenizer does not map the image start marker to a single token"),
+            ImageEndTokenId = imageEmbeddings is null || DotLLM.Models.Vision.VisionSupport.ImageBoundaryTexts(config.Architecture) is not { } be ? null
+                : tokenizer.Encode(be.End) is { Length: 1 } eId ? eId[0] : throw new InvalidOperationException("the tokenizer does not map the image end marker to a single token")
         };
 
         if (!settings.Json)
@@ -1094,12 +1121,26 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             else if (settings.Paged && kvConfig.IsQuantized)
             {
                 Console.Error.WriteLine("WARNING: Paged KV-cache supports q8_0 K+V only (uniform, non-hybrid models); using quantized simple cache.");
+                try { DotLLM.Engine.KvCache.QuantizedKvCache.ValidateHeadDim(kvConfig.KeyDType, kvConfig.ValueDType, config.HeadDim); }
+                catch (ArgumentException ex)
+                {
+                    if (!settings.Json) AnsiConsole.MarkupLine($"[red]{Markup.Escape(ex.Message)}[/]");
+                    else Console.Error.WriteLine($"Error: {ex.Message}");
+                    return 1;
+                }
                 kvFactory = (cfg, size) => new DotLLM.Engine.KvCache.QuantizedKvCache(
                     DotLLM.Core.Attention.KvGeometry.FromConfig(cfg, model?.SupportsCompactSlidingKv == true), size,
                     kvConfig.KeyDType, kvConfig.ValueDType, kvConfig.MixedPrecisionWindowSize);
             }
             else if (kvConfig.IsQuantized)
             {
+                try { DotLLM.Engine.KvCache.QuantizedKvCache.ValidateHeadDim(kvConfig.KeyDType, kvConfig.ValueDType, config.HeadDim); }
+                catch (ArgumentException ex)
+                {
+                    if (!settings.Json) AnsiConsole.MarkupLine($"[red]{Markup.Escape(ex.Message)}[/]");
+                    else Console.Error.WriteLine($"Error: {ex.Message}");
+                    return 1;
+                }
                 kvFactory = (cfg, size) => new DotLLM.Engine.KvCache.QuantizedKvCache(
                     DotLLM.Core.Attention.KvGeometry.FromConfig(cfg, model?.SupportsCompactSlidingKv == true), size,
                     kvConfig.KeyDType, kvConfig.ValueDType, kvConfig.MixedPrecisionWindowSize);
@@ -1264,13 +1305,29 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
             else if (timings.KvCacheBytes > 0)
                 kvCacheBytes = timings.KvCacheBytes;
             else if (kvConfig.IsTurboQuantAny)
-                kvCacheBytes = DotLLM.Core.Attention.TurboQuantInPlaceSupport.KvBytesPerToken(config, kvConfig) * cacheSize;   // codes + norms, not F16 (#1892)
+            {
+                // Codes + norms, not F16 (#1892); rings, guard words and scratch through the shared estimate when the cache keeps compact windows (#2440).
+                var tqGeom = DotLLM.Core.Attention.KvGeometry.FromConfig(config, model.SupportsCompactSlidingKv);
+                var tqLayout = new DotLLM.Core.Attention.TurboQuantLayout(config.HeadDim, config.NumKvHeads, kvConfig.TurboQuantBits,
+                    DotLLM.Core.Attention.TurboQuantLayout.DefaultNorm);
+                kvCacheBytes = tqGeom.HasSlidingWindows && tqGeom.IsUniform
+                    ? DotLLM.Core.Attention.KvMemoryEstimate.Estimate(tqGeom, cacheSize, DotLLM.Core.Attention.KvLayouts.TurboQuant(tqLayout),
+                        DotLLM.Core.Attention.KvMoveScratch.Persistent, 256, growOnly: true).ResidentBytes
+                    : DotLLM.Core.Attention.TurboQuantInPlaceSupport.KvBytesPerToken(config, kvConfig) * cacheSize;
+            }
             else if (kvConfig.IsQuantized)
                 kvCacheBytes = ComputeQuantizedKvBytes(config, cacheSize, kvConfig);
             else
-                kvCacheBytes = (long)DotLLM.Core.Attention.KvGeometry.SlotCount(config) * 2 * cacheSize
-                    * config.NumKvHeads * config.HeadDim
-                    * (model is DotLLM.Cuda.CudaTransformerModel ? sizeof(ushort) : sizeof(float));
+            {
+                // Fallback when the cache reported no bytes: the shared estimate, rings included (#2440), not slots x context x row.
+                var geom = DotLLM.Core.Attention.KvGeometry.FromConfig(config, model.SupportsCompactSlidingKv);
+                int elem = model is DotLLM.Cuda.CudaTransformerModel ? sizeof(ushort) : sizeof(float);
+                // An unchunked prompt regrows every ring to the prompt length (CPU: preferred chunk 0), which the peak includes.
+                int append = settings.PrefillChunkSize > 0 ? Math.Min(settings.PrefillChunkSize, promptLen)
+                    : model.PreferredPrefillChunkTokens > 0 ? Math.Min(model.PreferredPrefillChunkTokens, promptLen) : promptLen;
+                kvCacheBytes = DotLLM.Core.Attention.KvMemoryEstimate.Estimate(geom, cacheSize,
+                    DotLLM.Core.Attention.KvLayouts.Dense(geom, elem), DotLLM.Core.Attention.KvMoveScratch.None, appendRows: append).PeakBytes;
+            }
             // R4-interleaved buffers are a second, committed copy of the weights held alongside
             // the mapped file — counting only the mapping understates the footprint by ~2x.
             long repackedBytes = model.RepackedWeightBytes;
@@ -1341,6 +1398,13 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                         SpeculativeDraftTokens = timings.SpeculativeDraftTokens,
                         SpeculativeAcceptedTokens = timings.SpeculativeAcceptedTokens,
                         SpeculativeAcceptanceRate = timings.SpeculativeAcceptanceRate,
+                        SpeculativeSources = generator.LastDraftPlanner is { } sp
+                            ? new RunDraftSourcesDto
+                            {
+                                ForcedRounds = sp.ForcedRounds, ForcedDrafted = sp.ForcedDrafted, ForcedAccepted = sp.ForcedAccepted,
+                                SuffixRounds = sp.SuffixRounds, SuffixDrafted = sp.SuffixDrafted, SuffixAccepted = sp.SuffixAccepted,
+                            }
+                            : null,
                     },
                     Memory = new RunMemoryDto
                     {
@@ -1389,7 +1453,10 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                     repackedBytes > 0 ? "(memory-mapped, +repacked below)" : "(memory-mapped)")));
                 if (repackedBytes > 0)
                     bodyLines.Add(new Markup(MemLine("Repacked (R4)", repackedBytes, "(committed)")));
-                bodyLines.Add(new Markup(MemLine("Compute", computeBytes, null)));
+                // A GPU model reports its device-side weight image here too (ComputeMemoryBytes = scratch + uploaded weights), so on UMA
+                // (zero-copy import) or a resident copy it overlaps the "Weights" line; say so rather than leave a silent double count (#2410).
+                bodyLines.Add(new Markup(MemLine("Compute", computeBytes,
+                    computeBytes >= modelWeightsBytes && modelWeightsBytes > 0 ? "(incl. device weight image)" : null)));
                 string kvLabel = hybridKv is not null
                     ? $"({cacheSize} slots, {hybridKv.Value.Text})"
                     : kvConfig.IsTurboQuantAny
@@ -1408,6 +1475,9 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                     bodyLines.Add(new Markup("  [yellow]hint:[/] [dim]the model emitted its end-of-turn token immediately. `run` is raw completion with no chat template; " +
                         "instruction-tuned models (Gemma, Llama-Instruct, Qwen-Instruct...) do this on a bare question (llama.cpp does too). " +
                         "Use `dotllm chat`, `dotllm serve`, or `--tools` (which applies the chat template).[/]"));
+
+                if (generator.LastDraftPlanner is { } srcPlanner)   // #2290: which draft source proposed what (the rest of the speculative totals is the MTP head)
+                    bodyLines.Add(new Markup($"  [dim]{Markup.Escape(srcPlanner.Describe())}[/]"));
 
                 var backendBits = $"sampler: {samplerPath}";
                 if (decodeGraph is not null)

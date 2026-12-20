@@ -106,6 +106,20 @@ public sealed unsafe class QuantizedKvCache : IQuantizedKvCache, IPerLayerKvCach
         : this(KvGeometry.Uniform(numLayers, numKvHeads, headDim), maxSeqLen,
                keyDType, valueDType, windowSize)
     {
+        ValidateHeadDim(keyDType, valueDType, headDim);
+    }
+
+    /// <summary>
+    /// Attention dequantizes one head (<paramref name="headDim"/> elements) at a time, so a Q8_0 / Q4_0 block must not straddle two heads (#2428).
+    /// Hosts call this at startup, before any request, so an unsupported <c>head_dim</c> is a clear configuration error rather than a failure on the first forward.
+    /// </summary>
+    /// <exception cref="ArgumentException">A side is Q8_0 / Q4_0 and <paramref name="headDim"/> is not a multiple of 32.</exception>
+    public static void ValidateHeadDim(KvCacheDType keyDType, KvCacheDType valueDType, int headDim)
+    {
+        if (headDim % BlockSize != 0 && (keyDType is KvCacheDType.Q8_0 or KvCacheDType.Q4_0 || valueDType is KvCacheDType.Q8_0 or KvCacheDType.Q4_0))
+            throw new ArgumentException(
+                $"A {keyDType}/{valueDType} KV cache needs head_dim to be a multiple of {BlockSize} (this model has {headDim}): attention reads one head at a time and a quantization block must not straddle two heads. Use an f16/f32 KV cache for this model.",
+                nameof(headDim));
     }
 
     /// <summary>
@@ -433,6 +447,7 @@ public sealed unsafe class QuantizedKvCache : IQuantizedKvCache, IPerLayerKvCach
         }
         _currentLength = rows;
         _quantizedLength = rows;
+        DotLLM.Core.Lora.LoraOwnership.Copy(src, this);   // the seeded rows carry the adapter that wrote them (#2359)
         return true;
     }
 

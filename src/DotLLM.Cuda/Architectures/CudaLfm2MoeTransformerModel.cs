@@ -169,10 +169,16 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel : IModel
                     return Enumerable.Range(0, e).Select(j => bank.Ptr + (nint)(j * stride)).ToArray();
                 }
                 bool allF32 = moe.GateExpsRawQt == QuantizationType.F32 && moe.UpExpsRawQt == QuantizationType.F32 && moe.DownExpsRawQt == QuantizationType.F32;
-                dst.Moe = new(e, moe.NumExpertsPerTok, h, f, true, UploadFloats(moe.Gate),
+                // #2239: Q8_0 router only on DOTLLM_MOE_ROUTER=q8_0 (the same host bytes the CPU and Vulkan read); F32 by default.
+                nint routerBf16 = moe.GateBf16(e, h);   // the default when the router is exactly BF16: 2 bytes/element, read in place
+                nint routerQ8 = routerBf16 != 0 ? 0 : moe.GateQ8(e, h);
+                nint router = routerBf16 != 0 ? UploadBytes(routerBf16, (long)e * h * 2)
+                            : routerQ8 != 0 ? UploadBytes(routerQ8, Dequantize.RowByteSize((long)e * h, QuantizationType.Q8_0)) : UploadFloats(moe.Gate);
+                dst.Moe = new(e, moe.NumExpertsPerTok, h, f, true, router,
                     Bank(moe.GateExpsRaw, moe.GateExpsRawQt, h, f), Bank(moe.UpExpsRaw, moe.UpExpsRawQt, h, f), Bank(moe.DownExpsRaw, moe.DownExpsRawQt, f, h),
                     0, 0, null, null, null, 0, allF32 ? MoePrecision.F32 : MoePrecision.Quantized,
-                    moe.GateExpsRawQt, moe.UpExpsRawQt, moe.DownExpsRawQt, QuantizationType.F32, QuantizationType.F32, QuantizationType.F32);
+                    moe.GateExpsRawQt, moe.UpExpsRawQt, moe.DownExpsRawQt, QuantizationType.F32, QuantizationType.F32, QuantizationType.F32,
+                    routerQuantType: routerBf16 != 0 ? QuantizationType.BF16 : routerQ8 != 0 ? QuantizationType.Q8_0 : QuantizationType.F32);
                 if (moe.SelectionBias is not null) dst.SelectionBias = UploadFloats(moe.SelectionBias);
             }
             else { dst.Gate = UploadProj(src.DenseGate); dst.Up = UploadProj(src.DenseUp); dst.Down = UploadProj(src.DenseDown); }
@@ -263,6 +269,7 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel : IModel
         fixed (int* p = positions) CudaDriverApi.cuMemcpyHtoD_v2(posDev, (nint)p, (nuint)(t * 4)).ThrowOnError();
         if (_embedLookupQt == QuantizationType.Q4_0) _lfm.EmbeddingQ4(_embedLookup, idDev, hidden, h, t, _stream.Handle);
         else _kernels.LaunchEmbeddingLookupF32(_embedLookup, _embedLookupQt, idDev, hidden, t, h, _stream.Handle);
+        if (_lora is { } msl) _modelSite!.ApplyEmbedding(msl.Weights, idDev, hidden, hiddenIsF16: false, t, _stream.Handle);   // #2332: embedding LoRA (this model has no embedding scale)
         long hb = (long)t * h * 4; float eps = Config.NormEpsilon;
         for (int i = 0; i < _layers.Length; i++)
         {
@@ -280,7 +287,7 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel : IModel
             if (l.Moe is { } moe)
             {
                 _moeScratch.EnsureCapacity(t, moe);
-                CudaGemm.LinearF32(_cublas.Handle, norm, moe.Router, _moeScratch.Logits, t, h, moe.NumExperts, _stream.Handle);
+                CudaMoeFfn.RouterLogits(_cublas.Handle, _kernels, norm, moe, _moeScratch.Logits, t, _stream.Handle);   // #2239: Q8_0 router read in place by default
                 LoraSite(i, "mlp.gate", norm, _moeScratch.Logits, t);   // router delta on the raw logits, before the sigmoid / selection bias / top-k
                 if (_lora is { } expertLora) expertLora.Layer = LoraSwapLayersMutant ? NextLayerWithSite(i, "mlp.gate") : i;
                 _lfm.Route(_moeScratch.Logits, l.SelectionBias, _moeScratch.TopkIdx, _moeScratch.TopkWeight, moe.NumExperts, moe.NumExpertsPerTok, t, _stream.Handle);
@@ -298,7 +305,9 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel : IModel
         }
         int rows = lastOnly ? 1 : t; nint headIn = hidden + (nint)((long)(t - rows) * h * 4);
         _kernels.LaunchRmsNormF32(headIn, _outputNorm, headIn, h, eps, rows, _stream.Handle);
-        nint logits = Scratch("logits", (long)rows * Config.VocabSize * 4); Project(_output, headIn, logits, rows); _stream.Synchronize();
+        nint logits = Scratch("logits", (long)rows * Config.VocabSize * 4); Project(_output, headIn, logits, rows);
+        if (_lora is { } mslh) _modelSite!.ApplyHead(mslh.Weights, headIn, logits, f16: false, rows, _stream.Handle);   // #2332: LM-head LoRA on the raw logits
+        _stream.Synchronize();
         var result = UnmanagedTensor.Allocate(new TensorShape(rows, Config.VocabSize), DType.Float32, -1);
         try { CudaDriverApi.cuMemcpyDtoH_v2(result.DataPointer, logits, (nuint)((long)rows * Config.VocabSize * 4)).ThrowOnError(); }
         catch { result.Dispose(); throw; }

@@ -40,7 +40,7 @@ layout(push_constant) uniform PushConstants {
 shared float i2Abs[128];
 shared int i2Q[128];
 
-uint f16bits(float x) { return packHalf2x16(vec2(x, 0.0)) & 0xFFFFu; }
+uint f16bits(float x) { return f16BitsRne(x); }
 
 // Stores one 128-element head row (thread d owns element d) into `cache` at row index `row` (= slot * nkv + head).
 void storeRow(float x, uint d, uint row, bool isK) {

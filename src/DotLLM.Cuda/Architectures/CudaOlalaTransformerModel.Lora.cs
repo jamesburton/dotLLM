@@ -27,6 +27,20 @@ internal enum CudaOlalaLoraMutant
     SharedUpReluBeforeDelta,
     /// <summary>The sequence-state ownership binding is not checked (the guard-removed control of the cross-adapter refusal test).</summary>
     NoOwnershipGuard,
+    /// <summary>The embedding delta is not applied (#2332).</summary>
+    SkipEmbedding,
+    /// <summary>The LM-head delta is not applied (#2332).</summary>
+    SkipHead,
+    /// <summary>The embedding gathers the column of token + 1 (#2332).</summary>
+    EmbeddingWrongToken,
+    /// <summary>The embedding reads its down factor row-major (#2332).</summary>
+    EmbeddingRowMajor,
+    /// <summary>DoRA: the g scale of both model sites is not applied (#2333).</summary>
+    DropDoraScale,
+    /// <summary>DoRA: g is read shifted by one feature (#2333).</summary>
+    DoraShiftedG,
+    /// <summary>DoRA: g is read in reverse feature order (#2333).</summary>
+    DoraReversedG,
 }
 
 /// <summary>
@@ -51,6 +65,22 @@ public sealed unsafe partial class CudaOlalaTransformerModel
     private ILoraAdapter? _lora;
     private CudaLoraWeightsF16? _loraWeights;
     private Dictionary<int, ExpertTables>? _loraExperts;
+
+    /// <summary>Holds the DoRA g vectors of the model sites (#2333); this host applies the deltas with its own kernels, so the applier part of the class is unused.</summary>
+    private CudaModelSiteLora? _doraG;
+
+    private static DotLLM.Core.Configuration.QuantizationType QtOf(OlalaWeightKind k) => k switch
+    {
+        OlalaWeightKind.Q8_0 => DotLLM.Core.Configuration.QuantizationType.Q8_0,
+        OlalaWeightKind.Q6_K => DotLLM.Core.Configuration.QuantizationType.Q6_K,
+        OlalaWeightKind.BF16 => DotLLM.Core.Configuration.QuantizationType.BF16,
+        _ => DotLLM.Core.Configuration.QuantizationType.F32,
+    };
+
+    private int DoraMutantCode => LoraMutant == CudaOlalaLoraMutant.DoraShiftedG ? 1 : LoraMutant == CudaOlalaLoraMutant.DoraReversedG ? 2 : 0;
+
+    /// <summary>The DoRA g of the active adapter's <paramref name="site"/> (null for plain LoRA).</summary>
+    private CudaModelSiteLora.DoraG? DoraOfSite(string site) => LoraActive ? _doraG?.DoraOf(_loraWeights!.Source, site) : null;
     private ILoraAdapter? _loraValidated;
 
     /// <summary>Pins the model-owned recurrent and K/V state to the adapter (or the base model) that advanced it, as on the CPU and Vulkan hosts (#2143).</summary>
@@ -90,7 +120,10 @@ public sealed unsafe partial class CudaOlalaTransformerModel
     {
         ArgumentNullException.ThrowIfNull(adapter);
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        OlalaLoraSites.Validate(adapter, nameof(CudaOlalaTransformerModel), Config);
+        // #2332: the embedding / LM-head sites are admitted once by LoraModelSites.Require and applied below; the per-layer contract sees the layer sites only.
+        LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaOlalaTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // a layer-level magnitude stays refused by name (#2375); embed_tokens + lm_head apply DoRA (#2333)
+        // #2401: the REAL adapter, never a view (a window drops out-of-range layers unseen); Validate also admits the two model sites.
+        OlalaLoraSites.Validate(adapter, nameof(CudaOlalaTransformerModel), Config, ModelSiteSupport.BothWithDora);
         _loraValidated = adapter;
     }
 
@@ -147,6 +180,8 @@ public sealed unsafe partial class CudaOlalaTransformerModel
             staged?.Dispose();
             throw;
         }
+        _doraG ??= new CudaModelSiteLora(null!) { DoraTables = site => site == LoraAdapter.EmbedTokensSite ? new CudaModelSiteLora.DoraTable(_embed, QtOf(_embedKind), OnDevice: true) : new CudaModelSiteLora.DoraTable(_output.Ptr, QtOf(_output.Kind), OnDevice: true) };
+        _doraG.EnsureDora(adapter);   // #2333: g from the device tables, before anything is enqueued (a refusal leaves the previous adapter staged)
         var oldW = _loraWeights; var oldT = _loraExperts;
         _loraWeights = staged; _loraExperts = tables;
         oldW?.Dispose();
@@ -210,6 +245,7 @@ public sealed unsafe partial class CudaOlalaTransformerModel
     private void DisposeLora()
     {
         _loraWeights?.Dispose(); _loraWeights = null;
+        _doraG?.Dispose(); _doraG = null;
         if (_loraExperts is not null) FreeExpertTables(_loraExperts);
         _loraExperts = null;
     }
@@ -258,6 +294,49 @@ public sealed unsafe partial class CudaOlalaTransformerModel
         for (int p = 0; p < passes; p++)
             _k.LoraDelta(x, b, a, tmp, y, rows, inDim, outDim, rank, scale, mode, relu2, _stream.Handle, LoraRankA(rank));
         return true;
+    }
+
+    private bool EmbeddingLoraActive()
+        => LoraActive && _loraWeights!.TryGet(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite, out _, out _, out _, out _, out _, out float scale) && (SiteScale(scale) != 0f || DoraOfSite(LoraAdapter.EmbedTokensSite) is not null);
+
+    /// <summary>
+    /// The embedding LoRA on the stored activations (#2332): the F32 column gather of the down factor, then stage 2 on the BF16 (or F32 control) rows, before anything else touches them.
+    /// A no-op without the site or at scale 0.
+    /// </summary>
+    private void ApplyModelEmbedding(nint idDev, nint res, int rows)
+    {
+        if (!LoraActive || LoraMutant == CudaOlalaLoraMutant.SkipEmbedding) return;
+        if (!_loraWeights!.TryGet(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite, out nint a, out nint b, out int vocab, out int hidden, out int rank, out float scale)) return;
+        scale = SiteScale(scale);
+        var dora = DoraOfSite(LoraAdapter.EmbedTokensSite);   // DoRA: g (.) (row + delta) on the raw row, before the L2 normalisation; at scale 0 the delta is zero but g still applies
+        if (scale == 0f) { if (dora is not null && LoraMutant != CudaOlalaLoraMutant.DropDoraScale) _k.LoraScaleCols(res, dora.Device, rows, hidden, f32y: false, _stream.Handle, DoraMutantCode); return; }
+        nint tmp = Scratch("lora_model_tmp", Math.Max(4L, (long)rows * rank * sizeof(float)));
+        int gm = LoraMutant == CudaOlalaLoraMutant.EmbeddingWrongToken ? 1 : LoraMutant == CudaOlalaLoraMutant.EmbeddingRowMajor ? 2 : 0;
+        int passes = LoraMutant == CudaOlalaLoraMutant.ApplyTwice ? 2 : 1;
+        for (int p = 0; p < passes; p++)
+        {
+            _k.LoraEmbedGather(idDev, b, tmp, vocab, rank, rows, _stream.Handle, gm);
+            _k.LoraApplyStage2(tmp, a, res, rows, hidden, rank, scale, tmpMode: 0, _stream.Handle);
+        }
+        if (dora is not null && LoraMutant != CudaOlalaLoraMutant.DropDoraScale) _k.LoraScaleCols(res, dora.Device, rows, hidden, f32y: false, _stream.Handle, DoraMutantCode);
+    }
+
+    /// <summary>The LM-head LoRA on the raw logits (#2332): stage 1 over the stored final-normed rows, stage 2 into the F32 logits. A no-op without the site or at scale 0.</summary>
+    private void ApplyModelHead(nint headIn, nint logits, int rows)
+    {
+        if (!LoraActive || LoraMutant == CudaOlalaLoraMutant.SkipHead) return;
+        if (!_loraWeights!.TryGet(LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite, out nint a, out nint b, out int hidden, out int vocab, out int rank, out float scale)) return;
+        scale = SiteScale(scale);
+        var dora = DoraOfSite(LoraAdapter.LmHeadSite);   // DoRA: g (.) (W h + delta) on the raw logits; at scale 0 the delta is zero but g still applies
+        if (scale == 0f) { if (dora is not null && LoraMutant != CudaOlalaLoraMutant.DropDoraScale) _k.LoraScaleCols(logits, dora.Device, rows, vocab, f32y: true, _stream.Handle, DoraMutantCode); return; }
+        nint tmp = Scratch("lora_model_tmp", Math.Max(4L, (long)rows * rank * sizeof(float)));
+        int passes = LoraMutant == CudaOlalaLoraMutant.ApplyTwice ? 2 : 1;
+        for (int p = 0; p < passes; p++)
+        {
+            _k.LoraStage1(headIn, b, tmp, rows, hidden, rank, tmpMode: 0, _stream.Handle);
+            _k.LoraApplyStage2F32(tmp, a, logits, rows, vocab, LoraRankA(rank), scale, tmpMode: 0, _stream.Handle);
+        }
+        if (dora is not null && LoraMutant != CudaOlalaLoraMutant.DropDoraScale) _k.LoraScaleCols(logits, dora.Device, rows, vocab, f32y: true, _stream.Handle, DoraMutantCode);
     }
 
     private ExpertTables? LoraExpertTables(int layer)

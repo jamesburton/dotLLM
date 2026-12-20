@@ -781,6 +781,14 @@ public static class ServerStartup
         // A draft that cannot load must fail NOW, not after the target (up to tens of GiB) is resident, and not as a "device" failure (#1319).
         ValidateSpeculativeDraftEarly(options, config);
 
+        // #2299: qwen4exp on an explicit Vulkan device stores tq8 K/V unless a flag or DOTLLM_VK_QWEN4EXP_KV chose a format.
+        if (Qwen4ExpKv.DefaultFormat(config, Qwen4ExpKv.BackendOfDevice(options.Device), options.CacheTypeK, options.CacheTypeV, 0,
+                !string.IsNullOrEmpty(options.SpeculativeModel), DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eDefaultKv)
+        {
+            options = options with { CacheTypeK = q4eDefaultKv, CacheTypeV = q4eDefaultKv };
+            Console.WriteLine($"[dotllm] {Qwen4ExpKv.DefaultNotice}");
+        }
+
         // #1888: a TurboQuant KV request that cannot run for real fails now, before the weights load.
         if (PreLoadTurboQuantRefusal(options, config, DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } tqRefusal)
         {
@@ -1072,12 +1080,16 @@ public static class ServerStartup
         else if (options.UsePaged && kvConfig.IsQuantized)
         {
             Console.WriteLine("[dotllm] Paged KV-cache supports q8_0 K+V only (uniform, non-hybrid models, no mixed-precision window); using quantized simple cache.");
+            try { QuantizedKvCache.ValidateHeadDim(kvConfig.KeyDType, kvConfig.ValueDType, config.HeadDim); }
+            catch (ArgumentException ex) { model.Dispose(); gguf.Dispose(); throw new InvalidServerOptionException(ex.Message); }
             kvFactory = (cfg, size) => new QuantizedKvCache(
                 DotLLM.Core.Attention.KvGeometry.FromConfig(cfg, model?.SupportsCompactSlidingKv == true), size,
                 kvConfig.KeyDType, kvConfig.ValueDType, kvConfig.MixedPrecisionWindowSize);
         }
         else if (kvConfig.IsQuantized)
         {
+            try { QuantizedKvCache.ValidateHeadDim(kvConfig.KeyDType, kvConfig.ValueDType, config.HeadDim); }
+            catch (ArgumentException ex) { model.Dispose(); gguf.Dispose(); throw new InvalidServerOptionException(ex.Message); }
             kvFactory = (cfg, size) => new QuantizedKvCache(
                 DotLLM.Core.Attention.KvGeometry.FromConfig(cfg, model?.SupportsCompactSlidingKv == true), size,
                 kvConfig.KeyDType, kvConfig.ValueDType, kvConfig.MixedPrecisionWindowSize);
@@ -1402,7 +1414,7 @@ public static class ServerStartup
                               "IModel.SupportsMtpWithAdapter (its verify forwards do not apply the adapter), so the head could never be used; decoding without it.");
             return;
         }
-        if (model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost || options.DSparkPath is not null)
+        if (model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost or DotLLM.Models.Architectures.DSpark.IInkling2DrafterRefusal || options.DSparkPath is not null)
         {
             // Inkling 2 DSpark drafter (#2039): an explicit --dspark that cannot attach refuses to start; an auto-detected sibling is logged and ignored.
             try

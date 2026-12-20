@@ -1529,8 +1529,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         MoeLayerWeights.ValidateF32ExpertSource(moe.W3, E, "ffn_up_exps.weight");
         MoeLayerWeights.ValidateF32ExpertSource(moe.W2, E, "ffn_down_exps.weight");
 
-        // Router gate — F32 [E, hidden] managed array.
-        nint gateRouterDevice = UploadF32Array(moe.Gate, allocs);
+        // Router gate [E, hidden]: F32 by default; Q8_0 on DOTLLM_MOE_ROUTER=q8_0 (#2239).
+        nint gateRouterDevice = UploadRouter(moe, hiddenSize, allocs, out var gateRouterQt);
 
         // Routed experts — concatenate W1/W3 ([I, hidden]) and W2 ([hidden, I]) into fused
         // device buffers. Per-expert byte stride = M*K*4 (F32). The forward path in
@@ -1576,7 +1576,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
         return new DeviceMoe
         {
-            GateRouterDevice = gateRouterDevice,
+            GateRouterDevice = gateRouterDevice, GateRouterQt = gateRouterQt,
             NumExperts = E,
             NumExpertsPerTok = moe.NumExpertsPerTok,
             IntermediateSize = I,
@@ -1892,19 +1892,45 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     }
 
     /// <summary>
+    /// Uploads the router (<c>ffn_gate_inp</c>) of one MoE layer: the host Q8_0 copy (<see cref="MoeLayerWeights.GateQ8"/>, same bytes the CPU and Vulkan read) or, with
+    /// <c>DOTLLM_MOE_ROUTER=f32</c> / a hidden size that is not a multiple of 32, the F32 matrix.
+    /// </summary>
+    private static nint UploadRouter(MoeLayerWeights moe, int hiddenSize, List<nint> allocs, out QuantizationType qt)
+    {
+        long elems = (long)moe.NumExperts * hiddenSize;
+        nint bf16 = moe.GateBf16(moe.NumExperts, hiddenSize);
+        if (bf16 != 0)
+        {
+            // BF16 router (the default when the F32 router is exactly BF16): 2 bytes per element on device, read in place by moe_router_bf16_f32in; no F32 device copy exists.
+            qt = QuantizationType.BF16;
+            nint devBf = AllocDevice(elems * 2, allocs);
+            CopyHtoD(devBf, bf16, elems * 2);
+            return devBf;
+        }
+        nint q8 = moe.GateQ8(moe.NumExperts, hiddenSize);
+        if (q8 != 0)
+        {
+            qt = QuantizationType.Q8_0;
+            long bytes = Dequantize.RowByteSize(elems, QuantizationType.Q8_0);
+            nint dev = AllocDevice(bytes, allocs);
+            CopyHtoD(dev, q8, bytes);
+            return dev;
+        }
+        qt = QuantizationType.F32;
+        nint f32 = AllocDevice(elems * sizeof(float), allocs);
+        fixed (float* pGate = moe.Gate) CopyHtoD(f32, (nint)pGate, elems * sizeof(float));
+        return f32;
+    }
+
+    /// <summary>
     /// Uploads the per-layer MoE weights to device. Routed experts are stored as raw
     /// quant bytes (host mmap → device). Shared expert F32 dequants are uploaded as F32.
     /// The router gate.weight is F32 (already produced by the CPU loader).
     /// </summary>
     private static DeviceMoe UploadMoeLayer(MoeLayerWeights moe, int hiddenSize, List<nint> allocs, bool uploadRouted = true, bool sharedRaw = false)
     {
-        // Router gate weight [numExperts, hiddenSize] F32 — small, upload directly.
-        long routerFloats = (long)moe.NumExperts * hiddenSize;
-        nint gateDevice = AllocDevice(routerFloats * sizeof(float), allocs);
-        fixed (float* pGate = moe.Gate)
-        {
-            CopyHtoD(gateDevice, (nint)pGate, routerFloats * sizeof(float));
-        }
+        // Router gate weight [numExperts, hiddenSize]: F32 by default; Q8_0 with DOTLLM_MOE_ROUTER=q8_0 (#2239).
+        nint gateDevice = UploadRouter(moe, hiddenSize, allocs, out var gateRouterQt);
 
         // Routed expert raw quant views — single contiguous H2D per fused-experts tensor.
         long gateExpsBytes = Dequantize.RowByteSize(moe.GateExpsKDim, moe.GateExpsRawQt) *
@@ -1981,7 +2007,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
         return new DeviceMoe
         {
-            GateRouterDevice = gateDevice,
+            GateRouterDevice = gateDevice, GateRouterQt = gateRouterQt,
             NumExperts = moe.NumExperts,
             NumExpertsPerTok = moe.NumExpertsPerTok,
             IntermediateSize = moe.IntermediateSize,
@@ -2083,6 +2109,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // it, so Rollback(n > 0) always threw (surfaced by the MTP replay path on real hardware).
         if (kvCache is CudaHybridKvCacheHandle handle)
         {
+            // #2351: the storage's owner and size are settled (admitted, then replaced) before the handle or any state moves.
+            ClaimKvStorage(handle, positions[0], positions.Length);
+
             // Issue #478: the handle's length before this call is the committed prefix. After a
             // speculative rollback the model's own cursor still sits at the old maximum, and every
             // later forward would convert and attend over the rejected rows until the sequence
@@ -2130,6 +2159,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         {
             Q4EmbedRows(tokenIds, seqLen);   // #2261: F32 / F16 / Q8_0 gather directly; a block-quantized table dequantizes only the looked-up rows (no F32 copy of the vocab table)
         }
+        ApplyModelEmbedding(seqLen);   // #2332: embedding LoRA on the gathered rows (no-op without an adapter)
 
         if (ts is not null && !ts.TapSite(DotLLM.Core.Diagnostics.HookPoint.PostEmbedding, -1, true, seqLen,
                 _state.HiddenState, sizeof(float), 1f, streamH, out tapAt))
@@ -2171,6 +2201,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             return TapAborted(tapAt);
         GemmLmHead(_outputDevice, _outputQt, lmHeadInput, _state.Logits,
              _outputOutputDim, _outputInputDim, logitsRows);
+        ApplyModelHead(lmHeadInput, logitsRows);   // #2332: LM-head LoRA on the raw logits
         if (DebugTrace) LogVram("after lm-head");
 
         // Sync and D2H the logits.
@@ -2486,6 +2517,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     //  Full GQA attention body
     // ──────────────────────────────────────────────────────────────────────
 
+    /// <summary>Measurement seam (#2353): true restores the per-head copy loop so a same-session A/B against the one-launch Q/Gate split is possible. Off in production.</summary>
+    internal static bool FullAttnQGateSplitPerHeadCopies { get; set; }
+
     /// <summary>
     /// Full GQA attention (qwen35moe variant) — Q+Gate fused projection, QK-norm, partial-rotary
     /// RoPE (NeoX pair pattern), GQA SDPA, and a post-attention sigmoid(gate) elementwise
@@ -2509,6 +2543,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         nint gate = _state.GateScratch;
         nint attnOut = _state.AttnOutput;
 
+        Q4Stage("fa.pre");   // closes the previous stage so fa.qgproj below times only this body (profiling only)
         // ── 1. Fused Q+Gate projection ──
         Gemm(attn.QDevice, attn.QQt, normOut, qgBuf, attn.QOutputDim, attn.QInputDim, seqLen);
         ApplyLoraSite("q_proj", normOut, qgBuf, seqLen);   // #2121: on the FUSED [q | gate] output, before the de-interleave
@@ -2517,24 +2552,35 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         // ── 2. De-interleave QG → Q and Gate. Per-token layout:
         //       [Q_h0(headDim), Gate_h0(headDim), Q_h1(headDim), Gate_h1(headDim), ...]
         //    Each head is 2*headDim contiguous floats with Q first, Gate second.
-        long perTokenQgBytes = (long)qgElems * sizeof(float);
-        long perTokenQBytes = (long)qElems * sizeof(float);
-        long perHeadBytes = (long)headDim * sizeof(float);
-        for (int t = 0; t < seqLen; t++)
+        Q4Stage("fa.qgproj");
+        // #2353: one gather launch for all tokens and heads (the kernel the dense hybrid host uses), instead of two
+        // cuMemcpyDtoDAsync per head per token. Pure copies, so bit-identical to the loop kept below as the stale-PTX fallback.
+        if (_kernels.HasDeinterleaveF32 && !FullAttnQGateSplitPerHeadCopies)
         {
-            nint qgRow = qgBuf + (nint)(t * perTokenQgBytes);
-            nint qRow = q + (nint)(t * perTokenQBytes);
-            nint gRow = gate + (nint)(t * perTokenQBytes);
-            for (int h = 0; h < numHeads; h++)
+            _kernels.LaunchDeinterleaveQGateF32(qgBuf, q, gate, numHeads, headDim, seqLen, streamH);
+        }
+        else
+        {
+            long perTokenQgBytes = (long)qgElems * sizeof(float);
+            long perTokenQBytes = (long)qElems * sizeof(float);
+            long perHeadBytes = (long)headDim * sizeof(float);
+            for (int t = 0; t < seqLen; t++)
             {
-                nint qgHead = qgRow + (nint)(h * 2 * perHeadBytes);
-                nint qHead = qRow + (nint)(h * perHeadBytes);
-                nint gHead = gRow + (nint)(h * perHeadBytes);
-                CudaDriverApi.cuMemcpyDtoDAsync_v2(qHead, qgHead, (nuint)perHeadBytes, streamH).ThrowOnError();
-                CudaDriverApi.cuMemcpyDtoDAsync_v2(gHead, qgHead + (nint)perHeadBytes,
-                    (nuint)perHeadBytes, streamH).ThrowOnError();
+                nint qgRow = qgBuf + (nint)(t * perTokenQgBytes);
+                nint qRow = q + (nint)(t * perTokenQBytes);
+                nint gRow = gate + (nint)(t * perTokenQBytes);
+                for (int h = 0; h < numHeads; h++)
+                {
+                    nint qgHead = qgRow + (nint)(h * 2 * perHeadBytes);
+                    nint qHead = qRow + (nint)(h * perHeadBytes);
+                    nint gHead = gRow + (nint)(h * perHeadBytes);
+                    CudaDriverApi.cuMemcpyDtoDAsync_v2(qHead, qgHead, (nuint)perHeadBytes, streamH).ThrowOnError();
+                    CudaDriverApi.cuMemcpyDtoDAsync_v2(gHead, qgHead + (nint)perHeadBytes,
+                        (nuint)perHeadBytes, streamH).ThrowOnError();
+                }
             }
         }
+        Q4Stage("fa.split");
         DumpDevice2D($"blk.{layer}.fa_q_split", q, seqLen, numHeads * headDim);
         DumpDevice2D($"blk.{layer}.fa_gate_split", gate, seqLen, numHeads * headDim);
 
@@ -2685,6 +2731,77 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// K/V come out of GEMM already F16; here we have F32 RoPE output so a thin
     /// owned cache is simpler than threading dtypes through the dense cache.
     /// </remarks>
+    /// <summary>
+    /// #2351: gives <paramref name="handle"/> the model's one K/V storage, asking admission BEFORE anything is freed, replaced or moved. The storage holds one sequence (the last
+    /// handle's); another handle takes it over only here, at position 0, and only once its storage is admitted, so a refusal leaves the previous owner's rows as they were.
+    /// A handle that is not the owner and does not start at 0 has lost its rows and throws instead of attending over another sequence's.
+    /// </summary>
+    private void ClaimKvStorage(CudaHybridKvCacheHandle handle, int firstPosition, int tokens)
+    {
+        if (_attentionLayerCount == 0) return;
+        bool owner = ReferenceEquals(handle, _lastForwardKvCache);
+        if (!owner && firstPosition != 0)
+            throw new InvalidOperationException($"CUDA hybrid model: this KV handle's rows are not in the model's K/V storage (it holds one sequence, and another handle has used it since), so it cannot continue at position {firstPosition}; start again at position 0.");
+        _context.MakeCurrent();
+        if (owner)
+        {
+            EnsureF16KvCache(handle.MaxLength, Config.NumKvHeads, Config.HeadDim);   // a refused growth throws here, with the rows kept
+            return;
+        }
+        PrewarmForwardScratch(tokens);   // scratch that grows inside the layer loop is allocated (and admitted) now, while the previous owner's rows are still whole
+        if (_f16KCache is null || handle.MaxLength > _f16CacheMaxSeqLen)
+        {
+            AdmitKvReplacement(handle.MaxLength);   // throws with the old rows untouched
+            _lastForwardKvCache = null;             // from here on they are going: their handle must not continue
+        }
+        _f16CacheCurrentLength = 0;
+        EnsureF16KvCache(handle.MaxLength, Config.NumKvHeads, Config.HeadDim);
+        _lastForwardKvCache = handle;
+    }
+
+    /// <summary>
+    /// #2351: allocates, through admission, the scratch a <paramref name="tokens"/>-row forward would otherwise grow inside its layer loop (the routed-MoE row scratch, which asks
+    /// no admission of its own, and the F16 weight-dequant scratch of the widest quantized token-mixer projection over more than one row), so a refusal or a failed allocation
+    /// comes before another handle's rows are replaced. Grow-only: the scratch the forward needs anyway. The qwen4exp and Edge0 paths size and admit theirs up front already
+    /// (<c>Q4Scratch</c>), so they are skipped.
+    /// </summary>
+    private void PrewarmForwardScratch(int tokens)
+    {
+        if (_q4 is not null || _edge0 is not null) return;
+        _context.MakeCurrent();
+        using var gate = CudaAdmission.GateAllocations($"forward scratch for a {tokens}-token sequence");
+        _state.EnsureCapacity(tokens);   // the per-row activation buffers the layer loop reads and writes
+        long widest = 0;
+        void Consider(QuantizationType qt, int outDim, int inDim)
+        {
+            if (tokens > 1 && qt != QuantizationType.F32) widest = Math.Max(widest, (long)outDim * inDim);
+        }
+        foreach (var lw in _layers)
+        {
+            if (lw.Gdn is { } g)
+            {
+                Consider(g.QkvQt, g.QkvOutputDim, g.QkvInputDim);
+                Consider(g.GateQt, g.GateOutputDim, g.GateInputDim);
+                if (!g.GatesNarrowedToBf16)
+                {
+                    Consider(g.AlphaQt, g.AlphaOutputDim, g.AlphaInputDim);
+                    Consider(g.BetaQt, g.BetaOutputDim, g.BetaInputDim);
+                }
+                Consider(g.OutQt, g.OutOutputDim, g.OutInputDim);
+            }
+            if (lw.FullAttn is { } a)
+            {
+                Consider(a.QQt, a.QOutputDim, a.QInputDim);
+                Consider(a.KQt, a.KOutputDim, a.KInputDim);
+                Consider(a.VQt, a.VOutputDim, a.VInputDim);
+                Consider(a.OQt, a.OOutputDim, a.OInputDim);
+            }
+            if (lw.Moe.NumExperts > 0)
+                _moeScratch.EnsureCapacity(tokens, BuildRoutedMoeLayerWeights(lw.Moe, Config.HiddenSize, IsCpuMoeLayer(lw) ? lw.MoeHost : null));
+        }
+        if (widest > 0) EnsureDequantScratchF16Weight(widest);
+    }
+
     private void EnsureF16KvCache(int maxSeqLen, int numKvHeads, int headDim)
     {
         if (_q4eTq is not null) { EnsureTqKvCache(maxSeqLen); return; }   // #2299: codes + norms
@@ -3031,6 +3148,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             moeIntermediateSize: moe.IntermediateSize,
             normTopKProb: moe.NormTopKProb,
             router: moe.GateRouterDevice,
+            routerQuantType: moe.GateRouterQt,
             gateProj: gateProj,
             upProj: upProj,
             downProj: downProj,
@@ -3853,7 +3971,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// <summary>Device-side MoE weights — router + routed-expert raw views + shared experts.</summary>
     internal struct DeviceMoe
     {
-        public nint GateRouterDevice;     // F32 [numExperts, hiddenSize]
+        public nint GateRouterDevice;     // [numExperts, hiddenSize]; type = GateRouterQt
+        public QuantizationType GateRouterQt;   // Q8_0 (#2239 default) or F32
         public int NumExperts;
         public int NumExpertsPerTok;
         public int IntermediateSize;

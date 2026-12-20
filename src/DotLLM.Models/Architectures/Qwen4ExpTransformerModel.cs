@@ -60,6 +60,13 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
     /// <remarks>#2143: draft-model and prompt-lookup verify / replay carry the adapter; covered by <c>AdapterSpeculationCases</c> (identity under an adapter, drop-the-adapter arm).</remarks>
     public bool SupportsSpeculativeVerifyWithAdapter => true;
 
+    /// <inheritdoc/>
+    /// <remarks>
+    /// #2291: <c>Forward(..., adapter, mtpState)</c> runs the adapter-applied trunk and the head absorbs its residual rows; the head itself is the base head (it only proposes), so a
+    /// rejected round restores the checkpoint and replays under the adapter. Covered by <c>Qwen4ExpMtpAdapterTests</c> (identity, a drop-the-adapter mutant that must diverge, zero-scale).
+    /// </remarks>
+    public bool SupportsMtpWithAdapter => true;
+
     private readonly record struct MatRef(nint Ptr, QuantizationType Qt, int In, int Out);
 
     private sealed class GrWeights
@@ -621,7 +628,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
 
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
-        => Qwen4ExpLoraContext.RequireAcceptable(adapter, Config, l => (uint)l < (uint)_blocks.Length && _blocks[l].Edge0 is not null, nameof(Qwen4ExpTransformerModel));
+        => Qwen4ExpLoraContext.RequireAcceptable(adapter, Config, nameof(Qwen4ExpTransformerModel), _edge0Pack?.Latent ?? 0, ModelSiteSupport.Both);   // #2334: EmbedTokens / the head apply the two model-level sites
 
     private ILoraAdapter? _validatedAdapter;
     private readonly Qwen4ExpLoraContext _lora;
@@ -798,7 +805,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
                 GrRead(blk.FfnGr, res, xn, low, mix, h, gains, T, wantInject: true, Qwen4ExpLoraSites.MlpHc, il);
                 if (blk.Edge0 is { } e0)
                     Edge0LatentMoe.ForwardBf16Router(_edge0Pack!, il, e0.RouterBf16, Config.Moe!.NumExpertsPerTok, Config.Moe.NormTopKProb, e0.Shared,
-                        h.AsSpan(0, T * H), y.AsSpan(0, T * H), T, _threadPool);
+                        h.AsSpan(0, T * H), y.AsSpan(0, T * H), T, _threadPool, _lora.Adapter);   // #2162: the expert sites of an Edge0 layer are latent-width
                 else
                     ForwardMoe(blk.Moe!, il, h, y, T);
                 Qwen4ExpGatedResidual.Write(res.AsSpan(0, T * row), y, gains, S, H, T);
@@ -819,6 +826,11 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
             var result = UnmanagedTensor.Allocate(new TensorShape(rows, vocab), DType.Float32, deviceId);
             var logits = new Span<float>((void*)result.DataPointer, rows * vocab);
             GemmSpan(_output, h.AsSpan(firstRow * H, rows * H), logits, rows, _threadPool);
+            // LM-head LoRA (#2334): the head-mixer rows the head projected (last-row-only or all), added to the raw logits.
+            if (_lora.Adapter is { } headAdapter)
+                fixed (float* hp = h)
+                fixed (float* lp = logits)
+                    ModelSiteLora.ApplyHead(headAdapter, hp + (long)firstRow * H, lp, rows, H, vocab, _threadPool);
             int firstPosition = state.Length;
             state.Length += T;
             if (mtp is not null) AbsorbMtp(mtp, tokenIds, firstPosition, kvCache);
@@ -860,7 +872,7 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
         }
     }
 
-    private void EmbedTokens(ReadOnlySpan<int> tokenIds, float[] dest, ReadOnlySpan<float> externalEmbeddings = default)
+    private void EmbedTokens(ReadOnlySpan<int> tokenIds, float[] dest, ReadOnlySpan<float> externalEmbeddings = default, bool applyLora = true)
     {
         int H = _hidden, nextExternal = 0;
         for (int t = 0; t < tokenIds.Length; t++)
@@ -875,6 +887,9 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
                 throw new ArgumentOutOfRangeException(nameof(tokenIds), $"Token ID {id} at position {t} is out of range [0, {Config.VocabSize}).");
             long rowBytes = Dequantize.RowByteSize(H, _tokenEmbedQt);
             Dequantize.ToFloat32(_tokenEmbed + (nint)(id * rowBytes), H, _tokenEmbedQt, dest.AsSpan(t * H, H));
+            // Embedding LoRA (#2334): a column gather of the down factor for this TOKEN row (an external image row is not a token lookup and takes no delta).
+            if (applyLora && _lora.Adapter is { } embAdapter && LoraModelSites.Embedding(embAdapter) is { } ew)
+                ModelSiteLora.AddEmbeddingRow(embAdapter, in ew, id, dest.AsSpan(t * H, H));
         }
     }
 
@@ -1008,7 +1023,8 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
             int uniqueCount = MoeSwiGluMlp.Route(
                 x.AsSpan(0, T * H), moe.Gate, assignExpert, assignWeight, cursors, bucketTokens, bucketSlots, unique,
                 ne, k, H, T, moe.NormTopKProb,
-                loraAdapter: layer >= 0 ? _lora.Adapter : null, loraLayer: layer, routerLora: true);   // #2252: the router delta joins the logits before softmax / top-k
+                loraAdapter: layer >= 0 ? _lora.Adapter : null, loraLayer: layer, routerLora: true,   // #2252: the router delta joins the logits before softmax / top-k
+                gateWeightsQ8: moe.GateQ8(ne, H), gateWeightsBf16: moe.GateBf16(ne, H));   // #2239: BF16 router by default when lossless (else F32); Q8_0 only on DOTLLM_MOE_ROUTER=q8_0
             RoutingTrace?.Invoke(layer, T, k, assignExpert.AsSpan(0, total));
             if (RoutingMarginTrace is { } marginTrace) marginTrace(layer, RouterMargins(x.AsSpan(0, T * H), moe.Gate, ne, k, H, T));
 
@@ -1178,10 +1194,26 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IModel, IInPlaceTu
     /// <inheritdoc/>
     public ITensor ForwardWithRecurrentSnapshots(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
                                                  IKvCache? kvCache, IMtpState? mtpState)
+        => ForwardWithRecurrentSnapshots(tokenIds, positions, deviceId, kvCache, adapter: null, mtpState);
+
+    /// <inheritdoc/>
+    public bool SupportsVerifyFastPathsWithAdapter => true;
+
+    /// <summary>Test mutant (#2291): true drops the adapter in the row-snapshot verify forward. Always false in production.</summary>
+    internal bool DropAdapterInSnapshotForward { get; set; }
+
+    /// <summary>Counter (#2291): row-snapshot verify forwards that ran under a non-null adapter. Proof that the fast path, not checkpoint + replay, served an adapter request.</summary>
+    internal int AdapterSnapshotForwards { get; private set; }
+
+    /// <inheritdoc/>
+    /// <remarks>#2291: the adapter reaches every projection of the verify forward, so the recorded rows (keys, decays, deltas, conv windows) are the adapter-applied trunk's and a restore is exact under the adapter.</remarks>
+    public ITensor ForwardWithRecurrentSnapshots(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
+                                                 IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
     {
         var mtp = RequireMtpState(mtpState);
         int rows = Math.Max(tokenIds.Length - 1, 0);
-        var logits = ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly: false, snapRows: rows, mtp: mtp);
+        if (adapter is not null) AdapterSnapshotForwards++;
+        var logits = ForwardCore(tokenIds, positions, deviceId, _defaultState, kvCache, lastTokenLogitsOnly: false, snapRows: rows, mtp: mtp, adapter: DropAdapterInSnapshotForward ? null : adapter);
         _snapBase = positions[0];
         _snapRowsRecorded = rows;
         _snapValid = true;

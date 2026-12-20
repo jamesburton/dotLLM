@@ -53,6 +53,9 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
     // single-threaded per instance (forward state buffers, MLA caches are
     // also instance-scoped) so this is consistent with existing semantics.
     private ILoraAdapter? _currentAdapter;
+
+    /// <summary>Test seam (#2359 mutant): turns the dense KV-cache adapter-ownership guard off, so a test can show its refusals disappear with the guard.</summary>
+    internal bool LoraOwnershipGuardDisabled { get; set; }
     // Active attention-mask spec for the current Forward call. Set by the mask-aware
     // Forward overload, cleared back to Causal in the try/finally surrounding the call.
     // Same single-threaded-per-instance contract as _currentAdapter. Defaults to Causal
@@ -99,6 +102,11 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
     private readonly bool _postNormOnly;    // OLMo 2: no pre-attention / pre-FFN norm
     private readonly float _residualScale;   // Granite residual multiplier (1 = none)
     private readonly float _logitScale;      // Granite logit divisor (1 = none)
+    // Muse Glimmer (#2405): logits are MULTIPLIED by logit_scale before the soft-cap (1 = none); the token embeddings go through an unscaled
+    // RMS-norm; the post-attention / post-FFN norms use MuseGlimmerConfig.PostNormEpsilon instead of the model epsilon (== eps elsewhere).
+    private readonly float _logitMultiplier;
+    private readonly bool _embeddingRmsNorm;
+    private readonly float _postNormEps;
     // True when the dense FFN must use the GeGLU (tanh-approximate GELU) gate
     // activation instead of SwiGLU (SiLU). Gemma sets ActivationFunction =
     // GELUTanh; every other dense architecture keeps SwiGLU.
@@ -235,6 +243,9 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
         _postNormOnly = config.Architecture == DotLLM.Core.Configuration.Architecture.Olmo2;
         _residualScale = config.ResidualScale ?? 1.0f;
         _logitScale = config.LogitScale ?? 1.0f;
+        _logitMultiplier = config.MuseGlimmer?.LogitScale ?? 1.0f;
+        _embeddingRmsNorm = config.MuseGlimmer is not null;
+        _postNormEps = config.MuseGlimmer is not null ? MuseGlimmerConfig.PostNormEpsilon : config.NormEpsilon;
         _useGeGLU = config.ActivationFunction == ActivationFunction.GELUTanh;
         _canUsePackedBatch = CanUsePackedBatch(config, weights);
         _taps = new DotLLM.Core.Diagnostics.HiddenStateTapRegistry(config.NumLayers);
@@ -264,6 +275,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
         var weights = TransformerWeights.LoadFromGguf(gguf, config, moeBankSkipSelector: skipRoutedF32, allowNanoQuant: true,
                                                       allowNvfp4Scales: true,
                                                       allowGlm4MoeCpu: true, // glm4moe CPU forward (#1599)
+                                                      allowMuseGlimmerCpu: true, // muse-glimmer CPU forward (#2405)
                                                       overlay: gguf.Overlay); // --tensor-overlay (#1706); null = unchanged load
         // Route through the shared state builder so the GGUF path gets the same
         // per-attention-type RoPE tables, partial-rotary handling, and distinct
@@ -1008,6 +1020,9 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
     public ITensor ForwardHidden(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, ILoraAdapter? adapter)
     {
         if (adapter is null) return ForwardHidden(tokenIds, positions, deviceId);
+        // The embedding forward returns the final-normed hidden rows and never reaches the LM head: an adapter with a head site would lose it silently (#2334).
+        if (LoraModelSites.Head(adapter) is not null)
+            throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' adapts 'lm_head', but the embedding forward (ForwardHidden) returns the hidden rows before the LM head, so that site has no effect there; the adapter is refused rather than half applied.");
         ValidateAdapterForModel(adapter);
         LoraStage2.PrewarmAdapter(LoraAdapter.AsConcrete(adapter));
         _currentAdapter = adapter;
@@ -1272,6 +1287,8 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
         ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache,
         out DotLLM.Core.Diagnostics.ForwardAbortInfo abort)
     {
+        // #2359: a KV cache holds adapter-dependent K/V, so it is bound to the adapter that wrote it before anything of this forward touches it (position 0 rebinds).
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Bind(kvCache, KvAdapterOwnership.Applied(_currentAdapter), positions);
         var taps = _taps.Current;
         if (taps is not null)
             return RunLayersWithTaps(taps, tokenIds, positions, kvCache, out abort);
@@ -1407,6 +1424,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
         if (hiddenIn.IsEmpty)
         {
             EmbeddingLookup(tokenIds, hidden, hiddenSize, _currentAdapter);
+            if (_imageSpans is not null) InjectImageRows(hidden, hiddenSize, positions);   // #2439: image rows replace the token rows, then take the embedding norm
             if (s_diagEmbedNoise != 0f)
             {
                 var nr = new Random(1234);
@@ -1875,6 +1893,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
             // kernel via SupportsFusedDecode keeps this in step with the kernel's own tables
             // rather than duplicating a type list that goes stale.
             if (seqLen == 1 && _threadPool != null && !adapterActive && !_postNormOnly
+                && lw.AttnGateWeight == 0   // the gate needs the materialised normed input (normOut), which the fused RmsNormQuantize path skips
                 && MatMul.SupportsFusedDecode(lw.QQuantType)
                 && MatMul.SupportsFusedDecode(lw.KQuantType)
                 && MatMul.SupportsFusedDecode(lw.VQuantType))
@@ -1959,6 +1978,21 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                                preQ_k, lw.KQuantType);
                 ApplyLoraDelta(layer, "v_proj", normOut, v, seqLen, lw.VInputDim, lw.VOutputDim,
                                preQ_v, lw.VQuantType);
+            }
+
+            // Gated attention (muse-glimmer, #2405): gate = sigmoid(attn_gate · attn_norm_out), computed from the same normed block input as Q/K/V and
+            // kept in the FFN gate scratch (unused until the FFN; capacity seqLen * intermediate >= seqLen * numHeads * headDim). Applied to the attention
+            // output below, before o_proj.
+            if (lw.AttnGateWeight != 0)
+            {
+                byte* preQ_gate = (preQuantNormQkv is not null && IsCompatiblePreQuant(lw.QQuantType, lw.AttnGateQuantType)) ? preQuantNormQkv : null;
+                var rwAttnGate = rl?.AttnGate ?? default;
+                GemmInterleaved(lw.AttnGateWeight, lw.AttnGateQuantType, normOut, ffnGate, lw.AttnGateOutputDim, lw.AttnGateInputDim, seqLen,
+                    preQ_gate, in rwAttnGate);
+                // Runtime LoRA on the gate (#2418): the delta joins the pre-sigmoid logits, exactly where the merged-weights model has it.
+                ApplyLoraDelta(layer, "attn_gate", normOut, ffnGate, seqLen, lw.AttnGateInputDim, lw.AttnGateOutputDim, preQ_gate, lw.AttnGateQuantType);
+                TensorPrimitives.Sigmoid(new ReadOnlySpan<float>(ffnGate, seqLen * lw.AttnGateOutputDim),
+                                         new Span<float>(ffnGate, seqLen * lw.AttnGateOutputDim));
             }
 
             // V head dim != Q/K head dim (MiMo-V2: K 192, V 128). CPU reference realisation: zero-pad each V head to the
@@ -2067,6 +2101,11 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
             if (Config.AttentionValueScale is float valueScale)
                 TensorPrimitives.Multiply(new Span<float>(attnOut, seqLen * oInStride), valueScale, new Span<float>(attnOut, seqLen * oInStride));
 
+            // Gated attention: attnOut *= sigmoid(gate) elementwise, before o_proj (the gate was computed above into ffnGate).
+            if (lw.AttnGateWeight != 0)
+                TensorPrimitives.Multiply(new ReadOnlySpan<float>(attnOut, seqLen * oInStride), new ReadOnlySpan<float>(ffnGate, seqLen * lw.AttnGateOutputDim),
+                                          new Span<float>(attnOut, seqLen * oInStride));
+
             // Optional attention sub-norm (BitNet Sub-LN): RMSNorm over the attention output
             // before the output projection. In-place per token. No-op for non-BitNet models.
             if (lw.AttnSubNormWeight is not null)
@@ -2105,7 +2144,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                 for (int t = 0; t < seqLen; t++)
                     RmsNorm.Execute(
                         new ReadOnlySpan<float>(normOut + t * hiddenSize, hiddenSize),
-                        postAttnNorm, eps,
+                        postAttnNorm, _postNormEps,
                         new Span<float>(normOut + t * hiddenSize, hiddenSize));
             }
 
@@ -2416,7 +2455,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                 for (int t = 0; t < seqLen; t++)
                     RmsNorm.Execute(
                         new ReadOnlySpan<float>(normOut + t * hiddenSize, hiddenSize),
-                        postFfnNorm, eps,
+                        postFfnNorm, _postNormEps,
                         new Span<float>(normOut + t * hiddenSize, hiddenSize));
             }
 
@@ -3672,7 +3711,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
 
         // LM-head LoRA (#2173): an ordinary linear delta over the final-normed rows, added to the raw logits BEFORE the Granite divisor and the Gemma soft-cap (llama.cpp applies
         // build_lora_mm(output) before both). Not the tied embedding: only a site that targets lm_head reaches here.
-        LoraProjection.Apply(_currentAdapter, LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite, hidden, logits, seqLen, Config.HiddenSize, vocabSize, _threadPool);
+        ModelSiteLora.ApplyHead(_currentAdapter, hidden, logits, seqLen, Config.HiddenSize, vocabSize, _threadPool, ModelSiteDoraG(_currentAdapter, LoraAdapter.LmHeadSite));   // (the shared seam: the mutant harness covers this host too)
 
         // Optional Gemma 2/3 final-logit soft-cap (z' = cap * tanh(z / cap)).
         // Fires when Config.FinalLogitSoftcap is non-null and positive. Uses
@@ -3695,6 +3734,17 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private unsafe void ApplyFinalLogitSoftcap(float* logits, long count)
     {
+        // Muse Glimmer: logits *= logit_scale BEFORE the soft-cap (llama.cpp ggml_scale(cur, f_logit_scale), then scale(1/cap) / tanh / scale(cap)).
+        if (_logitMultiplier != 1.0f)
+        {
+            for (long o = 0; o < count; )
+            {
+                int c = (int)Math.Min(count - o, int.MaxValue);
+                var sp = new Span<float>(logits + o, c);
+                TensorPrimitives.Multiply(sp, _logitMultiplier, sp);
+                o += c;
+            }
+        }
         // Granite logit scale: logits are DIVIDED by logits_scaling (llama.cpp ggml_scale(cur, 1/f_logit_scale)).
         if (_logitScale != 1.0f)
         {
@@ -3756,6 +3806,10 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
             return new[] { ForwardWithAdapter(r0.TokenIds.Span, r0.Positions.Span,
                                               deviceId, r0.KvCache, r0.Adapter, r0.LastTokenLogitsOnly) };
         }
+
+        // #2359: every cache of the batch must be continuable by its request before ANY request runs (a refusal leaves every cache as it was); the fused packed
+        // path below never reaches the per-sequence core, so the batch binds here.
+        if (!LoraOwnershipGuardDisabled) { KvAdapterOwnership.RequireBatch(requests); KvAdapterOwnership.BindBatch(requests); }
 
         int hiddenSize = Config.HiddenSize;
         int vocabSize = Config.VocabSize;
@@ -3903,8 +3957,8 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
             for (int i = 0; i < requests.Count; i++)
             {
                 if (requests[i].Adapter is not { } headAdapter) continue;
-                LoraProjection.Apply(headAdapter, LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite,
-                    hidden + (long)outOffsets[i] * hiddenSize, logitsPtr + (long)outOffsets[i] * vocabSize, LogitRows(requests[i]), hiddenSize, vocabSize, _threadPool);
+                ModelSiteLora.ApplyHead(headAdapter,
+                    hidden + (long)outOffsets[i] * hiddenSize, logitsPtr + (long)outOffsets[i] * vocabSize, LogitRows(requests[i]), hiddenSize, vocabSize, _threadPool, ModelSiteDoraG(headAdapter, LoraAdapter.LmHeadSite));
             }
 
             // Optional Gemma 2/3 final-logit soft-cap over the entire batched logits
@@ -3961,6 +4015,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
             || config.ActivationFunction == ActivationFunction.ReluSquared // BitNet ReLU²
             || config.Gemma3n is not null                                  // AltUp stream stack
             || config.DiffusionConfig is not null                          // diffusion region embedding
+            || config.MuseGlimmer is not null                              // gated attention / embedding norm / post-norm eps (#2405)
             || config.NumSharedKvLayers > 0                                // Gemma 4 shared-KV layers
             || weights.PerLayerEmbedding is not null)                      // Gemma 4 per-layer embeddings
             return false;
@@ -4326,23 +4381,13 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
         {
             List<string>? bad = null;
             var spellings = new HashSet<(int Layer, string Kind, bool Plural)>();
+            // Model-level sites (#2173, #2334): applied by EmbeddingLookup / RunLmHead and admitted through the shared check (shape, rank, unknown names, a DoRA magnitude this host
+            // does not apply). A bidirectional embedding tower (EmbeddingGemma) has no LM head: its head site is refused by name. DiffusionGemma self-conditioning needs no refusal: its soft
+            // embed reads embed_tokens.weight directly, which peft's wrapper returns UNADAPTED (BaseTunerLayer.weight -> base_layer.weight), so the base-table read IS the peft semantic.
+            if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(TransformerModel), Config.VocabSize, Config.HiddenSize, new ModelSiteSupport(Embedding: true, Head: !Config.BidirectionalAttention, Dora: true));   // (DoRA at the two sites: RequireDoraAcceptable + ModelSiteDora)
             foreach (var (layer, proj, _, w) in entries)
             {
-                if (layer == LoraAdapter.ModelLayerIndex)
-                {
-                    // Model-level sites (#2173): applied by EmbeddingLookup / RunLmHead. Refused by name where this model would read the base table unadapted.
-                    string? modelWhy = proj switch
-                    {
-                        LoraAdapter.EmbedTokensSite => _weights.SelfCond is not null
-                            ? "DiffusionGemma self-conditioning soft-embeds from the table directly and has no embedding-LoRA hook"
-                            : w.HasMagnitude ? "a DoRA magnitude on the embedding has no hook (it would run as plain LoRA)"
-                            : w.WeightDType == LoraWeightDType.Q8_0 ? "Q8_0 factors are not read per token" : null,
-                        LoraAdapter.LmHeadSite => null,
-                        _ => "unknown model-level site",
-                    };
-                    if (modelWhy is not null) (bad ??= []).Add($"'{proj}' ({modelWhy})");
-                    continue;
-                }
+                if (LoraModelSites.IsModelSiteEntry(layer)) continue;
                 if (proj.StartsWith("mlp.shared_expert.", StringComparison.Ordinal)) spellings.Add((layer, proj[(proj.LastIndexOf('.') + 1)..], false));
                 else if (proj.StartsWith("mlp.shared_experts.", StringComparison.Ordinal)) spellings.Add((layer, proj[(proj.LastIndexOf('.') + 1)..], true));
                 bool known = proj is "q_proj" or "k_proj" or "v_proj" or "o_proj" or "gate_proj" or "up_proj" or "down_proj"
@@ -4350,6 +4395,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                                  or "mlp.gate" or "mlp.shared_expert_gate"
                                  or "mlp.shared_expert.gate_proj" or "mlp.shared_expert.up_proj" or "mlp.shared_expert.down_proj"
                                  or "mlp.shared_experts.gate_proj" or "mlp.shared_experts.up_proj" or "mlp.shared_experts.down_proj"
+                             || (proj == "attn_gate" && Config.MuseGlimmer is not null)   // #2418: the gated-attention gate (muse-glimmer); no other model has the site
                              || Qwen3MoeHybridLora.TryParseExpertSite(proj, out _, out _);
                 if (!known) { (bad ??= []).Add($"layer {layer} '{proj}'"); continue; }
                 if (MoeSiteRefusal(layer, proj, w) is { } why) (bad ??= []).Add($"layer {layer} '{proj}' ({why})");
@@ -5164,6 +5210,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
         // adapter output by the module's embed_scale too). Only this lookup is adapted: a tied LM head, the self-conditioning soft-embed sweep and the PLE identity table read
         // the base table, exactly as peft only wraps the embed_tokens MODULE.
         LoraLayerWeights? embLora = adapter?.GetLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite);
+        nint embG = embLora is { HasMagnitude: true } ? ModelSiteDoraG(adapter, LoraAdapter.EmbedTokensSite) : 0;   // DoRA: g (.) (row + delta), F16 per hidden column (built at admission)
 
         for (int t = 0; t < tokenIds.Length; t++)
         {
@@ -5204,50 +5251,19 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                 Dequantize.ToFloat32(rowPtr, hiddenSize, qt, destSpan);
             }
 
-            if (embLora is { } ew) AddEmbeddingLoraRow(adapter!, in ew, tokenId, destSpan);
+            if (embLora is { } ew) ModelSiteLora.AddEmbeddingRow(adapter!, in ew, tokenId, destSpan, embG);
 
             // Gemma embedding scaling: multiply by sqrt(hidden_size). No-op for
             // every architecture that leaves ModelConfig.EmbeddingScale null
             // (_embeddingScale == 1.0f), so non-Gemma output is bit-identical.
             if (_embeddingScale != 1.0f)
                 TensorPrimitives.Multiply(destSpan, _embeddingScale, destSpan);
+
+            // Muse Glimmer: unscaled, weight-less RMS-norm of the embedding row (llama.cpp build_norm(inpL, nullptr, nullptr, LLM_NORM_RMS)).
+            if (_embeddingRmsNorm)
+                RmsNorm.ExecuteUnit(destSpan, Config.NormEpsilon, destSpan);
         }
     }
-
-    /// <summary>
-    /// <c>row += scale * A * B[:, token]</c> for the embedding LoRA site (#2173): B (down) is <c>[rank, vocab]</c> (PEFT <c>lora_embedding_A</c>), A (up) <c>[hidden, rank]</c>
-    /// (<c>lora_embedding_B</c>); F32 accumulate over the rank, factors widened per element (F32 / F16 / BF16).
-    /// </summary>
-    private static void AddEmbeddingLoraRow(ILoraAdapter adapter, in LoraLayerWeights w, int token, Span<float> row)
-    {
-        int rank = LoraAdapterMath.SiteRank(adapter, in w);   // the one accessor (#2171): per-site rank / scale / blend weight land there
-        float scale = LoraAdapterMath.SiteScale(adapter, in w);
-        if (scale == 0f) return;
-        Span<float> coef = stackalloc float[Math.Min(rank, 256)];
-        float[]? rented = null;
-        if (rank > coef.Length) { rented = ArrayPool<float>.Shared.Rent(rank); coef = rented.AsSpan(0, rank); }
-        try
-        {
-            for (int k = 0; k < rank; k++) coef[k] = ReadLoraFactor(w.BHandle, w.WeightDType, (long)k * w.InputDim + token);
-            var aDt = w.ResolvedAWeightDType;
-            for (int o = 0; o < row.Length; o++)
-            {
-                float acc = 0f;
-                long baseIdx = (long)o * rank;
-                for (int k = 0; k < rank; k++) acc += ReadLoraFactor(w.AHandle, aDt, baseIdx + k) * coef[k];
-                row[o] += scale * acc;
-            }
-        }
-        finally { if (rented is not null) ArrayPool<float>.Shared.Return(rented); }
-    }
-
-    private static float ReadLoraFactor(nint basePtr, LoraWeightDType dt, long index) => dt switch
-    {
-        LoraWeightDType.F32 => ((float*)basePtr)[index],
-        LoraWeightDType.F16 => (float)((Half*)basePtr)[index],
-        LoraWeightDType.BF16 => BitConverter.UInt32BitsToSingle((uint)((ushort*)basePtr)[index] << 16),
-        _ => throw new LoraNotSupportedException($"The embedding LoRA site holds {dt} factors; only F32, F16 and BF16 are read per token."),
-    };
 
     /// <summary>
     /// Gathers the Per-Layer Embeddings (PLE) token-identity rows into
