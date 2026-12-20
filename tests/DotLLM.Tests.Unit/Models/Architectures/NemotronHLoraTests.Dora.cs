@@ -263,13 +263,20 @@ public sealed unsafe partial class NemotronHLoraTests
     [Fact]
     public void Dora_Admission_RefusesANonDecodableBase_ByName_AndNeverRunsPlainLora()
     {
-        var fx = new Fx();
+        // q_proj stored as I2_S (a per-tensor scale outside the row: no exact row decode). Only the type matters at admission, the bytes are never read.
+        var fx = new Fx(qProjType: DotLLM.Core.Configuration.QuantizationType.I2_S);
         var model = Model(fx);
-        using var ok = DoraAdapter(fx, "ok", AllSites());
-        model.RequireAdapterAcceptable(ok);   // admits and builds g
-        Assert.True(ok.HasDora);
-        // a magnitude site whose g was never built throws instead of running as plain LoRA
-        using var other = DoraAdapter(fx, "other", Group("q_proj"));
-        Assert.Throws<InvalidOperationException>(() => model.DoraStore.Get(other, 1, "q_proj"));
+        using var bad = DoraAdapter(fx, "bad", Group("q_proj"));
+        var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(bad));
+        _output.WriteLine(ex.Message);
+        Assert.Contains("'q_proj'", ex.Message); Assert.Contains("I2_S", ex.Message); Assert.Contains("layer 1", ex.Message);
+        // nothing was built, so the site cannot silently run as plain LoRA: Get throws for the magnitude site
+        Assert.Null(model.DoraStore.Snapshot(bad, 1, "q_proj", QOut));
+        Assert.Throws<InvalidOperationException>(() => model.DoraStore.Get(bad, 1, "q_proj"));
+        // a decodable site of the same model still admits, and a DoRA adapter that was never admitted throws instead of running as plain LoRA
+        using var ok = DoraAdapter(fx, "ok", Group("up_proj"));
+        model.RequireAdapterAcceptable(ok);
+        Assert.NotEqual(0, model.DoraStore.Get(ok, Group("up_proj").First().Item1, "up_proj"));
+        Assert.Throws<InvalidOperationException>(() => model.DoraStore.Get(bad, 1, "q_proj"));
     }
 }

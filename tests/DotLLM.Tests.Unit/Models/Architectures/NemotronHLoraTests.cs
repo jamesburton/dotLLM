@@ -81,7 +81,7 @@ public sealed unsafe partial class NemotronHLoraTests : IDisposable
             return a;
         }
 
-        public Fx(int seed = 4)
+        public Fx(int seed = 4, QuantizationType qProjType = QuantizationType.F32)
         {
             var layout = new HybridLayerLayout
             {
@@ -128,7 +128,7 @@ public sealed unsafe partial class NemotronHLoraTests : IDisposable
                             AttnNormWeight = norm,
                             Attention = new NemotronHAttentionWeights
                             {
-                                QWeight = Mat(l, "q_proj", QOut * Hidden, 0.5f, seed), QQuantType = QuantizationType.F32, QInputDim = Hidden, QOutputDim = QOut,
+                                QWeight = Mat(l, "q_proj", QOut * Hidden, 0.5f, seed), QQuantType = qProjType, QInputDim = Hidden, QOutputDim = QOut,
                                 KWeight = Mat(l, "k_proj", KvOut * Hidden, 0.5f, seed), KQuantType = QuantizationType.F32, KInputDim = Hidden, KOutputDim = KvOut,
                                 VWeight = Mat(l, "v_proj", KvOut * Hidden, 0.5f, seed), VQuantType = QuantizationType.F32, VInputDim = Hidden, VOutputDim = KvOut,
                                 OWeight = Mat(l, "o_proj", Hidden * QOut, 0.5f, seed), OQuantType = QuantizationType.F32, OInputDim = QOut, OOutputDim = Hidden,

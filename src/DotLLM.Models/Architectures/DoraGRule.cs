@@ -1,3 +1,5 @@
+using DotLLM.Core.Lora;
+
 namespace DotLLM.Models.Architectures;
 
 /// <summary>
@@ -34,7 +36,7 @@ internal static class DoraGRule
     /// <param name="norms">Effective row norms.</param>
     /// <param name="magnitudes">The adapter's magnitude vector.</param>
     /// <param name="g">Output, same length.</param>
-    /// <exception cref="InvalidDataException">A zero-norm row with a large magnitude, or a g outside F16 range / not finite.</exception>
+    /// <exception cref="LoraNotSupportedException">A zero-norm row with a large magnitude, or a g outside F16 range / not finite.</exception>
     public static Stats Resolve(string what, ReadOnlySpan<float> norms, ReadOnlySpan<float> magnitudes, Span<float> g)
     {
         int zero = 0, nonZeroM = 0; double maxRel = 0, median = -1;
@@ -45,19 +47,19 @@ internal static class DoraGRule
             {
                 float gv = m / n;
                 if (!float.IsFinite(gv) || MathF.Abs(gv) > (float)Half.MaxValue)
-                    throw new InvalidDataException($"DoRA {what} row {i}: ||W0 + s*B*A|| = {n}, magnitude = {m}, g = {gv} is not representable (a scale beyond F16 range).");
+                    throw new LoraNotSupportedException($"DoRA {what} row {i}: ||W0 + s*B*A|| = {n}, magnitude = {m}, g = {gv} is not representable (a scale beyond F16 range).");
                 g[i] = gv;
                 continue;
             }
-            if (!float.IsFinite(n) || n < 0f || !float.IsFinite(m)) throw new InvalidDataException($"DoRA {what} row {i}: norm {n} / magnitude {m} is not finite.");
-            if (Mutant == ZeroRowMutant.RefuseAllZeroRows) throw new InvalidDataException($"DoRA {what} row {i}: zero-norm row refused (the pre-2375-zero-row behaviour).");
+            if (!float.IsFinite(n) || n < 0f || !float.IsFinite(m)) throw new LoraNotSupportedException($"DoRA {what} row {i}: norm {n} / magnitude {m} is not finite.");
+            if (Mutant == ZeroRowMutant.RefuseAllZeroRows) throw new LoraNotSupportedException($"DoRA {what} row {i}: zero-norm row refused (the pre-2375-zero-row behaviour).");
             zero++;
             if (m != 0f)
             {
                 if (median < 0) median = MedianNonZero(norms);
                 double rel = median > 0 ? Math.Abs(m) / median : double.PositiveInfinity;
                 if (rel > MagnitudeFraction && Mutant != ZeroRowMutant.AcceptAnyMagnitude)
-                    throw new InvalidDataException(
+                    throw new LoraNotSupportedException(
                         $"DoRA {what} row {i}: the effective row ||W0 + s*B*A|| is exactly zero but the magnitude is {m} ({(double.IsInfinity(rel) ? "the whole tensor is zero" : $"{rel:P1} of the tensor's median row norm {median:G4}")}, above the {MagnitudeFraction:P0} that "
                         + "a row zeroed by quantization would carry): the adapter was trained on a nonzero row of a different base, so it does not belong to this model.");
                 nonZeroM++; maxRel = Math.Max(maxRel, rel);

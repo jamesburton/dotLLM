@@ -128,7 +128,7 @@ public sealed unsafe class NemotronHDoraCascadeRealModelTests
                 foreach (var (layer, proj, _, w) in ad.EnumerateWeights()!) ad2.AddLayerWeights(layer, proj, w);
                 model.DoraStore.Mutant = mut;
                 try { double d = Max(baseRow, Go(ad2)); Log($"[cascade3 g=1] mutant {mut}: max|dlogit| vs base = {d:E2}"); Assert.True(d > 1e-3, $"mutant {mut} is not detected ({d:E2})"); }
-                catch (InvalidDataException ex) { Log($"[cascade3 g=1] mutant {mut}: refused at admission (detected): {ex.Message[..Math.Min(110, ex.Message.Length)]}"); }
+                catch (LoraNotSupportedException ex) { Log($"[cascade3 g=1] mutant {mut}: refused at admission (detected): {ex.Message[..Math.Min(110, ex.Message.Length)]}"); }
                 finally { model.DoraStore.Mutant = DoraScaleCache.DoraMutant.None; }
             }
             // the real layer-0 in_proj with its zero rows: small m on them is accepted (output stays the base), a large m is refused by name
@@ -141,7 +141,7 @@ public sealed unsafe class NemotronHDoraCascadeRealModelTests
                     var a1 = new LoraAdapter($"l0-{frac}", 2, 4f, ["x"]); var sh = model.LoraSiteShape(l0, "in_proj")!.Value;
                     AddSite(a1, l0, "in_proj", sh.In, sh.Out, 2, zeroB: true, mag: o => n0[o] > 0 ? (float)n0[o] : (float)(frac * med));
                     if (frac < 0.01) { double d = Max(baseRow, Go(a1)); Log($"[cascade3 zero rows] m on zero rows = {frac:P1} of median: max|dlogit| vs base {d:E2}; {model.DoraStore.LastZeroRowReport}"); Assert.True(d == 0 || d < 1e-5); }
-                    else { var ex = Assert.Throws<InvalidDataException>(() => Go(a1)); Log($"[cascade3 zero rows] m = {frac:P1} of median: refused: {ex.Message[..Math.Min(150, ex.Message.Length)]}"); }
+                    else { var ex = Assert.Throws<LoraNotSupportedException>(() => Go(a1)); Log($"[cascade3 zero rows] m = {frac:P1} of median: refused: {ex.Message[..Math.Min(150, ex.Message.Length)]}"); }
                 }
             }
             Assert.True(d0 == 0 || d0 < 1e-5, $"g != 1 somewhere: DoRA run differs from the base by {d0:E2}");
