@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Diagnostics;
 using System.Text.Json;
 using DotLLM.Core.Tensors;
@@ -29,6 +30,7 @@ public sealed class Gemma4E4BCudaRealModelParityTests
         string? path = Environment.GetEnvironmentVariable("DOTLLM_GEMMA4E4B_GGUF");
         string? refFile = Environment.GetEnvironmentVariable("DOTLLM_GEMMA4E4B_REF");
         Skip.If(string.IsNullOrWhiteSpace(path) || !File.Exists(path), "Set DOTLLM_GEMMA4E4B_GGUF.");
+        TestModelSizeCap.SkipIfOver(path);   // #2450
         Skip.If(string.IsNullOrWhiteSpace(refFile) || !File.Exists(refFile), "Set DOTLLM_GEMMA4E4B_REF to the CPU reference JSON.");
         var refs = JsonSerializer.Deserialize<Ref[]>(File.ReadAllText(refFile!))!;
 

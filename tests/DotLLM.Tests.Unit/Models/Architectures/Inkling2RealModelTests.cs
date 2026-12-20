@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Text.Json;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Tensors;
@@ -31,7 +32,7 @@ public sealed class Inkling2RealModelTests
     internal static string? FindGguf()
     {
         string? env = Environment.GetEnvironmentVariable("DOTLLM_INKLING2_NVFP4_GGUF");
-        if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
+        if (!string.IsNullOrEmpty(env) && File.Exists(env)) return TestModelSizeCap.Gate(env);   // #2450
         string hub = Environment.GetEnvironmentVariable("HF_HUB_CACHE")
             ?? Path.Combine(Environment.GetEnvironmentVariable("HF_HOME") is { Length: > 0 } h ? h : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache", "huggingface"), "hub");
         string snaps = Path.Combine(hub, "models--ggml-org--Inkling-2-Mini-GGUF", "snapshots");
@@ -39,7 +40,7 @@ public sealed class Inkling2RealModelTests
         foreach (var d in Directory.GetDirectories(snaps))
         {
             string p = Path.Combine(d, "Inkling-2-Mini-NVFP4.gguf");
-            if (File.Exists(p)) return p;
+            if (File.Exists(p)) return TestModelSizeCap.Gate(p);   // #2450
         }
         return null;
     }

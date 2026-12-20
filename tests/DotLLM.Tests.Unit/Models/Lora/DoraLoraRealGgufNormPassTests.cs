@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Lora;
 using DotLLM.Core.Tensors;
@@ -23,6 +24,7 @@ public sealed class DoraLoraRealGgufNormPassTests
     {
         string? path = Environment.GetEnvironmentVariable("DOTLLM_DORA_NORMPASS_GGUF");
         if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;   // opt-in measurement
+        if (TestModelSizeCap.CheckPath(path) is { } overCap) { _output.WriteLine(overCap); return; }   // #2450: [Fact], so it cannot report Skip; the cap summary counts it
         int rank = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_DORA_RANK"), out int r) ? r : 16;
 
         using var gguf = GgufFile.Open(path);

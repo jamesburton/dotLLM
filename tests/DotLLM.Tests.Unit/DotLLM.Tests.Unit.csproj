@@ -41,6 +41,9 @@
          assembly gets its own copy and neither leaks API. -->
     <Compile Include="..\DotLLM.Tests.Integration\Fixtures\TestFixtureResolver.cs"
              Link="Fixtures\TestFixtureResolver.cs" />
+    <!-- #2450: opt-in DOTLLM_TEST_MAX_MODEL_GB cap, applied by the resolver. -->
+    <Compile Include="..\DotLLM.Tests.Integration\Fixtures\TestModelSizeCap.cs"
+             Link="Fixtures\TestModelSizeCap.cs" />
     <Compile Include="..\DotLLM.Tests.Integration\Fixtures\KnownTestFixtures.cs"
              Link="Fixtures\KnownTestFixtures.cs" />
     <!-- TestFixtureResolver probes TestModelDownloader.CacheDirectory (the $DOTLLM_TEST_CACHE_DIR

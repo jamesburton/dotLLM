@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using DotLLM.Cuda;
@@ -53,6 +54,7 @@ public sealed unsafe class CudaDenseDecodeQualityGateTests
         string? textPath = Environment.GetEnvironmentVariable("DOTLLM_DENSE_DECODE_GATE_TEXT");
         Skip.If(string.IsNullOrEmpty(modelPath) || !File.Exists(modelPath), "set DOTLLM_DENSE_DECODE_GATE_GGUF");
         Skip.If(string.IsNullOrEmpty(textPath) || !File.Exists(textPath), "set DOTLLM_DENSE_DECODE_GATE_TEXT");
+        TestModelSizeCap.SkipIfOver(modelPath);   // #2450
         Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU available");
         int prefill = EnvInt("DOTLLM_DENSE_DECODE_GATE_PREFILL", 6000);
         int steps = EnvInt("DOTLLM_DENSE_DECODE_GATE_STEPS", 1000);
