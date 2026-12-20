@@ -76,7 +76,7 @@ public sealed unsafe partial class NemotronHLoraTests
                     eff[i] = mult * (double)W[(rowOff + o) * w.InputDim + i] + s * d;
                     ss += eff[i] * eff[i];
                 }
-                double g = (double)(Half)(float)(M[o] / Math.Sqrt(ss));
+                double g = ss == 0 ? 1.0 : (double)(Half)(float)(M[o] / Math.Sqrt(ss));   // a zero effective row: g = 1 (DoraGRule), the merged row stays zero
                 for (int i = 0; i < w.InputDim; i++) W[(rowOff + o) * w.InputDim + i] = (float)(g * eff[i] / mult);
             }
         }

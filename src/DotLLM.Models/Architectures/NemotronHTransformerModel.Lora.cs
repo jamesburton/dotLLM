@@ -65,6 +65,8 @@ public sealed unsafe partial class NemotronHTransformerModel
 
     /// <summary>Test seam: layer count and expert count of a layer (0 for a non-MoE layer).</summary>
     internal int LayerCountForTest => _layers.Length;
+    /// <summary>Threads of this model's compute pool (1 when none): timing and study tests assert it is above 1 (the 2-argument loader is single-threaded).</summary>
+    internal int ComputeThreadsForTest => _threadPool?.ThreadCount ?? 1;
     internal int ExpertCountForTest(int layer) => _layers[layer].Moe?.NumExperts ?? 0;
 
     /// <inheritdoc/>

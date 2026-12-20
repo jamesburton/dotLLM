@@ -30,7 +30,9 @@ public sealed unsafe class NemotronHDoraCascadeRealModelTests
         Skip.If(string.IsNullOrWhiteSpace(path) || !File.Exists(path), "Set DOTLLM_CASCADE3_GGUF to the Cascade-3 GGUF.");
         gguf = GgufFile.Open(path!);
         config = GgufModelConfigExtractor.Extract(gguf.Metadata);
-        return NemotronHTransformerModel.LoadFromGguf(gguf, config, ThreadingConfig.Auto);
+        var m = NemotronHTransformerModel.LoadFromGguf(gguf, config, ThreadingConfig.Auto);
+        Assert.True(m.ComputeThreadsForTest > 1, "the model pool is single-threaded: timings would be void");
+        return m;
     }
 
     private static readonly string[] LayerSites = ["in_proj", "out_proj", "q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj", NemotronHLora.Router, NemotronHLora.LatentDown, NemotronHLora.LatentUp, NemotronHLora.SharedUp, NemotronHLora.SharedDown];
@@ -107,12 +109,12 @@ public sealed unsafe class NemotronHDoraCascadeRealModelTests
                 {
                     if (model.LoraSiteShape(l, proj) is not { } shape || model.ResolveDoraBase(l, proj) is not { } b) continue;
                     var norms = RowNorms(b);
-                    if (norms.Any(n => n == 0)) { zeroRowSites.Add($"{l}:{proj} ({norms.Count(n => n == 0)} zero rows)"); continue; }   // 0/0: peft gives NaN here too, the host refuses by name (a real finding: in_proj of layer 0)
+                    if (norms.Any(n => n == 0)) zeroRowSites.Add($"{l}:{proj} ({norms.Count(n => n == 0)} zero rows)");   // m = 0 there: g = 1 by the shared zero-row rule
                     AddSite(ad, l, proj, shape.In, shape.Out, 2, zeroB: true, mag: o => (float)norms[o]);
                     sitesDone.Add($"{l}:{proj}:{b.QuantType}");
                 }
             }
-            Log($"[cascade3 g=1] skipped (zero-norm rows, g undefined): {string.Join("; ", zeroRowSites)}");
+            Log($"[cascade3 g=1] sites with zero-norm rows (accepted, g = 1): {zeroRowSites.Count}; first: {string.Join("; ", zeroRowSites.Take(6))}");
             Log($"[cascade3 g=1] {sitesDone.Count} sites over {layers} layers; quant types: {string.Join(", ", sitesDone.Select(s => s.Split(':')[^1]).Distinct())}");
             int[] ids = Enumerable.Range(0, 32).Select(i => 100 + i * 13 % 4000).ToArray(), pos = Enumerable.Range(0, 32).ToArray();
             float[] Go(ILoraAdapter? a) { model.ResetSequenceState(); using var r = ((IModel)model).Forward(ids, pos, -1, null, a); return new ReadOnlySpan<float>((void*)r.DataPointer, r.Shape[0] * r.Shape[1]).ToArray(); }
@@ -128,6 +130,19 @@ public sealed unsafe class NemotronHDoraCascadeRealModelTests
                 try { double d = Max(baseRow, Go(ad2)); Log($"[cascade3 g=1] mutant {mut}: max|dlogit| vs base = {d:E2}"); Assert.True(d > 1e-3, $"mutant {mut} is not detected ({d:E2})"); }
                 catch (InvalidDataException ex) { Log($"[cascade3 g=1] mutant {mut}: refused at admission (detected): {ex.Message[..Math.Min(110, ex.Message.Length)]}"); }
                 finally { model.DoraStore.Mutant = DoraScaleCache.DoraMutant.None; }
+            }
+            // the real layer-0 in_proj with its zero rows: small m on them is accepted (output stays the base), a large m is refused by name
+            {
+                int l0 = 0; var b0 = model.ResolveDoraBase(l0, "in_proj")!.Value; var n0 = RowNorms(b0); var nz = n0.Where(x => x > 0).OrderBy(x => x).ToArray();
+                double med = nz[nz.Length / 2];
+                Log($"[cascade3 zero rows] layer 0 in_proj: {n0.Count(x => x == 0)} zero rows of {n0.Length}; nonzero row norms: min {nz[0]:G4} = {nz[0] / med:P1} of the median {med:G4}, max {nz[^1]:G4}");
+                foreach (double frac in new[] { 0.0, 0.005, 0.5 })
+                {
+                    var a1 = new LoraAdapter($"l0-{frac}", 2, 4f, ["x"]); var sh = model.LoraSiteShape(l0, "in_proj")!.Value;
+                    AddSite(a1, l0, "in_proj", sh.In, sh.Out, 2, zeroB: true, mag: o => n0[o] > 0 ? (float)n0[o] : (float)(frac * med));
+                    if (frac < 0.01) { double d = Max(baseRow, Go(a1)); Log($"[cascade3 zero rows] m on zero rows = {frac:P1} of median: max|dlogit| vs base {d:E2}; {model.DoraStore.LastZeroRowReport}"); Assert.True(d == 0 || d < 1e-5); }
+                    else { var ex = Assert.Throws<InvalidDataException>(() => Go(a1)); Log($"[cascade3 zero rows] m = {frac:P1} of median: refused: {ex.Message[..Math.Min(150, ex.Message.Length)]}"); }
+                }
             }
             Assert.True(d0 == 0 || d0 < 1e-5, $"g != 1 somewhere: DoRA run differs from the base by {d0:E2}");
         }

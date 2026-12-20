@@ -156,6 +156,7 @@ public sealed unsafe partial class TransformerModel
     {
         var set = new DoraScaleSet();
         long t0 = Stopwatch.GetTimestamp();
+        var zeroRows = new List<(string, DoraGRule.Stats)>();
         float* norms = null;
         int normsCap = 0;
         try
@@ -193,17 +194,10 @@ public sealed unsafe partial class TransformerModel
 
                 var g = (Half*)NativeMemory.AlignedAlloc((nuint)(outDim * sizeof(ushort)), 64);
                 set.G[(layer, proj)] = (nint)g;     // owned by the set from here on (freed even if a row below throws)
-                float* m = (float*)w.MagnitudeHandle;
-                for (int o = 0; o < outDim; o++)
-                {
-                    float n = norms[o];
-                    float gv = m[o] / n;
-                    if (!(n > 0f) || !float.IsFinite(gv) || MathF.Abs(gv) > (float)Half.MaxValue)
-                        throw new InvalidDataException(
-                            $"DoRA adapter '{adapter.Name}' layer {layer} '{proj}' row {o}: ||W0 + s*B*A|| = {n}, magnitude = {m[o]}, g = {gv} is not representable "
-                            + "(a zero-norm row, or a scale beyond F16 range).");
-                    g[o] = (Half)gv;
-                }
+                var gTmp = new float[outDim];
+                var st = DoraGRule.Resolve($"adapter '{adapter.Name}' layer {layer} '{proj}'", new ReadOnlySpan<float>(norms, outDim), new ReadOnlySpan<float>((float*)w.MagnitudeHandle, outDim), gTmp);   // shared zero-norm rule (#2375)
+                if (st.ZeroRows > 0) zeroRows.Add((($"layer {layer} '{proj}'"), st));
+                for (int o = 0; o < outDim; o++) g[o] = (Half)gTmp[o];
                 set.StoredBytes += (long)outDim * sizeof(ushort);
                 set.ElementsStreamed += (long)outDim * inDim;
             }
@@ -217,6 +211,7 @@ public sealed unsafe partial class TransformerModel
         {
             if (norms != null) NativeMemory.AlignedFree(norms);
         }
+        if (DoraGRule.Report(adapter.Name, nameof(TransformerModel), zeroRows) is { } zr) Console.Error.WriteLine(zr);
         set.BuildMilliseconds = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
         LastDoraNormPass = (set.BuildMilliseconds, set.StoredBytes, set.ElementsStreamed);
         return set;

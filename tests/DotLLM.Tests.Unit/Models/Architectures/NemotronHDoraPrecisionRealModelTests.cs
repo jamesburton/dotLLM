@@ -27,7 +27,8 @@ public sealed unsafe class NemotronHDoraPrecisionRealModelTests
         using var gguf = CheckpointGuard.LoadOrSkip(path!, "Nemotron-H GGUF", () => GgufFile.Open(path!));
         var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
         var tok = GgufBpeTokenizerFactory.Load(gguf.Metadata);
-        using var model = NemotronHTransformerModel.LoadFromGguf(gguf, config, DotLLM.Core.Configuration.ThreadingConfig.Auto);   // the 2-arg overload is SINGLE-THREADED (3.5 tok/s on 32 cores): never time or study with it
+        using var model = NemotronHTransformerModel.LoadFromGguf(gguf, config, DotLLM.Core.Configuration.ThreadingConfig.Auto);
+        Assert.True(model.ComputeThreadsForTest > 1, "the model pool is single-threaded: timings and studies would be void");   // the 2-arg overload is SINGLE-THREADED (3.5 tok/s on 32 cores): never time or study with it
         int vocab = config.VocabSize, hidden = config.HiddenSize;
 
         string text = File.ReadAllText(Path.Combine(FindRepoRoot(), "docs", "LORA.md"));
@@ -106,7 +107,8 @@ public sealed unsafe class NemotronHDoraPrecisionRealModelTests
         Skip.If(string.IsNullOrWhiteSpace(path) || !File.Exists(path), "Set DOTLLM_NEMOTRON_H_GGUF to a nemotron_h GGUF.");
         using var gguf = CheckpointGuard.LoadOrSkip(path!, "Nemotron-H GGUF", () => GgufFile.Open(path!));
         var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
-        using var model = NemotronHTransformerModel.LoadFromGguf(gguf, config, DotLLM.Core.Configuration.ThreadingConfig.Auto);   // the 2-arg overload is SINGLE-THREADED (3.5 tok/s on 32 cores): never time or study with it
+        using var model = NemotronHTransformerModel.LoadFromGguf(gguf, config, DotLLM.Core.Configuration.ThreadingConfig.Auto);
+        Assert.True(model.ComputeThreadsForTest > 1, "the model pool is single-threaded: timings and studies would be void");   // the 2-arg overload is SINGLE-THREADED (3.5 tok/s on 32 cores): never time or study with it
         int[] ids = Enumerable.Range(0, 64).Select(i => 100 + i * 7 % 5000).ToArray(), pos = Enumerable.Range(0, 64).ToArray();
         using var dora = Build(model, config.VocabSize, config.HiddenSize, 0.9, 1.1);
         var plain = new LoraAdapter("plain", dora.Rank, dora.Alpha, ["x"]);
