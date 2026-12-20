@@ -1080,12 +1080,16 @@ public static class ServerStartup
         else if (options.UsePaged && kvConfig.IsQuantized)
         {
             Console.WriteLine("[dotllm] Paged KV-cache supports q8_0 K+V only (uniform, non-hybrid models, no mixed-precision window); using quantized simple cache.");
+            try { QuantizedKvCache.ValidateHeadDim(kvConfig.KeyDType, kvConfig.ValueDType, config.HeadDim); }
+            catch (ArgumentException ex) { model.Dispose(); gguf.Dispose(); throw new InvalidServerOptionException(ex.Message); }
             kvFactory = (cfg, size) => new QuantizedKvCache(
                 DotLLM.Core.Attention.KvGeometry.FromConfig(cfg, model?.SupportsCompactSlidingKv == true), size,
                 kvConfig.KeyDType, kvConfig.ValueDType, kvConfig.MixedPrecisionWindowSize);
         }
         else if (kvConfig.IsQuantized)
         {
+            try { QuantizedKvCache.ValidateHeadDim(kvConfig.KeyDType, kvConfig.ValueDType, config.HeadDim); }
+            catch (ArgumentException ex) { model.Dispose(); gguf.Dispose(); throw new InvalidServerOptionException(ex.Message); }
             kvFactory = (cfg, size) => new QuantizedKvCache(
                 DotLLM.Core.Attention.KvGeometry.FromConfig(cfg, model?.SupportsCompactSlidingKv == true), size,
                 kvConfig.KeyDType, kvConfig.ValueDType, kvConfig.MixedPrecisionWindowSize);
