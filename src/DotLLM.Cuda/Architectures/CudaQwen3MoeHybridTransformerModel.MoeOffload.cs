@@ -37,6 +37,23 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         }
     }
 
+    /// <summary>
+    /// Test observable (#2270): true when no expert split of this model still follows timing: every streaming ring's cost model is fixed, adaptive-by-choice, or a
+    /// frozen one that has completed its calibration. There is one ring, with its own cost model and its own calibration, per bank layout, so a layout with few CPU layers
+    /// takes several prefills to collect <see cref="MoeSplitCostModel.CalibrationObservations"/> legs. Until this is true a repeat of the same prompt can differ.
+    /// </summary>
+    internal bool MoeSplitCalibrated => SplitCosts().All(c => c.Mode != MoeSplitMode.Frozen || c.Frozen);
+
+    /// <summary>Per streaming ring: "calibration legs counted/needed" for the frozen split (test log), e.g. <c>5/8 8/8</c>; empty without a frozen ring.</summary>
+    internal string MoeSplitCalibrationStatus => string.Join(' ', SplitCosts().Where(c => c.Mode == MoeSplitMode.Frozen)
+        .Select(c => $"{Math.Min(c.CalibratedObservations, MoeSplitCostModel.CalibrationObservations)}/{MoeSplitCostModel.CalibrationObservations}"));
+
+    private IEnumerable<MoeSplitCostModel> SplitCosts()
+    {
+        if (_moeStreams.Count > 0) return _moeStreams.Values.Where(s => s is not null).Select(s => s!.Cost);
+        return _moeHostLeg?.Stream is { } one ? new[] { one.Cost } : [];
+    }
+
     /// <summary>The load-time placement decision (for logs and tests), or null when no offload was considered.</summary>
     public string? MoeOffloadSummary { get; private set; }
 
