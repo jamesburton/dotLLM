@@ -762,6 +762,23 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
 
             if (NemotronHDiagnostics.TraceLayers)
                 NemotronHDiagnostics.DumpStats($"L{layer:D2}{kindTag}[last]", hidden + (seqLen - 1) * hiddenSize, hiddenSize);
+            if (layer == 0 && s_diagLayer0Noise > 0f)
+            {
+                // #2432 amplification test (diagnostic, default off): add Gaussian noise of sigma = rel x row-RMS to the
+                // layer-0 output, to measure how much the rest of the network amplifies a difference of that size.
+                var rng = new Random(12345);
+                for (int t = 0; t < seqLen; t++)
+                {
+                    float* row = hidden + t * hiddenSize;
+                    double ss = 0; for (int i = 0; i < hiddenSize; i++) ss += (double)row[i] * row[i];
+                    float sigma = s_diagLayer0Noise * (float)Math.Sqrt(ss / hiddenSize);
+                    for (int i = 0; i < hiddenSize; i++)
+                    {
+                        double u1 = 1.0 - rng.NextDouble(), u2 = rng.NextDouble();
+                        row[i] += sigma * (float)(Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2 * Math.PI * u2));
+                    }
+                }
+            }
             if (NemotronHDiagnostics.TraceLayers)
             {
                 // llama-eval-callback style (#2432): sum over every token, first 3 of token 0, last 3 of the last token.
@@ -1285,6 +1302,10 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         if (NemotronHDiagnostics.TraceLayers)
             Console.Error.WriteLine(FormattableString.Invariant($"[attn] L{layer} attn_out sum={SumAll(normOut, (long)seqLen * attn.OOutputDim):F6}"));
     }
+
+    private static readonly float s_diagLayer0Noise =
+        float.TryParse(Environment.GetEnvironmentVariable("DOTLLM_DIAG_L0_NOISE"), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out float v) ? v : 0f;
 
     private static double SumAll(float* p, long n) { double s = 0; for (long i = 0; i < n; i++) s += p[i]; return s; }
 
