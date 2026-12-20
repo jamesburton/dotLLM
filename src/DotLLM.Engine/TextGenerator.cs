@@ -2220,13 +2220,16 @@ public sealed partial class TextGenerator
     // Where rollback or an adapter-carrying verify cannot be honoured (SpeculationSupport.RequestBlocker), decode plain: said once per distinct reason (#2030, #2143).
     private bool SpeculationBlocked(string source, Core.Attention.IKvCache kvCache, ILoraAdapter? adapter)
     {
-        // An image request decodes plain (#2447), as it does for MTP: a draft model would prefill the placeholder ids, and an n-gram index would be built over them.
-        string? reason = _requestImages is not null ? "the request carries image input" : SpeculationSupport.RequestBlocker(_model, kvCache, adapter is not null);
-        if (reason is null)
+        if (SpeculationSupport.RequestBlocker(_model, kvCache, adapter is not null) is not { } reason)
             return false;
-        if (_reportedSpeculationBlockers.TryAdd($"{source}: {reason}", true))
-            Console.Error.WriteLine($"[spec] {source} ignored: {reason}; decoding without speculation.");
+        ReportSpeculationBlocked(source, reason);
         return true;
+    }
+
+    private void ReportSpeculationBlocked(string source, string reason, string outcome = "decoding without speculation")
+    {
+        if (_reportedSpeculationBlockers.TryAdd($"{source}: {reason}", true))
+            Console.Error.WriteLine($"[spec] {source} ignored: {reason}; {outcome}.");
     }
 
     // Draft-model speculation is greedy-only and, like prompt lookup, needs a verify forward that returns every row's logits:
@@ -2234,8 +2237,14 @@ public sealed partial class TextGenerator
     private bool UseDraftSpec(bool captureLogprobs, DotLLM.Core.Configuration.InferenceOptions options,
         Core.Attention.IKvCache kvCache, ILoraAdapter? adapter)
     {
-        if (_draftModel is null || captureLogprobs || !IsEffectivelyGreedy(options)
-            || SpeculationBlocked("draft model", kvCache, adapter))
+        if (_draftModel is null || captureLogprobs || !IsEffectivelyGreedy(options))
+            return false;
+        if (_requestImages is not null)   // #2447: prompt lookup may still draft for this request (it reads token text only)
+        {
+            ReportSpeculationBlocked("draft model", "it would see placeholder tokens instead of the image", "decoding without the draft model");
+            return false;
+        }
+        if (SpeculationBlocked("draft model", kvCache, adapter))
             return false;
         _model.TrySetAllRowLogitsLimit(_speculativeCandidates + 1);
         if (_model.MaxAllRowLogitsLength > 1)
@@ -2276,7 +2285,7 @@ public sealed partial class TextGenerator
         if (_hybridDrafts is null) return null;
         var stops = new List<int> { _tokenizer.EosTokenId };
         foreach (int id in _tokenizer.ExtraEndOfGenerationTokenIds) stops.Add(id);
-        return LastDraftPlanner = new HybridDraftPlanner(_hybridDrafts, promptIds, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(generatedIds), stops.ToArray());
+        return LastDraftPlanner = new HybridDraftPlanner(_hybridDrafts, promptIds, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(generatedIds), stops.ToArray(), DraftBreakToken(promptIds));
     }
 
     /// <summary>The forced / suffix planner of the most recent request that built one (its counters outlive the request), or null. Diagnostics and tests.</summary>
@@ -2288,7 +2297,14 @@ public sealed partial class TextGenerator
     /// <param name="cacheSize">KV-cache size: the most tokens the index will hold.</param>
     /// <returns>The drafter; the caller disposes it.</returns>
     private PromptLookupDrafter CreatePromptLookupDrafter(int[] promptIds, List<int> generatedIds, int cacheSize)
-        => new(_promptLookup!, promptIds, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(generatedIds), cacheSize);
+        => new(_promptLookup!, promptIds, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(generatedIds), cacheSize, DraftBreakToken(promptIds));
+
+    /// <summary>
+    /// The image placeholder id of the running request, or -1 (#2447). The draft sources read token text, and a placeholder's text says nothing about its
+    /// image: no match runs through one and none is drafted. Every image row lies inside the prompt and a verify forward starts at the first generated
+    /// token, so with the id barred from the drafts a verify never holds an image row.
+    /// </summary>
+    private int DraftBreakToken(int[] promptIds) => _requestImages is { Count: > 0 } spans ? promptIds[spans[0].Start] : -1;
 
     /// <summary>
     /// Gates MTP self-speculative decoding (issue #253) for one <c>Generate</c>/

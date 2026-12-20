@@ -104,6 +104,29 @@ public sealed class TokenSuffixAutomatonTests
         Assert.Equal([2, 2, 5], drafts.ToArray());
     }
 
+    /// <summary>A break token (the image placeholder, #2447) is never drafted and nothing matches through it, also after a <c>Truncate</c> rebuild.</summary>
+    [Fact]
+    public void BreakToken_IsNeverDrafted_AndNothingMatchesThroughIt()
+    {
+        static int[] Run(int[] history, bool rebuild, out int match)
+        {
+            var sam = new TokenSuffixAutomaton(breakToken: 9);
+            sam.Append(history);
+            if (rebuild) { sam.Append(1); sam.Truncate(history.Length); }
+            var buf = new int[4];
+            int n = sam.Draft(buf, 2, out match);
+            return buf[..n];
+        }
+        foreach (bool rebuild in new[] { false, true })
+        {
+            Assert.Equal([5], Run([3, 4, 5, 9, 9, 6, 3, 4], rebuild, out int m));
+            Assert.Equal(2, m);
+            Assert.Empty(Run([3, 4, 9, 9, 6, 3, 4], rebuild, out m));
+            Assert.Equal(0, m);
+            Assert.Empty(Run([9, 9, 9, 7, 5, 6, 9, 9, 9, 7], rebuild, out m));
+        }
+    }
+
     [Fact]
     public void Draft_BelowMinMatch_ProposesNothing()
     {

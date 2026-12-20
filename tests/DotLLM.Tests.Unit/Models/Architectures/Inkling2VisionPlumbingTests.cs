@@ -8,6 +8,7 @@ using DotLLM.Core.Vision;
 using DotLLM.Engine;
 using DotLLM.Engine.KvCache;
 using DotLLM.Engine.PromptCache;
+using DotLLM.Engine.Speculation;
 using DotLLM.Models.Vision;
 using DotLLM.Server.Models;
 using DotLLM.Tokenizers;
@@ -495,35 +496,121 @@ public sealed class Inkling2VisionPlumbingTests
     }
 
     /// <summary>
-    /// #2447: draft-model and prompt-lookup speculation skip image requests too (only MTP did). The draft model must never prefill the placeholder ids and no multi-row verify may run. The
-    /// control arm (a text request on the same generator) speculates, so the image arm can disagree. Kills: dropping the image condition from <c>TextGenerator.SpeculationBlocked</c>.
+    /// #2447: an image request never runs a draft model, which would prefill the placeholder ids instead of the image. The control arm (a text request on the same generator)
+    /// speculates, so the image arm can disagree. Kills: dropping the image condition from <c>TextGenerator.UseDraftSpec</c>.
     /// </summary>
     [Theory]
-    [InlineData(true, false)]
-    [InlineData(false, false)]
-    [InlineData(true, true)]
-    [InlineData(false, true)]
-    public async Task ImageRequest_NeverUsesADraftModelOrPromptLookup_WhileATextRequestDoes(bool draftModel, bool streaming)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ImageRequest_NeverUsesADraftModel_WhileATextRequestDoes(bool streaming)
     {
         var model = new RowCountingImageModel();
         var draft = new RowCountingImageModel();
-        var gen = new TextGenerator(model, new WordTokenizer(), kvCacheFactory: (cfg, size) => new SimpleKvCache(KvGeometry.FromConfig(cfg, false), size),
-            draftModel: draftModel ? draft : null, promptLookup: draftModel ? null : new PromptLookupOptions());
-        async Task Run(string prompt, InferenceOptions o)
-        {
-            if (streaming) await foreach (var _ in gen.GenerateStreamingTokensAsync(prompt, o)) { }
-            else gen.Generate(prompt, o);
-        }
+        var gen = new TextGenerator(model, new WordTokenizer(), kvCacheFactory: (cfg, size) => new SimpleKvCache(KvGeometry.FromConfig(cfg, false), size), draftModel: draft);
         using var emb = new ImageEmbeddings(2, 1, 8, "img");
-        // the stub always predicts 5, so a run of 5s gives the n-gram index a match at once
-        await Run("3 5 5 5 5 9 5 5 5 5", new InferenceOptions { MaxTokens = 12, Temperature = 0, Images = [emb], ImagePlaceholderTokenId = 9 });
+        await RunRequest(gen, "3 5 5 9 5 5", new InferenceOptions { MaxTokens = 12, Temperature = 0, Images = [emb], ImagePlaceholderTokenId = 9 }, streaming);
         Assert.Equal(1, model.ImageCalls);
         Assert.Equal(0, model.MultiRowDecodes);
         Assert.Equal(0, draft.PlainCalls);
 
-        await Run("3 5 5 5 5 5 5 5 5", new InferenceOptions { MaxTokens = 12, Temperature = 0 });
+        await RunRequest(gen, "3 5 5 5 5", new InferenceOptions { MaxTokens = 12, Temperature = 0 }, streaming);
         Assert.True(model.MultiRowDecodes > 0, "the text request never speculated: the image arm above proves nothing");
-        if (draftModel) Assert.True(draft.PlainCalls > 0);
+        Assert.True(draft.PlainCalls > 0);
+    }
+
+    /// <summary>Which token-text draft source an image request runs with (#2447).</summary>
+    public enum TextDraftSource { PromptLookup, Suffix, PromptLookupBesideADraftModel }
+
+    /// <summary>
+    /// #2447: prompt lookup and suffix drafting DO run for an image request, and change nothing but the speed: the tokens equal plain decode's, drafts are accepted, no forward after the
+    /// prefill holds a placeholder id, and every such forward starts after the last image row. The generated text repeats the prompt text on both sides of an image (OCR of a table); the
+    /// first repeated pair is followed by the image in the prompt, so an index over the raw ids drafts the placeholder. Kills: switching these sources off for images (nothing drafted)
+    /// and indexing the placeholder as an ordinary token (a verify forward holds id 9).
+    /// </summary>
+    [Theory]
+    [InlineData(TextDraftSource.PromptLookup, false)]
+    [InlineData(TextDraftSource.PromptLookup, true)]
+    [InlineData(TextDraftSource.Suffix, false)]
+    [InlineData(TextDraftSource.Suffix, true)]
+    [InlineData(TextDraftSource.PromptLookupBesideADraftModel, false)]
+    public async Task ImageRequest_DraftsFromTokenText_WithPlainDecodesTokens_AndNeverAPlaceholder(TextDraftSource source, bool streaming)
+    {
+        const int placeholder = 9;
+        int[] script = [10, 11, 12, 13, 14, 15, 16, 17, 10, 11, 12, 13, 14, 15, 16, 18, 10, 11, 12, 13, 14];   // 18 where the earlier text had 17: one draft must be rejected
+        using var a = new ImageEmbeddings(2, 2, 8, "a");
+        using var b = new ImageEmbeddings(3, 1, 8, "b");
+        var options = new InferenceOptions { MaxTokens = script.Length, Temperature = 0, Images = [a, b], ImagePlaceholderTokenId = placeholder };
+        const string prompt = "3 10 11 9 12 13 14 15 16 9 4";
+
+        var plainModel = new ScriptedImageModel(script);
+        var plain = await RunRequest(new TextGenerator(plainModel, new WordTokenizer(), kvCacheFactory: (cfg, size) => new SimpleKvCache(KvGeometry.FromConfig(cfg, false), size)), prompt, options, streaming);
+        Assert.Equal(0, plain.Timings.SpeculativeDraftTokens);
+        Assert.Equal(string.Concat(script), plain.Text.Replace(" ", ""));
+
+        var model = new ScriptedImageModel(script);
+        var draft = new RowCountingImageModel();
+        var gen = new TextGenerator(model, new WordTokenizer(), kvCacheFactory: (cfg, size) => new SimpleKvCache(KvGeometry.FromConfig(cfg, false), size),
+            draftModel: source == TextDraftSource.PromptLookupBesideADraftModel ? draft : null,
+            promptLookup: source == TextDraftSource.Suffix ? null : new PromptLookupOptions(),
+            hybridDrafts: source == TextDraftSource.Suffix ? new HybridDraftOptions(Forced: false, Suffix: true, MinSuffixMatch: 2, WindowTokens: 6) : null);
+        var drafted = await RunRequest(gen, prompt, options, streaming);
+
+        Assert.Equal(plain.Text, drafted.Text);
+        Assert.True(drafted.Timings.SpeculativeAcceptedTokens > 0, "no draft was accepted: the source is off or useless");
+        Assert.True(drafted.Timings.SpeculativeAcceptedTokens < drafted.Timings.SpeculativeDraftTokens, "no draft was rejected: rollback after an image went untested");
+        Assert.True(model.Decodes.Count < plainModel.Decodes.Count);
+        Assert.Equal(0, draft.PlainCalls);
+        Assert.All(model.Decodes, d =>
+        {
+            Assert.DoesNotContain(placeholder, d.Tokens);
+            Assert.True(d.Start >= model.PromptEnd, $"a forward at {d.Start} reaches into the prompt (ends at {model.PromptEnd}), where the image rows are");
+        });
+    }
+
+    private static async Task<(string Text, InferenceTimings Timings)> RunRequest(TextGenerator gen, string prompt, InferenceOptions o, bool streaming)
+    {
+        if (!streaming)
+        {
+            var r = gen.Generate(prompt, o);
+            return (r.Text, r.Timings);
+        }
+        string text = "";
+        InferenceTimings timings = default;
+        await foreach (var t in gen.GenerateStreamingTokensAsync(prompt, o)) { text += t.Text; timings = t.Timings ?? timings; }
+        return (text, timings);
+    }
+
+    /// <summary>Continues the prompt with a fixed script. A row predicts the next script token only when its own input token is the script's at that position, so a wrong draft derails its successors.</summary>
+    private sealed class ScriptedImageModel(int[] script) : IModel, IImageInputModel
+    {
+        private readonly ImageStubModel _inner = new();
+        public readonly List<(int Start, int[] Tokens)> Decodes = [];
+        public int PromptEnd;
+        public ModelConfig Config => _inner.Config;
+        public long ComputeMemoryBytes => 0;
+        public ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d) => throw new NotSupportedException();
+        public ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, IKvCache? kv)
+        {
+            Decodes.Add((p[0], t.ToArray()));
+            return Predict(_inner.Forward(t, p, d, kv), t, p);
+        }
+        public ITensor ForwardWithImages(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, IReadOnlyList<ImageSpan> images, IKvCache? kv, bool last)
+        {
+            PromptEnd = p[^1] + 1;
+            return Predict(_inner.ForwardWithImages(t, p, d, images, kv, last), t, p);
+        }
+        private unsafe ITensor Predict(ITensor logits, ReadOnlySpan<int> t, ReadOnlySpan<int> p)
+        {
+            float* l = (float*)logits.DataPointer;
+            for (int r = 0; r < t.Length; r++)
+            {
+                int i = p[r] - PromptEnd;   // script index of this row's input; -1 = the last prompt row
+                int next = i + 1 < script.Length && (i == -1 || i >= 0 && t[r] == script[i]) ? script[i + 1] : 31;
+                for (int v = 0; v < ImageStubModel.Vocab; v++) l[r * ImageStubModel.Vocab + v] = v == next ? 10f : -10f;
+            }
+            return logits;
+        }
+        public void Dispose() { }
     }
 
     private sealed class RowCountingImageModel : IModel, IImageInputModel
