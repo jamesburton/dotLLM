@@ -1,3 +1,4 @@
+using DotLLM.Core.Lora;
 using DotLLM.Models.Architectures;
 using DotLLM.Tests.Unit.Models;
 using DotLLM.Vulkan;
@@ -65,7 +66,7 @@ public sealed partial class MuseGlimmerVulkanLoraTests
         try
         {
             var (w2, f2, c2) = ZeroRig(true, frac); using var ad2 = MuseGlimmerLoraKit.BuildAdapter(f2, c2); using var live2 = new Live(_scratch, w2);
-            Assert.Throws<InvalidDataException>(() => live2.Go(ad2));
+            Assert.Throws<LoraNotSupportedException>(() => live2.Go(ad2));
         }
         finally { DoraGRule.Mutant = DoraGRule.ZeroRowMutant.None; }
     }
@@ -76,7 +77,7 @@ public sealed partial class MuseGlimmerVulkanLoraTests
         RequireVulkan();
         var (wts, f, c) = ZeroRig(true, 0.5);
         using var ad = MuseGlimmerLoraKit.BuildAdapter(f, c); using var live = new Live(_scratch, wts);
-        var ex = Assert.Throws<InvalidDataException>(() => live.Go(ad));
+        var ex = Assert.Throws<LoraNotSupportedException>(() => live.Go(ad));
         Assert.Contains("does not belong to this model", ex.Message); Assert.Contains($"row {ZeroRowIdx}", ex.Message);
         DoraGRule.Mutant = DoraGRule.ZeroRowMutant.AcceptAnyMagnitude;
         try
@@ -100,6 +101,6 @@ public sealed partial class MuseGlimmerVulkanLoraTests
         // the norm without the delta is 0 for this row while m is large: refused, so the delta really is in the norm
         using var live2 = new Live(_scratch, wts);
         live2.Model.DoraStore.Mutant = DoraScaleCache.DoraMutant.DeltaOnlyNorm;
-        Assert.Throws<InvalidDataException>(() => live2.Go(ad));
+        Assert.Throws<LoraNotSupportedException>(() => live2.Go(ad));
     }
 }
