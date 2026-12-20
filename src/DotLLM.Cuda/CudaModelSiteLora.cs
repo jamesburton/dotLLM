@@ -380,14 +380,10 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
         if (embedding)
             for (int o = 0; o < hidden; o++) { double s = 0; for (int c = 0; c < chunks; c++) s += partials![c][o]; norms[o] = s; }
         var g = new float[features];
-        float* m = (float*)w.MagnitudeHandle;
-        for (int i = 0; i < features; i++)
-        {
-            float n = (float)Math.Sqrt(norms[i]), gv = m[i] / n;
-            if (!(n > 0f) || !float.IsFinite(gv) || MathF.Abs(gv) > (float)Half.MaxValue)
-                throw new InvalidDataException($"DoRA '{site}' feature {i}: ||W0 + s*dW|| = {n}, magnitude = {m[i]}, g = {gv} is not representable (a zero-norm feature, or a scale beyond F16 range).");
-            g[i] = gv;
-        }
+        var nf = new float[features];
+        for (int i = 0; i < features; i++) nf[i] = (float)Math.Sqrt(norms[i]);
+        var st = DotLLM.Models.Architectures.DoraGRule.Resolve($"'{site}' feature", nf, new ReadOnlySpan<float>((float*)w.MagnitudeHandle, features), g);   // shared zero-norm rule (#2375)
+        if (DotLLM.Models.Architectures.DoraGRule.Report(site, "CUDA model site", st.ZeroRows > 0 ? [(site, st)] : []) is { } zr) Console.Error.WriteLine(zr);
         return g;
     }
 
