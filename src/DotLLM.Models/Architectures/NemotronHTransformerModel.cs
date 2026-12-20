@@ -762,6 +762,15 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
 
             if (NemotronHDiagnostics.TraceLayers)
                 NemotronHDiagnostics.DumpStats($"L{layer:D2}{kindTag}[last]", hidden + (seqLen - 1) * hiddenSize, hiddenSize);
+            if (NemotronHDiagnostics.TraceLayers)
+            {
+                // llama-eval-callback style (#2432): sum over every token, first 3 of token 0, last 3 of the last token.
+                double all = 0;
+                for (long i = 0; i < (long)seqLen * hiddenSize; i++) all += hidden[i];
+                float* last = hidden + (seqLen - 1) * hiddenSize + hiddenSize - 3;
+                Console.Error.WriteLine(FormattableString.Invariant(
+                    $"[trace-all] L{layer:D2}{kindTag} sum={all:F6} t0=[{hidden[0]:F4},{hidden[1]:F4},{hidden[2]:F4}] last=[{last[0]:F4},{last[1]:F4},{last[2]:F4}]"));
+            }
         }
 
         if (taps is not null) CaptureDFlashTaps(taps, _layers.Length, hidden, seqLen, tapRow0);
@@ -1045,6 +1054,15 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
 
         float sum = 0f;
         for (int k2 = 0; k2 < topK; k2++) { weights[k2] = logits[topIdx[k2]]; sum += weights[k2]; }
+        if (NemotronHDiagnostics.TraceLayers)
+        {
+            // #2432: the (k+1)-th selection score is the runner-up; selScratch holds -inf for the chosen ones.
+            float runnerUp = float.NegativeInfinity, kth = float.PositiveInfinity;
+            for (int e = 0; e < nExpert; e++) if (selScratch[e] > runnerUp) runnerUp = selScratch[e];
+            for (int k2 = 0; k2 < topK; k2++) kth = MathF.Min(kth, logits[topIdx[k2]] + moe.SelectionBias[topIdx[k2]]);
+            Console.Error.WriteLine(FormattableString.Invariant(
+                $"[route] idx={string.Join(',', topIdx.Slice(0, topK).ToArray())} margin={kth - runnerUp:F5}"));
+        }
         if (moe.NormalizeWeights)
         {
             float denom = MathF.Max(sum, 6.103515625e-5f);
@@ -1221,6 +1239,11 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         Lora("q_proj", normOut, q, seqLen, attn.QInputDim, attn.QOutputDim);
         Lora("k_proj", normOut, k, seqLen, attn.KInputDim, attn.KOutputDim);
         Lora("v_proj", normOut, v, seqLen, attn.VInputDim, attn.VOutputDim);
+        if (NemotronHDiagnostics.TraceLayers)
+        {
+            Console.Error.WriteLine(FormattableString.Invariant($"[attn] L{layer} attn_norm sum={SumAll(normOut, (long)seqLen * attn.QInputDim):F6}"));
+            Console.Error.WriteLine(FormattableString.Invariant($"[attn] L{layer} Q sum={SumAll(q, (long)seqLen * attn.QOutputDim):F6} K sum={SumAll(k, (long)seqLen * attn.KOutputDim):F6} V sum={SumAll(v, (long)seqLen * attn.VOutputDim):F6}"));
+        }
 
         // NO position encoding (issue #372). Both references apply nothing here:
         // llama.cpp src/models/nemotron-h.cpp goes straight from build_qkv to
@@ -1255,9 +1278,15 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
                 slidingWindowSize: null);
         }
 
+        if (NemotronHDiagnostics.TraceLayers)
+            Console.Error.WriteLine(FormattableString.Invariant($"[attn] L{layer} kqv_out sum={SumAll(attnOut, (long)seqLen * attn.OInputDim):F6}"));
         Gemm(attn.OWeight, attn.OQuantType, attnOut, normOut, attn.OOutputDim, attn.OInputDim, seqLen, preQuantizedInput: null);
         Lora("o_proj", attnOut, normOut, seqLen, attn.OInputDim, attn.OOutputDim);
+        if (NemotronHDiagnostics.TraceLayers)
+            Console.Error.WriteLine(FormattableString.Invariant($"[attn] L{layer} attn_out sum={SumAll(normOut, (long)seqLen * attn.OOutputDim):F6}"));
     }
+
+    private static double SumAll(float* p, long n) { double s = 0; for (long i = 0; i < n; i++) s += p[i]; return s; }
 
     /// <summary>
     /// Mamba2 SSM sub-layer forward (DESIGN.md §4). Reads pre-normed activations from

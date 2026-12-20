@@ -690,7 +690,16 @@ public static unsafe partial class MatMul
     /// <summary>True when <paramref name="qt"/> takes the packed path for any column count (see <see cref="Q4PackedAllColumns"/>).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool PackedAtAnyN(QuantizationType qt)
-        => Q4PackedAllColumns && CpuFeatures.Avx2 && qt is QuantizationType.Q4_0 or QuantizationType.Q4_1;
+        => Q4PackedAllColumns && CpuFeatures.Avx2 && qt is QuantizationType.Q4_0 or QuantizationType.Q4_1
+           || Iq4NlQ8ActDiag && qt is QuantizationType.IQ4_NL;
+
+    /// <summary>
+    /// Diagnostic (#2432), default off: <c>DOTLLM_CPU_IQ4NL_Q8ACT=1</c> runs IQ4_NL at every column count on the packed x Q8
+    /// path (activations rounded to int8 blocks, as llama.cpp's CPU does) instead of dequantizing the weight row and keeping
+    /// the activations F32. A/B arm for attributing a KL gap to activation quantization; slow at n &gt; 1 (column loop).
+    /// </summary>
+    public static bool Iq4NlQ8ActDiag { get; set; } =
+        Environment.GetEnvironmentVariable("DOTLLM_CPU_IQ4NL_Q8ACT") == "1";
 
     /// <summary>
     /// True when a GEMM of <paramref name="n"/> columns in <paramref name="qt"/> will take the
