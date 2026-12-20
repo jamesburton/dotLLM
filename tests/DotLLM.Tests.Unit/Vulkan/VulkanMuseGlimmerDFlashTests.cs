@@ -51,6 +51,13 @@ public sealed class VulkanMuseGlimmerDFlashTests : IDisposable
     }
 
     [SkippableFact]
+    public void OpenRoundsInject_Vulkan()
+    {
+        Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan device available");
+        MuseGlimmerDFlashKit.AssertOpenRoundsInject(Open, _dir, _out);
+    }
+
+    [SkippableFact]
     public void DraftsMatchTheCpuHost_Vulkan()
     {
         Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan device available");

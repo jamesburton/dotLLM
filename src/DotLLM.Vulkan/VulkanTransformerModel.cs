@@ -6389,6 +6389,24 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         {
             var rows = FinishDiffusionForward(cmdBuf, seqLen, hiddenSize, vocabSize, eps, deviceId);
             if (RoutingTap is not null) FlushRoutingTap(seqLen);   // test seam (#2143): the all-row head submits and waits inside; it skipped the flush (prefill taps were empty)
+            if (taps is not null)
+            {
+                // The all-row head submitted and waited: deliver the deferred taps recorded in that command buffer. They were silently dropped here, so a
+                // DFlash verify (2..BlockSize rows) never injected its target features and every later draft block ran on a stale context (#2430).
+                try
+                {
+                    if (!tapState!.Immediate) tapState.DeliverDeferred(positions);
+                }
+                catch
+                {
+                    rows.Dispose();
+                    throw;
+                }
+                finally
+                {
+                    tapState!.End();
+                }
+            }
             return rows;
         }
 

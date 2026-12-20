@@ -158,6 +158,16 @@ internal sealed unsafe class DFlashMtpState : IMtpState
     {
         TensorPrimitives.ConvertToHalf(hidden,
             new Span<Half>(_taps + (long)row * _drafter.TapRowWidth + (long)slot * _drafter.HiddenSize, _drafter.HiddenSize));
+        if (DumpDir is not null)
+        {
+            if (slot == 0 && row == 0) _dumpForward++;
+            if (_dumpForward == DumpForward)
+            {
+                using var fs = new FileStream(Path.Combine(DumpDir, $"taps_f{DumpForward}_slot{slot}.f32"), FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite);
+                fs.Seek((long)row * hidden.Length * sizeof(float), SeekOrigin.Begin);
+                fs.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(hidden));
+            }
+        }
         if (TraceDrafts && row is 0 or 5 && _tapDumps++ < 16)
         {
             float amax = 0, ss = 0; int bad = 0;
@@ -165,7 +175,10 @@ internal sealed unsafe class DFlashMtpState : IMtpState
             Console.Error.WriteLine($"[dflash-tap] row={row} slot={slot} absmax={amax:G6} rms={MathF.Sqrt(ss / hidden.Length):G6} nonfinite={bad} v0..3={hidden[0]:G6},{hidden[1]:G6},{hidden[2]:G6},{hidden[3]:G6}");
         }
     }
-    private int _tapDumps;
+    private int _tapDumps, _dumpForward;
+    private static readonly int DumpForward = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_DFLASH_DUMP_FWD"), out int n) ? n : 1;
+    // DOTLLM_DFLASH_DUMP_TAPS=<dir>: the first forward's F32 tap rows per slot (taps_slot<S>.f32, row-major) for cross-host comparison.
+    private static readonly string? DumpDir = Environment.GetEnvironmentVariable("DOTLLM_DFLASH_DUMP_TAPS") is { Length: > 0 } d ? Directory.CreateDirectory(d).FullName : null;
 
     /// <summary>Test seam: the F16 tap row <paramref name="row"/> (<see cref="DFlashDrafter.TapRowWidth"/> wide) of the last forward, before it is trimmed.</summary>
     internal ReadOnlySpan<Half> TapRowForTest(int row) => new(_taps + (long)row * _drafter.TapRowWidth, _drafter.TapRowWidth);

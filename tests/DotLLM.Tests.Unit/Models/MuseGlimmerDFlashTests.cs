@@ -47,6 +47,9 @@ public sealed class MuseGlimmerDFlashTests : IDisposable
     public void PauseAndResume_Cpu() => MuseGlimmerDFlashKit.AssertPauseResume(Open, _dir, _out);
 
     [Fact]
+    public void OpenRoundsInject_Cpu() => MuseGlimmerDFlashKit.AssertOpenRoundsInject(Open, _dir, _out);
+
+    [Fact]
     public void Drafter_AttachesOnlyToMuse_AndOpensAgainstMuseDimensions()
     {
         using var opened = Open(WriteTrunk());

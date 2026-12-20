@@ -259,4 +259,47 @@ internal static class MuseGlimmerDFlashKit
         Assert.True(first >= 6, $"too few comparable positions ({first}): the trunks diverged on most seeds");
         Assert.True(firstAgree >= first * 0.8, $"the first draft token agrees with the CPU host on only {firstAgree}/{first} positions: this host feeds the drafter a different context, embedding or head");
     }
+
+    /// <summary>
+    /// Verify rows inject their target features (#2430). Every multi-row forward (a speculative round's verify, 2..BlockSize rows) must hand the drafter the same context a
+    /// single prefill would. On Vulkan the all-row head path returned before delivering its deferred taps, so every verify injected nothing and the drafter ran on a stale
+    /// context: acceptance collapsed to about one token per round on the real model while greedy text stayed identical. The pause test cannot see that (its comparison comes after
+    /// 14 single-row rounds, past the drafter's context window), so this compares right after each open round, over seeds, and needs more than one open round.
+    /// </summary>
+    internal static void AssertOpenRoundsInject(Opener open, string dir, ITestOutputHelper output)
+    {
+        string trunk = WriteTrunk(dir);
+        var greedy = PlainGreedy(open, trunk);
+        int compared = 0, multiRow = 0;
+        for (uint seed = 0xBEEFu; seed < 0xBEEFu + 4; seed++)
+        {
+            string drafterPath = WriteDrafter(dir, seed, MuseDims());
+            using var host = open(trunk);
+            var (model, config, kv) = (host.Model, host.Config, host.Kv);
+            ((IDFlashDraftAttachable)model).AttachDFlashDrafter(drafterPath);
+            model.TrySetAllRowLogitsLimit(Block);
+            using var mtp = (DFlashMtpState)model.CreateMtpState()!;
+            var ids = new List<int>(Prompt);
+            using (var l = model.Forward(Prompt, Enumerable.Range(0, Prompt.Length).ToArray(), -1, kv, adapter: null, mtp)) ids.Add(ArgMaxLast(l, config.VocabSize));
+            var decoder = new MtpSpeculativeDecoder(greedy: true);
+            var pipeline = new SamplerPipeline(new InferenceOptions { Temperature = 0f });
+            var outBuf = new int[Block + 1];
+            for (int round = 0; round < 3; round++)
+            {
+                var r = decoder.DraftAndVerify(model, kv, mtp, pipeline, ids, null, ids.Count - 1, config.VocabSize, Block - 1, outBuf, allowZeroDraft: true, adapter: null);
+                for (int i = 0; i < r.AcceptedCount; i++) ids.Add(outBuf[i]);
+                Assert.Equal(greedy.Take(ids.Count), ids);
+                if (r.DraftedCount > 0) multiRow++;
+                int position = ids.Count - 1;
+                var drafts = DraftChain(open, host, [.. ids], position, drafterPath, mtp);
+                var expected = FullyInjectedDrafts(open, trunk, drafterPath, ids, position);
+                output.WriteLine($"seed {seed:X} round {round}: drafted {r.DraftedCount} accepted {r.AcceptedCount}; chain {string.Join(",", drafts)} vs prefill {string.Join(",", expected)}");
+                Assert.True(drafts.Take(4).SequenceEqual(expected.Take(4)),
+                    $"after a {r.DraftedCount + 1}-row verify the drafter proposes [{string.Join(",", drafts)}] but a drafter fed every row proposes [{string.Join(",", expected)}]: the verify forward did not inject its taps");
+                compared++;
+            }
+        }
+        Assert.True(multiRow >= 4, $"only {multiRow} multi-row verifies ran: the check could not fail");
+        output.WriteLine($"{compared} comparisons, {multiRow} after a multi-row verify");
+    }
 }
