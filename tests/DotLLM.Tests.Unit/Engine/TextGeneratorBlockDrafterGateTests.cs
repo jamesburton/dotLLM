@@ -119,7 +119,7 @@ public sealed class TextGeneratorBlockDrafterGateTests : IDisposable
         double perToken = t_virtualTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency / MaxTokens;
         Assert.Equal(reference, resp.Text);
         // Hot, the drafter runs at ~28 ms/token and plain at 60. A close taken on the stale 20 ms reference must be withdrawn after two paused rounds, not held for a probe interval.
-        Assert.True(perToken < 33, $"throttled winner ran at {perToken:F1} ms/token (28 ideal, 60 plain): the stale-reference close was held");
+        Assert.True(perToken < 27, $"throttled winner ran at {perToken:F1} ms/token (60 plain hot; 24.8 with the confirmation, 29.2 without): the stale-reference close was held");
         Assert.True(resp.Timings.SpeculativeAcceptedTokens >= 100, $"the gate closed on a stale plain reference and stayed closed: {resp.Timings.SpeculativeAcceptedTokens} accepted");
     }
 
