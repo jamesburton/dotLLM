@@ -494,6 +494,77 @@ public sealed class Inkling2VisionPlumbingTests
         Assert.Equal(1, model.MtpStatesCreated);
     }
 
+    /// <summary>
+    /// #2447: draft-model and prompt-lookup speculation skip image requests too (only MTP did). The draft model must never prefill the placeholder ids and no multi-row verify may run. The
+    /// control arm (a text request on the same generator) speculates, so the image arm can disagree. Kills: dropping the image condition from <c>TextGenerator.SpeculationBlocked</c>.
+    /// </summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task ImageRequest_NeverUsesADraftModelOrPromptLookup_WhileATextRequestDoes(bool draftModel, bool streaming)
+    {
+        var model = new RowCountingImageModel();
+        var draft = new RowCountingImageModel();
+        var gen = new TextGenerator(model, new WordTokenizer(), kvCacheFactory: (cfg, size) => new SimpleKvCache(KvGeometry.FromConfig(cfg, false), size),
+            draftModel: draftModel ? draft : null, promptLookup: draftModel ? null : new PromptLookupOptions());
+        async Task Run(string prompt, InferenceOptions o)
+        {
+            if (streaming) await foreach (var _ in gen.GenerateStreamingTokensAsync(prompt, o)) { }
+            else gen.Generate(prompt, o);
+        }
+        using var emb = new ImageEmbeddings(2, 1, 8, "img");
+        // the stub always predicts 5, so a run of 5s gives the n-gram index a match at once
+        await Run("3 5 5 5 5 9 5 5 5 5", new InferenceOptions { MaxTokens = 12, Temperature = 0, Images = [emb], ImagePlaceholderTokenId = 9 });
+        Assert.Equal(1, model.ImageCalls);
+        Assert.Equal(0, model.MultiRowDecodes);
+        Assert.Equal(0, draft.PlainCalls);
+
+        await Run("3 5 5 5 5 5 5 5 5", new InferenceOptions { MaxTokens = 12, Temperature = 0 });
+        Assert.True(model.MultiRowDecodes > 0, "the text request never speculated: the image arm above proves nothing");
+        if (draftModel) Assert.True(draft.PlainCalls > 0);
+    }
+
+    private sealed class RowCountingImageModel : IModel, IImageInputModel
+    {
+        private readonly ImageStubModel _inner = new();
+        public int MultiRowDecodes, PlainCalls;
+        public int ImageCalls => _inner.ImageCalls.Count;
+        public ModelConfig Config => _inner.Config;
+        public long ComputeMemoryBytes => 0;
+        public ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d) => throw new NotSupportedException();
+        public ITensor Forward(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, IKvCache? kv)
+        {
+            PlainCalls++;
+            if (t.Length > 1 && p[0] > 0) MultiRowDecodes++;   // a verify forward: several rows after the prefill
+            return _inner.Forward(t, p, d, kv);
+        }
+        public ITensor ForwardWithImages(ReadOnlySpan<int> t, ReadOnlySpan<int> p, int d, IReadOnlyList<ImageSpan> images, IKvCache? kv, bool last)
+            => _inner.ForwardWithImages(t, p, d, images, kv, last);
+        public void Dispose() { }
+    }
+
+    /// <summary>#2447: the CPU-prefill / device-decode strategy takes token ids only, so an image request must not go through it (it would answer from the placeholder rows).</summary>
+    [Fact]
+    public void ImageRequest_SkipsTheHybridPrefillStrategy_WhileATextRequestUsesIt()
+    {
+        var model = new RowCountingImageModel();
+        var prefill = new RowCountingImageModel();
+        int handoffs = 0;
+        var strategy = new DotLLM.Engine.Strategies.HybridPrefillDecodeStrategy(prefill, model, (src, dst) => { handoffs++; throw new InvalidOperationException("handoff reached"); }, crossoverTokens: 256);
+        var gen = new TextGenerator(model, new WordTokenizer(), kvCacheFactory: (cfg, size) => new SimpleKvCache(KvGeometry.FromConfig(cfg, false), size), hybridStrategy: strategy);
+        using var emb = new ImageEmbeddings(2, 1, 8, "img");
+        gen.Generate("3 9 4", new InferenceOptions { MaxTokens = 2, Temperature = 0, Images = [emb], ImagePlaceholderTokenId = 9 });
+        Assert.Equal(1, model.ImageCalls);
+        Assert.Equal(0, prefill.PlainCalls);
+        Assert.Equal(0, handoffs);
+
+        var ex = Record.Exception(() => gen.Generate("3 4", new InferenceOptions { MaxTokens = 2, Temperature = 0 }));   // control: the strategy is live for text
+        Assert.Equal("handoff reached", ex?.Message);
+        Assert.Equal(1, prefill.PlainCalls);
+    }
+
     /// <summary>An MTP model whose drafter is context-gated (<see cref="IContextGatedMtp"/>, the Vulkan Inkling 2 DSpark host, #2046): records every context it is asked about.</summary>
     private sealed class GatedMtpStubModel(int threshold) : IModel, IImageInputModel, IContextGatedMtp
     {
