@@ -409,6 +409,12 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     }
 
     /// <inheritdoc/>
+    private readonly object _stateOwner = new();   // identity of the model-owned sequence state (conv windows + K/V) for LoraOwnership (#2143)
+
+    /// <summary>Test mutant: the sequence state is not bound to its adapter (a cross-adapter continuation is no longer refused).</summary>
+    internal bool LoraNoOwnershipGuard { get; set; }
+
+    /// <inheritdoc/>
     public void ResetSequenceState()
     {
         _simCall = 0;   // the study noise stream restarts with every sequence (#2122)
@@ -419,6 +425,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         }
         _length = 0;
         _rollbackPending = false; _recRows = 0;
+        DotLLM.Core.Lora.LoraOwnership.Clear(_stateOwner);   // a zero state belongs to nobody (the next forward binds it)
     }
 
     // ───────────────────────────── loading ─────────────────────────────
@@ -804,6 +811,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         for (int i = 0; i < T; i++)
             if (positions[i] != _length + i)
                 throw new ArgumentException($"inkling2 keeps its own sequence state: positions[{i}] = {positions[i]} but the state is at {_length + i}.");
+        if (!LoraNoOwnershipGuard) DotLLM.Core.Lora.LoraOwnership.Bind(_stateOwner, DotLLM.Core.Lora.LoraOwnership.LiveOrNull(adapter), continuing: positions[0] > 0, hasHistory: _length > 0, "Inkling 2 sequence state");
         _seqAdapted = (positions[0] != 0 && _seqAdapted) || adapter is not null;   // see ForwardWithRecurrentSnapshots (#2143)
         if (_length + T > Config.MaxSequenceLength)
             throw new ArgumentOutOfRangeException(nameof(positions), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");

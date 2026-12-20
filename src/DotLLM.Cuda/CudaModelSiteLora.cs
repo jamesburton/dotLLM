@@ -502,6 +502,32 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
         ApplyDora(dora, logits, rows, f16, stream);
     }
 
+    /// <summary>
+    /// The LM-head delta for a host whose final-normed rows are F16 but whose logits are F32 (Inkling 2, #2165): <c>logits += scale * A (B x)</c>, stage 1 over the F16 rows into the F32 tmp, stage 2 into the
+    /// F32 logits. Call it on the RAW head output, before any soft-cap. A no-op without a head site or at scale 0; no DoRA (the host refuses it at admission).
+    /// </summary>
+    /// <param name="w">The staged model-site factors.</param>
+    /// <param name="x">Final-normed F16 rows <c>[rows, hidden]</c>.</param>
+    /// <param name="logits">Raw F32 logits <c>[rows, vocab]</c>, updated in place.</param>
+    /// <param name="rows">Row count.</param>
+    /// <param name="stream">Stream.</param>
+    public void ApplyHeadF16RowsF32Logits(CudaLoraWeightsF16? w, nint x, nint logits, int rows, nint stream)
+    {
+        if (w is null || Mutation == Mutant.DropHead) return;
+        if (!w.TryGet(LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite, out nint a, out nint b, out int inDim, out int outDim, out int rank, out float scale) || scale == 0f) return;
+        if (Mutation == Mutant.ScaleIgnored) scale = 1f;
+        int rankA = Mutation == Mutant.HeadWrongARank ? Math.Max(1, rank - 1) : rank;   // rankA != rank only under that mutant
+        int passes = Mutation == Mutant.ApplyTwice ? 2 : 1;
+        if (_tmpBytes < (long)rows * rank * sizeof(float))
+            throw new InvalidOperationException("Model-site LoRA scratch was not sized (EnsureScratch) before the forward.");
+        for (int p = 0; p < passes; p++)
+        {
+            _kernels.LaunchLoraDeltaF16ActReduce(x, b, _tmp, rows, inDim, rank, stream, CudaKernels.LoraTmpMode.F32, factorsBf16: false);
+            _kernels.LaunchLoraAApplyF16(_tmp, a, logits, rows, outDim, rankA, scale, stream);   // F32 y: the same stage 2 the F32 embedding path uses
+            Launches++;
+        }
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {

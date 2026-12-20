@@ -1080,12 +1080,16 @@ public static class ServerStartup
         else if (options.UsePaged && kvConfig.IsQuantized)
         {
             Console.WriteLine("[dotllm] Paged KV-cache supports q8_0 K+V only (uniform, non-hybrid models, no mixed-precision window); using quantized simple cache.");
+            try { QuantizedKvCache.ValidateHeadDim(kvConfig.KeyDType, kvConfig.ValueDType, config.HeadDim); }
+            catch (ArgumentException ex) { model.Dispose(); gguf.Dispose(); throw new InvalidServerOptionException(ex.Message); }
             kvFactory = (cfg, size) => new QuantizedKvCache(
                 DotLLM.Core.Attention.KvGeometry.FromConfig(cfg, model?.SupportsCompactSlidingKv == true), size,
                 kvConfig.KeyDType, kvConfig.ValueDType, kvConfig.MixedPrecisionWindowSize);
         }
         else if (kvConfig.IsQuantized)
         {
+            try { QuantizedKvCache.ValidateHeadDim(kvConfig.KeyDType, kvConfig.ValueDType, config.HeadDim); }
+            catch (ArgumentException ex) { model.Dispose(); gguf.Dispose(); throw new InvalidServerOptionException(ex.Message); }
             kvFactory = (cfg, size) => new QuantizedKvCache(
                 DotLLM.Core.Attention.KvGeometry.FromConfig(cfg, model?.SupportsCompactSlidingKv == true), size,
                 kvConfig.KeyDType, kvConfig.ValueDType, kvConfig.MixedPrecisionWindowSize);
@@ -1410,7 +1414,7 @@ public static class ServerStartup
                               "IModel.SupportsMtpWithAdapter (its verify forwards do not apply the adapter), so the head could never be used; decoding without it.");
             return;
         }
-        if (model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost || options.DSparkPath is not null)
+        if (model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost or DotLLM.Models.Architectures.DSpark.IInkling2DrafterRefusal || options.DSparkPath is not null)
         {
             // Inkling 2 DSpark drafter (#2039): an explicit --dspark that cannot attach refuses to start; an auto-detected sibling is logged and ignored.
             try

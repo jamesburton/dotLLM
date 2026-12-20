@@ -171,6 +171,12 @@ public record InferenceOptions
     /// <summary>Token id of the chat template's image placeholder (Inkling 2: <c>&lt;|unused_200054|&gt;</c>). Required when <see cref="Images"/> is set.</summary>
     public int? ImagePlaceholderTokenId { get; init; }
 
+    /// <summary>Token written before each image's run of placeholders (Muse Glimmer <c>&lt;|image_start|&gt;</c>); null for models whose template already renders the boundary (#2439).</summary>
+    public int? ImageStartTokenId { get; init; }
+
+    /// <summary>Token written after each image's run of placeholders (Muse Glimmer <c>&lt;|image_end|&gt;</c>); null for none (#2439).</summary>
+    public int? ImageEndTokenId { get; init; }
+
     /// <summary>
     /// The prompt text up to the start of the request's last non-assistant message's content (a user message, or the tool result
     /// an agent loop ends with), its role header included (the chat template's render of everything before it), or
