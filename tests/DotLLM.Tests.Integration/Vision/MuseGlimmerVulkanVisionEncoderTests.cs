@@ -1,0 +1,289 @@
+using System.Diagnostics;
+using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
+using DotLLM.Core.Vision;
+using DotLLM.Models.Architectures;
+using DotLLM.Models.Vision;
+using DotLLM.Vulkan;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace DotLLM.Tests.Integration.Vision;
+
+/// <summary>
+/// The Vulkan Muse Glimmer tower (<see cref="VulkanMuseGlimmerVisionEncoder"/>, issue #2447) against the CPU encoder. Every block runs on the SAME input on both sides (llama.cpp's recorded
+/// hidden state), so a checkpoint shows the error that one block adds and nothing is amplified by the 50 blocks before it.
+/// </summary>
+/// <remarks>
+/// The CPU encoder is compared in two arms. The shipping arm quantises every GEMM input to 8 bits, as ggml's CPU backend does; the Vulkan tower does not. The <c>ExactActivations</c> arm (same
+/// weights, same graph, unquantised GEMM inputs) is the reference the gate uses. The tests run the CPU tower as well as the GPU: hold <c>gpu</c>, then <c>cpu-bench</c>.
+/// </remarks>
+[Collection(GpuCollection.Name)]
+[Trait("Category", "GPU")]
+[Trait("Category", "Heavy")]
+public sealed class MuseGlimmerVulkanVisionEncoderTests : IDisposable
+{
+    private const double BlockGate = 1e-3;
+    private readonly ITestOutputHelper _out;
+    private VulkanDevice? _dev;
+
+    public MuseGlimmerVulkanVisionEncoderTests(ITestOutputHelper output) => _out = output;
+    public void Dispose() => _dev?.Dispose();
+
+    private VulkanMuseGlimmerVisionEncoder Load(bool coopmat = true)
+    {
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_SKIP_VULKAN") == "1", "DOTLLM_SKIP_VULKAN=1");
+        Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan device available on this host.");
+        string mmproj = GlimmerVisionFixtures.ResolveMmproj();
+        var enc = VulkanMuseGlimmerVisionEncoder.Load(_dev ??= VulkanDevice.Create(), mmproj, BonsaiVulkanVisionKernelTests.ResolveSpvDir(), allowCoopmat: coopmat);
+        enc.PosembZeroPadding = false;   // the recorded hidden states are llama.cpp's, which clamps
+        return enc;
+    }
+
+    private static readonly string[] Checkpoints = new[] { "after_sp_perm", "pre_ln" }.Concat(Enumerable.Range(0, 50).Select(i => $"layer_out-{i}")).Concat(["encoder_out", "projected"]).ToArray();
+
+    private static float[][] BlockInputs(GlimmerVisionFixtures.Oracle o)
+        => Enumerable.Range(0, 50).Select(i => o.Tensor(i == 0 ? "pre_ln" : $"layer_out-{i - 1}")).ToArray();
+
+    private static Dictionary<string, float[]> Cpu(GlimmerVisionFixtures.Oracle o, float[][] inputs, bool exact)
+    {
+        using var enc = MuseGlimmerVisionEncoder.Load(GlimmerVisionFixtures.ResolveMmproj(), ThreadingConfig.Auto);
+        enc.PosembZeroPadding = false; enc.ExactActivations = exact; enc.BlockInputOverride = il => inputs[il];
+        var t = new Dictionary<string, float[]>();
+        enc.Trace = (n, d, _, _) => { if (Checkpoints.Contains(n)) t[n] = d.ToArray(); };
+        enc.Encode(o.Image).Dispose();
+        return t;
+    }
+
+    private static Dictionary<string, float[]> Gpu(VulkanMuseGlimmerVisionEncoder enc, DecodedImage image, float[][]? inputs, ILoraAdapter? adapter = null)
+    {
+        var t = new Dictionary<string, float[]>();
+        enc.BlockInputOverride = inputs is null ? null : il => inputs[il];
+        enc.Trace = (n, d, _, _) => t[n] = d;
+        try { enc.Encode(image, adapter).Dispose(); }
+        finally { enc.Trace = null; enc.BlockInputOverride = null; }
+        return t;
+    }
+
+    // the exact CPU reference of one image, kept for the mutants
+    private static (string Name, GlimmerVisionFixtures.Oracle O, float[][] Inputs, Dictionary<string, float[]> Exact) _ref;
+
+    private static (GlimmerVisionFixtures.Oracle O, float[][] Inputs, Dictionary<string, float[]> Exact) Reference(string name)
+    {
+        if (_ref.Name != name)
+        {
+            _ref = default;
+            var o = GlimmerVisionFixtures.LoadOracle(name);
+            var inputs = BlockInputs(o);
+            _ref = (name, o, inputs, Cpu(o, inputs, exact: true));
+        }
+        return (_ref.O, _ref.Inputs, _ref.Exact);
+    }
+
+    private static List<(string Cp, double Rel)> Errors(Dictionary<string, float[]> got, Dictionary<string, float[]> want)
+        => Checkpoints.Select(cp => (cp, GlimmerVisionFixtures.RelL2(got[cp], want[cp]))).ToList();
+
+    private static (string Cp, double Rel) WorstOf(List<(string Cp, double Rel)> e) => e.MaxBy(x => double.IsNaN(x.Rel) ? double.PositiveInfinity : x.Rel);
+
+    /// <summary>Every checkpoint of every block, one block at a time, within 1e-3 of the CPU encoder; the shipping (8-bit activation) CPU arm and llama.cpp are printed beside it.</summary>
+    [SkippableTheory]
+    [InlineData("gradient336", true)]
+    [InlineData("shapes640x480", true)]
+    [InlineData("shapes640x480", false)]
+    [InlineData("text896x504", true)]
+    [InlineData("bands350x700", true)]
+    public void PerBlock_MatchesTheCpuEncoder(string name, bool coopmat)
+    {
+        using var enc = Load(coopmat);
+        if (coopmat) Skip.IfNot(enc.UsesCooperativeMatrix, "no cooperative-matrix GEMM on this device");
+        var (o, inputs, exact) = Reference(name);
+        var gpu = Gpu(enc, o.Image, inputs);
+        var err = Errors(gpu, exact);
+        _out.WriteLine($"{name} coopmat={coopmat} Vulkan vs CPU (exact): " + string.Join(" ", err.Select(e => $"{e.Cp}:{e.Rel:E1}")));
+        _out.WriteLine($"{name}: peak |activation| {Checkpoints.Max(c => gpu[c].Max(MathF.Abs))}; BF16 fallbacks {enc.Bf16Fallbacks}");
+        if (coopmat)
+        {
+            var shipping = Cpu(o, inputs, exact: false);
+            _out.WriteLine($"{name}: worst checkpoint, Vulkan vs CPU (shipping) {WorstOf(Errors(gpu, shipping))}; CPU shipping vs CPU exact {WorstOf(Errors(shipping, exact))}");
+            double Oracle(Dictionary<string, float[]> t) => Enumerable.Range(0, 50).Max(i => GlimmerVisionFixtures.RelL2(t[$"layer_out-{i}"], o.Tensor($"layer_out-{i}")));
+            _out.WriteLine($"{name}: worst block vs llama.cpp: Vulkan {Oracle(gpu):E2}, CPU shipping {Oracle(shipping):E2}, CPU exact {Oracle(exact):E2}");
+        }
+        Assert.Equal(0, enc.Bf16Fallbacks);
+        var worst = WorstOf(err);
+        Assert.True(worst.Rel < BlockGate, $"{name}: {worst.Cp} differs from the CPU encoder by {worst.Rel:E2}");
+    }
+
+    /// <summary>Every wrong implementation trips the gate above, at the checkpoint where the defect is. <c>GeluTanh</c> is judged by the kernel tests.</summary>
+    [SkippableTheory]
+    [InlineData(MuseGlimmerVisionMutant.NoWindows, "layer_out-")]
+    [InlineData(MuseGlimmerVisionMutant.GlobalPatternOffByOne, "layer_out-")]
+    [InlineData(MuseGlimmerVisionMutant.RopeAxesSwapped, "layer_out-")]
+    [InlineData(MuseGlimmerVisionMutant.RopeNeox, "layer_out-")]
+    [InlineData(MuseGlimmerVisionMutant.PosembTransposed, "after_sp_perm")]
+    [InlineData(MuseGlimmerVisionMutant.PatchW0Only, "after_sp_perm")]
+    [InlineData(MuseGlimmerVisionMutant.ShuffleConcat, "encoder_out")]
+    [InlineData(MuseGlimmerVisionMutant.NoPostLn, "encoder_out")]
+    [InlineData(MuseGlimmerVisionMutant.MissingSecondGelu, "projected")]
+    public void Mutant_IsDetected(MuseGlimmerVisionMutant mutant, string at)
+    {
+        using var enc = Load();
+        var (o, inputs, exact) = Reference("shapes640x480");
+        enc.Mutant = mutant;
+        Dictionary<string, float[]> t;
+        try { t = Gpu(enc, o.Image, inputs); }
+        catch (InvalidOperationException ex) when (ex.Message.Contains("F16 range"))
+        {
+            _out.WriteLine($"{mutant}: refused by the F16 output guard ({ex.Message})");
+            return;
+        }
+        var bad = Errors(t, exact).Where(e => !(e.Rel < BlockGate)).ToList();
+        _out.WriteLine($"{mutant}: {bad.Count} checkpoint(s) over the gate, first {(bad.Count > 0 ? bad[0] : default)}");
+        Assert.True(bad.Count > 0, $"mutant {mutant} passed the gate");
+        Assert.StartsWith(at, bad[0].Cp, StringComparison.Ordinal);
+    }
+
+    /// <summary>The whole tower on its own hidden states, against the CPU encoder and llama.cpp, with the one-LSB-of-input noise floor of the tower as the yardstick (report; the gates are above).</summary>
+    [SkippableTheory]
+    [InlineData("gradient336", 3.9e-2)]
+    [InlineData("shapes640x480", 2.9e-1)]
+    [InlineData("text896x504", 1.05e-1)]
+    [InlineData("bands350x700", 1.9e-1)]
+    public void EndToEnd_StaysNearTheNoiseFloor(string name, double cpuVsLlama)
+    {
+        var o = GlimmerVisionFixtures.LoadOracle(name);
+        using var enc = Load();
+        using var emb = enc.Encode(o.Image);
+        Assert.Equal(o.ImageTokens, emb.Tokens);
+        Assert.Equal(0, enc.Bf16Fallbacks);
+        double rel = GlimmerVisionFixtures.RelL2(BonsaiVulkanVisionEncoderTests.Floats(emb), o.Embd());
+        _out.WriteLine($"{name}: projected relL2 vs llama.cpp {rel:E2} (CPU encoder: {cpuVsLlama:E2}); max |value| {VulkanMuseGlimmerVisionEncoder.MaxAbs(emb.Rows)}");
+        Assert.True(rel < 0.5, $"projected relL2 {rel:E2}");   // the CPU encoder's own gate at this checkpoint
+    }
+
+    /// <summary>A non-finite F16 result is recomputed in BF16, and the rows equal the BF16 tower's.</summary>
+    [SkippableFact]
+    public void NonFiniteF16Result_IsRecomputedInBf16()
+    {
+        var o = GlimmerVisionFixtures.LoadOracle("gradient336");
+        using var enc = Load();
+        using var good = enc.Encode(o.Image);
+        enc.AfterDownload = rows => rows[12345] = Half.NaN;
+        using var emb = enc.Encode(o.Image);
+        Assert.Equal(1, enc.Bf16Fallbacks);
+        Assert.Equal(Inkling2ActFormat.F16, enc.ActFormat);
+        double rel = GlimmerVisionFixtures.RelL2(BonsaiVulkanVisionEncoderTests.Floats(emb), BonsaiVulkanVisionEncoderTests.Floats(good));
+        _out.WriteLine($"BF16 fallback vs F16: {rel:E2}");
+        Assert.True(float.IsFinite(VulkanMuseGlimmerVisionEncoder.MaxAbs(emb.Rows)) && rel is > 0 and < 0.5);
+    }
+
+    // ───────────── vision LoRA ─────────────
+
+    /// <summary>
+    /// Every LoRA site of the tower, one adapter per site, against the CPU encoder with the same adapter (exact-activation arm), at the first checkpoint after the site and with the base model's
+    /// hidden states as block inputs. The adapter must also move that checkpoint by far more than the gate, and the recorded site must be exactly the adapted one.
+    /// </summary>
+    [SkippableFact]
+    public void EverySite_Lora_MatchesTheCpuEncoder()
+    {
+        using var vk = Load();
+        using var cpu = MuseGlimmerVisionEncoder.Load(GlimmerVisionFixtures.ResolveMmproj(), ThreadingConfig.Auto);
+        cpu.PosembZeroPadding = false; cpu.ExactActivations = true;
+        var img = MuseGlimmerVisionLoraTests.TestImage();
+        var baseTrace = CpuTrace(cpu, img, null, null);
+        var inputs = Enumerable.Range(0, 50).Select(i => baseTrace[i == 0 ? "pre_ln" : $"layer_out-{i - 1}"]).ToArray();
+        var failures = new List<string>();
+        int seed = 100, sites = 0;
+        foreach (var s in MuseGlimmerVisionLoraTests.Sites())
+        {
+            var (a, b, _) = MuseGlimmerVisionLoraTests.Build(s, seed += 10);
+            string dir = MuseGlimmerVisionLoraTests.WriteAdapter([a, b]);
+            try
+            {
+                using var adapter = PeftAdapterLoader.LoadFromDirectory("glimmer-vk", dir);
+                var taps = new List<string>();
+                vk.LoraTap = taps.Add;
+                string cp = MuseGlimmerVisionLoraTests.Checkpoint(s) is "patch_embd" ? "after_sp_perm" : MuseGlimmerVisionLoraTests.Checkpoint(s);
+                var want = CpuTrace(cpu, img, adapter, inputs)[cp];
+                var got = Gpu(vk, img, inputs, adapter)[cp];
+                double gap = GlimmerVisionFixtures.RelL2(got, want), effect = GlimmerVisionFixtures.RelL2(want, baseTrace[cp]);
+                _out.WriteLine($"{s.Module} @ {cp}: Vulkan vs CPU {gap:E2}; adapter effect {effect:E2}");
+                Assert.Equal([VisionLoraSites.TensorName(s.Index, s.Name)], taps);
+                if (!(gap < BlockGate)) failures.Add($"{s.Module}: gap {gap:E2}");
+                if (!(effect > 2 * BlockGate)) failures.Add($"{s.Module}: effect {effect:E2} is too small for this gate");
+                sites++;
+            }
+            finally { vk.LoraTap = null; Directory.Delete(dir, true); }
+        }
+        Assert.Equal(MuseGlimmerVisionLoraTests.Sites().Count(), sites);
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+    }
+
+    private static Dictionary<string, float[]> CpuTrace(MuseGlimmerVisionEncoder enc, DecodedImage img, ILoraAdapter? adapter, float[][]? inputs)
+    {
+        var t = new Dictionary<string, float[]>();
+        enc.BlockInputOverride = inputs is null ? null : il => inputs[il];
+        enc.Trace = (n, d, _, _) => { if (Checkpoints.Contains(n)) t[n] = d.ToArray(); };
+        enc.Encode(img, adapter).Dispose();
+        enc.Trace = null; enc.BlockInputOverride = null;
+        return t;
+    }
+
+    [SkippableTheory]
+    [InlineData(VisionLoraMutant.WrongLayer, "layers.3.attn.q_proj")]
+    [InlineData(VisionLoraMutant.SkipTowerBlocks, "layers.3.mlp.fc1")]
+    [InlineData(VisionLoraMutant.SkipProjector, "vision_projection")]
+    [InlineData(VisionLoraMutant.SkipPatchEmbedding, "patch_embedding")]
+    public void LoraMutants_AreDetected(VisionLoraMutant mutant, string module)
+    {
+        using var vk = Load();
+        var img = MuseGlimmerVisionLoraTests.TestImage();
+        var baseTrace = Gpu(vk, img, null);
+        var inputs = Enumerable.Range(0, 50).Select(i => baseTrace[i == 0 ? "pre_ln" : $"layer_out-{i - 1}"]).ToArray();
+        var s = MuseGlimmerVisionLoraTests.Sites().First(x => x.Module.Contains(module, StringComparison.Ordinal));
+        var (a, b, _) = MuseGlimmerVisionLoraTests.Build(s, 500);
+        string dir = MuseGlimmerVisionLoraTests.WriteAdapter([a, b]);
+        try
+        {
+            using var adapter = PeftAdapterLoader.LoadFromDirectory("glimmer-vk", dir);
+            string cp = MuseGlimmerVisionLoraTests.Checkpoint(s) is "patch_embd" ? "after_sp_perm" : MuseGlimmerVisionLoraTests.Checkpoint(s);
+            var good = Gpu(vk, img, inputs, adapter)[cp];
+            vk.LoraMutant = mutant;
+            double gap = GlimmerVisionFixtures.RelL2(Gpu(vk, img, inputs, adapter)[cp], good);
+            _out.WriteLine($"{mutant} at {cp}: {gap:E2}");
+            Assert.True(gap > 2 * BlockGate, $"mutant {mutant} moved {cp} by only {gap:E2}");
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    // ───────────── speed and memory ─────────────
+
+    /// <summary>
+    /// Encode time of the 4 oracle images, Vulkan and CPU interleaved (the machine throttles, so arms measured one after the other are not comparable). Set <c>DOTLLM_VK_VISION_TIMING</c> to the
+    /// number of rounds and hold <c>gpu</c> and <c>cpu-bench</c>.
+    /// </summary>
+    [SkippableFact]
+    public void EncodeTime_Report()
+    {
+        Skip.IfNot(int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_VISION_TIMING"), out int rounds) && rounds > 0, "set DOTLLM_VK_VISION_TIMING=<rounds>");
+        using var vk = Load();
+        using var cpu = MuseGlimmerVisionEncoder.Load(GlimmerVisionFixtures.ResolveMmproj(), ThreadingConfig.Auto);
+        var oracles = GlimmerVisionFixtures.Images.Select(GlimmerVisionFixtures.LoadOracle).ToArray();
+        vk.Encode(oracles[0].Image).Dispose(); cpu.Encode(oracles[0].Image).Dispose();   // pipelines, page-in
+        var times = oracles.ToDictionary(o => o.Name, _ => (Vk: new List<double>(), Gpu: new List<double>(), Cpu: new List<double>()));
+        for (int r = 0; r < rounds; r++)
+            foreach (var o in oracles)
+            {
+                var sw = Stopwatch.StartNew(); vk.Encode(o.Image).Dispose(); times[o.Name].Vk.Add(sw.Elapsed.TotalMilliseconds);
+                times[o.Name].Gpu.Add(vk.LastGpuSeconds * 1000);
+                if (r >= 3) continue;                                                    // the CPU arm is slow and steady: three rounds
+                sw.Restart(); cpu.Encode(o.Image).Dispose(); times[o.Name].Cpu.Add(sw.Elapsed.TotalMilliseconds);
+            }
+        static string R(List<double> t) { t.Sort(); return $"median {t[t.Count / 2]:F0} ms ({t[0]:F0}..{t[^1]:F0}, n={t.Count})"; }
+        foreach (var o in oracles)
+        {
+            vk.Encode(o.Image).Dispose();
+            _out.WriteLine($"{o.Name} ({o.ImageTokens} tokens): Vulkan {R(times[o.Name].Vk)}, of it GPU {R(times[o.Name].Gpu)}; CPU {R(times[o.Name].Cpu)}; Vulkan scratch {vk.LastPeakScratchBytes / 1048576.0:F1} MiB");
+        }
+        _out.WriteLine($"Vulkan weights {vk.WeightBytes / 1048576.0:F1} MiB; cooperative matrix {vk.UsesCooperativeMatrix}");
+    }
+}

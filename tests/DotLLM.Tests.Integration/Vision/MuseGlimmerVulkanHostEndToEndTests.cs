@@ -104,6 +104,23 @@ public sealed class MuseGlimmerVulkanHostEndToEndTests : IClassFixture<GlimmerVu
         Assert.True(r is { SameTop: true, Mismatch: <= 3 } && r.Kl < 5e-6, $"KL {r.Kl:E2}, top1 {r.SameTop}, mismatches {r.Mismatch}");   // the CPU host's shipping gate
     }
 
+    /// <summary>The shipping configuration on Vulkan: the encoder the model itself provides, through the same dispatch as the CLI and the server.</summary>
+    [SkippableTheory]
+    [InlineData("text896x504")]
+    [InlineData("shapes640x480")]
+    [InlineData("bands350x700")]
+    public void VulkanEncoder_IntoTheVulkanHost(string name)
+    {
+        var o = MuseGlimmerVisionEndToEndTests.Load(name, name);
+        using var enc = DotLLM.Models.Vision.VisionSupport.LoadEncoderForChecked(_fx.Model(), GlimmerVisionFixtures.ResolveMmproj(), DotLLM.Core.Configuration.ThreadingConfig.Auto);
+        var vk = Assert.IsType<VulkanMuseGlimmerVisionEncoder>(enc);
+        vk.PosembZeroPadding = false;   // llama.cpp, the oracle, clamps
+        using var emb = vk.Encode(o.Image);
+        var r = Run(o, emb, 512, "Vulkan encoder");
+        Assert.Equal(0, vk.Bf16Fallbacks);
+        Assert.True(r is { SameTop: true, Mismatch: <= 3 } && r.Kl < 5e-6, $"KL {r.Kl:E2}, top1 {r.SameTop}, mismatches {r.Mismatch}");   // the CPU host's shipping gate
+    }
+
     /// <summary>Wrong injections on the real model.</summary>
     [SkippableTheory]
     [InlineData("NoInject")]
