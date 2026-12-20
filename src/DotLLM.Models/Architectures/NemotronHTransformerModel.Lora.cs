@@ -63,6 +63,10 @@ public sealed unsafe partial class NemotronHTransformerModel
     /// <summary>Test seam: the DoRA store (mutants, stored g).</summary>
     internal DoraScaleCache DoraStore => Dora;
 
+    /// <summary>Test seam: layer count and expert count of a layer (0 for a non-MoE layer).</summary>
+    internal int LayerCountForTest => _layers.Length;
+    internal int ExpertCountForTest(int layer) => _layers[layer].Moe?.NumExperts ?? 0;
+
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
@@ -72,7 +76,7 @@ public sealed unsafe partial class NemotronHTransformerModel
         _loraValidated = adapter;
     }
 
-    private (int In, int Out)? LoraSiteShape(int layer, string proj)
+    internal (int In, int Out)? LoraSiteShape(int layer, string proj)
     {
         var lw = _layers[layer];
         if (NemotronHLora.TryParseExpertSite(proj, out int e, out string kind))
@@ -145,7 +149,7 @@ public sealed unsafe partial class NemotronHTransformerModel
     }
 
     /// <summary>The base projection of an adapted site, for the DoRA norm pass: weight pointer, type, shape and the per-tensor output scale the forward applies (<c>ssm_in.scale</c> / <c>ssm_out.scale</c>).</summary>
-    private DoraBaseSite? ResolveDoraBase(int layer, string proj)
+    internal DoraBaseSite? ResolveDoraBase(int layer, string proj)
     {
         if ((uint)layer >= (uint)_layers.Length) return null;
         var lw = _layers[layer];

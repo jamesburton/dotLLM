@@ -70,6 +70,9 @@ internal sealed unsafe class DoraScaleCache : IDisposable
     /// <summary>The active mutant (None in production).</summary>
     internal DoraMutant Mutant { get; set; }
 
+    /// <summary>Measurement seam: threads of the norm pass pool (0 = half the logical processors).</summary>
+    internal static int NormPassThreadsOverride;
+
     private ScaleSet? _staleSet;   // StaleAcrossAdapters mutant: the first set ever built, served for every adapter
 
     /// <summary>Creates a store whose norm passes run on <paramref name="pool"/> (null = serial).</summary>
@@ -141,7 +144,7 @@ internal sealed unsafe class DoraScaleCache : IDisposable
         var set = new ScaleSet();
         long t0 = Stopwatch.GetTimestamp();
         // The norm pass runs on its OWN pool (half the cores): the model's pool serves forwards and must never be entered from an admission thread.
-        using var pool = new ComputeThreadPool(Math.Max(2, Environment.ProcessorCount / 2));
+        using var pool = new ComputeThreadPool(Math.Max(2, NormPassThreadsOverride > 0 ? NormPassThreadsOverride : Environment.ProcessorCount / 2));
         int totalSites = 0, doneSites = 0; long lastLog = t0;
         foreach (var (_, _, _, w0) in entries) if (w0.HasMagnitude) totalSites++;
         float* norms = null;
