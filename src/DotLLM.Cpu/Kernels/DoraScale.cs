@@ -43,6 +43,7 @@ public static unsafe class DoraScale
         public float* BF32;     // [rank, K] widened
         public float Scale;
         public float* Norms;    // [M] out
+        public float BaseScale; // per-tensor multiplier on W0 (NVFP4-style "X.scale"); 1 for every ordinary weight
     }
 
     /// <summary>
@@ -60,9 +61,10 @@ public static unsafe class DoraScale
     /// <param name="scale">The LoRA scale <c>alpha / rank</c>.</param>
     /// <param name="norms">Output, <paramref name="outputDim"/> floats.</param>
     /// <param name="pool">Row-parallel pool, or null for serial.</param>
+    /// <param name="baseScale">Per-tensor multiplier the model applies to the base projection (the effective base weight is <c>baseScale * W0</c>), 1 for an ordinary weight.</param>
     public static void ComputeRowNorms(byte* w0, QuantizationType qt, int outputDim, int inputDim,
                                        void* a, LoraWeightDType aDType, void* b, LoraWeightDType bDType,
-                                       int rank, float scale, float* norms, ComputeThreadPool? pool)
+                                       int rank, float scale, float* norms, ComputeThreadPool? pool, float baseScale = 1f)
     {
         if (outputDim <= 0 || inputDim <= 0 || rank <= 0) throw new ArgumentOutOfRangeException(nameof(outputDim), "Dimensions and rank must be positive.");
 
@@ -76,7 +78,7 @@ public static unsafe class DoraScale
             var ctx = new Ctx
             {
                 W0 = w0, Qt = qt, RowBytes = Dequantize.RowByteSize(inputDim, qt), M = outputDim, K = inputDim, Rank = rank,
-                A = a, ADType = aDType, BF32 = bF32, Scale = scale, Norms = norms,
+                A = a, ADType = aDType, BF32 = bF32, Scale = scale, Norms = norms, BaseScale = baseScale,
             };
             if (pool != null && pool.ThreadCount > 1 && outputDim >= 8)
                 pool.Dispatch((nint)(&ctx), &Worker);
@@ -136,6 +138,7 @@ public static unsafe class DoraScale
                 for (int o = start; o < start + count; o++)
                 {
                     Dequantize.ToFloat32((nint)ctx.W0 + (nint)(o * ctx.RowBytes), k, ctx.Qt, row);
+                    if (ctx.BaseScale != 1f) TensorPrimitives.Multiply(row, ctx.BaseScale, row);   // the effective base weight is BaseScale * W0 (e.g. Nemotron-H ssm_in.scale)
                     WidenRow(ctx.A, ctx.ADType, o, rank, aRow);
                     for (int r = 0; r < rank; r++)
                     {

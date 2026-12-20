@@ -71,7 +71,7 @@ public static unsafe class ModelSiteDora
     /// <param name="pool">Row-parallel pool for the head pass, or null.</param>
     /// <returns>The <c>g</c> vector (see the other overload).</returns>
     /// <exception cref="LoraNotSupportedException">The table type is not row-decodable, or the site has no magnitude vector.</exception>
-    /// <exception cref="InvalidDataException">A zero / non-finite norm, or a <c>g</c> beyond F16 range (the host stores it F16).</exception>
+    /// <exception cref="LoraNotSupportedException">A zero / non-finite norm, or a <c>g</c> beyond F16 range (the host stores it F16).</exception>
     public static float[] ComputeG(in LoraLayerWeights site, string siteName, nint table, QuantizationType qt, int vocab, int hidden, int rank, float scale, ComputeThreadPool? pool = null)
     {
         if (!site.HasMagnitude) throw new LoraNotSupportedException($"DoRA: the '{siteName}' site has no magnitude vector.");
@@ -91,14 +91,8 @@ public static unsafe class ModelSiteDora
                 DoraScale.ComputeRowNorms((byte*)table, qt, vocab, hidden, (void*)site.AHandle, site.ResolvedAWeightDType, (void*)site.BHandle, site.WeightDType, rank, scale, n, pool);
 
         var g = new float[features];
-        float* m = (float*)site.MagnitudeHandle;
-        for (int i = 0; i < features; i++)
-        {
-            float n = norms[i], gv = m[i] / n;
-            if (!(n > 0f) || !float.IsFinite(gv) || MathF.Abs(gv) > (float)Half.MaxValue)
-                throw new InvalidDataException($"DoRA '{siteName}' feature {i}: ||W0 + s*dW|| = {n}, magnitude = {m[i]}, g = {gv} is not representable (a zero-norm feature, or a scale beyond F16 range).");
-            g[i] = gv;
-        }
+        var st = DoraGRule.Resolve($"'{siteName}' feature", norms, new ReadOnlySpan<float>((float*)site.MagnitudeHandle, features), g);   // shared zero-norm rule (#2375)
+        if (DoraGRule.Report(siteName, "model site", st.ZeroRows > 0 ? [(siteName, st)] : []) is { } zr) Console.Error.WriteLine(zr);
         return g;
     }
 
