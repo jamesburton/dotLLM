@@ -111,11 +111,15 @@ public sealed class TextGeneratorBlockDrafterGateTests : IDisposable
     [Fact]
     public void WinningDrafter_WhenTheMachineThrottlesMidRequest_StaysOpen()
     {
-        // Every cost triples after 40 forwards (heat). The plain reference taken at the start (20 ms) is now stale: judged against it a winning drafter
+        // Every cost triples after 10 forwards (heat). The plain reference taken at the start (20 ms) is now stale: judged against it a winning drafter
         // (about 11.5 ms a token cool, 34 hot) looks like a loser. A gate that compares against the stale figure closes and stays closed.
         string reference = Reference();
-        var resp = Run(_ => true, keepsContext: true, heatAt: n => n > 40 ? 3.0 : 1.0);
+        t_virtualTicks = 0;
+        var resp = Run(_ => true, keepsContext: true, heatAt: n => n > 10 ? 3.0 : 1.0);
+        double perToken = t_virtualTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency / MaxTokens;
         Assert.Equal(reference, resp.Text);
+        // Hot, the drafter runs at ~28 ms/token and plain at 60. A close taken on the stale 20 ms reference must be withdrawn after two paused rounds, not held for a probe interval.
+        Assert.True(perToken < 33, $"throttled winner ran at {perToken:F1} ms/token (28 ideal, 60 plain): the stale-reference close was held");
         Assert.True(resp.Timings.SpeculativeAcceptedTokens >= 100, $"the gate closed on a stale plain reference and stayed closed: {resp.Timings.SpeculativeAcceptedTokens} accepted");
     }
 
@@ -124,7 +128,7 @@ public sealed class TextGeneratorBlockDrafterGateTests : IDisposable
     {
         // The mirror: a drafter that loses cool must not look like a winner once everything (the stale reference included) is slower.
         string reference = Reference();
-        var resp = Run(_ => false, keepsContext: true, heatAt: n => n > 40 ? 3.0 : 1.0);
+        var resp = Run(_ => false, keepsContext: true, heatAt: n => n > 10 ? 3.0 : 1.0);
         Assert.Equal(reference, resp.Text);
         Assert.True(resp.Timings.SpeculativeDraftTokens < 400, $"the gate never closed under throttling: {resp.Timings.SpeculativeDraftTokens} drafted tokens");
     }

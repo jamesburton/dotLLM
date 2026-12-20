@@ -381,7 +381,10 @@ public sealed class MtpRoundController
 
     private bool _closed, _probing, _probeEvalPending, _everClosed;
     private int _closedRounds, _probeLeft, _probeInterval = ProbeIntervalInitial, _openRounds;
-    private double _closedMsPerToken;
+    private double _closedMsPerToken, _preCloseMsPerToken, _freshPlain;
+    private bool _confirmPending;
+    /// <summary>Paused rounds a fresh close runs before it is confirmed against a plain figure measured now (heat moves the plain reference under a request).</summary>
+    public const int ConfirmRounds = 2;
 
     /// <summary>Number of times this request closed the gate (diagnostics and tests).</summary>
     public int CloseCount { get; private set; }
@@ -398,17 +401,36 @@ public sealed class MtpRoundController
         if (!KeepsContextWhenClosed) return;
         if (!_closed)
         {
-            if (_openRounds < MinOpenRounds || !ShouldFallBack(plainMsPerToken)) return;
+            if (_openRounds < MinOpenRounds || !ShouldFallBack(_freshPlain > 0 ? _freshPlain : plainMsPerToken)) return;   // the plain figure measured at the last confirmation outranks the gate's older one
             _closed = true;
             _closedRounds = 0;
             _probeLeft = 0;
             _probing = false;
             CloseCount++;
+            _preCloseMsPerToken = _windowTokens > 0 ? _windowMs / _windowTokens : 0;
+            _closedMsPerToken = 0;       // measured fresh by the next paused rounds
+            _confirmPending = true;
             _window.Clear(); _windowMs = 0; _windowTokens = 0;   // the probe's verdict is judged on its own rounds, not on the losing stretch before it
             if (!_everClosed) RecordFallback();                   // the gate remembers the loss once per request, as a fall-back would
             _everClosed = true;
             if (MtpAdaptiveGate.TraceEnabled) Console.Error.WriteLine($"[mtp] drafting paused (close #{CloseCount}), next probe in {_probeInterval} rounds");
             return;
+        }
+        if (_confirmPending)
+        {
+            // The close rested on a plain reference taken earlier (a throttling machine slows everything, so a cool reference makes a winning drafter look like a loser).
+            // Two paused rounds give a plain figure from NOW: when the drafter's own recent figure beats it, the close was a mistake and drafting resumes at once.
+            if (_closedRounds < ConfirmRounds) return;
+            _confirmPending = false;
+            if (_closedMsPerToken > 0) _freshPlain = _closedMsPerToken;
+            if (_preCloseMsPerToken > 0 && _closedMsPerToken > 0 && _preCloseMsPerToken < _closedMsPerToken)
+            {
+                _closed = false;
+                _openRounds = 0;
+                ReopenCount++;
+                if (MtpAdaptiveGate.TraceEnabled) Console.Error.WriteLine($"[mtp] close withdrawn: drafting {_preCloseMsPerToken:F1} ms/token beats plain measured now {_closedMsPerToken:F1}");
+                return;
+            }
         }
         if (!_probeEvalPending) return;
         _probeEvalPending = false;
