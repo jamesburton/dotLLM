@@ -31,17 +31,19 @@ public sealed class TextGeneratorBlockDrafterGateTests : IDisposable
 
     public void Dispose() => _clock.Dispose();
 
-    private static void Spin(int ms) => t_virtualTicks += ms * System.Diagnostics.Stopwatch.Frequency / 1000;
+    [ThreadStatic] private static double t_heat;   // multiplies every virtual cost: a throttled machine runs everything slower, plain decode included
+
+    private static void Spin(int ms) => t_virtualTicks += (long)(ms * (t_heat > 0 ? t_heat : 1.0) * System.Diagnostics.Stopwatch.Frequency / 1000);
 
     /// <summary>Drafts are right while <paramref name="goodAt"/> says so for the number of trunk forwards so far. A wrong K=1 round costs 23 ms for one token, a right one 11.5 ms a token, plain decode 20.</summary>
-    private static MtpSpeculativeDecoderTests.MockMtpModel NewModel(Func<int, bool> goodAt, bool keepsContext, int[]? forwards = null)
+    private static MtpSpeculativeDecoderTests.MockMtpModel NewModel(Func<int, bool> goodAt, bool keepsContext, int[]? forwards = null, Func<int, double>? heatAt = null)
     {
         int count = 0;
         var model = new MtpSpeculativeDecoderTests.MockMtpModel(Next, t => goodAt(count) ? Next(t) : (Next(t) + 4) % 14 + 2, supportsMtp: true)
         {
             ComputeMemoryBytes = 8L << 30,
             KeepsContextWhilePlain = keepsContext,
-            OnTrunkForward = rows => { count++; if (forwards is not null) forwards[0] = count; Spin(rows == 1 ? 20 : 14 + 2 * rows); },
+            OnTrunkForward = rows => { count++; if (heatAt is not null) t_heat = heatAt(count); if (forwards is not null) forwards[0] = count; Spin(rows == 1 ? 20 : 14 + 2 * rows); },
             OnDraftStep = () => Spin(5),
         };
         return model;
@@ -53,9 +55,10 @@ public sealed class TextGeneratorBlockDrafterGateTests : IDisposable
         return new TextGenerator(plain, new Tok(), mtpEnabled: false).Generate("p", new InferenceOptions { MaxTokens = MaxTokens, Temperature = 0f }).Text;
     }
 
-    private static InferenceResponse Run(Func<int, bool> goodAt, bool keepsContext)
+    private static InferenceResponse Run(Func<int, bool> goodAt, bool keepsContext, Func<int, double>? heatAt = null)
     {
-        using var model = NewModel(goodAt, keepsContext);
+        t_heat = 0;
+        using var model = NewModel(goodAt, keepsContext, heatAt: heatAt);
         var gen = new TextGenerator(model, new Tok(), mtpEnabled: true, mtpAdaptive: true, speculativeCandidates: 3,
             hybridDrafts: new DotLLM.Engine.Speculation.HybridDraftOptions(Forced: false, Suffix: false));   // the suffix source would draft the cyclic text by itself
         gen.MtpGate!.RecordSegment(usedMtp: false, decodeTokens: 40, decodeMs: 40 * 20.0);   // plain reference: 20 ms / token
@@ -103,6 +106,27 @@ public sealed class TextGeneratorBlockDrafterGateTests : IDisposable
         double perToken = ms / MaxTokens;
         Assert.True(perToken < 20 * 1.15, $"a losing drafter slowed the request to {perToken:F1} ms/token against 20 plain");
         Assert.Equal(Reference(), resp.Text);
+    }
+
+    [Fact]
+    public void WinningDrafter_WhenTheMachineThrottlesMidRequest_StaysOpen()
+    {
+        // Every cost triples after 40 forwards (heat). The plain reference taken at the start (20 ms) is now stale: judged against it a winning drafter
+        // (about 11.5 ms a token cool, 34 hot) looks like a loser. A gate that compares against the stale figure closes and stays closed.
+        string reference = Reference();
+        var resp = Run(_ => true, keepsContext: true, heatAt: n => n > 40 ? 3.0 : 1.0);
+        Assert.Equal(reference, resp.Text);
+        Assert.True(resp.Timings.SpeculativeAcceptedTokens >= 100, $"the gate closed on a stale plain reference and stayed closed: {resp.Timings.SpeculativeAcceptedTokens} accepted");
+    }
+
+    [Fact]
+    public void LosingDrafter_WhenTheMachineThrottles_StillPauses()
+    {
+        // The mirror: a drafter that loses cool must not look like a winner once everything (the stale reference included) is slower.
+        string reference = Reference();
+        var resp = Run(_ => false, keepsContext: true, heatAt: n => n > 40 ? 3.0 : 1.0);
+        Assert.Equal(reference, resp.Text);
+        Assert.True(resp.Timings.SpeculativeDraftTokens < 400, $"the gate never closed under throttling: {resp.Timings.SpeculativeDraftTokens} drafted tokens");
     }
 
     private sealed class Tok(int promptTokens = 1) : ITokenizer
