@@ -381,6 +381,13 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     // (attn_gate GEMV on the normed block input, multiplied into the attention output before attn_output), post-attention / post-FFN sandwich norms with
     // epsilon 1e-8 ahead of the residual adds, NoPE on the global layers, and logits scaled by logit_scale BEFORE the soft-cap.
     private readonly bool _isMuse;
+
+    /// <summary>
+    /// A Muse model's prompt is prefilled in forwards of at most the rows a sliding-window ring takes without growing (#2440,
+    /// <see cref="Core.Attention.SlidingWindowRows.MaxAppendWithoutGrowth"/>, 2111 rows at W = 2048). One pass over a long prompt would regrow every windowed layer
+    /// to the prompt length in the same forward (39 layers for Muse Glimmer), a device allocation no admission had sized. 0 for every other model.
+    /// </summary>
+    public int PreferredPrefillChunkTokens => _isMuse ? Core.Attention.SlidingWindowRows.MaxAppendWithoutGrowth(Core.Attention.KvGeometry.FromConfig(Config, compactSlidingWindows: true)) : 0;
     private readonly float _museLogitScale;
     private readonly float _museFinalSoftcap;
 
@@ -5904,8 +5911,27 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         bool blockQuant = kv.IsQuantized
             && kv.KeyDType is KvCacheDType.Q8_0 or KvCacheDType.Q4_0 or KvCacheDType.F32
             && kv.ValueDType is KvCacheDType.Q8_0 or KvCacheDType.Q4_0 or KvCacheDType.F32;
-        long kvBytes = blockQuant ? CudaQuantizedKvCache.BytesPerPosition(geometry, kv) : CudaKvCache.BytesFor(geometry, 1);
+        // F16: the slope of the shared estimate (a compact geometry's rings cost nothing per token past their capacity, #2440).
+        long kvBytes = blockQuant ? CudaQuantizedKvCache.BytesPerPosition(geometry, kv) : CudaKvCache.LinearKv(geometry).PerTokenBytes;
         return kvBytes + (chunkedPrefill ? 0 : activationBytesPerToken);
+    }
+
+    /// <summary>
+    /// The context-independent KV bytes of the dense cache (#2440), charged once by <see cref="FitDenseContext"/>: the rings of a compact geometry,
+    /// the compaction staging peak and regrow, and for TurboQuant the guard words and norm round-up (bounded per layer by
+    /// <see cref="TurboQuantLayout.FixedBytesPerLayerBound"/>). 0 for block-quantized KV, whose cache keeps full-length rows.
+    /// </summary>
+    /// <param name="geometry">KV row widths (compact windows when the cache is).</param>
+    /// <param name="kv">KV storage types.</param>
+    /// <param name="appendRows">Largest append (the prefill chunk), 0 when none is configured.</param>
+    /// <returns>Bytes.</returns>
+    internal static long DenseContextKvFixedBytes(KvGeometry geometry, KvCacheConfig kv, int appendRows)
+    {
+        if (kv.IsTurboQuantAny) return (long)geometry.LayerCount * TurboQuantLayout.FixedBytesPerLayerBound;
+        bool blockQuant = kv.IsQuantized
+            && kv.KeyDType is KvCacheDType.Q8_0 or KvCacheDType.Q4_0 or KvCacheDType.F32
+            && kv.ValueDType is KvCacheDType.Q8_0 or KvCacheDType.Q4_0 or KvCacheDType.F32;
+        return blockQuant ? 0 : CudaKvCache.LinearKv(geometry, appendRows).FixedBytes;
     }
 
     /// <summary>
@@ -5931,6 +5957,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             _g3Attention.Release();
         }
         bool chunked = prefillChunkTokens > 0;
+        // The F16 cache of a windowed model (Muse Glimmer) is a ring on its sliding layers: charge its real size, not full-length rows (#2440).
+        var denseGeometry = KvGeometry.FromConfig(Config, compactSlidingWindows: _isMuse && !kv.IsQuantized && !kv.IsTurboQuantAny);
         long? chunkScratch = null;
         if (chunked)
         {
@@ -5942,8 +5970,9 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             CudaAdmission.QueryFreeBytes(), CudaAdmission.ReserveBytes, _state.PendingLazyScratchBytes, _state.SequenceBytes, chunkScratch,
             g3PlaneHeldBytes: _g3Attention.PlaneElems * CudaG3Attention.ScratchBytesPerElement,
             g3PlaneMaxBytes: G3PlaneChargeBytes(g3Serves && _g3Attention.MayRun, prefillChunkTokens, Config.NumAttentionHeads),
-            perTokenBytes: DenseContextBytesPerToken(KvGeometry.FromConfig(Config), kv, _state.ActivationBytesPerToken, chunked, Config.HeadDim),
-            NativeMaxSequenceLength);
+            perTokenBytes: DenseContextBytesPerToken(denseGeometry, kv, _state.ActivationBytesPerToken, chunked, Config.HeadDim),
+            NativeMaxSequenceLength,
+            kvFixedBytes: DenseContextKvFixedBytes(denseGeometry, kv, prefillChunkTokens > 0 ? prefillChunkTokens : PreferredPrefillChunkTokens));
     }
 
     /// <summary>
@@ -5994,15 +6023,17 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// <param name="g3PlaneHeldBytes">G3 score plane held now.</param>
     /// <param name="g3PlaneMaxBytes">Largest G3 plane kept between prefills (0 when G3 cannot run).</param>
     /// <param name="perTokenBytes">Bytes per context token (<see cref="DenseContextBytesPerToken"/>).</param>
+    /// <param name="kvFixedBytes">Context-independent KV bytes (<see cref="DenseContextKvFixedBytes"/>): rings, compaction staging, guard words.</param>
     /// <param name="native">The model's window.</param>
     /// <returns>The fit.</returns>
     internal static Architectures.HybridContextFit FitDenseContext(long? freeBytes, long reserveBytes, long pendingLazyBytes,
-        long sequenceBytesHeld, long? chunkScratchBytes, long g3PlaneHeldBytes, long g3PlaneMaxBytes, long perTokenBytes, int native)
+        long sequenceBytesHeld, long? chunkScratchBytes, long g3PlaneHeldBytes, long g3PlaneMaxBytes, long perTokenBytes, int native,
+        long kvFixedBytes = 0)
     {
         if (freeBytes is not long free)
             return new Architectures.HybridContextFit(0, 0, reserveBytes, 0, perTokenBytes,
                 "no free-memory reading from the driver (cuMemGetInfo failed)");
-        long fixedBytes = pendingLazyBytes + Math.Max(0, g3PlaneMaxBytes - g3PlaneHeldBytes);
+        long fixedBytes = pendingLazyBytes + Math.Max(0, g3PlaneMaxBytes - g3PlaneHeldBytes) + kvFixedBytes;
         if (chunkScratchBytes is long chunk)
             fixedBytes += Math.Max(0, chunk - sequenceBytesHeld);
         else
