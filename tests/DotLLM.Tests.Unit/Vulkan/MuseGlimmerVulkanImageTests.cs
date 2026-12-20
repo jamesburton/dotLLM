@@ -21,7 +21,7 @@ namespace DotLLM.Tests.Unit.Vulkan;
 [Trait("Category", "GPU")]
 public sealed class MuseGlimmerVulkanImageTests : IDisposable
 {
-    private const double F32Tol = 2e-3, F16Tol = 3e-2, Separation = 1e-1;
+    private const double TwinTol = 1e-4, F16Tol = 3e-2, Separation = 1e-1;
     private const int Placeholder = 7, FirstImageId = 50, DistinctRows = 40;   // prompt text ids stay below 50
     private readonly ITestOutputHelper _out;
     private readonly string _scratch = Path.Combine(Path.GetTempPath(), "dotllm-museglimmer-vkimg-" + Guid.NewGuid().ToString("N"));
@@ -156,7 +156,9 @@ public sealed class MuseGlimmerVulkanImageTests : IDisposable
 
     /// <summary>
     /// A 420-row image in a 470-position prompt: longer than every chunk and longer than the 389-row ring of the window-4 layers, so the ring compacts inside the image. Chunk 17 ends on
-    /// a short tail, chunk 1 drives the decode path over image rows.
+    /// a short tail, chunk 1 drives the decode path over image rows. Two oracles: the double reference (bounded by the device's multi-row prefill numerics, the same for text: 7e-3 on the
+    /// cacheless text prefill), and the TEXT TWIN, the same device running the reference's token ids on the file that holds the image vectors in its token table with the same chunks and cache.
+    /// The twin differs from the image run only in how the rows reach the hidden stream, so it must agree almost exactly.
     /// </summary>
     [SkippableTheory]
     [InlineData(VulkanKvStorage.F16, 512)]
@@ -173,7 +175,13 @@ public sealed class MuseGlimmerVulkanImageTests : IDisposable
         int imageEnd = c.Spans[0].End;
         double[] reference = Reference(WithImageRows(w, c.Vectors), c.ReferenceIds);
         double[] atImageEnd = Reference(WithImageRows(w, c.Vectors), c.ReferenceIds[..imageEnd]);
-        double tol = storage == VulkanKvStorage.F32 ? F32Tol : F16Tol;
+        const double tol = F16Tol;
+        float[] twin;
+        using (var tc = new Case { Ids = c.ReferenceIds, ReferenceIds = [], Spans = [], Vectors = [] })
+        {
+            var (tm, tg) = Load(WithImageRows(w, c.Vectors));
+            using (tg) using (tm) twin = Run(tm, tc, storage, chunk, tc.Ids.Length - 20).Last;
+        }
         var (model, gguf) = Load(w);
         using (gguf) using (model)
         {
@@ -188,6 +196,9 @@ public sealed class MuseGlimmerVulkanImageTests : IDisposable
             var (last, rowBase) = Run(model, c, storage, chunk, c.Ids.Length - 20);
             double d = Max(last, reference);
             _out.WriteLine($"{storage} chunk {chunk}: after 20 decoded tokens vs reference {d:E3}, ring base {rowBase}");
+            double dTwin = Max(last, Array.ConvertAll(twin, x => (double)x));
+            _out.WriteLine($"{storage} chunk {chunk}: image path vs text twin on the device {dTwin:E3}");
+            Assert.True(dTwin < TwinTol, $"image path vs the text twin on the same device {dTwin:E3}");
             Assert.True(d < tol, $"after the image vs reference {d:E3}");
             Assert.True(rowBase > 0, "the ring never compacted: the test would not see the image rows move");
         }
