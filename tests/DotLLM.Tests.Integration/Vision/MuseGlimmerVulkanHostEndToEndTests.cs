@@ -36,6 +36,7 @@ public sealed class GlimmerVulkanTextFixture : IDisposable
 /// mmproj), with the model's own default KV cache. The oracle-embeddings arm isolates the text host: it runs no encoder at all.
 /// </summary>
 [Trait("Category", "GPU")]
+[Trait("Category", "Heavy")]
 [Collection(GpuCollection.Name)]
 public sealed class MuseGlimmerVulkanHostEndToEndTests : IClassFixture<GlimmerVulkanTextFixture>
 {
