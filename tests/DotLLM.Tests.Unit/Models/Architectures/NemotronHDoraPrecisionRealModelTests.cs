@@ -27,14 +27,14 @@ public sealed unsafe class NemotronHDoraPrecisionRealModelTests
         using var gguf = CheckpointGuard.LoadOrSkip(path!, "Nemotron-H GGUF", () => GgufFile.Open(path!));
         var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
         var tok = GgufBpeTokenizerFactory.Load(gguf.Metadata);
-        using var model = NemotronHTransformerModel.LoadFromGguf(gguf, config);
+        using var model = NemotronHTransformerModel.LoadFromGguf(gguf, config, DotLLM.Core.Configuration.ThreadingConfig.Auto);   // the 2-arg overload is SINGLE-THREADED (3.5 tok/s on 32 cores): never time or study with it
         int vocab = config.VocabSize, hidden = config.HiddenSize;
 
         string text = File.ReadAllText(Path.Combine(FindRepoRoot(), "docs", "LORA.md"));
         var ids = new List<int>(tok.Encode(text));
-        Skip.If(ids.Count < 520, "need >= 512 tokens");
-        int[] prompt = ids.Take(512).ToArray();
-        int[] pos = Enumerable.Range(0, 512).ToArray();
+        Skip.If(ids.Count < 136, "need >= 128 tokens");
+        int[] prompt = ids.Take(128).ToArray();
+        int[] pos = Enumerable.Range(0, 128).ToArray();
 
         string only = Environment.GetEnvironmentVariable("DOTLLM_DORA_SCENARIO") ?? "";   // "near" or "trained" runs one scenario (each takes ~10 min on CPU)
         foreach (var (label, lo, hi) in new[] { ("near-1 (0.98..1.02 x norm)", 0.98, 1.02), ("trained-like (0.8..1.25 x norm)", 0.8, 1.25) }.Where(s => only == "" || s.Item1.StartsWith(only, StringComparison.Ordinal)))
@@ -59,20 +59,26 @@ public sealed unsafe class NemotronHDoraPrecisionRealModelTests
                 {
                     model.ResetSequenceState();
                     using var r = ((IModel)model).Forward(prompt, pos, -1, null, ad);
-                    return new ReadOnlySpan<float>((void*)r.DataPointer, 512 * vocab).ToArray();
+                    return new ReadOnlySpan<float>((void*)r.DataPointer, 128 * vocab).ToArray();
                 }
                 finally { ModelSiteLora.GOverrideForMeasurement = null; }
             }
             var prod = RunWith(null);
+            var prod2 = RunWith(null);   // determinism control: the SAME production run twice
+            var exact2 = RunWith(new() { [gEmb] = exEmb, [gHead] = exHead });
             var exact = RunWith(new() { [gEmb] = exEmb, [gHead] = exHead });
             var m1 = RunWith(new() { [gEmb] = exEmb.Select(f16m1).ToArray(), [gHead] = exHead.Select(f16m1).ToArray() });
             model.ResetSequenceState();
             using var plainR = ((IModel)model).Forward(prompt, pos, -1, null, null);
-            var plain = new ReadOnlySpan<float>((void*)plainR.DataPointer, 512 * vocab).ToArray();
+            var plain = new ReadOnlySpan<float>((void*)plainR.DataPointer, 128 * vocab).ToArray();
 
             var (klF16, idF16, mdF16) = Compare(exact, prod, vocab);
             var (klM1, idM1, mdM1) = Compare(exact, m1, vocab);
             var (klPl, idPl, _) = Compare(exact, plain, vocab);
+            var (klPM, idPM, mdPM) = Compare(prod, m1, vocab);
+            Log($"[{label}] KL(F16 g||1+F16(g-1)) {klPM:E2}, identity {idPM:P2}, max|dlogit| {mdPM:E2}; max |exact - (1+F16(g-1))| emb {exEmb.Select(v => Math.Abs(v - f16m1(v))).Max():E2} head {exHead.Select(v => Math.Abs(v - f16m1(v))).Max():E2}; max |exact - F16| emb {exEmb.Select(v => Math.Abs(v - f16(v))).Max():E2}");
+            var (klD, idD, mdD) = Compare(prod, prod2, vocab); var (klE, idE, mdE) = Compare(exact, exact2, vocab);
+            Log($"[{label}] determinism control: KL(prod||prod again) {klD:E2}, identity {idD:P2}, max|dlogit| {mdD:E2}; KL(exact||exact again) {klE:E2}, identity {idE:P2}, max|dlogit| {mdE:E2}");
             Log($"[{label}] KL(exact||F16 g) mean {klF16:E2}, greedy identity {idF16:P2}, max|dlogit| {mdF16:E2}");
             Log($"[{label}] KL(exact||1+F16(g-1)) mean {klM1:E2}, greedy identity {idM1:P2}, max|dlogit| {mdM1:E2}");
             Log($"[{label}] control: KL(exact DoRA||no adapter) mean {klPl:E2}, greedy identity {idPl:P2} (the effect the rounding is judged against)");
@@ -81,6 +87,18 @@ public sealed unsafe class NemotronHDoraPrecisionRealModelTests
 
     private void Log(string s) { _out.WriteLine(s); Console.Error.WriteLine(s); Console.Error.Flush(); }   // stderr: visible while the (long) run is still going
 
+    /// <summary>CPU use (percent of all logical processors) of every OTHER process over <paramref name="seconds"/>; a timing row taken above 10 is void.</summary>
+    private static double OtherCpuPercent(double seconds, Action? during = null)
+    {
+        var self = Environment.ProcessId;
+        Dictionary<int, TimeSpan> Snap() { var d = new Dictionary<int, TimeSpan>(); foreach (var p in System.Diagnostics.Process.GetProcesses()) { try { if (p.Id != self) d[p.Id] = p.TotalProcessorTime; } catch { } finally { p.Dispose(); } } return d; }
+        var a = Snap(); long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (during is null) Thread.Sleep(TimeSpan.FromSeconds(seconds)); else during();
+        var b = Snap(); double wall = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalSeconds;
+        double cpu = 0; foreach (var (id, t) in b) if (a.TryGetValue(id, out var t1)) cpu += (t - t1).TotalSeconds;
+        return 100.0 * cpu / (wall * Environment.ProcessorCount);
+    }
+
     [SkippableFact]
     public void Timing_64Tokens_BasePlainLoraDora()
     {
@@ -88,20 +106,23 @@ public sealed unsafe class NemotronHDoraPrecisionRealModelTests
         Skip.If(string.IsNullOrWhiteSpace(path) || !File.Exists(path), "Set DOTLLM_NEMOTRON_H_GGUF to a nemotron_h GGUF.");
         using var gguf = CheckpointGuard.LoadOrSkip(path!, "Nemotron-H GGUF", () => GgufFile.Open(path!));
         var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
-        using var model = NemotronHTransformerModel.LoadFromGguf(gguf, config);
+        using var model = NemotronHTransformerModel.LoadFromGguf(gguf, config, DotLLM.Core.Configuration.ThreadingConfig.Auto);   // the 2-arg overload is SINGLE-THREADED (3.5 tok/s on 32 cores): never time or study with it
         int[] ids = Enumerable.Range(0, 64).Select(i => 100 + i * 7 % 5000).ToArray(), pos = Enumerable.Range(0, 64).ToArray();
         using var dora = Build(model, config.VocabSize, config.HiddenSize, 0.9, 1.1);
         var plain = new LoraAdapter("plain", dora.Rank, dora.Alpha, ["x"]);
         foreach (var site in new[] { LoraAdapter.EmbedTokensSite, LoraAdapter.LmHeadSite })
         { var w = dora.GetLayerWeights(LoraAdapter.ModelLayerIndex, site)!.Value; plain.AddLayerWeights(LoraAdapter.ModelLayerIndex, site, w with { MagnitudeHandle = 0 }); }
-        Log($"[timing] threads={Environment.ProcessorCount}, {(typeof(NemotronHDoraPrecisionRealModelTests).Assembly.GetCustomAttributes(typeof(System.Diagnostics.DebuggableAttribute), false).Cast<System.Diagnostics.DebuggableAttribute>().Any(d => d.IsJITOptimizerDisabled) ? "Debug" : "Release")} build");
-        foreach (var (name, ad) in new (string, ILoraAdapter?)[] { ("base", null), ("plain LoRA", plain), ("DoRA (first call: g build)", dora), ("DoRA (warm)", dora), ("base (again)", null), ("plain LoRA (warm)", plain) })
+        Log($"[timing] threads={Environment.ProcessorCount} (model pool: Auto), {(typeof(NemotronHDoraPrecisionRealModelTests).Assembly.GetCustomAttributes(typeof(System.Diagnostics.DebuggableAttribute), false).Cast<System.Diagnostics.DebuggableAttribute>().Any(d => d.IsJITOptimizerDisabled) ? "Debug" : "Release")} build");
+        double idle = OtherCpuPercent(30);
+        Log($"[timing] system CPU used by other processes before the run (30 s): {idle:F1} %{(idle > 10 ? "  -> CPU NOT QUIET, results void" : "")}");
+        bool baseOnly = Environment.GetEnvironmentVariable("DOTLLM_TIMING_BASE_ONLY") == "1";
+        foreach (var (name, ad) in new (string, ILoraAdapter?)[] { ("base", null) }.Concat(baseOnly ? new (string, ILoraAdapter?)[] { ("base (2nd)", null), ("base (3rd)", null) } : new (string, ILoraAdapter?)[] { ("base", null), ("plain LoRA", plain), ("DoRA (first call: g build)", dora), ("DoRA (warm)", dora), ("base (again)", null), ("plain LoRA (warm)", plain) }))
         {
             model.ResetSequenceState();
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            using (((IModel)model).Forward(ids, pos, -1, null, ad)) { }
+            double others = OtherCpuPercent(0, () => { using (((IModel)model).Forward(ids, pos, -1, null, ad)) { } });
             double s = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalSeconds;
-            Log($"[timing] {name}: {s:F2} s for 64 tokens = {64 / s:F1} tok/s");
+            Log($"[timing] {name}: {s:F2} s for 64 tokens = {64 / s:F1} tok/s; other processes used {others:F1} % of the CPU during it{(others > 10 ? "  -> VOID" : "")}");
         }
     }
 
