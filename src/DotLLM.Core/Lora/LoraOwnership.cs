@@ -35,6 +35,18 @@ public static class LoraOwnership
     }
 
     /// <summary>
+    /// The identity a forward under <paramref name="adapter"/> binds a sequence state to: the adapter, or <c>null</c> (the base model) when it is null, has no entries, or every site is at scale 0 (those forwards run
+    /// the exact base kernels, so the state they advance is the base model's).
+    /// </summary>
+    public static ILoraAdapter? LiveOrNull(ILoraAdapter? adapter)
+    {
+        if (adapter is null || adapter.EnumerateWeights() is not { } entries) return null;
+        foreach (var (_, _, _, w) in entries)
+            if (adapter.ScaleFor(in w) != 0f) return adapter;
+        return null;
+    }
+
+    /// <summary>
     /// The check <see cref="Bind"/> makes, without recording anything (a whole batch is admitted before any request runs, so a refusal leaves every holder as it was):
     /// throws <see cref="LoraStateConflictException"/> when <paramref name="holder"/> carries another owner's history that the forward would continue.
     /// </summary>

@@ -280,6 +280,7 @@ public sealed class Inkling2SequenceState : IDisposable
     {
         foreach (var s in Slots) s.Reset();
         Length = 0;
+        DotLLM.Core.Lora.LoraOwnership.Clear(this);   // a zero state belongs to nobody (the next forward binds it)
     }
 
     /// <inheritdoc/>
