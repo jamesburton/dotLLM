@@ -1,3 +1,4 @@
+using DotLLM.Core.Models;
 using DotLLM.Core.Lora;
 using DotLLM.Models.Architectures;
 using Xunit;
@@ -208,7 +209,7 @@ public sealed class NemotronHLoraGpuFixtureTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void DoRA_IsRefusedByName_ByTheCpuHost()
+    public void DoRA_IsAdmittedByTheCpuHost_ItAppliesItSinceTheCpuSlice2375()
     {
         using var fx = new Fx();
         using var cpu = fx.BuildCpu();
@@ -221,8 +222,12 @@ public sealed class NemotronHLoraGpuFixtureTests(ITestOutputHelper output)
             var w = ad.GetLayerWeights(1, "q_proj")!.Value;
             using var dora = new LoraAdapter("dora", Fx.Rank, Fx.Alpha, ["x"]);
             nint a = LoraAdapter.AllocAligned((long)o * Fx.Rank), b = LoraAdapter.AllocAligned((long)Fx.Rank * w.InputDim);
+            // AllocAligned does not clear: unfilled factors are whatever the heap held, and the row norm was NaN in about half the runs.
+            for (long i = 0; i < (long)o * Fx.Rank; i++) ((float*)a)[i] = 0.01f * (i % 5 - 2);
+            for (long i = 0; i < (long)Fx.Rank * w.InputDim; i++) ((float*)b)[i] = 0.01f * (i % 7 - 3);
             dora.AddLayerWeights(1, "q_proj", new LoraLayerWeights(a, b, w.InputDim, o) { MagnitudeHandle = m });
-            Assert.Contains("DoRA", Assert.Throws<LoraNotSupportedException>(() => cpu.RequireAdapterAcceptable(dora)).Message);
+            Assert.True(((IModel)cpu).SupportsDoraLora);
+            cpu.RequireAdapterAcceptable(dora);   // admitted: g is built from the base weights (the numerical oracles are in NemotronHLoraTests.Dora.cs); the GPU hosts still refuse a layer-site DoRA (#2375 slices b, c)
         }
     }
 }
