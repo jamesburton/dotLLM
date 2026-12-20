@@ -596,6 +596,58 @@ public sealed class VulkanQwen4ExpMtpTests : IDisposable
     }
 
     /// <summary>
+    /// #2239 M2: <c>ForwardMtpArgMax(..., out topProb)</c> returns the token the full-logits draft step's host argmax picks, and the softmax probability of that
+    /// token (double-precision host reference over the same row), along a chained draft (each step feeds the next its own token).
+    /// </summary>
+    [SkippableFact]
+    public void ForwardMtpArgMax_Confidence_MatchesTheHostSoftmaxOfTheFullLogitsStep()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        var rig = Rig(spvDir, Q4eQuant.Q8Q51);
+        int V = rig.Config.VocabSize;
+        int[] prompt = Prompt(11, 43, V);
+        Assert.True(rig.Vk.SupportsMtpDraftConfidence);
+
+        (int Id, double Prob)[] Chain(bool confidence)
+        {
+            using var kv = rig.Vk.CreateKvCache(96);
+            rig.Vk.ResetSequenceState();
+            using var st = rig.Vk.CreateMtpState(kv.MaxLength)!;
+            float[] first = Rows(rig.Vk.Forward(prompt, Pos(prompt.Length), -1, kv, null, st, true));
+            int tok = Argmax(first.AsSpan(first.Length - V, V));
+            var steps = new (int, double)[4];
+            for (int i = 0; i < steps.Length; i++)
+            {
+                int pos = prompt.Length + i;
+                if (confidence)
+                {
+                    int id = rig.Vk.ForwardMtpArgMax(st, tok, pos, out float p);
+                    steps[i] = (id, p);
+                    tok = id;
+                }
+                else
+                {
+                    float[] row = Rows(rig.Vk.ForwardMtp(st, tok, pos));
+                    int id = Argmax(row.AsSpan(0, V));
+                    double sum = 0;
+                    for (int j = 0; j < V; j++) sum += Math.Exp(row[j] - row[id]);
+                    steps[i] = (id, 1.0 / sum);
+                    tok = id;
+                }
+            }
+            return steps;
+        }
+
+        var host = Chain(false);
+        var dev = Chain(true);
+        for (int i = 0; i < host.Length; i++)
+        {
+            Assert.Equal(host[i].Id, dev[i].Id);
+            Assert.True(Math.Abs(dev[i].Prob - host[i].Prob) <= 2e-3 * host[i].Prob + 1e-9, $"step {i}: device {dev[i].Prob:R}, host {host[i].Prob:R}");
+        }
+    }
+
+    /// <summary>
     /// #2239 V3b: <see cref="VulkanQwen4ExpTransformerModel.ForwardGreedyArgMax"/> must return, for EVERY row of a verify window (1 and 5 rows, with and
     /// without row snapshots), the host argmax of the logits the plain verify forward returns on the same state. A random-head speculation rejects at row 0
     /// almost always, so the round-level test above cannot see rows >= 1; this one compares every row directly.

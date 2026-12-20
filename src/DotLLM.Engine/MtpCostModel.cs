@@ -270,10 +270,22 @@ public sealed class MtpCostModel
 }
 
 /// <summary>
+/// Decides, after each head draft step, whether a round keeps drafting (#2239 M2). Implemented by <see cref="MtpRoundController"/>.
+/// </summary>
+public interface IMtpDraftContinuation
+{
+    /// <summary>
+    /// Called after draft <paramref name="draftIndex"/> (0-based) was made with softmax probability <paramref name="topProb"/> of its token, while a longer
+    /// round (up to <paramref name="maxK"/> drafts) is still allowed. Returns true to draft one more token.
+    /// </summary>
+    bool ContinueDrafting(int draftIndex, float topProb, int maxK);
+}
+
+/// <summary>
 /// Per-request MTP round policy on top of an <see cref="MtpCostModel"/>: warms up at the configured K, then follows the model's best K, re-measures
 /// a neighbouring K now and then so the model cannot go stale, and says when the request should drop to plain decode because MTP is measurably slower.
 /// </summary>
-public sealed class MtpRoundController
+public sealed class MtpRoundController : IMtpDraftContinuation
 {
     /// <summary>Rounds at the configured K before the model is trusted (the first round also pays for clock ramp / cold pages).</summary>
     public const int WarmupRounds = 3;
@@ -356,6 +368,31 @@ public sealed class MtpRoundController
         _model = model;
         _configuredK = Math.Clamp(configuredK, 1, MtpCostModel.MaxK);
         _calibrationLeft = calibratePlain ? CalibrationRounds : 0;
+    }
+
+    private double _gateChain = 1, _gateExpected = 1;
+
+    /// <summary>
+    /// The confidence stop rule (#2239 M2), parameter-free: with <c>E(K')</c> the expected tokens of the round as drafted so far (<c>1 + sum_m prod_{j&lt;=m} p_j</c>)
+    /// and <c>X</c> the extension's extra expected tokens (the chain probability times the model's acceptance of the next position), draft one more only when
+    /// <c>(E + X) / cost(K'+1) &gt; E / cost(K')</c>. Unmeasured costs, a non-finite confidence, or a K beyond the model's range never stop a round.
+    /// </summary>
+    public bool ContinueDrafting(int draftIndex, float topProb, int maxK)
+    {
+        if (draftIndex == 0) { _gateChain = 1; _gateExpected = 1; }
+        if (!float.IsFinite(topProb)) return true;   // unknown confidence: ungated
+        _gateChain *= Math.Clamp(topProb, 0f, 1f);
+        _gateExpected += _gateChain;
+        int drafted = draftIndex + 1;
+        if (drafted + 1 > Math.Min(maxK, MtpCostModel.MaxK)) return true;
+        return ShouldExtend(_gateExpected, _gateChain, _model.Acceptance(drafted + 1), _model.PredictRoundMs(drafted), _model.PredictRoundMs(drafted + 1));
+    }
+
+    /// <summary>The stop rule's inequality on plain numbers: <c>(E + chain * nextAcceptance) / costNext &gt; E / costCurrent</c>; true when either cost is unknown (&lt;= 0).</summary>
+    public static bool ShouldExtend(double expectedTokens, double chain, double nextAcceptance, double costCurrent, double costNext)
+    {
+        if (costCurrent <= 0 || costNext <= 0) return true;
+        return (expectedTokens + chain * nextAcceptance) / costNext > expectedTokens / costCurrent;
     }
 
     /// <summary>True while zero-draft calibration rounds remain.</summary>

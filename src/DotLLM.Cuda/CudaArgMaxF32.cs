@@ -62,8 +62,8 @@ internal sealed class CudaArgMaxF32 : IDisposable
                 module.Dispose();
                 return null;
             }
-            CudaDriverApi.cuMemAlloc_v2(out resultDevice, sizeof(int)).ThrowOnError();
-            CudaDriverApi.cuMemHostAlloc(out resultHost, sizeof(int), 0).ThrowOnError();
+            CudaDriverApi.cuMemAlloc_v2(out resultDevice, 2 * sizeof(int)).ThrowOnError();
+            CudaDriverApi.cuMemHostAlloc(out resultHost, 2 * sizeof(int), 0).ThrowOnError();
             return new CudaArgMaxF32(module, func, resultDevice, resultHost);
         }
         catch (Exception ex) when (ex is CudaException or IOException)
@@ -79,16 +79,16 @@ internal sealed class CudaArgMaxF32 : IDisposable
     /// Enqueues the argmax of <c>xF32[0..n)</c> on <paramref name="stream"/> and its 4-byte copy into
     /// the pinned host slot. Call <see cref="Result"/> after synchronizing the stream.
     /// </summary>
-    public unsafe void Launch(nint xF32, int n, nint stream)
+    public unsafe void Launch(nint xF32, int n, nint stream, bool withConfidence = false)
     {
         ObjectDisposedException.ThrowIf(_module is null, this);
         if (n <= 0)
             throw new ArgumentOutOfRangeException(nameof(n));
-        nint xArg = xF32, outArg = _resultDevice;
+        nint xArg = xF32, outArg = _resultDevice, confArg = withConfidence ? _resultDevice + sizeof(int) : 0;
         int nArg = n;
-        void** args = stackalloc void*[] { &xArg, &nArg, &outArg };
+        void** args = stackalloc void*[] { &xArg, &nArg, &outArg, &confArg };
         CudaDriverApi.cuLaunchKernel(_func, 1, 1, 1, Threads, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
-        CudaDriverApi.cuMemcpyDtoHAsync_v2(_resultHostPinned, _resultDevice, sizeof(int), stream).ThrowOnError();
+        CudaDriverApi.cuMemcpyDtoHAsync_v2(_resultHostPinned, _resultDevice, (nuint)(withConfidence ? 2 * sizeof(int) : sizeof(int)), stream).ThrowOnError();
     }
 
     /// <summary>The index written by the last <see cref="Launch"/>; valid once its stream is synchronized.</summary>
@@ -98,6 +98,16 @@ internal sealed class CudaArgMaxF32 : IDisposable
         {
             ObjectDisposedException.ThrowIf(_module is null, this);
             return *(int*)_resultHostPinned;
+        }
+    }
+
+    /// <summary>The top-1 softmax probability written by the last <see cref="Launch"/> with <c>withConfidence</c>; valid once its stream is synchronized.</summary>
+    public unsafe float Confidence
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_module is null, this);
+            return *(float*)((byte*)_resultHostPinned + sizeof(int));
         }
     }
 
