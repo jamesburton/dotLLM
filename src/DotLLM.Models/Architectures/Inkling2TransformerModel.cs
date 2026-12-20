@@ -192,6 +192,19 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
     /// <summary>Diagnostic seam (#2181): rounds every layer output to F16 (what the CUDA host stores), measuring how far the CPU itself moves under F16 activation storage. False in production.</summary>
     internal bool RoundLayerOutputsToF16 { get; set; }
 
+    /// <summary>
+    /// Diagnostic seam (#2181): also rounds the inner activations to F16 at the points where the CUDA host stores F16 — depth-mix outputs, controller outputs, every RMS norm output (attention, FFN and the depth-mix blocks),
+    /// the q / k / v / rel / sink / gate / k_conv / v_conv projections (after any LoRA delta), the q / k / v / rel rows after clip, scale and conv (what the K/V cache and attention read), the gated attention output, the
+    /// attention-out and FFN-out convs, the residual stream, the SITU expert hidden and the combined MoE output. The LoRA rank-sized intermediate stays F32 here (<see cref="LoraEmulateBf16Tmp"/> gives the CUDA BF16 form).
+    /// </summary>
+    internal bool RoundInnerActivationsToF16 { get; set; }
+
+    private Span<float> RoundInner(Span<float> x)
+    {
+        if (RoundInnerActivationsToF16) for (int i = 0; i < x.Length; i++) x[i] = (float)(Half)x[i];
+        return x;
+    }
+
     private Span<float> RoundSeam(Span<float> x)
     {
         if (RoundLayerOutputsToF16) for (int i = 0; i < x.Length; i++) x[i] = (float)(Half)x[i];
@@ -713,7 +726,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             Inkling2Ops.RmsNorm(cur.Slice(t * H, H), default, Inkling2Ops.MixEps, states.Slice(blocks.Count * H, H));
             Inkling2Ops.DepthMixToken(states, count, queries, nq, H, output.Slice(t * nq * H, nq * H));
         }
-        return output;
+        return RoundInner(output);
     }
 
     private Span<float> NormedCopy(ReadOnlySpan<float> x, int T, Inkling2Arena dst)
@@ -721,7 +734,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         int H = _hidden;
         var r = dst.Alloc<float>(T * H);
         for (int t = 0; t < T; t++) Inkling2Ops.RmsNorm(x.Slice(t * H, H), default, Inkling2Ops.MixEps, r.Slice(t * H, H));
-        return r;
+        return RoundInner(r);
     }
 
     /// <summary>
@@ -753,7 +766,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         var o = a.Alloc<float>(T * H);
         for (int t = 0; t < T; t++)
             Inkling2Ops.ControlCombine(cur.Slice(t * H, H), msg.Slice(t * H, H), gainPre.Slice(t * H, H), forgetPre.Slice(t * H, H), o.Slice(t * H, H));
-        return o;
+        return RoundInner(o);
     }
 
     private Span<float> RmsNormRows(Inkling2Scratch sc, ReadOnlySpan<float> x, F32Ref gamma, int T)
@@ -761,7 +774,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         int H = _hidden;
         var r = sc.Layer.Alloc<float>(T * H);
         for (int t = 0; t < T; t++) Inkling2Ops.RmsNorm(x.Slice(t * H, H), gamma.Span, _eps, r.Slice(t * H, H));
-        return r;
+        return RoundInner(r);
     }
 
     /// <summary>One transformer layer visit (llama.cpp <c>graph::build_layer</c>). Returns the layer output (valid until two visits later); appends to the scratch block list when this layer starts a new block.</summary>
@@ -837,6 +850,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             ApplyLora(sc, slot, ip, "gate_attn", in0, gate, T, H, qW);
         }
         if (Mutant == Inkling2Mutant.NoSink) sink.Clear();
+        RoundInner(q4); RoundInner(kRaw); RoundInner(vRaw); RoundInner(rel); RoundInner(sink); RoundInner(gate);
 
         Span<float> kDyn = default, vDyn = default;
         if (!lw.Local)
@@ -847,6 +861,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             GemmSpan(lw.VConvProj, in2, vDyn, T);
             ApplyLora(sc, slot, ip, "k_conv_proj", in1, kDyn, T, H, _c.ConvKernel * nkv);
             ApplyLora(sc, slot, ip, "v_conv_proj", in2, vDyn, T, H, _c.ConvKernel * nkv);
+            RoundInner(kDyn); RoundInner(vDyn);
         }
         var convScratch = A.Alloc<float>(Math.Max(ss.KConv.ScratchFloats(T), ss.AttnPostConv.ScratchFloats(T)));
         ss.KConv.Run(T, kRaw, lw.KConv.Span, kDyn, nkv, kRaw, convScratch);
@@ -872,6 +887,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
                 TensorPrimitives.Multiply(q4.Slice(t * qW, qW), tau, q4.Slice(t * qW, qW));
                 TensorPrimitives.Multiply(rel.Slice(t * nh * relLen, nh * relLen), tau, rel.Slice(t * nh * relLen, nh * relLen));
             }
+            RoundInner(q4.Slice(t * qW, qW)); RoundInner(rel.Slice(t * nh * relLen, nh * relLen)); RoundInner(kRaw.Slice(t * kvW, kvW)); RoundInner(vRaw.Slice(t * kvW, kvW));
             ss.Store(pos0 + t, kRaw.Slice(t * kvW, kvW), vRaw.Slice(t * kvW, kvW));
         }
         Trace?.Invoke($"slot{slot}.Q", q4, T, qW);
@@ -881,11 +897,13 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         var attn = A.Alloc<float>(T * qW);
         Attend(lw, ss, A, q4, rel, sink, attn, T, pos0);
         for (int i = 0; i < attn.Length; i++) attn[i] *= Inkling2Ops.Sigmoid(gate[i]);
+        RoundInner(attn);
 
         var attnOut = A.Alloc<float>(T * H);
         GemmSpan(lw.Wo, attn, attnOut, T);
         ApplyLora(sc, slot, ip, "o_proj", attn, attnOut, T, qW, H);
         ss.AttnPostConv.Run(T, attnOut, lw.PostConv.Span, default, 0, attnOut, convScratch);
+        RoundInner(attnOut);
         Trace?.Invoke($"slot{slot}.attn_out", attnOut, T, H);
 
         // The first layer of each block starts a new residual stream (its input joins the mixed blocks); the others add the residual.
@@ -900,6 +918,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         {
             ffnInp = A.Alloc<float>(T * H);
             TensorPrimitives.Add(inpSA, attnOut, ffnInp);
+            RoundInner(ffnInp);
         }
 
         // ── MoE ──
@@ -909,6 +928,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         var moe = A.Alloc<float>(T * H);
         ForwardMoe(lw, A, m, moe, T, sc, slot, ip);
         ss.FfnPostConv.Run(T, moe, lw.FfnPostConv.Span, default, 0, moe, convScratch);
+        RoundInner(moe);
         Trace?.Invoke($"slot{slot}.ffn_out", moe, T, H);
 
         var outp = outArena.Alloc<float>(T * H);
@@ -1028,6 +1048,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         }
         y.Slice(0, T * H).Clear();
         ExecuteExperts(lw, A, x, y, selExpert, selWeight, T, K, E, H, ff, sc, slot, ip);
+        RoundInner(y.Slice(0, T * H));
     }
 
     private void ExecuteExperts(Layer lw, Inkling2Arena A, ReadOnlySpan<float> x, Span<float> y, ReadOnlySpan<int> selExpert, ReadOnlySpan<float> selWeight, int T, int K, int E, int H, int ff,
@@ -1084,6 +1105,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
                     var a = act.Slice(i * ff, ff);
                     for (int j = 0; j < ff; j++) a[j] = Inkling2Ops.Situ(row[j], row[ff + j], beta, lb);
                 }
+                RoundInner(act.Slice(0, n * ff));
                 Gemm(lw.Down + (nint)(e * lw.DownExpertBytes), lw.DownQt, ap, yp, H, ff, n, _pool);
                 if (!dnScale.IsEmpty) TensorPrimitives.Multiply(yo.Slice(0, n * H), dnScale.Span[e], yo.Slice(0, n * H));
                 if (ad is not null)

@@ -222,7 +222,7 @@ public sealed unsafe class CudaInkling2StageDiagnostics
     }
 
     /// <summary>Per-call worst layer-stage rel L2 of the CPU with layer outputs rounded to F16 (and the F32 CPU run's routes forced) against the plain F32 CPU run.</summary>
-    private static double[] CpuF16Floor(CpuOnly c, List<Step> steps, ILoraAdapter? adapter, bool forceRoutes, int hidden)
+    private static double[] CpuF16Floor(CpuOnly c, List<Step> steps, ILoraAdapter? adapter, bool forceRoutes, int hidden, bool inner)
     {
         var worst = new double[steps.Count];
         using var st32 = c.Cpu.CreateState(); using var st16 = c.Cpu.CreateState();
@@ -232,10 +232,10 @@ public sealed unsafe class CudaInkling2StageDiagnostics
             var f32 = new Capture(); var f16 = new Capture();
             c.Cpu.Trace = (n, d, r, cc) => f32.Add(n, d); c.Cpu.RouteWeightTrace = (slot, sel, w) => { f32.Route(slot, sel, null); f32.RouteWeights(slot, w); };
             using (c.Cpu.ForwardWithState(s.Ids, pos, -1, st32, s.LastOnly, adapter)) { }
-            c.Cpu.Trace = (n, d, r, cc) => f16.Add(n, d); c.Cpu.RouteWeightTrace = null; c.Cpu.RoundLayerOutputsToF16 = true;
+            c.Cpu.Trace = (n, d, r, cc) => f16.Add(n, d); c.Cpu.RouteWeightTrace = null; c.Cpu.RoundLayerOutputsToF16 = true; c.Cpu.RoundInnerActivationsToF16 = inner; c.Cpu.LoraEmulateBf16Tmp = inner;
             if (forceRoutes) c.Cpu.ForcedRoute = (slot, rows) => f32.Routes.TryGetValue(slot, out var sel) ? (sel.ToArray(), f32.Weights[slot].ToArray()) : null;
             try { using (c.Cpu.ForwardWithState(s.Ids, pos, -1, st16, s.LastOnly, adapter)) { } }
-            finally { c.Cpu.Trace = null; c.Cpu.RoundLayerOutputsToF16 = false; c.Cpu.ForcedRoute = null; }
+            finally { c.Cpu.Trace = null; c.Cpu.RoundLayerOutputsToF16 = false; c.Cpu.RoundInnerActivationsToF16 = false; c.Cpu.LoraEmulateBf16Tmp = false; c.Cpu.ForcedRoute = null; }
             foreach (string name in LayerStages(f32.Order))
                 if (f16.Stages.TryGetValue(name, out var u)) worst[i] = Math.Max(worst[i], RelL2(f32.Stages[name], u, out _, hidden));
         }
@@ -251,16 +251,30 @@ public sealed unsafe class CudaInkling2StageDiagnostics
         using var c = BuildCpuOnly();
         using var adapter = c.Fx.BuildAdapter("all", c.Fx.AllSites(), 5, 7f);
         var steps = Plan(Long20, Long[20..]);
-        double[] forced = CpuF16Floor(c, steps, adapter, true, Inkling2CudaFixture.Hidden);
-        double[] free = CpuF16Floor(c, steps, adapter, false, Inkling2CudaFixture.Hidden);
-        double[] baseForced = CpuF16Floor(c, steps, null, true, Inkling2CudaFixture.Hidden);
-        _out.WriteLine("call  adapter+forced  adapter+unforced  base+forced");
-        for (int i = 0; i < steps.Count; i++) _out.WriteLine($"{i,4}  {forced[i]:E2}        {free[i]:E2}         {baseForced[i]:E2}");
-        _out.WriteLine($"CPU F16 floor (adapter, routes forced): worst {forced.Max():E2}");
+        int H = Inkling2CudaFixture.Hidden;
+        var rows = new (string Name, double[] V)[]
+        {
+            ("outputs only, adapter, forced", CpuF16Floor(c, steps, adapter, true, H, false)),
+            ("INNER, base, forced", CpuF16Floor(c, steps, null, true, H, true)),
+            ("INNER, base, unforced", CpuF16Floor(c, steps, null, false, H, true)),
+            ("INNER, adapter, forced", CpuF16Floor(c, steps, adapter, true, H, true)),
+            ("INNER, adapter, unforced", CpuF16Floor(c, steps, adapter, false, H, true)),
+        };
+        _out.WriteLine("per-call worst layer-stage rel L2 of the F16-storing CPU against the F32 CPU (same calls; CUDA forced ring-wrap: call 4 = 1.52E-2 with the adapter; base unforced 8.85E-3):");
+        _out.WriteLine("call  " + string.Join("  ", rows.Select(r => r.Name)));
+        for (int i = 0; i < steps.Count; i++) _out.WriteLine($"{i,4}  " + string.Join("  ", rows.Select(r => r.V[i].ToString("E2"))));
+        foreach (var r in rows) _out.WriteLine($"{r.Name,-28} worst {r.V.Max():E2}");
     }
 
     /// <summary>The decisive bound: with the CPU's expert selections replayed on CUDA, no stage may exceed this (the unforced baseline floor is about 2.5e-3).</summary>
     private const double ForcedBound = 0.01;
+
+    /// <summary>
+    /// The ring-wrap decode bound, DERIVED from the CPU storing F16 at the points where the CUDA host does (<see cref="CpuOnly_F16ActivationFloor_RingWrapAdapter"/>; measured, same 13 calls, routes forced):
+    /// base worst 8.4E-3 (CUDA base, unforced: 8.85E-3), all-sites adapter worst 1.08E-2 at call 4 (CUDA: 1.52E-2 at call 4); per call 3.5E-3..8.4E-3 base, 4.1E-3..1.08E-2 adapter. The bound is 2 x the CPU adapter worst
+    /// (the two engines' noise adds), so ForcedBound's 1E-2 sat just under the floor of the scenario itself, not under a fault.
+    /// </summary>
+    private const double RingWrapBound = 0.022;
 
     /// <summary>The NoLogScale mutant's CONTROL arm: 63 tokens in one chunk (positions up to 62), real implementation only.</summary>
     [SkippableFact]
@@ -333,7 +347,7 @@ public sealed unsafe class CudaInkling2StageDiagnostics
         using var rig = Inkling2CudaRig.Build(chunk: 4);
         using var adapter = rig.Fx.BuildAdapter("all", rig.Fx.AllSites(), 5, 7f);
         double worst = RunScenario("ringwrap/adapter", rig, Plan(Long[..20], Long[20..]), adapter, forced: true);
-        Assert.True(worst < ForcedBound, $"with the CPU's routes forced a stage still diverges by {worst:E2}: a kernel / state fault, not a routing flip");
+        Assert.True(worst < RingWrapBound, $"with the CPU's routes forced a stage still diverges by {worst:E2}: a kernel / state fault, not a routing flip");
     }
 
     private static readonly string[] SiteGroups = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_attn", "attn_sink_proj", "rel_proj", "k_conv_proj", "v_conv_proj", "mlp.gate",
@@ -377,9 +391,26 @@ public sealed unsafe class CudaInkling2StageDiagnostics
         double mutant;
         try { mutant = RunScenario("ringwrap/base RingTooSmall", rig, plan, null, forced: true); }
         finally { rig.Cuda.Mutant = CudaInkling2Mutant.None; }
-        _out.WriteLine($"ring-wrap forced worst: real {real:E2}, RingTooSmall mutant {mutant:E2}, bound {ForcedBound:E2}");
-        Assert.True(real < ForcedBound, $"the real host already exceeds the bound ({real:E2})");
-        Assert.True(mutant > 3 * ForcedBound, $"RingTooSmall survived: worst stage {mutant:E2} is not clearly above the bound {ForcedBound:E2}");
+        _out.WriteLine($"ring-wrap forced worst: real {real:E2}, RingTooSmall mutant {mutant:E2}, bound {RingWrapBound:E2}");
+        Assert.True(real < RingWrapBound, $"the real host already exceeds the bound ({real:E2})");
+        Assert.True(mutant > RingWrapBound, $"RingTooSmall survived: worst stage {mutant:E2} is not above the bound {RingWrapBound:E2}");
+    }
+
+    /// <summary>Wrong-site adapter mutants must break the settled ring-wrap bound (the real arm is <see cref="Forced_RingWrapDecode_AllSitesAdapter_StaysNearTheFloor"/>).</summary>
+    [SkippableTheory]
+    [InlineData("LoraWrongLayer")]
+    [InlineData("LoraSlotKeyed")]
+    [InlineData("LoraPass0Only")]
+    public void Forced_RingWrapDecode_WrongSiteAdapterMutants_BreakTheBound(string mutantName)
+    {
+        var mutant = Enum.Parse<CudaInkling2Mutant>(mutantName);
+        using var rig = Inkling2CudaRig.Build(chunk: 4);
+        using var adapter = rig.Fx.BuildAdapter("all", rig.Fx.AllSites(), 5, 7f);
+        rig.Cuda.Mutant = mutant;
+        double worst;
+        try { worst = RunScenario($"ringwrap/adapter {mutant}", rig, Plan(Long[..20], Long[20..]), adapter, forced: true); }
+        finally { rig.Cuda.Mutant = CudaInkling2Mutant.None; }
+        Assert.True(worst > RingWrapBound, $"{mutant} survived: worst stage {worst:E2} is not above the bound {RingWrapBound:E2}");
     }
 
     [SkippableTheory]
