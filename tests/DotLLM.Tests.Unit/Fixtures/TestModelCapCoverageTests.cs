@@ -22,6 +22,11 @@ public sealed class TestModelCapCoverageTests
         @"""" + ModelVar + @"""|""\.dotllm""|""huggingface""|gguf-cache|models--|""[A-Za-z]:[\\/][^""]*\.(?:gguf|safetensors)""|@""[A-Za-z]:\\[^""]*\.(?:gguf|safetensors)""",
         RegexOptions.Compiled | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(5));
 
+    // EnvPath(...) ?? <fallback>: the cap refuses the variable's file by returning null, so an ungated fallback path would open it anyway.
+    private static readonly Regex UngatedFallback = new(
+        @"EnvPath\([^)]*\)\s*\?\?(?>\s*)(?!TestModelSizeCap\.|TestFixtureResolver\.|KnownTestFixtures|null\b|""""|string\.Empty)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(5));
+
     private static readonly Regex Routed = new(@"TestFixtureResolver|TestModelSizeCap|KnownTestFixtures|Inkling2RealModelTests\.Find|Inkling2VisionFixtures\.Find|Inkling2DSparkTests\.Find|NanoQuantTests\.RealGguf|Qwen4Exp35BRealModelTests\.Find", RegexOptions.Compiled | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(5));
 
     internal static string RepoRoot()
@@ -63,6 +68,7 @@ public sealed class TestModelCapCoverageTests
                 || rel.EndsWith("Fixtures/CoverageAllowList.cs", StringComparison.Ordinal))
                 continue;
             if (allow.ContainsKey(rel)) continue;
+            if (UngatedFallback.IsMatch(text)) { bad.Add(rel + "  [EnvPath(...) ?? <ungated fallback>: gate the fallback with TestModelSizeCap.Gate/SkipIfOver]"); continue; }
             if (RawEnvRead.IsMatch(text) && !text.Contains("TestModelSizeCap.SkipIfOver(", StringComparison.Ordinal)) { bad.Add(rel + "  [raw GetEnvironmentVariable of a model variable; use TestModelSizeCap.EnvPath]"); continue; }
             if (Signal.IsMatch(text) && !Routed.IsMatch(text)) bad.Add(rel + "  [locates a model but never mentions TestFixtureResolver / TestModelSizeCap]");
         }
@@ -101,10 +107,13 @@ public sealed class TestModelCapCoverageTests
         var routed = ("tests/X/Routed.cs", "var p = TestModelSizeCap.EnvPath(\"DOTLLM_FOO_GGUF\");");
         var resolved = ("tests/X/Resolved.cs", "var f = TestFixtureResolver.ResolveFile(\"DOTLLM_FOO_GGUF\", \"o\", \"r\", \"m.gguf\");");
         var partlyRaw = ("tests/X/Mixed.cs", "var a = TestFixtureResolver.ResolveFile(\"DOTLLM_A_GGUF\",\"o\",\"r\",\"m.gguf\"); var b = Environment.GetEnvironmentVariable(\"DOTLLM_B_GGUF\");");
+        var fallback = ("tests/X/Fallback.cs", "string p = TestModelSizeCap.EnvPath(Var) ?? DefaultGgufPath;");
+        var fallbackOk = ("tests/X/FallbackOk.cs", "string? p = TestModelSizeCap.EnvPath(Var) ?? TestModelSizeCap.Gate(DefaultGgufPath);");
         var unrelated = ("tests/X/Plain.cs", "var x = Environment.GetEnvironmentVariable(\"DOTLLM_SKIP_VULKAN\");");
 
-        List<string> bad = Offenders([rawVar, cachePath, drive, routed, resolved, partlyRaw, unrelated], empty);
-        Assert.Equal(4, bad.Count);
+        List<string> bad = Offenders([rawVar, cachePath, drive, routed, resolved, partlyRaw, fallback, fallbackOk, unrelated], empty);
+        Assert.Equal(5, bad.Count);
+        Assert.Contains(bad, b => b.StartsWith("tests/X/Fallback.cs", StringComparison.Ordinal));
         Assert.Contains(bad, b => b.StartsWith("tests/X/Bypass.cs", StringComparison.Ordinal));
         Assert.Contains(bad, b => b.StartsWith("tests/X/Cache.cs", StringComparison.Ordinal));
         Assert.Contains(bad, b => b.StartsWith("tests/X/Drive.cs", StringComparison.Ordinal));
