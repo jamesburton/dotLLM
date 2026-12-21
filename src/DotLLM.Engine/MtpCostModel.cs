@@ -573,6 +573,12 @@ public sealed class MtpRoundController
         // three rounds and half the optimism, where a one-way fall-back needs five (#2430: a 20-token reply that the drafter loses cannot afford a long trial).
         int minRounds = KeepsContextWhenClosed ? BlockDrafterMinRoundsForClose : MinRoundsForFallback;
         if (plainMsPerToken <= 0 || _roundsThisRequest < minRounds) return false;
+        if (KeepsContextWhenClosed)
+        {
+            // Judged on what ran, not on what the cost model thinks a draft length it never tried would do: a short request stays on the draft lengths that already ran
+            // (ExploreUnseenMinRemaining), so the model's "best K" can be a length that is never played, and its optimism kept a losing drafter open for the whole reply.
+            return _window.Count >= 2 && _windowTokens > 0 && _windowMs / _windowTokens > plainMsPerToken * (1.0 + FallbackMargin);
+        }
         // Optimism only while the window is still filling; afterwards point estimate AND window (see FallbackConfidenceZ).
         var (_, perTok) = _model.OptimisticBestK(_configuredK, _window.Count >= FallbackWindowRounds ? 0 : (KeepsContextWhenClosed ? 0.5 * FallbackZ : FallbackZ));
         if (!(perTok > 0 && perTok > plainMsPerToken * (1.0 + FallbackMargin))) return false;
