@@ -80,13 +80,24 @@ No CLS token, no LayerScale, no q/k norm. `mm.2` is HF's `vision_projection` (it
   see placeholder tokens instead of the image (#2455). The prefix cache is bypassed.
 - **Vulkan text host (#2447)**: `VulkanTransformerModel.Vision.cs`. The chunk's F16 rows go to a host-visible staging buffer (13.3 KB per image row of the chunk, never widened on the host) and
   `embed_inject_f16_f32.comp` writes them over the token rows after the gather and the `embed_tokens` LoRA delta, before the embedding RMS norm. The class hosts every dense architecture, so
-  `EnsureImagesSupported` refuses all but Muse Glimmer by name. The image encoder is still the CPU one.
+  `EnsureImagesSupported` refuses all but Muse Glimmer by name.
+- **Vulkan vision encoder (#2447)**: `VulkanMuseGlimmerVisionEncoder.cs` + `gvit_*` shaders. The Vulkan host provides it (`IImageEncoderProvider`), so `--image` / `image_url` on `--device vulkan`
+  encode on the GPU; a device without 16-bit storage or subgroup arithmetic, or a load failure, falls back to the CPU encoder with a logged line, and `DOTLLM_VISION_DEVICE=cpu` forces the
+  CPU one. Same graph as the CPU encoder; fusions: patch GEMM + position resampling + window permutation in one kernel, bias / erf GELU / 2D RoPE / residual add in the GEMM epilogues,
+  post-LN + un-permutation + pixel shuffle in one store; attention runs per window segment (flash-style, no score or mask matrix). Cooperative-matrix GEMM (128 x 128 tile) on 64-lane devices,
+  a scalar 64 x 64 tile elsewhere and in the BF16 arm. Vision LoRA applies at every site (patch, q/k/v/o, fc1/fc2, the three projector matrices) through the shared `VulkanVisionLora`.
 
 ## Memory and precision (CLAUDE.md rules)
 
 - Q4_1 / Q8_0 / BF16 matrices are read in place from the mmap'd mmproj (packed Q4_1 and Q8_0 GEMMs, BF16 GEMM); nothing is expanded. Biases, norms, `patch_embd`, `position_embd` stay F32 in
   the file (read in place; 2 x 4.1 MB patch kernels and a 6.3 MB position table, the same arm as Inkling 2's `DOTLLM_VISION_EMBD_PRECISION` is offered).
 - Activations are per-call F32 transients in the encoder's native arena (not stored tensors, released after the call down to a cap, like the other towers).
+- **Vulkan encoder storage**: every activation is F16 (F32 only in registers and shared memory). Scratch per patch token: x, xn, q, k, v and the attention output at 3 KB each, the FFN
+  hidden state 17.5 KB, RoPE table 192 B: about 36.5 KB, so 84 MB for a 576-token image (2304 patches) and about 150 MB at the 1024-token cap; kept up to 128 MB between calls. The
+  patch and position tables become F16 (8.3 MB in all); biases and norm gains stay F32 as in the file (read in place). **The residual stream is stored scaled by 2^-4**: from block ~31 one
+  channel reaches 1.96e5..2.0e5 on every real image (q, k, v, attention output and FFN hidden stay below 7,600), past the F16 maximum of 65,504. A power-of-two scale is exact; the
+  residual-add epilogue multiplies by it, the LayerNorms that read the stream use eps x 2^-8, and the residual-site LoRA deltas carry it. Without it every encode overflowed and was
+  recomputed in BF16. A non-finite F16 result still falls back to BF16 (`Bf16Fallbacks`), so a future image with a larger peak is slower, not wrong.
 - The stored result is `ImageEmbeddings` F16, `tokens x 6656 x 2` bytes (13.3 KB per token; 13.6 MB for a 1024-token image). The source is the F32 projector output; this is a
   **narrowing** of the transient, not a widening of stored data. The pre-norm values are range-checked against the F16 ceiling in the validation (see the PR).
 
