@@ -121,6 +121,29 @@ public sealed class MuseGlimmerVulkanHostEndToEndTests : IClassFixture<GlimmerVu
         Assert.True(r is { SameTop: true, Mismatch: <= 3 } && r.Kl < 5e-6, $"KL {r.Kl:E2}, top1 {r.SameTop}, mismatches {r.Mismatch}");   // the CPU host's shipping gate
     }
 
+    /// <summary>
+    /// Report: the CPU encoder with exact (unquantised) GEMM inputs, i.e. the arithmetic the Vulkan tower does, into the same host. llama.cpp, the oracle, quantises activations to 8 bits like
+    /// the shipping CPU encoder; this arm separates "exact arithmetic drifts from the oracle" from "the Vulkan tower is wrong".
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("bands350x700")]
+    [InlineData("text896x504")]
+    public void Report_ExactActivationCpuEncoder_IntoTheVulkanHost(string name)
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_GLIMMER_EXACT_REPORT") == "1", "set DOTLLM_GLIMMER_EXACT_REPORT=1 (and hold gpu + cpu-bench)");
+        var o = MuseGlimmerVisionEndToEndTests.Load(name, name);
+        _fx.Model();
+        using var cpu = DotLLM.Models.Vision.MuseGlimmerVisionEncoder.Load(GlimmerVisionFixtures.ResolveMmproj(), DotLLM.Core.Configuration.ThreadingConfig.Auto);
+        cpu.PosembZeroPadding = false; cpu.ExactActivations = true;
+        using var exact = cpu.Encode(o.Image);
+        using var vk = VulkanMuseGlimmerVisionEncoder.Load(_fx.Model().Device, GlimmerVisionFixtures.ResolveMmproj(), BonsaiVulkanVisionKernelTests.ResolveSpvDir());
+        vk.PosembZeroPadding = false;
+        using var gpu = vk.Encode(o.Image);
+        _out.WriteLine($"{name}: projected relL2 Vulkan vs exact CPU {GlimmerVisionFixtures.RelL2(BonsaiVulkanVisionEncoderTests.Floats(gpu), BonsaiVulkanVisionEncoderTests.Floats(exact)):E2}; "
+            + $"exact CPU vs llama.cpp {GlimmerVisionFixtures.RelL2(BonsaiVulkanVisionEncoderTests.Floats(exact), o.Embd):E2}");
+        Run(o, exact, 512, "exact-activation CPU encoder");
+    }
+
     /// <summary>Wrong injections on the real model.</summary>
     [SkippableTheory]
     [InlineData("NoInject")]

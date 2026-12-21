@@ -24,6 +24,18 @@ namespace DotLLM.Tests.Integration.Vision;
 public sealed class MuseGlimmerVulkanVisionEncoderTests : IDisposable
 {
     private const double BlockGate = 1e-3;
+    /// <summary>
+    /// The post-LN output and the projector: measured 1.3e-3..1.7e-3 against the exact CPU arm on the four images (both GEMM arms). The tower's blocks sit at 3e-4..4e-4. The difference is the
+    /// post-LN mean: one channel of the residual stream reaches 2e5, so the row mean (about 130) carries that channel's F16 rounding (2e5 x 2^-11 / 1536 = 0.06) into every small channel. Any
+    /// 11-bit store of the residual stream has it; only F32 storage would remove it (CLAUDE.md precision rule 1: needs sign-off). The shipping CPU encoder is 7.6e-3..1.1e-2 from the same
+    /// reference at these checkpoints.
+    /// </summary>
+    private const double HeadGate = 2e-3;
+
+    // B factors 10x the CPU LoRA test's: at 0.05 the q / k sites of a block move its output by only 4e-4, below what a 1e-3 gate can see.
+    private const float LoraAmp = 0.5f;
+
+    private static double GateOf(string checkpoint) => checkpoint is "encoder_out" or "projected" ? HeadGate : BlockGate;
     private readonly ITestOutputHelper _out;
     private VulkanDevice? _dev;
 
@@ -110,7 +122,8 @@ public sealed class MuseGlimmerVulkanVisionEncoderTests : IDisposable
         }
         Assert.Equal(0, enc.Bf16Fallbacks);
         var worst = WorstOf(err);
-        Assert.True(worst.Rel < BlockGate, $"{name}: {worst.Cp} differs from the CPU encoder by {worst.Rel:E2}");
+        var over = err.Where(e => !(e.Rel < GateOf(e.Cp))).ToList();
+        Assert.True(over.Count == 0, $"{name}: " + string.Join(", ", over.Select(e => $"{e.Cp} differs from the CPU encoder by {e.Rel:E2}")));
     }
 
     /// <summary>Every wrong implementation trips the gate above, at the checkpoint where the defect is. <c>GeluTanh</c> is judged by the kernel tests.</summary>
@@ -136,7 +149,7 @@ public sealed class MuseGlimmerVulkanVisionEncoderTests : IDisposable
             _out.WriteLine($"{mutant}: refused by the F16 output guard ({ex.Message})");
             return;
         }
-        var bad = Errors(t, exact).Where(e => !(e.Rel < BlockGate)).ToList();
+        var bad = Errors(t, exact).Where(e => !(e.Rel < GateOf(e.Cp))).ToList();
         _out.WriteLine($"{mutant}: {bad.Count} checkpoint(s) over the gate, first {(bad.Count > 0 ? bad[0] : default)}");
         Assert.True(bad.Count > 0, $"mutant {mutant} passed the gate");
         Assert.StartsWith(at, bad[0].Cp, StringComparison.Ordinal);
@@ -215,7 +228,7 @@ public sealed class MuseGlimmerVulkanVisionEncoderTests : IDisposable
         int seed = 100, sites = 0;
         foreach (var s in MuseGlimmerVisionLoraTests.Sites())
         {
-            var (a, b, _) = MuseGlimmerVisionLoraTests.Build(s, seed += 10);
+            var (a, b, _) = MuseGlimmerVisionLoraTests.Build(s, seed += 10, LoraAmp);
             string dir = MuseGlimmerVisionLoraTests.WriteAdapter([a, b]);
             try
             {
@@ -260,7 +273,7 @@ public sealed class MuseGlimmerVulkanVisionEncoderTests : IDisposable
         var baseTrace = Gpu(vk, img, null);
         var inputs = Enumerable.Range(0, 50).Select(i => baseTrace[i == 0 ? "pre_ln" : $"layer_out-{i - 1}"]).ToArray();
         var s = MuseGlimmerVisionLoraTests.Sites().First(x => x.Module.Contains(module, StringComparison.Ordinal));
-        var (a, b, _) = MuseGlimmerVisionLoraTests.Build(s, 500);
+        var (a, b, _) = MuseGlimmerVisionLoraTests.Build(s, 500, LoraAmp);
         string dir = MuseGlimmerVisionLoraTests.WriteAdapter([a, b]);
         try
         {

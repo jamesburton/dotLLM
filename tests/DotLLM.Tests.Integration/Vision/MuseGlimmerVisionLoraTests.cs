@@ -82,10 +82,10 @@ public sealed class MuseGlimmerVisionLoraTests
         yield return new("model.vision_projection", 0, VisionLoraSites.Mm2, ProjHidden, TextHidden, ProjHidden);
     }
 
-    internal static (T A, T B, float[] Delta) Build(Site s, int seed)
+    internal static (T A, T B, float[] Delta) Build(Site s, int seed, float bAmp = 0.05f)
     {
         var a = Rand(Rank * s.PeftIn, seed, 1f / MathF.Sqrt(s.PeftIn) * 3);
-        var b = Rand(s.Out * Rank, seed + 1, 0.05f);
+        var b = Rand(s.Out * Rank, seed + 1, bAmp);
         float scale = Alpha / Rank;
         var delta = new float[(long)s.Out * s.In];
         for (int o = 0; o < s.Out; o++)
