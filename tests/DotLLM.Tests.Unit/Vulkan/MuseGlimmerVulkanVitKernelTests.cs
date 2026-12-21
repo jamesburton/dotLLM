@@ -177,6 +177,8 @@ public sealed class MuseGlimmerVulkanVitKernelTests : IDisposable
         const int K = 1536;
         int tile = coopmat ? 128 : 64;
         var failures = new List<string>();
+        int gelus = 0;
+        double biasErf = 0, biasTanh = 0;
         foreach (var (m, t) in new[] { (192, 131), (1536, 64), (288, 1) })
             for (int wt = 0; wt < 3; wt++)
             {
@@ -221,9 +223,19 @@ public sealed class MuseGlimmerVulkanVitKernelTests : IDisposable
                     double tol = f16 || epi == 5 ? 2e-3 : 6e-3;
                     double e = Worst($"M {m} T {t} wt {wt} epi {epi}", want, got);
                     if (!(e < tol)) failures.Add($"M {m} T {t} wt {wt} epi {epi}: {e:E2} (limit {tol})");
-                    if (epi is 1 or 4 && f16) Assert.True(Worst("   against tanh GELU", tanh, got) > 2 * tol, "the GELU check cannot tell erf from tanh");
+                    if (epi is 1 or 4)
+                    {
+                        // The erf and tanh forms differ by at most ~5e-4, below one F16 step at |x| = 2, so a worst-case bound cannot tell them apart. Rounding is unbiased, the tanh form is
+                        // not: over the inputs where the forms differ most, the mean signed error against erf stays near zero and against tanh does not.
+                        // Pooled over every GELU case of the arm (a single case is too few samples in BF16).
+                        for (int i = 0; i < want.Length; i++)
+                            if (Math.Abs(tanh[i] - want[i]) > 1.5e-4) { biasErf += got[i] - want[i]; biasTanh += got[i] - tanh[i]; gelus++; }
+                    }
                 }
             }
+        biasErf /= gelus; biasTanh /= gelus;
+        _out.WriteLine($"GELU mean signed error over {gelus} inputs where erf and tanh differ: vs erf {biasErf:E2}, vs tanh {biasTanh:E2}");
+        Assert.True(gelus > 10000 && Math.Abs(biasErf) * 4 < Math.Abs(biasTanh), $"the GELU is not the erf form: bias {biasErf:E2} against erf, {biasTanh:E2} against tanh");
         Assert.True(failures.Count == 0, string.Join("; ", failures));
     }
 
