@@ -2307,8 +2307,52 @@ rank 256 / top-k 16, sliding window 2048) drafts for the `muse-glimmer` dense tr
   8 x vocab x 2 to 16 x vocab x 2 bytes (Muse vocab 202,048: 3.2 MiB -> 6.2 MiB, +3.1 MiB; allocated on the first multi-row forward only). The
   Vulkan generic host lifts its tap guard for all-row heads (a DFlash verify taps layer inputs only; PreFinalNorm / PreLmHead taps still refuse).
 - **Tests.** The same synthetic gates run on each host: token identity with plain greedy with both accepts and rejects, zeroed-fc drafter keeps the
-  text, shifted taps change the drafts. CPU is verified; CUDA (`CudaMuseGlimmerDFlashTests`, plus `CudaDFlashTests`, `CudaAllRowLogitsTests`) and
-  Vulkan (`VulkanMuseGlimmerDFlashTests`) need a GPU window.
+  text, shifted taps change the drafts. `OpenRoundsInject_*` compares the drafts right after each multi-row verify round with those of a drafter fed
+  every row in one prefill. All three hosts pass: CPU, CUDA (RTX 3060: `OpenRoundsInject_Cuda`, `PauseAndResume_Cuda`, `SharedGates_Cuda`, `CudaDFlashTests`)
+  and Vulkan (Strix). The Vulkan suite also holds `DraftsMatchTheCpuHost_Vulkan` and the opt-in real-model gate described below.
+- **Bug found by the real model (Vulkan).** The first real-model Vulkan run accepted 1.0 to 1.3 tokens per round against the CPU's 1.4 to 5.7, with greedy text
+  identical to plain decode (a wrong draft costs nothing in correctness, so only acceptance can show it). Cause: a 2..16-row forward on the generic Vulkan host takes
+  the all-row head path, which returned before delivering its deferred hidden-state taps, so no verify round ever injected its target features and every draft block
+  after the prompt ran on a stale context. Localised by comparing the taps and the draft blocks of both hosts on the same prompt (taps agreed to 1.5 to 6%, block 1
+  agreed, block 2 did not, the second forward delivered no taps), fixed in `VulkanTransformerModel.cs`, and guarded by `OpenRoundsInject_*`, which fails with the
+  fix reverted (mutant check: the drafter proposes `[95,51,27]` where a fully-fed drafter proposes `[0,28,64]`). The earlier pause test could not see it: it compares
+  after 14 single-row rounds, past the drafter's context window. CUDA delivers taps in the wrapper around the whole forward and does not have the fault. The
+  Qwen3-hybrid and Nemotron-H Vulkan hosts record their taps inside their own forward and finish them after the last submit on every path (read, not changed).
+- **Default K on Vulkan is 8.** A 16-row verify costs 1.6 to 1.8 plain steps against about 1.2 to 1.5 for 8 rows, and acceptance beyond the 8th draft is rare.
+  `DFlashDrafter.DefaultDrafts` (set by the Vulkan host) is the default, an explicit `--speculative-k` / `DOTLLM_MTP_K` always wins (`IMtpDraftWidth`), and
+  `DOTLLM_DFLASH_DRAFT` wins over both. CPU and CUDA keep the full block (not measured).
+
+Vulkan (Strix, same files, greedy, gate off, K=15 / 8 / 4; tokens per round counted from the draft dump, `.docs/dflash_accept.sh`) after the fix:
+
+| prompt | tokens/round K=15 | K=8 | K=4 | CPU K=15 (above) |
+|---|---|---|---|---|
+| 1 Fibonacci | 7.0 | 6.2 | 4.4 | 5.7 |
+| 2 sky | 2.6 | 2.6 | 2.5 | 2.5 |
+| 3 planets | 6.5 | 6.5 | 4.7 | 5.6 |
+| 4 French | 1.5 | 1.5 | 1.3 | 1.4 |
+
+Before the fix Vulkan read 1.3, 1.0, 1.3, 1.0. Round cost on Vulkan (prompt 2, ms; one plain step is about 93): K=15 draft 53 + verify 154 = 208; K=8 38 + 136 = 174;
+K=4 35 + 111 = 152, so break-even is 2.2, 1.9 and 1.6 tokens per round.
+
+Decode tok/s on Vulkan, 64-token arms, 45 s idle between, interleaved (plain, K=8, K=15 rotated), 3 repeats, start temperatures 93 to 99 C (range over repeats;
+`.docs/dflash_vk_k_bench.sh`):
+
+| prompt | plain | K=8 | K=15 |
+|---|---|---|---|
+| 1 | 10.4-12.1 | 37.7-40.1 | 39.1-40.5 |
+| 2 | 11.2-11.7 | 17.6-18.2 | 12.4-16.8 |
+| 3 | 11.1-11.5 | 30.8-32.9 | 28.3-30.8 |
+| 4 | 10.8-11.0 | 7.5-9.7 | 8.9-9.1 |
+
+256 tokens (one arm, prompt 1; prompt 2 ends at 59 tokens): plain 11.9, K=8 43.5, K=15 42.9 tok/s. K=8 wins or ties on prompts 1 to 3; prompt 4 (a 20-token reply with
+1.4 tokens per round) loses at every K and is the gate's job. Generated text equals plain greedy on every one of the 42 arms (whitespace-insensitive: the trace
+lines split the console text).
+
+Gate on (adaptive default, default K=8, `.docs/dflash_vk_gate_bench.sh`, same method, 2 to 3 repeats): prompt 1 2.7x plain, prompt 2 1.2-1.3x, prompt 3 2.0x,
+prompt 4 0.8x before the faster close below. A block drafter keeps its context while paused, so its close is reversible: it is decided on the rounds that actually
+ran (at least 3 rounds, a window of at least 2 counted rounds slower than plain by 4%), a fresh close is confirmed or withdrawn against two plain rounds measured
+now (heat moves the plain reference), and a probe reopens it. The floor on a 20-token reply the drafter loses is the first-use round (about 70 ms over plain, pipeline
+creation for the new row count) plus the rounds before the close.
 
 Real-model figures (Muse-Glimmer-1.5-30B-INT4-Q4_K + the 1.9 GB DFlash2 Q4_K drafter, Strix CPU, greedy, 64-token arms capped by the model's own end of turn,
 `DOTLLM_MTP_ADAPTIVE=0`, K=15; `.docs/dflash_cpu_bench.sh`, 100 s idle between arms, CPU load 5-16% at each start, start temperature 78-98 C so
