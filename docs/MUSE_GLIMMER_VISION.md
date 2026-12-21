@@ -82,7 +82,7 @@ No CLS token, no LayerScale, no q/k norm. `mm.2` is HF's `vision_projection` (it
   `embed_inject_f16_f32.comp` writes them over the token rows after the gather and the `embed_tokens` LoRA delta, before the embedding RMS norm. The class hosts every dense architecture, so
   `EnsureImagesSupported` refuses all but Muse Glimmer by name.
 - **Vulkan vision encoder (#2447)**: `VulkanMuseGlimmerVisionEncoder.cs` + `gvit_*` shaders. The Vulkan host provides it (`IImageEncoderProvider`), so `--image` / `image_url` on `--device vulkan`
-  encode on the GPU; a device without 16-bit storage or subgroup arithmetic, or a load failure, falls back to the CPU encoder with a logged line, and `DOTLLM_VISION_DEVICE=cpu` forces the
+  encode on the GPU; a device without 16-bit storage or subgroup arithmetic falls back to the CPU encoder with a logged line, and `DOTLLM_VISION_DEVICE=cpu` forces the
   CPU one. Same graph as the CPU encoder; fusions: patch GEMM + position resampling + window permutation in one kernel, bias / erf GELU / 2D RoPE / residual add in the GEMM epilogues,
   post-LN + un-permutation + pixel shuffle in one store; attention runs per window segment (flash-style, no score or mask matrix). Cooperative-matrix GEMM (128 x 128 tile) on 64-lane devices,
   a scalar 64 x 64 tile elsewhere and in the BF16 arm. Vision LoRA applies at every site (patch, q/k/v/o, fc1/fc2, the three projector matrices) through the shared `VulkanVisionLora`.
