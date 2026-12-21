@@ -47,6 +47,13 @@ public static class Inkling2DSparkResolver
     /// <exception cref="NotSupportedException">An explicit path was given for a model that cannot take it, or the file is not an Inkling 2 DSpark drafter.</exception>
     public static string? TryAttach(IModel model, string modelPath, string? explicitPath = null)
     {
+        // A backend that cannot host the drafter yet (CUDA, #2177) refuses BY NAME: an explicit path is fatal, an auto-detected sibling is logged and ignored.
+        if (model is IInkling2DrafterRefusal refusal)
+        {
+            if (explicitPath is not null) throw new NotSupportedException($"--dspark: {refusal.DrafterRefusalMessage}");
+            if (AutoAttachEnabled && Find(modelPath) is { } sibling) Console.Error.WriteLine($"[dotLLM] DSpark drafter '{sibling}' found beside the model but not attached: {refusal.DrafterRefusalMessage}");
+            return null;
+        }
         if (model is not IInkling2DSparkHost target || target.HasDFlashDrafter)
         {
             if (explicitPath is not null) throw new NotSupportedException($"--dspark: {model.GetType().Name} cannot take an Inkling 2 DSpark drafter.");
