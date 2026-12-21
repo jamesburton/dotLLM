@@ -142,6 +142,7 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
         if (md.GetUInt32("clip.vision.patch_size") != P || md.GetUInt32("clip.vision.spatial_merge_size") != MuseGlimmerImagePreprocessor.Merge)
             throw new NotSupportedException("muse-glimmer mmproj with a patch size / merge other than 14 / 2 is not supported");
         if (!device.HasSubgroupArithmetic) throw new NotSupportedException("the Muse Glimmer Vulkan vision kernels need subgroup arithmetic");
+        if (!device.HasClusteredSubgroupOps) throw new NotSupportedException("the Muse Glimmer Vulkan attention kernel needs clustered subgroup operations");
         if (!device.NumericFeatures.StorageBuffer16BitAccess) throw new NotSupportedException("the Muse Glimmer Vulkan vision kernels need storageBuffer16BitAccess");
 
         _device = device; _gguf = gguf; _spvDir = spvDir; _maxTokens = maxTokens;
@@ -558,7 +559,7 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
             foreach (var (start, len) in (SkipStages & Stages.Attention) != 0 ? [] : global ? all : segments)
                 for (int q0 = 0; q0 < len; q0 += 2048)
                 {
-                    Run(attn, [(uint)start, (uint)len, (uint)q0], (uint)((Math.Min(2048, len - q0) + 15) / 16), Heads, 1, barrier, _q, _k, _v, _att);
+                    Run(attn, [(uint)start, (uint)len, (uint)q0], (uint)((Math.Min(2048, len - q0) + 63) / 64), Heads, 1, barrier, _q, _k, _v, _att);
                     barrier = false;                                                         // segments and query chunks write disjoint rows
                     if (len > 4096) { Flush(); barrier = true; }
                 }

@@ -346,7 +346,7 @@ public sealed class MuseGlimmerVulkanVitKernelTests : IDisposable
         Assert.True(Worst("rope", want, Down(by, n * E, true)) < 1.5e-3);
     }
 
-    /// <summary>Two segments of one sequence, neither a multiple of the 24-key tile or the 16-query group, the second in two query chunks. Rows outside the segments must stay untouched.</summary>
+    /// <summary>Two segments of one sequence, neither a multiple of the 64-key tile, the 16-key softmax chunk or the 64-query group, the second in two query chunks. Rows outside the segments must stay untouched.</summary>
     [SkippableTheory]
     [InlineData(true)]
     [InlineData(false)]
@@ -376,9 +376,9 @@ public sealed class MuseGlimmerVulkanVitKernelTests : IDisposable
             });
         var (bq, bk, bv, bo) = (Up(qb), Up(kb), Up(vb), Up(ob));
         string name = "gvit_attn" + (f16 ? "_f16act" : "");
-        Dispatch(name, [], [0, 53, 0], 4, 16, 1, bq, bk, bv, bo);
-        Dispatch(name, [], [53, 70, 0], 3, 16, 1, bq, bk, bv, bo);    // queries 0..47
-        Dispatch(name, [], [53, 70, 48], 2, 16, 1, bq, bk, bv, bo);   // queries 48..69
+        Dispatch(name, [], [0, 53, 0], 1, 16, 1, bq, bk, bv, bo);
+        Dispatch(name, [], [53, 70, 0], 1, 16, 1, bq, bk, bv, bo);    // queries 0..63
+        Dispatch(name, [], [53, 70, 64], 1, 16, 1, bq, bk, bv, bo);   // queries 64..69 (a second submit's chunk, as a long segment is split)
         Assert.True(Worst("attention", want, Down(bo, n * E, f16)) < (f16 ? 1e-3 : 6e-3));
     }
 }
