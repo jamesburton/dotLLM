@@ -1,5 +1,6 @@
 // Muse Glimmer 1.5 vision tower (issue #2447): y = (x - mean) / sqrt(var + eps) * gamma + beta per 1536-wide row, 16-bit activations in / out, F32 two-pass statistics, one 256-thread
-// workgroup per row.
+// workgroup per row. The residual stream is stored scaled by a power of two (it reaches 2e5, past the F16 range): a scaled input needs eps * scale^2 to give the same result, and
+// outScale scales the output (pre_ln writes the residual stream).
 //   MODE 0: y in the row order of x.
 //   MODE 1: post_ln + un-permute + 2x2 pixel shuffle in one store: row r is the patch perm[r] (raster), part s = ry * 2 + rx of merged token (oy, ox); element c goes to [token][c * 4 + s].
 //   MODE 2 / 3: TEST MUTANTS of MODE 1: concatenate the four patches ([s * 1536 + c]) / skip the normalisation.
@@ -14,7 +15,7 @@ layout(set = 0, binding = 2, std430) readonly buffer BufB { float beta[]; };
 layout(set = 0, binding = 3, std430) writeonly buffer BufY { ACT_T yout[]; };
 layout(set = 0, binding = 4, std430) readonly buffer BufP { uint perm[]; };
 
-layout(push_constant) uniform PushConstants { uint rows; float eps; uint gw; } pc;
+layout(push_constant) uniform PushConstants { uint rows; float eps; uint gw; float outScale; } pc;
 
 void main() {
     uint r = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
@@ -34,7 +35,7 @@ void main() {
     }
     for (uint i = 0u; i < 6u; ++i) {
         uint c = tid + i * 256u;
-        float y = MODE == 3u ? v[i] : (v[i] - mean) * inv * gamma[c] + beta[c];
+        float y = MODE == 3u ? v[i] : ((v[i] - mean) * inv * gamma[c] + beta[c]) * pc.outScale;
         uint o = MODE == 0u ? r * 1536u + c : MODE == 2u ? token * 6144u + part * 1536u + c : token * 6144u + c * 4u + part;
         yout[o] = fToAct(y);
     }

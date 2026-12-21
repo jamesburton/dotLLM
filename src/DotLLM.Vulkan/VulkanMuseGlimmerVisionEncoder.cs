@@ -30,7 +30,10 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
 
     private const int E = 1536, Heads = 16, P = MuseGlimmerImagePreprocessor.PatchSize, PatchIn = 3 * P * P, GridPos = 32, SparseFactor = 4;
     private const uint EpiBias = 0, EpiGelu = 1, EpiResidual = 2, EpiRope = 3, EpiGeluNoBias = 4, EpiF16 = 5;
-    private const float MaxOutputAbs = 60000f;   // the CPU encoder's bound: beyond it the F16 rows are not usable
+    private const float MaxOutputAbs = 60000f;
+    /// <summary>Storage scale of the residual stream: it reaches about 2e5 in the late blocks on every real image (|x| 195,584 on shapes640x480; q, k, v, the attention output and the FFN
+    /// hidden state stay below 7,600), past the F16 maximum. A power of two is exact, so F16 keeps its 11-bit precision with 5x headroom.</summary>
+    internal const float ResScale = 1f / 16;   // the CPU encoder's bound: beyond it the F16 rows are not usable
 
     private readonly VulkanDevice _device;
     private readonly string _spvDir;
@@ -75,6 +78,9 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
     /// <summary>Test seam: named intermediate activations widened to float, under the CPU encoder's checkpoint names (<c>after_sp_perm</c>, <c>pre_ln</c>, <c>layer_out-N</c>, <c>encoder_out</c>,
     /// <c>projected</c>). Forces a submit per checkpoint.</summary>
     internal Action<string, float[], int, int>? Trace { get; set; }
+
+    /// <summary>Test seam: with <see cref="Trace"/>, also the per-block q, k, v, attention output and FFN hidden state (range measurements).</summary>
+    internal bool TraceInternals { get; set; }
 
     /// <summary>Test seam: runs on the downloaded embeddings before the finite check (poisons them to prove the BF16 fallback).</summary>
     internal Action<Span<Half>>? AfterDownload { get; set; }
@@ -328,7 +334,7 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
     {
         bool cm = _coopmat && _act == Inkling2ActFormat.F16;   // the cooperative-matrix tile stages its inputs in F16: the BF16 arm exists for its range, so it takes the F32-staged scalar tile
         int tile = cm ? 128 : 64;
-        Run(Kernel(cm ? "gvit_gemm_cm" : "gvit_gemm", 5, 3, epi, w.Wt), [(uint)w.Out, (uint)w.In, (uint)rows], (uint)((w.Out + tile - 1) / tile), (uint)((rows + tile - 1) / tile), 1, barrier,
+        Run(Kernel(cm ? "gvit_gemm_cm" : "gvit_gemm", 5, 4, epi, w.Wt), [(uint)w.Out, (uint)w.In, (uint)rows, F(ResScale)], (uint)((w.Out + tile - 1) / tile), (uint)((rows + tile - 1) / tile), 1, barrier,
             w.Buf, x, y, bias ?? _dummy, epi == EpiRope ? _rope : _dummy);
     }
 
@@ -342,16 +348,17 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
         bool gelu = epi is EpiGelu or EpiGeluNoBias, f16 = epi == EpiF16;
         var target = f16 ? temp! : y;
         Gemm(w, x, target, rows, epi == EpiResidual ? EpiResidual : EpiBias, bias ?? _lora.ZeroBias(w.Out));
-        _lora.Apply(index, site, 0, x, null, w.In, rows, w.In, 0, 0, 0, target, w.Out, gelu ? 5u : f16 ? 4u : 0u, yh: f16 ? y : null);   // vit_lora_apply: 0 add, 4 add + F16 store, 5 add + erf GELU
+        _lora.Apply(index, site, 0, x, null, w.In, rows, w.In, 0, 0, 0, target, w.Out, gelu ? 5u : f16 ? 4u : 0u, yh: f16 ? y : null, scaleMul: epi == EpiResidual ? ResScale : 1f);   // vit_lora_apply: 0 add, 4 add + F16 store, 5 add + erf GELU
         if (epi == EpiRope) Rope(y, rows, neox: false);
     }
 
     private void Rope(VulkanDevice.Buffer y, int rows, bool neox) => Run(Kernel("gvit_rope", 2, 1, neox ? 1u : 0u), [(uint)rows], 3, (uint)rows, 1, true, y, _rope);
 
-    private void LayerNorm(VulkanDevice.Buffer x, VulkanDevice.Buffer gamma, VulkanDevice.Buffer beta, VulkanDevice.Buffer y, int rows, uint mode = 0, int gw = 0)
-        => Run(Kernel("gvit_layernorm", 5, 3, mode), [(uint)rows, F(_eps), (uint)gw], (uint)rows, 1, 1, true, x, gamma, beta, y, mode == 0 ? _dummy : _perm);
+    /// <summary>LayerNorm; <paramref name="scaledInput"/>: x is the residual stream (stored times <see cref="ResScale"/>), <paramref name="outScale"/> multiplies the output.</summary>
+    private void LayerNorm(VulkanDevice.Buffer x, VulkanDevice.Buffer gamma, VulkanDevice.Buffer beta, VulkanDevice.Buffer y, int rows, bool scaledInput, float outScale = 1f, uint mode = 0, int gw = 0)
+        => Run(Kernel("gvit_layernorm", 5, 4, mode), [(uint)rows, F(scaledInput ? _eps * ResScale * ResScale : _eps), (uint)gw, F(outScale)], (uint)rows, 1, 1, true, x, gamma, beta, y, mode == 0 ? _dummy : _perm);
 
-    private void TraceBuf(string name, VulkanDevice.Buffer b, int rows, int cols, bool half = false)
+    private void TraceBuf(string name, VulkanDevice.Buffer b, int rows, int cols, bool half = false, float scale = 1f)
     {
         if (Trace is null) return;
         Flush();
@@ -361,7 +368,7 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
         var u = MemoryMarshal.Cast<float, ushort>(raw.AsSpan());
         var res = new float[count];
         half |= _act == Inkling2ActFormat.F16;
-        for (int i = 0; i < count; i++) res[i] = half ? (float)BitConverter.UInt16BitsToHalf(u[i]) : BitConverter.UInt32BitsToSingle((uint)u[i] << 16);
+        for (int i = 0; i < count; i++) res[i] = (half ? (float)BitConverter.UInt16BitsToHalf(u[i]) : BitConverter.UInt32BitsToSingle((uint)u[i] << 16)) / scale;
         Trace(name, res, rows, cols);
     }
 
@@ -506,9 +513,9 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
         }
         TraceBuf("after_sp_perm", _x, n, E);
         var x = _x; var xn = _xn;
-        LayerNorm(x, _preLnW, _preLnB, xn, n);
+        LayerNorm(x, _preLnW, _preLnB, xn, n, scaledInput: false, outScale: ResScale);   // from here on x holds the residual stream times ResScale
         (x, xn) = (xn, x);
-        TraceBuf("pre_ln", x, n, E);
+        TraceBuf("pre_ln", x, n, E, scale: ResScale);
 
         // 2. blocks. Submits are cut at about 8,192 rows of block work, and a long attention into 2,048-query chunks, so no submit outlives the GPU watchdog.
         bool neox = Mutant == MuseGlimmerVisionMutant.RopeNeox;
@@ -523,7 +530,7 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
             if (BlockInputOverride?.Invoke(il) is { } injected)
             {
                 var bits = new ushort[n * E];
-                for (int i = 0; i < bits.Length; i++) bits[i] = ToAct(injected[i]);
+                for (int i = 0; i < bits.Length; i++) bits[i] = ToAct(injected[i] * ResScale);
                 _submit.SubmitAndWait();
                 _device.Upload(MemoryMarshal.AsBytes(bits.AsSpan()), x);
                 Begin();
@@ -533,7 +540,7 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
                 : il == _nLayer - 1 || (il + 1) % SparseFactor == 0;
             if (Mutant == MuseGlimmerVisionMutant.NoWindows) global = true;
 
-            LayerNorm(x, b.Ln1W, b.Ln1B, xn, n);
+            LayerNorm(x, b.Ln1W, b.Ln1B, xn, n, scaledInput: true);
             Site(il, VisionLoraSites.AttnQ, b.Q, xn, _q, n, qkEpi, b.QB);
             Site(il, VisionLoraSites.AttnK, b.K, xn, _k, n, qkEpi, b.KB, barrier: false);   // reads xn, writes its own buffer: no hazard with its siblings
             Site(il, VisionLoraSites.AttnV, b.V, xn, _v, n, EpiBias, b.VB, barrier: false);
@@ -547,16 +554,20 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
                     if (len > 4096) { Flush(); barrier = true; }
                 }
             Site(il, VisionLoraSites.AttnOut, b.O, _att, x, n, EpiResidual, b.OB);
-            LayerNorm(x, b.Ln2W, b.Ln2B, xn, n);
+            LayerNorm(x, b.Ln2W, b.Ln2B, xn, n, scaledInput: true);
             Site(il, VisionLoraSites.FfnUp, b.Up, xn, _hid, n, EpiGelu, b.UpB);
             Site(il, VisionLoraSites.FfnDown, b.Down, _hid, x, n, EpiResidual, b.DownB);
-            if (Trace is not null) TraceBuf($"layer_out-{il}", x, n, E);
+            if (Trace is not null && TraceInternals)
+            {
+                TraceBuf($"q-{il}", _q, n, E); TraceBuf($"k-{il}", _k, n, E); TraceBuf($"v-{il}", _v, n, E); TraceBuf($"att-{il}", _att, n, E); TraceBuf($"ffn_hid-{il}", _hid, n, _ff);
+            }
+            if (Trace is not null) TraceBuf($"layer_out-{il}", x, n, E, scale: ResScale);
             else if ((pending += n) >= 8192) { Flush(); pending = 0; }
         }
 
         // 3. post-LN + un-permute + pixel shuffle -> merged rows [nm][6144] (the bytes of n rows), then the projector
         uint shuffle = Mutant switch { MuseGlimmerVisionMutant.ShuffleConcat => 2u, MuseGlimmerVisionMutant.NoPostLn => 3u, _ => 1u };
-        LayerNorm(x, _postLnW, _postLnB, _q, n, shuffle, gw);
+        LayerNorm(x, _postLnW, _postLnB, _q, n, scaledInput: true, mode: shuffle, gw: gw);
         TraceBuf("encoder_out", _q, nm, 4 * E);
         Site(0, VisionLoraSites.Mm0, _mm0, _q, _hid, nm, EpiGeluNoBias);
         Site(0, VisionLoraSites.Mm1, _mm1, _hid, _k, nm, Mutant == MuseGlimmerVisionMutant.MissingSecondGelu ? EpiF16 : EpiGeluNoBias, temp: _v);

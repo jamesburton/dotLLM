@@ -15,6 +15,7 @@ namespace DotLLM.Tests.Unit.Vulkan;
 public sealed class MuseGlimmerVulkanVitKernelTests : IDisposable
 {
     private const int E = 1536;
+    private const float Rs = VulkanMuseGlimmerVisionEncoder.ResScale;
     private readonly ITestOutputHelper _out;
     private readonly Random _rnd = new(2447);
     private readonly List<IDisposable> _own = [];
@@ -205,7 +206,7 @@ public sealed class MuseGlimmerVulkanVitKernelTests : IDisposable
                         for (int o = 0; o < m; o++)
                         {
                             double a = acc[i * m + o], ab = a + bias[o];
-                            want[i * m + o] = epi switch { 0 or 3 => ab, 1 => Gelu(ab), 2 => y0[i * m + o] + ab, 4 => Gelu(a), _ => a };
+                            want[i * m + o] = epi switch { 0 or 3 => ab, 1 => Gelu(ab), 2 => y0[i * m + o] + Rs * ab, 4 => Gelu(a), _ => a };   // EPI 2: the residual stream is stored scaled
                             tanh[i * m + o] = GeluTanh(epi == 1 ? ab : a);
                         }
                     if (epi == 3)
@@ -218,7 +219,7 @@ public sealed class MuseGlimmerVulkanVitKernelTests : IDisposable
                                 want[i * m + o] = p * c - q * s; want[i * m + o + 1] = p * s + q * c;
                             }
                     var by = Up(y0b);
-                    Dispatch((coopmat ? "gvit_gemm_cm" : "gvit_gemm") + (f16 ? "_f16act" : ""), [epi, (uint)wt], [(uint)m, K, (uint)t], (uint)((m + tile - 1) / tile), (uint)((t + tile - 1) / tile), 1, bw, bx, by, bb, br);
+                    Dispatch((coopmat ? "gvit_gemm_cm" : "gvit_gemm") + (f16 ? "_f16act" : ""), [epi, (uint)wt], [(uint)m, K, (uint)t, F(Rs)], (uint)((m + tile - 1) / tile), (uint)((t + tile - 1) / tile), 1, bw, bx, by, bb, br);
                     var got = Down(by, t * m, f16 || epi == 5);
                     double tol = f16 || epi == 5 ? 2e-3 : 6e-3;
                     double e = Worst($"M {m} T {t} wt {wt} epi {epi}", want, got);
@@ -247,8 +248,9 @@ public sealed class MuseGlimmerVulkanVitKernelTests : IDisposable
     public void LayerNorm_AndShuffle_MatchDoubleReference(bool f16)
     {
         const int gw = 36, gh = 34, rows = gw * gh;
-        const float eps = 1e-5f;
-        var xb = RandomAct(rows * E, 4f, f16); var x = Widen(xb, f16);
+        const float eps = 30f, OutScale = 0.5f;   // eps comparable to the variance (amplitude 64 after unscaling), so an unscaled eps would show
+        var xb = RandomAct(rows * E, 4f, f16);                                        // stored: the residual stream times Rs
+        var x = Widen(xb, f16).Select(v => v / Rs).ToArray();
         var g = Random(E, 0.5f, 1f); var b = Random(E, 0.3f);
         var perm = new int[rows]; var inv = new int[rows];
         var segs = new List<(int, int)>();
@@ -263,7 +265,7 @@ public sealed class MuseGlimmerVulkanVitKernelTests : IDisposable
             for (int c = 0; c < E; c++)
             {
                 double y = (x[r * E + c] - mean) / Math.Sqrt(var_ + eps) * g[c] + b[c];
-                plain[r * E + c] = y;
+                plain[r * E + c] = y * OutScale;
                 shuffled[token * 4 * E + c * 4 + part] = y;
             }
         }
@@ -272,7 +274,7 @@ public sealed class MuseGlimmerVulkanVitKernelTests : IDisposable
         foreach (uint mode in new uint[] { 0, 1 })
         {
             var by = Up(new ushort[rows * E]);
-            Dispatch(name, [mode], [rows, F(eps), gw], rows, 1, 1, bx, bg, bb, by, bp);
+            Dispatch(name, [mode], [rows, F(eps * Rs * Rs), gw, F(mode == 0 ? OutScale : 1f)], rows, 1, 1, bx, bg, bb, by, bp);
             Assert.True(Worst($"mode {mode}", mode == 0 ? plain : shuffled, Down(by, rows * E, f16)) < (f16 ? 1e-3 : 5e-3));
         }
     }

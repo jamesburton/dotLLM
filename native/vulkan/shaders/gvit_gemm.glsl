@@ -1,7 +1,7 @@
 // Muse Glimmer 1.5 vision tower (issue #2447): Y[t, m] = epi( sum_k W[m, k] * X[t, k] ), W read IN PLACE in its GGUF format (decoded inside the tile load, never expanded in
 // global memory), X and Y in the 16-bit activation format (F16 by default, BF16 in the overflow fallback), F32 accumulation, one rounding on the store.
 //   WT 0: Q8_0 (34-byte blocks)     1: Q4_1 (20-byte blocks)     2: BF16 rows
-//   EPI 0: bias      1: gelu_erf(bias + acc)      2: Y += bias + acc (residual stream, in place)      3: bias, then the 2D RoPE of adjacent pairs (head 96, table [t][96] F16:
+//   EPI 0: bias      1: gelu_erf(bias + acc)      2: Y += rs * (bias + acc) (residual stream, in place, stored scaled by rs)      3: bias, then the 2D RoPE of adjacent pairs (head 96, table [t][96] F16:
 //       cos_w[24] sin_w[24] cos_h[24] sin_h[24])      4: gelu_erf(acc)      5: acc, stored as F16 in every arm (the image embeddings)
 // K is a multiple of 32 (1536, 4096, 6144, 8960). Two arms with the same bindings and push constants:
 //   COOPMAT: the 128 x 128 blocked cooperative-matrix tile of gemm_coopmat_blocked_main.glsl (4 subgroups of 64 lanes; the host gates on that width), F16 operands, F32 accumulator;
@@ -18,7 +18,7 @@ layout(set = 0, binding = 2, std430) buffer BufY { uint16_t yout[]; };
 layout(set = 0, binding = 3, std430) readonly buffer BufB { float bias[]; };
 layout(set = 0, binding = 4, std430) readonly buffer BufR { uint16_t rope[]; };
 
-layout(push_constant) uniform PushConstants { uint M; uint K; uint T; } pc;
+layout(push_constant) uniform PushConstants { uint M; uint K; uint T; float rs; } pc;   // rs: EPI 2 only, the residual stream's storage scale
 
 float erfF(float x) {
     float ax = abs(x);
@@ -44,7 +44,7 @@ void emitPair(uint t, uint m, float a0, float a1) {
     if (EPI <= 3u) { a0 += bias[m]; a1 += bias[m + 1u]; }
     uint o = t * pc.M + m;
     if (EPI == 1u || EPI == 4u) { a0 = geluF(a0); a1 = geluF(a1); }
-    else if (EPI == 2u) { a0 += actToF(yout[o]); a1 += actToF(yout[o + 1u]); }
+    else if (EPI == 2u) { a0 = fma(a0, pc.rs, actToF(yout[o])); a1 = fma(a1, pc.rs, actToF(yout[o + 1u])); }
     else if (EPI == 3u) {
         uint dd = m % 96u, half_ = dd / 48u;
         uint base = t * 96u + half_ * 48u + (dd - half_ * 48u) / 2u;

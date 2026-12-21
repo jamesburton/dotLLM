@@ -160,6 +160,26 @@ public sealed class MuseGlimmerVulkanVisionEncoderTests : IDisposable
         Assert.True(rel < 0.5, $"projected relL2 {rel:E2}");   // the CPU encoder's own gate at this checkpoint
     }
 
+    /// <summary>Report: the largest |value| of every stored activation, per block, in the BF16 arm (which buffers would overflow F16).</summary>
+    [SkippableFact]
+    public void Report_ActivationRanges()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_VISION_ACT") == "bf16", "set DOTLLM_VISION_ACT=bf16");
+        var o = GlimmerVisionFixtures.LoadOracle("shapes640x480");
+        using var enc = Load();
+        var max = new SortedDictionary<string, (float Max, int Layer)>();
+        enc.TraceInternals = true;
+        enc.Trace = (name, d, _, _) =>
+        {
+            int dash = name.LastIndexOf('-');
+            string kind = dash > 0 ? name[..dash] : name;
+            float m = d.Max(MathF.Abs);
+            if (!max.TryGetValue(kind, out var cur) || m > cur.Max) max[kind] = (m, dash > 0 ? int.Parse(name[(dash + 1)..]) : -1);
+        };
+        enc.Encode(o.Image).Dispose();
+        foreach (var (k, v) in max) _out.WriteLine($"{k}: max |value| {v.Max} (block {v.Layer})");
+    }
+
     /// <summary>A non-finite F16 result is recomputed in BF16, and the rows equal the BF16 tower's.</summary>
     [SkippableFact]
     public void NonFiniteF16Result_IsRecomputedInBf16()
