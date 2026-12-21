@@ -24,6 +24,7 @@ public sealed unsafe class NemotronHDoraPrecisionRealModelTests
     {
         string? path = Environment.GetEnvironmentVariable("DOTLLM_NEMOTRON_H_GGUF");
         Skip.If(string.IsNullOrWhiteSpace(path) || !File.Exists(path), "Set DOTLLM_NEMOTRON_H_GGUF to a nemotron_h GGUF.");
+        TestModelSizeCap.SkipIfOver(path);   // #2450
         using var gguf = CheckpointGuard.LoadOrSkip(path!, "Nemotron-H GGUF", () => GgufFile.Open(path!));
         var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
         var tok = GgufBpeTokenizerFactory.Load(gguf.Metadata);
@@ -105,6 +106,7 @@ public sealed unsafe class NemotronHDoraPrecisionRealModelTests
     {
         string? path = Environment.GetEnvironmentVariable("DOTLLM_NEMOTRON_H_GGUF");
         Skip.If(string.IsNullOrWhiteSpace(path) || !File.Exists(path), "Set DOTLLM_NEMOTRON_H_GGUF to a nemotron_h GGUF.");
+        TestModelSizeCap.SkipIfOver(path);   // #2450
         using var gguf = CheckpointGuard.LoadOrSkip(path!, "Nemotron-H GGUF", () => GgufFile.Open(path!));
         var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
         using var model = NemotronHTransformerModel.LoadFromGguf(gguf, config, DotLLM.Core.Configuration.ThreadingConfig.Auto);
