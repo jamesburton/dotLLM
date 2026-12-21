@@ -55,14 +55,23 @@ public sealed class TextGeneratorBlockDrafterGateTests : IDisposable
         return new TextGenerator(plain, new Tok(), mtpEnabled: false).Generate("p", new InferenceOptions { MaxTokens = MaxTokens, Temperature = 0f }).Text;
     }
 
-    private static InferenceResponse Run(Func<int, bool> goodAt, bool keepsContext, Func<int, double>? heatAt = null)
+    private static InferenceResponse Run(Func<int, bool> goodAt, bool keepsContext, Func<int, double>? heatAt = null, int maxTokens = MaxTokens)
     {
         t_heat = 0;
         using var model = NewModel(goodAt, keepsContext, heatAt: heatAt);
         var gen = new TextGenerator(model, new Tok(), mtpEnabled: true, mtpAdaptive: true, speculativeCandidates: 3,
             hybridDrafts: new DotLLM.Engine.Speculation.HybridDraftOptions(Forced: false, Suffix: false));   // the suffix source would draft the cyclic text by itself
         gen.MtpGate!.RecordSegment(usedMtp: false, decodeTokens: 40, decodeMs: 40 * 20.0);   // plain reference: 20 ms / token
-        return gen.Generate("p", new InferenceOptions { MaxTokens = MaxTokens, Temperature = 0f });
+        return gen.Generate("p", new InferenceOptions { MaxTokens = maxTokens, Temperature = 0f });
+    }
+
+    [Fact]
+    public void ShortRequest_ALosingDrafter_IsPausedAfterThreeRounds()
+    {
+        // A 12-token reply the drafter loses (the French translation of #2430: 1.4 tokens a round, 0.7x plain): the trial may not outlast three rounds of K=3 (nine drafts).
+        // With the one-way rule's five rounds it drafted 15 tokens.
+        var resp = Run(_ => false, keepsContext: true, maxTokens: 12);
+        Assert.True(resp.Timings.SpeculativeDraftTokens <= 12, $"the loser drafted {resp.Timings.SpeculativeDraftTokens} tokens: the pause came too late");
     }
 
     [Fact]

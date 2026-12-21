@@ -377,7 +377,10 @@ public sealed class MtpRoundController
     public const int ProbeRounds = 2;
 
     /// <summary>Rounds a reopened gate runs before the close rule is consulted again (hysteresis: the persistent model lags the probe).</summary>
-    public const int MinOpenRounds = 4;
+    public const int MinOpenRounds = 3;
+
+    /// <summary>Rounds a context-keeping (block) drafter runs before its close may be decided.</summary>
+    public const int BlockDrafterMinRoundsForClose = 3;
 
     private bool _closed, _probing, _probeEvalPending, _everClosed;
     private int _closedRounds, _probeLeft, _probeInterval = ProbeIntervalInitial, _openRounds;
@@ -566,9 +569,12 @@ public sealed class MtpRoundController
     public bool ShouldFallBack(double plainMsPerToken)
     {
         if (plainMsPerToken <= 0) plainMsPerToken = CalibratedPlainMsPerToken;
-        if (plainMsPerToken <= 0 || _roundsThisRequest < MinRoundsForFallback) return false;
+        // A drafter that keeps its context while paused can be resumed for the price of two plain rounds, so its close is reversible and may rest on less evidence:
+        // three rounds and half the optimism, where a one-way fall-back needs five (#2430: a 20-token reply that the drafter loses cannot afford a long trial).
+        int minRounds = KeepsContextWhenClosed ? BlockDrafterMinRoundsForClose : MinRoundsForFallback;
+        if (plainMsPerToken <= 0 || _roundsThisRequest < minRounds) return false;
         // Optimism only while the window is still filling; afterwards point estimate AND window (see FallbackConfidenceZ).
-        var (_, perTok) = _model.OptimisticBestK(_configuredK, _window.Count >= FallbackWindowRounds ? 0 : FallbackZ);
+        var (_, perTok) = _model.OptimisticBestK(_configuredK, _window.Count >= FallbackWindowRounds ? 0 : (KeepsContextWhenClosed ? 0.5 * FallbackZ : FallbackZ));
         if (!(perTok > 0 && perTok > plainMsPerToken * (1.0 + FallbackMargin))) return false;
         // Second opinion from what this request actually measured over its last rounds: after 140 good rounds (45 ms/token against 54 plain) one
         // stalled stretch skewed the model to 71 ms/token and dropped a winning run (#2095). FallbackZ 0 keeps the old, model-only rule.
