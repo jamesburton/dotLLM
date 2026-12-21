@@ -81,7 +81,7 @@ internal sealed unsafe class ModelSiteLoraKit : IDisposable
     /// The DoRA-merged embedding table, in double and independent of any hook or <see cref="ModelSiteDora"/> code: <c>g[h] * (W[t,h] + dW[t,h])</c> with <c>g[h] = m[h] / sqrt(sum_t (W[t,h] + dW[t,h])^2)</c>
     /// (peft's embedding norm runs over the VOCAB axis). <see cref="EmbDelta"/> already carries the scale.
     /// </summary>
-    public float[] DoraMergeEmbedding(float[] table, int vocab, int hidden)
+    public float[] DoraMergeEmbedding(float[] table, int vocab, int hidden, bool halfG = false)
     {
         var o = new float[table.Length];
         for (int h = 0; h < hidden; h++)
@@ -89,13 +89,14 @@ internal sealed unsafe class ModelSiteLoraKit : IDisposable
             double ss = 0;
             for (int t = 0; t < vocab; t++) { double w = (double)table[t * hidden + h] + EmbDelta![t * hidden + h]; ss += w * w; }
             double g = ((float*)EmbMagnitude)[h] / Math.Sqrt(ss);
+            if (halfG) g = (double)(Half)(float)g;   // the F16 g a host stores
             for (int t = 0; t < vocab; t++) o[t * hidden + h] = (float)(g * ((double)table[t * hidden + h] + EmbDelta![t * hidden + h]));
         }
         return o;
     }
 
     /// <summary>The DoRA-merged LM-head weight (double, independent): row v scaled by <c>m[v] / ||W[v,:] + dW[v,:]||</c> (norm over the hidden axis).</summary>
-    public float[] DoraMergeHead(float[] weight, int vocab, int hidden)
+    public float[] DoraMergeHead(float[] weight, int vocab, int hidden, bool halfG = false)
     {
         var o = new float[weight.Length];
         for (int v = 0; v < vocab; v++)
@@ -103,6 +104,7 @@ internal sealed unsafe class ModelSiteLoraKit : IDisposable
             double ss = 0;
             for (int i = 0; i < hidden; i++) { double w = (double)weight[v * hidden + i] + HeadDelta![v * hidden + i]; ss += w * w; }
             double g = ((float*)HeadMagnitude)[v] / Math.Sqrt(ss);
+            if (halfG) g = (double)(Half)(float)g;
             for (int i = 0; i < hidden; i++) o[v * hidden + i] = (float)(g * ((double)weight[v * hidden + i] + HeadDelta![v * hidden + i]));
         }
         return o;
