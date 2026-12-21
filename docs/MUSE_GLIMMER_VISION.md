@@ -86,6 +86,15 @@ No CLS token, no LayerScale, no q/k norm. `mm.2` is HF's `vision_projection` (it
   CPU one. Same graph as the CPU encoder; fusions: patch GEMM + position resampling + window permutation in one kernel, bias / erf GELU / 2D RoPE / residual add in the GEMM epilogues,
   post-LN + un-permutation + pixel shuffle in one store; attention runs per window segment (flash-style, no score or mask matrix). Cooperative-matrix GEMM (128 x 128 tile) on 64-lane devices,
   a scalar 64 x 64 tile elsewhere and in the BF16 arm. Vision LoRA applies at every site (patch, q/k/v/o, fc1/fc2, the three projector matrices) through the shared `VulkanVisionLora`.
+  Attention: one workgroup = 64 queries of one head, four lanes per query (24 dims each, joined by a clustered subgroup add), K/V tiles of 64 keys kept 16-bit in shared memory.
+- **Vulkan validation (Strix Halo, gfx1151)**: every kernel against a double reference (`MuseGlimmerVulkanVitKernelTests`; the erf GELU by mean signed error, since erf and tanh differ by less
+  than one F16 step). Per block on llama.cpp's recorded input, against the CPU encoder with exact GEMM inputs (`ExactActivations`): 2e-4..6e-4 for patch, pre_ln and all 50 blocks (gate
+  1e-3), 1.3e-3..1.7e-3 at encoder_out / projected (gate 2e-3: the post-LN mean carries the F16 rounding of the 2e5 channel). The exact arm is the reference because llama.cpp and the
+  shipping CPU encoder quantise GEMM inputs to 8 bits: they agree to 2.2e-4 per block, the exact arm and the Vulkan tower sit 5.5e-3..6.7e-3 from llama.cpp. Text side (Vulkan host, llama.cpp
+  oracle): KL 1.1e-7 / 8.4e-7 / 6.4e-6 with 0 / 0 / 2 of 40 greedy mismatches (shapes, text, bands); bands is past 5e-6 for the exact-arithmetic CPU arm too (7.6e-6), so beyond 5e-6 the gate
+  is 1.5x that arm. Encode time (two interleaved pairs, same session): 187-228 / 402-434 / 466-512 / 684-740 ms (gradient, bands, shapes, text) against llama.cpp Vulkan 178-196 /
+  383-420 / 473-513 / 702-774 ms and the CPU encoder 2.0-2.4 / 5.3-6.0 / 6.3-7.6 / 10.5-12.6 s. Device memory: 1,579 MiB weights (imported in place) + 90 MiB scratch; llama.cpp 1,587 MiB +
+  a 262 MiB compute buffer.
 
 ## Memory and precision (CLAUDE.md rules)
 
