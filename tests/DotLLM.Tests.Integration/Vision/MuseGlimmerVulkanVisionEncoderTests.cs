@@ -346,6 +346,7 @@ public sealed class MuseGlimmerVulkanVisionEncoderTests : IDisposable
             vk.Encode(o.Image).Dispose();
             _out.WriteLine($"{o.Name} ({o.ImageTokens} tokens): Vulkan {R(times[o.Name].Vk)}, of it GPU {R(times[o.Name].Gpu)}; CPU {R(times[o.Name].Cpu)}; Vulkan scratch {vk.LastPeakScratchBytes / 1048576.0:F1} MiB");
         }
-        _out.WriteLine($"Vulkan weights {vk.WeightBytes / 1048576.0:F1} MiB; cooperative matrix {vk.UsesCooperativeMatrix}");
+        _out.WriteLine($"Vulkan weights {vk.WeightBytes / 1048576.0:F1} MiB (without a host copy {vk.ImportedWeightBytes / 1048576.0:F1} MiB, staged {vk.StagedWeightBytes / 1048576.0:F1} MiB); "
+            + $"cooperative matrix {vk.UsesCooperativeMatrix}");
     }
 }

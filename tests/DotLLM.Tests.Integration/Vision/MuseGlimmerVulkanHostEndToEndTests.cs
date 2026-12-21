@@ -152,6 +152,20 @@ public sealed class MuseGlimmerVulkanHostEndToEndTests : IClassFixture<GlimmerVu
         Run(o, exact, 512, "exact-activation CPU encoder");
     }
 
+    /// <summary>The text gate above can fail: a tower mutant the per-block gate also kills (RoPE axes swapped) must fail it on the image whose gate is relative.</summary>
+    [SkippableFact]
+    public void VulkanEncoder_TextGate_FailsWithATowerMutant()
+    {
+        var o = MuseGlimmerVisionEndToEndTests.Load("bands350x700", "bands350x700");
+        using var vk = VulkanMuseGlimmerVisionEncoder.Load(_fx.Model().Device, GlimmerVisionFixtures.ResolveMmproj(), BonsaiVulkanVisionKernelTests.ResolveSpvDir());
+        vk.PosembZeroPadding = false;
+        vk.Mutant = DotLLM.Models.Vision.MuseGlimmerVisionMutant.RopeAxesSwapped;
+        using var emb = vk.Encode(o.Image);
+        var r = Run(o, emb, 512, "Vulkan encoder, RopeAxesSwapped");
+        bool passes = r is { SameTop: true, Mismatch: <= 3 } && r.Kl < 1.5 * 7.61e-6;   // the widest the gate above ever accepts on this image (the exact arm measured 7.61e-6)
+        Assert.False(passes, $"mutant passed the text gate: KL {r.Kl:E2}, top1 {r.SameTop}, mismatches {r.Mismatch}");
+    }
+
     /// <summary>Wrong injections on the real model.</summary>
     [SkippableTheory]
     [InlineData("NoInject")]

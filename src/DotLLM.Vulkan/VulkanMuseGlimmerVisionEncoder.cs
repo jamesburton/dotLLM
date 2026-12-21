@@ -112,6 +112,12 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
     /// <summary>Weight bytes on the device (imported matrices count their size in the file).</summary>
     public long WeightBytes { get; private set; }
 
+    /// <summary>Weight bytes that reached the device without a host copy (host-page import or DirectStorage, <see cref="VulkanWeightImportPolicy"/>), and bytes it staged through host memory.</summary>
+    public long ImportedWeightBytes { get; private set; }
+
+    /// <inheritdoc cref="ImportedWeightBytes"/>
+    public long StagedWeightBytes { get; private set; }
+
     /// <summary>Device bytes held by the resident adapter's factors and scratch (0 without one).</summary>
     public long LoraDeviceBytes => _lora?.DeviceBytes ?? 0;
 
@@ -169,6 +175,7 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
         var t = gguf.TensorsByName;
 
         _submit = device.CreateSubmitContext();
+        long imported0 = VulkanWeightImportPolicy.ImportedBytes + VulkanWeightImportPolicy.DirectBytes, staged0 = VulkanWeightImportPolicy.StagedBytes;
         try
         {
             _dummy = Own(device.AllocateDeviceLocal(256));
@@ -230,6 +237,8 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
                 };
             }
             _mm0 = M("mm.0.weight"); _mm1 = M("mm.1.weight"); _mm2 = M("mm.2.weight");
+            ImportedWeightBytes = VulkanWeightImportPolicy.ImportedBytes + VulkanWeightImportPolicy.DirectBytes - imported0;
+            StagedWeightBytes = VulkanWeightImportPolicy.StagedBytes - staged0;
             if (_mm0.In != 4 * E || _mm1.In != _mm0.Out || _mm1.Out > 4 * E || _mm2.In != _mm1.Out || _mm2.Out != _outDim || _outDim > 4 * _ff)
                 throw new InvalidDataException("unexpected muse-glimmer projector geometry");
         }
