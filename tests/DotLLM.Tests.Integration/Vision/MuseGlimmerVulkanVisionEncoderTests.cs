@@ -35,6 +35,13 @@ public sealed class MuseGlimmerVulkanVisionEncoderTests : IDisposable
     // B factors 10x the CPU LoRA test's: at 0.05 the q / k sites of a block move its output by only 4e-4, below what a 1e-3 gate can see.
     private const float LoraAmp = 0.5f;
 
+    /// <summary>
+    /// An adapted site adds the F16 rounding of its factors and of the rank-r intermediate to the block's own 3e-4..6e-4. Measured worst: 1.30e-3 (block 49 k_proj, where the global
+    /// attention is sharpest) and 1.26e-3 (patch_embedding, whose delta is as large as the base output). Every adapter moves its checkpoint by more than twice this gate, and every LoRA
+    /// mutant by more (WrongLayer least, 5.8e-3).
+    /// </summary>
+    private const double LoraGate = 2e-3;
+
     private static double GateOf(string checkpoint) => checkpoint is "encoder_out" or "projected" ? HeadGate : BlockGate;
     private readonly ITestOutputHelper _out;
     private VulkanDevice? _dev;
@@ -241,8 +248,8 @@ public sealed class MuseGlimmerVulkanVisionEncoderTests : IDisposable
                 double gap = GlimmerVisionFixtures.RelL2(got, want), effect = GlimmerVisionFixtures.RelL2(want, baseTrace[cp]);
                 _out.WriteLine($"{s.Module} @ {cp}: Vulkan vs CPU {gap:E2}; adapter effect {effect:E2}");
                 Assert.Equal([VisionLoraSites.TensorName(s.Index, s.Name)], taps);
-                if (!(gap < BlockGate)) failures.Add($"{s.Module}: gap {gap:E2}");
-                if (!(effect > 2 * BlockGate)) failures.Add($"{s.Module}: effect {effect:E2} is too small for this gate");
+                if (!(gap < LoraGate)) failures.Add($"{s.Module}: gap {gap:E2}");
+                if (!(effect > 2 * LoraGate)) failures.Add($"{s.Module}: effect {effect:E2} is too small for this gate");
                 sites++;
             }
             finally { vk.LoraTap = null; Directory.Delete(dir, true); }
@@ -283,7 +290,7 @@ public sealed class MuseGlimmerVulkanVisionEncoderTests : IDisposable
             vk.LoraMutant = mutant;
             double gap = GlimmerVisionFixtures.RelL2(Gpu(vk, img, inputs, adapter)[cp], good);
             _out.WriteLine($"{mutant} at {cp}: {gap:E2}");
-            Assert.True(gap > 2 * BlockGate, $"mutant {mutant} moved {cp} by only {gap:E2}");
+            Assert.True(gap > 2 * LoraGate, $"mutant {mutant} moved {cp} by only {gap:E2}");
         }
         finally { Directory.Delete(dir, true); }
     }
