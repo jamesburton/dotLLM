@@ -28,6 +28,7 @@ public sealed class TokenSuffixAutomaton
     public const int DefaultMaxLinkRefresh = 16;
 
     private readonly int _maxLinkRefresh;
+    private readonly int _breakToken;
 
     private int[] _tokens;
     private int _count;
@@ -51,9 +52,12 @@ public sealed class TokenSuffixAutomaton
     /// <summary>Creates an empty automaton.</summary>
     /// <param name="maxLinkRefresh">Suffix links refreshed per token; <see cref="int.MaxValue"/> makes the match exactly the newest occurrence.</param>
     /// <param name="initialCapacity">Tokens to size for; grows on demand.</param>
-    public TokenSuffixAutomaton(int maxLinkRefresh = DefaultMaxLinkRefresh, int initialCapacity = 1024)
+    /// <param name="breakToken">A token whose id does not say what its row holds (an image placeholder, #2447), or -1. Each occurrence is stored as
+    /// a negative value of its own, so it matches nothing, and a draft ends before it: the id is never proposed.</param>
+    public TokenSuffixAutomaton(int maxLinkRefresh = DefaultMaxLinkRefresh, int initialCapacity = 1024, int breakToken = -1)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(maxLinkRefresh, 1);
+        _breakToken = breakToken;
         _maxLinkRefresh = maxLinkRefresh;
         int cap = Math.Max(initialCapacity, 16);
         _tokens = new int[cap];
@@ -72,7 +76,7 @@ public sealed class TokenSuffixAutomaton
     /// <summary>Index of the last token of that suffix's latest earlier occurrence, or -1.</summary>
     public int MatchEnd => _matchEnd;
 
-    /// <summary>The token history.</summary>
+    /// <summary>The token history; a break token reads as a negative value.</summary>
     public ReadOnlySpan<int> Tokens => _tokens.AsSpan(0, _count);
 
     /// <summary>Drops the whole history.</summary>
@@ -115,6 +119,7 @@ public sealed class TokenSuffixAutomaton
     public void Append(int token)
     {
         int i = _count;
+        if (token == _breakToken) token = ~i;
         if (i == _tokens.Length) Array.Resize(ref _tokens, _tokens.Length * 2);
         _tokens[i] = token;
         _count = i + 1;
@@ -199,7 +204,13 @@ public sealed class TokenSuffixAutomaton
         for (int j = 0; j < drafts.Length; j++)
         {
             int src = _matchEnd + 1 + j;
-            drafts[j] = src <= last ? _tokens[src] : drafts[j - period];
+            int token = src <= last ? _tokens[src] : drafts[j - period];
+            if (token < 0)   // a break row
+            {
+                if (j == 0) matchLength = 0;
+                return j;
+            }
+            drafts[j] = token;
         }
         return drafts.Length;
     }

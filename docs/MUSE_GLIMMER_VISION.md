@@ -75,7 +75,12 @@ No CLS token, no LayerScale, no q/k norm. `mm.2` is HF's `vision_projection` (it
 - **SWA-2048 ring**: image rows are ordinary rows of a causal sequence. A local (SWA) layer sees the previous 2048 positions (`LLAMA_SWA_TYPE_STANDARD`), so in a 4096-token image the
   first rows have left the window of the local layers by its end; the 13 global NoPE layers still see all of them. The default 1024-token cap keeps one image inside one window.
   No special handling beyond the existing ring; a test pushes an image prompt past 2048 positions.
-- Speculation (DFlash-2 / MTP) is not run on an image sequence (the image prefill carries no draft state), as for the other vision models.
+- Speculation on an image request, as for the other vision models: prompt lookup, suffix and forced drafting run. They draft from token text and the target verifies; an image placeholder matches
+  nothing and is never drafted, so a verify forward holds no image row (#2447). MTP / DFlash-2 do not run, because the image prefill carries no draft state. A draft model does not run either: it would
+  see placeholder tokens instead of the image (#2455). The prefix cache is bypassed.
+- **Vulkan text host (#2447)**: `VulkanTransformerModel.Vision.cs`. The chunk's F16 rows go to a host-visible staging buffer (13.3 KB per image row of the chunk, never widened on the host) and
+  `embed_inject_f16_f32.comp` writes them over the token rows after the gather and the `embed_tokens` LoRA delta, before the embedding RMS norm. The class hosts every dense architecture, so
+  `EnsureImagesSupported` refuses all but Muse Glimmer by name. The image encoder is still the CPU one.
 
 ## Memory and precision (CLAUDE.md rules)
 
