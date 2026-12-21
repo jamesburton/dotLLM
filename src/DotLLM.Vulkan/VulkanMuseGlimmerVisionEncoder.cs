@@ -79,6 +79,12 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
     /// <c>projected</c>). Forces a submit per checkpoint.</summary>
     internal Action<string, float[], int, int>? Trace { get; set; }
 
+    /// <summary>Profiling seam: stages left out of the tower (the result is meaningless); the time difference is that stage's cost.</summary>
+    [Flags] internal enum Stages { None = 0, Attention = 1, Qkv = 2, AttnOut = 4, FfnUp = 8, FfnDown = 16, Projector = 32 }
+
+    /// <summary>Profiling seam: see <see cref="Stages"/>.</summary>
+    internal Stages SkipStages { get; set; }
+
     /// <summary>Test seam: with <see cref="Trace"/>, also the per-block q, k, v, attention output and FFN hidden state (range measurements).</summary>
     internal bool TraceInternals { get; set; }
 
@@ -541,22 +547,25 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
             if (Mutant == MuseGlimmerVisionMutant.NoWindows) global = true;
 
             LayerNorm(x, b.Ln1W, b.Ln1B, xn, n, scaledInput: true);
-            Site(il, VisionLoraSites.AttnQ, b.Q, xn, _q, n, qkEpi, b.QB);
-            Site(il, VisionLoraSites.AttnK, b.K, xn, _k, n, qkEpi, b.KB, barrier: false);   // reads xn, writes its own buffer: no hazard with its siblings
-            Site(il, VisionLoraSites.AttnV, b.V, xn, _v, n, EpiBias, b.VB, barrier: false);
+            if ((SkipStages & Stages.Qkv) == 0)
+            {
+                Site(il, VisionLoraSites.AttnQ, b.Q, xn, _q, n, qkEpi, b.QB);
+                Site(il, VisionLoraSites.AttnK, b.K, xn, _k, n, qkEpi, b.KB, barrier: false);   // reads xn, writes its own buffer: no hazard with its siblings
+                Site(il, VisionLoraSites.AttnV, b.V, xn, _v, n, EpiBias, b.VB, barrier: false);
+            }
             if (neox) { Rope(_q, n, true); Rope(_k, n, true); }
             bool barrier = true;
-            foreach (var (start, len) in global ? all : segments)
+            foreach (var (start, len) in (SkipStages & Stages.Attention) != 0 ? [] : global ? all : segments)
                 for (int q0 = 0; q0 < len; q0 += 2048)
                 {
                     Run(attn, [(uint)start, (uint)len, (uint)q0], (uint)((Math.Min(2048, len - q0) + 15) / 16), Heads, 1, barrier, _q, _k, _v, _att);
                     barrier = false;                                                         // segments and query chunks write disjoint rows
                     if (len > 4096) { Flush(); barrier = true; }
                 }
-            Site(il, VisionLoraSites.AttnOut, b.O, _att, x, n, EpiResidual, b.OB);
+            if ((SkipStages & Stages.AttnOut) == 0) Site(il, VisionLoraSites.AttnOut, b.O, _att, x, n, EpiResidual, b.OB);
             LayerNorm(x, b.Ln2W, b.Ln2B, xn, n, scaledInput: true);
-            Site(il, VisionLoraSites.FfnUp, b.Up, xn, _hid, n, EpiGelu, b.UpB);
-            Site(il, VisionLoraSites.FfnDown, b.Down, _hid, x, n, EpiResidual, b.DownB);
+            if ((SkipStages & Stages.FfnUp) == 0) Site(il, VisionLoraSites.FfnUp, b.Up, xn, _hid, n, EpiGelu, b.UpB);
+            if ((SkipStages & Stages.FfnDown) == 0) Site(il, VisionLoraSites.FfnDown, b.Down, _hid, x, n, EpiResidual, b.DownB);
             if (Trace is not null && TraceInternals)
             {
                 TraceBuf($"q-{il}", _q, n, E); TraceBuf($"k-{il}", _k, n, E); TraceBuf($"v-{il}", _v, n, E); TraceBuf($"att-{il}", _att, n, E); TraceBuf($"ffn_hid-{il}", _hid, n, _ff);
@@ -569,6 +578,7 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
         uint shuffle = Mutant switch { MuseGlimmerVisionMutant.ShuffleConcat => 2u, MuseGlimmerVisionMutant.NoPostLn => 3u, _ => 1u };
         LayerNorm(x, _postLnW, _postLnB, _q, n, scaledInput: true, mode: shuffle, gw: gw);
         TraceBuf("encoder_out", _q, nm, 4 * E);
+        if ((SkipStages & Stages.Projector) != 0) return;
         Site(0, VisionLoraSites.Mm0, _mm0, _q, _hid, nm, EpiGeluNoBias);
         Site(0, VisionLoraSites.Mm1, _mm1, _hid, _k, nm, Mutant == MuseGlimmerVisionMutant.MissingSecondGelu ? EpiF16 : EpiGeluNoBias, temp: _v);
         Site(0, VisionLoraSites.Mm2, _mm2, _k, _out, nm, EpiF16, temp: _hid);

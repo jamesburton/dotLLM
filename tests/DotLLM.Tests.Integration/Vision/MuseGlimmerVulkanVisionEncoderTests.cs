@@ -200,6 +200,28 @@ public sealed class MuseGlimmerVulkanVisionEncoderTests : IDisposable
         foreach (var (k, v) in max) _out.WriteLine($"{k}: max |value| {v.Max} (block {v.Layer})");
     }
 
+    /// <summary>Report: the cost of each stage, as the time saved by leaving it out (interleaved arms; DOTLLM_VK_VISION_TIMING=rounds).</summary>
+    [SkippableFact]
+    public void Report_StageCosts()
+    {
+        Skip.IfNot(int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_VISION_TIMING"), out int rounds) && rounds > 0, "set DOTLLM_VK_VISION_TIMING=<rounds>");
+        using var vk = Load();
+        vk.AfterDownload = rows => rows.Clear();   // skipped stages leave garbage: keep the range check quiet
+        var img = GlimmerVisionFixtures.LoadOracle("text896x504").Image;
+        var arms = new[] { VulkanMuseGlimmerVisionEncoder.Stages.None, VulkanMuseGlimmerVisionEncoder.Stages.Attention, VulkanMuseGlimmerVisionEncoder.Stages.Qkv,
+            VulkanMuseGlimmerVisionEncoder.Stages.AttnOut, VulkanMuseGlimmerVisionEncoder.Stages.FfnUp, VulkanMuseGlimmerVisionEncoder.Stages.FfnDown, VulkanMuseGlimmerVisionEncoder.Stages.Projector };
+        var t = arms.ToDictionary(a => a, _ => new List<double>());
+        vk.Encode(img).Dispose();
+        for (int r = 0; r < rounds; r++)
+            foreach (var a in arms) { vk.SkipStages = a; vk.Encode(img).Dispose(); t[a].Add(vk.LastGpuSeconds * 1000); }
+        double full = t[arms[0]].Order().ElementAt(rounds / 2);
+        foreach (var a in arms)
+        {
+            var s = t[a].Order().ToList();
+            _out.WriteLine($"{a,-10} median {s[rounds / 2]:F0} ms ({s[0]:F0}..{s[^1]:F0}); stage cost {full - s[rounds / 2]:F0} ms");
+        }
+    }
+
     /// <summary>A non-finite F16 result is recomputed in BF16, and the rows equal the BF16 tower's.</summary>
     [SkippableFact]
     public void NonFiniteF16Result_IsRecomputedInBf16()
