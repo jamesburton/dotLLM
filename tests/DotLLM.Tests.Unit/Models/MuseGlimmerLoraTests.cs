@@ -16,7 +16,7 @@ namespace DotLLM.Tests.Unit.Models;
 /// model (<see cref="MuseGlimmerLoraKit.Merge"/>): the adapter applied at runtime must reproduce it. Each site has the controls that make that comparison able to fail:
 /// the base model is far from the merged one (the site is observable), the adapter is dropped (must not match), and the same factors are placed on the wrong layer (must not match).
 /// </summary>
-public sealed class MuseGlimmerLoraTests : IDisposable
+public sealed partial class MuseGlimmerLoraTests : IDisposable
 {
     private readonly string _scratch = Path.Combine(Path.GetTempPath(), $"dotllm-muse-lora-{Guid.NewGuid():N}");
     private readonly ITestOutputHelper _out;

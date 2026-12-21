@@ -44,6 +44,9 @@ internal sealed class MoeSplitCostModel
     /// <summary>True when the split follows measurements for the whole process (<c>adaptive</c>).</summary>
     internal bool Adaptive => Mode == MoeSplitMode.Adaptive;
 
+    /// <summary>Frozen mode: prefill-sized CPU legs counted toward calibration so far (the costs freeze at <see cref="CalibrationObservations"/>). A leg whose CPU part is empty or under <see cref="CalibrationMinAssignments"/> assignments is not counted.</summary>
+    internal int CalibratedObservations => _calibrated;
+
     /// <summary>Frozen mode only: true once calibration is complete and the costs no longer move.</summary>
     internal bool Frozen => Mode == MoeSplitMode.Frozen && _calibrated >= CalibrationObservations;
 

@@ -529,7 +529,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IEdge0MtpHea
     }
 
     /// <summary>
-    /// The head's own one-layer K/V cache (eager, never grows). Same format family as the trunk: the trunk's TurboQuant codec (bits, norm format and both
+    /// The head's own one-layer K/V cache (eager, fixed size on purpose: sized for the whole window up front, owned by the MTP state and never handed to the engine, so nothing calls TryGrowTo on it). Same format family as the trunk: the trunk's TurboQuant codec (bits, norm format and both
     /// seeds, #2299; the head has the trunk's head dim and KV head count, checked), else F16 (D6, PRECISION.md Q9: no F32 K/V on a hot path), or F32 only
     /// when the instance is explicitly F32 (the A/B baseline). Rollback is a length change in every format: rows past it are overwritten by the next write.
     /// </summary>

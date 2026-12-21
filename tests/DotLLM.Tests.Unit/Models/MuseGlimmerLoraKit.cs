@@ -36,7 +36,7 @@ internal static class MuseGlimmerLoraKit
     }
 
     /// <summary>The factors of one site: A is [out, rank], B is [rank, in], both row-major (the runtime's layout).</summary>
-    public sealed record Factors(float[] A, float[] B);
+    public sealed record Factors(float[] A, float[] B, float[]? M = null);
 
     /// <summary>Seeded factors for every (layer, site) in <paramref name="layers"/> x <paramref name="sites"/>.</summary>
     public static Dictionary<(int Layer, string Site), Factors> MakeFactors(Cfg c, IEnumerable<string> sites, IEnumerable<int> layers, int seed, float amplitude = 0.5f)
@@ -69,7 +69,9 @@ internal static class MuseGlimmerLoraKit
             nint aH = LoraAdapter.AllocAligned(o * Rank), bH = LoraAdapter.AllocAligned(Rank * i);
             fa.A.AsSpan().CopyTo(new Span<float>((void*)aH, fa.A.Length));
             fa.B.AsSpan().CopyTo(new Span<float>((void*)bH, fa.B.Length));
-            ad.AddLayerWeights(l, s, new LoraLayerWeights(aH, bH, i, o));
+            nint mH = 0;
+            if (fa.M is not null) { mH = LoraAdapter.AllocAligned(o); fa.M.AsSpan().CopyTo(new Span<float>((void*)mH, o)); }
+            ad.AddLayerWeights(l, s, new LoraLayerWeights(aH, bH, i, o, MagnitudeHandle: mH));
         }
         return ad;
     }
@@ -95,6 +97,73 @@ internal static class MuseGlimmerLoraKit
                         for (int k = 0; k < Rank; k++) d += (double)fa.A[r * Rank + k] * fa.B[k * i + col];
                         m[(long)r * i + col] = (float)(orig[(long)r * i + col] + scale * d);
                     }
+                return m;
+            }
+            layers[l] = new Layer
+            {
+                AttnNorm = src.AttnNorm, Q = Site("q_proj", src.Q), K = Site("k_proj", src.K), V = Site("v_proj", src.V), Gate = Site("attn_gate", src.Gate),
+                O = Site("o_proj", src.O), QNorm = src.QNorm, KNorm = src.KNorm, PostAttnNorm = src.PostAttnNorm, FfnNorm = src.FfnNorm,
+                FfnGate = Site("gate_proj", src.FfnGate), FfnUp = Site("up_proj", src.FfnUp), FfnDown = Site("down_proj", src.FfnDown), PostFfnNorm = src.PostFfnNorm,
+            };
+        }
+        return new W { C = c, Embd = w.Embd, OutNorm = w.OutNorm, Output = w.Output, Layers = layers };
+    }
+
+    /// <summary>The same factors with a DoRA magnitude per output row: <paramref name="lo"/>..<paramref name="hi"/> x the true row norm of <c>W0 + scale*A*B</c> (double), so g is far from 1.</summary>
+    public static Dictionary<(int Layer, string Site), Factors> WithMagnitudes(W w, Dictionary<(int Layer, string Site), Factors> f, float alpha = Alpha, int seed = 9, float lo = 0.4f, float hi = 2.5f)
+    {
+        var c = w.C; float scale = alpha / Rank; var rng = new Random(seed);
+        var o2 = new Dictionary<(int, string), Factors>();
+        foreach (var ((l, s), fa) in f)
+        {
+            var (i, o) = Dims(c, s);
+            float[] orig = BaseOf(w.Layers[l], s);
+            var m = new float[o];
+            for (int r = 0; r < o; r++)
+            {
+                double ss = 0;
+                for (int col = 0; col < i; col++)
+                {
+                    double d = 0; for (int k = 0; k < Rank; k++) d += (double)fa.A[r * Rank + k] * fa.B[k * i + col];
+                    double v = orig[(long)r * i + col] + scale * d; ss += v * v;
+                }
+                m[r] = (float)(Math.Sqrt(ss) * (lo + (hi - lo) * rng.NextDouble()));
+            }
+            o2[(l, s)] = fa with { M = m };
+        }
+        return o2;
+    }
+
+    private static float[] BaseOf(Layer l, string s) => s switch
+    {
+        "q_proj" => l.Q, "k_proj" => l.K, "v_proj" => l.V, "attn_gate" => l.Gate, "o_proj" => l.O, "gate_proj" => l.FfnGate, "up_proj" => l.FfnUp, "down_proj" => l.FfnDown,
+        _ => throw new ArgumentException(s),
+    };
+
+    /// <summary>A copy of <paramref name="w"/> with each DoRA site replaced by <c>g (.) (W0 + scale*A*B)</c>, <c>g = m / row norm</c> in double, rounded to F16 as the host stores it.</summary>
+    public static W MergeDora(W w, Dictionary<(int Layer, string Site), Factors> f, float alpha = Alpha)
+    {
+        var c = w.C; float scale = alpha / Rank;
+        var layers = new Layer[w.Layers.Length];
+        for (int l = 0; l < layers.Length; l++)
+        {
+            var src = w.Layers[l];
+            float[] Site(string s, float[] orig)
+            {
+                if (!f.TryGetValue((l, s), out var fa)) return orig;
+                var (i, o) = Dims(c, s);
+                var m = (float[])orig.Clone();
+                for (int r = 0; r < o; r++)
+                {
+                    var eff = new double[i]; double ss = 0;
+                    for (int col = 0; col < i; col++)
+                    {
+                        double d = 0; for (int k = 0; k < Rank; k++) d += (double)fa.A[r * Rank + k] * fa.B[k * i + col];
+                        eff[col] = orig[(long)r * i + col] + scale * d; ss += eff[col] * eff[col];
+                    }
+                    double g = (double)(Half)(float)(fa.M![r] / Math.Sqrt(ss));
+                    for (int col = 0; col < i; col++) m[(long)r * i + col] = (float)(g * eff[col]);
+                }
                 return m;
             }
             layers[l] = new Layer

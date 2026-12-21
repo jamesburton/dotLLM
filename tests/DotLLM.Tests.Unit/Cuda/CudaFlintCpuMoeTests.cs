@@ -210,7 +210,10 @@ public sealed class CudaFlintCpuMoeTests : IDisposable
         try
         {
             unconstrained = RunCuda(gguf, cfg, auto, null);
-            Environment.SetEnvironmentVariable(DeviceMemoryBudget.SimulatedBudgetEnvVar, "256");   // < the 512 MiB auto reserve
+            // Below the 512 MiB auto reserve (plus the KV cache), so the planner moves the experts, but ABOVE the 256 MiB admission reserve plus the weights that stay
+            // on the device (about 1 MiB) and the context's own footprint: the planner's CPU-expert choice is made first, and the resident weights are then admitted
+            // against what is free. A budget under the admission reserve (the old 256) is refused by design, see ..._BelowTheAdmissionReserve_IsRefused.
+            Environment.SetEnvironmentVariable(DeviceMemoryBudget.SimulatedBudgetEnvVar, "384");
             budgeted = RunCuda(gguf, cfg, auto, expectedCpuLayers: 4);
             Environment.SetEnvironmentVariable(DeviceMemoryBudget.SimulatedBudgetEnvVar, null);
             explicitCpu = RunCuda(gguf, cfg, auto with { CpuMoeLayers = MoeOffloadOptions.AllLayers }, 4);
@@ -227,6 +230,32 @@ public sealed class CudaFlintCpuMoeTests : IDisposable
             for (int i = 0; i < budgeted[r].Length; i++)
                 Assert.True(BitConverter.SingleToInt32Bits(explicitCpu[r][i]) == BitConverter.SingleToInt32Bits(budgeted[r][i]),
                     $"row {r} logit {i}: budget-planned {budgeted[r][i]} vs explicit --cpu-moe {explicitCpu[r][i]}");
+        }
+    }
+
+    /// <summary>
+    /// A simulated card smaller than the admission reserve (256 MiB kept free) has nothing to admit weights into: the load is refused with the standard message, not
+    /// spilled, even though the planner has already moved every routed expert to the CPU and only ~1 MiB stays on the device. This is what the
+    /// 256 MiB budget of the test above ran into (240 MiB free after the context, under the reserve) on a real card; it pins that the refusal is the designed behaviour.
+    /// </summary>
+    [SkippableFact]
+    public void SimulatedVramBudget_BelowTheAdmissionReserve_IsRefused()
+    {
+        Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU available.");
+        using var gguf = GgufFile.Open(_path);
+        ModelConfig cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        bool streamWas = CudaTransformerModel.StreamCpuExperts;
+        CudaTransformerModel.StreamCpuExperts = false;
+        try
+        {
+            Environment.SetEnvironmentVariable(DeviceMemoryBudget.SimulatedBudgetEnvVar, "256");
+            var ex = Assert.Throws<DeviceMemoryAdmissionException>(() => RunCuda(gguf, cfg, new MoeOffloadOptions { CpuThreads = 2 }, expectedCpuLayers: 4));
+            Assert.Contains("kept in reserve", ex.Message);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(DeviceMemoryBudget.SimulatedBudgetEnvVar, null);
+            CudaTransformerModel.StreamCpuExperts = streamWas;
         }
     }
 

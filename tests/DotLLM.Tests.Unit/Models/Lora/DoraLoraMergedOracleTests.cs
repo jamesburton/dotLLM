@@ -409,9 +409,9 @@ public sealed class DoraLoraMergedOracleTests : IDisposable
         var unguarded = new List<string>();
         foreach (var t in ConcreteModels())
         {
-            if (t == typeof(TransformerModel)) continue;   // the one host that APPLIES DoRA (tested end to end)
             var m = (IModel)RuntimeHelpers.GetUninitializedObject(t);
             GC.SuppressFinalize(m);
+            if (t == typeof(TransformerModel) || m.SupportsDoraLora) continue;   // hosts that APPLY DoRA declare it and are tested end to end (their own oracle suites)
             bool claims;
             try { claims = m.SupportsRuntimeLora; } catch (Exception) { claims = true; }   // an uninitialised host that cannot answer is treated as claiming
             if (!claims) continue;
