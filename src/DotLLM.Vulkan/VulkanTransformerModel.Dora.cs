@@ -34,7 +34,7 @@ public sealed partial class VulkanTransformerModel
     /// <summary>Test seam: the wrong application in force (default none).</summary>
     internal DoraMutantVk DoraMutation { get; set; }
 
-    private DoraScaleCache DoraCache => LazyInitializer.EnsureInitialized(ref _doraCache, CreateDoraCache)!;   // one cache even for concurrent first admissions;
+    private DoraScaleCache DoraCache => LazyInitializer.EnsureInitialized(ref _doraCache, CreateDoraCache)!;   // one cache even for concurrent first admissions
 
     private DoraScaleCache CreateDoraCache()
     {
