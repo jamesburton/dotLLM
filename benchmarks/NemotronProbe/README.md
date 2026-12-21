@@ -23,3 +23,9 @@ makes the trunk-only copy stock llama.cpp b8683/b9016/b9672 needs (their loader 
 
 Gotcha: `dotllm run --prompt-file` strips one trailing newline from the file; llama.cpp `-p` does not. A prompt that
 ends in `<think>\n` is then a different prompt on each side. Pass `-p` text to both.
+
+**BOS at every window (#2432).** `llama-perplexity` evaluates each window with BOS at position 0 but writes the ORIGINAL
+ids to the `--save-all-logits` file (BOS only at index 0 of the file). On a model with `add_bos_token = true`, feed the probe
+`nemprobe_kl.py ids <kld> <out> <bos-id>` (BOS = 1 for tekken/pixtral Nemotron). Without it every window after the first is
+scored with the wrong first token and the KL is inflated: Cascade-3 prose at ctx 512 read 0.062 (looked like a model fault)
+and is 0.011 with BOS, against 0.007 for llama.cpp compared with itself under different kernels.
