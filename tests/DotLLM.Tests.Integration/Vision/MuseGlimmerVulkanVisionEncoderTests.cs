@@ -180,6 +180,34 @@ public sealed class MuseGlimmerVulkanVisionEncoderTests : IDisposable
         Assert.True(rel < 0.5, $"projected relL2 {rel:E2}");   // the CPU encoder's own gate at this checkpoint
     }
 
+    /// <summary>
+    /// Biases and LayerNorm gains / shifts are F32 in the file and stored F16 on the device (CLAUDE.md rule 1). Against the F32-stored measurement arm, on the same image and the tower's own
+    /// input: the F16 arm must stay well inside the per-block gate's scale (relL2 below 1e-3 at the projected output, so the storage change is not what the parity gates measure).
+    /// </summary>
+    [SkippableFact]
+    public void F16VectorStorage_MatchesTheF32Arm()
+    {
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_SKIP_VULKAN") == "1", "DOTLLM_SKIP_VULKAN=1");
+        Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan device available on this host.");
+        string mmproj = GlimmerVisionFixtures.ResolveMmproj(), spv = BonsaiVulkanVisionKernelTests.ResolveSpvDir();
+        using var f16 = VulkanMuseGlimmerVisionEncoder.Load(_dev ??= VulkanDevice.Create(), mmproj, spv);
+        using var f32 = VulkanMuseGlimmerVisionEncoder.Load(_dev, mmproj, spv, vectorPrecision: VisionEmbedPrecision.F32);
+        Assert.Equal(VisionEmbedPrecision.F16, f16.VectorPrecision);
+        f16.PosembZeroPadding = f32.PosembZeroPadding = false;
+        double worst = 0;
+        foreach (string name in GlimmerVisionFixtures.Images)
+        {
+            var o = GlimmerVisionFixtures.LoadOracle(name);
+            using var a = f16.Encode(o.Image); using var b = f32.Encode(o.Image);
+            float[] fa = BonsaiVulkanVisionEncoderTests.Floats(a), fb = BonsaiVulkanVisionEncoderTests.Floats(b), want = o.Embd();
+            double rel = GlimmerVisionFixtures.RelL2(fa, fb);
+            worst = Math.Max(worst, rel);
+            _out.WriteLine($"{name}: projected relL2 F16 vs F32 vectors {rel:E2}; vs llama.cpp: F16 {GlimmerVisionFixtures.RelL2(fa, want):E2}, F32 {GlimmerVisionFixtures.RelL2(fb, want):E2}");
+        }
+        _out.WriteLine($"vector bytes: F16 arm {f16.WeightBytes - f32.WeightBytes:N0} B relative to the F32 arm (negative = saved)");
+        Assert.True(worst < 1e-3, $"F16 bias / norm storage moves the projected output by {worst:E2}");
+    }
+
     /// <summary>Report: the largest |value| of every stored activation, per block, in the BF16 arm (which buffers would overflow F16).</summary>
     [SkippableFact]
     public void Report_ActivationRanges()
@@ -346,6 +374,7 @@ public sealed class MuseGlimmerVulkanVisionEncoderTests : IDisposable
             vk.Encode(o.Image).Dispose();
             _out.WriteLine($"{o.Name} ({o.ImageTokens} tokens): Vulkan {R(times[o.Name].Vk)}, of it GPU {R(times[o.Name].Gpu)}; CPU {R(times[o.Name].Cpu)}; Vulkan scratch {vk.LastPeakScratchBytes / 1048576.0:F1} MiB");
         }
+        _out.WriteLine($"patch + position tables: F32 -> F16 conversion {vk.TableConvertSeconds * 1000:F1} ms at load; converted on the device {vk.DeviceConvertedTableBytes:N0} B; vectors stored {vk.VectorPrecision}");
         _out.WriteLine($"Vulkan weights {vk.WeightBytes / 1048576.0:F1} MiB (without a host copy {vk.ImportedWeightBytes / 1048576.0:F1} MiB, staged {vk.StagedWeightBytes / 1048576.0:F1} MiB); "
             + $"cooperative matrix {vk.UsesCooperativeMatrix}");
     }

@@ -9,9 +9,17 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint MODE = 0u;
+layout(constant_id = 1) const uint GF = 0u;   // gamma / beta storage: 0 F32, 1 F16, 2 BF16
 layout(set = 0, binding = 0, std430) readonly buffer BufX { ACT_T xin[]; };
-layout(set = 0, binding = 1, std430) readonly buffer BufG { float gamma[]; };
-layout(set = 0, binding = 2, std430) readonly buffer BufB { float beta[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufG { uint gammaw[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufB { uint betaw[]; };
+float vecAt(uint w, uint i) {
+    if (GF == 0u) return uintBitsToFloat(w);
+    uint h = (w >> ((i & 1u) * 16u)) & 0xFFFFu;
+    return GF == 1u ? unpackHalf2x16(h).x : uintBitsToFloat(h << 16u);
+}
+float gammaAt(uint i) { return vecAt(gammaw[GF == 0u ? i : i >> 1u], i); }
+float betaAt(uint i) { return vecAt(betaw[GF == 0u ? i : i >> 1u], i); }
 layout(set = 0, binding = 3, std430) writeonly buffer BufY { ACT_T yout[]; };
 layout(set = 0, binding = 4, std430) readonly buffer BufP { uint perm[]; };
 
@@ -35,7 +43,7 @@ void main() {
     }
     for (uint i = 0u; i < 6u; ++i) {
         uint c = tid + i * 256u;
-        float y = MODE == 3u ? v[i] : ((v[i] - mean) * inv * gamma[c] + beta[c]) * pc.outScale;
+        float y = MODE == 3u ? v[i] : ((v[i] - mean) * inv * gammaAt(c) + betaAt(c)) * pc.outScale;
         uint o = MODE == 0u ? r * 1536u + c : MODE == 2u ? token * 6144u + part * 1536u + c : token * 6144u + c * 4u + part;
         yout[o] = fToAct(y);
     }

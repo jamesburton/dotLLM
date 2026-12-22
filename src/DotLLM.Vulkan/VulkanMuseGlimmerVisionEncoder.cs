@@ -47,6 +47,14 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
     private readonly int _nLayer, _outDim, _ff, _maxTokens;
     private readonly float _eps;
     private readonly VisionEmbedPrecision _embedPrecision;
+    private readonly VisionEmbedPrecision _vecPrecision;
+    private uint VecSpec => _vecPrecision switch { VisionEmbedPrecision.F32 => 0u, VisionEmbedPrecision.F16 => 1u, _ => 2u };
+
+    /// <summary>Storage of biases and LayerNorm gains / shifts on the device.</summary>
+    public VisionEmbedPrecision VectorPrecision => _vecPrecision;
+
+    /// <summary>Host time of the one-time F32 to F16 conversion of the patch and position tables at load (the host bounce of #2447's PR), seconds.</summary>
+    public double TableConvertSeconds { get; private set; }
     private readonly List<VulkanDevice.Buffer> _owned = new();
     private readonly Dictionary<string, OlalaKernel> _kernels = new();
     private readonly VulkanDevice.SubmitContext _submit;
@@ -131,15 +139,23 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
     public bool SupportsVisionLora => true;
 
     /// <summary>Opens <paramref name="mmprojPath"/> and loads the encoder onto <paramref name="device"/>.</summary>
-    public static VulkanMuseGlimmerVisionEncoder Load(VulkanDevice device, string mmprojPath, string spvDir, int? maxTokens = null, VisionEmbedPrecision? embedPrecision = null, bool allowCoopmat = true)
+    /// <param name="device">The device the tower runs on.</param>
+    /// <param name="mmprojPath">The <c>mmproj-*.gguf</c> file.</param>
+    /// <param name="spvDir">Directory of the compiled shaders.</param>
+    /// <param name="maxTokens">Merged-token cap per image; default from the environment.</param>
+    /// <param name="embedPrecision">Storage of the patch and position tables (default F16).</param>
+    /// <param name="allowCoopmat">False forces the scalar GEMM tile.</param>
+    /// <param name="vectorPrecision">Storage of biases and LayerNorm gains / shifts (F32 in the file): F16 by default (BF16 when a value is outside the F16 range); F32 is the measurement arm.</param>
+    public static VulkanMuseGlimmerVisionEncoder Load(VulkanDevice device, string mmprojPath, string spvDir, int? maxTokens = null, VisionEmbedPrecision? embedPrecision = null, bool allowCoopmat = true,
+        VisionEmbedPrecision? vectorPrecision = null)
     {
         ArgumentNullException.ThrowIfNull(device);
         var gguf = GgufFile.Open(mmprojPath);
-        try { return new VulkanMuseGlimmerVisionEncoder(device, gguf, spvDir, maxTokens ?? MuseGlimmerImagePreprocessor.MaxTokensFromEnvironment(), embedPrecision, allowCoopmat); }
+        try { return new VulkanMuseGlimmerVisionEncoder(device, gguf, spvDir, maxTokens ?? MuseGlimmerImagePreprocessor.MaxTokensFromEnvironment(), embedPrecision, allowCoopmat, vectorPrecision); }
         catch { gguf.Dispose(); throw; }   // a declined mmproj / device must not leak the mapping: the caller falls back to the CPU encoder
     }
 
-    private VulkanMuseGlimmerVisionEncoder(VulkanDevice device, GgufFile gguf, string spvDir, int maxTokens, VisionEmbedPrecision? embedPrecision, bool allowCoopmat)
+    private VulkanMuseGlimmerVisionEncoder(VulkanDevice device, GgufFile gguf, string spvDir, int maxTokens, VisionEmbedPrecision? embedPrecision, bool allowCoopmat, VisionEmbedPrecision? vectorPrecision)
     {
         var md = gguf.Metadata;
         string projector = md.GetStringOrDefault("clip.vision.projector_type");
@@ -190,9 +206,25 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
                 count = checked((int)c);
                 return gguf.TensorDataPointer(d);
             }
+            // Biases and LayerNorm gains / shifts: F16 unless a value is outside its range (then BF16 for all of them), F32 only as the measurement arm.
+            _vecPrecision = vectorPrecision ?? VisionEmbedPrecision.F16;
+            if (_vecPrecision == VisionEmbedPrecision.F16)
+                foreach (var (name, d) in t)
+                    if (name.StartsWith("v.", StringComparison.Ordinal) && (name.EndsWith(".bias", StringComparison.Ordinal) || name.Contains("ln", StringComparison.Ordinal) && name.EndsWith(".weight", StringComparison.Ordinal))
+                        && d.QuantizationType == QuantizationType.F32 && d.Shape.Rank == 1)
+                    {
+                        var span = new ReadOnlySpan<float>((void*)gguf.TensorDataPointer(d), (int)d.Shape[0]);
+                        if (System.Numerics.Tensors.TensorPrimitives.MaxMagnitude(span) > 65504f) { _vecPrecision = VisionEmbedPrecision.BF16; break; }
+                    }
             VulkanDevice.Buffer F32(string n)
             {
                 nint p = F32Ptr(n, out int count);
+                if (_vecPrecision != VisionEmbedPrecision.F32)
+                {
+                    var tb = Table(staging, p, 0, count, _vecPrecision);
+                    WeightBytes += tb.Size;
+                    return Own(tb);
+                }
                 var b = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, p, QuantizationType.F32, 1, count, out long up);
                 WeightBytes += up;
                 return Own(b);
@@ -218,8 +250,10 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
             nint w0 = F32Ptr("v.patch_embd.weight", out int n0), w1 = F32Ptr("v.patch_embd.weight.1", out int n1), pos = F32Ptr("v.position_embd.weight", out int np);
             if (n0 != E * PatchIn || n1 != n0) throw new InvalidDataException("unexpected patch-embedding shape");
             if (np != GridPos * GridPos * E) throw new NotSupportedException("unexpected position-embedding grid");
+            var tableClock = System.Diagnostics.Stopwatch.StartNew();
             _patchW = Own(Table(staging, w0, w1, n0));
             _posW = Own(Table(staging, pos, 0, np));
+            TableConvertSeconds = tableClock.Elapsed.TotalSeconds;
             WeightBytes += _patchW.Size + _posW.Size;
             _preLnW = F32("v.pre_ln.weight"); _preLnB = F32("v.pre_ln.bias");
             _postLnW = F32("v.post_ln.weight"); _postLnB = F32("v.post_ln.bias");
@@ -237,7 +271,7 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
                 };
             }
             _mm0 = M("mm.0.weight"); _mm1 = M("mm.1.weight"); _mm2 = M("mm.2.weight");
-            ImportedWeightBytes = VulkanWeightImportPolicy.ImportedBytes + VulkanWeightImportPolicy.DirectBytes - imported0;
+            ImportedWeightBytes = VulkanWeightImportPolicy.ImportedBytes + VulkanWeightImportPolicy.DirectBytes - imported0 - _tableImportBytes;   // the tables' imports are transient
             StagedWeightBytes = VulkanWeightImportPolicy.StagedBytes - staged0;
             if (_mm0.In != 4 * E || _mm1.In != _mm0.Out || _mm1.Out > 4 * E || _mm2.In != _mm1.Out || _mm2.Out != _outDim || _outDim > 4 * _ff)
                 throw new InvalidDataException("unexpected muse-glimmer projector geometry");
@@ -252,10 +286,13 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
     }
 
     /// <summary>An F32 table (plus <paramref name="add"/> when non-zero) in the embedding storage format, converted once through a transient native buffer.</summary>
-    private VulkanDevice.Buffer Table(VulkanStagingBuffer staging, nint src, nint add, int count)
+    private VulkanDevice.Buffer Table(VulkanStagingBuffer staging, nint src, nint add, int count) => Table(staging, src, add, count, _embedPrecision);
+
+    private VulkanDevice.Buffer Table(VulkanStagingBuffer staging, nint src, nint add, int count, VisionEmbedPrecision precision)
     {
-        bool f32 = _embedPrecision == VisionEmbedPrecision.F32;
+        bool f32 = precision == VisionEmbedPrecision.F32;
         long bytes = (long)count * (f32 ? 4 : 2);
+        if (!f32 && TryTableOnDevice(src, add, count, precision, bytes) is { } direct) return direct;
         nint tmp = (nint)NativeMemory.AlignedAlloc((nuint)bytes, 64);
         try
         {
@@ -264,7 +301,7 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
             {
                 float v = b is null ? a[i] : a[i] + b[i];
                 if (f32) ((float*)tmp)[i] = v;
-                else ((ushort*)tmp)[i] = _embedPrecision == VisionEmbedPrecision.F16 ? BitConverter.HalfToUInt16Bits((Half)v) : Bf16(v);
+                else ((ushort*)tmp)[i] = precision == VisionEmbedPrecision.F16 ? BitConverter.HalfToUInt16Bits((Half)v) : Bf16(v);
             }
             var buf = _device.AllocateDeviceLocal(bytes);
             try { staging.UploadBytes(tmp, bytes, buf); }
@@ -273,6 +310,38 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
         }
         finally { NativeMemory.AlignedFree((void*)tmp); }
     }
+
+    /// <summary>
+    /// The direct route (CLAUDE.md rule 3): the F32 table's file pages are imported in place (UMA) and narrowed on the device; the imports are released afterwards. Null when the import is
+    /// declined (a discrete GPU, a sub-page tensor): the caller converts on the host instead.
+    /// </summary>
+    private VulkanDevice.Buffer? TryTableOnDevice(nint src, nint add, int count, VisionEmbedPrecision precision, long bytes)
+    {
+        if (!VulkanWeightImportPolicy.TryImport(_device, src, (long)count * 4, out var ia)) return null;
+        VulkanDevice.Buffer? ib = null;
+        try
+        {
+            if (add != 0 && !VulkanWeightImportPolicy.TryImport(_device, add, (long)count * 4, out ib)) return null;
+            var buf = _device.AllocateDeviceLocal(bytes);
+            try
+            {
+                var k = RawKernel("gvit_table", 3, 2, precision == VisionEmbedPrecision.BF16 ? 1u : 0u);
+                _submit.Begin();
+                KernelSupport.HostToComputeBarrier(_submit.CommandBuffer);
+                k.Record(_submit.CommandBuffer, [ia!, ib ?? ia!, buf], [(uint)count, add != 0 ? 1u : 0u], (uint)((count + 255) / 256), 1, 1);
+                _submit.SubmitAndWait();
+            }
+            catch { buf.Dispose(); throw; }
+            DeviceConvertedTableBytes += bytes;
+            _tableImportBytes += (long)count * 4 * (add != 0 ? 2 : 1);
+            return buf;
+        }
+        finally { ia!.Dispose(); ib?.Dispose(); }
+    }
+
+    /// <summary>Bytes of F16 / BF16 tables (patch, position, and the bias / norm vectors) produced on the device from imported F32 pages, without a host bounce.</summary>
+    public long DeviceConvertedTableBytes { get; private set; }
+    private long _tableImportBytes;
 
     private VulkanDevice.Buffer Own(VulkanDevice.Buffer b) { _owned.Add(b); return b; }
 
@@ -350,7 +419,7 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
     {
         bool cm = _coopmat && _act == Inkling2ActFormat.F16;   // the cooperative-matrix tile stages its inputs in F16: the BF16 arm exists for its range, so it takes the F32-staged scalar tile
         int tile = cm ? 128 : 64;
-        Run(Kernel(cm ? "gvit_gemm_cm" : "gvit_gemm", 5, 4, epi, w.Wt), [(uint)w.Out, (uint)w.In, (uint)rows, F(ResScale)], (uint)((w.Out + tile - 1) / tile), (uint)((rows + tile - 1) / tile), 1, barrier,
+        Run(Kernel(cm ? "gvit_gemm_cm" : "gvit_gemm", 5, 4, epi, w.Wt, VecSpec), [(uint)w.Out, (uint)w.In, (uint)rows, F(ResScale)], (uint)((w.Out + tile - 1) / tile), (uint)((rows + tile - 1) / tile), 1, barrier,
             w.Buf, x, y, bias ?? _dummy, epi == EpiRope ? _rope : _dummy);
     }
 
@@ -372,7 +441,7 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
 
     /// <summary>LayerNorm; <paramref name="scaledInput"/>: x is the residual stream (stored times <see cref="ResScale"/>), <paramref name="outScale"/> multiplies the output.</summary>
     private void LayerNorm(VulkanDevice.Buffer x, VulkanDevice.Buffer gamma, VulkanDevice.Buffer beta, VulkanDevice.Buffer y, int rows, bool scaledInput, float outScale = 1f, uint mode = 0, int gw = 0)
-        => Run(Kernel("gvit_layernorm", 5, 4, mode), [(uint)rows, F(scaledInput ? _eps * ResScale * ResScale : _eps), (uint)gw, F(outScale)], (uint)rows, 1, 1, true, x, gamma, beta, y, mode == 0 ? _dummy : _perm);
+        => Run(Kernel("gvit_layernorm", 5, 4, mode, VecSpec), [(uint)rows, F(scaledInput ? _eps * ResScale * ResScale : _eps), (uint)gw, F(outScale)], (uint)rows, 1, 1, true, x, gamma, beta, y, mode == 0 ? _dummy : _perm);
 
     private void TraceBuf(string name, VulkanDevice.Buffer b, int rows, int cols, bool half = false, float scale = 1f)
     {

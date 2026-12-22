@@ -185,7 +185,8 @@ public sealed class MuseGlimmerVulkanVitKernelTests : IDisposable
             {
                 var (blob, w) = Weights(wt, m, K);
                 var xb = RandomAct(t * K, 2f, f16); var x = Widen(xb, f16);
-                var bias = Random(m, 0.5f);
+                var bias = Random(m, 0.5f).Select(v => (float)(Half)v).ToArray();   // F16-exact, so the F16-stored bias arm has the same reference
+                var biasH = Up(bias.Select(v => BitConverter.HalfToUInt16Bits((Half)v)).ToArray());
                 var rope = new ushort[t * 96];
                 for (int i = 0; i < t; i++)
                     for (int j = 0; j < 24; j++)
@@ -221,6 +222,13 @@ public sealed class MuseGlimmerVulkanVitKernelTests : IDisposable
                     var by = Up(y0b);
                     Dispatch((coopmat ? "gvit_gemm_cm" : "gvit_gemm") + (f16 ? "_f16act" : ""), [epi, (uint)wt], [(uint)m, K, (uint)t, F(Rs)], (uint)((m + tile - 1) / tile), (uint)((t + tile - 1) / tile), 1, bw, bx, by, bb, br);
                     var got = Down(by, t * m, f16 || epi == 5);
+                    if (epi == 1)
+                    {
+                        // the shipping bias storage is F16 (spec constant BF = 1): same values, same result
+                        var by16 = Up(y0b);
+                        Dispatch((coopmat ? "gvit_gemm_cm" : "gvit_gemm") + (f16 ? "_f16act" : ""), [epi, (uint)wt, 1u], [(uint)m, K, (uint)t, F(Rs)], (uint)((m + tile - 1) / tile), (uint)((t + tile - 1) / tile), 1, bw, bx, by16, biasH, br);
+                        Assert.Equal(got, Down(by16, t * m, f16));
+                    }
                     double tol = f16 || epi == 5 ? 2e-3 : 6e-3;
                     double e = Worst($"M {m} T {t} wt {wt} epi {epi}", want, got);
                     if (!(e < tol)) failures.Add($"M {m} T {t} wt {wt} epi {epi}: {e:E2} (limit {tol})");
@@ -251,7 +259,8 @@ public sealed class MuseGlimmerVulkanVitKernelTests : IDisposable
         const float eps = 30f, OutScale = 0.5f;   // eps comparable to the variance (amplitude 64 after unscaling), so an unscaled eps would show
         var xb = RandomAct(rows * E, 4f, f16);                                        // stored: the residual stream times Rs
         var x = Widen(xb, f16).Select(v => v / Rs).ToArray();
-        var g = Random(E, 0.5f, 1f); var b = Random(E, 0.3f);
+        var g = Random(E, 0.5f, 1f).Select(v => (float)(Half)v).ToArray(); var b = Random(E, 0.3f).Select(v => (float)(Half)v).ToArray();   // F16-exact: both storages hold the same values
+        var gh16 = g.Select(v => BitConverter.HalfToUInt16Bits((Half)v)).ToArray(); var bh16 = b.Select(v => BitConverter.HalfToUInt16Bits((Half)v)).ToArray();
         var perm = new int[rows]; var inv = new int[rows];
         var segs = new List<(int, int)>();
         DotLLM.Models.Vision.MuseGlimmerVisionEncoder.BuildWindows(gw, gh, perm, inv, segs);
@@ -270,12 +279,16 @@ public sealed class MuseGlimmerVulkanVitKernelTests : IDisposable
             }
         }
         string name = "gvit_layernorm" + (f16 ? "_f16act" : "");
-        var (bx, bg, bb, bp) = (Up(xb), Up(g), Up(b), Up(perm));
-        foreach (uint mode in new uint[] { 0, 1 })
+        var (bx, bp) = (Up(xb), Up(perm));
+        foreach (uint gf in new uint[] { 0, 1 })                                     // gamma / beta stored F32 or F16
         {
-            var by = Up(new ushort[rows * E]);
-            Dispatch(name, [mode], [rows, F(eps * Rs * Rs), gw, F(mode == 0 ? OutScale : 1f)], rows, 1, 1, bx, bg, bb, by, bp);
-            Assert.True(Worst($"mode {mode}", mode == 0 ? plain : shuffled, Down(by, rows * E, f16)) < (f16 ? 1e-3 : 5e-3));
+            var (bg, bb) = gf == 0 ? (Up(g), Up(b)) : (Up(gh16), Up(bh16));
+            foreach (uint mode in new uint[] { 0, 1 })
+            {
+                var by = Up(new ushort[rows * E]);
+                Dispatch(name, [mode, gf], [rows, F(eps * Rs * Rs), gw, F(mode == 0 ? OutScale : 1f)], rows, 1, 1, bx, bg, bb, by, bp);
+                Assert.True(Worst($"gamma/beta {(gf == 0 ? "F32" : "F16")} mode {mode}", mode == 0 ? plain : shuffled, Down(by, rows * E, f16)) < (f16 ? 1e-3 : 5e-3));
+            }
         }
     }
 

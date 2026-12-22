@@ -11,11 +11,17 @@
 
 layout(constant_id = 0) const uint EPI = 0u;
 layout(constant_id = 1) const uint WT = 0u;
+layout(constant_id = 2) const uint BF = 0u;   // bias storage: 0 F32, 1 F16, 2 BF16
 
 layout(set = 0, binding = 0, std430) readonly buffer BufW { uint weight[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufX { uvec4 xin4[]; };
 layout(set = 0, binding = 2, std430) buffer BufY { uint16_t yout[]; };
-layout(set = 0, binding = 3, std430) readonly buffer BufB { float bias[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufB { uint biasw[]; };
+float biasAt(uint i) {
+    if (BF == 0u) return uintBitsToFloat(biasw[i]);
+    uint h = (biasw[i >> 1u] >> ((i & 1u) * 16u)) & 0xFFFFu;
+    return BF == 1u ? unpackHalf2x16(h).x : uintBitsToFloat(h << 16u);
+}
 layout(set = 0, binding = 4, std430) readonly buffer BufR { uint16_t rope[]; };
 
 layout(push_constant) uniform PushConstants { uint M; uint K; uint T; float rs; } pc;   // rs: EPI 2 only, the residual stream's storage scale
@@ -41,7 +47,7 @@ uint halfBitsRne(float f) {   // IEEE half, round to nearest even, overflow -> i
 // Finishes and stores the adjacent outputs m, m + 1 (m even) of token t.
 void emitPair(uint t, uint m, float a0, float a1) {
     if (t >= pc.T || m >= pc.M) return;
-    if (EPI <= 3u) { a0 += bias[m]; a1 += bias[m + 1u]; }
+    if (EPI <= 3u) { a0 += biasAt(m); a1 += biasAt(m + 1u); }
     uint o = t * pc.M + m;
     if (EPI == 1u || EPI == 4u) { a0 = geluF(a0); a1 = geluF(a1); }
     else if (EPI == 2u) { a0 = fma(a0, pc.rs, actToF(yout[o])); a1 = fma(a1, pc.rs, actToF(yout[o + 1u])); }
