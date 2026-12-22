@@ -2348,11 +2348,18 @@ Decode tok/s on Vulkan, 64-token arms, 45 s idle between, interleaved (plain, K=
 1.4 tokens per round) loses at every K and is the gate's job. Generated text equals plain greedy on every one of the 42 arms (whitespace-insensitive: the trace
 lines split the console text).
 
-Gate on (adaptive default, default K=8, `.docs/dflash_vk_gate_bench.sh`, same method, 2 to 3 repeats): prompt 1 2.7x plain, prompt 2 1.2-1.3x, prompt 3 2.0x,
-prompt 4 0.8x before the faster close below. A block drafter keeps its context while paused, so its close is reversible: it is decided on the rounds that actually
-ran (at least 3 rounds, a window of at least 2 counted rounds slower than plain by 4%), a fresh close is confirmed or withdrawn against two plain rounds measured
-now (heat moves the plain reference), and a probe reopens it. The floor on a 20-token reply the drafter loses is the first-use round (about 70 ms over plain, pipeline
-creation for the new row count) plus the rounds before the close.
+Gate on (adaptive default, default K=8, `.docs/dflash_vk_gate_bench.sh`, same method): a block drafter keeps its context while paused, so its close is reversible:
+it is decided on the rounds that actually ran (at least 3 rounds, a window of at least 2 counted rounds slower than plain by 4%), a fresh close is confirmed or
+withdrawn against two plain rounds measured now (heat moves the plain reference), and a probe reopens it. Final code (`b9b9bcac3`), 2 interleaved repeats, text
+identical to plain greedy in 8 of 8 arms: prompt 1 28.8 / 29.5 tok/s against plain 11.4 / 11.5 (2.5x); prompt 4 (a 20-token reply) 9.20 / 9.31 against 10.39 / 10.22,
+i.e. 9-10% slower (decode 2174 / 2149 ms against 1925 / 1956 ms). Earlier head, 2-3 repeats: prompt 1 2.7x, prompt 2 1.2-1.3x, prompt 3 2.0x. The loss on prompt 4
+is the trial itself: 8 calibration rounds cost nothing (plain), then the first-use round takes 223 ms (plain about 97), rounds 2 and 3 emit one token at about 162 ms,
+and the gate closes after round 3: about 126 + 64 + 64 = 254 ms against a measured 230 ms. `MtpWarmUp` (below) targets the first-use part.
+
+**Block-drafter warm-up (`MtpWarmUp`).** Once per model, between prefill and the first decode round, a block drafter runs one throw-away draft and one K+1 row forward
+(KV rolled back, nothing kept), so no timed round is the first at that draft or verify shape. It moves the pipeline-creation cost (about 60 ms on Vulkan) out of the
+timed rounds; it does not remove it from the request's wall time unless something else (a server warm-up request) pays it first. `DOTLLM_MTP_WARMUP=0` disables it.
+Tested by `TextGeneratorBlockDrafterGateTests` (once per model, rolled back, not for a non-block drafter; three mutants killed). Not yet re-measured on Vulkan.
 
 Real-model figures (Muse-Glimmer-1.5-30B-INT4-Q4_K + the 1.9 GB DFlash2 Q4_K drafter, Strix CPU, greedy, 64-token arms capped by the model's own end of turn,
 `DOTLLM_MTP_ADAPTIVE=0`, K=15; `.docs/dflash_cpu_bench.sh`, 100 s idle between arms, CPU load 5-16% at each start, start temperature 78-98 C so
@@ -2370,3 +2377,8 @@ acceptance seen in the normal arm comes from the injected target layer inputs. T
 slightly worse (13 vs 11 and 6 vs 5 drafts), which supports the raw `tok_embd` rows chosen above. On CPU a draft costs about 270-310 ms and an
 inject about 10-15 ms per row batch, so DFlash wins only where acceptance is high (prompts 1 and 3, up to 1.15x plain at the same temperature; prompt 3's
 plain arm started hot, so its 1.7x is not comparable) and loses where it is low (prompts 2 and 4: 0.47x and 0.32x). Timings are indicative only (thermal state varied by 20 C).
+
+CPU gate on (adaptive default, `mtpTokens > 0` in every gate arm, cool starts 54-69 C, 2 interleaved repeats, text identical to plain in 4 of 4 pairs;
+`.docs/dflash_cpu_gate2.sh`): prompt 1 plain 5.78 / 5.63 against gate 6.93 / 7.05 tok/s (1.23x / 1.25x), prompt 3 plain 5.60 / 5.58 against 6.83 / 6.90 (1.22x / 1.24x).
+The earlier CPU gate arms never drafted (the size prior started every request on plain decode; `MtpGatePriorBytes` is now unbounded when a DFlash drafter is attached).
+The opt-in `VulkanMuseRealDFlashAcceptanceTests` passes (Vulkan within 10% of CPU tokens per round on 4 prompts, K=8, 16 min).
