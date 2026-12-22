@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Runtime.InteropServices;
 using DotLLM.Cpu.Kernels;
 using DotLLM.Vulkan;
@@ -245,7 +246,7 @@ public class VulkanHostImportParityTests
         VulkanHostImportGate.SkipUnlessImportPermitted(device);
 
         const string envVar = "DOTLLM_VULKAN_DISABLE_HOST_IMPORT";
-        string? original = Environment.GetEnvironmentVariable(envVar);
+        string? original = TestModelSizeCap.EnvPath(envVar);
         try
         {
             Environment.SetEnvironmentVariable(envVar, "1");

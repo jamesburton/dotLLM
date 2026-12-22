@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Text.Json;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
@@ -23,7 +24,7 @@ public sealed class LittleBitModelTests(ITestOutputHelper output)
 
     private static string? CheckpointDir()
     {
-        string? dir = Environment.GetEnvironmentVariable("DOTLLM_LITTLEBIT_CKPT");
+        string? dir = TestModelSizeCap.EnvPath("DOTLLM_LITTLEBIT_CKPT");
         if (string.IsNullOrEmpty(dir))
             dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
                 ".dotllm", "test-cache", "littlebit-qwen3-0.6b-055");
@@ -118,11 +119,11 @@ public sealed class LittleBitModelTests(ITestOutputHelper output)
         => output.WriteLine($"{label}: vs torch-fp32 top-1 {m.Top1Agree32}/{m.Positions}, max|logit diff| (torch top-8) {m.MaxLogitDiff32:F4}, free-run {m.FreeRunMatched32}/{m.FreeRunTotal}; " +
                             $"vs torch-bf16 top-1 {m.Top1Agree}/{m.Positions}, max|logit diff| {m.MaxLogitDiff:F3}, free-run {m.FreeRunMatched}/{m.FreeRunTotal}");
 
-    [Fact]
+    [SkippableFact]
     public void Factorized_TeacherForcedTop1_AndGreedyAgreeWithTorch()
     {
         string? dir = CheckpointDir();
-        if (dir is null) { output.WriteLine("SKIP: LittleBit checkpoint absent (set DOTLLM_LITTLEBIT_CKPT)."); return; }
+        Skip.If(dir is null, "LittleBit checkpoint absent (set DOTLLM_LITTLEBIT_CKPT). (or over DOTLLM_TEST_MAX_MODEL_GB)");
         var m = Evaluate(dir);
         Report("factorized", m);
         // Like-for-like oracle is torch in fp32 (the bf16 torch forward flips near-tied argmaxes against ANY fp32 engine:
@@ -131,11 +132,11 @@ public sealed class LittleBitModelTests(ITestOutputHelper output)
         Assert.True(m.Top1Agree >= m.Positions * 0.94, $"top-1 agreement with torch-bf16 {m.Top1Agree}/{m.Positions}");
     }
 
-    [Fact]
+    [SkippableFact]
     public void F32DecodedControl_MatchesFactorizedKernel()
     {
         string? dir = CheckpointDir();
-        if (dir is null) { output.WriteLine("SKIP: LittleBit checkpoint absent (set DOTLLM_LITTLEBIT_CKPT)."); return; }
+        Skip.If(dir is null, "LittleBit checkpoint absent (set DOTLLM_LITTLEBIT_CKPT). (or over DOTLLM_TEST_MAX_MODEL_GB)");
         var fact = Evaluate(dir);
         Metrics dense;
         Environment.SetEnvironmentVariable(ControlEnv, "1");
@@ -150,11 +151,11 @@ public sealed class LittleBitModelTests(ITestOutputHelper output)
         Assert.True(worst < 5e-2, $"factorized vs F32-decoded dense logits differ by {worst}");
     }
 
-    [Fact]
+    [SkippableFact]
     public void FactorizedCheckpoint_IsRejectedByNonCpuLoaders()
     {
         string? dir = CheckpointDir();
-        if (dir is null) { output.WriteLine("SKIP: LittleBit checkpoint absent."); return; }
+        Skip.If(dir is null, "LittleBit checkpoint absent. (or over DOTLLM_TEST_MAX_MODEL_GB)");
         var (src, cfg) = ModelLoader.OpenSafetensorsAndConfig(dir);
         using (src as IDisposable)
         {

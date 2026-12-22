@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using DotLLM.Core.Configuration;
@@ -425,7 +426,11 @@ public sealed unsafe class CudaQwen3MoeHybridRealGgufLayerParityTests
             return null;
         }
 
-        string ggufPath = Environment.GetEnvironmentVariable(GgufPathEnvVar) ?? DefaultGgufPath;
+        // #2450: an explicitly named GGUF never falls back to the default when the cap refuses it, and the default is capped too.
+        string? envGguf = Environment.GetEnvironmentVariable(GgufPathEnvVar);
+        string ggufPath = string.IsNullOrEmpty(envGguf) ? DefaultGgufPath : envGguf;
+        if (File.Exists(ggufPath))
+            TestModelSizeCap.SkipIfOver(ggufPath);   // real Skip (SkipException), not a logged null
         if (!File.Exists(ggufPath))
         {
             _output.WriteLine($"Skip: GGUF not at {ggufPath}. Set {GgufPathEnvVar} or place at default.");

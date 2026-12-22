@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Text.Json;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
@@ -47,8 +48,8 @@ public sealed class Inkling2DSparkTests : IClassFixture<DSparkFixture>
 
     internal static string? FindDraft()
     {
-        string? env = Environment.GetEnvironmentVariable("DOTLLM_INKLING2_DSPARK_GGUF");
-        if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
+        string? env = TestModelSizeCap.EnvPath("DOTLLM_INKLING2_DSPARK_GGUF");
+        if (!string.IsNullOrEmpty(env) && File.Exists(env)) return TestModelSizeCap.Gate(env);   // #2450
         string hub = Environment.GetEnvironmentVariable("HF_HUB_CACHE")
             ?? Path.Combine(Environment.GetEnvironmentVariable("HF_HOME") is { Length: > 0 } h ? h : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache", "huggingface"), "hub");
         string snaps = Path.Combine(hub, "models--unsloth--Inkling-2-Mini-GGUF", "snapshots");
@@ -56,7 +57,7 @@ public sealed class Inkling2DSparkTests : IClassFixture<DSparkFixture>
         foreach (var d in Directory.GetDirectories(snaps))
         {
             string p = Path.Combine(d, "dspark-Inkling-2-Mini-Q8_0.gguf");
-            if (File.Exists(p)) return p;
+            if (File.Exists(p)) return TestModelSizeCap.Gate(p);   // #2450
         }
         return null;
     }

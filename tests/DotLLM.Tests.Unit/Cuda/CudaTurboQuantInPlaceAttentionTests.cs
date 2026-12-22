@@ -587,7 +587,7 @@ public sealed unsafe class CudaTurboQuantInPlaceAttentionTests : IDisposable
 
     private void TqDecodeRunsEagerCore(int bits)
     {
-        string modelPath = Environment.GetEnvironmentVariable("DOTLLM_SMOLLM_Q8_GGUF")
+        string modelPath = TestModelSizeCap.EnvPath("DOTLLM_SMOLLM_Q8_GGUF")
             ?? TestFixtureResolver.ResolveFile([], "QuantFactory", "SmolLM-135M-GGUF", ["SmolLM-135M.Q8_0.gguf"], null).Path ?? "";
         Skip.If(!File.Exists(modelPath), $"SmolLM-135M Q8_0 GGUF not found at {modelPath}");
 
@@ -687,7 +687,7 @@ public sealed unsafe class CudaTurboQuantInPlaceAttentionTests : IDisposable
     public void Diagnostic_DriftFloor_OneUlpControl(int bits)
     {
         RequireKernels();
-        string modelPath = Environment.GetEnvironmentVariable("DOTLLM_SMOLLM_Q8_GGUF")
+        string modelPath = TestModelSizeCap.EnvPath("DOTLLM_SMOLLM_Q8_GGUF")
             ?? TestFixtureResolver.ResolveFile([], "QuantFactory", "SmolLM-135M-GGUF", ["SmolLM-135M.Q8_0.gguf"], null).Path ?? "";
         Skip.If(!File.Exists(modelPath), $"SmolLM-135M Q8_0 GGUF not found at {modelPath}");
         using var gguf = GgufFile.Open(modelPath);

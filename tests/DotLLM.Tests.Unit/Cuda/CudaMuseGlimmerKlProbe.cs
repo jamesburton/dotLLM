@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Tensors;
 using DotLLM.Cuda;
 using Xunit;
@@ -18,7 +19,7 @@ public sealed class CudaMuseGlimmerKlProbe
     [SkippableFact]
     public unsafe void DumpScoredLogits()
     {
-        string? gguf = Environment.GetEnvironmentVariable("DOTLLM_MUSE_KL_GGUF"), kld = Environment.GetEnvironmentVariable("DOTLLM_MUSE_KL_BASE"),
+        string? gguf = TestModelSizeCap.EnvPath("DOTLLM_MUSE_KL_GGUF"), kld = Environment.GetEnvironmentVariable("DOTLLM_MUSE_KL_BASE"),
             outPath = Environment.GetEnvironmentVariable("DOTLLM_MUSE_KL_OUT");
         Skip.If(gguf is null || kld is null || outPath is null, "DOTLLM_MUSE_KL_* not set");
         Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU available");
@@ -70,7 +71,7 @@ public sealed class CudaMuseGlimmerKlProbe
     [SkippableFact]
     public unsafe void DumpScoredLogitsHybrid()
     {
-        string? gguf = Environment.GetEnvironmentVariable("DOTLLM_MUSE_KL_GGUF"), kld = Environment.GetEnvironmentVariable("DOTLLM_MUSE_KL_BASE"),
+        string? gguf = TestModelSizeCap.EnvPath("DOTLLM_MUSE_KL_GGUF"), kld = Environment.GetEnvironmentVariable("DOTLLM_MUSE_KL_BASE"),
             outPath = Environment.GetEnvironmentVariable("DOTLLM_MUSE_KL_OUT");
         Skip.If(gguf is null || kld is null || outPath is null, "DOTLLM_MUSE_KL_* not set");
         Skip.IfNot(int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_MUSE_KL_GPU_LAYERS"), out int gpuLayers), "DOTLLM_MUSE_KL_GPU_LAYERS not set");

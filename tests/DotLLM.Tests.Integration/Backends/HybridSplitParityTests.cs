@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
@@ -202,7 +203,7 @@ public sealed class HybridSplitParityTests
     [SkippableFact]
     public void RealModel_FromEnvironment_SplitMatchesCpuAndGpu()
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_SPLIT_PARITY_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_SPLIT_PARITY_GGUF");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), "DOTLLM_SPLIT_PARITY_GGUF not set.");
         Skip.If(!CudaDevice.IsAvailable(), "No CUDA device available.");
         int[]? splits = Environment.GetEnvironmentVariable("DOTLLM_SPLIT_PARITY_LAYERS")?.Split(',').Select(int.Parse).ToArray();

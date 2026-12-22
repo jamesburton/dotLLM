@@ -408,7 +408,7 @@ public sealed class CudaFlashPrefillForwardHarness
 
     private static string? ResolveModelPath()
     {
-        string? env = Environment.GetEnvironmentVariable("DOTLLM_CUDA_FLASH_GGUF");
+        string? env = TestModelSizeCap.EnvPath("DOTLLM_CUDA_FLASH_GGUF");
         if (!string.IsNullOrWhiteSpace(env) && File.Exists(env)) return Path.GetFullPath(env);
 
         return TestFixtureResolver.ResolveFile([], "bartowski", "Llama-3.2-1B-Instruct-GGUF", ["Llama-3.2-1B-Instruct-Q8_0.gguf"], null).Path;
