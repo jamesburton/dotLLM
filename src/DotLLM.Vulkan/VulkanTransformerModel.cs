@@ -3609,7 +3609,10 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (model.IsDenseF16KvEligible && model.DefaultKvStorage.IsBlockQuantized())
             model.InitDenseBlockKvKernels(spvDir, model.DefaultKvStorage);   // #1884
         if (config.MuseGlimmer is not null)
+        {
             model._attnGateMul = SigmoidGateMulF32Kernel.Create(device, spvDir);
+            if (EmbedInjectF16Kernel.IsAvailable(spvDir)) model._imgInject = EmbedInjectF16Kernel.Create(device, spvDir);   // #2447
+        }
         if (config.Architecture == DotLLM.Core.Configuration.Architecture.GptOss)
             model.InitGptOss(spvDir);
         if (config.Architecture is DotLLM.Core.Configuration.Architecture.MiMoV2 or DotLLM.Core.Configuration.Architecture.Flint)
@@ -5543,6 +5546,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         //    buffer (see RecordEmbeddingGather below).
         ValidateTokenIds(tokenIds);
         UploadPositions(positions);
+        _imgActive = false;
+        if (_imageSpans is not null) StageImageRows(positions);   // #2447: before recording (a grown buffer invalidates the descriptor caches)
 
         // Gemma-4 dense-PLE (#734): build the per-layer input tensor on the host (exact CPU-oracle code) and
         // upload it BEFORE recording. Also size the cacheless shared-KV donor stash here (growth invalidates the
@@ -5593,9 +5598,12 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         {
             RecordEmbeddingGather(cmdBuf, tokenIds);
             BarrierAfterEmbeddingGather(cmdBuf);
+            if (_imgActive && ImageMutant == ImageInjectMutant.BeforeEmbedLora) RecordImageInject(cmdBuf, seqLen);   // mutant only
             // #2333: the embed_tokens LoRA delta joins the gathered base rows BEFORE the Gemma embedding scale (PEFT: the scale multiplies the adapted lookup).
             if (_currentLora is not null && ModelSiteMutantOrder != ModelSiteLoraMutantOrder.EmbeddingAfterScale)
                 ModelSite.ApplyEmbedding(cmdBuf, _currentLora, tokenIds, _state.HiddenState, Config.VocabSize, hiddenSize);
+            // #2447: image rows replace the token rows here, after the token-embedding delta (which must not touch them) and before the embedding norm (which they take).
+            if (_imgActive && ImageMutant == ImageInjectMutant.None) RecordImageInject(cmdBuf, seqLen);
         }
 
         // Gemma sqrt(hidden) embedding scaling — multiply the gathered
@@ -5615,6 +5623,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             _rmsnorm.Record(cmdBuf, _state.HiddenState, Gemma4OnesVec(), _state.HiddenState,
                 rowCount: seqLen, n: hiddenSize, eps: eps);
             BarrierComputeToCompute(cmdBuf);
+            if (_imgActive && ImageMutant == ImageInjectMutant.AfterNorm) RecordImageInject(cmdBuf, seqLen);   // mutant only
         }
         if (_currentLora is not null && !seedFromHidden && ModelSiteMutantOrder == ModelSiteLoraMutantOrder.EmbeddingAfterScale)
             ModelSite.ApplyEmbedding(cmdBuf, _currentLora, tokenIds, _state.HiddenState, Config.VocabSize, hiddenSize);   // mutant only: delta after the embedding scale
@@ -7101,6 +7110,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _relu2glu?.InvalidateDescriptorCache();
         _embedScale?.InvalidateDescriptorCache();
         _attnGateMul?.InvalidateDescriptorCache();
+        _imgInject?.InvalidateDescriptorCache();
         _embedGatherQ8?.InvalidateDescriptorCache();
         _add.InvalidateDescriptorCache();
         _biasAdd.InvalidateDescriptorCache();
@@ -12028,6 +12038,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _attentionQPosTiledKvF16?.Dispose();
         _gptOss?.Dispose();
         _attnGateMul?.Dispose();
+        DisposeVision();
         _ropeYarnInvFreq?.Dispose();
         _rope.Dispose();
         _ropeInvFreq?.Dispose();
