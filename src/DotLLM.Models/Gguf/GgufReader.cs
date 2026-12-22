@@ -207,6 +207,14 @@ public static class GgufReader
                 : MapGgufTensorType(rawType, name);
             ulong offset = reader.ReadUInt64();
 
+            // Some writers (e.g. bartowski's Cascade-3 GGUFs) emit every tensor with n_dims=4 and padded
+            // trailing 1s. ggml treats ne beyond ggml_n_dims as 1, so normalise to the canonical rank.
+            int rank = dims.Length;
+            while (rank > 1 && dims[rank - 1] == 1)
+                rank--;
+            if (rank != dims.Length)
+                dims = dims[..rank];
+
             tensors.Add(new GgufTensorDescriptor(name, new TensorShape(dims), quantType, offset));
         }
 
