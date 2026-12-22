@@ -129,7 +129,7 @@ public static class ChatCompletionEndpoint
         // answer (#1292); the context window still caps it below.
         int? thinkingBudget = plan.ThinkingBudget(request.ThinkingBudgetTokens ?? request.ReasoningBudgetTokens, view.Options.ReasoningBudget);
         int maxTokens = ReasoningSupport.WithAnswerReserve(
-            request.MaxTokens ?? state.EffectiveSamplingDefaultsFor(view).MaxTokens, thinkingBudget, view.Options.ReasoningAnswerReserve);
+            request.EffectiveMaxTokens ?? state.EffectiveSamplingDefaultsFor(view).MaxTokens, thinkingBudget, view.Options.ReasoningAnswerReserve);
         var promptError = RequestValidator.ValidatePromptLength(
             prompt, view.Tokenizer!, view.Config!.MaxSequenceLength,
             maxTokens, out int effectiveMaxTokens, out int promptTokenCount);

@@ -281,6 +281,12 @@ public sealed record ServerOptions
     public int ReasoningAnswerReserve { get; init; } = 8192;
 
     /// <summary>
+    /// The output cap for a request that sends none (<c>serve --max-tokens</c>), seeding <see cref="SamplingDefaults.MaxTokens"/>.
+    /// A model profile and <c>POST /v1/config</c> still override it. The context window still caps every request.
+    /// </summary>
+    public int DefaultMaxTokens { get; init; } = SamplingDefaults.DefaultMaxTokens;
+
+    /// <summary>
     /// Maximum prompt tokens per prefill forward pass (llama.cpp <c>-ub</c> / micro-batch analog).
     /// 0 = whole prompt in one forward pass. Null (not given) = the backend default: chunks of
     /// <see cref="ServerStartup.DefaultCudaDensePrefillChunkTokens"/> (f16) or <see cref="ServerStartup.DefaultCudaDenseQuantizedPrefillChunkTokens"/> (q8_0 / q4_0) on the dense CUDA non-paged path, one pass elsewhere
