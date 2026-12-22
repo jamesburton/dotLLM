@@ -655,6 +655,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
             submit);
         created._moe = moeKernels;
         created._spvDir = spvDir;
+        created._hostLayers = cpuLayers;   // caller-owned host weights: the DoRA norm pass reads them in place (#2375)
         created._hostTokenEmbed = tokenEmbedWeight;
         created._hostTokenEmbedQt = tokenEmbedQt;
         try
@@ -2857,6 +2858,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
     {
         _gumbelHostDrawer?.Dispose();
         _loraCache?.Dispose(); _loraTmp?.Dispose(); DisposeLoraKernels(); DisposeRoutingCapture();
+        _doraEpilogue?.Dispose(); _doraExpertEpilogue?.Dispose(); _doraCache?.Dispose();
         DisposeDFlash();
         // Phase 5f mirror — ForwardBatch lm_head scratch (null when never invoked).
         _batchScratch?.Dispose();

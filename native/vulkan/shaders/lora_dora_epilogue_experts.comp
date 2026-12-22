@@ -1,0 +1,35 @@
+#version 450
+// DoRA at the routed-expert sites (#2375): y[n, c] *= g[indices[n]][c] over the expanded MoE rows, F32 in place.
+//
+// y holds, per expanded row n (token x top-k slot), the base expert projection (no bias) plus the packed per-expert LoRA delta. The expert of row n is indices[n];
+// its per-output scale g is row `expert` of one F16 table [numExperts, cols] (two per uint word, element index expert * cols + c; an expert the adapter does not target holds 1.0).
+// An out-of-range expert leaves the row untouched (the delta kernel does the same). shift != 0 reads g[(c + shift) % cols]: a mutant, tests only.
+//
+// Dispatch: workgroup (256,1,1), groupCount (ceil(rows * cols / 256), 1, 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufG { uint gHalf[]; };
+layout(set = 0, binding = 1, std430) buffer BufY { float y[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufI { int indices[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint cols;
+    uint numExperts;
+    uint shift;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.rows * pc.cols) return;
+    uint row = i / pc.cols;
+    uint c = i % pc.cols;
+    int expert = indices[row];
+    if (expert < 0 || uint(expert) >= pc.numExperts) return;
+    uint cc = pc.shift == 0u ? c : (c + pc.shift) % pc.cols;
+    uint e = uint(expert) * pc.cols + cc;
+    vec2 h = unpackHalf2x16(gHalf[e >> 1]);
+    float g = (e & 1u) == 0u ? h.x : h.y;
+    y[i] = g * y[i];
+}
