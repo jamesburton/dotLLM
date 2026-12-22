@@ -63,6 +63,23 @@ public sealed class HybridDraftingTests : IDisposable
 
     private static RegexConstraint Constraint(string pattern) => RegexConstraint.Create(new LetterTokenizer(12), pattern);
 
+    /// <summary>A forced run ends before the image placeholder (#2447): the planner proposes that id from neither source.</summary>
+    [Fact]
+    public void ForcedRun_EndsBeforeTheBreakToken()
+    {
+        int[] run = Forced(Constraint("abcde"));
+        Assert.True(run.Length >= 4);
+        int[] Plan(int breakToken)
+        {
+            var buf = new int[16];
+            int n = new HybridDraftPlanner(new HybridDraftOptions(Forced: true, Suffix: false), [], [], breakToken: breakToken).Plan(Constraint("abcde"), 16, buf, out _);
+            return buf[..n];
+        }
+        Assert.Equal(run, Plan(-1));
+        Assert.Equal(run[..3], Plan(run[3]));
+        Assert.Empty(Plan(run[0]));
+    }
+
     private static int[] Forced(IDecodingConstraint c, int max = 16)
     {
         Span<int> dst = stackalloc int[max];
