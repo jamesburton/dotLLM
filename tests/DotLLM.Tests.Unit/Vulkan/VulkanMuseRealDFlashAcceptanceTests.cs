@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Models;
 using DotLLM.Cpu.Threading;
 using DotLLM.Core.Attention;
@@ -68,7 +69,7 @@ public sealed class VulkanMuseRealDFlashAcceptanceTests
     public void VulkanAcceptanceIsWithinTenPercentOfCpu_RealModel()
     {
         Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_MUSE_REAL_DFLASH") == "1", "opt-in: set DOTLLM_MUSE_REAL_DFLASH=1 (and the two GGUF paths) while holding the GPU and CPU locks");
-        string? trunk = Environment.GetEnvironmentVariable("DOTLLM_MUSE_GLIMMER_GGUF"), drafter = Environment.GetEnvironmentVariable("DOTLLM_MUSE_DFLASH_GGUF");
+        string? trunk = TestModelSizeCap.EnvPath("DOTLLM_MUSE_GLIMMER_GGUF"), drafter = TestModelSizeCap.EnvPath("DOTLLM_MUSE_DFLASH_GGUF");
         Skip.If(trunk is null || drafter is null || !File.Exists(trunk) || !File.Exists(drafter), "DOTLLM_MUSE_GLIMMER_GGUF / DOTLLM_MUSE_DFLASH_GGUF not set or missing");
         Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan device available");
 
