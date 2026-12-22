@@ -65,6 +65,51 @@ public sealed class TextGeneratorBlockDrafterGateTests : IDisposable
         return gen.Generate("p", new InferenceOptions { MaxTokens = maxTokens, Temperature = 0f });
     }
 
+    private static int[] ForwardsPerRequest(bool keepsContext, int requests, out string[] texts)
+    {
+        var rows = new List<int>();
+        var marks = new List<int>();
+        t_heat = 0;
+        using var model = new MtpSpeculativeDecoderTests.MockMtpModel(Next, t => Next(t), supportsMtp: true)
+        {
+            ComputeMemoryBytes = 8L << 30,
+            KeepsContextWhilePlain = keepsContext,
+            OnTrunkForward = r => { rows.Add(r); Spin(r == 1 ? 20 : 14 + 2 * r); },
+            OnDraftStep = () => Spin(5),
+        };
+        var gen = new TextGenerator(model, new Tok(), mtpEnabled: true, mtpAdaptive: true, speculativeCandidates: 3,
+            hybridDrafts: new DotLLM.Engine.Speculation.HybridDraftOptions(Forced: false, Suffix: false));
+        gen.MtpGate!.RecordSegment(usedMtp: false, decodeTokens: 40, decodeMs: 40 * 20.0);
+        texts = new string[requests];
+        for (int i = 0; i < requests; i++)
+        {
+            marks.Add(rows.Count);
+            texts[i] = gen.Generate("p", new InferenceOptions { MaxTokens = 40, Temperature = 0f }).Text;
+        }
+        marks.Add(rows.Count);
+        var counts = new int[requests];
+        for (int i = 0; i < requests; i++) counts[i] = marks[i + 1] - marks[i];
+        return counts;
+    }
+
+    [Fact]
+    public void BlockDrafter_IsWarmedOnce_WithAVerifyShapedForward_BeforeTheFirstRound()
+    {
+        // The same prompt twice on one model: the first request runs one throw-away K+1 row forward more than the second (the second finds the model warm).
+        var counts = ForwardsPerRequest(keepsContext: true, requests: 2, out var texts);
+        Assert.Equal(counts[1] + 1, counts[0]);
+        // The throw-away rows are rolled back: both requests decode the same text as a request on a model that never warmed.
+        Assert.Equal(texts[0], texts[1]);
+        Assert.Equal(Reference().Substring(0, texts[0].Length), texts[0]);
+    }
+
+    [Fact]
+    public void Control_NonBlockDrafter_IsNotWarmed_SoTheWarmUpTestCanFail()
+    {
+        var counts = ForwardsPerRequest(keepsContext: false, requests: 2, out _);
+        Assert.Equal(counts[1], counts[0]);
+    }
+
     [Fact]
     public void ShortRequest_ALosingDrafter_IsPausedAfterThreeRounds()
     {
