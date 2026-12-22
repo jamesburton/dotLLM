@@ -104,6 +104,31 @@ public sealed class TextGeneratorBlockDrafterGateTests : IDisposable
     }
 
     [Fact]
+    public void WarmUp_RollsTheThrowAwayRowsBackOutOfTheKvCache()
+    {
+        t_heat = 0;
+        using var kv = new DotLLM.Engine.KvCache.SimpleKvCache(1, 1, 4, 64);
+        using var model = new MtpSpeculativeDecoderTests.MockMtpModel(Next, t => Next(t), supportsMtp: true)
+        {
+            ComputeMemoryBytes = 8L << 30,
+            KeepsContextWhilePlain = true,
+            OnTrunkForward = rows =>
+            {
+                // The forward writes its rows into the cache as a real model does.
+                using var k = DotLLM.Core.Tensors.UnmanagedTensor.Allocate(new DotLLM.Core.Tensors.TensorShape(rows, 4), DotLLM.Core.Tensors.DType.Float32, -1);
+                var pos = new int[rows];
+                for (int i = 0; i < rows; i++) pos[i] = kv.CurrentLength + i;
+                kv.Update(k, k, pos, 0);
+            },
+        };
+        using var state = model.CreateMtpState()!;
+        Assert.Equal(0, kv.CurrentLength);
+        Assert.True(MtpWarmUp.EnsureWarm(model, kv, state, drafts: 3));
+        Assert.Equal(0, kv.CurrentLength);
+        Assert.False(MtpWarmUp.EnsureWarm(model, kv, state, drafts: 3));   // once per model
+    }
+
+    [Fact]
     public void Control_NonBlockDrafter_IsNotWarmed_SoTheWarmUpTestCanFail()
     {
         var counts = ForwardsPerRequest(keepsContext: false, requests: 2, out _);
