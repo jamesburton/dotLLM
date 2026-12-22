@@ -181,31 +181,41 @@ public sealed class MuseGlimmerVulkanVisionEncoderTests : IDisposable
     }
 
     /// <summary>
-    /// Biases and LayerNorm gains / shifts are F32 in the file and stored F16 on the device (CLAUDE.md rule 1). Against the F32-stored measurement arm, on the same image and the tower's own
-    /// input: the F16 arm must stay well inside the per-block gate's scale (relL2 below 1e-3 at the projected output, so the storage change is not what the parity gates measure).
+    /// Biases and LayerNorm gains / shifts are F32 in the file and stored in 2 bytes on the device (CLAUDE.md rule 1). Every one of them is already a BF16 value (a BF16 checkpoint), so
+    /// the default is BF16 and must be bit-identical to the F32-stored measurement arm at every checkpoint. The F16 arm is the sensitivity check: it rounds the values below F16's
+    /// normal range, so it must differ from the F32 arm (proving the arm switch reaches the kernels) while staying within half the per-block gate. Judged block by block on llama.cpp's
+    /// recorded inputs: a whole encode is NOT the instrument, 50 blocks amplify any perturbation (the CPU encoder itself is 0.04..0.29 from llama.cpp end to end), so those are printed only.
     /// </summary>
     [SkippableFact]
-    public void F16VectorStorage_MatchesTheF32Arm()
+    public void VectorStorage_MatchesTheF32Arm()
     {
         Skip.If(Environment.GetEnvironmentVariable("DOTLLM_SKIP_VULKAN") == "1", "DOTLLM_SKIP_VULKAN=1");
         Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan device available on this host.");
         string mmproj = GlimmerVisionFixtures.ResolveMmproj(), spv = BonsaiVulkanVisionKernelTests.ResolveSpvDir();
-        using var f16 = VulkanMuseGlimmerVisionEncoder.Load(_dev ??= VulkanDevice.Create(), mmproj, spv);
+        using var def = VulkanMuseGlimmerVisionEncoder.Load(_dev ??= VulkanDevice.Create(), mmproj, spv);
         using var f32 = VulkanMuseGlimmerVisionEncoder.Load(_dev, mmproj, spv, vectorPrecision: VisionEmbedPrecision.F32);
-        Assert.Equal(VisionEmbedPrecision.F16, f16.VectorPrecision);
-        f16.PosembZeroPadding = f32.PosembZeroPadding = false;
-        double worst = 0;
+        using var f16 = VulkanMuseGlimmerVisionEncoder.Load(_dev, mmproj, spv, vectorPrecision: VisionEmbedPrecision.F16);
+        Assert.Equal(VisionEmbedPrecision.BF16, def.VectorPrecision);
+        def.PosembZeroPadding = f32.PosembZeroPadding = f16.PosembZeroPadding = false;
+        double worstDef = 0, worstF16 = 0, worstRatio = 0;
         foreach (string name in GlimmerVisionFixtures.Images)
         {
             var o = GlimmerVisionFixtures.LoadOracle(name);
-            using var a = f16.Encode(o.Image); using var b = f32.Encode(o.Image);
-            float[] fa = BonsaiVulkanVisionEncoderTests.Floats(a), fb = BonsaiVulkanVisionEncoderTests.Floats(b), want = o.Embd();
-            double rel = GlimmerVisionFixtures.RelL2(fa, fb);
-            worst = Math.Max(worst, rel);
-            _out.WriteLine($"{name}: projected relL2 F16 vs F32 vectors {rel:E2}; vs llama.cpp: F16 {GlimmerVisionFixtures.RelL2(fa, want):E2}, F32 {GlimmerVisionFixtures.RelL2(fb, want):E2}");
+            var inputs = BlockInputs(o);
+            var a = Gpu(def, o.Image, inputs); var b = Gpu(f32, o.Image, inputs); var c = Gpu(f16, o.Image, inputs);
+            var edef = Errors(a, b); var ef16 = Errors(c, b);
+            foreach (var (cp, rel) in ef16) worstRatio = Math.Max(worstRatio, double.IsNaN(rel) ? double.PositiveInfinity : rel / GateOf(cp));
+            var wd = WorstOf(edef); var wf = WorstOf(ef16);
+            worstDef = Math.Max(worstDef, wd.Rel); worstF16 = Math.Max(worstF16, wf.Rel);
+            using var ea = def.Encode(o.Image); using var eb = f32.Encode(o.Image); using var ec = f16.Encode(o.Image);
+            float[] fa = BonsaiVulkanVisionEncoderTests.Floats(ea), fb = BonsaiVulkanVisionEncoderTests.Floats(eb), fc = BonsaiVulkanVisionEncoderTests.Floats(ec), want = o.Embd();
+            _out.WriteLine($"{name}: per block, worst BF16 (default) vs F32 vectors {wd}, F16 vs F32 {wf}; whole encode (chaotic, report): BF16 vs F32 {GlimmerVisionFixtures.RelL2(fa, fb):E2}, "
+                + $"F16 vs F32 {GlimmerVisionFixtures.RelL2(fc, fb):E2}; vs llama.cpp BF16 {GlimmerVisionFixtures.RelL2(fa, want):E2} / F16 {GlimmerVisionFixtures.RelL2(fc, want):E2} / F32 {GlimmerVisionFixtures.RelL2(fb, want):E2}");
         }
-        _out.WriteLine($"vector bytes: F16 arm {f16.WeightBytes - f32.WeightBytes:N0} B relative to the F32 arm (negative = saved)");
-        Assert.True(worst < 1e-3, $"F16 bias / norm storage moves the projected output by {worst:E2}");
+        _out.WriteLine($"vector bytes: default arm {def.WeightBytes - f32.WeightBytes:N0} B relative to the F32 arm (negative = saved); worst BF16 {worstDef:E2}, F16 {worstF16:E2} ({worstRatio:F3} of the gate)");
+        Assert.Equal(0, worstDef);
+        Assert.True(worstF16 > 0, "the F16 arm equals the F32 arm: the vector-precision switch does not reach the kernels, so the BF16 identity proves nothing");
+        Assert.True(worstRatio < 0.5, $"F16 vector storage moves a checkpoint by {worstRatio:F2} of its gate");
     }
 
     /// <summary>Report: the largest |value| of every stored activation, per block, in the BF16 arm (which buffers would overflow F16).</summary>

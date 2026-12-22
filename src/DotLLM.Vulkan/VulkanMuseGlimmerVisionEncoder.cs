@@ -145,7 +145,7 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
     /// <param name="maxTokens">Merged-token cap per image; default from the environment.</param>
     /// <param name="embedPrecision">Storage of the patch and position tables (default F16).</param>
     /// <param name="allowCoopmat">False forces the scalar GEMM tile.</param>
-    /// <param name="vectorPrecision">Storage of biases and LayerNorm gains / shifts (F32 in the file): F16 by default (BF16 when a value is outside the F16 range); F32 is the measurement arm.</param>
+    /// <param name="vectorPrecision">Storage of biases and LayerNorm gains / shifts (F32 in the file): by default BF16 when that is lossless (every value already a BF16 value), else F16 (BF16 when a value is outside the F16 range); F32 is the measurement arm.</param>
     public static VulkanMuseGlimmerVisionEncoder Load(VulkanDevice device, string mmprojPath, string spvDir, int? maxTokens = null, VisionEmbedPrecision? embedPrecision = null, bool allowCoopmat = true,
         VisionEmbedPrecision? vectorPrecision = null)
     {
@@ -206,16 +206,22 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
                 count = checked((int)c);
                 return gguf.TensorDataPointer(d);
             }
-            // Biases and LayerNorm gains / shifts: F16 unless a value is outside its range (then BF16 for all of them), F32 only as the measurement arm.
-            _vecPrecision = vectorPrecision ?? VisionEmbedPrecision.F16;
-            if (_vecPrecision == VisionEmbedPrecision.F16)
+            // Biases and LayerNorm gains / shifts, 2 bytes each: BF16 when every value is exactly a BF16 value (lossless; true of this file, whose F32 tensors come from a BF16
+            // checkpoint), else F16 unless a value is outside its range (then BF16). F32 only as the measurement arm.
+            if (vectorPrecision is { } vp) _vecPrecision = vp;
+            else
+            {
+                bool bf16Exact = true, inF16 = true;
                 foreach (var (name, d) in t)
                     if (name.StartsWith("v.", StringComparison.Ordinal) && (name.EndsWith(".bias", StringComparison.Ordinal) || name.Contains("ln", StringComparison.Ordinal) && name.EndsWith(".weight", StringComparison.Ordinal))
                         && d.QuantizationType == QuantizationType.F32 && d.Shape.Rank == 1)
                     {
                         var span = new ReadOnlySpan<float>((void*)gguf.TensorDataPointer(d), (int)d.Shape[0]);
-                        if (System.Numerics.Tensors.TensorPrimitives.MaxMagnitude(span) > 65504f) { _vecPrecision = VisionEmbedPrecision.BF16; break; }
+                        if (System.Numerics.Tensors.TensorPrimitives.MaxMagnitude(span) > 65504f) inF16 = false;
+                        if (bf16Exact) foreach (float f in span) if ((BitConverter.SingleToUInt32Bits(f) & 0xFFFFu) != 0) { bf16Exact = false; break; }
                     }
+                _vecPrecision = bf16Exact || !inF16 ? VisionEmbedPrecision.BF16 : VisionEmbedPrecision.F16;
+            }
             VulkanDevice.Buffer F32(string n)
             {
                 nint p = F32Ptr(n, out int count);
@@ -317,11 +323,20 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
     /// </summary>
     private VulkanDevice.Buffer? TryTableOnDevice(nint src, nint add, int count, VisionEmbedPrecision precision, long bytes)
     {
-        if (!VulkanWeightImportPolicy.TryImport(_device, src, (long)count * 4, out var ia)) return null;
-        VulkanDevice.Buffer? ib = null;
+        long srcBytes = (long)count * 4;
+        // DirectStorage's persistent load only ENQUEUES the read (it lands at the model's seal), so a kernel run straight after would read unfilled memory:
+        // the transient batch waits for the read. Otherwise the file pages are imported in place (UMA), which needs no wait.
+        var items = add != 0 ? new[] { (src, srcBytes), (add, srcBytes) } : new[] { (src, srcBytes) };
+        List<VulkanDevice.Buffer>? direct = null;
+        VulkanDevice.Buffer? ia = null, ib = null;
+        if (VulkanWeightImportPolicy.TryDirectTransientBatch(_device, items, out var got)) { direct = got; ia = got[0]; ib = add != 0 ? got[1] : null; }
         try
         {
-            if (add != 0 && !VulkanWeightImportPolicy.TryImport(_device, add, (long)count * 4, out ib)) return null;
+            if (direct is null)
+            {
+                if (!VulkanWeightImportPolicy.TryImport(_device, src, srcBytes, out ia, allowDirect: false)) return null;
+                if (add != 0 && !VulkanWeightImportPolicy.TryImport(_device, add, srcBytes, out ib, allowDirect: false)) return null;
+            }
             var buf = _device.AllocateDeviceLocal(bytes);
             try
             {
@@ -333,10 +348,14 @@ public sealed unsafe class VulkanMuseGlimmerVisionEncoder : IImageEncoder
             }
             catch { buf.Dispose(); throw; }
             DeviceConvertedTableBytes += bytes;
-            _tableImportBytes += (long)count * 4 * (add != 0 ? 2 : 1);
+            _tableImportBytes += direct is null ? srcBytes * (add != 0 ? 2 : 1) : 0;
             return buf;
         }
-        finally { ia!.Dispose(); ib?.Dispose(); }
+        finally
+        {
+            if (direct is not null) VulkanWeightImportPolicy.ReleaseDirectTransientBatch(_device, direct);
+            else { ia?.Dispose(); ib?.Dispose(); }
+        }
     }
 
     /// <summary>Bytes of F16 / BF16 tables (patch, position, and the bias / norm vectors) produced on the device from imported F32 pages, without a host bounce.</summary>
