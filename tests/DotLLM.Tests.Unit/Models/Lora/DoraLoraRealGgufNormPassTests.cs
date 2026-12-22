@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Lora;
 using DotLLM.Core.Tensors;
@@ -18,11 +19,13 @@ public sealed class DoraLoraRealGgufNormPassTests
     private readonly ITestOutputHelper _output;
     public DoraLoraRealGgufNormPassTests(ITestOutputHelper output) => _output = output;
 
-    [Fact]
+    [SkippableFact]
     public unsafe void NormPass_OnARealGguf_ReportsTimeAndBytes()
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_DORA_NORMPASS_GGUF");
-        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;   // opt-in measurement
+        string? raw = Environment.GetEnvironmentVariable("DOTLLM_DORA_NORMPASS_GGUF");
+        Skip.If(string.IsNullOrEmpty(raw) || !File.Exists(raw), "opt-in measurement: set DOTLLM_DORA_NORMPASS_GGUF to a dense GGUF");
+        TestModelSizeCap.SkipIfOver(raw);   // #2450: reported as Skipped, never as a pass
+        string path = raw!;
         int rank = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_DORA_RANK"), out int r) ? r : 16;
 
         using var gguf = GgufFile.Open(path);

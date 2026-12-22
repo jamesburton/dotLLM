@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Globalization;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
@@ -20,8 +21,8 @@ public sealed class CudaRecurrentPrefixSnapshotAcceptanceTests(ITestOutputHelper
     [SkippableFact]
     public void RealBonsai_AlternatingGrowingPrefixes_ReusesEachConversation()
     {
-        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_PREFIX_SNAPSHOT_REAL") != "1", "Set DOTLLM_PREFIX_SNAPSHOT_REAL=1 for the real-model acceptance run.");
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_BONSAI_PQ2_0_GGUF");
+        Skip.If(TestModelSizeCap.EnvPath("DOTLLM_PREFIX_SNAPSHOT_REAL") != "1", "Set DOTLLM_PREFIX_SNAPSHOT_REAL=1 for the real-model acceptance run.");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_BONSAI_PQ2_0_GGUF");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), "Set DOTLLM_BONSAI_PQ2_0_GGUF to a cached Bonsai checkpoint.");
         Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU available");
         string ptx = Path.Combine(AppContext.BaseDirectory, "ptx");

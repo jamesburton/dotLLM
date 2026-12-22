@@ -9,11 +9,15 @@ namespace DotLLM.Tests.Integration.Fixtures;
 /// </summary>
 internal sealed class FixtureLocation
 {
-    internal FixtureLocation(string? path, IReadOnlyList<string> probed)
+    internal FixtureLocation(string? path, IReadOnlyList<string> probed, string? capRefusal = null)
     {
         Path = path;
         Probed = probed;
+        CapRefusal = path is null ? capRefusal : null;
     }
+
+    /// <summary>When the fixture exists but exceeds <c>DOTLLM_TEST_MAX_MODEL_GB</c> (#2450): the reason. <c>null</c> otherwise.</summary>
+    public string? CapRefusal { get; }
 
     /// <summary>Resolved absolute path (file or directory), or <c>null</c> when not found.</summary>
     public string? Path { get; }
@@ -32,6 +36,11 @@ internal sealed class FixtureLocation
     public string SkipMessage(string description)
     {
         var sb = new System.Text.StringBuilder();
+        if (CapRefusal is not null)
+        {
+            sb.Append(CultureInfo.InvariantCulture, $"{description}: {CapRefusal}");
+            return sb.ToString();
+        }
         sb.Append(CultureInfo.InvariantCulture, $"Fixture not found: {description}. Probed:");
         foreach (string p in Probed)
             sb.Append(CultureInfo.InvariantCulture, $"{Environment.NewLine}  - {p}");
@@ -96,6 +105,7 @@ internal static class TestFixtureResolver
         ArgumentNullException.ThrowIfNull(fileNames);
 
         var probed = new List<string>();
+        string? capRefusal = null;
 
         foreach (string envVar in envVars)
         {
@@ -107,12 +117,12 @@ internal static class TestFixtureResolver
             }
 
             probed.Add($"${envVar}={raw}");
-            if (File.Exists(raw))
+            if (File.Exists(raw) && Admit(System.IO.Path.GetFullPath(raw), ref capRefusal))
                 return new FixtureLocation(System.IO.Path.GetFullPath(raw), probed);
 
             if (Directory.Exists(raw))
             {
-                string? hit = FirstExisting(raw, fileNames, probed);
+                string? hit = FirstExisting(raw, fileNames, probed, ref capRefusal);
                 if (hit is not null)
                     return new FixtureLocation(hit, probed);
             }
@@ -120,19 +130,19 @@ internal static class TestFixtureResolver
 
         foreach (string dir in DotLlmCacheDirectories(org, repo).Concat(extraDirectories ?? []))
         {
-            string? hit = FirstExisting(dir, fileNames, probed);
+            string? hit = FirstExisting(dir, fileNames, probed, ref capRefusal);
             if (hit is not null)
                 return new FixtureLocation(hit, probed);
         }
 
         foreach (string snapshot in HuggingFaceSnapshotDirectories(org, repo, probed))
         {
-            string? hit = FirstExistingRecursive(snapshot, fileNames);
+            string? hit = FirstExistingRecursive(snapshot, fileNames, ref capRefusal);
             if (hit is not null)
                 return new FixtureLocation(hit, probed);
         }
 
-        return new FixtureLocation(null, probed);
+        return new FixtureLocation(null, probed, capRefusal);
     }
 
     /// <summary>
@@ -165,6 +175,7 @@ internal static class TestFixtureResolver
         ArgumentNullException.ThrowIfNull(requiredEntries);
 
         var probed = new List<string>();
+        string? capRefusal = null;
 
         foreach (string envVar in envVars)
         {
@@ -179,29 +190,39 @@ internal static class TestFixtureResolver
             string candidate = File.Exists(raw)
                 ? System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(raw))!
                 : raw;
-            if (QualifiesAsDirectory(candidate, requiredEntries))
+            if (QualifiesAsDirectory(candidate, requiredEntries) && Admit(System.IO.Path.GetFullPath(candidate), ref capRefusal))
                 return new FixtureLocation(System.IO.Path.GetFullPath(candidate), probed);
         }
 
         foreach (string dir in DotLlmCacheDirectories(org, repo).Concat(extraDirectories ?? []))
         {
             probed.Add(dir);
-            if (QualifiesAsDirectory(dir, requiredEntries))
+            if (QualifiesAsDirectory(dir, requiredEntries) && Admit(System.IO.Path.GetFullPath(dir), ref capRefusal))
                 return new FixtureLocation(System.IO.Path.GetFullPath(dir), probed);
         }
 
         foreach (string snapshot in HuggingFaceSnapshotDirectories(org, repo, probed))
         {
-            if (QualifiesAsDirectory(snapshot, requiredEntries))
+            if (QualifiesAsDirectory(snapshot, requiredEntries) && Admit(snapshot, ref capRefusal))
                 return new FixtureLocation(snapshot, probed);
         }
 
-        return new FixtureLocation(null, probed);
+        return new FixtureLocation(null, probed, capRefusal);
     }
 
     /// <summary>Convenience overload for the common single-override case.</summary>
     public static FixtureLocation ResolveDirectory(string envVar, string org, string repo, params string[] requiredEntries)
         => ResolveDirectory([envVar], org, repo, requiredEntries, extraDirectories: null);
+
+    /// <summary>Applies <see cref="TestModelSizeCap"/> (#2450); remembers the first refusal so the skip message can name it.</summary>
+    private static bool Admit(string path, ref string? capRefusal)
+    {
+        string? refusal = TestModelSizeCap.CheckPath(path);
+        if (refusal is null)
+            return true;
+        capRefusal ??= refusal;
+        return false;
+    }
 
     // ── Probe sources ──
 
@@ -293,7 +314,7 @@ internal static class TestFixtureResolver
 
     // ── Probing primitives ──
 
-    private static string? FirstExisting(string dir, IReadOnlyList<string> fileNames, List<string> probed)
+    private static string? FirstExisting(string dir, IReadOnlyList<string> fileNames, List<string> probed, ref string? capRefusal)
     {
         if (fileNames.Count == 0)
         {
@@ -308,10 +329,10 @@ internal static class TestFixtureResolver
             if (IsGlob(name))
             {
                 string? match = FirstGlobMatch(dir, name);
-                if (match is not null)
+                if (match is not null && Admit(match, ref capRefusal))
                     return match;
             }
-            else if (File.Exists(full))
+            else if (File.Exists(full) && Admit(System.IO.Path.GetFullPath(full), ref capRefusal))
             {
                 return System.IO.Path.GetFullPath(full);
             }
@@ -348,12 +369,12 @@ internal static class TestFixtureResolver
     /// Multi-quant GGUF repos nest files one level down (<c>snapshots/{sha}/UD-Q4_K_M/*.gguf</c>),
     /// so the hub probe searches the whole snapshot rather than just its root.
     /// </summary>
-    private static string? FirstExistingRecursive(string dir, IReadOnlyList<string> fileNames)
+    private static string? FirstExistingRecursive(string dir, IReadOnlyList<string> fileNames, ref string? capRefusal)
     {
         foreach (string name in fileNames)
         {
             string direct = System.IO.Path.Combine(dir, name);
-            if (File.Exists(direct))
+            if (File.Exists(direct) && Admit(System.IO.Path.GetFullPath(direct), ref capRefusal))
                 return System.IO.Path.GetFullPath(direct);
 
             string[] hits;
@@ -373,7 +394,8 @@ internal static class TestFixtureResolver
             if (hits.Length > 0)
             {
                 Array.Sort(hits, StringComparer.Ordinal);
-                return System.IO.Path.GetFullPath(hits[0]);
+                if (Admit(System.IO.Path.GetFullPath(hits[0]), ref capRefusal))
+                    return System.IO.Path.GetFullPath(hits[0]);
             }
         }
 

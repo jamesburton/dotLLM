@@ -140,7 +140,7 @@ public sealed class CudaForwardPerfHarness
 
         foreach (string envVar in envVars)
         {
-            string? envPath = Environment.GetEnvironmentVariable(envVar);
+            string? envPath = TestModelSizeCap.EnvPath(envVar);
             if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
                 return Path.GetFullPath(envPath);
         }

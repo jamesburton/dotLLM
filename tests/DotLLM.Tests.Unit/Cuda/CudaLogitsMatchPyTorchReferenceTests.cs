@@ -504,7 +504,7 @@ public sealed class CudaLogitsMatchPyTorchReferenceTests
 
     private static string? ResolveCheckpointRoot(string envVar, string conventional)
     {
-        string? env = Environment.GetEnvironmentVariable(envVar);
+        string? env = TestModelSizeCap.EnvPath(envVar);
         if (!string.IsNullOrWhiteSpace(env) && ContainsSafetensorsCheckpoint(env)) return env;
         if (ContainsSafetensorsCheckpoint(conventional)) return conventional;
         return null;

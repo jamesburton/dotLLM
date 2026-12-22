@@ -1,4 +1,5 @@
-﻿using DotLLM.Core.Configuration;
+﻿using DotLLM.Tests.Integration.Fixtures;
+using DotLLM.Core.Configuration;
 using DotLLM.Core.Tensors;
 using DotLLM.Models.Gguf;
 using DotLLM.Tokenizers.Bpe;
@@ -224,7 +225,7 @@ public sealed class VulkanSplitDecodeMoeParityTests
 
     private static string? ResolveModelPath()
     {
-        string? env = Environment.GetEnvironmentVariable("DOTLLM_SPLIT_PARITY_MOE_GGUF");
+        string? env = TestModelSizeCap.EnvPath("DOTLLM_SPLIT_PARITY_MOE_GGUF");
         if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
         string conventional = "C:/Development/gguf-cache/Qwen-AgentWorld-35B-A3B-UD-Q4_K_M.gguf";
         return File.Exists(conventional) ? conventional : null;

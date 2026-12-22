@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Configuration;
 using DotLLM.Models.Gguf;
 using DotLLM.Vulkan;
@@ -25,7 +26,7 @@ public sealed class Glm4MoeIqV2RealTensorTests
     [InlineData("blk.1.ffn_down_exps.weight", QuantizationType.IQ4_NL)]   // M 4096, K 1408 (44 blocks: partial U=2 chunk)
     public void RealExpertBank_V2_MatchesV1AndOracle(string tensor, QuantizationType qt)
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_GLM4MOE_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_GLM4MOE_GGUF");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), "DOTLLM_GLM4MOE_GGUF not set");
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var device = VulkanDevice.Create();

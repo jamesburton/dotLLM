@@ -1,0 +1,18 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+// Muse Glimmer 1.5 vision-tower LoRA (issue #2447): the patch-embedding input rows (F16 [n][588], window order perm[]) that gvit_patch_embd gathers inside its tile load, as a plain matrix
+// for the LoRA stage-1 kernel. Only dispatched when the adapter has a patch-embedding site.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer BufPix { uint16_t pix[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufRows { uint16_t rows[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufPerm { uint perm[]; };
+
+layout(push_constant) uniform PushConstants { uint gw; uint imgW; uint n; } pc;
+
+void main() {
+    uint k = gl_GlobalInvocationID.x, t = gl_GlobalInvocationID.y;
+    if (k >= 588u || t >= pc.n) return;
+    uint p = perm[t], c = k / 196u, rem = k - c * 196u, ky = rem / 14u, kx = rem - ky * 14u;
+    rows[t * 588u + k] = pix[(((p / pc.gw) * 14u + ky) * pc.imgW + (p % pc.gw) * 14u + kx) * 3u + c];
+}

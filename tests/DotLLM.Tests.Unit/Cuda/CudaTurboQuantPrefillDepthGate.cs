@@ -43,10 +43,10 @@ public sealed unsafe class CudaTurboQuantPrefillDepthGate
 
     private static string ModelPath(string model) => model switch
     {
-        "qwen3-4b" => Environment.GetEnvironmentVariable("DOTLLM_QWEN3_4B_GGUF")
+        "qwen3-4b" => TestModelSizeCap.Gate(TestModelSizeCap.EnvPath("DOTLLM_QWEN3_4B_GGUF"))
             ?? TestFixtureResolver.ResolveFile([], "bartowski", "Qwen_Qwen3-4B-Instruct-2507-GGUF",
                                                ["Qwen_Qwen3-4B-Instruct-2507-Q4_K_M.gguf"], null).Path ?? "",
-        "qwen2.5-0.5b" => Environment.GetEnvironmentVariable("DOTLLM_QWEN25_05B_GGUF")
+        "qwen2.5-0.5b" => TestModelSizeCap.Gate(TestModelSizeCap.EnvPath("DOTLLM_QWEN25_05B_GGUF"))
             ?? TestFixtureResolver.ResolveFile([], "Qwen", "Qwen2.5-0.5B-Instruct-GGUF", ["qwen2.5-0.5b-instruct-q8_0.gguf"], null).Path ?? "",
         _ => throw new ArgumentOutOfRangeException(nameof(model)),
     };
