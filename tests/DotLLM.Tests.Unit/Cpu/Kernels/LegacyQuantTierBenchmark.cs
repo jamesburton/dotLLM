@@ -129,6 +129,15 @@ public sealed unsafe class LegacyQuantTierBenchmark
     [InlineData(QuantizationType.IQ4_NL, 1536, 576, 2)]
     [InlineData(QuantizationType.IQ4_NL, 1536, 576, 4)]
     [InlineData(QuantizationType.IQ4_NL, 1536, 576, 32)]
+    [InlineData(QuantizationType.IQ4_NL, 1856, 2688, 1)]      // #2432 Cascade-3 expert up (m = expert width, k = hidden)
+    [InlineData(QuantizationType.IQ4_NL, 1856, 2688, 4)]
+    [InlineData(QuantizationType.IQ4_NL, 1856, 2688, 16)]
+    [InlineData(QuantizationType.IQ4_NL, 1856, 2688, 64)]
+    [InlineData(QuantizationType.IQ4_NL, 1856, 2688, 128)]
+    [InlineData(QuantizationType.IQ4_NL, 2688, 1856, 4)]      // expert down
+    [InlineData(QuantizationType.IQ4_NL, 2688, 1856, 16)]
+    [InlineData(QuantizationType.IQ4_NL, 2688, 1856, 64)]
+    [InlineData(QuantizationType.IQ4_NL, 2688, 1856, 128)]
     public void Gemm_PackedVsDequantize_ColumnCrossover(QuantizationType qt, int m, int k, int n)
     {
         var rng = new Random(4891);
