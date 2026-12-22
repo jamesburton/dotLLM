@@ -50,7 +50,7 @@ public sealed class MuseGlimmerVisionEndToEndTests : IClassFixture<GlimmerTextFi
 
     public MuseGlimmerVisionEndToEndTests(GlimmerTextFixture fx, ITestOutputHelper output) { _fx = fx; _out = output; }
 
-    private static string ResolveText()
+    internal static string ResolveText()
     {
         var f = TestFixtureResolver.ResolveFile("DOTLLM_GLIMMER_Q4K_GGUF", GlimmerVisionFixtures.Org, GlimmerVisionFixtures.Repo, "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
         Skip.If(!f.Found, f.SkipMessage("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"));
@@ -101,49 +101,56 @@ public sealed class MuseGlimmerVisionEndToEndTests : IClassFixture<GlimmerTextFi
         model.ImageRowsBypassEmbeddingNormMutant = bypassNorm;
         try
         {
-            // the oracle's ids are [.. start][image][end ..]; hand the engine ONE placeholder and let it write start / end
-            var ids = new List<int>();
-            ids.AddRange(o.Before.Take(o.Before.Length - 1));
-            Assert.Equal(ImageStart, o.Before[^1]); Assert.Equal(ImageEnd, o.After[0]);
-            ids.Add(Patch);
-            ids.AddRange(o.After.Skip(1));
-            var (prompt, starts) = ImagePlaceholders.Expand(ids.ToArray(), Patch, [emb.Tokens], boundaries ? ImageStart : null, boundaries ? ImageEnd : null);
-            if (boundaries) Assert.Equal(o.Before.Concat(Enumerable.Repeat(Patch, emb.Tokens)).Concat(o.After).ToArray(), prompt);
-            var spans = new[] { new ImageSpan(starts[0], emb) };
-            var cfg = model.Config;
-            using var kv = new SimpleKvCache(Core.Attention.KvGeometry.FromConfig(cfg, model.SupportsCompactSlidingKv), prompt.Length + o.Gen.Length + 8);
-            float[] ours = [];
-            for (int at = 0; at < prompt.Length; at += chunk)
-            {
-                int len = Math.Min(chunk, prompt.Length - at);
-                using var t = model.ForwardWithImages(prompt.AsSpan(at, len), Enumerable.Range(at, len).ToArray(), -1, spans, kv, lastTokenLogitsOnly: true);
-                if (at + len == prompt.Length) ours = Row(t, 0, cfg.VocabSize);
-            }
-            var (kl, same) = BonsaiVisionEndToEndTests.FullKl(o.Logits0.AsSpan(0, o.NVocab), ours);
-            var gen = new List<int>();
-            int mism = 0, first = -1;
-            for (int r = 0; r < o.Gen.Length; r++)
-            {
-                int arg = Argmax(ours);
-                gen.Add(arg);
-                if (arg != o.Gen[r]) { mism++; if (first < 0) first = r; }
-                // teacher-forced over the oracle's continuation, so one early mismatch does not hide the later steps
-                using var step = model.Forward([o.Gen[r]], [prompt.Length + r], -1, kv, lastTokenLogitsOnly: true);
-                ours = Row(step, 0, cfg.VocabSize);
-            }
-            return new Result(kl, same, gen.ToArray(), mism, first);
+            return RunOn(model, len => new SimpleKvCache(Core.Attention.KvGeometry.FromConfig(model.Config, model.SupportsCompactSlidingKv), len), o, emb, boundaries, chunk);
         }
         finally { model.ImageRowsBypassEmbeddingNormMutant = false; }
     }
 
-    private static ImageEmbeddings Encode(DecodedImage image, bool zeroPadding = false)   // oracle comparisons use llama.cpp's clamp unless asked
+    /// <summary>The host-independent body of <see cref="Run"/>, shared with the Vulkan host's tests (#2447). Reads the LAST returned logits row, whatever row count the host returns.</summary>
+    internal static Result RunOn<TModel>(TModel model, Func<int, Core.Attention.IKvCache> kvFactory, E2eOracle o, ImageEmbeddings emb, bool boundaries = true, int chunk = int.MaxValue)
+        where TModel : Core.Models.IModel, IImageInputModel
+    {
+        // the oracle's ids are [.. start][image][end ..]; hand the engine ONE placeholder and let it write start / end
+        var ids = new List<int>();
+        ids.AddRange(o.Before.Take(o.Before.Length - 1));
+        Assert.Equal(ImageStart, o.Before[^1]); Assert.Equal(ImageEnd, o.After[0]);
+        ids.Add(Patch);
+        ids.AddRange(o.After.Skip(1));
+        var (prompt, starts) = ImagePlaceholders.Expand(ids.ToArray(), Patch, [emb.Tokens], boundaries ? ImageStart : null, boundaries ? ImageEnd : null);
+        if (boundaries) Assert.Equal(o.Before.Concat(Enumerable.Repeat(Patch, emb.Tokens)).Concat(o.After).ToArray(), prompt);
+        var spans = new[] { new ImageSpan(starts[0], emb) };
+        var cfg = model.Config;
+        using var kv = kvFactory(prompt.Length + o.Gen.Length + 8);
+        float[] ours = [];
+        for (int at = 0; at < prompt.Length; at += chunk)
+        {
+            int len = Math.Min(chunk, prompt.Length - at);
+            using var t = model.ForwardWithImages(prompt.AsSpan(at, len), Enumerable.Range(at, len).ToArray(), -1, spans, kv, lastTokenLogitsOnly: true);
+            if (at + len == prompt.Length) ours = Row(t, t.Shape[0] - 1, cfg.VocabSize);
+        }
+        var (kl, same) = BonsaiVisionEndToEndTests.FullKl(o.Logits0.AsSpan(0, o.NVocab), ours);
+        var gen = new List<int>();
+        int mism = 0, first = -1;
+        for (int r = 0; r < o.Gen.Length; r++)
+        {
+            int arg = Argmax(ours);
+            gen.Add(arg);
+            if (arg != o.Gen[r]) { mism++; if (first < 0) first = r; }
+            // teacher-forced over the oracle's continuation, so one early mismatch does not hide the later steps
+            using var step = model.Forward([o.Gen[r]], [prompt.Length + r], -1, kv, lastTokenLogitsOnly: true);
+            ours = Row(step, step.Shape[0] - 1, cfg.VocabSize);
+        }
+        return new Result(kl, same, gen.ToArray(), mism, first);
+    }
+
+    internal static ImageEmbeddings Encode(DecodedImage image, bool zeroPadding = false)   // oracle comparisons use llama.cpp's clamp unless asked
     {
         using var enc = MuseGlimmerVisionEncoder.Load(GlimmerVisionFixtures.ResolveMmproj(), ThreadingConfig.Auto);
         enc.PosembZeroPadding = zeroPadding;
         return enc.Encode(image);
     }
 
-    private static ImageEmbeddings OracleEmbeddings(E2eOracle o, ImageEmbeddings shape)
+    internal static ImageEmbeddings OracleEmbeddings(E2eOracle o, ImageEmbeddings shape)
     {
         var e = new ImageEmbeddings(shape.GridWidth, shape.GridHeight, 6656, "oracle:" + o.Name);
         for (int i = 0; i < e.Rows.Length; i++) e.Rows[i] = (Half)o.Embd[i];
