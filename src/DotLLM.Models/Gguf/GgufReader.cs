@@ -174,6 +174,9 @@ public static class GgufReader
         }
     }
 
+    /// <summary>ggml's maximum tensor rank (GGML_MAX_DIMS); a header at this rank may be padded with trailing 1s.</summary>
+    private const int GgmlMaxDims = 4;
+
     /// <summary>
     /// Reads all tensor info entries from the current reader position.
     /// </summary>
@@ -207,13 +210,18 @@ public static class GgufReader
                 : MapGgufTensorType(rawType, name);
             ulong offset = reader.ReadUInt64();
 
-            // Some writers (e.g. bartowski's Cascade-3 GGUFs) emit every tensor with n_dims=4 and padded
-            // trailing 1s. ggml treats ne beyond ggml_n_dims as 1, so normalise to the canonical rank.
-            int rank = dims.Length;
-            while (rank > 1 && dims[rank - 1] == 1)
-                rank--;
-            if (rank != dims.Length)
-                dims = dims[..rank];
+            // Some writers (e.g. bartowski's Cascade-3 GGUFs) pad every tensor to GGML_MAX_DIMS (n_dims=4)
+            // with trailing 1s. Only that padded form is normalised to ggml_n_dims: a tensor written with
+            // n_dims < 4 keeps its declared rank, because gguf-py legitimately writes 2-D tensors with a unit
+            // last dim (rank-1 LoRA factors [K,1], qwen4exp ffn_gate_inp_shexp [n_embd,1]) and loaders check them as 2-D.
+            if (dims.Length == GgmlMaxDims)
+            {
+                int rank = dims.Length;
+                while (rank > 1 && dims[rank - 1] == 1)
+                    rank--;
+                if (rank != dims.Length)
+                    dims = dims[..rank];
+            }
 
             tensors.Add(new GgufTensorDescriptor(name, new TensorShape(dims), quantType, offset));
         }
