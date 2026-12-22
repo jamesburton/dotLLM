@@ -61,7 +61,7 @@ public sealed class TestModelCapCoverageTests
         var bad = new List<string>();
         foreach (var (rel, text) in sources)
         {
-            if (rel.EndsWith("Fixtures/TestModelSizeCap.cs", StringComparison.Ordinal)
+            if (rel.Contains("Fixtures/TestModelSizeCap", StringComparison.Ordinal)
                 || rel.EndsWith("Fixtures/TestFixtureResolver.cs", StringComparison.Ordinal)
                 || rel.EndsWith("Fixtures/TestModelSizeCapTests.cs", StringComparison.Ordinal)
                 || rel.EndsWith("Fixtures/TestModelCapCoverageTests.cs", StringComparison.Ordinal)

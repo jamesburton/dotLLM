@@ -19,7 +19,7 @@ namespace DotLLM.Tests.Integration.Fixtures;
 /// resolution; suites that locate files themselves call <see cref="Gate"/> or
 /// <see cref="SkipIfOver"/> on the path they are about to open.</para>
 /// </remarks>
-internal static class TestModelSizeCap
+internal static partial class TestModelSizeCap
 {
     /// <summary>The environment variable naming the cap in GiB.</summary>
     internal const string EnvVar = "DOTLLM_TEST_MAX_MODEL_GB";
@@ -112,13 +112,6 @@ internal static class TestModelSizeCap
             return null;
         }
         return value;
-    }
-
-    /// <summary>Throws <see cref="Xunit.SkipException"/> naming the cap when <paramref name="path"/> is over it. For <c>[SkippableFact]</c> tests.</summary>
-    internal static void SkipIfOver(string? path)
-    {
-        if (CheckPath(path) is { } message)
-            throw new Xunit.SkipException(message);
     }
 
     /// <summary>Sum of all shards (split GGUF/safetensors) or of every weight file in a directory.</summary>
