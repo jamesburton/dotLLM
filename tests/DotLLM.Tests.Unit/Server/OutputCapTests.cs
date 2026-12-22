@@ -57,6 +57,14 @@ public sealed class OutputCapTests : IDisposable
         Assert.Equal(16_384, new ServerOptions { Model = "m", ModelId = "m" }.DefaultMaxTokens);
     }
 
+    [Theory]
+    [InlineData(null, 16_384, 16_384, 2048)] // nothing chosen: a diffusion model keeps its old length
+    [InlineData(null, 16_384, 900, 900)]     // the window still wins
+    [InlineData(null, 6000, 6000, 6000)]     // a configured default is honoured
+    [InlineData(9000, 16_384, 9000, 9000)]   // so is a request's own cap
+    public void ADiffusionModelDoesNotRunToTheLargeBuiltInDefault(int? requested, int serverDefault, int effective, int expected)
+        => Assert.Equal(expected, DotLLM.Server.Endpoints.ChatCompletionEndpoint.DiffusionTargetLength(requested, serverDefault, effective));
+
     [Fact]
     public void ServeMaxTokensReachesTheServerOptions()
     {
