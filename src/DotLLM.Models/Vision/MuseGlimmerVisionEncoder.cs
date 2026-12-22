@@ -103,6 +103,12 @@ public sealed unsafe class MuseGlimmerVisionEncoder : IImageEncoder
     /// <summary>The patch GEMM input is rounded to F16 first, as llama.cpp does (its im2col emits F16): measured layer-0 relL2 1.7e-4 vs 8.5e-4 without (#2439). Off only as an A/B arm.</summary>
     internal bool Im2colF16Rounding { get; set; } = true;
 
+    /// <summary>
+    /// Test seam: GEMMs on the unquantised activations (the same weights, decoded to F32 one matrix at a time). The shipping path quantises every GEMM input to 8 bits, as ggml's CPU backend does;
+    /// this arm has no such noise, so it is the reference for a device tower that does not quantise activations (#2447).
+    /// </summary>
+    internal bool ExactActivations { get; set; }
+
     /// <summary>The merged-token cap in force.</summary>
     public int MaxTokens => _maxTokens;
 
@@ -429,6 +435,18 @@ public sealed unsafe class MuseGlimmerVisionEncoder : IImageEncoder
     {
         fixed (float* a = input) fixed (float* c = output)
         {
+            if (ExactActivations)
+            {
+                long count = (long)w.In * w.Out;
+                float* dense = (float*)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)count * 4, 64);
+                try
+                {
+                    Dequantize.ToFloat32(w.Ptr, count, w.Type switch { Wt.Q4_1 => QuantizationType.Q4_1, Wt.Q8_0 => QuantizationType.Q8_0, _ => QuantizationType.BF16 }, new Span<float>(dense, checked((int)count)));
+                    MatMul.GemmF32(dense, a, c, w.Out, w.In, n, _pool);
+                }
+                finally { System.Runtime.InteropServices.NativeMemory.AlignedFree(dense); }
+                return;
+            }
             switch (w.Type)
             {
                 case Wt.Q4_1: MatMul.GemmLegacyQuant((byte*)w.Ptr, QuantizationType.Q4_1, a, c, w.Out, w.In, n, _pool); break;
