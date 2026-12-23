@@ -26,9 +26,9 @@ public sealed class MuseGlimmerVisionLoraTests
 
     // ─── a minimal safetensors writer (8-byte header length, JSON header, raw F32 data) ───
 
-    private sealed record T(string Name, int[] Shape, float[] Data);
+    internal sealed record T(string Name, int[] Shape, float[] Data);
 
-    private static string WriteAdapter(IReadOnlyList<T> tensors, bool dora = false)
+    internal static string WriteAdapter(IReadOnlyList<T> tensors, bool dora = false)
     {
         string dir = Path.Combine(Path.GetTempPath(), $"dotllm-glimmer-lora-{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
@@ -62,9 +62,9 @@ public sealed class MuseGlimmerVisionLoraTests
     }
 
     /// <summary>One site: its HF module path, the PEFT A [r, in], B [out, r], and the encoder's (index, site, in, out).</summary>
-    private sealed record Site(string Module, int Index, string Name, int In, int Out, int PeftIn);
+    internal sealed record Site(string Module, int Index, string Name, int In, int Out, int PeftIn);
 
-    private static IEnumerable<Site> Sites()
+    internal static IEnumerable<Site> Sites()
     {
         yield return new("model.vision_tower.patch_embedder.patch_embedding", 0, VisionLoraSites.PatchEmbd, PatchIn, Hidden, 2 * PatchIn);
         foreach (int b in new[] { 0, 3, 17, 49 })
@@ -82,10 +82,10 @@ public sealed class MuseGlimmerVisionLoraTests
         yield return new("model.vision_projection", 0, VisionLoraSites.Mm2, ProjHidden, TextHidden, ProjHidden);
     }
 
-    private static (T A, T B, float[] Delta) Build(Site s, int seed)
+    internal static (T A, T B, float[] Delta) Build(Site s, int seed, float bAmp = 0.05f)
     {
         var a = Rand(Rank * s.PeftIn, seed, 1f / MathF.Sqrt(s.PeftIn) * 3);
-        var b = Rand(s.Out * Rank, seed + 1, 0.05f);
+        var b = Rand(s.Out * Rank, seed + 1, bAmp);
         float scale = Alpha / Rank;
         var delta = new float[(long)s.Out * s.In];
         for (int o = 0; o < s.Out; o++)
@@ -103,7 +103,7 @@ public sealed class MuseGlimmerVisionLoraTests
         return (new T(s.Module + ".lora_A.weight", [Rank, s.PeftIn], a), new T(s.Module + ".lora_B.weight", [s.Out, Rank], b), delta);
     }
 
-    private static DecodedImage TestImage()
+    internal static DecodedImage TestImage()
     {
         const int W = 112, H = 84;
         var rgb = new byte[W * H * 3];
@@ -133,7 +133,7 @@ public sealed class MuseGlimmerVisionLoraTests
     /// The checkpoint a site's delta is judged at: the tower amplifies rounding-level differences by up to ~5000x from block 0 to the projector (a 2e-5 gap after block 0 becomes 0.1 at the
     /// output, see Report_OneLsbSensitivity), so comparing factored with merged at the end would measure amplification. The first checkpoint at or after the site is the exact comparison.
     /// </summary>
-    private static string Checkpoint(Site s) => s.Name == VisionLoraSites.PatchEmbd ? "patch_embd"
+    internal static string Checkpoint(Site s) => s.Name == VisionLoraSites.PatchEmbd ? "patch_embd"
         : VisionLoraSites.IsBlockSite(s.Name) ? $"layer_out-{s.Index}" : "projected";
 
     [SkippableFact]

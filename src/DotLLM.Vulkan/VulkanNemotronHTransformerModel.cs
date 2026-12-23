@@ -2079,11 +2079,16 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
             return GroupedPath.Cm1;
         // #1225: the legacy-quant (Q5_1 / Q8_0, 32-element block) kernels only need K in whole 64-element staging rounds; Nemotron-3.5
         // Lightning's 2688 / 1856 widths are not 256-multiples.
+        // #2432: IQ4_NL joins them (18 B / 32-element blocks, K in whole 64-element rounds as well). Cascade-3 mixes Q5_0 and IQ4_NL banks
+        // within a layer (13 of its 23 MoE layers hold an IQ4_NL bank), and those layers used to fall through the 256-multiple guard below
+        // to the per-(token, slot) indexed MMVQ prefill. Both kernels tile 16 token rows, which the shared tile list requires.
         if (IsLegacyGroupedBank(m.UpBankQuantType) && IsLegacyGroupedBank(m.DownBankQuantType))
         {
             return expertDim % MoeGroupedMatmulLegacyQuantCoopmatKernel.KGroup == 0
                 && m.MoeIntermediateSize % MoeGroupedMatmulLegacyQuantCoopmatKernel.KGroup == 0
-                && k.GatherGroupF32 is not null && k.GroupedCoopmat(m.UpBankQuantType) is not null && k.GroupedCoopmat(m.DownBankQuantType) is not null
+                && k.GatherGroupF32 is not null
+                && k.GroupedCoopmat(m.UpBankQuantType) is { } legacyUp && k.GroupedCoopmat(m.DownBankQuantType) is { } legacyDown
+                && legacyUp.RowTile == legacyDown.RowTile
                 ? GroupedPath.Coopmat : GroupedPath.None;
         }
         if (expertDim % 256 != 0 || m.MoeIntermediateSize % 256 != 0)
@@ -2098,7 +2103,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         return GroupedPath.None;
     }
 
-    private static bool IsLegacyGroupedBank(QuantizationType qt) => qt is QuantizationType.Q5_0 or QuantizationType.Q5_1 or QuantizationType.Q8_0;
+    private static bool IsLegacyGroupedBank(QuantizationType qt) => qt is QuantizationType.Q5_0 or QuantizationType.Q5_1 or QuantizationType.Q8_0 or QuantizationType.IQ4_NL;
 
     /// <summary>
     /// <see cref="IMoeGroupedF32Kernel"/> view of a <see cref="MoeGroupedMatmulLegacyQuantCoopmatKernel"/> (#1225): binds the all-ones

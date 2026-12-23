@@ -15,7 +15,7 @@
 //   moe_weighted_slot_sum_f32: acc[t, d] = sum_{k=0..topK-1} w[t*topK+k] * Yslot[t*topK+k, d], summed in
 //     slot order k = 0..topK-1 with separate multiply and add (no FMA contraction), as the CPU does.
 //
-// Weight layouts follow ggml's dequantize_row_{q4_K,q5_K,q6_K,q8_0,iq2_xxs} (ggml-quants.c); the in-repo
+// Weight layouts follow ggml's dequantize_row_{q4_K,q5_K,q6_K,q8_0,q5_0,iq4_nl,iq2_xxs} (ggml-quants.c); the in-repo
 // authorities are DotLLM.Cpu Dequantize* and native/kernels/{quantized_gemv,iq2}.cu. Every block size is
 // even and every half / ushort field sits at an even offset, so the loads below use 16-bit reads only.
 
@@ -30,6 +30,8 @@
 #define QT_Q6_K 2
 #define QT_Q8_0 3
 #define QT_IQ2_XXS 4
+#define QT_Q5_0 5
+#define QT_IQ4_NL 6
 
 __device__ __forceinline__ float ld_f16(const uint8_t* p)
 {
@@ -79,13 +81,15 @@ __device__ __forceinline__ size_t row_bytes(int K)
     if (QT == QT_Q5_K) return (size_t)(K / 256) * 176;
     if (QT == QT_Q6_K) return (size_t)(K / 256) * 210;
     if (QT == QT_Q8_0) return (size_t)(K / 32) * 34;
+    if (QT == QT_Q5_0) return (size_t)(K / 32) * 22;
+    if (QT == QT_IQ4_NL) return (size_t)(K / 32) * 18;
     return (size_t)(K / 256) * 66; // IQ2_XXS
 }
 
 // Dequantises elements [c*256 + lane*8, +8) of weight row `wr` into v[0..7].
 template <int QT>
 __device__ __forceinline__ void deq8(const uint8_t* __restrict__ wr, int c, int lane, float v[8],
-                                     const uint8_t* __restrict__ grid)
+                                     const uint8_t* __restrict__ grid, const int8_t* __restrict__ kv)
 {
     if (QT == QT_Q4_K)
     {
@@ -155,6 +159,40 @@ __device__ __forceinline__ void deq8(const uint8_t* __restrict__ wr, int c, int 
         #pragma unroll
         for (int t = 0; t < 8; t++)
             v[t] = d * (float)(int8_t)q[t];
+    }
+    else if (QT == QT_Q5_0)
+    {
+        // block_q5_0 (#2432): half d; uint8 qh[4]; uint8 qs[16]. Element j < 16 is (qs[j] & 15) | bit j of qh << 4, element j + 16 is
+        // (qs[j] >> 4) | bit (j + 16) of qh << 4, both minus 16. Lane covers block lane/4, group g = lane%4 of 8 elements:
+        // groups 0,1 are the low nibbles of qs[8g..8g+8), groups 2,3 the high nibbles of qs[8(g-2)..), qh bit index 8g + t either way.
+        const uint8_t* b = wr + ((size_t)c * 8 + (lane >> 2)) * 22;
+        float d = ld_f16(b);
+        int g = lane & 3;
+        uint32_t qh = ld_u32_a2(b + 2);
+        uint8_t q[8];
+        ld8(b + 6 + 8 * (g & 1), q);
+        const int hi = g >> 1;
+        #pragma unroll
+        for (int t = 0; t < 8; t++)
+        {
+            int lo = hi ? (q[t] >> 4) : (q[t] & 0xF);
+            int h = (qh >> (8 * g + t)) & 1;
+            v[t] = d * (float)((lo | (h << 4)) - 16);
+        }
+    }
+    else if (QT == QT_IQ4_NL)
+    {
+        // block_iq4_nl (#2432): half d; uint8 qs[16]. Element j < 16 is kvalues_iq4nl[qs[j] & 15], element j + 16 is kvalues_iq4nl[qs[j] >> 4].
+        // Same lane map as Q5_0 (block lane/4, group lane%4).
+        const uint8_t* b = wr + ((size_t)c * 8 + (lane >> 2)) * 18;
+        float d = ld_f16(b);
+        int g = lane & 3;
+        uint8_t q[8];
+        ld8(b + 2 + 8 * (g & 1), q);
+        const int hi = g >> 1;
+        #pragma unroll
+        for (int t = 0; t < 8; t++)
+            v[t] = d * (float)kv[hi ? (q[t] >> 4) : (q[t] & 0xF)];
     }
     else // QT_IQ2_XXS
     {
@@ -333,6 +371,18 @@ __device__ __forceinline__ void moe_eg_gemv_impl(
         __syncthreads();
     }
 
+    // ggml kvalues_iq4nl, staged in shared memory: the lanes' nibbles diverge, which serialises __constant__ reads.
+    __shared__ int8_t kv_s[QT == QT_IQ4_NL ? 16 : 1];
+    if (QT == QT_IQ4_NL)
+    {
+        if (threadIdx.x < 16)
+        {
+            const int8_t kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+            kv_s[threadIdx.x] = kvalues_iq4nl[threadIdx.x];
+        }
+        __syncthreads();
+    }
+
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * MOE_EG_WARPS + (threadIdx.x >> 5);
     const int g = blockIdx.y;
@@ -363,7 +413,7 @@ __device__ __forceinline__ void moe_eg_gemv_impl(
             const int e0 = c * 256 + lane * 8;
             if (e0 >= K) continue;
             float v[8];
-            deq8<QT>(wr, c, lane, v, grid_s);
+            deq8<QT>(wr, c, lane, v, grid_s, kv_s);
             #pragma unroll
             for (int i = 0; i < MOE_EG_SLOTS; i++)
             {
@@ -414,6 +464,8 @@ MOE_EG_ENTRY(moe_eg_gemv_q5_k_f32, QT_Q5_K)
 MOE_EG_ENTRY(moe_eg_gemv_q6_k_f32, QT_Q6_K)
 MOE_EG_ENTRY(moe_eg_gemv_q8_0_f32, QT_Q8_0)
 MOE_EG_ENTRY(moe_eg_gemv_iq2_xxs_f32, QT_IQ2_XXS)
+MOE_EG_ENTRY(moe_eg_gemv_q5_0_f32, QT_Q5_0)
+MOE_EG_ENTRY(moe_eg_gemv_iq4_nl_f32, QT_IQ4_NL)
 
 // acc[t, d] = sum_k w[t*topK + k] * Yslot[(t*topK + k), d], k ascending. grid = (ceil(D / 256), nTok).
 extern "C" __global__ void __launch_bounds__(256) moe_weighted_slot_sum_f32(

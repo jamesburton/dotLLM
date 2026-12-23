@@ -113,7 +113,7 @@ public sealed unsafe class VulkanQ8_0PrefillDefaultTests(ITestOutputHelper outpu
 
         // Optional true-F32 reference: the same weights dequantised to F32 by gguf-py, F32 activations on the CPU.
         float[]? f32Logits = null;
-        string? f32Path = Environment.GetEnvironmentVariable("DOTLLM_LLAMA32_1B_F32_GGUF");
+        string? f32Path = TestModelSizeCap.EnvPath("DOTLLM_LLAMA32_1B_F32_GGUF");
         if (f32Path is not null && File.Exists(f32Path))
         {
             using var g32 = GgufFile.Open(f32Path);

@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Configuration;
 using DotLLM.Cuda;
 using DotLLM.Cuda.Architectures;
@@ -111,7 +112,7 @@ public sealed class CudaQwen3HybridDenseLmHeadChunkTests : IDisposable
     {
         string ptxDir = CudaPQ2_0GemvMultiTests.SkipUnlessMultiKernel();
         Skip.IfNot(File.Exists(Path.Combine(ptxDir, "hadamard_fwht.ptx")), "hadamard_fwht.ptx not generated (Bonsai 2 is Hadamard-folded)");
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_BONSAI_PQ2_0_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_BONSAI_PQ2_0_GGUF");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), "Bonsai 2 PQ2_0 GGUF not found (set DOTLLM_BONSAI_PQ2_0_GGUF)");
 
         using var gguf = GgufFile.Open(path!);

@@ -180,7 +180,7 @@ internal sealed unsafe class VulkanVisionLora : IDisposable
     /// <paramref name="mode"/> is the <c>vit_lora_apply</c> MODE; <paramref name="y"/> is finished in place (mode 4 writes the F16 <paramref name="yh"/>). Returns false when the adapter has no such site.
     /// </summary>
     internal bool Apply(int index, string site, int xk, VulkanDevice.Buffer x, VulkanDevice.Buffer? xh, int K, int T, int xStride, int mw, int gw, int posOff,
-        VulkanDevice.Buffer y, int M, uint mode, int yOff = 0, VulkanDevice.Buffer? ls = null, VulkanDevice.Buffer? rope = null, VulkanDevice.Buffer? yh = null)
+        VulkanDevice.Buffer y, int M, uint mode, int yOff = 0, VulkanDevice.Buffer? ls = null, VulkanDevice.Buffer? rope = null, VulkanDevice.Buffer? yh = null, float scaleMul = 1f)
     {
         if (!Resolve(index, site, out var s)) return false;
         if (s.In != K || s.Out != M) throw new ArgumentException($"vision LoRA {VisionLoraSites.TensorName(index, site)} is {s.In}x{s.Out}; the base linear is {K}x{M}.");
@@ -190,7 +190,7 @@ internal sealed unsafe class VulkanVisionLora : IDisposable
         var k1 = _kernel("vit_lora_a" + tmpSuffix, 4, 7, [(uint)xk]);
         _run(k1, [(uint)K, (uint)rank, (uint)T, (uint)xStride, (uint)mw, (uint)gw, (uint)posOff], (uint)rank, (uint)T, 1, [x, xh ?? _dummy, s.B, _tmp!]);
         var k2 = _kernel("vit_lora_apply" + tmpSuffix, 6, 5, [mode]);
-        _run(k2, [(uint)M, (uint)rank, (uint)T, (uint)yOff, F(s.Scale)], (uint)(((M / 2) + 255) / 256), (uint)T, 1,
+        _run(k2, [(uint)M, (uint)rank, (uint)T, (uint)yOff, F(s.Scale * scaleMul)], (uint)(((M / 2) + 255) / 256), (uint)T, 1,
             [s.A, _tmp!, y, ls ?? _dummy, rope ?? _dummy, yh ?? _dummy]);
         return true;
     }

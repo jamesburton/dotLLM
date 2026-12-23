@@ -91,7 +91,7 @@ public sealed class VulkanMemoryPressureRetryTests
         Skip.If(string.Equals(Environment.GetEnvironmentVariable("DOTLLM_SKIP_VULKAN"), "1", StringComparison.Ordinal), "DOTLLM_SKIP_VULKAN=1");
         Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan loader/device.");
 
-        string modelPath = Environment.GetEnvironmentVariable("DOTLLM_VULKAN_STRESS_MODEL")
+        string modelPath = TestModelSizeCap.EnvPath("DOTLLM_VULKAN_STRESS_MODEL")
             ?? TestFixtureResolver.ResolveFile([], "QuantFactory", "SmolLM-135M-GGUF", ["SmolLM-135M.Q8_0.gguf"], null).Path ?? string.Empty;
         Skip.If(!File.Exists(modelPath), $"Stress model not found at {modelPath}");
 

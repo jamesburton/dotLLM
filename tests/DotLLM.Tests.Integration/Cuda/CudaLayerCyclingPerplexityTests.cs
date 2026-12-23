@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Evaluation;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
@@ -307,7 +308,7 @@ public sealed class CudaLayerCyclingPerplexityTests(ITestOutputHelper output)
 
     private static string? ResolveModelPath()
     {
-        string? envPath = Environment.GetEnvironmentVariable("DOTLLM_CUDA_CYCLE_GGUF");
+        string? envPath = TestModelSizeCap.EnvPath("DOTLLM_CUDA_CYCLE_GGUF");
         if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
             return envPath;
 

@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Runtime.InteropServices;
 using DotLLM.Core.Tensors;
 using DotLLM.Cuda;
@@ -30,7 +31,7 @@ public sealed class CudaQwen3HybridDenseDecodeGraphTests
         string lib = OperatingSystem.IsWindows() ? "nvcuda.dll" : "libcuda.so.1";
         Skip.IfNot(NativeLibrary.TryLoad(lib, out nint h) && CudaDevice.IsAvailable(), "No CUDA GPU available");
         NativeLibrary.Free(h);
-        string? path = Environment.GetEnvironmentVariable(ModelPathEnvVar);
+        string? path = TestModelSizeCap.EnvPath(ModelPathEnvVar);
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), $"Bonsai 2 PQ2_0 GGUF not found (set {ModelPathEnvVar})");
         string ptxDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "ptx"));
         Skip.IfNot(Directory.Exists(ptxDir), "PTX files not found");

@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Tensors;
 using DotLLM.Models.Gguf;
 using DotLLM.Vulkan;
@@ -29,7 +30,7 @@ public sealed class VulkanDecodeKlProbe(ITestOutputHelper output)
             .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Select(int.Parse).ToArray();
         int windows = Math.Min(ids.Length / context, int.Parse(Environment.GetEnvironmentVariable("DOTLLM_DECODE_KL_WINDOWS") ?? "9999"));
 
-        using var gguf = GgufFile.Open(Environment.GetEnvironmentVariable("DOTLLM_DECODE_KL_GGUF")!);
+        using var gguf = GgufFile.Open(TestModelSizeCap.EnvPath("DOTLLM_DECODE_KL_GGUF")!);
         var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
         int bos = (int)gguf.Metadata.GetUInt32("tokenizer.ggml.bos_token_id");
         using var model = VulkanTransformerModel.LoadFromGguf(gguf, config, spvDir);
