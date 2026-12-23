@@ -68,18 +68,41 @@ public sealed class NemoChonkTinyOracleTests
         return ids;
     }
 
-    internal static (double Mean, double Max, double Top1) Score(NemoChonkTransformerModel model, Inkling2RealModelTests.KlRef r, int sub)
+    /// <summary>
+    /// Streams the KL score: each sub-chunk's logits are scored as they are produced and the oracle rows are read one at a time, so a 4096-token chunk
+    /// over a 262,144-token vocabulary never materialises 4 GiB of logits or log-probs. Sub-chunks wholly before the scored half skip the LM head.
+    /// </summary>
+    internal static unsafe (double Mean, double Max, double Top1) Score(NemoChonkTransformerModel model, Inkling2RealModelTests.KlRef r, int sub)
     {
         int first = r.NCtx / 2, nScored = r.NCtx - 1 - first, V = model.Config.VocabSize;
+        Assert.Equal(r.NVocab, V);
+        int nv = 2 * ((r.NVocab + 1) / 2) + 4;                 // uint16 slots per row (llama.cpp layout)
+        long rowBytes = (long)nv * 2;
+        var buf = new byte[rowBytes];
+        var lp = new float[r.NVocab];
+        using var f = File.OpenRead(r.Path);
         double sum = 0, max = 0; int top = 0, n = 0;
         for (int chunk = 0; chunk < r.NChunk; chunk++)
         {
-            var rows = Inkling2RealModelTests.ReadChunk(r, chunk);
-            var got = Logits(model, ChunkIds(r, chunk), sub);
-            for (int i = 0; i < nScored; i++)
+            int[] ids = ChunkIds(r, chunk);
+            model.ResetSequenceState();
+            f.Seek(r.RowsOffset + (long)chunk * nScored * rowBytes, SeekOrigin.Begin);
+            for (int at = 0; at < ids.Length; at += sub)
             {
-                var (kl, same) = Inkling2RealModelTests.Kl(rows[i], got.AsSpan((first + i) * V, V));
-                sum += kl; max = Math.Max(max, kl); if (same) top++; n++;
+                int len = Math.Min(sub, ids.Length - at);
+                bool scored = at + len > first;
+                using var part = model.Forward(ids.AsSpan(at, len), Enumerable.Range(at, len).ToArray(), -1, null, lastTokenLogitsOnly: !scored);
+                if (!scored) continue;
+                for (int i = 0; i < len; i++)
+                {
+                    int p = at + i;
+                    if (p < first || p >= first + nScored) continue;
+                    f.ReadExactly(buf);
+                    float scale = BitConverter.ToSingle(buf, 0), min = BitConverter.ToSingle(buf, 4);
+                    for (int v = 0; v < r.NVocab; v++) lp[v] = scale * BitConverter.ToUInt16(buf, 8 + 2 * v) + min;
+                    var (kl, same) = Inkling2RealModelTests.Kl(lp, new ReadOnlySpan<float>((float*)part.DataPointer + (long)i * V, V));
+                    sum += kl; max = Math.Max(max, kl); if (same) top++; n++;
+                }
             }
         }
         return (sum / n, max, (double)top / n);
