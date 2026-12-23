@@ -2486,7 +2486,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         if (!_perRowFallbackLogged.Add(_loraLayer)) return;
         Console.Error.WriteLine(
             $"[vulkan-moe] layer {_loraLayer}: routed experts gate/up {moeW.W1QuantType}/{moeW.W3QuantType} + down {moeW.W2QuantType} (hidden {hidden}, expert width {interm}) " +
-            $"have no grouped prefill kernel on this device (cooperative matrix: {(_device.HasCooperativeMatrix ? "yes" : "no")}); this layer's prefill runs the per-row " +
+            $"have no grouped prefill kernel on this device (cooperative matrix: {(_device.HasCooperativeMatrix ? "yes" : "no")}{(GroupedMmqPrefillEnabled ? "" : "; grouped MMQ switched off")}); this layer's prefill runs the per-row " +
             "indexed expert kernels (every routed row re-reads its expert). Grouped dp4a MMQ covers Q4_K / Q5_K / IQ4_XS gate/up with a Q4_K / Q5_K down (Q6_K down: #2467).");
     }
 
