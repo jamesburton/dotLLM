@@ -46,6 +46,10 @@ public static partial class GgufModelConfigExtractor
         if (architecture == Architecture.MuseGlimmer)
             return BuildMuseGlimmerConfig(metadata, arch);
 
+        // Mistral 5 Nano (#2466): gated-delta-product SSM + NoPE MQA with a lightning indexer + latent MoE, 3 hyper-connection streams; dedicated builder.
+        if (architecture == Architecture.NemoChonk)
+            return BuildNemoChonkConfig(metadata, arch);
+
         // Olala (#1970): Mamba-3 MIMO + differential TPA hybrid with a latent MoE per block; dedicated builder (per-layer letters, no RoPE).
         if (architecture == Architecture.Olala)
             return BuildOlalaConfig(metadata, arch);
@@ -1272,6 +1276,8 @@ public static partial class GgufModelConfigExtractor
             "ricursive" => Architecture.Ricursive,
             // Meta Muse Glimmer 1.5 (llama.cpp `muse-glimmer`, #2405).
             "muse-glimmer" => Architecture.MuseGlimmer,
+            // Mistral 5 Nano (llama.cpp `nemochonk`, #2466).
+            "nemochonk" => Architecture.NemoChonk,
             // OVHcloud Olala-v1.0-mini-7A1B (OVH llama.cpp fork `olala`): Mamba-3 MIMO + differential TPA + latent MoE (#1970).
             "olala" => Architecture.Olala,
             // Thinking Machines Inkling-2-Mini (llama.cpp `inkling2_loop`; plain `inkling2` is the same graph without the loop) (#2026).

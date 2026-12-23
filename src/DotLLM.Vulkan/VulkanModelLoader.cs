@@ -219,6 +219,9 @@ public static class VulkanModelLoader
             case Architecture.Ricursive:
                 throw new NotSupportedException(RicursiveConfig.UnsupportedMessage("Vulkan"));
 
+            case Architecture.NemoChonk:
+                throw new NotSupportedException(NemoChonkConfig.UnsupportedMessage("Vulkan"));
+
             // muse-glimmer (#2410) falls through to `default`: the generic VulkanTransformerModel runs its gated attention, unscaled embedding norm,
             // 1e-8 post-norms, NoPE layers, compact sliding-window ring and the scale-then-cap head.
 

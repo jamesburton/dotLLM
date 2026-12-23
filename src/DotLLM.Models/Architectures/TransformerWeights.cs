@@ -1429,6 +1429,10 @@ internal sealed class TransformerWeights : IDisposable
             DotLLM.Core.Configuration.Architecture.MuseGlimmer =>
                 "it has a separate sigmoid attention-output gate (attn_gate), an unscaled embedding RMS-norm, a post-norm epsilon of 1e-8 and a "
                 + "scale-then-softcap head that only the CPU TransformerModel implements (issue #2405); Vulkan and CUDA ports are tracked in epic #2404",
+            DotLLM.Core.Configuration.Architecture.NemoChonk =>
+                "it is a gated-delta-product SSM / indexer-MQA hybrid with a latent MoE and three hyper-connection residual streams "
+                + "(hc_* tensors, ssm_* and indexer.* tensors); it has a dedicated CPU model (NemoChonkTransformerModel, issue #2466); "
+                + "Vulkan and CUDA are later phases of epic #2464 and refuse explicitly until they land",
             DotLLM.Core.Configuration.Architecture.Olala =>
                 "it is a Mamba-3 MIMO / differential tensor-product-attention hybrid with a latent MoE and geodesic residuals "
                 + "(ssm_in/ssm_in_dyn/attn_wa_*/attn_wb_*/ffn_latent_* tensors, no attn_norm/ffn_norm); it has a dedicated CPU model "

@@ -366,6 +366,12 @@ public record ModelConfig
     public MuseGlimmerConfig? MuseGlimmer { get; init; }
 
     /// <summary>
+    /// Mistral 5 Nano (<c>nemochonk</c>) layer pattern, SSM, indexer, hyper-connection and MoE parameters. Non-null iff <see cref="Architecture"/> is
+    /// <see cref="DotLLM.Core.Configuration.Architecture.NemoChonk"/>; null for every other architecture. See <see cref="NemoChonkConfig"/>.
+    /// </summary>
+    public NemoChonkConfig? NemoChonk { get; init; }
+
+    /// <summary>
     /// OVHcloud Olala parameters (Mamba-3 MIMO + differential TPA + latent MoE); non-null only when <see cref="Architecture"/> is
     /// <see cref="DotLLM.Core.Configuration.Architecture.Olala"/>. See <see cref="OlalaConfig"/>.
     /// </summary>
