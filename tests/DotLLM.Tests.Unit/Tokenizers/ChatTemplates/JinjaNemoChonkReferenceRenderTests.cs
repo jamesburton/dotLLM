@@ -3,6 +3,7 @@ using DotLLM.Models.Gguf;
 using DotLLM.Tests.Unit.Tokenizers;
 using DotLLM.Tokenizers;
 using DotLLM.Tokenizers.ChatTemplates;
+using DotLLM.Tokenizers.Reasoning;
 using DotLLM.Tokenizers.ToolCallParsers;
 using Xunit;
 using Architecture = DotLLM.Core.Configuration.Architecture;
@@ -94,6 +95,31 @@ public class JinjaNemoChonkReferenceRenderTests
         Assert.Equal("Paris", a0.RootElement.GetProperty("city").GetString());
         Assert.Equal("Rome", a1.RootElement.GetProperty("city").GetString());
         Assert.Equal(2, a1.RootElement.GetProperty("days").GetInt32());
+    }
+
+    /// <summary>
+    /// The template's reasoning block is Mistral's <c>[THINK]…[/THINK]</c>: the markup is detected from the template, the rendered prompt does not
+    /// open a block (it ends at <c>[/INST]</c>), and a model output that thinks first and then answers or calls a tool splits on those tokens.
+    /// Before #2466 the template fell back to <c>&lt;think&gt;</c> and the server returned the [THINK] block as content.
+    /// </summary>
+    [Fact]
+    public void ReasoningMarkup_IsMistralThink_AndOutputSplits()
+    {
+        string src = ReferenceRenderCases.Fixture(Template);
+        var markup = ReasoningMarkups.Detect(src);
+        Assert.Equal(ReasoningMarkup.MistralThink, markup);
+        Assert.Equal(markup, new JinjaChatTemplate(src, "<s>", "</s>").ReasoningMarkup);
+        string prompt = Case("user_default").GetProperty("expected").GetString()!;
+        Assert.False(ReasoningFormats.PromptOpensThinking(prompt, markup.OpenTag(), markup.CloseTag()));
+
+        var (reasoning, content, _) = ReasoningSplitter.Split("[THINK]Multiply: 7006652.[/THINK]1234 * 5678 = 7006652.", false, false, markup.OpenTag(), markup.CloseTag());
+        Assert.Equal("Multiply: 7006652.", reasoning);
+        Assert.Equal("1234 * 5678 = 7006652.", content);
+
+        var (r2, c2, _) = ReasoningSplitter.Split("[THINK]need weather[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}", false, false, markup.OpenTag(), markup.CloseTag());
+        Assert.Equal("need weather", r2);
+        var call = Assert.Single(ToolCallParserFactory.Create(Architecture.NemoChonk, src).TryParse(c2)!);
+        Assert.Equal("get_weather", call.FunctionName);
     }
 
     private static JsonElement Case(string name)
