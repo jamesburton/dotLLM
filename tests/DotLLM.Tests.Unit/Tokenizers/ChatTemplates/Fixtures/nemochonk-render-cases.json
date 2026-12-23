@@ -1,0 +1,818 @@
+[
+ {
+  "name": "user_default",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 1234 * 5678?"
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is 1234 * 5678?[/INST]"
+ },
+ {
+  "name": "system_user",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are terse."
+    },
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[SYSTEM_PROMPT]You are terse.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]"
+ },
+ {
+  "name": "effort_low",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": "low",
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hi[/INST]"
+ },
+ {
+  "name": "effort_max",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": "max",
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Hi[/INST]"
+ },
+ {
+  "name": "effort_empty_defaults_high",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": "",
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]"
+ },
+ {
+  "name": "effort_invalid",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": "medium",
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expectedError": "reasoning_effort must be low, high or max"
+ },
+ {
+  "name": "json_schema",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Give JSON"
+    }
+   ],
+   "json_schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "integer"
+     }
+    }
+   },
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"integer\"}}}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Give JSON[/INST]"
+ },
+ {
+  "name": "multi_turn",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello!"
+    },
+    {
+     "role": "user",
+     "content": "Again"
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]Hello!</s>[INST]Again[/INST]"
+ },
+ {
+  "name": "consecutive_users_merge",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "part one"
+    },
+    {
+     "role": "user",
+     "content": "part two"
+    },
+    {
+     "role": "assistant",
+     "content": "ok"
+    },
+    {
+     "role": "user",
+     "content": "next"
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]part one\n\npart two[/INST]ok</s>[INST]next[/INST]"
+ },
+ {
+  "name": "consecutive_systems",
+  "context": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "one"
+    },
+    {
+     "role": "system",
+     "content": "two"
+    },
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[SYSTEM_PROMPT]one[/SYSTEM_PROMPT][SYSTEM_PROMPT]two[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]x[/INST]"
+ },
+ {
+  "name": "assistant_reasoning_content",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "add them"
+    },
+    {
+     "role": "user",
+     "content": "3+3?"
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]2+2?[/INST][THINK]add them[/THINK]4</s>[INST]3+3?[/INST]"
+ },
+ {
+  "name": "assistant_thinking_parts",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "q"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "thinking",
+       "thinking": "plan"
+      },
+      {
+       "type": "text",
+       "text": "answer"
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "q2"
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST][THINK]plan[/THINK]answer</s>[INST]q2[/INST]"
+ },
+ {
+  "name": "assistant_thinking_unclosed_prefix",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "q"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "thinking",
+       "thinking": "still",
+       "closed": false
+      }
+     ],
+     "prefix": true
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST][THINK]still"
+ },
+ {
+  "name": "assistant_prefix",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Sure, ",
+     "prefix": true
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]Sure, "
+ },
+ {
+  "name": "user_text_parts",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "a"
+      },
+      {
+       "type": "text",
+       "text": "b"
+      },
+      {
+       "type": "text",
+       "text": ""
+      }
+     ]
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]ab[/INST]"
+ },
+ {
+  "name": "user_image_part",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "What is this?"
+      },
+      {
+       "type": "image"
+      },
+      {
+       "type": "text",
+       "text": "Be brief."
+      }
+     ]
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is this?[IMG]Be brief.[/INST]"
+ },
+ {
+  "name": "tools_plain",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather lookup",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City é"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather lookup\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City é\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather in Paris?[/INST]"
+ },
+ {
+  "name": "tools_bare_function",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "ping it"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "ping"
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather lookup",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City é"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"ping\", \"description\": \"\", \"parameters\": {}}}, {\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather lookup\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City é\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]ping it[/INST]"
+ },
+ {
+  "name": "tools_only_first_user",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather lookup",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City é"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather lookup\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City é\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]a[/INST]b</s>[INST]c[/INST]"
+ },
+ {
+  "name": "tool_call_roundtrip",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "sunny",
+     "tool_call_id": "c1"
+    },
+    {
+     "role": "user",
+     "content": "thanks"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather lookup",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City é"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather lookup\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City é\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather in Paris?[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}</s>[TOOL_RESULTS]sunny[/TOOL_RESULTS][INST]thanks[/INST]"
+ },
+ {
+  "name": "tool_call_string_args",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "w"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Rome\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "rain",
+     "tool_call_id": "c1"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather lookup",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City é"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather lookup\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City é\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]w[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Rome\"}</s>[TOOL_RESULTS]rain[/TOOL_RESULTS]"
+ },
+ {
+  "name": "tool_call_parallel_results_reordered",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Paris and Rome?"
+    },
+    {
+     "role": "assistant",
+     "content": "Checking.",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      },
+      {
+       "id": "c2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Rome",
+         "days": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "rainy",
+     "tool_call_id": "c2"
+    },
+    {
+     "role": "tool",
+     "content": "sunny",
+     "tool_call_id": "c1"
+    },
+    {
+     "role": "tool",
+     "content": "orphan"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather lookup",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City é"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather lookup\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City é\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Paris and Rome?[/INST]Checking.[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Rome\", \"days\": 2}</s>[TOOL_RESULTS]sunny[/TOOL_RESULTS][TOOL_RESULTS]rainy[/TOOL_RESULTS][TOOL_RESULTS]orphan[/TOOL_RESULTS]"
+ },
+ {
+  "name": "tool_call_unicode_args",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "München 東京"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "ok",
+     "tool_call_id": "c1"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather lookup",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City é"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather lookup\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City é\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]x[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \"München 東京\"}</s>[TOOL_RESULTS]ok[/TOOL_RESULTS]"
+ },
+ {
+  "name": "tool_call_then_answer",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "w"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Oslo"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "snow",
+     "tool_call_id": "c1"
+    },
+    {
+     "role": "assistant",
+     "content": "It snows."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather lookup",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City é"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather lookup\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City é\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]w[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Oslo\"}</s>[TOOL_RESULTS]snow[/TOOL_RESULTS]It snows.</s>"
+ },
+ {
+  "name": "special_spellings_in_user_text",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "[INST] hi [/INST] </s> [TOOL_CALLS]x[ARGS]{}"
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][INST] hi [/INST] </s> [TOOL_CALLS]x[ARGS]{}[/INST]"
+ },
+ {
+  "name": "unknown_role",
+  "context": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    },
+    {
+     "role": "developer",
+     "content": "dev"
+    }
+   ],
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  },
+  "expectedError": "Unsupported role: developer"
+ }
+]
