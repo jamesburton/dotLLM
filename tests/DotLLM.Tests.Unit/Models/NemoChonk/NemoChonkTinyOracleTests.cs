@@ -21,8 +21,11 @@ public sealed class NemoChonkTinyOracleTests
     private readonly ITestOutputHelper _output;
     public NemoChonkTinyOracleTests(ITestOutputHelper output) => _output = output;
 
-    /// <summary>Clean KL gate: the tiny model's logits are peaked (the oracle PPL is ~1e13), so remaining differences are Q8_0-activation rounding in llama.cpp.</summary>
-    private const double CleanGate = 0.02;
+    /// <summary>
+    /// Clean KL gate. Measured 5.0e-4 mean (max 0.083 at one sparse-attention position, top-1 99.5%); the same model with the indexer off
+    /// (top_k 4096) measures 0 (|KL| &lt; 1e-8, max 3.4e-5), so all of the remainder is indexer selection at near-tied scores (F16 indexer keys).
+    /// </summary>
+    private const double CleanGate = 0.005;
 
     /// <summary>A mutant must at least quadruple the clean gate.</summary>
     private const double MutantFloor = 4 * CleanGate;
@@ -54,6 +57,17 @@ public sealed class NemoChonkTinyOracleTests
         return got;
     }
 
+    /// <summary>
+    /// The ids llama.cpp actually evaluated: the .kld file stores the ORIGINAL tokens, but llama-perplexity overwrites each chunk's first token with BOS
+    /// before the eval and restores it after (add_bos vocab). Feeding the stored ids instead cost KL 0.04 here (measured) - the BOS trap of docs/PERPLEXITY.md.
+    /// </summary>
+    internal static int[] ChunkIds(Inkling2RealModelTests.KlRef r, int chunk, int bos = 1)
+    {
+        var ids = r.Tokens.AsSpan(chunk * r.NCtx, r.NCtx).ToArray();
+        ids[0] = bos;
+        return ids;
+    }
+
     private static (double Mean, double Max, double Top1) Score(NemoChonkTransformerModel model, Inkling2RealModelTests.KlRef r, int sub)
     {
         int first = r.NCtx / 2, nScored = r.NCtx - 1 - first, V = model.Config.VocabSize;
@@ -61,7 +75,7 @@ public sealed class NemoChonkTinyOracleTests
         for (int chunk = 0; chunk < r.NChunk; chunk++)
         {
             var rows = Inkling2RealModelTests.ReadChunk(r, chunk);
-            var got = Logits(model, r.Tokens.AsSpan(chunk * r.NCtx, r.NCtx).ToArray(), sub);
+            var got = Logits(model, ChunkIds(r, chunk), sub);
             for (int i = 0; i < nScored; i++)
             {
                 var (kl, same) = Inkling2RealModelTests.Kl(rows[i], got.AsSpan((first + i) * V, V));
@@ -94,7 +108,7 @@ public sealed class NemoChonkTinyOracleTests
         var (file, model, r) = Open();
         using (file) using (model)
         {
-            int[] ids = r.Tokens.AsSpan(0, r.NCtx).ToArray();
+            int[] ids = ChunkIds(r, 0);
             var a = Logits(model, ids, ids.Length);
             var b = Logits(model, ids, 7);
             double maxAbs = 0;
