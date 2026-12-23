@@ -5476,6 +5476,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
         // Free the TurboQuant decode-tile buffers of the pool workers (and this thread) deterministically (#1892).
         // A pool this model does not own may already be disposed (a broadcast dispatch on it would throw from Dispose): trim only this thread then.
         DotLLM.Cpu.Kernels.Attention.TrimTurboQuantTileBuffers(_ownsThreadPool ? _threadPool : null);
+        _dflash?.Dispose();
         if (_ownsThreadPool)
             _threadPool?.Dispose();
         _state.Dispose();

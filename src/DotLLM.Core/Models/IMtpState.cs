@@ -75,6 +75,13 @@ public interface IMtpState : IDisposable
     object? MarkPrefix() => null;
 
     /// <summary>
+    /// True when a zero-draft round (a plain decode step run through the MTP loop with this state) keeps the drafter's context current, so drafting
+    /// can be switched off for a stretch and back on later without stale state (a block drafter such as DFlash injects every verified row's target
+    /// layer inputs, #2430). The round controller then pauses and re-probes drafting inside the request instead of dropping it for the rest of it.
+    /// </summary>
+    bool KeepsContextWhilePlain => false;
+
+    /// <summary>
     /// Rolls the head back to a mark taken by <see cref="MarkPrefix"/> on this same state and restores the hidden row the
     /// next absorb pairs with, so the next trunk <c>Forward</c> absorbs from the mark exactly as a cold run would.
     /// </summary>
