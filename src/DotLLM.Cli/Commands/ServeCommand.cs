@@ -269,6 +269,13 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
         [DefaultValue(8192)]
         public int ReasoningAnswerReserve { get; set; } = 8192;
 
+        /// <summary>Output cap for requests that send none.</summary>
+        [CommandOption("--max-tokens")]
+        [Description("Output tokens for a request that sends no max_tokens (default 16384, 1 to 1048576). " +
+                     "A request value, a model profile and POST /v1/config override it; the context window always caps it.")]
+        [DefaultValue(DotLLM.Server.SamplingDefaults.DefaultMaxTokens)]
+        public int MaxTokens { get; set; } = DotLLM.Server.SamplingDefaults.DefaultMaxTokens;
+
         /// <summary>Expected number of concurrent decode streams; 5 or more enables the Vulkan continuous-batch scheduler.</summary>
         [CommandOption("--expected-concurrency")]
         [Description("Expected number of concurrently decoding requests. At 5 or more, Vulkan hybrid models serve through the continuous-batch " +
@@ -443,6 +450,9 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
         /// <inheritdoc/>
         public override ValidationResult Validate()
         {
+            // Bounded: not every path clamps to the context window before the engine sizes buffers from this.
+            if (MaxTokens is < 1 or > 1_048_576)
+                return ValidationResult.Error("--max-tokens must be between 1 and 1048576.");
             try { ServerOptions.BuildPrefixSnapshotOptions(PrefixSnapshots, PrefixSnapshotHostBudget, PrefixSnapshotDiskDirectory, PrefixSnapshotDiskBudget, PromptCacheStep, PromptCacheStepKeep); }
             catch (ArgumentException ex) { return ValidationResult.Error(ex.Message); }
             try { DotLLM.Server.ChunkCache.ChunkCacheOptions.Create(ChunkCache, ChunkCacheMaxChunks, ChunkStore, ChunkCacheApiKeys, ChunkCacheAllowShortKeys,
@@ -614,6 +624,7 @@ internal sealed class ServeCommand : AsyncCommand<ServeCommand.Settings>
             ReasoningBudget = Math.Max(-1, settings.ReasoningBudget),
             ReasoningBudgetMessage = settings.ReasoningBudgetMessage,
             ReasoningAnswerReserve = Math.Max(0, settings.ReasoningAnswerReserve),
+            DefaultMaxTokens = settings.MaxTokens,
             PrefillChunkSize = settings.PrefillChunkSize,
             PrefixSnapshots = settings.PrefixSnapshots,
             PrefixSnapshotHostBudgetBytes = ServerOptions.ParsePrefixSnapshotHostBudget(settings.PrefixSnapshotHostBudget),

@@ -409,8 +409,17 @@ public sealed class ServerState : IDisposable
     /// <summary>Task driving <see cref="ContinuousBatchSchedulerService.RunLoopAsync"/>. Awaited at shutdown.</summary>
     public Task? SchedulerLoopTask { get; set; }
 
-    /// <summary>Mutable sampling parameter defaults (changeable from the UI).</summary>
-    public SamplingDefaults SamplingDefaults { get; set; } = new();
+    /// <summary>
+    /// Mutable sampling parameter defaults (changeable from the UI). Seeded on first use from the server's options
+    /// (<see cref="ServerOptions.DefaultMaxTokens"/>).
+    /// </summary>
+    public SamplingDefaults SamplingDefaults
+    {
+        get => _samplingDefaults ??= new SamplingDefaults { MaxTokens = Options.DefaultMaxTokens };
+        set => _samplingDefaults = value;
+    }
+
+    private SamplingDefaults? _samplingDefaults;
 
     /// <summary>The active model's profile (#716), looked up by its model id, or null when it was not loaded through a profile name.</summary>
     public ModelProfile? ActiveProfile => ProfileFor(Options.ModelId);
@@ -1780,8 +1789,14 @@ public sealed record SamplingDefaults
     /// <summary>Repetition penalty factor. 1.0 = disabled.</summary>
     public float RepetitionPenalty { get; init; } = 1.0f;
 
-    /// <summary>Maximum tokens to generate per response.</summary>
-    public int MaxTokens { get; init; } = 2048;
+    /// <summary>
+    /// The built-in output cap for a request that sends none. It was 2,048, which cut coding-agent replies off mid-call.
+    /// Finite rather than "the rest of the window" because the scheduler sizes a request's KV cache for prompt plus this.
+    /// </summary>
+    public const int DefaultMaxTokens = 16_384;
+
+    /// <summary>Maximum tokens to generate per response; still clamped to what the context window has left.</summary>
+    public int MaxTokens { get; init; } = DefaultMaxTokens;
 
     /// <summary>Random seed for reproducibility. Null = non-deterministic.</summary>
     public int? Seed { get; init; }

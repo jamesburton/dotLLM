@@ -774,6 +774,13 @@ character waits for it to complete. Per request: `thinking_budget_tokens` (alias
 (gpt-oss) is not budgeted. The scheduler, the per-request generator and the streaming path all honour it (it is a logit
 processor in the sampler pipeline).
 
+**Output cap (`max_tokens`).** `/v1/chat/completions` reads `max_completion_tokens` (OpenAI's current name, sent by its
+SDKs) and `max_tokens`; when both are present `max_completion_tokens` wins (#1036). A request with neither gets the server
+default: **16,384**, set with `serve --max-tokens N`, and overridable by a model profile's `max_tokens` or at run time with
+`POST /v1/config {"max_tokens": N}`. Every cap is clamped to what the context window has left. The default is finite rather
+than "the rest of the window" because a request's KV cache is sized for the prompt plus its cap; raise it on a machine with
+memory to spare. A masked text-diffusion model reads the cap as the length to generate, so with the built-in default an uncapped request to one stays at 2,048. With `--rate-limit-*`, a request that names no cap still reserves only the limiter's small estimate.
+
 **`max_tokens` and the answer reserve.** Thinking tokens count toward `max_tokens`, so a budget alone can still leave the
 answer cut off. With a positive budget, `max_tokens` is raised to at least budget + `--reasoning-answer-reserve` (default
 8192; 0 restores llama.cpp's behaviour, where the budget counts inside `max_tokens`). **The raised value is still clamped
