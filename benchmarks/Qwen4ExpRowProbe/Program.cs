@@ -1177,6 +1177,43 @@ void Exec(string line, StringBuilder o)
                 o.AppendLine($"   {kv.Key,-22} {kv.Value / reps,8:F2} ms");
             break;
         }
+        case "gdump":
+        case "gcmp":
+        {
+            // gdump|gcmp <name> <steps>: #2465 greedy text identity over the 4 probe prompts (whole prompt in one forward, then 1-row steps; fresh state each).
+            // gdump stores the token ids in <work>/<name>.tok; gcmp regenerates and prints the first divergent step per prompt (and the token counts).
+            string name = a[1]; int steps = int.Parse(a[2]);
+            string path = Path.Combine(work, name + ".tok");
+            var lines = new List<string>();
+            unsafe int Argmax(nint p) { var s = new ReadOnlySpan<float>((void*)p, vocab); int b = 0; for (int i = 1; i < vocab; i++) if (s[i] > s[b]) b = i; return b; }
+            foreach (var pr in prompts)
+            {
+                var ids = tok.Encode(pr).ToArray();
+                using var st = model.CreateState();
+                var outIds = new List<int>();
+                int next;
+                using (var lg = model.Forward(ids, Enumerable.Range(0, ids.Length).ToArray(), -1, st)) next = Argmax(lg.DataPointer);
+                for (int s = 0; s < steps; s++)
+                {
+                    outIds.Add(next);
+                    using var lg = model.Forward(new[] { next }, new[] { ids.Length + s }, -1, st);
+                    next = Argmax(lg.DataPointer);
+                }
+                lines.Add($"{ids.Length} " + string.Join(" ", outIds));
+            }
+            if (a[0] == "gdump") { File.WriteAllLines(path, lines); o.AppendLine($"gdump {name}: {steps} greedy tokens x {prompts.Length} prompts -> {path}"); }
+            else
+            {
+                var old = File.ReadAllLines(path);
+                for (int v = 0; v < lines.Count; v++)
+                {
+                    var x = old[v].Split(' '); var y = lines[v].Split(' ');
+                    int div = -1; for (int i = 1; i < Math.Min(x.Length, y.Length); i++) if (x[i] != y[i]) { div = i - 1; break; }
+                    o.AppendLine($"gcmp {name} prompt{v} ({x[0]} tok): " + (div < 0 ? $"IDENTICAL over {steps} tokens" : $"first divergence at generated token {div}: '{tok.Decode(new[] { int.Parse(x[div + 1]) })}' vs '{tok.Decode(new[] { int.Parse(y[div + 1]) })}'"));
+                }
+            }
+            break;
+        }
         case "rdump":
         case "rkl":
         {
