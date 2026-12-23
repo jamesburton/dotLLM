@@ -510,6 +510,16 @@ public sealed unsafe class CudaDenseModelSiteLoraTests : IDisposable
         _out.WriteLine($"{(embedding ? "embedding column" : "head row")} {ZeroIdx} zero, m = {frac:P1} of the median magnitude: effect {moved:E3}, runtime-vs-merged-DoRA {err:E3}");
         Assert.True(moved > 5e-2f, $"fixture too weak ({moved:E2})");
         Assert.True(err <= 0.05f * moved, $"zero-norm row mishandled: runtime vs merged {err:E3} (effect {moved:E3})");
+        // Negative control: the pre-fix rule (any zero-norm row refused) fails this very case, so the assertions above can fail.
+        DotLLM.Models.Architectures.DoraGRule.Mutant = DotLLM.Models.Architectures.DoraGRule.ZeroRowMutant.RefuseAllZeroRows;
+        try
+        {
+            var (kit2, zero2, _, _, _) = ZeroRig(embedding, frac);
+            using var _k2 = kit2;
+            using var rt2 = Build(false, null, null, embFn: embedding ? zero2 : null, headFn: embedding ? null : zero2);
+            Assert.Throws<LoraNotSupportedException>(() => Logits(rt2, kit2.Adapter));
+        }
+        finally { DotLLM.Models.Architectures.DoraGRule.Mutant = DotLLM.Models.Architectures.DoraGRule.ZeroRowMutant.None; }
     }
 
     /// <summary>m = 50 % of the median magnitude on a zero effective row: refused by name at admission as a client error (LoraNotSupportedException), never applied.</summary>
@@ -524,5 +534,15 @@ public sealed unsafe class CudaDenseModelSiteLoraTests : IDisposable
         var ex = Assert.Throws<LoraNotSupportedException>(() => Logits(runtime, kit.Adapter));
         _out.WriteLine(ex.Message);
         Assert.Contains($"row {ZeroIdx}", ex.Message); Assert.Contains("does not belong to this model", ex.Message);
+        // Negative control: a too-permissive rule (accept any magnitude) does not refuse, so the Assert.Throws above is what catches it.
+        DotLLM.Models.Architectures.DoraGRule.Mutant = DotLLM.Models.Architectures.DoraGRule.ZeroRowMutant.AcceptAnyMagnitude;
+        try
+        {
+            var (kit2, zero2, _, _, _) = ZeroRig(embedding, 0.5);
+            using var _k2 = kit2;
+            using var rt2 = Build(false, null, null, embFn: embedding ? zero2 : null, headFn: embedding ? null : zero2);
+            _ = Logits(rt2, kit2.Adapter);   // must not throw under the wrong rule
+        }
+        finally { DotLLM.Models.Architectures.DoraGRule.Mutant = DotLLM.Models.Architectures.DoraGRule.ZeroRowMutant.None; }
     }
 }
