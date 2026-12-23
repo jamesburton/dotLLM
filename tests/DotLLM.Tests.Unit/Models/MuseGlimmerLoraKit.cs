@@ -161,7 +161,7 @@ internal static class MuseGlimmerLoraKit
                         double d = 0; for (int k = 0; k < Rank; k++) d += (double)fa.A[r * Rank + k] * fa.B[k * i + col];
                         eff[col] = orig[(long)r * i + col] + scale * d; ss += eff[col] * eff[col];
                     }
-                    double g = (double)(Half)(float)(fa.M![r] / Math.Sqrt(ss));
+                    double g = ss == 0 ? 1.0 : (double)(Half)(float)(fa.M![r] / Math.Sqrt(ss));   // zero effective row: g = 1 (DoraGRule)
                     for (int col = 0; col < i; col++) m[(long)r * i + col] = (float)(g * eff[col]);
                 }
                 return m;
