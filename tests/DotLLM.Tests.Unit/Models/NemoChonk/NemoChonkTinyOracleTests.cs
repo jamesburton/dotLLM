@@ -43,7 +43,7 @@ public sealed class NemoChonkTinyOracleTests
         return (file, model, Inkling2RealModelTests.LoadKlRefAt(kld));
     }
 
-    private static unsafe float[] Logits(NemoChonkTransformerModel model, int[] ids, int sub)
+    internal static unsafe float[] Logits(NemoChonkTransformerModel model, int[] ids, int sub)
     {
         int V = model.Config.VocabSize;
         var got = new float[ids.Length * V];
@@ -68,7 +68,7 @@ public sealed class NemoChonkTinyOracleTests
         return ids;
     }
 
-    private static (double Mean, double Max, double Top1) Score(NemoChonkTransformerModel model, Inkling2RealModelTests.KlRef r, int sub)
+    internal static (double Mean, double Max, double Top1) Score(NemoChonkTransformerModel model, Inkling2RealModelTests.KlRef r, int sub)
     {
         int first = r.NCtx / 2, nScored = r.NCtx - 1 - first, V = model.Config.VocabSize;
         double sum = 0, max = 0; int top = 0, n = 0;
@@ -98,6 +98,55 @@ public sealed class NemoChonkTinyOracleTests
                 _output.WriteLine($"sub-chunk {sub}: mean KL {mean:E3}, max {max:E3}, top-1 {top1:P1}");
                 Assert.True(mean <= CleanGate, $"sub-chunk {sub}: mean KL {mean:E3} > {CleanGate}");
             }
+        }
+    }
+
+    /// <summary>
+    /// Free-running greedy continuation of <paramref name="prompt"/> (encoded WITH BOS, as llama-completion does), decoded to text, compared with the
+    /// oracle's text. Returns the oracle text, ours, and the length of their common prefix in chars.
+    /// </summary>
+    internal static unsafe (string Want, string Got, int Common) Greedy(NemoChonkTransformerModel model, DotLLM.Tokenizers.ITokenizer tok, System.Text.Json.JsonElement c)
+    {
+        string prompt = c.GetProperty("prompt").GetString()!, want = c.GetProperty("text").GetString()!;
+        int n = c.GetProperty("n_predict").GetInt32(), V = model.Config.VocabSize;
+        int[] ids = tok.Encode(prompt);
+        var gen = new List<int>(n);
+        model.ResetSequenceState();
+        int pos = 0;
+        ReadOnlySpan<int> feed = ids;
+        while (gen.Count < n)
+        {
+            using var t = model.Forward(feed, Enumerable.Range(pos, feed.Length).ToArray(), -1, null, lastTokenLogitsOnly: true);
+            pos += feed.Length;
+            var row = new ReadOnlySpan<float>((void*)t.DataPointer, V);
+            int best = 0; for (int i = 1; i < V; i++) if (row[i] > row[best]) best = i;
+            gen.Add(best);
+            feed = new[] { best };
+        }
+        string got = tok.Decode(gen.ToArray());
+        int common = 0; while (common < Math.Min(want.Length, got.Length) && want[common] == got[common]) common++;
+        return (want, got, common);
+    }
+
+    [SkippableFact]
+    public void Tiny_GreedyText_MatchesLlamaCompletion()
+    {
+        string greedy = Path.Combine(Dir, "greedy.json");
+        Skip.IfNot(File.Exists(greedy), "greedy.json not generated (generate_nemochonk_greedy.py)");
+        var (file, model, _) = Open();
+        using (file) using (model)
+        {
+            var tok = GgufBpeTokenizerFactory.Load(file.Metadata);
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(greedy));
+            var bad = new List<string>();
+            foreach (var p in doc.RootElement.EnumerateObject())
+            {
+                var (want, got, common) = Greedy(model, tok, p.Value);
+                _output.WriteLine($"{p.Name}: {common}/{want.Length} chars identical");
+                if (got != want) _output.WriteLine($"  want: {System.Text.Json.JsonSerializer.Serialize(want)}\n  got:  {System.Text.Json.JsonSerializer.Serialize(got)}");
+                if (got != want) bad.Add($"{p.Name}: diverges at char {common}");
+            }
+            Assert.True(bad.Count == 0, string.Join("; ", bad));
         }
     }
 
