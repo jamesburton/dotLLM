@@ -463,6 +463,9 @@ public sealed partial class TextGenerator
         // Diagnostic (#2239): forces the MTP K regardless of flags.
         if (int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_MTP_K"), out int envK) && envK >= 1)
             _mtpCandidates = Math.Min(envK, MtpCostModel.MaxK);
+        // An explicit K widens a block drafter whose default is narrower (#2430): done before the cap below.
+        if ((speculativeCandidates is not null || envK >= 1) && model is DotLLM.Core.Models.IMtpDraftWidth widthModel && model.SupportsMtp)
+            widthModel.SetMtpDraftWidth(_mtpCandidates);
         if (model.SupportsMtp && _mtpCandidates > model.MtpMaxDraftTokens)
         {
             Console.Error.WriteLine($"[mtp] K={_mtpCandidates} exceeds the {model.MtpMaxDraftTokens} drafts this model's drafter produces per round; using K={model.MtpMaxDraftTokens}.");
@@ -1044,7 +1047,8 @@ public sealed partial class TextGenerator
                 int extWindow = HybridWindow;
                 int[] extBuffer = hybrid is null ? [] : ArrayPool<int>.Shared.Rent(extWindow);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(Math.Max(_mtpCandidates, extWindow) + 1);
-                var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG) : null;
+                var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG, keepContextWhenClosed: mtpState!.KeepsContextWhilePlain) : null;
+                MtpWarmUp.EnsureWarm(_model, kvCache, mtpState!, Math.Min(_mtpCandidates, _model.MtpMaxDraftTokens));   // block drafters: first-use pipelines before the timed rounds (#2430)
                 try
                 {
                     int step = 1;
@@ -1056,7 +1060,8 @@ public sealed partial class TextGenerator
                         if (pos >= cacheSize) break;
 
                         // The measured MTP round cost per token is above plain decode's: finish this request on the plain loop below.
-                        if (mtpCtl is not null && mtpCtl.ShouldFallBack(mtpGate!.PlainMsPerToken)) { mtpFallbackStep = step; mtpCtl.RecordFallback(); break; }
+                        if (mtpCtl is { KeepsContextWhenClosed: true }) mtpCtl.UpdateClosedState(mtpGate!.PlainMsPerToken);   // block drafters: pause and re-probe in place (#2430)
+                        else if (mtpCtl is not null && mtpCtl.ShouldFallBack(mtpGate!.PlainMsPerToken)) { mtpFallbackStep = step; mtpCtl.RecordFallback(); break; }
 
                         int remaining = maxTokens - step;
                         int k = mtpCtl?.NextK(remaining) ?? Math.Min(_mtpCandidates, remaining);
@@ -1651,7 +1656,8 @@ public sealed partial class TextGenerator
                 int extWindow = HybridWindow;
                 int[] extBuffer = hybrid is null ? [] : ArrayPool<int>.Shared.Rent(extWindow);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(Math.Max(_mtpCandidates, extWindow) + 1);
-                var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG) : null;
+                var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG, keepContextWhenClosed: mtpState!.KeepsContextWhilePlain) : null;
+                MtpWarmUp.EnsureWarm(_model, kvCache, mtpState!, Math.Min(_mtpCandidates, _model.MtpMaxDraftTokens));   // block drafters: first-use pipelines before the timed rounds (#2430)
                 try
                 {
                     int step = 1;
@@ -1663,7 +1669,8 @@ public sealed partial class TextGenerator
                         if (pos >= cacheSize) break;
 
                         // See the non-streaming loop: fall back to plain decode when MTP measures slower.
-                        if (mtpCtl is not null && mtpCtl.ShouldFallBack(mtpGate!.PlainMsPerToken)) { mtpFallbackStep = step; mtpCtl.RecordFallback(); break; }
+                        if (mtpCtl is { KeepsContextWhenClosed: true }) mtpCtl.UpdateClosedState(mtpGate!.PlainMsPerToken);   // block drafters: pause and re-probe in place (#2430)
+                        else if (mtpCtl is not null && mtpCtl.ShouldFallBack(mtpGate!.PlainMsPerToken)) { mtpFallbackStep = step; mtpCtl.RecordFallback(); break; }
 
                         int remaining = maxTokens - step;
                         int kk = mtpCtl?.NextK(remaining) ?? Math.Min(_mtpCandidates, remaining);
