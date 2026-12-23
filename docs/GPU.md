@@ -376,6 +376,27 @@ A/B opt-out that restores the pre-#1149 dispatch. The Q8_1 activation rows reuse
 Census names: `matmul_<fmt>_mmq` (this arm), `matmul_<fmt>_mmq_cm1` (int8 coopmat), `matmul_<fmt>_gemm`
 (coopmat or scalar, as before). Test hooks: `MmqPrefillDispatchCount`, `PrefillGemmPathFor(qt, k, n)`.
 
+### Vulkan MoE-hybrid prefill on a device without cooperative matrix (#2465)
+
+The MoE-hybrid host (`VulkanQwen3MoeHybridTransformerModel`: Qwen3.5/3.6 MoE, qwen4exp, LFM2-MoE, nemotron_h_moe) had no batched
+prefill on a device with integer dot but no cooperative matrix (Intel Arc / Meteor Lake): Qwen4-35B-A3B prefilled at the decode rate
+(0.15x llama.cpp). Two couplings, both removed:
+
+- **Routed experts (T1).** The grouped-prefill glue kernels (`MoeExpertOffsets`, `MoeBuildTileList`, the gather / scatter pairs) were created
+  only inside the coopmat grouped gate, though none of them uses coopmat or subgroup operations. They are now created when either the coopmat
+  grouped kernels or the dp4a grouped MMQ kernels (#986) exist, so a dp4a-only device runs Q4_K / Q5_K / IQ4_XS gate/up with a Q4_K / Q5_K down
+  on the grouped MMQ (census `GroupedMmqPrefill`). A layer whose banks have no grouped kernel on the device (a Q6_K down: #2467) stays on the
+  per-row indexed kernels; it is logged once per layer (`[vulkan-moe] layer N: ...`) and counted as `PerRowPrefillFallback`.
+- **Dense projections (T2).** `RecordMatmul` took "coopmat GEMM, else the tiled F32 GEMM". Where the tiled F32 GEMM would run for Q8_0, Q2_K,
+  Q3_K, Q4_K, Q5_K, Q6_K or IQ4_XS and the input width is a whole number of the format's blocks, it now quantizes the rows to Q8_1 into the
+  shared `MoeExpandedInputXq/Xds` scratch (barrier before and after: the scratch is shared) and runs the dp4a MMQ on the packed weights. The
+  arm sits only in front of the scalar fallback, so a device with coopmat is unchanged by construction. No weight is widened; the activation
+  rows are Q8_1 (1.125 B per element). Counters: `DenseMmqPrefillDispatches`, `DenseScalarPrefillDispatches`, `DenseMmqPrefillScratchDeclines`.
+
+Switches: `DOTLLM_VK_MOE_GROUPED_MMQ=0` and `DOTLLM_VK_HYBRID_PREFILL_MMQ=0` remove the kernels at load (the pre-#2465 dispatch on such a
+device); the runtime statics `VulkanQwen3MoeHybridTransformerModel.GroupedMmqPrefillEnabled` / `DenseMmqPrefillEnabled` (default on, read per
+call) give the same arms in one process, e.g. the `Qwen4ExpRowProbe` `abpf ... set <Type.Prop> 1 0` A/B.
+
 ### Vulkan split-KV (Flash-Decoding) decode attention — default ON
 
 The Vulkan backend routes **decode** attention (`seqQ == 1`) through
@@ -483,6 +504,13 @@ GPU tests (Vulkan and CUDA) refuse to run unless `DOTLLM_GPU_TESTS=1`, and that 
 holding the machine's GPU lock. Without it every test that reaches a device is reported as skipped before any native
 call is made. Use exact-class filters (`--filter "FullyQualifiedName~Namespace.ClassName."`), and check the summary shows a
 non-zero executed count. Full rules: [AGENTS.md](../AGENTS.md#gpu-tests-need-the-gpu-lock-dotllm_gpu_tests) (#2190).
+
+**Emulating a device without cooperative matrix (#2465).** `DOTLLM_VULKAN_DISABLE_COOPMAT=1` makes every Vulkan device the process creates
+report no cooperative matrix: `HasCooperativeMatrix` is false, no tile shapes are listed, and `VK_KHR_cooperative_matrix` is not enabled at
+device creation, so every coopmat kernel stays uncreated and the dp4a / scalar fallbacks run. One `[vulkan] cooperative matrix disabled` line
+is printed per device. It removes only coopmat: the device keeps its own subgroup size (Strix stays wave64), integer dot product and memory, so
+it emulates "no coopmat", not an Intel Arc in every respect. Tests use the per-device form, `VulkanDevice.CreateWithoutCooperativeMatrix()`
+(`Q4eRig(..., noCoopmat: true)`), so the switch does not leak into parallel test collections.
 
 ## Prerequisites
 

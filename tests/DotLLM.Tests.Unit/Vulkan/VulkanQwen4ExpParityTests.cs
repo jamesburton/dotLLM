@@ -23,7 +23,7 @@ internal sealed unsafe class Q4eRig : IDisposable
     public VulkanQwen4ExpTransformerModel Vk { get; }
     public string FilePath { get; }
 
-    public Q4eRig(byte[] gguf, string spvDir, VulkanKvStorage? kvStorage = null)
+    public Q4eRig(byte[] gguf, string spvDir, VulkanKvStorage? kvStorage = null, bool noCoopmat = false)
     {
         Directory.CreateDirectory(_dir);
         FilePath = System.IO.Path.Combine(_dir, "q4e.gguf");
@@ -31,7 +31,7 @@ internal sealed unsafe class Q4eRig : IDisposable
         var (cpu, cg, config) = ModelLoader.LoadFromGguf(FilePath);
         _cpuGguf = cg; Cpu = (Qwen4ExpTransformerModel)cpu; Config = config;
         _vkGguf = GgufFile.Open(FilePath);
-        Device = VulkanDevice.Create();
+        Device = noCoopmat ? VulkanDevice.CreateWithoutCooperativeMatrix() : VulkanDevice.Create();   // #2465: the no-coopmat (Intel Arc) capability set
         Vk = VulkanQwen4ExpTransformerModel.BuildFromGguf(Device, _vkGguf, GgufModelConfigExtractor.Extract(_vkGguf.Metadata), spvDir, kvStorage);
     }
 

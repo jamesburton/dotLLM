@@ -1024,9 +1024,20 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
                 || kernels.MatMulIq4XsMmq is not null || kernels.MatMulIq4NlMmq is not null;
             if (any) kernels.QuantizeQ8_1RowsMmq = mmqRows; else mmqRows.Dispose();
         }
-        if (Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_GROUPED") != "0"
+        // #2465 (T1): the grouped-prefill glue (expert offsets, tile list, gather / scatter) uses neither cooperative matrix nor subgroup operations,
+        // so it is created when EITHER the coopmat grouped kernels or the dp4a grouped MMQ kernels (#986, integer dot only) exist. Before #2465 it
+        // sat inside the coopmat gate and a dp4a-only device (Intel Arc) never reached the grouped MMQ path: every routed row re-read its expert.
+        // The glue is created BEFORE the coopmat kernels because their row-pair choice reads MoeBuildTileList.
+        bool groupedOn = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_GROUPED") != "0";
+        bool coopGrouped = groupedOn
             && MoeGroupedMatmulKQuantCoopmatKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q4_K)
-            && MoeGroupedMatmulKQuantCoopmatKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q5_K))
+            && MoeGroupedMatmulKQuantCoopmatKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q5_K);
+        bool mmqGroupedOn = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_GROUPED_MMQ") != "0";
+        bool mmqGrouped = groupedOn && mmqGroupedOn
+            && (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q4_K)
+                || MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q5_K)
+                || MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Iq4Xs));
+        if (coopGrouped || mmqGrouped)
         {
             kernels.MoeExpertOffsets = MoeExpertOffsetsKernel.Create(device, spvDir);
             if (Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_INDIRECT_TILES") != "0" && MoeBuildTileListKernel.IsSupportedOn(spvDir))
@@ -1043,6 +1054,9 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
             }
             kernels.MoeExpandGroupByExpert = MoeExpandGroupByExpertF32Kernel.Create(device, spvDir);
             kernels.MoeUngroupScatter = MoeUngroupScatterF32Kernel.Create(device, spvDir);
+        }
+        if (coopGrouped)
+        {
             // Row-pair shaders (issue #691): one workgroup covers 32 token rows of an expert and dequantises each weight super-block once
             // for both 16-row tiles. They need the indirect tile list (built with 32-row tiles) and ONE tile list serves gate/up (Q4_K) and
             // down (Q5_K/Q6_K), so it is all-or-nothing. DOTLLM_VK_MOE_ROWPAIR=0 opts out.
@@ -1095,7 +1109,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
             }
         }
         // #986: dp4a grouped MMQ kernels (preferred over coopmat when available). DOTLLM_VK_MOE_GROUPED_MMQ=0 disables.
-        if (Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_GROUPED_MMQ") != "0")
+        if (mmqGroupedOn)
         {
             if (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q4_K))
                 kernels.MoeGroupedQ4KMmq = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, MoeGroupedKQuant.Q4_K);
