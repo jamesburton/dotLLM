@@ -430,8 +430,7 @@ public sealed class LoraNeverSilentlyDroppedTests
         var cuda = UninitCudaGemma4();
         Assert.Throws<LoraNotSupportedException>(() => cuda.ForwardBatch(TwoRequests(SiteAdapter((0, "mlp.experts.1.down_proj"))), 0));
         Assert.Throws<LoraNotSupportedException>(() => cuda.ForwardBatch(TwoRequests(DoraAdapter()), 0));
-        var vk = (DotLLM.Vulkan.VulkanTransformerModel)Uninitialized(typeof(DotLLM.Vulkan.VulkanTransformerModel));
-        Assert.Throws<LoraNotSupportedException>(() => vk.ForwardBatch(TwoRequests(DoraAdapter()), 0));
+        // The dense Vulkan host applies layer-site DoRA since #2375 (its admission needs a loaded model; covered by MuseGlimmerVulkanLoraTests), so only the CUDA host still refuses DoRA here.
     }
 
     private static DotLLM.Core.Lora.LoraAdapter SiteAdapter(params (int Layer, string Proj)[] sites)

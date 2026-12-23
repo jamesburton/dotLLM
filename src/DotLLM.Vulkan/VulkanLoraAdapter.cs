@@ -144,10 +144,11 @@ internal sealed class VulkanLoraAdapter : IDisposable
     /// <param name="HostAppliedModelSites">The host applies the embed_tokens / lm_head entries (layer -2) from the adapter's host factors, so they are not staged on the device (#2333: the embedding encoders sum rows on the host).</param>
     /// <param name="OnlyModelSites">Stage ONLY the embed_tokens / lm_head entries (layer -2); the layer sites belong to the host's own uploader (Inkling 2, #2333).</param>
     /// <param name="ModelSiteDora">The host applies DoRA at the embed_tokens / lm_head sites (#2333 phase 2): a magnitude on those two entries is admitted (the host computes <c>g</c> itself); a magnitude on any LAYER site is still refused.</param>
+    /// <param name="LayerSiteDora">The host applies DoRA at its layer sites (#2375): a magnitude on a layer entry is admitted (the host computes <c>g</c> and records the per-output epilogue itself); such a site is staged even at scale 0, because g still applies.</param>
     /// <param name="ExpertNaming">How this host's routed-expert sites are spelled (a plain enum value, so the contract stays a value-equal cache key).</param>
     /// <param name="SharedSplit">Shared experts of the host model (#2143): above 1, a fused DeepSeek-style <c>mlp.shared_experts.*</c> site is staged as n per-expert entries <c>"{site}#k"</c> (a plain value, so the contract stays value-equal).</param>
     /// <param name="SkipZeroScale">Stage no site whose own effective scale (<see cref="ILoraAdapter.ScaleFor"/>) is exactly 0 (#2207): a zero delta adds nothing but turns -0 into +0, and a staged site would also bypass the host's fused / grouped base kernels, so a site at scale 0 keeps the base kernel (a plain value, part of the cache key).</param>
-    public sealed record SiteContract(string Host, bool PackExperts = false, ExpertSiteNaming ExpertNaming = ExpertSiteNaming.Mlp, int SharedSplit = 0, bool SkipZeroScale = false, bool HostAppliedModelSites = false, bool OnlyModelSites = false, bool ModelSiteDora = false);
+    public sealed record SiteContract(string Host, bool PackExperts = false, ExpertSiteNaming ExpertNaming = ExpertSiteNaming.Mlp, int SharedSplit = 0, bool SkipZeroScale = false, bool HostAppliedModelSites = false, bool OnlyModelSites = false, bool ModelSiteDora = false, bool LayerSiteDora = false);
 
     /// <summary>The spelling of routed-expert sites: <see cref="Mlp"/> is <c>mlp.experts.{j}.{kind}</c>; <see cref="Olala"/> is <c>ffn_up_exps.{j}</c> / <c>ffn_down_exps.{j}</c> (#2166), grouped as kind <c>up</c> / <c>down</c>.</summary>
     public enum ExpertSiteNaming
@@ -191,7 +192,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
         bool packExperts = contract.PackExperts;
         int sharedSplit = contract.SharedSplit;
         ArgumentNullException.ThrowIfNull(adapter);
-        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanLoraAdapter), contract.ModelSiteDora ? new DotLLM.Core.Lora.ModelSiteSupport(true, true, Dora: true) : null);   // #2171: the lora_delta_*_w16 kernels have no per-output scale yet
+        if (!contract.LayerSiteDora) DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanLoraAdapter), contract.ModelSiteDora ? new DotLLM.Core.Lora.ModelSiteSupport(true, true, Dora: true) : null);   // #2171: the lora_delta_*_w16 kernels have no per-output scale yet
         ArgumentNullException.ThrowIfNull(device);
         if (adapter.Rank <= 0)
             throw new ArgumentException("LoRA adapter rank must be positive.", nameof(adapter));
@@ -319,7 +320,7 @@ internal sealed class VulkanLoraAdapter : IDisposable
                 if (contract.OnlyModelSites && !LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: the host stages its layer sites itself
                 if (contract.HostAppliedModelSites && LoraModelSites.IsModelSiteEntry(layer)) continue;   // #2333: applied on the host, never staged
                 if (DispositionOf(proj, region, contract) != SiteDisposition.Upload) continue;   // packed (one buffer pair per (layer, projection)), or applied elsewhere by the host's own declaration
-                if (contract.SkipZeroScale && !TestStageZeroScale && adapter.ScaleFor(in w) == 0f) continue;   // a site at scale 0 keeps the base kernel (#2207)
+                if (contract.SkipZeroScale && !TestStageZeroScale && !w.HasMagnitude && adapter.ScaleFor(in w) == 0f) continue;   // a site at scale 0 (a DoRA site is kept: g still applies) keeps the base kernel (#2207)
                 sites.Add((layer, proj, w));
             }
             return sites;
@@ -872,6 +873,9 @@ internal sealed class VulkanLoraAdapter : IDisposable
     public IReadOnlyDictionary<(int Layer, string Proj), LayerBuffers> Layers => _layers;
 
     /// <inheritdoc/>
+    /// <summary>DoRA (#2375): the F16 per-output <c>g</c> of each layer site that carries a magnitude, uploaded by the owning host once per staged adapter (a layer site cannot take its g from the factors alone: it is a norm of the base weight).</summary>
+    internal Dictionary<(int Layer, string Proj), VulkanDevice.Buffer> DoraG { get; } = new();
+
     public void Dispose()
     {
         if (_disposed) return;
@@ -885,6 +889,8 @@ internal sealed class VulkanLoraAdapter : IDisposable
         _layers.Clear();
         foreach (var chunks in _packed.Values) foreach (var pe in chunks) pe.Dispose();
         _packed.Clear();
+        foreach (var gb in DoraG.Values) gb.Dispose();
+        DoraG.Clear();
     }
 }
 
