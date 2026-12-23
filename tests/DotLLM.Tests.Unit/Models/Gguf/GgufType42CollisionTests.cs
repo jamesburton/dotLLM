@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Configuration;
 using DotLLM.Models.Gguf;
 using Xunit;
@@ -77,7 +78,7 @@ public sealed class GgufType42CollisionTests : IDisposable
     [SkippableFact]
     public void RealIstaFile_Id42ExpertBanks_AreQ2_0()
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_ISTA_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_ISTA_GGUF");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), "DOTLLM_ISTA_GGUF not set");
         using var f = GgufFile.Open(path!);
         var q2 = f.Tensors.Where(t => t.QuantizationType == QuantizationType.Q2_0).ToList();

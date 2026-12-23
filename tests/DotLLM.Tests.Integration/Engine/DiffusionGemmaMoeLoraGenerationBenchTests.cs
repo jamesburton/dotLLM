@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Diagnostics;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
@@ -39,10 +40,10 @@ public sealed class DiffusionGemmaMoeLoraGenerationBenchTests
     [SkippableFact]
     public void DiffusionGemma_26B_RealLoraAdapter_ForwardLatency_And_Generation_BaselineVsAdapted()
     {
-        string? modelPath = Environment.GetEnvironmentVariable(ModelPathEnvVar);
+        string? modelPath = TestModelSizeCap.EnvPath(ModelPathEnvVar);
         Skip.If(string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath),
             $"Set {ModelPathEnvVar} to a diffusion-gemma GGUF to run this benchmark.");
-        string? loraDir = Environment.GetEnvironmentVariable(LoraDirEnvVar);
+        string? loraDir = TestModelSizeCap.EnvPath(LoraDirEnvVar);
         Skip.If(string.IsNullOrWhiteSpace(loraDir) || !Directory.Exists(loraDir),
             $"Set {LoraDirEnvVar} to a real PEFT adapter directory to run this benchmark.");
 

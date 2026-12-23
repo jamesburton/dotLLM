@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Diagnostics;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
@@ -40,7 +41,7 @@ public sealed class CudaMamba3ForwardPerfHarness
 
     private static string? ResolveCheckpointPath()
     {
-        string? env = Environment.GetEnvironmentVariable(CheckpointPathEnvVar);
+        string? env = TestModelSizeCap.EnvPath(CheckpointPathEnvVar);
         if (!string.IsNullOrWhiteSpace(env))
         {
             if (File.Exists(env)) return env;

@@ -228,7 +228,7 @@ public sealed class IbSsmMamba3VulkanGenerationTests
 
     private static string? ResolveCheckpointDir()
     {
-        string? env = Environment.GetEnvironmentVariable(CheckpointPathEnvVar);
+        string? env = TestModelSizeCap.EnvPath(CheckpointPathEnvVar);
         if (!string.IsNullOrWhiteSpace(env))
         {
             if (File.Exists(env))

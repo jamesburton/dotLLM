@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
@@ -69,7 +70,7 @@ public sealed class Glm4MoeVulkanRealFileTests
     [SkippableFact]
     public void RealFile_Packed_Residency_And_Row_Independence()
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_GLM4MOE_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_GLM4MOE_GGUF");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), "DOTLLM_GLM4MOE_GGUF not set");
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
 
@@ -176,7 +177,7 @@ public sealed class Glm4MoeVulkanRealFileTests
     [SkippableFact]
     public void RealFile_FusedDecode_Kl_And_Greedy_Vs_Unfused_And_Cpu()
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_GLM4MOE_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_GLM4MOE_GGUF");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), "DOTLLM_GLM4MOE_GGUF not set");
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         const int ctxA = 512, ctxB = 2048, steps = 32, greedyLen = 48, chunk = 512;

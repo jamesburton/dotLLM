@@ -74,7 +74,7 @@ public sealed unsafe class CudaStepGraphGuardTests
     /// <summary>Prefill, then <see cref="Steps"/> teacher-forced decode steps with the requested attachment installed after prefill.</summary>
     private static Run Decode(string ptx, bool stepGraph, Attach attach, int[]? fed)
     {
-        string path = Environment.GetEnvironmentVariable("DOTLLM_SMOLLM_Q8_GGUF")
+        string path = TestModelSizeCap.EnvPath("DOTLLM_SMOLLM_Q8_GGUF")
             ?? TestFixtureResolver.ResolveFile([], "QuantFactory", "SmolLM-135M-GGUF", ["SmolLM-135M.Q8_0.gguf"], null).Path ?? "";
         Skip.If(!File.Exists(path), $"SmolLM-135M Q8_0 GGUF not found at {path}");
         using var gguf = GgufFile.Open(path);
