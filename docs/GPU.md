@@ -397,6 +397,11 @@ Switches: `DOTLLM_VK_MOE_GROUPED_MMQ=0` and `DOTLLM_VK_HYBRID_PREFILL_MMQ=0` rem
 device); the runtime statics `VulkanQwen3MoeHybridTransformerModel.GroupedMmqPrefillEnabled` / `DenseMmqPrefillEnabled` (default on, read per
 call) give the same arms in one process, e.g. the `Qwen4ExpRowProbe` `abpf ... set <Type.Prop> 1 0` A/B.
 
+Measured on Strix with `DOTLLM_VULKAN_DISABLE_COOPMAT=1` (Qwen4-35B-A3B UD-Q4_K_M, pp512 wikitext, one process, `abpf` blocks): pre-#2465
+18.3 tok/s, grouped experts only 19.5, dense MMQ only 25.8, both 29.3 (block ratios 1.56-1.66x). The census then shows 630 dense MMQ dispatches and
+0 tiled F32 GEMMs per 512-row forward, 32 of 40 MoE layers on `GroupedMmqPrefill`; the 8 class-C layers (Q6_K down, #2467) are 95% of the remaining
+prefill time on this capability set. With cooperative matrix (the default) the logits are bit-identical to the pre-#2465 build.
+
 ### Vulkan split-KV (Flash-Decoding) decode attention — default ON
 
 The Vulkan backend routes **decode** attention (`seqQ == 1`) through
