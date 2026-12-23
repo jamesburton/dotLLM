@@ -267,11 +267,11 @@ public sealed class CudaLlamaCppLogitsParitySidecarTests
 
     private static string? ResolveModelPath(string? sidecarModelPath)
     {
-        string? envPath = Environment.GetEnvironmentVariable(ModelPathEnvVar);
+        string? envPath = TestModelSizeCap.EnvPath(ModelPathEnvVar);
         if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
             return Path.GetFullPath(envPath);
 
-        string? sharedEnvPath = Environment.GetEnvironmentVariable(SharedIQuantModelPathEnvVar);
+        string? sharedEnvPath = TestModelSizeCap.EnvPath(SharedIQuantModelPathEnvVar);
         if (!string.IsNullOrWhiteSpace(sharedEnvPath) && File.Exists(sharedEnvPath))
             return Path.GetFullPath(sharedEnvPath);
 
@@ -292,7 +292,7 @@ public sealed class CudaLlamaCppLogitsParitySidecarTests
 
     private static string ResolveSidecarPath()
     {
-        string? envPath = Environment.GetEnvironmentVariable(SidecarPathEnvVar);
+        string? envPath = TestModelSizeCap.EnvPath(SidecarPathEnvVar);
         if (!string.IsNullOrWhiteSpace(envPath))
             return Path.GetFullPath(envPath);
 

@@ -114,6 +114,65 @@ public sealed class VulkanNemotronHMoeParityTests(Xunit.Abstractions.ITestOutput
         finally { VulkanNemotronHTransformerModel.MoeMmvqEnabled = saved; }
     }
 
+    /// <summary>
+    /// #2432 (Nemotron-Labs Cascade-3): a layer holding an IQ4_NL bank, alone or next to a Q5_0 one, takes the expert-grouped coopmat prefill, not
+    /// the per-(token, slot) indexed MMVQ it used to fall back to. The counter assertions are what make this a dispatch test: a pass through the
+    /// indexed fallback also produces correct logits. Held to the double-precision reference (F16 coopmat operands, F32 accumulation), with the
+    /// indexed-only run as the control that the fixture can tell the two paths apart.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(QuantizationType.Q5_0, QuantizationType.IQ4_NL)]      // 10 of Cascade-3's 23 MoE layers
+    [InlineData(QuantizationType.IQ4_NL, QuantizationType.Q5_0)]      // 1
+    [InlineData(QuantizationType.IQ4_NL, QuantizationType.IQ4_NL)]    // 2
+    public unsafe void Prefill_Iq4NlBanks_TakeGroupedCoopmat_AndMatchReference(QuantizationType upQt, QuantizationType downQt)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var device = VulkanDevice.Create();
+        Skip.IfNot(device.HasIntegerDotProduct && device.HasCooperativeMatrix && device.SubgroupSize == 64,
+            "needs integer dot product, cooperative matrices and native wave64");
+
+        var fx = new Fixture(BiasMode.Real, upQts: [upQt, upQt], downQts: [downQt, downQt], maxSequenceLength: 64);
+        int[] tokens = Enumerable.Range(0, 40).Select(i => (i * 7 + 3) % Vocab).ToArray();
+        int[] positions = Enumerable.Range(0, tokens.Length).ToArray();
+        float[] exact = fx.Reference(tokens);
+
+        bool savedGrouped = VulkanNemotronHTransformerModel.MoeGroupedEnabled;
+        try
+        {
+            VulkanNemotronHTransformerModel.MoeGroupedEnabled = true;
+            VulkanNemotronHTransformerModel.MoePathCounters.Reset();
+            float[] grouped = fx.Vulkan(device, spvDir, tokens, positions);
+            long coopmat = Interlocked.Read(ref VulkanNemotronHTransformerModel.MoePathCounters.GroupedCoopmat);
+            long iqCoopmat = Interlocked.Read(ref VulkanNemotronHTransformerModel.MoePathCounters.GroupedIqCoopmat);
+            Assert.True(coopmat >= 2 && iqCoopmat >= 2, $"both layers must take the grouped coopmat prefill (coopmat={coopmat}, iq={iqCoopmat})");
+
+            VulkanNemotronHTransformerModel.MoeGroupedEnabled = false;
+            VulkanNemotronHTransformerModel.MoePathCounters.Reset();
+            float[] indexed = fx.Vulkan(device, spvDir, tokens, positions);
+            long indexedCoopmat = Interlocked.Read(ref VulkanNemotronHTransformerModel.MoePathCounters.GroupedCoopmat);
+            Assert.True(indexedCoopmat == 0 && Interlocked.Read(ref VulkanNemotronHTransformerModel.MoePathCounters.IqMmvq) > 0,
+                "control arm must run the indexed IQ MMVQ");
+
+            float groupedVsExact = MaxDiff(exact, grouped), indexedVsExact = MaxDiff(exact, indexed), armsApart = MaxDiff(grouped, indexed);
+            output.WriteLine($"{upQt}/{downQt}: |grouped-exact|={groupedVsExact:E3} |indexed-exact|={indexedVsExact:E3} |grouped-indexed|={armsApart:E3}");
+            float scale = exact.Max(MathF.Abs);
+            Assert.True(groupedVsExact <= 0.02f * scale, $"grouped coopmat vs reference {groupedVsExact:E3} (logit scale {scale:E3})");
+            // The indexed arm quantizes its activations to int8, so a token whose 3rd and 4th routing scores sit within that noise picks a
+            // different expert (the near-tie flip, #2311): its logits move by O(1) while every other token stays within the int8 envelope.
+            // Hold the arm to the envelope per token and allow only that rare flip.
+            int outliers = 0;
+            for (int t = 0; t < tokens.Length; t++)
+            {
+                float w = 0;
+                for (int v = 0; v < Vocab; v++) w = MathF.Max(w, MathF.Abs(exact[t * Vocab + v] - indexed[t * Vocab + v]));
+                if (w > 0.06f) outliers++;
+            }
+            Assert.True(outliers * 10 <= tokens.Length, $"{outliers} of {tokens.Length} tokens leave the int8 envelope on the indexed arm");
+            Assert.True(armsApart > 0, "the two arms are bit-identical: the grouped kernel cannot have run");
+        }
+        finally { VulkanNemotronHTransformerModel.MoeGroupedEnabled = savedGrouped; }
+    }
+
     [SkippableFact]
     public void Forward_UnsupportedExpertQuant_FailsLoudInsteadOfWideningToF32()
     {
@@ -143,7 +202,8 @@ public sealed class VulkanNemotronHMoeParityTests(Xunit.Abstractions.ITestOutput
         private readonly NemotronHLayerWeights[] _layers;
         private readonly ModelConfig _config;
 
-        public Fixture(BiasMode biasMode, QuantizationType upQt = QuantizationType.Q5_0)
+        public Fixture(BiasMode biasMode, QuantizationType upQt = QuantizationType.Q5_0,
+            QuantizationType[]? upQts = null, QuantizationType[]? downQts = null, int maxSequenceLength = 16)
         {
             var rng = new Random(402);
             _embed = Rand(rng, Vocab * Hidden, 0.5f);
@@ -157,8 +217,8 @@ public sealed class VulkanNemotronHMoeParityTests(Xunit.Abstractions.ITestOutput
 
             _layers =
             [
-                BuildLayer(rng, _norm0, bias, upQt, QuantizationType.Q8_0),
-                BuildLayer(rng, _norm1, bias, upQt, QuantizationType.Q5_0),
+                BuildLayer(rng, _norm0, bias, upQts?[0] ?? upQt, downQts?[0] ?? QuantizationType.Q8_0),
+                BuildLayer(rng, _norm1, bias, upQts?[1] ?? upQt, downQts?[1] ?? QuantizationType.Q5_0),
             ];
             _config = new ModelConfig
             {
@@ -170,7 +230,7 @@ public sealed class VulkanNemotronHMoeParityTests(Xunit.Abstractions.ITestOutput
                 NumAttentionHeads = 1,
                 NumKvHeads = 1,
                 HeadDim = Hidden,
-                MaxSequenceLength = 16,
+                MaxSequenceLength = maxSequenceLength,
                 AttentionType = AttentionType.GQA,
                 PositionEncodingType = PositionEncodingType.None,
                 ActivationFunction = ActivationFunction.ReluSquared,
@@ -321,6 +381,15 @@ public sealed class VulkanNemotronHMoeParityTests(Xunit.Abstractions.ITestOutput
         {
             long rowBytes = Dequantize.RowByteSize(cols, qt);
             byte[] bytes = new byte[rowBytes * rows];
+            if (qt == QuantizationType.IQ4_NL)
+            {
+                // No IQ4_NL encoder exists: random code bytes under a small per-block scale are a valid bank (every nibble feeds the result).
+                var brng = new Random(values.Length ^ 0x2432);
+                brng.NextBytes(bytes);
+                for (long off = 0; off + 18 <= bytes.Length; off += 18)
+                    BitConverter.TryWriteBytes(bytes.AsSpan((int)off, 2), (Half)(0.0015f + (float)brng.NextDouble() * 0.002f));
+                return bytes;
+            }
             for (int r = 0; r < rows; r++)
                 Quantize.FromFloat32(values.AsSpan(r * cols, cols), cols, qt, bytes.AsSpan((int)(r * rowBytes), (int)rowBytes));
             return bytes;

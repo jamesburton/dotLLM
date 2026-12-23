@@ -1,0 +1,33 @@
+#version 450
+// Muse Glimmer 1.5 vision tower (issue #2447): one-time conversion of an F32 table read in place from the mmproj (imported host pages) into its F16 / BF16 device copy, optionally the
+// sum of two tables (the two temporal patch kernels see the same still frame). out[i] = narrow(a[i] + (HAS_B ? b[i] : 0)); spec constant BF16 selects the format (0 F16, 1 BF16).
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint BF16 = 0u;
+layout(set = 0, binding = 0, std430) readonly buffer BufA { float a[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufB { float b[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufO { uint16_t o[]; };
+layout(push_constant) uniform PushConstants { uint count; uint hasB; } pc;
+
+uint halfBitsRne(float f) {   // IEEE half, round to nearest even, overflow -> inf
+    uint bits = floatBitsToUint(f);
+    uint sg = (bits >> 16) & 0x8000u, x = bits & 0x7fffffffu;
+    if (x > 0x7f800000u) return sg | 0x7e00u;
+    if (x >= 0x477ff000u) return sg | 0x7c00u;
+    if (x < 0x38800000u) return sg | uint(roundEven(abs(f) * 16777216.0));
+    uint r = x + 0xfffu + ((x >> 13u) & 1u);
+    return sg | ((r - 0x38000000u) >> 13u);
+}
+uint bf16Rne(float f) {
+    uint bits = floatBitsToUint(f);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) return (bits >> 16) | 0x40u;
+    return (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * 65535u * 256u;
+    if (i >= pc.count) return;
+    float v = a[i] + (pc.hasB != 0u ? b[i] : 0.0);
+    o[i] = uint16_t(BF16 == 1u ? bf16Rne(v) : halfBitsRne(v));
+}

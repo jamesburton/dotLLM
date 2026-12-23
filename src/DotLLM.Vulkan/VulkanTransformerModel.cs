@@ -3611,6 +3611,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         {
             model._attnGateMul = SigmoidGateMulF32Kernel.Create(device, spvDir);
             if (EmbedInjectF16Kernel.IsAvailable(spvDir)) model._imgInject = EmbedInjectF16Kernel.Create(device, spvDir);   // #2447
+            model._visionSpvDir = spvDir;
         }
         if (config.Architecture == DotLLM.Core.Configuration.Architecture.GptOss)
             model.InitGptOss(spvDir);

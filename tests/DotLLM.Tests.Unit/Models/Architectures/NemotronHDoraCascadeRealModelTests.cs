@@ -28,6 +28,7 @@ public sealed unsafe class NemotronHDoraCascadeRealModelTests
     {
         string? path = Environment.GetEnvironmentVariable("DOTLLM_CASCADE3_GGUF");
         Skip.If(string.IsNullOrWhiteSpace(path) || !File.Exists(path), "Set DOTLLM_CASCADE3_GGUF to the Cascade-3 GGUF.");
+        TestModelSizeCap.SkipIfOver(path);   // #2450
         gguf = GgufFile.Open(path!);
         config = GgufModelConfigExtractor.Extract(gguf.Metadata);
         var m = NemotronHTransformerModel.LoadFromGguf(gguf, config, ThreadingConfig.Auto);

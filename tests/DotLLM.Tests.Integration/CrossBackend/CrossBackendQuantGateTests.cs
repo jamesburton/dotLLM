@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Evaluation;
 using DotLLM.Core.Models;
@@ -450,7 +451,7 @@ public sealed class CrossBackendQuantGateTests
     internal static string? ResolveFixturePath(QuantizationType quantType)
     {
         string envVar = $"DOTLLM_QUANT_FIXTURE_{quantType}";
-        string? env = Environment.GetEnvironmentVariable(envVar);
+        string? env = TestModelSizeCap.EnvPath(envVar);
         if (!string.IsNullOrWhiteSpace(env) && File.Exists(env)) return env;
 
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);

@@ -17,8 +17,20 @@ namespace DotLLM.Vulkan;
 /// The class hosts every dense architecture, so interface membership says nothing about an instance: <see cref="EnsureImagesSupported"/> is the capability, and
 /// <see cref="LoraAdmission"/> asks it before accepting a vision-only adapter.
 /// </remarks>
-public sealed partial class VulkanTransformerModel : IImageInputModel
+public sealed partial class VulkanTransformerModel : IImageInputModel, IImageEncoderProvider
 {
+    /// <summary>
+    /// Builds the Vulkan Muse Glimmer tower (<see cref="VulkanMuseGlimmerVisionEncoder"/>) on this model's device. Another architecture, another projector, or a device its kernels do not fit
+    /// throws <see cref="NotSupportedException"/>, and <c>VisionSupport.LoadEncoderFor</c> then logs the reason and uses the CPU encoder.
+    /// </summary>
+    public IImageEncoder CreateImageEncoder(string mmprojPath, ImageOverLimit overLimit)
+    {
+        EnsureImagesSupported();
+        return VulkanMuseGlimmerVisionEncoder.Load(_device, mmprojPath, _visionSpvDir!);   // images are always resized to the token cap, as on the CPU: there is no over-limit case
+    }
+
+    private string? _visionSpvDir;                   // set with _imgInject
+
     /// <summary>Test seam: deliberately wrong injections (CLAUDE.md "Prove the Test Can Fail").</summary>
     internal enum ImageInjectMutant
     {
