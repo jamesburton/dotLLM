@@ -1053,11 +1053,13 @@ void Exec(string line, StringBuilder o)
             long f0 = model.Q4MoeFusedLayersTotal, c0 = model.Q4CombineFusedLayersTotal;
             var mp0 = Enum.GetValues<VulkanQwen3MoeHybridTransformerModel.MoePath>().Select(p => model.MoePathCount(p)).ToArray();
             var sp0 = Enum.GetValues<VulkanQwen3MoeHybridTransformerModel.SmallRowPath>().Select(p => model.SmallRowPathCount(p)).ToArray();
+            long dm0 = model.DenseMmqPrefillDispatches, ds0 = model.DenseScalarPrefillDispatches, dd0 = model.DenseMmqPrefillScratchDeclines;
             TimeFwd(rows, ctx, seed + 1);
             VulkanQwen4ExpTransformerModel.CensusEnabled = false;
             var log = model.CensusLog.ToList();
             int nl = model.ExpertBankDeviceTypes.Count;
             var last = log.Skip(Math.Max(0, log.Count - nl)).ToList();
+            o.AppendLine($"   dense prefill projections (#2465): dp4a MMQ +{model.DenseMmqPrefillDispatches - dm0}, tiled F32 GEMM +{model.DenseScalarPrefillDispatches - ds0} (of which scratch too small +{model.DenseMmqPrefillScratchDeclines - dd0})");
             o.AppendLine($"census rows={rows} ctx={ctx}: MoE layers {nl}, Q4MoeFusedLayers delta {model.Q4MoeFusedLayersTotal - f0}, Q4CombineFusedLayers delta {model.Q4CombineFusedLayersTotal - c0} (both incl. any ctx forward)");
             foreach (var g in last.GroupBy(x => (x.Class, x.Paths)))
                 o.AppendLine($"   layers {string.Join(",", g.Select(x => x.Layer))} (n={g.Count()}) {g.Key.Class}: {g.Key.Paths}");
