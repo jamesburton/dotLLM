@@ -465,4 +465,64 @@ public sealed unsafe class CudaDenseModelSiteLoraTests : IDisposable
         Assert.True(good <= 0.05f * moved, $"unmutated run is not within tolerance ({good:E3}, effect {moved:E3})");
         Assert.True(bad > 0.2f * moved && bad > 4f * good, $"mutant {mutant} was not caught: {bad:E3} vs correct {good:E3} (effect {moved:E3})");
     }
+
+    // ---- zero-norm rows at the model sites (#2375): the shared DoraGRule, same cases as the CPU and Vulkan hosts ---------------------------------------------------------------------------------------------
+
+    private const int ZeroIdx = 3;
+
+    /// <summary>Head: vocab row <see cref="ZeroIdx"/>; embedding: hidden column <see cref="ZeroIdx"/>. The base is zeroed there (both models), the adapter's delta there too, so the effective row is exactly zero.</summary>
+    private (ModelSiteLoraKit Kit, Func<float[], float[]> BaseFn, Func<float[], float[]> MergedFn, int Count, float Median) ZeroRig(bool embedding, double frac)
+    {
+        var kit = new ModelSiteLoraKit(Vocab, Hidden, embedding, !embedding, embRank: 5, embScale: 1.5f, headRank: 3, headScale: 0.75f, amp: 0.3f, seed: 11, dora: true);
+        string site = embedding ? LoraAdapter.EmbedTokensSite : LoraAdapter.LmHeadSite;
+        var w = kit.Adapter.GetLayerWeights(LoraAdapter.ModelLayerIndex, site)!.Value;
+        int n = embedding ? Hidden : Vocab;
+        unsafe
+        {
+            for (int k = 0; k < w.SiteRank; k++) ((float*)w.AHandle)[ZeroIdx * w.SiteRank + k] = 0f;
+            var mag = (float*)(embedding ? kit.EmbMagnitude : kit.HeadMagnitude);
+            var others = Enumerable.Range(0, n).Where(r => r != ZeroIdx).Select(r => mag[r]).OrderBy(x => x).ToArray();
+            float median = others[others.Length / 2];
+            mag[ZeroIdx] = (float)(frac * median);
+            if (embedding) { var d = kit.EmbDelta!; for (int t = 0; t < Vocab; t++) d[t * Hidden + ZeroIdx] = 0f; }
+            else { var d = kit.HeadDelta!; for (int i = 0; i < Hidden; i++) d[ZeroIdx * Hidden + i] = 0f; }
+            Func<float[], float[]> zero = embedding
+                ? t => { var o = (float[])t.Clone(); for (int r = 0; r < Vocab; r++) o[r * Hidden + ZeroIdx] = 0f; return o; }
+                : t => { var o = (float[])t.Clone(); for (int i = 0; i < Hidden; i++) o[ZeroIdx * Hidden + i] = 0f; return o; };
+            Func<float[], float[]> merged = embedding ? t => kit.DoraMergeEmbedding(zero(t), Vocab, Hidden) : t => kit.DoraMergeHead(zero(t), Vocab, Hidden);
+            return (kit, zero, merged, n, median);
+        }
+    }
+
+    /// <summary>m = 0 and m = 0.4 % of the median magnitude (the magnitudes sit at 0.6..2.4 x the norm, so this is below the 1 % rule at any row): accepted with g = 1, equal to the merged oracle.</summary>
+    [SkippableTheory]
+    [InlineData(true, 0.0)] [InlineData(true, 0.004)] [InlineData(false, 0.0)] [InlineData(false, 0.004)]
+    public void Dora_ZeroNormRow_SmallOrZeroMagnitude_IsAccepted_AndMatchesTheMergedOracle(bool embedding, double frac)
+    {
+        Skip.IfNot(Gate(out _), "No CUDA GPU / PTX");
+        var (kit, zero, mergedFn, _, _) = ZeroRig(embedding, frac);
+        using var _k = kit;
+        using var runtime = Build(false, null, null, embFn: embedding ? zero : null, headFn: embedding ? null : zero);
+        using var merged = Build(false, null, null, embFn: embedding ? mergedFn : null, headFn: embedding ? null : mergedFn);
+        using var baseOnly = Build(false, null, null, embFn: embedding ? zero : null, headFn: embedding ? null : zero);
+        float[] expected = Logits(merged, null), actual = Logits(runtime, kit.Adapter), baseline = Logits(baseOnly, null);
+        float moved = Worst(expected, baseline), err = Worst(expected, actual);
+        _out.WriteLine($"{(embedding ? "embedding column" : "head row")} {ZeroIdx} zero, m = {frac:P1} of the median magnitude: effect {moved:E3}, runtime-vs-merged-DoRA {err:E3}");
+        Assert.True(moved > 5e-2f, $"fixture too weak ({moved:E2})");
+        Assert.True(err <= 0.05f * moved, $"zero-norm row mishandled: runtime vs merged {err:E3} (effect {moved:E3})");
+    }
+
+    /// <summary>m = 50 % of the median magnitude on a zero effective row: refused by name at admission as a client error (LoraNotSupportedException), never applied.</summary>
+    [SkippableTheory]
+    [InlineData(true)] [InlineData(false)]
+    public void Dora_ZeroNormRow_LargeMagnitude_IsRefusedByName(bool embedding)
+    {
+        Skip.IfNot(Gate(out _), "No CUDA GPU / PTX");
+        var (kit, zero, _, _, _) = ZeroRig(embedding, 0.5);
+        using var _k = kit;
+        using var runtime = Build(false, null, null, embFn: embedding ? zero : null, headFn: embedding ? null : zero);
+        var ex = Assert.Throws<LoraNotSupportedException>(() => Logits(runtime, kit.Adapter));
+        _out.WriteLine(ex.Message);
+        Assert.Contains($"row {ZeroIdx}", ex.Message); Assert.Contains("does not belong to this model", ex.Message);
+    }
 }
