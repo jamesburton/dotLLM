@@ -698,6 +698,20 @@ public sealed class VulkanDevice : IDisposable
     public static VulkanDevice Create() => CreateCore(forcedIndex: null);
 
     /// <summary>
+    /// Environment switch (#2465): <c>DOTLLM_VULKAN_DISABLE_COOPMAT=1</c> makes every device created afterwards report no cooperative matrix
+    /// (<see cref="HasCooperativeMatrix"/> false, no tile shapes, <c>VK_KHR_cooperative_matrix</c> not enabled at device creation). It emulates a
+    /// device WITHOUT cooperative matrix (e.g. an Intel Arc / Meteor Lake iGPU), so the dp4a and scalar fallbacks run on a coopmat-capable box
+    /// (Strix) and in CI. Only coopmat is removed: subgroup size, integer dot product and every other capability stay the device's own.
+    /// </summary>
+    public const string DisableCooperativeMatrixEnvVar = "DOTLLM_VULKAN_DISABLE_COOPMAT";
+
+    /// <summary>
+    /// Creates a Vulkan device like <see cref="Create()"/> but reporting no cooperative matrix (the per-device form of
+    /// <see cref="DisableCooperativeMatrixEnvVar"/>, for tests that must not leak a process-wide switch into parallel collections).
+    /// </summary>
+    public static VulkanDevice CreateWithoutCooperativeMatrix() => CreateCore(forcedIndex: null, disableCoopmat: true);
+
+    /// <summary>
     /// Creates a Vulkan device bound to the physical device at the given <c>vkEnumeratePhysicalDevices</c>
     /// enumeration index. Unlike the parameterless overload (which scores devices) and the process-global
     /// <c>DOTLLM_VULKAN_DEVICE_INDEX</c> env override, this lets a single process bind <em>different</em>
@@ -712,8 +726,9 @@ public sealed class VulkanDevice : IDisposable
         return CreateCore(deviceIndex);
     }
 
-    private static VulkanDevice CreateCore(int? forcedIndex)
+    private static VulkanDevice CreateCore(int? forcedIndex, bool disableCoopmat = false)
     {
+        disableCoopmat |= Environment.GetEnvironmentVariable(DisableCooperativeMatrixEnvVar) == "1";
         VulkanTestGate.Check(); // #2190
         VulkanLibraryResolver.Register();
 
@@ -754,6 +769,13 @@ public sealed class VulkanDevice : IDisposable
                 ProbeCooperativeMatrix(
                     instance, physical, apiVersion,
                     out bool hasCoopmat, out var coopmatShapes);
+                if (disableCoopmat && hasCoopmat)
+                {
+                    // #2465 test seam: behave as a device without VK_KHR_cooperative_matrix (not enabled at vkCreateDevice, no shapes).
+                    hasCoopmat = false;
+                    coopmatShapes = Array.Empty<CooperativeMatrixShape>();
+                    Console.Error.WriteLine($"[vulkan] cooperative matrix disabled ({DisableCooperativeMatrixEnvVar} / CreateWithoutCooperativeMatrix): coopmat kernels are not created on {name}");
+                }
 
                 // Probe VK_EXT_external_memory_host. Same gating as coopmat — the
                 // extension must be enabled at vkCreateDevice time before
