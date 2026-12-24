@@ -1,0 +1,6 @@
+#version 450
+// Q4_K MMQ, llama.cpp-layout form (#2480): OpSDot + add, #545 two-level accumulation. See matmul_q4_k_mmq_l128.glsl.
+#extension GL_GOOGLE_include_directive : require
+#define MMQ_L128_ACCSAT 0
+#define MMQ_L128_TWO_LEVEL 1
+#include "matmul_q4_k_mmq_l128.glsl"

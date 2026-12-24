@@ -25,15 +25,41 @@ public class VulkanMatMulQ4KMmqKernelTests
     private const int Q4KGroupSize = 256;
     private const float RelTol = 3e-2f;
 
+    private static readonly (int n, int m, int k)[] Shapes =
+    [
+        (2, 4, 256),          // one super-block per row, partial tile (bounds)
+        (1, 1, 256),          // single-cell output
+        (17, 33, 512),        // non-multiple-of-tile N/M, 2 super-blocks
+        (8, 2048, 2048),      // Llama-3.2-1B q/o projection (small prefill batch)
+        (16, 8192, 2048),     // Llama-3.2-1B gate/up projection
+        (16, 2048, 8192),     // Llama-3.2-1B down projection
+        (7, 4, 768),          // K=768, blocksPerRow=3 (odd)
+        (70, 130, 1024),      // #2480: >1 tile on both axes with ragged M and N tails, 4 super-blocks
+    ];
+
+    /// <summary>
+    /// Every Q4_K MMQ form a device can be routed to (#2480): the shipping 256-thread kernel, the llama.cpp-layout
+    /// <c>l128</c> form (the Intel default), and the 2x2 probe arms. Each runs on any integer-dot device, so Strix
+    /// exercises the Intel form too.
+    /// </summary>
+    public static IEnumerable<object[]> Cases()
+    {
+        string[] shaders =
+        [
+            MatMulQ4KMmqKernel.ShippingShaderName,
+            MatMulQ4KMmqKernel.L128ShaderName,
+            "matmul_q4_k_mmq_sdot",
+            "matmul_q4_k_mmq_l128_accsat",
+            "matmul_q4_k_mmq_l128_1l",
+        ];
+        foreach (string shader in shaders)
+            foreach ((int n, int m, int k) in Shapes)
+                yield return [shader, n, m, k];
+    }
+
     [SkippableTheory]
-    [InlineData(2, 4, 256)]          // one super-block per row, partial tile (bounds)
-    [InlineData(1, 1, 256)]          // single-cell output
-    [InlineData(17, 33, 512)]        // non-multiple-of-tile N/M, 2 super-blocks
-    [InlineData(8, 2048, 2048)]      // Llama-3.2-1B q/o projection (small prefill batch)
-    [InlineData(16, 8192, 2048)]     // Llama-3.2-1B gate/up projection
-    [InlineData(16, 2048, 8192)]     // Llama-3.2-1B down projection
-    [InlineData(7, 4, 768)]          // K=768, blocksPerRow=3 (odd)
-    public void Mmq_MatchesF32Oracle_ArgmaxAndTolerance(int n, int m, int k)
+    [MemberData(nameof(Cases))]
+    public void Mmq_MatchesF32Oracle_ArgmaxAndTolerance(string shader, int n, int m, int k)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
 
@@ -43,8 +69,8 @@ public class VulkanMatMulQ4KMmqKernelTests
 
         using var quant = QuantizeQ8_1RowsKernel.TryCreate(device, spvDir)
             ?? throw new Xunit.Sdk.XunitException("quantize_q8_1_rows.spv missing.");
-        using var mmq = MatMulQ4KMmqKernel.TryCreate(device, spvDir)
-            ?? throw new Xunit.Sdk.XunitException("matmul_q4_k_mmq.spv missing or unsupported.");
+        using var mmq = MatMulQ4KMmqKernel.TryCreate(device, spvDir, shader)
+            ?? throw new Xunit.Sdk.XunitException($"{shader}.spv missing or unsupported.");
 
         var rng = new Random(0x4C + n * 13 + m * 7 + k * 3);
         float[] weightsF32 = Q4KFixture.RandomFloats(rng, m * k, range: 0.1f);

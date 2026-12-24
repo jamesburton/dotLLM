@@ -1,0 +1,6 @@
+#version 450
+// #2480 PROBE ARM: llama.cpp-layout Q4_K MMQ with one-level accumulation (llama.cpp's own form). See matmul_q4_k_mmq_l128.glsl.
+#extension GL_GOOGLE_include_directive : require
+#define MMQ_L128_ACCSAT 0
+#define MMQ_L128_TWO_LEVEL 0
+#include "matmul_q4_k_mmq_l128.glsl"
