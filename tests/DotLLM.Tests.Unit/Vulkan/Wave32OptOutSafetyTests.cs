@@ -158,6 +158,7 @@ public sealed class ForcedSubgroupSizeReductionTests
             device.Download(bo, got);
             float maxErr = 0; for (int i = 0; i < got.Length; i++) maxErr = Math.Max(maxErr, Math.Abs(got[i] - expect[i]));
             Assert.True(maxErr < 1e-4f, $"rmsnorm_f32_sg pinned to subgroup size {size}: max error {maxErr} (device default {device.SubgroupSize}, range {device.MinSubgroupSize}..{device.MaxSubgroupSize})");
+            Console.WriteLine($"[2468] rmsnorm_f32_sg pinned {size}: maxErr {maxErr}");
             tested++;
         }
         Skip.If(tested == 0, "device allows no pinnable subgroup size");
