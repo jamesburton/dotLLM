@@ -88,7 +88,7 @@ public sealed class MoeGroupedMatmulKQuantMmqKernel : IDisposable
 
     private static Variant? TryCreateVariant(VulkanDevice device, string spvDir, MoeGroupedKQuant q, int tileN)
     {
-        string path = Path.Combine(spvDir, SpvName(q, tileN));
+        string path = Path.Combine(spvDir, GroupedMmqL128Policy.Select(device, spvDir, q, tileN, SpvName(q, tileN)));   // #2486: Intel l128 form
         if (!File.Exists(path)) return null;
         var module = VulkanModule.LoadFromFile(device, path);
         ComputePipeline pipeline;
