@@ -2984,6 +2984,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                     ? MatMulQ8_0MmqResidualKernel.TryCreate(device, spvDir)
                     : null;
                 matmulQ4KMmq = MatMulQ4KMmqKernel.TryCreate(device, spvDir);
+                if (matmulQ4KMmq is not null)
+                    Console.Error.WriteLine($"[vulkan] Q4_K dp4a prefill GEMM: {matmulQ4KMmq.ShaderName} (vendor 0x{device.VendorId:X4}; {MatMulQ4KMmqKernel.L128EnvVar}=0/1 overrides)");
                 matmulQ6KMmq = MatMulQ6KMmqKernel.TryCreate(device, spvDir);
                 matmulQ5KMmq = MatMulQ5KMmqKernel.TryCreate(device, spvDir);
                 matmulIq4XsMmq = MatMulIq4XsMmqKernel.TryCreate(device, spvDir);
