@@ -96,18 +96,31 @@ const uint WSUBN = WN / WNITER;                     // 4
 const uint NSUMS = TM * WNITER * TN;                // 32
 const uint SB_WORDS = 36u;
 
+// MMQ_L128_F32B (#2480 review): stage the activation pair (d_x, s_x) as f32 even when the weight pair is fp16.
+// s_x is a 32-element block sum and real models exceed fp16's 65504 there (docs/PRECISION.md E13), and d_x = amax/127
+// goes subnormal below amax ~7.8e-3. The weight pair (d*sc, dmin*mn) is bounded by its own fp16 source.
+#ifndef MMQ_L128_F32B
+#define MMQ_L128_F32B 0
+#endif
 #if MMQ_L128_F16SCALE
 struct BlockA { uint qs[4]; uint dm; };   // dm = packHalf2x16(d*sc, dmin*mn)
-struct BlockB { int qs[8]; uint ds; };    // ds = packHalf2x16(d_x, s_x)
-#define L128_PACK(v) packHalf2x16(v)
-#define L128_UNPACK(u) unpackHalf2x16(u)
-#define L128_ZERO 0u
+#define L128_PACK_A(v) packHalf2x16(v)
+#define L128_UNPACK_A(u) unpackHalf2x16(u)
+#define L128_ZERO_A 0u
 #else
 struct BlockA { uint qs[4]; vec2 dm; };
+#define L128_PACK_A(v) (v)
+#define L128_UNPACK_A(u) (u)
+#define L128_ZERO_A vec2(0.0)
+#endif
+#if MMQ_L128_F16SCALE && !MMQ_L128_F32B
+struct BlockB { int qs[8]; uint ds; };    // ds = packHalf2x16(d_x, s_x)
+#define L128_PACK_B(v) packHalf2x16(v)
+#define L128_UNPACK_B(u) unpackHalf2x16(u)
+#else
 struct BlockB { int qs[8]; vec2 ds; };
-#define L128_PACK(v) (v)
-#define L128_UNPACK(u) (u)
-#define L128_ZERO vec2(0.0)
+#define L128_PACK_B(v) (v)
+#define L128_UNPACK_B(u) (u)
 #endif
 
 shared BlockA bufA[BM * BK_STEP];
@@ -183,11 +196,11 @@ void main() {
                             sc = (b3 & 0xFu) | ((b1 >> 6u) << 4u);
                             mn = (b3 >> 4u)  | ((b2 >> 6u) << 4u);
                         }
-                        bufA[bufIdx].dm = L128_PACK(unpackHalf2x16(w0) * vec2(float(sc), float(mn)));
+                        bufA[bufIdx].dm = L128_PACK_A(unpackHalf2x16(w0) * vec2(float(sc), float(mn)));
                     }
                 } else {
                     bufA[bufIdx].qs[loadIqsA] = 0u;
-                    if (loadIqsA == 0u) bufA[bufIdx].dm = L128_ZERO;
+                    if (loadIqsA == 0u) bufA[bufIdx].dm = L128_ZERO_A;
                 }
             }
         }
@@ -207,7 +220,7 @@ void main() {
                 bufB[bufIdx].qs[loadIqsB * 4u + 2u] = int(v.z);
                 bufB[bufIdx].qs[loadIqsB * 4u + 3u] = int(v.w);
                 if (loadIqsB == 0u) {
-                    bufB[bufIdx].ds = L128_PACK(tGlobal < pc.N ? xds[tGlobal * kBlocks + blk] : vec2(0.0));
+                    bufB[bufIdx].ds = L128_PACK_B(tGlobal < pc.N ? xds[tGlobal * kBlocks + blk] : vec2(0.0));
                 }
             }
         }
@@ -231,8 +244,8 @@ void main() {
                             q += dotPacked4x8EXT(qa, cacheB.qs[iqs]);
 #endif
                         }
-                        const vec2 dm = L128_UNPACK(cacheA[cr].dm);
-                        const vec2 ds = L128_UNPACK(cacheB.ds);
+                        const vec2 dm = L128_UNPACK_A(cacheA[cr].dm);
+                        const vec2 ds = L128_UNPACK_B(cacheB.ds);
                         const float v = ds.x * dm.x * float(q) - dm.y * ds.y;
 #if MMQ_L128_TWO_LEVEL
                         part[(wsic * TN + cc) * TM + cr] += v;

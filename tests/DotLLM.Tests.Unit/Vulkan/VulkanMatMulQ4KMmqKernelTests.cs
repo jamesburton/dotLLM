@@ -52,6 +52,7 @@ public class VulkanMatMulQ4KMmqKernelTests
             "matmul_q4_k_mmq_l128_accsat",
             "matmul_q4_k_mmq_l128_unrolled",
             "matmul_q4_k_mmq_l128_spec1l",
+            "matmul_q4_k_mmq_l128_f32b",
         ];
         foreach (string shader in shaders)
             foreach ((int n, int m, int k) in Shapes)
