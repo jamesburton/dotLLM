@@ -75,6 +75,25 @@ public class JinjaNemoChonkReferenceRenderTests
         }
     }
 
+    /// <summary>
+    /// [THINK] / [/THINK] / [TOOL_CALLS] / [ARGS] are CONTROL tokens: the reasoning splitter and the tool parser only see them if decoding keeps
+    /// their text. Decodes the model's ids (whole sequence and token by token, as streaming does) and checks the spellings come back.
+    /// </summary>
+    [SkippableFact]
+    public void ControlTokens_DecodeToTheirSpellings_SoSplitterAndParserSeeThem()
+    {
+        var fx = NemoChonkTokenizerParityTests.Vocab;
+        Skip.IfNot(fx.Found, fx.SkipMessage("nemochonk-vocab-only.gguf"));
+        using var gguf = GgufFile.Open(fx.Path!);
+        var tok = GgufBpeTokenizerFactory.Load(gguf.Metadata);
+        const string output = "[THINK]plan[/THINK]Sure.[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}";
+        int[] ids = tok.EncodeRaw(output);
+        foreach (string control in new[] { "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]" })
+            Assert.Contains(Assert.Single(tok.EncodeRaw(control)), ids);
+        Assert.Equal(output, tok.Decode(ids));
+        Assert.Equal(output, string.Concat(ids.Select(id => tok.DecodeToken(id))));
+    }
+
     [Fact]
     public void ToolParser_IsMistral_AndReadsTheRenderedCallsBack()
     {

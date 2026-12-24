@@ -28,8 +28,9 @@ public sealed class NemoChonkRealModelTests
 
     /// <summary>
     /// A free-running greedy divergence is accepted only as a near-tie: teacher-forced on the oracle's tokens, every step where our argmax differs
-    /// must be within this many nats of the oracle's token in our own logits (fixed before the first real-model run that diverged; dotLLM reads
-    /// the MXFP4 experts' activations in F32 where llama.cpp's CPU rounds them to Q8_0, so exact ties can flip).
+    /// must be within this many nats of the oracle's token in our own logits. Chosen POST HOC, after the first real-model run diverged on the
+    /// "story" prompt (measured gap 0.014 nats, one mismatch). The cause is a hypothesis, not tested: dotLLM reads the MXFP4 experts' activations in
+    /// F32 where llama.cpp's CPU rounds them to Q8_0.
     /// </summary>
     private const float NearTieNats = 0.5f;
 

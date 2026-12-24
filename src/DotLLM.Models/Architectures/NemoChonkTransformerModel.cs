@@ -487,7 +487,7 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
                 NemoChonkOps.LayerNorm(ik.AsSpan(t * id, id), F(blk.IdxKNormW, id), noBias ? zeroB.AsSpan(0, id) : F(blk.IdxKNormB, id), _n.LayerNormEpsilon, ik.AsSpan(t * id, id));
             TensorPrimitives.ConvertToHalf(ik.AsSpan(0, T * id), new Span<Half>(slot.IdxK + (long)start * id, T * id));
 
-            bool anySparse = start + T > topK;
+            bool anySparse = start + T > topK && Mutant != NemoChonkModelMutant.IndexerOff;
             if (anySparse)
             {
                 float[] xn = pool.Rent(T * H), iq = pool.Rent(T * ih * id), iw = pool.Rent(T * ih);
@@ -671,4 +671,7 @@ internal enum NemoChonkModelMutant
     NoRoutedNorm,
     /// <summary>The indexer LayerNorms without their bias.</summary>
     IndexerNormNoBias,
+
+    /// <summary>Dense attention everywhere: the indexer's top-k selection is skipped.</summary>
+    IndexerOff,
 }
