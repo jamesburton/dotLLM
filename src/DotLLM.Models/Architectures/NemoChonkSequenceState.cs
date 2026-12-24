@@ -7,7 +7,7 @@ namespace DotLLM.Models.Architectures;
 /// Per-sequence state of <see cref="NemoChonkTransformerModel"/> (issue #2466), all in native memory:
 /// <list type="bullet">
 /// <item>per SSM layer: the conv carry <c>[k - 1][channels]</c> and the gated-delta-product state <c>[H][v][d]</c>, both F32 (the existing GDN/SSM
-/// recurrent-state policy, tracked in #1144; 1.5 MiB + 198 KiB per layer on the released model);</item>
+/// recurrent-state policy, tracked in #1144; 768 KiB + 198 KiB per SSM layer on the released model);</item>
 /// <item>per attention layer: K and V <c>[n][head_dim]</c> and the indexer keys <c>[n][indexer_dim]</c>, all F16, grown geometrically
 /// (1,280 bytes per token per layer on the released model: 512 K + 512 V + 256 indexer).</item>
 /// </list>

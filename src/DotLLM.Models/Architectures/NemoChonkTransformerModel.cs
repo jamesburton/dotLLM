@@ -115,6 +115,7 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
         if (config.Architecture != Architecture.NemoChonk || config.NemoChonk is not { } n)
             throw new ArgumentException("NemoChonkTransformerModel requires an Architecture.NemoChonk configuration.", nameof(config));
         var tensors = gguf.TensorsByName;
+        Nvfp4Support.RejectUnappliedScales(tensors, consumedScales: null, "The nemochonk loader"); // NVFP4 .scale tensors are not applied here: refuse
         var problems = new List<string>();
 
         GgufTensorDescriptor? Find(string name, params long[] shape)
@@ -301,10 +302,45 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
                 throw new ArgumentException($"nemochonk keeps its own sequence state: positions[{i}] = {positions[i]} but the state is at {state.Length + i}.");
         if ((long)state.Length + T > Config.MaxSequenceLength)
             throw new ArgumentOutOfRangeException(nameof(positions), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
-        return ForwardBody(tokenIds, deviceId, state, lastTokenLogitsOnly);
+        if (T <= PrefillSliceTokens)
+            return ForwardBody(tokenIds, deviceId, state, lastTokenLogitsOnly, dst: null)!;
+
+        // Long prompts run in PrefillSliceTokens pieces: every scratch rent is T-proportional
+        // (T*C for the SSM projection alone overflows int above ~127K tokens), and slicing is
+        // exact because the conv/SSM state, K/V and indexer keys all carry across calls
+        // (ChunkedPrefill_EqualsSingleShot).
+        int rows = lastTokenLogitsOnly ? 1 : T;
+        var result = UnmanagedTensor.Allocate(new TensorShape(rows, _vocab), DType.Float32, deviceId);
+        try
+        {
+            float* outBase = (float*)result.DataPointer;
+            for (int s = 0; s < T; s += PrefillSliceTokens)
+            {
+                int n = Math.Min(PrefillSliceTokens, T - s);
+                bool last = s + n == T;
+                if (lastTokenLogitsOnly)
+                    ForwardBody(tokenIds.Slice(s, n), deviceId, state, lastOnly: true, dst: outBase, skipHead: !last);
+                else
+                    ForwardBody(tokenIds.Slice(s, n), deviceId, state, lastOnly: false, dst: outBase + (long)s * _vocab);
+            }
+            return result;
+        }
+        catch
+        {
+            result.Dispose();
+            throw;
+        }
     }
 
-    private ITensor ForwardBody(ReadOnlySpan<int> tokenIds, int deviceId, NemoChonkSequenceState st, bool lastOnly)
+    /// <summary>Longest token run one <see cref="ForwardBody"/> call processes; longer prompts are sliced (tests shrink it).</summary>
+    internal int PrefillSliceTokens { get; set; } = 512;
+
+    /// <summary>
+    /// One forward over <paramref name="tokenIds"/>. With <paramref name="dst"/> null, returns a new logits tensor;
+    /// otherwise writes the logits rows into <paramref name="dst"/> and returns null. <paramref name="skipHead"/>
+    /// advances the state without the output norm/head (a non-final prefill slice whose logits nobody reads).
+    /// </summary>
+    private ITensor? ForwardBody(ReadOnlySpan<int> tokenIds, int deviceId, NemoChonkSequenceState st, bool lastOnly, float* dst, bool skipHead = false)
     {
         int T = tokenIds.Length, H = _hidden;
         _pool?.SetDispatchMode(T == 1 ? DispatchMode.SpinWait : DispatchMode.EventBased);
@@ -349,9 +385,20 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
                 Trace?.Invoke($"l_out-{il}", s0.AsSpan(0, T * H), T, H);
             }
 
+            if (skipHead)
+            {
+                st.Length += T;
+                return null;
+            }
             int rows = lastOnly ? 1 : T, first = T - rows;
             Read(_headRead, _outputNorm, s0, s1, s2, cur, T);
             Trace?.Invoke("result_norm", cur.AsSpan(0, T * H), T, H);
+            if (dst != null)
+            {
+                Gemm(_output, cur.AsSpan(first * H, rows * H), new Span<float>(dst, rows * _vocab), rows);
+                st.Length += T;
+                return null;
+            }
             var result = UnmanagedTensor.Allocate(new TensorShape(rows, _vocab), DType.Float32, deviceId);
             Gemm(_output, cur.AsSpan(first * H, rows * H), new Span<float>((void*)result.DataPointer, rows * _vocab), rows);
             st.Length += T;

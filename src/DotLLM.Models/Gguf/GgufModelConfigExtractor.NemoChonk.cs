@@ -59,6 +59,15 @@ public static partial class GgufModelConfigExtractor
                 throw new InvalidDataException($"{arch}: block {i} declares both a dense FFN and experts.");
         }
 
+        // llama.cpp reads both with get_key(..., required): a file without them is refused, not defaulted.
+        foreach (var key in new[] { $"{arch}.expert_weights_scale", $"{arch}.expert_weights_norm" })
+            if (!metadata.ContainsKey(key))
+                throw new InvalidDataException($"Required GGUF key '{key}' is missing (nemochonk).");
+        int expertCount = RequiredPositiveU32(metadata, $"{arch}.expert_count");
+        int expertUsed = RequiredPositiveU32(metadata, $"{arch}.expert_used_count");
+        if (expertUsed > expertCount)
+            throw new InvalidDataException($"{arch}: expert_used_count {expertUsed} exceeds expert_count {expertCount}.");
+
         float rmsEps = metadata.GetFloat32($"{arch}.attention.layer_norm_rms_epsilon");
         float lnEps = metadata.GetFloat32($"{arch}.attention.layer_norm_epsilon");
         float? decayMin = metadata.ContainsKey($"{arch}.ssm.decay_min") ? metadata.GetFloat32($"{arch}.ssm.decay_min") : null;
@@ -99,11 +108,11 @@ public static partial class GgufModelConfigExtractor
                 IndexerHeadDim = RequiredPositiveU32(metadata, $"{arch}.attention.indexer.key_length"),
                 IndexerTopK = topK,
                 LayerNormEpsilon = lnEps,
-                ExpertCount = RequiredPositiveU32(metadata, $"{arch}.expert_count"),
-                ExpertUsedCount = RequiredPositiveU32(metadata, $"{arch}.expert_used_count"),
+                ExpertCount = expertCount,
+                ExpertUsedCount = expertUsed,
                 MoeLatentSize = RequiredPositiveU32(metadata, $"{arch}.moe_latent_size"),
-                ExpertWeightsScale = metadata.GetFloat32OrDefault($"{arch}.expert_weights_scale", 1f),
-                ExpertWeightsNorm = metadata.GetBoolOrDefault($"{arch}.expert_weights_norm", false),
+                ExpertWeightsScale = metadata.GetFloat32($"{arch}.expert_weights_scale"),
+                ExpertWeightsNorm = metadata.GetBool($"{arch}.expert_weights_norm"),
                 RouterBiasOnLogits = bias == "logit",
             },
         };

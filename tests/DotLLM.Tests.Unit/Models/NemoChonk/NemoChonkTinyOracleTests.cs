@@ -13,7 +13,8 @@ namespace DotLLM.Tests.Unit.Models.NemoChonk;
 /// Op-level oracle for the nemochonk CPU host (#2466): a tiny random-weight nemochonk GGUF (<c>generate_nemochonk_tiny.py</c>) scored against llama.cpp
 /// master's CPU <c>llama-perplexity --kl-divergence-base</c> on the same file. The tiny model makes every op observable where the real file cannot:
 /// non-diagonal hyper-connection mixes, an indexer top_k of 8 (fires inside a 64-token chunk), FFN pre-activations large enough for the relu^2 clamp to bind,
-/// MXFP4 experts. Every mutant (<see cref="NemoChonkKernelMutant"/>, <see cref="NemoChonkModelMutant"/>) must push KL well past the clean figure.
+/// all-F32 matrices with F16 embedding/output (llama.cpp's CPU Q8_0/MXFP4 matmuls round activations to Q8_0, which would swamp the op-level
+/// comparison; the quantized path is covered by the real model). Every mutant (<see cref="NemoChonkKernelMutant"/>, <see cref="NemoChonkModelMutant"/>) must push KL well past the clean figure.
 /// Skipped unless <c>~/.dotllm/test-cache/nemochonk-tiny/</c> holds the GGUF and <c>tiny-c64.kld</c> (or <c>DOTLLM_NEMOCHONK_TINY_DIR</c>).
 /// <para>Regenerate (llama.cpp bbc3aab CPU build; leave NEMOCHONK_TINY_TOPK / NEMOCHONK_TINY_EXPERTS unset):
 /// <c>python -I generate_nemochonk_tiny.py &lt;llama.cpp&gt; &lt;nemochonk-vocab-only.gguf&gt; nemochonk-tiny.gguf</c>;
@@ -129,20 +130,27 @@ public sealed class NemoChonkTinyOracleTests
         }
     }
 
-    /// <summary>
-    /// Free-running greedy continuation of <paramref name="prompt"/> (encoded WITH BOS, as llama-completion does), decoded to text, compared with the
-    /// oracle's text. Returns the oracle text, ours, and the length of their common prefix in chars.
-    /// </summary>
-    internal static unsafe (string Want, string Got, int Common) Greedy(NemoChonkTransformerModel model, DotLLM.Tokenizers.ITokenizer tok, System.Text.Json.JsonElement c)
+    /// <summary>llama.cpp's own token ids for one greedy.json entry: the prompt (BOS included) and the generated continuation.</summary>
+    internal static (int[] Prompt, int[] Ids) OracleIds(System.Text.Json.JsonElement c)
     {
-        string prompt = c.GetProperty("prompt").GetString()!, want = c.GetProperty("text").GetString()!;
-        int n = c.GetProperty("n_predict").GetInt32(), V = model.Config.VocabSize;
-        int[] ids = tok.Encode(prompt);
-        var gen = new List<int>(n);
+        if (!c.TryGetProperty("ids", out var ids) || !c.TryGetProperty("prompt_ids", out var pids))
+            throw new Xunit.Sdk.XunitException("greedy.json predates stored oracle ids; regenerate it with generate_nemochonk_greedy.py");
+        return (pids.EnumerateArray().Select(e => e.GetInt32()).ToArray(), ids.EnumerateArray().Select(e => e.GetInt32()).ToArray());
+    }
+
+    /// <summary>
+    /// Free-running greedy continuation from the oracle's prompt ids, compared id-for-id with llama.cpp's generated ids. Returns the oracle ids,
+    /// ours, and the index of the first differing id (= length when identical).
+    /// </summary>
+    internal static unsafe (int[] Want, int[] Got, int Common) Greedy(NemoChonkTransformerModel model, System.Text.Json.JsonElement c)
+    {
+        var (prompt, want) = OracleIds(c);
+        int V = model.Config.VocabSize;
+        var gen = new List<int>(want.Length);
         model.ResetSequenceState();
         int pos = 0;
-        ReadOnlySpan<int> feed = ids;
-        while (gen.Count < n)
+        ReadOnlySpan<int> feed = prompt;
+        while (gen.Count < want.Length)
         {
             using var t = model.Forward(feed, Enumerable.Range(pos, feed.Length).ToArray(), -1, null, lastTokenLogitsOnly: true);
             pos += feed.Length;
@@ -151,54 +159,111 @@ public sealed class NemoChonkTinyOracleTests
             gen.Add(best);
             feed = new[] { best };
         }
-        string got = tok.Decode(gen.ToArray());
-        int common = 0; while (common < Math.Min(want.Length, got.Length) && want[common] == got[common]) common++;
-        return (want, got, common);
+        int common = 0; while (common < want.Length && want[common] == gen[common]) common++;
+        return (want, gen.ToArray(), common);
     }
 
     /// <summary>
-    /// Teacher-forced comparison against the oracle continuation: feeds the oracle's tokens (prompt + text re-encoded; null when that does not
-    /// reproduce the prompt's ids as a prefix) and returns every step where our argmax is not the oracle's token, with
-    /// <c>gap = logit(our argmax) - logit(oracle token)</c> in nats. A near-tie flip has a small gap; a broken op disagrees by whole nats.
+    /// Teacher-forced comparison: feeds llama.cpp's own ids (prompt + generated; never re-encoded text) and returns every step where our argmax is
+    /// not the oracle's token, with <c>gap = logit(our argmax) - logit(oracle token)</c> in nats. A near-tie flip has a small gap; a broken op
+    /// disagrees by whole nats or at many steps.
     /// </summary>
-    internal static unsafe List<(int Step, int Ours, int Oracle, float Gap)>? TeacherForced(NemoChonkTransformerModel model, DotLLM.Tokenizers.ITokenizer tok, System.Text.Json.JsonElement c)
+    internal static unsafe List<(int Step, int Ours, int Oracle, float Gap)> TeacherForced(NemoChonkTransformerModel model, System.Text.Json.JsonElement c)
     {
-        string prompt = c.GetProperty("prompt").GetString()!, want = c.GetProperty("text").GetString()!;
-        int[] p = tok.Encode(prompt), all = tok.Encode(prompt + want);
-        if (all.Length <= p.Length || !all.AsSpan(0, p.Length).SequenceEqual(p)) return null;
-        int V = model.Config.VocabSize, n = all.Length - p.Length;
+        var (p, gen) = OracleIds(c);
+        int[] all = [.. p, .. gen];
+        int V = model.Config.VocabSize;
         var res = new List<(int, int, int, float)>();
         model.ResetSequenceState();
         using var t = model.Forward(all.AsSpan(0, all.Length - 1), Enumerable.Range(0, all.Length - 1).ToArray(), -1);
-        for (int j = 0; j < n; j++)
+        for (int j = 0; j < gen.Length; j++)
         {
             var row = new ReadOnlySpan<float>((float*)t.DataPointer + (long)(p.Length - 1 + j) * V, V);
             int best = 0; for (int i = 1; i < V; i++) if (row[i] > row[best]) best = i;
-            int o = all[p.Length + j];
-            if (best != o) res.Add((j, best, o, row[best] - row[o]));
+            if (best != gen[j]) res.Add((j, best, gen[j], row[best] - row[gen[j]]));
         }
         return res;
     }
 
-    [SkippableFact]
-    public void Tiny_GreedyText_MatchesLlamaCompletion()
+    /// <summary>
+    /// Near-tie acceptance for a free-running greedy divergence (the real model's rule, #2470 review): teacher-forced on llama.cpp's ids, at most
+    /// <see cref="NearTieMaxMismatches"/> step may disagree, and only within <see cref="NearTieNats"/> nats. Returns null when accepted, else the reason.
+    /// </summary>
+    internal static string? NearTieViolation(List<(int Step, int Ours, int Oracle, float Gap)> tf)
     {
-        string greedy = Path.Combine(Dir, "greedy.json");
-        Skip.IfNot(File.Exists(greedy), "greedy.json not generated (generate_nemochonk_greedy.py)");
+        if (tf.Count > NearTieMaxMismatches) return $"{tf.Count} teacher-forced mismatches (> {NearTieMaxMismatches})";
+        var wide = tf.Where(m => m.Gap >= NearTieNats).ToList();
+        return wide.Count > 0 ? $"teacher-forced gap {wide.Max(m => m.Gap):F3} nats at step {wide[0].Step} (>= {NearTieNats})" : null;
+    }
+
+    /// <summary>
+    /// Bound on the teacher-forced logit gap of an accepted near-tie flip. Set by the #2470 review; the one observed real-model flip
+    /// ("story", step 17) measures 0.014 nats. <see cref="NearTieRule_RejectsWeakestMutants"/> proves the rule can fail.
+    /// </summary>
+    internal const float NearTieNats = 0.05f;
+
+    /// <summary>At most this many teacher-forced mismatches per prompt.</summary>
+    internal const int NearTieMaxMismatches = 1;
+
+    private static string GreedyPath => Path.Combine(Dir, "greedy.json");
+
+    [SkippableFact]
+    public void Tiny_GreedyIds_MatchLlamaCompletion()
+    {
+        Skip.IfNot(File.Exists(GreedyPath), "greedy.json not generated (generate_nemochonk_greedy.py)");
         var (file, model, _) = Open();
         using (file) using (model)
         {
             var tok = GgufBpeTokenizerFactory.Load(file.Metadata);
-            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(greedy));
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(GreedyPath));
             var bad = new List<string>();
             foreach (var p in doc.RootElement.EnumerateObject())
             {
-                var (want, got, common) = Greedy(model, tok, p.Value);
-                _output.WriteLine($"{p.Name}: {common}/{want.Length} chars identical");
-                if (got != want) _output.WriteLine($"  want: {System.Text.Json.JsonSerializer.Serialize(want)}\n  got:  {System.Text.Json.JsonSerializer.Serialize(got)}");
-                if (got != want) bad.Add($"{p.Name}: diverges at char {common}");
+                // Our tokenizer must produce llama.cpp's prompt ids (BOS included) from the prompt text.
+                Assert.Equal(OracleIds(p.Value).Prompt, tok.Encode(p.Value.GetProperty("prompt").GetString()!));
+                var (want, got, common) = Greedy(model, p.Value);
+                _output.WriteLine($"{p.Name}: {common}/{want.Length} ids identical");
+                if (common != want.Length) bad.Add($"{p.Name}: diverges at id {common} (ours {got[common]}, oracle {want[common]})");
             }
             Assert.True(bad.Count == 0, string.Join("; ", bad));
+        }
+    }
+
+    /// <summary>
+    /// CLAUDE.md, Prove the Test Can Fail, for the real model's greedy near-tie rule: under each of the two weakest mutants (smallest tiny-model KL),
+    /// teacher-forcing llama.cpp's tiny greedy ids must break <see cref="NearTieViolation"/> on at least one prompt.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("m:MoeReadAfterMixer")]
+    [InlineData("k:GdpScaleByValueDim")]
+    public void NearTieRule_RejectsWeakestMutants(string mutant)
+    {
+        Skip.IfNot(File.Exists(GreedyPath), "greedy.json not generated (generate_nemochonk_greedy.py)");
+        var (file, model, _) = Open();
+        using (file) using (model)
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(GreedyPath));
+            foreach (var p in doc.RootElement.EnumerateObject())
+                Assert.Null(NearTieViolation(TeacherForced(model, p.Value)));   // clean: no violation (control arm)
+            try
+            {
+                if (mutant.StartsWith("k:")) NemoChonkOps.Mutant = Enum.Parse<NemoChonkKernelMutant>(mutant[2..]);
+                else model.Mutant = Enum.Parse<NemoChonkModelMutant>(mutant[2..]);
+                int violated = 0;
+                foreach (var p in doc.RootElement.EnumerateObject())
+                {
+                    var tf = TeacherForced(model, p.Value);
+                    string? why = NearTieViolation(tf);
+                    _output.WriteLine($"{mutant} {p.Name}: {tf.Count} mismatches, max gap {(tf.Count > 0 ? tf.Max(m => m.Gap) : 0):F3} nats -> {why ?? "accepted"}");
+                    if (why is not null) violated++;
+                }
+                Assert.True(violated > 0, $"{mutant} passes the near-tie rule on every prompt");
+            }
+            finally
+            {
+                NemoChonkOps.Mutant = NemoChonkKernelMutant.None;
+                model.Mutant = NemoChonkModelMutant.None;
+            }
         }
     }
 
@@ -216,6 +281,41 @@ public sealed class NemoChonkTinyOracleTests
             for (int i = 0; i < a.Length; i++) maxAbs = Math.Max(maxAbs, Math.Abs(a[i] - b[i]));
             _output.WriteLine($"single-shot vs 7-token chunks: max |dlogit| {maxAbs:E3}");
             Assert.True(maxAbs < 1e-2, $"chunked prefill diverges from single-shot: {maxAbs:E3}");
+        }
+    }
+
+    /// <summary>
+    /// ForwardCore slices long prompts into <see cref="NemoChonkTransformerModel.PrefillSliceTokens"/> pieces; shrunk to 5 here so a 64-token
+    /// forward crosses 13 slice boundaries, for both full-logits and last-row-only calls.
+    /// </summary>
+    [SkippableFact]
+    public unsafe void InternalSlicing_EqualsSingleShot()
+    {
+        var (file, model, r) = Open();
+        using (file) using (model)
+        {
+            int[] ids = ChunkIds(r, 0);
+            int V = model.Config.VocabSize;
+            var a = Logits(model, ids, ids.Length);
+            float[] lastA = a.AsSpan((ids.Length - 1) * V, V).ToArray();
+            model.PrefillSliceTokens = 5;
+            try
+            {
+                var b = Logits(model, ids, ids.Length);
+                model.ResetSequenceState();
+                using var last = model.Forward(ids, Enumerable.Range(0, ids.Length).ToArray(), -1, null, lastTokenLogitsOnly: true);
+                Assert.Equal(1, last.Shape[0]);
+                var lastB = new ReadOnlySpan<float>((void*)last.DataPointer, V);
+                double maxAbs = 0, maxLast = 0;
+                for (int i = 0; i < a.Length; i++) maxAbs = Math.Max(maxAbs, Math.Abs(a[i] - b[i]));
+                for (int i = 0; i < V; i++) maxLast = Math.Max(maxLast, Math.Abs(lastA[i] - lastB[i]));
+                _output.WriteLine($"single-shot vs 5-token internal slices: max |dlogit| {maxAbs:E3} (all rows), {maxLast:E3} (last-row-only call)");
+                Assert.True(maxAbs < 1e-2 && maxLast < 1e-2, $"internal slicing diverges: {maxAbs:E3} / {maxLast:E3}");
+            }
+            finally
+            {
+                model.PrefillSliceTokens = 512;
+            }
         }
     }
 
