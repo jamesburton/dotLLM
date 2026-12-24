@@ -17,9 +17,11 @@ public sealed class Wave32OptOutSafetyTests
     [InlineData(true, true, false, 32u)]     // Intel + opt-out: opt-out ignored (#2468)
     [InlineData(true, true, true, 0u)]       // AMD / NVIDIA + opt-out: honoured (A/B and wave64 tests keep working)
     [InlineData(false, true, true, 32u)]     // AMD / NVIDIA default: pinned
-    [InlineData(true, false, false, 0u)]     // cannot pin at all: nothing to apply
+    [InlineData(true, false, false, null)]   // variable-width and cannot pin 32: REFUSE (#2468 review)
+    [InlineData(false, false, false, null)]
+    [InlineData(true, false, true, 0u)]
     [InlineData(false, false, true, 0u)]
-    public void ResolvePin_Policy(bool optOut, bool canPin, bool covers, uint expected)
+    public void ResolvePin_Policy(bool optOut, bool canPin, bool covers, uint? expected)
         => Assert.Equal(expected, Wave32SubgroupControl.ResolvePin(optOut, canPin, covers));
 
     [Theory]

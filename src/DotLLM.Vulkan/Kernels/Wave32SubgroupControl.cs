@@ -50,15 +50,19 @@ internal static class Wave32SubgroupControl
         => defaultSubgroupSize >= Wave32 && (!hasSubgroupSizeControl || minSubgroupSize >= Wave32);
 
     /// <summary>
-    /// Pure policy behind <see cref="RequiredSubgroupSizeFor"/>. The <c>DOTLLM_VULKAN_DISABLE_WAVE32</c> opt-out only takes effect where an unpinned
-    /// subgroup still covers the 32-lane workgroup; on a variable-width part (Intel Arc, 8..32) an unpinned pipeline can compile at SIMD8/16, each
-    /// narrow subgroup of such a shader then writes a partial sum into <c>y[m]</c> and the output is garbage (#2468), so the 32 pin is kept.
+    /// Pure policy behind <see cref="RequiredSubgroupSizeFor"/>: 32 = pin, 0 = leave unpinned, <c>null</c> = REFUSE (the single-subgroup shaders
+    /// cannot run correctly here). The <c>DOTLLM_VULKAN_DISABLE_WAVE32</c> opt-out only takes effect where an unpinned subgroup still covers the
+    /// 32-lane workgroup; on a variable-width part (Intel Arc, 8..32) an unpinned pipeline can compile at SIMD8/16, each narrow subgroup of such a
+    /// shader then writes a partial sum into <c>y[m]</c> and the output is garbage (#2468), so the 32 pin is kept. A variable-width device that
+    /// cannot pin 32 at all has no correct way to run them: refuse.
     /// </summary>
-    internal static uint ResolvePin(bool optOut, bool canPin32, bool unpinnedCoversWorkgroup)
+    internal static uint? ResolvePin(bool optOut, bool canPin32, bool unpinnedCoversWorkgroup)
     {
         if (optOut && unpinnedCoversWorkgroup)
             return 0;
-        return canPin32 ? Wave32 : 0u;
+        if (canPin32)
+            return Wave32;
+        return unpinnedCoversWorkgroup ? 0u : null;
     }
 
     private static int _overrideLogged;
@@ -75,9 +79,18 @@ internal static class Wave32SubgroupControl
         bool optOut = IsWave32Disabled();
         bool canPin = device.SupportsRequiredSubgroupSize(Wave32, VkShaderStageFlags.Compute);
         bool covers = UnpinnedSubgroupCoversWorkgroup(device);
-        uint pin = ResolvePin(optOut, canPin, covers);
+        uint? resolved = ResolvePin(optOut, canPin, covers);
+        if (resolved is not { } pin)
+        {
+            string msg = $"[vulkan] this device's subgroup width varies (min {device.MinSubgroupSize}, default {device.SubgroupSize}) and it cannot pin a 32-wide subgroup; the single-subgroup GEMV shaders would give wrong results, so they are refused (#2468).";
+            if (System.Threading.Interlocked.Exchange(ref _refusalLogged, 1) == 0)
+                System.Console.Error.WriteLine(msg);
+            throw new System.NotSupportedException(msg);
+        }
         if (optOut && pin != 0 && System.Threading.Interlocked.Exchange(ref _overrideLogged, 1) == 0)
             System.Console.Error.WriteLine($"[vulkan] {DisableWave32EnvVar}=1 ignored: this device's subgroup width varies (min {device.MinSubgroupSize}, default {device.SubgroupSize}) and the single-subgroup GEMV shaders need a 32-wide subgroup; keeping the wave32 pin (#2468).");
         return pin;
     }
+
+    private static int _refusalLogged;
 }
