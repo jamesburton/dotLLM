@@ -33,6 +33,8 @@ namespace DotLLM.Tests.Unit.Vulkan;
 /// statistics (<c>vkGetPipelineExecutableStatisticsKHR</c>: SIMD width, scratch, instructions on Intel) are printed per arm.
 /// </para>
 /// <para>Opt-in: <c>DOTLLM_2480_BENCH=1</c>. <c>DOTLLM_2480_ARMS</c> = comma list of arm labels to keep (default all);
+/// <c>DOTLLM_2480_EXTRA</c> = comma list of extra shader names to add as arms; <c>DOTLLM_2480_STATS_ONLY=1</c> stops after the
+/// statistics and the oracle gate;
 /// <c>DOTLLM_2480_PASSES</c> (default 7); <c>DOTLLM_2480_SHAPES</c> = <c>glimmer</c> (default) or <c>small</c>.</para>
 /// </remarks>
 [Trait("Category", "GPU")]
@@ -106,6 +108,12 @@ public sealed class Bench2480Q4KMmqFormTests
             arms.Add(new($"A@{pin}", MatMulQ4KMmqKernel.ShippingShaderName, pin, "ours"));
             arms.Add(new($"D@{pin}", MatMulQ4KMmqKernel.L128ShaderName, pin, "llama"));
         }
+        // Extra arms by shader name (any .spv with this kernel's bindings, push constants and 64x64 grid), so a new
+        // candidate only needs its .spv dropped into bin/spv: DOTLLM_2480_EXTRA=matmul_q4_k_mmq_x1,matmul_q4_k_mmq_x2
+        string? extra = Environment.GetEnvironmentVariable("DOTLLM_2480_EXTRA");
+        if (!string.IsNullOrWhiteSpace(extra))
+            foreach (string name in extra.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                arms.Add(new(name.Replace("matmul_q4_k_mmq_", "", StringComparison.Ordinal), name, 0, "extra"));
         string? keep = Environment.GetEnvironmentVariable("DOTLLM_2480_ARMS");
         if (!string.IsNullOrWhiteSpace(keep))
         {
@@ -140,6 +148,8 @@ public sealed class Bench2480Q4KMmqFormTests
             sb.Clear();
 
             OracleAndIdentityGate(device, quant, arms, kernels);
+            if (Environment.GetEnvironmentVariable("DOTLLM_2480_STATS_ONLY") == "1")
+                return;
 
             bool small = string.Equals(Environment.GetEnvironmentVariable("DOTLLM_2480_SHAPES"), "small", StringComparison.OrdinalIgnoreCase);
             int passes = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_2480_PASSES"), out int p) && p > 0 ? p : 7;

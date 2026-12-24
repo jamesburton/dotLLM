@@ -35,6 +35,26 @@
 #ifndef MMQ_L128_TWO_LEVEL
 #error "define MMQ_L128_TWO_LEVEL"
 #endif
+// Compile-form knobs (#2480 Arc probe; defaults = the first form measured):
+//   MMQ_L128_UNROLL   1 = [[unroll]] hints (spirv-opt then fully unrolls literal-bound loops), 0 = plain loops.
+//   MMQ_L128_SPEC     1 = tile sizes are specialization constants with these defaults (as llama.cpp declares them):
+//                     spirv-opt cannot fold them, so loops reach the driver rolled and the driver decides.
+//   MMQ_L128_F16SCALE 1 = (d*sc, dmin*mn) and (d_x, s_x) stored in shared memory as packed fp16x2 (llama.cpp's
+//                     FLOAT16 form), 0 = f32 vec2.
+#ifndef MMQ_L128_UNROLL
+#define MMQ_L128_UNROLL 1
+#endif
+#ifndef MMQ_L128_SPEC
+#define MMQ_L128_SPEC 0
+#endif
+#ifndef MMQ_L128_F16SCALE
+#define MMQ_L128_F16SCALE 0
+#endif
+#if MMQ_L128_UNROLL
+#define L128_UNROLL [[unroll]]
+#else
+#define L128_UNROLL
+#endif
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -51,6 +71,17 @@ layout(push_constant) uniform PushConstants {
     uint rowUints;     // unused
 } pc;
 
+#if MMQ_L128_SPEC
+// The dispatch grid (C#) assumes BM = BN = 64 and 128 threads; nothing passes specialization data, so these defaults hold.
+layout(constant_id = 0) const uint BM = 64u;
+layout(constant_id = 1) const uint BN = 64u;
+layout(constant_id = 2) const uint BK_STEP = 4u;
+layout(constant_id = 3) const uint WM = 32u;
+layout(constant_id = 4) const uint WN = 32u;
+layout(constant_id = 5) const uint WARP = 32u;
+layout(constant_id = 6) const uint TM = 2u;
+layout(constant_id = 7) const uint TN = 2u;
+#else
 const uint BM = 64u;
 const uint BN = 64u;
 const uint BK_STEP = 4u;     // 32-element blocks per barrier pair (128 K elements)
@@ -59,13 +90,25 @@ const uint WN = 32u;
 const uint WARP = 32u;       // logical warp (thread grouping only)
 const uint TM = 2u;
 const uint TN = 2u;
+#endif
 const uint WNITER = (WM * WN) / (WARP * TM * TN);   // 8
 const uint WSUBN = WN / WNITER;                     // 4
 const uint NSUMS = TM * WNITER * TN;                // 32
 const uint SB_WORDS = 36u;
 
+#if MMQ_L128_F16SCALE
+struct BlockA { uint qs[4]; uint dm; };   // dm = packHalf2x16(d*sc, dmin*mn)
+struct BlockB { int qs[8]; uint ds; };    // ds = packHalf2x16(d_x, s_x)
+#define L128_PACK(v) packHalf2x16(v)
+#define L128_UNPACK(u) unpackHalf2x16(u)
+#define L128_ZERO 0u
+#else
 struct BlockA { uint qs[4]; vec2 dm; };
 struct BlockB { int qs[8]; vec2 ds; };
+#define L128_PACK(v) (v)
+#define L128_UNPACK(u) (u)
+#define L128_ZERO vec2(0.0)
+#endif
 
 shared BlockA bufA[BM * BK_STEP];
 shared BlockB bufB[BN * BK_STEP];
@@ -100,7 +143,7 @@ void main() {
 #if MMQ_L128_TWO_LEVEL
     float part[NSUMS];
 #endif
-    [[unroll]] for (uint i = 0u; i < NSUMS; i++) {
+    L128_UNROLL for (uint i = 0u; i < NSUMS; i++) {
         sums[i] = 0.0;
 #if MMQ_L128_TWO_LEVEL
         part[i] = 0.0;
@@ -109,10 +152,10 @@ void main() {
 
     for (uint blk0 = 0u; blk0 < kBlocks; blk0 += BK_STEP) {
         // ---- stage A: packed nibbles + (d*sc, dmin*mn) per 32-element block ----
-        [[unroll]] for (uint l = 0u; l < BM; l += 32u) {
+        L128_UNROLL for (uint l = 0u; l < BM; l += 32u) {
             const uint rLocal = loadRowA + l;
             const uint mGlobal = mBase + rLocal;
-            [[unroll]] for (uint ks = 0u; ks < BK_STEP; ks++) {
+            L128_UNROLL for (uint ks = 0u; ks < BK_STEP; ks++) {
                 const uint blk = blk0 + ks;
                 const uint sb = blk & 7u;                    // sub-block within the super-block
                 const uint bufIdx = ks * BM + rLocal;
@@ -140,11 +183,11 @@ void main() {
                             sc = (b3 & 0xFu) | ((b1 >> 6u) << 4u);
                             mn = (b3 >> 4u)  | ((b2 >> 6u) << 4u);
                         }
-                        bufA[bufIdx].dm = unpackHalf2x16(w0) * vec2(float(sc), float(mn));
+                        bufA[bufIdx].dm = L128_PACK(unpackHalf2x16(w0) * vec2(float(sc), float(mn)));
                     }
                 } else {
                     bufA[bufIdx].qs[loadIqsA] = 0u;
-                    if (loadIqsA == 0u) bufA[bufIdx].dm = vec2(0.0);
+                    if (loadIqsA == 0u) bufA[bufIdx].dm = L128_ZERO;
                 }
             }
         }
@@ -152,7 +195,7 @@ void main() {
         // ---- stage B: Q8_1 activations + (d_x, s_x) per 32-element block ----
         {
             const uint tGlobal = tBase + loadRowB;
-            [[unroll]] for (uint ks = 0u; ks < BK_STEP; ks++) {
+            L128_UNROLL for (uint ks = 0u; ks < BK_STEP; ks++) {
                 const uint blk = blk0 + ks;
                 const uint bufIdx = ks * BN + loadRowB;
                 uvec4 v = uvec4(0u);
@@ -164,7 +207,7 @@ void main() {
                 bufB[bufIdx].qs[loadIqsB * 4u + 2u] = int(v.z);
                 bufB[bufIdx].qs[loadIqsB * 4u + 3u] = int(v.w);
                 if (loadIqsB == 0u) {
-                    bufB[bufIdx].ds = tGlobal < pc.N ? xds[tGlobal * kBlocks + blk] : vec2(0.0);
+                    bufB[bufIdx].ds = L128_PACK(tGlobal < pc.N ? xds[tGlobal * kBlocks + blk] : vec2(0.0));
                 }
             }
         }
@@ -172,15 +215,15 @@ void main() {
         barrier();
 
         for (uint ks = 0u; ks < BK_STEP; ks++) {
-            [[unroll]] for (uint cr = 0u; cr < TM; cr++) {
+            L128_UNROLL for (uint cr = 0u; cr < TM; cr++) {
                 cacheA[cr] = bufA[ks * BM + warpR * WM + tiwr * TM + cr];
             }
-            [[unroll]] for (uint wsic = 0u; wsic < WNITER; wsic++) {
-                [[unroll]] for (uint cc = 0u; cc < TN; cc++) {
+            L128_UNROLL for (uint wsic = 0u; wsic < WNITER; wsic++) {
+                L128_UNROLL for (uint cc = 0u; cc < TN; cc++) {
                     cacheB = bufB[ks * BN + warpC * WN + wsic * WSUBN + tiwc * TN + cc];
-                    [[unroll]] for (uint cr = 0u; cr < TM; cr++) {
+                    L128_UNROLL for (uint cr = 0u; cr < TM; cr++) {
                         int q = 0;
-                        [[unroll]] for (uint iqs = 0u; iqs < 8u; iqs++) {
+                        L128_UNROLL for (uint iqs = 0u; iqs < 8u; iqs++) {
                             const int qa = int((cacheA[cr].qs[iqs >> 1u] >> ((iqs & 1u) * 4u)) & 0x0F0F0F0Fu);
 #if MMQ_L128_ACCSAT
                             q = dotPacked4x8AccSatEXT(qa, cacheB.qs[iqs], q);
@@ -188,7 +231,9 @@ void main() {
                             q += dotPacked4x8EXT(qa, cacheB.qs[iqs]);
 #endif
                         }
-                        const float v = cacheB.ds.x * cacheA[cr].dm.x * float(q) - cacheA[cr].dm.y * cacheB.ds.y;
+                        const vec2 dm = L128_UNPACK(cacheA[cr].dm);
+                        const vec2 ds = L128_UNPACK(cacheB.ds);
+                        const float v = ds.x * dm.x * float(q) - dm.y * ds.y;
 #if MMQ_L128_TWO_LEVEL
                         part[(wsic * TN + cc) * TM + cr] += v;
 #else
@@ -204,7 +249,7 @@ void main() {
 #if MMQ_L128_TWO_LEVEL
         // #545: flush the partial once per super-block (8 blocks = 2 steps of BK_STEP).
         if (((blk0 + BK_STEP) & 7u) == 0u) {
-            [[unroll]] for (uint i = 0u; i < NSUMS; i++) {
+            L128_UNROLL for (uint i = 0u; i < NSUMS; i++) {
                 sums[i] += part[i];
                 part[i] = 0.0;
             }
@@ -213,10 +258,10 @@ void main() {
     }
 
     const uint dr = mBase + warpR * WM + tiwr * TM;
-    [[unroll]] for (uint wsic = 0u; wsic < WNITER; wsic++) {
+    L128_UNROLL for (uint wsic = 0u; wsic < WNITER; wsic++) {
         const uint dc = tBase + warpC * WN + wsic * WSUBN + tiwc * TN;
-        [[unroll]] for (uint cc = 0u; cc < TN; cc++) {
-            [[unroll]] for (uint cr = 0u; cr < TM; cr++) {
+        L128_UNROLL for (uint cc = 0u; cc < TN; cc++) {
+            L128_UNROLL for (uint cr = 0u; cr < TM; cr++) {
                 if (dr + cr < pc.M && dc + cc < pc.N) {
                     c[(dc + cc) * pc.M + dr + cr] = sums[(wsic * TN + cc) * TM + cr];
                 }
