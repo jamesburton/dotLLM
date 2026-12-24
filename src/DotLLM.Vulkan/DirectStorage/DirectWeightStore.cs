@@ -128,11 +128,14 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         public bool Dedicated;
         public bool Scratch;
 
+        /// <summary>#2490: a D3D12 committed resource imported as a dedicated allocation; <see cref="Slab"/> IS the tensor buffer (caller-owned, no store reference).</summary>
+        public bool Committed;
+
         /// <summary>Drops the D3D12 heap + resource (idempotent). Vulkan's import holds its own reference to the allocation.</summary>
         public void ReleaseD3d()
         {
             nint r = Resource, h = D3dHeap;
-            if (h != 0) Interlocked.Decrement(ref s_liveD3dHeaps);
+            if (h != 0 || (Committed && r != 0)) Interlocked.Decrement(ref s_liveD3dHeaps);
             Resource = 0;
             D3dHeap = 0;
             ComVtbl.Release(r);
@@ -142,7 +145,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
 
     private static int s_liveD3dHeaps;
 
-    /// <summary>D3D12 heap objects currently held by any store (created minus released). Tests and diagnostics.</summary>
+    /// <summary>D3D12 heap (or, #2490, committed resource) objects currently held by any store (created minus released). Tests and diagnostics.</summary>
     internal static int LiveD3d12Heaps => Volatile.Read(ref s_liveD3dHeaps);
 
     /// <summary>
@@ -193,6 +196,40 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     private long _inflightBytes;
     private bool _disposed;
 
+    /// <summary>
+    /// #2490: <c>DOTLLM_VULKAN_DS_COMMITTED</c>: <c>0</c> = never use committed resources, <c>1</c> = use them from the first tensor (any device that can
+    /// import them; tests), unset = switch to them when the driver refuses the D3D12 heap import with an empty memory-type mask and reports D3D12
+    /// resources importable (the Intel Arc driver). A device whose heap import works (Strix) never reaches the switch. Read per store.
+    /// </summary>
+    internal const string CommittedEnvVar = "DOTLLM_VULKAN_DS_COMMITTED";
+
+    /// <summary>Returned as the decline reason by a heap placement that just switched the store to committed resources: place the tensor again.</summary>
+    internal const string RetryCommitted = "retry_committed";
+
+    /// <summary>
+    /// The switch rule (#2490), pure so it is testable without a device: after the D3D12 heap import declined with
+    /// <paramref name="heapDeclineReason"/>, does the store move to per-tensor committed resources?
+    /// </summary>
+    internal static bool ShouldSwitchToCommitted(string? env, string heapDeclineReason, bool resourceImportable)
+    {
+        if (string.Equals(env, "0", StringComparison.Ordinal) || !resourceImportable) return false;
+        return heapDeclineReason.StartsWith("no_importable_device_local_type", StringComparison.Ordinal);
+    }
+
+    private bool _committed;
+
+    /// <summary>True once the store loads into D3D12 committed resources instead of shared heaps (#2490).</summary>
+    internal bool CommittedMode => _committed;
+
+    /// <summary>The heap-import refusal that moved the store to committed resources (empty when it did not, or when forced by the env).</summary>
+    internal string CommittedSwitchReason { get; private set; } = string.Empty;
+
+    /// <summary>Persistent tensors loaded into committed resources since the last <see cref="Reset"/> (#2490; a subset of <see cref="LoadedTensorCount"/>).</summary>
+    internal int CommittedTensorCount { get; private set; }
+
+    /// <summary>Bytes of the tensors counted by <see cref="CommittedTensorCount"/>.</summary>
+    internal long CommittedBytes { get; private set; }
+
     /// <summary>Why the store is unusable on this device (empty when usable).</summary>
     internal string FailureReason { get; private set; } = string.Empty;
 
@@ -238,6 +275,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
             if (_event == 0) { FailureReason = "CreateEvent"; return; }
 
             if (!TryLoadDStorage(out string why)) { FailureReason = why; return; }
+            _committed = string.Equals(Environment.GetEnvironmentVariable(CommittedEnvVar), "1", StringComparison.Ordinal) && device.CanImportD3D12Resource;
         }
         catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
@@ -314,9 +352,9 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     {
         if (_disposed || Failed || bytes <= 0) return null;
         long padded = (bytes + 3) & ~3L;
-        if (padded >= DedicatedThresholdBytes) return null;
+        if (padded >= DedicatedThresholdBytes || _committed) return null;   // committed resources have no shared slab to carve from (#2490)
         var sub = Place(padded, out _);
-        return sub?.Buffer;
+        return _committed ? null : sub?.Buffer;
     }
 
     /// <summary>
@@ -361,19 +399,29 @@ internal sealed unsafe class DirectWeightStore : IDisposable
             _scratch = null;
             _heaps.Remove(old);
             old.ReleaseD3d();
-            old.Slab.ReleaseSlabRef();
+            DropStoreRef(old);
         }
-        var heap = OpenHeap(AlignUp(total, HeapAlignment), dedicated: false, out string why);
-        if (heap is null) return Decline(why);
-        heap.Scratch = true;
-        _scratch = heap;
-        heap.Used = 0;
+        var offsets = new long[planned.Count];
+        var resources = new nint[planned.Count];
+        string why = string.Empty;
+        Heap? heap = null;
+        if (!_committed)
+        {
+            heap = OpenHeap(AlignUp(total, HeapAlignment), dedicated: false, out why);
+            if (heap is null && why != RetryCommitted) return Decline(why);
+        }
+        if (heap is not null)
+        {
+            heap.Scratch = true;
+            _scratch = heap;
+            heap.Used = 0;
+        }
 
         // Carve EVERY sub-buffer first: a carve failure then leaves no read queued into a heap that is about to be freed.
-        var offsets = new long[planned.Count];
+        // Committed mode (#2490): one committed resource per tensor instead of one batch heap.
         for (int i = 0; i < planned.Count; i++)
         {
-            var carved = CarveSubBuffer(heap, planned[i].Padded, out why);
+            var carved = heap is null ? PlaceCommitted(planned[i].Padded, out why) : CarveSubBuffer(heap, planned[i].Padded, out why);
             if (carved is null)
             {
                 ReleaseTransientBatch(buffers);
@@ -382,6 +430,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
             }
             buffers.Add(carved.Value.Item2);
             offsets[i] = carved.Value.Item3;
+            resources[i] = carved.Value.Item1.Resource;
         }
 
         try
@@ -399,7 +448,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
                         SourceFile = planned[i].DsFile,
                         SourceOffset = (ulong)fileCursor,
                         SourceSize = chunk,
-                        DestResource = heap.Resource,
+                        DestResource = resources[i],
                         DestOffset = (ulong)destCursor,
                         DestSize = chunk,
                         UncompressedSize = chunk,
@@ -435,7 +484,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
             _scratch = null;
             _heaps.Remove(h);
             h.ReleaseD3d();
-            h.Slab.ReleaseSlabRef();
+            DropStoreRef(h);
         }
     }
 
@@ -473,6 +522,8 @@ internal sealed unsafe class DirectWeightStore : IDisposable
 
         // Place it: a dedicated, exactly-sized heap for big tensors; otherwise first fit in the open slab.
         var sub = transient ? PlaceTransient(padded, out string placeWhy) : Place(padded, out placeWhy);
+        if (sub is null && placeWhy == RetryCommitted)   // #2490: the heap import was just refused and the store moved to committed resources
+            sub = transient ? PlaceTransient(padded, out placeWhy) : Place(padded, out placeWhy);
         if (sub is null) return Decline(placeWhy);
         var (heap, subBuffer, offset) = sub.Value;
 
@@ -534,6 +585,11 @@ internal sealed unsafe class DirectWeightStore : IDisposable
 
         LoadedTensorCount++;
         LoadedBytes += bytes;
+        if (heap.Committed)
+        {
+            CommittedTensorCount++;
+            CommittedBytes += bytes;
+        }
         LastFallbackReason = string.Empty;
         buf = subBuffer;
         return true;
@@ -620,13 +676,14 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     private (Heap Heap, VulkanDevice.Buffer Buffer, long Offset)? PlaceTransient(long padded, out string why)
     {
         why = string.Empty;
+        if (_committed) return PlaceCommitted(padded, out why);   // freed by ReleaseTransient (its FreeHook drops the D3D12 resource)
         if (_scratch is not null && _scratch.Slab.Size < padded)
         {
             var old = _scratch;
             _scratch = null;
             _heaps.Remove(old);
             old.ReleaseD3d();
-            old.Slab.ReleaseSlabRef();
+            DropStoreRef(old);
         }
         if (_scratch is null)
         {
@@ -642,6 +699,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     private (Heap Heap, VulkanDevice.Buffer Buffer, long Offset)? Place(long padded, out string why)
     {
         why = string.Empty;
+        if (_committed) return PlaceCommitted(padded, out why);
         if (padded >= DedicatedThresholdBytes)
         {
             var heap = OpenHeap(AlignUp(padded, HeapAlignment), dedicated: true, out why);
@@ -705,6 +763,46 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         return (heap, new VulkanDevice.Buffer(_device, buffer, heap.Slab, offset, padded), offset);
     }
 
+    /// <summary>
+    /// #2490: a committed resource of exactly <paramref name="padded"/> bytes imported as a dedicated allocation; the imported buffer is the tensor
+    /// buffer. The D3D12 side is dropped by <see cref="DrainAndRetire"/> / <see cref="Seal"/> once its reads landed (Vulkan's import keeps the memory),
+    /// or by the buffer's free hook.
+    /// </summary>
+    private (Heap Heap, VulkanDevice.Buffer Buffer, long Offset)? PlaceCommitted(long padded, out string why)
+    {
+        why = string.Empty;
+        if (_inflightBytes >= RetireWindowBytes) DrainAndRetire();
+        if (!AdmitAgainstBudget(padded, out why)) return null;
+        int hr = D3dNative.CreateCommittedBufferResource(_d3dDevice, (ulong)padded, D3dNative.HeapFlagShared, out nint resource);
+        if (hr < 0) { why = $"CreateCommittedResource(0x{hr:X8}; {Diagnose()})"; return null; }
+        nint sharedHandle = 0;
+        VulkanDevice.Buffer? buf = null;
+        try
+        {
+            hr = D3dNative.CreateSharedHandle(_d3dDevice, resource, out sharedHandle);
+            if (hr < 0) { why = $"CreateSharedHandle(resource)(0x{hr:X8})"; return null; }
+            buf = _device.TryImportD3D12Resource(sharedHandle, padded, out why);
+            if (buf is null) return null;
+            var heap = new Heap { Resource = resource, Slab = buf, Dedicated = true, Committed = true, Used = padded };
+            Interlocked.Increment(ref s_liveD3dHeaps);   // counted like a heap: it is charged on the D3D12 side until released (#2044)
+            buf.FreeHook = heap.ReleaseD3d;
+            _heaps.Add(heap);
+            resource = 0;
+            return (heap, buf, 0);
+        }
+        finally
+        {
+            if (sharedHandle != 0) D3dNative.CloseHandle(sharedHandle);
+            if (buf is null) ComVtbl.Release(resource);
+        }
+    }
+
+    /// <summary>Drops this store's reference to a heap's slab; a committed resource's buffer belongs to the caller, so there is none (#2490).</summary>
+    private static void DropStoreRef(Heap h)
+    {
+        if (!h.Committed) h.Slab.ReleaseSlabRef();
+    }
+
     private Heap? OpenHeap(long bytes, bool dedicated, out string why)
     {
         why = string.Empty;
@@ -730,7 +828,19 @@ internal sealed unsafe class DirectWeightStore : IDisposable
             hr = D3dNative.CreateSharedHandle(_d3dDevice, d3dHeap, out sharedHandle);
             if (hr < 0) { why = $"CreateSharedHandle(0x{hr:X8})"; return null; }
             slab = _device.TryImportD3D12Heap(sharedHandle, bytes, out why);
-            if (slab is null) return null;
+            if (slab is null)
+            {
+                // #2490: a driver that cannot import D3D12 heaps at all (empty mask) but can import committed resources (Intel Arc): switch
+                // this store to per-tensor committed resources and have the caller place the tensor again. A refusal for any other reason
+                // (budget, limit, allocation failure) keeps the heap route and declines as before.
+                if (ShouldSwitchToCommitted(Environment.GetEnvironmentVariable(CommittedEnvVar), why, _device.CanImportD3D12Resource))
+                {
+                    _committed = true;
+                    CommittedSwitchReason = why;
+                    why = RetryCommitted;
+                }
+                return null;
+            }
 
             Interlocked.Increment(ref s_liveD3dHeaps);
             slab.AddSlabRef(); // this store's reference, released by Seal / Dispose
@@ -840,6 +950,8 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     {
         LoadedTensorCount = 0;
         LoadedBytes = 0;
+        CommittedTensorCount = 0;
+        CommittedBytes = 0;
         LastFallbackReason = string.Empty;
     }
 
@@ -867,7 +979,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
             ComVtbl.Release(_dsFactory);
             _dsFactory = 0;
             _pendingRequests = 0;
-            foreach (var h in _heaps) h.Slab.ReleaseSlabRef();
+            foreach (var h in _heaps) DropStoreRef(h);
             _heaps.Clear();
             _scratch = null;
         }

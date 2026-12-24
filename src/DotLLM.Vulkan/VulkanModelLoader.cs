@@ -136,6 +136,8 @@ public static class VulkanModelLoader
         // #1994: one DirectStorage-fallback warning per model load (bytes copied through host memory), whatever number of loaders/staging buffers ran.
         string dsWarn = VulkanWeightImportPolicy.EndModelLoad(device);
         if (dsWarn.Length > 0) Console.Error.WriteLine(dsWarn);
+        string committed = VulkanWeightImportPolicy.CommittedRouteNotice();   // #2490: proves the Intel route ran; silent where heaps import (Strix)
+        if (committed.Length > 0) Console.Error.WriteLine(committed);
         return created;
     }
 
