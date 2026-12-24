@@ -151,6 +151,30 @@ public sealed class NemoChonkTinyOracleTests
         return (want, got, common);
     }
 
+    /// <summary>
+    /// Teacher-forced comparison against the oracle continuation: feeds the oracle's tokens (prompt + text re-encoded; null when that does not
+    /// reproduce the prompt's ids as a prefix) and returns every step where our argmax is not the oracle's token, with
+    /// <c>gap = logit(our argmax) - logit(oracle token)</c> in nats. A near-tie flip has a small gap; a broken op disagrees by whole nats.
+    /// </summary>
+    internal static unsafe List<(int Step, int Ours, int Oracle, float Gap)>? TeacherForced(NemoChonkTransformerModel model, DotLLM.Tokenizers.ITokenizer tok, System.Text.Json.JsonElement c)
+    {
+        string prompt = c.GetProperty("prompt").GetString()!, want = c.GetProperty("text").GetString()!;
+        int[] p = tok.Encode(prompt), all = tok.Encode(prompt + want);
+        if (all.Length <= p.Length || !all.AsSpan(0, p.Length).SequenceEqual(p)) return null;
+        int V = model.Config.VocabSize, n = all.Length - p.Length;
+        var res = new List<(int, int, int, float)>();
+        model.ResetSequenceState();
+        using var t = model.Forward(all.AsSpan(0, all.Length - 1), Enumerable.Range(0, all.Length - 1).ToArray(), -1);
+        for (int j = 0; j < n; j++)
+        {
+            var row = new ReadOnlySpan<float>((float*)t.DataPointer + (long)(p.Length - 1 + j) * V, V);
+            int best = 0; for (int i = 1; i < V; i++) if (row[i] > row[best]) best = i;
+            int o = all[p.Length + j];
+            if (best != o) res.Add((j, best, o, row[best] - row[o]));
+        }
+        return res;
+    }
+
     [SkippableFact]
     public void Tiny_GreedyText_MatchesLlamaCompletion()
     {
