@@ -3,6 +3,7 @@ using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Models.Architectures;
 using DotLLM.Models.Gguf;
+using DotLLM.Tests.Unit.Models.SafeTensors;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -247,5 +248,89 @@ public sealed unsafe class NemoChonkLoraTests : IDisposable
                 Assert.Equal(NemoChonkLoraFixture.Dims(l, s), NemoChonkLoraSites.SiteShape(model.Config, l, s));
         }
     }
-}
 
+    // ───────────────────────────── PEFT (Mistral-format checkpoint names) ─────────────────────────────
+
+    private static string CheckpointModule(string site)
+    {
+        if (NemoChonkLoraSites.TryParseExpertSite(site, out int e, out bool up)) return $"experts.{e}.{(up ? "w1" : "w2")}";
+        return site switch
+        {
+            "attn_q" => "attention.wq", "attn_k" => "attention.wk", "attn_v" => "attention.wv", "attn_output" => "attention.wo", "attn_gate" => "attention.wo_gate",
+            "ssm_alpha" => "attention.w_decay", "ssm_beta" => "attention.w_beta",
+            "indexer.attn_q_b" => "attention.indexer.wq_b", "indexer.attn_k" => "attention.indexer.wk", "indexer.proj" => "attention.indexer.weights_proj",
+            "ffn_up" => "ffn.ffn.w1", "ffn_down" => "ffn.ffn.w2", "ffn_gate_inp" => "gate", "ffn_latent_down" => "routed_expert_down_proj", "ffn_latent_up" => "routed_expert_up_proj",
+            "ffn_up_shexp" => "shared_experts.w1", "ffn_down_shexp" => "shared_experts.w2",
+            _ => throw new ArgumentException(site),
+        };
+    }
+
+    private static bool IsFfnSite(string site) => site.StartsWith("ffn_", StringComparison.Ordinal);
+
+    /// <summary>Writes <paramref name="ad"/> as a PEFT directory under checkpoint names: every fixture block has a mixer and an FFN, so block b's mixer is checkpoint layer 2b, its FFN 2b+1.</summary>
+    private string WritePeft(LoraAdapter ad, Func<int, string, int>? checkpointLayer = null)
+    {
+        checkpointLayer ??= (b, site) => 2 * b + (IsFfnSite(site) ? 1 : 0);
+        string dir = Path.Combine(_dir, "peft-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, "adapter_config.json"), $"{{\"r\":{NemoChonkLoraFixture.Rank},\"lora_alpha\":{NemoChonkLoraFixture.Alpha},\"peft_type\":\"LORA\",\"target_modules\":[\"x\"]}}");
+        var st = new SafetensorsFixtureBuilder();
+        foreach (var (l, site, _, w) in ad.EnumerateWeights()!)
+        {
+            string key = $"base_model.model.layers.{checkpointLayer(l, site)}.{CheckpointModule(site)}";
+            st.AddFloat32(key + ".lora_A.weight", [NemoChonkLoraFixture.Rank, w.InputDim], new ReadOnlySpan<float>((void*)w.BHandle, NemoChonkLoraFixture.Rank * w.InputDim));
+            st.AddFloat32(key + ".lora_B.weight", [w.OutputDim, NemoChonkLoraFixture.Rank], new ReadOnlySpan<float>((void*)w.AHandle, w.OutputDim * NemoChonkLoraFixture.Rank));
+        }
+        st.WriteTo(Path.Combine(dir, "adapter_model.safetensors"));
+        return dir;
+    }
+
+    /// <summary>A PEFT adapter under the checkpoint's module names, every site of every layer, loads to the same sites and gives the same logits as the programmatic adapter.</summary>
+    [Fact]
+    public void Peft_CheckpointNames_RemapLayers_AndMatchTheProgrammaticAdapter()
+    {
+        using var ad = NemoChonkLoraFixture.Adapter("prog", NemoChonkLoraFixture.AllSites());
+        var (f, model) = Load("base");
+        using (f) using (model)
+        {
+            using var peft = PeftAdapterLoader.LoadFromDirectory("peft", WritePeft(ad), model.Config);
+            var want = ad.EnumerateWeights()!.Select(e => (e.Layer, e.Proj)).OrderBy(x => x.Layer).ThenBy(x => x.Proj, StringComparer.Ordinal);
+            var got = peft.EnumerateWeights()!.Select(e => (e.Layer, e.Proj)).OrderBy(x => x.Layer).ThenBy(x => x.Proj, StringComparer.Ordinal);
+            Assert.Equal(want, got);
+            float d = MaxAbsDiff(Prefill(model, peft), Prefill(model, ad));
+            _out.WriteLine($"PEFT vs programmatic: {d:E2}");
+            Assert.True(d < 1e-5f, $"PEFT vs programmatic {d:E2}");
+        }
+    }
+
+    /// <summary>A mixer module on an FFN checkpoint layer (an adapter trained on another layer pattern) is refused by name, not silently mapped to a neighbouring block.</summary>
+    [Fact]
+    public void Peft_WrongHalfOfBlock_IsRefused()
+    {
+        using var ad = NemoChonkLoraFixture.Adapter("prog", [(2, "attn_q")]);
+        var (f, model) = Load("base");
+        using (f) using (model)
+        {
+            var ex = Assert.Throws<InvalidDataException>(() => PeftAdapterLoader.LoadFromDirectory("peft", WritePeft(ad, (b, _) => 2 * b + 1), model.Config));
+            Assert.Contains("not a mixer layer", ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// The converter's <c>_reorder_updates</c> on SSM wk / wv / w_beta, applied to the up factor: rows <c>[heads][3][x]</c> become <c>[3][heads][x]</c>. Two heads (the
+    /// fixture has one, where the reorder is the identity), checked row by row against the formula.
+    /// </summary>
+    [Fact]
+    public void ReorderUpdates_IsTheConvertersHeadUpdateTranspose()
+    {
+        const int heads = 2, updates = 3, x = 4, width = 5;
+        var data = new float[heads * updates * x * width];
+        for (int i = 0; i < data.Length; i++) data[i] = i;
+        fixed (float* p = data) PeftAdapterLoader.ReorderUpdates((byte*)p, heads, updates, x, width * sizeof(float));
+        for (int h = 0; h < heads; h++)
+            for (int u = 0; u < updates; u++)
+                for (int r = 0; r < x; r++)
+                    for (int c = 0; c < width; c++)
+                        Assert.Equal((((h * updates + u) * x + r) * width) + c, data[(((u * heads + h) * x + r) * width) + c]);
+    }
+}
