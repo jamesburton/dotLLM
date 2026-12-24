@@ -1476,3 +1476,8 @@ VulkanWeightImportPolicy.TryImport(device, srcPtr, bytes)        (every weight l
   `[dotllm] DirectStorage: N tensors (X MiB) loaded into D3D12 committed resources (this driver cannot import D3D12 heaps: ...)`,
   and the decline reason now names both masks (`no_importable_device_local_type(buffer=0x.., d3d12_heap_handle=0x..)`).
   Probe: `ArcDirectLoadProbeTests` (`DOTLLM_T5_PROBE=1`).
+  Measured on the Arc (#2491, A = `=0` staged vs B = committed, A B B A):
+  - peak process private 15.7 -> 1.1 GiB (Glimmer 30B Q4_K) and 23.9 -> 2.9 GiB (Qwen4-35B-A3B);
+  - host-staged 14.2 GiB -> 0 and 21.1 GiB -> 42.7 MiB;
+  - pp512 and tg unchanged within noise, and greedy text identical on 4/4 prompts;
+  - load is a disk read and noisy on this laptop (Glimmer 60 s, Qwen4 31-117 s), vs 33-58 s for warm-cache staging.
