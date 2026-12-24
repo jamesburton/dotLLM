@@ -181,7 +181,7 @@ void main() {
                         } else {
                             const uint b3 = (w3 >> sh) & 0xFFu;
                             sc = (b3 & 0xFu) | ((b1 >> 6u) << 4u);
-                            mn = (b3 >> 4u)  | ((b2 >> 6u) << 4u);
+                            mn = (b3 >> 4u)  | ((b1 >> 6u) << 4u);
                         }
                         bufA[bufIdx].dm = L128_PACK(unpackHalf2x16(w0) * vec2(float(sc), float(mn)));
                     }
