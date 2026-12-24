@@ -74,9 +74,7 @@ float workgroupMaxSg(float val) {
 
     // 2. Subgroup 0 reduces the partials. Out-of-range lanes contribute -INF.
     if (gl_SubgroupID == 0u) {
-        float x = (gl_SubgroupInvocationID < gl_NumSubgroups)
-                ? partialMax[gl_SubgroupInvocationID]
-                : NEG_INF;
+        float x = NEG_INF; for (uint pi = gl_SubgroupInvocationID; pi < gl_NumSubgroups; pi += gl_SubgroupSize) x = max(x, partialMax[pi]);
         float reduced = subgroupMax(x);
         if (subgroupElect()) broadcastSlot = reduced;
     }
@@ -92,9 +90,7 @@ float workgroupSumSg(float val) {
     barrier();
 
     if (gl_SubgroupID == 0u) {
-        float x = (gl_SubgroupInvocationID < gl_NumSubgroups)
-                ? partialSum[gl_SubgroupInvocationID]
-                : 0.0;
+        float x = 0.0; for (uint pi = gl_SubgroupInvocationID; pi < gl_NumSubgroups; pi += gl_SubgroupSize) x += partialSum[pi];
         float reduced = subgroupAdd(x);
         if (subgroupElect()) broadcastSlot = reduced;
     }

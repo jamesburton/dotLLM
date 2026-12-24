@@ -96,9 +96,7 @@ void main() {
     barrier();
 
     if (gl_SubgroupID == 0u) {
-        float v = (gl_SubgroupInvocationID < gl_NumSubgroups)
-            ? partials[gl_SubgroupInvocationID]
-            : 0.0;
+        float v = 0.0; for (uint pi = gl_SubgroupInvocationID; pi < gl_NumSubgroups; pi += gl_SubgroupSize) v += partials[pi];
         float total = subgroupAdd(v);
         if (subgroupElect()) y[m] = total * scale;
     }

@@ -63,9 +63,7 @@ void main() {
     //    and on NVIDIA's 8-lane case it's a single shuffle-tree.
     float totalSumSq = 0.0;
     if (gl_SubgroupID == 0u) {
-        float x = (gl_SubgroupInvocationID < gl_NumSubgroups)
-                ? partials[gl_SubgroupInvocationID]
-                : 0.0;
+        float x = 0.0; for (uint pi = gl_SubgroupInvocationID; pi < gl_NumSubgroups; pi += gl_SubgroupSize) x += partials[pi];
         float reduced = subgroupAdd(x);
         if (subgroupElect()) {
             float meanSq = reduced / float(pc.n);
