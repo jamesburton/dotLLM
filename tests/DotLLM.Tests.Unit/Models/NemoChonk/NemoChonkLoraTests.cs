@@ -334,8 +334,20 @@ public sealed unsafe class NemoChonkLoraTests : IDisposable
         foreach (var (l, site, _, w) in ad.EnumerateWeights()!)
         {
             string key = $"base_model.model.layers.{checkpointLayer(l, site)}.{CheckpointModule(site)}";
-            st.AddFloat32(key + ".lora_A.weight", [NemoChonkLoraFixture.Rank, w.InputDim], new ReadOnlySpan<float>((void*)w.BHandle, NemoChonkLoraFixture.Rank * w.InputDim));
-            st.AddFloat32(key + ".lora_B.weight", [w.OutputDim, NemoChonkLoraFixture.Rank], new ReadOnlySpan<float>((void*)w.AHandle, w.OutputDim * NemoChonkLoraFixture.Rank));
+            const int r = NemoChonkLoraFixture.Rank;
+            var up = new ReadOnlySpan<float>((void*)w.AHandle, w.OutputDim * r).ToArray();
+            if (NemoChonkLoraFixture.IsSsm(l) && site is "attn_k" or "attn_v" or "ssm_beta")
+            {
+                // The checkpoint keeps these rows head-major [heads][3][x]; the converter (_reorder_updates) writes them update-major [3][heads][x] into the GGUF,
+                // which is the order the programmatic adapter is in. Undo it here so the file holds what a PEFT run on the checkpoint would save.
+                int H = NemoChonkLoraFixture.SsmHeads, U = NemoChonkLoraFixture.Updates, x = w.OutputDim / (H * U);
+                var ckpt = new float[up.Length];
+                for (int h = 0; h < H; h++) for (int u = 0; u < U; u++) for (int i = 0; i < x; i++)
+                    Array.Copy(up, ((u * H + h) * x + i) * r, ckpt, ((h * U + u) * x + i) * r, r);
+                up = ckpt;
+            }
+            st.AddFloat32(key + ".lora_A.weight", [r, w.InputDim], new ReadOnlySpan<float>((void*)w.BHandle, r * w.InputDim));
+            st.AddFloat32(key + ".lora_B.weight", [w.OutputDim, r], up);
         }
         st.WriteTo(Path.Combine(dir, "adapter_model.safetensors"));
         return dir;
@@ -436,8 +448,8 @@ public sealed unsafe class NemoChonkLoraTests : IDisposable
     }
 
     /// <summary>
-    /// The converter's <c>_reorder_updates</c> on SSM wk / wv / w_beta, applied to the up factor: rows <c>[heads][3][x]</c> become <c>[3][heads][x]</c>. Two heads (the
-    /// fixture has one, where the reorder is the identity), checked row by row against the formula.
+    /// The converter's <c>_reorder_updates</c> on SSM wk / wv / w_beta, applied to the up factor: rows <c>[heads][3][x]</c> become <c>[3][heads][x]</c>, checked row by
+    /// row against the formula (end to end through PEFT in <see cref="Peft_CheckpointNames_RemapLayers_AndMatchTheProgrammaticAdapter"/>).
     /// </summary>
     [Fact]
     public void ReorderUpdates_IsTheConvertersHeadUpdateTranspose()

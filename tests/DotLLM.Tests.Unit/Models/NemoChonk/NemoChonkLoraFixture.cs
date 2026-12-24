@@ -8,7 +8,7 @@ namespace DotLLM.Tests.Unit.Models.NemoChonk;
 /// Hermetic fixture of the nemochonk runtime-LoRA suite (#2477): a real <c>nemochonk</c> GGUF written with <see cref="GgufWriter"/> (production loader, config extractor and
 /// tensor contract), all tensors F32, six trunk layers chosen so every site exists on two layers of the same kind (the wrong-layer mutant always finds a same-shape entry):
 /// 0 SSM + dense FFN, 1 attention + MoE, 2 SSM + MoE, 3 SSM + dense FFN, 4 attention + MoE, 5 SSM + MoE. Hidden 16, vocab 24; attention 2 heads x 8 with one KV head;
-/// SSM 1 head (state 128, value 64: the extractor's envelope), 3 Householder updates; indexer 2 heads x 8 with top-k 4 (sparse inside the 9-token prompt); MoE 5 experts
+/// SSM 2 heads (state 128, value 64: the extractor's envelope; two heads so the PEFT update reorder is not the identity), 3 Householder updates; indexer 2 heads x 8 with top-k 4 (sparse inside the 9-token prompt); MoE 5 experts
 /// top 2, latent 32, expert ff 32, routing scale 2.5 with normalisation; dense ff 12. Includes the merged-weights oracle: <c>W' = W + s A B</c> (DoRA:
 /// <c>W' = g (W + s A B)</c>, <c>g = F16(m / ||W + s A B||_row)</c>), written into a second GGUF without touching any hook code.
 /// </summary>
@@ -16,7 +16,7 @@ internal static unsafe class NemoChonkLoraFixture
 {
     public const int Hidden = 16, Vocab = 24, Layers = 6, Rank = 4;
     public const int Heads = 2, HeadDim = 8;
-    public const int SsmHeads = 1, State = 128, ValueDim = 64, Updates = 3, Conv = 4;
+    public const int SsmHeads = 2, State = 128, ValueDim = 64, Updates = 3, Conv = 4;
     public const int IdxHeads = 2, IdxDim = 8, TopK = 4;
     public const int Experts = 5, Used = 2, Latent = 32, ExpertFf = 32, DenseFf = 12;   // latent / expert ff are whole 32-element blocks so the quantized-base variant can store them MXFP4 / Q8_0
     public const float Alpha = 6f;
