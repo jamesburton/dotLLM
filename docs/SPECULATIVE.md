@@ -340,6 +340,48 @@ for a row per forwarded token (`TrySetAllRowLogitsLimit`), forwards with `lastTo
 declaring the `int.MaxValue` default but returning the last row only) is refused after it, with the target and draft KV-caches rolled back to
 the round's start and any recurrent checkpoint restored (not replayed: nothing was accepted). Both refusals are `NotSupportedException`.
 
+### Greedy requests pin the MTP gate (#2479)
+
+The adaptive MTP gate (`MtpAdaptiveGate`: plain vs MTP arm, cold-start calibration round, cost-model draft length, mid-request fall-back) decides
+from wall-clock timings. Multi-row verify is not bit-identical to 1-row decode (#909), so a different accept pattern can flip a late near-tie,
+and greedy text then differs from run to run. On the Intel Arc iGPU (decode speed 3.6-13 tok/s between runs) Qwen4-35B-A3B gave 3 distinct texts
+in 3 runs of one prompt. Every pair of runs with equal drafted/accepted counts had equal text. `--no-mtp` and `DOTLLM_DETERMINISTIC=1` both gave
+3/3 identical. `Qwen4ExpRowProbe detdump` (no MTP) gave bitwise-identical per-step logits within and across processes, so no kernel is
+nondeterministic.
+
+**Rule.** A greedy request (temperature 0) on a generator built with `mtpAdaptive: true` (`run`, `chat`, `serve`) does not consult the gate. It
+uses `MtpAdaptiveGate.PinnedShouldUseMtp`:
+
+- MTP at the fixed draft length when the model is at least 6 GiB resident (`IModel.MtpGatePriorBytes`, the gate's own size prior; hosts that
+  report `long.MaxValue` count as large) and `max_tokens` is at least 12 (`MinMaxTokens`).
+- Plain decode otherwise.
+
+Neither condition reads the clock, and the request runs no calibration round and no mid-request fall-back. The two guards stay because they
+are free and they matter: small models can lose 2x with MTP (Tev1-4B, #618), and a short request cannot amortise the absorb. Sampled
+requests keep the adaptive gate (sampling is not reproducible text anyway).
+
+| `DOTLLM_DETERMINISTIC` | greedy | sampled |
+|---|---|---|
+| unset | pinned (size prior + `max_tokens`, fixed K) | adaptive gate |
+| `0` | adaptive gate | adaptive gate |
+| `1` | no gate: MTP whenever enabled, fixed K (#2369, unchanged) | same |
+
+`DOTLLM_MTP_ADAPTIVE=0` still removes the gate for every request. Library callers that build a `TextGenerator` without `mtpAdaptive` are
+unaffected.
+
+**Cost.** Greedy loses whatever the gate's measurements would have won: on Qwen4-35B-A3B Q4_K_M (Strix Halo Vulkan) the pinned arm is the
+`DOTLLM_DETERMINISTIC=1` arm, about 2.4 % slower decode than the adaptive default (66.8 vs 65.2 tok/s, #2369). That figure is for this model
+only and was not re-measured here.
+
+Tests (`DeterministicModeTests`): two latency profiles of one mock model, where the gate following the clock gives different rounds.
+
+- Unset, greedy: equal rounds and text.
+- Unset, greedy: plain below 6 GiB and below 12 tokens.
+- Unset, sampled: rounds differ (the sensitive control).
+- `0`, greedy: rounds differ.
+- `1`, sampled: equal rounds.
+- `1`, greedy on a small model: still speculates.
+
 ### Dense CUDA: off by default (#2085)
 
 `CudaTransformerModel` can return a logit row per token (up to 8), but on an RTX 3060 speculation on it changed greedy
