@@ -9,6 +9,15 @@ namespace DotLLM.Tests.Unit.Vulkan;
 /// #2239 prefill-B: the 16-row grouped MMQ twins (Q4_K / Q5_K) and the two-list (16 / 32-row) split must be BIT-IDENTICAL to the shipped 32-row
 /// single-projection kernel (each output cell runs the same operations in the same order; only the tiling of token rows changes), and the reference itself is held to the CPU GEMM. Expert row counts straddle every tile edge
 /// (0, 1, 15, 16, 17, 31, 32, 33) so a dropped or duplicated row in a partial tile is visible.
+/// <para>
+/// Bit identity is asserted wherever the twins compile to the same float operations. The one measured exception (#2488): the SHIPPED
+/// (non-l128) twins on Intel Arc, where the driver compiler contracts <c>dsc * (dx * dot) - dmn * sx</c> into different FMA / mul+add
+/// forms per variant (the TN=1 and TN=2 register tiles are separate shaders). Each cell is then still the same sum of the same K/32
+/// terms, off by rounding only, so there the assertion is <c>|diff| &lt;= 2 * 2^-23 * sqrt(K/32) * max|ref|</c> (K/32 accumulation
+/// steps, each off by at most ~1 ulp, random-walk) instead of bits. Measured on the Arc with <c>DOTLLM_VULKAN_GROUPED_MMQ_L128=0</c>:
+/// 28-55% of cells differ, worst |diff| is 0.25-0.6x of that bound, while a dropped or duplicated row is O(1) wrong.
+/// The l128 form (the Intel default since #2486) is bit-identical, and is asserted bit-exact.
+/// </para>
 /// </summary>
 [Trait("Category", "GPU")]
 [Collection("VulkanKernels")]
@@ -109,16 +118,24 @@ public sealed class VulkanMoeGroupedMmqTileTwinTests
             for (int i = 0; i < refA.Length; i++) { double d = refA[i] - expected[i]; num += d * d; den += (double)expected[i] * expected[i]; }
             Assert.True(Math.Sqrt(num / den) < 0.02, $"n32 reference relL2 {Math.Sqrt(num / den):E3}");
 
-            AssertBits(refA, Get(2), "16-row twin vs n32", m);
-            AssertBits(refA, Get(7), "split lists (n16 + n32) vs n32", m);
+            bool contractionMayDiffer = device.VendorId == 0x8086
+                && !(GroupedMmqL128Policy.SelectsL128(device, spvDir, quant, 16) && GroupedMmqL128Policy.SelectsL128(device, spvDir, quant, 32));
+            double ulpBound = contractionMayDiffer ? 2.0 * Math.Pow(2, -23) * Math.Sqrt(k / 32.0) * refA.Max(Math.Abs) : 0.0;
+            AssertTwin(refA, Get(2), "16-row twin vs n32", m, ulpBound);
+            AssertTwin(refA, Get(7), "split lists (n16 + n32) vs n32", m, ulpBound);
         }
         finally { foreach (var b in outs) b.Dispose(); }
     }
 
-    private static void AssertBits(float[] want, float[] got, string what, int m)
+    /// <summary>Bit identity when <paramref name="absBound"/> is 0, else an absolute rounding-level bound (see the class remarks).</summary>
+    private static void AssertTwin(float[] want, float[] got, string what, int m, double absBound)
     {
         for (int i = 0; i < want.Length; i++)
-            Assert.True(BitConverter.SingleToInt32Bits(want[i]) == BitConverter.SingleToInt32Bits(got[i]),
-                $"{what}: row {i / m} col {i % m}: want {want[i]:G9} got {got[i]:G9}");
+        {
+            bool ok = absBound == 0.0
+                ? BitConverter.SingleToInt32Bits(want[i]) == BitConverter.SingleToInt32Bits(got[i])
+                : Math.Abs((double)want[i] - got[i]) <= absBound;
+            Assert.True(ok, $"{what}: row {i / m} col {i % m}: want {want[i]:G9} got {got[i]:G9} (bound {absBound:E2}; 0 = bit-exact)");
+        }
     }
 }
