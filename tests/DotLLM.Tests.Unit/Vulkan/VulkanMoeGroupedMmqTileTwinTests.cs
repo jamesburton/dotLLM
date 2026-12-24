@@ -6,17 +6,17 @@ using Xunit;
 namespace DotLLM.Tests.Unit.Vulkan;
 
 /// <summary>
-/// #2239 prefill-B: the 16-row grouped MMQ twins (Q4_K / Q5_K) and the two-list (16 / 32-row) split must be BIT-IDENTICAL to the shipped 32-row
-/// single-projection kernel (each output cell runs the same operations in the same order; only the tiling of token rows changes), and the reference itself is held to the CPU GEMM. Expert row counts straddle every tile edge
+/// #2239 prefill-B: the 16-row grouped MMQ twins (Q4_K / Q5_K) and the two-list (16 / 32-row) split must agree with the shipped 32-row
+/// single-projection kernel (each output cell sums the same terms in the same order; only the tiling of token rows changes), and the reference itself is held to the CPU GEMM. Expert row counts straddle every tile edge
 /// (0, 1, 15, 16, 17, 31, 32, 33) so a dropped or duplicated row in a partial tile is visible.
 /// <para>
-/// Bit identity is asserted wherever the twins compile to the same float operations. The one measured exception (#2488): the SHIPPED
-/// (non-l128) twins on Intel Arc, where the driver compiler contracts <c>dsc * (dx * dot) - dmn * sx</c> into different FMA / mul+add
-/// forms per variant (the TN=1 and TN=2 register tiles are separate shaders). Each cell is then still the same sum of the same K/32
-/// terms, off by rounding only, so there the assertion is <c>|diff| &lt;= 2 * 2^-23 * sqrt(K/32) * max|ref|</c> (K/32 accumulation
-/// steps, each off by at most ~1 ulp, random-walk) instead of bits. Measured on the Arc with <c>DOTLLM_VULKAN_GROUPED_MMQ_L128=0</c>:
-/// 28-55% of cells differ, worst |diff| is 0.25-0.6x of that bound, while a dropped or duplicated row is O(1) wrong.
-/// The l128 form (the Intel default since #2486) is bit-identical, and is asserted bit-exact.
+/// "Agree" means BIT-IDENTICAL only for the l128 form. The shipped (non-l128) twins are separate shaders (TN=1 vs TN=2 register tiles) whose
+/// <c>dsc * (dx * dot) - dmn * sx</c> the driver compiler contracts into FMA / mul+add differently per variant, so they differ by rounding
+/// on ANY vendor (#2488): measured on AMD gfx1151 at 594160864 (before #2483/#2484/#2486, i.e. it was never bit-exact there) 50-75% of cells differ,
+/// worst |diff| 7.6e-6 on max|ref| 31; on the Intel Arc with <c>DOTLLM_VULKAN_GROUPED_MMQ_L128=0</c> 28-55%, worst 5.7e-6. Substituting
+/// <c>precise</c> on the accumulator made the Q4_K twins bit-identical on the Arc, which pins the cause. For every non-l128 form the assertion is
+/// <c>|diff| &lt;= 2 * 2^-23 * sqrt(K/32) * max|ref|</c> (K/32 accumulation steps, each off by at most ~1 ulp, random-walk; measured worst is 0.13-0.6x of it),
+/// while a dropped or duplicated row is O(1) wrong. The l128 form (the Intel default since #2486) is asserted bit-exact.
 /// </para>
 /// </summary>
 [Trait("Category", "GPU")]
@@ -118,8 +118,7 @@ public sealed class VulkanMoeGroupedMmqTileTwinTests
             for (int i = 0; i < refA.Length; i++) { double d = refA[i] - expected[i]; num += d * d; den += (double)expected[i] * expected[i]; }
             Assert.True(Math.Sqrt(num / den) < 0.02, $"n32 reference relL2 {Math.Sqrt(num / den):E3}");
 
-            bool contractionMayDiffer = device.VendorId == 0x8086
-                && !(GroupedMmqL128Policy.SelectsL128(device, spvDir, quant, 16) && GroupedMmqL128Policy.SelectsL128(device, spvDir, quant, 32));
+            bool contractionMayDiffer = !(GroupedMmqL128Policy.SelectsL128(device, spvDir, quant, 16) && GroupedMmqL128Policy.SelectsL128(device, spvDir, quant, 32));
             double ulpBound = contractionMayDiffer ? 2.0 * Math.Pow(2, -23) * Math.Sqrt(k / 32.0) * refA.Max(Math.Abs) : 0.0;
             AssertTwin(refA, Get(2), "16-row twin vs n32", m, ulpBound);
             AssertTwin(refA, Get(7), "split lists (n16 + n32) vs n32", m, ulpBound);
