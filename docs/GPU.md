@@ -425,8 +425,13 @@ prefill on a device with integer dot but no cooperative matrix (Intel Arc / Mete
 - **Routed experts (T1).** The grouped-prefill glue kernels (`MoeExpertOffsets`, `MoeBuildTileList`, the gather / scatter pairs) were created
   only inside the coopmat grouped gate, though none of them uses coopmat or subgroup operations. They are now created when either the coopmat
   grouped kernels or the dp4a grouped MMQ kernels (#986) exist, so a dp4a-only device runs Q4_K / Q5_K / IQ4_XS gate/up with a Q4_K / Q5_K down
-  on the grouped MMQ (census `GroupedMmqPrefill`). A layer whose banks have no grouped kernel on the device (a Q6_K down: #2467) stays on the
+  on the grouped MMQ (census `GroupedMmqPrefill`). A layer whose banks have no grouped kernel on the device (e.g. a Q5_1 down) stays on the
   per-row indexed kernels; it is logged once per layer (`[vulkan-moe] layer N: ...`) and counted as `PerRowPrefillFallback`.
+- **Q6_K banks (#2467).** `moe_grouped_matmul_q6_k_mmq_n32` (64x32 tile; Q6_K rows byte-addressed because 210-byte blocks are not
+  uint-aligned when K/256 is odd; (q6-32) decoded into shared memory in the tile load; F32 accumulate with the #545 fold) serves Q6_K gate/up
+  and down banks **only where no coopmat grouped Q6_K kernel exists**, so coopmat devices keep the kernels they took before. On Qwen4-35B-A3B
+  this moves the 8 class-C layers (Q5_K gate/up + Q6_K down) off the per-row path: `PerRowPrefillFallback` reads 0. Switch:
+  `DOTLLM_VK_MOE_Q6K_MMQ=0` at load, or the runtime static `GroupedQ6KMmqEnabled` per call.
 - **Dense projections (T2).** `RecordMatmul` took "coopmat GEMM, else the tiled F32 GEMM". Where the tiled F32 GEMM would run for Q8_0, Q2_K,
   Q3_K, Q4_K, Q5_K, Q6_K or IQ4_XS and the input width is a whole number of the format's blocks, it now quantizes the rows to Q8_1 into the
   shared `MoeExpandedInputXq/Xds` scratch (barrier before and after: the scratch is shared) and runs the dp4a MMQ on the packed weights. The
@@ -439,8 +444,8 @@ call) give the same arms in one process, e.g. the `Qwen4ExpRowProbe` `abpf ... s
 
 Measured on Strix with `DOTLLM_VULKAN_DISABLE_COOPMAT=1` (Qwen4-35B-A3B UD-Q4_K_M, pp512 wikitext, one process, `abpf` blocks): pre-#2465
 18.3 tok/s, grouped experts only 19.5, dense MMQ only 25.8, both 29.3 (block ratios 1.56-1.66x). The census then shows 630 dense MMQ dispatches and
-0 tiled F32 GEMMs per 512-row forward, 32 of 40 MoE layers on `GroupedMmqPrefill`; the 8 class-C layers (Q6_K down, #2467) are 95% of the remaining
-prefill time on this capability set. With cooperative matrix (the default) the logits are bit-identical to the pre-#2465 build.
+0 tiled F32 GEMMs per 512-row forward, 32 of 40 MoE layers on `GroupedMmqPrefill`; the 8 class-C layers (Q6_K down) were 95% of the remaining
+prefill time on this capability set until #2467 grouped them (numbers in the #2467 PR). With cooperative matrix (the default) the logits are bit-identical to the pre-#2465 build.
 
 ### Vulkan split-KV (Flash-Decoding) decode attention — default ON
 

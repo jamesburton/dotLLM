@@ -123,10 +123,14 @@ public sealed class VulkanQwen4ExpParityTests
         22 => Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Inter512, Q4eQuant.ClassA),
         23 => Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Inter512, Q4eQuant.ClassAGrQ8),
         24 => Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.KQuant256, Q4eQuant.F32 with { Table = QuantizationType.IQ4_NL }),   // #2239: an IQ4_NL n-gram table (the real file's type), row = 2 blocks
+        // #2467: class C (Q5_K gate/up + Q6_K down). 768: 3-block 630-byte down rows (not uint-aligned); 512: the real file's shape. 27: Q6_K gate/up too.
+        25 => Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Inter768, Q4eQuant.ClassC),
+        26 => Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Inter512, Q4eQuant.ClassC),
+        27 => Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Inter768, Q4eQuant.Q6KBanks),
         _ => throw new ArgumentOutOfRangeException(nameof(variant)),
     };
 
-    internal static bool IsQuantised(int variant) => variant is 1 or 3 or 4 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or 18 or 19 or 20 or 22 or 23;
+    internal static bool IsQuantised(int variant) => variant is 1 or 3 or 4 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or 18 or 19 or 20 or 22 or 23 or 25 or 26 or 27;
 
     internal static int[] Ids(int count, int vocab, int seed = 7)
     {
