@@ -384,8 +384,10 @@ decode is unchanged. AMD and NVIDIA keep the 8-per-lane `matmul_q4_k_mmvq.spv` (
 overrides in both directions. The model load log names the chosen kernel: `[vulkan] Q4_K decode GEMV: ...`.
 
 The K16 shader reduces with `subgroupAdd` + `subgroupElect` over a 32-lane workgroup, so it is correct only when one subgroup spans the workgroup. It is
-pinned to wave32 via required-subgroup-size; if the pin is unavailable (or `DOTLLM_VULKAN_DISABLE_WAVE32=1` on a part whose native width is 8/16) the
-loader logs a warning and uses the 8-per-lane kernel instead. See #2468 for the same assumption in other shaders.
+pinned to wave32 via required-subgroup-size; if the pin is unavailable the loader logs a warning and uses the 8-per-lane kernel instead. All the 32-lane
+single-subgroup GEMVs share the assumption, so `DOTLLM_VULKAN_DISABLE_WAVE32=1` is ignored (logged) on variable-width devices (Intel Arc, subgroup 8..32,
+`Wave32SubgroupControl.UnpinnedSubgroupCoversWorkgroup`) and honoured on AMD/NVIDIA (#2468). The two-level reductions (rmsnorm, attention sg/split-KV, QSA)
+read their cross-subgroup partials with a strided loop, so they are correct at any subgroup width (4..64).
 
 ### Vulkan MoE-hybrid prefill on a device without cooperative matrix (#2465)
 
