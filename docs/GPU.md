@@ -387,6 +387,25 @@ The K16 shader reduces with `subgroupAdd` + `subgroupElect` over a 32-lane workg
 pinned to wave32 via required-subgroup-size; if the pin is unavailable (or `DOTLLM_VULKAN_DISABLE_WAVE32=1` on a part whose native width is 8/16) the
 loader logs a warning and uses the 8-per-lane kernel instead. See #2468 for the same assumption in other shaders.
 
+### Q4_K dp4a prefill GEMM on Intel: the l128 form is the default (#2480)
+
+On Intel Vulkan devices the dp4a Q4_K prefill GEMM is `matmul_q4_k_mmq_l128.spv`: llama.cpp's `mul_mmq` layout (128 threads x 32 outputs,
+nibbles kept packed in shared memory, one fp16x2 scale pair per 32-element block, 4 blocks per barrier pair) with rolled loops and the #545
+two-level accumulation. AMD and NVIDIA keep `matmul_q4_k_mmq.spv` (256 threads x 16 outputs). `DOTLLM_VULKAN_Q4K_MMQ_L128=1|0` overrides in both
+directions; `DOTLLM_VULKAN_Q4K_MMQ_SHADER=<name>` forces any shader with the same bindings (bench arms, mutants). The load log names the choice:
+`[vulkan] Q4_K dp4a prefill GEMM: ...`.
+
+Measured on the Meteor Lake Arc (driver 101.9033, no coopmat): Glimmer 30B pp512 13.7-14.5 -> 28.8-32.6 tok/s (llama.cpp b13665: 35-36); KL vs the
+llama.cpp CPU oracle 2.02e-3 -> 2.01e-3; greedy text identical. Per GEMM at n=512: 201 -> 76 ms (m=19968, k=6656), 206 -> 88 ms (m=6656, k=19968).
+Qwen4-35B-A3B pp512 is unchanged (its Q4_K experts run the grouped MMQ shaders, which keep the old form).
+
+What decided it (`Bench2480Q4KMmqFormTests`, `DOTLLM_2480_BENCH=1`, one process, `vkGetPipelineExecutableStatisticsKHR` per arm): the Intel
+compiler builds every arm at SIMD8, and the cost tracks spill. The shipping kernel spills 1.1 KB; the same llama layout with `[[unroll]]` on
+literal bounds spills ~10 KB and runs 0.6x of shipping; rolled loops with fp16 scale pairs spill 0.5 KB and run 2.3-2.6x; spec-constant tile
+sizes (llama.cpp's own compile form, which spirv-opt cannot unroll) reach 0 scratch at the same speed. `OpSDotAccSat` vs `OpSDot` is within
+noise (the saturating form is accelerated on this driver), and pinning a subgroup size (8/16/32) compiles at SIMD32 and spills 18-54 KB. Set
+`DOTLLM_VULKAN_CAPTURE_PIPELINE_STATS=1` to read the driver's statistics for any pipeline.
+
 ### Vulkan MoE-hybrid prefill on a device without cooperative matrix (#2465)
 
 The MoE-hybrid host (`VulkanQwen3MoeHybridTransformerModel`: Qwen3.5/3.6 MoE, qwen4exp, LFM2-MoE, nemotron_h_moe) had no batched
