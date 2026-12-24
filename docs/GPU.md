@@ -397,14 +397,18 @@ directions; `DOTLLM_VULKAN_Q4K_MMQ_SHADER=<name>` forces any shader with the sam
 
 Measured on the Meteor Lake Arc (driver 101.9033, no coopmat): Glimmer 30B pp512 13.7-14.5 -> 28.8-32.6 tok/s (llama.cpp b13665: 35-36); KL vs the
 llama.cpp CPU oracle 2.02e-3 -> 2.01e-3; greedy text identical. Per GEMM at n=512: 201 -> 76 ms (m=19968, k=6656), 206 -> 88 ms (m=6656, k=19968).
-Qwen4-35B-A3B pp512 is unchanged (its Q4_K experts run the grouped MMQ shaders, which keep the old form).
+Qwen4-35B-A3B (UD-Q4_K_M) pp512 is unchanged, as expected: it has no dense Q4_K tensor (dense projections are Q8_0) and its Q4_K experts run the
+grouped `moe_grouped_matmul_*_mmq` shaders, which keep the old form. The hybrid host logs its choice as `[vulkan] Q4_K dp4a prefill GEMM (dense): ...`.
 
-What decided it (`Bench2480Q4KMmqFormTests`, `DOTLLM_2480_BENCH=1`, one process, `vkGetPipelineExecutableStatisticsKHR` per arm): the Intel
-compiler builds every arm at SIMD8, and the cost tracks spill. The shipping kernel spills 1.1 KB; the same llama layout with `[[unroll]]` on
-literal bounds spills ~10 KB and runs 0.6x of shipping; rolled loops with fp16 scale pairs spill 0.5 KB and run 2.3-2.6x; spec-constant tile
-sizes (llama.cpp's own compile form, which spirv-opt cannot unroll) reach 0 scratch at the same speed. `OpSDotAccSat` vs `OpSDot` is within
-noise (the saturating form is accelerated on this driver), and pinning a subgroup size (8/16/32) compiles at SIMD32 and spills 18-54 KB. Set
-`DOTLLM_VULKAN_CAPTURE_PIPELINE_STATS=1` to read the driver's statistics for any pipeline.
+What decided it (`Bench2480Q4KMmqFormTests`, `DOTLLM_2480_BENCH=1`: one process, order-rotated passes, `vkGetPipelineExecutableStatisticsKHR`
+per arm; the Intel compiler builds every arm at SIMD8):
+- **Dot instruction: not the lever.** `OpSDotAccSat` vs `OpSDot` is within noise on both layouts (the saturating form is accelerated on this driver).
+- **Layout: the lever.** At matched spill the llama layout is 2.4x the shipping layout (pre-#545 one-level arm: 608 B scratch, 181 ms; l128: 544 B,
+  76 ms at m=19968, k=6656). The spec-constant arm (llama.cpp's own compile form) reaches 0 scratch and is no faster than l128.
+- **Compile form: can erase the layout's win.** The same layout with `[[unroll]]` on literal bounds is fully unrolled by spirv-opt, spills ~10 KB and
+  runs 0.6x of shipping (`matmul_q4_k_mmq_l128_unrolled`, kept as the red arm). Pinning a subgroup size (8/16/32) compiles at SIMD32 and spills
+  18-54 KB (0.3x).
+Set `DOTLLM_VULKAN_CAPTURE_PIPELINE_STATS=1` to read the driver's statistics for any pipeline.
 
 ### Vulkan MoE-hybrid prefill on a device without cooperative matrix (#2465)
 

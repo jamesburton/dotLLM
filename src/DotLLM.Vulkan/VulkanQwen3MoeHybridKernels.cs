@@ -1015,6 +1015,8 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
             kernels.MatMulQ2KMmq = MatMulQ2KMmqKernel.TryCreate(device, spvDir);
             kernels.MatMulQ3KMmq = MatMulQ3KMmqKernel.TryCreate(device, spvDir);
             kernels.MatMulQ4KMmq = MatMulQ4KMmqKernel.TryCreate(device, spvDir);
+            if (kernels.MatMulQ4KMmq is not null)
+                Console.Error.WriteLine($"[vulkan] Q4_K dp4a prefill GEMM (dense): {kernels.MatMulQ4KMmq.ShaderName} (vendor 0x{device.VendorId:X4}; {MatMulQ4KMmqKernel.L128EnvVar}=0/1 overrides)");
             kernels.MatMulQ5KMmq = MatMulQ5KMmqKernel.TryCreate(device, spvDir);
             kernels.MatMulQ6KMmq = MatMulQ6KMmqKernel.TryCreate(device, spvDir);
             kernels.MatMulIq4XsMmq = MatMulIq4XsMmqKernel.TryCreate(device, spvDir);
