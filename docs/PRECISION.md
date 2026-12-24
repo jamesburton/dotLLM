@@ -493,6 +493,10 @@ Storage map (where an activation becomes F16, or Q8_1 with F16 `d`/`s`):
   and `d = amax/127` is subnormal below amax ≈ 7.8e-3 and flushes below ≈ 3.8e-6. On the Arc, amax 1e-3 stays within
   the parity tolerance, but amax 1e-5 gives rel RMS error 0.31. The F32 pair cost nothing measurable on the Arc: 2.1-2.3x vs
   2.2-2.5x over the old kernel, 480 vs 544 B scratch, and max|d| vs the F32-scale kernel of 1.2-1.4e-3 vs 1.7-1.8e-3.
+  The grouped MoE ports `moe_grouped_matmul_{q4_k,q5_k,q6_k}_mmq_l128_n{16,32}` (#2486, Intel default) use the same split:
+  `(d, s)` F32, the weight pair `(d·sc, dmin·mn)` (Q6_K: the two `d·sc` 16-element sub-scales) staged as fp16x2. Measured
+  max|d| vs the shipped F32-scale grouped kernels on Qwen4-35B-A3B expert shapes: ~1.5e-3 of the output RMS; Qwen4 KL vs the
+  llama.cpp CPU oracle 1.08e-2 -> 1.11e-2.
 - **CUDA**: `quantize_x_to_q8_1` stores `d` as half and `s` as an integer sum (exact). The generic FP16 loop holds the
   residual, norm outputs, SwiGLU output and MoE staging in half; Flint's Q4_1 experts take F32 input. LFM2's
   `lfm2_quant_q8_1_f32` stores `s = d·Σq` as half (routed down guarded; shared / dense down not, LFM2 values small).
