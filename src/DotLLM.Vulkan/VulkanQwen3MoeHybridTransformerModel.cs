@@ -2323,10 +2323,24 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// </summary>
     internal static bool GroupedMmqPrefillEnabled { get; set; } = true;
 
+    /// <summary>
+    /// #2467: runtime switch for the dp4a grouped Q6_K MMQ (read per layer record, so the probe can A/B it in one process:
+    /// <c>set VulkanQwen3MoeHybridTransformerModel.GroupedQ6KMmqEnabled 0</c> restores the per-row fallback of a Q6_K layer).
+    /// </summary>
+    internal static bool GroupedQ6KMmqEnabled { get; set; } = true;
+
+    /// <summary>
+    /// #2467: the grouped Q6_K MMQ serves a Q6_K bank only where the device has NO cooperative-matrix grouped Q6_K kernel. With coopmat, a layer with
+    /// a Q6_K bank keeps the coopmat grouped kernels it took before (the MMQ branch is preferred whenever both banks have an MMQ kernel, so an
+    /// unconditional arm would silently move those layers off coopmat and change the default's numerics).
+    /// </summary>
+    private MoeGroupedMatmulKQuantMmqKernel? GroupedQ6KMmq => GroupedQ6KMmqEnabled && _kernels.MoeGroupedQ6K is null ? _kernels.MoeGroupedQ6KMmq : null;
+
     private MoeGroupedMatmulKQuantMmqKernel? GroupedGateUpMmqKernel(QuantizationType qt) => !GroupedMmqPrefillEnabled ? null : qt switch
     {
         QuantizationType.Q4_K => _kernels.MoeGroupedQ4KMmq,
         QuantizationType.Q5_K => _kernels.MoeGroupedQ5KMmq,
+        QuantizationType.Q6_K => GroupedQ6KMmq,
         QuantizationType.IQ4_XS when ClassAMode() == ClassAActivation.Q8 => _kernels.MoeGroupedIq4XsMmq,
         _ => null,
     };
@@ -2335,6 +2349,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     {
         QuantizationType.Q4_K => _kernels.MoeGroupedQ4KMmq,
         QuantizationType.Q5_K => _kernels.MoeGroupedQ5KMmq,
+        QuantizationType.Q6_K => GroupedQ6KMmq,
         _ => null,
     };
 
@@ -2475,7 +2490,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
 
     /// <summary>
     /// #2465 / #2467: a prefill-sized MoE layer that did NOT take the grouped path although the device runs grouped prefill (the glue kernels exist):
-    /// its banks have no grouped kernel here (on a device without cooperative matrix, e.g. a Q6_K down bank, which has no grouped dp4a MMQ yet), so every
+    /// its banks have no grouped kernel here (on a device without cooperative matrix, e.g. a Q5_1 down bank, which has no grouped dp4a MMQ), so every
     /// routed row re-reads its expert. Counted as <see cref="MoePath.PerRowPrefillFallback"/> and logged once per layer.
     /// </summary>
     private void NotePerRowPrefillFallback(VulkanQwen3MoeMoeUpload.LayerBundle moeW, int seqLen, int hidden, int interm, bool loraRoutes)
@@ -2487,7 +2502,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         Console.Error.WriteLine(
             $"[vulkan-moe] layer {_loraLayer}: routed experts gate/up {moeW.W1QuantType}/{moeW.W3QuantType} + down {moeW.W2QuantType} (hidden {hidden}, expert width {interm}) " +
             $"have no grouped prefill kernel on this device (cooperative matrix: {(_device.HasCooperativeMatrix ? "yes" : "no")}{(GroupedMmqPrefillEnabled ? "" : "; grouped MMQ switched off")}); this layer's prefill runs the per-row " +
-            "indexed expert kernels (every routed row re-reads its expert). Grouped dp4a MMQ covers Q4_K / Q5_K / IQ4_XS gate/up with a Q4_K / Q5_K down (Q6_K down: #2467).");
+            "indexed expert kernels (every routed row re-reads its expert). Grouped dp4a MMQ covers Q4_K / Q5_K / Q6_K / IQ4_XS gate/up with a Q4_K / Q5_K / Q6_K down (#2467).");
     }
 
     private static readonly int GroupedMinTokensDefault =
@@ -2644,7 +2659,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         if (useMmq)
         {
             CountMoePath(MoePath.GroupedMmqPrefill);
-            int mmqTileN = gateUpMmq!.SelectRowTile(seqLen);
+            // One tile list serves gate/up and down, so the row tile must exist in both (#2467: the Q6_K kernel ships the 32-row tile only).
+            int mmqTileN = Math.Min(gateUpMmq!.SelectRowTile(seqLen), downMmq!.SelectRowTile(seqLen));
             if (!useQuantizeOnce)
             {
                 _kernels.QuantizeQ8_1RowsActivations!.Record(cmdBuf, _state.MoeDownRows, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds,

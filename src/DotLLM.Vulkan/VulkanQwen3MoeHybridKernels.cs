@@ -134,6 +134,12 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
     public MatMulMmqCm1Kernel? MoeGroupedQ4KCm1N64 { get; private set; }
     /// <summary>dp4a register-tiled grouped Q5_K MMQ (issue #986).</summary>
     public MoeGroupedMatmulKQuantMmqKernel? MoeGroupedQ5KMmq { get; private set; }
+
+    /// <summary>
+    /// #2467: dp4a grouped MMQ for Q6_K expert banks (32-row tile). Routed only where no cooperative-matrix grouped Q6_K kernel exists
+    /// (<see cref="MoeGroupedQ6K"/> null: Intel Arc, or <c>DOTLLM_VULKAN_DISABLE_COOPMAT=1</c>), so the coopmat default is unchanged.
+    /// </summary>
+    public MoeGroupedMatmulKQuantMmqKernel? MoeGroupedQ6KMmq { get; private set; }
     /// <summary>#2239 V1: dp4a grouped IQ4_XS gate/up MMQ on Q8_1 activations (class A of qwen4exp: IQ4_XS gate/up + Q5_K down), or null.</summary>
     public MoeGroupedMatmulKQuantMmqKernel? MoeGroupedIq4XsMmq { get; private set; }
     /// <summary>Fused SwiGLU + Q8_1 row quantize for the grouped MMQ prefill path (#986); eliminates a barrier + BW pass.</summary>
@@ -1036,6 +1042,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         bool mmqGrouped = groupedOn && mmqGroupedOn
             && (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q4_K)
                 || MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q5_K)
+                || MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q6_K)
                 || MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Iq4Xs));
         if (coopGrouped || mmqGrouped)
         {
@@ -1117,6 +1124,9 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
             if (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q5_K))
                 kernels.MoeGroupedQ5KMmq = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, MoeGroupedKQuant.Q5_K);
             if (VulkanQwen3MoeHybridTransformerModel.MoeTileSplit) kernels.MoeGroupedQ5KMmq?.EnsureSixteenRow(spvDir);   // #2239 prefill-B (A/B switch on at load)
+            // #2467: Q6_K banks (Qwen4-35B-A3B class C down). No 16-row twin, so a Q6_K layer never takes the prefill-B split.
+            if (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q6_K))
+                kernels.MoeGroupedQ6KMmq = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, MoeGroupedKQuant.Q6_K);
             if (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Iq4Xs))
                 kernels.MoeGroupedIq4XsMmq = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, MoeGroupedKQuant.Iq4Xs);
             kernels.SwiGluQuantizeRows = SwiGluQuantizeRowsKernel.TryCreate(device, spvDir);
@@ -1347,6 +1357,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         MoeGroupedQ4KCm1N32?.InvalidateDescriptorCache();
         MoeGroupedQ4KCm1N64?.InvalidateDescriptorCache();
         MoeGroupedQ5KMmq?.InvalidateDescriptorCache();
+        MoeGroupedQ6KMmq?.InvalidateDescriptorCache();
         MoeGroupedIq4XsMmq?.InvalidateDescriptorCache();
         SwiGluQuantizeRows?.InvalidateDescriptorCache();
         MoeExpandGatherGroupQ8_1?.InvalidateDescriptorCache();
@@ -1423,7 +1434,7 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
         MoeTgQ4K?.Dispose(); MoeTgQ5K?.Dispose(); MoeTgQ6K?.Dispose(); MoeTgIq4Xs?.Dispose();
         foreach (var k in _moeTgByRows.Values) k?.Dispose();
         foreach (var k in _moeTgF32InByRows.Values) k?.Dispose();
-        MoeGroupedQ4KMmq?.Dispose(); MoeGroupedQ4KCm1N32?.Dispose(); MoeGroupedQ4KCm1N64?.Dispose(); MoeGroupedQ5KMmq?.Dispose(); MoeGroupedIq4XsMmq?.Dispose(); SwiGluQuantizeRows?.Dispose(); MoeExpandGatherGroupQ8_1?.Dispose();
+        MoeGroupedQ4KMmq?.Dispose(); MoeGroupedQ4KCm1N32?.Dispose(); MoeGroupedQ4KCm1N64?.Dispose(); MoeGroupedQ5KMmq?.Dispose(); MoeGroupedQ6KMmq?.Dispose(); MoeGroupedIq4XsMmq?.Dispose(); SwiGluQuantizeRows?.Dispose(); MoeExpandGatherGroupQ8_1?.Dispose();
         MoeGroupedQ6K?.Dispose(); MoeGroupedQ5K?.Dispose(); MoeGroupedQ4K?.Dispose(); MoeUngroupScatter?.Dispose();
         MoeExpandGroupByExpert?.Dispose(); MoeExpertOffsets?.Dispose(); MoeBuildTileList?.Dispose(); MoeBuildTileListSplit?.Dispose(); MoeExpandGatherGroup?.Dispose(); MoeWeightedScatterGrouped?.Dispose(); MoeScatterGatedAddDecode?.Dispose();
         MoeSigmoidGatedAdd.Dispose();
