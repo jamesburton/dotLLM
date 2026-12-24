@@ -68,16 +68,38 @@ public sealed class MatMulQ4KMmvqKernel : IDisposable
     /// falls back to <see cref="MatMulQ4KGemvF32Kernel"/> in either case.
     /// </summary>
     public static MatMulQ4KMmvqKernel? TryCreate(VulkanDevice device, string spvDir)
-        => TryCreate(device, spvDir, ResolveSixteenPerLane(Environment.GetEnvironmentVariable(SixteenPerLaneEnvVar)));
+        => TryCreate(device, spvDir, ResolveSixteenPerLane(Environment.GetEnvironmentVariable(SixteenPerLaneEnvVar), device.VendorId));
 
     /// <summary>
     /// #2425 D3: selects <c>matmul_q4_k_mmvq_k16.spv</c> (16 weights per lane, four 16-byte loads per 16 weights) over the 8-per-lane
-    /// layout. Opt-in: <c>1</c> = on, anything else = off. On AMD <c>1</c> also routes Q4_K decode through MMVQ (<see cref="VulkanTransformerModel.UseQ4KMmvq"/>).
+    /// layout. <c>1</c> = on, <c>0</c> = off, unset/anything else = the vendor default: ON for Intel (#2471, measured Glimmer tg 2.3 -> 3.5 tok/s on Meteor Lake),
+    /// off elsewhere. On AMD <c>1</c> also routes Q4_K decode through MMVQ (<see cref="VulkanTransformerModel.UseQ4KMmvq"/>).
     /// </summary>
     public const string SixteenPerLaneEnvVar = "DOTLLM_VULKAN_Q4K_MMVQ_K16";
 
-    /// <summary>Pure policy behind <see cref="SixteenPerLaneEnvVar"/> (raw env value).</summary>
-    internal static bool ResolveSixteenPerLane(string? envValue) => envValue == "1";
+    /// <summary>Intel PCI vendor id.</summary>
+    internal const uint IntelVendorId = 0x8086;
+
+    /// <summary>Pure policy behind <see cref="SixteenPerLaneEnvVar"/> (raw env value + PCI vendor id): env wins in both directions, else Intel only.</summary>
+    internal static bool ResolveSixteenPerLane(string? envValue, uint vendorId) =>
+        envValue switch
+        {
+            "1" => true,
+            "0" => false,
+            _ => vendorId == IntelVendorId,
+        };
+
+    /// <summary>
+    /// The K16 shader reduces with <c>subgroupAdd</c> and writes under <c>subgroupElect</c> over a 32-lane workgroup, so it is only correct
+    /// when one subgroup spans the whole workgroup: the pipeline must be pinned to 32 (<paramref name="requiredSubgroupSize"/> == 32), or the
+    /// device's native width must already be 32. Otherwise (e.g. Intel at 8/16 with <c>DOTLLM_VULKAN_DISABLE_WAVE32=1</c>) each sub-subgroup
+    /// would race to write a partial sum (cf. #2468).
+    /// </summary>
+    internal static bool CanRunSixteenPerLane(uint requiredSubgroupSize, uint deviceSubgroupSize) =>
+        requiredSubgroupSize == 32 || (requiredSubgroupSize == 0 && deviceSubgroupSize == 32);
+
+    /// <summary>Name of the selected Q4_K decode kernel, for the load log.</summary>
+    public string KernelName => SixteenPerLane ? "matmul_q4_k_mmvq_k16 (16 weights/lane)" : "matmul_q4_k_mmvq (8 weights/lane)";
 
     /// <summary>True when this instance runs the 16-weights-per-lane shader (#2425).</summary>
     public bool SixteenPerLane { get; private init; }
@@ -99,6 +121,15 @@ public sealed class MatMulQ4KMmvqKernel : IDisposable
         // on device support so it cleanly falls back to the driver default
         // (subgroupSize=0 = unset) elsewhere, and on an env opt-out for A/B.
         uint requiredSubgroupSize = Wave32SubgroupControl.RequiredSubgroupSizeFor(device);
+
+        if (sixteenPerLane && !CanRunSixteenPerLane(requiredSubgroupSize, device.SubgroupSize))
+        {
+            Console.Error.WriteLine($"[vulkan] Q4_K K16 decode kernel needs a wave32 subgroup (pin unavailable, device subgroup {device.SubgroupSize}); using the 8-per-lane kernel.");
+            sixteenPerLane = false;
+            path = Path.Combine(spvDir, "matmul_q4_k_mmvq.spv");
+            if (!File.Exists(path))
+                return null;
+        }
 
         var module = VulkanModule.LoadFromFile(device, path);
         ComputePipeline pipeline;

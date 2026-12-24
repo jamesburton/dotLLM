@@ -376,6 +376,17 @@ A/B opt-out that restores the pre-#1149 dispatch. The Q8_1 activation rows reuse
 Census names: `matmul_<fmt>_mmq` (this arm), `matmul_<fmt>_mmq_cm1` (int8 coopmat), `matmul_<fmt>_gemm`
 (coopmat or scalar, as before). Test hooks: `MmqPrefillDispatchCount`, `PrefillGemmPathFor(qt, k, n)`.
 
+### Q4_K decode GEMV on Intel: K16 is the default (#2471)
+
+On Intel Vulkan devices (vendor `0x8086`) the Q4_K decode GEMV is `matmul_q4_k_mmvq_k16.spv` (16 weights per lane, four 16-byte loads) by default.
+Measured on the Meteor Lake Arc iGPU (driver 101.9033): Glimmer decode 2.2-2.4 -> 3.3-3.75 tok/s with greedy text identical on 5 prompts; Qwen4-35B-A3B
+decode is unchanged. AMD and NVIDIA keep the 8-per-lane `matmul_q4_k_mmvq.spv` (AMD's default is the F32-in GEMV, #801). `DOTLLM_VULKAN_Q4K_MMVQ_K16=1|0`
+overrides in both directions. The model load log names the chosen kernel: `[vulkan] Q4_K decode GEMV: ...`.
+
+The K16 shader reduces with `subgroupAdd` + `subgroupElect` over a 32-lane workgroup, so it is correct only when one subgroup spans the workgroup. It is
+pinned to wave32 via required-subgroup-size; if the pin is unavailable (or `DOTLLM_VULKAN_DISABLE_WAVE32=1` on a part whose native width is 8/16) the
+loader logs a warning and uses the 8-per-lane kernel instead. See #2468 for the same assumption in other shaders.
+
 ### Vulkan MoE-hybrid prefill on a device without cooperative matrix (#2465)
 
 The MoE-hybrid host (`VulkanQwen3MoeHybridTransformerModel`: Qwen3.5/3.6 MoE, qwen4exp, LFM2-MoE, nemotron_h_moe) had no batched
