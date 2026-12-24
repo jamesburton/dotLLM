@@ -136,7 +136,7 @@ internal sealed unsafe class DoraScaleCache : IDisposable
             if (bad is not null)
                 throw new LoraNotSupportedException(
                     $"LoRA adapter '{adapter.Name}' is a DoRA adapter and {host} cannot apply it at: {string.Join("; ", bad.Take(8))}{(bad.Count > 8 ? $"; and {bad.Count - 8} more" : "")}. "
-                    + "DoRA runs over row-decodable base weights (F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q2_K..Q6_K/IQ4_NL/IQ4_XS); other types (I2_S / NVFP4 with a per-tensor scale outside the row, "
+                    + "DoRA runs over row-decodable base weights (F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q2_K..Q6_K/IQ4_NL/IQ4_XS/MXFP4); other types (I2_S / NVFP4 with a per-tensor scale outside the row, "
                     + "factorized / packed layouts) are refused rather than partly applied.");
 
             var set = Build(adapter, entries, resolve, host);
