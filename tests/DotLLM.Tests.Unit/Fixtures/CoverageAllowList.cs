@@ -29,6 +29,7 @@ internal static class CoverageAllowList
         ["tests/DotLLM.Tests.Unit/Models/Lora/PeftRopePermuteRealOracleTests.cs"] = "generated peft oracle dir (small tensors and JSON), no model weights",
         ["tests/DotLLM.Tests.Unit/Models/MiMoV2/MiMoV2QuantMixParityTests.cs"] = "generated mimo2-tiny-k256 oracle fixtures (tiny)",
         ["tests/DotLLM.Tests.Unit/Models/MiMoV2/MiMoV2TinyOracleParityTests.cs"] = "generated mimo2-tiny oracle fixtures (tiny)",
+        ["tests/DotLLM.Tests.Unit/Models/NemoChonk/NemoChonkTinyOracleTests.cs"] = "generated nemochonk-tiny oracle fixtures (tiny, ~160 MB random weights; generate_nemochonk_tiny.py)",
         ["tests/DotLLM.Tests.Unit/Models/Qwen4Exp/Qwen4Exp35BNoiseFloorTests.cs"] = "oracle dir literal only; the model comes from Qwen4Exp35BRealModelTests.FindGguf, which is capped",
         ["tests/DotLLM.Tests.Integration/Cuda/RealGgufQ3KCudaDequantParityTests.cs"] = "quant-ladder Llama-3.2-1B-pure-Q3_K fixture, about 0.7 GB",
         ["tests/DotLLM.Tests.Integration/Cuda/RealGgufQ3KCudaForwardParityTests.cs"] = "quant-ladder Llama-3.2-1B-pure-Q3_K fixture, about 0.7 GB",

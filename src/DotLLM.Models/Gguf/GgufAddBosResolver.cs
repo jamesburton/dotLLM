@@ -41,7 +41,7 @@ public static class GgufAddBosResolver
     {
         "llama3", "llama-v3", "llama-bpe", "falcon3", "falcon-h1",
         "pixtral", "midm-2.0", "lfm2", "jina-v5-nano",
-        "tekken", "chameleon",
+        "tekken", "tekken-num3", "chameleon",
     };
 
     /// <summary>

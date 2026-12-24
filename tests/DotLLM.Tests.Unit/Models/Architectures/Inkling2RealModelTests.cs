@@ -51,6 +51,12 @@ public sealed class Inkling2RealModelTests
     {
         string path = Path.Combine(OracleDir, file ?? Environment.GetEnvironmentVariable("DOTLLM_INKLING2_KLD") ?? "nvfp4-passage-c256-fa-off.kld");
         if (!File.Exists(path)) return null;
+        return LoadKlRefAt(path);
+    }
+
+    /// <summary>Reads the header and token ids of a llama.cpp <c>--kl-divergence-base</c> file at an absolute path.</summary>
+    internal static KlRef LoadKlRefAt(string path)
+    {
         using var f = File.OpenRead(path);
         using var br = new BinaryReader(f);
         if (new string(br.ReadChars(8)) != "_logits_") throw new InvalidDataException("not a llama.cpp logits file");

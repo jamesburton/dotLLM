@@ -331,6 +331,37 @@ public class JinjaEvaluatorTests
         Assert.Equal("value", Eval("{{ x | default('fallback') }}", new Dictionary<string, object?>(StringComparer.Ordinal) { ["x"] = "value" }));
     }
 
+    /// <summary>
+    /// Jinja2 semantics (#2466; Mistral 5 Nano's template uses <c>reasoning_effort | default('high', true)</c>): plain <c>default(v)</c>
+    /// replaces only an undefined/none value, so a defined falsy value survives; <c>default(v, true)</c> replaces any falsy value.
+    /// </summary>
+    [Theory]
+    [InlineData("{{ x | default('d') }}", "False", "false")]
+    [InlineData("{{ x | default('d') }}", "", "empty")]
+    [InlineData("{{ x | default('d') }}", "0", "zero")]
+    [InlineData("{{ x | default('d') }}", "d", "none")]
+    [InlineData("{{ x | default('d') }}", "d", "undefined")]
+    [InlineData("{{ x | default('d', true) }}", "d", "false")]
+    [InlineData("{{ x | default('d', true) }}", "d", "empty")]
+    [InlineData("{{ x | default('d', true) }}", "d", "zero")]
+    [InlineData("{{ x | default('d', true) }}", "d", "none")]
+    [InlineData("{{ x | default('d', true) }}", "d", "undefined")]
+    [InlineData("{{ x | default('d', true) }}", "v", "value")]
+    [InlineData("{{ x | default('d', false) }}", "", "empty")]
+    public void Filter_Default_BooleanArgument_ReplacesFalsyOnlyWhenTrue(string template, string expected, string value)
+    {
+        var vars = new Dictionary<string, object?>(StringComparer.Ordinal);
+        switch (value)
+        {
+            case "false": vars["x"] = false; break;
+            case "empty": vars["x"] = ""; break;
+            case "zero": vars["x"] = 0; break;
+            case "none": vars["x"] = null; break;
+            case "value": vars["x"] = "v"; break;
+        }
+        Assert.Equal(expected, Eval(template, vars));
+    }
+
     // ── Is defined / is not defined ──
 
     [Fact]

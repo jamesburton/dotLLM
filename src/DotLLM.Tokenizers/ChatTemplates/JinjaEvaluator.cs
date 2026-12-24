@@ -30,9 +30,11 @@ internal sealed class JinjaEvaluator
         ["trim"] = (input, _) => input?.ToString()?.Trim() ?? "",
         ["tojson"] = (input, args) => ToJson(input, args.Count > 0 ? ToInt(args[0]) : 0),
         ["length"] = (input, _) => GetLength(input),
+        // jinja2 `default(value='', boolean=False)`: undefined (and None) take the default; with boolean=True every falsy value does too
+        // (Mistral 5 Nano: `reasoning_effort | default('high', true)` maps "" to "high", #2466).
         ["default"] = (input, args) =>
         {
-            if (input is null || ReferenceEquals(input, Undefined))
+            if (input is null || ReferenceEquals(input, Undefined) || (args.Count > 1 && IsTruthy(args[1]) && !IsTruthy(input)))
                 return args.Count > 0 ? args[0] : "";
             return input;
         },

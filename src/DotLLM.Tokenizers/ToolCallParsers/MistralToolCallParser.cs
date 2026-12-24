@@ -22,19 +22,29 @@ public sealed class MistralToolCallParser : IToolCallParser
 
         string afterMarker = generatedText[(markerIndex + Marker.Length)..].Trim();
 
-        // v3 format: [TOOL_CALLS]funcname[ARGS]{json}
-        int argsIndex = afterMarker.IndexOf(ArgsMarker, StringComparison.Ordinal);
-        if (argsIndex >= 0)
+        // v3 format: [TOOL_CALLS]funcname[ARGS]{json}, repeated once per call for parallel calls
+        // ([TOOL_CALLS]a[ARGS]{..}[TOOL_CALLS]b[ARGS]{..}: Mistral 5 Nano's template, #2466).
+        if (afterMarker.Contains(ArgsMarker, StringComparison.Ordinal))
         {
-            string funcName = afterMarker[..argsIndex].Trim();
-            string argsJson = afterMarker[(argsIndex + ArgsMarker.Length)..].Trim();
-
-            // Extract balanced JSON for arguments
-            string balanced = argsJson.Length > 0 && argsJson[0] == '{'
-                ? ExtractFirstBalancedBraces(argsJson) ?? argsJson
-                : argsJson;
-
-            return [new ToolCall("call_0", funcName, balanced)];
+            var calls = new List<ToolCall>();
+            string rest = afterMarker;
+            while (true)
+            {
+                int argsIndex = rest.IndexOf(ArgsMarker, StringComparison.Ordinal);
+                if (argsIndex < 0) break;
+                string funcName = rest[..argsIndex].Trim();
+                string argsJson = rest[(argsIndex + ArgsMarker.Length)..].TrimStart();
+                int next = argsJson.IndexOf(Marker, StringComparison.Ordinal);
+                // Extract balanced JSON for arguments; a non-object argument runs to the next marker.
+                string balanced = argsJson.Length > 0 && argsJson[0] == '{'
+                    ? ExtractFirstBalancedBraces(argsJson) ?? (next >= 0 ? argsJson[..next] : argsJson)
+                    : (next >= 0 ? argsJson[..next] : argsJson);
+                calls.Add(new ToolCall($"call_{calls.Count}", funcName, balanced.Trim()));
+                int after = argsJson.IndexOf(Marker, balanced.Length, StringComparison.Ordinal);
+                if (after < 0) break;
+                rest = argsJson[(after + Marker.Length)..].TrimStart();
+            }
+            return calls.ToArray();
         }
 
         // Legacy format: [TOOL_CALLS][{json array}] or {json object}

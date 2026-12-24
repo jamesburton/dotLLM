@@ -4845,6 +4845,8 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             throw new NotSupportedException(ModelConfig.Glm4MoeUnsupportedMessage("CUDA"));
         if (config.Architecture == Architecture.Ricursive)
             throw new NotSupportedException(RicursiveConfig.UnsupportedMessage("CUDA"));
+        if (config.Architecture == Architecture.NemoChonk)
+            throw new NotSupportedException(NemoChonkConfig.UnsupportedMessage("CUDA"));
         if (config.Architecture == Architecture.Olala)
             throw new NotSupportedException(
                 "The olala architecture (OVHcloud Olala) cannot run on the generic CudaTransformerModel: it has Mamba-3 MIMO and differential-TPA mixers, "
