@@ -46,6 +46,35 @@ internal static unsafe class Q4KFixture
     }
 
     /// <summary>
+    /// A <c>[m, k]</c> weight matrix whose 8 sub-blocks per super-block differ in amplitude (<c>range * 2^-j</c>) and
+    /// carry distinct negative means, rotated per row and super-block (#2480 review). Uniform data quantises every
+    /// sub-block to a 6-bit scale and min near 63, so the high two bits of every packed scale byte are 3 and a kernel
+    /// that reads them from the wrong byte, or swaps the scale and min sources, cannot be told apart. Here the scales
+    /// span 0..63 (high bits 0..3), and the mins follow a different rotation from the scales, so <c>mn != sc</c>.
+    /// </summary>
+    public static float[] HeterogeneousWeights(Random rng, int m, int k, float range)
+    {
+        var arr = new float[m * k];
+        int blocksPerRow = k / Q4KGroupSize;
+        for (int r = 0; r < m; r++)
+        {
+            for (int b = 0; b < blocksPerRow; b++)
+            {
+                int rot = (r + b) % NumSubBlocks;
+                for (int j = 0; j < NumSubBlocks; j++)
+                {
+                    float amp = range * MathF.Pow(2f, -((j + rot) % NumSubBlocks));
+                    float mean = -0.5f * range * MathF.Pow(2f, -((j + rot + 3) % NumSubBlocks));
+                    int baseIdx = r * k + b * Q4KGroupSize + j * SubBlockSize;
+                    for (int i = 0; i < SubBlockSize; i++)
+                        arr[baseIdx + i] = mean + (float)((rng.NextDouble() * 2.0 - 1.0) * amp);
+                }
+            }
+        }
+        return arr;
+    }
+
+    /// <summary>
     /// Quantise an <c>[m, k]</c> row-major FP32 matrix to Q4_K bytes (one
     /// 144-byte super-block per 256 elements per row). Layout matches
     /// <c>DotLLM.Cpu.Kernels.Dequantize.DequantizeQ4_KScalar</c> byte-for-byte.
