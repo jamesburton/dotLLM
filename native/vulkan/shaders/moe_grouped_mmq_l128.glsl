@@ -74,8 +74,15 @@ float readSByte(uint absByteOff) {
     const uint b = (weight[absByteOff >> 2u] >> ((absByteOff & 3u) * 8u)) & 0xFFu;
     return float(int(b) - int((b & 0x80u) << 1));
 }
+// d sits at byte 208 of a 210-byte block, so its byte phase is 0 or 2 and it never needs the next word.
+// read4Bytes would fetch weight[idx + 1], one word past the buffer on a bank's last block (#2489 review).
 float readHalfAt(uint absByteOff) {
-    return unpackHalf2x16(read4Bytes(absByteOff) & 0xFFFFu).x;
+    const uint idx = absByteOff >> 2u;
+    const uint ph = absByteOff & 3u;
+    const uint lo = weight[idx];
+    const uint h16 = (ph <= 2u) ? ((lo >> (ph * 8u)) & 0xFFFFu)
+                                : ((lo >> 24u) | ((weight[idx + 1u] & 0xFFu) << 8u));
+    return unpackHalf2x16(h16).x;
 }
 #endif
 

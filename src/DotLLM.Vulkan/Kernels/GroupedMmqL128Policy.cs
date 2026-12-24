@@ -37,7 +37,15 @@ internal static class GroupedMmqL128Policy
 
     /// <summary>Whether <see cref="Select"/> would load the l128 form for <paramref name="q"/> / <paramref name="tileN"/> on this device.</summary>
     public static bool SelectsL128(VulkanDevice device, string spvDir, MoeGroupedKQuant q, int tileN)
-        => L128Name(q, tileN) is { } name && Resolve(Environment.GetEnvironmentVariable(EnvVar), device.VendorId) && File.Exists(Path.Combine(spvDir, name));
+        => SelectsL128(Environment.GetEnvironmentVariable(EnvVar), device.VendorId, spvDir, q, tileN);
+
+    /// <summary>Device-free seam of <see cref="SelectsL128(VulkanDevice, string, MoeGroupedKQuant, int)"/>: the env value and vendor id are passed in (tests).</summary>
+    public static bool SelectsL128(string? env, uint vendorId, string spvDir, MoeGroupedKQuant q, int tileN)
+        => L128Name(q, tileN) is { } name && Resolve(env, vendorId) && File.Exists(Path.Combine(spvDir, name));
+
+    /// <summary>Device-free seam of <see cref="Select"/> without the log line: the file a variant loads for this env value and vendor id.</summary>
+    public static string Choose(string? env, uint vendorId, string spvDir, MoeGroupedKQuant q, int tileN, string shippedName)
+        => SelectsL128(env, vendorId, spvDir, q, tileN) ? L128Name(q, tileN)! : shippedName;
 
     /// <summary>
     /// The file to load for a grouped MMQ variant: the l128 form when the policy selects it and its SPIR-V exists, else
