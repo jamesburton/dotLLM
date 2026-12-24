@@ -52,18 +52,17 @@ public class VulkanMatMulQ4KMmqKernelTests
             "matmul_q4_k_mmq_l128_accsat",
             "matmul_q4_k_mmq_l128_unrolled",
             "matmul_q4_k_mmq_l128_spec1l",
-            "matmul_q4_k_mmq_l128_f32b",
+            "matmul_q4_k_mmq_l128_f16b",
         ];
         foreach (string shader in shaders)
             foreach ((int n, int m, int k) in Shapes)
                 yield return [shader, n, m, k];
     }
 
-    /// <summary>The forms that stage the scale pairs as fp16x2 in shared memory (<c>MMQ_L128_F16SCALE=1</c>).</summary>
+    /// <summary>The probe forms that stage the activation pair as fp16 too (<c>MMQ_L128_F32B=0</c>); production l128 keeps it f32.</summary>
     private static readonly HashSet<string> F16ScaleShaders =
     [
-        MatMulQ4KMmqKernel.L128ShaderName,
-        "matmul_q4_k_mmq_l128_accsat",
+        "matmul_q4_k_mmq_l128_f16b",
         "matmul_q4_k_mmq_l128_spec1l",
     ];
 
@@ -124,10 +123,10 @@ public class VulkanMatMulQ4KMmqKernelTests
     }
 
     /// <summary>
-    /// #2480 review: small activations. The fp16x2 forms stage (d_x, s_x) as fp16, where d_x = amax/127 turns
-    /// subnormal below amax ~7.8e-3 and flushes below amax ~3.8e-6. amax 1e-3 must stay in tolerance on every form;
-    /// amax 1e-5 (d_x ~7.9e-8, about one fp16 subnormal step) is a documented limit of the fp16 forms
-    /// (docs/PRECISION.md; llama.cpp's block_q8_1 stores the same pair as fp16) and must pass on the f32 forms.
+    /// #2480 review: small activations. Production l128 stages (d_x, s_x) as f32 and must pass at both magnitudes.
+    /// The fp16 probe forms (<see cref="F16ScaleShaders"/>) turn d_x = amax/127 subnormal below amax ~7.8e-3 and flush it
+    /// below ~3.8e-6: amax 1e-3 must still pass there, amax 1e-5 (rel RMS error 0.31 on the Arc) is their documented limit
+    /// (docs/PRECISION.md; llama.cpp's block_q8_1 stores the same pair as fp16).
     /// </summary>
     [SkippableTheory]
     [MemberData(nameof(SmallActivationCases))]
