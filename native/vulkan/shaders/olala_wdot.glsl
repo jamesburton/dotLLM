@@ -152,6 +152,49 @@ void rowDot(uint row, uint K, uint lane, uint colBase, uint colLimit) {
         }
     }
 }
+#elif defined(WT_MXFP4)
+// MXFP4 (nemochonk routed experts, #2493): 32 weights = one 17-byte block, byte 0 an E8M0 scale, bytes 1..16 packed nibbles (low nibble -> element j,
+// high nibble -> element j + 16). Value = kvalues[nibble] * 2^(e - 127) / 2 (llama.cpp dequantize_row_mxfp4; e8m0Half as moe_indexed_matmul_mxfp4_f32).
+// Blocks are not 4-byte aligned: every 32-bit read is a funnel shift of the two covering words. Four lanes per block; lane sub s owns nibble bytes
+// 4s .. 4s + 3, i.e. elements 4s .. 4s + 3 and 4s + 16 .. 4s + 19.
+// MX_MUT (TEST-ONLY mutant, #2493): 1 swaps the low/high nibble element mapping, 2 reads the scale one exponent too high. 0 in production.
+layout(constant_id = 7) const uint MX_MUT = 0u;
+const float MX_KV[16] = float[16](0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0);
+float mxE8m0Half(uint e) {
+    if (MX_MUT == 2u) e += 1u;
+    uint bits = (e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23);
+    return uintBitsToFloat(bits);
+}
+uint mxWordAt(uint byteOff) {
+    uint wi = byteOff >> 2u, sh = (byteOff & 3u) * 8u;
+    uint lo = weight[wi];
+    return sh == 0u ? lo : (lo >> sh) | (weight[wi + 1u] << (32u - sh));
+}
+void rowDot(uint row, uint K, uint lane, uint colBase, uint colLimit) {
+    uint bpr = K >> 5u;
+    uint rowByte = row * bpr * 17u;
+    uint blockInWindow = lane >> 2u;
+    uint sub = lane & 3u;
+    for (uint w0 = 0u; w0 < bpr; w0 += WG_SIZE / 4u) {
+        uint blk = w0 + blockInWindow;
+        if (blk >= bpr) continue;
+        uint off = rowByte + blk * 17u;
+        float d = mxE8m0Half(mxWordAt(off) & 0xFFu);
+        uint q = mxWordAt(off + 1u + 4u * sub);
+        vec4 lo = vec4(MX_KV[q & 0xFu], MX_KV[(q >> 8u) & 0xFu], MX_KV[(q >> 16u) & 0xFu], MX_KV[(q >> 24u) & 0xFu]);
+        vec4 hi = vec4(MX_KV[(q >> 4u) & 0xFu], MX_KV[(q >> 12u) & 0xFu], MX_KV[(q >> 20u) & 0xFu], MX_KV[(q >> 28u) & 0xFu]);
+        if (MX_MUT == 1u) { vec4 t = lo; lo = hi; hi = t; }
+        uint k0 = blk * 32u + sub * 4u;
+        [[unroll]] for (uint cc = 0u; cc < NCOL; ++cc) {
+            uint col = min(colBase + cc, colLimit);
+            float dq = lo.x * xAt(col, k0);
+            dq = fma(lo.y, xAt(col, k0 + 1u), dq); dq = fma(lo.z, xAt(col, k0 + 2u), dq); dq = fma(lo.w, xAt(col, k0 + 3u), dq);
+            dq = fma(hi.x, xAt(col, k0 + 16u), dq); dq = fma(hi.y, xAt(col, k0 + 17u), dq);
+            dq = fma(hi.z, xAt(col, k0 + 18u), dq); dq = fma(hi.w, xAt(col, k0 + 19u), dq);
+            gAcc[cc] = fma(d, dq, gAcc[cc]);
+        }
+    }
+}
 #elif defined(WT_F32)
 // Row-major F32 (TEST-ONLY, #2166): the merged-weights LoRA oracle stores an adapted projection as F32 so the oracle carries W + scale A B exactly.
 // Never selected by the shipped loader (OlalaVulkanOptions.AllowF32Weights is a test switch; precision rule 1 forbids F32 weight storage in production).
@@ -166,7 +209,7 @@ void rowDot(uint row, uint K, uint lane, uint colBase, uint colLimit) {
     }
 }
 #else
-#error "define WT_Q8_0, WT_Q6_K, WT_BF16 or WT_F32"
+#error "define WT_Q8_0, WT_Q6_K, WT_BF16, WT_MXFP4 or WT_F32"
 #endif
 
 // Workgroup sum of one value per lane (subgroup add + shared pass); the result is valid in lane 0 only.

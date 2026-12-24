@@ -142,7 +142,12 @@ void main() {
         for (uint i = 0u; i < pc.topk; ++i) sum += sig[chosen[i]];
         for (uint i = 0u; i < pc.topk; ++i) {
             sel[t * pc.topk + i] = chosen[i];
+#ifdef NC_SUM_FLOOR
+            // nemochonk (#2493): llama.cpp clamps the selected-weight sum to the smallest normal F16 before dividing (NemoChonkConfig.WeightSumFloor).
+            selw[t * pc.topk + i] = fToAct(sig[chosen[i]] / max(sum, 6.103515625e-5) * pc.scale);
+#else
             selw[t * pc.topk + i] = fToAct(sig[chosen[i]] / (sum + 1e-20) * pc.scale);
+#endif
         }
     }
 }

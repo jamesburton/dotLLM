@@ -17,6 +17,9 @@ layout(push_constant) uniform PushConstants {
     uint ff;      // rows per expert
     uint K;       // latent width
     uint topk;
+#ifdef NC_RELU_CLAMP
+    uint noClamp; // TEST-ONLY mutant (#2493): 1 = plain relu^2 without the 16 tanh(x/16) soft clamp
+#endif
 } pc;
 
 uint gXRow;
@@ -38,6 +41,9 @@ void main() {
 #ifdef MOE_UP_PREACT
         // Runtime LoRA (#2166): an adapted up projection stores the PRE-activation; olala_lora_a (MODE 1, EPI 1) adds the delta and applies ReLU^2 to every row.
         yout[p * pc.ff + m] = fToAct(gTot[0]);
+#elif defined(NC_RELU_CLAMP)
+        float r = max(gTot[0], 0.0);
+        yout[p * pc.ff + m] = fToAct(pc.noClamp != 0u ? r * r : ncReluClampSq(gTot[0]));
 #else
         float r = max(gTot[0], 0.0);
         yout[p * pc.ff + m] = fToAct(r * r);

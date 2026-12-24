@@ -104,6 +104,6 @@ public sealed record NemoChonkConfig
     /// <param name="backend">Backend name shown to the user.</param>
     /// <returns>The message.</returns>
     public static string UnsupportedMessage(string backend)
-        => $"Architecture 'nemochonk' (Mistral 5 Nano) has no {backend} forward pass yet: only the CPU backend runs it (issue #2466). "
-         + "Run it with --device cpu; the Vulkan and CUDA hosts are later phases of epic #2464.";
+        => $"Architecture 'nemochonk' (Mistral 5 Nano) has no {backend} forward pass yet: the CPU (issue #2466) and Vulkan (issue #2493) backends run it. "
+         + "Run it with --device cpu or --device vulkan; the CUDA host is a later phase of epic #2464.";
 }
