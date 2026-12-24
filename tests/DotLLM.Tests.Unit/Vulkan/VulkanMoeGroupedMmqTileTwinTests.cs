@@ -128,7 +128,7 @@ public sealed class VulkanMoeGroupedMmqTileTwinTests
     }
 
     /// <summary>Bit identity when <paramref name="absBound"/> is 0, else an absolute rounding-level bound (see the class remarks).</summary>
-    private static void AssertTwin(float[] want, float[] got, string what, int m, double absBound)
+    internal static void AssertTwin(float[] want, float[] got, string what, int m, double absBound)
     {
         for (int i = 0; i < want.Length; i++)
         {
@@ -137,5 +137,34 @@ public sealed class VulkanMoeGroupedMmqTileTwinTests
                 : Math.Abs((double)want[i] - got[i]) <= absBound;
             Assert.True(ok, $"{what}: row {i / m} col {i % m}: want {want[i]:G9} got {got[i]:G9} (bound {absBound:E2}; 0 = bit-exact)");
         }
+    }
+}
+
+/// <summary>Device-free guard that the Intel tolerance of <see cref="VulkanMoeGroupedMmqTileTwinTests"/> still rejects real errors (#2488).</summary>
+public sealed class TileTwinToleranceTests
+{
+    private static float[] Ref() => Enumerable.Range(0, 64).Select(i => (i - 32) * 0.37f).ToArray();
+
+    [Fact]
+    public void BitExactMode_RejectsOneUlp()
+    {
+        var want = Ref(); var got = (float[])want.Clone();
+        got[5] = BitConverter.Int32BitsToSingle(BitConverter.SingleToInt32Bits(got[5]) + 1);
+        Assert.ThrowsAny<Exception>(() => VulkanMoeGroupedMmqTileTwinTests.AssertTwin(want, got, "x", 8, 0.0));
+    }
+
+    [Fact]
+    public void ToleranceMode_AcceptsRoundingNoise_RejectsDroppedOrWrongRow()
+    {
+        var want = Ref(); double bound = 2.0 * Math.Pow(2, -23) * Math.Sqrt(2048 / 32.0) * want.Max(Math.Abs);
+        var noisy = (float[])want.Clone();
+        for (int i = 0; i < noisy.Length; i++) noisy[i] += (float)(bound * 0.5 * (i % 2 == 0 ? 1 : -1));
+        VulkanMoeGroupedMmqTileTwinTests.AssertTwin(want, noisy, "x", 8, bound);
+
+        var dropped = (float[])want.Clone();
+        for (int c = 0; c < 8; c++) dropped[8 + c] = 0f;   // a whole dropped row
+        Assert.ThrowsAny<Exception>(() => VulkanMoeGroupedMmqTileTwinTests.AssertTwin(want, dropped, "x", 8, bound));
+        var dup = (float[])want.Clone(); dup[3] = want[11];
+        Assert.ThrowsAny<Exception>(() => VulkanMoeGroupedMmqTileTwinTests.AssertTwin(want, dup, "x", 8, bound));
     }
 }
