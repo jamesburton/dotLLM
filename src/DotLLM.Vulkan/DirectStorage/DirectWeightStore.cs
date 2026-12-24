@@ -771,9 +771,12 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     private (Heap Heap, VulkanDevice.Buffer Buffer, long Offset)? PlaceCommitted(long padded, out string why)
     {
         why = string.Empty;
+        // D3D12 places a committed buffer in 64 KiB pages; size the resource (and the Vulkan buffer the dedicated import binds) to whole pages
+        // so the imported allocation and the D3D12 resource agree on the size. The tensor buffer still reports the tensor's padded size.
+        long resourceBytes = AlignUp(padded, 64L << 10);
         if (_inflightBytes >= RetireWindowBytes) DrainAndRetire();
-        if (!AdmitAgainstBudget(padded, out why)) return null;
-        int hr = D3dNative.CreateCommittedBufferResource(_d3dDevice, (ulong)padded, D3dNative.HeapFlagShared, out nint resource);
+        if (!AdmitAgainstBudget(resourceBytes, out why)) return null;
+        int hr = D3dNative.CreateCommittedBufferResource(_d3dDevice, (ulong)resourceBytes, D3dNative.HeapFlagShared, out nint resource);
         if (hr < 0) { why = $"CreateCommittedResource(0x{hr:X8}; {Diagnose()})"; return null; }
         nint sharedHandle = 0;
         VulkanDevice.Buffer? buf = null;
@@ -781,7 +784,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         {
             hr = D3dNative.CreateSharedHandle(_d3dDevice, resource, out sharedHandle);
             if (hr < 0) { why = $"CreateSharedHandle(resource)(0x{hr:X8})"; return null; }
-            buf = _device.TryImportD3D12Resource(sharedHandle, padded, out why);
+            buf = _device.TryImportD3D12Resource(sharedHandle, resourceBytes, padded, out why);
             if (buf is null) return null;
             var heap = new Heap { Resource = resource, Slab = buf, Dedicated = true, Committed = true, Used = padded };
             Interlocked.Increment(ref s_liveD3dHeaps);   // counted like a heap: it is charged on the D3D12 side until released (#2044)

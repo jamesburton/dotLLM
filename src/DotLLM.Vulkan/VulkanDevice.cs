@@ -2360,9 +2360,10 @@ public sealed class VulkanDevice : IDisposable
     /// nothing else can be bound into the allocation, so the returned buffer is the tensor buffer itself, not a slab.
     /// </summary>
     /// <param name="sharedHandle">Win32 handle of the D3D12 resource. The caller keeps ownership and closes it after the import.</param>
-    /// <param name="bytes">Buffer size in bytes (at most the resource's width).</param>
+    /// <param name="resourceBytes">The resource's width in bytes; the Vulkan buffer bound to the dedicated allocation is this size.</param>
+    /// <param name="bytes">Logical buffer size reported by the returned buffer (at most <paramref name="resourceBytes"/>).</param>
     /// <param name="reason">Why the import was refused, when it returns null.</param>
-    internal unsafe Buffer? TryImportD3D12Resource(nint sharedHandle, long bytes, out string reason)
+    internal unsafe Buffer? TryImportD3D12Resource(nint sharedHandle, long resourceBytes, long bytes, out string reason)
     {
         reason = string.Empty;
         if (!HasExternalMemoryWin32) { reason = "no_external_memory_win32"; return null; }
@@ -2378,10 +2379,11 @@ public sealed class VulkanDevice : IDisposable
             {
                 sType = VkStructureType.BufferCreateInfo,
                 pNext = (nint)(&ext),
-                size = (ulong)bytes,
+                size = (ulong)resourceBytes,
                 usage = BufferUsage,
                 sharingMode = VkSharingMode.Exclusive,
             };
+            if (bytes > resourceBytes) { reason = "buffer_larger_than_resource"; return null; }
             int cr = VulkanApi.vkCreateBuffer(_device, bci, 0, out nint buffer);
             if (cr < 0) { reason = $"vkCreateBuffer({cr})"; return null; }
 
