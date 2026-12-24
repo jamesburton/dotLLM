@@ -15,6 +15,11 @@ namespace DotLLM.Tests.Unit.Models.NemoChonk;
 /// non-diagonal hyper-connection mixes, an indexer top_k of 8 (fires inside a 64-token chunk), FFN pre-activations large enough for the relu^2 clamp to bind,
 /// MXFP4 experts. Every mutant (<see cref="NemoChonkKernelMutant"/>, <see cref="NemoChonkModelMutant"/>) must push KL well past the clean figure.
 /// Skipped unless <c>~/.dotllm/test-cache/nemochonk-tiny/</c> holds the GGUF and <c>tiny-c64.kld</c> (or <c>DOTLLM_NEMOCHONK_TINY_DIR</c>).
+/// <para>Regenerate (llama.cpp bbc3aab CPU build; leave NEMOCHONK_TINY_TOPK / NEMOCHONK_TINY_EXPERTS unset):
+/// <c>python -I generate_nemochonk_tiny.py &lt;llama.cpp&gt; &lt;nemochonk-vocab-only.gguf&gt; nemochonk-tiny.gguf</c>;
+/// corpus = the first 6000 bytes of <c>wiki.test.lf.raw</c> as <c>tiny-corpus.txt</c>;
+/// <c>llama-perplexity -m nemochonk-tiny.gguf -f tiny-corpus.txt -c 64 --chunks 6 -b 64 -fa off -t 4 --kl-divergence-base tiny-c64.kld</c>;
+/// <c>python -I generate_nemochonk_greedy.py llama-completion.exe nemochonk-tiny.gguf greedy.json 24 4</c>.</para>
 /// </summary>
 public sealed class NemoChonkTinyOracleTests
 {
