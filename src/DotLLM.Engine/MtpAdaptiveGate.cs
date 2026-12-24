@@ -16,6 +16,8 @@ namespace DotLLM.Engine;
 /// when the request generated at least <see cref="MinSampleTokens"/> decode tokens.</para>
 /// <para>Opt-in (<c>mtpAdaptive</c> on <see cref="TextGenerator"/>): library callers that asked for MTP explicitly keep
 /// exactly that. <c>DOTLLM_MTP_ADAPTIVE=0</c> disables it process-wide.</para>
+/// <para><b>Greedy requests</b> (#2479) do not consult the gate: they take <see cref="PinnedShouldUseMtp"/>, a decision without the clock, so greedy text
+/// repeats run to run. Sampled requests use the gate. <c>DOTLLM_DETERMINISTIC=0</c> gives greedy requests the gate back.</para>
 /// </remarks>
 public sealed class MtpAdaptiveGate
 {
@@ -123,6 +125,16 @@ public sealed class MtpAdaptiveGate
     /// </summary>
     public static bool EnabledByEnvironment
         => Environment.GetEnvironmentVariable(DisableEnvVar) != "0" && !DotLLM.Core.Configuration.DeterministicMode.Enabled;
+
+    /// <summary>
+    /// The timing-free decision a greedy request takes in place of the gate (#2479): MTP at the fixed draft length when the model is at least
+    /// <see cref="MtpPriorMinModelBytes"/> resident (the gate's own size prior) and <paramref name="maxTokens"/> reaches <see cref="MinMaxTokens"/>; plain decode
+    /// otherwise. It keeps the gate's two clock-free guards (small models such as Tev1-4B lose 2x with MTP; short requests cannot amortise the absorb) and drops
+    /// everything measured, so the accept pattern, and with it the text, repeats run to run.
+    /// </summary>
+    /// <param name="modelBytes">Resident model size in bytes (<c>IModel.MtpGatePriorBytes</c>).</param>
+    /// <param name="maxTokens">The request's token budget.</param>
+    public static bool PinnedShouldUseMtp(long modelBytes, int maxTokens) => maxTokens >= MinMaxTokens && modelBytes >= MtpPriorMinModelBytes;
 
     /// <summary>EMA of decode ms per token for plain decode; 0 until sampled.</summary>
     public double PlainMsPerToken { get { lock (_lock) return _plainMsPerToken; } }

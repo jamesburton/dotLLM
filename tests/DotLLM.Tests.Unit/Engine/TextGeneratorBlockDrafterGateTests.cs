@@ -15,6 +15,9 @@ namespace DotLLM.Tests.Unit.Engine;
 /// </summary>
 public sealed class TextGeneratorBlockDrafterGateTests : IDisposable
 {
+    // #2479: greedy requests pin the MTP gate unless DOTLLM_DETERMINISTIC=0; these tests drive the adaptive gate with greedy requests, so they run as =0.
+    private readonly IDisposable _adaptiveGreedy = DeterministicMode.Override(false);
+
     private const int Vocab = 16;
     private const int MaxTokens = 200;
 
@@ -29,7 +32,11 @@ public sealed class TextGeneratorBlockDrafterGateTests : IDisposable
         _clock = EngineClock.Override(() => t_virtualTicks);
     }
 
-    public void Dispose() => _clock.Dispose();
+    public void Dispose()
+    {
+        _clock.Dispose();
+        _adaptiveGreedy.Dispose();
+    }
 
     [ThreadStatic] private static double t_heat;   // multiplies every virtual cost: a throttled machine runs everything slower, plain decode included
 
