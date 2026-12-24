@@ -172,6 +172,34 @@ internal static unsafe partial class D3dNative
         }
     }
 
+    /// <summary>D3D12_HEAP_PROPERTIES (20 bytes).</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct HeapProperties
+    {
+        public int Type;
+        public int CpuPageProperty;
+        public int MemoryPoolPreference;
+        public uint CreationNodeMask;
+        public uint VisibleNodeMask;
+    }
+
+    private const int DeviceCreateCommittedResource = 27;
+
+    /// <summary><c>ID3D12Device::CreateCommittedResource</c> for a plain buffer in a DEFAULT heap with <paramref name="heapFlags"/> (#2490).</summary>
+    internal static int CreateCommittedBufferResource(nint device, ulong bytes, int heapFlags, out nint resource)
+    {
+        var hp = new HeapProperties { Type = HeapTypeDefault };
+        var rd = new ResourceDesc { Dimension = 1, Width = bytes, Height = 1, DepthOrArraySize = 1, MipLevels = 1, SampleCount = 1, Layout = 1 };
+        nint r = 0;
+        fixed (Guid* iid = &IidD3D12Resource)
+        {
+            int hr = ((delegate* unmanaged[Stdcall]<nint, HeapProperties*, int, ResourceDesc*, int, nint, Guid*, nint*, int>)
+                ComVtbl.Slot(device, DeviceCreateCommittedResource))(device, &hp, heapFlags, &rd, 0, 0, iid, &r);
+            resource = r;
+            return hr;
+        }
+    }
+
     internal static int CreateSharedHandle(nint device, nint heap, out nint handle)
     {
         nint h = 0;

@@ -347,6 +347,7 @@ public sealed class VulkanDevice : IDisposable
     internal nint Queue => _queue;
     internal nint CommandPool => _commandPool;
     internal nint PhysicalDevice => _physicalDevice;
+    internal nint Instance => _instance;
 
     /// <summary>
     /// Nanoseconds per timestamp tick (<c>VkPhysicalDeviceLimits.timestampPeriod</c>).
