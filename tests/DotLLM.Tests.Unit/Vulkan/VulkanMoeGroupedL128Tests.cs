@@ -209,14 +209,15 @@ public sealed class VulkanMoeGroupedL128Tests
         device.Upload(new ReadOnlySpan<byte>(bank), bufW);
         device.Upload(x, bufX);
         device.Upload(MemoryMarshal.AsBytes<uint>(offsets), bufOff);
+        // The tile-list pipeline must outlive the submit (a `using` inside the branch below would destroy it before execution).
+        using var build = indirect ? MoeBuildTileListKernel.Create(device, spvDir) : null;
         using (var ctx = device.CreateSubmitContext())
         {
             ctx.Begin();
             quantRows.Record(ctx.CommandBuffer, bufX, bufXq, bufXds, rows, k);
             KernelSupport.ComputeToComputeBarrier(ctx.CommandBuffer);
-            if (indirect)
+            if (build is not null)
             {
-                using var build = MoeBuildTileListKernel.Create(device, spvDir);
                 int mTiles = (m + 63) / 64;
                 build.Record(ctx.CommandBuffer, bufOff, bufArgs, numExperts, mTiles, mTiles, tileRows: kernel.TileN);
                 KernelSupport.ComputeToIndirectAndComputeBarrier(ctx.CommandBuffer);
