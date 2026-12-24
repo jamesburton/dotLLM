@@ -3,7 +3,7 @@ using DotLLM.Vulkan.Interop;
 namespace DotLLM.Vulkan.Kernels;
 
 /// <summary>
-/// Grouped MoE expert projection over packed Q4_K / Q5_K / IQ4_XS expert banks using dp4a integer dot products on Q8_1-quantized
+/// Grouped MoE expert projection over packed Q4_K / Q5_K / Q6_K / IQ4_XS expert banks using dp4a integer dot products on Q8_1-quantized
 /// activations (issue #986). Two tile variants: 64×64 (best when avg rows/expert ≥ ~48, i.e. seqLen &gt; 1024) and 64×32
 /// (better at moderate prompt lengths where most experts get &lt; 32 routed rows). When both SPIR-V variants are present,
 /// <see cref="SelectRowTile"/> picks at dispatch time based on sequence length.
@@ -81,10 +81,13 @@ public sealed class MoeGroupedMatmulKQuantMmqKernel : IDisposable
         (MoeGroupedKQuant.Q5_K, _)  => "moe_grouped_matmul_q5_k_mmq.spv",
         (MoeGroupedKQuant.Iq4Xs, 32) => "moe_grouped_matmul_iq4_xs_mmq_n32.spv",
         (MoeGroupedKQuant.Iq4Xs, _)  => "moe_grouped_matmul_iq4_xs_mmq.spv",
-        _ => throw new ArgumentOutOfRangeException(nameof(q), q, "Only Q4_K, Q5_K and IQ4_XS have MMQ grouped kernels."),
+        // #2467: Q6_K (byte-addressed rows: 210-byte blocks make rowBytes / 4 truncate when K / 256 is odd). 32-row tile only.
+        (MoeGroupedKQuant.Q6_K, 32)  => "moe_grouped_matmul_q6_k_mmq_n32.spv",
+        (MoeGroupedKQuant.Q6_K, _)   => "moe_grouped_matmul_q6_k_mmq.spv",
+        _ => throw new ArgumentOutOfRangeException(nameof(q), q, "Only Q4_K, Q5_K, Q6_K and IQ4_XS have MMQ grouped kernels."),
     };
 
-    private static int BlockBytesOf(MoeGroupedKQuant q) => q switch { MoeGroupedKQuant.Q4_K => 144, MoeGroupedKQuant.Q5_K => 176, MoeGroupedKQuant.Iq4Xs => 136, _ => throw new ArgumentOutOfRangeException(nameof(q)) };
+    private static int BlockBytesOf(MoeGroupedKQuant q) => q switch { MoeGroupedKQuant.Q4_K => 144, MoeGroupedKQuant.Q5_K => 176, MoeGroupedKQuant.Iq4Xs => 136, MoeGroupedKQuant.Q6_K => 210, _ => throw new ArgumentOutOfRangeException(nameof(q)) };
 
     private static Variant? TryCreateVariant(VulkanDevice device, string spvDir, MoeGroupedKQuant q, int tileN)
     {
