@@ -112,6 +112,13 @@ public static unsafe class GgufLoraAdapterLoader
     /// Olala (#1984, <see cref="OlalaLoraSites"/>): the runtime site names ARE the GGUF tensor names (<c>ssm_in</c>, <c>attn_q</c>, <c>ffn_gate_inp</c>, ...), so the mapping is the identity for every dense site.
     /// A routed-expert adapter has no GGUF spelling here (the experts are a fused 3-D tensor, <c>ffn_up_exps</c>, and the runtime sites are per expert, <c>ffn_up_exps.{j}</c>): the fused tensor is reported as unsupported.
     /// </summary>
+    /// <summary>
+    /// Mistral 5 Nano (<c>nemochonk</c>, #2477, <see cref="NemoChonkLoraSites"/>): the runtime site names ARE the GGUF tensor names, so the mapping is the identity for every
+    /// dense site (including the dotted <c>indexer.*</c> ones). The routed experts have no GGUF-adapter spelling (fused 3-D bank) and arrive through PEFT or in-memory adapters.
+    /// </summary>
+    internal static string? MapSiteNemoChonk(string site)
+        => NemoChonkLoraSites.DenseSites.Contains(site) ? site : null;
+
     internal static string? MapSiteOlala(string site)
         => site.IndexOf('.', StringComparison.Ordinal) < 0 && OlalaLoraSites.Classify(site) != OlalaLoraSites.SiteKind.None ? site : null;
 
@@ -207,6 +214,7 @@ public static unsafe class GgufLoraAdapterLoader
             string? proj = site == "attn_qkv" && baseConfig is { Architecture: DotLLM.Core.Configuration.Architecture.NomicBert or DotLLM.Core.Configuration.Architecture.NomicBertMoe } ? FusedQkvKey
                 : baseConfig?.Mamba3Config is not null && site == "ssm_in" ? "in_proj"   // #2164: Mamba-3's fused in_proj under llama.cpp's mamba naming
                 : baseConfig?.Olala is not null ? MapSiteOlala(site)
+                : baseConfig?.NemoChonk is not null || (baseConfig is null && adapterArch == "nemochonk") ? MapSiteNemoChonk(site)
                 : nemotronH ? MapSiteNemotronH(site) : MapSite(site, adapterArch);
             if (proj is null) { unsupported.Add(n); continue; }
             var key = (layer, proj);

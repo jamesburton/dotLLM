@@ -93,7 +93,8 @@ internal sealed unsafe class DoraScaleCache : IDisposable
     public static bool RowDecodable(QuantizationType qt) => qt is
         QuantizationType.F32 or QuantizationType.F16 or QuantizationType.BF16 or QuantizationType.Q8_0 or QuantizationType.Q4_0 or QuantizationType.Q4_1
         or QuantizationType.Q5_0 or QuantizationType.Q5_1 or QuantizationType.Q2_K or QuantizationType.Q3_K or QuantizationType.Q4_K or QuantizationType.Q5_K
-        or QuantizationType.Q6_K or QuantizationType.IQ4_NL or QuantizationType.IQ4_XS;
+        or QuantizationType.Q6_K or QuantizationType.IQ4_NL or QuantizationType.IQ4_XS
+        or QuantizationType.MXFP4;   // #2477: nemochonk's routed experts (Dequantize.ToFloat32 decodes MXFP4 rows)
 
     /// <summary>
     /// Admission: checks every magnitude site of <paramref name="adapter"/> resolves to a row-decodable base of the adapter's shape, then builds (once per adapter and

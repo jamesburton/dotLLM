@@ -1,0 +1,251 @@
+using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
+using DotLLM.Core.Models;
+using DotLLM.Models.Architectures;
+using DotLLM.Models.Gguf;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace DotLLM.Tests.Unit.Models.NemoChonk;
+
+/// <summary>
+/// Runtime LoRA / DoRA on the CPU nemochonk host (#2477) against the merged-weights oracle (<see cref="NemoChonkLoraFixture"/>): the same F32 fixture with every delta folded
+/// into the weights must give the same logits as the runtime adapter. Each site group alone (so a dropped site cannot hide behind another), every site together through
+/// prefill, internal prefill slicing and token-by-token decode, the embedding and LM head, DoRA on every site, then the mutants (CLAUDE.md "Prove the Test Can Fail"),
+/// the state-ownership guard and the refusals.
+/// </summary>
+public sealed unsafe class NemoChonkLoraTests : IDisposable
+{
+    /// <summary>
+    /// Runtime vs merged tolerance on logits. Both sides are F32 GEMMs with different rounding (delta added after the base GEMM vs folded into the weight), and the
+    /// attention layers store K, V and the indexer keys F16, which digitises that ULP-level drift: measured 2e-6 .. 3e-5 on most groups, up to 2.9e-4 (attn_q) and
+    /// 5.7e-4 (ssm_alpha) at amplitude 0.3, and the same order (1e-5 .. 1e-4) for an adapter whose whole effect is ULP-sized (amplitude 3e-4), i.e. a floor, not a
+    /// systematic error. A dropped or misplaced delta moves logits by 0.77 .. 5 on this fixture (see the mutant test).
+    /// </summary>
+    private const float Tol = 1e-3f;
+
+    private readonly ITestOutputHelper _out;
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "dotllm-nemochonk-lora-" + Guid.NewGuid().ToString("N"));
+
+    public NemoChonkLoraTests(ITestOutputHelper output)
+    {
+        _out = output;
+        Directory.CreateDirectory(_dir);
+    }
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+
+    private (GgufFile File, NemoChonkTransformerModel Model) Load(string name, ILoraAdapter? merge = null)
+    {
+        string path = Path.Combine(_dir, name + ".gguf");
+        if (!File.Exists(path)) NemoChonkLoraFixture.WriteGguf(path, merge);
+        var file = GgufFile.Open(path);
+        var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
+        return (file, NemoChonkTransformerModel.LoadFromGguf(file, cfg, ThreadingConfig.SingleThreaded));
+    }
+
+    private static float[] Prefill(NemoChonkTransformerModel model, ILoraAdapter? adapter, int[]? ids = null)
+    {
+        ids ??= NemoChonkLoraFixture.Prompt;
+        model.ResetSequenceState();
+        using var t = model.Forward(ids, Enumerable.Range(0, ids.Length).ToArray(), -1, null, adapter);
+        return new ReadOnlySpan<float>((void*)t.DataPointer, ids.Length * model.Config.VocabSize).ToArray();
+    }
+
+    private static float[] Decode(NemoChonkTransformerModel model, ILoraAdapter? adapter)
+    {
+        var ids = NemoChonkLoraFixture.Prompt;
+        int V = model.Config.VocabSize;
+        var all = new float[ids.Length * V];
+        model.ResetSequenceState();
+        for (int p = 0; p < ids.Length; p++)
+        {
+            using var t = model.Forward(ids.AsSpan(p, 1), [p], -1, null, adapter, null, lastTokenLogitsOnly: true);
+            new ReadOnlySpan<float>((void*)t.DataPointer, V).CopyTo(all.AsSpan(p * V));
+        }
+        return all;
+    }
+
+    private static float MaxAbsDiff(float[] a, float[] b)
+    {
+        float m = 0; for (int i = 0; i < a.Length; i++) m = Math.Max(m, Math.Abs(a[i] - b[i]));
+        return m;
+    }
+
+    /// <summary>Runtime (adapter on the base fixture) vs merged oracle: the max |dlogit| of prefill.</summary>
+    private float RuntimeVsMerged(string name, LoraAdapter adapter, Action<NemoChonkTransformerModel>? arrange = null)
+    {
+        var (bf, baseModel) = Load("base");
+        var (mf, merged) = Load("merged-" + name, adapter);
+        using (bf) using (baseModel) using (mf) using (merged)
+        {
+            arrange?.Invoke(baseModel);
+            float d = MaxAbsDiff(Prefill(baseModel, adapter), Prefill(merged, null));
+            float effect = MaxAbsDiff(Prefill(baseModel, null), Prefill(merged, null));
+            _out.WriteLine($"{name}: runtime vs merged {d:E2}; adapter effect (base vs merged) {effect:E2}");
+            Assert.True(effect > 50 * Tol, $"{name}: the adapter barely moves the logits ({effect:E2}); the comparison could not fail");
+            return d;
+        }
+    }
+
+    public static TheoryData<string> Groups()
+    {
+        var d = new TheoryData<string>();
+        foreach (var g in NemoChonkLoraFixture.Groups) d.Add(g);
+        return d;
+    }
+
+    [Theory]
+    [MemberData(nameof(Groups))]
+    public void SiteGroup_Alone_MatchesMergedOracle(string group)
+    {
+        using var ad = NemoChonkLoraFixture.Adapter("g-" + group, NemoChonkLoraFixture.Group(group));
+        float d = RuntimeVsMerged("g-" + group.Replace("*", "all"), ad);
+        Assert.True(d < Tol, $"{group}: runtime vs merged {d:E2}");
+    }
+
+    [Fact]
+    public void ModelSites_EmbeddingAndHead_MatchMergedOracle()
+    {
+        foreach (var site in new[] { LoraAdapter.EmbedTokensSite, LoraAdapter.LmHeadSite })
+        {
+            using var ad = NemoChonkLoraFixture.Adapter("m-" + site, [(LoraAdapter.ModelLayerIndex, site)]);
+            float d = RuntimeVsMerged("m-" + site, ad);
+            Assert.True(d < Tol, $"{site}: runtime vs merged {d:E2}");
+        }
+    }
+
+    /// <summary>Every site at once: prefill, prefill through 2-token internal slices, and token-by-token decode all equal the merged model's prefill.</summary>
+    [Fact]
+    public void AllSites_PrefillSlicedAndDecode_MatchMergedOracle()
+    {
+        var sites = NemoChonkLoraFixture.AllSites().Append((LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite)).Append((LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite)).ToList();
+        using var ad = NemoChonkLoraFixture.Adapter("all", sites);
+        var (bf, baseModel) = Load("base");
+        var (mf, merged) = Load("merged-all", ad);
+        using (bf) using (baseModel) using (mf) using (merged)
+        {
+            var want = Prefill(merged, null);
+            float dPrefill = MaxAbsDiff(Prefill(baseModel, ad), want);
+            float dDecode = MaxAbsDiff(Decode(baseModel, ad), Decode(merged, null));
+            baseModel.PrefillSliceTokens = 2;
+            float dSliced;
+            try { dSliced = MaxAbsDiff(Prefill(baseModel, ad), want); }
+            finally { baseModel.PrefillSliceTokens = 512; }
+            float effect = MaxAbsDiff(Prefill(baseModel, null), want);
+            _out.WriteLine($"{sites.Count} sites: prefill {dPrefill:E2}, 2-token slices {dSliced:E2}, decode {dDecode:E2}; adapter effect {effect:E2}");
+            Assert.True(effect > 50 * Tol);
+            Assert.True(dPrefill < Tol && dSliced < Tol && dDecode < Tol, $"prefill {dPrefill:E2}, sliced {dSliced:E2}, decode {dDecode:E2}");
+        }
+    }
+
+    /// <summary>DoRA on every site, including the routed experts, the router and both model sites: <c>y = g (base + delta)</c> with <c>g</c> stored F16.</summary>
+    [Fact]
+    public void Dora_AllSites_MatchesMergedOracle()
+    {
+        var sites = NemoChonkLoraFixture.AllSites().Append((LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite)).Append((LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite)).ToList();
+        using var ad = NemoChonkLoraFixture.Adapter("dora", sites, dora: true);
+        Assert.True(ad.HasDora);
+        float d = RuntimeVsMerged("dora", ad);
+        Assert.True(d < 5 * Tol, $"DoRA runtime vs merged {d:E2}");
+    }
+
+    public static TheoryData<string> Mutants() => new()
+    {
+        "SkipSite:attn_k", "SkipSite:ssm_beta", "SkipSite:indexer.attn_k", "SkipSite:ffn_gate_inp", "SkipSite:ffn_down_exps.*", "SkipSite:" + LoraAdapter.EmbedTokensSite,
+        "WrongLayer", "ExpertDeltaUnweighted", "UpDeltaAfterActivation", "RouterDeltaAfterSigmoid", "DoraDeltaOnly",
+    };
+
+    /// <summary>Each deliberately wrong application must fail the merged-oracle gate by a wide margin.</summary>
+    [Theory]
+    [MemberData(nameof(Mutants))]
+    public void Mutant_FailsTheMergedOracle(string mutant)
+    {
+        string[] parts = mutant.Split(':');
+        var kind = Enum.Parse<NemoChonkLoraMutant>(parts[0]);
+        var sites = NemoChonkLoraFixture.AllSites().Append((LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite)).Append((LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite)).ToList();
+        bool dora = kind == NemoChonkLoraMutant.DoraDeltaOnly;
+        using var ad = NemoChonkLoraFixture.Adapter(dora ? "dora" : "all", sites, dora: dora);
+        float d = RuntimeVsMerged(dora ? "dora" : "all", ad, m => { m.LoraMutant = kind; m.LoraMutantSite = parts.Length > 1 ? parts[1] : null; });
+        _out.WriteLine($"{mutant}: {d:E2}");
+        Assert.True(d > 20 * Tol, $"{mutant} survived: runtime vs merged {d:E2}");
+    }
+
+    /// <summary>A sequence advanced under one adapter is never continued by another (or by the base model) until it restarts at position 0.</summary>
+    [Fact]
+    public void State_BoundToItsAdapter_RefusesAnotherUntilReset()
+    {
+        using var a = NemoChonkLoraFixture.Adapter("a", NemoChonkLoraFixture.Group("attn_q"));
+        using var b = NemoChonkLoraFixture.Adapter("b", NemoChonkLoraFixture.Group("attn_q"), seed: 12);
+        var (f, model) = Load("base");
+        using (f) using (model)
+        {
+            var ids = NemoChonkLoraFixture.Prompt;
+            model.ResetSequenceState();
+            model.Forward(ids.AsSpan(0, 4), [0, 1, 2, 3], -1, null, a).Dispose();
+            Assert.ThrowsAny<Exception>(() => model.Forward(ids.AsSpan(4, 1), [4], -1, null, b).Dispose());
+            Assert.ThrowsAny<Exception>(() => model.Forward(ids.AsSpan(4, 1), [4], -1, null, (ILoraAdapter?)null).Dispose());
+            model.Forward(ids.AsSpan(4, 1), [4], -1, null, a).Dispose();   // the owner continues
+            model.Forward(ids.AsSpan(0, 2), [0, 1], -1, null, b).Dispose();   // a restart at position 0 rebinds
+        }
+    }
+
+    [Fact]
+    public void ZeroScaleAdapter_IsTheBaseModel()
+    {
+        using var ad = NemoChonkLoraFixture.Adapter("zero", NemoChonkLoraFixture.AllSites(), alpha: 0f);
+        var (f, model) = Load("base");
+        using (f) using (model)
+            Assert.Equal(0f, MaxAbsDiff(Prefill(model, ad), Prefill(model, null)));
+    }
+
+    [Theory]
+    [InlineData(0, "attn_norm")]            // a norm gain
+    [InlineData(0, "hc_attn_mix")]          // a hyper-connection constant
+    [InlineData(0, "ssm_conv1d")]           // the conv kernel
+    [InlineData(1, "attn_gate")]            // SSM-only site on an attention layer
+    [InlineData(0, "indexer.proj")]         // attention-only site on an SSM layer
+    [InlineData(1, "ffn_up")]               // dense site on a MoE layer
+    [InlineData(0, "ffn_gate_inp")]         // MoE site on a dense layer
+    [InlineData(1, "ffn_up_exps.5")]        // expert index out of range
+    [InlineData(6, "attn_q")]               // past the trunk
+    public void BadTarget_IsRefusedByName(int layer, string proj)
+    {
+        using var ad = new LoraAdapter("bad", NemoChonkLoraFixture.Rank, NemoChonkLoraFixture.Alpha, ["x"]);
+        ad.AddLayerWeights(layer, proj, new LoraLayerWeights(LoraAdapter.AllocAligned(4 * NemoChonkLoraFixture.Rank), LoraAdapter.AllocAligned(NemoChonkLoraFixture.Rank * NemoChonkLoraFixture.Hidden), NemoChonkLoraFixture.Hidden, 4));
+        var (f, model) = Load("base");
+        using (f) using (model)
+        {
+            var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(ad));
+            Assert.Contains(proj.Split('.')[0], ex.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void WrongFactorShape_IsRefused()
+    {
+        using var ad = new LoraAdapter("shape", NemoChonkLoraFixture.Rank, NemoChonkLoraFixture.Alpha, ["x"]);
+        ad.AddLayerWeights(0, "attn_q", new LoraLayerWeights(LoraAdapter.AllocAligned(7 * NemoChonkLoraFixture.Rank), LoraAdapter.AllocAligned(NemoChonkLoraFixture.Rank * NemoChonkLoraFixture.Hidden), NemoChonkLoraFixture.Hidden, 7));
+        var (f, model) = Load("base");
+        using (f) using (model)
+            Assert.Contains("differs from the base projection", Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(ad)).Message);
+    }
+
+    [Fact]
+    public void Host_DeclaresLoraAndDora_AndSitesMatchTheContract()
+    {
+        var (f, model) = Load("base");
+        using (f) using (model)
+        {
+            IModel m = model;
+            Assert.True(m.SupportsRuntimeLora);
+            Assert.True(m.SupportsDoraLora);
+            foreach (var (l, s) in NemoChonkLoraFixture.AllSites())
+                Assert.Equal(NemoChonkLoraFixture.Dims(l, s), NemoChonkLoraSites.SiteShape(model.Config, l, s));
+        }
+    }
+}
+
