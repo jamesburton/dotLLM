@@ -21,7 +21,7 @@ public sealed unsafe class NemoChonkLoraTests : IDisposable
     /// Runtime vs merged tolerance on logits. Both sides are F32 GEMMs with different rounding (delta added after the base GEMM vs folded into the weight), and the
     /// attention layers store K, V and the indexer keys F16, which digitises that ULP-level drift: measured 2e-6 .. 3e-5 on most groups, up to 2.9e-4 (attn_q) and
     /// 5.7e-4 (ssm_alpha) at amplitude 0.3, and the same order (1e-5 .. 1e-4) for an adapter whose whole effect is ULP-sized (amplitude 3e-4), i.e. a floor, not a
-    /// systematic error. A dropped or misplaced delta moves logits by 0.77 .. 5 on this fixture (see the mutant test).
+    /// systematic error. A dropped or misplaced delta moves logits by 0.86 .. 5.3 on this fixture (see the mutant test).
     /// </summary>
     private const float Tol = 5e-3f;   // ~9x the worst measured floor (CI runners differ in SIMD tier); the weakest mutant (0.86) is still > 150x
 
