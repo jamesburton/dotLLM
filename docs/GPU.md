@@ -390,8 +390,8 @@ loader logs a warning and uses the 8-per-lane kernel instead. See #2468 for the 
 ### Q4_K dp4a prefill GEMM on Intel: the l128 form is the default (#2480)
 
 On Intel Vulkan devices the dp4a Q4_K prefill GEMM is `matmul_q4_k_mmq_l128.spv`: llama.cpp's `mul_mmq` layout (128 threads x 32 outputs,
-nibbles kept packed in shared memory, one fp16x2 scale pair per 32-element block, 4 blocks per barrier pair) with rolled loops and the #545
-two-level accumulation. AMD and NVIDIA keep `matmul_q4_k_mmq.spv` (256 threads x 16 outputs). `DOTLLM_VULKAN_Q4K_MMQ_L128=1|0` overrides in both
+nibbles kept packed in shared memory, one fp16x2 weight-scale pair and one f32 activation pair per 32-element block, 4 blocks per barrier
+pair) with rolled loops and the #545 two-level accumulation. AMD and NVIDIA keep `matmul_q4_k_mmq.spv` (256 threads x 16 outputs). `DOTLLM_VULKAN_Q4K_MMQ_L128=1|0` overrides in both
 directions; `DOTLLM_VULKAN_Q4K_MMQ_SHADER=<name>` forces any shader with the same bindings (bench arms, mutants). The load log names the choice:
 `[vulkan] Q4_K dp4a prefill GEMM: ...`.
 
@@ -408,6 +408,9 @@ per arm; the Intel compiler builds every arm at SIMD8):
 - **Compile form: can erase the layout's win.** The same layout with `[[unroll]]` on literal bounds is fully unrolled by spirv-opt, spills ~10 KB and
   runs 0.6x of shipping (`matmul_q4_k_mmq_l128_unrolled`, kept as the red arm). Pinning a subgroup size (8/16/32) compiles at SIMD32 and spills
   18-54 KB (0.3x).
+- **Activation scales stay f32** (review follow-up): staging `(d_x, s_x)` as fp16 like llama.cpp's `block_q8_1` measured the same
+  speed but overflows on block sums > 65504 and loses precision for small activations (docs/PRECISION.md, E13 storage map). That form is
+  kept as the probe arm `matmul_q4_k_mmq_l128_f16b`.
 Set `DOTLLM_VULKAN_CAPTURE_PIPELINE_STATS=1` to read the driver's statistics for any pipeline.
 
 ### Vulkan MoE-hybrid prefill on a device without cooperative matrix (#2465)
