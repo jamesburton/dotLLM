@@ -303,6 +303,55 @@ public sealed unsafe class NemoChonkLoraTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// An adapter GGUF in llama.cpp's names (<c>blk.N.&lt;site&gt;.weight.lora_{a,b}</c>, experts as the stacked <c>ffn_{up,down}_exps</c> pairs <c>convert_lora_to_gguf.py</c>
+    /// writes, the head as <c>output</c>) loads to the same per-expert sites and gives the same logits as the programmatic adapter.
+    /// </summary>
+    [Fact]
+    public void GgufAdapter_LlamaCppNames_IncludingStackedExperts_MatchTheProgrammaticAdapter()
+    {
+        using var ad = NemoChonkLoraFixture.Adapter("prog", NemoChonkLoraFixture.AllSites().Append((LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite)));
+        const int r = NemoChonkLoraFixture.Rank;
+        var w = new GgufWriter();
+        w.AddString("general.architecture", "nemochonk");
+        w.AddString("general.type", "adapter");
+        w.AddString("adapter.type", "lora");
+        w.AddFloat32("adapter.lora.alpha", NemoChonkLoraFixture.Alpha);
+        static byte[] Bytes(nint h, int n) => new ReadOnlySpan<byte>((void*)h, n * 4).ToArray();
+        var stacked = new Dictionary<string, (List<byte[]> B, List<byte[]> A, int In, int Out)>();
+        foreach (var (l, site, _, lw) in ad.EnumerateWeights()!)
+        {
+            if (NemoChonkLoraSites.TryParseExpertSite(site, out _, out bool up))
+            {
+                string key = $"blk.{l}.{(up ? "ffn_up_exps" : "ffn_down_exps")}.weight";
+                if (!stacked.TryGetValue(key, out var st)) stacked[key] = st = ([], [], lw.InputDim, lw.OutputDim);
+                st.B.Add(Bytes(lw.BHandle, r * lw.InputDim)); st.A.Add(Bytes(lw.AHandle, lw.OutputDim * r));
+                continue;
+            }
+            string name = l == LoraAdapter.ModelLayerIndex ? "output.weight" : $"blk.{l}.{site}.weight";
+            w.AddTensor(name + ".lora_a", [lw.InputDim, r], (uint)QuantizationType.F32, Bytes(lw.BHandle, r * lw.InputDim));
+            w.AddTensor(name + ".lora_b", [r, lw.OutputDim], (uint)QuantizationType.F32, Bytes(lw.AHandle, lw.OutputDim * r));
+        }
+        foreach (var (name, st) in stacked)   // experts were enumerated in index order: slab j is expert j
+        {
+            w.AddTensor(name + ".lora_a", [st.In, r, st.B.Count], (uint)QuantizationType.F32, st.B.SelectMany(b => b).ToArray());
+            w.AddTensor(name + ".lora_b", [r, st.Out, st.A.Count], (uint)QuantizationType.F32, st.A.SelectMany(b => b).ToArray());
+        }
+        string path = Path.Combine(_dir, "adapter.gguf");
+        File.WriteAllBytes(path, w.Build());
+        var (f, model) = Load("base");
+        using (f) using (model)
+        {
+            using var gguf = GgufLoraAdapterLoader.Load("gguf", path, model.Config, narrowF32ToF16: false);
+            var want = ad.EnumerateWeights()!.Select(e => (e.Layer, e.Proj)).OrderBy(x => x.Layer).ThenBy(x => x.Proj, StringComparer.Ordinal);
+            var got = gguf.EnumerateWeights()!.Select(e => (e.Layer, e.Proj)).OrderBy(x => x.Layer).ThenBy(x => x.Proj, StringComparer.Ordinal);
+            Assert.Equal(want, got);
+            float d = MaxAbsDiff(Prefill(model, gguf), Prefill(model, ad));
+            _out.WriteLine($"GGUF adapter vs programmatic: {d:E2}");
+            Assert.True(d < 1e-5f, $"GGUF adapter vs programmatic {d:E2}");
+        }
+    }
+
     /// <summary>A mixer module on an FFN checkpoint layer (an adapter trained on another layer pattern) is refused by name, not silently mapped to a neighbouring block.</summary>
     [Fact]
     public void Peft_WrongHalfOfBlock_IsRefused()

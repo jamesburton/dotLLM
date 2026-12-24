@@ -114,10 +114,28 @@ public static unsafe class GgufLoraAdapterLoader
     /// </summary>
     /// <summary>
     /// Mistral 5 Nano (<c>nemochonk</c>, #2477, <see cref="NemoChonkLoraSites"/>): the runtime site names ARE the GGUF tensor names, so the mapping is the identity for every
-    /// dense site (including the dotted <c>indexer.*</c> ones). The routed experts have no GGUF-adapter spelling (fused 3-D bank) and arrive through PEFT or in-memory adapters.
+    /// dense site (including the dotted <c>indexer.*</c> ones). The routed experts come as llama.cpp's stacked <c>ffn_up_exps</c> / <c>ffn_down_exps</c> pairs
+    /// (<c>convert_lora_to_gguf.py</c> stacks the per-expert factors) and are expanded into the per-expert sites <c>ffn_up_exps.{j}</c> / <c>ffn_down_exps.{j}</c>.
     /// </summary>
-    internal static string? MapSiteNemoChonk(string site)
-        => NemoChonkLoraSites.DenseSites.Contains(site) ? site : null;
+    internal static string? MapSiteNemoChonk(string site) => site switch
+    {
+        "ffn_up_exps" => StackedExperts + "up_proj",
+        "ffn_down_exps" => StackedExperts + "down_proj",
+        _ => NemoChonkLoraSites.DenseSites.Contains(site) ? site : null,
+    };
+
+    /// <summary>The per-expert site of expert <paramref name="e"/> of a stacked key (<c>mlp.experts.{e}.{kind}</c>; nemochonk names its expert sites after the GGUF bank).</summary>
+    private static string ExpertSite(string stackedKey, int e, bool nemoChonk)
+    {
+        string kind = stackedKey[StackedExperts.Length..];
+        if (!nemoChonk) return $"mlp.experts.{e}.{kind}";
+        return kind switch
+        {
+            "up_proj" => NemoChonkLoraSites.ExpertUpPrefix + e.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "down_proj" => NemoChonkLoraSites.ExpertDownPrefix + e.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            _ => throw new NotSupportedException($"nemochonk has no '{kind}' expert projection (its experts are up -> clamped ReLU^2 -> down)."),
+        };
+    }
 
     internal static string? MapSiteOlala(string site)
         => site.IndexOf('.', StringComparison.Ordinal) < 0 && OlalaLoraSites.Classify(site) != OlalaLoraSites.SiteKind.None ? site : null;
@@ -180,6 +198,7 @@ public static unsafe class GgufLoraAdapterLoader
         if (baseConfig is not null)
             adapterArch = baseConfig.Architecture == DotLLM.Core.Configuration.Architecture.Inkling2 ? "inkling2" : adapterArch is "inkling2" or "inkling2_loop" ? "" : adapterArch;
         bool nemotronH = baseConfig?.Architecture is DotLLM.Core.Configuration.Architecture.NemotronH or DotLLM.Core.Configuration.Architecture.NemotronHMoe || adapterArch is "nemotron_h" or "nemotron_h_moe";   // #2143: ssm_in / ssm_out are the Mamba2 projections here
+        bool nemoChonk = baseConfig?.NemoChonk is not null || (baseConfig is null && adapterArch == "nemochonk");   // #2477
         var pairs = new Dictionary<(int Layer, string Proj), (GgufTensorDescriptor A, GgufTensorDescriptor? B)>();
         GgufTensorDescriptor? embdA = null, embdB = null;   // token_embd: lora_a is TRANSPOSED by the converter ([vocab, rank] row-major), see below
         var visionPairs = new Dictionary<(int Index, string Site), (GgufTensorDescriptor A, GgufTensorDescriptor? B)>();
@@ -214,7 +233,7 @@ public static unsafe class GgufLoraAdapterLoader
             string? proj = site == "attn_qkv" && baseConfig is { Architecture: DotLLM.Core.Configuration.Architecture.NomicBert or DotLLM.Core.Configuration.Architecture.NomicBertMoe } ? FusedQkvKey
                 : baseConfig?.Mamba3Config is not null && site == "ssm_in" ? "in_proj"   // #2164: Mamba-3's fused in_proj under llama.cpp's mamba naming
                 : baseConfig?.Olala is not null ? MapSiteOlala(site)
-                : baseConfig?.NemoChonk is not null || (baseConfig is null && adapterArch == "nemochonk") ? MapSiteNemoChonk(site)
+                : nemoChonk ? MapSiteNemoChonk(site)
                 : nemotronH ? MapSiteNemotronH(site) : MapSite(site, adapterArch);
             if (proj is null) { unsupported.Add(n); continue; }
             var key = (layer, proj);
@@ -274,7 +293,7 @@ public static unsafe class GgufLoraAdapterLoader
         float adapterAlpha = unitScale ? rank : alpha;   // adapter-level Alpha / Rank: the scale of the largest-rank sites
         alpha = adapterAlpha;
 
-        var targets = pairs.Keys.SelectMany(k => k.Proj == FusedQkvKey ? new[] { "q_proj", "k_proj", "v_proj" } : new[] { k.Proj.StartsWith(StackedExperts, StringComparison.Ordinal) ? "mlp.experts." + k.Proj[StackedExperts.Length..] : k.Proj }).Concat(embdA is null ? [] : [LoraAdapter.EmbedTokensSite]).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
+        var targets = pairs.Keys.SelectMany(k => k.Proj == FusedQkvKey ? new[] { "q_proj", "k_proj", "v_proj" } : new[] { k.Proj.StartsWith(StackedExperts, StringComparison.Ordinal) ? (nemoChonk ? (k.Proj.EndsWith("up_proj", StringComparison.Ordinal) ? "ffn_up_exps" : "ffn_down_exps") : "mlp.experts." + k.Proj[StackedExperts.Length..]) : k.Proj }).Concat(embdA is null ? [] : [LoraAdapter.EmbedTokensSite]).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToArray();
         var adapter = new LoraAdapter(name, rank, alpha, targets);
         try
         {
@@ -303,7 +322,7 @@ public static unsafe class GgufLoraAdapterLoader
                 float siteScale = ownRank ? (unitScale ? 1f : alpha0 / siteRank) : float.NaN;
                 for (int e = 0; e < count; e++)
                 {
-                    string proj = stacked ? $"mlp.experts.{e}.{key.Proj[StackedExperts.Length..]}" : key.Proj;
+                    string proj = stacked ? ExpertSite(key.Proj, e, nemoChonk) : key.Proj;
                     long aBytes = aElemsOne * esz;      // dotLLM B [rank, in]
                     long bBytes = bElemsOne * esz;      // dotLLM A [out, rank]
                     nint bH = (nint)NativeMemory.AlignedAlloc((nuint)aBytes, 64);
