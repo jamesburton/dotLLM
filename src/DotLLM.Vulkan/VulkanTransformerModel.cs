@@ -2901,6 +2901,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             // weight-format path, so a missing Q4_K SPV must not disable Q8_0
             // MMVQ (and vice versa).
             matmulQ4KMmvq = UseQ4KMmvq(device) ? MatMulQ4KMmvqKernel.TryCreate(device, spvDir) : null;
+            Console.Error.WriteLine($"[vulkan] Q4_K decode GEMV: {(matmulQ4KMmvq is null ? "F32-in GEMV (MMVQ off)" : matmulQ4KMmvq.KernelName)} (vendor 0x{device.VendorId:X4}, subgroup {device.SubgroupSize})");
             // Q6_K / Q5_K MMVQ (issue #338), Q2_K / Q3_K MMVQ (issue #339) — same
             // independent-path policy.
             matmulQ6KMmvq = kQuantMmvq ? MatMulQ6KMmvqKernel.TryCreate(device, spvDir) : null;
@@ -3757,7 +3758,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
 
     /// <summary>
     /// Whether Q4_K decode takes its dp4a MMVQ kernel: <see cref="UseKQuantMmvq"/>, or on AMD the opt-in 16-weights-per-lane shader
-    /// (#2425, <see cref="MatMulQ4KMmvqKernel.SixteenPerLaneEnvVar"/> = 1). The AMD default stays the F32-in GEMV (#801) until the new
+    /// (#2425, <see cref="MatMulQ4KMmvqKernel.SixteenPerLaneEnvVar"/> = 1; the K16 shader is the DEFAULT on Intel, #2471). The AMD default stays the F32-in GEMV (#801) until the new
     /// shader is measured on more than one model. <c>DOTLLM_VULKAN_KQUANT_MMVQ=0</c> turns both off.
     /// </summary>
     internal static bool UseQ4KMmvq(VulkanDevice device) =>
@@ -3768,7 +3769,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     internal static bool ResolveQ4KMmvq(uint vendorId, string? kQuantMmvqEnv, string? k16Env) =>
         kQuantMmvqEnv != "0"
         && (ResolveKQuantMmvq(vendorId, kQuantMmvqEnv)
-            || MatMulQ4KMmvqKernel.ResolveSixteenPerLane(k16Env));
+            || MatMulQ4KMmvqKernel.ResolveSixteenPerLane(k16Env, vendorId));
 
     /// <summary>Pure form of <see cref="UseKQuantMmvq"/> (vendor id + raw env value) so the policy table is testable without a device.</summary>
     internal static bool ResolveKQuantMmvq(uint vendorId, string? envValue) =>
