@@ -1,0 +1,10 @@
+#version 450
+// #2480 PROBE ARM: matmul_q4_k_mmq_l128 with the activation pair (d_x, s_x) also staged as fp16 (the first shipped form). Loses accuracy below amax ~1e-4 and overflows for block sums > 65504; see docs/PRECISION.md.
+#extension GL_GOOGLE_include_directive : require
+#define MMQ_L128_ACCSAT 0
+#define MMQ_L128_TWO_LEVEL 1
+#define MMQ_L128_UNROLL 0
+#define MMQ_L128_SPEC 0
+#define MMQ_L128_F16SCALE 1
+#define MMQ_L128_F32B 0
+#include "matmul_q4_k_mmq_l128.glsl"

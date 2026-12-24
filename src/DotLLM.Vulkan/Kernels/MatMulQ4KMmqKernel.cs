@@ -40,7 +40,8 @@ public sealed class MatMulQ4KMmqKernel : IDisposable
     public const int Q4KGroupSize = QuantFormat.KQuantGroupSize;
 
     // issue #139: 64×64 output tile per workgroup (16×16 threads × 4×4 register
-    // tile each) — must match TILE_M/TILE_N in the shader.
+    // tile each) — must match TILE_M/TILE_N in the shader. The #2480 l128 form
+    // (128 threads × 2×16 each) keeps the same 64×64 tile (BM/BN), so one grid serves both.
     private const int TileM = 64;
     private const int TileN = 64;
     private const int PushConstantBytes = 5 * sizeof(uint); // M, K, N, blocksPerRow, rowUints
@@ -68,7 +69,52 @@ public sealed class MatMulQ4KMmqKernel : IDisposable
     /// <see cref="MatMulQ4KGemmF32Kernel"/>.
     /// </summary>
     public static MatMulQ4KMmqKernel? TryCreate(VulkanDevice device, string spvDir)
-        => TryCreate(device, spvDir, "matmul_q4_k_mmq");
+    {
+        // Diagnostic seam: run any shader with this kernel's bindings, push constants and 64x64 grid (probe arms, mutants).
+        if (Environment.GetEnvironmentVariable(ShaderOverrideEnvVar) is { Length: > 0 } forced)
+            return TryCreate(device, spvDir, forced);
+        bool l128 = ResolveL128(Environment.GetEnvironmentVariable(L128EnvVar), device.VendorId);
+        if (l128 && TryCreate(device, spvDir, L128ShaderName) is { } kernel)
+            return kernel;
+        return TryCreate(device, spvDir, ShippingShaderName);
+    }
+
+    /// <summary>The 256-thread, byte-expanded form (#139/#545); the default off Intel.</summary>
+    internal const string ShippingShaderName = "matmul_q4_k_mmq";
+
+    /// <summary>
+    /// The llama.cpp-layout form (#2480): 128 threads x 32 outputs, packed nibbles, one fp16x2 scale pair per block, 4 blocks per
+    /// barrier pair, rolled loops. On the Arc it compiles at SIMD8 with ~0.5 KB scratch (the shipping form: 1.1 KB; the same layout
+    /// literal-unrolled: ~10 KB) and runs the Glimmer GEMMs 1.9-2.9x faster than <see cref="ShippingShaderName"/>.
+    /// </summary>
+    internal const string L128ShaderName = "matmul_q4_k_mmq_l128";
+
+    /// <summary>
+    /// #2480: selects <c>matmul_q4_k_mmq_l128.spv</c> over <c>matmul_q4_k_mmq.spv</c> for the dp4a Q4_K prefill GEMM.
+    /// <c>1</c> = on, <c>0</c> = off, unset/anything else = the vendor default (ON for Intel, off elsewhere).
+    /// </summary>
+    public const string L128EnvVar = "DOTLLM_VULKAN_Q4K_MMQ_L128";
+
+    /// <summary>Diagnostic: the exact shader base name to load (overrides <see cref="L128EnvVar"/>); for A/B arms and mutant runs.</summary>
+    public const string ShaderOverrideEnvVar = "DOTLLM_VULKAN_Q4K_MMQ_SHADER";
+
+    /// <summary>Intel PCI vendor id.</summary>
+    internal const uint IntelVendorId = 0x8086;
+
+    /// <summary>Pure policy behind <see cref="L128EnvVar"/> (raw env value + PCI vendor id): env wins in both directions, else Intel only.</summary>
+    internal static bool ResolveL128(string? envValue, uint vendorId) =>
+        envValue switch
+        {
+            "1" => true,
+            "0" => false,
+            _ => vendorId == IntelVendorId,
+        };
+
+    /// <summary>The shader this instance runs, for the load log and for benches.</summary>
+    public string ShaderName { get; private init; } = ShippingShaderName;
+
+    /// <summary>The compiled pipeline, for <see cref="VulkanDevice.GetPipelineExecutableStatistics"/> (diagnostics only).</summary>
+    internal nint PipelineHandle => _pipeline.Pipeline;
 
     /// <summary>
     /// Issue #545 measurement hook: loads <c>{shaderBaseName}.spv</c> instead of the
@@ -76,7 +122,7 @@ public sealed class MatMulQ4KMmqKernel : IDisposable
     /// open in ONE process and A/B them same-session. Production callers never
     /// pass this.
     /// </summary>
-    internal static MatMulQ4KMmqKernel? TryCreate(VulkanDevice device, string spvDir, string shaderBaseName)
+    internal static MatMulQ4KMmqKernel? TryCreate(VulkanDevice device, string spvDir, string shaderBaseName, uint requiredSubgroupSize = 0)
     {
         if (!device.HasIntegerDotProduct)
             return null;
@@ -97,7 +143,8 @@ public sealed class MatMulQ4KMmqKernel : IDisposable
             pipeline = module.CreateComputePipeline(
                 entryPoint: "main",
                 bindings: bindings,
-                pushConstantBytes: PushConstantBytes);
+                pushConstantBytes: PushConstantBytes,
+                requiredSubgroupSize: requiredSubgroupSize);
         }
         catch
         {
@@ -106,7 +153,7 @@ public sealed class MatMulQ4KMmqKernel : IDisposable
         }
 
         nint pool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: 4);
-        return new MatMulQ4KMmqKernel(device, module, pipeline, pool);
+        return new MatMulQ4KMmqKernel(device, module, pipeline, pool) { ShaderName = shaderBaseName };
     }
 
     /// <summary>Drops every cached descriptor set; call when scratch buffers have been re-allocated.</summary>

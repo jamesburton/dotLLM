@@ -487,6 +487,12 @@ Storage map (where an activation becomes F16, or Q8_1 with F16 `d`/`s`):
 - **Vulkan**: every Q8_1 producer writes `d` and `s` as F32, so the only F16 activation stores are the coopmat
   `float16_t` operand casts (dense GEMM, grouped MoE B operand) and F16 KV (clamped to ±65504). Residual and MoE
   outputs are F32.
+  The Intel Q4_K prefill GEMM `matmul_q4_k_mmq_l128` (#2480) keeps `(d, s)` F32 in shared memory too. Only the weight pair
+  `(d·sc, dmin·mn)` is staged as fp16x2; it is bounded by its own fp16 source. Its fp16-activation probe arm
+  `matmul_q4_k_mmq_l128_f16b` (llama.cpp's `block_q8_1` form) is not shipped. It overflows when a block sum exceeds 65504,
+  and `d = amax/127` is subnormal below amax ≈ 7.8e-3 and flushes below ≈ 3.8e-6. On the Arc, amax 1e-3 stays within
+  the parity tolerance, but amax 1e-5 gives rel RMS error 0.31. The F32 pair cost nothing measurable on the Arc: 2.1-2.3x vs
+  2.2-2.5x over the old kernel, 480 vs 544 B scratch, and max|d| vs the F32-scale kernel of 1.2-1.4e-3 vs 1.7-1.8e-3.
 - **CUDA**: `quantize_x_to_q8_1` stores `d` as half and `s` as an integer sum (exact). The generic FP16 loop holds the
   residual, norm outputs, SwiGLU output and MoE staging in half; Flint's Q4_1 experts take F32 input. LFM2's
   `lfm2_quant_q8_1_f32` stores `s = d·Σq` as half (routed down guarded; shared / dense down not, LFM2 values small).

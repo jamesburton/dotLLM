@@ -389,6 +389,33 @@ single-subgroup GEMVs share the assumption, so `DOTLLM_VULKAN_DISABLE_WAVE32=1` 
 `Wave32SubgroupControl.UnpinnedSubgroupCoversWorkgroup`) and honoured on AMD/NVIDIA (#2468). The two-level reductions (rmsnorm, attention sg/split-KV, QSA)
 read their cross-subgroup partials with a strided loop, so they are correct at any subgroup width (4..64).
 
+### Q4_K dp4a prefill GEMM on Intel: the l128 form is the default (#2480)
+
+On Intel Vulkan devices the dp4a Q4_K prefill GEMM is `matmul_q4_k_mmq_l128.spv`: llama.cpp's `mul_mmq` layout (128 threads x 32 outputs,
+nibbles kept packed in shared memory, one fp16x2 weight-scale pair and one f32 activation pair per 32-element block, 4 blocks per barrier
+pair) with rolled loops and the #545 two-level accumulation. AMD and NVIDIA keep `matmul_q4_k_mmq.spv` (256 threads x 16 outputs). `DOTLLM_VULKAN_Q4K_MMQ_L128=1|0` overrides in both
+directions; `DOTLLM_VULKAN_Q4K_MMQ_SHADER=<name>` forces any shader with the same bindings (bench arms, mutants). The load log names the choice:
+`[vulkan] Q4_K dp4a prefill GEMM: ...`.
+
+Measured on the Meteor Lake Arc (driver 101.9033, no coopmat): Glimmer 30B pp512 14.4-14.7 -> 29.9-31.4 tok/s (llama.cpp b13665: 35-36, other session); KL vs the
+llama.cpp CPU oracle 2.02e-3 -> 1.94e-3; greedy text deterministic, and it departs from the old kernel at one three-way
+near-tie where the CPU backend picks a third token. Per GEMM at n=512: 201 -> 76 ms (m=19968, k=6656), 206 -> 88 ms (m=6656, k=19968).
+Qwen4-35B-A3B (UD-Q4_K_M) pp512 is unchanged, as expected: it has no dense Q4_K tensor (dense projections are Q8_0) and its Q4_K experts run the
+grouped `moe_grouped_matmul_*_mmq` shaders, which keep the old form. The hybrid host logs its choice as `[vulkan] Q4_K dp4a prefill GEMM (dense): ...`.
+
+What decided it (`Bench2480Q4KMmqFormTests`, `DOTLLM_2480_BENCH=1`: one process, order-rotated passes, `vkGetPipelineExecutableStatisticsKHR`
+per arm; the Intel compiler builds every arm at SIMD8):
+- **Dot instruction: not the lever.** `OpSDotAccSat` vs `OpSDot` is within noise on both layouts (the saturating form is accelerated on this driver).
+- **Layout: the lever.** At matched spill the llama layout is 2.4x the shipping layout (pre-#545 one-level arm: 608 B scratch, 181 ms; l128: 544 B,
+  76 ms at m=19968, k=6656). The spec-constant arm (llama.cpp's own compile form) reaches 0 scratch and is no faster than l128.
+- **Compile form: can erase the layout's win.** The same layout with `[[unroll]]` on literal bounds is fully unrolled by spirv-opt, spills ~10 KB and
+  runs 0.6x of shipping (`matmul_q4_k_mmq_l128_unrolled`, kept as the red arm). Pinning a subgroup size (8/16/32) compiles at SIMD32 and spills
+  18-54 KB (0.3x).
+- **Activation scales stay f32** (review follow-up): staging `(d_x, s_x)` as fp16 like llama.cpp's `block_q8_1` measured the same
+  speed but overflows on block sums > 65504 and loses precision for small activations (docs/PRECISION.md, E13 storage map). That form is
+  kept as the probe arm `matmul_q4_k_mmq_l128_f16b`.
+Set `DOTLLM_VULKAN_CAPTURE_PIPELINE_STATS=1` to read the driver's statistics for any pipeline.
+
 ### Vulkan MoE-hybrid prefill on a device without cooperative matrix (#2465)
 
 The MoE-hybrid host (`VulkanQwen3MoeHybridTransformerModel`: Qwen3.5/3.6 MoE, qwen4exp, LFM2-MoE, nemotron_h_moe) had no batched

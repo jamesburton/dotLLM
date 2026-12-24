@@ -1,0 +1,10 @@
+#version 450
+// #2480 PROBE ARM (2x2 dot-instruction arm): matmul_q4_k_mmq_l128 with OpSDotAccSat; must be bit-identical to it. See matmul_q4_k_mmq_l128.glsl.
+#extension GL_GOOGLE_include_directive : require
+#define MMQ_L128_ACCSAT 1
+#define MMQ_L128_TWO_LEVEL 1
+#define MMQ_L128_UNROLL 0
+#define MMQ_L128_SPEC 0
+#define MMQ_L128_F16SCALE 1
+#define MMQ_L128_F32B 1
+#include "matmul_q4_k_mmq_l128.glsl"

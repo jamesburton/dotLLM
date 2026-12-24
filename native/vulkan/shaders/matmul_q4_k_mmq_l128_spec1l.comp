@@ -1,0 +1,9 @@
+#version 450
+// #2480 PROBE ARM (llama.cpp-faithful compile form): spec-constant tile sizes + [[unroll]], fp16 scales, one-level sums (0 scratch on the Arc). See matmul_q4_k_mmq_l128.glsl.
+#extension GL_GOOGLE_include_directive : require
+#define MMQ_L128_ACCSAT 0
+#define MMQ_L128_TWO_LEVEL 0
+#define MMQ_L128_UNROLL 1
+#define MMQ_L128_SPEC 1
+#define MMQ_L128_F16SCALE 1
+#include "matmul_q4_k_mmq_l128.glsl"

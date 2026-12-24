@@ -3938,6 +3938,68 @@ public sealed class VulkanDevice : IDisposable
         return results;
     }
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private unsafe delegate int VkGetPipelineExecutableStatisticsKHR(
+        nint device, VkPipelineExecutableInfoKhr* pExecutableInfo,
+        uint* pStatisticCount, VkPipelineExecutableStatisticKhr* pStatistics);
+
+    /// <summary>One driver statistic of a compiled pipeline executable (#2480); <paramref name="Value"/> is pre-formatted.</summary>
+    public readonly record struct PipelineExecutableStatistic(string Name, string Value);
+
+    /// <summary>
+    /// The driver's statistics for executable <paramref name="executableIndex"/> of <paramref name="pipeline"/>, via
+    /// <c>vkGetPipelineExecutableStatisticsKHR</c> (the query behind llama.cpp's <c>GGML_VK_PIPELINE_STATS</c>). On Intel this
+    /// carries the compiled SIMD width, scratch (spill) bytes and instruction counts. Diagnostic only; a driver may report
+    /// nothing unless the pipeline was created with <c>CAPTURE_STATISTICS</c>, which <see cref="VulkanModule"/> sets when
+    /// <see cref="VulkanModule.CapturePipelineStatisticsEnvVar"/> is <c>1</c>.
+    /// </summary>
+    public unsafe IReadOnlyList<PipelineExecutableStatistic> GetPipelineExecutableStatistics(nint pipeline, uint executableIndex = 0)
+    {
+        if (!HasPipelineExecutableProperties)
+            throw new InvalidOperationException(
+                "Device does not support VK_KHR_pipeline_executable_properties — cannot query pipeline statistics.");
+
+        nint fn = VulkanApi.vkGetDeviceProcAddr(_device, "vkGetPipelineExecutableStatisticsKHR");
+        if (fn == 0)
+            throw new VulkanException(-3, "vkGetPipelineExecutableStatisticsKHR not resolvable.");
+        var query = Marshal.GetDelegateForFunctionPointer<VkGetPipelineExecutableStatisticsKHR>(fn);
+
+        var info = new VkPipelineExecutableInfoKhr
+        {
+            sType = VkStructureType.PipelineExecutableInfoKhr,
+            pipeline = pipeline,
+            executableIndex = executableIndex,
+        };
+        uint count = 0;
+        query(_device, &info, &count, null).ThrowOnError("vkGetPipelineExecutableStatisticsKHR (count)");
+        if (count == 0)
+            return Array.Empty<PipelineExecutableStatistic>();
+
+        var stats = new VkPipelineExecutableStatisticKhr[count];
+        for (int i = 0; i < stats.Length; i++)
+            stats[i].sType = VkStructureType.PipelineExecutableStatisticKhr;
+        var results = new PipelineExecutableStatistic[count];
+        fixed (VkPipelineExecutableStatisticKhr* p = stats)
+        {
+            query(_device, &info, &count, p).ThrowOnError("vkGetPipelineExecutableStatisticsKHR");
+            for (uint i = 0; i < count; i++)
+            {
+                ulong raw = p[i].value;
+                string value = p[i].format switch
+                {
+                    0 => ((uint)raw != 0).ToString(),
+                    1 => ((long)raw).ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    2 => raw.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    3 => BitConverter.Int64BitsToDouble((long)raw).ToString("G6", System.Globalization.CultureInfo.InvariantCulture),
+                    _ => $"0x{raw:X}",
+                };
+                results[i] = new PipelineExecutableStatistic(
+                    ReadFixedUtf8(p[i].name, VkPipelineExecutableStatisticKhr.MaxDescriptionSize), value);
+            }
+        }
+        return results;
+    }
+
     private static unsafe string ReadFixedUtf8(byte* p, int max)
     {
         int len = 0;
