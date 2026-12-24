@@ -23,7 +23,7 @@ public sealed unsafe class NemoChonkLoraTests : IDisposable
     /// 5.7e-4 (ssm_alpha) at amplitude 0.3, and the same order (1e-5 .. 1e-4) for an adapter whose whole effect is ULP-sized (amplitude 3e-4), i.e. a floor, not a
     /// systematic error. A dropped or misplaced delta moves logits by 0.77 .. 5 on this fixture (see the mutant test).
     /// </summary>
-    private const float Tol = 1e-3f;
+    private const float Tol = 5e-3f;   // ~9x the worst measured floor (CI runners differ in SIMD tier); the weakest mutant (0.86) is still > 150x
 
     private readonly ITestOutputHelper _out;
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "dotllm-nemochonk-lora-" + Guid.NewGuid().ToString("N"));
@@ -154,6 +154,62 @@ public sealed unsafe class NemoChonkLoraTests : IDisposable
         Assert.True(d < 5 * Tol, $"DoRA runtime vs merged {d:E2}");
     }
 
+    /// <summary>
+    /// DoRA over quantized bases, as on the real model: MXFP4 expert banks and Q8_0 projections. The host's cached <c>g</c> for every expert of both banks and for
+    /// the Q8_0 sites must equal <c>F16(m / ||W0 + s B A||_row)</c> with <c>W0</c> decoded here straight from the GGUF tensor (expert <c>j</c> = the j-th slab of
+    /// <c>rows x RowByteSize</c>), independently of the host's base resolver. Catches a wrong expert slab offset or a wrong row stride, which the F32 merged
+    /// oracle cannot see.
+    /// </summary>
+    [Fact]
+    public void Dora_QuantizedBases_MatchADecodedRowNormOracle()
+    {
+        var sites = NemoChonkLoraFixture.AllSites().Where(x => NemoChonkLoraFixture.IsMoe(x.Item1)
+            && (x.Item2.StartsWith("ffn_up_exps.", StringComparison.Ordinal) || x.Item2.StartsWith("ffn_down_exps.", StringComparison.Ordinal) || x.Item2 is "ffn_latent_up" or "ffn_down_shexp")).ToList();
+        using var ad = NemoChonkLoraFixture.Adapter("qdora", sites, dora: true);
+        string path = Path.Combine(_dir, "quantized.gguf");
+        NemoChonkLoraFixture.WriteGguf(path, quantizedBases: true);
+        using var file = GgufFile.Open(path);
+        using var model = NemoChonkTransformerModel.LoadFromGguf(file, GgufModelConfigExtractor.Extract(file.Metadata), ThreadingConfig.SingleThreaded);
+        model.RequireAdapterAcceptable(ad);
+        double worst = 0; int checkedRows = 0;
+        foreach (var (l, site) in sites)
+        {
+            var w = ad.GetLayerWeights(l, site)!.Value;
+            string tensor; int slab;
+            if (NemoChonkLoraSites.TryParseExpertSite(site, out int e, out bool up)) { tensor = $"blk.{l}.{(up ? "ffn_up_exps" : "ffn_down_exps")}.weight"; slab = e; }
+            else { tensor = $"blk.{l}.{site}.weight"; slab = 0; }
+            var desc = file.TensorsByName[tensor];
+            Assert.Equal(NemoChonkLoraFixture.QuantizedType(tensor), desc.QuantizationType);
+            long rowBytes = DotLLM.Cpu.Kernels.Dequantize.RowByteSize(w.InputDim, desc.QuantizationType);
+            nint basePtr = file.TensorDataPointer(desc) + (nint)((long)slab * w.OutputDim * rowBytes);
+            float s = ((ILoraAdapter)ad).ScaleFor(in w);
+            nint g = model.DoraStore.Get(ad, l, site);
+            Assert.NotEqual(0, g);
+            var row = new float[w.InputDim];
+            float* A = (float*)w.AHandle, B = (float*)w.BHandle;
+            for (int o = 0; o < w.OutputDim; o++)
+            {
+                DotLLM.Cpu.Kernels.Dequantize.ToFloat32(basePtr + (nint)(o * rowBytes), w.InputDim, desc.QuantizationType, row);
+                double ss = 0;
+                for (int i = 0; i < w.InputDim; i++)
+                {
+                    double d = 0; for (int r = 0; r < NemoChonkLoraFixture.Rank; r++) d += (double)A[o * NemoChonkLoraFixture.Rank + r] * B[r * w.InputDim + i];
+                    double v = row[i] + s * d; ss += v * v;
+                }
+                double want = (double)((float*)w.MagnitudeHandle)[o] / Math.Sqrt(ss);
+                double got = (double)((Half*)g)[o];
+                worst = Math.Max(worst, Math.Abs(got - want) / want);
+                checkedRows++;
+            }
+        }
+        _out.WriteLine($"{sites.Count} quantized-base DoRA sites, {checkedRows} rows: worst relative g error {worst:E2} (F16 storage: <= 4.9e-4)");
+        Assert.True(worst < 1e-3, $"worst relative g error {worst:E2}");
+
+        // and the forward runs with them (a decoded base the epilogue reads must exist for every site)
+        model.ResetSequenceState();
+        model.Forward(NemoChonkLoraFixture.Prompt, Enumerable.Range(0, NemoChonkLoraFixture.Prompt.Length).ToArray(), -1, null, ad).Dispose();
+    }
+
     public static TheoryData<string> Mutants() => new()
     {
         "SkipSite:attn_k", "SkipSite:ssm_beta", "SkipSite:indexer.attn_k", "SkipSite:ffn_gate_inp", "SkipSite:ffn_down_exps.*", "SkipSite:" + LoraAdapter.EmbedTokensSite,
@@ -187,8 +243,8 @@ public sealed unsafe class NemoChonkLoraTests : IDisposable
             var ids = NemoChonkLoraFixture.Prompt;
             model.ResetSequenceState();
             model.Forward(ids.AsSpan(0, 4), [0, 1, 2, 3], -1, null, a).Dispose();
-            Assert.ThrowsAny<Exception>(() => model.Forward(ids.AsSpan(4, 1), [4], -1, null, b).Dispose());
-            Assert.ThrowsAny<Exception>(() => model.Forward(ids.AsSpan(4, 1), [4], -1, null, (ILoraAdapter?)null).Dispose());
+            Assert.Contains("cannot be continued under", Assert.Throws<InvalidOperationException>(() => model.Forward(ids.AsSpan(4, 1), [4], -1, null, b).Dispose()).Message);
+            Assert.Contains("cannot be continued under", Assert.Throws<InvalidOperationException>(() => model.Forward(ids.AsSpan(4, 1), [4], -1, null, (ILoraAdapter?)null).Dispose()).Message);
             model.Forward(ids.AsSpan(4, 1), [4], -1, null, a).Dispose();   // the owner continues
             model.Forward(ids.AsSpan(0, 2), [0, 1], -1, null, b).Dispose();   // a restart at position 0 rebinds
         }

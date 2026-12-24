@@ -9,7 +9,7 @@ namespace DotLLM.Tests.Unit.Models.NemoChonk;
 /// tensor contract), all tensors F32, six trunk layers chosen so every site exists on two layers of the same kind (the wrong-layer mutant always finds a same-shape entry):
 /// 0 SSM + dense FFN, 1 attention + MoE, 2 SSM + MoE, 3 SSM + dense FFN, 4 attention + MoE, 5 SSM + MoE. Hidden 16, vocab 24; attention 2 heads x 8 with one KV head;
 /// SSM 1 head (state 128, value 64: the extractor's envelope), 3 Householder updates; indexer 2 heads x 8 with top-k 4 (sparse inside the 9-token prompt); MoE 5 experts
-/// top 2, latent 6, expert ff 10, routing scale 2.5 with normalisation; dense ff 12. Includes the merged-weights oracle: <c>W' = W + s A B</c> (DoRA:
+/// top 2, latent 32, expert ff 32, routing scale 2.5 with normalisation; dense ff 12. Includes the merged-weights oracle: <c>W' = W + s A B</c> (DoRA:
 /// <c>W' = g (W + s A B)</c>, <c>g = F16(m / ||W + s A B||_row)</c>), written into a second GGUF without touching any hook code.
 /// </summary>
 internal static unsafe class NemoChonkLoraFixture
@@ -18,7 +18,7 @@ internal static unsafe class NemoChonkLoraFixture
     public const int Heads = 2, HeadDim = 8;
     public const int SsmHeads = 1, State = 128, ValueDim = 64, Updates = 3, Conv = 4;
     public const int IdxHeads = 2, IdxDim = 8, TopK = 4;
-    public const int Experts = 5, Used = 2, Latent = 6, ExpertFf = 10, DenseFf = 12;
+    public const int Experts = 5, Used = 2, Latent = 32, ExpertFf = 32, DenseFf = 12;   // latent / expert ff are whole 32-element blocks so the quantized-base variant can store them MXFP4 / Q8_0
     public const float Alpha = 6f;
     public static readonly int[] Prompt = [3, 5, 7, 2, 9, 1, 4, 11, 6];
 
@@ -228,9 +228,32 @@ internal static unsafe class NemoChonkLoraFixture
         return rows;
     }
 
-    /// <summary>Writes the fixture GGUF; when <paramref name="merge"/> is given its deltas (and DoRA scales) are folded into the weights (the oracle).</summary>
-    public static void WriteGguf(string path, ILoraAdapter? merge = null)
+    /// <summary>The tensors the quantized-base variant stores quantized: the routed expert banks MXFP4 (as in the real model) and two latent-input projections Q8_0.</summary>
+    public static QuantizationType? QuantizedType(string name) => name switch
     {
+        _ when name.EndsWith(".ffn_up_exps.weight", StringComparison.Ordinal) || name.EndsWith(".ffn_down_exps.weight", StringComparison.Ordinal) => QuantizationType.MXFP4,
+        _ when name.EndsWith(".ffn_latent_up.weight", StringComparison.Ordinal) || name.EndsWith(".ffn_down_shexp.weight", StringComparison.Ordinal) => QuantizationType.Q8_0,
+        _ => null,
+    };
+
+    /// <summary>Valid random blocks: MXFP4 (E8M0 scale near 2^-3, random nibbles) or Q8_0 (F16 scale near 0.004, random int8).</summary>
+    private static byte[] RandomBlocks(QuantizationType qt, int elements, Random rng)
+    {
+        int blocks = elements / 32;
+        int bb = qt == QuantizationType.MXFP4 ? 17 : 34;
+        var b = new byte[blocks * bb];
+        rng.NextBytes(b);
+        for (int k = 0; k < blocks; k++)
+            if (qt == QuantizationType.MXFP4) b[k * bb] = (byte)(127 - 3 - rng.Next(2));
+            else BitConverter.TryWriteBytes(b.AsSpan(k * bb, 2), (Half)(0.003f + 0.002f * (float)rng.NextDouble()));
+        return b;
+    }
+
+    /// <summary>Writes the fixture GGUF; when <paramref name="merge"/> is given its deltas (and DoRA scales) are folded into the weights (the oracle).</summary>
+    /// <param name="quantizedBases">Store the <see cref="QuantizedType"/> tensors as random valid MXFP4 / Q8_0 blocks (no merge: for the DoRA base-addressing test).</param>
+    public static void WriteGguf(string path, ILoraAdapter? merge = null, bool quantizedBases = false)
+    {
+        if (quantizedBases && merge is not null) throw new ArgumentException("The quantized-base variant has no merged oracle.");
         var tensors = Tensors();
         if (merge is not null)
         {
@@ -277,6 +300,11 @@ internal static unsafe class NemoChonkLoraFixture
         g.AddString("nemochonk.router_bias_space", "score");
         foreach (var (name, t) in tensors)
         {
+            if (quantizedBases && QuantizedType(name) is { } qt)
+            {
+                g.AddTensor(name, t.Dims, (uint)qt, RandomBlocks(qt, t.Data.Length, new Random((int)Seed(9, name))));
+                continue;
+            }
             var bytes = new byte[t.Data.Length * 4];
             Buffer.BlockCopy(t.Data, 0, bytes, 0, bytes.Length);
             g.AddTensor(name, t.Dims, (uint)QuantizationType.F32, bytes);

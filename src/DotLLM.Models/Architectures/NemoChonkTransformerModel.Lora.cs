@@ -52,7 +52,7 @@ public sealed unsafe partial class NemoChonkTransformerModel
 
     private DoraScaleCache CreateDoraCache()
     {
-        var c = new DoraScaleCache(_pool);
+        var c = new DoraScaleCache(_pool, allowMxfp4: true);   // the routed experts are MXFP4 (expert slab addressing: NemoChonkLoraTests.Dora_QuantizedBases_*)
         c.SetModelTables(_tokenEmbed, _tokenEmbedQt, _output.Ptr, _output.Qt, Config.VocabSize, Config.HiddenSize);
         return c;
     }

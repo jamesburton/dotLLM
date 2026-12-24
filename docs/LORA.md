@@ -722,7 +722,7 @@ lines 85-91 (`torch.linalg.norm(weight + scaling * lora_weight, dim=1)`, `weight
 refuses a DoRA adapter by name (`LoraDora.RequireNone`, `IModel.SupportsDoraLora`, `LoraProjection` backstop, `LoraComposer`). **Any new LoRA host must call
 `LoraDora.RequireNone(adapter, ...)` in its validator or uploader**: `DoraLoraMergedOracleTests.EveryLoraHost_RefusesDoraInItsOwnValidatorOrUploader_NamingDora`
 enumerates the hosts by reflection, calls each host's own validator (not `LoraAdmission`) and fails for a host that claims `SupportsRuntimeLora` without one.
-`TransformerModel` accepts DoRA only over an allow-list of row-decodable base types (F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K, IQ4_NL, IQ4_XS; the `DoraScaleCache` hosts also take MXFP4, #2477); any other
+`TransformerModel` accepts DoRA only over an allow-list of row-decodable base types (F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K, IQ4_NL, IQ4_XS; the CPU `NemoChonk` host also takes MXFP4, #2477); any other
 type (I2_S / NVFP4 with a per-tensor scale outside the row, factorized / LittleBit / ternary-packed layouts) is a `LoraNotSupportedException` at admission, not an exception inside
 the first forward. **Remaining (not in this PR):** CUDA (`lora_delta_f16.cu`), Vulkan (`lora_delta_*_w16`), packed experts, MoE-expert / GDN / MLA / shared-expert sites on CPU,
 Hadamard-folded bases. The GGUF route cannot carry DoRA: llama.cpp's `convert_lora_to_gguf.py` (master, read 2026-12-03, not run) has no `use_dora`/magnitude handling and a
