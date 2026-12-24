@@ -316,6 +316,20 @@ public sealed unsafe class NemoChonkLoraTests : IDisposable
         }
     }
 
+    /// <summary>Both adapter overloads that carry an MTP state refuse it (no nextn block loaded yet) instead of running without it.</summary>
+    [Fact]
+    public void MtpState_WithAdapter_IsRefused()
+    {
+        using var ad = NemoChonkLoraFixture.Adapter("a", NemoChonkLoraFixture.Group("attn_q"));
+        var (f, model) = Load("base");
+        using (f) using (model)
+        {
+            var mtp = new FakeMtp();
+            Assert.Throws<NotSupportedException>(() => model.Forward(NemoChonkLoraFixture.Prompt, Enumerable.Range(0, 9).ToArray(), -1, null, ad, mtp).Dispose());
+            Assert.Throws<NotSupportedException>(() => model.Forward(NemoChonkLoraFixture.Prompt, Enumerable.Range(0, 9).ToArray(), -1, null, ad, mtp, true).Dispose());
+        }
+    }
+
     /// <summary>
     /// The converter's <c>_reorder_updates</c> on SSM wk / wv / w_beta, applied to the up factor: rows <c>[heads][3][x]</c> become <c>[3][heads][x]</c>. Two heads (the
     /// fixture has one, where the reorder is the identity), checked row by row against the formula.
@@ -332,5 +346,16 @@ public sealed unsafe class NemoChonkLoraTests : IDisposable
                 for (int r = 0; r < x; r++)
                     for (int c = 0; c < width; c++)
                         Assert.Equal((((h * updates + u) * x + r) * width) + c, data[(((u * heads + h) * x + r) * width) + c]);
+    }
+
+    private sealed class FakeMtp : IMtpState
+    {
+        public int CurrentLength => 0;
+        public void Rollback(int length) { }
+        public ReadOnlySpan<float> CapturedHiddenRows => default;
+        public int CapturedRowCount => 0;
+        public int HiddenSize => 0;
+        public void SeedFromCapturedRow(int rowIndex) { }
+        public void Dispose() { }
     }
 }

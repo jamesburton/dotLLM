@@ -73,6 +73,10 @@ public sealed unsafe partial class NemoChonkTransformerModel
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
         => ForwardWithStateAndAdapter(tokenIds, positions, deviceId, _defaultState, adapter);
 
+    /// <summary>Adapter + MTP overload: an MTP state is refused (no nextn block loaded, phase 3) rather than dropped by the interface default.</summary>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
+        => Forward(tokenIds, positions, deviceId, kvCache, adapter, mtpState, lastTokenLogitsOnly: false);
+
     /// <summary>The full overload (adapter + last-row hint); nemochonk has no MTP head loaded (phase 3), so an MTP state is refused rather than ignored.</summary>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly)
     {
