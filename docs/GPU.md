@@ -1463,3 +1463,16 @@ VulkanWeightImportPolicy.TryImport(device, srcPtr, bytes)        (every weight l
   heap +123 MiB (0.5%), pp512 ~1820 -> ~2110, tg equal, load 19.3 -> 14.6 s (`DOTLLM_MEM_PROBE=1` adds seconds of page census to a
   load and distorts load-time A/Bs; staging ring 32-512 MiB and request size 4-128 MiB made <= 1 s difference, so the defaults stand).
   Details: #1304 and #1250.
+- **Committed-resource route for drivers that cannot import heaps (#2490, Intel Arc).** The Intel Arc driver (Meteor Lake, Windows)
+  reports a D3D12 heap handle as not importable (`vkGetPhysicalDeviceExternalBufferProperties` features 0, and an empty memory-type
+  mask from `vkGetMemoryWin32HandlePropertiesKHR`), so every tensor used to be declined with `no_device_local_type(bits=0x0)` and the
+  whole model was staged (14.2 GiB Glimmer, 21.6 GiB Qwen4). The same driver reports a D3D12 **resource** handle as importable,
+  dedicated-only, into memory type 0 (DEVICE_LOCAL, the type a staged weight uses). On the first heap refusal with an empty mask the
+  store switches to one shared committed buffer resource per tensor, imported as a dedicated allocation
+  (`VulkanDevice.TryImportD3D12Resource`); the imported buffer is the tensor buffer (no slab carving, since a dedicated allocation
+  binds one buffer). Budget admission, mid-load retire and `Seal` treat each resource like a dedicated heap. A device whose heap
+  import works (Strix Halo) never reaches the switch. `DOTLLM_VULKAN_DS_COMMITTED=0` keeps the old behaviour (decline, then stage),
+  `=1` forces committed resources on any device that can import them (tests). The load prints
+  `[dotllm] DirectStorage: N tensors (X MiB) loaded into D3D12 committed resources (this driver cannot import D3D12 heaps: ...)`,
+  and the decline reason now names both masks (`no_importable_device_local_type(buffer=0x.., d3d12_heap_handle=0x..)`).
+  Probe: `ArcDirectLoadProbeTests` (`DOTLLM_T5_PROBE=1`).
