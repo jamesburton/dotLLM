@@ -27,7 +27,11 @@ public enum NemoChonkVkActivation
 /// <summary>Test / measurement switches of the nemochonk Vulkan forward. The defaults are the shipped configuration.</summary>
 /// <param name="Activation">Activation storage arm.</param>
 /// <param name="MaxChunk">Tokens per submission (prefill chunk); bounds the activation scratch.</param>
-internal sealed record NemoChonkVulkanOptions(NemoChonkVkActivation Activation = NemoChonkVkActivation.F16, int MaxChunk = 512);
+/// <param name="AllowF32Weights">
+/// TEST-ONLY: accept F32 dense matrices (projections, output head), read in place by the F32 GEMV. The Vulkan-vs-CPU-host parity file stores them F32
+/// because the CPU host's Q8_0 GEMM rounds its activations to Q8_0, which would swamp an op-level comparison. Never set by the loader.
+/// </param>
+internal sealed record NemoChonkVulkanOptions(NemoChonkVkActivation Activation = NemoChonkVkActivation.F16, int MaxChunk = 512, bool AllowF32Weights = false);
 
 /// <summary>Deliberately wrong behaviour of the nemochonk Vulkan forward for the #2493 discriminating tests. Never set in production.</summary>
 internal enum NemoChonkVkMutant
@@ -272,7 +276,7 @@ public sealed unsafe class VulkanNemoChonkTransformerModel : IModel
             bytes += up;
             return new Mat { Buf = buf, Qt = qt, In = inDim, Out = (int)(d.Shape.Rank > 1 ? d.Shape[1] : 1) };
         }
-        Mat Q8(string name) => Weight(name, QuantizationType.Q8_0);
+        Mat Q8(string name) => opt.AllowF32Weights ? Weight(name, QuantizationType.Q8_0, QuantizationType.F32) : Weight(name, QuantizationType.Q8_0);
         float[] F32(string name)
         {
             var d = T(name);

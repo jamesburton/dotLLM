@@ -34,11 +34,14 @@ L = len(kv); TRUNK = L - 1
 # Experts F32 by default: llama.cpp's CPU MXFP4 matmul rounds its activations to Q8_0 (dotLLM's reads them F32), which alone moved the routed
 # output ~1% per element here (measured). NEMOCHONK_TINY_EXPERTS=mxfp4 writes the real file's expert type instead.
 EXPERT_QT = Q.MXFP4 if os.environ.get("NEMOCHONK_TINY_EXPERTS") == "mxfp4" else None
-# NEMOCHONK_TINY_DENSE=q8_0 (#2493): the real file's type set for every matrix the real file stores Q8_0 (projections, indexer q_b/k, token_embd, output);
-# the router and indexer.proj stay F32 as in the real file. Used with NEMOCHONK_TINY_EXPERTS=mxfp4 for the Vulkan-vs-CPU-host parity file, whose
-# oracle is the CPU host (both read the same quantized blocks), so llama.cpp's Q8_0 activation rounding does not enter.
-DENSE_QT = Q.Q8_0 if os.environ.get("NEMOCHONK_TINY_DENSE") == "q8_0" else None
-EMB_QT = Q.Q8_0 if DENSE_QT is not None else Q.F16
+DENSE_QT, EMB_QT, OUT_QT = None, Q.F16, Q.F16
+# NEMOCHONK_TINY_DENSE=parity (#2493): the Vulkan-vs-CPU-host PARITY file. The CPU host's Q8_0 GEMM rounds its activations to Q8_0 (as llama.cpp does), which
+# at this model's deliberately large activations swamps an op-level comparison, so every dense matrix and the output head stay F32 (exact on the CPU,
+# read in place by the Vulkan host under its test-only F32 switch); the embedding is Q8_0 (a gather: exact on both) and the experts are MXFP4 (the CPU
+# MXFP4 path takes F32 activations), so the shipped MXFP4 expert kernel is compared exactly.
+if os.environ.get("NEMOCHONK_TINY_DENSE") == "parity":
+    DENSE_QT, EMB_QT, OUT_QT = None, Q.Q8_0, None
+    EXPERT_QT = Q.MXFP4
 
 w = GGUFWriter(out, A)
 vr = GGUFReader(vocab_path)
@@ -79,7 +82,7 @@ def norm(name, n): put(name, 1.0 + 0.2 * rng.normal(size=n))
 def vec(name, a): put(name, np.asarray(a))
 
 put("token_embd.weight", rng.normal(0, 1, (V, H)), EMB_QT)
-put("output.weight", rng.normal(0, 6 / np.sqrt(H), (V, H)), EMB_QT)
+put("output.weight", rng.normal(0, 6 / np.sqrt(H), (V, H)), OUT_QT)
 norm("output_norm.weight", H)
 vec("hc_head_read.weight", rng.uniform(0.2, 1.0, 3))
 for il in range(L):
