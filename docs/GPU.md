@@ -395,8 +395,9 @@ pair) with rolled loops and the #545 two-level accumulation. AMD and NVIDIA keep
 directions; `DOTLLM_VULKAN_Q4K_MMQ_SHADER=<name>` forces any shader with the same bindings (bench arms, mutants). The load log names the choice:
 `[vulkan] Q4_K dp4a prefill GEMM: ...`.
 
-Measured on the Meteor Lake Arc (driver 101.9033, no coopmat): Glimmer 30B pp512 13.7-14.5 -> 28.8-32.6 tok/s (llama.cpp b13665: 35-36); KL vs the
-llama.cpp CPU oracle 2.02e-3 -> 2.01e-3; greedy text identical. Per GEMM at n=512: 201 -> 76 ms (m=19968, k=6656), 206 -> 88 ms (m=6656, k=19968).
+Measured on the Meteor Lake Arc (driver 101.9033, no coopmat): Glimmer 30B pp512 14.4-14.7 -> 29.9-31.4 tok/s (llama.cpp b13665: 35-36, other session); KL vs the
+llama.cpp CPU oracle 2.02e-3 -> 1.94e-3; greedy text deterministic, and it departs from the old kernel at one three-way
+near-tie where the CPU backend picks a third token. Per GEMM at n=512: 201 -> 76 ms (m=19968, k=6656), 206 -> 88 ms (m=6656, k=19968).
 Qwen4-35B-A3B (UD-Q4_K_M) pp512 is unchanged, as expected: it has no dense Q4_K tensor (dense projections are Q8_0) and its Q4_K experts run the
 grouped `moe_grouped_matmul_*_mmq` shaders, which keep the old form. The hybrid host logs its choice as `[vulkan] Q4_K dp4a prefill GEMM (dense): ...`.
 
