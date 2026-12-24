@@ -224,7 +224,7 @@ void main() {
                     L128_UNROLL for (uint cr = 0u; cr < TM; cr++) {
                         int q = 0;
                         L128_UNROLL for (uint iqs = 0u; iqs < 8u; iqs++) {
-                            const int qa = int((cacheA[cr].qs[iqs >> 1u] >> ((iqs & 1u) * 4u)) & 0x0F0F0F0Fu);
+                            const int qa = int((cacheA[cr].qs[iqs >> 1u] >> (((iqs & 1u) ^ 1u) * 4u)) & 0x0F0F0F0Fu);
 #if MMQ_L128_ACCSAT
                             q = dotPacked4x8AccSatEXT(qa, cacheB.qs[iqs], q);
 #else
