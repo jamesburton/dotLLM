@@ -1,0 +1,6 @@
+#version 450
+// #2486: grouped Q5_K MMQ, llama.cpp mul_mmq layout (Intel default), 16-row tile. See moe_grouped_mmq_l128.glsl.
+#extension GL_GOOGLE_include_directive : require
+#define GQ_Q5K 1
+#define GBN 16u
+#include "moe_grouped_mmq_l128.glsl"

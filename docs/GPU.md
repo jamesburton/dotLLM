@@ -400,8 +400,8 @@ directions; `DOTLLM_VULKAN_Q4K_MMQ_SHADER=<name>` forces any shader with the sam
 Measured on the Meteor Lake Arc (driver 101.9033, no coopmat): Glimmer 30B pp512 14.4-14.7 -> 29.9-31.4 tok/s (llama.cpp b13665: 35-36, other session); KL vs the
 llama.cpp CPU oracle 2.02e-3 -> 1.94e-3; greedy text deterministic, and it departs from the old kernel at one three-way
 near-tie where the CPU backend picks a third token. Per GEMM at n=512: 201 -> 76 ms (m=19968, k=6656), 206 -> 88 ms (m=6656, k=19968).
-Qwen4-35B-A3B (UD-Q4_K_M) pp512 is unchanged, as expected: it has no dense Q4_K tensor (dense projections are Q8_0) and its Q4_K experts run the
-grouped `moe_grouped_matmul_*_mmq` shaders, which keep the old form. The hybrid host logs its choice as `[vulkan] Q4_K dp4a prefill GEMM (dense): ...`.
+Qwen4-35B-A3B (UD-Q4_K_M) pp512 is unchanged by #2480, as expected: it has no dense Q4_K tensor (dense projections are Q8_0) and its Q4_K experts run the
+grouped `moe_grouped_matmul_*_mmq` shaders, which take the same layout in #2486 (next section). The hybrid host logs its choice as `[vulkan] Q4_K dp4a prefill GEMM (dense): ...`.
 
 What decided it (`Bench2480Q4KMmqFormTests`, `DOTLLM_2480_BENCH=1`: one process, order-rotated passes, `vkGetPipelineExecutableStatisticsKHR`
 per arm; the Intel compiler builds every arm at SIMD8):
@@ -415,6 +415,24 @@ per arm; the Intel compiler builds every arm at SIMD8):
   speed but overflows on block sums > 65504 and loses precision for small activations (docs/PRECISION.md, E13 storage map). That form is
   kept as the probe arm `matmul_q4_k_mmq_l128_f16b`.
 Set `DOTLLM_VULKAN_CAPTURE_PIPELINE_STATS=1` to read the driver's statistics for any pipeline.
+
+### Grouped MoE MMQ on Intel: the l128 form is the default (#2486)
+
+The #2480 layout is ported to the grouped expert GEMMs: `moe_grouped_matmul_{q4_k,q5_k,q6_k}_mmq_l128_n{16,32}.spv`, one shared body
+(`moe_grouped_mmq_l128.glsl`) with the grouped ABI unchanged (5 bindings, 7 push constants, indirect tile list or legacy grid). 128 threads,
+64-row weight tile, packed nibbles in shared memory (Q5_K: high bit OR-ed in at staging; Q6_K: the 6-bit value with the -32 folded in, one
+fp16 pair holding the two 16-element sub-scales), one fp16x2 weight-scale pair and one **f32** activation pair `(d, s)` per 32-element block,
+rolled loops, #545 two-level flush. On Intel these replace the shipped grouped Q4_K/Q5_K/Q6_K kernels; AMD and NVIDIA are unchanged.
+`DOTLLM_VULKAN_GROUPED_MMQ_L128=1|0` overrides in both directions; the load log names the choice:
+`[vulkan] grouped MoE MMQ (Q4_K/Q5_K/Q6_K, 16/32-row tiles): l128 form ...`. Q6_K gains a 16-row twin, so on Intel the class-C layers
+(Q5_K gate/up + Q6_K down) also take the #2239 16/32-row tile split. IQ4_XS grouped keeps its shipped kernel.
+
+Measured on the Meteor Lake Arc (driver 101.9033), `VulkanMoeGroupedL128Tests.Bench_Qwen4ExpertShapes` (`DOTLLM_2486_BENCH=1`; 512 tokens,
+256 experts top-8, 145 experts with <= 16 rows), split l128 vs split shipped, two runs: Q4_K gate/up 3.08-3.16x, down 2.83-2.97x; Q5_K gate/up
+2.30-2.37x, down 2.27-2.29x; Q6_K (vs the shipped n32, which has no split) gate/up 2.25-2.27x, down 2.07-2.28x. Qwen4-35B-A3B UD-Q4_K_M
+pp512 (interleaved 0/1/1/0, median of 3): 97.8 / 93.7 -> 112.6 / 116.8 tok/s (llama.cpp b13665: 59-62); KL vs the llama.cpp CPU oracle
+(3 x 512 tokens) 1.08e-2 -> 1.11e-2, top-1 96.6% -> 96.3%. The l128 n32 arm spills more (3.4-4.1 KB scratch vs 1.1-2.1 KB) and is still
+faster than either shipped arm.
 
 ### Vulkan MoE-hybrid prefill on a device without cooperative matrix (#2465)
 
