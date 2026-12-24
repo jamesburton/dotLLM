@@ -1,11 +1,11 @@
 namespace DotLLM.Vulkan.Kernels;
 
 /// <summary>
-/// Picks the grouped MoE MMQ shader form (#2486): the llama.cpp mul_mmq layout (<c>moe_grouped_matmul_{q4_k,q5_k}_mmq_l128_n{16,32}</c>,
+/// Picks the grouped MoE MMQ shader form (#2486): the llama.cpp mul_mmq layout (<c>moe_grouped_matmul_{q4_k,q5_k,q6_k}_mmq_l128_n{16,32}</c>,
 /// the grouped port of #2480's <c>matmul_q4_k_mmq_l128</c>) or the shipped 16x16-thread form. The l128 form is the default on Intel,
 /// where the shipped form compiles at SIMD8 with ~1.2 KB of spill and the l128 split measured 2.1-2.9x faster on Qwen4-35B-A3B's
 /// expert shapes (Meteor Lake Arc). Elsewhere the shipped form stays. <see cref="EnvVar"/> = 1 / 0 overrides in both directions.
-/// The 64-row tile has no l128 twin and always keeps the shipped form.
+/// The 64-row tile has no l128 twin and always keeps the shipped form. Q6_K gains a 16-row twin only through this form.
 /// </summary>
 internal static class GroupedMmqL128Policy
 {
@@ -30,8 +30,14 @@ internal static class GroupedMmqL128Policy
         (MoeGroupedKQuant.Q4_K, 32) => "moe_grouped_matmul_q4_k_mmq_l128_n32.spv",
         (MoeGroupedKQuant.Q5_K, 16) => "moe_grouped_matmul_q5_k_mmq_l128_n16.spv",
         (MoeGroupedKQuant.Q5_K, 32) => "moe_grouped_matmul_q5_k_mmq_l128_n32.spv",
+        (MoeGroupedKQuant.Q6_K, 16) => "moe_grouped_matmul_q6_k_mmq_l128_n16.spv",
+        (MoeGroupedKQuant.Q6_K, 32) => "moe_grouped_matmul_q6_k_mmq_l128_n32.spv",
         _ => null,
     };
+
+    /// <summary>Whether <see cref="Select"/> would load the l128 form for <paramref name="q"/> / <paramref name="tileN"/> on this device.</summary>
+    public static bool SelectsL128(VulkanDevice device, string spvDir, MoeGroupedKQuant q, int tileN)
+        => L128Name(q, tileN) is { } name && Resolve(Environment.GetEnvironmentVariable(EnvVar), device.VendorId) && File.Exists(Path.Combine(spvDir, name));
 
     /// <summary>
     /// The file to load for a grouped MMQ variant: the l128 form when the policy selects it and its SPIR-V exists, else
@@ -39,11 +45,10 @@ internal static class GroupedMmqL128Policy
     /// </summary>
     public static string Select(VulkanDevice device, string spvDir, MoeGroupedKQuant q, int tileN, string shippedName)
     {
-        if (L128Name(q, tileN) is not { } name || !Resolve(Environment.GetEnvironmentVariable(EnvVar), device.VendorId))
-            return shippedName;
-        if (!File.Exists(Path.Combine(spvDir, name))) return shippedName;
+        if (!SelectsL128(device, spvDir, q, tileN)) return shippedName;
+        string name = L128Name(q, tileN)!;
         if (Interlocked.Exchange(ref _logged, 1) == 0)
-            Console.Error.WriteLine($"[vulkan] grouped MoE MMQ (Q4_K/Q5_K, 16/32-row tiles): l128 form (vendor 0x{device.VendorId:X4}; {EnvVar}=0/1 overrides)");
+            Console.Error.WriteLine($"[vulkan] grouped MoE MMQ (Q4_K/Q5_K/Q6_K, 16/32-row tiles): l128 form (vendor 0x{device.VendorId:X4}; {EnvVar}=0/1 overrides)");
         return name;
     }
 }

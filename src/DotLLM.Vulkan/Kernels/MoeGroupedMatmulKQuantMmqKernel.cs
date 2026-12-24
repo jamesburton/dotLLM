@@ -151,7 +151,9 @@ public sealed class MoeGroupedMatmulKQuantMmqKernel : IDisposable
     /// <summary>Loads the 16-row twin (#2239 prefill-B) when its SPIR-V exists; returns whether it is available.</summary>
     public bool EnsureSixteenRow(string spvDir)
     {
-        if (_v16 is null && _quant is MoeGroupedKQuant.Q4_K or MoeGroupedKQuant.Q5_K) _v16 = TryCreateVariant(_device, spvDir, _quant, 16);
+        // #2486: Q6_K has a 16-row twin only in the l128 form (the policy decides; the shipped Q6_K kernel is 32-row only).
+        if (_v16 is null && (_quant is MoeGroupedKQuant.Q4_K or MoeGroupedKQuant.Q5_K || GroupedMmqL128Policy.SelectsL128(_device, spvDir, _quant, 16)))
+            _v16 = TryCreateVariant(_device, spvDir, _quant, 16);
         return _v16 is not null;
     }
 

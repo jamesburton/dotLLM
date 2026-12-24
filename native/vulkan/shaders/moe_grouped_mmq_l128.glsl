@@ -13,7 +13,10 @@
 //   - 4 blocks (128 K) per barrier pair; rolled loops (the Intel compiler builds SIMD8; unrolling spills);
 //   - #545 two-level accumulation, flushed once per super-block.
 //
-// Includer defines: GQ_Q4K or GQ_Q5K; GBN (token rows per tile: 16 or 32).
+//   - Q6_K (symmetric): the values (q6 - 32) as signed bytes, and the fp16x2 slot holds the two per-16-element scales
+//     (d*sc_lo, d*sc_hi); no min term. Rows are byte-addressed (210-byte blocks), as in moe_grouped_matmul_q6_k_mmq_n32.
+//
+// Includer defines: GQ_Q4K, GQ_Q5K or GQ_Q6K; GBN (token rows per tile: 16 or 32).
 #extension GL_EXT_integer_dot_product : require
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -52,11 +55,31 @@ const uint A_WORDS = 4u;          // packed nibbles: low nibbles = elements 0..1
 #elif defined(GQ_Q5K)
 const uint SB_WORDS = 44u;        // 176-byte super-block: (d, dmin), scales[12], qh[32], qs[128]
 const uint A_WORDS = 8u;          // 5-bit values as bytes
+#elif defined(GQ_Q6K)
+const uint SB_BYTES = 210u;       // ql[128], qh[64], scales[16] (s8), fp16 d; NOT a whole number of words
+const uint A_WORDS = 8u;          // (q6 - 32) as signed bytes
 #else
-#error "define GQ_Q4K or GQ_Q5K"
+#error "define GQ_Q4K, GQ_Q5K or GQ_Q6K"
 #endif
 
-struct BlockA { uint qs[A_WORDS]; uint dm; };   // dm = packHalf2x16(d*sc, dmin*mn)
+#if defined(GQ_Q6K)
+uint read4Bytes(uint absByteOff) {
+    const uint idx = absByteOff >> 2u;
+    const uint ph = absByteOff & 3u;
+    const uint lo = weight[idx];
+    if (ph == 0u) return lo;
+    return (lo >> (ph * 8u)) | (weight[idx + 1u] << ((4u - ph) * 8u));
+}
+float readSByte(uint absByteOff) {
+    const uint b = (weight[absByteOff >> 2u] >> ((absByteOff & 3u) * 8u)) & 0xFFu;
+    return float(int(b) - int((b & 0x80u) << 1));
+}
+float readHalfAt(uint absByteOff) {
+    return unpackHalf2x16(read4Bytes(absByteOff) & 0xFFFFu).x;
+}
+#endif
+
+struct BlockA { uint qs[A_WORDS]; uint dm; };   // dm = packHalf2x16(d*sc, dmin*mn); Q6_K: (d*sc_lo, d*sc_hi)
 struct BlockB { int qs[8]; vec2 ds; };          // ds = (d_x, s_x), f32
 
 shared BlockA bufA[BM * BK_STEP];
@@ -119,6 +142,25 @@ void main() {
                 const uint sb = blk & 7u;
                 const uint bufIdx = ks * BM + rLocal;
                 if (mGlobal < pc.M) {
+#if defined(GQ_Q6K)
+                    const uint bb = ((expert * pc.M + mGlobal) * pc.blocksPerRow + (blk >> 3u)) * SB_BYTES;
+                    const uint hf = sb >> 2u;
+                    const uint group = sb & 3u;
+                    const uint qShift = group * 2u;
+                    const uint nShift = (group >> 1u) * 4u;
+                    for (uint w = 0u; w < 2u; w++) {
+                        const uint iw = loadIqsA * 2u + w;
+                        const uint ql = read4Bytes(bb + hf * 64u + (group & 1u) * 32u + iw * 4u);
+                        const uint qh = read4Bytes(bb + 128u + hf * 32u + iw * 4u);
+                        const uint v = ((ql >> nShift) & 0x0F0F0F0Fu) | (((qh >> qShift) & 0x03030303u) << 4u);
+                        // per-byte (v - 32) mod 256 without borrows: set bit 7, subtract 0x20 (every byte >= 0x80), flip bit 7 back
+                        bufA[bufIdx].qs[iw] = ((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                    }
+                    if (loadIqsA == 0u) {
+                        const float d = readHalfAt(bb + 208u);
+                        bufA[bufIdx].dm = packHalf2x16(d * vec2(readSByte(bb + 192u + sb * 2u), readSByte(bb + 193u + sb * 2u)));
+                    }
+#else
                     const uint sbBase = expertWeightBase + mGlobal * pc.rowUints + (blk >> 3u) * SB_WORDS;
                     const uint shift = (sb & 1u) * 4u;
 #if defined(GQ_Q4K)
@@ -155,6 +197,7 @@ void main() {
                         }
                         bufA[bufIdx].dm = packHalf2x16(unpackHalf2x16(w0) * vec2(float(sc), float(mn)));
                     }
+#endif
                 } else {
 #if defined(GQ_Q4K)
                     bufA[bufIdx].qs[loadIqsA] = 0u;
@@ -195,6 +238,15 @@ void main() {
                 for (uint cc = 0u; cc < TN; cc++) {
                     cacheB = bufB[ks * BN + warpC * WN + wsic * WSUBN + tiwc * TN + cc];
                     for (uint cr = 0u; cr < TM; cr++) {
+#if defined(GQ_Q6K)
+                        int qlo = 0, qhi = 0;
+                        for (uint iqs = 0u; iqs < 4u; iqs++) {
+                            qlo += dotPacked4x8EXT(int(cacheA[cr].qs[iqs]), cacheB.qs[iqs]);
+                            qhi += dotPacked4x8EXT(int(cacheA[cr].qs[iqs + 4u]), cacheB.qs[iqs + 4u]);
+                        }
+                        const vec2 dm = unpackHalf2x16(cacheA[cr].dm);
+                        part[(wsic * TN + cc) * TM + cr] += cacheB.ds.x * (dm.x * float(qlo) + dm.y * float(qhi));
+#else
                         int q = 0;
                         for (uint iqs = 0u; iqs < 8u; iqs++) {
 #if defined(GQ_Q4K)
@@ -207,6 +259,7 @@ void main() {
                         const vec2 dm = unpackHalf2x16(cacheA[cr].dm);
                         const vec2 ds = cacheB.ds;
                         part[(wsic * TN + cc) * TM + cr] += ds.x * dm.x * float(q) - dm.y * ds.y;
+#endif
                     }
                 }
             }

@@ -1126,9 +1126,11 @@ internal sealed class VulkanQwen3MoeHybridKernels : IDisposable
             if (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q5_K))
                 kernels.MoeGroupedQ5KMmq = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, MoeGroupedKQuant.Q5_K);
             if (VulkanQwen3MoeHybridTransformerModel.MoeTileSplit) kernels.MoeGroupedQ5KMmq?.EnsureSixteenRow(spvDir);   // #2239 prefill-B (A/B switch on at load)
-            // #2467: Q6_K banks (Qwen4-35B-A3B class C down). No 16-row twin, so a Q6_K layer never takes the prefill-B split.
+            // #2467: Q6_K banks (Qwen4-35B-A3B class C down). The shipped form has no 16-row twin; the Intel l128 form (#2486) does,
+            // so on Intel a Q6_K layer can take the prefill-B split too (EnsureSixteenRow returns false elsewhere).
             if (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Q6_K))
                 kernels.MoeGroupedQ6KMmq = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, MoeGroupedKQuant.Q6_K);
+            if (VulkanQwen3MoeHybridTransformerModel.MoeTileSplit) kernels.MoeGroupedQ6KMmq?.EnsureSixteenRow(spvDir);
             if (MoeGroupedMatmulKQuantMmqKernel.IsSupportedOn(device, spvDir, MoeGroupedKQuant.Iq4Xs))
                 kernels.MoeGroupedIq4XsMmq = MoeGroupedMatmulKQuantMmqKernel.Create(device, spvDir, MoeGroupedKQuant.Iq4Xs);
             kernels.SwiGluQuantizeRows = SwiGluQuantizeRowsKernel.TryCreate(device, spvDir);

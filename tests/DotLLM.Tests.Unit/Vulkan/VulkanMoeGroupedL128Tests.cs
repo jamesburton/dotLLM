@@ -86,7 +86,7 @@ internal sealed class GroupedMmqSpv : IDisposable
 }
 
 /// <summary>
-/// #2486: the grouped MMQ shaders in the llama.cpp mul_mmq layout (<c>moe_grouped_matmul_{q4_k,q5_k}_mmq_l128_n{16,32}</c>, the grouped
+/// #2486: the grouped MMQ shaders in the llama.cpp mul_mmq layout (<c>moe_grouped_matmul_{q4_k,q5_k,q6_k}_mmq_l128_n{16,32}</c>, the grouped
 /// port of #2480's <c>matmul_q4_k_mmq_l128</c>) and the shipped grouped forms, each against the CPU GEMM over the same packed bytes with
 /// UNQUANTIZED activations. Fixtures: uniform weights, the heterogeneous sub-block weights of #2480's review (scales over 0..63 with varying
 /// high bits, mins decoupled from scales; <see cref="Q4KFixtureStrengthTests"/>), and small activations (amax 1e-3 / 1e-5; every form
@@ -111,8 +111,30 @@ public sealed class VulkanMoeGroupedL128Tests
         "moe_grouped_matmul_q5_k_mmq_l128_n16", "moe_grouped_matmul_q5_k_mmq_l128_n32",
     ];
 
+    internal static readonly string[] Q6KShaders =
+    [
+        "moe_grouped_matmul_q6_k_mmq_n32",   // the shipped Q6_K form (#2467) has no 16-row twin
+        "moe_grouped_matmul_q6_k_mmq_l128_n16", "moe_grouped_matmul_q6_k_mmq_l128_n32",
+    ];
+
+    internal static IEnumerable<string> AllShaders => Q4KShaders.Concat(Q5KShaders).Concat(Q6KShaders);
+
     internal static int TileOf(string shader) => shader.EndsWith("_n16", StringComparison.Ordinal) ? 16 : 32;
-    internal static bool IsQ5(string shader) => shader.Contains("_q5_k_", StringComparison.Ordinal);
+    internal static string QuantOf(string shader) =>
+        shader.Contains("_q5_k_", StringComparison.Ordinal) ? "q5_k" : shader.Contains("_q6_k_", StringComparison.Ordinal) ? "q6_k" : "q4_k";
+    internal static int BlockBytes(string quant) => quant switch { "q5_k" => 176, "q6_k" => 210, _ => 144 };
+    internal static byte[] Quantize(string quant, float[] w, int m, int k) => quant switch
+    {
+        "q5_k" => Q5KFixture.QuantizeRows(w, m, k),
+        "q6_k" => Q6KFixture.QuantizeRows(w, m, k),
+        _ => Q4KFixture.QuantizeRows(w, m, k),
+    };
+    internal static float[] CpuGemm(string quant, byte[] w, float[] x, int m, int k, int n) => quant switch
+    {
+        "q5_k" => Q5KFixture.CpuGemmQ5K(w, x, m, k, n),
+        "q6_k" => Q6KFixture.CpuGemmQ6K(w, x, m, k, n),
+        _ => Q4KFixture.CpuGemmQ4K(w, x, m, k, n),
+    };
 
     public static IEnumerable<object[]> ParityCases()
     {
@@ -122,17 +144,17 @@ public sealed class VulkanMoeGroupedL128Tests
             (64, 2048, "16,15,17,1,0,33"),          // Qwen4 gate/up K, 8 super-blocks (four #545 flushes)
             (200, 256, "5,7,1,0,20,64"),
         ];
-        foreach (string s in Q4KShaders.Concat(Q5KShaders))
+        foreach (string s in AllShaders)
             foreach (var (m, k, counts) in shapes)
                 foreach (string fixture in new[] { "uniform", "hetero" })
                     yield return [s, m, k, counts, fixture, true];
-        foreach (string s in Q4KShaders.Concat(Q5KShaders))
+        foreach (string s in AllShaders)
             yield return [s, 130, 512, "3,0,17,40,1,16,15,31,32,33", "hetero", false];   // legacy 3-D grid
     }
 
     public static IEnumerable<object[]> SmallActivationCases()
     {
-        foreach (string s in Q4KShaders.Concat(Q5KShaders))
+        foreach (string s in AllShaders)
         {
             yield return [s, 1e-3f];
             yield return [s, 1e-5f];
@@ -154,9 +176,9 @@ public sealed class VulkanMoeGroupedL128Tests
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var device = VulkanDevice.Create();
         Skip.IfNot(device.HasIntegerDotProduct, "integer dot product unavailable.");
-        bool q5 = IsQ5(shader);
+        string quant = QuantOf(shader);
         int tileN = TileOf(shader);
-        using var kernel = GroupedMmqSpv.TryLoad(device, spvDir, shader, tileN, q5 ? 176 : 144)
+        using var kernel = GroupedMmqSpv.TryLoad(device, spvDir, shader, tileN, BlockBytes(quant))
             ?? throw new Xunit.Sdk.XunitException($"{shader}.spv missing.");
         using var quantRows = QuantizeQ8_1RowsKernel.TryCreate(device, spvDir) ?? throw new Xunit.Sdk.XunitException("quantize_q8_1_rows.spv missing.");
 
@@ -172,7 +194,7 @@ public sealed class VulkanMoeGroupedL128Tests
         for (int e = 0; e < numExperts; e++)
         {
             float[] w = fixture == "hetero" ? Q4KFixture.HeterogeneousWeights(rng, m, k, 0.5f) : Q4KFixture.RandomFloats(rng, m * k, 0.5f);
-            expertBytes[e] = q5 ? Q5KFixture.QuantizeRows(w, m, k) : Q4KFixture.QuantizeRows(w, m, k);
+            expertBytes[e] = Quantize(quant, w, m, k);
         }
         byte[] bank = expertBytes.SelectMany(b => b).ToArray();
         float[] x = Q4KFixture.RandomFloats(rng, rows * k, actRange);
@@ -183,7 +205,7 @@ public sealed class VulkanMoeGroupedL128Tests
             int n = expertRows[e];
             if (n == 0) continue;
             float[] xe = x.AsSpan((int)offsets[e] * k, n * k).ToArray();
-            float[] ye = q5 ? Q5KFixture.CpuGemmQ5K(expertBytes[e], xe, m, k, n) : Q4KFixture.CpuGemmQ4K(expertBytes[e], xe, m, k, n);
+            float[] ye = CpuGemm(quant, expertBytes[e], xe, m, k, n);
             ye.CopyTo(expected, (long)offsets[e] * m);
         }
 
@@ -239,7 +261,7 @@ public sealed class VulkanMoeGroupedL128Tests
     /// <c>DOTLLM_2486_TOKENS</c> (default 512) tokens routed top-8 at random. Arms: each shipped and l128 form on its own tile list, and the production
     /// split (experts with at most 16 rows on the 16-row kernel, the rest on the 32-row kernel) for both families. Per-arm driver statistics
     /// (<see cref="VulkanModule.CapturePipelineStatisticsEnvVar"/>) and the max |difference| against the shipped split are printed.
-    /// <c>DOTLLM_2486_QUANT</c> = q4_k (default), q5_k or both; <c>DOTLLM_2486_PASSES</c> (default 7).
+    /// <c>DOTLLM_2486_QUANT</c> = comma list of q4_k (default), q5_k, q6_k, or "all"; <c>DOTLLM_2486_PASSES</c> (default 7).
     /// </summary>
     [SkippableFact]
     public void Bench_Qwen4ExpertShapes()
@@ -278,33 +300,37 @@ public sealed class VulkanMoeGroupedL128Tests
         for (int e = 0, acc = 0; e <= numExperts; e++) { offsets[e] = (uint)acc; if (e < numExperts) acc += counts[e]; }
         _out.WriteLine($"tokens {tokens}, rows {rows}, experts with <=16 rows: {counts.Count(c => c <= 16)}, max rows {counts.Max()}, passes {passes}");
 
-        foreach (string q in quantSel == "both" ? new[] { "q4_k", "q5_k" } : new[] { quantSel })
+        string[] quants = quantSel is "all" or "both" ? new[] { "q4_k", "q5_k", "q6_k" } : quantSel.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        foreach (string q in quants)
         {
-            bool q5 = q == "q5_k";
-            int blockBytes = q5 ? 176 : 144;
-            string[] names = q5 ? Q5KShaders : Q4KShaders;
+            int blockBytes = BlockBytes(q);
+            string[] names = q switch { "q5_k" => Q5KShaders, "q6_k" => Q6KShaders, _ => Q4KShaders };
             var arms = names.Select(n => GroupedMmqSpv.TryLoad(device, spvDir, n, TileOf(n), blockBytes) ?? throw new Xunit.Sdk.XunitException($"{n}.spv missing")).ToArray();
             try
             {
                 foreach (var a in arms) _out.WriteLine($"  {a.Name}: {Describe(device, a.Pipeline.Pipeline)}");
                 foreach (var (m, k, label) in new[] { (512, 2048, "gate/up"), (2048, 512, "down") })
-                    TimeShape(device, quantRows, build, split, arms, offsets, counts, rows, numExperts, m, k, q5, passes, $"{q} {label} M={m} K={k}");
+                    TimeShape(device, quantRows, build, split, arms, offsets, counts, rows, numExperts, m, k, blockBytes, passes, $"{q} {label} M={m} K={k}");
             }
             finally { foreach (var a in arms) a.Dispose(); }
         }
     }
 
     private void TimeShape(VulkanDevice device, QuantizeQ8_1RowsKernel quantRows, MoeBuildTileListKernel build, MoeBuildTileListSplitKernel split,
-        GroupedMmqSpv[] arms, uint[] offsets, int[] counts, int rows, int numExperts, int m, int k, bool q5, int passes, string title)
+        GroupedMmqSpv[] arms, uint[] offsets, int[] counts, int rows, int numExperts, int m, int k, int blockBytes, int passes, string title)
     {
         var rng = new Random(m + k);
-        byte[] bank = new byte[(long)numExperts * m * (k / 256) * (q5 ? 176 : 144)];
+        byte[] bank = new byte[(long)numExperts * m * (k / 256) * blockBytes];
         rng.NextBytes(bank);
-        int blockBytes = q5 ? 176 : 144;
         for (long off = 0; off + blockBytes <= bank.Length; off += blockBytes)
         {
-            BitConverter.TryWriteBytes(bank.AsSpan((int)off, 2), (Half)(0.001f + (float)rng.NextDouble() * 0.01f));
-            BitConverter.TryWriteBytes(bank.AsSpan((int)off + 2, 2), (Half)(0.001f + (float)rng.NextDouble() * 0.01f));
+            if (blockBytes == 210)   // Q6_K: fp16 d at byte 208
+                BitConverter.TryWriteBytes(bank.AsSpan((int)off + 208, 2), (Half)(0.0005f + (float)rng.NextDouble() * 0.002f));
+            else
+            {
+                BitConverter.TryWriteBytes(bank.AsSpan((int)off, 2), (Half)(0.001f + (float)rng.NextDouble() * 0.01f));
+                BitConverter.TryWriteBytes(bank.AsSpan((int)off + 2, 2), (Half)(0.001f + (float)rng.NextDouble() * 0.01f));
+            }
         }
         float[] x = Q4KFixture.RandomFloats(rng, rows * k, 1f);
         int mTiles = (m + 63) / 64;
@@ -336,7 +362,8 @@ public sealed class VulkanMoeGroupedL128Tests
         int baseB = MoeBuildTileListSplitKernel.ListBBase(numExperts);
         const int argB = 2 * MoeBuildTileListKernel.ArgsStrideBytes;
 
-        // arms: 0 old n16, 1 old n32, 2 l128 n16, 3 l128 n32; plus the two splits
+        // arms: each loaded form on its own tile list, plus the production split per family (the shipped Q6_K form is 32-row only, so its
+        // "split" is the single 32-row list)
         var labels = new List<string>();
         var recorders = new List<Action<nint>>();
         foreach (var a in arms)
@@ -345,14 +372,20 @@ public sealed class VulkanMoeGroupedL128Tests
             labels.Add(arm.Name.Replace("moe_grouped_matmul_", "", StringComparison.Ordinal));
             recorders.Add(cmd => arm.RecordIndirect(cmd, bufW, bufXq, bufXds, arm.TileN == 16 ? off16 : off32, bufY, arm.TileN == 16 ? args16 : args32, 0, m, k, rows, numExperts));
         }
-        foreach (var (lo, hi, label) in new[] { (arms[0], arms[1], "split shipped (n16+n32)"), (arms[2], arms[3], "split l128 (n16+n32)") })
+        GroupedMmqSpv? Find(bool l128, int tile) => arms.FirstOrDefault(a => a.TileN == tile && a.Name.Contains("_l128_", StringComparison.Ordinal) == l128);
+        foreach (bool l128 in new[] { false, true })
         {
-            labels.Add(label);
-            recorders.Add(cmd =>
-            {
-                lo.RecordIndirect(cmd, bufW, bufXq, bufXds, offSp, bufY, argsSp, 0, m, k, rows, numExperts);
-                hi.RecordIndirect(cmd, bufW, bufXq, bufXds, offSp, bufY, argsSp, argB, m, k, rows, numExperts, tileListBase: baseB);
-            });
+            var lo = Find(l128, 16);
+            var hi = Find(l128, 32)!;
+            labels.Add(l128 ? "split l128 (n16+n32)" : lo is null ? "shipped n32 (no split)" : "split shipped (n16+n32)");
+            if (lo is null)
+                recorders.Add(cmd => hi.RecordIndirect(cmd, bufW, bufXq, bufXds, off32, bufY, args32, 0, m, k, rows, numExperts));
+            else
+                recorders.Add(cmd =>
+                {
+                    lo.RecordIndirect(cmd, bufW, bufXq, bufXds, offSp, bufY, argsSp, 0, m, k, rows, numExperts);
+                    hi.RecordIndirect(cmd, bufW, bufXq, bufXds, offSp, bufY, argsSp, argB, m, k, rows, numExperts, tileListBase: baseB);
+                });
         }
 
         float[] RunOnce(int i)
