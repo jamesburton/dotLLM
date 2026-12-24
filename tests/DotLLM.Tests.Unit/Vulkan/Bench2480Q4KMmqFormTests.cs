@@ -2,6 +2,7 @@ using DotLLM.Vulkan;
 using DotLLM.Vulkan.Interop;
 using DotLLM.Vulkan.Kernels;
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using Xunit;
 using Xunit.Abstractions;
@@ -18,7 +19,9 @@ namespace DotLLM.Tests.Unit.Vulkan;
 /// <para>Arms (A = shipping):</para>
 /// <list type="bullet">
 /// <item>A <c>matmul_q4_k_mmq</c>, B <c>_sdot</c> (A with OpSDot), P <c>_pre545</c> (A one-level, register-pressure arm);</item>
-/// <item>C <c>_l128_accsat</c>, D <c>_l128</c> (llama form, OpSDot, two-level), D1 <c>_l128_1l</c> (llama form, one-level);</item>
+/// <item>C <c>_l128_accsat</c> (D with OpSDotAccSat), D <c>_l128</c> (llama layout, OpSDot, two-level, rolled loops, fp16 scales: the
+/// Intel default), U <c>_l128_unrolled</c> (the same layout literal-unrolled with f32 scales: the compile-form red arm), S
+/// <c>_l128_spec1l</c> (spec-constant tile sizes, one-level: llama.cpp's own compile form);</item>
 /// <item><c>A@s</c> / <c>D@s</c>: the same module pinned to <c>requiredSubgroupSize</c> s (8/16/32 where supported). No subgroup
 /// operations are used, so pins are numerically inert.</item>
 /// </list>
@@ -89,7 +92,7 @@ public sealed class Bench2480Q4KMmqFormTests
         Skip.IfNot(device.HasIntegerDotProduct, "No VK_KHR_shader_integer_dot_product.");
 
         var sb = new StringBuilder();
-        sb.AppendLine($"Device: {device.DeviceName} (VendorId 0x{device.VendorId:X4}), subgroup default {device.SubgroupSize}, "
+        sb.AppendLine(CultureInfo.InvariantCulture, $"Device: {device.DeviceName} (VendorId 0x{device.VendorId:X4}), subgroup default {device.SubgroupSize}, "
                     + $"control={device.HasSubgroupSizeControl} [{device.MinSubgroupSize}..{device.MaxSubgroupSize}]");
 
         var arms = new List<Arm>
@@ -99,7 +102,8 @@ public sealed class Bench2480Q4KMmqFormTests
             new("P", "matmul_q4_k_mmq_pre545", 0, "ours-1l"),
             new("C", "matmul_q4_k_mmq_l128_accsat", 0, "llama"),
             new("D", MatMulQ4KMmqKernel.L128ShaderName, 0, "llama"),
-            new("D1", "matmul_q4_k_mmq_l128_1l", 0, "llama-1l"),
+            new("U", "matmul_q4_k_mmq_l128_unrolled", 0, "llama-unrolled"),
+            new("S", "matmul_q4_k_mmq_l128_spec1l", 0, "llama-spec-1l"),
         };
         foreach (uint pin in new uint[] { 8, 16, 32 })
         {
@@ -133,7 +137,7 @@ public sealed class Bench2480Q4KMmqFormTests
                 MatMulQ4KMmqKernel? k = MatMulQ4KMmqKernel.TryCreate(device, spvDir, arm.Shader, arm.Pin);
                 if (k is null)
                 {
-                    sb.AppendLine($"  arm {arm.Label}: {arm.Shader}.spv missing, dropped");
+                    sb.AppendLine(CultureInfo.InvariantCulture, $"  arm {arm.Label}: {arm.Shader}.spv missing, dropped");
                     arms.Remove(arm);
                     continue;
                 }
@@ -143,16 +147,16 @@ public sealed class Bench2480Q4KMmqFormTests
             sb.AppendLine();
             sb.AppendLine("Pipeline executables / statistics:");
             foreach (Arm arm in arms)
-                sb.AppendLine($"  {arm.Label,-6} {arm.Shader}{(arm.Pin != 0 ? $" pin={arm.Pin}" : "")}: {Describe(device, kernels[arm.Label].PipelineHandle)}");
+                sb.AppendLine(CultureInfo.InvariantCulture, $"  {arm.Label,-6} {arm.Shader}{(arm.Pin != 0 ? $" pin={arm.Pin}" : "")}: {Describe(device, kernels[arm.Label].PipelineHandle)}");
             _out.WriteLine(sb.ToString());
             sb.Clear();
 
             OracleAndIdentityGate(device, quant, arms, kernels);
-            if (Environment.GetEnvironmentVariable("DOTLLM_2480_STATS_ONLY") == "1")
+            if (string.Equals(Environment.GetEnvironmentVariable("DOTLLM_2480_STATS_ONLY"), "1", StringComparison.Ordinal))
                 return;
 
             bool small = string.Equals(Environment.GetEnvironmentVariable("DOTLLM_2480_SHAPES"), "small", StringComparison.OrdinalIgnoreCase);
-            int passes = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_2480_PASSES"), out int p) && p > 0 ? p : 7;
+            int passes = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_2480_PASSES"), System.Globalization.CultureInfo.InvariantCulture, out int p) && p > 0 ? p : 7;
             foreach ((int n, int m, int k) in small ? SmallShapes : GlimmerShapes)
                 TimeShape(device, quant, arms, kernels, n, m, k, passes);
         }
@@ -210,7 +214,7 @@ public sealed class Bench2480Q4KMmqFormTests
             double es = 0;
             for (int i = 0; i < a.Length; i++) { double d = a[i] - expected[i]; es += d * d; }
             double rel = Math.Sqrt(es / a.Length) / rms;
-            report.AppendLine($"  {arm.Label,-6} {rel:E3}");
+            report.AppendLine(CultureInfo.InvariantCulture, $"  {arm.Label,-6} {rel:E3}");
             Assert.True(rel < 2e-2, $"arm {arm.Label} ({arm.Shader}) fails the oracle gate: rel RMS {rel:E3}");
         }
         foreach ((string anchor, string[] group) in new[] { ("A", new[] { "B", "A@8", "A@16", "A@32" }), ("D", new[] { "C", "D@8", "D@16", "D@32" }) })
@@ -222,7 +226,7 @@ public sealed class Bench2480Q4KMmqFormTests
                 int diff = 0;
                 for (int i = 0; i < reference.Length; i++)
                     if (BitConverter.SingleToInt32Bits(reference[i]) != BitConverter.SingleToInt32Bits(other[i])) diff++;
-                report.AppendLine($"  bit-identity {label} vs {anchor}: {diff} differing of {reference.Length}");
+                report.AppendLine(CultureInfo.InvariantCulture, $"  bit-identity {label} vs {anchor}: {diff} differing of {reference.Length}");
                 Assert.True(diff == 0, $"arm {label} must be bit-identical to {anchor}; {diff} outputs differ.");
             }
         }
@@ -259,7 +263,7 @@ public sealed class Bench2480Q4KMmqFormTests
         double flop = 2.0 * n * m * k;
         double aMed = Median(times["A"]);
         var sb = new StringBuilder();
-        sb.AppendLine($"Shape n={n} m={m} k={k}: {passes} passes (median, min-max ms), ratio = A / arm (>1 = faster than shipping)");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"Shape n={n} m={m} k={k}: {passes} passes (median, min-max ms), ratio = A / arm (>1 = faster than shipping)");
         sb.AppendLine("| arm | shader | pin | ms median (min-max) | TFLOP/s | A/arm | max|d| vs A / rms |");
         sb.AppendLine("|---|---|---:|---:|---:|---:|---:|");
         foreach (Arm arm in arms)
@@ -270,7 +274,7 @@ public sealed class Bench2480Q4KMmqFormTests
             float[] o = bufs.RunAndDownload(kernels[arm.Label]);
             double maxD = 0;
             for (int i = 0; i < o.Length; i++) maxD = Math.Max(maxD, Math.Abs(o[i] - refOut[i]));
-            sb.AppendLine($"| {arm.Label} | {arm.Shader} | {arm.Pin} | {med:F2} ({t[0]:F2}-{t[^1]:F2}) | {flop / (med * 1e9):F2} | {aMed / med:F3} | {maxD / rms:E2} |");
+            sb.AppendLine(CultureInfo.InvariantCulture, $"| {arm.Label} | {arm.Shader} | {arm.Pin} | {med:F2} ({t[0]:F2}-{t[^1]:F2}) | {flop / (med * 1e9):F2} | {aMed / med:F3} | {maxD / rms:E2} |");
         }
         _out.WriteLine(sb.ToString());
     }

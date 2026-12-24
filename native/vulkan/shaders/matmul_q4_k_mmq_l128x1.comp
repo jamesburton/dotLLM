@@ -1,9 +1,0 @@
-#version 450
-// #2480 PROBE ARM x1: llama.cpp-layout Q4_K MMQ compile-form variant (unroll=0 spec=0 f16scale=0 two-level=1). See matmul_q4_k_mmq_l128.glsl.
-#extension GL_GOOGLE_include_directive : require
-#define MMQ_L128_ACCSAT 0
-#define MMQ_L128_TWO_LEVEL 1
-#define MMQ_L128_UNROLL 0
-#define MMQ_L128_SPEC 0
-#define MMQ_L128_F16SCALE 0
-#include "matmul_q4_k_mmq_l128.glsl"

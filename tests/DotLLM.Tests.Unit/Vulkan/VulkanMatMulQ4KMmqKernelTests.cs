@@ -50,7 +50,8 @@ public class VulkanMatMulQ4KMmqKernelTests
             MatMulQ4KMmqKernel.L128ShaderName,
             "matmul_q4_k_mmq_sdot",
             "matmul_q4_k_mmq_l128_accsat",
-            "matmul_q4_k_mmq_l128_1l",
+            "matmul_q4_k_mmq_l128_unrolled",
+            "matmul_q4_k_mmq_l128_spec1l",
         ];
         foreach (string shader in shaders)
             foreach ((int n, int m, int k) in Shapes)

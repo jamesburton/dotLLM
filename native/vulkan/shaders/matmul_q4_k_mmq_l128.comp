@@ -1,6 +1,9 @@
 #version 450
-// Q4_K MMQ, llama.cpp-layout form (#2480): OpSDot + add, #545 two-level accumulation. See matmul_q4_k_mmq_l128.glsl.
+// Q4_K MMQ, llama.cpp-layout form (#2480; the Intel default): OpSDot + add, #545 two-level accumulation, rolled loops, fp16x2 scales in shared memory. See matmul_q4_k_mmq_l128.glsl.
 #extension GL_GOOGLE_include_directive : require
 #define MMQ_L128_ACCSAT 0
 #define MMQ_L128_TWO_LEVEL 1
+#define MMQ_L128_UNROLL 0
+#define MMQ_L128_SPEC 0
+#define MMQ_L128_F16SCALE 1
 #include "matmul_q4_k_mmq_l128.glsl"

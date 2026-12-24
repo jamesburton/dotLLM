@@ -1,5 +1,5 @@
 #version 450
-// #2480 PROBE ARM x4: llama.cpp-layout Q4_K MMQ compile-form variant (unroll=1 spec=1 f16scale=1 two-level=0). See matmul_q4_k_mmq_l128.glsl.
+// #2480 PROBE ARM (llama.cpp-faithful compile form): spec-constant tile sizes + [[unroll]], fp16 scales, one-level sums (0 scratch on the Arc). See matmul_q4_k_mmq_l128.glsl.
 #extension GL_GOOGLE_include_directive : require
 #define MMQ_L128_ACCSAT 0
 #define MMQ_L128_TWO_LEVEL 0

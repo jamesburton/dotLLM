@@ -70,6 +70,9 @@ public sealed class MatMulQ4KMmqKernel : IDisposable
     /// </summary>
     public static MatMulQ4KMmqKernel? TryCreate(VulkanDevice device, string spvDir)
     {
+        // Diagnostic seam: run any shader with this kernel's bindings, push constants and 64x64 grid (probe arms, mutants).
+        if (Environment.GetEnvironmentVariable(ShaderOverrideEnvVar) is { Length: > 0 } forced)
+            return TryCreate(device, spvDir, forced);
         bool l128 = ResolveL128(Environment.GetEnvironmentVariable(L128EnvVar), device.VendorId);
         if (l128 && TryCreate(device, spvDir, L128ShaderName) is { } kernel)
             return kernel;
@@ -79,7 +82,11 @@ public sealed class MatMulQ4KMmqKernel : IDisposable
     /// <summary>The 256-thread, byte-expanded form (#139/#545); the default off Intel.</summary>
     internal const string ShippingShaderName = "matmul_q4_k_mmq";
 
-    /// <summary>The llama.cpp-layout form (#2480): 128 threads x 32 outputs, packed nibbles, one vec2 per block.</summary>
+    /// <summary>
+    /// The llama.cpp-layout form (#2480): 128 threads x 32 outputs, packed nibbles, one fp16x2 scale pair per block, 4 blocks per
+    /// barrier pair, rolled loops. On the Arc it compiles at SIMD8 with ~0.5 KB scratch (the shipping form: 1.1 KB; the same layout
+    /// literal-unrolled: ~10 KB) and runs the Glimmer GEMMs 1.9-2.9x faster than <see cref="ShippingShaderName"/>.
+    /// </summary>
     internal const string L128ShaderName = "matmul_q4_k_mmq_l128";
 
     /// <summary>
@@ -87,6 +94,9 @@ public sealed class MatMulQ4KMmqKernel : IDisposable
     /// <c>1</c> = on, <c>0</c> = off, unset/anything else = the vendor default (ON for Intel, off elsewhere).
     /// </summary>
     public const string L128EnvVar = "DOTLLM_VULKAN_Q4K_MMQ_L128";
+
+    /// <summary>Diagnostic: the exact shader base name to load (overrides <see cref="L128EnvVar"/>); for A/B arms and mutant runs.</summary>
+    public const string ShaderOverrideEnvVar = "DOTLLM_VULKAN_Q4K_MMQ_SHADER";
 
     /// <summary>Intel PCI vendor id.</summary>
     internal const uint IntelVendorId = 0x8086;
