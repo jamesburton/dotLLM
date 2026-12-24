@@ -2326,8 +2326,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// <summary>
     /// #2467: runtime switch for the dp4a grouped Q6_K MMQ (read per layer record, so the probe can A/B it in one process:
     /// <c>set VulkanQwen3MoeHybridTransformerModel.GroupedQ6KMmqEnabled 0</c> restores the per-row fallback of a Q6_K layer).
+    /// <c>DOTLLM_VK_MOE_Q6K_MMQ=0</c> sets the initial value (for an end-to-end <c>dotllm bench</c> A/B in one binary).
     /// </summary>
-    internal static bool GroupedQ6KMmqEnabled { get; set; } = true;
+    internal static bool GroupedQ6KMmqEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_Q6K_MMQ") != "0";
 
     /// <summary>
     /// #2467: the grouped Q6_K MMQ serves a Q6_K bank only where the device has NO cooperative-matrix grouped Q6_K kernel. With coopmat, a layer with
