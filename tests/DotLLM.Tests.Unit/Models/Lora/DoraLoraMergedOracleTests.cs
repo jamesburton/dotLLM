@@ -456,7 +456,7 @@ public sealed class DoraLoraMergedOracleTests : IDisposable
         [
             QuantizationType.F32, QuantizationType.F16, QuantizationType.BF16, QuantizationType.Q8_0, QuantizationType.Q5_0, QuantizationType.Q5_1,
             QuantizationType.Q4_0, QuantizationType.Q4_1, QuantizationType.Q2_K, QuantizationType.Q3_K, QuantizationType.Q4_K, QuantizationType.Q5_K,
-            QuantizationType.Q6_K, QuantizationType.IQ4_NL, QuantizationType.IQ4_XS,
+            QuantizationType.Q6_K, QuantizationType.IQ4_NL, QuantizationType.IQ4_XS, QuantizationType.MXFP4,   // MXFP4: nemochonk's routed experts (#2477)
         ];
         foreach (var b in bases)
             foreach (var f in new[] { LoraWeightDType.F32, LoraWeightDType.F16, LoraWeightDType.BF16, LoraWeightDType.Q8_0 })
@@ -482,6 +482,10 @@ public sealed class DoraLoraMergedOracleTests : IDisposable
                 return bytes;
             case QuantizationType.BF16:
                 for (long i = 0; i < (long)rows * k; i++) BitConverter.TryWriteBytes(bytes.AsSpan((int)i * 2, 2), (ushort)(BitConverter.SingleToUInt32Bits((float)(Gauss(rng) * 0.1)) >> 16));
+                return bytes;
+            case QuantizationType.MXFP4:
+                // 17-byte blocks: one E8M0 scale byte, then 16 nibble bytes; scales near 2^-5 keep the decoded values small and finite
+                for (long off = 0; off + 17 <= bytes.Length; off += 17) bytes[off] = (byte)(127 - 5 - rng.Next(3));
                 return bytes;
             case QuantizationType.Q8_0: case QuantizationType.Q4_0: case QuantizationType.Q5_0: case QuantizationType.IQ4_NL:
                 halfOffsets = [0]; blockElems = 32; break;

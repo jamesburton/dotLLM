@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Numerics.Tensors;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Cpu.Kernels;
@@ -31,9 +32,9 @@ internal delegate void NemoChonkTraceSink(string name, ReadOnlySpan<float> data,
 /// <para><b>Precision and memory.</b> Weights are read in place from the mmap'd GGUF (Q8_0, MXFP4 and F32 kernels; nothing expanded). K/V and indexer keys
 /// are stored F16; the recurrent state is F32 (the existing GDN/SSM policy, #1144). Activations are transient F32 scratch.</para>
 /// <para>The nextn (MTP) block is present in the file and deliberately not loaded: MTP is phase 3 of the epic. The model owns its sequence state; positions
-/// must continue it and a call at position 0 restarts it. An external <see cref="IKvCache"/> is ignored. No runtime LoRA yet (phase 5 of the epic).</para>
+/// must continue it and a call at position 0 restarts it. An external <see cref="IKvCache"/> is ignored. Runtime LoRA / DoRA at every linear site: <c>NemoChonkTransformerModel.Lora.cs</c> (#2477).</para>
 /// </remarks>
-public sealed unsafe class NemoChonkTransformerModel : IModel
+public sealed unsafe partial class NemoChonkTransformerModel : IModel
 {
     private readonly record struct MatRef(nint Ptr, QuantizationType Qt, int In, int Out);
 
@@ -296,12 +297,13 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
         ArgumentNullException.ThrowIfNull(state);
         int T = tokenIds.Length;
         if (T == 0 || T != positions.Length) throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
-        if (ReferenceEquals(state, _defaultState) && positions[0] == 0 && state.Length != 0) state.Reset();
+        if (ReferenceEquals(state, _defaultState) && positions[0] == 0 && (state.Length != 0 || state.AdapterBinding.IsBound)) state.Reset();   // a bound state at length 0 is one a failed first forward left behind
         for (int i = 0; i < T; i++)
             if (positions[i] != state.Length + i)
                 throw new ArgumentException($"nemochonk keeps its own sequence state: positions[{i}] = {positions[i]} but the state is at {state.Length + i}.");
         if ((long)state.Length + T > Config.MaxSequenceLength)
             throw new ArgumentOutOfRangeException(nameof(positions), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
+        state.AdapterBinding.Bind(_lora, nameof(NemoChonkSequenceState));   // a state advanced under one adapter (or the base model) is never continued by another (#2477)
         if (T <= PrefillSliceTokens)
             return ForwardBody(tokenIds, deviceId, state, lastTokenLogitsOnly, dst: null)!;
 
@@ -357,6 +359,7 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
                 if ((uint)id >= (uint)_vocab)
                     throw new ArgumentOutOfRangeException(nameof(tokenIds), $"Token ID {id} at position {t} is out of range [0, {_vocab}).");
                 Dequantize.ToFloat32(_tokenEmbed + (nint)(id * rowBytes), H, _tokenEmbedQt, s0.AsSpan(t * H, H));
+                if (_lora is { } embAdapter) EmbeddingLora(embAdapter, id, s0.AsSpan(t * H, H));   // #2334: the delta joins the embedding row before the stream copy
             }
             s0.AsSpan(0, T * H).CopyTo(s1);
             s0.AsSpan(0, T * H).CopyTo(s2);
@@ -396,11 +399,13 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
             if (dst != null)
             {
                 Gemm(_output, cur.AsSpan(first * H, rows * H), new Span<float>(dst, rows * _vocab), rows);
+                HeadLora(cur, first, rows, dst);
                 st.Length += T;
                 return null;
             }
             var result = UnmanagedTensor.Allocate(new TensorShape(rows, _vocab), DType.Float32, deviceId);
             Gemm(_output, cur.AsSpan(first * H, rows * H), new Span<float>((void*)result.DataPointer, rows * _vocab), rows);
+            HeadLora(cur, first, rows, (float*)result.DataPointer);
             st.Length += T;
             return result;
         }
@@ -455,9 +460,9 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
         float[] beta = pool.Rent(T * r * hs), decay = pool.Rent(T * hs), o = pool.Rent(T * inner), gate = pool.Rent(T * inner);
         try
         {
-            Gemm(blk.Q, x.AsSpan(0, T * H), q, T);
-            Gemm(blk.K, x.AsSpan(0, T * H), k, T);
-            Gemm(blk.V, x.AsSpan(0, T * H), vv, T);
+            GemmSite(blk.Q, NemoChonkLoraSites.AttnQ, blk.Index, x.AsSpan(0, T * H), q, T);
+            GemmSite(blk.K, NemoChonkLoraSites.AttnK, blk.Index, x.AsSpan(0, T * H), k, T);
+            GemmSite(blk.V, NemoChonkLoraSites.AttnV, blk.Index, x.AsSpan(0, T * H), vv, T);
             for (int t = 0; t < T; t++)
             {
                 q.AsSpan(t * qW, qW).CopyTo(qkv.AsSpan(t * C));
@@ -468,9 +473,9 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
             fixed (float* qp = qkv, cp = conv)
                 NemoChonkOps.CausalConvSilu(slot.Conv, qp, (float*)blk.Conv1d, cp, T, C, _n.SsmConvKernel, _pool);
 
-            Gemm(blk.Beta, x.AsSpan(0, T * H), beta, T);
+            GemmSite(blk.Beta, NemoChonkLoraSites.SsmBeta, blk.Index, x.AsSpan(0, T * H), beta, T);
             TensorPrimitives.Sigmoid(beta.AsSpan(0, T * r * hs), beta.AsSpan(0, T * r * hs));
-            Gemm(blk.Alpha, x.AsSpan(0, T * H), decay, T);
+            GemmSite(blk.Alpha, NemoChonkLoraSites.SsmAlpha, blk.Index, x.AsSpan(0, T * H), decay, T);
             var a = F(blk.SsmA, hs); var dt = F(blk.DtBias, hs);
             for (int t = 0; t < T; t++)
                 for (int h = 0; h < hs; h++)
@@ -484,7 +489,7 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
             Trace?.Invoke($"gdp_out-{blk.Index}", o.AsSpan(0, T * inner), T, inner);
 
             // out * silu(attn_gate x), per-head RMSNorm, * ssm_norm, attn_output.
-            Gemm(blk.Gate, x.AsSpan(0, T * H), gate, T);
+            GemmSite(blk.Gate, NemoChonkLoraSites.AttnGate, blk.Index, x.AsSpan(0, T * H), gate, T);
             var gs = gate.AsSpan(0, T * inner);
             var sig = gs; // silu(z) = z * sigmoid(z)
             float[] tmp = pool.Rent(T * inner);
@@ -499,7 +504,7 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
             for (int t = 0; t < T; t++)
                 for (int h = 0; h < hs; h++)
                     RmsNorm.Execute(o.AsSpan(t * inner + h * v, v), nw.Slice(h * v, v), _rmsEps, o.AsSpan(t * inner + h * v, v));
-            Gemm(blk.Out, o.AsSpan(0, T * inner), y, T);
+            GemmSite(blk.Out, NemoChonkLoraSites.AttnOutput, blk.Index, o.AsSpan(0, T * inner), y, T);
         }
         finally
         {
@@ -519,15 +524,15 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
         int[] sel = ArrayPool<int>.Shared.Rent(Math.Max(1, T * topK)), counts = ArrayPool<int>.Shared.Rent(T);
         try
         {
-            Gemm(blk.Q, x.AsSpan(0, T * H), q, T);
-            Gemm(blk.K, x.AsSpan(0, T * H), k, T);
-            Gemm(blk.V, x.AsSpan(0, T * H), v, T);
+            GemmSite(blk.Q, NemoChonkLoraSites.AttnQ, blk.Index, x.AsSpan(0, T * H), q, T);
+            GemmSite(blk.K, NemoChonkLoraSites.AttnK, blk.Index, x.AsSpan(0, T * H), k, T);
+            GemmSite(blk.V, NemoChonkLoraSites.AttnV, blk.Index, x.AsSpan(0, T * H), v, T);
             var slot = st.Attn[blk.Ordinal];
             TensorPrimitives.ConvertToHalf(k.AsSpan(0, T * hd), new Span<Half>(slot.K + (long)start * hd, T * hd));
             TensorPrimitives.ConvertToHalf(v.AsSpan(0, T * hd), new Span<Half>(slot.V + (long)start * hd, T * hd));
 
             // Indexer keys: LayerNorm(indexer_attn_k x) with weight and bias, cached for every token (llama.cpp cpy_k before the top-k).
-            Gemm(blk.IdxK, x.AsSpan(0, T * H), ik, T);
+            GemmSite(blk.IdxK, NemoChonkLoraSites.IndexerK, blk.Index, x.AsSpan(0, T * H), ik, T);
             bool noBias = Mutant == NemoChonkModelMutant.IndexerNormNoBias;
             var zeroB = noBias ? new float[Math.Max(H, id)] : null;
             for (int t = 0; t < T; t++)
@@ -542,8 +547,8 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
                 {
                     for (int t = 0; t < T; t++)
                         NemoChonkOps.LayerNorm(x.AsSpan(t * H, H), F(blk.IdxQNormW, H), noBias ? zeroB.AsSpan(0, H) : F(blk.IdxQNormB, H), _n.LayerNormEpsilon, xn.AsSpan(t * H, H));
-                    Gemm(blk.IdxQ, xn.AsSpan(0, T * H), iq, T);
-                    Gemm(blk.IdxProj, x.AsSpan(0, T * H), iw, T);
+                    GemmSite(blk.IdxQ, NemoChonkLoraSites.IndexerQ, blk.Index, xn.AsSpan(0, T * H), iq, T);
+                    GemmSite(blk.IdxProj, NemoChonkLoraSites.IndexerProj, blk.Index, x.AsSpan(0, T * H), iw, T);
                     TensorPrimitives.Multiply(iw.AsSpan(0, T * ih), 1f / MathF.Sqrt((float)ih * id), iw.AsSpan(0, T * ih));
                     fixed (float* qp = iq, wp = iw)
                     fixed (int* sp = sel, cp = counts)
@@ -555,7 +560,7 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
             fixed (int* sp = sel, cp = counts)
                 NemoChonkOps.MqaAttention(qp, slot.K, slot.V, ap, start, T, nh, hd, 1f / MathF.Sqrt(hd),
                                           anySparse ? sp : null, anySparse ? cp : null, topK, _pool);
-            Gemm(blk.Out, att.AsSpan(0, T * nh * hd), y, T);
+            GemmSite(blk.Out, NemoChonkLoraSites.AttnOutput, blk.Index, att.AsSpan(0, T * nh * hd), y, T);
         }
         finally
         {
@@ -572,9 +577,9 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
         float[] h = ArrayPool<float>.Shared.Rent(T * ff);
         try
         {
-            Gemm(blk.Up, x.AsSpan(0, T * _hidden), h, T);
+            GemmSite(blk.Up, NemoChonkLoraSites.FfnUp, blk.Index, x.AsSpan(0, T * _hidden), h, T);
             NemoChonkOps.ReluClampSquared(h.AsSpan(0, T * ff), NemoChonkConfig.ReluClamp);
-            Gemm(blk.Down, h.AsSpan(0, T * ff), y, T);
+            GemmSite(blk.Down, NemoChonkLoraSites.FfnDown, blk.Index, h.AsSpan(0, T * ff), y, T);
         }
         finally { ArrayPool<float>.Shared.Return(h); }
     }
@@ -589,13 +594,21 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
         float[] selWeight = pool.Rent(T * K);
         try
         {
-            Gemm(blk.Router, routed.AsSpan(0, T * H), logits, T);
+            float[]? lateRouterDelta = null;   // test-only mutant: the router delta joins the probabilities after the sigmoid
+            if (LoraMutant == NemoChonkLoraMutant.RouterDeltaAfterSigmoid && _lora is not null)
+            {
+                Gemm(blk.Router, routed.AsSpan(0, T * H), logits, T);
+                lateRouterDelta = new float[T * E];
+                fixed (float* xp = routed) fixed (float* dp = lateRouterDelta) LayerLora(blk.Index, NemoChonkLoraSites.Router, xp, dp, T, H, E);
+            }
+            else GemmSite(blk.Router, NemoChonkLoraSites.Router, blk.Index, routed.AsSpan(0, T * H), logits, T);
             var bias = F(blk.ExpBias, E);
             Span<float> prob = stackalloc float[E], score = stackalloc float[E];
             for (int t = 0; t < T; t++)
             {
                 var lg = logits.AsSpan(t * E, E);
                 TensorPrimitives.Sigmoid(lg, prob);
+                if (lateRouterDelta is not null) TensorPrimitives.Add(prob, lateRouterDelta.AsSpan(t * E, E), prob);
                 if (_n.RouterBiasOnLogits) TensorPrimitives.Add(lg, bias, score);
                 else TensorPrimitives.Add(prob, bias, score);
                 var idx = selExpert.AsSpan(t * K, K);
@@ -606,7 +619,7 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
                 for (int i = 0; i < K; i++) selWeight[t * K + i] = prob[idx[i]] / div * _n.ExpertWeightsScale;
             }
 
-            Gemm(blk.LatentDown, routed.AsSpan(0, T * H), x0, T);
+            GemmSite(blk.LatentDown, NemoChonkLoraSites.LatentDown, blk.Index, routed.AsSpan(0, T * H), x0, T);
             Array.Clear(latOut, 0, T * lat);
             ExecuteExperts(blk, x0, latOut, selExpert, selWeight, T, K, E, lat, blk.ExpertFf);
             if (Mutant != NemoChonkModelMutant.NoRoutedNorm)
@@ -614,15 +627,15 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
                 var rn = F(blk.RoutedNorm, lat);
                 for (int t = 0; t < T; t++) RmsNorm.Execute(latOut.AsSpan(t * lat, lat), rn, _rmsEps, latOut.AsSpan(t * lat, lat));
             }
-            Gemm(blk.LatentUp, latOut.AsSpan(0, T * lat), up, T);
+            GemmSite(blk.LatentUp, NemoChonkLoraSites.LatentUp, blk.Index, latOut.AsSpan(0, T * lat), up, T);
 
             int sff = blk.SharedUp.Out;
             float[] sh = pool.Rent(T * sff);
             try
             {
-                Gemm(blk.SharedUp, x.AsSpan(0, T * H), sh, T);
+                GemmSite(blk.SharedUp, NemoChonkLoraSites.SharedUp, blk.Index, x.AsSpan(0, T * H), sh, T);
                 NemoChonkOps.ReluClampSquared(sh.AsSpan(0, T * sff), NemoChonkConfig.ReluClamp);
-                Gemm(blk.SharedDown, sh.AsSpan(0, T * sff), y, T);
+                GemmSite(blk.SharedDown, NemoChonkLoraSites.SharedDown, blk.Index, sh.AsSpan(0, T * sff), y, T);
             }
             finally { pool.Return(sh); }
             TensorPrimitives.Add(y.AsSpan(0, T * H), up.AsSpan(0, T * H), y.AsSpan(0, T * H));
@@ -659,14 +672,27 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
                 try
                 {
                     for (int i = 0; i < n; i++) x0.AsSpan(tokenOf[start + i] * lat, lat).CopyTo(xin.AsSpan(i * lat, lat));
+                    float[]? unweighted = null;
                     fixed (float* xp = xin, hp = h, yp = yo)
                     {
                         Gemm(blk.UpExps + (nint)(e * blk.UpExpertBytes), blk.UpQt, xp, hp, ff, lat, n, _pool);
+                        if (LoraMutant != NemoChonkLoraMutant.UpDeltaAfterActivation) ExpertLora(blk.Index, e, up: true, xp, hp, n, lat, ff);
                         NemoChonkOps.ReluClampSquared(h.AsSpan(0, n * ff), NemoChonkConfig.ReluClamp);
+                        if (LoraMutant == NemoChonkLoraMutant.UpDeltaAfterActivation) ExpertLora(blk.Index, e, up: true, xp, hp, n, lat, ff);
                         Gemm(blk.DownExps + (nint)(e * blk.DownExpertBytes), blk.DownQt, hp, yp, lat, ff, n, _pool);
+                        if (LoraMutant == NemoChonkLoraMutant.ExpertDeltaUnweighted && _lora is not null)
+                        {
+                            unweighted = new float[n * lat];
+                            fixed (float* dp = unweighted) ExpertLora(blk.Index, e, up: false, hp, dp, n, ff, lat);
+                        }
+                        else ExpertLora(blk.Index, e, up: false, hp, yp, n, ff, lat);
                     }
                     for (int i = 0; i < n; i++)
+                    {
                         TensorPrimitives.MultiplyAdd(yo.AsSpan(i * lat, lat), weightOf[start + i], outLat.AsSpan(tokenOf[start + i] * lat, lat), outLat.AsSpan(tokenOf[start + i] * lat, lat));
+                        if (unweighted is not null)   // test-only mutant: the down delta joins without the routing weight
+                            TensorPrimitives.Add(unweighted.AsSpan(i * lat, lat), outLat.AsSpan(tokenOf[start + i] * lat, lat), outLat.AsSpan(tokenOf[start + i] * lat, lat));
+                    }
                 }
                 finally { ArrayPool<float>.Shared.Return(xin); ArrayPool<float>.Shared.Return(h); ArrayPool<float>.Shared.Return(yo); }
             }
@@ -699,6 +725,7 @@ public sealed unsafe class NemoChonkTransformerModel : IModel
     public void Dispose()
     {
         CpuKernelScratch.Trim(null);
+        _doraCache?.Dispose();
         _pool?.Dispose();
         _defaultState.Dispose();
         GC.SuppressFinalize(this);

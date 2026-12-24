@@ -35,6 +35,9 @@ public sealed unsafe class NemoChonkSequenceState : IDisposable
     /// <summary>Tokens consumed so far.</summary>
     public int Length { get; internal set; }
 
+    /// <summary>The LoRA adapter (or the base model) that advanced this state (#2477): a state is never continued under a different adapter until it is reset.</summary>
+    public DotLLM.Core.Lora.RecurrentAdapterBinding AdapterBinding { get; } = new();
+
     internal NemoChonkSequenceState(ModelConfig config)
     {
         var n = config.NemoChonk ?? throw new ArgumentException("not a nemochonk config", nameof(config));
@@ -80,6 +83,7 @@ public sealed unsafe class NemoChonkSequenceState : IDisposable
             NativeMemory.Clear(s.State, (nuint)(s.StateFloats * sizeof(float)));
         }
         Length = 0;
+        AdapterBinding.Reset();
     }
 
     /// <summary>Ensures every attention slot holds at least <paramref name="tokens"/> rows (geometric growth, contents kept).</summary>
