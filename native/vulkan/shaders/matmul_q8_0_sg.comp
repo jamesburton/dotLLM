@@ -47,7 +47,7 @@ float readHalf(uint absByteOff) {
     return unpackHalf2x16(half16).x;
 }
 
-// Sized to cover every realistic config: WG=128 / subgroupSize=4 -> 32 partials.
+// Sized for the narrowest width (WG=128 / subgroupSize=4 -> 32 partials); the second stage strides over them, so any width is exact (#2468).
 shared float partials[32];
 shared float resultBroadcast;
 
@@ -80,9 +80,7 @@ void main() {
     barrier();
 
     if (gl_SubgroupID == 0u) {
-        float v = (gl_SubgroupInvocationID < gl_NumSubgroups)
-                ? partials[gl_SubgroupInvocationID]
-                : 0.0;
+        float v = 0.0; for (uint pi = gl_SubgroupInvocationID; pi < gl_NumSubgroups; pi += gl_SubgroupSize) v += partials[pi];
         float total = subgroupAdd(v);
         if (subgroupElect()) {
             resultBroadcast = total;

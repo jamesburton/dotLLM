@@ -68,9 +68,7 @@ void main() {
     barrier();
 
     if (gl_SubgroupID == 0u) {
-        float x = (gl_SubgroupInvocationID < gl_NumSubgroups)
-                ? partials[gl_SubgroupInvocationID]
-                : 0.0;
+        float x = 0.0; for (uint pi = gl_SubgroupInvocationID; pi < gl_NumSubgroups; pi += gl_SubgroupSize) x += partials[pi];
         float reduced = subgroupAdd(x);
         if (subgroupElect()) {
             float meanSq = reduced / float(pc.n);
