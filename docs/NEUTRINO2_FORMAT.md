@@ -251,33 +251,40 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
     The files live in `~/.dotllm/test-cache/token-oracles/neutrino2/` and are never committed.
 - **Baseline: the two published models differ.** KL(fermion ‖ llama.cpp Inkling-2-Mini NVFP4) is 0.213 on the passage
   (top-1 86.6%) and 0.102 on wikitext c1280 (top-1 92.8%). Neutrino-2 is a QAD re-train, not a lossless re-encoding.
-- **Arms** (`Neutrino2Inkling2KlTests`, passage, mean KL against the runtime; lower is better):
+- **Arms** (`Neutrino2Inkling2KlTests`, passage, 254 scored positions, mean KL; lower is better). Leave-one-out from All is the
+  primary diagnostic, because Neutrino's groups were co-trained (QAD):
 
-  | arm | positions | vs fermion | vs NVFP4 llama.cpp |
-  |---|---|---|---|
-  | Vocab | 254 | 0.221 | 0.034 |
-  | Vocab+Side | 254 | 0.226 | 0.042 |
-  | Vocab+Attention | 254 | 0.327 | 0.108 |
-  | Vocab (chunk 0) | 127 | 0.256 | |
-  | +q,k,v / +og / +rel / +o (chunk 0) | 127 | 0.273 / 0.268 / 0.252 / 0.295 | |
-  | Vocab (chunk 0) | 32 | 0.295 | 0.016 |
-  | Vocab+Experts (chunk 0) | 32 | **0.208** | 0.346 |
-  | Vocab+Experts, alpha × 0.8 / × 1.25 | 32 | 0.243 / 1.557 | |
-  | All | 32 | 0.392 | 0.580 |
+  | arm | vs fermion runtime | vs NVFP4 llama.cpp |
+  |---|---|---|
+  | (a) None: the NVFP4 GGUF on the host | **0.203** (top-1 86.6%) | 0.004 |
+  | All (full Neutrino-2) | 0.361 (max 2.20, top-1 76.8%) | 0.513 |
+  | All − Attention | 0.263 | 0.399 |
+  | All − Experts | 0.337 | 0.124 |
+  | All − Side | 0.327 | 0.478 |
+  | Vocab only | 0.221 | 0.034 |
+  | Vocab + Side | 0.226 | 0.042 |
+  | Vocab + Attention | 0.327 | 0.108 |
 
-  - Swapping in the **experts moves the model toward the runtime**: 0.295 → 0.208 against the runtime, while it moves
-    away from NVFP4 (0.016 → 0.346). So the trellis decode is largely right.
-  - `alpha` × 1 is near the optimum, so no global constant is missing.
-  - The nf **attention moves it away** from the runtime (0.221 → 0.327), mostly through `o` and `q/k/v`. EoRA is not the
-    cause: off gives 0.384, rotated 0.376 and unrotated 0.380 at n = 32.
-  - **Gate: FAIL.** 0.392 against 0.0389. The attention gap and the per-state accuracy of the fitted hash are the open
-    items.
-  - Refitting the hash from logits alone is expensive (65,536 entries), so the next step is a finer attention probe
-    (per-layer swaps, nf constant variants).
-- **Pre-existing crash (not this branch):** the plain NVFP4 GGUF path crashes with an `AccessViolationException` in
-  `MatMul.ComputeRowsQ8_0MultiVnni_8Rows`, from the Q8_0 LM head (it also crashes with `DOTLLM_CPU_Q8_ROWS8=0`, in
-  another kernel). `Inkling2RealModelTests.Nvfp4_MatchesLlamaCppCpu_KlAndGreedy` crashes the same way. Every arm that
-  keeps the GGUF head crashes, which is why every arm above includes `Vocab`.
+  - At n = 32 (noisy, single positions dominate): Vocab + Experts gave 0.208 against Vocab's 0.295, and `alpha` × 0.8 and
+    × 1.25 gave 0.243 and 1.557. So × 1 is near the optimum for a global expert scale.
+  - EoRA modes at n = 32 (off / rotated / unrotated): 0.384 / 0.376 / 0.380. EoRA is not the cause.
+  - Per attention site, chunk 0 (n = 127, Vocab baseline 0.256): q/k/v 0.273, og 0.268, rel 0.252, o 0.295.
+  - **Reading:**
+    - The NVFP4 GGUF alone (0.203) is closer to the runtime than any arm with our decoded groups. Each decoded group moves
+      the model away in leave-one-out: attention by about 0.10, side and experts by about 0.03.
+    - Against NVFP4 the full decode is at 0.51. An exact Neutrino-2 would be near the 0.20 baseline. So the decode adds
+      error beyond Neutrino's own re-training; it is not just a different model.
+    - Side being harmful is suspicious, because those tensors are copied exactly from the Mac file. The runtime runs the
+      **server** file, whose side tensors are q8_g64 (`rt_mode`/`mg_mode`). A different router quantisation can flip
+      near-tied experts. Sourcing Side from the server is the next check.
+    - The config matches the GGUF metadata field by field (log-scale floor 8192 / alpha 0.1, clips, softcaps, SITU betas,
+      loop 6–18 × 3, eps), so the config is ruled out.
+  - **Gate: FAIL.** 0.361 against 0.0389.
+  - Next steps: server-sourced side tensors, per-layer attention swaps and nf constant refits (allowed against the runtime;
+    nf4 and nf5 separately), then per-state hash refinement.
+- An `AccessViolationException` on the plain GGUF head during this work was **this branch's own regression**, now fixed:
+  the external-linear refactor passed the padded GGUF `Out` (201,024) as the head's row count.
+  `Inkling2RealModelTests.Nvfp4_MatchesLlamaCppCpu_KlAndGreedy` passes again (KL 0.0041, top-1 97.6%).
 
 ## Tests and oracles
 
@@ -290,4 +297,5 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
 | `Neutrino2VocabCodecTests` | inverse r51 undoes r51 (with a forward-vs-inverse arm); 3-bit server nf is an LSB-first stream |
 | `Neutrino2VocabRealFileTests` | embed tiers (cosine ≥ 0.99 / 0.98 / 0.92 / 0.9999) and head tiers (logit cosine ≥ 0.99 / 0.97 / 0.85 / 0.99) vs the Q8_0 reference |
 | `Neutrino2Inkling2KlTests` | diagnostic KL arms (`DOTLLM_N2_GROUPS`) against the fermion and llama.cpp oracles; reports, does not gate yet |
+| `Neutrino2SideMapRealFileTests` | side tensors vs GGUF F32 after the layout changes (static conv reversal, rel-bias transpose), with transpose-only and untransposed substitution arms |
 | `Neutrino2TrellisRealFileTests` | held-out layers 5 and 11, addressed through production `ExpertTrellis`: decoded experts vs rotated NVFP4 reference (cosine ≥ 0.74/0.76 at r4, ≥ 0.88 at r7); a perturbed table (`h ^ 1`) must lose ≥ 0.25 cosine; per-row `alpha` must correlate ≥ 0.75 with the reference row scale |
