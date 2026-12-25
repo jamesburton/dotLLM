@@ -49,6 +49,8 @@ public sealed class Neutrino2Inkling2KlTests
         var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
         using var model = Inkling2TransformerModel.LoadFromGguf(file, cfg, ThreadingConfig.Auto, Inkling2Options.FromEnvironment());
         if (groups != Neutrino2Groups.None) model.ApplyNeutrino2(mac, srv, groups);
+        // Diagnostic host variant (e.g. TwoPasses, NoFinalSoftcap) for the runtime-numerics sweep.
+        if (Enum.TryParse<Inkling2Mutant>(Environment.GetEnvironmentVariable("DOTLLM_N2_MUTANT"), out var mut)) model.Mutant = mut;
         _out.WriteLine($"arm {groups}");
 
         // Logits of each distinct token sequence, computed once and scored against every oracle that shares it.
@@ -57,7 +59,7 @@ public sealed class Neutrino2Inkling2KlTests
         {
             var r = Inkling2RealModelTests.LoadKlRefAt(path);
             int first = r.NCtx / 2, nScored = Math.Min(r.NCtx - 1 - first, maxScored), V = cfg.VocabSize;
-            double sum = 0, max = 0; int top = 0, n = 0;
+            double sum = 0, max = 0, nllOurs = 0, nllRef = 0; int top = 0, n = 0;
             var sw = Stopwatch.StartNew();
             for (int chunk = 0; chunk < Math.Min(r.NChunk, maxChunks); chunk++)
             {
@@ -81,9 +83,16 @@ public sealed class Neutrino2Inkling2KlTests
                 {
                     var (kl, same) = Inkling2RealModelTests.Kl(baseRows[i].AsSpan(0, Math.Min(r.NVocab, V)), got.AsSpan((first + i) * V, Math.Min(r.NVocab, V)));
                     sum += kl; max = Math.Max(max, kl); if (same) top++; n++;
+                    // Perplexity of the next token over the same positions: ours from logits, the oracle's from its log-probs.
+                    int next = ids[first + i + 1];
+                    var row = got.AsSpan((first + i) * V, Math.Min(r.NVocab, V));
+                    float mx = float.NegativeInfinity; foreach (float l in row) mx = Math.Max(mx, l);
+                    double se = 0; foreach (float l in row) se += Math.Exp(l - mx);
+                    nllOurs -= row[next] - mx - Math.Log(se);
+                    nllRef -= baseRows[i][next];
                 }
             }
-            _out.WriteLine($"{Path.GetFileName(path)}: n {n}, mean KL {sum / n:F5}, max {max:F4}, top-1 {(double)top / n:P1} ({sw.Elapsed.TotalSeconds:F0} s)");
+            _out.WriteLine($"{Path.GetFileName(path)}: n {n}, mean KL {sum / n:F5}, max {max:F4}, top-1 {(double)top / n:P1}, PPL ours {Math.Exp(nllOurs / n):F3} / oracle {Math.Exp(nllRef / n):F3} ({sw.Elapsed.TotalSeconds:F0} s)");
         }
     }
 }

@@ -23,6 +23,36 @@ public enum Neutrino2Groups
 }
 
 /// <summary>A linear projection that is not a plain GGUF matrix: <c>y[t, o] = Σ_i W[o, i]·x[t, i]</c> for <c>n</c> rows.</summary>
+/// <summary>
+/// Diagnostic knobs for the #2498 gate sweeps, read once from the environment. All default to the production behaviour.
+/// <list type="bullet">
+/// <item><c>DOTLLM_N2_ATTN_SCALE</c>: per-site output scale for the nf attention linears, e.g. <c>q=0.97,o=1.03</c>.</item>
+/// <item><c>DOTLLM_N2_NF5_STRETCH</c>: <c>s</c> stretches the nf5 levels as <c>l·(1 + s·|l|/l_max)</c>.</item>
+/// <item><c>DOTLLM_N2_EORA_SCALE</c>: multiplies the EoRA correction.</item>
+/// <item><c>DOTLLM_N2_HASH_BIN</c>: path of an alternative 65,536 × u16 trellis hash table.</item>
+/// <item><c>DOTLLM_INKLING2_TOPK</c>, <c>DOTLLM_INKLING2_NO_ROUTE_NORM</c>, <c>DOTLLM_INKLING2_NO_SOFTCAPS</c>: host knobs.</item>
+/// </list>
+/// </summary>
+internal static class Neutrino2Diag
+{
+    public static float AttnScale(string site)
+    {
+        var spec = Environment.GetEnvironmentVariable("DOTLLM_N2_ATTN_SCALE");
+        if (string.IsNullOrEmpty(spec)) return 1f;
+        foreach (var kv in spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var p = kv.Split('=');
+            if (p.Length == 2 && p[0] == site) return float.Parse(p[1], System.Globalization.CultureInfo.InvariantCulture);
+        }
+        return 1f;
+    }
+
+    public static float Get(string name, float def) =>
+        float.TryParse(Environment.GetEnvironmentVariable(name), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float v) ? v : def;
+
+    public static float EoraScale { get; } = Get("DOTLLM_N2_EORA_SCALE", 1f);
+}
+
 internal interface IExternalLinear
 {
     int In { get; }
@@ -69,6 +99,9 @@ internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
     public int Out { get; }
 
     /// <summary>Diagnostic (#2498 gate arms): <c>DOTLLM_N2_EORA</c> = <c>unrotated</c> (default), <c>rotated</c> or <c>off</c>.</summary>
+    /// <summary>Diagnostic output scale (<c>DOTLLM_N2_ATTN_SCALE</c>); 1 in production.</summary>
+    internal float Scale { get; }
+
     internal static string EoraMode { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_N2_EORA") ?? "unrotated";
 
     public Neutrino2NfLinear(Neutrino2Weights mac, string prefix, int bits, int outDim, int inDim, R51Space rot)
@@ -77,6 +110,7 @@ internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
         _pay = (nint)mac.Pointer(pay); _payLen = checked((int)pay.Bytes);
         _sc = (nint)mac.Pointer(sc); _scLen = checked((int)sc.Bytes);
         _bits = bits; In = inDim; Out = outDim; _rot = rot;
+        Scale = Neutrino2Diag.AttnScale(prefix[(prefix.LastIndexOf('.') + 1)..]);
         if (rot.Dim != inDim) throw new InvalidDataException($"{prefix}: rotation dim {rot.Dim} != input {inDim}.");
         _group = Neutrino2Codecs.NfGroupSize(outDim, inDim, _scLen / 2);
         if (EoraMode != "off" && mac.TryGet(prefix + ".eora_A", out var a) && mac.TryGet(prefix + ".eora_B", out var b))
@@ -119,8 +153,8 @@ internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
                     for (int t = 0; t < n; t++)
                     {
                         float acc = Dot(row, xr.AsSpan(t * k, k));
-                        if (rank > 0) acc += Neutrino2Codecs.EoraRow(ea, rank, o, bx.AsSpan(t * rank, rank));
-                        yo[(long)t * m + o] = acc;
+                        if (rank > 0) acc += Neutrino2Diag.EoraScale * Neutrino2Codecs.EoraRow(ea, rank, o, bx.AsSpan(t * rank, rank));
+                        yo[(long)t * m + o] = acc * Scale;
                     }
                 }
                 return row;

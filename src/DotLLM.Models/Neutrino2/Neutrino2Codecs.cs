@@ -37,12 +37,23 @@ public static class Neutrino2Codecs
     /// <summary><c>nf</c> 3-bit levels: the 8-level Lloyd-Max quantizer for a unit Gaussian (Max, 1960). Used by the vocabulary q3 tier (layout unverified).</summary>
     public static ReadOnlySpan<float> Nf3Levels => [-2.1519f, -1.3439f, -0.7560f, -0.2451f, 0.2451f, 0.7560f, 1.3439f, 2.1519f];
 
+    // Diagnostic (#2498 sweep): DOTLLM_N2_NF5_STRETCH = s gives l·(1 + s·|l|/l_max). Null in production.
+    private static readonly float[]? Nf5Stretched = MakeNf5Stretch();
+
+    private static float[]? MakeNf5Stretch()
+    {
+        if (!float.TryParse(Environment.GetEnvironmentVariable("DOTLLM_N2_NF5_STRETCH"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float s) || s == 0f) return null;
+        var l = Nf5Levels.ToArray(); float mx = MathF.Abs(l[^1]);
+        for (int i = 0; i < l.Length; i++) l[i] *= 1f + s * MathF.Abs(l[i]) / mx;
+        return l;
+    }
+
     /// <summary>The level table for <paramref name="bits"/> (3, 4 or 5).</summary>
     public static ReadOnlySpan<float> NfLevels(int bits) => bits switch
     {
         3 => Nf3Levels,
         4 => Nf4Levels,
-        5 => Nf5Levels,
+        5 => Nf5Stretched ?? Nf5Levels,
         _ => throw new ArgumentOutOfRangeException(nameof(bits), bits, "nf supports 3, 4 or 5 bits."),
     };
 

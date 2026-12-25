@@ -24,7 +24,10 @@ public static class Neutrino2TrellisHash
 
     private static ushort[] Load()
     {
-        using var s = typeof(Neutrino2TrellisHash).Assembly.GetManifestResourceStream("DotLLM.Models.Neutrino2.trellis-hash.bin")
+        // Diagnostic (#2498 sweep): DOTLLM_N2_HASH_BIN replaces the committed table with another 65,536 x u16 fit.
+        string? alt = Environment.GetEnvironmentVariable("DOTLLM_N2_HASH_BIN");
+        using Stream s = !string.IsNullOrEmpty(alt) ? File.OpenRead(alt)
+            : typeof(Neutrino2TrellisHash).Assembly.GetManifestResourceStream("DotLLM.Models.Neutrino2.trellis-hash.bin")
             ?? throw new InvalidOperationException("Embedded Neutrino-2 trellis hash table is missing.");
         var bytes = new byte[StateCount * 2];
         s.ReadExactly(bytes);

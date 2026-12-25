@@ -176,6 +176,11 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
     /// <inheritdoc/>
     public long ComputeMemoryBytes => _defaultState.Bytes;
 
+    // Diagnostic host knobs (#2498 runtime-numerics sweep); production values when unset.
+    private static readonly int? KnobTopK = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_INKLING2_TOPK"), out int tk) ? tk : null;
+    private static readonly bool KnobNoRouteNorm = Environment.GetEnvironmentVariable("DOTLLM_INKLING2_NO_ROUTE_NORM") == "1";
+    private static readonly bool KnobNoSoftcaps = Environment.GetEnvironmentVariable("DOTLLM_INKLING2_NO_SOFTCAPS") == "1";
+
     /// <summary>Test-only: run a deliberately wrong variant (see <see cref="Inkling2Mutant"/>).</summary>
     internal Inkling2Mutant Mutant { get; set; }
 
@@ -718,7 +723,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             fixed (float* hp = &mixed[firstRow * H]) fixed (float* lp = logits)
                 ModelSiteLora.ApplyHead(headAdapter, hp, lp, rows, H, _vocab, _pool);
         float cap = _c.FinalLogitSoftcap;
-        if (cap != 0f && Mutant != Inkling2Mutant.NoFinalSoftcap)
+        if (cap != 0f && Mutant != Inkling2Mutant.NoFinalSoftcap && !KnobNoSoftcaps)
             for (int i = 0; i < logits.Length; i++) logits[i] = MathF.Tanh(logits[i] * (1f / cap)) * cap;
         st.Length += T;
         return result;
@@ -1028,7 +1033,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
     /// </summary>
     private void ForwardMoe(Layer lw, Inkling2Arena A, ReadOnlySpan<float> x, Span<float> y, int T, Inkling2Scratch sc, int slot, int ip)
     {
-        int H = _hidden, E = _c.ExpertCount, K = _c.ExpertUsedCount, ff = _c.ExpertFfLength;
+        int H = _hidden, E = _c.ExpertCount, K = KnobTopK ?? _c.ExpertUsedCount, ff = _c.ExpertFfLength;
         var logits = A.Alloc<float>(T * E);
         var selExpert = A.Alloc<int>(T * K);
         var selWeight = A.Alloc<float>(T * K);
@@ -1048,6 +1053,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             float sum = 0f;
             for (int i = 0; i < K; i++) sum += sig[selExpert[t * K + i]];
             sum += 1e-20f;
+            if (KnobNoRouteNorm) sum = 1f;
             for (int i = 0; i < K; i++)
                 selWeight[t * K + i] = sig[selExpert[t * K + i]] / sum * _c.ExpertWeightsScale;
         }
@@ -1082,7 +1088,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             }
         var guScale = Mutant == Inkling2Mutant.NoExpertScale ? default : lw.GateUpScale;
         var dnScale = Mutant == Inkling2Mutant.NoExpertScale ? default : lw.DownScale;
-        float beta = _c.SituBeta, lb = _c.SituLinearBeta;
+        float beta = KnobNoSoftcaps ? 1e30f : _c.SituBeta, lb = KnobNoSoftcaps ? 0f : _c.SituLinearBeta;
         int maxN = 0;
         for (int e = 0; e < E; e++) maxN = Math.Max(maxN, count[e + 1] - count[e]);
         var xin = A.Alloc<float>(maxN * H);
