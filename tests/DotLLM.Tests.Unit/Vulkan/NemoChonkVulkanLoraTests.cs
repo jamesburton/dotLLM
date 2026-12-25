@@ -309,7 +309,7 @@ public sealed unsafe class NemoChonkVulkanLoraTests
 
     /// <summary>
     /// The shipped formats (F16 activations, F16 factors, BF16 tmp) against the same merged oracle, at a realistic amplitude (the adapter still moves the model by 2-15 nats of mean KL).
-    /// Gated at the base F16 arm's own tiny-model gates (max 5e-2, mean 2e-3, PR #2495), so the production path is proven to apply the adapter, not only the F32 arm. Measured: LoRA mean 2.1e-4,
+    /// Gated at max 1e-2 / mean 5e-4 (tighter than the base F16 arm's 5e-2 / 2e-3, so a dropped site group cannot hide under it), so the production path is proven to apply the adapter, not only the F32 arm. Measured: LoRA mean 2.1e-4,
     /// DoRA 2.7e-4. At the 6x stronger amplitude of the F32-arm tests the error grows to 1.3e-2: F16 factors alone add 7e-4 and BF16 tmp alone 1.3e-3 on the F32 arm (recorded in the PR).
     /// </summary>
     [SkippableTheory]
@@ -320,13 +320,13 @@ public sealed unsafe class NemoChonkVulkanLoraTests
         using var r = Open(NemoChonkVkActivation.F16);
         r.Vk.FactorFormatOverride = VulkanLoraAdapter.FactorFormat.F16;
         r.Vk.LoraTmpF32Override = false;
-        var ad = Adapter(r, dora ? "all-dora" : "all", AllSites(r.Config), dora, amp: 0.05f);
+        var ad = Adapter(r, dora ? "all-dora" : "all", AllSites(r.Config), dora, amp: ShippedAmp);
         r.Vk.RequireAdapterAcceptable(ad);
         var oracle = Oracle(r, ad);
         var (max, mean, effect) = Measure(r, ad, oracle);
         _out.WriteLine($"shipped formats {(dora ? "DoRA" : "LoRA")}: max KL {max:E3}, mean {mean:E3}; adapter effect {effect:E3}");
         Assert.True(effect > 0.5, $"the adapter barely moves the model (effect {effect:E3})");
-        Assert.True(max < 5e-2 && mean < 2e-3, $"shipped formats: max KL {max:E3} (gate 5e-2), mean {mean:E3} (gate 2e-3)");
+        Assert.True(max < ShippedMaxGate && mean < ShippedMeanGate, $"shipped formats: max KL {max:E3} (gate {ShippedMaxGate}), mean {mean:E3} (gate {ShippedMeanGate})");
     }
 
     /// <summary>An adapter-bound sequence refuses to continue under another adapter (or none); position 0 starts over.</summary>
@@ -364,7 +364,9 @@ public sealed unsafe class NemoChonkVulkanLoraTests
     }
 
     private const float ShippedAmp = 0.05f;
-    private const double ShippedMaxGate = 5e-2, ShippedMeanGate = 2e-3;
+    // Tightened from the base F16 arm's 5e-2 / 2e-3 (#2500 review): at that mean gate a dropped ffn_latent_up (1.9e-3) slipped through. Clean measures mean 2.05e-4 (LoRA) /
+    // 2.67e-4 (DoRA), max 1.7e-3 / 4.4e-3, identical on prefill and decode.
+    private const double ShippedMaxGate = 1e-2, ShippedMeanGate = 5e-4;
 
     /// <summary>The shipped-format gate can see a dropped site group: skipping one moves the shipped arm past its own mean gate.</summary>
     [SkippableTheory]
@@ -382,7 +384,7 @@ public sealed unsafe class NemoChonkVulkanLoraTests
         r.Vk.LoraMutantSite = site;
         var (max, mean, _) = Measure(r, ad, oracle);
         _out.WriteLine($"shipped SkipSite {site}: max KL {max:E3}, mean {mean:E3}");
-        Assert.True(mean > 5 * ShippedMeanGate, $"skipping {site} on the shipped arm survived: mean KL {mean:E3} (needs > {5 * ShippedMeanGate})");
+        Assert.True(mean > 2 * ShippedMeanGate, $"skipping {site} on the shipped arm survived: mean KL {mean:E3} (needs > {2 * ShippedMeanGate})");
     }
 
     /// <summary>An adapter whose every site has scale 0 and no magnitude is bit-identical to no adapter, and records no LoRA dispatch.</summary>
@@ -398,33 +400,48 @@ public sealed unsafe class NemoChonkVulkanLoraTests
     }
 
     /// <summary>
-    /// A mixed adapter: a subset of layers, DoRA on some dense sites and on half the routed-down experts (a DoRA group holding plain experts too), plain LoRA elsewhere,
-    /// ranks 2 / 4 / 8 by site, one site at its own scale.
+    /// A mixed adapter: a subset of layers (even trunk layers plus every FFN site), ranks 2 / 4 / 8 by site and one site at its own scale, as LoRA and as DoRA (every site
+    /// carries a magnitude: the shared admission policy refuses a DoRA adapter with a plain site, see <see cref="DoraAdapterWithAPlainExpert_IsRefusedByName"/>).
     /// </summary>
     [SkippableTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void MixedAdapter_MatchesMergedOracle(bool decode)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void MixedAdapter_MatchesMergedOracle(bool dora, bool decode)
     {
         using var r = Open();
         Configure(r);
-        var sites = AllSites(r.Config).Where(s => s.Layer == LoraAdapter.ModelLayerIndex || s.Layer % 2 == 0 || s.Proj.StartsWith("ffn_", StringComparison.Ordinal)).ToList();
-        var ad = Adapter(r, "mixed", sites, s =>
-        {
-            int h = Seed("mix", s.Layer, s.Proj);
-            int rank = (h % 3) switch { 0 => 2, 1 => 4, _ => 8 };
-            bool expert = NemoChonkLoraSites.TryParseExpertSite(s.Proj, out int e, out bool up);
-            bool dora = expert ? !up && e % 2 == 0 : s.Layer != LoraAdapter.ModelLayerIndex && h % 2 == 0;
-            float scale = s.Proj == NemoChonkLoraSites.LatentUp ? 0.5f : float.NaN;
-            return (rank, dora, scale);
-        });
-        Assert.True(ad.HasDora);
+        var ad = MixedAdapter(r, dora, plainExpert: false);
         r.Vk.RequireAdapterAcceptable(ad);
         var oracle = Oracle(r, ad, decode);
         var (max, mean, effect) = Measure(r, ad, oracle, decode);
-        _out.WriteLine($"mixed {(decode ? "decode" : "prefill")}: max KL {max:E3}, mean {mean:E3}; effect {effect:E3}");
+        _out.WriteLine($"mixed {(dora ? "DoRA" : "LoRA")} {(decode ? "decode" : "prefill")}: max KL {max:E3}, mean {mean:E3}; effect {effect:E3}");
         Assert.True(effect > 1e3 * MeanGate, $"effect {effect:E3}");
         Assert.True(mean < MeanGate && max < MaxGate, $"mixed: max {max:E3}, mean {mean:E3}");
+    }
+
+    /// <summary>A DoRA adapter whose routed-expert group holds a plain (magnitude-less) expert is refused by name at admission, never run with that expert silently unscaled.</summary>
+    [SkippableFact]
+    public void DoraAdapterWithAPlainExpert_IsRefusedByName()
+    {
+        using var r = Open();
+        var ad = MixedAdapter(r, dora: true, plainExpert: true);
+        var ex = Assert.Throws<LoraNotSupportedException>(() => r.Vk.RequireAdapterAcceptable(ad));
+        Assert.Contains("ffn_down_exps.1' has no magnitude vector", ex.Message, StringComparison.Ordinal);
+        Assert.Throws<LoraNotSupportedException>(() => Run(r.Vk, r.Ids, ad));
+    }
+
+    private static LoraAdapter MixedAdapter(Rig r, bool dora, bool plainExpert)
+    {
+        var sites = AllSites(r.Config).Where(s => s.Layer == LoraAdapter.ModelLayerIndex || s.Layer % 2 == 0 || s.Proj.StartsWith("ffn_", StringComparison.Ordinal)).ToList();
+        return Adapter(r, dora ? "mixed-dora" : "mixed", sites, s =>
+        {
+            int h = Seed("mix", s.Layer, s.Proj);
+            int rank = (h % 3) switch { 0 => 2, 1 => 4, _ => 8 };
+            bool siteDora = dora && !(plainExpert && s.Proj == NemoChonkLoraSites.ExpertDownPrefix + "1");
+            float scale = s.Proj == NemoChonkLoraSites.LatentUp ? 0.5f : float.NaN;
+            return (rank, siteDora, scale);
+        });
     }
 
     /// <summary>Expert groups split across several packed buffers (a forced small packed range): every chunk is dispatched and the result still matches the merged oracle.</summary>
