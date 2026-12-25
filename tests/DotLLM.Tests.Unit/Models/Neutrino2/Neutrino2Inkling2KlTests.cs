@@ -95,4 +95,64 @@ public sealed class Neutrino2Inkling2KlTests
             _out.WriteLine($"{Path.GetFileName(path)}: n {n}, mean KL {sum / n:F5}, max {max:F4}, top-1 {(double)top / n:P1}, PPL ours {Math.Exp(nllOurs / n):F3} / oracle {Math.Exp(nllRef / n):F3} ({sw.Elapsed.TotalSeconds:F0} s)");
         }
     }
+
+    /// <summary>
+    /// Greedy agreement with the fermion runtime (<c>DOTLLM_N2_GREEDY_JSON</c> = <c>fermion-greedy.json</c> from <c>n2_greedy.py</c>):
+    /// teacher-forced over prompt + the runtime's 48 greedy tokens, so the first disagreement is also where a free-running greedy
+    /// decode would diverge. Reports per prompt and in total; also the agreement over positions where the runtime's own top-1/top-2
+    /// margin is at least 1 (ties there are not evidence). Same arm env as <see cref="Arm_ReportsKl_AgainstOracles"/>.
+    /// </summary>
+    [SkippableFact]
+    public void Greedy_ReportsAgreement_AgainstFermion()
+    {
+        string? gguf = Inkling2RealModelTests.FindGguf();
+        Skip.If(gguf is null, "Inkling-2-Mini-NVFP4.gguf not found");
+        var m = TestFixtureResolver.ResolveFile("DOTLLM_NEUTRINO2_MAC", "FermionResearch", "Neutrino-2", "neutrino-2-mac.weights");
+        var s = TestFixtureResolver.ResolveFile("DOTLLM_NEUTRINO2_SERVER", "FermionResearch", "Neutrino-2", "neutrino-2-server.weights");
+        Skip.IfNot(m.Found && s.Found, "Neutrino-2 containers not found");
+        string? gj = Environment.GetEnvironmentVariable("DOTLLM_N2_GREEDY_JSON");
+        Skip.If(string.IsNullOrEmpty(gj) || !File.Exists(gj), "set DOTLLM_N2_GREEDY_JSON");
+        string armEnv = Environment.GetEnvironmentVariable("DOTLLM_N2_GROUPS") ?? "All";
+        var groups = Neutrino2Groups.None;
+        foreach (var g in armEnv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            groups |= Enum.Parse<Neutrino2Groups>(g, ignoreCase: true);
+
+        using var file = GgufFile.Open(gguf!);
+        using var mac = Neutrino2Weights.Open(m.Path!);
+        using var srv = Neutrino2Weights.Open(s.Path!);
+        var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
+        using var model = Inkling2TransformerModel.LoadFromGguf(file, cfg, ThreadingConfig.Auto, Inkling2Options.FromEnvironment());
+        if (groups != Neutrino2Groups.None) model.ApplyNeutrino2(mac, srv, groups);
+        _out.WriteLine($"arm {groups}");
+
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(gj!));
+        int V = cfg.VocabSize, agreeAll = 0, nAll = 0, agreeConf = 0, nConf = 0;
+        foreach (var p in doc.RootElement.EnumerateObject())
+        {
+            int[] prompt = p.Value.GetProperty("prompt_ids").EnumerateArray().Select(x => x.GetInt32()).ToArray();
+            int[] gen = p.Value.GetProperty("gen_ids").EnumerateArray().Select(x => x.GetInt32()).ToArray();
+            double[] margins = p.Value.TryGetProperty("margins", out var mg) ? mg.EnumerateArray().Select(x => x.GetDouble()).ToArray() : [];
+            int[] seq = [.. prompt, .. gen[..^1]];
+            model.ResetSequenceState();
+            var logits = new float[seq.Length * V];
+            for (int at = 0; at < seq.Length; at += 32)
+            {
+                int len = Math.Min(32, seq.Length - at);
+                using var part = model.Forward(seq.AsSpan(at, len), Enumerable.Range(at, len).ToArray(), -1);
+                unsafe { new ReadOnlySpan<float>((void*)part.DataPointer, len * V).CopyTo(logits.AsSpan(at * V)); }
+            }
+            int firstDiff = -1, agree = 0;
+            for (int i = 0; i < gen.Length; i++)
+            {
+                var row = logits.AsSpan((prompt.Length - 1 + i) * V, V);
+                int am = 0; for (int v = 1; v < V; v++) if (row[v] > row[am]) am = v;
+                bool same = am == gen[i];
+                if (same) agree++; else if (firstDiff < 0) firstDiff = i;
+                nAll++; if (same) agreeAll++;
+                if (i < margins.Length && margins[i] >= 1.0) { nConf++; if (same) agreeConf++; }
+            }
+            _out.WriteLine($"{p.Name}: identical prefix {(firstDiff < 0 ? gen.Length : firstDiff)}/{gen.Length}, teacher-forced top-1 {agree}/{gen.Length}");
+        }
+        _out.WriteLine($"total teacher-forced top-1 {agreeAll}/{nAll} ({(double)agreeAll / nAll:P1}); margin>=1: {agreeConf}/{nConf} ({(double)agreeConf / Math.Max(1, nConf):P1})");
+    }
 }

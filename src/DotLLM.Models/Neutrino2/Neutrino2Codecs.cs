@@ -261,6 +261,19 @@ public static class Neutrino2Codecs
 
     // ------------------------------------------------------------------ hyb_l16_tb trellis (experts, vocab tail)
 
+    /// <summary>
+    /// Scale that turns the <c>lut/32</c> codewords into a <b>unit-RMS</b> codebook: <c>32 / rms(lut)</c> over the whole int8 LUT
+    /// (0.8648 for <c>exp_lut_i8</c>, 0.8857 for <c>vocab_lut_i8</c>). Identified against the fermion runtime (#2498): a global expert
+    /// scale sweep has its KL minimum at 0.84-0.85, between this value and the 0.82 RMS of the codewords the fitted hash selects. The
+    /// decode is <c>w = alpha[row] · cb[h(state)] · TrellisCodebookNorm</c>.
+    /// </summary>
+    public static float TrellisCodebookNorm(ReadOnlySpan<sbyte> lut)
+    {
+        double ss = 0;
+        foreach (sbyte v in lut) ss += (double)v * v;
+        return (float)(32.0 / Math.Sqrt(ss / lut.Length));
+    }
+
     /// <summary>Weights per trellis block (one tail-biting trellis).</summary>
     public const int TrellisBlockWeights = 576;
 

@@ -187,6 +187,7 @@ internal sealed unsafe class Neutrino2Experts
     private readonly int _layer, _hidden, _ff;
     private readonly R51Space _gu, _dn;
     private readonly sbyte[] _lut;
+    private readonly float _cbNorm;
 
     /// <summary>Global multiplier on every decoded expert weight (1 by default; a refit knob, #2498).</summary>
     public float Scale { get; set; } = float.TryParse(Environment.GetEnvironmentVariable("DOTLLM_N2_EXPERT_SCALE"), System.Globalization.CultureInfo.InvariantCulture, out float s) ? s : 1f;
@@ -197,6 +198,7 @@ internal sealed unsafe class Neutrino2Experts
         _gu = R51Space.FromMac(mac, $"L{layer:00}", "gu");
         _dn = R51Space.FromMac(mac, $"L{layer:00}", "dn");
         _lut = MemoryMarshal.Cast<byte, sbyte>(srv.Bytes(srv["lut/exp_lut_i8"])).ToArray();
+        _cbNorm = Neutrino2Codecs.TrellisCodebookNorm(_lut);
     }
 
     /// <summary>Gate/up of expert <paramref name="e"/>: <c>y[n, 2·ff]</c> from <c>x[n, H]</c>.</summary>
@@ -215,7 +217,7 @@ internal sealed unsafe class Neutrino2Experts
         try
         {
             rot.Rotate(x, xr, n);
-            nint yp = (nint)y; float gscale = Scale * Neutrino2Diag.Keyed("DOTLLM_N2_RATE_SCALE", rate.ToString()) * Neutrino2Diag.Keyed("DOTLLM_N2_KIND_SCALE", kind);
+            nint yp = (nint)y; float gscale = _cbNorm * Scale * Neutrino2Diag.Keyed("DOTLLM_N2_RATE_SCALE", rate.ToString()) * Neutrino2Diag.Keyed("DOTLLM_N2_KIND_SCALE", kind);
             sbyte[] lut = _lut;
             Parallel.For(0, (rows + 15) / 16, () => new float[cols], (chunk, _, w) =>
             {
@@ -300,6 +302,7 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
     private readonly nint _hBlob, _hT3Al, _hT0;
     // Diagnostic (#2498 sweep): DOTLLM_N2_VOCAB_TRELLIS_SCALE multiplies tail_al / t3_al; 1 in production.
     private static readonly float VocabTrellisScale = Neutrino2Diag.Get("DOTLLM_N2_VOCAB_TRELLIS_SCALE", 1f);
+    private readonly float _tailScale;   // unit-RMS codebook normalisation x the diagnostic knob
     private readonly long _hT1q, _hT1s, _hT2q, _hT2s, _hT3;
     private readonly int _nH1, _nH2, _nH3, _vb;
     private readonly R51Space _hRot;
@@ -315,6 +318,7 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
         _nH1 = desc.GetProperty("n_q4").GetInt32(); _nH2 = desc.GetProperty("n_q3").GetInt32(); _nH3 = desc.GetProperty("n_tail").GetInt32();
         if (desc.GetProperty("tail_r").GetInt32() != 8) throw new InvalidDataException("head tail rate != 8");
         _lut = MemoryMarshal.Cast<byte, sbyte>(mac.Bytes(mac["vocab_lut_i8"])).ToArray();
+        _tailScale = Neutrino2Codecs.TrellisCodebookNorm(_lut) * VocabTrellisScale;
         _eTier = mac.Bytes(mac["embed.tier_of_tok"]).ToArray();
         _eRow = MemoryMarshal.Cast<byte, uint>(mac.Bytes(mac["embed.row_of_tok"])).ToArray();
         nint P(string n) => (nint)mac.Pointer(mac[n]);
@@ -355,7 +359,7 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
             {
                 int bb = Neutrino2Codecs.TrellisBlockBytes(7), bpr = c / 576;
                 var p = new ReadOnlySpan<byte>((void*)(_eTail + (nint)((long)r * bpr * bb)), bpr * bb);
-                float a = Neutrino2Codecs.F16(new ReadOnlySpan<byte>((void*)_eTailAl, _nEt * 2), r) * VocabTrellisScale;
+                float a = Neutrino2Codecs.F16(new ReadOnlySpan<byte>((void*)_eTailAl, _nEt * 2), r) * _tailScale;
                 for (int b = 0; b < bpr; b++)
                     Neutrino2Codecs.DecodeTrellisBlock(p.Slice(b * bb, bb), 7, _lut, Neutrino2TrellisHash.Map, a, dst.Slice(b * 576, 576));
                 break;
@@ -394,7 +398,7 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
                     else if (p < _nH1 + _nH2) Neutrino2Codecs.DecodeNfRow(Neutrino2Flavor.Server, t2q, t2s, 3, G, c, p - _nH1, w);
                     else if (p < _nH1 + _nH2 + _nH3)
                     {
-                        int r = p - _nH1 - _nH2; float a = Neutrino2Codecs.F16(al, r) * VocabTrellisScale;
+                        int r = p - _nH1 - _nH2; float a = Neutrino2Codecs.F16(al, r) * _tailScale;
                         var row = new ReadOnlySpan<byte>(blob + _hT3 + (long)r * bpr * 144, bpr * 144);
                         for (int b = 0; b < bpr; b++)
                             Neutrino2Codecs.DecodeTrellisBlock(row.Slice(b * 144, 144), 8, _lut, Neutrino2TrellisHash.Map, a, w.AsSpan(b * 576, 576));
