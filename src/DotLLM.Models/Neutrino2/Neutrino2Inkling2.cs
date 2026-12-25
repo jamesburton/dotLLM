@@ -198,6 +198,49 @@ internal sealed unsafe class Neutrino2Experts
 }
 
 /// <summary>
+/// A server <c>side_v51</c> <c>q8_g64</c> matrix (router, loop message gates), read in place: <c>w = (q − 128) · sc[i / 64]</c> over a
+/// row-major <c>[Out, In]</c> code array followed by the f16 group scales. This is what the runtime runs; the Mac container keeps the
+/// unquantised f16/f32 originals (#2498).
+/// </summary>
+internal sealed unsafe class Neutrino2Q8Linear : IExternalLinear
+{
+    private readonly nint _q, _sc;
+    private readonly int _group;
+
+    public int In { get; }
+    public int Out { get; }
+
+    public Neutrino2Q8Linear(Neutrino2Weights srv, string key, int inDim, int outDim)
+    {
+        var e = srv[key];
+        In = inDim; Out = outDim;
+        _group = e.Value is { } d && d.ValueKind == System.Text.Json.JsonValueKind.Object && d.TryGetProperty("gsize", out var gs) ? gs.GetInt32() : 64;
+        if (inDim % _group != 0) throw new InvalidDataException($"{key}: in {inDim} is not a multiple of the q8 group {_group}.");
+        long qLen = (long)inDim * outDim;
+        if (e.Bytes != qLen + qLen / _group * 2) throw new InvalidDataException($"{key}: {e.Bytes} B is not a q8_g64 [{outDim},{inDim}] blob.");
+        _q = (nint)srv.Pointer(e); _sc = _q + (nint)qLen;
+    }
+
+    public void Gemm(float* x, float* y, int n)
+    {
+        int k = In, m = Out, g = _group;
+        nint xp = (nint)x, yp = (nint)y;
+        Parallel.For(0, (m + 15) / 16, () => new float[k], (chunk, _, row) =>
+        {
+            var q = new ReadOnlySpan<byte>((void*)_q, m * k);
+            var sc = new ReadOnlySpan<Half>((void*)_sc, m * k / g);
+            for (int o = chunk * 16; o < Math.Min(m, chunk * 16 + 16); o++)
+            {
+                for (int i = 0; i < k; i++) row[i] = (q[o * k + i] - 128) * (float)sc[(o * k + i) / g];
+                for (int t = 0; t < n; t++)
+                    ((float*)yp)[(long)t * m + o] = Neutrino2NfLinear.Dot(row, new ReadOnlySpan<float>((float*)xp + (long)t * k, k));
+            }
+            return row;
+        }, _ => { });
+    }
+}
+
+/// <summary>
 /// Neutrino-2 vocabulary (#2498), read in place. Embedding (Mac container): tiers q4 (nf4 g128, row-major), q3 (nf3 g128, LSB-first
 /// 3-bit), a trellis tail (rate 7, <c>vocab_lut_i8</c>, per-row <c>tail_al</c>) and 58 plain f32 rows; rotated rows are returned through
 /// the inverse r51 (<c>e = Tᵀe'</c>). LM head: tiers by sorted position (<c>inv_perm[token]</c>), t1 nf4 / t2 nf3 / t3 trellis rate 8

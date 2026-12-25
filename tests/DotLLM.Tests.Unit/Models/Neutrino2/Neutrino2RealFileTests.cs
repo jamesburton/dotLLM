@@ -119,6 +119,36 @@ public sealed class Neutrino2RealFileTests
         }
     }
 
+    [SkippableTheory]
+    [InlineData("side/layers.3.mlp.gate.weight", 2304, 128)]
+    [InlineData("side/layers.9.k_message_gate.down_proj.weight", 4608, 64)]
+    [InlineData("side/layers.9.k_message_gate.forget_gate_proj.weight", 64, 2304)]
+    public unsafe void Q8Linear_InPlaceGemm_EqualsScalarDecodeMatmul(string key, int inDim, int outDim)
+    {
+        var (mac, srv) = OpenBoth();
+        using (mac)
+        using (srv)
+        {
+            var e = srv[key];
+            var w = new float[inDim * outDim];
+            Neutrino2Codecs.DecodeQ8G64(srv.Bytes(e), w.Length, e.Value!.Value.GetProperty("gsize").GetInt32(), w);
+            const int n = 3;
+            var rng = new Random(2498);
+            var x = new float[n * inDim];
+            for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
+            var y = new float[n * outDim];
+            var lin = new Neutrino2Q8Linear(srv, key, inDim, outDim);
+            fixed (float* xp = x, yp = y) lin.Gemm(xp, yp, n);
+            for (int t = 0; t < n; t++)
+                for (int o = 0; o < outDim; o++)
+                {
+                    double want = 0;
+                    for (int i = 0; i < inDim; i++) want += (double)w[o * inDim + i] * x[t * inDim + i];
+                    Assert.True(Math.Abs(y[t * outDim + o] - want) <= 1e-4 * Math.Sqrt(inDim) * (1 + Math.Abs(want)), $"{key} t{t} o{o}: {y[t * outDim + o]} vs {want}");
+                }
+        }
+    }
+
     private static FixtureLocation Reference() =>
         TestFixtureResolver.ResolveFile("DOTLLM_INKLING2_NVFP4_GGUF", "ggml-org", "Inkling-2-Mini-GGUF", "Inkling-2-Mini-NVFP4.gguf");
 

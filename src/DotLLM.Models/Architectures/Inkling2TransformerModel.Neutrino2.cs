@@ -57,6 +57,15 @@ public sealed unsafe partial class Inkling2TransformerModel
             return new F32Ref(p, src.Length);
         }
 
+        // The runtime reads the server side tensors: bf16/f32 natives are bit-identical to the Mac copies, but the router and the
+        // loop message gates are q8_g64 there (~2.5% relative error vs the Mac originals). Default = server (what the oracle runs);
+        // DOTLLM_N2_SIDE_SRC=mac is the diagnostic arm.
+        bool srvQ8 = !string.Equals(Environment.GetEnvironmentVariable("DOTLLM_N2_SIDE_SRC"), "mac", StringComparison.OrdinalIgnoreCase);
+        MatRef SideMat(string name, int inDim, int outDim)
+            => srvQ8 && srv.TryGet("side/" + name["side.".Length..], out _)
+                ? new MatRef(0, QuantizationType.F32, inDim, outDim, new Neutrino2Q8Linear(srv, "side/" + name["side.".Length..], inDim, outDim))
+                : MacMat(name, inDim, outDim);
+
         if ((groups & Neutrino2Groups.Side) != 0)
         {
             _tokEmbNorm = MacF32("side.embed_tokens.embed_norm.weight");
@@ -73,7 +82,7 @@ public sealed unsafe partial class Inkling2TransformerModel
                 lw.N2Experts = new Neutrino2Experts(srv, mac, il, H, ff);
                 lw.GateUpScale = default; lw.DownScale = default;   // alpha carries the scale
             }
-            if ((groups & Neutrino2Groups.Attention) != 0)
+            if ((groups & Neutrino2Groups.Attention) != 0 && AttnLayerSelected(il, lw.Local, srv))
             {
                 var ain = R51Space.FromMac(mac, L, "attn_in");
                 var oin = R51Space.FromMac(mac, L, "o_in");
@@ -102,7 +111,7 @@ public sealed unsafe partial class Inkling2TransformerModel
                 lw.FfnPostConv = MacF32(S + "post_mlp_convolution.conv1d.weight");
                 lw.FfnNorm = MacF32(S + "post_attention_layernorm.weight");
                 lw.FfnResQuery = MacF32(S + "mlp_input.query");
-                lw.Router = MacMat(S + "mlp.gate.weight", H, _c.ExpertCount);
+                lw.Router = SideMat(S + "mlp.gate.weight", H, _c.ExpertCount);
                 lw.ExpBias = MacF32("router_bias", (long)il * _c.ExpertCount, _c.ExpertCount);
                 if (il > 0) lw.AttnResQuery = MacF32(S + "attention_input.query");
                 if (lw.Local)
@@ -130,14 +139,45 @@ public sealed unsafe partial class Inkling2TransformerModel
                     for (int k = 0; k < 4; k++)
                     {
                         string g = $"{S}{hf[k]}_message_gate.";
-                        loop.Down[k] = MacMat(g + "down_proj.weight", 2 * H, _c.LoopGateRank);
-                        loop.Gain[k] = MacMat(g + "message_gate_proj.weight", _c.LoopGateRank, H);
-                        loop.Forget[k] = MacMat(g + "forget_gate_proj.weight", _c.LoopGateRank, H);
+                        loop.Down[k] = SideMat(g + "down_proj.weight", 2 * H, _c.LoopGateRank);
+                        loop.Gain[k] = SideMat(g + "message_gate_proj.weight", _c.LoopGateRank, H);
+                        loop.Forget[k] = SideMat(g + "forget_gate_proj.weight", _c.LoopGateRank, H);
                     }
                     loop.MsgQuery = MacMat("side.message_input.query", H, 4, (long)li * 4 * H);
                 }
             }
         }
         Neutrino2Groups = groups;
+    }
+
+    /// <summary>
+    /// Diagnostic (#2498 attention bisection): <c>DOTLLM_N2_ATTN_LAYERS</c> limits the attention swap to a comma list of layer
+    /// selectors - <c>all</c>, a number, a range <c>a-b</c>, <c>global</c>, <c>local</c>, <c>nf5</c> (5-bit k/v layers) - and
+    /// <c>!sel</c> removes a selection (e.g. <c>all,!7</c>). Unset = every layer.
+    /// </summary>
+    private static bool AttnLayerSelected(int il, bool local, Neutrino2Weights srv)
+    {
+        string? spec = Environment.GetEnvironmentVariable("DOTLLM_N2_ATTN_LAYERS");
+        if (string.IsNullOrWhiteSpace(spec)) return true;
+        bool Match(string t)
+        {
+            switch (t)
+            {
+                case "all": return true;
+                case "global": return !local;
+                case "local": return local;
+                case "nf5": return srv[$"L{il}.self_attn.k_proj.linear/bits"].Value!.Value.GetInt32() == 5;
+            }
+            int dash = t.IndexOf('-');
+            if (dash > 0) return il >= int.Parse(t[..dash]) && il <= int.Parse(t[(dash + 1)..]);
+            return il == int.Parse(t);
+        }
+        bool sel = false;
+        foreach (var raw in spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (raw.StartsWith('!')) { if (Match(raw[1..])) sel = false; }
+            else if (Match(raw)) sel = true;
+        }
+        return sel;
     }
 }
