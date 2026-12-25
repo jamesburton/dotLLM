@@ -343,3 +343,45 @@ public sealed class Neutrino2TrellisDecodeTests
         for (int e = 0; e < 4; e++) Assert.Equal(c[e] * 0.37f, w[17 * 4 + e], 1e-6);
     }
 }
+
+public sealed class Neutrino2VocabCodecTests
+{
+    [Theory]
+    [InlineData(3, 8)]
+    [InlineData(9, 16)]
+    public void ApplyR51Inverse_UndoesApplyR51_AndIsNotTheForwardTransform(int k, int m)
+    {
+        int n = k * m; var rng = new Random(n);
+        float[] sg = Enumerable.Range(0, n).Select(_ => rng.Next(2) == 0 ? -1f : 1f).ToArray();
+        // a random orthogonal Q from Gram-Schmidt
+        var q = new double[k, k];
+        for (int i = 0; i < k; i++) for (int j = 0; j < k; j++) q[i, j] = rng.NextDouble() - 0.5;
+        for (int i = 0; i < k; i++)
+        {
+            for (int p = 0; p < i; p++) { double d = 0; for (int j = 0; j < k; j++) d += q[i, j] * q[p, j]; for (int j = 0; j < k; j++) q[i, j] -= d * q[p, j]; }
+            double nn = 0; for (int j = 0; j < k; j++) nn += q[i, j] * q[i, j]; nn = Math.Sqrt(nn); for (int j = 0; j < k; j++) q[i, j] /= nn;
+        }
+        float[] qf = new float[k * k]; for (int i = 0; i < k; i++) for (int j = 0; j < k; j++) qf[i * k + j] = (float)q[i, j];
+        float[] x = Enumerable.Range(0, n).Select(_ => (float)(rng.NextDouble() * 2 - 1)).ToArray();
+        float[] y = (float[])x.Clone();
+        Neutrino2Codecs.ApplyR51(y, sg, qf, k);
+        Neutrino2Codecs.ApplyR51Inverse(y, sg, qf, k);
+        for (int i = 0; i < n; i++) Assert.Equal(x[i], y[i], 1e-4);
+        float[] z = (float[])x.Clone();
+        Neutrino2Codecs.ApplyR51Inverse(z, sg, qf, k);
+        float[] w = (float[])x.Clone();
+        Neutrino2Codecs.ApplyR51(w, sg, qf, k);
+        Assert.True(z.Zip(w).Max(p => Math.Abs(p.First - p.Second)) > 1e-2, "inverse equals forward: the test cannot see a wrong inverse");
+    }
+
+    [Fact]
+    public void NfCodeServer_3Bit_IsLsbFirstStream()
+    {
+        var rng = new Random(3);
+        int k = 128, rows = 2; var codes = new int[rows * k];
+        for (int i = 0; i < codes.Length; i++) codes[i] = rng.Next(8);
+        var bytes = new byte[codes.Length * 3 / 8];
+        for (int i = 0; i < codes.Length; i++) for (int b = 0; b < 3; b++) if (((codes[i] >> b) & 1) != 0) bytes[(i * 3 + b) >> 3] |= (byte)(1 << ((i * 3 + b) & 7));
+        for (int r = 0; r < rows; r++) for (int c = 0; c < k; c++) Assert.Equal(codes[r * k + c], Neutrino2Codecs.NfCodeServer(bytes, 3, k, r, c));
+    }
+}

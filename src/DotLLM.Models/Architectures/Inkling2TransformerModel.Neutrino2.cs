@@ -7,6 +7,7 @@ namespace DotLLM.Models.Architectures;
 public sealed unsafe partial class Inkling2TransformerModel
 {
     private Neutrino2Weights? _n2Mac, _n2Srv;
+    private Neutrino2Vocab? _n2Vocab;
 
     /// <summary>The Neutrino-2 groups this model runs (#2498); <see cref="Neutrino2Groups.None"/> for a plain GGUF model.</summary>
     public Neutrino2Groups Neutrino2Groups { get; private set; }
@@ -18,13 +19,19 @@ public sealed unsafe partial class Inkling2TransformerModel
     /// Re-points weight groups of a loaded GGUF Inkling-2-Mini model at the Neutrino-2 containers (#2498), read in place: nf attention
     /// with r51 on the activation and EoRA, trellis experts, and the side tensors (f32 / f16 views of the Mac container; the few that
     /// need a layout change - relative-bias tables and the global layers' static conv taps - are small owned copies). Both
-    /// containers must outlive the model. <see cref="Neutrino2Groups.Vocab"/> is not implemented yet.
+    /// containers must outlive the model.
     /// </summary>
     internal void ApplyNeutrino2(Neutrino2Weights mac, Neutrino2Weights srv, Neutrino2Groups groups)
     {
         if (mac.Flavor != Neutrino2Flavor.Mac || srv.Flavor != Neutrino2Flavor.Server) throw new ArgumentException("Need the Mac and the server containers.");
-        if ((groups & Neutrino2Groups.Vocab) != 0) throw new NotImplementedException("Neutrino-2 vocabulary (embed tiers / head tiers) is not wired yet.");
         _n2Mac = mac; _n2Srv = srv;
+        if ((groups & Neutrino2Groups.Vocab) != 0)
+        {
+            var v = new Neutrino2Vocab(mac, srv);
+            if (v.Out != _vocab) throw new InvalidDataException($"Neutrino-2 vocabulary {v.Out} != model vocabulary {_vocab}.");
+            _n2Vocab = v;
+            _output = new MatRef(0, QuantizationType.F32, _hidden, _vocab, v);
+        }
         int H = _hidden, ff = _c.ExpertFfLength;
 
         F32Ref MacF32(string name, long offsetFloats = 0, int? count = null)

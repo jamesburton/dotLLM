@@ -259,3 +259,61 @@ public sealed class Neutrino2TrellisRealFileTests
         return sxy / Math.Sqrt(sxx * syy);
     }
 }
+
+/// <summary>Vocabulary tiers (#2498) against the Inkling-2-Mini NVFP4 GGUF's Q8_0 embedding and LM head (cosine per tier, sampled rows).</summary>
+public sealed class Neutrino2VocabRealFileTests
+{
+    [SkippableFact]
+    public unsafe void EmbedAndHeadTiers_TrackTheReference()
+    {
+        var s = TestFixtureResolver.ResolveFile("DOTLLM_NEUTRINO2_SERVER", "FermionResearch", "Neutrino-2", "neutrino-2-server.weights");
+        var m = TestFixtureResolver.ResolveFile("DOTLLM_NEUTRINO2_MAC", "FermionResearch", "Neutrino-2", "neutrino-2-mac.weights");
+        var r = TestFixtureResolver.ResolveFile("DOTLLM_INKLING2_NVFP4_GGUF", "ggml-org", "Inkling-2-Mini-GGUF", "Inkling-2-Mini-NVFP4.gguf");
+        Skip.IfNot(s.Found && m.Found && r.Found, "Neutrino-2 containers or the NVFP4 GGUF not found");
+        using var srv = Neutrino2Weights.Open(s.Path!);
+        using var mac = Neutrino2Weights.Open(m.Path!);
+        using var g = GgufFile.Open(r.Path!);
+        var v = new Neutrino2Vocab(mac, srv);
+        const int C = 2304;
+        float[] Ref(string name, int tok)
+        {
+            byte* p = (byte*)g.TensorDataPointer(name) + (long)tok * (C / 32) * 34;
+            var o = new float[C];
+            for (int b = 0; b < C / 32; b++) { float d = (float)*(Half*)(p + b * 34); for (int j = 0; j < 32; j++) o[b * 32 + j] = d * ((sbyte*)(p + b * 34 + 2))[j]; }
+            return o;
+        }
+        static double Cos(float[] a, float[] b) { double ab = 0, aa = 0, bb = 0; for (int i = 0; i < a.Length; i++) { ab += a[i] * b[i]; aa += a[i] * a[i]; bb += b[i] * b[i]; } return ab / Math.Sqrt(aa * bb); }
+
+        var tier = mac.Bytes(mac["embed.tier_of_tok"]);
+        double[] minEmbed = [0.99, 0.98, 0.92, 0.9999];
+        var row = new float[C];
+        for (int t = 0; t < 4; t++)
+        {
+            int seen = 0;
+            for (int tok = 0; tok < tier.Length && seen < 6; tok++)
+            {
+                if (tier[tok] != t) continue;
+                if (seen++ > 0 && tok % 7 != 0) { seen--; continue; }
+                v.EmbedRow(tok, row);
+                double c = Cos(row, Ref("token_embd.weight", tok));
+                Assert.True(c >= minEmbed[t], $"embed tier {t} token {tok}: cosine {c:F4}");
+            }
+        }
+        // LM head: logits of a random hidden must match the reference head's logits per tier
+        var rng = new Random(2498);
+        float[] x = Enumerable.Range(0, C).Select(_ => (float)(rng.NextDouble() * 2 - 1)).ToArray();
+        float[] logits = new float[v.Out];
+        fixed (float* xp = x) fixed (float* lp = logits) v.Gemm(xp, lp, 1);
+        var inv = MemoryMarshal.Cast<byte, uint>(mac.Bytes(mac["head.inv_perm"]));
+        double[] num = new double[4], dd = new double[4], rr = new double[4];
+        for (int tok = 0; tok < v.Out; tok += 97)
+        {
+            uint p = inv[tok]; int t = p < 32768 ? 0 : p < 98304 ? 1 : p < 200000 ? 2 : 3;
+            var w = Ref("output.weight", tok); double want = 0; for (int i = 0; i < C; i++) want += w[i] * x[i];
+            num[t] += want * logits[tok]; dd[t] += logits[tok] * logits[tok]; rr[t] += want * want;
+        }
+        double[] minHead = [0.99, 0.97, 0.85, 0.99];   // t3 measured 0.879 (trellis r8 + fitted hash)
+        for (int t = 0; t < 4; t++)
+            if (dd[t] > 0) Assert.True(num[t] / Math.Sqrt(dd[t] * rr[t]) >= minHead[t], $"head tier {t}: cosine {num[t] / Math.Sqrt(dd[t] * rr[t]):F4}");
+    }
+}

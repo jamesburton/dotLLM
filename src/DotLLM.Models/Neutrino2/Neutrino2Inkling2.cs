@@ -192,3 +192,136 @@ internal sealed unsafe class Neutrino2Experts
         finally { ArrayPool<float>.Shared.Return(xr); }
     }
 }
+
+/// <summary>
+/// Neutrino-2 vocabulary (#2498), read in place. Embedding (Mac container): tiers q4 (nf4 g128, row-major), q3 (nf3 g128, LSB-first
+/// 3-bit), a trellis tail (rate 7, <c>vocab_lut_i8</c>, per-row <c>tail_al</c>) and 58 plain f32 rows; rotated rows are returned through
+/// the inverse r51 (<c>e = Tᵀe'</c>). LM head: tiers by sorted position (<c>inv_perm[token]</c>), t1 nf4 / t2 nf3 / t3 trellis rate 8
+/// from the server <c>head/vocab_v51</c> blob (row-major), and 58 f16 rows (Mac <c>head.t0_w</c>) dotted with the unrotated hidden.
+/// </summary>
+internal sealed unsafe class Neutrino2Vocab : IExternalLinear
+{
+    private const int G = 128;
+    private readonly int _c, _nv;
+    // embed
+    private readonly byte[] _eTier; private readonly uint[] _eRow;
+    private readonly nint _eQ4, _eS4, _eQ3, _eS3, _eTail, _eTailAl, _eT0;
+    private readonly int _nEq4, _nEq3, _nEt;
+    private readonly R51Space _eRot;
+    // head
+    private readonly int[] _pinv;
+    private readonly nint _hBlob, _hT3Al, _hT0;
+    private readonly long _hT1q, _hT1s, _hT2q, _hT2s, _hT3;
+    private readonly int _nH1, _nH2, _nH3, _vb;
+    private readonly R51Space _hRot;
+    private readonly sbyte[] _lut;
+
+    public int In => _c;
+    public int Out => _nv;
+
+    public Neutrino2Vocab(Neutrino2Weights mac, Neutrino2Weights srv)
+    {
+        var desc = srv["head/vocab_v51"].Value!.Value;
+        _c = desc.GetProperty("C").GetInt32(); _nv = desc.GetProperty("NV").GetInt32(); _vb = desc.GetProperty("vb_start").GetInt32();
+        _nH1 = desc.GetProperty("n_q4").GetInt32(); _nH2 = desc.GetProperty("n_q3").GetInt32(); _nH3 = desc.GetProperty("n_tail").GetInt32();
+        if (desc.GetProperty("tail_r").GetInt32() != 8) throw new InvalidDataException("head tail rate != 8");
+        _lut = MemoryMarshal.Cast<byte, sbyte>(mac.Bytes(mac["vocab_lut_i8"])).ToArray();
+        _eTier = mac.Bytes(mac["embed.tier_of_tok"]).ToArray();
+        _eRow = MemoryMarshal.Cast<byte, uint>(mac.Bytes(mac["embed.row_of_tok"])).ToArray();
+        nint P(string n) => (nint)mac.Pointer(mac[n]);
+        _eQ4 = P("embed.q4_q"); _eS4 = P("embed.q4_sc"); _eQ3 = P("embed.q3_q"); _eS3 = P("embed.q3_sc");
+        _eTail = P("embed.tail_p"); _eTailAl = P("embed.tail_al"); _eT0 = P("embed.t0_w");
+        _nEq4 = checked((int)(mac["embed.q4_q"].Bytes / (_c / 2))); _nEq3 = checked((int)(mac["embed.q3_q"].Bytes / (_c * 3 / 8)));
+        _nEt = checked((int)(mac["embed.tail_al"].Bytes / 2));
+        _eRot = new R51Space(MemoryMarshal.Cast<byte, float>(mac.Bytes(mac["embed.sg"])).ToArray(), MemoryMarshal.Cast<byte, float>(mac.Bytes(mac["embed.Q"])).ToArray());
+        _hRot = new R51Space(MemoryMarshal.Cast<byte, float>(mac.Bytes(mac["head.sg"])).ToArray(), MemoryMarshal.Cast<byte, float>(mac.Bytes(mac["head.Q"])).ToArray());
+        var inv = MemoryMarshal.Cast<byte, uint>(mac.Bytes(mac["head.inv_perm"]));
+        _pinv = new int[_nv];
+        for (int tok = 0; tok < inv.Length; tok++) _pinv[inv[tok]] = tok;
+        _hT3Al = P("head.t3_al"); _hT0 = P("head.t0_w");
+        // server head blob: 2-bit tier codes for vb_start tokens, then t1 q/sc, t2 q/sc, t3 payload, t3 alpha, t0 (layout sums verified to the blob size)
+        var hb = srv["head/vocab_v51"];
+        _hBlob = (nint)srv.Pointer(hb);
+        _hT1q = (_vb * 2 + 7) / 8; _hT1s = _hT1q + (long)_nH1 * _c / 2; _hT2q = _hT1s + (long)_nH1 * (_c / G) * 2;
+        _hT2s = _hT2q + (long)_nH2 * _c * 3 / 8; _hT3 = _hT2s + (long)_nH2 * (_c / G) * 2;
+        long end = _hT3 + (long)_nH3 * (_c / 576) * 144 + (long)_nH3 * 2 + (long)(_nv - _vb) * _c * 2;
+        if (end != hb.Bytes) throw new InvalidDataException($"head blob layout {end} != {hb.Bytes}");
+    }
+
+    /// <summary>Embedding row of <paramref name="token"/> (unrotated).</summary>
+    public void EmbedRow(int token, Span<float> dst)
+    {
+        int tier = _eTier[token], r = (int)_eRow[token], c = _c;
+        switch (tier)
+        {
+            case 0:
+                Neutrino2Codecs.DecodeNfRow(Neutrino2Flavor.Server, new ReadOnlySpan<byte>((void*)_eQ4, _nEq4 * c / 2),
+                    new ReadOnlySpan<byte>((void*)_eS4, _nEq4 * (c / G) * 2), 4, G, c, r, dst);
+                break;
+            case 1:
+                Neutrino2Codecs.DecodeNfRow(Neutrino2Flavor.Server, new ReadOnlySpan<byte>((void*)_eQ3, _nEq3 * c * 3 / 8),
+                    new ReadOnlySpan<byte>((void*)_eS3, _nEq3 * (c / G) * 2), 3, G, c, r, dst);
+                break;
+            case 2:
+            {
+                int bb = Neutrino2Codecs.TrellisBlockBytes(7), bpr = c / 576;
+                var p = new ReadOnlySpan<byte>((void*)(_eTail + (nint)((long)r * bpr * bb)), bpr * bb);
+                float a = Neutrino2Codecs.F16(new ReadOnlySpan<byte>((void*)_eTailAl, _nEt * 2), r);
+                for (int b = 0; b < bpr; b++)
+                    Neutrino2Codecs.DecodeTrellisBlock(p.Slice(b * bb, bb), 7, _lut, Neutrino2TrellisHash.Map, a, dst.Slice(b * 576, 576));
+                break;
+            }
+            case 3:
+                new ReadOnlySpan<float>((void*)(_eT0 + (nint)((long)r * c * 4)), c).CopyTo(dst);
+                return;   // stored unrotated
+            default: throw new InvalidDataException($"embed tier {tier}");
+        }
+        Neutrino2Codecs.ApplyR51Inverse(dst.Slice(0, c), _eRot.Signs, _eRot.Q, _eRot.K);
+    }
+
+    /// <summary>LM head: <c>logits[t, token]</c> for every token.</summary>
+    public void Gemm(float* x, float* y, int n)
+    {
+        int c = _c, nv = _nv;
+        float[] xr = ArrayPool<float>.Shared.Rent(n * c);
+        float[] xu = new float[n * c];
+        new ReadOnlySpan<float>(x, n * c).CopyTo(xu);
+        try
+        {
+            _hRot.Rotate(x, xr, n);
+            nint yp = (nint)y;
+            Parallel.For(0, (nv + 255) / 256, () => new float[c], (chunk, _, w) =>
+            {
+                byte* blob = (byte*)_hBlob; float* yo = (float*)yp;
+                var t1q = new ReadOnlySpan<byte>(blob + _hT1q, _nH1 * c / 2); var t1s = new ReadOnlySpan<byte>(blob + _hT1s, _nH1 * (c / G) * 2);
+                var t2q = new ReadOnlySpan<byte>(blob + _hT2q, _nH2 * c * 3 / 8); var t2s = new ReadOnlySpan<byte>(blob + _hT2s, _nH2 * (c / G) * 2);
+                var al = new ReadOnlySpan<byte>((void*)_hT3Al, _nH3 * 2);
+                int bpr = c / 576;
+                for (int p = chunk * 256; p < Math.Min(nv, chunk * 256 + 256); p++)
+                {
+                    int tok = _pinv[p];
+                    bool rotated = true;
+                    if (p < _nH1) Neutrino2Codecs.DecodeNfRow(Neutrino2Flavor.Server, t1q, t1s, 4, G, c, p, w);
+                    else if (p < _nH1 + _nH2) Neutrino2Codecs.DecodeNfRow(Neutrino2Flavor.Server, t2q, t2s, 3, G, c, p - _nH1, w);
+                    else if (p < _nH1 + _nH2 + _nH3)
+                    {
+                        int r = p - _nH1 - _nH2; float a = Neutrino2Codecs.F16(al, r);
+                        var row = new ReadOnlySpan<byte>(blob + _hT3 + (long)r * bpr * 144, bpr * 144);
+                        for (int b = 0; b < bpr; b++)
+                            Neutrino2Codecs.DecodeTrellisBlock(row.Slice(b * 144, 144), 8, _lut, Neutrino2TrellisHash.Map, a, w.AsSpan(b * 576, 576));
+                    }
+                    else
+                    {
+                        var h = new ReadOnlySpan<Half>((void*)(_hT0 + (nint)((long)(p - _vb) * c * 2)), c);
+                        for (int i = 0; i < c; i++) w[i] = (float)h[i];
+                        rotated = false;
+                    }
+                    for (int t = 0; t < n; t++)
+                        yo[(long)t * nv + tok] = Neutrino2NfLinear.Dot(w, (rotated ? xr : xu).AsSpan(t * c, c));
+                }
+                return w;
+            }, _ => { });
+        }
+        finally { ArrayPool<float>.Shared.Return(xr); }
+    }
+}

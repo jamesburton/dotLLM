@@ -637,7 +637,8 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             if ((uint)id >= (uint)_vocab)
                 throw new ArgumentOutOfRangeException(nameof(tokenIds), $"Token ID {id} at position {t} is out of range [0, {_vocab}).");
             var row = cur.Slice(t * H, H);
-            Dequantize.ToFloat32(_tokenEmbed + (nint)(id * rowBytes), H, embType, row);
+            if (_n2Vocab is { } n2v) n2v.EmbedRow(id, row);
+            else Dequantize.ToFloat32(_tokenEmbed + (nint)(id * rowBytes), H, embType, row);
             // Embedding LoRA (#2334): the delta joins the embedding module's output BEFORE the gain-ed token norm (image rows above skip both, they are not token lookups).
             if (sc.Adapter is { } embAdapter && LoraModelSites.Embedding(embAdapter) is { } ew) ModelSiteLora.AddEmbeddingRow(embAdapter, in ew, id, row);
             Inkling2Ops.RmsNorm(row, _tokEmbNorm.Span, _eps, row);

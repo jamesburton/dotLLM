@@ -80,6 +80,32 @@ public static class Neutrino2Codecs
         }
     }
 
+    /// <summary>
+    /// Inverse of <see cref="ApplyR51"/>: <c>x ← diag(s) · (Qᵀ ⊗ H_m) · x</c>. Used where Neutrino-2 stores a rotated <i>row</i> that is
+    /// consumed unrotated (the token embedding: <c>e' = T·e</c>, so <c>e = Tᵀ·e'</c>).
+    /// </summary>
+    [SkipLocalsInit]
+    public static void ApplyR51Inverse(Span<float> x, ReadOnlySpan<float> signs, ReadOnlySpan<float> q, int k)
+    {
+        int n = x.Length;
+        if (signs.Length != n) throw new ArgumentException("signs length must equal x length.", nameof(signs));
+        if (k <= 0 || q.Length != k * k || n % k != 0) throw new ArgumentException("Q must be k×k and k must divide n.", nameof(q));
+        int m = n / k;
+        Span<float> col = k <= 64 ? stackalloc float[k] : new float[k];
+        for (int b = 0; b < m; b++)
+        {
+            for (int a = 0; a < k; a++) col[a] = x[a * m + b];
+            for (int a = 0; a < k; a++)
+            {
+                float s = 0;
+                for (int j = 0; j < k; j++) s += q[j * k + a] * col[j];   // Qᵀ
+                x[a * m + b] = s;
+            }
+        }
+        for (int a = 0; a < k; a++) Fwht(x.Slice(a * m, m));
+        for (int i = 0; i < n; i++) x[i] *= signs[i];
+    }
+
     /// <summary>In-place orthonormal fast Walsh-Hadamard transform (Sylvester/natural order, scaled by 1/√n).</summary>
     public static void Fwht(Span<float> v)
     {
@@ -112,7 +138,7 @@ public static class Neutrino2Codecs
 
     /// <summary>
     /// Code of element (<paramref name="row"/>, <paramref name="col"/>) in the <b>server</b> (row-major) nf layout:
-    /// 4-bit = two codes per byte, even column in the low nibble; 5-bit = an LSB-first little-endian bitstream.
+    /// 4-bit = two codes per byte, even column in the low nibble; 3- and 5-bit = an LSB-first little-endian bitstream (3-bit: the vocabulary tiers).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int NfCodeServer(ReadOnlySpan<byte> q, int bits, int k, int row, int col)
@@ -120,6 +146,7 @@ public static class Neutrino2Codecs
         long i = (long)row * k + col;
         if (bits == 4) return (q[(int)(i >> 1)] >> (int)((i & 1) << 2)) & 0xF;
         if (bits == 5) return ReadBitsLsb(q, i * 5, 5);
+        if (bits == 3) return ReadBitsLsb(q, i * 3, 3);
         throw new ArgumentOutOfRangeException(nameof(bits));
     }
 
