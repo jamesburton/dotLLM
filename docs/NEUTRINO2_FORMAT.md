@@ -184,8 +184,14 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
     | ceiling: per-state mean of the training data (not a codebook) | 0.786–0.787 | 0.848–0.850 | 0.883–0.884 | 0.915–0.923 | 0.890–0.927 |
     | first pass, cosine-only assignment | 0.721 | 0.778 | 0.807–0.812 | 0.841–0.844 | 0.820–0.853 |
 
-  - The fitted table sits within 0.006 of the ceiling, so the remaining gap to 1.0 is mostly Neutrino's own quantisation
-    error at 1–2 bits per weight, which the reference cannot see past.
+  - The fitted table sits within 0.006 of the ceiling. The remaining gap to 1.0 is **consistent with** Neutrino's own
+    error at 1–2 bits per weight, but it does not prove it. A per-state mean also absorbs any missing term that is not a
+    function of the state, such as a per-column or per-expert factor. Against the same reference, the attention nf4
+    reaches 0.993.
+  - Every server tensor is accounted for. The only expert-side entries are `p_rN`, `rates`, `alpha` and constants
+    (`kind`, `cb_kind`, `rot_mode`, `shape`), and the Mac adds only `meta`. `bias/e_score_correction_bias` is the
+    router's. So the container holds no unused per-column or per-expert factor. The 0.78 at rate 4 is either Neutrino's
+    real quality or an error in the decode that the KL gate must find.
   - The cosine against the reference **cannot show that a table entry is right**: an entry that is wrong but nearby
     costs little cosine. Only the fermion-runtime KL gate can confirm the table.
   - Conditioning the per-state mean on rate, layer or step parity adds at most 0.007 explained variance, so `h` is one
@@ -235,4 +241,4 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
 | `Neutrino2CodecTests` | dense Kronecker matrix for r51; independent tile packers for the nf layouts; a shift register for trellis states; hand values for q8_g64 and the codebook expansion |
 | `Neutrino2RealFileTests` | real files: r51+nf against the pre-QAD reference (cosine ≥ 0.98 and LS scale 0.97–1.02 on L00 q and o, with a Qᵀ substitution arm that must fall below 0.5); server SHA-256; Mac tiled nf equals server row-major nf (4- and 5-bit); expanded LUT equals `cb128k`; q8_g64 against Mac f16. Resolved via `TestFixtureResolver` (`DOTLLM_NEUTRINO2_MAC` / `DOTLLM_NEUTRINO2_SERVER`); skipped when absent |
 | `Neutrino2TrellisDecodeTests` | in-register codeword vs the expanded codebook (all 16,384); `DotTrellisBlock` vs decode; committed-table SHA-256 pin, range and surjectivity |
-| `Neutrino2TrellisRealFileTests` | held-out layers 5 and 11: decoded experts vs rotated NVFP4 reference (cosine ≥ 0.74/0.76 at r4, ≥ 0.88 at r7); a perturbed table (`h ^ 1`) must lose ≥ 0.25 cosine; per-row `alpha` must correlate ≥ 0.75 with the reference row scale |
+| `Neutrino2TrellisRealFileTests` | held-out layers 5 and 11, addressed through production `ExpertTrellis`: decoded experts vs rotated NVFP4 reference (cosine ≥ 0.74/0.76 at r4, ≥ 0.88 at r7); a perturbed table (`h ^ 1`) must lose ≥ 0.25 cosine; per-row `alpha` must correlate ≥ 0.75 with the reference row scale |
