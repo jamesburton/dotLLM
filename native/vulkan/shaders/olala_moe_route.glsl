@@ -30,6 +30,10 @@ layout(set = 0, binding = 5, std430) readonly  buffer BufRouteDelta { ACT_T rdel
 layout(constant_id = 0) const uint TMP_F32 = 0u;
 layout(set = 0, binding = 5, std430) readonly  buffer BufTmp  { uint tmpw[]; };
 layout(set = 0, binding = 6, std430) readonly  buffer BufA    { uint aw[]; };
+#ifdef NC_DORA
+// nemochonk DoRA on the router (#2496): logit = g[e] (W x + delta) with g F16 per expert (binding 7); gMode 0 none, 1 DoRA, 2 TEST-ONLY mutant W x + g delta.
+layout(set = 0, binding = 7, std430) readonly  buffer BufG    { uint gHalf[]; };
+#endif
 layout(push_constant) uniform PushConstants {
     uint H;
     uint E;       // <= 1024
@@ -38,6 +42,9 @@ layout(push_constant) uniform PushConstants {
     uint rank;
     uint fmt;     // factor storage: 0 F16, 1 BF16, 2 F32
     uint late;
+#ifdef NC_DORA
+    uint gMode;
+#endif
 } pc;
 float loraA(uint e) {
     if (pc.fmt == 2u) return uintBitsToFloat(aw[e]);
@@ -106,7 +113,17 @@ void main() {
             for (uint j = 0u; j < 4u; ++j) {
                 uint e = e0 + j;
                 if (e >= pc.E) break;
+#ifdef NC_DORA
+                float ld = loraDelta(t, e);
+                float ad = a[j] + ld;
+                if (pc.gMode != 0u) {
+                    vec2 gh = unpackHalf2x16(gHalf[e >> 1u]);
+                    float g = (e & 1u) == 0u ? gh.x : gh.y;
+                    ad = pc.gMode == 2u ? a[j] + g * ld : g * ad;
+                }
+#else
                 float ad = a[j] + loraDelta(t, e);
+#endif
                 float sa = sigmoidF(ad);
                 sig[e] = sa;
                 scored[e] = (pc.late != 0u ? sigmoidF(a[j]) : sa) + ebias[e];

@@ -24,7 +24,7 @@ public sealed class NemoChonkVulkanTests
     private readonly ITestOutputHelper _output;
     public NemoChonkVulkanTests(ITestOutputHelper output) => _output = output;
 
-    private static string TinyPath => Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_TINY_PARITY")
+    internal static string TinyPath => Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_TINY_PARITY")
         ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "test-cache", "nemochonk-tiny-parity", "nemochonk-tiny-parity.gguf");
 
     internal static string SpvDir()
@@ -102,7 +102,7 @@ public sealed class NemoChonkVulkanTests
 
     internal static int Argmax(ReadOnlySpan<float> r) { int b = 0; for (int i = 1; i < r.Length; i++) if (r[i] > r[b]) b = i; return b; }
 
-    private static (double MaxKl, double MeanKl, double MaxAbs, int Top1Flips) Compare(float[] a, float[] b, int rows, int vocab)
+    internal static (double MaxKl, double MeanKl, double MaxAbs, int Top1Flips) Compare(float[] a, float[] b, int rows, int vocab)
     {
         double max = 0, sum = 0, maxAbs = 0; int flips = 0;
         for (int t = 0; t < rows; t++)
