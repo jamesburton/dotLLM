@@ -4,7 +4,8 @@
 //   out[t, c] = f16( sum_s f32(y[invPerm[t * topK + s], c]) * f32(w[t * topK + s]) )
 // The twin of bert_moe_combine_f16.comp with F16 routing weights (nemochonk's route kernel stores them as the activation type). The slot order and
 // arithmetic match olala_moe_down.glsl's weighted per-slot sum. Dispatch: groupCount.x = ceil(tokens * hidden / 256).
-// mut (TEST-ONLY, 0 in production): 1 ignores the routing weight (w = 1), 2 reads slot (s + 1) % topK's expert row for slot s.
+// mut (TEST-ONLY, 0 in production): 1 ignores the routing weight (w = 1), 2 reads slot (s + 1) % topK's expert row for slot s, 3 weights slot s's row
+// with slot (s + 1) % topK's routing weight (an off-by-one on the weight index r).
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -22,7 +23,7 @@ void main() {
     for (uint k = 0u; k < pc.topK; k++) {
         uint r = t * pc.topK + k;
         uint src = pc.mut == 2u ? t * pc.topK + (k + 1u) % pc.topK : r;
-        float w = pc.mut == 1u ? 1.0 : float(weights[r]);
+        float w = pc.mut == 1u ? 1.0 : float(weights[pc.mut == 3u ? t * pc.topK + (k + 1u) % pc.topK : r]);
         acc = fma(w, float(y[invPerm[src] * pc.hidden + c]), acc);
     }
     outv[i] = float16_t(acc);

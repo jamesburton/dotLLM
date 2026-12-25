@@ -99,6 +99,9 @@ public sealed class NemoChonkVulkanGroupedTests
         Assert.True(gp.MeanKl < GroupedVsPerRowMeanGate, $"grouped vs per-row (same F16 arm): mean KL {gp.MeanKl:E3} >= {GroupedVsPerRowMeanGate}");
     }
 
+    // Measured 8.077e-4 at 64 tokens, bit-identical over six runs: the grouped path is deterministic (the gather's atomic row order inside an expert does not
+    // change any row's own dot products, and the combine reads slots in fixed order), so the 1.2x headroom cannot flake. The tight, op-level gate is
+    // Grouped_RoutedLatent_MatchesPerRow_AndMutantIsCaught (3.3e-4 against 2e-3).
     private const double GroupedVsPerRowMeanGate = 1e-3;
 
     /// <summary>The default threshold takes the grouped path for a 64-token prefill (256 routed rows) and keeps decode (4 rows) on the per-row GEMV.</summary>
@@ -130,6 +133,16 @@ public sealed class NemoChonkVulkanGroupedTests
         Assert.True(s.MeanKl < GroupedVsPerRowMeanGate, $"chunked grouped prefill diverges: mean KL {s.MeanKl:E3}");
     }
 
+    /// <summary>The most routed rows any expert takes in the first MoE layer (from the traced routing ids).</summary>
+    private static int MaxExpertRows(Fixture f)
+    {
+        float[]? sel = null;
+        f.Vk.Trace = (name, data, rows, cols) => { if (name == "moe_esel-2") sel = data; };
+        try { Vk(f, grouped: true); } finally { f.Vk.Trace = null; }
+        if (sel is null) throw new InvalidOperationException("moe_esel-2 not traced");
+        return sel.GroupBy(v => (int)v).Max(g => g.Count());
+    }
+
     /// <summary>Relative RMS difference of two traces.</summary>
     private static double RelRms(float[] a, float[] r)
     {
@@ -157,22 +170,27 @@ public sealed class NemoChonkVulkanGroupedTests
     /// moves the logits KL only ~5e-3, near the F16 arm's own noise.
     /// </summary>
     [SkippableTheory]
-    [InlineData(null)]
-    [InlineData(nameof(NemoChonkVkMutant.GroupedDropLastTile))]
-    [InlineData(nameof(NemoChonkVkMutant.GroupedCombineUnweighted))]
-    [InlineData(nameof(NemoChonkVkMutant.GroupedCombineSlotShift))]
-    [InlineData(nameof(NemoChonkVkMutant.NoReluClamp))]
-    [InlineData(nameof(NemoChonkVkMutant.Mxfp4NibbleSwap))]
-    [InlineData(nameof(NemoChonkVkMutant.Mxfp4ScaleOffByOne))]
-    public void Grouped_RoutedLatent_MatchesPerRow_AndMutantIsCaught(string? mutantName)
+    [InlineData(null, 64)]
+    [InlineData(null, 512)]
+    [InlineData(nameof(NemoChonkVkMutant.GroupedDropLastTile), 64)]
+    [InlineData(nameof(NemoChonkVkMutant.GroupedCombineUnweighted), 64)]
+    [InlineData(nameof(NemoChonkVkMutant.GroupedCombineSlotShift), 64)]
+    [InlineData(nameof(NemoChonkVkMutant.GroupedCombineWeightShift), 64)]
+    [InlineData(nameof(NemoChonkVkMutant.NoReluClamp), 64)]
+    [InlineData(nameof(NemoChonkVkMutant.Mxfp4NibbleSwap), 64)]
+    [InlineData(nameof(NemoChonkVkMutant.Mxfp4ScaleOffByOne), 64)]
+    // 512 tokens: 2048 routed rows over 32 experts, so every expert spans several 16-row tiles and the local-row offset of each tile matters.
+    [InlineData(nameof(NemoChonkVkMutant.GroupedLocalRowBaseDropped), 512)]
+    public void Grouped_RoutedLatent_MatchesPerRow_AndMutantIsCaught(string? mutantName, int n)
     {
-        using var f = Open(64);
+        using var f = Open(n);
+        if (n > 64) Assert.True(MaxExpertRows(f) > 16, "no expert spans more than one tile");
         var perRow = RoutedLatent(f, grouped: false);
         if (mutantName is not null) f.Vk.Mutant = Enum.Parse<NemoChonkVkMutant>(mutantName);
         var g = RoutedLatent(f, grouped: true);
         f.Vk.Mutant = NemoChonkVkMutant.None;
         double e = RelRms(g, perRow);
-        _output.WriteLine($"{mutantName ?? "clean"}: routed latent rel RMS vs per-row {e:E3}");
+        _output.WriteLine($"{mutantName ?? "clean"} n={n}: routed latent rel RMS vs per-row {e:E3}");
         if (mutantName is null) Assert.True(e < RoutedRelRmsGate, $"grouped routed latent: rel RMS {e:E3} >= {RoutedRelRmsGate}");
         else Assert.True(e > 10 * RoutedRelRmsGate, $"{mutantName} survived: rel RMS {e:E3}");
     }
