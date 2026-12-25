@@ -64,6 +64,17 @@ uint16_t fToBf16(float f) {
     return uint16_t(b >> 16);
 }
 
+
+#ifdef NC_RELU_CLAMP
+// nemochonk (#2493): relu(16 tanh(x / 16))^2, llama.cpp build_relu_clamp + ggml_sqr. tanh is evaluated through exp of a bounded argument
+// (|x / 16| <= 10 is already +-1 in F32) so no driver tanh overflow can produce NaN.
+float ncReluClampSq(float x) {
+    float a = clamp(x * (1.0 / 16.0), -10.0, 10.0);
+    float e = exp(2.0 * a);
+    float r = max(16.0 * ((e - 1.0) / (e + 1.0)), 0.0);
+    return r * r;
+}
+#endif
 float sigmoidF(float x) { return 1.0 / (1.0 + exp(-x)); }
 float siluF(float x) { return x / (1.0 + exp(-x)); }
 

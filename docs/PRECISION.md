@@ -927,6 +927,39 @@ for the first two in both arms (so no pp512 / decode cost, and no change in gree
 2.0100e-2 / 2.3528e-2 / 2.4897e-2 (sub 3 / 1 / 32) before and after, to five digits (a 2.4e-4 relative bias on a conv input is far below the KL resolution). The earlier "KL before/after on the 35B" evidence therefore lives in the kernel table above.
 Cost: 5 integer ops per stored element on the O-partial store (heads x splits x head_dim halves per layer, a few KB), no extra memory traffic.
 
+### E25 - Mistral 5 Nano (`nemochonk`) Vulkan activation storage, F16 vs BF16 vs F32 (#2493)
+
+`VulkanNemoChonkTransformerModel` stores every inter-kernel activation in one `ACT_T`, the olala family's. F16 is the default; BF16 and F32 are
+measurement arms (`NemoChonkVulkanOptions.Activation`). Measured on the real 95B-A7B MXFP4-Q8_0 file, Strix Halo, against the cached llama.cpp CPU oracle:
+
+| arm | KL ctx 512 x 8 (top-1) | KL ctx 4096 (top-1) |
+|---|---|---|
+| **F16 (default)** | **1.725e-3 (98.77 %)** | **1.241e-3 (98.29 %)** |
+| BF16 | 1.830e-3 (98.53 %) | 1.351e-3 (97.51 %) |
+
+The CPU host, which rounds activations to Q8_0 like llama.cpp, scores 1.72e-3 / 1.66e-3. On the adversarial tiny model, BF16 is 70x worse than F16 (mean KL 5.8e-2 vs 8.0e-4 against the CPU host).
+
+Range on the F32 arm, max |x| over one 512-token wikitext chunk:
+
+| site | max \|x\| | F16 headroom |
+|---|---|---|
+| FFN / MoE output (`ffn_out`) | 1.69e4 | **4x** |
+| stream 1 | 1.20e3 | 55x |
+| trunk stream 0 | 8.0e2 | 81x |
+| mixer outputs | 2.5e2 | 263x |
+
+Everything else is below 1.3e2. The 4x on the FFN output is the thin margin; a longer or adversarial input could reach the F16 ceiling there first. The host
+therefore checks the downloaded logits for finiteness after every forward and throws an error that names F16 activation overflow (it detects, never
+clamps); `NemoChonkVulkanTests.NonFiniteLogit_Throws_NamingF16Overflow` forces an inf to prove the check fires.
+
+The caches are F16: K (512 B) + V (512 B) + indexer key (256 B) = 1280 B per token per attention layer, so 5 MiB per layer and 40 MiB over the 8
+attention layers at 4096 tokens. The recurrent state is F32 under the #1144 policy (30 MiB per sequence).
+
+F32 weights read in place, both model-declared (the GGUF stores them F32, and they are read as stored, never widened): the router `ffn_gate_inp`
+[3072, 512] in each of the 40 trunk blocks and the indexer `indexer.proj` [3072, 4] in each indexer layer, 182,894,592 B (174 MiB) in total, measured
+from the GGUF's tensor table. Every other matrix is Q8_0 or MXFP4. The remaining F32 tensors are norm, conv and hyper-connection vectors.
+
+
 ## 6. Decision table: CLAUDE.md rule → evidence
 
 | CLAUDE.md rule (Precision & Expansion) | evidence | verdict |

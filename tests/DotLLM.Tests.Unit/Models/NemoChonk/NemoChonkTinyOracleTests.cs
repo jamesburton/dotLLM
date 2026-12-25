@@ -49,7 +49,7 @@ public sealed class NemoChonkTinyOracleTests
         return (file, model, Inkling2RealModelTests.LoadKlRefAt(kld));
     }
 
-    internal static unsafe float[] Logits(NemoChonkTransformerModel model, int[] ids, int sub)
+    internal static unsafe float[] Logits(DotLLM.Core.Models.IModel model, int[] ids, int sub)
     {
         int V = model.Config.VocabSize;
         var got = new float[ids.Length * V];
@@ -78,7 +78,7 @@ public sealed class NemoChonkTinyOracleTests
     /// Streams the KL score: each sub-chunk's logits are scored as they are produced and the oracle rows are read one at a time, so a 4096-token chunk
     /// over a 262,144-token vocabulary never materialises 4 GiB of logits or log-probs. Sub-chunks wholly before the scored half skip the LM head.
     /// </summary>
-    internal static unsafe (double Mean, double Max, double Top1) Score(NemoChonkTransformerModel model, Inkling2RealModelTests.KlRef r, int sub)
+    internal static unsafe (double Mean, double Max, double Top1) Score(DotLLM.Core.Models.IModel model, Inkling2RealModelTests.KlRef r, int sub)
     {
         int first = r.NCtx / 2, nScored = r.NCtx - 1 - first, V = model.Config.VocabSize;
         Assert.Equal(r.NVocab, V);
@@ -142,7 +142,7 @@ public sealed class NemoChonkTinyOracleTests
     /// Free-running greedy continuation from the oracle's prompt ids, compared id-for-id with llama.cpp's generated ids. Returns the oracle ids,
     /// ours, and the index of the first differing id (= length when identical).
     /// </summary>
-    internal static unsafe (int[] Want, int[] Got, int Common) Greedy(NemoChonkTransformerModel model, System.Text.Json.JsonElement c)
+    internal static unsafe (int[] Want, int[] Got, int Common) Greedy(DotLLM.Core.Models.IModel model, System.Text.Json.JsonElement c)
     {
         var (prompt, want) = OracleIds(c);
         int V = model.Config.VocabSize;
@@ -168,7 +168,7 @@ public sealed class NemoChonkTinyOracleTests
     /// not the oracle's token, with <c>gap = logit(our argmax) - logit(oracle token)</c> in nats. A near-tie flip has a small gap; a broken op
     /// disagrees by whole nats or at many steps.
     /// </summary>
-    internal static unsafe List<(int Step, int Ours, int Oracle, float Gap)> TeacherForced(NemoChonkTransformerModel model, System.Text.Json.JsonElement c)
+    internal static unsafe List<(int Step, int Ours, int Oracle, float Gap)> TeacherForced(DotLLM.Core.Models.IModel model, System.Text.Json.JsonElement c)
     {
         var (p, gen) = OracleIds(c);
         int[] all = [.. p, .. gen];

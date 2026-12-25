@@ -92,6 +92,9 @@ void main() {
                     float v = gTot[r * NCOL + cc];
                     if (EPI == 1u) { float rl = max(v, 0.0); v = rl * rl; }
                     else if (EPI == 2u) v += actToF(aux[col * pc.M + m]);
+#ifdef NC_RELU_CLAMP
+                    else if (EPI == 3u) v = ncReluClampSq(v);   // nemochonk clamped relu^2 (#2493)
+#endif
                     if (OUTF32 == 1u) yf[col * pc.M + m] = v;
 #if defined(OUT_F16) && !defined(ACT_F32)
                     else yout[col * pc.M + m] = uint16_t(f16BitsRne(v));   // F16 logits arm (#2046)

@@ -34,6 +34,22 @@ L = len(kv); TRUNK = L - 1
 # Experts F32 by default: llama.cpp's CPU MXFP4 matmul rounds its activations to Q8_0 (dotLLM's reads them F32), which alone moved the routed
 # output ~1% per element here (measured). NEMOCHONK_TINY_EXPERTS=mxfp4 writes the real file's expert type instead.
 EXPERT_QT = Q.MXFP4 if os.environ.get("NEMOCHONK_TINY_EXPERTS") == "mxfp4" else None
+DENSE_QT, EMB_QT, OUT_QT = None, Q.F16, Q.F16
+# NEMOCHONK_TINY_DENSE=parity (#2493): the Vulkan-vs-CPU-host PARITY file. The CPU host's Q8_0 GEMM rounds its activations to Q8_0 (as llama.cpp does), which
+# at this model's deliberately large activations swamps an op-level comparison, so every dense matrix and the output head stay F32 (exact on the CPU,
+# read in place by the Vulkan host under its test-only F32 switch); the embedding is Q8_0 (a gather: exact on both) and the experts are MXFP4 (the CPU
+# MXFP4 path takes F32 activations), so the shipped MXFP4 expert kernel is compared exactly.
+# NEMOCHONK_TINY_DECAY_MIN=<v> also writes ssm.decay_min (the DecayClampOff mutant's file uses -0.5, which binds for most heads here; the real model has no
+# decay_min, and at this model's large activations the less-forgetting clamped state amplifies F16 storage error 10x, so the main parity file stays
+# unclamped). NEMOCHONK_TINY_PARITY_EXPERTS=q8_0 stores the
+# expert banks Q8_0 instead of MXFP4 (the Vulkan host's Q8_0 MoE kernels; the CPU host's Q8_0 expert path rounds activations to Q8_0, so that variant
+# is compared at a measured, looser gate).
+DECAY_MIN = None
+PARITY = os.environ.get("NEMOCHONK_TINY_DENSE") == "parity"
+if PARITY:
+    DENSE_QT, EMB_QT, OUT_QT = None, Q.Q8_0, None
+    EXPERT_QT = Q.Q8_0 if os.environ.get("NEMOCHONK_TINY_PARITY_EXPERTS") == "q8_0" else Q.MXFP4
+    DECAY_MIN = float(os.environ["NEMOCHONK_TINY_DECAY_MIN"]) if "NEMOCHONK_TINY_DECAY_MIN" in os.environ else None
 
 w = GGUFWriter(out, A)
 vr = GGUFReader(vocab_path)
@@ -59,6 +75,7 @@ kvp("expert_gating_func", 2, U32); kvp("moe_latent_size", LAT, U32)
 kvp("attention.indexer.head_count", IH, U32); kvp("attention.indexer.key_length", ID, U32); kvp("attention.indexer.top_k", TOPK, U32)
 kvp("attention.layer_norm_epsilon", 1e-6, F32)
 kvp("ssm.conv_kernel", CK, U32); kvp("ssm.group_count", SH, U32); kvp("ssm.state_size", SD, U32); kvp("ssm.time_step_rank", SH, U32)
+if DECAY_MIN is not None: kvp("ssm.decay_min", DECAY_MIN, F32)
 kvp("ssm.inner_size", SH * SV, U32); kvp("router_bias_space", "score", S); kvp("hyper_connection.count", 3, U32)
 
 def put(name, a, qt=None):
@@ -67,13 +84,14 @@ def put(name, a, qt=None):
         w.add_tensor(name, a)
     else:
         w.add_tensor(name, quantize(a, qt), raw_dtype=qt)
-def mat(name, n_in, n_out, std=1.0, qt=None):   # ggml {n_in, n_out} == numpy [n_out, n_in]
-    put(name, rng.normal(0, std / np.sqrt(n_in), (n_out, n_in)), qt)
+DENSE = object()   # sentinel: the dense matrix type (F32, or DENSE_QT)
+def mat(name, n_in, n_out, std=1.0, qt=DENSE):   # ggml {n_in, n_out} == numpy [n_out, n_in]
+    put(name, rng.normal(0, std / np.sqrt(n_in), (n_out, n_in)), DENSE_QT if qt is DENSE else qt)
 def norm(name, n): put(name, 1.0 + 0.2 * rng.normal(size=n))
 def vec(name, a): put(name, np.asarray(a))
 
-put("token_embd.weight", rng.normal(0, 1, (V, H)), Q.F16)
-put("output.weight", rng.normal(0, 6 / np.sqrt(H), (V, H)), Q.F16)
+put("token_embd.weight", rng.normal(0, 1, (V, H)), EMB_QT)
+put("output.weight", rng.normal(0, 6 / np.sqrt(H), (V, H)), OUT_QT)
 norm("output_norm.weight", H)
 vec("hc_head_read.weight", rng.uniform(0.2, 1.0, 3))
 for il in range(L):
@@ -104,7 +122,7 @@ for il in range(L):
         norm(p + "indexer.q_norm.weight", H); vec(p + "indexer.q_norm.bias", 2.0 + 0.3 * rng.normal(size=H))
         norm(p + "indexer.k_norm.weight", ID); vec(p + "indexer.k_norm.bias", 2.0 + 0.3 * rng.normal(size=ID))
         qb = rng.normal(0, 1 / np.sqrt(H), (IH * ID, H)); qb[:ID] += 0.3 / H
-        put(p + "indexer.attn_q_b.weight", qb); mat(p + "indexer.attn_k.weight", H, ID)
+        put(p + "indexer.attn_q_b.weight", qb, DENSE_QT); mat(p + "indexer.attn_k.weight", H, ID)
         mat(p + "indexer.proj.weight", H, IH, std=4.0, qt=None)
     if ff[il] == 0 and ffe[il] == 0:
         continue

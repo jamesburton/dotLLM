@@ -587,8 +587,8 @@ public enum Architecture
     /// Mistral 5 Nano (llama.cpp <c>nemochonk</c>, NemoChonk-Nano-95B-A7B): a 40-block hybrid of gated-delta-product SSM mixers (three
     /// Householder updates per token) and NoPE multi-query attention layers with a DSA lightning-indexer top-k mask, a latent sigmoid-router
     /// MoE with a shared expert (or a dense relu^2 FFN, or none) per block, and three hyper-connection residual streams read and written by
-    /// per-sublayer weights. Extra parameters live in <see cref="DotLLM.Core.Models.ModelConfig.NemoChonk"/>. CPU only (issue #2466, epic
-    /// #2464); Vulkan and CUDA refuse with <see cref="DotLLM.Core.Models.NemoChonkConfig.UnsupportedMessage"/>.
+    /// per-sublayer weights. Extra parameters live in <see cref="DotLLM.Core.Models.ModelConfig.NemoChonk"/>. CPU (issue #2466) and Vulkan
+    /// (issue #2493) hosts, epic #2464; CUDA refuses with <see cref="DotLLM.Core.Models.NemoChonkConfig.UnsupportedMessage"/>.
     /// </summary>
     NemoChonk
 }

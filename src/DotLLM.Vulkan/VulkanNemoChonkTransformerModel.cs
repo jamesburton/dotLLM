@@ -1,0 +1,830 @@
+using System.Runtime.InteropServices;
+using DotLLM.Core.Attention;
+using DotLLM.Core.Configuration;
+using DotLLM.Core.Models;
+using DotLLM.Core.Tensors;
+using DotLLM.Cpu.Kernels;
+using DotLLM.Models.Gguf;
+using DotLLM.Vulkan.Kernels;
+using Architecture = DotLLM.Core.Configuration.Architecture;
+
+namespace DotLLM.Vulkan;
+
+/// <summary>Receives <c>(name, data, rows, cols)</c> activations from <see cref="VulkanNemoChonkTransformerModel"/>'s trace hook (tests / bisection).</summary>
+internal delegate void NemoChonkVkTraceSink(string name, float[] data, int rows, int cols);
+
+/// <summary>Activation storage of the nemochonk Vulkan forward (every kernel accumulates in F32 registers and rounds once on store).</summary>
+public enum NemoChonkVkActivation
+{
+    /// <summary>IEEE F16 storage (the shipped default; see docs/PRECISION.md for the measured headroom).</summary>
+    F16,
+    /// <summary>BF16 storage (measurement arm).</summary>
+    BF16,
+    /// <summary>F32 storage: the REFERENCE control arm for tests and measurements only (precision rule 1 forbids it as a default).</summary>
+    F32,
+}
+
+/// <summary>Test / measurement switches of the nemochonk Vulkan forward. The defaults are the shipped configuration.</summary>
+/// <param name="Activation">Activation storage arm.</param>
+/// <param name="MaxChunk">Tokens per submission (prefill chunk); bounds the activation scratch.</param>
+/// <param name="AllowF32Weights">
+/// TEST-ONLY: accept F32 dense matrices (projections, output head), read in place by the F32 GEMV. The Vulkan-vs-CPU-host parity file stores them F32
+/// because the CPU host's Q8_0 GEMM rounds its activations to Q8_0, which would swamp an op-level comparison. Never set by the loader.
+/// </param>
+internal sealed record NemoChonkVulkanOptions(NemoChonkVkActivation Activation = NemoChonkVkActivation.F16, int MaxChunk = 512, bool AllowF32Weights = false);
+
+/// <summary>Deliberately wrong behaviour of the nemochonk Vulkan forward for the #2493 discriminating tests. Never set in production.</summary>
+internal enum NemoChonkVkMutant
+{
+    /// <summary>Correct behaviour.</summary>
+    None,
+    /// <summary>SSM K/V/beta read head-major instead of step-major (scan).</summary>
+    GdpHeadMajorUpdates,
+    /// <summary>Decay before every Householder update (scan).</summary>
+    GdpDecayEveryUpdate,
+    /// <summary>Output read after the first update (scan).</summary>
+    GdpReadAfterFirstUpdate,
+    /// <summary>Output scaled by 1/sqrt(value dim) (scan).</summary>
+    GdpScaleByValueDim,
+    /// <summary>The indexer keeps half its keys (select kernel).</summary>
+    IndexerTopKHalved,
+    /// <summary>relu^2 without the soft clamp, in the dense / shared GEMV epilogue and in the routed up projection.</summary>
+    NoReluClamp,
+    /// <summary>The hyper-connection mix applied transposed.</summary>
+    HcMixTransposed,
+    /// <summary>The MoE routing read taken after the mixer writes.</summary>
+    MoeReadAfterMixer,
+    /// <summary>No <c>ffn_routed_norm</c> on the weighted expert sum.</summary>
+    NoRoutedNorm,
+    /// <summary>The indexer LayerNorms without their bias.</summary>
+    IndexerNormNoBias,
+    /// <summary>Dense attention everywhere (no indexer selection).</summary>
+    IndexerOff,
+    /// <summary>MXFP4 low/high nibble element mapping swapped (routed experts).</summary>
+    Mxfp4NibbleSwap,
+    /// <summary>MXFP4 E8M0 scale one exponent too high (routed experts).</summary>
+    Mxfp4ScaleOffByOne,
+    /// <summary><c>ffn_latent_down</c> fed from the post-mixer FFN read instead of the pre-mixer MoE read.</summary>
+    LatentDownFromFfnRead,
+    /// <summary>The expert selection ignores <c>exp_probs_b</c> (a zero bias is bound).</summary>
+    ExpertBiasIgnored,
+    /// <summary>The MQA scores scaled by 1/hd instead of 1/sqrt(hd).</summary>
+    MqaScaleByHeadDim,
+    /// <summary>The hyper-connection read weights applied in reverse stream order.</summary>
+    HcReadWeightsReversed,
+    /// <summary>The <c>ssm.decay_min</c> clamp of the log-decay not applied.</summary>
+    DecayClampOff,
+    /// <summary>Q8_0 expert banks: the two int8 quads of each lane swapped (Q8_0 expert files only).</summary>
+    Q8ExpertQuadSwap,
+}
+
+/// <summary>
+/// Vulkan forward of Mistral 5 Nano (<c>nemochonk</c>, issue #2493, epic #2464). CPU reference and semantics: <c>NemoChonkTransformerModel</c>
+/// (llama.cpp <c>src/models/nemochonk.cpp</c>). Three hyper-connection streams; gated-delta-product SSM layers and multi-query attention layers with a
+/// lightning indexer; latent MoE (MXFP4 experts), dense or no FFN.
+/// </summary>
+/// <remarks>
+/// <para><b>Precision.</b> Stored activations are F16 by default (<see cref="NemoChonkVkActivation"/>); every kernel accumulates and reduces in F32
+/// registers / shared memory and rounds once on store. K, V and indexer keys are F16 caches (as on the CPU host). The SSM conv carry and recurrent state
+/// are F32 under the existing GDN/SSM policy (#1144). Logits are F32 (the host tensor). Weights are read in place: Q8_0 projections, MXFP4 expert banks and
+/// the model-declared F32 router / <c>indexer.proj</c> are read by the shaders as stored, never widened.</para>
+/// <para>The model owns its sequence state like the CPU model: positions must continue it, and a call at position 0 restarts it. MTP (nextn), vision and
+/// runtime LoRA are later phases of epic #2464: an adapter is refused (the <see cref="IModel"/> default), never ignored.</para>
+/// </remarks>
+public sealed unsafe class VulkanNemoChonkTransformerModel : IModel
+{
+    private sealed class Mat
+    {
+        public required VulkanDevice.Buffer Buf;
+        public required QuantizationType Qt;
+        public required int In, Out;
+    }
+
+    private sealed class Layer
+    {
+        public required int Index;
+        public required bool IsSsm;
+        public required float[] AttnRead, AttnWrite, AttnMix;
+        public required VulkanDevice.Buffer AttnNorm;
+        public required Mat Q, K, V, Out;
+        // SSM
+        public Mat? Gate, Alpha, Beta;
+        public VulkanDevice.Buffer? Conv1d, SsmA, DtBias, SsmNorm, ConvState, SsmState;
+        // attention
+        public Mat? IdxQ, IdxK, IdxProj;
+        public VulkanDevice.Buffer? IdxQNormW, IdxQNormB, IdxKNormW, IdxKNormB;
+        public VulkanDevice.Buffer? KCache, VCache, IKCache;
+        // FFN
+        public bool HasFfn, IsMoe;
+        public float[]? FfnRead, FfnWrite, FfnMix, MoeRead;
+        public VulkanDevice.Buffer? FfnNorm, PreExpNorm, ExpBias, RoutedNorm, RouterW;
+        public Mat? Up, Down, LatentDown, LatentUp, SharedUp, SharedDown, UpExps, DownExps;
+    }
+
+    private readonly VulkanDevice _device;
+    private readonly string _spvDir;
+    private readonly GgufFile _gguf;
+    private readonly NemoChonkConfig _n;
+    private readonly NemoChonkVulkanOptions _opt;
+    private readonly Layer[] _layers;
+    private readonly Mat _embed, _output;
+    private readonly VulkanDevice.Buffer _outputNorm;
+    private readonly float[] _headRead;
+    private readonly int _hidden, _vocab, _nh, _hd, _hs, _d, _vv, _r, _C, _ih, _id, _topK, _lat, _E, _K, _chunk;
+    private readonly float _eps, _lnEps;
+    private readonly int _actBytes;
+    private readonly string _arm;
+    private readonly Dictionary<string, OlalaKernel> _kernels = new();
+    private readonly VulkanDevice.Buffer _dummy;
+    private readonly List<VulkanDevice.Buffer> _owned = new();
+    private readonly VulkanDevice.SubmitContext _submit;
+    private int _kvCapacity;
+    private int _length;
+    private long _deviceBytes, _weightBytes;
+
+    // activation scratch (sized for _chunk tokens)
+    private VulkanDevice.Buffer _st = null!, _cur = null!, _moeIn = null!, _mix = null!;
+    private VulkanDevice.Buffer _sq = null!, _sk = null!, _sv = null!, _conv = null!, _beta = null!, _alpha = null!, _so = null!, _sgate = null!, _son = null!;
+    private VulkanDevice.Buffer _aq = null!, _ak = null!, _av = null!, _aik = null!, _xn = null!, _iq = null!, _iw = null!, _att = null!, _sel = null!, _cnt = null!;
+    private VulkanDevice.Buffer _h = null!, _x0 = null!, _eh = null!, _rlat = null!, _rlatN = null!, _routed = null!, _sh = null!, _esel = null!, _eselW = null!, _ids = null!;
+    private VulkanDevice.Buffer? _logits;
+    private long _logitsBytes;
+
+    private readonly HashSet<nint> _pendingW = new(), _pendingR = new();
+    private nint _cmd;
+
+    /// <inheritdoc/>
+    public ModelConfig Config { get; }
+
+    /// <inheritdoc/>
+    public long ComputeMemoryBytes => _deviceBytes - _weightBytes;
+
+    /// <inheritdoc/>
+    public bool RequiresPerSequenceState => true;
+
+    /// <summary>Tokens consumed by the current sequence.</summary>
+    public int Length => _length;
+
+    /// <summary>Bytes of weights handed to the device (imported in place or uploaded).</summary>
+    public long WeightBytes => _weightBytes;
+
+    /// <summary>Test/diagnostic hook: receives named intermediates (null = off). Setting it splits each block into several submissions.</summary>
+    internal NemoChonkVkTraceSink? Trace { get; set; }
+
+    /// <summary>Test seam (#2493): deliberately wrong behaviour for the discriminating tests. Never set in production.</summary>
+    internal NemoChonkVkMutant Mutant { get; set; }
+
+    /// <summary>Activation storage element size in bytes.</summary>
+    internal int ActivationElementBytes => _actBytes;
+
+    /// <summary>Bytes of the K / V / indexer-key caches currently allocated (F16).</summary>
+    internal long KvCacheBytes => _layers.Sum(l => (l.KCache?.Size ?? 0) + (l.VCache?.Size ?? 0) + (l.IKCache?.Size ?? 0));
+
+    /// <summary>Bytes of the F32 recurrent state (conv carry + SSM state) of all SSM layers.</summary>
+    internal long RecurrentStateBytes => _layers.Sum(l => (l.ConvState?.Size ?? 0) + (l.SsmState?.Size ?? 0));
+
+    private VulkanNemoChonkTransformerModel(VulkanDevice device, string spvDir, GgufFile gguf, ModelConfig config, NemoChonkVulkanOptions opt,
+                                            Layer[] layers, Mat embed, Mat output, VulkanDevice.Buffer outputNorm, float[] headRead, long weightBytes)
+    {
+        _device = device; _spvDir = spvDir; _gguf = gguf; Config = config; _opt = opt; _layers = layers; _embed = embed; _output = output;
+        _outputNorm = outputNorm; _headRead = headRead;
+        _n = config.NemoChonk!;
+        _hidden = config.HiddenSize; _vocab = config.VocabSize; _nh = config.NumAttentionHeads; _hd = config.HeadDim;
+        _hs = _n.SsmHeads; _d = _n.SsmStateSize; _vv = _n.SsmValueHeadDim; _r = NemoChonkConfig.HouseholderCount; _C = _n.SsmConvChannels;
+        _ih = _n.IndexerHeads; _id = _n.IndexerHeadDim; _topK = _n.IndexerTopK; _lat = _n.MoeLatentSize; _E = _n.ExpertCount; _K = _n.ExpertUsedCount;
+        _eps = config.NormEpsilon; _lnEps = _n.LayerNormEpsilon;
+        (_actBytes, _arm) = opt.Activation switch
+        {
+            NemoChonkVkActivation.F16 => (2, "f16"),
+            NemoChonkVkActivation.BF16 => (2, "bf16"),
+            _ => (4, "f32"),
+        };
+        _chunk = Math.Max(1, opt.MaxChunk);
+        _weightBytes = weightBytes;
+        _deviceBytes = weightBytes;
+        _dummy = Own(device.AllocateDeviceLocal(256));
+        _submit = device.CreateSubmitContext();
+        AllocateScratch();
+    }
+
+    private VulkanDevice.Buffer Own(VulkanDevice.Buffer b) { _owned.Add(b); return b; }
+
+    private VulkanDevice.Buffer Scratch(long elements, int elementBytes = 0)
+    {
+        var b = Own(_device.AllocateDeviceLocal(Math.Max(16, elements * (elementBytes == 0 ? _actBytes : elementBytes))));
+        _deviceBytes += b.Size;
+        return b;
+    }
+
+    private void AllocateScratch()
+    {
+        long T = _chunk;
+        int H = _hidden, inner = _hs * _vv;
+        int ffMax = _layers.Where(l => l.Up is not null).Select(l => l.Up!.Out).DefaultIfEmpty(1).Max();
+        int ffeMax = _layers.Where(l => l.IsMoe).Select(l => l.SharedUp!.Out).DefaultIfEmpty(1).Max();
+        _st = Scratch(3 * T * H); _cur = Scratch(T * H); _moeIn = Scratch(T * H); _mix = Scratch(T * H);
+        _sq = Scratch(T * _hs * _d); _sk = Scratch(T * _r * _hs * _d); _sv = Scratch(T * _r * _hs * _vv); _conv = Scratch(T * _C);
+        _beta = Scratch(T * _r * _hs); _alpha = Scratch(T * _hs); _so = Scratch(T * inner); _sgate = Scratch(T * inner); _son = Scratch(T * inner);
+        _aq = Scratch(T * _nh * _hd); _ak = Scratch(T * _hd); _av = Scratch(T * _hd); _aik = Scratch(T * _id); _xn = Scratch(T * H);
+        _iq = Scratch(T * _ih * _id); _iw = Scratch(T * _ih); _att = Scratch(T * _nh * _hd);
+        _sel = Scratch(T * _topK, 4); _cnt = Scratch(T, 4);
+        _zeroBias = Scratch(Math.Max(1, _E), 4); _device.FillBufferSynchronous(_zeroBias, 0);
+        _h = Scratch(T * ffMax); _x0 = Scratch(T * _lat); _eh = Scratch(T * _K * ffeMax); _rlat = Scratch(T * _lat); _rlatN = Scratch(T * _lat);
+        _routed = Scratch(T * H); _sh = Scratch(T * ffeMax); _esel = Scratch(T * _K, 4); _eselW = Scratch(T * _K);
+        _ids = Own(_device.Allocate(Math.Max(16, T * 4)));
+    }
+
+    // ───────────────────────────── loading ─────────────────────────────
+
+    /// <summary>Builds the Vulkan model from an opened GGUF (which must outlive the model; weights are imported in place where the policy allows).</summary>
+    public static VulkanNemoChonkTransformerModel BuildFromGguf(VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir)
+        => BuildFromGguf(device, gguf, config, spvDir, new NemoChonkVulkanOptions());
+
+    internal static VulkanNemoChonkTransformerModel BuildFromGguf(VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir, NemoChonkVulkanOptions opt)
+    {
+        ArgumentNullException.ThrowIfNull(device); ArgumentNullException.ThrowIfNull(gguf); ArgumentNullException.ThrowIfNull(config);
+        if (config.Architecture != Architecture.NemoChonk || config.NemoChonk is not { } n)
+            throw new ArgumentException("VulkanNemoChonkTransformerModel requires an Architecture.NemoChonk configuration.", nameof(config));
+        if (!device.HasSubgroupArithmetic || !device.HasClusteredSubgroupOps)
+            throw new NotSupportedException("The nemochonk Vulkan kernels need subgroup arithmetic and clustered subgroup operations; this device does not report them.");
+        if (!device.NumericFeatures.StorageBuffer16BitAccess)
+            throw new NotSupportedException("The nemochonk Vulkan kernels store F16 / BF16 activations and F16 caches through 16-bit storage buffer access; this device does not report storageBuffer16BitAccess.");
+        int H = config.HiddenSize, hd = config.HeadDim, nh = config.NumAttentionHeads;
+        // Kernel limits, refused up front with the actual numbers.
+        var limits = new List<string>();
+        if (H > 4096 || H % 32 != 0) limits.Add($"hidden {H} (needs <= 4096, a multiple of 32)");
+        if (n.SsmStateSize > 128 || n.SsmValueHeadDim > 64 || n.SsmStateSize % 4 != 0) limits.Add($"SSM key/value width {n.SsmStateSize}/{n.SsmValueHeadDim} (needs key <= 128, a multiple of 4; value <= 64)");
+        if (n.SsmConvKernel > 8) limits.Add($"conv kernel {n.SsmConvKernel} (> 8)");
+        if (hd % 2 != 0 || nh * hd > 1 << 20 || hd > 512) limits.Add($"head dim {hd} (needs even, <= 512)");
+        if (n.IndexerHeadDim % 2 != 0 || n.IndexerHeadDim > 256 || n.IndexerHeads > 16 || n.IndexerHeads * n.IndexerHeadDim > 1024)
+            limits.Add($"indexer {n.IndexerHeads} x {n.IndexerHeadDim} (needs an even width <= 256, <= 16 heads, <= 1024 values)");
+        if (n.IndexerTopK > 2048) limits.Add($"indexer top_k {n.IndexerTopK} (attention keeps at most 2048 scores in shared memory)");
+        if (n.ExpertCount > 1024 || n.ExpertUsedCount > 16) limits.Add($"{n.ExpertCount} experts / top-{n.ExpertUsedCount} (router: <= 1024 / <= 16)");
+        if (n.MoeLatentSize > 4096) limits.Add($"latent {n.MoeLatentSize} (> 4096)");
+        if (n.RouterBiasOnLogits) limits.Add("router_bias_space = logit (only score-space bias is implemented)");
+        if (!n.ExpertWeightsNorm) limits.Add("unnormalised routing weights");
+        if (limits.Count > 0)
+            throw new NotSupportedException("nemochonk Vulkan kernels do not cover this model: " + string.Join("; ", limits) + ".");
+
+        var tensors = gguf.TensorsByName;
+        Nvfp4Support.RejectUnappliedScales(tensors, consumedScales: null, "The nemochonk Vulkan loader");
+        long bytes = 0;
+        VulkanWeightImportPolicy.Reset();
+        using var staging = VulkanStagingBuffer.Create(device, 64L * 1024 * 1024);
+
+        GgufTensorDescriptor T(string name) => tensors.TryGetValue(name, out var d) ? d : throw new InvalidDataException($"nemochonk tensor {name} is missing.");
+        Mat Weight(string name, params QuantizationType[] allowed)
+        {
+            var d = T(name);
+            var qt = d.QuantizationType;
+            int inDim = (int)d.Shape[0];
+            if (Array.IndexOf(allowed, qt) < 0 || (qt is QuantizationType.Q8_0 or QuantizationType.MXFP4 && inDim % 32 != 0) || inDim % 8 != 0)
+                throw new NotSupportedException($"nemochonk tensor {name} is {qt} with K = {inDim}: the Vulkan forward reads {string.Join(" / ", allowed)} in place " +
+                                                "and refuses to widen anything else (CLAUDE.md precision rule 2).");
+            long rows = d.Shape.Rank > 1 ? d.Shape[1] : 1;
+            if (d.Shape.Rank > 2) rows *= d.Shape[2];   // expert banks: rows of all experts back to back
+            var buf = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, gguf.TensorDataPointer(d), qt, checked((int)rows), inDim, out long up);
+            bytes += up;
+            return new Mat { Buf = buf, Qt = qt, In = inDim, Out = (int)(d.Shape.Rank > 1 ? d.Shape[1] : 1) };
+        }
+        Mat Q8(string name) => opt.AllowF32Weights ? Weight(name, QuantizationType.Q8_0, QuantizationType.F32) : Weight(name, QuantizationType.Q8_0);
+        float[] F32(string name)
+        {
+            var d = T(name);
+            if (d.QuantizationType != QuantizationType.F32) throw new InvalidDataException($"nemochonk tensor {name} is {d.QuantizationType}; the contract keeps it F32.");
+            long cnt = 1; for (int i = 0; i < d.Shape.Rank; i++) cnt *= d.Shape[i];
+            return new ReadOnlySpan<float>((void*)gguf.TensorDataPointer(d), (int)cnt).ToArray();
+        }
+        VulkanDevice.Buffer Floats(string name) { var a = F32(name); bytes += (long)a.Length * 4; return VulkanQwen3MoeHybridWeights.UploadFloatArray(device, staging, a); }
+
+        var embed = Q8("token_embd.weight");
+        var output = Q8("output.weight");
+        var outputNorm = Floats("output_norm.weight");
+        var headRead = F32("hc_head_read.weight");
+
+        var layers = new Layer[n.TrunkLayers];
+        for (int il = 0; il < n.TrunkLayers; il++)
+        {
+            string B(string s) => $"blk.{il}.{s}";
+            bool ssm = n.IsSsm(il);
+            var l = new Layer
+            {
+                Index = il, IsSsm = ssm,
+                AttnRead = F32(B("hc_attn_read.weight")), AttnWrite = F32(B("hc_attn_write.weight")), AttnMix = F32(B("hc_attn_mix.weight")),
+                AttnNorm = Floats(B("attn_norm.weight")),
+                Q = Q8(B("attn_q.weight")), K = Q8(B("attn_k.weight")), V = Q8(B("attn_v.weight")), Out = Q8(B("attn_output.weight")),
+            };
+            if (ssm)
+            {
+                l.Gate = Q8(B("attn_gate.weight")); l.Alpha = Q8(B("ssm_alpha.weight")); l.Beta = Q8(B("ssm_beta.weight"));
+                l.Conv1d = Floats(B("ssm_conv1d.weight")); l.SsmA = Floats(B("ssm_a.weight")); l.DtBias = Floats(B("ssm_dt.bias")); l.SsmNorm = Floats(B("ssm_norm.weight"));
+            }
+            else
+            {
+                l.IdxQ = Q8(B("indexer.attn_q_b.weight")); l.IdxK = Q8(B("indexer.attn_k.weight"));
+                l.IdxProj = Weight(B("indexer.proj.weight"), QuantizationType.F32, QuantizationType.Q8_0);   // model-declared F32, read in place
+                l.IdxQNormW = Floats(B("indexer.q_norm.weight")); l.IdxQNormB = Floats(B("indexer.q_norm.bias"));
+                l.IdxKNormW = Floats(B("indexer.k_norm.weight")); l.IdxKNormB = Floats(B("indexer.k_norm.bias"));
+            }
+            int ff = n.FfnLength[il], ffe = n.ExpertFfLength[il];
+            l.HasFfn = ff > 0 || ffe > 0; l.IsMoe = ffe > 0;
+            if (l.HasFfn)
+            {
+                l.FfnNorm = Floats(B("ffn_norm.weight"));
+                l.FfnRead = F32(B("hc_ffn_read.weight")); l.FfnWrite = F32(B("hc_ffn_write.weight")); l.FfnMix = F32(B("hc_ffn_mix.weight"));
+            }
+            if (ff > 0) { l.Up = Q8(B("ffn_up.weight")); l.Down = Q8(B("ffn_down.weight")); }
+            else if (ffe > 0)
+            {
+                l.MoeRead = F32(B("hc_moe_read.weight")); l.PreExpNorm = Floats(B("ffn_pre_exp_norm.weight"));
+                var router = T(B("ffn_gate_inp.weight"));
+                if (router.QuantizationType != QuantizationType.F32 || H % 4 != 0)
+                    throw new NotSupportedException($"nemochonk router {B("ffn_gate_inp.weight")} is {router.QuantizationType}; the Vulkan router reads the F32 router in place (as vec4).");
+                l.RouterW = Weight(B("ffn_gate_inp.weight"), QuantizationType.F32).Buf;
+                l.ExpBias = Floats(B("exp_probs_b.bias"));
+                l.LatentDown = Q8(B("ffn_latent_down.weight")); l.LatentUp = Q8(B("ffn_latent_up.weight")); l.RoutedNorm = Floats(B("ffn_routed_norm.weight"));
+                l.SharedUp = Q8(B("ffn_up_shexp.weight")); l.SharedDown = Q8(B("ffn_down_shexp.weight"));
+                l.UpExps = Weight(B("ffn_up_exps.weight"), QuantizationType.MXFP4, QuantizationType.Q8_0);
+                l.DownExps = Weight(B("ffn_down_exps.weight"), QuantizationType.MXFP4, QuantizationType.Q8_0);
+                RequireBankAddressable(B("ffn_up_exps.weight"), l.UpExps, n.ExpertCount);
+                RequireBankAddressable(B("ffn_down_exps.weight"), l.DownExps, n.ExpertCount);
+            }
+            layers[il] = l;
+        }
+        // The nextn (MTP) block stays unloaded: phase 3 of epic #2464.
+
+        var model = new VulkanNemoChonkTransformerModel(device, spvDir, gguf, config, opt, layers, embed, output, outputNorm, headRead, bytes);
+        model.AllocateState();
+        return model;
+    }
+
+    private void AllocateState()
+    {
+        foreach (var l in _layers)
+        {
+            if (!l.IsSsm) continue;
+            l.ConvState = Own(_device.AllocateDeviceLocal((long)(_n.SsmConvKernel - 1) * _C * 4));
+            l.SsmState = Own(_device.AllocateDeviceLocal((long)_hs * _vv * _d * 4));
+            _deviceBytes += l.ConvState.Size + l.SsmState.Size;
+        }
+        ResetSequenceState();
+        EnsureKvCapacity(Math.Min(Config.MaxSequenceLength, 1024));
+    }
+
+    /// <inheritdoc/>
+    public void ResetSequenceState()
+    {
+        foreach (var l in _layers)
+        {
+            if (l.ConvState is { } c) _device.FillBufferSynchronous(c, 0);
+            if (l.SsmState is { } s) _device.FillBufferSynchronous(s, 0);
+        }
+        _length = 0;
+    }
+
+    private void EnsureKvCapacity(int needed)
+    {
+        if (needed <= _kvCapacity) return;
+        int cap = Math.Min(Config.MaxSequenceLength, Math.Max(needed, _kvCapacity == 0 ? needed : _kvCapacity * 2));
+        if (cap < needed) throw new ArgumentOutOfRangeException(nameof(needed), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
+        foreach (var l in _layers)
+        {
+            if (l.IsSsm) continue;
+            l.KCache = Grow(l.KCache, (long)cap * _hd * 2, (long)_kvCapacity * _hd * 2);
+            l.VCache = Grow(l.VCache, (long)cap * _hd * 2, (long)_kvCapacity * _hd * 2);
+            l.IKCache = Grow(l.IKCache, (long)cap * _id * 2, (long)_kvCapacity * _id * 2);
+        }
+        _kvCapacity = cap;
+        foreach (var k in _kernels.Values) k.InvalidateDescriptorCache();
+    }
+
+    private VulkanDevice.Buffer Grow(VulkanDevice.Buffer? old, long bytes, long used)
+    {
+        var b = _device.AllocateDeviceLocal(bytes);
+        _deviceBytes += b.Size;
+        if (old is not null)
+        {
+            if (used > 0) _device.CopyBufferRangeSynchronous(old, b, 0, 0, (ulong)used);   // history preserved on the device, no host round trip
+            _deviceBytes -= old.Size;
+            _owned.Remove(old);
+            old.Dispose();
+        }
+        return Own(b);
+    }
+
+    // ───────────────────────────── kernels & recording ─────────────────────────────
+
+    private OlalaKernel Kernel(string stem, int buffers, int pushWords, params uint[] spec)
+    {
+        string name = $"{stem}_{_arm}";
+        string key = name + "|" + string.Join(",", spec);
+        if (!_kernels.TryGetValue(key, out var k))
+            _kernels[key] = k = new OlalaKernel(_device, _spvDir, name, buffers, pushWords, spec);
+        return k;
+    }
+
+    /// <summary>Records one dispatch, inserting a compute barrier first when it conflicts with a still-pending write (RAW / WAW / WAR).</summary>
+    private void Run(OlalaKernel k, uint writeMask, ReadOnlySpan<uint> push, uint gx, uint gy, uint gz, params VulkanDevice.Buffer[] bufs)
+    {
+        bool conflict = false;
+        for (int i = 0; i < bufs.Length && !conflict; i++)
+        {
+            if (ReferenceEquals(bufs[i], _dummy)) continue;
+            nint h = bufs[i].Handle;
+            bool write = ((writeMask >> i) & 1u) != 0;
+            if (_pendingW.Contains(h) || (write && _pendingR.Contains(h))) conflict = true;
+        }
+        if (conflict)
+        {
+            KernelSupport.ComputeToComputeBarrier(_cmd);
+            _pendingW.Clear(); _pendingR.Clear();
+        }
+        for (int i = 0; i < bufs.Length; i++)
+        {
+            if (ReferenceEquals(bufs[i], _dummy)) continue;
+            if (((writeMask >> i) & 1u) != 0) _pendingW.Add(bufs[i].Handle); else _pendingR.Add(bufs[i].Handle);
+        }
+        k.Record(_cmd, bufs, push, gx, gy, gz);
+    }
+
+    private static uint F(float f) => BitConverter.SingleToUInt32Bits(f);
+
+    /// <summary>
+    /// The MoE kernels address an expert bank with 32-bit byte / half-word indices (<c>row * rowBytes</c> in a uint), so a bank must stay under 4 GiB
+    /// (#2495 review; the real banks are 855 MB). Refuse a larger one by name rather than read the wrong rows.
+    /// </summary>
+    private static void RequireBankAddressable(string name, Mat bank, int experts)
+    {
+        long bytes = DotLLM.Cpu.Kernels.Dequantize.RowByteSize(bank.In, bank.Qt) * bank.Out * (long)experts;
+        if (bytes >= 1L << 32)
+            throw new NotSupportedException($"nemochonk expert bank {name} is {bytes} bytes; the Vulkan MoE kernels address a bank with 32-bit indices and need it under 4 GiB.");
+    }
+
+    /// <summary>Q8_0 prefill GEMV tile (columns per workgroup x rows per workgroup), as the Olala host measured it (#2006).</summary>
+    private const int PrefillQ8Cols = 16, PrefillQ8Rows = 2;
+
+    /// <summary><c>y[T, M] = epilogue(W[M, K] x[T, K])</c>; epi 0 none, 1 relu^2, 2 add <paramref name="aux"/>, 3 clamped relu^2; <paramref name="f32Out"/> stores F32 (logits).</summary>
+    private void Gemv(Mat w, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int T, int epi = 0, VulkanDevice.Buffer? aux = null, bool f32Out = false, long xOff = 0)
+    {
+        if (epi == 3 && Mutant == NemoChonkVkMutant.NoReluClamp) epi = 1;
+        bool q8 = w.Qt == QuantizationType.Q8_0;
+        bool q8Tile = T > 1 && q8;
+        int nc = T == 1 ? 1 : q8Tile ? PrefillQ8Cols : 8;
+        if ((xOff & 7) != 0 || (w.In & 7) != 0) throw new InvalidOperationException($"nemochonk gemv needs xOff and K to be multiples of 8 (xOff {xOff}, K {w.In}).");
+        int rows = q8Tile ? PrefillQ8Rows : 1;
+        string stem = w.Qt switch
+        {
+            QuantizationType.Q8_0 => "nemochonk_gemv_q8_0",
+            QuantizationType.F32 => "nemochonk_gemv_f32w",
+            _ => throw new NotSupportedException($"nemochonk Vulkan gemv has no kernel for {w.Qt}."),
+        };
+        var k = q8 ? Kernel(stem, 5, 4, (uint)nc, (uint)epi, f32Out ? 1u : 0u, (uint)rows) : Kernel(stem, 5, 4, (uint)nc, (uint)epi, f32Out ? 1u : 0u);
+        uint M = (uint)w.Out;
+        uint groups = (M + (uint)rows - 1) / (uint)rows;
+        uint gx = Math.Min(groups, 32768u), gy = (groups + 32767u) / 32768u, gz = (uint)((T + nc - 1) / nc);
+        var yAct = f32Out ? _dummy : y;
+        var yf = f32Out ? y : _dummy;
+        Run(k, (1u << 2) | (1u << 4), [M, (uint)w.In, (uint)T, (uint)xOff], gx, gy, gz, w.Buf, x, yAct, aux ?? _dummy, yf);
+    }
+
+    private void HcRead(float[] w, VulkanDevice.Buffer norm, VulkanDevice.Buffer dst, int T)
+    {
+        var k = Kernel("nemochonk_hc_read", 3, 6);
+        bool rev = Mutant == NemoChonkVkMutant.HcReadWeightsReversed;
+        Run(k, 1u << 2, [(uint)_hidden, (uint)T, F(_eps), F(w[rev ? 2 : 0]), F(w[1]), F(w[rev ? 0 : 2])], (uint)T, 1, 1, _st, norm, dst);
+    }
+
+    private void HcWrite(float[] mix, float[] w, VulkanDevice.Buffer upd, int T)
+    {
+        bool tr = Mutant == NemoChonkVkMutant.HcMixTransposed;
+        float M(int i, int kk) => tr ? mix[kk * 3 + i] : mix[i * 3 + kk];
+        uint n = (uint)(T * _hidden);
+        uint groups = (n + 255) / 256;
+        var k = Kernel("nemochonk_hc_write", 2, 13);
+        Run(k, 1u << 0, [n, F(M(0, 0)), F(M(0, 1)), F(M(0, 2)), F(M(1, 0)), F(M(1, 1)), F(M(1, 2)), F(M(2, 0)), F(M(2, 1)), F(M(2, 2)), F(w[0]), F(w[1]), F(w[2])],
+            Math.Min(groups, 65535u), (groups + 65534u) / 65535u, 1, _st, upd);
+    }
+
+    private void Flush()
+    {
+        _submit.SubmitAndWait();
+        _pendingW.Clear(); _pendingR.Clear();
+        _submit.Begin();
+        _cmd = _submit.CommandBuffer;
+    }
+
+    private float[] DownloadAct(VulkanDevice.Buffer b, long count)
+    {
+        var res = new float[count];
+        if (_actBytes == 4) { _device.Download(b, res); return res; }
+        var raw = new float[(count + 1) / 2];
+        _device.Download(b, raw);
+        var u = MemoryMarshal.Cast<float, ushort>(raw.AsSpan());
+        bool f16 = _opt.Activation == NemoChonkVkActivation.F16;
+        for (long i = 0; i < count; i++) res[i] = f16 ? (float)BitConverter.UInt16BitsToHalf(u[(int)i]) : BitConverter.UInt32BitsToSingle((uint)u[(int)i] << 16);
+        return res;
+    }
+
+    private void TraceBuf(string name, VulkanDevice.Buffer b, int rows, int cols, long offset = 0)
+    {
+        if (Trace is null) return;
+        Flush();
+        var all = DownloadAct(b, offset + (long)rows * cols);
+        Trace(name, offset == 0 ? all : all.AsSpan((int)offset).ToArray(), rows, cols);
+    }
+
+    // ───────────────────────────── forward ─────────────────────────────
+
+    /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId)
+        => ForwardCore(tokenIds, positions, deviceId, lastOnly: false);
+
+    /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache)
+        => ForwardCore(tokenIds, positions, deviceId, lastOnly: false);
+
+    /// <inheritdoc/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly)
+        => ForwardCore(tokenIds, positions, deviceId, lastTokenLogitsOnly);
+
+    /// <summary>
+    /// The engine's full overload (adapter + MTP + last-row hint). The hint is honoured (prefill computes one logits row, not vocab x chunk F32 rows);
+    /// nemochonk has no MTP head loaded (epic #2464 phase 3), so an MTP state is refused rather than silently dropped by the interface default, and an
+    /// adapter takes the interface's by-name refusal until the Vulkan LoRA host lands (#2496).
+    /// </summary>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter,
+                           IMtpState? mtpState, bool lastTokenLogitsOnly)
+    {
+        if (mtpState is not null) throw new NotSupportedException("nemochonk does not load its MTP (nextn) block on Vulkan yet (epic #2464 phase 3).");
+        if (adapter is not null) throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType());
+        return ForwardCore(tokenIds, positions, deviceId, lastTokenLogitsOnly);
+    }
+
+    /// <inheritdoc cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, DotLLM.Core.Lora.ILoraAdapter?, IMtpState?, bool)"/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter, IMtpState? mtpState)
+        => Forward(tokenIds, positions, deviceId, kvCache, adapter, mtpState, lastTokenLogitsOnly: false);
+
+    private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, bool lastOnly)
+    {
+        int T = tokenIds.Length;
+        if (T == 0 || T != positions.Length) throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
+        if (positions[0] == 0 && _length != 0) ResetSequenceState();
+        for (int i = 0; i < T; i++)
+            if (positions[i] != _length + i)
+                throw new ArgumentException($"nemochonk keeps its own sequence state: positions[{i}] = {positions[i]} but the state is at {_length + i}.");
+        if ((long)_length + T > Config.MaxSequenceLength)
+            throw new ArgumentOutOfRangeException(nameof(positions), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
+        for (int i = 0; i < T; i++)
+            if ((uint)tokenIds[i] >= (uint)_vocab)
+                throw new ArgumentOutOfRangeException(nameof(tokenIds), $"Token ID {tokenIds[i]} at position {i} is out of range [0, {_vocab}).");
+        if (Mutant == NemoChonkVkMutant.IndexerOff && _length + T > 2048)
+            throw new NotSupportedException("The IndexerOff test mutant attends densely and is limited to 2048 positions (shared-memory scores).");
+        EnsureKvCapacity(_length + T);
+
+        int rows = lastOnly ? 1 : T;
+        var result = UnmanagedTensor.Allocate(new TensorShape(rows, _vocab), DType.Float32, deviceId);
+        var dst = new Span<float>((void*)result.DataPointer, rows * _vocab);
+        int done = 0;
+        try
+        {
+            for (int c0 = 0; c0 < T; c0 += _chunk)
+            {
+                int Tc = Math.Min(_chunk, T - c0);
+                bool lastChunk = c0 + Tc == T;
+                int wantRows = lastOnly ? (lastChunk ? 1 : 0) : Tc;
+                RunChunk(tokenIds.Slice(c0, Tc), _length + c0, wantRows, lastOnly, dst.Slice(lastOnly ? 0 : c0 * _vocab, wantRows * _vocab));
+                done += Tc;
+            }
+        }
+        catch
+        {
+            result.Dispose();
+            _length += done;   // the state advanced through every completed chunk
+            throw;
+        }
+        _length += T;
+        return result;
+    }
+
+    private void RunChunk(ReadOnlySpan<int> ids, int basePos, int logitRows, bool lastOnly, Span<float> logitsDst)
+    {
+        int Tc = ids.Length;
+        _device.Upload(MemoryMarshal.AsBytes(ids), _ids);
+        _submit.Begin();
+        _cmd = _submit.CommandBuffer;
+        KernelSupport.HostToComputeBarrier(_cmd);
+        _pendingW.Clear(); _pendingR.Clear();
+
+        var emb = Kernel("nemochonk_embed", 3, 2);
+        Run(emb, 1u << 2, [(uint)_hidden, (uint)Tc], (uint)Tc, 1, 1, _embed.Buf, _ids, _st);
+        TraceBuf("embd", _st, Tc, _hidden);
+
+        bool lateRoute = Mutant == NemoChonkVkMutant.MoeReadAfterMixer;
+        foreach (var l in _layers)
+        {
+            HcRead(l.AttnRead, l.AttnNorm, _cur, Tc);
+            TraceBuf($"attn_norm-{l.Index}", _cur, Tc, _hidden);
+            if (l.IsMoe && !lateRoute) HcRead(l.MoeRead!, l.PreExpNorm!, _moeIn, Tc);
+            if (l.IsSsm) RecordSsm(l, Tc); else RecordAttention(l, Tc, basePos);
+            TraceBuf($"mixer_out-{l.Index}", _mix, Tc, _hidden);
+            HcWrite(l.AttnMix, l.AttnWrite, _mix, Tc);
+            if (l.HasFfn)
+            {
+                if (l.IsMoe && lateRoute) HcRead(l.MoeRead!, l.PreExpNorm!, _moeIn, Tc);
+                HcRead(l.FfnRead!, l.FfnNorm!, _cur, Tc);
+                if (l.IsMoe) RecordMoe(l, Tc); else RecordDense(l, Tc);
+                TraceBuf($"ffn_out-{l.Index}", _mix, Tc, _hidden);
+                HcWrite(l.FfnMix!, l.FfnWrite!, _mix, Tc);
+            }
+            if (Trace is not null)
+            {
+                TraceBuf($"l_out-{l.Index}", _st, Tc, _hidden);
+                TraceBuf($"l_out_s1-{l.Index}", _st, Tc, _hidden, (long)Tc * _hidden);
+                TraceBuf($"l_out_s2-{l.Index}", _st, Tc, _hidden, 2L * Tc * _hidden);
+            }
+        }
+
+        VulkanDevice.Buffer? logits = null;
+        if (logitRows > 0)
+        {
+            long need = (long)logitRows * _vocab * 4;
+            if (_logits is null || _logitsBytes < need)
+            {
+                _logits?.Dispose();
+                _logits = _device.Allocate(need); _logitsBytes = need;
+            }
+            logits = _logits;
+            HcRead(_headRead, _outputNorm, _cur, Tc);
+            TraceBuf("result_norm", _cur, Tc, _hidden);
+            long xOff = lastOnly ? (long)(Tc - 1) * _hidden : 0;
+            Gemv(_output, _cur, logits, logitRows, f32Out: true, xOff: xOff);
+        }
+        _submit.SubmitAndWait();
+        if (logits is not null)
+        {
+            _device.Download(logits, logitsDst);
+            if (InjectNonFiniteLogit) logitsDst[^1] = float.PositiveInfinity;
+            RequireFiniteLogits(logitsDst, basePos);
+        }
+        _pendingW.Clear(); _pendingR.Clear();
+    }
+
+    private VulkanDevice.Buffer _zeroBias = null!;   // ExpertBiasIgnored mutant: an all-zero exp_probs_b (allocated with the scratch, 4 B per expert)
+    private VulkanDevice.Buffer ZeroBias() => _zeroBias;
+
+    /// <summary>Test seam (#2495 review): writes +inf into the last downloaded logit, so the overflow guard can be shown to fire. Never set in production.</summary>
+    internal bool InjectNonFiniteLogit { get; set; }
+
+    /// <summary>
+    /// Overflow guard (#2495 review): the activations are stored F16 by default and the FFN output measured only ~4x below the F16 ceiling (PRECISION.md E25),
+    /// so an input that overflows it must fail loudly rather than sample from inf / NaN logits. Detects, never clamps. A sum over the rows is finite exactly
+    /// when every logit is (logits are O(10), far from F32 overflow), so the common case costs one vectorized pass.
+    /// </summary>
+    private void RequireFiniteLogits(ReadOnlySpan<float> logits, int basePos)
+    {
+        if (float.IsFinite(System.Numerics.Tensors.TensorPrimitives.Sum(logits))) return;
+        int bad = 0;
+        while (bad < logits.Length && float.IsFinite(logits[bad])) bad++;
+        string arm = _opt.Activation switch { NemoChonkVkActivation.F16 => "F16", NemoChonkVkActivation.BF16 => "BF16", _ => "F32" };
+        throw new InvalidOperationException(
+            $"nemochonk Vulkan forward produced a non-finite logit (row {bad / _vocab} of the chunk at position {basePos}, value {(bad < logits.Length ? logits[bad] : float.NaN)}). "
+            + (arm == "F16"
+                ? "This is an F16 activation overflow: an intermediate exceeded the F16 range (65504); the FFN output has only ~4x headroom on this model (docs/PRECISION.md E25). "
+                  + "Re-run with BF16 activations (NemoChonkVulkanOptions.Activation) to confirm, and report the input."
+                : $"Activations are {arm}, so this is not an F16 overflow: report the input."));
+    }
+
+    private uint MutCode() => Mutant switch
+    {
+        NemoChonkVkMutant.GdpHeadMajorUpdates => 1u,
+        NemoChonkVkMutant.GdpDecayEveryUpdate => 2u,
+        NemoChonkVkMutant.GdpReadAfterFirstUpdate => 3u,
+        NemoChonkVkMutant.GdpScaleByValueDim => 4u,
+        _ => 0u,
+    };
+
+    private void RecordSsm(Layer l, int T)
+    {
+        Gemv(l.Q, _cur, _sq, T); Gemv(l.K, _cur, _sk, T); Gemv(l.V, _cur, _sv, T);
+        var conv = Kernel("nemochonk_conv", 6, 6);
+        Run(conv, (1u << 4) | (1u << 5), [(uint)T, (uint)_C, (uint)l.Q.Out, (uint)l.K.Out, (uint)l.V.Out, (uint)_n.SsmConvKernel],
+            (uint)((_C + 255) / 256), 1, 1, _sq, _sk, _sv, l.Conv1d!, l.ConvState!, _conv);
+        Gemv(l.Beta!, _cur, _beta, T); Gemv(l.Alpha!, _cur, _alpha, T);
+        var scan = Kernel("nemochonk_gdp_scan", 7, 7, (uint)_d, (uint)_vv);
+        bool clampOn = _n.SsmDecayMin is not null && Mutant != NemoChonkVkMutant.DecayClampOff;
+        Run(scan, (1u << 5) | (1u << 6), [(uint)T, (uint)_hs, (uint)_r, (uint)_C, MutCode(), clampOn ? 1u : 0u, F(_n.SsmDecayMin ?? 0f)],
+            (uint)_hs, 1, 1, _conv, _beta, _alpha, l.SsmA!, l.DtBias!, l.SsmState!, _so);
+        TraceBuf($"gdp_out-{l.Index}", _so, T, _hs * _vv);
+        Gemv(l.Gate!, _cur, _sgate, T);
+        var post = Kernel("nemochonk_ssm_out", 4, 3);
+        Run(post, 1u << 3, [(uint)_hs, (uint)_vv, F(_eps)], (uint)_hs, (uint)T, 1, _so, _sgate, l.SsmNorm!, _son);
+        Gemv(l.Out, _son, _mix, T);
+    }
+
+    private void RecordAttention(Layer l, int T, int basePos)
+    {
+        Gemv(l.Q, _cur, _aq, T); Gemv(l.K, _cur, _ak, T); Gemv(l.V, _cur, _av, T); Gemv(l.IdxK!, _cur, _aik, T);
+        uint noBias = Mutant == NemoChonkVkMutant.IndexerNormNoBias ? 1u : 0u;
+        var kv = Kernel("nemochonk_kv_store", 8, 6);
+        Run(kv, (1u << 5) | (1u << 6) | (1u << 7), [(uint)T, (uint)basePos, (uint)_hd, (uint)_id, F(_lnEps), noBias], (uint)T, 1, 1,
+            _ak, _av, _aik, l.IdxKNormW!, l.IdxKNormB!, l.KCache!, l.VCache!, l.IKCache!);
+        bool anySparse = basePos + T > _topK && Mutant != NemoChonkVkMutant.IndexerOff;
+        if (anySparse)
+        {
+            var ln = Kernel("nemochonk_layernorm", 4, 3);
+            Run(ln, 1u << 3, [(uint)_hidden, F(_lnEps), noBias], (uint)T, 1, 1, _cur, l.IdxQNormW!, l.IdxQNormB!, _xn);
+            Gemv(l.IdxQ!, _xn, _iq, T);
+            Gemv(l.IdxProj!, _cur, _iw, T);
+            var sel = Kernel("nemochonk_indexer_select", 5, 7);
+            Run(sel, (1u << 3) | (1u << 4),
+                [(uint)T, (uint)basePos, (uint)_ih, (uint)_id, (uint)_topK, F(1f / MathF.Sqrt((float)_ih * _id)), Mutant == NemoChonkVkMutant.IndexerTopKHalved ? 1u : 0u],
+                (uint)T, 1, 1, _iq, _iw, l.IKCache!, _sel, _cnt);
+        }
+        var at = Kernel("nemochonk_mqa", 6, 7);
+        Run(at, 1u << 5, [(uint)T, (uint)basePos, (uint)_nh, (uint)_hd, F(Mutant == NemoChonkVkMutant.MqaScaleByHeadDim ? 1f / _hd : 1f / MathF.Sqrt(_hd)), (uint)_topK, anySparse ? 1u : 0u], (uint)_nh, (uint)T, 1,
+            _aq, l.KCache!, l.VCache!, _sel, _cnt, _att);
+        TraceBuf($"attn_out-{l.Index}", _att, T, _nh * _hd);
+        Gemv(l.Out, _att, _mix, T);
+    }
+
+    private void RecordDense(Layer l, int T)
+    {
+        Gemv(l.Up!, _cur, _h, T, epi: 3);
+        Gemv(l.Down!, _h, _mix, T);
+    }
+
+    private void RecordMoe(Layer l, int T)
+    {
+        var route = Kernel("nemochonk_moe_route", 5, 4);
+        Run(route, (1u << 3) | (1u << 4), [(uint)_hidden, (uint)_E, (uint)_K, F(_n.ExpertWeightsScale)], (uint)T, 1, 1,
+            l.RouterW!, _moeIn, Mutant == NemoChonkVkMutant.ExpertBiasIgnored ? ZeroBias() : l.ExpBias!, _esel, _eselW);
+        Gemv(l.LatentDown!, Mutant == NemoChonkVkMutant.LatentDownFromFfnRead ? _cur : _moeIn, _x0, T);
+        uint mx = l.UpExps!.Qt == QuantizationType.MXFP4
+            ? Mutant switch { NemoChonkVkMutant.Mxfp4NibbleSwap => 1u, NemoChonkVkMutant.Mxfp4ScaleOffByOne => 2u, _ => 0u }
+            : Mutant == NemoChonkVkMutant.Q8ExpertQuadSwap ? 1u : 0u;   // spec constant 7: MX_MUT in the MXFP4 kernels, Q8_MUT in the Q8_0 ones
+        uint[] spec = [0, 0, 0, 0, 0, 0, 0, mx];
+        string wt = l.UpExps!.Qt == QuantizationType.MXFP4 ? "mxfp4" : "q8_0";
+        int ffe = l.SharedUp!.Out;
+        var up = Kernel("nemochonk_moe_up_" + wt, 4, 4, spec);
+        Run(up, 1u << 2, [(uint)ffe, (uint)_lat, (uint)_K, Mutant == NemoChonkVkMutant.NoReluClamp ? 1u : 0u], (uint)ffe, (uint)(T * _K), 1,
+            l.UpExps.Buf, _x0, _eh, _esel);
+        var down = Kernel("nemochonk_moe_down_" + (l.DownExps!.Qt == QuantizationType.MXFP4 ? "mxfp4" : "q8_0"), 5, 3, spec);
+        Run(down, 1u << 2, [(uint)_lat, (uint)ffe, (uint)_K], (uint)_lat, (uint)T, 1, l.DownExps.Buf, _eh, _rlat, _esel, _eselW);
+        var latIn = _rlat;
+        if (Mutant != NemoChonkVkMutant.NoRoutedNorm)
+        {
+            var rn = Kernel("nemochonk_rmsnorm", 3, 2);
+            Run(rn, 1u << 2, [(uint)_lat, F(_eps)], (uint)T, 1, 1, _rlat, l.RoutedNorm!, _rlatN);
+            latIn = _rlatN;
+        }
+        Gemv(l.LatentUp!, latIn, _routed, T);
+        Gemv(l.SharedUp, _cur, _sh, T, epi: 3);
+        Gemv(l.SharedDown!, _sh, _mix, T, epi: 2, aux: _routed);
+    }
+
+    // ───────────────────────────── lifetime ─────────────────────────────
+
+    /// <summary>Engine-facing KV-cache handle. The model owns its sequence state, so the handle only reports the sequence length; it holds no tensors.</summary>
+    /// <param name="maxLength">Requested capacity (informational).</param>
+    public IKvCache CreateKvCacheHandle(int maxLength) => new KvHandle(this, Math.Min(maxLength, Config.MaxSequenceLength));
+
+    private sealed class KvHandle(VulkanNemoChonkTransformerModel model, int max) : IKvCache
+    {
+        public int CurrentLength => model._length;
+        public int MaxLength => max;
+        public void Update(ITensor keys, ITensor values, ReadOnlySpan<int> positions, int layerIndex) => throw new NotSupportedException("nemochonk owns its K/V state.");
+        public ITensor GetKeys(int layerIndex) => throw new NotSupportedException("nemochonk owns its K/V state.");
+        public ITensor GetValues(int layerIndex) => throw new NotSupportedException("nemochonk owns its K/V state.");
+        public void Update(TensorRef keys, TensorRef values, ReadOnlySpan<int> positions, int layerIndex) => throw new NotSupportedException("nemochonk owns its K/V state.");
+        public TensorRef GetKeysRef(int layerIndex) => throw new NotSupportedException("nemochonk owns its K/V state.");
+        public TensorRef GetValuesRef(int layerIndex) => throw new NotSupportedException("nemochonk owns its K/V state.");
+        public void Rollback(int length)
+        {
+            if (length != model._length) throw new NotSupportedException("nemochonk cannot roll its recurrent state back (prefix snapshots are not implemented).");
+        }
+        public bool CanRollbackAfterAppend(int minPos, int maxPos) => false;
+        public bool SupportsAbortRollback => false;
+        public void Dispose() { }
+    }
+
+    /// <inheritdoc/>
+    public void Dispose()
+    {
+        foreach (var k in _kernels.Values) k.Dispose();
+        _kernels.Clear();
+        _submit.Dispose();
+        _logits?.Dispose();
+        foreach (var b in _owned) b.Dispose();
+        _owned.Clear();
+        var mats = new List<Mat?> { _embed, _output };
+        var bufs = new List<VulkanDevice.Buffer?> { _outputNorm };
+        foreach (var l in _layers)
+        {
+            mats.AddRange([l.Q, l.K, l.V, l.Out, l.Gate, l.Alpha, l.Beta, l.IdxQ, l.IdxK, l.IdxProj, l.Up, l.Down, l.LatentDown, l.LatentUp, l.SharedUp, l.SharedDown, l.UpExps, l.DownExps]);
+            bufs.AddRange([l.AttnNorm, l.Conv1d, l.SsmA, l.DtBias, l.SsmNorm, l.IdxQNormW, l.IdxQNormB, l.IdxKNormW, l.IdxKNormB, l.FfnNorm, l.PreExpNorm, l.ExpBias, l.RoutedNorm, l.RouterW]);
+        }
+        foreach (var m in mats) m?.Buf.Dispose();
+        foreach (var b in bufs) b?.Dispose();
+        GC.SuppressFinalize(this);
+    }
+}

@@ -222,7 +222,13 @@ public static class VulkanModelLoader
                 throw new NotSupportedException(RicursiveConfig.UnsupportedMessage("Vulkan"));
 
             case Architecture.NemoChonk:
-                throw new NotSupportedException(NemoChonkConfig.UnsupportedMessage("Vulkan"));
+            {
+                // Mistral 5 Nano (#2493, epic #2464 phase 2): hyper-connections, gated-delta-product SSM, MQA + lightning indexer, latent MoE with MXFP4
+                // experts read in place. The model owns its sequence state (like the CPU host), so the engine KV cache is unused.
+                Nvfp4Support.RejectAny(gguf.TensorsByName, "Vulkan");
+                var nc = VulkanNemoChonkTransformerModel.BuildFromGguf(device, gguf, config, spvDir);
+                return (nc, size => nc.CreateKvCacheHandle(size));
+            }
 
             // muse-glimmer (#2410) falls through to `default`: the generic VulkanTransformerModel runs its gated attention, unscaled embedding norm,
             // 1e-8 post-norms, NoPE layers, compact sliding-window ring and the scale-then-cap head.
