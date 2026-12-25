@@ -214,10 +214,12 @@ public sealed class NemotronHNvfp4SsmTests : IDisposable
         Assert.True(missing.Count == 0, "GGUF loaders without an NVFP4 scale guard: " + string.Join(", ", missing));
 
         // Every public GGUF entry point of a backend without NVFP4 kernels: CudaModelLoader has three (CreateFromGguf, its Partial
-        // branch and the path-based LoadFromGguf), the Vulkan|CUDA hybrid one.
+        // branch and the path-based LoadFromGguf), the Vulkan|CUDA hybrid one. VulkanModelLoader has two: the shared refusal for the
+        // architectures listed above its switch, and the nemochonk arm (#2493), which refuses NVFP4 before VulkanNemoChonkTransformerModel
+        // uploads anything (its kernels read MXFP4 / Q8_0 / F32 only and would drop an NVFP4 per-tensor scale).
         foreach (var (file, backend, calls) in new[]
         {
-            ("src/DotLLM.Vulkan/VulkanModelLoader.cs", "Vulkan", 1),
+            ("src/DotLLM.Vulkan/VulkanModelLoader.cs", "Vulkan", 2),   // shared arm + nemochonk arm (#2493)
             ("src/DotLLM.Cuda/CudaModelLoader.cs", "CUDA", 3),
             ("src/DotLLM.Cuda/HybridVulkanCudaTransformerModel.cs", "Vulkan/CUDA hybrid", 1),
         })
