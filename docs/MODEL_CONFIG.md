@@ -268,15 +268,16 @@ Facts below come from the vendor `modeling_ricursive.py` / `configuration_ricurs
 
   Weights are read in place: Q8_0 projections, embedding and head through the olala GEMV; MXFP4 expert banks through a new `WT_MXFP4` row dot in the olala MoE bodies; the F32 router and `indexer.proj`. Nothing is expanded, and nothing is host-staged on Windows UMA (DirectStorage/host import).
 
-  Activations are F16 by default; BF16 and F32 are measurement arms (`NemoChonkVulkanOptions`). K/V and indexer-key caches are F16, grown by device copy. The SSM conv and recurrent state is F32, under the #1144 policy. The indexer scores are recomputed on each radix pass, never stored. LoRA: not an applier yet, so it refuses adapters by name (the `IModel` default).
+  Activations are F16 by default; BF16 and F32 are measurement arms (`NemoChonkVulkanOptions`). K/V and indexer-key caches are F16, grown by device copy. The SSM conv and recurrent state is F32, under the #1144 policy. The indexer scores are recomputed on each radix pass, never stored. LoRA: not an applier yet, so it refuses adapters by name; LoRA + DoRA at every site is #2496. The engine overload honours `lastTokenLogitsOnly` and refuses an MTP state. The logits are checked for finiteness after each forward, so an F16 activation overflow fails by name (PRECISION.md E25). Expert banks must be under 4 GiB (32-bit addressing).
 - **Validation**: see the support-matrix row in `docs/SUPPORTED_MODELS.md` and the PRs for #2466 and #2493.
 - **Unit tests**: `NemoChonkTinyOracleTests` scores a tiny random-weight nemochonk GGUF (`generate_nemochonk_tiny.py`: non-diagonal mixes, indexer top_k 8, a binding relu^2 clamp) against llama.cpp's CPU (KL 5e-4; the same model with the indexer off: 0), with 11 kernel/model mutants that each fail (the two weakest also break the greedy near-tie rule); chunked prefill and internal 512-token slicing equal single-shot. The tiny model uses F32 matrices (llama.cpp's CPU rounds Q8_0/MXFP4 activations to Q8_0); the quantized path is covered by the real model. `NemoChonkTokenizerParityTests`, `JinjaNemoChonkReferenceRenderTests`, and the heavy `NemoChonkRealModelTests`.
 
   Vulkan, `NemoChonkVulkanTests`: compares against the CPU host on a parity variant of the tiny model (`NEMOCHONK_TINY_DENSE=parity`):
-  - The parity variant has MXFP4 experts, a Q8_0 embedding, and F32 dense matrices and head. The dense matrices are F32 because the CPU host's Q8_0 GEMM rounds activations to Q8_0, which moved every projection output by 1-2% here. The Vulkan host reads F32 matrices only under a test-only option.
+  - The parity variant has MXFP4 experts, a Q8_0 embedding, and F32 dense matrices and head. The dense matrices are F32 because the CPU host's Q8_0 GEMM rounds activations to Q8_0, which moved every projection output by 1-2% here. The Vulkan host reads dense F32 matrices only under a test-only option; the model-declared F32 router and `indexer.proj` are read in place in production.
   - Every traced op is compared, then prefill, teacher-forced decode, and chunked vs single-shot.
   - A top_k 2048 variant runs a 2400-token prefill across the sparse boundary.
-  - There are 14 mutants.
+  - A Q8_0-expert variant drives the `nemochonk_moe_*_q8_0` kernels; a variant with `ssm.decay_min` drives the decay clamp.
+  - There are 19 model mutants, plus 3 kernel-level ones in `NemoChonkVulkanKernelTests`. Those three are the router weight-sum floor, `exp_probs_b` selection, and the indexer tie order. Random weights cannot reach them, so their inputs are built for the purpose.
 
   `NemoChonkVulkanRealModelTests` (heavy) runs KL against the cached llama.cpp oracle, greedy against `greedy-cpuhost.json` (written by `NemoChonkCpuHostGreedyOracle`), the no-expansion and no-staging asserts, and the activation-range measurement.
 

@@ -948,9 +948,16 @@ Range on the F32 arm, max |x| over one 512-token wikitext chunk:
 | trunk stream 0 | 8.0e2 | 81x |
 | mixer outputs | 2.5e2 | 263x |
 
-Everything else is below 1.3e2. The 4x on the FFN output is the thin margin; a longer or adversarial input could reach the F16 ceiling there first.
+Everything else is below 1.3e2. The 4x on the FFN output is the thin margin; a longer or adversarial input could reach the F16 ceiling there first. The host
+therefore checks the downloaded logits for finiteness after every forward and throws an error that names F16 activation overflow (it detects, never
+clamps); `NemoChonkVulkanTests.NonFiniteLogit_Throws_NamingF16Overflow` forces an inf to prove the check fires.
 
-The caches are F16: K/V/indexer keys at 1280 B per token per attention layer, 10 MiB at 4096 tokens. The recurrent state is F32 under the #1144 policy (30 MiB per sequence).
+The caches are F16: K (512 B) + V (512 B) + indexer key (256 B) = 1280 B per token per attention layer, so 5 MiB per layer and 40 MiB over the 8
+attention layers at 4096 tokens. The recurrent state is F32 under the #1144 policy (30 MiB per sequence).
+
+F32 weights read in place, both model-declared (the GGUF stores them F32, and they are read as stored, never widened): the router `ffn_gate_inp`
+[3072, 512] in each of the 40 trunk blocks and the indexer `indexer.proj` [3072, 4] in each indexer layer, 182,894,592 B (174 MiB) in total, measured
+from the GGUF's tensor table. Every other matrix is Q8_0 or MXFP4. The remaining F32 tensors are norm, conv and hyper-connection vectors.
 
 
 ## 6. Decision table: CLAUDE.md rule → evidence

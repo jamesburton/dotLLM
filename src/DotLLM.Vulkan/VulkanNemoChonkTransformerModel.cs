@@ -66,6 +66,16 @@ internal enum NemoChonkVkMutant
     Mxfp4ScaleOffByOne,
     /// <summary><c>ffn_latent_down</c> fed from the post-mixer FFN read instead of the pre-mixer MoE read.</summary>
     LatentDownFromFfnRead,
+    /// <summary>The expert selection ignores <c>exp_probs_b</c> (a zero bias is bound).</summary>
+    ExpertBiasIgnored,
+    /// <summary>The MQA scores scaled by 1/hd instead of 1/sqrt(hd).</summary>
+    MqaScaleByHeadDim,
+    /// <summary>The hyper-connection read weights applied in reverse stream order.</summary>
+    HcReadWeightsReversed,
+    /// <summary>The <c>ssm.decay_min</c> clamp of the log-decay not applied.</summary>
+    DecayClampOff,
+    /// <summary>Q8_0 expert banks: the two int8 quads of each lane swapped (Q8_0 expert files only).</summary>
+    Q8ExpertQuadSwap,
 }
 
 /// <summary>
@@ -218,6 +228,7 @@ public sealed unsafe class VulkanNemoChonkTransformerModel : IModel
         _aq = Scratch(T * _nh * _hd); _ak = Scratch(T * _hd); _av = Scratch(T * _hd); _aik = Scratch(T * _id); _xn = Scratch(T * H);
         _iq = Scratch(T * _ih * _id); _iw = Scratch(T * _ih); _att = Scratch(T * _nh * _hd);
         _sel = Scratch(T * _topK, 4); _cnt = Scratch(T, 4);
+        _zeroBias = Scratch(Math.Max(1, _E), 4); _device.FillBufferSynchronous(_zeroBias, 0);
         _h = Scratch(T * ffMax); _x0 = Scratch(T * _lat); _eh = Scratch(T * _K * ffeMax); _rlat = Scratch(T * _lat); _rlatN = Scratch(T * _lat);
         _routed = Scratch(T * H); _sh = Scratch(T * ffeMax); _esel = Scratch(T * _K, 4); _eselW = Scratch(T * _K);
         _ids = Own(_device.Allocate(Math.Max(16, T * 4)));
@@ -335,6 +346,8 @@ public sealed unsafe class VulkanNemoChonkTransformerModel : IModel
                 l.SharedUp = Q8(B("ffn_up_shexp.weight")); l.SharedDown = Q8(B("ffn_down_shexp.weight"));
                 l.UpExps = Weight(B("ffn_up_exps.weight"), QuantizationType.MXFP4, QuantizationType.Q8_0);
                 l.DownExps = Weight(B("ffn_down_exps.weight"), QuantizationType.MXFP4, QuantizationType.Q8_0);
+                RequireBankAddressable(B("ffn_up_exps.weight"), l.UpExps, n.ExpertCount);
+                RequireBankAddressable(B("ffn_down_exps.weight"), l.DownExps, n.ExpertCount);
             }
             layers[il] = l;
         }
@@ -436,6 +449,17 @@ public sealed unsafe class VulkanNemoChonkTransformerModel : IModel
 
     private static uint F(float f) => BitConverter.SingleToUInt32Bits(f);
 
+    /// <summary>
+    /// The MoE kernels address an expert bank with 32-bit byte / half-word indices (<c>row * rowBytes</c> in a uint), so a bank must stay under 4 GiB
+    /// (#2495 review; the real banks are 855 MB). Refuse a larger one by name rather than read the wrong rows.
+    /// </summary>
+    private static void RequireBankAddressable(string name, Mat bank, int experts)
+    {
+        long bytes = DotLLM.Cpu.Kernels.Dequantize.RowByteSize(bank.In, bank.Qt) * bank.Out * (long)experts;
+        if (bytes >= 1L << 32)
+            throw new NotSupportedException($"nemochonk expert bank {name} is {bytes} bytes; the Vulkan MoE kernels address a bank with 32-bit indices and need it under 4 GiB.");
+    }
+
     /// <summary>Q8_0 prefill GEMV tile (columns per workgroup x rows per workgroup), as the Olala host measured it (#2006).</summary>
     private const int PrefillQ8Cols = 16, PrefillQ8Rows = 2;
 
@@ -466,7 +490,8 @@ public sealed unsafe class VulkanNemoChonkTransformerModel : IModel
     private void HcRead(float[] w, VulkanDevice.Buffer norm, VulkanDevice.Buffer dst, int T)
     {
         var k = Kernel("nemochonk_hc_read", 3, 6);
-        Run(k, 1u << 2, [(uint)_hidden, (uint)T, F(_eps), F(w[0]), F(w[1]), F(w[2])], (uint)T, 1, 1, _st, norm, dst);
+        bool rev = Mutant == NemoChonkVkMutant.HcReadWeightsReversed;
+        Run(k, 1u << 2, [(uint)_hidden, (uint)T, F(_eps), F(w[rev ? 2 : 0]), F(w[1]), F(w[rev ? 0 : 2])], (uint)T, 1, 1, _st, norm, dst);
     }
 
     private void HcWrite(float[] mix, float[] w, VulkanDevice.Buffer upd, int T)
@@ -521,6 +546,23 @@ public sealed unsafe class VulkanNemoChonkTransformerModel : IModel
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly)
         => ForwardCore(tokenIds, positions, deviceId, lastTokenLogitsOnly);
+
+    /// <summary>
+    /// The engine's full overload (adapter + MTP + last-row hint). The hint is honoured (prefill computes one logits row, not vocab x chunk F32 rows);
+    /// nemochonk has no MTP head loaded (epic #2464 phase 3), so an MTP state is refused rather than silently dropped by the interface default, and an
+    /// adapter takes the interface's by-name refusal until the Vulkan LoRA host lands (#2496).
+    /// </summary>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter,
+                           IMtpState? mtpState, bool lastTokenLogitsOnly)
+    {
+        if (mtpState is not null) throw new NotSupportedException("nemochonk does not load its MTP (nextn) block on Vulkan yet (epic #2464 phase 3).");
+        if (adapter is not null) throw new DotLLM.Core.Lora.LoraNotSupportedException(GetType());
+        return ForwardCore(tokenIds, positions, deviceId, lastTokenLogitsOnly);
+    }
+
+    /// <inheritdoc cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, DotLLM.Core.Lora.ILoraAdapter?, IMtpState?, bool)"/>
+    public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, DotLLM.Core.Lora.ILoraAdapter? adapter, IMtpState? mtpState)
+        => Forward(tokenIds, positions, deviceId, kvCache, adapter, mtpState, lastTokenLogitsOnly: false);
 
     private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, bool lastOnly)
     {
@@ -618,8 +660,38 @@ public sealed unsafe class VulkanNemoChonkTransformerModel : IModel
             Gemv(_output, _cur, logits, logitRows, f32Out: true, xOff: xOff);
         }
         _submit.SubmitAndWait();
-        if (logits is not null) _device.Download(logits, logitsDst);
+        if (logits is not null)
+        {
+            _device.Download(logits, logitsDst);
+            if (InjectNonFiniteLogit) logitsDst[^1] = float.PositiveInfinity;
+            RequireFiniteLogits(logitsDst, basePos);
+        }
         _pendingW.Clear(); _pendingR.Clear();
+    }
+
+    private VulkanDevice.Buffer _zeroBias = null!;   // ExpertBiasIgnored mutant: an all-zero exp_probs_b (allocated with the scratch, 4 B per expert)
+    private VulkanDevice.Buffer ZeroBias() => _zeroBias;
+
+    /// <summary>Test seam (#2495 review): writes +inf into the last downloaded logit, so the overflow guard can be shown to fire. Never set in production.</summary>
+    internal bool InjectNonFiniteLogit { get; set; }
+
+    /// <summary>
+    /// Overflow guard (#2495 review): the activations are stored F16 by default and the FFN output measured only ~4x below the F16 ceiling (PRECISION.md E25),
+    /// so an input that overflows it must fail loudly rather than sample from inf / NaN logits. Detects, never clamps. A sum over the rows is finite exactly
+    /// when every logit is (logits are O(10), far from F32 overflow), so the common case costs one vectorized pass.
+    /// </summary>
+    private void RequireFiniteLogits(ReadOnlySpan<float> logits, int basePos)
+    {
+        if (float.IsFinite(System.Numerics.Tensors.TensorPrimitives.Sum(logits))) return;
+        int bad = 0;
+        while (bad < logits.Length && float.IsFinite(logits[bad])) bad++;
+        string arm = _opt.Activation switch { NemoChonkVkActivation.F16 => "F16", NemoChonkVkActivation.BF16 => "BF16", _ => "F32" };
+        throw new InvalidOperationException(
+            $"nemochonk Vulkan forward produced a non-finite logit (row {bad / _vocab} of the chunk at position {basePos}, value {(bad < logits.Length ? logits[bad] : float.NaN)}). "
+            + (arm == "F16"
+                ? "This is an F16 activation overflow: an intermediate exceeded the F16 range (65504); the FFN output has only ~4x headroom on this model (docs/PRECISION.md E25). "
+                  + "Re-run with BF16 activations (NemoChonkVulkanOptions.Activation) to confirm, and report the input."
+                : $"Activations are {arm}, so this is not an F16 overflow: report the input."));
     }
 
     private uint MutCode() => Mutant switch
@@ -639,7 +711,7 @@ public sealed unsafe class VulkanNemoChonkTransformerModel : IModel
             (uint)((_C + 255) / 256), 1, 1, _sq, _sk, _sv, l.Conv1d!, l.ConvState!, _conv);
         Gemv(l.Beta!, _cur, _beta, T); Gemv(l.Alpha!, _cur, _alpha, T);
         var scan = Kernel("nemochonk_gdp_scan", 7, 7, (uint)_d, (uint)_vv);
-        bool clampOn = _n.SsmDecayMin is not null;
+        bool clampOn = _n.SsmDecayMin is not null && Mutant != NemoChonkVkMutant.DecayClampOff;
         Run(scan, (1u << 5) | (1u << 6), [(uint)T, (uint)_hs, (uint)_r, (uint)_C, MutCode(), clampOn ? 1u : 0u, F(_n.SsmDecayMin ?? 0f)],
             (uint)_hs, 1, 1, _conv, _beta, _alpha, l.SsmA!, l.DtBias!, l.SsmState!, _so);
         TraceBuf($"gdp_out-{l.Index}", _so, T, _hs * _vv);
@@ -669,7 +741,7 @@ public sealed unsafe class VulkanNemoChonkTransformerModel : IModel
                 (uint)T, 1, 1, _iq, _iw, l.IKCache!, _sel, _cnt);
         }
         var at = Kernel("nemochonk_mqa", 6, 7);
-        Run(at, 1u << 5, [(uint)T, (uint)basePos, (uint)_nh, (uint)_hd, F(1f / MathF.Sqrt(_hd)), (uint)_topK, anySparse ? 1u : 0u], (uint)_nh, (uint)T, 1,
+        Run(at, 1u << 5, [(uint)T, (uint)basePos, (uint)_nh, (uint)_hd, F(Mutant == NemoChonkVkMutant.MqaScaleByHeadDim ? 1f / _hd : 1f / MathF.Sqrt(_hd)), (uint)_topK, anySparse ? 1u : 0u], (uint)_nh, (uint)T, 1,
             _aq, l.KCache!, l.VCache!, _sel, _cnt, _att);
         TraceBuf($"attn_out-{l.Index}", _att, T, _nh * _hd);
         Gemv(l.Out, _att, _mix, T);
@@ -685,9 +757,11 @@ public sealed unsafe class VulkanNemoChonkTransformerModel : IModel
     {
         var route = Kernel("nemochonk_moe_route", 5, 4);
         Run(route, (1u << 3) | (1u << 4), [(uint)_hidden, (uint)_E, (uint)_K, F(_n.ExpertWeightsScale)], (uint)T, 1, 1,
-            l.RouterW!, _moeIn, l.ExpBias!, _esel, _eselW);
+            l.RouterW!, _moeIn, Mutant == NemoChonkVkMutant.ExpertBiasIgnored ? ZeroBias() : l.ExpBias!, _esel, _eselW);
         Gemv(l.LatentDown!, Mutant == NemoChonkVkMutant.LatentDownFromFfnRead ? _cur : _moeIn, _x0, T);
-        uint mx = Mutant switch { NemoChonkVkMutant.Mxfp4NibbleSwap => 1u, NemoChonkVkMutant.Mxfp4ScaleOffByOne => 2u, _ => 0u };
+        uint mx = l.UpExps!.Qt == QuantizationType.MXFP4
+            ? Mutant switch { NemoChonkVkMutant.Mxfp4NibbleSwap => 1u, NemoChonkVkMutant.Mxfp4ScaleOffByOne => 2u, _ => 0u }
+            : Mutant == NemoChonkVkMutant.Q8ExpertQuadSwap ? 1u : 0u;   // spec constant 7: MX_MUT in the MXFP4 kernels, Q8_MUT in the Q8_0 ones
         uint[] spec = [0, 0, 0, 0, 0, 0, 0, mx];
         string wt = l.UpExps!.Qt == QuantizationType.MXFP4 ? "mxfp4" : "q8_0";
         int ffe = l.SharedUp!.Out;

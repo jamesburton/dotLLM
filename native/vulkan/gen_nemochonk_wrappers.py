@@ -29,8 +29,8 @@ UNITS = [
     ("nemochonk_gemv_f32w", "olala_gemv.glsl", ["WT_F32", "NC_RELU_CLAMP"]),   # model-declared F32 matrices (indexer.proj) read in place, never narrowed
     ("nemochonk_moe_up_mxfp4", "olala_moe_up.glsl", ["WT_MXFP4", "NC_RELU_CLAMP"]),
     ("nemochonk_moe_down_mxfp4", "olala_moe_down.glsl", ["WT_MXFP4"]),
-    ("nemochonk_moe_up_q8_0", "olala_moe_up.glsl", ["WT_Q8_0", "NC_RELU_CLAMP"]),
-    ("nemochonk_moe_down_q8_0", "olala_moe_down.glsl", ["WT_Q8_0"]),
+    ("nemochonk_moe_up_q8_0", "olala_moe_up.glsl", ["WT_Q8_0", "NC_RELU_CLAMP", "NC_Q8_MUT"]),
+    ("nemochonk_moe_down_q8_0", "olala_moe_down.glsl", ["WT_Q8_0", "NC_Q8_MUT"]),
     ("nemochonk_moe_route", "olala_moe_route.glsl", ["NC_SUM_FLOOR"]),
     # runtime LoRA / DoRA (#2496)
     ("nemochonk_lora_b", "olala_lora_b.glsl", []),
