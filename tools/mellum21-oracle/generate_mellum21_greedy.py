@@ -31,10 +31,10 @@ res = {}
 for name, prompt in prompts.items():
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8", newline="") as f:
         f.write(prompt); pf = f.name
-    tok = subprocess.run([exe("llama-tokenize"), "-m", a.model, "-f", pf, "--ids", "--no-bos", "--log-disable"], capture_output=True, text=True, encoding="utf-8")
+    tok = subprocess.run([exe("llama-tokenize"), "-m", a.model, "-f", pf, "--ids", "--no-bos", "--no-escape", "--log-disable"], capture_output=True, text=True, encoding="utf-8")
     ids = json.loads(tok.stdout.strip().splitlines()[-1])
     r = subprocess.run([exe("llama-completion"), "-m", a.model, "-dev", "none", "-no-cnv", "--temp", "0", "--top-k", "1", "-s", "1",
-                        "-n", str(a.n), "-f", pf, "--no-display-prompt", "--no-warmup", "-c", "4096", "--color", "off"],
+                        "-n", str(a.n), "-f", pf, "--no-display-prompt", "--no-warmup", "-c", "4096", "--color", "off", "--no-escape"],
                        capture_output=True, text=True, encoding="utf-8")
     text = r.stdout
     os.unlink(pf)

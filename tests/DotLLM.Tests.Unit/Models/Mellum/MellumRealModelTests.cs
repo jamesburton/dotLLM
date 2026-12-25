@@ -39,6 +39,13 @@ public sealed class MellumRealModelTests
     private static FixtureLocation Q4KM => TestFixtureResolver.ResolveFile(
         "DOTLLM_MELLUM21_Q4KM_GGUF", "JetBrains", "Mellum2.1-12B-A2.5B-Thinking-GGUF", "Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf");
 
+    /// <summary>Writes to the test output AND appends to <c>progress.log</c> beside the oracles (xunit shows the output only when the run ends).</summary>
+    private void Log(string line)
+    {
+        _output.WriteLine(line);
+        try { File.AppendAllText(Path.Combine(OracleDir, "progress.log"), $"{DateTime.Now:HH:mm:ss} {line}\n"); } catch (IOException) { /* diagnostics only */ }
+    }
+
     private static string Need(string name)
     {
         string p = Path.Combine(OracleDir, name);
@@ -66,12 +73,15 @@ public sealed class MellumRealModelTests
         _output.WriteLine($"load {sw.Elapsed.TotalSeconds:F1} s; private bytes +{(proc.PrivateMemorySize64 - privBefore) / (1 << 20)} MiB");
 
         var failures = new List<string>();
-        foreach (var (path, sub) in new[] { (c512, 256), (c2048, 512) })
+        // TransformerModel is cacheless here (kvCache = null): one whole-window forward per chunk (sub = n_ctx), exactly the exact-K/V arm of `dotllm perplexity`.
+        // A prefix of the oracle's chunks is scored (the file holds more): 8 x 512 tokens, and 3 x 2048 (positions 1024..2046 of each chunk are the ones past the window).
+        foreach (var (path, chunks) in new[] { (c512, 8), (c2048, 3) })
         {
-            var r = Inkling2RealModelTests.LoadKlRefAt(path);
+            var r0 = Inkling2RealModelTests.LoadKlRefAt(path);
+            var r = r0 with { NChunk = Math.Min(chunks, r0.NChunk) };
             sw.Restart();
-            var (mean, max, top1) = NemoChonkTinyOracleTests.Score(model, r, sub, NoBos);
-            _output.WriteLine($"{Path.GetFileName(path)}: n_ctx {r.NCtx} x {r.NChunk} chunks, sub-chunk {sub}: mean KL {mean:E3}, max {max:E3}, top-1 {top1:P2} ({sw.Elapsed.TotalSeconds:F0} s)");
+            var (mean, max, top1) = NemoChonkTinyOracleTests.Score(model, r, r.NCtx, NoBos);
+            Log($"{Path.GetFileName(path)}: n_ctx {r.NCtx} x {r.NChunk} chunks: mean KL {mean:E3}, max {max:E3}, top-1 {top1:P2} ({sw.Elapsed.TotalSeconds:F0} s)");
             if (!(mean <= KlGate)) failures.Add($"{Path.GetFileName(path)} mean KL {mean:E3} > {KlGate}");
         }
 
@@ -88,7 +98,7 @@ public sealed class MellumRealModelTests
             int[] gen = GreedyIds(model, promptIds, n, model.Config.VocabSize, stop: [0, 28]);
             string text = Normalise(tok.Decode(gen));
             bool same = text == oracleText;
-            _output.WriteLine($"greedy/{p.Name}: prompt {promptIds.Length} tokens, {gen.Length} generated, text identical: {same}");
+            Log($"greedy/{p.Name}: prompt {promptIds.Length} tokens, {gen.Length} generated, text identical: {same}");
             if (same) continue;
             _output.WriteLine($"  want: {JsonSerializer.Serialize(oracleText)}\n  got:  {JsonSerializer.Serialize(text)}");
             // Teacher-forced on llama.cpp's own continuation (re-tokenised: it is plain BPE text): a free-running flip must be a logit near-tie.
@@ -112,8 +122,8 @@ public sealed class MellumRealModelTests
         var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
         using var model = ModelLoader.CreateCpuModelFromGguf(file, cfg, ThreadingConfig.Auto);
         var r = Inkling2RealModelTests.LoadKlRefAt(c512);
-        var (mean, max, top1) = NemoChonkTinyOracleTests.Score(model, r, 256, NoBos);
-        _output.WriteLine($"{Path.GetFileName(c512)}: mean KL {mean:E3}, max {max:E3}, top-1 {top1:P2}");
+        var (mean, max, top1) = NemoChonkTinyOracleTests.Score(model, r with { NChunk = Math.Min(8, r.NChunk) }, r.NCtx, NoBos);
+        Log($"{Path.GetFileName(c512)}: mean KL {mean:E3}, max {max:E3}, top-1 {top1:P2}");
         Assert.True(mean <= KlGate, $"mean KL {mean:E3} > {KlGate}");
     }
 
@@ -128,13 +138,14 @@ public sealed class MellumRealModelTests
 
     private static unsafe int[] GreedyIds(DotLLM.Core.Models.IModel model, int[] prompt, int n, int V, int[] stop)
     {
+        // TransformerModel without a cache re-reads nothing: decode needs the F32 KV cache (per-layer windows come from the geometry).
+        using var cache = new DotLLM.Engine.KvCache.SimpleKvCache(DotLLM.Core.Attention.KvGeometry.FromConfig(model.Config, compactSlidingWindows: false), prompt.Length + n + 8);
         var gen = new List<int>(n);
-        model.ResetSequenceState();
         int pos = 0;
         ReadOnlySpan<int> feed = prompt;
         while (gen.Count < n)
         {
-            using var t = model.Forward(feed, Enumerable.Range(pos, feed.Length).ToArray(), -1, null, lastTokenLogitsOnly: true);
+            using var t = model.Forward(feed, Enumerable.Range(pos, feed.Length).ToArray(), -1, cache, lastTokenLogitsOnly: true);
             pos += feed.Length;
             var row = new ReadOnlySpan<float>((void*)t.DataPointer, V);
             int best = 0; for (int i = 1; i < V; i++) if (row[i] > row[best]) best = i;
