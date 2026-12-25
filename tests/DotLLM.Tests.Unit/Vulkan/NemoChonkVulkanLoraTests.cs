@@ -601,7 +601,7 @@ public sealed unsafe class NemoChonkVulkanLoraTests
     // ───────────── adapters on the dense prefill GEMM (#2505) ─────────────
 
     private static readonly string[] DenseGemmSites = ["gdp_out-0", "mixer_out-0", "ffn_out-0", "mixer_out-2"];   // no top-k selection upstream
-    private const double DenseGemmSiteGate = 2e-3, DenseGemmLogitsMeanGate64 = 5e-3;   // NemoChonkVulkanDenseGemmTests' gates
+    private const double DenseGemmSiteGate = 2e-3, DenseGemmLogitsMeanGate = 2e-3;   // NemoChonkVulkanDenseGemmTests' gates
 
     private static (float[] Logits, Dictionary<string, float[]> Traces) RunDense(Rig r, ILoraAdapter? ad, bool gemm)
     {
@@ -642,6 +642,6 @@ public sealed unsafe class NemoChonkVulkanLoraTests
             Assert.True(e < DenseGemmSiteGate, $"{s}: rel RMS {e:E3}");
             Assert.True(sub > 10 * DenseGemmSiteGate, $"{s}: substitution too weak ({sub:E3})");
         }
-        Assert.True(c.MeanKl < DenseGemmLogitsMeanGate64, $"logits mean KL {c.MeanKl:E3}");
+        Assert.True(c.MeanKl < DenseGemmLogitsMeanGate, $"logits mean KL {c.MeanKl:E3}");
     }
 }

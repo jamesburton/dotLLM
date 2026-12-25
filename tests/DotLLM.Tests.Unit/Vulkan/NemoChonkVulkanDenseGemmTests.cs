@@ -13,8 +13,8 @@ namespace DotLLM.Tests.Unit.Vulkan;
 /// Dense-prefill coopmat GEMM of the nemochonk Vulkan host (#2505): at prefill the Q8_0 projections run through the blocked coopmat GEMM (F16 in / out) and
 /// the GEMV's fused epilogue follows as an in-place pass. Runs on a tiny file with Q8_0 dense matrices and GEMM-legal widths
 /// (<c>NEMOCHONK_TINY_DENSE=parity NEMOCHONK_TINY_GROUPED=1 NEMOCHONK_TINY_DENSE_Q8=1 NEMOCHONK_TINY_TOPK=2048 generate_nemochonk_tiny.py</c>): the production indexer
-/// top_k, which never sparsifies at 64 tokens. With the tiny default top_k 8, the indexer's near-ties flip the sparse selection on F16-level differences
-/// (measured: the first attention layer's output moved 1.5e-2 rel RMS at 64 tokens, against 1.3e-3 at 8 tokens). The oracle is the GEMV on the same F16
+/// top_k, which never sparsifies at 64 tokens, so the attention site compares one selection. (With the tiny default top_k 8, and ssm_alpha / ssm_beta
+/// then still on the GEMM, the first attention layer moved 1.5e-2 rel RMS at 64 tokens; the cause was not split between the two.) The oracle is the GEMV on the same F16
 /// arm (the CPU host's Q8_0 GEMM rounds activations to Q8_0, so it is reported, not gated). Skipped unless
 /// <c>~/.dotllm/test-cache/nemochonk-tiny-parity-gq8/nemochonk-tiny-parity-gq8.gguf</c> exists (or <c>DOTLLM_NEMOCHONK_TINY_PARITY_GQ8</c>).
 /// </summary>
@@ -80,50 +80,27 @@ public sealed class NemoChonkVulkanDenseGemmTests
     // Op sites that see each GEMM role and have no top-k selection upstream: SSM in-projections (gdp_out-0), SSM gate/out (mixer_out-0), dense FFN with the
     // relu^2 epilogue (ffn_out-0), attention projections (mixer_out-2; the fixture's indexer top_k 2048 never sparsifies here).
     private static readonly string[] Sites = ["gdp_out-0", "mixer_out-0", "ffn_out-0", "mixer_out-2"];
+
     // The first MoE layer's output: the shared expert (relu^2 epilogue) plus the residual add of the routed term, downstream of its router.
     private const string MoeSite = "ffn_out-2";
     private const int MoeLayer = 2;
 
     // GEMM vs GEMV on the same F16 arm: the GEMM rounds W x to F16 before the epilogue pass (the GEMV applies it in F32 first) and sums K in another order.
-    // Measured 5.7e-4 .. 1.3e-3 at every no-top-k site and at the MoE site on tokens whose routing agrees.
-    private const double SiteRelRmsGate = 2e-3;
-    // Logits: 1.2e-4 mean KL at 8 tokens. At 64 tokens a few tokens route differently in the MoE layers (near-ties, shown by
-    // DenseGemm_MatchesGemv_AtEveryRole), and their logits carry it: 2.4e-3 measured, so that length gets 5e-3.
-    private const double LogitMeanKlGate = 2e-3, LogitMeanKlGate64 = 5e-3;
+    // Measured 5.4e-4 .. 1.4e-3 at every site and 8 / 16 / 64 tokens; logits mean KL 7.7e-5 .. 1.6e-4.
+    // History: before the Out % 8 guard, the fixture's ssm_alpha / ssm_beta (Out 2 / 6) also ran on the GEMM. Their own outputs differed by only
+    // 1.2e-4 .. 3.7e-4 (F16 rounding of the pre-sigmoid / softplus gate values), but the SSM decay compounded that over 64 tokens until one layer-2 token
+    // changed its expert set, so logits read 2.4e-3. With them on the GEMV, routing agrees at every length (asserted below) and one gate holds throughout.
+    private const double SiteRelRmsGate = 2e-3, LogitMeanKlGate = 2e-3;
 
-    private sealed record Routing(int[] Ids, float[] Weights);
+    private static int[] RoutingOf(Dictionary<string, float[]> t) => t[$"moe_esel-{MoeLayer}"].Select(v => (int)v).ToArray();
 
-    private static Routing RoutingOf(Dictionary<string, float[]> t) => new(t[$"moe_esel-{MoeLayer}"].Select(v => (int)v).ToArray(), t[$"moe_eselw-{MoeLayer}"]);
-
-    /// <summary>Tokens whose selected expert set differs between the two runs. Each must be a near-tie: exactly one expert swapped, and in both runs the
-    /// swapped expert is the lowest-weighted one selected (the selection boundary).</summary>
-    private List<int> NearTieFlips(Routing a, Routing b, int T, int K)
+    /// <summary>Tokens whose selected expert set differs between the two runs (order within a token ignored).</summary>
+    private static List<int> RoutingFlips(int[] a, int[] b, int T, int K)
     {
         var flips = new List<int>();
         for (int t = 0; t < T; t++)
-        {
-            var sa = a.Ids.Skip(t * K).Take(K).ToArray(); var sb = b.Ids.Skip(t * K).Take(K).ToArray();
-            var onlyA = sa.Except(sb).ToArray(); var onlyB = sb.Except(sa).ToArray();
-            if (onlyA.Length == 0) continue;
-            flips.Add(t);
-            Assert.True(onlyA.Length == 1 && onlyB.Length == 1, $"token {t}: {onlyA.Length} experts swapped, not a single boundary swap");
-            float MinW(Routing r) => r.Weights.Skip(t * K).Take(K).Min();
-            float wA = a.Weights[t * K + Array.IndexOf(sa, onlyA[0])], wB = b.Weights[t * K + Array.IndexOf(sb, onlyB[0])];
-            _output.WriteLine($"  token {t}: expert {onlyA[0]} (w {wA:F4}) <-> {onlyB[0]} (w {wB:F4})");
-            Assert.True(wA == MinW(a) && wB == MinW(b), $"token {t}: the swapped expert is not the lowest-weighted selected one (w {wA} / {wB})");
-        }
+            if (a.Skip(t * K).Take(K).Except(b.Skip(t * K).Take(K)).Any()) flips.Add(t);
         return flips;
-    }
-
-    private static double RelRmsRows(float[] a, float[] r, int cols, ICollection<int> excludeRows)
-    {
-        double num = 0, den = 0;
-        for (int i = 0; i < r.Length; i++)
-        {
-            if (excludeRows.Contains(i / cols)) continue;
-            double d = a[i] - r[i]; num += d * d; den += (double)r[i] * r[i];
-        }
-        return Math.Sqrt(num / Math.Max(den, 1e-30));
     }
 
     [SkippableTheory]
@@ -139,14 +116,14 @@ public sealed class NemoChonkVulkanDenseGemmTests
         int calls = f.Vk.DenseGemmCallsLastForward, H = f.Vk.Config.HiddenSize;
         var c = Compare(gemv, gemm, n, f.Vocab);
         _output.WriteLine($"n={n}: {calls} GEMM projections; logits GEMM vs GEMV max KL {c.MaxKl:E3} mean {c.MeanKl:E3} flips {c.Top1Flips}");
-        var flips = NearTieFlips(RoutingOf(tg), RoutingOf(tv), n, f.Vk.Config.NemoChonk!.ExpertUsedCount);
-        double moe = RelRmsRows(tg[MoeSite], tv[MoeSite], H, flips), moeAll = RelRms(tg[MoeSite], tv[MoeSite]);
-        _output.WriteLine($"  layer-{MoeLayer} routing: {flips.Count} of {n} tokens swap one boundary expert; {MoeSite} rel RMS {moe:E3} on the rest ({moeAll:E3} over all)");
+        var flips = RoutingFlips(RoutingOf(tg), RoutingOf(tv), n, f.Vk.Config.NemoChonk!.ExpertUsedCount);
+        double moe = RelRms(tg[MoeSite], tv[MoeSite]);
+        _output.WriteLine($"  layer-{MoeLayer} routing: {flips.Count} of {n} tokens select a different expert set; {MoeSite} rel RMS {moe:E3}");
         foreach (var s in Sites) _output.WriteLine($"  {s}: rel RMS {RelRms(tg[s], tv[s]):E3}");
         foreach (var s in Sites) Assert.True(RelRms(tg[s], tv[s]) < SiteRelRmsGate, $"{s}: rel RMS {RelRms(tg[s], tv[s]):E3}");
-        Assert.True(moe < SiteRelRmsGate, $"{MoeSite} on agreeing-routing tokens: rel RMS {moe:E3}");
-        double kg = n > 16 ? LogitMeanKlGate64 : LogitMeanKlGate;
-        Assert.True(c.MeanKl < kg, $"logits: mean KL {c.MeanKl:E3} (gate {kg})");
+        Assert.Empty(flips);   // the same routing on both paths: the gates below compare like with like
+        Assert.True(moe < SiteRelRmsGate, $"{MoeSite}: rel RMS {moe:E3}");
+        Assert.True(c.MeanKl < LogitMeanKlGate, $"logits: mean KL {c.MeanKl:E3}");
     }
 
     /// <summary>The default threshold (16) keeps a 15-token prefill and decode on the GEMV and takes the GEMM from 16 tokens.</summary>
