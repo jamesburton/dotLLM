@@ -173,6 +173,19 @@ public sealed class MellumTinyForwardTests : IDisposable
     }
 
     [Fact]
+    public void HfConfig_WithoutLayerTypes_FallsBackToLlamaCppsThreeToOnePattern()
+    {
+        // 8 layers so the second cycle is visible: windowed il % 4 < 3, full il % 4 == 3.
+        var node = System.Text.Json.Nodes.JsonNode.Parse(F.ConfigJson)!.AsObject();
+        node["num_hidden_layers"] = 8;
+        node.Remove("layer_types"); node.Remove("mlp_layer_types");
+        string json = node.ToJsonString();
+        Assert.DoesNotContain("layer_types", json);
+        var c = HfConfigExtractor.Extract(json);
+        for (int l = 0; l < 8; l++) Assert.Equal(l % 4 == 3, c.IsFullAttentionLayer(l));
+    }
+
+    [Fact]
     public void Forward_MatchesIndependentReference()
     {
         var fx = MellumTinyFixture.Build();
