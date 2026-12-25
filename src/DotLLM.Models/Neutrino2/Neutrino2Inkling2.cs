@@ -29,15 +29,20 @@ public enum Neutrino2Groups
 /// <item><c>DOTLLM_N2_ATTN_SCALE</c>: per-site output scale for the nf attention linears, e.g. <c>q=0.97,o=1.03</c>.</item>
 /// <item><c>DOTLLM_N2_NF5_STRETCH</c>: <c>s</c> stretches the nf5 levels as <c>l·(1 + s·|l|/l_max)</c>.</item>
 /// <item><c>DOTLLM_N2_EORA_SCALE</c>: multiplies the EoRA correction.</item>
+/// <item><c>DOTLLM_N2_RATE_SCALE</c> / <c>DOTLLM_N2_KIND_SCALE</c>: expert scale per trellis rate (<c>4=0.9</c>) or kind (<c>gu=..,dn=..</c>).</item>
 /// <item><c>DOTLLM_N2_HASH_BIN</c>: path of an alternative 65,536 × u16 trellis hash table.</item>
 /// <item><c>DOTLLM_INKLING2_TOPK</c>, <c>DOTLLM_INKLING2_NO_ROUTE_NORM</c>, <c>DOTLLM_INKLING2_NO_SOFTCAPS</c>: host knobs.</item>
 /// </list>
 /// </summary>
 internal static class Neutrino2Diag
 {
-    public static float AttnScale(string site)
+    public static float AttnScale(string site) => Keyed("DOTLLM_N2_ATTN_SCALE", site);
+
+    /// <summary>Value of <paramref name="key"/> in a <c>k=v,k=v</c> environment list; 1 when absent.</summary>
+    public static float Keyed(string envName, string key)
     {
-        var spec = Environment.GetEnvironmentVariable("DOTLLM_N2_ATTN_SCALE");
+        string site = key;
+        var spec = Environment.GetEnvironmentVariable(envName);
         if (string.IsNullOrEmpty(spec)) return 1f;
         foreach (var kv in spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
@@ -210,7 +215,8 @@ internal sealed unsafe class Neutrino2Experts
         try
         {
             rot.Rotate(x, xr, n);
-            nint yp = (nint)y; float gscale = Scale; sbyte[] lut = _lut;
+            nint yp = (nint)y; float gscale = Scale * Neutrino2Diag.Keyed("DOTLLM_N2_RATE_SCALE", rate.ToString()) * Neutrino2Diag.Keyed("DOTLLM_N2_KIND_SCALE", kind);
+            sbyte[] lut = _lut;
             Parallel.For(0, (rows + 15) / 16, () => new float[cols], (chunk, _, w) =>
             {
                 var p = new ReadOnlySpan<byte>((void*)pay, payLen);
@@ -292,6 +298,8 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
     // head
     private readonly int[] _pinv;
     private readonly nint _hBlob, _hT3Al, _hT0;
+    // Diagnostic (#2498 sweep): DOTLLM_N2_VOCAB_TRELLIS_SCALE multiplies tail_al / t3_al; 1 in production.
+    private static readonly float VocabTrellisScale = Neutrino2Diag.Get("DOTLLM_N2_VOCAB_TRELLIS_SCALE", 1f);
     private readonly long _hT1q, _hT1s, _hT2q, _hT2s, _hT3;
     private readonly int _nH1, _nH2, _nH3, _vb;
     private readonly R51Space _hRot;
@@ -347,7 +355,7 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
             {
                 int bb = Neutrino2Codecs.TrellisBlockBytes(7), bpr = c / 576;
                 var p = new ReadOnlySpan<byte>((void*)(_eTail + (nint)((long)r * bpr * bb)), bpr * bb);
-                float a = Neutrino2Codecs.F16(new ReadOnlySpan<byte>((void*)_eTailAl, _nEt * 2), r);
+                float a = Neutrino2Codecs.F16(new ReadOnlySpan<byte>((void*)_eTailAl, _nEt * 2), r) * VocabTrellisScale;
                 for (int b = 0; b < bpr; b++)
                     Neutrino2Codecs.DecodeTrellisBlock(p.Slice(b * bb, bb), 7, _lut, Neutrino2TrellisHash.Map, a, dst.Slice(b * 576, 576));
                 break;
@@ -386,7 +394,7 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
                     else if (p < _nH1 + _nH2) Neutrino2Codecs.DecodeNfRow(Neutrino2Flavor.Server, t2q, t2s, 3, G, c, p - _nH1, w);
                     else if (p < _nH1 + _nH2 + _nH3)
                     {
-                        int r = p - _nH1 - _nH2; float a = Neutrino2Codecs.F16(al, r);
+                        int r = p - _nH1 - _nH2; float a = Neutrino2Codecs.F16(al, r) * VocabTrellisScale;
                         var row = new ReadOnlySpan<byte>(blob + _hT3 + (long)r * bpr * 144, bpr * 144);
                         for (int b = 0; b < bpr; b++)
                             Neutrino2Codecs.DecodeTrellisBlock(row.Slice(b * 144, 144), 8, _lut, Neutrino2TrellisHash.Map, a, w.AsSpan(b * 576, 576));
