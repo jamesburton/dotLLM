@@ -83,12 +83,14 @@ public sealed unsafe partial class Inkling2TransformerModel
                     int bits = srvSite == "o_proj.gate_proj" ? srv[$"L{il}.self_attn.o_proj.gate_proj/bits"].Value!.Value.GetInt32() : Bits(srvSite);
                     return new MatRef(0, QuantizationType.F32, inDim, outDim, new Neutrino2NfLinear(mac, $"{L}.attn.{macSite}", bits, outDim, inDim, rot));
                 }
-                lw.Wq = Nf("q", "q_proj", _qW, H, ain);
-                lw.Wk = Nf("k", "k_proj", _kvW, H, ain);
-                lw.Wv = Nf("v", "v_proj", _kvW, H, ain);
-                lw.Gate = Nf("og", "o_proj.gate_proj", _qW, H, ain);
-                lw.Rel = Nf("rel", "relative_position_bias", lw.Rel.Out, H, ain);
-                lw.Wo = Nf("o", "o_proj", H, _qW, oin);
+                // Diagnostic (#2498 gate arms): DOTLLM_N2_ATTN_SITES limits the swap to a comma list of q,k,v,og,rel,o.
+                var sites = (Environment.GetEnvironmentVariable("DOTLLM_N2_ATTN_SITES") ?? "q,k,v,og,rel,o").Split(',');
+                if (sites.Contains("q")) lw.Wq = Nf("q", "q_proj", _qW, H, ain);
+                if (sites.Contains("k")) lw.Wk = Nf("k", "k_proj", _kvW, H, ain);
+                if (sites.Contains("v")) lw.Wv = Nf("v", "v_proj", _kvW, H, ain);
+                if (sites.Contains("og")) lw.Gate = Nf("og", "o_proj.gate_proj", _qW, H, ain);
+                if (sites.Contains("rel")) lw.Rel = Nf("rel", "relative_position_bias", lw.Rel.Out, H, ain);
+                if (sites.Contains("o")) lw.Wo = Nf("o", "o_proj", H, _qW, oin);
             }
             if ((groups & Neutrino2Groups.Side) != 0)
             {

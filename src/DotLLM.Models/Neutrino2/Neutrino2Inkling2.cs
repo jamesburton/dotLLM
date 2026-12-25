@@ -68,6 +68,9 @@ internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
     public int In { get; }
     public int Out { get; }
 
+    /// <summary>Diagnostic (#2498 gate arms): <c>DOTLLM_N2_EORA</c> = <c>unrotated</c> (default), <c>rotated</c> or <c>off</c>.</summary>
+    internal static string EoraMode { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_N2_EORA") ?? "unrotated";
+
     public Neutrino2NfLinear(Neutrino2Weights mac, string prefix, int bits, int outDim, int inDim, R51Space rot)
     {
         var pay = mac[prefix + ".pay"]; var sc = mac[prefix + ".sc"];
@@ -76,7 +79,7 @@ internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
         _bits = bits; In = inDim; Out = outDim; _rot = rot;
         if (rot.Dim != inDim) throw new InvalidDataException($"{prefix}: rotation dim {rot.Dim} != input {inDim}.");
         _group = Neutrino2Codecs.NfGroupSize(outDim, inDim, _scLen / 2);
-        if (mac.TryGet(prefix + ".eora_A", out var a) && mac.TryGet(prefix + ".eora_B", out var b))
+        if (EoraMode != "off" && mac.TryGet(prefix + ".eora_A", out var a) && mac.TryGet(prefix + ".eora_B", out var b))
         {
             _eA = (nint)mac.Pointer(a); _eB = (nint)mac.Pointer(b);
             _rank = checked((int)(a.Bytes / 2 / outDim));
@@ -98,7 +101,8 @@ internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
                     for (int r = 0; r < rank; r++)
                     {
                         float s = 0; var brow = bh.Slice(r * k, k);
-                        for (int i = 0; i < k; i++) s += (float)brow[i] * x[t * k + i];
+                        if (EoraMode == "rotated") for (int i = 0; i < k; i++) s += (float)brow[i] * xr[t * k + i];
+                        else for (int i = 0; i < k; i++) s += (float)brow[i] * x[t * k + i];
                         bx[t * rank + r] = s;
                     }
             }
@@ -146,7 +150,7 @@ internal sealed unsafe class Neutrino2Experts
     private readonly sbyte[] _lut;
 
     /// <summary>Global multiplier on every decoded expert weight (1 by default; a refit knob, #2498).</summary>
-    public float Scale { get; set; } = 1f;
+    public float Scale { get; set; } = float.TryParse(Environment.GetEnvironmentVariable("DOTLLM_N2_EXPERT_SCALE"), System.Globalization.CultureInfo.InvariantCulture, out float s) ? s : 1f;
 
     public Neutrino2Experts(Neutrino2Weights srv, Neutrino2Weights mac, int layer, int hidden, int ff)
     {

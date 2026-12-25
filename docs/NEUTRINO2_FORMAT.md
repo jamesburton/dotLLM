@@ -212,34 +212,72 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
 - Decoders: `TrellisCodeword` derives a codeword from `lut_i8` in registers; `DotTrellisBlock` reads a block in place;
   `DecodeTrellisBlock` is the reference decoder.
 
-## Vocabulary (embed / head): structure only
+## Vocabulary (embed / head): decoded
 
-- Embedding entries:
-  - `tier_of_tok`, `row_of_tok`;
-  - a 4-bit tier `q4_q`/`q4_sc` (16,384 rows, g128);
-  - a 3-bit tier `q3_q`/`q3_sc` (32,768 rows, g128);
-  - a trellis tail `tail_p` `[150848, 4, 126]` with `tail_al`;
-  - `t0_w`, 58 rows of f32.
-- Head entries:
-  - nf tiers `t1`/`t2` (32,768 and 65,536 rows);
-  - a trellis tier `t3` (101,696 rows, rate 8);
-  - `t0_w`, 58 rows of f16;
-  - `inv_perm`.
-- **Head nf tiers, decoded (analysis scripts; no C# yet).**
-  - Rows are sorted by tier: sorted position `p` holds token `argsort(inv_perm)[p]`, i.e. `inv_perm[token] = p`.
-    Positions 0..32,767 are t1, 32,768..98,303 are t2 and 98,304..199,999 are t3. `inv_perm` reaches 200,057, so the 58
-    `t0_w` rows are presumably positions 200,000 and up (not verified).
-  - The nf levels are rotated by the `head` r51 space.
-  - t1 is nf4 g128. On the Mac it is in 32×32 tiles, the same as the attention projections, with cosine 0.994–0.995
-    against the reference. In the server `vocab_v51` blob it is row-major at byte 50,000 (an exact byte match with the
-    untiled Mac data), with untiled scales at 37,798,736.
-  - t2 is nf3 g128. On the server it is a row-major, LSB-first 3-bit stream (864 B a row), at 38,978,384 with scales at
-    95,601,488, and decodes at cosine 0.98. The Mac t2 tile layout is **not** a plain 3-bit stream or a 2+1-bit plane
-    split per 32×32 tile or tile pair. The bit-to-element correlation shows bytes 12–15 of each 16-byte group carry one
-    tile row's 32 high bits, but the low-bit order is not pinned. The server layout is enough to decode it.
-  - `t3_al` is byte-identical in both containers (at 156,537,680 in the server blob).
-- Not decoded yet: the embed q3 tier and the tier routing (`tier_of_tok`/`row_of_tok`), the trellis tails (embed
-  `tail_p` rate 7, head t3 rate 8; these now use the fitted hash), and `t0_w`.
+- **Embedding** (Mac container): `tier_of_tok`/`row_of_tok` route each token.
+  - Tier 0: `q4_q`/`q4_sc`, nf4 g128, **row-major** (even column in the low nibble). Cosine 0.9955.
+  - Tier 1: `q3_q`/`q3_sc`, nf3 g128, row-major LSB-first 3-bit stream. Cosine 0.983–0.984.
+  - Tier 2: trellis tail `tail_p` `[rows][4][126]`, rate 7, `vocab_lut_i8`, per-row `tail_al`, decoded with the **same fitted
+    hash** as the experts. Cosine 0.940–0.942.
+  - Tier 3: `t0_w`, 58 f32 rows (tokens 200,000+), **unrotated**. Cosine 1.0.
+  - Tiers 0–2 are stored rotated as rows, `e' = T·e`, so they are read through the inverse transform (`ApplyR51Inverse`,
+    `e = Tᵀe'`). The `Tᵀ` arm agrees at 0.995; the forward and plain arms are at about 0.
+- **LM head**: sorted position `p = inv_perm[token]`.
+  - t1 is positions 0..32,767 (nf4 g128), t2 is 32,768..98,303 (nf3 g128), and t3 is 98,304..199,999 (trellis rate 8,
+    `t3_al`). All three are read row-major from the server `head/vocab_v51` blob.
+  - The 58 f16 `head.t0_w` rows (positions 200,000+) are unrotated and are dotted with the unrotated hidden state.
+  - Per-row cosine: t1 0.994, t2 0.98, t3 0.91–0.92. The aggregate logit cosine of t3 is 0.879.
+  - The server blob layout is: 2-bit tier codes for 200,000 tokens (50,000 B), then t1 q, t1 sc, t2 q, t2 sc, t3, `t3_al`,
+    and finally the t0 rows as f16. The sum matches the blob size exactly for both embed and head.
+  - The Mac t3 payload is interleaved (as is the Mac MoE payload) and is not used.
+
+## CPU forward on the Inkling 2 host, and the runtime gate
+
+- `Inkling2TransformerModel.ApplyNeutrino2(mac, srv, groups)` re-points weight groups of the loaded Inkling-2-Mini NVFP4
+  GGUF model at the containers, read in place:
+  - `Experts`: trellis, server container, with `alpha` and the fitted hash.
+  - `Attention`: nf with r51 on the activation, plus EoRA.
+  - `Side`: Mac f32/f16 views. A tensor map was validated against the GGUF: 474 tensors, all at cosine ≥ 0.999 except as
+    noted. The global layers' `sconv.static_weight` is **time-reversed and transposed** relative to the GGUF's `k_conv`/
+    `v_conv`; `relative_position_bias.proj` is transposed.
+  - `Vocab`: the tiers above.
+- **Oracle**: the fermion runtime (`fermion-research` 0.3.30, `GpuNativeEngine`) on the RTX 3060, used as a black box through
+  its Python API (`scripts/neutrino2/n2_kld.py`).
+  - Settings: `kv_mode="fp16"` (it reports "BF16 (GPU)"), no block-skip, no speculative draft, one token per `step_token`
+    call.
+  - Logits are deterministic (two runs are bit-identical), all 200,058 are finite, and the argmax equals the engine's token.
+  - It writes llama.cpp `--kl-divergence-base` files over the token ids of the existing Inkling 2 oracles:
+    `fermion-passage-c256.kld` (2 × 256) and `fermion-wikitext-c1280.kld`. `n2_greedy.py` writes `fermion-greedy.json`.
+    The files live in `~/.dotllm/test-cache/token-oracles/neutrino2/` and are never committed.
+- **Baseline: the two published models differ.** KL(fermion ‖ llama.cpp Inkling-2-Mini NVFP4) is 0.213 on the passage
+  (top-1 86.6%) and 0.102 on wikitext c1280 (top-1 92.8%). Neutrino-2 is a QAD re-train, not a lossless re-encoding.
+- **Arms** (`Neutrino2Inkling2KlTests`, passage, mean KL against the runtime; lower is better):
+
+  | arm | positions | vs fermion | vs NVFP4 llama.cpp |
+  |---|---|---|---|
+  | Vocab | 254 | 0.221 | 0.034 |
+  | Vocab+Side | 254 | 0.226 | 0.042 |
+  | Vocab+Attention | 254 | 0.327 | 0.108 |
+  | Vocab (chunk 0) | 127 | 0.256 | |
+  | +q,k,v / +og / +rel / +o (chunk 0) | 127 | 0.273 / 0.268 / 0.252 / 0.295 | |
+  | Vocab (chunk 0) | 32 | 0.295 | 0.016 |
+  | Vocab+Experts (chunk 0) | 32 | **0.208** | 0.346 |
+  | Vocab+Experts, alpha × 0.8 / × 1.25 | 32 | 0.243 / 1.557 | |
+  | All | 32 | 0.392 | 0.580 |
+
+  - Swapping in the **experts moves the model toward the runtime**: 0.295 → 0.208 against the runtime, while it moves
+    away from NVFP4 (0.016 → 0.346). So the trellis decode is largely right.
+  - `alpha` × 1 is near the optimum, so no global constant is missing.
+  - The nf **attention moves it away** from the runtime (0.221 → 0.327), mostly through `o` and `q/k/v`. EoRA is not the
+    cause: off gives 0.384, rotated 0.376 and unrotated 0.380 at n = 32.
+  - **Gate: FAIL.** 0.392 against 0.0389. The attention gap and the per-state accuracy of the fitted hash are the open
+    items.
+  - Refitting the hash from logits alone is expensive (65,536 entries), so the next step is a finer attention probe
+    (per-layer swaps, nf constant variants).
+- **Pre-existing crash (not this branch):** the plain NVFP4 GGUF path crashes with an `AccessViolationException` in
+  `MatMul.ComputeRowsQ8_0MultiVnni_8Rows`, from the Q8_0 LM head (it also crashes with `DOTLLM_CPU_Q8_ROWS8=0`, in
+  another kernel). `Inkling2RealModelTests.Nvfp4_MatchesLlamaCppCpu_KlAndGreedy` crashes the same way. Every arm that
+  keeps the GGUF head crashes, which is why every arm above includes `Vocab`.
 
 ## Tests and oracles
 
@@ -249,4 +287,7 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
 | `Neutrino2CodecTests` | dense Kronecker matrix for r51; independent tile packers for the nf layouts; a shift register for trellis states; hand values for q8_g64 and the codebook expansion |
 | `Neutrino2RealFileTests` | real files: r51+nf against the pre-QAD reference (cosine ≥ 0.98 and LS scale 0.97–1.02 on L00 q and o, with a Qᵀ substitution arm that must fall below 0.5); server SHA-256; Mac tiled nf equals server row-major nf (4- and 5-bit); expanded LUT equals `cb128k`; q8_g64 against Mac f16. Resolved via `TestFixtureResolver` (`DOTLLM_NEUTRINO2_MAC` / `DOTLLM_NEUTRINO2_SERVER`); skipped when absent |
 | `Neutrino2TrellisDecodeTests` | in-register codeword vs the expanded codebook (all 16,384); `DotTrellisBlock` vs decode; committed-table SHA-256 pin, range and surjectivity |
+| `Neutrino2VocabCodecTests` | inverse r51 undoes r51 (with a forward-vs-inverse arm); 3-bit server nf is an LSB-first stream |
+| `Neutrino2VocabRealFileTests` | embed tiers (cosine ≥ 0.99 / 0.98 / 0.92 / 0.9999) and head tiers (logit cosine ≥ 0.99 / 0.97 / 0.85 / 0.99) vs the Q8_0 reference |
+| `Neutrino2Inkling2KlTests` | diagnostic KL arms (`DOTLLM_N2_GROUPS`) against the fermion and llama.cpp oracles; reports, does not gate yet |
 | `Neutrino2TrellisRealFileTests` | held-out layers 5 and 11, addressed through production `ExpertTrellis`: decoded experts vs rotated NVFP4 reference (cosine ≥ 0.74/0.76 at r4, ≥ 0.88 at r7); a perturbed table (`h ^ 1`) must lose ≥ 0.25 cosine; per-row `alpha` must correlate ≥ 0.75 with the reference row scale |
