@@ -222,6 +222,19 @@ public sealed class Neutrino2RealFileTests
 /// </summary>
 public sealed class Neutrino2TrellisRealFileTests
 {
+    [SkippableFact]
+    public void TrellisCodebookNorm_PinnedForBothLuts()
+    {
+        var m = TestFixtureResolver.ResolveFile("DOTLLM_NEUTRINO2_MAC", "FermionResearch", "Neutrino-2", "neutrino-2-mac.weights");
+        var s = TestFixtureResolver.ResolveFile("DOTLLM_NEUTRINO2_SERVER", "FermionResearch", "Neutrino-2", "neutrino-2-server.weights");
+        Skip.IfNot(m.Found && s.Found, "Neutrino-2 containers not found");
+        using var mac = Neutrino2Weights.Open(m.Path!);
+        using var srv = Neutrino2Weights.Open(s.Path!);
+        // The values the fermion-runtime KL sweep was run against (#2498): experts 0.8648, vocabulary tail 0.8857.
+        Assert.Equal(0.8648, Neutrino2Codecs.TrellisCodebookNorm(MemoryMarshal.Cast<byte, sbyte>(srv.Bytes(srv["lut/exp_lut_i8"]))), 3);
+        Assert.Equal(0.8857, Neutrino2Codecs.TrellisCodebookNorm(MemoryMarshal.Cast<byte, sbyte>(mac.Bytes(mac["vocab_lut_i8"]))), 3);
+    }
+
     [SkippableTheory]
     [InlineData(5, "gu", 7, 0.74)]   // rate 4
     [InlineData(5, "dn", 7, 0.76)]   // rate 4

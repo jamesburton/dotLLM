@@ -213,6 +213,17 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
   L11 gu). The ratio is 0.64–0.70, which matches the shrinkage above. So the decode is `w = alpha[row] · codeword`.
   Whether a global constant is missing can only be settled by the KL gate. (The quarantined scale comment was not
   consulted; see Provenance.)
+- **The codebook is unit-RMS (settled by the runtime KL gate).** The decode is
+  `w = alpha[row] · cb[h(state)] · 32 / rms(lut)` (`Neutrino2Codecs.TrellisCodebookNorm`). Over the whole int8 LUT, `rms/32` is
+  1.1564 for `exp_lut_i8` and 1.1290 for `vocab_lut_i8`, so the factors are 0.8648 and 0.8857.
+  - Evidence: a global expert-scale sweep against the runtime (n = 64) gives KL 0.435 / 0.233 / 0.116 / 0.061 / 0.086 at
+    × 1.0 / 0.95 / 0.90 / 0.85 / 0.80. The minimum, about 0.84, lies between the LUT-RMS factor (0.865) and the RMS of the
+    codewords the fitted hash actually selects (0.82).
+  - The same factor applied to the vocabulary tail (`tail_al`, `t3_al`) helps too: 0.061 → 0.053 at experts × 0.85.
+  - Splits at × 0.85 (n = 64): gu only 0.105, dn only 0.267, rate 4 only 0.327, rates 5–8 only 0.120. So the factor is
+    not tied to one kind or one rate.
+  - The principled constant is within noise of the empirical optimum: 0.060 against 0.052 at experts × 0.84. dotLLM uses the
+    principled constant, not a fitted one.
 - Decoders: `TrellisCodeword` derives a codeword from `lut_i8` in registers; `DotTrellisBlock` reads a block in place;
   `DecodeTrellisBlock` is the reference decoder.
 
@@ -285,7 +296,8 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
       near-tied experts. Sourcing Side from the server is the next check.
     - The config matches the GGUF metadata field by field (log-scale floor 8192 / alpha 0.1, clips, softcaps, SITU betas,
       loop 6–18 × 3, eps), so the config is ruled out.
-  - **Gate: FAIL.** 0.371 (server q8 side, current default; 0.361 with Mac side) against 0.0389.
+  - **Gate (before the codebook fix): FAIL.** 0.371 (server q8 side; 0.361 with Mac side) against 0.0389. After the fix:
+    0.0486, see below.
   - Next steps: server-sourced side tensors, per-layer attention swaps and nf constant refits (allowed against the runtime;
     nf4 and nf5 separately), then per-state hash refinement.
 - **Bisection (coordinator steps 1 and 2).** Short probes: chunk 0, scored positions 128–191 (**n = 64**). This window is
@@ -347,6 +359,24 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
       weight set, as the host does.
   - **Status:** still above 0.1 after steps 1 and 2, with no clear culprit. Per the coordinator, the nf/hash refits (step 3)
       wait for an expert second opinion.
+- **After the second opinion (unit-RMS codebook).**
+  - **PPL** (oracle-free, passage, n = 254): NVFP4 GGUF 4.48, runtime 5.12, our full decode **6.35 before** the fix. That
+    was well above the runtime, which pointed to a systematic decode error, not independent noise.
+  - Free offline check: the attention per-128-column-block cosine against the rotated reference is tight and unimodal
+    (0.983–0.993 over L0 q, L8 q/o, L20 o, L5 v). There is no second cluster, so no near-miss in the signs or in Q.
+  - **Hash tables** at the old scale (n = 64): committed 0.435, v1 0.512, v2 0.387. At experts × 0.85 the difference largely
+    disappears: committed 0.061, v2 0.066. The table choice mostly acted through its codeword RMS.
+  - **Fix: the codebook is unit-RMS** (see the trellis section). The full decode at n = 254 now scores
+    **KL 0.0486** against the runtime (max 0.63, top-1 92.5%), with **PPL 5.32** (runtime 5.12). Against NVFP4 it scores
+    0.214, the same distance as the runtime itself (0.213). The gate is 0.0389.
+  - **Greedy** (`Greedy_ReportsAgreement_AgainstFermion`, teacher-forced over the runtime's 8 × 48 tokens): top-1
+    **370/384 (96.4%)**, and **293/293 (100%)** where the runtime's own top-1/top-2 margin is ≥ 1. Identical greedy prefixes:
+    capital 30, code 48, numbers 44, history 13, science 48, list 3, math 31, cjk 0 (of 48). The NVFP4 GGUF scores 355/384
+    (92.4%) and 288/293. cjk diverges at token 0 for both, so a prompt-side difference there is likely.
+  - **Host-knob sweep** (NVFP4 GGUF on the host, n = 254; None = 0.203): 2 loop passes 0.613, top-k 6 0.266, **top-k 10
+    0.189**, no routing normalisation 1.005, no softcaps 3.467. Only top-k 10 dips below 0.20, by 0.014; more experts also
+    lowers our own PPL (4.32), so it is not evidence that the runtime routes differently.
+  - NFINAL
 - An `AccessViolationException` on the plain GGUF head during this work was **this branch's own regression**, now fixed:
   the external-linear refactor passed the padded GGUF `Out` (201,024) as the head's row count.
   `Inkling2RealModelTests.Nvfp4_MatchesLlamaCppCpu_KlAndGreedy` passes again (KL 0.0041, top-1 97.6%).

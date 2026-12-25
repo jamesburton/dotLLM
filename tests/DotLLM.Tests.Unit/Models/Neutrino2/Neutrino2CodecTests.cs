@@ -282,6 +282,20 @@ public sealed class Neutrino2CodecTests
 
 public sealed class Neutrino2TrellisDecodeTests
 {
+    [Fact]
+    public void TrellisCodebookNorm_MakesTheCodebookUnitRms()
+    {
+        // ±32 everywhere is already unit RMS after /32; a mixed LUT must come out at exactly 1 after scaling.
+        var flat = new sbyte[4096];
+        for (int i = 0; i < flat.Length; i++) flat[i] = (sbyte)(i % 2 == 0 ? 32 : -32);
+        Assert.Equal(1f, Neutrino2Codecs.TrellisCodebookNorm(flat), 6);
+        var lut = RandomLut(7);
+        float k = Neutrino2Codecs.TrellisCodebookNorm(lut);
+        double ss = 0;
+        foreach (sbyte v in lut) ss += Math.Pow(v / 32.0 * k, 2);
+        Assert.Equal(1.0, Math.Sqrt(ss / lut.Length), 5);
+    }
+
     private static sbyte[] RandomLut(int seed)
     {
         var rng = new Random(seed);
