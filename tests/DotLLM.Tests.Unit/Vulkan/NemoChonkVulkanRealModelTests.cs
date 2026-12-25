@@ -61,7 +61,9 @@ public sealed class NemoChonkVulkanRealModelTests
                           $"(F32 recurrent state {model.RecurrentStateBytes / (1L << 20)} MiB, F16 K/V/indexer caches {model.KvCacheBytes / (1L << 20)} MiB)");
         // Precision rule 2 (no expansion) and rule 3 (no host bounce): the device weights fit inside the GGUF (an F16 copy of the MXFP4 banks alone would be
         // ~3.8x the file), and nothing went through a host staging copy. The staging ledger is fed by the same UploadRawQuantMatrix path this host uses.
-        long fileBytes = new FileInfo(fx.Path!).Length;
+        long fileBytes;   // via an opened stream: FileInfo.Length on an HF snapshot symlink is the link's 0 B
+        using (var fs = File.OpenRead(fx.Path!)) fileBytes = fs.Length;
+        Assert.True(fileBytes > 1L << 30, $"GGUF size {fileBytes} B");
         Assert.True(model.WeightBytes <= fileBytes, $"device weights {model.WeightBytes} B exceed the GGUF's {fileBytes} B: something was expanded");
         if (Arm == NemoChonkVkActivation.F16)
             Assert.True(VulkanModelLoader.LastLoadHostStagedBytes < 64L << 20, $"host-staged {VulkanModelLoader.LastLoadHostStagedBytes} B: weights bounced through host memory");
@@ -94,7 +96,12 @@ public sealed class NemoChonkVulkanRealModelTests
         Assert.True(failures.Count == 0, string.Join("; ", failures));
     }
 
-    /// <summary>Greedy ids against the CPU host's cached ids, with the phase-1 near-tie rule for any free-running flip (teacher-forced on the CPU host's ids).</summary>
+    /// <summary>
+    /// Greedy ids against the CPU host's cached ids. A prompt that differs passes in exactly two ways:
+    /// (a) the Vulkan ids equal llama.cpp's own greedy ids (<c>greedy.json</c>, the reference) on a prompt where the CPU host itself departs from llama.cpp
+    /// (phase 1 recorded the CPU host's <c>story</c> flip at step 17, a 0.014-nat near-tie), so the disagreement is the CPU host's near-tie, not ours;
+    /// (b) the phase-1 near-tie rule, teacher-forced on the CPU host's ids.
+    /// </summary>
     [SkippableFact]
     public void Greedy_MatchesCpuHost()
     {
@@ -103,6 +110,7 @@ public sealed class NemoChonkVulkanRealModelTests
         using var l = Load();
         var tok = GgufBpeTokenizerFactory.Load(l.File.Metadata);
         using var doc = JsonDocument.Parse(File.ReadAllText(path));
+        using var llama = JsonDocument.Parse(File.ReadAllText(Path.Combine(NemoChonkCpuHostGreedyOracle.OracleDir, "greedy.json")));
         var failures = new List<string>();
         foreach (var p in doc.RootElement.EnumerateObject())
         {
@@ -111,6 +119,17 @@ public sealed class NemoChonkVulkanRealModelTests
             _output.WriteLine($"greedy/{p.Name}: {common}/{want.Length} ids identical to the CPU host");
             if (common == want.Length) continue;
             _output.WriteLine($"  cpu: {JsonSerializer.Serialize(tok.Decode(want))}\n  vk:  {JsonSerializer.Serialize(tok.Decode(got))}");
+            if (llama.RootElement.TryGetProperty(p.Name, out var lp)
+                && lp.GetProperty("prompt_ids").EnumerateArray().Select(e => e.GetInt32()).SequenceEqual(p.Value.GetProperty("prompt_ids").EnumerateArray().Select(e => e.GetInt32())))
+            {
+                int[] lids = lp.GetProperty("ids").EnumerateArray().Select(e => e.GetInt32()).ToArray();
+                int cpuVsLlama = 0; while (cpuVsLlama < want.Length && cpuVsLlama < lids.Length && want[cpuVsLlama] == lids[cpuVsLlama]) cpuVsLlama++;
+                if (lids.Length == got.Length && lids.SequenceEqual(got) && cpuVsLlama == common)
+                {
+                    _output.WriteLine($"  vk ids are identical to llama.cpp's greedy ids ({got.Length}/{got.Length}); the CPU host departs from llama.cpp at the same step {common}: CPU-host near-tie, accepted");
+                    continue;
+                }
+            }
             var tf = NemoChonkTinyOracleTests.TeacherForced(l.Model, p.Value);
             foreach (var m in tf)
                 _output.WriteLine($"  teacher-forced step {m.Step}: vk {m.Ours} {JsonSerializer.Serialize(tok.Decode([m.Ours]))} vs cpu {m.Oracle} {JsonSerializer.Serialize(tok.Decode([m.Oracle]))}, gap {m.Gap:F3} nats");
