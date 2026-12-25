@@ -77,8 +77,9 @@ public sealed class NemoChonkVulkanGroupedTests
         return r;
     }
 
-    // Same F16-arm gates as the per-row path on the main parity file (#2493): max 5e-2 / mean 2e-3 against the CPU host.
-    private const double CpuMaxGate = 5e-2, CpuMeanGate = 2e-3;
+    // Against the CPU host: the main parity file's F16 mean gate (2e-3). The max gate is wider than that file's 5e-2 because on THIS file the per-row
+    // kernels themselves measure max 6.1e-2 / mean 1.75e-3 (F16 activations at the fixture's large expert widths); grouped measured 6.2e-2 / 1.72e-3.
+    private const double CpuMaxGate = 1e-1, CpuMeanGate = 2e-3;
 
     [SkippableTheory]
     [InlineData(64)]
@@ -129,29 +130,50 @@ public sealed class NemoChonkVulkanGroupedTests
         Assert.True(s.MeanKl < GroupedVsPerRowMeanGate, $"chunked grouped prefill diverges: mean KL {s.MeanKl:E3}");
     }
 
+    /// <summary>Relative RMS difference of two traces.</summary>
+    private static double RelRms(float[] a, float[] r)
+    {
+        double num = 0, den = 0;
+        for (int i = 0; i < r.Length; i++) { double d = a[i] - r[i]; num += d * d; den += (double)r[i] * r[i]; }
+        return Math.Sqrt(num / Math.Max(den, 1e-30));
+    }
+
+    /// <summary>The routed latent (routing-weighted expert sum) of the first MoE layer: its inputs are identical on both paths, so it isolates the experts.</summary>
+    private static float[] RoutedLatent(Fixture f, bool grouped)
+    {
+        float[]? got = null;
+        f.Vk.Trace = (name, data, rows, cols) => { if (name == "moe_routed_lat-2") got = data; };
+        try { Vk(f, grouped); } finally { f.Vk.Trace = null; }
+        return got ?? throw new InvalidOperationException("moe_routed_lat-2 not traced");
+    }
+
+    // Grouped vs per-row routed latent, same F16 arm: the two differ by F32 reduction order and the grouped path's F16 rounding of each slot's down row
+    // before the weighted sum (per-row rounds the sum once). Measured clean 3.3e-4; mutants 6.8e-2 (slot shift) .. 5.9 (scale off by one).
+    private const double RoutedRelRmsGate = 2e-3;
+
     /// <summary>
-    /// Each mutant breaks one piece of the grouped path and must move the output well past the clean grouped-vs-per-row gap (the mutants act only in the
-    /// grouped kernels when the path is forced on; the per-row reference is taken clean).
+    /// The routed latent of the grouped path matches the per-row kernels, and each mutant (one broken piece of the grouped path, acting only in the grouped
+    /// kernels) moves it far past that gap. Judged at the op, not the logits: on this file the shared expert dominates the logits, so a wrong combine
+    /// moves the logits KL only ~5e-3, near the F16 arm's own noise.
     /// </summary>
     [SkippableTheory]
+    [InlineData(null)]
     [InlineData(nameof(NemoChonkVkMutant.GroupedDropLastTile))]
     [InlineData(nameof(NemoChonkVkMutant.GroupedCombineUnweighted))]
     [InlineData(nameof(NemoChonkVkMutant.GroupedCombineSlotShift))]
     [InlineData(nameof(NemoChonkVkMutant.NoReluClamp))]
     [InlineData(nameof(NemoChonkVkMutant.Mxfp4NibbleSwap))]
     [InlineData(nameof(NemoChonkVkMutant.Mxfp4ScaleOffByOne))]
-    public void Grouped_Mutant_IsCaught(string mutantName)
+    public void Grouped_RoutedLatent_MatchesPerRow_AndMutantIsCaught(string? mutantName)
     {
-        var mutant = Enum.Parse<NemoChonkVkMutant>(mutantName);
         using var f = Open(64);
-        var perRow = Vk(f, grouped: false);
-        var clean = Vk(f, grouped: true);
-        f.Vk.Mutant = mutant;
-        var mut = Vk(f, grouped: true);
+        var perRow = RoutedLatent(f, grouped: false);
+        if (mutantName is not null) f.Vk.Mutant = Enum.Parse<NemoChonkVkMutant>(mutantName);
+        var g = RoutedLatent(f, grouped: true);
         f.Vk.Mutant = NemoChonkVkMutant.None;
-        var c = Compare(perRow, clean, f.Ids.Length, f.Vocab);
-        var m = Compare(perRow, mut, f.Ids.Length, f.Vocab);
-        _output.WriteLine($"{mutant}: mean KL vs per-row {m.MeanKl:E3} (max {m.MaxKl:E3}, flips {m.Top1Flips}); clean {c.MeanKl:E3}");
-        Assert.True(m.MeanKl > 10 * GroupedVsPerRowMeanGate, $"{mutant} survived: mean KL {m.MeanKl:E3}");
+        double e = RelRms(g, perRow);
+        _output.WriteLine($"{mutantName ?? "clean"}: routed latent rel RMS vs per-row {e:E3}");
+        if (mutantName is null) Assert.True(e < RoutedRelRmsGate, $"grouped routed latent: rel RMS {e:E3} >= {RoutedRelRmsGate}");
+        else Assert.True(e > 10 * RoutedRelRmsGate, $"{mutantName} survived: rel RMS {e:E3}");
     }
 }

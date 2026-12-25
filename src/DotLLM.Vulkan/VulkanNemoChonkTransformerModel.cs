@@ -782,6 +782,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             RecordGroupedExperts(l, T, ffe);
         else
             RecordPerRowExperts(l, wt, spec, ffe, T);
+        TraceBuf($"moe_routed_lat-{l.Index}", _rlat, T, _lat);   // Vulkan-only site: the routing-weighted expert sum, before the routed norm (#2501)
         var latIn = _rlat;
         if (Mutant != NemoChonkVkMutant.NoRoutedNorm)
         {
