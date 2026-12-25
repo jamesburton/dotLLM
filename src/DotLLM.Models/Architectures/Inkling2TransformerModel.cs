@@ -116,7 +116,8 @@ internal delegate void Inkling2TraceSink(string name, ReadOnlySpan<float> data, 
 /// </remarks>
 public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInputModel
 {
-    private readonly record struct MatRef(nint Ptr, QuantizationType Qt, int In, int Out);
+    /// <summary>A projection: a GGUF matrix read in place, or (Neutrino-2, #2498) an external in-place decoder in <paramref name="Ext"/>.</summary>
+    private readonly record struct MatRef(nint Ptr, QuantizationType Qt, int In, int Out, DotLLM.Models.Neutrino2.IExternalLinear? Ext = null);
 
     private readonly record struct F32Ref(nint Ptr, int Count)
     {
@@ -144,13 +145,14 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         public required long GateUpExpertBytes, DownExpertBytes;
         public F32Ref GateUpScale, DownScale;
         public LoopWeights? Loop;
+        public DotLLM.Models.Neutrino2.Neutrino2Experts? N2Experts;   // #2498: experts from Neutrino-2 instead of GateUp/Down
     }
 
     private readonly GgufFile? _gguf;
     private readonly Layer[] _layers;
     private readonly nint _tokenEmbed;
-    private readonly MatRef _output;
-    private readonly F32Ref _tokEmbNorm, _outputNorm, _outputResQuery;
+    private MatRef _output;
+    private F32Ref _tokEmbNorm, _outputNorm, _outputResQuery;
     private readonly Inkling2Config _c;
     private readonly Inkling2Options _options;
     private readonly int _hidden, _vocab, _heads, _kvHeads, _headDim, _nPhys, _kvW, _qW;
@@ -382,7 +384,16 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         if (y.Length < (long)n * w.Out) throw new ArgumentException("output too small.", nameof(y));
         fixed (float* xp = x)
         fixed (float* yp = y)
-            Gemm(w.Ptr, w.Qt, xp, yp, w.Out, w.In, n, _pool);
+        {
+            if (w.Ext is { } ext) ext.Gemm(xp, yp, n);
+            else Gemm(w.Ptr, w.Qt, xp, yp, w.Out, w.In, n, _pool);
+        }
+    }
+
+    private void GemmRef(MatRef w, float* x, float* y, int n)
+    {
+        if (w.Ext is { } ext) ext.Gemm(x, y, n);
+        else Gemm(w.Ptr, w.Qt, x, y, w.Out, w.In, n, _pool);
     }
 
     /// <summary><c>c[t, i] = dot(W[i, :], b[t, :])</c>; every weight type is read in place (no expansion): quantized and BF16 weights through their GEMMs.</summary>
@@ -699,7 +710,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         var logits = new Span<float>((void*)result.DataPointer, rows * _vocab);
         fixed (float* xp = &mixed[firstRow * H])
         fixed (float* yp = logits)
-            Gemm(_output.Ptr, _output.Qt, xp, yp, _vocab, H, rows, _pool);
+            GemmRef(_output, xp, yp, rows);
         // LM-head LoRA (#2334): the final normed rows, added to the raw logits BEFORE the final logit soft-cap.
         if (sc.Adapter is { } headAdapter)
             fixed (float* hp = &mixed[firstRow * H]) fixed (float* lp = logits)
@@ -1095,7 +1106,8 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             bool hasDownDelta = false;
             fixed (float* xp = xin) fixed (float* gp = gu) fixed (float* ap = act) fixed (float* yp = yo)
             {
-                Gemm(lw.GateUp + (nint)(e * lw.GateUpExpertBytes), lw.GateUpQt, xp, gp, 2 * ff, H, n, _pool);
+                if (lw.N2Experts is { } n2e) n2e.GateUp(e, xp, gp, n);
+                else Gemm(lw.GateUp + (nint)(e * lw.GateUpExpertBytes), lw.GateUpQt, xp, gp, 2 * ff, H, n, _pool);
                 if (ad is not null && deltaBeforeScale) AddGateUpDelta(sc, slot, ip, siteNames.Gate[e], siteNames.Up[e], xin, gu, halfDelta, n, H, ff, swap);
                 if (!guScale.IsEmpty) TensorPrimitives.Multiply(gu.Slice(0, n * 2 * ff), guScale.Span[e], gu.Slice(0, n * 2 * ff));
                 if (ad is not null && !deltaBeforeScale) AddGateUpDelta(sc, slot, ip, siteNames.Gate[e], siteNames.Up[e], xin, gu, halfDelta, n, H, ff, swap);
@@ -1106,7 +1118,8 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
                     for (int j = 0; j < ff; j++) a[j] = Inkling2Ops.Situ(row[j], row[ff + j], beta, lb);
                 }
                 RoundInner(act.Slice(0, n * ff));
-                Gemm(lw.Down + (nint)(e * lw.DownExpertBytes), lw.DownQt, ap, yp, H, ff, n, _pool);
+                if (lw.N2Experts is { } n2d) n2d.Down(e, ap, yp, n);
+                else Gemm(lw.Down + (nint)(e * lw.DownExpertBytes), lw.DownQt, ap, yp, H, ff, n, _pool);
                 if (!dnScale.IsEmpty) TensorPrimitives.Multiply(yo.Slice(0, n * H), dnScale.Span[e], yo.Slice(0, n * H));
                 if (ad is not null)
                 {
