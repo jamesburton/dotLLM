@@ -183,3 +183,83 @@ public sealed class Neutrino2RealFileTests
         Assert.True(Math.Abs(cosBad) < 0.5, $"Qᵀ substitution still agrees: cosine {cosBad:F4}");
     }
 }
+
+/// <summary>
+/// Held-out validation of the fitted trellis hash (#2498): layers 5 and 11 were excluded from the fit. Decoded expert rows must
+/// track the rotated Inkling-2-Mini NVFP4 reference (cosine at or above the fit's measured held-out quality, minus a margin), the
+/// per-row <c>alpha</c> must track the reference row scale, and a perturbed table (every index moved to its neighbouring lut row)
+/// must not.
+/// </summary>
+public sealed class Neutrino2TrellisRealFileTests
+{
+    [SkippableTheory]
+    [InlineData(5, "gu", 7, 0.74)]   // rate 4
+    [InlineData(5, "dn", 7, 0.76)]   // rate 4
+    [InlineData(11, "gu", 64, 0.88)] // rate 7
+    public unsafe void FittedHash_TracksRotatedReference_OnHeldOutLayers(int layer, string kind, int expert, double minCos)
+    {
+        var s = TestFixtureResolver.ResolveFile("DOTLLM_NEUTRINO2_SERVER", "FermionResearch", "Neutrino-2", "neutrino-2-server.weights");
+        var m = TestFixtureResolver.ResolveFile("DOTLLM_NEUTRINO2_MAC", "FermionResearch", "Neutrino-2", "neutrino-2-mac.weights");
+        var r = TestFixtureResolver.ResolveFile("DOTLLM_INKLING2_NVFP4_GGUF", "ggml-org", "Inkling-2-Mini-GGUF", "Inkling-2-Mini-NVFP4.gguf");
+        Skip.IfNot(s.Found, s.SkipMessage("FermionResearch/Neutrino-2 neutrino-2-server.weights (4.8 GB)"));
+        Skip.IfNot(m.Found, m.SkipMessage("FermionResearch/Neutrino-2 neutrino-2-mac.weights (4.8 GB)"));
+        Skip.IfNot(r.Found, r.SkipMessage("ggml-org/Inkling-2-Mini-GGUF Inkling-2-Mini-NVFP4.gguf (17.6 GB)"));
+        using var srv = Neutrino2Weights.Open(s.Path!);
+        using var mac = Neutrino2Weights.Open(m.Path!);
+        using var g = GgufFile.Open(r.Path!);
+
+        string L = $"L{layer:00}";
+        int n = 2304, k = kind == "gu" ? 2304 : 1152, blocksPerRow = k / Neutrino2Codecs.TrellisBlockWeights;
+        var rates = MemoryMarshal.Cast<byte, sbyte>(srv.Bytes(srv[$"{L}/{kind}::rates"]));
+        int rate = rates[expert], rank = 0;
+        for (int e = 0; e < expert; e++) if (rates[e] == rate) rank++;
+        int bb = Neutrino2Codecs.TrellisBlockBytes(rate);
+        var pay = srv.Bytes(srv[$"{L}/{kind}::p_r{rate}"]).Slice(rank * n * blocksPerRow * bb, n * blocksPerRow * bb);
+        var alpha = srv.Bytes(srv[$"{L}/{kind}::alpha"]);
+        var lut = MemoryMarshal.Cast<byte, sbyte>(srv.Bytes(srv["lut/exp_lut_i8"]));
+        float[] sg = MemoryMarshal.Cast<byte, float>(mac.Bytes(mac[$"{L}.sg.{kind}"])).ToArray();
+        float[] q = MemoryMarshal.Cast<byte, float>(mac.Bytes(mac[$"{L}.Q.{kind}"])).ToArray();
+        int kq = (int)Math.Round(Math.Sqrt(q.Length));
+
+        var hash = Neutrino2TrellisHash.Map;
+        var bad = new ushort[hash.Length];
+        for (int i = 0; i < bad.Length; i++) bad[i] = (ushort)(hash[i] ^ 1);
+
+        string gname = kind == "gu" ? $"blk.{layer}.ffn_gate_up_exps.weight" : $"blk.{layer}.ffn_down_exps.weight";
+        nint expBase = g.TensorDataPointer(gname) + (nint)((long)expert * n * k / 64 * 36);
+        float[] w = new float[k], d = new float[k], db = new float[k];
+        double wd = 0, ww = 0, dd = 0, wb = 0, bbs = 0;
+        var betas = new List<double>(); var alphas = new List<double>();
+        for (int row = 0; row < n; row += n / 64)
+        {
+            DotLLM.Cpu.Kernels.Dequantize.DequantizeNvfp4(expBase + (nint)((long)row * k / 64 * 36), k, w);
+            Neutrino2Codecs.ApplyR51(w, sg, q, kq);
+            float a = Neutrino2Codecs.F16(alpha, expert * n + row);
+            for (int b = 0; b < blocksPerRow; b++)
+            {
+                var blk = pay.Slice((row * blocksPerRow + b) * bb, bb);
+                Neutrino2Codecs.DecodeTrellisBlock(blk, rate, lut, hash, a, d.AsSpan(b * 576, 576));
+                Neutrino2Codecs.DecodeTrellisBlock(blk, rate, lut, bad, a, db.AsSpan(b * 576, 576));
+            }
+            double rwd = 0, rdd = 0;
+            for (int c = 0; c < k; c++)
+            {
+                wd += w[c] * d[c]; ww += w[c] * w[c]; dd += d[c] * d[c]; wb += w[c] * db[c]; bbs += db[c] * db[c];
+                rwd += w[c] * d[c] / a; rdd += d[c] / a * (d[c] / a);
+            }
+            betas.Add(rwd / rdd); alphas.Add(a);
+        }
+        double cos = wd / Math.Sqrt(ww * dd), cosBad = wb / Math.Sqrt(ww * bbs);
+        double corr = Correlation(betas, alphas);
+        Assert.True(cos >= minCos, $"held-out cosine {cos:F4} < {minCos} (rate {rate})");
+        Assert.True(cosBad < cos - 0.25, $"perturbed table still agrees: {cosBad:F4} vs {cos:F4}");
+        Assert.True(corr >= 0.75, $"alpha does not track the reference row scale: corr {corr:F3}");
+    }
+
+    private static double Correlation(List<double> x, List<double> y)
+    {
+        double mx = x.Average(), my = y.Average(), sxy = 0, sxx = 0, syy = 0;
+        for (int i = 0; i < x.Count; i++) { sxy += (x[i] - mx) * (y[i] - my); sxx += (x[i] - mx) * (x[i] - mx); syy += (y[i] - my) * (y[i] - my); }
+        return sxy / Math.Sqrt(sxx * syy);
+    }
+}

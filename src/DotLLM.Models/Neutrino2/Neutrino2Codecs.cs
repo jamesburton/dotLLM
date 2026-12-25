@@ -238,9 +238,9 @@ public static class Neutrino2Codecs
     /// (tail-biting, so the first steps wrap to the end of the block).
     /// </summary>
     /// <remarks>
-    /// The state-to-codeword map (<c>cb128k[h(state)]</c>) is NOT implemented: <c>h</c> is an unidentified 16→14-bit hash (see
-    /// <c>docs/NEUTRINO2_FORMAT.md</c>, "Open: the trellis hash"). This method covers the verified part: bit order, window
-    /// position and tail-biting.
+    /// The state-to-codeword map <c>h</c> is not published; <see cref="Neutrino2TrellisHash"/> holds a black-box fit of it (see
+    /// <c>docs/NEUTRINO2_FORMAT.md</c>, "The trellis hash"). This method covers the verified part: bit order, window position and
+    /// tail-biting.
     /// </remarks>
     public static void TrellisStates(ReadOnlySpan<byte> block, int rate, Span<ushort> states)
     {
@@ -283,6 +283,67 @@ public static class Neutrino2Codecs
                 if ((t & 2) != 0) cb[o + 1] = -cb[o + 1];
             }
         }
+    }
+
+    /// <summary>
+    /// Codeword <paramref name="index"/> (0..16383) of the expanded trellis codebook, derived from the 1024×4 int8
+    /// <c>lut_i8</c> in registers (no expanded table): <c>t = index &gt;&gt; 10</c> selects rotate-left by <c>t &gt;&gt; 2</c> and the
+    /// sign flips of elements 0 (<c>t &amp; 1</c>) and 1 (<c>t &amp; 2</c>); the result is divided by 32. Equal to
+    /// <see cref="ExpandTrellisCodebook"/> row <paramref name="index"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void TrellisCodeword(ReadOnlySpan<sbyte> lut, int index, Span<float> dst4)
+    {
+        int t = index >> 10, j = (index & 1023) * 4, rotl = t >> 2;
+        const float inv = 1f / 32f;
+        float e0 = lut[j + (rotl & 3)] * inv, e1 = lut[j + ((1 + rotl) & 3)] * inv;
+        dst4[0] = (t & 1) != 0 ? -e0 : e0;
+        dst4[1] = (t & 2) != 0 ? -e1 : e1;
+        dst4[2] = lut[j + ((2 + rotl) & 3)] * inv;
+        dst4[3] = lut[j + ((3 + rotl) & 3)] * inv;
+    }
+
+    /// <summary>
+    /// Decodes one server trellis block (576 weights) to <paramref name="dst"/>: weights <c>4t..4t+3</c> =
+    /// <paramref name="scale"/> · codeword(<paramref name="hash"/>[state<sub>t</sub>]). <paramref name="scale"/> is the block's
+    /// output-row <c>alpha</c> (provisional, see the format doc). Reference/oracle decoder: kernels should use
+    /// <see cref="DotTrellisBlock"/>.
+    /// </summary>
+    [SkipLocalsInit]
+    public static void DecodeTrellisBlock(ReadOnlySpan<byte> block, int rate, ReadOnlySpan<sbyte> lut, ReadOnlySpan<ushort> hash,
+        float scale, Span<float> dst)
+    {
+        if (dst.Length < TrellisBlockWeights) throw new ArgumentException("dst too short.", nameof(dst));
+        Span<ushort> st = stackalloc ushort[TrellisSteps];
+        TrellisStates(block, rate, st);
+        for (int t = 0; t < TrellisSteps; t++)
+        {
+            var d = dst.Slice(t * 4, 4);
+            TrellisCodeword(lut, hash[st[t]], d);
+            for (int e = 0; e < 4; e++) d[e] *= scale;
+        }
+    }
+
+    /// <summary>
+    /// Dot product of one server trellis block (576 weights, read in place) with <paramref name="x"/> (576 activations in the
+    /// rotated basis), F32 accumulation, times <paramref name="scale"/>.
+    /// </summary>
+    [SkipLocalsInit]
+    public static float DotTrellisBlock(ReadOnlySpan<byte> block, int rate, ReadOnlySpan<sbyte> lut, ReadOnlySpan<ushort> hash,
+        float scale, ReadOnlySpan<float> x)
+    {
+        if (x.Length < TrellisBlockWeights) throw new ArgumentException("x too short.", nameof(x));
+        Span<ushort> st = stackalloc ushort[TrellisSteps];
+        Span<float> c = stackalloc float[4];
+        TrellisStates(block, rate, st);
+        float acc = 0;
+        for (int t = 0; t < TrellisSteps; t++)
+        {
+            TrellisCodeword(lut, hash[st[t]], c);
+            int o = t * 4;
+            acc += c[0] * x[o] + c[1] * x[o + 1] + c[2] * x[o + 2] + c[3] * x[o + 3];
+        }
+        return acc * scale;
     }
 
     // ------------------------------------------------------------------ helpers

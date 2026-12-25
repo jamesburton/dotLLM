@@ -279,3 +279,67 @@ public sealed class Neutrino2CodecTests
         Assert.Equal([L(3), -L(0), L(1), L(2)], Row(14));  // rotl 3, negate element 1
     }
 }
+
+public sealed class Neutrino2TrellisDecodeTests
+{
+    private static sbyte[] RandomLut(int seed)
+    {
+        var rng = new Random(seed);
+        var lut = new sbyte[4096];
+        for (int i = 0; i < lut.Length; i++) lut[i] = (sbyte)rng.Next(-127, 128);
+        return lut;
+    }
+
+    [Fact]
+    public void TrellisCodeword_EqualsExpandedCodebook_ForEveryIndex()
+    {
+        var lut = RandomLut(7);
+        var cb = new float[16384 * 4];
+        Neutrino2Codecs.ExpandTrellisCodebook(lut, cb);
+        Span<float> c = stackalloc float[4];
+        for (int i = 0; i < 16384; i++)
+        {
+            Neutrino2Codecs.TrellisCodeword(lut, i, c);
+            for (int e = 0; e < 4; e++) Assert.Equal(cb[i * 4 + e], c[e]);
+        }
+    }
+
+    [Fact]
+    public void FittedHashTable_IsPinned_InRange_AndNearlySurjective()
+    {
+        var map = Neutrino2TrellisHash.Map;
+        Assert.Equal(65536, map.Length);
+        var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(map).ToArray();
+        // Pins the committed fit (docs/NEUTRINO2_FORMAT.md): a refit must update this hash and the doc's held-out table together.
+        Assert.Equal("d309e0825e070ce91569609d64e2a977de4a8054a2e5e95684794a5acc748de7",
+            Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)));
+        int distinct = 0; var seen = new bool[16384];
+        foreach (ushort v in map) { Assert.True(v < 16384); if (!seen[v]) { seen[v] = true; distinct++; } }
+        Assert.True(distinct > 15000, $"only {distinct} codewords used");
+    }
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(8)]
+    public void DotTrellisBlock_EqualsDecodedBlockDot(int rate)
+    {
+        var lut = RandomLut(rate);
+        var rng = new Random(100 + rate);
+        var block = new byte[Neutrino2Codecs.TrellisBlockBytes(rate)];
+        rng.NextBytes(block);
+        var x = Enumerable.Range(0, 576).Select(_ => (float)(rng.NextDouble() * 2 - 1)).ToArray();
+        var w = new float[576];
+        Neutrino2Codecs.DecodeTrellisBlock(block, rate, lut, Neutrino2TrellisHash.Map, 0.37f, w);
+        double want = 0;
+        for (int i = 0; i < 576; i++) want += w[i] * x[i];
+        float got = Neutrino2Codecs.DotTrellisBlock(block, rate, lut, Neutrino2TrellisHash.Map, 0.37f, x);
+        Assert.Equal(want, got, 1e-3);
+        // Decode must follow the state stream: codeword t equals the table entry for state t.
+        Span<ushort> st = stackalloc ushort[144];
+        Neutrino2Codecs.TrellisStates(block, rate, st);
+        Span<float> c = stackalloc float[4];
+        Neutrino2Codecs.TrellisCodeword(lut, Neutrino2TrellisHash.Map[st[17]], c);
+        for (int e = 0; e < 4; e++) Assert.Equal(c[e] * 0.37f, w[17 * 4 + e], 1e-6);
+    }
+}

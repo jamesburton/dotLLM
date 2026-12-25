@@ -14,6 +14,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Fitted Neutrino-2 trellis state->codeword map (#2498): 65,536 u16 LE, black-box fit, see docs/NEUTRINO2_FORMAT.md. -->
+    <EmbeddedResource Include="Neutrino2\Data\neutrino2-trellis-hash.bin" LogicalName="DotLLM.Models.Neutrino2.trellis-hash.bin" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\DotLLM.Core\DotLLM.Core.csproj" />
     <ProjectReference Include="..\DotLLM.Cpu\DotLLM.Cpu.csproj" />
     <ProjectReference Include="..\DotLLM.Tokenizers\DotLLM.Tokenizers.csproj" />
