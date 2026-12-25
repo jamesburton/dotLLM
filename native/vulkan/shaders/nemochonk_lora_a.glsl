@@ -6,6 +6,8 @@
 //                                 p < rows = T * topk (the up projection's pre-activation rows, or the DoRA down path's unweighted rows).
 // MODE 2 (routed-expert down):    y[t, m] += sum_s w[t, s] * delta[t * topk + s, m] over the adapted slots (plain LoRA only; DoRA takes MODE 1 on unweighted rows).
 // G: gMode 0 y + delta; 1 g (y + delta) (peft DoRA: g (.) (W0 x + s B A x)); 2 TEST-ONLY mutant y + g delta (g on the delta only).
+//    3 TEST-ONLY mutant (MODE 1, routed down): g (y + delta) with the g of the token's FIRST slot's expert on every slot row, i.e. one expert's g applied after the
+//    weighted combine instead of each expert's own g before it.
 // EPI 0 none, 3 the clamped ReLU^2 relu(16 tanh(x / 16))^2 (dense / shared / routed up). Dispatch: 64 lanes, (ceil(outDim / 64), rows, 1).
 #define NC_RELU_CLAMP 1
 #include "olala_common.glsl"
@@ -81,7 +83,11 @@ void main() {
         int slot = slotOfRow(p);
         if (slot < 0 && EPI == 0u) return;
         float v = actToF(y[yi]);
-        if (slot >= 0) v = combine(v, delta(slot, m, p), uint(slot) * pc.outDim + m);
+        if (slot >= 0) {
+            uint gi = uint(slot) * pc.outDim + m;
+            if (pc.gMode == 3u) { int s0 = slotOfRow((p / pc.topk) * pc.topk); gi = uint(s0 >= 0 ? s0 : slot) * pc.outDim + m; }
+            v = combine(v, delta(slot, m, p), gi);
+        }
         y[yi] = fToAct(epi(v));
     } else {
         float total = 0.0;
