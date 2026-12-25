@@ -25,6 +25,19 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
   - `dparnell/neutrino-2` has no licence.
   - `jagtesh/radiance-manager` is BSD-3-Clause, but it states that its constants were taken from Neutrino-2's Metal AIR,
     i.e. from Fermion's compiled shaders.
+  - **Exposure disclosure (2026-12-25).** While looking for open source, about 60 lines of radiance-manager's
+    `plugins/neutrino2/fv51_common.h` were displayed before its provenance note was seen. The copy was then deleted, and
+    neither repository may be opened again for this work. What was seen:
+    - the nf3, nf4 and nf5 level tables;
+    - Fermion-KV geometry constants: 8 full layers, 16 sinks, 64-token blocks, a 256-token tail;
+    - in a GitHub code-search snippet, a comment on a scale factor next to its `cb128k` decode.
+  - None of it is used here:
+    - The nf4 levels had already been fitted from the reference before the exposure; they are the textbook Lloyd-Max
+      values.
+    - The nf3 and nf5 levels were computed numerically afterwards. They differ from that file in the third or fourth
+      decimal, which is evidence they were derived independently, but the exposure is recorded.
+    - The KV constants must not feed phase 4, where dotLLM designs its own compressed KV.
+    - The scale comment must not feed the open `alpha` question.
 
 ## Containers
 
@@ -68,7 +81,8 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
 
 - **Value:** `w = sc[group] · levels[code]`, where the levels are the Lloyd-Max (minimum-MSE) quantizer for a unit Gaussian:
   - 4-bit: the 16 levels, ±0.1284 … ±2.7326;
-  - 5-bit: the 32 levels (computed numerically).
+  - 5-bit: the 32 levels, computed numerically. Unlike nf4, they were **not** centroid-fitted; they are pinned only by the
+    exact layout oracle and the reference gate's magnitude bound.
   - The per-code centroids of the reference fall within 0.5% of these values. The least-squares scale against the
     reference is 0.993, so there is no hidden global factor.
   - The reference is pre-QAD, so it cannot pin the constants beyond about 1e-3. The KL gate decides.
@@ -90,6 +104,7 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
   - The output is `y = W'(T x) + A (B x)`. `B` acts on the **unrotated** input.
   - Evidence: adding it raises the cosine against the reference slightly in the unrotated domain only (0.99386 → 0.99405).
     The effect is small because QAD moved the weights.
+  - **Provisional:** a +2e-4 cosine change is not an identification. The KL gate against the runtime decides.
 
 ## q8_g64: server side tensors
 
@@ -127,7 +142,12 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
   - Verified exactly (`ExpandTrellisCodebook`).
 - **Open: the trellis hash.**
   - The codeword for a state is `cb128k[h(state)]`, where `h` is a 16-bit → 14-bit map that has **not been identified**.
-  - It is a global function, not a per-tensor one: a map learnt from layer 0 gate/up also decodes layer 0 down.
+  - It is a global function, not a per-tensor one. A partial map learnt from layer 0 gate/up (expert 0, rate 4) gives
+    a cosine of about 0.63–0.69 at about 90% state coverage, with unknown states zeroed, on all of these:
+    - layer 0 down;
+    - layer 0 gate/up at rate 5;
+    - layer 6 gate/up at rates 4 and 5.
+  - The same check confirms the window rule at rate 5, and that each `p_rN` holds its experts in index order.
   - What it is not:
     - not GF(2)-linear;
     - not `s(s+1)` or `s²` at any shift;
@@ -160,4 +180,4 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
 |---|---|
 | `Neutrino2WeightsTests` | synthetic Mac and server containers (offsets, kinds, SHA-256, header hash, `total_bytes`) |
 | `Neutrino2CodecTests` | dense Kronecker matrix for r51; independent tile packers for the nf layouts; a shift register for trellis states; hand values for q8_g64 and the codebook expansion |
-| `Neutrino2RealFileTests` | real files: server SHA-256; Mac tiled nf equals server row-major nf (4- and 5-bit); expanded LUT equals `cb128k`; q8_g64 against Mac f16. Resolved via `TestFixtureResolver` (`DOTLLM_NEUTRINO2_MAC` / `DOTLLM_NEUTRINO2_SERVER`); skipped when absent |
+| `Neutrino2RealFileTests` | real files: r51+nf against the pre-QAD reference (cosine ≥ 0.98 and LS scale 0.97–1.02 on L00 q and o, with a Qᵀ substitution arm that must fall below 0.5); server SHA-256; Mac tiled nf equals server row-major nf (4- and 5-bit); expanded LUT equals `cb128k`; q8_g64 against Mac f16. Resolved via `TestFixtureResolver` (`DOTLLM_NEUTRINO2_MAC` / `DOTLLM_NEUTRINO2_SERVER`); skipped when absent |
