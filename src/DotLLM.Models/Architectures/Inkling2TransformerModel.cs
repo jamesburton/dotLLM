@@ -390,10 +390,11 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         }
     }
 
-    private void GemmRef(MatRef w, float* x, float* y, int n)
+    /// <summary>LM head: the first <c>_vocab</c> rows only (the GGUF matrix is padded to <c>PaddedVocabSize</c>; its <c>Out</c> is the padded count).</summary>
+    private void GemmHead(float* x, float* y, int n)
     {
-        if (w.Ext is { } ext) ext.Gemm(x, y, n);
-        else Gemm(w.Ptr, w.Qt, x, y, w.Out, w.In, n, _pool);
+        if (_output.Ext is { } ext) ext.Gemm(x, y, n);
+        else Gemm(_output.Ptr, _output.Qt, x, y, _vocab, _hidden, n, _pool);
     }
 
     /// <summary><c>c[t, i] = dot(W[i, :], b[t, :])</c>; every weight type is read in place (no expansion): quantized and BF16 weights through their GEMMs.</summary>
@@ -711,7 +712,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         var logits = new Span<float>((void*)result.DataPointer, rows * _vocab);
         fixed (float* xp = &mixed[firstRow * H])
         fixed (float* yp = logits)
-            GemmRef(_output, xp, yp, rows);
+            GemmHead(xp, yp, rows);
         // LM-head LoRA (#2334): the final normed rows, added to the raw logits BEFORE the final logit soft-cap.
         if (sc.Adapter is { } headAdapter)
             fixed (float* hp = &mixed[firstRow * H]) fixed (float* lp = logits)

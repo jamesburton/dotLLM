@@ -139,5 +139,5 @@ public sealed unsafe partial class Inkling2TransformerModel : IInkling2DSparkHos
     }
 
     void IInkling2DSparkTarget.ProjectHead(float* hidden, int rows, float* logits)
-        => GemmRef(_output, hidden, logits, rows);
+        => GemmHead(hidden, logits, rows);
 }
