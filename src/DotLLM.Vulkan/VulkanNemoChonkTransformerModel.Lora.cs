@@ -105,6 +105,9 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
 
     private DoraScaleCache Dora => _dora ??= CreateDora();
 
+    /// <summary>Test seam: the DoRA store (the merged-weight oracle folds these exact F16 g values in).</summary>
+    internal DoraScaleCache DoraStore => Dora;
+
     private DoraScaleCache CreateDora()
     {
         var c = new DoraScaleCache(pool: null, allowMxfp4: true);   // MXFP4 expert slabs addressed per expert, as the CPU host proved (NemoChonkLoraTests.Dora_QuantizedBases_*)
