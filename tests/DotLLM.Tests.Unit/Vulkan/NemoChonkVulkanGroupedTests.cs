@@ -99,6 +99,9 @@ public sealed class NemoChonkVulkanGroupedTests
         Assert.True(gp.MeanKl < GroupedVsPerRowMeanGate, $"grouped vs per-row (same F16 arm): mean KL {gp.MeanKl:E3} >= {GroupedVsPerRowMeanGate}");
     }
 
+    // Measured 8.077e-4 at 64 tokens, bit-identical over six runs: the grouped path is deterministic (the gather's atomic row order inside an expert does not
+    // change any row's own dot products, and the combine reads slots in fixed order), so the 1.2x headroom cannot flake. The tight, op-level gate is
+    // Grouped_RoutedLatent_MatchesPerRow_AndMutantIsCaught (3.3e-4 against 2e-3).
     private const double GroupedVsPerRowMeanGate = 1e-3;
 
     /// <summary>The default threshold takes the grouped path for a 64-token prefill (256 routed rows) and keeps decode (4 rows) on the per-row GEMV.</summary>
