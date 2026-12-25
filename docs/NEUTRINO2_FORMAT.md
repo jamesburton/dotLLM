@@ -32,6 +32,14 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
     own files.
   - The pure-Python `_neutrino2/*.py` files have no per-file headers and contain no codec logic. Reading them for
     structure (which modules exist) told nothing about the codecs.
+- **Refitting against the runtime is allowed (James's ruling, 2026-12-25).** The fermion runtime may be used as a
+  black-box oracle to refine this decoder's fitted parts (the trellis table, `alpha`, codec constants) against its logits
+  or activations. The reasoning:
+  - Such a refit only makes dotLLM reproduce Fermion's own model from Fermion's own weights.
+  - The result is a Derivative of the Materials under the FCL, not a different model trained on its outputs, so it
+    falls outside the no-training clause.
+  - **Limit:** runtime outputs and activations are used only to refine the Neutrino-2 decoder. They must never be used
+    to train, tune or distil any other model, and must not be published as datasets.
 - Every codec below was identified from three sources:
   1. the container metadata (names, shapes, byte counts);
   2. exact cross-checks between the two containers, which store the same weights in different layouts;
