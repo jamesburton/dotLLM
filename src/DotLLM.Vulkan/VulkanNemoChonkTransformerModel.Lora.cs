@@ -27,6 +27,10 @@ internal enum NemoChonkVkLoraMutant
     DownDeltaUnweighted,
     /// <summary>DoRA: g scales the delta only (<c>base + g delta</c>) instead of <c>g (base + delta)</c>.</summary>
     DoraDeltaOnly,
+    /// <summary>DoRA routed down: one expert's g (the token's first slot's) applied after the weighted combine, instead of each expert's own g before its routing weight.</summary>
+    DoraGAfterCombine,
+    /// <summary>DoRA shared down: the routed term is fused into the base GEMV before g, so g scales it too (<c>g (W x + routed + delta)</c>).</summary>
+    DoraSharedRoutedBeforeG,
 }
 
 /// <summary>
@@ -59,8 +63,11 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
     private bool _loraModelSites;
     private HashSet<(int Layer, string Site)> _loraSkipDense = new();   // own scale 0 and no magnitude: the base kernel
     private HashSet<(int Layer, string Kind)> _loraSkipExperts = new();
-    private readonly Dictionary<(int Layer, string Site), VulkanDevice.Buffer> _gDense = new();
-    private readonly Dictionary<(int Layer, string Kind, int Chunk), VulkanDevice.Buffer> _gExperts = new();
+    private Dictionary<(int Layer, string Site), VulkanDevice.Buffer> _gDense = new();
+    private Dictionary<(int Layer, string Kind, int Chunk), VulkanDevice.Buffer> _gExperts = new();
+
+    /// <summary>Test-only fault injection: the g upload throws after this many buffers (proves a failed restage never leaves DoRA running without its g).</summary>
+    internal int? GUploadFaultAfter { get; set; }
     private readonly RecurrentAdapterBinding _binding = new();
     private DoraScaleCache? _dora;
     private int[]? _sameKindNext;
@@ -201,9 +208,21 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
             }
             else if (inert) skipDense.Add((layer, proj));
         }
+        // Build the new g set aside and swap it in only on success: a failed restage must leave the previous adapter's factors AND g intact (or nothing staged), never the
+        // previous factors with a missing g, which would run DoRA as plain LoRA.
+        var gDense = new Dictionary<(int, string), VulkanDevice.Buffer>();
+        var gExperts = new Dictionary<(int, string, int), VulkanDevice.Buffer>();
+        try { UploadG(adapter, fresh, gDense, gExperts); }
+        catch
+        {
+            fresh.Dispose();
+            foreach (var b in gDense.Values) b.Dispose();
+            foreach (var b in gExperts.Values) b.Dispose();
+            throw;
+        }
         DisposeG();
-        try { UploadG(adapter, fresh); }
-        catch { fresh.Dispose(); DisposeG(); throw; }
+        _gDense = gDense;
+        _gExperts = gExperts;
         var old = _loraStaged;
         _loraStaged = fresh;
         _loraMaxRank = maxRank;
@@ -215,9 +234,17 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
     }
 
     /// <summary>Uploads DoRA's F16 g: one vector per dense / model site, one [slots, out] table per packed expert chunk (1.0 for a plain-LoRA expert in a DoRA group).</summary>
-    private void UploadG(ILoraAdapter adapter, VulkanLoraAdapter staged)
+    private void UploadG(ILoraAdapter adapter, VulkanLoraAdapter staged, Dictionary<(int, string), VulkanDevice.Buffer> gDense,
+                         Dictionary<(int, string, int), VulkanDevice.Buffer> gExperts)
     {
         if (!adapter.HasDora) return;
+        int uploads = 0;
+        VulkanDevice.Buffer Upload(ReadOnlySpan<ushort> halves)
+        {
+            if (GUploadFaultAfter is { } n && uploads >= n) throw new InvalidOperationException($"injected g upload fault after {n} buffers");
+            uploads++;
+            return UploadHalves(halves);
+        }
         var expertG = new Dictionary<(int Layer, string Kind), Dictionary<int, nint>>();
         foreach (var (layer, proj, _, w) in adapter.EnumerateWeights()!)
         {
@@ -231,7 +258,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
                 m[e] = g;
                 continue;
             }
-            _gDense[(layer, proj)] = UploadHalves(new ReadOnlySpan<ushort>((void*)g, w.OutputDim));
+            gDense[(layer, proj)] = Upload(new ReadOnlySpan<ushort>((void*)g, w.OutputDim));
         }
         foreach (var ((layer, kind), byExpert) in expertG)
         {
@@ -247,7 +274,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
                     if (slot < 0 || !byExpert.TryGetValue(e, out nint g)) continue;
                     new ReadOnlySpan<ushort>((void*)g, pe.OutputDim).CopyTo(table.AsSpan(slot * pe.OutputDim, pe.OutputDim));
                 }
-                _gExperts[(layer, kind, c)] = UploadHalves(table);
+                gExperts[(layer, kind, c)] = Upload(table);
             }
         }
     }
@@ -354,11 +381,13 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
 
     /// <summary>Stage 2, <c>y = epi(G(y, A tmp))</c> in place; mode 0 dense, 1 routed rows, 2 routed routing-weighted per token; epi 0 / 3 (clamped ReLU^2).</summary>
     private void LoraStage2(VulkanDevice.Buffer a, VulkanDevice.Buffer y, int rank, int rows, int outDim, int mode, int epi, VulkanDevice.Buffer? g,
-                            VulkanDevice.Buffer? sel = null, VulkanDevice.Buffer? slotOf = null, VulkanDevice.Buffer? selW = null, int numExperts = 0, bool forceTmpF32 = false, bool yIsF32 = false)
+                            VulkanDevice.Buffer? sel = null, VulkanDevice.Buffer? slotOf = null, VulkanDevice.Buffer? selW = null, int numExperts = 0, bool forceTmpF32 = false, bool yIsF32 = false,
+                            bool routedDownRows = false)
     {
+        uint gMode = routedDownRows && g is not null && LoraMutant == NemoChonkVkLoraMutant.DoraGAfterCombine ? 3u : GMode(g);
         uint tmpF32 = LoraTmpF32 || forceTmpF32 ? 1u : 0u;
         var k = yIsF32 ? KernelExact("nemochonk_lora_a_f32", 7, 7, tmpF32, (uint)mode, (uint)epi) : Kernel("nemochonk_lora_a", 7, 7, tmpF32, (uint)mode, (uint)epi);
-        Run(k, 1u << 2, [(uint)outDim, (uint)rank, (uint)rows, (uint)_K, (uint)numExperts, (uint)LoraFmt, GMode(g)], (uint)((outDim + 63) / 64), (uint)rows, 1,
+        Run(k, 1u << 2, [(uint)outDim, (uint)rank, (uint)rows, (uint)_K, (uint)numExperts, (uint)LoraFmt, gMode], (uint)((outDim + 63) / 64), (uint)rows, 1,
             _loraTmp!, a, y, sel ?? _dummy, slotOf ?? _dummy, selW ?? _dummy, g ?? _dummy);
     }
 
@@ -399,7 +428,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
     private void RecordSharedDown(Layer l, int T)
     {
         var w = l.SharedDown!;
-        if (!TryLoraSite(l.Index, S.SharedDown, w.In, w.Out, out _, out var g) || g is null)
+        if (!TryLoraSite(l.Index, S.SharedDown, w.In, w.Out, out _, out var g) || g is null || LoraMutant == NemoChonkVkLoraMutant.DoraSharedRoutedBeforeG)
         {
             Gemv(w, _sh, _mix, T, epi: 2, aux: _routed);
             LoraDense(l, S.SharedDown, w, _sh, _mix, T);
@@ -482,7 +511,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
         {
             var pe = chunks[c];
             LoraStage1(_eh, pe.B, pe.Rank, rows, ffe, 2, _esel, pe.SlotOf, pe.NumExperts);
-            LoraStage2(pe.A, _loraRows, pe.Rank, rows, _lat, 1, 0, _gExperts.GetValueOrDefault((key, "down", c)), _esel, pe.SlotOf, null, pe.NumExperts);
+            LoraStage2(pe.A, _loraRows, pe.Rank, rows, _lat, 1, 0, _gExperts.GetValueOrDefault((key, "down", c)), _esel, pe.SlotOf, null, pe.NumExperts, routedDownRows: true);
             LoraExpertDispatches += 2;
         }
         var comb = Kernel("nemochonk_moe_combine", 3, 2);

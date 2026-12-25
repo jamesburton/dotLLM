@@ -629,9 +629,37 @@ Tests (`NemoChonkVulkanLoraTests`) run against a **merged-weight oracle**. The C
 |---|---|---|
 | F32 arm, F32 factors and tmp: mean KL vs merged (LoRA and DoRA) | 6.1e-10 / 4.7e-10 | identical |
 | adapter effect (base vs merged) | 13.3 / 16.6 nats | |
-| shipped formats (F16 activations, F16 factors, BF16 tmp), realistic amplitude: mean KL | LoRA 2.1e-4, DoRA 2.7e-4 (gate 2e-3, the base F16 arm's) | |
+| shipped formats (F16 activations, F16 factors, BF16 tmp), realistic amplitude: mean KL | LoRA 2.1e-4, DoRA 2.7e-4 (gate 5e-4, max 1e-2) | same |
+| mixed adapter (partial sites, ranks 2 / 4 / 8, one per-site scale), F32 arm | LoRA 3.7e-9, DoRA 1.1e-8 | DoRA 1.1e-8 |
+| expert groups split over 4 packed buffers (forced 2 KiB range), F32 arm | LoRA 5.9e-10, DoRA 4.7e-10 | |
 
-At the 6x stronger amplitude, the shipped formats measure 1.3e-2. On the F32 arm, F16 factors alone add 7e-4 and BF16 tmp alone adds 1.3e-3.
+The shipped mean gate is 5e-4, not the base F16 arm's 2e-3. At 2e-3, a dropped `ffn_latent_up` (1.9e-3) slipped through. On the shipped arm, dropping `ffn_latent_up`, the `ffn_down_exps` group or the router measures 1.9e-3, 4.4e-3 and 2.1e-2, each required to exceed 1e-3.
+
+At the 6x stronger amplitude (0.3) the shipped formats measure 1.3e-2 (LoRA). Swapping one precision component at a time (mean KL against the merged oracle):
+
+| activations | factors | tmp | LoRA | DoRA |
+|---|---|---|---|---|
+| F32 | F32 | F32 | 6.1e-10 | 4.7e-10 |
+| F16 | F32 | F32 | 1.4e-4 | 6.4e-2 |
+| F32 | F16 | F32 | 7.0e-4 | 7.3e-6 |
+| F32 | F32 | BF16 | 1.3e-3 | 3.4e-3 |
+| F16 | F16 | F32 | 1.4e-4 | 1.2e-2 |
+| F16 | F32 | BF16 | 1.3e-3 | 2.4e-2 |
+| F32 | F16 | BF16 | 1.3e-3 | 1.3e-4 |
+| **F16** | **F16** | **BF16** (shipped) | **1.3e-2** | **2.4e-2** |
+
+- **LoRA.** The jump to 1.3e-2 is a three-way interaction: every pair stays at or below 1.3e-3. BF16 tmp is the largest single component, and with an F32 tmp the shipped pair measures 1.4e-4.
+- **DoRA.** F16 activations dominate, and alone they measure more than the shipped set. The order is not monotonic and max KL reaches 0.5-0.96. At this amplitude the strong adapter pushes this adversarial model into near-tie amplification. At the realistic amplitude of 0.05, every cell of the shipped arm measures at most 2.7e-4.
+
+**Model-site tmp is F32 (#2333).** The embedding and LM-head deltas use an F32 stage-1 tmp, as the shared Vulkan model-site design does. For the embedding, the tmp is an exact copy of the gathered `B` column; for the head, it feeds the F32 logits. Whenever an adapter has a model site, the shared tmp is sized at 4 B per rank element: `chunk x top-k x max rank x 4` B, which is 1.25 MiB at chunk 512, top-10, rank 64. Without a model site it uses half that, at BF16. See `docs/PRECISION.md` E26.
+
+**Admission and state.**
+- A DoRA adapter must carry a magnitude on every site, routed experts included. One with a plain expert is refused by name at admission, never run with that expert unscaled.
+- An adapter whose every site has scale 0 and no magnitude is bit-identical to no adapter, and records no dispatch.
+- A restage that fails while uploading g leaves the previous adapter's factors and g intact; they are built aside and swapped in on success. A test injects a fault after 3 g buffers and checks the previous DoRA adapter's output is bit-identical afterwards. The pre-fix order fails that test (max |dlogit| 45.6).
+- A sequence advanced under adapter A refuses adapter B without changing state, and A then resumes bit-identically.
+
+**CI.** These are GPU tests. They skip in CI, which has no Vulkan device and no tiny parity fixture (`~/.dotllm/test-cache/nemochonk-tiny-parity/`, from `generate_nemochonk_tiny.py`). They were run on a Radeon 8060S (gfx1151).
 
 Mutants, each required to exceed 100x the F32 gate (1e-4 mean KL); measured values:
 
@@ -642,6 +670,8 @@ Mutants, each required to exceed 100x the F32 gate (1e-4 mean KL); measured valu
 | UpDeltaAfterActivation | 7.1 |
 | RouterDeltaAfterTopK | 7.6e-2 |
 | DownDeltaUnweighted | 6.4e-3 |
+| DoraGAfterCombine (routed down: the first slot's expert g applied after the weighted combine) | 4.3e-2 |
+| DoraSharedRoutedBeforeG (shared down: the routed term fused before g) | 4.1e-2 |
 
 Skipping each of the 21 site groups gives a mean KL from 5.4e-2 (`ffn_latent_up`) to 6.7 (`ffn_up_shexp`).
 
