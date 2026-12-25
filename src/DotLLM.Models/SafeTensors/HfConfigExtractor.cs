@@ -317,7 +317,10 @@ public static partial class HfConfigExtractor
             JsonElement rpFull = default, rpSwa = default;
             bool haveRp = root.TryGetProperty("rope_parameters", out var rpAll) && rpAll.ValueKind == JsonValueKind.Object
                 && rpAll.TryGetProperty("full_attention", out rpFull) && rpAll.TryGetProperty("sliding_attention", out rpSwa);
-            if (haveRp)
+            if (!haveRp)
+                throw new InvalidDataException(
+                    "mellum config.json needs rope_parameters.full_attention and rope_parameters.sliding_attention (YaRN on the full layers, plain RoPE on the windowed ones); "
+                    + "a single RoPE table would run one of the two layer kinds wrongly.");
             {
                 string? fullType = GetStringOrDefault(rpFull, "rope_type", null);
                 bool yarn = string.Equals(fullType, "yarn", StringComparison.OrdinalIgnoreCase);

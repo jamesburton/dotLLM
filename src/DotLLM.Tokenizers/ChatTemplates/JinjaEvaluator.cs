@@ -1359,6 +1359,7 @@ internal sealed class JinjaEvaluator
         if (args.Count == 0 || args[0] is null)
             return leading && trailing ? s.Trim() : leading ? s.TrimStart() : s.TrimEnd();
         char[] set = Stringify(args[0]).ToCharArray();
+        if (set.Length == 0) return s;   // Python: "  x ".strip("") trims nothing (.NET Trim(empty) would trim whitespace)
         return leading && trailing ? s.Trim(set) : leading ? s.TrimStart(set) : s.TrimEnd(set);
     }
 }

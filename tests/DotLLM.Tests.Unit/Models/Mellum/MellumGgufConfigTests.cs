@@ -92,6 +92,35 @@ public sealed class MellumGgufConfigTests
     }
 
     [Fact]
+    public void MissingFreqBaseSwa_DefaultsToFreqBase_NotGemmas10000()
+    {
+        var d = RealKeys();
+        Assert.True(d.Remove("mellum.rope.freq_base_swa"));
+        var c = GgufModelConfigExtractor.Extract(new GgufMetadata(d));
+        Assert.Equal(500000f, c.RoPEConfig!.Value.Theta);
+        Assert.Equal(500000f, c.GlobalRoPEConfig!.Value.Theta);
+    }
+
+    [Fact]
+    public void Routing_DefaultsToSoftmaxRenormalised_AndReadsTheKeysWhenPresent()
+    {
+        Assert.True(GgufModelConfigExtractor.Extract(new GgufMetadata(RealKeys())).Moe!.NormTopKProb);
+        var d = RealKeys();
+        d["mellum.expert_weights_norm"] = new(GgufValueType.Bool, false);
+        d["mellum.expert_gating_func"] = U32(1);
+        Assert.False(GgufModelConfigExtractor.Extract(new GgufMetadata(d)).Moe!.NormTopKProb);
+    }
+
+    [Fact]
+    public void NonSoftmaxGating_IsRefused()
+    {
+        var d = RealKeys();
+        d["mellum.expert_gating_func"] = U32(2);
+        var ex = Assert.Throws<InvalidDataException>(() => GgufModelConfigExtractor.Extract(new GgufMetadata(d)));
+        Assert.Contains("expert_gating_func", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ExplicitBoolArray_WinsOverTheDefaultPattern()
     {
         // A non-periodic array: windowed except layers 1 and 6.

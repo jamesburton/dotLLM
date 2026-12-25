@@ -172,6 +172,17 @@ public sealed class MellumTinyForwardTests : IDisposable
         Assert.Null(c.Moe.SharedExpertIntermediateSize);
     }
 
+    [Theory]
+    [InlineData("full_attention")]
+    [InlineData("sliding_attention")]
+    public void HfConfig_MissingRopeParametersBlock_IsRefused_NotRunOnOneTable(string drop)
+    {
+        var node = System.Text.Json.Nodes.JsonNode.Parse(F.ConfigJson)!.AsObject();
+        Assert.True(node["rope_parameters"]!.AsObject().Remove(drop));
+        var ex = Assert.Throws<InvalidDataException>(() => HfConfigExtractor.Extract(node.ToJsonString()));
+        Assert.Contains("rope_parameters", ex.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void HfConfig_WithoutLayerTypes_FallsBackToLlamaCppsThreeToOnePattern()
     {

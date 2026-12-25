@@ -167,7 +167,8 @@ public static partial class GgufModelConfigExtractor
         if (architecture is Architecture.Gemma3 or Architecture.GemmaEmbedding or Architecture.Lfm3 or Architecture.Mellum && ropeConfig is { } gr)
         {
             globalRopeConfig = gr;
-            float localTheta = metadata.GetFloat32OrDefault($"{arch}.rope.freq_base_swa", 10000.0f);
+            // llama.cpp mellum.cpp: freq_base_swa falls back to freq_base (not Gemma-3's 10000) when the key is absent.
+            float localTheta = metadata.GetFloat32OrDefault($"{arch}.rope.freq_base_swa", architecture == Architecture.Mellum ? gr.Theta : 10000.0f);
             ropeConfig = new RoPEConfig(Theta: localTheta, DimensionCount: gr.DimensionCount, Type: gr.Type);
         }
 
@@ -806,13 +807,27 @@ public static partial class GgufModelConfigExtractor
             MoeIntermediateSize = moeIntermediate,
             // llama.cpp: qwen2moe build_moe_ffn(norm_w=false) keeps the raw softmax probabilities; qwen3moe / qwen35moe /
             // mixtral renormalise. (This used to be a hard-coded true for every arch, silently wrong for Qwen1.5/2-MoE.)
-            NormTopKProb = !string.Equals(arch, "qwen2moe", StringComparison.OrdinalIgnoreCase),
+            NormTopKProb = string.Equals(arch, "mellum", StringComparison.Ordinal)
+                ? MellumRouting(metadata, arch)
+                : !string.Equals(arch, "qwen2moe", StringComparison.OrdinalIgnoreCase),
             SharedExpertIntermediateSize = sharedIntermediate,
             NumSharedExperts = expertShared,
             HasSharedExpertGate = hasSharedExpertGate,
             DecoderSparseStep = decoderSparseStep,
             MlpOnlyLayers = mlpOnlyLayers,
         };
+    }
+
+    /// <summary>
+    /// Mellum routing (llama.cpp mellum.cpp: <c>expert_weights_norm</c> defaults true, <c>expert_gating_func</c> defaults softmax; both read optionally).
+    /// Returns the renormalisation flag; refuses a non-softmax gating function instead of running it as softmax.
+    /// </summary>
+    private static bool MellumRouting(GgufMetadata metadata, string arch)
+    {
+        uint gating = metadata.GetUInt32OrDefault($"{arch}.expert_gating_func", 1);
+        if (gating != 1)
+            throw new InvalidDataException($"{arch}.expert_gating_func={gating} is not supported (mellum routes with softmax gating, value 1).");
+        return metadata.GetBoolOrDefault($"{arch}.expert_weights_norm", true);
     }
 
     /// <summary>

@@ -64,6 +64,7 @@ public class JinjaMellum21ReferenceRenderTests
     [InlineData("{{ x.rstrip('\\n') }}", "\n a \n", "\n a ")]
     [InlineData("{{ x.strip('ab') }}", "abxba", "x")]
     [InlineData("{{ x.strip() }}", " \n a \n ", "a")]
+    [InlineData("{{ x.strip('') }}", " a ", " a ")]
     public void StripWithChars_TrimsOnlyThatSet(string src, string x, string expected)
     {
         var ast = new JinjaParser(new JinjaLexer(src).Tokenize()).Parse();
