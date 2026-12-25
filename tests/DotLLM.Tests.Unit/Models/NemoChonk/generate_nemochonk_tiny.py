@@ -54,6 +54,10 @@ if PARITY:
     DENSE_QT, EMB_QT, OUT_QT = None, Q.Q8_0, None
     EXPERT_QT = Q.Q8_0 if os.environ.get("NEMOCHONK_TINY_PARITY_EXPERTS") == "q8_0" else Q.MXFP4
     DECAY_MIN = float(os.environ["NEMOCHONK_TINY_DECAY_MIN"]) if "NEMOCHONK_TINY_DECAY_MIN" in os.environ else None
+    # NEMOCHONK_TINY_DENSE_Q8=1 (#2505): the dense matrices Q8_0 as in the real file, for the Vulkan dense-prefill GEMM (which reads Q8_0 only). Compared
+    # GEMM against GEMV on the same arm, not against the CPU host (whose Q8_0 GEMM rounds activations to Q8_0).
+    if os.environ.get("NEMOCHONK_TINY_DENSE_Q8") == "1":
+        DENSE_QT = Q.Q8_0
 
 w = GGUFWriter(out, A)
 vr = GGUFReader(vocab_path)

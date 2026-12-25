@@ -83,6 +83,12 @@ internal enum NemoChonkVkMutant
     GroupedCombineUnweighted,
     /// <summary>Grouped expert prefill (#2501): the combine reads slot (s + 1) mod top-k's expert row for slot s (a permutation off-by-one).</summary>
     GroupedCombineSlotShift,
+    /// <summary>Dense prefill GEMM (#2505): the clamped relu^2 epilogue is not applied after the GEMM.</summary>
+    DenseGemmSkipEpilogue,
+    /// <summary>Dense prefill GEMM (#2505): the residual add (shared down + routed term) is not applied after the GEMM.</summary>
+    DenseGemmSkipResidual,
+    /// <summary>Dense prefill GEMM (#2505): the GEMM covers T - 1 token rows (the last row keeps stale data).</summary>
+    DenseGemmDropLastRow,
 }
 
 /// <summary>
@@ -434,6 +440,13 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     /// <summary>Records one dispatch, inserting a compute barrier first when it conflicts with a still-pending write (RAW / WAW / WAR).</summary>
     private void Run(OlalaKernel k, uint writeMask, ReadOnlySpan<uint> push, uint gx, uint gy, uint gz, params VulkanDevice.Buffer[] bufs)
     {
+        Track(bufs, writeMask);
+        k.Record(_cmd, bufs, push, gx, gy, gz);
+    }
+
+    /// <summary>The hazard tracker of <see cref="Run"/>: a compute barrier first when <paramref name="bufs"/> conflict with a pending write (RAW / WAW / WAR), then records their access.</summary>
+    private void Track(ReadOnlySpan<VulkanDevice.Buffer> bufs, uint writeMask)
+    {
         bool conflict = false;
         for (int i = 0; i < bufs.Length && !conflict; i++)
         {
@@ -452,7 +465,6 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             if (ReferenceEquals(bufs[i], _dummy)) continue;
             if (((writeMask >> i) & 1u) != 0) _pendingW.Add(bufs[i].Handle); else _pendingR.Add(bufs[i].Handle);
         }
-        k.Record(_cmd, bufs, push, gx, gy, gz);
     }
 
     private static uint F(float f) => BitConverter.SingleToUInt32Bits(f);
@@ -475,6 +487,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     private void Gemv(Mat w, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int T, int epi = 0, VulkanDevice.Buffer? aux = null, bool f32Out = false, long xOff = 0)
     {
         if (epi == 3 && Mutant == NemoChonkVkMutant.NoReluClamp) epi = 1;
+        if (TryDenseGemm(w, x, y, T, epi, aux, f32Out, xOff)) return;
         bool q8 = w.Qt == QuantizationType.Q8_0;
         bool q8Tile = T > 1 && q8;
         int nc = T == 1 ? 1 : q8Tile ? PrefillQ8Cols : 8;
@@ -577,6 +590,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         BeginLora(adapter);
         EnsureKvCapacity(_length + T);
         GroupedChunksLastForward = 0;
+        DenseGemmCallsLastForward = 0;
 
         int rows = lastOnly ? 1 : T;
         var result = UnmanagedTensor.Allocate(new TensorShape(rows, _vocab), DType.Float32, deviceId);
@@ -846,6 +860,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         _logits?.Dispose();
         DisposeLora();
         DisposeGrouped();
+        _dGemm?.Dispose();
         foreach (var b in _owned) b.Dispose();
         _owned.Clear();
         var mats = new List<Mat?> { _embed, _output };
