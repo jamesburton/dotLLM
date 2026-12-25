@@ -973,6 +973,18 @@ energy is 8.6e-16 (all-zero blocks) and 2.7e-7 (all sub-normal blocks), so the f
 block (e 117..126). The pre-existing F32-activation grouped MXFP4 shader folds the scale into the F16 A operand in the same way.
 
 
+### E26 - nemochonk Vulkan LoRA tmp formats; F32 tmp at the model sites, following #2333 (#2496)
+
+The stage-1 tmp of `VulkanNemoChonkTransformerModel`'s runtime LoRA (`tmp = B x`, rank elements per row) is BF16 by default (`DOTLLM_LORA_TMP=f32` for the F32 control), and never
+F16. The embedding and LM-head sites use an F32 tmp. This follows the shared Vulkan model-site design of #2333 (`VulkanModelSiteLora`: an exact copy of the gathered down-factor
+column for the embedding, and an F32 accumulator feeding the F32 logits for the head). When an adapter has a model site, the shared tmp is sized at 4 B per element:
+`chunk x top-k x max rank x 4` B, which is 1.25 MiB at chunk 512, top-10, rank 64. That is twice the BF16 size, transient scratch, and not per token. Measured on the tiny parity
+model (mean KL against the merged-weight oracle):
+- BF16 tmp alone costs 1.3e-3 (LoRA) and 3.4e-3 (DoRA) at a strong adapter amplitude;
+- the shipped formats at a realistic amplitude measure 2.1e-4 (LoRA) and 2.7e-4 (DoRA).
+
+The full one-at-a-time attribution table is in `docs/LORA.md` (Vulkan, #2496).
+
 ## 6. Decision table: CLAUDE.md rule → evidence
 
 | CLAUDE.md rule (Precision & Expansion) | evidence | verdict |
