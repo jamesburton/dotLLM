@@ -218,6 +218,33 @@ internal sealed unsafe class DirectWeightStore : IDisposable
 
     private bool _committed;
 
+    /// <summary>True while a committed-mode batch is carving: placements must not retire (release) the resources already carved for it.</summary>
+    private bool _batchCarving;
+
+    private bool _inBatchCarve;
+
+    /// <summary>Retirements that ran while a committed-mode batch was carving (must stay 0: they release carved, unread resources). Tests.</summary>
+    internal int RetiresDuringBatchCarve { get; private set; }
+
+    /// <summary>Decline reason when a carved batch resource was released before its read was enqueued (the guard; must never fire).</summary>
+    internal const string BatchResourceRetired = "batch_resource_retired_before_read";
+
+    /// <summary>This store's budget fraction; starts at <see cref="BudgetFraction"/>. Tests lower it to force the admission path.</summary>
+    internal double BudgetFractionValue { get; set; } = BudgetFraction;
+
+    /// <summary>Fault injection for the committed route's failure paths (tests only).</summary>
+    internal enum CommittedFault { None, CreateResource, Import, Read }
+
+    /// <summary>The fault <see cref="PlaceCommitted"/> / the read enqueue injects (tests only).</summary>
+    internal CommittedFault InjectFault { get; set; }
+
+    /// <summary>Heap / committed-resource records the store currently tracks (tests: transient records must not accumulate).</summary>
+    internal int TrackedHeapCount => _heaps.Count;
+
+    /// <summary>D3D12's local budget for this adapter (bytes), 0 when unknown. Tests.</summary>
+    internal long D3d12LocalBudgetBytes()
+        => _adapter != 0 && D3dNative.QueryVideoMemoryInfo(_adapter, false, out var i) >= 0 ? (long)i.Budget : 0;
+
     /// <summary>True once the store loads into D3D12 committed resources instead of shared heaps (#2490).</summary>
     internal bool CommittedMode => _committed;
 
@@ -418,19 +445,41 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         }
 
         // Carve EVERY sub-buffer first: a carve failure then leaves no read queued into a heap that is about to be freed.
-        // Committed mode (#2490): one committed resource per tensor instead of one batch heap.
-        for (int i = 0; i < planned.Count; i++)
+        // Committed mode (#2490): one committed resource per tensor instead of one batch heap. Each is a Dedicated heap, which DrainAndRetire releases on
+        // the D3D12 side, so retirement may run only BEFORE the first carve: once an item is carved its resource is unread until the enqueue below, and a
+        // retire in a later item's placement (window or budget admission) would leave resources[i] dangling (use after release).
+        var carvedHeaps = new List<Heap>(planned.Count);
+        if (heap is null && _inflightBytes >= RetireWindowBytes) DrainAndRetire();
+        _batchCarving = heap is null;
+        _inBatchCarve = heap is null;
+        try
         {
-            var carved = heap is null ? PlaceCommitted(planned[i].Padded, out why) : CarveSubBuffer(heap, planned[i].Padded, out why);
-            if (carved is null)
+            for (int i = 0; i < planned.Count; i++)
             {
-                ReleaseTransientBatch(buffers);
-                buffers = [];
-                return Decline("batch carve failed: " + why);
+                var carved = heap is null ? PlaceCommitted(planned[i].Padded, out why) : CarveSubBuffer(heap, planned[i].Padded, out why);
+                if (carved is null)
+                {
+                    ReleaseTransientBatch(buffers);
+                    buffers = [];
+                    return Decline("batch carve failed: " + why);
+                }
+                buffers.Add(carved.Value.Item2);
+                offsets[i] = carved.Value.Item3;
+                resources[i] = carved.Value.Item1.Resource;
+                carvedHeaps.Add(carved.Value.Item1);
             }
-            buffers.Add(carved.Value.Item2);
-            offsets[i] = carved.Value.Item3;
-            resources[i] = carved.Value.Item1.Resource;
+        }
+        finally
+        {
+            _batchCarving = false;
+            _inBatchCarve = false;
+        }
+        // Guard: never enqueue a read into a resource whose D3D12 side is gone (it would write through a released resource).
+        if (carvedHeaps.Exists(h => h.Committed && h.Resource == 0))
+        {
+            ReleaseTransientBatch(buffers);
+            buffers = [];
+            return Decline(BatchResourceRetired);
         }
 
         try
@@ -446,7 +495,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
                         OptionsWord0 = 0,
                         OptionsWord1 = 2,
                         SourceFile = planned[i].DsFile,
-                        SourceOffset = (ulong)fileCursor,
+                        SourceOffset = (ulong)(InjectFault == CommittedFault.Read ? fileCursor + (1L << 40) : fileCursor),   // injected: past EOF
                         SourceSize = chunk,
                         DestResource = resources[i],
                         DestOffset = (ulong)destCursor,
@@ -477,7 +526,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     /// <summary>Frees the buffers of <see cref="TryLoadTransientBatch"/> and the batch heap behind them.</summary>
     internal void ReleaseTransientBatch(List<VulkanDevice.Buffer> buffers)
     {
-        foreach (var b in buffers) b.Dispose();
+        foreach (var b in buffers) ReleaseTransient(b);
         buffers.Clear();
         if (_scratch is { } h)
         {
@@ -492,6 +541,9 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     internal void ReleaseTransient(VulkanDevice.Buffer buf)
     {
         buf.Dispose();                       // drops the sub-buffer's slab reference; the scratch heap itself stays for the next transient load
+        // #2491 review: a committed transient's record goes with it (per-layer streaming would otherwise grow _heaps, and every Place scan, until Seal).
+        // Its D3D12 side was already dropped by the buffer's free hook.
+        if (_committed) _heaps.RemoveAll(h => h.Committed && ReferenceEquals(h.Slab, buf));
     }
 
     private bool TryLoadCore(nint srcPtr, long bytes, bool transient, out VulkanDevice.Buffer? buf)
@@ -549,7 +601,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
                 OptionsWord0 = 0,
                 OptionsWord1 = 2, // source = FILE (bit 0 = 0), destination = BUFFER (bits 1..7 = 1)
                 SourceFile = dsFile,
-                SourceOffset = (ulong)fileCursor,
+                SourceOffset = (ulong)(InjectFault == CommittedFault.Read && heap.Committed ? fileCursor + (1L << 40) : fileCursor),   // injected: past EOF
                 SourceSize = chunk,
                 DestResource = heap.Resource,
                 DestOffset = (ulong)destCursor,
@@ -774,9 +826,12 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         // D3D12 places a committed buffer in 64 KiB pages; size the resource (and the Vulkan buffer the dedicated import binds) to whole pages
         // so the imported allocation and the D3D12 resource agree on the size. The tensor buffer still reports the tensor's padded size.
         long resourceBytes = AlignUp(padded, 64L << 10);
-        if (_inflightBytes >= RetireWindowBytes) DrainAndRetire();
-        if (!AdmitAgainstBudget(resourceBytes, out why)) return null;
-        int hr = D3dNative.CreateCommittedBufferResource(_d3dDevice, (ulong)resourceBytes, D3dNative.HeapFlagShared, out nint resource);
+        if (!_batchCarving && _inflightBytes >= RetireWindowBytes) DrainAndRetire();
+        if (!AdmitAgainstBudget(resourceBytes, out why, allowRetire: !_batchCarving)) return null;
+        nint resource = 0;
+        int hr = InjectFault == CommittedFault.CreateResource
+            ? unchecked((int)0x80004005)
+            : D3dNative.CreateCommittedBufferResource(_d3dDevice, (ulong)resourceBytes, D3dNative.HeapFlagShared, out resource);
         if (hr < 0) { why = $"CreateCommittedResource(0x{hr:X8}; {Diagnose()})"; return null; }
         nint sharedHandle = 0;
         VulkanDevice.Buffer? buf = null;
@@ -784,7 +839,8 @@ internal sealed unsafe class DirectWeightStore : IDisposable
         {
             hr = D3dNative.CreateSharedHandle(_d3dDevice, resource, out sharedHandle);
             if (hr < 0) { why = $"CreateSharedHandle(resource)(0x{hr:X8})"; return null; }
-            buf = _device.TryImportD3D12Resource(sharedHandle, resourceBytes, padded, out why);
+            buf = InjectFault == CommittedFault.Import ? null : _device.TryImportD3D12Resource(sharedHandle, resourceBytes, padded, out why);
+            if (InjectFault == CommittedFault.Import) why = "injected_import_failure";
             if (buf is null) return null;
             var heap = new Heap { Resource = resource, Slab = buf, Dedicated = true, Committed = true, Used = padded };
             Interlocked.Increment(ref s_liveD3dHeaps);   // counted like a heap: it is charged on the D3D12 side until released (#2044)
@@ -885,15 +941,20 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     }
 
     /// <summary>Checks D3D12's own usage/budget (what the OS acts on) before a heap is created; retires finished heaps once if over.</summary>
-    private bool AdmitAgainstBudget(long bytes, out string why)
+    private bool AdmitAgainstBudget(long bytes, out string why, bool allowRetire = true)
     {
         why = string.Empty;
         if (_adapter == 0 || D3dNative.QueryVideoMemoryInfo(_adapter, false, out var info) < 0) return true;
-        if (AdmitHeap((long)info.CurrentUsage, (long)info.Budget, bytes, BudgetFraction)) return true;
+        if (AdmitHeap((long)info.CurrentUsage, (long)info.Budget, bytes, BudgetFractionValue)) return true;
+        if (!allowRetire)
+        {
+            why = $"d3d12_budget(usage {info.CurrentUsage >> 20} MiB + 2 x {bytes >> 20} MiB exceeds {(int)(BudgetFractionValue * 100)}% of {info.Budget >> 20} MiB; no retire mid-batch)";
+            return false;
+        }
         DrainAndRetire(); // finished heaps give back their D3D12-side charge
         if (D3dNative.QueryVideoMemoryInfo(_adapter, false, out info) < 0
-            || AdmitHeap((long)info.CurrentUsage, (long)info.Budget, bytes, BudgetFraction)) return true;
-        why = $"d3d12_budget(usage {info.CurrentUsage >> 20} MiB + 2 x {bytes >> 20} MiB exceeds {(int)(BudgetFraction * 100)}% of {info.Budget >> 20} MiB)";
+            || AdmitHeap((long)info.CurrentUsage, (long)info.Budget, bytes, BudgetFractionValue)) return true;
+        why = $"d3d12_budget(usage {info.CurrentUsage >> 20} MiB + 2 x {bytes >> 20} MiB exceeds {(int)(BudgetFractionValue * 100)}% of {info.Budget >> 20} MiB)";
         // No per-store warning here: the declined tensors are counted in the model ledger and VulkanModelLoader prints ONE warning per load (#2044).
         return false;
     }
@@ -907,6 +968,7 @@ internal sealed unsafe class DirectWeightStore : IDisposable
     /// </summary>
     private void DrainAndRetire()
     {
+        if (_inBatchCarve) RetiresDuringBatchCarve++;
         WaitAll();
         foreach (var h in _heaps)
             if (h.Dedicated) h.ReleaseD3d();   // the transient scratch heap is deliberately kept: it is reused until Seal

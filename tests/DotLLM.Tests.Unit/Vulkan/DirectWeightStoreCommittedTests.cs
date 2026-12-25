@@ -147,6 +147,177 @@ public sealed class DirectWeightStoreCommittedTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>
+    /// #2491 review (HIGH): while a committed-mode batch carves, a later item's budget admission must not retire (release the D3D12 side of) the
+    /// items already carved, whose reads are not yet enqueued. The budget fraction is set so the FIRST item admits and the SECOND fails its first
+    /// admission check, which is exactly where the pre-fix code called DrainAndRetire. The mutant restores that
+    /// retire (mutant: `_batchCarving = false;` in TryLoadTransientBatch; RetiresDuringBatchCarve becomes 1; the enqueue guard then declines instead of writing through a released resource).
+    /// </summary>
+    [SkippableFact]
+    public void Batch_BudgetAdmissionMidBatch_NeverRetiresCarvedResources()
+    {
+        WithCommittedStore((device, store) =>
+        {
+            const int S = 128 << 20;
+            byte[] u = RandomBytes(S, seed: 51), v = RandomBytes(S, seed: 52);
+            string path = WriteGguf(("u", u), ("v", v));
+            try
+            {
+                using var gguf = GgufFile.Open(path);
+                long budget = store.D3d12LocalBudgetBytes(), usage0 = store.D3d12LocalUsageBytes();
+                Skip.If(budget <= 0, "D3D12 budget unknown");
+                int live0 = DirectWeightStore.LiveD3d12Heaps, tracked0 = store.TrackedHeapCount;
+                store.BudgetFractionValue = (usage0 + 2.5 * S) / budget;   // item 1: usage0 + 2S fits; item 2: usage0 + charge(item 1) + 2S does not
+
+                bool ok = store.TryLoadTransientBatch(
+                    [(gguf.TensorDataPointer(gguf.TensorsByName["u"]), u.Length), (gguf.TensorDataPointer(gguf.TensorsByName["v"]), v.Length)], out var batch);
+                output.WriteLine($"batch ok={ok} reason='{store.LastFallbackReason}' retiresDuringCarve={store.RetiresDuringBatchCarve} usage0={usage0 >> 20} MiB budget={budget >> 20} MiB");
+
+                Assert.Equal(0, store.RetiresDuringBatchCarve);
+                Assert.NotEqual(DirectWeightStore.BatchResourceRetired, store.LastFallbackReason);
+                if (ok)
+                {
+                    Assert.True(ReadBack(device, batch[0]).AsSpan().SequenceEqual(u));
+                    Assert.True(ReadBack(device, batch[1]).AsSpan().SequenceEqual(v));
+                    store.ReleaseTransientBatch(batch);
+                }
+                else Assert.Contains("d3d12_budget", store.LastFallbackReason);
+                Assert.Equal(live0, DirectWeightStore.LiveD3d12Heaps);
+                Assert.Equal(tracked0, store.TrackedHeapCount);
+            }
+            finally { s_deleteAfterForget.Add(path); }
+        });
+    }
+
+    /// <summary>#2491 review (MEDIUM): transient committed records are dropped on release, so per-layer streaming does not grow the store until Seal.</summary>
+    [SkippableFact]
+    public void TransientCommittedRecords_AreDroppedOnRelease()
+    {
+        WithCommittedStore((device, store) =>
+        {
+            byte[] t = RandomBytes(256 << 10, seed: 61), w = RandomBytes(192 << 10, seed: 62);
+            string path = WriteGguf(("t", t), ("w", w));
+            try
+            {
+                using var gguf = GgufFile.Open(path);
+                nint P(string n) => gguf.TensorDataPointer(gguf.TensorsByName[n]);
+                int tracked0 = store.TrackedHeapCount, live0 = DirectWeightStore.LiveD3d12Heaps;
+                for (int i = 0; i < 12; i++)
+                {
+                    Assert.True(store.TryLoadTransient(P("t"), t.Length, out var tb), store.LastFallbackReason);
+                    store.ReleaseTransient(tb!);
+                    Assert.True(store.TryLoadTransientBatch([(P("t"), t.Length), (P("w"), w.Length)], out var batch), store.LastFallbackReason);
+                    store.ReleaseTransientBatch(batch);
+                }
+                output.WriteLine($"tracked {tracked0} -> {store.TrackedHeapCount}, live D3D12 {live0} -> {DirectWeightStore.LiveD3d12Heaps}");
+                Assert.Equal(tracked0, store.TrackedHeapCount);
+                Assert.Equal(live0, DirectWeightStore.LiveD3d12Heaps);
+            }
+            finally { s_deleteAfterForget.Add(path); }
+        });
+    }
+
+    /// <summary>#2491 review (MEDIUM): a failed resource create or import declines cleanly (no D3D12 object, record or device memory left behind).</summary>
+    [SkippableTheory]
+    [InlineData("CreateResource", "CreateCommittedResource(0x80004005")]
+    [InlineData("Import", "injected_import_failure")]
+    public void CommittedPlacementFailure_DeclinesWithoutLeaks(string fault, string expectedReason)
+    {
+        WithCommittedStore((device, store) =>
+        {
+            byte[] a = RandomBytes(1 << 20, seed: 71);
+            string path = WriteGguf(("a", a));
+            try
+            {
+                using var gguf = GgufFile.Open(path);
+                int live0 = DirectWeightStore.LiveD3d12Heaps, tracked0 = store.TrackedHeapCount;
+                long dev0 = device.LiveBytesTotal();
+                store.InjectFault = Enum.Parse<DirectWeightStore.CommittedFault>(fault);
+                Assert.False(store.TryLoad(gguf.TensorDataPointer(gguf.TensorsByName["a"]), a.Length, out var buf));
+                Assert.Null(buf);
+                Assert.Contains(expectedReason, store.LastFallbackReason);
+                Assert.False(store.TryLoadTransient(gguf.TensorDataPointer(gguf.TensorsByName["a"]), a.Length, out _));
+                Assert.Equal(live0, DirectWeightStore.LiveD3d12Heaps);
+                Assert.Equal(tracked0, store.TrackedHeapCount);
+                Assert.Equal(dev0, device.LiveBytesTotal());
+            }
+            finally { s_deleteAfterForget.Add(path); }
+        });
+    }
+
+    /// <summary>#2491 review (MEDIUM): a failed DirectStorage read in committed mode throws (weights incomplete) and leaves nothing behind, for a persistent load
+    /// (at WaitAll), a transient load and a transient batch. One device per path: a queue's error record is not reset.</summary>
+    [SkippableTheory]
+    [InlineData("persistent")]
+    [InlineData("transient")]
+    [InlineData("batch")]
+    public void CommittedReadFailure_ThrowsAndReleases(string path)
+    {
+        WithCommittedStore((device, store) =>
+        {
+            byte[] a = RandomBytes(1 << 20, seed: 81), b = RandomBytes(96 << 10, seed: 82);
+            string file = WriteGguf(("a", a), ("b", b));
+            try
+            {
+                using var gguf = GgufFile.Open(file);
+                nint P(string n) => gguf.TensorDataPointer(gguf.TensorsByName[n]);
+                int live0 = DirectWeightStore.LiveD3d12Heaps, tracked0 = store.TrackedHeapCount;
+                store.InjectFault = DirectWeightStore.CommittedFault.Read;
+                switch (path)
+                {
+                    case "persistent":
+                        Assert.True(store.TryLoad(P("a"), a.Length, out var buf), store.LastFallbackReason);
+                        Assert.Throws<IOException>(store.WaitAll);
+                        buf!.Dispose();
+                        store.Seal();
+                        break;
+                    case "transient":
+                        Assert.Throws<IOException>(() => store.TryLoadTransient(P("a"), a.Length, out _));
+                        Assert.Equal(tracked0, store.TrackedHeapCount);
+                        break;
+                    default:
+                        Assert.Throws<IOException>(() => store.TryLoadTransientBatch([(P("a"), a.Length), (P("b"), b.Length)], out _));
+                        Assert.Equal(tracked0, store.TrackedHeapCount);
+                        break;
+                }
+                Assert.Equal(live0, DirectWeightStore.LiveD3d12Heaps);
+            }
+            finally
+            {
+                try { store.Seal(); } catch (IOException) { /* the failed read is the subject */ }
+                s_deleteAfterForget.Add(file);
+            }
+        });
+    }
+
+    private static readonly List<string> s_deleteAfterForget = [];
+
+    /// <summary>Runs <paramref name="body"/> against a fresh device whose store is forced into committed mode (<c>DOTLLM_VULKAN_DS_COMMITTED=1</c>).</summary>
+    private static void WithCommittedStore(Action<VulkanDevice, DirectWeightStore> body)
+    {
+        string? prior = Environment.GetEnvironmentVariable(DirectWeightStore.CommittedEnvVar);
+        Environment.SetEnvironmentVariable(DirectWeightStore.CommittedEnvVar, "1");
+        try
+        {
+            using var device = CreateDeviceOrSkip();
+            Skip.IfNot(device.CanImportD3D12Resource, "the driver cannot import D3D12 committed resources");
+            var store = DirectWeightStore.For(device);
+            Skip.If(store is null, "DirectStorage unavailable: " + DirectWeightStore.UnavailableReason(device));
+            Assert.True(store!.CommittedMode);
+            try { body(device, store); }
+            finally
+            {
+                DirectWeightStore.Forget(device);   // closes the store's DirectStorage file handles, so the fixtures can be deleted
+                foreach (string f in s_deleteAfterForget) File.Delete(f);
+                s_deleteAfterForget.Clear();
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(DirectWeightStore.CommittedEnvVar, prior);
+        }
+    }
+
     private static VulkanDevice CreateDeviceOrSkip()
     {
         Skip.IfNot(OperatingSystem.IsWindows(), "DirectStorage is Windows-only.");
