@@ -209,13 +209,9 @@ public sealed class Neutrino2TrellisRealFileTests
         using var g = GgufFile.Open(r.Path!);
 
         string L = $"L{layer:00}";
-        int n = 2304, k = kind == "gu" ? 2304 : 1152, blocksPerRow = k / Neutrino2Codecs.TrellisBlockWeights;
-        var rates = MemoryMarshal.Cast<byte, sbyte>(srv.Bytes(srv[$"{L}/{kind}::rates"]));
-        int rate = rates[expert], rank = 0;
-        for (int e = 0; e < expert; e++) if (rates[e] == rate) rank++;
-        int bb = Neutrino2Codecs.TrellisBlockBytes(rate);
-        var pay = srv.Bytes(srv[$"{L}/{kind}::p_r{rate}"]).Slice(rank * n * blocksPerRow * bb, n * blocksPerRow * bb);
-        var alpha = srv.Bytes(srv[$"{L}/{kind}::alpha"]);
+        int n = 2304, k = kind == "gu" ? 2304 : 1152;
+        var ex = srv.ExpertTrellis(layer, kind, expert, n, k);
+        int rate = ex.Rate, blocksPerRow = ex.BlocksPerRow;
         var lut = MemoryMarshal.Cast<byte, sbyte>(srv.Bytes(srv["lut/exp_lut_i8"]));
         float[] sg = MemoryMarshal.Cast<byte, float>(mac.Bytes(mac[$"{L}.sg.{kind}"])).ToArray();
         float[] q = MemoryMarshal.Cast<byte, float>(mac.Bytes(mac[$"{L}.Q.{kind}"])).ToArray();
@@ -234,10 +230,10 @@ public sealed class Neutrino2TrellisRealFileTests
         {
             DotLLM.Cpu.Kernels.Dequantize.DequantizeNvfp4(expBase + (nint)((long)row * k / 64 * 36), k, w);
             Neutrino2Codecs.ApplyR51(w, sg, q, kq);
-            float a = Neutrino2Codecs.F16(alpha, expert * n + row);
+            float a = ex.Alpha(row);
             for (int b = 0; b < blocksPerRow; b++)
             {
-                var blk = pay.Slice((row * blocksPerRow + b) * bb, bb);
+                var blk = ex.Block(row, b);
                 Neutrino2Codecs.DecodeTrellisBlock(blk, rate, lut, hash, a, d.AsSpan(b * 576, 576));
                 Neutrino2Codecs.DecodeTrellisBlock(blk, rate, lut, bad, a, db.AsSpan(b * 576, 576));
             }

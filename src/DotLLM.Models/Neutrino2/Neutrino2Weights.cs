@@ -134,6 +134,27 @@ public sealed unsafe class Neutrino2Weights : IDisposable
     /// <summary>Looks up an entry by <see cref="Neutrino2Entry.Key"/>.</summary>
     public bool TryGet(string key, out Neutrino2Entry entry) => _byKey.TryGetValue(key, out entry!);
 
+    /// <summary>
+    /// Locates one expert's trellis payload in a <b>server</b> container (#2498): experts of rate <c>r</c> are stored in index
+    /// order in <c>{layer}/{kind}::p_r{r}</c>, each as <paramref name="rows"/> × (<paramref name="cols"/>/576) blocks, row-major.
+    /// <paramref name="kind"/> is <c>gu</c> (gate/up) or <c>dn</c> (down).
+    /// </summary>
+    public Neutrino2ExpertTrellis ExpertTrellis(int layer, string kind, int expert, int rows, int cols)
+    {
+        if (Flavor != Neutrino2Flavor.Server) throw new InvalidOperationException("Expert trellis payloads are read from the server container.");
+        string g = $"L{layer:00}/{kind}::";
+        var rates = Bytes(this[g + "rates"]);
+        if ((uint)expert >= (uint)rates.Length) throw new ArgumentOutOfRangeException(nameof(expert));
+        int rate = (sbyte)rates[expert], rank = 0;
+        for (int e = 0; e < expert; e++) if ((sbyte)rates[e] == rate) rank++;
+        int blocksPerRow = cols / Neutrino2Codecs.TrellisBlockWeights;
+        long expertBytes = (long)rows * blocksPerRow * Neutrino2Codecs.TrellisBlockBytes(rate);
+        var pay = Bytes(this[g + $"p_r{rate}"]);
+        var alpha = Bytes(this[g + "alpha"]);
+        return new Neutrino2ExpertTrellis(pay.Slice(checked((int)(rank * expertBytes)), checked((int)expertBytes)),
+            alpha.Slice(expert * rows * 2, rows * 2), rate, blocksPerRow);
+    }
+
     /// <summary>Looks up an entry by key or throws <see cref="KeyNotFoundException"/>.</summary>
     public Neutrino2Entry this[string key] =>
         _byKey.TryGetValue(key, out var e) ? e : throw new KeyNotFoundException($"Neutrino-2 entry '{key}' not found.");
@@ -271,4 +292,25 @@ public sealed unsafe class Neutrino2Weights : IDisposable
         j.CopyTo(b, 16);
         return b;
     }
+}
+
+/// <summary>One expert's trellis payload (row-major blocks), its per-row f16 <c>alpha</c>, rate and blocks per row.</summary>
+public readonly ref struct Neutrino2ExpertTrellis(ReadOnlySpan<byte> payload, ReadOnlySpan<byte> alphaF16, int rate, int blocksPerRow)
+{
+    /// <summary>Row-major trellis blocks of this expert.</summary>
+    public ReadOnlySpan<byte> Payload { get; } = payload;
+    /// <summary>Per-output-row f16 scale.</summary>
+    public ReadOnlySpan<byte> AlphaF16 { get; } = alphaF16;
+    /// <summary>Bits per 4-weight step (4..8).</summary>
+    public int Rate { get; } = rate;
+    /// <summary>Trellis blocks per row.</summary>
+    public int BlocksPerRow { get; } = blocksPerRow;
+    /// <summary>Block <paramref name="b"/> of row <paramref name="row"/>.</summary>
+    public ReadOnlySpan<byte> Block(int row, int b)
+    {
+        int bb = Neutrino2Codecs.TrellisBlockBytes(Rate);
+        return Payload.Slice((row * BlocksPerRow + b) * bb, bb);
+    }
+    /// <summary>Row <paramref name="row"/>'s alpha.</summary>
+    public float Alpha(int row) => Neutrino2Codecs.F16(AlphaF16, row);
 }
