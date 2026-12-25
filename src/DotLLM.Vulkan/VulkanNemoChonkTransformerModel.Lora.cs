@@ -72,6 +72,12 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
     internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanNemoChonkTransformerModel), PackExperts: true,
         ExpertNaming: VulkanLoraAdapter.ExpertSiteNaming.Olala, ModelSiteDora: true, LayerSiteDora: true);
 
+    /// <summary>The site names this host's admission accepts (#2215; routed experts as the <c>.0</c> sample of <c>ffn_{up,down}_exps.{j}</c>): every <see cref="NemoChonkLoraSites"/> site.</summary>
+    internal static readonly string[] VulkanLoraSiteNames = [.. NemoChonkLoraSites.DenseSites, NemoChonkLoraSites.ExpertUpPrefix + "0", NemoChonkLoraSites.ExpertDownPrefix + "0"];
+
+    /// <summary>True when <paramref name="proj"/> is a nemochonk LoRA site (any expert index).</summary>
+    internal static bool IsVulkanLoraSiteName(string proj) => NemoChonkLoraSites.IsSite(proj);
+
     /// <summary>Test seam (mutants), default none.</summary>
     internal NemoChonkVkLoraMutant LoraMutant { get; set; }
 
@@ -138,7 +144,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
             if (!l.IsMoe || e >= _E) return null;
             var d = _gguf.TensorsByName[Name(up ? "ffn_up_exps" : "ffn_down_exps")];
             var m = up ? l.UpExps! : l.DownExps!;
-            int rows = m.Out / _E;
+            int rows = m.Out;   // a bank's Mat describes ONE expert's matrix (rows per expert); the experts follow back to back
             long expertBytes = Dequantize.RowByteSize(m.In, m.Qt) * (long)rows;
             return new DoraBaseSite(_gguf.TensorDataPointer(d) + (nint)(e * expertBytes), m.Qt, rows, m.In);
         }

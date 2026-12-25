@@ -301,8 +301,9 @@ public sealed unsafe class NemoChonkVulkanLoraTests
     }
 
     /// <summary>
-    /// The shipped formats (F16 activations, F16 factors, BF16 tmp) against the same merged oracle: the gate is the base F16 arm's own measured parity (PR #2495) with headroom, so this
-    /// proves the production path applies the adapter, not only the F32 measurement arm.
+    /// The shipped formats (F16 activations, F16 factors, BF16 tmp) against the same merged oracle, at a realistic amplitude (the adapter still moves the model by 2-15 nats of mean KL).
+    /// Gated at the base F16 arm's own tiny-model gates (max 5e-2, mean 2e-3, PR #2495), so the production path is proven to apply the adapter, not only the F32 arm. Measured: LoRA mean 2.1e-4,
+    /// DoRA 2.7e-4. At the 6x stronger amplitude of the F32-arm tests the error grows to 1.3e-2: F16 factors alone add 7e-4 and BF16 tmp alone 1.3e-3 on the F32 arm (recorded in the PR).
     /// </summary>
     [SkippableTheory]
     [InlineData(false)]
@@ -310,12 +311,15 @@ public sealed unsafe class NemoChonkVulkanLoraTests
     public void ShippedFormats_MatchMergedOracle(bool dora)
     {
         using var r = Open(NemoChonkVkActivation.F16);
-        var ad = Adapter(r, dora ? "all-dora" : "all", AllSites(r.Config), dora);
+        r.Vk.FactorFormatOverride = VulkanLoraAdapter.FactorFormat.F16;
+        r.Vk.LoraTmpF32Override = false;
+        var ad = Adapter(r, dora ? "all-dora" : "all", AllSites(r.Config), dora, amp: 0.05f);
         r.Vk.RequireAdapterAcceptable(ad);
         var oracle = Oracle(r, ad);
         var (max, mean, effect) = Measure(r, ad, oracle);
         _out.WriteLine($"shipped formats {(dora ? "DoRA" : "LoRA")}: max KL {max:E3}, mean {mean:E3}; adapter effect {effect:E3}");
-        Assert.True(mean < 1e-2 && mean < effect / 10, $"shipped formats: mean KL {mean:E3} (effect {effect:E3})");
+        Assert.True(effect > 0.5, $"the adapter barely moves the model (effect {effect:E3})");
+        Assert.True(max < 5e-2 && mean < 2e-3, $"shipped formats: max KL {max:E3} (gate 5e-2), mean {mean:E3} (gate 2e-3)");
     }
 
     /// <summary>An adapter-bound sequence refuses to continue under another adapter (or none); position 0 starts over.</summary>
@@ -326,7 +330,9 @@ public sealed unsafe class NemoChonkVulkanLoraTests
         var ad = Adapter(r, "bind", [(0, NemoChonkLoraSites.AttnQ)], dora: false);
         r.Vk.ResetSequenceState();
         r.Vk.Forward(r.Ids.AsSpan(0, 4), [0, 1, 2, 3], -1, null, ad).Dispose();
-        Assert.ThrowsAny<Exception>(() => r.Vk.Forward(r.Ids.AsSpan(4, 1), [4], -1).Dispose());
+        var ex = Assert.Throws<InvalidOperationException>(() => r.Vk.Forward(r.Ids.AsSpan(4, 1), [4], -1).Dispose());
+        Assert.Contains("nemochonk Vulkan sequence state", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(4, r.Vk.Length);   // refused before any state change
         r.Vk.Forward(r.Ids.AsSpan(0, 2), [0, 1], -1).Dispose();   // position 0: a new, unbound-to-the-adapter sequence
     }
 }
