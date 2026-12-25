@@ -52,21 +52,28 @@ public sealed class NemoChonkVulkanTests
         public void Dispose() { Vk.Dispose(); Cpu.Dispose(); Device.Dispose(); File.Dispose(); }
     }
 
-    private static Fixture Open(NemoChonkVkActivation act, int maxChunk = 512)
+    /// <summary>The production indexer shape: the parity file with top_k 2048 (<c>NEMOCHONK_TINY_DENSE=parity NEMOCHONK_TINY_TOPK=2048</c>).</summary>
+    private static string K2048Path => Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_TINY_PARITY_K2048")
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "test-cache", "nemochonk-tiny-parity-k2048", "nemochonk-tiny-parity-k2048.gguf");
+
+    private static Fixture Open(NemoChonkVkActivation act, int maxChunk = 512, string? path = null, int nIds = 64)
     {
         SkipUnlessGpu();
-        Skip.IfNot(File.Exists(TinyPath), $"tiny nemochonk parity file not generated ({TinyPath}); see generate_nemochonk_tiny.py");
-        var file = GgufFile.Open(TinyPath);
+        path ??= TinyPath;
+        Skip.IfNot(File.Exists(path), $"tiny nemochonk parity file not generated ({path}); see generate_nemochonk_tiny.py");
+        var file = GgufFile.Open(path);
         var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
         var dev = VulkanDevice.Create();
         var vk = VulkanNemoChonkTransformerModel.BuildFromGguf(dev, file, cfg, SpvDir(), new NemoChonkVulkanOptions(act, maxChunk, AllowF32Weights: true));
         var cpu = NemoChonkTransformerModel.LoadFromGguf(file, cfg, ThreadingConfig.Auto);
         var tok = GgufBpeTokenizerFactory.Load(file.Metadata);
-        string corpus = File.ReadAllText(Path.Combine(Path.GetDirectoryName(TinyPath)!, "tiny-corpus.txt"));
-        int[] enc = tok.Encode(corpus);
-        var ids = new int[64];
+        string corpusPath = Path.Combine(Path.GetDirectoryName(path)!, "tiny-corpus.txt");
+        if (!File.Exists(corpusPath)) corpusPath = Path.Combine(Path.GetDirectoryName(TinyPath)!, "tiny-corpus.txt");
+        int[] enc = tok.Encode(File.ReadAllText(corpusPath));
+        int skip = enc[0] == 1 ? 1 : 0;
+        var ids = new int[nIds];
         ids[0] = 1;   // BOS
-        Array.Copy(enc, enc[0] == 1 ? 1 : 0, ids, 1, 63);
+        for (int i = 1; i < nIds; i++) ids[i] = enc[skip + (i - 1) % (enc.Length - skip)];   // the corpus repeated when nIds exceeds it
         return new Fixture { File = file, Device = dev, Vk = vk, Cpu = cpu, Ids = ids };
     }
 
@@ -206,9 +213,14 @@ public sealed class NemoChonkVulkanTests
         using (f.Cpu.Forward(f.Ids, pos, -1)) { }
         using (f.Vk.Forward(f.Ids, pos, -1)) { }
         var bad = new List<string>();
+        // Every site the CPU host traces must be traced by the Vulkan host (a dropped site would otherwise pass silently); the Vulkan host also traces
+        // streams 1 and 2 and the attention output, which the CPU host does not emit.
+        var missing = cpu.Keys.Except(vk.Keys).ToList();
+        Assert.True(missing.Count == 0, "Vulkan host does not trace: " + string.Join(", ", missing));
+        Assert.True(cpu.Count >= 30, $"only {cpu.Count} CPU trace sites");
         foreach (var (name, c) in cpu)
         {
-            if (!vk.TryGetValue(name, out var g)) continue;
+            var g = vk[name];
             int n = Math.Min(c.Length, g.Length);
             double maxAbs = 0, scale = 1e-6; int at = 0;
             for (int i = 0; i < n; i++) { double d = Math.Abs(c[i] - g[i]); if (d > maxAbs) { maxAbs = d; at = i; } scale = Math.Max(scale, Math.Abs(c[i])); }
@@ -217,6 +229,58 @@ public sealed class NemoChonkVulkanTests
             if (rel > 1e-2) bad.Add(name);
         }
         Assert.True(bad.Count == 0, "divergent: " + string.Join(", ", bad));
+    }
+
+    /// <summary>
+    /// The production indexer shape, which the top_k 8 file cannot reach: top_k 2048 and a 2400-token prefill (512-token internal chunks), so the
+    /// selection is dense up to position 2047, takes the sparse path from 2048 (the radix select and ascending compaction over 2048+ candidates, the
+    /// MQA's 2048-entry shared score buffer), and crosses a chunk boundary there. F32 arm against the CPU host on the rows around the boundary and a
+    /// stride elsewhere (a full 2400 x 262144 logits copy per host would be 2.5 GB). Also runs the IndexerTopKHalved mutant on this shape.
+    /// </summary>
+    [SkippableFact]
+    public void Tiny_TopK2048_LongPrefill_MatchesCpuHost()
+    {
+        const int N = 2400;
+        using var f = Open(NemoChonkVkActivation.F32, 512, K2048Path, N);
+        Assert.Equal(2048, f.Cpu.Config.NemoChonk!.IndexerTopK);
+        static bool Keep(int p) => p % 64 == 0 || (p >= 2032 && p < 2112) || p >= N - 16;
+        float[][] Run(IModel m)
+        {
+            int V = m.Config.VocabSize;
+            var kept = new List<float[]>();
+            m.ResetSequenceState();
+            for (int at = 0; at < N; at += 300)   // 300-token calls: not aligned with the 512-token internal chunks or with 2048
+            {
+                int len = Math.Min(300, N - at);
+                using var t = m.Forward(f.Ids.AsSpan(at, len), Enumerable.Range(at, len).ToArray(), -1);
+                for (int r = 0; r < len; r++)
+                    if (Keep(at + r)) kept.Add(Rows(t, len, V).AsSpan(r * V, V).ToArray());
+            }
+            return kept.ToArray();
+        }
+        var a = Run(f.Cpu);
+        (double Max, double Mean, int Flips, double MeanSparse) Cmp(float[][] b)
+        {
+            double max = 0, sum = 0, sparse = 0; int flips = 0, ns = 0, k = 0;
+            for (int p = 0; p < N; p++)
+            {
+                if (!Keep(p)) continue;
+                double kl = Kl(a[k], b[k]);
+                max = Math.Max(max, kl); sum += kl;
+                if (p >= 2048) { sparse += kl; ns++; }
+                if (Argmax(a[k]) != Argmax(b[k])) flips++;
+                k++;
+            }
+            return (max, sum / a.Length, flips, sparse / ns);
+        }
+        var clean = Cmp(Run(f.Vk));
+        _output.WriteLine($"top_k 2048, {N}-token prefill, {a.Length} rows: max KL {clean.Max:E3}, mean {clean.Mean:E3} (rows >= 2048: {clean.MeanSparse:E3}), top-1 flips {clean.Flips}");
+        f.Vk.Mutant = NemoChonkVkMutant.IndexerTopKHalved;
+        var mut = Cmp(Run(f.Vk));
+        _output.WriteLine($"IndexerTopKHalved: mean KL {mut.Mean:E3} (rows >= 2048: {mut.MeanSparse:E3})");
+        var g = Gate(NemoChonkVkActivation.F32);
+        Assert.True(clean.Max < g.MaxKl && clean.Mean < g.MeanKl, $"clean: max {clean.Max:E3} mean {clean.Mean:E3}");
+        Assert.True(mut.MeanSparse > 10 * g.MeanKl, $"IndexerTopKHalved survived at top_k 2048: {mut.MeanSparse:E3}");
     }
 
     public static TheoryData<string> Mutants()
