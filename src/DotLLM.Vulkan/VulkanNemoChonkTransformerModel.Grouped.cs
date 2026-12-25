@@ -19,6 +19,9 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
     /// </summary>
     internal const int DefaultGroupedMinRows = 64;
 
+    /// <summary>Most routed rows one grouped chunk takes: the gather's x dispatch is one workgroup per row, and 65535 is Vulkan's guaranteed maxComputeWorkGroupCount.</summary>
+    internal const int MaxGroupedRows = 65535;
+
     private MoeExpertOffsetsKernel? _gOffsets;
     private MoeBuildTileListKernel? _gTiles;
     private MoeGroupedMatmulMxfp4F16ActKernel? _gGemm;
@@ -37,6 +40,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
         get
         {
             if (GroupedMinRowsOverride is { } o) return o;
+            // DOTLLM_NEMOCHONK_VK_GROUPED_MIN_ROWS: routed rows (tokens x experts used) from which a nemochonk Vulkan MoE chunk takes the grouped MXFP4 expert GEMM (default 64; 0 disables it, keeping the per-row GEMVs).
             string? env = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_GROUPED_MIN_ROWS");
             return env is not null && int.TryParse(env, out int v) ? v : DefaultGroupedMinRows;
         }
@@ -47,6 +51,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
         if (_opt.Activation != NemoChonkVkActivation.F16 || _gUnavailable) return false;
         int min = GroupedMinRows;
         if (min <= 0 || T * _K < min) return false;
+        if ((long)T * _K > MaxGroupedRows) return false;   // the gather dispatches one workgroup per routed row on x (Vulkan's guaranteed limit 65535)
         if (l.UpExps!.Qt != QuantizationType.MXFP4 || l.DownExps!.Qt != QuantizationType.MXFP4) return false;
         if (_lat % MoeGroupedMatmulMxfp4F16ActKernel.KGroup != 0 || ffe % MoeGroupedMatmulMxfp4F16ActKernel.KGroup != 0) return false;
         // Expert-site LoRA / DoRA runs on the per-row kernels (its delta and DoRA g are per (token, slot) row); other adapter sites do not block.
@@ -80,10 +85,11 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
     private void RecordGroupedExperts(Layer l, int T, int ffe)
     {
         int rows = T * _K;
+        if (rows > MaxGroupedRows) throw new InvalidOperationException($"grouped expert chunk of {rows} routed rows exceeds the gather's {MaxGroupedRows}-workgroup dispatch");
         uint mx = Mutant switch { NemoChonkVkMutant.Mxfp4NibbleSwap => 1u, NemoChonkVkMutant.Mxfp4ScaleOffByOne => 2u, _ => 0u } << 8;
-        uint drop = Mutant == NemoChonkVkMutant.GroupedDropLastTile ? 1u << 16 : 0u;
+        uint drop = Mutant == NemoChonkVkMutant.GroupedDropLastTile ? 1u << 16 : Mutant == NemoChonkVkMutant.GroupedLocalRowBaseDropped ? 1u << 17 : 0u;
         uint upAct = Mutant == NemoChonkVkMutant.NoReluClamp ? 1u : 3u;
-        uint combineMut = Mutant switch { NemoChonkVkMutant.GroupedCombineUnweighted => 1u, NemoChonkVkMutant.GroupedCombineSlotShift => 2u, _ => 0u };
+        uint combineMut = Mutant switch { NemoChonkVkMutant.GroupedCombineUnweighted => 1u, NemoChonkVkMutant.GroupedCombineSlotShift => 2u, NemoChonkVkMutant.GroupedCombineWeightShift => 3u, _ => 0u };
 
         // These kernels record directly (not through Run), so flush the hazard tracker: the router and latent-down writes must be visible.
         FlushPending();

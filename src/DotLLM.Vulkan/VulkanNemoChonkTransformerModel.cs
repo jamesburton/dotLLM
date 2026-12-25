@@ -83,6 +83,10 @@ internal enum NemoChonkVkMutant
     GroupedCombineUnweighted,
     /// <summary>Grouped expert prefill (#2501): the combine reads slot (s + 1) mod top-k's expert row for slot s (a permutation off-by-one).</summary>
     GroupedCombineSlotShift,
+    /// <summary>Grouped expert prefill (#2501): the combine weights slot s's row with slot (s + 1) mod top-k's routing weight (an off-by-one on the weight index).</summary>
+    GroupedCombineWeightShift,
+    /// <summary>Grouped expert prefill (#2501): the grouped GEMM drops each tile's local-row offset (an expert's rows 16+ are never computed).</summary>
+    GroupedLocalRowBaseDropped,
 }
 
 /// <summary>
@@ -541,6 +545,18 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         Trace(name, offset == 0 ? all : all.AsSpan((int)offset).ToArray(), rows, cols);
     }
 
+    /// <summary>Traces a uint buffer (expert ids) as float values.</summary>
+    private void TraceIds(string name, VulkanDevice.Buffer b, int rows, int cols)
+    {
+        if (Trace is null) return;
+        Flush();
+        var raw = new float[(long)rows * cols];
+        _device.Download(b, raw);
+        var ids = new float[raw.Length];
+        for (int i = 0; i < raw.Length; i++) ids[i] = BitConverter.SingleToUInt32Bits(raw[i]);
+        Trace(name, ids, rows, cols);
+    }
+
     // ───────────────────────────── forward ─────────────────────────────
 
     /// <inheritdoc/>
@@ -783,6 +799,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         else
             RecordPerRowExperts(l, wt, spec, ffe, T);
         TraceBuf($"moe_routed_lat-{l.Index}", _rlat, T, _lat);   // Vulkan-only site: the routing-weighted expert sum, before the routed norm (#2501)
+        TraceIds($"moe_esel-{l.Index}", _esel, T, _K);              // the routed expert ids [T, top-k] as float values (test evidence of the routing)
         var latIn = _rlat;
         if (Mutant != NemoChonkVkMutant.NoRoutedNorm)
         {
