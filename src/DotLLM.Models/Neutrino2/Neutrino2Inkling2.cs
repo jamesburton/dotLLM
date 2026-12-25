@@ -329,3 +329,25 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
         finally { ArrayPool<float>.Shared.Return(xr); }
     }
 }
+
+/// <summary>Layout changes between Neutrino-2 side tensors and the Inkling 2 GGUF contract (#2498; verified on the real files).</summary>
+internal static class Neutrino2SideLayout
+{
+    /// <summary>Global-layer <c>sconv.static_weight</c> <c>[K][C]</c> → GGUF <c>attn_{k,v}_conv</c> <c>[C][K]</c>, time-reversed.</summary>
+    public static float[] StaticConvToGguf(ReadOnlySpan<float> src, int kernel)
+    {
+        int c = src.Length / kernel;
+        var t = new float[src.Length];
+        for (int k = 0; k < kernel; k++) for (int i = 0; i < c; i++) t[i * kernel + k] = src[(kernel - 1 - k) * c + i];
+        return t;
+    }
+
+    /// <summary><c>relative_position_bias.proj</c> <c>[rel][extent]</c> → GGUF <c>attn_rel_bias</c> <c>[extent][rel]</c>.</summary>
+    public static float[] RelBiasToGguf(ReadOnlySpan<float> src, int rel)
+    {
+        int ext = src.Length / rel;
+        var t = new float[src.Length];
+        for (int r = 0; r < rel; r++) for (int x = 0; x < ext; x++) t[x * rel + r] = src[r * ext + x];
+        return t;
+    }
+}

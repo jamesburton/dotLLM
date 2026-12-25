@@ -317,3 +317,47 @@ public sealed class Neutrino2VocabRealFileTests
             if (dd[t] > 0) Assert.True(num[t] / Math.Sqrt(dd[t] * rr[t]) >= minHead[t], $"head tier {t}: cosine {num[t] / Math.Sqrt(dd[t] * rr[t]):F4}");
     }
 }
+
+/// <summary>
+/// Side-tensor map (#2498): the Mac side tensors, after the layout changes <c>ApplyNeutrino2</c> applies, must match the Inkling-2-Mini
+/// GGUF's F32 tensors (QAD changes them only slightly), and must NOT match without the change (substitution arm).
+/// </summary>
+public sealed class Neutrino2SideMapRealFileTests
+{
+    [SkippableFact]
+    public unsafe void SideTensors_MatchTheGguf_WithTheirLayoutChanges()
+    {
+        var m = TestFixtureResolver.ResolveFile("DOTLLM_NEUTRINO2_MAC", "FermionResearch", "Neutrino-2", "neutrino-2-mac.weights");
+        var r = TestFixtureResolver.ResolveFile("DOTLLM_INKLING2_NVFP4_GGUF", "ggml-org", "Inkling-2-Mini-GGUF", "Inkling-2-Mini-NVFP4.gguf");
+        Skip.IfNot(m.Found && r.Found, "Neutrino-2 Mac container or the NVFP4 GGUF not found");
+        using var mac = Neutrino2Weights.Open(m.Path!);
+        using var g = GgufFile.Open(r.Path!);
+        float[] G(string name, int count) => new ReadOnlySpan<float>((void*)g.TensorDataPointer(name), count).ToArray();
+        float[] M(string name) => MemoryMarshal.Cast<byte, float>(mac.Bytes(mac[name])).ToArray();
+        static double Cos(float[] a, float[] b) { double ab = 0, aa = 0, bb = 0; for (int i = 0; i < a.Length; i++) { ab += a[i] * b[i]; aa += a[i] * a[i]; bb += b[i] * b[i]; } return ab / Math.Sqrt(aa * bb); }
+
+        foreach (int l in new[] { 5, 11, 17, 23 })   // the global layers
+            foreach (string q in new[] { "k", "v" })
+            {
+                float[] src = M($"side.layers.{l}.self_attn.{q}_proj.sconv.static_weight"), want = G($"blk.{l}.attn_{q}_conv.weight", src.Length);
+                double ok = Cos(Neutrino2SideLayout.StaticConvToGguf(src, 4), want);
+                Assert.True(ok > 0.999, $"L{l} {q} static conv: cosine {ok:F4}");
+                // without the time reversal (transpose only) the map must fail
+                var tOnly = new float[src.Length]; int c = src.Length / 4;
+                for (int k = 0; k < 4; k++) for (int i = 0; i < c; i++) tOnly[i * 4 + k] = src[k * c + i];
+                Assert.True(Cos(tOnly, want) < 0.6, $"L{l} {q}: transpose-only still matches");
+            }
+        foreach (int l in new[] { 0, 5, 11 })
+        {
+            float[] src = M($"side.layers.{l}.self_attn.relative_position_bias.proj"), want = G($"blk.{l}.attn_rel_bias.weight", src.Length);
+            Assert.True(Cos(Neutrino2SideLayout.RelBiasToGguf(src, 16), want) > 0.999, $"L{l} rel bias");
+            Assert.True(Math.Abs(Cos(src, want)) < 0.6, $"L{l} rel bias matches untransposed");
+            foreach (var (mn, gn) in new[] { ("post_attention_layernorm.weight", "ffn_norm.weight"), ("mlp_input.query", "ffn_res_query.weight"),
+                                             ("post_attention_convolution.conv1d.weight", "attn_post_conv.weight"), ("self_attn.q_proj.norm.scale", "attn_q_clip.weight") })
+            {
+                float[] a = M($"side.layers.{l}.{mn}");
+                Assert.True(Cos(a, G($"blk.{l}.{gn}", a.Length)) > 0.999, $"L{l} {mn} -> {gn}");
+            }
+        }
+    }
+}

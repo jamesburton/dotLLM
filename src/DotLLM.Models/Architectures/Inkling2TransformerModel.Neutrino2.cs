@@ -97,13 +97,7 @@ public sealed unsafe partial class Inkling2TransformerModel
                 lw.Sink = MacMat(S + "self_attn.sink_proj.weight", H, _heads);
                 lw.QClip = MacF32(S + "self_attn.q_proj.norm.scale");
                 lw.RelClip = MacF32(S + "self_attn.relative_position_bias.norm.scale");
-                {   // [rel, extent] -> GGUF [extent][rel]
-                    var src = MacF32(S + "self_attn.relative_position_bias.proj").Span;
-                    int rel = _c.RelativeLength, ext = src.Length / rel;
-                    var t = new float[src.Length];
-                    for (int r = 0; r < rel; r++) for (int x = 0; x < ext; x++) t[x * rel + r] = src[r * ext + x];
-                    lw.RelBias = Owned(t);
-                }
+                lw.RelBias = Owned(Neutrino2SideLayout.RelBiasToGguf(MacF32(S + "self_attn.relative_position_bias.proj").Span, _c.RelativeLength));   // 64 KB per layer
                 lw.PostConv = MacF32(S + "post_attention_convolution.conv1d.weight");
                 lw.FfnPostConv = MacF32(S + "post_mlp_convolution.conv1d.weight");
                 lw.FfnNorm = MacF32(S + "post_attention_layernorm.weight");
@@ -122,14 +116,8 @@ public sealed unsafe partial class Inkling2TransformerModel
                     lw.QInpNorm = MacF32(S + "q_input_layernorm.weight");
                     lw.KInpNorm = MacF32(S + "k_input_layernorm.weight");
                     lw.VInpNorm = MacF32(S + "v_input_layernorm.weight");
-                    // static taps [K][C] stored time-reversed relative to the GGUF's [C][K] (verified on all four global layers)
-                    F32Ref Static(string name)
-                    {
-                        var src = MacF32(name).Span; int K = _c.ConvKernel, C = src.Length / K;
-                        var t = new float[src.Length];
-                        for (int k = 0; k < K; k++) for (int c = 0; c < C; c++) t[c * K + k] = src[(K - 1 - k) * C + c];
-                        return Owned(t);
-                    }
+                    // static taps [K][C] stored time-reversed relative to the GGUF's [C][K] (verified on all four global layers); 16 KB each
+                    F32Ref Static(string name) => Owned(Neutrino2SideLayout.StaticConvToGguf(MacF32(name).Span, _c.ConvKernel));
                     lw.KConv = Static(S + "self_attn.k_proj.sconv.static_weight");
                     lw.VConv = Static(S + "self_attn.v_proj.sconv.static_weight");
                     lw.KConvProj = MacMat(S + "self_attn.k_proj.sconv.weight_proj.weight", H, lw.KConvProj.Out);
