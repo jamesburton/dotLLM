@@ -376,7 +376,15 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
   - **Host-knob sweep** (NVFP4 GGUF on the host, n = 254; None = 0.203): 2 loop passes 0.613, top-k 6 0.266, **top-k 10
     0.189**, no routing normalisation 1.005, no softcaps 3.467. Only top-k 10 dips below 0.20, by 0.014; more experts also
     lowers our own PPL (4.32), so it is not evidence that the runtime routes differently.
-  - NFINAL
+  - **Residual expert scale** on top of the unit-RMS codebook (n = 254): × 1.00 0.0486, × 0.97 **0.0411**, × 0.94 0.0464. So
+    a further 3% shrink is the optimum, consistent with Wiener-style shrinkage for the remaining hash noise, but it still misses
+    the gate. It is not adopted, because it was fitted on the passage being gated. With the alternative hash v2 the result is
+    0.0485, no change.
+  - **Not run** (superseded or out of time): the per-site attention scale, nf5-stretch and EoRA × 2 / × −1 sweeps on the new
+    base. At n = 64 the noise floor (±0.02) is larger than the remaining gap (0.010), so those sweeps need n = 254 (11 min each).
+  - **Status: gate not passed. 0.0486 against 0.0389 (0.041 at best with a refit shrink).** The remaining lever is the hash
+    table: 22% of states differ between successive black-box fits. A runtime-judged per-state refit is allowed (it only
+    reproduces Neutrino-2), but logits alone make it expensive.
 - An `AccessViolationException` on the plain GGUF head during this work was **this branch's own regression**, now fixed:
   the external-linear refactor passed the padded GGUF `Out` (201,024) as the head's row count.
   `Inkling2RealModelTests.Nvfp4_MatchesLlamaCppCpu_KlAndGreedy` passes again (KL 0.0041, top-1 97.6%).
@@ -388,9 +396,9 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
 | `Neutrino2WeightsTests` | synthetic Mac and server containers (offsets, kinds, SHA-256, header hash, `total_bytes`) |
 | `Neutrino2CodecTests` | dense Kronecker matrix for r51; independent tile packers for the nf layouts; a shift register for trellis states; hand values for q8_g64 and the codebook expansion |
 | `Neutrino2RealFileTests` | real files: r51+nf against the pre-QAD reference (cosine ≥ 0.98 and LS scale 0.97–1.02 on L00 q and o, with a Qᵀ substitution arm that must fall below 0.5); server SHA-256; Mac tiled nf equals server row-major nf (4- and 5-bit); expanded LUT equals `cb128k`; q8_g64 against Mac f16; `Neutrino2Q8Linear` in-place GEMM vs a scalar decode-then-matmul (router, message-gate down and forget). Resolved via `TestFixtureResolver` (`DOTLLM_NEUTRINO2_MAC` / `DOTLLM_NEUTRINO2_SERVER`); skipped when absent |
-| `Neutrino2TrellisDecodeTests` | in-register codeword vs the expanded codebook (all 16,384); `DotTrellisBlock` vs decode; committed-table SHA-256 pin, range and surjectivity |
+| `Neutrino2TrellisDecodeTests` | in-register codeword vs the expanded codebook (all 16,384); `DotTrellisBlock` vs decode; committed-table SHA-256 pin, range and surjectivity; `TrellisCodebookNorm` gives a unit-RMS codebook (real-file pins 0.8648 / 0.8857 in `Neutrino2TrellisRealFileTests`) |
 | `Neutrino2VocabCodecTests` | inverse r51 undoes r51 (with a forward-vs-inverse arm); 3-bit server nf is an LSB-first stream |
 | `Neutrino2VocabRealFileTests` | embed tiers (cosine ≥ 0.99 / 0.98 / 0.92 / 0.9999) and head tiers (logit cosine ≥ 0.99 / 0.97 / 0.85 / 0.99) vs the Q8_0 reference |
-| `Neutrino2Inkling2KlTests` | diagnostic KL arms (`DOTLLM_N2_GROUPS`) against the fermion and llama.cpp oracles; reports, does not gate yet |
+| `Neutrino2Inkling2KlTests` | diagnostic KL + PPL arms (`DOTLLM_N2_GROUPS`, sweep knobs in `Neutrino2Diag`) against the fermion and llama.cpp oracles, and greedy agreement against `fermion-greedy.json` (`DOTLLM_N2_GREEDY_JSON`); reports, does not gate yet |
 | `Neutrino2SideMapRealFileTests` | side tensors vs GGUF F32 after the layout changes (static conv reversal, rel-bias transpose), with transpose-only and untransposed substitution arms |
 | `Neutrino2TrellisRealFileTests` | held-out layers 5 and 11, addressed through production `ExpertTrellis`: decoded experts vs rotated NVFP4 reference (cosine ≥ 0.74/0.76 at r4, ≥ 0.88 at r7); a perturbed table (`h ^ 1`) must lose ≥ 0.25 cosine; per-row `alpha` must correlate ≥ 0.75 with the reference row scale |
