@@ -27,6 +27,10 @@ H, NH, HD, V = 128, 4, 32, 262144
 SH, SD, SV, R, CK = 2, 128, 64, 3, 4
 IH, ID, TOPK = 2, 32, int(os.environ.get("NEMOCHONK_TINY_TOPK", "8"))
 E, EU, LAT, FFE, FF = 8, 2, 32, 64, 256
+# NEMOCHONK_TINY_GROUPED=1 (#2501): dimensions the Vulkan grouped expert GEMM takes (latent and expert width multiples of 64) with 32 experts of which 4
+# are used, so a 64-token prefill routes 256 rows into partial 16-row tiles and a short prompt leaves most experts empty. Use with NEMOCHONK_TINY_DENSE=parity.
+if os.environ.get("NEMOCHONK_TINY_GROUPED") == "1":
+    E, EU, LAT, FFE = 32, 4, 64, 128
 kv = [0, 0, 1, 0, 1, 1, 0, 1]
 ff = [FF, 0, 0, 0, FF, 0, 0, 0]
 ffe = [0, 0, FFE, FFE, 0, 0, FFE, FFE]

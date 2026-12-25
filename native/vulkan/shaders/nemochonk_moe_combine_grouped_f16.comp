@@ -1,0 +1,29 @@
+#version 450
+// nemochonk grouped-expert combine (#2501): the routed latent of token t is the routing-weighted sum of its top-k expert down rows, gathered from the
+// expert-grouped GEMM output through the inverse permutation (no atomics, fixed slot order, F32 accumulate, one F16 rounding):
+//   out[t, c] = f16( sum_s f32(y[invPerm[t * topK + s], c]) * f32(w[t * topK + s]) )
+// The twin of bert_moe_combine_f16.comp with F16 routing weights (nemochonk's route kernel stores them as the activation type). The slot order and
+// arithmetic match olala_moe_down.glsl's weighted per-slot sum. Dispatch: groupCount.x = ceil(tokens * hidden / 256).
+// mut (TEST-ONLY, 0 in production): 1 ignores the routing weight (w = 1), 2 reads slot (s + 1) % topK's expert row for slot s.
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly  buffer BufY   { float16_t y[]; };      // [rows, hidden] expert-grouped down outputs
+layout(set = 0, binding = 1, std430) readonly  buffer BufInv { uint invPerm[]; };     // [tokens * topK]
+layout(set = 0, binding = 2, std430) readonly  buffer BufW   { float16_t weights[]; }; // [tokens * topK]
+layout(set = 0, binding = 3, std430) writeonly buffer BufOut { float16_t outv[]; };   // [tokens, hidden]
+layout(push_constant) uniform PushConstants { uint total; uint hidden; uint topK; uint mut; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.total) return;
+    uint t = i / pc.hidden;
+    uint c = i - t * pc.hidden;
+    float acc = 0.0;
+    for (uint k = 0u; k < pc.topK; k++) {
+        uint r = t * pc.topK + k;
+        uint src = pc.mut == 2u ? t * pc.topK + (k + 1u) % pc.topK : r;
+        float w = pc.mut == 1u ? 1.0 : float(weights[r]);
+        acc = fma(w, float(y[invPerm[src] * pc.hidden + c]), acc);
+    }
+    outv[i] = float16_t(acc);
+}
