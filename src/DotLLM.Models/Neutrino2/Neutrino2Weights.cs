@@ -73,7 +73,9 @@ public sealed unsafe class Neutrino2Weights : IDisposable
 
     private Neutrino2Weights(string path)
     {
-        // Length from the opened handle, not FileInfo: an HF snapshot entry may be a symlink, whose FileInfo.Length is the link's.
+        // An HF snapshot entry is a symlink (sometimes two deep). Map the final target explicitly, as ModelResolver does, and take
+        // the length from the opened handle: FileInfo.Length of a link is the link's own size.
+        path = FinalTarget(path);
         var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         FileLength = fs.Length;
         _mmf = MemoryMappedFile.CreateFromFile(fs, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
@@ -117,6 +119,13 @@ public sealed unsafe class Neutrino2Weights : IDisposable
             Dispose();
             throw;
         }
+    }
+
+    private static string FinalTarget(string path)
+    {
+        try { return new FileInfo(path).ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? path; }
+        catch (IOException) { return path; }
+        catch (UnauthorizedAccessException) { return path; }
     }
 
     /// <summary>Opens and parses a container of either flavour.</summary>

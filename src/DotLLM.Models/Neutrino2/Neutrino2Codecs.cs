@@ -267,7 +267,9 @@ public static class Neutrino2Codecs
     /// entry <c>t·1024 + j</c> = <c>lut[j]</c> rotated left by <c>t &gt;&gt; 2</c> elements, element 0 negated if <c>t &amp; 1</c>,
     /// element 1 negated if <c>t &amp; 2</c>, all divided by 32. (Verified exhaustively against both Mac codebooks.)
     /// </summary>
-    public static void ExpandTrellisCodebook(ReadOnlySpan<sbyte> lut, Span<float> cb)
+    /// <remarks>Reference/oracle only: production kernels must index <c>lut_i8</c> and apply the rotate and signs in registers
+    /// rather than keep this 256 KB F32 table (precision rule 1).</remarks>
+    internal static void ExpandTrellisCodebook(ReadOnlySpan<sbyte> lut, Span<float> cb)
     {
         if (lut.Length != 1024 * 4 || cb.Length != 16384 * 4) throw new ArgumentException("lut must be 1024×4 and cb 16384×4.");
         for (int t = 0; t < 16; t++)

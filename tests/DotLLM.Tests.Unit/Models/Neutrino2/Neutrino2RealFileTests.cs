@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using DotLLM.Models.Gguf;
 using DotLLM.Models.Neutrino2;
 using DotLLM.Tests.Integration.Fixtures;
 using Xunit;
@@ -116,5 +117,69 @@ public sealed class Neutrino2RealFileTests
             // q8 with a per-64 absmax scale: relative RMS error is ~1/(2·127·√3) of the group range; a wrong layout is ~1.4.
             Assert.True(Math.Sqrt(num / den) < 0.03, $"relative RMS {Math.Sqrt(num / den)}");
         }
+    }
+
+    private static FixtureLocation Reference() =>
+        TestFixtureResolver.ResolveFile("DOTLLM_INKLING2_NVFP4_GGUF", "ggml-org", "Inkling-2-Mini-GGUF", "Inkling-2-Mini-NVFP4.gguf");
+
+    /// <summary>Row <paramref name="row"/> of a Q8_0 GGUF matrix ([N, K], K contiguous) as f32.</summary>
+    private static unsafe float[] Q8Row(GgufFile g, string name, int k, int row)
+    {
+        byte* p = (byte*)g.TensorDataPointer(name) + (long)row * (k / 32) * 34;
+        var r = new float[k];
+        for (int b = 0; b < k / 32; b++)
+        {
+            float d = (float)*(Half*)(p + b * 34);
+            for (int j = 0; j < 32; j++) r[b * 32 + j] = d * ((sbyte*)(p + b * 34 + 2))[j];
+        }
+        return r;
+    }
+
+    /// <summary>
+    /// Substitution gate for r51 + nf (#2498): against the pre-QAD Inkling-2-Mini weights (Q8_0 attention in the ggml-org NVFP4
+    /// GGUF), <c>DotNfRow(W', ApplyR51(x))</c> must reproduce <c>W·x</c> in direction (cosine) and magnitude (least-squares scale).
+    /// Swapping Q for Qᵀ (a plausible convention error that the dense-matrix unit test cannot see) must break it.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("L00.attn.q", "blk.0.attn_q.weight", "attn_in", 3072, 2304)]
+    [InlineData("L00.attn.o", "blk.0.attn_output.weight", "o_in", 2304, 3072)]
+    public void R51Nf_ReproducesReferenceProjection_AndQTransposeDoesNot(string macPrefix, string ggufName, string space, int n, int k)
+    {
+        var m = Mac();
+        var r = Reference();
+        Skip.IfNot(m.Found, m.SkipMessage("FermionResearch/Neutrino-2 neutrino-2-mac.weights (4.8 GB)"));
+        Skip.IfNot(r.Found, r.SkipMessage("ggml-org/Inkling-2-Mini-GGUF Inkling-2-Mini-NVFP4.gguf (17.6 GB)"));
+        using var mac = Neutrino2Weights.Open(m.Path!);
+        using var g = GgufFile.Open(r.Path!);
+
+        float[] sg = MemoryMarshal.Cast<byte, float>(mac.Bytes(mac["L00.sg." + space])).ToArray();
+        float[] q = MemoryMarshal.Cast<byte, float>(mac.Bytes(mac["L00.Q." + space])).ToArray();
+        int kq = (int)Math.Round(Math.Sqrt(q.Length));
+        float[] qt = new float[q.Length];
+        for (int i = 0; i < kq; i++) for (int j = 0; j < kq; j++) qt[i * kq + j] = q[j * kq + i];
+        var pay = mac.Bytes(mac[macPrefix + ".pay"]);
+        var sc = mac.Bytes(mac[macPrefix + ".sc"]);
+        int group = Neutrino2Codecs.NfGroupSize(n, k, sc.Length / 2);
+
+        var rng = new Random(2498);
+        float[] x = Enumerable.Range(0, k).Select(_ => (float)(rng.NextDouble() * 2 - 1)).ToArray();
+        float[] xr = (float[])x.Clone(), xt = (float[])x.Clone();
+        Neutrino2Codecs.ApplyR51(xr, sg, q, kq);
+        Neutrino2Codecs.ApplyR51(xt, sg, qt, kq);
+
+        double rr = 0, dd = 0, rd = 0, tt = 0, rt = 0;
+        for (int row = 0; row < n; row += n / 64)
+        {
+            float[] w = Q8Row(g, ggufName, k, row);
+            double want = 0;
+            for (int c = 0; c < k; c++) want += w[c] * x[c];
+            double got = Neutrino2Codecs.DotNfRow(Neutrino2Flavor.Mac, pay, sc, 4, group, k, row, xr);
+            double bad = Neutrino2Codecs.DotNfRow(Neutrino2Flavor.Mac, pay, sc, 4, group, k, row, xt);
+            rr += want * want; dd += got * got; rd += want * got; tt += bad * bad; rt += want * bad;
+        }
+        double cos = rd / Math.Sqrt(rr * dd), ls = rd / dd, cosBad = rt / Math.Sqrt(rr * tt);
+        Assert.True(cos >= 0.98, $"cosine {cos:F4} vs reference");
+        Assert.InRange(ls, 0.97, 1.02);
+        Assert.True(Math.Abs(cosBad) < 0.5, $"Qᵀ substitution still agrees: cosine {cosBad:F4}");
     }
 }
