@@ -15,6 +15,23 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
   `fermion/_neutrino2/*.py` files contain no codec code: they only drive compiled modules (`_codec`, `_unpack`,
   `neutrino2_gpu.dll`, `libfermion_n2.dylib`, the `.metallib` files). **None of those binaries was decompiled,
   disassembled or string-searched.**
+- **Is `fermion/_neutrino2/` the Apache-2.0 "Neutrino runtime"?** It was assessed (2026-12-25, per James's ruling) from the
+  wheel metadata, the NOTICE, the bundled licence files and the package layout only. The answer is **ambiguous**, so
+  its compiled code is treated as proprietary and only the black-box fit is used. The reasons:
+  - The wheel's `License-Expression` is `Apache-2.0 AND LicenseRef-Fermion-Community-1.1`, so the package is not
+    Apache-2.0 throughout.
+  - The NOTICE lists the native binaries Apache-2.0 covers (`fermion/bin`, the Phonon speech engines). It does **not**
+    list `fermion/_neutrino2/native` or `_neutrino2/_gpu`.
+  - `LICENSE-NEUTRINO-2.md` (FCL 1.1) ships inside the wheel. Its "Materials" include "compiled software published by
+    Fermion … together with this file", and it excludes "the Fermion SDKs, the Fermion NVIDIA serving runtime or any
+    other software … under a separate agreement or licence key".
+  - `WEIGHTS_MANIFEST` names the server weights' platform "NVIDIA serving runtime", and `_neutrino2/_gpu` (with
+    `neutrino2_gpu.dll`) is exactly that runtime. The README says Fermion-KV "ships as a compiled binary today".
+  - So the compiled `_neutrino2` modules fall under either the FCL or the exclusion; neither is clearly Apache-2.0.
+    Nothing in them was inspected. The weights page does not change this: the binaries' status is set by the wheel's
+    own files.
+  - The pure-Python `_neutrino2/*.py` files have no per-file headers and contain no codec logic. Reading them for
+    structure (which modules exist) told nothing about the codecs.
 - Every codec below was identified from three sources:
   1. the container metadata (names, shapes, byte counts);
   2. exact cross-checks between the two containers, which store the same weights in different layouts;
@@ -140,24 +157,46 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
   - negate element 1 if `t & 2`;
   - divide by 32.
   - Verified exactly (`ExpandTrellisCodebook`).
-- **Open: the trellis hash.**
-  - The codeword for a state is `cb128k[h(state)]`, where `h` is a 16-bit → 14-bit map that has **not been identified**.
-  - It is a global function, not a per-tensor one. A partial map learnt from layer 0 gate/up (expert 0, rate 4) gives
-    a cosine of about 0.63–0.69 at about 90% state coverage, with unknown states zeroed, on all of these:
-    - layer 0 down;
-    - layer 0 gate/up at rate 5;
-    - layer 6 gate/up at rates 4 and 5.
-  - The same check confirms the window rule at rate 5, and that each `p_rN` holds its experts in index order.
-  - What it is not:
-    - not GF(2)-linear;
-    - not `s(s+1)` or `s²` at any shift;
-    - not QTIP's 1MAD, 2MAD or 3INST;
-    - not any of those with the state bits reversed.
-  - The state → index pairs fitted from the reference are recoverable with a mean centroid cosine of 0.998. A
-    data-derived 65,536-entry table is therefore possible, but it needs a decision (see #2498).
-  - Until `h` is known, the experts and the vocabulary tail (embed `tail_r` 7, head t3 rate 8) cannot be decoded.
-- `alpha`'s role is **unverified**. Neither per-row nor per-column scaling improves agreement with the reference under
-  the partial map.
+- **The trellis hash: a fitted table, not a decoded constant.**
+  - The codeword for a state is `cb128k[h(state)]`, where `h` is a 16-bit → 14-bit map that Fermion does not publish.
+    Closed-form searches all failed: it is not GF(2)-linear, not `s(s+1)` or `s²` at any shift, not QTIP's 1MAD, 2MAD
+    or 3INST, and not any of those with the state bits reversed.
+  - Per James's ruling, all 65,536 states were pinned by a **black-box fit** against the rotated reference, and the map
+    is committed as data: `src/DotLLM.Models/Neutrino2/Data/neutrino2-trellis-hash.bin` (65,536 × u16 LE, SHA-256
+    `d309e082…748de7`, embedded and exposed as `Neutrino2TrellisHash.Map`).
+  - Fit:
+    - Training set: 520 experts, every 10th expert (0, 10, …, 120), gate/up and down, on the 20 layers other than
+      5, 11, 17 and 23. All five rates occur.
+    - Per state and per rate, the sum and count of the rotated, row-RMS-normalised reference 4-vectors are accumulated.
+      Every state is seen at least 2,248 times (median 7,779).
+    - Assignment: a cosine argmax over the 16,384 codewords to start, then 4 rounds of per-rate least squares (a global
+      shrink factor per rate, followed by a squared-error argmax per state). The committed table is round 4.
+    - Least squares is needed because the reference shrinks large codewords: `E[w | codeword element c]` is about
+      `0.55·c` at |c| = 3 and about `1.0·c` at |c| ≤ 0.25. Cosine alone favours small-norm codewords.
+    - The rounds have not fully converged: 14–16% of states still move per round, while held-out cosine changes only in
+      the fourth decimal. Those states are the ones the reference cannot tell apart; expect them to be wrong.
+  - Held-out quality (aggregate cosine of decoded vs rotated reference weights, by rate):
+
+    | held-out set | r4 | r5 | r6 | r7 | r8 |
+    |---|---|---|---|---|---|
+    | A: unseen experts (5, 45, 95) on training layers 0, 3, 8, 14, 20 | 0.780 | 0.844 | 0.877 | 0.916 | 0.883 |
+    | B: unseen layers 5, 11, 17, 23 (experts 0, 7, 64, 127) | 0.781 | 0.842 | 0.878 | 0.909 | 0.920 |
+    | ceiling: per-state mean of the training data (not a codebook) | 0.786–0.787 | 0.848–0.850 | 0.883–0.884 | 0.915–0.923 | 0.890–0.927 |
+    | first pass, cosine-only assignment | 0.721 | 0.778 | 0.807–0.812 | 0.841–0.844 | 0.820–0.853 |
+
+  - The fitted table sits within 0.006 of the ceiling, so the remaining gap to 1.0 is mostly Neutrino's own quantisation
+    error at 1–2 bits per weight, which the reference cannot see past.
+  - The cosine against the reference **cannot show that a table entry is right**: an entry that is wrong but nearby
+    costs little cosine. Only the fermion-runtime KL gate can confirm the table.
+  - Conditioning the per-state mean on rate, layer or step parity adds at most 0.007 explained variance, so `h` is one
+    global function, as it should be.
+- `alpha` `[128, rows]` is the **per-output-row scale** (provisional). The per-row least-squares scale of the decoded row
+  against the raw reference (NVFP4 × per-expert `.scale`) correlates with `alpha` at 0.87, 0.89 and 0.97 (L05 gu, L05 dn,
+  L11 gu). The ratio is 0.64–0.70, which matches the shrinkage above. So the decode is `w = alpha[row] · codeword`.
+  Whether a global constant is missing can only be settled by the KL gate. (The quarantined scale comment was not
+  consulted; see Provenance.)
+- Decoders: `TrellisCodeword` derives a codeword from `lut_i8` in registers; `DotTrellisBlock` reads a block in place;
+  `DecodeTrellisBlock` is the reference decoder.
 
 ## Vocabulary (embed / head): structure only
 
@@ -172,7 +211,21 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
   - a trellis tier `t3` (101,696 rows, rate 8);
   - `t0_w`, 58 rows of f16;
   - `inv_perm`.
-- Not decoded yet: the q3 packing, the tier routing, and everything blocked on the hash.
+- **Head nf tiers, decoded (analysis scripts; no C# yet).**
+  - Rows are sorted by tier: sorted position `p` holds token `argsort(inv_perm)[p]`, i.e. `inv_perm[token] = p`.
+    Positions 0..32,767 are t1, 32,768..98,303 are t2 and 98,304..199,999 are t3. `inv_perm` reaches 200,057, so the 58
+    `t0_w` rows are presumably positions 200,000 and up (not verified).
+  - The nf levels are rotated by the `head` r51 space.
+  - t1 is nf4 g128. On the Mac it is in 32×32 tiles, the same as the attention projections, with cosine 0.994–0.995
+    against the reference. In the server `vocab_v51` blob it is row-major at byte 50,000 (an exact byte match with the
+    untiled Mac data), with untiled scales at 37,798,736.
+  - t2 is nf3 g128. On the server it is a row-major, LSB-first 3-bit stream (864 B a row), at 38,978,384 with scales at
+    95,601,488, and decodes at cosine 0.98. The Mac t2 tile layout is **not** a plain 3-bit stream or a 2+1-bit plane
+    split per 32×32 tile or tile pair. The bit-to-element correlation shows bytes 12–15 of each 16-byte group carry one
+    tile row's 32 high bits, but the low-bit order is not pinned. The server layout is enough to decode it.
+  - `t3_al` is byte-identical in both containers (at 156,537,680 in the server blob).
+- Not decoded yet: the embed q3 tier and the tier routing (`tier_of_tok`/`row_of_tok`), the trellis tails (embed
+  `tail_p` rate 7, head t3 rate 8; these now use the fitted hash), and `t0_w`.
 
 ## Tests and oracles
 
@@ -181,3 +234,5 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
 | `Neutrino2WeightsTests` | synthetic Mac and server containers (offsets, kinds, SHA-256, header hash, `total_bytes`) |
 | `Neutrino2CodecTests` | dense Kronecker matrix for r51; independent tile packers for the nf layouts; a shift register for trellis states; hand values for q8_g64 and the codebook expansion |
 | `Neutrino2RealFileTests` | real files: r51+nf against the pre-QAD reference (cosine ≥ 0.98 and LS scale 0.97–1.02 on L00 q and o, with a Qᵀ substitution arm that must fall below 0.5); server SHA-256; Mac tiled nf equals server row-major nf (4- and 5-bit); expanded LUT equals `cb128k`; q8_g64 against Mac f16. Resolved via `TestFixtureResolver` (`DOTLLM_NEUTRINO2_MAC` / `DOTLLM_NEUTRINO2_SERVER`); skipped when absent |
+| `Neutrino2TrellisDecodeTests` | in-register codeword vs the expanded codebook (all 16,384); `DotTrellisBlock` vs decode; committed-table SHA-256 pin, range and surjectivity |
+| `Neutrino2TrellisRealFileTests` | held-out layers 5 and 11: decoded experts vs rotated NVFP4 reference (cosine ≥ 0.74/0.76 at r4, ≥ 0.88 at r7); a perturbed table (`h ^ 1`) must lose ≥ 0.25 cosine; per-row `alpha` must correlate ≥ 0.75 with the reference row scale |
