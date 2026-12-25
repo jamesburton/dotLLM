@@ -283,10 +283,82 @@ public sealed class NemoChonkVulkanTests
         Assert.True(mut.MeanSparse > 10 * g.MeanKl, $"IndexerTopKHalved survived at top_k 2048: {mut.MeanSparse:E3}");
     }
 
+    /// <summary>The tiny parity model with <c>ssm.decay_min = -0.5</c> (<c>NEMOCHONK_TINY_DECAY_MIN=-0.5</c>): the decay clamp binds.</summary>
+    private static string DecayPath => Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_TINY_PARITY_DECAY")
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "test-cache", "nemochonk-tiny-parity-decay", "nemochonk-tiny-parity-decay.gguf");
+
+    /// <summary>The tiny parity model with Q8_0 expert banks (<c>NEMOCHONK_TINY_PARITY_EXPERTS=q8_0</c>): the Vulkan host's nemochonk_moe_*_q8_0 kernels.</summary>
+    private static string Q8ExpertsPath => Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_TINY_PARITY_Q8E")
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "test-cache", "nemochonk-tiny-parity-q8e", "nemochonk-tiny-parity-q8e.gguf");
+
+    /// <summary>
+    /// Q8_0 routed experts (#2495 review): F32 arm vs the CPU host, whose Q8_0 expert GEMM rounds its activations to Q8_0 (the Vulkan kernel reads them
+    /// F32), so the gate is set from measurement, not at the reduction-order floor; the Q8ExpertQuadSwap mutant must push the mean KL 10x past it.
+    /// </summary>
+    [SkippableFact]
+    public void Tiny_Q8_0Experts_MatchCpuHost_AndQuadSwapMutantFails()
+    {
+        using var f = Open(NemoChonkVkActivation.F32, path: Q8ExpertsPath);
+        var a = Prefill(f.Cpu, f.Ids, f.Ids.Length);
+        var clean = Compare(a, Prefill(f.Vk, f.Ids, f.Ids.Length), f.Ids.Length, f.Vocab);
+        f.Vk.Mutant = NemoChonkVkMutant.Q8ExpertQuadSwap;
+        var mut = Compare(a, Prefill(f.Vk, f.Ids, f.Ids.Length), f.Ids.Length, f.Vocab);
+        _output.WriteLine($"Q8_0 experts: clean max KL {clean.MaxKl:E3}, mean {clean.MeanKl:E3}, flips {clean.Top1Flips}/{f.Ids.Length}; Q8ExpertQuadSwap mean {mut.MeanKl:E3}");
+        Assert.True(clean.MeanKl < Q8ExpertsMeanGate, $"Q8_0 experts: mean KL {clean.MeanKl:E3} >= {Q8ExpertsMeanGate}");
+        Assert.True(mut.MeanKl > 10 * Q8ExpertsMeanGate, $"Q8ExpertQuadSwap survived: {mut.MeanKl:E3}");
+    }
+
+    /// <summary>Measured gate for <see cref="Tiny_Q8_0Experts_MatchCpuHost_AndQuadSwapMutantFails"/> (set from measurement, PR #2495).</summary>
+    private const double Q8ExpertsMeanGate = 2e-4;   // measured mean 2.29e-5 (max 1.07e-4); the mutant measured 7.1e-1
+
+    /// <summary>The F16 overflow guard (#2495 review) fires on a non-finite logit and names the cause; it detects, it does not clamp.</summary>
+    [SkippableFact]
+    public void NonFiniteLogit_Throws_NamingF16Overflow()
+    {
+        using var f = Open(NemoChonkVkActivation.F16);
+        f.Vk.ResetSequenceState();
+        f.Vk.InjectNonFiniteLogit = true;
+        var ex = Assert.Throws<InvalidOperationException>(() => f.Vk.Forward(f.Ids.AsSpan(0, 8), Enumerable.Range(0, 8).ToArray(), -1).Dispose());
+        Assert.Contains("F16 activation overflow", ex.Message, StringComparison.Ordinal);
+        f.Vk.InjectNonFiniteLogit = false;
+        f.Vk.ResetSequenceState();
+        using var ok = f.Vk.Forward(f.Ids.AsSpan(0, 8), Enumerable.Range(0, 8).ToArray(), -1);   // the guard is silent on a healthy forward
+    }
+
+    /// <summary>
+    /// The engine's prefill overload (adapter, MTP state, last-row hint) returns ONE logits row (#2495 review: no vocab x chunk F32 rows), equal to the last row
+    /// of the all-rows forward; an MTP state is refused rather than dropped.
+    /// </summary>
+    [SkippableFact]
+    public void EngineOverload_LastTokenOnly_ReturnsOneRow_AndRefusesMtp()
+    {
+        using var f = Open(NemoChonkVkActivation.F32);
+        int n = 12, V = f.Vocab;
+        f.Vk.ResetSequenceState();
+        using var all = f.Vk.Forward(f.Ids.AsSpan(0, n), Enumerable.Range(0, n).ToArray(), -1);
+        f.Vk.ResetSequenceState();
+        using var last = ((IModel)f.Vk).Forward(f.Ids.AsSpan(0, n), Enumerable.Range(0, n).ToArray(), -1, null, null, null, lastTokenLogitsOnly: true);
+        Assert.Equal(1, last.Shape[0]);
+        var a = Rows(all, n, V).AsSpan((n - 1) * V, V); var b = Rows(last, 1, V);
+        for (int i = 0; i < V; i++) Assert.Equal(a[i], b[i]);
+        Assert.Throws<NotSupportedException>(() => ((IModel)f.Vk).Forward(f.Ids.AsSpan(0, 1), [0], -1, null, null, new DummyMtp(), lastTokenLogitsOnly: true));
+    }
+
+    private sealed class DummyMtp : IMtpState
+    {
+        public int CurrentLength => 0;
+        public void Rollback(int length) { }
+        public ReadOnlySpan<float> CapturedHiddenRows => default;
+        public int CapturedRowCount => 0;
+        public int HiddenSize => 0;
+        public void SeedFromCapturedRow(int rowIndex) { }
+        public void Dispose() { }
+    }
+
     public static TheoryData<string> Mutants()
     {
         var d = new TheoryData<string>();
-        foreach (var m in Enum.GetValues<NemoChonkVkMutant>()) if (m != NemoChonkVkMutant.None) d.Add(m.ToString());
+        foreach (var m in Enum.GetValues<NemoChonkVkMutant>()) if (m is not (NemoChonkVkMutant.None or NemoChonkVkMutant.Q8ExpertQuadSwap)) d.Add(m.ToString());   // Q8: Tiny_Q8_0Experts_*
         return d;
     }
 
@@ -299,7 +371,8 @@ public sealed class NemoChonkVulkanTests
     public void Mutant_IsDetected(string mutantName)
     {
         var mutant = Enum.Parse<NemoChonkVkMutant>(mutantName);
-        using var f = Open(NemoChonkVkActivation.F32);
+        // The decay clamp only exists when ssm.decay_min is set: that mutant runs on the clamped variant (NEMOCHONK_TINY_DECAY_MIN=-0.5).
+        using var f = Open(NemoChonkVkActivation.F32, path: mutant == NemoChonkVkMutant.DecayClampOff ? DecayPath : TinyPath);
         var a = Prefill(f.Cpu, f.Ids, f.Ids.Length);
         var clean = Compare(a, Prefill(f.Vk, f.Ids, f.Ids.Length), f.Ids.Length, f.Vocab);
         Assert.True(clean.MeanKl < Gate(NemoChonkVkActivation.F32).MeanKl, $"clean arm fails: {clean.MeanKl:E3}");

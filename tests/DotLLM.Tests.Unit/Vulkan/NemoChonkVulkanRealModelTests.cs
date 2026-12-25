@@ -120,15 +120,11 @@ public sealed class NemoChonkVulkanRealModelTests
             if (common == want.Length) continue;
             _output.WriteLine($"  cpu: {JsonSerializer.Serialize(tok.Decode(want))}\n  vk:  {JsonSerializer.Serialize(tok.Decode(got))}");
             if (llama.RootElement.TryGetProperty(p.Name, out var lp)
-                && lp.GetProperty("prompt_ids").EnumerateArray().Select(e => e.GetInt32()).SequenceEqual(p.Value.GetProperty("prompt_ids").EnumerateArray().Select(e => e.GetInt32())))
+                && lp.GetProperty("prompt_ids").EnumerateArray().Select(e => e.GetInt32()).SequenceEqual(p.Value.GetProperty("prompt_ids").EnumerateArray().Select(e => e.GetInt32()))
+                && AcceptsAsCpuHostNearTie(p.Name, want, got, lp.GetProperty("ids").EnumerateArray().Select(e => e.GetInt32()).ToArray()))
             {
-                int[] lids = lp.GetProperty("ids").EnumerateArray().Select(e => e.GetInt32()).ToArray();
-                int cpuVsLlama = 0; while (cpuVsLlama < want.Length && cpuVsLlama < lids.Length && want[cpuVsLlama] == lids[cpuVsLlama]) cpuVsLlama++;
-                if (lids.Length == got.Length && lids.SequenceEqual(got) && cpuVsLlama == common)
-                {
-                    _output.WriteLine($"  vk ids are identical to llama.cpp's greedy ids ({got.Length}/{got.Length}); the CPU host departs from llama.cpp at the same step {common}: CPU-host near-tie, accepted");
-                    continue;
-                }
+                _output.WriteLine($"  vk ids are identical to llama.cpp's greedy ids ({got.Length}/{got.Length}); the CPU host departs from llama.cpp at the same step {common} (its recorded story/17 near-tie): accepted");
+                continue;
             }
             var tf = NemoChonkTinyOracleTests.TeacherForced(l.Model, p.Value);
             foreach (var m in tf)
@@ -137,6 +133,44 @@ public sealed class NemoChonkVulkanRealModelTests
             if (why is not null) failures.Add($"greedy/{p.Name} diverges at id {common}, not a near-tie: {why}");
         }
         Assert.True(failures.Count == 0, string.Join("; ", failures));
+    }
+
+    /// <summary>The one recorded CPU-host near-tie (phase 1, #2466): prompt <c>story</c>, step 17, a 0.014-nat gap between " who" and ",".</summary>
+    internal const string KnownNearTiePrompt = "story";
+    internal const int KnownNearTieStep = 17;
+
+    /// <summary>
+    /// The greedy gate's single widening (#2495 review: pinned): a Vulkan run that differs from the CPU host is accepted only on <see cref="KnownNearTiePrompt"/>,
+    /// only when both the Vulkan and CPU-host ids first differ from each other at <see cref="KnownNearTieStep"/>, only when the CPU host departs from llama.cpp at
+    /// that same step, and only when the Vulkan ids equal llama.cpp's greedy ids exactly. Anything else goes through the near-tie rule.
+    /// </summary>
+    internal static bool AcceptsAsCpuHostNearTie(string prompt, int[] cpuIds, int[] vkIds, int[] llamaIds)
+    {
+        if (prompt != KnownNearTiePrompt) return false;
+        static int Common(int[] a, int[] b) { int n = 0; while (n < a.Length && n < b.Length && a[n] == b[n]) n++; return n; }
+        return Common(cpuIds, vkIds) == KnownNearTieStep && Common(cpuIds, llamaIds) == KnownNearTieStep
+            && vkIds.Length == llamaIds.Length && vkIds.AsSpan().SequenceEqual(llamaIds);
+    }
+
+    /// <summary>
+    /// Prove the widening can fail (#2495 review), on the cached oracle ids, no GPU: llama.cpp's ids as the "Vulkan" output are accepted on story; perturbing one
+    /// id after the flip, the same ids under another prompt name, or a flip at another step are all refused.
+    /// </summary>
+    [SkippableFact]
+    public void GreedyWidening_IsPinnedToStoryStep17_AndCanFail()
+    {
+        string cpuPath = NemoChonkCpuHostGreedyOracle.CpuHostGreedyPath, llamaPath = Path.Combine(NemoChonkCpuHostGreedyOracle.OracleDir, "greedy.json");
+        Skip.IfNot(File.Exists(cpuPath) && File.Exists(llamaPath), "greedy oracles not cached");
+        using var c = JsonDocument.Parse(File.ReadAllText(cpuPath));
+        using var l = JsonDocument.Parse(File.ReadAllText(llamaPath));
+        int[] Ids(JsonDocument d, string k) => d.RootElement.GetProperty(k).GetProperty("ids").EnumerateArray().Select(e => e.GetInt32()).ToArray();
+        int[] cpu = Ids(c, "story"), llamaIds = Ids(l, "story");
+        Assert.True(AcceptsAsCpuHostNearTie("story", cpu, llamaIds, llamaIds));
+        var perturbed = (int[])llamaIds.Clone(); perturbed[^1] ^= 1;
+        Assert.False(AcceptsAsCpuHostNearTie("story", cpu, perturbed, llamaIds));
+        Assert.False(AcceptsAsCpuHostNearTie("code", cpu, llamaIds, llamaIds));
+        var early = (int[])llamaIds.Clone(); early[5] ^= 1;   // a "Vulkan" flip at step 5
+        Assert.False(AcceptsAsCpuHostNearTie("story", cpu, early, early));
     }
 
     /// <summary>

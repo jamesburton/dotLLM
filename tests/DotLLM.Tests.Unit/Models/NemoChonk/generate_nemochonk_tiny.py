@@ -39,9 +39,17 @@ DENSE_QT, EMB_QT, OUT_QT = None, Q.F16, Q.F16
 # at this model's deliberately large activations swamps an op-level comparison, so every dense matrix and the output head stay F32 (exact on the CPU,
 # read in place by the Vulkan host under its test-only F32 switch); the embedding is Q8_0 (a gather: exact on both) and the experts are MXFP4 (the CPU
 # MXFP4 path takes F32 activations), so the shipped MXFP4 expert kernel is compared exactly.
-if os.environ.get("NEMOCHONK_TINY_DENSE") == "parity":
+# NEMOCHONK_TINY_DECAY_MIN=<v> also writes ssm.decay_min (the DecayClampOff mutant's file uses -0.5, which binds for most heads here; the real model has no
+# decay_min, and at this model's large activations the less-forgetting clamped state amplifies F16 storage error 10x, so the main parity file stays
+# unclamped). NEMOCHONK_TINY_PARITY_EXPERTS=q8_0 stores the
+# expert banks Q8_0 instead of MXFP4 (the Vulkan host's Q8_0 MoE kernels; the CPU host's Q8_0 expert path rounds activations to Q8_0, so that variant
+# is compared at a measured, looser gate).
+DECAY_MIN = None
+PARITY = os.environ.get("NEMOCHONK_TINY_DENSE") == "parity"
+if PARITY:
     DENSE_QT, EMB_QT, OUT_QT = None, Q.Q8_0, None
-    EXPERT_QT = Q.MXFP4
+    EXPERT_QT = Q.Q8_0 if os.environ.get("NEMOCHONK_TINY_PARITY_EXPERTS") == "q8_0" else Q.MXFP4
+    DECAY_MIN = float(os.environ["NEMOCHONK_TINY_DECAY_MIN"]) if "NEMOCHONK_TINY_DECAY_MIN" in os.environ else None
 
 w = GGUFWriter(out, A)
 vr = GGUFReader(vocab_path)
@@ -67,6 +75,7 @@ kvp("expert_gating_func", 2, U32); kvp("moe_latent_size", LAT, U32)
 kvp("attention.indexer.head_count", IH, U32); kvp("attention.indexer.key_length", ID, U32); kvp("attention.indexer.top_k", TOPK, U32)
 kvp("attention.layer_norm_epsilon", 1e-6, F32)
 kvp("ssm.conv_kernel", CK, U32); kvp("ssm.group_count", SH, U32); kvp("ssm.state_size", SD, U32); kvp("ssm.time_step_rank", SH, U32)
+if DECAY_MIN is not None: kvp("ssm.decay_min", DECAY_MIN, F32)
 kvp("ssm.inner_size", SH * SV, U32); kvp("router_bias_space", "score", S); kvp("hyper_connection.count", 3, U32)
 
 def put(name, a, qt=None):

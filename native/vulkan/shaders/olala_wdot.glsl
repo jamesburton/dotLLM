@@ -29,6 +29,11 @@ int sbyte(uint u16, uint hi) {
 
 #if defined(WT_Q8_0)
 // 32 weights = one 34-byte block = 17 uint16: [0] fp16 scale, [1..16] 32 int8. Four lanes per block, 8 int8 each.
+#ifdef NC_Q8_MUT
+// Q8_MUT (TEST-ONLY mutant, nemochonk Q8_0 expert banks #2493): 1 swaps the two int8 quads each lane reads. Defined only by the nemochonk Q8_0 MoE wrappers,
+// so no other Q8_0 binary changes.
+layout(constant_id = 7) const uint Q8_MUT = 0u;
+#endif
 void rowDot(uint row, uint K, uint lane, uint colBase, uint colLimit) {
     uint bpr = K >> 5u;
     uint rowBase16 = row * bpr * 17u;
@@ -42,6 +47,9 @@ void rowDot(uint row, uint K, uint lane, uint colBase, uint colLimit) {
         uint qb = b16 + 1u + 4u * sub;
         vec4 wa = unpackS8(readU16(qb) | (readU16(qb + 1u) << 16u));
         vec4 wb = unpackS8(readU16(qb + 2u) | (readU16(qb + 3u) << 16u));
+#ifdef NC_Q8_MUT
+        if (Q8_MUT == 1u) { vec4 t = wa; wa = wb; wb = t; }
+#endif
         uint k0 = blk * 32u + sub * 8u;
         [[unroll]] for (uint cc = 0u; cc < NCOL; ++cc) {
             uint col = min(colBase + cc, colLimit);
@@ -196,8 +204,9 @@ void rowDot(uint row, uint K, uint lane, uint colBase, uint colLimit) {
     }
 }
 #elif defined(WT_F32)
-// Row-major F32 (TEST-ONLY, #2166): the merged-weights LoRA oracle stores an adapted projection as F32 so the oracle carries W + scale A B exactly.
-// Never selected by the shipped loader (OlalaVulkanOptions.AllowF32Weights is a test switch; precision rule 1 forbids F32 weight storage in production).
+// Row-major F32. Olala: TEST-ONLY (#2166), the merged-weights LoRA oracle stores an adapted projection as F32 so the oracle carries W + scale A B exactly
+// (OlalaVulkanOptions.AllowF32Weights is a test switch). nemochonk (#2493): SHIPPED for the model-declared F32 indexer.proj, read in place as the GGUF
+// stores it (never a widened copy); the tiny parity tests also use it for F32 dense matrices under NemoChonkVulkanOptions.AllowF32Weights.
 void rowDot(uint row, uint K, uint lane, uint colBase, uint colLimit) {
     uint rowWord = row * K;
     for (uint k = lane; k < K; k += WG_SIZE) {

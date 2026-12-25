@@ -5,7 +5,8 @@
 // Selection is exact and matches the CPU's rule: threshold = the k-th largest score, every key above it, then keys equal to it in ascending
 // position until k are taken. The threshold comes from a 4-pass 8-bit radix select over the order-preserving uint image of the scores; the scores
 // are RECOMPUTED in every pass (5 passes) rather than stored, so no F32 score tensor is ever written (precision rule 1). +-0 scores are unified.
-// mut (TEST-ONLY mutant IndexerTopKHalved): keep k / 2 keys.
+// mut (TEST-ONLY mutants): 1 = IndexerTopKHalved (keep k / 2 keys); 2 = IndexerTieDescending (keys equal to the threshold are taken in DESCENDING
+// position instead of ascending).
 #include "nemochonk_common.glsl"
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly  buffer BufQ   { ACT_T iq[]; };    // [T][heads * dim]
@@ -19,7 +20,7 @@ shared float sq[1024];
 shared float sw[16];
 shared uint hist[256];
 shared uint sTot[64];
-shared uint sSel[2];
+shared uint sSel[3];
 
 float score(uint j) {
     uint words = pc.dim >> 1u, kb = j * words;
@@ -54,7 +55,7 @@ uint wgExclusive(uint b, out uint tot) {
 void main() {
     uint r = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
     uint visible = pc.basePos + r + 1u;
-    uint k = pc.mut != 0u ? max(1u, pc.topK / 2u) : pc.topK;
+    uint k = pc.mut == 1u ? max(1u, pc.topK / 2u) : pc.topK;
     if (visible <= k) { if (tid == 0u) cnt[r] = 0u; return; }
     uint qn = pc.heads * pc.dim;
     for (uint i = tid; i < qn; i += 256u) sq[i] = actToF(iq[r * qn + i]);
@@ -78,7 +79,7 @@ void main() {
                 if (cum + c >= need) { b = uint(bi); break; }
                 cum += c;
             }
-            sSel[0] = b; sSel[1] = need - cum;
+            sSel[0] = b; sSel[1] = need - cum; sSel[2] = hist[b];   // after the last pass: keys equal to the threshold
         }
         barrier();
         prefix |= sSel[0] << shift;
@@ -86,7 +87,7 @@ void main() {
         mask |= 0xFFu << shift;
         barrier();
     }
-    uint thr = prefix, ties = need;   // keys equal to thr that are taken (ascending)
+    uint thr = prefix, ties = need, tieAll = sSel[2];   // keys equal to thr that are taken (ascending), of tieAll equal keys
 
     uint outCount = 0u, tieSeen = 0u;
     for (uint base = 0u; base < visible; base += 256u) {
@@ -95,12 +96,14 @@ void main() {
         uint isTie = (j < visible && u == thr) ? 1u : 0u;
         uint tieTot;
         uint tieEx = wgExclusive(isTie, tieTot);
-        uint take = ((j < visible && u > thr) || (isTie == 1u && tieSeen + tieEx < ties)) ? 1u : 0u;
+        bool tieTaken = pc.mut == 2u ? tieSeen + tieEx >= tieAll - ties : tieSeen + tieEx < ties;
+        uint take = ((j < visible && u > thr) || (isTie == 1u && tieTaken)) ? 1u : 0u;
         uint takeTot;
         uint takeEx = wgExclusive(take, takeTot);
-        if (take == 1u) sel[r * pc.topK + outCount + takeEx] = j;
+        // Bounded write: score() is inlined at several call sites and may contract differently, so the compaction must never trust its own count.
+        if (take == 1u && outCount + takeEx < k) sel[r * pc.topK + outCount + takeEx] = j;
         tieSeen += tieTot;
         outCount += takeTot;
     }
-    if (tid == 0u) cnt[r] = outCount;
+    if (tid == 0u) cnt[r] = min(outCount, k);
 }

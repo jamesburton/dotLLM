@@ -64,6 +64,11 @@ layout(push_constant) uniform PushConstants {
 } pc;
 #endif
 
+#ifdef NC_SUM_FLOOR
+// FLOOR_MUT (TEST-ONLY mutant, #2493): 1 divides by the raw sum (the floor removed). 0 in production.
+layout(constant_id = 1) const uint FLOOR_MUT = 0u;
+#endif
+
 shared vec4  sx4[1024];           // the token row (H <= 4096, H % 4 == 0)
 shared float sig[1024];           // sigmoid scores
 shared float scored[1024];        // sig + bias, selected entries set to -inf
@@ -144,7 +149,7 @@ void main() {
             sel[t * pc.topk + i] = chosen[i];
 #ifdef NC_SUM_FLOOR
             // nemochonk (#2493): llama.cpp clamps the selected-weight sum to the smallest normal F16 before dividing (NemoChonkConfig.WeightSumFloor).
-            selw[t * pc.topk + i] = fToAct(sig[chosen[i]] / max(sum, 6.103515625e-5) * pc.scale);
+            selw[t * pc.topk + i] = fToAct(sig[chosen[i]] / (FLOOR_MUT == 1u ? sum : max(sum, 6.103515625e-5)) * pc.scale);
 #else
             selw[t * pc.topk + i] = fToAct(sig[chosen[i]] / (sum + 1e-20) * pc.scale);
 #endif

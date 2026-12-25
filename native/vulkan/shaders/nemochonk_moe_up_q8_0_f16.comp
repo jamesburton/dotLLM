@@ -4,4 +4,5 @@
 #define ACT_F16 1
 #define WT_Q8_0 1
 #define NC_RELU_CLAMP 1
+#define NC_Q8_MUT 1
 #include "olala_moe_up.glsl"
