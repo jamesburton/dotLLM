@@ -27,6 +27,22 @@ float xAt(uint col, uint k) { return actToF(xin[gXRow * pc.K + k]); }
 #include "olala_wdot.glsl"
 
 void main() {
+#ifdef NC_DOWN_ROWS
+    // nemochonk DoRA on the routed down (#2496): one UNWEIGHTED row per (token, slot), y[p, m] = Wdown[e_p, m, :] . h[p, :] (dispatch (N, T * topk)); the
+    // delta, DoRA's g and the routing-weighted sum follow in separate kernels, because g scales each expert's (base + delta) before the weighting.
+    {
+        uint m = gl_WorkGroupID.x;
+        uint p = gl_WorkGroupID.y;
+        if (m >= pc.N) return;
+        uint lane = gl_LocalInvocationID.x;
+        gXRow = p;
+        gAcc[0] = 0.0;
+        rowDot(sel[p] * pc.N + m, pc.K, lane, 0u, 0u);
+        reduceAcc(lane);
+        if (lane == 0u) yout[p * pc.N + m] = fToAct(gTot[0]);
+        return;
+    }
+#endif
     uint m = gl_WorkGroupID.x;
     uint t = gl_WorkGroupID.y;
     if (m >= pc.N) return;

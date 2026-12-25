@@ -32,6 +32,17 @@ UNITS = [
     ("nemochonk_moe_up_q8_0", "olala_moe_up.glsl", ["WT_Q8_0", "NC_RELU_CLAMP"]),
     ("nemochonk_moe_down_q8_0", "olala_moe_down.glsl", ["WT_Q8_0"]),
     ("nemochonk_moe_route", "olala_moe_route.glsl", ["NC_SUM_FLOOR"]),
+    # runtime LoRA / DoRA (#2496)
+    ("nemochonk_lora_b", "olala_lora_b.glsl", []),
+    ("nemochonk_lora_a", "nemochonk_lora_a.glsl", []),
+    ("nemochonk_moe_combine", "nemochonk_moe_combine.glsl", []),
+    ("nemochonk_add", "nemochonk_add.glsl", []),
+    ("nemochonk_embed_lora", "nemochonk_embed.glsl", ["EMB_LORA"]),
+    ("nemochonk_moe_route_lora", "olala_moe_route.glsl", ["NC_SUM_FLOOR", "LORA_DELTA", "NC_DORA"]),
+    ("nemochonk_moe_up_preact_mxfp4", "olala_moe_up.glsl", ["WT_MXFP4", "MOE_UP_PREACT"]),
+    ("nemochonk_moe_up_preact_q8_0", "olala_moe_up.glsl", ["WT_Q8_0", "MOE_UP_PREACT"]),
+    ("nemochonk_moe_down_rows_mxfp4", "olala_moe_down.glsl", ["WT_MXFP4", "NC_DOWN_ROWS"]),
+    ("nemochonk_moe_down_rows_q8_0", "olala_moe_down.glsl", ["WT_Q8_0", "NC_DOWN_ROWS"]),
 ]
 
 for stem, body, defines in UNITS:
