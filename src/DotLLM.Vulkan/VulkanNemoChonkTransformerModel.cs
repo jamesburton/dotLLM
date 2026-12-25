@@ -607,6 +607,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         EnsureKvCapacity(_length + T);
         GroupedChunksLastForward = 0;
         DenseGemmCallsLastForward = 0;
+        DenseGemmOutAlignFallbacksLastForward = 0;
 
         int rows = lastOnly ? 1 : T;
         var result = UnmanagedTensor.Allocate(new TensorShape(rows, _vocab), DType.Float32, deviceId);
@@ -745,6 +746,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             (uint)((_C + 255) / 256), 1, 1, _sq, _sk, _sv, l.Conv1d!, l.ConvState!, _conv);
         Gemv(l.Beta!, _cur, _beta, T); LoraDense(l, S.SsmBeta, l.Beta!, _cur, _beta, T);        // before the scan's sigmoid
         Gemv(l.Alpha!, _cur, _alpha, T); LoraDense(l, S.SsmAlpha, l.Alpha!, _cur, _alpha, T);  // before the scan's softplus
+        TraceBuf($"ssm_beta-{l.Index}", _beta, T, l.Beta!.Out);
+        TraceBuf($"ssm_alpha-{l.Index}", _alpha, T, l.Alpha!.Out);
         var scan = Kernel("nemochonk_gdp_scan", 7, 7, (uint)_d, (uint)_vv);
         bool clampOn = _n.SsmDecayMin is not null && Mutant != NemoChonkVkMutant.DecayClampOff;
         Run(scan, (1u << 5) | (1u << 6), [(uint)T, (uint)_hs, (uint)_r, (uint)_C, MutCode(), clampOn ? 1u : 0u, F(_n.SsmDecayMin ?? 0f)],
@@ -813,7 +816,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         else
             RecordPerRowExperts(l, wt, spec, ffe, T);
         TraceBuf($"moe_routed_lat-{l.Index}", _rlat, T, _lat);   // Vulkan-only site: the routing-weighted expert sum, before the routed norm (#2501)
-        TraceIds($"moe_esel-{l.Index}", _esel, T, _K);              // the routed expert ids [T, top-k] as float values (test evidence of the routing)
+        TraceIds($"moe_esel-{l.Index}", _esel, T, _K);
+        TraceBuf($"moe_eselw-{l.Index}", _eselW, T, _K);           // their routing weights              // the routed expert ids [T, top-k] as float values (test evidence of the routing)
         var latIn = _rlat;
         if (Mutant != NemoChonkVkMutant.NoRoutedNorm)
         {
