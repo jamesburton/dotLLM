@@ -70,7 +70,7 @@ public sealed class NemoChonkTinyOracleTests
     internal static int[] ChunkIds(Inkling2RealModelTests.KlRef r, int chunk, int bos = 1)
     {
         var ids = r.Tokens.AsSpan(chunk * r.NCtx, r.NCtx).ToArray();
-        ids[0] = bos;
+        if (bos >= 0) ids[0] = bos;   // bos < 0: the vocab has add_bos_token = false (Mellum), llama-perplexity leaves the chunk untouched
         return ids;
     }
 
@@ -78,7 +78,7 @@ public sealed class NemoChonkTinyOracleTests
     /// Streams the KL score: each sub-chunk's logits are scored as they are produced and the oracle rows are read one at a time, so a 4096-token chunk
     /// over a 262,144-token vocabulary never materialises 4 GiB of logits or log-probs. Sub-chunks wholly before the scored half skip the LM head.
     /// </summary>
-    internal static unsafe (double Mean, double Max, double Top1) Score(DotLLM.Core.Models.IModel model, Inkling2RealModelTests.KlRef r, int sub)
+    internal static unsafe (double Mean, double Max, double Top1) Score(DotLLM.Core.Models.IModel model, Inkling2RealModelTests.KlRef r, int sub, int bos = 1)
     {
         int first = r.NCtx / 2, nScored = r.NCtx - 1 - first, V = model.Config.VocabSize;
         Assert.Equal(r.NVocab, V);
@@ -90,7 +90,7 @@ public sealed class NemoChonkTinyOracleTests
         double sum = 0, max = 0; int top = 0, n = 0;
         for (int chunk = 0; chunk < r.NChunk; chunk++)
         {
-            int[] ids = ChunkIds(r, chunk);
+            int[] ids = ChunkIds(r, chunk, bos);
             model.ResetSequenceState();
             f.Seek(r.RowsOffset + (long)chunk * nScored * rowBytes, SeekOrigin.Begin);
             for (int at = 0; at < ids.Length; at += sub)

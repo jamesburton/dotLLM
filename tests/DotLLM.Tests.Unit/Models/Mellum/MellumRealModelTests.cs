@@ -1,0 +1,147 @@
+using System.Diagnostics;
+using System.Text.Json;
+using DotLLM.Core.Configuration;
+using DotLLM.Models;
+using DotLLM.Models.Gguf;
+using DotLLM.Tests.Integration.Fixtures;
+using DotLLM.Tests.Unit.Models.Architectures;
+using DotLLM.Tests.Unit.Models.NemoChonk;
+using Xunit;
+using Xunit.Abstractions;
+using Architecture = DotLLM.Core.Configuration.Architecture;
+
+namespace DotLLM.Tests.Unit.Models.Mellum;
+
+/// <summary>
+/// JetBrains Mellum 2.1 Thinking (12B-A2.5B, <c>mellum</c>) on the CPU host vs llama.cpp's CPU backend (<c>-dev none</c>, #2504): KL on the standard wikitext slice at
+/// 512 tokens (every layer inside its window or just past it) and 2048 tokens (the 21 windowed layers drop context from token 1024 on, the 7 full layers run YaRN
+/// over the whole span), plus greedy-text identity on five prompts (one code, one SQL, one 1587-token prompt that exercises the window and the YaRN full layers).
+/// Oracle files in <c>~/.dotllm/test-cache/token-oracles/mellum21/</c> (<c>DOTLLM_MELLUM21_ORACLE_DIR</c> overrides; commands in <c>run_kld.sh</c> there and
+/// <c>tools/mellum21-oracle/generate_mellum21_greedy.py</c>). The vocabulary has <c>add_bos_token = false</c>, so llama-perplexity does NOT overwrite each chunk's
+/// first token with BOS (the BOS trap of docs/PERPLEXITY.md applies only to add_bos vocabs): chunks are fed as stored. The model resolves through
+/// <see cref="TestFixtureResolver"/> (<c>DOTLLM_MELLUM21_GGUF</c> overrides). HEAVY (11 GB, ~50k tokens of prefill): run alone under the cpu lock, exact class filter.
+/// </summary>
+public sealed class MellumRealModelTests
+{
+    private readonly ITestOutputHelper _output;
+    public MellumRealModelTests(ITestOutputHelper output) => _output = output;
+
+    /// <summary>The KL gate for this model (James's, epic #2503): do not change it.</summary>
+    private const double KlGate = 0.0389;
+    private const int NoBos = -1;
+
+    private static string OracleDir => Environment.GetEnvironmentVariable("DOTLLM_MELLUM21_ORACLE_DIR")
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "test-cache", "token-oracles", "mellum21");
+
+    private static FixtureLocation Q6K => TestFixtureResolver.ResolveFile(
+        "DOTLLM_MELLUM21_GGUF", "JetBrains", "Mellum2.1-12B-A2.5B-Thinking-GGUF", "Mellum2.1-12B-A2.5B-Thinking-Q6_K.gguf");
+
+    private static FixtureLocation Q4KM => TestFixtureResolver.ResolveFile(
+        "DOTLLM_MELLUM21_Q4KM_GGUF", "JetBrains", "Mellum2.1-12B-A2.5B-Thinking-GGUF", "Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf");
+
+    private static string Need(string name)
+    {
+        string p = Path.Combine(OracleDir, name);
+        // A missing oracle fails rather than silently passing a reduced test (only the model itself is optional).
+        Assert.True(File.Exists(p), $"oracle {p} missing (see run_kld.sh next to it / tools/mellum21-oracle; DOTLLM_MELLUM21_ORACLE_DIR overrides)");
+        return p;
+    }
+
+    [SkippableFact]
+    public void Q6K_MatchesLlamaCppCpu_KlAndGreedy()
+    {
+        var fx = Q6K;
+        Skip.IfNot(fx.Found, fx.SkipMessage("Mellum2.1-12B-A2.5B-Thinking-Q6_K.gguf (10.9 GB)"));
+        string c512 = Need("q6k-wiki-c512.kld"), c2048 = Need("q6k-wiki-c2048.kld"), greedy = Need("greedy.json");
+
+        var proc = Process.GetCurrentProcess();
+        proc.Refresh();
+        long privBefore = proc.PrivateMemorySize64;
+        var sw = Stopwatch.StartNew();
+        using var file = GgufFile.Open(fx.Path!);
+        var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
+        Assert.Equal(Architecture.Mellum, cfg.Architecture);
+        using var model = ModelLoader.CreateCpuModelFromGguf(file, cfg, ThreadingConfig.Auto);
+        proc.Refresh();
+        _output.WriteLine($"load {sw.Elapsed.TotalSeconds:F1} s; private bytes +{(proc.PrivateMemorySize64 - privBefore) / (1 << 20)} MiB");
+
+        var failures = new List<string>();
+        foreach (var (path, sub) in new[] { (c512, 256), (c2048, 512) })
+        {
+            var r = Inkling2RealModelTests.LoadKlRefAt(path);
+            sw.Restart();
+            var (mean, max, top1) = NemoChonkTinyOracleTests.Score(model, r, sub, NoBos);
+            _output.WriteLine($"{Path.GetFileName(path)}: n_ctx {r.NCtx} x {r.NChunk} chunks, sub-chunk {sub}: mean KL {mean:E3}, max {max:E3}, top-1 {top1:P2} ({sw.Elapsed.TotalSeconds:F0} s)");
+            if (!(mean <= KlGate)) failures.Add($"{Path.GetFileName(path)} mean KL {mean:E3} > {KlGate}");
+        }
+
+        var tok = GgufBpeTokenizerFactory.Load(file.Metadata);
+        using var doc = JsonDocument.Parse(File.ReadAllText(greedy));
+        foreach (var p in doc.RootElement.EnumerateObject())
+        {
+            string prompt = p.Value.GetProperty("prompt").GetString()!;
+            int[] promptIds = p.Value.GetProperty("prompt_ids").EnumerateArray().Select(e => e.GetInt32()).ToArray();
+            string oracleText = Normalise(p.Value.GetProperty("text").GetString()!);
+            int[] ours = tok.Encode(prompt);   // add_bos_token = false: exactly llama.cpp's ids, no BOS
+            if (!ours.AsSpan().SequenceEqual(promptIds)) { failures.Add($"greedy/{p.Name}: our prompt ids differ from llama.cpp's (ours {ours.Length}, llama.cpp {promptIds.Length})"); continue; }
+            int n = p.Value.GetProperty("n_predict").GetInt32();
+            int[] gen = GreedyIds(model, promptIds, n, model.Config.VocabSize, stop: [0, 28]);
+            string text = Normalise(tok.Decode(gen));
+            bool same = text == oracleText;
+            _output.WriteLine($"greedy/{p.Name}: prompt {promptIds.Length} tokens, {gen.Length} generated, text identical: {same}");
+            if (same) continue;
+            _output.WriteLine($"  want: {JsonSerializer.Serialize(oracleText)}\n  got:  {JsonSerializer.Serialize(text)}");
+            // Teacher-forced on llama.cpp's own continuation (re-tokenised: it is plain BPE text): a free-running flip must be a logit near-tie.
+            int[] oracleIds = tok.EncodeRaw(p.Value.GetProperty("text").GetString()!);
+            var el = JsonSerializer.SerializeToElement(new { prompt_ids = promptIds, ids = oracleIds });
+            var tf = NemoChonkTinyOracleTests.TeacherForced(model, el);
+            foreach (var m in tf) _output.WriteLine($"  teacher-forced step {m.Step}: ours {m.Ours} vs oracle {m.Oracle}, gap {m.Gap:F3} nats");
+            string? why = tf.Count == 0 ? "no teacher-forced mismatch explains it (text differs but logits agree: tokenizer round trip?)" : NemoChonkTinyOracleTests.NearTieViolation(tf);
+            if (why is not null) failures.Add($"greedy/{p.Name} diverges, not a near-tie: {why}");
+        }
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+    }
+
+    [SkippableFact]
+    public void Q4KM_MatchesLlamaCppCpu_Kl()
+    {
+        var fx = Q4KM;
+        Skip.IfNot(fx.Found, fx.SkipMessage("Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf (8.1 GB)"));
+        string c512 = Need("q4km-wiki-c512.kld");
+        using var file = GgufFile.Open(fx.Path!);
+        var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
+        using var model = ModelLoader.CreateCpuModelFromGguf(file, cfg, ThreadingConfig.Auto);
+        var r = Inkling2RealModelTests.LoadKlRefAt(c512);
+        var (mean, max, top1) = NemoChonkTinyOracleTests.Score(model, r, 256, NoBos);
+        _output.WriteLine($"{Path.GetFileName(c512)}: mean KL {mean:E3}, max {max:E3}, top-1 {top1:P2}");
+        Assert.True(mean <= KlGate, $"mean KL {mean:E3} > {KlGate}");
+    }
+
+    /// <summary>llama-completion prints the continuation as raw text and may append its end-of-text marker; trailing whitespace is not signal.</summary>
+    private static string Normalise(string s)
+    {
+        s = s.Replace("\r\n", "\n");
+        int eot = s.IndexOf("[end of text]", StringComparison.Ordinal);
+        if (eot >= 0) s = s[..eot];
+        return s.TrimEnd();
+    }
+
+    private static unsafe int[] GreedyIds(DotLLM.Core.Models.IModel model, int[] prompt, int n, int V, int[] stop)
+    {
+        var gen = new List<int>(n);
+        model.ResetSequenceState();
+        int pos = 0;
+        ReadOnlySpan<int> feed = prompt;
+        while (gen.Count < n)
+        {
+            using var t = model.Forward(feed, Enumerable.Range(pos, feed.Length).ToArray(), -1, null, lastTokenLogitsOnly: true);
+            pos += feed.Length;
+            var row = new ReadOnlySpan<float>((void*)t.DataPointer, V);
+            int best = 0; for (int i = 1; i < V; i++) if (row[i] > row[best]) best = i;
+            if (Array.IndexOf(stop, best) >= 0) break;
+            gen.Add(best);
+            feed = new[] { best };
+        }
+        return gen.ToArray();
+    }
+}

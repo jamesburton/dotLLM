@@ -298,7 +298,7 @@ internal static class TransformerWeightsSafetensorsLoader
                 // and mlp_only_layers. A "dense" Qwen-MoE layer uses the
                 // standard Llama-style mlp.{gate,up,down}_proj names — fall
                 // through to the dense path below.
-                DotLLM.Core.Configuration.Architecture.QwenMoe => config.Moe.IsMoeLayer(layerIdx),
+                DotLLM.Core.Configuration.Architecture.QwenMoe or DotLLM.Core.Configuration.Architecture.Mellum => config.Moe.IsMoeLayer(layerIdx),
                 // Gemma 4 MoE: every layer is MoE (no dense/MoE interleaving in
                 // the DiffusionGemma text tower). Uses the Qwen-MoE tensor names
                 // (mlp.gate + mlp.experts.{j}.{gate,up,down}_proj).
@@ -314,7 +314,7 @@ internal static class TransformerWeightsSafetensorsLoader
             {
                 moe = config.Architecture switch
                 {
-                    DotLLM.Core.Configuration.Architecture.QwenMoe => LoadQwenMoeLayer(layerIdx, file, config, owned),
+                    DotLLM.Core.Configuration.Architecture.QwenMoe or DotLLM.Core.Configuration.Architecture.Mellum => LoadQwenMoeLayer(layerIdx, file, config, owned),
                     DotLLM.Core.Configuration.Architecture.Gemma4 => LoadQwenMoeLayer(layerIdx, file, config, owned),
                     DotLLM.Core.Configuration.Architecture.DiffusionGemma => LoadQwenMoeLayer(layerIdx, file, config, owned),
                     DotLLM.Core.Configuration.Architecture.GraniteMoe => LoadGraniteMoeLayer(layerIdx, file, config, owned),
