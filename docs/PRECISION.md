@@ -972,6 +972,16 @@ holds the small ones: 4.97 M of its 50.3 M blocks flush to zero in F16 (e <= 99)
 energy is 8.6e-16 (all-zero blocks) and 2.7e-7 (all sub-normal blocks), so the flush cannot be seen. Blocks 20 and 40's down banks have no sub-normal
 block (e 117..126). The pre-existing F32-activation grouped MXFP4 shader folds the scale into the F16 A operand in the same way.
 
+**Dense prefill GEMM (#2505): one extra F16 rounding per fused epilogue.** From 16 tokens, on the F16 arm, the dense Q8_0 projections run through the
+coopmat GEMM (F32 accumulate, F16 store). Where the GEMV fuses an epilogue (the clamped ReLU^2, or the residual add of the routed term on the shared
+down projection) into one rounding of `epi(W x)`, the GEMM path rounds twice: `W x` to F16 at the GEMM store, then `epi(...)` to F16 again in the
+in-place pass. No buffer is added (the pass rewrites the GEMM's own F16 output), so the byte cost is zero; the cost is one extra 2^-11 relative rounding
+per epilogue site. Measured on the tiny Q8_0-dense fixture, GEMM vs GEMV on the same arm: 5.4e-4 .. 1.4e-3 rel RMS at every op site and 8 / 16 / 64
+tokens, logits mean KL 7.7e-5 .. 1.6e-4, identical routing. On the real model the KL against the llama.cpp CPU oracle went DOWN: 1.524e-3 at ctx 512
+(top-1 98.53 %) and 1.075e-3 at ctx 4096 (98.09 %), against 1.693e-3 / 1.243e-3 with the GEMV. Widths that are not a multiple of 8 keep the GEMV (the
+GEMM's direct fragment store needs a 16-byte row stride). The real file has none, but the tiny fixture's ssm_alpha / ssm_beta (Out 2 / 6) do. On the
+GEMM they differed by only 1.2e-4 .. 3.7e-4, but the SSM decay compounded that over 64 tokens until one MoE token changed its expert set.
+
 
 ### E26 - nemochonk Vulkan LoRA tmp formats; F32 tmp at the model sites, following #2333 (#2496)
 
