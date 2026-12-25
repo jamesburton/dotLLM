@@ -138,6 +138,10 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
   - then one f16 scale per 64 codes.
 - **Value:** `w = (q − 128) · sc`.
 - Checked against the Mac file's native f16 copy: relative RMS 0.02. A signed reading scores a cosine of −0.55.
+- Only the router (`mlp.gate`, 24) and the loop message gates (`down`/`message_gate`/`forget`, 144) are q8_g64
+  (`rt_mode`/`mg_mode`). The other 307 server side tensors are native bf16/f32 and **bit-identical** to the Mac copies.
+- `Neutrino2Q8Linear` runs them in place, the way the runtime does, and is the default. `DOTLLM_N2_SIDE_SRC=mac` selects the
+  unquantised Mac originals as a diagnostic arm. Its only scratch is one decoded F32 row per worker thread (at most 18 KB).
 
 ## hyb_l16_tb: experts (and the vocabulary tail)
 
@@ -237,7 +241,8 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
   GGUF model at the containers, read in place:
   - `Experts`: trellis, server container, with `alpha` and the fitted hash.
   - `Attention`: nf with r51 on the activation, plus EoRA.
-  - `Side`: Mac f32/f16 views. A tensor map was validated against the GGUF: 474 tensors, all at cosine ≥ 0.999 except as
+  - `Side`: Mac f32/f16 views, except the router and loop message gates, which come from the server q8_g64 blobs in place
+    (see above). A tensor map was validated against the GGUF: 474 tensors, all at cosine ≥ 0.999 except as
     noted. The global layers' `sconv.static_weight` is **time-reversed and transposed** relative to the GGUF's `k_conv`/
     `v_conv`; `relative_position_bias.proj` is transposed.
   - `Vocab`: the tiers above.
@@ -252,7 +257,8 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
 - **Baseline: the two published models differ.** KL(fermion ‖ llama.cpp Inkling-2-Mini NVFP4) is 0.213 on the passage
   (top-1 86.6%) and 0.102 on wikitext c1280 (top-1 92.8%). Neutrino-2 is a QAD re-train, not a lossless re-encoding.
 - **Arms** (`Neutrino2Inkling2KlTests`, passage, 254 scored positions, mean KL; lower is better). Leave-one-out from All is the
-  primary diagnostic, because Neutrino's groups were co-trained (QAD):
+  primary diagnostic, because Neutrino's groups were co-trained (QAD). **These were measured with Mac-sourced side
+  tensors.** With the server q8 default (the current code), All is **0.371** (max 2.12, top-1 78.7%) vs fermion and 0.525 vs NVFP4:
 
   | arm | vs fermion runtime | vs NVFP4 llama.cpp |
   |---|---|---|
@@ -279,9 +285,68 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
       near-tied experts. Sourcing Side from the server is the next check.
     - The config matches the GGUF metadata field by field (log-scale floor 8192 / alpha 0.1, clips, softcaps, SITU betas,
       loop 6–18 × 3, eps), so the config is ruled out.
-  - **Gate: FAIL.** 0.361 against 0.0389.
+  - **Gate: FAIL.** 0.371 (server q8 side, current default; 0.361 with Mac side) against 0.0389.
   - Next steps: server-sourced side tensors, per-layer attention swaps and nf constant refits (allowed against the runtime;
     nf4 and nf5 separately), then per-state hash refinement.
+- **Bisection (coordinator steps 1 and 2).** Short probes: chunk 0, scored positions 128–191 (**n = 64**). This window is
+  harder than the full run: None scores **0.402** against fermion here (0.203 at n = 254), so compare n = 64 figures only with
+  each other, never with the gate. The noise floor is about ±0.02: switching side tensors between Mac f16 and server q8, a
+  2.5% weight change, already moves the result by 0.018.
+  - **Server side tensors (step 1):** All with server q8 side 0.435, All with Mac side 0.418. No improvement. Server stays the
+    default because that is what the runtime runs.
+  - **Attention groups** (attention swapped on the NVFP4 base; vs fermion / vs NVFP4):
+
+    | layers | vs fermion | vs NVFP4 |
+    |---|---|---|
+    | none | 0.402 | 0.003 |
+    | all | 0.497 | 0.049 |
+    | global (5, 11, 17, 23) | 0.403 | 0.008 |
+    | local (the other 20) | 0.496 | 0.041 |
+    | depth-matched locals (4, 10, 16, 22) | 0.424 | 0.008 |
+    | nf5 k/v layers (6–17) | 0.441 | 0.023 |
+    | nf4-only layers (0–5, 18–23) | 0.429 | 0.017 |
+
+  - **Single layer on the NVFP4 base / all-Neutrino-attention minus that layer** (vs fermion; the joint figure is 0.497):
+
+    | L | one | all − one | L | one | all − one | L | one | all − one |
+    |---|---|---|---|---|---|---|---|---|
+    | 0 | 0.414 | 0.506 | 8 | 0.402 | 0.496 | 16 | 0.410 | 0.482 |
+    | 1 | 0.385 | 0.516 | 9 | 0.396 | 0.495 | 17 | 0.397 | 0.489 |
+    | 2 | 0.386 | 0.502 | 10 | 0.397 | 0.490 | 18 | 0.409 | 0.496 |
+    | 3 | 0.402 | 0.501 | 11 | 0.385 | 0.503 | 19 | 0.413 | 0.489 |
+    | 4 | 0.385 | 0.494 | 12 | 0.381 | 0.484 | 20 | 0.409 | 0.487 |
+    | 5 | 0.396 | 0.512 | 13 | 0.400 | 0.489 | 21 | 0.409 | 0.488 |
+    | 6 | 0.387 | 0.502 | 14 | 0.386 | 0.484 | 22 | 0.412 | 0.483 |
+    | 7 | 0.396 | 0.488 | 15 | 0.393 | 0.491 | 23 | 0.406 | 0.493 |
+
+    Against NVFP4 every single layer is 0.003–0.010.
+  - **Per site, all layers** (vs fermion / vs NVFP4): q 0.392 / 0.004, k 0.380 / 0.005, v 0.414 / 0.011, og 0.406 / 0.011,
+    rel 0.405 / 0.006, **o 0.446 / 0.026**. o alone on the globals 0.383 / 0.004, and on the depth-matched locals 0.405 / 0.005.
+    EoRA off / rotated with all attention: 0.493 / 0.496.
+  - **Reading:**
+    - There is no single-layer culprit. Every single-layer and leave-one-out delta is within the noise floor.
+    - The structural signal is **additivity**. Against NVFP4, the per-layer deltas add up to about the joint +0.046. Against
+      fermion, the single-layer deltas sum to about −0.07, yet the joint effect is **+0.095**. Swapping in our decoded attention
+      does not move the model toward the runtime. It acts like an independent (slightly anti-correlated) perturbation of
+      about twice its own size against NVFP4. An exact decode of the runtime's weights should do the opposite.
+    - o is the most sensitive site, at about half of the joint effect against NVFP4. Local versus global is weak: depth-matched
+      locals give +0.022 against fermion at the same +0.008 against NVFP4 as the globals (+0.001). That is near the noise
+      floor, so it is a lead, not a finding.
+  - **Conventions ruled out** (the ones only Neutrino could change):
+    - **Rotation side (q/k/v/og/rel on `attn_in`, o on `o_in`):** cosine 0.988–0.993 for the chosen form and below 0.21 for
+      every alternative. The decoded-vs-reference cosine is flat across all 24 layers × 6 sites (0.987–0.990).
+    - **Rotation before the norms:** T is applied to the projection input after the RMSNorm, so q/k/v leave in the original
+      head basis before `ClipL2`/`RmsNorm`. That holds because T is orthogonal: ‖TᵀT − I‖max ≤ 6.5e-8 for `attn_in` and
+      `o_in` (layers 0, 6, 11, 17, 23).
+    - **Norm gamma folded into the weights** (as QuaRot-style rotation pipelines do): no. The per-input-column scale against
+      the reference is flat (sd 0.004). Folding γ would drop the cosine to 0.92–0.96.
+    - **No hidden output-row rotation or per-row scale:** the per-row scale sd is 0.011.
+    - **nf levels:** the per-code reference centroids sit within 0.2–0.4% of Lloyd-Max for nf4 (L0 k) and nf5 (L6 k,
+      L12 v, L17 k; cosine 0.998). The outermost nf5 levels are 0.7% inside.
+    - **Looped core:** neither header has per-pass or out-of-range layer entries. The three passes over layers 6–17 reuse one
+      weight set, as the host does.
+  - **Status:** still above 0.1 after steps 1 and 2, with no clear culprit. Per the coordinator, the nf/hash refits (step 3)
+      wait for an expert second opinion.
 - An `AccessViolationException` on the plain GGUF head during this work was **this branch's own regression**, now fixed:
   the external-linear refactor passed the padded GGUF `Out` (201,024) as the head's row count.
   `Inkling2RealModelTests.Nvfp4_MatchesLlamaCppCpu_KlAndGreedy` passes again (KL 0.0041, top-1 97.6%).
@@ -292,7 +357,7 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
 |---|---|
 | `Neutrino2WeightsTests` | synthetic Mac and server containers (offsets, kinds, SHA-256, header hash, `total_bytes`) |
 | `Neutrino2CodecTests` | dense Kronecker matrix for r51; independent tile packers for the nf layouts; a shift register for trellis states; hand values for q8_g64 and the codebook expansion |
-| `Neutrino2RealFileTests` | real files: r51+nf against the pre-QAD reference (cosine ≥ 0.98 and LS scale 0.97–1.02 on L00 q and o, with a Qᵀ substitution arm that must fall below 0.5); server SHA-256; Mac tiled nf equals server row-major nf (4- and 5-bit); expanded LUT equals `cb128k`; q8_g64 against Mac f16. Resolved via `TestFixtureResolver` (`DOTLLM_NEUTRINO2_MAC` / `DOTLLM_NEUTRINO2_SERVER`); skipped when absent |
+| `Neutrino2RealFileTests` | real files: r51+nf against the pre-QAD reference (cosine ≥ 0.98 and LS scale 0.97–1.02 on L00 q and o, with a Qᵀ substitution arm that must fall below 0.5); server SHA-256; Mac tiled nf equals server row-major nf (4- and 5-bit); expanded LUT equals `cb128k`; q8_g64 against Mac f16; `Neutrino2Q8Linear` in-place GEMM vs a scalar decode-then-matmul (router, message-gate down and forget). Resolved via `TestFixtureResolver` (`DOTLLM_NEUTRINO2_MAC` / `DOTLLM_NEUTRINO2_SERVER`); skipped when absent |
 | `Neutrino2TrellisDecodeTests` | in-register codeword vs the expanded codebook (all 16,384); `DotTrellisBlock` vs decode; committed-table SHA-256 pin, range and surjectivity |
 | `Neutrino2VocabCodecTests` | inverse r51 undoes r51 (with a forward-vs-inverse arm); 3-bit server nf is an LSB-first stream |
 | `Neutrino2VocabRealFileTests` | embed tiers (cosine ≥ 0.99 / 0.98 / 0.92 / 0.9999) and head tiers (logit cosine ≥ 0.99 / 0.97 / 0.85 / 0.99) vs the Q8_0 reference |
