@@ -169,6 +169,9 @@ public static class CudaModelLoader
             case Architecture.NemoChonk:
                 throw new NotSupportedException(NemoChonkConfig.UnsupportedMessage("CUDA"));
 
+            case Architecture.Mellum:
+                throw new NotSupportedException(ModelConfig.MellumUnsupportedMessage("CUDA"));
+
             // OVHcloud Olala (#1984): dedicated CUDA forward (Mamba-3 MIMO + differential TPA + latent MoE + geodesic residual).
             // The plain CudaTransformerModel still refuses it (RejectUnsupportedArchitecture): it would silently run a different model.
             case Architecture.Olala:

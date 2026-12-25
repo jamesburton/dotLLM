@@ -75,6 +75,22 @@ public sealed class MellumGgufConfigTests
         Assert.Equal(0, c.Moe.NumSharedExperts);
     }
 
+    /// <summary>
+    /// The generic GPU hosts apply ONE rope table to every layer; Mellum needs YaRN on the full layers only. Running it there is silently wrong, so the GPU
+    /// loaders refuse by name (Vulkan/CUDA are phases 2/3 of #2503) and the config-level guards must not let it through either.
+    /// </summary>
+    [Fact]
+    public void GpuAndChunkReuseConsumers_RefuseMellum_InsteadOfRunningItWithOneRopeTable()
+    {
+        var c = GgufModelConfigExtractor.Extract(new GgufMetadata(RealKeys()));
+        Assert.False(GpuOffloadPlanner.SupportsPartialOffload(Architecture.Mellum));
+        string msg = DotLLM.Core.Models.ModelConfig.MellumUnsupportedMessage("Vulkan");
+        Assert.Contains("Vulkan", msg, StringComparison.Ordinal);
+        Assert.Contains("--device cpu", msg, StringComparison.Ordinal);
+        // KV re-rotation reuses ONE plain table: a non-null GlobalRoPEConfig (YaRN on the full layers) must be refused, not re-rotated as plain.
+        Assert.Throws<NotSupportedException>(() => DotLLM.ChunkReuse.RopeParameters.FromConfig(c));
+    }
+
     [Fact]
     public void ExplicitBoolArray_WinsOverTheDefaultPattern()
     {
