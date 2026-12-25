@@ -1480,4 +1480,8 @@ VulkanWeightImportPolicy.TryImport(device, srcPtr, bytes)        (every weight l
   - peak process private 15.7 -> 1.1 GiB (Glimmer 30B Q4_K) and 23.9 -> 2.9 GiB (Qwen4-35B-A3B);
   - host-staged 14.2 GiB -> 0 and 21.1 GiB -> 42.7 MiB;
   - pp512 and tg unchanged within noise, and greedy text identical on 4/4 prompts;
-  - load is a disk read and noisy on this laptop (Glimmer 60 s, Qwen4 31-117 s), vs 33-58 s for warm-cache staging.
+  - load time is not root-caused (#2497): committed loads were Glimmer 14.1-61.1 s (mostly about 60 s) and Qwen4 31-117 s.
+    Staging took 33-58 s from a warm page cache, and 45.9 s for Glimmer from a cold one (a fresh unbuffered copy; the
+    standby list grew by the file's 14.3 GiB during that load).
+  - Batch loads carve every committed resource before any read is enqueued, so retirement runs only before the first carve
+    (a retire mid-carve would release a resource that has not been read yet; `Batch_BudgetAdmissionMidBatch_NeverRetiresCarvedResources`).
