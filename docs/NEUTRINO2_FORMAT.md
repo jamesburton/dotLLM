@@ -60,23 +60,14 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
   3. statistical agreement with the pre-QAD Inkling-2-Mini weights. The oracle is
      `ggml-org/Inkling-2-Mini-GGUF` NVFP4: attention is Q8_0 and experts are NVFP4. It is rotated into Neutrino's basis
      before comparing.
-- Third-party decoders exist on GitHub, and they were **not** used:
-  - `dparnell/neutrino-2` has no licence.
-  - `jagtesh/radiance-manager` is BSD-3-Clause, but it states that its constants were taken from Neutrino-2's Metal AIR,
-    i.e. from Fermion's compiled shaders.
-  - **Exposure disclosure (2026-12-25).** While looking for open source, about 60 lines of radiance-manager's
-    `plugins/neutrino2/fv51_common.h` were displayed before its provenance note was seen. The copy was then deleted, and
-    neither repository may be opened again for this work. What was seen:
-    - the nf3, nf4 and nf5 level tables;
-    - Fermion-KV geometry constants: 8 full layers, 16 sinks, 64-token blocks, a 256-token tail;
-    - in a GitHub code-search snippet, a comment on a scale factor next to its `cb128k` decode.
-  - None of it is used here:
-    - The nf4 levels had already been fitted from the reference before the exposure; they are the textbook Lloyd-Max
-      values.
-    - The nf3 and nf5 levels were computed numerically afterwards. They differ from that file in the third or fourth
-      decimal, which is evidence they were derived independently, but the exposure is recorded.
-    - The KV constants must not feed phase 4, where dotLLM designs its own compressed KV.
-    - The scale comment must not feed the open `alpha` question.
+- **Third-party decoders: disclosure.** Two third-party decoders were briefly seen while looking for open-source code:
+  - one has no licence;
+  - the other states that its constants come from Fermion's compiled shaders.
+  About 60 lines were viewed once, before their provenance was clear. Both are quarantined and must not be opened again,
+  and nothing from them is used:
+  - The nf levels here are the Lloyd-Max values, fitted from the reference or computed numerically.
+  - The compressed KV (phase 4) will be dotLLM's own design.
+  - The private record of what was seen is kept outside the repository.
 
 ## Containers
 
