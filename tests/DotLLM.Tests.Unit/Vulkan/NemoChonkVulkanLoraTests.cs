@@ -39,21 +39,26 @@ public sealed unsafe class NemoChonkVulkanLoraTests
         public void Dispose() { Vk.Dispose(); Device.Dispose(); File.Dispose(); }
     }
 
-    private static Rig Open(NemoChonkVkActivation act = NemoChonkVkActivation.F32)
+    /// <summary>The Q8_0-dense, MXFP4-expert tiny file whose widths the grouped expert GEMM and the dense GEMM take
+    /// (<c>NEMOCHONK_TINY_DENSE=parity NEMOCHONK_TINY_GROUPED=1 NEMOCHONK_TINY_DENSE_Q8=1 NEMOCHONK_TINY_TOPK=2048 generate_nemochonk_tiny.py</c>).</summary>
+    internal static string Gq8Path => Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_TINY_PARITY_GQ8")
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "test-cache", "nemochonk-tiny-parity-gq8", "nemochonk-tiny-parity-gq8.gguf");
+
+    private static Rig Open(NemoChonkVkActivation act = NemoChonkVkActivation.F32, string? fixture = null, int tokens = Tokens)
     {
         NemoChonkVulkanTests.SkipUnlessGpu();
-        string path = NemoChonkVulkanTests.TinyPath;
+        string path = fixture ?? NemoChonkVulkanTests.TinyPath;
         Skip.IfNot(File.Exists(path), $"tiny nemochonk parity file not generated ({path}); see generate_nemochonk_tiny.py");
         var file = GgufFile.Open(path);
         var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
         var dev = VulkanDevice.Create();
         var vk = VulkanNemoChonkTransformerModel.BuildFromGguf(dev, file, cfg, NemoChonkVulkanTests.SpvDir(), new NemoChonkVulkanOptions(act, 512, AllowF32Weights: true));
         var tok = GgufBpeTokenizerFactory.Load(file.Metadata);
-        int[] enc = tok.Encode(File.ReadAllText(Path.Combine(Path.GetDirectoryName(path)!, "tiny-corpus.txt")));
+        int[] enc = tok.Encode(File.ReadAllText(Path.Combine(Path.GetDirectoryName(NemoChonkVulkanTests.TinyPath)!, "tiny-corpus.txt")));
         int skip = enc[0] == 1 ? 1 : 0;
-        var ids = new int[Tokens];
+        var ids = new int[tokens];
         ids[0] = 1;
-        for (int i = 1; i < Tokens; i++) ids[i] = enc[skip + (i - 1) % (enc.Length - skip)];
+        for (int i = 1; i < tokens; i++) ids[i] = enc[skip + (i - 1) % (enc.Length - skip)];
         return new Rig { File = file, Config = cfg, Device = dev, Vk = vk, Ids = ids };
     }
 
@@ -525,5 +530,71 @@ public sealed unsafe class NemoChonkVulkanLoraTests
         double d = 0; for (int i = 0; i < before.Length; i++) d = Math.Max(d, Math.Abs(before[i] - after[i]));
         _out.WriteLine($"after a failed restage: max |dlogit| vs before {d:E3}");
         Assert.True(before.AsSpan().SequenceEqual(after), $"a failed restage changed the staged DoRA adapter's output (max |dlogit| {d:E3})");
+    }
+
+    // ───────────── adapters on the grouped expert prefill (#2501) ─────────────
+
+    private const int GroupedMoeLayers = 3;   // trunk blocks 2, 3, 6 of the tiny pattern carry experts
+    private const string FirstMoeRoutedLatent = "moe_routed_lat-2";
+
+    private static (float[] Logits, float[] Routed) RunExperts(Rig r, ILoraAdapter? ad, bool grouped, int expectGroupedChunks)
+    {
+        r.Vk.GroupedMinRowsOverride = grouped ? 1 : 0;
+        float[]? routed = null;
+        r.Vk.Trace = (name, data, rows, cols) => { if (name == FirstMoeRoutedLatent) routed = data; };
+        try
+        {
+            var logits = Run(r.Vk, r.Ids, ad);
+            Assert.Equal(grouped ? expectGroupedChunks : 0, r.Vk.GroupedChunksLastForward);
+            return (logits, routed ?? throw new InvalidOperationException($"{FirstMoeRoutedLatent} not traced"));
+        }
+        finally { r.Vk.Trace = null; r.Vk.GroupedMinRowsOverride = null; }
+    }
+
+    private static double RelRms(float[] a, float[] reference)
+    {
+        double num = 0, den = 0;
+        for (int i = 0; i < reference.Length; i++) { double d = a[i] - reference[i]; num += d * d; den += (double)reference[i] * reference[i]; }
+        return Math.Sqrt(num / Math.Max(den, 1e-30));
+    }
+
+    // The grouped path's own gap to the per-row kernels, same F16 arm (NemoChonkVulkanGroupedTests.RoutedRelRmsGate, clean 3.3e-4 there).
+    private const double GroupedRoutedGate = 2e-3, GroupedLogitsMeanGate = 1e-3;
+
+    /// <summary>
+    /// An adapter on every non-expert site (router, latent down / up, shared expert, mixers, embedding, head) leaves the grouped path in use, and the grouped
+    /// path then matches the per-row kernels under that adapter, at the first MoE layer's routed latent (whose inputs, including the adapted router and latent
+    /// down, are identical on both paths) and at the logits. Shipped formats: F16 activations, F16 factors, BF16 tmp; 64 tokens, Q8_0 dense, MXFP4 experts.
+    /// Substitution: the grouped path run WITHOUT the adapter must miss the per-row-with-adapter routed latent by far more than the gate.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GroupedExperts_UnderAdapter_MatchPerRow(bool dora)
+    {
+        using var r = Open(NemoChonkVkActivation.F16, Gq8Path, 64);
+        var sites = AllSites(r.Config).Where(s => !NemoChonkLoraSites.TryParseExpertSite(s.Proj, out _, out _)).ToList();
+        var ad = Adapter(r, dora ? "nx-dora" : "nx", sites, dora);
+        var perRow = RunExperts(r, ad, grouped: false, 0);
+        var grouped = RunExperts(r, ad, grouped: true, GroupedMoeLayers);
+        var groupedNoAdapter = RunExperts(r, null, grouped: true, GroupedMoeLayers);
+        double e = RelRms(grouped.Routed, perRow.Routed), sub = RelRms(groupedNoAdapter.Routed, perRow.Routed);
+        var c = NemoChonkVulkanTests.Compare(perRow.Logits, grouped.Logits, r.Ids.Length, r.Vocab);
+        _out.WriteLine($"dora={dora}: grouped vs per-row routed latent rel RMS {e:E3} (no-adapter substitution {sub:E3}); logits max KL {c.MaxKl:E3} mean {c.MeanKl:E3} flips {c.Top1Flips}");
+        Assert.True(e < GroupedRoutedGate, $"routed latent rel RMS {e:E3}");
+        Assert.True(c.MeanKl < GroupedLogitsMeanGate, $"logits mean KL {c.MeanKl:E3}");
+        Assert.True(sub > 10 * GroupedRoutedGate, $"substitution too weak: dropping the adapter moves the routed latent only {sub:E3}");
+    }
+
+    /// <summary>An expert-site adapter on one MoE layer sends that layer back to the per-row kernels (its delta and DoRA g are per (token, slot) row) and
+    /// leaves the other MoE layers grouped; an adapter on every expert sends every layer back.</summary>
+    [SkippableFact]
+    public void ExpertSiteAdapter_FallsBackToPerRow_PerLayer()
+    {
+        using var r = Open(NemoChonkVkActivation.F16, Gq8Path, 64);
+        var experts = AllSites(r.Config, modelSites: false).Where(s => NemoChonkLoraSites.TryParseExpertSite(s.Proj, out _, out _)).ToList();
+        Assert.Equal(new[] { 2, 3, 6 }, experts.Select(s => s.Layer).Distinct().OrderBy(x => x));
+        RunExperts(r, Adapter(r, "exp-l3", experts.Where(s => s.Layer == 3), dora: false), grouped: true, GroupedMoeLayers - 1);
+        RunExperts(r, Adapter(r, "exp-all", experts, dora: false), grouped: true, 0);
     }
 }

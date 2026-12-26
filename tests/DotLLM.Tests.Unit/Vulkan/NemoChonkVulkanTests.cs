@@ -358,7 +358,8 @@ public sealed class NemoChonkVulkanTests
     public static TheoryData<string> Mutants()
     {
         var d = new TheoryData<string>();
-        foreach (var m in Enum.GetValues<NemoChonkVkMutant>()) if (m is not (NemoChonkVkMutant.None or NemoChonkVkMutant.Q8ExpertQuadSwap)) d.Add(m.ToString());   // Q8: Tiny_Q8_0Experts_*
+        foreach (var m in Enum.GetValues<NemoChonkVkMutant>()) if (m is not (NemoChonkVkMutant.None or NemoChonkVkMutant.Q8ExpertQuadSwap) && !m.ToString().StartsWith("Grouped", StringComparison.Ordinal))
+                d.Add(m.ToString());   // Q8: Tiny_Q8_0Experts_*; Grouped*: the grouped F16 path, NemoChonkVulkanGroupedTests (this file runs the F32 arm)
         return d;
     }
 

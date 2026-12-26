@@ -27,6 +27,10 @@ H, NH, HD, V = 128, 4, 32, 262144
 SH, SD, SV, R, CK = 2, 128, 64, 3, 4
 IH, ID, TOPK = 2, 32, int(os.environ.get("NEMOCHONK_TINY_TOPK", "8"))
 E, EU, LAT, FFE, FF = 8, 2, 32, 64, 256
+# NEMOCHONK_TINY_GROUPED=1 (#2501): dimensions the Vulkan grouped expert GEMM takes (latent and expert width multiples of 64) with 32 experts of which 4
+# are used, so a 64-token prefill routes 256 rows into partial 16-row tiles and a short prompt leaves most experts empty. Use with NEMOCHONK_TINY_DENSE=parity.
+if os.environ.get("NEMOCHONK_TINY_GROUPED") == "1":
+    E, EU, LAT, FFE = 32, 4, 64, 128
 kv = [0, 0, 1, 0, 1, 1, 0, 1]
 ff = [FF, 0, 0, 0, FF, 0, 0, 0]
 ffe = [0, 0, FFE, FFE, 0, 0, FFE, FFE]
@@ -50,6 +54,10 @@ if PARITY:
     DENSE_QT, EMB_QT, OUT_QT = None, Q.Q8_0, None
     EXPERT_QT = Q.Q8_0 if os.environ.get("NEMOCHONK_TINY_PARITY_EXPERTS") == "q8_0" else Q.MXFP4
     DECAY_MIN = float(os.environ["NEMOCHONK_TINY_DECAY_MIN"]) if "NEMOCHONK_TINY_DECAY_MIN" in os.environ else None
+    # NEMOCHONK_TINY_DENSE_Q8=1 (#2505): the dense matrices Q8_0 as in the real file, for the Vulkan dense-prefill GEMM (which reads Q8_0 only). Compared
+    # GEMM against GEMV on the same arm, not against the CPU host (whose Q8_0 GEMM rounds activations to Q8_0).
+    if os.environ.get("NEMOCHONK_TINY_DENSE_Q8") == "1":
+        DENSE_QT = Q.Q8_0
 
 w = GGUFWriter(out, A)
 vr = GGUFReader(vocab_path)

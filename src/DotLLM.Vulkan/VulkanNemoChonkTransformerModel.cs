@@ -77,6 +77,16 @@ internal enum NemoChonkVkMutant
     DecayClampOff,
     /// <summary>Q8_0 expert banks: the two int8 quads of each lane swapped (Q8_0 expert files only).</summary>
     Q8ExpertQuadSwap,
+    /// <summary>Grouped expert prefill (#2501): the last tile of the work list is not computed (a tile-list off-by-one).</summary>
+    GroupedDropLastTile,
+    /// <summary>Grouped expert prefill (#2501): the combine ignores the routing weights.</summary>
+    GroupedCombineUnweighted,
+    /// <summary>Grouped expert prefill (#2501): the combine reads slot (s + 1) mod top-k's expert row for slot s (a permutation off-by-one).</summary>
+    GroupedCombineSlotShift,
+    /// <summary>Grouped expert prefill (#2501): the combine weights slot s's row with slot (s + 1) mod top-k's routing weight (an off-by-one on the weight index).</summary>
+    GroupedCombineWeightShift,
+    /// <summary>Grouped expert prefill (#2501): the grouped GEMM drops each tile's local-row offset (an expert's rows 16+ are never computed).</summary>
+    GroupedLocalRowBaseDropped,
 }
 
 /// <summary>
@@ -535,6 +545,18 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         Trace(name, offset == 0 ? all : all.AsSpan((int)offset).ToArray(), rows, cols);
     }
 
+    /// <summary>Traces a uint buffer (expert ids) as float values.</summary>
+    private void TraceIds(string name, VulkanDevice.Buffer b, int rows, int cols)
+    {
+        if (Trace is null) return;
+        Flush();
+        var raw = new float[(long)rows * cols];
+        _device.Download(b, raw);
+        var ids = new float[raw.Length];
+        for (int i = 0; i < raw.Length; i++) ids[i] = BitConverter.SingleToUInt32Bits(raw[i]);
+        Trace(name, ids, rows, cols);
+    }
+
     // ───────────────────────────── forward ─────────────────────────────
 
     /// <inheritdoc/>
@@ -570,6 +592,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         _binding.Bind(adapter, "The nemochonk Vulkan sequence state");
         BeginLora(adapter);
         EnsureKvCapacity(_length + T);
+        GroupedChunksLastForward = 0;
 
         int rows = lastOnly ? 1 : T;
         var result = UnmanagedTensor.Allocate(new TensorShape(rows, _vocab), DType.Float32, deviceId);
@@ -771,18 +794,12 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         uint[] spec = [0, 0, 0, 0, 0, 0, 0, mx];
         string wt = l.UpExps!.Qt == QuantizationType.MXFP4 ? "mxfp4" : "q8_0";
         int ffe = l.SharedUp!.Out;
-        if (!RecordExpertUpWithLora(l, wt, spec, ffe, T))
-        {
-            var up = Kernel("nemochonk_moe_up_" + wt, 4, 4, spec);
-            Run(up, 1u << 2, [(uint)ffe, (uint)_lat, (uint)_K, Mutant == NemoChonkVkMutant.NoReluClamp ? 1u : 0u], (uint)ffe, (uint)(T * _K), 1,
-                l.UpExps.Buf, _x0, _eh, _esel);
-        }
-        string dwt = l.DownExps!.Qt == QuantizationType.MXFP4 ? "mxfp4" : "q8_0";
-        if (!RecordExpertDownWithLora(l, dwt, spec, ffe, T))
-        {
-            var down = Kernel("nemochonk_moe_down_" + dwt, 5, 3, spec);
-            Run(down, 1u << 2, [(uint)_lat, (uint)ffe, (uint)_K], (uint)_lat, (uint)T, 1, l.DownExps.Buf, _eh, _rlat, _esel, _eselW);
-        }
+        if (GroupedEligible(l, T, ffe))
+            RecordGroupedExperts(l, T, ffe);
+        else
+            RecordPerRowExperts(l, wt, spec, ffe, T);
+        TraceBuf($"moe_routed_lat-{l.Index}", _rlat, T, _lat);   // Vulkan-only site: the routing-weighted expert sum, before the routed norm (#2501)
+        TraceIds($"moe_esel-{l.Index}", _esel, T, _K);              // the routed expert ids [T, top-k] as float values (test evidence of the routing)
         var latIn = _rlat;
         if (Mutant != NemoChonkVkMutant.NoRoutedNorm)
         {
@@ -793,6 +810,23 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         Gemv(l.LatentUp!, latIn, _routed, T); LoraDense(l, S.LatentUp, l.LatentUp!, latIn, _routed, T);   // after the routed RMSNorm
         GemvReluSite(l, S.SharedUp, l.SharedUp, _cur, _sh, T);
         RecordSharedDown(l, T);
+    }
+
+    /// <summary>The routed experts as one GEMV per (token, slot) row (decode, the BF16 / F32 arms, Q8_0 banks, expert-site LoRA).</summary>
+    private void RecordPerRowExperts(Layer l, string wt, uint[] spec, int ffe, int T)
+    {
+        if (!RecordExpertUpWithLora(l, wt, spec, ffe, T))
+        {
+            var up = Kernel("nemochonk_moe_up_" + wt, 4, 4, spec);
+            Run(up, 1u << 2, [(uint)ffe, (uint)_lat, (uint)_K, Mutant == NemoChonkVkMutant.NoReluClamp ? 1u : 0u], (uint)ffe, (uint)(T * _K), 1,
+                l.UpExps!.Buf, _x0, _eh, _esel);
+        }
+        string dwt = l.DownExps!.Qt == QuantizationType.MXFP4 ? "mxfp4" : "q8_0";
+        if (!RecordExpertDownWithLora(l, dwt, spec, ffe, T))
+        {
+            var down = Kernel("nemochonk_moe_down_" + dwt, 5, 3, spec);
+            Run(down, 1u << 2, [(uint)_lat, (uint)ffe, (uint)_K], (uint)_lat, (uint)T, 1, l.DownExps.Buf, _eh, _rlat, _esel, _eselW);
+        }
     }
 
     // ───────────────────────────── lifetime ─────────────────────────────
@@ -828,6 +862,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         _submit.Dispose();
         _logits?.Dispose();
         DisposeLora();
+        DisposeGrouped();
         foreach (var b in _owned) b.Dispose();
         _owned.Clear();
         var mats = new List<Mat?> { _embed, _output };

@@ -959,6 +959,19 @@ F32 weights read in place, both model-declared (the GGUF stores them F32, and th
 [3072, 512] in each of the 40 trunk blocks and the indexer `indexer.proj` [3072, 4] in each indexer layer, 182,894,592 B (174 MiB) in total, measured
 from the GGUF's tensor table. Every other matrix is Q8_0 or MXFP4. The remaining F32 tensors are norm, conv and hyper-connection vectors.
 
+**Grouped expert prefill (#2501).** On the F16 arm, prefill chunks with 64 or more routed rows run the routed experts as grouped coopmat GEMMs. The
+tensors between kernels are all F16: the gathered latent [rows, 768] (15,360 B per token at top-10), the ReLU^2 up output (the per-row path's existing
+buffer), and the per-slot down output [rows, 768] (15,360 B per token). The routing permutation is uint32 (40 B per token). Accumulation is F32 in the
+coopmat, with one F16 rounding per tile store. The combine sums the slots in F32 and rounds once. The grouped path rounds each slot's down row to F16
+before the weighted sum, where the per-row kernel rounds once after it. Measured on the tiny grouped fixture's first MoE layer, the routed latent
+differs from the per-row kernels by 3.3e-4 relative RMS. On the real model: KL 1.693e-3 at ctx 512 and 1.243e-3 at ctx 4096 (per-row: 1.725e-3 /
+1.241e-3), with greedy ids unchanged. There is no F32 staging.
+
+The MXFP4 weights are decoded into the F16 A operand as `kvalue * 2^(e-128)`. E8M0 exponents measured from the GGUF span 62..126. Block 3's up bank
+holds the small ones: 4.97 M of its 50.3 M blocks flush to zero in F16 (e <= 99) and 3.63 M lose precision as subnormals. Their share of the bank's
+energy is 8.6e-16 (all-zero blocks) and 2.7e-7 (all sub-normal blocks), so the flush cannot be seen. Blocks 20 and 40's down banks have no sub-normal
+block (e 117..126). The pre-existing F32-activation grouped MXFP4 shader folds the scale into the F16 A operand in the same way.
+
 
 ### E26 - nemochonk Vulkan LoRA tmp formats; F32 tmp at the model sites, following #2333 (#2496)
 
