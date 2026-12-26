@@ -449,9 +449,25 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
     (`DOTLLM_N2_EXPERT_SCALE=0`) scores **KL 0.0171, top-1 100%** against it on the held-out tokens (the ablated runtime
     differs from the normal one by KL 3.79). So with the experts removed, attention + side + vocabulary + numerics agree to
     0.017; the bulk of the remaining 0.086 lives in the **experts**, i.e. in the trellis hash.
-  - **Status: held-out 0.0858 (0.0646 with the held-out-selected shrink and o scale) against 0.0389. Not passed.** Remaining
-    lever: the hash. A logits-only per-state refit costs about 12 min per evaluation at n = 254, which does not scale to
-    thousands of states.
+  - Status at that point: held-out 0.0858, or 0.0646 with the held-out-selected shrink and o scale, so not passed. The
+    remaining lever was the hash.
+- **Gate PASSED with the measured trellis table** (crafted-payload probes, see "The trellis hash: measured from the
+  runtime"). n = 254 for both sets, full decode, no knobs:
+
+  | | held-out | passage |
+  |---|---|---|
+  | **KL vs fermion** | **0.0109** (max 0.27) | **0.0131** (max 0.09) |
+  | top-1 | 94.5% | 92.9% |
+  | PPL ours / runtime | 9.806 / 9.834 | 5.230 / 5.118 |
+  | before (fitted table) | 0.0858 | 0.0486 |
+  | NVFP4 GGUF on the host | 0.402 | 0.181 |
+
+  - Greedy (8 prompts × 48, teacher-forced): top-1 372/384 (96.9%), and 293/293 where the runtime's margin is ≥ 1. Two
+    prompts are identical for all 48 tokens. The cjk identical prefix went from 0 to 7.
+  - **The expert shrink is gone.** Experts × 0.97 now gives held-out KL 0.0304, worse than 0.0109. The earlier optimum near
+    0.94–0.97 was compensating for wrong codewords.
+  - What is left (about 0.011–0.013) is close to the non-expert remainder the matched ablation measured (0.017 with the
+    experts off). The `o_proj` observation in the probe section is the first lead.
 - An `AccessViolationException` on the plain GGUF head during this work was **this branch's own regression**, now fixed:
   the external-linear refactor passed the padded GGUF `Out` (201,024) as the head's row count.
   `Inkling2RealModelTests.Nvfp4_MatchesLlamaCppCpu_KlAndGreedy` passes again (KL 0.0041, top-1 97.6%).
