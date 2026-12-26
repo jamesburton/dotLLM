@@ -203,7 +203,7 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
     - The vocabulary and the experts share `h`: against the per-state mean of the rotated expert reference, the measured
       table leaves 0.26% residual variance, against 1.48% for the fit.
     - Held-out expert cosine (`MeasuredHash_TracksRotatedReference_OnHeldOutLayers`) rises from 0.75 / 0.77 / 0.89 to
-      0.798 / 0.777 / 0.921.
+      0.777 / 0.798 / 0.921 (L05 gu, L05 dn, L11 gu).
   - Runtime outputs were used only to recover this table for this model.
 - **Superseded: the trellis hash as a fitted table.** Kept for the record:
   - The codeword for a state is `cb128k[h(state)]`, where `h` is a 16-bit → 14-bit map that Fermion does not publish.
