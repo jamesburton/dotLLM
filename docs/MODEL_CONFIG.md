@@ -6,7 +6,7 @@ Comprehensive record describing any transformer variant. Populated from GGUF met
 
 ```
 ModelConfig:
-  Architecture          Llama | Mistral | Phi | Qwen | DeepSeekV2 | DeepSeekV3 | NemotronH | Lfm2Moe | Mamba3 | Mixtral | QwenMoe | GraniteMoe
+  Architecture          Llama | Mistral | Phi | Qwen | DeepSeekV2 | DeepSeekV3 | NemotronH | Lfm2Moe | Mamba3 | Mixtral | QwenMoe | GraniteMoe | Mellum
   VocabSize             int
   HiddenSize            int
   IntermediateSize      int       (FFN intermediate dim)
@@ -495,6 +495,19 @@ v
   `<|vision_start|><|image|><|vision_end|>`. GGUF `tokenizer.ggml.pre = lfm2`, `add_bos_token = false`.
 - **Parity** (vs llama.cpp `dde879bc`, `-dev none`, wikitext-2, 512-token windows, full-vocab logits): BF16 4 windows top-1 99.5%, mean KL 6.0e-4; Q8_0 16 windows top-1 97.4%,
   mean KL 2.8e-3 (activation-quantisation floor), PPL 25.9443 vs 25.9400 (+0.017%). See `scripts/kld_compare.py` and `docs/PERPLEXITY.md`.
+
+### Mellum (JetBrains Mellum 2.1, `Architecture.Mellum`, issue #2504)
+
+GGUF `mellum` / HF `MellumForCausalLM`. A Qwen3-MoE trunk (per-head QK-norm, 64 experts top-8, softmax router with renormalisation, no shared expert, every layer sparse) on the dense
+`TransformerModel` host, with two per-layer mechanisms that reuse Gemma-3's plumbing with the roles swapped:
+
+- **Window split.** `mellum.attention.sliding_window_pattern` is a per-layer **bool array** (true = windowed; layers 3, 7, ... 27 are full) and `attention.sliding_window` is 1024. The extractor
+  turns it into `ModelConfig.PerLayerSlidingWindow` (explicit array wins, else llama.cpp's `load_swa_pattern(ml, 4)`: `il % 4 < 3` windowed); HF uses `layer_types`.
+- **RoPE split.** `RoPEConfig` is the *windowed* layers' table: plain RoPE at `rope.freq_base_swa`, no scaling. `GlobalRoPEConfig` is the *full* layers' table: `rope.freq_base` with YaRN
+  (`rope.scaling.factor` 16, `original_context_length` 8192, `yarn_beta_fast/slow` 32 / 1). The CPU host rebuilds only the global cos/sin table with the YaRN ramp and the
+  `1 + 0.1 ln(factor)` magnitude (`RoPEConfig.ComputeYarnMscaleMultiplier`). The GGUF key `yarn_attn_factor` (1.2773) is **not** applied on top: llama.cpp's `llama_context` recomputes the
+  factor and ggml folds the same `1 + 0.1 ln(factor)` in; HF's `attention_factor` is that same default. `AttnFactor` therefore stays 1.
+- `add_bos_token = false` (BOS 0 `<|endoftext|>`, EOS 28 `<|im_end|>`): no BOS is prepended, and `llama-perplexity` does not overwrite a KL chunk's first token either.
 
 ## GGUF → ModelConfig Mapping
 

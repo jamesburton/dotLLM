@@ -221,6 +221,9 @@ public static class VulkanModelLoader
             case Architecture.Ricursive:
                 throw new NotSupportedException(RicursiveConfig.UnsupportedMessage("Vulkan"));
 
+            case Architecture.Mellum:
+                throw new NotSupportedException(ModelConfig.MellumUnsupportedMessage("Vulkan"));
+
             case Architecture.NemoChonk:
             {
                 // Mistral 5 Nano (#2493, epic #2464 phase 2): hyper-connections, gated-delta-product SSM, MQA + lightning indexer, latent MoE with MXFP4

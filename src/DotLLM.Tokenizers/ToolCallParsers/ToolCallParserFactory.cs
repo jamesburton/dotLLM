@@ -77,7 +77,7 @@ public static class ToolCallParserFactory
         {
             Architecture.Llama => new LlamaToolCallParser(),
             Architecture.Mistral => new MistralToolCallParser(),
-            Architecture.Qwen or Architecture.QwenMoe => new HermesToolCallParser(),
+            Architecture.Qwen or Architecture.QwenMoe or Architecture.Mellum => new HermesToolCallParser(),
             // Qwen3.5+ hybrids speak the Qwen3-Coder XML form; the parser also accepts Hermes JSON.
             Architecture.Qwen3MoeHybrid or Architecture.Qwen3HybridDense => new QwenXmlToolCallParser(),
             Architecture.Gemma4 => new Gemma4ToolCallParser(),

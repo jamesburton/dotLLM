@@ -605,6 +605,14 @@ public record ModelConfig
          + "(Q2_K / IQ1_M / IQ2_*) are not kept packed by the generic MoE path. Use --device cpu. "
          + "Tracked in https://github.com/jamesburton/dotLLM/issues/935 (CPU reference: #936).";
 
+    /// <summary>Actionable refusal for <see cref="Architecture.Mellum"/> (GGUF <c>mellum</c>) on GPU backends (epic #2503: Vulkan and CUDA are later phases).</summary>
+    /// <param name="backend">Backend name shown to the user.</param>
+    /// <returns>The refusal message.</returns>
+    public static string MellumUnsupportedMessage(string backend)
+        => $"The mellum architecture (JetBrains Mellum 2.1, GGUF 'mellum') runs on the CPU only for now (issue #2504); the {backend} backend refuses it - "
+         + "the generic GPU hosts apply one RoPE table to every layer, but Mellum uses YaRN (factor 16, cos/sin x 1.2773) on its full-attention layers and plain RoPE on the sliding-window ones, "
+         + "so loading it there would run and silently produce wrong text. Use --device cpu.";
+
     /// <summary>Actionable refusal for <see cref="Architecture.Glm4Moe"/> (GGUF <c>glm4moe</c>), whose forward pass is not implemented yet.</summary>
     /// <param name="backend">Backend name shown to the user.</param>
     /// <returns>The refusal message.</returns>

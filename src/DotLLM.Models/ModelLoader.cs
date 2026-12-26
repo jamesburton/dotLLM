@@ -215,7 +215,7 @@ public static class ModelLoader
             IModel model = config.Architecture switch
             {
                 Architecture.Llama or Architecture.Mistral or Architecture.Phi or Architecture.Qwen
-                    or Architecture.Mixtral or Architecture.QwenMoe or Architecture.GraniteMoe or Architecture.Granite
+                    or Architecture.Mixtral or Architecture.QwenMoe or Architecture.Mellum or Architecture.GraniteMoe or Architecture.Granite
                     or Architecture.DeepSeekV2 or Architecture.DeepSeekV3
                     or Architecture.SmolLM3
                     or Architecture.Gemma3 or Architecture.Gemma4

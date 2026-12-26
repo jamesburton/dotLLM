@@ -132,6 +132,23 @@ public static partial class HfConfigExtractor
         // BitNet b1.58 uses the squared-ReLU FFN (relu2), mirroring the GGUF path.
         if (architecture == Architecture.BitNet)
             activation = ActivationFunction.ReluSquared;
+        if (architecture == Architecture.Mellum)
+        {
+            // layer_types: "sliding_attention" (window) / "full_attention"; absent -> llama.cpp's 3 SWA : 1 full pattern.
+            var mellumLayers = new int?[numLayers];
+            bool haveTypes = slidingWindow is not null && root.TryGetProperty("layer_types", out var mlt)
+                && mlt.ValueKind == JsonValueKind.Array && mlt.GetArrayLength() == numLayers;
+            if (slidingWindow is not null)
+            {
+                int i = 0;
+                if (haveTypes)
+                    foreach (var el in root.GetProperty("layer_types").EnumerateArray())
+                        mellumLayers[i++] = string.Equals(el.GetString(), "full_attention", StringComparison.Ordinal) ? null : slidingWindow;
+                else
+                    for (; i < numLayers; i++) mellumLayers[i] = (i % 4) < 3 ? slidingWindow : null;
+                perLayerSlidingWindow = mellumLayers;
+            }
+        }
         if (architecture is Architecture.Gemma3 or Architecture.Gemma4)
         {
             // Default sliding_window for Gemma3 if not specified (HF default is 4096).
@@ -292,7 +309,31 @@ public static partial class HfConfigExtractor
         // 10000, unscaled). RoPEConfig carries the LOCAL table; GlobalRoPEConfig the global one, selected
         // per layer by IsFullAttentionLayer. Before this the model ran every layer on the global theta.
         RoPEConfig? globalRopeConfig = null;
-        if (architecture == Architecture.Gemma3)
+        if (architecture == Architecture.Mellum)
+        {
+            // rope_parameters.{full_attention,sliding_attention}: YaRN on the full layers, plain RoPE on the windowed ones. HF's
+            // attention_factor (1 + 0.1 ln factor) is the default mscale that the CPU table already folds in, so AttnFactor stays 1
+            // (same convention as the GGUF path / llama.cpp).
+            JsonElement rpFull = default, rpSwa = default;
+            bool haveRp = root.TryGetProperty("rope_parameters", out var rpAll) && rpAll.ValueKind == JsonValueKind.Object
+                && rpAll.TryGetProperty("full_attention", out rpFull) && rpAll.TryGetProperty("sliding_attention", out rpSwa);
+            if (!haveRp)
+                throw new InvalidDataException(
+                    "mellum config.json needs rope_parameters.full_attention and rope_parameters.sliding_attention (YaRN on the full layers, plain RoPE on the windowed ones); "
+                    + "a single RoPE table would run one of the two layer kinds wrongly.");
+            {
+                string? fullType = GetStringOrDefault(rpFull, "rope_type", null);
+                bool yarn = string.Equals(fullType, "yarn", StringComparison.OrdinalIgnoreCase);
+                globalRopeConfig = new RoPEConfig(
+                    Theta: GetFloatOrDefault(rpFull, "rope_theta", ropeTheta), DimensionCount: headDim, Type: ropeType,
+                    ScalingType: yarn ? RoPEScalingType.YaRN : RoPEScalingType.None,
+                    ScalingFactor: yarn ? GetFloatOrDefault(rpFull, "factor", 1.0f) : 1.0f,
+                    OrigMaxSeqLen: yarn ? GetInt32OrDefault(rpFull, "original_max_position_embeddings", 0) : 0,
+                    BetaFast: GetFloatOrDefault(rpFull, "beta_fast", 32.0f), BetaSlow: GetFloatOrDefault(rpFull, "beta_slow", 1.0f));
+                ropeConfig = new RoPEConfig(Theta: GetFloatOrDefault(rpSwa, "rope_theta", ropeTheta), DimensionCount: headDim, Type: ropeType);
+            }
+        }
+        else if (architecture == Architecture.Gemma3)
         {
             globalRopeConfig = ropeConfig;
             float localTheta = GetFloatOrDefault(root, "rope_local_base_freq", 10000.0f);
@@ -780,6 +821,9 @@ public static partial class HfConfigExtractor
                 || a.Contains("qwen2_moe") || a.Contains("qwen3_moe")
                 || a.Contains("qwenmoe") || a.Contains("qwen_moe")) => Architecture.QwenMoe,
             (_, "qwen2_moe" or "qwen3_moe" or "qwen_moe") => Architecture.QwenMoe,
+            // JetBrains Mellum 2.1 (#2504) — `MellumForCausalLM` / `model_type=mellum`: Qwen3-MoE tensor names, per-layer SWA + YaRN-on-full RoPE.
+            (var a, _) when a is not null && a.Contains("mellum") => Architecture.Mellum,
+            (_, "mellum") => Architecture.Mellum,
             // AllenAI OLMoE — `OlmoeForCausalLM` / `model_type=olmoe`. Reuses the
             // Qwen-MoE tensor layout verbatim (`mlp.gate` router +
             // `mlp.experts.{j}.{gate,up,down}_proj`) and the Llama-style GQA
