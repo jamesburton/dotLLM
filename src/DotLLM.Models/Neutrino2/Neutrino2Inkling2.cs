@@ -219,6 +219,7 @@ internal sealed unsafe class Neutrino2Experts
             rot.Rotate(x, xr, n);
             nint yp = (nint)y; float gscale = _cbNorm * Scale * Neutrino2Diag.Keyed("DOTLLM_N2_RATE_SCALE", rate.ToString()) * Neutrino2Diag.Keyed("DOTLLM_N2_KIND_SCALE", kind);
             sbyte[] lut = _lut;
+            if (gscale == 0f) { new Span<float>(y, n * rows).Clear(); return; }   // matched "experts off" ablation arm (#2498)
             Parallel.For(0, (rows + 15) / 16, () => new float[cols], (chunk, _, w) =>
             {
                 var p = new ReadOnlySpan<byte>((void*)pay, payLen);

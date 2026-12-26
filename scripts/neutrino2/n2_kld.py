@@ -9,8 +9,11 @@ from fermion._neutrino2._gpu.backend import GpuNativeEngine
 tok_json, out_path, mode = sys.argv[1], sys.argv[2], (sys.argv[3] if len(sys.argv) > 3 else "full")
 cfg = json.load(open(tok_json))
 nctx, nvocab, nchunk, toks = cfg["n_ctx"], cfg["n_vocab"], cfg["n_chunk"], cfg["tokens"]
-model = try_to_load_from_cache("FermionResearch/Neutrino-2", "neutrino-2-server.weights",
+import os
+# N2_MODEL_PATH: a local, data-only-edited copy for the matched ablation (n2_ablate.py); default = the HF cache file.
+model = os.environ.get("N2_MODEL_PATH") or try_to_load_from_cache("FermionResearch/Neutrino-2", "neutrino-2-server.weights",
                                revision="8b242b071c7ff77d34a57c42deb4450d36ce7c27")
+print("model", model, flush=True)
 eng = GpuNativeEngine(model, max_seq=max(512, nctx + 8), spec_path=None, kv_mode="fp16", kv_blk_skip=False, quiet=True)
 print("kv", eng.kv_label() if hasattr(eng, "kv_label") else "?", flush=True)
 for name, val in (("set_spec_enabled", False), ("set_kv_blk_skip", False)):
