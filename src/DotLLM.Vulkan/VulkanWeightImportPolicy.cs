@@ -119,6 +119,12 @@ internal static class VulkanWeightImportPolicy
     /// <summary>#2082: gates DirectStorage loaded transiently whose device-side check found a value that is not exactly BF16 (kept as F32).</summary>
     public static int DirectNarrowInexactCount { get; private set; }
 
+    /// <summary>#2490: tensors of <see cref="DirectTensorCount"/> that went into D3D12 committed resources (the route for drivers that cannot import D3D12 heaps).</summary>
+    public static int DirectCommittedTensorCount { get; private set; }
+
+    /// <summary>#2490: bytes of the tensors counted by <see cref="DirectCommittedTensorCount"/>.</summary>
+    public static long DirectCommittedBytes { get; private set; }
+
     /// <summary>Bytes loaded with DirectStorage on the current load (#1304).</summary>
     public static long DirectBytes { get; private set; }
 
@@ -209,6 +215,8 @@ internal static class VulkanWeightImportPolicy
         ImportedTensorCount = 0;
         ImportedBytes = 0;
         DirectTensorCount = 0;
+        DirectCommittedTensorCount = 0;
+        DirectCommittedBytes = 0;
         DirectNarrowedCount = 0;
         DirectNarrowedBytes = 0;
         DirectNarrowInexactCount = 0;
@@ -335,10 +343,19 @@ internal static class VulkanWeightImportPolicy
         if (IsDisabled || bytes < DirectMinTensorBytes || !DirectStorage.DirectWeightStore.EnabledFor(device))
             return false;
         var direct = DirectStorage.DirectWeightStore.For(device);
+        int committedBefore = direct?.CommittedTensorCount ?? 0;
         if (direct is not null && direct.TryLoad(srcPtr, bytes, out buf))
         {
             DirectTensorCount++;
             DirectBytes += bytes;
+            if (direct.CommittedTensorCount != committedBefore)   // #2490: this tensor went into a D3D12 committed resource
+            {
+                DirectCommittedTensorCount++;
+                DirectCommittedBytes += bytes;
+                s_modelCommittedCount++;
+                s_modelCommittedBytes += bytes;
+                if (s_modelCommittedReason.Length == 0) s_modelCommittedReason = direct.CommittedSwitchReason.Length > 0 ? direct.CommittedSwitchReason : DirectStorage.DirectWeightStore.CommittedEnvVar + "=1";
+            }
             LastFallbackReason = string.Empty;
             return true;
         }
@@ -450,9 +467,24 @@ internal static class VulkanWeightImportPolicy
     // Model-level ledger (#1994): unlike the per-loader ledger above, Reset() does not clear it, so a model whose weights are uploaded by
     // several loaders / staging buffers (VulkanWeights twice, per-layer MoE streaming, MTP heads) still reports one total, once.
     private static readonly bool s_traceStaged = Environment.GetEnvironmentVariable("DOTLLM_VULKAN_MEM_TRACE") == "1";
-    private static long s_modelStagedBytes, s_modelBankStagedBytes, s_modelDeclinedBytes;
-    private static int s_modelDeclinedCount;
-    private static string s_modelFirstDecline = string.Empty;
+    private static long s_modelStagedBytes, s_modelBankStagedBytes, s_modelDeclinedBytes, s_modelCommittedBytes;
+    private static int s_modelDeclinedCount, s_modelCommittedCount;
+    private static string s_modelFirstDecline = string.Empty, s_modelCommittedReason = string.Empty;
+
+    /// <summary>#2490: tensors (and expert banks) DirectStorage loaded into D3D12 committed resources during the most recent model load.</summary>
+    public static int ModelDirectCommittedTensors => s_modelCommittedCount;
+
+    /// <summary>#2490: bytes of <see cref="ModelDirectCommittedTensors"/>.</summary>
+    public static long ModelDirectCommittedBytes => s_modelCommittedBytes;
+
+    /// <summary>
+    /// #2490: the load-log line naming the committed-resource route when it ran on the most recent model load (empty when it did not, e.g. on
+    /// a device whose D3D12 heap import works, such as Strix Halo).
+    /// </summary>
+    public static string CommittedRouteNotice()
+        => s_modelCommittedCount == 0 ? string.Empty
+            : $"[dotllm] DirectStorage: {s_modelCommittedCount} tensors ({s_modelCommittedBytes / (1024.0 * 1024.0):F0} MiB) loaded into D3D12 committed resources " +
+              $"(this driver cannot import D3D12 heaps: {s_modelCommittedReason}).";
 
     /// <summary>Bytes copied through host memory since <see cref="BeginModelLoad"/> (tensors + expert banks); survives <see cref="Reset"/>.</summary>
     internal static long ModelCopiedBytes => s_modelStagedBytes + s_modelBankStagedBytes;
@@ -476,6 +508,9 @@ internal static class VulkanWeightImportPolicy
         s_modelStagedBytes = s_modelBankStagedBytes = s_modelDeclinedBytes = 0;
         s_modelDeclinedCount = 0;
         s_modelFirstDecline = string.Empty;
+        s_modelCommittedBytes = 0;
+        s_modelCommittedCount = 0;
+        s_modelCommittedReason = string.Empty;
     }
 
     /// <summary>
@@ -544,6 +579,7 @@ internal static class VulkanWeightImportPolicy
     public static string Summary()
         => $"host-import: {ImportedTensorCount} tensors / {ImportedBytes / (1024.0 * 1024.0):F1} MiB aliased; " +
            $"{DirectTensorCount} tensors / {DirectBytes / (1024.0 * 1024.0):F1} MiB direct-storage" +
+           (DirectCommittedTensorCount > 0 ? $" ({DirectCommittedTensorCount} via D3D12 committed resources)" : string.Empty) +
            (DirectDeclinedCount > 0 ? $" ({DirectDeclinedCount} declined, first: {FirstDirectDecline})" : string.Empty) + "; " +
            $"{StagedTensorCount} tensors / {StagedBytes / (1024.0 * 1024.0):F1} MiB staged" +
            (BankStagedCount > 0 ? $" + {BankStagedCount} expert banks / {BankStagedBytes / (1024.0 * 1024.0):F1} MiB staged" : string.Empty) +

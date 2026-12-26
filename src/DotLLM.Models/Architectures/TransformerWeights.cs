@@ -1431,8 +1431,8 @@ internal sealed class TransformerWeights : IDisposable
                 + "scale-then-softcap head that only the CPU TransformerModel implements (issue #2405); Vulkan and CUDA ports are tracked in epic #2404",
             DotLLM.Core.Configuration.Architecture.NemoChonk =>
                 "it is a gated-delta-product SSM / indexer-MQA hybrid with a latent MoE and three hyper-connection residual streams "
-                + "(hc_* tensors, ssm_* and indexer.* tensors); it has a dedicated CPU model (NemoChonkTransformerModel, issue #2466); "
-                + "Vulkan and CUDA are later phases of epic #2464 and refuse explicitly until they land",
+                + "(hc_* tensors, ssm_* and indexer.* tensors); it has dedicated CPU and single-device Vulkan models (NemoChonkTransformerModel #2466, VulkanNemoChonkTransformerModel #2493); "
+                + "the pipeline / hybrid hosts and CUDA are not wired (epic #2464)",
             DotLLM.Core.Configuration.Architecture.Olala =>
                 "it is a Mamba-3 MIMO / differential tensor-product-attention hybrid with a latent MoE and geodesic residuals "
                 + "(ssm_in/ssm_in_dyn/attn_wa_*/attn_wb_*/ffn_latent_* tensors, no attn_norm/ffn_norm); it has a dedicated CPU model "

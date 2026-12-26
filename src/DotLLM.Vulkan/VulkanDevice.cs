@@ -347,6 +347,7 @@ public sealed class VulkanDevice : IDisposable
     internal nint Queue => _queue;
     internal nint CommandPool => _commandPool;
     internal nint PhysicalDevice => _physicalDevice;
+    internal nint Instance => _instance;
 
     /// <summary>
     /// Nanoseconds per timestamp tick (<c>VkPhysicalDeviceLimits.timestampPeriod</c>).
@@ -2243,7 +2244,9 @@ public sealed class VulkanDevice : IDisposable
                 && !TryFindMemoryType(bits, VkMemoryPropertyFlags.DeviceLocal, default, out typeIndex))
             {
                 VulkanApi.vkDestroyBuffer(_device, buffer, 0);
-                reason = $"no_device_local_type(bits=0x{bits:X})";
+                // #2490: an EMPTY intersection is not "the device has no device-local type" (the Intel Arc driver reports no
+                // importable type for a D3D12 heap handle at all); report both masks so the two cases cannot be confused.
+                reason = $"no_importable_device_local_type(buffer=0x{req.memoryTypeBits:X}, d3d12_heap_handle=0x{props.memoryTypeBits:X})";
                 return null;
             }
 
@@ -2291,6 +2294,161 @@ public sealed class VulkanDevice : IDisposable
             Interlocked.Add(ref _liveBytesByHeap[heap], bytes);
             Interlocked.Increment(ref _liveCountByHeap[heap]);
             return new Buffer(this, buffer, memory, bytes, hostVisible: false, heap, bytes, typeIndex);
+        }
+        finally
+        {
+            s_lifecycleLock.ExitReadLock();
+        }
+    }
+
+    // ── #2490: shared D3D12 committed-resource import (the Intel Arc route) ──────────────────────────
+
+    /// <summary><c>VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT</c>.</summary>
+    internal const uint ExternalMemoryHandleD3D12Resource = 0x40;
+
+    private const int StructPhysicalDeviceExternalBufferInfo = 1000071002;
+    private const int StructExternalBufferProperties = 1000071003;
+    private const int StructMemoryDedicatedAllocateInfo = 1000127001;
+    private const uint ExternalMemoryFeatureImportable = 0x4;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VkPhysicalDeviceExternalBufferInfo { public int sType; public nint pNext; public uint flags; public uint usage; public uint handleType; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VkExternalBufferProperties { public int sType; public nint pNext; public uint features; public uint exportFromImported; public uint compatible; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct VkMemoryDedicatedAllocateInfo { public int sType; public nint pNext; public nint image; public nint buffer; }
+
+    private uint? _externalBufferFeaturesD3D12Resource;
+
+    /// <summary>
+    /// <c>vkGetPhysicalDeviceExternalBufferProperties</c>' <c>externalMemoryFeatures</c> for a D3D12 committed-resource handle and the weight
+    /// buffers' usage (0 when the query is unavailable). Cached.
+    /// </summary>
+    internal unsafe uint ExternalBufferFeaturesD3D12Resource
+    {
+        get
+        {
+            if (_externalBufferFeaturesD3D12Resource is { } cached) return cached;
+            uint features = 0;
+            nint fn = VulkanApi.vkGetInstanceProcAddr(_instance, "vkGetPhysicalDeviceExternalBufferProperties");
+            if (fn == 0) fn = VulkanApi.vkGetInstanceProcAddr(_instance, "vkGetPhysicalDeviceExternalBufferPropertiesKHR");
+            if (fn != 0 && HasExternalMemoryWin32)
+            {
+                var info = new VkPhysicalDeviceExternalBufferInfo
+                {
+                    sType = StructPhysicalDeviceExternalBufferInfo, usage = (uint)BufferUsage, handleType = ExternalMemoryHandleD3D12Resource,
+                };
+                var props = new VkExternalBufferProperties { sType = StructExternalBufferProperties };
+                ((delegate* unmanaged<nint, VkPhysicalDeviceExternalBufferInfo*, VkExternalBufferProperties*, void>)fn)(_physicalDevice, &info, &props);
+                features = props.features;
+            }
+            _externalBufferFeaturesD3D12Resource = features;
+            return features;
+        }
+    }
+
+    /// <summary>True when the driver reports a D3D12 committed resource as importable into a weight buffer (#2490).</summary>
+    internal bool CanImportD3D12Resource => (ExternalBufferFeaturesD3D12Resource & ExternalMemoryFeatureImportable) != 0;
+
+    /// <summary>
+    /// Imports a shared D3D12 committed buffer resource (a Win32 handle from <c>ID3D12Device::CreateSharedHandle</c> on the resource) as a
+    /// dedicated device allocation and returns ONE buffer bound to all of it (#2490). This is the route for drivers that refuse
+    /// <see cref="TryImportD3D12Heap"/>: the Intel Arc driver reports D3D12 heap handles as not importable (empty memory-type mask) but
+    /// D3D12 resources as importable, dedicated-only, into its DEVICE_LOCAL type, the type a staged weight would use. Being dedicated,
+    /// nothing else can be bound into the allocation, so the returned buffer is the tensor buffer itself, not a slab.
+    /// </summary>
+    /// <param name="sharedHandle">Win32 handle of the D3D12 resource. The caller keeps ownership and closes it after the import.</param>
+    /// <param name="resourceBytes">The resource's width in bytes; the Vulkan buffer bound to the dedicated allocation is this size.</param>
+    /// <param name="bytes">Logical buffer size reported by the returned buffer (at most <paramref name="resourceBytes"/>).</param>
+    /// <param name="reason">Why the import was refused, when it returns null.</param>
+    internal unsafe Buffer? TryImportD3D12Resource(nint sharedHandle, long resourceBytes, long bytes, out string reason)
+    {
+        reason = string.Empty;
+        if (!HasExternalMemoryWin32) { reason = "no_external_memory_win32"; return null; }
+        nint fn = VulkanApi.vkGetDeviceProcAddr(_device, "vkGetMemoryWin32HandlePropertiesKHR");
+        if (fn == 0) { reason = "no_handle_properties_proc"; return null; }
+        var getProps = Marshal.GetDelegateForFunctionPointer<VkGetMemoryWin32HandlePropertiesKHR>(fn);
+
+        s_lifecycleLock.EnterReadLock();
+        try
+        {
+            var ext = new VkExternalMemoryBufferCreateInfo { sType = StructExternalMemoryBufferCreateInfo, handleTypes = ExternalMemoryHandleD3D12Resource };
+            var bci = new VkBufferCreateInfo
+            {
+                sType = VkStructureType.BufferCreateInfo,
+                pNext = (nint)(&ext),
+                size = (ulong)resourceBytes,
+                usage = BufferUsage,
+                sharingMode = VkSharingMode.Exclusive,
+            };
+            if (bytes > resourceBytes) { reason = "buffer_larger_than_resource"; return null; }
+            int cr = VulkanApi.vkCreateBuffer(_device, bci, 0, out nint buffer);
+            if (cr < 0) { reason = $"vkCreateBuffer({cr})"; return null; }
+
+            VulkanApi.vkGetBufferMemoryRequirements(_device, buffer, out var req);
+            var props = new VkMemoryWin32HandlePropertiesKhr { sType = StructMemoryWin32HandlePropertiesKhr };
+            int pr = getProps(_device, ExternalMemoryHandleD3D12Resource, sharedHandle, ref props);
+            if (pr < 0)
+            {
+                VulkanApi.vkDestroyBuffer(_device, buffer, 0);
+                reason = $"handle_properties({pr})";
+                return null;
+            }
+            uint bits = req.memoryTypeBits & props.memoryTypeBits;
+            if (!TryFindMemoryType(bits, VkMemoryPropertyFlags.DeviceLocal, VkMemoryPropertyFlags.HostVisible, out uint typeIndex)
+                && !TryFindMemoryType(bits, VkMemoryPropertyFlags.DeviceLocal, default, out typeIndex))
+            {
+                VulkanApi.vkDestroyBuffer(_device, buffer, 0);
+                reason = $"no_importable_device_local_type(buffer=0x{req.memoryTypeBits:X}, d3d12_resource_handle=0x{props.memoryTypeBits:X})";
+                return null;
+            }
+            if (_deviceLocalLimitBytes >= 0
+                && Interlocked.Read(ref _liveBytesByHeap[HeapOfType(typeIndex)]) + (long)req.size > _deviceLocalLimitBytes)
+            {
+                VulkanApi.vkDestroyBuffer(_device, buffer, 0);
+                reason = "device_local_limit";
+                return null;
+            }
+
+            // Dedicated (the driver reports DEDICATED_ONLY for this handle type on the Arc; chaining it is always valid for a resource import).
+            var dedicated = new VkMemoryDedicatedAllocateInfo { sType = StructMemoryDedicatedAllocateInfo, buffer = buffer };
+            var import = new VkImportMemoryWin32HandleInfoKhr
+            {
+                sType = StructImportMemoryWin32HandleInfoKhr,
+                pNext = (nint)(&dedicated),
+                handleType = ExternalMemoryHandleD3D12Resource,
+                handle = sharedHandle,
+            };
+            var mai = new VkMemoryAllocateInfo
+            {
+                sType = VkStructureType.MemoryAllocateInfo,
+                pNext = (nint)(&import),
+                allocationSize = req.size,
+                memoryTypeIndex = typeIndex,
+            };
+            int ar = VulkanApi.vkAllocateMemory(_device, mai, 0, out nint memory);
+            if (ar < 0)
+            {
+                VulkanApi.vkDestroyBuffer(_device, buffer, 0);
+                reason = $"vkAllocateMemory({ar})";
+                return null;
+            }
+            int br = VulkanApi.vkBindBufferMemory(_device, buffer, memory, 0);
+            if (br < 0)
+            {
+                VulkanApi.vkFreeMemory(_device, memory, 0);
+                VulkanApi.vkDestroyBuffer(_device, buffer, 0);
+                reason = $"vkBindBufferMemory({br})";
+                return null;
+            }
+
+            uint heap = HeapOfType(typeIndex);
+            long charged = (long)req.size;
+            Interlocked.Add(ref _liveBytesByHeap[heap], charged);
+            Interlocked.Increment(ref _liveCountByHeap[heap]);
+            return new Buffer(this, buffer, memory, bytes, hostVisible: false, heap, charged, typeIndex);
         }
         finally
         {

@@ -142,6 +142,9 @@ public static partial class GgufModelConfigExtractor
         // consult PerLayerSlidingWindow before the scalar pattern).
         IReadOnlyList<int?>? perLayerSlidingWindow = architecture is Architecture.Gemma3 or Architecture.GemmaEmbedding && slidingWindowSize is not null
             ? BuildGemma3PerLayerSlidingWindow(metadata, arch, numTrunkLayers, slidingWindowSize.Value)
+            // Mellum: llama.cpp load_swa_pattern(ml, 4): explicit bool array wins, else layers with il % 4 < 3 are windowed.
+            : architecture == Architecture.Mellum && slidingWindowSize is not null
+                ? BuildGemma3PerLayerSlidingWindow(metadata, arch, numTrunkLayers, slidingWindowSize.Value, defaultPattern: 4)
             : architecture == Architecture.Lfm3
                 ? (slidingWindowSize is { } lfmWindow
                     ? BuildLfm3PerLayerSlidingWindow(metadata, arch, numTrunkLayers, lfmWindow)
@@ -161,10 +164,11 @@ public static partial class GgufModelConfigExtractor
         // GGUF linear scaling (4B+: factor 8). RoPEConfig carries the LOCAL table, GlobalRoPEConfig the
         // global one (selected per layer via IsFullAttentionLayer).
         RoPEConfig? globalRopeConfig = null;
-        if (architecture is Architecture.Gemma3 or Architecture.GemmaEmbedding or Architecture.Lfm3 && ropeConfig is { } gr)
+        if (architecture is Architecture.Gemma3 or Architecture.GemmaEmbedding or Architecture.Lfm3 or Architecture.Mellum && ropeConfig is { } gr)
         {
             globalRopeConfig = gr;
-            float localTheta = metadata.GetFloat32OrDefault($"{arch}.rope.freq_base_swa", 10000.0f);
+            // llama.cpp mellum.cpp: freq_base_swa falls back to freq_base (not Gemma-3's 10000) when the key is absent.
+            float localTheta = metadata.GetFloat32OrDefault($"{arch}.rope.freq_base_swa", architecture == Architecture.Mellum ? gr.Theta : 10000.0f);
             ropeConfig = new RoPEConfig(Theta: localTheta, DimensionCount: gr.DimensionCount, Type: gr.Type);
         }
 
@@ -214,7 +218,7 @@ public static partial class GgufModelConfigExtractor
         MoeConfig? moeConfig = null;
         GatedDeltaNetConfig? gdnConfig = null;
         AttentionType attentionType = AttentionType.GQA;
-        if (architecture is Architecture.QwenMoe or Architecture.Mixtral)
+        if (architecture is Architecture.QwenMoe or Architecture.Mixtral or Architecture.Mellum)
         {
             moeConfig = string.Equals(archString, "olmoe", StringComparison.OrdinalIgnoreCase)
                 ? ExtractOlmoeMoeConfig(metadata, arch, intermediateSize)
@@ -386,7 +390,7 @@ public static partial class GgufModelConfigExtractor
     /// <c>{arch}.attention.sliding_window_pattern</c> array wins (true = windowed), else the scalar
     /// pattern N (default 6) marks layers with <c>il % N &lt; N-1</c> windowed and every Nth layer global.
     /// </summary>
-    internal static int?[] BuildGemma3PerLayerSlidingWindow(GgufMetadata metadata, string arch, int numLayers, int window)
+    internal static int?[] BuildGemma3PerLayerSlidingWindow(GgufMetadata metadata, string arch, int numLayers, int window, int defaultPattern = 6)
     {
         string key = $"{arch}.attention.sliding_window_pattern";
         int[] flags = GetIntArrayOrEmpty(metadata, key);
@@ -398,7 +402,7 @@ public static partial class GgufModelConfigExtractor
             return result;
         }
         int pattern = metadata.TryGetValue(key, out var e) && e.Type != GgufValueType.Array
-            ? (int)metadata.GetUInt32OrDefault(key, 6u) : 6;
+            ? (int)metadata.GetUInt32OrDefault(key, (uint)defaultPattern) : defaultPattern;
         if (pattern <= 0) pattern = 1;
         for (int i = 0; i < numLayers; i++)
             result[i] = (i % pattern) < pattern - 1 ? window : null;
@@ -803,13 +807,27 @@ public static partial class GgufModelConfigExtractor
             MoeIntermediateSize = moeIntermediate,
             // llama.cpp: qwen2moe build_moe_ffn(norm_w=false) keeps the raw softmax probabilities; qwen3moe / qwen35moe /
             // mixtral renormalise. (This used to be a hard-coded true for every arch, silently wrong for Qwen1.5/2-MoE.)
-            NormTopKProb = !string.Equals(arch, "qwen2moe", StringComparison.OrdinalIgnoreCase),
+            NormTopKProb = string.Equals(arch, "mellum", StringComparison.Ordinal)
+                ? MellumRouting(metadata, arch)
+                : !string.Equals(arch, "qwen2moe", StringComparison.OrdinalIgnoreCase),
             SharedExpertIntermediateSize = sharedIntermediate,
             NumSharedExperts = expertShared,
             HasSharedExpertGate = hasSharedExpertGate,
             DecoderSparseStep = decoderSparseStep,
             MlpOnlyLayers = mlpOnlyLayers,
         };
+    }
+
+    /// <summary>
+    /// Mellum routing (llama.cpp mellum.cpp: <c>expert_weights_norm</c> defaults true, <c>expert_gating_func</c> defaults softmax; both read optionally).
+    /// Returns the renormalisation flag; refuses a non-softmax gating function instead of running it as softmax.
+    /// </summary>
+    private static bool MellumRouting(GgufMetadata metadata, string arch)
+    {
+        uint gating = metadata.GetUInt32OrDefault($"{arch}.expert_gating_func", 1);
+        if (gating != 1)
+            throw new InvalidDataException($"{arch}.expert_gating_func={gating} is not supported (mellum routes with softmax gating, value 1).");
+        return metadata.GetBoolOrDefault($"{arch}.expert_weights_norm", true);
     }
 
     /// <summary>
@@ -1247,6 +1265,8 @@ public static partial class GgufModelConfigExtractor
             "qwen" or "qwen2" or "qwen3" => Architecture.Qwen,
             // Qwen dense MoE variants: Qwen1.5-MoE, Qwen2-MoE, Qwen3-MoE.
             "qwen2moe" or "qwen3moe" or "qwenmoe" => Architecture.QwenMoe,
+            // JetBrains Mellum 2.1 (#2504): Qwen3-MoE trunk with a 3 SWA : 1 full layer split and YaRN on the full layers only.
+            "mellum" => Architecture.Mellum,
             // Qwen3.6-35B-A3B: Gated DeltaNet hybrid — NOT a plain Qwen-MoE transformer.
             "qwen35moe" => Architecture.Qwen3MoeHybrid,
             // DiffuSpace Clover-35B-A3B (#1794): a block-diffusion fine-tune of Qwen3.6-35B-A3B. Its causal forward is the qwen35moe
@@ -1816,7 +1836,7 @@ public static partial class GgufModelConfigExtractor
     /// </summary>
     internal static RoPEType DefaultGgufRopeType(Architecture architecture) => architecture switch
     {
-        Architecture.Qwen or Architecture.QwenMoe
+        Architecture.Qwen or Architecture.QwenMoe or Architecture.Mellum
             or Architecture.Qwen3MoeHybrid or Architecture.Qwen3HybridDense or Architecture.Qwen4Exp or Architecture.Phi
             or Architecture.GptOss or Architecture.BitNet
             // llama.cpp llama_model_rope_type: LFM2 / LFM2MOE are NEOX (HF layout).
@@ -1895,6 +1915,14 @@ public static partial class GgufModelConfigExtractor
             attnFactor = metadata.GetFloat32OrDefault($"{arch}.rope.scaling.attn_factor", 1.0f);
             betaFast = metadata.GetFloat32OrDefault($"{arch}.rope.scaling.beta_fast", 32.0f);
             betaSlow = metadata.GetFloat32OrDefault($"{arch}.rope.scaling.beta_slow", 1.0f);
+            // Mellum (llama.cpp LLM_KV_ROPE_SCALING_YARN_BETA_*): the keys are `yarn_beta_fast/slow`. Scoped to Mellum so no other
+            // model's table can move. `yarn_attn_factor` (1.2773 = 1 + 0.1 ln 16) is deliberately NOT read into AttnFactor: llama.cpp's
+            // context overrides it with get_yarn_attn_factor() and ggml re-applies 1 + 0.1 ln(factor) itself, so AttnFactor stays 1.
+            if (architecture == Architecture.Mellum)
+            {
+                betaFast = metadata.GetFloat32OrDefault($"{arch}.rope.scaling.yarn_beta_fast", betaFast);
+                betaSlow = metadata.GetFloat32OrDefault($"{arch}.rope.scaling.yarn_beta_slow", betaSlow);
+            }
         }
 
         return new RoPEConfig(

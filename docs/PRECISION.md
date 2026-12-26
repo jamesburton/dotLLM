@@ -927,6 +927,74 @@ for the first two in both arms (so no pp512 / decode cost, and no change in gree
 2.0100e-2 / 2.3528e-2 / 2.4897e-2 (sub 3 / 1 / 32) before and after, to five digits (a 2.4e-4 relative bias on a conv input is far below the KL resolution). The earlier "KL before/after on the 35B" evidence therefore lives in the kernel table above.
 Cost: 5 integer ops per stored element on the O-partial store (heads x splits x head_dim halves per layer, a few KB), no extra memory traffic.
 
+### E25 - Mistral 5 Nano (`nemochonk`) Vulkan activation storage, F16 vs BF16 vs F32 (#2493)
+
+`VulkanNemoChonkTransformerModel` stores every inter-kernel activation in one `ACT_T`, the olala family's. F16 is the default; BF16 and F32 are
+measurement arms (`NemoChonkVulkanOptions.Activation`). Measured on the real 95B-A7B MXFP4-Q8_0 file, Strix Halo, against the cached llama.cpp CPU oracle:
+
+| arm | KL ctx 512 x 8 (top-1) | KL ctx 4096 (top-1) |
+|---|---|---|
+| **F16 (default)** | **1.725e-3 (98.77 %)** | **1.241e-3 (98.29 %)** |
+| BF16 | 1.830e-3 (98.53 %) | 1.351e-3 (97.51 %) |
+
+The CPU host, which rounds activations to Q8_0 like llama.cpp, scores 1.72e-3 / 1.66e-3. On the adversarial tiny model, BF16 is 70x worse than F16 (mean KL 5.8e-2 vs 8.0e-4 against the CPU host).
+
+Range on the F32 arm, max |x| over one 512-token wikitext chunk:
+
+| site | max \|x\| | F16 headroom |
+|---|---|---|
+| FFN / MoE output (`ffn_out`) | 1.69e4 | **4x** |
+| stream 1 | 1.20e3 | 55x |
+| trunk stream 0 | 8.0e2 | 81x |
+| mixer outputs | 2.5e2 | 263x |
+
+Everything else is below 1.3e2. The 4x on the FFN output is the thin margin; a longer or adversarial input could reach the F16 ceiling there first. The host
+therefore checks the downloaded logits for finiteness after every forward and throws an error that names F16 activation overflow (it detects, never
+clamps); `NemoChonkVulkanTests.NonFiniteLogit_Throws_NamingF16Overflow` forces an inf to prove the check fires.
+
+The caches are F16: K (512 B) + V (512 B) + indexer key (256 B) = 1280 B per token per attention layer, so 5 MiB per layer and 40 MiB over the 8
+attention layers at 4096 tokens. The recurrent state is F32 under the #1144 policy (30 MiB per sequence).
+
+F32 weights read in place, both model-declared (the GGUF stores them F32, and they are read as stored, never widened): the router `ffn_gate_inp`
+[3072, 512] in each of the 40 trunk blocks and the indexer `indexer.proj` [3072, 4] in each indexer layer, 182,894,592 B (174 MiB) in total, measured
+from the GGUF's tensor table. Every other matrix is Q8_0 or MXFP4. The remaining F32 tensors are norm, conv and hyper-connection vectors.
+
+**Grouped expert prefill (#2501).** On the F16 arm, prefill chunks with 64 or more routed rows run the routed experts as grouped coopmat GEMMs. The
+tensors between kernels are all F16: the gathered latent [rows, 768] (15,360 B per token at top-10), the ReLU^2 up output (the per-row path's existing
+buffer), and the per-slot down output [rows, 768] (15,360 B per token). The routing permutation is uint32 (40 B per token). Accumulation is F32 in the
+coopmat, with one F16 rounding per tile store. The combine sums the slots in F32 and rounds once. The grouped path rounds each slot's down row to F16
+before the weighted sum, where the per-row kernel rounds once after it. Measured on the tiny grouped fixture's first MoE layer, the routed latent
+differs from the per-row kernels by 3.3e-4 relative RMS. On the real model: KL 1.693e-3 at ctx 512 and 1.243e-3 at ctx 4096 (per-row: 1.725e-3 /
+1.241e-3), with greedy ids unchanged. There is no F32 staging.
+
+The MXFP4 weights are decoded into the F16 A operand as `kvalue * 2^(e-128)`. E8M0 exponents measured from the GGUF span 62..126. Block 3's up bank
+holds the small ones: 4.97 M of its 50.3 M blocks flush to zero in F16 (e <= 99) and 3.63 M lose precision as subnormals. Their share of the bank's
+energy is 8.6e-16 (all-zero blocks) and 2.7e-7 (all sub-normal blocks), so the flush cannot be seen. Blocks 20 and 40's down banks have no sub-normal
+block (e 117..126). The pre-existing F32-activation grouped MXFP4 shader folds the scale into the F16 A operand in the same way.
+
+**Dense prefill GEMM (#2505): one extra F16 rounding per fused epilogue.** From 16 tokens, on the F16 arm, the dense Q8_0 projections run through the
+coopmat GEMM (F32 accumulate, F16 store). Where the GEMV fuses an epilogue (the clamped ReLU^2, or the residual add of the routed term on the shared
+down projection) into one rounding of `epi(W x)`, the GEMM path rounds twice: `W x` to F16 at the GEMM store, then `epi(...)` to F16 again in the
+in-place pass. No buffer is added (the pass rewrites the GEMM's own F16 output), so the byte cost is zero; the cost is one extra 2^-11 relative rounding
+per epilogue site. Measured on the tiny Q8_0-dense fixture, GEMM vs GEMV on the same arm: 5.4e-4 .. 1.4e-3 rel RMS at every op site and 8 / 16 / 64
+tokens, logits mean KL 7.7e-5 .. 1.6e-4, identical routing. On the real model the KL against the llama.cpp CPU oracle went DOWN: 1.524e-3 at ctx 512
+(top-1 98.53 %) and 1.075e-3 at ctx 4096 (98.09 %), against 1.693e-3 / 1.243e-3 with the GEMV. Widths that are not a multiple of 8 keep the GEMV (the
+GEMM's direct fragment store needs a 16-byte row stride). The real file has none, but the tiny fixture's ssm_alpha / ssm_beta (Out 2 / 6) do. On the
+GEMM they differed by only 1.2e-4 .. 3.7e-4, but the SSM decay compounded that over 64 tokens until one MoE token changed its expert set.
+
+
+### E26 - nemochonk Vulkan LoRA tmp formats; F32 tmp at the model sites, following #2333 (#2496)
+
+The stage-1 tmp of `VulkanNemoChonkTransformerModel`'s runtime LoRA (`tmp = B x`, rank elements per row) is BF16 by default (`DOTLLM_LORA_TMP=f32` for the F32 control), and never
+F16. The embedding and LM-head sites use an F32 tmp. This follows the shared Vulkan model-site design of #2333 (`VulkanModelSiteLora`: an exact copy of the gathered down-factor
+column for the embedding, and an F32 accumulator feeding the F32 logits for the head). When an adapter has a model site, the shared tmp is sized at 4 B per element:
+`chunk x top-k x max rank x 4` B, which is 1.25 MiB at chunk 512, top-10, rank 64. That is twice the BF16 size, transient scratch, and not per token. Measured on the tiny parity
+model (mean KL against the merged-weight oracle):
+- BF16 tmp alone costs 1.3e-3 (LoRA) and 3.4e-3 (DoRA) at a strong adapter amplitude;
+- the shipped formats at a realistic amplitude measure 2.1e-4 (LoRA) and 2.7e-4 (DoRA).
+
+The full one-at-a-time attribution table is in `docs/LORA.md` (Vulkan, #2496).
+
 ## 6. Decision table: CLAUDE.md rule → evidence
 
 | CLAUDE.md rule (Precision & Expansion) | evidence | verdict |
