@@ -22,42 +22,16 @@ public enum Neutrino2Groups
     All = Experts | Attention | Side | Vocab,
 }
 
+// Diagnostic environment switches that ship (#2498). All default to the production decode and are read once, at load:
+//   - `DOTLLM_N2_EXPERT_SCALE`: global multiplier on decoded expert weights (`0` = the matched "experts off" arm).
+//   - `DOTLLM_N2_HASH_BIN`: path of an alternative 65,536 × u16 trellis state→code table.
+//   - `DOTLLM_N2_SIDE_SRC=mac`: take the router and loop gates from the Mac container instead of the server q8.
+//   - `DOTLLM_N2_ATTN_SITES` / `DOTLLM_N2_ATTN_LAYERS`: limit the attention swap (bisection arms).
+//   - `DOTLLM_N2_EORA`: `unrotated` (default), `rotated` or `off`.
+// The sweep-only knobs of the gate work (per-site attention scales, nf5 stretch, EoRA scale, per-rate / per-kind expert scales,
+// vocab trellis scale, host top-k / route-norm / softcap overrides) were removed once the measured trellis table passed the gate.
+
 /// <summary>A linear projection that is not a plain GGUF matrix: <c>y[t, o] = Σ_i W[o, i]·x[t, i]</c> for <c>n</c> rows.</summary>
-/// <summary>
-/// Diagnostic knobs for the #2498 gate sweeps, read once from the environment. All default to the production behaviour.
-/// <list type="bullet">
-/// <item><c>DOTLLM_N2_ATTN_SCALE</c>: per-site output scale for the nf attention linears, e.g. <c>q=0.97,o=1.03</c>.</item>
-/// <item><c>DOTLLM_N2_NF5_STRETCH</c>: <c>s</c> stretches the nf5 levels as <c>l·(1 + s·|l|/l_max)</c>.</item>
-/// <item><c>DOTLLM_N2_EORA_SCALE</c>: multiplies the EoRA correction.</item>
-/// <item><c>DOTLLM_N2_RATE_SCALE</c> / <c>DOTLLM_N2_KIND_SCALE</c>: expert scale per trellis rate (<c>4=0.9</c>) or kind (<c>gu=..,dn=..</c>).</item>
-/// <item><c>DOTLLM_N2_HASH_BIN</c>: path of an alternative 65,536 × u16 trellis hash table.</item>
-/// <item><c>DOTLLM_INKLING2_TOPK</c>, <c>DOTLLM_INKLING2_NO_ROUTE_NORM</c>, <c>DOTLLM_INKLING2_NO_SOFTCAPS</c>: host knobs.</item>
-/// </list>
-/// </summary>
-internal static class Neutrino2Diag
-{
-    public static float AttnScale(string site) => Keyed("DOTLLM_N2_ATTN_SCALE", site);
-
-    /// <summary>Value of <paramref name="key"/> in a <c>k=v,k=v</c> environment list; 1 when absent.</summary>
-    public static float Keyed(string envName, string key)
-    {
-        string site = key;
-        var spec = Environment.GetEnvironmentVariable(envName);
-        if (string.IsNullOrEmpty(spec)) return 1f;
-        foreach (var kv in spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            var p = kv.Split('=');
-            if (p.Length == 2 && p[0] == site) return float.Parse(p[1], System.Globalization.CultureInfo.InvariantCulture);
-        }
-        return 1f;
-    }
-
-    public static float Get(string name, float def) =>
-        float.TryParse(Environment.GetEnvironmentVariable(name), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float v) ? v : def;
-
-    public static float EoraScale { get; } = Get("DOTLLM_N2_EORA_SCALE", 1f);
-}
-
 internal interface IExternalLinear
 {
     int In { get; }
@@ -104,9 +78,6 @@ internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
     public int Out { get; }
 
     /// <summary>Diagnostic (#2498 gate arms): <c>DOTLLM_N2_EORA</c> = <c>unrotated</c> (default), <c>rotated</c> or <c>off</c>.</summary>
-    /// <summary>Diagnostic output scale (<c>DOTLLM_N2_ATTN_SCALE</c>); 1 in production.</summary>
-    internal float Scale { get; }
-
     internal static string EoraMode { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_N2_EORA") ?? "unrotated";
 
     public Neutrino2NfLinear(Neutrino2Weights mac, string prefix, int bits, int outDim, int inDim, R51Space rot)
@@ -115,7 +86,6 @@ internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
         _pay = (nint)mac.Pointer(pay); _payLen = checked((int)pay.Bytes);
         _sc = (nint)mac.Pointer(sc); _scLen = checked((int)sc.Bytes);
         _bits = bits; In = inDim; Out = outDim; _rot = rot;
-        Scale = Neutrino2Diag.AttnScale(prefix[(prefix.LastIndexOf('.') + 1)..]);
         if (rot.Dim != inDim) throw new InvalidDataException($"{prefix}: rotation dim {rot.Dim} != input {inDim}.");
         _group = Neutrino2Codecs.NfGroupSize(outDim, inDim, _scLen / 2);
         if (EoraMode != "off" && mac.TryGet(prefix + ".eora_A", out var a) && mac.TryGet(prefix + ".eora_B", out var b))
@@ -158,8 +128,8 @@ internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
                     for (int t = 0; t < n; t++)
                     {
                         float acc = Dot(row, xr.AsSpan(t * k, k));
-                        if (rank > 0) acc += Neutrino2Diag.EoraScale * Neutrino2Codecs.EoraRow(ea, rank, o, bx.AsSpan(t * rank, rank));
-                        yo[(long)t * m + o] = acc * Scale;
+                        if (rank > 0) acc += Neutrino2Codecs.EoraRow(ea, rank, o, bx.AsSpan(t * rank, rank));
+                        yo[(long)t * m + o] = acc;
                     }
                 }
                 return row;
@@ -189,7 +159,7 @@ internal sealed unsafe class Neutrino2Experts
     private readonly sbyte[] _lut;
     private readonly float _cbNorm;
 
-    /// <summary>Global multiplier on every decoded expert weight (1 by default; a refit knob, #2498).</summary>
+    /// <summary>Global multiplier on every decoded expert weight (1 by default; <c>DOTLLM_N2_EXPERT_SCALE</c>, 0 = experts off, #2498).</summary>
     public float Scale { get; set; } = float.TryParse(Environment.GetEnvironmentVariable("DOTLLM_N2_EXPERT_SCALE"), System.Globalization.CultureInfo.InvariantCulture, out float s) ? s : 1f;
 
     public Neutrino2Experts(Neutrino2Weights srv, Neutrino2Weights mac, int layer, int hidden, int ff)
@@ -217,7 +187,7 @@ internal sealed unsafe class Neutrino2Experts
         try
         {
             rot.Rotate(x, xr, n);
-            nint yp = (nint)y; float gscale = _cbNorm * Scale * Neutrino2Diag.Keyed("DOTLLM_N2_RATE_SCALE", rate.ToString()) * Neutrino2Diag.Keyed("DOTLLM_N2_KIND_SCALE", kind);
+            nint yp = (nint)y; float gscale = _cbNorm * Scale;
             sbyte[] lut = _lut;
             if (gscale == 0f) { new Span<float>(y, n * rows).Clear(); return; }   // matched "experts off" ablation arm (#2498)
             Parallel.For(0, (rows + 15) / 16, () => new float[cols], (chunk, _, w) =>
@@ -301,9 +271,7 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
     // head
     private readonly int[] _pinv;
     private readonly nint _hBlob, _hT3Al, _hT0;
-    // Diagnostic (#2498 sweep): DOTLLM_N2_VOCAB_TRELLIS_SCALE multiplies tail_al / t3_al; 1 in production.
-    private static readonly float VocabTrellisScale = Neutrino2Diag.Get("DOTLLM_N2_VOCAB_TRELLIS_SCALE", 1f);
-    private readonly float _tailScale;   // unit-RMS codebook normalisation x the diagnostic knob
+    private readonly float _tailScale;   // unit-RMS codebook normalisation
     private readonly long _hT1q, _hT1s, _hT2q, _hT2s, _hT3;
     private readonly int _nH1, _nH2, _nH3, _vb;
     private readonly R51Space _hRot;
@@ -319,7 +287,7 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
         _nH1 = desc.GetProperty("n_q4").GetInt32(); _nH2 = desc.GetProperty("n_q3").GetInt32(); _nH3 = desc.GetProperty("n_tail").GetInt32();
         if (desc.GetProperty("tail_r").GetInt32() != 8) throw new InvalidDataException("head tail rate != 8");
         _lut = MemoryMarshal.Cast<byte, sbyte>(mac.Bytes(mac["vocab_lut_i8"])).ToArray();
-        _tailScale = Neutrino2Codecs.TrellisCodebookNorm(_lut) * VocabTrellisScale;
+        _tailScale = Neutrino2Codecs.TrellisCodebookNorm(_lut);
         _eTier = mac.Bytes(mac["embed.tier_of_tok"]).ToArray();
         _eRow = MemoryMarshal.Cast<byte, uint>(mac.Bytes(mac["embed.row_of_tok"])).ToArray();
         nint P(string n) => (nint)mac.Pointer(mac[n]);
