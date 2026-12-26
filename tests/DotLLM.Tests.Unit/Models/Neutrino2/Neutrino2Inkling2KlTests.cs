@@ -38,7 +38,8 @@ public sealed class Neutrino2Inkling2KlTests
         var oracles = new List<string>();
         if (Environment.GetEnvironmentVariable("DOTLLM_N2_FERMION_KLD") is { Length: > 0 } fk && File.Exists(fk)) oracles.Add(fk);
         string ll = Path.Combine(Inkling2RealModelTests.OracleDirPath, "nvfp4-passage-c256-fa-off.kld");
-        if (File.Exists(ll)) oracles.Add(ll);
+        // DOTLLM_N2_NO_NVFP4=1 drops the llama.cpp passage oracle (a held-out fermion set has other tokens: a second forward).
+        if (File.Exists(ll) && Environment.GetEnvironmentVariable("DOTLLM_N2_NO_NVFP4") != "1") oracles.Add(ll);
         Skip.If(oracles.Count == 0, "no oracle .kld files");
         int maxChunks = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_N2_CHUNKS"), out int mc) ? mc : int.MaxValue;
         int maxScored = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_N2_SCORED"), out int ms) ? ms : int.MaxValue;

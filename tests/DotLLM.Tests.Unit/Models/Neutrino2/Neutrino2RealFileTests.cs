@@ -235,6 +235,52 @@ public sealed class Neutrino2TrellisRealFileTests
         Assert.Equal(0.8857, Neutrino2Codecs.TrellisCodebookNorm(MemoryMarshal.Cast<byte, sbyte>(mac.Bytes(mac["vocab_lut_i8"]))), 3);
     }
 
+    /// <summary>
+    /// The production expert wiring (<c>Neutrino2Experts</c>) must apply the unit-RMS codebook norm and the per-row alpha: its GEMM
+    /// output is compared with an independent decode (<c>DecodeTrellisBlock</c> at <c>alpha · 32/rms(lut)</c>, rms computed here) dotted
+    /// with the rotated input. Catches the norm or alpha being dropped in the wiring, which the codec tests cannot see (#2498).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(5, "gu", 7)]   // rate 4
+    [InlineData(11, "dn", 64)]
+    public unsafe void ExpertWiring_AppliesCodebookNormAndAlpha(int layer, string kind, int expert)
+    {
+        var s = TestFixtureResolver.ResolveFile("DOTLLM_NEUTRINO2_SERVER", "FermionResearch", "Neutrino-2", "neutrino-2-server.weights");
+        var m = TestFixtureResolver.ResolveFile("DOTLLM_NEUTRINO2_MAC", "FermionResearch", "Neutrino-2", "neutrino-2-mac.weights");
+        Skip.IfNot(s.Found && m.Found, "Neutrino-2 containers not found");
+        using var srv = Neutrino2Weights.Open(s.Path!);
+        using var mac = Neutrino2Weights.Open(m.Path!);
+        const int H = 2304, ff = 1152;
+        int rows = kind == "gu" ? 2 * ff : H, cols = kind == "gu" ? H : ff;
+        var lut = MemoryMarshal.Cast<byte, sbyte>(srv.Bytes(srv["lut/exp_lut_i8"])).ToArray();
+        double ss = 0; foreach (sbyte v in lut) ss += v * v;
+        float norm = (float)(32.0 / Math.Sqrt(ss / lut.Length));
+
+        var rng = new Random(layer * 1000 + expert);
+        var x = new float[cols];
+        for (int i = 0; i < cols; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
+        var y = new float[rows];
+        var experts = new Neutrino2Experts(srv, mac, layer, H, ff) { Scale = 1f };
+        fixed (float* xp = x, yp = y)
+        {
+            if (kind == "gu") experts.GateUp(expert, xp, yp, 1); else experts.Down(expert, xp, yp, 1);
+        }
+
+        var xr = new float[cols];
+        fixed (float* xp = x) R51Space.FromMac(mac, $"L{layer:00}", kind).Rotate(xp, xr, 1);
+        var ex = srv.ExpertTrellis(layer, kind, expert, rows, cols);
+        var w = new float[cols];
+        double num = 0, den = 0;
+        for (int r = 0; r < rows; r += 37)
+        {
+            for (int b = 0; b < ex.BlocksPerRow; b++)
+                Neutrino2Codecs.DecodeTrellisBlock(ex.Block(r, b), ex.Rate, lut, Neutrino2TrellisHash.Map, ex.Alpha(r) * norm, w.AsSpan(b * 576, 576));
+            double want = 0; for (int i = 0; i < cols; i++) want += (double)w[i] * xr[i];
+            num += (y[r] - want) * (y[r] - want); den += want * want;
+        }
+        Assert.True(Math.Sqrt(num / den) < 1e-4, $"relative error {Math.Sqrt(num / den)}");
+    }
+
     [SkippableTheory]
     [InlineData(5, "gu", 7, 0.74)]   // rate 4
     [InlineData(5, "dn", 7, 0.76)]   // rate 4
