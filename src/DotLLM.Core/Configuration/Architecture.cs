@@ -590,5 +590,15 @@ public enum Architecture
     /// per-sublayer weights. Extra parameters live in <see cref="DotLLM.Core.Models.ModelConfig.NemoChonk"/>. CPU (issue #2466) and Vulkan
     /// (issue #2493) hosts, epic #2464; CUDA refuses with <see cref="DotLLM.Core.Models.NemoChonkConfig.UnsupportedMessage"/>.
     /// </summary>
-    NemoChonk
+    NemoChonk,
+
+    /// <summary>
+    /// JetBrains Mellum 2.1 (llama.cpp <c>mellum</c>, HF <c>MellumForCausalLM</c>, 12B-A2.5B): a Qwen3-MoE-shaped trunk (GQA with per-head QK
+    /// RMS-norm, 64 routed experts, top-8 softmax router with renormalisation, no shared expert, every layer sparse) with a 3 sliding-window :
+    /// 1 full-attention layer pattern (window 1024) and a split RoPE: the full-attention layers use YaRN (factor 16, original context 8192,
+    /// cos/sin scaled by <c>1 + 0.1 ln(factor)</c>), the windowed layers use plain RoPE at <c>rope.freq_base_swa</c>. Rides the shared
+    /// <see cref="QwenMoe"/> transformer host: <see cref="DotLLM.Core.Models.ModelConfig.PerLayerSlidingWindow"/> carries the layer split and
+    /// <see cref="DotLLM.Core.Models.ModelConfig.GlobalRoPEConfig"/> the full-layer YaRN table (epic #2503, issue #2504).
+    /// </summary>
+    Mellum
 }

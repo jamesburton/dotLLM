@@ -4411,6 +4411,10 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (config.Architecture == DotLLM.Core.Configuration.Architecture.MuseGlimmer && !allowGptOss)
             throw new NotSupportedException(MuseGlimmerConfig.UnsupportedMessage("Vulkan pipeline-parallel / hybrid"));
 
+        // Mellum (#2504): per-layer YaRN-on-full / plain-on-SWA RoPE has no Vulkan table; the generic host would run it with the wrong RoPE.
+        if (config.Architecture == DotLLM.Core.Configuration.Architecture.Mellum)
+            throw new NotSupportedException(ModelConfig.MellumUnsupportedMessage("Vulkan"));
+
         // MiMo-V2 (#936): V head_dim != QK head_dim, SWA ring + sinks, packed low-bit expert banks - none of it exists in the Vulkan
         // attention/KV/MoE paths. Loading through the dense model would run and be silently wrong.
         if (config.Architecture == DotLLM.Core.Configuration.Architecture.MiMoV2 && !allowGptOss)
