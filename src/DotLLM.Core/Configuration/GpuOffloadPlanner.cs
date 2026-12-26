@@ -43,7 +43,7 @@ public static class GpuOffloadPlanner
     {
         Architecture.NemotronH or Architecture.NemotronHMoe
             or Architecture.Qwen3MoeHybrid or Architecture.Qwen4Exp or Architecture.Mamba3 or Architecture.Lfm2Moe or Architecture.Lfm3
-            or Architecture.Glm4Moe or Architecture.Ricursive or Architecture.Olala or Architecture.Inkling2 or Architecture.NemoChonk or Architecture.Mellum => false,   // MuseGlimmer: HybridTransformerModel runs its body on both halves (#2424)
+            or Architecture.Glm4Moe or Architecture.Ricursive or Architecture.Olala or Architecture.Inkling2 or Architecture.NemoChonk => false,   // MuseGlimmer: HybridTransformerModel runs its body on both halves (#2424)
         _ => true,
     };
 

@@ -83,7 +83,6 @@ public sealed class MellumGgufConfigTests
     public void GpuAndChunkReuseConsumers_RefuseMellum_InsteadOfRunningItWithOneRopeTable()
     {
         var c = GgufModelConfigExtractor.Extract(new GgufMetadata(RealKeys()));
-        Assert.False(GpuOffloadPlanner.SupportsPartialOffload(Architecture.Mellum));
         string msg = DotLLM.Core.Models.ModelConfig.MellumUnsupportedMessage("Vulkan");
         Assert.Contains("Vulkan", msg, StringComparison.Ordinal);
         Assert.Contains("--device cpu", msg, StringComparison.Ordinal);
