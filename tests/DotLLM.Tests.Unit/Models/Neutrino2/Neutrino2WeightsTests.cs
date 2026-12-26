@@ -47,19 +47,21 @@ public sealed class Neutrino2WeightsTests : IDisposable
     }
 
     /// <summary>Builds a server container: magic, u32 zlib length, SHA-256(zlib), zlib JSON at 44, zero pad, sequential payload.</summary>
-    internal static byte[] BuildServer(bool corruptHeaderHash = false, long? totalBytesOverride = null)
+    internal static byte[] BuildServer(bool corruptHeaderHash = false, long? totalBytesOverride = null, int jsonPad = 0,
+        long? qBytesOverride = null)
     {
         byte[] alpha = Enumerable.Range(0, 8).Select(i => (byte)(i * 3)).ToArray();
         byte[] q = Enumerable.Range(0, 6).Select(i => (byte)(0xA0 + i)).ToArray();
         string Sha(byte[] b) => Convert.ToHexStringLower(SHA256.HashData(b));
-        const int headerBytes = 1024;
+        int headerBytes = jsonPad > 0 ? 1 << 20 : 1024; // 64 MiB of spaces deflates to about 64 KiB
         long total = totalBytesOverride ?? headerBytes + alpha.Length + q.Length;
         string json =
             "{\"format\":\"fermion_v51_wire_v1\",\"total_bytes\":" + total + ",\"header_bytes\":" + headerBytes + "," +
             "\"mg_mode\":\"q8_g64\",\"entries\":[" +
             $"[[\"L00\",\"dn::alpha\",\"array\",\"<f2\",[2,2]],{alpha.Length},\"{Sha(alpha)}\"]," +
             "[[\"L00\",\"dn::kind\",\"const\",\"<U14\",\"v51_hyb_l16_tb\"],0,null]," +
-            $"[[\"side\",\"norm.weight\",\"side_v51\",{{\"mode\":\"native\",\"shape\":[3]}}],{q.Length},\"{Sha(q)}\"]]}}";
+            $"[[\"side\",\"norm.weight\",\"side_v51\",{{\"mode\":\"native\",\"shape\":[3]}}],{qBytesOverride ?? q.Length},\"{Sha(q)}\"]]}}" +
+            new string(' ', jsonPad);
         byte[] z;
         using (var ms = new MemoryStream())
         {
@@ -153,5 +155,52 @@ public sealed class Neutrino2WeightsTests : IDisposable
     {
         string p = Write("x.weights", Encoding.ASCII.GetBytes("GGUF0000000000000000"));
         Assert.Throws<InvalidDataException>(() => Neutrino2Weights.Open(p));
+    }
+
+    [Fact]
+    public void Mac_RejectsEntryWhoseSizeOverflowsTheBoundsAdd()
+    {
+        // offset + nbytes wraps negative, so the old "Offset + Bytes > FileLength" check accepted it (mutant-verified).
+        byte[] file = BuildMac(("a", "<f2", [2], new byte[4]));
+        string json = Encoding.UTF8.GetString(file, 16, (int)BinaryPrimitives.ReadUInt64LittleEndian(file.AsSpan(8)));
+        string bad = json.Replace("\"nbytes\":4", $"\"nbytes\":{long.MaxValue - 100}");
+        Assert.NotEqual(json, bad);
+        byte[] prefix = Neutrino2Weights.EncodeMacPrefix(bad);
+        var f2 = (byte[])file.Clone();
+        Array.Clear(f2, 0, 4096);
+        prefix.CopyTo(f2, 0);
+        var ex = Assert.Throws<InvalidDataException>(() => Neutrino2Weights.Open(Write("ovf.weights", f2)));
+        Assert.Contains("outside the file", ex.Message);
+    }
+
+    [Fact]
+    public void Mac_RejectsNegativeEntrySize()
+    {
+        byte[] file = BuildMac(("a", "<f2", [2], new byte[4]));
+        string json = Encoding.UTF8.GetString(file, 16, (int)BinaryPrimitives.ReadUInt64LittleEndian(file.AsSpan(8)));
+        byte[] prefix = Neutrino2Weights.EncodeMacPrefix(json.Replace("\"nbytes\":4", "\"nbytes\":-4"));
+        Array.Clear(file, 0, 4096);
+        prefix.CopyTo(file, 0);
+        Assert.Throws<InvalidDataException>(() => Neutrino2Weights.Open(Write("neg.weights", file)));
+    }
+
+    [Fact]
+    public void Server_RejectsNegativeEntrySize()
+    {
+        string p = Write("sneg.weights", BuildServer(qBytesOverride: -6));
+        var ex = Assert.Throws<InvalidDataException>(() => Neutrino2Weights.Open(p));
+        Assert.Contains("negative nbytes", ex.Message);
+    }
+
+    [Fact]
+    public void Server_RejectsHeaderThatInflatesPastTheCap()
+    {
+        // Otherwise-valid header padded with JSON whitespace past 64 MiB: it opens without the cap (mutant-verified), so the
+        // assertion below is the cap's, not a parse failure's.
+        string ok = Write("pad-ok.weights", BuildServer(jsonPad: 1 << 20));
+        using (Neutrino2Weights.Open(ok)) { }
+        string p = Write("bomb.weights", BuildServer(jsonPad: Neutrino2Weights.MaxServerHeaderJsonBytes + 1));
+        var ex = Assert.Throws<InvalidDataException>(() => Neutrino2Weights.Open(p));
+        Assert.Contains("inflates past", ex.Message);
     }
 }

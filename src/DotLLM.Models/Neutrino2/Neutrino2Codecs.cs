@@ -34,7 +34,7 @@ public static class Neutrino2Codecs
          1.2114f,  1.3859f,  1.5758f,  1.7868f,  2.0283f,  2.3173f,  2.6907f,  3.2604f,
     ];
 
-    /// <summary><c>nf</c> 3-bit levels: the 8-level Lloyd-Max quantizer for a unit Gaussian (Max, 1960). Used by the vocabulary q3 tier (layout unverified).</summary>
+    /// <summary><c>nf</c> 3-bit levels: the 8-level Lloyd-Max quantizer for a unit Gaussian (Max, 1960). Used by the vocabulary q3 tier (LSB-first 3-bit stream, verified against the reference).</summary>
     public static ReadOnlySpan<float> Nf3Levels => [-2.1519f, -1.3439f, -0.7560f, -0.2451f, 0.2451f, 0.7560f, 1.3439f, 2.1519f];
 
     /// <summary>The level table for <paramref name="bits"/> (3, 4 or 5).</summary>
@@ -253,7 +253,7 @@ public static class Neutrino2Codecs
     /// <summary>
     /// Scale that turns the <c>lut/32</c> codewords into a <b>unit-RMS</b> codebook: <c>32 / rms(lut)</c> over the whole int8 LUT
     /// (0.8648 for <c>exp_lut_i8</c>, 0.8857 for <c>vocab_lut_i8</c>). Identified against the fermion runtime (#2498): a global expert
-    /// scale sweep has its KL minimum at 0.84-0.85, between this value and the 0.82 RMS of the codewords the fitted hash selects. The
+    /// scale sweep has its KL minimum at 0.84-0.85, between this value and the 0.82 RMS of the codewords selected by the earlier fitted table (since replaced by the measured one). The
     /// decode is <c>w = alpha[row] · cb[h(state)] · TrellisCodebookNorm</c>.
     /// </summary>
     public static float TrellisCodebookNorm(ReadOnlySpan<sbyte> lut)

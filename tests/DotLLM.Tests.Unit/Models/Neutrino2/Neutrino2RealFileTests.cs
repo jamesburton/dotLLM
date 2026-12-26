@@ -401,7 +401,7 @@ public sealed class Neutrino2VocabRealFileTests
             var w = Ref("output.weight", tok); double want = 0; for (int i = 0; i < C; i++) want += w[i] * x[i];
             num[t] += want * logits[tok]; dd[t] += logits[tok] * logits[tok]; rr[t] += want * want;
         }
-        double[] minHead = [0.99, 0.97, 0.85, 0.99];   // t3 measured 0.879 (trellis r8 + fitted hash)
+        double[] minHead = [0.99, 0.97, 0.85, 0.99];   // t3 measured 0.879 with the earlier fitted table (floor kept; trellis r8)
         for (int t = 0; t < 4; t++)
             if (dd[t] > 0) Assert.True(num[t] / Math.Sqrt(dd[t] * rr[t]) >= minHead[t], $"head tier {t}: cosine {num[t] / Math.Sqrt(dd[t] * rr[t]):F4}");
     }

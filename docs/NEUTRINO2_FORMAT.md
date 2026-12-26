@@ -182,7 +182,7 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
     code `r<<14 | signs<<10 | j` and is a **bijection**. Sign bit `3 − e` negates element `e` (`Neutrino2Codecs.TrellisCodeword`).
     It has no linear bit correlation with the state and is not `s²`, `s(s+1)` or a multiplicative hash, so it is shipped as data:
     `src/DotLLM.Models/Neutrino2/Data/neutrino2-trellis-code.bin` (65,536 × u16 LE, SHA-256 `ccd348ae…48e2ab`).
-  - **Probe** (`scripts/neutrino2/n2_ablate.py probev=`, `n2_probe.py`). This was a local copy of the server file under the
+  - **Probe** (`scripts/neutrino2/n2_ablate.py probev=`, `n2_probe.py`; `n2_trellis_table.py` turns a probe run into the table and checks its SHA-256 against the committed one). This was a local copy of the server file under the
     git-ignored `.docs/n2oracle/` on framework, deleted after each run. Edits were data only, with per-entry and header SHA-256s
     recomputed:
     - every expert `gu::alpha` / `dn::alpha` → 0;
@@ -259,7 +259,7 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
   1.1564 for `exp_lut_i8` and 1.1290 for `vocab_lut_i8`, so the factors are 0.8648 and 0.8857.
   - Evidence: a global expert-scale sweep against the runtime (n = 64) gives KL 0.435 / 0.233 / 0.116 / 0.061 / 0.086 at
     × 1.0 / 0.95 / 0.90 / 0.85 / 0.80. The minimum, about 0.84, lies between the LUT-RMS factor (0.865) and the RMS of the
-    codewords the fitted hash actually selects (0.82).
+    codewords the (superseded) fitted table selected (0.82).
   - The same factor applied to the vocabulary tail (`tail_al`, `t3_al`) helps too: 0.061 → 0.053 at experts × 0.85.
   - Splits at × 0.85 (n = 64): gu only 0.105, dn only 0.267, rate 4 only 0.327, rates 5–8 only 0.120. So the factor is
     not tied to one kind or one rate.
@@ -292,7 +292,7 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
 
 - `Inkling2TransformerModel.ApplyNeutrino2(mac, srv, groups)` re-points weight groups of the loaded Inkling-2-Mini NVFP4
   GGUF model at the containers, read in place:
-  - `Experts`: trellis, server container, with `alpha` and the fitted hash.
+  - `Experts`: trellis, server container, with `alpha` and the measured state-to-code table.
   - `Attention`: nf with r51 on the activation, plus EoRA.
   - `Side`: Mac f32/f16 views, except the router and loop message gates, which come from the server q8_g64 blobs in place
     (see above). A tensor map was validated against the GGUF: 474 tensors, all at cosine ≥ 0.999 except as
@@ -300,7 +300,7 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
     `v_conv`; `relative_position_bias.proj` is transposed.
   - `Vocab`: the tiers above.
 - **Oracle**: the fermion runtime (`fermion-research` 0.3.30, `GpuNativeEngine`) on the RTX 3060, used as a black box through
-  its Python API (`scripts/neutrino2/n2_kld.py`).
+  its Python API (`scripts/neutrino2/n2_kld.py`). `scripts/neutrino2/kld_cmp.py a.kld b.kld` compares two llama.cpp-format `.kld` files offline (mean KL, top-1), e.g. two oracle runs.
   - Settings: `kv_mode="fp16"` (it reports "BF16 (GPU)"), no block-skip, no speculative draft, one token per `step_token`
     call.
   - Logits are deterministic (two runs are bit-identical), all 200,058 are finite, and the argmax equals the engine's token.
@@ -445,7 +445,7 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
 
   - k and v were not swept: v is RMS-normalised without gamma (scale-invariant by construction) and k is L2-clipped.
   - The expert shrink is the only knob that is robust across both sets (held-out optimum ≈ 0.94–0.97). It behaves like
-    Wiener shrinkage of a noisy decode, not a missing constant: the payload-weighted codeword RMS under the fitted hash is
+    Wiener shrinkage of a noisy decode, not a missing constant: the payload-weighted codeword RMS under the (superseded) fitted table is
     1.137 (factor 0.879), which does not account for it. It is **not adopted** as a default; o × 1.03 is within noise of flat.
   - **Matched ablation** (allowed by James, 2026-12-26): a local, never-published copy of the server weights with **every
     expert `gu::alpha` / `dn::alpha` (48 f16 tensors) set to 0**, per-entry SHA-256s and the compressed-header SHA-256
@@ -518,7 +518,8 @@ removed once the gate passed; the numbers quoted above for them come from those 
 | `Neutrino2VocabCodecTests` | inverse r51 undoes r51 (with a forward-vs-inverse arm); 3-bit server nf is an LSB-first stream |
 | `Neutrino2VocabRealFileTests` | embed tiers (cosine ≥ 0.99 / 0.98 / 0.92 / 0.9999) and head tiers (logit cosine ≥ 0.99 / 0.97 / 0.85 / 0.99) vs the Q8_0 reference |
 | `Neutrino2RealFileTests.ExpertWiring_AppliesCodebookNormAndAlpha` | production `Neutrino2Experts` GEMM vs an independent decode at `alpha · 32/rms(lut)` (catches the norm or alpha being dropped in the wiring) |
-| `Neutrino2FermionGateTests` | **gate**: full decode vs the fermion runtime. Mean KL ≤ 0.0389 on `fermion-passage-c256.kld` and on `fermion-heldout-wiki-c256.kld`, and teacher-forced greedy agreeing at every position where the runtime's margin is ≥ 1 (`fermion-greedy.json`). Oracles live in `$DOTLLM_N2_ORACLE_DIR` or `~/.dotllm/test-cache/token-oracles/neutrino2/`; skipped when the model, containers or oracle are absent. Heavy, about 12 min per set |
+| `Neutrino2FermionGateTests` | **gate** (skips with a message when any `DOTLLM_N2_*` switch other than `DOTLLM_N2_ORACLE_DIR` is set): full decode vs the fermion runtime. Mean KL ≤ 0.0389 on `fermion-passage-c256.kld` and on `fermion-heldout-wiki-c256.kld`, and teacher-forced greedy agreeing at every position where the runtime's margin is ≥ 1 (`fermion-greedy.json`). Oracles live in `$DOTLLM_N2_ORACLE_DIR` or `~/.dotllm/test-cache/token-oracles/neutrino2/`; skipped when the model, containers or oracle are absent. Heavy, about 12 min per set |
+| `Neutrino2ValidateTests` | metadata-sized views must fit the entries' byte counts: EoRA rank, `inv_perm` permutation, embed token rows per tier, exact `t3_al`/`t0_w` sizes, f32 view ranges |
 | `Neutrino2Inkling2KlTests` | diagnostic per-group KL + PPL arms (`DOTLLM_N2_GROUPS`) against `DOTLLM_N2_FERMION_KLD` and the llama.cpp oracle, and a greedy report (`DOTLLM_N2_GREEDY_JSON`); reports only |
 | `Neutrino2SideMapRealFileTests` | side tensors vs GGUF F32 after the layout changes (static conv reversal, rel-bias transpose), with transpose-only and untransposed substitution arms |
 | `Neutrino2TrellisRealFileTests` | held-out layers 5 and 11, addressed through production `ExpertTrellis`: decoded experts vs rotated NVFP4 reference (cosine ≥ 0.77/0.79 at r4, ≥ 0.915 at r7, measured table); a perturbed table (`h ^ 1`) must lose ≥ 0.25 cosine; per-row `alpha` must correlate ≥ 0.75 with the reference row scale |

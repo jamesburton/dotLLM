@@ -27,10 +27,22 @@ internal static class Neutrino2Oracle
         public void Dispose() { Model.Dispose(); Srv.Dispose(); Mac.Dispose(); File.Dispose(); }
     }
 
+    /// <summary>
+    /// <c>DOTLLM_N2_*</c> diagnostic switches that change the decode (every one except the oracle location). The gate tests skip
+    /// when any is set, so a gate result always describes the shipped decode.
+    /// </summary>
+    internal static string[] DiagnosticSwitchesSet() =>
+        Environment.GetEnvironmentVariables().Keys.Cast<string>()
+            .Where(k => k.StartsWith("DOTLLM_N2_", StringComparison.OrdinalIgnoreCase)
+                && !k.Equals("DOTLLM_N2_ORACLE_DIR", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(k)))
+            .OrderBy(k => k, StringComparer.Ordinal).ToArray();
+
     internal static Loaded Load(Neutrino2Groups groups)
     {
-        string? gguf = Inkling2RealModelTests.FindGguf();
-        Skip.If(gguf is null, "Inkling-2-Mini-NVFP4.gguf not found");
+        var g = TestFixtureResolver.ResolveFile("DOTLLM_INKLING2_NVFP4_GGUF", "ggml-org", "Inkling-2-Mini-GGUF", "Inkling-2-Mini-NVFP4.gguf");
+        Skip.IfNot(g.Found, "Inkling-2-Mini-NVFP4.gguf not found");
+        string? gguf = TestModelSizeCap.Gate(g.Path!);   // #2450
         var m = TestFixtureResolver.ResolveFile("DOTLLM_NEUTRINO2_MAC", "FermionResearch", "Neutrino-2", "neutrino-2-mac.weights");
         var s = TestFixtureResolver.ResolveFile("DOTLLM_NEUTRINO2_SERVER", "FermionResearch", "Neutrino-2", "neutrino-2-server.weights");
         Skip.IfNot(m.Found && s.Found, "Neutrino-2 containers not found");
@@ -159,6 +171,8 @@ public sealed class Neutrino2FermionGateTests
     {
         string path = Path.Combine(Neutrino2Oracle.Dir, oracle);
         Skip.IfNot(File.Exists(path), $"oracle {path} not found (scripts/neutrino2/n2_kld.py)");
+        var sw = Neutrino2Oracle.DiagnosticSwitchesSet();
+        Skip.If(sw.Length > 0, $"gate refused: diagnostic switch(es) set ({string.Join(", ", sw)}); unset them to run the gate");
         using var m = Neutrino2Oracle.Load(Neutrino2Groups.All);
         var k = Neutrino2Oracle.ScoreKl(m.Model, m.Vocab, path, []);
         _out.WriteLine(Neutrino2Oracle.Format(path, k));
@@ -171,6 +185,8 @@ public sealed class Neutrino2FermionGateTests
     {
         string path = Path.Combine(Neutrino2Oracle.Dir, "fermion-greedy.json");
         Skip.IfNot(File.Exists(path), $"oracle {path} not found (scripts/neutrino2/n2_greedy.py)");
+        var sw = Neutrino2Oracle.DiagnosticSwitchesSet();
+        Skip.If(sw.Length > 0, $"gate refused: diagnostic switch(es) set ({string.Join(", ", sw)}); unset them to run the gate");
         using var m = Neutrino2Oracle.Load(Neutrino2Groups.All);
         var g = Neutrino2Oracle.ScoreGreedy(m.Model, m.Vocab, path);
         foreach (var l in g.Lines) _out.WriteLine(l);

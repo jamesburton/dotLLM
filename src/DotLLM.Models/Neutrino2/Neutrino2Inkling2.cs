@@ -90,8 +90,8 @@ internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
         _group = Neutrino2Codecs.NfGroupSize(outDim, inDim, _scLen / 2);
         if (EoraMode != "off" && mac.TryGet(prefix + ".eora_A", out var a) && mac.TryGet(prefix + ".eora_B", out var b))
         {
+            _rank = Neutrino2Validate.EoraRank(prefix, a.Bytes, b.Bytes, outDim, inDim);
             _eA = (nint)mac.Pointer(a); _eB = (nint)mac.Pointer(b);
-            _rank = checked((int)(a.Bytes / 2 / outDim));
         }
     }
 
@@ -148,7 +148,7 @@ internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
 
 /// <summary>
 /// One layer's routed experts from the server container (trellis, read in place): the input is rotated per bank (r51 gu / dn),
-/// each 576-weight block is decoded into a per-thread tile with its row's <c>alpha</c> and the fitted hash, then dotted with every
+/// each 576-weight block is decoded into a per-thread tile with its row's <c>alpha</c> and the measured state-to-code table, then dotted with every
 /// input row.
 /// </summary>
 internal sealed unsafe class Neutrino2Experts
@@ -158,6 +158,10 @@ internal sealed unsafe class Neutrino2Experts
     private readonly R51Space _gu, _dn;
     private readonly sbyte[] _lut;
     private readonly float _cbNorm;
+    private readonly Slot[] _slotGu, _slotDn;
+
+    /// <summary>One expert's payload and alpha in the mapped server file, resolved once at construction.</summary>
+    private readonly record struct Slot(nint Pay, int PayLen, nint Alpha, int Rate, int BlocksPerRow);
 
     /// <summary>Global multiplier on every decoded expert weight (1 by default; <c>DOTLLM_N2_EXPERT_SCALE</c>, 0 = experts off, #2498).</summary>
     public float Scale { get; set; } = float.TryParse(Environment.GetEnvironmentVariable("DOTLLM_N2_EXPERT_SCALE"), System.Globalization.CultureInfo.InvariantCulture, out float s) ? s : 1f;
@@ -169,20 +173,33 @@ internal sealed unsafe class Neutrino2Experts
         _dn = R51Space.FromMac(mac, $"L{layer:00}", "dn");
         _lut = MemoryMarshal.Cast<byte, sbyte>(srv.Bytes(srv["lut/exp_lut_i8"])).ToArray();
         _cbNorm = Neutrino2Codecs.TrellisCodebookNorm(_lut);
+        _slotGu = Slots(srv, layer, "gu", 2 * ff, hidden);
+        _slotDn = Slots(srv, layer, "dn", hidden, ff);
+    }
+
+    private static Slot[] Slots(Neutrino2Weights srv, int layer, string kind, int rows, int cols)
+    {
+        int count = srv.Bytes(srv[$"L{layer:00}/{kind}::rates"]).Length;
+        var slots = new Slot[count];
+        for (int e = 0; e < count; e++)
+        {
+            var ex = srv.ExpertTrellis(layer, kind, e, rows, cols);   // bounds-checked slices of the entries
+            slots[e] = new Slot((nint)Unsafe.AsPointer(ref MemoryMarshal.GetReference(ex.Payload)), ex.Payload.Length,
+                (nint)Unsafe.AsPointer(ref MemoryMarshal.GetReference(ex.AlphaF16)), ex.Rate, ex.BlocksPerRow);
+        }
+        return slots;
     }
 
     /// <summary>Gate/up of expert <paramref name="e"/>: <c>y[n, 2·ff]</c> from <c>x[n, H]</c>.</summary>
-    public void GateUp(int e, float* x, float* y, int n) => Run("gu", e, 2 * _ff, _hidden, _gu, x, y, n);
+    public void GateUp(int e, float* x, float* y, int n) => Run(_slotGu[e], 2 * _ff, _hidden, _gu, x, y, n);
 
     /// <summary>Down of expert <paramref name="e"/>: <c>y[n, H]</c> from <c>a[n, ff]</c>.</summary>
-    public void Down(int e, float* a, float* y, int n) => Run("dn", e, _hidden, _ff, _dn, a, y, n);
+    public void Down(int e, float* a, float* y, int n) => Run(_slotDn[e], _hidden, _ff, _dn, a, y, n);
 
-    private void Run(string kind, int e, int rows, int cols, R51Space rot, float* x, float* y, int n)
+    private void Run(in Slot slot, int rows, int cols, R51Space rot, float* x, float* y, int n)
     {
-        var ex = _srv.ExpertTrellis(_layer, kind, e, rows, cols);
-        nint pay = (nint)Unsafe.AsPointer(ref MemoryMarshal.GetReference(ex.Payload));
-        nint alpha = (nint)Unsafe.AsPointer(ref MemoryMarshal.GetReference(ex.AlphaF16));
-        int payLen = ex.Payload.Length, rate = ex.Rate, bpr = ex.BlocksPerRow, bb = Neutrino2Codecs.TrellisBlockBytes(rate);
+        nint pay = slot.Pay, alpha = slot.Alpha;
+        int payLen = slot.PayLen, rate = slot.Rate, bpr = slot.BlocksPerRow, bb = Neutrino2Codecs.TrellisBlockBytes(rate);
         float[] xr = ArrayPool<float>.Shared.Rent(n * cols);
         try
         {
@@ -295,11 +312,21 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
         _eTail = P("embed.tail_p"); _eTailAl = P("embed.tail_al"); _eT0 = P("embed.t0_w");
         _nEq4 = checked((int)(mac["embed.q4_q"].Bytes / (_c / 2))); _nEq3 = checked((int)(mac["embed.q3_q"].Bytes / (_c * 3 / 8)));
         _nEt = checked((int)(mac["embed.tail_al"].Bytes / 2));
+        if (_c <= 0 || _c % 576 != 0 || _c % G != 0) throw new InvalidDataException($"vocab C {_c} is not a multiple of 576 and {G}.");
+        if (_nv <= 0 || _vb < 0 || _vb > _nv || _nH1 < 0 || _nH2 < 0 || _nH3 < 0 || (long)_nH1 + _nH2 + _nH3 != _vb)
+            throw new InvalidDataException($"head tiers {_nH1}+{_nH2}+{_nH3} != vb_start {_vb} (NV {_nv}).");
+        long tailRowBytes = (long)(_c / 576) * Neutrino2Codecs.TrellisBlockBytes(7);
+        if (mac["embed.tail_p"].Bytes < _nEt * tailRowBytes)
+            throw new InvalidDataException($"embed.tail_p is {mac["embed.tail_p"].Bytes} B; {_nEt} rows need {_nEt * tailRowBytes}.");
+        var t0 = mac["embed.t0_w"];
+        if (t0.Bytes % ((long)_c * 4) != 0) throw new InvalidDataException($"embed.t0_w is {t0.Bytes} B, not whole f32 rows of {_c}.");
+        Neutrino2Validate.TokenRows(_eTier, _eRow, _nv, [_nEq4, _nEq3, _nEt, t0.Bytes / ((long)_c * 4)]);
         _eRot = new R51Space(MemoryMarshal.Cast<byte, float>(mac.Bytes(mac["embed.sg"])).ToArray(), MemoryMarshal.Cast<byte, float>(mac.Bytes(mac["embed.Q"])).ToArray());
         _hRot = new R51Space(MemoryMarshal.Cast<byte, float>(mac.Bytes(mac["head.sg"])).ToArray(), MemoryMarshal.Cast<byte, float>(mac.Bytes(mac["head.Q"])).ToArray());
         var inv = MemoryMarshal.Cast<byte, uint>(mac.Bytes(mac["head.inv_perm"]));
-        _pinv = new int[_nv];
-        for (int tok = 0; tok < inv.Length; tok++) _pinv[inv[tok]] = tok;
+        _pinv = Neutrino2Validate.InvertPermutation(inv, _nv);
+        Neutrino2Validate.Bytes("head.t3_al", mac["head.t3_al"].Bytes, (long)_nH3 * 2);
+        Neutrino2Validate.Bytes("head.t0_w", mac["head.t0_w"].Bytes, (long)(_nv - _vb) * _c * 2);
         _hT3Al = P("head.t3_al"); _hT0 = P("head.t0_w");
         // server head blob: 2-bit tier codes for vb_start tokens, then t1 q/sc, t2 q/sc, t3 payload, t3 alpha, t0 (layout sums verified to the blob size)
         var hb = srv["head/vocab_v51"];
@@ -346,12 +373,10 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
     {
         int c = _c, nv = _nv;
         float[] xr = ArrayPool<float>.Shared.Rent(n * c);
-        float[] xu = new float[n * c];
-        new ReadOnlySpan<float>(x, n * c).CopyTo(xu);
         try
         {
             _hRot.Rotate(x, xr, n);
-            nint yp = (nint)y;
+            nint yp = (nint)y, xp = (nint)x;   // t0 rows dot the unrotated input in place
             Parallel.For(0, (nv + 255) / 256, () => new float[c], (chunk, _, w) =>
             {
                 byte* blob = (byte*)_hBlob; float* yo = (float*)yp;
@@ -379,12 +404,79 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
                         rotated = false;
                     }
                     for (int t = 0; t < n; t++)
-                        yo[(long)t * nv + tok] = Neutrino2NfLinear.Dot(w, (rotated ? xr : xu).AsSpan(t * c, c));
+                        yo[(long)t * nv + tok] = Neutrino2NfLinear.Dot(w, rotated
+                            ? xr.AsSpan(t * c, c)
+                            : new ReadOnlySpan<float>((float*)xp + (long)t * c, c));
                 }
                 return w;
             }, _ => { });
         }
         finally { ArrayPool<float>.Shared.Return(xr); }
+    }
+}
+
+/// <summary>
+/// Checks that metadata-sized views of untrusted Neutrino-2 containers fit the entries' actual byte counts (#2498 review). Each one
+/// guards a span or raw pointer built from header metadata, so a crafted header cannot read past an entry.
+/// </summary>
+internal static class Neutrino2Validate
+{
+    /// <summary>EoRA rank from <c>A [out, rank]</c> f16; <c>B [rank, in]</c> f16 must match it exactly.</summary>
+    public static int EoraRank(string prefix, long aBytes, long bBytes, int outDim, int inDim)
+    {
+        if (outDim <= 0 || inDim <= 0 || aBytes <= 0 || aBytes % (2L * outDim) != 0)
+            throw new InvalidDataException($"{prefix}: eora_A is {aBytes} B, not a whole rank of {outDim} f16 rows.");
+        long rank = aBytes / (2L * outDim);
+        if (rank > int.MaxValue || bBytes != rank * inDim * 2)
+            throw new InvalidDataException($"{prefix}: eora_B is {bBytes} B; rank {rank} × in {inDim} f16 needs {rank * inDim * 2}.");
+        return (int)rank;
+    }
+
+    /// <summary>Inverts <c>head.inv_perm</c> (token → sorted position), which must be a permutation of <c>0..n-1</c>.</summary>
+    public static int[] InvertPermutation(ReadOnlySpan<uint> inv, int n)
+    {
+        if (inv.Length != n) throw new InvalidDataException($"head.inv_perm has {inv.Length} entries; vocabulary is {n}.");
+        var pinv = new int[n];
+        pinv.AsSpan().Fill(-1);
+        for (int tok = 0; tok < n; tok++)
+        {
+            uint p = inv[tok];
+            if (p >= (uint)n || pinv[p] >= 0) throw new InvalidDataException($"head.inv_perm is not a permutation (token {tok} -> {p}).");
+            pinv[p] = tok;
+        }
+        return pinv;
+    }
+
+    /// <summary>
+    /// Every token's embed (tier, row) must address an existing row: <paramref name="rowsPerTier"/> holds the row count of tiers 0..3
+    /// (q4, q3, tail, t0).
+    /// </summary>
+    public static void TokenRows(ReadOnlySpan<byte> tier, ReadOnlySpan<uint> row, int nv, ReadOnlySpan<long> rowsPerTier)
+    {
+        if (tier.Length != nv || row.Length != nv)
+            throw new InvalidDataException($"embed tier_of_tok/row_of_tok have {tier.Length}/{row.Length} entries; vocabulary is {nv}.");
+        for (int t = 0; t < nv; t++)
+        {
+            if (tier[t] >= rowsPerTier.Length) throw new InvalidDataException($"embed token {t}: tier {tier[t]}.");
+            if (row[t] >= rowsPerTier[tier[t]])
+                throw new InvalidDataException($"embed token {t}: row {row[t]} outside tier {tier[t]} ({rowsPerTier[tier[t]]} rows).");
+        }
+    }
+
+    /// <summary>Exact byte count of an entry.</summary>
+    public static void Bytes(string name, long actual, long expected)
+    {
+        if (actual != expected) throw new InvalidDataException($"{name} is {actual} B; expected {expected}.");
+    }
+
+    /// <summary>An f32 view <c>[offset, offset + count)</c> (in floats) must lie inside an entry of <paramref name="bytes"/>.</summary>
+    public static int F32Range(string name, long bytes, long offsetFloats, int? count)
+    {
+        long total = bytes / 4;
+        if (bytes % 4 != 0 || offsetFloats < 0 || offsetFloats > total) throw new InvalidDataException($"{name}: f32 view at {offsetFloats} out of range.");
+        long n = count ?? total - offsetFloats;
+        if (n < 0 || n > total - offsetFloats) throw new InvalidDataException($"{name}: f32 view [{offsetFloats}, +{n}) exceeds {total} floats.");
+        return (int)n;
     }
 }
 

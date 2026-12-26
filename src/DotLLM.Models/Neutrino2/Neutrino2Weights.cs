@@ -50,6 +50,12 @@ public sealed unsafe class Neutrino2Weights : IDisposable
     /// <summary>Offset of the zlib-compressed JSON header in a server container.</summary>
     public const int ServerHeaderOffset = 44;
 
+    /// <summary>
+    /// Cap on the decompressed server header JSON (64 MiB). The real header inflates to well under 1 MiB; the cap stops a crafted
+    /// zlib stream from inflating without bound.
+    /// </summary>
+    public const int MaxServerHeaderJsonBytes = 64 << 20;
+
     private readonly MemoryMappedFile _mmf;
     private readonly MemoryMappedViewAccessor _view;
     private readonly byte* _base;
@@ -108,7 +114,8 @@ public sealed unsafe class Neutrino2Weights : IDisposable
             _byKey = new Dictionary<string, Neutrino2Entry>(entries.Count, StringComparer.Ordinal);
             foreach (var e in entries)
             {
-                if (e.Offset < 0 || e.Bytes < 0 || e.Offset + e.Bytes > FileLength)
+                // Untrusted header: compare without the add, which can overflow for a crafted nbytes near long.MaxValue.
+                if (e.Offset < 0 || e.Bytes < 0 || e.Offset > FileLength || e.Bytes > FileLength - e.Offset)
                     throw new InvalidDataException($"Neutrino-2 entry '{e.Key}' lies outside the file ({e.Offset}+{e.Bytes} > {FileLength}).");
                 if (!_byKey.TryAdd(e.Key, e))
                     throw new InvalidDataException($"Neutrino-2 entry '{e.Key}' appears twice.");
@@ -224,7 +231,14 @@ public sealed unsafe class Neutrino2Weights : IDisposable
         using (var z = new ZLibStream(src, CompressionMode.Decompress))
         using (var dst = new MemoryStream())
         {
-            z.CopyTo(dst);
+            var buf = new byte[81920];
+            int r;
+            while ((r = z.Read(buf, 0, buf.Length)) > 0)
+            {
+                if (dst.Length + r > MaxServerHeaderJsonBytes)
+                    throw new InvalidDataException($"Neutrino-2 server header inflates past {MaxServerHeaderJsonBytes} bytes.");
+                dst.Write(buf, 0, r);
+            }
             json = dst.ToArray();
         }
         var doc = JsonDocument.Parse(json);
@@ -241,6 +255,7 @@ public sealed unsafe class Neutrino2Weights : IDisposable
             var d = je[0];
             string group = d[0].GetString()!, name = d[1].GetString()!, kind = d[2].GetString()!;
             long nb = je[1].GetInt64();
+            if (nb < 0) throw new InvalidDataException($"Neutrino-2 server entry '{group}/{name}' has negative nbytes {nb}.");
             string? sha = je[2].ValueKind == JsonValueKind.String ? je[2].GetString() : null;
             string dtype = "";
             long[] shape = [];
@@ -261,7 +276,7 @@ public sealed unsafe class Neutrino2Weights : IDisposable
                 value = d[3].Clone();
             }
             list.Add(new Neutrino2Entry(group, name, kind, dtype, shape, off, nb, sha, value));
-            off += nb;
+            off = checked(off + nb);
         }
         if (off != length)
             throw new InvalidDataException($"Neutrino-2 server payload ends at {off}, file is {length} bytes.");

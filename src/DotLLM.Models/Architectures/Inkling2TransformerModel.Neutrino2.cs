@@ -38,7 +38,7 @@ public sealed unsafe partial class Inkling2TransformerModel
         {
             var e = mac[name];
             if (e.DType != "<f4") throw new InvalidDataException($"{name} is {e.DType}, expected <f4.");
-            int n = count ?? checked((int)(e.Bytes / 4));
+            int n = Neutrino2Validate.F32Range(name, e.Bytes, offsetFloats, count);
             return new F32Ref((nint)(mac.Pointer(e) + offsetFloats * 4), n);
         }
         MatRef MacMat(string name, int inDim, int outDim, long offsetElems = 0)
