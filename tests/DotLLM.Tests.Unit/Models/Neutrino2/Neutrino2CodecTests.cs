@@ -305,7 +305,7 @@ public sealed class Neutrino2TrellisDecodeTests
     }
 
     [Fact]
-    public void TrellisCodeword_EqualsExpandedCodebook_ForEveryIndex()
+    public void TrellisCodebookEntry_EqualsExpandedCodebook_ForEveryIndex()
     {
         var lut = RandomLut(7);
         var cb = new float[16384 * 4];
@@ -313,23 +313,39 @@ public sealed class Neutrino2TrellisDecodeTests
         Span<float> c = stackalloc float[4];
         for (int i = 0; i < 16384; i++)
         {
-            Neutrino2Codecs.TrellisCodeword(lut, i, c);
+            Neutrino2Codecs.TrellisCodebookEntry(lut, i, c);
             for (int e = 0; e < 4; e++) Assert.Equal(cb[i * 4 + e], c[e]);
         }
     }
 
     [Fact]
-    public void FittedHashTable_IsPinned_InRange_AndNearlySurjective()
+    public void TrellisCodeword_DecodesRowRotationAndSigns()
+    {
+        var lut = RandomLut(11);
+        Span<float> c = stackalloc float[4];
+        // code = rot << 14 | signs << 10 | row; sign bit (3 - e) negates element e; rotate-left by rot.
+        foreach (var (row, sg, rot) in new[] { (0, 0, 0), (5, 0b1000, 0), (77, 0b0001, 1), (1023, 0b0110, 2), (512, 0b1111, 3), (300, 0b1010, 3) })
+        {
+            Neutrino2Codecs.TrellisCodeword(lut, rot << 14 | sg << 10 | row, c);
+            for (int e = 0; e < 4; e++)
+            {
+                float want = lut[row * 4 + ((e + rot) & 3)] / 32f * (((sg >> (3 - e)) & 1) != 0 ? -1 : 1);
+                Assert.Equal(want, c[e]);
+            }
+        }
+    }
+
+    [Fact]
+    public void MeasuredCodeTable_IsPinned_AndABijection()
     {
         var map = Neutrino2TrellisHash.Map;
         Assert.Equal(65536, map.Length);
         var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(map).ToArray();
-        // Pins the committed fit (docs/NEUTRINO2_FORMAT.md): a refit must update this hash and the doc's held-out table together.
-        Assert.Equal("d309e0825e070ce91569609d64e2a977de4a8054a2e5e95684794a5acc748de7",
+        // Pins the probed table (docs/NEUTRINO2_FORMAT.md, "The trellis hash"): a re-probe must update this hash and the doc together.
+        Assert.Equal("ccd348ae7dae39b0ad8407208dfc8ed6c1fb1da57615c52a2bc4d327c348e2ab",
             Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)));
-        int distinct = 0; var seen = new bool[16384];
-        foreach (ushort v in map) { Assert.True(v < 16384); if (!seen[v]) { seen[v] = true; distinct++; } }
-        Assert.True(distinct > 15000, $"only {distinct} codewords used");
+        var seen = new bool[65536];
+        foreach (ushort v in map) { Assert.False(seen[v], $"code {v} used twice"); seen[v] = true; }
     }
 
     [Theory]

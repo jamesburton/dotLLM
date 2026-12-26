@@ -282,10 +282,10 @@ public sealed class Neutrino2TrellisRealFileTests
     }
 
     [SkippableTheory]
-    [InlineData(5, "gu", 7, 0.74)]   // rate 4
-    [InlineData(5, "dn", 7, 0.76)]   // rate 4
-    [InlineData(11, "gu", 64, 0.88)] // rate 7
-    public unsafe void FittedHash_TracksRotatedReference_OnHeldOutLayers(int layer, string kind, int expert, double minCos)
+    [InlineData(5, "gu", 7, 0.79)]   // rate 4
+    [InlineData(5, "dn", 7, 0.77)]   // rate 4
+    [InlineData(11, "gu", 64, 0.915)] // rate 7
+    public unsafe void MeasuredHash_TracksRotatedReference_OnHeldOutLayers(int layer, string kind, int expert, double minCos)
     {
         var s = TestFixtureResolver.ResolveFile("DOTLLM_NEUTRINO2_SERVER", "FermionResearch", "Neutrino-2", "neutrino-2-server.weights");
         var m = TestFixtureResolver.ResolveFile("DOTLLM_NEUTRINO2_MAC", "FermionResearch", "Neutrino-2", "neutrino-2-mac.weights");

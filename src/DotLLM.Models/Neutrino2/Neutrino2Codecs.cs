@@ -343,7 +343,7 @@ public static class Neutrino2Codecs
     /// <see cref="ExpandTrellisCodebook"/> row <paramref name="index"/>.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void TrellisCodeword(ReadOnlySpan<sbyte> lut, int index, Span<float> dst4)
+    public static void TrellisCodebookEntry(ReadOnlySpan<sbyte> lut, int index, Span<float> dst4)
     {
         int t = index >> 10, j = (index & 1023) * 4, rotl = t >> 2;
         const float inv = 1f / 32f;
@@ -352,6 +352,24 @@ public static class Neutrino2Codecs
         dst4[1] = (t & 2) != 0 ? -e1 : e1;
         dst4[2] = lut[j + ((2 + rotl) & 3)] * inv;
         dst4[3] = lut[j + ((3 + rotl) & 3)] * inv;
+    }
+
+    /// <summary>
+    /// Codeword of a 16-bit trellis code (#2498), derived from the 1024×4 int8 <c>lut_i8</c> in registers: <c>j = code &amp; 1023</c>
+    /// selects the lut row, <c>s = (code &gt;&gt; 10) &amp; 15</c> the signs (bit <c>3 − e</c> negates element <c>e</c>) and
+    /// <c>r = code &gt;&gt; 14</c> a rotate-left by <c>r</c> elements; the result is divided by 32. The state→code map
+    /// (<see cref="Neutrino2TrellisHash"/>) is a bijection onto all 65,536 codes, measured by probing Fermion's runtime.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void TrellisCodeword(ReadOnlySpan<sbyte> lut, int code, Span<float> dst4)
+    {
+        int j = (code & 1023) * 4, sg = (code >> 10) & 15, r = code >> 14;
+        const float inv = 1f / 32f;
+        for (int e = 0; e < 4; e++)
+        {
+            float v = lut[j + ((e + r) & 3)] * inv;
+            dst4[e] = ((sg >> (3 - e)) & 1) != 0 ? -v : v;
+        }
     }
 
     /// <summary>

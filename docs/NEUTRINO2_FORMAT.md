@@ -169,12 +169,48 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
   - negate element 1 if `t & 2`;
   - divide by 32.
   - Verified exactly (`ExpandTrellisCodebook`).
-- **The trellis hash: a fitted table, not a decoded constant.**
+- **The trellis hash: measured from the runtime (supersedes the fit below).** With James's ruling of 2026-12-26 allowing
+  crafted-payload probes, `h` was read directly from Fermion's runtime as a black box. No binary was touched.
+  - **What the codeword really is:** `cw = signs ⊙ rotl(lut[j], r) / 32`, with **four independent sign bits** and a
+    rotate-left by `r ∈ 0..3`: 1024 × 4 × 16 = 65,536 codewords. The 16 variants of the Mac `cb128k` (signs on elements 0
+    and 1 only) are a subset, so the old 14-bit fit could not express most states. `h` maps every 16-bit state to a 16-bit
+    code `r<<14 | signs<<10 | j` and is a **bijection**. Sign bit `3 − e` negates element `e` (`Neutrino2Codecs.TrellisCodeword`).
+    It has no linear bit correlation with the state and is not `s²`, `s(s+1)` or a multiplicative hash, so it is shipped as data:
+    `src/DotLLM.Models/Neutrino2/Data/neutrino2-trellis-code.bin` (65,536 × u16 LE, SHA-256 `ccd348ae…48e2ab`).
+  - **Probe** (`scripts/neutrino2/n2_ablate.py probev=`, `n2_probe.py`). This was a local copy of the server file under the
+    git-ignored `.docs/n2oracle/` on framework, deleted after each run. Edits were data only, with per-entry and header SHA-256s
+    recomputed:
+    - every expert `gu::alpha` / `dn::alpha` → 0;
+    - every attention `o_proj` and `v_proj` `sc` and `eora_A` → 0;
+    - 4,608 embed **tail** rows (rate 7, 4 blocks × 144 states each) → random payload bytes, with their `tail_al` set to 1.
+  - **Readout:** with nothing added to the residual, the final hidden state is the token's own embedding up to scale. The
+    runtime's raw logits on the 32,768 nf4 head rows give that state by least squares: the fit residual is 0.16%. Undoing the
+    two norm gammas (`embed_norm` ⊙ `norm`) and the embed r51 rotation gives the rotated row, i.e. 576 codewords per token.
+    - One run of 4,864 positions took 87–296 s on the RTX 3060 and observed every state 15–83 times (median 40).
+    - Controls: 128 nf4-tier embed tokens come back at cosine 0.9994 (median), and no previous-token term is present.
+  - **Zeroing `o_proj` alone was not enough.** The first probe zeroed only `o_proj` `sc` / `eora_A`, and its logits differ
+    from the v-zeroed probe by 31%. The runtime's attention output therefore does not depend on `o_proj.sc` the way our
+    decoder assumes. That is a lead for the remaining non-expert gap (KL 0.017, see "After the second opinion").
+  - **Verification.**
+    - The 16-bit state alone explains the readout: within-state variance is 0.08% of the signal. Widening the window to 17–20
+      bits or adding step or block terms changes nothing, while shifting the window by one bit gives 50%.
+    - 100% of states match a `vocab_lut_i8` row under some rotation and sign pattern (median distance 0.29 int8 units).
+    - The 62,718 unambiguous states use distinct codes, and the 2,818 unused codes equal the 2,818 ambiguous states, so `h`
+      is a bijection. Those ambiguous states are rows whose vocab-LUT values are symmetric; they were resolved by bijection,
+      then by the per-state mean of the rotated expert reference under `exp_lut_i8`.
+    - Held-out states: tables built from two disjoint halves of the crafted rows agree on 100% of the 62,465 states that
+      are unambiguous in both.
+    - The vocabulary and the experts share `h`: against the per-state mean of the rotated expert reference, the measured
+      table leaves 0.26% residual variance, against 1.48% for the fit.
+    - Held-out expert cosine (`MeasuredHash_TracksRotatedReference_OnHeldOutLayers`) rises from 0.75 / 0.77 / 0.89 to
+      0.798 / 0.777 / 0.921.
+  - Runtime outputs were used only to recover this table for this model.
+- **Superseded: the trellis hash as a fitted table.** Kept for the record:
   - The codeword for a state is `cb128k[h(state)]`, where `h` is a 16-bit → 14-bit map that Fermion does not publish.
     Closed-form searches all failed: it is not GF(2)-linear, not `s(s+1)` or `s²` at any shift, not QTIP's 1MAD, 2MAD
     or 3INST, and not any of those with the state bits reversed.
   - Per James's ruling, all 65,536 states were pinned by a **black-box fit** against the rotated reference, and the map
-    is committed as data: `src/DotLLM.Models/Neutrino2/Data/neutrino2-trellis-hash.bin` (65,536 × u16 LE, SHA-256
+    was committed as data (now replaced): `neutrino2-trellis-hash.bin` (65,536 × u16 LE, SHA-256
     `d309e082…748de7`, embedded and exposed as `Neutrino2TrellisHash.Map`).
   - Fit:
     - Training set: 520 experts, every 10th expert (0, 10, …, 120), gate/up and down, on the 20 layers other than
@@ -224,7 +260,8 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
     not tied to one kind or one rate.
   - The principled constant is within noise of the empirical optimum: 0.060 against 0.052 at experts × 0.84. dotLLM uses the
     principled constant, not a fitted one.
-- Decoders: `TrellisCodeword` derives a codeword from `lut_i8` in registers; `DotTrellisBlock` reads a block in place;
+- Decoders: `TrellisCodeword` derives a codeword from `lut_i8` and the 16-bit code in registers (`TrellisCodebookEntry` is
+  the Mac `cb128k` expansion, kept for the Mac codebook check); `DotTrellisBlock` reads a block in place;
   `DecodeTrellisBlock` is the reference decoder.
 
 ## Vocabulary (embed / head): decoded

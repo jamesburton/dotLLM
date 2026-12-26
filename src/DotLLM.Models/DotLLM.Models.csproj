@@ -14,8 +14,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- Fitted Neutrino-2 trellis state->codeword map (#2498): 65,536 u16 LE, black-box fit, see docs/NEUTRINO2_FORMAT.md. -->
-    <EmbeddedResource Include="Neutrino2\Data\neutrino2-trellis-hash.bin" LogicalName="DotLLM.Models.Neutrino2.trellis-hash.bin" />
+    <!-- Measured Neutrino-2 trellis state->code map (#2498): 65,536 u16 LE (rot<<14 | signs<<10 | lut row), probed from the runtime, see docs/NEUTRINO2_FORMAT.md. -->
+    <EmbeddedResource Include="Neutrino2\Data\neutrino2-trellis-code.bin" LogicalName="DotLLM.Models.Neutrino2.trellis-code.bin" />
   </ItemGroup>
 
   <ItemGroup>
