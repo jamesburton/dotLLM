@@ -31,6 +31,7 @@ internal static class CoverageAllowList
         ["tests/DotLLM.Tests.Unit/Models/MiMoV2/MiMoV2TinyOracleParityTests.cs"] = "generated mimo2-tiny oracle fixtures (tiny)",
         ["tests/DotLLM.Tests.Unit/Vulkan/NemoChonkVulkanTests.cs"] = "generated nemochonk-tiny-parity / -parity-k2048 fixtures (tiny, ~190 MB random weights; generate_nemochonk_tiny.py)",
         ["tests/DotLLM.Tests.Unit/Vulkan/NemoChonkVulkanGroupedTests.cs"] = "generated nemochonk-tiny-parity-grouped fixture (tiny, ~190 MB random weights; generate_nemochonk_tiny.py NEMOCHONK_TINY_GROUPED=1)",
+        ["tests/DotLLM.Tests.Unit/Vulkan/NemoChonkVulkanDenseGemmTests.cs"] = "generated nemochonk-tiny-parity-gq8 fixture (tiny, ~190 MB random weights; generate_nemochonk_tiny.py NEMOCHONK_TINY_DENSE_Q8=1)",
         ["tests/DotLLM.Tests.Unit/Vulkan/NemoChonkVulkanLoraTests.cs"] = "generated nemochonk-tiny-parity / -parity-gq8 fixtures (tiny, ~190 MB random weights; generate_nemochonk_tiny.py)",
         ["tests/DotLLM.Tests.Unit/Models/NemoChonk/NemoChonkTinyOracleTests.cs"] = "generated nemochonk-tiny oracle fixtures (tiny, ~160 MB random weights; generate_nemochonk_tiny.py)",
         ["tests/DotLLM.Tests.Unit/Models/Qwen4Exp/Qwen4Exp35BNoiseFloorTests.cs"] = "oracle dir literal only; the model comes from Qwen4Exp35BRealModelTests.FindGguf, which is capped",

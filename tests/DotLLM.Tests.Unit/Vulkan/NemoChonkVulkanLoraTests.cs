@@ -597,4 +597,51 @@ public sealed unsafe class NemoChonkVulkanLoraTests
         RunExperts(r, Adapter(r, "exp-l3", experts.Where(s => s.Layer == 3), dora: false), grouped: true, GroupedMoeLayers - 1);
         RunExperts(r, Adapter(r, "exp-all", experts, dora: false), grouped: true, 0);
     }
+
+    // ───────────── adapters on the dense prefill GEMM (#2505) ─────────────
+
+    private static readonly string[] DenseGemmSites = ["gdp_out-0", "mixer_out-0", "ffn_out-0", "mixer_out-2"];   // no top-k selection upstream
+    private const double DenseGemmSiteGate = 2e-3, DenseGemmLogitsMeanGate = 2e-3;   // NemoChonkVulkanDenseGemmTests' gates
+
+    private static (float[] Logits, Dictionary<string, float[]> Traces) RunDense(Rig r, ILoraAdapter? ad, bool gemm)
+    {
+        r.Vk.DenseGemmMinTokensOverride = gemm ? 1 : 0;
+        var traces = new Dictionary<string, float[]>();
+        r.Vk.Trace = (name, data, rows, cols) => traces[name] = data;
+        try
+        {
+            var logits = Run(r.Vk, r.Ids, ad);
+            int calls = r.Vk.DenseGemmCallsLastForward;
+            Assert.True(gemm ? calls > 0 : calls == 0, $"gemm={gemm}: {calls} projections took the GEMM");
+            return (logits, traces);
+        }
+        finally { r.Vk.Trace = null; r.Vk.DenseGemmMinTokensOverride = null; }
+    }
+
+    /// <summary>
+    /// An adapter on every site (dense, expert, embedding, head) gives the same result with the dense projections on the coopmat GEMM as on the GEMV: the
+    /// adapter's delta is applied after the base projection on both paths, and with relu^2 / residual sites the GEMM path's epilogue pass must run in the
+    /// same place relative to it. Shipped formats; 64 tokens; Q8_0 dense. Substitution: the GEMM path WITHOUT the adapter must miss by far more than the gate.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DenseGemm_UnderAdapter_MatchesGemv(bool dora)
+    {
+        using var r = Open(NemoChonkVkActivation.F16, Gq8Path, 64);
+        var ad = Adapter(r, dora ? "dg-dora" : "dg", AllSites(r.Config), dora);
+        var gemv = RunDense(r, ad, gemm: false);
+        var gemm = RunDense(r, ad, gemm: true);
+        var bare = RunDense(r, null, gemm: true);
+        var c = NemoChonkVulkanTests.Compare(gemv.Logits, gemm.Logits, r.Ids.Length, r.Vocab);
+        _out.WriteLine($"dora={dora}: logits GEMM vs GEMV max KL {c.MaxKl:E3} mean {c.MeanKl:E3} flips {c.Top1Flips}");
+        foreach (var s in DenseGemmSites)
+        {
+            double e = RelRms(gemm.Traces[s], gemv.Traces[s]), sub = RelRms(bare.Traces[s], gemv.Traces[s]);
+            _out.WriteLine($"  {s}: rel RMS {e:E3} (no-adapter substitution {sub:E3})");
+            Assert.True(e < DenseGemmSiteGate, $"{s}: rel RMS {e:E3}");
+            Assert.True(sub > 10 * DenseGemmSiteGate, $"{s}: substitution too weak ({sub:E3})");
+        }
+        Assert.True(c.MeanKl < DenseGemmLogitsMeanGate, $"logits mean KL {c.MeanKl:E3}");
+    }
 }

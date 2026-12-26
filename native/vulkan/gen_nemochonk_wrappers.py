@@ -43,6 +43,8 @@ UNITS = [
     ("nemochonk_moe_up_preact_q8_0", "olala_moe_up.glsl", ["WT_Q8_0", "MOE_UP_PREACT"]),
     ("nemochonk_moe_down_rows_mxfp4", "olala_moe_down.glsl", ["WT_MXFP4", "NC_DOWN_ROWS"]),
     ("nemochonk_moe_down_rows_q8_0", "olala_moe_down.glsl", ["WT_Q8_0", "NC_DOWN_ROWS"]),
+    # dense-prefill GEMM path epilogue (#2505)
+    ("nemochonk_act", "nemochonk_act.glsl", []),
 ]
 
 for stem, body, defines in UNITS:
