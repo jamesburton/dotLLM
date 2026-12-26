@@ -133,6 +133,94 @@ public sealed class MellumRealModelTests
         }
     }
 
+    /// <summary>One scored position: KL(oracle || ours), both engines' top-1 ids and top-1 to top-2 margins (nats).</summary>
+    private readonly record struct PosStat(int Pos, double Kl, int OursTop, int OraTop, double OursMargin, double OraMargin);
+
+    private static (int Top, double Margin) Top2(ReadOnlySpan<float> row)
+    {
+        int b = 0; for (int i = 1; i < row.Length; i++) if (row[i] > row[b]) b = i;
+        float s = float.NegativeInfinity; for (int i = 0; i < row.Length; i++) if (i != b && row[i] > s) s = row[i];
+        return (b, row[b] - s);
+    }
+
+    /// <summary>Per-position KL and top-2 margins for one chunk (whole-window cacheless forward, exactly like <c>Score</c>).</summary>
+    private static unsafe List<PosStat> PerPosition(DotLLM.Core.Models.IModel model, Inkling2RealModelTests.KlRef r, int chunk)
+    {
+        int first = r.NCtx / 2, nScored = r.NCtx - 1 - first, V = model.Config.VocabSize;
+        int nv = 2 * ((r.NVocab + 1) / 2) + 4; long rowBytes = (long)nv * 2;
+        var buf = new byte[rowBytes]; var lp = new float[r.NVocab];
+        int[] ids = NemoChonkTinyOracleTests.ChunkIds(r, chunk, NoBos);
+        model.ResetSequenceState();
+        using var f = File.OpenRead(r.Path);
+        f.Seek(r.RowsOffset + (long)chunk * nScored * rowBytes, SeekOrigin.Begin);
+        using var t = model.Forward(ids, Enumerable.Range(0, ids.Length).ToArray(), -1, null, lastTokenLogitsOnly: false);
+        var res = new List<PosStat>(nScored);
+        for (int p = first; p < first + nScored; p++)
+        {
+            f.ReadExactly(buf);
+            float scale = BitConverter.ToSingle(buf, 0), min = BitConverter.ToSingle(buf, 4);
+            for (int v = 0; v < r.NVocab; v++) lp[v] = scale * BitConverter.ToUInt16(buf, 8 + 2 * v) + min;
+            var ours = new ReadOnlySpan<float>((float*)t.DataPointer + (long)p * V, V);
+            var (kl, _) = Inkling2RealModelTests.Kl(lp, ours);
+            var (ot, om) = Top2(ours); var (at, am) = Top2(lp);
+            res.Add(new PosStat(p, kl, ot, at, om, am));
+        }
+        return res;
+    }
+
+    /// <summary>
+    /// #2504 diagnostic: is the long_wiki greedy flip noise or a long-context bug? Scores llama.cpp's own logits over prompt + its sampled continuation
+    /// (<c>q6k-longwiki.kld</c>, one chunk = the whole 1635 tokens) and compares the KL and top-2 margins at the flip steps with the ctx-2048 per-position distribution.
+    /// </summary>
+    [SkippableFact]
+    public void Q6K_LongWikiFlips_AreWithinTheKlNoiseFloor()
+    {
+        var fx = Q6K;
+        Skip.IfNot(fx.Found, fx.SkipMessage("Mellum2.1-12B-A2.5B-Thinking-Q6_K.gguf (10.9 GB)"));
+        string lw = Need("q6k-longwiki.kld"), c2048 = Need("q6k-wiki-c2048.kld"), greedy = Need("greedy.json");
+        var (file, model) = OpenModel(fx);
+        using (file) using (model)
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(greedy));
+            var e = doc.RootElement.GetProperty("long_wiki");
+            int[] promptIds = e.GetProperty("prompt_ids").EnumerateArray().Select(x => x.GetInt32()).ToArray();
+            int[] gen = e.GetProperty("generated_ids").EnumerateArray().Select(x => x.GetInt32()).ToArray();
+            var r = Inkling2RealModelTests.LoadKlRefAt(lw);
+            int[] chunk = NemoChonkTinyOracleTests.ChunkIds(r, 0, NoBos);
+            int[] want = promptIds.Concat(gen).ToArray();
+            Assert.True(chunk.Take(want.Length).SequenceEqual(want), "the oracle chunk is not prompt_ids + generated_ids (re-tokenisation differs)");
+            // The oracle chunk is exactly the prompt + continuation; score it whole.
+            var stats = PerPosition(model, r, 0);
+            int off = promptIds.Length - 1;   // position that predicts generated token 0
+            Log($"long_wiki oracle: n_ctx {r.NCtx}, scored positions {stats[0].Pos}..{stats[^1].Pos}; continuation steps 0..{gen.Length - 1} at positions {off}..{off + gen.Length - 1}");
+            var cont = stats.Where(s => s.Pos >= off && s.Pos < off + gen.Length).ToList();
+            Log($"long_wiki continuation: mean KL {cont.Average(s => s.Kl):E3}, max {cont.Max(s => s.Kl):E3}; whole scored window mean {stats.Average(s => s.Kl):E3}, p95 {Pct(stats.Select(s => s.Kl), .95):E3}, max {stats.Max(s => s.Kl):E3}");
+            foreach (var s in cont)
+            {
+                int step = s.Pos - off;
+                bool flip = s.OursTop != gen[step];
+                if (flip || step is 15 or 42 or 43 || s.Kl > 0.05)
+                    Log($"  step {step} pos {s.Pos}: KL {s.Kl:E3}; ours top {s.OursTop} margin {s.OursMargin:F3}; llama.cpp top {s.OraTop} (sampled {gen[step]}) margin {s.OraMargin:F3}{(flip ? "  FLIP" : "")}");
+            }
+            // The ctx-2048 per-position distribution (positions 1024..2046 of 3 chunks).
+            var all = new List<double>();
+            var r2 = Inkling2RealModelTests.LoadKlRefAt(c2048);
+            for (int c = 0; c < Math.Min(3, r2.NChunk); c++)
+            {
+                var ps = PerPosition(model, r2, c);
+                all.AddRange(ps.Select(s => s.Kl));
+                Log($"c2048 chunk {c}: mean KL {ps.Average(s => s.Kl):E3}, max {ps.Max(s => s.Kl):E3}");
+            }
+            Log($"c2048 per-position KL (n={all.Count}): p50 {Pct(all, .5):E3}, p95 {Pct(all, .95):E3}, p99 {Pct(all, .99):E3}, max {all.Max():E3}");
+        }
+    }
+
+    private static double Pct(IEnumerable<double> xs, double q)
+    {
+        var a = xs.OrderBy(x => x).ToArray();
+        return a[Math.Min(a.Length - 1, (int)(q * a.Length))];
+    }
+
     [SkippableFact]
     public void Q4KM_MatchesLlamaCppCpu_Kl()
     {
