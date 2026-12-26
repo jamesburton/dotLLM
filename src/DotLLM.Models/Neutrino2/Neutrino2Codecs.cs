@@ -278,9 +278,9 @@ public static class Neutrino2Codecs
     /// (tail-biting, so the first steps wrap to the end of the block).
     /// </summary>
     /// <remarks>
-    /// The state-to-codeword map <c>h</c> is not published; <see cref="Neutrino2TrellisHash"/> holds a black-box fit of it (see
-    /// <c>docs/NEUTRINO2_FORMAT.md</c>, "The trellis hash"). This method covers the verified part: bit order, window position and
-    /// tail-biting.
+    /// The state-to-code map <c>h</c> is not published; <see cref="Neutrino2TrellisHash"/> holds the table measured from Fermion's
+    /// runtime by data-only probes (see <c>docs/NEUTRINO2_FORMAT.md</c>, "The trellis hash"). This method covers bit order,
+    /// window position and tail-biting.
     /// </remarks>
     public static void TrellisStates(ReadOnlySpan<byte> block, int rate, Span<ushort> states)
     {

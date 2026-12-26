@@ -17,7 +17,7 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
   disassembled or string-searched.**
 - **Is `fermion/_neutrino2/` the Apache-2.0 "Neutrino runtime"?** It was assessed (2026-12-25, per James's ruling) from the
   wheel metadata, the NOTICE, the bundled licence files and the package layout only. The answer is **ambiguous**, so
-  its compiled code is treated as proprietary and only the black-box fit is used. The reasons:
+  its compiled code is treated as proprietary and only black-box methods are used (the fit, then the data-only runtime probes below). The reasons:
   - The wheel's `License-Expression` is `Apache-2.0 AND LicenseRef-Fermion-Community-1.1`, so the package is not
     Apache-2.0 throughout.
   - The NOTICE lists the native binaries Apache-2.0 covers (`fermion/bin`, the Phonon speech engines). It does **not**
@@ -40,6 +40,20 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
     falls outside the no-training clause.
   - **Limit:** runtime outputs and activations are used only to refine the Neutrino-2 decoder. They must never be used
     to train, tune or distil any other model, and must not be published as datasets.
+- **Crafted-payload probes are allowed (James's ruling, 2026-12-26).** Data-only edits to local copies of the server weights
+  may be run through the runtime as a black box. The rules:
+  - Copies stay under the git-ignored `.docs/n2oracle/` on the test box, are never published or committed, and are deleted
+    after use.
+  - No binary may ever be touched.
+  - Outputs are used only for this model.
+- **`src/DotLLM.Models/Neutrino2/Data/neutrino2-trellis-code.bin` is a measured Derivative of the Materials** under the
+  ruling of 2026-12-25 (refit) and the ruling of 2026-12-26 (probes):
+  - It was recovered from the runtime's logits on data-edited copies of Fermion's own weights.
+  - **Nothing in it came from Fermion's proprietary binaries**: none was decompiled, disassembled, string-searched or patched.
+  - The probes used **data edits only**: expert alphas, attention `o`/`v` scales and EoRA zeroed, crafted embed tail rows,
+    and SHA-256s recomputed. Details are under "The trellis hash: measured from the runtime".
+  - The table it replaces, `neutrino2-trellis-hash.bin`, was a black-box fit against the public Inkling-2-Mini reference
+    weights (ruling 1). It is no longer in the tree.
 - Every codec below was identified from three sources:
   1. the container metadata (names, shapes, byte counts);
   2. exact cross-checks between the two containers, which store the same weights in different layouts;
@@ -472,6 +486,36 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
   the external-linear refactor passed the padded GGUF `Out` (201,024) as the head's row count.
   `Inkling2RealModelTests.Nvfp4_MatchesLlamaCppCpu_KlAndGreedy` passes again (KL 0.0041, top-1 97.6%).
 
+## Open lead: the runtime's attention output path
+
+Not chased in phase 1. In the first hash probe, zeroing every attention `o_proj` `sc` and `eora_A` did **not** silence
+attention in Fermion's runtime: its logits differed by 31% from a second probe that also zeroed `v_proj`. With `v` zeroed,
+the pass-through was clean (embed controls at cosine 0.9994). So the runtime's attention output does not depend on
+`o_proj.sc` the way dotLLM's decoder assumes.
+
+That fits two other results:
+- `o` was the most sensitive site in the attention bisection.
+- With the experts off, the non-expert remainder is KL 0.017; the full gate leaves about 0.011–0.013.
+
+Next probe: a data-only edit of `o_proj` alone (for example its `q` codes, or `gate_proj`), compared with our decode under
+the identical edit.
+
+## Diagnostic environment switches
+
+These are default-off and read once at load. The sweep-only knobs of the gate work (per-site attention scales, nf5 stretch,
+EoRA scale, per-rate / per-kind expert scales, vocab trellis scale, host top-k / route-norm / softcap overrides) were
+removed once the gate passed; the numbers quoted above for them come from those removed knobs.
+
+| variable | effect |
+|---|---|
+| `DOTLLM_N2_EXPERT_SCALE` | global multiplier on decoded expert weights; `0` is the matched "experts off" arm |
+| `DOTLLM_N2_HASH_BIN` | path of an alternative 65,536 × u16 trellis state→code table |
+| `DOTLLM_N2_SIDE_SRC=mac` | router and loop gates from the Mac container instead of the server q8 |
+| `DOTLLM_N2_ATTN_SITES` / `DOTLLM_N2_ATTN_LAYERS` | limit the attention swap (bisection arms) |
+| `DOTLLM_N2_EORA` | `unrotated` (default), `rotated` or `off` |
+| `DOTLLM_N2_ORACLE_DIR` | where the gate tests look for the fermion oracle files |
+| `DOTLLM_N2_GROUPS`, `DOTLLM_N2_FERMION_KLD`, `DOTLLM_N2_GREEDY_JSON`, `DOTLLM_N2_CHUNKS`, `DOTLLM_N2_SCORED`, `DOTLLM_N2_NO_NVFP4`, `DOTLLM_N2_MUTANT` | diagnostic test arms (`Neutrino2Inkling2KlTests`) |
+
 ## Tests and oracles
 
 | Test | Oracle |
@@ -479,10 +523,11 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
 | `Neutrino2WeightsTests` | synthetic Mac and server containers (offsets, kinds, SHA-256, header hash, `total_bytes`) |
 | `Neutrino2CodecTests` | dense Kronecker matrix for r51; independent tile packers for the nf layouts; a shift register for trellis states; hand values for q8_g64 and the codebook expansion |
 | `Neutrino2RealFileTests` | real files: r51+nf against the pre-QAD reference (cosine ≥ 0.98 and LS scale 0.97–1.02 on L00 q and o, with a Qᵀ substitution arm that must fall below 0.5); server SHA-256; Mac tiled nf equals server row-major nf (4- and 5-bit); expanded LUT equals `cb128k`; q8_g64 against Mac f16; `Neutrino2Q8Linear` in-place GEMM vs a scalar decode-then-matmul (router, message-gate down and forget). Resolved via `TestFixtureResolver` (`DOTLLM_NEUTRINO2_MAC` / `DOTLLM_NEUTRINO2_SERVER`); skipped when absent |
-| `Neutrino2TrellisDecodeTests` | in-register codeword vs the expanded codebook (all 16,384); `DotTrellisBlock` vs decode; committed-table SHA-256 pin, range and surjectivity; `TrellisCodebookNorm` gives a unit-RMS codebook (real-file pins 0.8648 / 0.8857 in `Neutrino2TrellisRealFileTests`) |
+| `Neutrino2TrellisDecodeTests` | Mac `cb128k` entry vs the expanded codebook (all 16,384); the 16-bit code decoder (row, rotation, four sign bits) against hand values; `DotTrellisBlock` vs decode; measured-table SHA-256 pin and bijection; `TrellisCodebookNorm` gives a unit-RMS codebook (real-file pins 0.8648 / 0.8857 in `Neutrino2TrellisRealFileTests`) |
 | `Neutrino2VocabCodecTests` | inverse r51 undoes r51 (with a forward-vs-inverse arm); 3-bit server nf is an LSB-first stream |
 | `Neutrino2VocabRealFileTests` | embed tiers (cosine ≥ 0.99 / 0.98 / 0.92 / 0.9999) and head tiers (logit cosine ≥ 0.99 / 0.97 / 0.85 / 0.99) vs the Q8_0 reference |
 | `Neutrino2RealFileTests.ExpertWiring_AppliesCodebookNormAndAlpha` | production `Neutrino2Experts` GEMM vs an independent decode at `alpha · 32/rms(lut)` (catches the norm or alpha being dropped in the wiring) |
-| `Neutrino2Inkling2KlTests` | diagnostic KL + PPL arms (`DOTLLM_N2_GROUPS`, sweep knobs in `Neutrino2Diag`) against the fermion and llama.cpp oracles, and greedy agreement against `fermion-greedy.json` (`DOTLLM_N2_GREEDY_JSON`); reports, does not gate yet |
+| `Neutrino2FermionGateTests` | **gate**: full decode vs the fermion runtime. Mean KL ≤ 0.0389 on `fermion-passage-c256.kld` and on `fermion-heldout-wiki-c256.kld`, and teacher-forced greedy agreeing at every position where the runtime's margin is ≥ 1 (`fermion-greedy.json`). Oracles live in `$DOTLLM_N2_ORACLE_DIR` or `~/.dotllm/test-cache/token-oracles/neutrino2/`; skipped when the model, containers or oracle are absent. Heavy, about 12 min per set |
+| `Neutrino2Inkling2KlTests` | diagnostic per-group KL + PPL arms (`DOTLLM_N2_GROUPS`) against `DOTLLM_N2_FERMION_KLD` and the llama.cpp oracle, and a greedy report (`DOTLLM_N2_GREEDY_JSON`); reports only |
 | `Neutrino2SideMapRealFileTests` | side tensors vs GGUF F32 after the layout changes (static conv reversal, rel-bias transpose), with transpose-only and untransposed substitution arms |
-| `Neutrino2TrellisRealFileTests` | held-out layers 5 and 11, addressed through production `ExpertTrellis`: decoded experts vs rotated NVFP4 reference (cosine ≥ 0.74/0.76 at r4, ≥ 0.88 at r7); a perturbed table (`h ^ 1`) must lose ≥ 0.25 cosine; per-row `alpha` must correlate ≥ 0.75 with the reference row scale |
+| `Neutrino2TrellisRealFileTests` | held-out layers 5 and 11, addressed through production `ExpertTrellis`: decoded experts vs rotated NVFP4 reference (cosine ≥ 0.77/0.79 at r4, ≥ 0.915 at r7, measured table); a perturbed table (`h ^ 1`) must lose ≥ 0.25 cosine; per-row `alpha` must correlate ≥ 0.75 with the reference row scale |
