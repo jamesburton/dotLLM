@@ -78,7 +78,7 @@ public sealed class NemoChonkTinyOracleTests
     /// Streams the KL score: each sub-chunk's logits are scored as they are produced and the oracle rows are read one at a time, so a 4096-token chunk
     /// over a 262,144-token vocabulary never materialises 4 GiB of logits or log-probs. Sub-chunks wholly before the scored half skip the LM head.
     /// </summary>
-    internal static unsafe (double Mean, double Max, double Top1) Score(DotLLM.Core.Models.IModel model, Inkling2RealModelTests.KlRef r, int sub, int bos = 1)
+    internal static unsafe (double Mean, double Max, double Top1) Score(DotLLM.Core.Models.IModel model, Inkling2RealModelTests.KlRef r, int sub, int bos = 1, Action<int, double, double, double>? perChunk = null)
     {
         int first = r.NCtx / 2, nScored = r.NCtx - 1 - first, V = model.Config.VocabSize;
         Assert.Equal(r.NVocab, V);
@@ -90,6 +90,7 @@ public sealed class NemoChonkTinyOracleTests
         double sum = 0, max = 0; int top = 0, n = 0;
         for (int chunk = 0; chunk < r.NChunk; chunk++)
         {
+            double cSum = 0, cMax = 0; int cTop = 0, cN = 0;
             int[] ids = ChunkIds(r, chunk, bos);
             model.ResetSequenceState();
             f.Seek(r.RowsOffset + (long)chunk * nScored * rowBytes, SeekOrigin.Begin);
@@ -108,8 +109,10 @@ public sealed class NemoChonkTinyOracleTests
                     for (int v = 0; v < r.NVocab; v++) lp[v] = scale * BitConverter.ToUInt16(buf, 8 + 2 * v) + min;
                     var (kl, same) = Inkling2RealModelTests.Kl(lp, new ReadOnlySpan<float>((float*)part.DataPointer + (long)i * V, V));
                     sum += kl; max = Math.Max(max, kl); if (same) top++; n++;
+                    cSum += kl; cMax = Math.Max(cMax, kl); if (same) cTop++; cN++;
                 }
             }
+            perChunk?.Invoke(chunk, cSum / cN, cMax, (double)cTop / cN);
         }
         return (sum / n, max, (double)top / n);
     }

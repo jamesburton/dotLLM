@@ -54,62 +54,83 @@ public sealed class MellumRealModelTests
         return p;
     }
 
+    private static (GgufFile File, DotLLM.Core.Models.IModel Model) OpenModel(FixtureLocation fx)
+    {
+        var file = GgufFile.Open(fx.Path!);
+        var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
+        Assert.Equal(Architecture.Mellum, cfg.Architecture);
+        return (file, ModelLoader.CreateCpuModelFromGguf(file, cfg, ThreadingConfig.Auto));
+    }
+
     [SkippableFact]
-    public void Q6K_MatchesLlamaCppCpu_KlAndGreedy()
+    public void Q6K_MatchesLlamaCppCpu_Kl()
     {
         var fx = Q6K;
         Skip.IfNot(fx.Found, fx.SkipMessage("Mellum2.1-12B-A2.5B-Thinking-Q6_K.gguf (10.9 GB)"));
-        string c512 = Need("q6k-wiki-c512.kld"), c2048 = Need("q6k-wiki-c2048.kld"), greedy = Need("greedy.json");
-
+        string c512 = Need("q6k-wiki-c512.kld"), c2048 = Need("q6k-wiki-c2048.kld");
         var proc = Process.GetCurrentProcess();
         proc.Refresh();
         long privBefore = proc.PrivateMemorySize64;
         var sw = Stopwatch.StartNew();
-        using var file = GgufFile.Open(fx.Path!);
-        var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
-        Assert.Equal(Architecture.Mellum, cfg.Architecture);
-        using var model = ModelLoader.CreateCpuModelFromGguf(file, cfg, ThreadingConfig.Auto);
-        proc.Refresh();
-        _output.WriteLine($"load {sw.Elapsed.TotalSeconds:F1} s; private bytes +{(proc.PrivateMemorySize64 - privBefore) / (1 << 20)} MiB");
-
-        var failures = new List<string>();
-        // TransformerModel is cacheless here (kvCache = null): one whole-window forward per chunk (sub = n_ctx), exactly the exact-K/V arm of `dotllm perplexity`.
-        // A prefix of the oracle's chunks is scored (the file holds more): 8 x 512 tokens, and 3 x 2048 (positions 1024..2046 of each chunk are the ones past the window).
-        foreach (var (path, chunks) in new[] { (c512, 8), (c2048, 3) })
+        var (file, model) = OpenModel(fx);
+        using (file) using (model)
         {
-            var r0 = Inkling2RealModelTests.LoadKlRefAt(path);
-            var r = r0 with { NChunk = Math.Min(chunks, r0.NChunk) };
-            sw.Restart();
-            var (mean, max, top1) = NemoChonkTinyOracleTests.Score(model, r, r.NCtx, NoBos);
-            Log($"{Path.GetFileName(path)}: n_ctx {r.NCtx} x {r.NChunk} chunks: mean KL {mean:E3}, max {max:E3}, top-1 {top1:P2} ({sw.Elapsed.TotalSeconds:F0} s)");
-            if (!(mean <= KlGate)) failures.Add($"{Path.GetFileName(path)} mean KL {mean:E3} > {KlGate}");
+            proc.Refresh();
+            Log($"load {sw.Elapsed.TotalSeconds:F1} s; private bytes +{(proc.PrivateMemorySize64 - privBefore) / (1 << 20)} MiB");
+            var failures = new List<string>();
+            // TransformerModel is cacheless here (kvCache = null): one whole-window forward per chunk (sub = n_ctx), exactly the exact-K/V arm of `dotllm perplexity`.
+            // A prefix of the oracle's chunks is scored: 8 x 512 tokens, and 3 x 2048 (positions 1024..2046 of each chunk are the ones past the window).
+            foreach (var (path, chunks) in new[] { (c512, 8), (c2048, 3) })
+            {
+                var r0 = Inkling2RealModelTests.LoadKlRefAt(path);
+                var r = r0 with { NChunk = Math.Min(chunks, r0.NChunk) };
+                sw.Restart();
+                string name = Path.GetFileName(path);
+                var (mean, max, top1) = NemoChonkTinyOracleTests.Score(model, r, r.NCtx, NoBos,
+                    (c, m, mx, t) => Log($"{name} chunk {c}: mean KL {m:E3}, max {mx:E3}, top-1 {t:P2}"));
+                Log($"{name}: n_ctx {r.NCtx} x {r.NChunk} chunks: mean KL {mean:E3}, max {max:E3}, top-1 {top1:P2} ({sw.Elapsed.TotalSeconds:F0} s)");
+                if (!(mean <= KlGate)) failures.Add($"{name} mean KL {mean:E3} > {KlGate}");
+            }
+            Assert.True(failures.Count == 0, string.Join("; ", failures));
         }
+    }
 
-        var tok = GgufBpeTokenizerFactory.Load(file.Metadata);
-        using var doc = JsonDocument.Parse(File.ReadAllText(greedy));
-        foreach (var p in doc.RootElement.EnumerateObject())
+    /// <summary>
+    /// Greedy decoding vs llama.cpp's own sampled ids (<c>generated_ids</c> in greedy.json, read back from its session file). Identical ids pass. A free-running
+    /// flip passes only as a near-tie: teacher-forced on llama.cpp's ids, at most one step may disagree and only within <see cref="NemoChonkTinyOracleTests.NearTieNats"/>.
+    /// </summary>
+    [SkippableFact]
+    public void Q6K_GreedyIds_MatchLlamaCppCpu_OrAreNearTies()
+    {
+        var fx = Q6K;
+        Skip.IfNot(fx.Found, fx.SkipMessage("Mellum2.1-12B-A2.5B-Thinking-Q6_K.gguf (10.9 GB)"));
+        string greedy = Need("greedy.json");
+        var (file, model) = OpenModel(fx);
+        using (file) using (model)
         {
-            string prompt = p.Value.GetProperty("prompt").GetString()!;
-            int[] promptIds = p.Value.GetProperty("prompt_ids").EnumerateArray().Select(e => e.GetInt32()).ToArray();
-            string oracleText = Normalise(p.Value.GetProperty("text").GetString()!);
-            int[] ours = tok.Encode(prompt);   // add_bos_token = false: exactly llama.cpp's ids, no BOS
-            if (!ours.AsSpan().SequenceEqual(promptIds)) { failures.Add($"greedy/{p.Name}: our prompt ids differ from llama.cpp's (ours {ours.Length}, llama.cpp {promptIds.Length})"); continue; }
-            int n = p.Value.GetProperty("n_predict").GetInt32();
-            int[] gen = GreedyIds(model, promptIds, n, model.Config.VocabSize, stop: [0, 28]);
-            string text = Normalise(tok.Decode(gen));
-            bool same = text == oracleText;
-            Log($"greedy/{p.Name}: prompt {promptIds.Length} tokens, {gen.Length} generated, text identical: {same}");
-            if (same) continue;
-            _output.WriteLine($"  want: {JsonSerializer.Serialize(oracleText)}\n  got:  {JsonSerializer.Serialize(text)}");
-            // Teacher-forced on llama.cpp's own continuation (re-tokenised: it is plain BPE text): a free-running flip must be a logit near-tie.
-            int[] oracleIds = tok.EncodeRaw(p.Value.GetProperty("text").GetString()!);
-            var el = JsonSerializer.SerializeToElement(new { prompt_ids = promptIds, ids = oracleIds });
-            var tf = NemoChonkTinyOracleTests.TeacherForced(model, el);
-            foreach (var m in tf) _output.WriteLine($"  teacher-forced step {m.Step}: ours {m.Ours} vs oracle {m.Oracle}, gap {m.Gap:F3} nats");
-            string? why = tf.Count == 0 ? "no teacher-forced mismatch explains it (text differs but logits agree: tokenizer round trip?)" : NemoChonkTinyOracleTests.NearTieViolation(tf);
-            if (why is not null) failures.Add($"greedy/{p.Name} diverges, not a near-tie: {why}");
+            var failures = new List<string>();
+            using var doc = JsonDocument.Parse(File.ReadAllText(greedy));
+            var tok = GgufBpeTokenizerFactory.Load(file.Metadata);
+            foreach (var p in doc.RootElement.EnumerateObject())
+            {
+                string prompt = p.Value.GetProperty("prompt").GetString()!;
+                int[] promptIds = p.Value.GetProperty("prompt_ids").EnumerateArray().Select(e => e.GetInt32()).ToArray();
+                int[] want = p.Value.GetProperty("generated_ids").EnumerateArray().Select(e => e.GetInt32()).ToArray();
+                if (!tok.Encode(prompt).AsSpan().SequenceEqual(promptIds)) { failures.Add($"greedy/{p.Name}: our prompt ids differ from llama.cpp's"); continue; }
+                int[] gen = GreedyIds(model, promptIds, want.Length, model.Config.VocabSize, stop: [0, 28]);
+                bool same = gen.AsSpan().SequenceEqual(want);
+                int firstDiff = 0; while (firstDiff < Math.Min(gen.Length, want.Length) && gen[firstDiff] == want[firstDiff]) firstDiff++;
+                Log($"greedy/{p.Name}: prompt {promptIds.Length} tokens, {want.Length} oracle ids, ids identical: {same}{(same ? "" : $" (first flip at step {firstDiff})")}");
+                if (same) continue;
+                var el = JsonSerializer.SerializeToElement(new { prompt_ids = promptIds, ids = want });
+                var tf = NemoChonkTinyOracleTests.TeacherForced(model, el);
+                foreach (var m in tf) Log($"  greedy/{p.Name} teacher-forced step {m.Step}: ours {m.Ours} vs oracle {m.Oracle}, gap {m.Gap:F3} nats");
+                string? why = NemoChonkTinyOracleTests.NearTieViolation(tf);
+                Log($"  greedy/{p.Name}: {(why is null ? "accepted as a near-tie" : "REJECTED: " + why)}");
+                if (why is not null) failures.Add($"greedy/{p.Name} diverges, not a near-tie: {why}");
+            }
+            Assert.True(failures.Count == 0, string.Join("; ", failures));
         }
-        Assert.True(failures.Count == 0, string.Join("; ", failures));
     }
 
     [SkippableFact]
@@ -122,7 +143,8 @@ public sealed class MellumRealModelTests
         var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
         using var model = ModelLoader.CreateCpuModelFromGguf(file, cfg, ThreadingConfig.Auto);
         var r = Inkling2RealModelTests.LoadKlRefAt(c512);
-        var (mean, max, top1) = NemoChonkTinyOracleTests.Score(model, r with { NChunk = Math.Min(8, r.NChunk) }, r.NCtx, NoBos);
+        var (mean, max, top1) = NemoChonkTinyOracleTests.Score(model, r with { NChunk = Math.Min(8, r.NChunk) }, r.NCtx, NoBos,
+            (c, m, mx, t) => Log($"q4km c512 chunk {c}: mean KL {m:E3}, max {mx:E3}, top-1 {t:P2}"));
         Log($"{Path.GetFileName(c512)}: mean KL {mean:E3}, max {max:E3}, top-1 {top1:P2}");
         Assert.True(mean <= KlGate, $"mean KL {mean:E3} > {KlGate}");
     }
