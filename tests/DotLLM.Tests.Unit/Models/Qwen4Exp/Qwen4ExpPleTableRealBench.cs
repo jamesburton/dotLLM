@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using DotLLM.Core.Configuration;
@@ -36,11 +37,11 @@ public sealed unsafe partial class Qwen4ExpPleTableRealBench(ITestOutputHelper o
 
     private sealed record Qwen4ExpPleConfigView(int Eos, int Ngram, int HeadsPerNgram, int NumHeads, long[] Mult, long[] Offs, long[] Vocab);
 
-    [Fact]
+    [SkippableFact]
     public void TableLevel_ColdAndWarm_WaitFaultsResidency()
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_BENCH_822_GGUF");
-        if (path is null) return;
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_BENCH_822_GGUF");
+        Skip.If(path is null, "set DOTLLM_BENCH_822_GGUF (or the model is over DOTLLM_TEST_MAX_MODEL_GB)");
         using var gguf = GgufFile.Open(path);
         var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
         var ple = cfg.Qwen4Exp!.Ple!;
@@ -168,11 +169,11 @@ public sealed unsafe partial class Qwen4ExpPleTableRealBench(ITestOutputHelper o
     }
 
     /// <summary>Decode-sized chunks (1 token = 16 rows): cold demand gather vs OS-hinted prefetch completion vs warm.</summary>
-    [Fact]
+    [SkippableFact]
     public void DecodeLevel_OneTokenChunks()
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_BENCH_822_GGUF");
-        if (path is null) return;
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_BENCH_822_GGUF");
+        Skip.If(path is null, "set DOTLLM_BENCH_822_GGUF (or the model is over DOTLLM_TEST_MAX_MODEL_GB)");
         using var gguf = GgufFile.Open(path);
         var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
         var ple = cfg.Qwen4Exp!.Ple!;
@@ -214,13 +215,13 @@ public sealed unsafe partial class Qwen4ExpPleTableRealBench(ITestOutputHelper o
     }
 
     /// <summary>One 512-token oracle forward on the real file with the table service off or on; writes the raw logits for a byte compare.</summary>
-    [Fact]
+    [SkippableFact]
     public void OracleArm_Logits512()
     {
         string? arm = Environment.GetEnvironmentVariable("DOTLLM_BENCH_822_ORACLE");
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_BENCH_822_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_BENCH_822_GGUF");
         string? outPath = Environment.GetEnvironmentVariable("DOTLLM_BENCH_822_OUT");
-        if (arm is null || path is null || outPath is null) return;
+        Skip.If(arm is null || path is null || outPath is null, "set DOTLLM_BENCH_822_ORACLE / _GGUF / out path (or the model is over DOTLLM_TEST_MAX_MODEL_GB)");
         var opts = arm == "on" ? new PleTableOptions { Hint = PleHintMode.OsThenTouch, CollectFaults = true } : PleTableOptions.Disabled;
         PleTableOptions.Ambient = opts;
         int threads = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_BENCH_822_THREADS"), out int th) ? th : 0;

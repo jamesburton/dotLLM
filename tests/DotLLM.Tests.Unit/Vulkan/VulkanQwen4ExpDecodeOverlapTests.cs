@@ -105,6 +105,73 @@ public sealed class VulkanQwen4ExpDecodeOverlapTests
     }
 
     /// <summary>
+    /// #2239: Q8_0 GDN alpha / beta GEMVs (the real file's <c>ssm_beta_alpha</c>) read the Q8_1 row the qkv / gate GEMVs quantised instead of
+    /// re-quantising it each. Same bytes, same kernels: logits must be bit-identical at 1 row (decode) and 3 / 8 rows (MTP verify).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(8)]
+    public void SharedGdnAlphaBetaQuantize_IsBitIdenticalToPerGemvQuantize(int rows)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        const int T = 24;
+        var ids = VulkanQwen4ExpParityTests.Ids(T, 128, seed: 61);
+        var quant = Q4eQuant.RealMixQ51 with { GdnAlphaBeta = DotLLM.Core.Configuration.QuantizationType.Q8_0 };
+        using var rig = new Q4eRig(Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Real512x640, quant), spvDir);
+        bool prior = VulkanQwen3MoeHybridTransformerModel.GdnAlphaBetaShareQuant;
+        try
+        {
+            VulkanQwen3MoeHybridTransformerModel.GdnAlphaBetaShareQuant = true;
+            long s0 = rig.Vk.GdnAlphaBetaSharedQuantReads;
+            var shared = Chunked(rig, ids, rows);
+            long s = rig.Vk.GdnAlphaBetaSharedQuantReads - s0;
+            _out.WriteLine($"rows {rows}: shared alpha/beta quantize reads {s}");
+            Assert.True(s > 0, "the shared alpha/beta quantize never ran");
+
+            VulkanQwen3MoeHybridTransformerModel.GdnAlphaBetaShareQuant = false;
+            long s1 = rig.Vk.GdnAlphaBetaSharedQuantReads;
+            var separate = Chunked(rig, ids, rows);
+            Assert.Equal(s1, rig.Vk.GdnAlphaBetaSharedQuantReads);   // switched off: nothing recorded
+
+            int differing = 0;
+            for (int i = 0; i < separate.Length; i++) if (BitConverter.SingleToInt32Bits(separate[i]) != BitConverter.SingleToInt32Bits(shared[i])) differing++;
+            Assert.True(differing == 0, $"{differing} of {separate.Length} logits differ between the shared and the per-GEMV alpha/beta quantize (must be bit-identical)");
+        }
+        finally { VulkanQwen3MoeHybridTransformerModel.GdnAlphaBetaShareQuant = prior; }
+    }
+
+    /// <summary>
+    /// #2239: with non-Q8_0 qkv / gate projections nothing quantises the GDN input before alpha / beta, so the shared path must not fire (it would read
+    /// the previous GEMV's stale Q8_1 row): no shared reads, logits bit-identical to the per-GEMV quantise.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void SharedGdnAlphaBetaQuantize_DoesNotFireWithoutAQ8_0QkvGateQuantize(int rows)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        const int T = 12;
+        var ids = VulkanQwen4ExpParityTests.Ids(T, 128, seed: 67);
+        var quant = Q4eQuant.RealMixQ51 with { Proj = DotLLM.Core.Configuration.QuantizationType.F32, GdnAlphaBeta = DotLLM.Core.Configuration.QuantizationType.Q8_0 };
+        using var rig = new Q4eRig(Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.Real512x640, quant), spvDir);
+        bool prior = VulkanQwen3MoeHybridTransformerModel.GdnAlphaBetaShareQuant;
+        try
+        {
+            VulkanQwen3MoeHybridTransformerModel.GdnAlphaBetaShareQuant = true;
+            long s0 = rig.Vk.GdnAlphaBetaSharedQuantReads;
+            var on = Chunked(rig, ids, rows);
+            Assert.Equal(s0, rig.Vk.GdnAlphaBetaSharedQuantReads);
+            VulkanQwen3MoeHybridTransformerModel.GdnAlphaBetaShareQuant = false;
+            var off = Chunked(rig, ids, rows);
+            int differing = 0;
+            for (int i = 0; i < off.Length; i++) if (BitConverter.SingleToInt32Bits(off[i]) != BitConverter.SingleToInt32Bits(on[i])) differing++;
+            Assert.True(differing == 0, $"{differing} of {off.Length} logits differ with the share switch on although it must not fire");
+        }
+        finally { VulkanQwen3MoeHybridTransformerModel.GdnAlphaBetaShareQuant = prior; }
+    }
+
+    /// <summary>
     /// #2239 D2: a one-row forward on a Q8_0 down / up / inject fixture records every gated-residual read on the paired F32-activation down + inject GEMV
     /// (and none at 3 rows, which keep the shared-quantize route); switched off, nothing is recorded.
     /// </summary>

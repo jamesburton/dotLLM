@@ -27,7 +27,8 @@ BODIES = {
 # not define it, so their SPIR-V is unchanged.
 VARIANTS = [
     ("moe_route_lora", "moe_route", [None], "LORA_DELTA"),             # router with the delta joined to the F32 logit before the sigmoid / top-k
-    ("moe_up_preact", "moe_up", ["q8_0", "q6_k", "bf16", "f32"], "MOE_UP_PREACT"),   # routed up without its fused ReLU^2 (an adapted layer adds the delta first)
+    ("moe_up_preact", "moe_up", ["q8_0", "q6_k", "bf16", "f32"], "MOE_UP_PREACT"),
+    ("embed_lora", "embed", ["q8_0", "bf16"], "EMB_LORA"),                            # embedding gather with the embed_tokens LoRA delta joined BEFORE the L2 normalisation (#2333)   # routed up without its fused ReLU^2 (an adapted layer adds the delta first)
 ]
 
 # TEST-ONLY F32-weight twins (#2166): the merged-weights LoRA oracle reads its adapted F32 tensors in place (OlalaVulkanOptions.AllowF32Weights).

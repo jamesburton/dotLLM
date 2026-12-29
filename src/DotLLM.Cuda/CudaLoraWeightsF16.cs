@@ -62,7 +62,7 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
     public static CudaLoraWeightsF16 Stage(ILoraAdapter adapter, Func<string, bool>? include = null)
     {
         ArgumentNullException.ThrowIfNull(adapter);
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaLoraWeightsF16));   // #2171: lora_delta_f16.cu has no per-output scale yet
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaLoraWeightsF16), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171: lora_delta_f16.cu has no per-output scale yet
         var entries = adapter.EnumerateWeights()
             ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites.");
         int rank = adapter.Rank;
@@ -93,6 +93,42 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
             throw;
         }
         return new CudaLoraWeightsF16(adapter, rank, adapter.Alpha / rank, sites) { DeviceBytes = bytes };
+    }
+
+    /// <summary>
+    /// Uploads one site's factors zero-padded to <paramref name="groupRank"/> with its scale folded into A: B <c>[groupRank, in]</c> (the site's rows, then zero rows) and A <c>[out, groupRank]</c> =
+    /// <c>siteScale * A</c> zero-extended, so the padded pair at scale 1 computes exactly <c>siteScale A B x</c>. Lets one indexed launch serve experts of one group whose ranks / scales differ.
+    /// </summary>
+    internal static (nint A, nint B) UploadPadded(in LoraLayerWeights w, int siteRank, float siteScale, int groupRank, List<nint> allocs)
+    {
+        int inDim = w.InputDim, outDim = w.OutputDim;
+        var bPad = new Half[(long)groupRank * inDim];
+        var aPad = new Half[(long)outDim * groupRank];
+        for (long i = 0; i < (long)siteRank * inDim; i++) bPad[i] = ToHalf(ReadFactor(w.BHandle, w.WeightDType, i));
+        for (int o = 0; o < outDim; o++)
+            for (int r = 0; r < siteRank; r++)
+                aPad[(long)o * groupRank + r] = ToHalf(siteScale * ReadFactor(w.AHandle, w.ResolvedAWeightDType, (long)o * siteRank + r));
+        nint bDev = UploadHalves(bPad, allocs), aDev = UploadHalves(aPad, allocs);
+        return (aDev, bDev);
+    }
+
+    private static float ReadFactor(nint host, LoraWeightDType dtype, long i) => dtype switch
+    {
+        LoraWeightDType.F32 => ((float*)host)[i],
+        LoraWeightDType.F16 => (float)((Half*)host)[i],
+        LoraWeightDType.BF16 => BitConverter.UInt32BitsToSingle((uint)((ushort*)host)[i] << 16),
+        _ => throw new NotSupportedException($"CUDA LoRA staging does not support {dtype} adapter factors (F32, F16 or BF16)."),
+    };
+
+    private static Half ToHalf(float v) => Math.Abs(v) > 65504f ? throw new ArgumentException($"LoRA factor value {v} does not fit F16.") : (Half)v;
+
+    private static nint UploadHalves(Half[] data, List<nint> allocs)
+    {
+        long bytes = (long)data.Length * sizeof(ushort);
+        CudaDriverApi.cuMemAlloc_v2(out nint dev, (nuint)bytes).ThrowOnError();
+        allocs.Add(dev);
+        fixed (Half* p = data) CudaDriverApi.cuMemcpyHtoD_v2(dev, (nint)p, (nuint)bytes).ThrowOnError();
+        return dev;
     }
 
     private static nint UploadF16(nint host, LoraWeightDType dtype, long elems, List<nint> allocs)

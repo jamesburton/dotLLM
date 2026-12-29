@@ -43,39 +43,54 @@ public sealed unsafe class DFlashDrafterTests : IDisposable
 
     // ── Fixture ─────────────────────────────────────────────────────────
 
-    private sealed class Weights
+    /// <summary>Drafter geometry (defaults = this fixture's constants); #2404 builds a Muse-sized one.</summary>
+    internal sealed record Dims
+    {
+        public int H = DFlashDrafterTests.H, Heads = DFlashDrafterTests.Heads, KvHeads = DFlashDrafterTests.KvHeads, Hd = DFlashDrafterTests.Hd,
+            Ffn = DFlashDrafterTests.Ffn, Layers = DFlashDrafterTests.Layers, Block = DFlashDrafterTests.Block, Window = DFlashDrafterTests.Window,
+            Group = DFlashDrafterTests.Group, Kernel = DFlashDrafterTests.Kernel, Rank = DFlashDrafterTests.Rank, TopK = DFlashDrafterTests.TopK,
+            Vocab = DFlashDrafterTests.Vocab, Mask = DFlashDrafterTests.Mask;
+        public int[] TargetLayers = DFlashDrafterTests.TargetLayers;
+        public float FcScale = 0.15f;
+    }
+
+    internal sealed class Weights
     {
         public readonly Dictionary<string, float[]> T = new();
         public float[] this[string n] => T[n];
     }
 
-    private static (byte[] Gguf, Weights W) BuildDrafter(uint seed, bool dflash2)
+    internal static (byte[] Gguf, Weights W) BuildDrafter(uint seed, bool dflash2, Dims? dims = null)
     {
+        dims ??= new Dims();
+        int mH = dims.H, mHeads = dims.Heads, mKvHeads = dims.KvHeads, mHd = dims.Hd, mFfn = dims.Ffn, mLayers = dims.Layers, mBlock = dims.Block, mWindow = dims.Window;
+        int mGroup = dims.Group, mKernel = dims.Kernel, mRank = dims.Rank, mTopK = dims.TopK, mVocab = dims.Vocab, mMask = dims.Mask;
+        int[] mTargetLayers = dims.TargetLayers;
         var rng = new SyntheticGemma4Gguf.Xorshift(seed);
         var w = new GgufWriter();
         var weights = new Weights();
         w.AddString("general.architecture", "dflash");
         w.AddUInt32("general.alignment", 32);
-        w.AddUInt32("dflash.embedding_length", H);
-        w.AddUInt32("dflash.block_count", Layers);
-        w.AddUInt32("dflash.attention.head_count", Heads);
-        w.AddUInt32("dflash.attention.head_count_kv", KvHeads);
-        w.AddUInt32("dflash.attention.key_length", Hd);
-        w.AddUInt32("dflash.attention.value_length", Hd);
-        w.AddUInt32("dflash.feed_forward_length", Ffn);
+        w.AddUInt32("dflash.embedding_length", (uint)mH);
+        w.AddUInt32("dflash.block_count", (uint)mLayers);
+        w.AddUInt32("dflash.attention.head_count", (uint)mHeads);
+        w.AddUInt32("dflash.attention.head_count_kv", (uint)mKvHeads);
+        w.AddUInt32("dflash.attention.key_length", (uint)mHd);
+        w.AddUInt32("dflash.attention.value_length", (uint)mHd);
+        w.AddUInt32("dflash.feed_forward_length", (uint)mFfn);
         w.AddFloat32("dflash.attention.layer_norm_rms_epsilon", 1e-6f);
         w.AddFloat32("dflash.rope.freq_base", 10000f);
         w.AddBool("dflash.attention.causal", false);
-        w.AddUInt32("dflash.block_size", Block);
-        w.AddUInt32("dflash.attention.sliding_window", Window);
-        w.AddInt32Array("dflash.target_layers", TargetLayers);
-        w.AddUInt32("tokenizer.ggml.mask_token_id", Mask);
+        w.AddUInt32("dflash.block_size", (uint)mBlock);
+        w.AddUInt32("dflash.attention.sliding_window", (uint)mWindow);
+        w.AddInt32Array("dflash.target_layers", mTargetLayers);
+        w.AddUInt32("tokenizer.ggml.mask_token_id", (uint)mMask);
         if (dflash2)
         {
-            w.AddUInt32("dflash.conv_kernel_size", Kernel);
-            w.AddUInt32("dflash.conv_group_size", Group);
-            w.AddUInt32("dflash.selector_rank", Rank);
-            w.AddUInt32("dflash.selector_top_k", TopK);
+            w.AddUInt32("dflash.conv_kernel_size", (uint)mKernel);
+            w.AddUInt32("dflash.conv_group_size", (uint)mGroup);
+            w.AddUInt32("dflash.selector_rank", (uint)mRank);
+            w.AddUInt32("dflash.selector_top_k", (uint)mTopK);
         }
 
         void Add(string name, int[] dims, float scale, bool norm = false)
@@ -90,36 +105,36 @@ public sealed unsafe class DFlashDrafterTests : IDisposable
             w.AddTensor(name, dims, 0, bytes);
         }
 
-        int convProj = 2 * Kernel * (H / Group);
-        Add("fc.weight", [TargetLayers.Length * H, H], 0.15f);
-        Add("enc.output_norm.weight", [H], 0, norm: true);
-        Add("output_norm.weight", [H], 0, norm: true);
-        for (int i = 0; i < Layers; i++)
+        int convProj = 2 * mKernel * (mH / mGroup);
+        Add("fc.weight", [mTargetLayers.Length * mH, mH], dims.FcScale);
+        Add("enc.output_norm.weight", [mH], 0, norm: true);
+        Add("output_norm.weight", [mH], 0, norm: true);
+        for (int i = 0; i < mLayers; i++)
         {
-            Add($"blk.{i}.attn_norm.weight", [H], 0, norm: true);
-            Add($"blk.{i}.ffn_norm.weight", [H], 0, norm: true);
-            Add($"blk.{i}.attn_q_norm.weight", [Hd], 0, norm: true);
-            Add($"blk.{i}.attn_k_norm.weight", [Hd], 0, norm: true);
-            Add($"blk.{i}.attn_q.weight", [H, Heads * Hd], 0.3f);
-            Add($"blk.{i}.attn_k.weight", [H, KvHeads * Hd], 0.3f);
-            Add($"blk.{i}.attn_v.weight", [H, KvHeads * Hd], 0.3f);
-            Add($"blk.{i}.attn_output.weight", [Heads * Hd, H], 0.2f);
-            Add($"blk.{i}.ffn_gate.weight", [H, Ffn], 0.3f);
-            Add($"blk.{i}.ffn_up.weight", [H, Ffn], 0.3f);
-            Add($"blk.{i}.ffn_down.weight", [Ffn, H], 0.2f);
+            Add($"blk.{i}.attn_norm.weight", [mH], 0, norm: true);
+            Add($"blk.{i}.ffn_norm.weight", [mH], 0, norm: true);
+            Add($"blk.{i}.attn_q_norm.weight", [mHd], 0, norm: true);
+            Add($"blk.{i}.attn_k_norm.weight", [mHd], 0, norm: true);
+            Add($"blk.{i}.attn_q.weight", [mH, mHeads * mHd], 0.3f);
+            Add($"blk.{i}.attn_k.weight", [mH, mKvHeads * mHd], 0.3f);
+            Add($"blk.{i}.attn_v.weight", [mH, mKvHeads * mHd], 0.3f);
+            Add($"blk.{i}.attn_output.weight", [mHeads * mHd, mH], 0.2f);
+            Add($"blk.{i}.ffn_gate.weight", [mH, mFfn], 0.3f);
+            Add($"blk.{i}.ffn_up.weight", [mH, mFfn], 0.3f);
+            Add($"blk.{i}.ffn_down.weight", [mFfn, mH], 0.2f);
             if (dflash2)
             {
-                Add($"blk.{i}.attn_conv_base", [H, Kernel, 2], 0.5f);
-                Add($"blk.{i}.attn_conv_proj.weight", [H, convProj], 0.2f);
-                Add($"blk.{i}.ffn_conv_base", [H, Kernel, 2], 0.5f);
-                Add($"blk.{i}.ffn_conv_proj.weight", [H, convProj], 0.2f);
+                Add($"blk.{i}.attn_conv_base", [mH, mKernel, 2], 0.5f);
+                Add($"blk.{i}.attn_conv_proj.weight", [mH, convProj], 0.2f);
+                Add($"blk.{i}.ffn_conv_base", [mH, mKernel, 2], 0.5f);
+                Add($"blk.{i}.ffn_conv_proj.weight", [mH, convProj], 0.2f);
             }
         }
         if (dflash2)
         {
-            Add("selector_hidden.weight", [H, Rank], 0.4f);
-            Add("selector_predecessor.weight", [Rank, Vocab], 0.8f);
-            Add("selector_successor.weight", [Rank, Vocab], 0.8f);
+            Add("selector_hidden.weight", [mH, mRank], 0.4f);
+            Add("selector_predecessor.weight", [mRank, mVocab], 0.8f);
+            Add("selector_successor.weight", [mRank, mVocab], 0.8f);
         }
         return (w.Build(), weights);
     }

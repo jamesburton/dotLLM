@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using DotLLM.Core.Configuration;
@@ -32,7 +33,7 @@ public sealed class CudaQwen3HybridDensePerRowKvqVerifyBench
     [InlineData(32768)]
     public void VerifyLatency_PerRowVsScratch(int depth)
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_BONSAI2_MTP_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_BONSAI2_MTP_GGUF");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), "set DOTLLM_BONSAI2_MTP_GGUF");
         string? ptxDir = PtxDir();
         Skip.If(ptxDir is null, "No CUDA GPU or PTX");

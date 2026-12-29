@@ -265,11 +265,15 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
 
     /// <summary>Maximum sequences that may be active at once — <see cref="ContinuousBatchSchedulerOptions.MaxActiveSequences"/>,
     /// further clamped by <see cref="ContinuousBatchSchedulerOptions.MaxRecurrentSequences"/> for a
-    /// threaded-state recurrent model (bounds aggregate per-seq recurrent-state memory).</summary>
+    /// threaded-state recurrent model (bounds aggregate per-seq recurrent-state memory). A recurrent model WITHOUT threadable state
+    /// (<see cref="IModel.RequiresPerSequenceState"/> but not <see cref="IModel.SupportsThreadedSequenceState"/>, e.g. the CPU nemochonk and
+    /// Olala hosts) keeps one model-owned state, so a second active sequence's prefill would overwrite the first's: clamp to one.</summary>
     private int EffectiveMaxActive =>
-        _supportsThreadedState && _options.MaxRecurrentSequences > 0
-            ? Math.Min(_options.MaxActiveSequences, _options.MaxRecurrentSequences)
-            : _options.MaxActiveSequences;
+        !_supportsThreadedState && _model.RequiresPerSequenceState
+            ? 1
+            : _supportsThreadedState && _options.MaxRecurrentSequences > 0
+                ? Math.Min(_options.MaxActiveSequences, _options.MaxRecurrentSequences)
+                : _options.MaxActiveSequences;
 
     /// <summary>Cumulative prompt tokens served from the prefix cache (no prefill needed).</summary>
     public long CachedPromptTokens => Interlocked.Read(ref _cachedPromptTokens);
@@ -1337,7 +1341,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
 
         // Live progress for this step's prefill (#1288), tagged with the first submitter; null (free) when logging is off.
         // A prompt prefills in one step here, so the pulse mostly shows elapsed time until the forward returns.
-        using var pulse = count > 0 ? RequestTimingLog.BeginPrefill(totalTokens, _prefillReady[0].Seq.LogContext) : null;
+        using var pulse = count > 0 ? RequestTimingLog.BeginPrefill(totalTokens, _prefillReady[0].Seq.LogContext, singlePass: count == 1) : null;
 
         _prefillBatch.Clear();
         int off = 0;

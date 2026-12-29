@@ -178,6 +178,43 @@ public sealed class VulkanMoeIndexedMatmulKQuantMmvqKernelTests
     public void Q5_KMultiRow_RealShapes(int nr, int n, int numExperts, int m, int k, int xDiv)
         => MultiRowParity(MoeGroupedKQuant.Q5_K, nr, n, numExperts, m, k, xDiv);
 
+    /// <summary>
+    /// #2239 D3: the vectorised-read multi-row Q5_K shader (<c>moe_indexed_matmul_q5_k_mmvq_mr_v.comp</c>) is BIT-identical to the scalar-read one (same integer
+    /// dots, same float expressions), at the real decode shapes (class C gate/up with the xDiv broadcast; the down with per-row inputs), NR 2 and 4, and over
+    /// several super-blocks with nonzero high bits and all eight scale/min pairs (random weights exercise every j).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(2, 8, 16, 512, 2048, 8)]    // class C gate/up at decode (xDiv = topK)
+    [InlineData(2, 8, 16, 2048, 512, 1)]    // down at decode
+    [InlineData(4, 24, 16, 512, 2048, 8)]
+    [InlineData(2, 7, 5, 12, 768, 1)]
+    public void Q5_KMultiRow_VectorisedReads_AreBitIdenticalToScalarReads(int nr, int n, int numExperts, int m, int k, int xDiv)
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        using var device = VulkanDevice.Create();
+        Skip.IfNot(device.HasIntegerDotProduct, "integer-dot-product unavailable.");
+        using var quant = QuantizeQ8_1RowsKernel.TryCreate(device, spvDir) ?? throw new Xunit.Sdk.XunitException("quantize_q8_1_rows.spv missing.");
+        using var scalar = MoeIndexedMatmulKQuantMmvqKernel.TryCreate(device, spvDir, MoeGroupedKQuant.Q5_K, rowsPerGroup: nr)
+            ?? throw new Xunit.Sdk.XunitException("moe_indexed_matmul_q5_k_mmvq_mr.spv missing.");
+        using var vec = MoeIndexedMatmulKQuantMmvqKernel.TryCreate(device, spvDir, MoeGroupedKQuant.Q5_K, rowsPerGroup: nr, vectorized: true)
+            ?? throw new Xunit.Sdk.XunitException("moe_indexed_matmul_q5_k_mmvq_mr_v.spv missing.");
+        Assert.Equal(nr, vec.RowsPerGroup);
+
+        var rng = new Random(0x2239D3 + nr * 7 + m);
+        var experts = Enumerable.Range(0, numExperts).Select(_ => Q5KFixture.QuantizeRows(Q4KFixture.RandomFloats(rng, m * k, 0.1f), m, k)).ToArray();
+        byte[] bank = experts.SelectMany(b => b).ToArray();
+        int xRows = (n + xDiv - 1) / xDiv;
+        float[] x = Q4KFixture.RandomFloats(rng, xRows * k, 1f);
+        int[] indices = Enumerable.Range(0, n).Select(i => (i * 3 + 1) % numExperts).ToArray();
+
+        float[] viaScalar = Launch(device, quant, scalar, bank, x, indices, m, k, n, numExperts, xDiv);
+        float[] viaVec = Launch(device, quant, vec, bank, x, indices, m, k, n, numExperts, xDiv);
+        Assert.True(viaScalar.Max(MathF.Abs) > 0);
+        for (int i = 0; i < viaScalar.Length; i++)
+            Assert.True(BitConverter.SingleToInt32Bits(viaScalar[i]) == BitConverter.SingleToInt32Bits(viaVec[i]),
+                $"cell {i}: scalar {viaScalar[i]:G9} vs vectorised {viaVec[i]:G9}");
+    }
+
     private static void MultiRowParity(MoeGroupedKQuant quantType, int nr, int n, int numExperts, int m, int k, int xDiv)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);

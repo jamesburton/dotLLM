@@ -44,16 +44,21 @@ internal sealed class MoeSplitCostModel
     /// <summary>True when the split follows measurements for the whole process (<c>adaptive</c>).</summary>
     internal bool Adaptive => Mode == MoeSplitMode.Adaptive;
 
+    /// <summary>Frozen mode: prefill-sized CPU legs counted toward calibration so far (the costs freeze at <see cref="CalibrationObservations"/>). A leg whose CPU part is empty or under <see cref="CalibrationMinAssignments"/> assignments is not counted.</summary>
+    internal int CalibratedObservations => _calibrated;
+
     /// <summary>Frozen mode only: true once calibration is complete and the costs no longer move.</summary>
     internal bool Frozen => Mode == MoeSplitMode.Frozen && _calibrated >= CalibrationObservations;
 
     /// <summary>GPU/CPU expert split of CPU-expert layers, from <c>DOTLLM_CUDA_MOE_SPLIT</c>: frozen (default), adaptive or fixed.</summary>
     internal static MoeSplitMode ModeByDefault { get; set; } = Parse(Environment.GetEnvironmentVariable("DOTLLM_CUDA_MOE_SPLIT"));
 
-    /// <summary>Parses the env value (null / unknown = frozen).</summary>
+    /// <summary>Parses the env value (null / unknown = frozen, or fixed under <see cref="DotLLM.Core.Configuration.DeterministicMode"/>).</summary>
     internal static MoeSplitMode Parse(string? v) =>
         string.Equals(v, "fixed", StringComparison.OrdinalIgnoreCase) ? MoeSplitMode.Fixed
         : string.Equals(v, "adaptive", StringComparison.OrdinalIgnoreCase) ? MoeSplitMode.Adaptive
+        : string.Equals(v, "frozen", StringComparison.OrdinalIgnoreCase) ? MoeSplitMode.Frozen
+        : DotLLM.Core.Configuration.DeterministicMode.Enabled ? MoeSplitMode.Fixed   // #2369: DOTLLM_DETERMINISTIC=1 picks the cross-process-repeatable mode; an explicit value above wins
         : MoeSplitMode.Frozen;
 
     /// <summary>The line logged when the streaming ring is built: the mode, what it measured, and what that means for repeatability.</summary>

@@ -25,7 +25,7 @@ public class NemotronHTextGeneratorTests
 
     private static string? TryResolveModelPath()
     {
-        string? path = Environment.GetEnvironmentVariable(ModelPathEnvVar);
+        string? path = TestModelSizeCap.EnvPath(ModelPathEnvVar);
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
             return null;
         return path;

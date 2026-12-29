@@ -1,0 +1,31 @@
+#version 450
+// Inkling 2 LM-head LoRA, stage 2 (#2333): y[row, m] += sum_r A[m, r] * tmp[row, r], y the F32 logits (whatever the activation arm), tmp F32. A is [vocab, rank], fmt 0 F16 / 1 BF16 / 2 F32.
+// Dispatch (ceil(outDim / 64), rows, 1). F32 accumulate; the final logit soft-cap runs afterwards (the delta joins the raw logits).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufTmp { float tmp[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufA   { uint aw[]; };
+layout(set = 0, binding = 2, std430)          buffer BufY   { float y[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint outDim;
+    uint rank;
+    uint rows;
+    uint fmt;
+} pc;
+
+float loadA(uint e) {
+    if (pc.fmt == 2u) return uintBitsToFloat(aw[e]);
+    uint w = aw[e >> 1u];
+    if (pc.fmt == 0u) { vec2 h = unpackHalf2x16(w); return (e & 1u) == 0u ? h.x : h.y; }
+    return uintBitsToFloat((((e & 1u) == 0u ? w : (w >> 16u)) & 0xFFFFu) << 16u);
+}
+
+void main() {
+    uint m = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    if (m >= pc.outDim || row >= pc.rows) return;
+    float acc = 0.0;
+    for (uint r = 0u; r < pc.rank; ++r) acc = fma(loadA(m * pc.rank + r), tmp[row * pc.rank + r], acc);
+    y[row * pc.outDim + m] += acc;
+}

@@ -17,6 +17,9 @@ public sealed class SamplerPipeline
     private readonly ProcessorContext _processorContext;
     private readonly SamplerContext _samplerContext;
     private readonly Random _rng;
+
+    /// <summary>The pipeline's random source (block verification draws its thresholds from it, #2290).</summary>
+    internal Random Rng => _rng;
     private readonly bool _greedy;
     private readonly bool _fastTopKSampling;
     private readonly ulong _gumbelSeed;

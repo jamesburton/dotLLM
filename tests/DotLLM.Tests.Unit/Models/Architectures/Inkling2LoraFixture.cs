@@ -461,6 +461,9 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
         || name == "token_embd.weight" || name == "output.weight";
 
     /// <summary>The GGUF bytes. <paramref name="q8"/>: projections, expert banks, embedding and LM head as Q8_0 (what the Vulkan model reads); otherwise everything is F32.</summary>
+    /// <summary>Model-site suites (#2334): the vocabulary of replacement <c>token_embd</c> / <c>output</c> tensors patched into <see cref="Tensors"/> by the caller (written as both the padded and the unpadded vocabulary).</summary>
+    public int? VocabOverride { get; set; }
+
     public byte[] BuildGguf(bool q8)
     {
         const string a = "inkling2_loop";
@@ -471,7 +474,7 @@ internal sealed unsafe class Inkling2LoraFixture : IDisposable
         w.AddInt32Array($"{a}.attention.head_count_kv", Enumerable.Repeat(NumKvHeads, NumLayers).ToArray());
         w.AddUInt32($"{a}.attention.key_length", HeadDim); w.AddUInt32($"{a}.attention.value_length", HeadDim);
         w.AddFloat32($"{a}.attention.layer_norm_rms_epsilon", 1e-6f);
-        w.AddUInt32($"{a}.vocab_size", PaddedVocab); w.AddUInt32($"{a}.vocab_size_unpadded", Vocab);
+        w.AddUInt32($"{a}.vocab_size", (uint)(VocabOverride ?? PaddedVocab)); w.AddUInt32($"{a}.vocab_size_unpadded", (uint)(VocabOverride ?? Vocab));
         w.AddUInt32($"{a}.expert_count", Experts); w.AddUInt32($"{a}.expert_used_count", TopK); w.AddUInt32($"{a}.expert_feed_forward_length", ExpertFf);
         w.AddUInt32($"{a}.attention.sliding_window", Window);
         w.AddBoolArray($"{a}.attention.sliding_window_pattern", Local);

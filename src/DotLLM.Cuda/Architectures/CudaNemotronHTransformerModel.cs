@@ -617,6 +617,14 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
                 model._gemmMaxM = gemmMaxM;
                 if (offloadExperts) model.InitializeMoeOffload(cpuLayers, moeOptions);
             }
+            // #1107 rule 2: prefill GEMMs over Q8_0/Q5_0/... dense projections expand ONE projection at a time into this F16
+            // scratch (a bounded, load-time-admitted allocation: cuMemAlloc above throws if it does not fit, never spills).
+            // Say so, with the byte cost, instead of leaving it implicit (#2432).
+            Console.Error.WriteLine(
+                $"[dotLLM.Cuda] nemotron_h prefill expands one dense projection at a time to F16: weight scratch " +
+                $"{maxTileFloats * sizeof(ushort) >> 20} MiB" +
+                (hasMoe ? $" + activation scratch {(long)moeBlock * (gemmMaxK + gemmMaxM) * sizeof(ushort) >> 20} MiB (admitted at load)" : "") +
+                " (known expansion, #495/#1107).");
             return model;
         }
         catch
@@ -931,6 +939,8 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
 
         fixed (float* p = hostRows)
         {
+            // #2332: the embedding LoRA on the host rows (this host embeds on the CPU and uploads), the shared CPU reference; a null / zero-scale adapter is a no-op
+            if (_nemLora is { } embLora) DotLLM.Models.Architectures.ModelSiteLora.AddEmbeddingRows(embLora.Source, tokenIds, p, hiddenSize, _modelSite?.HostEmbeddingG(embLora.Source) ?? 0);
             CopyHtoD(hiddenDevice, (nint)p, (long)hostRows.Length * sizeof(float));
         }
     }
@@ -1247,6 +1257,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
 
         GemmLmHead(_outputDevice, _outputQt, _state.HiddenState, _state.Logits,
              _outputOutputDim, _outputInputDim, seqLen);
+        if (_nemLora is { } headLora) _modelSite!.ApplyHead(headLora.Weights, _state.HiddenState, _state.Logits, f16: false, seqLen, streamH);   // #2332: LM-head LoRA on the raw logits
 
         // cuMemcpyDtoH_v2 does not implicitly wait for this model's non-default _stream —
         // synchronize first (mirrors CudaQwen3HybridDenseTransformerModel's identical D2H tail).

@@ -1,0 +1,30 @@
+#version 450
+// DoRA at the two model-level LoRA sites (#2333, phase 2): y[r, c] *= g[c], F32 in place.
+//
+// Embedding: y = the residual rows [rows, hidden] after the embedding delta, g = m / ||W0 + s dW|| per HIDDEN column (norm over the vocab axis, peft DoraEmbeddingVariant).
+// Head:      y = the raw logits [rows, vocab] after the head delta, g = m / ||W0[v,:] + s dW[v,:]|| per VOCAB row (peft DoraLinearLayer), applied before the soft-cap.
+// Both are "every row of an [rows, cols] matrix scaled per column", so one kernel serves both. g is stored F16 (two per uint word; range-checked on the host).
+// shift != 0 reads g[(c + shift) % cols]: a deliberately wrong application used only by the mutant tests.
+//
+// Dispatch: workgroup (256,1,1), groupCount (ceil(rows * cols / 256), 1, 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufG { uint gHalf[]; };
+layout(set = 0, binding = 1, std430) buffer BufY { float y[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint cols;
+    uint shift;
+    uint pad;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.rows * pc.cols) return;
+    uint c = i % pc.cols;
+    uint e = pc.shift == 0u ? c : (c + pc.shift) % pc.cols;
+    vec2 h = unpackHalf2x16(gHalf[e >> 1]);
+    y[i] *= (e & 1u) == 0u ? h.x : h.y;
+}

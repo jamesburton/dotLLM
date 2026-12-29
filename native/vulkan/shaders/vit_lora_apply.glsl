@@ -71,8 +71,8 @@ void main() {
         v1 = x0 * s + x1 * c;
     }
     if (MODE == 4u) {
-        yh[idx] = uint16_t(packHalf2x16(vec2(v0, 0.0)) & 0xFFFFu);
-        yh[idx + 1u] = uint16_t(packHalf2x16(vec2(v1, 0.0)) & 0xFFFFu);
+        yh[idx] = uint16_t(f16BitsRne(v0));
+        yh[idx + 1u] = uint16_t(f16BitsRne(v1));
     } else {
         yout[idx] = fToAct(v0);
         yout[idx + 1u] = fToAct(v1);

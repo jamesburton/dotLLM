@@ -115,9 +115,10 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         if (kvCache is not CudaHybridKvCacheHandle handle || saved.PrefixLength > handle.MaxLength)
             throw new ArgumentException("Destination KV handle cannot hold the snapshot.", nameof(kvCache));
         _context.MakeCurrent(); _stream.Synchronize();
-        // The old live rows are disposable: every input is about to be replaced. Avoid a redundant growth copy.
+        // #2351: the handle takes the model's one K/V storage the way a forward at position 0 does: admitted first, so a refusal leaves the previous owner's rows whole, and the
+        // previous owner is told its rows are gone. The handle's own old rows are disposable: every input is about to be replaced.
+        ClaimKvStorage(handle, 0, tokens: saved.PrefixLength);
         _f16CacheCurrentLength = 0;
-        EnsureF16KvCache(handle.MaxLength, Config.NumKvHeads, Config.HeadDim);
         var segments = PrefixSegments(saved.PrefixLength);
         if (segments.Sum(s => s.Bytes) != saved.ByteCount)
             throw new ArgumentException("Snapshot state geometry mismatch.", nameof(snapshot));
@@ -132,6 +133,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
                 offset += segment.Bytes;
             }
         }
+        catch { handle.Rollback(0); _f16CacheCurrentLength = 0; throw; }   // a half-restored handle must not look restored
         finally { copy.Synchronize(); }
         handle.Rollback(0); handle.Advance(saved.PrefixLength);
         _lastForwardKvCache = handle;

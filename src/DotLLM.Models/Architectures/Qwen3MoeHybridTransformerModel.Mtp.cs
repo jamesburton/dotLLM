@@ -166,10 +166,17 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel
     {
         if (mtpState is null)
             return Forward(tokenIds, positions, deviceId, kvCache, adapter);
-        if (adapter is not null)
-            throw new NotSupportedException("MTP with a LoRA adapter is not supported on qwen35moe (the head would draft without the adapter).");
-        return Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState);
+        // #2291: the adapter-applied trunk runs and the head absorbs its post-final-norm rows (the adapter is consulted by the trunk's projections only: the head is the base head
+        // and only proposes, the verify decides every token). A null adapter is the base forward with the capture.
+        return Forward(tokenIds, positions, deviceId, kvCache, adapter, mtpState, lastTokenLogitsOnly: false);
     }
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// #2291: <c>Forward(..., adapter, mtpState)</c> runs the adapter-applied trunk and the head absorbs its residual rows; the head itself is the base head (it only proposes), so a
+    /// rejected round restores the checkpoint and replays the accepted prefix through the adapter-carrying forward. Covered by <c>Qwen35MoeMtpAdapterTests</c>.
+    /// </remarks>
+    public bool SupportsMtpWithAdapter => true;
 
     /// <inheritdoc/>
     public ITensor ForwardMtp(IMtpState state, int tokenId, int position)

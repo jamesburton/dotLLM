@@ -136,6 +136,8 @@ public static class VulkanModelLoader
         // #1994: one DirectStorage-fallback warning per model load (bytes copied through host memory), whatever number of loaders/staging buffers ran.
         string dsWarn = VulkanWeightImportPolicy.EndModelLoad(device);
         if (dsWarn.Length > 0) Console.Error.WriteLine(dsWarn);
+        string committed = VulkanWeightImportPolicy.CommittedRouteNotice();   // #2490: proves the Intel route ran; silent where heaps import (Strix)
+        if (committed.Length > 0) Console.Error.WriteLine(committed);
         return created;
     }
 
@@ -218,6 +220,21 @@ public static class VulkanModelLoader
 
             case Architecture.Ricursive:
                 throw new NotSupportedException(RicursiveConfig.UnsupportedMessage("Vulkan"));
+
+            case Architecture.Mellum:
+                throw new NotSupportedException(ModelConfig.MellumUnsupportedMessage("Vulkan"));
+
+            case Architecture.NemoChonk:
+            {
+                // Mistral 5 Nano (#2493, epic #2464 phase 2): hyper-connections, gated-delta-product SSM, MQA + lightning indexer, latent MoE with MXFP4
+                // experts read in place. The model owns its sequence state (like the CPU host), so the engine KV cache is unused.
+                Nvfp4Support.RejectAny(gguf.TensorsByName, "Vulkan");
+                var nc = VulkanNemoChonkTransformerModel.BuildFromGguf(device, gguf, config, spvDir);
+                return (nc, size => nc.CreateKvCacheHandle(size));
+            }
+
+            // muse-glimmer (#2410) falls through to `default`: the generic VulkanTransformerModel runs its gated attention, unscaled embedding norm,
+            // 1e-8 post-norms, NoPE layers, compact sliding-window ring and the scale-then-cap head.
 
             case Architecture.Olala:
             {

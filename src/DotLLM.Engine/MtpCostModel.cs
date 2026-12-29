@@ -350,12 +350,108 @@ public sealed class MtpRoundController
     /// <param name="calibratePlain">Start with <see cref="CalibrationRounds"/> zero-draft rounds that measure plain decode inside this request. Set when the gate has
     /// no plain sample: without a reference a losing configuration cannot be detected, and the first request would run entirely on MTP.</param>
     /// <param name="gate">The gate that receives the calibrated plain reference as its first plain sample (null in unit tests of the controller alone).</param>
-    public MtpRoundController(MtpCostModel model, int configuredK, bool calibratePlain = false, MtpAdaptiveGate? gate = null)
+    /// <param name="keepContextWhenClosed">The drafter's state stays current through zero-draft rounds (<see cref="DotLLM.Core.Models.IMtpState.KeepsContextWhilePlain"/>): a losing request then
+    /// pauses drafting (<see cref="Closed"/>) and re-probes it now and then, instead of dropping it for the rest of the request.</param>
+    public MtpRoundController(MtpCostModel model, int configuredK, bool calibratePlain = false, MtpAdaptiveGate? gate = null, bool keepContextWhenClosed = false)
     {
+        KeepsContextWhenClosed = keepContextWhenClosed;
         _gate = gate;
         _model = model;
         _configuredK = Math.Clamp(configuredK, 1, MtpCostModel.MaxK);
         _calibrationLeft = calibratePlain ? CalibrationRounds : 0;
+    }
+
+    /// <summary>True when this request pauses and re-probes drafting (see the constructor) rather than falling back for good.</summary>
+    public bool KeepsContextWhenClosed { get; }
+
+    /// <summary>True while drafting is paused: rounds are zero-draft steps except for a probe now and then.</summary>
+    public bool Closed => _closed;
+
+    /// <summary>Zero-draft rounds before the first probe of a closed gate.</summary>
+    public const int ProbeIntervalInitial = 8;
+
+    /// <summary>Longest gap between probes (rounds): each failed probe doubles the gap up to this.</summary>
+    public const int ProbeIntervalMax = 128;
+
+    /// <summary>Drafting rounds of one probe (the verdict is the probe's own ms per token against the closed rounds').</summary>
+    public const int ProbeRounds = 2;
+
+    /// <summary>Rounds a reopened gate runs before the close rule is consulted again (hysteresis: the persistent model lags the probe).</summary>
+    public const int MinOpenRounds = 3;
+
+    /// <summary>Rounds a context-keeping (block) drafter runs before its close may be decided.</summary>
+    public const int BlockDrafterMinRoundsForClose = 3;
+
+    private bool _closed, _probing, _probeEvalPending, _everClosed;
+    private int _closedRounds, _probeLeft, _probeInterval = ProbeIntervalInitial, _openRounds;
+    private double _closedMsPerToken, _preCloseMsPerToken, _freshPlain;
+    private bool _confirmPending;
+    /// <summary>Paused rounds a fresh close runs before it is confirmed against a plain figure measured now (heat moves the plain reference under a request).</summary>
+    public const int ConfirmRounds = 2;
+
+    /// <summary>Number of times this request closed the gate (diagnostics and tests).</summary>
+    public int CloseCount { get; private set; }
+
+    /// <summary>Number of times this request reopened it after a probe (diagnostics and tests).</summary>
+    public int ReopenCount { get; private set; }
+
+    /// <summary>
+    /// For a controller that keeps context: decides, before a round, whether drafting is paused. Closes on the fall-back rule; while closed, a finished
+    /// probe reopens it when its own measured ms per token beat the closed rounds' (plain step plus context injection), else the next probe is twice as far away.
+    /// </summary>
+    public void UpdateClosedState(double plainMsPerToken)
+    {
+        if (!KeepsContextWhenClosed) return;
+        if (!_closed)
+        {
+            if (_openRounds < MinOpenRounds || !ShouldFallBack(_freshPlain > 0 ? _freshPlain : plainMsPerToken)) return;   // the plain figure measured at the last confirmation outranks the gate's older one
+            _closed = true;
+            _closedRounds = 0;
+            _probeLeft = 0;
+            _probing = false;
+            CloseCount++;
+            _preCloseMsPerToken = _windowTokens > 0 ? _windowMs / _windowTokens : 0;
+            _closedMsPerToken = 0;       // measured fresh by the next paused rounds
+            _confirmPending = true;
+            _window.Clear(); _windowMs = 0; _windowTokens = 0;   // the probe's verdict is judged on its own rounds, not on the losing stretch before it
+            if (!_everClosed) RecordFallback();                   // the gate remembers the loss once per request, as a fall-back would
+            _everClosed = true;
+            if (MtpAdaptiveGate.TraceEnabled) Console.Error.WriteLine($"[mtp] drafting paused (close #{CloseCount}), next probe in {_probeInterval} rounds");
+            return;
+        }
+        if (_confirmPending)
+        {
+            // The close rested on a plain reference taken earlier (a throttling machine slows everything, so a cool reference makes a winning drafter look like a loser).
+            // Two paused rounds give a plain figure from NOW: when the drafter's own recent figure beats it, the close was a mistake and drafting resumes at once.
+            if (_closedRounds < ConfirmRounds) return;
+            _confirmPending = false;
+            if (_closedMsPerToken > 0) _freshPlain = _closedMsPerToken;
+            if (_preCloseMsPerToken > 0 && _closedMsPerToken > 0 && _preCloseMsPerToken < _closedMsPerToken)
+            {
+                _closed = false;
+                _openRounds = 0;
+                ReopenCount++;
+                if (MtpAdaptiveGate.TraceEnabled) Console.Error.WriteLine($"[mtp] close withdrawn: drafting {_preCloseMsPerToken:F1} ms/token beats plain measured now {_closedMsPerToken:F1}");
+                return;
+            }
+        }
+        if (!_probeEvalPending) return;
+        _probeEvalPending = false;
+        _probing = false;
+        double reference = _closedMsPerToken > 0 ? _closedMsPerToken : plainMsPerToken > 0 ? plainMsPerToken : CalibratedPlainMsPerToken;
+        double probe = _windowTokens > 0 ? _windowMs / _windowTokens : double.MaxValue;
+        if (reference > 0 && probe < reference)
+        {
+            _closed = false;
+            _openRounds = 0;
+            ReopenCount++;
+            if (MtpAdaptiveGate.TraceEnabled) Console.Error.WriteLine($"[mtp] drafting resumed: probe {probe:F1} ms/token vs closed {reference:F1}");
+        }
+        else
+        {
+            _probeInterval = Math.Min(_probeInterval * 2, ProbeIntervalMax);
+            if (MtpAdaptiveGate.TraceEnabled) Console.Error.WriteLine($"[mtp] probe lost ({probe:F1} vs {reference:F1} ms/token); next in {_probeInterval} rounds");
+        }
     }
 
     /// <summary>True while zero-draft calibration rounds remain.</summary>
@@ -380,6 +476,12 @@ public sealed class MtpRoundController
     {
         if (_calibrationLeft > 0)
             return 0;
+        if (_closed)
+        {
+            if (_probeLeft > 0) { _probeLeft--; _probing = true; }
+            else if (_closedRounds >= _probeInterval) { _closedRounds = 0; _probeLeft = ProbeRounds - 1; _probing = true; }
+            else return 0;
+        }
         int cap = Math.Min(_configuredK, Math.Max(remainingTokens, 1));
         int k;
         if (_roundsThisRequest < WarmupRounds && _model.RoundsAt(_configuredK) < WarmupRounds)
@@ -406,6 +508,17 @@ public sealed class MtpRoundController
     {
         if (MtpAdaptiveGate.RoundTraceEnabled)
             Console.Error.WriteLine($"[mtp-round] n={_calibrationSeen + _roundsThisRequest + 1} K={k} emitted={emitted} round={roundMs:F1} draft={draftMs:F1} verify={verifyMs:F1} ms{(_calibrationLeft > 0 ? " (calibration)" : "")} | before: {_model.Describe(_configuredK)} bestK={_model.BestK(_configuredK).K}");
+        if (k == 0 && _closed && _calibrationLeft == 0)
+        {
+            // A paused round: a plain step plus its context injection. Its cost is what staying closed costs, the figure a probe has to beat.
+            _closedRounds++;
+            if (roundMs > 0 && emitted > 0)
+            {
+                double ms = roundMs / emitted;
+                _closedMsPerToken = _closedMsPerToken <= 0 ? ms : _closedMsPerToken + 0.3 * (ms - _closedMsPerToken);
+            }
+            return;
+        }
         if (k == 0)
         {
             if (_calibrationLeft > 0) _calibrationLeft--;
@@ -422,6 +535,8 @@ public sealed class MtpRoundController
             return;
         }
         _roundsThisRequest++;
+        if (!_closed) _openRounds++;
+        else if (_probing && _probeLeft == 0) _probeEvalPending = true;
         bool firstUse = _model.RecordRound(k, emitted - 1, roundMs);
         // A first-use round is a one-off (pipeline creation for a new row count), not what the next rounds will cost: it stays out of the window the
         // fall-back judges, or one 346 ms round in a 12-token stretch reads as 76 ms/token and drops a configuration that runs at 33 (#2239).
@@ -454,9 +569,18 @@ public sealed class MtpRoundController
     public bool ShouldFallBack(double plainMsPerToken)
     {
         if (plainMsPerToken <= 0) plainMsPerToken = CalibratedPlainMsPerToken;
-        if (plainMsPerToken <= 0 || _roundsThisRequest < MinRoundsForFallback) return false;
+        // A drafter that keeps its context while paused can be resumed for the price of two plain rounds, so its close is reversible and may rest on less evidence:
+        // three rounds and half the optimism, where a one-way fall-back needs five (#2430: a 20-token reply that the drafter loses cannot afford a long trial).
+        int minRounds = KeepsContextWhenClosed ? BlockDrafterMinRoundsForClose : MinRoundsForFallback;
+        if (plainMsPerToken <= 0 || _roundsThisRequest < minRounds) return false;
+        if (KeepsContextWhenClosed)
+        {
+            // Judged on what ran, not on what the cost model thinks a draft length it never tried would do: a short request stays on the draft lengths that already ran
+            // (ExploreUnseenMinRemaining), so the model's "best K" can be a length that is never played, and its optimism kept a losing drafter open for the whole reply.
+            return _window.Count >= 2 && _windowTokens > 0 && _windowMs / _windowTokens > plainMsPerToken * (1.0 + FallbackMargin);
+        }
         // Optimism only while the window is still filling; afterwards point estimate AND window (see FallbackConfidenceZ).
-        var (_, perTok) = _model.OptimisticBestK(_configuredK, _window.Count >= FallbackWindowRounds ? 0 : FallbackZ);
+        var (_, perTok) = _model.OptimisticBestK(_configuredK, _window.Count >= FallbackWindowRounds ? 0 : (KeepsContextWhenClosed ? 0.5 * FallbackZ : FallbackZ));
         if (!(perTok > 0 && perTok > plainMsPerToken * (1.0 + FallbackMargin))) return false;
         // Second opinion from what this request actually measured over its last rounds: after 140 good rounds (45 ms/token against 54 plain) one
         // stalled stretch skewed the model to 71 ms/token and dropped a winning run (#2095). FallbackZ 0 keeps the old, model-only rule.

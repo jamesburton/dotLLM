@@ -132,6 +132,7 @@ public sealed unsafe partial class VulkanLfm3TransformerModel : IModel
         var (embPtr, embQt) = cpu.TokenEmbed;
         var (outPtr, outQt, outM, outK) = cpu.Output;
         var head = VulkanQwen3MoeHybridWeights.UploadHeadOnly(device, config, cpu.OutputNormWeight, embPtr, embQt, outPtr, outQt, outM, outK);
+        head.SiteEmbedTable = new ModelSiteTable(embPtr, embQt, config.VocabSize, config.HiddenSize); head.SiteHeadTable = new ModelSiteTable(outPtr, outQt, config.VocabSize, config.HiddenSize);   // #2333: DoRA g reads these
         bytes += head.AllocatedBytes;
 
         // The Gemma-4 style partial rotation expresses LFM3's global layers only when every rotated pair has freq factor 1 and the
@@ -457,6 +458,7 @@ public sealed unsafe partial class VulkanLfm3TransformerModel : IModel
         KernelSupport.HostToComputeBarrier(cmd);
         _host.Q4RecordEmbedding(cmd, tokenIds);
         KernelSupport.TransferToComputeBarrier(cmd);
+        if (_lora is not null) _host.ModelSite.ApplyEmbedding(cmd, _lora, tokenIds, st.HiddenState, Config.VocabSize, H);   // #2333
         if (prof) _host.Q4Stage("embed");
 
         ulong hiddenBytes = (ulong)((long)T * H * sizeof(float));
@@ -535,6 +537,7 @@ public sealed unsafe partial class VulkanLfm3TransformerModel : IModel
         var logitsBuf = allRows ? _multiRowLogits! : st.Logits;
         _host.Q4RecordMatmul(cmd, wts.OutputWeight, wts.OutputDeviceQuantType, st.NormOutput, logitsBuf,
             wts.OutputOutputDim, wts.OutputInputDim, rows);
+        if (_lora is not null) _host.ModelSite.ApplyHead(cmd, _lora, st.NormOutput, logitsBuf, rows, H, Config.VocabSize);   // #2333: lm_head delta on the raw logits
         if (prof) _host.Q4Stage("head");
         KernelSupport.ComputeToHostBarrier(cmd);
         submit.SubmitAndWait();

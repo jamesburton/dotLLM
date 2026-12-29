@@ -26,6 +26,9 @@ string[] prompts =
     "def is_palindrome(s: str) -> bool:" + (char)10 + "    cleaned = " + "''" + ".join(c.lower() for c in s if c.isalnum())" + (char)10 + "    return cleaned == cleaned[::-1]" + (char)10 + (char)10 + "# Write unit tests for the function above",
     "The French Revolution began in 1789 and transformed the political landscape of Europe. Key events included the storming of the Bastille, the Declaration of the Rights of Man, the Reign of Terror, and the rise of Napoleon Bonaparte, who eventually crowned himself emperor in 1804. Summarize the main causes.",
 };
+if (args[0] == "detdump") { DetDump.Run(args, prompts); return; }
+if (args[0] == "vrows") { VerifyRows.Run(args); return; }
+if (args[0] == "margin2290") { Margin2290.Run(args); return; }
 if (args[0] == "moestage") { MoeVerifyStage.Run(args); return; }
 if (args[0] == "cloverdec") { CloverDecode.Run(args); return; }
 if (args[0] == "ovident") { Environment.Exit(SharedOverlapIdent.Run(args)); return; }
@@ -545,6 +548,9 @@ void Exec(string line, StringBuilder o)
         case "hybab":   // hybab <copy|json|prose> <tokens> <reps> <arm,arm,...> : #2290 forced/suffix drafting vs MTP, interleaved, through TextGenerator (needs `attach`)
             HybridAb.Run(model, tok, a, o);
             break;
+        case "lorab":   // lorab <promptIdx|all> <tokens> <reps> <arm,arm,...> [amp] : #2291 MTP under a LoRA adapter vs plain under it, interleaved, through TextGenerator (needs `attach`)
+            AdapterAb.Run(model, tok, prompts, a, o);
+            break;
         case "forcedscan":   // forcedscan <tokens> : #2290 fraction of JSON-schema steps with exactly one legal token along the model's own output
             HybridAb.ForcedScan(model, tok, a, o);
             break;
@@ -553,6 +559,59 @@ void Exec(string line, StringBuilder o)
             for (int pi = 0; pi < prompts.Length; pi++)
                 if (a[1] == "all" || a[1] == pi.ToString())
                     SpecRun(tok.Encode(prompts[pi]).ToArray(), int.Parse(a[2]), int.Parse(a[3]), o, $"prompt{pi}");
+            break;
+        }
+        case "tapdiv":   // tapdiv <promptIdx> <R> <skip> <layer> : #2290 sub-layer taps of one layer, row 0 of an R-row verify forward vs the same token run 1-row (identical state): the first tap that differs
+        {
+            int pi = int.Parse(a[1]), R = int.Parse(a[2]), skip = int.Parse(a[3]), layer = int.Parse(a[4]);
+            var pids = tok.Encode(prompts[pi]).ToArray();
+            int cap = pids.Length + skip + R + 8;
+            var seq = new List<int>(pids);
+            model.ResetSequenceState();
+            using (var kv = model.CreateKvCache(cap))
+            {
+                var last = LastRow(model.Forward(pids, Enumerable.Range(0, pids.Length).ToArray(), -1, kv, true));
+                for (int i = 0; i < skip + R; i++) { int t = ArgMaxOf(last); seq.Add(t); last = LastRow(model.Forward([t], [seq.Count - 1], -1, kv, true)); }
+            }
+            int s0 = pids.Length + skip;
+            var toks = seq.GetRange(s0, R).ToArray();
+            var posn = Enumerable.Range(s0, R).ToArray();
+            void BuildPlain(VulkanNemotronHKvCache kvc)
+            {
+                model.Forward(pids, Enumerable.Range(0, pids.Length).ToArray(), -1, kvc, true).Dispose();
+                for (int q = pids.Length; q < s0; q++) model.Forward([seq[q]], [q], -1, kvc, true).Dispose();
+            }
+            List<(string Name, int Rows, int Width, float[] Data)> one, batch;
+            model.ResetSequenceState();
+            using (var kv = model.CreateKvCache(cap))
+            {
+                BuildPlain(kv);
+                model.TapLayer = layer;
+                model.Forward([toks[0]], [posn[0]], -1, kv, true).Dispose();
+                one = model.TakeTaps(); model.TapLayer = -1;
+            }
+            model.ResetSequenceState();
+            using (var kv = model.CreateKvCache(cap))
+            {
+                BuildPlain(kv);
+                model.TapLayer = layer;
+                model.ForwardWithRecurrentSnapshots(toks, posn, -1, kv, null).Dispose();
+                batch = model.TakeTaps(); model.TapLayer = -1;
+            }
+            o.AppendLine($"tapdiv prompt{pi} skip={skip} layer {layer} ({cfg.HybridLayout!.LayerKind[layer]}): row 0 of {R} rows vs 1-row, {one.Count} / {batch.Count} taps");
+            foreach (var t1 in one)
+            {
+                var tb = batch.FirstOrDefault(x => x.Name == t1.Name);
+                if (tb.Data is null) { o.AppendLine($"   {t1.Name,-22} (missing in the batch forward)"); continue; }
+                double mx = 0, mag = 0; int differ = 0;
+                for (int i = 0; i < t1.Width; i++)
+                {
+                    float x1 = t1.Data[i], x2 = tb.Data[i];
+                    if (x1 != x2) differ++;
+                    mx = Math.Max(mx, Math.Abs((double)x1 - x2)); mag = Math.Max(mag, Math.Abs(x1));
+                }
+                o.AppendLine($"   {t1.Name,-22} width {t1.Width,6} differing {differ,6}  maxdiff {mx,10:G3}  maxabs {mag,10:G3}  rel {mx / Math.Max(mag, 1e-30),10:G3}");
+            }
             break;
         }
         case "layerdiv":   // layerdiv <promptIdx> <R> <skip> : per-layer residual of row j of an R-row verify forward vs the same token run 1-row (identical state), first divergent layer
@@ -994,11 +1053,13 @@ void Exec(string line, StringBuilder o)
             long f0 = model.Q4MoeFusedLayersTotal, c0 = model.Q4CombineFusedLayersTotal;
             var mp0 = Enum.GetValues<VulkanQwen3MoeHybridTransformerModel.MoePath>().Select(p => model.MoePathCount(p)).ToArray();
             var sp0 = Enum.GetValues<VulkanQwen3MoeHybridTransformerModel.SmallRowPath>().Select(p => model.SmallRowPathCount(p)).ToArray();
+            long dm0 = model.DenseMmqPrefillDispatches, ds0 = model.DenseScalarPrefillDispatches, dd0 = model.DenseMmqPrefillScratchDeclines;
             TimeFwd(rows, ctx, seed + 1);
             VulkanQwen4ExpTransformerModel.CensusEnabled = false;
             var log = model.CensusLog.ToList();
             int nl = model.ExpertBankDeviceTypes.Count;
             var last = log.Skip(Math.Max(0, log.Count - nl)).ToList();
+            o.AppendLine($"   dense prefill projections (#2465): dp4a MMQ +{model.DenseMmqPrefillDispatches - dm0}, tiled F32 GEMM +{model.DenseScalarPrefillDispatches - ds0} (of which scratch too small +{model.DenseMmqPrefillScratchDeclines - dd0})");
             o.AppendLine($"census rows={rows} ctx={ctx}: MoE layers {nl}, Q4MoeFusedLayers delta {model.Q4MoeFusedLayersTotal - f0}, Q4CombineFusedLayers delta {model.Q4CombineFusedLayersTotal - c0} (both incl. any ctx forward)");
             foreach (var g in last.GroupBy(x => (x.Class, x.Paths)))
                 o.AppendLine($"   layers {string.Join(",", g.Select(x => x.Layer))} (n={g.Count()}) {g.Key.Class}: {g.Key.Paths}");
@@ -1116,6 +1177,43 @@ void Exec(string line, StringBuilder o)
             o.AppendLine($"stage rows={rows} ctx={ctx} reps={reps}: forward {tot / reps:F1} ms, stages sum {sums.Values.Sum() / reps:F1} ms");
             foreach (var kv in sums.OrderByDescending(k => k.Value))
                 o.AppendLine($"   {kv.Key,-22} {kv.Value / reps,8:F2} ms");
+            break;
+        }
+        case "gdump":
+        case "gcmp":
+        {
+            // gdump|gcmp <name> <steps>: #2465 greedy text identity over the 4 probe prompts (whole prompt in one forward, then 1-row steps; fresh state each).
+            // gdump stores the token ids in <work>/<name>.tok; gcmp regenerates and prints the first divergent step per prompt (and the token counts).
+            string name = a[1]; int steps = int.Parse(a[2]);
+            string path = Path.Combine(work, name + ".tok");
+            var lines = new List<string>();
+            unsafe int Argmax(nint p) { var s = new ReadOnlySpan<float>((void*)p, vocab); int b = 0; for (int i = 1; i < vocab; i++) if (s[i] > s[b]) b = i; return b; }
+            foreach (var pr in prompts)
+            {
+                var ids = tok.Encode(pr).ToArray();
+                using var st = model.CreateState();
+                var outIds = new List<int>();
+                int next;
+                using (var lg = model.Forward(ids, Enumerable.Range(0, ids.Length).ToArray(), -1, st)) next = Argmax(lg.DataPointer);
+                for (int s = 0; s < steps; s++)
+                {
+                    outIds.Add(next);
+                    using var lg = model.Forward(new[] { next }, new[] { ids.Length + s }, -1, st);
+                    next = Argmax(lg.DataPointer);
+                }
+                lines.Add($"{ids.Length} " + string.Join(" ", outIds));
+            }
+            if (a[0] == "gdump") { File.WriteAllLines(path, lines); o.AppendLine($"gdump {name}: {steps} greedy tokens x {prompts.Length} prompts -> {path}"); }
+            else
+            {
+                var old = File.ReadAllLines(path);
+                for (int v = 0; v < lines.Count; v++)
+                {
+                    var x = old[v].Split(' '); var y = lines[v].Split(' ');
+                    int div = -1; for (int i = 1; i < Math.Min(x.Length, y.Length); i++) if (x[i] != y[i]) { div = i - 1; break; }
+                    o.AppendLine($"gcmp {name} prompt{v} ({x[0]} tok): " + (div < 0 ? $"IDENTICAL over {steps} tokens" : $"first divergence at generated token {div}: '{tok.Decode(new[] { int.Parse(x[div + 1]) })}' vs '{tok.Decode(new[] { int.Parse(y[div + 1]) })}'"));
+                }
+            }
             break;
         }
         case "rdump":

@@ -131,5 +131,5 @@ internal static unsafe class LlamaCppQkRowPermutation
     /// architecture is in <see cref="LoraQkRowOrder.LlamaCppPermuted"/> order. Mirrors <see cref="LoraQkRowOrders.IsPermutingArchitecture"/>.
     /// </summary>
     internal static bool IsPermutingGgufArchitecture(string arch) => arch.ToLowerInvariant() is
-        "llama" or "llada" or "mistral" or "mistral3" or "mixtral" or "granite" or "granitemoe" or "smollm3";
+        "llama" or "llada" or "mistral" or "mistral3" or "mixtral" or "granite" or "granitemoe" or "smollm3" or "muse-glimmer";
 }

@@ -1,8 +1,10 @@
+using System.Runtime.InteropServices;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Lora;
 using DotLLM.Core.Tensors;
 using DotLLM.Core.Vision;
 using DotLLM.Models.Architectures;
+using DotLLM.Vulkan.Kernels;
 
 namespace DotLLM.Vulkan;
 
@@ -107,7 +109,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
     /// </remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        LoraDora.RequireNone(adapter, nameof(VulkanInkling2TransformerModel));   // first, before the cache: DoRA is not additive
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(VulkanInkling2TransformerModel), _vocab, _H, VulkanModelSiteSupport.BothDora);   // #2333: first; DoRA on embed_tokens / lm_head applies (g on the host), any other magnitude is refused by name
+        LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanInkling2TransformerModel), VulkanModelSiteSupport.BothDora);   // before the cache: layer-site DoRA is not additive
         VulkanLoraAdapter.FactorFormat format;
         try
         {
@@ -116,9 +119,9 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         }
         catch (ArgumentException e) { throw new LoraNotSupportedException($"LoRA '{adapter.Name}': {e.Message}"); }
         if (ReferenceEquals(adapter, _loraValidated) && format == _loraValidatedFormat) return;
-        Inkling2Lora.Validate(adapter, Config, nameof(VulkanInkling2TransformerModel));
-        foreach (var (_, proj, _, _) in adapter.EnumerateWeights()!)
-            if (!IsVulkanLoraSiteName(proj))   // #2215: an admitted site must be a declared site name (the uploader contract test relies on it)
+        Inkling2Lora.Validate(adapter, Config, nameof(VulkanInkling2TransformerModel), VulkanModelSiteSupport.BothDora);
+        foreach (var (layerIx, proj, _, _) in adapter.EnumerateWeights()!)
+            if (!LoraModelSites.IsModelSiteEntry(layerIx) && !IsVulkanLoraSiteName(proj))   // #2215: an admitted site must be a declared site name (the uploader contract test relies on it)
                 throw new InvalidOperationException($"{nameof(VulkanInkling2TransformerModel)} admitted LoRA site '{proj}', which is missing from {nameof(VulkanLoraSiteNames)}.");
         VulkanInkling2LoraAdapter.Admit(adapter, format, _nPhys, VulkanInkling2LoraAdapter.SlabRange(_device));
         _loraValidated = adapter;
@@ -177,6 +180,124 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
                 if (k.Name.StartsWith("inkling2_lora_", StringComparison.Ordinal)) k.InvalidateDescriptorCache();
         }
         _lora = vk;
+        StageModelSites(adapter, wanted);
+    }
+
+    // ───────────────────────────── model sites (#2333) ─────────────────────────────
+
+    /// <summary>Test seam (#2333): a mutant of the embedding / LM-head sites (the enum shared with the other Vulkan hosts); default none.</summary>
+    internal ModelSiteLoraMutant ModelSiteMutant { get; set; }
+
+    /// <summary>Proof hooks (#2333): chunks whose embedding / head delta was recorded.</summary>
+    internal (long Embedding, long Head) ModelSiteApplied => (_msEmbedding, _msHead);
+    private long _msEmbedding, _msHead;
+
+    /// <summary>The embed_tokens / lm_head factors of the adapter in flight (null: none, or no forward in flight). Staged by <see cref="VulkanLoraAdapter"/> (own rank and scale per site, the format of the layer slabs).</summary>
+    private VulkanLoraAdapter? _msCur, _msCache;
+    private VulkanDevice.Buffer? _msTmp, _msTokens;
+    private static readonly VulkanLoraAdapter.SiteContract ModelSiteContract = new(nameof(VulkanInkling2TransformerModel), OnlyModelSites: true, ModelSiteDora: true);
+
+    private VulkanModelSiteLora? _msDora;
+
+    /// <summary>The DoRA machinery shared with the other Vulkan hosts; base tables are the GGUF's Q8_0 token_embd / output rows.</summary>
+    private VulkanModelSiteLora ModelSiteDoraHelper => _msDora ??= new VulkanModelSiteLora(_device, _spvDir)
+    {
+        TableProvider = embedding =>
+        {
+            var d = _gguf.TensorsByName[embedding ? Inkling2Tensors.TokenEmbd : Inkling2Tensors.Output];
+            return new ModelSiteTable(_gguf.TensorDataPointer(d), d.QuantizationType, _vocab, _H);
+        },
+    };
+
+    private void StageModelSites(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format)
+    {
+        _msCur = null;
+        if (!LoraModelSites.HasAny(adapter))
+        {
+            if (_msCache is not null) { _deviceBytes -= _msCache.DeviceBytes; _msCache.Dispose(); _msCache = null; }
+            return;
+        }
+        if (_msCache is null || !ReferenceEquals(_msCache.Source, adapter) || _msCache.Format != format)
+        {
+            if (_msCache is not null) { _deviceBytes -= _msCache.DeviceBytes; _msCache.Dispose(); _msCache = null; }
+            _msCache = VulkanLoraAdapter.UploadAs(_device, adapter, format, ModelSiteContract);
+            _deviceBytes += _msCache.DeviceBytes;
+            foreach (var k in _kernels.Values)
+                if (k.Name.StartsWith("inkling2_embed_lora", StringComparison.Ordinal) || k.Name.StartsWith("inkling2_head_lora", StringComparison.Ordinal)) k.InvalidateDescriptorCache();
+        }
+        _msCur = _msCache;
+        if (VulkanModelSiteLora.HasMagnitude(_msCur, LoraAdapter.EmbedTokensSite) || VulkanModelSiteLora.HasMagnitude(_msCur, LoraAdapter.LmHeadSite))
+            ModelSiteDoraHelper.PrepareDora(_msCur);   // g per DoRA site on the host from the Q8_0 base table, once per staged adapter
+        int rank = Math.Max(1, _msCur.MaxModelSiteRank);
+        long need = (long)_chunk * rank * sizeof(float);
+        if (_msTmp is null || _msTmp.Size < need)
+        {
+            if (_msTmp is not null) { _deviceBytes -= _msTmp.Size; _msTmp.Dispose(); }
+            _msTmp = _device.AllocateDeviceLocal(Math.Max(16, need));
+            _deviceBytes += _msTmp.Size;
+            foreach (var k in _kernels.Values)
+                if (k.Name.StartsWith("inkling2_head_lora", StringComparison.Ordinal)) k.InvalidateDescriptorCache();
+        }
+    }
+
+    /// <summary>
+    /// The embedding gather with the delta joined to the table row BEFORE <c>token_embd_norm</c> (the CPU reference's order: <c>RmsNorm(E[id] + delta) * gamma</c>, so the result is a merged table).
+    /// Returns false (the plain gather runs) when the adapter has no live embedding site. Image rows overwrite their rows afterwards (they are not token lookups).
+    /// </summary>
+    private bool RecordEmbeddingWithLora(ReadOnlySpan<int> ids)
+    {
+        if (ModelSiteMutant == ModelSiteLoraMutant.DropEmbedding) return false;
+        if (VulkanModelSiteLora.ActiveEmbedding(_msCur) is not { } w) return false;
+        bool embDora = VulkanModelSiteLora.HasMagnitude(_msCur, LoraAdapter.EmbedTokensSite);
+        if (w.InputDim != _vocab || w.OutputDim != _H)
+            throw new InvalidOperationException($"LoRA embed_tokens factors {w.InputDim}x{w.OutputDim} do not match the embedding table {_vocab}x{_H}.");
+        int Tc = ids.Length;
+        var dids = _ids;
+        if (ModelSiteMutant == ModelSiteLoraMutant.EmbeddingTokenPlusOne)
+        {
+            _msTokens ??= _device.Allocate(Math.Max(16, (long)_chunk * sizeof(int)));
+            var shifted = new int[Tc];
+            for (int i = 0; i < Tc; i++) shifted[i] = (ids[i] + 1) % _vocab;
+            _device.Upload(MemoryMarshal.AsBytes(shifted.AsSpan()), _msTokens);
+            KernelSupport.HostToComputeBarrier(_cmd);
+            dids = _msTokens;
+        }
+        uint vstride = ModelSiteMutant == ModelSiteLoraMutant.EmbeddingWrongStride ? (uint)w.Rank : (uint)_vocab;
+        float dscale = ModelSiteMutant == ModelSiteLoraMutant.EmbeddingDoubled ? 2f : 1f;
+        if (_msCur!.Source.GetLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite) is { } ew && _msCur.Source.ScaleFor(in ew) == 0f) dscale = 0f;   // scale 0 + DoRA: only g applies
+        var g = embDora ? ModelSiteDoraHelper.GBuffer(_msCur, LoraAdapter.EmbedTokensSite) : null;
+        uint gMode = g is null || ModelSiteMutant == ModelSiteLoraMutant.DoraDropG ? 0u : ModelSiteMutant == ModelSiteLoraMutant.DoraShiftedG ? 2u : 1u;
+        var k = Kernel("embl", "inkling2_embed_lora", 8, 8);
+        Run(k, 1u << 3, [(uint)_H, (uint)_vocab, F(_eps), (uint)w.Rank, FactorCode(_msCur!), vstride, F(dscale), gMode], (uint)Tc, 1, 1, _embedMat.Buf, _ids, _tokEmbNorm, _x0, w.A, w.B, dids, g ?? _dummy);
+        _msEmbedding++;
+        return true;
+    }
+
+    private static uint FactorCode(VulkanLoraAdapter a) => a.Format == VulkanLoraAdapter.FactorFormat.F32 ? 2u : (uint)a.Format;
+
+    /// <summary>The LM-head delta on the raw F32 logits (before the final soft-cap): <c>logits += A (B x)</c>, x the final normed rows from element <paramref name="xOff"/>, F32 tmp.</summary>
+    private void RecordHeadLora(VulkanDevice.Buffer x, VulkanDevice.Buffer logits, int rows, long xOff)
+    {
+        if (ModelSiteMutant == ModelSiteLoraMutant.DropHead) return;
+        if (VulkanModelSiteLora.ActiveHead(_msCur) is not { } w) return;
+        if (w.InputDim != _H || w.OutputDim != _vocab)
+            throw new InvalidOperationException($"LoRA lm_head factors {w.InputDim}x{w.OutputDim} do not match the head {_H}x{_vocab}.");
+        var kb = Kernel("headb", "inkling2_head_lora_b", 3, 5);
+        var ka = Kernel("heada", "inkling2_head_lora_a", 3, 4, false);
+        bool headDelta = !(_msCur!.Source.GetLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite) is { } hw && _msCur.Source.ScaleFor(in hw) == 0f);
+        for (int rep = headDelta ? (ModelSiteMutant == ModelSiteLoraMutant.HeadDoubled ? 2 : 1) : 0; rep > 0; rep--)
+        {
+            Run(kb, 1u << 2, [(uint)_H, (uint)w.Rank, (uint)rows, FactorCode(_msCur!), (uint)xOff], (uint)w.Rank, (uint)rows, 1, x, w.B, _msTmp!);
+            Run(ka, 1u << 2, [(uint)_vocab, (uint)w.Rank, (uint)rows, FactorCode(_msCur!)], (uint)((_vocab + 63) / 64), (uint)rows, 1, _msTmp!, w.A, logits);
+        }
+        if (VulkanModelSiteLora.HasMagnitude(_msCur, LoraAdapter.LmHeadSite))
+        {
+            // DoRA head: logits = g (.) (W h + s A B h) per vocab row, on the raw logits before the soft-cap; the helper's own barriers order it after the delta.
+            ModelSiteDoraHelper.Mutant = ModelSiteMutant;
+            ModelSiteDoraHelper.ApplyG(_cmd, _msCur!, LoraAdapter.LmHeadSite, logits, rows, _vocab);
+            _pendingW.Clear(); _pendingR.Clear();
+        }
+        _msHead++;
     }
 
     private (VulkanDevice.Buffer Router, VulkanDevice.Buffer GateUp, VulkanDevice.Buffer Down) LoraDeltaScratch()

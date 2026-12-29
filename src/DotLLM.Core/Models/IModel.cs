@@ -500,7 +500,7 @@ public interface IModel : IDisposable
     void RestoreRecurrentState(object? checkpoint) { }
 
     /// <summary>
-    /// True when <see cref="ForwardWithRecurrentSnapshots"/> and
+    /// True when <see cref="ForwardWithRecurrentSnapshots(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, IMtpState?)"/> and
     /// <see cref="RestoreRecurrentStateToRow"/> are implemented: the model can record its
     /// model-owned recurrent state after every row of a multi-token forward and later roll back to
     /// any one of those rows without recomputing (issue #473).
@@ -530,8 +530,28 @@ public interface IModel : IDisposable
             $"{GetType().Name} does not record per-row recurrent snapshots (SupportsRecurrentRowSnapshots=false).");
 
     /// <summary>
+    /// True when the adapter-carrying overloads of the speculative verify fast paths are implemented wherever the base capability holds:
+    /// <see cref="ForwardWithRecurrentSnapshots(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, ILoraAdapter?, IMtpState?)"/> (with
+    /// <see cref="SupportsRecurrentRowSnapshots"/>), <c>ForwardGreedyArgMax</c> (with <see cref="SupportsDeviceGreedyVerify"/>) and <c>ForwardGumbelSampled</c> (with
+    /// <see cref="SupportsDeviceGumbelSampling"/>), each running the adapter-applied trunk exactly as <c>Forward(..., adapter, mtpState)</c> does (#2291). When false, a
+    /// request under an adapter verifies through the plain adapter forward and rolls back by checkpoint + replay. Default <see langword="false"/>.
+    /// </summary>
+    bool SupportsVerifyFastPathsWithAdapter => false;
+
+    /// <summary>
+    /// <see cref="ForwardWithRecurrentSnapshots(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, IMtpState?)"/> under a LoRA adapter (#2291): the recorded
+    /// snapshots are the adapter-applied trunk's. A <see langword="null"/> adapter is the base overload.
+    /// </summary>
+    /// <exception cref="NotSupportedException"><paramref name="adapter"/> is non-null and <see cref="SupportsVerifyFastPathsWithAdapter"/> is false.</exception>
+    ITensor ForwardWithRecurrentSnapshots(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
+                                          IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
+        => adapter is null
+            ? ForwardWithRecurrentSnapshots(tokenIds, positions, deviceId, kvCache, mtpState)
+            : throw new NotSupportedException($"{GetType().Name} does not run the recurrent-snapshot verify forward under a LoRA adapter (SupportsVerifyFastPathsWithAdapter=false).");
+
+    /// <summary>
     /// Sets the model-owned recurrent state to what it was right after row <paramref name="row"/>
-    /// of the most recent <see cref="ForwardWithRecurrentSnapshots"/> call — exactly the state a
+    /// of the most recent <see cref="ForwardWithRecurrentSnapshots(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, IMtpState?)"/> call — exactly the state a
     /// forward of only rows <c>0..row</c> would have left.
     /// </summary>
     /// <param name="row">
@@ -841,14 +861,14 @@ public interface IModel : IDisposable
             $"{GetType().Name} has no native MTP draft argmax (SupportsMtpArgMax=false); use ForwardMtp.");
 
     /// <summary>
-    /// True when <see cref="ForwardGreedyArgMax"/> is implemented: a verify forward that reduces every row's logits to its argmax on the device and
+    /// True when <see cref="ForwardGreedyArgMax(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, IMtpState?, bool, Span{int})"/> is implemented: a verify forward that reduces every row's logits to its argmax on the device and
     /// returns only the ids (#2239 V3b). Default <see langword="false"/>.
     /// </summary>
     bool SupportsDeviceGreedyVerify => false;
 
     /// <summary>
     /// A verify forward (<see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, ILoraAdapter?, IMtpState?)"/>, or
-    /// <see cref="ForwardWithRecurrentSnapshots"/> when <paramref name="recurrentRowSnapshots"/>) whose per-row logits are not returned: row <c>r</c>'s
+    /// <see cref="ForwardWithRecurrentSnapshots(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, IMtpState?)"/> when <paramref name="recurrentRowSnapshots"/>) whose per-row logits are not returned: row <c>r</c>'s
     /// argmax is written to <paramref name="argMaxIds"/>[r] under the <c>TensorPrimitives.IndexOfMax</c> contract (lowest index on a tie, the first NaN,
     /// +0 above -0) over the row the plain forward would have returned. Every side effect of the plain forward is identical. Only for an unconstrained
     /// greedy pipeline with no logit processors.
@@ -858,12 +878,25 @@ public interface IModel : IDisposable
     /// <param name="deviceId">As for <c>Forward</c>.</param>
     /// <param name="kvCache">As for <c>Forward</c>.</param>
     /// <param name="mtpState">As for <c>Forward</c>.</param>
-    /// <param name="recurrentRowSnapshots">Run as <see cref="ForwardWithRecurrentSnapshots"/>.</param>
+    /// <param name="recurrentRowSnapshots">Run as <see cref="ForwardWithRecurrentSnapshots(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, IMtpState?)"/>.</param>
     /// <param name="argMaxIds">Receives one token id per row.</param>
     /// <exception cref="NotSupportedException"><see cref="SupportsDeviceGreedyVerify"/> is false.</exception>
     void ForwardGreedyArgMax(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
                              IMtpState? mtpState, bool recurrentRowSnapshots, Span<int> argMaxIds)
         => throw new NotSupportedException($"{GetType().Name} has no device greedy verify (SupportsDeviceGreedyVerify=false).");
+
+    /// <summary>
+    /// <see cref="ForwardGreedyArgMax(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, IMtpState?, bool, Span{int})"/> under a LoRA adapter (#2291): the rows' argmax
+    /// is taken over the adapter-applied logits. A <see langword="null"/> adapter is the base overload.
+    /// </summary>
+    /// <exception cref="NotSupportedException"><paramref name="adapter"/> is non-null and <see cref="SupportsVerifyFastPathsWithAdapter"/> is false.</exception>
+    void ForwardGreedyArgMax(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter,
+                             IMtpState? mtpState, bool recurrentRowSnapshots, Span<int> argMaxIds)
+    {
+        if (adapter is not null)
+            throw new NotSupportedException($"{GetType().Name} has no device greedy verify under a LoRA adapter (SupportsVerifyFastPathsWithAdapter=false).");
+        ForwardGreedyArgMax(tokenIds, positions, deviceId, kvCache, mtpState, recurrentRowSnapshots, argMaxIds);
+    }
 
     /// <summary>
     /// True when <c>ForwardGumbelSampled</c> is implemented: the model draws the position-seeded Gumbel-max sample
@@ -883,7 +916,7 @@ public interface IModel : IDisposable
 
     /// <summary>
     /// A verify forward (<see cref="Forward(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, ILoraAdapter?, IMtpState?)"/>, or
-    /// <see cref="ForwardWithRecurrentSnapshots"/> when <paramref name="recurrentRowSnapshots"/>) whose per-row logits are not returned:
+    /// <see cref="ForwardWithRecurrentSnapshots(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, IMtpState?)"/> when <paramref name="recurrentRowSnapshots"/>) whose per-row logits are not returned:
     /// row <c>r</c>'s sample is written to <paramref name="sampledIds"/>[r] and equals <c>GumbelNoise.Sample(logits_r * invTemperature, seed,
     /// firstTokenIndex + r)</c> bit for bit. Every side effect of the plain forward (KV, recurrent state, MTP capture, DFlash taps) is identical.
     /// </summary>
@@ -892,7 +925,7 @@ public interface IModel : IDisposable
     /// <param name="deviceId">As for <c>Forward</c>.</param>
     /// <param name="kvCache">As for <c>Forward</c>.</param>
     /// <param name="mtpState">As for <c>Forward</c>.</param>
-    /// <param name="recurrentRowSnapshots">Run as <see cref="ForwardWithRecurrentSnapshots"/> (record per-row recurrent snapshots).</param>
+    /// <param name="recurrentRowSnapshots">Run as <see cref="ForwardWithRecurrentSnapshots(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, IMtpState?)"/> (record per-row recurrent snapshots).</param>
     /// <param name="seed">The request's Gumbel noise seed.</param>
     /// <param name="firstTokenIndex">Generation index of row 0's token; row r uses <c>firstTokenIndex + r</c>.</param>
     /// <param name="invTemperature">The F32 <c>1f / temperature</c> the temperature step multiplies by (1 when T = 1).</param>
@@ -915,6 +948,20 @@ public interface IModel : IDisposable
         if (!filter.IsNone)
             throw new NotSupportedException($"{GetType().Name} cannot filter a device Gumbel draw (SupportsDeviceGumbelFilter=false).");
         ForwardGumbelSampled(tokenIds, positions, deviceId, kvCache, mtpState, recurrentRowSnapshots, seed, firstTokenIndex, invTemperature, sampledIds);
+    }
+
+    /// <summary>
+    /// The filtered <c>ForwardGumbelSampled</c> under a LoRA adapter (#2291): every row's draw is over the adapter-applied logits. A <see langword="null"/> adapter is
+    /// the base overload.
+    /// </summary>
+    /// <exception cref="NotSupportedException"><paramref name="adapter"/> is non-null and <see cref="SupportsVerifyFastPathsWithAdapter"/> is false.</exception>
+    void ForwardGumbelSampled(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter,
+                              IMtpState? mtpState, bool recurrentRowSnapshots, ulong seed, int firstTokenIndex, float invTemperature,
+                              GumbelFilter filter, Span<int> sampledIds)
+    {
+        if (adapter is not null)
+            throw new NotSupportedException($"{GetType().Name} has no device Gumbel sampling under a LoRA adapter (SupportsVerifyFastPathsWithAdapter=false).");
+        ForwardGumbelSampled(tokenIds, positions, deviceId, kvCache, mtpState, recurrentRowSnapshots, seed, firstTokenIndex, invTemperature, filter, sampledIds);
     }
 
     /// <summary>

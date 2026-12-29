@@ -257,7 +257,7 @@ public sealed class VulkanQwen3MoeHybridTransformerModelForwardBatchTests
         // Conventional cache path (Strix Halo dev box) — the Qwen3.6-A3B GGUF is too
         // large (~28 GB) to keep in the repo or CI. The cache convention matches the
         // integration smoke test (Qwen3MoeHybridQ6KResidentSmokeTests).
-        string? env = Environment.GetEnvironmentVariable("DOTLLM_QWEN36_A3B_Q6_K_XL_GGUF");
+        string? env = TestModelSizeCap.EnvPath("DOTLLM_QWEN36_A3B_Q6_K_XL_GGUF");
         if (!string.IsNullOrWhiteSpace(env) && File.Exists(env)) return env;
 
         return TestFixtureResolver.ResolveFile([], "unsloth", "Qwen3.6-A3B-GGUF", ["Qwen3.6-A3B-UD-Q6_K_XL.gguf"], null).Path;

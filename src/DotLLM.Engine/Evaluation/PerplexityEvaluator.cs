@@ -184,6 +184,9 @@ public static class PerplexityEvaluator
         // [context][vocab], row i predicts token i+1) so a cross-engine KL can be computed offline over the
         // FULL vocabulary (not a top-k truncation). Multi-GB for long windows: point it at scratch.
         string? logitsDumpPath = Environment.GetEnvironmentVariable("DOTLLM_PPL_LOGITS_DUMP");
+        // DOTLLM_PPL_LOGITS_DUMP_SCORED_ONLY=1 writes only the rows llama.cpp's --kl-divergence-base stores (rows [context/2, context-2], one half
+        // window) so a long-context (4096) cross-engine KL fits on a tight disk; scripts/kld_compare.py takes --scored-only for that layout (#2405).
+        bool dumpScoredOnly = Environment.GetEnvironmentVariable("DOTLLM_PPL_LOGITS_DUMP_SCORED_ONLY") == "1";
         using FileStream? logitsDump = string.IsNullOrEmpty(logitsDumpPath)
             ? null : new FileStream(logitsDumpPath, FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 20);
 
@@ -224,9 +227,12 @@ public static class PerplexityEvaluator
             windows++;
             if (logitsDump is not null)
             {
-                long bytes = (long)context * vocab * sizeof(float);
+                long firstRow = dumpScoredOnly ? context / 2 : 0;
+                long rowCount = dumpScoredOnly ? context - 1 - firstRow : context;
+                long bytes = rowCount * vocab * sizeof(float);
+                long baseOff = firstRow * vocab * sizeof(float);
                 for (long off = 0; off < bytes; off += 1 << 30)
-                    logitsDump.Write(new ReadOnlySpan<byte>((void*)(logits.DataPointer + (nint)off), (int)Math.Min(1 << 30, bytes - off)));
+                    logitsDump.Write(new ReadOnlySpan<byte>((void*)(logits.DataPointer + (nint)(baseOff + off)), (int)Math.Min(1 << 30, bytes - off)));
             }
 
             double windowNll = 0;

@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
@@ -95,7 +96,7 @@ public sealed class Qwen35MoeCpuDispatchTests : IDisposable
     [SkippableFact]
     public void CreateCpuModelFromGguf_RealQwen36_35B_DispatchesToHybridModel()
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_QWEN36_35B_A3B_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_QWEN36_35B_A3B_GGUF");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path),
             "DOTLLM_QWEN36_35B_A3B_GGUF not set / file missing — real-model dispatch smoke skipped.");
 

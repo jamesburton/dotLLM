@@ -43,13 +43,14 @@ internal sealed class GumbelHostDrawerHolder : IDisposable
     internal GumbelHostLogitsDrawer Drawer => _drawer ??= new GumbelHostLogitsDrawer(_device, _spvDir ?? throw new InvalidOperationException("Gumbel shaders unavailable."));
 
     public void ForwardGumbelSampled(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache, IMtpState? mtpState,
-        bool recurrentRowSnapshots, ulong seed, int firstTokenIndex, float invTemperature, GumbelFilter filter, Span<int> sampledIds)
+        bool recurrentRowSnapshots, ulong seed, int firstTokenIndex, float invTemperature, GumbelFilter filter, Span<int> sampledIds,
+        DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         if (!Available) throw new NotSupportedException($"{_model.GetType().Name}: device Gumbel sampling unavailable.");
         if (!filter.IsNone && !FilterAvailable) throw new NotSupportedException($"{_model.GetType().Name}: filtered device Gumbel sampling unavailable.");
         if (sampledIds.Length < tokenIds.Length) throw new ArgumentException("sampledIds is shorter than the row count.", nameof(sampledIds));
         Drawer.ForwardGumbelSampled(_model, tokenIds, positions, kvCache, mtpState, recurrentRowSnapshots, seed, firstTokenIndex,
-            invTemperature, filter, sampledIds);
+            invTemperature, filter, sampledIds, adapter);
     }
 
     public void ForwardBatchGumbelSampled(IReadOnlyList<SequenceForwardRequest> requests, int deviceId, ReadOnlySpan<GumbelDraw> draws,

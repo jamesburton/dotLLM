@@ -23,6 +23,10 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     private nint _loraTmp;            // [rows, rank], BF16 (default) or F32
     private long _loraTmpBytes;
     private ILoraAdapter? _loraValidated;
+    private CudaModelSiteLora? _modelSite;   // #2332: LM-head LoRA (factors: _loraWeights' (ModelLayerIndex, lm_head) entry); the embedding delta is added to the host rows
+
+    /// <summary>Test seam: the embedding / LM-head LoRA applier (mutants, launch count).</summary>
+    internal CudaModelSiteLora? ModelSiteLoraForTest => _modelSite;
 
     private ITensor ForwardWithAdapter(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache,
         ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly)
@@ -90,6 +94,20 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
             old?.Dispose();
             _loraReleased?.Watch(adapter);   // #2143: freed when the registry releases it
         }
+        if (LoraModelSites.Head(adapter) is not null || adapter.HasDora)
+        {
+            // DoRA g (#2333): the embedding table is read in place from the mapped GGUF the host rows decode from, the head from its raw quantized device copy. A Hadamard-latent table (Bonsai) stores
+            // rotated rows, but the adapter and peft's norms live in the original basis (the vocabulary-axis norm is not rotation-invariant, and dW is not rotated): each stored row is streamed through the
+            // inverse Hadamard and folded into the norms in one pass (CudaModelSiteLora.ComputeGInPrimalBasis); no rotated or merged table is built.
+            _modelSite ??= new CudaModelSiteLora(_kernels) { DoraTables = site =>
+            {
+                CudaModelSiteLora.RowBasis? primal = _hadamard is { } h ? (rows, count, width) => h.RotateInverseInPlaceHost(rows, count, width) : null;
+                return site == LoraAdapter.EmbedTokensSite ? new CudaModelSiteLora.DoraTable(_embedDataBase + (nint)_embedDataOffset, _tokenEmbedQt, ToPrimal: primal)
+                    : new CudaModelSiteLora.DoraTable(_outputDevice, _outputQt, OnDevice: true, ToPrimal: primal);
+            } };
+            _modelSite.RequireKernels(nameof(CudaQwen3HybridDenseTransformerModel), f16Activations: false);
+            _modelSite.EnsureScratch(adapter, rows);   // #2332: LM-head stage-1 scratch, admitted before the forward (the embedding delta is added to the host rows)
+        }
         long needBytes = (long)rows * adapter.Rank * (LoraTmpBf16 ? sizeof(ushort) : sizeof(float));
         if (_loraTmp == 0 || _loraTmpBytes < needBytes)
         {
@@ -141,6 +159,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
         while (_loraReleasedRoots.TryDequeue(out var root))
         {
             if (_loraValidated is { } v && ReferenceEquals(LoraAdapterIdentity.Root(v), root)) _loraValidated = null;
+            _modelSite?.Release(root);
+            _tailSite?.Release(root);
             if (_loraWeights is { } staged && ReferenceEquals(LoraAdapterIdentity.Root(staged.Source), root))
             {
                 _loraWeights = null;
@@ -163,12 +183,15 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     private void ValidateLoraAdapter(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaQwen3HybridDenseTransformerModel));   // #2171
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaQwen3HybridDenseTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171; layer-site DoRA stays refused (#2375), the two model sites apply it (#2333)
         var entries = adapter.EnumerateWeights()
             ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites; the Qwen3.5 hybrid validates every site before compute.");
         var kinds = _layout.LayerKind;
+        // #2332: the embedding / LM-head sites are admitted once (a head-only instance, the first layers of a split model, has no LM head); applied by CudaModelSiteLora / the host embedding rows.
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(CudaQwen3HybridDenseTransformerModel), Config.VocabSize, Config.HiddenSize, new ModelSiteSupport(Embedding: true, Head: !_isHeadOnly, Dora: true));
         foreach (var (layer, proj, region, w) in entries)
         {
+            if (LoraModelSites.IsModelSiteEntry(layer)) continue;
             if (region != LoraRegion.Any)
                 throw new NotSupportedException($"LoRA adapter '{adapter.Name}': region-scoped entries ('{proj}', {region}) are not supported by the Qwen3.5 hybrid.");
             if ((uint)layer >= (uint)_layers.Length)
@@ -244,8 +267,35 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
 
     internal LoraMutantCuda LoraMutCuda { get; set; }
 
+    private CudaModelSiteLora? _tailSite;   // #2333: the split host's CPU-tail LM-head DoRA g (host F16 read by the tail; this model owns the CUDA context its device copy needs)
+
+    /// <summary>
+    /// Split host only (#2333): builds, once per adapter, the F16 DoRA g of the CPU tail's LM head from the tail's base table (<paramref name="headTable"/>: host pointer, quant type, and for a
+    /// Hadamard-folded head the row restore to the original basis). Call before the head half runs, so a refusal leaves both halves untouched. A no-op for plain LoRA.
+    /// </summary>
+    /// <param name="tailWindow">The tail's adapter window (the head site, no embedding).</param>
+    /// <param name="headTable">The tail's lm_head table.</param>
+    internal void PrepareTailHeadDora(ILoraAdapter tailWindow, CudaModelSiteLora.DoraTable headTable)
+    {
+        if (!tailWindow.HasDora) return;
+        _context.MakeCurrent();
+        _tailSite ??= new CudaModelSiteLora(_kernels);
+        _tailSite.DoraTables = site => site == LoraAdapter.LmHeadSite ? headTable : null;
+        _tailSite.EnsureDora(tailWindow);
+    }
+
+    /// <summary>The host F16 g of the tail's LM head for <paramref name="tailWindow"/> (the tail applies it), 0 for plain LoRA.</summary>
+    internal nint TailHeadDoraG(ILoraAdapter tailWindow) => _tailSite?.HostHeadG(tailWindow) ?? 0;
+
+    /// <summary>Test seam: the tail's DoRA site (mutants, the bounce counter).</summary>
+    internal CudaModelSiteLora? TailSiteForTest => _tailSite;
+
     private void DisposeLora()
     {
+        _tailSite?.Dispose();
+        _tailSite = null;
+        _modelSite?.Dispose();
+        _modelSite = null;
         _loraWeights?.Dispose();
         if (_loraTmp != 0) { CudaDriverApi.cuMemFree_v2(_loraTmp); _loraTmp = 0; }
     }

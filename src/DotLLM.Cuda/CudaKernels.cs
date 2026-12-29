@@ -79,7 +79,10 @@ public sealed unsafe partial class CudaKernels : IDisposable
     private readonly CudaModule? _loraDeltaQ8Module;
     private readonly nint _loraBReduceQ8Func, _loraAApplyQ8Func;
     private readonly CudaModule? _loraDeltaF16ActModule;
+    private readonly CudaModule? _loraEmbedGatherModule;
     private readonly nint _loraBReduceF16ActFunc, _loraAApplyF16ActFunc;
+    private readonly nint _loraScaleColsF32Func, _loraScaleColsF16Func;   // lora_embed_gather.ptx: DoRA per-feature scale (#2333)
+    private readonly nint _loraEmbedGatherFunc;   // lora_embed_gather_f16.ptx (#2332)
     private readonly CudaModule _quantizedGemvF32InModule;
     private readonly CudaModule? _quantizedGemvMmqModule;
     private readonly nint _quantizedGemvQ2_KMmqFunc;
@@ -479,6 +482,9 @@ public sealed unsafe partial class CudaKernels : IDisposable
     // Q4_1 in-place kernels (q4_1_gemv.cu, #1172): dense GEMV / multi-token GEMM (F16 and F32 activations) and the MoE
     // grouped GEMV. Optional module; every entry is 0 on a stale PTX tree and the callers keep their old paths.
     private readonly CudaModule? _q4_1Module;
+    private readonly CudaModule? _moeRouterQ8Module;
+    private readonly nint _moeRouterQ8Func;
+    private readonly nint _moeRouterBf16Func;
     private readonly nint _quantizedGemvQ4_1Func;
     private readonly nint _quantizedGemmQ4_1F16Func;
     private readonly nint _quantizedGemvQ4_1F32Func;
@@ -563,6 +569,8 @@ public sealed unsafe partial class CudaKernels : IDisposable
     private readonly nint _sigmoidF32Func;
     private readonly nint _siluF32Func;
     private readonly nint _sigmoidMulF32Func;
+    private readonly CudaModule? _museGlimmerModule;      // #2411: muse_glimmer.ptx (gated-attention output gate)
+    private readonly nint _sigmoidGateMulF16Func;
     private readonly nint _deinterleaveQGateF32Func;
     private readonly nint _deinterleaveGdnQkvF32Func;
     private readonly nint _dequantQ6_KF32Func;
@@ -837,6 +845,15 @@ public sealed unsafe partial class CudaKernels : IDisposable
             _loraDeltaF16ActModule = CudaModule.LoadFromFile(loraDeltaActPath);
             _loraBReduceF16ActFunc = _loraDeltaF16ActModule.TryGetFunction("lora_delta_b_reduce_f16act");
             _loraAApplyF16ActFunc = _loraDeltaF16ActModule.TryGetFunction("lora_delta_a_apply_f16act");
+        }
+        // Optional (#2332): the embedding-LoRA column gather; HasLoraEmbedGather is false on a stale PTX directory.
+        string loraEmbedGatherPath = Path.Combine(ptxDir, "lora_embed_gather.ptx");
+        if (File.Exists(loraEmbedGatherPath))
+        {
+            _loraEmbedGatherModule = CudaModule.LoadFromFile(loraEmbedGatherPath);
+            _loraEmbedGatherFunc = _loraEmbedGatherModule.TryGetFunction("lora_embed_gather_f16");
+            _loraScaleColsF32Func = _loraEmbedGatherModule.TryGetFunction("lora_scale_cols_f32");
+            _loraScaleColsF16Func = _loraEmbedGatherModule.TryGetFunction("lora_scale_cols_f16");
         }
         _quantizedGemvF32InModule = CudaModule.LoadFromFile(Path.Combine(ptxDir, "quantized_gemv_f32in.ptx"));
         _i2sGemvModule = CudaModule.LoadFromFile(Path.Combine(ptxDir, "i2_s_gemv.ptx"));
@@ -1426,6 +1443,15 @@ public sealed unsafe partial class CudaKernels : IDisposable
             _moeGroupedGemvIQ4_XSFunc = _moeGroupedGemvModule.TryGetFunction("moe_grouped_gemv_iq4_xs_f16");
         }
 
+        // Optional (#2239): Q8_0 router GEMM, F32 activations, one launch for all tokens. HasMoeRouterQ8 is false on a stale PTX directory.
+        string moeRouterQ8Path = Path.Combine(ptxDir, "moe_router_q8_0.ptx");
+        if (File.Exists(moeRouterQ8Path))
+        {
+            _moeRouterQ8Module = CudaModule.LoadFromFile(moeRouterQ8Path);
+            _moeRouterQ8Func = _moeRouterQ8Module.TryGetFunction("moe_router_q8_0_f32in");
+            _moeRouterBf16Func = _moeRouterQ8Module.TryGetFunction("moe_router_bf16_f32in");
+        }
+
         string q4_1Path = Path.Combine(ptxDir, "q4_1_gemv.ptx");
         if (File.Exists(q4_1Path))
         {
@@ -1544,6 +1570,15 @@ public sealed unsafe partial class CudaKernels : IDisposable
             _sigmoidMulF32Func = _elementwiseF32Module.TryGetFunction("sigmoid_mul_f32");
             _deinterleaveQGateF32Func = _elementwiseF32Module.TryGetFunction("deinterleave_qgate_f32");
             _deinterleaveGdnQkvF32Func = _elementwiseF32Module.TryGetFunction("deinterleave_gdn_qkv_f32");
+        }
+
+        // Muse Glimmer (#2411): F16 sigmoid(gate) * attention-output kernel. Optional so a stale PTX directory still loads;
+        // HasMuseGlimmerKernels gates the forward.
+        string museGlimmerPath = Path.Combine(ptxDir, "muse_glimmer.ptx");
+        if (File.Exists(museGlimmerPath))
+        {
+            _museGlimmerModule = CudaModule.LoadFromFile(museGlimmerPath);
+            _sigmoidGateMulF16Func = _museGlimmerModule.TryGetFunction("sigmoid_gate_mul_f16");
         }
 
         // Gemma-4 (DiffusionGemma AR) F32 helper kernels — optional PTX. Absent on
@@ -2099,6 +2134,24 @@ public sealed unsafe partial class CudaKernels : IDisposable
     public bool HasElementwiseF32 =>
         _sigmoidF32Func != 0 && _siluF32Func != 0 && _sigmoidMulF32Func != 0;
 
+    /// <summary>True when muse_glimmer.ptx (the F16 gated-attention output gate, #2411) is loaded.</summary>
+    public bool HasMuseGlimmerKernels => _sigmoidGateMulF16Func != 0;
+
+    /// <summary>
+    /// Muse Glimmer gated attention (#2411): <c>a[i] = a[i] * sigmoid(g[i])</c> in place over <paramref name="n"/> F16 elements
+    /// (<paramref name="a"/> the attention output, <paramref name="g"/> the <c>attn_gate</c> projection of the normed block input).
+    /// </summary>
+    public void LaunchSigmoidGateMulF16(nint a, nint g, int n, nint stream)
+    {
+        if (n <= 0) return;
+        nint aArg = a, gArg = g;
+        int nArg = n;
+        void** args = stackalloc void*[] {&aArg, &gArg, &nArg};
+        CudaDriverApi.cuLaunchKernel(_sigmoidGateMulF16Func,
+                (uint)((n + 255) / 256), 1, 1, 256, 1, 1,
+                0, stream, (nint)args, 0).ThrowOnError();
+    }
+
     /// <summary>
     /// True when the gather-kernel de-interleave replacements for the hybrid-model decode
     /// host loops (Q+Gate split, GDN Q/K/V split) are loaded. When false, callers must fall
@@ -2457,6 +2510,45 @@ public sealed unsafe partial class CudaKernels : IDisposable
         int outArg = outDim, rankArg = rank, rowsArg = rows, tm = (int)tmpMode, fb = factorsBf16 ? 1 : 0; float scaleArg = scale;
         void** args = stackalloc void*[] { &tmpArg, &aArg, &yArg, &outArg, &rankArg, &rowsArg, &scaleArg, &tm, &fb };
         CudaDriverApi.cuLaunchKernel(_loraAApplyF16ActFunc, (uint)((outDim + 127) / 128), rowTiles, 1, 128, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    private static long _moeRouterBf16Launches;
+    /// <summary>Test seam (#2239): number of <see cref="LaunchMoeRouterBf16"/> launches in this process, to prove a host selected the BF16 router kernel without relying on its numerics differing from cuBLAS.</summary>
+    internal static long MoeRouterBf16Launches => Interlocked.Read(ref _moeRouterBf16Launches);
+    /// <summary>Test seam (#2239): forces the BF16 router kernel's mutant (1 = truncate mantissa, 2 = drop sign) on every launch that passes none; 0 in production.</summary>
+    internal static int MoeRouterBf16MutantOverrideForTest;
+
+    /// <summary>True when the BF16 router kernel (<c>moe_router_bf16_f32in</c> in moe_router_q8_0.ptx) is loaded.</summary>
+    public bool HasMoeRouterBf16 => _moeRouterBf16Func != 0;
+
+    /// <summary>
+    /// #2239: <c>logits[t, e] = W_bf16[e, :] . x_f32[t, :]</c> for <paramref name="tokens"/> rows in one launch, BF16 weights read in place (2 bytes per element, widened in
+    /// registers), F32 activations and accumulation. <paramref name="mutant"/> is a test seam: 1 = truncate each weight's mantissa, 2 = drop the sign; 0 in production.
+    /// </summary>
+    public void LaunchMoeRouterBf16(nint routerBf16, nint xF32, nint logitsF32, int experts, int hidden, int tokens, nint stream, int mutant = 0)
+    {
+        if (_moeRouterBf16Func == 0) throw new NotSupportedException("moe_router_bf16_f32in is missing from moe_router_q8_0.ptx (stale PTX directory); rebuild native/ptx or set DOTLLM_MOE_ROUTER=f32.");
+        Interlocked.Increment(ref _moeRouterBf16Launches);
+        nint wArg = routerBf16, xArg = xF32, yArg = logitsF32;
+        int nArg = experts, kArg = hidden, mArg = mutant != 0 ? mutant : MoeRouterBf16MutantOverrideForTest;
+        void** args = stackalloc void*[] { &wArg, &xArg, &yArg, &nArg, &kArg, &mArg };
+        CudaDriverApi.cuLaunchKernel(_moeRouterBf16Func, (uint)experts, (uint)tokens, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    /// <summary>True when the Q8_0 router kernel (moe_router_q8_0.ptx) is loaded.</summary>
+    public bool HasMoeRouterQ8 => _moeRouterQ8Func != 0;
+
+    /// <summary>
+    /// #2239: <c>logits[t, e] = W_q8_0[e, :] . x_f32[t, :]</c> for <paramref name="tokens"/> rows in one launch (<paramref name="experts"/> x <paramref name="tokens"/> blocks), F32 accumulate.
+    /// A 1-token launch is bit-identical to <see cref="LaunchQuantizedGemvF32In"/>.
+    /// </summary>
+    public void LaunchMoeRouterQ8(nint routerQ8, nint xF32, nint logitsF32, int experts, int hidden, int tokens, nint stream)
+    {
+        if (_moeRouterQ8Func == 0) throw new NotSupportedException("moe_router_q8_0.ptx is missing from the PTX directory (stale build); rebuild native/ptx or leave DOTLLM_MOE_ROUTER unset (F32 router).");
+        nint wArg = routerQ8, xArg = xF32, yArg = logitsF32;
+        int nArg = experts, kArg = hidden;
+        void** args = stackalloc void*[] { &wArg, &xArg, &yArg, &nArg, &kArg };
+        CudaDriverApi.cuLaunchKernel(_moeRouterQ8Func, (uint)experts, (uint)tokens, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 
     /// <summary>Quantized GEMV with FP32 input: y_f32[n] = W_q8_0[n,k] @ x_f32[k].</summary>
@@ -9324,6 +9416,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
         _loraDeltaF16Module?.Dispose();
         _loraDeltaQ8Module?.Dispose();
         _loraDeltaF16ActModule?.Dispose();
+        _loraEmbedGatherModule?.Dispose();
         _quantizedGemvF32InModule.Dispose();
         _quantizedGemvMmqModule?.Dispose();
         _i2sGemvModule.Dispose();
@@ -9370,6 +9463,7 @@ public sealed unsafe partial class CudaKernels : IDisposable
         _groupRmsNormF32Module?.Dispose();
         _reluSquaredInplaceF32Module?.Dispose();
         _elementwiseF32Module?.Dispose();
+        _museGlimmerModule?.Dispose();
         _gemma4F32Module?.Dispose();
     }
 }

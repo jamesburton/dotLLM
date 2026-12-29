@@ -52,4 +52,15 @@ public sealed class Qwen3HybridDenseAdapterSpeculationTests : IDisposable
     [Fact]
     public void VerifyAndReplayPrimitives_UnderAdapter()
         => AdapterSpeculationChecks.VerifyAndReplayPrimitives_UnderAdapter(_dir, Cpu, _out);
+
+    private static readonly Qwen4ExpMtpAdapterChecks.FastHooks Hooks = new(
+        (m, arm) => arm == FastArm.Snapshots ? ((Qwen3HybridDenseTransformerModel)m).AdapterSnapshotForwards : 0,
+        (m, arm) => { if (arm == FastArm.Snapshots) ((Qwen3HybridDenseTransformerModel)m).DropAdapterInSnapshotForward = true; });
+
+    /// <summary>#2291 fast: under an adapter a rejection restores a recorded row on the CPU hybrid, as without one.</summary>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void RowSnapshotVerify_UnderAdapter_IsTaken_AndMatchesReplay(int k)
+        => AdapterSpeculationChecks.FastPath_UnderAdapter_IsTaken_AndMatchesReplay(_dir, Cpu, k, FastArm.Snapshots, Hooks, _out);
 }

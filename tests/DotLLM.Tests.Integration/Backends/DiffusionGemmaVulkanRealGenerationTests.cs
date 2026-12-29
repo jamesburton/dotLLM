@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Diagnostics;
 using DotLLM.Core.Configuration;
 using DotLLM.Engine;
@@ -40,7 +41,7 @@ public sealed class DiffusionGemmaVulkanRealGenerationTests
     {
         Skip.If(Environment.GetEnvironmentVariable("DOTLLM_SKIP_VULKAN") == "1", "DOTLLM_SKIP_VULKAN=1");
         Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan loader or physical device available on this host.");
-        string? path = Environment.GetEnvironmentVariable(ModelPathEnvVar);
+        string? path = TestModelSizeCap.EnvPath(ModelPathEnvVar);
         Skip.If(string.IsNullOrWhiteSpace(path) || !File.Exists(path),
             $"Set {ModelPathEnvVar} to a diffusion-gemma GGUF (e.g. diffusiongemma-26B-A4B-it-Q4_K_M.gguf) to run this generation test.");
 

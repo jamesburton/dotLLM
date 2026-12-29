@@ -415,6 +415,15 @@ public sealed unsafe partial class VulkanOlalaTransformerModel : IModel
         return kern;
     }
 
+    /// <summary>Like <see cref="Kernel"/> but the shader is exactly <paramref name="name"/> (no activation-arm suffix): kernels whose buffers have a fixed element type.</summary>
+    private OlalaKernel KernelExact(string key, string name, int buffers, int pushWords, params uint[] spec)
+    {
+        string k = key + "|" + name;
+        if (!_kernels.TryGetValue(k, out var kern))
+            _kernels[k] = kern = new OlalaKernel(_device, _spvDir, name, buffers, pushWords, spec);
+        return kern;
+    }
+
     private static string Wt(QuantizationType qt) => qt switch
     {
         QuantizationType.Q8_0 => "q8_0", QuantizationType.Q6_K => "q6_k", QuantizationType.BF16 => "bf16",
@@ -588,8 +597,11 @@ public sealed unsafe partial class VulkanOlalaTransformerModel : IModel
         _pendingW.Clear(); _pendingR.Clear();
         _spT0 = System.Diagnostics.Stopwatch.GetTimestamp();
 
-        var embK = Kernel("emb", "olala_embed_" + Wt(_embed.Qt), 3, 2);
-        Run(embK, 1u << 2, [(uint)_hidden, (uint)_vocab], (uint)Tc, 1, 1, _embed.Buf, _ids, _res);
+        if (!RecordEmbeddingWithLora(ids))   // #2333: the embed_tokens site joins the table rows inside the gather, before the L2 normalisation
+        {
+            var embK = Kernel("emb", "olala_embed_" + Wt(_embed.Qt), 3, 2);
+            Run(embK, 1u << 2, [(uint)_hidden, (uint)_vocab], (uint)Tc, 1, 1, _embed.Buf, _ids, _res);
+        }
         Sp("embed");
         TraceBuf("embed", _res, Tc, _hidden);
 
@@ -620,6 +632,7 @@ public sealed unsafe partial class VulkanOlalaTransformerModel : IModel
             logits = _logits;
             long xOff = lastOnly ? (long)(Tc - 1) * _hidden : 0;
             Gemv(_output, _res, logits, logitRows, f32Out: true, xOff: xOff);
+            RecordHeadLora(logits, logitRows, xOff);   // #2333: the lm_head site, onto the base logits
             Sp("lm_head");
         }
         _submit.SubmitAndWait();

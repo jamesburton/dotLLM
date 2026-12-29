@@ -12,6 +12,12 @@ public interface ILoraAdapterView : ILoraAdapter
 {
     /// <summary>The adapter whose factors this view reads.</summary>
     ILoraAdapter Inner { get; }
+
+    /// <summary>
+    /// True when this view hides entries or properties that an admission validator must see (a layer window drops the entries outside it, a DoRA-free view reports no DoRA).
+    /// <see cref="LoraAdmission"/> refuses such a view (#2401). A view that enumerates every entry faithfully (a blend weight) leaves this false.
+    /// </summary>
+    bool NarrowsAdmission => false;
 }
 
 /// <summary>

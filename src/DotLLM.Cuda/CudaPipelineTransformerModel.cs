@@ -228,6 +228,10 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
     /// KV-cache; pass null for a cacheless prefill.
     /// </remarks>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache)
+        => ForwardOwned(tokenIds, positions, kvCache, owner: null);
+
+    // The owner (the applied adapter, null = base) travels as an argument: a split host holds no adapter field (LoraLayerWindows caches per adapter).
+    private ITensor ForwardOwned(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache, ILoraAdapter? owner)
     {
         if (tokenIds.Length != positions.Length)
             throw new ArgumentException("tokenIds and positions must have the same length.");
@@ -236,6 +240,9 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
             throw new ArgumentException(
                 $"Expected a {nameof(CudaPipelineKvCache)} from {nameof(CreateKvCache)}, got {kvCache.GetType().Name}.",
                 nameof(kvCache));
+
+        // #2359: the pipeline cache holds adapter-dependent K/V on both stages: bound to the adapter that wrote it before either stage touches it (position 0 rebinds).
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Bind(pipeline, owner, positions);
 
         int seqLen = tokenIds.Length;
 
@@ -275,7 +282,7 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
     /// <remarks>Read-only and cached per adapter (a decode step pays one table lookup): sites, shapes, region and rank on both stages' windows.</remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, nameof(CudaPipelineTransformerModel));   // #2171: first, so it names DoRA before anything reads the model
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaPipelineTransformerModel), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171: first, so it names a layer-level DoRA before anything reads the model (#2375); the model sites apply it (#2333)
         DrainReleasedLoraAdapters();   // #2143: adapters the registry released since (LoraAdapterLifetime); queues the frees only, so any thread
         if (LoraWindows.IsAdmitted(adapter)) return;   // the decode hot path: one table lookup
         LoraWindows.Admit(adapter, w =>
@@ -291,13 +298,36 @@ public sealed unsafe class CudaPipelineTransformerModel : IModel
     {
         if (adapter is null) return Forward(tokenIds, positions, deviceId, kvCache);
         RequireAdapterAcceptable(adapter);
+        var applied = KvAdapterOwnership.Applied(adapter);   // a zero-scale adapter is the base model's cache owner (#2359)
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.Require(kvCache, applied, positions);   // before either stage stages anything
         var w = LoraWindows.Applied(adapter);   // null where the adapter has no entry on a stage's layers: that stage runs its base path
-        if (w[0] is { } w0) _stage0.PrepareAdapter(w0);
-        if (w[1] is { } w1) _stage1.PrepareAdapter(w1);
+        if (w[0] is { } w0) _stage0.PrepareAdapter(w0, tokenIds.Length);   // #2332: stage 0 embeds (rows = the prompt)
+        if (w[1] is { } w1) _stage1.PrepareAdapter(w1, 1);                  // stage 1 runs the head on the last row
         _stage0.SelectAdapter(w[0]);
         _stage1.SelectAdapter(w[1]);
-        try { return Forward(tokenIds, positions, deviceId, kvCache); }
+        try { return ForwardOwned(tokenIds, positions, kvCache, applied); }
         finally { _stage0.SelectAdapter(null); _stage1.SelectAdapter(null); }
+    }
+
+    /// <summary>Test seam (#2359 mutant): turns the KV-cache adapter-ownership guard off.</summary>
+    internal bool LoraOwnershipGuardDisabled { get; set; }
+
+    /// <inheritdoc/>
+    /// <remarks>#2359: every cache of the batch is checked against its request's adapter before any request runs, then each request runs its own forward.</remarks>
+    public IReadOnlyList<ITensor> ForwardBatch(IReadOnlyList<SequenceForwardRequest> requests, int deviceId)
+    {
+        ArgumentNullException.ThrowIfNull(requests);
+        if (requests.Count == 0) return Array.Empty<ITensor>();
+        if (!LoraOwnershipGuardDisabled) KvAdapterOwnership.RequireBatch(requests);
+        var results = new ITensor[requests.Count];
+        for (int i = 0; i < requests.Count; i++)
+        {
+            var r = requests[i];
+            results[i] = r.LastTokenLogitsOnly
+                ? ((IModel)this).Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter, mtpState: null, lastTokenLogitsOnly: true)
+                : Forward(r.TokenIds.Span, r.Positions.Span, deviceId, r.KvCache, r.Adapter);
+        }
+        return results;
     }
 
     /// <summary>
@@ -369,6 +399,7 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
         _cublas = cublas;
         _kernels = kernels;
         _weights = weights;
+        _lora = new CudaWindowLora { DoraTables = CudaModelSiteLora.TablesFromWeights(weights, null) };   // #2333: DoRA g from this stage's own device tables
         _state = state;
         _layerCount = layerCount;
         _firstLayer = firstLayer;
@@ -488,6 +519,7 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
             _weights.TokenEmbedDevice, _weights.TokenEmbedQuantType,
             _state.TokenIdsDevice, _state.HiddenState,
             seqLen, _config.HiddenSize, s);
+        _lora.ApplyEmbedding(_state.TokenIdsDevice, _state.HiddenState, seqLen, s);   // #2332: embedding LoRA on the F16 rows (no-op without a selected window / the site)
 
         RunLayers(positions, seqLen, kvCache);
     }
@@ -524,13 +556,13 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
 
     // ── LoRA (#2143): this stage's window of the adapter, staged on THIS device ──
 
-    private readonly CudaWindowLora _lora = new();
+    private readonly CudaWindowLora _lora;
 
     /// <summary>Stages the adapter window's F16 factors on this stage's own device (admitted against its free VRAM) and sizes the delta scratch. Before any stage runs.</summary>
-    internal void PrepareAdapter(ILoraAdapter window)
+    internal void PrepareAdapter(ILoraAdapter window, int siteRows = 1)
     {
         _context.MakeCurrent();
-        _lora.PrepareOne(window, _config, _kernels, _stream.Handle, _state);
+        _lora.PrepareOne(window, _config, _kernels, _stream.Handle, _state, siteRows);
     }
 
     /// <summary>Applies a prepared window (layer indices local to this stage) in the next forwards, or none when null (the staged factors stay resident).</summary>
@@ -540,7 +572,7 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
     internal void ReleaseAdapter(ILoraAdapter adapter) => _lora.Release(adapter);
 
     /// <summary>Refuses, before any compute, an adapter entry of this stage's window with no hook or a wrong shape.</summary>
-    internal void ValidateAdapter(ILoraAdapter window) => CudaWindowLora.Validate(window, _layerCount, _weights);
+    internal void ValidateAdapter(ILoraAdapter window) => CudaWindowLora.Validate(window, _layerCount, _weights, _config.VocabSize, _config.HiddenSize);
 
     private void Lora(int layer, string proj, nint xDev, nint yDev, int seqLen)
         => _lora.Apply(layer, proj, xDev, yDev, seqLen, _state, _stream.Handle, _cublas.Handle);
@@ -688,6 +720,7 @@ internal sealed unsafe class CudaPipelineStage : IDisposable
             Project(_weights.OutputWeightQuant, _weights.OutputQuantType, _weights.OutputWeight,
                 _state.NormOutput, _state.LogitsF16,
                 _weights.OutputOutputDim, _weights.OutputInputDim, 1, s, cublasH);
+            _lora.ApplyHead(_state.NormOutput, _state.LogitsF16, 1, s);   // #2332: LM-head LoRA on the raw logits
 
             _kernels.LaunchConvertF16ToF32(_state.LogitsF16, _state.LogitsF32, vocabSize, s);
         }

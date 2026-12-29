@@ -1,0 +1,34 @@
+#version 450
+// DoRA at a transformer layer site (#2375): y[r, c] = g[c] * y[r, c] + (1 - g[c]) * b[c], F32 in place.
+//
+// y already holds W0 x + b + s B A x (the base product, the site's bias, then the LoRA delta); peft's DoRA is y = g (W0 x + s B A x) + b, with the bias NOT scaled.
+// So the per-output scale multiplies base plus delta, and the bias term is put back: g * (y_nobias) + b = g * y + (1 - g) * b. hasBias == 0: y *= g.
+// g is F16 (two per uint word), one per OUTPUT feature, built once on the host from the quantized base weight read in place (norm over the input axis).
+// shift != 0 reads g[(c + shift) % cols]: a deliberately wrong application used only by the mutant tests.
+//
+// Dispatch: workgroup (256,1,1), groupCount (ceil(rows * cols / 256), 1, 1).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer BufG { uint gHalf[]; };
+layout(set = 0, binding = 1, std430) buffer BufY { float y[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufB { float bias[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint cols;
+    uint hasBias;
+    uint shift;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.rows * pc.cols) return;
+    uint c = i % pc.cols;
+    uint e = pc.shift == 0u ? c : (c + pc.shift) % pc.cols;
+    vec2 h = unpackHalf2x16(gHalf[e >> 1]);
+    float g = (e & 1u) == 0u ? h.x : h.y;
+    float v = g * y[i];
+    if (pc.hasBias != 0u) v += (1.0 - g) * bias[c];
+    y[i] = v;
+}

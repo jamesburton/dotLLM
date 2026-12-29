@@ -317,6 +317,7 @@ public sealed partial class VulkanMamba3TransformerModel : IModel
         ModelConfig config, Mamba3Weights cpuWeights, string spvDir)
     {
         var weights = VulkanMamba3Weights.Upload(device, config, cpuWeights);
+        weights.SiteEmbedTable = new ModelSiteTable(cpuWeights.TokenEmbedding.Pointer, QuantizationType.F32, config.VocabSize, config.HiddenSize); weights.SiteHeadTable = new ModelSiteTable(cpuWeights.LmHead.Pointer, QuantizationType.F32, config.VocabSize, config.HiddenSize);   // #2344: DoRA g reads these (F32 is the only dtype the Vulkan host admits)
         // Once uploaded to the device the CPU-side bundle is no longer needed, but the
         // caller owns its lifetime via the LoadFromSafetensors / BuildOnDevice contract:
         // we don't dispose it here. The CPU mmap anchor (the safetensors file itself)
@@ -530,6 +531,7 @@ public sealed partial class VulkanMamba3TransformerModel : IModel
         _state.ResetHiddenSlot();
         RecordEmbeddingGather(cmdBuf, tokenIds);
         KernelSupport.TransferToComputeBarrier(cmdBuf);
+        if (_currentLora is not null) ModelSite.ApplyEmbedding(cmdBuf, _currentLora, tokenIds, _state.HiddenState, Config.VocabSize, Config.HiddenSize);   // #2344
         _submit.SubmitAndWait();
 
         // Host-side scratch arrays for the per-token preprocessing — sized to seqLen and
@@ -853,6 +855,7 @@ public sealed partial class VulkanMamba3TransformerModel : IModel
             RecordMatmul(cmdBuf, _weights.LmHead, _weights.LmHeadDeviceQuantType,
                 _state.LastTokenHidden, _state.Logits,
                 outputDim: _weights.LmHeadOutputDim, inputDim: _weights.LmHeadInputDim, seqLen: 1);
+            if (_currentLora is not null) ModelSite.ApplyHead(cmdBuf, _currentLora, _state.LastTokenHidden, _state.Logits, 1, Config.HiddenSize, Config.VocabSize);   // #2344
             KernelSupport.ComputeToHostBarrier(cmdBuf);
         }
 

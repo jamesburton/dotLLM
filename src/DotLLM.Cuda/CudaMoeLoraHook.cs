@@ -60,6 +60,12 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
         SkipAttnHc,
         /// <summary>Drops the per-layer MoE-side gated-residual mixer (<c>mlp_hyper_connection.*</c>) only (#2252).</summary>
         SkipMlpHc,
+        /// <summary>An Edge0 layer applies no routed-expert delta (#2260).</summary>
+        Edge0SkipExperts,
+        /// <summary>An Edge0 layer applies the gate factors to up and the up factors to gate (#2260).</summary>
+        Edge0SwapGateUp,
+        /// <summary>An Edge0 layer's host router and expert deltas take the other layer of the pair's factors (<c>layer ^ 1</c>, #2260).</summary>
+        Edge0WrongLayer,
     }
 
     // Stage-1 tmp storage (#2110): BF16 by default, DOTLLM_LORA_TMP=f32 opts out; parsed with the Qwen3.5 hybrid's strict parser (an unknown value throws instead of silently defaulting).
@@ -71,6 +77,9 @@ public sealed unsafe class CudaMoeLoraHook : IDisposable
 
     /// <summary>The adapter this hook was staged from.</summary>
     public ILoraAdapter Source => _weights.Source;
+
+    /// <summary>The staged F16 factors (every site of the adapter, the model-level embedding / LM-head entries included, #2332).</summary>
+    internal CudaLoraWeightsF16 Weights => _weights;
 
     /// <summary>Layer whose experts the next <see cref="Apply"/> calls address (set by the model before each MoE layer).</summary>
     public int Layer { get; set; }

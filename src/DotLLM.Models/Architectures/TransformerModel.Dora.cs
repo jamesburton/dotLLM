@@ -63,7 +63,7 @@ public sealed unsafe partial class TransformerModel
     /// </summary>
     public (double Milliseconds, long StoredBytes, long WeightElements) LastDoraNormPass { get; private set; }
 
-    private static readonly string[] DoraDenseSites = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"];
+    private static readonly string[] DoraDenseSites = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj", "attn_gate"];
 
     /// <summary>
     /// Refuses (by name, never a silent drop) every DoRA adapter shape this host cannot apply exactly: MoE / MLA / diffusion models, entries that are not one
@@ -81,6 +81,15 @@ public sealed unsafe partial class TransformerModel
         foreach (var (layer, proj, region, w) in entries)
         {
             if (!w.HasMagnitude) { (bad ??= []).Add($"layer {layer} '{proj}' has no magnitude vector"); continue; }
+            if (LoraModelSites.IsModelSiteEntry(layer))
+            {
+                // the embedding / LM-head sites (#2334): g from ModelSiteDora over the base table, which must be row-decodable
+                bool emb = proj == LoraAdapter.EmbedTokensSite;
+                var tqt = emb ? _weights.TokenEmbedQuantType : _weights.OutputQuantType;
+                nint tp = emb ? _weights.TokenEmbedWeight : _weights.OutputWeight;
+                if (tp == 0 || !ModelSiteDora.IsRowDecodable(tqt)) (bad ??= []).Add($"'{proj}' (base table type {tqt})");
+                continue;
+            }
             if (region != LoraRegion.Any || layer < 0 || Array.IndexOf(DoraDenseSites, proj) < 0)
             {
                 (bad ??= []).Add($"layer {layer} '{proj}' region {region}");
@@ -121,6 +130,7 @@ public sealed unsafe partial class TransformerModel
             case "gate_proj": weight = lw.GateWeight; qt = lw.GateQuantType; outputDim = lw.GateOutputDim; inputDim = lw.GateInputDim; bias = lw.GateBias; return true;
             case "up_proj": weight = lw.UpWeight; qt = lw.UpQuantType; outputDim = lw.UpOutputDim; inputDim = lw.UpInputDim; bias = lw.UpBias; return true;
             case "down_proj": weight = lw.DownWeight; qt = lw.DownQuantType; outputDim = lw.DownOutputDim; inputDim = lw.DownInputDim; bias = lw.DownBias; return true;
+            case "attn_gate": weight = lw.AttnGateWeight; qt = lw.AttnGateQuantType; outputDim = lw.AttnGateOutputDim; inputDim = lw.AttnGateInputDim; bias = null; return true;   // muse-glimmer gated attention (#2375): the DoRA scale joins the pre-sigmoid logits like the delta
             default: return false;
         }
     }
@@ -146,6 +156,7 @@ public sealed unsafe partial class TransformerModel
     {
         var set = new DoraScaleSet();
         long t0 = Stopwatch.GetTimestamp();
+        var zeroRows = new List<(string, DoraGRule.Stats)>();
         float* norms = null;
         int normsCap = 0;
         try
@@ -153,6 +164,20 @@ public sealed unsafe partial class TransformerModel
             foreach (var (layer, proj, _, w) in adapter.EnumerateWeights()!)
             {
                 if (!w.HasMagnitude) continue;
+                if (LoraModelSites.IsModelSiteEntry(layer))
+                {
+                    // embedding / LM head (#2334): one streaming pass over the base table through ModelSiteDora; g stored F16 like every other site
+                    bool emb = proj == LoraAdapter.EmbedTokensSite;
+                    nint table = emb ? _weights.TokenEmbedWeight : _weights.OutputWeight;
+                    var tqt = emb ? _weights.TokenEmbedQuantType : _weights.OutputQuantType;
+                    float[] gs = ModelSiteDora.ComputeG(in w, proj, table, tqt, Config.VocabSize, Config.HiddenSize, LoraAdapterMath.SiteRank(adapter, in w), LoraAdapterMath.SiteScale(adapter, in w), _threadPool);
+                    var gh = (Half*)NativeMemory.AlignedAlloc((nuint)(gs.Length * sizeof(ushort)), 64);
+                    set.G[(layer, proj)] = (nint)gh;
+                    for (int i = 0; i < gs.Length; i++) gh[i] = (Half)gs[i];
+                    set.StoredBytes += (long)gs.Length * sizeof(ushort);
+                    set.ElementsStreamed += (long)Config.VocabSize * Config.HiddenSize;
+                    continue;
+                }
                 if (!TryGetDoraBaseSite(layer, proj, out nint wPtr, out var qt, out int outDim, out int inDim, out _) || wPtr == 0)
                     throw new LoraNotSupportedException($"DoRA: no base weight for layer {layer} '{proj}'.");
                 if (w.OutputDim != outDim || w.InputDim != inDim)
@@ -169,17 +194,10 @@ public sealed unsafe partial class TransformerModel
 
                 var g = (Half*)NativeMemory.AlignedAlloc((nuint)(outDim * sizeof(ushort)), 64);
                 set.G[(layer, proj)] = (nint)g;     // owned by the set from here on (freed even if a row below throws)
-                float* m = (float*)w.MagnitudeHandle;
-                for (int o = 0; o < outDim; o++)
-                {
-                    float n = norms[o];
-                    float gv = m[o] / n;
-                    if (!(n > 0f) || !float.IsFinite(gv) || MathF.Abs(gv) > (float)Half.MaxValue)
-                        throw new InvalidDataException(
-                            $"DoRA adapter '{adapter.Name}' layer {layer} '{proj}' row {o}: ||W0 + s*B*A|| = {n}, magnitude = {m[o]}, g = {gv} is not representable "
-                            + "(a zero-norm row, or a scale beyond F16 range).");
-                    g[o] = (Half)gv;
-                }
+                var gTmp = new float[outDim];
+                var st = DoraGRule.Resolve($"adapter '{adapter.Name}' layer {layer} '{proj}'", new ReadOnlySpan<float>(norms, outDim), new ReadOnlySpan<float>((float*)w.MagnitudeHandle, outDim), gTmp);   // shared zero-norm rule (#2375)
+                if (st.ZeroRows > 0) zeroRows.Add((($"layer {layer} '{proj}'"), st));
+                for (int o = 0; o < outDim; o++) g[o] = (Half)gTmp[o];
                 set.StoredBytes += (long)outDim * sizeof(ushort);
                 set.ElementsStreamed += (long)outDim * inDim;
             }
@@ -193,6 +211,7 @@ public sealed unsafe partial class TransformerModel
         {
             if (norms != null) NativeMemory.AlignedFree(norms);
         }
+        if (DoraGRule.Report(adapter.Name, nameof(TransformerModel), zeroRows) is { } zr) Console.Error.WriteLine(zr);
         set.BuildMilliseconds = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
         LastDoraNormPass = (set.BuildMilliseconds, set.StoredBytes, set.ElementsStreamed);
         return set;
@@ -244,6 +263,23 @@ public sealed unsafe partial class TransformerModel
             ArrayPool<float>.Shared.Return(gBuf);
             if (cbBuf is not null) ArrayPool<float>.Shared.Return(cbBuf);
         }
+    }
+
+    /// <summary>
+    /// The F16 DoRA <c>g</c> of the adapter's embedding / LM-head site (built at admission), or 0 when the adapter is plain LoRA at that site. A DoRA site whose g is missing throws
+    /// (it would run as plain LoRA).
+    /// </summary>
+    private nint ModelSiteDoraG(ILoraAdapter? adapter, string site)
+    {
+        if (adapter is null || !adapter.HasDora) return 0;
+        if (adapter.GetLayerWeights(LoraAdapter.ModelLayerIndex, site) is not { HasMagnitude: true }) return 0;
+        var concrete = LoraAdapter.AsConcrete(adapter)!;
+        lock (_doraLock)
+        {
+            if (_doraScales.TryGetValue(concrete, out var entry) && entry.ByScaleBits.TryGetValue(LoraAdapterMath.ScaleKey(adapter), out var set)
+                && set.G.TryGetValue((LoraAdapter.ModelLayerIndex, site), out nint g)) return g;
+        }
+        throw new InvalidOperationException($"DoRA adapter '{adapter.Name}' has a magnitude on '{site}' but no g vector was built for it: the site would run as plain LoRA (admission skipped).");
     }
 
     /// <summary>The stored F16 <c>g</c> of one site (built at admission), or null when none exists. Test/diagnostic seam (bit-exact comparison of two models).</summary>

@@ -220,7 +220,11 @@ public sealed unsafe class OlalaLoraTests : IDisposable
         // Control: poison one LIVE site's factors; the output must go non-finite, proving the poison is observable.
         using var live = F.Adapter("l", F.AllSites(), amp: 0.2f, rank: 8, perSite: F.MixedRankAndScale(Zeroed));
         PoisonSites(live, (l, p) => !Zeroed(l, p) && p == "ffn_down_shexp");
-        float[] bad = Run(model, live);
+        // The poison is meant to reach the residual: the model's Debug-only unit-norm assert would (rightly) trip on it, which is not what this control tests.
+        OlalaTransformerModel.UnitNormAssertOff = true;
+        float[] bad;
+        try { bad = Run(model, live); }
+        finally { OlalaTransformerModel.UnitNormAssertOff = false; }
         Assert.Contains(bad, v => !float.IsFinite(v));
     }
 

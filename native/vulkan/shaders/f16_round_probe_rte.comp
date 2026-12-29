@@ -1,0 +1,7 @@
+#version 450
+// F32 -> F16 rounding-mode probe with the module-level RoundingModeRTE execution mode on 16-bit floats (#2246): SPV_KHR_float_controls (core in
+// Vulkan 1.2), device property shaderRoundingModeRTEFloat16. Body: f16_round_probe.glsl.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 16);   // RoundingModeRTE, target width 16
+#include "f16_round_probe.glsl"

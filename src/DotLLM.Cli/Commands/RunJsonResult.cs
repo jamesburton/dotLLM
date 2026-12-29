@@ -67,6 +67,20 @@ internal sealed record RunTimingsDto
     public int SpeculativeDraftTokens { get; init; }
     public int SpeculativeAcceptedTokens { get; init; }
     public float SpeculativeAcceptanceRate { get; init; }
+
+    /// <summary>Per-source counters of the forced / suffix-automaton draft sources (#2290); null when neither source built a planner for the request.</summary>
+    public RunDraftSourcesDto? SpeculativeSources { get; init; }
+}
+
+/// <summary>Rounds, drafted and accepted draft tokens of the forced and suffix-automaton sources (#2290); the MTP head's own drafts are the remainder of the speculative totals.</summary>
+internal sealed record RunDraftSourcesDto
+{
+    public int ForcedRounds { get; init; }
+    public int ForcedDrafted { get; init; }
+    public int ForcedAccepted { get; init; }
+    public int SuffixRounds { get; init; }
+    public int SuffixDrafted { get; init; }
+    public int SuffixAccepted { get; init; }
 }
 
 /// <summary>Memory usage breakdown.</summary>

@@ -30,9 +30,11 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
 
     internal const int H = 32, F = 64, Heads = 4, HeadDim = 8, KvHeads = 2, V = 48;
 
-    internal static ModelConfig Config => new()
+    internal static ModelConfig Config => ConfigFor(V);
+
+    internal static ModelConfig ConfigFor(int vocab) => new()
     {
-        Architecture = Architecture.Lfm3, HiddenSize = H, VocabSize = V, IntermediateSize = F, NumLayers = 4, NumAttentionHeads = Heads, NumKvHeads = KvHeads, HeadDim = HeadDim,
+        Architecture = Architecture.Lfm3, HiddenSize = H, VocabSize = vocab, IntermediateSize = F, NumLayers = 4, NumAttentionHeads = Heads, NumKvHeads = KvHeads, HeadDim = HeadDim,
         MaxSequenceLength = 32, ShortConvCacheLength = 3, NormEpsilon = 1e-5f,
         HybridLayout = new()
         {
@@ -61,7 +63,7 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
 
     public static IEnumerable<object[]> SiteRank() => SiteTable.SelectMany(s => new[] { 3, 17 }.Select(r => new object[] { s.Proj, r }));
 
-    internal static byte[] Build(Func<string, float[], float[]>? edit = null, bool q8Projections = false)
+    internal static byte[] Build(Func<string, float[], float[]>? edit = null, bool q8Projections = false, int vocab = V, bool withHead = false)
     {
         var w = new GgufWriter();
         var rng = new Random(2199);
@@ -82,7 +84,7 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
             if (edit is not null) values = edit(name, values);
             w.AddTensor(name, shape, (uint)QuantizationType.F32, MemoryMarshal.AsBytes(values.AsSpan()).ToArray());
         }
-        Add("token_embd.weight", [H, V]); Add("output_norm.weight", [H], 1f);
+        Add("token_embd.weight", [H, vocab]); Add("output_norm.weight", [H], 1f);
         w.AddTensor("rope_freqs.weight", [HeadDim / 2], (uint)QuantizationType.F32, MemoryMarshal.AsBytes<float>([1f, 1f, 1e30f, 1e30f]).ToArray());
         for (int l = 0; l < 4; l++)
         {
@@ -96,6 +98,7 @@ public sealed unsafe class Lfm3LoraTests(ITestOutputHelper output) : IDisposable
             }
             Add(p + "ffn_gate.weight", [H, F]); Add(p + "ffn_up.weight", [H, F]); Add(p + "ffn_down.weight", [F, H]);
         }
+        if (withHead) Add("output.weight", [H, vocab]);   // model-site suites (#2334): an untied checkpoint (added LAST so the other tensors draw identical values tied or not)
         return w.Build();
     }
 

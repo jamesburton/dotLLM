@@ -48,13 +48,13 @@ public sealed class GumbelHostLogitsDrawer : IDisposable
     /// </summary>
     public void ForwardGumbelSampled(IModel model, ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache,
         IMtpState? mtpState, bool recurrentRowSnapshots, ulong seed, int firstTokenIndex, float invTemperature, GumbelFilter filter,
-        Span<int> sampledIds)
+        Span<int> sampledIds, DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         int rows = tokenIds.Length;
         if (rows > MaxRows) throw new NotSupportedException($"{rows} rows exceed the device draw limit {MaxRows}.");
         using ITensor logits = recurrentRowSnapshots
-            ? model.ForwardWithRecurrentSnapshots(tokenIds, positions, deviceId: -1, kvCache, mtpState)
-            : model.Forward(tokenIds, positions, deviceId: -1, kvCache, adapter: null, mtpState);
+            ? model.ForwardWithRecurrentSnapshots(tokenIds, positions, deviceId: -1, kvCache, adapter, mtpState)
+            : model.Forward(tokenIds, positions, deviceId: -1, kvCache, adapter, mtpState);
         int vocab = model.Config.VocabSize;
         if (logits.Shape.Rank < 2 || logits.Shape[0] < rows)
             throw new InvalidOperationException($"Expected {rows} logits rows, the forward returned shape {logits.Shape}.");

@@ -317,7 +317,7 @@ public sealed unsafe class BertEncoderModel : IModel, IEmbeddingModel
                 "gate_proj" when l.Moe is null && _swiglu => (h, ff),
                 _ => null,
             };
-        });
+        }, ModelSiteSupport.EmbeddingOnly, Config.VocabSize, h);   // the word-embedding site (#2334); an encoder has no LM head
         _sitesValidated = adapter;
     }
 
@@ -401,7 +401,7 @@ public sealed unsafe class BertEncoderModel : IModel, IEmbeddingModel
         {
             var prof = t_serial ? null : StageProfile;
             prof?.Begin();
-            Embed(tokenIds, positions, x, h);
+            Embed(tokenIds, positions, x, h, adapter);
             prof?.Mark(EncoderStage.Embed);
 
             var posSpan = positions;
@@ -702,7 +702,7 @@ public sealed unsafe class BertEncoderModel : IModel, IEmbeddingModel
                 TensorPrimitives.Add(new ReadOnlySpan<float>(output + (long)t * h, h), bias, new Span<float>(output + (long)t * h, h));
     }
 
-    private void Embed(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, float* x, int h)
+    private void Embed(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, float* x, int h, ILoraAdapter? adapter = null)
     {
         var typeRow = h <= 4096 ? stackalloc float[h] : new float[h];
         if (_typeEmbd != 0)
@@ -721,6 +721,8 @@ public sealed unsafe class BertEncoderModel : IModel, IEmbeddingModel
             var dst = new Span<float>(x + (long)t * h, h);
             long rowBytes = Dequantize.RowByteSize(h, _tokenEmbdQt);
             Dequantize.ToFloat32(_tokenEmbd + (nint)((long)id * rowBytes), h, _tokenEmbdQt, dst);
+            // Embedding LoRA (#2334): peft wraps the word_embeddings module only, so the delta joins the WORD row before the token-type and position rows are added and the embedding LayerNorm runs.
+            if (adapter is not null && LoraModelSites.Embedding(adapter) is { } ew) ModelSiteLora.AddEmbeddingRow(adapter, in ew, id, dst);
             TensorPrimitives.Add(dst, typeRow, dst);
 
             if (!_nomic)
