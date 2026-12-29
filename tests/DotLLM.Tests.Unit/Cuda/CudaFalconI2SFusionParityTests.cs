@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Runtime.InteropServices;
 using DotLLM.Cuda;
 using DotLLM.Models.Gguf;
@@ -131,10 +132,10 @@ public class CudaFalconI2SFusionParityTests
 
     private static string? ResolveFixturePath(string envVar, string defaultPath)
     {
-        string? envPath = Environment.GetEnvironmentVariable(envVar);
+        string? envPath = TestModelSizeCap.EnvPath(envVar);
         if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
             return envPath;
-        return File.Exists(defaultPath) ? defaultPath : null;
+        return File.Exists(defaultPath) ? TestModelSizeCap.Gate(defaultPath) : null;
     }
 
     private static string? FindPtxDir()

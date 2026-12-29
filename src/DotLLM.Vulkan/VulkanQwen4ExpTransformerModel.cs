@@ -412,7 +412,19 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         => _moe.Select(m => (m.W1QuantType, m.W2QuantType, m.W3QuantType)).ToArray();
 
     /// <summary>Test hook (#849): how many times each routed-MoE fast path was recorded (see <c>MoePath</c>).</summary>
+    internal void RouterShadowReset() => _core.RouterShadowReset();
+    internal (float[] Input, float[] Logits, int Slots, int Rows, int Experts, int Hidden) RouterCaptureTake() => _core.RouterCaptureTake();
+    internal (float[] Main, float[] Shadow, int Slots, int Rows, int Experts) RouterShadowTake() => _core.RouterShadowTake();
     internal long MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath p) => _core.MoePathCounts[(int)p];
+
+    /// <summary>#2465: dense prefill projections recorded on the dp4a MMQ (proof hook; see <see cref="VulkanQwen3MoeHybridTransformerModel.DenseMmqPrefillEnabled"/>).</summary>
+    internal long DenseMmqPrefillDispatches => _core.DenseMmqPrefillDispatches;
+
+    /// <summary>#2465: dense prefill projections that fell to the tiled F32 GEMM (no coopmat GEMM, no usable MMQ).</summary>
+    internal long DenseScalarPrefillDispatches => _core.DenseScalarPrefillDispatches;
+
+    /// <summary>#2465: of <see cref="DenseScalarPrefillDispatches"/>, those declined only because the Q8_1 rows scratch was too small.</summary>
+    internal long DenseMmqPrefillScratchDeclines => _core.DenseMmqPrefillScratchDeclines;
 
     /// <summary>Diagnostic (#2239): top-k ids captured per MoE layer while <c>VulkanQwen3MoeHybridTransformerModel.Q4RouteDebug</c> = 1.</summary>
     internal int[] TakeRouteCapture() => _core.Q4TakeRouteCapture(_moe.Length);
@@ -491,10 +503,10 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
         // A load planned for TurboQuant reserved codes + norms, so a state that is not (yet) in the TurboQuant format must not allocate F16 rows behind that plan
         // (the default state is built in the constructor, before TryUseInPlaceTurboQuantKv; with DOTLLM_VK_QWEN4EXP_KV_LAZY=0 the rows would be allocated whole).
         Func<VulkanNemotronHKvCache> kvFactory = tqc is not null
-            ? () => _core.Q4CreateKvCache(_kvCapacity, tqc, lazy)
+            ? () => _core.Q4CreateKvCache(_kvCapacity, tqc, lazy, _kvCapacity)
             : () => _plannedTqBits is not null
                 ? throw new InvalidOperationException($"This qwen4exp model was loaded with a plan for TurboQuant {_plannedTqBits} bits per coordinate; configure TurboQuant (TryUseInPlaceTurboQuantKv) before the first state or forward instead of allocating {storage} K/V that the plan did not reserve.")
-                : _core.Q4CreateKvCache(_kvCapacity, storage, lazy);
+                : _core.Q4CreateKvCache(_kvCapacity, storage, lazy, _kvCapacity);
         var state = new VulkanQwen4ExpSequenceState(_core.Q4CreateGdnState(), kvFactory, _ple?.CreateState(),
             () => new VulkanQwen4ExpIndexerState(_device, _qsa.Ordinal.Count(o => o >= 0), _kvCapacity, _q4.IndexerKeyLength, _q4.IndexerBlockSize, lazy));
         if (_pleDev is not null) state.PleDev = _pleDev.CreateSeqState();   // #2239: a ping-pong pair of conv history (2 x 288 KiB at F32 on Qwen4-35B-A3B), allocated with the state so no forward pays for it
@@ -532,7 +544,9 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     {
         var storage = ResolveKvStorage();
         int len = Math.Min(maxSeqLen, _kvCapacity);
-        return storage == VulkanKvStorage.Tq ? _core.Q4CreateKvCache(len, _tqConst!, LazyKv) : _core.Q4CreateKvCache(len, storage, LazyKv);
+        // Growth limit = the served window (what the indexer state is sized for too): a retained prefix whose next turn outgrew the cache, or a
+        // recurrent-prefix refill of a long prompt, grows it (admitted against free memory) instead of failing with context_length_exceeded.
+        return storage == VulkanKvStorage.Tq ? _core.Q4CreateKvCache(len, _tqConst!, LazyKv, _kvCapacity) : _core.Q4CreateKvCache(len, storage, LazyKv, _kvCapacity);
     });
 
     /// <summary>

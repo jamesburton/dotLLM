@@ -238,13 +238,13 @@ public sealed partial class VulkanTransformerModel : IMtpHeadAttachable
     // ───────────────────────────── IModel MTP surface ─────────────────────────────
 
     /// <inheritdoc/>
-    public bool SupportsMtp => _g4mtp is not null;
+    public bool SupportsMtp => _g4mtp is not null || _dflash is not null;
 
     /// <inheritdoc/>
     public long MtpGatePriorBytes => long.MaxValue;
 
     /// <inheritdoc/>
-    public int MtpPreferredDraftTokens => _g4mtp?.CpuWeights.NextnPredictLayers ?? 0;
+    public int MtpPreferredDraftTokens => _dflash is not null ? _dflash.DraftTokensPerRound : _g4mtp?.CpuWeights.NextnPredictLayers ?? 0;
 
     /// <inheritdoc/>
     public IMtpState? CreateMtpState() => CreateMtpState(Config.MaxSequenceLength);
@@ -252,6 +252,7 @@ public sealed partial class VulkanTransformerModel : IMtpHeadAttachable
     /// <inheritdoc/>
     public IMtpState? CreateMtpState(int maxSequenceLength)
     {
+        if (_dflash is not null) return new DotLLM.Models.Architectures.DFlash.DFlashMtpState(_dflash);
         if (_g4mtp is null) return null;
         return new VulkanGemma4MtpState(Config.HiddenSize, _g4mtp.CpuWeights.HiddenSize);
     }
@@ -260,6 +261,7 @@ public sealed partial class VulkanTransformerModel : IMtpHeadAttachable
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId,
                            IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
     {
+        if (mtpState is DotLLM.Models.Architectures.DFlash.DFlashMtpState dflashState) return ForwardDFlash(tokenIds, positions, deviceId, kvCache, adapter, dflashState);
         var result = Forward(tokenIds, positions, deviceId, kvCache, adapter);
         if (mtpState is VulkanGemma4MtpState g4state && _g4mtp is not null)
         {
@@ -321,11 +323,12 @@ public sealed partial class VulkanTransformerModel : IMtpHeadAttachable
     // ───────────────────────────── draft step ─────────────────────────────
 
     /// <inheritdoc/>
-    public bool SupportsMtpArgMax => _g4mtp is not null;
+    public bool SupportsMtpArgMax => _g4mtp is not null || _dflash is not null;
 
     /// <inheritdoc/>
     public int ForwardMtpArgMax(IMtpState state, int tokenId, int position)
     {
+        if (state is DotLLM.Models.Architectures.DFlash.DFlashMtpState df) return df.NextDraft(this, tokenId, position, df.Drafter.DraftTokensPerRound);
         var g4 = state as VulkanGemma4MtpState
             ?? throw new ArgumentException("Expected VulkanGemma4MtpState.", nameof(state));
         return RunGemma4DraftStep(g4, tokenId, position, default);
@@ -334,6 +337,7 @@ public sealed partial class VulkanTransformerModel : IMtpHeadAttachable
     /// <inheritdoc/>
     public ITensor ForwardMtp(IMtpState state, int tokenId, int position)
     {
+        if (state is DotLLM.Models.Architectures.DFlash.DFlashMtpState df) return ForwardDFlashDraft(df, tokenId, position);
         var g4 = state as VulkanGemma4MtpState
             ?? throw new ArgumentException("Expected VulkanGemma4MtpState.", nameof(state));
         int vocab = Config.VocabSize;

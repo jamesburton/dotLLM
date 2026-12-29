@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Diagnostics;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
@@ -59,7 +60,7 @@ public sealed unsafe class CudaFlintCpuMoeRealProbe
     [SkippableFact]
     public void FullModel_CpuExperts_VsCpuModel_AndThroughput()
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_FLINT_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_FLINT_GGUF");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), "set DOTLLM_FLINT_GGUF to the Flint GGUF");
         Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU available.");
         int gen = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_FLINT_GEN"), out int g) ? g : 32;

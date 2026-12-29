@@ -78,6 +78,10 @@ internal sealed record Q4eQuant
     /// <summary>The UD-IQ4_XS layer whose gate/up is IQ4_XS (#823), IQ4_NL down.</summary>
     /// <summary>The real Qwen4-35B-A3B UD-Q4_K_M layers 0-7 (#2239 V1, "class A"): IQ4_XS gate/up experts (random IQ blocks) with a Q5_K down.</summary>
     public static Q4eQuant ClassA => RealMixQ51 with { ExpertGateUp = QuantizationType.IQ4_XS, ExpertDown = QuantizationType.Q5_K };
+    /// <summary>The real Qwen4-35B-A3B UD-Q4_K_M layers 32-39 (#2467, "class C"): Q5_K gate/up experts with a Q6_K down.</summary>
+    public static Q4eQuant ClassC => RealMixQ51 with { ExpertGateUp = QuantizationType.Q5_K, ExpertDown = QuantizationType.Q6_K };
+    /// <summary>#2467: Q6_K gate/up AND down (no real file needs it; covers the Q6_K gate/up arm and, at hidden 256, a one-block 210-byte row).</summary>
+    public static Q4eQuant Q6KBanks => RealMixQ51 with { ExpertGateUp = QuantizationType.Q6_K, ExpertDown = QuantizationType.Q6_K };
     /// <summary>Class A experts with the real 35B file's Q8_0 gated-residual down + inject (#2239 V4: the F16-activation GR GEMM path).</summary>
     public static Q4eQuant ClassAGrQ8 => ClassA with { HcDown = QuantizationType.Q8_0, HcInject = QuantizationType.Q8_0 };
     /// <summary>ISTA-style BF16 gated-residual projections with the UD-Q4_K_XL mix otherwise (#823).</summary>
@@ -264,6 +268,7 @@ internal static class Qwen4ExpRandomGguf
                     BitConverter.TryWriteBytes(bytes.AsSpan(2 * i), (Half)data[i]);
             }
             else if (qt == QuantizationType.Q5_K) bytes = EncodeQ5K(data);
+            else if (qt == QuantizationType.Q6_K) bytes = DotLLM.Tests.Unit.Vulkan.Q6KFixture.QuantizeRows(data, data.Length / dims[0], dims[0]);   // #2467
             else if (IsRandomIq(qt))
                 bytes = EncodeRandomIq(data, dims[0], qt);
             else bytes = Quantize.FromFloat32(data, data.Length, qt);
@@ -446,6 +451,12 @@ internal static class Qwen4ExpRandomGguf
 
     /// <summary>#2239: 512-wide experts (two Q5_K super-blocks per down row) on the K-quant-legal 256 hidden; the 4/16-expert router leaves ~2-10 rows per expert at 40 tokens.</summary>
     public static Q4eGeometry Inter512 => KQuant256 with { MoeInter = 512 };
+
+    /// <summary>
+    /// #2467: 768-wide experts, so a Q6_K down row is 3 super-blocks = 630 bytes, NOT a whole number of uints (210 = 2 mod 4): a kernel that strides
+    /// expert rows by <c>rowBytes / 4</c> uints lands mid-row from the second row on. The real file's 512 (two blocks, 420 bytes) cannot show that.
+    /// </summary>
+    public static Q4eGeometry Inter768 => KQuant256 with { MoeInter = 768 };
 
     public static Q4eGeometry KQuant256 => new()
     {

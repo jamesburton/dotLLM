@@ -22,7 +22,7 @@ public class VulkanWeightImportWriteGuardTests(ITestOutputHelper output)
 {
     private static string? FindSmolLm()
     {
-        string? o = Environment.GetEnvironmentVariable("DOTLLM_SMOLLM_135M_Q8_0_GGUF");
+        string? o = TestModelSizeCap.EnvPath("DOTLLM_SMOLLM_135M_Q8_0_GGUF");
         if (!string.IsNullOrEmpty(o)) return File.Exists(o) ? o : null;
         return TestFixtureResolver.ResolveFile([], "QuantFactory", "SmolLM-135M-GGUF", ["SmolLM-135M.Q8_0.gguf"], null).Path
             ?? TestFixtureResolver.ResolveFile([], "bartowski", "SmolLM2-135M-Instruct-GGUF", ["SmolLM2-135M-Instruct-Q8_0.gguf"], null).Path;

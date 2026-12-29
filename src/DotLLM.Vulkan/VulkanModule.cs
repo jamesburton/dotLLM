@@ -71,6 +71,18 @@ public sealed class VulkanModule : IDisposable
     }
 
     /// <summary>
+    /// <c>1</c> = create every pipeline with <c>VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR</c> so
+    /// <see cref="VulkanDevice.GetPipelineExecutableStatistics"/> can read the driver's statistics (#2480). Diagnostic only.
+    /// </summary>
+    public const string CapturePipelineStatisticsEnvVar = "DOTLLM_VULKAN_CAPTURE_PIPELINE_STATS";
+
+    private const uint CaptureStatisticsBit = 0x40; // VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR
+
+    private bool CaptureStatistics =>
+        _device.HasPipelineExecutableProperties
+        && Environment.GetEnvironmentVariable(CapturePipelineStatisticsEnvVar) == "1";
+
+    /// <summary>
     /// Creates a compute pipeline for the given shader entry point, descriptor-set
     /// layout, and optional push-constant range. Caller owns the returned handles
     /// and is responsible for disposing them (via <see cref="DestroyPipeline"/>).
@@ -217,6 +229,7 @@ public sealed class VulkanModule : IDisposable
                 var pipeCi = new VkComputePipelineCreateInfo
                 {
                     sType = VkStructureType.ComputePipelineCreateInfo,
+                    flags = CaptureStatistics ? CaptureStatisticsBit : 0u,
                     stage = stage,
                     layout = pipelineLayout,
                     basePipelineIndex = -1,

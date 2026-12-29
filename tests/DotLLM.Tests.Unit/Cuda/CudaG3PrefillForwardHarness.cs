@@ -327,7 +327,7 @@ public sealed class CudaG3PrefillForwardHarness
 
     private static string? ResolveModelPath()
     {
-        string? env = Environment.GetEnvironmentVariable("DOTLLM_CUDA_G3_GGUF");
+        string? env = TestModelSizeCap.EnvPath("DOTLLM_CUDA_G3_GGUF");
         if (!string.IsNullOrWhiteSpace(env) && File.Exists(env)) return Path.GetFullPath(env);
 
         return TestFixtureResolver.ResolveFile([], "bartowski", "Llama-3.2-1B-Instruct-GGUF", ["Llama-3.2-1B-Instruct-Q8_0.gguf"], null).Path

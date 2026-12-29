@@ -30,9 +30,11 @@ internal sealed class JinjaEvaluator
         ["trim"] = (input, _) => input?.ToString()?.Trim() ?? "",
         ["tojson"] = (input, args) => ToJson(input, args.Count > 0 ? ToInt(args[0]) : 0),
         ["length"] = (input, _) => GetLength(input),
+        // jinja2 `default(value='', boolean=False)`: undefined (and None) take the default; with boolean=True every falsy value does too
+        // (Mistral 5 Nano: `reasoning_effort | default('high', true)` maps "" to "high", #2466).
         ["default"] = (input, args) =>
         {
-            if (input is null || ReferenceEquals(input, Undefined))
+            if (input is null || ReferenceEquals(input, Undefined) || (args.Count > 1 && IsTruthy(args[1]) && !IsTruthy(input)))
                 return args.Count > 0 ? args[0] : "";
             return input;
         },
@@ -606,9 +608,9 @@ internal sealed class JinjaEvaluator
         {
             return expr.MethodName switch
             {
-                "strip" => s.Trim(),
-                "lstrip" => s.TrimStart(),
-                "rstrip" => s.TrimEnd(),
+                "strip" => PyStrip(s, args, true, true),
+                "lstrip" => PyStrip(s, args, true, false),
+                "rstrip" => PyStrip(s, args, false, true),
                 "upper" => s.ToUpperInvariant(),
                 "lower" => s.ToLowerInvariant(),
                 "startswith" => args.Count > 0 && s.StartsWith(Stringify(args[0]), StringComparison.Ordinal),
@@ -653,9 +655,9 @@ internal sealed class JinjaEvaluator
             var str = Stringify(obj);
             return expr.MethodName switch
             {
-                "strip" => str.Trim(),
-                "lstrip" => str.TrimStart(),
-                "rstrip" => str.TrimEnd(),
+                "strip" => PyStrip(str, args, true, true),
+                "lstrip" => PyStrip(str, args, true, false),
+                "rstrip" => PyStrip(str, args, false, true),
                 "upper" => str.ToUpperInvariant(),
                 "lower" => str.ToLowerInvariant(),
                 "startswith" => args.Count > 0 && str.StartsWith(Stringify(args[0]), StringComparison.Ordinal),
@@ -1346,5 +1348,18 @@ internal sealed class JinjaEvaluator
             }
         }
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// Python <c>str.strip/lstrip/rstrip([chars])</c>: with no argument (or <c>None</c>) trims whitespace; with a string argument trims exactly the
+    /// characters in that SET (so <c>strip('\n')</c> leaves spaces alone, which Mellum's / Qwen3's <c>reasoning_content.strip('\n')</c> depends on).
+    /// </summary>
+    private static string PyStrip(string s, IReadOnlyList<object?> args, bool leading, bool trailing)
+    {
+        if (args.Count == 0 || args[0] is null)
+            return leading && trailing ? s.Trim() : leading ? s.TrimStart() : s.TrimEnd();
+        char[] set = Stringify(args[0]).ToCharArray();
+        if (set.Length == 0) return s;   // Python: "  x ".strip("") trims nothing (.NET Trim(empty) would trim whitespace)
+        return leading && trailing ? s.Trim(set) : leading ? s.TrimStart(set) : s.TrimEnd(set);
     }
 }

@@ -122,7 +122,7 @@ public sealed class CudaHybridKvOwnershipTests : IDisposable
         float[] want = DenseContinue(copying, disturb: null);
         float[] got = DenseContinue(copying, (m, a) =>
         {
-            var second = m.CreateKvCache(16);
+            var second = m.CreateKvCache(LengthThatNeedsNewStorage(m));   // not a fixed 16: in place the first handle's pages already hold 16 tokens, and a growth that adds nothing asks no admission (and must not)
             CudaQwen3HybridDenseTransformerModel.FreeVramOverride = 0;
             try { Assert.Throws<DeviceMemoryAdmissionException>(() => m.Forward([5, 2, 6], PromptPos, -1, second, lastTokenLogitsOnly: true)); }
             finally { CudaQwen3HybridDenseTransformerModel.FreeVramOverride = null; }
@@ -270,7 +270,7 @@ public sealed class CudaHybridKvOwnershipTests : IDisposable
         using var snapshot = m.CapturePrefixSnapshot(snapshotSource, 3, RecurrentPrefixSnapshotStorage.Device);
         var first = m.CreateKvCache(8);
         using (m.Forward(Prompt, PromptPos, -1, first, lastTokenLogitsOnly: true)) { }
-        var second = m.CreateKvCache(16);   // larger: its storage must be admitted
+        var second = m.CreateKvCache(LengthThatNeedsNewStorage(m));   // larger: its storage must be admitted
         CudaQwen3HybridDenseTransformerModel.FreeVramOverride = 0;
         try { Assert.Throws<DeviceMemoryAdmissionException>(() => m.RestorePrefixSnapshot(snapshot, second)); }
         finally { CudaQwen3HybridDenseTransformerModel.FreeVramOverride = null; }
@@ -324,6 +324,18 @@ public sealed class CudaHybridKvOwnershipTests : IDisposable
         using (m.Forward(Prompt, PromptPos, -1, first)) { }
         disturb?.Invoke(m, first);
         return Last(m.Forward([2], [3], -1, first));
+    }
+
+    /// <summary>
+    /// The smallest power-of-two handle length (from 16) whose K/V storage the dense host must newly allocate, measured on the model after its first handle has
+    /// forwarded. The in-place (virtual memory) storage maps whole allocation granules (2 MiB per buffer on a real card), so a tiny fixture's first handle already
+    /// covers 16 tokens: a "larger" handle of 16 then adds no pages, allocates nothing, and is correctly never refused. A refusal test needs a length that really grows.
+    /// </summary>
+    private static int LengthThatNeedsNewStorage(CudaQwen3HybridDenseTransformerModel m)
+    {
+        for (long len = 16; len <= 1 << 28; len *= 2)
+            if (m.KvStorageGrowthBytes((int)len) > 0) return (int)len;
+        throw new InvalidOperationException("no handle length needs new K/V storage");
     }
 
     private float[] DenseContinue(bool copying, Action<CudaQwen3HybridDenseTransformerModel, CudaHybridKvCacheHandle>? disturb)

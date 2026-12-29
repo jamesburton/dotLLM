@@ -66,6 +66,7 @@ public sealed class PromptLookupDrafter : IDisposable
     private readonly int _minN;
     private readonly int _maxN;
     private readonly int _capacity;
+    private readonly int _breakToken;
     private readonly int _mask;
     private int[] _tokens;
     private int[] _prev;
@@ -77,8 +78,11 @@ public sealed class PromptLookupDrafter : IDisposable
     /// <param name="prompt">Prompt tokens.</param>
     /// <param name="generated">Tokens generated so far (may be empty).</param>
     /// <param name="capacity">Maximum context length (the KV-cache size); tokens appended past it are ignored.</param>
-    public PromptLookupDrafter(PromptLookupOptions options, ReadOnlySpan<int> prompt, ReadOnlySpan<int> generated, int capacity)
+    /// <param name="breakToken">A token whose id does not say what its row holds (an image placeholder, #2447), or -1. Each occurrence is indexed
+    /// as a value of its own, so it matches nothing, and a draft ends before it: the id is never proposed.</param>
+    public PromptLookupDrafter(PromptLookupOptions options, ReadOnlySpan<int> prompt, ReadOnlySpan<int> generated, int capacity, int breakToken = -1)
     {
+        _breakToken = breakToken;
         options.Validate();
         _minN = options.MinNgram;
         _maxN = options.MaxNgram;
@@ -103,7 +107,7 @@ public sealed class PromptLookupDrafter : IDisposable
     {
         if (_count >= _capacity) return;
         int i = _count++;
-        _tokens[i] = token;
+        _tokens[i] = token == _breakToken ? ~i : token;   // ~i is negative and unique: it equals no token and no other break row
         if (i + 1 < _minN) { _prev[i] = -1; return; }
         int h = Hash(i);
         _prev[i] = _head[h];
@@ -115,7 +119,7 @@ public sealed class PromptLookupDrafter : IDisposable
     /// (up to <see cref="PromptLookupOptions.MaxNgram"/>), the latest occurrence on a tie.
     /// </summary>
     /// <param name="drafts">Destination; its length caps the number of drafts.</param>
-    /// <returns>Drafts written; 0 when no suffix of at least <see cref="PromptLookupOptions.MinNgram"/> tokens recurs.</returns>
+    /// <returns>Drafts written; 0 when no suffix of at least <see cref="PromptLookupOptions.MinNgram"/> tokens recurs, or a break token follows the match.</returns>
     public int Draft(Span<int> drafts) => Draft(drafts, out _);
 
     /// <summary>As <see cref="Draft(Span{int})"/>, also reporting the matched suffix length.</summary>
@@ -151,7 +155,13 @@ public sealed class PromptLookupDrafter : IDisposable
         for (int j = 0; j < n; j++)
         {
             int src = best + 1 + j;
-            drafts[j] = src <= last ? _tokens[src] : drafts[j - period];
+            int token = src <= last ? _tokens[src] : drafts[j - period];
+            if (token < 0)   // a break row
+            {
+                if (j == 0) matchLength = 0;
+                return j;
+            }
+            drafts[j] = token;
         }
         return n;
     }

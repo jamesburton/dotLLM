@@ -46,7 +46,7 @@ public class VulkanRealLoadHostImportTests(ITestOutputHelper output)
 
     private static string? FindSmolLm135M_Q8_0()
     {
-        string? overridePath = Environment.GetEnvironmentVariable("DOTLLM_SMOLLM_135M_Q8_0_GGUF");
+        string? overridePath = TestModelSizeCap.EnvPath("DOTLLM_SMOLLM_135M_Q8_0_GGUF");
         if (!string.IsNullOrEmpty(overridePath))
             return File.Exists(overridePath) ? overridePath : null;
 

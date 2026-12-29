@@ -71,6 +71,8 @@ public sealed class VulkanMoeGroupedMmqTests
         device.Upload(bank, bufW);
         device.Upload(x, bufX);
         device.Upload(System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(offsets), bufOff);
+        // Pre-fill Y with a sentinel so a dispatch that never ran (or never wrote a cell) cannot pass as stale/NaN-by-luck memory (#2488).
+        device.Upload(Enumerable.Repeat(12345f, rows * m).ToArray(), bufY);
         using (var ctx = device.CreateSubmitContext())
         {
             ctx.Begin();
@@ -167,6 +169,8 @@ public sealed class VulkanMoeGroupedMmqTests
         device.Upload(bank, bufW);
         device.Upload(x, bufX);
         device.Upload(System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(offsets), bufOff);
+        // Pre-fill Y with a sentinel so a dispatch that never ran (or never wrote a cell) cannot pass as stale/NaN-by-luck memory (#2488).
+        device.Upload(Enumerable.Repeat(12345f, rows * m).ToArray(), bufY);
         using (var ctx = device.CreateSubmitContext())
         {
             ctx.Begin();
@@ -178,10 +182,15 @@ public sealed class VulkanMoeGroupedMmqTests
                 build.Record(ctx.CommandBuffer, bufOff, bufArgs, numExperts, kernel.MTiles(m), kernel.MTiles(m), tileRows: tileN);
                 KernelSupport.ComputeToIndirectAndComputeBarrier(ctx.CommandBuffer);
                 kernel.RecordIndirect(ctx.CommandBuffer, bufW, bufXq, bufXds, bufOff, bufY, bufArgs, 0, m, k, rows, numExperts, tileN);
+                // #2488: submit INSIDE the scope that owns `build`. Disposing it first destroys a pipeline / descriptor pool the recorded
+                // command buffer still references (use-after-destroy): Intel silently skips the dispatches, leaving Y unwritten (NaN).
+                ctx.SubmitAndWait();
             }
             else
+            {
                 kernel.Record(ctx.CommandBuffer, bufW, bufXq, bufXds, bufOff, bufY, m, k, rows, numExperts, tileN, maxRowsPerExpert: expertRows.Max());
-            ctx.SubmitAndWait();
+                ctx.SubmitAndWait();
+            }
         }
 
         float[] actual = new float[(long)rows * m];

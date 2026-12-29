@@ -157,9 +157,10 @@ public static class NemotronHLora
     /// <param name="modelSites">What the host applies of the embedding / LM-head sites (#2334); null = neither, and such an entry is refused.</param>
     /// <param name="vocab">Vocabulary size (read when <paramref name="modelSites"/> is set).</param>
     /// <param name="hidden">Hidden size (read when <paramref name="modelSites"/> is set).</param>
-    public static void Validate(ILoraAdapter adapter, string modelName, int numLayers, Func<int, string, (int In, int Out)?> siteShape, ModelSiteSupport? modelSites = null, int vocab = 0, int hidden = 0)
+    /// <param name="appliesDora">The host applies DoRA at every site (#2375): the DoRA refusal is skipped and the host's own admission checks the base weights.</param>
+    public static void Validate(ILoraAdapter adapter, string modelName, int numLayers, Func<int, string, (int In, int Out)?> siteShape, ModelSiteSupport? modelSites = null, int vocab = 0, int hidden = 0, bool appliesDora = false)
     {
-        LoraDora.RequireNoLayerSiteDora(adapter, modelName, modelSites);   // #2171: DoRA is not additive; no Nemotron-H host applies the magnitude
+        if (!appliesDora) LoraDora.RequireNoLayerSiteDora(adapter, modelName, modelSites);   // #2171: DoRA is not additive; only the CPU host applies the magnitude (#2375), the GPU hosts still refuse a layer-site one
         var entries = LoraAdmission.RequireEnumerable(adapter, modelName);   // whole adapter or a typed refusal (#2401)
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");
         if (modelSites is { } ms) LoraModelSites.Require(adapter, modelName, vocab, hidden, ms);

@@ -1,4 +1,5 @@
 using DotLLM.Core.Models;
+using DotLLM.Engine.KvCache.Codecs;
 using DotLLM.Core.Tensors;
 using DotLLM.Models.Gguf;
 using DotLLM.Tests.Unit.Models;
@@ -154,6 +155,59 @@ public sealed class MuseGlimmerVulkanTests : IDisposable
             _output.WriteLine($"{storage} prefill {prefill}: compact vs reference {dRef:E3}, compact vs full-length {dFull:E3}");
             Assert.True(dRef < tol, $"compact ring vs reference = {dRef:E3}");
             Assert.True(dFull < tol / 4, $"compact ring vs full-length cache = {dFull:E3}");
+        }
+    }
+
+    /// <summary>
+    /// The tq8 ring (#2430): the sliding layers hold a ring of packed codes + norms, read in place. The same 450-token stream (the ring is
+    /// 2 * (4 - 1 + 64) + 255 = 389 rows, so it wraps and compacts) through a compact tq8 cache and a full-length tq8 cache must give the same
+    /// logits: the codes are the same bytes, only their row addresses differ. A prefill of 150 also overflows the ring in one chunk.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(8)]
+    [InlineData(150)]
+    public void TqRing_MatchesFullLengthTqCache_AcrossCompactions(int prefill)
+    {
+        RequireVulkan();
+        var rng = new Random(13);
+        int[] toks = Enumerable.Range(0, 450).Select(_ => rng.Next(1, 96)).ToArray();
+        var (model, gguf, config) = Load();
+        using (gguf) using (model)
+        {
+            var k = new TurboQuantCodec(config.HeadDim, 8, 0x2430UL);
+            var v = new TurboQuantCodec(config.HeadDim, 8, 0x2430UL ^ TurboQuantCodec.VSeedMask);
+            Skip.IfNot(model.TryUseInPlaceTurboQuantKv(SpvDir(), k.MseBits, k.Centroids, k.RotationSigns, v.RotationSigns, k.InvSqrtD),
+                "this host does not build the tq8 twins");
+            long attnBefore = model.TurboQuantAttentionCount;
+
+            (float[] Last, long Bytes, int Base) Run(bool compact)
+            {
+                using var cache = model.CreateKvCache(toks.Length + 1, compact);
+                Assert.Equal(VulkanKvStorage.Tq, cache.Storage);
+                Assert.Equal(compact, cache.HasCompactWindows);
+                using (model.Forward(toks[..prefill], Enumerable.Range(0, prefill).ToArray(), -1, cache)) { }
+                float[] last = [];
+                for (int t = prefill; t < toks.Length; t++)
+                {
+                    using ITensor lg = model.Forward(toks.AsSpan(t, 1), [t], -1, cache);
+                    last = Last(lg);
+                }
+                return (last, cache.AllocatedBytes, cache.RowBaseOf(0));
+            }
+
+            var ring = Run(true);
+            var full = Run(false);
+            Assert.True(ring.Base > 0, "the tq8 ring never compacted: the test would not see the base logic");
+            // At 451 positions the 389-row ring is no smaller than the context; the saving shows at a long context (allocation only).
+            long longRing, longFull;
+            using (var a = model.CreateKvCache(65536, true)) longRing = a.AllocatedBytes;
+            using (var b = model.CreateKvCache(65536, false)) longFull = b.AllocatedBytes;
+            _output.WriteLine($"tq8 allocation at 65536 positions: ring {longRing} B vs full-length {longFull} B ({(double)longFull / longRing:F2}x)");
+            Assert.True(longRing < longFull * 0.6, $"the ring must hold far fewer bytes than the full-length cache at a long context ({longRing} vs {longFull})");
+            Assert.True(model.TurboQuantAttentionCount > attnBefore, "attention never ran in TurboQuant code space: the test would not see the ring");
+            double d = Max(ring.Last, Array.ConvertAll(full.Last, x => (double)x));
+            _output.WriteLine($"tq8 prefill {prefill}: ring vs full-length tq8 {d:E3}; bytes {ring.Bytes} vs {full.Bytes}; base {ring.Base}");
+            Assert.True(d < 1e-3, $"tq8 ring vs full-length tq8 cache = {d:E3}");
         }
     }
 }

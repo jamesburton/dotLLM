@@ -110,10 +110,14 @@ public static unsafe class ModelSiteLora
         finally { ArrayPool<float>.Shared.Return(coefBuf); ArrayPool<float>.Shared.Return(aBuf); }
     }
 
+    /// <summary>Measurement seam (#2375 precision study): an exact (or alternatively rounded) g per stored-g pointer, read instead of the F16 table. Null in production.</summary>
+    internal static Dictionary<nint, float[]>? GOverrideForMeasurement;
+
     /// <summary><c>row[i] *= g[i]</c> for an F16 per-feature DoRA scale (a no-op when <paramref name="doraG"/> is 0).</summary>
     private static void ScaleByG(Span<float> row, nint doraG)
     {
         if (doraG == 0) return;
+        if (GOverrideForMeasurement is { } ov && ov.TryGetValue(doraG, out var ex)) { for (int i = 0; i < row.Length; i++) row[i] *= ex[i]; return; }
         var g = (Half*)doraG;
         for (int i = 0; i < row.Length; i++) row[i] *= (float)g[i];
     }
@@ -138,7 +142,7 @@ public static unsafe class ModelSiteLora
         if (doraG != 0 || mutant == SiteMutant.DropDoraScale)
         {
             // DoRA is not additive: the delta runs as plain LoRA (allowDora), then every logit row is scaled by g.
-            if (mutant != SiteMutant.DropDoraScale) { ApplyHeadDelta(adapter, hidden, logits, rows, hiddenSize, vocabSize, pool, allowDora: true); var g = (Half*)doraG; for (int r = 0; r < rows; r++) for (int v = 0; v < vocabSize; v++) logits[(long)r * vocabSize + v] *= (float)g[v]; }
+            if (mutant != SiteMutant.DropDoraScale) { ApplyHeadDelta(adapter, hidden, logits, rows, hiddenSize, vocabSize, pool, allowDora: true); var g = (Half*)doraG; float[]? ex = null; GOverrideForMeasurement?.TryGetValue(doraG, out ex); for (int r = 0; r < rows; r++) for (int v = 0; v < vocabSize; v++) logits[(long)r * vocabSize + v] *= ex is null ? (float)g[v] : ex[v]; }
             else ApplyHeadDelta(adapter, hidden, logits, rows, hiddenSize, vocabSize, pool, allowDora: true);
             return;
         }

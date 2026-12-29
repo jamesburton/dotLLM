@@ -31,11 +31,19 @@ public sealed class CudaNemotronMoeKernelTests(ITestOutputHelper output)
     public static IEnumerable<object[]> Cases()
     {
         QuantizationType[] types =
-            [QuantizationType.Q4_K, QuantizationType.Q5_K, QuantizationType.Q6_K, QuantizationType.Q8_0, QuantizationType.IQ2_XXS];
+            [QuantizationType.Q4_K, QuantizationType.Q5_K, QuantizationType.Q6_K, QuantizationType.Q8_0, QuantizationType.IQ2_XXS,
+             QuantizationType.Q5_0, QuantizationType.IQ4_NL];
         foreach (var qt in types)
             foreach (int k in new[] { 256, 1024, 2048 })
                 foreach (int m in new[] { 1, 37, 2048 })
                     yield return [qt, m, k];
+        // #2432 (Nemotron-Labs Cascade-3): the real contraction lengths, hidden 2688 (10.5 chunks of 256) and expert width 1856 (7.25), which
+        // only the 32-element block types can read. m = 1856 / 2688 are the matching output widths.
+        foreach (var qt in new[] { QuantizationType.Q8_0, QuantizationType.Q5_0, QuantizationType.IQ4_NL })
+        {
+            yield return [qt, 1856, 2688];
+            yield return [qt, 2688, 1856];
+        }
     }
 
     /// <summary>Each bank type at K in {256, 1024, 2048} and M in {1, 37, 2048}, with and without the fused relu².</summary>
@@ -203,6 +211,10 @@ public sealed class CudaNemotronMoeKernelTests(ITestOutputHelper output)
     {
         // Static capability table only: no device work.
         Assert.True(CudaKernels.SupportsMoeExpertGroupedGemv(QuantizationType.IQ2_XXS));
+        Assert.True(CudaKernels.SupportsMoeExpertGroupedGemv(QuantizationType.Q5_0));
+        Assert.True(CudaKernels.SupportsMoeExpertGroupedGemv(QuantizationType.IQ4_NL));
+        Assert.Equal(32, CudaKernels.MoeExpertGroupedKMultiple(QuantizationType.Q5_0));
+        Assert.Equal(32, CudaKernels.MoeExpertGroupedKMultiple(QuantizationType.IQ4_NL));
         Assert.False(CudaKernels.SupportsMoeExpertGroupedGemv(QuantizationType.IQ4_XS));
         Assert.False(CudaKernels.SupportsMoeExpertGroupedGemv(QuantizationType.F16));
         Assert.Equal(32, CudaKernels.MoeExpertGroupedKMultiple(QuantizationType.Q8_0));
@@ -271,6 +283,8 @@ public sealed class CudaNemotronMoeKernelTests(ITestOutputHelper output)
             QuantizationType.Q5_K => (176, new[] { 0, 2 }),
             QuantizationType.Q6_K => (210, new[] { 208 }),
             QuantizationType.Q8_0 => (34, new[] { 0 }),
+            QuantizationType.Q5_0 => (22, new[] { 0 }),
+            QuantizationType.IQ4_NL => (18, new[] { 0 }),
             QuantizationType.IQ2_XXS => (66, new[] { 0 }),
             _ => throw new ArgumentOutOfRangeException(nameof(qt)),
         };

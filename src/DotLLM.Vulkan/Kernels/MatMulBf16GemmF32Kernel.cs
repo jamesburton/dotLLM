@@ -42,9 +42,13 @@ public sealed class MatMulBf16GemmF32Kernel : IDisposable
     private readonly nint _descriptorPool;
     private readonly DescriptorSetCache _descriptorCache;
     private bool _disposed;
+    private readonly VulkanModule? _wideModule;
+    private readonly ComputePipeline? _widePipeline;   // matmul_bf16_tiled64: 64 x 32 register-blocked tile (#2239), the BF16 twin of the F32 router GEMM; null = legacy 16 x 16 only
 
-    private MatMulBf16GemmF32Kernel(VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool)
+    private MatMulBf16GemmF32Kernel(VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool,
+                                    VulkanModule? wideModule = null, ComputePipeline? widePipeline = null)
     {
+        _wideModule = wideModule; _widePipeline = widePipeline;
         _device = device;
         _module = module;
         _pipeline = pipeline;
@@ -79,8 +83,18 @@ public sealed class MatMulBf16GemmF32Kernel : IDisposable
             throw;
         }
 
+        VulkanModule? wideModule = null; ComputePipeline? widePipeline = null;
+        string widePath = Path.Combine(spvDir, "matmul_bf16_tiled64.spv");
+        if (File.Exists(widePath) && !string.Equals(Environment.GetEnvironmentVariable("DOTLLM_VK_BF16_TILED64"), "0", StringComparison.Ordinal))
+        {
+            wideModule = VulkanModule.LoadFromFile(device, widePath);
+            Span<VkDescriptorBinding> wb = stackalloc VkDescriptorBinding[3];
+            wb[0] = new VkDescriptorBinding(0); wb[1] = new VkDescriptorBinding(1); wb[2] = new VkDescriptorBinding(2);
+            widePipeline = wideModule.CreateComputePipeline(entryPoint: "main", bindings: wb, pushConstantBytes: 3 * sizeof(uint));
+        }
+
         nint pool = KernelSupport.CreateDescriptorPool(device, buffersPerSet: 3);
-        return new MatMulBf16GemmF32Kernel(device, module, pipeline, pool);
+        return new MatMulBf16GemmF32Kernel(device, module, pipeline, pool, wideModule, widePipeline);
     }
 
     /// <summary>Drops every cached descriptor set; call when scratch buffers have been re-allocated.</summary>
@@ -126,6 +140,17 @@ public sealed class MatMulBf16GemmF32Kernel : IDisposable
         Span<nint> buffers = stackalloc nint[3] { weightsBf16.Handle, inputB.Handle, outputC.Handle };
         nint descriptorSet = _descriptorCache.GetOrCreate(buffers);
 
+        if (_widePipeline is { } wide && (k & 1) == 0)
+        {
+            VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, wide.Pipeline);
+            VulkanApi.vkCmdBindDescriptorSets(cmdBuf, VkPipelineBindPoint.Compute, wide.Layout, 0, 1, descriptorSet, 0, 0);
+            Span<uint> wpc = stackalloc uint[3] { (uint)m, (uint)k, (uint)n };
+            fixed (uint* wp = wpc)
+                VulkanApi.vkCmdPushConstants(cmdBuf, wide.Layout, VkShaderStageFlags.Compute, 0, 3 * sizeof(uint), (nint)wp);
+            VulkanApi.vkCmdDispatch(cmdBuf, (uint)((m + 63) / 64), (uint)((n + 31) / 32), 1);
+            return;
+        }
+
         VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Pipeline);
         VulkanApi.vkCmdBindDescriptorSets(
             cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Layout,
@@ -161,5 +186,7 @@ public sealed class MatMulBf16GemmF32Kernel : IDisposable
             VulkanApi.vkDestroyDescriptorPool(_device.Handle, _descriptorPool, 0);
         _pipeline.Dispose();
         _module.Dispose();
+        _widePipeline?.Dispose();
+        _wideModule?.Dispose();
     }
 }

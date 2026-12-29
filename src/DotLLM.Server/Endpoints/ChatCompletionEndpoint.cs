@@ -129,7 +129,7 @@ public static class ChatCompletionEndpoint
         // answer (#1292); the context window still caps it below.
         int? thinkingBudget = plan.ThinkingBudget(request.ThinkingBudgetTokens ?? request.ReasoningBudgetTokens, view.Options.ReasoningBudget);
         int maxTokens = ReasoningSupport.WithAnswerReserve(
-            request.MaxTokens ?? state.EffectiveSamplingDefaultsFor(view).MaxTokens, thinkingBudget, view.Options.ReasoningAnswerReserve);
+            request.EffectiveMaxTokens ?? state.EffectiveSamplingDefaultsFor(view).MaxTokens, thinkingBudget, view.Options.ReasoningAnswerReserve);
         var promptError = RequestValidator.ValidatePromptLength(
             prompt, view.Tokenizer!, view.Config!.MaxSequenceLength,
             maxTokens, out int effectiveMaxTokens, out int promptTokenCount);
@@ -197,7 +197,14 @@ public static class ChatCompletionEndpoint
                 // one generated token, checked before the encode (ImageInput), and max_tokens is clamped to what is left after the widening.
                 int ctx = view.Config!.MaxSequenceLength;
                 imageEmbeddings = await ImageInput.EncodeAsync(state, imageUrls, ctx - promptTokenCount - 1, ct, adapter);
-                options = ImageInput.WithImages(options, imageEmbeddings, placeholder[0], ctx, promptTokenCount);
+                int? imgStart = null, imgEnd = null;
+                if (DotLLM.Models.Vision.VisionSupport.ImageBoundaryTexts(view.Config!.Architecture) is { } bounds)
+                {
+                    var st = view.Tokenizer.Encode(bounds.Start); var en = view.Tokenizer.Encode(bounds.End);
+                    if (st.Length != 1 || en.Length != 1) throw new ImageInputException("The tokenizer does not define the image start / end tokens.");
+                    imgStart = st[0]; imgEnd = en[0];
+                }
+                options = ImageInput.WithImages(options, imageEmbeddings, placeholder[0], ctx, promptTokenCount, imgStart, imgEnd);
             }
             catch (ImageInputException ex)
             {
@@ -220,6 +227,8 @@ public static class ChatCompletionEndpoint
             // the load-time generator (verified DiffusionConfig defaults). max_tokens → target length.
             var effective = ResolveDiffusionGenerator(diffusionGenerator, state, request.Diffusion);
 
+            int targetLength = DiffusionTargetLength(request.EffectiveMaxTokens, state.EffectiveSamplingDefaultsFor(view).MaxTokens, effectiveMaxTokens);
+
             if (request.ChoiceCount != 1)
             {
                 await WriteErrorAsync(httpContext, 400, ErrorResponse.InvalidRequest(
@@ -229,10 +238,10 @@ public static class ChatCompletionEndpoint
 
             if (request.Stream)
                 await HandleDiffusionStreamingAsync(request, effective, state, httpContext,
-                    prompt, effectiveMaxTokens, requestId, modelId, ct, adapter);
+                    prompt, targetLength, requestId, modelId, ct, adapter);
             else
                 await HandleDiffusionNonStreamingAsync(request, effective, state, httpContext,
-                    prompt, effectiveMaxTokens, requestId, modelId, ct, adapter);
+                    prompt, targetLength, requestId, modelId, ct, adapter);
             return;
         }
 
@@ -943,6 +952,17 @@ public static class ChatCompletionEndpoint
             }
         });
     }
+
+    /// <summary>
+    /// A diffusion model treats the cap as the length to generate, not as a ceiling, so the large built-in default would
+    /// make every uncapped request run that long. Without a request cap or a configured default it stays at 2,048.
+    /// </summary>
+    internal static int DiffusionTargetLength(int? requested, int serverDefault, int effectiveMaxTokens)
+        => requested is null && serverDefault == SamplingDefaults.DefaultMaxTokens
+            ? Math.Min(effectiveMaxTokens, DiffusionDefaultTargetLength)
+            : effectiveMaxTokens;
+
+    private const int DiffusionDefaultTargetLength = 2048;
 
     /// <summary>
     /// Non-streaming chat completion for a masked text-diffusion model. Runs the full denoise loop

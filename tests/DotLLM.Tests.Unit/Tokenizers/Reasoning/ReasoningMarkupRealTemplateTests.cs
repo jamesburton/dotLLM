@@ -21,12 +21,40 @@ public class ReasoningMarkupRealTemplateTests
     [InlineData("llama-3.2-chat-template.jinja", ReasoningMarkup.Think)]
     [InlineData("smollm3-chat-template.jinja", ReasoningMarkup.Think)]
     [InlineData("glm-4.7-flash-chat-template.jinja", ReasoningMarkup.Think)]
+    [InlineData("nemochonk-chat-template.jinja", ReasoningMarkup.MistralThink)]
     public void RealTemplates_DetectTheirMarkup(string fixture, ReasoningMarkup expected)
     {
         string src = Fixture(fixture);
         Assert.Equal(expected, ReasoningMarkups.Detect(src));
         Assert.Equal(expected, new JinjaChatTemplate(src, "", "").ReasoningMarkup);
     }
+
+    /// <summary>
+    /// Mistral-family reasoning (#2466): the real Mistral 5 Nano template's [THINK]...[/THINK] output splits into reasoning + content, including
+    /// a still-open block (truncated generation) and output with no block at all.
+    /// </summary>
+    [Theory]
+    [InlineData("[THINK]Paris is the capital.[/THINK]Paris.", "Paris is the capital.", "Paris.")]
+    [InlineData("[THINK]\nstep 1\nstep 2\n[/THINK]\n\nAnswer: 42", "step 1\nstep 2", "Answer: 42")]
+    [InlineData("Plain answer, no reasoning.", null, "Plain answer, no reasoning.")]
+    [InlineData("[THINK]cut off mid-thought", "cut off mid-thought", "")]
+    public void MistralThink_RealTemplate_OutputSplits(string output, string? reasoning, string content)
+    {
+        var markup = new JinjaChatTemplate(Fixture("nemochonk-chat-template.jinja"), "<s>", "</s>").ReasoningMarkup;
+        Assert.Equal(ReasoningMarkup.MistralThink, markup);
+        var (r, c, _) = ReasoningSplitter.Split(output, false, false, markup.OpenTag(), markup.CloseTag());
+        Assert.Equal(reasoning, string.IsNullOrEmpty(r) ? null : r.Trim());
+        Assert.Equal(content, c.Trim());
+    }
+
+    /// <summary>Detection rows for Mistral-family template shapes: the [THINK] pair selects MistralThink only without a &lt;think&gt; spelling.</summary>
+    [Theory]
+    [InlineData("{{ '[INST]' + m + '[/INST]' }}", ReasoningMarkup.Think)]                                       // pre-reasoning Mistral (v7)
+    [InlineData("{% if t %}{{ '[THINK]' + t + '[/THINK]' }}{% endif %}{{ '[INST]' }}", ReasoningMarkup.MistralThink)] // Magistral-style
+    [InlineData("{{ '[THINK]' }}", ReasoningMarkup.Think)]                                                       // open token alone
+    [InlineData("{{ '[THINK]<think>' }}{{ '[/THINK]' }}", ReasoningMarkup.Think)]                                 // also spells <think>
+    public void MistralFamily_TemplateShapes_Detect(string template, ReasoningMarkup expected)
+        => Assert.Equal(expected, ReasoningMarkups.Detect(template));
 
     [Fact]
     public void GptOss_RealTemplate_GenerationPromptEndsInTheAssistantStart_AndCarriesTheTools()

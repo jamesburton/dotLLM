@@ -22,6 +22,12 @@ public enum ReasoningMarkup
     /// <c>&lt;|channel|&gt;commentary to=functions.NAME &lt;|constrain|&gt;json&lt;|message|&gt;{…}&lt;|call|&gt;</c>.
     /// </summary>
     Harmony,
+
+    /// <summary>
+    /// Mistral <c>[THINK]…[/THINK]</c> control tokens (Mistral 5 Nano / nemochonk, #2466; also Magistral). A single block like
+    /// <see cref="Think"/>, with Mistral's spellings.
+    /// </summary>
+    MistralThink,
 }
 
 /// <summary>Detection and tag helpers for <see cref="ReasoningMarkup"/>.</summary>
@@ -33,11 +39,18 @@ public static class ReasoningMarkups
     /// <summary>Gemma-4 closing tag.</summary>
     public const string Gemma4Close = "<channel|>";
 
+    /// <summary>Mistral opening reasoning token.</summary>
+    public const string MistralThinkOpen = "[THINK]";
+
+    /// <summary>Mistral closing reasoning token.</summary>
+    public const string MistralThinkClose = "[/THINK]";
+
     /// <summary>The opening tag of a single-block markup (<see cref="ReasoningMarkup.Think"/>, <see cref="ReasoningMarkup.Gemma4Channel"/>).</summary>
     public static string OpenTag(this ReasoningMarkup markup) => markup switch
     {
         ReasoningMarkup.Gemma4Channel => Gemma4Open,
         ReasoningMarkup.Harmony => HarmonySplitter.AnalysisOpen,
+        ReasoningMarkup.MistralThink => MistralThinkOpen,
         _ => ReasoningFormats.OpenTag,
     };
 
@@ -46,13 +59,14 @@ public static class ReasoningMarkups
     {
         ReasoningMarkup.Gemma4Channel => Gemma4Close,
         ReasoningMarkup.Harmony => HarmonySplitter.End,
+        ReasoningMarkup.MistralThink => MistralThinkClose,
         _ => ReasoningFormats.CloseTag,
     };
 
     /// <summary>
     /// Detects the markup from a chat template's source. Checked from the most specific token pair:
     /// Gemma-4's <c>&lt;|channel&gt;thought</c> (no trailing pipe) before Harmony's <c>&lt;|channel|&gt;</c> +
-    /// <c>&lt;|message|&gt;</c>. Anything else is <see cref="ReasoningMarkup.Think"/>.
+    /// <c>&lt;|message|&gt;</c>, then Mistral's <c>[THINK]</c> + <c>[/THINK]</c>. Anything else is <see cref="ReasoningMarkup.Think"/>.
     /// </summary>
     public static ReasoningMarkup Detect(string? templateSource)
     {
@@ -63,6 +77,10 @@ public static class ReasoningMarkups
         if (templateSource.Contains("<|channel|>", StringComparison.Ordinal)
             && templateSource.Contains("<|message|>", StringComparison.Ordinal))
             return ReasoningMarkup.Harmony;
+        // Mistral's control-token pair; a template that ALSO spells <think> (none known) stays Think.
+        if (templateSource.Contains(MistralThinkOpen, StringComparison.Ordinal) && templateSource.Contains(MistralThinkClose, StringComparison.Ordinal)
+            && !templateSource.Contains(ReasoningFormats.OpenTag, StringComparison.Ordinal))
+            return ReasoningMarkup.MistralThink;
         return ReasoningMarkup.Think;
     }
 

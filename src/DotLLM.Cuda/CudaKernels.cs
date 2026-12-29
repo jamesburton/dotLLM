@@ -482,6 +482,9 @@ public sealed unsafe partial class CudaKernels : IDisposable
     // Q4_1 in-place kernels (q4_1_gemv.cu, #1172): dense GEMV / multi-token GEMM (F16 and F32 activations) and the MoE
     // grouped GEMV. Optional module; every entry is 0 on a stale PTX tree and the callers keep their old paths.
     private readonly CudaModule? _q4_1Module;
+    private readonly CudaModule? _moeRouterQ8Module;
+    private readonly nint _moeRouterQ8Func;
+    private readonly nint _moeRouterBf16Func;
     private readonly nint _quantizedGemvQ4_1Func;
     private readonly nint _quantizedGemmQ4_1F16Func;
     private readonly nint _quantizedGemvQ4_1F32Func;
@@ -1438,6 +1441,15 @@ public sealed unsafe partial class CudaKernels : IDisposable
             _moeGroupedGemvQ8_0Func = _moeGroupedGemvModule.TryGetFunction("moe_grouped_gemv_q8_0_f16");
             _moeGroupedGemvIQ4_NLFunc = _moeGroupedGemvModule.TryGetFunction("moe_grouped_gemv_iq4_nl_f16");
             _moeGroupedGemvIQ4_XSFunc = _moeGroupedGemvModule.TryGetFunction("moe_grouped_gemv_iq4_xs_f16");
+        }
+
+        // Optional (#2239): Q8_0 router GEMM, F32 activations, one launch for all tokens. HasMoeRouterQ8 is false on a stale PTX directory.
+        string moeRouterQ8Path = Path.Combine(ptxDir, "moe_router_q8_0.ptx");
+        if (File.Exists(moeRouterQ8Path))
+        {
+            _moeRouterQ8Module = CudaModule.LoadFromFile(moeRouterQ8Path);
+            _moeRouterQ8Func = _moeRouterQ8Module.TryGetFunction("moe_router_q8_0_f32in");
+            _moeRouterBf16Func = _moeRouterQ8Module.TryGetFunction("moe_router_bf16_f32in");
         }
 
         string q4_1Path = Path.Combine(ptxDir, "q4_1_gemv.ptx");
@@ -2498,6 +2510,45 @@ public sealed unsafe partial class CudaKernels : IDisposable
         int outArg = outDim, rankArg = rank, rowsArg = rows, tm = (int)tmpMode, fb = factorsBf16 ? 1 : 0; float scaleArg = scale;
         void** args = stackalloc void*[] { &tmpArg, &aArg, &yArg, &outArg, &rankArg, &rowsArg, &scaleArg, &tm, &fb };
         CudaDriverApi.cuLaunchKernel(_loraAApplyF16ActFunc, (uint)((outDim + 127) / 128), rowTiles, 1, 128, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    private static long _moeRouterBf16Launches;
+    /// <summary>Test seam (#2239): number of <see cref="LaunchMoeRouterBf16"/> launches in this process, to prove a host selected the BF16 router kernel without relying on its numerics differing from cuBLAS.</summary>
+    internal static long MoeRouterBf16Launches => Interlocked.Read(ref _moeRouterBf16Launches);
+    /// <summary>Test seam (#2239): forces the BF16 router kernel's mutant (1 = truncate mantissa, 2 = drop sign) on every launch that passes none; 0 in production.</summary>
+    internal static int MoeRouterBf16MutantOverrideForTest;
+
+    /// <summary>True when the BF16 router kernel (<c>moe_router_bf16_f32in</c> in moe_router_q8_0.ptx) is loaded.</summary>
+    public bool HasMoeRouterBf16 => _moeRouterBf16Func != 0;
+
+    /// <summary>
+    /// #2239: <c>logits[t, e] = W_bf16[e, :] . x_f32[t, :]</c> for <paramref name="tokens"/> rows in one launch, BF16 weights read in place (2 bytes per element, widened in
+    /// registers), F32 activations and accumulation. <paramref name="mutant"/> is a test seam: 1 = truncate each weight's mantissa, 2 = drop the sign; 0 in production.
+    /// </summary>
+    public void LaunchMoeRouterBf16(nint routerBf16, nint xF32, nint logitsF32, int experts, int hidden, int tokens, nint stream, int mutant = 0)
+    {
+        if (_moeRouterBf16Func == 0) throw new NotSupportedException("moe_router_bf16_f32in is missing from moe_router_q8_0.ptx (stale PTX directory); rebuild native/ptx or set DOTLLM_MOE_ROUTER=f32.");
+        Interlocked.Increment(ref _moeRouterBf16Launches);
+        nint wArg = routerBf16, xArg = xF32, yArg = logitsF32;
+        int nArg = experts, kArg = hidden, mArg = mutant != 0 ? mutant : MoeRouterBf16MutantOverrideForTest;
+        void** args = stackalloc void*[] { &wArg, &xArg, &yArg, &nArg, &kArg, &mArg };
+        CudaDriverApi.cuLaunchKernel(_moeRouterBf16Func, (uint)experts, (uint)tokens, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    /// <summary>True when the Q8_0 router kernel (moe_router_q8_0.ptx) is loaded.</summary>
+    public bool HasMoeRouterQ8 => _moeRouterQ8Func != 0;
+
+    /// <summary>
+    /// #2239: <c>logits[t, e] = W_q8_0[e, :] . x_f32[t, :]</c> for <paramref name="tokens"/> rows in one launch (<paramref name="experts"/> x <paramref name="tokens"/> blocks), F32 accumulate.
+    /// A 1-token launch is bit-identical to <see cref="LaunchQuantizedGemvF32In"/>.
+    /// </summary>
+    public void LaunchMoeRouterQ8(nint routerQ8, nint xF32, nint logitsF32, int experts, int hidden, int tokens, nint stream)
+    {
+        if (_moeRouterQ8Func == 0) throw new NotSupportedException("moe_router_q8_0.ptx is missing from the PTX directory (stale build); rebuild native/ptx or leave DOTLLM_MOE_ROUTER unset (F32 router).");
+        nint wArg = routerQ8, xArg = xF32, yArg = logitsF32;
+        int nArg = experts, kArg = hidden;
+        void** args = stackalloc void*[] { &wArg, &xArg, &yArg, &nArg, &kArg };
+        CudaDriverApi.cuLaunchKernel(_moeRouterQ8Func, (uint)experts, (uint)tokens, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 
     /// <summary>Quantized GEMV with FP32 input: y_f32[n] = W_q8_0[n,k] @ x_f32[k].</summary>

@@ -15,8 +15,13 @@ internal static class ImageResampler
     // plan, or the encode throws ArgumentOutOfRangeException after the token check passed (a 500 on the server; review of #2037).
     internal const int MaxTarget = 1 << 18;
 
-    /// <summary>Resizes interleaved RGB <paramref name="src"/> (<c>sw x sh</c>) to <c>tw x th</c>.</summary>
-    public static byte[] ResizeBicubic(byte[] src, int sw, int sh, int tw, int th)
+    /// <summary>Resizes interleaved RGB <paramref name="src"/> (<c>sw x sh</c>) to <c>tw x th</c> with the Pillow bicubic filter.</summary>
+    public static byte[] ResizeBicubic(byte[] src, int sw, int sh, int tw, int th) => Resize(src, sw, sh, tw, th, lanczos: false);
+
+    /// <summary>Resizes with the Pillow <b>Lanczos</b> filter (support 3, <c>sinc(x) sinc(x/3)</c>); used by Muse Glimmer (<c>RESIZE_ALGO_LANCZOS</c>).</summary>
+    public static byte[] ResizeLanczos(byte[] src, int sw, int sh, int tw, int th) => Resize(src, sw, sh, tw, th, lanczos: true);
+
+    private static byte[] Resize(byte[] src, int sw, int sh, int tw, int th, bool lanczos)
     {
         if (tw <= 0 || tw > MaxTarget || th <= 0 || th > MaxTarget) throw new ArgumentOutOfRangeException(nameof(tw), $"resize target {tw}x{th} is out of range (max {MaxTarget})");
         if (src.LongLength != (long)sw * sh * 3) throw new ArgumentException("src must hold sw * sh * 3 bytes", nameof(src));
@@ -27,20 +32,28 @@ internal static class ImageResampler
         int curW = sw;
         if (horizontal)
         {
-            int ksize = Weights(sw, tw, out int[] bounds, out int[] weights);
+            int ksize = Weights(sw, tw, lanczos, out int[] bounds, out int[] weights);
             cur = Horizontal(cur, curW, sh, tw, ksize, bounds, weights);
             curW = tw;
         }
         if (vertical)
         {
-            int ksize = Weights(sh, th, out int[] bounds, out int[] weights);
+            int ksize = Weights(sh, th, lanczos, out int[] bounds, out int[] weights);
             cur = Vertical(cur, curW, th, ksize, bounds, weights);
         }
         return cur;
     }
 
-    private static double Filter(double x)
+    private static double Sinc(double v)
     {
+        if (v == 0.0) return 1.0;
+        double pv = v * Math.PI;
+        return Math.Sin(pv) / pv;
+    }
+
+    private static double Filter(double x, bool lanczos)
+    {
+        if (lanczos) return -3.0 <= x && x < 3.0 ? Sinc(x) * Sinc(x / 3.0) : 0.0;
         const double a = -0.5;
         if (x < 0.0) x = -x;
         if (x < 1.0) return ((a + 2.0) * x - (a + 3.0)) * x * x + 1;
@@ -49,11 +62,11 @@ internal static class ImageResampler
     }
 
     /// <summary>Per output pixel the first input pixel and the count (<paramref name="bounds"/>) and the fixed-point weights; returns the kernel size.</summary>
-    private static int Weights(int inSize, int outSize, out int[] bounds, out int[] weights)
+    private static int Weights(int inSize, int outSize, bool lanczos, out int[] bounds, out int[] weights)
     {
         double scale = (double)inSize / outSize;
         double filterScale = Math.Max(scale, 1.0);   // widen the filter when downsampling, keep it sharp when upsampling
-        double support = 2.0 * filterScale;
+        double support = (lanczos ? 3.0 : 2.0) * filterScale;
         int ksize = (int)Math.Ceiling(support) * 2 + 1;
         var pre = new double[(long)outSize * ksize];
         bounds = new int[outSize * 2];
@@ -68,7 +81,7 @@ internal static class ImageResampler
             long row = (long)xx * ksize;
             for (int x = 0; x < xmax; x++)
             {
-                double w = Filter((x + xmin - center + 0.5) * ss);
+                double w = Filter((x + xmin - center + 0.5) * ss, lanczos);
                 pre[row + x] = w;
                 ww += w;
             }

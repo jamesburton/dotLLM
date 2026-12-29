@@ -80,5 +80,7 @@ public readonly record struct RoPEConfig(
     /// <returns><see langword="true"/> for gpt-oss and the Qwen3.5/3.8 family.</returns>
     private static bool UsesLogFactorYarnMscale(Architecture architecture)
         => architecture is Architecture.GptOss
-            or Architecture.Qwen3HybridDense or Architecture.Qwen3MoeHybrid or Architecture.Qwen4Exp;
+            or Architecture.Qwen3HybridDense or Architecture.Qwen3MoeHybrid or Architecture.Qwen4Exp
+            // Mellum (llama.cpp ggml_rope_ext, ext_factor=1; the GGUF yarn_attn_factor key is overridden by the context): 1 + 0.1 ln(factor).
+            or Architecture.Mellum;
 }

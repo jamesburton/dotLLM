@@ -247,7 +247,9 @@ public sealed class RateLimitMiddleware
             }
             string body = sb.ToString();
             promptChars = body.Length;
-            maxTokens = TryReadMaxTokens(body);
+            // Only chat completions reads max_completion_tokens. Counting it elsewhere would let a request reserve little and generate much.
+            maxTokens = (req.Path.StartsWithSegments("/v1/chat/completions", StringComparison.OrdinalIgnoreCase) ? TryReadMaxTokens(body, "max_completion_tokens") : null)
+                ?? TryReadMaxTokens(body, "max_tokens");
             choiceCount = TryReadChoiceCount(body);
         }
         catch (Exception) // malformed body — defer to endpoint validator
@@ -304,13 +306,13 @@ public sealed class RateLimitMiddleware
         return null;
     }
 
-    private static int? TryReadMaxTokens(string body)
+    private static int? TryReadMaxTokens(string body, string property)
     {
         try
         {
             using var doc = JsonDocument.Parse(body);
             if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
-            if (doc.RootElement.TryGetProperty("max_tokens", out var mt) &&
+            if (doc.RootElement.TryGetProperty(property, out var mt) &&
                 mt.ValueKind == JsonValueKind.Number &&
                 mt.TryGetInt32(out var v) && v > 0)
             {

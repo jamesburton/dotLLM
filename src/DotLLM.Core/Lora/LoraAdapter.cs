@@ -291,6 +291,10 @@ public sealed unsafe class LoraAdapter : ILoraAdapter
             if (baseConfig.Olala is not null)
                 return OlalaLoraSites.IsCompatibleEntry(layer, proj, w, baseConfig);
 
+            // Mistral 5 Nano (#2477): GGUF-named sites (NemoChonkLoraSites), checked per layer kind.
+            if (baseConfig.NemoChonk is not null)
+                return NemoChonkLoraSites.IsCompatibleEntry(layer, proj, w, baseConfig);
+
             // Gemma-4-family models have a PER-LAYER head dim / kv-head count: global
             // (full-attention) layers use GlobalHeadDim/NumGlobalKvHeads, sliding layers use
             // the uniform HeadDim/NumKvHeads. A single model-wide qOut/kvOut (as if every

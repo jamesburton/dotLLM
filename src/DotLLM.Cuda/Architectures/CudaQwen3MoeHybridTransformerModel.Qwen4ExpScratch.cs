@@ -120,6 +120,37 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         }
     }
 
+    /// <summary>
+    /// Load-time proof (#2357) that a prefill can run at the chunk floor beside the K/V cache of the served context: allocates the floor chunk's scratch for real (the
+    /// streaming rings and every row buffer, through the same admission as a forward), with the K/V bytes set aside, then hands the scratch back. A refusal here is a clear
+    /// load-time error naming the way out; without it the same shortage surfaced as a <see cref="DeviceMemoryAdmissionException"/> in the middle of the first long prefill, after the
+    /// model had loaded.
+    /// </summary>
+    /// <param name="contextTokens">Context the K/V cache will be created for.</param>
+    /// <param name="kvBytes">Bytes of that K/V cache (set aside while the scratch is allocated).</param>
+    /// <exception cref="DeviceMemoryAdmissionException">The floor chunk does not fit.</exception>
+    private void ProveMinimumForward(int contextTokens, long kvBytes)
+    {
+        _context.MakeCurrent();
+        _q4KvTokens = contextTokens;
+        _q4FixedStream = true;
+        _q4FixedEnd = Q4AutoChunkFloor;
+        try
+        {
+            using var held = CudaAdmission.Hold(kvBytes);
+            using var inUse = Q4Scratch.Use();
+            Q4Scratch.Prepare(Q4AutoChunkFloor, 1, Q4AutoChunkFloor);
+        }
+        catch (DeviceMemoryAdmissionException e)
+        {
+            throw new DeviceMemoryAdmissionException(
+                $"Qwen4Exp CUDA: the weights loaded, but a prefill chunk of the smallest size ({Q4AutoChunkFloor} rows) does not fit beside them and the K/V cache for {contextTokens} tokens ({kvBytes >> 20} MiB). " +
+                $"Put more routed experts on the CPU (--n-cpu-moe N, or --cpu-moe for all of them), pass a smaller --ctx-size, or free GPU memory. {e.Message}",
+                e.RequiredBytes ?? 0, e.FreeBytes ?? 0, e.ReserveBytes ?? 0);
+        }
+        Q4Scratch.Yield();   // the first forward chooses its chunk from what is free then
+    }
+
     // ───────────────────────────── what a forward needs ─────────────────────────────
 
     /// <summary>

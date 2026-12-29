@@ -14,6 +14,9 @@ namespace DotLLM.Tests.Unit.Engine;
 /// </summary>
 public sealed class TextGeneratorMtpGateTests : IDisposable
 {
+    // #2479: greedy requests pin the MTP gate unless DOTLLM_DETERMINISTIC=0; these tests drive the adaptive gate with greedy requests, so they run as =0.
+    private readonly IDisposable _adaptiveGreedy = DeterministicMode.Override(false);
+
     private const int Vocab = 16;
 
     // Chain over 2..13 so the EOS id (15) is never produced: successor of t.
@@ -40,7 +43,11 @@ public sealed class TextGeneratorMtpGateTests : IDisposable
         _clock = EngineClock.Override(() => t_virtualTicks);
     }
 
-    public void Dispose() => _clock.Dispose();
+    public void Dispose()
+    {
+        _clock.Dispose();
+        _adaptiveGreedy.Dispose();
+    }
 
     private static InferenceOptions Greedy(int maxTokens) => new() { MaxTokens = maxTokens, Temperature = 0f };
 
