@@ -14,6 +14,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Measured Neutrino-2 trellis state->code map (#2498): 65,536 u16 LE (rot<<14 | signs<<10 | lut row), probed from the runtime, see docs/NEUTRINO2_FORMAT.md. -->
+    <EmbeddedResource Include="Neutrino2\Data\neutrino2-trellis-code.bin" LogicalName="DotLLM.Models.Neutrino2.trellis-code.bin" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\DotLLM.Core\DotLLM.Core.csproj" />
     <ProjectReference Include="..\DotLLM.Cpu\DotLLM.Cpu.csproj" />
     <ProjectReference Include="..\DotLLM.Tokenizers\DotLLM.Tokenizers.csproj" />
