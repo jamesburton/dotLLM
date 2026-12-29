@@ -142,11 +142,12 @@ public sealed class ChunkEdgeCensusTests(ITestOutputHelper log)
         }
     }
 
-    private (int Edges, int Unstable, int UnstableUnderNewlineJoin) Census(ITokenizer tok, IChunker chunker, IReadOnlyList<SourceFile> files)
+    private (int Edges, int Unstable, int UnstableUnderNewlineJoin, int FilesWithEdges, int LeftChunksNotEndingInNewline) Census(ITokenizer tok, IChunker chunker, IReadOnlyList<SourceFile> files)
     {
-        int edges = 0, unstable = 0, unstableJoin = 0;
+        int edges = 0, unstable = 0, unstableJoin = 0, filesWithEdges = 0, notNewline = 0;
         foreach (SourceFile f in files)
         {
+            if (chunker.Chunk(f).Count > 1) filesWithEdges++;
             IReadOnlyList<Chunk> chunks = chunker.Chunk(f);
             Assert.Equal(f.Text, string.Concat(chunks.Select(c => f.Text[c.StartOffset..c.EndOffset])));
             log.WriteLine($"{chunker.Name} {f.Path}: {chunks.Count} chunks, {chunks.Count(c => !c.WireEligible)} token slices");
@@ -154,15 +155,16 @@ public sealed class ChunkEdgeCensusTests(ITestOutputHelper log)
             {
                 string a = f.Text[chunks[k].StartOffset..chunks[k].EndOffset], b = f.Text[chunks[k + 1].StartOffset..chunks[k + 1].EndOffset];
                 edges++;
+                if (!a.EndsWith('\n')) notNewline++;
                 if (!ChunkBoundary.IsStable(tok, a, b))
                 {
                     unstable++;
                     log.WriteLine($"UNSTABLE {chunker.Name} {f.Path} edge {k}/{k + 1}");
                 }
-                if (!ChunkBoundary.IsStable(tok, a, b, "\n")) unstableJoin++; // the Anthropic inline join; informational, not a contract
+                if (!ChunkBoundary.IsStable(tok, a, b, "\n")) unstableJoin++; // the Anthropic inline join: documented as NOT safe (docs/CHUNK_CACHE.md, "A newline join is not safe")
             }
         }
-        return (edges, unstable, unstableJoin);
+        return (edges, unstable, unstableJoin, filesWithEdges, notNewline);
     }
 
     [Theory]
@@ -176,10 +178,19 @@ public sealed class ChunkEdgeCensusTests(ITestOutputHelper log)
         IReadOnlyList<SourceFile> files = Corpus(crlf);
         foreach (IChunker chunker in new IChunker[] { new SymbolChunker(tok, limit), new LinesChunker(tok, limit) })
         {
-            var (edges, unstable, join) = Census(tok, chunker, files);
-            log.WriteLine($"edges {chunker.Name} crlf={crlf}: {edges} boundaries; token-unstable back to back {unstable}; unstable under newline join {join}");
+            var (edges, unstable, join, filesWithEdges, notNewline) = Census(tok, chunker, files);
+            log.WriteLine($"edges {chunker.Name} crlf={crlf} limit={limit}: {edges} boundaries in {filesWithEdges} files; token-unstable back to back {unstable}; unstable under newline join {join}");
             Assert.True(edges >= 5, $"{chunker.Name} produced {edges} edges: the census would pass vacuously");
+            // At the wire size only the long generated file is cut by lines-512 (the small files fit in one chunk), so that guard is
+            // per-file only where the small limit forces cuts in every file.
+            if (limit == 64) Assert.True(filesWithEdges == files.Count, $"{chunker.Name} cut only {filesWithEdges} of {files.Count} files: one file alone would satisfy the guard");
+            else Assert.True(filesWithEdges >= 1, $"{chunker.Name} cut no file");
             Assert.Equal(0, unstable);
+            // Documented client join (docs/CHUNK_CACHE.md, "A newline join is not safe"): every chunk is whole lines, so each left-hand
+            // chunk ends in a newline, and a "\n" inserted after it merges. The chunkers do not avoid this; they cannot (the merge only moves).
+            Assert.Equal(0, notNewline);
+            Assert.True(join >= 1, $"{chunker.Name}: no edge merges under the \"\\n\" join, but the docs say they do (a census that cannot see it is blind)");
+            if (!crlf) Assert.Equal(edges, join); // LF: "\n" + "\n" is a newline run, so every edge merges
         }
     }
 

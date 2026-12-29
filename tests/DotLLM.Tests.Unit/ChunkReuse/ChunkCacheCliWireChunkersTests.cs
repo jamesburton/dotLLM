@@ -177,4 +177,25 @@ public sealed partial class ChunkCacheCliTests
         var r = CliRaw(["select", "--model", _fx.ModelA, "--directory", tree, "--server", server.Url, "--chunker", "fixed", "--path", "src/Calc.cs", "--json"]);
         Assert.True(r.Code == 0, r.Err);
     }
+
+    [Theory]
+    [InlineData("--chunker", "fixed")]      // fixed-512
+    [InlineData("--chunk-tokens", "64")]    // symbol-64
+    public void Status_OfAChunkerOffTheWire_IsNotAskedOfTheServersList(string flag, string value)
+    {
+        // status names a chunker too, so it goes through the same check as select. A server that lists no wire chunker at all
+        // must still answer a status for a chunker that is never sent to a server.
+        string tree = NewTree();
+        string store = NewDir("store");
+        using ModelHandle model = OpenModel(_fx.ModelA);
+        var requests = new List<string>();
+        using Listener server = Server(model, requests, []);
+        var r = CliRaw(["status", "--model", _fx.ModelA, "--directory", tree, "--server", server.Url, flag, value, "--store", store, "--json"]);
+        Assert.True(r.Code == 0, $"exit {r.Code}: {r.Err} {r.Out}");
+        Assert.Contains("GET /v1/chunk-cache", requests); // the server was consulted (status reports its figures), just not about the chunker
+
+        // Control: the same call with a wire chunker the server does not list is refused, so an empty list does bite.
+        var refused = CliRaw(["status", "--model", _fx.ModelA, "--directory", tree, "--server", server.Url, "--chunker", "lines", "--store", store, "--json"]);
+        Assert.Equal("chunker_unsupported", JsonDocument.Parse(refused.Out).RootElement.GetProperty("error").GetProperty("code").GetString());
+    }
 }
