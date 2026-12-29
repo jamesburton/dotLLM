@@ -3,6 +3,9 @@ using DotLLM.Core.Lora;
 using DotLLM.Cpu.Kernels;
 using DotLLM.Models.Architectures;
 using DotLLM.Vulkan;
+using DotLLM.Vulkan.Kernels;
+using DotLLM.Core.Tensors;
+using DotLLM.Core.Models;
 using Xunit;
 using Xunit.Abstractions;
 using Fx = DotLLM.Tests.Unit.Models.Architectures.NemotronHLoraGpuFixture;
@@ -42,12 +45,20 @@ public sealed unsafe class VulkanNemotronHDoraTests : IDisposable
         _dev ??= VulkanDevice.Create();
     }
 
-    private Fx NewFx(bool f32Banks = false) { var fx = new Fx(f32Banks: f32Banks, ssm: Enum.Parse<Fx.SsmStorage>(Storage)); _owned.Add(fx); return fx; }
+    private Fx NewFx(bool f32Banks = false, string storage = Storage) { var fx = new Fx(f32Banks: f32Banks, ssm: Enum.Parse<Fx.SsmStorage>(storage)); _owned.Add(fx); return fx; }
 
-    private VulkanNemotronHTransformerModel Vk(Fx fx)
+    /// <summary>The CPU twin of a Vulkan fixture: F32 banks on the F32-indexed arm (no activation rounding), Q8_0 banks on the dp4a arm; NVFP4 SSM values as F32 (same scales).</summary>
+    private NemotronHTransformerModel TwinCpu(string storage, bool mmvq = false)
+    {
+        var ssm = Enum.Parse<Fx.SsmStorage>(storage);
+        var twin = new Fx(f32Banks: !mmvq, ssm: ssm == Fx.SsmStorage.Nvfp4Scaled ? Fx.SsmStorage.Nvfp4AsF32Scaled : ssm); _owned.Add(twin);
+        return Cpu(twin);
+    }
+
+    private VulkanNemotronHTransformerModel Vk(Fx fx, bool mmvq = false)
     {
         EnsureDevice();
-        VulkanNemotronHTransformerModel.MoeMmvqEnabled = false;   // F32-activation indexed MoE arm: the CPU twin's activations are F32 too
+        VulkanNemotronHTransformerModel.MoeMmvqEnabled = mmvq;   // false: the F32-activation indexed MoE arm (the CPU twin's activations are F32 too); true: the dp4a decode arm production runs
         var vk = VulkanNemotronHTransformerModel.BuildFromPrebuiltWeights(_dev!, fx.Config, fx.Layers, fx.OutNorm, fx.Output, QuantizationType.F32, Fx.Vocab, Fx.Hidden, fx.Embed, QuantizationType.F32, _spv);
         _owned.Add(vk);
         Assert.True(vk.TrySetAllRowLogitsLimit(Fx.Prompt.Length), "FIXTURE BROKEN: the Vulkan model refused all-row logits");
@@ -90,17 +101,25 @@ public sealed unsafe class VulkanNemotronHDoraTests : IDisposable
         return ad;
     }
 
-    public static IEnumerable<object[]> Groups() => Fx.CrossCheckGroups().Select(g => new object[] { g });
+    private const string Nvfp4 = nameof(Fx.SsmStorage.Nvfp4Scaled);
+
+    /// <summary>Every site group on the scale-1 F32 SSM fixture, plus the two SSM projections on the NVFP4 fixture whose per-tensor scale K is 0.5 / 2 (the only K != 1 storage the Vulkan loader accepts).</summary>
+    public static IEnumerable<object[]> Cases()
+        => Fx.CrossCheckGroups().Select(g => new object[] { Storage, g })
+            .Concat(new[] { "in_proj", "out_proj" }.Select(g => new object[] { Nvfp4, g }));
+
+    /// <summary>Clean-run bound on |Vulkan effect - CPU effect|: twice the base Vulkan-vs-CPU floor plus a small absolute and a CPU-effect-relative term (measured clean error in the PR; the mutants must clear it).</summary>
+    private static float Tolerance(float floor, float cEffect) => 2f * floor + 0.005f + 0.01f * cEffect;
 
     [SkippableTheory]
-    [MemberData(nameof(Groups))]
-    public void Group_DoraEffectMatchesTheCpu_AndPlainLoraAndTheMutantsDiffer(string group)
+    [MemberData(nameof(Cases))]
+    public void Group_DoraEffectMatchesTheCpu_AndPlainLoraAndTheMutantsDiffer(string storage, string group)
     {
-        var fx = NewFx(); var vk = Vk(fx);
-        var cpu = Cpu(NewFx(f32Banks: true));
+        var fx = NewFx(storage: storage); var vk = Vk(fx);
+        var cpu = TwinCpu(storage);
         using var plain = Fx.GroupAdapter(group);
         // the router site moves the expert selection: keep its magnitudes close to the norm (a flipped top-k is a fixture failure, not a DoRA result)
-        bool router = group == NemotronHLora.Router;
+        bool router = group == NemotronHLora.Router, experts = group.StartsWith("experts:", StringComparison.Ordinal);
         using var ad = WithMagnitudes(fx, plain, router ? 0.97f : 0.6f, router ? 1.03f : 1.6f);
         float[] vb = Fx.Run(vk, null), cb = Fx.Run(cpu, null);
         float floor = Fx.MaxDiff(vb, cb, "base Vulkan vs CPU");
@@ -108,21 +127,212 @@ public sealed unsafe class VulkanNemotronHDoraTests : IDisposable
         float[] va = Fx.Run(vk, ad), ca = Fx.Run(cpu, ad);
         var recordedToken = vk.DoraEpilogueRecords - tok0; var recordedExperts = vk.DoraExpertEpilogueRecords - exp0;
         float vEffect = Fx.MaxDiff(va, vb, "Vulkan DoRA effect"), cEffect = Fx.MaxDiff(ca, cb, "CPU DoRA effect");
-        float cross = Fx.MaxDiff(Fx.Sub(va, vb), Fx.Sub(ca, cb), "effect Vulkan vs CPU");
+        float[] cpuEffect = Fx.Sub(ca, cb);
+        float cross = Fx.MaxDiff(Fx.Sub(va, vb), cpuEffect, "effect Vulkan vs CPU");
         float asPlain = Fx.MaxDiff(va, Fx.Run(vk, plain), "DoRA vs its plain-LoRA reading");
-        vk.DoraMutation = VulkanNemotronHTransformerModel.DoraMutantNh.DropEpilogue; float dropped = Fx.MaxDiff(Fx.Run(vk, ad), va, "dropped epilogue");
-        vk.DoraMutation = VulkanNemotronHTransformerModel.DoraMutantNh.ShiftedG; float shifted = Fx.MaxDiff(Fx.Run(vk, ad), va, "shifted g");
-        vk.DoraMutation = VulkanNemotronHTransformerModel.DoraMutantNh.None;
-        _output.WriteLine($"{group}: Vulkan effect {vEffect:G4}, CPU effect {cEffect:G4}, difference {cross:G3}, base floor {floor:G3}, vs plain {asPlain:G3}, dropped {dropped:G3}, shifted {shifted:G3}, epilogues {recordedToken}+{recordedExperts}");
+        float Mutant(VulkanNemotronHTransformerModel.DoraMutantNh m)
+        {
+            vk.DoraMutation = m;
+            try { return Fx.MaxDiff(Fx.Sub(Fx.Run(vk, ad), vb), cpuEffect, m.ToString()); } finally { vk.DoraMutation = VulkanNemotronHTransformerModel.DoraMutantNh.None; }
+        }
+        float dropped = Mutant(VulkanNemotronHTransformerModel.DoraMutantNh.DropEpilogue), shifted = Mutant(VulkanNemotronHTransformerModel.DoraMutantNh.ShiftedG);
+        float wrongExpert = experts ? Mutant(VulkanNemotronHTransformerModel.DoraMutantNh.WrongExpert) : float.NaN;
+        float droppedK = float.NaN;
+        if (storage == Nvfp4)
+        {
+            // K left out of ||K W0 + s B A||: a fresh adapter object (g is cached per adapter), so the cache builds g again under the mutant
+            using var ad2 = WithMagnitudes(fx, plain, 0.6f, 1.6f);
+            vk.DoraStore.Mutant = DoraScaleCache.DoraMutant.DropBaseScale;
+            try { droppedK = Fx.MaxDiff(Fx.Sub(Fx.Run(vk, ad2), vb), cpuEffect, "g without K"); } finally { vk.DoraStore.Mutant = DoraScaleCache.DoraMutant.None; }
+        }
+        float tol = Tolerance(floor, cEffect);
+        _output.WriteLine($"{storage}/{group}: Vulkan effect {vEffect:G4}, CPU effect {cEffect:G4}, difference {cross:G3} (tolerance {tol:G3}), base floor {floor:G3}, vs plain {asPlain:G3}, " +
+            $"mutants vs CPU effect: dropped {dropped:G3}, shifted {shifted:G3}, wrong expert {wrongExpert:G3}, g without K {droppedK:G3}; epilogues {recordedToken}+{recordedExperts}");
         Assert.True(floor < 0.02f, $"FIXTURE BROKEN: base Vulkan-vs-CPU {floor}");
         Assert.True(vEffect > Fx.MinEffect, $"{group}: DoRA must move the Vulkan logits ({vEffect})");
         Assert.True(recordedToken + recordedExperts > 0, $"{group}: no DoRA epilogue was recorded");
-        Assert.True(group.StartsWith("experts:", StringComparison.Ordinal) ? recordedExperts > 0 : recordedToken > 0, $"{group}: the wrong epilogue kind ran");
-        float tol = 3f * floor + 0.02f + 0.03f * cEffect;
+        Assert.True(experts ? recordedExperts > 0 : recordedToken > 0, $"{group}: the wrong epilogue kind ran");
         Assert.True(cross < tol, $"{group}: Vulkan DoRA effect differs from the CPU's by {cross} (tolerance {tol})");
         Assert.True(asPlain > Fx.MinEffect, $"{group}: DoRA equals plain LoRA, the magnitude is not exercised");
-        Assert.True(dropped > Fx.MinEffect, $"{group}: a dropped epilogue is not detected");
-        Assert.True(shifted > Fx.MinEffect, $"{group}: a shifted g is not detected");
+        // each mutant must miss the CPU by more than the tolerance the clean run met: the assertion above can fail
+        Assert.True(dropped > tol, $"{group}: a dropped epilogue stays within the tolerance ({dropped} vs {tol})");
+        Assert.True(shifted > tol, $"{group}: a shifted g stays within the tolerance ({shifted} vs {tol})");
+        if (experts) Assert.True(wrongExpert > tol, $"{group}: a wrong-expert table lookup stays within the tolerance ({wrongExpert} vs {tol})");
+        if (storage == Nvfp4) Assert.True(droppedK > tol, $"{group}: a g computed without the per-tensor scale K stays within the tolerance ({droppedK} vs {tol})");
+    }
+
+    private static unsafe float[] Last(ITensor t, int v) => new ReadOnlySpan<float>((float*)t.DataPointer + (long)(t.Shape[0] - 1) * v, v).ToArray();
+
+    /// <summary>Prefills <c>Prompt[..^1]</c>, then decodes the last prompt token (seqLen 1) under <paramref name="ad"/>: the last logits row.</summary>
+    private static float[] Decode(IModel m, ILoraAdapter? ad)
+    {
+        int n = Fx.Prompt.Length;
+        m.ResetSequenceState();
+        using (var _ = m.Forward(Fx.Prompt.AsSpan(0, n - 1), Enumerable.Range(0, n - 1).ToArray(), -1, null, ad)) { }
+        using var t = m.Forward(Fx.Prompt.AsSpan(n - 1, 1), [n - 1], -1, null, ad);
+        return Last(t, Fx.Vocab);
+    }
+
+    public static IEnumerable<object[]> DecodeCases()
+    {
+        foreach (bool mmvq in new[] { false, true })
+            foreach (string g in new[] { "in_proj", "experts:up_proj", "experts:down_proj", NemotronHLora.SharedDown })
+                yield return new object[] { Storage, g, mmvq };
+        yield return new object[] { Nvfp4, "out_proj", false };   // K != 1 at seqLen 1
+    }
+
+    /// <summary>
+    /// Decode (seqLen 1, a recurrent step plus a KV position) on both MoE arms: the F32-indexed arm and the dp4a MMVQ arm production decode runs. The expert epilogue rides on the
+    /// same expanded-row buffers either way; the dp4a arm is held to the looser base bound the LoRA suite uses for it (Q8_1 vs Q8_0 activation rounding).
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(DecodeCases))]
+    public void Decode_DoraEffectMatchesTheCpu_OnBothMoeArms_AndDroppedEpilogueDiffers(string storage, string group, bool mmvq)
+    {
+        var fx = NewFx(storage: storage); var vk = Vk(fx, mmvq);
+        var cpu = TwinCpu(storage, mmvq);
+        using var plain = Fx.GroupAdapter(group);
+        using var ad = WithMagnitudes(fx, plain);
+        float[] vb = Decode(vk, null), cb = Decode(cpu, null);
+        float floor = Fx.MaxDiff(vb, cb, "decode base Vulkan vs CPU");
+        long tok0 = vk.DoraEpilogueRecords, exp0 = vk.DoraExpertEpilogueRecords;
+        float[] va = Decode(vk, ad), ca = Decode(cpu, ad);
+        long recorded = vk.DoraEpilogueRecords - tok0 + vk.DoraExpertEpilogueRecords - exp0;
+        bool experts = group.StartsWith("experts:", StringComparison.Ordinal);
+        float vEffect = Fx.MaxDiff(va, vb), cEffect = Fx.MaxDiff(ca, cb), cross = Fx.MaxDiff(Fx.Sub(va, vb), Fx.Sub(ca, cb));
+        vk.DoraMutation = VulkanNemotronHTransformerModel.DoraMutantNh.DropEpilogue;
+        float dropped = Fx.MaxDiff(Fx.Sub(Decode(vk, ad), vb), Fx.Sub(ca, cb));
+        vk.DoraMutation = VulkanNemotronHTransformerModel.DoraMutantNh.None;
+        float tol = mmvq ? 3f * floor + 0.02f + 0.03f * cEffect : Tolerance(floor, cEffect);
+        _output.WriteLine($"decode {storage}/{group} mmvq={mmvq}: Vulkan effect {vEffect:G4}, CPU effect {cEffect:G4}, difference {cross:G3} (tolerance {tol:G3}), base floor {floor:G3}, dropped epilogue vs CPU effect {dropped:G3}, epilogues {recorded}");
+        Assert.True(recorded > 0, "no DoRA epilogue was recorded at seqLen 1");
+        Assert.True(experts ? vk.DoraExpertEpilogueRecords > exp0 : vk.DoraEpilogueRecords > tok0, "the wrong epilogue kind ran at seqLen 1");
+        Assert.True(vEffect > Fx.MinEffect, $"decode: DoRA must move the Vulkan logits ({vEffect})");
+        Assert.True(cross < tol, $"decode {group} mmvq={mmvq}: Vulkan DoRA effect differs from the CPU's by {cross} (tolerance {tol})");
+        Assert.True(dropped > tol, $"decode {group} mmvq={mmvq}: a dropped epilogue stays within the tolerance ({dropped} vs {tol})");
+    }
+
+    /// <summary>
+    /// ForwardBatch under DoRA: one request equals the model's own Forward (last row), and a batch of an adapted and a plain request each equals its per-request forward, with
+    /// epilogues recorded for the adapted one only. The adapter covers every site, routed experts included.
+    /// </summary>
+    [SkippableFact]
+    public void ForwardBatch_AppliesEachRequestsOwnDora_LikeForward_AndDroppedEpilogueDiffers()
+    {
+        var fx = NewFx(); var vk = Vk(fx);
+        using var plain = Fx.RandomAdapter("fb", Fx.AllSites());
+        using var ad = WithMagnitudes(fx, plain);
+        int[] pos = Enumerable.Range(0, Fx.Prompt.Length).ToArray();
+        int v = Fx.Vocab;
+        float[] direct = Fx.Run(vk, ad), baseLogits = Fx.Run(vk, null);
+        long tok0 = vk.DoraEpilogueRecords, exp0 = vk.DoraExpertEpilogueRecords;
+        vk.ResetSequenceState();
+        var outs = ((IModel)vk).ForwardBatch([new SequenceForwardRequest { TokenIds = Fx.Prompt, Positions = pos, KvCache = null!, Adapter = ad, LastTokenLogitsOnly = true }], -1);
+        try
+        {
+            float[] last = Last(outs[0], v);
+            float e1 = Fx.MaxDiff(last, direct[^v..], "single"), eff = Fx.MaxDiff(last, baseLogits[^v..], "effect");
+            _output.WriteLine($"single request: |batch - Forward| {e1:G3}, effect {eff:G4}, epilogues {vk.DoraEpilogueRecords - tok0}+{vk.DoraExpertEpilogueRecords - exp0}");
+            Assert.True(e1 < 1e-5f, $"ForwardBatch did not apply the DoRA adapter like Forward ({e1})");
+            Assert.True(eff > Fx.MinEffect);
+            Assert.True(vk.DoraEpilogueRecords > tok0 && vk.DoraExpertEpilogueRecords > exp0, "ForwardBatch recorded no DoRA epilogue (token-level and expert)");
+        }
+        finally { foreach (var t in outs) t.Dispose(); }
+
+        float refA, refB;
+        float[] ra, rb;
+        using (var s = vk.CreateSsmState()) using (var t = vk.ForwardAdapted(Fx.Prompt, pos, -1, null, s, ad)) ra = Last(t, v);
+        using (var s = vk.CreateSsmState()) using (var t = vk.ForwardAdapted(Fx.Prompt, pos, -1, null, s, null)) rb = Last(t, v);
+        using var sa = vk.CreateSsmState(); using var sb = vk.CreateSsmState();
+        long tok1 = vk.DoraEpilogueRecords;
+        var two = ((IModel)vk).ForwardBatch(
+        [
+            new SequenceForwardRequest { TokenIds = Fx.Prompt, Positions = pos, KvCache = null!, SsmState = sa, Adapter = ad, LastTokenLogitsOnly = true },
+            new SequenceForwardRequest { TokenIds = Fx.Prompt, Positions = pos, KvCache = null!, SsmState = sb, Adapter = null, LastTokenLogitsOnly = true },
+        ], -1);
+        try
+        {
+            refA = Fx.MaxDiff(Last(two[0], v), ra, "adapted"); refB = Fx.MaxDiff(Last(two[1], v), rb, "plain");
+            _output.WriteLine($"two requests: adapted {refA:G3}, plain {refB:G3}, adapted-vs-plain {Fx.MaxDiff(ra, rb):G4}, epilogues {vk.DoraEpilogueRecords - tok1}");
+            Assert.True(refA < 1e-5f && refB < 1e-5f, $"ForwardBatch with a DoRA and a plain request: adapted {refA}, plain {refB}");
+            Assert.True(Fx.MaxDiff(ra, rb) > Fx.MinEffect, "the two requests must differ");
+        }
+        finally { foreach (var t in two) t.Dispose(); }
+
+        // a dropped epilogue must break the single-request equality (the equality can fail)
+        vk.DoraMutation = VulkanNemotronHTransformerModel.DoraMutantNh.DropEpilogue;
+        vk.ResetSequenceState();
+        var mut = ((IModel)vk).ForwardBatch([new SequenceForwardRequest { TokenIds = Fx.Prompt, Positions = pos, KvCache = null!, Adapter = ad, LastTokenLogitsOnly = true }], -1);
+        try { Assert.True(Fx.MaxDiff(Last(mut[0], v), direct[^v..]) > Fx.MinEffect, "a dropped epilogue in ForwardBatch is not detected"); }
+        finally { vk.DoraMutation = VulkanNemotronHTransformerModel.DoraMutantNh.None; foreach (var t in mut) t.Dispose(); }
+    }
+
+    /// <summary>
+    /// The routed-expert epilogue kernel against its formula <c>y[n, c] *= g[indices[n]][c]</c>, exactly (one F32 multiply). Odd <c>cols</c> puts every odd expert's table row
+    /// mid-word; indices <c>-1</c> and <c>numExperts</c> must leave their rows untouched. A shifted column, a wrong expert row (e + 1, e + 2) and a missing epilogue all differ.
+    /// </summary>
+    [SkippableFact]
+    public void ExpertsEpilogueKernel_MatchesTheFormula_OddColsAndOutOfRangeIndices_AndTheMutantsFail()
+    {
+        EnsureDevice();
+        const int rows = 9, cols = 37, numExperts = 5;
+        int[] idx = [0, 1, 2, 3, 4, -1, 5, 3, 1];
+        var rng = new Random(23);
+        var g = new Half[(numExperts * cols + 1) & ~1];
+        for (int i = 0; i < numExperts * cols; i++) g[i] = (Half)(0.3f + 2.2f * (float)rng.NextDouble());
+        var y0 = Enumerable.Range(0, rows * cols).Select(_ => (float)rng.NextDouble() * 6f - 3f).ToArray();
+        var expect = new float[rows * cols];
+        for (int n = 0; n < rows; n++)
+            for (int c = 0; c < cols; c++)
+                expect[n * cols + c] = idx[n] < 0 || idx[n] >= numExperts ? y0[n * cols + c] : (float)g[idx[n] * cols + c] * y0[n * cols + c];
+        using var k = LoraDoraEpilogueExpertsKernel.Create(_dev!, _spv);
+        float[] Run(bool shift, int expertOffset)
+        {
+            using var gb = _dev!.Allocate(Math.Max(256, g.Length * 2L)); _dev.Upload(System.Runtime.InteropServices.MemoryMarshal.AsBytes(g.AsSpan()), gb);
+            using var yb = _dev.Allocate(rows * cols * 4L); _dev.Upload(y0, yb);
+            using var ib = _dev.Allocate(256); _dev.Upload(System.Runtime.InteropServices.MemoryMarshal.AsBytes(idx.AsSpan()), ib);
+            LoraDoraEpilogueExpertsKernel.TestShiftG = shift; LoraDoraEpilogueExpertsKernel.TestExpertOffset = expertOffset;
+            try { k.Launch(gb, yb, ib, rows, cols, numExperts); } finally { LoraDoraEpilogueExpertsKernel.TestShiftG = false; LoraDoraEpilogueExpertsKernel.TestExpertOffset = 0; }
+            var o = new float[rows * cols]; _dev.Download(yb, o); return o;
+        }
+        int Diffs(float[] x) => x.Where((v, i) => v != expect[i]).Count();
+        int clean = Diffs(Run(false, 0)), shifted = Diffs(Run(true, 0)), plusOne = Diffs(Run(false, 1)), plusTwo = Diffs(Run(false, 2));
+        int untouched = Diffs(y0);   // the epilogue dropped entirely
+        _output.WriteLine($"elements differing from the formula: clean {clean}, shifted column {shifted}, expert+1 {plusOne}, expert+2 {plusTwo}, no epilogue {untouched} (of {rows * cols})");
+        Assert.Equal(0, clean);
+        Assert.True(shifted > rows, "a shifted column must differ");
+        Assert.True(plusOne > 5 * cols && plusTwo > 5 * cols, "a wrong expert table row must differ on (nearly) every in-range row");
+        Assert.True(untouched > 5 * cols, "a dropped epilogue must differ");
+    }
+
+    /// <summary>
+    /// A DoRA adapter with a site that carries no magnitude is refused whole, naming the layer and the site (a malformed adapter, intrinsic to DoRA): nothing runs as a partly-DoRA model.
+    /// </summary>
+    [SkippableFact]
+    public void AdapterWithAMagnitudelessSite_IsRefusedNamingTheSite()
+    {
+        var fx = NewFx(); var vk = Vk(fx);
+        using var plain = Fx.RandomAdapter("mixed", [(Fx.Group("in_proj").First().Layer, "in_proj"), (Fx.Group("q_proj").First().Layer, "q_proj")]);
+        string stripped = "q_proj"; int strippedLayer = Fx.Group("q_proj").First().Layer;
+        using var ad = WithMagnitudes(fx, plain, edit: null);
+        // drop the magnitude of one site: rebuild that entry as a plain LoRA entry in the same adapter
+        var mixed = new LoraAdapter("mixed-dora", plain.Rank, plain.Alpha, ["fixture"]);
+        foreach (var (layer, proj, _, w) in ad.EnumerateWeights()!)
+            mixed.AddLayerWeights(layer, proj, layer == strippedLayer && proj == stripped ? new LoraLayerWeights(w.AHandle, w.BHandle, w.InputDim, w.OutputDim, SiteRank: w.SiteRank, SiteScale: w.SiteScale) : w);
+        var ex = Assert.Throws<LoraNotSupportedException>(() => vk.RequireAdapterAcceptable(mixed));
+        _output.WriteLine(ex.Message);
+        Assert.Contains($"layer {strippedLayer} 'q_proj' has no magnitude vector", ex.Message);
+    }
+
+    /// <summary>The host's DoRA store admits the quantized bases a Nemotron-H model can carry (MXFP4 routed banks, NVFP4 SSM projections), so neither is a refusal; the expert-kernel gap for MXFP4 banks is separate (#402 / #1038).</summary>
+    [SkippableFact]
+    public void HostStore_AdmitsMxfp4AndNvfp4Bases_AsTheOtherHostsDo()
+    {
+        var vk = Vk(NewFx());
+        Assert.True(vk.DoraStore.Admits(QuantizationType.MXFP4));
+        Assert.True(vk.DoraStore.Admits(QuantizationType.NVFP4));
+        Assert.False(vk.DoraStore.Admits(QuantizationType.I2_S));
+        Assert.False(new DoraScaleCache(null).Admits(QuantizationType.MXFP4));   // the default stays closed: a host opts in
     }
 
     [SkippableFact]

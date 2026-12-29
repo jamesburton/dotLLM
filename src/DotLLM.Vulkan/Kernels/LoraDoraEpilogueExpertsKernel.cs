@@ -9,7 +9,7 @@ namespace DotLLM.Vulkan.Kernels;
 public sealed class LoraDoraEpilogueExpertsKernel : IDisposable
 {
     private const int WorkgroupSize = 256;
-    private const int PushConstantBytes = 4 * sizeof(uint);
+    private const int PushConstantBytes = 5 * sizeof(uint);
 
     private readonly VulkanDevice _device;
     private readonly VulkanModule _module;
@@ -20,6 +20,9 @@ public sealed class LoraDoraEpilogueExpertsKernel : IDisposable
 
     /// <summary>Test seam (mutant): read g one feature off.</summary>
     internal static bool TestShiftG;
+
+    /// <summary>Test seam (mutant): read the table row of expert <c>(e + offset) % numExperts</c> (a wrong-expert / wrong-stride lookup); 0 in production.</summary>
+    internal static int TestExpertOffset;
 
     private LoraDoraEpilogueExpertsKernel(VulkanDevice device, VulkanModule module, ComputePipeline pipeline, nint pool)
     {
@@ -70,7 +73,7 @@ public sealed class LoraDoraEpilogueExpertsKernel : IDisposable
         nint set = _cache.GetOrCreate(bufs);
         VulkanApi.vkCmdBindPipeline(cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Pipeline);
         VulkanApi.vkCmdBindDescriptorSets(cmdBuf, VkPipelineBindPoint.Compute, _pipeline.Layout, 0, 1, set, 0, 0);
-        Span<uint> pc = stackalloc uint[4] { (uint)rows, (uint)cols, (uint)numExperts, TestShiftG ? 1u : 0u };
+        Span<uint> pc = stackalloc uint[5] { (uint)rows, (uint)cols, (uint)numExperts, TestShiftG ? 1u : 0u, (uint)TestExpertOffset };
         fixed (uint* p = pc)
             VulkanApi.vkCmdPushConstants(cmdBuf, _pipeline.Layout, VkShaderStageFlags.Compute, 0, PushConstantBytes, (nint)p);
         VulkanApi.vkCmdDispatch(cmdBuf, (uint)(((long)rows * cols + WorkgroupSize - 1) / WorkgroupSize), 1, 1);

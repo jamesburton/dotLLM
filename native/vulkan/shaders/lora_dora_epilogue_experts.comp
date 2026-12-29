@@ -3,7 +3,8 @@
 //
 // y holds, per expanded row n (token x top-k slot), the base expert projection (no bias) plus the packed per-expert LoRA delta. The expert of row n is indices[n];
 // its per-output scale g is row `expert` of one F16 table [numExperts, cols] (two per uint word, element index expert * cols + c; an expert the adapter does not target holds 1.0).
-// An out-of-range expert leaves the row untouched (the delta kernel does the same). shift != 0 reads g[(c + shift) % cols]: a mutant, tests only.
+// An out-of-range expert leaves the row untouched (the delta kernel does the same). Mutants, tests only: shift != 0 reads g[(c + shift) % cols];
+// expertOffset != 0 reads the table row of expert (e + expertOffset) % numExperts.
 //
 // Dispatch: workgroup (256,1,1), groupCount (ceil(rows * cols / 256), 1, 1).
 
@@ -18,6 +19,7 @@ layout(push_constant) uniform PushConstants {
     uint cols;
     uint numExperts;
     uint shift;
+    uint expertOffset;
 } pc;
 
 void main() {
@@ -28,7 +30,7 @@ void main() {
     int expert = indices[row];
     if (expert < 0 || uint(expert) >= pc.numExperts) return;
     uint cc = pc.shift == 0u ? c : (c + pc.shift) % pc.cols;
-    uint e = uint(expert) * pc.cols + cc;
+    uint e = ((uint(expert) + pc.expertOffset) % pc.numExperts) * pc.cols + cc;
     vec2 h = unpackHalf2x16(gHalf[e >> 1]);
     float g = (e & 1u) == 0u ? h.x : h.y;
     y[i] = g * y[i];

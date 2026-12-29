@@ -28,12 +28,12 @@ public sealed partial class VulkanNemotronHTransformerModel
     internal long DoraEpilogueRecords, DoraExpertEpilogueRecords;
 
     /// <summary>Test seam (mutants): a deliberately wrong DoRA application.</summary>
-    internal enum DoraMutantNh { None, DropEpilogue, ShiftedG }
+    internal enum DoraMutantNh { None, DropEpilogue, ShiftedG, WrongExpert }
 
     /// <summary>Test seam: the wrong application in force (default none).</summary>
     internal DoraMutantNh DoraMutation { get; set; }
 
-    private DoraScaleCache DoraCache => LazyInitializer.EnsureInitialized(ref _doraCache, () => new DoraScaleCache(null))!;   // one cache even for concurrent first admissions
+    private DoraScaleCache DoraCache => LazyInitializer.EnsureInitialized(ref _doraCache, () => new DoraScaleCache(null, allowMxfp4: true, allowNvfp4: true))!;   // one cache even for concurrent first admissions. MXFP4 / NVFP4 bases are row-decodable (the expert-kernel gap for MXFP4 banks is #402 / #1038, not DoRA); the NVFP4 X.scale rides as the site's BaseScale
 
     /// <summary>Test seam: the host DoRA store.</summary>
     internal DoraScaleCache DoraStore => DoraCache;
@@ -61,7 +61,7 @@ public sealed partial class VulkanNemotronHTransformerModel
         var expertKinds = new HashSet<(int Layer, string Kind)>();
         foreach (var (layer, proj, _, w) in src.EnumerateWeights()!)
         {
-            if (!w.HasMagnitude || LoraModelSites.IsModelSiteEntry(layer)) continue;
+            if (LoraModelSites.IsModelSiteEntry(layer)) continue;   // every other entry carries a magnitude: DoraScaleCache.Ensure refused the adapter otherwise, naming the layer and site
             if (NemotronHLora.TryParseExpertSite(proj, out _, out string kind)) { expertKinds.Add((layer, kind)); continue; }
             if (vkLora.DoraG.ContainsKey((layer, proj))) continue;
             nint g = DoraCache.Get(src, layer, proj);
@@ -87,7 +87,7 @@ public sealed partial class VulkanNemotronHTransformerModel
             for (int e = 0; e < numE; e++)
             {
                 string site = $"mlp.experts.{e}.{kind}";
-                if (src.GetLayerWeights(layer, site) is not { HasMagnitude: true }) continue;
+                if (src.GetLayerWeights(layer, site) is null) continue;   // an expert the adapter does not target keeps g = 1
                 nint g = DoraCache.Get(src, layer, site);
                 new ReadOnlySpan<byte>((void*)g, outDim * 2).CopyTo(host.AsSpan(e * outDim * 2, outDim * 2));
             }
@@ -121,7 +121,8 @@ public sealed partial class VulkanNemotronHTransformerModel
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         _doraExpertEpilogue ??= LoraDoraEpilogueExpertsKernel.Create(_device, _spvDir);
         LoraDoraEpilogueExpertsKernel.TestShiftG = DoraMutation == DoraMutantNh.ShiftedG;
-        try { _doraExpertEpilogue.Record(cmdBuf, g, y, _state.MoeTopkIndices!, rows, outputDim, _hostLayers![key].Moe!.NumExperts); } finally { LoraDoraEpilogueExpertsKernel.TestShiftG = false; }
+        LoraDoraEpilogueExpertsKernel.TestExpertOffset = DoraMutation == DoraMutantNh.WrongExpert ? 1 : 0;
+        try { _doraExpertEpilogue.Record(cmdBuf, g, y, _state.MoeTopkIndices!, rows, outputDim, _hostLayers![key].Moe!.NumExperts); } finally { LoraDoraEpilogueExpertsKernel.TestShiftG = false; LoraDoraEpilogueExpertsKernel.TestExpertOffset = 0; }
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         DoraExpertEpilogueRecords++;
     }

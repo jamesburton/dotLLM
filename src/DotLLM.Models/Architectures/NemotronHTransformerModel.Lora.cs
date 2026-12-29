@@ -55,7 +55,7 @@ public sealed unsafe partial class NemotronHTransformerModel
 
     private DoraScaleCache CreateDoraCache()
     {
-        var c = new DoraScaleCache(_threadPool);
+        var c = new DoraScaleCache(_threadPool, allowMxfp4: true, allowNvfp4: true);   // MXFP4 routed banks (slab = expert * PerExpertBytes) and NVFP4 SSM projections (X.scale carried as BaseScale)
         c.SetModelTables(_tokenEmbedWeight, _tokenEmbedQuantType, _outputWeight, _outputQuantType, Config.VocabSize, Config.HiddenSize);
         return c;
     }
