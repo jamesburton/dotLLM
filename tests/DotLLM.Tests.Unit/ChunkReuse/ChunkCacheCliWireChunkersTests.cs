@@ -184,15 +184,20 @@ public sealed partial class ChunkCacheCliTests
     public void Status_OfAChunkerOffTheWire_IsNotAskedOfTheServersList(string flag, string value)
     {
         // status names a chunker too, so it goes through the same check as select. A server that lists no wire chunker at all
-        // must still answer a status for a chunker that is never sent to a server.
+        // must still answer a status for a chunker that is never sent to a server (not refused as chunker_unsupported).
         string tree = NewTree();
         string store = NewDir("store");
         using ModelHandle model = OpenModel(_fx.ModelA);
         var requests = new List<string>();
         using Listener server = Server(model, requests, []);
         var r = CliRaw(["status", "--model", _fx.ModelA, "--directory", tree, "--server", server.Url, flag, value, "--store", store, "--json"]);
-        Assert.True(r.Code == 0, $"exit {r.Code}: {r.Err} {r.Out}");
-        Assert.Contains("GET /v1/chunk-cache", requests); // the server was consulted (status reports its figures), just not about the chunker
+        // It gets past the capabilities check and fails only on the empty store (a lab chunker has no server-built index): not as
+        // chunker_unsupported. (A lab index cannot be built through --server, so "no index" is the furthest a status can go here.)
+        Assert.Equal(1, r.Code);
+        JsonElement err = JsonDocument.Parse(r.Out).RootElement.GetProperty("error");
+        Assert.NotEqual("chunker_unsupported", err.GetProperty("code").GetString());
+        Assert.Contains("has no ", err.GetProperty("message").GetString(), StringComparison.Ordinal);
+        Assert.Contains("GET /v1/chunk-cache", requests); // the server was consulted, just not about the chunker
 
         // Control: the same call with a wire chunker the server does not list is refused, so an empty list does bite.
         var refused = CliRaw(["status", "--model", _fx.ModelA, "--directory", tree, "--server", server.Url, "--chunker", "lines", "--store", store, "--json"]);
