@@ -427,7 +427,7 @@ internal sealed unsafe class VulkanDFlashBackend(IVulkanDFlashHost m, VulkanDFla
         if (_disposed) return;
         Flush();
         _disposed = true;
-        if (Environment.GetEnvironmentVariable("DOTLLM_DFLASH_TRACE") == "1" && _flushes > 0)
+        if (Environment.GetEnvironmentVariable("DOTLLM_DFLASH_TRACE") is "1" or "2" && _flushes > 0)
             Console.Error.WriteLine($"[dflash-vk] submits={_flushes} submit_wait_ms={_flushTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F0} weights_mb={WeightBytes >> 20}");
         _upload?.Dispose();
         _readback?.Dispose();

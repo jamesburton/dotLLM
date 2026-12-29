@@ -67,11 +67,18 @@ public sealed partial class VulkanTransformerModel
         if (_headless || _noTokenEmbed || _firstLayer != 0) throw Reject("trimmed pipeline stages");
     }
 
+    /// <summary>
+    /// True when the registered taps include a point after the layer loop (PreFinalNorm / PreLmHead): the all-row head path does not record those
+    /// (#2430: a DFlash verify taps only layer inputs and needs the all-row logits of the same forward).
+    /// </summary>
+    private bool TapsNeedHeadTail()
+        => _tapState?.Registry.Current is { } snap && (snap.Wants(HookPoint.PreFinalNorm, -1) || snap.Wants(HookPoint.PreLmHead, -1));
+
     /// <summary>Refuses a tapped forward that takes a tail the taps do not cover (embedding, all-row head, diffusion, pipeline resume).</summary>
     private void GuardTapForward(int seqLen)
     {
         if (_embedRows != EmbedRows.None || _seedHiddenRows is not null || _pkvPhase != DiffusionKvPhase.None
-            || _diffusionMaskMode != DotLLM.Core.Attention.AttentionMaskMode.Causal || (seqLen > 1 && seqLen <= _allRowLogitsLimit))
+            || _diffusionMaskMode != DotLLM.Core.Attention.AttentionMaskMode.Causal || (seqLen > 1 && seqLen <= _allRowLogitsLimit && TapsNeedHeadTail()))
             throw new NotSupportedException(
                 "Hidden-state taps are not supported on this forward (embedding output, all-row logits, diffusion or pipeline resume).");
     }

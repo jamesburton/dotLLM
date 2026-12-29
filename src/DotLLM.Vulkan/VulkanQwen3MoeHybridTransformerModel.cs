@@ -103,7 +103,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     private readonly VulkanDevice.Buffer? _moeUnitScale;
 
     /// <summary>Which routed-MoE fast paths were RECORDED (test hook: proves a branch was taken, not merely that a kernel exists).</summary>
-    internal enum MoePath { GroupedPrefill, GroupedGateUpNotQ4K, GroupedLegacyDown, GroupedMmqPrefill, MmvqDown, MmvqLegacyDown, FusedDecode, IqMmvqGateUp, IqMmvqDown, GroupedIqGateUp, GroupedIqDown, SharedOverlap, GroupedIqMmq, IndexedMmqDown, GroupedCm1GateUp, KQuantMmvqGateUp, TokenGroupedGateUp, TokenGroupedDown, TokenGroupedSwiGluQuant, TokenGroupedDownF32In }
+    internal enum MoePath { GroupedPrefill, GroupedGateUpNotQ4K, GroupedLegacyDown, GroupedMmqPrefill, MmvqDown, MmvqLegacyDown, FusedDecode, IqMmvqGateUp, IqMmvqDown, GroupedIqGateUp, GroupedIqDown, SharedOverlap, GroupedIqMmq, IndexedMmqDown, GroupedCm1GateUp, KQuantMmvqGateUp, TokenGroupedGateUp, TokenGroupedDown, TokenGroupedSwiGluQuant, TokenGroupedDownF32In, PerRowPrefillFallback }
     internal readonly long[] MoePathCounts = new long[Enum.GetValues<MoePath>().Length];
 
     /// <summary>Record-time counters for the 2..8-row fast paths (#876): prove a fast path ran by counting, not by IsSupported.</summary>
@@ -2061,8 +2061,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         KernelSupport.ComputeAndTransferToComputeBarrier(cmdBuf);
 
         // Phase 1: router + the three shared-expert matmuls that read NormOutput.
-        RecordMatmul(cmdBuf, moeW.Gate, QuantizationType.F32, _state.NormOutput, _state.MoeRouterLogits,
-            outputDim: numE, inputDim: hidden, seqLen: 1);
+        RecordRouterMatmul(cmdBuf, moeW, numE, hidden, seqLen: 1, xqReady: true);   // the fused norm above already quantized the row into Xq/Xds (a Q8_0 router reads it)
         // Q8_0 raw gate/up (decode only) read the row the fused norm already quantized into MoeExpandedInputXq/Xds.
         if (moeW.SharedGateQ8 is not null && moeW.SharedUpQ8 is not null && _kernels.MatMulQ8Mmvq is not null)
         {
@@ -2224,7 +2223,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 seqLen: seqLen,
                 normTopKProb: moe.NormTopKProb,
                 blockCoresetTopP: blockCoresetTopP,
-                loraAdapter: adapter, loraLayer: adapterLayer, routerLora: adapter is not null);   // #2131: router LoRA on a CPU-placed layer
+                loraAdapter: adapter, loraLayer: adapterLayer, routerLora: adapter is not null,   // #2131: router LoRA on a CPU-placed layer
+                gateWeightsQ8: moe.GateQ8(numExperts, hiddenSize), gateWeightsBf16: moe.GateBf16(numExperts, hiddenSize));   // #2239: the CPU-placed layers narrow too (same decision as the device layers)
 
             ReadOnlySpan<float> sharedGateSpan = moe.SharedExpertGate is not null
                 ? moe.SharedExpertGate.AsSpan()
@@ -2315,18 +2315,42 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
 
     internal static ClassAActivation ClassAMode() => ClassAModeSetting;
 
-    private MoeGroupedMatmulKQuantMmqKernel? GroupedGateUpMmqKernel(QuantizationType qt) => qt switch
+    /// <summary>
+    /// #2465: runtime switch for the dp4a grouped MMQ expert prefill (#986), read per layer record so one process can A/B it (the probe's
+    /// <c>set VulkanQwen3MoeHybridTransformerModel.GroupedMmqPrefillEnabled 0</c>). Off: a layer the MMQ path would serve falls to the coopmat grouped
+    /// kernels where the device has them, else to the per-row indexed kernels (the pre-#2465 path on a device without cooperative matrix).
+    /// <c>DOTLLM_VK_MOE_GROUPED_MMQ=0</c> is the load-time form (the kernels are not created).
+    /// </summary>
+    internal static bool GroupedMmqPrefillEnabled { get; set; } = true;
+
+    /// <summary>
+    /// #2467: runtime switch for the dp4a grouped Q6_K MMQ (read per layer record, so the probe can A/B it in one process:
+    /// <c>set VulkanQwen3MoeHybridTransformerModel.GroupedQ6KMmqEnabled 0</c> restores the per-row fallback of a Q6_K layer).
+    /// <c>DOTLLM_VK_MOE_Q6K_MMQ=0</c> sets the initial value (for an end-to-end <c>dotllm bench</c> A/B in one binary).
+    /// </summary>
+    internal static bool GroupedQ6KMmqEnabled { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_Q6K_MMQ") != "0";
+
+    /// <summary>
+    /// #2467: the grouped Q6_K MMQ serves a Q6_K bank only where the device has NO cooperative-matrix grouped Q6_K kernel. With coopmat, a layer with
+    /// a Q6_K bank keeps the coopmat grouped kernels it took before (the MMQ branch is preferred whenever both banks have an MMQ kernel, so an
+    /// unconditional arm would silently move those layers off coopmat and change the default's numerics).
+    /// </summary>
+    private MoeGroupedMatmulKQuantMmqKernel? GroupedQ6KMmq => GroupedQ6KMmqEnabled && _kernels.MoeGroupedQ6K is null ? _kernels.MoeGroupedQ6KMmq : null;
+
+    private MoeGroupedMatmulKQuantMmqKernel? GroupedGateUpMmqKernel(QuantizationType qt) => !GroupedMmqPrefillEnabled ? null : qt switch
     {
         QuantizationType.Q4_K => _kernels.MoeGroupedQ4KMmq,
         QuantizationType.Q5_K => _kernels.MoeGroupedQ5KMmq,
+        QuantizationType.Q6_K => GroupedQ6KMmq,
         QuantizationType.IQ4_XS when ClassAMode() == ClassAActivation.Q8 => _kernels.MoeGroupedIq4XsMmq,
         _ => null,
     };
 
-    private MoeGroupedMatmulKQuantMmqKernel? GroupedDownMmqKernel(QuantizationType qt) => qt switch
+    private MoeGroupedMatmulKQuantMmqKernel? GroupedDownMmqKernel(QuantizationType qt) => !GroupedMmqPrefillEnabled ? null : qt switch
     {
         QuantizationType.Q4_K => _kernels.MoeGroupedQ4KMmq,
         QuantizationType.Q5_K => _kernels.MoeGroupedQ5KMmq,
+        QuantizationType.Q6_K => GroupedQ6KMmq,
         _ => null,
     };
 
@@ -2463,6 +2487,25 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// <summary>Test hook (#2239 prefill-B): grouped MMQ layers recorded on the two-list (16 / 32-row) split.</summary>
     internal long MoeTileSplitLayers { get; private set; }
 
+    private readonly HashSet<int> _perRowFallbackLogged = new();
+
+    /// <summary>
+    /// #2465 / #2467: a prefill-sized MoE layer that did NOT take the grouped path although the device runs grouped prefill (the glue kernels exist):
+    /// its banks have no grouped kernel here (on a device without cooperative matrix, e.g. a Q5_1 down bank, which has no grouped dp4a MMQ), so every
+    /// routed row re-reads its expert. Counted as <see cref="MoePath.PerRowPrefillFallback"/> and logged once per layer.
+    /// </summary>
+    private void NotePerRowPrefillFallback(VulkanQwen3MoeMoeUpload.LayerBundle moeW, int seqLen, int hidden, int interm, bool loraRoutes)
+    {
+        if (!LoraRoutes.GroupedExperts(seqLen, GroupedMinTokens, loraRoutes) || moeW.Tier is not null
+            || _kernels.MoeExpertOffsets is null || _kernels.MoeExpandGroupByExpert is null || _kernels.MoeUngroupScatter is null) return;
+        CountMoePath(MoePath.PerRowPrefillFallback);
+        if (!_perRowFallbackLogged.Add(_loraLayer)) return;
+        Console.Error.WriteLine(
+            $"[vulkan-moe] layer {_loraLayer}: routed experts gate/up {moeW.W1QuantType}/{moeW.W3QuantType} + down {moeW.W2QuantType} (hidden {hidden}, expert width {interm}) " +
+            $"have no grouped prefill kernel on this device (cooperative matrix: {(_device.HasCooperativeMatrix ? "yes" : "no")}{(GroupedMmqPrefillEnabled ? "" : "; grouped MMQ switched off")}); this layer's prefill runs the per-row " +
+            "indexed expert kernels (every routed row re-reads its expert). Grouped dp4a MMQ covers Q4_K / Q5_K / Q6_K / IQ4_XS gate/up with a Q4_K / Q5_K / Q6_K down (#2467).");
+    }
+
     private static readonly int GroupedMinTokensDefault =
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_MOE_GROUPED_MIN_TOKENS"), out int g) && g > 0 ? g : 16;
 
@@ -2563,6 +2606,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         bool useMmq = gateUpMmq is not null && downMmq is not null
             && _kernels.QuantizeQ8_1RowsActivations is not null && (interm % 256) == 0;
         bool useQuantizeOnce = useMmq && fusedGlue && _kernels.MoeExpandGatherGroupQ8_1 is not null;
+        // #2465: without cooperative matrix there is no grouped IQ kernel, so the V1 block above never ran; an IQ4_XS gate/up layer still takes the MMQ path.
+        if (useMmq && IsIqBankQuant(moeW.W1QuantType) && GroupedIqKernel(moeW.W1QuantType) is null) CountMoePath(MoePath.GroupedIqMmq);
 
         _kernels.MoeExpertOffsets!.Record(cmdBuf, _state.MoeTopkIndices, _state.MoeGroupCounts, _state.MoeGroupOffsets, _state.MoeGroupCounters,
             rows: expandedRows, numExperts: numE);
@@ -2615,7 +2660,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         if (useMmq)
         {
             CountMoePath(MoePath.GroupedMmqPrefill);
-            int mmqTileN = gateUpMmq!.SelectRowTile(seqLen);
+            // One tile list serves gate/up and down, so the row tile must exist in both (#2467: the Q6_K kernel ships the 32-row tile only).
+            int mmqTileN = Math.Min(gateUpMmq!.SelectRowTile(seqLen), downMmq!.SelectRowTile(seqLen));
             if (!useQuantizeOnce)
             {
                 _kernels.QuantizeQ8_1RowsActivations!.Record(cmdBuf, _state.MoeDownRows, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds,
@@ -2889,9 +2935,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         if (ovShared) OvBegin(moeW, postAttnNormWeight, seqLen, hidden, eps);
 
         // 1. Router gate logits.
-        RecordMatmul(cmdBuf, moeW.Gate, QuantizationType.F32,
-            _state.NormOutput, _state.MoeRouterLogits,
-            outputDim: numE, inputDim: hidden, seqLen: seqLen);
+        RecordRouterMatmul(cmdBuf, moeW, numE, hidden, seqLen);
         OvPoint(cmdBuf);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         // #2131: router LoRA, llama.cpp placement: the delta joins the raw logits BEFORE the top-k (an adapter can change the selected experts).
@@ -2950,6 +2994,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
             && GroupedKernelsFit(moeW, hidden, interm)
             && _kernels.MoeExpertOffsets is not null && _kernels.MoeExpandGroupByExpert is not null && _kernels.MoeUngroupScatter is not null
             && (hidden % 256) == 0;
+        if (!grouped) NotePerRowPrefillFallback(moeW, seqLen, hidden, interm, loraRoutes);
         // Fused glue: gather the token rows straight into expert order (no broadcast pass) and combine straight from the grouped down
         // output (no ungroup pass). DOTLLM_VK_MOE_FUSED_GLUE=0 restores broadcast + expand + ungroup + scatter.
         bool fusedGlue = grouped && _kernels.MoeExpandGatherGroup is not null && _kernels.MoeWeightedScatterGrouped is not null
@@ -3299,7 +3344,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         MoeStage("quantize_x");
 
         // Phase 1: router + the shared-expert gate/up (Q8_0 raw copies read the quantized row; otherwise the F32/F16 matmul reads NormOutput) + gate logit.
-        RecordMatmul(cmdBuf, moeW.Gate, QuantizationType.F32, _state.NormOutput, _state.MoeRouterLogits, outputDim: numE, inputDim: hidden, seqLen: 1);
+        RecordRouterMatmul(cmdBuf, moeW, numE, hidden, seqLen: 1, xqReady: true);   // #2239: Xq/Xds hold this row (shared Q8_0 gate/up read them too)
         // #2239 V7 diagnostic: serialise the phase so the router GEMV, shared gate/up and (below) top-k / shared SwiGLU each get their own stage row.
         bool splitRouterStages = Q4SplitRouterStages && MoeStageProfileEnabled && StageTimestamps;
         if (splitRouterStages) { KernelSupport.ComputeToComputeBarrier(cmdBuf); MoeStage("router_gemv"); }
@@ -3810,6 +3855,65 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// <summary>True for quant types whose prefill GEMM goes through a shared dequant scratch (the IQ-to-F16 path), so two of them cannot run unsynchronised.</summary>
     private static bool IsScratchQuant(QuantizationType qt) => qt is QuantizationType.IQ2_XXS or QuantizationType.IQ2_XS or QuantizationType.IQ2_S or QuantizationType.IQ3_XXS or QuantizationType.IQ3_S or QuantizationType.IQ1_S or QuantizationType.IQ4_NL or QuantizationType.IQ4_XS;
 
+    /// <summary>
+    /// #2465 (T2): runtime switch for the dp4a MMQ on the dense prefill projections (Q8_1 activation rows, weights read packed in place), read per call
+    /// so one process can A/B it (<c>set VulkanQwen3MoeHybridTransformerModel.DenseMmqPrefillEnabled 0</c>). It only ever replaces the tiled F32 GEMM,
+    /// i.e. where no cooperative-matrix GEMM exists for the projection; a device with coopmat keeps its coopmat path unchanged.
+    /// <c>DOTLLM_VK_HYBRID_PREFILL_MMQ=0</c> is the load-time form (the MMQ kernels are not created).
+    /// </summary>
+    internal static bool DenseMmqPrefillEnabled { get; set; } = true;
+
+    /// <summary>#2465: dense prefill projections recorded on the dp4a MMQ (test / proof hook).</summary>
+    internal long DenseMmqPrefillDispatches { get; private set; }
+
+    /// <summary>#2465: dense prefill projections (Q8_0 / K-quants / IQ4_XS) that fell to the tiled F32 GEMM with no coopmat GEMM and no usable MMQ (test / proof hook).</summary>
+    internal long DenseScalarPrefillDispatches { get; private set; }
+
+    /// <summary>#2465: of <see cref="DenseScalarPrefillDispatches"/>, those that had an MMQ kernel but the Q8_1 rows scratch was too small for the rows.</summary>
+    internal long DenseMmqPrefillScratchDeclines { get; private set; }
+
+    /// <summary>Test seam (#2465): deliberate wrong dense-MMQ dispatches the regression test must catch. <see cref="DenseMmqMutantKind.None"/> in production.</summary>
+    internal enum DenseMmqMutantKind { None, SkipQuantize, ShortK, RowsShort }
+
+    /// <summary>Test seam (#2465): the active <see cref="DenseMmqMutantKind"/>.</summary>
+    internal static DenseMmqMutantKind DenseMmqMutant { get; set; }
+
+    /// <summary>
+    /// #2465 (T2): records a dense prefill projection on the dp4a MMQ (the HybridDense host's #1149 path): quantize the activation rows to Q8_1 into the
+    /// shared rows scratch, then the integer-dot GEMM on the packed weights. Called only where the caller would otherwise take the tiled F32 GEMM, so a
+    /// coopmat device is unchanged. False (nothing recorded) when switched off, when there is no MMQ for the format or the input width is not a whole number
+    /// of its blocks, or when the scratch cannot hold the rows; the caller then records the tiled GEMM.
+    /// </summary>
+    private bool TryRecordDenseMmqPrefill(nint cmdBuf, VulkanDevice.Buffer weights, QuantizationType qt, VulkanDevice.Buffer input,
+        VulkanDevice.Buffer output, int outputDim, int inputDim, int seqLen)
+    {
+        int align = _kernels.MmqPrefillAlignment(qt);
+        if (!DenseMmqPrefillEnabled || seqLen <= 1 || _kernels.QuantizeQ8_1RowsMmq is not { } quantize || align == 0 || (inputDim % align) != 0)
+        {
+            if (seqLen > 1) DenseScalarPrefillDispatches++;
+            return false;
+        }
+        if (QuantizeQ8_1RowsKernel.PackedBytes(seqLen, inputDim) > _state.MoeExpandedInputXq.Size
+            || QuantizeQ8_1RowsKernel.ScaleBytes(seqLen, inputDim) > _state.MoeExpandedInputXds.Size)
+        {
+            DenseScalarPrefillDispatches++; DenseMmqPrefillScratchDeclines++;
+            return false;
+        }
+        var mut = DenseMmqMutant;
+        // The rows scratch is shared (routed experts, shared expert, small-row GEMVs, the next projection): order this quantize after anything still
+        // reading it (q / k / v are recorded back to back, #2239 P9) and the GEMM after the quantize. Always re-quantized: at > 16 rows no caller's
+        // xqReady holds these rows (those are the 1-row and 2..8-row paths).
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        if (mut != DenseMmqMutantKind.SkipQuantize)
+            quantize.Record(cmdBuf, input, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, seqLen, inputDim);
+        KernelSupport.ComputeToComputeBarrier(cmdBuf);
+        _kernels.RecordMmqPrefill(cmdBuf, qt, weights, _state.MoeExpandedInputXq, _state.MoeExpandedInputXds, output, m: outputDim,
+            k: mut == DenseMmqMutantKind.ShortK ? Math.Max(align, inputDim - align) : inputDim,
+            n: mut == DenseMmqMutantKind.RowsShort ? seqLen - 1 : seqLen);
+        DenseMmqPrefillDispatches++;
+        return true;
+    }
+
     private void RecordMatmul(
         nint cmdBuf,
         VulkanDevice.Buffer weights, QuantizationType weightQt,
@@ -3841,7 +3945,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 }
                 else if (_kernels.MatMulQ8GemmCoopmat is not null)
                     _kernels.MatMulQ8GemmCoopmat.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
-                else
+                else if (!TryRecordDenseMmqPrefill(cmdBuf, weights, weightQt, input, output, outputDim, inputDim, seqLen))
                     _kernels.MatMulQ8Gemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
                 break;
             case QuantizationType.Q4_0:
@@ -3921,7 +4025,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                     _kernels.MatMulQ2K.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim);
                 else if (_kernels.MatMulQ2KGemmCoopmat is not null && (inputDim % 256) == 0)
                     _kernels.MatMulQ2KGemmCoopmat.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
-                else
+                else if (!TryRecordDenseMmqPrefill(cmdBuf, weights, weightQt, input, output, outputDim, inputDim, seqLen))
                     _kernels.MatMulQ2KGemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
                 break;
             case QuantizationType.Q3_K:
@@ -3929,7 +4033,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                     _kernels.MatMulQ3K.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim);
                 else if (_kernels.MatMulQ3KGemmCoopmat is not null && (inputDim % 256) == 0)
                     _kernels.MatMulQ3KGemmCoopmat.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
-                else
+                else if (!TryRecordDenseMmqPrefill(cmdBuf, weights, weightQt, input, output, outputDim, inputDim, seqLen))
                     _kernels.MatMulQ3KGemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
                 break;
             case QuantizationType.Q4_K:
@@ -3941,7 +4045,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 { CountSmallRow(SmallRowPath.QuantMulti); multiQ4K.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen); }   // #902; 9..16 rows: #1374
                 else if (_kernels.MatMulQ4KGemmCoopmat is not null && (inputDim % 256) == 0)
                     _kernels.MatMulQ4KGemmCoopmat.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
-                else
+                else if (!TryRecordDenseMmqPrefill(cmdBuf, weights, weightQt, input, output, outputDim, inputDim, seqLen))
                     _kernels.MatMulQ4KGemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
                 break;
             case QuantizationType.Q5_K:
@@ -3951,7 +4055,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 { CountSmallRow(SmallRowPath.QuantMulti); multiQ5K.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen); }   // #902
                 else if (_kernels.MatMulQ5KGemmCoopmat is not null && (inputDim % 256) == 0)
                     _kernels.MatMulQ5KGemmCoopmat.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
-                else
+                else if (!TryRecordDenseMmqPrefill(cmdBuf, weights, weightQt, input, output, outputDim, inputDim, seqLen))
                     _kernels.MatMulQ5KGemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
                 break;
             case QuantizationType.Q6_K:
@@ -3963,7 +4067,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 { CountSmallRow(SmallRowPath.QuantMulti); rowsQ6K.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen); }   // #1374: 9..16 rows (the deterministic NR-parameterised kernel)
                 else if (_kernels.MatMulQ6KGemmCoopmat is not null && (inputDim % 256) == 0)
                     _kernels.MatMulQ6KGemmCoopmat.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
-                else
+                else if (!TryRecordDenseMmqPrefill(cmdBuf, weights, weightQt, input, output, outputDim, inputDim, seqLen))
                     _kernels.MatMulQ6KGemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
                 break;
             case QuantizationType.IQ4_NL:
@@ -3979,7 +4083,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 { CountSmallRow(SmallRowPath.QuantMulti); multiIq4Xs.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen); }   // #902
                 else if (_kernels.MatMulIq4XsGemmCoopmat is not null && (inputDim % 256) == 0)
                     _kernels.MatMulIq4XsGemmCoopmat.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
-                else
+                else if (!TryRecordDenseMmqPrefill(cmdBuf, weights, weightQt, input, output, outputDim, inputDim, seqLen))
                     _kernels.MatMulIq4XsGemm.Record(cmdBuf, weights, input, output, m: outputDim, k: inputDim, n: seqLen);
                 break;
             case QuantizationType.IQ2_XXS:
@@ -4100,6 +4204,102 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         return TryPrepareQ8Activations(cmdBuf, input, k, n);
     }
 
+
+    // ── Router (ffn_gate_inp) matmul, #2239 / #1107 rule 1 ────────────────────
+
+    /// <summary>
+    /// The router GEMV/GEMM: reads <see cref="VulkanQwen3MoeMoeUpload.LayerBundle.Gate"/> in its stored type (Q8_0 by default; F32 accumulation in every kernel).
+    /// With <c>RouterSelect == 5</c> (diagnostic) a Q8_0 router reads the F32 activations instead of the Q8_1 row. With <see cref="RouterShadow"/> set it also computes
+    /// the candidate router's logits from the SAME input and captures both, so selection identity is measured without propagated drift.
+    /// </summary>
+    private void RecordRouterMatmul(nint cmdBuf, VulkanQwen3MoeMoeUpload.LayerBundle moeW, int numE, int hidden, int seqLen, bool xqReady = false)
+    {
+        if (moeW.GateQuantType == QuantizationType.Q8_0 && VulkanQwen3MoeMoeUpload.LayerBundle.RouterSelect != 2)
+            RecordRouterQ8F32(cmdBuf, moeW.Gate, _state.MoeRouterLogits, numE, hidden, seqLen);   // the default: F32 activations at EVERY row count (one contract across rows and devices)
+        else
+            RecordMatmul(cmdBuf, moeW.Gate, moeW.GateQuantType, _state.NormOutput, _state.MoeRouterLogits, outputDim: numE, inputDim: hidden, seqLen: seqLen, xqReady: xqReady);
+        if (RouterCapture && RouterShadow == 0 && seqLen <= RsMaxRows && _rsSlot < RsMaxSlots)
+        {
+            // Default-path capture (no side-by-side copies needed): the router input row(s) and the logits the MAIN router produced, per layer.
+            _rsCap ??= _device.AllocateDeviceLocal((long)RsMaxSlots * 2 * RsMaxRows * numE * sizeof(float));
+            _rsIn ??= _device.AllocateDeviceLocal((long)RsMaxSlots * RsMaxRows * hidden * sizeof(float));
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+            RecordCopyBufferRange(cmdBuf, _state.MoeRouterLogits, _rsCap, 0, (ulong)((long)_rsSlot * 2 * RsMaxRows * numE * sizeof(float)), (ulong)((long)seqLen * numE * sizeof(float)));
+            RecordCopyBufferRange(cmdBuf, _state.NormOutput, _rsIn, 0, (ulong)((long)_rsSlot * RsMaxRows * hidden * sizeof(float)), (ulong)((long)seqLen * hidden * sizeof(float)));
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+            _rsSlot++; _rsRows = seqLen; _rsE = numE; _rsH = hidden;
+        }
+        if (RouterShadow != 0 && moeW.GateAlt is { } alt && alt.TryGetValue(RouterShadow == 5 ? 2 : RouterShadow, out var shadowBuf) && seqLen <= RsMaxRows)
+        {
+            var qt = RouterShadow switch { 1 => QuantizationType.F32, 2 or 5 => QuantizationType.Q8_0, 3 => QuantizationType.F16, _ => QuantizationType.BF16 };
+            _rsLogits ??= _device.AllocateDeviceLocal((long)RsMaxRows * numE * sizeof(float));
+            _rsCap ??= _device.AllocateDeviceLocal((long)RsMaxSlots * 2 * RsMaxRows * numE * sizeof(float));
+            if (_rsSlot >= RsMaxSlots) return;
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+            long span = (long)seqLen * numE * sizeof(float), slotBase = (long)_rsSlot * 2 * RsMaxRows * numE * sizeof(float);
+            RecordCopyBufferRange(cmdBuf, _state.MoeRouterLogits, _rsCap, 0, (ulong)slotBase, (ulong)span);
+            if (RouterShadow == 5) RecordRouterQ8F32(cmdBuf, shadowBuf, _rsLogits, numE, hidden, seqLen);
+            else RecordMatmul(cmdBuf, shadowBuf, qt, _state.NormOutput, _rsLogits, outputDim: numE, inputDim: hidden, seqLen: seqLen, xqReady: false);
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+            RecordCopyBufferRange(cmdBuf, _rsLogits, _rsCap, 0, (ulong)(slotBase + (long)RsMaxRows * numE * sizeof(float)), (ulong)span);
+            KernelSupport.ComputeTransferFullBarrier(cmdBuf);
+            _rsSlot++; _rsRows = seqLen; _rsE = numE;
+        }
+    }
+
+    /// <summary>
+    /// Q8_0 router GEMV/GEMM with F32 activations at every row count (#2239): 1 row = the F32-in GEMV, 2..16 rows = the multi-row F32-in GEMV, above that the tiled F32-in GEMM
+    /// (never the coopmat GEMM, which stages F16 activations). Weights are read in place; accumulation is F32. This is the contract CUDA and the CPU follow too, so one token
+    /// gets the same router arithmetic whatever the batch shape (a draft step, a verify batch and a one-shot prefill agree).
+    /// </summary>
+    private void RecordRouterQ8F32(nint cmdBuf, VulkanDevice.Buffer weights, VulkanDevice.Buffer output, int numE, int hidden, int seqLen)
+    {
+        if (seqLen == 1)
+            _kernels.MatMulQ8.Record(cmdBuf, weights, _state.NormOutput, output, m: numE, k: hidden);
+        else if (SmallRowGemvEnabled && seqLen <= SmallRowMaxRows && _kernels.MatMulQ8Multi is not null && MatMulQ8_0GemvMultiKernel.AcceptsWide(seqLen, hidden))
+            _kernels.MatMulQ8Multi.Record(cmdBuf, weights, _state.NormOutput, output, m: numE, k: hidden, n: seqLen);
+        else
+            _kernels.MatMulQ8Gemm.Record(cmdBuf, weights, _state.NormOutput, output, m: numE, k: hidden, n: seqLen);
+    }
+
+    /// <summary>Diagnostic (probe/tests only): selector code of a candidate router to run beside the main one on identical inputs; 0 = off (2 = Q8_0 read with Q8_1 activations, 5 = Q8_0 with F32 activations = the DOTLLM_MOE_ROUTER=q8_0 path). Needs <c>DOTLLM_VK_MOE_ROUTER_ALL=1</c>.</summary>
+    internal static int RouterShadow { get; set; }
+    /// <summary>Diagnostic (tests only): capture the router input and the MAIN router's logits at every router site of the next forwards (see <see cref="RouterCaptureTake"/>); works on the default Q8_0 path.</summary>
+    internal static bool RouterCapture { get; set; }
+    private VulkanDevice.Buffer? _rsIn;
+    private int _rsH;
+    /// <summary>The captured router inputs <c>[slot][row][hidden]</c> and logits <c>[slot][row][expert]</c> of the last forward (after <see cref="RouterShadowReset"/>).</summary>
+    internal (float[] Input, float[] Logits, int Slots, int Rows, int Experts, int Hidden) RouterCaptureTake()
+    {
+        if (_rsCap is null || _rsIn is null || _rsSlot == 0) return (Array.Empty<float>(), Array.Empty<float>(), 0, 0, 0, 0);
+        var cap = new float[(long)RsMaxSlots * 2 * RsMaxRows * _rsE]; _device.Download(_rsCap, cap);
+        var inp = new float[(long)RsMaxSlots * RsMaxRows * _rsH]; _device.Download(_rsIn, inp);
+        long perL = (long)RsMaxRows * _rsE, nL = (long)_rsRows * _rsE, perI = (long)RsMaxRows * _rsH, nI = (long)_rsRows * _rsH;
+        var lg = new float[_rsSlot * nL]; var ip = new float[_rsSlot * nI];
+        for (int s = 0; s < _rsSlot; s++) { Array.Copy(cap, s * 2 * perL, lg, s * nL, nL); Array.Copy(inp, s * perI, ip, s * nI, nI); }
+        return (ip, lg, _rsSlot, _rsRows, _rsE, _rsH);
+    }
+    private const int RsMaxRows = 64, RsMaxSlots = 48;
+    private VulkanDevice.Buffer? _rsLogits, _rsCap;
+    private int _rsSlot, _rsRows, _rsE;
+    /// <summary>Starts a shadow capture: the next forward's router sites fill slots 0.. in layer order.</summary>
+    internal void RouterShadowReset() => _rsSlot = 0;
+    /// <summary>The captured (main, shadow) router logits of the last forward: <c>[slot][row][expert]</c>; empty when nothing was captured.</summary>
+    internal (float[] Main, float[] Shadow, int Slots, int Rows, int Experts) RouterShadowTake()
+    {
+        if (_rsCap is null || _rsSlot == 0) return (Array.Empty<float>(), Array.Empty<float>(), 0, 0, 0);
+        var all = new float[(long)RsMaxSlots * 2 * RsMaxRows * _rsE];
+        _device.Download(_rsCap, all);
+        long per = (long)RsMaxRows * _rsE, n = (long)_rsRows * _rsE;
+        var m = new float[_rsSlot * n]; var sh = new float[_rsSlot * n];
+        for (int s = 0; s < _rsSlot; s++)
+        {
+            Array.Copy(all, s * 2 * per, m, s * n, n);
+            Array.Copy(all, s * 2 * per + per, sh, s * n, n);
+        }
+        return (m, sh, _rsSlot, _rsRows, _rsE);
+    }
+
     // ── Plumbing ─────────────────────────────────────────────────────────────
 
     private static void RecordCopyBufferRange(
@@ -4147,6 +4347,7 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
     /// <inheritdoc/>
     public void Dispose()
     {
+        _rsLogits?.Dispose(); _rsCap?.Dispose(); _rsIn?.Dispose();
         _gumbelHostDrawer?.Dispose();
         _tapState?.Dispose();
         Interlocked.Exchange(ref _tapSpareClone, null)?.Dispose();

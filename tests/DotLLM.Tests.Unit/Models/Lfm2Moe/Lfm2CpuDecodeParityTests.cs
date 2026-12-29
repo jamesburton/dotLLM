@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Configuration;
 using DotLLM.Cpu.Kernels;
 using DotLLM.Engine.KvCache;
@@ -16,7 +17,7 @@ public sealed unsafe class Lfm2CpuDecodeParityTests
     [SkippableFact]
     public void RealQ4Model_DecodeFastPathPreservesEveryLogit()
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_LFM2_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_LFM2_GGUF");
         Skip.If(path is null || !File.Exists(path), "Set DOTLLM_LFM2_GGUF to the LFM2 QAD-Q4_0 fixture.");
         using var gguf = GgufFile.Open(path!);
         var config = GgufModelConfigExtractor.Extract(gguf.Metadata);

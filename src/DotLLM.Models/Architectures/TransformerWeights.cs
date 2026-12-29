@@ -103,6 +103,17 @@ internal sealed class MoeLayerWeights
         }
     }
 
+    private MoeRouterNarrowing.Q8Router? _gateQ8;
+
+    /// <summary>#2239: Q8_0 host copy of <see cref="Gate"/> (0 when the F32 router is selected, the default); built once, read in place by <c>MoeSwiGluMlp.Route</c>.</summary>
+    internal nint GateQ8(int numExperts, int hidden) => MoeRouterNarrowing.GetQ8(Gate, numExperts, hidden, ref _gateQ8);
+
+    private MoeRouterNarrowing.Q8Router? _gateBf16;
+    private int _gateBf16Decided;
+
+    /// <summary>#2239: BF16 host copy of <see cref="Gate"/> (the default format when the router is exactly BF16; 0 otherwise); built once, read in place by <c>MoeSwiGluMlp.Route</c> (F32 activations, F32 accumulate).</summary>
+    internal nint GateBf16(int numExperts, int hidden) => MoeRouterNarrowing.GetBf16(Gate, numExperts, hidden, ref _gateBf16, ref _gateBf16Decided);
+
     /// <summary>Points <see cref="Gate"/> at F32 mmap memory instead of the managed array (which should then be empty).</summary>
     internal void SetGateView(nint ptr, int length) { _gateView = ptr; _gateViewLength = length; }
 
@@ -1418,6 +1429,10 @@ internal sealed class TransformerWeights : IDisposable
             DotLLM.Core.Configuration.Architecture.MuseGlimmer =>
                 "it has a separate sigmoid attention-output gate (attn_gate), an unscaled embedding RMS-norm, a post-norm epsilon of 1e-8 and a "
                 + "scale-then-softcap head that only the CPU TransformerModel implements (issue #2405); Vulkan and CUDA ports are tracked in epic #2404",
+            DotLLM.Core.Configuration.Architecture.NemoChonk =>
+                "it is a gated-delta-product SSM / indexer-MQA hybrid with a latent MoE and three hyper-connection residual streams "
+                + "(hc_* tensors, ssm_* and indexer.* tensors); it has dedicated CPU and single-device Vulkan models (NemoChonkTransformerModel #2466, VulkanNemoChonkTransformerModel #2493); "
+                + "the pipeline / hybrid hosts and CUDA are not wired (epic #2464)",
             DotLLM.Core.Configuration.Architecture.Olala =>
                 "it is a Mamba-3 MIMO / differential tensor-product-attention hybrid with a latent MoE and geodesic residuals "
                 + "(ssm_in/ssm_in_dyn/attn_wa_*/attn_wb_*/ffn_latent_* tensors, no attn_norm/ffn_norm); it has a dedicated CPU model "

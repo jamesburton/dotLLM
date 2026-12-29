@@ -20,6 +20,9 @@ namespace DotLLM.Tests.Unit.Engine;
 /// </summary>
 public sealed class TextGeneratorRecurrentPrefixMtpTests : IDisposable
 {
+    // #2479: greedy requests pin the MTP gate unless DOTLLM_DETERMINISTIC=0; these tests drive the adaptive gate with greedy requests, so they run as =0.
+    private readonly IDisposable _adaptiveGreedy = DeterministicMode.Override(false);
+
     // Measured: the hit's draft logits equal the cold run's exactly (max |diff| 0 on every turn). The tolerance only allows
     // for a CPU whose GEMM tiles the shorter suffix differently. The synthetic head's logits are small, so a wrong head moves
     // them little: resuming with a stale carry row measured 2e-4 to 7e-4, which a 1e-3 tolerance let through.
@@ -37,6 +40,7 @@ public sealed class TextGeneratorRecurrentPrefixMtpTests : IDisposable
 
     public void Dispose()
     {
+        _adaptiveGreedy.Dispose();
         try { Directory.Delete(_scratch, recursive: true); } catch { /* best-effort */ }
     }
 

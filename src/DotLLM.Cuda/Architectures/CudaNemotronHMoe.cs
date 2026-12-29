@@ -201,7 +201,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
         /// <summary>MoE layer bodies run, counted once per token block.</summary>
         public static long LayerCalls;
         /// <summary>Expert-grouped GEMV launches (up and down) per bank type.</summary>
-        public static long Q4_K, Q5_K, Q6_K, Q8_0, IQ2_XXS;
+        public static long Q4_K, Q5_K, Q6_K, Q8_0, IQ2_XXS, Q5_0, IQ4_NL;
         /// <summary>Expert groups (used experts) dispatched, summed over every launch.</summary>
         public static long Groups;
 
@@ -211,6 +211,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
             Interlocked.Exchange(ref LayerCalls, 0); Interlocked.Exchange(ref Groups, 0);
             Interlocked.Exchange(ref Q4_K, 0); Interlocked.Exchange(ref Q5_K, 0); Interlocked.Exchange(ref Q6_K, 0);
             Interlocked.Exchange(ref Q8_0, 0); Interlocked.Exchange(ref IQ2_XXS, 0);
+            Interlocked.Exchange(ref Q5_0, 0); Interlocked.Exchange(ref IQ4_NL, 0);
         }
 
         /// <summary>Records one expert-grouped launch over <paramref name="groups"/> experts.</summary>
@@ -226,6 +227,8 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
                 case QuantizationType.Q6_K: Interlocked.Increment(ref Q6_K); break;
                 case QuantizationType.Q8_0: Interlocked.Increment(ref Q8_0); break;
                 case QuantizationType.IQ2_XXS: Interlocked.Increment(ref IQ2_XXS); break;
+                case QuantizationType.Q5_0: Interlocked.Increment(ref Q5_0); break;
+                case QuantizationType.IQ4_NL: Interlocked.Increment(ref IQ4_NL); break;
             }
         }
     }
@@ -378,8 +381,8 @@ public sealed unsafe partial class CudaNemotronHTransformerModel
     {
         if (!CudaKernels.SupportsMoeExpertGroupedGemv(qt))
             throw new NotSupportedException(
-                $"blk.{layerIdx}.{name}.weight is {qt}: the CUDA nemotron_h_moe expert kernels read Q4_K, Q5_K, Q6_K, Q8_0 " +
-                "and IQ2_XXS banks only (issue #403). Use --device cpu or vulkan for this file.");
+                $"blk.{layerIdx}.{name}.weight is {qt}: the CUDA nemotron_h_moe expert kernels read Q4_K, Q5_K, Q6_K, Q8_0, " +
+                "Q5_0, IQ4_NL and IQ2_XXS banks only (issues #403, #2432). Use --device cpu or vulkan for this file.");
         int mul = CudaKernels.MoeExpertGroupedKMultiple(qt);
         if (k % mul != 0)
             throw new NotSupportedException(

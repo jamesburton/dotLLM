@@ -140,6 +140,15 @@ internal static class TiktokenPreTokenizer
             RegexOptions.Compiled),
     ];
 
+    // ── Tekken with right-aligned digit triples (Mistral 5 Nano / NemoChonk, llama.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3, #2466).
+    // The tekken pattern with \p{N} replaced by \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | \p{N}{1,2}: a digit run splits into groups of three
+    // counted from its END ("1234567" -> "1" "234" "567"), not from its start as \p{N}{1,3} would. Verbatim alternative order of llama-vocab.cpp (bbc3aab).
+    private static readonly Regex[] TekkenNum3Pipeline =
+    [
+        new(@"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            RegexOptions.Compiled),
+    ];
+
     /// <summary>
     /// True when llama.cpp sets <c>ignore_merges</c> for this pre-tokenizer type: a pre-token that is itself a
     /// whole vocabulary entry is emitted as that single token instead of being run through the merge table
@@ -147,7 +156,7 @@ internal static class TiktokenPreTokenizer
     /// (llama.cpp 74e7f446); llama.cpp also sets it for glm4/glm5/inkling2/llama3-family types, which dotLLM
     /// has not yet moved onto this mechanism.
     /// </summary>
-    internal static bool IgnoresMerges(string? preType) => preType is "qwen4";
+    internal static bool IgnoresMerges(string? preType) => preType is "qwen4" or "tekken-num3";
 
     /// <summary>
     /// Returns the ordered pre-tokenization regex pipeline for the given GGUF
@@ -196,6 +205,7 @@ internal static class TiktokenPreTokenizer
         // Inkling 2 (llama.cpp routes "inkling2" to GPT4O with ignore_merges = true and no BOS; #2026).
         "gpt-4o" or "llama4" or "inkling2" => Gpt4oPipeline,
         "tekken" => TekkenPipeline,
+        "tekken-num3" => TekkenNum3Pipeline,
         "glm4" or "glm5" or "chatglm-bpe" => ChatGlm4Pipeline,
         "flint" => FlintPipeline,
         _ => Environment.GetEnvironmentVariable("DOTLLM_ALLOW_UNKNOWN_PRETOKENIZER") == "1"

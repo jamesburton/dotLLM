@@ -112,13 +112,15 @@ public static class ImageInput
     /// <param name="placeholderTokenId">The chat template's image placeholder token.</param>
     /// <param name="contextLength">The model's context length.</param>
     /// <param name="promptTokenCount">The prompt's token count before the placeholders widen.</param>
+    /// <param name="imageStartTokenId">Token written before each image's run (Muse Glimmer), or null.</param>
+    /// <param name="imageEndTokenId">Token written after each image's run, or null.</param>
     internal static DotLLM.Core.Configuration.InferenceOptions WithImages(DotLLM.Core.Configuration.InferenceOptions options,
-        IReadOnlyList<ImageEmbeddings> images, int placeholderTokenId, int contextLength, int promptTokenCount)
+        IReadOnlyList<ImageEmbeddings> images, int placeholderTokenId, int contextLength, int promptTokenCount, int? imageStartTokenId = null, int? imageEndTokenId = null)
     {
         long extra = 0;
-        foreach (var e in images) extra += e.Tokens - 1;
+        foreach (var e in images) extra += e.Tokens - 1 + (imageStartTokenId.HasValue ? 1 : 0) + (imageEndTokenId.HasValue ? 1 : 0);
         int remaining = (int)Math.Clamp(contextLength - promptTokenCount - extra, 1, int.MaxValue);
-        return options with { Images = images, ImagePlaceholderTokenId = placeholderTokenId, MaxTokens = Math.Min(options.MaxTokens, remaining) };
+        return options with { Images = images, ImagePlaceholderTokenId = placeholderTokenId, ImageStartTokenId = imageStartTokenId, ImageEndTokenId = imageEndTokenId, MaxTokens = Math.Min(options.MaxTokens, remaining) };
     }
 
     private static List<ImageEmbeddings> Encode(ServerState state, IReadOnlyList<string> urls, int extraTokenBudget, CancellationToken ct, DotLLM.Core.Lora.ILoraAdapter? adapter)

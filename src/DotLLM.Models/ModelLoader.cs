@@ -98,6 +98,8 @@ public static class ModelLoader
             Architecture.Olala => OlalaTransformerModel.LoadFromGguf(gguf, config, effectiveThreading),
             // Thinking Machines Inkling 2 (#2026): CPU reference forward.
             Architecture.Inkling2 => Inkling2TransformerModel.LoadFromGguf(gguf, config, effectiveThreading),
+            // Mistral 5 Nano (#2466): CPU forward (gated delta product + indexer MQA + latent MoE, hyper-connections).
+            Architecture.NemoChonk => NemoChonkTransformerModel.LoadFromGguf(gguf, config, effectiveThreading),
             _ => TransformerModel.LoadFromGguf(gguf, config, effectiveThreading),
         };
     }
@@ -213,7 +215,7 @@ public static class ModelLoader
             IModel model = config.Architecture switch
             {
                 Architecture.Llama or Architecture.Mistral or Architecture.Phi or Architecture.Qwen
-                    or Architecture.Mixtral or Architecture.QwenMoe or Architecture.GraniteMoe or Architecture.Granite
+                    or Architecture.Mixtral or Architecture.QwenMoe or Architecture.Mellum or Architecture.GraniteMoe or Architecture.Granite
                     or Architecture.DeepSeekV2 or Architecture.DeepSeekV3
                     or Architecture.SmolLM3
                     or Architecture.Gemma3 or Architecture.Gemma4

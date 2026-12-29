@@ -84,6 +84,8 @@ internal static class VkStructureType
     internal const int PhysicalDevicePipelineExecutablePropertiesFeaturesKhr = 1000269000;
     internal const int PipelineInfoKhr = 1000269001;
     internal const int PipelineExecutablePropertiesKhr = 1000269002;
+    internal const int PipelineExecutableInfoKhr = 1000269003;
+    internal const int PipelineExecutableStatisticKhr = 1000269004;
     // VK_KHR_external_semaphore (core 1.1) — VkExportSemaphoreCreateInfo chains
     // off VkSemaphoreCreateInfo.pNext to declare which handle type(s) the
     // semaphore may be exported as. Drives the M3 Vulkan→CUDA async handoff.
@@ -892,6 +894,33 @@ internal unsafe struct VkPipelineExecutablePropertiesKhr
     internal fixed byte name[MaxDescriptionSize];
     internal fixed byte description[MaxDescriptionSize];
     internal uint subgroupSize;
+}
+
+// VkPipelineExecutableInfoKHR — selects one executable of a pipeline for
+// vkGetPipelineExecutableStatisticsKHR (#2480).
+[StructLayout(LayoutKind.Sequential)]
+internal struct VkPipelineExecutableInfoKhr
+{
+    internal int sType;
+    internal nint pNext;
+    internal nint pipeline;       // VkPipeline
+    internal uint executableIndex;
+}
+
+// VkPipelineExecutableStatisticKHR — one driver statistic (e.g. Intel: SIMD width,
+// scratch/spill bytes, instruction count). `value` is a VkPipelineExecutableStatisticValueKHR
+// union (8 bytes) whose interpretation is given by `format` (#2480).
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct VkPipelineExecutableStatisticKhr
+{
+    internal const int MaxDescriptionSize = 256;
+
+    internal int sType;
+    internal nint pNext;
+    internal fixed byte name[MaxDescriptionSize];
+    internal fixed byte description[MaxDescriptionSize];
+    internal int format;          // 0 = bool32, 1 = int64, 2 = uint64, 3 = float64
+    internal ulong value;
 }
 
 // VkCooperativeMatrixPropertiesKHR — one entry per driver-supported tile shape

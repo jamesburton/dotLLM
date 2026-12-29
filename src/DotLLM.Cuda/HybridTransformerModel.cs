@@ -71,7 +71,7 @@ public sealed unsafe class HybridTransformerModel : IModel
     private readonly RoPEType _cpuRopeType;
     private readonly int? _slidingWindowSize;
     // Test-only mutants (#2424): each breaks one Muse semantic on one half; the parity test must see the output leave its band.
-    internal static bool MuseCpuGateOffMutant, MuseGpuGateOffMutant, MuseCpuNopeAsRopeMutant, MuseGpuNopeAsRopeMutant, MuseHeadOrderMutant, MuseCpuGlobalWindowMutant;
+    internal static bool MuseHybridRowBaseMutant, MuseCpuGateOffMutant, MuseGpuGateOffMutant, MuseCpuNopeAsRopeMutant, MuseGpuNopeAsRopeMutant, MuseHeadOrderMutant, MuseCpuGlobalWindowMutant;
     private readonly bool _isMuse;   // #2424: gated attention, sandwich post-norms, embedding norm, NoPE layers, scale-then-softcap head
     private readonly float _cpuQPrescale;
     private int _f16TailLogged;
@@ -488,6 +488,14 @@ public sealed unsafe class HybridTransformerModel : IModel
     /// </summary>
     public static bool TailUsesQ8_0(int headDim) => headDim % QuantFormat.LegacyGroupSize == 0;
 
+    /// <summary>
+    /// Whether the compacting ring can be used for this model (#2428): the CPU half's ring is a Q8_0 <see cref="QuantizedKvCache"/>, which needs
+    /// <see cref="TailUsesQ8_0"/>. A Muse model whose head_dim is not a multiple of 32 keeps full-history rows on both halves (F16 tail) instead of
+    /// handing the quantized attention a half block (which threw on a worker thread and killed the process).
+    /// </summary>
+    internal static bool CanCompactMuseWindows(bool isMuse, bool compactRequested, int headDim)
+        => isMuse && compactRequested && TailUsesQ8_0(headDim);
+
     /// <summary>Test control (#1851): the pre-#1851 FP32 tail KV, to separate the Q8_0 tail's error from the split's.</summary>
     internal HybridKvCache CreateKvCacheWithF32TailForTests(int maxSeqLen)
     {
@@ -502,9 +510,27 @@ public sealed unsafe class HybridTransformerModel : IModel
     /// Creates a <see cref="HybridKvCache"/> for this model: F16 device KV for the GPU layers and Q8_0 host KV for the CPU tail
     /// (#1851; the tail was an FP32 <see cref="SimpleKvCache"/>, 4x the bytes, against rule 1).
     /// </summary>
-    public HybridKvCache CreateKvCache(int maxSeqLen)
+    public HybridKvCache CreateKvCache(int maxSeqLen) => CreateKvCache(maxSeqLen, compactWindows: _isMuse);
+
+    /// <summary>
+    /// <see cref="CreateKvCache(int)"/> with the sliding-window rows of both halves compacted (#2428, <c>docs/KV_CACHE.md</c> "Muse Glimmer ring contract"):
+    /// the GPU head is a <see cref="CudaKvCache"/> and the CPU tail a <see cref="QuantizedKvCache"/> over the matching slice of the model's windowed geometry.
+    /// <paramref name="compactWindows"/> false keeps full-history rows on both halves (the test control).
+    /// </summary>
+    internal HybridKvCache CreateKvCache(int maxSeqLen, bool compactWindows)
     {
         _context.MakeCurrent();
+        if (CanCompactMuseWindows(_isMuse, compactWindows, Config.HeadDim))
+        {
+            var geom = Core.Attention.KvGeometry.FromConfig(Config, compactSlidingWindows: true);
+            var gpuRing = new CudaKvCache(geom.Slice(0, _numGpuLayers), maxSeqLen, _context);
+            try
+            {
+                var tailRing = new QuantizedKvCache(geom.Slice(_numGpuLayers, Config.NumLayers - _numGpuLayers), maxSeqLen, CpuTailKvDType, CpuTailKvDType, windowSize: 0);
+                return new HybridKvCache(gpuRing, tailRing, _numGpuLayers);
+            }
+            catch { gpuRing.Dispose(); throw; }
+        }
         var gpu = new CudaKvCache(_numGpuLayers, Config.NumKvHeads, Config.HeadDim, maxSeqLen);
         try
         {
@@ -751,6 +777,9 @@ public sealed unsafe class HybridTransformerModel : IModel
             if (_isMuse)
                 ProjectGpu(lw.AttnGateQuant, lw.AttnGateQuantType, lw.AttnGateF16, _gpuState.NormOutput, _gpuState.FfnGate,
                     lw.AttnGateOutputDim, lw.AttnGateInputDim, seqLen);
+            // Gate LoRA (#2428): the delta joins the pre-sigmoid gate logits, where the merged-weights model has it (CudaTransformerModel, #2418).
+            if (_isMuse && _currentAdapter is not null)
+                ApplyLoraDeltaDeviceGpu(layer, "attn_gate", _gpuState.NormOutput, _gpuState.FfnGate, seqLen);
 
             if (lw.QBias != 0) _kernels.LaunchBiasAdd(_gpuState.Q, lw.QBias, lw.QOutputDim, seqLen, s);
             if (lw.KBias != 0) _kernels.LaunchBiasAdd(_gpuState.K, lw.KBias, lw.KOutputDim, seqLen, s);
@@ -784,13 +813,14 @@ public sealed unsafe class HybridTransformerModel : IModel
             if (gpuKvCache != null)
             {
                 gpuKvCache.UpdateDevice(_gpuState.K, _gpuState.V, positions, seqLen, layer, s);
-                int seqKv = gpuKvCache.CurrentLength;
+                int rowBase = MuseHybridRowBaseMutant ? 0 : gpuKvCache.BaseOf(layer);   // compact ring (#2428): row 0 holds position rowBase
+                int seqKv = gpuKvCache.CurrentLength - rowBase;
                 // lw.AttnSinksDevice (#365): 0 unless the GGUF carried `attn_sinks.weight`, so this
                 // is bit-identical for every model that has no sinks. See the else branch for why
                 // this class cannot currently reach a sink-bearing model in practice.
                 _kernels.LaunchAttention(_gpuState.Q, gpuKvCache.GetKeysPtr(layer),
                     gpuKvCache.GetValuesPtr(layer), _gpuState.AttnOutput,
-                    seqLen, seqKv, numHeads, numKvHeads, headDim, positions[0], slidingWindow, s,
+                    seqLen, seqKv, numHeads, numKvHeads, headDim, positions[0] - rowBase, slidingWindow, s,
                     lw.AttnSinksDevice);
             }
             else
@@ -1067,6 +1097,8 @@ public sealed unsafe class HybridTransformerModel : IModel
                         var rwGate = rl?.AttnGate ?? default;
                         GemmInterleaved(lw.AttnGateWeight, lw.AttnGateQuantType, normOut, ffnGate, lw.AttnGateOutputDim, lw.AttnGateInputDim, seqLen,
                             IsCompatiblePreQuant(lw.QQuantType, lw.AttnGateQuantType) ? preQuantNorm : null, in rwGate);
+                        if (_currentAdapter is not null)   // gate LoRA on the pre-sigmoid logits (#2428)
+                            ApplyLoraDeltaCpu(layer, "attn_gate", normOut, ffnGate, seqLen, lw.AttnGateInputDim, lw.AttnGateOutputDim);
                         TensorPrimitives.Sigmoid(new ReadOnlySpan<float>(ffnGate, seqLen * lw.AttnGateOutputDim),
                                                  new Span<float>(ffnGate, seqLen * lw.AttnGateOutputDim));
                     }

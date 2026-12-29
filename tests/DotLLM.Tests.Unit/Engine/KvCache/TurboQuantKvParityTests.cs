@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -41,7 +42,7 @@ public sealed unsafe class TurboQuantKvParityTests
     [SkippableFact]
     public void TurboQuantKv_NextTokenParity_VsFullPrecision()
     {
-        string? modelPath = Environment.GetEnvironmentVariable("DOTLLM_TURBOQUANT_PARITY_GGUF");
+        string? modelPath = TestModelSizeCap.EnvPath("DOTLLM_TURBOQUANT_PARITY_GGUF");
         Skip.If(string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath),
             "Set DOTLLM_TURBOQUANT_PARITY_GGUF to a GGUF path to run the TurboQuant model-level parity benchmark.");
 

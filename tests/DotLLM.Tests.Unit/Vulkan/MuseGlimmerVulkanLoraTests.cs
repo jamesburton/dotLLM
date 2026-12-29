@@ -17,7 +17,7 @@ namespace DotLLM.Tests.Unit.Vulkan;
 /// Prefill (cacheless) and cached one-token decode are both covered.
 /// </summary>
 [Trait("Category", "GPU")]
-public sealed class MuseGlimmerVulkanLoraTests : IDisposable
+public sealed partial class MuseGlimmerVulkanLoraTests : IDisposable
 {
     private const double Tol = 1e-2, Separation = 2.0;   // Strix Vulkan measured: match 0 .. 1.3e-3 (F32 factors), drop-adapter 5.65 .. 9.78, wrong-layer 6.1 .. 9.5
     private static readonly int[] AllLayers = [0, 1, 2, 3];

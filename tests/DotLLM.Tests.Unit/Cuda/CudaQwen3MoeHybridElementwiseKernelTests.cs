@@ -718,6 +718,90 @@ public class CudaQwen3MoeHybridElementwiseKernelTests
         }
     }
 
+    // ── #2353: the one-launch Q/Gate split replaces the per-head cuMemcpyDtoDAsync pair ──
+
+    /// <summary>
+    /// Runs the pre-#2353 host loop (two <c>cuMemcpyDtoDAsync</c> per head per token) and the gather kernel on the same
+    /// input and requires identical bytes (head count != head dim, several tokens); then launches the kernel with a wrong
+    /// head dim (wrong stride) and with the source shifted one element (wrong offset) and requires each to differ, so the
+    /// equality is shown able to fail.
+    /// </summary>
+    [SkippableFact]
+    public void DeinterleaveQGateF32_MatchesPerHeadCopyLoop_AndWrongStrideOrOffsetDiffers()
+    {
+        Skip.IfNot(IsCudaDriverPresent(), "No CUDA GPU available");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir == null, "PTX files not found");
+
+        using var ctx = CudaContext.Create(0);
+        using var stream = CudaStream.Create();
+        using var kernels = new CudaKernels(ptxDir!);
+        Skip.IfNot(kernels.HasDeinterleaveF32, "deinterleave kernels not loaded (PTX may be stale)");
+
+        const int seqLen = 7, numHeads = 16, headDim = 64;   // qwen35moe-like: several heads, headDim != numHeads
+        int qElems = numHeads * headDim;
+        var rng = new Random(2353);
+        float[] src = new float[seqLen * 2 * qElems];
+        for (int i = 0; i < src.Length; i++) src[i] = (float)rng.NextDouble() + i * 1e-3f;
+
+        long srcBytes = (long)src.Length * sizeof(float), outBytes = (long)seqLen * qElems * sizeof(float);
+        nint dSrc = 0;
+        nint[] dst = new nint[6];   // loop q,gate | kernel q,gate | mutant q,gate (reused)
+        try
+        {
+            CudaDriverApi.cuMemAlloc_v2(out dSrc, (nuint)srcBytes).ThrowOnError();
+            for (int i = 0; i < 6; i++) CudaDriverApi.cuMemAlloc_v2(out dst[i], (nuint)(outBytes + 4096)).ThrowOnError();
+            unsafe { fixed (float* p = src) CudaDriverApi.cuMemcpyHtoD_v2(dSrc, (nint)p, (nuint)srcBytes).ThrowOnError(); }
+
+            long perTokenQg = (long)2 * qElems * sizeof(float), perTokenQ = (long)qElems * sizeof(float), perHead = (long)headDim * sizeof(float);
+            for (int t = 0; t < seqLen; t++)
+                for (int h = 0; h < numHeads; h++)
+                {
+                    nint qgHead = dSrc + (nint)(t * perTokenQg + h * 2 * perHead);
+                    nint o = (nint)(t * perTokenQ + h * perHead);
+                    CudaDriverApi.cuMemcpyDtoDAsync_v2(dst[0] + o, qgHead, (nuint)perHead, stream.Handle).ThrowOnError();
+                    CudaDriverApi.cuMemcpyDtoDAsync_v2(dst[1] + o, qgHead + (nint)perHead, (nuint)perHead, stream.Handle).ThrowOnError();
+                }
+            kernels.LaunchDeinterleaveQGateF32(dSrc, dst[2], dst[3], numHeads, headDim, seqLen, stream.Handle);
+            stream.Synchronize();
+
+            byte[][] Read(int first)
+            {
+                var r = new byte[2][];
+                for (int j = 0; j < 2; j++)
+                {
+                    r[j] = new byte[outBytes];
+                    unsafe { fixed (byte* p = r[j]) CudaDriverApi.cuMemcpyDtoH_v2((nint)p, dst[first + j], (nuint)outBytes).ThrowOnError(); }
+                }
+                return r;
+            }
+
+            var loop = Read(0);
+            var gather = Read(2);
+            Assert.Equal(loop[0], gather[0]);
+            Assert.Equal(loop[1], gather[1]);
+
+            // Mutant 1: wrong stride (head dim halved with the head count doubled: same element count, different split).
+            kernels.LaunchDeinterleaveQGateF32(dSrc, dst[4], dst[5], numHeads * 2, headDim / 2, seqLen, stream.Handle);
+            stream.Synchronize();
+            var wrongStride = Read(4);
+            Assert.False(loop[0].AsSpan().SequenceEqual(wrongStride[0]) && loop[1].AsSpan().SequenceEqual(wrongStride[1]), "a wrong head stride must change the split");
+
+            // Mutant 2: wrong offset (source shifted one element; one token fewer so it stays in bounds).
+            kernels.LaunchDeinterleaveQGateF32(dSrc + sizeof(float), dst[4], dst[5], numHeads, headDim, seqLen - 1, stream.Handle);
+            stream.Synchronize();
+            var wrongOffset = Read(4);
+            int n = (seqLen - 1) * qElems * sizeof(float);
+            Assert.False(loop[0].AsSpan(0, n).SequenceEqual(wrongOffset[0].AsSpan(0, n)), "a one-element source offset must change Q");
+            Assert.False(loop[1].AsSpan(0, n).SequenceEqual(wrongOffset[1].AsSpan(0, n)), "a one-element source offset must change Gate");
+        }
+        finally
+        {
+            if (dSrc != 0) CudaDriverApi.cuMemFree_v2(dSrc);
+            foreach (var d in dst) if (d != 0) CudaDriverApi.cuMemFree_v2(d);
+        }
+    }
+
     // ── Test 7: gdn_deinterleave_l2norm_decode_f32 (fused, issue #170) ──────
 
     [SkippableTheory]

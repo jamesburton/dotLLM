@@ -617,6 +617,14 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
                 model._gemmMaxM = gemmMaxM;
                 if (offloadExperts) model.InitializeMoeOffload(cpuLayers, moeOptions);
             }
+            // #1107 rule 2: prefill GEMMs over Q8_0/Q5_0/... dense projections expand ONE projection at a time into this F16
+            // scratch (a bounded, load-time-admitted allocation: cuMemAlloc above throws if it does not fit, never spills).
+            // Say so, with the byte cost, instead of leaving it implicit (#2432).
+            Console.Error.WriteLine(
+                $"[dotLLM.Cuda] nemotron_h prefill expands one dense projection at a time to F16: weight scratch " +
+                $"{maxTileFloats * sizeof(ushort) >> 20} MiB" +
+                (hasMoe ? $" + activation scratch {(long)moeBlock * (gemmMaxK + gemmMaxM) * sizeof(ushort) >> 20} MiB (admitted at load)" : "") +
+                " (known expansion, #495/#1107).");
             return model;
         }
         catch
