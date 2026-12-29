@@ -142,15 +142,15 @@ public sealed partial class VulkanNemotronHTransformerModel
     internal static bool IsVulkanLoraSiteName(string proj) => NemotronHLora.Classify(proj) != NemotronHLora.SiteKind.None;
 
     /// <summary>This host's uploader contract (#2215): routed experts packed per (layer, projection), every other admitted site staged.</summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanNemotronHTransformerModel), PackExperts: true, ModelSiteDora: true);
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanNemotronHTransformerModel), PackExperts: true, ModelSiteDora: true, LayerSiteDora: true);
 
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(VulkanNemotronHTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333: a DoRA magnitude on a model site is refused by site name
-        LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanNemotronHTransformerModel), VulkanModelSiteSupport.BothDora);   // #2171: first, so even an unbuilt host refuses DoRA by name
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        NemotronHLora.Validate(adapter, nameof(VulkanNemotronHTransformerModel), Config.NumLayers, LoraSiteShape, VulkanModelSiteSupport.BothDora, Config.VocabSize, Config.HiddenSize);
+        NemotronHLora.Validate(adapter, nameof(VulkanNemotronHTransformerModel), Config.NumLayers, LoraSiteShape, VulkanModelSiteSupport.BothDora, Config.VocabSize, Config.HiddenSize, appliesDora: true);
+        EnsureDora(adapter);   // #2375: g once per (adapter, scale), from the host-resident base weights read in place; refuses by name what cannot be applied
         _loraValidated = adapter;
     }
 
@@ -198,8 +198,9 @@ public sealed partial class VulkanNemotronHTransformerModel
         long before = _loraCache.Epoch;   // an eviction + upload keeps Count but frees buffers: compare the epoch
         var vk = _loraCache.GetOrAdd(adapter, FactorFormatOverride ?? (_loraDefaultFormat ??= VulkanLoraAdapter.FormatFromEnvironment()), LoraSiteContract);
         LoraKernel(vk.Format);
+        bool doraAdded = PrepareLayerDora(vk);   // #2375: F16 g buffers of the layer sites, owned by the staged adapter
         long needed = (long)maxRows * Math.Max(vk.Rank, vk.MaxLayerSiteRank) * LoraTmpElemBytes(vk.Format);   // a site's own rank can exceed the adapter default (#2172)
-        bool changed = _loraCache.Epoch != before;
+        bool changed = _loraCache.Epoch != before || doraAdded;
         if (_loraTmp is null || _loraTmpBytes < needed)
         {
             // Admitted and allocated before the old tmp is released: a refusal or a failed allocation leaves the old (smaller, still valid) tmp in place.
@@ -248,6 +249,7 @@ public sealed partial class VulkanNemotronHTransformerModel
         LoraKernel(lora.Format, _loraSiteShard.GetValueOrDefault((key, proj))).Record(cmdBuf, x, w.B, w.A, y, _loraTmp!, seqLen: seqLen, inputDim: inputDim, outputDim: outputDim, rank: w.Rank);
         KernelSupport.ComputeToComputeBarrier(cmdBuf);
         LoraSiteDispatches++;
+        RecordDoraEpilogue(cmdBuf, lora, key, proj, y, seqLen, outputDim);   // DoRA (#2375): y = g (.) (base + delta)
     }
 
     /// <summary>Records the delta of every adapted routed expert of (<paramref name="layer"/>, <paramref name="kind"/>) into the expanded rows <paramref name="y"/>: one packed dispatch, the shader picks each row's expert.</summary>
@@ -268,6 +270,7 @@ public sealed partial class VulkanNemotronHTransformerModel
             KernelSupport.ComputeToComputeBarrier(cmdBuf);
             LoraExpertDispatches++;
         }
+        RecordDoraExpertEpilogue(cmdBuf, lora, key, kind, y, rows, outputDim);   // DoRA (#2375): one scale per (expert, output) after the packed delta
     }
 
     /// <summary>LoRA-aware forward (#2143): the adapter is admitted whole before any device work.</summary>
