@@ -81,7 +81,7 @@ public sealed unsafe class VulkanNemotronHDoraTests : IDisposable
             new ReadOnlySpan<float>((void*)w.BHandle, rank * i).CopyTo(new Span<float>((void*)b, rank * i));
             float s = ((ILoraAdapter)src).ScaleFor(in w);
             var site = NemotronHDoraBase.Resolve(fx.Layers, Fx.Hidden, layer, proj)!.Value;
-            var row = new float[i]; var rng = new Random(seed * 1000 + layer * 31 + proj.Length);
+            var row = new float[i]; var rng = new Random(seed * 1000 + layer * 31 + StableHash(proj));   // per-SITE magnitudes: the experts of a bank must differ, or a wrong-expert lookup is invisible
             var m = new float[o];
             for (int r = 0; r < o; r++)
             {
@@ -101,6 +101,8 @@ public sealed unsafe class VulkanNemotronHDoraTests : IDisposable
         return ad;
     }
 
+    private static int StableHash(string s) { int h = 17; foreach (char c in s) h = h * 31 + c; return h & 0xFFFFF; }
+
     private const string Nvfp4 = nameof(Fx.SsmStorage.Nvfp4Scaled);
 
     /// <summary>Every site group on the scale-1 F32 SSM fixture, plus the two SSM projections on the NVFP4 fixture whose per-tensor scale K is 0.5 / 2 (the only K != 1 storage the Vulkan loader accepts).</summary>
@@ -108,8 +110,8 @@ public sealed unsafe class VulkanNemotronHDoraTests : IDisposable
         => Fx.CrossCheckGroups().Select(g => new object[] { Storage, g })
             .Concat(new[] { "in_proj", "out_proj" }.Select(g => new object[] { Nvfp4, g }));
 
-    /// <summary>Clean-run bound on |Vulkan effect - CPU effect|: twice the base Vulkan-vs-CPU floor plus a small absolute and a CPU-effect-relative term (measured clean error in the PR; the mutants must clear it).</summary>
-    private static float Tolerance(float floor, float cEffect) => 2f * floor + 0.005f + 0.01f * cEffect;
+    /// <summary>Clean-run bound on |Vulkan effect - CPU effect|: three times the base Vulkan-vs-CPU floor plus a small absolute and a CPU-effect-relative (0.08%) term (the clean runs measured 0.0003..0.0039, 3x or more inside it) (measured clean error in the PR; the mutants must clear it).</summary>
+    private static float Tolerance(float floor, float cEffect) => 3f * floor + 0.002f + 0.0008f * cEffect;
 
     [SkippableTheory]
     [MemberData(nameof(Cases))]
