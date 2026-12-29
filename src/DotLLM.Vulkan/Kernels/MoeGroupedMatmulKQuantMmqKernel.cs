@@ -3,7 +3,7 @@ using DotLLM.Vulkan.Interop;
 namespace DotLLM.Vulkan.Kernels;
 
 /// <summary>
-/// Grouped MoE expert projection over packed Q4_K / Q5_K / IQ4_XS expert banks using dp4a integer dot products on Q8_1-quantized
+/// Grouped MoE expert projection over packed Q4_K / Q5_K / Q6_K / IQ4_XS expert banks using dp4a integer dot products on Q8_1-quantized
 /// activations (issue #986). Two tile variants: 64×64 (best when avg rows/expert ≥ ~48, i.e. seqLen &gt; 1024) and 64×32
 /// (better at moderate prompt lengths where most experts get &lt; 32 routed rows). When both SPIR-V variants are present,
 /// <see cref="SelectRowTile"/> picks at dispatch time based on sequence length.
@@ -71,7 +71,7 @@ public sealed class MoeGroupedMatmulKQuantMmqKernel : IDisposable
         _quant = quant;
     }
 
-    private static string SpvName(MoeGroupedKQuant q, int tileN) => (q, tileN) switch
+    internal static string SpvName(MoeGroupedKQuant q, int tileN) => (q, tileN) switch
     {
         (MoeGroupedKQuant.Q4_K, 16) => "moe_grouped_matmul_q4_k_mmq_n16.spv",
         (MoeGroupedKQuant.Q5_K, 16) => "moe_grouped_matmul_q5_k_mmq_n16.spv",
@@ -81,14 +81,17 @@ public sealed class MoeGroupedMatmulKQuantMmqKernel : IDisposable
         (MoeGroupedKQuant.Q5_K, _)  => "moe_grouped_matmul_q5_k_mmq.spv",
         (MoeGroupedKQuant.Iq4Xs, 32) => "moe_grouped_matmul_iq4_xs_mmq_n32.spv",
         (MoeGroupedKQuant.Iq4Xs, _)  => "moe_grouped_matmul_iq4_xs_mmq.spv",
-        _ => throw new ArgumentOutOfRangeException(nameof(q), q, "Only Q4_K, Q5_K and IQ4_XS have MMQ grouped kernels."),
+        // #2467: Q6_K (byte-addressed rows: 210-byte blocks make rowBytes / 4 truncate when K / 256 is odd). 32-row tile only.
+        (MoeGroupedKQuant.Q6_K, 32)  => "moe_grouped_matmul_q6_k_mmq_n32.spv",
+        (MoeGroupedKQuant.Q6_K, _)   => "moe_grouped_matmul_q6_k_mmq.spv",
+        _ => throw new ArgumentOutOfRangeException(nameof(q), q, "Only Q4_K, Q5_K, Q6_K and IQ4_XS have MMQ grouped kernels."),
     };
 
-    private static int BlockBytesOf(MoeGroupedKQuant q) => q switch { MoeGroupedKQuant.Q4_K => 144, MoeGroupedKQuant.Q5_K => 176, MoeGroupedKQuant.Iq4Xs => 136, _ => throw new ArgumentOutOfRangeException(nameof(q)) };
+    private static int BlockBytesOf(MoeGroupedKQuant q) => q switch { MoeGroupedKQuant.Q4_K => 144, MoeGroupedKQuant.Q5_K => 176, MoeGroupedKQuant.Iq4Xs => 136, MoeGroupedKQuant.Q6_K => 210, _ => throw new ArgumentOutOfRangeException(nameof(q)) };
 
     private static Variant? TryCreateVariant(VulkanDevice device, string spvDir, MoeGroupedKQuant q, int tileN)
     {
-        string path = Path.Combine(spvDir, SpvName(q, tileN));
+        string path = Path.Combine(spvDir, GroupedMmqL128Policy.Select(device, spvDir, q, tileN, SpvName(q, tileN)));   // #2486: Intel l128 form
         if (!File.Exists(path)) return null;
         var module = VulkanModule.LoadFromFile(device, path);
         ComputePipeline pipeline;
@@ -148,9 +151,22 @@ public sealed class MoeGroupedMatmulKQuantMmqKernel : IDisposable
     /// <summary>Loads the 16-row twin (#2239 prefill-B) when its SPIR-V exists; returns whether it is available.</summary>
     public bool EnsureSixteenRow(string spvDir)
     {
-        if (_v16 is null && _quant is MoeGroupedKQuant.Q4_K or MoeGroupedKQuant.Q5_K) _v16 = TryCreateVariant(_device, spvDir, _quant, 16);
+        // #2486: Q6_K has a 16-row twin only in the l128 form (the policy decides; the shipped Q6_K kernel is 32-row only).
+        if (_v16 is null && WantsSixteenRow(_quant, Environment.GetEnvironmentVariable(GroupedMmqL128Policy.EnvVar), _device.VendorId, spvDir))
+            _v16 = TryCreateVariant(_device, spvDir, _quant, 16);
         return _v16 is not null;
     }
+
+    /// <summary>
+    /// Device-free seam (tests): whether <see cref="EnsureSixteenRow"/> tries a 16-row twin for <paramref name="quant"/>. Q4_K / Q5_K always
+    /// have one; Q6_K only when the l128 form is selected (the shipped Q6_K kernel is 32-row only).
+    /// </summary>
+    internal static bool WantsSixteenRow(MoeGroupedKQuant quant, string? env, uint vendorId, string spvDir)
+        => quant is MoeGroupedKQuant.Q4_K or MoeGroupedKQuant.Q5_K || GroupedMmqL128Policy.SelectsL128(env, vendorId, spvDir, quant, 16);
+
+    /// <summary>Device-free seam (tests): the SPIR-V file name a tile variant loads for this env value and vendor id.</summary>
+    internal static string VariantFileName(MoeGroupedKQuant quant, int tileN, string? env, uint vendorId, string spvDir)
+        => GroupedMmqL128Policy.Choose(env, vendorId, spvDir, quant, tileN, SpvName(quant, tileN));
 
     /// <summary>Weight-row tiles: <c>ceil(m / 64)</c>.</summary>
     public int MTiles(int m) => (m + TileM - 1) / TileM;

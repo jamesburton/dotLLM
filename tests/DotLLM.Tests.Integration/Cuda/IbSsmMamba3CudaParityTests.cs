@@ -47,7 +47,7 @@ public sealed class IbSsmMamba3CudaParityTests
 
     private static string? ResolveCheckpointPath()
     {
-        string? env = Environment.GetEnvironmentVariable(CheckpointPathEnvVar);
+        string? env = TestModelSizeCap.EnvPath(CheckpointPathEnvVar);
         if (!string.IsNullOrWhiteSpace(env))
         {
             if (File.Exists(env)) return env;

@@ -20,10 +20,10 @@ public sealed class DeterministicModeTests : IDisposable
 
     // Two latency profiles of the SAME model: drafts are always right in both, only the simulated cost differs. A gate that follows the clock behaves
     // differently on them (MTP wins on the cheap one, loses on the costly one).
-    private static MtpSpeculativeDecoderTests.MockMtpModel NewModel(bool costly)
+    private static MtpSpeculativeDecoderTests.MockMtpModel NewModel(bool costly, long modelBytes = 8L << 30)
         => new(Next, Next, supportsMtp: true)
         {
-            ComputeMemoryBytes = 8L << 30,   // a "big" model: the gate's prior tries MTP first
+            ComputeMemoryBytes = modelBytes,   // default a "big" model: the gate's prior tries MTP first
             OnTrunkForward = rows => Spin(rows == 1 ? 2 : (costly ? 6 + 6 * rows : 1 + rows / 4)),
             OnDraftStep = () => Spin(costly ? 3 : 1),
         };
@@ -41,15 +41,71 @@ public sealed class DeterministicModeTests : IDisposable
 
     public void Dispose() => _clock.Dispose();
 
-    private static (string Text, int Drafts, int Steps, bool HadGate) Run(bool costly)
+    private static (string Text, int Drafts, int Steps, bool HadGate) Run(bool costly, bool sampled = false, long modelBytes = 8L << 30, int maxTokens = 64)
     {
-        using var model = NewModel(costly);
+        using var model = NewModel(costly, modelBytes);
         var gen = new TextGenerator(model, new Tok(), mtpEnabled: true, mtpAdaptive: true, speculativeCandidates: 3);
         gen.MtpGate?.RecordSegment(usedMtp: false, decodeTokens: 40, decodeMs: 40 * 2.0);   // a plain reference of 2 ms / token, as the gate tests seed it
-        var resp = gen.Generate("p", new InferenceOptions { MaxTokens = 64, Temperature = 0f });
+        gen.MtpGateSampled?.RecordSegment(usedMtp: false, decodeTokens: 40, decodeMs: 40 * 2.0);
+        // Sampled: stochastic pipeline, but top_k=1 keeps the result deterministic, so only the gate can make the two profiles differ.
+        var opts = sampled ? new InferenceOptions { MaxTokens = maxTokens, Temperature = 0.8f, TopK = 1, Seed = 7 } : new InferenceOptions { MaxTokens = maxTokens, Temperature = 0f };
+        var resp = gen.Generate("p", opts);
         return (resp.Text, resp.Timings.SpeculativeDraftTokens, resp.Timings.SpeculativeSteps, gen.MtpGate is not null);
     }
 
+    // #2479: with DOTLLM_DETERMINISTIC unset, greedy requests take the timing-free decision and sampled requests keep the adaptive gate.
+
+    [Fact]
+    public void Unset_Greedy_IsPinned_SoTheTwoProfilesTakeTheSameRounds()
+    {
+        using var _ = DeterministicMode.Override(null);
+        var cheap = Run(costly: false);
+        var costly = Run(costly: true);
+        Assert.True(cheap.HadGate && costly.HadGate, "premise: the gate exists (sampled requests still use it)");
+        Assert.True(cheap.Drafts > 0, "a big model with a long budget speculates at the fixed draft length");
+        Assert.Equal((cheap.Drafts, cheap.Steps), (costly.Drafts, costly.Steps));
+        Assert.Equal(cheap.Text, costly.Text);
+    }
+
+    [Theory]
+    [InlineData(4L << 30, 64)]   // below the 6 GiB size prior: small models lose with MTP (Tev1-4B 0.5x)
+    [InlineData(8L << 30, 8)]    // under MinMaxTokens: too short to amortise the absorb
+    public void Unset_Greedy_KeepsTheTimingFreeGuards_AndRunsPlain(long modelBytes, int maxTokens)
+    {
+        using var _ = DeterministicMode.Override(null);
+        Assert.Equal(0, Run(costly: false, modelBytes: modelBytes, maxTokens: maxTokens).Drafts);
+        Assert.Equal(0, Run(costly: true, modelBytes: modelBytes, maxTokens: maxTokens).Drafts);
+    }
+
+    [Fact]
+    public void Unset_Sampled_KeepsTheAdaptiveGate_SoTheTwoProfilesDiffer()
+    {
+        using var _ = DeterministicMode.Override(null);
+        var cheap = Run(costly: false, sampled: true);
+        var costly = Run(costly: true, sampled: true);
+        Assert.NotEqual((cheap.Drafts, cheap.Steps), (costly.Drafts, costly.Steps));
+    }
+
+    [Fact]
+    public void Explicit1_PinsSampledRequestsToo()
+    {
+        using var _ = DeterministicMode.Override(true);
+        var cheap = Run(costly: false, sampled: true);
+        var costly = Run(costly: true, sampled: true);
+        Assert.False(cheap.HadGate);
+        Assert.True(cheap.Drafts > 0, "premise: the request must speculate");
+        Assert.Equal((cheap.Drafts, cheap.Steps), (costly.Drafts, costly.Steps));
+    }
+
+    [Fact]
+    public void Explicit1_Greedy_IgnoresTheSizePrior_LiteralFixedK()
+    {
+        // =1 keeps its meaning from #2369: no gate at all, MTP whenever enabled, even on a model the timing-free decision would run plain.
+        using var _ = DeterministicMode.Override(true);
+        Assert.True(Run(costly: false, modelBytes: 4L << 30).Drafts > 0);
+    }
+
+    // Explicit 0 (#2479): greedy requests get the adaptive gate back.
     [Fact]
     public void WithoutDeterministicMode_TheGateFollowsTheClock_SoTheTwoProfilesDifferInTheirRounds()
     {
@@ -97,6 +153,24 @@ public sealed class DeterministicModeTests : IDisposable
     [InlineData("", false)]
     [InlineData(null, false)]
     public void EnvValue_Parses(string? value, bool expected) => Assert.Equal(expected, DeterministicMode.IsOn(value));
+
+    [Theory]
+    [InlineData("1", true)]
+    [InlineData("TRUE", true)]
+    [InlineData("0", false)]
+    [InlineData("false", false)]
+    [InlineData("", null)]
+    [InlineData(null, null)]
+    [InlineData("yes", null)]
+    public void EnvValue_ParsesTriState(string? value, bool? expected) => Assert.Equal(expected, DeterministicMode.Parse(value));
+
+    [Fact]
+    public void PinsGreedy_UnlessExplicitlyOff()
+    {
+        using (DeterministicMode.Override(null)) Assert.True(DeterministicMode.PinsGreedyMtpGate);
+        using (DeterministicMode.Override(true)) Assert.True(DeterministicMode.PinsGreedyMtpGate);
+        using (DeterministicMode.Override(false)) Assert.False(DeterministicMode.PinsGreedyMtpGate);
+    }
 
     private sealed class Tok : ITokenizer
     {

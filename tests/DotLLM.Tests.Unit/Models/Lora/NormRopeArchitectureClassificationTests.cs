@@ -43,6 +43,7 @@ public sealed class NormRopeArchitectureClassificationTests
         [Architecture.Flint] = (QkLayout.NotPermuted, "flint.py FlintModel(Qwen2MoeModel), no permute; NeoX"),
         [Architecture.Ricursive] = (QkLayout.NotPermuted, "ricursive.py RicursiveModel(TextModel); GgufModelConfigExtractor.Ricursive sets NeoX"),
         [Architecture.Olala] = (QkLayout.NotPermuted, "no RoPE (docs/OLALA.md: rope_theta = 0)"),
+        [Architecture.NemoChonk] = (QkLayout.NotPermuted, "no RoPE: llama.cpp nemochonk.cpp applies none (rope.freq_base is metadata only), #2466"),
         [Architecture.Inkling2] = (QkLayout.NotPermuted, "no RoPE (BuildInkling2Config refuses rope.dimension_count != 0)"),
     };
 

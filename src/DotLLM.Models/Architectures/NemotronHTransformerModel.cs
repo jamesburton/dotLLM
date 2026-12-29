@@ -783,7 +783,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
              _outputOutputDim, _outputInputDim, headRows, preQuantizedInput: null);
         // LM-head LoRA (#2334): the final-normed rows the head projected, added to the raw logits.
         if (_lora is not null)
-            ModelSiteLora.ApplyHead(_lora, hidden + (long)firstRow * hiddenSize, logitsDest, headRows, hiddenSize, Config.VocabSize, _threadPool);
+            ModelSiteLora.ApplyHead(_lora, hidden + (long)firstRow * hiddenSize, logitsDest, headRows, hiddenSize, Config.VocabSize, _threadPool, Dora.Get(_lora, LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite));
     }
 
     /// <summary>
@@ -1504,7 +1504,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
             }
         }
         // Embedding LoRA (#2334): a column gather of the down factor per token (this host has no embedding scale).
-        if (_lora is not null) ModelSiteLora.AddEmbeddingRows(_lora, tokenIds, hidden, hiddenSize);
+        if (_lora is not null) ModelSiteLora.AddEmbeddingRows(_lora, tokenIds, hidden, hiddenSize, Dora.Get(_lora, LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite));
     }
 
     /// <summary>
@@ -1648,6 +1648,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
             _threadPool?.Dispose();
         _dflash?.Dispose();
         _dflash = null;
+        _doraCache?.Dispose();
         _state.Dispose();
         _ssmCache.Dispose();
         GC.SuppressFinalize(this);

@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using DotLLM.Models.Gguf;
@@ -45,7 +46,7 @@ public sealed class VulkanQwen4ExpRealQsaTests
     [SkippableFact]
     public void LoadAndOneForward()
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_QWEN4EXP_REAL_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_QWEN4EXP_REAL_GGUF");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), "DOTLLM_QWEN4EXP_REAL_GGUF not set");
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         var sw = Stopwatch.StartNew();
@@ -81,7 +82,7 @@ public sealed class VulkanQwen4ExpRealQsaTests
     [SkippableFact]
     public void KvStorageAb_KlThroughputAndMemoryAtDepth()
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_QWEN4EXP_REAL_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_QWEN4EXP_REAL_GGUF");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), "DOTLLM_QWEN4EXP_REAL_GGUF not set");
         string? textPath = Environment.GetEnvironmentVariable("DOTLLM_REAL_KV_AB_TEXT");
         Skip.If(string.IsNullOrEmpty(textPath) || !File.Exists(textPath), "DOTLLM_REAL_KV_AB_TEXT not set");
@@ -176,7 +177,7 @@ public sealed class VulkanQwen4ExpRealQsaTests
     [SkippableFact]
     public void KvStorageDecodeAb_InterleavedArms()
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_QWEN4EXP_REAL_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_QWEN4EXP_REAL_GGUF");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), "DOTLLM_QWEN4EXP_REAL_GGUF not set");
         string? textPath = Environment.GetEnvironmentVariable("DOTLLM_REAL_KV_AB_TEXT");
         Skip.If(string.IsNullOrEmpty(textPath) || !File.Exists(textPath), "DOTLLM_REAL_KV_AB_TEXT not set");
@@ -261,7 +262,7 @@ public sealed class VulkanQwen4ExpRealQsaTests
     [SkippableFact]
     public void NeedlesThroughputAndMemory()
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_QWEN4EXP_REAL_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_QWEN4EXP_REAL_GGUF");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), "DOTLLM_QWEN4EXP_REAL_GGUF not set");
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         string? needleDir = Environment.GetEnvironmentVariable("DOTLLM_QWEN4EXP_NEEDLE_DIR");

@@ -1317,7 +1317,7 @@ public sealed class RealHfSafetensorsEndToEndTests
 
     private static string? ResolveCheckpointRoot(string envVar, string conventional)
     {
-        string? env = Environment.GetEnvironmentVariable(envVar);
+        string? env = TestModelSizeCap.EnvPath(envVar);
         if (!string.IsNullOrWhiteSpace(env))
         {
             if (ContainsSafetensorsCheckpoint(env)) return env;

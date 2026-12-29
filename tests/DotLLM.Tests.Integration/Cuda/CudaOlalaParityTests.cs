@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Text.Json;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
@@ -56,7 +57,7 @@ internal static class OlalaOracleData
 
     public static string? Gguf(string envVar, string file)
     {
-        string? env = Environment.GetEnvironmentVariable(envVar);
+        string? env = TestModelSizeCap.EnvPath(envVar);
         if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
         string hub = Environment.GetEnvironmentVariable("HF_HUB_CACHE")
             ?? Path.Combine(Environment.GetEnvironmentVariable("HF_HOME") is { Length: > 0 } h ? h : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache", "huggingface"), "hub");
@@ -65,7 +66,7 @@ internal static class OlalaOracleData
         foreach (var d in Directory.GetDirectories(snaps))
         {
             string p = Path.Combine(d, file);
-            if (File.Exists(p)) return p;
+            if (File.Exists(p)) return TestModelSizeCap.Gate(p);
         }
         return null;
     }

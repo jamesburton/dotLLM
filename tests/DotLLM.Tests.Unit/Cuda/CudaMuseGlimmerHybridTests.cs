@@ -44,6 +44,7 @@ public sealed class CudaMuseGlimmerHybridTests : IDisposable
         HybridTransformerModel.MuseGpuNopeAsRopeMutant = false;
         HybridTransformerModel.MuseHeadOrderMutant = false;
         HybridTransformerModel.MuseCpuGlobalWindowMutant = false;
+        HybridTransformerModel.MuseHybridRowBaseMutant = false;
     }
 
     private static bool CudaPresent() { try { return CudaDevice.IsAvailable(); } catch { return false; } }
@@ -135,5 +136,177 @@ public sealed class CudaMuseGlimmerHybridTests : IDisposable
             Assert.True(d > Separation, $"mutant is not observable: {d:E3}");
         }
         finally { Reset(); }
+    }
+
+    // ── Ring KV on both halves (#2428) ──────────────────────────────────────────────────────────────────────────────────────────────
+    // The same split model over a compact cache (GPU head: CudaKvCache ring; CPU tail: QuantizedKvCache ring) and a full-history cache. Window 4 makes
+    // each windowed layer hold 2*(4-1+64) = 134 rows, so 420 positions wrap it. Both caches run the same kernels; only which rows exist differs.
+
+    private const double RingBand = 2e-3;
+    private const double RingSeparation = 1e-1;
+
+    private static int[] Tokens(int n)
+    {
+        var t = new int[n]; uint x = 0x2545F491;
+        for (int i = 0; i < n; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; t[i] = 1 + (int)(x % 95); }
+        return t;
+    }
+
+    private sealed class RingRig : IDisposable
+    {
+        public readonly HybridTransformerModel Model; private readonly GgufFile _gguf;
+        public readonly HybridKvCache Compact, Full;
+        public Action? ArmCompact, DisarmCompact;
+        public RingRig(Func<MuseGlimmerGgufTests.W, int, (IModel, Func<int, IKvCache>, GgufFile)> load, MuseGlimmerGgufTests.W wts, int gpuLayers, int maxLen)
+        {
+            var (m, _, g) = load(wts, gpuLayers);
+            Model = (HybridTransformerModel)m; _gguf = g;
+            Compact = Model.CreateKvCache(maxLen, compactWindows: true);
+            Full = Model.CreateKvCache(maxLen, compactWindows: false);
+        }
+        public void Dispose() { Compact.Dispose(); Full.Dispose(); Model.Dispose(); _gguf.Dispose(); }
+
+        public double Step(int[] all, int from, int count)
+        {
+            var toks = all.AsSpan(from, count).ToArray(); var pos = Enumerable.Range(from, count).ToArray();
+            ArmCompact?.Invoke();
+            ITensor a0;
+            try { a0 = Model.Forward(toks, pos, 0, Compact); } finally { DisarmCompact?.Invoke(); }
+            using var a = a0;
+            using var b = Model.Forward(toks, pos, 0, Full);
+            var ra = LastRow(a); var rb = LastRow(b); double d = 0;
+            for (int i = 0; i < ra.Length; i++) d = Math.Max(d, Math.Abs(ra[i] - rb[i]));
+            return d;
+        }
+    }
+
+    private RingRig NewRing(int maxLen, int gpuLayers = 2)
+        => new((w, n) => { var l = Load(w, n); return (l.Model, l.Kv, l.Gguf); }, MuseGlimmerGgufTests.BuildWeights(new Cfg { HeadDim = 32 }), gpuLayers, maxLen);
+
+    private static double RunDecode(RingRig r, int[] toks)
+    {
+        double worst = r.Step(toks, 0, 40);
+        for (int t = 40; t < toks.Length; t++) worst = Math.Max(worst, r.Step(toks, t, 1));
+        return worst;
+    }
+
+    [SkippableFact]
+    public void Ring_DecodeAcrossWraps_CompactEqualsFull_OnBothHalves()
+    {
+        Skip.IfNot(CudaPresent(), "No CUDA GPU available");
+        var toks = Tokens(420);
+        using var r = NewRing(448);
+        double worst = RunDecode(r, toks);
+        _out.WriteLine($"worst |compact - full| = {worst:E3}; GPU bases {r.Compact.GpuCache.BaseOf(0)},{r.Compact.GpuCache.BaseOf(1)}; CPU base {((IWindowedKvCache)r.Compact.CpuCache).RowBaseOf(0)}");
+        Assert.True(r.Compact.GpuCache.BaseOf(0) > 2 * 134, "the GPU ring must have wrapped past 2x capacity");
+        Assert.True(((IWindowedKvCache)r.Compact.CpuCache).RowBaseOf(0) > 2 * 134, "the CPU ring must have wrapped past 2x capacity");
+        Assert.True(worst < RingBand, $"{worst:E3}");
+    }
+
+    [SkippableFact]
+    public void Ring_OversizedChunk_ThenDecode_CompactEqualsFull()
+    {
+        Skip.IfNot(CudaPresent(), "No CUDA GPU available");
+        var toks = Tokens(420);
+        using var r = NewRing(448);
+        double worst = r.Step(toks, 0, 300);
+        for (int t = 300; t < 420; t++) worst = Math.Max(worst, r.Step(toks, t, 1));
+        Assert.True(worst < RingBand, $"{worst:E3}");
+    }
+
+    [SkippableFact] public void Ring_Mutant_GpuRowBaseNotApplied_Dies() => AssertRingDies(r => { r.ArmCompact = () => HybridTransformerModel.MuseHybridRowBaseMutant = true; r.DisarmCompact = () => HybridTransformerModel.MuseHybridRowBaseMutant = false; });
+    [SkippableFact] public void Ring_Mutant_CpuRowBaseNotApplied_Dies() => AssertRingDies(r => { r.ArmCompact = () => DotLLM.Cpu.Kernels.Attention.TestIgnoreRowBaseForTests(true); r.DisarmCompact = () => DotLLM.Cpu.Kernels.Attention.TestIgnoreRowBaseForTests(false); });
+
+    private void AssertRingDies(Action<RingRig> arm)
+    {
+        Skip.IfNot(CudaPresent(), "No CUDA GPU available");
+        var toks = Tokens(420);
+        try
+        {
+            using var r = NewRing(448);
+            arm(r);
+            double worst = RunDecode(r, toks);
+            _out.WriteLine($"mutated worst |compact - full| = {worst:E3}");
+            // A NaN is a detected difference (the mutant masks every key), but only because the unmutated arms are asserted finite and within RingBand by
+            // Ring_DecodeAcrossWraps_CompactEqualsFull_OnBothHalves / Ring_OversizedChunk_ThenDecode_CompactEqualsFull (NaN < RingBand is false).
+            Assert.True(double.IsNaN(worst) || worst > RingSeparation, $"mutant is not observable: {worst:E3}");
+        }
+        finally { Reset(); DotLLM.Cpu.Kernels.Attention.TestIgnoreRowBaseForTests(false); }
+    }
+}
+
+public sealed class CudaMuseGlimmerHybridRingGateTests
+{
+    // CPU-only (#2428): the ring's CPU half is Q8_0, so a head_dim that is not a multiple of 32 must not select it. Without the gate the
+    // CPU tail dequantized half blocks in Attention.ExecuteHeadGroup and FailFast-ed the testhost.
+    [Theory]
+    [InlineData(16, false)]
+    [InlineData(48, false)]
+    [InlineData(32, true)]
+    [InlineData(128, true)]
+    public void RingNeedsAQ8BlockPerHead(int headDim, bool expected)
+        => Assert.Equal(expected, HybridTransformerModel.CanCompactMuseWindows(isMuse: true, compactRequested: true, headDim));
+
+    [Fact]
+    public void NonMuseOrNotRequested_NeverCompacts()
+    {
+        Assert.False(HybridTransformerModel.CanCompactMuseWindows(false, true, 128));
+        Assert.False(HybridTransformerModel.CanCompactMuseWindows(true, false, 128));
+    }
+}
+
+public sealed class QuantizedKvHeadDimGuardTests
+{
+    private static unsafe void CallAttention(int headDim, KvCacheDType dt)
+    {
+        var cache = new DotLLM.Engine.KvCache.QuantizedKvCache(KvGeometry.Uniform(1, 2, headDim), 8, dt, dt, windowSize: 0);
+        int qd = 2 * headDim;
+        var q = new float[qd]; var o = new float[qd];
+        fixed (float* qp = q) fixed (float* op = o)
+            DotLLM.Cpu.Kernels.Attention.Execute(qp, cache, 0, op, 1, 1, 2, 2, headDim, 0, null);
+    }
+
+    [Theory]
+    [InlineData(16, KvCacheDType.Q8_0)]
+    [InlineData(16, KvCacheDType.Q4_0)]
+    [InlineData(48, KvCacheDType.Q8_0)]
+    public void StraddlingHeadDim_IsRejectedOnTheCallingThread(int headDim, KvCacheDType dt)
+    {
+        var ex = Assert.Throws<ArgumentException>(() => CallAttention(headDim, dt));
+        Assert.Contains("multiple of 32", ex.Message);
+        Assert.Contains("head_dim", ex.Message);
+    }
+
+    [Fact]
+    public void Mutant_GuardSkipped_NoHeadDimMessage()
+    {
+        DotLLM.Cpu.Kernels.Attention.TestSkipHeadDimGuardForTests(true);
+        try
+        {
+            // The scalar cache constructor already refuses it; the attention guard is the second line for geometry-built caches.
+            var ex = Record.Exception(() => CallAttention(16, KvCacheDType.Q8_0));
+            Assert.True(ex is null || !ex.Message.Contains("head_dim"), "the mutant must not produce the guard's message");
+        }
+        finally { DotLLM.Cpu.Kernels.Attention.TestSkipHeadDimGuardForTests(false); }
+    }
+}
+
+public sealed class QuantizedKvCtorHeadDimTests
+{
+    [Theory]
+    [InlineData(16)]
+    [InlineData(48)]
+    public void ScalarCtor_RejectsAStraddlingHeadDim(int headDim)
+    {
+        // 2 kv heads x 16 = 32 and 2 x 48 = 96 are whole rows, so the per-row check alone would accept them.
+        Assert.Throws<ArgumentException>(() => new DotLLM.Engine.KvCache.QuantizedKvCache(1, 2, headDim, 8, KvCacheDType.Q8_0, KvCacheDType.Q8_0, 0));
+        Assert.Throws<ArgumentException>(() => DotLLM.Engine.KvCache.QuantizedKvCache.ValidateHeadDim(KvCacheDType.Q4_0, KvCacheDType.F32, headDim));
+    }
+
+    [Fact]
+    public void ScalarCtor_AcceptsWholeBlockHeads_AndF32IsNotChecked()
+    {
+        using var c = new DotLLM.Engine.KvCache.QuantizedKvCache(1, 2, 32, 8, KvCacheDType.Q8_0, KvCacheDType.Q8_0, 0);
+        DotLLM.Engine.KvCache.QuantizedKvCache.ValidateHeadDim(KvCacheDType.F32, KvCacheDType.F32, 16);
     }
 }

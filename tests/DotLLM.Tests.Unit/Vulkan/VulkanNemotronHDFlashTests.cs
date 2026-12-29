@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Models;
@@ -127,9 +128,9 @@ public sealed class VulkanNemotronHDFlashTests : IDisposable
     public void RealNano_SmallBatch_EveryRow_IsBitIdenticalToDecode(int nRows)
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out _spvDir);
-        string path = Environment.GetEnvironmentVariable("DOTLLM_NEMOTRON_NANO_GGUF")
-            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "models", "lmstudio-community",
-                "NVIDIA-Nemotron-3-Nano-4B-GGUF", "NVIDIA-Nemotron-3-Nano-4B-Q4_K_M.gguf");
+        string path = TestModelSizeCap.EnvPath("DOTLLM_NEMOTRON_NANO_GGUF")
+            ?? TestModelSizeCap.Gate(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "models", "lmstudio-community",
+                "NVIDIA-Nemotron-3-Nano-4B-GGUF", "NVIDIA-Nemotron-3-Nano-4B-Q4_K_M.gguf")) ?? "";   // default gated too (#2450)
         Skip.IfNot(File.Exists(path), "Nemotron-3-Nano-4B Q4_K_M not present.");
         using var gguf = GgufFile.Open(path);
         var config = GgufModelConfigExtractor.Extract(gguf.Metadata);

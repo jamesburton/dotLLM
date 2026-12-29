@@ -195,6 +195,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     public void ResetSequenceState()
     {
         _context.MakeCurrent();
+        _rowSnapshotValidRows = 0;   // #2291: a pending read-only verify belongs to the sequence being dropped
         _gdnCache.Reset();
         _q4?.ResetSequence();   // #2168: indexer token counts + n-gram history
     }
@@ -224,6 +225,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// </remarks>
     public object? CheckpointRecurrentState()
     {
+        CommitPendingRows(synchronize: false);   // #2291: the checkpoint must see the state the accepted verify rows leave
         object? gdn = CheckpointGdnState();
         return _q4 is null ? gdn : CheckpointQwen4Exp(gdn);   // #2168: + indexer tails and n-gram state
     }
@@ -246,6 +248,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     public void RestoreRecurrentState(object? checkpoint)
     {
         if (MtpSkipRestore) return;   // test mutant (#2185)
+        _rowSnapshotValidRows = 0;    // #2291: the state is overwritten below; the verify's recorded rows described the state it replaces
         if (checkpoint is Q4Checkpoint q4c)
         {
             RestoreGdnState(q4c.Gdn);
@@ -1529,8 +1532,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         MoeLayerWeights.ValidateF32ExpertSource(moe.W3, E, "ffn_up_exps.weight");
         MoeLayerWeights.ValidateF32ExpertSource(moe.W2, E, "ffn_down_exps.weight");
 
-        // Router gate — F32 [E, hidden] managed array.
-        nint gateRouterDevice = UploadF32Array(moe.Gate, allocs);
+        // Router gate [E, hidden]: F32 by default; Q8_0 on DOTLLM_MOE_ROUTER=q8_0 (#2239).
+        nint gateRouterDevice = UploadRouter(moe, hiddenSize, allocs, out var gateRouterQt);
 
         // Routed experts — concatenate W1/W3 ([I, hidden]) and W2 ([hidden, I]) into fused
         // device buffers. Per-expert byte stride = M*K*4 (F32). The forward path in
@@ -1576,7 +1579,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
         return new DeviceMoe
         {
-            GateRouterDevice = gateRouterDevice,
+            GateRouterDevice = gateRouterDevice, GateRouterQt = gateRouterQt,
             NumExperts = E,
             NumExpertsPerTok = moe.NumExpertsPerTok,
             IntermediateSize = I,
@@ -1892,19 +1895,45 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     }
 
     /// <summary>
+    /// Uploads the router (<c>ffn_gate_inp</c>) of one MoE layer: the host Q8_0 copy (<see cref="MoeLayerWeights.GateQ8"/>, same bytes the CPU and Vulkan read) or, with
+    /// <c>DOTLLM_MOE_ROUTER=f32</c> / a hidden size that is not a multiple of 32, the F32 matrix.
+    /// </summary>
+    private static nint UploadRouter(MoeLayerWeights moe, int hiddenSize, List<nint> allocs, out QuantizationType qt)
+    {
+        long elems = (long)moe.NumExperts * hiddenSize;
+        nint bf16 = moe.GateBf16(moe.NumExperts, hiddenSize);
+        if (bf16 != 0)
+        {
+            // BF16 router (the default when the F32 router is exactly BF16): 2 bytes per element on device, read in place by moe_router_bf16_f32in; no F32 device copy exists.
+            qt = QuantizationType.BF16;
+            nint devBf = AllocDevice(elems * 2, allocs);
+            CopyHtoD(devBf, bf16, elems * 2);
+            return devBf;
+        }
+        nint q8 = moe.GateQ8(moe.NumExperts, hiddenSize);
+        if (q8 != 0)
+        {
+            qt = QuantizationType.Q8_0;
+            long bytes = Dequantize.RowByteSize(elems, QuantizationType.Q8_0);
+            nint dev = AllocDevice(bytes, allocs);
+            CopyHtoD(dev, q8, bytes);
+            return dev;
+        }
+        qt = QuantizationType.F32;
+        nint f32 = AllocDevice(elems * sizeof(float), allocs);
+        fixed (float* pGate = moe.Gate) CopyHtoD(f32, (nint)pGate, elems * sizeof(float));
+        return f32;
+    }
+
+    /// <summary>
     /// Uploads the per-layer MoE weights to device. Routed experts are stored as raw
     /// quant bytes (host mmap → device). Shared expert F32 dequants are uploaded as F32.
     /// The router gate.weight is F32 (already produced by the CPU loader).
     /// </summary>
     private static DeviceMoe UploadMoeLayer(MoeLayerWeights moe, int hiddenSize, List<nint> allocs, bool uploadRouted = true, bool sharedRaw = false)
     {
-        // Router gate weight [numExperts, hiddenSize] F32 — small, upload directly.
-        long routerFloats = (long)moe.NumExperts * hiddenSize;
-        nint gateDevice = AllocDevice(routerFloats * sizeof(float), allocs);
-        fixed (float* pGate = moe.Gate)
-        {
-            CopyHtoD(gateDevice, (nint)pGate, routerFloats * sizeof(float));
-        }
+        // Router gate weight [numExperts, hiddenSize]: F32 by default; Q8_0 with DOTLLM_MOE_ROUTER=q8_0 (#2239).
+        nint gateDevice = UploadRouter(moe, hiddenSize, allocs, out var gateRouterQt);
 
         // Routed expert raw quant views — single contiguous H2D per fused-experts tensor.
         long gateExpsBytes = Dequantize.RowByteSize(moe.GateExpsKDim, moe.GateExpsRawQt) *
@@ -1981,7 +2010,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
         return new DeviceMoe
         {
-            GateRouterDevice = gateDevice,
+            GateRouterDevice = gateDevice, GateRouterQt = gateRouterQt,
             NumExperts = moe.NumExperts,
             NumExpertsPerTok = moe.NumExpertsPerTok,
             IntermediateSize = moe.IntermediateSize,
@@ -2394,10 +2423,15 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             LaunchSiluHostFallback(qkvBuf, (long)seqLen * convDim);
         }
 
-        // Save the trailing (DConv-1) rows of convInput back to the rolling state.
-        nint trailRowsSrc = convInput + (nint)((long)seqLen * convDim * sizeof(float));
-        CudaDriverApi.cuMemcpyDtoDAsync_v2(convStateDev, trailRowsSrc,
-            (nuint)convStateBytes, streamH).ThrowOnError();
+        // Save the trailing (DConv-1) rows of convInput back to the rolling state. A read-only verify (#2291) leaves the conv state to the commit and records every row's window instead.
+        int snapRows = GdnSnapshotRows(seqLen);
+        if (snapRows == 0)
+        {
+            nint trailRowsSrc = convInput + (nint)((long)seqLen * convDim * sizeof(float));
+            CudaDriverApi.cuMemcpyDtoDAsync_v2(convStateDev, trailRowsSrc,
+                (nuint)convStateBytes, streamH).ThrowOnError();
+        }
+        else RecordGdnConvRows(gdnOrdinal, convInput, snapRows, convDim, dConv, streamH);
 
         Q4Stage("gdn.conv");
         // ── 4. De-interleave Q/K/V from conv output, L2-normalise Q and K per head ──
@@ -2439,11 +2473,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         long gStepBytes = (long)nVHead * sizeof(float);
         long betaStepBytes = gStepBytes;
         long outStepBytes = vStepBytes;
+        // #2291: a read-only verify records the scan inputs the commit replays into the untouched live state.
+        if (snapRows > 0) RecordGdnScanInputs(gdnOrdinal, kBuf, vBuf, alphaBuf, betaBuf, snapRows, streamH);
         // #1222: one launch for all tokens, state in registers (bit-identical to the loop below).
         if (_kernels.CanGdnScanMultiF32(dState))
         {
             _kernels.LaunchGdnScanMultiF32(gdnStateDev, qBuf, kBuf, vBuf, alphaBuf, betaBuf, gdnOut,
-                nVHead, nKHead, seqLen, streamH);
+                nVHead, nKHead, seqLen, streamH, writeState: snapRows == 0 || ReplayMutation == ReplayMutant.VerifyWritesState);
         }
         else for (int t = 0; t < seqLen; t++)
         {
@@ -3169,6 +3205,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             moeIntermediateSize: moe.IntermediateSize,
             normTopKProb: moe.NormTopKProb,
             router: moe.GateRouterDevice,
+            routerQuantType: moe.GateRouterQt,
             gateProj: gateProj,
             upProj: upProj,
             downProj: downProj,
@@ -3809,6 +3846,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         _moeScratch.Dispose();
         DisposeMoeStreams();      // #2184: per-layout streaming rings + their shared page-locked span
         _moeHostLeg?.Dispose();   // #2184: CPU leg
+        FreeRowSnapshots();   // #2291
         _state.Dispose();
         Interlocked.Exchange(ref _spareGdnCheckpoint, null)?.Dispose();
         _gdnCache.Dispose();
@@ -4022,7 +4060,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     /// <summary>Device-side MoE weights — router + routed-expert raw views + shared experts.</summary>
     internal struct DeviceMoe
     {
-        public nint GateRouterDevice;     // F32 [numExperts, hiddenSize]
+        public nint GateRouterDevice;     // [numExperts, hiddenSize]; type = GateRouterQt
+        public QuantizationType GateRouterQt;   // Q8_0 (#2239 default) or F32
         public int NumExperts;
         public int NumExpertsPerTok;
         public int IntermediateSize;

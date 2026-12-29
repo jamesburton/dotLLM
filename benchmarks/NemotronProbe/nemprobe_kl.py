@@ -2,7 +2,8 @@
 """Per-position KL / top-1 between NemotronProbe logits and a llama.cpp `--save-all-logits` file (#375).
 
 usage:
-  nemprobe_kl.py ids  <kld.bin> <ids-out.txt>          # token ids llama.cpp scored (feed to `NemotronProbe logits`)
+  nemprobe_kl.py ids  <kld.bin> <ids-out.txt> [bos-id]  # token ids llama.cpp scored (feed to `NemotronProbe logits`)
+                                                        # bos-id: put BOS at the start of EVERY window, as llama-perplexity evaluates it
   nemprobe_kl.py cmp  <kld.bin> <probe-prefix>          # compare
 llama-perplexity stores uint16-quantised log-probs for positions n_ctx/2 .. n_ctx-2 of EACH window (chunk-major);
 the probe writes the same rows from the same ids, so the comparison is position-for-position with no shift.
@@ -18,7 +19,10 @@ n_ctx, n_vocab, n_chunk = (int(x) for x in np.frombuffer(raw.read(12), dtype=np.
 ids = np.frombuffer(raw.read(4 * n_ctx * n_chunk), dtype=np.int32)
 off = raw.tell()
 if mode == "ids":
-    open(sys.argv[3], "w").write(" ".join(map(str, ids)))
+    out = ids.copy()
+    if len(sys.argv) > 4:   # llama-perplexity scores every window with BOS at position 0, but the file keeps the original ids (#2432)
+        out[::n_ctx] = int(sys.argv[4])
+    open(sys.argv[3], "w").write(" ".join(map(str, out)))
     print(f"wrote {len(ids)} ids (n_ctx={n_ctx} chunks={n_chunk} vocab={n_vocab})")
     sys.exit(0)
 

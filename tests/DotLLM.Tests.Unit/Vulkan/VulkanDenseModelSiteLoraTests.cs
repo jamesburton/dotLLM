@@ -381,9 +381,9 @@ public sealed unsafe class VulkanDenseModelSiteLoraTests : IDisposable
         Assert.Equal(Vocab, m.ModelSiteG(LoraAdapter.LmHeadSite)!.Length);
     }
 
-    /// <summary>Layer-site DoRA stays refused by name (#2375) even when the model sites' magnitudes are admitted.</summary>
+    /// <summary>A DoRA magnitude on a site this dense host does not apply (a router) is refused by name even beside admitted model-site magnitudes; a dense q_proj magnitude is admitted (#2375).</summary>
     [SkippableFact]
-    public void Dora_OnALayerSite_IsStillRefusedByName_EvenBesideAModelSiteMagnitude()
+    public void Dora_OnAnUnsupportedLayerSite_IsRefusedByName_EvenBesideAModelSiteMagnitude()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spv);
         string path = Write(false, null, null);
@@ -394,9 +394,10 @@ public sealed unsafe class VulkanDenseModelSiteLoraTests : IDisposable
         float[] b = Rnd(rng, 7 * Hidden, 0.1f), a = Rnd(rng, Heads * HeadDim * 7, 0.1f), mag = Enumerable.Repeat(1f, Heads * HeadDim).ToArray();
         nint bH = LoraAdapter.AllocAligned(b.Length), aH = LoraAdapter.AllocAligned(a.Length), mH = LoraAdapter.AllocAligned(mag.Length);
         b.CopyTo(new Span<float>((void*)bH, b.Length)); a.CopyTo(new Span<float>((void*)aH, a.Length)); mag.CopyTo(new Span<float>((void*)mH, mag.Length));
-        ad.AddLayerWeights(1, "q_proj", new LoraLayerWeights(aH, bH, Hidden, Heads * HeadDim, SiteRank: 7, SiteScale: 0.5f, MagnitudeHandle: mH));
+        ad.AddLayerWeights(1, "mlp.gate", new LoraLayerWeights(aH, bH, Hidden, Heads * HeadDim, SiteRank: 7, SiteScale: 0.5f, MagnitudeHandle: mH));
         var ex = Assert.Throws<LoraNotSupportedException>(() => Run(m, ad));
         Assert.Contains("DoRA", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("mlp.gate", ex.Message, StringComparison.Ordinal);
         // and a model-site-only DoRA adapter is admitted (it is applied, not refused)
         using var ok = ToAdapter("ok", 2, 4f, EmbD, HeadD);
         Run(m, ok);

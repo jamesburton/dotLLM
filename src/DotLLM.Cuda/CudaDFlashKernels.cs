@@ -9,13 +9,15 @@ internal sealed unsafe class CudaDFlashKernels : IDisposable
     public const string PtxFileName = "dflash_f32.ptx";
 
     private CudaModule? _module;
-    private readonly nint _conv, _attention, _q4k, _q6k;
+    private readonly nint _conv, _attention, _q4k, _q6k, _bf16, _f16;
 
     /// <summary>Most rows one multi-column GEMV launch covers.</summary>
     public const int MaxGemvColumns = 8;
 
-    private CudaDFlashKernels(CudaModule module, nint conv, nint attention, nint q4k, nint q6k)
+    private CudaDFlashKernels(CudaModule module, nint conv, nint attention, nint q4k, nint q6k, nint bf16, nint f16)
     {
+        _bf16 = bf16;
+        _f16 = f16;
         _module = module;
         _conv = conv;
         _attention = attention;
@@ -33,8 +35,9 @@ internal sealed unsafe class CudaDFlashKernels : IDisposable
         var module = CudaModule.LoadFromFile(path);
         nint conv = module.TryGetFunction("dflash_conv_f32"), attn = module.TryGetFunction("dflash_attention_f32");
         nint q4k = module.TryGetFunction("dflash_gemv_q4_k_multi_f32"), q6k = module.TryGetFunction("dflash_gemv_q6_k_multi_f32");
-        if (conv == 0 || attn == 0 || q4k == 0 || q6k == 0) { module.Dispose(); return null; }
-        return new CudaDFlashKernels(module, conv, attn, q4k, q6k);
+        nint bf16 = module.TryGetFunction("dflash_gemv_bf16_multi_f32"), f16 = module.TryGetFunction("dflash_gemv_f16_multi_f32");
+        if (conv == 0 || attn == 0 || q4k == 0 || q6k == 0 || bf16 == 0 || f16 == 0) { module.Dispose(); return null; }
+        return new CudaDFlashKernels(module, conv, attn, q4k, q6k, bf16, f16);
     }
 
     /// <summary>DFlash2 grouped dynamic causal convolution (out of place).</summary>
@@ -62,7 +65,7 @@ internal sealed unsafe class CudaDFlashKernels : IDisposable
 
     /// <summary>True when <see cref="LaunchGemvMulti"/> covers <paramref name="qt"/>.</summary>
     public static bool HasGemvMulti(DotLLM.Core.Configuration.QuantizationType qt)
-        => qt is DotLLM.Core.Configuration.QuantizationType.Q4_K or DotLLM.Core.Configuration.QuantizationType.Q6_K;
+        => qt is DotLLM.Core.Configuration.QuantizationType.Q4_K or DotLLM.Core.Configuration.QuantizationType.Q6_K or DotLLM.Core.Configuration.QuantizationType.BF16 or DotLLM.Core.Configuration.QuantizationType.F16;
 
     /// <summary><c>y[c][n] = W[n,k] · x[c][k]</c> for up to <see cref="MaxGemvColumns"/> F32 rows, reading each weight block once.</summary>
     public void LaunchGemvMulti(DotLLM.Core.Configuration.QuantizationType qt, nint w, nint x, nint y, int n, int k, int cols, nint stream)
@@ -70,7 +73,7 @@ internal sealed unsafe class CudaDFlashKernels : IDisposable
         nint wA = w, xA = x, yA = y;
         int nA = n, kA = k, cA = cols;
         void** args = stackalloc void*[] { &wA, &xA, &yA, &nA, &kA, &cA };
-        nint func = qt == DotLLM.Core.Configuration.QuantizationType.Q4_K ? _q4k : _q6k;
+        nint func = qt switch { DotLLM.Core.Configuration.QuantizationType.Q4_K => _q4k, DotLLM.Core.Configuration.QuantizationType.Q6_K => _q6k, DotLLM.Core.Configuration.QuantizationType.BF16 => _bf16, DotLLM.Core.Configuration.QuantizationType.F16 => _f16, _ => throw new NotSupportedException($"No multi-column DFlash GEMV for {qt}.") };
         CudaDriverApi.cuLaunchKernel(func, (uint)((n + 3) / 4), 1, 1, 128, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 

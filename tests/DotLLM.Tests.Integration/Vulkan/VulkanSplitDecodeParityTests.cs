@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Tensors;
 using DotLLM.Models.Gguf;
 using DotLLM.Tokenizers.Bpe;
@@ -579,7 +580,7 @@ public sealed class VulkanSplitDecodeParityTests
 
     private static string? ResolveModelPath()
     {
-        string? env = Environment.GetEnvironmentVariable("DOTLLM_SPLIT_PARITY_GGUF");
+        string? env = TestModelSizeCap.EnvPath("DOTLLM_SPLIT_PARITY_GGUF");
         if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
         string conventional = "C:/Development/gguf-cache/Llama-3.2-3B-Instruct-IQ4_XS.gguf";
         return File.Exists(conventional) ? conventional : null;

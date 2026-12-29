@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Runtime.InteropServices;
 using DotLLM.Core.Configuration;
 using DotLLM.Cpu.Kernels;
@@ -60,7 +61,7 @@ public sealed class VulkanMatMulQ5_1FastKernelTests(ITestOutputHelper output)
     [InlineData("coopmat", 64)]
     public void RealGlm4MoeSharedDown_Q5_1(string kind, int n)
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_GLM4MOE_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_GLM4MOE_GGUF");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), "DOTLLM_GLM4MOE_GGUF not set");
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         using var gguf = GgufFile.Open(path!);

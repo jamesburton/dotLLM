@@ -6,7 +6,7 @@ Comprehensive record describing any transformer variant. Populated from GGUF met
 
 ```
 ModelConfig:
-  Architecture          Llama | Mistral | Phi | Qwen | DeepSeekV2 | DeepSeekV3 | NemotronH | Lfm2Moe | Mamba3 | Mixtral | QwenMoe | GraniteMoe
+  Architecture          Llama | Mistral | Phi | Qwen | DeepSeekV2 | DeepSeekV3 | NemotronH | Lfm2Moe | Mamba3 | Mixtral | QwenMoe | GraniteMoe | Mellum
   VocabSize             int
   HiddenSize            int
   IntermediateSize      int       (FFN intermediate dim)
@@ -250,6 +250,37 @@ Facts below come from the vendor `modeling_ricursive.py` / `configuration_ricurs
 - **Validation** (Strix, CPU, same text, llama.cpp `-ngl 0`): KL(llama.cpp || dotLLM) 2.12e-3 over 1530 scored positions at ctx 512 (top-1 98.2 %), 2.20e-3 over 4094 positions at ctx 4096 (top-1 97.9 %; exercises the 2048 window and NoPE). Recipe: `llama-perplexity --kl-divergence-base` + `dotllm perplexity --tokens-file ... --bos` with `DOTLLM_PPL_LOGITS_DUMP` and `DOTLLM_PPL_LOGITS_DUMP_SCORED_ONLY=1`, then `scripts/kld_compare.py --scored-only`.
 - **Unit tests**: `MuseGlimmerGgufTests` builds a synthetic GGUF and compares with an independent double-precision reference whose knobs (gate, rope on global, softcap before scale, window, embedding norm, post-norm eps) each have a distinguishing arm.
 
+### Mistral 5 Nano (`nemochonk`, Mistral AI) - CPU (#2466), Vulkan (#2493), epic #2464
+
+- **Host**: dedicated `NemoChonkTransformerModel` (kernels in `NemoChonkOps`), sequence state in `NemoChonkSequenceState` (own state per sequence, like Olala: a forward at position 0 resets the default state; positions must continue it). Oracle: llama.cpp master `src/models/nemochonk.cpp` (bbc3aab) and its CPU ops (`gated_delta_net`, `lightning_indexer`, `top_k`). Vulkan (#2493): `VulkanNemoChonkTransformerModel` (below). CUDA refuses by name (`NemoChonkConfig.UnsupportedMessage`); it is phase 6 of #2464.
+- **Shape (95B-A7B MXFP4-Q8_0, 55 GB)**: 40 trunk blocks + 1 nextn MTP block (`blk.40`, not loaded; MTP is phase 3), hidden 3072, vocab 262144, untied output. Per layer `attention.head_count_kv` 0 = SSM layer; 1 = attention (layers 3, 7, 12, 17, 22, 27, 32, 36). `feed_forward_length` > 0 = dense FFN (layers 0, 1, 38, 39), `expert_feed_forward_length` > 0 = MoE, both 0 = no FFN (layers 2, 6, 11, 16, 21, 26, 31, 35). Tensor types: MXFP4 routed experts, Q8_0 projections, F32 norms / router / conv / hyper-connection weights; all read in place from the mmap.
+- **Hyper-connections** (3 streams, all initialised to the embedding): `read(w, norm) = rmsnorm(sum_s w[s] stream_s) * norm`; `write: stream_i = sum_k mix[i*3+k] stream_k + w[i] update`. The converter pre-applies the sigmoids and writes `mix` as `diag(1 - max_forget sigmoid(-x))`: the real `mix` is **diagonal** (a transposed mix is invisible on the real file; the tiny oracle uses a non-diagonal one). The MoE routing read (`hc_moe_read` + `ffn_pre_exp_norm`) is taken **before** the mixer's write. Head: `hc_head_read` -> `output_norm` -> `output`.
+- **SSM: gated delta product** (Householder count 3): conv1d (kernel 4, no bias) + SiLU over `[q | k_1..3 | v_1..3]` (step-major: `k_j,h` at `H*d + j*H*d + h*d`), q/k L2-normed (`x / sqrt(sum x^2 + 1e-6)`), `beta = sigmoid(ssm_beta x)`, `g = softplus(ssm_alpha x + dt_bias) * ssm_a` (`ssm_a = -exp(A_log)` from the converter), decay applied on the first of the three updates only, q read after the last, output scale `1/sqrt(128)` (V is padded to the key dim in llama.cpp). Then `out * silu(attn_gate x)` -> per-head RMSNorm (64) -> `ssm_norm` -> `attn_output`. State `[H][v][d]` F32 (#1144 policy, as every other recurrent host).
+- **Attention**: MQA, 16 query heads, 1 KV head of 256, **no RoPE** (`rope.freq_base` is metadata only), no q/k norm, scale 1/16. **Lightning indexer** (DSA-style): `k_idx = LayerNorm(indexer.attn_k x; k_norm w, b)` cached per token (F16, like K/V); `q_idx = indexer.attn_q_b(LayerNorm(x; q_norm w, b))` (4 x 128); weights `indexer.proj(x) / sqrt(512)`; `score = sum_h relu(q_h . k) w_h`; the top 2048 keys are attended. llama.cpp switches it on when its padded KV view exceeds `top_k`; a query that sees fewer than 2048 keys keeps all of them either way, so dense attention below that is exact, not an approximation.
+- **MoE**: 512 experts, top 10, sigmoid gating, selection on `probs + exp_probs_b` (`router_bias_space = score`), weights `probs[sel] / max(sum, 6.1e-5) * 3.16`. Latent: `latent_down` (3072 -> 768), experts `up` (MXFP4, 768 -> 4096) -> `relu(16 tanh(x/16))^2` -> `down` (4096 -> 768), weighted sum -> RMSNorm(`ffn_routed_norm`) -> `latent_up`; plus the shared expert on the FFN read. The clamped ReLU^2 is used by the dense FFN, the shared expert and the experts.
+- **Tokenizer**: tekken BPE with `tokenizer.ggml.pre = tekken-num3` (llama.cpp's tekken words, digit runs split into **right-aligned** groups of three: `1234567` -> `1|234|567`), `ignore_merges`, `add_bos_token = true` (BOS 1, EOS 2). The template renders `<s>` itself; `Encode` does not add a second.
+- **Chat template**: Mistral control tokens (`[SYSTEM_PROMPT]`, `[MODEL_SETTINGS]{"reasoning_effort": ...}`, `[INST]`, `[THINK]`, `[AVAILABLE_TOOLS]`, `[TOOL_CALLS]name[ARGS]{json}`, `[TOOL_RESULTS]`), `reasoning_effort` in {low, high, max} (default high). Needed: jinja2 `default(value, true)` (falsy input takes the default), a `[THINK]` reasoning markup (`ReasoningMarkup.MistralThink`), and parallel `[TOOL_CALLS]` segments in `MistralToolCallParser`.
+- **LoRA / DoRA** (#2477): every linear site, the embedding and LM head; sites, loaders and tests in [LORA.md](LORA.md#mistral-5-nano-nemochonk-runtime-lora-and-dora-on-every-linear-site-cpu-2477-epic-2464).
+- **Vulkan host** (#2493): `VulkanNemoChonkTransformerModel`, on the Olala host pattern (model-owned state, `OlalaKernel`, barrier-tracked recorder), with the `nemochonk_*` shader family generated per activation type by `native/vulkan/gen_nemochonk_wrappers.py`. It follows the CPU host's order:
+  - embedding into 3 streams;
+  - per layer: hyper-connection read, then the SSM (conv, then the gated-delta-product scan with its state in registers, one workgroup per head) or the MQA (exact radix top-k indexer select, then attention), then a write;
+  - then the FFN read, then the latent MoE or dense FFN, then a write.
+
+  Weights are read in place: Q8_0 projections, embedding and head through the olala GEMV; MXFP4 expert banks through a new `WT_MXFP4` row dot in the olala MoE bodies; the F32 router and `indexer.proj`. Nothing is expanded, and nothing is host-staged on Windows UMA (DirectStorage/host import).
+
+  Activations are F16 by default; BF16 and F32 are measurement arms (`NemoChonkVulkanOptions`). K/V and indexer-key caches are F16, grown by device copy. The SSM conv and recurrent state is F32, under the #1144 policy. The indexer scores are recomputed on each radix pass, never stored. LoRA and DoRA on every site (#2496; [LORA.md](LORA.md#vulkan-2496)), as a side path over the unexpanded weights. The engine overload honours `lastTokenLogitsOnly` and refuses an MTP state. The logits are checked for finiteness after each forward, so an F16 activation overflow fails by name (PRECISION.md E25). Expert banks must be under 4 GiB (32-bit addressing).
+- **Validation**: see the support-matrix row in `docs/SUPPORTED_MODELS.md` and the PRs for #2466 and #2493.
+- **Unit tests**: `NemoChonkTinyOracleTests` scores a tiny random-weight nemochonk GGUF (`generate_nemochonk_tiny.py`: non-diagonal mixes, indexer top_k 8, a binding relu^2 clamp) against llama.cpp's CPU (KL 5e-4; the same model with the indexer off: 0), with 11 kernel/model mutants that each fail (the two weakest also break the greedy near-tie rule); chunked prefill and internal 512-token slicing equal single-shot. The tiny model uses F32 matrices (llama.cpp's CPU rounds Q8_0/MXFP4 activations to Q8_0); the quantized path is covered by the real model. `NemoChonkTokenizerParityTests`, `JinjaNemoChonkReferenceRenderTests`, and the heavy `NemoChonkRealModelTests`.
+
+  Vulkan, `NemoChonkVulkanTests`: compares against the CPU host on a parity variant of the tiny model (`NEMOCHONK_TINY_DENSE=parity`):
+  - The parity variant has MXFP4 experts, a Q8_0 embedding, and F32 dense matrices and head. The dense matrices are F32 because the CPU host's Q8_0 GEMM rounds activations to Q8_0, which moved every projection output by 1-2% here. The Vulkan host reads dense F32 matrices only under a test-only option; the model-declared F32 router and `indexer.proj` are read in place in production.
+  - Every traced op is compared, then prefill, teacher-forced decode, and chunked vs single-shot.
+  - A top_k 2048 variant runs a 2400-token prefill across the sparse boundary.
+  - A Q8_0-expert variant drives the `nemochonk_moe_*_q8_0` kernels; a variant with `ssm.decay_min` drives the decay clamp.
+  - There are 19 model mutants, plus 3 kernel-level ones in `NemoChonkVulkanKernelTests`. Those three are the router weight-sum floor, `exp_probs_b` selection, and the indexer tie order. Random weights cannot reach them, so their inputs are built for the purpose.
+
+  `NemoChonkVulkanRealModelTests` (heavy) runs KL against the cached llama.cpp oracle, greedy against `greedy-cpuhost.json` (written by `NemoChonkCpuHostGreedyOracle`), the no-expansion and no-staging asserts, and the activation-range measurement.
+
 ### Recursive Flint (`flint`) - CPU (#1158), tracker #1157
 - GGUF arch string: `flint` (llama.cpp `LLM_ARCH_FLINT`, `src/models/flint.cpp`, ggml-org/llama.cpp#30928); HF `FlintForCausalLM`
   (no transformers modeling code; references are llama.cpp, SGLang, vLLM, MLX `rec`). 39.8B total / ~2.5B active, 49 layers, hidden 2048.
@@ -464,6 +495,19 @@ v
   `<|vision_start|><|image|><|vision_end|>`. GGUF `tokenizer.ggml.pre = lfm2`, `add_bos_token = false`.
 - **Parity** (vs llama.cpp `dde879bc`, `-dev none`, wikitext-2, 512-token windows, full-vocab logits): BF16 4 windows top-1 99.5%, mean KL 6.0e-4; Q8_0 16 windows top-1 97.4%,
   mean KL 2.8e-3 (activation-quantisation floor), PPL 25.9443 vs 25.9400 (+0.017%). See `scripts/kld_compare.py` and `docs/PERPLEXITY.md`.
+
+### Mellum (JetBrains Mellum 2.1, `Architecture.Mellum`, issue #2504)
+
+GGUF `mellum` / HF `MellumForCausalLM`. A Qwen3-MoE trunk (per-head QK-norm, 64 experts top-8, softmax router with renormalisation, no shared expert, every layer sparse) on the dense
+`TransformerModel` host, with two per-layer mechanisms that reuse Gemma-3's plumbing with the roles swapped:
+
+- **Window split.** `mellum.attention.sliding_window_pattern` is a per-layer **bool array** (true = windowed; layers 3, 7, ... 27 are full) and `attention.sliding_window` is 1024. The extractor
+  turns it into `ModelConfig.PerLayerSlidingWindow` (explicit array wins, else llama.cpp's `load_swa_pattern(ml, 4)`: `il % 4 < 3` windowed); HF uses `layer_types`.
+- **RoPE split.** `RoPEConfig` is the *windowed* layers' table: plain RoPE at `rope.freq_base_swa`, no scaling. `GlobalRoPEConfig` is the *full* layers' table: `rope.freq_base` with YaRN
+  (`rope.scaling.factor` 16, `original_context_length` 8192, `yarn_beta_fast/slow` 32 / 1). The CPU host rebuilds only the global cos/sin table with the YaRN ramp and the
+  `1 + 0.1 ln(factor)` magnitude (`RoPEConfig.ComputeYarnMscaleMultiplier`). The GGUF key `yarn_attn_factor` (1.2773) is **not** applied on top: llama.cpp's `llama_context` recomputes the
+  factor and ggml folds the same `1 + 0.1 ln(factor)` in; HF's `attention_factor` is that same default. `AttnFactor` therefore stays 1.
+- `add_bos_token = false` (BOS 0 `<|endoftext|>`, EOS 28 `<|im_end|>`): no BOS is prepended, and `llama-perplexity` does not overwrite a KL chunk's first token either.
 
 ## GGUF → ModelConfig Mapping
 

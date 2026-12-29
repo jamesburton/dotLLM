@@ -23,6 +23,14 @@ public sealed record ChatCompletionRequest
     [JsonPropertyName("max_tokens")]
     public int? MaxTokens { get; init; }
 
+    /// <summary>OpenAI's current name for <see cref="MaxTokens"/> (#1036); the OpenAI SDKs send only this one.</summary>
+    [JsonPropertyName("max_completion_tokens")]
+    public int? MaxCompletionTokens { get; init; }
+
+    /// <summary>The request's output cap: <c>max_completion_tokens</c> when present, else <c>max_tokens</c>; null = the server default.</summary>
+    [JsonIgnore]
+    public int? EffectiveMaxTokens => MaxCompletionTokens ?? MaxTokens;
+
     [JsonPropertyName("stream")]
     public bool Stream { get; init; }
 

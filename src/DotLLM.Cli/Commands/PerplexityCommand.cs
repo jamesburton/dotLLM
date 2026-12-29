@@ -548,6 +548,8 @@ internal sealed class PerplexityCommand : AsyncCommand<PerplexityCommand.Setting
             }
             else
             {
+                try { QuantizedKvCache.ValidateHeadDim(kvKeyDType.Value, kvValueDType!.Value, config.HeadDim); }
+                catch (ArgumentException ex) { AnsiConsole.MarkupLine($"[red]{Markup.Escape(ex.Message)}[/]"); return 1; }
                 kvCache = new QuantizedKvCache(geom, effectiveContext,
                     kvKeyDType.Value, kvValueDType!.Value, settings.KvWindow);
                 kvCacheLabel = $"{settings.KvCache}" + (settings.KvWindow > 0 ? $" (window={settings.KvWindow})" : "");

@@ -89,11 +89,11 @@ public sealed class CudaRealGgufIQuantSmokeTests
 
     private static string? ResolveIq4NlFixturePath()
     {
-        string? envPath = Environment.GetEnvironmentVariable(Iq4NlModelPathEnvVar);
+        string? envPath = TestModelSizeCap.EnvPath(Iq4NlModelPathEnvVar);
         if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
             return envPath;
 
-        envPath = Environment.GetEnvironmentVariable(Iq4NlAliasModelPathEnvVar);
+        envPath = TestModelSizeCap.EnvPath(Iq4NlAliasModelPathEnvVar);
         if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
             return envPath;
 
@@ -103,7 +103,7 @@ public sealed class CudaRealGgufIQuantSmokeTests
 
     private static string? ResolveIQuantFixturePath()
     {
-        string? envPath = Environment.GetEnvironmentVariable(ModelPathEnvVar);
+        string? envPath = TestModelSizeCap.EnvPath(ModelPathEnvVar);
         if (!string.IsNullOrWhiteSpace(envPath) && File.Exists(envPath))
             return envPath;
 

@@ -103,6 +103,7 @@ public sealed class HybridDraftPlanner
     private readonly HybridDraftOptions _options;
     private readonly TokenSuffixAutomaton? _sam;
     private readonly int[] _stopTokens;
+    private readonly int _breakToken;
     private double _suffixEma = 0.6;
     private int _suffixSkipped;
 
@@ -111,13 +112,15 @@ public sealed class HybridDraftPlanner
     /// <param name="prompt">Prompt tokens (indexed so the output can copy from them).</param>
     /// <param name="generated">Tokens generated so far.</param>
     /// <param name="stopTokens">Token ids at which a draft ends (end-of-sequence): a draft never runs across one.</param>
-    public HybridDraftPlanner(HybridDraftOptions options, ReadOnlySpan<int> prompt, ReadOnlySpan<int> generated, ReadOnlySpan<int> stopTokens = default)
+    /// <param name="breakToken">The image placeholder id (#2447), or -1: matched by nothing and never drafted, by either source.</param>
+    public HybridDraftPlanner(HybridDraftOptions options, ReadOnlySpan<int> prompt, ReadOnlySpan<int> generated, ReadOnlySpan<int> stopTokens = default, int breakToken = -1)
     {
+        _breakToken = breakToken;
         _options = options;
         _stopTokens = stopTokens.ToArray();
         if (options.Suffix)
         {
-            _sam = new TokenSuffixAutomaton(initialCapacity: Math.Max(1024, (prompt.Length + generated.Length) * 2));
+            _sam = new TokenSuffixAutomaton(initialCapacity: Math.Max(1024, (prompt.Length + generated.Length) * 2), breakToken: breakToken);
             _sam.Append(prompt);
             _sam.Append(generated);
         }
@@ -169,6 +172,8 @@ public sealed class HybridDraftPlanner
         {
             int n = constraint.TryGetForcedTokens(dst.Slice(0, maxDrafts));
             n = TrimAtStop(dst, n);
+            int brk = dst.Slice(0, n).IndexOf(_breakToken);
+            if (brk >= 0) n = brk;
             if (n >= _options.MinForcedRun)
             {
                 source = DraftSource.Forced;

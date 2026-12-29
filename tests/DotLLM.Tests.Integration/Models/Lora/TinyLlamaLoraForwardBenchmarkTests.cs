@@ -137,7 +137,7 @@ public sealed class TinyLlamaLoraForwardBenchmarkTests
 
     private static string? ResolveExistingPath(string envVar, string conventionalPath)
     {
-        string? envPath = Environment.GetEnvironmentVariable(envVar);
+        string? envPath = TestModelSizeCap.EnvPath(envVar);
         if (!string.IsNullOrWhiteSpace(envPath) && PathExists(envPath))
             return envPath;
 
@@ -207,7 +207,7 @@ public sealed class TinyLlamaLoraForwardBenchmarkTests
 
     private static int ReadPositiveInt(string envVar, int fallback)
     {
-        string? value = Environment.GetEnvironmentVariable(envVar);
+        string? value = TestModelSizeCap.EnvPath(envVar);
         return int.TryParse(value, out int parsed) && parsed > 0 ? parsed : fallback;
     }
 
