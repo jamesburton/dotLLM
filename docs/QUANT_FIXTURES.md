@@ -58,6 +58,28 @@ Real-model fixtures (as opposed to the generated ladder above) live in **one** s
 > (`scripts/make_f32_decoded_gguf.py`). Full rule:
 > [PERPLEXITY.md](PERPLEXITY.md#how-to-measure-quality-against-llamacpp-then).
 
+## Size cap: keeping a broad filter off the multi-GB models (#2450)
+
+A filter such as `~Lora`, `~Inkling2`, `~Gate`, `~Vision` or `~RealModel` matches suites that load 16-30 GB
+models. Set `DOTLLM_TEST_MAX_MODEL_GB` (decimal GiB, e.g. `4` or `7.5`) to make those fixtures skip instead:
+
+```powershell
+$env:DOTLLM_TEST_MAX_MODEL_GB = "4"
+dotnet test --filter "FullyQualifiedName~Inkling2"
+```
+
+- **Unset: no change.** An unparsable or non-positive value throws (it is never ignored).
+- The size is the sum of all shards of a split GGUF / safetensors set, or of every weight file in a fixture directory.
+- Over the cap, `TestFixtureResolver` reports the fixture as not found, and `SkipMessage` names the file, its size,
+  the cap and how to lift it. An explicit `DOTLLM_*_GGUF` override does **not** lift the cap; raise or unset the variable.
+- With the cap set, the test process prints `[test-size-cap] ... N fixture lookup(s) refused` to stderr at exit
+  (use `--logger "console;verbosity=detailed"` to see it). A refusal is a skip, never a pass.
+- Suites that locate files themselves must call `TestModelSizeCap.Gate(path)` (returns `null` over the cap) or
+  `TestModelSizeCap.SkipIfOver(path)` (`[SkippableFact]` only) on the path before opening it.
+  Converted so far: the Inkling-2 finders (`FindGguf`, `FindDraft`, `FindMmproj`), the DoRA norm-pass test,
+  `CudaDenseDecodeQualityGateTests`, `CudaQwen35MoeRealModelTests`, `CudaTurboQuantPrefillDepthGate`,
+  `Gemma4E4BCudaRealModelParityTests`. Guarded by `TestModelSizeCapTests`.
+
 ## Generating the ladder
 
 The fixtures are one small base model requantized once per type, so that a divergence between

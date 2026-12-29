@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Diagnostics;
 using System.Reflection;
 using DotLLM.Core.Attention;
@@ -136,7 +137,7 @@ public sealed class VulkanGroupedSplitKvHostDepthTests
     [SkippableFact]
     public void GroupedSplitKv_MatchesPerHead_AtDepth_OnHost()
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_GQA_HOST_AB_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_GQA_HOST_AB_GGUF");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), "DOTLLM_GQA_HOST_AB_GGUF=<path> to enable (loads the whole file).");
         Skip.IfNot(Environment.GetEnvironmentVariable(VulkanSplitKvAttentionKernel.GqaEnvVar) is null,
             $"{VulkanSplitKvAttentionKernel.GqaEnvVar} must be unset: the test checks the host's own default");

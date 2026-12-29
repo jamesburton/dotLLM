@@ -26,6 +26,9 @@ internal sealed unsafe class DFlashDrafter : IDisposable
 {
     private const int InjectChunkRows = 64;
 
+    /// <summary>Mutant (#2404), also <c>DOTLLM_DFLASH_ZERO_CONTEXT=1</c>: zeroes the captured target features, so the drafter drafts blind. Output must stay the target's greedy text; only acceptance may fall.</summary>
+    internal static bool ZeroContextMutant { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_DFLASH_ZERO_CONTEXT") == "1";
+
     private readonly GgufFile? _ownedFile;
     private readonly IDFlashBackend _backend;
 
@@ -96,7 +99,18 @@ internal sealed unsafe class DFlashDrafter : IDisposable
     public int DraftTokensPerRound
         => DraftTokensOverride is { } o && o >= 1 ? Math.Min(o, BlockSize - 1)
             : int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_DFLASH_DRAFT"), out int n) && n >= 1
-                ? Math.Min(n, BlockSize - 1) : BlockSize - 1;
+                ? Math.Min(n, BlockSize - 1)
+                : RequestedDrafts >= 1 ? Math.Min(RequestedDrafts, BlockSize - 1)
+                : DefaultDrafts >= 1 ? Math.Min(DefaultDrafts, BlockSize - 1) : BlockSize - 1;
+
+    /// <summary>
+    /// The host's default draft width when the user chose none (0 = the whole block). Measured per host: on Vulkan Muse Glimmer 8 beat 15 (a 16-row verify costs
+    /// 1.6 to 1.8 plain steps against 1.2 to 1.5 for 8 rows, while acceptance beyond the 8th draft is rare) (#2430).
+    /// </summary>
+    public int DefaultDrafts { get; set; }
+
+    /// <summary>A caller's explicit K (<c>--speculative-k</c>): always wins over <see cref="DefaultDrafts"/>; the <c>DOTLLM_DFLASH_DRAFT</c> environment variable wins over both.</summary>
+    public int RequestedDrafts { get; set; }
 
     /// <summary>Tests: a draft width for the constructing/calling thread (the environment variable is process-wide).</summary>
     [ThreadStatic] internal static int? DraftTokensOverride;
@@ -413,6 +427,7 @@ internal sealed unsafe class DFlashDrafter : IDisposable
         {
             int n = Math.Min(InjectChunkRows, positions.Length - start);
             var pos = positions.Slice(start, n);
+            if (ZeroContextMutant) new Span<Half>(taps + (long)start * width, n * width).Clear();   // mutant: the drafter sees no target context
             _backend.LoadTaps(taps + (long)start * width, n * width, _taps32);
             Gemm(_fc, _taps32, _feat, n);
             _backend.RmsNorm(_feat, _feat, n, _encNorm);

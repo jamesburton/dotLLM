@@ -233,3 +233,45 @@ extern "C" __global__ void __launch_bounds__(128) dflash_gemv_q6_k_multi_f32(
         if (l == 0) y[(size_t)c * n + row] = s;
     }
 }
+
+// ── Multi-column 16-bit GEMV (BF16 / F16 weights), F32 in / F32 out (#2430) ─────────────────────
+// The drafter's conv_proj / selector_hidden matrices are BF16 and are read in place, 2 bytes per element, widened in
+// registers (a BF16 value is the top half of an F32; an F16 value goes through __half2float): no wider stored copy.
+// One warp per output row, lanes stride over k; weights are read once for every column of the block.
+
+template <bool BF16>
+__device__ __forceinline__ void dflash_gemv_16bit_multi(
+    const uint16_t* __restrict__ weight, const float* __restrict__ x, float* __restrict__ y,
+    const int n, const int k, const int ncols)
+{
+    int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (row >= n) return;
+    const uint16_t* w_row = weight + (size_t)row * k;
+    float acc[DFLASH_MAX_COLS] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int i = lane; i < k; i += 32)
+    {
+        uint16_t raw = w_row[i];
+        float w = BF16 ? __uint_as_float(((uint32_t)raw) << 16) : __half2float(__ushort_as_half(raw));
+        #pragma unroll
+        for (int c = 0; c < DFLASH_MAX_COLS; c++)
+            if (c < ncols) acc[c] += w * x[(size_t)c * k + i];
+    }
+    #pragma unroll
+    for (int c = 0; c < DFLASH_MAX_COLS; c++)
+    {
+        if (c >= ncols) break;
+        float s = dflash_warp_sum(acc[c]);
+        if (lane == 0) y[(size_t)c * n + row] = s;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) dflash_gemv_bf16_multi_f32(
+    const uint16_t* __restrict__ weight, const float* __restrict__ x, float* __restrict__ y,
+    const int n, const int k, const int ncols)
+{ dflash_gemv_16bit_multi<true>(weight, x, y, n, k, ncols); }
+
+extern "C" __global__ void __launch_bounds__(128) dflash_gemv_f16_multi_f32(
+    const uint16_t* __restrict__ weight, const float* __restrict__ x, float* __restrict__ y,
+    const int n, const int k, const int ncols)
+{ dflash_gemv_16bit_multi<false>(weight, x, y, n, k, ncols); }

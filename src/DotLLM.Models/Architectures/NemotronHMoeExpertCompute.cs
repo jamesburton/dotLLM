@@ -55,11 +55,19 @@ internal static unsafe class NemotronHMoeExpertCompute
         ArgumentOutOfRangeException.ThrowIfLessThan(n, 1);
         int inter = moe.MoeIntermediateSize;
         NemotronHTransformerModel.GemmDispatch(UpPointer(moe, expert), moe.UpExpsQuantType, x, mid, inter, expertDim, n, pool, null);
-        if (lora.Adapter is not null && lora.UpLayer >= 0) LoraProjection.Apply(lora.Adapter, lora.UpLayer, lora.UpSite!, x, mid, n, expertDim, inter, pool);
+        if (lora.Adapter is not null && lora.UpLayer >= 0)
+        {
+            LoraProjection.Apply(lora.Adapter, lora.UpLayer, lora.UpSite!, x, mid, n, expertDim, inter, pool, allowDora: lora.UpG != 0);
+            if (lora.UpG != 0) DotLLM.Models.Architectures.DoraScaleCache.Epilogue(lora.UpG, default, mid, n, inter);   // DoRA (#2375): g scales base + delta, before relu^2
+        }
         var m = new Span<float>(mid, n * inter);
         ReluSquared.Execute(m, m);
         NemotronHTransformerModel.GemmDispatch(DownPointer(moe, expert), moe.DownExpsQuantType, mid, y, expertDim, inter, n, pool, null);
-        if (lora.Adapter is not null && lora.DownLayer >= 0) LoraProjection.Apply(lora.Adapter, lora.DownLayer, lora.DownSite!, mid, y, n, inter, expertDim, pool);
+        if (lora.Adapter is not null && lora.DownLayer >= 0)
+        {
+            LoraProjection.Apply(lora.Adapter, lora.DownLayer, lora.DownSite!, mid, y, n, inter, expertDim, pool, allowDora: lora.DownG != 0);
+            if (lora.DownG != 0) DotLLM.Models.Architectures.DoraScaleCache.Epilogue(lora.DownG, default, y, n, expertDim);   // before the router weight multiplies the expert output
+        }
     }
 
     /// <summary>

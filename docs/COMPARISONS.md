@@ -36,6 +36,7 @@ baseline, `b87ca7225` = the PrismML llama.cpp fork (CUDA; the only llama.cpp tha
 | Nemotron 3.5 Bolt 24GB + LiLiCorr | Vulkan, Strix Halo | plain / speculative | 1.02-1.04 / 0.74-0.78 | [2.3](#23-nemotron-35-bolt-24gb-vulkan-strix-halo) |
 | Qwen3.6-35B-A3B UD-Q4_K_M | Vulkan, Strix Halo | plain / MTP K=2..4 (opt-in) | 0.88 / 0.62-0.85 (superseded, see 2.4) | [2.4](#24-qwen36-35b-a3b-vulkan-strix-halo) |
 | Muse Glimmer 1.5 30B INT4 Q4_K, Devstral-24B Q4_K_M, Llama-3.1-8B Q4_K_M (2026-12-19, llama.cpp `79513e8`) | Vulkan, Strix Halo 8060S | pp512, defaults / with opt-in `DOTLLM_VK_Q4_K_PREFILL_Q8_1=1` (medians) | 0.65 / 0.86, 0.48 / 0.67, 0.64 / 0.77 (Llama: round 1 only) | PR #2436 |
+| Mistral 5 Nano 95B-A7B MXFP4-Q8_0 (`nemochonk`) | Vulkan, Strix Halo 8060S | pp512 / tg64 (random-id prompt) | 0.80-1.07 / 0.71-0.73 | [2.12](#212-mistral-5-nano-95b-a7b-mxfp4-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo 8060S | pp512 / pp2048 / tg128 | 0.86 / 0.72 / 0.94-0.96 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo | pp16384 / pp32768 / tg @32K | before #1572: **0.31 / 0.21 / 0.47**; after the sliding-window fix and #1666 (contended session, 2.10): ~0.5-0.63 / ~0.46-0.48 / ~1.1 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo, **2026-11-09 re-measure after #1687** | pp16384 / pp32768 / tg64 @16K | **0.89 / 0.91 / 0.80** (supersedes the two rows above for the deep rows) | [2.11](#211-bench-round-2026-11-09-twil-8b-lfm3-pr-replays) |
@@ -318,6 +319,26 @@ single `-p 16384` / `-p 32768` prefill measured 40.3-40.9 / 23.8-25.3 tok/s with
 | #1717 | OLMoE Q4_K_M base decode (overlay arm not run) | 164-165 tok/s | | | 160 tok/s base (matches) |
 
 Decode of #1693, #1694 and #1688 is unchanged, as claimed (133 / 87 / 22 tok/s).
+
+### 2.12 Mistral 5 Nano 95B-A7B MXFP4-Q8_0, Vulkan, Strix Halo
+
+Source: PRs #2502 (#2501, grouped MXFP4 expert prefill) and #2506 (#2505, dense Q8_0 prefill on the coopmat GEMM), 2026-12-24/25. Model:
+`grokked-it/Mistral-5-Nano-95B-A7B-Preview-GGUF` `Mistral-5-Nano-95B-A7B-MXFP4-Q8_0.gguf` (55 GB). dotLLM `DotLLM.Cli bench --device vulkan -p 512 -n 64 -r 3
+--random-ids` (Release; the CSV records `issue2505-4db367af` for the #2506 rows); llama.cpp Vulkan `llama-bench -ngl 99 -p 512 -n 64 -r 3`, build `bbc3aab (179)`
+(the nemochonk fork at `C:\Development\llama.cpp-nemochonk\build-vk`). Strix Halo 8060S, ResourceLock `gpu` held, no other model resident. Both
+engines prefill random ids (llama-bench's stream; see the prompt-source note above).
+
+| session | dotLLM pp512 | llama.cpp pp512 | dotLLM tg64 | llama.cpp tg64 |
+|---|---|---|---|---|
+| 2026-12-25, #2506 (arms GEMM, GEMV, GEMM) | 524 / 542 (GEMV arm 332) | 509 +/- 21 | 21.6 / 22.3 (GEMV arm 22.0) | 30.6 +/- 0.1 |
+| 2026-12-24, #2502 | 316-373 (per-row experts 124) | 595 +/- 6 | 21.8-22.6 | 28.9 +/- 0.8 |
+| two earlier sessions (#2493 / #2501 work) | not comparable (pre-#2502 code) | 548 +/- 10, 659 +/- 8 | - | - |
+
+- pp512 for the current code (#2506) is 0.80-1.07x llama.cpp: 524-542 against llama.cpp's 509-659 across the four sessions, or 1.03-1.07x within its own
+  session. llama.cpp's pp512 on this box swings about 30 % between sessions, so quote the range.
+- tg64 is 0.71-0.73x (same session). Decode is the open lever; #2506 does not change it.
+- Quality at the same code: KL against the llama.cpp CPU oracle is 1.52e-3 at ctx 512 and 1.08e-3 at ctx 4096. Greedy ids match the CPU host on 3 of 4
+  prompts and llama.cpp on the fourth. See [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md).
 
 ## 3. RTX 3060 12 GB, CUDA
 

@@ -88,7 +88,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (ReferenceEquals(adapter, _loraValidated)) return;
         if (_loraAdmitted is not null && _loraAdmitted.TryGetValue(adapter, out _)) { _loraValidated = adapter; return; }
         if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(VulkanTransformerModel), Config.VocabSize, Config.HiddenSize, VulkanModelSiteSupport.BothDora);   // #2333: embed_tokens / lm_head applied below; a DoRA magnitude on them is refused by site name
-        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanTransformerModel), VulkanModelSiteSupport.BothDora);   // #2171; #2375: layer-site DoRA stays refused, a magnitude on embed_tokens / lm_head is applied (g)
+        if (adapter.HasDora) RequireDoraAcceptable(adapter);   // #2375: dense layer sites apply DoRA (g once per adapter, epilogue after the delta); everything else is refused by name there
         if (_mlaAbsorbed && MlaLoraHeadTmpBf16Override is null) _ = MlaTmpEnvBf16;   // a bad DOTLLM_LORA_TMP fails here (ArgumentException), not mid-forward (#2221)
         if (_weights is null) return;   // not constructed (reflection): class-level capability only
         var layers = _weights.Layers;
@@ -174,7 +174,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// This host's uploader contract (#2215): routed experts packed per (layer, projection) for the packed expert kernel (#2131: <see cref="VulkanLoraAdapter.GetExperts"/> is the
     /// only expert lookup this host makes, so an unpacked contract would stage them where nothing reads them), every other admitted site staged; nothing is applied elsewhere.
     /// </summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanTransformerModel), PackExperts: true, SkipZeroScale: true, ModelSiteDora: true);
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanTransformerModel), PackExperts: true, SkipZeroScale: true, ModelSiteDora: true, LayerSiteDora: true);
 
     /// <summary>This model's contract: <see cref="LoraSiteContract"/> plus its shared-expert count, so a fused plural shared site is split per expert at upload (#2143).</summary>
     private readonly VulkanLoraAdapter.SiteContract _loraSiteContract;
@@ -2901,6 +2901,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             // weight-format path, so a missing Q4_K SPV must not disable Q8_0
             // MMVQ (and vice versa).
             matmulQ4KMmvq = UseQ4KMmvq(device) ? MatMulQ4KMmvqKernel.TryCreate(device, spvDir) : null;
+            Console.Error.WriteLine($"[vulkan] Q4_K decode GEMV: {(matmulQ4KMmvq is null ? "F32-in GEMV (MMVQ off)" : matmulQ4KMmvq.KernelName)} (vendor 0x{device.VendorId:X4}, subgroup {device.SubgroupSize})");
             // Q6_K / Q5_K MMVQ (issue #338), Q2_K / Q3_K MMVQ (issue #339) — same
             // independent-path policy.
             matmulQ6KMmvq = kQuantMmvq ? MatMulQ6KMmvqKernel.TryCreate(device, spvDir) : null;
@@ -2983,6 +2984,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                     ? MatMulQ8_0MmqResidualKernel.TryCreate(device, spvDir)
                     : null;
                 matmulQ4KMmq = MatMulQ4KMmqKernel.TryCreate(device, spvDir);
+                if (matmulQ4KMmq is not null)
+                    Console.Error.WriteLine($"[vulkan] Q4_K dp4a prefill GEMM: {matmulQ4KMmq.ShaderName} (vendor 0x{device.VendorId:X4}; {MatMulQ4KMmqKernel.L128EnvVar}=0/1 overrides)");
                 matmulQ6KMmq = MatMulQ6KMmqKernel.TryCreate(device, spvDir);
                 matmulQ5KMmq = MatMulQ5KMmqKernel.TryCreate(device, spvDir);
                 matmulIq4XsMmq = MatMulIq4XsMmqKernel.TryCreate(device, spvDir);
@@ -3410,6 +3413,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             ropeTheta, ropeDim, ropeVariant, slidingWindow,
             mlaNumHeads, mlaQkNope, mlaQkRope, mlaVHead,
             mlaScale, mlaRopeTheta);
+        model.DFlashSpvDir = spvDir;
         if (hasMoe)
         {
             model._moeIndexedMatmulF16 = MoeIndexedMatmulF32Kernel.TryCreateF16(device, spvDir);
@@ -3608,7 +3612,11 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (model.IsDenseF16KvEligible && model.DefaultKvStorage.IsBlockQuantized())
             model.InitDenseBlockKvKernels(spvDir, model.DefaultKvStorage);   // #1884
         if (config.MuseGlimmer is not null)
+        {
             model._attnGateMul = SigmoidGateMulF32Kernel.Create(device, spvDir);
+            if (EmbedInjectF16Kernel.IsAvailable(spvDir)) model._imgInject = EmbedInjectF16Kernel.Create(device, spvDir);   // #2447
+            model._visionSpvDir = spvDir;
+        }
         if (config.Architecture == DotLLM.Core.Configuration.Architecture.GptOss)
             model.InitGptOss(spvDir);
         if (config.Architecture is DotLLM.Core.Configuration.Architecture.MiMoV2 or DotLLM.Core.Configuration.Architecture.Flint)
@@ -3752,7 +3760,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
 
     /// <summary>
     /// Whether Q4_K decode takes its dp4a MMVQ kernel: <see cref="UseKQuantMmvq"/>, or on AMD the opt-in 16-weights-per-lane shader
-    /// (#2425, <see cref="MatMulQ4KMmvqKernel.SixteenPerLaneEnvVar"/> = 1). The AMD default stays the F32-in GEMV (#801) until the new
+    /// (#2425, <see cref="MatMulQ4KMmvqKernel.SixteenPerLaneEnvVar"/> = 1; the K16 shader is the DEFAULT on Intel, #2471). The AMD default stays the F32-in GEMV (#801) until the new
     /// shader is measured on more than one model. <c>DOTLLM_VULKAN_KQUANT_MMVQ=0</c> turns both off.
     /// </summary>
     internal static bool UseQ4KMmvq(VulkanDevice device) =>
@@ -3763,7 +3771,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     internal static bool ResolveQ4KMmvq(uint vendorId, string? kQuantMmvqEnv, string? k16Env) =>
         kQuantMmvqEnv != "0"
         && (ResolveKQuantMmvq(vendorId, kQuantMmvqEnv)
-            || MatMulQ4KMmvqKernel.ResolveSixteenPerLane(k16Env));
+            || MatMulQ4KMmvqKernel.ResolveSixteenPerLane(k16Env, vendorId));
 
     /// <summary>Pure form of <see cref="UseKQuantMmvq"/> (vendor id + raw env value) so the policy table is testable without a device.</summary>
     internal static bool ResolveKQuantMmvq(uint vendorId, string? envValue) =>
@@ -4403,6 +4411,10 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (config.Architecture == DotLLM.Core.Configuration.Architecture.MuseGlimmer && !allowGptOss)
             throw new NotSupportedException(MuseGlimmerConfig.UnsupportedMessage("Vulkan pipeline-parallel / hybrid"));
 
+        // Mellum (#2504): per-layer YaRN-on-full / plain-on-SWA RoPE has no Vulkan table; the generic host would run it with the wrong RoPE.
+        if (config.Architecture == DotLLM.Core.Configuration.Architecture.Mellum)
+            throw new NotSupportedException(ModelConfig.MellumUnsupportedMessage("Vulkan"));
+
         // MiMo-V2 (#936): V head_dim != QK head_dim, SWA ring + sinks, packed low-bit expert banks - none of it exists in the Vulkan
         // attention/KV/MoE paths. Loading through the dense model would run and be silently wrong.
         if (config.Architecture == DotLLM.Core.Configuration.Architecture.MiMoV2 && !allowGptOss)
@@ -4717,6 +4729,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         int seqLen = tokenIds.Length;
         if (seqLen == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
         EnsureLoraForwardScratch(vkLora, seqLen);
+        PrepareLayerDora(vkLora);   // #2375: DoRA g of the layer sites, uploaded once per staged adapter
         if (VulkanModelSiteLora.AnyActive(vkLora)) ModelSite.Prepare(vkLora, seqLen);   // #2333: the model sites' own F32 tmp, sized before anything is recorded
         // The LoRA delta kernels' descriptor caches grow without bound within a forward (#2143: chained pools, no mid-forward throw) but never evict, so the sets of a previous adapter are dead weight:
         // switching adapters starts from empty caches.
@@ -4764,6 +4777,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         if (LoraScale.IsZero(adapter)) return;   // #2131: the forward runs the base path for it; nothing to upload
         var vkLora = _loraCache.GetOrAdd(adapter, ChooseLoraFactorFormat(adapter), _loraSiteContract, keep);   // the forward's own key (#2215, #2159): one upload
         EnsureLoraForwardScratch(vkLora, rows);
+        PrepareLayerDora(vkLora);   // #2375
         if (VulkanModelSiteLora.AnyActive(vkLora)) ModelSite.Prepare(vkLora, rows);   // #2333
     }
 
@@ -5542,6 +5556,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         //    buffer (see RecordEmbeddingGather below).
         ValidateTokenIds(tokenIds);
         UploadPositions(positions);
+        _imgActive = false;
+        if (_imageSpans is not null) StageImageRows(positions);   // #2447: before recording (a grown buffer invalidates the descriptor caches)
 
         // Gemma-4 dense-PLE (#734): build the per-layer input tensor on the host (exact CPU-oracle code) and
         // upload it BEFORE recording. Also size the cacheless shared-KV donor stash here (growth invalidates the
@@ -5592,9 +5608,12 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         {
             RecordEmbeddingGather(cmdBuf, tokenIds);
             BarrierAfterEmbeddingGather(cmdBuf);
+            if (_imgActive && ImageMutant == ImageInjectMutant.BeforeEmbedLora) RecordImageInject(cmdBuf, seqLen);   // mutant only
             // #2333: the embed_tokens LoRA delta joins the gathered base rows BEFORE the Gemma embedding scale (PEFT: the scale multiplies the adapted lookup).
             if (_currentLora is not null && ModelSiteMutantOrder != ModelSiteLoraMutantOrder.EmbeddingAfterScale)
                 ModelSite.ApplyEmbedding(cmdBuf, _currentLora, tokenIds, _state.HiddenState, Config.VocabSize, hiddenSize);
+            // #2447: image rows replace the token rows here, after the token-embedding delta (which must not touch them) and before the embedding norm (which they take).
+            if (_imgActive && ImageMutant == ImageInjectMutant.None) RecordImageInject(cmdBuf, seqLen);
         }
 
         // Gemma sqrt(hidden) embedding scaling — multiply the gathered
@@ -5614,6 +5633,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             _rmsnorm.Record(cmdBuf, _state.HiddenState, Gemma4OnesVec(), _state.HiddenState,
                 rowCount: seqLen, n: hiddenSize, eps: eps);
             BarrierComputeToCompute(cmdBuf);
+            if (_imgActive && ImageMutant == ImageInjectMutant.AfterNorm) RecordImageInject(cmdBuf, seqLen);   // mutant only
         }
         if (_currentLora is not null && !seedFromHidden && ModelSiteMutantOrder == ModelSiteLoraMutantOrder.EmbeddingAfterScale)
             ModelSite.ApplyEmbedding(cmdBuf, _currentLora, tokenIds, _state.HiddenState, Config.VocabSize, hiddenSize);   // mutant only: delta after the embedding scale
@@ -6388,6 +6408,24 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         {
             var rows = FinishDiffusionForward(cmdBuf, seqLen, hiddenSize, vocabSize, eps, deviceId);
             if (RoutingTap is not null) FlushRoutingTap(seqLen);   // test seam (#2143): the all-row head submits and waits inside; it skipped the flush (prefill taps were empty)
+            if (taps is not null)
+            {
+                // The all-row head submitted and waited: deliver the deferred taps recorded in that command buffer. They were silently dropped here, so a
+                // DFlash verify (2..BlockSize rows) never injected its target features and every later draft block ran on a stale context (#2430).
+                try
+                {
+                    if (!tapState!.Immediate) tapState.DeliverDeferred(positions);
+                }
+                catch
+                {
+                    rows.Dispose();
+                    throw;
+                }
+                finally
+                {
+                    tapState!.End();
+                }
+            }
             return rows;
         }
 
@@ -7082,6 +7120,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _relu2glu?.InvalidateDescriptorCache();
         _embedScale?.InvalidateDescriptorCache();
         _attnGateMul?.InvalidateDescriptorCache();
+        _imgInject?.InvalidateDescriptorCache();
         _embedGatherQ8?.InvalidateDescriptorCache();
         _add.InvalidateDescriptorCache();
         _biasAdd.InvalidateDescriptorCache();
@@ -9978,7 +10017,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     /// path needs a separate scale parameter.
     /// </para>
     /// </remarks>
-    private void MaybeApplyLoraDelta(
+    private void MaybeApplyLoraDeltaOnly(
         nint cmdBuf, int layer, string projName,
         VulkanDevice.Buffer x, VulkanDevice.Buffer y,
         int seqLen, int inputDim, int outputDim)
@@ -11911,6 +11950,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
 
         _tapState?.Dispose();
         _g4mtp?.Dispose();
+        DisposeDFlash();
         _diffusionLogits?.Dispose();
         _diffusionScSig?.Dispose();
         _pkvStore?.Dispose();
@@ -11923,6 +11963,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _weights.Dispose();
 
         _loraDeltaGemvFused?.Dispose();
+        _doraEpilogue?.Dispose();
+        _doraCache?.Dispose();
         _modelSite?.Dispose();
         DisposeLoraW16Kernels();
         _moeSigmoidGatedAdd?.Dispose();
@@ -12008,6 +12050,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _attentionQPosTiledKvF16?.Dispose();
         _gptOss?.Dispose();
         _attnGateMul?.Dispose();
+        DisposeVision();
         _ropeYarnInvFreq?.Dispose();
         _rope.Dispose();
         _ropeInvFreq?.Dispose();

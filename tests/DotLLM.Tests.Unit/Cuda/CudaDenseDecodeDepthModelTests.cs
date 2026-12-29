@@ -88,7 +88,7 @@ public sealed unsafe class CudaDenseDecodeDepthModelTests
 
     private (GgufFile gguf, DotLLM.Core.Models.ModelConfig config, int[] prompt) Load()
     {
-        string path = Environment.GetEnvironmentVariable("DOTLLM_SMOLLM_Q8_GGUF")
+        string path = TestModelSizeCap.EnvPath("DOTLLM_SMOLLM_Q8_GGUF")
             ?? TestFixtureResolver.ResolveFile([], "QuantFactory", "SmolLM-135M-GGUF", ["SmolLM-135M.Q8_0.gguf"], null).Path ?? "";
         Skip.If(!File.Exists(path), $"SmolLM-135M Q8_0 GGUF not found at {path}");
         var gguf = GgufFile.Open(path);

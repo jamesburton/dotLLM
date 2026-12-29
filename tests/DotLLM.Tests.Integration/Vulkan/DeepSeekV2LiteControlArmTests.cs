@@ -64,7 +64,7 @@ public sealed class DeepSeekV2LiteControlArmTests
     {
         var q4 = TestFixtureResolver.ResolveFile("DOTLLM_DEEPSEEK_V2_LITE_Q4_K_M_GGUF", "mradermacher", "DeepSeek-V2-Lite-GGUF", "DeepSeek-V2-Lite.Q4_K_M.gguf");
         Skip.If(!q4.Found, "no Q4_K_M");
-        string? ctl = Environment.GetEnvironmentVariable("DOTLLM_DSV2_DECODED_CONTROL_GGUF");
+        string? ctl = TestModelSizeCap.EnvPath("DOTLLM_DSV2_DECODED_CONTROL_GGUF");
         Skip.If(string.IsNullOrEmpty(ctl) || !File.Exists(ctl), "DOTLLM_DSV2_DECODED_CONTROL_GGUF not set");
         Skip.IfNot(VulkanDevice.IsAvailable(), "no vulkan");
         string spv = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "spv"));

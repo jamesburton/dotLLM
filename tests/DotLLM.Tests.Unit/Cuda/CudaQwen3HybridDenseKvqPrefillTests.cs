@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Runtime.InteropServices;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Tensors;
@@ -233,7 +234,7 @@ public sealed class CudaQwen3HybridDenseKvqPrefillTests
     private static Loaded LoadModel(KvCacheDType keys, KvCacheDType values)
     {
         string? ptxDir = SkipUnlessCuda();
-        string? path = Environment.GetEnvironmentVariable(ModelPathEnvVar);
+        string? path = TestModelSizeCap.EnvPath(ModelPathEnvVar);
         Skip.If(string.IsNullOrWhiteSpace(path) || !File.Exists(path), $"Set {ModelPathEnvVar} to a Bonsai-2 PQ2_0 GGUF.");
 
         var gguf = GgufFile.Open(path!);

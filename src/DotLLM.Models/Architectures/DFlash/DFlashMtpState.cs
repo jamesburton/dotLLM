@@ -18,6 +18,9 @@ namespace DotLLM.Models.Architectures.DFlash;
 /// </remarks>
 internal sealed unsafe class DFlashMtpState : IMtpState
 {
+    /// <inheritdoc/>
+    public bool KeepsContextWhilePlain => true;
+
     private readonly DFlashDrafter _drafter;
     private readonly int _kvDim;
     private nint _ring;            // [layer][K|V][capacity][kvDim] Half
@@ -33,7 +36,9 @@ internal sealed unsafe class DFlashMtpState : IMtpState
     private bool _disposed;
 
     // DOTLLM_DFLASH_TRACE=1: per-request draft / inject wall time on stderr at dispose.
-    private static readonly bool Trace = Environment.GetEnvironmentVariable("DOTLLM_DFLASH_TRACE") == "1";
+    private static readonly bool Trace = Environment.GetEnvironmentVariable("DOTLLM_DFLASH_TRACE") is "1" or "2";
+    // DOTLLM_DFLASH_TRACE=2: one line per drafted block (position, last token, draft ids) for cross-host comparison.
+    private static readonly bool TraceDrafts = Environment.GetEnvironmentVariable("DOTLLM_DFLASH_TRACE") == "2";
     private long _draftTicks, _injectTicks;
     private int _drafts, _injects, _injectRows;
     private static readonly int[] CoverageCuts = [16384, 32768, 65536, 98304, 131072, 151936];
@@ -150,8 +155,33 @@ internal sealed unsafe class DFlashMtpState : IMtpState
     /// <param name="slot">Index into <see cref="DFlashDrafter.TargetLayers"/>.</param>
     /// <param name="hidden">The target hidden row.</param>
     public void CaptureTap(int row, int slot, ReadOnlySpan<float> hidden)
-        => TensorPrimitives.ConvertToHalf(hidden,
+    {
+        TensorPrimitives.ConvertToHalf(hidden,
             new Span<Half>(_taps + (long)row * _drafter.TapRowWidth + (long)slot * _drafter.HiddenSize, _drafter.HiddenSize));
+        if (DumpDir is not null)
+        {
+            if (slot == 0 && row == 0) _dumpForward++;
+            if (_dumpForward == DumpForward)
+            {
+                using var fs = new FileStream(Path.Combine(DumpDir, $"taps_f{DumpForward}_slot{slot}.f32"), FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite);
+                fs.Seek((long)row * hidden.Length * sizeof(float), SeekOrigin.Begin);
+                fs.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(hidden));
+            }
+        }
+        if (TraceDrafts && row is 0 or 5 && _tapDumps++ < 16)
+        {
+            float amax = 0, ss = 0; int bad = 0;
+            foreach (float v in hidden) { if (!float.IsFinite(v)) bad++; else { amax = MathF.Max(amax, MathF.Abs(v)); ss += v * v; } }
+            Console.Error.WriteLine($"[dflash-tap] row={row} slot={slot} absmax={amax:G6} rms={MathF.Sqrt(ss / hidden.Length):G6} nonfinite={bad} v0..3={hidden[0]:G6},{hidden[1]:G6},{hidden[2]:G6},{hidden[3]:G6}");
+        }
+    }
+    private int _tapDumps, _dumpForward;
+    private static readonly int DumpForward = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_DFLASH_DUMP_FWD"), out int n) ? n : 1;
+    // DOTLLM_DFLASH_DUMP_TAPS=<dir>: the first forward's F32 tap rows per slot (taps_slot<S>.f32, row-major) for cross-host comparison.
+    private static readonly string? DumpDir = Environment.GetEnvironmentVariable("DOTLLM_DFLASH_DUMP_TAPS") is { Length: > 0 } d ? Directory.CreateDirectory(d).FullName : null;
+
+    /// <summary>Test seam: the F16 tap row <paramref name="row"/> (<see cref="DFlashDrafter.TapRowWidth"/> wide) of the last forward, before it is trimmed.</summary>
+    internal ReadOnlySpan<Half> TapRowForTest(int row) => new(_taps + (long)row * _drafter.TapRowWidth, _drafter.TapRowWidth);
 
     /// <summary>Injects the first <paramref name="positions"/>.Length captured rows (llama.cpp's KV-injection pass).</summary>
     /// <param name="positions">Position of each captured row.</param>
@@ -204,6 +234,7 @@ internal sealed unsafe class DFlashMtpState : IMtpState
                     _tallyTotal++;
                     for (int c = 0; c < CoverageCuts.Length; c++) if (t < CoverageCuts[c]) _tally[c]++;
                 }
+            if (TraceDrafts) Console.Error.WriteLine($"[dflash-draft] pos={position} last={tokenId} drafts=[{string.Join(",", _draft.AsSpan(0, _draftCount).ToArray())}]");
             _draftStart = position;
             return _draft[0];
         }

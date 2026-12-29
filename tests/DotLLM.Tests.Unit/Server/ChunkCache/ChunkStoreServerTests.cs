@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -155,7 +156,7 @@ public sealed class ChunkStoreServerTests : IDisposable
     [Trait("Category", "Benchmark")]
     public void EncodeTime_RealModel_Measured()
     {
-        string? gguf = Environment.GetEnvironmentVariable("DOTLLM_CHUNK_TIMING_GGUF");
+        string? gguf = TestModelSizeCap.EnvPath("DOTLLM_CHUNK_TIMING_GGUF");
         Skip.If(string.IsNullOrEmpty(gguf) || !File.Exists(gguf), "DOTLLM_CHUNK_TIMING_GGUF not set");
         int threads = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_CHUNK_TIMING_THREADS"), out int t) ? t : 8;
         var options = new ServerOptions { Model = gguf!, ModelId = "timing", Device = "cpu", Threads = threads, UsePaged = false, ChunkCache = ChunkCacheOptions.Create(true, null) };

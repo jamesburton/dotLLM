@@ -658,7 +658,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
     /// Most rows one forward projects through the LM head. Each row is its own in-place GEMV: a batched projection of a quantized
     /// LM head would expand the whole vocab x hidden matrix into a scratch sized for layer projections (#1099).
     /// </summary>
-    internal const int MaxLogitRows = 8;
+    internal const int MaxLogitRows = 16;   // a DFlash2 block verifies 16 rows (#2430)
 
     /// <summary>Whether this model's F16 GEMMs accumulate in FP16 (#2295). Test seam.</summary>
     internal bool UsesFp16Accumulate => CudaGemm.Uses16F(_cublas.Handle);
@@ -4845,12 +4845,17 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
             throw new NotSupportedException(ModelConfig.Glm4MoeUnsupportedMessage("CUDA"));
         if (config.Architecture == Architecture.Ricursive)
             throw new NotSupportedException(RicursiveConfig.UnsupportedMessage("CUDA"));
+        if (config.Architecture == Architecture.NemoChonk)
+            throw new NotSupportedException(NemoChonkConfig.UnsupportedMessage("CUDA"));
+        if (config.Architecture == Architecture.Mellum)
+            throw new NotSupportedException(ModelConfig.MellumUnsupportedMessage("CUDA"));
         if (config.Architecture == Architecture.Olala)
             throw new NotSupportedException(
                 "The olala architecture (OVHcloud Olala) cannot run on the generic CudaTransformerModel: it has Mamba-3 MIMO and differential-TPA mixers, "
                 + "a geodesic residual and a latent sigmoid-router MoE. It runs through CudaModelLoader.CreateFromGguf (CudaOlalaTransformerModel, issue #1984).");
         if (config.Architecture == Architecture.Inkling2)
-            throw new NotSupportedException(Inkling2Config.UnsupportedMessage("CUDA"));
+            throw new NotSupportedException("The inkling2 architecture is not run by the generic CUDA transformer: load it through CudaModelLoader.CreateFromGguf, which routes it to CudaInkling2TransformerModel "
+                                            + "(text prefill + decode with runtime LoRA, issue #2165). Loading it through the generic path would silently run a different model.");
         if (config.Architecture == Architecture.GraniteMoe)
             throw new NotSupportedException(
                 "Architecture GraniteMoe (Granite-3.x MoE, GGUF granitemoe) is not supported on the CUDA backend: the "
@@ -6082,6 +6087,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         if (_disposed) return;   // idempotent: a refusal path and a finally may both dispose (#1892)
         _disposed = true;
         _context.MakeCurrent();
+        DisposeDFlash();            // the drafter first: its buffers and kernels use this model's stream
         _tapState?.Dispose();   // after MakeCurrent: cuMemFreeHost needs the context
         CudaMemTrace.Dump("CudaTransformerModel.Dispose");
         ReportLaunchProfile();

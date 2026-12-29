@@ -48,7 +48,7 @@ public sealed class VulkanMmvqShareGreedyParityHarness
         Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan loader or physical device available on this host.");
 
         string spvDir = ResolveSpvDir();
-        string modelPath = Environment.GetEnvironmentVariable("DOTLLM_VULKAN_SHARE_GREEDY_MODEL") is { Length: > 0 } mp
+        string modelPath = TestModelSizeCap.EnvPath("DOTLLM_VULKAN_SHARE_GREEDY_MODEL") is { Length: > 0 } mp
             ? mp : _fixture.FilePath;
         int steps = int.TryParse(
             Environment.GetEnvironmentVariable("DOTLLM_VULKAN_SHARE_GREEDY_STEPS"), out int s) && s > 0 ? s : 128;

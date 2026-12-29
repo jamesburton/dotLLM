@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Text.Json;
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Tensors;
@@ -30,8 +31,8 @@ public sealed class Inkling2RealModelTests
 
     internal static string? FindGguf()
     {
-        string? env = Environment.GetEnvironmentVariable("DOTLLM_INKLING2_NVFP4_GGUF");
-        if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
+        string? env = TestModelSizeCap.EnvPath("DOTLLM_INKLING2_NVFP4_GGUF");
+        if (!string.IsNullOrEmpty(env) && File.Exists(env)) return TestModelSizeCap.Gate(env);   // #2450
         string hub = Environment.GetEnvironmentVariable("HF_HUB_CACHE")
             ?? Path.Combine(Environment.GetEnvironmentVariable("HF_HOME") is { Length: > 0 } h ? h : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cache", "huggingface"), "hub");
         string snaps = Path.Combine(hub, "models--ggml-org--Inkling-2-Mini-GGUF", "snapshots");
@@ -39,7 +40,7 @@ public sealed class Inkling2RealModelTests
         foreach (var d in Directory.GetDirectories(snaps))
         {
             string p = Path.Combine(d, "Inkling-2-Mini-NVFP4.gguf");
-            if (File.Exists(p)) return p;
+            if (File.Exists(p)) return TestModelSizeCap.Gate(p);   // #2450
         }
         return null;
     }
@@ -50,6 +51,12 @@ public sealed class Inkling2RealModelTests
     {
         string path = Path.Combine(OracleDir, file ?? Environment.GetEnvironmentVariable("DOTLLM_INKLING2_KLD") ?? "nvfp4-passage-c256-fa-off.kld");
         if (!File.Exists(path)) return null;
+        return LoadKlRefAt(path);
+    }
+
+    /// <summary>Reads the header and token ids of a llama.cpp <c>--kl-divergence-base</c> file at an absolute path.</summary>
+    internal static KlRef LoadKlRefAt(string path)
+    {
         using var f = File.OpenRead(path);
         using var br = new BinaryReader(f);
         if (new string(br.ReadChars(8)) != "_logits_") throw new InvalidDataException("not a llama.cpp logits file");

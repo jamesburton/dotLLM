@@ -94,7 +94,7 @@ public sealed class VulkanResidentModelKvChurnTests
 
     private static string? FindLlama32_1B_Q8_0()
     {
-        string? overridePath = Environment.GetEnvironmentVariable("DOTLLM_LLAMA32_1B_Q8_0_GGUF");
+        string? overridePath = TestModelSizeCap.EnvPath("DOTLLM_LLAMA32_1B_Q8_0_GGUF");
         if (!string.IsNullOrEmpty(overridePath))
             return File.Exists(overridePath) ? overridePath : null;
 

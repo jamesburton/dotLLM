@@ -615,7 +615,7 @@ public sealed class RealHfSafetensorsEndToEndVulkanTests
     {
         if (envVar is not null)
         {
-            string? env = Environment.GetEnvironmentVariable(envVar);
+            string? env = TestModelSizeCap.EnvPath(envVar);
             if (!string.IsNullOrWhiteSpace(env) && ContainsSafetensorsCheckpoint(env))
                 return env;
         }

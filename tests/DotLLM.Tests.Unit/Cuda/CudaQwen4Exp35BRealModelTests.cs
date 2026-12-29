@@ -217,6 +217,9 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         Assert.NotEmpty(prof);
     }
 
+    /// <summary>Extra 2048-row prefills allowed for the frozen split to finish calibrating before the repeat is compared (#2270).</summary>
+    private const int MaxCalibrationForwards = 6;
+
     /// <summary>
     /// #2292 / #2270: a 2048-row prefill, three times in one model (DOTLLM_CUDA_MOE_SPLIT selects the split mode): pp tok/s per run, the per-stage breakdown of
     /// the last run (where a 2048-row forward spends its time), and whether runs 2 and 3 (the second and third call of the same prompt) give bit-identical logits.
@@ -240,6 +243,21 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         Dictionary<string, double>? prof = null;
         for (int run = 0; run < 3; run++)
         {
+            // Frozen repeats within a process only once EVERY ring's cost model has frozen, and there is one ring (one calibration of 8 prefill-sized CPU legs) per bank layout:
+            // the UD-Q4_K_M file has 3-4 layouts, and a layout with few CPU layers (8 IQ4_XS layers at DOTLLM_N_CPU_MOE=27) has no slack in one 2048-row forward (a leg with no CPU
+            // part or under 32 assignments does not count). Run 0 is the calibration run, so the compared runs start after the calibration has finished; the loop is bounded, and
+            // a model that never calibrates fails here, with the counts, instead of as 248319 differing logits.
+            if (run == 1)
+            {
+                int extra = 0;
+                output.WriteLine($"calibration after run 0: {cuda.MoeSplitCalibrationStatus}");
+                for (; extra < MaxCalibrationForwards && !cuda.MoeSplitCalibrated; extra++)
+                {
+                    using var warm = cuda.Forward(ids, pos, -1, cuda.CreateKvCache(4096), lastTokenLogitsOnly: true);
+                    output.WriteLine($"calibration warm-up {extra + 1}: {cuda.MoeSplitCalibrationStatus}");
+                }
+                Assert.True(cuda.MoeSplitCalibrated, $"the frozen split did not finish calibrating in {1 + MaxCalibrationForwards} prefills (legs counted per ring: {cuda.MoeSplitCalibrationStatus}); a repeat cannot be compared");
+            }
             var kv = cuda.CreateKvCache(4096);
             if (run == 2) { prof = new Dictionary<string, double>(); cuda.Q4StageProfile = prof; }
             var sw = System.Diagnostics.Stopwatch.StartNew();

@@ -22,9 +22,9 @@
 // 2 subgroups. Same SPIR-V serves both, which matters because this kernel is
 // part of the Strix handoff base.
 //
-// Correctness note: the cross-subgroup step requires gl_NumSubgroups <=
-// gl_SubgroupSize so a single subgroup can absorb all partials. With 128 threads
-// that holds for any subgroupSize >= 12 (128/32=4 <= 32; 128/64=2 <= 64).
+// Correctness note: the cross-subgroup step folds the partials with a strided loop
+// (pi += gl_SubgroupSize), so it is exact for ANY subgroup width, including widths
+// narrower than gl_NumSubgroups (e.g. SIMD8: 16 partials over 8 lanes, #2468).
 //
 // Dispatch is unchanged: one workgroup per output row, 128 threads.
 
@@ -96,9 +96,7 @@ void main() {
     barrier();
 
     if (gl_SubgroupID == 0u) {
-        float v = (gl_SubgroupInvocationID < gl_NumSubgroups)
-            ? partials[gl_SubgroupInvocationID]
-            : 0.0;
+        float v = 0.0; for (uint pi = gl_SubgroupInvocationID; pi < gl_NumSubgroups; pi += gl_SubgroupSize) v += partials[pi];
         float total = subgroupAdd(v);
         if (subgroupElect()) y[m] = total * scale;
     }

@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Text.Json;
 using DotLLM.Cpu.Kernels.Experimental;
 using DotLLM.Cpu.Threading;
@@ -20,7 +21,7 @@ public sealed class LittleBitRealCheckpointTests(ITestOutputHelper output)
 {
     private static string? CheckpointFile()
     {
-        string? dir = Environment.GetEnvironmentVariable("DOTLLM_LITTLEBIT_CKPT");
+        string? dir = TestModelSizeCap.EnvPath("DOTLLM_LITTLEBIT_CKPT");
         if (string.IsNullOrEmpty(dir))
             dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
                 ".dotllm", "test-cache", "littlebit-qwen3-0.6b-055");

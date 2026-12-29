@@ -63,6 +63,28 @@ public sealed class MoeSplitCostModelTests
         Assert.NotEqual(frozen, m.MeasuredCpuMsPerAssignment);                  // still recorded for the log
     }
 
+    /// <summary>
+    /// #2270: the calibration count is what a repeat test must wait on. A ring whose layout has few CPU layers does not freeze after one prefill (one leg per layer
+    /// per chunk), and legs with an empty or small CPU part count for nothing, so "one prefill has run" does not mean "frozen".
+    /// </summary>
+    [Fact]
+    public void Calibration_counts_only_prefill_sized_legs_and_freezes_at_the_eighth()
+    {
+        var m = new MoeSplitCostModel(MoeSplitMode.Frozen);
+        m.ObserveCpu(1.0, 0);                                                  // no CPU part
+        m.ObserveCpu(1.0, MoeSplitCostModel.CalibrationMinAssignments - 1);    // under the minimum
+        Assert.Equal(0, m.CalibratedObservations);
+        for (int i = 1; i < MoeSplitCostModel.CalibrationObservations; i++)
+        {
+            m.ObserveCpu(MoeSplitCostModel.CalibrationMinAssignments * 0.2, MoeSplitCostModel.CalibrationMinAssignments);
+            Assert.Equal(i, m.CalibratedObservations);
+            Assert.False(m.Frozen);
+        }
+        m.ObserveCpu(MoeSplitCostModel.CalibrationMinAssignments * 0.2, MoeSplitCostModel.CalibrationMinAssignments);
+        Assert.True(m.Frozen);
+        Assert.Equal(MoeSplitCostModel.CalibrationObservations, m.CalibratedObservations);
+    }
+
     /// <summary>Control: before it freezes the frozen model does move with timing (so the freeze, not the fixture, is what holds it still).</summary>
     [Fact]
     public void Frozen_model_moves_while_calibrating()

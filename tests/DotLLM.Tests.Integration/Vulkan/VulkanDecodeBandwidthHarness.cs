@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Diagnostics;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Tensors;
@@ -45,7 +46,7 @@ public sealed class VulkanDecodeBandwidthHarness
         Skip.If(Environment.GetEnvironmentVariable("DOTLLM_SKIP_VULKAN") == "1", "DOTLLM_SKIP_VULKAN=1");
         Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan loader or physical device available.");
 
-        string? modelPath = Environment.GetEnvironmentVariable("DOTLLM_VULKAN_PERF_MODEL");
+        string? modelPath = TestModelSizeCap.EnvPath("DOTLLM_VULKAN_PERF_MODEL");
         Skip.If(string.IsNullOrEmpty(modelPath) || !File.Exists(modelPath), $"DOTLLM_VULKAN_PERF_MODEL not found: {modelPath}");
 
         string spvDir = ResolveSpvDir();
