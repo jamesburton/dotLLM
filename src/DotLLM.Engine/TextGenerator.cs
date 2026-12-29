@@ -463,6 +463,9 @@ public sealed partial class TextGenerator
         // Diagnostic (#2239): forces the MTP K regardless of flags.
         if (int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_MTP_K"), out int envK) && envK >= 1)
             _mtpCandidates = Math.Min(envK, MtpCostModel.MaxK);
+        // An explicit K widens a block drafter whose default is narrower (#2430): done before the cap below.
+        if ((speculativeCandidates is not null || envK >= 1) && model is DotLLM.Core.Models.IMtpDraftWidth widthModel && model.SupportsMtp)
+            widthModel.SetMtpDraftWidth(_mtpCandidates);
         if (model.SupportsMtp && _mtpCandidates > model.MtpMaxDraftTokens)
         {
             Console.Error.WriteLine($"[mtp] K={_mtpCandidates} exceeds the {model.MtpMaxDraftTokens} drafts this model's drafter produces per round; using K={model.MtpMaxDraftTokens}.");
@@ -656,11 +659,12 @@ public sealed partial class TextGenerator
         // MTP needs the whole sequence absorbed into its head from position 0 (issue #469). A
         // prefix-cache hit skips the cached prefix's forward, so it decodes with MTP only when the
         // snapshot kept the head state that absorbed that prefix (issue #1088).
-        var mtpGate = GateFor(pipeline.IsStochastic, adapter)?.ForContext(promptLen);
+        bool greedyPinned = IsGreedyGatePinned(pipeline.IsStochastic);   // #2479: greedy requests take a timing-free MTP decision
+        var mtpGate = greedyPinned ? null : GateFor(pipeline.IsStochastic, adapter)?.ForContext(promptLen);
         var resumedMtp = TakeResumedMtpState();
         // The prefix-hit condition goes first: a context-gated drafter (IContextGatedMtp) attaches inside ShouldUseMtp, and a hit without a resumed head cannot speculate anyway.
         bool useMtp = (cachedTokenCount == 0 || resumedMtp is not null) && ShouldUseMtp(captureLogprobs, (int)Math.Min((long)promptLen + maxTokens, int.MaxValue), adapter)
-            && (mtpGate?.ShouldUseMtp(maxTokens) ?? true);
+            && (greedyPinned ? MtpAdaptiveGate.PinnedShouldUseMtp(_model.MtpGatePriorBytes, maxTokens) : mtpGate?.ShouldUseMtp(maxTokens) ?? true);
         TraceGate(mtpGate, pipeline.IsStochastic, useMtp, captureLogprobs, cachedTokenCount);
         if (useMtp)
             _model.TrySetAllRowLogitsLimit(Math.Max(_mtpCandidates, HybridWindow) + 1);
@@ -675,7 +679,7 @@ public sealed partial class TextGenerator
         // the zero-GC-pressure guarantee on the inference hot path.
         int stopTailSize = ComputeStopTailSize(stopConditions);
         char[] stopScratch = ArrayPool<char>.Shared.Rent(stopTailSize);
-        DotLLM.Core.Models.IMtpState? mtpState = AcquireRequestMtpState(useMtp, snapshotAt, cachedTokenCount, resumedMtp, useHybrid, mtpGate, kvCache);
+        DotLLM.Core.Models.IMtpState? mtpState = AcquireRequestMtpState(useMtp, snapshotAt, cachedTokenCount, resumedMtp, useHybrid, mtpGate, kvCache, greedyPinned);
 
         try
         {
@@ -1044,7 +1048,8 @@ public sealed partial class TextGenerator
                 int extWindow = HybridWindow;
                 int[] extBuffer = hybrid is null ? [] : ArrayPool<int>.Shared.Rent(extWindow);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(Math.Max(_mtpCandidates, extWindow) + 1);
-                var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG) : null;
+                var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG, keepContextWhenClosed: mtpState!.KeepsContextWhilePlain) : null;
+                MtpWarmUp.EnsureWarm(_model, kvCache, mtpState!, Math.Min(_mtpCandidates, _model.MtpMaxDraftTokens));   // block drafters: first-use pipelines before the timed rounds (#2430)
                 try
                 {
                     int step = 1;
@@ -1056,7 +1061,8 @@ public sealed partial class TextGenerator
                         if (pos >= cacheSize) break;
 
                         // The measured MTP round cost per token is above plain decode's: finish this request on the plain loop below.
-                        if (mtpCtl is not null && mtpCtl.ShouldFallBack(mtpGate!.PlainMsPerToken)) { mtpFallbackStep = step; mtpCtl.RecordFallback(); break; }
+                        if (mtpCtl is { KeepsContextWhenClosed: true }) mtpCtl.UpdateClosedState(mtpGate!.PlainMsPerToken);   // block drafters: pause and re-probe in place (#2430)
+                        else if (mtpCtl is not null && mtpCtl.ShouldFallBack(mtpGate!.PlainMsPerToken)) { mtpFallbackStep = step; mtpCtl.RecordFallback(); break; }
 
                         int remaining = maxTokens - step;
                         int k = mtpCtl?.NextK(remaining) ?? Math.Min(_mtpCandidates, remaining);
@@ -1327,11 +1333,12 @@ public sealed partial class TextGenerator
         long kvBytes = GetKvCacheBytes(kvCache);
 
         // Hybrid mode: same gating as the non-streaming path, MTP on a prefix hit included (issue #1088).
-        var mtpGate = GateFor(pipeline.IsStochastic, adapter)?.ForContext(promptLen);
+        bool greedyPinned = IsGreedyGatePinned(pipeline.IsStochastic);   // #2479: greedy requests take a timing-free MTP decision
+        var mtpGate = greedyPinned ? null : GateFor(pipeline.IsStochastic, adapter)?.ForContext(promptLen);
         var resumedMtp = TakeResumedMtpState();
         // The prefix-hit condition goes first: a context-gated drafter (IContextGatedMtp) attaches inside ShouldUseMtp, and a hit without a resumed head cannot speculate anyway.
         bool useMtp = (cachedTokenCount == 0 || resumedMtp is not null) && ShouldUseMtp(captureLogprobs, (int)Math.Min((long)promptLen + maxTokens, int.MaxValue), adapter)
-            && (mtpGate?.ShouldUseMtp(maxTokens) ?? true);
+            && (greedyPinned ? MtpAdaptiveGate.PinnedShouldUseMtp(_model.MtpGatePriorBytes, maxTokens) : mtpGate?.ShouldUseMtp(maxTokens) ?? true);
         TraceGate(mtpGate, pipeline.IsStochastic, useMtp, captureLogprobs, cachedTokenCount);
         if (useMtp)
             _model.TrySetAllRowLogitsLimit(Math.Max(_mtpCandidates, HybridWindow) + 1);
@@ -1347,7 +1354,7 @@ public sealed partial class TextGenerator
         // normal completion, exception, or consumer-side cancellation (Dispose of the enumerator).
         int stopTailSize = ComputeStopTailSize(stopConditions);
         char[] stopScratch = ArrayPool<char>.Shared.Rent(stopTailSize);
-        DotLLM.Core.Models.IMtpState? mtpState = AcquireRequestMtpState(useMtp, snapshotAt, cachedTokenCount, resumedMtp, useHybrid, mtpGate, kvCache);
+        DotLLM.Core.Models.IMtpState? mtpState = AcquireRequestMtpState(useMtp, snapshotAt, cachedTokenCount, resumedMtp, useHybrid, mtpGate, kvCache, greedyPinned);
         var generatedIds = new List<int>(maxTokens);
         long prefillTicks = 0;
         long decodeTicks = 0;
@@ -1651,7 +1658,8 @@ public sealed partial class TextGenerator
                 int extWindow = HybridWindow;
                 int[] extBuffer = hybrid is null ? [] : ArrayPool<int>.Shared.Rent(extWindow);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(Math.Max(_mtpCandidates, extWindow) + 1);
-                var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG) : null;
+                var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG, keepContextWhenClosed: mtpState!.KeepsContextWhilePlain) : null;
+                MtpWarmUp.EnsureWarm(_model, kvCache, mtpState!, Math.Min(_mtpCandidates, _model.MtpMaxDraftTokens));   // block drafters: first-use pipelines before the timed rounds (#2430)
                 try
                 {
                     int step = 1;
@@ -1663,7 +1671,8 @@ public sealed partial class TextGenerator
                         if (pos >= cacheSize) break;
 
                         // See the non-streaming loop: fall back to plain decode when MTP measures slower.
-                        if (mtpCtl is not null && mtpCtl.ShouldFallBack(mtpGate!.PlainMsPerToken)) { mtpFallbackStep = step; mtpCtl.RecordFallback(); break; }
+                        if (mtpCtl is { KeepsContextWhenClosed: true }) mtpCtl.UpdateClosedState(mtpGate!.PlainMsPerToken);   // block drafters: pause and re-probe in place (#2430)
+                        else if (mtpCtl is not null && mtpCtl.ShouldFallBack(mtpGate!.PlainMsPerToken)) { mtpFallbackStep = step; mtpCtl.RecordFallback(); break; }
 
                         int remaining = maxTokens - step;
                         int kk = mtpCtl?.NextK(remaining) ?? Math.Min(_mtpCandidates, remaining);
@@ -2684,12 +2693,13 @@ public sealed partial class TextGenerator
     /// <param name="resumedMtp">The head a prefix hit resumed, or null.</param>
     /// <param name="useHybrid">Whether this request runs the hybrid prefill strategy.</param>
     /// <param name="gate">The adaptive gate for this request's sampling kind, or null when MTP is not adaptive.</param>
+    /// <param name="greedyPinned">True when the request is greedy and the gate is pinned (#2479): the head is carried when the timing-free size prior says MTP.</param>
     /// <returns>True when the head should ride along this plain request's prefill.</returns>
-    private bool TracksMtpHead(int snapshotAt, int cachedTokenCount, IMtpState? resumedMtp, bool useHybrid, MtpAdaptiveGate? gate)
+    private bool TracksMtpHead(int snapshotAt, int cachedTokenCount, IMtpState? resumedMtp, bool useHybrid, MtpAdaptiveGate? gate, bool greedyPinned = false)
         => snapshotAt >= 0 && _tieredSnapshots is null && !useHybrid
            && _mtpEnabled && _draftModel is null && _model.SupportsMtp && _mtpStatesResumable != false
            && (cachedTokenCount == 0 || resumedMtp is not null)
-           && (gate?.LikelyUsesMtpNext() ?? true);
+           && (greedyPinned ? _model.MtpGatePriorBytes >= MtpAdaptiveGate.MtpPriorMinModelBytes : gate?.LikelyUsesMtpNext() ?? true);
 
     /// <summary>
     /// The MTP head state a request runs with: the one a prefix hit resumed, else a new one, when the request decodes with MTP
@@ -2702,12 +2712,13 @@ public sealed partial class TextGenerator
     /// <param name="resumedMtp">The head a prefix hit resumed, or null.</param>
     /// <param name="useHybrid">Whether this request runs the hybrid prefill strategy.</param>
     /// <param name="gate">The adaptive gate for this request's sampling kind, or null.</param>
+    /// <param name="greedyPinned">True when the request is greedy and the gate is pinned (#2479): the head is carried when the timing-free size prior says MTP.</param>
     /// <param name="kvCache">The request's trunk KV cache, which sizes a new head.</param>
     /// <returns>The head state, or null when the request runs without one.</returns>
     private IMtpState? AcquireRequestMtpState(bool useMtp, int snapshotAt, int cachedTokenCount, IMtpState? resumedMtp,
-        bool useHybrid, MtpAdaptiveGate? gate, Core.Attention.IKvCache kvCache)
+        bool useHybrid, MtpAdaptiveGate? gate, Core.Attention.IKvCache kvCache, bool greedyPinned = false)
     {
-        if (!useMtp && !TracksMtpHead(snapshotAt, cachedTokenCount, resumedMtp, useHybrid, gate))
+        if (!useMtp && !TracksMtpHead(snapshotAt, cachedTokenCount, resumedMtp, useHybrid, gate, greedyPinned))
             return null;
         if (resumedMtp is not null)
             return resumedMtp;
@@ -2771,6 +2782,9 @@ public sealed partial class TextGenerator
     /// <summary>The adaptive MTP gate, or null when <c>mtpAdaptive</c> was not requested (or disabled by environment).</summary>
     public MtpAdaptiveGate? MtpGate => _mtpGate;
 
+    /// <summary>The adaptive MTP gate of sampled requests (own arms and cost model), or null under the same conditions as <see cref="MtpGate"/>.</summary>
+    public MtpAdaptiveGate? MtpGateSampled => _mtpGateSampled;
+
     /// <summary>
     /// The one factory mapping a <see cref="ResponseFormat"/> to its decoding constraint (null for none / Text), shared by
     /// <c>Generate</c>, <c>GenerateStreaming</c> and <see cref="GenerationSession"/> so the formats cannot drift.
@@ -2823,6 +2837,14 @@ public sealed partial class TextGenerator
     }
 
     private MtpAdaptiveGate? GateFor(bool sampled) => sampled ? _mtpGateSampled : _mtpGate;
+
+    /// <summary>
+    /// #2479: a greedy request on a generator with the adaptive gate decides MTP without the clock (<see cref="MtpAdaptiveGate.PinnedShouldUseMtp"/>: fixed
+    /// draft length, no calibration round, no mid-request fall-back), so the same prompt gives the same text run to run. The gate follows wall-clock timings,
+    /// and multi-row verify is not bit-identical to 1-row decode (#909), so a different accept pattern changed the text (Intel Arc: 3 distinct texts in 3 runs).
+    /// Sampled requests keep the adaptive gate. <c>DOTLLM_DETERMINISTIC=0</c> turns the pin off; <c>=1</c> removes the gate for every request (no gate is built).
+    /// </summary>
+    internal bool IsGreedyGatePinned(bool sampled) => !sampled && _mtpGate is not null && DotLLM.Core.Configuration.DeterministicMode.PinsGreedyMtpGate;
 
     // #2143: an adapter changes acceptance (the MTP head drafts for the base model), so each adapter has its own greedy / sampled gates: a low-acceptance
     // adapter must not turn MTP off for base requests, nor a base verdict for the adapter. Keyed on the adapter instance (the server and the CLI build

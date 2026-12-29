@@ -54,6 +54,7 @@ public sealed class LoraNeverSilentlyDroppedTests
         "Inkling2TransformerModel",
         "Lfm2MoeTransformerModel",
         "Mamba3TransformerModel",
+        "NemoChonkTransformerModel",               // #2477
         "NemotronHTransformerModel",
         "Lfm3TransformerModel",
         "VulkanLfm3TransformerModel",
@@ -66,6 +67,7 @@ public sealed class LoraNeverSilentlyDroppedTests
         "VulkanMamba3TransformerModel",
         "VulkanBertEncoderModel",
         "VulkanGemmaEmbeddingModel",
+        "VulkanNemoChonkTransformerModel",         // #2496
         "VulkanNemotronHTransformerModel",
         "VulkanInkling2TransformerModel",
         "VulkanOlalaTransformerModel",

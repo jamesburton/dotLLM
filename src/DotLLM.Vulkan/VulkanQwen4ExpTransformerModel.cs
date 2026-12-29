@@ -417,6 +417,15 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel : IModel, ICon
     internal (float[] Main, float[] Shadow, int Slots, int Rows, int Experts) RouterShadowTake() => _core.RouterShadowTake();
     internal long MoePathCount(VulkanQwen3MoeHybridTransformerModel.MoePath p) => _core.MoePathCounts[(int)p];
 
+    /// <summary>#2465: dense prefill projections recorded on the dp4a MMQ (proof hook; see <see cref="VulkanQwen3MoeHybridTransformerModel.DenseMmqPrefillEnabled"/>).</summary>
+    internal long DenseMmqPrefillDispatches => _core.DenseMmqPrefillDispatches;
+
+    /// <summary>#2465: dense prefill projections that fell to the tiled F32 GEMM (no coopmat GEMM, no usable MMQ).</summary>
+    internal long DenseScalarPrefillDispatches => _core.DenseScalarPrefillDispatches;
+
+    /// <summary>#2465: of <see cref="DenseScalarPrefillDispatches"/>, those declined only because the Q8_1 rows scratch was too small.</summary>
+    internal long DenseMmqPrefillScratchDeclines => _core.DenseMmqPrefillScratchDeclines;
+
     /// <summary>Diagnostic (#2239): top-k ids captured per MoE layer while <c>VulkanQwen3MoeHybridTransformerModel.Q4RouteDebug</c> = 1.</summary>
     internal int[] TakeRouteCapture() => _core.Q4TakeRouteCapture(_moe.Length);
     /// <summary>Diagnostic (#2239 P8): every row's top-k ids per MoE layer captured while <c>Q4RouteDebug</c> = 3.</summary>

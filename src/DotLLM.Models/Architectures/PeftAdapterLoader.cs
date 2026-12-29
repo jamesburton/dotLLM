@@ -364,6 +364,9 @@ public static unsafe partial class PeftAdapterLoader
                     + $"intermediate={baseConfig.IntermediateSize}). See adapter shapes above.");
             }
 
+            // nemochonk (#2477): the converter reorders SSM wk / wv / w_beta rows update-major; reorder the factors to match the GGUF.
+            if (baseConfig?.NemoChonk is not null) NemoChonkToGgufRowOrder(adapter, baseConfig);
+
             // PEFT factors are in Hugging Face row order; a llama.cpp GGUF of the Llama family stores q/k rows permuted (#2200).
             LlamaCppQkRowPermutation.ConvertToBaseOrder(adapter, LoraQkRowOrder.HuggingFace, baseConfig, PeftUpProjectionElements(safetensors));
 
@@ -397,6 +400,7 @@ public static unsafe partial class PeftAdapterLoader
         // DoRA magnitude vectors (PEFT layer.lora_magnitude_vector, saved as "<module>.lora_magnitude_vector[.default][.weight]", shape
         // [out_features]), keyed like the factor pairs. Attached to their site after the pair is built.
         var magnitudes = new Dictionary<(int Layer, string Proj, LoraRegion Region), SafetensorsTensorDescriptor>();
+        var nemoLayers = baseConfig?.NemoChonk is not null ? NemoChonkCheckpointLayers(baseConfig) : null;   // #2477: checkpoint layer -> GGUF block
         // Group tensors by (layer, proj, region) so we can validate that A and B
         // arrive in matched pairs. Per PEFT convention the writer typically
         // emits both halves together but we don't assume ordering. DiffusionGemma
@@ -463,6 +467,14 @@ public static unsafe partial class PeftAdapterLoader
             // silently skipped here before (an adapter that changed the embedding ran with the change dropped).
             if (TryClaimModelSiteTensor(adapter.Name, tensor, pending, baseTableCopies)) continue;
 
+            if (nemoLayers is not null && MagnitudeSuffixRegex.Match(tensor.Name) is { Success: true } ncMag
+                && TryMapNemoChonk(string.Concat(tensor.Name.AsSpan(0, ncMag.Index), ".lora_A.weight"), nemoLayers, out int ncMagLayer, out string ncMagSite, out _))
+            {
+                // nemochonk DoRA magnitude (#2477): resolved through the checkpoint-layer remap like its factor pair
+                if (!magnitudes.TryAdd((ncMagLayer, ncMagSite, LoraRegion.Any), tensor))
+                    throw new InvalidDataException($"PEFT adapter has duplicate lora_magnitude_vector entry for layer={ncMagLayer} proj='{ncMagSite}'.");
+                continue;
+            }
             if (MagnitudeSuffixRegex.Match(tensor.Name) is { Success: true } siteMagMatch && TryModelSiteOfMagnitude(tensor.Name, siteMagMatch.Index) is { } magSite)
             {
                 // DoRA magnitude of the embedding / LM head (#2334): keyed like the site's factor pair
@@ -490,10 +502,17 @@ public static unsafe partial class PeftAdapterLoader
             string which; // "A" or "B"
             LoraRegion region;
 
+            int nemoLayer = -1; string nemoSite = "", nemoWhich = "";
+            bool nemoOk = nemoLayers is not null && TryMapNemoChonk(tensor.Name, nemoLayers, out nemoLayer, out nemoSite, out nemoWhich);
             var olalaMatch = olala ? OlalaPathRegex.Match(tensor.Name) : System.Text.RegularExpressions.Match.Empty;
             var lfmMatch = olalaMatch.Success ? System.Text.RegularExpressions.Match.Empty : LfmPathRegex.Match(tensor.Name);
             var match = ProjectionPathRegex.Match(tensor.Name);
-            if (olalaMatch.Success)
+            if (nemoOk)
+            {
+                // Mistral 5 Nano (#2477): checkpoint module names, checkpoint layer remapped to the GGUF block (PeftAdapterLoader.NemoChonk.cs)
+                layer = nemoLayer; proj = nemoSite; which = nemoWhich; region = LoraRegion.Any;
+            }
+            else if (olalaMatch.Success)
             {
                 // OVHcloud Olala (#2166): HF module names of OlalaForCausalLM (verified against the OVHaiLLM/Olala-v1.0-mini-7A1B safetensors header); checked first because mlp.up_proj / mlp.down_proj are the LATENT projections here.
                 layer = int.Parse(olalaMatch.Groups["layer"].Value, System.Globalization.CultureInfo.InvariantCulture);

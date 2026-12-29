@@ -509,6 +509,21 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
                 state.CosTable, state.SinTable);
         }
 
+        // Mellum (#2504): YaRN lives on the FULL-attention layers only (llama.cpp llama_model_mellum::get_rope_params zeroes ext_factor on
+        // SWA layers). The local table above is plain RoPE (RoPEConfig carries the SWA theta, no scaling); rebuild the GLOBAL table with the
+        // YaRN ramp + the 1 + 0.1 ln(factor) cos/sin magnitude. Gated on the architecture so every other model's tables are untouched.
+        if (config.Architecture == DotLLM.Core.Configuration.Architecture.Mellum
+            && config.GlobalRoPEConfig is RoPEConfig mellumGlobal && mellumGlobal.IsDenseYarnActive
+            && state.GlobalCosTable is not null && state.GlobalSinTable is not null)
+        {
+            DotLLM.Cpu.Kernels.RoPE.PrecomputeFrequencyTableYarn(
+                config.MaxSequenceLength, state.GlobalRopeDim, mellumGlobal.Theta,
+                mellumGlobal.ScalingFactor, mellumGlobal.OrigMaxSeqLen,
+                mellumGlobal.BetaFast, mellumGlobal.BetaSlow,
+                mscaleMultiplier: mellumGlobal.ComputeYarnMscaleMultiplier(config.Architecture),
+                state.GlobalCosTable, state.GlobalSinTable);
+        }
+
         ComputeThreadPool? pool = null;
         if (threading.IsParallel)
         {
@@ -5476,6 +5491,7 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
         // Free the TurboQuant decode-tile buffers of the pool workers (and this thread) deterministically (#1892).
         // A pool this model does not own may already be disposed (a broadcast dispatch on it would throw from Dispose): trim only this thread then.
         DotLLM.Cpu.Kernels.Attention.TrimTurboQuantTileBuffers(_ownsThreadPool ? _threadPool : null);
+        _dflash?.Dispose();
         if (_ownsThreadPool)
             _threadPool?.Dispose();
         _state.Dispose();

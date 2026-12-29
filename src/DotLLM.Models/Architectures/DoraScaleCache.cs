@@ -80,7 +80,9 @@ internal sealed unsafe class DoraScaleCache : IDisposable
     private ScaleSet? _staleSet;   // StaleAcrossAdapters mutant: the first set ever built, served for every adapter
 
     /// <summary>Creates a store whose norm passes run on <paramref name="pool"/> (null = serial).</summary>
-    public DoraScaleCache(ComputeThreadPool? pool) => _pool = pool;
+    public DoraScaleCache(ComputeThreadPool? pool, bool allowMxfp4 = false) { _pool = pool; _allowMxfp4 = allowMxfp4; }
+
+    private readonly bool _allowMxfp4;
 
     /// <summary>Gives the store the embedding / LM-head tables the model-site <c>g</c> is computed from (a tied head passes the embedding table twice).</summary>
     public void SetModelTables(nint embed, QuantizationType embedType, nint head, QuantizationType headType, int vocab, int hidden)
@@ -94,6 +96,13 @@ internal sealed unsafe class DoraScaleCache : IDisposable
         QuantizationType.F32 or QuantizationType.F16 or QuantizationType.BF16 or QuantizationType.Q8_0 or QuantizationType.Q4_0 or QuantizationType.Q4_1
         or QuantizationType.Q5_0 or QuantizationType.Q5_1 or QuantizationType.Q2_K or QuantizationType.Q3_K or QuantizationType.Q4_K or QuantizationType.Q5_K
         or QuantizationType.Q6_K or QuantizationType.IQ4_NL or QuantizationType.IQ4_XS;
+
+    /// <summary>
+    /// <see cref="RowDecodable"/>, plus MXFP4 for a host that opted in (<c>allowMxfp4</c>; #2477, nemochonk's routed experts). MXFP4 rows decode exactly through
+    /// <see cref="Dequantize.ToFloat32"/> (32-element blocks with their own E8M0 scale, no per-tensor scale), but a host must still prove its own MXFP4 base addressing
+    /// (expert slab offsets) before admitting it, so the default stays off.
+    /// </summary>
+    public bool Admits(QuantizationType qt) => RowDecodable(qt) || (_allowMxfp4 && qt == QuantizationType.MXFP4);
 
     /// <summary>
     /// Admission: checks every magnitude site of <paramref name="adapter"/> resolves to a row-decodable base of the adapter's shape, then builds (once per adapter and
@@ -128,14 +137,14 @@ internal sealed unsafe class DoraScaleCache : IDisposable
                     continue;
                 }
                 if (resolve(layer, proj) is not { } b) { (bad ??= []).Add($"layer {layer} '{proj}' (no base projection)"); continue; }
-                if (b.Weight == 0 || !RowDecodable(b.QuantType)) { (bad ??= []).Add($"layer {layer} '{proj}' (base weight type {b.QuantType})"); continue; }
+                if (b.Weight == 0 || !Admits(b.QuantType)) { (bad ??= []).Add($"layer {layer} '{proj}' (base weight type {b.QuantType})"); continue; }
                 if (w.OutputDim != b.OutputDim || w.InputDim != b.InputDim)
                     (bad ??= []).Add($"layer {layer} '{proj}' (adapter {w.InputDim}x{w.OutputDim} vs base {b.InputDim}x{b.OutputDim})");
             }
             if (bad is not null)
                 throw new LoraNotSupportedException(
                     $"LoRA adapter '{adapter.Name}' is a DoRA adapter and {host} cannot apply it at: {string.Join("; ", bad.Take(8))}{(bad.Count > 8 ? $"; and {bad.Count - 8} more" : "")}. "
-                    + "DoRA runs over row-decodable base weights (F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q2_K..Q6_K/IQ4_NL/IQ4_XS); other types (I2_S / NVFP4 with a per-tensor scale outside the row, "
+                    + "DoRA runs over row-decodable base weights (F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q2_K..Q6_K/IQ4_NL/IQ4_XS, MXFP4 where the host opted in); other types (I2_S / NVFP4 with a per-tensor scale outside the row, "
                     + "factorized / packed layouts) are refused rather than partly applied.");
 
             var set = Build(adapter, entries, resolve, host);

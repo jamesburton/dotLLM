@@ -88,7 +88,7 @@ internal sealed unsafe class ModelSiteLoraKit : IDisposable
         {
             double ss = 0;
             for (int t = 0; t < vocab; t++) { double w = (double)table[t * hidden + h] + EmbDelta![t * hidden + h]; ss += w * w; }
-            double g = ((float*)EmbMagnitude)[h] / Math.Sqrt(ss);
+            double g = ss == 0 ? 1.0 : ((float*)EmbMagnitude)[h] / Math.Sqrt(ss);   // a zero effective column: g = 1 (DoraGRule)
             if (halfG) g = (double)(Half)(float)g;   // the F16 g a host stores
             for (int t = 0; t < vocab; t++) o[t * hidden + h] = (float)(g * ((double)table[t * hidden + h] + EmbDelta![t * hidden + h]));
         }
@@ -103,7 +103,7 @@ internal sealed unsafe class ModelSiteLoraKit : IDisposable
         {
             double ss = 0;
             for (int i = 0; i < hidden; i++) { double w = (double)weight[v * hidden + i] + HeadDelta![v * hidden + i]; ss += w * w; }
-            double g = ((float*)HeadMagnitude)[v] / Math.Sqrt(ss);
+            double g = ss == 0 ? 1.0 : ((float*)HeadMagnitude)[v] / Math.Sqrt(ss);   // a zero effective row: g = 1 (DoraGRule)
             if (halfG) g = (double)(Half)(float)g;
             for (int i = 0; i < hidden; i++) o[v * hidden + i] = (float)(g * ((double)weight[v * hidden + i] + HeadDelta![v * hidden + i]));
         }

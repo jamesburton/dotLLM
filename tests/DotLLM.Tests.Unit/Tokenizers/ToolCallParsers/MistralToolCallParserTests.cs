@@ -118,4 +118,58 @@ public class MistralToolCallParserTests
         Assert.Equal("get_time", calls![0].FunctionName);
         Assert.Contains("CET", calls[0].Arguments, StringComparison.Ordinal);
     }
+
+    // ── v3 parallel calls ([TOOL_CALLS]name[ARGS]{json} repeated; Mistral 5 Nano, #2466) ──
+
+    [Fact]
+    public void TryParse_V3_NonObjectArgument_ThenSecondCall()
+    {
+        const string text = """[TOOL_CALLS]echo[ARGS]"hello"[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}""";
+
+        var calls = _parser.TryParse(text);
+
+        Assert.NotNull(calls);
+        Assert.Equal(2, calls!.Length);
+        Assert.Equal(("echo", "\"hello\"", "call_0"), (calls[0].FunctionName, calls[0].Arguments, calls[0].Id));
+        Assert.Equal(("get_weather", """{"city": "Paris"}""", "call_1"), (calls[1].FunctionName, calls[1].Arguments, calls[1].Id));
+    }
+
+    [Fact]
+    public void TryParse_V3_TextBetweenCalls_IsSkipped()
+    {
+        const string text = """[TOOL_CALLS]a[ARGS]{"k": 1} and then [TOOL_CALLS]b[ARGS]{"k": {"n": 2}}""";
+
+        var calls = _parser.TryParse(text);
+
+        Assert.NotNull(calls);
+        Assert.Equal(2, calls!.Length);
+        Assert.Equal(("a", """{"k": 1}"""), (calls[0].FunctionName, calls[0].Arguments));
+        Assert.Equal(("b", """{"k": {"n": 2}}"""), (calls[1].FunctionName, calls[1].Arguments));
+    }
+
+    [Fact]
+    public void TryParse_V3_MarkerInsideJsonString_IsNotASecondCall()
+    {
+        const string text = """[TOOL_CALLS]note[ARGS]{"text": "type [TOOL_CALLS]x[ARGS]{} to call \"x\" }"}""";
+
+        var calls = _parser.TryParse(text);
+
+        Assert.NotNull(calls);
+        var call = Assert.Single(calls!);
+        Assert.Equal("note", call.FunctionName);
+        Assert.Equal("""{"text": "type [TOOL_CALLS]x[ARGS]{} to call \"x\" }"}""", call.Arguments);
+    }
+
+    [Fact]
+    public void TryParse_V3_MarkerInsideJsonString_ThenRealSecondCall()
+    {
+        const string text = """[TOOL_CALLS]note[ARGS]{"text": "[TOOL_CALLS]"}[TOOL_CALLS]b[ARGS]{}""";
+
+        var calls = _parser.TryParse(text);
+
+        Assert.NotNull(calls);
+        Assert.Equal(2, calls!.Length);
+        Assert.Equal(("note", """{"text": "[TOOL_CALLS]"}"""), (calls[0].FunctionName, calls[0].Arguments));
+        Assert.Equal(("b", "{}"), (calls[1].FunctionName, calls[1].Arguments));
+    }
 }

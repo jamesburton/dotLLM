@@ -2901,6 +2901,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             // weight-format path, so a missing Q4_K SPV must not disable Q8_0
             // MMVQ (and vice versa).
             matmulQ4KMmvq = UseQ4KMmvq(device) ? MatMulQ4KMmvqKernel.TryCreate(device, spvDir) : null;
+            Console.Error.WriteLine($"[vulkan] Q4_K decode GEMV: {(matmulQ4KMmvq is null ? "F32-in GEMV (MMVQ off)" : matmulQ4KMmvq.KernelName)} (vendor 0x{device.VendorId:X4}, subgroup {device.SubgroupSize})");
             // Q6_K / Q5_K MMVQ (issue #338), Q2_K / Q3_K MMVQ (issue #339) — same
             // independent-path policy.
             matmulQ6KMmvq = kQuantMmvq ? MatMulQ6KMmvqKernel.TryCreate(device, spvDir) : null;
@@ -2983,6 +2984,8 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
                     ? MatMulQ8_0MmqResidualKernel.TryCreate(device, spvDir)
                     : null;
                 matmulQ4KMmq = MatMulQ4KMmqKernel.TryCreate(device, spvDir);
+                if (matmulQ4KMmq is not null)
+                    Console.Error.WriteLine($"[vulkan] Q4_K dp4a prefill GEMM: {matmulQ4KMmq.ShaderName} (vendor 0x{device.VendorId:X4}; {MatMulQ4KMmqKernel.L128EnvVar}=0/1 overrides)");
                 matmulQ6KMmq = MatMulQ6KMmqKernel.TryCreate(device, spvDir);
                 matmulQ5KMmq = MatMulQ5KMmqKernel.TryCreate(device, spvDir);
                 matmulIq4XsMmq = MatMulIq4XsMmqKernel.TryCreate(device, spvDir);
@@ -3410,6 +3413,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
             ropeTheta, ropeDim, ropeVariant, slidingWindow,
             mlaNumHeads, mlaQkNope, mlaQkRope, mlaVHead,
             mlaScale, mlaRopeTheta);
+        model.DFlashSpvDir = spvDir;
         if (hasMoe)
         {
             model._moeIndexedMatmulF16 = MoeIndexedMatmulF32Kernel.TryCreateF16(device, spvDir);
@@ -3756,7 +3760,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
 
     /// <summary>
     /// Whether Q4_K decode takes its dp4a MMVQ kernel: <see cref="UseKQuantMmvq"/>, or on AMD the opt-in 16-weights-per-lane shader
-    /// (#2425, <see cref="MatMulQ4KMmvqKernel.SixteenPerLaneEnvVar"/> = 1). The AMD default stays the F32-in GEMV (#801) until the new
+    /// (#2425, <see cref="MatMulQ4KMmvqKernel.SixteenPerLaneEnvVar"/> = 1; the K16 shader is the DEFAULT on Intel, #2471). The AMD default stays the F32-in GEMV (#801) until the new
     /// shader is measured on more than one model. <c>DOTLLM_VULKAN_KQUANT_MMVQ=0</c> turns both off.
     /// </summary>
     internal static bool UseQ4KMmvq(VulkanDevice device) =>
@@ -3767,7 +3771,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
     internal static bool ResolveQ4KMmvq(uint vendorId, string? kQuantMmvqEnv, string? k16Env) =>
         kQuantMmvqEnv != "0"
         && (ResolveKQuantMmvq(vendorId, kQuantMmvqEnv)
-            || MatMulQ4KMmvqKernel.ResolveSixteenPerLane(k16Env));
+            || MatMulQ4KMmvqKernel.ResolveSixteenPerLane(k16Env, vendorId));
 
     /// <summary>Pure form of <see cref="UseKQuantMmvq"/> (vendor id + raw env value) so the policy table is testable without a device.</summary>
     internal static bool ResolveKQuantMmvq(uint vendorId, string? envValue) =>
@@ -4406,6 +4410,10 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         // Muse Glimmer (#2410): the single-device model runs it; the pipeline-parallel and hybrid Vulkan+CUDA hosts wire none of the gate / ring.
         if (config.Architecture == DotLLM.Core.Configuration.Architecture.MuseGlimmer && !allowGptOss)
             throw new NotSupportedException(MuseGlimmerConfig.UnsupportedMessage("Vulkan pipeline-parallel / hybrid"));
+
+        // Mellum (#2504): per-layer YaRN-on-full / plain-on-SWA RoPE has no Vulkan table; the generic host would run it with the wrong RoPE.
+        if (config.Architecture == DotLLM.Core.Configuration.Architecture.Mellum)
+            throw new NotSupportedException(ModelConfig.MellumUnsupportedMessage("Vulkan"));
 
         // MiMo-V2 (#936): V head_dim != QK head_dim, SWA ring + sinks, packed low-bit expert banks - none of it exists in the Vulkan
         // attention/KV/MoE paths. Loading through the dense model would run and be silently wrong.
@@ -6400,6 +6408,24 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         {
             var rows = FinishDiffusionForward(cmdBuf, seqLen, hiddenSize, vocabSize, eps, deviceId);
             if (RoutingTap is not null) FlushRoutingTap(seqLen);   // test seam (#2143): the all-row head submits and waits inside; it skipped the flush (prefill taps were empty)
+            if (taps is not null)
+            {
+                // The all-row head submitted and waited: deliver the deferred taps recorded in that command buffer. They were silently dropped here, so a
+                // DFlash verify (2..BlockSize rows) never injected its target features and every later draft block ran on a stale context (#2430).
+                try
+                {
+                    if (!tapState!.Immediate) tapState.DeliverDeferred(positions);
+                }
+                catch
+                {
+                    rows.Dispose();
+                    throw;
+                }
+                finally
+                {
+                    tapState!.End();
+                }
+            }
             return rows;
         }
 
@@ -11924,6 +11950,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
 
         _tapState?.Dispose();
         _g4mtp?.Dispose();
+        DisposeDFlash();
         _diffusionLogits?.Dispose();
         _diffusionScSig?.Dispose();
         _pkvStore?.Dispose();

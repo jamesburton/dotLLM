@@ -38,6 +38,9 @@ public static class RequestValidator
         if (request.MaxTokens.HasValue && request.MaxTokens.Value <= 0)
             return "max_tokens must be a positive integer";
 
+        if (request.MaxCompletionTokens is <= 0)
+            return "max_completion_tokens must be a positive integer";
+
         if (request.MinTokens is < 0)
             return "min_tokens must not be negative";
 

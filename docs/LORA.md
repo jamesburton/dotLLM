@@ -593,6 +593,88 @@ Names: PEFT `self_attn.gate_proj` (the attention gate, matched by the LFM path r
 q/k rows are classified `LlamaCppPermuted` (`LoraQkRowOrders`; `muse_glimmer.py` runs `_unpermute_for_rope` on q/k only, the gate rows are not permuted). DoRA on any layer site stays refused by name.
 Tests: `MuseGlimmerLoraTests` (CPU), `CudaMuseGlimmerLoraTests`, `MuseGlimmerVulkanLoraTests` compare the runtime adapter with the merged-weights model of the same device, per site and for all sites together, for prefill and one-token decode; the base model (drop-adapter) and the same factors on the wrong layer must each be far from the merged model (CPU: match 3e-6..1.2e-5, mutants 5.6..9.5); scale 0 is bit-identical to no adapter; an `attn_gate`-only adapter changes the output; a wrong-shape gate site is refused at admission.
 
+## Mistral 5 Nano (`nemochonk`): runtime LoRA and DoRA on every linear site, CPU (#2477, epic #2464)
+
+Sites (`NemoChonkLoraSites`; the names are the GGUF tensor names, which llama.cpp's `nemochonk.cpp` also adapts through `build_lora_mm`):
+- SSM blocks: `attn_q`, `attn_k`, `attn_v` (the gated-delta-product q / k_1..3 / v_1..3 projections), `attn_gate`, `attn_output`, `ssm_alpha` (decay), `ssm_beta`.
+- Attention blocks: `attn_q`, `attn_k`, `attn_v`, `attn_output`, and the lightning indexer `indexer.attn_q_b`, `indexer.attn_k`, `indexer.proj`.
+- FFN: dense `ffn_up` / `ffn_down`; MoE router `ffn_gate_inp` (delta on the router logits, before the sigmoid and the score bias), `ffn_latent_down` / `ffn_latent_up`, shared expert `ffn_up_shexp` / `ffn_down_shexp`, routed experts per expert `ffn_up_exps.{j}` / `ffn_down_exps.{j}` (latent-space, the expert up delta before the clamped ReLU^2, each expert's output weighted by its routing weight like the base).
+- Model sites `embed_tokens` / `lm_head` (#2334).
+
+Hyper-connection read/write/mix constants, norms, the conv kernel, `ssm_a`, `dt_bias` and the nextn (MTP) block are not sites and are refused by name, as are a site on the wrong block kind (an SSM-only site on an attention layer, a dense FFN site on a MoE layer), an expert index past the bank, a layer past the trunk and a factor shape that differs from the base projection.
+DoRA is applied on every site (`g = m / ||W0 + s B A||` rows, F16, via `DoraScaleCache`; MXFP4 expert banks are row-decodable for it). The sequence state is bound to the adapter it was advanced under (`RecurrentAdapterBinding`): another adapter, or none, is refused until the sequence restarts at position 0. An MTP state passed with an adapter is refused (the nextn block is not loaded yet, phase 3).
+
+Loaders: an adapter GGUF (llama.cpp `convert_lora_to_gguf.py` names: the dense sites as they are, the routed experts as the stacked `ffn_up_exps` / `ffn_down_exps` pairs, expanded per expert) and PEFT. The Mistral 5 Nano checkpoint is Mistral-format, so a PEFT adapter names its modules (`layers.K.attention.{wq,wk,wv,wo,wo_gate,w_decay,w_beta}`, `attention.indexer.{wq_b,wk,weights_proj}`, `ffn.ffn.{w1,w2}`, `gate`, `routed_expert_{down,up}_proj`, `shared_experts.{w1,w2}`, `experts.J.{w1,w2}`). Two converter transforms are undone (`PeftAdapterLoader.NemoChonk.cs`): checkpoint layers count a block's mixer and FFN separately (layer K maps to block `block_ids[K]`, derived from the base config; a mixer module on an FFN layer is refused), and SSM `wk` / `wv` / `w_beta` rows are reordered update-major (`_reorder_updates`) in the up factor and a DoRA magnitude. The mapping comes from the converter and gguf-py (llama.cpp bbc3aab); no published nemochonk PEFT adapter existed to check it against.
+
+Tests (`NemoChonkLoraTests`, hermetic F32 fixture `NemoChonkLoraFixture`: 6 blocks covering SSM/attention x dense/MoE, indexer top-k 4 so it is sparse inside the prompt): the runtime adapter against the merged-weights model, for each of the 19 site groups alone, the model sites, all 108 sites together through prefill, 2-token internal slices and token-by-token decode (up to 1.0e-4), and DoRA on every site (7.6e-6), plus DoRA over MXFP4 expert banks and Q8_0 projections against a row-norm oracle decoded straight from the GGUF (every expert, worst 4.8e-4 relative = F16 storage). The tolerance is 5e-3 (about 9x the worst floor): F16 K/V/indexer-K storage digitises the ULP-level difference between the two summation orders, which measured up to 5.7e-4 at the largest adapter and 1e-5..1e-4 for an adapter whose whole effect is ULP-sized. Eleven mutants each fail by 0.86..5.3 (skipped `attn_k`, `ssm_beta`, `indexer.attn_k`, router, routed down experts or embedding; the same factors on the next same-kind layer; an unweighted expert delta; the expert up delta after the activation; the router delta after the sigmoid; DoRA scaling the delta only). The PEFT and adapter-GGUF paths match the programmatic adapter exactly; their mutants (inverse update reorder, no layer remap, no mixer/FFN check, two expert slabs swapped) each fail. Zero scale is bit-identical to no adapter.
+
+### Vulkan (#2496)
+
+`VulkanNemoChonkTransformerModel` applies the same site contract, DoRA included, as a side path: the base Q8_0 / MXFP4 / F32 weights run through their usual kernels and are never merged or widened.
+
+- **Kernels.** A dense site gets two dispatches after its base GEMV. `nemochonk_lora_b` (the olala stage-1 body) computes `tmp = B x`. `nemochonk_lora_a` then computes `y = epi(G(y, A tmp))` in place.
+- **Fused sites switch only when adapted.**
+  - `ffn_up` / `ffn_up_shexp` run without the clamped ReLU^2, and stage 2 applies it after the delta.
+  - The routed up runs `nemochonk_moe_up_preact`, and the expert-indexed stage 2 adds delta and g, then the activation.
+  - The router runs `nemochonk_moe_route_lora`: the delta, then g, join the F32 logit before the sigmoid, the score bias and the top-k.
+- **DoRA.** g comes from the shared `DoraScaleCache` over the GGUF mmap, with MXFP4 expert slabs addressed per expert. It is resident as F16.
+  - **Routed down.** g scales each expert's (base + delta) before its routing weight. The base therefore runs as unweighted per-(token, slot) rows (`nemochonk_moe_down_rows`), stage 2 adds delta and g per row, and `nemochonk_moe_combine` sums them with the weights.
+  - **Shared down.** DoRA scales only the shared output, then adds the routed term (`nemochonk_add`).
+- **Formats.** Factors are F16 and tmp is BF16 by default (`DOTLLM_VK_LORA_FACTORS`, `DOTLLM_LORA_TMP`).
+- **State.** The sequence state is bound to its adapter, and an MTP state is refused.
+
+Tests (`NemoChonkVulkanLoraTests`) run against a **merged-weight oracle**. The CPU host runs a view of the tiny parity GGUF (`GgufFile.CreateExternal`) in which every adapted tensor is replaced by its merged F32 form `g (W + s A B)`, using the Vulkan host's own F16 g. The Vulkan host runs the unmerged file with the adapter. The adapter covers every site on every trunk layer, all 8 experts of every MoE layer, the embedding and the LM head (68 dense-site entries, 48 expert entries and the 2 model sites).
+
+| check | prefill | token-by-token decode |
+|---|---|---|
+| F32 arm, F32 factors and tmp: mean KL vs merged (LoRA and DoRA) | 6.1e-10 / 4.7e-10 | identical |
+| adapter effect (base vs merged) | 13.3 / 16.6 nats | |
+| shipped formats (F16 activations, F16 factors, BF16 tmp), realistic amplitude: mean KL | LoRA 2.1e-4, DoRA 2.7e-4 (gate 5e-4, max 1e-2) | same |
+| mixed adapter (partial sites, ranks 2 / 4 / 8, one per-site scale), F32 arm | LoRA 3.7e-9, DoRA 1.1e-8 | DoRA 1.1e-8 |
+| expert groups split over 4 packed buffers (forced 2 KiB range), F32 arm | LoRA 5.9e-10, DoRA 4.7e-10 | |
+
+The shipped mean gate is 5e-4, not the base F16 arm's 2e-3. At 2e-3, a dropped `ffn_latent_up` (1.9e-3) slipped through. On the shipped arm, dropping `ffn_latent_up`, the `ffn_down_exps` group or the router measures 1.9e-3, 4.4e-3 and 2.1e-2, each required to exceed 1e-3.
+
+At the 6x stronger amplitude (0.3) the shipped formats measure 1.3e-2 (LoRA). Swapping one precision component at a time (mean KL against the merged oracle):
+
+| activations | factors | tmp | LoRA | DoRA |
+|---|---|---|---|---|
+| F32 | F32 | F32 | 6.1e-10 | 4.7e-10 |
+| F16 | F32 | F32 | 1.4e-4 | 6.4e-2 |
+| F32 | F16 | F32 | 7.0e-4 | 7.3e-6 |
+| F32 | F32 | BF16 | 1.3e-3 | 3.4e-3 |
+| F16 | F16 | F32 | 1.4e-4 | 1.2e-2 |
+| F16 | F32 | BF16 | 1.3e-3 | 2.4e-2 |
+| F32 | F16 | BF16 | 1.3e-3 | 1.3e-4 |
+| **F16** | **F16** | **BF16** (shipped) | **1.3e-2** | **2.4e-2** |
+
+- **LoRA.** The jump to 1.3e-2 is a three-way interaction: every pair stays at or below 1.3e-3. BF16 tmp is the largest single component, and with an F32 tmp the shipped pair measures 1.4e-4.
+- **DoRA.** F16 activations dominate, and alone they measure more than the shipped set. The order is not monotonic and max KL reaches 0.5-0.96. At this amplitude the strong adapter pushes this adversarial model into near-tie amplification. At the realistic amplitude of 0.05, every cell of the shipped arm measures at most 2.7e-4.
+
+**Model-site tmp is F32 (#2333).** The embedding and LM-head deltas use an F32 stage-1 tmp, as the shared Vulkan model-site design does. For the embedding, the tmp is an exact copy of the gathered `B` column; for the head, it feeds the F32 logits. Whenever an adapter has a model site, the shared tmp is sized at 4 B per rank element: `chunk x top-k x max rank x 4` B, which is 1.25 MiB at chunk 512, top-10, rank 64. Without a model site it uses half that, at BF16. See `docs/PRECISION.md` E26.
+
+**Admission and state.**
+- A DoRA adapter must carry a magnitude on every site, routed experts included. One with a plain expert is refused by name at admission, never run with that expert unscaled.
+- An adapter whose every site has scale 0 and no magnitude is bit-identical to no adapter, and records no dispatch.
+- A restage that fails while uploading g leaves the previous adapter's factors and g intact; they are built aside and swapped in on success. A test injects a fault after 3 g buffers and checks the previous DoRA adapter's output is bit-identical afterwards. The pre-fix order fails that test (max |dlogit| 45.6).
+- A sequence advanced under adapter A refuses adapter B without changing state, and A then resumes bit-identically.
+
+**CI.** These are GPU tests. They skip in CI, which has no Vulkan device and no tiny parity fixture (`~/.dotllm/test-cache/nemochonk-tiny-parity/`, from `generate_nemochonk_tiny.py`). They were run on a Radeon 8060S (gfx1151).
+
+Mutants, each required to exceed 100x the F32 gate (1e-4 mean KL); measured values:
+
+| mutant | mean KL |
+|---|---|
+| WrongLayer | 12.5 |
+| DoraDeltaOnly | 15.3 |
+| UpDeltaAfterActivation | 7.1 |
+| RouterDeltaAfterTopK | 7.6e-2 |
+| DownDeltaUnweighted | 6.4e-3 |
+| DoraGAfterCombine (routed down: the first slot's expert g applied after the weighted combine) | 4.3e-2 |
+| DoraSharedRoutedBeforeG (shared down: the routed term fused before g) | 4.1e-2 |
+
+Skipping each of the 21 site groups gives a mean KL from 5.4e-2 (`ffn_latent_up`) to 6.7 (`ffn_up_shexp`).
+
 ## Qwen3.5 hybrid (Bonsai 2 / 2.5) runtime LoRA, with and without images (#2097)
 
 `Qwen3HybridDenseTransformerModel` (CPU), `VulkanQwen3HybridDenseTransformerModel` and `CudaQwen3HybridDenseTransformerModel` apply a runtime adapter (never merged,
@@ -697,7 +779,7 @@ lines 85-91 (`torch.linalg.norm(weight + scaling * lora_weight, dim=1)`, `weight
 `weight_norm.detach()` at 153: the norm is a constant of the frozen weights, so inference may precompute it; bias handling at 156-166). `fan_in_fan_out=true`
 (transposed Conv1D) flips the axis and is refused.
 
-**Slice status (#2375).** Layer-site DoRA is applied on: the dense CPU `TransformerModel` (q/k/v/o, gate/up/down, Muse Glimmer `attn_gate`), and the CPU `NemotronHTransformerModel` on every site, routed experts and both model sites included (`DoraScaleCache`: one store per host, F16 `g` per (adapter instance, effective scale), built at admission by `DoraScale.ComputeRowNorms` over the base weights read in place, with a `baseScale` for the per-tensor `ssm_in.scale` / `ssm_out.scale` that multiplies the base product; the epilogue `y = g*y + (1-g)*b` runs after the delta, before relu^2 for expert up, before the router weight for expert down, before top-k for the router). Still refused by name: every other CPU host (Qwen3 hybrids, Qwen4Exp, LFM2-MoE, LFM3, Olala, Mamba3, Inkling 2, MoE / MLA `TransformerModel`), all Vulkan and CUDA hosts (their embedding and LM-head DoRA applies, #2333). Measured on the Nemotron-H synthetic fixture: the embedding site's F16 `g` costs up to 1.1% of the peak logit against an exact-`g` oracle (8.8e-2 on 7.7), which is why the model-site oracle rounds `g` to F16 like the host; BF16 and 8-bit stay worse (table above).
+**Slice status (#2375).** Layer-site DoRA is applied on: the dense CPU `TransformerModel` (q/k/v/o, gate/up/down, Muse Glimmer `attn_gate`), the CPU `NemotronHTransformerModel` and `NemoChonkTransformerModel` (#2477) on every site, routed experts and both model sites included (`DoraScaleCache`: one store per host, F16 `g` per (adapter instance, effective scale), built at admission by `DoraScale.ComputeRowNorms` over the base weights read in place, with a `baseScale` for the per-tensor `ssm_in.scale` / `ssm_out.scale` that multiplies the base product; the epilogue `y = g*y + (1-g)*b` runs after the delta, before relu^2 for expert up, before the router weight for expert down, before top-k for the router). Still refused by name: every other CPU host (Qwen3 hybrids, Qwen4Exp, LFM2-MoE, LFM3, Olala, Mamba3, Inkling 2, MoE / MLA `TransformerModel`), all Vulkan and CUDA hosts (their embedding and LM-head DoRA applies, #2333). Measured on the Nemotron-H synthetic fixture: the embedding site's F16 `g` costs up to 1.1% of the peak logit against an exact-`g` oracle (8.8e-2 on 7.7), which is why the model-site oracle rounds `g` to F16 like the host; BF16 and 8-bit stay worse (table above).
 
 **Vulkan dense host (#2375, slice b).** `VulkanTransformerModel` applies layer-site DoRA on dense models (q/k/v/o, gate/up/down, Muse Glimmer `attn_gate`) plus the embedding and LM-head sites it already applied. `g` is built once per adapter on the host by the shared `DoraScaleCache` from the host-resident base weights the model retains (norm over the input axis, quantized rows decoded in place, never an expanded or device-read-back copy), stored F16 (2 B per output feature) and uploaded once into a device buffer owned by the staged `VulkanLoraAdapter` (`DoraG`), so an adapter switch or eviction cannot leave another adapter's `g` in use. The LoRA delta kernels are unchanged; one per-output epilogue (`lora_dora_epilogue.comp`, `y = g*y + (1-g)*b`, bias unscaled) follows the delta at the single `MaybeApplyLoraDelta` choke point, so prefill, cached decode and `ForwardBatch` all take it. A DoRA site is staged and applied even at scale 0 (g still applies). **Still refused on Vulkan, by name:** MoE / MLA layers, the Gemma 4 backbone, pipeline stages, routed-expert / router / shared-expert sites, every other Vulkan host (hybrids, Mamba, LFM, Olala, Inkling 2, encoders) and the multi-GPU pipeline. Tests: `MuseGlimmerVulkanLoraTests.Dora*` (merged-weights oracle per site, prefill and cached decode, A-B-A-none-B switching, scale 0; mutants: plain-LoRA reading, dropped epilogue, shifted g), `VulkanDenseDoraBiasTests` (biased projections, mutants: dropped `(1-g)b` term, dropped epilogue), `EpilogueKernel_*` (kernel against the CPU formula with and without bias).
 
@@ -709,7 +791,7 @@ lines 85-91 (`torch.linalg.norm(weight + scaling * lora_weight, dim=1)`, `weight
 refuses a DoRA adapter by name (`LoraDora.RequireNone`, `IModel.SupportsDoraLora`, `LoraProjection` backstop, `LoraComposer`). **Any new LoRA host must call
 `LoraDora.RequireNone(adapter, ...)` in its validator or uploader**: `DoraLoraMergedOracleTests.EveryLoraHost_RefusesDoraInItsOwnValidatorOrUploader_NamingDora`
 enumerates the hosts by reflection, calls each host's own validator (not `LoraAdmission`) and fails for a host that claims `SupportsRuntimeLora` without one.
-`TransformerModel` accepts DoRA only over an allow-list of row-decodable base types (F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K, IQ4_NL, IQ4_XS); any other
+`TransformerModel` accepts DoRA only over an allow-list of row-decodable base types (F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K..Q6_K, IQ4_NL, IQ4_XS; the CPU `NemoChonk` host also takes MXFP4, #2477); any other
 type (I2_S / NVFP4 with a per-tensor scale outside the row, factorized / LittleBit / ternary-packed layouts) is a `LoraNotSupportedException` at admission, not an exception inside
 the first forward. **Remaining (not in this PR):** CUDA (`lora_delta_f16.cu`), Vulkan (`lora_delta_*_w16`), packed experts, MoE-expert / GDN / MLA / shared-expert sites on CPU,
 Hadamard-folded bases. The GGUF route cannot carry DoRA: llama.cpp's `convert_lora_to_gguf.py` (master, read 2026-12-03, not run) has no `use_dora`/magnitude handling and a
