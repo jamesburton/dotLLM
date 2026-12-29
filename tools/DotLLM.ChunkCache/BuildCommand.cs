@@ -158,8 +158,9 @@ internal static class BuildCommand
                 + "pass --lab for a research build of a store that never leaves this machine.");
 
         // Read-only preparation first (a bad --model or an unreachable server leaves the store untouched).
+        using ServerConnection? server = Common.ConnectServer(ctx, args); // capabilities read and chunker check, before the GGUF is opened
         using ModelHandle model = Common.OpenModel(ctx, args);
-        using ServerConnection? server = Common.ConnectServer(ctx, args, model);
+        Common.AdoptServer(ctx, server, model);
 
         IChunker chunker = Common.Chunker(args, model.Tokenizer);
         SelectionRequest? selection = Common.HasSelection(args) ? Common.Selection(args, chunker) : null;
@@ -257,7 +258,7 @@ internal static class BuildCommand
             diff = index.Update(tree.Files, chunker);
             if (dryRun)
             {
-                status = index.Status(layout.Entries);
+                status = index.Status(layout.Entries, null, chunker.AlgorithmVersion);
             }
             else
             {
@@ -276,7 +277,7 @@ internal static class BuildCommand
                         SourceKind = spec.Kind, SourcePath = spec.Path, Configuration = spec.Configuration, Root = tree.Root, UpdatedUtc = DateTime.UtcNow,
                     });
                     registry.Save(storeLock);
-                    status = index.Status(layout.Entries);
+                    status = index.Status(layout.Entries, null, chunker.AlgorithmVersion);
                 }
             }
             indexMs = sw.Elapsed.TotalMilliseconds;
@@ -388,7 +389,7 @@ internal static class BuildCommand
             }
         }
         double encodeMs = encodeSw.Elapsed.TotalMilliseconds;
-        StatusReport after = index.Status(layout.Entries);
+        StatusReport after = index.Status(layout.Entries, null, chunker.AlgorithmVersion);
         StoreStats stats = layout.Stats;
         result = result with
         {
