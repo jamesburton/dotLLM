@@ -341,7 +341,6 @@ engines prefill random ids (llama-bench's stream; see the prompt-source note abo
 - Quality at the same code: KL against the llama.cpp CPU oracle is 1.52e-3 at ctx 512 and 1.08e-3 at ctx 4096. Greedy ids match the CPU host on 3 of 4
   prompts and llama.cpp on the fourth. See [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md).
 
-<<<<<<< ours
 #### 2.12.1 Decode (#2517)
 
 Source: issue #2517, 2026-12-30. Same model, GPU, dotLLM build line and llama.cpp build (`bbc3aab (179)`, `llama-bench -ngl 99 -p 0 -n 128 -d 0,4096 -r 3`) as 2.12.
@@ -382,7 +381,7 @@ the first two commits of the #2517 PR (`b3c1189a`, then `bff55a06`, which adds t
   ids 48/48 on capital / count / code and the recorded `story` near-tie (accepted only on llama.cpp's own ids), identical to the numbers before #2517.
 - Open: the SSM and LM-head projections already stream at the device's bandwidth, so decode cannot reach llama.cpp without removing launch / barrier gaps and the
   host wall overhead (about 4 ms), shaving the router and the expert down GEMV further (one workgroup per row at 99 us for 16.7 MB), and cutting the indexer's five passes.
-=======
+
 ### 2.14 Neutrino-2 (Inkling-2-Mini) on Vulkan vs the NVFP4 GGUF, Strix Halo
 
 Source: issue #2509 (phase 2 of #2494), 2026-12-30. Same session, same process family, ABBA (NVFP4, Neutrino-2, Neutrino-2, NVFP4), each arm loaded fresh, one warm-up
@@ -397,7 +396,6 @@ it cannot read the Neutrino-2 container.
 
 Neutrino-2 is 0.41x / 0.72x of the NVFP4 file at the same code. The kernels are untuned (workgroup-per-row GEMV, no cooperative matrix, no expert-grouped prefill),
 so this is the floor, not the ceiling.
->>>>>>> theirs
 
 ## 3. RTX 3060 12 GB, CUDA
 
