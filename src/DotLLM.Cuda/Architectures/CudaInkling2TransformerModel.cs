@@ -75,6 +75,10 @@ internal enum CudaInkling2Mutant
     NoHistoryRounding,
     /// <summary>The local layers' K/V ring is two positions smaller than window + chunk (a chunk overwrites keys its earliest token still reads).</summary>
     RingTooSmall,
+    /// <summary>DoRA (#2516): no layer-site g is applied anywhere (the adapter runs as plain LoRA).</summary>
+    DoraDropG,
+    /// <summary>DoRA (#2516): every g table is read one row late.</summary>
+    DoraShiftedG,
     /// <summary>LoRA: the site named by <see cref="CudaInkling2TransformerModel.LoraMutantSite"/> is skipped.</summary>
     LoraSkipSite,
     /// <summary>LoRA: the adapter is looked up by the cache SLOT instead of the physical layer.</summary>
@@ -916,7 +920,9 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
             _k.Zero(rDelta, ((long)T * _experts * sizeof(ushort) + 3) & ~3L, s);
             LoraDense(slotIx, ip, Inkling2Lora.Router, _mn, rDelta, T, H, _experts);
         }
-        _k.Route(lw.Router, _mn, lw.ExpBias, rDelta, _sel, _selW, H, _experts, _topk, _c.ExpertWeightsScale, T, s);
+        nint rg = _lora is not null ? DoraDenseG(slotIx, ip, Inkling2Lora.Router) : 0;
+        if (rg != 0) DoraRouterScalings++;
+        _k.Route(lw.Router, _mn, lw.ExpBias, rDelta, _sel, _selW, H, _experts, _topk, _c.ExpertWeightsScale, T, s, rg, DoraShift);
         if (ForcedRoute is { } forced && forced(slotIx, pos0, T) is { } fr)
         {
             _stream.Synchronize();
@@ -951,14 +957,16 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
                 if (Mutant == CudaInkling2Mutant.LoraBeforeExpertScale) guMut = 1;
             }
         }
-        _k.MoeGateUp(gt, lw.GateUp, _mn, _sel, guScale, guDelta, _h, _ff, H, _topk, _c.SituBeta, _c.SituLinearBeta, guMut, P, s);
+        nint guG = _lora is not null ? DoraExpertG(DoraExpertTab(slotIx, ip, "gate_proj"), DoraExpertTab(slotIx, ip, "up_proj"), P, _ff, down: false) : 0;
+        _k.MoeGateUp(gt, lw.GateUp, _mn, _sel, guScale, guDelta, _h, _ff, H, _topk, _c.SituBeta, _c.SituLinearBeta, guMut, P, s, guG);
         if (_lora is not null && LoraExpertGroup(slotIx, ip, "down_proj", out nint dA, out nint dB, out int dR, out float dS))
         {
             dDelta = LoraDownScratch();
             LoraExpert(dB, dA, dR, dS, _h, dDelta, P, _ff, H, 1, H, 0);
             if (Mutant == CudaInkling2Mutant.LoraDownAfterRouteWeight) dnMut = 1;
         }
-        _k.MoeDown(dt, lw.Down, _h, _sel, _selW, dnScale, dDelta, _moe, H, _ff, _topk, dnMut, T, s);
+        nint dnG = _lora is not null ? DoraExpertG(0, DoraExpertTab(slotIx, ip, "down_proj"), P, H, down: true) : 0;
+        _k.MoeDown(dt, lw.Down, _h, _sel, _selW, dnScale, dDelta, _moe, H, _ff, _topk, dnMut, T, s, dnG);
     }
 
     // ───────────────────────────── lifetime ─────────────────────────────

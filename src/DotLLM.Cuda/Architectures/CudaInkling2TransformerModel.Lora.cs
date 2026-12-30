@@ -44,23 +44,35 @@ internal sealed unsafe class CudaInkling2LoraAdapter : IDisposable
     /// <inheritdoc cref="ATab"/>
     public nint[,] BTab { get; }
 
-    /// <summary>Resident device bytes (factors + tables).</summary>
+    /// <summary>Resident device bytes (factors + tables + g).</summary>
     public long DeviceBytes { get; private set; }
 
-    private CudaInkling2LoraAdapter(CudaLoraWeightsF16 weights, int layers) { Weights = weights; ATab = new nint[layers, 3]; BTab = new nint[layers, 3]; RankTab = new int[layers, 3]; ScaleTab = new float[layers, 3]; DeviceBytes = weights.DeviceBytes; }
+    /// <summary>Layer-site DoRA (#2516): device address of the F16 <c>g</c> table of every dense site that carries a magnitude.</summary>
+    public Dictionary<(int Layer, string Site), nint> DenseG { get; } = new();
+
+    /// <summary>Layer-site DoRA (#2516): per (layer, expert kind) the device address of an <c>[experts]</c> array of the experts' g table addresses (0 = none: no expert of that group carries a magnitude).</summary>
+    public nint[,] GTab { get; }
+
+    private readonly List<nint> _gAllocs = [];
+
+    private CudaInkling2LoraAdapter(CudaLoraWeightsF16 weights, int layers) { Weights = weights; GTab = new nint[layers, 3]; ATab = new nint[layers, 3]; BTab = new nint[layers, 3]; RankTab = new int[layers, 3]; ScaleTab = new float[layers, 3]; DeviceBytes = weights.DeviceBytes; }
 
     /// <summary>Device bytes <see cref="Stage"/> will need for <paramref name="adapter"/> (factors at F16 + the expert tables), for the admission check that runs before any upload.</summary>
     public static long EstimateBytes(ILoraAdapter adapter, int layers, int experts)
     {
         long bytes = 0;
-        foreach (var (_, _, _, w) in adapter.EnumerateWeights()!) { int r = adapter.RankFor(in w); bytes += ((long)r * w.InputDim + (long)w.OutputDim * r) * sizeof(ushort); }
-        return bytes + (long)layers * 3 * 2 * experts * sizeof(ulong);
+        foreach (var (_, _, _, w) in adapter.EnumerateWeights()!) { int r = adapter.RankFor(in w); bytes += ((long)r * w.InputDim + (long)w.OutputDim * r) * sizeof(ushort) + (w.HasMagnitude ? (long)w.OutputDim * sizeof(ushort) : 0); }
+        return bytes + (long)layers * 3 * 3 * experts * sizeof(ulong);
     }
 
     /// <summary>Stages every site of <paramref name="adapter"/> (already admitted by <c>Inkling2Lora.Validate</c>) on the current device.</summary>
-    public static CudaInkling2LoraAdapter Stage(ILoraAdapter adapter, int layers, int experts)
+    /// <param name="adapter">The adapter.</param>
+    /// <param name="layers">Physical layers of the model.</param>
+    /// <param name="experts">Routed experts per layer.</param>
+    /// <param name="gOf">Layer-site DoRA (#2516): the host-formed F16 <c>g</c> (<c>outDim</c> halves) of (physical layer, projection) for every entry that carries a magnitude.</param>
+    public static CudaInkling2LoraAdapter Stage(ILoraAdapter adapter, int layers, int experts, Func<int, string, nint>? gOf = null)
     {
-        var weights = CudaLoraWeightsF16.Stage(adapter);
+        var weights = CudaLoraWeightsF16.Stage(adapter, appliesDora: true);
         var staged = new CudaInkling2LoraAdapter(weights, layers);
         try
         {
@@ -100,9 +112,37 @@ internal sealed unsafe class CudaInkling2LoraAdapter : IDisposable
                     staged.ATab[layer, k] = staged.UploadTable(a);
                     staged.BTab[layer, k] = staged.UploadTable(b);
                 }
+            if (adapter.HasDora) staged.StageDora(adapter, layers, experts, gOf);
         }
         catch { staged.Dispose(); throw; }
         return staged;
+    }
+
+    /// <summary>Uploads the F16 g table of every layer-site magnitude (dense sites by name, routed experts into per-(layer, kind) pointer arrays). A scale-0 DoRA adapter still rescales, so it is live.</summary>
+    private void StageDora(ILoraAdapter adapter, int layers, int experts, Func<int, string, nint>? gOf)
+    {
+        if (gOf is null) throw new InvalidOperationException("the adapter carries DoRA magnitudes but no g provider was given to the CUDA Inkling 2 staging.");
+        var perGroup = new Dictionary<(int, int), ulong[]>();
+        foreach (var (layer, proj, _, w) in adapter.EnumerateWeights()!)
+        {
+            if (!w.HasMagnitude || LoraModelSites.IsModelSiteEntry(layer)) continue;
+            nint host = gOf(layer, proj);
+            if (host == 0) throw new InvalidOperationException($"layer {layer} '{proj}': the adapter carries a magnitude but the host built no g for it.");
+            long bytes = (long)w.OutputDim * sizeof(ushort);
+            CudaDriverApi.cuMemAlloc_v2(out nint dev, (nuint)bytes).ThrowOnError();
+            _gAllocs.Add(dev);
+            CudaDriverApi.cuMemcpyHtoD_v2(dev, host, (nuint)bytes).ThrowOnError();
+            DeviceBytes += bytes;
+            AnyLive = true;
+            if (Inkling2Lora.TryParseExpertSite(proj, out int e, out string kind))
+            {
+                int k = kind switch { "gate_proj" => 0, "up_proj" => 1, _ => 2 };
+                if (!perGroup.TryGetValue((layer, k), out var arr)) perGroup[(layer, k)] = arr = new ulong[experts];
+                arr[e] = (ulong)dev;
+            }
+            else DenseG[(layer, proj)] = dev;
+        }
+        foreach (var ((layer, k), arr) in perGroup) GTab[layer, k] = UploadTable(arr);
     }
 
     private nint UploadTable(ulong[] table)
@@ -120,6 +160,8 @@ internal sealed unsafe class CudaInkling2LoraAdapter : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        foreach (nint t in _gAllocs) CudaDriverApi.cuMemFree_v2(t);
+        _gAllocs.Clear();
         foreach (nint t in _tables) CudaDriverApi.cuMemFree_v2(t);
         foreach (nint t in _padded) CudaDriverApi.cuMemFree_v2(t);
         _padded.Clear();
@@ -183,8 +225,10 @@ public sealed unsafe partial class CudaInkling2TransformerModel
     /// <remarks>Whole-adapter admission before any device work (<see cref="Inkling2Lora.Validate"/>); there is no rank or site-count limit.</remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        if (ReferenceEquals(adapter, _loraValidated)) return;
-        Inkling2Lora.Validate(adapter, Config, nameof(CudaInkling2TransformerModel), ModelSiteSupport.Both);   // #2165: the embedding and LM-head sites apply (ModelSites.cs); model-site DoRA is refused by name, as on the CPU host
+        if (ReferenceEquals(adapter, _loraValidated) && (!adapter.HasDora || _doraKeyValidated == LoraAdapterMath.ScaleKey(adapter))) return;
+        // #2165: the embedding and LM-head sites apply (ModelSites.cs); model-site DoRA is refused by name, as on the CPU host. #2516: layer-site DoRA applies (g epilogues / MoE kernel g tables).
+        Inkling2Lora.Validate(adapter, Config, nameof(CudaInkling2TransformerModel), ModelSiteSupport.Both, appliesDora: true);
+        PrepareLayerDora(adapter);
         _loraValidated = adapter;
     }
 
@@ -219,7 +263,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel
             _loraCached = null;
             CudaAdmission.EnsureFits($"Inkling 2 LoRA adapter '{adapter.Name}' (rank {adapter.Rank}, per-site ranks and scales honoured)", CudaInkling2LoraAdapter.EstimateBytes(adapter, _nPhys, _experts),
                 remedies: "Use a lower-rank adapter or fewer adapted sites.");
-            _loraCached = CudaInkling2LoraAdapter.Stage(adapter, _nPhys, _experts);
+            _loraCached = CudaInkling2LoraAdapter.Stage(adapter, _nPhys, _experts, adapter.HasDora ? (layer, proj) => DoraHost.DoraStore.Get(adapter, layer, proj) : null);
         }
         var st = _loraCached!;
         int rank = Math.Max(1, st.MaxRank);
@@ -265,6 +309,8 @@ public sealed unsafe partial class CudaInkling2TransformerModel
 
     private void DisposeLora()
     {
+        _doraHost?.Dispose();
+        _doraHost = null;
         _lora = null;
         _loraCached?.Dispose();
         _loraCached = null;
@@ -297,6 +343,75 @@ public sealed unsafe partial class CudaInkling2TransformerModel
         return layer >= 0 && layer < _nPhys && _lora.Weights.TryGet(layer, site, out _, out _, out _, out _, out _, out float s) && s != 0f;
     }
 
+    // ───────────────────────────── layer-site DoRA (#2516) ─────────────────────────────
+
+    private Inkling2TransformerModel? _doraHost;
+    private int _doraKeyValidated = int.MinValue;
+
+    /// <summary>Test seam (#2516): the number of g epilogues, expert g expansions and router g scalings enqueued.</summary>
+    internal long DoraEpilogueLaunches { get; private set; }
+    internal long DoraExpertExpansions { get; private set; }
+    internal long DoraRouterScalings { get; private set; }
+
+    /// <summary>
+    /// The CPU reference model over the same GGUF (weight views are the same mapping; KV is lazy): its norm pass forms g = m / ||K W0 + s B A|| from the quantized weights read in place
+    /// (<see cref="Inkling2TransformerModel.EnsureLayerDora"/>), so nothing wider than the stored weights is kept anywhere; g is uploaded F16.
+    /// </summary>
+    internal Inkling2TransformerModel DoraHost => _doraHost ??= Inkling2TransformerModel.LoadFromGguf(_gguf, Config, DotLLM.Core.Configuration.ThreadingConfig.Auto, Inkling2Options.FromEnvironment());
+
+    private void PrepareLayerDora(ILoraAdapter adapter)
+    {
+        bool any = false;
+        if (adapter.HasDora)
+            foreach (var (layer, _, _, w) in adapter.EnumerateWeights()!)
+                if (w.HasMagnitude && !LoraModelSites.IsModelSiteEntry(layer)) { any = true; break; }
+        if (!any) { _doraKeyValidated = int.MinValue; return; }
+        DoraHost.EnsureLayerDora(adapter);
+        _doraKeyValidated = LoraAdapterMath.ScaleKey(adapter);
+    }
+
+    private bool DoraOn => _lora is not null && Mutant != CudaInkling2Mutant.DoraDropG;
+    private int DoraShift => Mutant == CudaInkling2Mutant.DoraShiftedG ? 1 : 0;
+
+    /// <summary>The device address of the g table of a dense site on this visit's layer, or 0 (no magnitude, a mutant drops g, or no adapter).</summary>
+    private nint DoraDenseG(int slotIx, int ip, string site)
+    {
+        if (!DoraOn) return 0;
+        int layer = LoraLayerKey(slotIx, ip, site);
+        return layer >= 0 && layer < _nPhys && _lora!.DenseG.TryGetValue((layer, site), out nint g) ? g : 0;
+    }
+
+    /// <summary>The expert g table of (this visit's layer, kind), or 0.</summary>
+    private nint DoraExpertTab(int slotIx, int ip, string kind)
+    {
+        if (!DoraOn) return 0;
+        int layer = LoraLayerKey(slotIx, ip, "mlp.experts.*." + kind);
+        if (layer < 0 || layer >= _nPhys) return 0;
+        return _lora!.GTab[layer, kind switch { "gate_proj" => 0, "up_proj" => 1, _ => 2 }];
+    }
+
+    private nint _doraGUp, _doraGDown;
+    private long _doraGUpBytes, _doraGDownBytes;
+
+    /// <summary>
+    /// The F16 g table of the routed experts of the <paramref name="rows"/> (token, slot) rows: <c>[rows, 2 * dim]</c> (gate columns first) for gate-up, <c>[rows, dim]</c> for down; 1.0 where the expert carries
+    /// no magnitude. Returns 0 (no g in the kernel) when no expert of the groups does.
+    /// </summary>
+    private nint DoraExpertG(nint gateTab, nint upTab, int rows, int dim, bool down)
+    {
+        if (gateTab == 0 && upTab == 0) return 0;
+        int stride = down ? dim : 2 * dim;
+        long need = (long)rows * stride * sizeof(ushort) + 4;
+        ref nint buf = ref (down ? ref _doraGDown : ref _doraGUp);
+        ref long have = ref (down ? ref _doraGDownBytes : ref _doraGUpBytes);
+        EnsureLoraScratch(ref buf, ref have, Math.Max(need, (long)_chunk * _topk * stride * sizeof(ushort) + 4), "DoRA g table");
+        nint s = _stream.Handle;
+        if (down) _k.DoraExpand(upTab, _sel, buf, rows, dim, stride, 0, DoraShift, s);
+        else { _k.DoraExpand(gateTab, _sel, buf, rows, dim, stride, 0, DoraShift, s); _k.DoraExpand(upTab, _sel, buf, rows, dim, stride, dim, DoraShift, s); }
+        DoraExpertExpansions++;
+        return buf;
+    }
+
     /// <summary>
     /// Dense site: <c>y[t, :] += (alpha / rank) A (B x[t, :])</c> for the <paramref name="rows"/> rows of <paramref name="x"/> ([rows, inDim], F16). No-op when there is no adapter or it has no entry for
     /// (<paramref name="ip"/>, <paramref name="site"/>).
@@ -305,12 +420,21 @@ public sealed unsafe partial class CudaInkling2TransformerModel
     {
         if (_lora is null) return;
         int layer = LoraLayerKey(slotIx, ip, site);
-        if (layer < 0 || layer >= _nPhys || !_lora.Weights.TryGet(layer, site, out nint a, out nint b, out int inD, out int outD, out int siteRank, out float siteScale) || siteScale == 0f) return;
+        if (layer < 0 || layer >= _nPhys || !_lora.Weights.TryGet(layer, site, out nint a, out nint b, out int inD, out int outD, out int siteRank, out float siteScale)) return;
         if (inD != inDim || outD != outDim)
             throw new InvalidOperationException($"LoRA site '{site}' of layer {layer}: factor shape {inD}x{outD} differs from the base projection {inDim}x{outDim} (admission should have refused it).");
-        float scale = SiteScale(siteScale);
-        _k.LoraDense(x, b, a, _loraTmp, y, rows, inDim, outDim, siteRank, scale, TmpBf16, _stream.Handle, LoraTruncateTmpMutant);
-        LoraDenseLaunches += 2;
+        if (siteScale != 0f)
+        {
+            float scale = SiteScale(siteScale);
+            _k.LoraDense(x, b, a, _loraTmp, y, rows, inDim, outDim, siteRank, scale, TmpBf16, _stream.Handle, LoraTruncateTmpMutant);
+            LoraDenseLaunches += 2;
+        }
+        // Layer-site DoRA (#2516): y = g (.) (K W0 x + s B A x). A scale-0 site still rescales by m / ||K W0||, so g applies even when there is no delta. The router's g lives inside the route kernel.
+        if (site != Inkling2Lora.Router && DoraDenseG(slotIx, ip, site) is var g and not 0)
+        {
+            _k.DoraEpilogue(y, g, rows, outDim, DoraShift, _stream.Handle);
+            DoraEpilogueLaunches++;
+        }
     }
 
     /// <summary>The expert pointer tables of (this visit's layer, projection <paramref name="kind"/>); false when the adapter adapts no expert of that kind on the layer (or a mutant skips it).</summary>
