@@ -1,7 +1,9 @@
 using DotLLM.Core.Configuration;
 using DotLLM.Core.Tensors;
 using DotLLM.Models.Architectures;
+using DotLLM.Models.Architectures.DSpark;
 using DotLLM.Models.Gguf;
+using DotLLM.Tests.Unit.Models.Architectures;
 using DotLLM.Models.Neutrino2;
 using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Tests.Unit.Models.Neutrino2;
@@ -27,7 +29,7 @@ public sealed class Neutrino2VulkanTests
         public void Dispose() { Model.Dispose(); Dev.Dispose(); Srv.Dispose(); Mac.Dispose(); File.Dispose(); }
     }
 
-    private static VkLoaded LoadVk(Neutrino2Groups groups, bool f32Act = false)
+    private static VkLoaded LoadVk(Neutrino2Groups groups, bool f32Act = false, string? spvDir = null)
     {
         Skip.If(Environment.GetEnvironmentVariable("DOTLLM_SKIP_VULKAN") == "1", "DOTLLM_SKIP_VULKAN=1");
         Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan device available on this host.");
@@ -41,7 +43,7 @@ public sealed class Neutrino2VulkanTests
         var srv = Neutrino2Weights.Open(s.Path!);
         var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
         var dev = VulkanDevice.Create();
-        var vk = VulkanInkling2TransformerModel.BuildNeutrino2(dev, file, cfg, Inkling2VulkanTests.SpvDir(), new Inkling2VulkanOptions(ActivationF32: f32Act), mac, srv, groups);
+        var vk = VulkanInkling2TransformerModel.BuildNeutrino2(dev, file, cfg, spvDir ?? Inkling2VulkanTests.SpvDir(), new Inkling2VulkanOptions(ActivationF32: f32Act), mac, srv, groups);
         return new VkLoaded { File = file, Mac = mac, Srv = srv, Dev = dev, Model = vk, Vocab = cfg.VocabSize };
     }
 
@@ -71,8 +73,20 @@ public sealed class Neutrino2VulkanTests
     [InlineData("Experts", true, 1e-3)]
     [InlineData("All", true, 1e-3)]
     [InlineData("All", false, 8e-3)]
-    public void GroupParity_MatchesCpuReference(string spec, bool f32Act, double bound)
+    // Kernel mutants (a wrong shader, compiled from an edited copy of the source) on the F32-activation control: the mean KL must EXCEED the bound the real kernels meet.
+    [InlineData("Experts", true, 1e-3, "TrellisRotationPlusOne")]
+    [InlineData("Experts", true, 1e-3, "TrellisSignBitDropped")]
+    [InlineData("Attention", true, 1e-3, "NfLevelsSwapped")]
+    [InlineData("Side", true, 1e-3, "Q8G64WrongScaleIndex")]
+    [InlineData("Attention", true, 1e-3, "R51SignsDropped")]
+    public void GroupParity_MatchesCpuReference(string spec, bool f32Act, double bound, string mutant = "None")
     {
+        string? spvDir = null;
+        if (mutant != "None")
+        {
+            Skip.IfNot(Neutrino2ShaderMutants.Available, "glslc not available: mutant arms need it");
+            spvDir = Neutrino2ShaderMutants.ByName(mutant);
+        }
         var groups = Neutrino2Oracle.ParseGroups(spec);
         string passage = Path.Combine(Neutrino2Oracle.Dir, "fermion-greedy.json");
         Skip.IfNot(File.Exists(passage), "oracle ids missing (fermion-greedy.json)");
@@ -87,7 +101,7 @@ public sealed class Neutrino2VulkanTests
             using var t = cpu.Model.Forward(ids, pos, -1);
             cpuLogits = Rows(t, ids.Length, V);
         }
-        using var vk = LoadVk(groups, f32Act);
+        using var vk = LoadVk(groups, f32Act, spvDir);
         _out.WriteLine("weights: " + vk.Model.WeightLoadReport);
         using var g = vk.Model.Forward(ids, pos, -1);
         var got = Rows(g, ids.Length, V);
@@ -108,8 +122,9 @@ public sealed class Neutrino2VulkanTests
                 _out.WriteLine($"diag tokens {b0}..{b0 + n}: {bad}/{n} differ; sample cpu {cpuLogits[last * V + b0]:F3} vk {got[last * V + b0]:F3}");
             }
         }
-        _out.WriteLine($"{spec} f32Act={f32Act}: mean KL vs CPU {sum / ids.Length:E3}, max {worst:E3}, top-1 {top}/{ids.Length}");
-        Assert.True(sum / ids.Length < bound, $"mean KL vs CPU {sum / ids.Length:E3} >= {bound}");
+        _out.WriteLine($"{spec} f32Act={f32Act} mutant={mutant}: mean KL vs CPU {sum / ids.Length:E3}, max {worst:E3}, top-1 {top}/{ids.Length}");
+        if (mutant == "None") Assert.True(sum / ids.Length < bound, $"mean KL vs CPU {sum / ids.Length:E3} >= {bound}");
+        else Assert.True(sum / ids.Length >= bound, $"MUTANT {mutant} SURVIVED: mean KL vs CPU {sum / ids.Length:E3} still meets the production bound {bound}");   // i.e. the unmodified assertion above fails on this shader
     }
 
     /// <summary>The tiered embedding (nf4 / nf3 / trellis / plain rows, inverse r51, RMS norm) against the CPU row decoder, on tokens from every tier. F32-activation arm.</summary>
@@ -292,6 +307,259 @@ public sealed class Neutrino2VulkanTests
         Assert.True(effect > 10 * errOk && effect > 0.05, $"the adapter barely moves the logits ({effect:G4} vs floor {errOk:G4}): parity would be vacuous");
         if (mutant == "None") Assert.True(err <= bound, $"LoRA on Neutrino-2 Vulkan differs from the CPU reference by {err:G4} (bound {bound:G4})");
         else Assert.True(err > bound, $"mutant {mutant} was NOT caught: error {err:G4} within bound {bound:G4}");
+    }
+
+    /// <summary>Builds an adapter with LoRA factors AND a DoRA magnitude on the embedding and head sites; the magnitudes are set so g = m / ||W0 + sBA|| lies in [0.9, 1.1] (norms streamed through the row decoders).</summary>
+    private static unsafe DotLLM.Core.Lora.LoraAdapter BuildDoraAdapter(Neutrino2Vocab host, int vocab, int hidden)
+    {
+        const int rank = 4;
+        var ad = new DotLLM.Core.Lora.LoraAdapter("n2-dora", rank, 16f, ["fixture"]);
+        var rng = new Random(11);
+        foreach (var (site, inDim, outDim, amp) in new[] { (DotLLM.Core.Lora.LoraAdapter.EmbedTokensSite, vocab, hidden, 0.2f), (DotLLM.Core.Lora.LoraAdapter.LmHeadSite, hidden, vocab, 0.05f) })
+        {
+            nint b = DotLLM.Core.Lora.LoraAdapter.AllocAligned((long)rank * inDim), a = DotLLM.Core.Lora.LoraAdapter.AllocAligned((long)outDim * rank), m = DotLLM.Core.Lora.LoraAdapter.AllocAligned((long)outDim * 4);
+            for (long i = 0; i < (long)rank * inDim; i++) ((float*)b)[i] = ((float)rng.NextDouble() * 2f - 1f) * amp;
+            for (long i = 0; i < (long)outDim * rank; i++) ((float*)a)[i] = ((float)rng.NextDouble() * 2f - 1f) * amp;
+            for (long i = 0; i < outDim; i++) ((float*)m)[i] = 1f;
+            ad.AddLayerWeights(DotLLM.Core.Lora.LoraAdapter.ModelLayerIndex, site, new DotLLM.Core.Lora.LoraLayerWeights(a, b, inDim, outDim, MagnitudeHandle: m));
+            var g = DotLLM.Models.Architectures.ModelSiteDora.ComputeG(ad, site, site == DotLLM.Core.Lora.LoraAdapter.EmbedTokensSite ? host.EmbedRow : host.HeadRow, vocab, hidden);
+            for (long i = 0; i < outDim; i++) ((float*)m)[i] = (1f / g[i]) * (0.9f + 0.2f * (float)rng.NextDouble());   // m = norm * U(0.9, 1.1)
+        }
+        return ad;
+    }
+
+    /// <summary>
+    /// Model-site DoRA on the tiered vocabulary (#2509): the F16 g of the embedding columns and head rows is computed by streaming the Neutrino-2 rows one at a time (no dense table), then applied by
+    /// the Vulkan embed / head kernels. Vulkan must match the CPU reference under the same adapter (the CPU host applies it through the same <c>ModelSiteDora</c> g); the mutants (g dropped, g shifted by a row)
+    /// must be caught. Before this change both hosts refused the adapter.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("None")]
+    [InlineData("DoraDropG")]
+    [InlineData("DoraShiftedG")]
+    public unsafe void ModelSiteDora_OnTieredVocabulary_MatchesCpuReference_AndMutantsAreCaught(string mutant)
+    {
+        string passage = Path.Combine(Neutrino2Oracle.Dir, "fermion-greedy.json");
+        Skip.IfNot(File.Exists(passage), "oracle ids missing");
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(passage));
+        var first = doc.RootElement.EnumerateObject().First().Value;
+        int[] ids = first.GetProperty("prompt_ids").EnumerateArray().Concat(first.GetProperty("gen_ids").EnumerateArray()).Select(e => e.GetInt32()).Take(16).ToArray();
+        int[] pos = Enumerable.Range(0, ids.Length).ToArray();
+        float[] cpuBase, cpuAd; int V;
+        DotLLM.Core.Lora.LoraAdapter adapter;
+        var dSel = new List<int[]>(); var dW = new List<float[]>();   // the CPU adapted run's routing, pinned into every Vulkan arm: a DoRA g on the embedding moves the hidden states enough to flip near-tie routers (see the routing test)
+        var lg = Neutrino2Groups.All;   // (a vocabulary-only run compares a GGUF NVFP4 tail across hosts and has a 0.9 base floor)
+        using (var cpu = Neutrino2Oracle.Load(lg))
+        {
+            V = cpu.Vocab;
+            var host = new Neutrino2Vocab(cpu.Mac, cpu.Srv);
+            adapter = BuildDoraAdapter(host, V, 2304);
+            using (var st = cpu.Model.CreateState()) { using var r = cpu.Model.ForwardWithState(ids, pos, -1, st, false, null); cpuBase = Rows(r, ids.Length, V); }
+            cpu.Model.RouteWeightTrace = (slot, sl, w) => { dSel.Add(sl); dW.Add(w); };
+            using (var st = cpu.Model.CreateState()) { using var r = cpu.Model.ForwardWithState(ids, pos, -1, st, false, adapter); cpuAd = Rows(r, ids.Length, V); }
+        }
+        using var _a = adapter;
+        using var vk = LoadVk(lg, f32Act: true);
+        float[] Run(DotLLM.Core.Lora.ILoraAdapter? a)
+        {
+            vk.Model.ResetSequenceState();
+            using var r = ((DotLLM.Core.Models.IModel)vk.Model).Forward(ids, pos, -1, null, a);
+            return Rows(r, ids.Length, V);
+        }
+        var vkBase = Run(null);
+        if (mutant != "None") vk.Model.ModelSiteMutant = Enum.Parse<ModelSiteLoraMutant>(mutant);
+        int call = 0;
+        vk.Model.ForcedRoute = (slot, T) => { var r = (dSel[call], dW[call]); call++; return r; };
+        var vkAd = Run(adapter);
+        vk.Model.ForcedRoute = null;
+        double effect = 0, floor = 0, err = 0;
+        for (int i = 0; i < cpuAd.Length; i++)
+        {
+            effect = Math.Max(effect, Math.Abs(cpuAd[i] - cpuBase[i]));
+            err = Math.Max(err, Math.Abs(cpuAd[i] - vkAd[i]));
+            floor = Math.Max(floor, Math.Abs(vkBase[i] - cpuBase[i]));
+        }
+        double bound = 3 * floor + 0.02 * effect;
+        _out.WriteLine($"dora/{mutant}: adapter effect {effect:G4}, Vulkan vs CPU under the adapter {err:G4}, base floor {floor:G4}, bound {bound:G4}");
+        Assert.True(effect > 10 * floor && effect > 0.05, $"the DoRA adapter barely moves the logits ({effect:G4} vs floor {floor:G4}): parity would be vacuous");
+        if (mutant == "None") Assert.True(err <= bound, $"model-site DoRA on Neutrino-2 Vulkan differs from the CPU reference by {err:G4} (bound {bound:G4})");
+        else Assert.True(err > bound, $"mutant {mutant} was NOT caught: error {err:G4} within bound {bound:G4}");
+    }
+
+    /// <summary>
+    /// <c>HeadRow</c> (the DoRA norm pass's row source) is the unrotated row the head's logit uses: <c>logit[token] = HeadRow(token) . h</c> against the head GEMM, over tokens of every tier. A row from the
+    /// wrong token (substitution) must NOT satisfy it, so the check can fail.
+    /// </summary>
+    [SkippableFact]
+    public unsafe void HeadRow_IsTheUnrotatedRowOfTheHeadGemm()
+    {
+        using var cpu = Neutrino2Oracle.Load(Neutrino2Groups.Vocab);
+        var host = new Neutrino2Vocab(cpu.Mac, cpu.Srv);
+        int V = cpu.Vocab, H = host.In;
+        var h = new float[H]; var rnd = new Random(7); for (int i = 0; i < H; i++) h[i] = (float)(rnd.NextDouble() * 2 - 1);
+        var logits = new float[V];
+        fixed (float* hp = h) fixed (float* lp = logits) host.Gemm(hp, lp, 1);
+        var row = new float[H]; var other = new float[H];
+        double worst = 0;
+        int[] toks = [0, 1, 2, 100, 5000, 16383, 20000, 49151, 49152, 60000, 150000, 199000, 199990, 200000, 200010, 200057];
+        foreach (int tok in toks)
+        {
+            host.HeadRow(tok, row); host.HeadRow((tok + 1) % V, other);
+            double dot = 0, dotOther = 0; for (int i = 0; i < H; i++) { dot += (double)row[i] * h[i]; dotOther += (double)other[i] * h[i]; }
+            double d = Math.Abs(dot - logits[tok]) / (1 + Math.Abs(logits[tok]));
+            worst = Math.Max(worst, d);
+            _out.WriteLine($"token {tok}: HeadRow.h {dot:F5} vs gemm {logits[tok]:F5}");
+        }
+        Assert.True(worst < 1e-4, $"HeadRow differs from the head GEMM by {worst:E2}");
+        // substitution: the next token's row gives a different logit for at least most probes
+        int differing = 0;
+        foreach (int tok in toks) { host.HeadRow((tok + 1) % V, other); double dd = 0; for (int i = 0; i < H; i++) dd += (double)other[i] * h[i]; if (Math.Abs(dd - logits[tok]) > 1e-3 * (1 + Math.Abs(logits[tok]))) differing++; }
+        Assert.True(differing >= toks.Length - 2, $"the substituted row matched the logit for {toks.Length - differing} tokens: the probe cannot discriminate");
+    }
+
+    /// <summary>
+    /// Root cause of the expert-LoRA + other-perturbation divergence (#2509): expert gate/up LoRA combined with a second perturbation moved the Vulkan logits from the CPU reference by 0.3-0.9 max-abs while each
+    /// alone matched to noise. The theory: a router decision flips between the two hosts (a near-tie that the perturbation moves across the top-8 boundary) and one flipped token swaps an expert. This test checks it
+    /// directly: (1) it records every MoE visit's top-8 on both hosts and lists the tokens whose sets differ, with the CPU score gap between the 8th and 9th expert there (a flip must sit on a near-tie);
+    /// (2) it re-runs Vulkan with the CPU run's routing PINNED (<c>ForcedRoute</c>), and the divergence must vanish to the base noise floor. If pinning did not fix it, the kernels would be at fault.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("embed+experts")]
+    [InlineData("router+experts")]
+    [InlineData("attn+experts")]
+    [InlineData("combined")]
+    public unsafe void ExpertLoraCombinations_DivergeOnlyThroughRoutingFlips(string kinds)
+    {
+        string passage = Path.Combine(Neutrino2Oracle.Dir, "fermion-greedy.json");
+        Skip.IfNot(File.Exists(passage), "oracle ids missing");
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(passage));
+        var first = doc.RootElement.EnumerateObject().First().Value;
+        int[] ids = first.GetProperty("prompt_ids").EnumerateArray().Concat(first.GetProperty("gen_ids").EnumerateArray()).Select(e => e.GetInt32()).Take(24).ToArray();
+        int[] pos = Enumerable.Range(0, ids.Length).ToArray();
+        float[] cpuBase, cpuAd; int V;
+        var cpuSel = new List<int[]>(); var cpuW = new List<float[]>(); var cpuScores = new List<float[]>();
+        using var adapter = BuildRealSizedAdapter(200058, 2304, 128, 1152, kinds);
+        var lg = Neutrino2Groups.All;
+        using (var cpu = Neutrino2Oracle.Load(lg))
+        {
+            V = cpu.Vocab;
+            using (var st = cpu.Model.CreateState()) { using var r = cpu.Model.ForwardWithState(ids, pos, -1, st, false, null); cpuBase = Rows(r, ids.Length, V); }
+            cpu.Model.RouteWeightTrace = (slot, s, w) => { cpuSel.Add(s); cpuW.Add(w); };
+            cpu.Model.RouteTrace = (slot, s, sc) => cpuScores.Add(sc);
+            using (var st = cpu.Model.CreateState()) { using var r = cpu.Model.ForwardWithState(ids, pos, -1, st, false, adapter); cpuAd = Rows(r, ids.Length, V); }
+        }
+        using var vk = LoadVk(lg, f32Act: true);
+        var vkSel = new List<int[]>();
+        float[] Run(DotLLM.Core.Lora.ILoraAdapter? a)
+        {
+            vk.Model.ResetSequenceState();
+            using var r = ((DotLLM.Core.Models.IModel)vk.Model).Forward(ids, pos, -1, null, a);
+            return Rows(r, ids.Length, V);
+        }
+        var vkBase = Run(null);
+        vk.Model.RouteTrace = (slot, s) => vkSel.Add(s);
+        var vkFree = Run(adapter);
+        vk.Model.RouteTrace = null;
+        int call = 0;
+        vk.Model.ForcedRoute = (slot, T) => { var r = (cpuSel[call], cpuW[call]); call++; return r; };
+        var vkPinned = Run(adapter);
+        vk.Model.ForcedRoute = null;
+        Assert.Equal(cpuSel.Count, call);
+
+        double effect = 0, floor = 0, errFree = 0, errPinned = 0;
+        for (int i = 0; i < cpuAd.Length; i++)
+        {
+            effect = Math.Max(effect, Math.Abs(cpuAd[i] - cpuBase[i]));
+            floor = Math.Max(floor, Math.Abs(vkBase[i] - cpuBase[i]));
+            errFree = Math.Max(errFree, Math.Abs(cpuAd[i] - vkFree[i]));
+            errPinned = Math.Max(errPinned, Math.Abs(cpuAd[i] - vkPinned[i]));
+        }
+        // routing flips: visits where the two hosts' top-8 sets differ, with the CPU gap between the 8th and 9th score
+        int topk = 8, E = 128, flips = 0, firstVisit = -1; double maxGap = 0, minGap = double.MaxValue, firstGap = 0;
+        Assert.Equal(cpuSel.Count, vkSel.Count);
+        for (int v = 0; v < cpuSel.Count; v++)
+            for (int t = 0; t < ids.Length; t++)
+            {
+                var a = cpuSel[v].AsSpan(t * topk, topk).ToArray(); var b = vkSel[v].AsSpan(t * topk, topk).ToArray();
+                if (a.OrderBy(x => x).SequenceEqual(b.OrderBy(x => x))) continue;
+                var sc = cpuScores[v].AsSpan(t * E, E).ToArray(); Array.Sort(sc); Array.Reverse(sc);
+                double gap = sc[topk - 1] - sc[topk];
+                flips++; if (firstVisit < 0) firstVisit = v; if (v == firstVisit) firstGap = Math.Max(firstGap, gap); maxGap = Math.Max(maxGap, gap); minGap = Math.Min(minGap, gap);
+            }
+        double bound = 3 * floor + 0.02 * effect;
+        _out.WriteLine($"{kinds}: effect {effect:G4}, floor {floor:G4}; Vulkan free-routing error {errFree:G4}, routing PINNED to the CPU's {errPinned:G4} (bound {bound:G4}); " +
+                       $"{flips} flipped (visit, token) pairs over {cpuSel.Count} visits, first at visit {firstVisit}; 8th-vs-9th score gap at the flips: min {(flips > 0 ? minGap : 0):E2}, max {(flips > 0 ? maxGap : 0):E2}; at the FIRST flipped visit (the only one noise can cause; later ones cascade from it) {firstGap:E2}");
+        Assert.True(effect > 10 * floor && effect > 0.05, "the adapter barely moves the logits: the comparison would be vacuous");
+        Assert.True(errPinned <= bound, $"with the CPU routing pinned Vulkan still differs by {errPinned:G4} (bound {bound:G4}): a kernel fault, not a routing flip");
+        if (errFree > bound) { Assert.True(flips > 0, "Vulkan diverged with no routing difference at all"); Assert.True(firstGap < 5e-3, $"the first flip happened where the router was not a near-tie (gap {firstGap:E2})"); }
+    }
+
+    /// <summary>
+    /// DSpark on a Neutrino-2 target (#2509): the CPU host runs the drafter on the tiered vocabulary (it embeds the anchor through <c>Neutrino2Vocab.EmbedRow</c> and reads logits from its head), so the Vulkan host
+    /// does too (n2 embed / head kernels in the drafter block). Greedy speculative decoding must equal plain greedy on the same model bit for bit (the verify path), the drafter must be accepted at a real rate, and the
+    /// acceptance metric must be sensitive: a drafter mutant (the anchor embedded from the wrong token's row) lowers it.
+    /// </summary>
+    [SkippableFact]
+    public void DSpark_OnNeutrino2Target_GreedyIdentity_AndAcceptance()
+    {
+        string? draft = Inkling2DSparkTests.FindDraft();
+        Skip.If(draft is null, "dspark-Inkling-2-Mini drafter GGUF not found");
+        var prompts = Inkling2DSparkTests.GreedyPrompts();
+        Skip.If(prompts.Count == 0, "greedy oracle prompts missing");
+        using var vk = LoadVk(Neutrino2Groups.All);
+        var m = vk.Model;
+        m.AttachDFlashDrafter(draft!);
+        int V = m.Config.VocabSize;
+        static int Arg(ReadOnlySpan<float> r) => System.Numerics.Tensors.TensorPrimitives.IndexOfMax(r);
+        static unsafe ReadOnlySpan<float> Last(DotLLM.Core.Tensors.ITensor t, int vocab) => new((float*)t.DataPointer + (long)(t.Shape[0] - 1) * vocab, vocab);
+        int[] Plain(int[] prompt, int n)
+        {
+            m.ResetSequenceState();
+            var got = new List<int>();
+            using var pre = m.Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, null, lastTokenLogitsOnly: true);
+            int next = Arg(Last(pre, V));
+            for (int j = 0; j < n; j++) { got.Add(next); if (j + 1 == n) break; using var st = m.Forward([next], [prompt.Length + j], -1, null, lastTokenLogitsOnly: true); next = Arg(Last(st, V)); }
+            return got.ToArray();
+        }
+        (int[] Tokens, int Rounds, int Drafted, int Emitted) Spec(int[] prompt, int n, int k)
+        {
+            m.ResetSequenceState();
+            using var mtp = m.CreateMtpState()!;
+            var kv = m.CreateKvCacheHandle(prompt.Length + n + 32);
+            var decoder = new DotLLM.Engine.MtpSpeculativeDecoder(greedy: true) { UseRecurrentRowSnapshots = true };
+            var pipeline = new DotLLM.Engine.Samplers.SamplerPipeline(new DotLLM.Core.Configuration.InferenceOptions { Temperature = 0f });
+            var gen = new List<int>();
+            using (var pre = m.Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, kv, null, mtp, true)) gen.Add(Arg(Last(pre, V)));
+            int nRounds = 0, emitted = 1, nDrafted = 0; var buf = new int[k + 1];
+            while (gen.Count < n)
+            {
+                var r = decoder.DraftAndVerify(m, kv, mtp, pipeline, gen, null, prompt.Length + gen.Count - 1, V, Math.Min(k, n - gen.Count), buf);
+                for (int i = 0; i < r.AcceptedCount; i++) gen.Add(buf[i]);
+                nRounds++; emitted += r.AcceptedCount; nDrafted += r.DraftedCount;
+            }
+            return (gen.Take(n).ToArray(), nRounds, nDrafted, emitted - 1);
+        }
+        const int N = 24;
+        int rounds = 0, drafted = 0, emittedTot = 0;
+        foreach (var (name, prompt, _) in prompts.Take(3))
+        {
+            var plain = Plain(prompt, N);
+            var sp = Spec(prompt, N, 3);
+            int same = 0; while (same < N && plain[same] == sp.Tokens[same]) same++;
+            _out.WriteLine($"{name}: identical prefix {same}/{N}; rounds {sp.Rounds}, tokens/round {(double)sp.Emitted / sp.Rounds:F2}");
+            Assert.Equal(N, same);
+            rounds += sp.Rounds; drafted += sp.Drafted; emittedTot += sp.Emitted;
+        }
+        double perRound = (double)emittedTot / rounds;
+        // sensitivity control: the wrong-anchor-row mutant must lower the tokens per round
+        m.DrafterMutant = DSparkMutant.NoAnchorNorm;   // on a Neutrino-2 target: the anchor is embedded from the WRONG token's row
+        int rounds2 = 0, emitted2 = 0;
+        try { foreach (var (_, prompt, _) in prompts.Take(3)) { var sp = Spec(prompt, N, 3); rounds2 += sp.Rounds; emitted2 += sp.Emitted; } }
+        finally { m.DrafterMutant = DSparkMutant.None; }
+        double perRound2 = (double)emitted2 / rounds2;
+        _out.WriteLine($"DSpark on Neutrino-2: {perRound:F2} tokens/round (acceptance {(double)(emittedTot - rounds) / Math.Max(1, drafted):P0}); wrong-anchor mutant {perRound2:F2}");
+        Assert.True(perRound > 1.3, $"the drafter is barely accepted on the Neutrino-2 target ({perRound:F2} tokens/round)");
+        Assert.True(perRound2 < perRound - 0.1, $"the acceptance metric did not move under the drafter mutant ({perRound:F2} -> {perRound2:F2}): it cannot show drafter damage");
     }
 
     [SkippableTheory]

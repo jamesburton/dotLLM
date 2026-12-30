@@ -251,6 +251,12 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     /// <summary>Test/diagnostic hook (#2143): receives each MoE slot's expert selection <c>[T, top-k]</c> after the route kernel (null = off, zero cost; flushes when set).</summary>
     internal Action<int, int[]>? RouteTrace { get; set; }
 
+    /// <summary>
+    /// Test seam: after the router of each MoE visit, <c>(slot, T)</c> may return expert ids <c>[T * topk]</c> and routing weights <c>[T * topk]</c> that REPLACE the kernel's selection
+    /// (the CPU host's <c>ForcedRoute</c> twin). Used to pin the CPU run's routing into a Vulkan run and separate routing flips from kernel error. F32 activations only.
+    /// </summary>
+    internal Func<int, int, (int[] Sel, float[] Weights)?>? ForcedRoute { get; set; }
+
     /// <summary>How the weights reached the device (DirectStorage / zero-copy import / staged host bounce), for the PR's direct-transfer evidence.</summary>
     public string WeightLoadReport { get; private set; } = "";
 
@@ -1265,6 +1271,15 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         {
             var route = lw.RouterQ8 ? Kernel("routeq8", "inkling2_route_q8g64", 5, 4) : Kernel("route", "olala_moe_route", 5, 4);
             Run(route, (1u << 3) | (1u << 4), [(uint)H, (uint)_experts, (uint)_topk, F(_c.ExpertWeightsScale)], (uint)T, 1, 1, lw.Router, _mn, lw.ExpBias, _sel, _selW);
+        }
+        if (ForcedRoute is { } forceRoute && forceRoute(slotIx, T) is { } forced)
+        {
+            if (_act != Inkling2ActFormat.F32) throw new NotSupportedException("ForcedRoute is a test seam for the F32-activation arm.");
+            if (forced.Sel.Length != T * _topk || forced.Weights.Length != T * _topk) throw new ArgumentException("ForcedRoute: Sel and Weights must hold T * topk entries.");
+            Flush();
+            _device.Upload(MemoryMarshal.AsBytes(forced.Sel.AsSpan()), _sel);
+            _device.Upload(forced.Weights, _selW);
+            KernelSupport.HostToComputeBarrier(_cmd);
         }
         if (RouteTrace is { } routeTrace)
         {

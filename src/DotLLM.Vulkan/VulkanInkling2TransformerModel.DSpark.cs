@@ -538,7 +538,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IContextGate
         int fpos = DrafterMutant == DSparkMutant.FrnnWrongPos ? pos0 - 2 : pos0 - 1;
         if (!st.HasFrnn(fpos)) return false;
 
-        _device.Upload(MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in anchor)), d.Tok);
+        int anchorId = DrafterMutant == DSparkMutant.NoAnchorNorm && _n2m is { HasVocab: true } ? (anchor + 1) % _vocab : anchor;   // test seam: on a Neutrino-2 target NoAnchorNorm embeds the WRONG token's row (the N2 embed wiring must matter)
+        _device.Upload(MemoryMarshal.AsBytes(new ReadOnlySpan<int>(in anchorId)), d.Tok);
         _submit.Begin();
         _cmd = _submit.CommandBuffer;
         KernelSupport.HostToComputeBarrier(_cmd);
