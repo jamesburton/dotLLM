@@ -345,6 +345,10 @@ public sealed unsafe partial class CudaInkling2TransformerModel
 
     // ───────────────────────────── layer-site DoRA (#2516) ─────────────────────────────
 
+    /// <inheritdoc/>
+    /// <remarks>Layer-site (#2516) and model-site DoRA are applied by this host.</remarks>
+    public bool SupportsDoraLora => true;
+
     private Inkling2TransformerModel? _doraHost;
     private int _doraKeyValidated = int.MinValue;
 

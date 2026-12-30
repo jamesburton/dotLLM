@@ -29,9 +29,11 @@ public sealed class Inkling2NoRegressionProbeTests : IDisposable
         public const string CpuPlainLora = "4172C2F07D347BBD22A6DA334AF86E7CE3637FDD5C142438CBC88CEBFBFC6327";
     }
 
-    [Fact]
+    [SkippableFact]
     public unsafe void CpuNoAdapterAndPlainLora_LogitsAreByteIdentical_ToTheBaseline()
     {
+        // The CPU kernels pick their SIMD path by ISA, so float bit patterns differ between machines: the hashes were recorded on the Strix dev box (Zen 5) and only hold there. CI (a different CPU) skips.
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_NOREGRESSION_HASHES") == "1" || Environment.GetEnvironmentVariable("DOTLLM_HASH_PROBE_OUT") is { Length: > 0 }, "machine-specific hashes: set DOTLLM_NOREGRESSION_HASHES=1 on the recording box");
         var fx = new Inkling2LoraFixture(); _owned.Add(fx);
         var file = GgufFile.Open(fx.WriteGguf(q8: false)); _owned.Add(file);
         var model = Inkling2TransformerModel.LoadFromGguf(file, GgufModelConfigExtractor.Extract(file.Metadata), ThreadingConfig.SingleThreaded,

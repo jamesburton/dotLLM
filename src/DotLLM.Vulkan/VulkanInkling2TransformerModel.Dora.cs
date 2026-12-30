@@ -32,6 +32,10 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
     internal long DoraExpertExpansions { get; private set; }
     internal long DoraRouterScalings { get; private set; }
 
+    /// <inheritdoc/>
+    /// <remarks>Layer-site (#2516) and model-site DoRA are applied by this host.</remarks>
+    public bool SupportsDoraLora => true;
+
     private Inkling2TransformerModel? _doraHost;
     private int _doraKeyValidated = int.MinValue;
     private VulkanDevice.Buffer? _doraGUp, _doraGDown;
