@@ -183,28 +183,46 @@ public static unsafe class ModelSiteDora
 
     /// <summary>Per-vocab-row L2 norm of <c>W0[v] + s * (A[v, :] B)</c> (head site: B <c>[rank, hidden]</c>, A <c>[vocab, rank]</c>), rows decoded through <paramref name="readRow"/>.</summary>
     private static void HeadNorms(in LoraLayerWeights site, RowReader readRow, int vocab, int hidden, int rank, float scale, float[] norms)
+        => RowNorms(in site, readRow, vocab, hidden, rank, scale, 1f, norms);
+
+    /// <summary>
+    /// Per-row L2 norm of <c>baseScale * W0[o] + s * (A[o, :] B)</c> over the INPUT axis for any linear site whose base rows come from <paramref name="readRow"/> (the LM head, and the Neutrino-2 layer sites of Inkling 2,
+    /// #2516): factors <c>A [rows, rank]</c>, <c>B [rank, cols]</c>. The base row is never copied beyond one transient row buffer per worker.
+    /// </summary>
+    /// <param name="site">The site's factors.</param>
+    /// <param name="readRow">Base-row decoder (the unrotated basis).</param>
+    /// <param name="rows">Output features.</param>
+    /// <param name="cols">Input features.</param>
+    /// <param name="rank">The site's rank.</param>
+    /// <param name="scale">The site's effective <c>s</c>.</param>
+    /// <param name="baseScale">The per-tensor factor the host multiplies the base output by (1 when none).</param>
+    /// <param name="norms">Destination, <paramref name="rows"/> floats.</param>
+    internal static void RowNorms(in LoraLayerWeights site, RowReader readRow, int rows, int cols, int rank, float scale, float baseScale, Span<float> norms)
     {
-        var bF = new float[(long)rank * hidden];
+        var bF = new float[(long)rank * cols];
         var bDt = site.WeightDType;
         for (long i = 0; i < bF.Length; i++) bF[i] = ModelSiteLora.ReadFactor(site.BHandle, bDt, i);
         var aDt = site.ResolvedAWeightDType;
         nint aHandle = site.AHandle;
-        int chunk = Math.Max(1, vocab / (Environment.ProcessorCount * 8));
-        Parallel.For(0, (vocab + chunk - 1) / chunk, c =>
+        float[] result = new float[rows];
+        int chunk = Math.Max(1, rows / (Environment.ProcessorCount * 8));
+        Parallel.For(0, (rows + chunk - 1) / chunk, c =>
         {
-            float[] row = ArrayPool<float>.Shared.Rent(hidden), coef = ArrayPool<float>.Shared.Rent(rank);
+            float[] row = ArrayPool<float>.Shared.Rent(cols), coef = ArrayPool<float>.Shared.Rent(rank);
             try
             {
-                int hi = Math.Min(vocab, (c + 1) * chunk);
+                int hi = Math.Min(rows, (c + 1) * chunk);
                 for (int v = c * chunk; v < hi; v++)
                 {
-                    readRow(v, row.AsSpan(0, hidden));
+                    readRow(v, row.AsSpan(0, cols));
+                    if (baseScale != 1f) TensorPrimitives.Multiply(row.AsSpan(0, cols), baseScale, row.AsSpan(0, cols));
                     for (int k = 0; k < rank; k++) coef[k] = scale * ModelSiteLora.ReadFactor(aHandle, aDt, (long)v * rank + k);
-                    for (int k = 0; k < rank; k++) TensorPrimitives.MultiplyAdd(new ReadOnlySpan<float>(bF, k * hidden, hidden), coef[k], row.AsSpan(0, hidden), row.AsSpan(0, hidden));
-                    norms[v] = MathF.Sqrt(TensorPrimitives.SumOfSquares(new ReadOnlySpan<float>(row, 0, hidden)));
+                    for (int k = 0; k < rank; k++) TensorPrimitives.MultiplyAdd(new ReadOnlySpan<float>(bF, k * cols, cols), coef[k], row.AsSpan(0, cols), row.AsSpan(0, cols));
+                    result[v] = MathF.Sqrt(TensorPrimitives.SumOfSquares(new ReadOnlySpan<float>(row, 0, cols)));
                 }
             }
             finally { ArrayPool<float>.Shared.Return(row); ArrayPool<float>.Shared.Return(coef); }
         });
+        result.CopyTo(norms);
     }
 }

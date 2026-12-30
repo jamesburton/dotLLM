@@ -443,14 +443,18 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
     /// <remarks>Whole-adapter admission before any compute (<see cref="Inkling2Lora.Validate"/>): every entry must be a linear site of this model with the base projection's shape.</remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        if (ReferenceEquals(adapter, _loraValidated)) return;
-        Inkling2Lora.Validate(adapter, Config, nameof(Inkling2TransformerModel), ModelSiteSupport.BothWithDora);
-        if (adapter.HasDora) BuildModelSiteDora(adapter);   // g of the embedding / head sites (the only DoRA this host applies; a layer-site magnitude was refused above)
+        if (ReferenceEquals(adapter, _loraValidated) && (!adapter.HasDora || _doraKeyValidated == LoraAdapterMath.ScaleKey(adapter))) return;
+        Inkling2Lora.Validate(adapter, Config, nameof(Inkling2TransformerModel), ModelSiteSupport.BothWithDora, appliesDora: true);   // layer-site DoRA applies too (#2516)
+        if (adapter.HasDora)
+        {
+            BuildModelSiteDora(adapter);   // g of the embedding / head sites (#2515)
+            EnsureLayerDora(adapter);      // g of every layer-site magnitude (#2516): admitted whole or refused by name, before any compute
+        }
         _loraValidated = adapter;
     }
 
     /// <inheritdoc/>
-    /// <remarks>Model-level DoRA only (embed_tokens / lm_head, GGUF or Neutrino-2 vocabulary); a magnitude on any layer site is refused by <see cref="Inkling2Lora.Validate"/>.</remarks>
+    /// <remarks>DoRA at the embedding / LM head (GGUF or Neutrino-2 vocabulary, #2515) and at every layer site (#2516, Inkling2TransformerModel.Dora.cs).</remarks>
     public bool SupportsDoraLora => true;
 
     private sealed class SiteG { public int ScaleKey; public Half[]? Emb, Head; }
@@ -498,7 +502,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
     /// Adds the active adapter's delta for (<paramref name="ip"/>, <paramref name="proj"/>) to <paramref name="y"/> (<c>[T, outDim]</c>) when it targets that site: <c>y += (alpha / rank) (x B) A</c>.
     /// The layer key is the PHYSICAL layer (<paramref name="slot"/> is only the cache slot of this visit), so a looped core layer is adapted on every pass.
     /// </summary>
-    private void ApplyLora(Inkling2Scratch sc, int slot, int ip, string proj, ReadOnlySpan<float> x, Span<float> y, int T, int inDim, int outDim)
+    private void ApplyLora(Inkling2Scratch sc, int slot, int ip, string proj, ReadOnlySpan<float> x, Span<float> y, int T, int inDim, int outDim, bool applyG = true)
     {
         var ad = sc.Adapter;
         if (ad is null) return;
@@ -507,7 +511,8 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         fixed (float* xp = x) fixed (float* yp = y)
         {
             if (LoraEmulateBf16Tmp && TryApplyLoraBf16Tmp(ad, layer, proj, xp, yp, T, inDim, outDim)) return;
-            LoraProjection.Apply(ad, layer, proj, xp, yp, T, inDim, outDim, _pool);
+            LoraProjection.Apply(ad, layer, proj, xp, yp, T, inDim, outDim, _pool, allowDora: true);   // DoRA: the delta runs as plain LoRA, then g scales base + delta (a scale-0 site still gets g)
+            if (applyG) ApplyDoraG(ad, layer, proj, yp, T, outDim);
         }
     }
 
@@ -1170,7 +1175,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
                     else
                     {
                         downDelta.Slice(0, n * H).Clear();
-                        ApplyLora(sc, slot, ip, siteNames.Down[e], act, downDelta, n, ff, H);
+                        ApplyLora(sc, slot, ip, siteNames.Down[e], act, downDelta, n, ff, H, applyG: false);   // mutant path only: the delta is separate from the base, so no g here
                         hasDownDelta = true;
                     }
                 }
@@ -1197,12 +1202,20 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             int layer = LoraLayerKey(slot, ip, site);
             if (layer < 0 || sc.Adapter!.GetLayerWeights(layer, site) is null) continue;
             tmp.Slice(0, n * ff).Clear();
-            ApplyLora(sc, slot, ip, site, xin, tmp, n, H, ff);
+            ApplyLora(sc, slot, ip, site, xin, tmp, n, H, ff, applyG: false);   // tmp holds the delta alone: g scales base + delta, applied below once they are joined
             int off = (half == 0) != swapHalves ? 0 : ff;
             for (int i = 0; i < n; i++)
             {
                 var dst = gu.Slice(i * 2 * ff + off, ff);
                 TensorPrimitives.Add(dst, tmp.Slice(i * ff, ff), dst);
+            }
+            if (sc.Adapter!.HasDora && DoraApplication != DoraApplyMutant.DropEpilogue && Dora.Get(sc.Adapter, layer, site) is var g && g != 0)
+            {
+                // DoRA on this half of the fused row (strided: the gate half is columns [0, ff), the up half [ff, 2 ff) of each [2 ff] row).
+                var gf = new float[ff];
+                TensorPrimitives.ConvertToSingle(new ReadOnlySpan<Half>((Half*)g, ff), gf);
+                for (int i = 0; i < n; i++) { var dst = gu.Slice(i * 2 * ff + off, ff); TensorPrimitives.Multiply(dst, gf, dst); }
+                DoraEpilogues++;
             }
         }
     }
