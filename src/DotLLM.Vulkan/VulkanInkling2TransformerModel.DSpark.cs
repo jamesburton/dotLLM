@@ -75,7 +75,6 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IContextGate
     /// <inheritdoc/>
     public void DeferAutoAttach(string path)
     {
-        RequireNoNeutrino2("The DSpark drafter");
         _ = DSparkMinContext;   // a malformed DOTLLM_DSPARK_MIN_CONTEXT fails here (the resolver's caller logs it and serves plain), never later inside every request
         lock (_attachLock) _deferredPath = path;
     }
@@ -310,7 +309,6 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IContextGate
 
     private void AttachCore(string path)
     {
-        RequireNoNeutrino2("The DSpark drafter");
         if (_dsd is not null) throw new InvalidOperationException("A DSpark drafter is already attached.");
         if (_opt.ActivationF32) throw new NotSupportedException("The DSpark drafter runs on BF16 or F16 activations (its own shaders have a twin per format); the F32-activation measurement arm is not supported.");
         var file = GgufFile.Open(path);
@@ -418,7 +416,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IContextGate
             {
                 Spec = sp, File = file, Layers = layers, SlotOfVisit = SlotsFor(sp, LayerVisits),
                 OutNorm = outNorm, TokNorm = tokNorm, FrnnMix = frnnMix, FrnnNorm = frnnNorm, W1 = w1.Buf, W2 = w2.Buf, Joint = joint.Buf, JointBias = jointBias, Mask = mask, RopeTab = ropeTab,
-                W2Bias = w2Bias, LogitsF16 = DraftLogitsF16FromEnv(), Format = _opt.BaseAct,
+                W2Bias = w2Bias, LogitsF16 = DraftLogitsF16FromEnv() && _n2m is not { HasVocab: true }, Format = _opt.BaseAct,
             };
             long scratch = 0;
             VulkanDevice.Buffer S(long bytes2, bool host = false)
@@ -547,8 +545,12 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IContextGate
         _pendingW.Clear(); _pendingR.Clear();
 
         // x row 0 = the drafter's token_embd_norm of the raw target embedding row (the embed kernel with the DRAFTER's gain); rows 1..n = mask_embd.
-        var emb = Kernel("emb", "inkling2_embed", 4, 3);
-        Run(emb, 1u << 3, [(uint)H, (uint)_vocab, F(sp.Eps)], 1, 1, 1, _embedMat.Buf, d.Tok, d.TokNorm, d.X);
+        if (_n2m is { HasVocab: true }) RecordN2Embed(1, null, null, null, null, 0, 0, 0, 1f, 0, d.Tok, d.TokNorm, d.X, sp.Eps);   // the tiered vocabulary (#2509); CPU DSpark reads the same rows through Neutrino2Vocab.EmbedRow
+        else
+        {
+            var emb = Kernel("emb", "inkling2_embed", 4, 3);
+            Run(emb, 1u << 3, [(uint)H, (uint)_vocab, F(sp.Eps)], 1, 1, 1, _embedMat.Buf, d.Tok, d.TokNorm, d.X);
+        }
         var cp = Kernel("ds_copy", "inkling2_dspark_copy", 2, 6, false);
         Run(cp, 1u << 1, [(uint)H, (uint)n, 0u, (uint)H, (uint)H, (uint)H], (uint)((H + 255) / 256), (uint)n, 1, d.Mask, d.X);
 
@@ -579,7 +581,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IContextGate
 
         // Rows 1..n: output_norm -> hidden_i, and the target LM head -> UNCAPPED base logits (F32, like the target's own).
         Rms(d.X, H, d.OutNorm, d.Hid, 0, n, sp.Eps);
-        Gemv(_output, d.Hid, d.Logits, n, 0, f32Out: !d.LogitsF16, f16Out: d.LogitsF16);
+        if (_n2m is { HasVocab: true }) RecordN2Head(d.Logits, n, 0, d.Hid);   // F32 logits (the drafter is forced to F32 logits on a Neutrino-2 target)
+        else Gemv(_output, d.Hid, d.Logits, n, 0, f32Out: !d.LogitsF16, f16Out: d.LogitsF16);
 
         var pre = Kernel("ds_mpre", "inkling2_dspark_markov_pre", 5, 4, true);
         Run(pre, 1u << 4, [(uint)H, (uint)sp.Rank, (uint)n, (uint)(fpos % 16)], 768, 1, 1, d.Joint, d.Hid, st.Frnn, d.JointBias, d.Pre);
@@ -638,6 +641,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IContextGate
     {
         var d = _dsd ?? throw new InvalidOperationException("No DSpark drafter attached.");
         if (d.LogitsF16 == f16) return;
+        if (f16 && _n2m is { HasVocab: true }) throw new NotSupportedException("The Neutrino-2 head writes F32 logits; F16 drafter logits are not available on a Neutrino-2 target.");
         d.Owned.Remove(d.Logits);
         d.Logits.Dispose();
         d.Bytes -= (long)(d.Spec.BlockSize - 1) * _vocab * (d.LogitsF16 ? 2 : 4);

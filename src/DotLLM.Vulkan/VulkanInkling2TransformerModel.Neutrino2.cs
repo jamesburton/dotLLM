@@ -62,6 +62,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
     private sealed class N2Model
     {
         public required Neutrino2Groups Groups;
+        public required N2Source Src;
+        public Neutrino2Vocab? HostVocab;   // built lazily: streams single rows for the model-site DoRA norm pass
         public required VulkanDevice.Buffer Tab, ExpLut, VocabLut;
         public required float ExpCb, VocabCb;
         public readonly List<VulkanDevice.Buffer> Extra = new();
@@ -93,6 +95,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
             Model = new N2Model
             {
                 Groups = src.Groups,
+                Src = src,
                 Tab = Small(MemoryMarshal.AsBytes(Neutrino2TrellisHash.Map)),
                 ExpLut = Small(MemoryMarshal.AsBytes(expLut)),
                 VocabLut = Small(MemoryMarshal.AsBytes(vocabLut)),
@@ -384,41 +387,37 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
     }
 
     /// <summary>Token embedding from the tiered Neutrino-2 vocabulary, optionally with the embed_tokens LoRA delta (joined before the norm, like the GGUF path).</summary>
-    private void RecordN2Embed(int Tc, VulkanDevice.Buffer? loraA, VulkanDevice.Buffer? loraB, VulkanDevice.Buffer? dids, VulkanDevice.Buffer? g, uint rank, uint fmt, uint vstride, float dscale, uint gMode)
+    private void RecordN2Embed(int Tc, VulkanDevice.Buffer? loraA, VulkanDevice.Buffer? loraB, VulkanDevice.Buffer? dids, VulkanDevice.Buffer? g, uint rank, uint fmt, uint vstride, float dscale, uint gMode,
+        VulkanDevice.Buffer? idsBuf = null, VulkanDevice.Buffer? normBuf = null, VulkanDevice.Buffer? outBuf = null, float? eps = null)
     {
         var n2 = _n2m!; var o = n2.EmbOff;
-        var pc = new List<uint> { (uint)_H, (uint)_vocab, F(_eps), (uint)n2.EmbRot!.K, o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8], F(n2.VocabCb) };
+        idsBuf ??= _ids; normBuf ??= _tokEmbNorm; outBuf ??= _x0;
+        var pc = new List<uint> { (uint)_H, (uint)_vocab, F(eps ?? _eps), (uint)n2.EmbRot!.K, o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8], F(n2.VocabCb) };
         if (loraA is null)
         {
             var k = Kernel("n2emb", "n2_embed", 8, pc.Count);
-            Run(k, 1u << 3, pc.ToArray(), (uint)Tc, 1, 1, _embedMat.Buf, _ids, _tokEmbNorm, _x0, n2.EmbRot.Sg, n2.EmbRot.Q, n2.VocabLut, n2.Tab);
+            Run(k, 1u << 3, pc.ToArray(), (uint)Tc, 1, 1, _embedMat.Buf, idsBuf, normBuf, outBuf, n2.EmbRot.Sg, n2.EmbRot.Q, n2.VocabLut, n2.Tab);
         }
         else
         {
             pc.Add(rank); pc.Add(fmt); pc.Add(vstride); pc.Add(F(dscale)); pc.Add(gMode);
             var k = Kernel("n2embl", "n2_embed_lora", 12, pc.Count);
-            Run(k, 1u << 3, pc.ToArray(), (uint)Tc, 1, 1, _embedMat.Buf, _ids, _tokEmbNorm, _x0, n2.EmbRot.Sg, n2.EmbRot.Q, n2.VocabLut, n2.Tab, loraA, loraB!, dids!, g ?? _dummy);
+            Run(k, 1u << 3, pc.ToArray(), (uint)Tc, 1, 1, _embedMat.Buf, idsBuf, normBuf, outBuf, n2.EmbRot.Sg, n2.EmbRot.Q, n2.VocabLut, n2.Tab, loraA, loraB!, dids!, g ?? _dummy);
         }
     }
 
     /// <summary>LM head over the tiered vocabulary: rotate the final normed rows, then the in-place tier decoders (F32 logits).</summary>
-    private void RecordN2Head(VulkanDevice.Buffer logits, int rows, long xOff)
+    private void RecordN2Head(VulkanDevice.Buffer logits, int rows, long xOff, VulkanDevice.Buffer? xBuf = null)
     {
         var n2 = _n2m!; var o = n2.HeadOff;
-        N2Rotate(n2.HeadRot!, _n0, xOff, _hdRot, 0, rows);
+        xBuf ??= _n0;
+        N2Rotate(n2.HeadRot!, xBuf, xOff, _hdRot, 0, rows);
         int nc = rows == 1 ? 1 : 4;
         var k = Kernel($"n2head|{nc}", "n2_head", 8, 16, true, (uint)nc);
         uint NV = (uint)_vocab;
         uint gx = Math.Min(NV, 32768u), gy = (NV + 32767u) / 32768u, gz = (uint)((rows + nc - 1) / nc);
         Run(k, 1u << 3, [NV, (uint)_H, (uint)rows, (uint)xOff, n2.N1, n2.N2, n2.N3, n2.Vb, o[0], o[1], o[2], o[3], o[4], o[5], o[6], F(n2.VocabCb)], gx, gy, gz,
-            _output.Buf, _hdRot, _n0, logits, n2.InvPerm!, n2.Tab, n2.VocabLut, n2.HeadT0!);
-    }
-
-    /// <summary>The drafter shares the host's embedding table and LM head as Q8_0 matrices; the Neutrino-2 tiered vocabulary has neither, so DSpark is refused (follow-up).</summary>
-    private void RequireNoNeutrino2(string what)
-    {
-        if (_n2m is { HasVocab: true })
-            throw new NotSupportedException($"{what} reads the host's Q8_0 embedding / LM-head matrices; the Neutrino-2 tiered vocabulary is not supported by it yet (#2509 follow-up).");
+            _output.Buf, _hdRot, xBuf, logits, n2.InvPerm!, n2.Tab, n2.VocabLut, n2.HeadT0!);
     }
 
     private void DisposeN2()

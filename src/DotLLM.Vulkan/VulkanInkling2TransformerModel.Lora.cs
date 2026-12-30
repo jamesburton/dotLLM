@@ -1,3 +1,4 @@
+using DotLLM.Models.Neutrino2;
 using System.Runtime.InteropServices;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Lora;
@@ -204,10 +205,15 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
     {
         TableProvider = embedding =>
         {
-            if (_n2m is { HasVocab: true })
-                throw new NotSupportedException("Model-site DoRA (embed_tokens / lm_head) needs the dense base rows' norms; the Neutrino-2 tiered vocabulary has no dense table (the CPU path refuses it too). Plain LoRA on these sites works.");
+            if (_n2m is { HasVocab: true }) return null;   // the tiered vocabulary has no dense table: rows stream through RowProvider
             var d = _gguf.TensorsByName[embedding ? Inkling2Tensors.TokenEmbd : Inkling2Tensors.Output];
             return new ModelSiteTable(_gguf.TensorDataPointer(d), d.QuantizationType, _vocab, _H);
+        },
+        RowProvider = embedding =>
+        {
+            if (_n2m is not { HasVocab: true } n2) return null;
+            var v = n2.HostVocab ??= new Neutrino2Vocab(n2.Src.Mac, n2.Src.Srv);
+            return (embedding ? v.EmbedRow : v.HeadRow, _vocab, _H);
         },
     };
 
