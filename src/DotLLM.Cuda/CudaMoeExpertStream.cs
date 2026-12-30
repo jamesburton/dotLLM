@@ -74,6 +74,18 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     /// <summary>The split's cost model (test observable).</summary>
     internal MoeSplitCostModel Cost => _cost;
 
+    // #2270: the constants-only model a greedy deterministic request plans with, whatever the process mode (its split is then a pure function of the routing).
+    private readonly MoeSplitCostModel _fixedCost = new(MoeSplitMode.Fixed);
+
+    /// <summary>Asks the model whether the current request is greedy under a deterministic profile; null = no (set by the owning model).</summary>
+    internal Func<bool>? GreedyRequestSource { get; set; }
+
+    /// <summary>
+    /// The cost model the split is planned with: the process mode's, except that a greedy deterministic request (temperature 0, <c>DOTLLM_DETERMINISTIC</c> not 0) uses
+    /// constants, so its logits repeat across processes, unless <c>DOTLLM_CUDA_MOE_SPLIT</c> names a mode explicitly. Sampled requests keep the timed split.
+    /// </summary>
+    internal MoeSplitCostModel PlanCost => MoeSplitCostModel.ForRequest(_cost, _fixedCost, MoeSplitCostModel.ExplicitByEnvironment, GreedyRequestSource?.Invoke() == true);
+
     // F16 staging of the CPU part's routed sum: pinned host + device, [rows, hidden].
     private nint _cpuOutHost, _cpuOutDevice;
     private long _cpuOutElems;
@@ -371,7 +383,7 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     {
         if (TestSplit is { } forced)
             return Math.Clamp(forced(_numExperts), minSplit, _numExperts);
-        return PlanSplit(offsets, _numExperts, minSplit, ExpertBytes / _cost.LinkBytesPerMs, _cost.CpuMsPerAssignment);
+        return PlanSplit(offsets, _numExperts, minSplit, ExpertBytes / PlanCost.LinkBytesPerMs, PlanCost.CpuMsPerAssignment);
     }
 
     /// <summary>

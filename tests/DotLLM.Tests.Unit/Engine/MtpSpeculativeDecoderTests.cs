@@ -609,6 +609,11 @@ public sealed class MtpSpeculativeDecoderTests
     /// </summary>
     internal sealed class MockMtpModel : IModel
     {
+        /// <summary>The last value <c>TextGenerator</c> passed to <see cref="IModel.SetRequestDeterminism"/> (null before any request).</summary>
+        public bool? LastRequestDeterminism { get; private set; }
+
+        public void SetRequestDeterminism(bool greedyDeterministic) => LastRequestDeterminism = greedyDeterministic;
+
         private readonly Func<int, int> _targetFn;
         private readonly Func<int, int> _mtpFn;
         private readonly bool _supportsMtp;

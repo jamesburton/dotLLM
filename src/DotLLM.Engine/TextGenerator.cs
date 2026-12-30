@@ -660,6 +660,7 @@ public sealed partial class TextGenerator
         // prefix-cache hit skips the cached prefix's forward, so it decodes with MTP only when the
         // snapshot kept the head state that absorbed that prefix (issue #1088).
         bool greedyPinned = IsGreedyGatePinned(pipeline.IsStochastic);   // #2479: greedy requests take a timing-free MTP decision
+        _model.SetRequestDeterminism(!pipeline.IsStochastic && DotLLM.Core.Configuration.DeterministicMode.PinsGreedyMtpGate);   // #2270: a greedy request uses the constants-only CUDA expert split; a sampled one keeps the timed one
         var mtpGate = greedyPinned ? null : GateFor(pipeline.IsStochastic, adapter)?.ForContext(promptLen);
         var resumedMtp = TakeResumedMtpState();
         // The prefix-hit condition goes first: a context-gated drafter (IContextGatedMtp) attaches inside ShouldUseMtp, and a hit without a resumed head cannot speculate anyway.
@@ -1334,6 +1335,7 @@ public sealed partial class TextGenerator
 
         // Hybrid mode: same gating as the non-streaming path, MTP on a prefix hit included (issue #1088).
         bool greedyPinned = IsGreedyGatePinned(pipeline.IsStochastic);   // #2479: greedy requests take a timing-free MTP decision
+        _model.SetRequestDeterminism(!pipeline.IsStochastic && DotLLM.Core.Configuration.DeterministicMode.PinsGreedyMtpGate);   // #2270: a greedy request uses the constants-only CUDA expert split; a sampled one keeps the timed one
         var mtpGate = greedyPinned ? null : GateFor(pipeline.IsStochastic, adapter)?.ForContext(promptLen);
         var resumedMtp = TakeResumedMtpState();
         // The prefix-hit condition goes first: a context-gated drafter (IContextGatedMtp) attaches inside ShouldUseMtp, and a hit without a resumed head cannot speculate anyway.
