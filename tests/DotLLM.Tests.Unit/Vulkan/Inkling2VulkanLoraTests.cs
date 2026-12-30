@@ -502,13 +502,17 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         Assert.Contains("q_proj", ex.Message);
         scoped.Dispose();
     }
-    /// <summary>A DoRA adapter (per-output magnitude vectors: not additive) is refused by name by the Vulkan uploader itself, before it touches the device.</summary>
+    /// <summary>
+    /// A layer-site DoRA adapter is admitted by the uploader (#2516; it used to be refused by name): its magnitudes become device g tables. Without a g provider the upload refuses rather than running the
+    /// magnitude as plain LoRA (the model always supplies one), so a magnitude can never be dropped silently.
+    /// </summary>
     [Fact]
-    public void Uploader_RefusesDora_NamingIt()
+    public void Uploader_AdmitsDora_AndNeverDropsAMagnitudeSilently()
     {
-        using var dora = DoraAdapter();
-        var ex = Assert.Throws<LoraNotSupportedException>(() => VulkanInkling2LoraAdapter.Upload(null!, dora, VulkanLoraAdapter.FactorFormat.F16, Inkling2LoraFixture.NumLayers, Inkling2LoraFixture.Experts));
-        Assert.Contains("DoRA", ex.Message);
+        using var fx = new Inkling2LoraFixture();
+        using var dora = fx.BuildDoraAdapter("dora-admit", [(0, "q_proj"), (2, "mlp.experts.1.down_proj")], 2, 2f, out _);
+        VulkanInkling2LoraAdapter.Admit(dora, VulkanLoraAdapter.FactorFormat.F16, Inkling2LoraFixture.NumLayers, uint.MaxValue);   // no refusal
+        Assert.True(dora.HasDora);
     }
 
     /// <summary>Upload-time failures are admission-time refusals (no device needed): a factor outside F16 after the alpha / rank fold, and a layer slab over the storage-buffer range.</summary>

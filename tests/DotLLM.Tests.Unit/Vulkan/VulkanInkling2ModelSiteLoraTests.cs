@@ -362,7 +362,7 @@ public sealed unsafe class VulkanInkling2ModelSiteLoraTests : IDisposable
     }
 
     [SkippableFact]
-    public void Dora_OnALayerSite_IsStillRefusedByName()
+    public void Dora_OnAnUnknownLayerSite_IsStillRefusedByName()   // layer-site DoRA on the real sites applies since #2516; a site this host has no kernel for is still refused, magnitude or not
     {
         var rig = Build(Inkling2ActFormat.F16);
         using var ad = DoraAdapter(EmbD, HeadD);
@@ -370,6 +370,6 @@ public sealed unsafe class VulkanInkling2ModelSiteLoraTests : IDisposable
         new Span<float>((void*)mag, H).Fill(1f);
         ad.AddLayerWeights(0, "attn_q", new LoraLayerWeights(a, b, H, H, SiteRank: 2, SiteScale: 1f, MagnitudeHandle: mag));
         var ex = Assert.Throws<LoraNotSupportedException>(() => Go(rig.M, ad));
-        Assert.Contains("DoRA", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("attn_q", ex.Message, StringComparison.Ordinal);
     }
 }

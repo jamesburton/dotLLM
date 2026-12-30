@@ -14,6 +14,7 @@ public sealed unsafe class Inkling2ModelSiteLoraTests : ModelSiteLoraHostSuite
     protected override int Hidden => Inkling2LoraFixture.Hidden;
     protected override bool SupportsTied => false;   // output.weight is always written
     protected override float TableAmp => 0.5f;
+    protected override bool RefusesModelSiteDora => false;   // this host applies DoRA at both model sites (#2515): the refusal test only ever passed when uninitialised factor memory happened to give a non-finite norm
 
     protected override object Build(SiteTables t)
     {

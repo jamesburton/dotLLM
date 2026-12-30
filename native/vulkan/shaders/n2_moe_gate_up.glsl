@@ -7,6 +7,7 @@
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #ifdef LORA_DELTA
 layout(constant_id = 1) const uint LORA_MUT = 0u;   // test-only placement mutant (0 = the real kernel)
+layout(constant_id = 2) const uint DORA = 0u;       // layer-site DoRA (#2516): gate / up are multiplied by g of binding 8 after the delta joins
 #endif
 layout(set = 0, binding = 0, std430) readonly  buffer BufR   { uint reg[]; };
 #ifdef ACT_F32
@@ -23,6 +24,8 @@ layout(set = 0, binding = 5, std430) readonly  buffer BufLut { uint lut[]; };
 layout(set = 0, binding = 6, std430) readonly  buffer BufTab { uint tab[]; };
 #ifdef LORA_DELTA
 layout(set = 0, binding = 7, std430) readonly  buffer BufLoraDelta { ACT_T ldelta[]; };   // [T * topk, 2 * ff], gate columns first
+layout(set = 0, binding = 8, std430) readonly  buffer BufDoraG { uint gw[]; };            // [T * topk, 2 * ff] F16 (bound to a dummy unless DORA)
+float doraG(uint i) { vec2 h = unpackHalf2x16(gw[i >> 1u]); return ((i & 1u) == 0u) ? h.x : h.y; }
 #endif
 layout(push_constant) uniform PushConstants {
     uint ff;
@@ -49,6 +52,7 @@ void main() {
         float g0 = actToF(ldelta[p * 2u * pc.ff + j]), u0 = actToF(ldelta[p * 2u * pc.ff + pc.ff + j]);
         if (LORA_MUT == 1u) { g0 *= 2.0; u0 *= 2.0; }
         gate += g0; up += u0;
+        if (DORA == 1u) { gate *= doraG(p * 2u * pc.ff + j); up *= doraG(p * 2u * pc.ff + pc.ff + j); }
 #endif
         float act = tanhF(gate * (1.0 / pc.beta)) * pc.beta;
         act *= sigmoidF(gate);

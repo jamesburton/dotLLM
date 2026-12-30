@@ -59,10 +59,11 @@ public sealed unsafe class CudaLoraWeightsF16 : IDisposable
     /// <summary>Uploads every site of <paramref name="adapter"/> (enumerated, so any projection name) to the device as F16.</summary>
     /// <param name="adapter">The adapter.</param>
     /// <param name="include">Optional site-name filter: only matching entries are uploaded (a host that applies the other sites through another path avoids staging them twice).</param>
-    public static CudaLoraWeightsF16 Stage(ILoraAdapter adapter, Func<string, bool>? include = null)
+    /// <param name="appliesDora">True when the host applies the layer-site magnitudes itself (#2516); otherwise a layer-site DoRA adapter is refused by name.</param>
+    public static CudaLoraWeightsF16 Stage(ILoraAdapter adapter, Func<string, bool>? include = null, bool appliesDora = false)
     {
         ArgumentNullException.ThrowIfNull(adapter);
-        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaLoraWeightsF16), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171: lora_delta_f16.cu has no per-output scale yet
+        if (!appliesDora) DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, nameof(CudaLoraWeightsF16), DotLLM.Core.Lora.ModelSiteSupport.BothWithDora);   // #2171: lora_delta_f16.cu has no per-output scale; a host that applies g itself (#2516) passes appliesDora
         var entries = adapter.EnumerateWeights()
             ?? throw new NotSupportedException($"LoRA adapter '{adapter.Name}' cannot enumerate its sites.");
         int rank = adapter.Rank;

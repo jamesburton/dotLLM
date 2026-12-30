@@ -1276,8 +1276,9 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         {
             var (rDelta, _, _) = LoraDeltaScratch();
             LoraDense(slotIx, ip, Inkling2Lora.Router, _mn, rDelta, T, H, _experts, mode: 1);   // overwrite: the router-logit delta [T, E]
-            var routeL = lw.RouterQ8 ? Kernel("routeloraq8", "inkling2_route_lora_q8g64", 6, 4) : Kernel("routelora", "inkling2_route_lora", 6, 4);
-            Run(routeL, (1u << 3) | (1u << 4), [(uint)H, (uint)_experts, (uint)_topk, F(_c.ExpertWeightsScale)], (uint)T, 1, 1, lw.Router, _mn, lw.ExpBias, _sel, _selW, rDelta);
+            var routeL = lw.RouterQ8 ? Kernel("routeloraq8", "inkling2_route_lora_q8g64", 7, 6) : Kernel("routelora", "inkling2_route_lora", 7, 6);
+            var (rgMode, rgOff, rgBuf) = DoraRouterG(slotIx, ip);
+            Run(routeL, (1u << 3) | (1u << 4), [(uint)H, (uint)_experts, (uint)_topk, F(_c.ExpertWeightsScale), rgMode, rgOff], (uint)T, 1, 1, lw.Router, _mn, lw.ExpBias, _sel, _selW, rDelta, rgBuf);
         }
         else
         {
@@ -1315,8 +1316,9 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
                 LoraExpert(lg ? gSlab : null, gTab, _mn, guDelta, P, H, _ff, _topk, 2 * _ff, swap ? _ff : 0);
                 LoraExpert(lu ? uSlab : null, uTab, _mn, guDelta, P, H, _ff, _topk, 2 * _ff, swap ? 0 : _ff);
                 uint guMut = LoraMut == LoraMutantVk.DeltaBeforeExpertScale ? 1u : 0u;   // test-only shader placement mutant (spec constant 1; 0 = the real kernel)
-                var upL = Kernel($"moeuplora|{gt}|{(lw.GateUpScale is null ? 0 : 1)}|m{guMut}", "inkling2_moe_gate_up_lora_" + gt, 6, 5, true, lw.GateUpScale is null ? 0u : 1u, guMut);
-                Run(upL, 1u << 2, [(uint)_ff, (uint)H, (uint)_topk, F(_c.SituBeta), F(_c.SituLinearBeta)], (uint)_ff, (uint)P, 1, lw.GateUp, _mn, _h, _sel, lw.GateUpScale ?? _dummy, guDelta);
+                var guG = DoraExpertG(lg ? gSlab : null, gTab, lu ? uSlab : null, uTab, P, _ff);
+                var upL = Kernel($"moeuplora|{gt}|{(lw.GateUpScale is null ? 0 : 1)}|m{guMut}|d{(guG is null ? 0 : 1)}", "inkling2_moe_gate_up_lora_" + gt, 7, 5, true, lw.GateUpScale is null ? 0u : 1u, guMut, guG is null ? 0u : 1u);
+                Run(upL, 1u << 2, [(uint)_ff, (uint)H, (uint)_topk, F(_c.SituBeta), F(_c.SituLinearBeta)], (uint)_ff, (uint)P, 1, lw.GateUp, _mn, _h, _sel, lw.GateUpScale ?? _dummy, guDelta, guG ?? _dummy);
             }
             else
             {
@@ -1329,8 +1331,9 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
                 var (_, _, dDelta) = LoraDeltaScratch();
                 LoraExpert(dSlab, dTab, _h, dDelta, P, _ff, H, 1, H, 0);   // x = the SITU output of every (token, slot) row
                 uint dnMut = LoraMut switch { LoraMutantVk.DeltaBeforeExpertScale => 1u, LoraMutantVk.DownDeltaAfterRoutingWeight => 2u, _ => 0u };
-                var downL = Kernel($"moedownlora|{dt}|{(lw.DownScale is null ? 0 : 1)}|m{dnMut}", "inkling2_moe_down_lora_" + dt, 7, 3, true, lw.DownScale is null ? 0u : 1u, dnMut);
-                Run(downL, 1u << 2, [(uint)H, (uint)_ff, (uint)_topk], (uint)H, (uint)T, 1, lw.Down, _h, _moe, _sel, _selW, lw.DownScale ?? _dummy, dDelta);
+                var dnG = DoraExpertG(null, 0, dSlab, dTab, P, H, down: true);
+                var downL = Kernel($"moedownlora|{dt}|{(lw.DownScale is null ? 0 : 1)}|m{dnMut}|d{(dnG is null ? 0 : 1)}", "inkling2_moe_down_lora_" + dt, 8, 3, true, lw.DownScale is null ? 0u : 1u, dnMut, dnG is null ? 0u : 1u);
+                Run(downL, 1u << 2, [(uint)H, (uint)_ff, (uint)_topk], (uint)H, (uint)T, 1, lw.Down, _h, _moe, _sel, _selW, lw.DownScale ?? _dummy, dDelta, dnG ?? _dummy);
             }
             else
             {
@@ -1379,7 +1382,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     {
         foreach (var k in _kernels.Values) k.Dispose();
         _kernels.Clear();
-        _loraCached?.Dispose(); _loraTmp?.Dispose(); _msCache?.Dispose(); _msDora?.Dispose(); _msTmp?.Dispose(); _msTokens?.Dispose();
+        _loraCached?.Dispose(); _doraHost?.Dispose(); _loraTmp?.Dispose(); _msCache?.Dispose(); _msDora?.Dispose(); _msTmp?.Dispose(); _msTokens?.Dispose();
         DisposeDSpark();
         _submit.Dispose();
         _logits?.Dispose();

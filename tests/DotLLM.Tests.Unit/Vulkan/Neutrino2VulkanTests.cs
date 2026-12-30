@@ -23,7 +23,7 @@ public sealed class Neutrino2VulkanTests
     private readonly ITestOutputHelper _out;
     public Neutrino2VulkanTests(ITestOutputHelper output) => _out = output;
 
-    private sealed class VkLoaded : IDisposable
+    internal sealed class VkLoaded : IDisposable
     {
         public required GgufFile File; public required Neutrino2Weights Mac, Srv; public required VulkanDevice Dev; public required VulkanInkling2TransformerModel Model; public required int Vocab;
         public void Dispose() { Model.Dispose(); Dev.Dispose(); Srv.Dispose(); Mac.Dispose(); File.Dispose(); }
@@ -32,7 +32,7 @@ public sealed class Neutrino2VulkanTests
     /// <summary>
     /// Every skip guard a Vulkan-vs-CPU test needs, in cheap-to-expensive order. Call it FIRST: the CPU oracle load, the glslc mutant compiles and the 5 GB container opens all come after it.
     /// </summary>
-    private static (string Gguf, string Mac, string Srv) RequireRunnable()
+    internal static (string Gguf, string Mac, string Srv) RequireRunnable()
     {
         Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_GPU_TESTS") == "1", "GPU tests need DOTLLM_GPU_TESTS=1; set it only while holding the GPU lock (see AGENTS.md)");
         Skip.If(Environment.GetEnvironmentVariable("DOTLLM_SKIP_VULKAN") == "1", "DOTLLM_SKIP_VULKAN=1");
@@ -46,7 +46,7 @@ public sealed class Neutrino2VulkanTests
         return (g.Path!, m.Path!, s.Path!);
     }
 
-    private static VkLoaded LoadVk(Neutrino2Groups groups, bool f32Act = false, string? spvDir = null)
+    internal static VkLoaded LoadVk(Neutrino2Groups groups, bool f32Act = false, string? spvDir = null)
     {
         var (gp, mp, sp) = RequireRunnable();
         var file = GgufFile.Open(gp);
@@ -58,7 +58,7 @@ public sealed class Neutrino2VulkanTests
         return new VkLoaded { File = file, Mac = mac, Srv = srv, Dev = dev, Model = vk, Vocab = cfg.VocabSize };
     }
 
-    private static unsafe float[] Rows(ITensor t, int rows, int vocab)
+    internal static unsafe float[] Rows(ITensor t, int rows, int vocab)
     {
         var a = new float[rows * vocab];
         new ReadOnlySpan<float>((void*)t.DataPointer, a.Length).CopyTo(a);

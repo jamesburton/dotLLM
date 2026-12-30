@@ -22,7 +22,7 @@ KERNELS = [
     ("n2_head", "n2_head", []),
     # router reading the server q8_g64 blob in place (olala_moe_route.glsl, RT_Q8G64)
     ("inkling2_route_q8g64", "olala_moe_route", ["RT_Q8G64"]),
-    ("inkling2_route_lora_q8g64", "olala_moe_route", ["RT_Q8G64", "ROUTE_DELTA"]),
+    ("inkling2_route_lora_q8g64", "olala_moe_route", ["RT_Q8G64", "ROUTE_DELTA", "ROUTE_G"]),
 ]
 
 for stem, body, defs in KERNELS:

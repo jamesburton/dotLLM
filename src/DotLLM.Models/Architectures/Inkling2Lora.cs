@@ -166,9 +166,10 @@ public static class Inkling2Lora
     /// <param name="config">The model configuration.</param>
     /// <param name="modelName">Model class name for the message.</param>
     /// <param name="modelSites">What the host applies of the embedding / LM-head sites (#2334); null = neither, and such an entry is refused.</param>
-    public static void Validate(ILoraAdapter adapter, ModelConfig config, string modelName, ModelSiteSupport? modelSites = null)
+    /// <param name="appliesDora">The host applies DoRA at every layer site (#2516): the layer-site DoRA refusal is skipped and the host's own admission checks the base weights.</param>
+    public static void Validate(ILoraAdapter adapter, ModelConfig config, string modelName, ModelSiteSupport? modelSites = null, bool appliesDora = false)
     {
-        LoraDora.RequireNoLayerSiteDora(adapter, modelName, modelSites);   // first: DoRA is not additive, and nothing below (Config included) may run for one
+        if (!appliesDora) LoraDora.RequireNoLayerSiteDora(adapter, modelName, modelSites);   // first: DoRA is not additive, and nothing below (Config included) may run for one
         var entries = LoraAdmission.RequireEnumerable(adapter, modelName);   // whole adapter or a typed refusal (#2401)
         if (adapter.Rank <= 0) throw new LoraNotSupportedException($"LoRA '{adapter.Name}': rank must be positive.");
         if (modelSites is { } ms) LoraModelSites.Require(adapter, modelName, config.VocabSize, config.HiddenSize, ms);

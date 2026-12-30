@@ -15,8 +15,11 @@ namespace DotLLM.Models.Architectures;
 /// <param name="QuantType">Storage type; must be row-decodable (<see cref="DoraScaleCache.RowDecodable"/>).</param>
 /// <param name="OutputDim">Output features (rows).</param>
 /// <param name="InputDim">Input features (row length).</param>
-/// <param name="BaseScale">Per-tensor multiplier the host applies to the base projection output (Nemotron-H <c>ssm_in.scale</c>), 1 otherwise.</param>
-internal readonly record struct DoraBaseSite(nint Weight, QuantizationType QuantType, int OutputDim, int InputDim, float BaseScale = 1f);
+/// <param name="BaseScale">Per-tensor multiplier the host applies to the base projection output (Nemotron-H <c>ssm_in.scale</c>, Inkling 2 per-expert <c>.scale</c>), 1 otherwise.</param>
+/// <param name="Reader">When set, the base is NOT a plain row-addressable tensor (Neutrino-2 nf / trellis / q8_g64 projections, #2516): the rows are decoded one at a time through this reader, in the
+/// UNROTATED input basis and including any low-rank correction the host's forward adds, so <c>readRow(o) . x</c> is the base output <c>o</c>. <paramref name="Weight"/> and <paramref name="QuantType"/> are then ignored.
+/// It must be safe to call from several threads.</param>
+internal readonly record struct DoraBaseSite(nint Weight, QuantizationType QuantType, int OutputDim, int InputDim, float BaseScale = 1f, ModelSiteDora.RowReader? Reader = null);
 
 /// <summary>
 /// Shared DoRA scale store for the CPU hosts other than the dense <see cref="TransformerModel"/> (#2375, part of #2143). One instance per host.
@@ -66,7 +69,7 @@ internal sealed unsafe class DoraScaleCache : IDisposable
     internal (nint Embed, QuantizationType EmbedType, nint Head, QuantizationType HeadType, int Vocab, int Hidden)? TablesForTest => _tables;
 
     /// <summary>Test seam: a deliberately wrong implementation the mutant tests prove the oracles can fail against.</summary>
-    internal enum DoraMutant { None, IgnoreMagnitude, DeltaOnlyNorm, WrongAxis, StaleAcrossAdapters, DropBaseScale }
+    internal enum DoraMutant { None, IgnoreMagnitude, DeltaOnlyNorm, WrongAxis, StaleAcrossAdapters, DropBaseScale, WrongScale }
 
     /// <summary>The active mutant (None in production).</summary>
     internal DoraMutant Mutant { get; set; }
@@ -116,7 +119,8 @@ internal sealed unsafe class DoraScaleCache : IDisposable
     /// <param name="host">Host name for messages.</param>
     /// <param name="resolve">Maps (layer, site) to the base projection, or null when the host has no such projection.</param>
     /// <param name="layerSitesOnly">Skip the embed_tokens / lm_head entries (the host computes those two g vectors itself).</param>
-    public void Ensure(ILoraAdapter adapter, string host, Func<int, string, DoraBaseSite?> resolve, bool layerSitesOnly = false)
+    /// <param name="allowPlainSites">An entry WITHOUT a magnitude is a plain LoRA site (no g, the host's delta path is unchanged) instead of a refusal; the hosts that mix plain and DoRA sites (Inkling 2, #2516) pass true.</param>
+    public void Ensure(ILoraAdapter adapter, string host, Func<int, string, DoraBaseSite?> resolve, bool layerSitesOnly = false, bool allowPlainSites = false)
     {
         if (!adapter.HasDora) return;
         var concrete = LoraAdapter.AsConcrete(adapter)
@@ -124,6 +128,7 @@ internal sealed unsafe class DoraScaleCache : IDisposable
         var entries = adapter.EnumerateWeights()
             ?? throw new LoraNotSupportedException($"LoRA adapter '{adapter.Name}' is a DoRA adapter that cannot enumerate its tensors; {host} cannot admit it.");
         if (layerSitesOnly) entries = entries.Where(e => !LoraModelSites.IsModelSiteEntry(e.Layer)).ToList();   // the host builds the embed_tokens / lm_head g itself
+        if (allowPlainSites) entries = entries.Where(e => e.Weights.HasMagnitude).ToList();   // a plain LoRA entry carries no g
         int key = LoraAdapterMath.ScaleKey(adapter);
         lock (_buildLock)
         {
@@ -141,7 +146,7 @@ internal sealed unsafe class DoraScaleCache : IDisposable
                     continue;
                 }
                 if (resolve(layer, proj) is not { } b) { (bad ??= []).Add($"layer {layer} '{proj}' (no base projection)"); continue; }
-                if (b.Weight == 0 || !Admits(b.QuantType)) { (bad ??= []).Add($"layer {layer} '{proj}' (base weight type {b.QuantType})"); continue; }
+                if (b.Reader is null && (b.Weight == 0 || !Admits(b.QuantType))) { (bad ??= []).Add($"layer {layer} '{proj}' (base weight type {b.QuantType})"); continue; }
                 if (w.OutputDim != b.OutputDim || w.InputDim != b.InputDim)
                     (bad ??= []).Add($"layer {layer} '{proj}' (adapter {w.InputDim}x{w.OutputDim} vs base {b.InputDim}x{b.OutputDim})");
             }
@@ -203,9 +208,13 @@ internal sealed unsafe class DoraScaleCache : IDisposable
                     normsCap = outDim;
                 }
                 // Mutants: the delta omitted from the norm (norm of W0 only), or the norm over the OUTPUT axis (column norms; only well-defined on the square sites a test uses).
-                float normScale = Mutant == DoraMutant.DeltaOnlyNorm ? 0f : scale;
-                DoraScale.ComputeRowNorms((byte*)b.Weight, b.QuantType, outDim, inDim, (void*)w.AHandle, w.ResolvedAWeightDType, (void*)w.BHandle, w.WeightDType,
-                                              rank, normScale, norms, pool, Mutant == DoraMutant.DropBaseScale ? 1f : b.BaseScale);   // DropBaseScale mutant: K left out of ||K W0 + s B A||
+                float normScale = Mutant == DoraMutant.DeltaOnlyNorm ? 0f : Mutant == DoraMutant.WrongScale ? scale * 2f : scale;   // WrongScale mutant: the norm uses another s than the delta does
+                float baseScale = Mutant == DoraMutant.DropBaseScale ? 1f : b.BaseScale;   // DropBaseScale mutant: K left out of ||K W0 + s B A||
+                if (b.Reader is { } reader)
+                    ModelSiteDora.RowNorms(in w, reader, outDim, inDim, rank, normScale, baseScale, new Span<float>(norms, outDim));   // decoded rows (Neutrino-2): same maths as the pointer pass
+                else
+                    DoraScale.ComputeRowNorms((byte*)b.Weight, b.QuantType, outDim, inDim, (void*)w.AHandle, w.ResolvedAWeightDType, (void*)w.BHandle, w.WeightDType,
+                                              rank, normScale, norms, pool, baseScale);
                 if (Mutant == DoraMutant.WrongAxis) ColumnNorms(b, w, rank, normScale, norms);   // overwrites norms[0..min(out, in)) with the column norms
 
                 nint g = (nint)NativeMemory.AlignedAlloc((nuint)(outDim * GElementBytes), 64);
@@ -242,7 +251,8 @@ internal sealed unsafe class DoraScaleCache : IDisposable
         float[] row = new float[inDim];
         for (int o = 0; o < outDim; o++)
         {
-            Dequantize.ToFloat32(b.Weight + (nint)(o * Dequantize.RowByteSize(inDim, b.QuantType)), inDim, b.QuantType, row);
+            if (b.Reader is { } rd) rd(o, row.AsSpan(0, inDim));
+            else Dequantize.ToFloat32(b.Weight + (nint)(o * Dequantize.RowByteSize(inDim, b.QuantType)), inDim, b.QuantType, row);
             for (int i = 0; i < n; i++)
             {
                 double v = row[i] * (double)b.BaseScale;

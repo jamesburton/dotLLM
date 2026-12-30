@@ -11,6 +11,7 @@ const uint NCOL = 1u;
 layout(constant_id = 0) const uint HASSCALE = 0u;
 #ifdef LORA_DELTA
 layout(constant_id = 1) const uint LORA_MUT = 0u;   // test-only placement mutant (0 = the real kernel; 1 = delta before the scale, 2 = delta after the routing weight)
+layout(constant_id = 2) const uint DORA = 0u;       // layer-site DoRA (#2516): the (scaled base + delta) is multiplied by g of binding 7 before the routing weight
 #endif
 
 layout(set = 0, binding = 0, std430) readonly  buffer BufW     { uint weight[]; };
@@ -26,6 +27,8 @@ layout(set = 0, binding = 5, std430) readonly  buffer BufScale { float escale[];
 #ifdef LORA_DELTA
 // Runtime LoRA (#2143): the per-(token, slot) down deltas [T * topk, N], computed by inkling2_lora_{b,a} from the routed expert's adapter factors.
 layout(set = 0, binding = 6, std430) readonly  buffer BufLoraDelta { ACT_T ldelta[]; };
+layout(set = 0, binding = 7, std430) readonly  buffer BufDoraG { uint gw[]; };   // [T * topk, N] F16 (bound to a dummy unless DORA)
+float doraG(uint i) { vec2 h = unpackHalf2x16(gw[i >> 1u]); return ((i & 1u) == 0u) ? h.x : h.y; }
 #endif
 
 layout(push_constant) uniform PushConstants {
@@ -74,6 +77,7 @@ void main() {
         if (HASSCALE == 1u) d *= escale[e];
 #ifdef LORA_DELTA
         if (LORA_MUT == 0u) d += actToF(ldelta[p * pc.N + m]);   // after the per-expert scale, before the routing weight
+        if (DORA == 1u) d *= doraG(p * pc.N + m);
 #endif
         total = fma(actToF(selw[p]), d, total);
 #ifdef LORA_DELTA

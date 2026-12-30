@@ -25,7 +25,7 @@ internal sealed unsafe class CudaInkling2Kernels : IDisposable
 
     private readonly CudaModule _mod;
     private readonly CudaModule? _loraMod;
-    private readonly nint _embed, _rms, _mix, _ctrlIn, _ctrlOut, _conv, _qkprep, _attn, _route, _softcap, _zero;
+    private readonly nint _embed, _rms, _mix, _ctrlIn, _ctrlOut, _conv, _qkprep, _attn, _route, _softcap, _zero, _doraEpi, _doraExpand;
     private readonly nint _gemmQ8N1, _gemmQ8N8, _gemmBfN1, _gemmBfN8, _gemmNvN1, _gemmNvN8;
     private readonly nint _guQ8, _guNv, _dnQ8, _dnNv;
     private readonly nint _loraB, _loraA, _loraBix, _loraAix;
@@ -42,6 +42,7 @@ internal sealed unsafe class CudaInkling2Kernels : IDisposable
             _ctrlIn = _mod.GetFunction("i2_ctrl_in"); _ctrlOut = _mod.GetFunction("i2_ctrl_out"); _conv = _mod.GetFunction("i2_conv");
             _qkprep = _mod.GetFunction("i2_qkprep"); _attn = _mod.GetFunction("i2_attn"); _route = _mod.GetFunction("i2_route");
             _softcap = _mod.GetFunction("i2_softcap"); _zero = _mod.GetFunction("i2_zero");
+            _doraEpi = _mod.GetFunction("i2_dora_epi"); _doraExpand = _mod.GetFunction("i2_dora_expand");
             _gemmQ8N1 = _mod.GetFunction("i2_gemm_q8_0_n1"); _gemmQ8N8 = _mod.GetFunction("i2_gemm_q8_0_n8");
             _gemmBfN1 = _mod.GetFunction("i2_gemm_bf16_n1"); _gemmBfN8 = _mod.GetFunction("i2_gemm_bf16_n8");
             _gemmNvN1 = _mod.GetFunction("i2_gemm_nvfp4_n1"); _gemmNvN8 = _mod.GetFunction("i2_gemm_nvfp4_n8");
@@ -165,26 +166,44 @@ internal sealed unsafe class CudaInkling2Kernels : IDisposable
     }
 
     /// <summary>MoE router + top-k (see the kernel); <paramref name="rdelta"/> is the optional router-logit LoRA delta [T, E] (0 = none).</summary>
-    public void Route(nint rw, nint x, nint ebias, nint rdelta, nint sel, nint selw, int H, int E, int topk, float scale, int T, nint stream)
+    public void Route(nint rw, nint x, nint ebias, nint rdelta, nint sel, nint selw, int H, int E, int topk, float scale, int T, nint stream, nint rg = 0, int gshift = 0)
     {
-        void** a = stackalloc void*[] { &rw, &x, &ebias, &rdelta, &sel, &selw, &H, &E, &topk, &scale };
+        void** a = stackalloc void*[] { &rw, &x, &ebias, &rdelta, &sel, &selw, &H, &E, &topk, &scale, &rg, &gshift };
         Launch(_route, (uint)T, 1, 1, 256, stream, a);
     }
 
     /// <summary>Routed-expert gate / up + SITU over P = T * topk (token, slot) pairs. <paramref name="escale"/> and <paramref name="ldelta"/> may be 0.</summary>
-    public void MoeGateUp(I2Wt wt, nint bank, nint x, nint sel, nint escale, nint ldelta, nint h, int ff, int K, int topk, float beta, float lb, int mut, int pairs, nint stream)
+    public void MoeGateUp(I2Wt wt, nint bank, nint x, nint sel, nint escale, nint ldelta, nint h, int ff, int K, int topk, float beta, float lb, int mut, int pairs, nint stream, nint gtab = 0)
     {
         nint fn = wt == I2Wt.Nvfp4 ? _guNv : wt == I2Wt.Q8_0 ? _guQ8 : throw new NotSupportedException($"CUDA Inkling 2 expert banks are NVFP4 or Q8_0, not {wt}.");
-        void** a = stackalloc void*[] { &bank, &x, &sel, &escale, &ldelta, &h, &ff, &K, &topk, &beta, &lb, &mut };
+        void** a = stackalloc void*[] { &bank, &x, &sel, &escale, &ldelta, &gtab, &h, &ff, &K, &topk, &beta, &lb, &mut };
         Launch(fn, (uint)((ff + 7) / 8), (uint)pairs, 1, 256, stream, a);
     }
 
     /// <summary>Routed-expert down projection with the routing-weighted sum over the slots, T tokens.</summary>
-    public void MoeDown(I2Wt wt, nint bank, nint hin, nint sel, nint selw, nint escale, nint ldelta, nint outp, int N, int K, int topk, int mut, int T, nint stream)
+    public void MoeDown(I2Wt wt, nint bank, nint hin, nint sel, nint selw, nint escale, nint ldelta, nint outp, int N, int K, int topk, int mut, int T, nint stream, nint gtab = 0)
     {
         nint fn = wt == I2Wt.Nvfp4 ? _dnNv : wt == I2Wt.Q8_0 ? _dnQ8 : throw new NotSupportedException($"CUDA Inkling 2 expert banks are NVFP4 or Q8_0, not {wt}.");
-        void** a = stackalloc void*[] { &bank, &hin, &sel, &selw, &escale, &ldelta, &outp, &N, &K, &topk, &mut };
+        void** a = stackalloc void*[] { &bank, &hin, &sel, &selw, &escale, &ldelta, &gtab, &outp, &N, &K, &topk, &mut };
         Launch(fn, (uint)((N + 7) / 8), (uint)T, 1, 256, stream, a);
+    }
+
+    /// <summary>Layer-site DoRA (#2516): <c>y[row, m] *= g[(m + shift) % outDim]</c> in place on the F16 projection output (<paramref name="g"/> the unit's F16 table).</summary>
+    public void DoraEpilogue(nint y, nint g, int rows, int outDim, int shift, nint stream)
+    {
+        long n = (long)rows * outDim;
+        void** a = stackalloc void*[] { &y, &g, &rows, &outDim, &shift };
+        Launch(_doraEpi, (uint)((n + 255) / 256), 1, 1, 256, stream, a);
+    }
+
+    /// <summary>
+    /// Layer-site DoRA (#2516), routed experts: <c>out[row * stride + yOff + m] = g of row's routed expert</c> (F16, 1.0 for an expert without a table; a null <paramref name="gtab"/> writes ones) for
+    /// <paramref name="rows"/> (token, slot) rows. <paramref name="gtab"/> is an <c>[experts]</c> device array of the experts' g table addresses.
+    /// </summary>
+    public void DoraExpand(nint gtab, nint sel, nint outp, int rows, int outDim, int stride, int yOff, int shift, nint stream)
+    {
+        void** a = stackalloc void*[] { &gtab, &sel, &outp, &outDim, &stride, &yOff, &shift };
+        Launch(_doraExpand, (uint)((outDim + 255) / 256), (uint)rows, 1, 256, stream, a);
     }
 
     /// <summary>x = tanh(x / cap) cap over <paramref name="n"/> F32 values.</summary>

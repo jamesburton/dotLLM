@@ -377,9 +377,10 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
             LoraExpert(lg ? gSlab : null, gTab, _mn, guDelta, P, H, _ff, _topk, 2 * _ff, swap ? _ff : 0);
             LoraExpert(lu ? uSlab : null, uTab, _mn, guDelta, P, H, _ff, _topk, 2 * _ff, swap ? 0 : _ff);
             uint guMut = LoraMut == LoraMutantVk.DeltaBeforeExpertScale ? 1u : 0u;
-            var upL = Kernel($"n2up|lora|m{guMut}", "n2_moe_gate_up_lora", 8, 6, true, 0u, guMut);
+            var guG = DoraExpertG(lg ? gSlab : null, gTab, lu ? uSlab : null, uTab, P, _ff);
+            var upL = Kernel($"n2up|lora|m{guMut}|d{(guG is null ? 0 : 1)}", "n2_moe_gate_up_lora", 9, 6, true, 0u, guMut, guG is null ? 0u : 1u);
             Run(upL, 1u << 2, [(uint)_ff, (uint)H, (uint)_topk, F(_c.SituBeta), F(_c.SituLinearBeta), F(cb)], (uint)_ff, (uint)P, 1,
-                nx.GuReg, _mnRot, _h, _sel, nx.GuEt, n2.ExpLut, n2.Tab, guDelta);
+                nx.GuReg, _mnRot, _h, _sel, nx.GuEt, n2.ExpLut, n2.Tab, guDelta, guG ?? _dummy);
         }
         else
         {
@@ -389,19 +390,20 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         }
         Sim("moein", _h, (long)T * _topk * _ff);
         bool ld = LoraExpertGroup(slotIx, ip, "down_proj", out var dSlab, out int dTab);
-        VulkanDevice.Buffer? dDelta = null;
+        VulkanDevice.Buffer? dDelta = null, dnG = null;
         if (ld)
         {
             var (_, _, dd) = LoraDeltaScratch();
             dDelta = dd;
             LoraExpert(dSlab, dTab, _h, dDelta, P, _ff, H, 1, H, 0);   // x = the SITU output (unrotated)
+            dnG = DoraExpertG(null, 0, dSlab, dTab, P, H, down: true);
         }
         N2Rotate(nx.Dn, _h, 0, _hRot, 0, P);
         if (ld)
         {
             uint dnMut = LoraMut switch { LoraMutantVk.DeltaBeforeExpertScale => 1u, LoraMutantVk.DownDeltaAfterRoutingWeight => 2u, _ => 0u };
-            var downL = Kernel($"n2down|lora|m{dnMut}", "n2_moe_down_lora", 9, 4, true, 0u, dnMut);
-            Run(downL, 1u << 2, [(uint)H, (uint)_ff, (uint)_topk, F(cb)], (uint)H, (uint)T, 1, nx.DnReg, _hRot, _moe, _sel, _selW, nx.DnEt, n2.ExpLut, n2.Tab, dDelta!);
+            var downL = Kernel($"n2down|lora|m{dnMut}|d{(dnG is null ? 0 : 1)}", "n2_moe_down_lora", 10, 4, true, 0u, dnMut, dnG is null ? 0u : 1u);
+            Run(downL, 1u << 2, [(uint)H, (uint)_ff, (uint)_topk, F(cb)], (uint)H, (uint)T, 1, nx.DnReg, _hRot, _moe, _sel, _selW, nx.DnEt, n2.ExpLut, n2.Tab, dDelta!, dnG ?? _dummy);
         }
         else
         {
