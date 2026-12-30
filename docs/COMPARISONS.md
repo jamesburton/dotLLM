@@ -36,6 +36,7 @@ baseline, `b87ca7225` = the PrismML llama.cpp fork (CUDA; the only llama.cpp tha
 | Nemotron 3.5 Bolt 24GB + LiLiCorr | Vulkan, Strix Halo | plain / speculative | 1.02-1.04 / 0.74-0.78 | [2.3](#23-nemotron-35-bolt-24gb-vulkan-strix-halo) |
 | Qwen3.6-35B-A3B UD-Q4_K_M | Vulkan, Strix Halo | plain / MTP K=2..4 (opt-in) | 0.88 / 0.62-0.85 (superseded, see 2.4) | [2.4](#24-qwen36-35b-a3b-vulkan-strix-halo) |
 | Muse Glimmer 1.5 30B INT4 Q4_K, Devstral-24B Q4_K_M, Llama-3.1-8B Q4_K_M (2026-12-19, llama.cpp `79513e8`) | Vulkan, Strix Halo 8060S | pp512, defaults / with opt-in `DOTLLM_VK_Q4_K_PREFILL_Q8_1=1` (medians) | 0.65 / 0.86, 0.48 / 0.67, 0.64 / 0.77 (Llama: round 1 only) | PR #2436 |
+| Qwen4-35B-A3B UD-Q4_K_M (qwen4exp) | Vulkan, Strix Halo 8060S, 2026-12-30 | tg64 @ 0 / 4K / 8K, F16 KV / tq8 KV (the Vulkan default) | 1.06-1.15 / 1.09-1.29 / **1.08-1.17**; tq8 1.04-1.15 / 1.10-1.29 / **1.13-1.22** | [2.13](#213-qwen4-35b-a3b-ud-q4_k_m-decode-at-depth-vulkan-strix-halo) |
 | Mistral 5 Nano 95B-A7B MXFP4-Q8_0 (`nemochonk`) | Vulkan, Strix Halo 8060S | pp512 / tg64 (random-id prompt) | 0.80-1.07 / 0.71-0.73 | [2.12](#212-mistral-5-nano-95b-a7b-mxfp4-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo 8060S | pp512 / pp2048 / tg128 | 0.86 / 0.72 / 0.94-0.96 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo | pp16384 / pp32768 / tg @32K | before #1572: **0.31 / 0.21 / 0.47**; after the sliding-window fix and #1666 (contended session, 2.10): ~0.5-0.63 / ~0.46-0.48 / ~1.1 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
@@ -573,6 +574,47 @@ dotLLM's own CPU (there is no llama.cpp Vulkan embedding comparator):
 - **Different comparators.** Bonsai-2 PQ2_0 is compared with the PrismML fork (mainline llama.cpp cannot load it). Bolt CPU is
   one run per cell, partly I/O-bound.
 - **dotLLM builds.** Each source states its dotLLM commit; this page does not mix tables from different commits in one row.
+
+### 2.13 Qwen4-35B-A3B UD-Q4_K_M, decode at depth, Vulkan, Strix Halo
+
+Source: issue #2239 (the 8K decode item), 2026-12-30 12:40-13:12 UTC. Model: `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_M` (two shards). dotLLM `origin/dev`
+`d4f03412b`, Release, `DotLLM.Cli bench --device vulkan -p 16 -n 64 -r 3 --depth-list 0,4096,8192 --cache-type-k X --cache-type-v X` with X = `f16` or
+`tq8` (tq8 is what an explicit Vulkan device runs with no flag), median of 3 reps after one warm-up. llama.cpp master `c3e91d61` (667), Vulkan,
+`llama-bench -ngl 99 -fa 1 -p 0 -n 64 -d 0,4096,8192 -r 3`. AMD driver 32.0.32031.5009. ResourceLock `gpu` + `cpu-bench` held; the process check before and
+after every block found no testhost, llama or other dotLLM process. Blocks in the order D0 (F16) L1 D1 (tq8) L2 D2 (F16) D3 (tq8) L3, 45-60 s idle between,
+each under 3 minutes (the box throttles after about 3 minutes of sustained decode). D0 ran `--depth-list 4096,8192` only.
+
+Prompt source: `dotllm bench --depth` fills the context with the tiled seed and decodes greedily; llama-bench fills it with random ids and feeds random ids
+during tg (`--random-ids` is refused with `--depth`). The probe rows below repeat dotLLM on random ids.
+
+| depth | dotLLM F16 (D0, D2) | dotLLM tq8 (D1, D3) | llama.cpp (L1, L2, L3) | ratio F16 | ratio tq8 |
+|---|---|---|---|---|---|
+| 0 | 47.9 | 47.8, 47.3 | 41.5, 44.2, 45.4 | 1.06-1.15 | 1.04-1.15 |
+| 4096 | 43.7, 46.4 | 46.3, 44.3 | 35.9 +/- 4.0, 39.1, 40.1 | 1.09-1.29 | 1.10-1.29 |
+| 8192 | 43.0, 43.6 | 45.6, 44.9 | 37.3, 39.8, 39.9 | **1.08-1.17** | **1.13-1.22** |
+
+- Without L1 (llama.cpp's first block, low and noisy at 4K) the 8K ratios are 1.08-1.10 (F16) and 1.13-1.15 (tq8).
+- **The 8K decode gap on #2239 is closed.** The 2026-12-14 scoreboard had dotLLM at 0.90-0.99x at 8K (probe 1-row forward, fresh state per rep, before
+  #2372 and the router change). On the same instrument class today dotLLM leads at every depth.
+- llama.cpp `c3e91d61` reads about 10 % lower today than on 12-14 (d8192 39.8-39.9 against 43.7-44.1, d0 44.2-45.4 against 46.3-46.7) while dotLLM's own
+  numbers are about where they were. The driver may have changed between the two sessions. Quote same-session ratios only, not a dotLLM speed-up.
+- Depth slope, d0 -> d8192 (ms per token): dotLLM F16 +2.0, tq8 +1.1, llama.cpp +3.1.
+
+**Where dotLLM's context cost goes** (`benchmarks/Qwen4ExpRowProbe` `decstage`, F16 KV, GPU timestamps per stage, prefill once then 32 1-row steps on the
+growing context, same process; `text random` = random ids for context and steps):
+
+| ctx | forward ms, tiled text | forward ms, random ids |
+|---|---|---|
+| 512 | 21.25, 20.79 | 20.89, 20.83 |
+| 4096 | 21.58 | 21.38 |
+| 8192 | 22.26 | 21.51 (46.5 tok/s) |
+
+Stage changes from 512 to 8192 (random ids): `attn_qproj` +0.20 ms (the indexer q projection, which only runs once attention turns sparse, at the 2,048-token indexer budget plus one block),
+`ar_gather_partial` +0.13, `ar_gather_merge` +0.06, `ar_ix_score` +0.16, `ar_ix_select` +0.08. Most of this is a step of about 0.5 ms where attention turns
+sparse; only score and select grow past it (+0.04 ms from 4K to 8K). No stage that grows with context is worth more than about 1 % of a token, so nothing was
+built.
+
+Not measured here: MTP against MTP at depth. The draft head attends densely over the whole context, so the default (MTP) path may still slope with depth.
 
 ## Needs re-measure
 
