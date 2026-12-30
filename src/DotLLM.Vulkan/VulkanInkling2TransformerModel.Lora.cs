@@ -204,6 +204,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
     {
         TableProvider = embedding =>
         {
+            if (_n2m is { HasVocab: true })
+                throw new NotSupportedException("Model-site DoRA (embed_tokens / lm_head) needs the dense base rows' norms; the Neutrino-2 tiered vocabulary has no dense table (the CPU path refuses it too). Plain LoRA on these sites works.");
             var d = _gguf.TensorsByName[embedding ? Inkling2Tensors.TokenEmbd : Inkling2Tensors.Output];
             return new ModelSiteTable(_gguf.TensorDataPointer(d), d.QuantizationType, _vocab, _H);
         },
@@ -223,7 +225,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
             _msCache = VulkanLoraAdapter.UploadAs(_device, adapter, format, ModelSiteContract);
             _deviceBytes += _msCache.DeviceBytes;
             foreach (var k in _kernels.Values)
-                if (k.Name.StartsWith("inkling2_embed_lora", StringComparison.Ordinal) || k.Name.StartsWith("inkling2_head_lora", StringComparison.Ordinal)) k.InvalidateDescriptorCache();
+                if (k.Name.StartsWith("inkling2_embed_lora", StringComparison.Ordinal) || k.Name.StartsWith("n2_embed_lora", StringComparison.Ordinal) || k.Name.StartsWith("inkling2_head_lora", StringComparison.Ordinal)) k.InvalidateDescriptorCache();
         }
         _msCur = _msCache;
         if (VulkanModelSiteLora.HasMagnitude(_msCur, LoraAdapter.EmbedTokensSite) || VulkanModelSiteLora.HasMagnitude(_msCur, LoraAdapter.LmHeadSite))
@@ -267,6 +269,12 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         if (_msCur!.Source.GetLayerWeights(LoraAdapter.ModelLayerIndex, LoraAdapter.EmbedTokensSite) is { } ew && _msCur.Source.ScaleFor(in ew) == 0f) dscale = 0f;   // scale 0 + DoRA: only g applies
         var g = embDora ? ModelSiteDoraHelper.GBuffer(_msCur, LoraAdapter.EmbedTokensSite) : null;
         uint gMode = g is null || ModelSiteMutant == ModelSiteLoraMutant.DoraDropG ? 0u : ModelSiteMutant == ModelSiteLoraMutant.DoraShiftedG ? 2u : 1u;
+        if (_n2m is { HasVocab: true })
+        {
+            RecordN2Embed(Tc, w.A, w.B, dids, g, (uint)w.Rank, FactorCode(_msCur!), vstride, dscale, gMode);
+            _msEmbedding++;
+            return true;
+        }
         var k = Kernel("embl", "inkling2_embed_lora", 8, 8);
         Run(k, 1u << 3, [(uint)_H, (uint)_vocab, F(_eps), (uint)w.Rank, FactorCode(_msCur!), vstride, F(dscale), gMode], (uint)Tc, 1, 1, _embedMat.Buf, _ids, _tokEmbNorm, _x0, w.A, w.B, dids, g ?? _dummy);
         _msEmbedding++;
