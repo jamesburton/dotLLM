@@ -477,6 +477,34 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
   the external-linear refactor passed the padded GGUF `Out` (201,024) as the head's row count.
   `Inkling2RealModelTests.Nvfp4_MatchesLlamaCppCpu_KlAndGreedy` passes again (KL 0.0041, top-1 97.6%).
 
+## Vulkan decoders (#2509)
+
+`VulkanInkling2TransformerModel.BuildNeutrino2(device, gguf, config, spvDir, options, mac, srv, groups)` runs the full model (`Neutrino2Groups.All`) on Vulkan; the
+GGUF is only the skeleton (config, tokenizer): none of its expert banks, projections, embedding or head are uploaded for a swapped group. Every kernel reads the
+container bytes in place and decodes in registers or shared memory.
+
+| Group | Kernels (`native/vulkan/shaders`) | Source |
+|---|---|---|
+| Attention | `n2_r51` (rotate the activation) + `n2_nf_gemv` (nf4 / nf5, EoRA epilogue) + `olala_gemv_f16` (the EoRA `B x` on the **unrotated** input) | server `L{il}.self_attn.*.linear/{q,sc,eora_A,eora_B}` (row-major) |
+| Experts | `n2_moe_gate_up` / `n2_moe_down` (trellis, state->code table in a 128 KB buffer, LUT, per-row alpha x 32/rms(lut)); `_lora` variants take the LoRA delta | server `L{NN}/{gu,dn}::alpha, p_r4..p_r8` as ONE range per bank, per-expert (offset, rate) table |
+| Side | `olala_gemv_q8g64` (loop gates), `RT_Q8G64` in `olala_moe_route` (router, plain and LoRA), `olala_gemv_bf16` (sink, dynamic conv projections) | server `side/*` (q8_g64 / bf16 natives); small f32 vectors and r51 spaces from the Mac container |
+| Vocab | `n2_embed` (+`_lora`): tier decode, inverse r51, RMS norm; `n2_head`: nf4 / nf3 / trellis tiers on the rotated hidden state, plain rows on the unrotated one | embed: Mac `embed.*` (one range); head: server `head/vocab_v51` blob + Mac `head.inv_perm`, `head.sg/Q` |
+
+Findings made on the way:
+
+- **The trailing 58 plain rows of the server head blob are not the Mac `head.t0_w`** (different values; `t3_al` is identical). The CPU path reads Mac `t0_w`, so the Vulkan head
+  does too (a third buffer binding). Pinned by `HeadBlobLayout_TrellisAlphaMatchesMacCopy_T0Differs`.
+- Attention nf is read from the **server** (row-major) layout, not the Mac tile layout the CPU path uses; both decode to the same weights (KL vs CPU 9e-7 in the F32-activation arm).
+- Direct load (rule 3): `Neutrino2Weights` registers its mapping with `GgufFile.RegisterExternalMapping`, so `DirectWeightStore` can resolve container pointers to
+  (file, offset) like a GGUF shard: 4,791.5 MB through DirectStorage, 5.9 MB staged (the sub-64 KiB vectors, the 128 KB hash table, LUTs and per-expert tables), 0 imported.
+- LoRA works on every site (attention, router, trellis experts via the delta input, embedding, head); model-site **DoRA** on the tiered vocabulary and **DSpark** are refused
+  with a message (the CPU path refuses model-site DoRA too; DSpark reads the host's Q8_0 embedding / head matrices).
+
+Results (Strix 8060S): KL vs the Fermion runtime 0.01284 (passage) and 0.01078 (held-out), CPU 0.0131 / 0.0109; teacher-forced greedy 372/384, 293/293 where the margin is >= 1.
+Vulkan vs CPU reference (32 tokens): KL 8.8e-7 (F32 activations), 1.2e-4 (F16 activations, the default). Speed, same session ABBA, NVFP4 GGUF reference first:
+pp512 41.9-42.9 tok/s and tg128 21.8-22.1 against 98.5-103.4 and 30.1-31.0. The N2 kernels are correctness-first (one workgroup per output row, no coopmat, no grouped
+expert prefill); tuning is a follow-up.
+
 ## Open lead: the runtime's attention output path
 
 Not chased in phase 1. In the first hash probe, zeroing every attention `o_proj` `sc` and `eora_A` did **not** silence
@@ -523,3 +551,4 @@ removed once the gate passed; the numbers quoted above for them come from those 
 | `Neutrino2Inkling2KlTests` | diagnostic per-group KL + PPL arms (`DOTLLM_N2_GROUPS`) against `DOTLLM_N2_FERMION_KLD` and the llama.cpp oracle, and a greedy report (`DOTLLM_N2_GREEDY_JSON`); reports only |
 | `Neutrino2SideMapRealFileTests` | side tensors vs GGUF F32 after the layout changes (static conv reversal, rel-bias transpose), with transpose-only and untransposed substitution arms |
 | `Neutrino2TrellisRealFileTests` | held-out layers 5 and 11, addressed through production `ExpertTrellis`: decoded experts vs rotated NVFP4 reference (cosine ≥ 0.77/0.79 at r4, ≥ 0.915 at r7, measured table); a perturbed table (`h ^ 1`) must lose ≥ 0.25 cosine; per-row `alpha` must correlate ≥ 0.75 with the reference row scale |
+| `Neutrino2VulkanTests` (#2509) | Vulkan vs the CPU reference per group (Side, Attention, Vocab, Experts, All; F32 and F16 activations), embedding tiers vs the CPU row decoder, the **gate** (KL <= 0.0389 on both oracle sets, greedy at margin >= 1) on the Vulkan model, LoRA on every site kind with mutant arms that must be caught, an opt-in ABBA bench. GPU tests need `DOTLLM_GPU_TESTS=1` and the `gpu` lock |

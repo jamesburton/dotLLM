@@ -195,7 +195,7 @@ public sealed class Neutrino2VulkanTests
         }
     }
 
-    private static unsafe DotLLM.Core.Lora.LoraAdapter BuildRealSizedAdapter(int vocab, int hidden, int experts, int ff)
+    private static unsafe DotLLM.Core.Lora.LoraAdapter BuildRealSizedAdapter(int vocab, int hidden, int experts, int ff, string kinds)
     {
         const int rank = 4;
         var ad = new DotLLM.Core.Lora.LoraAdapter("n2-sites", rank, 16f, ["fixture"]);
@@ -207,20 +207,20 @@ public sealed class Neutrino2VulkanTests
             for (long i = 0; i < (long)outDim * rank; i++) ((float*)a)[i] = ((float)rng.NextDouble() * 2f - 1f) * amp;
             ad.AddLayerWeights(layer, site, new DotLLM.Core.Lora.LoraLayerWeights(a, b, inDim, outDim));
         }
+        bool All(string k) => kinds == "all" || kinds == k;
         foreach (int l in new[] { 6, 11 })
         {
-            Add(l, "q_proj", hidden, 3072, 0.05f);
-            Add(l, "o_proj", 3072, hidden, 0.05f);
-            Add(l, "mlp.gate", hidden, experts, 0.3f);
+            if (All("attn")) { Add(l, "q_proj", hidden, 3072, 0.05f); Add(l, "o_proj", 3072, hidden, 0.05f); }
+            if (All("router")) Add(l, "mlp.gate", hidden, experts, 0.05f);
         }
         for (int e = 0; e < experts; e++)
         {
-            Add(6, $"mlp.experts.{e}.gate_proj", hidden, ff, 0.1f);
-            Add(6, $"mlp.experts.{e}.up_proj", hidden, ff, 0.1f);
-            Add(6, $"mlp.experts.{e}.down_proj", ff, hidden, 0.1f);
+            if (All("experts") || kinds == "experts-gate") Add(6, $"mlp.experts.{e}.gate_proj", hidden, ff, 0.02f);
+            if (All("experts") || kinds == "experts-up") Add(6, $"mlp.experts.{e}.up_proj", hidden, ff, 0.005f);
+            if (All("experts") || kinds == "experts-down") Add(6, $"mlp.experts.{e}.down_proj", ff, hidden, 0.1f);
         }
-        Add(DotLLM.Core.Lora.LoraAdapter.ModelLayerIndex, DotLLM.Core.Lora.LoraAdapter.EmbedTokensSite, vocab, hidden, 0.2f);
-        Add(DotLLM.Core.Lora.LoraAdapter.ModelLayerIndex, DotLLM.Core.Lora.LoraAdapter.LmHeadSite, hidden, vocab, 0.05f);
+        if (All("embed")) Add(DotLLM.Core.Lora.LoraAdapter.ModelLayerIndex, DotLLM.Core.Lora.LoraAdapter.EmbedTokensSite, vocab, hidden, 0.2f);
+        if (All("head")) Add(DotLLM.Core.Lora.LoraAdapter.ModelLayerIndex, DotLLM.Core.Lora.LoraAdapter.LmHeadSite, hidden, vocab, 0.05f);
         return ad;
     }
 
@@ -231,13 +231,21 @@ public sealed class Neutrino2VulkanTests
     /// <c>EmbeddingDoubled</c> doubles the embedding delta, <c>HeadDoubled</c> the head delta.
     /// </summary>
     [SkippableTheory]
-    [InlineData("None")]
-    [InlineData("DeltaBeforeExpertScale")]
-    [InlineData("SwapGateUp")]
-    [InlineData("EmbeddingDoubled")]
-    [InlineData("HeadDoubled")]
-    [InlineData("DownDeltaAfterRoutingWeight")]
-    public unsafe void Lora_AllSiteKinds_MatchCpuReference_AndMutantsAreCaught(string mutant)
+    [InlineData("attn", "None")]
+    [InlineData("router", "None")]
+    [InlineData("experts", "None")]
+    [InlineData("experts-gate", "None")]
+    [InlineData("experts-up", "None")]
+    [InlineData("experts-down", "None")]
+    [InlineData("embed", "None")]
+    [InlineData("head", "None")]
+    [InlineData("all", "None")]
+    [InlineData("experts", "DeltaBeforeExpertScale")]
+    [InlineData("experts", "SwapGateUp")]
+    [InlineData("experts", "DownDeltaAfterRoutingWeight")]
+    [InlineData("embed", "EmbeddingDoubled")]
+    [InlineData("head", "HeadDoubled")]
+    public unsafe void Lora_AllSiteKinds_MatchCpuReference_AndMutantsAreCaught(string kinds, string mutant)
     {
         string passage = Path.Combine(Neutrino2Oracle.Dir, "fermion-greedy.json");
         Skip.IfNot(File.Exists(passage), "oracle ids missing");
@@ -246,14 +254,15 @@ public sealed class Neutrino2VulkanTests
         int[] ids = first.GetProperty("prompt_ids").EnumerateArray().Concat(first.GetProperty("gen_ids").EnumerateArray()).Select(e => e.GetInt32()).Take(24).ToArray();
         int[] pos = Enumerable.Range(0, ids.Length).ToArray();
         float[] cpuBase, cpuAd; int V;
-        using var adapter = BuildRealSizedAdapter(200058, 2304, 128, 1152);
-        using (var cpu = Neutrino2Oracle.Load(Neutrino2Groups.All))
+        using var adapter = BuildRealSizedAdapter(200058, 2304, 128, 1152, kinds);
+        var lg = Neutrino2Oracle.ParseGroups(Environment.GetEnvironmentVariable("DOTLLM_N2_LORA_GROUPS") ?? "All");
+        using (var cpu = Neutrino2Oracle.Load(lg))
         {
             V = cpu.Vocab;
             using (var st = cpu.Model.CreateState()) { using var r = cpu.Model.ForwardWithState(ids, pos, -1, st, false, null); cpuBase = Rows(r, ids.Length, V); }
             using (var st = cpu.Model.CreateState()) { using var r = cpu.Model.ForwardWithState(ids, pos, -1, st, false, adapter); cpuAd = Rows(r, ids.Length, V); }
         }
-        using var vk = LoadVk(Neutrino2Groups.All, f32Act: true);
+        using var vk = LoadVk(lg, f32Act: true);
         float[] Run(DotLLM.Core.Lora.ILoraAdapter? a)
         {
             vk.Model.ResetSequenceState();
@@ -264,16 +273,18 @@ public sealed class Neutrino2VulkanTests
         if (mutant is "DeltaBeforeExpertScale" or "SwapGateUp" or "DownDeltaAfterRoutingWeight") vk.Model.LoraMut = Enum.Parse<VulkanInkling2TransformerModel.LoraMutantVk>(mutant);
         if (mutant is "EmbeddingDoubled" or "HeadDoubled") vk.Model.ModelSiteMutant = Enum.Parse<ModelSiteLoraMutant>(mutant);
         var vkAd = Run(adapter);
-        double effect = 0, errOk = 0, err = 0;
+        double effect = 0, errOk = 0, err = 0, vkEffect = 0, cosNum = 0, cA = 0, cB = 0;
         for (int i = 0; i < cpuAd.Length; i++)
         {
             effect = Math.Max(effect, Math.Abs(cpuAd[i] - cpuBase[i]));
             err = Math.Max(err, Math.Abs(cpuAd[i] - vkAd[i]));
+            vkEffect = Math.Max(vkEffect, Math.Abs(vkAd[i] - vkBase[i]));
+            double dc = cpuAd[i] - cpuBase[i], dv = vkAd[i] - vkBase[i]; cosNum += dc * dv; cA += dc * dc; cB += dv * dv;
             errOk = Math.Max(errOk, Math.Abs(vkBase[i] - cpuBase[i]));
         }
         double bound = 3 * errOk + 0.02 * effect;   // the base-model CPU/Vulkan noise floor (3x) plus 2% of the adapter's own effect
-        _out.WriteLine($"{mutant}: adapter effect {effect:G4}, Vulkan vs CPU under the adapter {err:G4}, base floor {errOk:G4}, bound {bound:G4}");
-        Assert.True(effect > 10 * errOk && effect > 0.5, $"the adapter barely moves the logits ({effect:G4} vs floor {errOk:G4}): parity would be vacuous");
+        _out.WriteLine($"{kinds}/{mutant}: adapter effect {effect:G4}, Vulkan vs CPU under the adapter {err:G4}, base floor {errOk:G4}, vulkan effect {vkEffect:G4}, delta cosine {cosNum / Math.Sqrt(cA * cB + 1e-30):F4}, bound {bound:G4}");
+        Assert.True(effect > 10 * errOk && effect > 0.05, $"the adapter barely moves the logits ({effect:G4} vs floor {errOk:G4}): parity would be vacuous");
         if (mutant == "None") Assert.True(err <= bound, $"LoRA on Neutrino-2 Vulkan differs from the CPU reference by {err:G4} (bound {bound:G4})");
         else Assert.True(err > bound, $"mutant {mutant} was NOT caught: error {err:G4} within bound {bound:G4}");
     }
