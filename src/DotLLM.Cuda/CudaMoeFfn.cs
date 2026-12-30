@@ -797,16 +797,20 @@ public static unsafe class CudaMoeFfn
         long iBytes = (long)I * sizeof(float), hBytes = (long)hidden * sizeof(float);
 
         // #2292: K-quant / IQ4_XS experts read their blocks in place on int8 tensor cores instead of the per-expert widen fallback.
+        // The scratch row capacity is checked here, before any launch is queued: an expert with more rows than the scratch holds takes the widen path whole.
+        Span<bool> handledGateUp = stackalloc bool[eEnd - eBegin];
+        Span<bool> handledDown = stackalloc bool[eEnd - eBegin];
         bool mmqGateUp = packedQ4Projection is null && weights.GateExpsBiasF32 == 0 && weights.UpExpsBiasF32 == 0
-            && CanMmq(weights, kernels, weights.GateProjQuantType, I, hidden, scratch) && CanMmq(weights, kernels, weights.UpProjQuantType, I, hidden, scratch);
+            && CanMmq(weights, kernels, weights.GateProjQuantType, I, hidden, scratch) && CanMmq(weights, kernels, weights.UpProjQuantType, I, hidden, scratch)
+            && MmqRowsFit(offsets, eBegin, eEnd, scratch.MmqRowsFor(hidden));
         if (mmqGateUp)
             RunMmqProjection(eBegin, eEnd, offsets, scratch.GatheredInput, hidden,
-                weights.GateProjQuantType, gate, scratch.GateBatch, weights.UpProjQuantType, up, scratch.UpBatch, I, scratch, kernels, stream);
+                weights.GateProjQuantType, gate, scratch.GateBatch, weights.UpProjQuantType, up, scratch.UpBatch, I, scratch, kernels, stream, handledGateUp);
 
         for (int e = eBegin; e < eEnd; e++)
         {
             int start = offsets[e], batch = offsets[e + 1] - start;
-            if (batch == 0 || (mmqGateUp && batch >= MmqMinRows)) continue;
+            if (batch == 0 || (mmqGateUp && handledGateUp[e - eBegin])) continue;
             nint x = scratch.GatheredInput + (nint)(start * hBytes);
             ProjectF32OrQuant(weights.Precision, cublasHandle, kernels, stream, x, batch, K: hidden, M: I,
                 weightF32: gate[e], weightQuant: gate[e], weightQt: weights.GateProjQuantType,
@@ -849,14 +853,15 @@ public static unsafe class CudaMoeFfn
         nint rowScale = scratch.DownRowScale + (nint)((long)rowBegin * sizeof(float));
         if (downRescale)
             kernels.LaunchMoePow2RescaleRows(silu, rowScale, rows, I, stream);
-        bool mmqDown = !downRescale && packedQ4Projection is null && weights.DownExpsBiasF32 == 0 && CanMmq(weights, kernels, weights.DownProjQuantType, hidden, I, scratch);
+        bool mmqDown = !downRescale && packedQ4Projection is null && weights.DownExpsBiasF32 == 0 && CanMmq(weights, kernels, weights.DownProjQuantType, hidden, I, scratch)
+            && MmqRowsFit(offsets, eBegin, eEnd, scratch.MmqRowsFor(I));
         if (mmqDown)
             RunMmqProjection(eBegin, eEnd, offsets, scratch.SiluBatch, I, weights.DownProjQuantType, down, scratch.DownBatch,
-                default, default, 0, hidden, scratch, kernels, stream);
+                default, default, 0, hidden, scratch, kernels, stream, handledDown);
         for (int e = eBegin; e < eEnd; e++)
         {
             int start = offsets[e], batch = offsets[e + 1] - start;
-            if (batch == 0 || (mmqDown && batch >= MmqMinRows)) continue;
+            if (batch == 0 || (mmqDown && handledDown[e - eBegin])) continue;
             nint y = scratch.DownBatch + (nint)(start * hBytes);
             ProjectF32OrQuant(weights.Precision, cublasHandle, kernels, stream,
                 scratch.SiluBatch + (nint)(start * iBytes), batch, K: I, M: hidden,
@@ -1357,42 +1362,74 @@ public static unsafe class CudaMoeFfn
     private static bool CanMmq(MoePrecision precision, CudaKernels kernels, QuantizationType qt, int m, int k, CudaMoeScratch scratch)
         => precision == MoePrecision.Quantized && kernels.HasMoeMmq(qt) && CudaKernels.MoeMmqShapeOk(m, k) && scratch.MmqScratch != 0;
 
+    /// <summary>True when no expert of <c>[eBegin, eEnd)</c> has more rows than the MMQ scratch holds (<paramref name="rowCap"/>).</summary>
+    internal static bool MmqRowsFit(int[] offsets, int eBegin, int eEnd, int rowCap)
+    {
+        for (int e = eBegin; e < eEnd; e++)
+            if (offsets[e + 1] - offsets[e] > rowCap) return false;
+        return true;
+    }
+
     /// <summary>
-    /// Runs one projection of experts <c>[eBegin, eEnd)</c> through the in-place MMQ (#2292): experts with rows are grouped (at most
-    /// <see cref="CudaKernels.MoeMmqMaxExperts"/>, and no more rows than the scratch holds), each group's input rows are quantized to q8 once and one
-    /// launch computes every expert of the group. Rows of expert <c>e</c> are <c>[offsets[e], offsets[e+1])</c> of <paramref name="inputF32"/> (stride
-    /// <paramref name="k"/>) and of the outputs (stride <paramref name="m"/>). <paramref name="weightsB"/> runs a second projection of the
-    /// same input (gate and up share it) from the same quantized rows.
+    /// Plans one MMQ group starting at expert <paramref name="e"/> (advanced past the group): the experts that will share one launch, written to <paramref name="ids"/>.
+    /// A group is a run of consecutive experts, because the kernel takes the rows of its experts as one contiguous range split at <c>RowStart</c>: a one-row expert
+    /// that sits between two members therefore has to be a member too, or its row would be computed with its neighbour's weights. Such experts, and every other member,
+    /// are marked in <paramref name="handled"/> (index <c>expert - eBegin</c>), so the per-expert loops that follow skip exactly the experts the MMQ computed and never
+    /// rely on overwriting a wrong result. Experts without rows, and one-row experts outside any group (decode: every expert has one row), keep the GEMV.
+    /// A group has at most <see cref="CudaKernels.MoeMmqMaxExperts"/> members and at most <paramref name="rowCap"/> rows; the caller has checked that one expert fits.
+    /// </summary>
+    internal static int PlanMmqGroup(int[] offsets, int eBegin, ref int e, int eEnd, int rowCap, Span<int> ids, Span<bool> handled, out int firstRow, out int maxRows)
+    {
+        int n = 0, pendingSingles = 0;
+        firstRow = 0; maxRows = 0;
+        for (; e < eEnd && n < CudaKernels.MoeMmqMaxExperts; e++)
+        {
+            int batch = offsets[e + 1] - offsets[e];
+            if (batch == 0) continue;
+            if (batch < MmqMinRows && n == 0) continue;   // one-row experts outside a group stay on the GEMV (decode is unchanged)
+            if (n == 0) firstRow = offsets[e];
+            if (offsets[e + 1] - firstRow > rowCap)
+            {
+                if (n == 0) throw new InvalidOperationException($"MoE MMQ scratch holds {rowCap} rows; expert {e} has {batch} (the caller must check MmqRowsFit first).");
+                break;   // e starts the next group
+            }
+            ids[n++] = e;
+            maxRows = Math.Max(maxRows, batch);
+            pendingSingles = batch < MmqMinRows ? pendingSingles + 1 : 0;
+        }
+        // Trailing one-row members add nothing to the launch's range and keep the GEMV: drop them from the group again.
+        while (pendingSingles-- > 0) n--;
+        for (int i = 0; i < n; i++) handled[ids[i] - eBegin] = true;
+        // Everything between the first and last member is a member (no expert with rows is left inside the range).
+        return n;
+    }
+
+    /// <summary>
+    /// Runs one projection of experts <c>[eBegin, eEnd)</c> through the in-place MMQ (#2292): experts with rows are grouped (see <see cref="PlanMmqGroup"/>), each
+    /// group's input rows are quantized to q8 once and one launch computes every expert of the group. Rows of expert <c>e</c> are
+    /// <c>[offsets[e], offsets[e+1])</c> of <paramref name="inputF32"/> (stride <paramref name="k"/>) and of the outputs (stride <paramref name="m"/>).
+    /// <paramref name="weightsB"/> runs a second projection of the same input (gate and up share it) from the same quantized rows. Experts the MMQ computed are
+    /// marked in <paramref name="handled"/>.
     /// </summary>
     private static unsafe void RunMmqProjection(int eBegin, int eEnd, int[] offsets, nint inputF32, int k,
         QuantizationType qtA, ReadOnlySpan<nint> weightsA, nint outputA,
         QuantizationType qtB, ReadOnlySpan<nint> weightsB, nint outputB,
-        int m, CudaMoeScratch scratch, CudaKernels kernels, nint stream)
+        int m, CudaMoeScratch scratch, CudaKernels kernels, nint stream, Span<bool> handled)
     {
         int rowCap = scratch.MmqRowsFor(k);
         var group = new CudaKernels.MoeMmqGroup();
         Span<int> ids = stackalloc int[CudaKernels.MoeMmqMaxExperts];
+        handled.Clear();
         int e = eBegin;
         while (e < eEnd)
         {
-            int n = 0, first = 0, maxRows = 0;
-            for (; e < eEnd && n < CudaKernels.MoeMmqMaxExperts; e++)
+            int n = PlanMmqGroup(offsets, eBegin, ref e, eEnd, rowCap, ids, handled, out int first, out int maxRows);
+            if (n == 0) { if (e >= eEnd) break; continue; }
+            for (int i = 0; i < n; i++)
             {
-                int batch = offsets[e + 1] - offsets[e];
-                if (batch < MmqMinRows) continue;   // one-row experts stay on the GEMV (decode is unchanged)
-                if (n == 0) first = offsets[e];
-                if (offsets[e + 1] - first > rowCap)
-                {
-                    if (n == 0) throw new InvalidOperationException($"MoE MMQ scratch holds {rowCap} rows of width {k}; expert {e} has {batch}.");
-                    break;   // e starts the next group
-                }
-                ids[n] = e;
-                group.W[n] = (ulong)weightsA[e];
-                group.RowStart[n] = offsets[e];
-                maxRows = Math.Max(maxRows, batch);
-                n++;
+                group.W[i] = (ulong)weightsA[ids[i]];
+                group.RowStart[i] = offsets[ids[i]];
             }
-            if (n == 0) break;
             int last = offsets[ids[n - 1] + 1];
             group.RowStart[n] = last;
             int rows = last - first;
