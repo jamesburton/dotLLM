@@ -361,6 +361,10 @@ public sealed unsafe partial class CudaInkling2TransformerModel
 
     private void PrepareLayerDora(ILoraAdapter adapter)
     {
+        if (adapter.HasDora)
+            foreach (var (layer, proj, _, w) in adapter.EnumerateWeights()!)
+                if (w.HasMagnitude && LoraModelSites.IsModelSiteEntry(layer))
+                    throw new LoraNotSupportedException($"LoRA '{adapter.Name}': DoRA at the embedding / LM-head sites ('{proj}') is not applied on the CUDA Inkling 2 host yet; it is refused by name rather than run as plain LoRA.");
         bool any = false;
         if (adapter.HasDora)
             foreach (var (layer, _, _, w) in adapter.EnumerateWeights()!)
