@@ -1212,9 +1212,14 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             if (sc.Adapter!.HasDora && DoraApplication != DoraApplyMutant.DropEpilogue && Dora.Get(sc.Adapter, layer, site) is var g && g != 0)
             {
                 // DoRA on this half of the fused row (strided: the gate half is columns [0, ff), the up half [ff, 2 ff) of each [2 ff] row).
-                var gf = new float[ff];
-                TensorPrimitives.ConvertToSingle(new ReadOnlySpan<Half>((Half*)g, ff), gf);
-                for (int i = 0; i < n; i++) { var dst = gu.Slice(i * 2 * ff + off, ff); TensorPrimitives.Multiply(dst, gf, dst); }
+                var gfBuf = System.Buffers.ArrayPool<float>.Shared.Rent(ff);   // pooled: no per-call allocation on the expert path
+                try
+                {
+                    var gf = gfBuf.AsSpan(0, ff);
+                    TensorPrimitives.ConvertToSingle(new ReadOnlySpan<Half>((Half*)g, ff), gf);
+                    for (int i = 0; i < n; i++) { var dst = gu.Slice(i * 2 * ff + off, ff); TensorPrimitives.Multiply(dst, gf, dst); }
+                }
+                finally { System.Buffers.ArrayPool<float>.Shared.Return(gfBuf); }
                 DoraEpilogues++;
             }
         }
@@ -1241,6 +1246,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
     public void Dispose()
     {
         _dspark?.Dispose();
+        _doraCache?.Dispose();
         DotLLM.Cpu.Kernels.CpuKernelScratch.Trim(null);
         if (_ownsPool) _pool?.Dispose();
         _defaultState.Dispose();

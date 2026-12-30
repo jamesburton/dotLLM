@@ -241,6 +241,24 @@ public sealed unsafe class Inkling2VulkanDoraTests : IDisposable
         Assert.True(vk.DoraEpilogueDispatches > 0);
     }
 
+    /// <summary>A PEFT rank_pattern / alpha_pattern adapter (a site with its own rank or scale) is refused by name: the Vulkan slab applies one adapter-wide rank and alpha / rank, so it must not run wrongly.</summary>
+    [SkippableFact]
+    public void PerSiteRankOrScale_IsRefusedByName()
+    {
+        var fx = Fx(nvfp4: false);
+        using var src = Inkling2LoraFixture.BuildAdapter("pat-src", Inkling2DoraLayerSiteTests.SitesOfGroup("q_proj"), Rank, Alpha);
+        foreach (var (siteRank, siteScale) in new[] { (Rank + 1, float.NaN), (0, 9f) })
+        {
+            var ad = new LoraAdapter("pat", Rank, Alpha, ["fixture"]);
+            foreach (var (layer, proj, _, w) in src.EnumerateWeights()!)
+                ad.AddLayerWeights(layer, proj, w with { SiteRank = siteRank, SiteScale = siteScale });
+            _owned.Add(ad);
+            var vk = Vk(fx, Opt(Inkling2ActFormat.F32));
+            var ex = Assert.Throws<LoraNotSupportedException>(() => vk.RequireAdapterAcceptable(ad));
+            Assert.Contains("rank_pattern", ex.Message, StringComparison.Ordinal);
+        }
+    }
+
     public static IEnumerable<object[]> MutantGroups()
     {
         foreach (var m in new[] { "DropG", "ShiftedG" })

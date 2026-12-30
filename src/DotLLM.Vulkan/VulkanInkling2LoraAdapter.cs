@@ -118,6 +118,10 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
                 long bElems = 0, aElems = 0;
                 foreach (var (proj, w) in list)
                 {
+                    // The slab layout, the kernels' rank and the alpha / rank fold are adapter-wide: a PEFT rank_pattern / alpha_pattern adapter (per-site rank or scale, #2172) would silently run at the wrong
+                    // rank or scale, so it is refused here by name rather than applied wrongly (g, by contrast, is formed per site on the host).
+                    if (adapter.RankFor(in w) != rank || MathF.Abs(adapter.ScaleFor(in w) - scale) > 1e-6f * MathF.Max(1f, MathF.Abs(scale)))
+                        throw new LoraNotSupportedException($"LoRA '{adapter.Name}': layer {l} '{proj}' has its own rank {adapter.RankFor(in w)} / scale {adapter.ScaleFor(in w)} (PEFT rank_pattern / alpha_pattern) against the adapter-wide rank {rank} / scale {scale}; the Vulkan Inkling 2 host applies one rank and one alpha / rank to every layer site, so this adapter is refused rather than run at the wrong rank or scale.");
                     foreach (var dt in new[] { w.WeightDType, w.ResolvedAWeightDType })
                         if (dt is not (LoraWeightDType.F32 or LoraWeightDType.F16 or LoraWeightDType.BF16 or LoraWeightDType.Q8_0))
                             throw new LoraNotSupportedException($"LoRA '{adapter.Name}': layer {l} '{proj}' has {dt} factors, which the Vulkan Inkling 2 uploader cannot read.");

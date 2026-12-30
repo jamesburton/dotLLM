@@ -15,6 +15,7 @@ namespace DotLLM.Tests.Unit.Vulkan;
 /// the router's own g is compared unpinned through the selections it produces. Mutants (g dropped, g read one row late) are run on the same pinned routes and must leave the CPU by more than the bound.
 /// HEAVY: hold the GPU lock, DOTLLM_GPU_TESTS=1, exact class filter.
 /// </summary>
+[Trait("Category", "GPU")]
 public sealed unsafe class Neutrino2VulkanDoraTests
 {
     private readonly ITestOutputHelper _out;

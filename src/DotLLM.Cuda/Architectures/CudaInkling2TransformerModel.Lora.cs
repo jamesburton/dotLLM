@@ -365,9 +365,14 @@ public sealed unsafe partial class CudaInkling2TransformerModel
         if (adapter.HasDora)
             foreach (var (layer, _, _, w) in adapter.EnumerateWeights()!)
                 if (w.HasMagnitude && !LoraModelSites.IsModelSiteEntry(layer)) { any = true; break; }
-        if (!any) { _doraKeyValidated = int.MinValue; return; }
-        DoraHost.EnsureLayerDora(adapter);
-        _doraKeyValidated = LoraAdapterMath.ScaleKey(adapter);
+        if (any)
+        {
+            DoraHost.EnsureLayerDora(adapter);
+            // The expert g scratch is sized at admission, before anything is enqueued: a refusal never lands mid-forward.
+            EnsureLoraScratch(ref _doraGUp, ref _doraGUpBytes, (long)_chunk * _topk * 2 * _ff * sizeof(ushort) + 4, "DoRA g table (gate-up)");
+            EnsureLoraScratch(ref _doraGDown, ref _doraGDownBytes, (long)_chunk * _topk * _H * sizeof(ushort) + 4, "DoRA g table (down)");
+        }
+        _doraKeyValidated = LoraAdapterMath.ScaleKey(adapter);   // validated once per (adapter, scale): also for a model-site-only DoRA adapter
     }
 
     private bool DoraOn => _lora is not null && Mutant != CudaInkling2Mutant.DoraDropG;
@@ -404,7 +409,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel
         long need = (long)rows * stride * sizeof(ushort) + 4;
         ref nint buf = ref (down ? ref _doraGDown : ref _doraGUp);
         ref long have = ref (down ? ref _doraGDownBytes : ref _doraGUpBytes);
-        EnsureLoraScratch(ref buf, ref have, Math.Max(need, (long)_chunk * _topk * stride * sizeof(ushort) + 4), "DoRA g table");
+        if (buf == 0 || have < need) throw new InvalidOperationException("the DoRA expert g scratch was not sized at admission");
         nint s = _stream.Handle;
         if (down) _k.DoraExpand(upTab, _sel, buf, rows, dim, stride, 0, DoraShift, s);
         else { _k.DoraExpand(gateTab, _sel, buf, rows, dim, stride, 0, DoraShift, s); _k.DoraExpand(upTab, _sel, buf, rows, dim, stride, dim, DoraShift, s); }

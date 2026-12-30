@@ -52,6 +52,15 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         }
     }
 
+    /// <summary>Allocates the per-(token, slot) expert g scratch (gate-up <c>[chunk * topk, 2 * ff]</c>, down <c>[chunk * topk, hidden]</c>, F16) once, at admission.</summary>
+    private void EnsureDoraScratch()
+    {
+        if (_doraGUp is not null) return;
+        _doraGUp = Own(_device.AllocateDeviceLocal(Math.Max(16, (long)_chunk * _topk * 2 * _ff * 2)));
+        _doraGDown = Own(_device.AllocateDeviceLocal(Math.Max(16, (long)_chunk * _topk * _H * 2)));
+        _deviceBytes += _doraGUp.Size + _doraGDown.Size;
+    }
+
     private static bool HasLayerSiteMagnitude(ILoraAdapter adapter)
     {
         if (!adapter.HasDora) return false;
@@ -62,9 +71,12 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
 
     private void PrepareLayerDora(ILoraAdapter adapter)
     {
-        if (!HasLayerSiteMagnitude(adapter)) { _doraKeyValidated = int.MinValue; return; }
-        DoraHost.EnsureLayerDora(adapter);
-        _doraKeyValidated = LoraAdapterMath.ScaleKey(adapter);
+        if (HasLayerSiteMagnitude(adapter))
+        {
+            DoraHost.EnsureLayerDora(adapter);
+            EnsureDoraScratch();   // sized at admission, before anything is enqueued: a refusal never lands mid-forward
+        }
+        _doraKeyValidated = LoraAdapterMath.ScaleKey(adapter);   // validated once per (adapter, scale): also for a model-site-only DoRA adapter
     }
 
     private nint DoraGOf(ILoraAdapter adapter, int layer, string proj) => DoraHost.DoraStore.Get(adapter, layer, proj);
@@ -99,13 +111,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         bool hg = DoraOn && gate?.G is not null, hu = DoraOn && up?.G is not null;
         if (!hg && !hu) return null;
         int stride = down ? dim : 2 * dim;
-        var scratch = down ? _doraGDown : _doraGUp;
-        if (scratch is null)
-        {
-            scratch = Own(_device.AllocateDeviceLocal(Math.Max(16, (long)_chunk * _topk * stride * 2)));
-            _deviceBytes += scratch.Size;
-            if (down) _doraGDown = scratch; else _doraGUp = scratch;
-        }
+        EnsureDoraScratch();
+        var scratch = (down ? _doraGDown : _doraGUp)!;
         var k = Kernel("doraex", "inkling2_dora_expand", 5, 7, false);
         void Half(VulkanInkling2LoraAdapter.LayerSlab? slab, bool has, int tabOff, int yOff)
         {
