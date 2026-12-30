@@ -3,4 +3,5 @@
 #extension GL_GOOGLE_include_directive : require
 #define RT_Q8G64 1
 #define ROUTE_DELTA 1
+#define ROUTE_G 1
 #include "olala_moe_route.glsl"

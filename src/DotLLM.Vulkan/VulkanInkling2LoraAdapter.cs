@@ -31,10 +31,19 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
         public required Dictionary<string, int> Dense { get; init; }
         /// <summary>Offset of every expert group's table in <see cref="Tab"/> (<c>gate_proj</c> / <c>up_proj</c> / <c>down_proj</c>).</summary>
         public required Dictionary<string, int> Groups { get; init; }
+        /// <summary>Layer-site DoRA (#2516): the F16 <c>g</c> tables of every unit that carries a magnitude, back to back (null: no unit of this layer is DoRA).</summary>
+        public VulkanDevice.Buffer? G { get; init; }
+        /// <summary>One word per unit: the element (half) offset of that unit's table in <see cref="G"/>, or <see cref="NoG"/> (null with <see cref="G"/>).</summary>
+        public VulkanDevice.Buffer? GUnits { get; init; }
+        /// <summary>Host copy of <see cref="GUnits"/> (null with <see cref="G"/>).</summary>
+        public uint[]? GOffsets { get; init; }
 
         /// <inheritdoc/>
-        public void Dispose() { B.Dispose(); A.Dispose(); Units.Dispose(); Tab.Dispose(); }
+        public void Dispose() { B.Dispose(); A.Dispose(); Units.Dispose(); Tab.Dispose(); G?.Dispose(); GUnits?.Dispose(); }
     }
+
+    /// <summary>The <see cref="LayerSlab.GOffsets"/> value of a unit without a magnitude.</summary>
+    public const uint NoG = 0xFFFFFFFFu;
 
     /// <summary>The source adapter.</summary>
     public ILoraAdapter Source { get; }
@@ -96,8 +105,7 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
     /// </summary>
     public static void Admit(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, int numLayers, ulong maxRange)
     {
-        LoraDora.RequireNoLayerSiteDora(adapter, "the Vulkan Inkling 2 LoRA uploader", VulkanModelSiteSupport.BothDora);   // model-site magnitudes are applied by the host (#2333)
-        int rank = adapter.Rank;
+        int rank = adapter.Rank;   // layer-site DoRA (#2516): the magnitudes become device g tables at upload; model-site magnitudes are applied by the host (#2333)
         float scale = adapter.Alpha / rank;
         var byLayer = ByLayer(adapter, numLayers);
         long usable = (long)Math.Min(maxRange, (ulong)long.MaxValue) - 4;
@@ -150,9 +158,9 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
     /// <param name="format">Factor storage.</param>
     /// <param name="numLayers">Physical layers of the model.</param>
     /// <param name="experts">Routed experts per layer.</param>
-    public static VulkanInkling2LoraAdapter Upload(VulkanDevice device, ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, int numLayers, int experts)
+    /// <param name="gOf">Layer-site DoRA (#2516): the F16 <c>g</c> (<c>outDim</c> halves, host memory) of (physical layer, projection) for every entry that carries a magnitude. Required when the adapter has one.</param>
+    public static VulkanInkling2LoraAdapter Upload(VulkanDevice device, ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, int numLayers, int experts, Func<int, string, nint>? gOf = null)
     {
-        LoraDora.RequireNoLayerSiteDora(adapter, "the Vulkan Inkling 2 LoRA uploader", VulkanModelSiteSupport.BothDora);
         Admit(adapter, format, numLayers, SlabRange(device));
         int rank = adapter.Rank;
         float scale = adapter.Alpha / rank;
@@ -164,9 +172,9 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
             for (int l = 0; l < numLayers; l++)
             {
                 if (byLayer[l] is not { } list) continue;
-                var slab = BuildLayer(device, list, rank, scale, format, experts);
+                var slab = BuildLayer(device, list, rank, scale, format, experts, l, gOf);
                 layers[l] = slab;
-                bytes += slab.B.Size + slab.A.Size + slab.Units.Size + slab.Tab.Size;
+                bytes += slab.B.Size + slab.A.Size + slab.Units.Size + slab.Tab.Size + (slab.G?.Size ?? 0) + (slab.GUnits?.Size ?? 0);
             }
         }
         catch { foreach (var s in layers) s?.Dispose(); throw; }
@@ -176,7 +184,7 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
     /// <summary>Elements per streamed chunk (a multiple of the Q8_0 block, 32): 1 Mi elements, 4 MiB of F32 scratch, at most 4 MiB of staging.</summary>
     private const int ChunkElems = 1 << 20;
 
-    private static LayerSlab BuildLayer(VulkanDevice device, List<(string Proj, LoraLayerWeights W)> list, int rank, float scale, VulkanLoraAdapter.FactorFormat format, int experts)
+    private static LayerSlab BuildLayer(VulkanDevice device, List<(string Proj, LoraLayerWeights W)> list, int rank, float scale, VulkanLoraAdapter.FactorFormat format, int experts, int layer, Func<int, string, nint>? gOf)
     {
         long bElems = 0, aElems = 0;
         foreach (var (_, w) in list) { bElems += (long)rank * w.InputDim; aElems += (long)w.OutputDim * rank; }
@@ -184,7 +192,7 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
         var dense = new Dictionary<string, int>();
         var groups = new Dictionary<string, int>();
         var tab = new List<int>();
-        VulkanDevice.Buffer? b = null, a = null, un = null, tb = null;
+        VulkanDevice.Buffer? b = null, a = null, un = null, tb = null, gb = null, gu = null;
         try
         {
             b = device.AllocateDeviceLocal(Math.Max(16, FactorBytes(bElems, format)));
@@ -214,9 +222,33 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
             }
             un = UploadWords(device, MemoryMarshal.AsBytes(units.AsSpan()));
             tb = UploadWords(device, MemoryMarshal.AsBytes(tab.Count == 0 ? new int[1] { -1 }.AsSpan() : CollectionsMarshal.AsSpan(tab)));
-            return new LayerSlab { B = b, A = a, Units = un, Tab = tb, Dense = dense, Groups = groups };
+            uint[]? goff = null;
+            if (list.Any(e => e.W.HasMagnitude))
+            {
+                // Layer-site DoRA (#2516): the g tables, F16, back to back; the host built them from the quantized weights read in place (no wider copy of any weight is kept).
+                if (gOf is null) throw new InvalidOperationException($"layer {layer}: the adapter carries DoRA magnitudes but no g provider was given to the uploader.");
+                goff = new uint[list.Count];
+                Array.Fill(goff, NoG);
+                long total = 0;
+                foreach (var (_, w) in list) if (w.HasMagnitude) total += w.OutputDim;
+                var gbytes = new byte[Math.Max(16, (total * 2 + 3) & ~3L)];
+                long at = 0;
+                for (int u = 0; u < list.Count; u++)
+                {
+                    var (proj, w) = list[u];
+                    if (!w.HasMagnitude) continue;
+                    nint g = gOf(layer, proj);
+                    if (g == 0) throw new InvalidOperationException($"layer {layer} '{proj}': the adapter carries a magnitude but the host built no g for it.");
+                    goff[u] = checked((uint)at);
+                    new ReadOnlySpan<byte>((void*)g, w.OutputDim * 2).CopyTo(gbytes.AsSpan((int)(at * 2)));
+                    at += w.OutputDim;
+                }
+                gb = UploadWords(device, gbytes);
+                gu = UploadWords(device, MemoryMarshal.AsBytes(goff.AsSpan()));
+            }
+            return new LayerSlab { B = b, A = a, Units = un, Tab = tb, Dense = dense, Groups = groups, G = gb, GUnits = gu, GOffsets = goff };
         }
-        catch { b?.Dispose(); a?.Dispose(); un?.Dispose(); tb?.Dispose(); throw; }
+        catch { b?.Dispose(); a?.Dispose(); un?.Dispose(); tb?.Dispose(); gb?.Dispose(); gu?.Dispose(); throw; }
     }
 
     /// <summary>Streams factor elements, converted to the storage format, into a device-local slab through one bounded staging buffer (no full-slab host copy).</summary>

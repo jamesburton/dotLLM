@@ -13,6 +13,7 @@ const uint NCOL = 1u;
 layout(constant_id = 0) const uint HASSCALE = 0u;
 #ifdef LORA_DELTA
 layout(constant_id = 1) const uint LORA_MUT = 0u;   // test-only placement mutant (0 = the real kernel)
+layout(constant_id = 2) const uint DORA = 0u;       // layer-site DoRA (#2516): gate / up are multiplied by the per-(pair, column) g of binding 6 after the delta joins
 #endif
 
 layout(set = 0, binding = 0, std430) readonly  buffer BufW     { uint weight[]; };
@@ -27,6 +28,8 @@ layout(set = 0, binding = 4, std430) readonly  buffer BufScale { float escale[];
 #ifdef LORA_DELTA
 // Runtime LoRA (#2143): the per-(token, slot) gate / up deltas [T * topk, 2 * ff] (gate columns first), computed by inkling2_lora_{b,a} from the routed expert's adapter factors.
 layout(set = 0, binding = 5, std430) readonly  buffer BufLoraDelta { ACT_T ldelta[]; };
+layout(set = 0, binding = 6, std430) readonly  buffer BufDoraG { uint gw[]; };   // [P, 2 * ff] F16, gate columns first (bound to a dummy unless DORA)
+float doraG(uint i) { vec2 h = unpackHalf2x16(gw[i >> 1u]); return ((i & 1u) == 0u) ? h.x : h.y; }
 #endif
 
 layout(push_constant) uniform PushConstants {
@@ -84,6 +87,7 @@ void main() {
         gate += actToF(ldelta[p * 2u * pc.ff + j]);
         up += actToF(ldelta[p * 2u * pc.ff + pc.ff + j]);
         }
+        if (DORA == 1u) { gate *= doraG(p * 2u * pc.ff + j); up *= doraG(p * 2u * pc.ff + pc.ff + j); }
 #endif
         float act = tanhF(gate * (1.0 / pc.beta)) * pc.beta;
         act *= sigmoidF(gate);

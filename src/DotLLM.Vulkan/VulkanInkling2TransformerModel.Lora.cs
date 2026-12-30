@@ -111,7 +111,6 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) LoraModelSites.Require(adapter, nameof(VulkanInkling2TransformerModel), _vocab, _H, VulkanModelSiteSupport.BothDora);   // #2333: first; DoRA on embed_tokens / lm_head applies (g on the host), any other magnitude is refused by name
-        LoraDora.RequireNoLayerSiteDora(adapter, nameof(VulkanInkling2TransformerModel), VulkanModelSiteSupport.BothDora);   // before the cache: layer-site DoRA is not additive
         VulkanLoraAdapter.FactorFormat format;
         try
         {
@@ -119,12 +118,13 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
             if (format != VulkanLoraAdapter.FactorFormat.F32 && LoraTmpBf16Override is null) s_tmpBf16Env ??= VulkanQwen3HybridDenseTransformerModel.ParseLoraTmpEnv(Environment.GetEnvironmentVariable("DOTLLM_LORA_TMP"));
         }
         catch (ArgumentException e) { throw new LoraNotSupportedException($"LoRA '{adapter.Name}': {e.Message}"); }
-        if (ReferenceEquals(adapter, _loraValidated) && format == _loraValidatedFormat) return;
-        Inkling2Lora.Validate(adapter, Config, nameof(VulkanInkling2TransformerModel), VulkanModelSiteSupport.BothDora);
+        if (ReferenceEquals(adapter, _loraValidated) && format == _loraValidatedFormat && (!adapter.HasDora || _doraKeyValidated == LoraAdapterMath.ScaleKey(adapter))) return;
+        Inkling2Lora.Validate(adapter, Config, nameof(VulkanInkling2TransformerModel), VulkanModelSiteSupport.BothDora, appliesDora: true);   // #2516: layer-site DoRA applies (g epilogues / MoE shader variants)
         foreach (var (layerIx, proj, _, _) in adapter.EnumerateWeights()!)
             if (!LoraModelSites.IsModelSiteEntry(layerIx) && !IsVulkanLoraSiteName(proj))   // #2215: an admitted site must be a declared site name (the uploader contract test relies on it)
                 throw new InvalidOperationException($"{nameof(VulkanInkling2TransformerModel)} admitted LoRA site '{proj}', which is missing from {nameof(VulkanLoraSiteNames)}.");
         VulkanInkling2LoraAdapter.Admit(adapter, format, _nPhys, VulkanInkling2LoraAdapter.SlabRange(_device));
+        PrepareLayerDora(adapter);   // g of every layer-site magnitude on the host, refusing by name what cannot be applied
         _loraValidated = adapter;
         _loraValidatedFormat = format;
     }
@@ -164,8 +164,9 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
             if (_loraCached is { } old) { _deviceBytes -= old.DeviceBytes; old.Dispose(); }
             _loraCached = null;
             foreach (var k in _kernels.Values)
-                if (k.Name.StartsWith("inkling2_lora_", StringComparison.Ordinal)) k.InvalidateDescriptorCache();   // a recycled buffer handle must not bind a stale set
-            _loraCached = VulkanInkling2LoraAdapter.Upload(_device, adapter, wanted, _nPhys, _experts);
+                if (k.Name.StartsWith("inkling2_lora_", StringComparison.Ordinal) || k.Name.StartsWith("inkling2_dora_", StringComparison.Ordinal) || k.Name.StartsWith("inkling2_moe_", StringComparison.Ordinal)
+                    || k.Name.StartsWith("n2_moe_", StringComparison.Ordinal) || k.Name.StartsWith("inkling2_route_", StringComparison.Ordinal)) k.InvalidateDescriptorCache();   // a recycled buffer handle must not bind a stale set
+            _loraCached = VulkanInkling2LoraAdapter.Upload(_device, adapter, wanted, _nPhys, _experts, adapter.HasDora ? (layer, proj) => DoraGOf(adapter, layer, proj) : null);
             _deviceBytes += _loraCached.DeviceBytes;
         }
         var vk = _loraCached!;
@@ -374,6 +375,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         var ka = Kernel("loraa" + TmpKey, "inkling2_lora_a" + TmpName, 6, 9);
         Run(ka, 1u << 5, [(uint)outDim, (uint)vk.Rank, (uint)rows, vk.FormatCode, mode, (uint)unit, 0u, (uint)outDim, 0u], (uint)((outDim + 63) / 64), (uint)rows, 1, _loraTmp!, _dummy, _dummy, slab.Units, slab.A, y);
         LoraDenseDispatches += 2;
+        if (mode == 0) DoraEpilogue(slab, unit, y, rows, outDim);
     }
 
     /// <summary>

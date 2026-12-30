@@ -23,7 +23,13 @@ layout(set = 0, binding = 4, std430) writeonly buffer BufSelW { ACT_T selw[]; };
 #ifdef ROUTE_DELTA
 // Runtime LoRA (#2143): the adapter's router-logit delta [T, E] (inkling2_lora_{b,a}), added to the F32 logits before the sigmoid, the selection bias and the top-k.
 layout(set = 0, binding = 5, std430) readonly  buffer BufRouteDelta { ACT_T rdelta[]; };
+#ifdef ROUTE_G
+// Layer-site DoRA on the Inkling 2 router (#2516): logit = g[e] (W x + delta), g F16 per expert in the layer's g slab (binding 6, element offset pc.gOff).
+layout(set = 0, binding = 6, std430) readonly  buffer BufRouteG { uint rgw[]; };
+#define RTADD(a, i) routeAddG((a), t, (i))
+#else
 #define RTADD(a, i) ((a) + actToF(rdelta[t * pc.E + (i)]))
+#endif
 #else
 #define RTADD(a, i) (a)
 #endif
@@ -73,7 +79,22 @@ layout(push_constant) uniform PushConstants {
     uint E;       // <= 1024
     uint topk;    // <= 16
     float scale;
+#ifdef ROUTE_G
+    uint gMode;   // 0 no DoRA, 1 g (W x + delta), 2 TEST-ONLY mutant: the next expert's g
+    uint gOff;    // element (half) offset of the router's g
+#endif
 } pc;
+#ifdef ROUTE_G
+float routeAddG(float a, uint t, uint i) {
+    float v = a + actToF(rdelta[t * pc.E + i]);
+    if (pc.gMode != 0u) {
+        uint ge = pc.gOff + (pc.gMode == 2u ? (i + 1u) % pc.E : i);
+        vec2 h = unpackHalf2x16(rgw[ge >> 1u]);
+        v *= ((ge & 1u) == 0u) ? h.x : h.y;
+    }
+    return v;
+}
+#endif
 #endif
 
 #ifdef RT_Q8G64

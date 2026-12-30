@@ -95,7 +95,7 @@ public sealed unsafe partial class Inkling2TransformerModel
          : m.Ptr == 0 ? null : new DoraBaseSite(m.Ptr, m.Qt, m.Out, m.In);
 
     /// <summary>Builds (once per adapter and effective scale) g of every layer-site magnitude, refusing by name what cannot be applied.</summary>
-    private void EnsureLayerDora(ILoraAdapter adapter)
+    internal void EnsureLayerDora(ILoraAdapter adapter)
     {
         Dora.Ensure(adapter, nameof(Inkling2TransformerModel), ResolveDoraBase, layerSitesOnly: true, allowPlainSites: true);
         _doraKeyValidated = LoraAdapterMath.ScaleKey(adapter);

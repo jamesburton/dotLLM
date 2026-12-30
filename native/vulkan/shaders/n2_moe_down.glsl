@@ -6,6 +6,7 @@
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #ifdef LORA_DELTA
 layout(constant_id = 1) const uint LORA_MUT = 0u;   // test-only: 0 real; 2 = the delta joins AFTER the routing weight
+layout(constant_id = 2) const uint DORA = 0u;       // layer-site DoRA (#2516): (base + delta) is multiplied by g of binding 9 before the routing weight
 #endif
 layout(set = 0, binding = 0, std430) readonly  buffer BufR   { uint reg[]; };
 #ifdef ACT_F32
@@ -23,6 +24,8 @@ layout(set = 0, binding = 6, std430) readonly  buffer BufLut { uint lut[]; };
 layout(set = 0, binding = 7, std430) readonly  buffer BufTab { uint tab[]; };
 #ifdef LORA_DELTA
 layout(set = 0, binding = 8, std430) readonly  buffer BufLoraDelta { ACT_T ldelta[]; };   // [T * topk, N]
+layout(set = 0, binding = 9, std430) readonly  buffer BufDoraG { uint gw[]; };            // [T * topk, N] F16 (bound to a dummy unless DORA)
+float doraG(uint i) { vec2 h = unpackHalf2x16(gw[i >> 1u]); return ((i & 1u) == 0u) ? h.x : h.y; }
 #endif
 layout(push_constant) uniform PushConstants {
     uint N;
@@ -43,6 +46,7 @@ void main() {
         float d = n2TrellisRowDot(e, m, pc.N, pc.K, p * pc.K, lane, pc.cbNorm);
 #ifdef LORA_DELTA
         if (LORA_MUT == 0u) d += actToF(ldelta[p * pc.N + m]);   // before the routing weight
+        if (DORA == 1u) d *= doraG(p * pc.N + m);
 #endif
         total = fma(actToF(selw[p]), d, total);
 #ifdef LORA_DELTA
