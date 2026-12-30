@@ -20,7 +20,12 @@ layout(constant_id = 2) const uint RW_MUT = 0u;
 #endif
 layout(local_size_x = RWG, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef RT_Q8G64
+// Neutrino-2 router (#2509): the server q8_g64 blob read in place, [E, H] uint8 codes (w = (q - 128) * scale) then one f16 scale per 64 codes. H % 64 == 0.
+layout(set = 0, binding = 0, std430) readonly  buffer BufRw   { uint rwq[]; };
+#else
 layout(set = 0, binding = 0, std430) readonly  buffer BufRw   { vec4 rw4[]; };     // [E, H] F32 (read as vec4)
+#endif
 layout(set = 0, binding = 1, std430) readonly  buffer BufX    { ACT_T xin[]; };     // [T, H]
 layout(set = 0, binding = 2, std430) readonly  buffer BufBias { float ebias[]; };   // [E]
 layout(set = 0, binding = 3, std430) writeonly buffer BufSel  { uint sel[]; };      // [T, topk]
@@ -81,6 +86,19 @@ layout(push_constant) uniform PushConstants {
 } pc;
 #endif
 
+#ifdef RT_Q8G64
+vec4 rwVec(uint e, uint k) {   // router row e, elements 4k .. 4k+3
+    uint idx = e * pc.H + 4u * k;
+    uint q = rwq[idx >> 2u];
+    uint sidx = idx >> 6u;
+    float sc = unpackHalf2x16(rwq[((pc.E * pc.H) >> 2u) + (sidx >> 1u)] >> (16u * (sidx & 1u))).x;
+    return vec4(float(int(q & 0xFFu) - 128), float(int((q >> 8u) & 0xFFu) - 128), float(int((q >> 16u) & 0xFFu) - 128), float(int(q >> 24u) - 128)) * sc;
+}
+#define RWV(r, e, k) rwVec((e), (k))
+#else
+#define RWV(r, e, k) rw4[(r) + (k)]
+#endif
+
 #ifdef NC_SUM_FLOOR
 // FLOOR_MUT (TEST-ONLY mutant, #2493): 1 divides by the raw sum (the floor removed). 0 in production.
 layout(constant_id = 1) const uint FLOOR_MUT = 0u;
@@ -106,7 +124,8 @@ void main() {
     // Scores: each subgroup scores four experts at a time (four independent row streams in flight), coalesced vec4 over k.
     uint sgSize = gl_SubgroupSize, nsg = gl_NumSubgroups, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
     for (uint e0 = sg * 4u; e0 < pc.E; e0 += nsg * 4u) {
-        uint r0 = min(e0, pc.E - 1u) * H4, r1 = min(e0 + 1u, pc.E - 1u) * H4, r2 = min(e0 + 2u, pc.E - 1u) * H4, r3 = min(e0 + 3u, pc.E - 1u) * H4;
+        uint x0 = min(e0, pc.E - 1u), x1 = min(e0 + 1u, pc.E - 1u), x2 = min(e0 + 2u, pc.E - 1u), x3 = min(e0 + 3u, pc.E - 1u);
+        uint r0 = x0 * H4, r1 = x1 * H4, r2 = x2 * H4, r3 = x3 * H4;
         float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
 #ifdef NC_ROUTE_WIDE
         // #2517: four k-steps' loads are issued before their FMAs (16 independent vec4 loads in flight per lane instead of 4), so the row scan is no longer a chain of
@@ -115,7 +134,7 @@ void main() {
             vec4 v0[4], v1[4], v2[4], v3[4];
             [[unroll]] for (uint j = 0u; j < 4u; ++j) {
                 uint k = kb + j * sgSize;
-                if (k < H4) { v0[j] = rw4[r0 + k]; v1[j] = rw4[r1 + k]; v2[j] = rw4[r2 + k]; v3[j] = rw4[r3 + k]; }
+                if (k < H4) { v0[j] = RWV(r0, x0, k); v1[j] = RWV(r1, x1, k); v2[j] = RWV(r2, x2, k); v3[j] = RWV(r3, x3, k); }
             }
             [[unroll]] for (uint j = 0u; j < 4u; ++j) {
                 uint k = kb + j * sgSize;
@@ -132,7 +151,7 @@ void main() {
 #else
         for (uint k = lane; k < H4; k += sgSize) {
             vec4 x = sx4[k];
-            vec4 w0 = rw4[r0 + k], w1 = rw4[r1 + k], w2 = rw4[r2 + k], w3 = rw4[r3 + k];
+            vec4 w0 = RWV(r0, x0, k), w1 = RWV(r1, x1, k), w2 = RWV(r2, x2, k), w3 = RWV(r3, x3, k);
             a0 = fma(w0.x, x.x, a0); a0 = fma(w0.y, x.y, a0); a0 = fma(w0.z, x.z, a0); a0 = fma(w0.w, x.w, a0);
             a1 = fma(w1.x, x.x, a1); a1 = fma(w1.y, x.y, a1); a1 = fma(w1.z, x.z, a1); a1 = fma(w1.w, x.w, a1);
             a2 = fma(w2.x, x.x, a2); a2 = fma(w2.y, x.y, a2); a2 = fma(w2.z, x.z, a2); a2 = fma(w2.w, x.w, a2);
