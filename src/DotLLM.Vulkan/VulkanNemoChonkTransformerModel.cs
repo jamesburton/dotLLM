@@ -541,6 +541,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     /// decode command buffer (no extra submit or fence), reported at process exit. Off = one bool test per mark.
     /// </summary>
     /// <summary>Layers recorded before the decode forward's first fence-free submit (#2517); 0 disables. <c>DOTLLM_NEMOCHONK_VK_DECODE_SPLIT_LAYERS</c>, default 1.</summary>
+    // DOTLLM_NEMOCHONK_VK_DECODE_SPLIT_LAYERS: layers the nemochonk Vulkan host records before the decode forward's first fence-free submit, so the GPU starts while the host records the rest (default 1; 0 disables it).
     internal static int DecodeSplitLayers { get; set; } =
         int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_DECODE_SPLIT_LAYERS"), out int dsl) && dsl >= 0 ? dsl : 1;
 
@@ -548,6 +549,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     private const int DecodeSplitMaxRows = 8;
 
     /// <summary>The one-lane-per-block MXFP4 routed-expert GEMVs of the F16 arm (#2517); <c>DOTLLM_NEMOCHONK_VK_MX_DEC=0</c> restores the olala bodies (A/B and mutant controls).</summary>
+    // DOTLLM_NEMOCHONK_VK_MX_DEC: 0 sends the nemochonk Vulkan routed-expert MXFP4 GEMVs (F16 arm) back through the olala one-workgroup-per-row bodies instead of the one-lane-per-block decode kernels (default on).
     private static readonly bool s_mxDecode = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_MX_DEC") != "0";
 
     /// <summary>Per-instance switch of the one-lane-per-block routed-expert GEMVs (default from <c>DOTLLM_NEMOCHONK_VK_MX_DEC</c>); a test seam for the A/B against the olala bodies.</summary>
@@ -557,6 +559,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     internal long MxDecDispatches { get; private set; }
     private const int MxUpRowsPerGroup = 8, MxDownRowsPerGroup = 1;
 
+    // DOTLLM_NEMOCHONK_VK_STAGE_PROFILE: 1 prints a per-stage GPU-timestamp table of the nemochonk Vulkan decode forward (single-token chunks) to stderr at process exit; diagnostic, off by default.
     private static readonly bool s_stageProfile = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_STAGE_PROFILE") == "1";
     private VulkanStageTimestamps? _ts;
     private bool _spOn, _spHooked;
