@@ -75,6 +75,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IContextGate
     /// <inheritdoc/>
     public void DeferAutoAttach(string path)
     {
+        RequireNoNeutrino2("The DSpark drafter");
         _ = DSparkMinContext;   // a malformed DOTLLM_DSPARK_MIN_CONTEXT fails here (the resolver's caller logs it and serves plain), never later inside every request
         lock (_attachLock) _deferredPath = path;
     }
@@ -309,6 +310,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IContextGate
 
     private void AttachCore(string path)
     {
+        RequireNoNeutrino2("The DSpark drafter");
         if (_dsd is not null) throw new InvalidOperationException("A DSpark drafter is already attached.");
         if (_opt.ActivationF32) throw new NotSupportedException("The DSpark drafter runs on BF16 or F16 activations (its own shaders have a twin per format); the F32-activation measurement arm is not supported.");
         var file = GgufFile.Open(path);

@@ -414,6 +414,13 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
             _output.Buf, _hdRot, _n0, logits, n2.InvPerm!, n2.Tab, n2.VocabLut, n2.HeadT0!);
     }
 
+    /// <summary>The drafter shares the host's embedding table and LM head as Q8_0 matrices; the Neutrino-2 tiered vocabulary has neither, so DSpark is refused (follow-up).</summary>
+    private void RequireNoNeutrino2(string what)
+    {
+        if (_n2m is { HasVocab: true })
+            throw new NotSupportedException($"{what} reads the host's Q8_0 embedding / LM-head matrices; the Neutrino-2 tiered vocabulary is not supported by it yet (#2509 follow-up).");
+    }
+
     private void DisposeN2()
     {
         if (_n2m is null) return;

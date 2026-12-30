@@ -163,6 +163,121 @@ public sealed class Neutrino2VulkanTests
         Assert.False(t0AtT0);
     }
 
+    /// <summary>Same-session ABBA decode / prefill bench of the Neutrino-2 model against the NVFP4 GGUF reference (report only; <c>DOTLLM_N2_BENCH=1</c>).</summary>
+    [SkippableFact]
+    public void Bench_Pp512Tg128_AgainstNvfp4Reference()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_N2_BENCH") == "1", "set DOTLLM_N2_BENCH=1 (report-only bench)");
+        string[] order = ["nvfp4", "n2", "n2", "nvfp4"];
+        foreach (var arm in order)
+        {
+            using var m = LoadVk(arm == "n2" ? Neutrino2Groups.All : Neutrino2Groups.None);
+            var model = m.Model;
+            int[] ids = Enumerable.Range(0, 512).Select(i => 100 + (i * 37) % 5000).ToArray();
+            double Pp()
+            {
+                model.ResetSequenceState();
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                using var t = model.Forward(ids, Enumerable.Range(0, 512).ToArray(), -1, null, true);
+                return 512 / sw.Elapsed.TotalSeconds;
+            }
+            double Tg()
+            {
+                model.ResetSequenceState();
+                using (model.Forward(ids.AsSpan(0, 64), Enumerable.Range(0, 64).ToArray(), -1, null, true)) { }
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                for (int i = 0; i < 128; i++) { using var t = model.Forward(new[] { 1234 + i }, new[] { 64 + i }, -1, null, true); }
+                return 128 / sw.Elapsed.TotalSeconds;
+            }
+            Pp(); Tg();   // warm-up
+            var pp = new[] { Pp(), Pp(), Pp() }; var tg = new[] { Tg(), Tg(), Tg() };
+            _out.WriteLine($"{arm}: pp512 {string.Join(" / ", pp.Select(x => x.ToString("F1")))} tok/s, tg128 {string.Join(" / ", tg.Select(x => x.ToString("F1")))} tok/s; {m.Model.WeightLoadReport}");
+        }
+    }
+
+    private static unsafe DotLLM.Core.Lora.LoraAdapter BuildRealSizedAdapter(int vocab, int hidden, int experts, int ff)
+    {
+        const int rank = 4;
+        var ad = new DotLLM.Core.Lora.LoraAdapter("n2-sites", rank, 16f, ["fixture"]);
+        var rng = new Random(5);
+        void Add(int layer, string site, int inDim, int outDim, float amp)
+        {
+            nint b = DotLLM.Core.Lora.LoraAdapter.AllocAligned((long)rank * inDim), a = DotLLM.Core.Lora.LoraAdapter.AllocAligned((long)outDim * rank);
+            for (long i = 0; i < (long)rank * inDim; i++) ((float*)b)[i] = ((float)rng.NextDouble() * 2f - 1f) * amp;
+            for (long i = 0; i < (long)outDim * rank; i++) ((float*)a)[i] = ((float)rng.NextDouble() * 2f - 1f) * amp;
+            ad.AddLayerWeights(layer, site, new DotLLM.Core.Lora.LoraLayerWeights(a, b, inDim, outDim));
+        }
+        foreach (int l in new[] { 6, 11 })
+        {
+            Add(l, "q_proj", hidden, 3072, 0.05f);
+            Add(l, "o_proj", 3072, hidden, 0.05f);
+            Add(l, "mlp.gate", hidden, experts, 0.3f);
+        }
+        for (int e = 0; e < experts; e++)
+        {
+            Add(6, $"mlp.experts.{e}.gate_proj", hidden, ff, 0.1f);
+            Add(6, $"mlp.experts.{e}.up_proj", hidden, ff, 0.1f);
+            Add(6, $"mlp.experts.{e}.down_proj", ff, hidden, 0.1f);
+        }
+        Add(DotLLM.Core.Lora.LoraAdapter.ModelLayerIndex, DotLLM.Core.Lora.LoraAdapter.EmbedTokensSite, vocab, hidden, 0.2f);
+        Add(DotLLM.Core.Lora.LoraAdapter.ModelLayerIndex, DotLLM.Core.Lora.LoraAdapter.LmHeadSite, hidden, vocab, 0.05f);
+        return ad;
+    }
+
+    /// <summary>
+    /// Runtime LoRA on the Neutrino-2 Vulkan path (#2509): an adapter over attention projections, the router, every routed expert of one layer (the trellis expert kernels with their delta input),
+    /// the embedding and the LM head (tiered vocabulary) must match the CPU Neutrino-2 reference under the same adapter. The mutant arms swap in a plausible wrong placement and must be caught
+    /// (the bound is the same), which proves the comparison can fail: <c>DeltaBeforeExpertScale</c> doubles the expert deltas in the N2 shaders, <c>SwapGateUp</c> swaps the halves,
+    /// <c>EmbeddingDoubled</c> doubles the embedding delta, <c>HeadDoubled</c> the head delta.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("None")]
+    [InlineData("DeltaBeforeExpertScale")]
+    [InlineData("SwapGateUp")]
+    [InlineData("EmbeddingDoubled")]
+    [InlineData("HeadDoubled")]
+    [InlineData("DownDeltaAfterRoutingWeight")]
+    public unsafe void Lora_AllSiteKinds_MatchCpuReference_AndMutantsAreCaught(string mutant)
+    {
+        string passage = Path.Combine(Neutrino2Oracle.Dir, "fermion-greedy.json");
+        Skip.IfNot(File.Exists(passage), "oracle ids missing");
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(passage));
+        var first = doc.RootElement.EnumerateObject().First().Value;
+        int[] ids = first.GetProperty("prompt_ids").EnumerateArray().Concat(first.GetProperty("gen_ids").EnumerateArray()).Select(e => e.GetInt32()).Take(24).ToArray();
+        int[] pos = Enumerable.Range(0, ids.Length).ToArray();
+        float[] cpuBase, cpuAd; int V;
+        using var adapter = BuildRealSizedAdapter(200058, 2304, 128, 1152);
+        using (var cpu = Neutrino2Oracle.Load(Neutrino2Groups.All))
+        {
+            V = cpu.Vocab;
+            using (var st = cpu.Model.CreateState()) { using var r = cpu.Model.ForwardWithState(ids, pos, -1, st, false, null); cpuBase = Rows(r, ids.Length, V); }
+            using (var st = cpu.Model.CreateState()) { using var r = cpu.Model.ForwardWithState(ids, pos, -1, st, false, adapter); cpuAd = Rows(r, ids.Length, V); }
+        }
+        using var vk = LoadVk(Neutrino2Groups.All, f32Act: true);
+        float[] Run(DotLLM.Core.Lora.ILoraAdapter? a)
+        {
+            vk.Model.ResetSequenceState();
+            using var r = ((DotLLM.Core.Models.IModel)vk.Model).Forward(ids, pos, -1, null, a);
+            return Rows(r, ids.Length, V);
+        }
+        var vkBase = Run(null);
+        if (mutant is "DeltaBeforeExpertScale" or "SwapGateUp" or "DownDeltaAfterRoutingWeight") vk.Model.LoraMut = Enum.Parse<VulkanInkling2TransformerModel.LoraMutantVk>(mutant);
+        if (mutant is "EmbeddingDoubled" or "HeadDoubled") vk.Model.ModelSiteMutant = Enum.Parse<ModelSiteLoraMutant>(mutant);
+        var vkAd = Run(adapter);
+        double effect = 0, errOk = 0, err = 0;
+        for (int i = 0; i < cpuAd.Length; i++)
+        {
+            effect = Math.Max(effect, Math.Abs(cpuAd[i] - cpuBase[i]));
+            err = Math.Max(err, Math.Abs(cpuAd[i] - vkAd[i]));
+            errOk = Math.Max(errOk, Math.Abs(vkBase[i] - cpuBase[i]));
+        }
+        double bound = 3 * errOk + 0.02 * effect;   // the base-model CPU/Vulkan noise floor (3x) plus 2% of the adapter's own effect
+        _out.WriteLine($"{mutant}: adapter effect {effect:G4}, Vulkan vs CPU under the adapter {err:G4}, base floor {errOk:G4}, bound {bound:G4}");
+        Assert.True(effect > 10 * errOk && effect > 0.5, $"the adapter barely moves the logits ({effect:G4} vs floor {errOk:G4}): parity would be vacuous");
+        if (mutant == "None") Assert.True(err <= bound, $"LoRA on Neutrino-2 Vulkan differs from the CPU reference by {err:G4} (bound {bound:G4})");
+        else Assert.True(err > bound, $"mutant {mutant} was NOT caught: error {err:G4} within bound {bound:G4}");
+    }
+
     [SkippableTheory]
     [InlineData("fermion-passage-c256.kld")]
     [InlineData("fermion-heldout-wiki-c256.kld")]
