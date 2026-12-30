@@ -471,6 +471,18 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     /// </summary>
     private static VulkanInkling2TransformerModel BuildCore(VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir, Inkling2VulkanOptions opt, N2Source? n2)
     {
+        // Every device buffer made on the way (uploads, imports) is recorded here: when the build throws, the model that would own them never exists, so they are released here.
+        var made = new List<VulkanDevice.Buffer>();
+        try { return BuildCoreInner(device, gguf, config, spvDir, opt, n2, made); }
+        catch
+        {
+            foreach (var b in made) { try { b.Dispose(); } catch (Exception) { /* releasing on the failure path: keep the original exception */ } }
+            throw;
+        }
+    }
+
+    private static VulkanInkling2TransformerModel BuildCoreInner(VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir, Inkling2VulkanOptions opt, N2Source? n2, List<VulkanDevice.Buffer> made)
+    {
         ArgumentNullException.ThrowIfNull(device); ArgumentNullException.ThrowIfNull(gguf); ArgumentNullException.ThrowIfNull(config); ArgumentNullException.ThrowIfNull(opt);
         if (config.Architecture != Architecture.Inkling2 || config.Inkling2 is not { } c)
             throw new ArgumentException("VulkanInkling2TransformerModel requires an Architecture.Inkling2 configuration.", nameof(config));
@@ -509,7 +521,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             long outDim = d.Shape.Rank > 1 ? d.Shape[1] : 1;
             if (d.Shape.Rank > 2) outDim *= d.Shape[2];   // expert banks: the rows of all experts back to back
             var buf = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, gguf.TensorDataPointer(d), qt, (int)outDim, inDim, out long up);
-            bytes += up;
+            bytes += up; made.Add(buf);
             return new Mat { Buf = buf, Qt = qt, In = inDim, Out = (int)(d.Shape.Rank > 1 ? d.Shape[1] : 1) };
         }
         // An F32 tensor (norm gain, query, clip, conv taps, router, expert scale): uploaded verbatim from the mapped file, never narrowed or widened.
@@ -519,7 +531,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             if (d.QuantizationType != QuantizationType.F32) throw new InvalidDataException($"inkling2 tensor {name} is {d.QuantizationType}; the contract keeps it F32.");
             long n = 1; for (int i = 0; i < d.Shape.Rank; i++) n *= d.Shape[i];
             var buf = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, gguf.TensorDataPointer(d), QuantizationType.F32, 1, checked((int)n), out long up);
-            bytes += up;
+            bytes += up; made.Add(buf);
             return buf;
         }
         // A loop-controller matrix: F32 in the GGUF, BF16 on the device (user ruling 2026-11-26), converted once through a transient native buffer.
@@ -536,7 +548,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             {
                 var u = new Span<ushort>((void*)tmp, checked((int)count));
                 for (int i = 0; i < src.Length; i++) u[i] = Inkling2ConvState.ToBf16(src[i]);
-                var buf = device.AllocateDeviceLocal(nb);
+                var buf = device.AllocateDeviceLocal(nb); made.Add(buf);
                 staging.UploadBytes(tmp, nb, buf);
                 bytes += nb; controllerBytes += nb;
                 return new Mat { Buf = buf, Qt = QuantizationType.BF16, In = inDim, Out = outDim };
@@ -548,7 +560,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         N2Builder? nb = null;
         if (n2 is not null)
         {
-            nb = new N2Builder(device, staging, n2, config, c);
+            nb = new N2Builder(device, staging, n2, config, c, made);
             n2m = nb.Model;
         }
         bool nVocab = nb is not null && n2!.Groups.HasFlag(Neutrino2Groups.Vocab);

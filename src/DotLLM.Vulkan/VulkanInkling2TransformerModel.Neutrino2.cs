@@ -76,6 +76,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         public uint N1, N2, N3, Vb;
     }
 
+    private const int N2R51Max = 3072;   // = N2_R51_MAX in n2_common.glsl
+
     private sealed class N2Builder
     {
         private readonly VulkanDevice _device;
@@ -86,9 +88,13 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         private readonly Dictionary<string, N2Rot> _rots = new();
         public long Bytes { get; private set; }
         public N2Model Model { get; }
+        /// <summary>Every device buffer this builder made, so a failed build can release them (the model that would own them never exists).</summary>
+        public List<VulkanDevice.Buffer> All { get; }
+        private VulkanDevice.Buffer Track(VulkanDevice.Buffer b) { All.Add(b); return b; }
 
-        public N2Builder(VulkanDevice device, VulkanStagingBuffer staging, N2Source src, ModelConfig cfg, Inkling2Config c)
+        public N2Builder(VulkanDevice device, VulkanStagingBuffer staging, N2Source src, ModelConfig cfg, Inkling2Config c, List<VulkanDevice.Buffer> made)
         {
+            All = made;
             _device = device; _staging = staging; _src = src; _cfg = cfg; _c = c;
             var expLut = MemoryMarshal.Cast<byte, sbyte>(src.Srv.Bytes(src.Srv["lut/exp_lut_i8"]));
             var vocabLut = MemoryMarshal.Cast<byte, sbyte>(src.Mac.Bytes(src.Mac["vocab_lut_i8"]));
@@ -107,7 +113,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
 
         private VulkanDevice.Buffer Small(ReadOnlySpan<byte> data)
         {
-            var buf = _device.AllocateDeviceLocal(Math.Max(16, data.Length));
+            var buf = Track(_device.AllocateDeviceLocal(Math.Max(16, data.Length)));
             fixed (byte* p = data) _staging.UploadBytes((nint)p, data.Length, buf);
             Bytes += data.Length;
             return buf;
@@ -116,17 +122,25 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         /// <summary>A range of a mapped container on the device: DirectStorage / zero-copy import when the range is big enough, else a (small) staged copy.</summary>
         private VulkanDevice.Buffer Range(nint ptr, long bytes)
         {
-            if (VulkanWeightImportPolicy.TryImport(_device, ptr, bytes, out var imp)) { Bytes += bytes; return imp!; }
-            var buf = _device.AllocateDeviceLocal(Math.Max(16, bytes));
+            if (VulkanWeightImportPolicy.TryImport(_device, ptr, bytes, out var imp)) { Bytes += bytes; return Track(imp!); }
+            var buf = Track(_device.AllocateDeviceLocal(Math.Max(16, bytes)));
             _staging.UploadBytes(ptr, bytes, buf);
             VulkanWeightImportPolicy.NoteStaged(ptr, bytes);
             Bytes += bytes;
             return buf;
         }
 
-        private VulkanDevice.Buffer Entry(Neutrino2Weights w, string key, long expectBytes = -1)
+        /// <summary>The kernels read these payloads as <c>uint[]</c> words: a payload that does not start on a 4-byte boundary would be read shifted, silently.</summary>
+        private static void RequireWord(Neutrino2Weights w, Neutrino2Entry e, string what)
+        {
+            if ((e.Offset & 3) != 0 || ((nint)w.Pointer(e) & 3) != 0)
+                throw new InvalidDataException($"Neutrino-2 {what} '{e.Key}' is not 4-byte aligned (offset {e.Offset}); the kernel reads it as 32-bit words.");
+        }
+
+        private VulkanDevice.Buffer Entry(Neutrino2Weights w, string key, long expectBytes = -1, bool word = false)
         {
             var e = w[key];
+            if (word) RequireWord(w, e, "payload");
             if (expectBytes >= 0 && e.Bytes != expectBytes) throw new InvalidDataException($"Neutrino-2 entry '{key}' is {e.Bytes} B, expected {expectBytes}.");
             return Range((nint)w.Pointer(e), e.Bytes);
         }
@@ -147,7 +161,10 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
             if (_rots.TryGetValue(sgName, out var r)) return r;
             var sg = _src.Mac[sgName]; var q = _src.Mac[qName];
             int k = (int)Math.Round(Math.Sqrt(q.Bytes / 4.0));
-            r = new N2Rot { Sg = Range((nint)_src.Mac.Pointer(sg), sg.Bytes), Q = Range((nint)_src.Mac.Pointer(q), q.Bytes), N = checked((int)(sg.Bytes / 4)), K = k };
+            int n = checked((int)(sg.Bytes / 4));
+            // n2_codec.glsl: `shared float r51s[N2_R51_MAX]` and `float tmp[12]` (n / 256 <= 12) bound the rotated row; N2_R51_MAX is 3072 (n2_common.glsl).
+            if (n > N2R51Max || (n + 255) / 256 > 12) throw new InvalidDataException($"Neutrino-2 rotation '{sgName}' is {n} wide; the r51 kernels handle at most {N2R51Max} (shared array and the 12-slot register tile).");
+            r = new N2Rot { Sg = Range((nint)_src.Mac.Pointer(sg), sg.Bytes), Q = Range((nint)_src.Mac.Pointer(q), q.Bytes), N = n, K = k };
             Model.Extra.Add(r.Sg); Model.Extra.Add(r.Q);
             _rots[sgName] = r;
             return r;
@@ -163,13 +180,14 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
             if (bits != 4 && bits != 5) throw new NotSupportedException($"{g}: {bits}-bit nf attention is not supported (4 and 5 are).");
             if (gsize != (bits == 4 ? 128 : 64)) throw new InvalidDataException($"{g}: group size {gsize} for {bits}-bit.");
             long cells = (long)outDim * inDim;
-            var pay = Entry(srv, g + "/q", cells * bits / 8);
-            var sc = Entry(srv, g + "/sc", cells / gsize * 2);
+            var pay = Entry(srv, g + "/q", cells * bits / 8, word: true);
+            var sc = Entry(srv, g + "/sc", cells / gsize * 2, word: true);
             int rank = 0; VulkanDevice.Buffer? ea = null; Mat? eb = null;
             if (srv.TryGet(g + "/eora_A", out var a) && srv.TryGet(g + "/eora_B", out var b))
             {
                 rank = Neutrino2Validate.EoraRank(g, a.Bytes, b.Bytes, outDim, inDim);
                 if (rank != 32) throw new NotSupportedException($"{g}: EoRA rank {rank} (the kernel is specialised for 32).");
+                RequireWord(srv, a, "EoRA A");
                 ea = Range((nint)srv.Pointer(a), a.Bytes);
                 eb = new Mat { Buf = Range((nint)srv.Pointer(b), b.Bytes), Qt = QuantizationType.F16, In = inDim, Out = rank };
             }
@@ -205,7 +223,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         {
             var e = _src.Srv[SrvKey(macStyleName)];
             long cells = (long)_cfg.HiddenSize * _c.ExpertCount;
-            return Entry(_src.Srv, e.Key, cells + cells / 64 * 2);
+            return Entry(_src.Srv, e.Key, cells + cells / 64 * 2, word: true);
         }
 
         public ReadOnlySpan<float> MacF32Span(string name)
@@ -227,7 +245,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         public VulkanDevice.Buffer Owned(float[] data)
         {
             Bytes += (long)data.Length * 4;
-            return VulkanQwen3MoeHybridWeights.UploadFloatArray(_device, _staging, data);
+            return Track(VulkanQwen3MoeHybridWeights.UploadFloatArray(_device, _staging, data));
         }
 
         /// <summary>The loop message query of core layer <paramref name="li"/> (<c>[4][H]</c>), narrowed once to BF16 like the GGUF's controller matrices.</summary>
@@ -247,7 +265,10 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
             var (gu, guEt) = Bank(srv, il, "gu", 2 * _c.ExpertFfLength, _cfg.HiddenSize);
             var (dn, dnEt) = Bank(srv, il, "dn", _cfg.HiddenSize, _c.ExpertFfLength);
             Model.Extra.Add(gu); Model.Extra.Add(dn); Model.Extra.Add(guEt); Model.Extra.Add(dnEt);
-            return new N2Experts { GuReg = gu, DnReg = dn, GuEt = guEt, DnEt = dnEt, Gu = Rot($"L{il:00}", "gu"), Dn = Rot($"L{il:00}", "dn") };
+            var guRot = Rot($"L{il:00}", "gu"); var dnRot = Rot($"L{il:00}", "dn");
+            if (guRot.N != _cfg.HiddenSize) throw new InvalidDataException($"L{il:00}: gate/up rotation width {guRot.N} != hidden {_cfg.HiddenSize}.");
+            if (dnRot.N != _c.ExpertFfLength) throw new InvalidDataException($"L{il:00}: down rotation width {dnRot.N} != expert ff {_c.ExpertFfLength}.");
+            return new N2Experts { GuReg = gu, DnReg = dn, GuEt = guEt, DnEt = dnEt, Gu = guRot, Dn = dnRot };
         }
 
         private (VulkanDevice.Buffer Reg, VulkanDevice.Buffer Et) Bank(Neutrino2Weights srv, int il, string kind, int rows, int cols)
@@ -260,6 +281,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
             var payload = new Dictionary<int, Neutrino2Entry>();
             for (int r = 4; r <= 8; r++)
                 if (srv.TryGet(g + $"p_r{r}", out var pe) && pe.Bytes > 0) { entries.Add(pe); payload[r] = pe; }
+            RequireWord(srv, alpha, "alpha");
             var reg = RangeOf(srv, entries, out long start);
             if (alpha.Offset != start) throw new InvalidDataException($"{g}alpha does not start the bank range.");
             int bpr = cols / 576;
@@ -295,6 +317,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
                  t3 = t2s + (long)n2 * (c / 128) * 2, t3al = t3 + (long)n3 * (c / 576) * 144, t0 = t3al + (long)n3 * 2;
             var hb = srv["head/vocab_v51"];
             if (t0 + (long)(nv - vb) * c * 2 != hb.Bytes) throw new InvalidDataException($"head blob layout {t0 + (long)(nv - vb) * c * 2} != {hb.Bytes}");
+            RequireWord(srv, hb, "head blob");
+            if ((t1q & 3) != 0) throw new InvalidDataException($"head tier-1 payload offset {t1q} is not 4-byte aligned (the kernel reads it as words).");
             m.HeadReg = Range((nint)srv.Pointer(hb), hb.Bytes);
             m.HeadOff = [(uint)t1q, (uint)t1s, (uint)t2q, (uint)t2s, (uint)t3, (uint)t3al, 0u];
             m.N1 = (uint)n1; m.N2 = (uint)n2; m.N3 = (uint)n3; m.Vb = (uint)vb;
