@@ -844,6 +844,14 @@ public interface IModel : IDisposable
     bool SupportsMtpArgMax => false;
 
     /// <summary>
+    /// Told by the generator at the start of every request whether the request is greedy under a deterministic profile (temperature 0 and
+    /// <see cref="DotLLM.Core.Configuration.DeterministicMode.PinsGreedyMtpGate"/>), so a host whose speed-for-repeatability trade-offs can be taken per request does
+    /// (#2270: the CUDA CPU-expert split uses its constants for such a request and keeps its timed frozen split for a sampled one). Default: no per-request choice.
+    /// </summary>
+    /// <param name="greedyDeterministic">True for a greedy request whose output is expected to repeat run to run and process to process.</param>
+    void SetRequestDeterminism(bool greedyDeterministic) { }
+
+    /// <summary>
     /// Runs exactly the draft step <see cref="ForwardMtp"/> runs — same state updates — but returns
     /// only the argmax of its logits: the index of the largest value, the <b>lowest</b> such index on
     /// a tie, the first NaN if any value is NaN, and <c>+0</c> ranked above <c>-0</c> — the contract of

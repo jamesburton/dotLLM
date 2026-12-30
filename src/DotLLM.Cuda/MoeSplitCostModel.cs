@@ -53,6 +53,19 @@ internal sealed class MoeSplitCostModel
     /// <summary>GPU/CPU expert split of CPU-expert layers, from <c>DOTLLM_CUDA_MOE_SPLIT</c>: frozen (default), adaptive or fixed.</summary>
     internal static MoeSplitMode ModeByDefault { get; set; } = Parse(Environment.GetEnvironmentVariable("DOTLLM_CUDA_MOE_SPLIT"));
 
+    /// <summary>True when <c>DOTLLM_CUDA_MOE_SPLIT</c> names a mode (then it wins over every per-request choice).</summary>
+    internal static bool ExplicitByEnvironment { get; set; } = IsExplicit(Environment.GetEnvironmentVariable("DOTLLM_CUDA_MOE_SPLIT"));
+
+    internal static bool IsExplicit(string? v) =>
+        string.Equals(v, "fixed", StringComparison.OrdinalIgnoreCase) || string.Equals(v, "adaptive", StringComparison.OrdinalIgnoreCase) || string.Equals(v, "frozen", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The model a request plans its split with (#2270): <paramref name="fixedModel"/> for a greedy deterministic request, <paramref name="process"/> otherwise (a sampled
+    /// request keeps the timed split) and always <paramref name="process"/> when its mode is already fixed or the user named a mode in <c>DOTLLM_CUDA_MOE_SPLIT</c>.
+    /// </summary>
+    internal static MoeSplitCostModel ForRequest(MoeSplitCostModel process, MoeSplitCostModel fixedModel, bool explicitByEnvironment, bool greedyDeterministic)
+        => process.Mode != MoeSplitMode.Fixed && !explicitByEnvironment && greedyDeterministic ? fixedModel : process;
+
     /// <summary>Parses the env value (null / unknown = frozen, or fixed under <see cref="DotLLM.Core.Configuration.DeterministicMode"/>).</summary>
     internal static MoeSplitMode Parse(string? v) =>
         string.Equals(v, "fixed", StringComparison.OrdinalIgnoreCase) ? MoeSplitMode.Fixed
