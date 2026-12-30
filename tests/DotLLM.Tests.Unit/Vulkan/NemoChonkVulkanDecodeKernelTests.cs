@@ -82,8 +82,9 @@ public sealed class NemoChonkVulkanDecodeKernelTests
 
     private static (int[] Sel, double[] Wt) RouterReference(float[] w, float[] x, float[] bias, int t)
     {
+        // sig is a float, as on the GPU (the shader's sigmoid output is an F32 register): the selection compares sig + bias in float, so a double sig would rank near-ties differently.
         var sig = new double[E];
-        for (int e = 0; e < E; e++) { double a = 0; for (int h = 0; h < H; h++) a += (double)w[e * H + h] * x[t * H + h]; sig[e] = 1.0 / (1.0 + Math.Exp(-a)); }
+        for (int e = 0; e < E; e++) { double a = 0; for (int h = 0; h < H; h++) a += (double)w[e * H + h] * x[t * H + h]; sig[e] = 1f / (1f + MathF.Exp(-(float)a)); }
         var chosen = Enumerable.Range(0, E).OrderByDescending(e => (float)sig[e] + bias[e]).ThenBy(e => e).Take(K).ToArray();
         double sum = chosen.Sum(e => sig[e]);
         return (chosen, chosen.Select(e => sig[e] / Math.Max(sum, 6.103515625e-5) * Scale).ToArray());
@@ -264,6 +265,178 @@ public sealed class NemoChonkVulkanDecodeKernelTests
         double w4 = Down(4);
         _output.WriteLine($"MX_MUT=4 (routing weights ignored): down {w4:E2}");
         Assert.True(!(w4 <= 10 * Gate), $"MX_MUT=4 survived on down: {w4:E3}");
+    }
+
+    // ----------------------------- variants: arms, scalar fallbacks, ties (#2517 review) -----------------------------
+
+    private enum Arm { F32, F16, BF16 }
+    private static string Sfx(Arm a) => a switch { Arm.F32 => "f32", Arm.F16 => "f16", _ => "bf16" };
+
+    private static float RoundTo(float v, Arm a) => a switch
+    {
+        Arm.F32 => v,
+        Arm.F16 => (float)(Half)v,
+        _ => BitConverter.UInt32BitsToSingle(((BitConverter.SingleToUInt32Bits(v) + 0x7FFFu + ((BitConverter.SingleToUInt32Bits(v) >> 16) & 1u)) >> 16) << 16),
+    };
+
+    /// <summary>Packs activation values as the arm stores them (F32: one per word; F16 / BF16: two per word), returning the values the kernel will read.</summary>
+    private static uint[] PackAct(float[] v, Arm a, out float[] rounded)
+    {
+        rounded = v.Select(x => RoundTo(x, a)).ToArray();
+        if (a == Arm.F32) return rounded.Select(BitConverter.SingleToUInt32Bits).ToArray();
+        var w = new uint[(v.Length + 1) / 2];
+        for (int i = 0; i < v.Length; i++)
+        {
+            uint bits = a == Arm.F16 ? BitConverter.HalfToUInt16Bits((Half)rounded[i]) : BitConverter.SingleToUInt32Bits(rounded[i]) >> 16;
+            w[i >> 1] |= bits << (16 * (i & 1));
+        }
+        return w;
+    }
+
+    private static float[] UnpackAct(uint[] w, int n, Arm a) => Enumerable.Range(0, n).Select(i => a switch
+    {
+        Arm.F32 => BitConverter.UInt32BitsToSingle(w[i]),
+        Arm.F16 => (float)BitConverter.UInt16BitsToHalf((ushort)(w[i >> 1] >> (16 * (i & 1)))),
+        _ => BitConverter.UInt32BitsToSingle(((w[i >> 1] >> (16 * (i & 1))) & 0xFFFFu) << 16),
+    }).ToArray();
+
+    /// <summary>F16 key rows as words ([rows, dim], two per word), and their values. <paramref name="exactBytes"/> keeps the buffer exactly rows * dim * 2 bytes (it may end mid-vec4).</summary>
+    private static uint[] HalfRows(float[][] rows, int dim, out double[] vals)
+    {
+        vals = new double[rows.Length * dim];
+        var w = new uint[(rows.Length * dim + 1) / 2];
+        for (int r = 0; r < rows.Length; r++)
+            for (int d = 0; d < dim; d++)
+            {
+                var h = (Half)rows[r][d]; int i = r * dim + d;
+                vals[i] = (double)h; w[i >> 1] |= (uint)BitConverter.HalfToUInt16Bits(h) << (16 * (i & 1));
+            }
+        return w;
+    }
+
+    private sealed record IdxCase(Arm Arm, int Heads, int Dim, int Visible, int TopK, bool Ties, bool RoundedBuffer = true);
+
+    /// <summary>Runs the indexer select kernel for one case; returns (selected positions, count) for mutant <paramref name="mut"/> plus the reference (ascending top-k, ties by ascending position) and whether the boundary straddles a tie group.</summary>
+    private (int[] Got, uint Count, int[] Expect, bool Straddles) IndexerRun(Rig rig, IdxCase c, uint mut)
+    {
+        var rng = new Random(25173 + c.Heads * 7 + c.Dim);
+        var q = new float[c.Heads * c.Dim]; for (int i = 0; i < q.Length; i++) q[i] = (float)(rng.NextDouble() * 2 - 1);
+        var w = new float[c.Heads]; for (int i = 0; i < c.Heads; i++) w[i] = (float)(rng.NextDouble() + 0.2);
+        float[][] keys;
+        if (c.Ties)
+        {
+            // every key is one of 12 prototype rows, so scores take 12 values with ~25 keys each and the top-k boundary falls inside a group of bit-identical scores
+            var proto = Enumerable.Range(0, 12).Select(_ => Enumerable.Range(0, c.Dim).Select(__ => (float)(rng.NextDouble() * 2 - 1)).ToArray()).ToArray();
+            keys = Enumerable.Range(0, c.Visible).Select(_ => proto[rng.Next(proto.Length)]).ToArray();
+        }
+        else keys = Enumerable.Range(0, c.Visible).Select(_ => Enumerable.Range(0, c.Dim).Select(__ => (float)(rng.NextDouble() * 2 - 1)).ToArray()).ToArray();
+        var kw = HalfRows(keys, c.Dim, out var kd);
+        var qw = PackAct(q, c.Arm, out var qr); var ww = PackAct(w, c.Arm, out var wr);
+        float scale = 1f / MathF.Sqrt(c.Heads * c.Dim);
+        var score = new double[c.Visible];
+        for (int j = 0; j < c.Visible; j++)
+            for (int h = 0; h < c.Heads; h++)
+            {
+                double d = 0; for (int e = 0; e < c.Dim; e++) d += qr[h * c.Dim + e] * kd[j * c.Dim + e];
+                score[j] += Math.Max(d, 0) * wr[h] * scale;
+            }
+        var order = Enumerable.Range(0, c.Visible).OrderByDescending(j => score[j]).ThenBy(j => j).ToArray();
+        var expect = order.Take(c.TopK).OrderBy(j => j).ToArray();
+        double thr = score[order[c.TopK - 1]];
+        bool straddles = score.Count(v => v > thr) < c.TopK && score.Count(v => v >= thr) > c.TopK;
+
+        int keyWords = c.RoundedBuffer ? (kw.Length + 3) / 4 * 4 : kw.Length;   // RoundedBuffer: the 16-byte-rounded allocation the host makes; else exactly rows * dim * 2 bytes
+        var bq = rig.Words(qw); var bw = rig.Words(ww); var bk = rig.Words(kw, keyWords);
+        var bsel = rig.Words([], c.TopK); var bcnt = rig.Words([], 1);
+        rig.Run("nemochonk_indexer_select_" + Sfx(c.Arm), 5, 7, [], [1, (uint)(c.Visible - 1), (uint)c.Heads, (uint)c.Dim, (uint)c.TopK, BitConverter.SingleToUInt32Bits(scale), mut], 1, 1, bq, bw, bk, bsel, bcnt);
+        uint count = rig.ReadWords(bcnt, 1)[0];
+        var got = rig.ReadWords(bsel, c.TopK).Select(v => (int)v).ToArray();
+        return (got, count, expect, straddles);
+    }
+
+    /// <summary>
+    /// The indexer select kernel on every arm (F32 / F16 / BF16 activations), on the vector path (dim 128, 4 heads) and on both scalar fallbacks (dim 100: dim % 8 != 0;
+    /// 9 heads x 64: heads &gt; 8), with continuous scores and with FORCED TIES at the selection boundary (12 prototype key rows, so the k-th score is shared by ~25 keys):
+    /// the result equals the reference (keys above the threshold, then tied keys in ascending position) and the tie-order mutant (mut 2, ties taken in DESCENDING position) and
+    /// the halved-k mutant (mut 1) both change it. The fallback key buffers here end mid-vec4 when not rounded (dim 100, 301 keys = 60,200 bytes); the host rounds them up.
+    /// </summary>
+    [SkippableFact]
+    public void IndexerSelect_Variants_MatchReference_Ties_AndMutantsFail()
+    {
+        NemoChonkVulkanTests.SkipUnlessGpu();
+        using var rig = new Rig();
+        var cases = new List<IdxCase>();
+        foreach (var arm in Enum.GetValues<Arm>())
+            foreach (bool ties in new[] { false, true })
+            {
+                cases.Add(new IdxCase(arm, 4, 128, 301, 64, ties));
+                cases.Add(new IdxCase(arm, 4, 100, 301, 64, ties));    // scalar fallback: dim % 8 != 0
+                cases.Add(new IdxCase(arm, 9, 64, 301, 64, ties));     // scalar fallback: heads > 8
+            }
+        foreach (var c in cases)
+        {
+            var clean = IndexerRun(rig, c, 0);
+            Assert.Equal((uint)c.TopK, clean.Count);
+            int wrong = clean.Got.Zip(clean.Expect, (a, b) => a == b ? 0 : 1).Sum();
+            _output.WriteLine($"{c}: {wrong} of {c.TopK} differ{(c.Ties ? $", boundary inside a tie group: {clean.Straddles}" : "")}");
+            Assert.Equal(0, wrong);
+            if (!c.Ties) continue;
+            Assert.True(clean.Straddles, $"{c}: the fixture's top-k boundary is not inside a tie group, so the tie order is unobservable");
+            var desc = IndexerRun(rig, c, 2);
+            int moved = desc.Got.Zip(clean.Expect, (a, b) => a == b ? 0 : 1).Sum();
+            var half = IndexerRun(rig, c, 1);
+            _output.WriteLine($"   tie-descending mutant moves {moved} positions; halved-k mutant count {half.Count}");
+            Assert.True(moved > 0, $"{c}: the tie-order mutant (ties taken in descending position) survived");
+            Assert.NotEqual((uint)c.TopK, half.Count);
+        }
+        // a key buffer ending mid-vec4 (exactly 301 * 100 * 2 = 60,200 bytes), as the fallback would read it without the host's 16-byte rounding: reported, driver-defined robustness
+        var exact = IndexerRun(rig, new IdxCase(Arm.F32, 4, 100, 301, 64, false, RoundedBuffer: false), 0);
+        int exactWrong = exact.Got.Zip(exact.Expect, (a, b) => a == b ? 0 : 1).Sum();
+        _output.WriteLine($"exact-size (mid-vec4) key buffer, dim 100: {exactWrong} of 64 differ (the host rounds the allocation up to 16 bytes regardless)");
+    }
+
+    /// <summary>
+    /// MQA on every arm (F32 / F16 / BF16 activations) at the production head dim (256: vector path) and at head dim 100 (scalar fallback, K cache exactly 60,200 bytes of 301 keys
+    /// rounded up to 16 bytes as the host allocates it), dense and with an indexer list, against a double reference built from the activations the arm actually stores.
+    /// </summary>
+    [SkippableFact]
+    public void Mqa_Variants_MatchReference_OnEveryArm_AndScalarFallback()
+    {
+        NemoChonkVulkanTests.SkipUnlessGpu();
+        using var rig = new Rig();
+        const int Nh = 4, Cap = 301, TopK = 128;
+        foreach (int hd in new[] { 256, 100 })
+            foreach (var arm in Enum.GetValues<Arm>())
+            {
+                var rng = new Random(2517 + hd);
+                var q = new float[Nh * hd]; for (int i = 0; i < q.Length; i++) q[i] = (float)(rng.NextDouble() * 2 - 1);
+                var kRows = Enumerable.Range(0, Cap).Select(_ => Enumerable.Range(0, hd).Select(__ => (float)(rng.NextDouble() * 2 - 1)).ToArray()).ToArray();
+                var vRows = Enumerable.Range(0, Cap).Select(_ => Enumerable.Range(0, hd).Select(__ => (float)(rng.NextDouble() * 2 - 1)).ToArray()).ToArray();
+                var kw = HalfRows(kRows, hd, out var kd); var vw = HalfRows(vRows, hd, out var vd);
+                var qw = PackAct(q, arm, out var qr);
+                var list = Enumerable.Range(0, Cap).OrderBy(_ => rng.Next()).Take(101).OrderBy(x => x).ToArray();
+                const float scale = 0.0625f;
+                foreach (bool sparse in new[] { false, true })
+                {
+                    var keys = sparse ? list : Enumerable.Range(0, Cap).ToArray();
+                    var want = new double[Nh * hd];
+                    for (int h = 0; h < Nh; h++)
+                    {
+                        var sc = keys.Select(j => { double d = 0; for (int e = 0; e < hd; e++) d += qr[h * hd + e] * kd[j * hd + e]; return d * scale; }).ToArray();
+                        double m = sc.Max(), sum = sc.Sum(v => Math.Exp(v - m));
+                        for (int e = 0; e < hd; e++) { double a = 0; for (int i = 0; i < keys.Length; i++) a += Math.Exp(sc[i] - m) / sum * vd[keys[i] * hd + e]; want[h * hd + e] = a; }
+                    }
+                    var bq = rig.Words(qw); var bk = rig.Words(kw, (kw.Length + 3) / 4 * 4); var bv = rig.Words(vw);
+                    var bsel = rig.Words(list.Select(x => (uint)x).Concat(new uint[TopK - list.Length]).ToArray()); var bcnt = rig.Words([(uint)(sparse ? list.Length : 0)]);
+                    var bo = rig.Words([], arm == Arm.F32 ? Nh * hd : (Nh * hd + 1) / 2);
+                    rig.Run("nemochonk_mqa_" + Sfx(arm), 6, 7, [], [1, Cap - 1, Nh, (uint)hd, BitConverter.SingleToUInt32Bits(scale), TopK, sparse ? 1u : 0u], Nh, 1, bq, bk, bv, bsel, bcnt, bo);
+                    var got = UnpackAct(rig.ReadWords(bo, arm == Arm.F32 ? Nh * hd : (Nh * hd + 1) / 2), Nh * hd, arm);
+                    double err = got.Select((g, i) => Math.Abs(g - want[i])).Max();
+                    double gate = arm switch { Arm.F32 => 2e-5, Arm.F16 => 2e-3, _ => 1.2e-2 };   // one rounding of the stored output (|o| < 1): 2^-11 / 2^-8 relative
+                    _output.WriteLine($"MQA hd {hd} {arm} {(sparse ? "list" : "dense")}: max abs err {err:E2} (gate {gate:E1})");
+                    Assert.True(err < gate, $"MQA hd {hd} {arm} {(sparse ? "list" : "dense")}: {err:E3}");
+                }
+            }
     }
 
     // ----------------------------- attention at depth (#2517) -----------------------------
