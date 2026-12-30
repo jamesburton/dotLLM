@@ -81,7 +81,7 @@ internal sealed unsafe class CudaInkling2LoraAdapter : IDisposable
             string[][] perKind = [names.Gate, names.Up, names.Down];
             var a = new ulong[experts]; var b = new ulong[experts];
             foreach (var (_, _, _, w) in adapter.EnumerateWeights()!)
-                if (adapter.ScaleFor(in w) != 0f) { staged.AnyLive = true; staged.MaxRank = Math.Max(staged.MaxRank, adapter.RankFor(in w)); }
+                if (adapter.ScaleFor(in w) != 0f || w.HasMagnitude) { staged.AnyLive = true; staged.MaxRank = Math.Max(staged.MaxRank, adapter.RankFor(in w)); }
             for (int layer = 0; layer < layers; layer++)
                 for (int k = 0; k < 3; k++)
                 {
@@ -227,7 +227,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel
     {
         if (ReferenceEquals(adapter, _loraValidated) && (!adapter.HasDora || _doraKeyValidated == LoraAdapterMath.ScaleKey(adapter))) return;
         // #2165: the embedding and LM-head sites apply (ModelSites.cs); model-site DoRA is refused by name, as on the CPU host. #2516: layer-site DoRA applies (g epilogues / MoE kernel g tables).
-        Inkling2Lora.Validate(adapter, Config, nameof(CudaInkling2TransformerModel), ModelSiteSupport.Both, appliesDora: true);
+        Inkling2Lora.Validate(adapter, Config, nameof(CudaInkling2TransformerModel), ModelSiteSupport.BothWithDora, appliesDora: true);
         PrepareLayerDora(adapter);
         _loraValidated = adapter;
     }
@@ -361,10 +361,6 @@ public sealed unsafe partial class CudaInkling2TransformerModel
 
     private void PrepareLayerDora(ILoraAdapter adapter)
     {
-        if (adapter.HasDora)
-            foreach (var (layer, proj, _, w) in adapter.EnumerateWeights()!)
-                if (w.HasMagnitude && LoraModelSites.IsModelSiteEntry(layer))
-                    throw new LoraNotSupportedException($"LoRA '{adapter.Name}': DoRA at the embedding / LM-head sites ('{proj}') is not applied on the CUDA Inkling 2 host yet; it is refused by name rather than run as plain LoRA.");
         bool any = false;
         if (adapter.HasDora)
             foreach (var (layer, _, _, w) in adapter.EnumerateWeights()!)

@@ -504,7 +504,7 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
 
     /// <summary>
     /// The LM-head delta for a host whose final-normed rows are F16 but whose logits are F32 (Inkling 2, #2165): <c>logits += scale * A (B x)</c>, stage 1 over the F16 rows into the F32 tmp, stage 2 into the
-    /// F32 logits. Call it on the RAW head output, before any soft-cap. A no-op without a head site or at scale 0; no DoRA (the host refuses it at admission).
+    /// F32 logits. Call it on the RAW head output, before any soft-cap. A no-op without a head site or at scale 0 (DoRA g, when the site carries a magnitude, still applies: #2516).
     /// </summary>
     /// <param name="w">The staged model-site factors.</param>
     /// <param name="x">Final-normed F16 rows <c>[rows, hidden]</c>.</param>
@@ -514,7 +514,9 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
     public void ApplyHeadF16RowsF32Logits(CudaLoraWeightsF16? w, nint x, nint logits, int rows, nint stream)
     {
         if (w is null || Mutation == Mutant.DropHead) return;
-        if (!w.TryGet(LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite, out nint a, out nint b, out int inDim, out int outDim, out int rank, out float scale) || scale == 0f) return;
+        if (!w.TryGet(LoraAdapter.ModelLayerIndex, LoraAdapter.LmHeadSite, out nint a, out nint b, out int inDim, out int outDim, out int rank, out float scale)) return;
+        var dora = DoraOf(w.Source, LoraAdapter.LmHeadSite);   // DoRA (#2516): g (.) (W h + delta) on the raw F32 logits; at scale 0 the delta is zero but g still applies
+        if (scale == 0f) { ApplyDora(dora, logits, rows, false, stream); return; }
         if (Mutation == Mutant.ScaleIgnored) scale = 1f;
         int rankA = Mutation == Mutant.HeadWrongARank ? Math.Max(1, rank - 1) : rank;   // rankA != rank only under that mutant
         int passes = Mutation == Mutant.ApplyTwice ? 2 : 1;
@@ -526,7 +528,11 @@ internal sealed unsafe class CudaModelSiteLora : IDisposable
             _kernels.LaunchLoraAApplyF16(_tmp, a, logits, rows, outDim, rankA, scale, stream);   // F32 y: the same stage 2 the F32 embedding path uses
             Launches++;
         }
+        ApplyDora(dora, logits, rows, false, stream);
     }
+
+    /// <summary>True when <paramref name="adapter"/> has a built DoRA g for the model site <paramref name="site"/> (a scale-0 DoRA site still rescales, so a host must not skip it).</summary>
+    internal bool HasDoraG(ILoraAdapter? adapter, string site) => adapter is { HasDora: true } && DoraOf(adapter, site) is not null;
 
     /// <inheritdoc/>
     public void Dispose()
