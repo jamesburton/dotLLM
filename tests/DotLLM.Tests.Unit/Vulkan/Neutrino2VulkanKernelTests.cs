@@ -28,6 +28,7 @@ public unsafe sealed class Neutrino2VulkanKernelTests : IDisposable
 
     private string SpvFor(string mutant)
     {
+        _ = Dev;   // skip (no GPU gate / no device) BEFORE compiling any mutant
         if (mutant == "None") return Inkling2VulkanTests.SpvDir();
         Skip.IfNot(Neutrino2ShaderMutants.Available, "glslc not available: mutant arms need it");
         return Neutrino2ShaderMutants.ByName(mutant);

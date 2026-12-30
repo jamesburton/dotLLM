@@ -29,8 +29,12 @@ public sealed class Neutrino2VulkanTests
         public void Dispose() { Model.Dispose(); Dev.Dispose(); Srv.Dispose(); Mac.Dispose(); File.Dispose(); }
     }
 
-    private static VkLoaded LoadVk(Neutrino2Groups groups, bool f32Act = false, string? spvDir = null)
+    /// <summary>
+    /// Every skip guard a Vulkan-vs-CPU test needs, in cheap-to-expensive order. Call it FIRST: the CPU oracle load, the glslc mutant compiles and the 5 GB container opens all come after it.
+    /// </summary>
+    private static (string Gguf, string Mac, string Srv) RequireRunnable()
     {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_GPU_TESTS") == "1", "GPU tests need DOTLLM_GPU_TESTS=1; set it only while holding the GPU lock (see AGENTS.md)");
         Skip.If(Environment.GetEnvironmentVariable("DOTLLM_SKIP_VULKAN") == "1", "DOTLLM_SKIP_VULKAN=1");
         Skip.IfNot(VulkanDevice.IsAvailable(), "No Vulkan device available on this host.");
         var g = TestFixtureResolver.ResolveFile("DOTLLM_INKLING2_NVFP4_GGUF", "ggml-org", "Inkling-2-Mini-GGUF", "Inkling-2-Mini-NVFP4.gguf");
@@ -38,9 +42,16 @@ public sealed class Neutrino2VulkanTests
         var m = TestFixtureResolver.ResolveFile("DOTLLM_NEUTRINO2_MAC", "FermionResearch", "Neutrino-2", "neutrino-2-mac.weights");
         var s = TestFixtureResolver.ResolveFile("DOTLLM_NEUTRINO2_SERVER", "FermionResearch", "Neutrino-2", "neutrino-2-server.weights");
         Skip.IfNot(m.Found && s.Found, "Neutrino-2 containers not found");
-        var file = GgufFile.Open(g.Path!);
-        var mac = Neutrino2Weights.Open(m.Path!);
-        var srv = Neutrino2Weights.Open(s.Path!);
+        Skip.IfNot(File.Exists(Path.Combine(Neutrino2Oracle.Dir, "fermion-greedy.json")), "oracle ids missing (fermion-greedy.json)");
+        return (g.Path!, m.Path!, s.Path!);
+    }
+
+    private static VkLoaded LoadVk(Neutrino2Groups groups, bool f32Act = false, string? spvDir = null)
+    {
+        var (gp, mp, sp) = RequireRunnable();
+        var file = GgufFile.Open(gp);
+        var mac = Neutrino2Weights.Open(mp);
+        var srv = Neutrino2Weights.Open(sp);
         var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
         var dev = VulkanDevice.Create();
         var vk = VulkanInkling2TransformerModel.BuildNeutrino2(dev, file, cfg, spvDir ?? Inkling2VulkanTests.SpvDir(), new Inkling2VulkanOptions(ActivationF32: f32Act), mac, srv, groups);
@@ -81,6 +92,7 @@ public sealed class Neutrino2VulkanTests
     [InlineData("Attention", true, 1e-3, "R51SignsDropped")]
     public void GroupParity_MatchesCpuReference(string spec, bool f32Act, double bound, string mutant = "None")
     {
+        RequireRunnable();   // every skip guard before any glslc compile or CPU oracle load
         string? spvDir = null;
         if (mutant != "None")
         {
@@ -131,6 +143,7 @@ public sealed class Neutrino2VulkanTests
     [SkippableFact]
     public void Embedding_AllTiers_MatchCpuReference()
     {
+        RequireRunnable();   // every skip guard before any glslc compile or CPU oracle load
         var groups = Neutrino2Groups.Vocab;
         int[] ids = [1, 2, 100, 5000, 16383, 16384, 20000, 49151, 49152, 60000, 150000, 199990, 200000, 200010, 200057, 31, 7777, 123456, 99999, 180000];
         float[]? cpuEmb = null;
@@ -241,9 +254,9 @@ public sealed class Neutrino2VulkanTests
     }
 
     /// <summary>
-    /// Runtime LoRA on the Neutrino-2 Vulkan path (#2509). Each site kind is run on its own at an amplitude that keeps the model near-linear (expert gate 0.02, up 0.005, down 0.1):
-    /// expert gate/up LoRA combined with ANY other perturbation (attention, router, embedding) diverges from the CPU reference by 0.3-0.9 max-abs at cosine 0.98-0.995 (the GGUF-expert Vulkan path
-    /// does the same at gate amplitude 0.1), consistent with routing flips / saturation under a large perturbation rather than a kernel fault, but not proven; those combinations are left out.
+    /// Runtime LoRA on the Neutrino-2 Vulkan path (#2509). Each site kind is run on its own at an amplitude that keeps the model near-linear (expert gate 0.02, up 0.005, down 0.1).
+    /// Expert gate/up LoRA combined with another perturbation diverges from the CPU by 0.3-0.9 max-abs through router top-8 flips at near-tie scores, NOT a kernel fault: that is proven by
+    /// <c>ExpertLoraCombinations_DivergeOnlyThroughRoutingFlips</c> (with the CPU routing pinned the error is back at the noise floor), and the combinations are covered there.
     /// Original description: an adapter over attention projections, the router, every routed expert of one layer (the trellis expert kernels with their delta input),
     /// the embedding and the LM head (tiered vocabulary) must match the CPU Neutrino-2 reference under the same adapter. The mutant arms swap in a plausible wrong placement and must be caught
     /// (the bound is the same), which proves the comparison can fail: <c>DeltaBeforeExpertScale</c> doubles the expert deltas in the N2 shaders, <c>SwapGateUp</c> swaps the halves,
@@ -267,6 +280,7 @@ public sealed class Neutrino2VulkanTests
     [InlineData("head", "HeadDoubled")]
     public unsafe void Lora_AllSiteKinds_MatchCpuReference_AndMutantsAreCaught(string kinds, string mutant)
     {
+        RequireRunnable();   // every skip guard before any glslc compile or CPU oracle load
         string passage = Path.Combine(Neutrino2Oracle.Dir, "fermion-greedy.json");
         Skip.IfNot(File.Exists(passage), "oracle ids missing");
         using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(passage));
@@ -339,6 +353,7 @@ public sealed class Neutrino2VulkanTests
     [InlineData("DoraShiftedG")]
     public unsafe void ModelSiteDora_OnTieredVocabulary_MatchesCpuReference_AndMutantsAreCaught(string mutant)
     {
+        RequireRunnable();   // every skip guard before any glslc compile or CPU oracle load
         string passage = Path.Combine(Neutrino2Oracle.Dir, "fermion-greedy.json");
         Skip.IfNot(File.Exists(passage), "oracle ids missing");
         using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(passage));
@@ -372,6 +387,7 @@ public sealed class Neutrino2VulkanTests
         vk.Model.ForcedRoute = (slot, T) => { var r = (dSel[call], dW[call]); call++; return r; };
         var vkAd = Run(adapter);
         vk.Model.ForcedRoute = null;
+        Assert.Equal(dSel.Count, call);   // the pinned routing covered every MoE visit, no more, no less
         double effect = 0, floor = 0, err = 0;
         for (int i = 0; i < cpuAd.Length; i++)
         {
@@ -430,6 +446,7 @@ public sealed class Neutrino2VulkanTests
     [InlineData("combined")]
     public unsafe void ExpertLoraCombinations_DivergeOnlyThroughRoutingFlips(string kinds)
     {
+        RequireRunnable();   // every skip guard before any glslc compile or CPU oracle load
         string passage = Path.Combine(Neutrino2Oracle.Dir, "fermion-greedy.json");
         Skip.IfNot(File.Exists(passage), "oracle ids missing");
         using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(passage));
@@ -465,6 +482,7 @@ public sealed class Neutrino2VulkanTests
         var vkPinned = Run(adapter);
         vk.Model.ForcedRoute = null;
         Assert.Equal(cpuSel.Count, call);
+        Assert.Equal(vkSel.Count, call);   // the pinned run made as many MoE visits as the traced free run
 
         double effect = 0, floor = 0, errFree = 0, errPinned = 0;
         for (int i = 0; i < cpuAd.Length; i++)
@@ -502,6 +520,7 @@ public sealed class Neutrino2VulkanTests
     [SkippableFact]
     public void DSpark_OnNeutrino2Target_GreedyIdentity_AndAcceptance()
     {
+        RequireRunnable();   // every skip guard before any glslc compile or CPU oracle load
         string? draft = Inkling2DSparkTests.FindDraft();
         Skip.If(draft is null, "dspark-Inkling-2-Mini drafter GGUF not found");
         var prompts = Inkling2DSparkTests.GreedyPrompts();
