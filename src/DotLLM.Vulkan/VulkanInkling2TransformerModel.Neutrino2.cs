@@ -67,7 +67,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         public readonly List<VulkanDevice.Buffer> Extra = new();
         // vocabulary (Neutrino2Groups.Vocab)
         public bool HasVocab;
-        public VulkanDevice.Buffer? EmbReg, HeadReg, InvPerm;
+        public VulkanDevice.Buffer? EmbReg, HeadReg, InvPerm, HeadT0;
         public N2Rot? EmbRot, HeadRot;
         public uint[] EmbOff = [];    // tier, row, q4, s4, q3, s3, tail, tailAl, t0 (byte offsets inside EmbReg)
         public uint[] HeadOff = [];   // t1q, t1s, t2q, t2s, t3, t3al, t0 (byte offsets inside HeadReg)
@@ -293,8 +293,10 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
             var hb = srv["head/vocab_v51"];
             if (t0 + (long)(nv - vb) * c * 2 != hb.Bytes) throw new InvalidDataException($"head blob layout {t0 + (long)(nv - vb) * c * 2} != {hb.Bytes}");
             m.HeadReg = Range((nint)srv.Pointer(hb), hb.Bytes);
-            m.HeadOff = [(uint)t1q, (uint)t1s, (uint)t2q, (uint)t2s, (uint)t3, (uint)t3al, (uint)t0];
+            m.HeadOff = [(uint)t1q, (uint)t1s, (uint)t2q, (uint)t2s, (uint)t3, (uint)t3al, 0u];
             m.N1 = (uint)n1; m.N2 = (uint)n2; m.N3 = (uint)n3; m.Vb = (uint)vb;
+            m.HeadT0 = Entry(mac, "head.t0_w", (long)(nv - vb) * c * 2);
+            Model.Extra.Add(m.HeadT0);
             m.InvPerm = Entry(mac, "head.inv_perm", (long)nv * 4);
             Model.Extra.Add(m.InvPerm);
             m.HeadRot = RotNamed("head.sg", "head.Q");
@@ -405,11 +407,11 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         var n2 = _n2m!; var o = n2.HeadOff;
         N2Rotate(n2.HeadRot!, _n0, xOff, _hdRot, 0, rows);
         int nc = rows == 1 ? 1 : 4;
-        var k = Kernel($"n2head|{nc}", "n2_head", 7, 16, true, (uint)nc);
+        var k = Kernel($"n2head|{nc}", "n2_head", 8, 16, true, (uint)nc);
         uint NV = (uint)_vocab;
         uint gx = Math.Min(NV, 32768u), gy = (NV + 32767u) / 32768u, gz = (uint)((rows + nc - 1) / nc);
         Run(k, 1u << 3, [NV, (uint)_H, (uint)rows, (uint)xOff, n2.N1, n2.N2, n2.N3, n2.Vb, o[0], o[1], o[2], o[3], o[4], o[5], o[6], F(n2.VocabCb)], gx, gy, gz,
-            _output.Buf, _hdRot, _n0, logits, n2.InvPerm!, n2.Tab, n2.VocabLut);
+            _output.Buf, _hdRot, _n0, logits, n2.InvPerm!, n2.Tab, n2.VocabLut, n2.HeadT0!);
     }
 
     private void DisposeN2()

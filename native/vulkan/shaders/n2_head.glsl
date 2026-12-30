@@ -2,7 +2,7 @@
 //   p <  n1        t1  nf4 g128 (row-major, even column low nibble), against the r51-ROTATED hidden state
 //   p <  n1+n2     t2  nf3 g128 (LSB-first 3-bit stream), rotated hidden
 //   p <  vb        t3  trellis rate 8 (vocab LUT, per-row f16 alpha), rotated hidden
-//   p >= vb        t0  plain f16 rows, UNROTATED hidden
+//   p >= vb        t0  plain f16 rows (from the Mac container's head.t0_w), UNROTATED hidden
 // One 64-lane workgroup per token (x + 32768 y fold), z = column group of NCOL columns. F32 accumulation, F32 logits (the soft-cap runs afterwards).
 #include "n2_common.glsl"
 #define N2_USE_TRELLIS 1
@@ -26,11 +26,12 @@ layout(set = 0, binding = 3, std430) writeonly buffer BufYf  { float yf[]; };
 layout(set = 0, binding = 4, std430) readonly  buffer BufInv { uint invPerm[]; };
 layout(set = 0, binding = 5, std430) readonly  buffer BufTab { uint tab[]; };
 layout(set = 0, binding = 6, std430) readonly  buffer BufLut { uint lut[]; };
+layout(set = 0, binding = 7, std430) readonly  buffer BufT0  { uint t0w[]; };     // the 58 plain f16 rows (Mac head.t0_w: the server blob's copy is a different tensor)
 
 layout(push_constant) uniform PushConstants {
     uint NV, C, T, xuOff;
     uint n1, n2, n3, vb;
-    uint offT1q, offT1s, offT2q, offT2s, offT3, offT3al, offT0;
+    uint offT1q, offT1s, offT2q, offT2s, offT3, offT3al, unusedT0;
     float cbNorm;
 } pc;
 
@@ -99,9 +100,9 @@ void main() {
         }
     } else {
         uint r = p - pc.vb;
-        uint rowWord = (pc.offT0 + r * C * 2u) >> 2u;
+        uint rowWord = (r * C * 2u) >> 2u;
         for (uint q = lane; q < (C >> 2u); q += WG_SIZE) {   // 4 halves per step
-            vec2 w01 = unpackHalf2x16(reg[rowWord + 2u * q]), w23 = unpackHalf2x16(reg[rowWord + 2u * q + 1u]);
+            vec2 w01 = unpackHalf2x16(t0w[rowWord + 2u * q]), w23 = unpackHalf2x16(t0w[rowWord + 2u * q + 1u]);
             [[unroll]] for (uint cc = 0u; cc < NCOL; ++cc) {
                 uint col = min(c0 + cc, colLimit);
                 vec4 x = xuLoad4(pc.xuOff + col * C + q * 4u);
