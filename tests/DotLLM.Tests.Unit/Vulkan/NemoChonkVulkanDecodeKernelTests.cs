@@ -395,6 +395,138 @@ public sealed class NemoChonkVulkanDecodeKernelTests
         _output.WriteLine($"exact-size (mid-vec4) key buffer, dim 100: {exactWrong} of 64 differ (the host rounds the allocation up to 16 bytes regardless)");
     }
 
+    // ----------------------------- LDS score cache (#2519) -----------------------------
+
+    private enum IdxKind { Continuous, MixedSign, ExactTies, NearTies, Overflow, TopLast }
+
+    /// <summary>One deep indexer case: a kind of key population at <see cref="Visible"/> keys. <see cref="Scale"/> &lt; 0 means the production 1 / sqrt(heads * dim).</summary>
+    private sealed record DeepCase(Arm Arm, int Heads, int Dim, int Visible, int TopK, IdxKind Kind, float Scale = -1f);
+
+    private static uint[] BuildDeepInputs(DeepCase c, out uint[] qw, out uint[] ww, out float scale, out float[] qr, out float[] wr, out double[] kd)
+    {
+        var rng = new Random(2519 + c.Heads * 31 + c.Dim + c.Visible);
+        float Uni() => (float)(rng.NextDouble() * 2 - 1);
+        var q = new float[c.Heads * c.Dim]; for (int i = 0; i < q.Length; i++) q[i] = Uni();
+        var w = new float[c.Heads];
+        for (int i = 0; i < c.Heads; i++) w[i] = c.Kind == IdxKind.MixedSign ? (i % 2 == 0 ? 1f : -1f) * (float)(rng.NextDouble() * 0.9 + 0.1) : (float)(rng.NextDouble() + 0.2);
+        float[][] keys;
+        if (c.Kind is IdxKind.ExactTies or IdxKind.NearTies)
+        {
+            var proto = Enumerable.Range(0, 12).Select(_ => Enumerable.Range(0, c.Dim).Select(__ => Uni()).ToArray()).ToArray();
+            keys = new float[c.Visible][];
+            for (int j = 0; j < c.Visible; j++)
+            {
+                var src = proto[rng.Next(proto.Length)];
+                if (c.Kind == IdxKind.ExactTies) { keys[j] = src; continue; }
+                // NearTies: one element moved by +-1 F16 ulp, so the exact scores of a prototype's keys differ by far less than one F16 key bin and share the 16-bit key
+                var k = (float[])src.Clone();
+                int e = rng.Next(c.Dim);
+                ushort bits = BitConverter.HalfToUInt16Bits((Half)k[e]);
+                bits = (ushort)(rng.Next(2) == 0 ? bits + 1 : bits - 1);
+                k[e] = (float)BitConverter.UInt16BitsToHalf(bits);
+                keys[j] = k;
+            }
+        }
+        else keys = Enumerable.Range(0, c.Visible).Select(_ => Enumerable.Range(0, c.Dim).Select(__ => Uni()).ToArray()).ToArray();
+        if (c.Kind == IdxKind.TopLast)
+            for (int e = 0; e < c.Dim; e++) keys[c.Visible - 1][e] = q[e] >= 0 ? 1f : -1f;   // head 0's best possible key, at the LAST position
+        var kw = HalfRows(keys, c.Dim, out kd);
+        qw = PackAct(q, c.Arm, out qr); ww = PackAct(w, c.Arm, out wr);
+        scale = c.Scale > 0 ? c.Scale : 1f / MathF.Sqrt(c.Heads * c.Dim);
+        return kw;
+    }
+
+    /// <summary>Runs one kernel (<paramref name="stem"/>: the cached kernel or its _leg baseline) on the case's inputs; returns the selected positions and the count.</summary>
+    private (int[] Sel, uint Count) DeepRun(Rig rig, string stem, DeepCase c, uint[] kw, uint[] qw, uint[] ww, float scale, uint mut)
+    {
+        var bq = rig.Words(qw); var bw = rig.Words(ww); var bk = rig.Words(kw, (kw.Length + 3) / 4 * 4);
+        var bsel = rig.Words([], c.TopK); var bcnt = rig.Words([], 1);
+        rig.Run($"{stem}_{Sfx(c.Arm)}", 5, 7, [], [1, (uint)(c.Visible - 1), (uint)c.Heads, (uint)c.Dim, (uint)c.TopK, BitConverter.SingleToUInt32Bits(scale), mut], 1, 1, bq, bw, bk, bsel, bcnt);
+        uint count = rig.ReadWords(bcnt, 1)[0];
+        return (rig.ReadWords(bsel, c.TopK).Select(v => (int)v).ToArray(), count);
+    }
+
+    private static int Differ(int[] a, int[] b) => a.Zip(b, (x, y) => x == y ? 0 : 1).Sum();
+
+    /// <summary>
+    /// The LDS score-cache indexer kernel (#2519) selects EXACTLY the keys the pre-change 5-pass kernel (<c>nemochonk_indexer_select_leg</c>, kept as the baseline) selects, at 4K, 16K
+    /// (+ the 16,512 a tg128 run at depth 16K reaches), the cache's capacity edge (LIM = 22,528 keys and LIM + 1) and 32K (above it: the in-kernel fallback), on the F32 / F16 / BF16
+    /// arms and on the vector (4 x 128) and both scalar (dim 100; 9 heads x 64) paths, for continuous scores, mixed-sign scores, EXACT ties at the boundary, NEAR ties (distinct exact
+    /// scores sharing one F16 key, so the F32 boundary recompute is what orders them), and F16-overflowing scores. Each deliberately wrong form must change the result:
+    /// no boundary recompute (mut 3, dies on near ties), wrong tie-break (mut 2, exact ties), F16 key without the monotone sign order (mut 4, mixed-sign scores) and the capacity
+    /// threshold one key too high (mut 5, with the best key at the last position).
+    /// </summary>
+    [SkippableFact]
+    public void IndexerSelect_LdsCache_BitIdenticalToRecomputeKernel_AndMutantsFail()
+    {
+        NemoChonkVulkanTests.SkipUnlessGpu();
+        using var rig = new Rig();
+        const int Lim = 12288 + 10240;
+        var cases = new List<DeepCase>();
+        foreach (var arm in Enum.GetValues<Arm>())
+            foreach (var kind in new[] { IdxKind.Continuous, IdxKind.MixedSign, IdxKind.ExactTies, IdxKind.NearTies })
+                foreach (int visible in new[] { 4096, 16512 })
+                    cases.Add(new DeepCase(arm, 4, 128, visible, 2048, kind));
+        foreach (var arm in new[] { Arm.F16, Arm.F32 })
+            foreach (var kind in new[] { IdxKind.Continuous, IdxKind.NearTies, IdxKind.Overflow })
+            {
+                cases.Add(new DeepCase(arm, 4, 100, 16512, 1024, kind));     // scalar path: dim % 8 != 0
+                cases.Add(new DeepCase(arm, 9, 64, 16512, 1024, kind));      // scalar path: heads > 8
+            }
+        foreach (var kind in new[] { IdxKind.Overflow, IdxKind.MixedSign, IdxKind.NearTies, IdxKind.ExactTies })
+            cases.Add(new DeepCase(Arm.F16, 4, 128, 16512, 2048, kind, kind == IdxKind.Overflow ? 4000f : -1f));
+        foreach (int visible in new[] { 2049, 12288, 12289, 12290, Lim - 1, Lim, Lim + 1, 32768 })
+            foreach (var kind in new[] { IdxKind.TopLast, IdxKind.NearTies })
+                cases.Add(new DeepCase(Arm.F16, 4, 128, visible, 2048, kind));
+        cases.Add(new DeepCase(Arm.BF16, 4, 128, 32768, 2048, IdxKind.NearTies));
+        cases.Add(new DeepCase(Arm.F32, 4, 128, 32768, 2048, IdxKind.ExactTies));
+
+        var died = new Dictionary<uint, int> { [2] = 0, [3] = 0, [4] = 0, [5] = 0 };
+        foreach (var c in cases)
+        {
+            var kw = BuildDeepInputs(c, out var qw, out var ww, out var scale, out var qr, out var wr, out var kd);
+            var legacy = DeepRun(rig, "nemochonk_indexer_select_leg", c, kw, qw, ww, scale, 0);
+            var clean = DeepRun(rig, "nemochonk_indexer_select", c, kw, qw, ww, scale, 0);
+            Assert.Equal((uint)c.TopK, legacy.Count);
+            Assert.Equal(legacy.Count, clean.Count);
+            int diff = Differ(clean.Sel, legacy.Sel);
+            var msg = $"{c.Arm} {c.Heads}x{c.Dim} visible {c.Visible} top {c.TopK} {c.Kind}: {diff} of {c.TopK} differ from the recompute kernel";
+            _output.WriteLine(msg);
+            Assert.True(diff == 0, msg);
+            Assert.True(clean.Sel.Zip(clean.Sel.Skip(1), (a, b) => a < b).All(x => x), $"{c}: selection is not strictly ascending");
+            if (c.Kind == IdxKind.Continuous && c.Arm == Arm.F32)
+            {
+                // the baseline itself equals a double reference where scores are far enough apart
+                var score = new double[c.Visible];
+                for (int j = 0; j < c.Visible; j++)
+                    for (int h = 0; h < c.Heads; h++)
+                    {
+                        double d = 0; for (int e = 0; e < c.Dim; e++) d += qr[h * c.Dim + e] * kd[j * c.Dim + e];
+                        score[j] += Math.Max(d, 0) * wr[h] * scale;
+                    }
+                var expect = Enumerable.Range(0, c.Visible).OrderByDescending(j => score[j]).ThenBy(j => j).Take(c.TopK).OrderBy(j => j).ToArray();
+                Assert.True(Differ(clean.Sel, expect) <= 2, $"{c}: differs from the double reference in {Differ(clean.Sel, expect)} positions");
+            }
+            if (c.Visible >= 16512 || c.Visible >= Lim - 1)
+            {
+                foreach (uint mut in new uint[] { 2, 3, 4, 5 })
+                {
+                    var m = DeepRun(rig, "nemochonk_indexer_select", c, kw, qw, ww, scale, mut);
+                    bool changed = m.Count != clean.Count || Differ(m.Sel, clean.Sel) > 0;
+                    if (changed) { died[mut]++; _output.WriteLine($"   mutant {mut} changes the selection ({Differ(m.Sel, clean.Sel)} positions)"); }
+                    // a mutant that is DEFINED to act on a case must die there
+                    if (mut == 3 && c.Kind == IdxKind.NearTies && c.Visible == 16512 && c.Arm == Arm.F16 && c.Dim == 128) Assert.True(changed, $"{c}: mutant 3 (no boundary recompute) survived near ties");
+                    if (mut == 2 && c.Kind == IdxKind.ExactTies && c.Visible == 16512 && c.Dim == 128) Assert.True(changed, $"{c}: mutant 2 (wrong tie-break) survived exact ties");
+                    if (mut == 4 && c.Kind == IdxKind.MixedSign && c.Visible == 16512) Assert.True(changed, $"{c}: mutant 4 (F16 key without the monotone order) survived mixed-sign scores");
+                    if (mut == 5 && c.Kind == IdxKind.TopLast && c.Visible == Lim + 1) Assert.True(changed, $"{c}: mutant 5 (capacity threshold one past) survived");
+                    if (mut == 5 && c.Visible != Lim + 1) Assert.True(!changed, $"{c}: mutant 5 changed a case it must not touch");
+                }
+            }
+        }
+        _output.WriteLine($"mutants that changed the selection somewhere: tie-break {died[2]}, no-boundary {died[3]}, F16-key {died[4]}, threshold {died[5]}");
+        Assert.All(died.Values, v => Assert.True(v > 0));
+    }
+
     /// <summary>
     /// MQA on every arm (F32 / F16 / BF16 activations) at the production head dim (256: vector path) and at head dim 100 (scalar fallback, K cache exactly 60,200 bytes of 301 keys
     /// rounded up to 16 bytes as the host allocates it), dense and with an indexer list, against a double reference built from the activations the arm actually stores.

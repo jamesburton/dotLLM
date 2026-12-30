@@ -23,6 +23,7 @@ UNITS = [
     ("nemochonk_layernorm", "nemochonk_layernorm.glsl", []),
     ("nemochonk_rmsnorm", "nemochonk_rmsnorm.glsl", []),
     ("nemochonk_indexer_select", "nemochonk_indexer_select.glsl", []),
+    ("nemochonk_indexer_select_leg", "nemochonk_indexer_select.glsl", ["IDX_LEGACY"]),   # the pre-#2519 5-pass kernel: prefill chunks, and the test baseline
     ("nemochonk_mqa", "nemochonk_mqa.glsl", []),
     # shared olala bodies
     ("nemochonk_gemv_q8_0", "olala_gemv.glsl", ["WT_Q8_0", "NC_RELU_CLAMP"]),
