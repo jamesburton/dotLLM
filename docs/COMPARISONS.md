@@ -37,7 +37,7 @@ baseline, `b87ca7225` = the PrismML llama.cpp fork (CUDA; the only llama.cpp tha
 | Qwen3.6-35B-A3B UD-Q4_K_M | Vulkan, Strix Halo | plain / MTP K=2..4 (opt-in) | 0.88 / 0.62-0.85 (superseded, see 2.4) | [2.4](#24-qwen36-35b-a3b-vulkan-strix-halo) |
 | Muse Glimmer 1.5 30B INT4 Q4_K, Devstral-24B Q4_K_M, Llama-3.1-8B Q4_K_M (2026-12-19, llama.cpp `79513e8`) | Vulkan, Strix Halo 8060S | pp512, defaults / with opt-in `DOTLLM_VK_Q4_K_PREFILL_Q8_1=1` (medians) | 0.65 / 0.86, 0.48 / 0.67, 0.64 / 0.77 (Llama: round 1 only) | PR #2436 |
 | Qwen4-35B-A3B UD-Q4_K_M (qwen4exp) | Vulkan, Strix Halo 8060S, 2026-12-30 | tg64 @ 0 / 4K / 8K, F16 KV / tq8 KV (the Vulkan default) | 1.06-1.15 / 1.09-1.29 / **1.08-1.17**; tq8 1.04-1.15 / 1.10-1.29 / **1.13-1.22** | [2.13](#213-qwen4-35b-a3b-ud-q4_k_m-decode-at-depth-vulkan-strix-halo) |
-| Mistral 5 Nano 95B-A7B MXFP4-Q8_0 (`nemochonk`) | Vulkan, Strix Halo 8060S | pp512 / tg64 (random-id prompt) | 0.80-1.07 / 0.71-0.73 | [2.12](#212-mistral-5-nano-95b-a7b-mxfp4-q8_0-vulkan-strix-halo) |
+| Mistral 5 Nano 95B-A7B MXFP4-Q8_0 (`nemochonk`) | Vulkan, Strix Halo 8060S | pp512 / tg64 (random-id prompt) | 0.80-1.07 / 0.88-0.92 (0.79-0.83 at 4K depth) | [2.12](#212-mistral-5-nano-95b-a7b-mxfp4-q8_0-vulkan-strix-halo), [2.12.1](#2121-decode-2517) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo 8060S | pp512 / pp2048 / tg128 | 0.86 / 0.72 / 0.94-0.96 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo | pp16384 / pp32768 / tg @32K | before #1572: **0.31 / 0.21 / 0.47**; after the sliding-window fix and #1666 (contended session, 2.10): ~0.5-0.63 / ~0.46-0.48 / ~1.1 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo, **2026-11-09 re-measure after #1687** | pp16384 / pp32768 / tg64 @16K | **0.89 / 0.91 / 0.80** (supersedes the two rows above for the deep rows) | [2.11](#211-bench-round-2026-11-09-twil-8b-lfm3-pr-replays) |
@@ -337,9 +337,50 @@ engines prefill random ids (llama-bench's stream; see the prompt-source note abo
 
 - pp512 for the current code (#2506) is 0.80-1.07x llama.cpp: 524-542 against llama.cpp's 509-659 across the four sessions, or 1.03-1.07x within its own
   session. llama.cpp's pp512 on this box swings about 30 % between sessions, so quote the range.
-- tg64 is 0.71-0.73x (same session). Decode is the open lever; #2506 does not change it.
+- tg64 is 0.71-0.73x (same session) at #2506. Decode was the open lever; #2517 (section 2.12.1) moves it to 0.88-0.92x.
 - Quality at the same code: KL against the llama.cpp CPU oracle is 1.52e-3 at ctx 512 and 1.08e-3 at ctx 4096. Greedy ids match the CPU host on 3 of 4
   prompts and llama.cpp on the fourth. See [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md).
+
+#### 2.12.1 Decode (#2517)
+
+Source: issue #2517, 2026-12-30. Same model, GPU, dotLLM build line and llama.cpp build (`bbc3aab (179)`, `llama-bench -ngl 99 -p 0 -n 128 -d 0,4096 -r 3`) as 2.12.
+dotLLM `bench --device vulkan -p 16 -n 128 --depth-list 0,4096 -r 3` (the CSV rows record `issue2517-<hash>`; no `--random-ids`, which does not combine with
+a depth). ResourceLock `gpu` held, no other model resident, no foreign GPU process (dotnet/llama/ollama census before and after every block: unchanged). Blocks
+alternated (new, llama.cpp, old, new, llama.cpp, old), 60 s idle between blocks, one discarded warm-up. "old" is `origin/dev` `4ad985758` (the #2506 code); "new" is
+the first two commits of the #2517 PR (`b3c1189a`, then `bff55a06`, which adds the depth kernels). tg128 tok/s, median of three reps.
+
+| engine | tg128 depth 0 | tg128 depth 4096 |
+|---|---|---|
+| dotLLM old (`4ad985758`), 2 blocks | 24.0, 23.5 | 16.6, 16.0 |
+| dotLLM `b3c1189a` (router + MXFP4 expert kernels), 2 blocks | 27.8, 28.0 | 18.5, 18.3 |
+| dotLLM `bff55a06` (+ indexer / MQA vector kernels), 2 blocks in a later session | 28.1, 28.0 | 23.4, 23.2 |
+| llama.cpp Vulkan `bbc3aab`, 3 blocks (two sessions) | 31.60 +/- 0.28, 30.59 +/- 0.52, 31.98 +/- 0.09 | 29.63 +/- 0.80, 28.52 +/- 0.92, 28.15 +/- 2.88 |
+
+- Depth 0: 0.72x before, **0.88-0.92x** after (28.0 against 30.6-32.0). Depth 4096: 0.54-0.58x before, **0.79-0.83x** after (23.2-23.4 against 28.2-29.6).
+  Still below 1.0x on both; see the open levers below. Cross-session comparisons are not made: the third dotLLM row ran in a second session against that session's own llama.cpp block (31.98 / 28.15).
+- Stage profile (`DOTLLM_NEMOCHONK_VK_STAGE_PROFILE=1`, GPU timestamps between stages inside the one decode command buffer; -p 16 -n 64, depth 16, ms per token,
+  dispatches that overlap with no barrier between them are charged to the later stamp, so read neighbours together):
+
+  | stage | old | after |
+  |---|---|---|
+  | SSM q/k/v projections (32 layers, 55 MB each) | 8.7 | 8.1 (about 200 GB/s, the bandwidth floor) |
+  | MoE router + latent down (28 layers) | 5.2 | 2.2 |
+  | routed experts up (MXFP4) | 4.6 | 2.3 |
+  | routed experts down (MXFP4) | 3.4 | 2.4 |
+  | LM head | 4.0 | 3.8 (855 MB, the bandwidth floor) |
+  | shared expert up + down | 3.6 | 3.4 |
+  | hyper-connection reads | 1.0 | 1.3-2.3 (noise from overlap) |
+  | SSM scan, SSM out, dense FFN, attention projections, the rest | 6.8 | 6.0 |
+  | total GPU | 37.3 | about 30.5 |
+
+  Wall time per token is about 4 ms above the GPU total at depth 0 (command-buffer record and submit, logits download and sampling).
+- Depth: the lightning indexer (one workgroup, five recomputing passes over 4112 keys, one 4-byte load at a time) and the MQA kernel (16 workgroups, serial 4-byte /
+  2-byte loads) cost about 2.3 ms per attention layer at depth 4096 (+18 ms per token). The vectorised versions read the key row once for all heads in 16-byte
+  loads and keep four keys in flight; per-token cost at depth 4096 falls from +18 ms to about +7 ms. The arithmetic order is unchanged, so the scores are bit-identical.
+- Quality at the final code: KL against the llama.cpp CPU oracle 1.524e-3 (ctx 512 x 8, top-1 98.53 %) and 1.075e-3 (ctx 4096, top-1 98.09 %), gate 0.0389; greedy
+  ids 48/48 on capital / count / code and the recorded `story` near-tie (accepted only on llama.cpp's own ids), identical to the numbers before #2517.
+- Open: the SSM and LM-head projections already stream at the device's bandwidth, so decode cannot reach llama.cpp without removing launch / barrier gaps and the
+  host wall overhead (about 4 ms), shaving the router and the expert down GEMV further (one workgroup per row at 99 us for 16.7 MB), and cutting the indexer's five passes.
 
 ### 2.14 Neutrino-2 (Inkling-2-Mini) on Vulkan vs the NVFP4 GGUF, Strix Halo
 
