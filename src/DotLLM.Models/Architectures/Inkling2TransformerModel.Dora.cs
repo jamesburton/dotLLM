@@ -59,23 +59,36 @@ public sealed unsafe partial class Inkling2TransformerModel
             float ku = lw.GateUpScale.IsEmpty ? 1f : lw.GateUpScale.Span[e];
             return new DoraBaseSite(lw.GateUp + (nint)(e * lw.GateUpExpertBytes + (kind == "up_proj" ? ff * rowBytes : 0)), lw.GateUpQt, ff, H, ku);
         }
+        return MatOf(layer, proj) is { } m ? FromMat(m) : null;
+    }
+
+    /// <summary>The dense projection (attention, router, controllers) <paramref name="proj"/> of <paramref name="layer"/> as the forward multiplies it, or null when the layer has none.</summary>
+    private MatRef? MatOf(int layer, string proj)
+    {
+        var lw = _layers[layer];
         if (Inkling2Lora.TryParseControllerSite(proj, out int ctrl, out int mat))
-            return lw.Loop is { } loop ? FromMat(mat == 0 ? loop.Down[ctrl] : mat == 1 ? loop.Gain[ctrl] : loop.Forget[ctrl]) : null;
+            return lw.Loop is { } loop ? (mat == 0 ? loop.Down[ctrl] : mat == 1 ? loop.Gain[ctrl] : loop.Forget[ctrl]) : null;
         return proj switch
         {
-            "q_proj" => FromMat(lw.Wq),
-            "k_proj" => FromMat(lw.Wk),
-            "v_proj" => FromMat(lw.Wv),
-            "o_proj" => FromMat(lw.Wo),
-            "gate_attn" => FromMat(lw.Gate),
-            "attn_sink_proj" => FromMat(lw.Sink),
-            "rel_proj" => FromMat(lw.Rel),
-            "k_conv_proj" => lw.Local ? null : FromMat(lw.KConvProj),
-            "v_conv_proj" => lw.Local ? null : FromMat(lw.VConvProj),
-            Inkling2Lora.Router => FromMat(lw.Router),
+            "q_proj" => lw.Wq,
+            "k_proj" => lw.Wk,
+            "v_proj" => lw.Wv,
+            "o_proj" => lw.Wo,
+            "gate_attn" => lw.Gate,
+            "attn_sink_proj" => lw.Sink,
+            "rel_proj" => lw.Rel,
+            "k_conv_proj" => lw.Local ? null : lw.KConvProj,
+            "v_conv_proj" => lw.Local ? null : lw.VConvProj,
+            Inkling2Lora.Router => lw.Router,
             _ => null,
         };
     }
+
+    /// <summary>Test seam: the Neutrino-2 decoder behind a dense site, or null when the site reads the GGUF.</summary>
+    internal DotLLM.Models.Neutrino2.IExternalLinear? ExternalLinearOf(int layer, string proj) => MatOf(layer, proj)?.Ext;
+
+    /// <summary>Test seam: the Neutrino-2 expert decoder of <paramref name="layer"/>, or null when the experts read the GGUF.</summary>
+    internal DotLLM.Models.Neutrino2.Neutrino2Experts? ExpertDecoderOf(int layer) => _layers[layer].N2Experts;
 
     private static DoraBaseSite? FromMat(MatRef m)
         => m.Ext is { } ext ? new DoraBaseSite(0, default, m.Out, m.In, 1f, (row, dst) => ext.Row(row, dst))
