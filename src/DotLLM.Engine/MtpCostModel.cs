@@ -282,6 +282,42 @@ public interface IMtpDraftContinuation
 }
 
 /// <summary>
+/// The confidence stop rule for pinned-greedy (temperature 0, #2479) requests: the same inequality as <see cref="MtpRoundController.ShouldExtend"/>, but with NO clock.
+/// The round cost is the fixed model <c>cost(k) = 1 + rowCost * k</c> (one base step plus a constant per drafted row) and the next position's acceptance is taken
+/// to be the draft just made (<c>pTop</c>, persistence). Everything is a function of the draft confidences of the round, so the same model, prompt and
+/// arguments give the same truncations in every run and every process (the measured controller's cost model moves with the machine and cannot offer that).
+/// Stateless across rounds (the chain restarts at draft 0), so one instance per request is safe to reuse.
+/// </summary>
+public sealed class MtpFixedDraftRule : IMtpDraftContinuation
+{
+    /// <summary>Relative cost of one more drafted row (head step plus a verify row) against a base round: a default, not a fit to one machine (override <c>DOTLLM_MTP_CONF_GATE_ROWCOST</c>).</summary>
+    public const double DefaultRowCost = 0.3;
+
+    private readonly double _rowCost;
+    private double _chain = 1, _expected = 1;
+
+    /// <summary>Creates the rule with <paramref name="rowCost"/> (the default when null or not a positive finite number).</summary>
+    public MtpFixedDraftRule(double? rowCost = null)
+        => _rowCost = rowCost is { } c && double.IsFinite(c) && c > 0 ? c : DefaultRowCost;
+
+    /// <summary>The rule configured from <c>DOTLLM_MTP_CONF_GATE_ROWCOST</c> (a positive number; anything else is the default).</summary>
+    public static MtpFixedDraftRule FromEnvironment()
+        => new(double.TryParse(Environment.GetEnvironmentVariable("DOTLLM_MTP_CONF_GATE_ROWCOST"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double v) ? v : null);
+
+    /// <inheritdoc/>
+    public bool ContinueDrafting(int draftIndex, float topProb, int maxK)
+    {
+        if (draftIndex == 0) { _chain = 1; _expected = 1; }
+        if (!float.IsFinite(topProb)) return true;
+        _chain *= Math.Clamp(topProb, 0f, 1f);
+        _expected += _chain;
+        int drafted = draftIndex + 1;
+        if (drafted + 1 > Math.Min(maxK, MtpCostModel.MaxK)) return true;
+        return MtpRoundController.ShouldExtend(_expected, _chain, Math.Clamp(topProb, 0f, 1f), 1 + _rowCost * drafted, 1 + _rowCost * (drafted + 1));
+    }
+}
+
+/// <summary>
 /// Per-request MTP round policy on top of an <see cref="MtpCostModel"/>: warms up at the configured K, then follows the model's best K, re-measures
 /// a neighbouring K now and then so the model cannot go stale, and says when the request should drop to plain decode because MTP is measurably slower.
 /// </summary>

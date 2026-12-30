@@ -40,6 +40,42 @@ public sealed class MtpDraftConfidenceGateTests
         return r;
     }
 
+    [Theory]
+    [InlineData(0.5f, false)]   // 0.5^2 / 1.5 against a row cost of 0.3: not worth a second row
+    [InlineData(0.9f, true)]
+    public void FixedRule_FirstDraft_StopsOnLowConfidenceOnly(float p, bool expectContinue)
+        => Assert.Equal(expectContinue, new MtpFixedDraftRule().ContinueDrafting(0, p, 3));
+
+    [Fact]
+    public void FixedRule_IsAPureFunctionOfTheConfidences_AcrossRoundsAndInstances()
+    {
+        float[][] rounds = [[0.95f, 0.9f], [0.6f, 0.9f], [0.99f, 0.5f], [0.3f, 0.3f]];
+        List<bool> Decisions(MtpFixedDraftRule rule)
+        {
+            var d = new List<bool>();
+            foreach (var r in rounds)
+                for (int i = 0; i < r.Length; i++) { Thread.Sleep(1); d.Add(rule.ContinueDrafting(i, r[i], 3)); }
+            return d;
+        }
+        var first = Decisions(new MtpFixedDraftRule());
+        Assert.Equal(first, Decisions(new MtpFixedDraftRule()));
+        var reused = new MtpFixedDraftRule();
+        Assert.Equal(first, Decisions(reused));
+        Assert.Equal(first, Decisions(reused));   // the chain restarts at draft 0: a reused instance repeats
+        Assert.Contains(true, first);
+        Assert.Contains(false, first);
+    }
+
+    [Fact]
+    public void FixedRule_GateTruncatesTheDecoder_LikeAnyContinuation()
+    {
+        using var model = Model(0.3f);
+        var dec = new MtpSpeculativeDecoder { DraftContinuation = new MtpFixedDraftRule(), UseDraftConfidenceGate = true };
+        var r = Round(model, dec, 3, null, out _);
+        Assert.Equal(1, r.DraftedCount);
+        Assert.Equal(1, dec.GatedTruncations);
+    }
+
     [Fact]
     public void LowConfidence_TruncatesTheRound_AndTheVerifyHasFewerRows()
     {
