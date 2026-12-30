@@ -11,29 +11,55 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly  buffer BufQ   { ACT_T iq[]; };    // [T][heads * dim]
 layout(set = 0, binding = 1, std430) readonly  buffer BufW   { ACT_T iw[]; };    // [T][heads] (unscaled)
-layout(set = 0, binding = 2, std430) readonly  buffer BufKey { uint keyw[]; };   // [cap][dim] F16, two per word
+layout(set = 0, binding = 2, std430) readonly  buffer BufKey { uvec4 keyv[]; };  // [cap][dim] F16, eight per uvec4 (two per word)
+uint keyWord(uint i) { return keyv[i >> 2u][i & 3u]; }
 layout(set = 0, binding = 3, std430) writeonly buffer BufSel { uint sel[]; };    // [T][topK]
 layout(set = 0, binding = 4, std430) writeonly buffer BufCnt { uint cnt[]; };    // [T]
 layout(push_constant) uniform PushConstants { uint T; uint basePos; uint heads; uint dim; uint topK; float scale; uint mut; } pc;
 
-shared float sq[1024];
+shared vec4 sq4[256];   // the query row, [heads * dim <= 1024] floats as vec4 (#2517: vector LDS reads)
 shared float sw[16];
 shared uint hist[256];
 shared uint sTot[64];
 shared uint sSel[3];
 
+// #2517: the key row is read as 16-byte vectors and ONCE for all heads (the scalar loop re-read it per head and waited on every 4-byte load: ~2 ms per layer at
+// depth 4096, one workgroup per query row at decode). Per head the arithmetic is the scalar loop's: elements ascending, one fma each, heads summed in order, so the
+// scores (and so the selection) are bit-identical. dim % 8 == 0 and heads <= 8 take the vector path; any other shape keeps the scalar loop.
 float score(uint j) {
-    uint words = pc.dim >> 1u, kb = j * words;
+    uint words = pc.dim >> 1u;
     float s = 0.0;
-    for (uint h = 0u; h < pc.heads; ++h) {
-        float d = 0.0;
-        uint qb = h * pc.dim;
-        for (uint w = 0u; w < words; ++w) {
-            vec2 k2 = unpackHalf2x16(keyw[kb + w]);
-            d = fma(sq[qb + 2u * w], k2.x, d);
-            d = fma(sq[qb + 2u * w + 1u], k2.y, d);
+    if ((words & 3u) == 0u && pc.heads <= 8u) {
+        uint kb4 = (j * words) >> 2u, chunks = words >> 2u;
+        float d[8];
+        [[unroll]] for (uint h = 0u; h < 8u; ++h) d[h] = 0.0;
+        for (uint c = 0u; c < chunks; ++c) {
+            uvec4 kk = keyv[kb4 + c];
+            vec2 a = unpackHalf2x16(kk.x), b = unpackHalf2x16(kk.y), cc = unpackHalf2x16(kk.z), e = unpackHalf2x16(kk.w);
+            [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+                if (h < pc.heads) {
+                    uint qb4 = ((h * pc.dim) >> 2u) + 2u * c;
+                    vec4 q0 = sq4[qb4], q1 = sq4[qb4 + 1u];
+                    float x = d[h];
+                    x = fma(q0.x, a.x, x); x = fma(q0.y, a.y, x); x = fma(q0.z, b.x, x); x = fma(q0.w, b.y, x);
+                    x = fma(q1.x, cc.x, x); x = fma(q1.y, cc.y, x); x = fma(q1.z, e.x, x); x = fma(q1.w, e.y, x);
+                    d[h] = x;
+                }
+            }
         }
-        s = fma(max(d, 0.0), sw[h], s);
+        for (uint h = 0u; h < pc.heads; ++h) s = fma(max(d[h], 0.0), sw[h], s);
+    } else {
+        uint kb = j * words;
+        for (uint h = 0u; h < pc.heads; ++h) {
+            float d = 0.0;
+            uint qb = h * pc.dim;
+            for (uint w = 0u; w < words; ++w) {
+                vec2 k2 = unpackHalf2x16(keyWord(kb + w));
+                d = fma(sq4[(qb + 2u * w) >> 2u][(qb + 2u * w) & 3u], k2.x, d);
+                d = fma(sq4[(qb + 2u * w + 1u) >> 2u][(qb + 2u * w + 1u) & 3u], k2.y, d);
+            }
+            s = fma(max(d, 0.0), sw[h], s);
+        }
     }
     return s == 0.0 ? 0.0 : s;   // -0 -> +0: the CPU's float compare treats them as equal
 }
@@ -58,7 +84,7 @@ void main() {
     uint k = pc.mut == 1u ? max(1u, pc.topK / 2u) : pc.topK;
     if (visible <= k) { if (tid == 0u) cnt[r] = 0u; return; }
     uint qn = pc.heads * pc.dim;
-    for (uint i = tid; i < qn; i += 256u) sq[i] = actToF(iq[r * qn + i]);
+    for (uint i = tid; i < qn; i += 256u) sq4[i >> 2u][i & 3u] = actToF(iq[r * qn + i]);
     if (tid < pc.heads) sw[tid] = actToF(iw[r * pc.heads + tid]) * pc.scale;
     barrier();
 

@@ -65,6 +65,14 @@ internal enum NemoChonkVkMutant
     Mxfp4NibbleSwap,
     /// <summary>MXFP4 E8M0 scale one exponent too high (routed experts).</summary>
     Mxfp4ScaleOffByOne,
+    /// <summary>One-lane-per-block routed-expert kernels (#2517): the last block of every row dropped.</summary>
+    Mxfp4DecDropLastBlock,
+    /// <summary>One-lane-per-block routed down kernel (#2517): the routing weights replaced by 1.</summary>
+    Mxfp4DecIgnoreSlotWeight,
+    /// <summary>One-lane-per-block routed-expert kernels (#2517): every block read as if 4-byte aligned (no funnel shift).</summary>
+    Mxfp4DecNoFunnel,
+    /// <summary>One-lane-per-block routed down kernel (#2517), host side: the expert-id and routing-weight buffers bound in swapped order.</summary>
+    Mxfp4DecSwapSelBindings,
     /// <summary><c>ffn_latent_down</c> fed from the post-mixer FFN read instead of the pre-mixer MoE read.</summary>
     LatentDownFromFfnRead,
     /// <summary>The expert selection ignores <c>exp_probs_b</c> (a zero bias is bound).</summary>
@@ -408,9 +416,12 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         foreach (var l in _layers)
         {
             if (l.IsSsm) continue;
-            l.KCache = Grow(l.KCache, (long)cap * _hd * 2, (long)_kvCapacity * _hd * 2);
-            l.VCache = Grow(l.VCache, (long)cap * _hd * 2, (long)_kvCapacity * _hd * 2);
-            l.IKCache = Grow(l.IKCache, (long)cap * _id * 2, (long)_kvCapacity * _id * 2);
+            // The K and indexer-key caches are read as uvec4 (16-byte) vectors by the MQA / indexer kernels, and their scalar fallbacks (head dim % 8 != 0) index into
+            // the last vector: round the allocation up to 16 bytes so no read ends mid-vector (out-of-range reads of a partial vector are undefined / zero under robustness).
+            static long R16(long b) => (b + 15) & ~15L;
+            l.KCache = Grow(l.KCache, R16((long)cap * _hd * 2), (long)_kvCapacity * _hd * 2);
+            l.VCache = Grow(l.VCache, R16((long)cap * _hd * 2), (long)_kvCapacity * _hd * 2);
+            l.IKCache = Grow(l.IKCache, R16((long)cap * _id * 2), (long)_kvCapacity * _id * 2);
         }
         _kvCapacity = cap;
         foreach (var k in _kernels.Values) k.InvalidateDescriptorCache();
@@ -530,6 +541,51 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             Math.Min(groups, 65535u), (groups + 65534u) / 65535u, 1, _st, upd);
     }
 
+    /// <summary>Layers recorded before the decode forward's first fence-free submit (#2517); 0 disables. <c>DOTLLM_NEMOCHONK_VK_DECODE_SPLIT_LAYERS</c>, default 1.</summary>
+    // DOTLLM_NEMOCHONK_VK_DECODE_SPLIT_LAYERS: layers the nemochonk Vulkan host records before the decode forward's first fence-free submit, so the GPU starts while the host records the rest (default 1; 0 disables it).
+    internal static int DecodeSplitLayers { get; set; } =
+        int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_DECODE_SPLIT_LAYERS"), out int dsl) && dsl >= 0 ? dsl : 1;
+
+    /// <summary>Chunks of at most this many rows take the mid-forward submit (decode and small speculative/verify chunks; prefill records far less than it computes).</summary>
+    private const int DecodeSplitMaxRows = 8;
+
+    /// <summary>The one-lane-per-block MXFP4 routed-expert GEMVs of the F16 arm (#2517); <c>DOTLLM_NEMOCHONK_VK_MX_DEC=0</c> restores the olala bodies (A/B and mutant controls).</summary>
+    // DOTLLM_NEMOCHONK_VK_MX_DEC: 0 sends the nemochonk Vulkan routed-expert MXFP4 GEMVs (F16 arm) back through the olala one-workgroup-per-row bodies instead of the one-lane-per-block decode kernels (default on).
+    private static readonly bool s_mxDecode = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_MX_DEC") != "0";
+
+    /// <summary>Per-instance switch of the one-lane-per-block routed-expert GEMVs (default from <c>DOTLLM_NEMOCHONK_VK_MX_DEC</c>); a test seam for the A/B against the olala bodies.</summary>
+    internal bool MxDecodeKernels { get; set; } = s_mxDecode;
+
+    /// <summary>Test hook (#2517): routed-expert projections (up and down each count one) recorded through the one-lane-per-block kernels since construction.</summary>
+    internal long MxDecDispatches { get; private set; }
+    private const int MxUpRowsPerGroup = 8, MxDownRowsPerGroup = 1;
+
+    /// <summary>
+    /// Opt-in decode stage profile (#2517, <c>DOTLLM_NEMOCHONK_VK_STAGE_PROFILE=1</c>, single-token chunks only): GPU timestamps between stages inside the one
+    /// decode command buffer (no extra submit or fence), reported at process exit. Off = one bool test per mark.
+    /// </summary>
+    // DOTLLM_NEMOCHONK_VK_STAGE_PROFILE: 1 prints a per-stage GPU-timestamp table of the nemochonk Vulkan decode forward (single-token chunks) to stderr at process exit; diagnostic, off by default.
+    private static readonly bool s_stageProfile = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_STAGE_PROFILE") == "1";
+    private VulkanStageTimestamps? _ts;
+    private bool _spOn, _spHooked;
+
+    private void Sp(string label)
+    {
+        if (_spOn) _ts!.Mark(_cmd, label);
+    }
+
+    private void ReportStageProfile()
+    {
+        if (_ts is null || _ts.Totals.Count == 0) return;
+        var t = _ts.Totals;
+        int tokens = t.TryGetValue("embed", out var e) ? e.Count : 1;
+        double total = t.Sum(kv => kv.Value.Ms);
+        Console.Error.WriteLine($"[nemochonk-vk stage profile] GPU timestamps, decode tokens={tokens}");
+        foreach (var kv in t.OrderByDescending(kv => kv.Value.Ms))
+            Console.Error.WriteLine($"  {kv.Key,-18} {kv.Value.Ms / tokens,8:F3} ms/tok  n/tok {(double)kv.Value.Count / tokens,6:F1}  {100 * kv.Value.Ms / total,5:F1} %");
+        Console.Error.WriteLine($"  TOTAL {total / tokens:F2} ms/tok");
+    }
+
     private void Flush()
     {
         _submit.SubmitAndWait();
@@ -643,13 +699,21 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         _cmd = _submit.CommandBuffer;
         KernelSupport.HostToComputeBarrier(_cmd);
         _pendingW.Clear(); _pendingR.Clear();
+        _spOn = s_stageProfile && Tc == 1 && Trace is null;
+        if (_spOn)
+        {
+            _ts ??= new VulkanStageTimestamps(_device);
+            if (!_spHooked) { _spHooked = true; AppDomain.CurrentDomain.ProcessExit += (_, _) => ReportStageProfile(); }
+            _ts.Begin(_cmd);
+            _spOn = _ts.Available;
+        }
 
         if (!RecordEmbeddingWithLora(ids))
         {
             var emb = Kernel("nemochonk_embed", 3, 2);
             Run(emb, 1u << 2, [(uint)_hidden, (uint)Tc], (uint)Tc, 1, 1, _embed.Buf, _ids, _st);
         }
-        TraceBuf("embd", _st, Tc, _hidden);
+        TraceBuf("embd", _st, Tc, _hidden); Sp("embed");
 
         bool lateRoute = Mutant == NemoChonkVkMutant.MoeReadAfterMixer;
         foreach (var l in _layers)
@@ -657,22 +721,31 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             HcRead(l.AttnRead, l.AttnNorm, _cur, Tc);
             TraceBuf($"attn_norm-{l.Index}", _cur, Tc, _hidden);
             if (l.IsMoe && !lateRoute) HcRead(l.MoeRead!, l.PreExpNorm!, _moeIn, Tc);
+            Sp("hc_read");
             if (l.IsSsm) RecordSsm(l, Tc); else RecordAttention(l, Tc, basePos);
             TraceBuf($"mixer_out-{l.Index}", _mix, Tc, _hidden);
-            HcWrite(l.AttnMix, l.AttnWrite, _mix, Tc);
+            HcWrite(l.AttnMix, l.AttnWrite, _mix, Tc); Sp("hc_write");
             if (l.HasFfn)
             {
                 if (l.IsMoe && lateRoute) HcRead(l.MoeRead!, l.PreExpNorm!, _moeIn, Tc);
-                HcRead(l.FfnRead!, l.FfnNorm!, _cur, Tc);
+                HcRead(l.FfnRead!, l.FfnNorm!, _cur, Tc); Sp("hc_read");
                 if (l.IsMoe) RecordMoe(l, Tc); else RecordDense(l, Tc);
                 TraceBuf($"ffn_out-{l.Index}", _mix, Tc, _hidden);
-                HcWrite(l.FfnMix!, l.FfnWrite!, _mix, Tc);
+                HcWrite(l.FfnMix!, l.FfnWrite!, _mix, Tc); Sp("hc_write");
             }
             if (Trace is not null)
             {
                 TraceBuf($"l_out-{l.Index}", _st, Tc, _hidden);
                 TraceBuf($"l_out_s1-{l.Index}", _st, Tc, _hidden, (long)Tc * _hidden);
                 TraceBuf($"l_out_s2-{l.Index}", _st, Tc, _hidden, 2L * Tc * _hidden);
+            }
+            // #2517: submit the first layers WITHOUT waiting, so the GPU runs while the host records the other ~40 layers of a short (decode) forward (~4-5 ms of
+            // host recording that was fully exposed in front of the GPU work). The hazard sets are kept: the barrier the next conflicting dispatch records orders it
+            // after everything already submitted (same queue), so results are bit-identical.
+            if (Tc <= DecodeSplitMaxRows && DecodeSplitLayers > 0 && l.Index + 1 == DecodeSplitLayers && Trace is null)
+            {
+                _submit.SplitSubmitPipelined(3);
+                _cmd = _submit.CommandBuffer;
             }
         }
 
@@ -689,10 +762,12 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             HcRead(_headRead, _outputNorm, _cur, Tc);
             TraceBuf("result_norm", _cur, Tc, _hidden);
             long xOff = lastOnly ? (long)(Tc - 1) * _hidden : 0;
+            Sp("head_norm");
             Gemv(_output, _cur, logits, logitRows, f32Out: true, xOff: xOff);
-            RecordHeadLora(logits, logitRows, xOff);
+            RecordHeadLora(logits, logitRows, xOff); Sp("lm_head");
         }
         _submit.SubmitAndWait();
+        if (_spOn) { _ts!.Collect(); _spOn = false; }
         if (logits is not null)
         {
             _device.Download(logits, logitsDst);
@@ -741,22 +816,24 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         Gemv(l.Q, _cur, _sq, T); LoraDense(l, S.AttnQ, l.Q, _cur, _sq, T);
         Gemv(l.K, _cur, _sk, T); LoraDense(l, S.AttnK, l.K, _cur, _sk, T);
         Gemv(l.V, _cur, _sv, T); LoraDense(l, S.AttnV, l.V, _cur, _sv, T);   // k / v / q deltas join before the causal conv
+        Sp("ssm_qkv");
         var conv = Kernel("nemochonk_conv", 6, 6);
         Run(conv, (1u << 4) | (1u << 5), [(uint)T, (uint)_C, (uint)l.Q.Out, (uint)l.K.Out, (uint)l.V.Out, (uint)_n.SsmConvKernel],
             (uint)((_C + 255) / 256), 1, 1, _sq, _sk, _sv, l.Conv1d!, l.ConvState!, _conv);
+        Sp("ssm_conv");
         Gemv(l.Beta!, _cur, _beta, T); LoraDense(l, S.SsmBeta, l.Beta!, _cur, _beta, T);        // before the scan's sigmoid
         Gemv(l.Alpha!, _cur, _alpha, T); LoraDense(l, S.SsmAlpha, l.Alpha!, _cur, _alpha, T);  // before the scan's softplus
         TraceBuf($"ssm_beta-{l.Index}", _beta, T, l.Beta!.Out);
-        TraceBuf($"ssm_alpha-{l.Index}", _alpha, T, l.Alpha!.Out);
+        TraceBuf($"ssm_alpha-{l.Index}", _alpha, T, l.Alpha!.Out); Sp("ssm_ab");
         var scan = Kernel("nemochonk_gdp_scan", 7, 7, (uint)_d, (uint)_vv);
         bool clampOn = _n.SsmDecayMin is not null && Mutant != NemoChonkVkMutant.DecayClampOff;
         Run(scan, (1u << 5) | (1u << 6), [(uint)T, (uint)_hs, (uint)_r, (uint)_C, MutCode(), clampOn ? 1u : 0u, F(_n.SsmDecayMin ?? 0f)],
             (uint)_hs, 1, 1, _conv, _beta, _alpha, l.SsmA!, l.DtBias!, l.SsmState!, _so);
-        TraceBuf($"gdp_out-{l.Index}", _so, T, _hs * _vv);
-        Gemv(l.Gate!, _cur, _sgate, T); LoraDense(l, S.AttnGate, l.Gate!, _cur, _sgate, T);   // before ssm_out's SiLU
+        TraceBuf($"gdp_out-{l.Index}", _so, T, _hs * _vv); Sp("ssm_scan");
+        Gemv(l.Gate!, _cur, _sgate, T); LoraDense(l, S.AttnGate, l.Gate!, _cur, _sgate, T); Sp("ssm_gate");   // before ssm_out's SiLU
         var post = Kernel("nemochonk_ssm_out", 4, 3);
-        Run(post, 1u << 3, [(uint)_hs, (uint)_vv, F(_eps)], (uint)_hs, (uint)T, 1, _so, _sgate, l.SsmNorm!, _son);
-        Gemv(l.Out, _son, _mix, T); LoraDense(l, S.AttnOutput, l.Out, _son, _mix, T);
+        Run(post, 1u << 3, [(uint)_hs, (uint)_vv, F(_eps)], (uint)_hs, (uint)T, 1, _so, _sgate, l.SsmNorm!, _son); Sp("ssm_post");
+        Gemv(l.Out, _son, _mix, T); LoraDense(l, S.AttnOutput, l.Out, _son, _mix, T); Sp("ssm_out");
     }
 
     private void RecordAttention(Layer l, int T, int basePos)
@@ -765,10 +842,12 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         Gemv(l.K, _cur, _ak, T); LoraDense(l, S.AttnK, l.K, _cur, _ak, T);
         Gemv(l.V, _cur, _av, T); LoraDense(l, S.AttnV, l.V, _cur, _av, T);
         Gemv(l.IdxK!, _cur, _aik, T); LoraDense(l, S.IndexerK, l.IdxK!, _cur, _aik, T);   // before kv_store's indexer-key LayerNorm
+        Sp("attn_qkv");
         uint noBias = Mutant == NemoChonkVkMutant.IndexerNormNoBias ? 1u : 0u;
         var kv = Kernel("nemochonk_kv_store", 8, 6);
         Run(kv, (1u << 5) | (1u << 6) | (1u << 7), [(uint)T, (uint)basePos, (uint)_hd, (uint)_id, F(_lnEps), noBias], (uint)T, 1, 1,
             _ak, _av, _aik, l.IdxKNormW!, l.IdxKNormB!, l.KCache!, l.VCache!, l.IKCache!);
+        Sp("attn_kvstore");
         bool anySparse = basePos + T > _topK && Mutant != NemoChonkVkMutant.IndexerOff;
         if (anySparse)
         {
@@ -780,18 +859,19 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             Run(sel, (1u << 3) | (1u << 4),
                 [(uint)T, (uint)basePos, (uint)_ih, (uint)_id, (uint)_topK, F(1f / MathF.Sqrt((float)_ih * _id)), Mutant == NemoChonkVkMutant.IndexerTopKHalved ? 1u : 0u],
                 (uint)T, 1, 1, _iq, _iw, l.IKCache!, _sel, _cnt);
+            Sp("attn_indexer");
         }
         var at = Kernel("nemochonk_mqa", 6, 7);
         Run(at, 1u << 5, [(uint)T, (uint)basePos, (uint)_nh, (uint)_hd, F(Mutant == NemoChonkVkMutant.MqaScaleByHeadDim ? 1f / _hd : 1f / MathF.Sqrt(_hd)), (uint)_topK, anySparse ? 1u : 0u], (uint)_nh, (uint)T, 1,
             _aq, l.KCache!, l.VCache!, _sel, _cnt, _att);
-        TraceBuf($"attn_out-{l.Index}", _att, T, _nh * _hd);
-        Gemv(l.Out, _att, _mix, T); LoraDense(l, S.AttnOutput, l.Out, _att, _mix, T);
+        TraceBuf($"attn_out-{l.Index}", _att, T, _nh * _hd); Sp("attn_mqa");
+        Gemv(l.Out, _att, _mix, T); LoraDense(l, S.AttnOutput, l.Out, _att, _mix, T); Sp("attn_out");
     }
 
     private void RecordDense(Layer l, int T)
     {
-        GemvReluSite(l, S.FfnUp, l.Up!, _cur, _h, T);
-        Gemv(l.Down!, _h, _mix, T); LoraDense(l, S.FfnDown, l.Down!, _h, _mix, T);
+        GemvReluSite(l, S.FfnUp, l.Up!, _cur, _h, T); Sp("dense_up");
+        Gemv(l.Down!, _h, _mix, T); LoraDense(l, S.FfnDown, l.Down!, _h, _mix, T); Sp("dense_down");
     }
 
     private void RecordMoe(Layer l, int T)
@@ -803,10 +883,12 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             Run(route, (1u << 3) | (1u << 4), [(uint)_hidden, (uint)_E, (uint)_K, F(_n.ExpertWeightsScale)], (uint)T, 1, 1,
                 l.RouterW!, _moeIn, expBias, _esel, _eselW);
         }
+        Sp("moe_route");
         var ldIn = Mutant == NemoChonkVkMutant.LatentDownFromFfnRead ? _cur : _moeIn;
-        Gemv(l.LatentDown!, ldIn, _x0, T); LoraDense(l, S.LatentDown, l.LatentDown!, ldIn, _x0, T);
+        Gemv(l.LatentDown!, ldIn, _x0, T); LoraDense(l, S.LatentDown, l.LatentDown!, ldIn, _x0, T); Sp("moe_latdown");
         uint mx = l.UpExps!.Qt == QuantizationType.MXFP4
-            ? Mutant switch { NemoChonkVkMutant.Mxfp4NibbleSwap => 1u, NemoChonkVkMutant.Mxfp4ScaleOffByOne => 2u, _ => 0u }
+            ? Mutant switch { NemoChonkVkMutant.Mxfp4NibbleSwap => 1u, NemoChonkVkMutant.Mxfp4ScaleOffByOne => 2u, NemoChonkVkMutant.Mxfp4DecDropLastBlock => 3u,
+                NemoChonkVkMutant.Mxfp4DecIgnoreSlotWeight => 4u, NemoChonkVkMutant.Mxfp4DecNoFunnel => 5u, _ => 0u }
             : Mutant == NemoChonkVkMutant.Q8ExpertQuadSwap ? 1u : 0u;   // spec constant 7: MX_MUT in the MXFP4 kernels, Q8_MUT in the Q8_0 ones
         uint[] spec = [0, 0, 0, 0, 0, 0, 0, mx];
         string wt = l.UpExps!.Qt == QuantizationType.MXFP4 ? "mxfp4" : "q8_0";
@@ -825,26 +907,56 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             Run(rn, 1u << 2, [(uint)_lat, F(_eps)], (uint)T, 1, 1, _rlat, l.RoutedNorm!, _rlatN);
             latIn = _rlatN;
         }
-        Gemv(l.LatentUp!, latIn, _routed, T); LoraDense(l, S.LatentUp, l.LatentUp!, latIn, _routed, T);   // after the routed RMSNorm
-        GemvReluSite(l, S.SharedUp, l.SharedUp, _cur, _sh, T);
-        RecordSharedDown(l, T);
+        Sp("moe_rnorm");
+        Gemv(l.LatentUp!, latIn, _routed, T); LoraDense(l, S.LatentUp, l.LatentUp!, latIn, _routed, T); Sp("moe_latup");   // after the routed RMSNorm
+        GemvReluSite(l, S.SharedUp, l.SharedUp, _cur, _sh, T); Sp("shared_up");
+        RecordSharedDown(l, T); Sp("shared_down");
     }
 
     /// <summary>The routed experts as one GEMV per (token, slot) row (decode, the BF16 / F32 arms, Q8_0 banks, expert-site LoRA).</summary>
     private void RecordPerRowExperts(Layer l, string wt, uint[] spec, int ffe, int T)
     {
+        bool mxDec = MxDecodeKernels && _opt.Activation == NemoChonkVkActivation.F16 && wt == "mxfp4" && l.DownExps!.Qt == QuantizationType.MXFP4
+            && _K <= 16 && _lat % 32 == 0 && ffe % 32 == 0 && ffe % MxUpRowsPerGroup == 0 && _lat % MxDownRowsPerGroup == 0 && (_lat >> 5) * MxUpRowsPerGroup <= 1024;
         if (!RecordExpertUpWithLora(l, wt, spec, ffe, T))
         {
+            if (mxDec)
+            {
+                // #2517: one lane per MXFP4 block (nemochonk_moe_mx_dec.glsl), F16 arm.
+                uint[] ms = [(uint)MxUpRowsPerGroup, 0, 0, 0, 0, 0, 0, spec[7]];
+                MxDecDispatches++;
+                var upd = Kernel("nemochonk_moe_up_mxfp4_dec", 4, 4, ms);
+                Run(upd, 1u << 2, [(uint)ffe, (uint)_lat, (uint)_K, Mutant == NemoChonkVkMutant.NoReluClamp ? 1u : 0u], (uint)(ffe / MxUpRowsPerGroup), (uint)(T * _K), 1,
+                    l.UpExps!.Buf, _x0, _eh, _esel);
+            }
+            else
+            {
             var up = Kernel("nemochonk_moe_up_" + wt, 4, 4, spec);
             Run(up, 1u << 2, [(uint)ffe, (uint)_lat, (uint)_K, Mutant == NemoChonkVkMutant.NoReluClamp ? 1u : 0u], (uint)ffe, (uint)(T * _K), 1,
                 l.UpExps!.Buf, _x0, _eh, _esel);
+            }
         }
+        Sp("moe_exp_up");
         string dwt = l.DownExps!.Qt == QuantizationType.MXFP4 ? "mxfp4" : "q8_0";
         if (!RecordExpertDownWithLora(l, dwt, spec, ffe, T))
         {
+            if (mxDec)
+            {
+                uint[] ms = [(uint)MxDownRowsPerGroup, 0, 0, 0, 0, 0, 0, spec[7]];
+                MxDecDispatches++;
+                var dd = Kernel("nemochonk_moe_down_mxfp4_dec", 5, 4, ms);
+                {
+                    bool swap = Mutant == NemoChonkVkMutant.Mxfp4DecSwapSelBindings;   // host mutant: the two [T, K] selection buffers in the wrong binding order
+                    Run(dd, 1u << 2, [(uint)_lat, (uint)ffe, (uint)_K, 0u], (uint)(_lat / MxDownRowsPerGroup), (uint)T, 1, l.DownExps.Buf, _eh, _rlat, swap ? _eselW : _esel, swap ? _esel : _eselW);
+                }
+            }
+            else
+            {
             var down = Kernel("nemochonk_moe_down_" + dwt, 5, 3, spec);
             Run(down, 1u << 2, [(uint)_lat, (uint)ffe, (uint)_K], (uint)_lat, (uint)T, 1, l.DownExps.Buf, _eh, _rlat, _esel, _eselW);
+            }
         }
+        Sp("moe_exp_down");
     }
 
     // ───────────────────────────── lifetime ─────────────────────────────
@@ -878,6 +990,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         foreach (var k in _kernels.Values) k.Dispose();
         _kernels.Clear();
         _submit.Dispose();
+        _ts?.Dispose();
         _logits?.Dispose();
         DisposeLora();
         DisposeGrouped();
