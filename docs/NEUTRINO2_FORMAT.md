@@ -497,7 +497,7 @@ Findings made on the way:
 - Attention nf is read from the **server** (row-major) layout, not the Mac tile layout the CPU path uses; both decode to the same weights (KL vs CPU 9e-7 in the F32-activation arm).
 - Direct load (rule 3): `Neutrino2Weights` registers its mapping with `GgufFile.RegisterExternalMapping`, so `DirectWeightStore` can resolve container pointers to
   (file, offset) like a GGUF shard: 4,791.5 MB through DirectStorage, 5.9 MB staged (the sub-64 KiB vectors, the 128 KB hash table, LUTs and per-expert tables), 0 imported.
-- LoRA works on every site (attention, router, trellis experts via the delta input, embedding, head); model-site **DoRA** on the tiered vocabulary and **DSpark** are refused
+- LoRA works on every site (attention, router, trellis experts via the delta input, embedding, head), each site kind matching the CPU reference (cosine >= 0.9999). Expert gate/up LoRA combined with another perturbation (attention, router, embedding) diverges from the CPU by 0.3-0.9 max-abs (cosine 0.98-0.995), as the GGUF-expert Vulkan path does at large amplitude; routing flips are the suspect, not proven (open); model-site **DoRA** on the tiered vocabulary and **DSpark** are refused
   with a message (the CPU path refuses model-site DoRA too; DSpark reads the host's Q8_0 embedding / head matrices).
 
 Results (Strix 8060S): KL vs the Fermion runtime 0.01284 (passage) and 0.01078 (held-out), CPU 0.0131 / 0.0109; teacher-forced greedy 372/384, 293/293 where the margin is >= 1.
