@@ -241,22 +241,41 @@ public sealed unsafe class Inkling2VulkanDoraTests : IDisposable
         Assert.True(vk.DoraEpilogueDispatches > 0);
     }
 
-    /// <summary>A PEFT rank_pattern / alpha_pattern adapter (a site with its own rank or scale) is refused by name: the Vulkan slab applies one adapter-wide rank and alpha / rank, so it must not run wrongly.</summary>
-    [SkippableFact]
-    public void PerSiteRankOrScale_IsRefusedByName()
+    private static readonly (string Group, int Rank, float Alpha)[] Pattern = [("q_proj", 3, 10f), ("o_proj", 6, 2f), ("gate_attn", 5, 7f), ("controllers:mlp", 4, 1f)];
+
+    /// <summary>
+    /// PEFT rank_pattern + alpha_pattern (#2172): every group has its own rank and alpha, so its own scale (3.33, 0.33, 1.4, 0.25), against the adapter-wide rank 6 / alpha 7. Vulkan pads each site to the widest
+    /// rank with zeros and folds its own scale into B; the result must match the CPU (per-site) for plain LoRA and for DoRA, and the adapter-wide alpha / rank mutant must die.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void PerSiteRankAndScale_MatchTheCpu_AndAdapterWideScaleMutantDies(bool dora, bool mutant)
     {
         var fx = Fx(nvfp4: false);
-        using var src = Inkling2LoraFixture.BuildAdapter("pat-src", Inkling2DoraLayerSiteTests.SitesOfGroup("q_proj"), Rank, Alpha);
-        foreach (var (siteRank, siteScale) in new[] { (Rank + 1, float.NaN), (0, 9f) })
+        var ad = new LoraAdapter("pattern", 6, 7f, ["fixture"]);
+        foreach (var (group, rank, alpha) in Pattern)
         {
-            var ad = new LoraAdapter("pat", Rank, Alpha, ["fixture"]);
-            foreach (var (layer, proj, _, w) in src.EnumerateWeights()!)
-                ad.AddLayerWeights(layer, proj, w with { SiteRank = siteRank, SiteScale = siteScale });
-            _owned.Add(ad);
-            var vk = Vk(fx, Opt(Inkling2ActFormat.F32));
-            var ex = Assert.Throws<LoraNotSupportedException>(() => vk.RequireAdapterAcceptable(ad));
-            Assert.Contains("rank_pattern", ex.Message, StringComparison.Ordinal);
+            var sites = Inkling2DoraLayerSiteTests.SitesOfGroup(group).ToList();
+            LoraAdapter part = dora ? fx.BuildDoraAdapter("p-" + group, sites, rank, alpha, out _, amplitude: AmpOf(group), lo: 0.8, hi: 1.2)
+                                    : Inkling2LoraFixture.BuildAdapter("p-" + group, sites, rank, alpha, amplitude: AmpOf(group));
+            foreach (var (layer, proj, _, w) in part.EnumerateWeights()!)   // the part's buffers move into the merged adapter (never disposed twice: the part is not disposed)
+                ad.AddLayerWeights(layer, proj, w with { SiteRank = rank, SiteScale = alpha / rank });
         }
+        _owned.Add(ad);
+        var vk = Vk(fx, Opt(Inkling2ActFormat.F32));
+        var cpu = Cpu(fx);
+        Out cBase = CpuRun(cpu, null), cAd = CpuRun(cpu, ad);
+        VulkanInkling2LoraAdapter.TestAdapterWideScale = mutant;
+        Out v;
+        try { v = VkRun(vk, ad); }
+        finally { VulkanInkling2LoraAdapter.TestAdapterWideScale = false; }
+        float effect = MaxAbs(cAd.Logits, cBase.Logits), err = MaxAbs(cAd.Logits, v.Logits), bound = CpuTol + CpuFrac * effect;
+        _output.WriteLine($"per-site {(dora ? "DoRA" : "LoRA")}{(mutant ? " [adapter-wide mutant]" : "")}: CPU effect {effect:G4}, Vulkan-vs-CPU {err:G4} (bound {bound:G3})");
+        Assert.True(effect > 10 * CpuTol, "the adapter must move the logits");
+        if (mutant) Assert.True(err > 3 * bound, $"the adapter-wide alpha / rank mutant stayed within {err} of the CPU (bound {bound}): the test cannot detect it");
+        else { AssertSameSelections(cAd, v, "per-site adapter"); Assert.True(err < bound, $"per-site rank / scale: Vulkan differs from the CPU by {err} (bound {bound})"); }
     }
 
     public static IEnumerable<object[]> MutantGroups()
