@@ -86,6 +86,21 @@ public sealed class DeterministicModeTests : IDisposable
         Assert.NotEqual((cheap.Drafts, cheap.Steps), (costly.Drafts, costly.Steps));
     }
 
+    // #2270: the generator tells the model per request whether it is greedy-deterministic (CUDA then plans its expert split with constants).
+    [Theory]
+    [InlineData(false, null, true)]    // greedy, unset: deterministic
+    [InlineData(true, null, false)]    // sampled, unset: timed
+    [InlineData(false, false, false)]  // greedy with DOTLLM_DETERMINISTIC=0: timed
+    public void GeneratorReportsTheRequestDeterminismToTheModel(bool sampled, bool? mode, bool expected)
+    {
+        using var _ = DeterministicMode.Override(mode);
+        using var model = NewModel(costly: false);
+        var gen = new TextGenerator(model, new Tok(), mtpEnabled: true, mtpAdaptive: true, speculativeCandidates: 3);
+        var opts = sampled ? new InferenceOptions { MaxTokens = 8, Temperature = 0.8f, TopK = 1, Seed = 7 } : new InferenceOptions { MaxTokens = 8, Temperature = 0f };
+        gen.Generate("p", opts);
+        Assert.Equal(expected, model.LastRequestDeterminism);
+    }
+
     [Fact]
     public void Explicit1_PinsSampledRequestsToo()
     {
