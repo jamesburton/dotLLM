@@ -57,8 +57,33 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
     /// #2292: how the GPU expert set is chosen, from <c>DOTLLM_CUDA_MOE_SPLIT_ORDER</c>: <c>rows</c> (default) puts the experts with the most rows on
     /// the GPU (each streamed expert costs the same link time but saves CPU time in proportion to its rows); <c>id</c> is the old id prefix.
     /// </summary>
-    internal static MoeSplitOrder OrderByDefault { get; set; } =
-        string.Equals(Environment.GetEnvironmentVariable("DOTLLM_CUDA_MOE_SPLIT_ORDER"), "id", StringComparison.OrdinalIgnoreCase) ? MoeSplitOrder.Id : MoeSplitOrder.Rows;
+    internal static MoeSplitOrder OrderByDefault { get; set; } = ParseOrder(Environment.GetEnvironmentVariable("DOTLLM_CUDA_MOE_SPLIT_ORDER"), static m => Console.Error.WriteLine(m));
+
+    /// <summary>
+    /// Parses <c>DOTLLM_CUDA_MOE_SPLIT_ORDER</c>: unset or empty is <c>rows</c>, <c>rows</c> / <c>id</c> (any case) are themselves, and anything else warns through
+    /// <paramref name="warn"/> and uses <c>rows</c> (a typo must be visible, not a silent choice of the default).
+    /// </summary>
+    internal static MoeSplitOrder ParseOrder(string? value, Action<string> warn)
+    {
+        if (string.IsNullOrWhiteSpace(value) || string.Equals(value, "rows", StringComparison.OrdinalIgnoreCase)) return MoeSplitOrder.Rows;
+        if (string.Equals(value, "id", StringComparison.OrdinalIgnoreCase)) return MoeSplitOrder.Id;
+        warn($"[dotLLM] DOTLLM_CUDA_MOE_SPLIT_ORDER='{value}' is not 'rows' or 'id'; using rows.");
+        return MoeSplitOrder.Rows;
+    }
+
+    /// <summary>Test mutant (#2292): the planned GPU ids leave out prefetched experts that have no rows, so a prefetched wave no longer matches its ids.</summary>
+    internal static bool TestPrefetchedIdsMutant { get; set; }
+
+    /// <summary>Test mutant (#2292): a prefetched wave is reused without checking that it ends where the requested ids end.</summary>
+    internal static bool TestWaveEndMutant { get; set; }
+
+    private static long s_prefetchReuse, s_waveEndMismatch;
+
+    /// <summary>Waves whose prefetched slot started at the right expert but ended elsewhere (the check the End mutant removes), process-wide (test observable).</summary>
+    internal static long WaveEndMismatches => Interlocked.Read(ref s_waveEndMismatch);
+
+    /// <summary>Waves served from an already prefetched slot, process-wide (test observable).</summary>
+    internal static long PrefetchReuseCalls => Interlocked.Read(ref s_prefetchReuse);
 
     private static long s_maskCalls, s_maskNonPrefixCalls;
 
@@ -485,7 +510,7 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
         for (int e = 0; e < _numExperts; e++)
         {
             bool rows = offsets[e + 1] > offsets[e];
-            if (_gpuMask[e] && (e < minSplit || rows)) _gpuIds[n++] = e;
+            if (_gpuMask[e] && ((e < minSplit && !TestPrefetchedIdsMutant) || rows)) _gpuIds[n++] = e;
             if (!_gpuMask[e] && rows) seenOff = true;
             else if (_gpuMask[e] && rows && seenOff) prefix = false;
         }
@@ -557,11 +582,13 @@ internal sealed unsafe class CudaMoeExpertStream : IDisposable
         int slot;
         bool contiguous = ids[^1] - ids[0] == ids.Length - 1;
         bool prefetched = false;
-        if (contiguous && _prefetched.Count > 0 && ReferenceEquals(_prefetched.Peek().Layer, layer) && _prefetched.Peek().Begin == ids[0]
-            && _prefetched.Peek().End == ids[^1] + 1)
+        bool sameStart = contiguous && _prefetched.Count > 0 && ReferenceEquals(_prefetched.Peek().Layer, layer) && _prefetched.Peek().Begin == ids[0];
+        if (sameStart && _prefetched.Peek().End != ids[^1] + 1) Interlocked.Increment(ref s_waveEndMismatch);
+        if (sameStart && (TestWaveEndMutant || _prefetched.Peek().End == ids[^1] + 1))
         {
             slot = _prefetched.Dequeue().Slot;
             prefetched = true;
+            Interlocked.Increment(ref s_prefetchReuse);
         }
         else
         {

@@ -741,6 +741,9 @@ public static unsafe class CudaMoeFfn
     /// to read the top-k ids). Only experts below <c>expertLimit</c> get rows (the rest run on the CPU leg).
     /// </summary>
     /// <returns>Row offsets per expert, <c>[numExperts + 1]</c>: expert <c>e</c> owns rows <c>[offsets[e], offsets[e + 1])</c>.</returns>
+    /// <summary>Test mutant (#2292): <see cref="PrepareBuckets"/> buckets the experts the mask gives to the CPU instead of the GPU's.</summary>
+    internal static bool TestBucketPolarityMutant { get; set; }
+
     private static unsafe int[] PrepareBuckets(nint hiddenF32, int seqLen, CudaMoeLayerWeights weights,
         CudaMoeScratch scratch, CudaKernels kernels, nint stream, ReadOnlySpan<int> topkIdx, int expertLimit = int.MaxValue,
         ReadOnlySpan<bool> gpuMask = default)
@@ -748,9 +751,10 @@ public static unsafe class CudaMoeFfn
         int E = weights.NumExperts, K = weights.NumExpertsPerTok, total = seqLen * K;
         int limit = Math.Min(E, expertLimit);
         bool masked = !gpuMask.IsEmpty;
+        bool flip = masked && TestBucketPolarityMutant;
         var offsets = new int[E + 1];
         foreach (int e in topkIdx[..total])
-            if (masked ? gpuMask[e] : (uint)e < (uint)limit) offsets[e + 1]++;
+            if (masked ? gpuMask[e] != flip : (uint)e < (uint)limit) offsets[e + 1]++;
         for (int e = 0; e < E; e++) offsets[e + 1] += offsets[e];
 
         // [rowToken (total) | assignmentRow (total)] in one upload; rows past offsets[E] stay unused.
@@ -762,7 +766,7 @@ public static unsafe class CudaMoeFfn
             for (int i = 0; i < total; i++)
             {
                 int e = topkIdx[i];
-                if (masked ? !gpuMask[e] : (uint)e >= (uint)limit) { map[total + i] = -1; continue; }
+                if (masked ? gpuMask[e] == flip : (uint)e >= (uint)limit) { map[total + i] = -1; continue; }
                 int row = cursor[e]++;
                 map[row] = i / K;
                 map[total + i] = row;

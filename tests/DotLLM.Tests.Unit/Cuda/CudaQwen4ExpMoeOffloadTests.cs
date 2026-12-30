@@ -244,23 +244,61 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
 
     /// <summary>
     /// #2292 negative controls for the mask split, each on the masked run above: (1) the CPU leg ignores the mask and recomputes the GPU's experts
-    /// (double count); (2) a copied wave points each expert at its neighbour's slot position. Both must trip the bounds.
+    /// (double count); (2) a copied wave points each expert at its neighbour's slot position; (3) the bucketing takes the experts the mask gives to
+    /// the CPU instead of the GPU's. All three must trip the bounds. (4) the plan leaves prefetched experts without rows out of the GPU ids, which cannot change
+    /// a result, only whether a prefetched wave is reused, so it is judged by the reuse counter; (5) the prefetch-reuse End check is removed: judged by the bounds
+    /// when the fixture ever presents a wave that starts right and ends elsewhere, and a stated skip when it never does.
     /// </summary>
-    [SkippableTheory]
-    [InlineData(1)]
-    [InlineData(2)]
-    public void MaskedSplit_Mutants_TripTheGate(int mutant)
+    // One fact per mutant (not a theory): a mutant that feeds the kernels wrong row maps can leave the CUDA context in an error state, and each must be
+    // runnable on its own by name (a filter on a theory's display name is unreliable).
+    [SkippableFact] public void MaskedSplit_Mutant1_CpuLegIgnoresMask_TripsTheGate() => MaskedSplitMutant(1);
+    [SkippableFact] public void MaskedSplit_Mutant2_WaveSlotPositions_TripsTheGate() => MaskedSplitMutant(2);
+    [SkippableFact] public void MaskedSplit_Mutant3_BucketPolarity_TripsTheGate() => MaskedSplitMutant(3);
+    [SkippableFact] public void MaskedSplit_Mutant4_PrefetchedIdsDropped_ReducesPrefetchReuse() => MaskedSplitMutant(4);
+    [SkippableFact] public void MaskedSplit_Mutant5_WaveEndCheckRemoved_TripsTheGateWhenExercised() => MaskedSplitMutant(5);
+
+    private void MaskedSplitMutant(int mutant)
     {
         Q4eCudaEnv.SkipUnlessReady(out string ptx);
-        if (mutant == 1) CudaMoeHostExperts.TestMaskMutant = true; else CudaMoeExpertStream.TestWavePositionMutant = true;
+        long reuse0 = CudaMoeExpertStream.PrefetchReuseCalls, mismatch0 = CudaMoeExpertStream.WaveEndMismatches;
+        long cleanReuse = 0, cleanMismatch = 0;
+        if (mutant >= 4)
+        {
+            var clean = Measure(ptx, 4, MoeOffloadOptions.AllLayers, stream: true, mask: EveryThird);
+            Skip.If(clean.Streamed == 0, "no expert was streamed (set DOTLLM_CUDA_MOE_STREAM_PAGEABLE=1 on ZLUDA)");
+            cleanReuse = CudaMoeExpertStream.PrefetchReuseCalls - reuse0; cleanMismatch = CudaMoeExpertStream.WaveEndMismatches - mismatch0;
+            output.WriteLine($"MASK clean run: {cleanReuse} prefetched waves reused, {cleanMismatch} End mismatches");
+            Skip.If(cleanReuse == 0, "the clean masked run reused no prefetched wave on this device, so removing the prefetched-ids rule or the End check changes nothing observable here (a stated skip, not a kill)");
+            reuse0 = CudaMoeExpertStream.PrefetchReuseCalls;
+        }
+        CudaMoeHostExperts.TestMaskMutant = mutant == 1;
+        CudaMoeExpertStream.TestWavePositionMutant = mutant == 2;
+        CudaMoeFfn.TestBucketPolarityMutant = mutant == 3;
+        CudaMoeExpertStream.TestPrefetchedIdsMutant = mutant == 4;
+        CudaMoeExpertStream.TestWaveEndMutant = mutant == 5;
         try
         {
-            var m = Measure(ptx, 4, 2, stream: true, mask: EveryThird);
+            var m = Measure(ptx, 4, mutant >= 4 ? MoeOffloadOptions.AllLayers : 2, stream: true, mask: EveryThird);
             Skip.If(m.Streamed == 0, "no expert was streamed (set DOTLLM_CUDA_MOE_STREAM_PAGEABLE=1 on ZLUDA)");
             output.WriteLine($"MASK mutant {mutant}: relL2 vs CPU {m.RelCpu:E3}, KL {m.KlCpu:E3}, vs resident {m.RelRes:E3}");
-            Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => AssertWithinBounds(4, m));
+            if (mutant == 4)
+            {
+                long mutReuse = CudaMoeExpertStream.PrefetchReuseCalls - reuse0;
+                output.WriteLine($"MASK mutant 4: {mutReuse} prefetched waves reused (clean {cleanReuse})");
+                Assert.True(mutReuse < cleanReuse, $"leaving prefetched experts out of the GPU ids did not reduce prefetch reuse ({mutReuse} vs {cleanReuse})");
+            }
+            else if (mutant == 5)
+            {
+                Skip.If(cleanMismatch == 0, "no prefetched wave ever started right and ended elsewhere in this fixture, so removing the End check changes nothing here (surviving mutant, see the PR)");
+                Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => AssertWithinBounds(4, m));
+            }
+            else Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => AssertWithinBounds(4, m));
         }
-        finally { CudaMoeHostExperts.TestMaskMutant = false; CudaMoeExpertStream.TestWavePositionMutant = false; }
+        finally
+        {
+            CudaMoeHostExperts.TestMaskMutant = false; CudaMoeExpertStream.TestWavePositionMutant = false; CudaMoeFfn.TestBucketPolarityMutant = false;
+            CudaMoeExpertStream.TestPrefetchedIdsMutant = false; CudaMoeExpertStream.TestWaveEndMutant = false;
+        }
     }
 
     /// <summary>Per-stage decode time on a K-quant fixture, all experts resident and on the CPU leg (split-submit; for the perf campaign, no gate).</summary>

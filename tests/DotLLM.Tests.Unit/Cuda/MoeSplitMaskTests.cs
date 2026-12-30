@@ -10,6 +10,22 @@ namespace DotLLM.Tests.Unit.Cuda;
 /// </summary>
 public sealed class MoeSplitMaskTests
 {
+    [Theory]
+    [InlineData(null, false, false)]
+    [InlineData("", false, false)]
+    [InlineData("rows", false, false)]
+    [InlineData("ID", true, false)]
+    [InlineData("id", true, false)]
+    [InlineData("idd", false, true)]
+    [InlineData("row", false, true)]
+    public void SplitOrderEnv_TypoWarnsInsteadOfSilentlyUsingRows(string? value, bool expectId, bool warns)
+    {
+        var warnings = new List<string>();
+        Assert.Equal(expectId ? MoeSplitOrder.Id : MoeSplitOrder.Rows, CudaMoeExpertStream.ParseOrder(value, warnings.Add));
+        Assert.Equal(warns ? 1 : 0, warnings.Count);
+        if (warns) Assert.Contains(value!, warnings[0]);
+    }
+
     private static int[] Offsets(int[] counts)
     {
         var off = new int[counts.Length + 1];
