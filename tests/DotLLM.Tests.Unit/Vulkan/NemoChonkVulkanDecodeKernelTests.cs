@@ -400,7 +400,7 @@ public sealed class NemoChonkVulkanDecodeKernelTests
     private enum IdxKind { Continuous, MixedSign, ExactTies, NearTies, Overflow, TopLast }
 
     /// <summary>One deep indexer case: a kind of key population at <see cref="Visible"/> keys. <see cref="Scale"/> &lt; 0 means the production 1 / sqrt(heads * dim).</summary>
-    private sealed record DeepCase(Arm Arm, int Heads, int Dim, int Visible, int TopK, IdxKind Kind, float Scale = -1f);
+    private sealed record DeepCase(Arm Arm, int Heads, int Dim, int Visible, int TopK, IdxKind Kind, float Scale = -1f, int LastProto = -1);
 
     private static uint[] BuildDeepInputs(DeepCase c, out uint[] qw, out uint[] ww, out float scale, out float[] qr, out float[] wr, out double[] kd)
     {
@@ -417,7 +417,7 @@ public sealed class NemoChonkVulkanDecodeKernelTests
             for (int j = 0; j < c.Visible; j++)
             {
                 var src = proto[rng.Next(proto.Length)];
-                if (c.Kind == IdxKind.ExactTies) { keys[j] = src; continue; }
+                if (c.Kind == IdxKind.ExactTies) { keys[j] = c.LastProto >= 0 && j == c.Visible - 1 ? proto[c.LastProto] : src; continue; }
                 // NearTies: one element moved by +-1 F16 ulp, so the exact scores of a prototype's keys differ by far less than one F16 key bin and share the 16-bit key
                 var k = (float[])src.Clone();
                 int e = rng.Next(c.Dim);
@@ -518,7 +518,7 @@ public sealed class NemoChonkVulkanDecodeKernelTests
                     if (mut == 3 && c.Kind == IdxKind.NearTies && c.Visible == 16512 && c.Arm == Arm.F16 && c.Dim == 128) Assert.True(changed, $"{c}: mutant 3 (no boundary recompute) survived near ties");
                     if (mut == 2 && c.Kind == IdxKind.ExactTies && c.Visible == 16512 && c.Dim == 128) Assert.True(changed, $"{c}: mutant 2 (wrong tie-break) survived exact ties");
                     if (mut == 4 && c.Kind == IdxKind.MixedSign && c.Visible == 16512) Assert.True(changed, $"{c}: mutant 4 (F16 key without the monotone order) survived mixed-sign scores");
-                    if (mut == 5 && c.Kind == IdxKind.TopLast && c.Visible == Lim + 1) Assert.True(changed, $"{c}: mutant 5 (capacity threshold one past) survived");
+                    if (mut == 5 && c.Kind == IdxKind.TopLast && c.Visible == Lim + 1) Assert.True(changed, $"{c}: mutant 5 (LDS fallback threshold off by one) survived: the best key, at the last position, was dropped by the clean kernel only if the cache were used past its capacity");
                     if (mut == 5 && c.Visible != Lim + 1) Assert.True(!changed, $"{c}: mutant 5 changed a case it must not touch");
                 }
             }

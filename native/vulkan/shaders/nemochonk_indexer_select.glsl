@@ -159,6 +159,7 @@ uint keyOf(uint j) { return j < CACHE ? cachedKey(j) : key16(score(j)); }
 // 0 = below the boundary bin, 1 = in it, 2 = above it, given the boundary key t16.
 uint classOf(uint j, uint t16) {
     if (j < CACHE) { uint c = cachedKey(j); return c > t16 ? 2u : (c == t16 ? 1u : 0u); }
+    if (j - CACHE >= UNC) return 0u;   // never read past the bitmaps (only reachable through mutant 5; the visible-key limit keeps real callers inside)
     uint b = (j - CACHE) >> 5u, m = 1u << ((j - CACHE) & 31u);
     return (sAbv[b] & m) != 0u ? 2u : ((sBnd[b] & m) != 0u ? 1u : 0u);
 }
@@ -211,6 +212,7 @@ void cachedSelect(uint r, uint tid, uint visible, uint k) {
     if (visible > CACHE) {
         for (uint j = CACHE + tid; j < visible; j += 256u) {
             uint c = key16(score(j));
+            if (j - CACHE >= UNC) continue;
             uint b = (j - CACHE) >> 5u, m = 1u << ((j - CACHE) & 31u);
             if (c > t16) atomicOr(sAbv[b], m);
             else if (c == t16) atomicOr(sBnd[b], m);
