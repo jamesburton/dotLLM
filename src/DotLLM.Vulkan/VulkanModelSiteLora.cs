@@ -91,6 +91,9 @@ internal sealed class VulkanModelSiteLora : IDisposable
     /// <summary>The host-readable base tables DoRA's <c>g</c> is computed from (<c>true</c> = the embedding table, <c>false</c> = the LM-head weight; a tied head returns the embedding table), or null when the host has not supplied them (a DoRA site is then refused by name, never run as plain LoRA).</summary>
     internal Func<bool, ModelSiteTable?>? TableProvider { get; set; }
 
+    /// <summary>For a base table that is not a row-addressable GGUF tensor (the Neutrino-2 tiered vocabulary): a streaming row decoder (<c>true</c> = embedding rows, <c>false</c> = LM-head rows), consulted when <see cref="TableProvider"/> returns null. No dense copy is ever built.</summary>
+    internal Func<bool, (ModelSiteDora.RowReader Read, int Vocab, int Hidden)?>? RowProvider { get; set; }
+
     /// <summary>DoRA <c>g</c> applications recorded (embedding, head): a proof hook.</summary>
     internal (long Embedding, long Head) AppliedDora => (_doraEmb, _doraHead);
     private long _doraEmb, _doraHead;
@@ -178,9 +181,11 @@ internal sealed class VulkanModelSiteLora : IDisposable
         {
             if (!HasMagnitude(lora, site)) continue;
             if (_g.TryGetValue(site, out var have) && ReferenceEquals(have.Lora, lora)) continue;
-            var table = TableProvider?.Invoke(site == LoraAdapter.EmbedTokensSite)
-                ?? throw new LoraNotSupportedException($"LoRA adapter '{lora.Source.Name}': the '{site}' site carries a DoRA magnitude, and this model has no host-readable base table to compute its scale from; refused rather than run as plain LoRA.");
-            float[] g = ModelSiteDora.ComputeG(lora.Source, site, table.Ptr, table.Qt, table.Vocab, table.Hidden);
+            bool isEmb = site == LoraAdapter.EmbedTokensSite;
+            float[] g;
+            if (TableProvider?.Invoke(isEmb) is { } table) g = ModelSiteDora.ComputeG(lora.Source, site, table.Ptr, table.Qt, table.Vocab, table.Hidden);
+            else if (RowProvider?.Invoke(isEmb) is { } rows) g = ModelSiteDora.ComputeG(lora.Source, site, rows.Read, rows.Vocab, rows.Hidden);
+            else throw new LoraNotSupportedException($"LoRA adapter '{lora.Source.Name}': the '{site}' site carries a DoRA magnitude, and this model has no host-readable base table to compute its scale from; refused rather than run as plain LoRA.");
             var packed = new Half[(g.Length + 1) & ~1];
             for (int i = 0; i < g.Length; i++) packed[i] = (Half)g[i];
             long bytes = Math.Max(256, packed.Length * 2L);

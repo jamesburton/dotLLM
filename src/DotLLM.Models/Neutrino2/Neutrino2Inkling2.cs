@@ -286,7 +286,7 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
     private readonly int _nEq4, _nEq3, _nEt;
     private readonly R51Space _eRot;
     // head
-    private readonly int[] _pinv;
+    private readonly int[] _pinv, _posOfTok;
     private readonly nint _hBlob, _hT3Al, _hT0;
     private readonly float _tailScale;   // unit-RMS codebook normalisation
     private readonly long _hT1q, _hT1s, _hT2q, _hT2s, _hT3;
@@ -325,6 +325,8 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
         _hRot = new R51Space(MemoryMarshal.Cast<byte, float>(mac.Bytes(mac["head.sg"])).ToArray(), MemoryMarshal.Cast<byte, float>(mac.Bytes(mac["head.Q"])).ToArray());
         var inv = MemoryMarshal.Cast<byte, uint>(mac.Bytes(mac["head.inv_perm"]));
         _pinv = Neutrino2Validate.InvertPermutation(inv, _nv);
+        _posOfTok = new int[_nv];
+        for (int i = 0; i < _nv; i++) _posOfTok[i] = (int)inv[i];
         Neutrino2Validate.Bytes("head.t3_al", mac["head.t3_al"].Bytes, (long)_nH3 * 2);
         Neutrino2Validate.Bytes("head.t0_w", mac["head.t0_w"].Bytes, (long)(_nv - _vb) * _c * 2);
         _hT3Al = P("head.t3_al"); _hT0 = P("head.t0_w");
@@ -366,6 +368,33 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
             default: throw new InvalidDataException($"embed tier {tier}");
         }
         Neutrino2Codecs.ApplyR51Inverse(dst.Slice(0, c), _eRot.Signs, _eRot.Q, _eRot.K);
+    }
+
+    /// <summary>
+    /// The LM-head row of <paramref name="token"/> in the UNROTATED hidden basis (<c>logit = row . h</c>): tiers 1-3 are stored rotated, so the decoded row goes through the inverse r51;
+    /// the plain t0 rows are returned as stored. Used by the DoRA norm pass (#2509); rows are decoded one at a time, never as a dense table.
+    /// </summary>
+    public void HeadRow(int token, Span<float> dst)
+    {
+        int c = _c, p = _posOfTok[token];
+        byte* blob = (byte*)_hBlob;
+        if (p < _nH1) Neutrino2Codecs.DecodeNfRow(Neutrino2Flavor.Server, new ReadOnlySpan<byte>(blob + _hT1q, _nH1 * c / 2), new ReadOnlySpan<byte>(blob + _hT1s, _nH1 * (c / G) * 2), 4, G, c, p, dst);
+        else if (p < _nH1 + _nH2) Neutrino2Codecs.DecodeNfRow(Neutrino2Flavor.Server, new ReadOnlySpan<byte>(blob + _hT2q, _nH2 * c * 3 / 8), new ReadOnlySpan<byte>(blob + _hT2s, _nH2 * (c / G) * 2), 3, G, c, p - _nH1, dst);
+        else if (p < _nH1 + _nH2 + _nH3)
+        {
+            int r = p - _nH1 - _nH2, bpr = c / 576;
+            float a = Neutrino2Codecs.F16(new ReadOnlySpan<byte>((void*)_hT3Al, _nH3 * 2), r) * _tailScale;
+            var row = new ReadOnlySpan<byte>(blob + _hT3 + (long)r * bpr * 144, bpr * 144);
+            for (int b = 0; b < bpr; b++)
+                Neutrino2Codecs.DecodeTrellisBlock(row.Slice(b * 144, 144), 8, _lut, Neutrino2TrellisHash.Map, a, dst.Slice(b * 576, 576));
+        }
+        else
+        {
+            var h = new ReadOnlySpan<Half>((void*)(_hT0 + (nint)((long)(p - _vb) * c * 2)), c);
+            for (int i = 0; i < c; i++) dst[i] = (float)h[i];
+            return;   // stored unrotated
+        }
+        Neutrino2Codecs.ApplyR51Inverse(dst.Slice(0, c), _hRot.Signs, _hRot.Q, _hRot.K);
     }
 
     /// <summary>LM head: <c>logits[t, token]</c> for every token.</summary>

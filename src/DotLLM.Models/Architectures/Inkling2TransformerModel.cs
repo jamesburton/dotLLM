@@ -444,8 +444,49 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        Inkling2Lora.Validate(adapter, Config, nameof(Inkling2TransformerModel), ModelSiteSupport.Both);
+        Inkling2Lora.Validate(adapter, Config, nameof(Inkling2TransformerModel), ModelSiteSupport.BothWithDora);
+        if (adapter.HasDora) BuildModelSiteDora(adapter);   // g of the embedding / head sites (the only DoRA this host applies; a layer-site magnitude was refused above)
         _loraValidated = adapter;
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>Model-level DoRA only (embed_tokens / lm_head, GGUF or Neutrino-2 vocabulary); a magnitude on any layer site is refused by <see cref="Inkling2Lora.Validate"/>.</remarks>
+    public bool SupportsDoraLora => true;
+
+    private sealed class SiteG { public int ScaleKey; public Half[]? Emb, Head; }
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<ILoraAdapter, SiteG> _siteG = new();
+
+    /// <summary>Builds (once per adapter and scale) the F16 DoRA <c>g</c> of the model sites, streaming the base rows through <see cref="ModelSiteDora"/>; the Neutrino-2 vocabulary decodes one row at a time (no dense table).</summary>
+    private void BuildModelSiteDora(ILoraAdapter adapter)
+    {
+        int key = LoraAdapterMath.ScaleKey(adapter);
+        if (_siteG.TryGetValue(adapter, out var have) && have.ScaleKey == key) return;
+        var set = new SiteG { ScaleKey = key };
+        int H = Config.HiddenSize;
+        foreach (var (layer, proj, _, w) in adapter.EnumerateWeights()!)
+        {
+            if (!w.HasMagnitude || !LoraModelSites.IsModelSiteEntry(layer)) continue;
+            bool emb = proj == LoraAdapter.EmbedTokensSite;
+            float[] g;
+            if (_n2Vocab is { } n2v)
+                g = ModelSiteDora.ComputeG(adapter, proj, emb ? n2v.EmbedRow : n2v.HeadRow, _vocab, H, _pool);
+            else
+            {
+                var d = _gguf!.TensorsByName[emb ? Inkling2Tensors.TokenEmbd : Inkling2Tensors.Output];
+                g = ModelSiteDora.ComputeG(in w, proj, _gguf.TensorDataPointer(d), d.QuantizationType, _vocab, H, LoraAdapterMath.SiteRank(adapter, in w), LoraAdapterMath.SiteScale(adapter, in w), _pool);
+            }
+            var h = GC.AllocateArray<Half>(g.Length, pinned: true);
+            for (int i = 0; i < g.Length; i++) h[i] = (Half)g[i];
+            if (emb) set.Emb = h; else set.Head = h;
+        }
+        _siteG.AddOrUpdate(adapter, set);
+    }
+
+    private nint SiteGPtr(ILoraAdapter adapter, bool embedding)
+    {
+        if (!adapter.HasDora || !_siteG.TryGetValue(adapter, out var set)) return 0;
+        var a = embedding ? set.Emb : set.Head;
+        return a is null ? 0 : (nint)System.Runtime.CompilerServices.Unsafe.AsPointer(ref a[0]);
     }
 
     /// <summary>Test seam: the projection name skipped by <see cref="Inkling2Mutant.LoraSkipSite"/>.</summary>
@@ -641,7 +682,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             if (_n2Vocab is { } n2v) n2v.EmbedRow(id, row);
             else Dequantize.ToFloat32(_tokenEmbed + (nint)(id * rowBytes), H, embType, row);
             // Embedding LoRA (#2334): the delta joins the embedding module's output BEFORE the gain-ed token norm (image rows above skip both, they are not token lookups).
-            if (sc.Adapter is { } embAdapter && LoraModelSites.Embedding(embAdapter) is { } ew) ModelSiteLora.AddEmbeddingRow(embAdapter, in ew, id, row);
+            if (sc.Adapter is { } embAdapter && LoraModelSites.Embedding(embAdapter) is { } ew) ModelSiteLora.AddEmbeddingRow(embAdapter, in ew, id, row, SiteGPtr(embAdapter, true));
             Inkling2Ops.RmsNorm(row, _tokEmbNorm.Span, _eps, row);
         }
         Trace?.Invoke("embed", cur, T, H);
@@ -716,7 +757,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         // LM-head LoRA (#2334): the final normed rows, added to the raw logits BEFORE the final logit soft-cap.
         if (sc.Adapter is { } headAdapter)
             fixed (float* hp = &mixed[firstRow * H]) fixed (float* lp = logits)
-                ModelSiteLora.ApplyHead(headAdapter, hp, lp, rows, H, _vocab, _pool);
+                ModelSiteLora.ApplyHead(headAdapter, hp, lp, rows, H, _vocab, _pool, SiteGPtr(headAdapter, false));
         float cap = _c.FinalLogitSoftcap;
         if (cap != 0f && Mutant != Inkling2Mutant.NoFinalSoftcap)
             for (int i = 0; i < logits.Length; i++) logits[i] = MathF.Tanh(logits[i] * (1f / cap)) * cap;

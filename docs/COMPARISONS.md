@@ -341,6 +341,21 @@ engines prefill random ids (llama-bench's stream; see the prompt-source note abo
 - Quality at the same code: KL against the llama.cpp CPU oracle is 1.52e-3 at ctx 512 and 1.08e-3 at ctx 4096. Greedy ids match the CPU host on 3 of 4
   prompts and llama.cpp on the fourth. See [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md).
 
+### 2.14 Neutrino-2 (Inkling-2-Mini) on Vulkan vs the NVFP4 GGUF, Strix Halo
+
+Source: issue #2509 (phase 2 of #2494), 2026-12-30. Same session, same process family, ABBA (NVFP4, Neutrino-2, Neutrino-2, NVFP4), each arm loaded fresh, one warm-up
+pass discarded, 3 repetitions. `Neutrino2VulkanTests.Bench_Pp512Tg128_AgainstNvfp4Reference` (`DOTLLM_N2_BENCH=1`): pp512 = one 512-token forward with last-row logits;
+tg128 = 128 single-token forwards after a 64-token prefill; fixed token ids (no sampling). Strix Halo 8060S, ResourceLock `gpu` held. There is no llama.cpp comparator:
+it cannot read the Neutrino-2 container.
+
+| arm | pp512 tok/s | tg128 tok/s | weights through DirectStorage |
+|---|---|---|---|
+| Inkling-2-Mini NVFP4 GGUF (dotLLM Vulkan) | 98.5-103.4 | 30.1-31.0 | 17,497 MB |
+| Neutrino-2 (dotLLM Vulkan, #2509) | 41.9-42.9 | 21.8-22.1 | 4,792 MB |
+
+Neutrino-2 is 0.41x / 0.72x of the NVFP4 file at the same code. The kernels are untuned (workgroup-per-row GEMV, no cooperative matrix, no expert-grouped prefill),
+so this is the floor, not the ceiling.
+
 ## 3. RTX 3060 12 GB, CUDA
 
 ### 3.1 Recursive Flint Q4_1 on an RTX 3060 12 GB (CUDA, MoE offload)

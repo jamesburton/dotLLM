@@ -10,7 +10,7 @@ import os
 SHADERS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shaders")
 
 BODIES = {
-    "gemv": ["q8_0", "q6_k", "bf16"],
+    "gemv": ["q8_0", "q6_k", "bf16", "q8g64", "f16"],
     "moe_up": ["q8_0", "q6_k", "bf16"],
     "moe_down": ["q8_0", "q6_k", "bf16"],
     "embed": ["q8_0", "bf16"],
@@ -35,7 +35,7 @@ VARIANTS = [
 F32_WEIGHT_BODIES = ["gemv", "moe_up", "moe_down"]
 
 # F16 measurement twins (Inkling 2 shares these bodies with Olala): (body, weight type)
-F16_TWINS = {("gemv", "q8_0"), ("gemv", "bf16"), ("moe_route", None)}
+F16_TWINS = {("gemv", "q8_0"), ("gemv", "bf16"), ("gemv", "q8g64"), ("gemv", "f16"), ("moe_route", None)}
 
 for body, types in BODIES.items():
     for t in types:
