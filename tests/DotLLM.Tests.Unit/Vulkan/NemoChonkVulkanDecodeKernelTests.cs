@@ -450,18 +450,18 @@ public sealed class NemoChonkVulkanDecodeKernelTests
 
     /// <summary>
     /// The LDS score-cache indexer kernel (#2519) selects EXACTLY the keys the pre-change 5-pass kernel (<c>nemochonk_indexer_select_leg</c>, kept as the baseline) selects, at 4K, 16K
-    /// (+ the 16,512 a tg128 run at depth 16K reaches), the cache's capacity edge (LIM = 22,528 keys and LIM + 1) and 32K (above it: the in-kernel fallback), on the F32 / F16 / BF16
+    /// (+ the 16,512 a tg128 run at depth 16K reaches), the cache's capacity edge (LIM = 20,928 keys and LIM + 1) and 32K (above it: the in-kernel fallback), on the F32 / F16 / BF16
     /// arms and on the vector (4 x 128) and both scalar (dim 100; 9 heads x 64) paths, for continuous scores, mixed-sign scores, EXACT ties at the boundary, NEAR ties (distinct exact
     /// scores sharing one F16 key, so the F32 boundary recompute is what orders them), and F16-overflowing scores. Each deliberately wrong form must change the result:
     /// no boundary recompute (mut 3, dies on near ties), wrong tie-break (mut 2, exact ties), F16 key without the monotone sign order (mut 4, mixed-sign scores) and the capacity
-    /// threshold one key too high (mut 5, with the best key at the last position).
+    /// threshold one key too high (mut 5, with the best key at the last position) and a boundary list that drops its last entry (mut 6, near ties).
     /// </summary>
     [SkippableFact]
     public void IndexerSelect_LdsCache_BitIdenticalToRecomputeKernel_AndMutantsFail()
     {
         NemoChonkVulkanTests.SkipUnlessGpu();
         using var rig = new Rig();
-        const int Lim = 12288 + 10240;
+        const int Cache = 10688, Lim = Cache + 10240;
         var cases = new List<DeepCase>();
         foreach (var arm in Enum.GetValues<Arm>())
             foreach (var kind in new[] { IdxKind.Continuous, IdxKind.MixedSign, IdxKind.ExactTies, IdxKind.NearTies })
@@ -475,13 +475,13 @@ public sealed class NemoChonkVulkanDecodeKernelTests
             }
         foreach (var kind in new[] { IdxKind.Overflow, IdxKind.MixedSign, IdxKind.NearTies, IdxKind.ExactTies })
             cases.Add(new DeepCase(Arm.F16, 4, 128, 16512, 2048, kind, kind == IdxKind.Overflow ? 4000f : -1f));
-        foreach (int visible in new[] { 2049, 12288, 12289, 12290, Lim - 1, Lim, Lim + 1, 32768 })
+        foreach (int visible in new[] { 2049, Cache, Cache + 1, Cache + 2, Lim - 1, Lim, Lim + 1, 32768 })
             foreach (var kind in new[] { IdxKind.TopLast, IdxKind.NearTies })
                 cases.Add(new DeepCase(Arm.F16, 4, 128, visible, 2048, kind));
         cases.Add(new DeepCase(Arm.BF16, 4, 128, 32768, 2048, IdxKind.NearTies));
         cases.Add(new DeepCase(Arm.F32, 4, 128, 32768, 2048, IdxKind.ExactTies));
 
-        var died = new Dictionary<uint, int> { [2] = 0, [3] = 0, [4] = 0, [5] = 0 };
+        var died = new Dictionary<uint, int> { [2] = 0, [3] = 0, [4] = 0, [5] = 0, [6] = 0 };
         foreach (var c in cases)
         {
             var kw = BuildDeepInputs(c, out var qw, out var ww, out var scale, out var qr, out var wr, out var kd);
@@ -509,7 +509,7 @@ public sealed class NemoChonkVulkanDecodeKernelTests
             }
             if (c.Visible >= 16512 || c.Visible >= Lim - 1)
             {
-                foreach (uint mut in new uint[] { 2, 3, 4, 5 })
+                foreach (uint mut in new uint[] { 2, 3, 4, 5, 6 })
                 {
                     var m = DeepRun(rig, "nemochonk_indexer_select", c, kw, qw, ww, scale, mut);
                     bool changed = m.Count != clean.Count || Differ(m.Sel, clean.Sel) > 0;
@@ -517,13 +517,14 @@ public sealed class NemoChonkVulkanDecodeKernelTests
                     // a mutant that is DEFINED to act on a case must die there
                     if (mut == 3 && c.Kind == IdxKind.NearTies && c.Visible == 16512 && c.Arm == Arm.F16 && c.Dim == 128) Assert.True(changed, $"{c}: mutant 3 (no boundary recompute) survived near ties");
                     if (mut == 2 && c.Kind == IdxKind.ExactTies && c.Visible == 16512 && c.Dim == 128) Assert.True(changed, $"{c}: mutant 2 (wrong tie-break) survived exact ties");
+                    if (mut == 6 && c.Kind == IdxKind.NearTies && c.Visible == 16512 && c.Arm == Arm.F16 && c.Dim == 128) Assert.True(changed, $"{c}: mutant 6 (boundary list drops its last entry) survived near ties");
                     if (mut == 4 && c.Kind == IdxKind.MixedSign && c.Visible == 16512) Assert.True(changed, $"{c}: mutant 4 (F16 key without the monotone order) survived mixed-sign scores");
                     if (mut == 5 && c.Kind == IdxKind.TopLast && c.Visible == Lim + 1) Assert.True(changed, $"{c}: mutant 5 (LDS fallback threshold off by one) survived: the best key, at the last position, was dropped by the clean kernel only if the cache were used past its capacity");
                     if (mut == 5 && c.Visible != Lim + 1) Assert.True(!changed, $"{c}: mutant 5 changed a case it must not touch");
                 }
             }
         }
-        _output.WriteLine($"mutants that changed the selection somewhere: tie-break {died[2]}, no-boundary {died[3]}, F16-key {died[4]}, threshold {died[5]}");
+        _output.WriteLine($"mutants that changed the selection somewhere: tie-break {died[2]}, no-boundary {died[3]}, F16-key {died[4]}, threshold {died[5]}, list-last {died[6]}");
         Assert.All(died.Values, v => Assert.True(v > 0));
     }
 

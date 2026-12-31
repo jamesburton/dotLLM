@@ -15,7 +15,7 @@
 //    Uncached keys cost 3 score evaluations instead of 5; cached keys 1. Above LIM = CACHE + UNC keys the cached body falls back to the legacy one in the same kernel.
 // mut (TEST-ONLY mutants): 1 = IndexerTopKHalved (keep k / 2 keys); 2 = IndexerTieDescending (keys equal to the threshold are taken in DESCENDING position
 // instead of ascending); 3 = no boundary recompute (the boundary bin is taken first-k by position from the F16 keys); 4 = the 16-bit key is the truncated F16
-// magnitude without the sign order (not monotone); 5 = the cached body is used one key past LIM (LDS fallback threshold off by one).
+// magnitude without the sign order (not monotone); 5 = the cached body is used one key past LIM (LDS fallback threshold off by one); 6 = the boundary list path drops its last entry.
 #include "nemochonk_common.glsl"
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly  buffer BufQ   { ACT_T iq[]; };    // [T][heads * dim]
@@ -32,13 +32,18 @@ shared uint hist[256];
 shared uint sTot[64];
 shared uint sSel[3];
 #ifndef IDX_LEGACY
-// #2519 score cache. LDS budget (gfx1151 maxComputeSharedMemorySize = 32768): 5452 B above + 24576 (cache) + 2560 (bitmaps) = 32588 B.
-const uint CACHE = 12288u;                  // keys cached as 16-bit order keys, two per word
+// #2519 score cache. LDS budget (gfx1151 maxComputeSharedMemorySize = 32768): 5452 B above + 21376 (cache) + 2560 (bitmaps) + 3264 (boundary list) = 32652 B.
+const uint CACHE = 10688u;                  // keys cached as 16-bit order keys, two per word
 const uint UNC = 10240u;                    // keys beyond CACHE whose class (above / boundary) is kept as a bit
 const uint LIM = CACHE + UNC;               // above this many visible keys the legacy body runs
 shared uint sCache[CACHE / 2u];
 shared uint sAbv[UNC / 32u];
 shared uint sBnd[UNC / 32u];
+// Boundary list: the positions of the keys in the boundary bin, ascending, 16 bits each, so the exact F32 passes run over a dense list instead of
+// re-testing every visible key (the divergent exact pass was +19-25 % over the legacy kernel on tie-heavy populations). sTake: one decision bit per entry.
+const uint LIST = 1536u;
+shared uint sList[LIST / 2u];
+shared uint sTake[LIST / 32u];
 #endif
 
 // #2517: the key row is read as 16-byte vectors and ONCE for all heads (the scalar loop re-read it per head and waited on every 4-byte load: ~2 ms per layer at
@@ -222,6 +227,74 @@ void cachedSelect(uint r, uint tid, uint visible, uint k) {
     // exact F32 selection among the boundary keys only (skipped when every one of them is taken, or by mutant 3)
     bool exact = nB > need16 && pc.mut != 3u;
     uint thr = 0u, ties = need16, tieAll = nB;
+    bool useList = exact && nB <= LIST;
+    if (useList) {
+        // compact the boundary keys (ascending position) into sList, then run the exact radix over the dense list
+        for (uint i = tid; i < LIST / 2u; i += 256u) sList[i] = 0u;
+        if (tid < LIST / 32u) sTake[tid] = 0u;
+        barrier();
+        uint run = 0u;
+        for (uint base = 0u; base < visible; base += 256u) {
+            uint j = base + tid;
+            uint isB = (j < visible && classOf(j, t16) == 1u) ? 1u : 0u;
+            uint tot;
+            uint ex = wgExclusive(isB, tot);
+            if (isB == 1u && run + ex < LIST) atomicOr(sList[(run + ex) >> 1u], j << (((run + ex) & 1u) * 16u));
+            run += tot;
+        }
+        barrier();
+        uint nL = pc.mut == 6u ? nB - 1u : nB;
+        uint prefix = 0u, mask = 0u, need = need16;
+        for (uint pass = 0u; pass < 4u; ++pass) {
+            uint shift = 24u - 8u * pass;
+            hist[tid] = 0u;
+            barrier();
+            for (uint i = tid; i < nL; i += 256u) {
+                uint u = orderKey(score((sList[i >> 1u] >> ((i & 1u) * 16u)) & 0xFFFFu));
+                if ((u & mask) == prefix) atomicAdd(hist[(u >> shift) & 0xFFu], 1u);
+            }
+            barrier();
+            pickBin(need, tid);
+            barrier();
+            prefix |= sSel[0] << shift;
+            need = sSel[1];
+            mask |= 0xFFu << shift;
+            barrier();
+        }
+        thr = prefix; ties = need; tieAll = sSel[2];
+        // per-entry decision: above the exact threshold, or equal to it among the first `ties` by list (= ascending position) order
+        uint tieSeen = 0u;
+        for (uint base = 0u; base < nL; base += 256u) {
+            uint i = base + tid;
+            bool valid = i < nL;
+            uint u = valid ? orderKey(score((sList[i >> 1u] >> ((i & 1u) * 16u)) & 0xFFFFu)) : 0u;
+            uint isTie = (valid && u == thr) ? 1u : 0u;
+            uint tieTot;
+            uint tieEx = wgExclusive(isTie, tieTot);
+            bool tieTaken = pc.mut == 2u ? tieSeen + tieEx >= tieAll - ties : tieSeen + tieEx < ties;
+            if (valid && (u > thr || (isTie == 1u && tieTaken))) atomicOr(sTake[i >> 5u], 1u << (i & 31u));
+            tieSeen += tieTot;
+        }
+        barrier();
+        uint outCount = 0u, runB = 0u;
+        for (uint base = 0u; base < visible; base += 256u) {
+            uint j = base + tid;
+            uint cls = j < visible ? classOf(j, t16) : 0u;
+            uint isB = cls == 1u ? 1u : 0u;
+            uint bTot;
+            uint bEx = wgExclusive(isB, bTot);
+            uint li = runB + bEx;
+            bool bTake = isB == 1u && li < LIST && ((sTake[li >> 5u] >> (li & 31u)) & 1u) != 0u;
+            uint take = (cls == 2u || bTake) ? 1u : 0u;
+            uint takeTot;
+            uint takeEx = wgExclusive(take, takeTot);
+            if (take == 1u && outCount + takeEx < k) sel[r * pc.topK + outCount + takeEx] = j;
+            runB += bTot;
+            outCount += takeTot;
+        }
+        if (tid == 0u) cnt[r] = min(outCount, k);
+        return;
+    }
     if (exact) {
         uint prefix = 0u, mask = 0u, need = need16;
         for (uint pass = 0u; pass < 4u; ++pass) {
