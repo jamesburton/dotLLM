@@ -568,6 +568,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     private static readonly bool s_stageProfile = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_STAGE_PROFILE") == "1";
     private VulkanStageTimestamps? _ts;
     private bool _spOn, _spHooked;
+    // Host-side wall clock of the profiled decode forwards (#2517 round 2): record, final submit+wait, logits download+check, whole forward, gap between forwards.
+    private long _hRec, _hWait, _hDl, _hFwd, _hGap, _hFwdEnd, _hN, _hSplitRec, _hDlOnly, _hColl;
 
     private void Sp(string label)
     {
@@ -584,6 +586,11 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         foreach (var kv in t.OrderByDescending(kv => kv.Value.Ms))
             Console.Error.WriteLine($"  {kv.Key,-18} {kv.Value.Ms / tokens,8:F3} ms/tok  n/tok {(double)kv.Value.Count / tokens,6:F1}  {100 * kv.Value.Ms / total,5:F1} %");
         Console.Error.WriteLine($"  TOTAL {total / tokens:F2} ms/tok");
+        if (_hN > 0)
+        {
+            double f = 1000.0 / System.Diagnostics.Stopwatch.Frequency / _hN;
+            Console.Error.WriteLine($"  host ms/tok (n={_hN}): record-to-split {_hSplitRec * f:F3}  record total {_hRec * f:F3}  submit+wait {_hWait * f:F3}  download+check {_hDl * f:F3} (collect {_hColl * f:F3}, download {_hDlOnly * f:F3})  forward {_hFwd * f:F3}  between forwards {_hGap * f:F3}");
+        }
     }
 
     private void Flush()
@@ -643,6 +650,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, bool lastOnly, DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         int T = tokenIds.Length;
+        long hF0 = s_stageProfile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         if (T == 0 || T != positions.Length) throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
         if (adapter is not null) RequireAdapterAcceptable(adapter);   // the adapter is admitted whole before any state change (#2496)
         // Position 0 starts a new sequence; a bound state at length 0 is one a failed forward left behind, so it is reset too.
@@ -688,12 +696,19 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         }
         finally { _loraOn = false; }
         _length += T;
+        if (s_stageProfile && T == 1)
+        {
+            long hF1 = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (_hFwdEnd != 0) { _hGap += hF0 - _hFwdEnd; _hFwd += hF1 - hF0; _hN++; }
+            _hFwdEnd = hF1;
+        }
         return result;
     }
 
     private void RunChunk(ReadOnlySpan<int> ids, int basePos, int logitRows, bool lastOnly, Span<float> logitsDst)
     {
         int Tc = ids.Length;
+        long hR0 = s_stageProfile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         _device.Upload(MemoryMarshal.AsBytes(ids), _ids);
         _submit.Begin();
         _cmd = _submit.CommandBuffer;
@@ -744,6 +759,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             // after everything already submitted (same queue), so results are bit-identical.
             if (Tc <= DecodeSplitMaxRows && DecodeSplitLayers > 0 && l.Index + 1 == DecodeSplitLayers && Trace is null)
             {
+                if (_spOn && _hFwdEnd != 0) _hSplitRec += System.Diagnostics.Stopwatch.GetTimestamp() - hR0;
                 _submit.SplitSubmitPipelined(3);
                 _cmd = _submit.CommandBuffer;
             }
@@ -756,7 +772,9 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             if (_logits is null || _logitsBytes < need)
             {
                 _logits?.Dispose();
-                _logits = _device.Allocate(need); _logitsBytes = need;
+                // #2517: HOST_CACHED readback memory. The plain host-visible type is write-combined on this driver, and reading the 131k-float logits row
+                // back from it cost ~5.8 ms per decoded token (#143 measured the same trap on a 49k vocab).
+                _logits = _device.AllocateHostReadback(need); _logitsBytes = need;
             }
             logits = _logits;
             HcRead(_headRead, _outputNorm, _cur, Tc);
@@ -766,14 +784,20 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             Gemv(_output, _cur, logits, logitRows, f32Out: true, xOff: xOff);
             RecordHeadLora(logits, logitRows, xOff); Sp("lm_head");
         }
+        long hR1 = _spOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         _submit.SubmitAndWait();
+        long hR2 = _spOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        bool hOn = _spOn && _hFwdEnd != 0;
         if (_spOn) { _ts!.Collect(); _spOn = false; }
+        long hR2b = hOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         if (logits is not null)
         {
             _device.Download(logits, logitsDst);
+            if (hOn) _hDlOnly += System.Diagnostics.Stopwatch.GetTimestamp() - hR2b;
             if (InjectNonFiniteLogit) logitsDst[^1] = float.PositiveInfinity;
             RequireFiniteLogits(logitsDst, basePos);
         }
+        if (hOn) { long hR3 = System.Diagnostics.Stopwatch.GetTimestamp(); _hRec += hR1 - hR0; _hWait += hR2 - hR1; _hDl += hR3 - hR2; _hColl += hR2b - hR2; }
         _pendingW.Clear(); _pendingR.Clear();
     }
 
