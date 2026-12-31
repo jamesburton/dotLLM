@@ -173,8 +173,8 @@ public sealed class VulkanHostReadbackTests
     }
 
     /// <summary>
-    /// Real models (hold the GPU lock; <c>DOTLLM_GPU_TESTS=1</c>): 24 greedy decode steps read no uncached byte, and the greedy ids are the
-    /// same with the pre-#2523 buffer type (the memory type must not change a logit).
+    /// Real models (hold the GPU lock; <c>DOTLLM_GPU_TESTS=1</c>): 24 greedy decode steps read no uncached byte, and the greedy ids and every
+    /// logit bit of the 24 rows are the same with the pre-#2523 buffer type (the memory type must not change a logit).
     /// </summary>
     [SkippableTheory]
     [InlineData("inkling2")]
@@ -184,7 +184,7 @@ public sealed class VulkanHostReadbackTests
     {
         Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_GPU_TESTS") == "1", "GPU tests need DOTLLM_GPU_TESTS=1; set it only while holding the GPU lock (see AGENTS.md)");
         SkipUnlessGpu();
-        var ids = new int[2][];
+        var ids = new int[2][]; var hash = new ulong[2];
         for (int arm = 0; arm < 2; arm++)
         {
             VulkanDevice.TestForceUncachedReadback = arm == 0;
@@ -192,20 +192,22 @@ public sealed class VulkanHostReadbackTests
             {
                 using var m = LoadReal(which);
                 Skip.IfNot(HasCachedType(m.Dev) || arm == 0, "this device has no HOST_CACHED memory type");
-                ids[arm] = Greedy(m, 24, out var st);
-                _out.WriteLine($"{which} {(arm == 0 ? "uncached (before)" : "cached (after)")}: {st.Count} downloads, {st.Bytes} B, uncached {st.UncachedBytes} B, {st.Milliseconds / 24:F3} ms/token; ids {string.Join(",", ids[arm])}");
+                ids[arm] = Greedy(m, 24, out var st, out hash[arm]);
+                _out.WriteLine($"{which} {(arm == 0 ? "uncached (before)" : "cached (after)")}: {st.Count} downloads, {st.Bytes} B, uncached {st.UncachedBytes} B, {st.Milliseconds / 24:F3} ms/token; logits hash {hash[arm]:X16}; ids {string.Join(",", ids[arm])}");
                 Assert.Equal(24L * m.Vocab * sizeof(float), st.Bytes);
                 if (arm == 0) Assert.Equal(st.Bytes, st.UncachedBytes); else Assert.Equal(0, st.UncachedBytes);
             }
             finally { VulkanDevice.TestForceUncachedReadback = false; }
         }
         Assert.Equal(ids[0], ids[1]);
+        Assert.Equal(hash[0], hash[1]);
     }
 
     private static int[] Prompt(int n) => Enumerable.Range(0, n).Select(i => 100 + (i * 37) % 5000).ToArray();
 
-    private static int[] Greedy(Loaded m, int steps, out (long Bytes, long UncachedBytes, long Count, double Milliseconds) stats)
+    private static unsafe int[] Greedy(Loaded m, int steps, out (long Bytes, long UncachedBytes, long Count, double Milliseconds) stats, out ulong logitsHash)
     {
+        ulong hsh = 14695981039346656037UL;   // FNV-1a over the raw bits of every decoded logits row
         int[] prompt = Prompt(64);
         var got = new int[steps];
         int next;
@@ -215,7 +217,9 @@ public sealed class VulkanHostReadbackTests
         {
             using var s = m.Model.Forward([next], [prompt.Length + j], -1, null, true);
             got[j] = next = Argmax(s, m.Vocab);
+            foreach (uint w in new ReadOnlySpan<uint>((void*)s.DataPointer, m.Vocab)) hsh = (hsh ^ w) * 1099511628211UL;
         }
+        logitsHash = hsh;
         stats = m.Dev.DownloadStats;
         return got;
     }
