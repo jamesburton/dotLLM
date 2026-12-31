@@ -375,6 +375,7 @@ public sealed class NemoChonkVulkanTests
         var mutant = Enum.Parse<NemoChonkVkMutant>(mutantName);
         // The decay clamp only exists when ssm.decay_min is set: that mutant runs on the clamped variant (NEMOCHONK_TINY_DECAY_MIN=-0.5).
         using var f = Open(NemoChonkVkActivation.F32, path: mutant == NemoChonkVkMutant.DecayClampOff ? DecayPath : TinyPath);
+        if (mutant == NemoChonkVkMutant.SplitRouterNeighbourLogit) f.Vk.SplitRouterRows = int.MaxValue;   // the split router is opt-in (#2517): the mutant lives on that path, so both arms take it
         var a = Prefill(f.Cpu, f.Ids, f.Ids.Length);
         var clean = Compare(a, Prefill(f.Vk, f.Ids, f.Ids.Length), f.Ids.Length, f.Vocab);
         Assert.True(clean.MeanKl < Gate(NemoChonkVkActivation.F32).MeanKl, $"clean arm fails: {clean.MeanKl:E3}");

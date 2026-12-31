@@ -75,6 +75,10 @@ internal enum NemoChonkVkMutant
     Mxfp4DecSwapSelBindings,
     /// <summary><c>ffn_latent_down</c> fed from the post-mixer FFN read instead of the pre-mixer MoE read.</summary>
     LatentDownFromFfnRead,
+    /// <summary>Router-before-mixer order (#2517): the router and latent down recorded before this layer's MoE read, so they see the previous MoE layer's read.</summary>
+    RouteBeforeMoeRead,
+    /// <summary>Split router (#2517): the selection kernel reads each expert's neighbour's logit (e ^ 1).</summary>
+    SplitRouterNeighbourLogit,
     /// <summary>The expert selection ignores <c>exp_probs_b</c> (a zero bias is bound).</summary>
     ExpertBiasIgnored,
     /// <summary>The MQA scores scaled by 1/hd instead of 1/sqrt(hd).</summary>
@@ -143,6 +147,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         public bool HasFfn, IsMoe;
         public float[]? FfnRead, FfnWrite, FfnMix, MoeRead;
         public VulkanDevice.Buffer? FfnNorm, PreExpNorm, ExpBias, RoutedNorm, RouterW;
+        public Mat? Router;   // RouterW with its shape (the split router's GEMV, #2517)
         public Mat? Up, Down, LatentDown, LatentUp, SharedUp, SharedDown, UpExps, DownExps;
     }
 
@@ -171,7 +176,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     private VulkanDevice.Buffer _st = null!, _cur = null!, _moeIn = null!, _mix = null!;
     private VulkanDevice.Buffer _sq = null!, _sk = null!, _sv = null!, _conv = null!, _beta = null!, _alpha = null!, _so = null!, _sgate = null!, _son = null!;
     private VulkanDevice.Buffer _aq = null!, _ak = null!, _av = null!, _aik = null!, _xn = null!, _iq = null!, _iw = null!, _att = null!, _sel = null!, _cnt = null!;
-    private VulkanDevice.Buffer _h = null!, _x0 = null!, _eh = null!, _rlat = null!, _rlatN = null!, _routed = null!, _sh = null!, _esel = null!, _eselW = null!, _ids = null!;
+    private VulkanDevice.Buffer _h = null!, _x0 = null!, _eh = null!, _rlat = null!, _rlatN = null!, _routed = null!, _sh = null!, _esel = null!, _eselW = null!, _rlog = null!, _ids = null!;
     private VulkanDevice.Buffer? _logits;
     private long _logitsBytes;
 
@@ -256,6 +261,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         _zeroBias = Scratch(Math.Max(1, _E), 4); _device.FillBufferSynchronous(_zeroBias, 0);
         _h = Scratch(T * ffMax); _x0 = Scratch(T * _lat); _eh = Scratch(T * _K * ffeMax); _rlat = Scratch(T * _lat); _rlatN = Scratch(T * _lat);
         _routed = Scratch(T * H); _sh = Scratch(T * ffeMax); _esel = Scratch(T * _K, 4); _eselW = Scratch(T * _K);
+        _rlog = Scratch(T * Math.Max(1, _E));   // split router (#2517): the router logits between its two dispatches, in the activation type (2 B per expert per row on the F16 arm)
         _ids = Own(_device.Allocate(Math.Max(16, T * 4)));
     }
 
@@ -365,7 +371,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
                 var router = T(B("ffn_gate_inp.weight"));
                 if (router.QuantizationType != QuantizationType.F32 || H % 4 != 0)
                     throw new NotSupportedException($"nemochonk router {B("ffn_gate_inp.weight")} is {router.QuantizationType}; the Vulkan router reads the F32 router in place (as vec4).");
-                l.RouterW = Weight(B("ffn_gate_inp.weight"), QuantizationType.F32).Buf;
+                l.Router = Weight(B("ffn_gate_inp.weight"), QuantizationType.F32);
+                l.RouterW = l.Router.Buf;
                 l.ExpBias = Floats(B("exp_probs_b.bias"));
                 l.LatentDown = Q8(B("ffn_latent_down.weight")); l.LatentUp = Q8(B("ffn_latent_up.weight")); l.RoutedNorm = Floats(B("ffn_routed_norm.weight"));
                 l.SharedUp = Q8(B("ffn_up_shexp.weight")); l.SharedDown = Q8(B("ffn_down_shexp.weight"));
@@ -553,6 +560,33 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     // DOTLLM_NEMOCHONK_VK_MX_DEC: 0 sends the nemochonk Vulkan routed-expert MXFP4 GEMVs (F16 arm) back through the olala one-workgroup-per-row bodies instead of the one-lane-per-block decode kernels (default on).
     private static readonly bool s_mxDecode = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_MX_DEC") != "0";
 
+    /// <summary>
+    /// Records each MoE layer's router and latent down before the mixer instead of after the FFN read (#2517), so the one-workgroup router overlaps the mixer's GEMVs.
+    /// <c>DOTLLM_NEMOCHONK_VK_ROUTE_EARLY=0</c> restores the old order (A/B and the bit-identity control). Off under an adapter, a trace, and the two ordering mutants.
+    /// </summary>
+    // DOTLLM_NEMOCHONK_VK_ROUTE_EARLY: 0 records the nemochonk Vulkan MoE router and latent down after the FFN read instead of before the mixer (default on: before the mixer, so the router overlaps the mixer's GEMVs; bit-identical).
+    private static readonly bool s_routeEarly = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_ROUTE_EARLY") != "0";
+
+    /// <summary>Per-instance switch of the router-before-mixer order (default from <c>DOTLLM_NEMOCHONK_VK_ROUTE_EARLY</c>); a test seam for the on/off identity.</summary>
+    internal bool RouteBeforeMixer { get; set; } = s_routeEarly;
+
+    /// <summary>Test hook (#2517): MoE layers whose router and latent down were recorded before the mixer since construction.</summary>
+    internal long EarlyRouteLayers { get; private set; }
+
+    /// <summary>
+    /// Split router (#2517, opt-in): the router row scan as a multi-workgroup GEMV whose [T, E] logits are stored in the activation type (F16 on the production arm,
+    /// James's decision 2026-12-31: F16 first), then a selection dispatch. <c>DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT=1</c>: decode and chunks of up to 8 rows; <c>=all</c>: every
+    /// chunk (measurement: the KL oracle scores prefill rows, which the decode-only form never touches).
+    /// </summary>
+    // DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT: 1 computes the nemochonk Vulkan MoE router logits with a multi-workgroup GEMV, stores them in the activation type (F16) and selects in a second dispatch, on decode and chunks of up to 8 rows; all does it for every chunk (measurement). Default off: one dispatch, scores kept in shared memory.
+    private static readonly int s_routeSplitRows = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT") switch { "1" => 8, "all" => int.MaxValue, _ => 0 };
+
+    /// <summary>Chunks of at most this many rows take the split router; 0 is off (default from <c>DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT</c>).</summary>
+    internal int SplitRouterRows { get; set; } = s_routeSplitRows;
+
+    /// <summary>Test hook (#2517): routers recorded as GEMV + selection since construction.</summary>
+    internal long SplitRouterDispatches { get; private set; }
+
     /// <summary>Per-instance switch of the one-lane-per-block routed-expert GEMVs (default from <c>DOTLLM_NEMOCHONK_VK_MX_DEC</c>); a test seam for the A/B against the olala bodies.</summary>
     internal bool MxDecodeKernels { get; set; } = s_mxDecode;
 
@@ -735,8 +769,16 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         {
             HcRead(l.AttnRead, l.AttnNorm, _cur, Tc);
             TraceBuf($"attn_norm-{l.Index}", _cur, Tc, _hidden);
+            // #2517: the router and the latent down read only the pre-mixer MoE read (_moeIn) and write buffers nothing in the mixer touches (_esel, _eselW, _x0), so they are
+            // recorded HERE, before the mixer: no barrier separates them from the mixer's first GEMVs, and the one-workgroup router (~70 GB/s, latency-bound) runs beside
+            // them instead of alone after the FFN read. Same kernels, same inputs, same outputs: bit-identical to recording them in RecordMoe.
+            bool earlyRoute = RouteBeforeMixer && l.IsMoe && l.HasFfn && !lateRoute && !_loraOn && Mutant != NemoChonkVkMutant.LatentDownFromFfnRead && Trace is null;
+            bool routeBeforeRead = earlyRoute && Mutant == NemoChonkVkMutant.RouteBeforeMoeRead;   // TEST-ONLY mutant: the router reads _moeIn before this layer's read wrote it
+            if (routeBeforeRead) RecordRouteAndLatentDown(l, Tc);
             if (l.IsMoe && !lateRoute) HcRead(l.MoeRead!, l.PreExpNorm!, _moeIn, Tc);
             Sp("hc_read");
+            if (earlyRoute && !routeBeforeRead) RecordRouteAndLatentDown(l, Tc);
+            if (earlyRoute) EarlyRouteLayers++;
             if (l.IsSsm) RecordSsm(l, Tc); else RecordAttention(l, Tc, basePos);
             TraceBuf($"mixer_out-{l.Index}", _mix, Tc, _hidden);
             HcWrite(l.AttnMix, l.AttnWrite, _mix, Tc); Sp("hc_write");
@@ -744,7 +786,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             {
                 if (l.IsMoe && lateRoute) HcRead(l.MoeRead!, l.PreExpNorm!, _moeIn, Tc);
                 HcRead(l.FfnRead!, l.FfnNorm!, _cur, Tc); Sp("hc_read");
-                if (l.IsMoe) RecordMoe(l, Tc); else RecordDense(l, Tc);
+                if (l.IsMoe) RecordMoe(l, Tc, routed: earlyRoute); else RecordDense(l, Tc);
                 TraceBuf($"ffn_out-{l.Index}", _mix, Tc, _hidden);
                 HcWrite(l.FfnMix!, l.FfnWrite!, _mix, Tc); Sp("hc_write");
             }
@@ -913,18 +955,38 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         Gemv(l.Down!, _h, _mix, T); LoraDense(l, S.FfnDown, l.Down!, _h, _mix, T); Sp("dense_down");
     }
 
-    private void RecordMoe(Layer l, int T)
+    /// <summary>The expert selection (<c>_esel</c>, <c>_eselW</c>) and the latent down projection (<c>_x0</c>) of one MoE layer, both from the pre-mixer MoE read.</summary>
+    private void RecordRouteAndLatentDown(Layer l, int T)
     {
         var expBias = Mutant == NemoChonkVkMutant.ExpertBiasIgnored ? ZeroBias() : l.ExpBias!;
         if (!RecordRouterWithLora(l, expBias, T))
         {
-            var route = Kernel("nemochonk_moe_route", 5, 4);
-            Run(route, (1u << 3) | (1u << 4), [(uint)_hidden, (uint)_E, (uint)_K, F(_n.ExpertWeightsScale)], (uint)T, 1, 1,
-                l.RouterW!, _moeIn, expBias, _esel, _eselW);
+            if (T <= SplitRouterRows && _E % 2 == 0)
+            {
+                // #2517: the row scan as a multi-workgroup GEMV (one workgroup per expert row, like every other projection) into [T, E] logits stored in the activation
+                // type, then a one-workgroup-per-token selection. The one-dispatch router scans 6.3 MB from ONE workgroup (~70 GB/s).
+                Gemv(l.Router!, _moeIn, _rlog, T);
+                SplitRouterDispatches++;
+                var sel = Kernel("nemochonk_moe_route_sel", 5, 4, 0u, 0u, Mutant == NemoChonkVkMutant.SplitRouterNeighbourLogit ? 1u : 0u);
+                Run(sel, (1u << 3) | (1u << 4), [(uint)_hidden, (uint)_E, (uint)_K, F(_n.ExpertWeightsScale)], (uint)T, 1, 1,
+                    _rlog, _dummy, expBias, _esel, _eselW);
+            }
+            else
+            {
+                var route = Kernel("nemochonk_moe_route", 5, 4);
+                Run(route, (1u << 3) | (1u << 4), [(uint)_hidden, (uint)_E, (uint)_K, F(_n.ExpertWeightsScale)], (uint)T, 1, 1,
+                    l.RouterW!, _moeIn, expBias, _esel, _eselW);
+            }
         }
         Sp("moe_route");
         var ldIn = Mutant == NemoChonkVkMutant.LatentDownFromFfnRead ? _cur : _moeIn;
         Gemv(l.LatentDown!, ldIn, _x0, T); LoraDense(l, S.LatentDown, l.LatentDown!, ldIn, _x0, T); Sp("moe_latdown");
+    }
+
+    /// <summary>One MoE FFN; <paramref name="routed"/> is true when <see cref="RecordRouteAndLatentDown"/> already ran for this layer (before the mixer, #2517).</summary>
+    private void RecordMoe(Layer l, int T, bool routed = false)
+    {
+        if (!routed) RecordRouteAndLatentDown(l, T);
         uint mx = l.UpExps!.Qt == QuantizationType.MXFP4
             ? Mutant switch { NemoChonkVkMutant.Mxfp4NibbleSwap => 1u, NemoChonkVkMutant.Mxfp4ScaleOffByOne => 2u, NemoChonkVkMutant.Mxfp4DecDropLastBlock => 3u,
                 NemoChonkVkMutant.Mxfp4DecIgnoreSlotWeight => 4u, NemoChonkVkMutant.Mxfp4DecNoFunnel => 5u, _ => 0u }

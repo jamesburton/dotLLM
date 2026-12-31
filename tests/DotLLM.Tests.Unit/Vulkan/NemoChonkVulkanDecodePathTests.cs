@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using DotLLM.Core.Models;
 using DotLLM.Models.Architectures;
 using DotLLM.Models.Gguf;
@@ -102,5 +103,89 @@ public sealed class NemoChonkVulkanDecodePathTests
             Assert.True(d > 0);
             Assert.True(kl > Math.Max(10 * clean, 1e-3), $"{m} survived at model level: mean KL {kl:E3} (clean {clean:E3})");
         }
+    }
+    /// <summary>All-row logits of one 12-token prefill forward (the T &gt; 1 path).</summary>
+    private static float[] Prefill(Fx f)
+    {
+        int V = f.Vk.Config.VocabSize, P = 12;
+        f.Vk.ResetSequenceState();
+        using var r = f.Vk.Forward(f.Ids.AsSpan(0, P), Enumerable.Range(0, P).ToArray(), -1, null, lastTokenLogitsOnly: false);
+        return NemoChonkVulkanTests.Rows(r, P, V);
+    }
+
+    /// <summary>
+    /// Router-before-mixer (#2517): each MoE layer's router and latent down are recorded before the mixer. The order is actually taken (<c>EarlyRouteLayers</c> grows), decode
+    /// and prefill logits are BIT-identical to the old order, and the mutant that records them before the layer's MoE read (so the router sees the previous layer's read)
+    /// moves the logits; the same mutant with the switch off changes nothing (it only exists on the new path).
+    /// </summary>
+    [SkippableFact]
+    public void RouteBeforeMixer_IsTaken_IsBitIdenticalToTheLateOrder_AndTheBeforeReadMutantFails()
+    {
+        using var f = Open();
+        int V = f.Vk.Config.VocabSize;
+        try
+        {
+            f.Vk.RouteBeforeMixer = false;
+            long e0 = f.Vk.EarlyRouteLayers;
+            var late = Decode(f, true, 1, NemoChonkVkMutant.None, out _);
+            var latePre = Prefill(f);
+            Assert.Equal(e0, f.Vk.EarlyRouteLayers);
+            var lateMut = Decode(f, true, 1, NemoChonkVkMutant.RouteBeforeMoeRead, out _);
+            Assert.True(late.AsSpan().SequenceEqual(lateMut), "the RouteBeforeMoeRead mutant changed the late order: it must only exist on the router-before-mixer path");
+
+            f.Vk.RouteBeforeMixer = true;
+            long e1 = f.Vk.EarlyRouteLayers;
+            var early = Decode(f, true, 1, NemoChonkVkMutant.None, out _);
+            long taken = f.Vk.EarlyRouteLayers - e1;
+            var earlyPre = Prefill(f);
+            _output.WriteLine($"EarlyRouteLayers: {taken} over 1 prefill + {f.Ids.Length - 12} decode forwards");
+            Assert.True(taken > 0, "the router was never recorded before the mixer");
+            Assert.True(MemoryMarshal.AsBytes(late.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(early.AsSpan())), "router-before-mixer decode logits are not bit-identical to the late order");
+            Assert.True(MemoryMarshal.AsBytes(latePre.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(earlyPre.AsSpan())), "router-before-mixer prefill logits are not bit-identical to the late order");
+
+            double kl;
+            try { var bad = Decode(f, true, 1, NemoChonkVkMutant.RouteBeforeMoeRead, out _); kl = MeanKl(late, bad, V); }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("non-finite logit", StringComparison.Ordinal)) { kl = double.PositiveInfinity; }
+            _output.WriteLine($"RouteBeforeMoeRead: mean KL vs the late order {kl:E3}");
+            Assert.True(kl > 1e-3, $"RouteBeforeMoeRead survived: mean KL {kl:E3}");
+        }
+        finally { f.Vk.RouteBeforeMixer = true; }
+    }
+    /// <summary>
+    /// Split router (#2517, opt-in): the router logits from a multi-workgroup GEMV, stored in the activation type (F16 here), then a selection dispatch. The path is taken
+    /// (<c>SplitRouterDispatches</c> grows), the decode logits stay within F16 noise of the one-dispatch router (NOT bit-identical: the logits are rounded to F16 and summed
+    /// in another order), and the selection mutant that reads the neighbour expert's logit moves them far past that noise.
+    /// </summary>
+    [SkippableFact]
+    public void SplitRouter_IsTaken_StaysWithinF16NoiseOfTheOneDispatchRouter_AndTheNeighbourLogitMutantFails()
+    {
+        using var f = Open();
+        int V = f.Vk.Config.VocabSize;
+        try
+        {
+            f.Vk.SplitRouterRows = 0;
+            long d0 = f.Vk.SplitRouterDispatches;
+            var one = Decode(f, true, 1, NemoChonkVkMutant.None, out _);
+            Assert.Equal(d0, f.Vk.SplitRouterDispatches);
+            var oneMut = Decode(f, true, 1, NemoChonkVkMutant.SplitRouterNeighbourLogit, out _);
+            Assert.True(one.AsSpan().SequenceEqual(oneMut), "the split-router mutant changed the one-dispatch router");
+
+            f.Vk.SplitRouterRows = 8;
+            var split = Decode(f, true, 1, NemoChonkVkMutant.None, out _);
+            long taken = f.Vk.SplitRouterDispatches - d0;
+            Assert.True(taken > 0, "the split router was never recorded");
+            double clean = MeanKl(one, split, V);
+            int flips = 0;
+            for (int r = 0; r < one.Length / V; r++) if (NemoChonkVulkanTests.Argmax(one.AsSpan(r * V, V)) != NemoChonkVulkanTests.Argmax(split.AsSpan(r * V, V))) flips++;
+            _output.WriteLine($"SplitRouterDispatches {taken}; split vs one-dispatch router: mean KL {clean:E3}, top-1 flips {flips}/{one.Length / V}");
+            Assert.True(clean < 1e-4, $"the split router diverges from the one-dispatch router: mean KL {clean:E3}");
+
+            double kl;
+            try { var bad = Decode(f, true, 1, NemoChonkVkMutant.SplitRouterNeighbourLogit, out _); kl = MeanKl(one, bad, V); }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("non-finite logit", StringComparison.Ordinal)) { kl = double.PositiveInfinity; }
+            _output.WriteLine($"SplitRouterNeighbourLogit: mean KL vs the one-dispatch router {kl:E3}");
+            Assert.True(kl > Math.Max(10 * clean, 1e-3), $"SplitRouterNeighbourLogit survived: mean KL {kl:E3} (clean {clean:E3})");
+        }
+        finally { f.Vk.SplitRouterRows = 0; }
     }
 }
