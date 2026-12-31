@@ -382,6 +382,41 @@ the first two commits of the #2517 PR (`b3c1189a`, then `bff55a06`, which adds t
 - Open: the SSM and LM-head projections already stream at the device's bandwidth, so decode cannot reach llama.cpp without removing launch / barrier gaps and the
   host wall overhead (about 4 ms), shaving the router and the expert down GEMV further (one workgroup per row at 99 us for 16.7 MB), and cutting the indexer's five passes.
 
+#### 2.12.2 Indexer score cache (#2519)
+
+Source: issue #2519, 2026-12-31. Same model, GPU and llama.cpp build (`bbc3aab (179)`) as 2.12.1. dotLLM `bench --device vulkan -p 16 -n 128 --depth-list 4096,16384 -r 3`
+(tiled seed, as 2.12.1), llama.cpp `llama-bench -ngl 99 -p 0 -n 128 -d 4096,16384 -r 3`. ResourceLock `gpu` held, only an idle ollama resident. Blocks alternated
+(new, legacy, llama.cpp; then new, llama.cpp, legacy), 30 s idle between blocks, one warm-up. "legacy" is the same build with `DOTLLM_NEMOCHONK_VK_INDEXER_LEGACY=1`
+(the 5-pass recompute kernel of #2493 / #2517); "new" is the LDS score-cache kernel. tg128 tok/s, median of three reps (round 2: `best` in brackets).
+
+| engine | tg128 depth 4096 | tg128 depth 16384 |
+|---|---|---|
+| dotLLM legacy recompute indexer | 22.2, 22.5 | 17.2, 10.8 (best 14.6; a noisy block, not used for the ratio) |
+| dotLLM LDS score-cache indexer | 23.8, 23.3 | 20.3, 20.3 |
+| llama.cpp Vulkan `bbc3aab` | 29.47 +/- 0.61, 29.71 +/- 0.66 | 29.16 +/- 0.11, 28.57 +/- 1.39 |
+
+- New / legacy = +5-7 % at 4K and +18 % at 16K (round 1, the clean pair); new / llama.cpp = 0.79-0.81x at 4K and 0.70-0.71x at 16K. Still below 1.0x; the gap at 16K is
+  now mostly the MQA kernel (4.1 ms/token) and the SSM / LM-head projections, not the indexer.
+- Kernel timing (`IndexerSelect_Timing_RecomputeVsLdsCache`, 64 dispatches back to back, 4 x 128 keys, top 2048, F16): continuous scores 378-387 us (legacy) vs 155-160 us at 4112 keys and
+  1.43-1.51 ms vs 0.58 ms at 16400 keys, so per token (8 attention layers) 3.0 -> 1.3 ms at 4K and 11.5 -> 4.7 ms at 16K (the issue estimated 2.0-2.5 and 7.5-9 ms saved; measured 1.7 and 6.8).
+- Stage profile (`DOTLLM_NEMOCHONK_VK_STAGE_PROFILE=1 -p 16 -n 32`, depths 4096 and 16384 pooled, GPU ms per token): `attn_indexer` 8.28 legacy vs 3.48 cache.
+- Tie-heavy populations (the `NearTies` fixture puts 8 % of the keys in the boundary bin): the first cache kernel re-tested every visible key in each of the four exact radix passes and the final pass,
+  which is divergent across the waves and cost +19-25 % over the recompute kernel (443 vs 372 us at 4112 keys, 1.77 vs 1.42 ms at 16400). The boundary keys are now compacted once into an LDS list (16-bit
+  positions, ascending; up to 1,536 keys) and the exact radix, tie-break and decision bits run over that dense list; the final scan only reads a decision bit per boundary key. Timing, same test, 64 dispatches
+  back to back, two alternating pairs: NearTies 384-389 us (legacy) vs 170-174 us at 4112 keys, 1.42 ms vs 0.68-0.69 ms at 16400, i.e. per token (8 layers) 3.1 -> 1.4 ms at 4K and 11.4 -> 5.5 ms at 16K;
+  continuous scores 378-380 vs 139-140 us at 4112 and 1.43-1.47 ms vs 0.59 ms at 16400 (3.0 -> 1.1 ms and 11.6 -> 4.7 ms per token). With more than 1,536 keys in the boundary bin (a decode from a one-token
+  prompt, `-p 1`: nearly every key identical) the kernel keeps the divergent exact path, and shows no gain there (indexer 8.1 ms/token both ways).
+- Review fixes (same PR): the host uses the cached kernel only when `maxComputeSharedMemorySize` >= 32,652 B (else the recompute kernel, 5,452 B); `score()` is `precise` (no FMA contraction differences between its inlined call sites; the
+  recompute kernel shares it, so both baselines moved together); NaN scores key exactly where the legacy `orderKey` puts them (sign bit set: bottom, else top). Timing after `precise`, two alternating pairs: continuous 379-383 (legacy) vs
+  142-144 us at 4112 and 1,418-1,424 vs 573-581 us at 16400; NearTies 376-381 vs 167-169 us and 1,508-1,530 vs 718-731 us. The NearTies new-kernel time moved +4-6 % (684-690 to 718-731 us at 16400), the legacy one about +6-7 %
+  (the same-session ratio is unchanged at about 2.1x); continuous is unchanged.
+- Boundary-bin sizes in real decodes (temporary instrumentation, not committed; Mistral-5-Nano MXFP4-Q8_0, 8 attention layers, every decode token): the documented tiled `-p 16` seed at depth 4096 (96 calls) mean 5.0,
+  max 33; depth 16384 (96 calls) mean 12.6, max 100. Real text (docs prose as prompt, 3,187 and 16,043 tokens deep, 63 calls each): 3.2K deep mean 21.4, median 2, max 1,176 (one call of 63, layer 22,
+  a tie-heavy outlier that fits the list); 16K deep mean 3.2, max 8. So real decodes sit at a few keys, far below the 256 where divergence starts to matter, and the list path only matters for the rare outlier.
+- LDS: 32,652 of 32,768 bytes (cache 10,688 keys x 2 B, 2 bits for the next 10,240, 3,264 B boundary list + decision bits); above 20,928 visible keys the kernel runs the recompute body in place, and prefill chunks (more than 8 rows) use the
+  recompute kernel (`nemochonk_indexer_select_leg`) so the 32 KB of LDS does not cut prefill occupancy.
+- Quality: KL against the llama.cpp CPU oracle 1.524e-3 (ctx 512 x 8, top-1 98.53 %) and 1.075e-3 (ctx 4096, top-1 98.09 %), gate 0.0389, both identical to 2.12.1; greedy ids identical (48/48 capital / count / code, story 17/48 vs the CPU host and 48/48 vs llama.cpp). The selected sets are bit-identical to the recompute kernel at 4K, 16K (16,512 keys), the capacity edge (20,927 / 20,928 / 20,929) and 32K on the F32 / F16 / BF16 arms, the vector and both scalar paths, with continuous, mixed-sign, exact-tie, near-tie and F16-overflowing scores (`IndexerSelect_LdsCache_BitIdenticalToRecomputeKernel_AndMutantsFail`).
+
 ### 2.14 Neutrino-2 (Inkling-2-Mini) on Vulkan vs the NVFP4 GGUF, Strix Halo
 
 Source: issue #2509 (phase 2 of #2494), 2026-12-30. Same session, same process family, ABBA (NVFP4, Neutrino-2, Neutrino-2, NVFP4), each arm loaded fresh, one warm-up

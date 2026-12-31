@@ -836,6 +836,19 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         Gemv(l.Out, _son, _mix, T); LoraDense(l, S.AttnOutput, l.Out, _son, _mix, T); Sp("ssm_out");
     }
 
+    /// <summary>Most rows of a chunk that still use the LDS score-cache indexer kernel (#2519); longer chunks (prefill) use the recompute kernel.</summary>
+    internal const int IndexerCachedMaxRows = 8;
+
+    // DOTLLM_NEMOCHONK_VK_INDEXER_LEGACY=1: always use the 5-pass recompute indexer kernel (A/B and bisecting, #2519); off by default.
+    private static readonly bool s_indexerLegacy = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_INDEXER_LEGACY") == "1";
+
+    /// <summary>LDS the cached indexer kernel declares (5,452 B scratch + 10,688 x 2 B cache + 2,560 B bitmaps + 3,264 B boundary list); keep in step with nemochonk_indexer_select.glsl.</summary>
+    internal const uint IndexerCachedLdsBytes = 32652;
+
+    /// <summary>Indexer kernel for a chunk of <paramref name="rows"/> rows: the LDS cache kernel only for small chunks, when not forced legacy, and when the device offers <see cref="IndexerCachedLdsBytes"/> of shared memory.</summary>
+    internal static string IndexerKernelName(int rows, bool forceLegacy, uint maxComputeSharedMemory) =>
+        rows <= IndexerCachedMaxRows && !forceLegacy && maxComputeSharedMemory >= IndexerCachedLdsBytes ? "nemochonk_indexer_select" : "nemochonk_indexer_select_leg";
+
     private void RecordAttention(Layer l, int T, int basePos)
     {
         Gemv(l.Q, _cur, _aq, T); LoraDense(l, S.AttnQ, l.Q, _cur, _aq, T);
@@ -855,7 +868,9 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             Run(ln, 1u << 3, [(uint)_hidden, F(_lnEps), noBias], (uint)T, 1, 1, _cur, l.IdxQNormW!, l.IdxQNormB!, _xn);
             Gemv(l.IdxQ!, _xn, _iq, T); LoraDense(l, S.IndexerQ, l.IdxQ!, _xn, _iq, T);             // on the LayerNormed input
             Gemv(l.IdxProj!, _cur, _iw, T); LoraDense(l, S.IndexerProj, l.IdxProj!, _cur, _iw, T);  // before the 1/sqrt scale
-            var sel = Kernel("nemochonk_indexer_select", 5, 7);
+            // #2519: decode / small-row chunks use the LDS score-cache kernel (32 KB of LDS per workgroup, fine at one or a few rows); long prefill chunks keep the
+            // 5-pass recompute kernel, whose 5 KB of LDS leaves the occupancy that many concurrent rows need.
+            var sel = Kernel(IndexerKernelName(T, s_indexerLegacy, _device.MaxComputeSharedMemorySize), 5, 7);
             Run(sel, (1u << 3) | (1u << 4),
                 [(uint)T, (uint)basePos, (uint)_ih, (uint)_id, (uint)_topK, F(1f / MathF.Sqrt((float)_ih * _id)), Mutant == NemoChonkVkMutant.IndexerTopKHalved ? 1u : 0u],
                 (uint)T, 1, 1, _iq, _iw, l.IKCache!, _sel, _cnt);
