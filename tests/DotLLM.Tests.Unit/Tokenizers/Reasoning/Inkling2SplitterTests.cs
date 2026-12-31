@@ -30,6 +30,19 @@ public class Inkling2SplitterTests
     }
 
     [Fact]
+    public void EmptyFeed_ReturnsEmptyStringsNotNull()
+    {
+        // Special tokens decode to "" and the chat client feeds every token: a default chunk had null strings and threw in dotllm chat.
+        foreach (IReasoningSplitter s in new IReasoningSplitter[] { new Inkling2Splitter(), new HarmonySplitter() })
+        {
+            var chunk = s.Feed("");
+            Assert.Equal("", chunk.Reasoning);
+            Assert.Equal("", chunk.Content);
+            Assert.True(chunk.IsEmpty);
+        }
+    }
+
+    [Fact]
     public void ThinkingGoesToReasoning_TextToContent_NoMarkerLeaks()
     {
         var (r, c, s) = Inkling2Splitter.Split(ThinkThenAnswer);

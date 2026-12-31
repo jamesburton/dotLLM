@@ -57,7 +57,7 @@ public sealed class Inkling2Splitter : IReasoningSplitter
     public ReasoningChunk Feed(string text)
     {
         if (text.Length == 0)
-            return default;
+            return new ReasoningChunk("", "");
         _buf.Append(text);
         Process(final: false);
         return Drain();
