@@ -10,6 +10,7 @@ public sealed unsafe partial class Inkling2TransformerModel
 {
     private Neutrino2Weights? _n2Mac, _n2Srv;
     private Neutrino2Vocab? _n2Vocab;
+    private Neutrino2Cpu? _n2Cpu;   // #2508: the host pool and the decoders' per-worker tiles (owned)
     private bool _ownsN2Containers;
 
     /// <summary>
@@ -83,9 +84,10 @@ public sealed unsafe partial class Inkling2TransformerModel
     {
         if (mac.Flavor != Neutrino2Flavor.Mac || srv.Flavor != Neutrino2Flavor.Server) throw new ArgumentException("Need the Mac and the server containers.");
         _n2Mac = mac; _n2Srv = srv;
+        var cpu = _n2Cpu ??= new Neutrino2Cpu(_pool);
         if ((groups & Neutrino2Groups.Vocab) != 0)
         {
-            var v = new Neutrino2Vocab(mac, srv);
+            var v = new Neutrino2Vocab(mac, srv) { Cpu = cpu };
             if (v.Out != _vocab) throw new InvalidDataException($"Neutrino-2 vocabulary {v.Out} != model vocabulary {_vocab}.");
             _n2Vocab = v;
             _output = new MatRef(0, QuantizationType.F32, _hidden, _vocab, v);
@@ -121,7 +123,7 @@ public sealed unsafe partial class Inkling2TransformerModel
         bool srvQ8 = !string.Equals(Environment.GetEnvironmentVariable("DOTLLM_N2_SIDE_SRC"), "mac", StringComparison.OrdinalIgnoreCase);
         MatRef SideMat(string name, int inDim, int outDim)
             => srvQ8 && srv.TryGet("side/" + name["side.".Length..], out _)
-                ? new MatRef(0, QuantizationType.F32, inDim, outDim, new Neutrino2Q8Linear(srv, "side/" + name["side.".Length..], inDim, outDim))
+                ? new MatRef(0, QuantizationType.F32, inDim, outDim, new Neutrino2Q8Linear(srv, "side/" + name["side.".Length..], inDim, outDim) { Cpu = cpu })
                 : MacMat(name, inDim, outDim);
 
         if ((groups & Neutrino2Groups.Side) != 0)
@@ -137,7 +139,7 @@ public sealed unsafe partial class Inkling2TransformerModel
             string L = $"L{il:00}", S = $"side.layers.{il}.";
             if ((groups & Neutrino2Groups.Experts) != 0)
             {
-                lw.N2Experts = new Neutrino2Experts(srv, mac, il, H, ff);
+                lw.N2Experts = new Neutrino2Experts(srv, mac, il, H, ff) { Cpu = cpu };
                 lw.GateUpScale = default; lw.DownScale = default;   // alpha carries the scale
             }
             if ((groups & Neutrino2Groups.Attention) != 0 && AttnLayerSelected(il, lw.Local, srv))
@@ -148,7 +150,7 @@ public sealed unsafe partial class Inkling2TransformerModel
                 MatRef Nf(string macSite, string srvSite, int outDim, int inDim, R51Space rot)
                 {
                     int bits = srvSite == "o_proj.gate_proj" ? srv[$"L{il}.self_attn.o_proj.gate_proj/bits"].Value!.Value.GetInt32() : Bits(srvSite);
-                    return new MatRef(0, QuantizationType.F32, inDim, outDim, new Neutrino2NfLinear(mac, $"{L}.attn.{macSite}", bits, outDim, inDim, rot));
+                    return new MatRef(0, QuantizationType.F32, inDim, outDim, new Neutrino2NfLinear(mac, $"{L}.attn.{macSite}", bits, outDim, inDim, rot) { Cpu = cpu });
                 }
                 // Diagnostic (#2498 gate arms): DOTLLM_N2_ATTN_SITES limits the swap to a comma list of q,k,v,og,rel,o.
                 var sites = (Environment.GetEnvironmentVariable("DOTLLM_N2_ATTN_SITES") ?? "q,k,v,og,rel,o").Split(',');

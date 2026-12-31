@@ -1248,6 +1248,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         _dspark?.Dispose();
         _doraCache?.Dispose();
         DotLLM.Cpu.Kernels.CpuKernelScratch.Trim(null);
+        _n2Cpu?.Dispose();
         if (_ownsPool) _pool?.Dispose();
         _defaultState.Dispose();
         lock (_scratchPool) { foreach (var sc in _scratchPool) sc.Dispose(); _scratchPool.Clear(); }
