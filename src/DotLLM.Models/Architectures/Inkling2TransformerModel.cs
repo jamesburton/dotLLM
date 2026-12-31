@@ -675,7 +675,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
 
         // Token embeddings: Q8_0 rows dequantised one at a time into the activation buffer, then the gain-ed RMS norm (llama.cpp: tok_norm).
         Span<float> cur = sc.Call.Alloc<float>(T * H);
-        var embType = _gguf!.TensorsByName[Inkling2Tensors.TokenEmbd].QuantizationType;
+        var embType = _gguf?.TensorsByName[Inkling2Tensors.TokenEmbd].QuantizationType ?? QuantizationType.F32;   // no GGUF = Neutrino-2 vocabulary (_n2Vocab decodes the rows)
         long rowBytes = Dequantize.RowByteSize(H, embType);
         for (int t = 0; t < T; t++)
         {
@@ -1253,6 +1253,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         lock (_scratchPool) { foreach (var sc in _scratchPool) sc.Dispose(); _scratchPool.Clear(); }
         foreach (var p in _owned) NativeMemory.AlignedFree((void*)p);
         _owned.Clear();
+        DisposeOwnedNeutrino2();
         GC.SuppressFinalize(this);
     }
 }

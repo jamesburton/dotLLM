@@ -557,8 +557,30 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         Func<int, DotLLM.Core.Attention.IKvCache>? vulkanKv = null;
         DeviceCli.Outcome deviceOutcome = null!;
 
+        // Neutrino-2 (#2511): the resolved path is a directory of two .weights containers + companions. No GGUF; CPU and Vulkan, read in place.
+        DotLLM.Models.Neutrino2.Neutrino2Distribution? neutrino2 = null;
+        if (hfDir is null && DotLLM.Models.Neutrino2.Neutrino2Resolver.TryResolve(resolvedPath, out neutrino2, out string? neutrino2Error))
+        {
+            if (neutrino2 is null) { DeviceCli.PrintError(neutrino2Error!, settings.Json); return 1; }
+            if (settings.TensorOverlay is { Length: > 0 } || settings.MtpHead is not null || settings.DFlash is not null || settings.DSpark is not null)
+            {
+                DeviceCli.PrintError("--tensor-overlay, --mtp-head, --dflash and --dspark take a GGUF model; Neutrino-2 loads from its .weights containers (use --lora for adapters).", settings.Json);
+                return 1;
+            }
+        }
+
         void LoadModel()
         {
+            if (neutrino2 is not null)
+            {
+                (config, tokenizer) = neutrino2.LoadSkeleton();
+                DotLLM.Server.DeviceLoadResult n2Loaded;
+                (n2Loaded, deviceOutcome) = DeviceCli.LoadNeutrino2(neutrino2, config, settings.Device,
+                    new ThreadingConfig(settings.Threads, settings.DecodeThreads, settings.NumaPin, settings.PCoreOnly));
+                model = n2Loaded.Model;
+                vulkanKv = n2Loaded.IsVulkan ? n2Loaded.KvCacheFactory : null;
+                return;
+            }
             if (hfDir is not null)
             {
                 // HuggingFace safetensors checkpoint (e.g. BitNet b1.58 bf16).
@@ -816,7 +838,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         ToolDefinition[]? tools = ChatCommand.ParseToolDefinitions(settings.Tools);
         IToolCallParser? toolCallParser = null;
         string effectivePrompt = prompt;
-        if (tools is { Length: > 0 } && gguf is null)
+        if (tools is { Length: > 0 } && gguf is null && neutrino2 is null)
         {
             // Tool calling relies on the GGUF-embedded chat template; the HF
             // safetensors path doesn't surface one here. Fall back to the raw
@@ -831,7 +853,9 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
         {
             string bosToken = tokenizer.DecodeToken(tokenizer.BosTokenId);
             string eosToken = tokenizer.DecodeToken(tokenizer.EosTokenId);
-            var chatTemplate = GgufChatTemplateFactory.TryCreate(gguf!.Metadata, tokenizer, config.Architecture)
+            var chatTemplate = (neutrino2 is not null
+                    ? GgufChatTemplateFactory.TryCreate(config, bosToken, eosToken, tokenizer)
+                    : GgufChatTemplateFactory.TryCreate(gguf!.Metadata, tokenizer, config.Architecture))
                 ?? GgufChatTemplateFactory.CreatePlainFallback(tokenizer);
 
             var messages = new List<ChatMessage>
@@ -843,7 +867,9 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                 AddGenerationPrompt = true,
                 Tools = tools
             });
-            toolCallParser = GgufChatTemplateFactory.CreateToolCallParser(gguf!.Metadata, config.Architecture);
+            toolCallParser = neutrino2 is not null
+                ? GgufChatTemplateFactory.CreateToolCallParser(config)
+                : GgufChatTemplateFactory.CreateToolCallParser(gguf!.Metadata, config.Architecture);
         }
         var toolChoice = ChatCommand.ParseToolChoice(settings.ToolChoiceStr, tools);
 
@@ -857,6 +883,7 @@ internal sealed class RunCommand : AsyncCommand<RunCommand.Settings>
                 if (model is DotLLM.Core.Vision.IImageInputModel imageCapable) imageCapable.EnsureImagesSupported();   // before the encode
                 if (model is not DotLLM.Core.Vision.IImageInputModel)
                     throw new NotSupportedException($"--image: the {config.Architecture} model does not accept image input (supported: Inkling 2, Bonsai 2.5 / Qwen3.5+ hybrid with a Qwen3-VL mmproj, and Muse Glimmer 1.5 with its mmproj).");
+                if (neutrino2 is not null) throw new NotSupportedException("--image: Neutrino-2 is text only here (its release ships no vision tower or projector).");
                 if (gguf is null) throw new NotSupportedException("--image needs a GGUF model with an embedded chat template.");
                 // A LoRA adapter rides the image prefill (#2097) on a model that applies it there; any other model would silently run the base model: refuse, as the server does.
                 if (loraAdapter is not null && !DotLLM.Core.Lora.VisionLoraSites.IsVisionOnly(loraAdapter) && model is not DotLLM.Core.Vision.IImageInputModel { SupportsImageLora: true })

@@ -49,6 +49,12 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         get
         {
             if (_doraHost is { } h) return h;
+            if (_gguf is null)
+            {
+                // Built from the containers alone (#2511): the same containers, not owned by the CPU host (this model owns them).
+                var n2s = _n2m!.Src;
+                return _doraHost = Inkling2TransformerModel.LoadNeutrino2(n2s.Mac, n2s.Srv, Config, ThreadingConfig.Auto, Inkling2Options.FromEnvironment(), ownsContainers: false);
+            }
             h = Inkling2TransformerModel.LoadFromGguf(_gguf, Config, ThreadingConfig.Auto, Inkling2Options.FromEnvironment());
             try { if (_n2m is { } n2) h.ApplyNeutrino2(n2.Src.Mac, n2.Src.Srv, n2.Src.Groups); }
             catch { h.Dispose(); throw; }

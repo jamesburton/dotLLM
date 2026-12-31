@@ -470,6 +470,18 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
             }
         }
 
+        // Neutrino-2 (#2511): a directory of two .weights containers + companions; no GGUF. CPU and Vulkan, read in place.
+        DotLLM.Models.Neutrino2.Neutrino2Distribution? neutrino2 = null;
+        if (hfDir is null && DotLLM.Models.Neutrino2.Neutrino2Resolver.TryResolve(resolvedPath, out neutrino2, out string? neutrino2Error))
+        {
+            if (neutrino2 is null) { DeviceCli.PrintError(neutrino2Error!, json: false); return 1; }
+            if (settings.MtpHead is not null || settings.DFlash is not null || settings.DSpark is not null)
+            {
+                DeviceCli.PrintError("--mtp-head, --dflash and --dspark take a GGUF model; Neutrino-2 loads from its .weights containers (use --lora for adapters).", json: false);
+                return 1;
+            }
+        }
+
         GgufFile? gguf = null;
         IDisposable? safetensorsSource = null;
         ModelConfig? config = null;
@@ -484,6 +496,18 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
             .Spinner(Spinner.Known.Dots)
             .Start("Loading model...", ctx =>
             {
+                if (neutrino2 is not null)
+                {
+                    ctx.Status("Reading Neutrino-2 config and tokenizer...");
+                    (config, tokenizer) = neutrino2.LoadSkeleton();
+                    ctx.Status($"Loading Neutrino-2 on {settings.Device}...");
+                    DotLLM.Server.DeviceLoadResult n2Loaded;
+                    (n2Loaded, deviceOutcome) = DeviceCli.LoadNeutrino2(neutrino2, config, settings.Device,
+                        new ThreadingConfig(settings.Threads, settings.DecodeThreads, settings.NumaPin, settings.PCoreOnly));
+                    model = n2Loaded.Model;
+                    vulkanKv = n2Loaded.IsVulkan ? n2Loaded.KvCacheFactory : null;
+                    return;
+                }
                 if (hfDir is not null)
                 {
                     // Explicit GPU -> error before loading anything; auto -> CPU with a warning (#790).
@@ -615,7 +639,9 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         // GGUF checkpoints carry an embedded Jinja chat template; the HF
         // safetensors path doesn't surface one here, so it falls back to the
         // plain completion-style transcript.
-        var jinjaTemplate = gguf is not null
+        var jinjaTemplate = neutrino2 is not null
+            ? GgufChatTemplateFactory.TryCreate(config!, tokenizer!.DecodeToken(tokenizer.BosTokenId), tokenizer.DecodeToken(tokenizer.EosTokenId), tokenizer)
+            : gguf is not null
             ? GgufChatTemplateFactory.TryCreate(gguf.Metadata, tokenizer!, config!.Architecture)
             : null;
         IChatTemplate chatTemplate = jinjaTemplate ?? GgufChatTemplateFactory.CreatePlainFallback(tokenizer!);
@@ -629,12 +655,14 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         // Parse tool definitions. Tool calling relies on the GGUF-embedded chat
         // template, so it is unavailable on the HF safetensors path.
         ToolDefinition[]? tools = ParseToolDefinitions(settings.Tools);
-        if (tools is { Length: > 0 } && gguf is null)
+        if (tools is { Length: > 0 } && gguf is null && neutrino2 is null)
         {
             AnsiConsole.MarkupLine("[yellow]WARNING: --tools is not supported for HuggingFace safetensors models; ignoring.[/]");
             tools = null;
         }
-        IToolCallParser? toolCallParser = tools is { Length: > 0 } && gguf is not null
+        IToolCallParser? toolCallParser = tools is { Length: > 0 } && neutrino2 is not null
+            ? GgufChatTemplateFactory.CreateToolCallParser(config!)
+            : tools is { Length: > 0 } && gguf is not null
             ? GgufChatTemplateFactory.CreateToolCallParser(gguf.Metadata, config!.Architecture)
             : null;
         ToolChoice toolChoice = ParseToolChoice(settings.ToolChoiceStr, tools);

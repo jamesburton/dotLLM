@@ -1,0 +1,344 @@
+using System.Text;
+using System.Text.Json;
+using DotLLM.Core.Configuration;
+using DotLLM.Core.Models;
+using DotLLM.Core.Tensors;
+using DotLLM.Models.Architectures;
+using DotLLM.Models.Gguf;
+using DotLLM.Models.Neutrino2;
+using DotLLM.Server;
+using DotLLM.Tokenizers;
+using DotLLM.Tests.Integration.Fixtures;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace DotLLM.Tests.Unit.Models.Neutrino2;
+
+/// <summary>
+/// The CLI / server load path of Neutrino-2 (#2511): detection and resolution of a model directory, the config built from the Mac container's embedded HF
+/// config, and (real weights, skipped when absent) that the GGUF-free load produces the same config, token ids and greedy ids as the GGUF-skeleton test harness.
+/// </summary>
+public sealed class Neutrino2LoadPathTests : IDisposable
+{
+    private readonly ITestOutputHelper _out;
+    private readonly string _root = Directory.CreateTempSubdirectory("dotllm-n2-load-").FullName;
+
+    public Neutrino2LoadPathTests(ITestOutputHelper output) => _out = output;
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_root, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+
+    private string Dir(string name) => Directory.CreateDirectory(Path.Combine(_root, name)).FullName;
+
+    private static void Container(string path, Neutrino2Flavor flavor) =>
+        File.WriteAllBytes(path, [.. (flavor == Neutrino2Flavor.Mac ? "FV51MAC1"u8 : "FERMV510"u8).ToArray(), 0, 0, 0, 0]);
+
+    private string FullDir(string name, string tokenizerText = "{}", string templateText = "t")
+    {
+        string d = Dir(name);
+        Container(Path.Combine(d, "neutrino-2-mac.weights"), Neutrino2Flavor.Mac);
+        Container(Path.Combine(d, "neutrino-2-server.weights"), Neutrino2Flavor.Server);
+        File.WriteAllText(Path.Combine(d, "tokenizer.json"), tokenizerText);
+        File.WriteAllText(Path.Combine(d, "chat_template.jinja"), templateText);
+        return d;
+    }
+
+    // ───────────── detection and resolution (weightless) ─────────────
+
+    [Fact]
+    public void Directory_WithBothContainersAndCompanions_Resolves()
+    {
+        string d = FullDir("ok");
+        Assert.True(Neutrino2Resolver.TryResolve(d, out var dist, out var err));
+        Assert.Null(err);
+        Assert.Equal(d, dist!.Directory);
+        Assert.EndsWith("neutrino-2-mac.weights", dist.MacPath);
+        Assert.EndsWith("neutrino-2-server.weights", dist.ServerPath);
+    }
+
+    [Fact]
+    public void ContainerFilePath_ResolvesToItsDirectory()
+    {
+        string d = FullDir("file");
+        Assert.True(Neutrino2Resolver.TryResolve(Path.Combine(d, "neutrino-2-server.weights"), out var dist, out _));
+        Assert.Equal(d, dist!.Directory);
+    }
+
+    [Fact]
+    public void Detection_IsByMagic_NotByFileName()
+    {
+        string d = Dir("renamed");
+        Container(Path.Combine(d, "a.weights"), Neutrino2Flavor.Server);
+        Container(Path.Combine(d, "b.weights"), Neutrino2Flavor.Mac);
+        File.WriteAllText(Path.Combine(d, "tokenizer.json"), "{}");
+        File.WriteAllText(Path.Combine(d, "chat_template.jinja"), "t");
+        Assert.True(Neutrino2Resolver.TryResolve(d, out var dist, out _));
+        Assert.EndsWith("b.weights", dist!.MacPath);    // the Mac one is "b", though "a" sorts first
+        Assert.EndsWith("a.weights", dist.ServerPath);
+    }
+
+    [Fact]
+    public void NotNeutrino2_FallsThrough()
+    {
+        string d = Dir("other");
+        File.WriteAllBytes(Path.Combine(d, "x.weights"), "SOMETHNG"u8.ToArray());   // a .weights file of another format
+        File.WriteAllBytes(Path.Combine(d, "m.gguf"), "GGUF"u8.ToArray());
+        Assert.False(Neutrino2Resolver.TryResolve(d, out var dist, out var err));
+        Assert.Null(dist); Assert.Null(err);
+        Assert.False(Neutrino2Resolver.TryResolve(Path.Combine(d, "m.gguf"), out _, out _));
+        Assert.False(Neutrino2Resolver.TryResolve("Qwen/Qwen3-0.6B-GGUF", out _, out _, Dir("empty-models"), Dir("empty-hub")));
+        Assert.False(Neutrino2Resolver.TryResolve("", out _, out _));
+    }
+
+    [Fact]
+    public void MissingServerContainer_IsRefusedWithTheFileAndTheFix()
+    {
+        string d = Dir("half");
+        Container(Path.Combine(d, "neutrino-2-mac.weights"), Neutrino2Flavor.Mac);
+        Assert.True(Neutrino2Resolver.TryResolve(d, out var dist, out var err));
+        Assert.Null(dist);
+        Assert.Contains("server container", err);
+        Assert.Contains("hf download FermionResearch/Neutrino-2", err);
+    }
+
+    [Fact]
+    public void SeveralContainersOfOneFlavour_AreAmbiguous()
+    {
+        string d = FullDir("draft");
+        Container(Path.Combine(d, "neutrino-2-draft-mac-v4.weights"), Neutrino2Flavor.Mac);
+        Assert.True(Neutrino2Resolver.TryResolve(d, out var dist, out var err));
+        Assert.Null(dist);
+        Assert.Contains("ambiguous", err);
+    }
+
+    [Fact]
+    public void MissingTokenizerAndTemplate_AreRefusedByName_NeverBorrowed()
+    {
+        string d = Dir("bare");
+        Container(Path.Combine(d, "neutrino-2-mac.weights"), Neutrino2Flavor.Mac);
+        Container(Path.Combine(d, "neutrino-2-server.weights"), Neutrino2Flavor.Server);
+        // Another model's files sitting nearby must not be picked up.
+        string other = Dir("some-other-model");
+        File.WriteAllText(Path.Combine(other, "tokenizer.json"), "{}");
+        File.WriteAllText(Path.Combine(other, "chat_template.jinja"), "t");
+        Assert.True(Neutrino2Resolver.TryResolve(d, out var dist, out var err, companionDir: null));
+        Assert.Null(dist);
+        Assert.Contains("tokenizer.json", err); Assert.Contains("chat_template.jinja", err);
+        Assert.Contains(Neutrino2Distribution.CompanionDirEnv, err);
+    }
+
+    [Fact]
+    public void CompanionDirectory_FillsOnlyWhatTheModelDirectoryLacks_AndNeverOverridesIt()
+    {
+        string d = FullDir("own", tokenizerText: "{\"own\":1}", templateText: "own-template");
+        File.Delete(Path.Combine(d, "chat_template.jinja"));
+        string comp = Dir("comp");
+        File.WriteAllText(Path.Combine(comp, "tokenizer.json"), "{\"companion\":1}");
+        File.WriteAllText(Path.Combine(comp, "chat_template.jinja"), "companion-template");
+        Assert.True(Neutrino2Resolver.TryResolve(d, out var dist, out var err, companionDir: comp));
+        Assert.Null(err);
+        // The tokenizer is the distribution's own; only the missing template comes from the companion.
+        Assert.Equal(Path.Combine(d, "tokenizer.json"), dist!.TokenizerPath);
+        Assert.Equal(Path.Combine(comp, "chat_template.jinja"), dist.ChatTemplatePath);
+        Assert.Contains("own", File.ReadAllText(dist.TokenizerPath!));
+    }
+
+    [Fact]
+    public void HubId_ResolvesFromModelStoreAndHubCache_AndIsNotDownloaded()
+    {
+        string models = Dir("models");
+        string hub = Dir("hub");
+        // not present anywhere: the Fermion id is a Neutrino-2 reference with a "download it yourself" refusal; another id falls through
+        Assert.True(Neutrino2Resolver.TryResolve("FermionResearch/Neutrino-2", out var none, out var err, models, hub));
+        Assert.Null(none); Assert.Contains("not downloaded", err); Assert.Contains("never downloads", err);
+
+        // HF hub cache layout
+        string snap = Path.Combine(hub, "models--FermionResearch--Neutrino-2", "snapshots", "abc123");
+        Directory.CreateDirectory(snap);
+        Container(Path.Combine(snap, "neutrino-2-mac.weights"), Neutrino2Flavor.Mac);
+        Container(Path.Combine(snap, "neutrino-2-server.weights"), Neutrino2Flavor.Server);
+        File.WriteAllText(Path.Combine(snap, "tokenizer.json"), "{}");
+        File.WriteAllText(Path.Combine(snap, "chat_template.jinja"), "t");
+        Assert.True(Neutrino2Resolver.TryResolve("FermionResearch/Neutrino-2", out var viaHub, out _, models, hub));
+        Assert.Equal(snap, viaHub!.Directory);
+        Assert.Equal("FermionResearch/Neutrino-2", viaHub.Id);
+
+        // the dotLLM model store wins when both exist
+        string store = Path.Combine(models, "FermionResearch", "Neutrino-2");
+        Directory.CreateDirectory(store);
+        foreach (string f in Directory.GetFiles(snap)) File.Copy(f, Path.Combine(store, Path.GetFileName(f)));
+        Assert.True(Neutrino2Resolver.TryResolve("FermionResearch/Neutrino-2", out var viaStore, out _, models, hub));
+        Assert.Equal(store, viaStore!.Directory);
+    }
+
+    // ───────────── config from the Mac container's embedded HF config (weightless) ─────────────
+
+    private const string TextConfig = """
+        {"config":{"text_config":{"hidden_size":2304,"num_hidden_layers":24,"vocab_size":201024,"num_attention_heads":24,"num_key_value_heads":8,"head_dim":128,
+        "d_rel":16,"rel_extent":1024,"log_scaling_n_floor":8192,"log_scaling_alpha":0.1,"rms_norm_eps":1e-06,"qk_l2_clip_threshold":22.627416997969522,
+        "rel_l2_clip_threshold":8.0,"local_layer_ids":[0,1,2,3,4,6,7,8,9,10,12,13,14,15,16,18,19,20,21,22],"sconv_kernel_size":4,"unpadded_vocab_size":200058,
+        "final_logit_softcapping":30.0,"swa_head_dim":128,"swa_num_attention_heads":24,"swa_num_key_value_heads":8,"sliding_window_size":1024,
+        "n_layers_per_attn_res_block":6,"n_routed_experts":128,"num_experts_per_tok":8,"n_shared_experts":0,"intermediate_size":1152,"mlp_gate_softcap":4.0,
+        "mlp_up_softcap":25.0,"route_scale":8.0,"use_gate_bias":true,"model_max_length":1048576,
+        "loop_config":{"core_start":6,"core_end":18,"num_passes":3,"gate_rank":64,"is_varloop":false}}}}
+        """;
+
+    [Fact]
+    public void Config_IsBuiltFromTheEmbeddedHfConfig()
+    {
+        using var doc = JsonDocument.Parse(TextConfig);
+        var c = Neutrino2ConfigExtractor.Extract(doc.RootElement, "TEMPLATE", maxPositions: 131072);
+        Assert.Equal(DotLLM.Core.Configuration.Architecture.Inkling2, c.Architecture);
+        Assert.Equal(200058, c.VocabSize);          // unpadded: the tokenizer's vocabulary
+        Assert.Equal(201024, c.Inkling2!.PaddedVocabSize);
+        Assert.Equal((2304, 24, 24, 8, 128), (c.HiddenSize, c.NumLayers, c.NumAttentionHeads, c.NumKvHeads, c.HeadDim));
+        Assert.Equal((6, 18, 3, 64), (c.Inkling2.LoopStart, c.Inkling2.LoopEnd, c.Inkling2.LoopPasses, c.Inkling2.LoopGateRank));
+        Assert.Equal((128, 8, 1152, 8f), (c.Inkling2.ExpertCount, c.Inkling2.ExpertUsedCount, c.Inkling2.ExpertFfLength, c.Inkling2.ExpertWeightsScale));
+        Assert.Equal((4f, 25f, 30f), (c.Inkling2.SituBeta, c.Inkling2.SituLinearBeta, c.Inkling2.FinalLogitSoftcap));
+        Assert.Equal(20, c.Inkling2.IsLocalLayer.Count(x => x));
+        Assert.False(c.Inkling2.IsLocalLayer[5]); Assert.True(c.Inkling2.IsLocalLayer[22]); Assert.False(c.Inkling2.IsLocalLayer[23]);
+        Assert.Equal("TEMPLATE", c.ChatTemplate);
+        Assert.Equal(131072, c.MaxSequenceLength);
+    }
+
+    [Theory]
+    [InlineData("\"n_shared_experts\":0", "\"n_shared_experts\":1", "shared experts")]
+    [InlineData("\"is_varloop\":false", "\"is_varloop\":true", "is_varloop")]
+    [InlineData("\"swa_head_dim\":128", "\"swa_head_dim\":64", "swa_head_dim")]
+    [InlineData("\"core_start\":6", "\"core_start\":5", "loop core")]
+    public void Config_RefusesWhatTheHostCannotRun(string from, string to, string expected)
+    {
+        using var doc = JsonDocument.Parse(TextConfig.Replace(from, to));
+        var ex = Assert.ThrowsAny<Exception>(() => Neutrino2ConfigExtractor.Extract(doc.RootElement, "t", null));
+        Assert.Contains(expected, ex.Message);
+    }
+
+    // ───────────── real weights (skipped when absent) ─────────────
+
+    private static Neutrino2Distribution? RealDistribution()
+    {
+        string? env = Environment.GetEnvironmentVariable("DOTLLM_NEUTRINO2_DIR");
+        string arg = string.IsNullOrEmpty(env) ? Neutrino2Distribution.RepoId : env;
+        return Neutrino2Resolver.TryResolve(arg, out var d, out _) ? d : null;
+    }
+
+    private static ITokenizer GgufTokenizerFor(GgufFile f) => GgufBpeTokenizerFactory.Load(f.Metadata);
+
+    [SkippableFact]
+    public void RealWeights_ConfigAndTokenizerMatchTheGgufSkeleton_WithoutOpeningIt()
+    {
+        var dist = RealDistribution();
+        Skip.If(dist is null, "Neutrino-2 distribution not found");
+        var g = TestFixtureResolver.ResolveFile("DOTLLM_INKLING2_NVFP4_GGUF", "ggml-org", "Inkling-2-Mini-GGUF", "Inkling-2-Mini-NVFP4.gguf");
+        Skip.IfNot(g.Found, "Inkling-2-Mini-NVFP4.gguf not found (the oracle for the config and tokenizer)");
+        var (config, tok) = dist!.LoadSkeleton();
+        using var gguf = GgufFile.Open(TestModelSizeCap.Gate(g.Path!)!);
+        var oracle = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        var oracleTok = GgufTokenizerFor(gguf);
+
+        // every field of the config except the window the two releases declare differently (reported, not asserted)
+        _out.WriteLine($"MaxSequenceLength: neutrino {config.MaxSequenceLength}, gguf {oracle.MaxSequenceLength}");
+        var a = config with { MaxSequenceLength = 0, ChatTemplate = null, Inkling2 = null };
+        var b = oracle with { MaxSequenceLength = 0, ChatTemplate = null, Inkling2 = null };
+        Assert.Equal(b, a);
+        var ia = config.Inkling2!; var ib = oracle.Inkling2!;
+        Assert.Equal(ib.IsLocalLayer, ia.IsLocalLayer);
+        Assert.Equal(ib with { IsLocalLayer = [] }, ia with { IsLocalLayer = [] });
+        Assert.NotEmpty(config.ChatTemplate!);
+
+        foreach (string text in new[] { "The capital of France is", "Hello, world! 12345 and 1234567", "def f(x):\n    return x*2\n", "naïve café — 日本語 🙂", "  leading  spaces\n\n\nand lines" })
+            Assert.Equal(oracleTok.Encode(text).ToArray(), tok.Encode(text).ToArray());
+        Assert.Equal(oracleTok.EosTokenId, tok.EosTokenId);
+        _out.WriteLine($"template: neutrino {config.ChatTemplate!.Length} chars, gguf {oracle.ChatTemplate?.Length}; equal={config.ChatTemplate == oracle.ChatTemplate}");
+    }
+
+    /// <summary>Greedy ids of <paramref name="model"/> for <paramref name="prompt"/>: prefill then one token per step.</summary>
+    private static int[] Greedy(IModel model, int[] prompt, int n)
+    {
+        var ids = new List<int>(prompt);
+        var gen = new List<int>();
+        int fed = 0;
+        for (int step = 0; step < n; step++)
+        {
+            int[] feed = ids.Skip(fed).ToArray();
+            int[] pos = Enumerable.Range(fed, feed.Length).ToArray();
+            using var t = model.Forward(feed, pos, -1);
+            int rows = (int)t.Shape[0];
+            int V = model.Config.VocabSize;
+            int best = 0;
+            unsafe
+            {
+                var row = new ReadOnlySpan<float>((float*)t.DataPointer + (long)(rows - 1) * V, V);
+                for (int v = 1; v < V; v++) if (row[v] > row[best]) best = v;
+            }
+            fed = ids.Count;
+            ids.Add(best); gen.Add(best);
+        }
+        return [.. gen];
+    }
+
+    private const string Prompt = "The capital of France is";
+    private const int NewTokens = 4;
+
+    private static int[] HarnessGreedy(int[] prompt)
+    {
+        using var h = Neutrino2Oracle.Load(Neutrino2Groups.All);   // the existing test path: GGUF skeleton + ApplyNeutrino2
+        return Greedy(h.Model, prompt, NewTokens);
+    }
+
+    [SkippableFact]
+    public void RealWeights_Cpu_GgufFreeLoadGreedyEqualsTheTestHarness()
+    {
+        var dist = RealDistribution();
+        Skip.If(dist is null, "Neutrino-2 distribution not found");
+        Skip.IfNot(TestFixtureResolver.ResolveFile("DOTLLM_INKLING2_NVFP4_GGUF", "ggml-org", "Inkling-2-Mini-GGUF", "Inkling-2-Mini-NVFP4.gguf").Found, "GGUF skeleton (the harness path) not found");
+        var (config, tok) = dist!.LoadSkeleton();
+        int[] prompt = tok.Encode(Prompt).ToArray();
+        int[] want = HarnessGreedy(prompt);
+
+        var res = DeviceModelLoader.LoadNeutrino2(dist, config, "cpu", new ThreadingConfig(0, 0, false, false), _ => { }, _ => { });
+        using (res.Model)
+        {
+            Assert.Equal("cpu", res.ResolvedDevice);
+            int[] got = Greedy(res.Model, prompt, NewTokens);
+            _out.WriteLine($"harness {string.Join(',', want)}  cli-path {string.Join(',', got)}  text: {tok.Decode(got)}");
+            Assert.Equal(want, got);
+        }
+    }
+
+    [SkippableFact]
+    public void RealWeights_Vulkan_GgufFreeLoadGreedyEqualsTheTestHarnessBuild()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_GPU_TESTS") == "1", "GPU tests need DOTLLM_GPU_TESTS=1; set it only while holding the GPU lock");
+        var dist = RealDistribution();
+        Skip.If(dist is null, "Neutrino-2 distribution not found");
+        var (gp, mp, sp) = DotLLM.Tests.Unit.Vulkan.Neutrino2VulkanTests.RequireRunnable();
+        _ = (gp, mp, sp);
+        var (config, tok) = dist!.LoadSkeleton();
+        int[] prompt = tok.Encode(Prompt).ToArray();
+        int[] want;
+        using (var h = DotLLM.Tests.Unit.Vulkan.Neutrino2VulkanTests.LoadVk(Neutrino2Groups.All))
+            want = Greedy(h.Model, prompt, NewTokens);
+
+        var res = DeviceModelLoader.LoadNeutrino2(dist, config, "vulkan", new ThreadingConfig(0, 0, false, false), _ => { }, _ => { });
+        using (res.Model)
+        {
+            Assert.True(res.IsVulkan);
+            int[] got = Greedy(res.Model, prompt, NewTokens);
+            _out.WriteLine($"harness {string.Join(',', want)}  cli-path {string.Join(',', got)}  text: {tok.Decode(got)}");
+            Assert.Equal(want, got);
+        }
+    }
+
+    [SkippableFact]
+    public void RealWeights_ExplicitCuda_IsRefusedNotRunOnTheCpu()
+    {
+        var dist = RealDistribution();
+        Skip.If(dist is null, "Neutrino-2 distribution not found");
+        var (config, _) = dist!.LoadSkeleton();
+        var ex = Assert.Throws<NotSupportedException>(() => DeviceModelLoader.LoadExactNeutrino2(dist, config, "gpu:0", new ThreadingConfig(0, 0, false, false), _ => { }));
+        Assert.Contains("#2510", ex.Message);
+    }
+}

@@ -1,5 +1,7 @@
 using System.Runtime.InteropServices;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Models;
+using DotLLM.Cpu.Threading;
 using DotLLM.Models.Neutrino2;
 
 namespace DotLLM.Models.Architectures;
@@ -8,6 +10,62 @@ public sealed unsafe partial class Inkling2TransformerModel
 {
     private Neutrino2Weights? _n2Mac, _n2Srv;
     private Neutrino2Vocab? _n2Vocab;
+    private bool _ownsN2Containers;
+
+    /// <summary>
+    /// Loads Neutrino-2 straight from its two containers (#2511): no GGUF skeleton. The config (from <see cref="Neutrino2ConfigExtractor"/>) supplies the
+    /// geometry, every weight group is read in place from the containers (<see cref="Neutrino2Groups.All"/>), and the model owns both containers (they
+    /// are disposed with it; on a failed load they are left to the caller).
+    /// </summary>
+    /// <param name="mac">The Mac container.</param>
+    /// <param name="srv">The server container.</param>
+    /// <param name="config">An <see cref="DotLLM.Core.Configuration.Architecture.Inkling2"/> configuration.</param>
+    /// <param name="threading">CPU threading.</param>
+    /// <param name="options">Storage options.</param>
+    /// <param name="ownsContainers">True (default) when the model disposes the containers with itself.</param>
+    /// <returns>The model.</returns>
+    public static Inkling2TransformerModel LoadNeutrino2(Neutrino2Weights mac, Neutrino2Weights srv, ModelConfig config, ThreadingConfig threading, Inkling2Options options, bool ownsContainers = true)
+    {
+        ArgumentNullException.ThrowIfNull(mac); ArgumentNullException.ThrowIfNull(srv); ArgumentNullException.ThrowIfNull(options);
+        if (config.Architecture != DotLLM.Core.Configuration.Architecture.Inkling2 || config.Inkling2 is not { } c)
+            throw new ArgumentException("Inkling2TransformerModel requires an Architecture.Inkling2 configuration.", nameof(config));
+        int H = config.HiddenSize;
+        // Shape-only placeholders: ApplyNeutrino2(All) re-points every weight at the containers; only the output widths ApplyNeutrino2 reads are real.
+        MatRef Shape(int inDim, int outDim) => new(0, QuantizationType.F32, inDim, outDim);
+        var layers = new Layer[config.NumLayers];
+        for (int il = 0; il < layers.Length; il++)
+        {
+            bool local = c.IsLocalLayer[il];
+            var layer = new Layer
+            {
+                Local = local,
+                Extent = local ? c.SlidingWindow : c.RelativeExtent,
+                Wq = default, Wk = default, Wv = default, Wo = default, Gate = default, Sink = default,
+                Rel = Shape(H, c.RelativeLength * config.NumAttentionHeads),
+                QClip = default, RelClip = default, RelBias = default, KConv = default, VConv = default, PostConv = default,
+                FfnPostConv = default, FfnResQuery = default, FfnNorm = default, ExpBias = default,
+                Router = default, GateUp = 0, Down = 0, GateUpQt = QuantizationType.F32, DownQt = QuantizationType.F32,
+                GateUpExpertBytes = 0, DownExpertBytes = 0,
+            };
+            if (!local) { layer.KConvProj = Shape(H, c.ConvKernel * config.NumKvHeads); layer.VConvProj = Shape(H, c.ConvKernel * config.NumKvHeads); }
+            if (c.LoopPasses > 1 && il >= c.LoopStart && il < c.LoopEnd)
+                layer.Loop = new LoopWeights { MsgQuery = default, Down = new MatRef[4], Gain = new MatRef[4], Forget = new MatRef[4] };
+            layers[il] = layer;
+        }
+        var pool = CreatePool(threading);
+        var model = new Inkling2TransformerModel(config, null, layers, 0, default, default, default, default, options, pool, ownsPool: pool is not null, [], 0, 0);
+        try { model.ApplyNeutrino2(mac, srv, Neutrino2Groups.All); }
+        catch { model.Dispose(); throw; }
+        model._ownsN2Containers = ownsContainers;
+        return model;
+    }
+
+    private void DisposeOwnedNeutrino2()
+    {
+        if (!_ownsN2Containers) return;
+        _ownsN2Containers = false;
+        _n2Srv?.Dispose(); _n2Mac?.Dispose();
+    }
 
     /// <summary>The Neutrino-2 groups this model runs (#2498); <see cref="Neutrino2Groups.None"/> for a plain GGUF model.</summary>
     public Neutrino2Groups Neutrino2Groups { get; private set; }
