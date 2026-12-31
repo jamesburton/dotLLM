@@ -25,7 +25,7 @@ public sealed class NemoChonkVulkanDecodePathTests
         public void Dispose() { Vk.Dispose(); Device.Dispose(); File.Dispose(); }
     }
 
-    private static Fx Open()
+    private static Fx Open(NemoChonkVkActivation arm = NemoChonkVkActivation.F16)
     {
         NemoChonkVulkanTests.SkipUnlessGpu();
         string path = NemoChonkVulkanTests.TinyPath;
@@ -33,7 +33,7 @@ public sealed class NemoChonkVulkanDecodePathTests
         var file = GgufFile.Open(path);
         var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
         var dev = VulkanDevice.Create();
-        var vk = VulkanNemoChonkTransformerModel.BuildFromGguf(dev, file, cfg, NemoChonkVulkanTests.SpvDir(), new NemoChonkVulkanOptions(NemoChonkVkActivation.F16, 512, AllowF32Weights: true));
+        var vk = VulkanNemoChonkTransformerModel.BuildFromGguf(dev, file, cfg, NemoChonkVulkanTests.SpvDir(), new NemoChonkVulkanOptions(arm, 512, AllowF32Weights: true));
         var tok = GgufBpeTokenizerFactory.Load(file.Metadata);
         int[] enc = tok.Encode(System.IO.File.ReadAllText(Path.Combine(Path.GetDirectoryName(path)!, "tiny-corpus.txt")));
         int skip = enc[0] == 1 ? 1 : 0;
@@ -152,7 +152,7 @@ public sealed class NemoChonkVulkanDecodePathTests
         finally { f.Vk.RouteBeforeMixer = true; }
     }
     /// <summary>
-    /// Split router (#2517, opt-in): the router logits from a multi-workgroup GEMV, stored in the activation type (F16 here), then a selection dispatch. The path is taken
+    /// Split router, F16-logit measurement form (#2517): the router logits from a multi-workgroup GEMV, stored in the activation type (F16 here), then a selection dispatch. The path is taken
     /// (<c>SplitRouterDispatches</c> grows), the decode logits stay within F16 noise of the one-dispatch router (NOT bit-identical: the logits are rounded to F16 and summed
     /// in another order), and the selection mutant that reads the neighbour expert's logit moves them far past that noise.
     /// </summary>
@@ -161,9 +161,10 @@ public sealed class NemoChonkVulkanDecodePathTests
     {
         using var f = Open();
         int V = f.Vk.Config.VocabSize;
+        int rows0 = f.Vk.SplitRouterRows; var logits0 = f.Vk.SplitRouterLogits;
         try
         {
-            f.Vk.SplitRouterRows = 0;
+            f.Vk.SplitRouterRows = 0; f.Vk.SplitRouterLogits = NemoChonkSplitLogits.Activation;
             long d0 = f.Vk.SplitRouterDispatches;
             var one = Decode(f, true, 1, NemoChonkVkMutant.None, out _);
             Assert.Equal(d0, f.Vk.SplitRouterDispatches);
@@ -186,6 +187,79 @@ public sealed class NemoChonkVulkanDecodePathTests
             _output.WriteLine($"SplitRouterNeighbourLogit: mean KL vs the one-dispatch router {kl:E3}");
             Assert.True(kl > Math.Max(10 * clean, 1e-3), $"SplitRouterNeighbourLogit survived: mean KL {kl:E3} (clean {clean:E3})");
         }
-        finally { f.Vk.SplitRouterRows = 0; }
+        finally { f.Vk.SplitRouterRows = rows0; f.Vk.SplitRouterLogits = logits0; }
+    }
+
+    /// <summary>
+    /// Split router with F32 logits (#2517, the signed-off precision rule 1 exception): <c>nemochonk_route_logits</c> scans the router in the one-dispatch router's own
+    /// accumulation order and stores F32, so the claim is BIT identity with the one-dispatch router, for decode and for prefill rows, on the production F16 arm and on the
+    /// F32 activation arm (where the routing weights are stored F32, so one ULP of a logit reaches the output).
+    /// Proof the test can fail: the same F32 store filled by the ordinary GEMV (another summation order) and the FMA-order mutant are numerically equivalent and must NOT be
+    /// bit-identical on the F32 arm; the dropped-term, reversed-quad and neighbour-logit mutants must move the KL; every mutant is inert with the split off.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(NemoChonkVkActivation.F16)]
+    [InlineData(NemoChonkVkActivation.F32)]
+    public void SplitRouterF32_IsTaken_IsBitIdenticalToTheOneDispatchRouter_AndWrongFormsAreNot(NemoChonkVkActivation arm)
+    {
+        using var f = Open(arm);
+        Skip.IfNot(f.Device.SubgroupSize == 64, $"the F32 split-router scan kernel is only taken on wave64 devices (subgroup size {f.Device.SubgroupSize})");
+        int V = f.Vk.Config.VocabSize;
+        int rows0 = f.Vk.SplitRouterRows; var logits0 = f.Vk.SplitRouterLogits;
+        // The shipped default (no switch set): decode and chunks of up to 8 rows take the split router with F32 logits; a 12-row prefill chunk does not.
+        if (Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT") is null && Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_ROUTE_LOGITS") is null)
+        {
+            Assert.Equal(NemoChonkSplitLogits.F32, logits0);
+            Assert.True(f.Vk.SplitRouterTaken(1) && f.Vk.SplitRouterTaken(8) && !f.Vk.SplitRouterTaken(12), "the split router is not the decode default");
+        }
+        static bool Same(float[] a, float[] b) => MemoryMarshal.AsBytes(a.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(b.AsSpan()));
+        NemoChonkVkMutant[] gross = [NemoChonkVkMutant.SplitRouterScanDropTerm, NemoChonkVkMutant.SplitRouterScanQuadReversed, NemoChonkVkMutant.SplitRouterNeighbourLogit];
+        try
+        {
+            f.Vk.SplitRouterRows = 0; f.Vk.SplitRouterLogits = NemoChonkSplitLogits.F32;
+            long d0 = f.Vk.SplitRouterDispatches;
+            var one = Decode(f, true, 1, NemoChonkVkMutant.None, out _);
+            var onePre = Prefill(f);
+            foreach (var m in gross.Append(NemoChonkVkMutant.SplitRouterScanFmaReversed))
+                Assert.True(Same(one, Decode(f, true, 1, m, out _)), $"{m} changed the one-dispatch router: it must only exist on the split path");
+            Assert.Equal(d0, f.Vk.SplitRouterDispatches);
+
+            f.Vk.SplitRouterRows = int.MaxValue;
+            Assert.True(f.Vk.SplitRouterTaken(12));
+            var split = Decode(f, true, 1, NemoChonkVkMutant.None, out _);
+            long taken = f.Vk.SplitRouterDispatches - d0;
+            var splitPre = Prefill(f);
+            _output.WriteLine($"{arm}: SplitRouterDispatches {taken}; F32 split vs one-dispatch: decode mean KL {MeanKl(one, split, V):E3}, bit-identical {Same(one, split)}; prefill bit-identical {Same(onePre, splitPre)}");
+            Assert.True(taken > 0, "the split router was never recorded");
+            Assert.True(Same(one, split), "F32 split-router decode logits are not bit-identical to the one-dispatch router");
+            Assert.True(Same(onePre, splitPre), "F32 split-router prefill logits are not bit-identical to the one-dispatch router");
+
+            // Substitution: the same F32 store, filled in another summation order. Numerically equivalent, so only bit identity can tell it apart.
+            f.Vk.SplitRouterLogits = NemoChonkSplitLogits.F32Gemv;
+            var gemv = Decode(f, true, 1, NemoChonkVkMutant.None, out _);
+            f.Vk.SplitRouterLogits = NemoChonkSplitLogits.Activation;
+            var act = Decode(f, true, 1, NemoChonkVkMutant.None, out _);
+            f.Vk.SplitRouterLogits = NemoChonkSplitLogits.F32;
+            var fmaRev = Decode(f, true, 1, NemoChonkVkMutant.SplitRouterScanFmaReversed, out _);
+            _output.WriteLine($"{arm}: F32-GEMV logits: bit-identical {Same(one, gemv)}, mean KL {MeanKl(one, gemv, V):E3}; activation-type logits: bit-identical {Same(one, act)}, mean KL {MeanKl(one, act, V):E3}; " +
+                              $"SplitRouterScanFmaReversed: bit-identical {Same(one, fmaRev)}, mean KL {MeanKl(one, fmaRev, V):E3}");
+            if (arm == NemoChonkVkActivation.F32)
+            {
+                Assert.False(Same(one, gemv), "the GEMV-ordered F32 logits are bit-identical to the one-dispatch router: this fixture cannot tell a summation order apart");
+                Assert.False(Same(one, fmaRev), "SplitRouterScanFmaReversed survived: the fixture cannot see a rounding-order change in the scan");
+            }
+            // On the F16 arm the routing weights are rounded to F16 on store, and on this tiny file that rounding absorbs even F16 logits (measured: every form above
+            // is bit-identical there). The F32 arm is the sensitive control; the real model sees the storage type on the F16 arm (NemoChonkVulkanRealModelTests).
+
+            foreach (var m in gross)
+            {
+                double kl;
+                try { var bad = Decode(f, true, 1, m, out _); kl = MeanKl(one, bad, V); }
+                catch (InvalidOperationException ex) when (ex.Message.Contains("non-finite logit", StringComparison.Ordinal)) { kl = double.PositiveInfinity; }
+                _output.WriteLine($"{arm}: {m}: mean KL vs the one-dispatch router {kl:E3}");
+                Assert.True(kl > 1e-3, $"{m} survived: mean KL {kl:E3}");
+            }
+        }
+        finally { f.Vk.SplitRouterRows = rows0; f.Vk.SplitRouterLogits = logits0; }
     }
 }

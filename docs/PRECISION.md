@@ -995,6 +995,32 @@ model (mean KL against the merged-weight oracle):
 
 The full one-at-a-time attribution table is in `docs/LORA.md` (Vulkan, #2496).
 
+### E27 - nemochonk Vulkan split router: F32 logits between two dispatches (#2517; James 2026-12-31: F32 for this one store, an exception to rule 1)
+
+The split router of `VulkanNemoChonkTransformerModel` (Mistral 5 Nano) scans the F32 router in many workgroups, stores the `[rows, experts]` logits, and selects the top-k
+in a second dispatch. The stored logits are a stored partial under rule 1. Formats measured on the real model (MXFP4-Q8_0, Strix Halo 8060S; full tables in
+`docs/COMPARISONS.md` 2.12.4 and 2.12.6), against the one-dispatch router, which keeps the scores in shared memory and stores nothing:
+
+| logits between the dispatches | bytes per row (512 experts) | mean KL vs llama.cpp CPU, ctx 512 / ctx 4096 | logits vs one dispatch | tg128, depth 0 |
+|---|---|---|---|---|
+| none (one dispatch) | 0 | 1.5239e-3 / 1.0747e-3 | reference | 32.12-32.64 |
+| F16 (the activation type), GEMV order | 1,024 | 1.7495e-3 / 1.1024e-3 | differ; greedy ids equal | 32.53-32.90 |
+| F32, GEMV order | 2,048 | 1.6736e-3 / 1.0573e-3 | differ; greedy ids equal | not timed |
+| **F32, the one-dispatch router's accumulation order** (shipped) | 2,048 | **1.5239e-3 / 1.0747e-3** (identical to 17 digits) | **bit-identical** | **32.90-33.48** |
+
+- F16 was tried first, as rule 1 asks (James, 2026-12-31: "F16 first"), and it moved the KL. Formats below F16 were not tried: the logits feed a top-10 selection among
+  512 sigmoid scores where near-ties are common, and the F32-GEMV row shows that even a last-bit change in an F32 logit moves the KL by about as much as F16 rounding
+  does (and in either direction). The quantity that matters is bit-equality with the one-dispatch scores, which only an unrounded store in the same accumulation order
+  gives. An 8-bit or F16 store cannot be bit-equal, so there is no narrower format to recommend here.
+- Sign-off: James, 2026-12-31, recorded on #2517 (F32 for the logits between the two router dispatches only, the result deciding whether the split becomes the default).
+  Scope: this one buffer (`_rlog`) on the nemochonk Vulkan host. It is **not precedent** for any other inter-kernel tensor; every other nemochonk activation stays F16.
+- Cost: one scratch buffer shared by all 28 MoE layers and overwritten by each. 2,048 B live per decode token; allocated for the chunk (`chunk x experts x 4` B = 1 MiB at
+  the 512-row chunk). Nothing grows with context, layer count or sequence count. The sign-off text says "1 KB per decode token"; that is the F16 figure, F32 is 2 KB.
+- The F32 values never leave the device and are read only by the selection kernel. `DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT=0` removes the store entirely (one-dispatch
+  router); `DOTLLM_NEMOCHONK_VK_ROUTE_LOGITS=f16` keeps the split with the activation type (measurement).
+- Guard: `NemoChonkVulkanDecodePathTests.SplitRouterF32_IsTaken_IsBitIdenticalToTheOneDispatchRouter_AndWrongFormsAreNot` and the real-model
+  `SplitRouterF32_GreedyIdsAndLogitBits_AreIdenticalToTheOneDispatchRouter` fail if the scan order changes or the store is narrowed.
+
 ## 6. Decision table: CLAUDE.md rule → evidence
 
 | CLAUDE.md rule (Precision & Expansion) | evidence | verdict |
@@ -1067,6 +1093,7 @@ PRs #1103, #1122, #1125, #1126.
 | V5 | Vulkan | split-KV partials, split-K slabs F32 | 5.24 MB per split-K | split-K slabs: sign-off pending. Split-KV O partials **F16 in the v2 decode pass** (#1926, E21; James 2026-11-21, bench-confirmed 2026-11-24); *m*/*ℓ* F32 (8 KB live, 64 KB allocated) | #1144, #1926 |
 | V5b | Vulkan | split-KV partial scratch still allocated at the F32 bound (shared with the per-query-head / v1 passes, which store F32) | `numHeads x 256 x 256 x 4` B = 8.4 MB at 32 heads, one buffer for all layers; v2 F16 uses ~0.66 MB of it | open: size an F16 buffer when v2 is the only consumer | #1926 |
 | V6 | Vulkan | logits `rows·V·4`; recurrent state; MLA KV; Q8_1 `(d,s)` and KV scales F32 | various | open | #1137, #1144, #1140, #1146 |
+| V7 | Vulkan | nemochonk split-router logits F32 between the scan and the selection dispatch (`_rlog`) | 2,048 B per decode token (512 experts x 4 B), one scratch for all layers; 1 MiB allocated at the 512-row chunk | **signed off** (James 2026-12-31, #2517): this one store only; bit-identical to the one-dispatch router, which F16 is not (E27). `DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT=0` removes it | #2517 |
 | VX1 | Vulkan | token embedding → F32 for every type but Q8_0 | Qwen3.8-27B 4.85 GiB vs 682 MiB (Q4_K); Bolt 2 GiB vs 544 MiB (Q8_0) | **fixed for Nemotron-H and qwen35 dense** (#1174: Q8_0 / Q4_K / Q6_K / PQ2_0 gathered packed); dense `VulkanWeights` K-quants and `VulkanQwen3MoeHybrid` open | #919 |
 | VX2 | Vulkan | matrices outside `DeviceQuantTypeFor` → F32 | `m·k·4` | open | #921, #627 |
 | VX3 | Vulkan | quantized-KV / TurboQuant F32 full-history scratch | `2·maxSeq·stride·4` | TurboQuant on the dense chain and Flint **fixed** (#1892, read in place); quantized-KV and hybrids open | #1139 (hybrid: #1112), #1892 |
