@@ -86,15 +86,30 @@ public sealed record Neutrino2Distribution
     public ITokenizer LoadTokenizer(Neutrino2Weights mac)
     {
         string path = TokenizerPath ?? throw new FileNotFoundException(MissingCompanionMessage());
-        int eos = -1;
-        if (mac.Header.RootElement.TryGetProperty("config", out var cfg) && cfg.TryGetProperty("eos_token_id", out var e) && e.TryGetInt32(out int fromMac)) eos = fromMac;
-        if (ConfigPath is { } cp)
+        var declared = new List<int>();
+        static void Collect(JsonElement root, List<int> into)
         {
-            using var d = JsonDocument.Parse(File.ReadAllText(cp));
-            if (d.RootElement.TryGetProperty("eos_token_id", out var e2) && e2.TryGetInt32(out int fromFile)) eos = fromFile;
+            if (!root.TryGetProperty("eos_token_id", out var e)) return;
+            if (e.ValueKind == JsonValueKind.Array) { foreach (var x in e.EnumerateArray()) if (x.TryGetInt32(out int v)) into.Add(v); }
+            else if (e.TryGetInt32(out int v1)) into.Add(v1);
         }
-        if (eos < 0) throw new InvalidDataException("Neutrino-2: neither config.json nor the Mac container's config names eos_token_id.");
-        return Tokenizers.Hf.HfBpeTokenizerFactory.Create(File.ReadAllText(path), bosId: -1, eosId: eos);
+        // Precedence: generation_config.json, else config.json, else the Mac container's embedded config (all the release's own files).
+        var fromMac = new List<int>(); var fromCfg = new List<int>(); var fromGen = new List<int>();
+        if (mac.Header.RootElement.TryGetProperty("config", out var cfg)) Collect(cfg, fromMac);
+        if (ConfigPath is { } cp) { using var d = JsonDocument.Parse(File.ReadAllText(cp)); Collect(d.RootElement, fromCfg); }
+        if (FindCompanion("generation_config.json") is { } gp) { using var d = JsonDocument.Parse(File.ReadAllText(gp)); Collect(d.RootElement, fromGen); }
+        declared = fromGen.Count > 0 ? fromGen : fromCfg.Count > 0 ? fromCfg : fromMac;
+        if (declared.Count == 0) throw new InvalidDataException("Neutrino-2: none of generation_config.json, config.json or the Mac container's config names eos_token_id.");
+        var tok = (Tokenizers.Bpe.BpeTokenizer)Tokenizers.Hf.HfBpeTokenizerFactory.Create(File.ReadAllText(path), bosId: -1, eosId: declared[0]);
+        // The message terminator is an added (special) token: ids above the BPE vocabulary, so read it from tokenizer.json's added_tokens.
+        var added = new Dictionary<string, int>(StringComparer.Ordinal);
+        using (var td = JsonDocument.Parse(File.ReadAllText(path)))
+            if (td.RootElement.TryGetProperty("added_tokens", out var at))
+                foreach (var t in at.EnumerateArray())
+                    if (t.TryGetProperty("content", out var c) && t.TryGetProperty("id", out var i) && c.GetString() is { } cs && i.TryGetInt32(out int iv)) added[cs] = iv;
+        tok.ExtraEndOfGenerationTokenIds = Inkling2StopTokens.Derive(declared.Skip(1), text => added.GetValueOrDefault(text, -1))
+            .Where(i => i != declared[0]).ToArray();
+        return tok;
     }
 
     /// <summary>Reads the config and the tokenizer (opens the Mac container only for its header and releases it).</summary>

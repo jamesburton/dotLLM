@@ -334,6 +334,31 @@ public sealed class Neutrino2LoadPathTests : IDisposable
         }
     }
 
+    [Fact]
+    public void StopSet_ContainsBothTheSamplingTerminatorAndTheMessageTerminator()
+    {
+        // The release declares eos 200006 only; the message terminator 200010 must come from the vocabulary.
+        var vocab = new Dictionary<string, int> { ["<|content_model_end_sampling|>"] = 200006, ["<|end_message|>"] = 200010 };
+        int[] extra = Inkling2StopTokens.Derive([200006], t => vocab.GetValueOrDefault(t, -1));
+        Assert.Contains(200010, extra);
+        Assert.Contains(200006, extra);
+        // Absent from the vocabulary: nothing invented.
+        Assert.DoesNotContain(200010, Inkling2StopTokens.Derive([200006], _ => -1));
+    }
+
+    [SkippableFact]
+    public void RealWeights_TokenizerStopSet_HasBothTerminators()
+    {
+        var dist = RealDistribution();
+        Skip.If(dist is null, "Neutrino-2 distribution not found");
+        using var mac = Neutrino2Weights.Open(dist!.MacPath);
+        var tok = dist.LoadTokenizer(mac);
+        var stop = DotLLM.Engine.Samplers.StopConditions.EndOfGenerationTokens.Resolve(tok);
+        _out.WriteLine($"vocab={tok.VocabSize} extra=[{string.Join(',', tok.ExtraEndOfGenerationTokenIds)}] t200010='{tok.DecodeToken(200010)}'");
+        Assert.Contains(200006, stop);
+        Assert.Contains(200010, stop);
+    }
+
     [SkippableFact]
     public void RealWeights_ExplicitCuda_IsRefusedNotRunOnTheCpu()
     {

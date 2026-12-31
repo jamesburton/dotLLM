@@ -78,6 +78,13 @@ public static class GgufBpeTokenizerFactory
             }
         }
 
+        // Inkling 2 (#2511): <|end_message|> closes a plain answer but the GGUF declares only <|content_model_end_sampling|> as eos/eot.
+        if (archName is "inkling2" or "inkling2_loop")
+        {
+            int em = Array.IndexOf(tokens, DotLLM.Models.Neutrino2.Inkling2StopTokens.EndMessage);
+            AddEog(em);
+        }
+
         tokenizer.ExtraEndOfGenerationTokenIds = extra.ToArray();
 
         // Gemma 1 / CodeGemma / Gemma 2 are untrained-without-BOS: every consumer that calls
