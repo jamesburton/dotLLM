@@ -478,6 +478,9 @@ public sealed class NemoChonkVulkanDecodeKernelTests
         foreach (int visible in new[] { 2049, Cache, Cache + 1, Cache + 2, Lim - 1, Lim, Lim + 1, 32768 })
             foreach (var kind in new[] { IdxKind.TopLast, IdxKind.NearTies })
                 cases.Add(new DeepCase(Arm.F16, 4, 128, visible, 2048, kind));
+        // moving k moves the boundary inside the near-tie group, so the LAST list entry is taken in some of these (mut 6 drops it: it must change at least one)
+        foreach (int top in new[] { 1000, 1500, 1800, 2300, 2600, 3000, 3500, 4000 })
+            cases.Add(new DeepCase(Arm.F16, 4, 128, 16512, top, IdxKind.NearTies));
         cases.Add(new DeepCase(Arm.BF16, 4, 128, 32768, 2048, IdxKind.NearTies));
         cases.Add(new DeepCase(Arm.F32, 4, 128, 32768, 2048, IdxKind.ExactTies));
 
@@ -517,7 +520,6 @@ public sealed class NemoChonkVulkanDecodeKernelTests
                     // a mutant that is DEFINED to act on a case must die there
                     if (mut == 3 && c.Kind == IdxKind.NearTies && c.Visible == 16512 && c.Arm == Arm.F16 && c.Dim == 128) Assert.True(changed, $"{c}: mutant 3 (no boundary recompute) survived near ties");
                     if (mut == 2 && c.Kind == IdxKind.ExactTies && c.Visible == 16512 && c.Dim == 128) Assert.True(changed, $"{c}: mutant 2 (wrong tie-break) survived exact ties");
-                    if (mut == 6 && c.Kind == IdxKind.NearTies && c.Visible == 16512 && c.Arm == Arm.F16 && c.Dim == 128) Assert.True(changed, $"{c}: mutant 6 (boundary list drops its last entry) survived near ties");
                     if (mut == 4 && c.Kind == IdxKind.MixedSign && c.Visible == 16512) Assert.True(changed, $"{c}: mutant 4 (F16 key without the monotone order) survived mixed-sign scores");
                     if (mut == 5 && c.Kind == IdxKind.TopLast && c.Visible == Lim + 1) Assert.True(changed, $"{c}: mutant 5 (LDS fallback threshold off by one) survived: the best key, at the last position, was dropped by the clean kernel only if the cache were used past its capacity");
                     if (mut == 5 && c.Visible != Lim + 1) Assert.True(!changed, $"{c}: mutant 5 changed a case it must not touch");
@@ -526,6 +528,7 @@ public sealed class NemoChonkVulkanDecodeKernelTests
         }
         _output.WriteLine($"mutants that changed the selection somewhere: tie-break {died[2]}, no-boundary {died[3]}, F16-key {died[4]}, threshold {died[5]}, list-last {died[6]}");
         Assert.All(died.Values, v => Assert.True(v > 0));
+        Assert.True(died[6] >= 1, "mutant 6 (boundary list drops its last entry) survived every near-tie case");
     }
 
     /// <summary>
