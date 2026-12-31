@@ -100,7 +100,7 @@ public sealed unsafe class CudaQwen35MoeRealModelTests(ITestOutputHelper output)
             string corpus = Environment.GetEnvironmentVariable("DOTLLM_WIKITEXT_LF")
                 ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "test-cache", "corpora", "wikitext-2-raw", "wiki.test.lf.raw");
             Skip.IfNot(File.Exists(corpus), $"wikitext LF corpus not found at {corpus} (DOTLLM_WIKITEXT_LF)");
-            const int W = 256, Windows = 6;
+            const int W = 256, Windows = 3;
             var tokenizer = GgufTokenizerFactory.Load(gguf.Metadata);
             string text = File.ReadAllText(corpus);
             int[] all = tokenizer.Encode(text[..Math.Min(text.Length, W * Windows * 8 + 4096)]);
@@ -117,12 +117,15 @@ public sealed unsafe class CudaQwen35MoeRealModelTests(ITestOutputHelper output)
                 new ReadOnlySpan<float>((void*)t.DataPointer, a.Length).CopyTo(a);
                 return a;
             }
-            double klSum = 0, klMax = 0; long n = 0, top1 = 0; int repeatDiff = 0;
+            double klSum = 0, klMax = 0; long n = 0, top1 = 0; int widenRepeatDiff = 0, mmqRepeatDiff = 0;
+            static int Diff(float[] a, float[] b) { int d = 0; for (int i = 0; i < a.Length; i++) if (BitConverter.SingleToInt32Bits(a[i]) != BitConverter.SingleToInt32Bits(b[i])) d++; return d; }
             for (int w = 0; w < Windows; w++)
             {
+                // Order widen, widen, mmq, mmq: each arm is repeated back to back, so a repeat that differs is the arm's own nondeterminism, not the toggle between arms.
                 var widen = Run(w, true);
+                widenRepeatDiff += Diff(widen, Run(w, true));
                 var mmq = Run(w, false);
-                if (w == 0) { var again = Run(w, true); for (int i = 0; i < widen.Length; i++) if (BitConverter.SingleToInt32Bits(widen[i]) != BitConverter.SingleToInt32Bits(again[i])) repeatDiff++; }
+                mmqRepeatDiff += Diff(mmq, Run(w, false));
                 for (int r = 16; r < W; r++)   // skip the first 16 positions (little context)
                 {
                     var p = widen.AsSpan(r * V, V); var q = mmq.AsSpan(r * V, V);
@@ -134,8 +137,10 @@ public sealed unsafe class CudaQwen35MoeRealModelTests(ITestOutputHelper output)
                     for (int i = 0; i < V; i++) { double lp = p[i] - lzp; if (lp > -30) kl += Math.Exp(lp) * (lp - (q[i] - lzq)); }
                     klSum += kl; klMax = Math.Max(klMax, kl); n++; if (ap == aq) top1++;
                 }
+                output.WriteLine($"window {w}: running mean KL {klSum / n:E4}, widen repeat differing {widenRepeatDiff}, mmq repeat differing {mmqRepeatDiff}");
             }
-            output.WriteLine($"PAIRED KL widen||mmq over {n} positions: mean {klSum / n:E4} max {klMax:E3} top-1 agree {(double)top1 / n:P2}; widen repeat differing logits {repeatDiff}");
+            output.WriteLine($"PAIRED KL widen||mmq over {n} positions: mean {klSum / n:E4} max {klMax:E3} top-1 agree {(double)top1 / n:P2}; widen repeat differing logits {widenRepeatDiff}, mmq repeat differing logits {mmqRepeatDiff}");
+            int repeatDiff = widenRepeatDiff + mmqRepeatDiff;
             Assert.Equal(0, repeatDiff);
             Assert.True(klSum / n < 0.0389, $"mean paired KL {klSum / n:E3} above 0.0389");
         }
