@@ -38,7 +38,7 @@ baseline, `b87ca7225` = the PrismML llama.cpp fork (CUDA; the only llama.cpp tha
 | Muse Glimmer 1.5 30B INT4 Q4_K, Devstral-24B Q4_K_M, Llama-3.1-8B Q4_K_M (2026-12-19, llama.cpp `79513e8`) | Vulkan, Strix Halo 8060S | pp512, defaults / with opt-in `DOTLLM_VK_Q4_K_PREFILL_Q8_1=1` (medians) | 0.65 / 0.86, 0.48 / 0.67, 0.64 / 0.77 (Llama: round 1 only) | PR #2436 |
 | Qwen4-35B-A3B UD-Q4_K_M (qwen4exp) | Vulkan, Strix Halo 8060S, 2026-12-30 | tg64 @ 0 / 4K / 8K, F16 KV / tq8 KV (the Vulkan default) | 1.06-1.15 / 1.09-1.29 / **1.08-1.17**; tq8 1.04-1.15 / 1.10-1.29 / **1.13-1.22** | [2.13](#213-qwen4-35b-a3b-ud-q4_k_m-decode-at-depth-vulkan-strix-halo) |
 | Mistral 5 Nano 95B-A7B MXFP4-Q8_0 (`nemochonk`) | Vulkan, Strix Halo 8060S | pp512 / tg128 at depth 0 / 4K | 0.80-1.07 / **1.03-1.05** / 0.91-0.94 (2026-12-31; 16K ~0.79-0.86, noisy session) | [2.12](#212-mistral-5-nano-95b-a7b-mxfp4-q8_0-vulkan-strix-halo), [2.12.1](#2121-decode-2517), [2.12.3](#2123-logits-readback-host-overhead-2517-round-2) |
-| Mistral 5 Nano 95B-A7B unsloth UD-Q4_K_XL (`nemochonk`, split) | Vulkan, Strix Halo 8060S | pp512 / tg128 (2026-12-31, 3 alternating rounds, noisy box) | 1.02-1.10 / 1.00-1.01 | [2.12.4](#2124-unsloth-ud-q4_k_xl-split-gguf-2525) |
+| Mistral 5 Nano 95B-A7B unsloth UD-Q4_K_XL (`nemochonk`, split) | Vulkan, Strix Halo 8060S | pp512 / tg128 (2026-12-31, 3 alternating rounds, noisy box) | 1.02-1.10 / 1.00-1.01 | [2.12.5](#2125-unsloth-ud-q4_k_xl-split-gguf-2525) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo 8060S | pp512 / pp2048 / tg128 | 0.86 / 0.72 / 0.94-0.96 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo | pp16384 / pp32768 / tg @32K | before #1572: **0.31 / 0.21 / 0.47**; after the sliding-window fix and #1666 (contended session, 2.10): ~0.5-0.63 / ~0.46-0.48 / ~1.1 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo, **2026-11-09 re-measure after #1687** | pp16384 / pp32768 / tg64 @16K | **0.89 / 0.91 / 0.80** (supersedes the two rows above for the deep rows) | [2.11](#211-bench-round-2026-11-09-twil-8b-lfm3-pr-replays) |
@@ -464,11 +464,54 @@ Three rounds, 30 s idle between blocks: round 1 new, base, llama.cpp; rounds 2 a
     do overlap on this driver. This is the next lever; it still needs the on/off bit-identity test, a producer-order mutant and a re-measure (patch kept with #2517).
   - **Fused hyper-connection write + read** (one dispatch instead of two for each of the 72 pairs; bit-identical, mutants killed): 33.00 / 32.36 vs 32.91 / 32.60 tok/s; stage
     1.77 ms fused vs 1.62 separate, because the elementwise write moves into the read's single workgroup. A contiguous lane mapping moved it 1.85 -> 1.67 ms (not bit-identical): not worth it.
-- Open: the router overlap above (+2-3 %, measured, not yet shipped); beyond that the router (2.1-2.5 ms/token) needs several workgroups, which means storing its 512 F32 logits (2 KB per token per layer) between two dispatches: a stored F32 partial
+- Open: the router overlap above (+2-3 %; shipped in round 3, see 2.12.4); beyond that the router (2.1-2.5 ms/token) needs several workgroups, which means storing its 512 F32 logits (2 KB per token per layer) between two dispatches: a stored F32 partial
   under PRECISION rule 1, so it needs James's sign-off (or the router merged into the shared-up GEMV's dispatch as one extra workgroup, which keeps the scores in LDS). The
   hyper-connection dispatches (~1.6 ms) are a single-workgroup latency floor of ~20 us each. Depth 4K / 16K is still the indexer + MQA (2.12.2).
 
-#### 2.12.4 Unsloth UD-Q4_K_XL split GGUF (#2525)
+#### 2.12.4 Router before the mixer; split router with F16 logits (#2517 round 3)
+
+Source: issue #2517, 2026-12-31 (afternoon). Same model and GPU as 2.12.3. **No llama.cpp arm and no quotable absolute figure in this round**: other sessions kept 11-12 logical cores busy
+(a WSL VM, another project's test host) for the whole session, and the model ran at 27-30 tok/s for the first ~40 s of a process and then at 10-18 (9.5 at depth 4096), against 32.6-33.3 in
+the quiet morning session of 2.12.3. Every figure below is therefore an A/B *ratio* taken inside one decode, and the 16K llama.cpp re-measure is still owed (llama.cpp needs ~92 GB of RAM for
+this model; only ~82 GB was free).
+
+Method (`NemoChonkVulkanRealModelTests.Bench_RouterLevers_Interleaved`, `DOTLLM_NEMOCHONK_ROUTER_AB=interleaved`): one loaded model, one 1,536-token greedy decode at depth 16; the arm changes
+every 8 tokens in the order L E S S E L, the first token after each change is dropped, per-forward wall time (the bench's timed region). L = router and latent down recorded after the FFN
+read (the code before this round), E = recorded before the mixer (now the default), S = E plus the split router (`DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT=1`).
+
+| window | L ms/token (median) | E | S | E / L speed (median) | S / E speed (median) |
+|---|---|---|---|---|---|
+| tokens 0-383 (before the box throttled; L = 26.9 tok/s mean) | 35.23 | 34.22 | 33.47 | **1.030x** | 1.022x |
+| tokens 384-1535 (throttled; L = 18.1 tok/s mean) | 37.03 | 36.37 | 35.57 | **1.018x** | 1.023x |
+
+- **Router before the mixer: +1.8-3.0 %** (medians; the means are 1.049x and 0.994x, pulled by throttle spikes that hit single tokens). It agrees with the +2-3 % measured in the quiet
+  session (34.44-34.65 vs 33.57-33.85 tok/s, 2.12.3). An arm-per-128-token alternation in the same session could not resolve it: depth 0 decayed 28-30 -> 10.6 tok/s across the 18 runs for
+  all arms, and depth 4096 gave L 9.20-9.72, E 9.11-9.72, S 8.99-9.75.
+- It is **bit-identical**: same kernels, inputs and outputs, only the recording position moves (the router's outputs are private to the MoE, so the mixer cannot disturb them). Real model: the
+  same FNV-1a hash over every logit bit for L and E in 12 x 128 decode steps at depth 0 and again at depth 4096, and 32 steps in `RouteBeforeMixer_GreedyIdsAndLogitBits_AreIdenticalToTheLateOrder`.
+  KL against the llama.cpp CPU oracle is unchanged to the last digit: 1.524e-3 (ctx 512 x 8, top-1 98.53 %) and 1.075e-3 (ctx 4096, top-1 98.09 %); greedy 48/48 on capital / count / code and
+  the recorded `story` near-tie, as before.
+- **Split router with F16 logits: +2.2 % decode, but KL moves, so it is NOT enabled** (opt-in switch only; James's rule for this lever was "F16 first; stop and report if KL or greedy identity
+  moves"). The router logits come from the ordinary multi-workgroup F32-weight GEMV (F32 accumulation, one F16 rounding at the store: 2 B per expert per row, 1 KB per decode token, one scratch
+  buffer shared by all layers) and a second one-workgroup dispatch selects. With the split forced on every chunk (`=all`, so the oracle's prefill rows see it):
+
+  | | ctx 512 x 8: mean KL / max / top-1 | ctx 4096: mean KL / max / top-1 | greedy (4 prompts x 48) |
+  |---|---|---|---|
+  | one-dispatch router (scores in shared memory, F32) | 1.524e-3 / 0.175 / 98.53 % | 1.075e-3 / 0.0861 / 98.09 % | 48, 48, 48, story 17 (= llama.cpp 48/48) |
+  | split router, F16 logits | **1.749e-3** / 0.391 / 98.43 % | **1.102e-3** / 0.0858 / 98.09 % | identical ids |
+
+  Mean KL rises 15 % at ctx 512 and 2.5 % at ctx 4096 (gate 0.0389, so both pass by 20x). Greedy ids did not move: the four oracle prompts, and 128 / 128 steps against the one-dispatch
+  router at depth 0 and at depth 4096. The logits themselves are not bit-identical. The likely mechanism is the top-k: an F16-rounded logit (relative step 5e-4) flips a near-tied expert,
+  and a different expert is a discrete change (max KL 0.175 -> 0.391). Whether F32 storage (2 KB per token) would give back the one-dispatch numbers was not measured: it is a stored F32
+  partial and needs sign-off first.
+- Stage profile at depth 16,384 in the throttled state (`DOTLLM_NEMOCHONK_VK_STAGE_PROFILE=1 -p 16 -n 32 --depth-list 16384 -r 1`, one run, 10.3 tok/s, GPU ms per token, total 97.5):
+  `hc_read` 25.2 (72 dispatches), `moe_route` 16.5 (28), `lm_head` 9.5, `ssm_qkv` 7.1, `attn_mqa` 7.0 (8), `attn_indexer` 5.7 (8), routed experts down 5.2 / up 2.4, shared expert 4.1 / 3.7.
+  The indexer and MQA together are 13 %. The two largest lines are both **one-workgroup** kernels: the hyper-connection read was ~0.02 ms per dispatch in the quiet session (2.12.3) and
+  is 0.35 ms here, the router 0.59 ms. So the slow state looks like a per-dispatch latency on single-workgroup kernels, not a bandwidth loss. That is one profile on a disturbed box:
+  it names where to look (does `hc_read` cost this in a quiet session at 16K?), it does not rank levers.
+- Not done in this round: the 16K llama.cpp pair, and any indexer / MQA kernel work at depth.
+
+#### 2.12.5 Unsloth UD-Q4_K_XL split GGUF (#2525)
 
 Source: #2525, 2026-12-31. `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` `UD-Q4_K_XL` (2 shards, 53.4 GB; MXFP4 experts + Q8_0 elsewhere, the same mix as the grokked-it
 file of 2.12). dotLLM `bench --device vulkan -p 512 -n 128 -r 3 --random-ids` (commit `09645e2b`); llama.cpp Vulkan `llama-bench -ngl 99 -p 512 -n 128 -r 3`, build `bbc3aab`.

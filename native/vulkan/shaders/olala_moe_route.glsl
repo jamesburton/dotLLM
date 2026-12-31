@@ -20,6 +20,12 @@ layout(constant_id = 2) const uint RW_MUT = 0u;
 #endif
 layout(local_size_x = RWG, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef ROUTE_FROM_LOGITS
+// Split router (nemochonk decode, #2517): the router logits [T, E] were computed by a multi-workgroup GEMV (nemochonk_gemv_f32w) and stored in the ACTIVATION type
+// (F16 / BF16; never F32, PRECISION rule 1). This kernel only applies the sigmoid, the selection bias and the top-k. Binding 1 is unused (the host binds a dummy).
+// RW_MUT 1 (TEST-ONLY): each expert reads its neighbour's logit (e ^ 1).
+layout(set = 0, binding = 0, std430) readonly  buffer BufRl   { ACT_T rlog[]; };    // [T, E]
+#else
 #ifdef RT_Q8G64
 // Neutrino-2 router (#2509): the server q8_g64 blob read in place, [E, H] uint8 codes (w = (q - 128) * scale) then one f16 scale per 64 codes. H % 64 == 0.
 layout(set = 0, binding = 0, std430) readonly  buffer BufRw   { uint rwq[]; };
@@ -27,6 +33,7 @@ layout(set = 0, binding = 0, std430) readonly  buffer BufRw   { uint rwq[]; };
 layout(set = 0, binding = 0, std430) readonly  buffer BufRw   { vec4 rw4[]; };     // [E, H] F32 (read as vec4)
 #endif
 layout(set = 0, binding = 1, std430) readonly  buffer BufX    { ACT_T xin[]; };     // [T, H]
+#endif
 layout(set = 0, binding = 2, std430) readonly  buffer BufBias { float ebias[]; };   // [E]
 layout(set = 0, binding = 3, std430) writeonly buffer BufSel  { uint sel[]; };      // [T, topk]
 layout(set = 0, binding = 4, std430) writeonly buffer BufSelW { ACT_T selw[]; };    // [T, topk]
@@ -135,6 +142,15 @@ shared uint  chosen[16];
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint t = gl_WorkGroupID.x;
+#ifdef ROUTE_FROM_LOGITS
+    uint sgSize = gl_SubgroupSize, nsg = gl_NumSubgroups, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    for (uint e = tid; e < pc.E; e += RWG) {
+        float s = sigmoidF(actToF(rlog[t * pc.E + (RW_MUT == 1u ? (e ^ 1u) : e)]));
+        sig[e] = s;
+        scored[e] = s + ebias[e];
+    }
+    barrier();
+#else
     uint H4 = pc.H >> 2;
     for (uint k = tid; k < H4; k += RWG) {
         uint b = t * pc.H + 4u * k;
@@ -212,6 +228,7 @@ void main() {
 #endif
     }
     barrier();
+#endif   // ROUTE_FROM_LOGITS
 
 #ifdef NC_ROUTE_WIDE
     // NC_ROUTE_WIDE (#2517): the arg-max rounds run in ONE subgroup, so a round is two subgroup reductions and no workgroup barrier (the 10 rounds were ~30 barriers of a
