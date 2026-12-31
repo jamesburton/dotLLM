@@ -35,8 +35,11 @@ public sealed class CudaInkling2ModelSiteLoraTests
 
     private (float Effect, float Err, float Floor, float CudaDelta) Measure(Inkling2CudaRig rig, ILoraAdapter adapter, bool lastOnly = false)
     {
-        float[] cb = CpuRun(rig.Cpu, Prompt, null, lastOnly), ca = CpuRun(rig.Cpu, Prompt, adapter, lastOnly);
-        float[] ub = rig.CudaRun(Prompt, null, lastOnly), ua = rig.CudaRun(Prompt, adapter, lastOnly);
+        // The CPU's expert selections are replayed on the device (as the layer-site suites do): an embedding-site adapter changes the residual stream, and a near-tied top-k then flips on one side only,
+        // which is a different expert's output, not a model-site mismatch (#2516: the DoRA embedding cases differed from the CPU by 2.5 with the routes free, and match to the floor with them pinned).
+        var (cb, rb) = CpuRunRouted(rig.Cpu, Prompt, null, lastOnly);
+        var (ca, ra) = CpuRunRouted(rig.Cpu, Prompt, adapter, lastOnly);
+        float[] ub = rig.CudaRunForced(Prompt, rb, null, lastOnly), ua = rig.CudaRunForced(Prompt, ra, adapter, lastOnly);
         float[] dCpu = Sub(ca, cb), dCuda = Sub(ua, ub);
         return (MaxAbs(dCpu), MaxAbs(Sub(dCuda, dCpu)), MaxAbs(Sub(ub, cb)), MaxAbs(dCuda));
     }
@@ -132,6 +135,7 @@ public sealed class CudaInkling2ModelSiteLoraTests
     private static Site HeadD(Inkling2CudaRig rig, float amp, float scale = 0.5f) => Head(rig, amp, scale).WithMagnitude(rig.Vocab, rig.Config.HiddenSize, 604);
     private static LoraAdapter DoraOf(Inkling2CudaRig rig, string which, float amp, float scale = 0.5f) => ToAdapter("i2-sites-dora", 5, 7f,
         which switch { "embedding" => [EmbD(rig, amp, scale)], "head" => [HeadD(rig, amp, scale)], _ => [EmbD(rig, amp, scale), HeadD(rig, amp, scale)] });
+
 
     /// <summary>DoRA at the model sites (#2516): g = m / ||W0 + s B A|| streamed from the GGUF table, applied after the delta (before the token norm / the soft-cap). Effect parity against the CPU, and it must differ from plain LoRA.</summary>
     [SkippableTheory]
