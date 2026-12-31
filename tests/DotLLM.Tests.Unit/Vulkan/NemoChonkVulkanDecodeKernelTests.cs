@@ -528,6 +528,43 @@ public sealed class NemoChonkVulkanDecodeKernelTests
     }
 
     /// <summary>
+    /// Opt-in timing (<c>DOTLLM_NEMOCHONK_IDX_BENCH=1</c>, hold the GPU lock): the indexer select kernel, recompute baseline vs LDS cache, 64 back-to-back dispatches in one command
+    /// buffer at the production shape (4 x 128, top 2048, F16), per key population and depth. Prints microseconds per dispatch; asserts nothing.
+    /// </summary>
+    [SkippableFact]
+    public void IndexerSelect_Timing_RecomputeVsLdsCache()
+    {
+        NemoChonkVulkanTests.SkipUnlessGpu();
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_IDX_BENCH") == "1", "set DOTLLM_NEMOCHONK_IDX_BENCH=1");
+        using var rig = new Rig();
+        foreach (var kind in new[] { IdxKind.Continuous, IdxKind.NearTies })
+            foreach (int visible in new[] { 4112, 16400 })
+            {
+                var c = new DeepCase(Arm.F16, 4, 128, visible, 2048, kind);
+                var kw = BuildDeepInputs(c, out var qw, out var ww, out var scale, out _, out _, out _);
+                var bq = rig.Words(qw); var bw = rig.Words(ww); var bk = rig.Words(kw, (kw.Length + 3) / 4 * 4);
+                var bsel = rig.Words([], c.TopK); var bcnt = rig.Words([], 1);
+                foreach (string stem in new[] { "nemochonk_indexer_select_leg", "nemochonk_indexer_select", "nemochonk_indexer_select_leg", "nemochonk_indexer_select" })
+                {
+                    using var k = new OlalaKernel(rig.Device, NemoChonkVulkanTests.SpvDir(), stem + "_f16", 5, 7, []);
+                    uint[] push = [1, (uint)(c.Visible - 1), (uint)c.Heads, (uint)c.Dim, (uint)c.TopK, BitConverter.SingleToUInt32Bits(scale), 0];
+                    double best = double.MaxValue;
+                    for (int rep = 0; rep < 4; rep++)
+                    {
+                        using var sc = rig.Device.CreateSubmitContext();
+                        sc.Begin();
+                        KernelSupport.HostToComputeBarrier(sc.CommandBuffer);
+                        for (int i = 0; i < 64; i++) { k.Record(sc.CommandBuffer, [bq, bw, bk, bsel, bcnt], push, 1, 1, 1); KernelSupport.ComputeToHostBarrier(sc.CommandBuffer); }
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        sc.SubmitAndWait();
+                        best = Math.Min(best, sw.Elapsed.TotalMilliseconds * 1000 / 64);
+                    }
+                    _output.WriteLine($"{kind} visible {visible}: {stem}  {best:F0} us / dispatch");
+                }
+            }
+    }
+
+    /// <summary>
     /// MQA on every arm (F32 / F16 / BF16 activations) at the production head dim (256: vector path) and at head dim 100 (scalar fallback, K cache exactly 60,200 bytes of 301 keys
     /// rounded up to 16 bytes as the host allocates it), dense and with an indexer list, against a double reference built from the activations the arm actually stores.
     /// </summary>

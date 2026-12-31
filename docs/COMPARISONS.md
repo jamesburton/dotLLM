@@ -382,6 +382,32 @@ the first two commits of the #2517 PR (`b3c1189a`, then `bff55a06`, which adds t
 - Open: the SSM and LM-head projections already stream at the device's bandwidth, so decode cannot reach llama.cpp without removing launch / barrier gaps and the
   host wall overhead (about 4 ms), shaving the router and the expert down GEMV further (one workgroup per row at 99 us for 16.7 MB), and cutting the indexer's five passes.
 
+#### 2.12.2 Indexer score cache (#2519)
+
+Source: issue #2519, 2026-12-31. Same model, GPU and llama.cpp build (`bbc3aab (179)`) as 2.12.1. dotLLM `bench --device vulkan -p 16 -n 128 --depth-list 4096,16384 -r 3`
+(tiled seed, as 2.12.1), llama.cpp `llama-bench -ngl 99 -p 0 -n 128 -d 4096,16384 -r 3`. ResourceLock `gpu` held, only an idle ollama resident. Blocks alternated
+(new, legacy, llama.cpp; then new, llama.cpp, legacy), 30 s idle between blocks, one warm-up. "legacy" is the same build with `DOTLLM_NEMOCHONK_VK_INDEXER_LEGACY=1`
+(the 5-pass recompute kernel of #2493 / #2517); "new" is the LDS score-cache kernel. tg128 tok/s, median of three reps (round 2: `best` in brackets).
+
+| engine | tg128 depth 4096 | tg128 depth 16384 |
+|---|---|---|
+| dotLLM legacy recompute indexer | 22.2, 22.5 | 17.2, 10.8 (best 14.6; a noisy block, not used for the ratio) |
+| dotLLM LDS score-cache indexer | 23.8, 23.3 | 20.3, 20.3 |
+| llama.cpp Vulkan `bbc3aab` | 29.47 +/- 0.61, 29.71 +/- 0.66 | 29.16 +/- 0.11, 28.57 +/- 1.39 |
+
+- New / legacy = +5-7 % at 4K and +18 % at 16K (round 1, the clean pair); new / llama.cpp = 0.79-0.81x at 4K and 0.70-0.71x at 16K. Still below 1.0x; the gap at 16K is
+  now mostly the MQA kernel (4.1 ms/token) and the SSM / LM-head projections, not the indexer.
+- Kernel timing (`IndexerSelect_Timing_RecomputeVsLdsCache`, 64 dispatches back to back, 4 x 128 keys, top 2048, F16): continuous scores 378-387 us (legacy) vs 155-160 us at 4112 keys and
+  1.43-1.51 ms vs 0.58 ms at 16400 keys, so per token (8 attention layers) 3.0 -> 1.3 ms at 4K and 11.5 -> 4.7 ms at 16K (the issue estimated 2.0-2.5 and 7.5-9 ms saved; measured 1.7 and 6.8).
+- Stage profile (`DOTLLM_NEMOCHONK_VK_STAGE_PROFILE=1 -p 16 -n 32`, depths 4096 and 16384 pooled, GPU ms per token): `attn_indexer` 8.28 legacy vs 3.48 cache.
+- WORST CASE, not a win: when the top-k boundary falls inside a large group of keys whose scores share one F16 key (many near-identical keys; the `NearTies` fixture puts 8 % of the
+  keys in the boundary bin), the exact F32 pass over the boundary bin is divergent across the 64-lane waves and costs more than the recompute kernel (443 us vs 372 us at 4112 keys, 1.77 vs 1.42 ms at
+  16400, +19-25 %). A decode started from a one-token prompt (`-p 1`: the depth is that single token repeated, so nearly every key is identical) shows no gain at all (indexer 8.1 ms/token both ways).
+  The tiled `-p 16` seed above is the documented method and does gain. Open: a lane-private list of the boundary keys would make the exact pass dense.
+- LDS: 32,588 of 32,768 bytes (cache 12,288 keys x 2 B, 2 bits for the next 10,240); above 22,528 visible keys the kernel runs the recompute body in place, and prefill chunks (more than 8 rows) use the
+  recompute kernel (`nemochonk_indexer_select_leg`) so the 32 KB of LDS does not cut prefill occupancy.
+- Quality: KL against the llama.cpp CPU oracle 1.524e-3 (ctx 512 x 8, top-1 98.53 %) and 1.075e-3 (ctx 4096, top-1 98.09 %), gate 0.0389, both identical to 2.12.1; greedy ids identical (48/48 capital / count / code, story 17/48 vs the CPU host and 48/48 vs llama.cpp). The selected sets are bit-identical to the recompute kernel at 4K, 16K (16,512 keys), the capacity edge (22,527 / 22,528 / 22,529) and 32K on the F32 / F16 / BF16 arms, the vector and both scalar paths, with continuous, mixed-sign, exact-tie, near-tie and F16-overflowing scores (`IndexerSelect_LdsCache_BitIdenticalToRecomputeKernel_AndMutantsFail`).
+
 ### 2.14 Neutrino-2 (Inkling-2-Mini) on Vulkan vs the NVFP4 GGUF, Strix Halo
 
 Source: issue #2509 (phase 2 of #2494), 2026-12-30. Same session, same process family, ABBA (NVFP4, Neutrino-2, Neutrino-2, NVFP4), each arm loaded fresh, one warm-up
