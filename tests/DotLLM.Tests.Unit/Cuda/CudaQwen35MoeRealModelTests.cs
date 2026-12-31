@@ -105,30 +105,36 @@ public sealed unsafe class CudaQwen35MoeRealModelTests(ITestOutputHelper output)
             string text = File.ReadAllText(corpus);
             int[] all = tokenizer.Encode(text[..Math.Min(text.Length, W * Windows * 8 + 4096)]);
             Assert.True(all.Length >= W * Windows, $"corpus too short: {all.Length} ids");
-            using var cuda = Load(gguf, ptx, -1, W, out var cfg);
+            using var cuda = Load(gguf, ptx, -1, W * Windows, out var cfg);
             int V = cfg.VocabSize;
-            float[] Run(int w, bool disableMmq)
+            // One pass = all windows in order through ONE fresh KV cache (consecutive positions), like the oracle KL test: a hybrid model carries recurrent state, so a window is
+            // only reproducible as part of its pass. Logits of the scored rows are kept per pass.
+            const int Skip0 = 16;
+            float[][] Pass(bool disableMmq)
             {
                 CudaKernels.DisableMoeMmq = disableMmq;
-                var ids = all[(w * W)..((w + 1) * W)];
-                var kv = cuda.CreateKvCache(W);
-                using var t = cuda.Forward(ids, Enumerable.Range(0, W).ToArray(), -1, kv);
-                var a = new float[(long)W * V];
-                new ReadOnlySpan<float>((void*)t.DataPointer, a.Length).CopyTo(a);
-                return a;
-            }
-            double klSum = 0, klMax = 0; long n = 0, top1 = 0; int widenRepeatDiff = 0, mmqRepeatDiff = 0;
-            static int Diff(float[] a, float[] b) { int d = 0; for (int i = 0; i < a.Length; i++) if (BitConverter.SingleToInt32Bits(a[i]) != BitConverter.SingleToInt32Bits(b[i])) d++; return d; }
-            for (int w = 0; w < Windows; w++)
-            {
-                // Order widen, widen, mmq, mmq: each arm is repeated back to back, so a repeat that differs is the arm's own nondeterminism, not the toggle between arms.
-                var widen = Run(w, true);
-                widenRepeatDiff += Diff(widen, Run(w, true));
-                var mmq = Run(w, false);
-                mmqRepeatDiff += Diff(mmq, Run(w, false));
-                for (int r = 16; r < W; r++)   // skip the first 16 positions (little context)
+                var kv = cuda.CreateKvCache(W * Windows);
+                var rows = new float[Windows][];
+                for (int w = 0; w < Windows; w++)
                 {
-                    var p = widen.AsSpan(r * V, V); var q = mmq.AsSpan(r * V, V);
+                    var ids = all[(w * W)..((w + 1) * W)];
+                    using var t = cuda.Forward(ids, Enumerable.Range(w * W, W).ToArray(), -1, kv);
+                    var a = new float[(long)(W - Skip0) * V];
+                    new ReadOnlySpan<float>((void*)(t.DataPointer + (nint)((long)Skip0 * V * sizeof(float))), a.Length).CopyTo(a);
+                    rows[w] = a;
+                }
+                return rows;
+            }
+            static int Diff(float[][] a, float[][] b) { int d = 0; for (int w = 0; w < a.Length; w++) for (int i = 0; i < a[w].Length; i++) if (BitConverter.SingleToInt32Bits(a[w][i]) != BitConverter.SingleToInt32Bits(b[w][i])) d++; return d; }
+            var widen = Pass(true);
+            int widenRepeatDiff = Diff(widen, Pass(true));     // control: the same arm twice must be bit-identical (the split is pinned to constants)
+            var mmq = Pass(false);
+            int mmqRepeatDiff = Diff(mmq, Pass(false));
+            double klSum = 0, klMax = 0; long n = 0, top1 = 0;
+            for (int w = 0; w < Windows; w++)
+                for (int r = 0; r < W - Skip0; r++)
+                {
+                    var p = widen[w].AsSpan(r * V, V); var q = mmq[w].AsSpan(r * V, V);
                     double mp = double.MinValue, mq = double.MinValue; int ap = 0, aq = 0;
                     for (int i = 0; i < V; i++) { if (p[i] > mp) { mp = p[i]; ap = i; } if (q[i] > mq) { mq = q[i]; aq = i; } }
                     double zp = 0, zq = 0;
@@ -137,8 +143,6 @@ public sealed unsafe class CudaQwen35MoeRealModelTests(ITestOutputHelper output)
                     for (int i = 0; i < V; i++) { double lp = p[i] - lzp; if (lp > -30) kl += Math.Exp(lp) * (lp - (q[i] - lzq)); }
                     klSum += kl; klMax = Math.Max(klMax, kl); n++; if (ap == aq) top1++;
                 }
-                output.WriteLine($"window {w}: running mean KL {klSum / n:E4}, widen repeat differing {widenRepeatDiff}, mmq repeat differing {mmqRepeatDiff}");
-            }
             output.WriteLine($"PAIRED KL widen||mmq over {n} positions: mean {klSum / n:E4} max {klMax:E3} top-1 agree {(double)top1 / n:P2}; widen repeat differing logits {widenRepeatDiff}, mmq repeat differing logits {mmqRepeatDiff}");
             int repeatDiff = widenRepeatDiff + mmqRepeatDiff;
             Assert.Equal(0, repeatDiff);
