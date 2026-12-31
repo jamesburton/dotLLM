@@ -80,8 +80,7 @@ public static class ServerStartup
         // Neutrino-2 (#2511): a directory, a .weights file or the Hub id of Fermion's release resolves to its directory; never a download.
         if (Neutrino2Resolver.TryResolve(modelArg, out var neutrino2, out string? neutrino2Error))
         {
-            if (neutrino2 is null) Console.WriteLine($"[dotllm] {neutrino2Error}");
-            return neutrino2?.Directory;
+            return neutrino2?.Directory;   // a refusal is reported once, by NotFoundMessage (never followed by a generic "not found")
         }
         // The id of a "base + LoRA adapter" variant (#2111) names the stock base FILE; the adapter is bound at load (ResolveVariantAdapter).
         // Both files are verified here, so an id never loads an unverified base or adapter.
@@ -142,6 +141,7 @@ public static class ServerStartup
     {
         string? path = ResolveModelPath(modelArg, quant);
         if (path is not null || !autoPull) return path;
+        if (Neutrino2Resolver.TryResolve(modelArg, out _, out _)) return null;   // a Neutrino-2 reference is never auto-pulled (license, 4.8 GB): the refusal is the answer
 
         string baseRef = ModelProfileStore.Resolve(modelArg)?.BaseReference ?? modelArg;
         if (AdapterVariantId.TryParse(modelArg) is { } adapterEntry)
@@ -165,6 +165,8 @@ public static class ServerStartup
     /// <summary>The message for an unresolvable model name, with the way out.</summary>
     public static string NotFoundMessage(string modelArg)
     {
+        if (Neutrino2Resolver.TryResolve(modelArg, out var n2, out string? n2Error) && n2 is null && n2Error is not null)
+            return n2Error;
         if (AdapterVariantId.TryParse(modelArg) is { } adapterEntry)
             return $"Model not found: {modelArg}. It is the stock base plus a LoRA adapter (variant '{adapterEntry.Spec}' of {adapterEntry.Base}); download both files with `dotllm model pull {adapterEntry.Base}:{adapterEntry.Quant} --variant {adapterEntry.Spec}` or POST /v1/models/pull with a variant, or start the server with --auto-pull.";
         string baseRef = ModelProfileStore.Resolve(modelArg)?.BaseReference ?? modelArg;

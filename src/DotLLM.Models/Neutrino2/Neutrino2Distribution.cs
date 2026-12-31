@@ -100,7 +100,7 @@ public sealed record Neutrino2Distribution
         if (FindCompanion("generation_config.json") is { } gp) { using var d = JsonDocument.Parse(File.ReadAllText(gp)); Collect(d.RootElement, fromGen); }
         declared = fromGen.Count > 0 ? fromGen : fromCfg.Count > 0 ? fromCfg : fromMac;
         if (declared.Count == 0) throw new InvalidDataException("Neutrino-2: none of generation_config.json, config.json or the Mac container's config names eos_token_id.");
-        var tok = (Tokenizers.Bpe.BpeTokenizer)Tokenizers.Hf.HfBpeTokenizerFactory.Create(File.ReadAllText(path), bosId: -1, eosId: declared[0]);
+        var tok = (Tokenizers.Bpe.BpeTokenizer)Tokenizers.Hf.HfBpeTokenizerFactory.Create(File.ReadAllText(path), bosId: Tokenizers.Hf.HfBpeTokenizerFactory.NoBos, eosId: declared[0]);
         // The message terminator is an added (special) token: ids above the BPE vocabulary, so read it from tokenizer.json's added_tokens.
         var added = new Dictionary<string, int>(StringComparer.Ordinal);
         using (var td = JsonDocument.Parse(File.ReadAllText(path)))
@@ -186,9 +186,11 @@ public static class Neutrino2Resolver
         else if (System.IO.Directory.Exists(modelArg)) dir = Path.GetFullPath(modelArg);
         else if (TryRepoId(modelArg, out string org, out string repo))
         {
+            // The repo-id match is case-insensitive, so the probes must be too (a case-sensitive file system would otherwise miss "fermionresearch/neutrino-2"): probe the canonical spelling.
+            isRepoId = string.Equals($"{org}/{repo}", Neutrino2Distribution.RepoId, StringComparison.OrdinalIgnoreCase);
+            if (isRepoId) (org, repo) = (Neutrino2Distribution.RepoId[..Neutrino2Distribution.RepoId.IndexOf('/')], Neutrino2Distribution.RepoId[(Neutrino2Distribution.RepoId.IndexOf('/') + 1)..]);
             foreach (string cand in CandidateDirs(org, repo, modelsDir, hubCache))
                 if (System.IO.Directory.Exists(cand) && System.IO.Directory.EnumerateFiles(cand, "*.weights").Any(f => SniffFlavor(f) is not null)) { dir = cand; break; }
-            isRepoId = string.Equals($"{org}/{repo}", Neutrino2Distribution.RepoId, StringComparison.OrdinalIgnoreCase);
             if (dir is null)
             {
                 if (!isRepoId) return false;
