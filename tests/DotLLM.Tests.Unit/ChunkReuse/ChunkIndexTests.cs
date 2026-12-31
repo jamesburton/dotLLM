@@ -177,7 +177,7 @@ public sealed class ChunkIndexTests : IDisposable
         // Store holds Calc's first and last chunk and Other's first: missing are Calc's middle (Mul) and Other's second.
         var store = new KeySetStore();
         foreach (ChunkRef r in new[] { all[0], all[2], all[3] }) store.Add(r.Key!.Value);
-        StatusReport status = index.Status(store);
+        StatusReport status = index.Status(store, null, chunker.AlgorithmVersion);
 
         Assert.Equal(5, status.TotalChunks);
         Assert.Equal(2, status.MissingChunks);
@@ -191,12 +191,12 @@ public sealed class ChunkIndexTests : IDisposable
         // All stored: nothing missing and no file listed.
         store.Add(all[1].Key!.Value);
         store.Add(all[4].Key!.Value);
-        Assert.True(index.Status(store).IsUpToDate);
-        Assert.Empty(index.Status(store).Files);
+        Assert.True(index.Status(store, null, chunker.AlgorithmVersion).IsUpToDate);
+        Assert.Empty(index.Status(store, null, chunker.AlgorithmVersion).Files);
 
         // Against the current tree: an edited file is stale, a new one is new, an absent one is deleted.
         var current = new[] { new SourceFile("Calc.cs", Calc + "// tail\n"), new SourceFile("New.cs", "class N {}\n") };
-        StatusReport tree = index.Status(store, current);
+        StatusReport tree = index.Status(store, current, chunker.AlgorithmVersion);
         Assert.Equal(FileState.Stale, Assert.Single(tree.Files, f => string.Equals(f.Path, "Calc.cs", StringComparison.Ordinal)).State);
         Assert.Equal(FileState.New, Assert.Single(tree.Files, f => string.Equals(f.Path, "New.cs", StringComparison.Ordinal)).State);
         Assert.Equal(FileState.Deleted, Assert.Single(tree.Files, f => string.Equals(f.Path, "Other.cs", StringComparison.Ordinal)).State);
@@ -232,7 +232,7 @@ public sealed class ChunkIndexTests : IDisposable
         Assert.Equal(2, index.DistinctKeyCount);
 
         foreach (ChunkKey k in diff.OrphanedKeys) store.Evict(k);
-        Assert.True(index.Status(store).IsUpToDate); // A still resolves to the shared entry
+        Assert.True(index.Status(store, null, ((IChunker)chunker).AlgorithmVersion).IsUpToDate); // A still resolves to the shared entry
 
         // An update that names only some files and keeps the rest leaves B's absence alone and A untouched.
         IndexDiff partial = index.Update([b], chunker, removeMissingFiles: false);
@@ -839,6 +839,54 @@ public sealed class ChunkIndexTests : IDisposable
         ChunkIndex reloaded = ChunkIndex.Load(path, KeyA);
         Assert.DoesNotContain(reloaded.Status(store, files, v2.AlgorithmVersion).Files, f => f.State == FileState.Stale); // the version round-trips
         Assert.Empty(reloaded.Update(files, v2).Added);
+    }
+
+    [Fact]
+    public void WireChunkers_AlgorithmVersion_IsPinnedAtTwo()
+    {
+        // A version bump re-chunks every index built by the old one. Bumping is deliberate: change this pin with the algorithm.
+        var tok = new CharTokenizer();
+        Assert.Equal(2, new SymbolChunker(tok, 512).AlgorithmVersion);
+        Assert.Equal(2, new LinesChunker(tok, 512).AlgorithmVersion);
+    }
+
+    [Fact]
+    public void Update_WithOnlySomeFiles_DefaultRemovesTheOthers_ExplicitFalseKeepsThem()
+    {
+        var chunker = new FixedSizeChunker(new CharTokenizer(), chunkTokens: 10);
+        var a = new SourceFile("A.txt", "012345678\nAAAAAAAAA\n");
+        var b = new SourceFile("B.txt", "012345678\nBBBBBBBBB\n");
+        var c = new SourceFile("C.txt", "012345678\nCCCCCCCCC\n");
+
+        // Control: with removeMissingFiles false, a partial update keeps the files it was not given.
+        var kept = new ChunkIndex(KeyA);
+        kept.Update([a, b, c], chunker);
+        kept.Update([a], chunker, removeMissingFiles: false);
+        Assert.Equal(["A.txt", "B.txt", "C.txt"], kept.Paths.Order(StringComparer.Ordinal));
+
+        // The default treats the list as the whole tree: B and C go, and so do their chunks.
+        var index = new ChunkIndex(KeyA);
+        index.Update([a, b, c], chunker);
+        Assert.Equal(4, index.DistinctKeyCount); // the shared first chunk + three own second chunks
+        IndexDiff diff = index.Update([a], chunker);
+        Assert.Equal(["A.txt"], index.Paths);
+        Assert.False(index.Contains("B.txt"));
+        Assert.False(index.Contains("C.txt"));
+        Assert.Equal(["B.txt", "B.txt", "C.txt", "C.txt"], diff.Removed.Select(r => r.FilePath).Order(StringComparer.Ordinal));
+        Assert.Equal(2, diff.Unchanged.Count); // A was not re-chunked
+        Assert.Empty(diff.Added);
+        Assert.Equal(2, index.DistinctKeyCount);
+        Assert.Equal(2, diff.OrphanedKeys.Count); // B's and C's own second chunks; the shared one is still A's
+    }
+
+    [Fact]
+    public void Status_TakesTheChunkerVersion_AsARequiredInt()
+    {
+        // A null version silently skipped the staleness check (#1916). The parameter is a plain int now: the caller must name the
+        // algorithm it would build with, so a stale index can never be reported up to date by omission.
+        System.Reflection.ParameterInfo p = typeof(ChunkIndex).GetMethod(nameof(ChunkIndex.Status))!.GetParameters().Single(x => x.Name == "chunkerAlgorithmVersion");
+        Assert.Equal(typeof(int), p.ParameterType);
+        Assert.False(p.HasDefaultValue);
     }
 
     /// <summary>One name, two algorithms: version 1 cuts one chunk per line, version 2 one chunk per file.</summary>

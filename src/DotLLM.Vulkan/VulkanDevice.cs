@@ -369,6 +369,16 @@ public sealed class VulkanDevice : IDisposable
         }
     }
 
+    /// <summary><c>VkPhysicalDeviceLimits.maxComputeSharedMemorySize</c> in bytes (limits offset 216, so <c>tail + 220</c>).</summary>
+    internal unsafe uint MaxComputeSharedMemorySize
+    {
+        get
+        {
+            VulkanApi.vkGetPhysicalDeviceProperties(_physicalDevice, out var props);
+            return *(uint*)(props.tail + 220);
+        }
+    }
+
     /// <summary>
     /// <c>VkPhysicalDeviceLimits.maxComputeWorkGroupCount[0]</c> (spec minimum 65535): the largest X dimension of one <c>vkCmdDispatch</c> (#2239 V4).
     /// Limits offset 220 (after maxComputeSharedMemorySize at 216) → <c>tail + 224</c>. Returns 65535 when the limit reads as zero.

@@ -160,6 +160,44 @@ void rowDot(uint row, uint K, uint lane, uint colBase, uint colLimit) {
         }
     }
 }
+#elif defined(WT_F16)
+// Row-major IEEE half, two elements per uint word (K is even): the Neutrino-2 EoRA B factor (#2509).
+void rowDot(uint row, uint K, uint lane, uint colBase, uint colLimit) {
+    uint pairs = K >> 1u;
+    uint rowWord = row * pairs;
+    for (uint p = lane; p < pairs; p += WG_SIZE) {
+        vec2 h = unpackHalf2x16(weight[rowWord + p]);
+        [[unroll]] for (uint cc = 0u; cc < NCOL; ++cc) {
+            uint col = min(colBase + cc, colLimit);
+            gAcc[cc] = fma(h.x, xAt(col, 2u * p), gAcc[cc]);
+            gAcc[cc] = fma(h.y, xAt(col, 2u * p + 1u), gAcc[cc]);
+        }
+    }
+}
+#elif defined(WT_Q8G64)
+// Neutrino-2 server side tensor (#2509): row-major [M, K] uint8 codes (w = (q - 128) * scale) followed by one f16 scale per 64 codes. Includer: the GEMV, whose push constants carry M.
+// Eight codes (two words) per lane step; K % 8 == 0 (and the row start is word aligned). Used for the router and the loop message gates.
+void rowDot(uint row, uint K, uint lane, uint colBase, uint colLimit) {
+    uint qWords = (pc.M * K) >> 2u;      // scales start after the codes
+    uint rowWord = (row * K) >> 2u;
+    for (uint p = lane; p < (K >> 3u); p += WG_SIZE) {
+        uint k0 = p * 8u;
+        uint q0 = weight[rowWord + 2u * p], q1 = weight[rowWord + 2u * p + 1u];
+        uint sidx = (row * K + k0) >> 6u;
+        float sc = unpackHalf2x16(weight[qWords + (sidx >> 1u)] >> (16u * (sidx & 1u))).x;
+        vec4 wa = vec4(float(int(q0 & 0xFFu) - 128), float(int((q0 >> 8u) & 0xFFu) - 128), float(int((q0 >> 16u) & 0xFFu) - 128), float(int(q0 >> 24u) - 128));
+        vec4 wb = vec4(float(int(q1 & 0xFFu) - 128), float(int((q1 >> 8u) & 0xFFu) - 128), float(int((q1 >> 16u) & 0xFFu) - 128), float(int(q1 >> 24u) - 128));
+        [[unroll]] for (uint cc = 0u; cc < NCOL; ++cc) {
+            uint col = min(colBase + cc, colLimit);
+            vec4 xa, xb; xLoad8(col, k0, xa, xb);
+            float dq = wa.x * xa.x;
+            dq = fma(wa.y, xa.y, dq); dq = fma(wa.z, xa.z, dq); dq = fma(wa.w, xa.w, dq);
+            dq = fma(wb.x, xb.x, dq); dq = fma(wb.y, xb.y, dq);
+            dq = fma(wb.z, xb.z, dq); dq = fma(wb.w, xb.w, dq);
+            gAcc[cc] = fma(sc, dq, gAcc[cc]);
+        }
+    }
+}
 #elif defined(WT_MXFP4)
 // MXFP4 (nemochonk routed experts, #2493): 32 weights = one 17-byte block, byte 0 an E8M0 scale, bytes 1..16 packed nibbles (low nibble -> element j,
 // high nibble -> element j + 16). Value = kvalues[nibble] * 2^(e - 127) / 2 (llama.cpp dequantize_row_mxfp4; e8m0Half as moe_indexed_matmul_mxfp4_f32).
@@ -218,7 +256,7 @@ void rowDot(uint row, uint K, uint lane, uint colBase, uint colLimit) {
     }
 }
 #else
-#error "define WT_Q8_0, WT_Q6_K, WT_BF16, WT_MXFP4 or WT_F32"
+#error "define WT_Q8_0, WT_Q6_K, WT_BF16, WT_MXFP4, WT_Q8G64, WT_F16 or WT_F32"
 #endif
 
 // Workgroup sum of one value per lane (subgroup add + shared pass); the result is valid in lane 0 only.

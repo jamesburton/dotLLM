@@ -158,12 +158,33 @@ public static class CudaAutoSplit
             DgpuFixedBytes: m.EmbeddingBytes + m.PendingLazyBytes,
             LayerWeightBytes: m.LayerBytes,
             KvBytesPerTokenPerLayer: KvBytesPerTokenPerLayer(config, kv),
+            KvBytesOfLayers: RingKvBytesOfLayers(config, kv, ctx, prefillChunk),
             ContextTokens: ctx,
             ActivationBytesPerToken: m.ActivationBytesPerToken,
             // A split's prefill runs in chunks (SplitPrefillChunk), so the forward state grows to the chunk, not the context.
             ActivationTokens: Math.Min(ctx, Math.Max(1, prefillChunk)),
             HeadBytes: m.HeadBytes,
             Igpu: igpu);
+
+    /// <summary>
+    /// The KV the host will really allocate for a layer range when it keeps compact sliding-window rings (#2440), or <see langword="null"/> when it keeps
+    /// full-length rows. Follows <see cref="HybridTransformerModel.CreateKvCache(int, bool)"/> through the same gate
+    /// (<see cref="HybridTransformerModel.CanCompactMuseWindows"/>: a Muse model, head_dim a multiple of 32): the head is a
+    /// <see cref="CudaKvCache"/> over <c>geometry.Slice(first, count)</c>, so its peak (rings, compaction staging, regrow to one prefill chunk) is charged.
+    /// </summary>
+    /// <param name="config">Model configuration.</param>
+    /// <param name="kv">Requested KV storage; TurboQuant keeps its own per-token charge.</param>
+    /// <param name="ctx">Planned context.</param>
+    /// <param name="prefillChunk">Tokens per prefill forward (the largest append).</param>
+    /// <returns>Bytes of layers <c>[first, first + count)</c>, or null.</returns>
+    internal static Func<int, int, long>? RingKvBytesOfLayers(ModelConfig config, KvCacheConfig? kv, int ctx, int prefillChunk)
+    {
+        if (kv is { IsTurboQuantAny: true } || kv is { IsQuantized: true }) return null;
+        if (!HybridTransformerModel.CanCompactMuseWindows(config.MuseGlimmer is not null, compactRequested: true, config.HeadDim)) return null;
+        var geom = KvGeometry.FromConfig(config, compactSlidingWindows: true);
+        int append = Math.Min(ctx, Math.Max(1, prefillChunk));
+        return (first, count) => CudaKvCache.EstimateKv(geom.Slice(first, count), ctx, append).PeakBytes;
+    }
 
     /// <summary>
     /// dGPU KV bytes per context token per layer the plan charges (#1892): F16 K and V, or for TurboQuant the real codes plus norms

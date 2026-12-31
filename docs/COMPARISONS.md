@@ -36,7 +36,8 @@ baseline, `b87ca7225` = the PrismML llama.cpp fork (CUDA; the only llama.cpp tha
 | Nemotron 3.5 Bolt 24GB + LiLiCorr | Vulkan, Strix Halo | plain / speculative | 1.02-1.04 / 0.74-0.78 | [2.3](#23-nemotron-35-bolt-24gb-vulkan-strix-halo) |
 | Qwen3.6-35B-A3B UD-Q4_K_M | Vulkan, Strix Halo | plain / MTP K=2..4 (opt-in) | 0.88 / 0.62-0.85 (superseded, see 2.4) | [2.4](#24-qwen36-35b-a3b-vulkan-strix-halo) |
 | Muse Glimmer 1.5 30B INT4 Q4_K, Devstral-24B Q4_K_M, Llama-3.1-8B Q4_K_M (2026-12-19, llama.cpp `79513e8`) | Vulkan, Strix Halo 8060S | pp512, defaults / with opt-in `DOTLLM_VK_Q4_K_PREFILL_Q8_1=1` (medians) | 0.65 / 0.86, 0.48 / 0.67, 0.64 / 0.77 (Llama: round 1 only) | PR #2436 |
-| Mistral 5 Nano 95B-A7B MXFP4-Q8_0 (`nemochonk`) | Vulkan, Strix Halo 8060S | pp512 / tg64 (random-id prompt) | 0.80-1.07 / 0.71-0.73 | [2.12](#212-mistral-5-nano-95b-a7b-mxfp4-q8_0-vulkan-strix-halo) |
+| Qwen4-35B-A3B UD-Q4_K_M (qwen4exp) | Vulkan, Strix Halo 8060S, 2026-12-30 | tg64 @ 0 / 4K / 8K, F16 KV / tq8 KV (the Vulkan default) | 1.06-1.15 / 1.09-1.29 / **1.08-1.17**; tq8 1.04-1.15 / 1.10-1.29 / **1.13-1.22** | [2.13](#213-qwen4-35b-a3b-ud-q4_k_m-decode-at-depth-vulkan-strix-halo) |
+| Mistral 5 Nano 95B-A7B MXFP4-Q8_0 (`nemochonk`) | Vulkan, Strix Halo 8060S | pp512 / tg128 at depth 0 / 4K | 0.80-1.07 / **1.03-1.05** / 0.91-0.94 (2026-12-31; 16K ~0.79-0.86, noisy session) | [2.12](#212-mistral-5-nano-95b-a7b-mxfp4-q8_0-vulkan-strix-halo), [2.12.1](#2121-decode-2517), [2.12.3](#2123-logits-readback-host-overhead-2517-round-2) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo 8060S | pp512 / pp2048 / tg128 | 0.86 / 0.72 / 0.94-0.96 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo | pp16384 / pp32768 / tg @32K | before #1572: **0.31 / 0.21 / 0.47**; after the sliding-window fix and #1666 (contended session, 2.10): ~0.5-0.63 / ~0.46-0.48 / ~1.1 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo, **2026-11-09 re-measure after #1687** | pp16384 / pp32768 / tg64 @16K | **0.89 / 0.91 / 0.80** (supersedes the two rows above for the deep rows) | [2.11](#211-bench-round-2026-11-09-twil-8b-lfm3-pr-replays) |
@@ -336,9 +337,150 @@ engines prefill random ids (llama-bench's stream; see the prompt-source note abo
 
 - pp512 for the current code (#2506) is 0.80-1.07x llama.cpp: 524-542 against llama.cpp's 509-659 across the four sessions, or 1.03-1.07x within its own
   session. llama.cpp's pp512 on this box swings about 30 % between sessions, so quote the range.
-- tg64 is 0.71-0.73x (same session). Decode is the open lever; #2506 does not change it.
+- tg64 is 0.71-0.73x (same session) at #2506. Decode was the open lever; #2517 (section 2.12.1) moves it to 0.88-0.92x.
 - Quality at the same code: KL against the llama.cpp CPU oracle is 1.52e-3 at ctx 512 and 1.08e-3 at ctx 4096. Greedy ids match the CPU host on 3 of 4
   prompts and llama.cpp on the fourth. See [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md).
+
+#### 2.12.1 Decode (#2517)
+
+Source: issue #2517, 2026-12-30. Same model, GPU, dotLLM build line and llama.cpp build (`bbc3aab (179)`, `llama-bench -ngl 99 -p 0 -n 128 -d 0,4096 -r 3`) as 2.12.
+dotLLM `bench --device vulkan -p 16 -n 128 --depth-list 0,4096 -r 3` (the CSV rows record `issue2517-<hash>`; no `--random-ids`, which does not combine with
+a depth). ResourceLock `gpu` held, no other model resident, no foreign GPU process (dotnet/llama/ollama census before and after every block: unchanged). Blocks
+alternated (new, llama.cpp, old, new, llama.cpp, old), 60 s idle between blocks, one discarded warm-up. "old" is `origin/dev` `4ad985758` (the #2506 code); "new" is
+the first two commits of the #2517 PR (`b3c1189a`, then `bff55a06`, which adds the depth kernels). tg128 tok/s, median of three reps.
+
+| engine | tg128 depth 0 | tg128 depth 4096 |
+|---|---|---|
+| dotLLM old (`4ad985758`), 2 blocks | 24.0, 23.5 | 16.6, 16.0 |
+| dotLLM `b3c1189a` (router + MXFP4 expert kernels), 2 blocks | 27.8, 28.0 | 18.5, 18.3 |
+| dotLLM `bff55a06` (+ indexer / MQA vector kernels), 2 blocks in a later session | 28.1, 28.0 | 23.4, 23.2 |
+| llama.cpp Vulkan `bbc3aab`, 3 blocks (two sessions) | 31.60 +/- 0.28, 30.59 +/- 0.52, 31.98 +/- 0.09 | 29.63 +/- 0.80, 28.52 +/- 0.92, 28.15 +/- 2.88 |
+
+- Depth 0: 0.72x before, **0.88-0.92x** after (28.0 against 30.6-32.0). Depth 4096: 0.54-0.58x before, **0.79-0.83x** after (23.2-23.4 against 28.2-29.6).
+  Still below 1.0x on both; see the open levers below. Cross-session comparisons are not made: the third dotLLM row ran in a second session against that session's own llama.cpp block (31.98 / 28.15).
+- Stage profile (`DOTLLM_NEMOCHONK_VK_STAGE_PROFILE=1`, GPU timestamps between stages inside the one decode command buffer; -p 16 -n 64, depth 16, ms per token,
+  dispatches that overlap with no barrier between them are charged to the later stamp, so read neighbours together):
+
+  | stage | old | after |
+  |---|---|---|
+  | SSM q/k/v projections (32 layers, 55 MB each) | 8.7 | 8.1 (about 200 GB/s, the bandwidth floor) |
+  | MoE router + latent down (28 layers) | 5.2 | 2.2 |
+  | routed experts up (MXFP4) | 4.6 | 2.3 |
+  | routed experts down (MXFP4) | 3.4 | 2.4 |
+  | LM head | 4.0 | 3.8 (855 MB, the bandwidth floor) |
+  | shared expert up + down | 3.6 | 3.4 |
+  | hyper-connection reads | 1.0 | 1.3-2.3 (noise from overlap) |
+  | SSM scan, SSM out, dense FFN, attention projections, the rest | 6.8 | 6.0 |
+  | total GPU | 37.3 | about 30.5 |
+
+  Wall time per token is about 4 ms above the GPU total at depth 0 (command-buffer record and submit, logits download and sampling).
+- Depth: the lightning indexer (one workgroup, five recomputing passes over 4112 keys, one 4-byte load at a time) and the MQA kernel (16 workgroups, serial 4-byte /
+  2-byte loads) cost about 2.3 ms per attention layer at depth 4096 (+18 ms per token). The vectorised versions read the key row once for all heads in 16-byte
+  loads and keep four keys in flight; per-token cost at depth 4096 falls from +18 ms to about +7 ms. The arithmetic order is unchanged, so the scores are bit-identical.
+- Quality at the final code: KL against the llama.cpp CPU oracle 1.524e-3 (ctx 512 x 8, top-1 98.53 %) and 1.075e-3 (ctx 4096, top-1 98.09 %), gate 0.0389; greedy
+  ids 48/48 on capital / count / code and the recorded `story` near-tie (accepted only on llama.cpp's own ids), identical to the numbers before #2517.
+- Open: the SSM and LM-head projections already stream at the device's bandwidth, so decode cannot reach llama.cpp without removing launch / barrier gaps and the
+  host wall overhead (about 4 ms), shaving the router and the expert down GEMV further (one workgroup per row at 99 us for 16.7 MB), and cutting the indexer's five passes.
+
+#### 2.12.2 Indexer score cache (#2519)
+
+Source: issue #2519, 2026-12-31. Same model, GPU and llama.cpp build (`bbc3aab (179)`) as 2.12.1. dotLLM `bench --device vulkan -p 16 -n 128 --depth-list 4096,16384 -r 3`
+(tiled seed, as 2.12.1), llama.cpp `llama-bench -ngl 99 -p 0 -n 128 -d 4096,16384 -r 3`. ResourceLock `gpu` held, only an idle ollama resident. Blocks alternated
+(new, legacy, llama.cpp; then new, llama.cpp, legacy), 30 s idle between blocks, one warm-up. "legacy" is the same build with `DOTLLM_NEMOCHONK_VK_INDEXER_LEGACY=1`
+(the 5-pass recompute kernel of #2493 / #2517); "new" is the LDS score-cache kernel. tg128 tok/s, median of three reps (round 2: `best` in brackets).
+
+| engine | tg128 depth 4096 | tg128 depth 16384 |
+|---|---|---|
+| dotLLM legacy recompute indexer | 22.2, 22.5 | 17.2, 10.8 (best 14.6; a noisy block, not used for the ratio) |
+| dotLLM LDS score-cache indexer | 23.8, 23.3 | 20.3, 20.3 |
+| llama.cpp Vulkan `bbc3aab` | 29.47 +/- 0.61, 29.71 +/- 0.66 | 29.16 +/- 0.11, 28.57 +/- 1.39 |
+
+- New / legacy = +5-7 % at 4K and +18 % at 16K (round 1, the clean pair); new / llama.cpp = 0.79-0.81x at 4K and 0.70-0.71x at 16K. Still below 1.0x; the gap at 16K is
+  now mostly the MQA kernel (4.1 ms/token) and the SSM / LM-head projections, not the indexer.
+- Kernel timing (`IndexerSelect_Timing_RecomputeVsLdsCache`, 64 dispatches back to back, 4 x 128 keys, top 2048, F16): continuous scores 378-387 us (legacy) vs 155-160 us at 4112 keys and
+  1.43-1.51 ms vs 0.58 ms at 16400 keys, so per token (8 attention layers) 3.0 -> 1.3 ms at 4K and 11.5 -> 4.7 ms at 16K (the issue estimated 2.0-2.5 and 7.5-9 ms saved; measured 1.7 and 6.8).
+- Stage profile (`DOTLLM_NEMOCHONK_VK_STAGE_PROFILE=1 -p 16 -n 32`, depths 4096 and 16384 pooled, GPU ms per token): `attn_indexer` 8.28 legacy vs 3.48 cache.
+- Tie-heavy populations (the `NearTies` fixture puts 8 % of the keys in the boundary bin): the first cache kernel re-tested every visible key in each of the four exact radix passes and the final pass,
+  which is divergent across the waves and cost +19-25 % over the recompute kernel (443 vs 372 us at 4112 keys, 1.77 vs 1.42 ms at 16400). The boundary keys are now compacted once into an LDS list (16-bit
+  positions, ascending; up to 1,536 keys) and the exact radix, tie-break and decision bits run over that dense list; the final scan only reads a decision bit per boundary key. Timing, same test, 64 dispatches
+  back to back, two alternating pairs: NearTies 384-389 us (legacy) vs 170-174 us at 4112 keys, 1.42 ms vs 0.68-0.69 ms at 16400, i.e. per token (8 layers) 3.1 -> 1.4 ms at 4K and 11.4 -> 5.5 ms at 16K;
+  continuous scores 378-380 vs 139-140 us at 4112 and 1.43-1.47 ms vs 0.59 ms at 16400 (3.0 -> 1.1 ms and 11.6 -> 4.7 ms per token). With more than 1,536 keys in the boundary bin (a decode from a one-token
+  prompt, `-p 1`: nearly every key identical) the kernel keeps the divergent exact path, and shows no gain there (indexer 8.1 ms/token both ways).
+- Review fixes (same PR): the host uses the cached kernel only when `maxComputeSharedMemorySize` >= 32,652 B (else the recompute kernel, 5,452 B); `score()` is `precise` (no FMA contraction differences between its inlined call sites; the
+  recompute kernel shares it, so both baselines moved together); NaN scores key exactly where the legacy `orderKey` puts them (sign bit set: bottom, else top). Timing after `precise`, two alternating pairs: continuous 379-383 (legacy) vs
+  142-144 us at 4112 and 1,418-1,424 vs 573-581 us at 16400; NearTies 376-381 vs 167-169 us and 1,508-1,530 vs 718-731 us. The NearTies new-kernel time moved +4-6 % (684-690 to 718-731 us at 16400), the legacy one about +6-7 %
+  (the same-session ratio is unchanged at about 2.1x); continuous is unchanged.
+- Boundary-bin sizes in real decodes (temporary instrumentation, not committed; Mistral-5-Nano MXFP4-Q8_0, 8 attention layers, every decode token): the documented tiled `-p 16` seed at depth 4096 (96 calls) mean 5.0,
+  max 33; depth 16384 (96 calls) mean 12.6, max 100. Real text (docs prose as prompt, 3,187 and 16,043 tokens deep, 63 calls each): 3.2K deep mean 21.4, median 2, max 1,176 (one call of 63, layer 22,
+  a tie-heavy outlier that fits the list); 16K deep mean 3.2, max 8. So real decodes sit at a few keys, far below the 256 where divergence starts to matter, and the list path only matters for the rare outlier.
+- LDS: 32,652 of 32,768 bytes (cache 10,688 keys x 2 B, 2 bits for the next 10,240, 3,264 B boundary list + decision bits); above 20,928 visible keys the kernel runs the recompute body in place, and prefill chunks (more than 8 rows) use the
+  recompute kernel (`nemochonk_indexer_select_leg`) so the 32 KB of LDS does not cut prefill occupancy.
+- Quality: KL against the llama.cpp CPU oracle 1.524e-3 (ctx 512 x 8, top-1 98.53 %) and 1.075e-3 (ctx 4096, top-1 98.09 %), gate 0.0389, both identical to 2.12.1; greedy ids identical (48/48 capital / count / code, story 17/48 vs the CPU host and 48/48 vs llama.cpp). The selected sets are bit-identical to the recompute kernel at 4K, 16K (16,512 keys), the capacity edge (20,927 / 20,928 / 20,929) and 32K on the F32 / F16 / BF16 arms, the vector and both scalar paths, with continuous, mixed-sign, exact-tie, near-tie and F16-overflowing scores (`IndexerSelect_LdsCache_BitIdenticalToRecomputeKernel_AndMutantsFail`).
+
+#### 2.12.3 Logits readback, host overhead (#2517 round 2)
+
+Source: issue #2517, 2026-12-31. Same model, GPU and llama.cpp build (`bbc3aab (179)`, `llama-bench -ngl 99 -p 0 -n 128 -d 0,4096,16384 -r 3`) as 2.12.1. dotLLM
+`bench --device vulkan -p 16 -n 128 --depth-list 0,4096,16384 -r 3` (tiled seed). "base" is `origin/dev` `a2ac42920`; "new" is the #2517 round-2 PR (logits read back from
+`HOST_CACHED` memory). ResourceLock `gpu` + `cpu-bench` held; census before/after every block: only an idle ollama (and a `com.docker.sailor` using ~1 core throughout, not ours).
+Three rounds, 30 s idle between blocks: round 1 new, base, llama.cpp; rounds 2 and 3 llama.cpp, base, new. tg128 tok/s, median of three reps.
+
+| engine | depth 0 | depth 4096 | depth 16384 |
+|---|---|---|---|
+| dotLLM base (`a2ac42920`), r1 / r2 / r3 | 27.76 / 28.04 / 27.94 | 23.73 / 24.63 / 21.36 | 13.97 / 21.65 / 10.26 |
+| dotLLM new, r1* / r2 / r3 | 32.66 / 33.27 / 32.57 | 27.68 / 28.16 / 14.65 | 22.98 / 11.52 / 10.72 |
+| llama.cpp Vulkan, r1 / r2 / r3 | 31.69 +/- 0.19 / 31.81 +/- 0.02 / 31.81 +/- 0.22 | 30.01 +/- 0.74 / 30.42 +/- 0.71 / 28.12 +/- 2.17 | 16.45 +/- 2.30 / 29.10 +/- 0.11 / 12.46 +/- 1.08 |
+
+\* round 1's new block overlapped a `dotnet build` of this branch (CPU load on the UMA bus); its depth-0 figure agrees with rounds 2 and 3.
+
+- **Depth 0: new / base 1.16-1.19x, new / llama.cpp 1.03-1.05x** (32.57-33.27 against 31.69-31.81). First dotLLM decode at or above llama.cpp on this model.
+- Depth 4096 (rounds 1-2, the undegraded pairs): new 27.7-28.2 vs base 23.7-24.6 (+14-17 %), vs llama.cpp 30.0-30.4 (0.91-0.94x).
+- Depth 16384 is bimodal for BOTH engines in this session: whichever engine runs late in a long block drops to ~10-16 tok/s (llama.cpp 29.1 in one round, 12.5-16.5 and
+  22.3 +/- 2.3 in the others; dotLLM 10.3-25.0 for either build; round 3 at 4096 collapsed for all three engines). A fourth, deep-only block (new, llama.cpp, base; per-rep tables kept):
+  depth 4096 new 27.87 (reps 28.11 / 27.76 / 27.87), llama.cpp 30.32 +/- 0.69, base 24.75 (0.92x, +13 %); depth 16384 new 24.98 (24.98 / 25.10 / 19.09), llama.cpp 22.30 +/- 2.31,
+  base 10.40 (11.02 / 10.40 / 10.17, the slow mode). Fast-mode figures only: depth 16384 new 23.0-25.0, base 21.65, llama.cpp 29.10, so about **0.79-0.86x** at 16K; a quiet-session
+  re-measure is still owed. The logits fix saves a constant ~5.5 ms per token at every depth.
+- Greedy ids: new and base generated identical tokens in every block (the bench's token dump, all depths, three rounds).
+- Where the time went (`DOTLLM_NEMOCHONK_VK_STAGE_PROFILE=1`, now also printing host wall-clock per forward; `-p 16 -n 64`, depth 16, ms per token):
+
+  | host, per decode forward | base | new |
+  |---|---|---|
+  | record (first-layer split, rest overlaps the GPU) | 1.06 | 1.3 |
+  | final submit + wait (GPU) | 30.0 | 29.2-29.9 |
+  | logits download (1 MB, 262,144 floats) + finite check | **5.8** | **0.2-0.28** |
+  | forward total (= the bench's timed region) | 36.9 | 31.7-31.9 |
+
+  The 5.8 ms was the read from write-combined (`HOST_VISIBLE | HOST_COHERENT`, uncached) memory: the logits buffer came from `VulkanDevice.Allocate`; it now comes from
+  `AllocateHostReadback` (adds `HOST_CACHED`), as `VulkanForwardState` already did (#143). The profile's "collect" (0.8-0.9 ms) is the profiler reading its own timestamps,
+  and the 2.1-2.2 ms "between forwards" is the bench's untimed argmax; neither is in the timed region.
+- GPU stage profile, new (ms/token, depth 16): SSM q/k/v 8.0-8.4, LM head 3.7, routed experts up 2.1-2.6 / down 2.4-2.6 (16.7 MB each, ~180 GB/s), router + latent down
+  2.1-2.5 (6.3 MB F32 router from ONE workgroup, ~70 GB/s), shared expert up / down 1.6 / 1.8, hyper-connection reads 1.5 + writes 0.1-0.2 (72 single-workgroup dispatches,
+  ~20 us each), SSM scan 1.2, the rest ~4; total 30.1-30.3.
+- Refuted in this round (measured, not merged):
+  - **Shared-expert up beside the router**: 33.04 / 32.60 vs 32.55 / 33.01 tok/s, but the experiment was confounded: the shared up reads `_cur`, which the FFN
+    hyper-connection read had just written, so the hazard tracker put a barrier in front of it (and that barrier waits for the router too). It did not test overlap.
+  - **Router recorded before the mixer** (a valid version of the overlap; not in this PR): right after the MoE hyper-connection read, so the router and latent down run with no
+    barrier beside the mixer's Q/K/V GEMVs. Depth 0, alternating, same session: 34.65 / 34.44 vs 33.85 / 33.57 tok/s (+2-3 %), greedy ids identical. So independent dispatches
+    do overlap on this driver. This is the next lever; it still needs the on/off bit-identity test, a producer-order mutant and a re-measure (patch kept with #2517).
+  - **Fused hyper-connection write + read** (one dispatch instead of two for each of the 72 pairs; bit-identical, mutants killed): 33.00 / 32.36 vs 32.91 / 32.60 tok/s; stage
+    1.77 ms fused vs 1.62 separate, because the elementwise write moves into the read's single workgroup. A contiguous lane mapping moved it 1.85 -> 1.67 ms (not bit-identical): not worth it.
+- Open: the router overlap above (+2-3 %, measured, not yet shipped); beyond that the router (2.1-2.5 ms/token) needs several workgroups, which means storing its 512 F32 logits (2 KB per token per layer) between two dispatches: a stored F32 partial
+  under PRECISION rule 1, so it needs James's sign-off (or the router merged into the shared-up GEMV's dispatch as one extra workgroup, which keeps the scores in LDS). The
+  hyper-connection dispatches (~1.6 ms) are a single-workgroup latency floor of ~20 us each. Depth 4K / 16K is still the indexer + MQA (2.12.2).
+
+### 2.14 Neutrino-2 (Inkling-2-Mini) on Vulkan vs the NVFP4 GGUF, Strix Halo
+
+Source: issue #2509 (phase 2 of #2494), 2026-12-30. Same session, same process family, ABBA (NVFP4, Neutrino-2, Neutrino-2, NVFP4), each arm loaded fresh, one warm-up
+pass discarded, 3 repetitions. `Neutrino2VulkanTests.Bench_Pp512Tg128_AgainstNvfp4Reference` (`DOTLLM_N2_BENCH=1`): pp512 = one 512-token forward with last-row logits;
+tg128 = 128 single-token forwards after a 64-token prefill; fixed token ids (no sampling). Strix Halo 8060S, ResourceLock `gpu` held. There is no llama.cpp comparator:
+it cannot read the Neutrino-2 container.
+
+| arm | pp512 tok/s | tg128 tok/s | weights through DirectStorage |
+|---|---|---|---|
+| Inkling-2-Mini NVFP4 GGUF (dotLLM Vulkan) | 98.5-103.4 | 30.1-31.0 | 17,497 MB |
+| Neutrino-2 (dotLLM Vulkan, #2509) | 41.9-42.9 | 21.8-22.1 | 4,792 MB |
+
+Neutrino-2 is 0.41x / 0.72x of the NVFP4 file at the same code. The kernels are untuned (workgroup-per-row GEMV, no cooperative matrix, no expert-grouped prefill),
+so this is the floor, not the ceiling.
 
 ## 3. RTX 3060 12 GB, CUDA
 
@@ -573,6 +715,47 @@ dotLLM's own CPU (there is no llama.cpp Vulkan embedding comparator):
 - **Different comparators.** Bonsai-2 PQ2_0 is compared with the PrismML fork (mainline llama.cpp cannot load it). Bolt CPU is
   one run per cell, partly I/O-bound.
 - **dotLLM builds.** Each source states its dotLLM commit; this page does not mix tables from different commits in one row.
+
+### 2.13 Qwen4-35B-A3B UD-Q4_K_M, decode at depth, Vulkan, Strix Halo
+
+Source: issue #2239 (the 8K decode item), 2026-12-30 12:40-13:12 UTC. Model: `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_M` (two shards). dotLLM `origin/dev`
+`d4f03412b`, Release, `DotLLM.Cli bench --device vulkan -p 16 -n 64 -r 3 --depth-list 0,4096,8192 --cache-type-k X --cache-type-v X` with X = `f16` or
+`tq8` (tq8 is what an explicit Vulkan device runs with no flag), median of 3 reps after one warm-up. llama.cpp master `c3e91d61` (667), Vulkan,
+`llama-bench -ngl 99 -fa 1 -p 0 -n 64 -d 0,4096,8192 -r 3`. AMD driver 32.0.32031.5009. ResourceLock `gpu` + `cpu-bench` held; the process check before and
+after every block found no testhost, llama or other dotLLM process. Blocks in the order D0 (F16) L1 D1 (tq8) L2 D2 (F16) D3 (tq8) L3, 45-60 s idle between,
+each under 3 minutes (the box throttles after about 3 minutes of sustained decode). D0 ran `--depth-list 4096,8192` only.
+
+Prompt source: `dotllm bench --depth` fills the context with the tiled seed and decodes greedily; llama-bench fills it with random ids and feeds random ids
+during tg (`--random-ids` is refused with `--depth`). The probe rows below repeat dotLLM on random ids.
+
+| depth | dotLLM F16 (D0, D2) | dotLLM tq8 (D1, D3) | llama.cpp (L1, L2, L3) | ratio F16 | ratio tq8 |
+|---|---|---|---|---|---|
+| 0 | 47.9 | 47.8, 47.3 | 41.5, 44.2, 45.4 | 1.06-1.15 | 1.04-1.15 |
+| 4096 | 43.7, 46.4 | 46.3, 44.3 | 35.9 +/- 4.0, 39.1, 40.1 | 1.09-1.29 | 1.10-1.29 |
+| 8192 | 43.0, 43.6 | 45.6, 44.9 | 37.3, 39.8, 39.9 | **1.08-1.17** | **1.13-1.22** |
+
+- Without L1 (llama.cpp's first block, low and noisy at 4K) the 8K ratios are 1.08-1.10 (F16) and 1.13-1.15 (tq8).
+- **The 8K decode gap on #2239 is closed.** The 2026-12-14 scoreboard had dotLLM at 0.90-0.99x at 8K (probe 1-row forward, fresh state per rep, before
+  #2372 and the router change). On the same instrument class today dotLLM leads at every depth.
+- llama.cpp `c3e91d61` reads about 10 % lower today than on 12-14 (d8192 39.8-39.9 against 43.7-44.1, d0 44.2-45.4 against 46.3-46.7) while dotLLM's own
+  numbers are about where they were. The driver may have changed between the two sessions. Quote same-session ratios only, not a dotLLM speed-up.
+- Depth slope, d0 -> d8192 (ms per token): dotLLM F16 +2.0, tq8 +1.1, llama.cpp +3.1.
+
+**Where dotLLM's context cost goes** (`benchmarks/Qwen4ExpRowProbe` `decstage`, F16 KV, GPU timestamps per stage, prefill once then 32 1-row steps on the
+growing context, same process; `text random` = random ids for context and steps):
+
+| ctx | forward ms, tiled text | forward ms, random ids |
+|---|---|---|
+| 512 | 21.25, 20.79 | 20.89, 20.83 |
+| 4096 | 21.58 | 21.38 |
+| 8192 | 22.26 | 21.51 (46.5 tok/s) |
+
+Stage changes from 512 to 8192 (random ids): `attn_qproj` +0.20 ms (the indexer q projection, which only runs once attention turns sparse, at the 2,048-token indexer budget plus one block),
+`ar_gather_partial` +0.13, `ar_gather_merge` +0.06, `ar_ix_score` +0.16, `ar_ix_select` +0.08. Most of this is a step of about 0.5 ms where attention turns
+sparse; only score and select grow past it (+0.04 ms from 4K to 8K). No stage that grows with context is worth more than about 1 % of a token, so nothing was
+built.
+
+Not measured here: MTP against MTP at depth. The draft head attends densely over the whole context, so the default (MTP) path may still slope with depth.
 
 ## Needs re-measure
 

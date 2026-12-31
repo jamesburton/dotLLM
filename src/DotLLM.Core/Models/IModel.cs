@@ -836,12 +836,20 @@ public interface IModel : IDisposable
             "Check SupportsMtp before creating an IMtpState or calling ForwardMtp. See issue #253.");
 
     /// <summary>
-    /// True when <see cref="ForwardMtpArgMax"/> is implemented natively — typically a GPU backend
+    /// True when <see cref="ForwardMtpArgMax(IMtpState, int, int)"/> is implemented natively — typically a GPU backend
     /// that reduces the draft logits on the device and returns one token id instead of copying the
     /// whole vocabulary row to the host (issue #486). Default <see langword="false"/>: callers use
     /// <see cref="ForwardMtp"/> and take the argmax themselves.
     /// </summary>
     bool SupportsMtpArgMax => false;
+
+    /// <summary>
+    /// Told by the generator at the start of every request whether the request is greedy under a deterministic profile (temperature 0 and
+    /// <see cref="DotLLM.Core.Configuration.DeterministicMode.PinsGreedyMtpGate"/>), so a host whose speed-for-repeatability trade-offs can be taken per request does
+    /// (#2270: the CUDA CPU-expert split uses its constants for such a request and keeps its timed frozen split for a sampled one). Default: no per-request choice.
+    /// </summary>
+    /// <param name="greedyDeterministic">True for a greedy request whose output is expected to repeat run to run and process to process.</param>
+    void SetRequestDeterminism(bool greedyDeterministic) { }
 
     /// <summary>
     /// Runs exactly the draft step <see cref="ForwardMtp"/> runs — same state updates — but returns
@@ -859,6 +867,23 @@ public interface IModel : IDisposable
     int ForwardMtpArgMax(IMtpState state, int tokenId, int position)
         => throw new NotSupportedException(
             $"{GetType().Name} has no native MTP draft argmax (SupportsMtpArgMax=false); use ForwardMtp.");
+
+    /// <summary>
+    /// True when <see cref="ForwardMtpArgMax(IMtpState, int, int, out float)"/> is implemented: the draft step also reports the softmax probability of
+    /// its argmax token without a host copy of the vocabulary row (#2239 M2: a GPU model computes it on the device; reading the row back costs more than
+    /// the gate it feeds earns). Implies <see cref="SupportsMtpArgMax"/>. Default <see langword="false"/>.
+    /// </summary>
+    bool SupportsMtpDraftConfidence => false;
+
+    /// <summary>
+    /// As <see cref="ForwardMtpArgMax(IMtpState, int, int)"/> (same token, same state effects), and <paramref name="topProb"/> receives the softmax
+    /// probability of the returned token over the full vocabulary row: <c>1 / sum_i exp(l_i - l_max)</c>, accumulated in F32. It is NaN when the model
+    /// could not compute it for this step (callers treat that as "unknown" and do not gate on it).
+    /// </summary>
+    /// <exception cref="NotSupportedException"><see cref="SupportsMtpDraftConfidence"/> is <see langword="false"/>.</exception>
+    int ForwardMtpArgMax(IMtpState state, int tokenId, int position, out float topProb)
+        => throw new NotSupportedException(
+            $"{GetType().Name} has no MTP draft confidence (SupportsMtpDraftConfidence=false); use ForwardMtpArgMax without it.");
 
     /// <summary>
     /// True when <see cref="ForwardGreedyArgMax(ReadOnlySpan{int}, ReadOnlySpan{int}, int, IKvCache?, IMtpState?, bool, Span{int})"/> is implemented: a verify forward that reduces every row's logits to its argmax on the device and

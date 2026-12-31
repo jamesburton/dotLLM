@@ -7,7 +7,7 @@ namespace DotLLM.Cuda.Architectures;
 /// The two MODEL-level LoRA sites of the CUDA Inkling 2 host (embedding and LM head; #2165, #2332 / #2333 / #2334), applied through the shared <see cref="CudaModelSiteLora"/> like every other CUDA host. The CPU reference
 /// (<c>Inkling2TransformerModel</c>) and the Vulkan host define the order this host reproduces: the embedding delta joins the table row BEFORE the gain-ed token norm, the head delta joins the RAW F32 logits BEFORE the
 /// final logit soft-cap. The factors are the model-site entries of the already-staged <see cref="CudaInkling2LoraAdapter.Weights"/> (resident F16, any rank, each site at its own rank and scale); a site whose scale is 0
-/// launches nothing, so such an adapter runs the exact base kernels (bit-identical). DoRA at these sites is refused at admission by name (as on the CPU host, <see cref="ModelSiteSupport.Both"/>).
+/// launches nothing, so such an adapter runs the exact base kernels (bit-identical). DoRA at these sites (#2516) applies g = m / ||W0 + s B A|| (<see cref="CudaModelSiteLora.EnsureDora"/>, streamed from the GGUF table read in place, F16 on device) after the delta join, before the token norm (embedding) / before the soft-cap (head), as on the CPU host.
 /// </summary>
 public sealed unsafe partial class CudaInkling2TransformerModel
 {
@@ -30,7 +30,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel
             if (_ptxDir is null) throw new InvalidOperationException("CUDA Inkling 2: the PTX directory of the load is unknown (model-site LoRA needs it).");
             _context.MakeCurrent();
             _siteKernels = new CudaKernels(_ptxDir);
-            _modelSite = new CudaModelSiteLora(_siteKernels);
+            _modelSite = new CudaModelSiteLora(_siteKernels) { DoraTables = CudaModelSiteLora.TablesFromGguf(_gguf) };
         }
         _modelSite.RequireKernels(nameof(CudaInkling2TransformerModel), f16Activations: true);
         if (!_siteKernels!.HasEmbeddingLookup(QuantizationType.Q8_0, _H))
@@ -41,7 +41,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel
     /// <summary>True when the active adapter has the model site <paramref name="site"/> at a non-zero scale (a zero-scale site keeps the base kernel, bit-identical).</summary>
     private bool ModelSiteLive(string site)
         => _lora is not null && _modelSite is not null
-           && _lora.Weights.TryGet(LoraAdapter.ModelLayerIndex, site, out _, out _, out _, out _, out _, out float s) && s != 0f;
+           && _lora.Weights.TryGet(LoraAdapter.ModelLayerIndex, site, out _, out _, out _, out _, out _, out float s) && (s != 0f || _modelSite.HasDoraG(_lora.Weights.Source, site));
 
     /// <summary>
     /// The embedding of a chunk with the embedding LoRA live: the table rows are gathered RAW into the F16 residual rows, the delta <c>scale * A * B[:, token]</c> joins them, and only then the gain-ed token norm runs

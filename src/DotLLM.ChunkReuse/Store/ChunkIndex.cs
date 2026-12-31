@@ -775,9 +775,9 @@ public sealed partial class ChunkIndex
     /// </summary>
     /// <param name="store">The store.</param>
     /// <param name="currentFiles">The current tree, or null to check the store only.</param>
-    /// <param name="chunkerAlgorithmVersion">The <see cref="IChunker.AlgorithmVersion"/> a build would use now; a file chunked by another version is reported stale (with or without <paramref name="currentFiles"/>). Null: not checked.</param>
+    /// <param name="chunkerAlgorithmVersion">The <see cref="IChunker.AlgorithmVersion"/> a build would use now; a file chunked by another version is reported stale (with or without <paramref name="currentFiles"/>). Required: there is no way to skip the check by omission.</param>
     /// <returns>The report.</returns>
-    public StatusReport Status(IChunkStore store, IReadOnlyList<SourceFile>? currentFiles = null, int? chunkerAlgorithmVersion = null)
+    public StatusReport Status(IChunkStore store, IReadOnlyList<SourceFile>? currentFiles, int chunkerAlgorithmVersion)
     {
         ArgumentNullException.ThrowIfNull(store);
         Dictionary<string, SourceFile>? current = null;
@@ -812,7 +812,7 @@ public sealed partial class ChunkIndex
                 missingTokens += r.TokenCount ?? 0;
             }
             // Chunked by another version of the chunker's algorithm: its boundaries are not the ones a build would cut now.
-            bool otherAlgorithm = chunkerAlgorithmVersion is int expected && entry.AlgorithmVersion != expected;
+            bool otherAlgorithm = entry.AlgorithmVersion != chunkerAlgorithmVersion;
             FileState state = current is null ? (otherAlgorithm ? FileState.Stale : FileState.Indexed)
                 : !current.TryGetValue(path, out SourceFile? now) ? FileState.Deleted
                 : otherAlgorithm ? FileState.Stale

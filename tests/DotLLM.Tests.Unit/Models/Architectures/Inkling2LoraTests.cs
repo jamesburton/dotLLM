@@ -141,17 +141,6 @@ public sealed class Inkling2LoraTests : IDisposable
         Assert.True(err < Tol, $"grid adapter: runtime differs from the merge by {err}");
     }
 
-    /// <summary>DoRA is not additive: the CPU model refuses a DoRA adapter by name at admission, before any state moves, on every adapter-carrying entry point.</summary>
-    [Fact]
-    public void DoraAdapter_IsRefusedByName_BeforeAnyState()
-    {
-        var (model, _) = Load();
-        using var dora = DotLLM.Tests.Unit.Vulkan.Inkling2VulkanLoraTests.DoraAdapter();
-        var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(dora));
-        Assert.Contains("DoRA", ex.Message);
-        Assert.Contains("DoRA", Assert.Throws<LoraNotSupportedException>(() => Run(model, Prompt, dora)).Message);
-    }
-
     /// <summary>
     /// The NVFP4 arm of the grid fixture: the written NVFP4 expert banks decode (llama.cpp's <c>dequantize_row_nvfp4</c> port) bit-exactly to the fixture's F32 values, before and
     /// after merging an all-expert grid adapter, and a merged value off the E2M1 integers is caught by the self-check.

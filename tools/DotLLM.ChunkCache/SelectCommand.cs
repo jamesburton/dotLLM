@@ -60,8 +60,9 @@ internal static class SelectCommand
         if (storeArg is null && SourceTree.SpecFrom(ctx, args) is null)
             throw new UsageException("select: give --store (to use its recorded source) or --solution/--directory.");
 
+        using ServerConnection? server = Common.ConnectServer(ctx, args); // capabilities read and chunker check, before the GGUF is opened
         using ModelHandle model = Common.OpenModel(ctx, args);
-        using ServerConnection? server = Common.ConnectServer(ctx, args, model);
+        Common.AdoptServer(ctx, server, model);
         IChunker chunker = Common.Chunker(args, model.Tokenizer);
         SelectionRequest request = Common.Selection(args, chunker);
         StoreLayout? layout = storeArg is null ? null : OpenExisting(ctx.FullPath(storeArg));

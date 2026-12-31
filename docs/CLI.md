@@ -53,6 +53,7 @@ Every `<model>` argument of `run`, `chat`, `serve`, `bench`, `perplexity` and `e
 | a bare stem or filename | a local model, only when exactly one local model has that name (ambiguity is an error listing the candidates) |
 | `llama3.2:3b` | a model in your ollama store, loaded in place (`OLLAMA_MODELS`, else `~/.ollama/models`) |
 | a profile name | the profile's base model (`dotllm model create`) |
+| `FermionResearch/Neutrino-2`, a folder holding `neutrino-2-mac.weights` + `neutrino-2-server.weights`, or either `.weights` file | that **Neutrino-2** model (below). Looked up in the dotLLM store and the HF hub cache only; never downloaded |
 
 **Variants (#2105).** `--variant <tag>` on `model pull`, `run` and `serve` (and a profile's `variant` field, and the tray's pull dialog) swaps the
 stock file for a curated alternative build of the same base model, for example an abliterated Bonsai 2.5. `<model>` then names the **base**
@@ -82,6 +83,18 @@ Where models live: the dotLLM store `~/.dotllm/models/` (`DOTLLM_MODELS_DIR` rel
 (`HF_HUB_CACHE`, `HF_HOME`, else `~/.cache/huggingface/hub`; read in place, never re-downloaded) and the ollama store.
 `dotllm list --paths` shows where each file is. A Hugging Face safetensors directory is also accepted by `run`/`chat`, on the CPU only
 (an explicit GPU request for one is an error).
+
+**Neutrino-2 (#2511).** Fermion Research's 4.8 GB `FermionResearch/Neutrino-2` runs from its two `.weights` containers with **no GGUF**: `dotllm run|chat|serve
+FermionResearch/Neutrino-2 --device cpu|vulkan`. The containers are detected by their magic bytes (`FV51MAC1` / `FERMV510`), whatever they are named, and read
+in place (the Vulkan load takes the direct disk-to-device route of `DirectWeightStore`). The model geometry is the Hugging Face config the Mac container
+embeds; the tokenizer (`tokenizer.json`) and the Jinja chat template (`chat_template.jinja`) are the files Fermion ships beside the containers. A missing
+tokenizer or template is refused by name; dotLLM never borrows another model's. If you only have the containers, put those two files in a folder and set
+`DOTLLM_NEUTRINO2_COMPANION_DIR` to it (it fills only what the model folder lacks). Download the release yourself (`hf download FermionResearch/Neutrino-2`,
+Fermion Community License 1.1): the id is never auto-pulled, and `--auto-pull` does not apply. `--device cuda` is refused (CUDA host: #2510), never run on the CPU;
+`--device auto` skips CUDA. `--lora` / `POST /v1/lora/load` adapters (LoRA and DoRA, every site) work on both devices. GGUF-only flags (`--tensor-overlay`,
+`--mtp-head`, `--dflash`, `--dspark`, `--image`) are refused with a message. The chat template ends a prompt without a generation prefix unless
+`reasoning_effort` is `none` (or `enable_thinking` false): the model then writes its own message header. Generation stops on the release's declared EOS
+(`<|content_model_end_sampling|>`) and on the message terminator `<|end_message|>` (taken from the release's `tokenizer.json` added tokens; the Inkling-2-Mini GGUF path adds it the same way). Companion directory and the container formats: [NEUTRINO2_FORMAT.md](NEUTRINO2_FORMAT.md).
 
 ## Device selection
 
@@ -952,6 +965,7 @@ Some variables are read at process start, others per model load - set them befor
 | Variable | Default | Effect |
 |---|---|---|
 | `DOTLLM_MODELS_DIR` | `~/.dotllm/models` | Directory of the dotLLM model store (`model pull` target, `list` source). |
+| `DOTLLM_NEUTRINO2_COMPANION_DIR` | unset | Folder with Neutrino-2's `tokenizer.json` and `chat_template.jinja` (optionally `config.json`), used for any of them the model folder lacks (#2511). |
 | `DOTLLM_PROFILES_DIR` | `~/.dotllm/profiles` | Where `model create` stores profiles. |
 | `HF_ENDPOINT` | `https://huggingface.co` | Hub base URL the downloader resolves files against (huggingface_hub's own variable; mirrors, and tests pointing at a dead port). |
 | `DOTLLM_VARIANTS_FILE` | `~/.dotllm/variants.json` | Override/extension of the embedded model variants index (`--variant`): an entry with the same base, quant, variant and source replaces the built-in one, others are added. A malformed file is an error. |
@@ -1252,6 +1266,12 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_MOE_LEGACY_PACKED` | Embedding LoRA (#2334): a column gather of the down factor per token (LFM2 scales nothing here: the embedding norm is the head's token_embd_norm). | `Lfm2MoeTransformerModel.cs`, `Lfm3TransformerModel.cs` |
 | `DOTLLM_MTP_ABSORB_PER_TOKEN` | Selects how an MTP-carrying trunk Forward absorbs its batch into the MTP head's KV-cache (issue #472): one batched, KV-only head pass over all S rows (the default), or the #469 reference loop that runs the full single-token hea... | `MtpAbsorbDispatch.cs` |
 | `DOTLLM_MTP_HNORM` | Env var selecting the MTP hnorm convention: stream (default) or joint. | `Qwen4ExpTransformerModel.Mtp.cs` |
+| `DOTLLM_N2_ATTN_LAYERS` | Diagnostic (#2498 attention bisection): DOTLLM_N2_ATTN_LAYERS limits the attention swap to a comma list of layer selectors - all, a number, a range a-b, global, local, nf5 (5-bit k/v layers) - and !sel removes a selection (e.g.... | `Inkling2TransformerModel.Neutrino2.cs` |
+| `DOTLLM_N2_ATTN_SITES` | Diagnostic (#2498 gate arms): DOTLLM_N2_ATTN_SITES limits the swap to a comma list of q,k,v,og,rel,o. | `Inkling2TransformerModel.Neutrino2.cs` |
+| `DOTLLM_N2_EORA` | Diagnostic (#2498 gate arms): DOTLLM_N2_EORA = unrotated (default), rotated or off. | `Neutrino2Inkling2.cs` |
+| `DOTLLM_N2_EXPERT_SCALE` | Global multiplier on every decoded expert weight (1 by default; DOTLLM_N2_EXPERT_SCALE, 0 = experts off, #2498). | `Neutrino2Inkling2.cs` |
+| `DOTLLM_N2_HASH_BIN` | Diagnostic (#2498 sweep): DOTLLM_N2_HASH_BIN replaces the committed table with another 65,536 x u16 code table. | `Neutrino2TrellisHash.cs` |
+| `DOTLLM_N2_SIDE_SRC` | The runtime reads the server side tensors: bf16/f32 natives are bit-identical to the Mac copies, but the router and the loop message gates are q8_g64 there (~2.5% relative error vs the Mac originals). Default = server (what the... | `Inkling2TransformerModel.Neutrino2.cs` |
 | `DOTLLM_NEMOTRON_MOE_GROUPED` | DOTLLM_NEMOTRON_MOE_GROUPED=0 forces the per-token MoE body for every batch size (the reference arm for #1039). Settable from tests. | `NemotronHTransformerModel.cs` |
 | `DOTLLM_Q4E_DIAG_NOISE` | 512-expert softmax MoE: router softmax over ALL experts -> top-k -> renormalise; routed experts + shared expert x sigmoid(gate). Diagnostic (#873): relative noise amplitude injected into every MoE-layer input before routing (de... | `Qwen4ExpTransformerModel.cs` |
 | `DOTLLM_R4_DECODE_KQUANT` | Minimum row byte stride for R4 interleaving to be beneficial. Below this, 4 rows span &lt; 4KB (1 page) and the hardware prefetcher handles the original stride efficiently. Above this, R4 contiguity avoids cross-page TLB misses... | `TransformerModel.cs` |
@@ -1293,8 +1313,12 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_MTP_HEADROOM_CANARY` | Test hook / switch for the second-device canary (see VulkanHeadroomCanary). Env DOTLLM_MTP_HEADROOM_CANARY=0 turns it off, leaving only the arithmetic estimate. | `VulkanQwen4ExpTransformerModel.Mtp.cs` |
 | `DOTLLM_MTP_HEADROOM_EXTRA_MIB` | DOTLLM_MTP_HEADROOM_EXTRA_MIB is a diagnostic: it asks the probe for that much more, which makes "the head does not fit" reproducible on demand (a competing process only takes memory from this one when it arrives AFTER the load... | `VulkanQwen4ExpTransformerModel.Mtp.cs` |
 | `DOTLLM_MTP_HEAD_REQUANT` | Env DOTLLM_MTP_HEAD_REQUANT: 0 = keep the head's native routed-bank quantisation, 1 (default) = re-quantise a Q8_0 head's routed banks (Q4_K gate/up, Q5_1 down), 2 = only when the native head does not fit the device. Measured o... | `VulkanQwen4ExpTransformerModel.Mtp.cs` |
+| `DOTLLM_NEMOCHONK_VK_DECODE_SPLIT_LAYERS` | Layers recorded before the decode forward's first fence-free submit (#2517); 0 disables. DOTLLM_NEMOCHONK_VK_DECODE_SPLIT_LAYERS, default 1. DOTLLM_NEMOCHONK_VK_DECODE_SPLIT_LAYERS: layers the nemochonk Vulkan host records befo... | `VulkanNemoChonkTransformerModel.cs` |
 | `DOTLLM_NEMOCHONK_VK_DENSE_GEMM_MIN_T` | DOTLLM_NEMOCHONK_VK_DENSE_GEMM_MIN_T: tokens from which the nemochonk Vulkan host runs its dense Q8_0 projections through the coopmat GEMM instead of the multi-column GEMV at prefill (default 16; 0 disables it). | `VulkanNemoChonkTransformerModel.DenseGemm.cs` |
 | `DOTLLM_NEMOCHONK_VK_GROUPED_MIN_ROWS` | DOTLLM_NEMOCHONK_VK_GROUPED_MIN_ROWS: routed rows (tokens x experts used) from which a nemochonk Vulkan MoE chunk takes the grouped MXFP4 expert GEMM (default 64; 0 disables it, keeping the per-row GEMVs). | `VulkanNemoChonkTransformerModel.Grouped.cs` |
+| `DOTLLM_NEMOCHONK_VK_INDEXER_LEGACY` | DOTLLM_NEMOCHONK_VK_INDEXER_LEGACY=1: always use the 5-pass recompute indexer kernel (A/B and bisecting, #2519); off by default. | `VulkanNemoChonkTransformerModel.cs` |
+| `DOTLLM_NEMOCHONK_VK_MX_DEC` | The one-lane-per-block MXFP4 routed-expert GEMVs of the F16 arm (#2517); DOTLLM_NEMOCHONK_VK_MX_DEC=0 restores the olala bodies (A/B and mutant controls). DOTLLM_NEMOCHONK_VK_MX_DEC: 0 sends the nemochonk Vulkan routed-expert M... | `VulkanNemoChonkTransformerModel.cs` |
+| `DOTLLM_NEMOCHONK_VK_STAGE_PROFILE` | Opt-in decode stage profile (#2517, DOTLLM_NEMOCHONK_VK_STAGE_PROFILE=1, single-token chunks only): GPU timestamps between stages inside the one decode command buffer (no extra submit or fence), reported at process exit. Off =... | `VulkanNemoChonkTransformerModel.cs` |
 | `DOTLLM_NEMOTRON_VERIFY_COPY` | Read-only verify (#1237, default when the register scan serves the model): the verify scan reads the live state and never writes it; the accepted rows are replayed into it afterwards. No copy of the state exists. DOTLLM_NEMOTRO... | `VulkanNemotronHTransformerModel.DFlash.cs` |
 | `DOTLLM_TIER_DEBUG` | (not described in source) | `VulkanExpertTier.cs` |
 | `DOTLLM_VISION_ACT` | DOTLLM_VISION_ACT=f16\|bf16\|f32: ViT activation storage format (default f16 since #2075; bf16 = the previous default; f32 = measurement arm). | `VulkanInkling2VisionEncoder.cs`, `VulkanMuseGlimmerVisionEncoder.cs`, `VulkanQwenVlVisionEncoder.cs` |

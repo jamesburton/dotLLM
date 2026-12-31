@@ -270,10 +270,58 @@ public sealed class MtpCostModel
 }
 
 /// <summary>
+/// Decides, after each head draft step, whether a round keeps drafting (#2239 M2). Implemented by <see cref="MtpRoundController"/>.
+/// </summary>
+public interface IMtpDraftContinuation
+{
+    /// <summary>
+    /// Called after draft <paramref name="draftIndex"/> (0-based) was made with softmax probability <paramref name="topProb"/> of its token, while a longer
+    /// round (up to <paramref name="maxK"/> drafts) is still allowed. Returns true to draft one more token.
+    /// </summary>
+    bool ContinueDrafting(int draftIndex, float topProb, int maxK);
+}
+
+/// <summary>
+/// The confidence stop rule for pinned-greedy (temperature 0, #2479) requests: the same inequality as <see cref="MtpRoundController.ShouldExtend"/>, but with NO clock.
+/// The round cost is the fixed model <c>cost(k) = 1 + rowCost * k</c> (one base step plus a constant per drafted row) and the next position's acceptance is taken
+/// to be the draft just made (<c>pTop</c>, persistence). Everything is a function of the draft confidences of the round, so the same model, prompt and
+/// arguments give the same truncations in every run and every process (the measured controller's cost model moves with the machine and cannot offer that).
+/// Stateless across rounds (the chain restarts at draft 0), so one instance per request is safe to reuse.
+/// </summary>
+public sealed class MtpFixedDraftRule : IMtpDraftContinuation
+{
+    /// <summary>Relative cost of one more drafted row (head step plus a verify row) against a base round: a default, not a fit to one machine (override <c>DOTLLM_MTP_CONF_GATE_ROWCOST</c>).</summary>
+    public const double DefaultRowCost = 0.3;
+
+    private readonly double _rowCost;
+    private double _chain = 1, _expected = 1;
+
+    /// <summary>Creates the rule with <paramref name="rowCost"/> (the default when null or not a positive finite number).</summary>
+    public MtpFixedDraftRule(double? rowCost = null)
+        => _rowCost = rowCost is { } c && double.IsFinite(c) && c > 0 ? c : DefaultRowCost;
+
+    /// <summary>The rule configured from <c>DOTLLM_MTP_CONF_GATE_ROWCOST</c> (a positive number; anything else is the default).</summary>
+    public static MtpFixedDraftRule FromEnvironment()
+        => new(double.TryParse(Environment.GetEnvironmentVariable("DOTLLM_MTP_CONF_GATE_ROWCOST"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double v) ? v : null);
+
+    /// <inheritdoc/>
+    public bool ContinueDrafting(int draftIndex, float topProb, int maxK)
+    {
+        if (draftIndex == 0) { _chain = 1; _expected = 1; }
+        if (!float.IsFinite(topProb)) return true;
+        _chain *= Math.Clamp(topProb, 0f, 1f);
+        _expected += _chain;
+        int drafted = draftIndex + 1;
+        if (drafted + 1 > Math.Min(maxK, MtpCostModel.MaxK)) return true;
+        return MtpRoundController.ShouldExtend(_expected, _chain, Math.Clamp(topProb, 0f, 1f), 1 + _rowCost * drafted, 1 + _rowCost * (drafted + 1));
+    }
+}
+
+/// <summary>
 /// Per-request MTP round policy on top of an <see cref="MtpCostModel"/>: warms up at the configured K, then follows the model's best K, re-measures
 /// a neighbouring K now and then so the model cannot go stale, and says when the request should drop to plain decode because MTP is measurably slower.
 /// </summary>
-public sealed class MtpRoundController
+public sealed class MtpRoundController : IMtpDraftContinuation
 {
     /// <summary>Rounds at the configured K before the model is trusted (the first round also pays for clock ramp / cold pages).</summary>
     public const int WarmupRounds = 3;
@@ -452,6 +500,31 @@ public sealed class MtpRoundController
             _probeInterval = Math.Min(_probeInterval * 2, ProbeIntervalMax);
             if (MtpAdaptiveGate.TraceEnabled) Console.Error.WriteLine($"[mtp] probe lost ({probe:F1} vs {reference:F1} ms/token); next in {_probeInterval} rounds");
         }
+    }
+
+    private double _gateChain = 1, _gateExpected = 1;
+
+    /// <summary>
+    /// The confidence stop rule (#2239 M2), parameter-free: with <c>E(K')</c> the expected tokens of the round as drafted so far (<c>1 + sum_m prod_{j&lt;=m} p_j</c>)
+    /// and <c>X</c> the extension's extra expected tokens (the chain probability times the model's acceptance of the next position), draft one more only when
+    /// <c>(E + X) / cost(K'+1) &gt; E / cost(K')</c>. Unmeasured costs, a non-finite confidence, or a K beyond the model's range never stop a round.
+    /// </summary>
+    public bool ContinueDrafting(int draftIndex, float topProb, int maxK)
+    {
+        if (draftIndex == 0) { _gateChain = 1; _gateExpected = 1; }
+        if (!float.IsFinite(topProb)) return true;   // unknown confidence: ungated
+        _gateChain *= Math.Clamp(topProb, 0f, 1f);
+        _gateExpected += _gateChain;
+        int drafted = draftIndex + 1;
+        if (drafted + 1 > Math.Min(maxK, MtpCostModel.MaxK)) return true;
+        return ShouldExtend(_gateExpected, _gateChain, _model.Acceptance(drafted + 1), _model.PredictRoundMs(drafted), _model.PredictRoundMs(drafted + 1));
+    }
+
+    /// <summary>The stop rule's inequality on plain numbers: <c>(E + chain * nextAcceptance) / costNext &gt; E / costCurrent</c>; true when either cost is unknown (&lt;= 0).</summary>
+    public static bool ShouldExtend(double expectedTokens, double chain, double nextAcceptance, double costCurrent, double costNext)
+    {
+        if (costCurrent <= 0 || costNext <= 0) return true;
+        return (expectedTokens + chain * nextAcceptance) / costNext > expectedTokens / costCurrent;
     }
 
     /// <summary>True while zero-draft calibration rounds remain.</summary>

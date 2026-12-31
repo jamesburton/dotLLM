@@ -276,6 +276,10 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         var offload = MoeOffloadOptions.WithEnvironmentFallback(new MoeOffloadOptions { ContextTokens = 4096, Log = output.WriteLine });
         using var cuda = CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(gguf, cfg, CudaQwen4ExpPrecisionSetting.FromEnvironment(), 0, ptx, offload);
         output.WriteLine($"placement: {cuda.MoeOffloadSummary ?? "all experts resident"}; split mode {MoeSplitCostModel.ModeByDefault}");
+        // #2270: DOTLLM_TEST_GREEDY_REQUEST=1 marks the forwards as a greedy deterministic request (what TextGenerator does at temperature 0), DOTLLM_TEST_GREEDY_REQUEST=0 as a sampled one.
+        string? greedyReq = Environment.GetEnvironmentVariable("DOTLLM_TEST_GREEDY_REQUEST");
+        if (greedyReq is not null) cuda.SetRequestDeterminism(greedyReq == "1");
+        bool greedyDet = cuda.GreedyDeterministicRequest;
         const int T = 2048;
         var ids = Enumerable.Range(0, T).Select(i => (1000 + 37 * i + (i * i) % 911) % (cfg.VocabSize - 1)).ToArray();
         var pos = Enumerable.Range(0, T).ToArray();
@@ -288,7 +292,7 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
             // the UD-Q4_K_M file has 3-4 layouts, and a layout with few CPU layers (8 IQ4_XS layers at DOTLLM_N_CPU_MOE=27) has no slack in one 2048-row forward (a leg with no CPU
             // part or under 32 assignments does not count). Run 0 is the calibration run, so the compared runs start after the calibration has finished; the loop is bounded, and
             // a model that never calibrates fails here, with the counts, instead of as 248319 differing logits.
-            if (run == 1)
+            if (run == 1 && !greedyDet)   // a greedy deterministic request plans with constants: no calibration to wait for
             {
                 int extra = 0;
                 output.WriteLine($"calibration after run 0: {cuda.MoeSplitCalibrationStatus}");
@@ -319,7 +323,7 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         int diff = 0; for (int i = 0; i < last[1].Length; i++) if (BitConverter.SingleToInt32Bits(last[1][i]) != BitConverter.SingleToInt32Bits(last[2][i])) diff++;
         output.WriteLine($"REPEAT run2 vs run3 last-row logits differing bits: {diff} of {last[1].Length}");
         // Compare this line between two processes: fixed must give the same hash, frozen only if both calibrated to the same split.
-        output.WriteLine($"LOGITS sha256 {Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(last[2].AsSpan())))} split {MoeSplitCostModel.ModeByDefault} chunk {chunks[2]}");
+        output.WriteLine($"LOGITS sha256 {Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(last[2].AsSpan())))} split {MoeSplitCostModel.ModeByDefault} greedyRequest {greedyDet} chunk {chunks[2]}");
         if (MoeSplitCostModel.ModeByDefault != MoeSplitMode.Adaptive) Assert.Equal(0, diff);
     }
 
