@@ -1206,6 +1206,9 @@ void Exec(string line, StringBuilder o)
             }
             break;
         }
+        case "snapab":   // snapab <promptIdx|all> <tokens> <k> <reps> [arms] : BENCH ONLY, #2291 replay vs legacy snapshots
+            SnapAb.Run(model, tok, prompts, a, o);
+            break;
         default: o.AppendLine("unknown command " + line); break;
     }
 }
