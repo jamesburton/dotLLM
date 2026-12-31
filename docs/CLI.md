@@ -53,6 +53,7 @@ Every `<model>` argument of `run`, `chat`, `serve`, `bench`, `perplexity` and `e
 | a bare stem or filename | a local model, only when exactly one local model has that name (ambiguity is an error listing the candidates) |
 | `llama3.2:3b` | a model in your ollama store, loaded in place (`OLLAMA_MODELS`, else `~/.ollama/models`) |
 | a profile name | the profile's base model (`dotllm model create`) |
+| `FermionResearch/Neutrino-2`, a folder holding `neutrino-2-mac.weights` + `neutrino-2-server.weights`, or either `.weights` file | that **Neutrino-2** model (below). Looked up in the dotLLM store and the HF hub cache only; never downloaded |
 
 **Variants (#2105).** `--variant <tag>` on `model pull`, `run` and `serve` (and a profile's `variant` field, and the tray's pull dialog) swaps the
 stock file for a curated alternative build of the same base model, for example an abliterated Bonsai 2.5. `<model>` then names the **base**
@@ -82,6 +83,18 @@ Where models live: the dotLLM store `~/.dotllm/models/` (`DOTLLM_MODELS_DIR` rel
 (`HF_HUB_CACHE`, `HF_HOME`, else `~/.cache/huggingface/hub`; read in place, never re-downloaded) and the ollama store.
 `dotllm list --paths` shows where each file is. A Hugging Face safetensors directory is also accepted by `run`/`chat`, on the CPU only
 (an explicit GPU request for one is an error).
+
+**Neutrino-2 (#2511).** Fermion Research's 4.8 GB `FermionResearch/Neutrino-2` runs from its two `.weights` containers with **no GGUF**: `dotllm run|chat|serve
+FermionResearch/Neutrino-2 --device cpu|vulkan`. The containers are detected by their magic bytes (`FV51MAC1` / `FERMV510`), whatever they are named, and read
+in place (the Vulkan load takes the direct disk-to-device route of `DirectWeightStore`). The model geometry is the Hugging Face config the Mac container
+embeds; the tokenizer (`tokenizer.json`) and the Jinja chat template (`chat_template.jinja`) are the files Fermion ships beside the containers. A missing
+tokenizer or template is refused by name; dotLLM never borrows another model's. If you only have the containers, put those two files in a folder and set
+`DOTLLM_NEUTRINO2_COMPANION_DIR` to it (it fills only what the model folder lacks). Download the release yourself (`hf download FermionResearch/Neutrino-2`,
+Fermion Community License 1.1): the id is never auto-pulled, and `--auto-pull` does not apply. `--device cuda` is refused (CUDA host: #2510), never run on the CPU;
+`--device auto` skips CUDA. `--lora` / `POST /v1/lora/load` adapters (LoRA and DoRA, every site) work on both devices. GGUF-only flags (`--tensor-overlay`,
+`--mtp-head`, `--dflash`, `--dspark`, `--image`) are refused with a message. The chat template ends a prompt without a generation prefix unless
+`reasoning_effort` is `none` (or `enable_thinking` false): the model then writes its own message header, and the engine stops only on `<|content_model_end_sampling|>`,
+so a plain reply can run on past `<|end_message|>` (the Fermion runtime stops there; not yet mirrored). Companion directory and the container formats: [NEUTRINO2_FORMAT.md](NEUTRINO2_FORMAT.md).
 
 ## Device selection
 
@@ -952,6 +965,7 @@ Some variables are read at process start, others per model load - set them befor
 | Variable | Default | Effect |
 |---|---|---|
 | `DOTLLM_MODELS_DIR` | `~/.dotllm/models` | Directory of the dotLLM model store (`model pull` target, `list` source). |
+| `DOTLLM_NEUTRINO2_COMPANION_DIR` | unset | Folder with Neutrino-2's `tokenizer.json` and `chat_template.jinja` (optionally `config.json`), used for any of them the model folder lacks (#2511). |
 | `DOTLLM_PROFILES_DIR` | `~/.dotllm/profiles` | Where `model create` stores profiles. |
 | `HF_ENDPOINT` | `https://huggingface.co` | Hub base URL the downloader resolves files against (huggingface_hub's own variable; mirrors, and tests pointing at a dead port). |
 | `DOTLLM_VARIANTS_FILE` | `~/.dotllm/variants.json` | Override/extension of the embedded model variants index (`--variant`): an entry with the same base, quant, variant and source replaces the built-in one, others are added. A malformed file is an error. |

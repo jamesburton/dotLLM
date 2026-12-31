@@ -223,7 +223,8 @@ public static class Neutrino2Resolver
 
     private static IEnumerable<string> CandidateDirs(string org, string repo, string? modelsDir, string? hubCache)
     {
-        modelsDir ??= Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "models");
+        modelsDir ??= Environment.GetEnvironmentVariable("DOTLLM_MODELS_DIR") is { Length: > 0 } m ? m
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "models");
         yield return Path.Combine(modelsDir, org, repo);
         string root = hubCache ?? DotLLMHubRoot();
         string snaps = Path.Combine(root, $"models--{org}--{repo}", "snapshots");

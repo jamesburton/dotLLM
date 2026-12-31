@@ -477,6 +477,16 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
   the external-linear refactor passed the padded GGUF `Out` (201,024) as the head's row count.
   `Inkling2RealModelTests.Nvfp4_MatchesLlamaCppCpu_KlAndGreedy` passes again (KL 0.0041, top-1 97.6%).
 
+## CLI and server load path (#2511)
+
+`Neutrino2Resolver.TryResolve` (`Neutrino2Distribution.cs`) turns a directory, a container file or `FermionResearch/Neutrino-2` into a `Neutrino2Distribution`;
+`Neutrino2ConfigExtractor` builds the Inkling 2 `ModelConfig` from the Mac header's `config.text_config` (checked field by field against the Inkling-2-Mini GGUF
+metadata in `RealWeights_ConfigAndTokenizerMatchTheGgufSkeleton_WithoutOpeningIt`; only `max_position_embeddings` differs: 131072 declared by Neutrino-2, 1048576 in the GGUF).
+`Inkling2TransformerModel.LoadNeutrino2` and `VulkanInkling2TransformerModel.BuildNeutrino2FromContainers` build the hosts without a GGUF (shape-only placeholders,
+then `Neutrino2Groups.All`); the model owns the containers. `DeviceModelLoader.LoadNeutrino2` is the single device dispatch behind `run`, `chat` and `serve`.
+The tokenizer is the release's `tokenizer.json` (ids equal the GGUF tokenizer's on digit runs, CJK, emoji and whitespace); BOS is none, EOS `eos_token_id` 200006.
+The chat template is Fermion's own (9,552 B, not the GGUF's 6,868 B).
+
 ## Vulkan decoders (#2509)
 
 `VulkanInkling2TransformerModel.BuildNeutrino2(device, gguf, config, spvDir, options, mac, srv, groups)` runs the full model (`Neutrino2Groups.All`) on Vulkan; the
