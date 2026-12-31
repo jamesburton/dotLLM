@@ -110,7 +110,9 @@ internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
         float[]? bx = rank > 0 ? ArrayPool<float>.Shared.Rent(n * rank) : null;
         try
         {
+            long pt = Neutrino2Prof.T();
             _rot.Rotate(x, xr, n);
+            pt = Neutrino2Prof.E(Neutrino2Prof.NfRotate, pt, n);
             if (bx is not null)
             {
                 var bh = new ReadOnlySpan<Half>((void*)_eB, rank * k);
@@ -122,6 +124,7 @@ internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
                         else for (int i = 0; i < k; i++) s += (float)brow[i] * x[t * k + i];
                         bx[t * rank + r] = s;
                     }
+                pt = Neutrino2Prof.E(Neutrino2Prof.NfEora, pt, n);
             }
             nint yp = (nint)y;
             Parallel.For(0, (m + 31) / 32, () => new float[k], (chunk, _, row) =>
@@ -142,6 +145,7 @@ internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
                 }
                 return row;
             }, _ => { });
+            Neutrino2Prof.E(Neutrino2Prof.NfGemm, pt, n);
         }
         finally
         {
@@ -253,7 +257,9 @@ internal sealed unsafe class Neutrino2Experts
         float[] xr = ArrayPool<float>.Shared.Rent(n * cols);
         try
         {
+            long pt = Neutrino2Prof.T();
             rot.Rotate(x, xr, n);
+            pt = Neutrino2Prof.E(Neutrino2Prof.ExpRotate, pt, n);
             nint yp = (nint)y; float gscale = _cbNorm * Scale;
             sbyte[] lut = _lut;
             if (gscale == 0f) { new Span<float>(y, n * rows).Clear(); return; }   // matched "experts off" ablation arm (#2498)
@@ -272,6 +278,7 @@ internal sealed unsafe class Neutrino2Experts
                 }
                 return w;
             }, _ => { });
+            Neutrino2Prof.E(rows == _hidden && cols == _ff ? Neutrino2Prof.ExpDown : Neutrino2Prof.ExpGateUp, pt, n);
         }
         finally { ArrayPool<float>.Shared.Return(xr); }
     }
@@ -314,6 +321,7 @@ internal sealed unsafe class Neutrino2Q8Linear : IExternalLinear
     {
         int k = In, m = Out, g = _group;
         nint xp = (nint)x, yp = (nint)y;
+        long pt = Neutrino2Prof.T();
         Parallel.For(0, (m + 15) / 16, () => new float[k], (chunk, _, row) =>
         {
             var q = new ReadOnlySpan<byte>((void*)_q, m * k);
@@ -326,6 +334,7 @@ internal sealed unsafe class Neutrino2Q8Linear : IExternalLinear
             }
             return row;
         }, _ => { });
+        Neutrino2Prof.E(Neutrino2Prof.Q8Gemm, pt, n);
     }
 }
 
@@ -466,7 +475,9 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
         float[] xr = ArrayPool<float>.Shared.Rent(n * c);
         try
         {
+            long pt = Neutrino2Prof.T();
             _hRot.Rotate(x, xr, n);
+            pt = Neutrino2Prof.E(Neutrino2Prof.HeadRotate, pt, n);
             nint yp = (nint)y, xp = (nint)x;   // t0 rows dot the unrotated input in place
             Parallel.For(0, (nv + 255) / 256, () => new float[c], (chunk, _, w) =>
             {
@@ -501,6 +512,7 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
                 }
                 return w;
             }, _ => { });
+            Neutrino2Prof.E(Neutrino2Prof.HeadGemm, pt, n);
         }
         finally { ArrayPool<float>.Shared.Return(xr); }
     }
