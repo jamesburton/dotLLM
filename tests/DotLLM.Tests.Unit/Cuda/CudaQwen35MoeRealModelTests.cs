@@ -82,6 +82,67 @@ public sealed unsafe class CudaQwen35MoeRealModelTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// #2292, a second MoE model for the expert-MMQ default: Holo4-35B-A3B (Q4_K / Q6_K mix) has no llama.cpp oracle on the CUDA box, so the perturbation of the int8 expert
+    /// MMQ is measured PAIRED, in one process on one model: the same wikitext windows through the same weights with <c>DisableMoeMmq</c> off and on, split pinned to the constants
+    /// model so the two runs differ only in the expert GEMM. Reports mean KL(widen || mmq), max, top-1 agreement; asserts a repeat of the widen arm is bit-identical (the control
+    /// can disagree: it would if the split moved) and that the MMQ arm stays within 0.0389 of the widen arm, the same size of budget the Qwen4 oracle gate gives.
+    /// </summary>
+    [SkippableFact]
+    public void Cuda_ExpertMmq_PairedKl_VsWiden()
+    {
+        SkipUnlessReady("", out string ptx);
+        var priorMode = MoeSplitCostModel.ModeByDefault;
+        bool priorMmq = CudaKernels.DisableMoeMmq;
+        MoeSplitCostModel.ModeByDefault = MoeSplitMode.Fixed;
+        try
+        {
+            using var gguf = GgufFile.Open(FindGguf()!);
+            string corpus = Environment.GetEnvironmentVariable("DOTLLM_WIKITEXT_LF")
+                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "test-cache", "corpora", "wikitext-2-raw", "wiki.test.lf.raw");
+            Skip.IfNot(File.Exists(corpus), $"wikitext LF corpus not found at {corpus} (DOTLLM_WIKITEXT_LF)");
+            const int W = 256, Windows = 6;
+            var tokenizer = GgufTokenizerFactory.Load(gguf.Metadata);
+            string text = File.ReadAllText(corpus);
+            int[] all = tokenizer.Encode(text[..Math.Min(text.Length, W * Windows * 8 + 4096)]);
+            Assert.True(all.Length >= W * Windows, $"corpus too short: {all.Length} ids");
+            using var cuda = Load(gguf, ptx, -1, W, out var cfg);
+            int V = cfg.VocabSize;
+            float[] Run(int w, bool disableMmq)
+            {
+                CudaKernels.DisableMoeMmq = disableMmq;
+                var ids = all[(w * W)..((w + 1) * W)];
+                var kv = cuda.CreateKvCache(W);
+                using var t = cuda.Forward(ids, Enumerable.Range(0, W).ToArray(), -1, kv);
+                var a = new float[(long)W * V];
+                new ReadOnlySpan<float>((void*)t.DataPointer, a.Length).CopyTo(a);
+                return a;
+            }
+            double klSum = 0, klMax = 0; long n = 0, top1 = 0; int repeatDiff = 0;
+            for (int w = 0; w < Windows; w++)
+            {
+                var widen = Run(w, true);
+                var mmq = Run(w, false);
+                if (w == 0) { var again = Run(w, true); for (int i = 0; i < widen.Length; i++) if (BitConverter.SingleToInt32Bits(widen[i]) != BitConverter.SingleToInt32Bits(again[i])) repeatDiff++; }
+                for (int r = 16; r < W; r++)   // skip the first 16 positions (little context)
+                {
+                    var p = widen.AsSpan(r * V, V); var q = mmq.AsSpan(r * V, V);
+                    double mp = double.MinValue, mq = double.MinValue; int ap = 0, aq = 0;
+                    for (int i = 0; i < V; i++) { if (p[i] > mp) { mp = p[i]; ap = i; } if (q[i] > mq) { mq = q[i]; aq = i; } }
+                    double zp = 0, zq = 0;
+                    for (int i = 0; i < V; i++) { zp += Math.Exp(p[i] - mp); zq += Math.Exp(q[i] - mq); }
+                    double lzp = Math.Log(zp) + mp, lzq = Math.Log(zq) + mq, kl = 0;
+                    for (int i = 0; i < V; i++) { double lp = p[i] - lzp; if (lp > -30) kl += Math.Exp(lp) * (lp - (q[i] - lzq)); }
+                    klSum += kl; klMax = Math.Max(klMax, kl); n++; if (ap == aq) top1++;
+                }
+            }
+            output.WriteLine($"PAIRED KL widen||mmq over {n} positions: mean {klSum / n:E4} max {klMax:E3} top-1 agree {(double)top1 / n:P2}; widen repeat differing logits {repeatDiff}");
+            Assert.Equal(0, repeatDiff);
+            Assert.True(klSum / n < 0.0389, $"mean paired KL {klSum / n:E3} above 0.0389");
+        }
+        finally { MoeSplitCostModel.ModeByDefault = priorMode; CudaKernels.DisableMoeMmq = priorMmq; }
+    }
+
+    /// <summary>
     /// The plan's estimate of the device weights against what the upload really took (cuMemGetInfo before and after), then a 512-token prefill and decode steps against the
     /// plan's reserve. The estimate must not UNDER-count (auto would keep too much resident and the upload would overflow or spill).
     /// </summary>
