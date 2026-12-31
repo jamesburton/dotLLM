@@ -302,6 +302,7 @@ public sealed class Neutrino2LoadPathTests : IDisposable
         using (res.Model)
         {
             Assert.Equal("cpu", res.ResolvedDevice);
+            Assert.True(res.Model.SupportsRuntimeLora, "LoRA/DoRA adapters must load on the GGUF-free path");
             int[] got = Greedy(res.Model, prompt, NewTokens);
             _out.WriteLine($"harness {string.Join(',', want)}  cli-path {string.Join(',', got)}  text: {tok.Decode(got)}");
             Assert.Equal(want, got);
@@ -326,6 +327,7 @@ public sealed class Neutrino2LoadPathTests : IDisposable
         using (res.Model)
         {
             Assert.True(res.IsVulkan);
+            Assert.True(res.Model.SupportsRuntimeLora, "LoRA/DoRA adapters must load on the GGUF-free path");
             int[] got = Greedy(res.Model, prompt, NewTokens);
             _out.WriteLine($"harness {string.Join(',', want)}  cli-path {string.Join(',', got)}  text: {tok.Decode(got)}");
             Assert.Equal(want, got);

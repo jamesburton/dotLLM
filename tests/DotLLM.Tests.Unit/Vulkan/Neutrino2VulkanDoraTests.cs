@@ -96,10 +96,11 @@ public sealed unsafe class Neutrino2VulkanDoraTests
     [InlineData("n2", "experts")]
     [InlineData("gguf", "combined")]
     [InlineData("n2", "combined")]
+    [InlineData("n2-nogguf", "combined")]   // #2511: the CLI / server load (containers only, no GGUF skeleton) applies layer-site DoRA to the same effect as the CPU reference
     public void RealWeights_PinnedRouting_MatchTheCpu_AndMutantsAreCaught(string arm, string kinds)
     {
         Neutrino2VulkanTests.RequireRunnable();
-        var groups = arm == "n2" ? Neutrino2Groups.All : Neutrino2Groups.None;
+        var groups = arm.StartsWith("n2", StringComparison.Ordinal) ? Neutrino2Groups.All : Neutrino2Groups.None;
         int[] ids = Ids(), pos = Enumerable.Range(0, ids.Length).ToArray();
         float[] cpuBase, cpuDora; int V;
         using var cpuLoaded = Neutrino2Oracle.Load(groups);
@@ -117,7 +118,7 @@ public sealed unsafe class Neutrino2VulkanDoraTests
         cpuLoaded.Model.ForcedRoute = null;
         Assert.Equal(sel.Count, cpuCall);
 
-        using var vk = Neutrino2VulkanTests.LoadVk(groups, f32Act: true);
+        using var vk = Neutrino2VulkanTests.LoadVk(groups, f32Act: true, noGguf: arm == "n2-nogguf");
         float[] Run(DotLLM.Core.Lora.ILoraAdapter? a)
         {
             vk.Model.ResetSequenceState();
