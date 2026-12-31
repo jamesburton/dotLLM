@@ -510,6 +510,85 @@ read (the code before this round), E = recorded before the mixer (now the defaul
   it names where to look (does `hc_read` cost this in a quiet session at 16K?), it does not rank levers.
 - Not done in this round: the 16K llama.cpp pair, and any indexer / MQA kernel work at depth.
 
+#### 2.12.5 Split router with F32 logits: bit-identical, default on (#2517 round 4)
+
+Source: issue #2517, 2026-12-31 (evening), after James's sign-off on #2517 to store the router logits as F32 between the two dispatches. Same model and GPU as 2.12.3;
+ResourceLock `gpu` held; other sessions were still running on the box, so only the same-session A/B below counts. No llama.cpp arm.
+
+What changed against 2.12.4: the scan half of the split is now its own kernel (`nemochonk_route_logits`: one 64-lane workgroup per four expert rows, 128 workgroups for
+the 512 experts), written to accumulate each expert's dot product in **the same order as the one-dispatch router** (one subgroup per expert quad, lane-strided vec4 steps,
+four FMAs per step, then `subgroupAdd`), and it stores the logits as F32. The selection dispatch (`nemochonk_moe_route_sel32`) reads them back unrounded. Storage: 4 B per
+expert per row = **2,048 B per decode token** (512 experts), in ONE scratch buffer shared by all 28 MoE layers and overwritten by each (nothing accumulates per token or per
+layer; the buffer is allocated for the chunk, 1 MiB at the 512-row chunk). The F16 form of 2.12.4 used 1,024 B per decode token. The sign-off text says "about 1 KB";
+the F32 figure is 2 KB.
+
+Three forms of the split were measured against the one-dispatch router, each forced onto every chunk (`DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT=all`) for the KL so the oracle's
+prefill rows see it (`NemoChonkVulkanRealModelTests.Kl_SplitRouterArms`, one loaded model, split off scored again at the end):
+
+| router | ctx 512 x 8: mean KL / max / top-1 | ctx 4096: mean KL / max / top-1 | logits vs split off (2 x 128 greedy steps, depth 0 and 4096) |
+|---|---|---|---|
+| one dispatch (split off), first and last run | 1.5239208e-3 / 0.1747 / 98.529 % | 1.0746529e-3 / 0.0861 / 98.095 % | reference (same hash in every run of a depth) |
+| split, **F32 logits, order-matched scan** (`f32`, the new default) | **1.5239208e-3** / 0.1747 / 98.529 % | **1.0746529e-3** / 0.0861 / 98.095 % | **bit-identical** (same FNV-1a hash over every logit bit), ids 128 / 128 |
+| split, F32 logits from the ordinary GEMV (`f32gemv`) | 1.6735971e-3 / 0.1804 / 98.529 % | 1.0573395e-3 / 0.0376 / 97.899 % | not bit-identical, ids 128 / 128 |
+| split, F16 logits from the GEMV (`f16`, 2.12.4) | 1.7494811e-3 / 0.3914 / 98.431 % | 1.1023570e-3 / 0.0857 / 98.095 % | not bit-identical, ids 128 / 128 |
+
+- The F32 order-matched split gives the one-dispatch router's mean KL **to all 17 printed digits** at both contexts (0.0015239208253364394 and 0.0010746529128065415), the
+  same max and top-1, and the same bits in every logit of 128 greedy decode steps in each of 6 runs at depth 0 and 14 runs at depth 4096 (two processes). It is the same function, not a close one.
+- **The KL move of 2.12.4 was not mainly F16 rounding.** The same F32 store filled by the ordinary GEMV, which only sums in another order (an F32 last-bit difference),
+  moves the mean KL almost as far as F16 does at ctx 512 (1.524e-3 -> 1.674e-3; F16 1.749e-3) and moves it the other way at ctx 4096 (1.075e-3 -> 1.057e-3, with top-1
+  down 0.2 points). A last-bit change in a router logit flips near-tied experts in the top-10, and a different expert is a discrete change. So these KL differences are
+  the model's sensitivity to tie-breaks, in either direction, and F32 storage alone would not have restored the one-dispatch numbers: matching the accumulation order
+  does. Both gates (0.0389) pass by 20x in every form.
+
+Speed (`Bench_RouterLevers`, `DOTLLM_NEMOCHONK_ROUTER_AB=1`): one loaded model, tg128 = 128 greedy single-token forwards after the prompt, arms in the order
+O H F F H O per round (O = split off, H = split F16, F = split F32), 30 s idle before every round, every arm warmed first. tok/s:
+
+| depth | round | split off | split, F16 logits | split, F32 logits |
+|---|---|---|---|---|
+| 0 | 1 | 32.64 / 32.27 | 32.90 / 32.53 | 33.48 / 32.90 |
+| 0 | 2 | 32.62 / 32.35 | 32.90 / 32.66 | 33.34 / 33.17 |
+| 0 | 3 | 32.46 / 32.12 | 32.81 / 32.56 | 33.13 / 33.15 |
+| 0 | range (median) | 32.12-32.64 (32.46) | 32.53-32.90 (32.81) | **32.90-33.48 (33.17)** |
+| 4096 | A1 | 27.67 / 27.58 | 27.85 / 27.81 | 28.22 / 28.26 |
+| 4096 | A2 | 27.58 / 22.13 (throttle onset) | 27.69 / 27.07 | 27.98 / 28.02 |
+| 4096 | A3 (disturbed: the round decays 27.5 -> 12.6 in run order) | 27.47 / 12.63 | 27.38 / 17.18 | 24.23 / 20.23 |
+| 4096 | B1 (second process, 30 min later) | 28.09 / 27.74 | 28.21 / 27.67 | 28.32 / 26.63 |
+| 4096 | B2-B4 (throttled, 28 -> 10 tok/s) | 23.51 / 10.56, 19.53 / 8.61, 10.00 / 10.47 | 27.76 / 13.77, 13.52 / 9.19, 9.77 / 10.02 | 23.77 / 19.92, 10.10 / 10.62, 10.10 / 10.25 |
+
+- Depth 0: the F32 split is faster than split off in **every round and in every position-matched pair** (first run of a round against first, second against second):
+  +1.9 % to +3.2 %, median +2.2 %. It is also faster than the F16 split in every pair (+1.0 to +1.8 %): the dedicated scan kernel reads the router as vec4 with 16 loads
+  in flight per lane, where the generic F32-weight GEMV does scalar loads.
+- Depth 4096, before the box throttled (rounds A1, A2 and B1; the second "split off" run of A2 is already the throttle onset and is discarded): split off 27.58-28.09,
+  F32 split 27.98-28.32 in five of six runs (+0.8 to +2.5 % against the split-off runs of the same round) and 26.63 in the sixth (B1, second F run; its neighbours in
+  run order were 28.32 and 27.67, so it reads as a transient, but it is a run where the F32 split was slower and it is reported as such). So at depth 4096 the F32 split
+  was **not** faster in literally every run.
+- Rounds A3 and B2-B4 are discarded for ranking: this is the slow state of 2.12.4 again (the model starts at 28-33 tok/s and falls to ~10 within a minute while other
+  sessions compile; in that state the GPU timestamps themselves stretch, 78-86 ms per token of GPU time against ~30). In the fully throttled round B4 the three arms are
+  equal within noise (10.00 / 10.47, 9.77 / 10.02, 10.10 / 10.25).
+- Throttled state, arms alternated every 8 tokens inside one 1,536-token decode (`Bench_RouterLevers_Interleaved`), F32 split against split off, mean (median):
+  depth 4096 1.017x (1.045x) over the first 384 tokens at 18.5 tok/s and 1.012x (0.986x) over the rest at 10.3 tok/s; depth 16 1.027x (1.032x) at 9.4 tok/s and
+  0.958x (0.981x) at 9.8 tok/s (the F16 split reads 0.955x in that same window, so it is the window, not the logit format). Read: no resolvable difference in the
+  throttled state, between -4 % and +3 % on means.
+- Stage profile in the throttled state, depth 16, one process per arm (`DOTLLM_NEMOCHONK_VK_STAGE_PROFILE=1 bench -p 16 -n 64 -r 2`, GPU ms per token): `moe_route`
+  **22.4 with the one-dispatch router, 3.5 with the split** (28 routers per token); the GPU totals were 85.7 and 78.2. The one-workgroup router is one of the two
+  kernels that stretch most in the slow state (2.12.4), and the split removes it from that list. The two processes ran one after the other on a drifting box, so the
+  totals are indicative only (tg64 medians 10.8 and 10.5 tok/s, both inside the drift).
+- Decision: the split router with F32 logits is now **on by default for decode and chunks of up to 8 rows** (bit-identical output; faster in every round at depth 0 and in five of six pre-throttle runs at depth 4096; no resolvable difference once the box throttles).
+  It is a default change and is flagged as such in the PR.
+  `DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT=0` restores the one-dispatch router; `DOTLLM_NEMOCHONK_VK_ROUTE_LOGITS=f16` / `f32gemv` select the measurement forms. The kernel
+  relies on one 64-lane subgroup per workgroup, so the default only applies on wave64 devices (the 8060S); any other device keeps the one-dispatch router. Prefill
+  chunks above 8 rows keep the one-dispatch router (not measured for speed; bit-identical there too when forced with `=all`).
+- Tests: `NemoChonkVulkanDecodePathTests.SplitRouterF32_*` (tiny file, F16 and F32 activation arms: decode and prefill bit-identical; the GEMV-ordered store and an
+  FMA-order mutant are NOT bit-identical on the F32 arm; dropped-term, reversed-quad and neighbour-logit mutants move the KL by 0.26-0.69) and
+  `NemoChonkVulkanRealModelTests.SplitRouterF32_GreedyIdsAndLogitBits_AreIdenticalToTheOneDispatchRouter` (real model; the F16 form must give another hash).
+- Stage profile at depth 16,400, default path (split on), still in the throttled state (`DOTLLM_NEMOCHONK_VK_STAGE_PROFILE=1 bench -p 16 -n 32 --depth-list 16384 -r 1`,
+  one run, 9.5 tok/s, GPU ms per token, total 123.8): `hc_read` 28.7 (72 dispatches, 23 %), `ssm_qkv` 25.9 (21 %), `lm_head` 12.8, routed experts down 7.1 / up 3.4,
+  `attn_mqa` 6.2 (8), `attn_indexer` 6.1 (8), shared expert 5.8 / 5.3, `moe_route` 4.8 (28; it was 16.5 with the one-dispatch router in the 2.12.4 profile),
+  `ssm_scan` 3.1. Same caveat as 2.12.4: one profile on a throttled box names where to look, it does not rank levers; stage attribution also shifts between
+  neighbouring stages when dispatches overlap (`ssm_qkv` read 9.9 and 22.7 in two depth-16 profiles minutes apart). `hc_read`, 72 one-workgroup dispatches per token, is
+  the largest line again and is the next thing to check in a quiet session. External reference for the depth target (third party, Linux RADV llama.cpp, not measured
+  here): ~27 tok/s decode after a 36k prompt, 575-615 tok/s prefill. No new kernel work was started on these.
+
 ### 2.14 Neutrino-2 (Inkling-2-Mini) on Vulkan vs the NVFP4 GGUF, Strix Halo
 
 Source: issue #2509 (phase 2 of #2494), 2026-12-30. Same session, same process family, ABBA (NVFP4, Neutrino-2, Neutrino-2, NVFP4), each arm loaded fresh, one warm-up
