@@ -224,9 +224,16 @@ public sealed class VulkanHostReadbackTests
         return got;
     }
 
+    private static void DropLogits(Loaded m)
+    {
+        if (m.Model is VulkanInkling2TransformerModel ink) ink.DropLogitsBufferForTest();
+        else ((VulkanOlalaTransformerModel)m.Model).DropLogitsBufferForTest();
+    }
+
     /// <summary>
-    /// Same-session ABBA throughput, before (seam on: the write-combined type) against after, with the per-token readback time from
-    /// <see cref="VulkanDevice.DownloadStats"/>. Report only: <c>DOTLLM_READBACK_AB=1</c>, hold the GPU lock.
+    /// Same-session throughput, before (the seam: the write-combined logits buffer) against after, on ONE loaded model: the logits buffer is re-allocated between
+    /// 128-token decode runs, alternating B A A B ... so session drift lands on both arms. Reports tg128 and the per-token readback time from
+    /// <see cref="VulkanDevice.DownloadStats"/>, and one pp512 per arm. Report only: <c>DOTLLM_READBACK_AB=1</c>, hold the GPU lock.
     /// </summary>
     [SkippableTheory]
     [InlineData("inkling2")]
@@ -236,35 +243,40 @@ public sealed class VulkanHostReadbackTests
     {
         Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_READBACK_AB") == "1", "set DOTLLM_READBACK_AB=1 (report-only bench)");
         SkipUnlessGpu();
-        bool[] order = [true, false, false, true];
-        foreach (bool uncached in order)
+        using var m = LoadReal(which);
+        int[] ids = Prompt(512);
+        double Pp()
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            using var t = m.Model.Forward(ids, Enumerable.Range(0, 512).ToArray(), -1, null, true);
+            return 512 / sw.Elapsed.TotalSeconds;
+        }
+        (double TokS, double DlMs, long Uncached) Tg(bool uncached)
         {
             VulkanDevice.TestForceUncachedReadback = uncached;
             try
             {
-                using var m = LoadReal(which);
-                int[] ids = Prompt(512);
-                double Pp()
-                {
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
-                    using var t = m.Model.Forward(ids, Enumerable.Range(0, 512).ToArray(), -1, null, true);
-                    return 512 / sw.Elapsed.TotalSeconds;
-                }
-                (double TokS, double DlMs) Tg()
-                {
-                    using (m.Model.Forward(ids.AsSpan(0, 64), Enumerable.Range(0, 64).ToArray(), -1, null, true)) { }
-                    m.Dev.ResetDownloadStats();
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
-                    for (int i = 0; i < 128; i++) { using var t = m.Model.Forward([1234 + i], [64 + i], -1, null, true); }
-                    double s = sw.Elapsed.TotalSeconds;
-                    return (128 / s, m.Dev.DownloadStats.Milliseconds / 128);
-                }
-                Pp(); Tg();   // warm-up
-                var pp = new[] { Pp(), Pp(), Pp() }; var tg = new[] { Tg(), Tg(), Tg() };
-                _out.WriteLine($"{which} {(uncached ? "before (uncached)" : "after (cached)  ")}: pp512 {string.Join(" / ", pp.Select(x => x.ToString("F1")))} tok/s, " +
-                               $"tg128 {string.Join(" / ", tg.Select(x => x.TokS.ToString("F2")))} tok/s, readback {string.Join(" / ", tg.Select(x => x.DlMs.ToString("F3")))} ms/token");
+                DropLogits(m);
+                using (m.Model.Forward(ids.AsSpan(0, 64), Enumerable.Range(0, 64).ToArray(), -1, null, true)) { }   // allocates the logits buffer under the seam
             }
             finally { VulkanDevice.TestForceUncachedReadback = false; }
+            m.Dev.ResetDownloadStats();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < 128; i++) { using var t = m.Model.Forward([1234 + i], [64 + i], -1, null, true); }
+            double s = sw.Elapsed.TotalSeconds;
+            var st = m.Dev.DownloadStats;
+            return (128 / s, st.Milliseconds / 128, st.UncachedBytes);
         }
+        Pp(); Tg(false); Tg(true);   // warm-up
+        var before = new List<(double TokS, double DlMs, long Uncached)>(); var after = new List<(double TokS, double DlMs, long Uncached)>();
+        bool[] order = [true, false, false, true, true, false, false, true, true, false, false, true];
+        foreach (bool uncached in order) (uncached ? before : after).Add(Tg(uncached));
+        Assert.All(before, x => Assert.True(x.Uncached > 0));
+        Assert.All(after, x => Assert.Equal(0, x.Uncached));
+        var pp = new[] { Pp(), Pp(), Pp() };
+        static string R(IEnumerable<double> v, string f) => $"{v.Min().ToString(f)}-{v.Max().ToString(f)} (median {v.OrderBy(x => x).ElementAt(v.Count() / 2).ToString(f)})";
+        _out.WriteLine($"{which} before (uncached): tg128 {R(before.Select(x => x.TokS), "F2")} tok/s, readback {R(before.Select(x => x.DlMs), "F3")} ms/token; runs {string.Join(" / ", before.Select(x => x.TokS.ToString("F2")))}");
+        _out.WriteLine($"{which} after  (cached)  : tg128 {R(after.Select(x => x.TokS), "F2")} tok/s, readback {R(after.Select(x => x.DlMs), "F3")} ms/token; runs {string.Join(" / ", after.Select(x => x.TokS.ToString("F2")))}");
+        _out.WriteLine($"{which} pp512 (cached, one logits row per forward): {string.Join(" / ", pp.Select(x => x.ToString("F1")))} tok/s");
     }
 }

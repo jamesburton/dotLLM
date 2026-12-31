@@ -1166,6 +1166,9 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         _pendingW.Clear(); _pendingR.Clear();
     }
 
+    /// <summary>Test / A-B hook (#2523): frees the logits readback buffer so the next forward allocates it again (under the current <see cref="VulkanDevice.TestForceUncachedReadback"/>).</summary>
+    internal void DropLogitsBufferForTest() { _logits?.Dispose(); _logits = null; _logitsBytes = 0; }
+
     /// <summary>
     /// One layer visit (llama.cpp <c>graph::build_layer</c>; CPU: <c>ForwardLayer</c>): <paramref name="cur"/> in, <paramref name="outBuf"/> out. The block stack and
     /// <paramref name="nextSlot"/> follow the CPU's: a layer that starts an attention-residual block pushes the RMS-normalised copy of its input.

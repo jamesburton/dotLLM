@@ -482,6 +482,32 @@ it cannot read the Neutrino-2 container.
 Neutrino-2 is 0.41x / 0.72x of the NVFP4 file at the same code. The kernels are untuned (workgroup-per-row GEMV, no cooperative matrix, no expert-grouped prefill),
 so this is the floor, not the ceiling.
 
+### 2.15 Logits readback from HOST_CACHED memory: Olala, Inkling-2, Neutrino-2 (#2523)
+
+Source: issue #2523, 2026-12-31. `VulkanHostReadbackTests.Bench_ReadbackAb` (`DOTLLM_READBACK_AB=1`): ONE loaded model, the logits buffer re-allocated between 128-token decode
+runs as "before" (`VulkanDevice.TestForceUncachedReadback`: the plain `HOST_VISIBLE | HOST_COHERENT` type the hosts used until now, write-combined on this driver) or "after"
+(`AllocateHostReadback`, `HOST_CACHED`), order B A A B x 3 after a warm-up of both arms, so session drift lands on both. tg128 = 128 single-token forwards after a 64-token prefill,
+fixed ids. The readback column is `VulkanDevice.DownloadStats` (map + copy + unmap per decoded token). Strix Halo 8060S, ResourceLock `gpu` and `cpu` held. No llama.cpp arm: this is an
+A/B of one buffer's memory type.
+
+| model | before tg128 tok/s | after tg128 tok/s | readback ms/token before | after |
+|---|---|---|---|---|
+| Olala v1.0-mini-7A1B q8_0-safe2 (vocab 151,936) | 57.7-58.5 | 67.1-69.3 (**+17-18 %**) | 2.31-2.36 | 0.05-0.06 |
+| Neutrino-2 (vocab 200,058) | 17.6-18.0 | 18.5-18.8 (**+4-5 %**) | 2.32-2.40 | 0.06-0.07 |
+| Inkling-2-Mini NVFP4 GGUF (vocab 200,058), fresh process | 13.4-13.6 | 13.8-14.6 (+3-8 %, median +5.5 %) | 2.37-2.48 | 0.06-0.07 |
+
+- The saving is a constant 2.3-2.4 ms per decoded token (0.6-0.8 MB of logits at ~300 MB/s from write-combined memory against ~12 GB/s cached), so the gain scales with the
+  model's decode rate. The arms never overlap for Olala and Neutrino-2 (6 runs each).
+- Logits are bit-identical across the two memory types (24 greedy steps per model, FNV-1a over every logit bit, `RealModel_Decode_ReadsNoUncachedByte_AndGreedyIdsAreUnchanged`).
+- **Absolute level, read with care.** In this session the 17.5 GB NVFP4 model ran at about half its 2.14 figure and Neutrino-2 at about 0.8x, on both this branch and `origin/dev`: the 2.14 bench
+  (`Bench_Pp512Tg128_AgainstNvfp4Reference`) gave, on this branch, NVFP4 pp512 66.5-74.9 / tg128 23.9-27.0 on its first load and 52.4-55.2 / 12.2-13.8 on its fourth, Neutrino-2 25.8-35.1 / 17.0-18.3;
+  on `origin/dev` (`0aca02402`) right after, NVFP4 84.8-85.9 / 20.7-24.8 then 41.9-44.8 / 12.4-12.7, Neutrino-2 24.3-32.7 / 15.3-16.8 (a CPU build ran in another session during both). A fresh
+  process starts NVFP4 at 27 tok/s and settles at 13-14 within a minute. The A/B above is inside that state (the Inkling-2 row is the settled state), so the ratios stand and the absolute numbers
+  do not replace 2.14. See "Needs re-measure".
+- Also moved to `HOST_CACHED` (not benchmarked here, no model-level A/B): the staging buffer `VulkanDevice.Download` uses for a buffer the host cannot map (every device-local
+  buffer on this box: MTP hidden rows, K/V snapshot reads, vision / embedding outputs, routing captures), the DSpark drafter's token and logits buffers, the Mamba-3 `Proj`
+  buffer (read back every layer of every forward), the Gemma 4 MTP and hidden-state stagings and the query-relevance accumulator.
+
 ## 3. RTX 3060 12 GB, CUDA
 
 ### 3.1 Recursive Flint Q4_1 on an RTX 3060 12 GB (CUDA, MoE offload)
@@ -795,3 +821,6 @@ Gaps and stale rows, each of which a reader could mistake for a current figure:
     full K/V re-create: +12-200 ms, growing with depth and model size, which is 0.65-0.69x tok/s at `-n 16` on LFM2.5-24B-A2B at 8K. Rows to re-check: any tg figure taken
     with no `--depth` after a prompt of 1,024 tokens or more, including the 2.8 "plain decode" row (its prompt length is not
     recorded). Short-prompt chat-style decode rows (2.1, 2.7 tg64 after pp512) are not affected.
+16. **Inkling-2-Mini NVFP4 and Neutrino-2 on Vulkan in a healthy session** (2.14, 2.15): on 2026-12-31 the 17.5 GB NVFP4 model ran at 12-14 tok/s tg128 (30-31 on 12-30) from
+    its second minute in a process, on `origin/dev` as well as on the #2523 branch; Neutrino-2 ran at 17-18 (22). Cause not established (a 16 GB WSL VM and Docker were resident; the 4.8 GB
+    Neutrino-2 and the Olala model did not decay). The #2523 A/B ratios were taken inside that state.

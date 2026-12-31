@@ -640,6 +640,9 @@ public sealed unsafe partial class VulkanOlalaTransformerModel : IModel
         _pendingW.Clear(); _pendingR.Clear();
     }
 
+    /// <summary>Test / A-B hook (#2523): frees the logits readback buffer so the next forward allocates it again (under the current <see cref="VulkanDevice.TestForceUncachedReadback"/>).</summary>
+    internal void DropLogitsBufferForTest() { _logits?.Dispose(); _logits = null; _logitsBytes = 0; }
+
     private void RecordSsm(Layer l, int T)
     {
         Gemv(l.SsmIn!, _res, _zxdt, T); LoraDense(l.Index, OlalaLoraSites.SsmIn, l.SsmIn!, _res, _zxdt, T); Sp("M ssm_in");
