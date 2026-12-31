@@ -44,7 +44,9 @@ internal sealed class ReasoningPlan
         => !Enabled ? null
             : Markup == ReasoningMarkup.Harmony
                 ? new HarmonySplitter()
-                : new ReasoningSplitter(PromptOpened, _format == ReasoningFormat.Deepseek, Markup.OpenTag(), Markup.CloseTag());
+                : Markup == ReasoningMarkup.Inkling2Message
+                    ? new Inkling2Splitter()
+                    : new ReasoningSplitter(PromptOpened, _format == ReasoningFormat.Deepseek, Markup.OpenTag(), Markup.CloseTag());
 
     /// <summary>
     /// Applies the stop-sequence gate: stop strings (other than the template's control tokens) are suspended
@@ -52,7 +54,7 @@ internal sealed class ReasoningPlan
     /// before it has answered. Covers both a block the template opened and one the model opens itself.
     /// </summary>
     public InferenceOptions Gate(InferenceOptions options, IReadOnlyList<string> ungatedStops)
-        => Enabled
+        => WithTokenStopGate(Enabled
             ? options with
             {
                 ReasoningStopGate = new StopGate(
@@ -60,6 +62,15 @@ internal sealed class ReasoningPlan
                     OpenOnlyAtStart: _format != ReasoningFormat.Deepseek),
                 StopSequencesUngated = Markup.FilterStops(ungatedStops),
             }
+            : options);
+
+    /// <summary>
+    /// Inkling 2 / Neutrino-2 (#2526): <c>&lt;|end_message|&gt;</c> closes the thinking message and ends the turn after a text message, so it is a stop
+    /// token only outside thinking. Applies whether or not the output is split (the model thinks either way).
+    /// </summary>
+    private InferenceOptions WithTokenStopGate(InferenceOptions options)
+        => Markup == ReasoningMarkup.Inkling2Message
+            ? options with { TokenStopGate = new TokenStopGate(ReasoningMarkups.Inkling2EndMessage, ReasoningMarkups.Inkling2ThinkingOpen) }
             : options;
 
     /// <summary>
@@ -73,7 +84,7 @@ internal sealed class ReasoningPlan
     public int? ThinkingBudget(int? requested, int serverDefault)
     {
         int budget = requested ?? serverDefault;
-        return Enabled && Markup != ReasoningMarkup.Harmony && budget >= 0 ? budget : null;
+        return Enabled && Markup is not (ReasoningMarkup.Harmony or ReasoningMarkup.Inkling2Message) && budget >= 0 ? budget : null;
     }
 
     /// <summary>
@@ -101,6 +112,11 @@ internal sealed class ReasoningPlan
         if (Markup == ReasoningMarkup.Harmony)
         {
             var h = HarmonySplitter.Split(text);
+            (reasoning, content, state) = (h.Reasoning, h.Content, h.State);
+        }
+        else if (Markup == ReasoningMarkup.Inkling2Message)
+        {
+            var h = Inkling2Splitter.Split(text);
             (reasoning, content, state) = (h.Reasoning, h.Content, h.State);
         }
         else
@@ -313,7 +329,7 @@ internal static class ReasoningSupport
 
         if (constrained || format == ReasoningFormat.None)
             return markup == ReasoningMarkup.Think ? ReasoningPlan.Disabled : new ReasoningPlan(ReasoningFormat.None, false, markup);
-        bool opened = markup != ReasoningMarkup.Harmony
+        bool opened = markup is not (ReasoningMarkup.Harmony or ReasoningMarkup.Inkling2Message)
             && ReasoningFormats.PromptOpensThinking(prompt, markup.OpenTag(), markup.CloseTag());
         return new ReasoningPlan(format, opened, markup);
     }

@@ -638,7 +638,7 @@ public sealed partial class TextGenerator
         {
             stopConditions = new List<IStopCondition>
             {
-                EndOfGenerationTokens.CreateStopCondition(_tokenizer),
+                EndOfGenerationTokens.CreateStopCondition(_tokenizer, options),
                 new MaxTokensStopCondition(maxTokens)
             };
             if (RepeatGuardStopCondition.Create(options.RepeatGuardLimit) is { } repeatGuard)
@@ -1320,7 +1320,7 @@ public sealed partial class TextGenerator
         {
             stopConditions = new List<IStopCondition>
             {
-                EndOfGenerationTokens.CreateStopCondition(_tokenizer),
+                EndOfGenerationTokens.CreateStopCondition(_tokenizer, options),
                 new MaxTokensStopCondition(maxTokens)
             };
             if (RepeatGuardStopCondition.Create(options.RepeatGuardLimit) is { } repeatGuard)
