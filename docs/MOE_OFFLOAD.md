@@ -136,10 +136,13 @@ experts are either all resident or all on the CPU for decode; multi-token calls 
 - **The GPU leg for multi-token calls** (`CudaMoeExpertStream`, #1202). A prefill chunk routes to nearly every expert, and
   the CPU computing all of them was 22 of 25 s at pp512. Like llama.cpp's op offload for large batches, the experts of a
   CPU layer are copied to the GPU and run there, but split with the CPU so that both legs finish together:
-  - experts `[0, split)` are copied into a VRAM ring of 8 slots x 8 experts (120 MiB for Flint) and run in waves by the
-    same bucketed expert body as resident layers (below); experts `[split, E)` run on the CPU leg at the same time. The
-    split minimises `max(link time of the GPU experts with rows, CPU time of the CPU assignments)` with the link rate
-    measured once (2.25 GB/s on the 3060 eGPU) and an EMA of the CPU leg's ms per assignment;
+  - a set of experts (the GPU set) is copied into a VRAM ring of 8 slots x 8 experts (120 MiB for Flint) and run in waves by the
+    same bucketed expert body as resident layers (below); the other experts run on the CPU leg at the same time. The GPU set is
+    chosen by a per-expert mask (#2292): the experts already prefetched stay, then the experts with the most rows are added one by one
+    while `max(link time of the GPU experts with rows, CPU time of the CPU assignments)` strictly improves (every streamed expert costs
+    the same link time but saves CPU time in proportion to its rows; Qwen4-35B-A3B on the RTX 3060: pp2048 about 400 tok/s against about 245
+    for an id prefix). `DOTLLM_CUDA_MOE_SPLIT_ORDER=id` restores the id prefix `[0, split)` (an unknown value warns and uses `rows`). The link rate
+    is measured once (2.25 GB/s on the 3060 eGPU) and the CPU cost per assignment is an EMA (or frozen, #2270);
   - the next CPU layer's first waves are copied ahead of its routing, so the link keeps working through its attention;
   - **no second copy of the weights**: the expert banks' mmap'd pages are page-locked in place (`cuMemHostRegister`,
     read-only) and DMA'd straight from the OS page cache, so the copies are asynchronous with no pinned or staged host
