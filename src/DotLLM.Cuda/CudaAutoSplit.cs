@@ -155,7 +155,8 @@ public static class CudaAutoSplit
     internal static LayerSplitInput BuildInput(ModelConfig config, Measurement m, long freeBytes, long reserveBytes, int ctx, IgpuTier? igpu,
         int prefillChunk = DefaultSplitPrefillChunk, KvCacheConfig? kv = null)
         => new(freeBytes, reserveBytes,
-            DgpuFixedBytes: m.EmbeddingBytes + m.PendingLazyBytes,
+            // #2411: the split host gathers embedding rows on the host (HybridTransformerModel.DeviceEmbeddingTable off), so the table is not charged.
+            DgpuFixedBytes: (HybridTransformerModel.DeviceEmbeddingTable ? m.EmbeddingBytes : 0) + m.PendingLazyBytes,
             LayerWeightBytes: m.LayerBytes,
             KvBytesPerTokenPerLayer: KvBytesPerTokenPerLayer(config, kv),
             KvBytesOfLayers: RingKvBytesOfLayers(config, kv, ctx, prefillChunk),
