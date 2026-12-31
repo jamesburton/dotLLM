@@ -132,11 +132,12 @@ public sealed unsafe partial class Inkling2TransformerModel : IInkling2DSparkHos
     void IInkling2DSparkTarget.EmbedRaw(int token, float* dst)
     {
         if ((uint)token >= (uint)_vocab) throw new ArgumentOutOfRangeException(nameof(token));
-        var embType = _gguf!.TensorsByName[Inkling2Tensors.TokenEmbd].QuantizationType;
+        var embType = _gguf?.TensorsByName[Inkling2Tensors.TokenEmbd].QuantizationType ?? DotLLM.Core.Configuration.QuantizationType.F32;   // no GGUF: the Neutrino-2 vocabulary decodes the row
         long rowBytes = Dequantize.RowByteSize(_hidden, embType);
-        Dequantize.ToFloat32(_tokenEmbed + (nint)(token * rowBytes), _hidden, embType, new Span<float>(dst, _hidden));
+        if (_n2Vocab is { } n2v) n2v.EmbedRow(token, new Span<float>(dst, _hidden));
+        else Dequantize.ToFloat32(_tokenEmbed + (nint)(token * rowBytes), _hidden, embType, new Span<float>(dst, _hidden));
     }
 
     void IInkling2DSparkTarget.ProjectHead(float* hidden, int rows, float* logits)
-        => Gemm(_output.Ptr, _output.Qt, hidden, logits, _vocab, _hidden, rows, _pool);
+        => GemmHead(hidden, logits, rows);
 }

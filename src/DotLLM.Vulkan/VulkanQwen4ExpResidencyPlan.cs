@@ -60,9 +60,13 @@ internal readonly record struct Qwen4ExpResidencyPlan(
     /// </summary>
     public static int PlannedRows(int kvCapacity) => Math.Clamp(PlannedRowsOverride() ?? BasePlannedRows, 1, Math.Max(1, kvCapacity));
 
-    /// <summary><c>DOTLLM_VK_PLANNED_ROWS</c> when it parses to a positive int, else null (no override).</summary>
+    /// <summary>
+    /// <c>DOTLLM_VK_PLANNED_ROWS</c> when it parses to a positive int; else <see cref="BasePlannedRows"/> under <see cref="DotLLM.Core.Configuration.DeterministicMode"/> (#2369:
+    /// 2048 rows are chosen only when free device memory admits them, and a prompt over 1024 tokens is chunked differently, which is not bit-identical); else null (no override).
+    /// </summary>
     public static int? PlannedRowsOverride()
-        => int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_PLANNED_ROWS"), out int v) && v > 0 ? v : null;
+        => int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_PLANNED_ROWS"), out int v) && v > 0 ? v
+         : DotLLM.Core.Configuration.DeterministicMode.Enabled ? BasePlannedRows : null;
 
     /// <summary>Rows allocated first, and the fallback when the wide scratch does not fit.</summary>
     public const int BasePlannedRows = 1024;

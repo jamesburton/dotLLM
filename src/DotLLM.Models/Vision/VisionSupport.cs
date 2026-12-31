@@ -16,7 +16,19 @@ public static class VisionSupport
 
     /// <summary>The token text the chat template of <paramref name="architecture"/> renders once per image, which the engine widens to the image's token count.</summary>
     public static string ImagePlaceholderText(DotLLM.Core.Configuration.Architecture architecture)
-        => architecture == DotLLM.Core.Configuration.Architecture.Qwen3HybridDense ? QwenVlImageToken : Inkling2ImageToken;
+        => architecture switch
+        {
+            DotLLM.Core.Configuration.Architecture.Qwen3HybridDense => QwenVlImageToken,
+            DotLLM.Core.Configuration.Architecture.MuseGlimmer => MuseGlimmerImageToken,
+            _ => Inkling2ImageToken,
+        };
+
+    /// <summary>The Muse Glimmer image placeholder rendered once per image by its chat template; the engine wraps its expansion in <c>&lt;|image_start|&gt;</c> / <c>&lt;|image_end|&gt;</c>.</summary>
+    public const string MuseGlimmerImageToken = "<|patch|>";
+
+    /// <summary>Start / end marker texts of an image's token run (Muse Glimmer), or null when the architecture has none beyond the placeholder.</summary>
+    public static (string Start, string End)? ImageBoundaryTexts(DotLLM.Core.Configuration.Architecture architecture)
+        => architecture == DotLLM.Core.Configuration.Architecture.MuseGlimmer ? ("<|image_start|>", "<|image_end|>") : null;
 
     /// <summary>
     /// The mmproj GGUF next to <paramref name="modelPath"/> (the layout of a Hugging Face GGUF repo snapshot and of a local folder): the first
@@ -117,7 +129,8 @@ public static class VisionSupport
             if (projector.Length == 0) projector = gguf.Metadata.GetStringOrDefault("clip.projector_type");
             if (projector == "inkling2v") return Inkling2VisionEncoder.Load(gguf, threading, ownsGguf: true, overLimit, embedPrecision);
             if (projector == "qwen3vl_merger") return QwenVlVisionEncoder.Load(gguf, threading, ownsGguf: true, overLimit, embedPrecision);
-            throw new NotSupportedException($"mmproj projector type '{projector}' is not supported (supported: inkling2v, qwen3vl_merger).");
+            if (projector == "muse-glimmer-1.5") return MuseGlimmerVisionEncoder.Load(gguf, threading, ownsGguf: true);
+            throw new NotSupportedException($"mmproj projector type '{projector}' is not supported (supported: inkling2v, qwen3vl_merger, muse-glimmer-1.5).");
         }
         catch
         {

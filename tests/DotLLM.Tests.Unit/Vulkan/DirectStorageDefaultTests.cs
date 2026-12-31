@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using System.Security.Cryptography;
 using DotLLM.Vulkan;
 using DotLLM.Vulkan.DirectStorage;
@@ -203,7 +204,7 @@ public class DirectStorageDefaultTests(ITestOutputHelper output)
         using (var device = VulkanDevice.Create())
             Skip.IfNot(device.HasExternalMemoryWin32 && device.PhysicalDeviceTypeValue == DotLLM.Vulkan.Interop.VkPhysicalDeviceType.IntegratedGpu,
                 "needs an integrated device with VK_KHR_external_memory_win32");
-        string? model = Environment.GetEnvironmentVariable("DOTLLM_SMOLLM_135M_Q8_0_GGUF");
+        string? model = TestModelSizeCap.EnvPath("DOTLLM_SMOLLM_135M_Q8_0_GGUF");
         if (string.IsNullOrEmpty(model))
             model = DotLLM.Tests.Integration.Fixtures.TestFixtureResolver.ResolveFile([], "QuantFactory", "SmolLM-135M-GGUF", ["SmolLM-135M.Q8_0.gguf"], null).Path;
         Skip.If(model is null, "SmolLM-135M Q8_0 not found");

@@ -609,6 +609,11 @@ public sealed class MtpSpeculativeDecoderTests
     /// </summary>
     internal sealed class MockMtpModel : IModel
     {
+        /// <summary>The last value <c>TextGenerator</c> passed to <see cref="IModel.SetRequestDeterminism"/> (null before any request).</summary>
+        public bool? LastRequestDeterminism { get; private set; }
+
+        public void SetRequestDeterminism(bool greedyDeterministic) => LastRequestDeterminism = greedyDeterministic;
+
         private readonly Func<int, int> _targetFn;
         private readonly Func<int, int> _mtpFn;
         private readonly bool _supportsMtp;
@@ -622,12 +627,15 @@ public sealed class MtpSpeculativeDecoderTests
         /// <summary>Called at the start of every draft step.</summary>
         public Action? OnDraftStep { get; init; }
 
+        /// <summary>The states this model creates report <see cref="IMtpState.KeepsContextWhilePlain"/> (block-drafter behaviour: drafting can pause and resume in a request).</summary>
+        public bool KeepsContextWhilePlain { get; init; }
+
         /// <param name="targetFn">Trunk argmax for an input token.</param>
         /// <param name="mtpFn">Draft argmax for an input token (ignored when <paramref name="draftRow"/> is set).</param>
         /// <param name="supportsMtp">Whether the model reports an MTP head.</param>
         /// <param name="draftRow">Writes a draft step's whole logits row for the input token (issue #486 tie tests).</param>
         /// <param name="supportsArgMax">
-        /// Reports <see cref="IModel.SupportsMtpArgMax"/> and implements <see cref="ForwardMtpArgMax"/> with an
+        /// Reports <see cref="IModel.SupportsMtpArgMax"/> and implements <see cref="ForwardMtpArgMax(IMtpState, int, int)"/> with an
         /// independent first-maximum scan — the device kernel's contract — instead of TensorPrimitives.
         /// </param>
         public MockMtpModel(Func<int, int> targetFn, Func<int, int> mtpFn, bool supportsMtp,
@@ -645,7 +653,7 @@ public sealed class MtpSpeculativeDecoderTests
         /// <summary>Draft steps served through <see cref="ForwardMtp"/> (full logits).</summary>
         public int FullLogitsDraftCalls { get; private set; }
 
-        /// <summary>Draft steps served through <see cref="ForwardMtpArgMax"/>.</summary>
+        /// <summary>Draft steps served through <see cref="ForwardMtpArgMax(IMtpState, int, int)"/>.</summary>
         public int ArgMaxDraftCalls { get; private set; }
 
         /// <summary>Reports <see cref="IModel.SupportsDeviceGumbelSampling"/> and serves it by drawing on the host from this model's own rows (#1382 wiring tests).</summary>
@@ -693,6 +701,23 @@ public sealed class MtpSpeculativeDecoderTests
                 argMaxIds[r] = System.Numerics.Tensors.TensorPrimitives.IndexOfMax(new ReadOnlySpan<float>((void*)(logits.DataPointer + (long)r * VocabSize * sizeof(float)), VocabSize));
         }
 
+        /// <summary>Draft confidence (softmax top-1 probability) of an input token's draft step; non-null makes the mock report <see cref="IModel.SupportsMtpDraftConfidence"/> (needs argmax support).</summary>
+        public Func<int, float>? DraftConfidence { get; init; }
+
+        /// <summary>Draft steps served through the confidence overload.</summary>
+        public int ConfDraftCalls { get; private set; }
+
+        public bool SupportsMtpDraftConfidence => DraftConfidence is not null && _supportsArgMax;
+
+        public int ForwardMtpArgMax(IMtpState state, int tokenId, int position, out float topProb)
+        {
+            if (DraftConfidence is null) throw new NotSupportedException();
+            int top = ForwardMtpArgMax(state, tokenId, position);
+            ConfDraftCalls++;
+            topProb = DraftConfidence(tokenId);
+            return top;
+        }
+
         public bool SupportsMtpArgMax => _supportsArgMax;
 
         public unsafe int ForwardMtpArgMax(IMtpState state, int tokenId, int position)
@@ -738,7 +763,7 @@ public sealed class MtpSpeculativeDecoderTests
         public IMtpState? CreateMtpState() => CreateMtpState(MaxSequenceLength);
 
         public IMtpState? CreateMtpState(int maxSequenceLength) =>
-            _supportsMtp ? new CpuMtpState(HiddenSize, MtpNumKvHeads, MtpHeadDim, maxSequenceLength) : null;
+            _supportsMtp ? new CpuMtpState(HiddenSize, MtpNumKvHeads, MtpHeadDim, maxSequenceLength) { KeepsContextWhilePlain = KeepsContextWhilePlain } : null;
 
         /// <summary>Trunk forwards run so far (any overload).</summary>
         public int TrunkForwardCount { get; private set; }

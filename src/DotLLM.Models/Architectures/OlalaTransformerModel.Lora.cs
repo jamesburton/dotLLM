@@ -41,7 +41,7 @@ public sealed unsafe partial class OlalaTransformerModel
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        OlalaLoraSites.Validate(adapter, nameof(OlalaTransformerModel), Config);
+        OlalaLoraSites.Validate(adapter, nameof(OlalaTransformerModel), Config, ModelSiteSupport.Both);
         _loraValidated = adapter;
     }
 

@@ -42,7 +42,11 @@ public static class ModelResolver
 
     /// <summary>File length that sees through symlinks (a link's own <see cref="FileInfo.Length"/> is not the target's).</summary>
     public static long FileLength(string path) =>
-        SplitGguf.IsFirstShard(Path.GetFileName(path)) ? SplitGguf.TotalLength(path) : new FileInfo(ResolveLinks(path)).Length;
+        Directory.Exists(path) ? DirectoryWeightsLength(path)   // a Neutrino-2 model directory (#2511): both .weights containers
+        : SplitGguf.IsFirstShard(Path.GetFileName(path)) ? SplitGguf.TotalLength(path) : new FileInfo(ResolveLinks(path)).Length;
+
+    private static long DirectoryWeightsLength(string dir) =>
+        Directory.EnumerateFiles(dir, "*.weights").Sum(f => new FileInfo(ResolveLinks(f)).Length);
 
     /// <summary>Parses a reference. Never touches the file system or the network.</summary>
     public static ModelReference Parse(string arg)

@@ -136,4 +136,20 @@ public sealed class VulkanQwen3HybridDenseAdapterSpeculationTests : IDisposable
         RequireVulkan();
         AdapterSpeculationCases.DecoderRounds_UnderAdapter_MatchPlain_AndDroppingTheAdapterDiverges(_dir, VulkanCase(model), lookup, _out);
     }
+
+    private static readonly Qwen4ExpMtpAdapterChecks.FastHooks Hooks = new(
+        (m, arm) => { var v = (VulkanQwen3HybridDenseTransformerModel)m; return arm == FastArm.Snapshots ? v.AdapterSnapshotForwards : arm == FastArm.DeviceGumbel ? v.AdapterGumbelForwards : 0; },
+        (m, arm) => { var v = (VulkanQwen3HybridDenseTransformerModel)m; if (arm == FastArm.Snapshots) v.DropAdapterInSnapshotForward = true; else if (arm == FastArm.DeviceGumbel) v.DropAdapterInGumbelForward = true; });
+
+    /// <summary>#2291 fast: under an adapter a rejection restores a recorded row (and the device Gumbel draw runs under it), as without one.</summary>
+    [SkippableTheory]
+    [InlineData(FastArm.Snapshots, 2)]
+    [InlineData(FastArm.Snapshots, 3)]
+    [InlineData(FastArm.DeviceGumbel, 2)]
+    [InlineData(FastArm.DeviceGumbel, 3)]
+    public void FastPath_UnderAdapter_IsTaken_AndMatchesReplay(FastArm arm, int k)
+    {
+        RequireVulkan();
+        AdapterSpeculationChecks.FastPath_UnderAdapter_IsTaken_AndMatchesReplay(_dir, Vulkan, k, arm, Hooks, _out);
+    }
 }

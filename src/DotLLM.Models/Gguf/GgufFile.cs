@@ -422,7 +422,42 @@ public sealed class GgufFile : IDisposable
                     return true;
                 }
         }
+        // Non-GGUF containers (Neutrino-2, #2509) register their read-only whole-file mappings so the same direct disk-to-device route serves them.
+        lock (s_externalMappings)
+        {
+            foreach (var m in s_externalMappings)
+            {
+                long off = (long)pointer - (long)m.Base;
+                if (off >= 0 && off + bytes <= m.Length)
+                {
+                    path = m.Path;
+                    fileOffset = off;
+                    return true;
+                }
+            }
+        }
         return false;
+    }
+
+    private readonly record struct ExternalMapping(nint Base, long Length, string Path);
+    private static readonly List<ExternalMapping> s_externalMappings = [];
+
+    /// <summary>
+    /// Registers a whole-file read-only mapping that is not a GGUF (the Neutrino-2 containers, #2509) so <see cref="TryResolveFileRange"/> resolves addresses inside it
+    /// and the Windows DirectStorage load can read the same bytes straight from disk into device memory (CLAUDE.md rule 3). Pair with <see cref="UnregisterExternalMapping"/>.
+    /// </summary>
+    /// <param name="mappingBase">Address of file offset 0 in the mapping.</param>
+    /// <param name="length">Mapped length (the file length).</param>
+    /// <param name="path">Full path of the mapped file.</param>
+    public static void RegisterExternalMapping(nint mappingBase, long length, string path)
+    {
+        lock (s_externalMappings) s_externalMappings.Add(new ExternalMapping(mappingBase, length, path));
+    }
+
+    /// <summary>Removes a mapping added by <see cref="RegisterExternalMapping"/>.</summary>
+    public static void UnregisterExternalMapping(nint mappingBase)
+    {
+        lock (s_externalMappings) s_externalMappings.RemoveAll(m => m.Base == mappingBase);
     }
 
     /// <summary>Unmaps a view returned by <see cref="TryMapImportAlias"/> (e.g. when the import still failed).</summary>

@@ -54,6 +54,7 @@ public sealed unsafe partial class CudaTransformerModel
         List<string>? bad = null;
         foreach (var (layer, proj, region, _) in entries)
         {
+            if (DotLLM.Core.Lora.LoraModelSites.IsModelSiteEntry(layer)) continue;   // admitted by LoraModelSites.Require, applied by CudaModelSiteLora (#2332)
             string? why;
             if (region != LoraRegion.Any) why = "region-scoped (diffusion encoder / decoder) entries have no CUDA hook: the CUDA Gemma 4 forward is autoregressive only; to be filled, #2236";
             else if (layer == LoraAdapter.SelfConditioningLayerIndex) why = "the diffusion self-conditioning module has no CUDA forward (the CPU model applies it; to be filled, #2236)";
@@ -93,7 +94,7 @@ public sealed unsafe partial class CudaTransformerModel
             _g4Lora.ReserveTmp(rows);   // a longer prompt than the last: admitted here, the old tmp stays valid on a refusal
             return;
         }
-        var staged = new CudaMoeLoraHook(adapter, numExperts: 0);   // throws (admission) with the previous adapter still live
+        var staged = new CudaMoeLoraHook(adapter, numExperts: 0, include: static p => !CudaModelSiteLora.IsModelSite(p));   // throws (admission) with the previous adapter still live
         try
         {
             staged.TmpBf16Override = Gemma4LoraTmpBf16Override;
@@ -127,7 +128,7 @@ public sealed unsafe partial class CudaTransformerModel
                 if (tmp > stagedTmp) { peak = Math.Max(peak, delta + tmp); delta += tmp - stagedTmp; stagedTmp = tmp; }
                 continue;
             }
-            long factors = CudaLoraWeightsF16.PlannedBytes(a);
+            long factors = CudaLoraWeightsF16.PlannedBytes(a, static p => !CudaModelSiteLora.IsModelSite(p));
             peak = Math.Max(peak, delta + factors + tmp);          // the new hook (factors + its own tmp) while the previous one is still resident
             delta += factors + tmp - (stagedFactors + stagedTmp);  // then the previous hook is released
             staged = a; stagedFactors = factors; stagedTmp = tmp;

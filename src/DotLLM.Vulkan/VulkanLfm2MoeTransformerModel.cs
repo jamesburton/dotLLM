@@ -144,6 +144,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
         var (embPtr, embQt) = cpu.TokenEmbed;
         var (outPtr, outQt, outM, outK) = cpu.Output;
         var head = VulkanQwen3MoeHybridWeights.UploadHeadOnly(device, config, cpu.OutputNormWeight, embPtr, embQt, outPtr, outQt, outM, outK);
+        head.SiteEmbedTable = new ModelSiteTable(embPtr, embQt, config.VocabSize, config.HiddenSize); head.SiteHeadTable = new ModelSiteTable(outPtr, outQt, config.VocabSize, config.HiddenSize);   // #2333: DoRA g reads these
         bytes += head.AllocatedBytes;
 
         int ropeDim = config.RoPEConfig?.DimensionCount ?? config.HeadDim;
@@ -522,6 +523,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
         KernelSupport.HostToComputeBarrier(cmd);
         _host.Q4RecordEmbedding(cmd, tokenIds);
         KernelSupport.TransferToComputeBarrier(cmd);
+        if (_lora is not null) _host.ModelSite.ApplyEmbedding(cmd, _lora, tokenIds, st.HiddenState, V, H);   // #2333
         if (StageProfile) { _stageLast = System.Diagnostics.Stopwatch.GetTimestamp(); }
         if (StageTs) TsBegin(cmd);
         if (_host.Q4StageProfiling) _host.Q4StageBegin();   // routed-MoE sub-stage profile (DOTLLM_VULKAN_MOE_STAGE_PROFILE=1 [+ DOTLLM_VK_STAGE_TS=1])
@@ -592,6 +594,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
         var logitsBuf = allRows ? _multiRowLogits! : st.Logits;
         _host.Q4RecordMatmul(cmd, wts.OutputWeight, wts.OutputDeviceQuantType, st.NormOutput, logitsBuf,
             wts.OutputOutputDim, wts.OutputInputDim, rows);
+        if (_lora is not null) _host.ModelSite.ApplyHead(cmd, _lora, st.NormOutput, logitsBuf, rows, H, V);   // #2333: lm_head delta on the raw logits
         cmd = Stage(cmd, "lm_head");
         KernelSupport.ComputeToHostBarrier(cmd);
         long hp1 = HostProfile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;

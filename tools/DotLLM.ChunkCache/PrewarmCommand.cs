@@ -149,8 +149,10 @@ internal static class PrewarmCommand
         string chunkerName = Common.ChunkerName(args);
         if (!WireChunking.IsWireChunker(chunkerName))
             throw new UsageException($"prewarm: chunker '{chunkerName}' is not wire-eligible (the server accepts {string.Join(", ", WireChunking.Eligible)}).");
+        ServerIdentity identity = server.GetIdentityAsync().GetAwaiter().GetResult();
+        identity.RequireWireChunker(chunkerName, server.BaseUrl); // before the GGUF is opened
         using ModelHandle model = Common.OpenModel(ctx, args);
-        model.AdoptServerIdentity(server.GetIdentityAsync().GetAwaiter().GetResult(), server.BaseUrl);
+        model.AdoptServerIdentity(identity, server.BaseUrl);
         IChunker chunker = Common.Chunker(args, model.Tokenizer);
         SelectionRequest request = Common.Selection(args, chunker);
         SourceTree tree = SourceTree.Load(ctx, SourceTree.SpecFrom(ctx, args) ?? throw new UsageException("prewarm: give --solution or --directory."), model.Tokenizer);

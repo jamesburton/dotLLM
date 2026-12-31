@@ -362,7 +362,8 @@ public sealed class TurboQuantQwen4ExpBaseTests : IDisposable
         string? w = TurboQuantKv.QualityWarning(Tq4, Q4eConfig());
         Assert.NotNull(w);
         Assert.Contains("lower-precision", w);
-        Assert.Contains("not been gated", w);
+        Assert.Contains("passes the KL gate", w);
+        Assert.DoesNotContain("not been gated", w);
         Assert.Null(TurboQuantKv.QualityWarning(Tq4 with { TurboQuantBits = 8 }, Q4eConfig()));
         Assert.Null(TurboQuantKv.QualityWarning(Tq4, Q4eConfig() with { Architecture = Architecture.Llama }));
         Assert.Null(TurboQuantKv.QualityWarning(KvCacheConfig.Default, Q4eConfig()));

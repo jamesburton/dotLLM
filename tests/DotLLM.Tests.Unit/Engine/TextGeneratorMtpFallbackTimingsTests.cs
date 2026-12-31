@@ -17,10 +17,14 @@ namespace DotLLM.Tests.Unit.Engine;
 /// </summary>
 public sealed class TextGeneratorMtpFallbackTimingsTests : IDisposable
 {
+    // #2479: greedy requests pin the MTP gate unless DOTLLM_DETERMINISTIC=0; these tests drive the adaptive gate with greedy requests, so they run as =0.
+    private readonly IDisposable _adaptiveGreedy = DeterministicMode.Override(false);
+
     private readonly string _scratch = Directory.CreateTempSubdirectory("dotllm-mtp-fallback-").FullName;
 
     public void Dispose()
     {
+        _adaptiveGreedy.Dispose();
         try { Directory.Delete(_scratch, recursive: true); } catch { /* best-effort */ }
     }
 

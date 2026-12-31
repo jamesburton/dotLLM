@@ -5,6 +5,8 @@
 // `normed` (the dilated-conv input) is stored in `fmt`: 0 = F16 pairs, 1 = BF16 pairs, 3 = F32 (one word per element), 2 = int8 with one F32 scale per (token, stream) group (4 per uint; the scales live in the
 // same blob at uint offset scaleBase). `gate` is kept so part B can rebuild gated = gate * value without a stored copy.
 
+#extension GL_GOOGLE_include_directive : require
+#include "f16_rne.glsl"
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly  buffer BufKey   { float key[];   };   // [T, hc*hidden] RAW key projection
@@ -115,7 +117,7 @@ void main() {
         for (uint i = tid * 2u; i < pc.hidden; i += 512u) {
             float g0 = value[t * pc.hidden + i]      * vscale * gamma[2u * row + go + i];
             float g1 = value[t * pc.hidden + i + 1u] * vscale * gamma[2u * row + go + i + 1u];
-            normed[(off + i) >> 1u] = pc.fmt == 0u ? packHalf2x16(vec2(g0, g1)) : (bf16Bits(g0) | (bf16Bits(g1) << 16u));
+            normed[(off + i) >> 1u] = pc.fmt == 0u ? packHalf2x16Rne(vec2(g0, g1)) : (bf16Bits(g0) | (bf16Bits(g1) << 16u));
         }
     }
 }

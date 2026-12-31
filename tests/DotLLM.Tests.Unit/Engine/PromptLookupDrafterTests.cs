@@ -44,6 +44,29 @@ public sealed class PromptLookupDrafterTests : IDisposable
         Assert.Equal(2, m);
     }
 
+    /// <summary>A break token (the image placeholder, #2447) is never drafted and nothing matches through it, whether it came in the prompt, as output, or by Append.</summary>
+    [Fact]
+    public void BreakToken_IsNeverDrafted_AndNothingMatchesThroughIt()
+    {
+        static int[] Run(int[] prompt, int[] generated, int[] appended, out int match)
+        {
+            using var d = new PromptLookupDrafter(new PromptLookupOptions(), prompt, generated, 256, breakToken: 9);
+            foreach (int t in appended) d.Append(t);
+            var buf = new int[4];
+            int n = d.Draft(buf, out match);
+            return buf[..n];
+        }
+        Assert.Equal([5], Run([3, 4, 5, 9, 9, 6, 3, 4], [], [], out int m));          // cut before the image
+        Assert.Equal(2, m);
+        Assert.Empty(Run([3, 4, 9, 9, 6, 3, 4], [], [], out m));                       // the image follows at once
+        Assert.Equal(0, m);
+        Assert.Empty(Run([9, 9, 9, 7, 5, 6, 9, 9, 9, 7], [], [], out m));              // two images' rows are not a repeated text
+        Assert.Equal(0, m);
+        Assert.Equal([5], Run([1], [3, 4, 5, 9], [6, 3, 4], out _));
+        Assert.Equal([5], Run([1], [3, 4], [5, 9, 6, 3, 4], out _));
+        Assert.Equal([5, 9, 9, 6], Draft([3, 4, 5, 9, 9, 6, 3, 4], 4, null, out _));   // without a break token 9 is an ordinary id
+    }
+
     [Fact]
     public void SingleTokenRecurrence_IsBelowMinNgram()
         => Assert.Empty(Draft([1, 4, 5, 6, 2, 4], 3, null, out _));

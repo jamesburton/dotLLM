@@ -150,11 +150,11 @@ public static class HfBpeTokenizerFactory
 
     private static ITokenizer CreateByteLevel(HfTokenizerSpec spec, int bosId, int eosId)
     {
-        string[] tokens = BuildIdToTokenTable(spec.Vocab);
+        string[] tokens = BuildIdToTokenTable(spec.Vocab, spec.AddedTokens);
         int[] tokenTypes = BuildTokenTypes(tokens, spec.AddedTokens);
         string[] mergeStrings = BuildByteLevelMerges(spec.Merges);
 
-        int resolvedBos = bosId >= 0 ? bosId : FindByteLevelBos(spec);
+        int resolvedBos = bosId >= 0 ? bosId : bosId == NoBos ? -1 : FindByteLevelBos(spec);
         int resolvedEos = eosId >= 0 ? eosId : FindByteLevelEos(spec);
 
         // Regex selection:
@@ -231,11 +231,26 @@ public static class HfBpeTokenizerFactory
     // Shared helpers
     // -------------------------------------------------------------------------
 
-    private static string[] BuildIdToTokenTable(IReadOnlyDictionary<string, int> vocab)
+    /// <summary>Pass as <c>bosId</c> to declare "this model has no BOS" (ByteLevel path); <c>-1</c> still means auto-detect (a vocabulary that names <c>&lt;|endoftext|&gt;</c> / <c>&lt;|begin_of_text|&gt;</c> then gets one).</summary>
+    public const int NoBos = -2;
+
+    /// <summary>Added special tokens more than this far above the BPE vocabulary are ignored (a hostile or corrupt tokenizer.json must not allocate a giant table).</summary>
+    internal const int MaxAddedTokenGap = 1 << 16;
+
+    private static string[] BuildIdToTokenTable(IReadOnlyDictionary<string, int> vocab, IReadOnlyList<HfAddedToken>? added = null)
     {
         int maxId = -1;
         foreach (KeyValuePair<string, int> kv in vocab)
             if (kv.Value > maxId) maxId = kv.Value;
+        // Added (special) tokens may sit ABOVE the BPE vocabulary (Neutrino-2: vocab 199998, <|end_message|> = 200010): without a slot they are never
+        // pre-split from the text, so a rendered chat template is tokenized as literal characters (#2511).
+        // Only SPECIAL added tokens get a slot (non-special ones keep the historical behaviour: not registered above the vocabulary); one whose content is already a
+        // vocabulary string is skipped, since a second id for the same string would displace the real token (Gpt2TiktokenEncoding keeps the higher id); ids more than
+        // MaxAddedTokenGap above the vocabulary are ignored.
+        int vocabMax = maxId;
+        if (added is not null)
+            foreach (HfAddedToken at in added)
+                if (UsableAdded(at, vocab, vocabMax) && at.Id > maxId) maxId = at.Id;
         if (maxId < 0) return [];
 
         string[] tokens = new string[maxId + 1];
@@ -244,8 +259,14 @@ public static class HfBpeTokenizerFactory
         for (int i = 0; i <= maxId; i++) tokens[i] = string.Empty;
         foreach (KeyValuePair<string, int> kv in vocab)
             tokens[kv.Value] = kv.Key;
+        if (added is not null)
+            foreach (HfAddedToken at in added)
+                if (UsableAdded(at, vocab, vocabMax) && string.IsNullOrEmpty(tokens[at.Id])) tokens[at.Id] = at.Content;
         return tokens;
     }
+
+    private static bool UsableAdded(HfAddedToken at, IReadOnlyDictionary<string, int> vocab, int vocabMax)
+        => at.Special && at.Id > vocabMax && at.Id <= (long)vocabMax + MaxAddedTokenGap && !string.IsNullOrEmpty(at.Content) && !vocab.ContainsKey(at.Content);
 
     /// <summary>
     /// Assigns each vocabulary entry a score for the merge priority queue.

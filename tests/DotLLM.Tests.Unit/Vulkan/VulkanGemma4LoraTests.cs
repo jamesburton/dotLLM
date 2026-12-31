@@ -499,7 +499,9 @@ public sealed class VulkanGemma4LoraTests : IDisposable
             using var kv2 = m.CreateKvCache(16);
             using (var _ = m.Forward(ids.AsSpan(0, last), pos.AsSpan(0, last), -1, kv2, adapter)) { }
             float[] noAd;
-            using (ITensor t = m.Forward(ids.AsSpan(last, 1), pos.AsSpan(last, 1), -1, kv2, null)) noAd = Kit.Flat(t);
+            m.LoraOwnershipGuardDisabled = true;   // #2359: the blend is exactly what the KV owner guard refuses; the substitution runs with the guard off
+            try { using (ITensor t = m.Forward(ids.AsSpan(last, 1), pos.AsSpan(last, 1), -1, kv2, null)) noAd = Kit.Flat(t); }
+            finally { m.LoraOwnershipGuardDisabled = false; }
             return (all[^vocab..], dec[^vocab..], bl[^vocab..], noAd[^vocab..]);
         });
         float effect = Kit.MaxDiff(cacheless, baseLast), drift = Kit.MaxDiff(cacheless, decoded), dropped = Kit.MaxDiff(cacheless, noAdapterDecode);

@@ -340,6 +340,48 @@ for a row per forwarded token (`TrySetAllRowLogitsLimit`), forwards with `lastTo
 declaring the `int.MaxValue` default but returning the last row only) is refused after it, with the target and draft KV-caches rolled back to
 the round's start and any recurrent checkpoint restored (not replayed: nothing was accepted). Both refusals are `NotSupportedException`.
 
+### Greedy requests pin the MTP gate (#2479)
+
+The adaptive MTP gate (`MtpAdaptiveGate`: plain vs MTP arm, cold-start calibration round, cost-model draft length, mid-request fall-back) decides
+from wall-clock timings. Multi-row verify is not bit-identical to 1-row decode (#909), so a different accept pattern can flip a late near-tie,
+and greedy text then differs from run to run. On the Intel Arc iGPU (decode speed 3.6-13 tok/s between runs) Qwen4-35B-A3B gave 3 distinct texts
+in 3 runs of one prompt. Every pair of runs with equal drafted/accepted counts had equal text. `--no-mtp` and `DOTLLM_DETERMINISTIC=1` both gave
+3/3 identical. `Qwen4ExpRowProbe detdump` (no MTP) gave bitwise-identical per-step logits within and across processes, so no kernel is
+nondeterministic.
+
+**Rule.** A greedy request (temperature 0) on a generator built with `mtpAdaptive: true` (`run`, `chat`, `serve`) does not consult the gate. It
+uses `MtpAdaptiveGate.PinnedShouldUseMtp`:
+
+- MTP at the fixed draft length when the model is at least 6 GiB resident (`IModel.MtpGatePriorBytes`, the gate's own size prior; hosts that
+  report `long.MaxValue` count as large) and `max_tokens` is at least 12 (`MinMaxTokens`).
+- Plain decode otherwise.
+
+Neither condition reads the clock, and the request runs no calibration round and no mid-request fall-back. The two guards stay because they
+are free and they matter: small models can lose 2x with MTP (Tev1-4B, #618), and a short request cannot amortise the absorb. Sampled
+requests keep the adaptive gate (sampling is not reproducible text anyway).
+
+| `DOTLLM_DETERMINISTIC` | greedy | sampled |
+|---|---|---|
+| unset | pinned (size prior + `max_tokens`, fixed K) | adaptive gate |
+| `0` | adaptive gate | adaptive gate |
+| `1` | no gate: MTP whenever enabled, fixed K (#2369, unchanged) | same |
+
+`DOTLLM_MTP_ADAPTIVE=0` still removes the gate for every request. Library callers that build a `TextGenerator` without `mtpAdaptive` are
+unaffected.
+
+**Cost.** Greedy loses whatever the gate's measurements would have won: on Qwen4-35B-A3B Q4_K_M (Strix Halo Vulkan) the pinned arm is the
+`DOTLLM_DETERMINISTIC=1` arm, about 2.4 % slower decode than the adaptive default (66.8 vs 65.2 tok/s, #2369). That figure is for this model
+only and was not re-measured here.
+
+Tests (`DeterministicModeTests`): two latency profiles of one mock model, where the gate following the clock gives different rounds.
+
+- Unset, greedy: equal rounds and text.
+- Unset, greedy: plain below 6 GiB and below 12 tokens.
+- Unset, sampled: rounds differ (the sensitive control).
+- `0`, greedy: rounds differ.
+- `1`, sampled: equal rounds.
+- `1`, greedy on a small model: still speculates.
+
 ### Dense CUDA: off by default (#2085)
 
 `CudaTransformerModel` can return a logit row per token (up to 8), but on an RTX 3060 speculation on it changed greedy
@@ -2108,11 +2150,69 @@ One model-resident process (`Qwen4ExpRowProbe hybab`, through the shipped `TextG
 - Not measured here: llama.cpp `--spec-type draft-mtp` / lookup-cache arms, block verification (phase 2), CUDA (pending on framework).
 - Default: **on** for SAM since #2294 (James, 2026-12-13); `DOTLLM_SPEC_FORCED` stays off. Re-measured at current dev for that decision (below).
 
+### Block verification (opt-in, #2290)
+
+`BlockVerifier` implements Sun et al., "Block Verification Accelerates Speculative Decoding" (arXiv 2403.10444, Algorithm 2) as an alternative to the token-level exact rule. The rule judges the draft block jointly:
+running weight `p_i = min(p_{i-1} * Mb(X_i) / Ms(X_i), 1)`, acceptance probability `h_k = p_k` and `h_i = w_i / (w_i + 1 - p_i)` with `w_i = sum_x max(p_i Mb(x|X^i) - Ms(x|X^i), 0)`, and `tau` is the LARGEST `i`
+with `eta_i <= h_i` (the scan does not stop at a miss). The correction token is drawn from the residual `max(p_tau Mb - Ms, 0)` (or from `Mb` when `tau = k`). The emitted block is distributed exactly as the target's autoregressive sample.
+It works on the pipeline's real prepared distribution per verify row (no implicit truncation), softmaxed in double; drafts are point masses (the MTP head, suffix, forced sources) or a supplied sparse `DraftDistribution` per position.
+
+**Default off.** `DOTLLM_SPEC_BLOCK_VERIFY=1` or `new MtpSpeculativeDecoder { BlockVerify = true }` turns it on for `MtpSpeculativeDecoder` rounds that are sampled (T > 0), not Gumbel, have no decoding constraint and read the verify rows on the host; every other round (greedy, Gumbel, constrained, device-drawn rows) keeps the token-level rule unchanged.
+For a point-mass draft the block rule has almost nothing to gain (measured +0.1% tokens/round on the synthetic Markov fixture below); the paper's gain needs a draft distribution that is not a point mass.
+
+Measured on the synthetic 6-token Markov target in `SpeculativeAcceptanceDistributionTests` (60000 rounds, tokens emitted per round): point-mass drafts k = 3: 1.2519 token-level vs 1.2533 block (+0.11%); sparse top-3 draft distribution k = 3: 1.8120 vs 1.8546 (+2.35%), k = 5: 1.8814 vs 1.9767 (+5.07%). Synthetic, not a model measurement.
+
+`SpeculativeAcceptanceDistributionTests` also holds the T > 0 distribution tests of the existing token-level rule (`TryAcceptDraft`): single position per draft rank, and the joint of the first three emitted tokens over a Markov chain (40000 rounds, chi-square at 99.9%).
+
 ### Tests
 
 `TokenSuffixAutomatonTests` (brute-force reference at every prefix, capped refresh, growth, truncate, a fixture whose repeated spans have different continuations so an "oldest occurrence" stub drafts different ids),
 `HybridDraftingTests` (forced-run extraction on a real regex constraint, arbitration, greedy identity with drafting on vs off through the MTP loop on the synthetic Qwen3.5 hybrid and the no-MTP loop on CPU qwen4exp, streaming and not, with and without an adapter).
-Mutants that each fail a named test are listed in PR #2290's description.
+Mutants that each fail a named test are listed in PR #2294 (suffix / forced sources) and in the block-verification PR for `SpeculativeAcceptanceDistributionTests`.
+
+## qwen4exp Vulkan: read-only verify + replay (issue #2291, phase 1)
+
+The Vulkan qwen4exp host (`VulkanQwen4ExpTransformerModel`) no longer keeps per-row F32 GDN state snapshots for the MTP verify. It now follows the dense hybrid host (#1194):
+
+- the verify scan runs with `writeState: false`, so the live GDN state and conv window are untouched;
+- every verify row's scan inputs (q|k|v|g|beta) and the conv windows are recorded (`Q4GdnReplayRecord`, about 1.8 MiB per row on the released size, against about 113 MiB per row of F32 state before);
+- the accepted rows (all of them, unless a rollback lowers the count) are replayed into the live state, in place, by the shipping multi-token scan at the head of the next forward (`PendingCommitRows`, flushed by `CheckpointRecurrentState` / `RestoreRecurrentState`). A full accept therefore costs no extra state copy;
+- default allocation at attach: 16 rows, about 29 MiB, down from about 452 MiB (4 snapshot rows). The record grows on demand and never shrinks.
+
+`Q4GdnRowSnapshots` is kept for the qwen35moe host, which still uses it.
+
+Tests (`VulkanQwen4ExpMtpTests`): after a 5-row verify rolled back to row 3 the live GDN state and conv window equal, bit for bit, a plain 4-row forward. Four mutants of the commit all die in the same test: skip the last accepted row, also replay the first rejected row, take the conv window from the wrong row, and the verify scan writing the state. The existing speculation suites (snapshot-path greedy identity, lazy restore, restore mutants, adapter rounds) pass unchanged: 13 + 23 tests.
+
+Same-process interleaved A/B on the Strix Halo iGPU (Qwen4-35B-A3B UD-Q4_K_M + Q8_0 MTP head, 96 tokens, greedy, 4 prompts x 3 reps, alternating arm order, bench-only branch `bench/2291-ab` carrying the legacy arm; identical drafts and acceptance counts in both arms). Decode tok/s, median (range), steady state:
+
+| K | prompt | replay (new) | legacy snapshots | plain |
+|---|---|---|---|---|
+| 2 | p0 | 59.6 | 58.9 | 48.8 |
+| 2 | p1 | 65.9 | 65.4 | 48.3 |
+| 2 | p2 | 66.5 | 65.9 | 48.4 |
+| 2 | p3 | 60.2 | 59.0 | 48.2 |
+| 4 | p0 | 53.2 | 52.1 | - |
+| 4 | p1 | 49.4 | 48.0 | - |
+| 4 | p2 | 48.5 | 47.7 | - |
+| 4 | p3 | 46.5 | 45.0 | - |
+
+So replay is +1 to +3% (never slower once warm) and frees about 420 MiB of device memory. The first rep of the "new" arm in each prompt (first arm of the first rep) read 30-48 tok/s: that is the cold clock ramp confound, the same arm sat at the median on reps 1 and 2, so it is not counted. Text vs plain greedy differs on these prompts in both arms (multi-row kernel near-ties, as already documented); acceptance counts are equal between the two MTP arms.
+
+CUDA qwen4exp still rolls back by checkpoint + replay forward (see above); the replay scan kernels (`gdn_scan_multi_f32` with `write_state`, `gdn_scan_replay_f32_d128`) exist and are used by the dense CUDA host.
+
+## qwen4exp CUDA: read-only verify + replay (issue #2291, phase 1, CUDA twin)
+
+`CudaQwen3MoeHybridTransformerModel` (qwen4exp trunk) claims `IModel.SupportsRecurrentRowSnapshots`: a verify (`ForwardWithRecurrentSnapshots`) no longer needs `CheckpointRecurrentState` (a full copy of every GDN state and conv window, plus the indexer tails and the n-gram state: 813 KiB on the test fixture, ~113 MiB on the 35B) nor, after a rejection, a second forward over the accepted rows.
+
+- **GDN / conv.** The scan runs `gdn_scan_multi_f32` with `write_state = 0`; per GDN layer the forward records each row's L2-normalised k, v, decay g and gate beta (F32) and the ConvInput rows every row's conv window lies in. `RestoreRecurrentStateToRow(r)` replays rows 0..r into the live state with `gdn_scan_replay_f32_d128` (bit-identical to the scan) and copies the conv window after row r; with no rollback the next forward (or checkpoint) replays every row first (`CommitPendingRows`). Record size on the fixture: 130 KiB for 5 rows; on the 35B about 1.8 MiB per row.
+- **QSA indexer.** Each layer keeps the pre-verify partial-block tail and the chunk's raw keys; the tail after row r is the same `q4e_idx_tail` kernel run over the first r+1 raw rows, and the token count is `first + r + 1`. Pooled blocks are position-addressed: a block a rejected row completed is never read and is rewritten when its last row is re-forwarded.
+- **n-gram (PLE).** The host hash window is recorded per row (`RecordTokenRows`; the host branch records its conv history too); the device conv history after row r is rows [r+1, r+1+hist) of [pre-verify history ; the layer's normed rows], i.e. `q4e_ple_hist` from the ping-pong buffer the verify did not write. The layer's normed rows are copied out (the stage arena reuses its scratch).
+- **Switches.** `DOTLLM_CUDA_Q4E_READONLY_VERIFY=0` keeps checkpoint + replay forward; `DOTLLM_MTP_GDN_SNAPSHOTS=0` does too (engine-wide). Under an adapter the engine still takes the checkpoint path: this host does not claim `SupportsVerifyFastPathsWithAdapter` (#2291 phase 2), so the snapshot forward is never called with an adapter.
+- **Not row-snapshotted:** a verify over more rows than one scratch chunk (throws), the batched per-request state path (`SupportsRecurrentRowSnapshots` is false there).
+
+**Tests** (`CudaQwen4ExpReadOnlyVerifyTests`, ZLUDA 10/10; plus `CudaQwen4ExpMtpTests`, `CudaQwen4ExpSpeculationTests`, `CudaQwen4ExpPleDeviceTests` 63/63 unchanged): a 5-row verify starting at position 10 (indexer block 4, so the tail is non-trivial) rolled back to rows 0..3 leaves, bit for bit, the GDN state, conv window, indexer tail rows and count, n-gram window and device history, and next-token logits of a plain forward of the accepted rows (reference and compact arms); every row-count reference agreed on this fixture. Eight mutants each die: replay forgets the last accepted row; replays the first rejected row; conv window from the wrong row; verify scan writes the state; indexer tail rebuilt from the whole chunk; indexer count left advanced (the next forward refuses); n-gram history rebuilt one row off; n-gram window left advanced. (One mutant first survived because the test compared stale tail rows beyond the live ones, and one because the Reference arm has no device n-gram branch; both were test-design faults, fixed.)
+
+**RTX 3060 filter** (final check, ZLUDA is not a numeric reference): `FullyQualifiedName~CudaQwen4ExpReadOnlyVerifyTests` and `FullyQualifiedName~CudaQwen4ExpMtpTests|FullyQualifiedName~CudaQwen4ExpSpeculationTests|FullyQualifiedName~CudaQwen4ExpPleDeviceTests`. **A/B on that box:** `scripts/ab-cuda-q4e-readonly-verify.ps1` (interleaved plain / checkpoint / read-only arms, cool-down between runs, GPU-busy guard, ranges and a text-identity column). **Not measured:** any CUDA tok/s (no NVIDIA device available to this run; ZLUDA is never a speed reference).
 
 ## qwen4exp MTP under a LoRA adapter (issue #2291, phase 2)
 
@@ -2144,9 +2244,200 @@ Mutant run: replaying a rejected round WITHOUT the adapter (`MtpSpeculativeDecod
 
 An earlier ungated 3-rep pass (before the throttle) gave medians 28-32 tok/s for MTP + adapter against 34-38 for plain + adapter (0.80-0.88x). With the shipped gate (`mtpAdaptive: true`, as the CLI and server construct `TextGenerator`) the first prompt measured 36.9 tok/s against 40.6 plain + adapter (0.91x): the gate bounds the loss but does not turn it into a win.
 
-**MTP under an adapter is correct on every backend but not faster on Vulkan.** Acceptance is as good as without an adapter (52-57 of 76-86 drafts), so the cost is the verify path: under an adapter the engine takes the host-argmax verify and rolls back through checkpoint + an adapter-carrying replay forward, because `ForwardWithRecurrentSnapshots`, `ForwardGreedyArgMax` and `ForwardGumbelSampled` have no adapter parameter (see above). Without an adapter the same host uses the read-only verify and the device argmax. Closing the gap needs an adapter parameter on those three forwards (issue #2291 phase 2 as written); until then the adaptive gate is what keeps adapter requests from getting slower.
+**Before this change MTP under an adapter was correct on every backend but not faster on Vulkan** (the table above). Acceptance was as good as without an adapter, so the cost was the verify path: under an adapter the engine took the host-argmax verify and rolled back through checkpoint + an adapter-carrying replay forward, because `ForwardWithRecurrentSnapshots`, `ForwardGreedyArgMax` and `ForwardGumbelSampled` had no adapter parameter.
+
+### Fast paths under an adapter (#2291 fast)
+
+`IModel` gains adapter-carrying overloads of the three forwards (`ForwardWithRecurrentSnapshots(..., adapter, mtpState)`, `ForwardGreedyArgMax(..., adapter, ...)`, `ForwardGumbelSampled(..., adapter, ..., filter, ...)`; a null adapter is the old overload, a non-null one throws unless the host claims `SupportsVerifyFastPathsWithAdapter`). `MtpSpeculativeDecoder` takes the row-snapshot, device-argmax and device-Gumbel paths under an adapter on a host that claims it, so a rejected round restores a row snapshot instead of replaying. Claimed by the CPU and Vulkan qwen4exp hosts (the snapshots record the adapter-applied trunk's state; the Vulkan Gumbel draw runs the host forward under the adapter). The CUDA qwen4exp host has no adapter-carrying variant of the three forwards: under an adapter it checkpoints and replays, as before (without an adapter it takes the read-only verify of the section above). The Qwen3.5 dense hybrid hosts claim it too: CPU, Vulkan (row snapshots and the in-place device Gumbel draw) and CUDA (row snapshots; the register-scan fixture widths are needed, `wide` in `AdapterSpeculationChecks`). The Vulkan qwen35moe host has row snapshots but refuses MTP under an adapter altogether (`SupportsMtpWithAdapter` false), so the question does not arise there; the CPU qwen35moe and the CUDA qwen35moe/qwen4exp host have no row-snapshot forward. Inkling2 and Nemotron-H keep their own refusals (DSpark / DFlash).
+
+Tests (`Qwen4ExpMtpAdapterChecks.FastPath_UnderAdapter_IsTaken_AndMatchesReplay`, CPU and Vulkan): per forward kind, the text equals the checkpoint + replay reference (and plain adapter greedy); the fast path was taken, shown by counters (`ReplaysAvoided > 0`, `Replays == 0`, `DeviceGreedyRounds` / `DeviceGumbelRounds` > 0, the model's own adapter-forward counter > 0) while the reference arm shows replays and all fast counters at zero; and a mutant that drops the adapter inside that one forward diverges (three mutants on Vulkan, one on CPU). The unit tests build the decoder directly, with no adaptive gate, so they are deterministic by construction (the gate is the part `DOTLLM_DETERMINISTIC=1`, #2380, pins).
+
+Real model, Vulkan, same session, same process, `lorab <prompt> 96 3 plain+lora,mtp+lora,mtp,plain` (arm order reversed on odd reps, 75 s idle between prompts, `mtpAdaptive: false`, `Strix:GPU` held), 2026-12-18, decode tok/s medians:
+
+| prompt | plain | MTP | plain + adapter | MTP + adapter | MTP+adapter / plain+adapter |
+|---|---|---|---|---|---|
+| p0 | 47.7 | 64.8 | 43.2 | 52.3 | 1.21x |
+| p1 | 47.6 | 57.3 | 42.6 | 54.3 | 1.27x |
+| p2 | 47.7 | 67.3 | 42.8 | 62.3 | 1.45x |
+| p3 | 47.5 | 61.4 | 43.1 | 58.3 | 1.35x |
+
+Before: 0.79-0.95x. Now 1.21-1.45x, against 1.2-1.4x for no-adapter MTP. Ranges are tight (for example p2 62.24-62.29). Output identity vs plain + adapter: identical on p2, first difference at generated token 2 / 89 / 89 on p0 / p1 / p3 (the same first-difference tokens as before this change, and the documented Vulkan multi-row near-tie behaviour, as without an adapter). Acceptance is unchanged (p0 49 of 93 drafts, p2 56 of 78).
+
+Real hybrid model, Vulkan (Strix Halo): Ternary Bonsai 2.5 27B PQ2_0-mtp (Qwen3.5 dense hybrid, GDN + attention, embedded MTP head) with the real AtomicChat abliteration LoRA (`dotllm run prism-ml/Ternary-Bonsai-2.5-27B-GGUF --variant abliterated:atomicchat-lora -d vulkan -n 128 -t 0 --json`, `DOTLLM_DETERMINISTIC=1`, one process per run, 40 s idle between runs, arms rotated across three orderings, `Strix:GPU` held). The replay arm is the old behaviour, forced with `DOTLLM_MTP_GDN_SNAPSHOTS=0` (checkpoint + adapter replay). Decode tok/s:
+
+| arm | runs | median |
+|---|---|---|
+| plain + adapter (`--no-mtp`) | 16.6, 15.3, 18.2 | 16.6 |
+| MTP + adapter, row-snapshot fast path | 21.9, 22.6, 20.8 | 21.9 |
+| MTP + adapter, checkpoint + replay | 15.4, 15.3, 16.9 | 15.4 |
+
+Fast path 1.32x plain + adapter and 1.42x the replay path (replay alone is 0.93x plain: the loss this change removes). Drafts / accepted are 57 / 29 in all six MTP runs; all nine runs produce the same 128-token text.
 
 Output identity (greedy, vs the non-speculative arm of the same adapter state): identical on 1 of 4 prompts, first difference at generated token 2 / 89 / 89 on the others. The no-adapter MTP arm differs from plain in the same way (first difference at token 24 / 41 / 89 on three of four prompts, identical on the same prompt 2): this is the documented Vulkan multi-row near-tie behaviour (section "Vulkan: split-KV decode rows differ from verify rows"), not an adapter effect. Exact identity is gated by the CPU tests above (and by the CUDA/Vulkan suites at the fixture level).
+
+### qwen35moe under an adapter (#2291)
+
+MTP under a LoRA adapter works on the qwen35moe CPU and Vulkan hosts (the CUDA qwen35moe path has no MTP head). The adapter-applied trunk runs and the base head only proposes. On Vulkan the row-snapshot verify forward carries the adapter (`SupportsVerifyFastPathsWithAdapter`), so a rejection restores a row instead of replaying: proven by counters (0 replays, 15-16 snapshot restores vs 15-16 replays in the reference arm, identical text) with a drop-the-adapter mutant that diverges. The CPU host has no row-snapshot forward and rolls back by checkpoint + adapter replay; this host has no device argmax or Gumbel verify. No real qwen35moe model with a head exists locally, so there is no real-model A/B.
+
+### Greedy identity on the real Qwen4-35B-A3B, six prompts (#2290)
+
+`dotllm run ... -d vulkan -t 0 -n 128 --json` with `DOTLLM_DETERMINISTIC=1`, UD-Q4_K_M + Q8_0 head, default tq8 KV. MTP, MTP + SAM and forced drafting always give the same text as each other; plain decode differs from MTP on 5 of 6 prompts (code, prose, German, Chinese, JSON schema), the repetitive prompt is identical in every arm. The decisive check is `Qwen4ExpRowProbe vrows` (`DOTLLM_DEVICE_GREEDY_VERIFY=0`, `DOTLLM_PROBE_TQ=8` for the tq8 KV): `MtpSpeculativeDecoder.VerifyObserver` (null in production) hands over the exact verify-row logits of the round, which are compared with a 1-row decode of the same context.
+
+| case (KV) | gen. idx of first difference | 1-row top-2 gap | verify-row top-2 gap | max abs logit delta, top-20 / vocabulary |
+|---|---|---|---|---|
+| code (f16) | 65 | +0.080 | -0.044 | 0.57 / 0.81 |
+| prose (f16) | 21 | +0.059 | -0.078 | 0.63 / 0.78 |
+| German (f16) | 23 | +0.159 | -0.398 | 0.70 / 1.09 |
+| Chinese (f16) | 19 | +0.501 | -0.150 | 1.26 / 1.67 |
+| Chinese (tq8) | 16 | +1.100 | -0.096 | 1.33 / 2.85 |
+| JSON schema (tq8) | 34 | +0.352 | -0.394 | 1.04 / 1.22 |
+
+Every divergence is a top-2 whose gap the verify forward's logits move by more than the gap (the verify row's top-1 is the MTP token each time). The shift, 0.6-1.3 on the top-20 (tails to 2.9 over the vocabulary), matches the #909 measurement (mean max 0.54-0.63, tails to 1.6).
+`layerdiv` (default config, UD-Q4_K_M, prompts 0/1/3, 3 verify rows vs 1-row on identical state): a 1-row verify forward through `ForwardWithRecurrentSnapshots` is bit-identical to plain decode in all 40 layers, a 2-row one differs from layer 0 on (relative 2e-3..2.7e-2 at the largest residual element) and the absolute difference then stays flat through layers 0-7 (no later jump). So the row-count dependence enters at the first layer; with `DOTLLM_VK_Q4E_MOE_FUSED=0 DOTLLM_VK_Q4E_COMBINE_FUSED=0` layer 0 is still 1.9e-3..2.6e-2, not the 1.9e-7 the #909 write-up recorded, so the fused single-token MoE chain is no longer the (only) first-order source at layer 0 on current dev; which op it is has not been isolated (the host has no sub-layer taps).
+
+**Forced drafting never engages on a real BPE vocabulary.** `--json` now reports `speculative_sources` (forced / suffix rounds, drafted, accepted) and the `run` panel prints the same line. On the JSON-schema prompt and on a GBNF grammar made of literal text, `DOTLLM_SPEC_FORCED=1` gave 0 forced rounds: the mask never has exactly one legal token because every prefix of a literal is also a token (the documented 0.0% of single-legal-token states). Forced drafting needs a canonical-tokenisation rule to fire on such vocabularies.
+
+### Naming the op: layer-0 sub-layer taps (#2290)
+
+`Qwen4ExpRowProbe tapdiv <prompt> <R> <skip> <layer>` runs a 1-row forward and an R-row
+`ForwardWithRecurrentSnapshots` of the same token and context and compares row 0 tap by tap.
+Taps (`Q4Tap`, `VulkanQwen3MoeHybridTransformerModel.SubLayerTaps.cs`) are null in production
+(`Q4TapLayer = -1`): residual in, GrRead output, GDN in-proj/scan/gate/out-proj outputs,
+router logits, MoE in/out, post-mixer and post-MoE residuals. Control: R=1 is bit-identical on
+all 21 taps. Layer 0, UD-Q4_K_M, Vulkan, Strix Halo.
+
+| tap (row 0, R=2/3 vs 1 row) | default | `GR_DOWN_INJECT_PAIR=0` | `PAIR=0 MOE_FUSED=0 COMBINE_FUSED=0` |
+|---|---|---|---|
+| `blk.res_in` | identical | identical | identical |
+| `blk.mixer_in` (GrRead) | max abs 4.3e-3..0.24 (rel 5e-4..4e-2) | 4.8e-7 (rel ~1e-7) | 4.8e-7 (rel ~1e-7) |
+| `gdn.scan_out` | rel 1.5e-4..2.5e-3 | 4e-9 | 4e-9..7e-9 |
+| `blk.ffn_in` | rel 7e-3..1.6e-2 | ~4e-7 | 2e-7..4e-7 |
+| `moe.out` | rel 2.4e-3..2.7e-2 | 9e-4..1.2e-3 (rel ~1e-3) | 6e-8..1.2e-7 (rel ~1e-7) |
+| `blk.res_post_moe` | rel 2e-3..2.7e-2 | rel 7e-4..1.3e-3 | rel ~1.2e-7..1.9e-7 |
+
+Two row-count-dependent kernel selections, both expected kernel differences (not a norm, scan
+or router bug; scan and router are row-independent given identical inputs):
+
+1. **GrRead down+inject** (first jump, ~1e-7 to ~1e-3..1e-1). At n=1 the pair path
+   (`Q4RecordGrDownInjectPair`, #2239 D2, 2026-12-05, `DOTLLM_VK_Q4E_GR_DOWN_INJECT_PAIR`) is one
+   GEMV on the F32 normalised activations; at n>=2 the activations are quantised to Q8_1
+   (`Q4PrepareQ8Rows`) and fed to the GEMMs. Newer than #909, which is why #909 recorded 1.9e-7
+   at layer 0 and the figure is no longer reproducible with only the MoE switches off.
+2. **MoE** (second jump, ~1e-3): fused single-token chain at n=1 vs the indexed/grouped
+   Q8_1-activation path at n>=2 (#909 item 3).
+
+With both selections forced to the multi-row family every tap is ULP-level (<=2e-7 rel).
+So verify rows differ from decode by the Q8_1 activation digitisation, which is why near-tie
+greedy positions flip (see the six-prompt table above). Making identity exact would mean
+running n=1 through the Q8_1 family (switches above), at a decode-speed cost.
+
+CUDA (code reading only, not measured): `Q4GrReadFrom` has no F32 pair special case (Q4FakeQ8
+rounding for every row count), but `Q4Gemm` switches at rows==1 from the quantised GEMV
+(MMQ/GEMV) to dequant-to-F16 + cuBLAS at rows>1, so it has an n=1 vs n>=2 kernel-family split
+of a different kind.
+
+End to end with all three switches forced to the multi-row family (`PAIR=0 MOE_FUSED=0 COMBINE_FUSED=0`,
+prompts 1-4, 128 greedy tokens, default tq8 KV): plain and MTP text still differ on all four
+(first differing character 414, 85, 130, 29). Removing the two large selections does not restore
+identity: the residual ULP-level row-shape drift (<=2e-7 per tap) is digitised by Q8 activation
+quantisation in the 39 later layers, the #909 mechanism. Identity under MTP is therefore not
+achievable without a row-count-invariant kernel set; it is a documented expected difference.
+
+### Muse Glimmer 1.5 on CPU, CUDA and Vulkan (#2430, epic #2404)
+
+`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (arch `dflash`, 5 layers, hidden 6656, 32/8 heads x 128, block 16, conv kernel 2 / group 16, selector
+rank 256 / top-k 16, sliding window 2048) drafts for the `muse-glimmer` dense trunk. It rides the existing DFlash2 drafter and the MTP slot
+(`MtpSpeculativeDecoder` verifies and rolls back); what this adds is the attach on the generic dense hosts, which had no DFlash support:
+
+- **Taps.** The drafter conditions on the target's layer *inputs* (`target_layers` [2,14,26,38,50] are inputs, i.e. `PostLayer` of layer-1, as in
+  the GGUF's llama.cpp convention), delivered through `IHiddenStateTapHost` (`TapRows.All`, F32 rows) on all three hosts. A shifted tap changes the
+  drafts and an independent tap reproduces the state's rows (`MuseGlimmerDFlashKit` and `MuseGlimmerDFlashTests`, mutant-checked).
+- **Embedding and head.** The block embedding is the target's raw `token_embd` row (no embedding RMSNorm, no scale) and the head is the target's
+  `output` matrix with no `logit_scale` and no soft-cap, as in llama.cpp `dflash.cpp`. `DOTLLM_DFLASH_EMBED_NORM=1` (CPU) applies the unit RMSNorm
+  for an A/B; `DOTLLM_DFLASH_ZERO_CONTEXT=1` zeroes the injected taps (a mutant: acceptance must collapse, text must not change).
+- **Precision rules.** Q4_K matrices are read in place on every host. The BF16 convolution / selector projections are read in place too: CUDA has
+  `dflash_gemv_bf16_multi_f32` / `dflash_gemv_f16_multi_f32` (widened in registers, 2 bytes per element on the device; the earlier widen-to-F32 scratch
+  was removed), Vulkan keeps BF16 and Q4_K native on the device (an upload that would widen to F32 throws instead). The CUDA head is F16 on the
+  device, widened on the host.
+- **Row cap.** A 16-row block verifies 16 rows, so the CUDA all-row logits cap `MaxLogitRows` went 8 -> 16: the F16 row-logits buffer grows from
+  8 x vocab x 2 to 16 x vocab x 2 bytes (Muse vocab 202,048: 3.2 MiB -> 6.2 MiB, +3.1 MiB; allocated on the first multi-row forward only). The
+  Vulkan generic host lifts its tap guard for all-row heads (a DFlash verify taps layer inputs only; PreFinalNorm / PreLmHead taps still refuse).
+- **Tests.** The same synthetic gates run on each host: token identity with plain greedy with both accepts and rejects, zeroed-fc drafter keeps the
+  text, shifted taps change the drafts. `OpenRoundsInject_*` compares the drafts right after each multi-row verify round with those of a drafter fed
+  every row in one prefill. All three hosts pass: CPU, CUDA (RTX 3060: `OpenRoundsInject_Cuda`, `PauseAndResume_Cuda`, `SharedGates_Cuda`, `CudaDFlashTests`)
+  and Vulkan (Strix). The Vulkan suite also holds `DraftsMatchTheCpuHost_Vulkan` and the opt-in real-model gate described below.
+- **Bug found by the real model (Vulkan).** The first real-model Vulkan run accepted 1.0 to 1.3 tokens per round against the CPU's 1.4 to 5.7, with greedy text
+  identical to plain decode (a wrong draft costs nothing in correctness, so only acceptance can show it). Cause: a 2..16-row forward on the generic Vulkan host takes
+  the all-row head path, which returned before delivering its deferred hidden-state taps, so no verify round ever injected its target features and every draft block
+  after the prompt ran on a stale context. Localised by comparing the taps and the draft blocks of both hosts on the same prompt (taps agreed to 1.5 to 6%, block 1
+  agreed, block 2 did not, the second forward delivered no taps), fixed in `VulkanTransformerModel.cs`, and guarded by `OpenRoundsInject_*`, which fails with the
+  fix reverted (mutant check: the drafter proposes `[95,51,27]` where a fully-fed drafter proposes `[0,28,64]`). The earlier pause test could not see it: it compares
+  after 14 single-row rounds, past the drafter's context window. CUDA delivers taps in the wrapper around the whole forward and does not have the fault. The
+  Qwen3-hybrid and Nemotron-H Vulkan hosts record their taps inside their own forward and finish them after the last submit on every path (read, not changed).
+- **Default K on Vulkan is 8.** A 16-row verify costs 1.6 to 1.8 plain steps against about 1.2 to 1.5 for 8 rows, and acceptance beyond the 8th draft is rare.
+  `DFlashDrafter.DefaultDrafts` (set by the Vulkan host) is the default, an explicit `--speculative-k` / `DOTLLM_MTP_K` always wins (`IMtpDraftWidth`), and
+  `DOTLLM_DFLASH_DRAFT` wins over both. CPU and CUDA keep the full block (not measured).
+
+Vulkan (Strix, same files, greedy, gate off, K=15 / 8 / 4; tokens per round counted from the draft dump, `.docs/dflash_accept.sh`) after the fix:
+
+| prompt | tokens/round K=15 | K=8 | K=4 | CPU K=15 (above) |
+|---|---|---|---|---|
+| 1 Fibonacci | 7.0 | 6.2 | 4.4 | 5.7 |
+| 2 sky | 2.6 | 2.6 | 2.5 | 2.5 |
+| 3 planets | 6.5 | 6.5 | 4.7 | 5.6 |
+| 4 French | 1.5 | 1.5 | 1.3 | 1.4 |
+
+Before the fix Vulkan read 1.3, 1.0, 1.3, 1.0. Round cost on Vulkan (prompt 2, ms; one plain step is about 93): K=15 draft 53 + verify 154 = 208; K=8 38 + 136 = 174;
+K=4 35 + 111 = 152, so break-even is 2.2, 1.9 and 1.6 tokens per round.
+
+Decode tok/s on Vulkan, 64-token arms, 45 s idle between, interleaved (plain, K=8, K=15 rotated), 3 repeats, start temperatures 93 to 99 C (range over repeats;
+`.docs/dflash_vk_k_bench.sh`):
+
+| prompt | plain | K=8 | K=15 |
+|---|---|---|---|
+| 1 | 10.4-12.1 | 37.7-40.1 | 39.1-40.5 |
+| 2 | 11.2-11.7 | 17.6-18.2 | 12.4-16.8 |
+| 3 | 11.1-11.5 | 30.8-32.9 | 28.3-30.8 |
+| 4 | 10.8-11.0 | 7.5-9.7 | 8.9-9.1 |
+
+256 tokens (one arm, prompt 1; prompt 2 ends at 59 tokens): plain 11.9, K=8 43.5, K=15 42.9 tok/s. K=8 wins or ties on prompts 1 to 3; prompt 4 (a 20-token reply with
+1.4 tokens per round) loses at every K and is the gate's job. Generated text equals plain greedy on every one of the 42 arms (whitespace-insensitive: the trace
+lines split the console text).
+
+Gate on (adaptive default, default K=8, `.docs/dflash_vk_gate_bench.sh`, same method): a block drafter keeps its context while paused, so its close is reversible:
+it is decided on the rounds that actually ran (at least 3 rounds, a window of at least 2 counted rounds slower than plain by 4%), a fresh close is confirmed or
+withdrawn against two plain rounds measured now (heat moves the plain reference), and a probe reopens it. Final code (`b9b9bcac3`), 2 interleaved repeats, text
+identical to plain greedy in 8 of 8 arms: prompt 1 28.8 / 29.5 tok/s against plain 11.4 / 11.5 (2.5x); prompt 4 (a 20-token reply) 9.20 / 9.31 against 10.39 / 10.22,
+i.e. 9-10% slower (decode 2174 / 2149 ms against 1925 / 1956 ms). Earlier head, 2-3 repeats: prompt 1 2.7x, prompt 2 1.2-1.3x, prompt 3 2.0x. The loss on prompt 4
+is the trial itself: 8 calibration rounds cost nothing (plain), then the first-use round takes 223 ms (plain about 97), rounds 2 and 3 emit one token at about 162 ms,
+and the gate closes after round 3: about 126 + 64 + 64 = 254 ms against a measured 230 ms. `MtpWarmUp` (below) targets the first-use part.
+
+**Block-drafter warm-up (`MtpWarmUp`).** Once per model, between prefill and the first decode round, a block drafter runs one throw-away draft and one K+1 row forward
+(KV rolled back, nothing kept), so no timed round is the first at that draft or verify shape. It moves the pipeline-creation cost (about 60 ms on Vulkan) out of the
+timed rounds; it does not remove it from the request's wall time unless something else (a server warm-up request) pays it first. `DOTLLM_MTP_WARMUP=0` disables it.
+Tested by `TextGeneratorBlockDrafterGateTests` (once per model, rolled back, not for a non-block drafter; three mutants killed). Re-measured on Vulkan at `99d42297e` (2 interleaved repeats, text identical in 8 of 8 arms, start 49-57 C, another agent's build was running on the CPU): prompt 1 28.2 / 29.3 tok/s against plain 11.2 / 10.95 (2.6x); prompt 4 8.80 / 9.32 against 8.38 / 10.13, i.e. +5% and -8% (the first plain arm ran slow, so the pair is noisy). The first-use round fell from 223 to 211 ms against a steady 173-180 ms (about 30 ms over steady, 62 before), so the warm-up removed about half of the first-use cost; the loss that remains is the two one-token rounds before the close, which depend on the reply length (20 tokens against a 64-token cap) and cannot be predicted from tokens remaining.
+
+Real-model figures (Muse-Glimmer-1.5-30B-INT4-Q4_K + the 1.9 GB DFlash2 Q4_K drafter, Strix CPU, greedy, 64-token arms capped by the model's own end of turn,
+`DOTLLM_MTP_ADAPTIVE=0`, K=15; `.docs/dflash_cpu_bench.sh`, 100 s idle between arms, CPU load 5-16% at each start, start temperature 78-98 C so
+several arms are thermally throttled). Generated text equals plain greedy decode on 4 of 4 prompts and on every mutant arm.
+
+| prompt | tokens | drafts | tokens/round | plain tok/s | DFlash tok/s | zero-context drafts | embed-norm drafts |
+|---|---|---|---|---|---|---|---|
+| 1 Fibonacci function | 63 | 11 | 5.7 | 5.97 | 6.9 | 57 (1.1/round) | 13 (4.8/round) |
+| 2 sky is blue | 60 | 24 | 2.5 | 5.68 | 2.7 | n/a | n/a |
+| 3 list the planets | 28 | 5 | 5.6 | 3.83 (98 C start) | 6.5 | 25 (1.1/round) | 6 (4.7/round) |
+| 4 French translation | 20 | 14 | 1.4 | 5.57 | 1.8 | n/a | n/a |
+
+The zero-context mutant (taps zeroed before injection) collapses acceptance to the floor (about one token per round) with identical text, so the
+acceptance seen in the normal arm comes from the injected target layer inputs. The embed-norm A/B (unit RMSNorm on the block embedding) is
+slightly worse (13 vs 11 and 6 vs 5 drafts), which supports the raw `tok_embd` rows chosen above. On CPU a draft costs about 270-310 ms and an
+inject about 10-15 ms per row batch, so DFlash wins only where acceptance is high (prompts 1 and 3, up to 1.15x plain at the same temperature; prompt 3's
+plain arm started hot, so its 1.7x is not comparable) and loses where it is low (prompts 2 and 4: 0.47x and 0.32x). Timings are indicative only (thermal state varied by 20 C).
+
+CPU gate on (adaptive default, `mtpTokens > 0` in every gate arm, cool starts 54-69 C, 2 interleaved repeats, text identical to plain in 4 of 4 pairs;
+`.docs/dflash_cpu_gate2.sh`): prompt 1 plain 5.78 / 5.63 against gate 6.93 / 7.05 tok/s (1.23x / 1.25x), prompt 3 plain 5.60 / 5.58 against 6.83 / 6.90 (1.22x / 1.24x).
+The earlier CPU gate arms never drafted (the size prior started every request on plain decode; `MtpGatePriorBytes` is now unbounded when a DFlash drafter is attached).
+The opt-in `VulkanMuseRealDFlashAcceptanceTests` passes (Vulkan within 10% of CPU tokens per round on 4 prompts, K=8, 16 min).
 
 ### Budget-matched 2-branch verify: gate measurement (issue #2291, phase 3) -- NO-GO
 
@@ -2160,3 +2451,5 @@ Measured with `Qwen4ExpRowProbe branchgate all 256 <k>` (4 campaign prompts, 256
 | 4 | 433 | 2.333 | 15.0% | 8.5% of rounds (57% of rejections) | 2.3% | +2.7% | +3.7% |
 
 A hit turns a one-token round into at least two (B1, then the target's token after it); trimming A by a row costs a round that accepted every draft its bonus token. Even crediting B a second accepted token on every hit (P(hit) x 2 = 17% of rounds, +7.3% tokens per round before any cost) the trim of two rows at K = 4 costs the 29 four-token and 10 five-token rounds one or two tokens each (-4.9% tokens per round) and the head's extra draft step costs wall time. The gate is not met: **not built**. The first draft is already accepted 85-86% of the time, so there is little for a second branch to recover.
+
+Measured before the MTP draft confidence gate (#2373) landed, and the hook forces the host-logits draft path, which bypasses that gate (it only runs on the device-argmax path); the numbers describe the ungated first draft.

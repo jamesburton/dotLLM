@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using DotLLM.ChunkCache;
 using DotLLM.ChunkReuse.Store;
 using Xunit;
@@ -96,7 +97,7 @@ public sealed partial class ChunkCacheCliTests : IClassFixture<ChunkCacheCliTest
         Assert.Null(index.LoadNote);
         Assert.Equal(distinct, index.DistinctKeyCount);
         Assert.Equal(index.ReferencedKeys().OrderBy(k => k.Hex).ToArray(), store2.Keys().OrderBy(k => k.Hex).ToArray());
-        Assert.True(index.Status(store2).IsUpToDate);
+        Assert.True(index.Status(store2, null, new DotLLM.ChunkReuse.CodeCorpus.SymbolChunker(model.Tokenizer, 64).AlgorithmVersion).IsUpToDate);
         // The source and root are recorded for status/select.
         string config = File.ReadAllText(Path.Combine(store, StoreLayout.ConfigFileName));
         Assert.Contains("\"source_kind\": \"directory\"", config, StringComparison.Ordinal);
@@ -238,6 +239,22 @@ public sealed partial class ChunkCacheCliTests : IClassFixture<ChunkCacheCliTest
 
     // ------------------------------------------------------------------------------------------------ status
 
+    /// <summary>Removes every property called <paramref name="name"/> from <paramref name="node"/> and everything under it; returns how many.</summary>
+    private static int RemoveProperty(JsonNode? node, string name)
+    {
+        int removed = 0;
+        if (node is JsonObject obj)
+        {
+            if (obj.Remove(name)) removed++;
+            foreach (KeyValuePair<string, JsonNode?> kv in obj.ToArray()) removed += RemoveProperty(kv.Value, name);
+        }
+        else if (node is JsonArray arr)
+        {
+            foreach (JsonNode? item in arr) removed += RemoveProperty(item, name);
+        }
+        return removed;
+    }
+
     [Fact]
     public void IndexCutByAnOlderChunkerAlgorithm_StatusSaysStale_AndBuildReChunksIt()
     {
@@ -252,7 +269,12 @@ public sealed partial class ChunkCacheCliTests : IClassFixture<ChunkCacheCliTest
         string indexFile = Assert.Single(Directory.GetFiles(store, "index-*.json"));
         string text = File.ReadAllText(indexFile);
         Assert.Contains("\"chunkerVersion\":2", text, StringComparison.Ordinal);
-        File.WriteAllText(indexFile, text.Replace("\"chunkerVersion\":2,", "", StringComparison.Ordinal));
+        // Parse and remove the property wherever it is (independent of property order and spacing), not a string replace.
+        JsonNode root = JsonNode.Parse(text)!;
+        Assert.True(RemoveProperty(root, "chunkerVersion") > 0); // control: there was something to strip
+        string older = root.ToJsonString();
+        Assert.DoesNotContain("chunkerVersion", older, StringComparison.Ordinal);
+        File.WriteAllText(indexFile, older);
 
         var before = Cli(["status", .. common, "--strict", "--json"]);
         Assert.Equal(3, before.Code);

@@ -1,0 +1,85 @@
+#version 450
+#extension GL_EXT_integer_dot_product        : require
+#extension GL_KHR_shader_subgroup_basic      : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Q4_K MMVQ decode GEMV, 16 weights per lane (#2425 D3): the matmul_q4_k_mmvq.comp contract (Q8_1 activations from quantize_q8_1,
+// y[m] = sum_k W[m,k] x[k], one wave32 workgroup per output row, one subgroupAdd), with llama.cpp mul_mat_vecq's K-quant layout
+// (K_PER_ITER 16): lane L of the wave owns 16 consecutive weights of ONE 32-element sub-block, so per 16 weights it issues four
+// loads (the 16-byte block header {dm, scales[12]}, the 16-byte quant run, the 16-byte activation run, the sub-block's (d_x, s)),
+// against ~10 for the 8-weights-per-lane layout of matmul_q4_k_mmvq.comp (#991: on gfx1151 the load-instruction count, not the
+// access pattern, bounds these GEMVs). 16 lanes cover a super-block, so a wave consumes two per step; the loop is unrolled by two.
+//
+// Lane mapping inside a super-block (lane l = 0..15): sub-block j = l / 2, half h = l % 2 (elements 16h .. 16h+15 of sub-block j).
+// Sub-block j lives in the qs pair p = j / 2 (bytes 32p .. 32p+31): low nibbles for even j, high nibbles for odd j. Its elements
+// 16h .. 16h+15 are bytes 32p + 16h .. +15, i.e. qs uints 8p + 4h .. +3: a 16-byte-aligned uvec4 (144 and 16 are multiples of 16).
+// The sub-block's min term (-dmin * min * s) is independent of the weights: each of its two lanes adds half of it.
+// Arithmetic per sub-block is the same as matmul_q4_k_mmvq.comp (d*sc*(d_x*dot) - dmin*mn*s); only the partial-sum grouping and the
+// float summation order differ, so results agree to float rounding, not bit for bit.
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufW   { uvec4 weight4[]; }; // Q4_K blob, 9 uvec4 per 144-byte super-block
+layout(set = 0, binding = 1, std430) readonly  buffer BufXq  { uvec4 xq4[]; };     // [K/16] packed int8 activations
+layout(set = 0, binding = 2, std430) readonly  buffer BufXds { vec2  xds[]; };     // [K/32] (d_x, s)
+layout(set = 0, binding = 3, std430) writeonly buffer BufY   { float y[]; };       // [M]
+
+layout(push_constant) uniform PushConstants {
+    uint M;            // output rows
+    uint K;            // columns (multiple of 256)
+    uint blocksPerRow; // = K / 256
+    uint pad;
+} pc;
+
+const uint BLOCK_U4 = 9u;   // 144 bytes / 16
+
+// (scale, min) of sub-block j (0..7) from the three scales words (get_scale_min_k4, word form as llama.cpp get_dm_scale).
+vec2 scaleMin(uvec4 hdr, uint j) {
+    uint s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
+    uint sh = (j & 3u) * 8u;
+    uint sc, mn;
+    if (j < 4u) {
+        sc = (s0 >> sh) & 63u;
+        mn = (s1 >> sh) & 63u;
+    } else {
+        sc = ((s2 >> sh) & 0xFu) | (((s0 >> sh) >> 6u) & 3u) << 4u;
+        mn = ((s2 >> (sh + 4u)) & 0xFu) | (((s1 >> sh) >> 6u) & 3u) << 4u;
+    }
+    return vec2(float(sc), float(mn));
+}
+
+float blockPart(uint rowU4, uint b, uint l) {
+    uint j = l >> 1u, h = l & 1u, p = j >> 1u;
+    uint base = rowU4 + b * BLOCK_U4;
+    uvec4 hdr = weight4[base];                           // dm, scales[0..11]
+    uvec4 q = weight4[base + 1u + 2u * p + h];            // qs uints 8p + 4h .. +3
+    uint shift = (j & 1u) * 4u;
+    uvec4 nib = (q >> shift) & uvec4(0x0F0F0F0Fu);
+    uvec4 xa = xq4[b * 16u + j * 2u + h];                 // activations 32j + 16h .. +15 of this super-block
+    int dot = dotPacked4x8EXT(int(nib.x), int(xa.x)) + dotPacked4x8EXT(int(nib.y), int(xa.y))
+            + dotPacked4x8EXT(int(nib.z), int(xa.z)) + dotPacked4x8EXT(int(nib.w), int(xa.w));
+    vec2 dm = unpackHalf2x16(hdr.x);                      // (d, dmin)
+    vec2 sm = scaleMin(hdr, j);
+    vec2 ds = xds[b * 8u + j];                            // (d_x, s)
+    return (dm.x * sm.x) * (ds.x * float(dot)) - (dm.y * sm.y) * ds.y * 0.5;
+}
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.M) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint l = lane & 15u;          // lane within its super-block
+    uint half_ = lane >> 4u;      // which of the two super-blocks of a step
+    uint rowU4 = m * pc.blocksPerRow * BLOCK_U4;
+
+    float acc0 = 0.0, acc1 = 0.0;
+    uint b = half_;
+    for (; b + 2u < pc.blocksPerRow; b += 4u) {
+        acc0 += blockPart(rowU4, b, l);
+        acc1 += blockPart(rowU4, b + 2u, l);
+    }
+    if (b < pc.blocksPerRow) acc0 += blockPart(rowU4, b, l);
+
+    float total = subgroupAdd(acc0 + acc1);
+    if (subgroupElect())
+        y[m] = total;
+}

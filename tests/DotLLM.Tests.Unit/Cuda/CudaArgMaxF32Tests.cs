@@ -61,6 +61,48 @@ public sealed class CudaArgMaxF32Tests
         }
     }
 
+    /// <summary>#2239 M2: the optional confidence output is the argmax token's softmax probability (double-precision host reference), and asking for it leaves the id untouched.</summary>
+    [SkippableTheory]
+    [InlineData("random")]
+    [InlineData("tie-same-thread")]
+    [InlineData("max-at-last")]
+    [InlineData("short-100")]
+    [InlineData("short-1")]
+    [InlineData("boosted")]
+    public void DeviceConfidence_MatchesDoubleSoftmax_AndArgMaxUnchanged(string name)
+    {
+        Skip.IfNot(IsCudaDriverPresent(), "No CUDA GPU available");
+        string? ptxDir = FindPtxDir();
+        Skip.If(ptxDir is null, "PTX files not found");
+        Skip.IfNot(File.Exists(Path.Combine(ptxDir!, CudaArgMaxF32.PtxFileName)), "argmax_f32.ptx not generated");
+
+        float[] x = name == "boosted" ? Build("random") : Build(name);
+        if (name == "boosted") x[77_777] = 12.5f;   // a moderate top-1 probability (not ~0, not ~1)
+        int expected = TensorPrimitives.IndexOfMax((ReadOnlySpan<float>)x);
+        double max = x[expected], sum = 0;
+        foreach (float v in x) sum += Math.Exp(v - max);
+        double expectedProb = 1.0 / sum;
+
+        using var ctx = CudaContext.Create(0);
+        using var stream = CudaStream.Create();
+        using var argmax = CudaArgMaxF32.TryLoad(ptxDir!);
+        Assert.NotNull(argmax);
+        nint d = Upload(x);
+        try
+        {
+            argmax!.Launch(d, x.Length, stream.Handle);
+            stream.Synchronize();
+            int idOff = argmax.Result;
+            argmax.Launch(d, x.Length, stream.Handle, withConfidence: true);
+            stream.Synchronize();
+            Assert.Equal(expected, idOff);
+            Assert.Equal(expected, argmax.Result);
+            Assert.True(Math.Abs(argmax.Confidence - expectedProb) <= 1e-4 * expectedProb + 1e-30,
+                $"{name}: device {argmax.Confidence:R}, double softmax {expectedProb:R}");
+        }
+        finally { CudaDriverApi.cuMemFree_v2(d); }
+    }
+
     private static float[] Build(string name)
     {
         var rng = new Random(0x486 + name.Sum(c => (int)c) * 31 + name.Length);   // stable across runs

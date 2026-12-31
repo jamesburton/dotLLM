@@ -1,0 +1,47 @@
+#version 450
+// Embedding-site LoRA, stage 1 (#2333): a column GATHER of the down factor.
+//
+// tmp[t, r] = B[r, tok[t]]        (exact copy of the factor element into an F32 tmp)
+//
+// PEFT's lora_embedding_A is [rank, vocab]; the delta of token t is scale * A_up * B[:, t], so stage 1 is not a GEMV but a gather of one column per
+// token. The scale (alpha / rank) is already folded into B at upload. The F32 tmp is deliberate (never the BF16 tmp default of the linear sites): the gather
+// is an exact copy, and the following stage (lora_delta_gemv_fused_*, tmp F32) accumulates in F32.
+//
+//   tok:  [rows] int32 token ids (validated on the host)
+//   B:    [rank, vocab] row-major, element e = r * vocab + tok;  fmt 2 = F32, 0 = IEEE half, 1 = bfloat16 (16-bit packed in uint words)
+//   tmp:  [rows, rank] F32
+// Dispatch: workgroup (WG,1,1), groupCount (ceil(rows * rank / WG), 1, 1); one thread per (t, r).
+
+#define WG 64
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly  buffer BufTok { int tok[]; };
+layout(set = 0, binding = 1, std430) readonly  buffer BufB   { uint bWeight[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufTmp { float tmp[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint vocab;
+    uint rank;
+    uint rows;
+    uint fmt;
+} pc;
+
+float loadB(uint e) {
+    if (pc.fmt == 2u) return uintBitsToFloat(bWeight[e]);
+    uint word = bWeight[e >> 1];
+    if (pc.fmt == 0u) {
+        vec2 h = unpackHalf2x16(word);
+        return (e & 1u) == 0u ? h.x : h.y;
+    }
+    uint bits = ((e & 1u) == 0u ? word : (word >> 16)) & 0xFFFFu;
+    return uintBitsToFloat(bits << 16);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.rows * pc.rank) return;
+    uint t = i / pc.rank;
+    uint r = i - t * pc.rank;
+    tmp[i] = loadB(r * pc.vocab + uint(tok[t]));
+}

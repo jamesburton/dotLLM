@@ -547,6 +547,7 @@ public sealed unsafe partial class CudaLfm3TransformerModel : IModel
         fixed (int* p = ids) CudaDriverApi.cuMemcpyHtoDAsync_v2(idDev, (nint)p, (nuint)(R * sizeof(int)), streamH).ThrowOnError();
         fixed (int* p = positions) CudaDriverApi.cuMemcpyHtoDAsync_v2(posDev, (nint)p, (nuint)(R * sizeof(int)), streamH).ThrowOnError();
         EmbedRows(ids, idDev, hidden, R);
+        if (_activeLora is not null) _modelSite!.ApplyEmbedding(_loraWeights, idDev, hidden, hiddenIsF16: false, R, streamH);   // #2332: before the tap, no embedding scale on this model
         Tap("embed", positions[0], hidden, R * H);
 
         for (int i = 0; i < _layers.Length; i++)
@@ -589,6 +590,7 @@ public sealed unsafe partial class CudaLfm3TransformerModel : IModel
         _kernels.LaunchRmsNormF32(headIn, _outputNorm, headIn, H, eps, headRows, streamH);
         nint logits = Scratch("logits", (long)headRows * Config.VocabSize * sizeof(float));
         Project(_output, headIn, logits, headRows);
+        if (_activeLora is not null) _modelSite!.ApplyHead(_loraWeights, headIn, logits, f16: false, headRows, streamH);   // #2332: on the raw logits
         _stream.Synchronize();
         CudaDriverApi.cuMemcpyDtoH_v2(result.DataPointer + (nint)((long)resultRow * Config.VocabSize * sizeof(float)), logits, (nuint)((long)headRows * Config.VocabSize * sizeof(float))).ThrowOnError();
     }

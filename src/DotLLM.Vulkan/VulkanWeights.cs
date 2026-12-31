@@ -393,6 +393,11 @@ internal sealed class VulkanWeights : IDisposable
 
         public readonly VulkanDevice.Buffer? QBias, KBias, VBias, OBias;
 
+        /// <summary>Muse Glimmer sigmoid attention-output gate <c>[QDim x hidden]</c> (#2410), read in place in its GGUF quant type; null elsewhere.</summary>
+        public readonly VulkanDevice.Buffer? AttnGate;
+        public readonly QuantizationType AttnGateDeviceQuantType;
+        public readonly int AttnGateOutputDim, AttnGateInputDim;
+
         /// <summary>
         /// Per-head Q/K RMSNorm weights [headDim] (Gemma-4, Qwen3). Applied per
         /// head as <c>rmsnorm(rowCount = seqLen*numHeads, n = headDim)</c> before
@@ -489,8 +494,10 @@ internal sealed class VulkanWeights : IDisposable
             Gemma4LayerBuffers? gemma4 = null,
             VulkanDevice.Buffer? qNorm = null,
             VulkanDevice.Buffer? kNorm = null,
-            VulkanDevice.Buffer? attnSinks = null)
+            VulkanDevice.Buffer? attnSinks = null,
+            VulkanDevice.Buffer? attnGate = null, QuantizationType attnGateQt = QuantizationType.F32, int attnGateM = 0, int attnGateK = 0)
         {
+            AttnGate = attnGate; AttnGateDeviceQuantType = attnGateQt; AttnGateOutputDim = attnGateM; AttnGateInputDim = attnGateK;
             AttnSinks = attnSinks;
             AttnNormWeight = attnNorm;
             QNormWeight = qNorm;
@@ -520,6 +527,7 @@ internal sealed class VulkanWeights : IDisposable
             Q.Dispose(); K.Dispose(); V.Dispose(); O.Dispose();
             QBias?.Dispose(); KBias?.Dispose(); VBias?.Dispose(); OBias?.Dispose();
             QNormWeight?.Dispose(); KNormWeight?.Dispose();
+            AttnGate?.Dispose();
             AttnSinks?.Dispose();
             PostAttnNormWeight?.Dispose();
             PostFfnNormWeight?.Dispose();
@@ -711,7 +719,7 @@ internal sealed class VulkanWeights : IDisposable
         }
         else
         {
-            if (!KeepEmbedQ8_0OnDevice(weights.TokenEmbedQuantType, weights.HiddenSize, spvDir)
+            if (!KeepEmbedPackedOnDevice(weights.TokenEmbedQuantType, weights.HiddenSize, spvDir)
                 && VulkanChunkedRowTable.NeedsChunking(device, weights.VocabSize, (long)weights.HiddenSize * sizeof(float)))
             {
                 // #778: widened table over maxStorageBufferRange -> row chunks (CPU-widened per chunk).
@@ -827,6 +835,13 @@ internal sealed class VulkanWeights : IDisposable
                 kBias = UploadOptionalVec(device, vecStaging, lw.KBias);
                 vBias = UploadOptionalVec(device, vecStaging, lw.VBias);
             }
+            // Muse Glimmer (#2410): the gate GEMM reads the quantized blocks in place like every other projection.
+            VulkanDevice.Buffer? attnGate = null;
+            var attnGateDeviceQt = QuantizationType.F32;
+            long attnGateBytes = 0;
+            if (lw.AttnGateWeight != 0)
+                attnGate = UploadMatrix(device, staging, lw.AttnGateWeight, lw.AttnGateQuantType, lw.AttnGateOutputDim, lw.AttnGateInputDim,
+                    dequantToFp32, $"blk.{firstLayer + i}.attn_gate.weight", out attnGateDeviceQt, out attnGateBytes);
             var o = UploadMatrix(device, staging, lw.OWeight, lw.OQuantType, lw.OOutputDim, lw.OInputDim,
                 dequantToFp32, $"blk.{firstLayer + i}.attn_output.weight", out var oDeviceQt, out long oBytes);
             var oBias = UploadOptionalVec(device, vecStaging, lw.OBias);
@@ -988,9 +1003,10 @@ internal sealed class VulkanWeights : IDisposable
                 postAttnNorm, postFfnNorm,
                 attnSubNorm, ffnSubNorm,
                 mla, moe, gemma4,
-                qNorm, kNorm, attnSinks);
+                qNorm, kNorm, attnSinks,
+                attnGate, attnGateDeviceQt, lw.AttnGateOutputDim, lw.AttnGateInputDim);
 
-            totalBytes += qBytes + kBytes + vBytes + oBytes
+            totalBytes += qBytes + kBytes + vBytes + oBytes + attnGateBytes
                 + gateBytes + upBytes + downBytes;
         }
 
@@ -1076,6 +1092,11 @@ internal sealed class VulkanWeights : IDisposable
     /// different capability from having a dense matmul kernel for it. Adding a
     /// type here without its gather shader silently corrupts every embedding row.
     /// </remarks>
+    internal static bool KeepEmbedPackedOnDevice(QuantizationType qt, int hiddenSize, string? spvDir)
+        => KeepEmbedQ8_0OnDevice(qt, hiddenSize, spvDir)
+           || (qt != QuantizationType.Q8_0 && Kernels.EmbedGatherF32Kernel.IsSupported(qt, hiddenSize, spvDir));
+
+    /// <summary>Q8_0-only predicate (#352); <see cref="KeepEmbedPackedOnDevice"/> is the one the upload uses.</summary>
     internal static bool KeepEmbedQ8_0OnDevice(QuantizationType qt, int hiddenSize, string? spvDir)
         => qt == QuantizationType.Q8_0
            && (hiddenSize % 32) == 0
@@ -1137,9 +1158,11 @@ internal sealed class VulkanWeights : IDisposable
         long fpBytes = elems * sizeof(float);
 
         // Device-resident Q8_0 table (issue #352) — no widening at all.
-        if (KeepEmbedQ8_0OnDevice(qt, hidden, spvDir))
+        if (KeepEmbedPackedOnDevice(qt, hidden, spvDir))
         {
-            deviceQt = QuantizationType.Q8_0;
+            // Q8_0 (#352) and every other format with a gather shader (Q4_K/Q6_K/Q5_0/...; Muse Glimmer's Q4_K table was a
+            // 4.96 GiB F32 expansion, #2410): the packed bytes are the device image, nothing is widened.
+            deviceQt = qt;
             long q8Bytes = Dequantize.RowByteSize(hidden, qt) * vocab;
             bool importedQ8 = TryZeroCopyImport(device, weights.TokenEmbedWeight, q8Bytes, out var q8Buf);
             if (!importedQ8)
@@ -1148,13 +1171,13 @@ internal sealed class VulkanWeights : IDisposable
                 // ≡ 2 (mod 4) — round up like every packed staging upload (#361).
                 q8Buf = AllocateAndUploadPacked(device, staging, weights.TokenEmbedWeight, q8Bytes);
             }
-            LastTokenEmbedDequantPath = importedQ8 ? "resident-q8_0-imported" : "resident-q8_0";
+            LastTokenEmbedDequantPath = (importedQ8 ? "resident-" + qt.ToString().ToLowerInvariant() + "-imported" : "resident-" + qt.ToString().ToLowerInvariant());
             uploadedBytes = q8Bytes;
             // #352 hand-off to #344: the widening paths below report via UploadMatrix, so
             // without this the one tensor the residency report exists to track would vanish
             // from it exactly when it stopped widening — reading as "not uploaded" rather
             // than "kept packed". Packed == uploaded here, which is the whole point.
-            _residencyReport.Add("token_embd.weight", qt, QuantizationType.Q8_0, q8Bytes, q8Bytes);
+            _residencyReport.Add("token_embd.weight", qt, qt, q8Bytes, q8Bytes);
             return q8Buf!;
         }
 
@@ -1607,6 +1630,8 @@ internal sealed class VulkanWeights : IDisposable
             max = Math.Max(max, UploadBytes(lw.KOutputDim, lw.KInputDim, lw.KQuantType, dequantToFp32));
             max = Math.Max(max, UploadBytes(lw.VOutputDim, lw.VInputDim, lw.VQuantType, dequantToFp32));
             max = Math.Max(max, UploadBytes(lw.OOutputDim, lw.OInputDim, lw.OQuantType, dequantToFp32));
+            if (lw.AttnGateWeight != 0)
+                max = Math.Max(max, UploadBytes(lw.AttnGateOutputDim, lw.AttnGateInputDim, lw.AttnGateQuantType, dequantToFp32));
             max = Math.Max(max, UploadBytes(lw.GateOutputDim, lw.GateInputDim, lw.GateQuantType, dequantToFp32));
             max = Math.Max(max, UploadBytes(lw.UpOutputDim, lw.UpInputDim, lw.UpQuantType, dequantToFp32));
             max = Math.Max(max, UploadBytes(lw.DownOutputDim, lw.DownInputDim, lw.DownQuantType, dequantToFp32));
@@ -2207,9 +2232,9 @@ internal sealed class VulkanWeights : IDisposable
         // exactly the bank's per-expert stride, so the whole bank is one contiguous
         // region: zero-copy import it in place when the driver allows, otherwise one
         // streamed copy. F32 banks pack per-expert host pointers (non-contiguous).
-        var w1Bank = UploadRoutedBankWhole(device, stage, routedW1Qt, moe.GateExpsRaw, moe.W1, perExpertW1Bytes, numE, $"{namePrefix}.ffn_gate_exps.weight");
-        var w2Bank = UploadRoutedBankWhole(device, stage, routedW2Qt, moe.DownExpsRaw, moe.W2, perExpertW2Bytes, numE, $"{namePrefix}.ffn_down_exps.weight");
-        var w3Bank = UploadRoutedBankWhole(device, stage, routedW3Qt, moe.UpExpsRaw, moe.W3, perExpertW3Bytes, numE, $"{namePrefix}.ffn_up_exps.weight");
+        var w1Bank = UploadRoutedBankWhole(device, stage, routedW1Qt, moe.GateExpsRaw, moe.GateExpsRawQt, moe.W1, perExpertW1Bytes, numE, $"{namePrefix}.ffn_gate_exps.weight");
+        var w2Bank = UploadRoutedBankWhole(device, stage, routedW2Qt, moe.DownExpsRaw, moe.DownExpsRawQt, moe.W2, perExpertW2Bytes, numE, $"{namePrefix}.ffn_down_exps.weight");
+        var w3Bank = UploadRoutedBankWhole(device, stage, routedW3Qt, moe.UpExpsRaw, moe.UpExpsRawQt, moe.W3, perExpertW3Bytes, numE, $"{namePrefix}.ffn_up_exps.weight");
         uploadedBytes += (perExpertW1Bytes + perExpertW2Bytes + perExpertW3Bytes) * numE;
 
         // #327: routed-expert banks bypass UploadMatrix (the only path that otherwise
@@ -2264,7 +2289,7 @@ internal sealed class VulkanWeights : IDisposable
                     if (sharedW1KeepQuant)
                         UploadRawBytes(device, stage, moe.SharedGateProjQ8Ptrs![s], perSharedW1Bytes, sharedW1[s]);
                     else
-                        UploadExpertBankSlot(device, stage, moe.SharedGateProj[s], perSharedW1Bytes, sharedW1[s], 0);
+                        UploadExpertBankSlot(device, stage, SharedF32Source(moe.SharedGateProj, moe.SharedGateRaw, moe.SharedGateRawQt, s, $"{namePrefix}.ffn_gate_shexp.weight"), perSharedW1Bytes, sharedW1[s], 0);
                     uploadedBytes += perSharedW1Bytes;
                 }
 
@@ -2280,7 +2305,7 @@ internal sealed class VulkanWeights : IDisposable
                     if (sharedW2KeepQuant)
                         UploadRawBytes(device, stage, moe.SharedDownProjQ8Ptrs![s], perSharedW2Bytes, sharedW2[s]);
                     else
-                        UploadExpertBankSlot(device, stage, moe.SharedDownProj[s], perSharedW2Bytes, sharedW2[s], 0);
+                        UploadExpertBankSlot(device, stage, SharedF32Source(moe.SharedDownProj, moe.SharedDownRaw, moe.SharedDownRawQt, s, $"{namePrefix}.ffn_down_shexp.weight"), perSharedW2Bytes, sharedW2[s], 0);
                     uploadedBytes += perSharedW2Bytes;
                 }
 
@@ -2296,7 +2321,7 @@ internal sealed class VulkanWeights : IDisposable
                     if (sharedW3KeepQuant)
                         UploadRawBytes(device, stage, moe.SharedUpProjQ8Ptrs![s], perSharedW3Bytes, sharedW3[s]);
                     else
-                        UploadExpertBankSlot(device, stage, moe.SharedUpProj[s], perSharedW3Bytes, sharedW3[s], 0);
+                        UploadExpertBankSlot(device, stage, SharedF32Source(moe.SharedUpProj, moe.SharedUpRaw, moe.SharedUpRawQt, s, $"{namePrefix}.ffn_up_shexp.weight"), perSharedW3Bytes, sharedW3[s], 0);
                     uploadedBytes += perSharedW3Bytes;
                 }
             }
@@ -2665,17 +2690,35 @@ internal sealed class VulkanWeights : IDisposable
         MoeLayerWeights.ValidateF32ExpertSource(f32Experts, numE, bankName);
     }
 
+    /// <summary>
+    /// Host source of shared expert <paramref name="s"/>'s F32 upload (#2143). The raw-view MoE loaders (Flint / MiMo / glm4moe: skipF32Dequant) leave the F32 host
+    /// pointers ZERO; reading them faulted at load (a NullReferenceException from the zero page) for any shared projection stored as F32. An F32 tensor on disk is its own
+    /// F32 source, so its raw view is used; anything else with no host copy is refused by name.
+    /// </summary>
+    private static nint SharedF32Source(nint[] f32, nint[] raw, QuantizationType rawQt, int s, string name)
+    {
+        if (s < f32.Length && f32[s] != 0) return f32[s];
+        if (rawQt == QuantizationType.F32 && s < raw.Length && raw[s] != 0) return raw[s];
+        throw new NotSupportedException(
+            $"Shared expert tensor '{name}' ({rawQt}) has no host F32 copy and no device kernel keeps it packed on this backend; refusing to upload a null host pointer.");
+    }
+
     private static VulkanDevice.Buffer UploadRoutedBankWhole(
         VulkanDevice device, VulkanStagingBuffer stage,
-        QuantizationType routedQt, nint raw, nint[] f32Experts,
+        QuantizationType routedQt, nint raw, QuantizationType rawQt, nint[] f32Experts,
         long perExpertBytes, int numE, string bankName)
     {
+        // #2143: an F32 bank on disk IS its own F32 source, expert-contiguous like a packed bank. The raw-view loaders (Flint / MiMo / glm4moe:
+        // skipF32Dequant) leave the per-expert host pointers zero, so take the raw view instead of refusing (or reading) them.
+        bool rawF32Source = routedQt == QuantizationType.F32 && rawQt == QuantizationType.F32 && raw != 0
+            && (f32Experts.Length < numE || f32Experts[0] == 0);
+
         // #427: refuse the F32 fallback when its host source is absent, rather than
         // reading a zero pointer and silently uploading garbage weights.
-        ValidateRoutedBankF32Source(routedQt, f32Experts, numE, bankName);
+        if (!rawF32Source) ValidateRoutedBankF32Source(routedQt, f32Experts, numE, bankName);
 
         long bankBytes = perExpertBytes * numE;
-        if (routedQt != QuantizationType.F32)
+        if (routedQt != QuantizationType.F32 || rawF32Source)
         {
             if (TryZeroCopyImport(device, raw, bankBytes, out var imported))
                 return imported!;

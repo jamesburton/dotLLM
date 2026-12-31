@@ -196,10 +196,12 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         {
             // BF16 (floor 1e-2): the layer-0 sink and router and the layer-1 q / k / k_conv deltas move their layer by under 3x the floor (measured 0.009-0.024), and the layer-1 v
             // delta sits on a top-k near tie that BF16 rounding flips (selections differ): those run on F16 only.
+            // #2412: so does the layer-1 v_conv_proj delta (measured with the flip diagnostic on this fixture: BF16 keeps token 5 of slot 1 and token 8 of slot 2 on the BASE selection while the merged model's
+            // exact weights cross the tie; F16 and F32 show 0 hook-vs-merged flips), so BF16 has no layer-1 case here and F16 / F32 carry it.
             bool bf = act == Inkling2ActFormat.Bf16;
             foreach (var c in SiteLayerCases())
                 if ((int)c[0] == 0 && !(bf && (string)c[1] is "attn_sink_proj" or "mlp.gate")) yield return [c[0], c[1], act];
-            foreach (string s in bf ? new[] { "v_conv_proj" } : new[] { "q_proj", "k_proj", "v_proj", "k_conv_proj", "v_conv_proj" }) yield return [1, s, act];
+            foreach (string s in bf ? Array.Empty<string>() : new[] { "q_proj", "k_proj", "v_proj", "k_conv_proj", "v_conv_proj" }) yield return [1, s, act];
             foreach (string s in new[] { "experts:gate_proj", "experts:up_proj", "experts:down_proj", "mlp.gate", "controllers:*" }) yield return [3, s, act];
         }
     }
@@ -377,6 +379,26 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         PerTrace(fx, adapter, 3, false, act, $"{act} act, layer 3 all sites, rank 70, {(bf16Tmp ? "BF16" : "F32")} tmp", tmpBf16: bf16Tmp);
     }
 
+    /// <summary>Continuing the sequence state under another adapter, the base model or a zero-scale adapter is refused (#2143); position 0 restarts it; the mutant lets it through.</summary>
+    [SkippableFact]
+    public void CrossAdapterContinuation_IsRefused_AndPositionZeroRestarts()
+    {
+        var vk = Vk(Fx(), Opt(Inkling2ActFormat.F32));
+        using var a = Inkling2LoraFixture.BuildAdapter("a", Inkling2LoraFixture.AllSites(), 5, 7f, seed: 11);
+        using var c = Inkling2LoraFixture.BuildAdapter("c", Inkling2LoraFixture.AllSites(), 5, 7f, seed: 29);
+        using var zero = Inkling2LoraFixture.BuildAdapter("zero", Inkling2LoraFixture.AllSites(), 5, alpha: 0f);
+        var m = (IModel)vk;
+        int n = Prompt.Length;
+        using (var _ = m.Forward(Prompt, Enumerable.Range(0, n).ToArray(), -1, null, a, null, true)) { }
+        using (var _ = m.Forward([4], [n], -1, null, a, null, true)) { }
+        foreach (var other in new ILoraAdapter?[] { c, null, zero })
+            Assert.Throws<LoraStateConflictException>(() => { using var _ = m.Forward([4], [n + 1], -1, null, other, null, true); });
+        using (var _ = m.Forward([4], [n + 1], -1, null, a, null, true)) { }
+        using (var _ = m.Forward(Prompt, Enumerable.Range(0, n).ToArray(), -1, null, c, null, true)) { }
+        vk.LoraNoOwnershipGuard = true;
+        try { using var _ = m.Forward([4], [n], -1, null, null, null, true); } finally { vk.LoraNoOwnershipGuard = false; }
+    }
+
     /// <summary>Image + LoRA on the 16-bit default arm, per trace: the adapter on layer 0 sees the injected image rows (chunk 5: the image straddles the boundary).</summary>
     [SkippableFact]
     public void ImagePlusLora_F16_FirstLayer_MatchesTheMergedWeights()
@@ -480,13 +502,17 @@ public sealed unsafe class Inkling2VulkanLoraTests : IDisposable
         Assert.Contains("q_proj", ex.Message);
         scoped.Dispose();
     }
-    /// <summary>A DoRA adapter (per-output magnitude vectors: not additive) is refused by name by the Vulkan uploader itself, before it touches the device.</summary>
+    /// <summary>
+    /// A layer-site DoRA adapter is admitted by the uploader (#2516; it used to be refused by name): its magnitudes become device g tables. Without a g provider the upload refuses rather than running the
+    /// magnitude as plain LoRA (the model always supplies one), so a magnitude can never be dropped silently.
+    /// </summary>
     [Fact]
-    public void Uploader_RefusesDora_NamingIt()
+    public void Uploader_AdmitsDora_AndNeverDropsAMagnitudeSilently()
     {
-        using var dora = DoraAdapter();
-        var ex = Assert.Throws<LoraNotSupportedException>(() => VulkanInkling2LoraAdapter.Upload(null!, dora, VulkanLoraAdapter.FactorFormat.F16, Inkling2LoraFixture.NumLayers, Inkling2LoraFixture.Experts));
-        Assert.Contains("DoRA", ex.Message);
+        using var fx = new Inkling2LoraFixture();
+        using var dora = fx.BuildDoraAdapter("dora-admit", [(0, "q_proj"), (2, "mlp.experts.1.down_proj")], 2, 2f, out _);
+        VulkanInkling2LoraAdapter.Admit(dora, VulkanLoraAdapter.FactorFormat.F16, Inkling2LoraFixture.NumLayers, uint.MaxValue);   // no refusal
+        Assert.True(dora.HasDora);
     }
 
     /// <summary>Upload-time failures are admission-time refusals (no device needed): a factor outside F16 after the alpha / rank fold, and a layer slab over the storage-buffer range.</summary>

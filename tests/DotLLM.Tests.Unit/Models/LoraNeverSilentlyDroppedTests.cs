@@ -36,6 +36,7 @@ public sealed class LoraNeverSilentlyDroppedTests
     /// <summary>The audit result: every concrete model that APPLIES a runtime adapter. Everything else must refuse.</summary>
     private static readonly string[] Appliers =
     [
+        "CudaInkling2TransformerModel",
         "CudaMamba3TransformerModel",
         "BertEncoderModel",                        // #2163: embedding forwards apply the adapter (the logits Forward has no LM head and throws)
         "CudaOlalaTransformerModel",
@@ -53,6 +54,7 @@ public sealed class LoraNeverSilentlyDroppedTests
         "Inkling2TransformerModel",
         "Lfm2MoeTransformerModel",
         "Mamba3TransformerModel",
+        "NemoChonkTransformerModel",               // #2477
         "NemotronHTransformerModel",
         "Lfm3TransformerModel",
         "VulkanLfm3TransformerModel",
@@ -65,6 +67,7 @@ public sealed class LoraNeverSilentlyDroppedTests
         "VulkanMamba3TransformerModel",
         "VulkanBertEncoderModel",
         "VulkanGemmaEmbeddingModel",
+        "VulkanNemoChonkTransformerModel",         // #2496
         "VulkanNemotronHTransformerModel",
         "VulkanInkling2TransformerModel",
         "VulkanOlalaTransformerModel",
@@ -429,8 +432,7 @@ public sealed class LoraNeverSilentlyDroppedTests
         var cuda = UninitCudaGemma4();
         Assert.Throws<LoraNotSupportedException>(() => cuda.ForwardBatch(TwoRequests(SiteAdapter((0, "mlp.experts.1.down_proj"))), 0));
         Assert.Throws<LoraNotSupportedException>(() => cuda.ForwardBatch(TwoRequests(DoraAdapter()), 0));
-        var vk = (DotLLM.Vulkan.VulkanTransformerModel)Uninitialized(typeof(DotLLM.Vulkan.VulkanTransformerModel));
-        Assert.Throws<LoraNotSupportedException>(() => vk.ForwardBatch(TwoRequests(DoraAdapter()), 0));
+        // The dense Vulkan host applies layer-site DoRA since #2375 (its admission needs a loaded model; covered by MuseGlimmerVulkanLoraTests), so only the CUDA host still refuses DoRA here.
     }
 
     private static DotLLM.Core.Lora.LoraAdapter SiteAdapter(params (int Layer, string Proj)[] sites)

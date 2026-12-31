@@ -608,6 +608,7 @@ public sealed class CudaPagedKvCache : IKvCache, IPerLayerKvCache, IPrefixReusab
             _pool.AddRef(ids[b]);
         }
         _blockTable.SeedSharedBlocks(ids, rows);
+        DotLLM.Core.Lora.LoraOwnership.Copy(src, this);   // the seeded rows carry the adapter that wrote them (#2359)
         return true;
     }
 

@@ -10,6 +10,7 @@ using DotLLM.HuggingFace;
 using DotLLM.Models;
 using DotLLM.Models.Architectures;
 using DotLLM.Models.Gguf;
+using DotLLM.Models.Neutrino2;
 using DotLLM.Server.RateLimiting;
 using DotLLM.Telemetry;
 using DotLLM.Tokenizers;
@@ -76,6 +77,11 @@ public static class ServerStartup
     /// </summary>
     public static string? ResolveModelPath(string modelArg, string? quant)
     {
+        // Neutrino-2 (#2511): a directory, a .weights file or the Hub id of Fermion's release resolves to its directory; never a download.
+        if (Neutrino2Resolver.TryResolve(modelArg, out var neutrino2, out string? neutrino2Error))
+        {
+            return neutrino2?.Directory;   // a refusal is reported once, by NotFoundMessage (never followed by a generic "not found")
+        }
         // The id of a "base + LoRA adapter" variant (#2111) names the stock base FILE; the adapter is bound at load (ResolveVariantAdapter).
         // Both files are verified here, so an id never loads an unverified base or adapter.
         if (AdapterVariantId.TryParse(modelArg) is { } adapterEntry)
@@ -118,6 +124,7 @@ public static class ServerStartup
     /// (<c>owner/repo/file.gguf</c>; the bare file stem only for a file outside the model stores).
     /// </summary>
     public static string ModelIdFor(string requested, string resolvedPath) =>
+        Neutrino2Resolver.TryResolve(resolvedPath, out var neutrino2Dist, out _) && neutrino2Dist is not null ? neutrino2Dist.Id :
         // The id of a base + adapter variant is its own (the stock base's id plus the variant suffix): it must never collapse to the stock id.
         AdapterVariantId.TryParse(requested) is { } adapterEntry ? AdapterVariantId.Of(adapterEntry)
         : ModelProfileStore.NormalizeName(requested) is { } n && ModelProfileStore.TryGet(n) is not null
@@ -134,6 +141,7 @@ public static class ServerStartup
     {
         string? path = ResolveModelPath(modelArg, quant);
         if (path is not null || !autoPull) return path;
+        if (Neutrino2Resolver.TryResolve(modelArg, out _, out _)) return null;   // a Neutrino-2 reference is never auto-pulled (license, 4.8 GB): the refusal is the answer
 
         string baseRef = ModelProfileStore.Resolve(modelArg)?.BaseReference ?? modelArg;
         if (AdapterVariantId.TryParse(modelArg) is { } adapterEntry)
@@ -157,6 +165,8 @@ public static class ServerStartup
     /// <summary>The message for an unresolvable model name, with the way out.</summary>
     public static string NotFoundMessage(string modelArg)
     {
+        if (Neutrino2Resolver.TryResolve(modelArg, out var n2, out string? n2Error) && n2 is null && n2Error is not null)
+            return n2Error;
         if (AdapterVariantId.TryParse(modelArg) is { } adapterEntry)
             return $"Model not found: {modelArg}. It is the stock base plus a LoRA adapter (variant '{adapterEntry.Spec}' of {adapterEntry.Base}); download both files with `dotllm model pull {adapterEntry.Base}:{adapterEntry.Quant} --variant {adapterEntry.Spec}` or POST /v1/models/pull with a variant, or start the server with --auto-pull.";
         string baseRef = ModelProfileStore.Resolve(modelArg)?.BaseReference ?? modelArg;
@@ -602,6 +612,7 @@ public static class ServerStartup
     /// <summary>Why the GPU/CPU split host cannot run the model at <paramref name="path"/> (#1851), or null when it can.</summary>
     private static string? AutoSplitBlocker(string path, ServerOptions options)
     {
+        if (Neutrino2Resolver.IsNeutrino2Path(path)) return "Neutrino-2 has no CUDA host (#2510)";
         try
         {
             using var gguf = GgufFile.Open(path);
@@ -717,7 +728,7 @@ public static class ServerStartup
     /// an adapter that does not fit, fails the load (the model and GGUF are disposed): never a silent skip. Returns the handle that owns the
     /// attachment (null when no adapters were requested); <see cref="ServerState"/> disposes it with the model.
     /// </summary>
-    internal static IDisposable? AttachTernaryAdapters(IModel model, ModelConfig config, GgufFile gguf, ServerOptions options)
+    internal static IDisposable? AttachTernaryAdapters(IModel model, ModelConfig config, GgufFile? gguf, ServerOptions options)
     {
         if (options.TernaryAdapterPaths is not { Count: > 0 } paths) return null;
         try
@@ -729,7 +740,7 @@ public static class ServerStartup
         catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException or NotSupportedException or IOException or ArgumentException)
         {
             model.Dispose();
-            gguf.Dispose();
+            gguf?.Dispose();
             throw new InvalidServerOptionException(ex.Message.StartsWith("--ternary-adapter", StringComparison.Ordinal) ? ex.Message : $"--ternary-adapter: {ex.Message}");
         }
     }
@@ -751,9 +762,15 @@ public static class ServerStartup
         Console.WriteLine($"[dotllm] Loading model from {resolvedPath}...");
         // MTP / DFlash stay on for an adapter variant (#2143): the verify forwards carry the adapter; a model that does not claim
         // IModel.SupportsMtpWithAdapter decodes plain (TextGenerator logs why).
-        var gguf = GgufFile.Open(resolvedPath);
+        // Neutrino-2 (#2511): a directory of two .weights containers + companions, no GGUF. CPU and Vulkan, read in place.
+        Neutrino2Distribution? neutrino2 = null;
+        if (Neutrino2Resolver.TryResolve(resolvedPath, out neutrino2, out string? neutrino2Error) && neutrino2 is null)
+            throw new InvalidServerOptionException(neutrino2Error!);
+        if (neutrino2 is not null && (options.TensorOverlayPath is not null || options.DFlashPath is not null || options.DSparkPath is not null))
+            throw new InvalidServerOptionException("--tensor-overlay, --dflash and --dspark take a GGUF model; Neutrino-2 loads from its .weights containers (LoRA/DoRA adapters work: POST /v1/lora/load or --lora).");
+        var gguf = neutrino2 is null ? GgufFile.Open(resolvedPath) : null;
         string? overlayDigest = null;
-        if (options.TensorOverlayPath is { } overlayPath)
+        if (options.TensorOverlayPath is { } overlayPath && gguf is not null)
         {
             try
             {
@@ -764,34 +781,50 @@ public static class ServerStartup
             }
             catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException)
             {
-                gguf.Dispose();
+                gguf?.Dispose();
                 throw new InvalidServerOptionException($"--tensor-overlay: {ex.Message}");
             }
         }
-        var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
-        config = GgufModelConfigExtractor.ApplyRoPEOverride(config, options.RopeOverride);
-        bool isEncoder = config.Architecture is Architecture.Bert or Architecture.NomicBert or Architecture.NomicBertMoe;
-        var tokenizer = isEncoder ? GgufTokenizerFactory.Load(gguf.Metadata) : GgufBpeTokenizerFactory.Load(gguf.Metadata);
+        ModelConfig config;
+        ITokenizer tokenizer;
+        bool isEncoder = false;
+        if (neutrino2 is not null)
+            (config, tokenizer) = neutrino2.LoadSkeleton();
+        else
+        {
+            config = GgufModelConfigExtractor.Extract(gguf!.Metadata);
+            config = GgufModelConfigExtractor.ApplyRoPEOverride(config, options.RopeOverride);
+            isEncoder = config.Architecture is Architecture.Bert or Architecture.NomicBert or Architecture.NomicBertMoe;
+            tokenizer = isEncoder ? GgufTokenizerFactory.Load(gguf.Metadata) : GgufBpeTokenizerFactory.Load(gguf.Metadata);
+        }
 
         if (isEncoder)
-            return LoadEncoderModel(resolvedPath, options, gguf, config, tokenizer);
+            return LoadEncoderModel(resolvedPath, options, gguf!, config, tokenizer);
 
         var threading = new ThreadingConfig(options.Threads, options.DecodeThreads);
 
         // A draft that cannot load must fail NOW, not after the target (up to tens of GiB) is resident, and not as a "device" failure (#1319).
         ValidateSpeculativeDraftEarly(options, config);
 
-        // #1888: a TurboQuant KV request that cannot run for real fails now, before the weights load.
-        if (PreLoadTurboQuantRefusal(options, config, DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } tqRefusal)
+        // #2299: qwen4exp on an explicit Vulkan device stores tq8 K/V unless a flag or DOTLLM_VK_QWEN4EXP_KV chose a format.
+        if (Qwen4ExpKv.DefaultFormat(config, Qwen4ExpKv.BackendOfDevice(options.Device), options.CacheTypeK, options.CacheTypeV, 0,
+                !string.IsNullOrEmpty(options.SpeculativeModel), gguf is not null && DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eDefaultKv)
         {
-            gguf.Dispose();
+            options = options with { CacheTypeK = q4eDefaultKv, CacheTypeV = q4eDefaultKv };
+            Console.WriteLine($"[dotllm] {Qwen4ExpKv.DefaultNotice}");
+        }
+
+        // #1888: a TurboQuant KV request that cannot run for real fails now, before the weights load.
+        if (PreLoadTurboQuantRefusal(options, config, gguf is not null && DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } tqRefusal)
+        {
+            gguf?.Dispose();
             throw new InvalidServerOptionException(tqRefusal);
         }
 
         // #2309: a qwen4exp K/V request that cannot run is refused now, before the weights load (the post-load pass repeats the backend-specific rules for an auto device).
-        if (PreLoadQwen4ExpKvRefusal(options, config, DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eRefusal)
+        if (PreLoadQwen4ExpKvRefusal(options, config, gguf is not null && DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eRefusal)
         {
-            gguf.Dispose();
+            gguf?.Dispose();
             throw new InvalidServerOptionException(q4eRefusal);
         }
 
@@ -806,23 +839,25 @@ public static class ServerStartup
 
         // One shared dispatch for CPU / all-GPU / partial CUDA / Vulkan (#259, #729, #790) - the same call run and chat make.
         // Architectures that cannot split layers load all-GPU or FAIL with an actionable error (never a silent CPU fallback).
-        var (model, deviceKvFactory) = DeviceModelLoader.LoadExact(
-            gguf, config, options.Device, options.GpuLayers, threading,
-            msg => Console.WriteLine($"[dotllm] {msg}"),
-            w => Console.WriteLine($"[dotllm] WARNING: {w}"),
-            options.MoeOffload, options.PrefillChunkSize ?? 0, tqPlanKv);
+        var (model, deviceKvFactory) = neutrino2 is not null
+            ? DeviceModelLoader.LoadExactNeutrino2(neutrino2, config, options.Device, threading, msg => Console.WriteLine($"[dotllm] {msg}"))
+            : DeviceModelLoader.LoadExact(
+                gguf!, config, options.Device, options.GpuLayers, threading,
+                msg => Console.WriteLine($"[dotllm] {msg}"),
+                w => Console.WriteLine($"[dotllm] WARNING: {w}"),
+                options.MoeOffload, options.PrefillChunkSize ?? 0, tqPlanKv);
         // Only the Vulkan models' KV factory is wired here (CUDA/hybrid models keep their own per-request caches).
         Func<int, IKvCache>? vulkanKvFactory = DeviceSpec.Parse(options.Device).Kind == DeviceKind.Vulkan ? deviceKvFactory : null;
 
         var ternaryAdapters = AttachTernaryAdapters(model, config, gguf, options);
 
-        if (gguf.Overlay is { } appliedOverlay)
+        if (gguf?.Overlay is { } appliedOverlay)
         {
             try { appliedOverlay.VerifyAllApplied(); }
             catch (NotSupportedException ex)
             {
                 model.Dispose();
-                gguf.Dispose();
+                gguf?.Dispose();
                 throw new InvalidServerOptionException(ex.Message);
             }
         }
@@ -835,7 +870,9 @@ public static class ServerStartup
         JinjaChatTemplate? declaredChatTemplate;
         try
         {
-            declaredChatTemplate = GgufChatTemplateFactory.TryCreate(gguf.Metadata, tokenizer, config.Architecture);
+            declaredChatTemplate = neutrino2 is not null
+                ? GgufChatTemplateFactory.TryCreate(config, tokenizer.DecodeToken(tokenizer.BosTokenId), tokenizer.DecodeToken(tokenizer.EosTokenId), tokenizer)
+                : GgufChatTemplateFactory.TryCreate(gguf!.Metadata, tokenizer, config.Architecture);
         }
         catch (JinjaException ex)
         {
@@ -851,7 +888,9 @@ public static class ServerStartup
         IChatTemplate chatTemplate = declaredChatTemplate ?? GgufChatTemplateFactory.CreatePlainFallback(tokenizer);
 
         // Tool call parser
-        var toolCallParser = GgufChatTemplateFactory.CreateToolCallParser(gguf.Metadata, config.Architecture);
+        var toolCallParser = neutrino2 is not null
+            ? GgufChatTemplateFactory.CreateToolCallParser(config)
+            : GgufChatTemplateFactory.CreateToolCallParser(gguf!.Metadata, config.Architecture);
 
         // KV-cache configuration. K and V are parsed independently; a TurboQuant side carries its bit width and QJL flag (#1888).
         var kvConfig = BuildKvConfig(options, out _);   // a mismatch was refused before load
@@ -859,14 +898,14 @@ public static class ServerStartup
         if (PostLoadTurboQuantRefusal(options, config, model) is { } tqPostRefusal)
         {
             model.Dispose();
-            gguf.Dispose();
+            gguf?.Dispose();
             throw new InvalidServerOptionException(tqPostRefusal);
         }
         // #2309: the per-instance qwen4exp K/V format (a no-op after the load plan fixed it; the CPU model keeps the engine's quantized cache). A refusal is a startup error.
         if (Qwen4ExpKv.ApplyToModel(model, options.CacheTypeK, options.CacheTypeV, 0, out string? q4eKvNotice) is { } q4eApplyRefusal)
         {
             model.Dispose();
-            gguf.Dispose();
+            gguf?.Dispose();
             throw new InvalidServerOptionException(q4eApplyRefusal);
         }
         if (q4eKvNotice is not null)
@@ -1034,7 +1073,7 @@ public static class ServerStartup
             {
                 // #2309: the instance format was fixed by the load plan / ApplyToModel; refuse a request this instance does not store, and say what it stores.
                 try { qwen3MoeHybridModel.ValidateKvRequest(kvConfig.KeyDType, kvConfig.ValueDType, 0); }
-                catch (NotSupportedException ex) { model.Dispose(); gguf.Dispose(); throw new InvalidServerOptionException(ex.Message); }
+                catch (NotSupportedException ex) { model.Dispose(); gguf?.Dispose(); throw new InvalidServerOptionException(ex.Message); }
                 Console.WriteLine($"[dotllm] KV storage: {qwen3MoeHybridModel.KvStorageLabel} K/V ({qwen3MoeHybridModel.KvBytesPerPosition} bytes/token over the QSA layers).");
             }
             kvFactory = (cfg, size) => qwen3MoeHybridModel.CreateKvCache(size);
@@ -1072,12 +1111,16 @@ public static class ServerStartup
         else if (options.UsePaged && kvConfig.IsQuantized)
         {
             Console.WriteLine("[dotllm] Paged KV-cache supports q8_0 K+V only (uniform, non-hybrid models, no mixed-precision window); using quantized simple cache.");
+            try { QuantizedKvCache.ValidateHeadDim(kvConfig.KeyDType, kvConfig.ValueDType, config.HeadDim); }
+            catch (ArgumentException ex) { model.Dispose(); gguf?.Dispose(); throw new InvalidServerOptionException(ex.Message); }
             kvFactory = (cfg, size) => new QuantizedKvCache(
                 DotLLM.Core.Attention.KvGeometry.FromConfig(cfg, model?.SupportsCompactSlidingKv == true), size,
                 kvConfig.KeyDType, kvConfig.ValueDType, kvConfig.MixedPrecisionWindowSize);
         }
         else if (kvConfig.IsQuantized)
         {
+            try { QuantizedKvCache.ValidateHeadDim(kvConfig.KeyDType, kvConfig.ValueDType, config.HeadDim); }
+            catch (ArgumentException ex) { model.Dispose(); gguf?.Dispose(); throw new InvalidServerOptionException(ex.Message); }
             kvFactory = (cfg, size) => new QuantizedKvCache(
                 DotLLM.Core.Attention.KvGeometry.FromConfig(cfg, model?.SupportsCompactSlidingKv == true), size,
                 kvConfig.KeyDType, kvConfig.ValueDType, kvConfig.MixedPrecisionWindowSize);
@@ -1188,7 +1231,7 @@ public static class ServerStartup
             catch
             {
                 (model as IDisposable)?.Dispose();
-                gguf.Dispose();
+                gguf?.Dispose();
                 throw;
             }
             generator.DefaultAdapter = variantAdapter;
@@ -1402,7 +1445,7 @@ public static class ServerStartup
                               "IModel.SupportsMtpWithAdapter (its verify forwards do not apply the adapter), so the head could never be used; decoding without it.");
             return;
         }
-        if (model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost || options.DSparkPath is not null)
+        if (model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost or DotLLM.Models.Architectures.DSpark.IInkling2DrafterRefusal || options.DSparkPath is not null)
         {
             // Inkling 2 DSpark drafter (#2039): an explicit --dspark that cannot attach refuses to start; an auto-detected sibling is logged and ignored.
             try

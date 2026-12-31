@@ -98,6 +98,23 @@ public static class VulkanModelLoader
         GgufFile gguf, ModelConfig config, int? physicalIndex, int nCpuMoeLayers = -1, int? turboQuantBits = null, VulkanKvStorage? kvStorage = null)
         => CreateFromGguf(physicalIndex is int i ? GetDevice(i) : SharedDevice, gguf, config, ResolveSpvDir(), nCpuMoeLayers, turboQuantBits, kvStorage);
 
+    /// <summary>
+    /// Neutrino-2 on the Vulkan Inkling 2 host straight from its two containers (#2511), on physical device <paramref name="physicalIndex"/> (null = the
+    /// <see cref="SharedDevice"/>). The model owns both containers. Same direct-load accounting and warnings as <see cref="CreateFromGguf"/>.
+    /// </summary>
+    public static (IModel Model, Func<int, IKvCache> KvCacheFactory) CreateNeutrino2OnDevice(
+        ModelConfig config, DotLLM.Models.Neutrino2.Neutrino2Weights mac, DotLLM.Models.Neutrino2.Neutrino2Weights srv, int? physicalIndex)
+    {
+        var device = physicalIndex is int i ? GetDevice(i) : SharedDevice;
+        VulkanWeightImportPolicy.BeginModelLoad();
+        var model = VulkanInkling2TransformerModel.BuildNeutrino2FromContainers(device, config, ResolveSpvDir(), Inkling2VulkanOptions.FromEnvironment(), mac, srv);
+        string dsWarn = VulkanWeightImportPolicy.EndModelLoad(device);
+        if (dsWarn.Length > 0) Console.Error.WriteLine(dsWarn);
+        string committed = VulkanWeightImportPolicy.CommittedRouteNotice();
+        if (committed.Length > 0) Console.Error.WriteLine(committed);
+        return (model, size => model.CreateKvCacheHandle(size));
+    }
+
     /// <summary>Tensors the DirectStorage tier declined during the most recent model load (#2044); 0 when none or off Vulkan.</summary>
     public static int LastLoadDirectStorageDeclinedTensors => VulkanWeightImportPolicy.ModelDirectDeclinedTensors;
 
@@ -136,6 +153,8 @@ public static class VulkanModelLoader
         // #1994: one DirectStorage-fallback warning per model load (bytes copied through host memory), whatever number of loaders/staging buffers ran.
         string dsWarn = VulkanWeightImportPolicy.EndModelLoad(device);
         if (dsWarn.Length > 0) Console.Error.WriteLine(dsWarn);
+        string committed = VulkanWeightImportPolicy.CommittedRouteNotice();   // #2490: proves the Intel route ran; silent where heaps import (Strix)
+        if (committed.Length > 0) Console.Error.WriteLine(committed);
         return created;
     }
 
@@ -218,6 +237,21 @@ public static class VulkanModelLoader
 
             case Architecture.Ricursive:
                 throw new NotSupportedException(RicursiveConfig.UnsupportedMessage("Vulkan"));
+
+            case Architecture.Mellum:
+                throw new NotSupportedException(ModelConfig.MellumUnsupportedMessage("Vulkan"));
+
+            case Architecture.NemoChonk:
+            {
+                // Mistral 5 Nano (#2493, epic #2464 phase 2): hyper-connections, gated-delta-product SSM, MQA + lightning indexer, latent MoE with MXFP4
+                // experts read in place. The model owns its sequence state (like the CPU host), so the engine KV cache is unused.
+                Nvfp4Support.RejectAny(gguf.TensorsByName, "Vulkan");
+                var nc = VulkanNemoChonkTransformerModel.BuildFromGguf(device, gguf, config, spvDir);
+                return (nc, size => nc.CreateKvCacheHandle(size));
+            }
+
+            // muse-glimmer (#2410) falls through to `default`: the generic VulkanTransformerModel runs its gated attention, unscaled embedding norm,
+            // 1e-8 post-norms, NoPE layers, compact sliding-window ring and the scale-then-cap head.
 
             case Architecture.Olala:
             {

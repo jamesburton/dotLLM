@@ -133,6 +133,7 @@ public sealed unsafe partial class VulkanQwen4ExpTransformerModel
         _core.Q4Submit.DrainPipelined();
         var st = _defaultState;
         st.PendingRestoreRow = -1;   // the live state is overwritten below; a pending row copy must not land on top of it later
+        st.PendingCommitRows = -1;   // #2291: nor a pending verify commit
         _snapValid = false;          // per-row snapshots described the state this restore replaces
         CopyGdn(cp.Gdn, st.Gdn, state: mutant != CheckpointMutant.SkipGdnState, conv: mutant != CheckpointMutant.SkipConv);
         if (cp.Ple is { } saved && st.Ple is { } live && mutant != CheckpointMutant.SkipPle) live.CopyFrom(saved);

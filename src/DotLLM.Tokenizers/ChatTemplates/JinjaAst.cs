@@ -71,7 +71,7 @@ internal sealed record MethodCallExpr(IExpression Object, string MethodName, IRe
 
 internal sealed record IsDefinedExpr(IExpression Target, bool Negated) : IExpression;
 
-internal sealed record IsTestExpr(IExpression Target, string TestName, bool Negated) : IExpression;
+internal sealed record IsTestExpr(IExpression Target, string TestName, bool Negated, IExpression? Argument = null) : IExpression;
 
 internal sealed record ListExpr(IReadOnlyList<IExpression> Items) : IExpression;
 

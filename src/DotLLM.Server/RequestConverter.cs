@@ -66,7 +66,7 @@ public static class RequestConverter
             result[i] = new ToolDefinition(
                 d.Function.Name,
                 d.Function.Description ?? "",
-                d.Function.Parameters?.GetRawText() ?? "{}");
+                d.Function.Parameters?.GetRawText() ?? "{}") { Strict = d.Function.Strict };
         }
         return result;
     }
@@ -94,7 +94,7 @@ public static class RequestConverter
             TopNSigma = request.TopNSigma ?? -1f,
             IgnoreEos = request.IgnoreEos ?? false,
             MinTokens = request.MinTokens ?? 0,
-            MaxTokens = request.MaxTokens ?? defaults.MaxTokens,
+            MaxTokens = request.EffectiveMaxTokens ?? defaults.MaxTokens,
             Seed = request.Seed ?? defaults.Seed,
             StopSequences = allStops,
             ResponseFormat = ParseResponseFormat(request.ResponseFormat),

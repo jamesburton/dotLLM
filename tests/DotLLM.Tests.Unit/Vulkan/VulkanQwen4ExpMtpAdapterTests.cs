@@ -83,4 +83,22 @@ public sealed class VulkanQwen4ExpMtpAdapterTests : IDisposable
         RequireVulkan();
         Qwen4ExpMtpAdapterChecks.DecoderRounds_UnderAdapter_MatchPlainAdapterGreedy(_dir, Load, k, _out);
     }
+
+    private static readonly Qwen4ExpMtpAdapterChecks.FastHooks Hooks = new(
+        (m, arm) => { var v = (VulkanQwen4ExpTransformerModel)m; return arm switch { FastArm.Snapshots => v.AdapterSnapshotForwards, FastArm.DeviceGreedy => v.AdapterGreedyForwards, _ => v.AdapterGumbelForwards }; },
+        (m, arm) => { var v = (VulkanQwen4ExpTransformerModel)m; switch (arm) { case FastArm.Snapshots: v.DropAdapterInSnapshotForward = true; break; case FastArm.DeviceGreedy: v.DropAdapterInGreedyForward = true; break; default: v.DropAdapterInGumbelForward = true; break; } });
+
+    /// <summary>#2291 fast: under an adapter a rejection restores a row snapshot, with the device argmax or device Gumbel draw reducing the verify rows, exactly as without one.</summary>
+    [SkippableTheory]
+    [InlineData(FastArm.Snapshots, 2)]
+    [InlineData(FastArm.Snapshots, 4)]
+    [InlineData(FastArm.DeviceGreedy, 2)]
+    [InlineData(FastArm.DeviceGreedy, 4)]
+    [InlineData(FastArm.DeviceGumbel, 2)]
+    [InlineData(FastArm.DeviceGumbel, 4)]
+    public void FastPath_UnderAdapter_IsTaken_AndMatchesReplay(FastArm arm, int k)
+    {
+        RequireVulkan();
+        Qwen4ExpMtpAdapterChecks.FastPath_UnderAdapter_IsTaken_AndMatchesReplay(_dir, Load, k, arm, Hooks, _out);
+    }
 }

@@ -121,7 +121,7 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
     /// <param name="edit">Optional edit of the F32 tensors (rng consumption is identical with or without it).</param>
     /// <param name="projQuant">Q4_0 / Q8_0 base projections instead of F32.</param>
     /// <param name="bankScale">The F16 block scale of the Q4_0 routed banks (0.012 by default; a large one drives the SwiGLU rows past the packed-down F16 guard).</param>
-    internal static byte[] Build(Func<string, float[], float[]>? edit = null, QuantizationType? projQuant = null, float bankScale = 0.012f)
+    internal static byte[] Build(Func<string, float[], float[]>? edit = null, QuantizationType? projQuant = null, float bankScale = 0.012f, bool untiedHead = false)
     {
         var w = new GgufWriter();
         var rng = new Random(1030);
@@ -159,6 +159,7 @@ public sealed unsafe class VulkanLfm2LoraTests(ITestOutputHelper output) : IDisp
             if (l <= 1) { Add(p + "ffn_gate.weight", [32, 64]); Add(p + "ffn_up.weight", [32, 64]); Add(p + "ffn_down.weight", [64, 32]); }
             else { Add(p + "ffn_gate_inp.weight", [32, 4]); Add(p + "exp_probs_b.bias", [4]); Bank(p + "ffn_gate_exps.weight", [32, 64, 4]); Bank(p + "ffn_up_exps.weight", [32, 64, 4]); Bank(p + "ffn_down_exps.weight", [64, 32, 4]); }
         }
+        if (untiedHead) Add("output.weight", [32, 48]);   // #2333: last, so the rng stream of every other tensor equals the tied fixture's
         return w.Build();
     }
 

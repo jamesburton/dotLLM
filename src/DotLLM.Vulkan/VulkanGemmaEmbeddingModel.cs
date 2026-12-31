@@ -306,14 +306,15 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
     internal static bool IsVulkanLoraSiteName(string proj) => Array.IndexOf(VulkanLoraSiteNames, proj) >= 0;
 
     /// <summary>The site contract (#2215): default staging, no packed experts.</summary>
-    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanGemmaEmbeddingModel));
+    internal static readonly VulkanLoraAdapter.SiteContract LoraSiteContract = new(nameof(VulkanGemmaEmbeddingModel), HostAppliedModelSites: true, ModelSiteDora: true);
 
     private ILoraAdapter? _sitesValidated;
 
     /// <inheritdoc/>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        DotLLM.Core.Lora.LoraDora.RequireNone(adapter, GetType().Name);   // #2171: the encoder delta kernels have no per-output magnitude scale
+        if (DotLLM.Core.Lora.LoraModelSites.HasModelEntries(adapter)) DotLLM.Core.Lora.LoraModelSites.Require(adapter, GetType().Name, Config.VocabSize, _h, VulkanModelSiteSupport.EmbeddingOnlyDora);   // #2333: embedding only (an encoder has no LM head); a DoRA magnitude is refused by site name
+        DotLLM.Core.Lora.LoraDora.RequireNoLayerSiteDora(adapter, GetType().Name, VulkanModelSiteSupport.EmbeddingOnlyDora);   // #2171: layer-site DoRA stays refused; the embedding site's DoRA applies on the host row (#2333)
         if (ReferenceEquals(adapter, _sitesValidated)) return;
         EncoderLoraAdmission.RequireAcceptable(adapter, nameof(VulkanGemmaEmbeddingModel), _layers.Length, (_, proj) => proj switch
         {
@@ -323,7 +324,7 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
             "gate_proj" or "up_proj" => (_h, _ff),
             "down_proj" => (_ff, _h),
             _ => null,
-        });
+        }, VulkanModelSiteSupport.EmbeddingOnlyDora, Config.VocabSize, _h);
         EncoderLoraVk.RequireBudget(adapter, nameof(VulkanGemmaEmbeddingModel));
         _sitesValidated = adapter;
     }
@@ -401,8 +402,12 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
         return (ushort)(b >> 16);
     }
 
-    private void EmbedHost(int[] tokens, ushort* dst)
+    /// <summary>The token-embedding LoRA of this host (#2333): applied on the host lookup row, before the embedding scale and the BF16 rounding.</summary>
+    internal HostEmbeddingLora EmbeddingLora { get; } = new();
+
+    private void EmbedHost(int[] tokens, ushort* dst, ILoraAdapter? adapter = null)
     {
+        var site = EmbeddingLora.Resolve(adapter, Config.VocabSize, _h, _tokenEmbd, _tokenEmbdQt);
         Span<float> row = _h <= 4096 ? stackalloc float[_h] : new float[_h];
         for (int t = 0; t < tokens.Length; t++)
         {
@@ -410,6 +415,7 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
             if ((uint)id >= (uint)Config.VocabSize)
                 throw new ArgumentOutOfRangeException(nameof(tokens), $"Token ID {id} at index {t} is out of range [0, {Config.VocabSize}).");
             Dequantize.ToFloat32(_tokenEmbd + (nint)((long)id * Dequantize.RowByteSize(_h, _tokenEmbdQt)), _h, _tokenEmbdQt, row);
+            if (site is { } s) EmbeddingLora.AddDelta(in s, id, row);   // #2333: before the embedding scale
             ushort* o = dst + (long)t * _h;
             for (int c = 0; c < _h; c++) o[c] = ToBf16(row[c] * _embScale);   // same F32 product as the CPU model; the one BF16 rounding of the embedding
         }
@@ -452,7 +458,7 @@ public sealed unsafe class VulkanGemmaEmbeddingModel : IModel, IEmbeddingModel
             for (int i = 0; i < count; i++)
             {
                 var d = docs[from + i];
-                EmbedHost(d, _hostEmb + (long)off * h);
+                EmbedHost(d, _hostEmb + (long)off * h, adapter);
                 seg[2 * i] = (uint)off; seg[2 * i + 1] = (uint)d.Length;
                 for (int tI = 0; tI < d.Length; tI++) pos[off + tI] = tI;
                 off += d.Length;

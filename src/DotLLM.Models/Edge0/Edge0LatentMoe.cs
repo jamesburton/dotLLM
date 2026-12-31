@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Numerics.Tensors;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Cpu.Kernels;
 using DotLLM.Cpu.Threading;
 
@@ -47,12 +48,13 @@ public static unsafe class Edge0LatentMoe
     /// <param name="y">Output <c>[tokens][hidden]</c>, fully overwritten.</param>
     /// <param name="tokens">Row count.</param>
     /// <param name="pool">Optional thread pool.</param>
+    /// <param name="adapter">Optional runtime LoRA adapter: routed-expert deltas at the latent width (#2162).</param>
     public static void Forward(Edge0Pack pack, int layer, ReadOnlySpan<float> router, int topK, bool normTopKProb,
-        in SharedExpert? shared, ReadOnlySpan<float> x, Span<float> y, int tokens, ComputeThreadPool? pool = null)
+        in SharedExpert? shared, ReadOnlySpan<float> x, Span<float> y, int tokens, ComputeThreadPool? pool = null, ILoraAdapter? adapter = null)
     {
         ArgumentNullException.ThrowIfNull(pack);
         if (router.Length < (long)pack.Experts * pack.Hidden) throw new ArgumentException("router too small.", nameof(router));
-        ForwardCore(pack, layer, router, 0, topK, normTopKProb, in shared, x, y, tokens, pool);
+        ForwardCore(pack, layer, router, 0, topK, normTopKProb, in shared, x, y, tokens, pool, adapter);
     }
 
     /// <summary>
@@ -69,16 +71,17 @@ public static unsafe class Edge0LatentMoe
     /// <param name="y">Output <c>[tokens][hidden]</c>, fully overwritten.</param>
     /// <param name="tokens">Row count.</param>
     /// <param name="pool">Optional thread pool (router logits, D/U, expert GEMMs).</param>
+    /// <param name="adapter">Optional runtime LoRA adapter: routed-expert deltas at the latent width (#2162).</param>
     public static void ForwardBf16Router(Edge0Pack pack, int layer, nint routerBf16, int topK, bool normTopKProb,
-        in SharedExpert? shared, ReadOnlySpan<float> x, Span<float> y, int tokens, ComputeThreadPool? pool = null)
+        in SharedExpert? shared, ReadOnlySpan<float> x, Span<float> y, int tokens, ComputeThreadPool? pool = null, ILoraAdapter? adapter = null)
     {
         ArgumentNullException.ThrowIfNull(pack);
         if (routerBf16 == 0) throw new ArgumentNullException(nameof(routerBf16));
-        ForwardCore(pack, layer, default, routerBf16, topK, normTopKProb, in shared, x, y, tokens, pool);
+        ForwardCore(pack, layer, default, routerBf16, topK, normTopKProb, in shared, x, y, tokens, pool, adapter);
     }
 
     private static void ForwardCore(Edge0Pack pack, int layer, ReadOnlySpan<float> routerF32, nint routerBf16, int topK, bool normTopKProb,
-        in SharedExpert? shared, ReadOnlySpan<float> x, Span<float> y, int tokens, ComputeThreadPool? pool)
+        in SharedExpert? shared, ReadOnlySpan<float> x, Span<float> y, int tokens, ComputeThreadPool? pool, ILoraAdapter? adapter)
     {
         int H = pack.Hidden;
         if (x.Length < (long)tokens * H) throw new ArgumentException("x too small.", nameof(x));
@@ -90,22 +93,22 @@ public static unsafe class Edge0LatentMoe
             for (int t0 = 0; t0 < tokens; t0 += ChunkTokens)
             {
                 int tc = Math.Min(ChunkTokens, tokens - t0);
-                ForwardChunk(pack, layer, routerF32, routerBf16, topK, normTopKProb, ref scratch, x.Slice(t0 * H, tc * H), y.Slice(t0 * H, tc * H), tc, pool);
-                if (shared is { } sh) AddShared(sh, H, x.Slice(t0 * H, tc * H), y.Slice(t0 * H, tc * H), tc, pool);
+                ForwardChunk(pack, layer, routerF32, routerBf16, topK, normTopKProb, ref scratch, x.Slice(t0 * H, tc * H), y.Slice(t0 * H, tc * H), tc, pool, adapter);
+                if (shared is { } sh) AddShared(sh, H, x.Slice(t0 * H, tc * H), y.Slice(t0 * H, tc * H), tc, pool, adapter, layer);
             }
         }
         finally { scratch.Dispose(); }
     }
 
     private static void ForwardChunk(Edge0Pack pack, int layer, ReadOnlySpan<float> routerF32, nint routerBf16, int k, bool norm,
-        ref Scratch s, ReadOnlySpan<float> x, Span<float> y, int T, ComputeThreadPool? pool)
+        ref Scratch s, ReadOnlySpan<float> x, Span<float> y, int T, ComputeThreadPool? pool, ILoraAdapter? adapter)
     {
         int H = pack.Hidden, L = pack.Latent, G = pack.Groups, E = pack.Experts, V = T * k;
         Span<int> assignExpert = s.AssignExpert.AsSpan(0, V), cursors = s.Cursors.AsSpan(0, E + 1), bucketTokens = s.BucketTokens.AsSpan(0, V),
             bucketSlots = s.BucketSlots.AsSpan(0, V), unique = s.UniqueBuf.AsSpan(0, s.UniqueLen);
         Span<float> assignWeight = s.AssignWeight.AsSpan(0, V);
         MoeSwiGluMlp.Route(x, routerF32, assignExpert, assignWeight, cursors, bucketTokens, bucketSlots, unique, E, k, H, T, norm,
-            pool: pool, gateWeightsBf16: routerBf16);
+            pool: pool, gateWeightsBf16: routerBf16, loraAdapter: adapter, loraLayer: layer, routerLora: adapter is not null);   // #2162: router LoRA joins the raw logits before the top-k (an adapter can change the selected experts)
 
         // Which groups does this chunk touch? Only those D/U are applied.
         ReadOnlySpan<int> labels = pack.Labels(layer);
@@ -160,7 +163,7 @@ public static unsafe class Edge0LatentMoe
             yv.AsSpan(0, V * L),
             E, 1, L, pack.ExpertFf, V,
             ReadOnlySpan<nint>.Empty, ReadOnlySpan<nint>.Empty, ReadOnlySpan<nint>.Empty, 0, ReadOnlySpan<float>.Empty,
-            loraAdapter: null, loraLayer: layer, threadPool: pool, packedLegacyExperts: true);
+            loraAdapter: adapter, loraLayer: layer, threadPool: pool, packedLegacyExperts: true);   // #2162: expert deltas at the latent width (gate / up read the group latent row, down writes the latent row, before the routing weight)
 
         // ── z[g][t] = Σ_{j in group g} w_j · down_j h_j (the weight was applied by the kernel); out = Σ_g U_g z_g ──
         y.Slice(0, T * H).Clear();
@@ -198,8 +201,10 @@ public static unsafe class Edge0LatentMoe
     /// <param name="assignWeight">Output <c>[tokens * topK]</c>: its routing weight.</param>
     /// <param name="tokens">Row count.</param>
     /// <param name="pool">Optional thread pool.</param>
+    /// <param name="adapter">Optional runtime LoRA adapter: its router site (<c>mlp.gate</c>) of <paramref name="layer"/> joins the logits before the top-k (#2162).</param>
+    /// <param name="layer">Layer index of the adapter entries.</param>
     public static void RouteTokens(Edge0Pack pack, nint routerBf16, int topK, bool normTopKProb, ReadOnlySpan<float> x,
-        Span<int> assignExpert, Span<float> assignWeight, int tokens, ComputeThreadPool? pool = null)
+        Span<int> assignExpert, Span<float> assignWeight, int tokens, ComputeThreadPool? pool = null, ILoraAdapter? adapter = null, int layer = -1)
     {
         ArgumentNullException.ThrowIfNull(pack);
         if (routerBf16 == 0) throw new ArgumentNullException(nameof(routerBf16));
@@ -212,7 +217,7 @@ public static unsafe class Edge0LatentMoe
         try
         {
             MoeSwiGluMlp.Route(x, default, assignExpert.Slice(0, V), assignWeight.Slice(0, V), cur.AsSpan(0, E + 1), bt.AsSpan(0, V), bs.AsSpan(0, V), uq.AsSpan(0, uLen),
-                E, topK, H, tokens, normTopKProb, pool: pool, gateWeightsBf16: routerBf16);
+                E, topK, H, tokens, normTopKProb, pool: pool, gateWeightsBf16: routerBf16, loraAdapter: adapter, loraLayer: layer, routerLora: adapter is not null);
         }
         finally
         {
@@ -235,8 +240,9 @@ public static unsafe class Edge0LatentMoe
     /// <param name="latentRows">Latent input of each pair <c>[tokens * topK][latent]</c> (F32).</param>
     /// <param name="weightedOut">Output <c>[tokens * topK][latent]</c>: <c>w * down(silu(gate xl) * up xl)</c> of each pair, fully overwritten.</param>
     /// <param name="pool">Optional thread pool.</param>
+    /// <param name="adapter">Optional runtime LoRA adapter: routed-expert deltas at the latent width (#2162).</param>
     public static void RunRoutedExperts(Edge0Pack pack, int layer, int topK, int tokens, ReadOnlySpan<int> assignExpert, ReadOnlySpan<float> assignWeight,
-        ReadOnlySpan<float> latentRows, Span<float> weightedOut, ComputeThreadPool? pool = null)
+        ReadOnlySpan<float> latentRows, Span<float> weightedOut, ComputeThreadPool? pool = null, ILoraAdapter? adapter = null)
     {
         ArgumentNullException.ThrowIfNull(pack);
         int E = pack.Experts, L = pack.Latent, V = tokens * topK;
@@ -269,7 +275,7 @@ public static unsafe class Edge0LatentMoe
                 weightedOut.Slice(0, V * L),
                 E, 1, L, pack.ExpertFf, V,
                 ReadOnlySpan<nint>.Empty, ReadOnlySpan<nint>.Empty, ReadOnlySpan<nint>.Empty, 0, ReadOnlySpan<float>.Empty,
-                loraAdapter: null, loraLayer: layer, threadPool: pool, packedLegacyExperts: true);
+                loraAdapter: adapter, loraLayer: layer, threadPool: pool, packedLegacyExperts: true);
         }
         finally
         {
@@ -278,19 +284,31 @@ public static unsafe class Edge0LatentMoe
         }
     }
 
-    private static void AddShared(in SharedExpert s, int H, ReadOnlySpan<float> x, Span<float> y, int T, ComputeThreadPool? pool)
+    private static void AddShared(in SharedExpert s, int H, ReadOnlySpan<float> x, Span<float> y, int T, ComputeThreadPool? pool, ILoraAdapter? adapter = null, int layer = -1)
     {
         int I = s.Intermediate;
         float[] g = ArrayPool<float>.Shared.Rent(T * I), u = ArrayPool<float>.Shared.Rent(T * I), h = ArrayPool<float>.Shared.Rent(T * I),
-            d = ArrayPool<float>.Shared.Rent(T * H);
+            d = ArrayPool<float>.Shared.Rent(T * H), gd = ArrayPool<float>.Shared.Rent(T);
         try
         {
-            fixed (float* xp = x) fixed (float* gp = g) fixed (float* up = u) fixed (float* hp = h) fixed (float* dp = d)
+            fixed (float* xp = x) fixed (float* gp = g) fixed (float* up = u) fixed (float* hp = h) fixed (float* dp = d) fixed (float* gdp = gd)
             {
                 GemmAny(s.Gate, s.GateUpType, xp, gp, I, H, T, pool);
                 GemmAny(s.Up, s.GateUpType, xp, up, I, H, T, pool);
+                // #2162: the shared expert's deltas (after the base GEMM, before the SwiGLU / the sigmoid gate), the same sites and order as the stock MoE kernel
+                if (adapter is not null)
+                {
+                    MoeSwiGluMlp.ApplyLoraDelta(adapter, layer, MoeSwiGluMlp.SharedGateSite, xp, gp, T, H, I);
+                    MoeSwiGluMlp.ApplyLoraDelta(adapter, layer, MoeSwiGluMlp.SharedUpSite, xp, up, T, H, I);
+                }
                 for (int t = 0; t < T; t++) FusedOps.SwiGLU(g.AsSpan(t * I, I), u.AsSpan(t * I, I), h.AsSpan(t * I, I));
                 GemmAny(s.Down, s.DownType, hp, dp, H, I, T, pool);
+                if (adapter is not null)
+                {
+                    MoeSwiGluMlp.ApplyLoraDelta(adapter, layer, MoeSwiGluMlp.SharedDownSite, hp, dp, T, I, H);
+                    gd.AsSpan(0, T).Clear();   // the shared-expert gate vector's delta (hidden -> 1) joins the gate LOGIT, before the sigmoid
+                    if (s.InputGate is not null) MoeSwiGluMlp.ApplyLoraDelta(adapter, layer, MoeSwiGluMlp.SharedExpertGateVectorSite, xp, gdp, T, H, 1);
+                }
             }
             for (int t = 0; t < T; t++)
             {
@@ -298,6 +316,7 @@ public static unsafe class Edge0LatentMoe
                 if (s.InputGate is { } w)
                 {
                     float logit = TensorPrimitives.Dot(w.AsSpan(0, H), x.Slice(t * H, H));
+                    if (adapter is not null) logit += gd[t];
                     scale = 1f / (1f + MathF.Exp(-logit));
                 }
                 TensorPrimitives.MultiplyAdd(d.AsSpan(t * H, H), scale, y.Slice(t * H, H), y.Slice(t * H, H));
@@ -305,7 +324,7 @@ public static unsafe class Edge0LatentMoe
         }
         finally
         {
-            ArrayPool<float>.Shared.Return(g); ArrayPool<float>.Shared.Return(u); ArrayPool<float>.Shared.Return(h); ArrayPool<float>.Shared.Return(d);
+            ArrayPool<float>.Shared.Return(g); ArrayPool<float>.Shared.Return(u); ArrayPool<float>.Shared.Return(h); ArrayPool<float>.Shared.Return(d); ArrayPool<float>.Shared.Return(gd);
         }
     }
 

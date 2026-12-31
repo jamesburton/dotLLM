@@ -1,3 +1,4 @@
+using DotLLM.Tests.Integration.Fixtures;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Models.Gguf;
@@ -52,7 +53,7 @@ public sealed class Glm4MoeQ5_1FastPathRealFileTests(ITestOutputHelper output)
     [SkippableFact]
     public void FastArms_MatchF32InPair_AndRan()
     {
-        string? path = Environment.GetEnvironmentVariable("DOTLLM_GLM4MOE_GGUF");
+        string? path = TestModelSizeCap.EnvPath("DOTLLM_GLM4MOE_GGUF");
         Skip.If(string.IsNullOrEmpty(path) || !File.Exists(path), "DOTLLM_GLM4MOE_GGUF not set");
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
 

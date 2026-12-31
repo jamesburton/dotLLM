@@ -187,27 +187,6 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     }
 
     /// <summary>
-    /// Refuses an adapter with a routed-expert or router target on an Edge0 model (#2183, #2260): those sites have no hook on a latent-MoE layer (the experts are the pack's shared
-    /// D / U-conditioned records and the router runs on the host), so applying the rest would silently drop them. Attention, GDN and shared-expert sites are unaffected.
-    /// </summary>
-    private static void RequireNoEdge0MoeSites(ILoraAdapter adapter)
-    {
-        var entries = adapter.EnumerateWeights();
-        if (entries is null) return;   // RequireKnownSites has already refused a non-enumerable adapter
-        List<string>? bad = null;
-        foreach (var (layer, proj, _, _) in entries)
-        {
-            var kind = Qwen3MoeHybridLora.Classify(proj);
-            if (kind is Qwen3MoeHybridLora.SiteKind.Expert or Qwen3MoeHybridLora.SiteKind.Router) (bad ??= []).Add($"layer {layer} '{proj}'");
-        }
-        if (bad is null) return;
-        string sites = string.Join(", ", bad.Take(8)) + (bad.Count > 8 ? $", and {bad.Count - 8} more" : "");
-        throw new LoraNotSupportedException(
-            $"LoRA '{adapter.Name}': an Edge0 latent-MoE layer has no LoRA hook for routed-expert or router targets ({sites}); the adapter is refused rather than half applied (#2260). " +
-            "Attention, Gated-DeltaNet and shared-expert targets are adaptable on their own.");
-    }
-
-    /// <summary>
     /// The routed half of one Edge0 layer (<paramref name="il"/>, passed by the caller) for <paramref name="T"/> rows: reads the block input from <paramref name="x"/> (device, F32) and leaves the
     /// routed result in <paramref name="y"/> (device, F32, fully overwritten). Semantics are those of <see cref="Edge0LatentMoe"/> (docs/EDGE0_PACK_FORMAT.md section 1).
     /// </summary>
@@ -250,7 +229,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
                     {
                         int tc = Math.Min(Edge0LatentMoe.MaxHostChunkTokens, T - t0);
                         WidenChunk(hx, t0, tc, H, cx, il);
-                        Edge0LatentMoe.ForwardBf16Router(pack, il, e0.Router[il], k, norm, in none, cx.AsSpan(0, tc * H), cy.AsSpan(0, tc * H), tc, e0.Pool);
+                        Edge0LatentMoe.ForwardBf16Router(pack, il, e0.Router[il], k, norm, in none, cx.AsSpan(0, tc * H), cy.AsSpan(0, tc * H), tc, e0.Pool, Edge0HostAdapter());   // #2260: router + expert deltas run here, on the host, at the latent width
                         NarrowToF16(cy.AsSpan(0, tc * H), hy.AsSpan(t0 * H, tc * H), il, "host-tier routed output");
                     }
                     fixed (Half* p = hy) CudaDriverApi.cuMemcpyHtoDAsync_v2(e0.Uo, (nint)p, (nuint)f16Bytes, streamH).ThrowOnError();
@@ -298,6 +277,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         nint streamH = _stream.Handle;
         int[] assignE = ArrayPool<int>.Shared.Rent(V);
         float[] assignW = ArrayPool<float>.Shared.Rent(V);
+        var hostAd = Edge0HostAdapter();   // #2260: null without an adapter
         float[] routeX = ArrayPool<float>.Shared.Rent(Edge0LatentMoe.MaxHostChunkTokens * H);   // one chunk of the widened block input (the CPU kernels' working format)
         try
         {
@@ -307,7 +287,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
                 int tc = Math.Min(Edge0LatentMoe.MaxHostChunkTokens, T - t0);
                 WidenChunk(hx, t0, tc, H, routeX, il);
                 Edge0LatentMoe.RouteTokens(pack, e0.Router[il], k, norm, routeX.AsSpan(0, tc * H),
-                    assignE.AsSpan(t0 * k, tc * k), assignW.AsSpan(t0 * k, tc * k), tc, e0.Pool);
+                    assignE.AsSpan(t0 * k, tc * k), assignW.AsSpan(t0 * k, tc * k), tc, e0.Pool, hostAd, il);
             }
             ReadOnlySpan<int> labels = pack.Labels(il);
             Span<int> slotOf = stackalloc int[G];
@@ -355,7 +335,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
                         else for (int c = 0; c < L; c++) dst[c] = (float)src[c] * inv[c];
                     }
                     Edge0LatentMoe.RunRoutedExperts(pack, il, k, tc, assignE.AsSpan(t0 * k, tc * k), assignW.AsSpan(t0 * k, tc * k),
-                        lat.AsSpan(0, tc * k * L), yv.AsSpan(0, tc * k * L), e0.Pool);
+                        lat.AsSpan(0, tc * k * L), yv.AsSpan(0, tc * k * L), e0.Pool, hostAd);
                     // z[g][t] = sum over the token's experts of group g, in expert order (the CPU model's order)
                     for (int v = 0; v < tc * k; v++)
                     {

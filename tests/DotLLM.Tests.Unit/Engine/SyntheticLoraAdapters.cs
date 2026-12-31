@@ -45,6 +45,41 @@ internal static class SyntheticLoraAdapters
         return adapter;
     }
 
+    /// <summary>
+    /// A rank-<paramref name="rank"/> adapter over the GDN / attention sites of a config-driven qwen35moe model (the GGUF fixture of <c>SyntheticQwen35MoeGguf</c>, whose geometry
+    /// differs from <c>Qwen3MoeHybridLoraFixture</c>): trunk mixers and the shared expert (#2291).
+    /// </summary>
+    public static unsafe LoraAdapter Qwen35MoeFromConfig(ModelConfig cfg, string name, int seed, float alpha = 24f, int rank = 3, float amp = 0.3f)
+    {
+        var rng = new Random(seed);
+        var kinds = cfg.HybridLayout!.LayerKind;
+        var g = cfg.GdnConfig!.Value;
+        int hidden = cfg.HiddenSize;
+        var adapter = new LoraAdapter(name, rank, alpha, ["q_proj"]);
+        for (int l = 0; l < cfg.NumLayers; l++)
+        {
+            if (kinds[l] == HybridLayerKind.GatedDeltaNet)
+            {
+                int vDim = g.NVHead * g.DState;
+                Add(adapter, rng, rank, amp, l, "in_proj_qkv", hidden, (2 * g.NKHead + g.NVHead) * g.DState);
+                Add(adapter, rng, rank, amp, l, "in_proj_z", hidden, vDim);
+                Add(adapter, rng, rank, amp, l, "in_proj_a", hidden, g.NVHead);
+                Add(adapter, rng, rank, amp, l, "in_proj_b", hidden, g.NVHead);
+                Add(adapter, rng, rank, amp, l, "out_proj", vDim, hidden);
+            }
+            else
+            {
+                int qOut = cfg.NumAttentionHeads * cfg.GetLayerHeadDim(l);
+                int kvOut = cfg.GetLayerKvHeads(l) * cfg.GetLayerHeadDim(l);
+                Add(adapter, rng, rank, amp, l, "q_proj", hidden, 2 * qOut);
+                Add(adapter, rng, rank, amp, l, "k_proj", hidden, kvOut);
+                Add(adapter, rng, rank, amp, l, "v_proj", hidden, kvOut);
+                Add(adapter, rng, rank, amp, l, "o_proj", qOut, hidden);
+            }
+        }
+        return adapter;
+    }
+
     /// <summary>A rank-<paramref name="rank"/> adapter over q/k/v/o and gate/up/down of every layer of a dense (Llama / Qwen3 layout) model.</summary>
     public static LoraAdapter Dense(ModelConfig cfg, string name, int seed, float alpha = 24f, int rank = 3, float amp = 0.3f)
     {

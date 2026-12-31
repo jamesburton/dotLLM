@@ -434,30 +434,33 @@ public sealed class VulkanQwen4ExpMtpTests : IDisposable
     }
 
     /// <summary>
-    /// #2239 V3b: with d_state 128 the decode scan is the row-split arm; the verify's snapshot scan must mirror it, so a 5-row verify rolled back to row 3
-    /// leaves EXACTLY the GDN state of a 4-row forward over the same tokens (both row-split scans over the same inputs; the 4- and 5-row projection kernels
-    /// agree bit for bit on this fixture). The old LDS-fused twin re-associates the 128-row sums, so the same comparison fails with it (substitution control,
-    /// asserted below). Rows 1 and 2 are reported only: a 2- or 3-row forward runs other row-count-specialised projection kernels, so their inputs differ.
+    /// #2291 (read-only verify + replay): after a 5-row verify rolled back to row r, the live GDN state AND conv window equal, bit for bit, what a forward of r+1
+    /// rows over the same tokens leaves (d_state 128: the decode scan arm). Row 3 is asserted (the 4- and 5-row projection kernels agree bit for bit on this fixture);
+    /// rows 1 and 2 are reported only: a 2- or 3-row forward runs other row-count-specialised projection kernels, so their inputs differ. Substitution controls: each
+    /// mutant commit (skips the last accepted row; also replays the first rejected row; reads the conv window of the wrong row; the verify scan writes the state) must NOT match at row 3.
     /// </summary>
     [SkippableFact]
-    public void RestoredGdnState_IsBitIdenticalToTheShorterForward_WhenTheSnapshotScanMirrorsDecode()
+    public void RestoredGdnState_IsBitIdenticalToTheShorterForward_UnderReadOnlyVerifyAndReplay()
     {
         VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
         var rig = Rig(spvDir, Q4eQuant.Q8Q51, geo: Geo with { DState = 128 });
-        Skip.IfNot(rig.Vk.SupportsRecurrentRowSnapshots, "snapshot scan kernel not built");
+        Skip.IfNot(rig.Vk.SupportsRecurrentRowSnapshots, "the GDN scan arm cannot run read-only");
         int V = rig.Config.VocabSize;
         int[] ids = Prompt(24, 13, V);
         const int Pre = 12;
         int layers = rig.Config.HybridLayout!.LayerKind.Count(k => k == HybridLayerKind.GatedDeltaNet);
-        bool old = VulkanQwen4ExpTransformerModel.SnapMirrorDecode;
+        float[][] Gdn() => Enumerable.Range(0, layers).Select(l => rig.Vk.DownloadGdnStateForTests(l)).ToArray();
+        float[][] Conv() => Enumerable.Range(0, layers).Select(l => rig.Vk.DownloadConvStateForTests(l)).ToArray();
+        int Mismatching(float[][] a, float[][] b) => Enumerable.Range(0, layers).Count(l => !a[l].AsSpan().SequenceEqual(b[l]));
+        var old = rig.Vk.MutantCommit;
         try
         {
-            float[][] States() => Enumerable.Range(0, layers).Select(l => rig.Vk.DownloadGdnStateForTests(l)).ToArray();
-            int Mismatching(float[][] a, float[][] b) => Enumerable.Range(0, layers).Count(l => !a[l].AsSpan().SequenceEqual(b[l]));
-            int[] mismatches = new int[2];   // row 3 only
-            foreach (bool mirror in new[] { true, false })
+            foreach (var mutant in new[] { VulkanQwen4ExpTransformerModel.CommitMutant.None, VulkanQwen4ExpTransformerModel.CommitMutant.SkipLastAccepted,
+                                           VulkanQwen4ExpTransformerModel.CommitMutant.ReplayRejected, VulkanQwen4ExpTransformerModel.CommitMutant.ConvFromWrongRow,
+                                           VulkanQwen4ExpTransformerModel.CommitMutant.VerifyWritesState })
             {
-                VulkanQwen4ExpTransformerModel.SnapMirrorDecode = mirror;
+                rig.Vk.MutantCommit = mutant;
+                int badGdn3 = 0, badConv3 = 0;
                 foreach (int r in new[] { 1, 2, 3 })
                 {
                     rig.Vk.ResetSequenceState();
@@ -467,22 +470,28 @@ public sealed class VulkanQwen4ExpMtpTests : IDisposable
                         rig.Vk.ForwardWithRecurrentSnapshots(ids.AsSpan(Pre, 5), Pos(5, Pre), -1, kv, null).Dispose();
                         rig.Vk.RestoreRecurrentStateToRow(r);
                     }
-                    var restored = States();
+                    var restoredGdn = Gdn(); var restoredConv = Conv();
+                    rig.Vk.MutantCommit = VulkanQwen4ExpTransformerModel.CommitMutant.None;   // the reference arm never commits
                     rig.Vk.ResetSequenceState();
                     using (var kv = rig.Vk.CreateKvCache(64))
                     {
                         rig.Vk.Forward(ids.AsSpan(0, Pre), Pos(Pre), -1, kv).Dispose();
                         rig.Vk.Forward(ids.AsSpan(Pre, r + 1), Pos(r + 1, Pre), -1, kv).Dispose();
                     }
-                    int bad = Mismatching(restored, States());
-                    _out.WriteLine($"mirror={mirror} row {r}: {bad}/{layers} GDN layers differ from the shorter forward");
-                    if (r == 3) mismatches[mirror ? 0 : 1] += bad;
+                    int bg = Mismatching(restoredGdn, Gdn()), bc = Mismatching(restoredConv, Conv());
+                    rig.Vk.MutantCommit = mutant;
+                    _out.WriteLine($"{mutant} row {r}: {bg}/{layers} GDN states and {bc}/{layers} conv windows differ from the shorter forward");
+                    if (r == 3) { badGdn3 = bg; badConv3 = bc; }
                 }
+                if (mutant == VulkanQwen4ExpTransformerModel.CommitMutant.None)
+                    Assert.True(badGdn3 == 0 && badConv3 == 0, $"the replayed state (row 3) differs from the 4-row forward: {badGdn3} GDN, {badConv3} conv layers");
+                else if (mutant == VulkanQwen4ExpTransformerModel.CommitMutant.ConvFromWrongRow)
+                    Assert.True(badConv3 > 0, $"{mutant} survived: the conv window comparison cannot see a wrong source row");
+                else
+                    Assert.True(badGdn3 > 0, $"{mutant} survived: the GDN state comparison cannot see it");
             }
-            Assert.True(mismatches[0] == 0, $"with the mirrored snapshot scan {mismatches[0]} layer states (row 3) differ from the 4-row forward");
-            Assert.True(mismatches[1] > 0, "the LDS-fused twin also matched bit for bit: the comparison cannot tell the arms apart (fixture not on the row-split decode arm?)");
         }
-        finally { VulkanQwen4ExpTransformerModel.SnapMirrorDecode = old; }
+        finally { rig.Vk.MutantCommit = old; }
     }
 
     /// <summary>
@@ -584,6 +593,58 @@ public sealed class VulkanQwen4ExpMtpTests : IDisposable
             Assert.Equal(host.PerRound, dev.PerRound);
         }
         finally { VulkanQwen4ExpTransformerModel.DeviceArgMax = old; }
+    }
+
+    /// <summary>
+    /// #2239 M2: <c>ForwardMtpArgMax(..., out topProb)</c> returns the token the full-logits draft step's host argmax picks, and the softmax probability of that
+    /// token (double-precision host reference over the same row), along a chained draft (each step feeds the next its own token).
+    /// </summary>
+    [SkippableFact]
+    public void ForwardMtpArgMax_Confidence_MatchesTheHostSoftmaxOfTheFullLogitsStep()
+    {
+        VulkanMatMulF32KernelTests.SkipIfUnavailable(out string spvDir);
+        var rig = Rig(spvDir, Q4eQuant.Q8Q51);
+        int V = rig.Config.VocabSize;
+        int[] prompt = Prompt(11, 43, V);
+        Assert.True(rig.Vk.SupportsMtpDraftConfidence);
+
+        (int Id, double Prob)[] Chain(bool confidence)
+        {
+            using var kv = rig.Vk.CreateKvCache(96);
+            rig.Vk.ResetSequenceState();
+            using var st = rig.Vk.CreateMtpState(kv.MaxLength)!;
+            float[] first = Rows(rig.Vk.Forward(prompt, Pos(prompt.Length), -1, kv, null, st, true));
+            int tok = Argmax(first.AsSpan(first.Length - V, V));
+            var steps = new (int, double)[4];
+            for (int i = 0; i < steps.Length; i++)
+            {
+                int pos = prompt.Length + i;
+                if (confidence)
+                {
+                    int id = rig.Vk.ForwardMtpArgMax(st, tok, pos, out float p);
+                    steps[i] = (id, p);
+                    tok = id;
+                }
+                else
+                {
+                    float[] row = Rows(rig.Vk.ForwardMtp(st, tok, pos));
+                    int id = Argmax(row.AsSpan(0, V));
+                    double sum = 0;
+                    for (int j = 0; j < V; j++) sum += Math.Exp(row[j] - row[id]);
+                    steps[i] = (id, 1.0 / sum);
+                    tok = id;
+                }
+            }
+            return steps;
+        }
+
+        var host = Chain(false);
+        var dev = Chain(true);
+        for (int i = 0; i < host.Length; i++)
+        {
+            Assert.Equal(host[i].Id, dev[i].Id);
+            Assert.True(Math.Abs(dev[i].Prob - host[i].Prob) <= 2e-3 * host[i].Prob + 1e-9, $"step {i}: device {dev[i].Prob:R}, host {host[i].Prob:R}");
+        }
     }
 
     /// <summary>

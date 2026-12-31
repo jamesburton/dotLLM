@@ -38,6 +38,20 @@ internal readonly struct CudaLayerWeights
     /// </summary>
     public readonly nint AttnSinksDevice;
 
+    // ── Muse Glimmer (#2411) ──
+    /// <summary>Raw quantized <c>attn_gate.weight</c> on device (read in place; no F16 copy). 0 on every other architecture.</summary>
+    public readonly nint AttnGateQuant;
+    /// <summary>F16 copy of <c>attn_gate.weight</c> for a type with no quantized GEMV (F16 / F32 fixtures); 0 when <see cref="AttnGateQuant"/> is read in place.</summary>
+    public readonly nint AttnGateF16;
+    /// <summary>Quant type of <see cref="AttnGateQuant"/>.</summary>
+    public readonly QuantizationType AttnGateQuantType;
+    /// <summary>Output rows of the gate projection (numHeads * headDim).</summary>
+    public readonly int AttnGateOutputDim;
+    /// <summary>Input width of the gate projection (hidden).</summary>
+    public readonly int AttnGateInputDim;
+    /// <summary>F16 gains of the post-attention / post-FFN sandwich norms (0 unless muse-glimmer; the Gemma forward keeps its own F32 copies).</summary>
+    public readonly nint PostAttnNormWeight, PostFfnNormWeight;
+
     // Bias on device (FP16, 0 when absent)
     public readonly nint QBias, KBias, VBias, OBias;
     public readonly nint GateBias, UpBias, DownBias;
@@ -74,8 +88,13 @@ internal readonly struct CudaLayerWeights
         nint downQuant, QuantizationType downQt,
         nint qkvPacked, QuantizationType qkvPackedQt, int qkvPackedOut,
         nint gateUpPacked, QuantizationType gateUpPackedQt, int gateUpPackedOut,
-        nint attnSinks)
+        nint attnSinks,
+        nint attnGateQuant = 0, QuantizationType attnGateQt = QuantizationType.F16, int attnGateOut = 0, int attnGateIn = 0,
+        nint postAttnNorm = 0, nint postFfnNorm = 0, nint attnGateF16 = 0)
     {
+        AttnGateF16 = attnGateF16;
+        AttnGateQuant = attnGateQuant; AttnGateQuantType = attnGateQt; AttnGateOutputDim = attnGateOut; AttnGateInputDim = attnGateIn;
+        PostAttnNormWeight = postAttnNorm; PostFfnNormWeight = postFfnNorm;
         Q = q; QOutputDim = qOut; QInputDim = qIn;
         K = k; KOutputDim = kOut; KInputDim = kIn;
         V = v; VOutputDim = vOut; VInputDim = vIn;
@@ -183,6 +202,8 @@ internal sealed class CudaWeights : IDisposable
     /// </summary>
     public nint TokenEmbedHost { get; private init; }
     public nint OutputNormWeight { get; }
+    /// <summary>F16 all-ones gain of the weightless embedding RMSNorm (Muse Glimmer, #2411); 0 on every other architecture.</summary>
+    public nint MuseEmbedUnitGain { get; private init; }
     public nint OutputWeight { get; }
     public int OutputOutputDim { get; }
     public int OutputInputDim { get; }
@@ -564,6 +585,18 @@ internal sealed class CudaWeights : IDisposable
             // 0 for every model without the tensor, which keeps the kernels bit-identical.
             nint attnSinks = lw.AttnSinks is not null ? UploadF32Vector(lw.AttnSinks, allocs) : 0;
 
+            // Muse Glimmer (#2411): the gated-attention projection is read in place from its quantized blocks; the sandwich-norm gains
+            // go up as F16 (the generic body's norm kernels read F16 gains). Both stay 0 on every other architecture.
+            nint attnGateQuant = 0, attnGateF16 = 0; int attnGateOut = 0, attnGateIn = 0; nint postAttnNorm = 0, postFfnNorm = 0;
+            if (config.MuseGlimmer is not null)
+            {
+                attnGateQuant = UploadQuantized(lw.AttnGateWeight, lw.AttnGateQuantType, lw.AttnGateOutputDim, lw.AttnGateInputDim, allocs);
+                attnGateF16 = SkipFp16(lw.AttnGateQuantType, kernels) ? 0 : UploadAndDequant(lw.AttnGateWeight, lw.AttnGateQuantType, lw.AttnGateOutputDim, lw.AttnGateInputDim, allocs, kernels, stream, $"layer {globalLayer} attn_gate projection");
+                attnGateOut = lw.AttnGateOutputDim; attnGateIn = lw.AttnGateInputDim;
+                postAttnNorm = UploadNormWeight(lw.PostAttnNormWeight!, allocs, kernels, stream);
+                postFfnNorm = UploadNormWeight(lw.PostFfnNormWeight!, allocs, kernels, stream);
+            }
+
             layers[i] = new CudaLayerWeights(
                 q, lw.QOutputDim, lw.QInputDim, k, lw.KOutputDim, lw.KInputDim,
                 v, lw.VOutputDim, lw.VInputDim, o, lw.OOutputDim, lw.OInputDim,
@@ -578,7 +611,8 @@ internal sealed class CudaWeights : IDisposable
                 downQuant, lw.DownQuantType,
                 qkvPacked, qkvPackedQt, qkvPackedOut,
                 gateUpPacked, gateUpPackedQt, gateUpPackedOut,
-                attnSinks);
+                attnSinks,
+                attnGateQuant, lw.AttnGateQuantType, attnGateOut, attnGateIn, postAttnNorm, postFfnNorm, attnGateF16);
 
             if (isMlaLayer)
             {
@@ -655,6 +689,9 @@ internal sealed class CudaWeights : IDisposable
         // carry their own YaRN cos/sin tables through CudaTransformerModel's MLA state).
         var (ropeYarnInvFreq, ropeYarnMscale) = UploadDenseYarnInvFreq(config, cpuWeights.RopeFreqFactors, allocs);
 
+        // Muse Glimmer (#2411): unit F16 gain for the weightless embedding RMSNorm (hidden halves, 1.0).
+        nint museEmbedUnitGain = config.MuseGlimmer is not null ? UploadNormWeight(Enumerable.Repeat(1.0f, config.HiddenSize).ToArray(), allocs, kernels, stream) : 0;
+
         CudaWeightArena.End();
         return new CudaWeights(layers, tokenEmbed, tokenEmbedQt,
             outputNorm, outputWeight, cpuWeights.OutputOutputDim, cpuWeights.OutputInputDim,
@@ -663,6 +700,7 @@ internal sealed class CudaWeights : IDisposable
             ropeYarnInvFreq, ropeYarnMscale)
         {
             TokenEmbedHost = tokenEmbedHost,
+            MuseEmbedUnitGain = museEmbedUnitGain,
             _arena = arena,
         };
         }

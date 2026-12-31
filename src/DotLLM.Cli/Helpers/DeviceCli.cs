@@ -52,14 +52,30 @@ internal static class DeviceCli
     public static (DeviceLoadResult Load, Outcome Outcome) Load(
         GgufFile gguf, ModelConfig config, string device, int? gpuLayers, ThreadingConfig threading,
         string modelPath, DotLLM.Core.Moe.MoeOffloadOptions? moeOffload = null, int prefillChunkTokens = 0,
-        DotLLM.Core.Configuration.KvCacheConfig? kv = null)
+        DotLLM.Core.Configuration.KvCacheConfig? kv = null, bool qwen4ExpKvDefaultOnVulkan = false)
     {
         var notes = new List<string>();
         var warnings = new List<string>();
         var res = DeviceModelLoader.Load(
             gguf, config, device, gpuLayers, threading,
             ModelResolver.FileLength(modelPath), Path.GetFileName(modelPath),
-            notes.Add, warnings.Add, moeOffload, prefillChunkTokens, kv);
+            notes.Add, warnings.Add, moeOffload, prefillChunkTokens, kv, qwen4ExpKvDefaultOnVulkan);
+        string? warning = res.Warning;
+        if (warnings.Count > 0)
+            warning = warning is null ? string.Join(" ", warnings) : warning + " " + string.Join(" ", warnings);
+        return (res, new Outcome(device, res.ResolvedDevice, warning, notes, DeviceLabel(res.ResolvedDevice)));
+    }
+
+    /// <summary>
+    /// Loads a Neutrino-2 model (#2511) through the shared device dispatch (<see cref="DeviceModelLoader.LoadNeutrino2"/>). Messages are collected for the report
+    /// line, as in <see cref="Load"/>. Throws <see cref="DeviceUnavailableException"/> for an explicit device that cannot be honoured.
+    /// </summary>
+    public static (DeviceLoadResult Load, Outcome Outcome) LoadNeutrino2(
+        DotLLM.Models.Neutrino2.Neutrino2Distribution dist, ModelConfig config, string device, ThreadingConfig threading)
+    {
+        var notes = new List<string>();
+        var warnings = new List<string>();
+        var res = DeviceModelLoader.LoadNeutrino2(dist, config, device, threading, notes.Add, warnings.Add);
         string? warning = res.Warning;
         if (warnings.Count > 0)
             warning = warning is null ? string.Join(" ", warnings) : warning + " " + string.Join(" ", warnings);

@@ -101,8 +101,35 @@ public sealed partial class VulkanTransformerModel
         }
     }
 
+    private VulkanModelSiteLora? _modelSite;
+
+    /// <summary>The embedding / LM-head LoRA helper (#2333), created on first use (zero cost without an adapter).</summary>
+    private VulkanModelSiteLora ModelSite => _modelSite ??= new VulkanModelSiteLora(_device, _loraSpvDir ?? throw new InvalidOperationException("The SPIR-V directory of this model is unknown."))
+    {
+        // DoRA's g is computed from the host-readable base tables (#2333 phase 2); a tied head reads the embedding table (the loader gives the head that pointer).
+        TableProvider = embedding => embedding
+            ? new ModelSiteTable(_cpuWeights.TokenEmbedWeight, _cpuWeights.TokenEmbedQuantType, Config.VocabSize, Config.HiddenSize)
+            : new ModelSiteTable(_cpuWeights.OutputWeight, _cpuWeights.OutputQuantType, Config.VocabSize, Config.HiddenSize),
+    };
+
+    /// <summary>Test seam: DoRA <c>g</c> applications recorded (embedding, head).</summary>
+    internal (long Embedding, long Head) ModelSiteDoraApplied => ModelSite.AppliedDora;
+
+    /// <summary>Test seam: the host <c>g</c> last computed for a model site, or null.</summary>
+    internal float[]? ModelSiteG(string site) => ModelSite.LastG(site);
+
+    /// <summary>Test seam: the model-site mutant of this host's helper (creates it).</summary>
+    internal ModelSiteLoraMutant ModelSiteMutant { get => ModelSite.Mutant; set => ModelSite.Mutant = value; }
+
+    /// <summary>Test seam: where the embedding delta joins relative to the Gemma embedding scale (mutant <see cref="ModelSiteLoraMutantOrder.EmbeddingAfterScale"/>).</summary>
+    internal ModelSiteLoraMutantOrder ModelSiteMutantOrder { get; set; }
+
+    /// <summary>Embedding / head delta dispatch chains recorded (proof hooks).</summary>
+    internal (long Embedding, long Head) ModelSiteApplied => (_modelSite?.AppliedEmbedding ?? 0, _modelSite?.AppliedHead ?? 0);
+
     private void InvalidateLoraW16Caches()
     {
+        _modelSite?.InvalidateDescriptorCaches();
         foreach (var k in _loraW16Kernels) k?.InvalidateDescriptorCache();
     }
 

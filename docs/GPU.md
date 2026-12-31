@@ -376,6 +376,95 @@ A/B opt-out that restores the pre-#1149 dispatch. The Q8_1 activation rows reuse
 Census names: `matmul_<fmt>_mmq` (this arm), `matmul_<fmt>_mmq_cm1` (int8 coopmat), `matmul_<fmt>_gemm`
 (coopmat or scalar, as before). Test hooks: `MmqPrefillDispatchCount`, `PrefillGemmPathFor(qt, k, n)`.
 
+### Q4_K decode GEMV on Intel: K16 is the default (#2471)
+
+On Intel Vulkan devices (vendor `0x8086`) the Q4_K decode GEMV is `matmul_q4_k_mmvq_k16.spv` (16 weights per lane, four 16-byte loads) by default.
+Measured on the Meteor Lake Arc iGPU (driver 101.9033): Glimmer decode 2.2-2.4 -> 3.3-3.75 tok/s with greedy text identical on 5 prompts; Qwen4-35B-A3B
+decode is unchanged. AMD and NVIDIA keep the 8-per-lane `matmul_q4_k_mmvq.spv` (AMD's default is the F32-in GEMV, #801). `DOTLLM_VULKAN_Q4K_MMVQ_K16=1|0`
+overrides in both directions. The model load log names the chosen kernel: `[vulkan] Q4_K decode GEMV: ...`.
+
+The K16 shader reduces with `subgroupAdd` + `subgroupElect` over a 32-lane workgroup, so it is correct only when one subgroup spans the workgroup. It is
+pinned to wave32 via required-subgroup-size; if the pin is unavailable the loader logs a warning and uses the 8-per-lane kernel instead. All the 32-lane
+single-subgroup GEMVs share the assumption, so `DOTLLM_VULKAN_DISABLE_WAVE32=1` is ignored (logged) on variable-width devices (Intel Arc, subgroup 8..32,
+`Wave32SubgroupControl.UnpinnedSubgroupCoversWorkgroup`) and honoured on AMD/NVIDIA (#2468). The two-level reductions (rmsnorm, attention sg/split-KV, QSA)
+read their cross-subgroup partials with a strided loop, so they are correct at any subgroup width (4..64).
+
+### Q4_K dp4a prefill GEMM on Intel: the l128 form is the default (#2480)
+
+On Intel Vulkan devices the dp4a Q4_K prefill GEMM is `matmul_q4_k_mmq_l128.spv`: llama.cpp's `mul_mmq` layout (128 threads x 32 outputs,
+nibbles kept packed in shared memory, one fp16x2 weight-scale pair and one f32 activation pair per 32-element block, 4 blocks per barrier
+pair) with rolled loops and the #545 two-level accumulation. AMD and NVIDIA keep `matmul_q4_k_mmq.spv` (256 threads x 16 outputs). `DOTLLM_VULKAN_Q4K_MMQ_L128=1|0` overrides in both
+directions; `DOTLLM_VULKAN_Q4K_MMQ_SHADER=<name>` forces any shader with the same bindings (bench arms, mutants). The load log names the choice:
+`[vulkan] Q4_K dp4a prefill GEMM: ...`.
+
+Measured on the Meteor Lake Arc (driver 101.9033, no coopmat): Glimmer 30B pp512 14.4-14.7 -> 29.9-31.4 tok/s (llama.cpp b13665: 35-36, other session); KL vs the
+llama.cpp CPU oracle 2.02e-3 -> 1.94e-3; greedy text deterministic, and it departs from the old kernel at one three-way
+near-tie where the CPU backend picks a third token. Per GEMM at n=512: 201 -> 76 ms (m=19968, k=6656), 206 -> 88 ms (m=6656, k=19968).
+Qwen4-35B-A3B (UD-Q4_K_M) pp512 is unchanged by #2480, as expected: it has no dense Q4_K tensor (dense projections are Q8_0) and its Q4_K experts run the
+grouped `moe_grouped_matmul_*_mmq` shaders, which take the same layout in #2486 (next section). The hybrid host logs its choice as `[vulkan] Q4_K dp4a prefill GEMM (dense): ...`.
+
+What decided it (`Bench2480Q4KMmqFormTests`, `DOTLLM_2480_BENCH=1`: one process, order-rotated passes, `vkGetPipelineExecutableStatisticsKHR`
+per arm; the Intel compiler builds every arm at SIMD8):
+- **Dot instruction: not the lever.** `OpSDotAccSat` vs `OpSDot` is within noise on both layouts (the saturating form is accelerated on this driver).
+- **Layout: the lever.** At matched spill the llama layout is 2.4x the shipping layout (pre-#545 one-level arm: 608 B scratch, 181 ms; l128: 544 B,
+  76 ms at m=19968, k=6656). The spec-constant arm (llama.cpp's own compile form) reaches 0 scratch and is no faster than l128.
+- **Compile form: can erase the layout's win.** The same layout with `[[unroll]]` on literal bounds is fully unrolled by spirv-opt, spills ~10 KB and
+  runs 0.6x of shipping (`matmul_q4_k_mmq_l128_unrolled`, kept as the red arm). Pinning a subgroup size (8/16/32) compiles at SIMD32 and spills
+  18-54 KB (0.3x).
+- **Activation scales stay f32** (review follow-up): staging `(d_x, s_x)` as fp16 like llama.cpp's `block_q8_1` measured the same
+  speed but overflows on block sums > 65504 and loses precision for small activations (docs/PRECISION.md, E13 storage map). That form is
+  kept as the probe arm `matmul_q4_k_mmq_l128_f16b`.
+Set `DOTLLM_VULKAN_CAPTURE_PIPELINE_STATS=1` to read the driver's statistics for any pipeline.
+
+### Grouped MoE MMQ on Intel: the l128 form is the default (#2486)
+
+The #2480 layout is ported to the grouped expert GEMMs: `moe_grouped_matmul_{q4_k,q5_k,q6_k}_mmq_l128_n{16,32}.spv`, one shared body
+(`moe_grouped_mmq_l128.glsl`) with the grouped ABI unchanged (5 bindings, 7 push constants, indirect tile list or legacy grid). 128 threads,
+64-row weight tile, packed nibbles in shared memory (Q5_K: high bit OR-ed in at staging; Q6_K: the 6-bit value with the -32 folded in, one
+fp16 pair holding the two 16-element sub-scales), one fp16x2 weight-scale pair and one **f32** activation pair `(d, s)` per 32-element block,
+rolled loops, #545 two-level flush. On Intel these replace the shipped grouped Q4_K/Q5_K/Q6_K kernels; AMD and NVIDIA are unchanged.
+`DOTLLM_VULKAN_GROUPED_MMQ_L128=1|0` overrides in both directions; the load log names the choice:
+`[vulkan] grouped MoE MMQ (Q4_K/Q5_K/Q6_K, 16/32-row tiles): l128 form ...`. Q6_K gains a 16-row twin, so on Intel the class-C layers
+(Q5_K gate/up + Q6_K down) also take the #2239 16/32-row tile split. IQ4_XS grouped keeps its shipped kernel.
+
+Measured on the Meteor Lake Arc (driver 101.9033), `VulkanMoeGroupedL128Tests.Bench_Qwen4ExpertShapes` (`DOTLLM_2486_BENCH=1`; 512 tokens,
+256 experts top-8, 145 experts with <= 16 rows), split l128 vs split shipped, two runs: Q4_K gate/up 3.08-3.16x, down 2.83-2.97x; Q5_K gate/up
+2.30-2.37x, down 2.27-2.29x; Q6_K (vs the shipped n32, which has no split) gate/up 2.25-2.27x, down 2.07-2.28x. Qwen4-35B-A3B UD-Q4_K_M
+pp512 (interleaved 0/1/1/0, median of 3): 97.8 / 93.7 -> 112.6 / 116.8 tok/s (llama.cpp b13665: 59-62); KL vs the llama.cpp CPU oracle
+(3 x 512 tokens) 1.08e-2 -> 1.11e-2, top-1 96.6% -> 96.3%. The l128 n32 arm spills more (3.4-4.1 KB scratch vs 1.1-2.1 KB) and is still
+faster than either shipped arm.
+
+### Vulkan MoE-hybrid prefill on a device without cooperative matrix (#2465)
+
+The MoE-hybrid host (`VulkanQwen3MoeHybridTransformerModel`: Qwen3.5/3.6 MoE, qwen4exp, LFM2-MoE, nemotron_h_moe) had no batched
+prefill on a device with integer dot but no cooperative matrix (Intel Arc / Meteor Lake): Qwen4-35B-A3B prefilled at the decode rate
+(0.15x llama.cpp). Two couplings, both removed:
+
+- **Routed experts (T1).** The grouped-prefill glue kernels (`MoeExpertOffsets`, `MoeBuildTileList`, the gather / scatter pairs) were created
+  only inside the coopmat grouped gate, though none of them uses coopmat or subgroup operations. They are now created when either the coopmat
+  grouped kernels or the dp4a grouped MMQ kernels (#986) exist, so a dp4a-only device runs Q4_K / Q5_K / IQ4_XS gate/up with a Q4_K / Q5_K down
+  on the grouped MMQ (census `GroupedMmqPrefill`). A layer whose banks have no grouped kernel on the device (e.g. a Q5_1 down) stays on the
+  per-row indexed kernels; it is logged once per layer (`[vulkan-moe] layer N: ...`) and counted as `PerRowPrefillFallback`.
+- **Q6_K banks (#2467).** `moe_grouped_matmul_q6_k_mmq_n32` (64x32 tile; Q6_K rows byte-addressed because 210-byte blocks are not
+  uint-aligned when K/256 is odd; (q6-32) decoded into shared memory in the tile load; F32 accumulate with the #545 fold) serves Q6_K gate/up
+  and down banks **only where no coopmat grouped Q6_K kernel exists**, so coopmat devices keep the kernels they took before. On Qwen4-35B-A3B
+  this moves the 8 class-C layers (Q5_K gate/up + Q6_K down) off the per-row path: `PerRowPrefillFallback` reads 0. Switch:
+  `DOTLLM_VK_MOE_Q6K_MMQ=0` at load, or the runtime static `GroupedQ6KMmqEnabled` per call.
+- **Dense projections (T2).** `RecordMatmul` took "coopmat GEMM, else the tiled F32 GEMM". Where the tiled F32 GEMM would run for Q8_0, Q2_K,
+  Q3_K, Q4_K, Q5_K, Q6_K or IQ4_XS and the input width is a whole number of the format's blocks, it now quantizes the rows to Q8_1 into the
+  shared `MoeExpandedInputXq/Xds` scratch (barrier before and after: the scratch is shared) and runs the dp4a MMQ on the packed weights. The
+  arm sits only in front of the scalar fallback, so a device with coopmat is unchanged by construction. No weight is widened; the activation
+  rows are Q8_1 (1.125 B per element). Counters: `DenseMmqPrefillDispatches`, `DenseScalarPrefillDispatches`, `DenseMmqPrefillScratchDeclines`.
+
+Switches: `DOTLLM_VK_MOE_GROUPED_MMQ=0` and `DOTLLM_VK_HYBRID_PREFILL_MMQ=0` remove the kernels at load (the pre-#2465 dispatch on such a
+device); the runtime statics `VulkanQwen3MoeHybridTransformerModel.GroupedMmqPrefillEnabled` / `DenseMmqPrefillEnabled` (default on, read per
+call) give the same arms in one process, e.g. the `Qwen4ExpRowProbe` `abpf ... set <Type.Prop> 1 0` A/B.
+
+Measured on Strix with `DOTLLM_VULKAN_DISABLE_COOPMAT=1` (Qwen4-35B-A3B UD-Q4_K_M, pp512 wikitext, one process, `abpf` blocks): pre-#2465
+18.3 tok/s, grouped experts only 19.5, dense MMQ only 25.8, both 29.3 (block ratios 1.56-1.66x). The census then shows 630 dense MMQ dispatches and
+0 tiled F32 GEMMs per 512-row forward, 32 of 40 MoE layers on `GroupedMmqPrefill`; the 8 class-C layers (Q6_K down) were 95% of the remaining
+prefill time on this capability set until #2467 grouped them (numbers in the #2467 PR). With cooperative matrix (the default) the logits are bit-identical to the pre-#2465 build.
+
 ### Vulkan split-KV (Flash-Decoding) decode attention — default ON
 
 The Vulkan backend routes **decode** attention (`seqQ == 1`) through
@@ -483,6 +572,13 @@ GPU tests (Vulkan and CUDA) refuse to run unless `DOTLLM_GPU_TESTS=1`, and that 
 holding the machine's GPU lock. Without it every test that reaches a device is reported as skipped before any native
 call is made. Use exact-class filters (`--filter "FullyQualifiedName~Namespace.ClassName."`), and check the summary shows a
 non-zero executed count. Full rules: [AGENTS.md](../AGENTS.md#gpu-tests-need-the-gpu-lock-dotllm_gpu_tests) (#2190).
+
+**Emulating a device without cooperative matrix (#2465).** `DOTLLM_VULKAN_DISABLE_COOPMAT=1` makes every Vulkan device the process creates
+report no cooperative matrix: `HasCooperativeMatrix` is false, no tile shapes are listed, and `VK_KHR_cooperative_matrix` is not enabled at
+device creation, so every coopmat kernel stays uncreated and the dp4a / scalar fallbacks run. One `[vulkan] cooperative matrix disabled` line
+is printed per device. It removes only coopmat: the device keeps its own subgroup size (Strix stays wave64), integer dot product and memory, so
+it emulates "no coopmat", not an Intel Arc in every respect. Tests use the per-device form, `VulkanDevice.CreateWithoutCooperativeMatrix()`
+(`Q4eRig(..., noCoopmat: true)`), so the switch does not leak into parallel test collections.
 
 ## Prerequisites
 
@@ -1367,3 +1463,25 @@ VulkanWeightImportPolicy.TryImport(device, srcPtr, bytes)        (every weight l
   heap +123 MiB (0.5%), pp512 ~1820 -> ~2110, tg equal, load 19.3 -> 14.6 s (`DOTLLM_MEM_PROBE=1` adds seconds of page census to a
   load and distorts load-time A/Bs; staging ring 32-512 MiB and request size 4-128 MiB made <= 1 s difference, so the defaults stand).
   Details: #1304 and #1250.
+- **Committed-resource route for drivers that cannot import heaps (#2490, Intel Arc).** The Intel Arc driver (Meteor Lake, Windows)
+  reports a D3D12 heap handle as not importable (`vkGetPhysicalDeviceExternalBufferProperties` features 0, and an empty memory-type
+  mask from `vkGetMemoryWin32HandlePropertiesKHR`), so every tensor used to be declined with `no_device_local_type(bits=0x0)` and the
+  whole model was staged (14.2 GiB Glimmer, 21.6 GiB Qwen4). The same driver reports a D3D12 **resource** handle as importable,
+  dedicated-only, into memory type 0 (DEVICE_LOCAL, the type a staged weight uses). On the first heap refusal with an empty mask the
+  store switches to one shared committed buffer resource per tensor, imported as a dedicated allocation
+  (`VulkanDevice.TryImportD3D12Resource`); the imported buffer is the tensor buffer (no slab carving, since a dedicated allocation
+  binds one buffer). Budget admission, mid-load retire and `Seal` treat each resource like a dedicated heap. A device whose heap
+  import works (Strix Halo) never reaches the switch. `DOTLLM_VULKAN_DS_COMMITTED=0` keeps the old behaviour (decline, then stage),
+  `=1` forces committed resources on any device that can import them (tests). The load prints
+  `[dotllm] DirectStorage: N tensors (X MiB) loaded into D3D12 committed resources (this driver cannot import D3D12 heaps: ...)`,
+  and the decline reason now names both masks (`no_importable_device_local_type(buffer=0x.., d3d12_heap_handle=0x..)`).
+  Probe: `ArcDirectLoadProbeTests` (`DOTLLM_T5_PROBE=1`).
+  Measured on the Arc (#2491, A = `=0` staged vs B = committed, A B B A):
+  - peak process private 15.7 -> 1.1 GiB (Glimmer 30B Q4_K) and 23.9 -> 2.9 GiB (Qwen4-35B-A3B);
+  - host-staged 14.2 GiB -> 0 and 21.1 GiB -> 42.7 MiB;
+  - pp512 and tg unchanged within noise, and greedy text identical on 4/4 prompts;
+  - load time is not root-caused (#2497): committed loads were Glimmer 14.1-61.1 s (mostly about 60 s) and Qwen4 31-117 s.
+    Staging took 33-58 s from a warm page cache, and 45.9 s for Glimmer from a cold one (a fresh unbuffered copy; the
+    standby list grew by the file's 14.3 GiB during that load).
+  - Batch loads carve every committed resource before any read is enqueued, so retirement runs only before the first carve
+    (a retire mid-carve would release a resource that has not been read yet; `Batch_BudgetAdmissionMidBatch_NeverRetiresCarvedResources`).

@@ -124,7 +124,7 @@ void main() {
             if (EPI == 1u) a = geluTanh(a);
             else if (EPI == 6u) a = geluErf(a);
             if (EPI == 2u) yout[o] = fToAct(actToF(yout[o]) + a);
-            else if (EPI == 5u) yh[o] = uint16_t(packHalf2x16(vec2(a, 0.0)) & 0xFFFFu);
+            else if (EPI == 5u) yh[o] = uint16_t(f16BitsRne(a));
             else yout[o] = fToAct(a);
         }
     }

@@ -1,0 +1,41 @@
+#version 450
+// Inkling 2 routed-expert DoRA g expansion (#2516): out[row, yOff + m] = g of row's routed expert (F16), 1.0 when that expert has no magnitude (not adapted, or a plain LoRA entry).
+//   unit = tab[tabOff + sel[row]] (-1: expert not adapted); off = gu[unit] (0xFFFFFFFF: no magnitude); g = gslab[off + (m + shift) % outDim].
+//   The F16 table [P, stride] is read by the MoE gate-up / down LoRA variants right after the delta joins. `shift` is a TEST-ONLY mutant (0 in production).
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly  buffer BufG   { uint gw[]; };
+layout(set = 0, binding = 1, std430) readonly  buffer BufGu  { uint gu[]; };
+layout(set = 0, binding = 2, std430) readonly  buffer BufSel { uint sel[]; };
+layout(set = 0, binding = 3, std430) readonly  buffer BufTab { int tab[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufOut { uint16_t outg[]; };
+layout(push_constant) uniform PushConstants {
+    uint outDim;
+    uint rows;
+    uint tabOff;
+    uint stride;
+    uint yOff;
+    uint shift;
+    uint hasTab;   // 0: the whole half is unadapted (all ones)
+} pc;
+
+void main() {
+    uint m = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    if (m >= pc.outDim || row >= pc.rows) return;
+    float g = 1.0;
+    if (pc.hasTab != 0u) {
+        int u = tab[pc.tabOff + sel[row]];
+        if (u >= 0) {
+            uint off = gu[uint(u)];
+            if (off != 0xFFFFFFFFu) {
+                uint ge = off + (m + pc.shift) % pc.outDim;
+                vec2 h = unpackHalf2x16(gw[ge >> 1u]);
+                g = ((ge & 1u) == 0u) ? h.x : h.y;
+            }
+        }
+    }
+    outg[row * pc.stride + pc.yOff + m] = uint16_t(packHalf2x16(vec2(g, 0.0)) & 0xFFFFu);
+}

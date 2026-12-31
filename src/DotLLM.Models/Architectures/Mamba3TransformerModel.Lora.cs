@@ -79,7 +79,7 @@ public sealed unsafe partial class Mamba3TransformerModel
     {
         LoraDora.RequireNone(adapter, nameof(Mamba3TransformerModel));   // DoRA is not additive: refused by name, first, before any field is read (#2171)
         if (ReferenceEquals(adapter, _loraValidated)) return;
-        Mamba3Lora.Validate(adapter, nameof(Mamba3TransformerModel), Config.NumLayers, LoraSiteShape);
+        Mamba3Lora.Validate(adapter, nameof(Mamba3TransformerModel), Config.NumLayers, LoraSiteShape, ModelSiteSupport.Both, Config.VocabSize, Config.HiddenSize);
         _loraValidated = adapter;
     }
 

@@ -219,4 +219,18 @@ public sealed class CudaQwen3HybridDenseAdapterSpeculationTests : IDisposable
             return 0;
         });
     }
+
+    private static readonly Qwen4ExpMtpAdapterChecks.FastHooks Hooks = new(
+        (m, arm) => arm == FastArm.Snapshots ? ((CudaQwen3HybridDenseTransformerModel)m).AdapterSnapshotForwards : 0,
+        (m, arm) => { if (arm == FastArm.Snapshots) ((CudaQwen3HybridDenseTransformerModel)m).DropAdapterInSnapshotForward = true; });
+
+    /// <summary>#2291 fast: under an adapter a rejection restores a recorded row on the CUDA hybrid, as without one.</summary>
+    [SkippableTheory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void RowSnapshotVerify_UnderAdapter_IsTaken_AndMatchesReplay(int k)
+    {
+        RequireCuda();
+        AdapterSpeculationChecks.FastPath_UnderAdapter_IsTaken_AndMatchesReplay(_dir, Cuda, k, FastArm.Snapshots, Hooks, _out, wide: true);
+    }
 }

@@ -18,6 +18,15 @@ ported, transcribed or copied from the projects below, under their MIT licences,
 * tiktoken (https://github.com/openai/tiktoken): the pre-tokenizer regular expressions (cl100k / o200k style) that reached
   dotLLM through llama.cpp's vocabulary code.
 
+Data measured from third-party models
+
+* src/DotLLM.Models/Neutrino2/Data/neutrino2-trellis-code.bin (Neutrino-2 trellis state-to-code table, #2498) was measured
+  by running Fermion Research's Neutrino-2 runtime as a black box on data-edited local copies of Fermion's own published
+  weights. It is a Derivative of those Materials under the Fermion Community License 1.1, as ruled by the repository owner,
+  and is used only to decode that model. It contains no Fermion code: no Fermion binary was decompiled, disassembled,
+  string-searched or patched, and the probes edited weight data only. See docs/NEUTRINO2_FORMAT.md, "Provenance and
+  licensing".
+
 -------------------------------------------------------------------------------
 llama.cpp / ggml
 -------------------------------------------------------------------------------

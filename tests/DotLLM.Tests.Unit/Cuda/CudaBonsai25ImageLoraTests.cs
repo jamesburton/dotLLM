@@ -349,7 +349,9 @@ public sealed class CudaBonsai25ImageLoraTests : IClassFixture<Bonsai25ImageLora
         for (int i = 0; i < site.Weights.InputDim; i++) ((float*)b)[i] = 1e6f;
         for (int i = 0; i < site.Weights.OutputDim; i++) ((float*)a)[i] = 1e-3f;
         bad.AddLayerWeights(site.Layer, site.Proj, new LoraLayerWeights(a, b, site.Weights.InputDim, site.Weights.OutputDim));
-        Assert.Throws<ArgumentException>(() => DriveText(m, bad));
+        // #2143 / #2152: the host types this staging failure as a refusal (LoraNotSupportedException, server 400), naming the adapter and the F16 range; the raw ArgumentException is the uploader's.
+        var refusal = Assert.Throws<LoraNotSupportedException>(() => DriveText(m, bad));
+        Assert.Contains("does not fit F16", refusal.Message);
         var state = m.LoraWeightsStateForTest;
         Assert.Same(good, state.Source);
         Assert.True(state.Live, "the previous adapter's factors were freed by the failed re-staging");

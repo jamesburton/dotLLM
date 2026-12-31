@@ -63,7 +63,7 @@ public sealed class JinjaChatTemplate : IChatTemplate
 
         // An assistant turn replayed from history legitimately carries its own reasoning tags, and the template
         // (e.g. Qwen3: content.split('</think>')) parses them out of the content; those spellings stay live there.
-        _assistantExempt = ReasoningMarkup is Reasoning.ReasoningMarkup.Think or Reasoning.ReasoningMarkup.Gemma4Channel
+        _assistantExempt = ReasoningMarkup is Reasoning.ReasoningMarkup.Think or Reasoning.ReasoningMarkup.Gemma4Channel or Reasoning.ReasoningMarkup.MistralThink
             ? [ReasoningMarkup.OpenTag(), ReasoningMarkup.CloseTag()]
             : [];
 
@@ -175,15 +175,19 @@ public sealed class JinjaChatTemplate : IChatTemplate
             var tools = new List<object?>();
             foreach (var tool in options.Tools)
             {
+                var functionDict = new Dictionary<string, object?>
+                {
+                    ["name"] = Guard(tool.Name),
+                    ["description"] = Guard(tool.Description),
+                    ["parameters"] = Guard(ParseJsonToDict(tool.ParametersSchema)),
+                };
+                // Only when the client sent it: an always-present key would show up in templates that loop over extra keys.
+                if (tool.Strict is { } strict)
+                    functionDict["strict"] = strict;
                 var toolDict = new Dictionary<string, object?>
                 {
                     ["type"] = "function",
-                    ["function"] = new Dictionary<string, object?>
-                    {
-                        ["name"] = Guard(tool.Name),
-                        ["description"] = Guard(tool.Description),
-                        ["parameters"] = Guard(ParseJsonToDict(tool.ParametersSchema)),
-                    }
+                    ["function"] = functionDict,
                 };
                 tools.Add(toolDict);
             }

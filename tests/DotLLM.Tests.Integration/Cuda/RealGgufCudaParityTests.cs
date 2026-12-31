@@ -227,7 +227,7 @@ public sealed class RealGgufCudaParityTests
     {
         Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU available.");
 
-        string? path = Environment.GetEnvironmentVariable(NemotronHModelPathEnvVar);
+        string? path = TestModelSizeCap.EnvPath(NemotronHModelPathEnvVar);
         Skip.If(string.IsNullOrWhiteSpace(path) || !File.Exists(path),
             $"Set {NemotronHModelPathEnvVar} to a Nemotron-H GGUF to run this test.");
 

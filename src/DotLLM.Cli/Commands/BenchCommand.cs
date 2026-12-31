@@ -297,12 +297,24 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
         var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
         var tokenizer = GgufBpeTokenizerFactory.Load(gguf.Metadata);
 
+        // #2299: qwen4exp on Vulkan stores tq8 K/V unless a flag or DOTLLM_VK_QWEN4EXP_KV chose a format (bench resolves `auto` before this point).
+        if (DotLLM.Server.Qwen4ExpKv.DefaultFormat(config, backend == "vulkan" ? DotLLM.Server.KvBackendKind.Vulkan : DotLLM.Server.KvBackendKind.Unknown,
+                settings.KvQuantK, settings.KvQuantV, 0, hasDraftModel: false, DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eDefaultKv)
+        {
+            settings.KvQuantK = q4eDefaultKv;
+            settings.KvQuantV = q4eDefaultKv;
+            DotLLM.Cli.Helpers.KvStorageCli.TryBuild(null, null, settings.KvQuantK, settings.KvQuantV, 0, out kvRequest, out _);
+            Console.Error.WriteLine($"NOTICE: {DotLLM.Server.Qwen4ExpKv.DefaultNotice}");
+        }
+
         // #1660: DOTLLM_BENCH_SEED_FILE=<path> reads the seed text from a file, so a natural-text prompt longer than a command line
         // (routing-realistic MoE prefill) can be benched; the tiled default concentrates routing on a few experts.
         string seedText = Environment.GetEnvironmentVariable("DOTLLM_BENCH_SEED_FILE") is { Length: > 0 } seedFile
             ? File.ReadAllText(seedFile)
             : settings.SeedPrompt;
-        int[] seedTokens = tokenizer.Encode(seedText).ToArray();
+        // Encode prepends BOS for add_bos tokenizers; tiling the seed would repeat that BOS every seed-length. Tile the raw ids and put one BOS in front.
+        int[] seedTokens = tokenizer.EncodeRaw(seedText).ToArray();
+        bool seedHasBos = tokenizer.Encode(seedText).Length > seedTokens.Length;
         if (seedTokens.Length == 0)
         {
             WriteError(settings, "Seed prompt produced no tokens.");
@@ -337,6 +349,7 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
                 Console.Error.WriteLine($"WARNING: prompt clamped to {promptLen} tokens.");
         }
         int[] promptTokens = BenchStats.TilePrompt(seedTokens, promptLen);
+        if (seedHasBos) promptTokens[0] = tokenizer.BosTokenId;
         // #2348: llama-bench's prompt, one per rep (warm-up reps first) from a single stream.
         int[][]? promptsPerRep = null;
         if (settings.RandomIds)
@@ -494,11 +507,14 @@ internal sealed class BenchCommand : Command<BenchCommand.Settings>
             try
             {
                 DotLLM.Cli.Helpers.KvStorageCli.Apply(model, kvRequest, n => Console.Error.WriteLine($"NOTICE: {n}"));
-                if (q4eCpuHonoured && benchKv.IsQuantized)
+                if (DotLLM.Cli.Helpers.KvStorageCli.UsesEngineQuantizedCache(config.Architecture, backend, benchKv))
+                {
+                    DotLLM.Engine.KvCache.QuantizedKvCache.ValidateHeadDim(benchKv.KeyDType, benchKv.ValueDType, config.HeadDim);
                     kvFactory = size => new DotLLM.Engine.KvCache.QuantizedKvCache(
                         KvGeometry.FromConfig(config, model.SupportsCompactSlidingKv), size, benchKv.KeyDType, benchKv.ValueDType, benchKv.MixedPrecisionWindowSize);
+                }
             }
-            catch (NotSupportedException e)
+            catch (Exception e) when (e is NotSupportedException || e is ArgumentException)
             {
                 WriteError(settings, e.Message);
                 model.Dispose();

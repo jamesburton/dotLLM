@@ -50,13 +50,26 @@ void main() {
 
     uint lane = gl_SubgroupInvocationID, sgSize = gl_SubgroupSize;
 #ifdef SCORE_V2
-    for (uint b = tileStart + gl_SubgroupID; b < tileEnd; b += gl_NumSubgroups) {
+    // Cached-slice fast path: needs 8 * subgroupSize >= dim. A narrower subgroup (Intel can compile this at SIMD8/16, #2468) takes the strided loop below.
+    bool cached = pc.dim <= 8u * sgSize;
+    if (cached) for (uint b = tileStart + gl_SubgroupID; b < tileEnd; b += gl_NumSubgroups) {
         float kv[8];
         [[unroll]] for (uint j = 0u; j < 8u; j++) { uint d = lane + j * sgSize; kv[j] = d < pc.dim ? pooledAt(b * pc.dim + d) : 0.0; }
         float s = 0.0;
         for (uint h = 0u; h < pc.heads; h++) {
             float part = 0.0;
             [[unroll]] for (uint j = 0u; j < 8u; j++) { uint d = lane + j * sgSize; if (d < pc.dim) part += qs[h * pc.dim + d] * kv[j]; }
+            float dot = subgroupAdd(part);
+            if (dot > 0.0) s += dot;
+        }
+        if (subgroupElect()) scores[lq * pc.nbCap + b] = s * pc.invScale;
+    }
+    else
+    for (uint b = tileStart + gl_SubgroupID; b < tileEnd; b += gl_NumSubgroups) {
+        float s = 0.0;
+        for (uint h = 0u; h < pc.heads; h++) {
+            float part = 0.0;
+            for (uint d = lane; d < pc.dim; d += sgSize) part += qs[h * pc.dim + d] * pooledAt(b * pc.dim + d);
             float dot = subgroupAdd(part);
             if (dot > 0.0) s += dot;
         }

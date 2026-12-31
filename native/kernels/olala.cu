@@ -401,7 +401,7 @@ extern "C" __global__ void __launch_bounds__(256) olala_geodesic(act_t* __restri
 }
 
 // ── embedding lookup + L2 normalisation (normalize_embeddings_ngpt). Dynamic smem: H floats. ──────────────────────────────
-template <int WT>
+template <int WT, bool NORM = true>
 __device__ __forceinline__ void embed_impl(const uint8_t* W, size_t rowBytes, const int* ids, act_t* out, int H)
 {
     extern __shared__ float srow[];
@@ -421,19 +421,39 @@ __device__ __forceinline__ void embed_impl(const uint8_t* W, size_t rowBytes, co
         srow[i] = v;
         ss += (double)v * (double)v;
     }
-    ss = blockSumD(ss, red);
-    float norm = fmaxf((float)sqrt(ss), 1e-12f);
+    // NORM = false (#2332): the raw lookup row, so the embedding LoRA delta can join BEFORE the L2 normalisation (olala_l2norm_rows).
+    float norm = 1.0f;
+    if (NORM)
+    {
+        ss = blockSumD(ss, red);
+        norm = fmaxf((float)sqrt(ss), 1e-12f);
+    }
     for (int i = threadIdx.x; i < H; i += blockDim.x) stA(out + (size_t)blockIdx.x * H + i, srow[i] / norm);
 }
 
 #define EMBED_KERNEL(NAME, WT)                                                                                                 \
     extern "C" __global__ void __launch_bounds__(256) NAME(const uint8_t* __restrict__ W, size_t rowBytes,                      \
         const int* __restrict__ ids, act_t* __restrict__ out, int H)                                                            \
-    { embed_impl<WT>(W, rowBytes, ids, out, H); }
+    { embed_impl<WT>(W, rowBytes, ids, out, H); }                                                                               \
+    extern "C" __global__ void __launch_bounds__(256) NAME##_raw(const uint8_t* __restrict__ W, size_t rowBytes,                \
+        const int* __restrict__ ids, act_t* __restrict__ out, int H)                                                            \
+    { embed_impl<WT, false>(W, rowBytes, ids, out, H); }
 
 EMBED_KERNEL(olala_embed_q8_0, WT_Q8_0)
 EMBED_KERNEL(olala_embed_bf16, WT_BF16)
 EMBED_KERNEL(olala_embed_f32, WT_F32)
+
+// In-place per-row L2 normalisation of the stored rows (the second half of olala_embed_*, after the embedding LoRA delta; #2332). One block per row.
+extern "C" __global__ void __launch_bounds__(256) olala_l2norm_rows(act_t* __restrict__ x, int H)
+{
+    __shared__ double red[32];
+    act_t* row = x + (size_t)blockIdx.x * H;
+    double ss = 0.0;
+    for (int i = threadIdx.x; i < H; i += blockDim.x) { double v = ldA(row + i); ss += v * v; }
+    ss = blockSumD(ss, red);
+    float norm = fmaxf((float)sqrt(ss), 1e-12f);
+    for (int i = threadIdx.x; i < H; i += blockDim.x) stA(row + i, ldA(row + i) / norm);
+}
 
 // ── Mamba-3 MIMO step, T tokens sequentially, one block (16 warps) per head. ───────────────────────────────────────────────
 // Per token (OlalaOps.Mamba3MimoStep): B/C RMSNorm (+bias, data-dependent rotation by the cumulative angle), then per P row
@@ -849,6 +869,71 @@ extern "C" __global__ void __launch_bounds__(LORA_BLOCK) olala_lora_a_apply(
             if (epi == 1) { v = fmaxf(v, 0.0f); v *= v; }
             stA(p, v);
         }
+}
+
+// Model-level sites (#2332): the embedding LoRA's column gather tmp[t, r] = B[r, token_t] (exact F16 -> F32 copy; an out-of-range id writes zeros; mutant 1 = token + 1,
+// 2 = row-major read, 0 in production) feeds olala_lora_a_apply on the stored activations (tmpMode 0); the LM-head delta reads the stored activations through
+// olala_lora_b_reduce and adds into the F32 logits here.
+extern "C" __global__ void __launch_bounds__(LORA_BLOCK) olala_lora_embed_gather(
+    const int* __restrict__ tokenIds, const __half* __restrict__ B, float* __restrict__ tmp, int vocab, int rank, int rows, int mutant)
+{
+    const int t = blockIdx.y;
+    if (t >= rows) return;
+    int tok = tokenIds[t];
+    if (mutant == 1) tok += 1;
+    const bool ok = tok >= 0 && tok < vocab;
+    for (int r = blockIdx.x * LORA_BLOCK + threadIdx.x; r < rank; r += gridDim.x * LORA_BLOCK)
+    {
+        float v = 0.0f;
+        if (ok) v = __half2float(mutant == 2 ? B[(size_t)tok * rank + r] : B[(size_t)r * vocab + tok]);
+        tmp[(size_t)t * rank + r] = v;
+    }
+}
+
+// DoRA at the model-level sites (#2333): x[row, c] *= g[c] on the stored activations (the embedding rows, BEFORE the L2 normalisation; g F16 per hidden column) and on the F32 logits (g per vocab
+// row). mutant: 1 = g shifted one feature, 2 = g reversed, 0 in production.
+extern "C" __global__ void __launch_bounds__(256) olala_lora_scale_cols(act_t* __restrict__ x, const __half* __restrict__ g, int rows, int cols, int mutant)
+{
+    const size_t n = (size_t)rows * (size_t)cols;
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n; i += (size_t)gridDim.x * 256)
+    {
+        int c = (int)(i % (size_t)cols);
+        if (mutant == 1) c = (c + 1) % cols; else if (mutant == 2) c = cols - 1 - c;
+        stA(x + i, ldA(x + i) * __half2float(g[c]));
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) olala_lora_scale_cols_f32y(float* __restrict__ y, const __half* __restrict__ g, int rows, int cols, int mutant)
+{
+    const size_t n = (size_t)rows * (size_t)cols;
+    for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < n; i += (size_t)gridDim.x * 256)
+    {
+        int c = (int)(i % (size_t)cols);
+        if (mutant == 1) c = (c + 1) % cols; else if (mutant == 2) c = cols - 1 - c;
+        y[i] = y[i] * __half2float(g[c]);
+    }
+}
+
+// y[t, m] += scale * sum_r A[m, r] tmp[t, r] into F32 rows (the logits). grid (ceil(outDim / LORA_BLOCK), ceil(rows / LORA_ROWS)).
+extern "C" __global__ void __launch_bounds__(LORA_BLOCK) olala_lora_a_apply_f32y(
+    const void* __restrict__ tmp, const __half* __restrict__ A, float* __restrict__ y, int outDim, int rank, int rows, float scale, int tmpMode)
+{
+    const int m = blockIdx.x * LORA_BLOCK + threadIdx.x, t0 = blockIdx.y * LORA_ROWS;
+    if (m >= outDim) return;
+    const __half* a = A + (size_t)m * rank;
+    float acc[LORA_ROWS];
+#pragma unroll
+    for (int j = 0; j < LORA_ROWS; j++) acc[j] = 0.0f;
+    for (int r = 0; r < rank; r++)
+    {
+        const float av = __half2float(a[r]);
+#pragma unroll
+        for (int j = 0; j < LORA_ROWS; j++)
+            if (t0 + j < rows) acc[j] += av * ldTmp(tmp, (size_t)(t0 + j) * rank + r, tmpMode);
+    }
+#pragma unroll
+    for (int j = 0; j < LORA_ROWS; j++)
+        if (t0 + j < rows) y[(size_t)(t0 + j) * outDim + m] += scale * acc[j];
 }
 
 // Routed experts: per-expert factor pointer tables (device arrays of 64-bit pointers, 0 = that expert is not adapted).

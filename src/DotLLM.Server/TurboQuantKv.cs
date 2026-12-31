@@ -58,8 +58,8 @@ public static class TurboQuantKv
     }
 
     /// <summary>
-    /// The loud, neutral warning an accepted TurboQuant request on Qwen4-35B-A3B (<c>qwen4exp</c>) prints at startup (#2299, decision D7): TurboQuant KV is opt-in
-    /// there (F16 stays the default) and below 8 bits the quality has not been gated yet. Null for any other host or for 8 bits.
+    /// The loud, neutral warning an accepted TurboQuant request on Qwen4-35B-A3B (<c>qwen4exp</c>) prints at startup (#2299, decision D7): TurboQuant KV below 8 bits is
+    /// opt-in there (tq8 is the Vulkan default, F16 elsewhere) and its quality is gated but visibly above F16. Null for any other host or for 8 bits.
     /// </summary>
     /// <param name="kv">The accepted request.</param>
     /// <param name="config">The model configuration.</param>
@@ -70,7 +70,7 @@ public static class TurboQuantKv
         ArgumentNullException.ThrowIfNull(config);
         if (!kv.IsTurboQuantAny || config.Architecture != Architecture.Qwen4Exp || isEdge0 || kv.TurboQuantBits >= 8) return null;
         return $"WARNING: TurboQuant KV at {kv.TurboQuantBits} bits per coordinate is a lower-precision KV format for {config.Architecture} (Qwen4-35B-A3B); " +
-               "its quality has not been gated yet (opt-in, F16 stays the default). Compare against F16 before relying on it; tq8 is the higher-precision choice. Tracked in #2299.";
+               "it passes the KL gate (0.0287 / 0.0270 at c256 / 8K against 0.0389) but sits visibly above F16 (+0.006 / +0.008 mean KL, top-1 -0.7 / -1.3 points); it is opt-in (tq8 is the Vulkan default, F16 elsewhere). Compare against F16 before relying on it; tq8 is the higher-precision choice. Tracked in #2299.";
     }
 
     /// <summary>

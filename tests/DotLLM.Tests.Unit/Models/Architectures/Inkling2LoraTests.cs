@@ -141,17 +141,6 @@ public sealed class Inkling2LoraTests : IDisposable
         Assert.True(err < Tol, $"grid adapter: runtime differs from the merge by {err}");
     }
 
-    /// <summary>DoRA is not additive: the CPU model refuses a DoRA adapter by name at admission, before any state moves, on every adapter-carrying entry point.</summary>
-    [Fact]
-    public void DoraAdapter_IsRefusedByName_BeforeAnyState()
-    {
-        var (model, _) = Load();
-        using var dora = DotLLM.Tests.Unit.Vulkan.Inkling2VulkanLoraTests.DoraAdapter();
-        var ex = Assert.Throws<LoraNotSupportedException>(() => model.RequireAdapterAcceptable(dora));
-        Assert.Contains("DoRA", ex.Message);
-        Assert.Contains("DoRA", Assert.Throws<LoraNotSupportedException>(() => Run(model, Prompt, dora)).Message);
-    }
-
     /// <summary>
     /// The NVFP4 arm of the grid fixture: the written NVFP4 expert banks decode (llama.cpp's <c>dequantize_row_nvfp4</c> port) bit-exactly to the fixture's F32 values, before and
     /// after merging an all-expert grid adapter, and a merged value off the E2M1 integers is caught by the self-check.
@@ -199,6 +188,38 @@ public sealed class Inkling2LoraTests : IDisposable
         Assert.True(err < Tol, $"runtime LoRA differs from the merged oracle by {err}");
         // The chunked adapted run must also equal the single-call adapted run: the adapter does not depend on the chunking.
         Assert.True(MaxDiff(a, Run(model, Prompt, adapter)) < Tol);
+    }
+
+    /// <summary>
+    /// The conv windows and K/V are conditioned on the adapter that advanced them: continuing a state under another adapter, the base model, or a zero-scale adapter (which counts as the base) is refused
+    /// before anything runs; a fresh or reset state starts under any owner. Mutant: no ownership guard.
+    /// </summary>
+    [Fact]
+    public void CrossAdapterContinuation_IsRefused_AndAFreshOrResetStateRestarts()
+    {
+        var (model, _) = Load();
+        using var a = Inkling2LoraFixture.BuildAdapter("a", Inkling2LoraFixture.AllSites(), Rank, Alpha, seed: 11);
+        using var c = Inkling2LoraFixture.BuildAdapter("c", Inkling2LoraFixture.AllSites(), Rank, Alpha, seed: 29);
+        using var zero = Inkling2LoraFixture.BuildAdapter("zero", Inkling2LoraFixture.AllSites(), Rank, alpha: 0f);
+        int n = Prompt.Length;
+        using var st = model.CreateState();
+        using (var _ = model.ForwardWithState(Prompt, Enumerable.Range(0, n).ToArray(), -1, st, lastTokenLogitsOnly: true, a)) { }
+        using (var _ = model.ForwardWithState([4], [n], -1, st, lastTokenLogitsOnly: true, a)) { }   // the same adapter continues
+        foreach (var other in new ILoraAdapter?[] { c, null, zero })
+            Assert.Throws<LoraStateConflictException>(() => { using var _ = model.ForwardWithState([4], [n + 1], -1, st, lastTokenLogitsOnly: true, other); });
+        using (var _ = model.ForwardWithState([4], [n + 1], -1, st, lastTokenLogitsOnly: true, a)) { }   // refusals changed nothing
+        // a reset state belongs to nobody; a base-model state refuses an adapter continuation the same way
+        st.Reset();
+        using (var _ = model.ForwardWithState(Prompt, Enumerable.Range(0, n).ToArray(), -1, st, lastTokenLogitsOnly: true, null)) { }
+        Assert.Throws<LoraStateConflictException>(() => { using var _ = model.ForwardWithState([4], [n], -1, st, lastTokenLogitsOnly: true, c); });
+        // the default (model-owned) state follows the same rule through the public Forward
+        var m = (IModel)model;
+        using (var _ = m.Forward(Prompt, Enumerable.Range(0, n).ToArray(), -1, null, a, null, true)) { }
+        Assert.Throws<LoraStateConflictException>(() => { using var _ = m.Forward([4], [n], -1, null, c, null, true); });
+        using (var _ = m.Forward(Prompt, Enumerable.Range(0, n).ToArray(), -1, null, c, null, true)) { }   // position 0 restarts under another owner
+        // mutant: without the guard the cross-adapter continuation runs (so the refusals above are what the guard does)
+        model.Mutant = Inkling2Mutant.LoraNoOwnershipGuard;
+        try { using var _ = m.Forward([4], [n], -1, null, a, null, true); } finally { model.Mutant = Inkling2Mutant.None; }
     }
 
     [Fact]

@@ -1,3 +1,4 @@
+#include "f16_rne.glsl"   // explicit RNE F16 conversions (#2246)
 // Shared helpers of the Inkling 2 (Thinking Machines, inkling2_loop) Vulkan kernels (issue #2034, epic #2025). Included after `#version 450` and
 // GL_GOOGLE_include_directive. The semantics of every kernel are those of the CPU reference (Inkling2Ops / Inkling2TransformerModel, docs/INKLING2.md).
 //

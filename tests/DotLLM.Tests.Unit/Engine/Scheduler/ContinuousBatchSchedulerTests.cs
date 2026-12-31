@@ -693,6 +693,27 @@ public sealed partial class ContinuousBatchSchedulerTests
     }
 
     [Fact]
+    public void StatefulModel_WithoutThreadedState_RunsOneSequenceAtATime()
+    {
+        // A recurrent host without threadable state (CPU nemochonk / Olala) keeps ONE model-owned state: a second active sequence's
+        // prefill would overwrite the first's (#2470 review). The scheduler must keep at most one sequence active, whatever
+        // MaxActiveSequences says.
+        using var fix = new TestFixture(inputEmitter: Ramp, requiresPerSequenceState: true,
+            options: new ContinuousBatchSchedulerOptions { MaxActiveSequences = 8 });
+        var hs = new[] { 3, 5, 7 }.Select(n => fix.Scheduler.Submit(MakeRequest(n, maxTokens: 32))).ToArray();
+
+        fix.Scheduler.Step();
+        Assert.Equal(1, fix.Scheduler.ActiveCount);
+        Assert.Equal(2, fix.Scheduler.QueueDepth);
+        foreach (var h in hs)
+        {
+            DriveUntilCompleted(fix.Scheduler, h);
+            Assert.True(fix.Scheduler.ActiveCount <= 1);
+        }
+        Assert.True(fix.Scheduler.IsIdle);
+    }
+
+    [Fact]
     public void BatchedPrefill_SingleAdmission_NotBatched()
     {
         // Exactly one admission in a Step must take the per-seq Forward path (no ForwardBatch),

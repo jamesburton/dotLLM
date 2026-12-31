@@ -39,6 +39,10 @@ public sealed class CudaContext : IDisposable
         if (DotLLM.Core.Configuration.DeviceMemoryBudget.SimulatedBudgetBytes() is not null
             && CudaDriverApi.cuMemGetInfoRaw(out nuint free, out _) == 0)
             DotLLM.Core.Configuration.DeviceMemoryBudget.ResetSimulatedBaseline(device, (long)free);
+        // #2428: an integrated (UMA) device shares memory with the host, so its free memory moves with CPU-side allocations; charge only device allocations.
+        if (DotLLM.Core.Configuration.DeviceMemoryBudget.SimulatedBudgetBytes() is not null
+            && CudaDriverApi.cuDeviceGetAttribute(out int integrated, 18 /* CU_DEVICE_ATTRIBUTE_INTEGRATED */, device) == 0 && integrated != 0)
+            DotLLM.Core.Configuration.DeviceMemoryBudget.SetLedgerMode(device, true);
         return new CudaContext(ctx, deviceId);
     }
 

@@ -470,6 +470,18 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
             }
         }
 
+        // Neutrino-2 (#2511): a directory of two .weights containers + companions; no GGUF. CPU and Vulkan, read in place.
+        DotLLM.Models.Neutrino2.Neutrino2Distribution? neutrino2 = null;
+        if (hfDir is null && DotLLM.Models.Neutrino2.Neutrino2Resolver.TryResolve(resolvedPath, out neutrino2, out string? neutrino2Error))
+        {
+            if (neutrino2 is null) { DeviceCli.PrintError(neutrino2Error!, json: false); return 1; }
+            if (settings.MtpHead is not null || settings.DFlash is not null || settings.DSpark is not null)
+            {
+                DeviceCli.PrintError("--mtp-head, --dflash and --dspark take a GGUF model; Neutrino-2 loads from its .weights containers (use --lora for adapters).", json: false);
+                return 1;
+            }
+        }
+
         GgufFile? gguf = null;
         IDisposable? safetensorsSource = null;
         ModelConfig? config = null;
@@ -484,6 +496,18 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
             .Spinner(Spinner.Known.Dots)
             .Start("Loading model...", ctx =>
             {
+                if (neutrino2 is not null)
+                {
+                    ctx.Status("Reading Neutrino-2 config and tokenizer...");
+                    (config, tokenizer) = neutrino2.LoadSkeleton();
+                    ctx.Status($"Loading Neutrino-2 on {settings.Device}...");
+                    DotLLM.Server.DeviceLoadResult n2Loaded;
+                    (n2Loaded, deviceOutcome) = DeviceCli.LoadNeutrino2(neutrino2, config, settings.Device,
+                        new ThreadingConfig(settings.Threads, settings.DecodeThreads, settings.NumaPin, settings.PCoreOnly));
+                    model = n2Loaded.Model;
+                    vulkanKv = n2Loaded.IsVulkan ? n2Loaded.KvCacheFactory : null;
+                    return;
+                }
                 if (hfDir is not null)
                 {
                     // Explicit GPU -> error before loading anything; auto -> CPU with a warning (#790).
@@ -515,15 +539,34 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
                 // THE shared dispatch (#790) behind serve/run/chat: resolves --device (auto = CUDA, then Vulkan, then CPU with a
                 // warning), loads per architecture (Vulkan #259, CUDA full/partial #729/#291, CPU hybrids), and refuses to turn an
                 // explicit GPU request into a CPU run.
+                // #2299: qwen4exp on an explicit Vulkan device stores tq8 K/V unless a flag or DOTLLM_VK_QWEN4EXP_KV chose a format.
+                if (DotLLM.Server.Qwen4ExpKv.DefaultFormat(config, DotLLM.Server.Qwen4ExpKv.BackendOfDevice(settings.Device), settings.CacheTypeK, settings.CacheTypeV,
+                        settings.CacheWindow, !string.IsNullOrEmpty(settings.SpeculativeModel), DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eDefaultKv)
+                {
+                    settings.CacheTypeK = q4eDefaultKv;
+                    settings.CacheTypeV = q4eDefaultKv;
+                    AnsiConsole.MarkupLine($"[dim]{Markup.Escape(DotLLM.Server.Qwen4ExpKv.DefaultNotice)}[/]");
+                }
                 // #2309: a qwen4exp K/V request that cannot run is refused before the weights load.
                 if (DotLLM.Cli.Helpers.KvStorageCli.Qwen4ExpRefusal(config, settings.CacheTypeK, settings.CacheTypeV, settings.CacheWindow, settings.Device,
                         isEdge0: DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is { } q4eRefusal)
                     throw new DotLLM.Server.DeviceUnavailableException(q4eRefusal);
                 DotLLM.Server.DeviceLoadResult loaded;
+                // #2299: under `auto` the backend is known only after resolution; the loader plans tq8 when a candidate is Vulkan and the same skips hold.
+                bool q4eAutoDefault = DotLLM.Server.Qwen4ExpKv.IsAutoDevice(settings.Device)
+                    && DotLLM.Server.Qwen4ExpKv.DefaultFormat(config, DotLLM.Server.KvBackendKind.Vulkan, settings.CacheTypeK, settings.CacheTypeV,
+                        settings.CacheWindow, !string.IsNullOrEmpty(settings.SpeculativeModel), DotLLM.Models.Edge0.Edge0Model.IsSkeleton(gguf)) is not null;
                 (loaded, deviceOutcome) = DeviceCli.Load(gguf, config, settings.Device, settings.GpuLayers,
                     new ThreadingConfig(settings.Threads, settings.DecodeThreads, settings.NumaPin, settings.PCoreOnly),
                     resolvedPath, MoeOffloadCli.Build(settings.MoeValues), settings.PrefillChunkSize,
-                    DotLLM.Server.DeviceModelLoader.PlanKv(config, settings.CacheTypeK, settings.CacheTypeV, settings.CacheWindow));   // TurboQuant, and #2309 a qwen4exp q8_0 / f16 flag
+                    DotLLM.Server.DeviceModelLoader.PlanKv(config, settings.CacheTypeK, settings.CacheTypeV, settings.CacheWindow),   // TurboQuant, and #2309 a qwen4exp q8_0 / f16 flag
+                    q4eAutoDefault);
+                if (loaded.DefaultedKvFormat is { } q4eAutoKv)
+                {
+                    settings.CacheTypeK = q4eAutoKv;
+                    settings.CacheTypeV = q4eAutoKv;
+                    AnsiConsole.MarkupLine($"[dim]{Markup.Escape(DotLLM.Server.Qwen4ExpKv.DefaultNoticeFor(auto: true))}[/]");
+                }
                 model = loaded.Model;
                 vulkanKv = loaded.IsVulkan ? loaded.KvCacheFactory : null;   // CUDA/hybrid models build their caches from the model type below
                 if (settings.DFlash is not null)
@@ -532,7 +575,7 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
                         throw new NotSupportedException($"--dflash: {model.GetType().Name} cannot drive a DFlash drafter (qwen35 targets on CPU, CUDA or Vulkan only for now).");
                     dflashTarget.AttachDFlashDrafter(settings.DFlash);
                 }
-                else if (!settings.NoMtp && (settings.DSpark is not null || model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost))
+                else if (!settings.NoMtp && (settings.DSpark is not null || model is DotLLM.Models.Architectures.DSpark.IInkling2DSparkHost or DotLLM.Models.Architectures.DSpark.IInkling2DrafterRefusal))
                 {
                     // Inkling 2 DSpark drafter (#2039): explicit --dspark is fatal on failure, an auto-detected sibling is logged and ignored.
                     try { DotLLM.Models.Architectures.DSpark.Inkling2DSparkResolver.TryAttach(model, resolvedPath, settings.DSpark); }
@@ -596,7 +639,9 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         // GGUF checkpoints carry an embedded Jinja chat template; the HF
         // safetensors path doesn't surface one here, so it falls back to the
         // plain completion-style transcript.
-        var jinjaTemplate = gguf is not null
+        var jinjaTemplate = neutrino2 is not null
+            ? GgufChatTemplateFactory.TryCreate(config!, tokenizer!.DecodeToken(tokenizer.BosTokenId), tokenizer.DecodeToken(tokenizer.EosTokenId), tokenizer)
+            : gguf is not null
             ? GgufChatTemplateFactory.TryCreate(gguf.Metadata, tokenizer!, config!.Architecture)
             : null;
         IChatTemplate chatTemplate = jinjaTemplate ?? GgufChatTemplateFactory.CreatePlainFallback(tokenizer!);
@@ -610,12 +655,14 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         // Parse tool definitions. Tool calling relies on the GGUF-embedded chat
         // template, so it is unavailable on the HF safetensors path.
         ToolDefinition[]? tools = ParseToolDefinitions(settings.Tools);
-        if (tools is { Length: > 0 } && gguf is null)
+        if (tools is { Length: > 0 } && gguf is null && neutrino2 is null)
         {
             AnsiConsole.MarkupLine("[yellow]WARNING: --tools is not supported for HuggingFace safetensors models; ignoring.[/]");
             tools = null;
         }
-        IToolCallParser? toolCallParser = tools is { Length: > 0 } && gguf is not null
+        IToolCallParser? toolCallParser = tools is { Length: > 0 } && neutrino2 is not null
+            ? GgufChatTemplateFactory.CreateToolCallParser(config!)
+            : tools is { Length: > 0 } && gguf is not null
             ? GgufChatTemplateFactory.CreateToolCallParser(gguf.Metadata, config!.Architecture)
             : null;
         ToolChoice toolChoice = ParseToolChoice(settings.ToolChoiceStr, tools);
@@ -836,12 +883,30 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         else if (settings.Paged && kvConfig.IsQuantized)
         {
             AnsiConsole.MarkupLine("[yellow]WARNING: Paged KV-cache supports q8_0 K+V only (uniform, non-hybrid models); using quantized simple cache.[/]");
+            try { DotLLM.Engine.KvCache.QuantizedKvCache.ValidateHeadDim(kvConfig.KeyDType, kvConfig.ValueDType, config!.HeadDim); }
+            catch (ArgumentException ex)
+            {
+                AnsiConsole.MarkupLine($"[red]{Markup.Escape(ex.Message)}[/]");
+                model?.Dispose();
+                gguf?.Dispose();
+                safetensorsSource?.Dispose();
+                return 1;
+            }
             kvFactory = (cfg, size) => new DotLLM.Engine.KvCache.QuantizedKvCache(
                 DotLLM.Core.Attention.KvGeometry.FromConfig(cfg, model?.SupportsCompactSlidingKv == true), size,
                 kvConfig.KeyDType, kvConfig.ValueDType, kvConfig.MixedPrecisionWindowSize);
         }
         else if (kvConfig.IsQuantized)
         {
+            try { DotLLM.Engine.KvCache.QuantizedKvCache.ValidateHeadDim(kvConfig.KeyDType, kvConfig.ValueDType, config!.HeadDim); }
+            catch (ArgumentException ex)
+            {
+                AnsiConsole.MarkupLine($"[red]{Markup.Escape(ex.Message)}[/]");
+                model?.Dispose();
+                gguf?.Dispose();
+                safetensorsSource?.Dispose();
+                return 1;
+            }
             kvFactory = (cfg, size) => new DotLLM.Engine.KvCache.QuantizedKvCache(
                 DotLLM.Core.Attention.KvGeometry.FromConfig(cfg, model?.SupportsCompactSlidingKv == true), size,
                 kvConfig.KeyDType, kvConfig.ValueDType, kvConfig.MixedPrecisionWindowSize);
@@ -949,9 +1014,19 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
             {
                 input = AnsiConsole.Prompt(new TextPrompt<string>(">>>").AllowEmpty());
             }
+            catch (InvalidOperationException) when (!AnsiConsole.Profile.Capabilities.Interactive && Console.IsInputRedirected)
+            {
+                // Spectre's TextPrompt refuses a non-interactive console, which used to end a piped session silently with no
+                // output at all (#2410). Real piped stdin is read line by line instead; EOF ends the session. The Spectre
+                // prompt (which has already printed its ">>>") is always tried first, so an injected console / scripted input (the tests) is never bypassed.
+                string? line = Console.In.ReadLine();
+                AnsiConsole.WriteLine();
+                if (line is null) break;
+                input = line;
+            }
             catch (InvalidOperationException)
             {
-                break; // stdin redirected or closed
+                break; // stdin closed
             }
 
             input = input.Trim();

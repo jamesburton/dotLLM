@@ -425,6 +425,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         var weights = VulkanQwen3HybridDenseWeights.Upload(device, config, cpuLayers, outputNormWeight,
             tokenEmbedPtr, tokenEmbedQt, outputPtr, outputQt, outputM, outputK,
             keepEmbedPacked: EmbedGatherF32Kernel.IsSupported(tokenEmbedQt, config.HiddenSize, spvDir));
+        weights.SiteEmbedTable = new ModelSiteTable(tokenEmbedPtr, tokenEmbedQt, config.VocabSize, config.HiddenSize); weights.SiteHeadTable = new ModelSiteTable(outputPtr, outputQt, config.VocabSize, config.HiddenSize);   // #2333: DoRA g reads these
 
         var state = new VulkanQwen3HybridDenseForwardState(device, config, gdn, initialSeqLen: 1);
         var gdnCache = new VulkanGdnStateCache(device, gdn, gdnOrdinal);
@@ -674,6 +675,8 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         ProfBeginSubmit(cmdBuf);
         if (commitRows > 0) RecordCommitRows(cmdBuf, commitRows);
         RecordEmbeddingGather(cmdBuf, tokenIds);
+        // #2333: the embed_tokens delta joins the gathered rows in the primal basis (after the packed gather's inverse Hadamard), BEFORE an image row replaces its token row.
+        if (_currentLora is not null) ModelSite.ApplyEmbedding(cmdBuf, _currentLora, tokenIds, _state.HiddenState, Config.VocabSize, hiddenSize);
         if (_injectCount > 0) RecordImageInject(cmdBuf, seqLen);   // #2073: image rows replace the token rows (primal basis)
         KernelSupport.TransferToComputeBarrier(cmdBuf);
         if (!fuse)
@@ -891,6 +894,8 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         }
 
         RecordHeadMatmul(ref cmdBuf, headIn, logitsBuf, headRows);
+        // #2333: the lm_head delta reads the PRE-rotation final-normed rows (NormOutput; the Hadamard only feeds the rotated base head) and joins the raw logits.
+        if (_currentLora is not null) ModelSite.ApplyHead(cmdBuf, _currentLora, _state.NormOutput, logitsBuf, headRows, hiddenSize, vocabSize);
         // #1382: draw the verify rows' Gumbel-max samples on the device, reading the logits in place; only the ids are read back.
         var gumbelReq = _pendingGumbel;
         _pendingGumbel = null;
@@ -2454,7 +2459,28 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
     /// <inheritdoc/>
     public ITensor ForwardWithRecurrentSnapshots(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                                                  int deviceId, IKvCache? kvCache, IMtpState? mtpState)
+        => ForwardWithRecurrentSnapshots(tokenIds, positions, deviceId, kvCache, adapter: null, mtpState);
+
+    /// <inheritdoc/>
+    public bool SupportsVerifyFastPathsWithAdapter => true;
+
+    /// <summary>Test mutants (#2291): true drops the adapter in that verify forward (row snapshots / device Gumbel). Always false in production.</summary>
+    internal bool DropAdapterInSnapshotForward { get; set; }
+    /// <inheritdoc cref="DropAdapterInSnapshotForward"/>
+    internal bool DropAdapterInGumbelForward { get; set; }
+
+    /// <summary>Counters (#2291): verify forwards of each fast kind that ran under a non-null adapter.</summary>
+    internal int AdapterSnapshotForwards { get; private set; }
+    /// <inheritdoc cref="AdapterSnapshotForwards"/>
+    internal int AdapterGumbelForwards { get; private set; }
+
+    /// <inheritdoc/>
+    /// <remarks>#2291: the adapter-applied trunk's scan inputs and conv windows are what is recorded, so the replay at the next forward (or on a rollback) commits the adapted state.</remarks>
+    public ITensor ForwardWithRecurrentSnapshots(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
+                                                 int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
     {
+        if (adapter is not null) AdapterSnapshotForwards++;
+        if (DropAdapterInSnapshotForward) adapter = null;
         if (!SupportsRecurrentRowSnapshots)
             throw new NotSupportedException($"{GetType().Name}: the GDN scan arm cannot run read-only (SupportsRecurrentRowSnapshots=false).");
         int rows = tokenIds.Length;
@@ -2465,7 +2491,7 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         ITensor logits;
         try
         {
-            logits = Forward(tokenIds, positions, deviceId, kvCache, gdnState: null, mtpState: mtpState);
+            logits = ForwardWithAdapter(tokenIds, positions, deviceId, kvCache, adapter, mtpState);
         }
         finally
         {

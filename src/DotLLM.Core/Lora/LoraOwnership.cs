@@ -29,13 +29,43 @@ public static class LoraOwnership
         var box = s_owners.GetValue(holder, static _ => new Box { Owner = Unbound });
         object? owner = box.Owner;
         bool stale = !ReferenceEquals(owner, Unbound) && !ReferenceEquals(owner, adapter);
-        if (stale && continuing && hasHistory)
-            throw new LoraStateConflictException(
-                $"The {what} belongs to {(owner is null ? "the base model" : "another LoRA adapter")} and cannot be continued under {(adapter is null ? "the base model" : "this LoRA adapter")}: "
-                + "sequence state is never shared across adapters. Start a new sequence (position 0) or use a fresh state.");
+        if (stale && continuing && hasHistory) throw Conflict(owner, adapter, what);
         box.Owner = adapter;
         return stale;
     }
+
+    /// <summary>
+    /// The identity a forward under <paramref name="adapter"/> binds a sequence state to: the adapter, or <c>null</c> (the base model) when it is null, has no entries, or every site is at scale 0 (those forwards run
+    /// the exact base kernels, so the state they advance is the base model's).
+    /// </summary>
+    public static ILoraAdapter? LiveOrNull(ILoraAdapter? adapter)
+    {
+        if (adapter is null || adapter.EnumerateWeights() is not { } entries) return null;
+        foreach (var (_, _, _, w) in entries)
+            if (adapter.ScaleFor(in w) != 0f) return adapter;
+        return null;
+    }
+
+    /// <summary>
+    /// The check <see cref="Bind"/> makes, without recording anything (a whole batch is admitted before any request runs, so a refusal leaves every holder as it was):
+    /// throws <see cref="LoraStateConflictException"/> when <paramref name="holder"/> carries another owner's history that the forward would continue.
+    /// </summary>
+    /// <param name="holder">The state or cache.</param>
+    /// <param name="adapter">The adapter of the forward about to run, or null.</param>
+    /// <param name="continuing">The forward continues a sequence (position greater than 0).</param>
+    /// <param name="hasHistory">The holder currently holds history.</param>
+    /// <param name="what">Holder description for the message.</param>
+    public static void RequireCanBind(object holder, object? adapter, bool continuing, bool hasHistory, string what)
+    {
+        ArgumentNullException.ThrowIfNull(holder);
+        if (!continuing || !hasHistory || !s_owners.TryGetValue(holder, out var box)) return;
+        object? owner = box.Owner;
+        if (!ReferenceEquals(owner, Unbound) && !ReferenceEquals(owner, adapter)) throw Conflict(owner, adapter, what);
+    }
+
+    private static LoraStateConflictException Conflict(object? owner, object? adapter, string what)
+        => new($"The {what} belongs to {(owner is null ? "the base model" : "another LoRA adapter")} and cannot be continued under {(adapter is null ? "the base model" : "this LoRA adapter")}: "
+            + "sequence state is never shared across adapters. Start a new sequence (position 0) or use a fresh state.");
 
     /// <summary>Forgets the owner of <paramref name="holder"/> (it was reset or emptied).</summary>
     public static void Clear(object holder) => s_owners.Remove(holder);

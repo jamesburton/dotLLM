@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Cpu.Kernels;
@@ -533,6 +534,10 @@ public sealed unsafe partial class Mamba3TransformerModel : IModel
                 MatMul.GemmF32(
                     a: lmHeadPtr, b: hiddenPtr, c: (float*)result.DataPointer,
                     m: vocabSize, k: hiddenSize, n: seqLen);
+                // LM-head LoRA (#2344): only a site that targets lm_head reaches here (a tied head aliases the embedding pointer, but the embedding site never touches it),
+                // over the final-normed rows, added to the raw logits.
+                if (_lora is not null)
+                    ModelSiteLora.ApplyHead(_lora, hiddenPtr, (float*)result.DataPointer, seqLen, hiddenSize, vocabSize, pool: null);
             }
         }
         catch
@@ -570,6 +575,9 @@ public sealed unsafe partial class Mamba3TransformerModel : IModel
             float* src = embPtr + (long)tokenId * hiddenSize;
             new ReadOnlySpan<float>(src, hiddenSize)
                 .CopyTo(new Span<float>(hidden, t * hiddenSize, hiddenSize));
+            // Embedding LoRA (#2344): a column gather of the down factor for this token, added to the base row. A tied head reads the same table and stays unadapted (peft wraps modules).
+            if (_lora is { } embAdapter && LoraModelSites.Embedding(embAdapter) is { } ew)
+                ModelSiteLora.AddEmbeddingRow(embAdapter, in ew, tokenId, new Span<float>(hidden, t * hiddenSize, hiddenSize));
         }
     }
 
