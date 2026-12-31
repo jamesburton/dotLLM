@@ -34,6 +34,20 @@ public enum NemoChonkVkActivation
 /// </param>
 internal sealed record NemoChonkVulkanOptions(NemoChonkVkActivation Activation = NemoChonkVkActivation.F16, int MaxChunk = 512, bool AllowF32Weights = false);
 
+/// <summary>How the nemochonk Vulkan split router stores its [T, E] logits between the scan and the selection dispatch (#2517).</summary>
+internal enum NemoChonkSplitLogits
+{
+    /// <summary>
+    /// F32 (4 B per expert per row), scanned by <c>nemochonk_route_logits</c> in the one-dispatch router's accumulation order: bit-identical to it. A stored F32 partial,
+    /// the precision rule 1 exception James signed off on #2517 (2026-12-31) for this one store.
+    /// </summary>
+    F32,
+    /// <summary>F32 from the ordinary F32-weight GEMV (another summation order, so not bit-identical). Measurement and the substitution control of the identity tests.</summary>
+    F32Gemv,
+    /// <summary>The activation type (F16 on the production arm, 2 B per expert per row) from the ordinary GEMV. Measurement: it moves the model's KL (#2529).</summary>
+    Activation,
+}
+
 /// <summary>Deliberately wrong behaviour of the nemochonk Vulkan forward for the #2493 discriminating tests. Never set in production.</summary>
 internal enum NemoChonkVkMutant
 {
@@ -79,6 +93,12 @@ internal enum NemoChonkVkMutant
     RouteBeforeMoeRead,
     /// <summary>Split router (#2517): the selection kernel reads each expert's neighbour's logit (e ^ 1).</summary>
     SplitRouterNeighbourLogit,
+    /// <summary>Split router, F32 scan kernel (#2517): the fourth element of every vec4 step of the row scan dropped.</summary>
+    SplitRouterScanDropTerm,
+    /// <summary>Split router, F32 scan kernel (#2517): each expert quad's four logits stored in reversed order.</summary>
+    SplitRouterScanQuadReversed,
+    /// <summary>Split router, F32 scan kernel (#2517): the four FMAs of a step in w, z, y, x order. Same terms, another rounding: only the bit-identity tests see it.</summary>
+    SplitRouterScanFmaReversed,
     /// <summary>The expert selection ignores <c>exp_probs_b</c> (a zero bias is bound).</summary>
     ExpertBiasIgnored,
     /// <summary>The MQA scores scaled by 1/hd instead of 1/sqrt(hd).</summary>
@@ -261,7 +281,9 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         _zeroBias = Scratch(Math.Max(1, _E), 4); _device.FillBufferSynchronous(_zeroBias, 0);
         _h = Scratch(T * ffMax); _x0 = Scratch(T * _lat); _eh = Scratch(T * _K * ffeMax); _rlat = Scratch(T * _lat); _rlatN = Scratch(T * _lat);
         _routed = Scratch(T * H); _sh = Scratch(T * ffeMax); _esel = Scratch(T * _K, 4); _eselW = Scratch(T * _K);
-        _rlog = Scratch(T * Math.Max(1, _E));   // split router (#2517): the router logits between its two dispatches, in the activation type (2 B per expert per row on the F16 arm)
+        // Split router (#2517): the router logits between its two dispatches, ONE [T, E] scratch shared by every layer. F32 (4 B per expert per row): the signed-off
+        // precision rule 1 exception (James, #2517, 2026-12-31); the F16 measurement arm uses the first half.
+        _rlog = Scratch(T * Math.Max(1, _E), 4);
         _ids = Own(_device.Allocate(Math.Max(16, T * 4)));
     }
 
@@ -574,15 +596,36 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     internal long EarlyRouteLayers { get; private set; }
 
     /// <summary>
-    /// Split router (#2517, opt-in): the router row scan as a multi-workgroup GEMV whose [T, E] logits are stored in the activation type (F16 on the production arm,
-    /// James's decision 2026-12-31: F16 first), then a selection dispatch. <c>DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT=1</c>: decode and chunks of up to 8 rows; <c>=all</c>: every
-    /// chunk (measurement: the KL oracle scores prefill rows, which the decode-only form never touches).
+    /// Split router (#2517): the router row scan in many workgroups, its [T, E] logits stored between two dispatches, then a selection dispatch.
+    /// <c>DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT</c>: <c>1</c> = decode and chunks of up to 8 rows, <c>all</c> = every chunk (measurement: the KL oracle scores prefill rows,
+    /// which the decode-only form never touches), <c>0</c> = one dispatch, scores kept in shared memory. How the logits are stored is <see cref="SplitRouterLogits"/>.
     /// </summary>
-    // DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT: 1 computes the nemochonk Vulkan MoE router logits with a multi-workgroup GEMV, stores them in the activation type (F16) and selects in a second dispatch, on decode and chunks of up to 8 rows; all does it for every chunk (measurement). Default off: one dispatch, scores kept in shared memory.
-    private static readonly int s_routeSplitRows = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT") switch { "1" => 8, "all" => int.MaxValue, _ => 0 };
+    // DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT: 0 keeps the nemochonk Vulkan MoE router in one dispatch (scores in shared memory); 1 scans the router in many workgroups, stores the [T, E] logits (see DOTLLM_NEMOCHONK_VK_ROUTE_LOGITS) and selects in a second dispatch, on decode and chunks of up to 8 rows; all does it for every chunk (measurement). Default: SPLIT_DEFAULT_TEXT.
+    private static readonly int s_routeSplitRows = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT") switch { "1" => 8, "all" => int.MaxValue, "0" => 0, _ => SplitRouterDefaultRows };
+
+    /// <summary>Rows per chunk that take the split router when <c>DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT</c> is unset (0 = off).</summary>
+    internal const int SplitRouterDefaultRows = 0;
 
     /// <summary>Chunks of at most this many rows take the split router; 0 is off (default from <c>DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT</c>).</summary>
     internal int SplitRouterRows { get; set; } = s_routeSplitRows;
+
+    // DOTLLM_NEMOCHONK_VK_ROUTE_LOGITS: how the nemochonk Vulkan split router stores its logits between the two dispatches. f32 (default): F32, 4 B per expert per row, scanned in the one-dispatch router's accumulation order, so the output is bit-identical to it (the signed-off precision rule 1 exception of #2517; wave64 devices only, others keep the one-dispatch router); f32gemv: F32 from the ordinary GEMV (another summation order; measurement); f16: the activation type, 2 B per expert per row (moves the KL; measurement).
+    private static readonly NemoChonkSplitLogits s_routeLogits = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_ROUTE_LOGITS")?.ToLowerInvariant() switch
+    {
+        "f16" => NemoChonkSplitLogits.Activation, "f32gemv" => NemoChonkSplitLogits.F32Gemv, _ => NemoChonkSplitLogits.F32,
+    };
+
+    /// <summary>Storage of the split router's inter-dispatch logits (default from <c>DOTLLM_NEMOCHONK_VK_ROUTE_LOGITS</c>: F32, order-matched).</summary>
+    internal NemoChonkSplitLogits SplitRouterLogits { get; set; } = s_routeLogits;
+
+    /// <summary>True when a chunk of <paramref name="T"/> rows takes the split router with the current switches on this device.</summary>
+    internal bool SplitRouterTaken(int T) => T <= SplitRouterRows && SplitRouterLogits switch
+    {
+        // The order-matched scan relies on one 64-lane subgroup per workgroup; it is validated on wave64 only, so any other device keeps the one-dispatch router.
+        NemoChonkSplitLogits.F32 => _device.SubgroupSize == 64 && _hidden % 4 == 0,
+        NemoChonkSplitLogits.F32Gemv => true,
+        _ => _E % 2 == 0,
+    };
 
     /// <summary>Test hook (#2517): routers recorded as GEMV + selection since construction.</summary>
     internal long SplitRouterDispatches { get; private set; }
@@ -961,13 +1004,22 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         var expBias = Mutant == NemoChonkVkMutant.ExpertBiasIgnored ? ZeroBias() : l.ExpBias!;
         if (!RecordRouterWithLora(l, expBias, T))
         {
-            if (T <= SplitRouterRows && _E % 2 == 0)
+            if (SplitRouterTaken(T))
             {
-                // #2517: the row scan as a multi-workgroup GEMV (one workgroup per expert row, like every other projection) into [T, E] logits stored in the activation
-                // type, then a one-workgroup-per-token selection. The one-dispatch router scans 6.3 MB from ONE workgroup (~70 GB/s).
-                Gemv(l.Router!, _moeIn, _rlog, T);
+                // #2517: the row scan in many workgroups into stored [T, E] logits, then a one-workgroup-per-token selection. The one-dispatch router scans 6.3 MB
+                // from ONE workgroup (~70 GB/s).
+                var mode = SplitRouterLogits;
+                if (mode == NemoChonkSplitLogits.F32)
+                {
+                    // F32 logits in the one-dispatch router's own accumulation order (one subgroup per expert quad): bit-identical selection and weights.
+                    uint lgMut = Mutant switch { NemoChonkVkMutant.SplitRouterScanDropTerm => 1u, NemoChonkVkMutant.SplitRouterScanQuadReversed => 2u, NemoChonkVkMutant.SplitRouterScanFmaReversed => 3u, _ => 0u };
+                    var scan = Kernel("nemochonk_route_logits", 3, 2, lgMut);
+                    Run(scan, 1u << 2, [(uint)_hidden, (uint)_E], (uint)((_E + 3) / 4), (uint)T, 1, l.RouterW!, _moeIn, _rlog);
+                }
+                else Gemv(l.Router!, _moeIn, _rlog, T, f32Out: mode == NemoChonkSplitLogits.F32Gemv);   // one workgroup per expert row, like every other projection
                 SplitRouterDispatches++;
-                var sel = Kernel("nemochonk_moe_route_sel", 5, 4, 0u, 0u, Mutant == NemoChonkVkMutant.SplitRouterNeighbourLogit ? 1u : 0u);
+                var sel = Kernel(mode == NemoChonkSplitLogits.Activation ? "nemochonk_moe_route_sel" : "nemochonk_moe_route_sel32", 5, 4,
+                    0u, 0u, Mutant == NemoChonkVkMutant.SplitRouterNeighbourLogit ? 1u : 0u);
                 Run(sel, (1u << 3) | (1u << 4), [(uint)_hidden, (uint)_E, (uint)_K, F(_n.ExpertWeightsScale)], (uint)T, 1, 1,
                     _rlog, _dummy, expBias, _esel, _eselW);
             }
