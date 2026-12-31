@@ -637,7 +637,7 @@ extern "C" __global__ void __launch_bounds__(256) i2_attn(
 // The scores live in shared memory only. H <= 4096, E <= 1024, topk <= 16. Outputs: the integer expert ids and the routing weights (F16).
 extern "C" __global__ void __launch_bounds__(256) i2_route(
     const float* __restrict__ rw, const half* __restrict__ x, const float* __restrict__ ebias, const half* __restrict__ rdelta, int* __restrict__ sel, half* __restrict__ selw,
-    const int H, const int E, const int topk, const float scale)
+    const int H, const int E, const int topk, const float scale, const half* __restrict__ rg, const int gshift)
 {
     __shared__ float sx[4096];
     __shared__ float sig[1024];
@@ -657,6 +657,7 @@ extern "C" __global__ void __launch_bounds__(256) i2_route(
         if (lane == 0)
         {
             if (rdelta) a += i2_h2f(rdelta[(size_t)t * E + e]);
+            if (rg) a *= i2_h2f(rg[(e + gshift) % E]);   // layer-site DoRA (#2516): logit = g[e] (W x + delta); gshift is a TEST-ONLY mutant (0 in production)
             const float s = i2_sigmoid(a);
             sig[e] = s;
             scored[e] = s + ebias[e];
@@ -714,12 +715,13 @@ __device__ __forceinline__ float i2_situ(float g, float u, float beta, float lb)
 // Routed-expert gate/up projection + SITU. For every (token, slot) pair p = t * topk + s with expert e = sel[p]:
 //   g = scale[e] * (Wgu[e, j, :] . x[t]),  u = scale[e] * (Wgu[e, ff + j, :] . x[t])     (merged bank: gate rows first, then up rows)
 //   [+ the runtime-LoRA gate / up deltas ldelta[p, 0..2ff): after the per-expert scale (it multiplies the base matmul only) and before SITU, exactly where W + dW would act]
+//   [* the layer-site DoRA g table gtab[p, 0..2ff) (F16, gate columns first), after the delta joins: g (.) (K W0 x + s B A x)]
 //   h[p, j] = SITU(g, u).
 // The bank [E, 2ff, K] is read in place (NVFP4 with the per-expert F32 scale, or Q8_0). Grid (ceil(ff / 8), P), 256 threads: one warp per row j.
 // mut bit 0 (test mutant): the delta joins BEFORE the per-expert scale (it is scaled too).
 template <int WT>
 __device__ __forceinline__ void i2_moe_gate_up_body(const unsigned char* __restrict__ bank, const half* __restrict__ x, const int* __restrict__ sel, const float* __restrict__ escale,
-                                                    const half* __restrict__ ldelta, half* __restrict__ h, const int ff, const int K, const int topk, const float beta,
+                                                    const half* __restrict__ ldelta, const half* __restrict__ gtab, half* __restrict__ h, const int ff, const int K, const int topk, const float beta,
                                                     const float lb, const int mut)
 {
     __shared__ float s_ue[256];
@@ -759,15 +761,16 @@ __device__ __forceinline__ void i2_moe_gate_up_body(const unsigned char* __restr
         if (ldelta && (mut & 1)) { if (dg != 0.0f) g += dg; if (du != 0.0f) u += du; }
         if (escale) { const float s = escale[e]; g *= s; u *= s; }
         if (ldelta && !(mut & 1)) { if (dg != 0.0f) g += dg; if (du != 0.0f) u += du; }
+        if (gtab) { g *= i2_h2f(gtab[(size_t)p * 2 * ff + j]); u *= i2_h2f(gtab[(size_t)p * 2 * ff + ff + j]); }
         h[(size_t)p * ff + j] = i2_f2h(i2_situ(g, u, beta, lb));
     }
 }
 
 #define I2_GU_KERNEL(NAME, WT) \
     extern "C" __global__ void __launch_bounds__(256) NAME(const unsigned char* __restrict__ bank, const half* __restrict__ x, const int* __restrict__ sel, \
-        const float* __restrict__ escale, const half* __restrict__ ldelta, half* __restrict__ h, const int ff, const int K, const int topk, const float beta, \
-        const float lb, const int mut) \
-    { i2_moe_gate_up_body<WT>(bank, x, sel, escale, ldelta, h, ff, K, topk, beta, lb, mut); }
+        const float* __restrict__ escale, const half* __restrict__ ldelta, const half* __restrict__ gtab, half* __restrict__ h, const int ff, const int K, const int topk, \
+        const float beta, const float lb, const int mut) \
+    { i2_moe_gate_up_body<WT>(bank, x, sel, escale, ldelta, gtab, h, ff, K, topk, beta, lb, mut); }
 
 I2_GU_KERNEL(i2_moe_gate_up_q8_0, I2_WT_Q8)
 I2_GU_KERNEL(i2_moe_gate_up_nvfp4, I2_WT_NVFP4)
@@ -778,7 +781,8 @@ I2_GU_KERNEL(i2_moe_gate_up_nvfp4, I2_WT_NVFP4)
 // Bank [E, N, K] read in place. Grid (ceil(N / 8), T), 256 threads: one warp per output row m.
 template <int WT>
 __device__ __forceinline__ void i2_moe_down_body(const unsigned char* __restrict__ bank, const half* __restrict__ hin, const int* __restrict__ sel, const half* __restrict__ selw,
-                                                 const float* __restrict__ escale, const half* __restrict__ ldelta, half* __restrict__ out, const int N, const int K, const int topk, const int mut)
+                                                 const float* __restrict__ escale, const half* __restrict__ ldelta, const half* __restrict__ gtab, half* __restrict__ out, const int N, const int K,
+                                                 const int topk, const int mut)
 {
     __shared__ float s_ue[256];
     __shared__ float s_kv[16];
@@ -808,15 +812,16 @@ __device__ __forceinline__ void i2_moe_down_body(const unsigned char* __restrict
         if (ldelta) dl = i2_h2f(ldelta[p * N + m]);
         const float w = i2_h2f(selw[p]);
         if (ldelta && (mut & 1)) { total = fmaf(w, d, total); if (dl != 0.0f) total += dl; }   // mutant: the delta skips the routing weight
-        else { if (dl != 0.0f) d += dl; total = fmaf(w, d, total); }
+        else { if (dl != 0.0f) d += dl; if (gtab) d *= i2_h2f(gtab[p * N + m]); total = fmaf(w, d, total); }   // layer-site DoRA (#2516): g after the delta joins, before the routing weight
     }
     if (lane == 0) out[(size_t)t * N + m] = i2_f2h(total);
 }
 
 #define I2_DN_KERNEL(NAME, WT) \
     extern "C" __global__ void __launch_bounds__(256) NAME(const unsigned char* __restrict__ bank, const half* __restrict__ hin, const int* __restrict__ sel, \
-        const half* __restrict__ selw, const float* __restrict__ escale, const half* __restrict__ ldelta, half* __restrict__ out, const int N, const int K, const int topk, const int mut) \
-    { i2_moe_down_body<WT>(bank, hin, sel, selw, escale, ldelta, out, N, K, topk, mut); }
+        const half* __restrict__ selw, const float* __restrict__ escale, const half* __restrict__ ldelta, const half* __restrict__ gtab, half* __restrict__ out, const int N, const int K, \
+        const int topk, const int mut) \
+    { i2_moe_down_body<WT>(bank, hin, sel, selw, escale, ldelta, gtab, out, N, K, topk, mut); }
 
 I2_DN_KERNEL(i2_moe_down_q8_0, I2_WT_Q8)
 I2_DN_KERNEL(i2_moe_down_nvfp4, I2_WT_NVFP4)
@@ -834,4 +839,34 @@ extern "C" __global__ void __launch_bounds__(256) i2_softcap(float* __restrict__
 extern "C" __global__ void __launch_bounds__(256) i2_zero(unsigned int* __restrict__ p, const size_t words)
 {
     for (size_t i = (size_t)blockIdx.x * 256 + threadIdx.x; i < words; i += (size_t)gridDim.x * 256) p[i] = 0u;
+}
+
+// ───────────────────────────── layer-site DoRA (#2516) ─────────────────────────────
+
+// y[row, m] *= g[(m + shift) % out] in place on the F16 projection output (base + delta already joined). g is the unit's F16 magnitude / column-norm table, formed on the host from the quantized
+// weights read in place. `shift` is a TEST-ONLY mutant (the table read `shift` rows late; 0 in production). F32 multiply, one rounding to F16.
+extern "C" __global__ void __launch_bounds__(256) i2_dora_epi(half* __restrict__ y, const half* __restrict__ g, const int rows, const int outDim, const int shift)
+{
+    const size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
+    if (i >= (size_t)rows * outDim) return;
+    const int m = (int)(i % (size_t)outDim);
+    y[i] = i2_f2h(i2_h2f(y[i]) * i2_h2f(g[(m + shift) % outDim]));
+}
+
+// The g of the routed expert of every (token, slot) row, F16: out[row * stride + yOff + m] = gtab[sel[row]][(m + shift) % outDim], 1.0 for an expert whose table pointer is 0 (not adapted, or a plain
+// LoRA entry). gtab is an [experts] array of device addresses of the experts' F16 g tables (a null array writes ones: the half of a fused row the adapter does not carry a magnitude for). Grid
+// (ceil(outDim / 256), rows).
+extern "C" __global__ void __launch_bounds__(256) i2_dora_expand(const unsigned long long* __restrict__ gtab, const int* __restrict__ sel, half* __restrict__ out, const int outDim, const int stride,
+                                                                const int yOff, const int shift)
+{
+    const int m = blockIdx.x * 256 + threadIdx.x;
+    const int row = blockIdx.y;
+    if (m >= outDim) return;
+    float g = 1.0f;
+    if (gtab)
+    {
+        const half* gp = (const half*)gtab[sel[row]];
+        if (gp) g = i2_h2f(gp[(m + shift) % outDim]);
+    }
+    out[(size_t)row * stride + yOff + m] = i2_f2h(g);
 }

@@ -31,10 +31,19 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
         public required Dictionary<string, int> Dense { get; init; }
         /// <summary>Offset of every expert group's table in <see cref="Tab"/> (<c>gate_proj</c> / <c>up_proj</c> / <c>down_proj</c>).</summary>
         public required Dictionary<string, int> Groups { get; init; }
+        /// <summary>Layer-site DoRA (#2516): the F16 <c>g</c> tables of every unit that carries a magnitude, back to back (null: no unit of this layer is DoRA).</summary>
+        public VulkanDevice.Buffer? G { get; init; }
+        /// <summary>One word per unit: the element (half) offset of that unit's table in <see cref="G"/>, or <see cref="NoG"/> (null with <see cref="G"/>).</summary>
+        public VulkanDevice.Buffer? GUnits { get; init; }
+        /// <summary>Host copy of <see cref="GUnits"/> (null with <see cref="G"/>).</summary>
+        public uint[]? GOffsets { get; init; }
 
         /// <inheritdoc/>
-        public void Dispose() { B.Dispose(); A.Dispose(); Units.Dispose(); Tab.Dispose(); }
+        public void Dispose() { B.Dispose(); A.Dispose(); Units.Dispose(); Tab.Dispose(); G?.Dispose(); GUnits?.Dispose(); }
     }
+
+    /// <summary>The <see cref="LayerSlab.GOffsets"/> value of a unit without a magnitude.</summary>
+    public const uint NoG = 0xFFFFFFFFu;
 
     /// <summary>The source adapter.</summary>
     public ILoraAdapter Source { get; }
@@ -96,9 +105,9 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
     /// </summary>
     public static void Admit(ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, int numLayers, ulong maxRange)
     {
-        LoraDora.RequireNoLayerSiteDora(adapter, "the Vulkan Inkling 2 LoRA uploader", VulkanModelSiteSupport.BothDora);   // model-site magnitudes are applied by the host (#2333)
-        int rank = adapter.Rank;
-        float scale = adapter.Alpha / rank;
+        // Per-site rank and scale (PEFT rank_pattern / alpha_pattern, #2172): every site is stored padded to the adapter's widest rank (zero B rows, zero A columns: the product is unchanged) with its OWN scale
+        // folded into B, so the kernels keep one rank and no per-site scale. Layer-site DoRA (#2516): the magnitudes become device g tables at upload; model-site magnitudes are applied by the host (#2333).
+        int rank = MaxSiteRank(adapter, numLayers);
         var byLayer = ByLayer(adapter, numLayers);
         long usable = (long)Math.Min(maxRange, (ulong)long.MaxValue) - 4;
         var chunk = ArrayPool<float>.Shared.Rent(ChunkElems);
@@ -123,8 +132,9 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
                 if (format != VulkanLoraAdapter.FactorFormat.F16) continue;
                 foreach (var (proj, w) in list)
                 {
-                    RequireF16Range(adapter, l, proj, "B", (void*)w.BHandle, w.WeightDType, (long)rank * w.InputDim, scale, chunk);
-                    RequireF16Range(adapter, l, proj, "A", (void*)w.AHandle, w.ResolvedAWeightDType, (long)w.OutputDim * rank, 1f, chunk);
+                    int sr = adapter.RankFor(in w);
+                    RequireF16Range(adapter, l, proj, "B", (void*)w.BHandle, w.WeightDType, (long)sr * w.InputDim, adapter.ScaleFor(in w), chunk);
+                    RequireF16Range(adapter, l, proj, "A", (void*)w.AHandle, w.ResolvedAWeightDType, (long)w.OutputDim * sr, 1f, chunk);
                 }
             }
         }
@@ -150,12 +160,11 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
     /// <param name="format">Factor storage.</param>
     /// <param name="numLayers">Physical layers of the model.</param>
     /// <param name="experts">Routed experts per layer.</param>
-    public static VulkanInkling2LoraAdapter Upload(VulkanDevice device, ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, int numLayers, int experts)
+    /// <param name="gOf">Layer-site DoRA (#2516): the F16 <c>g</c> (<c>outDim</c> halves, host memory) of (physical layer, projection) for every entry that carries a magnitude. Required when the adapter has one.</param>
+    public static VulkanInkling2LoraAdapter Upload(VulkanDevice device, ILoraAdapter adapter, VulkanLoraAdapter.FactorFormat format, int numLayers, int experts, Func<int, string, nint>? gOf = null)
     {
-        LoraDora.RequireNoLayerSiteDora(adapter, "the Vulkan Inkling 2 LoRA uploader", VulkanModelSiteSupport.BothDora);
         Admit(adapter, format, numLayers, SlabRange(device));
-        int rank = adapter.Rank;
-        float scale = adapter.Alpha / rank;
+        int rank = MaxSiteRank(adapter, numLayers);
         var byLayer = ByLayer(adapter, numLayers);
         var layers = new LayerSlab?[numLayers];
         long bytes = 0;
@@ -164,19 +173,30 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
             for (int l = 0; l < numLayers; l++)
             {
                 if (byLayer[l] is not { } list) continue;
-                var slab = BuildLayer(device, list, rank, scale, format, experts);
+                var slab = BuildLayer(device, adapter, list, rank, format, experts, l, gOf);
                 layers[l] = slab;
-                bytes += slab.B.Size + slab.A.Size + slab.Units.Size + slab.Tab.Size;
+                bytes += slab.B.Size + slab.A.Size + slab.Units.Size + slab.Tab.Size + (slab.G?.Size ?? 0) + (slab.GUnits?.Size ?? 0);
             }
         }
         catch { foreach (var s in layers) s?.Dispose(); throw; }
         return new VulkanInkling2LoraAdapter(adapter, rank, format, layers) { DeviceBytes = bytes };
     }
 
+    /// <summary>Test seam (mutant of the per-site scale): fold the adapter-wide <c>Alpha / Rank</c> into every site instead of its own scale. False in production.</summary>
+    internal static bool TestAdapterWideScale { get; set; }
+
+    /// <summary>The widest per-site rank of the layer-site entries (the adapter's <c>Rank</c> when it has none).</summary>
+    private static int MaxSiteRank(ILoraAdapter adapter, int numLayers)
+    {
+        int r = 0;
+        foreach (var list in ByLayer(adapter, numLayers)) if (list is not null) foreach (var (_, w) in list) r = Math.Max(r, adapter.RankFor(in w));
+        return r > 0 ? r : adapter.Rank;
+    }
+
     /// <summary>Elements per streamed chunk (a multiple of the Q8_0 block, 32): 1 Mi elements, 4 MiB of F32 scratch, at most 4 MiB of staging.</summary>
     private const int ChunkElems = 1 << 20;
 
-    private static LayerSlab BuildLayer(VulkanDevice device, List<(string Proj, LoraLayerWeights W)> list, int rank, float scale, VulkanLoraAdapter.FactorFormat format, int experts)
+    private static LayerSlab BuildLayer(VulkanDevice device, ILoraAdapter adapter, List<(string Proj, LoraLayerWeights W)> list, int rank, VulkanLoraAdapter.FactorFormat format, int experts, int layer, Func<int, string, nint>? gOf)
     {
         long bElems = 0, aElems = 0;
         foreach (var (_, w) in list) { bElems += (long)rank * w.InputDim; aElems += (long)w.OutputDim * rank; }
@@ -184,7 +204,7 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
         var dense = new Dictionary<string, int>();
         var groups = new Dictionary<string, int>();
         var tab = new List<int>();
-        VulkanDevice.Buffer? b = null, a = null, un = null, tb = null;
+        VulkanDevice.Buffer? b = null, a = null, un = null, tb = null, gb = null, gu = null;
         try
         {
             b = device.AllocateDeviceLocal(Math.Max(16, FactorBytes(bElems, format)));
@@ -197,8 +217,10 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
                 {
                     var (proj, w) = list[u];
                     units[2 * u] = checked((uint)bAt); units[2 * u + 1] = checked((uint)aAt);
-                    bw.Append((void*)w.BHandle, w.WeightDType, (long)rank * w.InputDim, scale);
-                    aw.Append((void*)w.AHandle, w.ResolvedAWeightDType, (long)w.OutputDim * rank, 1f);
+                    int sr = adapter.RankFor(in w);
+                    float siteScale = TestAdapterWideScale ? adapter.Alpha / adapter.Rank : adapter.ScaleFor(in w);   // TestAdapterWideScale: test seam (mutant), never set in production
+                    bw.Append((void*)w.BHandle, w.WeightDType, (long)sr * w.InputDim, siteScale, 0, 0, (long)(rank - sr) * w.InputDim);   // B [rank, in]: the padding rows are zero
+                    aw.Append((void*)w.AHandle, w.ResolvedAWeightDType, (long)w.OutputDim * sr, 1f, sr, rank - sr, 0);                      // A [out, rank]: each row gains rank - sr zero columns
                     bAt += (long)rank * w.InputDim; aAt += (long)w.OutputDim * rank;
                     if (Inkling2Lora.TryParseExpertSite(proj, out int e, out string kind))
                     {
@@ -214,9 +236,33 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
             }
             un = UploadWords(device, MemoryMarshal.AsBytes(units.AsSpan()));
             tb = UploadWords(device, MemoryMarshal.AsBytes(tab.Count == 0 ? new int[1] { -1 }.AsSpan() : CollectionsMarshal.AsSpan(tab)));
-            return new LayerSlab { B = b, A = a, Units = un, Tab = tb, Dense = dense, Groups = groups };
+            uint[]? goff = null;
+            if (list.Any(e => e.W.HasMagnitude))
+            {
+                // Layer-site DoRA (#2516): the g tables, F16, back to back; the host built them from the quantized weights read in place (no wider copy of any weight is kept).
+                if (gOf is null) throw new InvalidOperationException($"layer {layer}: the adapter carries DoRA magnitudes but no g provider was given to the uploader.");
+                goff = new uint[list.Count];
+                Array.Fill(goff, NoG);
+                long total = 0;
+                foreach (var (_, w) in list) if (w.HasMagnitude) total += w.OutputDim;
+                var gbytes = new byte[Math.Max(16, (total * 2 + 3) & ~3L)];
+                long at = 0;
+                for (int u = 0; u < list.Count; u++)
+                {
+                    var (proj, w) = list[u];
+                    if (!w.HasMagnitude) continue;
+                    nint g = gOf(layer, proj);
+                    if (g == 0) throw new InvalidOperationException($"layer {layer} '{proj}': the adapter carries a magnitude but the host built no g for it.");
+                    goff[u] = checked((uint)at);
+                    new ReadOnlySpan<byte>((void*)g, w.OutputDim * 2).CopyTo(gbytes.AsSpan((int)(at * 2)));
+                    at += w.OutputDim;
+                }
+                gb = UploadWords(device, gbytes);
+                gu = UploadWords(device, MemoryMarshal.AsBytes(goff.AsSpan()));
+            }
+            return new LayerSlab { B = b, A = a, Units = un, Tab = tb, Dense = dense, Groups = groups, G = gb, GUnits = gu, GOffsets = goff };
         }
-        catch { b?.Dispose(); a?.Dispose(); un?.Dispose(); tb?.Dispose(); throw; }
+        catch { b?.Dispose(); a?.Dispose(); un?.Dispose(); tb?.Dispose(); gb?.Dispose(); gu?.Dispose(); throw; }
     }
 
     /// <summary>Streams factor elements, converted to the storage format, into a device-local slab through one bounded staging buffer (no full-slab host copy).</summary>
@@ -239,7 +285,11 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
             _staging = device.Allocate(Math.Min(ChunkElems * 4L, Math.Max(16, dst.Size)));
         }
 
-        public void Append(void* src, LoraWeightDType dt, long count, float scale)
+        /// <summary>
+        /// Appends <paramref name="count"/> source elements (times <paramref name="scale"/>). With <paramref name="cols"/> &gt; 0, <paramref name="padCols"/> zeros follow every <paramref name="cols"/> elements
+        /// (row padding of an [rows, cols] factor); <paramref name="tailZeros"/> zeros follow the whole run (padding rows of a [rank, in] factor).
+        /// </summary>
+        public void Append(void* src, LoraWeightDType dt, long count, float scale, int cols = 0, int padCols = 0, long tailZeros = 0)
         {
             for (long at = 0; at < count; at += ChunkElems)
             {
@@ -247,23 +297,42 @@ internal sealed unsafe class VulkanInkling2LoraAdapter : IDisposable
                 ReadFactor(src, dt, at, n, scale, _scratch.AsSpan(0, n));
                 for (int i = 0; i < n; i++)
                 {
-                    if (_fill + ElemSize > Math.Min(_bytes.Length, _staging.Size)) Flush();
-                    float v = _scratch[i];
-                    switch (_format)
-                    {
-                        case VulkanLoraAdapter.FactorFormat.F32:
-                            BitConverter.TryWriteBytes(_bytes.AsSpan(_fill, 4), v); break;
-                        case VulkanLoraAdapter.FactorFormat.F16:
-                            if (!float.IsFinite(v) || Math.Abs(v) > 65504f)
-                                throw new LoraNotSupportedException($"LoRA factor value {v} does not fit F16 (admission should have refused it); set DOTLLM_VK_LORA_FACTORS=bf16 or f32.");
-                            BitConverter.TryWriteBytes(_bytes.AsSpan(_fill, 2), BitConverter.HalfToUInt16Bits((Half)v)); break;
-                        default:
-                            uint u = BitConverter.SingleToUInt32Bits(v);
-                            u += 0x7FFFu + ((u >> 16) & 1u);   // round to nearest even
-                            BitConverter.TryWriteBytes(_bytes.AsSpan(_fill, 2), (ushort)(u >> 16)); break;
-                    }
-                    _fill += ElemSize;
+                    PutValue(_scratch[i]);
+                    if (padCols > 0 && (at + i + 1) % cols == 0) PutZeros(padCols);
                 }
+            }
+            if (tailZeros > 0) PutZeros(tailZeros);
+        }
+
+        private void PutValue(float v)
+        {
+            if (_fill + ElemSize > Math.Min(_bytes.Length, _staging.Size)) Flush();
+            switch (_format)
+            {
+                case VulkanLoraAdapter.FactorFormat.F32:
+                    BitConverter.TryWriteBytes(_bytes.AsSpan(_fill, 4), v); break;
+                case VulkanLoraAdapter.FactorFormat.F16:
+                    if (!float.IsFinite(v) || Math.Abs(v) > 65504f)
+                        throw new LoraNotSupportedException($"LoRA factor value {v} does not fit F16 (admission should have refused it); set DOTLLM_VK_LORA_FACTORS=bf16 or f32.");
+                    BitConverter.TryWriteBytes(_bytes.AsSpan(_fill, 2), BitConverter.HalfToUInt16Bits((Half)v)); break;
+                default:
+                    uint u = BitConverter.SingleToUInt32Bits(v);
+                    u += 0x7FFFu + ((u >> 16) & 1u);   // round to nearest even
+                    BitConverter.TryWriteBytes(_bytes.AsSpan(_fill, 2), (ushort)(u >> 16)); break;
+            }
+            _fill += ElemSize;
+        }
+
+        /// <summary>Zero elements (all-zero bits in every storage format): the rank padding.</summary>
+        private void PutZeros(long count)
+        {
+            while (count > 0)
+            {
+                if (_fill + ElemSize > Math.Min(_bytes.Length, _staging.Size)) Flush();
+                int room = (Math.Min(_bytes.Length, (int)Math.Min(_staging.Size, int.MaxValue)) - _fill) / ElemSize;
+                int k = (int)Math.Min(count, room);
+                _bytes.AsSpan(_fill, k * ElemSize).Clear();
+                _fill += k * ElemSize; count -= k;
             }
         }
 

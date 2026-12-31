@@ -3,4 +3,5 @@
 #extension GL_GOOGLE_include_directive : require
 #define ACT_F32 1
 #define NC_SUM_FLOOR 1
+#define NC_ROUTE_WIDE 1
 #include "olala_moe_route.glsl"

@@ -327,6 +327,17 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     /// <inheritdoc/>
     public bool SupportsMtpArgMax => _mtp is not null && EnsureMtpArgMax() is not null;
 
+    /// <inheritdoc/>
+    public bool SupportsMtpDraftConfidence => SupportsMtpArgMax;
+
+    /// <inheritdoc/>
+    public int ForwardMtpArgMax(IMtpState state, int tokenId, int position, out float topProb)
+    {
+        var st = RequireMtpState(state) ?? throw new ArgumentNullException(nameof(state));
+        if (!SupportsMtpArgMax) throw new NotSupportedException("MTP draft confidence needs the device argmax kernel (SupportsMtpDraftConfidence=false).");
+        return RunMtpDraft(st, tokenId, position, null, wantConf: true, out topProb);
+    }
+
     private CudaArgMaxF32? EnsureMtpArgMax()
     {
         if (!_mtpArgMaxProbed)
@@ -547,8 +558,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     }
 
     /// <summary>One head draft step at <paramref name="position"/>: returns the argmax token and, when <paramref name="logitsHost"/> is given, fills it with the full logit row.</summary>
-    private int RunMtpDraft(CudaQwen4ExpMtpState st, int tokenId, int position, float* logitsHost)
+    private int RunMtpDraft(CudaQwen4ExpMtpState st, int tokenId, int position, float* logitsHost) => RunMtpDraft(st, tokenId, position, logitsHost, wantConf: false, out _);
+
+    /// <summary>As above; with <paramref name="wantConf"/> the device argmax also yields the top-1 softmax probability (#2239 M2).</summary>
+    private int RunMtpDraft(CudaQwen4ExpMtpState st, int tokenId, int position, float* logitsHost, bool wantConf, out float topProb)
     {
+        topProb = float.NaN;
         var head = _mtp ?? throw new NotSupportedException("No MTP head is attached (SupportsMtp=false).");
         RequireMtpStateFormat(st);
         var q4 = _q4!;
@@ -625,8 +640,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
         int vocab = Config.VocabSize;
         if (argMaxKernel is { } argMax)
         {
-            argMax.Launch(_state.Logits, vocab, streamH);
+            argMax.Launch(_state.Logits, vocab, streamH, wantConf);
             _stream.Synchronize();
+            if (wantConf) topProb = argMax.Confidence;
             return argMax.Result;
         }
         _stream.Synchronize();

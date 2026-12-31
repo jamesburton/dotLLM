@@ -443,9 +443,54 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
     /// <remarks>Whole-adapter admission before any compute (<see cref="Inkling2Lora.Validate"/>): every entry must be a linear site of this model with the base projection's shape.</remarks>
     public void RequireAdapterAcceptable(ILoraAdapter adapter)
     {
-        if (ReferenceEquals(adapter, _loraValidated)) return;
-        Inkling2Lora.Validate(adapter, Config, nameof(Inkling2TransformerModel), ModelSiteSupport.Both);
+        if (ReferenceEquals(adapter, _loraValidated) && (!adapter.HasDora || _doraKeyValidated == LoraAdapterMath.ScaleKey(adapter))) return;
+        Inkling2Lora.Validate(adapter, Config, nameof(Inkling2TransformerModel), ModelSiteSupport.BothWithDora, appliesDora: true);   // layer-site DoRA applies too (#2516)
+        if (adapter.HasDora)
+        {
+            BuildModelSiteDora(adapter);   // g of the embedding / head sites (#2515)
+            EnsureLayerDora(adapter);      // g of every layer-site magnitude (#2516): admitted whole or refused by name, before any compute
+        }
         _loraValidated = adapter;
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>DoRA at the embedding / LM head (GGUF or Neutrino-2 vocabulary, #2515) and at every layer site (#2516, Inkling2TransformerModel.Dora.cs).</remarks>
+    public bool SupportsDoraLora => true;
+
+    private sealed class SiteG { public int ScaleKey; public Half[]? Emb, Head; }
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<ILoraAdapter, SiteG> _siteG = new();
+
+    /// <summary>Builds (once per adapter and scale) the F16 DoRA <c>g</c> of the model sites, streaming the base rows through <see cref="ModelSiteDora"/>; the Neutrino-2 vocabulary decodes one row at a time (no dense table).</summary>
+    private void BuildModelSiteDora(ILoraAdapter adapter)
+    {
+        int key = LoraAdapterMath.ScaleKey(adapter);
+        if (_siteG.TryGetValue(adapter, out var have) && have.ScaleKey == key) return;
+        var set = new SiteG { ScaleKey = key };
+        int H = Config.HiddenSize;
+        foreach (var (layer, proj, _, w) in adapter.EnumerateWeights()!)
+        {
+            if (!w.HasMagnitude || !LoraModelSites.IsModelSiteEntry(layer)) continue;
+            bool emb = proj == LoraAdapter.EmbedTokensSite;
+            float[] g;
+            if (_n2Vocab is { } n2v)
+                g = ModelSiteDora.ComputeG(adapter, proj, emb ? n2v.EmbedRow : n2v.HeadRow, _vocab, H, _pool);
+            else
+            {
+                var d = _gguf!.TensorsByName[emb ? Inkling2Tensors.TokenEmbd : Inkling2Tensors.Output];
+                g = ModelSiteDora.ComputeG(in w, proj, _gguf.TensorDataPointer(d), d.QuantizationType, _vocab, H, LoraAdapterMath.SiteRank(adapter, in w), LoraAdapterMath.SiteScale(adapter, in w), _pool);
+            }
+            var h = GC.AllocateArray<Half>(g.Length, pinned: true);
+            for (int i = 0; i < g.Length; i++) h[i] = (Half)g[i];
+            if (emb) set.Emb = h; else set.Head = h;
+        }
+        _siteG.AddOrUpdate(adapter, set);
+    }
+
+    private nint SiteGPtr(ILoraAdapter adapter, bool embedding)
+    {
+        if (!adapter.HasDora || !_siteG.TryGetValue(adapter, out var set)) return 0;
+        var a = embedding ? set.Emb : set.Head;
+        return a is null ? 0 : (nint)System.Runtime.CompilerServices.Unsafe.AsPointer(ref a[0]);
     }
 
     /// <summary>Test seam: the projection name skipped by <see cref="Inkling2Mutant.LoraSkipSite"/>.</summary>
@@ -457,7 +502,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
     /// Adds the active adapter's delta for (<paramref name="ip"/>, <paramref name="proj"/>) to <paramref name="y"/> (<c>[T, outDim]</c>) when it targets that site: <c>y += (alpha / rank) (x B) A</c>.
     /// The layer key is the PHYSICAL layer (<paramref name="slot"/> is only the cache slot of this visit), so a looped core layer is adapted on every pass.
     /// </summary>
-    private void ApplyLora(Inkling2Scratch sc, int slot, int ip, string proj, ReadOnlySpan<float> x, Span<float> y, int T, int inDim, int outDim)
+    private void ApplyLora(Inkling2Scratch sc, int slot, int ip, string proj, ReadOnlySpan<float> x, Span<float> y, int T, int inDim, int outDim, bool applyG = true)
     {
         var ad = sc.Adapter;
         if (ad is null) return;
@@ -466,7 +511,8 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         fixed (float* xp = x) fixed (float* yp = y)
         {
             if (LoraEmulateBf16Tmp && TryApplyLoraBf16Tmp(ad, layer, proj, xp, yp, T, inDim, outDim)) return;
-            LoraProjection.Apply(ad, layer, proj, xp, yp, T, inDim, outDim, _pool);
+            LoraProjection.Apply(ad, layer, proj, xp, yp, T, inDim, outDim, _pool, allowDora: true);   // DoRA: the delta runs as plain LoRA, then g scales base + delta (a scale-0 site still gets g)
+            if (applyG) ApplyDoraG(ad, layer, proj, yp, T, outDim);
         }
     }
 
@@ -629,7 +675,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
 
         // Token embeddings: Q8_0 rows dequantised one at a time into the activation buffer, then the gain-ed RMS norm (llama.cpp: tok_norm).
         Span<float> cur = sc.Call.Alloc<float>(T * H);
-        var embType = _gguf!.TensorsByName[Inkling2Tensors.TokenEmbd].QuantizationType;
+        var embType = _gguf?.TensorsByName[Inkling2Tensors.TokenEmbd].QuantizationType ?? QuantizationType.F32;   // no GGUF = Neutrino-2 vocabulary (_n2Vocab decodes the rows)
         long rowBytes = Dequantize.RowByteSize(H, embType);
         for (int t = 0; t < T; t++)
         {
@@ -641,7 +687,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             if (_n2Vocab is { } n2v) n2v.EmbedRow(id, row);
             else Dequantize.ToFloat32(_tokenEmbed + (nint)(id * rowBytes), H, embType, row);
             // Embedding LoRA (#2334): the delta joins the embedding module's output BEFORE the gain-ed token norm (image rows above skip both, they are not token lookups).
-            if (sc.Adapter is { } embAdapter && LoraModelSites.Embedding(embAdapter) is { } ew) ModelSiteLora.AddEmbeddingRow(embAdapter, in ew, id, row);
+            if (sc.Adapter is { } embAdapter && LoraModelSites.Embedding(embAdapter) is { } ew) ModelSiteLora.AddEmbeddingRow(embAdapter, in ew, id, row, SiteGPtr(embAdapter, true));
             Inkling2Ops.RmsNorm(row, _tokEmbNorm.Span, _eps, row);
         }
         Trace?.Invoke("embed", cur, T, H);
@@ -716,7 +762,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         // LM-head LoRA (#2334): the final normed rows, added to the raw logits BEFORE the final logit soft-cap.
         if (sc.Adapter is { } headAdapter)
             fixed (float* hp = &mixed[firstRow * H]) fixed (float* lp = logits)
-                ModelSiteLora.ApplyHead(headAdapter, hp, lp, rows, H, _vocab, _pool);
+                ModelSiteLora.ApplyHead(headAdapter, hp, lp, rows, H, _vocab, _pool, SiteGPtr(headAdapter, false));
         float cap = _c.FinalLogitSoftcap;
         if (cap != 0f && Mutant != Inkling2Mutant.NoFinalSoftcap)
             for (int i = 0; i < logits.Length; i++) logits[i] = MathF.Tanh(logits[i] * (1f / cap)) * cap;
@@ -1129,7 +1175,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
                     else
                     {
                         downDelta.Slice(0, n * H).Clear();
-                        ApplyLora(sc, slot, ip, siteNames.Down[e], act, downDelta, n, ff, H);
+                        ApplyLora(sc, slot, ip, siteNames.Down[e], act, downDelta, n, ff, H, applyG: false);   // mutant path only: the delta is separate from the base, so no g here
                         hasDownDelta = true;
                     }
                 }
@@ -1156,12 +1202,25 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
             int layer = LoraLayerKey(slot, ip, site);
             if (layer < 0 || sc.Adapter!.GetLayerWeights(layer, site) is null) continue;
             tmp.Slice(0, n * ff).Clear();
-            ApplyLora(sc, slot, ip, site, xin, tmp, n, H, ff);
+            ApplyLora(sc, slot, ip, site, xin, tmp, n, H, ff, applyG: false);   // tmp holds the delta alone: g scales base + delta, applied below once they are joined
             int off = (half == 0) != swapHalves ? 0 : ff;
             for (int i = 0; i < n; i++)
             {
                 var dst = gu.Slice(i * 2 * ff + off, ff);
                 TensorPrimitives.Add(dst, tmp.Slice(i * ff, ff), dst);
+            }
+            if (sc.Adapter!.HasDora && DoraApplication != DoraApplyMutant.DropEpilogue && Dora.Get(sc.Adapter, layer, site) is var g && g != 0)
+            {
+                // DoRA on this half of the fused row (strided: the gate half is columns [0, ff), the up half [ff, 2 ff) of each [2 ff] row).
+                var gfBuf = System.Buffers.ArrayPool<float>.Shared.Rent(ff);   // pooled: no per-call allocation on the expert path
+                try
+                {
+                    var gf = gfBuf.AsSpan(0, ff);
+                    TensorPrimitives.ConvertToSingle(new ReadOnlySpan<Half>((Half*)g, ff), gf);
+                    for (int i = 0; i < n; i++) { var dst = gu.Slice(i * 2 * ff + off, ff); TensorPrimitives.Multiply(dst, gf, dst); }
+                }
+                finally { System.Buffers.ArrayPool<float>.Shared.Return(gfBuf); }
+                DoraEpilogues++;
             }
         }
     }
@@ -1187,12 +1246,14 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
     public void Dispose()
     {
         _dspark?.Dispose();
+        _doraCache?.Dispose();
         DotLLM.Cpu.Kernels.CpuKernelScratch.Trim(null);
         if (_ownsPool) _pool?.Dispose();
         _defaultState.Dispose();
         lock (_scratchPool) { foreach (var sc in _scratchPool) sc.Dispose(); _scratchPool.Clear(); }
         foreach (var p in _owned) NativeMemory.AlignedFree((void*)p);
         _owned.Clear();
+        DisposeOwnedNeutrino2();
         GC.SuppressFinalize(this);
     }
 }

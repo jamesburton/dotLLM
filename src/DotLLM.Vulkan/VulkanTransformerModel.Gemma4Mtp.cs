@@ -288,7 +288,7 @@ public sealed partial class VulkanTransformerModel : IMtpHeadAttachable
         float* raw = (float*)NativeMemory.AlignedAlloc((nuint)(n * rowBytes), 64);
         try
         {
-            using var staging = _device.Allocate(n * rowBytes);
+            using var staging = _device.AllocateHostReadback(n * rowBytes);   // host-read every MTP round (#2523)
             _device.CopyBufferRangeSynchronous(_state.HiddenState, staging,
                 srcOffset: (ulong)srcOffset, dstOffset: 0, size: (ulong)(n * rowBytes));
             _device.Download(staging, new Span<float>(raw, n * h));

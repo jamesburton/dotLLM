@@ -359,7 +359,7 @@ public sealed class NemoChonkVulkanTests
     {
         var d = new TheoryData<string>();
         foreach (var m in Enum.GetValues<NemoChonkVkMutant>()) if (m is not (NemoChonkVkMutant.None or NemoChonkVkMutant.Q8ExpertQuadSwap) && !m.ToString().StartsWith("Grouped", StringComparison.Ordinal)
-                && !m.ToString().StartsWith("DenseGemm", StringComparison.Ordinal))   // F16-arm prefill paths: covered by their own test classes
+                && !m.ToString().StartsWith("DenseGemm", StringComparison.Ordinal) && !m.ToString().StartsWith("Mxfp4Dec", StringComparison.Ordinal))   // F16-arm paths: covered by their own test classes (Mxfp4Dec*: NemoChonkVulkanDecodeKernelTests)
                 d.Add(m.ToString());   // Q8: Tiny_Q8_0Experts_*; Grouped*: the grouped F16 path, NemoChonkVulkanGroupedTests (this file runs the F32 arm)
         return d;
     }
@@ -375,6 +375,7 @@ public sealed class NemoChonkVulkanTests
         var mutant = Enum.Parse<NemoChonkVkMutant>(mutantName);
         // The decay clamp only exists when ssm.decay_min is set: that mutant runs on the clamped variant (NEMOCHONK_TINY_DECAY_MIN=-0.5).
         using var f = Open(NemoChonkVkActivation.F32, path: mutant == NemoChonkVkMutant.DecayClampOff ? DecayPath : TinyPath);
+        if (mutant == NemoChonkVkMutant.SplitRouterNeighbourLogit) f.Vk.SplitRouterRows = int.MaxValue;   // the split router is opt-in (#2517): the mutant lives on that path, so both arms take it
         var a = Prefill(f.Cpu, f.Ids, f.Ids.Length);
         var clean = Compare(a, Prefill(f.Vk, f.Ids, f.Ids.Length), f.Ids.Length, f.Vocab);
         Assert.True(clean.MeanKl < Gate(NemoChonkVkActivation.F32).MeanKl, $"clean arm fails: {clean.MeanKl:E3}");

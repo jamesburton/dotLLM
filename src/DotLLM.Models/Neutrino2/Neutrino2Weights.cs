@@ -61,6 +61,7 @@ public sealed unsafe class Neutrino2Weights : IDisposable
     private readonly byte* _base;
     private readonly Dictionary<string, Neutrino2Entry> _byKey;
     private bool _disposed;
+    private readonly string _path = "";
 
     /// <summary>Container flavour.</summary>
     public Neutrino2Flavor Flavor { get; }
@@ -82,6 +83,7 @@ public sealed unsafe class Neutrino2Weights : IDisposable
         // An HF snapshot entry is a symlink (sometimes two deep). Map the final target explicitly, as ModelResolver does, and take
         // the length from the opened handle: FileInfo.Length of a link is the link's own size.
         path = FinalTarget(path);
+        _path = path;
         var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         FileLength = fs.Length;
         _mmf = MemoryMappedFile.CreateFromFile(fs, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
@@ -91,6 +93,7 @@ public sealed unsafe class Neutrino2Weights : IDisposable
             byte* p = null;
             _view.SafeMemoryMappedViewHandle.AcquirePointer(ref p);
             _base = p + _view.PointerOffset;
+            DotLLM.Models.Gguf.GgufFile.RegisterExternalMapping((nint)_base, FileLength, _path);   // direct disk-to-device loads (#2509, rule 3)
 
             var magic = new ReadOnlySpan<byte>(_base, (int)Math.Min(8, FileLength));
             List<Neutrino2Entry> entries;
@@ -290,6 +293,7 @@ public sealed unsafe class Neutrino2Weights : IDisposable
         _disposed = true;
         if (_view is not null)
         {
+            if (_base != null) DotLLM.Models.Gguf.GgufFile.UnregisterExternalMapping((nint)_base);
             if (_base != null) _view.SafeMemoryMappedViewHandle.ReleasePointer();
             _view.Dispose();
         }

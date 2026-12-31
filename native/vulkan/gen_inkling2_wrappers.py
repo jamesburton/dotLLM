@@ -29,6 +29,7 @@ BODIES = {
     "moe_gate_up_lora": ["nvfp4", "q8_0"],
     "moe_down_lora": ["nvfp4", "q8_0"],
     "route_lora": [None],
+    "dora_epi": [None],        # layer-site DoRA epilogue y *= g (#2516); the expert g expansion (inkling2_dora_expand.comp) is hand-written, F16 output in every arm
     "embed_lora": [None],      # embed_tokens LoRA delta joined before token_embd_norm (#2333)
     "head_lora_b": [None],     # LM-head LoRA stage 1, x offset for the last-row path (#2333); stage 2 (inkling2_head_lora_a.comp) is hand-written, F32 logits in every arm
 }

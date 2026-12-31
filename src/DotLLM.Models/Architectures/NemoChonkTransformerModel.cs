@@ -227,6 +227,13 @@ public sealed unsafe partial class NemoChonkTransformerModel : IModel
             throw new InvalidDataException("nemochonk tensor table does not match the model contract: " + string.Join("; ", problems.Take(8))
                                            + (problems.Count > 8 ? $"; (+{problems.Count - 8} more)" : ""));
 
+        // Say once, at load, which tensors (by name and type) will take the row-dequant fallback.
+        var weightList = new List<(string, QuantizationType)>();
+        foreach (var (name, desc) in tensors)
+            if (name.StartsWith("blk.", StringComparison.Ordinal) ? int.TryParse(name.AsSpan(4, Math.Max(0, name.IndexOf('.', 4) - 4)), out int bi) && bi < n.TotalLayers : name == "output.weight")
+                weightList.Add((name, desc.QuantizationType));
+        if (FallbackNotice(weightList) is { } notice) Console.Error.WriteLine(notice);
+
         var pool = CreatePool(threading);
         return new NemoChonkTransformerModel(config, gguf, blocks, gguf.TensorDataPointer(emb!.Value), emb.Value.QuantizationType, output, outputNorm, headRead, pool);
     }
@@ -255,13 +262,44 @@ public sealed unsafe partial class NemoChonkTransformerModel : IModel
             Gemm(w.Ptr, w.Qt, xp, yp, w.Out, w.In, n, _pool);
     }
 
+    /// <summary>
+    /// True when <see cref="Gemm(nint, QuantizationType, float*, float*, int, int, int, ComputeThreadPool?)"/> reads <paramref name="qt"/> in place with its own
+    /// kernel (every other type takes the slow, non-in-place row-dequant fallback; #2525).
+    /// </summary>
+    internal static bool ReadsInPlace(QuantizationType qt) => qt is QuantizationType.Q8_0 or QuantizationType.MXFP4 or QuantizationType.Q2_K
+        or QuantizationType.Q3_K or QuantizationType.Q4_K or QuantizationType.Q5_K or QuantizationType.Q6_K or QuantizationType.IQ4_XS
+        or QuantizationType.IQ1_S or QuantizationType.IQ1_M or QuantizationType.IQ2_XXS or QuantizationType.IQ2_XS or QuantizationType.IQ2_S
+        or QuantizationType.IQ3_XXS or QuantizationType.IQ3_S or QuantizationType.F32 or QuantizationType.F16 or QuantizationType.BF16;
+
+    /// <summary>
+    /// The one-off notice for tensors that take the row-dequant fallback: names the first tensor of each such type (and how many there are).
+    /// Null when every tensor is read in place.
+    /// </summary>
+    internal static string? FallbackNotice(IEnumerable<(string Name, QuantizationType Type)> weights)
+    {
+        var groups = weights.Where(w => !ReadsInPlace(w.Type)).GroupBy(w => w.Type).ToList();
+        if (groups.Count == 0) return null;
+        return "nemochonk: " + string.Join("; ", groups.Select(g => $"{g.Count()} tensor(s) of type {g.Key} (first: {g.First().Name})"))
+               + " have no in-place CPU kernel and run through the row-dequant fallback (correct, but slow and not in place).";
+    }
+
     /// <summary><c>c[t, i] = dot(W[i, :], b[t, :])</c>; every quantized type is read in place by its own kernel.</summary>
-    private static void Gemm(nint weights, QuantizationType qt, float* b, float* c, int m, int k, int n, ComputeThreadPool? pool)
+    internal static void Gemm(nint weights, QuantizationType qt, float* b, float* c, int m, int k, int n, ComputeThreadPool? pool)
     {
         switch (qt)
         {
             case QuantizationType.Q8_0: MatMul.GemmQ8_0((byte*)weights, b, c, m, k, n, pool, null); return;
             case QuantizationType.MXFP4: MatMul.GemmMxfp4((byte*)weights, b, c, m, k, n, pool); return;
+            case QuantizationType.Q2_K: MatMul.GemmQ2_K((byte*)weights, b, c, m, k, n, pool, null); return;
+            case QuantizationType.Q3_K: MatMul.GemmQ3_K((byte*)weights, b, c, m, k, n, pool, null); return;
+            case QuantizationType.IQ4_XS: MatMul.GemmIQ4_XS((byte*)weights, b, c, m, k, n, pool, null); return;
+            case QuantizationType.IQ1_S:
+            case QuantizationType.IQ1_M:
+            case QuantizationType.IQ2_XXS:
+            case QuantizationType.IQ2_XS:
+            case QuantizationType.IQ2_S:
+            case QuantizationType.IQ3_XXS:
+            case QuantizationType.IQ3_S: MatMul.GemmIQCodebook(qt, (byte*)weights, b, c, m, k, n, pool, null); return;
             case QuantizationType.Q4_K: MatMul.GemmQ4_K((byte*)weights, b, c, m, k, n, pool, null); return;
             case QuantizationType.Q5_K: MatMul.GemmQ5_K((byte*)weights, b, c, m, k, n, pool, null); return;
             case QuantizationType.Q6_K: MatMul.GemmQ6_K((byte*)weights, b, c, m, k, n, pool, null); return;

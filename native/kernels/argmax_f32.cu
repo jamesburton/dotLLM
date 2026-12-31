@@ -2,6 +2,8 @@
 // a 248k-float logits row).
 //
 //   out[0] = argmax(x[0..n))
+//   conf   (optional, #2239 M2): when non-null, conf[0] = 1 / sum_i exp(x[i] - max) = the softmax probability of the argmax token,
+//          summed in F32 (a second pass over the row, so the host never reads the vocabulary row to learn the draft's confidence).
 //
 // Contract — identical to System.Numerics.Tensors.TensorPrimitives.IndexOfMax, which the host
 // decoder uses on the full-logits path:
@@ -41,10 +43,13 @@ __device__ __forceinline__ bool am_better(float va, int ia, float vb, int ib)
 extern "C" __global__ void __launch_bounds__(ARGMAX_THREADS) argmax_f32(
     const float* __restrict__ x,
     const int n,
-    int* __restrict__ out)
+    int* __restrict__ out,
+    float* __restrict__ conf)
 {
     __shared__ float sv[ARGMAX_THREADS / 32];
     __shared__ int si[ARGMAX_THREADS / 32];
+    __shared__ float smax;
+    __shared__ float ssum[ARGMAX_THREADS / 32];
 
     // Sentinel: loses to every real element (-inf with an index past any real one).
     float bv = AM_NEG_INF;
@@ -76,6 +81,27 @@ extern "C" __global__ void __launch_bounds__(ARGMAX_THREADS) argmax_f32(
             const int oi = __shfl_down_sync(0xFFFFFFFF, bi, o);
             if (am_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
         }
-        if (lane == 0) out[0] = bi;
+        if (lane == 0) { out[0] = bi; smax = bv; }
+    }
+
+    if (conf == nullptr) return;          // uniform across the block: the barrier below is never reached divergently
+    __syncthreads();
+
+    // Second pass: the softmax normaliser relative to the row maximum.
+    const float mx = smax;
+    float part = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        part += expf(x[i] - mx);
+    for (int o = 16; o > 0; o >>= 1)
+        part += __shfl_down_sync(0xFFFFFFFF, part, o);
+    if (lane == 0) ssum[wid] = part;
+    __syncthreads();
+    if (wid == 0)
+    {
+        const int nw = blockDim.x >> 5;
+        float t = lane < nw ? ssum[lane] : 0.0f;
+        for (int o = 16; o > 0; o >>= 1)
+            t += __shfl_down_sync(0xFFFFFFFF, t, o);
+        if (lane == 0) conf[0] = 1.0f / t;
     }
 }

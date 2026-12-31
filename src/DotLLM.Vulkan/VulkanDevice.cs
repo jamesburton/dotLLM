@@ -369,6 +369,16 @@ public sealed class VulkanDevice : IDisposable
         }
     }
 
+    /// <summary><c>VkPhysicalDeviceLimits.maxComputeSharedMemorySize</c> in bytes (limits offset 216, so <c>tail + 220</c>).</summary>
+    internal unsafe uint MaxComputeSharedMemorySize
+    {
+        get
+        {
+            VulkanApi.vkGetPhysicalDeviceProperties(_physicalDevice, out var props);
+            return *(uint*)(props.tail + 220);
+        }
+    }
+
     /// <summary>
     /// <c>VkPhysicalDeviceLimits.maxComputeWorkGroupCount[0]</c> (spec minimum 65535): the largest X dimension of one <c>vkCmdDispatch</c> (#2239 V4).
     /// Limits offset 220 (after maxComputeSharedMemorySize at 216) → <c>tail + 224</c>. Returns 65535 when the limit reads as zero.
@@ -1920,6 +1930,13 @@ public sealed class VulkanDevice : IDisposable
         /// </summary>
         public bool IsHostVisible { get; }
 
+        /// <summary>
+        /// True when the backing memory type is <c>HOST_CACHED</c> (or wraps ordinary host pages), so host reads go through the CPU
+        /// cache. A host-visible buffer that is NOT cached is write-combined on AMD/Windows: reading it back costs ~5 ms per MB (#2517,
+        /// #2523). Anything the host reads per token must come from <see cref="VulkanDevice.AllocateHostReadback"/>.
+        /// </summary>
+        public bool IsHostCached { get; internal set; }
+
         // Heap index and the ACTUAL allocated size (VkMemoryRequirements.size, which
         // can exceed the requested Size), so disposal decrements exactly what
         // AllocateInternal added to the per-heap accounting.
@@ -1993,6 +2010,7 @@ public sealed class VulkanDevice : IDisposable
             Size = hostImport.Size;
             _hostImport = hostImport;
             IsHostVisible = true; // wraps host pages — mappable by construction
+            IsHostCached = true;  // ordinary host pages
         }
 
         /// <summary>Underlying <c>VkDeviceMemory</c> handle.</summary>
@@ -2884,7 +2902,7 @@ public sealed class VulkanDevice : IDisposable
                 typeIndex = FindMemoryType(req.memoryTypeBits, VkMemoryPropertyFlags.DeviceLocal);
             }
         }
-        else if (preferHostCached
+        else if (preferHostCached && !TestForceUncachedReadback
             && TryFindMemoryType(req.memoryTypeBits,
                 required: required | VkMemoryPropertyFlags.HostCached,
                 excluded: default,
@@ -3022,7 +3040,10 @@ public sealed class VulkanDevice : IDisposable
                 $"[vulkan-mem] alloc {req.size} B type={typeIndex} heap={heapIndex} at {TraceSite()} -> {MemorySnapshot()}");
         }
 
-        var result = new Buffer(this, buffer, memory, bytes, hostVisible, heapIndex, (long)req.size, typeIndex);
+        var result = new Buffer(this, buffer, memory, bytes, hostVisible, heapIndex, (long)req.size, typeIndex)
+        {
+            IsHostCached = hostVisible && MemoryTypeHasFlags(typeIndex, VkMemoryPropertyFlags.HostCached),
+        };
         if (TestPoisonNewBuffers)
             FillBufferSynchronous(result, 0xFFFFFFFFu);   // NaN in F16 and F32 (#1290)
         return result;
@@ -3033,12 +3054,38 @@ public sealed class VulkanDevice : IDisposable
         }
     }
 
-    private unsafe bool MemoryTypeIsHostVisible(uint typeIndex)
+    private bool MemoryTypeIsHostVisible(uint typeIndex) => MemoryTypeHasFlags(typeIndex, VkMemoryPropertyFlags.HostVisible);
+
+    private unsafe bool MemoryTypeHasFlags(uint typeIndex, VkMemoryPropertyFlags wanted)
     {
         VulkanApi.vkGetPhysicalDeviceMemoryProperties(_physicalDevice, out var mem);
         uint* types = (uint*)mem.memoryTypes; // 8-byte entries: u32 propertyFlags, u32 heapIndex
         var flags = (VkMemoryPropertyFlags)types[typeIndex * 2];
-        return (flags & VkMemoryPropertyFlags.HostVisible) != 0;
+        return (flags & wanted) == wanted;
+    }
+
+    /// <summary>
+    /// Test / A-B seam (#2523): <see cref="AllocateHostReadback"/> returns the plain (write-combined on AMD/Windows) host-visible type, as
+    /// if no <c>HOST_CACHED</c> type existed. Buffers already allocated keep their type.
+    /// </summary>
+    internal static bool TestForceUncachedReadback;
+
+    private long _downloadBytes, _downloadUncachedBytes, _downloadTicks, _downloadCount;
+
+    /// <summary>
+    /// This device's host readback counters (#2523): bytes and calls through <see cref="Download"/>, the time spent in them (stage copy, map,
+    /// copy out, unmap), and the bytes that were read from memory that is NOT <c>HOST_CACHED</c>. A decode step that reports a non-zero
+    /// <c>UncachedBytes</c> is reading write-combined memory.
+    /// </summary>
+    public (long Bytes, long UncachedBytes, long Count, double Milliseconds) DownloadStats =>
+        (Interlocked.Read(ref _downloadBytes), Interlocked.Read(ref _downloadUncachedBytes), Interlocked.Read(ref _downloadCount),
+         Interlocked.Read(ref _downloadTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+
+    /// <summary>Zeroes <see cref="DownloadStats"/>.</summary>
+    public void ResetDownloadStats()
+    {
+        Interlocked.Exchange(ref _downloadBytes, 0); Interlocked.Exchange(ref _downloadUncachedBytes, 0);
+        Interlocked.Exchange(ref _downloadTicks, 0); Interlocked.Exchange(ref _downloadCount, 0);
     }
 
     /// <summary>VkResult VK_ERROR_OUT_OF_HOST_MEMORY.</summary>
@@ -3718,20 +3765,27 @@ public sealed class VulkanDevice : IDisposable
         if (bytes > src.Size)
             throw new ArgumentException("Destination larger than source buffer.", nameof(destination));
 
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         if (!src.IsHostVisible)
         {
-            // Device-local-only source: stage device → host-visible buffer, then map the staging copy.
-            using Buffer staging = Allocate(bytes);
+            // Device-local-only source: stage device → host-visible buffer, then map the staging copy. The staging buffer is only ever
+            // read by the host, so it is HOST_CACHED: the plain host-visible type is write-combined on AMD/Windows (#2523).
+            using Buffer staging = AllocateHostReadback(bytes);
             CopyBufferRangeSynchronous(src, staging, srcOffset: 0, dstOffset: 0, size: (ulong)bytes);
             DownloadHostVisible(staging, destination, bytes);
-            return;
         }
-
-        DownloadHostVisible(src, destination, bytes);
+        else
+        {
+            DownloadHostVisible(src, destination, bytes);
+        }
+        Interlocked.Add(ref _downloadTicks, System.Diagnostics.Stopwatch.GetTimestamp() - t0);
     }
 
     private unsafe void DownloadHostVisible(Buffer src, Span<float> destination, long bytes)
     {
+        Interlocked.Add(ref _downloadBytes, bytes);
+        Interlocked.Increment(ref _downloadCount);
+        if (!src.IsHostCached) Interlocked.Add(ref _downloadUncachedBytes, bytes);
         nint mapped = MapMemoryWithRetry(src.Memory, 0, (ulong)bytes, "vkMapMemory");
         try
         {

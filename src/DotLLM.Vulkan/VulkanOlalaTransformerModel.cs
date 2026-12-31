@@ -627,7 +627,7 @@ public sealed unsafe partial class VulkanOlalaTransformerModel : IModel
             if (_logits is null || _logitsBytes < need)
             {
                 _logits?.Dispose();
-                _logits = _device.Allocate(need); _logitsBytes = need;
+                _logits = _device.AllocateHostReadback(need); _logitsBytes = need;   // #2523: host-read every token, so HOST_CACHED (the plain type is write-combined)
             }
             logits = _logits;
             long xOff = lastOnly ? (long)(Tc - 1) * _hidden : 0;
@@ -639,6 +639,9 @@ public sealed unsafe partial class VulkanOlalaTransformerModel : IModel
         if (logits is not null) _device.Download(logits, logitsDst);
         _pendingW.Clear(); _pendingR.Clear();
     }
+
+    /// <summary>Test / A-B hook (#2523): frees the logits readback buffer so the next forward allocates it again (under the current <see cref="VulkanDevice.TestForceUncachedReadback"/>).</summary>
+    internal void DropLogitsBufferForTest() { _logits?.Dispose(); _logits = null; _logitsBytes = 0; }
 
     private void RecordSsm(Layer l, int T)
     {

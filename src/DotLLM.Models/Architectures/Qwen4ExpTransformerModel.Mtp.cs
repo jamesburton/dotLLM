@@ -212,6 +212,43 @@ public sealed unsafe partial class Qwen4ExpTransformerModel : IMtpHeadAttachable
         }
     }
 
+    /// <inheritdoc/>
+    public bool SupportsMtpArgMax => _mtp is not null;
+
+    /// <inheritdoc/>
+    public int ForwardMtpArgMax(IMtpState state, int tokenId, int position)
+    {
+        using var logits = ForwardMtp(state, tokenId, position);
+        return System.Numerics.Tensors.TensorPrimitives.IndexOfMax(new ReadOnlySpan<float>((void*)logits.DataPointer, Config.VocabSize));
+    }
+
+    /// <inheritdoc/>
+    public bool SupportsMtpDraftConfidence => _mtp is not null;
+
+    /// <inheritdoc/>
+    public int ForwardMtpArgMax(IMtpState state, int tokenId, int position, out float topProb)
+    {
+        using var logits = ForwardMtp(state, tokenId, position);
+        var row = new ReadOnlySpan<float>((void*)logits.DataPointer, Config.VocabSize);
+        int top = System.Numerics.Tensors.TensorPrimitives.IndexOfMax(row);
+        topProb = SoftmaxTopProb(row, top);
+        return top;
+    }
+
+    /// <summary>Softmax probability of <paramref name="row"/>[<paramref name="top"/>]: <c>1 / sum_i exp(l_i - l_top)</c> with an F32 sum (NaN when the row holds a NaN).</summary>
+    internal static float SoftmaxTopProb(ReadOnlySpan<float> row, int top)
+    {
+        float[] tmp = ArrayPool<float>.Shared.Rent(row.Length);
+        try
+        {
+            Span<float> t = tmp.AsSpan(0, row.Length);
+            System.Numerics.Tensors.TensorPrimitives.Subtract(row, row[top], t);
+            System.Numerics.Tensors.TensorPrimitives.Exp(t, t);
+            return 1f / System.Numerics.Tensors.TensorPrimitives.Sum((ReadOnlySpan<float>)t);
+        }
+        finally { ArrayPool<float>.Shared.Return(tmp); }
+    }
+
     /// <summary>
     /// Absorbs a trunk batch into the head: for every token <c>p</c> of the batch (except position 0) the K/V cell of the pair
     /// <c>(R_{p-1}, token_p)</c>, K/V only (an absorbed cell's output is discarded, so its attention, MoE and mixer are dead compute).

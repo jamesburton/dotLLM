@@ -28,6 +28,14 @@ internal static class GgufFileResolver
         if (!string.IsNullOrWhiteSpace(variant))
             return ResolveVariant(fileArg, quant, variant, allowPull);
 
+        // Neutrino-2 (#2511): a directory, a .weights container, or the Hub id of Fermion's release resolves to its directory (no GGUF, never a download).
+        if (DotLLM.Models.Neutrino2.Neutrino2Resolver.TryResolve(fileArg, out var neutrino, out string? neutrinoError))
+        {
+            if (neutrino is not null) return neutrino.Directory;
+            AnsiConsole.MarkupLine($"[red]{Markup.Escape(neutrinoError!)}[/]");
+            return null;
+        }
+
         if (File.Exists(fileArg))
             return Path.GetFullPath(fileArg);
 

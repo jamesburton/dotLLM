@@ -7,6 +7,7 @@ using DotLLM.Core.Vision;
 using DotLLM.Cpu.Kernels;
 using DotLLM.Models.Architectures;
 using DotLLM.Models.Gguf;
+using DotLLM.Models.Neutrino2;
 using DotLLM.Vulkan.Kernels;
 using Architecture = DotLLM.Core.Configuration.Architecture;
 
@@ -145,6 +146,10 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         public required VulkanDevice.Buffer Buf;
         public required QuantizationType Qt;
         public required int In, Out;
+        /// <summary>Kernel-name stem of a weight format that has no <see cref="QuantizationType"/> (<c>q8g64</c>: the Neutrino-2 server side tensors, #2509); null = derived from <see cref="Qt"/>.</summary>
+        public string? Fmt;
+        /// <summary>Neutrino-2 nf projection (#2509): <see cref="Buf"/> is its payload and the GEMV is <c>n2_nf_gemv</c> on the r51-rotated input.</summary>
+        public N2Nf? Nf;
     }
 
     private sealed class LoopW
@@ -161,9 +166,15 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         public Mat? KConvProj, VConvProj;
         public required VulkanDevice.Buffer QClip, RelClip, RelBias, KConv, VConv, PostConv, FfnPostConv, FfnResQuery, FfnNorm, ExpBias, Router;
         public VulkanDevice.Buffer? AttnNorm, QInpNorm, KInpNorm, VInpNorm, AttnResQuery;
-        public required VulkanDevice.Buffer GateUp, Down;
+        public VulkanDevice.Buffer GateUp = null!, Down = null!;   // unset for a Neutrino-2 expert layer (N2Exp)
         public required QuantizationType GateUpQt, DownQt;
         public VulkanDevice.Buffer? GateUpScale, DownScale;
+        /// <summary>Neutrino-2 routed experts (#2509); null = the GGUF's NVFP4 / Q8_0 banks in <see cref="GateUp"/> / <see cref="Down"/>.</summary>
+        public N2Experts? N2Exp;
+        /// <summary>r51 spaces of this layer's Neutrino-2 nf projections: <c>attn_in</c> (q k v og rel) and <c>o_in</c> (o).</summary>
+        public N2Rot? RotAttn, RotO;
+        /// <summary>The router is a server q8_g64 blob (<see cref="Router"/>) rather than F32 (#2509).</summary>
+        public bool RouterQ8;
         public LoopW? Loop;
     }
 
@@ -178,7 +189,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     private readonly VulkanDevice _device;
     private readonly string _spvDir;
     private readonly string? _spvOverride;
-    private readonly GgufFile _gguf;
+    private readonly GgufFile? _gguf;   // null for Neutrino-2 built from its containers (#2511)
+    private IDisposable? _ownedContainers;
     private readonly Inkling2Config _c;
     private readonly Inkling2VulkanOptions _opt;
     private readonly Layer[] _layers;
@@ -188,6 +200,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     private readonly int _H, _vocab, _nh, _nkv, _hd, _nPhys, _chunk, _ff, _topk, _experts, _qW, _kvW, _relLen, _ringCap, _maxBlocks;
     private readonly float _eps;
     private readonly Dictionary<string, OlalaKernel> _kernels = new();
+    private readonly N2Model? _n2m;   // Neutrino-2 shared tables and vocabulary (#2509); null for the plain GGUF model
 
     /// <summary>Test seam: the keys of every kernel built so far (proves which shader variants ran).</summary>
     internal IReadOnlyCollection<string> KernelKeysForTests => _kernels.Keys;
@@ -204,6 +217,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     private VulkanDevice.Buffer _attn = null!, _attnOut = null!, _ffnInp = null!, _mn = null!, _moe = null!, _h = null!, _sel = null!, _selW = null!, _ids = null!;
     private VulkanDevice.Buffer? _logits;
     private long _logitsBytes;
+    // Neutrino-2 scratch (#2509): r51-rotated activation copies (attention inputs, o_proj input, MoE input and SITU output, LM-head input) and the EoRA B x stage.
+    private VulkanDevice.Buffer _r0 = null!, _r1 = null!, _r2 = null!, _attnRot = null!, _mnRot = null!, _hRot = null!, _bx = null!, _hdRot = null!;
     // activation format of the scratch currently in use; sets of the other formats are kept once built (F32ImageChunks switches per chunk)
     private Inkling2ActFormat _act;
     private readonly Dictionary<Inkling2ActFormat, VulkanDevice.Buffer[]> _scratchSets = new();
@@ -237,6 +252,12 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     /// <summary>Test/diagnostic hook (#2143): receives each MoE slot's expert selection <c>[T, top-k]</c> after the route kernel (null = off, zero cost; flushes when set).</summary>
     internal Action<int, int[]>? RouteTrace { get; set; }
 
+    /// <summary>
+    /// Test seam: after the router of each MoE visit, <c>(slot, T)</c> may return expert ids <c>[T * topk]</c> and routing weights <c>[T * topk]</c> that REPLACE the kernel's selection
+    /// (the CPU host's <c>ForcedRoute</c> twin). Used to pin the CPU run's routing into a Vulkan run and separate routing flips from kernel error. F32 activations only.
+    /// </summary>
+    internal Func<int, int, (int[] Sel, float[] Weights)?>? ForcedRoute { get; set; }
+
     /// <summary>How the weights reached the device (DirectStorage / zero-copy import / staged host bounce), for the PR's direct-transfer evidence.</summary>
     public string WeightLoadReport { get; private set; } = "";
 
@@ -263,10 +284,11 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     /// <summary>Positions a local slot keeps (window + chunk slack).</summary>
     public int RingPositions => _ringCap;
 
-    private VulkanInkling2TransformerModel(VulkanDevice device, string spvDir, GgufFile gguf, ModelConfig config, Inkling2VulkanOptions opt, Layer[] layers,
+    private VulkanInkling2TransformerModel(VulkanDevice device, string spvDir, GgufFile? gguf, ModelConfig config, Inkling2VulkanOptions opt, Layer[] layers,
                                            Mat embed, Mat output, VulkanDevice.Buffer tokEmbNorm, VulkanDevice.Buffer outputNorm, VulkanDevice.Buffer outputResQuery,
-                                           long weightBytes, long controllerBytes)
+                                           long weightBytes, long controllerBytes, N2Model? n2 = null)
     {
+        _n2m = n2;
         _device = device; _spvDir = spvDir; _gguf = gguf; Config = config; _opt = opt; InitSim(); _layers = layers; _embedMat = embed; _output = output;
         _tokEmbNorm = tokEmbNorm; _outputNorm = outputNorm; _outputResQuery = outputResQuery;
         _spvOverride = Environment.GetEnvironmentVariable("DOTLLM_INKLING2_SPV_OVERRIDE");
@@ -313,11 +335,12 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             case 12: return ref _gateIn; case 13: return ref _g64; case 14: return ref _gainPre; case 15: return ref _forgetPre; case 16: return ref _q; case 17: return ref _kRaw;
             case 18: return ref _vRaw; case 19: return ref _kc; case 20: return ref _vc; case 21: return ref _rel; case 22: return ref _sink; case 23: return ref _gateB;
             case 24: return ref _kDyn; case 25: return ref _vDyn; case 26: return ref _attn; case 27: return ref _attnOut; case 28: return ref _ffnInp; case 29: return ref _mn;
-            case 30: return ref _moe; case 31: return ref _h; case 32: return ref _selW;   // _sel (int ids) and _ids (token ids) are not activation-typed: shared by every set
+            case 30: return ref _moe; case 31: return ref _h; case 32: return ref _selW;
+            case 33: return ref _r0; case 34: return ref _r1; case 35: return ref _r2; case 36: return ref _attnRot; case 37: return ref _mnRot; case 38: return ref _hRot; case 39: return ref _bx; case 40: return ref _hdRot;   // _sel (int ids) and _ids (token ids) are not activation-typed: shared by every set
             default: throw new ArgumentOutOfRangeException(nameof(i));
         }
     }
-    private const int ScratchFieldCount = 33;
+    private const int ScratchFieldCount = 41;
 
     /// <summary>Makes <paramref name="f"/> the activation format of the following chunk: swaps in that format's scratch set (building it on first use) and kernel family.</summary>
     private void UseActivationFormat(Inkling2ActFormat f)
@@ -366,6 +389,11 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         _h = Scratch((long)T * _topk * _ff);
         if (_sel is null) { _sel = Own(_device.AllocateDeviceLocal(Math.Max(16, (long)T * _topk * 4))); _deviceBytes += _sel.Size; }
         _selW = Scratch((long)T * _topk);
+        if (_n2m is not null)
+        {
+            _r0 = Scratch((long)T * H); _r1 = Scratch((long)T * H); _r2 = Scratch((long)T * H); _attnRot = Scratch((long)T * _qW); _mnRot = Scratch((long)T * H);
+            _hRot = Scratch((long)T * _topk * _ff); _bx = Scratch((long)T * 32); _hdRot = Scratch((long)T * H);
+        }
         _ids ??= Own(_device.Allocate(Math.Max(16, (long)T * 4)));
     }
 
@@ -436,8 +464,29 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
 
     /// <summary>Builds the Vulkan model with explicit options.</summary>
     public static VulkanInkling2TransformerModel BuildFromGguf(VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir, Inkling2VulkanOptions opt)
+        => BuildCore(device, gguf, config, spvDir, opt, null);
+
+    /// <summary>
+    /// The shared builder. <paramref name="n2"/> non-null (#2509): the weight groups it selects are taken from the Neutrino-2 containers (read in place, never uploaded
+    /// twice: the GGUF tensors of a selected group are not touched); the rest come from the GGUF host.
+    /// </summary>
+    private static VulkanInkling2TransformerModel BuildCore(VulkanDevice device, GgufFile? gguf, ModelConfig config, string spvDir, Inkling2VulkanOptions opt, N2Source? n2)
     {
-        ArgumentNullException.ThrowIfNull(device); ArgumentNullException.ThrowIfNull(gguf); ArgumentNullException.ThrowIfNull(config); ArgumentNullException.ThrowIfNull(opt);
+        // Every device buffer made on the way (uploads, imports) is recorded here: when the build throws, the model that would own them never exists, so they are released here.
+        var made = new List<VulkanDevice.Buffer>();
+        try { return BuildCoreInner(device, gguf, config, spvDir, opt, n2, made); }
+        catch
+        {
+            foreach (var b in made) { try { b.Dispose(); } catch (Exception) { /* releasing on the failure path: keep the original exception */ } }
+            throw;
+        }
+    }
+
+    private static VulkanInkling2TransformerModel BuildCoreInner(VulkanDevice device, GgufFile? gguf, ModelConfig config, string spvDir, Inkling2VulkanOptions opt, N2Source? n2, List<VulkanDevice.Buffer> made)
+    {
+        ArgumentNullException.ThrowIfNull(device); ArgumentNullException.ThrowIfNull(config); ArgumentNullException.ThrowIfNull(opt);
+        if (gguf is null && n2?.Groups != Neutrino2Groups.All)
+            throw new ArgumentNullException(nameof(gguf), "A GGUF skeleton is required unless every weight group comes from the Neutrino-2 containers.");
         if (config.Architecture != Architecture.Inkling2 || config.Inkling2 is not { } c)
             throw new ArgumentException("VulkanInkling2TransformerModel requires an Architecture.Inkling2 configuration.", nameof(config));
         if (!device.HasSubgroupArithmetic)
@@ -454,11 +503,14 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
                                             $"{config.NumAttentionHeads} q / {config.NumKvHeads} kv heads, relative length {c.RelativeLength}, {c.ConvKernel} taps, hidden {config.HiddenSize}.");
         if (opt.MaxChunk < 1) throw new ArgumentOutOfRangeException(nameof(opt), "MaxChunk must be >= 1.");
 
-        var tensors = gguf.TensorsByName;
-        var problems = Inkling2Tensors.FindProblems(tensors, config, out var consumedScales);
-        if (problems.Count > 0)
-            throw new InvalidDataException("inkling2 tensor table does not match the model contract: " + string.Join("; ", problems.Take(8)) + (problems.Count > 8 ? $"; (+{problems.Count - 8} more)" : ""));
-        Nvfp4Support.RejectUnappliedScales(tensors, consumedScales, "The inkling2 Vulkan loader");
+        IReadOnlyDictionary<string, GgufTensorDescriptor> tensors = gguf?.TensorsByName ?? new Dictionary<string, GgufTensorDescriptor>();
+        if (gguf is not null)
+        {
+            var problems = Inkling2Tensors.FindProblems(tensors, config, out var consumedScales);
+            if (problems.Count > 0)
+                throw new InvalidDataException("inkling2 tensor table does not match the model contract: " + string.Join("; ", problems.Take(8)) + (problems.Count > 8 ? $"; (+{problems.Count - 8} more)" : ""));
+            Nvfp4Support.RejectUnappliedScales(tensors, consumedScales, "The inkling2 Vulkan loader");
+        }
 
         long bytes = 0, controllerBytes = 0;
         VulkanWeightImportPolicy.Reset();
@@ -474,8 +526,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
                 throw new NotSupportedException($"inkling2 tensor {name} is {qt} with K = {inDim}: the Vulkan forward reads Q8_0 / NVFP4 weights in place and refuses to widen anything else (CLAUDE.md precision rule 2).");
             long outDim = d.Shape.Rank > 1 ? d.Shape[1] : 1;
             if (d.Shape.Rank > 2) outDim *= d.Shape[2];   // expert banks: the rows of all experts back to back
-            var buf = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, gguf.TensorDataPointer(d), qt, (int)outDim, inDim, out long up);
-            bytes += up;
+            var buf = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, gguf!.TensorDataPointer(d), qt, (int)outDim, inDim, out long up);
+            bytes += up; made.Add(buf);
             return new Mat { Buf = buf, Qt = qt, In = inDim, Out = (int)(d.Shape.Rank > 1 ? d.Shape[1] : 1) };
         }
         // An F32 tensor (norm gain, query, clip, conv taps, router, expert scale): uploaded verbatim from the mapped file, never narrowed or widened.
@@ -484,8 +536,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             var d = tensors[name];
             if (d.QuantizationType != QuantizationType.F32) throw new InvalidDataException($"inkling2 tensor {name} is {d.QuantizationType}; the contract keeps it F32.");
             long n = 1; for (int i = 0; i < d.Shape.Rank; i++) n *= d.Shape[i];
-            var buf = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, gguf.TensorDataPointer(d), QuantizationType.F32, 1, checked((int)n), out long up);
-            bytes += up;
+            var buf = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, gguf!.TensorDataPointer(d), QuantizationType.F32, 1, checked((int)n), out long up);
+            bytes += up; made.Add(buf);
             return buf;
         }
         // A loop-controller matrix: F32 in the GGUF, BF16 on the device (user ruling 2026-11-26), converted once through a transient native buffer.
@@ -495,14 +547,14 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             if (d.QuantizationType != QuantizationType.F32) throw new InvalidDataException($"inkling2 tensor {name} is {d.QuantizationType}; the contract keeps it F32.");
             int inDim = (int)d.Shape[0], outDim = d.Shape.Rank > 1 ? (int)d.Shape[1] : 1;
             long count = (long)inDim * outDim;
-            var src = new ReadOnlySpan<float>((void*)gguf.TensorDataPointer(d), checked((int)count));
+            var src = new ReadOnlySpan<float>((void*)gguf!.TensorDataPointer(d), checked((int)count));
             long nb = count * 2;
             nint tmp = (nint)NativeMemory.AlignedAlloc((nuint)nb, 64);
             try
             {
                 var u = new Span<ushort>((void*)tmp, checked((int)count));
                 for (int i = 0; i < src.Length; i++) u[i] = Inkling2ConvState.ToBf16(src[i]);
-                var buf = device.AllocateDeviceLocal(nb);
+                var buf = device.AllocateDeviceLocal(nb); made.Add(buf);
                 staging.UploadBytes(tmp, nb, buf);
                 bytes += nb; controllerBytes += nb;
                 return new Mat { Buf = buf, Qt = QuantizationType.BF16, In = inDim, Out = outDim };
@@ -510,56 +562,120 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             finally { NativeMemory.AlignedFree((void*)tmp); }
         }
 
-        var embed = Weight(Inkling2Tensors.TokenEmbd);
-        if (embed.Qt != QuantizationType.Q8_0) throw new NotSupportedException($"inkling2 token_embd is {embed.Qt}; the Vulkan embedding gather reads Q8_0.");
-        var outputD = tensors[Inkling2Tensors.Output];
-        if (outputD.QuantizationType != QuantizationType.Q8_0) throw new NotSupportedException($"inkling2 output.weight is {outputD.QuantizationType}; the Vulkan LM head reads Q8_0.");
-        var output = Weight(Inkling2Tensors.Output);
-        output.Out = config.VocabSize;   // only the unpadded rows are computed
+        N2Model? n2m = null;
+        N2Builder? nb = null;
+        if (n2 is not null)
+        {
+            nb = new N2Builder(device, staging, n2, config, c, made);
+            n2m = nb.Model;
+        }
+        bool nVocab = nb is not null && n2!.Groups.HasFlag(Neutrino2Groups.Vocab);
+        bool nSide = nb is not null && n2!.Groups.HasFlag(Neutrino2Groups.Side);
+        bool nAttn = nb is not null && n2!.Groups.HasFlag(Neutrino2Groups.Attention);
+        bool nExp = nb is not null && n2!.Groups.HasFlag(Neutrino2Groups.Experts);
+        Mat embed, output;
+        if (nVocab)
+        {
+            nb!.BuildVocab(config.VocabSize);
+            embed = new Mat { Buf = n2m!.EmbReg!, Qt = QuantizationType.F32, In = config.HiddenSize, Out = config.VocabSize };
+            output = new Mat { Buf = n2m.HeadReg!, Qt = QuantizationType.F32, In = config.HiddenSize, Out = config.VocabSize };
+        }
+        else
+        {
+            embed = Weight(Inkling2Tensors.TokenEmbd);
+            if (embed.Qt != QuantizationType.Q8_0) throw new NotSupportedException($"inkling2 token_embd is {embed.Qt}; the Vulkan embedding gather reads Q8_0.");
+            var outputD = tensors[Inkling2Tensors.Output];
+            if (outputD.QuantizationType != QuantizationType.Q8_0) throw new NotSupportedException($"inkling2 output.weight is {outputD.QuantizationType}; the Vulkan LM head reads Q8_0.");
+            output = Weight(Inkling2Tensors.Output);
+            output.Out = config.VocabSize;   // only the unpadded rows are computed
+        }
 
         var layers = new Layer[config.NumLayers];
         for (int il = 0; il < config.NumLayers; il++)
         {
             string B(string s) => Inkling2Tensors.Block(il, s);
             bool local = c.IsLocalLayer[il];
-            var gu = Weight(B("ffn_gate_up_exps.weight")); var dn = Weight(B("ffn_down_exps.weight"));
+            string S = $"side.layers.{il}.";
+            Mat? gu = nExp ? null : Weight(B("ffn_gate_up_exps.weight")), dn = nExp ? null : Weight(B("ffn_down_exps.weight"));
             var layer = new Layer
             {
                 Local = local, Extent = local ? c.SlidingWindow : c.RelativeExtent,
-                Wq = Weight(B("attn_q.weight")), Wk = Weight(B("attn_k.weight")), Wv = Weight(B("attn_v.weight")), Wo = Weight(B("attn_output.weight")),
-                Gate = Weight(B("attn_gate.weight")), Rel = Weight(B("attn_rel.weight")), Sink = Weight(B("attn_sink_proj.weight")),
-                QClip = F32(B("attn_q_clip.weight")), RelClip = F32(B("attn_rel_clip.weight")), RelBias = F32(B("attn_rel_bias.weight")),
-                KConv = F32(B("attn_k_conv.weight")), VConv = F32(B("attn_v_conv.weight")), PostConv = F32(B("attn_post_conv.weight")),
-                FfnPostConv = F32(B("ffn_post_conv.weight")), FfnResQuery = F32(B("ffn_res_query.weight")), FfnNorm = F32(B("ffn_norm.weight")),
-                ExpBias = F32(B("exp_probs_b.bias")), Router = F32(B("ffn_gate_inp.weight")),
-                GateUp = gu.Buf, GateUpQt = gu.Qt, Down = dn.Buf, DownQt = dn.Qt,
+                Wq = nAttn ? nb!.Nf(il, "q_proj", "q", config.NumAttentionHeads * config.HeadDim, config.HiddenSize, "attn_in") : Weight(B("attn_q.weight")),
+                Wk = nAttn ? nb!.Nf(il, "k_proj", "k", config.NumKvHeads * config.HeadDim, config.HiddenSize, "attn_in") : Weight(B("attn_k.weight")),
+                Wv = nAttn ? nb!.Nf(il, "v_proj", "v", config.NumKvHeads * config.HeadDim, config.HiddenSize, "attn_in") : Weight(B("attn_v.weight")),
+                Wo = nAttn ? nb!.Nf(il, "o_proj", "o", config.HiddenSize, config.NumAttentionHeads * config.HeadDim, "o_in") : Weight(B("attn_output.weight")),
+                Gate = nAttn ? nb!.Nf(il, "o_proj.gate_proj", "og", config.NumAttentionHeads * config.HeadDim, config.HiddenSize, "attn_in") : Weight(B("attn_gate.weight")),
+                Rel = nAttn ? nb!.Nf(il, "relative_position_bias", "rel", c.RelativeLength * config.NumAttentionHeads, config.HiddenSize, "attn_in") : Weight(B("attn_rel.weight")),
+                Sink = nSide ? nb!.SideBf16(S + "self_attn.sink_proj.weight", config.HiddenSize, config.NumAttentionHeads) : Weight(B("attn_sink_proj.weight")),
+                QClip = nSide ? nb!.MacF32(S + "self_attn.q_proj.norm.scale") : F32(B("attn_q_clip.weight")),
+                RelClip = nSide ? nb!.MacF32(S + "self_attn.relative_position_bias.norm.scale") : F32(B("attn_rel_clip.weight")),
+                RelBias = nSide ? nb!.Owned(Neutrino2SideLayout.RelBiasToGguf(nb.MacF32Span(S + "self_attn.relative_position_bias.proj"), c.RelativeLength)) : F32(B("attn_rel_bias.weight")),
+                KConv = nSide ? (local ? nb!.MacF32(S + "self_attn.k_proj.sconv.conv1d.weight") : nb!.Owned(Neutrino2SideLayout.StaticConvToGguf(nb.MacF32Span(S + "self_attn.k_proj.sconv.static_weight"), c.ConvKernel))) : F32(B("attn_k_conv.weight")),
+                VConv = nSide ? (local ? nb!.MacF32(S + "self_attn.v_proj.sconv.conv1d.weight") : nb!.Owned(Neutrino2SideLayout.StaticConvToGguf(nb.MacF32Span(S + "self_attn.v_proj.sconv.static_weight"), c.ConvKernel))) : F32(B("attn_v_conv.weight")),
+                PostConv = nSide ? nb!.MacF32(S + "post_attention_convolution.conv1d.weight") : F32(B("attn_post_conv.weight")),
+                FfnPostConv = nSide ? nb!.MacF32(S + "post_mlp_convolution.conv1d.weight") : F32(B("ffn_post_conv.weight")),
+                FfnResQuery = nSide ? nb!.MacF32(S + "mlp_input.query") : F32(B("ffn_res_query.weight")),
+                FfnNorm = nSide ? nb!.MacF32(S + "post_attention_layernorm.weight") : F32(B("ffn_norm.weight")),
+                ExpBias = nSide ? nb!.MacF32("router_bias", (long)il * c.ExpertCount, c.ExpertCount) : F32(B("exp_probs_b.bias")),
+                Router = nSide ? nb!.SideQ8Blob(S + "mlp.gate.weight") : F32(B("ffn_gate_inp.weight")),
+                RouterQ8 = nSide,
+                GateUp = gu?.Buf!, GateUpQt = gu?.Qt ?? QuantizationType.Q8_0, Down = dn?.Buf!, DownQt = dn?.Qt ?? QuantizationType.Q8_0,
             };
-            if (tensors.ContainsKey(B("ffn_gate_up_exps.scale"))) layer.GateUpScale = F32(B("ffn_gate_up_exps.scale"));
-            if (tensors.ContainsKey(B("ffn_down_exps.scale"))) layer.DownScale = F32(B("ffn_down_exps.scale"));
-            if (local) layer.AttnNorm = F32(B("attn_norm.weight"));
+            if (nExp) layer.N2Exp = nb!.Experts(il);
+            if (nAttn) { layer.RotAttn = nb!.Rot($"L{il:00}", "attn_in"); layer.RotO = nb.Rot($"L{il:00}", "o_in"); }
+            if (!nExp)
+            {
+                if (tensors.ContainsKey(B("ffn_gate_up_exps.scale"))) layer.GateUpScale = F32(B("ffn_gate_up_exps.scale"));
+                if (tensors.ContainsKey(B("ffn_down_exps.scale"))) layer.DownScale = F32(B("ffn_down_exps.scale"));
+            }
+            if (local) layer.AttnNorm = nSide ? nb!.MacF32(S + "input_layernorm.weight") : F32(B("attn_norm.weight"));
             else
             {
-                layer.QInpNorm = F32(B("attn_q_inp_norm.weight")); layer.KInpNorm = F32(B("attn_k_inp_norm.weight")); layer.VInpNorm = F32(B("attn_v_inp_norm.weight"));
-                layer.KConvProj = Weight(B("attn_k_conv_proj.weight")); layer.VConvProj = Weight(B("attn_v_conv_proj.weight"));
+                layer.QInpNorm = nSide ? nb!.MacF32(S + "q_input_layernorm.weight") : F32(B("attn_q_inp_norm.weight"));
+                layer.KInpNorm = nSide ? nb!.MacF32(S + "k_input_layernorm.weight") : F32(B("attn_k_inp_norm.weight"));
+                layer.VInpNorm = nSide ? nb!.MacF32(S + "v_input_layernorm.weight") : F32(B("attn_v_inp_norm.weight"));
+                layer.KConvProj = nSide ? nb!.SideBf16(S + "self_attn.k_proj.sconv.weight_proj.weight", config.HiddenSize, c.ConvKernel * config.NumKvHeads) : Weight(B("attn_k_conv_proj.weight"));
+                layer.VConvProj = nSide ? nb!.SideBf16(S + "self_attn.v_proj.sconv.weight_proj.weight", config.HiddenSize, c.ConvKernel * config.NumKvHeads) : Weight(B("attn_v_conv_proj.weight"));
             }
-            if (il > 0) layer.AttnResQuery = F32(B("attn_res_query.weight"));
+            if (il > 0) layer.AttnResQuery = nSide ? nb!.MacF32(S + "attention_input.query") : F32(B("attn_res_query.weight"));
             if (c.LoopPasses > 1 && il >= c.LoopStart && il < c.LoopEnd)
             {
                 var down = new Mat[4]; var gain = new Mat[4]; var forget = new Mat[4];
+                string[] hf = ["q", "k", "v", "mlp"];
                 for (int k = 0; k < 4; k++)
                 {
                     string kind = Inkling2Tensors.CtrlKinds[k];
-                    down[k] = Controller(B($"loop_{kind}_ctrl_down.weight"));
-                    gain[k] = Controller(B($"loop_{kind}_ctrl_gain.weight"));
-                    forget[k] = Controller(B($"loop_{kind}_ctrl_forget.weight"));
+                    if (nSide)
+                    {
+                        string g = $"{S}{hf[k]}_message_gate.";
+                        down[k] = nb!.SideQ8Mat(g + "down_proj.weight", 2 * config.HiddenSize, c.LoopGateRank);
+                        gain[k] = nb.SideQ8Mat(g + "message_gate_proj.weight", c.LoopGateRank, config.HiddenSize);
+                        forget[k] = nb.SideQ8Mat(g + "forget_gate_proj.weight", c.LoopGateRank, config.HiddenSize);
+                    }
+                    else
+                    {
+                        down[k] = Controller(B($"loop_{kind}_ctrl_down.weight"));
+                        gain[k] = Controller(B($"loop_{kind}_ctrl_gain.weight"));
+                        forget[k] = Controller(B($"loop_{kind}_ctrl_forget.weight"));
+                    }
                 }
-                layer.Loop = new LoopW { MsgQuery = Controller(B("loop_msg_query.weight")).Buf, Down = down, Gain = gain, Forget = forget };
+                VulkanDevice.Buffer msgQuery;
+                if (nSide)
+                {
+                    msgQuery = nb!.MsgQuery((il - c.LoopStart), config.HiddenSize);
+                    controllerBytes += msgQuery.Size;
+                }
+                else msgQuery = Controller(B("loop_msg_query.weight")).Buf;
+                layer.Loop = new LoopW { MsgQuery = msgQuery, Down = down, Gain = gain, Forget = forget };
             }
             layers[il] = layer;
         }
 
-        var tokNorm = F32(Inkling2Tensors.TokenEmbdNorm); var outNorm = F32(Inkling2Tensors.OutputNorm); var outRes = F32(Inkling2Tensors.OutputResQuery);
-        var model = new VulkanInkling2TransformerModel(device, spvDir, gguf, config, opt, layers, embed, output, tokNorm, outNorm, outRes, bytes, controllerBytes);
+        var tokNorm = nSide ? nb!.MacF32("side.embed_tokens.embed_norm.weight") : F32(Inkling2Tensors.TokenEmbdNorm);
+        var outNorm = nSide ? nb!.MacF32("side.norm.weight") : F32(Inkling2Tensors.OutputNorm);
+        var outRes = nSide ? nb!.MacF32("side.final_input.query") : F32(Inkling2Tensors.OutputResQuery);
+        bytes += nb?.Bytes ?? 0;
+        var model = new VulkanInkling2TransformerModel(device, spvDir, gguf, config, opt, layers, embed, output, tokNorm, outNorm, outRes, bytes, controllerBytes, n2m);
         model.WeightLoadReport = $"direct(DirectStorage) {VulkanWeightImportPolicy.DirectTensorCount} tensors / {VulkanWeightImportPolicy.DirectBytes / 1e6:F1} MB; imported(zero-copy) {VulkanWeightImportPolicy.ImportedTensorCount} / {VulkanWeightImportPolicy.ImportedBytes / 1e6:F1} MB; " +
                                  $"staged(host bounce) {VulkanWeightImportPolicy.StagedTensorCount} / {VulkanWeightImportPolicy.StagedBytes / 1e6:F1} MB; controller BF16 narrowing copies {controllerBytes / 1e6:F1} MB (always staged); last fallback: '{VulkanWeightImportPolicy.LastFallbackReason}'";
         return model;
@@ -651,9 +767,11 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         Run(k, 1u << 0, [(uint)count, (uint)off, _simSeed + (uint)(_simCall++ * 7919), F(_simEps)], (uint)((count + 255) / 256), 1, 1, buf);
     }
 
+    private static string Wt(Mat m) => m.Fmt ?? Wt(m.Qt);
+
     private static string Wt(QuantizationType qt) => qt switch
     {
-        QuantizationType.Q8_0 => "q8_0", QuantizationType.BF16 => "bf16",
+        QuantizationType.Q8_0 => "q8_0", QuantizationType.BF16 => "bf16", QuantizationType.F16 => "f16",
         _ => throw new NotSupportedException($"inkling2 Vulkan has no dense GEMV for {qt}."),
     };
 
@@ -663,15 +781,15 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     private void Gemv(Mat w, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int T, long xOff = 0, bool f32Out = false, bool f16Out = false)
     {
         if (f16Out && (f32Out || w.Qt != QuantizationType.Q8_0 || _act == Inkling2ActFormat.F32)) throw new NotSupportedException("The F16-output GEMV exists for Q8_0 weights and BF16 / F16 activations only (the DSpark drafter's logits arm).");
-        string kn = "olala_gemv_" + Wt(w.Qt) + (f16Out ? "_f16out" : "");
+        string kn = "olala_gemv_" + Wt(w) + (f16Out ? "_f16out" : "");
         string f16k = f16Out ? "h" : "";
         bool q8Tile = T > 1 && w.Qt == QuantizationType.Q8_0;
         int nc = T == 1 ? 1 : q8Tile ? PrefillQ8Cols : 8;
         if ((xOff & 7) != 0 || (w.In & 7) != 0) throw new InvalidOperationException($"inkling2 gemv needs xOff and K to be multiples of 8 (xOff {xOff}, K {w.In}).");
         int rows = q8Tile ? PrefillQ8Rows : 1;
         var k = rows > 1
-            ? Kernel($"gemv|{nc}|{(f32Out ? 1 : 0)}|{Wt(w.Qt)}{f16k}|r{rows}", kn, 5, 4, true, (uint)nc, 0u, f32Out ? 1u : 0u, (uint)rows)
-            : Kernel($"gemv|{nc}|{(f32Out ? 1 : 0)}|{Wt(w.Qt)}{f16k}", kn, 5, 4, true, (uint)nc, 0u, f32Out ? 1u : 0u);
+            ? Kernel($"gemv|{nc}|{(f32Out ? 1 : 0)}|{Wt(w)}{f16k}|r{rows}", kn, 5, 4, true, (uint)nc, 0u, f32Out ? 1u : 0u, (uint)rows)
+            : Kernel($"gemv|{nc}|{(f32Out ? 1 : 0)}|{Wt(w)}{f16k}", kn, 5, 4, true, (uint)nc, 0u, f32Out ? 1u : 0u);
         uint M = (uint)w.Out;
         uint groups = (M + (uint)rows - 1) / (uint)rows;
         uint gx = Math.Min(groups, 32768u), gy = (groups + 32767u) / 32768u, gz = (uint)((T + nc - 1) / nc);
@@ -887,7 +1005,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     /// </summary>
     internal void ScaleEmbeddingGainForTest(float scale)
     {
-        var d = _gguf.TensorsByName[Inkling2Tensors.TokenEmbdNorm];
+        var d = _gguf!.TensorsByName[Inkling2Tensors.TokenEmbdNorm];
         var g = new float[_H];
         new ReadOnlySpan<float>((void*)_gguf.TensorDataPointer(d), _H).CopyTo(g);
         for (int i = 0; i < g.Length; i++) g[i] *= scale;
@@ -928,8 +1046,12 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
 
         if (!RecordEmbeddingWithLora(ids))   // #2333: the embed_tokens site joins the table rows inside the gather, before token_embd_norm
         {
+            if (_n2m is { HasVocab: true }) RecordN2Embed(Tc, null, null, null, null, 0, 0, 0, 0, 0);
+            else
+            {
             var embK = Kernel("emb", "inkling2_embed", 4, 3);
             Run(embK, 1u << 3, [(uint)H, (uint)_vocab, F(_eps)], (uint)Tc, 1, 1, _embedMat.Buf, _ids, _tokEmbNorm, _x0);
+            }
         }
         if (hasImageRows)
         {
@@ -1020,11 +1142,12 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             if (_logits is null || _logitsBytes < need)
             {
                 _logits?.Dispose();
-                _logits = _device.Allocate(need); _logitsBytes = need;
+                _logits = _device.AllocateHostReadback(need); _logitsBytes = need;   // #2523: host-read every token, so HOST_CACHED (the plain type is write-combined)
             }
             logits = _logits;
             long xOff = lastOnly ? (long)(Tc - 1) * H : 0;
-            Gemv(_output, _n0, logits, logitRows, xOff, f32Out: true);
+            if (_n2m is { HasVocab: true }) RecordN2Head(logits, logitRows, xOff);
+            else Gemv(_output, _n0, logits, logitRows, xOff, f32Out: true);
             RecordHeadLora(_n0, logits, logitRows, xOff);   // #2333: the lm_head site, onto the raw logits before the soft-cap
             float cap = _c.FinalLogitSoftcap;
             if (cap != 0f)
@@ -1042,6 +1165,9 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         }
         _pendingW.Clear(); _pendingR.Clear();
     }
+
+    /// <summary>Test / A-B hook (#2523): frees the logits readback buffer so the next forward allocates it again (under the current <see cref="VulkanDevice.TestForceUncachedReadback"/>).</summary>
+    internal void DropLogitsBufferForTest() { _logits?.Dispose(); _logits = null; _logitsBytes = 0; }
 
     /// <summary>
     /// One layer visit (llama.cpp <c>graph::build_layer</c>; CPU: <c>ForwardLayer</c>): <paramref name="cur"/> in, <paramref name="outBuf"/> out. The block stack and
@@ -1085,8 +1211,16 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
 
         Sim("norm", _n0, plane); Sim("norm", _n1, plane); Sim("norm", _n2, plane);
         // ── self-attention ──
-        Gemv(lw.Wq, n0, _q, T); Gemv(lw.Wk, n1, _kRaw, T); Gemv(lw.Wv, n2, _vRaw, T);
-        Gemv(lw.Rel, n0, _rel, T); Gemv(lw.Sink, n0, _sink, T); Gemv(lw.Gate, n0, _gateB, T);
+        VulkanDevice.Buffer r0 = n0, r1 = n1, r2 = n2;   // r51-rotated copies of the attention inputs (Neutrino-2 nf projections)
+        if (lw.RotAttn is { } rotA)
+        {
+            N2Rotate(rotA, n0, 0, _r0, 0, T); r0 = _r0;
+            if (ReferenceEquals(n1, n0)) r1 = r0; else { N2Rotate(rotA, n1, 0, _r1, 0, T); r1 = _r1; }
+            if (ReferenceEquals(n2, n0)) r2 = r0; else { N2Rotate(rotA, n2, 0, _r2, 0, T); r2 = _r2; }
+        }
+        void G(Mat w, VulkanDevice.Buffer x, VulkanDevice.Buffer xr, VulkanDevice.Buffer y) { if (w.Nf is not null) N2NfGemv(w, x, xr, y, T, 0); else Gemv(w, x, y, T); }
+        G(lw.Wq, n0, r0, _q); G(lw.Wk, n1, r1, _kRaw); G(lw.Wv, n2, r2, _vRaw);
+        G(lw.Rel, n0, r0, _rel); Gemv(lw.Sink, n0, _sink, T); G(lw.Gate, n0, r0, _gateB);
         if (!lw.Local) { Gemv(lw.KConvProj!, n1, _kDyn, T); Gemv(lw.VConvProj!, n2, _vDyn, T); }
         if (_lora is not null)
         {
@@ -1120,7 +1254,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         Run(attn, 1u << 7, [(uint)T, (uint)pos0, (uint)_nh, (uint)_nkv, lw.Local ? 1u : 0u, (uint)_c.SlidingWindow, ringCap, (uint)lw.Extent],
             (uint)_nkv, (uint)T, 1, _q, _rel, _sink, _gateB, ss.K!, ss.V!, lw.RelBias, _attn);
         Sim("attn", _attn, (long)T * _qW);
-        Gemv(lw.Wo, _attn, _attnOut, T);
+        if (lw.Wo.Nf is not null) { N2Rotate(lw.RotO!, _attn, 0, _attnRot, 0, T); N2NfGemv(lw.Wo, _attn, _attnRot, _attnOut, T, 0); }
+        else Gemv(lw.Wo, _attn, _attnOut, T);
         LoraDense(slotIx, ip, "o_proj", _attn, _attnOut, T, _qW, H);
         Sim("attnout", _attnOut, plane);
 
@@ -1150,13 +1285,23 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         {
             var (rDelta, _, _) = LoraDeltaScratch();
             LoraDense(slotIx, ip, Inkling2Lora.Router, _mn, rDelta, T, H, _experts, mode: 1);   // overwrite: the router-logit delta [T, E]
-            var routeL = Kernel("routelora", "inkling2_route_lora", 6, 4);
-            Run(routeL, (1u << 3) | (1u << 4), [(uint)H, (uint)_experts, (uint)_topk, F(_c.ExpertWeightsScale)], (uint)T, 1, 1, lw.Router, _mn, lw.ExpBias, _sel, _selW, rDelta);
+            var routeL = lw.RouterQ8 ? Kernel("routeloraq8", "inkling2_route_lora_q8g64", 7, 6) : Kernel("routelora", "inkling2_route_lora", 7, 6);
+            var (rgMode, rgOff, rgBuf) = DoraRouterG(slotIx, ip);
+            Run(routeL, (1u << 3) | (1u << 4), [(uint)H, (uint)_experts, (uint)_topk, F(_c.ExpertWeightsScale), rgMode, rgOff], (uint)T, 1, 1, lw.Router, _mn, lw.ExpBias, _sel, _selW, rDelta, rgBuf);
         }
         else
         {
-            var route = Kernel("route", "olala_moe_route", 5, 4);
+            var route = lw.RouterQ8 ? Kernel("routeq8", "inkling2_route_q8g64", 5, 4) : Kernel("route", "olala_moe_route", 5, 4);
             Run(route, (1u << 3) | (1u << 4), [(uint)H, (uint)_experts, (uint)_topk, F(_c.ExpertWeightsScale)], (uint)T, 1, 1, lw.Router, _mn, lw.ExpBias, _sel, _selW);
+        }
+        if (ForcedRoute is { } forceRoute && forceRoute(slotIx, T) is { } forced)
+        {
+            if (_act != Inkling2ActFormat.F32) throw new NotSupportedException("ForcedRoute is a test seam for the F32-activation arm.");
+            if (forced.Sel.Length != T * _topk || forced.Weights.Length != T * _topk) throw new ArgumentException("ForcedRoute: Sel and Weights must hold T * topk entries.");
+            Flush();
+            _device.Upload(MemoryMarshal.AsBytes(forced.Sel.AsSpan()), _sel);
+            _device.Upload(forced.Weights, _selW);
+            KernelSupport.HostToComputeBarrier(_cmd);
         }
         if (RouteTrace is { } routeTrace)
         {
@@ -1166,38 +1311,45 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             routeTrace(slotIx, MemoryMarshal.Cast<float, int>(raw.AsSpan()).ToArray());
         }
 
-        string gt = lw.GateUpQt == QuantizationType.NVFP4 ? "nvfp4" : "q8_0", dt = lw.DownQt == QuantizationType.NVFP4 ? "nvfp4" : "q8_0";
-        int P = T * _topk;
-        bool lg = LoraExpertGroup(slotIx, ip, "gate_proj", out var gSlab, out int gTab), lu = LoraExpertGroup(slotIx, ip, "up_proj", out var uSlab, out int uTab);
-        if (lg || lu)
-        {
-            // The per-(token, slot) gate / up deltas of the routed experts, [P, 2 * ff] (gate columns first): an unadapted half is zero-filled.
-            var (_, guDelta, _) = LoraDeltaScratch();
-            bool swap = LoraMut == LoraMutantVk.SwapGateUp;
-            LoraExpert(lg ? gSlab : null, gTab, _mn, guDelta, P, H, _ff, _topk, 2 * _ff, swap ? _ff : 0);
-            LoraExpert(lu ? uSlab : null, uTab, _mn, guDelta, P, H, _ff, _topk, 2 * _ff, swap ? 0 : _ff);
-            uint guMut = LoraMut == LoraMutantVk.DeltaBeforeExpertScale ? 1u : 0u;   // test-only shader placement mutant (spec constant 1; 0 = the real kernel)
-            var upL = Kernel($"moeuplora|{gt}|{(lw.GateUpScale is null ? 0 : 1)}|m{guMut}", "inkling2_moe_gate_up_lora_" + gt, 6, 5, true, lw.GateUpScale is null ? 0u : 1u, guMut);
-            Run(upL, 1u << 2, [(uint)_ff, (uint)H, (uint)_topk, F(_c.SituBeta), F(_c.SituLinearBeta)], (uint)_ff, (uint)P, 1, lw.GateUp, _mn, _h, _sel, lw.GateUpScale ?? _dummy, guDelta);
-        }
+        if (lw.N2Exp is not null) RecordN2Moe(slotIx, ip, lw, T);
         else
         {
-            var up = Kernel($"moeup|{gt}|{(lw.GateUpScale is null ? 0 : 1)}", "inkling2_moe_gate_up_" + gt, 5, 5, true, lw.GateUpScale is null ? 0u : 1u);
-            Run(up, 1u << 2, [(uint)_ff, (uint)H, (uint)_topk, F(_c.SituBeta), F(_c.SituLinearBeta)], (uint)_ff, (uint)P, 1, lw.GateUp, _mn, _h, _sel, lw.GateUpScale ?? _dummy);
-        }
-        Sim("moein", _h, (long)T * _topk * _ff);
-        if (LoraExpertGroup(slotIx, ip, "down_proj", out var dSlab, out int dTab))
-        {
-            var (_, _, dDelta) = LoraDeltaScratch();
-            LoraExpert(dSlab, dTab, _h, dDelta, P, _ff, H, 1, H, 0);   // x = the SITU output of every (token, slot) row
-            uint dnMut = LoraMut switch { LoraMutantVk.DeltaBeforeExpertScale => 1u, LoraMutantVk.DownDeltaAfterRoutingWeight => 2u, _ => 0u };
-            var downL = Kernel($"moedownlora|{dt}|{(lw.DownScale is null ? 0 : 1)}|m{dnMut}", "inkling2_moe_down_lora_" + dt, 7, 3, true, lw.DownScale is null ? 0u : 1u, dnMut);
-            Run(downL, 1u << 2, [(uint)H, (uint)_ff, (uint)_topk], (uint)H, (uint)T, 1, lw.Down, _h, _moe, _sel, _selW, lw.DownScale ?? _dummy, dDelta);
-        }
-        else
-        {
-            var down = Kernel($"moedown|{dt}|{(lw.DownScale is null ? 0 : 1)}", "inkling2_moe_down_" + dt, 6, 3, true, lw.DownScale is null ? 0u : 1u);
-            Run(down, 1u << 2, [(uint)H, (uint)_ff, (uint)_topk], (uint)H, (uint)T, 1, lw.Down, _h, _moe, _sel, _selW, lw.DownScale ?? _dummy);
+            string gt = lw.GateUpQt == QuantizationType.NVFP4 ? "nvfp4" : "q8_0", dt = lw.DownQt == QuantizationType.NVFP4 ? "nvfp4" : "q8_0";
+            int P = T * _topk;
+            bool lg = LoraExpertGroup(slotIx, ip, "gate_proj", out var gSlab, out int gTab), lu = LoraExpertGroup(slotIx, ip, "up_proj", out var uSlab, out int uTab);
+            if (lg || lu)
+            {
+                // The per-(token, slot) gate / up deltas of the routed experts, [P, 2 * ff] (gate columns first): an unadapted half is zero-filled.
+                var (_, guDelta, _) = LoraDeltaScratch();
+                bool swap = LoraMut == LoraMutantVk.SwapGateUp;
+                LoraExpert(lg ? gSlab : null, gTab, _mn, guDelta, P, H, _ff, _topk, 2 * _ff, swap ? _ff : 0);
+                LoraExpert(lu ? uSlab : null, uTab, _mn, guDelta, P, H, _ff, _topk, 2 * _ff, swap ? 0 : _ff);
+                uint guMut = LoraMut == LoraMutantVk.DeltaBeforeExpertScale ? 1u : 0u;   // test-only shader placement mutant (spec constant 1; 0 = the real kernel)
+                var guG = DoraExpertG(lg ? gSlab : null, gTab, lu ? uSlab : null, uTab, P, _ff);
+                var upL = Kernel($"moeuplora|{gt}|{(lw.GateUpScale is null ? 0 : 1)}|m{guMut}|d{(guG is null ? 0 : 1)}", "inkling2_moe_gate_up_lora_" + gt, 7, 5, true, lw.GateUpScale is null ? 0u : 1u, guMut, guG is null ? 0u : 1u);
+                Run(upL, 1u << 2, [(uint)_ff, (uint)H, (uint)_topk, F(_c.SituBeta), F(_c.SituLinearBeta)], (uint)_ff, (uint)P, 1, lw.GateUp, _mn, _h, _sel, lw.GateUpScale ?? _dummy, guDelta, guG ?? _dummy);
+            }
+            else
+            {
+                var up = Kernel($"moeup|{gt}|{(lw.GateUpScale is null ? 0 : 1)}", "inkling2_moe_gate_up_" + gt, 5, 5, true, lw.GateUpScale is null ? 0u : 1u);
+                Run(up, 1u << 2, [(uint)_ff, (uint)H, (uint)_topk, F(_c.SituBeta), F(_c.SituLinearBeta)], (uint)_ff, (uint)P, 1, lw.GateUp, _mn, _h, _sel, lw.GateUpScale ?? _dummy);
+            }
+            Sim("moein", _h, (long)T * _topk * _ff);
+            if (LoraExpertGroup(slotIx, ip, "down_proj", out var dSlab, out int dTab))
+            {
+                var (_, _, dDelta) = LoraDeltaScratch();
+                LoraExpert(dSlab, dTab, _h, dDelta, P, _ff, H, 1, H, 0);   // x = the SITU output of every (token, slot) row
+                uint dnMut = LoraMut switch { LoraMutantVk.DeltaBeforeExpertScale => 1u, LoraMutantVk.DownDeltaAfterRoutingWeight => 2u, _ => 0u };
+                var dnG = DoraExpertG(null, 0, dSlab, dTab, P, H, down: true);
+                var downL = Kernel($"moedownlora|{dt}|{(lw.DownScale is null ? 0 : 1)}|m{dnMut}|d{(dnG is null ? 0 : 1)}", "inkling2_moe_down_lora_" + dt, 8, 3, true, lw.DownScale is null ? 0u : 1u, dnMut, dnG is null ? 0u : 1u);
+                Run(downL, 1u << 2, [(uint)H, (uint)_ff, (uint)_topk], (uint)H, (uint)T, 1, lw.Down, _h, _moe, _sel, _selW, lw.DownScale ?? _dummy, dDelta, dnG ?? _dummy);
+            }
+            else
+            {
+                var down = Kernel($"moedown|{dt}|{(lw.DownScale is null ? 0 : 1)}", "inkling2_moe_down_" + dt, 6, 3, true, lw.DownScale is null ? 0u : 1u);
+                Run(down, 1u << 2, [(uint)H, (uint)_ff, (uint)_topk], (uint)H, (uint)T, 1, lw.Down, _h, _moe, _sel, _selW, lw.DownScale ?? _dummy);
+            }
+
         }
 
         Sim("moeout", _moe, plane);
@@ -1239,7 +1391,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     {
         foreach (var k in _kernels.Values) k.Dispose();
         _kernels.Clear();
-        _loraCached?.Dispose(); _loraTmp?.Dispose(); _msCache?.Dispose(); _msDora?.Dispose(); _msTmp?.Dispose(); _msTokens?.Dispose();
+        _loraCached?.Dispose(); _doraHost?.Dispose(); _loraTmp?.Dispose(); _msCache?.Dispose(); _msDora?.Dispose(); _msTmp?.Dispose(); _msTokens?.Dispose();
         DisposeDSpark();
         _submit.Dispose();
         _logits?.Dispose();
@@ -1247,7 +1399,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         _owned.Clear();
         foreach (var s in _slots) { s.K?.Dispose(); s.V?.Dispose(); }
         foreach (var l in _layers) DisposeLayer(l);
-        _embedMat.Buf.Dispose(); _output.Buf.Dispose();
+        _embedMat.Buf.Dispose(); _output.Buf.Dispose(); DisposeN2();
+        _ownedContainers?.Dispose(); _ownedContainers = null;
         _tokEmbNorm.Dispose(); _outputNorm.Dispose(); _outputResQuery.Dispose();
         GC.SuppressFinalize(this);
     }

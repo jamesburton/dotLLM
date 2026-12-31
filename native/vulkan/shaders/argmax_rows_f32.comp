@@ -3,6 +3,8 @@
 // Same answer as TensorPrimitives.IndexOfMax on the host row: the FIRST index of the maximum, and when the row holds a NaN, the first NaN
 // (IndexOfMax returns a NaN's index as soon as it sees one). One 512-thread workgroup per row; the MTP draft step and the greedy verify
 // rows read back one uint per row instead of a full vocabulary row of floats.
+// Optional confidence (#2239 M2): when pc.confOffset != 0xFFFFFFFF, ids[confOffset + row] = floatBitsToUint(1 / sum_i exp(l_i - max)), the softmax
+// probability of the argmax token over the whole row, summed in F32 (so the host never reads the vocabulary row to learn how sure the head is).
 
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
@@ -13,11 +15,13 @@ layout(push_constant) uniform PushConstants {
     uint vocab;
     uint rowStride;   // elements between rows
     uint idOffset;    // first output slot
+    uint confOffset;  // slot of the row's top-1 softmax probability (float bits); 0xFFFFFFFF = off
 } pc;
 
 shared float sv[512];
 shared uint si[512];
 shared uint sNan;
+shared float ss[512];
 
 // (v, i) beats (bv, bi): larger value; on equal values +0 ranks above -0 (IndexOfMax), otherwise the lower index. Values here are never NaN.
 bool beats(float v, uint i, float bv, uint bi) {
@@ -56,4 +60,17 @@ void main() {
         uint r = sNan != 0xFFFFFFFFu ? sNan : si[0];
         ids[pc.idOffset + row] = r == 0xFFFFFFFFu ? 0u : r;   // an all -inf row: index 0 (IndexOfMax's answer)
     }
+    if (pc.confOffset == 0xFFFFFFFFu) return;   // uniform across the workgroup: no barrier below is reached divergently
+
+    // Second pass: the softmax normaliser relative to the row maximum (sv[0], untouched since the last reduction barrier).
+    float mx = sv[0];
+    float part = 0.0;
+    for (uint i = t; i < pc.vocab; i += 512u) part += exp(logits[base + i] - mx);
+    ss[t] = part;
+    barrier();
+    for (uint s = 256u; s >= 1u; s >>= 1u) {
+        if (t < s) ss[t] += ss[t + s];
+        barrier();
+    }
+    if (t == 0u) ids[pc.confOffset + row] = floatBitsToUint(1.0 / ss[0]);
 }

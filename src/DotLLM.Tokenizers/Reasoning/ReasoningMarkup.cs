@@ -28,6 +28,14 @@ public enum ReasoningMarkup
     /// <see cref="Think"/>, with Mistral's spellings.
     /// </summary>
     MistralThink,
+
+    /// <summary>
+    /// Inkling 2 / Neutrino-2 message stream (#2526): the reply is a sequence of messages,
+    /// <c>&lt;|message_model|&gt;&lt;|content_thinking|&gt;…&lt;|end_message|&gt;</c> then
+    /// <c>&lt;|message_model|&gt;&lt;|content_text|&gt;…&lt;|end_message|&gt;</c>. <c>&lt;|end_message|&gt;</c> closes the thinking message but ends the turn
+    /// after a text message, so it is a stop token only outside thinking (<see cref="Inkling2Splitter"/>, <c>TokenStopGate</c>).
+    /// </summary>
+    Inkling2Message,
 }
 
 /// <summary>Detection and tag helpers for <see cref="ReasoningMarkup"/>.</summary>
@@ -45,12 +53,19 @@ public static class ReasoningMarkups
     /// <summary>Mistral closing reasoning token.</summary>
     public const string MistralThinkClose = "[/THINK]";
 
+    /// <summary>Inkling 2 thinking-message content token.</summary>
+    public const string Inkling2ThinkingOpen = "<|content_thinking|>";
+
+    /// <summary>Inkling 2 message terminator (closes a thinking message; ends the turn after a text message).</summary>
+    public const string Inkling2EndMessage = "<|end_message|>";
+
     /// <summary>The opening tag of a single-block markup (<see cref="ReasoningMarkup.Think"/>, <see cref="ReasoningMarkup.Gemma4Channel"/>).</summary>
     public static string OpenTag(this ReasoningMarkup markup) => markup switch
     {
         ReasoningMarkup.Gemma4Channel => Gemma4Open,
         ReasoningMarkup.Harmony => HarmonySplitter.AnalysisOpen,
         ReasoningMarkup.MistralThink => MistralThinkOpen,
+        ReasoningMarkup.Inkling2Message => Inkling2ThinkingOpen,
         _ => ReasoningFormats.OpenTag,
     };
 
@@ -60,6 +75,7 @@ public static class ReasoningMarkups
         ReasoningMarkup.Gemma4Channel => Gemma4Close,
         ReasoningMarkup.Harmony => HarmonySplitter.End,
         ReasoningMarkup.MistralThink => MistralThinkClose,
+        ReasoningMarkup.Inkling2Message => Inkling2EndMessage,
         _ => ReasoningFormats.CloseTag,
     };
 
@@ -77,6 +93,10 @@ public static class ReasoningMarkups
         if (templateSource.Contains("<|channel|>", StringComparison.Ordinal)
             && templateSource.Contains("<|message|>", StringComparison.Ordinal))
             return ReasoningMarkup.Harmony;
+        // Inkling 2 / Neutrino-2: the template renders a replayed assistant's reasoning as <|content_thinking|>…<|end_message|>.
+        if (templateSource.Contains(Inkling2ThinkingOpen, StringComparison.Ordinal)
+            && templateSource.Contains(Inkling2EndMessage, StringComparison.Ordinal))
+            return ReasoningMarkup.Inkling2Message;
         // Mistral's control-token pair; a template that ALSO spells <think> (none known) stays Think.
         if (templateSource.Contains(MistralThinkOpen, StringComparison.Ordinal) && templateSource.Contains(MistralThinkClose, StringComparison.Ordinal)
             && !templateSource.Contains(ReasoningFormats.OpenTag, StringComparison.Ordinal))

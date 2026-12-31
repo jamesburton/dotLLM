@@ -48,6 +48,19 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     internal string MoeSplitCalibrationStatus => string.Join(' ', SplitCosts().Where(c => c.Mode == MoeSplitMode.Frozen)
         .Select(c => $"{Math.Min(c.CalibratedObservations, MoeSplitCostModel.CalibrationObservations)}/{MoeSplitCostModel.CalibrationObservations}"));
 
+    private volatile bool _greedyDeterministic;
+
+    /// <inheritdoc/>
+    public void SetRequestDeterminism(bool greedyDeterministic) => _greedyDeterministic = greedyDeterministic;
+
+    /// <summary>The per-request flag the streaming rings read (test observable).</summary>
+    internal bool GreedyDeterministicRequest => _greedyDeterministic;
+
+    private void BindRequestDeterminism(CudaMoeExpertStream? stream)
+    {
+        if (stream is not null) stream.GreedyRequestSource = () => _greedyDeterministic;
+    }
+
     private IEnumerable<MoeSplitCostModel> SplitCosts()
     {
         if (_moeStreams.Count > 0) return _moeStreams.Values.Where(s => s is not null).Select(s => s!.Cost);
@@ -256,6 +269,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         if (groups.Count == 1)
         {
             leg.Stream = CudaMoeExpertStream.TryCreate(hostLayers, log);
+            BindRequestDeterminism(leg.Stream);
             _moeStreams[groups[0].Key] = leg.Stream;
             _spillMonitor.ExcludeExpectedSharedBytes(leg.Stream?.RegisteredBytes ?? 0);   // page-locked on purpose: not a spill
             return;
@@ -267,7 +281,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         // Limitation: the baseline is raised by the whole span at once, not as the pages are locked, so a real spill that happens during the
         // registration window of this one call is masked by the allowance. Acceptable: the span is registered in a single call at load.
         _spillMonitor.ExcludeExpectedSharedBytes(locked);
-        foreach (var g in groups) _moeStreams[g.Key] = CudaMoeExpertStream.TryCreate(g.ToList(), log, _moeStreamSpan);
+        foreach (var g in groups)
+        {
+            _moeStreams[g.Key] = CudaMoeExpertStream.TryCreate(g.ToList(), log, _moeStreamSpan);
+            BindRequestDeterminism(_moeStreams[g.Key]);
+        }
         log($"MoE expert streaming: {groups.Count} bank layouts among the CPU-expert layers, one streaming ring each (allocated on first prefill).");
     }
 

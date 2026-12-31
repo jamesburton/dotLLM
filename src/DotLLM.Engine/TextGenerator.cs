@@ -638,7 +638,7 @@ public sealed partial class TextGenerator
         {
             stopConditions = new List<IStopCondition>
             {
-                EndOfGenerationTokens.CreateStopCondition(_tokenizer),
+                EndOfGenerationTokens.CreateStopCondition(_tokenizer, options),
                 new MaxTokensStopCondition(maxTokens)
             };
             if (RepeatGuardStopCondition.Create(options.RepeatGuardLimit) is { } repeatGuard)
@@ -660,6 +660,7 @@ public sealed partial class TextGenerator
         // prefix-cache hit skips the cached prefix's forward, so it decodes with MTP only when the
         // snapshot kept the head state that absorbed that prefix (issue #1088).
         bool greedyPinned = IsGreedyGatePinned(pipeline.IsStochastic);   // #2479: greedy requests take a timing-free MTP decision
+        _model.SetRequestDeterminism(!pipeline.IsStochastic && DotLLM.Core.Configuration.DeterministicMode.PinsGreedyMtpGate);   // #2270: a greedy request uses the constants-only CUDA expert split; a sampled one keeps the timed one
         var mtpGate = greedyPinned ? null : GateFor(pipeline.IsStochastic, adapter)?.ForContext(promptLen);
         var resumedMtp = TakeResumedMtpState();
         // The prefix-hit condition goes first: a context-gated drafter (IContextGatedMtp) attaches inside ShouldUseMtp, and a hit without a resumed head cannot speculate anyway.
@@ -1049,6 +1050,7 @@ public sealed partial class TextGenerator
                 int[] extBuffer = hybrid is null ? [] : ArrayPool<int>.Shared.Rent(extWindow);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(Math.Max(_mtpCandidates, extWindow) + 1);
                 var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG, keepContextWhenClosed: mtpState!.KeepsContextWhilePlain) : null;
+                mtpDecoder.DraftContinuation = mtpCtl is not null ? mtpCtl : greedyPinned ? MtpFixedDraftRule.FromEnvironment() : null;   // #2239 M2: confidence-gated draft length (a no-op unless the model reports draft confidence); pinned greedy takes the clock-free rule so its text still repeats
                 MtpWarmUp.EnsureWarm(_model, kvCache, mtpState!, Math.Min(_mtpCandidates, _model.MtpMaxDraftTokens));   // block drafters: first-use pipelines before the timed rounds (#2430)
                 try
                 {
@@ -1318,7 +1320,7 @@ public sealed partial class TextGenerator
         {
             stopConditions = new List<IStopCondition>
             {
-                EndOfGenerationTokens.CreateStopCondition(_tokenizer),
+                EndOfGenerationTokens.CreateStopCondition(_tokenizer, options),
                 new MaxTokensStopCondition(maxTokens)
             };
             if (RepeatGuardStopCondition.Create(options.RepeatGuardLimit) is { } repeatGuard)
@@ -1334,6 +1336,7 @@ public sealed partial class TextGenerator
 
         // Hybrid mode: same gating as the non-streaming path, MTP on a prefix hit included (issue #1088).
         bool greedyPinned = IsGreedyGatePinned(pipeline.IsStochastic);   // #2479: greedy requests take a timing-free MTP decision
+        _model.SetRequestDeterminism(!pipeline.IsStochastic && DotLLM.Core.Configuration.DeterministicMode.PinsGreedyMtpGate);   // #2270: a greedy request uses the constants-only CUDA expert split; a sampled one keeps the timed one
         var mtpGate = greedyPinned ? null : GateFor(pipeline.IsStochastic, adapter)?.ForContext(promptLen);
         var resumedMtp = TakeResumedMtpState();
         // The prefix-hit condition goes first: a context-gated drafter (IContextGatedMtp) attaches inside ShouldUseMtp, and a hit without a resumed head cannot speculate anyway.
@@ -1659,6 +1662,7 @@ public sealed partial class TextGenerator
                 int[] extBuffer = hybrid is null ? [] : ArrayPool<int>.Shared.Rent(extWindow);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(Math.Max(_mtpCandidates, extWindow) + 1);
                 var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG, keepContextWhenClosed: mtpState!.KeepsContextWhilePlain) : null;
+                mtpDecoder.DraftContinuation = mtpCtl is not null ? mtpCtl : greedyPinned ? MtpFixedDraftRule.FromEnvironment() : null;   // #2239 M2: confidence-gated draft length (a no-op unless the model reports draft confidence); pinned greedy takes the clock-free rule so its text still repeats
                 MtpWarmUp.EnsureWarm(_model, kvCache, mtpState!, Math.Min(_mtpCandidates, _model.MtpMaxDraftTokens));   // block drafters: first-use pipelines before the timed rounds (#2430)
                 try
                 {

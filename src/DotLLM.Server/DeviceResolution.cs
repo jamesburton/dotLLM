@@ -4,6 +4,7 @@ using DotLLM.Core.Models;
 using DotLLM.Core.Moe;
 using DotLLM.Models;
 using DotLLM.Models.Gguf;
+using DotLLM.Models.Neutrino2;
 using DotLLM.Server.Models;
 
 namespace DotLLM.Server;
@@ -283,6 +284,62 @@ public static class DeviceModelLoader
     }
 
     /// <summary>
+    /// Loads a Neutrino-2 model (#2511) on exactly <paramref name="canonicalDevice"/>: <c>cpu</c> (the Inkling 2 CPU host) or <c>vulkan</c> / <c>vulkan:N</c>
+    /// (the Vulkan Inkling 2 host), both reading the two containers in place with no GGUF. CUDA is refused until #2510 lands. The returned model owns the containers.
+    /// </summary>
+    /// <param name="dist">The resolved distribution.</param>
+    /// <param name="config">The config from <see cref="Neutrino2Distribution.LoadSkeleton"/>.</param>
+    /// <param name="canonicalDevice"><c>cpu</c>, <c>vulkan</c> or <c>vulkan:N</c>.</param>
+    /// <param name="threading">CPU threading.</param>
+    /// <param name="log">Informational messages.</param>
+    /// <returns>The model and its KV-cache factory (null for the CPU model).</returns>
+    public static (IModel Model, Func<int, IKvCache>? KvCacheFactory) LoadExactNeutrino2(
+        Neutrino2Distribution dist, ModelConfig config, string canonicalDevice, ThreadingConfig threading, Action<string> log)
+    {
+        var spec = DeviceSpec.Parse(canonicalDevice);
+        if (spec.Kind == DeviceKind.Auto) throw new ArgumentException("LoadExactNeutrino2 needs a concrete device, not 'auto'.", nameof(canonicalDevice));
+        if (spec.Kind == DeviceKind.Cuda)
+            throw new NotSupportedException("Neutrino-2 has no CUDA host yet (epic #2494, issue #2510); it runs on --device cpu and --device vulkan.");
+        var mac = DotLLM.Models.Neutrino2.Neutrino2Weights.Open(dist.MacPath);
+        DotLLM.Models.Neutrino2.Neutrino2Weights? srv = null;
+        try
+        {
+            srv = DotLLM.Models.Neutrino2.Neutrino2Weights.Open(dist.ServerPath);
+            if (spec.Kind == DeviceKind.Vulkan)
+            {
+                var vkDev = VulkanDeviceFor(spec);
+                log($"Vulkan inference ({vkDev.DeviceName}), Neutrino-2 read in place from {Path.GetFileName(dist.MacPath)} + {Path.GetFileName(dist.ServerPath)} (no GGUF)");
+                var (m, kv) = DotLLM.Vulkan.VulkanModelLoader.CreateNeutrino2OnDevice(config, mac, srv, spec.VulkanIndex);
+                return (m, kv);
+            }
+            log($"CPU inference ({threading.EffectiveThreadCount} threads), Neutrino-2 read in place from {Path.GetFileName(dist.MacPath)} + {Path.GetFileName(dist.ServerPath)} (no GGUF)");
+            return (DotLLM.Models.Architectures.Inkling2TransformerModel.LoadNeutrino2(mac, srv, config, threading,
+                DotLLM.Models.Architectures.Inkling2Options.FromEnvironment()), null);
+        }
+        catch
+        {
+            srv?.Dispose(); mac.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Resolves <paramref name="requestedDevice"/> and loads a Neutrino-2 model (#2511): the same plan, <c>auto</c> fall-through and never-silently-CPU rules as
+    /// <see cref="Load"/>, over <see cref="LoadExactNeutrino2"/>.
+    /// </summary>
+    /// <param name="dist">The resolved distribution.</param>
+    /// <param name="config">The model configuration.</param>
+    /// <param name="requestedDevice">The raw <c>--device</c> value.</param>
+    /// <param name="threading">CPU threading.</param>
+    /// <param name="log">Informational messages.</param>
+    /// <param name="warn">Warnings.</param>
+    /// <returns>The load result.</returns>
+    public static DeviceLoadResult LoadNeutrino2(Neutrino2Distribution dist, ModelConfig config, string requestedDevice, ThreadingConfig threading,
+        Action<string> log, Action<string> warn)
+        => LoadWith(null, config, requestedDevice, null, threading, dist.TotalBytes, dist.Id, log, warn, Endpoints.DeviceEndpoint.Describe(),
+            (device, _) => LoadExactNeutrino2(dist, config, device, threading, log));
+
+    /// <summary>
     /// The iGPU an automatic split could place its tail on (#1851): the first integrated Vulkan device, with its device-local heap
     /// (clamped by <c>DOTLLM_VRAM_BUDGET_MB</c>) as its budget. <see cref="IgpuTier.Supported"/> is false until the dGPU + iGPU host
     /// exists (#1863), so the planner reports it and keeps the tail on the CPU. Null when there is none.
@@ -392,7 +449,7 @@ public static class DeviceModelLoader
 
     /// <summary>Same, with the device inventory and the per-device loader injected (testable without hardware).</summary>
     internal static DeviceLoadResult LoadWith(
-        GgufFile gguf, ModelConfig config, string requestedDevice, int? requestedGpuLayers,
+        GgufFile? gguf, ModelConfig config, string requestedDevice, int? requestedGpuLayers,
         ThreadingConfig threading, long modelBytes, string modelName, Action<string> log, Action<string> warn,
         DeviceListResponse devices, Func<string, int?, (IModel Model, Func<int, IKvCache>? Kv)> loadExact,
         MoeOffloadOptions? moeOffload = null, Func<ModelConfig, string?>? autoSplitBlocker = null)

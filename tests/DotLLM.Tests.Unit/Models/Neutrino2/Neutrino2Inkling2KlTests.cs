@@ -64,7 +64,7 @@ internal static class Neutrino2Oracle
     }
 
     /// <summary>KL of the second half of every chunk of a llama.cpp <c>--kl-divergence-base</c> file; logits cached per token prefix.</summary>
-    internal static KlStats ScoreKl(Inkling2TransformerModel model, int V, string path, Dictionary<string, float[]> cache,
+    internal static KlStats ScoreKl(DotLLM.Core.Models.IModel model, Action reset, int V, string path, Dictionary<string, float[]> cache,
         int maxChunks = int.MaxValue, int maxScored = int.MaxValue)
     {
         var r = Inkling2RealModelTests.LoadKlRefAt(path);
@@ -78,7 +78,7 @@ internal static class Neutrino2Oracle
             string key = string.Join(',', ids.Take(upTo));
             if (!cache.TryGetValue(key, out var got))
             {
-                model.ResetSequenceState();
+                reset();
                 got = new float[upTo * V];
                 for (int at = 0; at < upTo; at += 32)
                 {
@@ -113,7 +113,7 @@ internal static class Neutrino2Oracle
     /// tokens, so the first disagreement is also where a free-running greedy decode would diverge. Also counts the positions where
     /// the runtime's own top-1/top-2 margin is at least 1 (ties there are not evidence).
     /// </summary>
-    internal static GreedyStats ScoreGreedy(Inkling2TransformerModel model, int V, string json)
+    internal static GreedyStats ScoreGreedy(DotLLM.Core.Models.IModel model, Action reset, int V, string json)
     {
         using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(json));
         int agreeAll = 0, nAll = 0, agreeConf = 0, nConf = 0; var lines = new List<string>();
@@ -123,7 +123,7 @@ internal static class Neutrino2Oracle
             int[] gen = p.Value.GetProperty("gen_ids").EnumerateArray().Select(x => x.GetInt32()).ToArray();
             double[] margins = p.Value.TryGetProperty("margins", out var mg) ? mg.EnumerateArray().Select(x => x.GetDouble()).ToArray() : [];
             int[] seq = [.. prompt, .. gen[..^1]];
-            model.ResetSequenceState();
+            reset();
             var logits = new float[seq.Length * V];
             for (int at = 0; at < seq.Length; at += 32)
             {
@@ -174,7 +174,7 @@ public sealed class Neutrino2FermionGateTests
         var sw = Neutrino2Oracle.DiagnosticSwitchesSet();
         Skip.If(sw.Length > 0, $"gate refused: diagnostic switch(es) set ({string.Join(", ", sw)}); unset them to run the gate");
         using var m = Neutrino2Oracle.Load(Neutrino2Groups.All);
-        var k = Neutrino2Oracle.ScoreKl(m.Model, m.Vocab, path, []);
+        var k = Neutrino2Oracle.ScoreKl(m.Model, m.Model.ResetSequenceState, m.Vocab, path, []);
         _out.WriteLine(Neutrino2Oracle.Format(path, k));
         Assert.True(k.N >= 200, $"only {k.N} scored positions");
         Assert.True(k.Mean <= KlGate, $"mean KL {k.Mean:F5} > {KlGate} on {oracle}");
@@ -188,7 +188,7 @@ public sealed class Neutrino2FermionGateTests
         var sw = Neutrino2Oracle.DiagnosticSwitchesSet();
         Skip.If(sw.Length > 0, $"gate refused: diagnostic switch(es) set ({string.Join(", ", sw)}); unset them to run the gate");
         using var m = Neutrino2Oracle.Load(Neutrino2Groups.All);
-        var g = Neutrino2Oracle.ScoreGreedy(m.Model, m.Vocab, path);
+        var g = Neutrino2Oracle.ScoreGreedy(m.Model, m.Model.ResetSequenceState, m.Vocab, path);
         foreach (var l in g.Lines) _out.WriteLine(l);
         Assert.True(g.NConf >= 100, $"only {g.NConf} confident positions (margins missing?)");
         Assert.Equal(g.NConf, g.AgreeConf);
@@ -226,7 +226,7 @@ public sealed class Neutrino2Inkling2KlTests
         _out.WriteLine($"arm {groups}");
         var cache = new Dictionary<string, float[]>();
         foreach (var path in oracles)
-            _out.WriteLine(Neutrino2Oracle.Format(path, Neutrino2Oracle.ScoreKl(m.Model, m.Vocab, path, cache, maxChunks, maxScored)));
+            _out.WriteLine(Neutrino2Oracle.Format(path, Neutrino2Oracle.ScoreKl(m.Model, m.Model.ResetSequenceState, m.Vocab, path, cache, maxChunks, maxScored)));
     }
 
     /// <summary>Greedy agreement report for an arm (<c>DOTLLM_N2_GREEDY_JSON</c>; <c>DOTLLM_N2_GROUPS</c>, default All).</summary>
@@ -238,6 +238,6 @@ public sealed class Neutrino2Inkling2KlTests
         var groups = Neutrino2Oracle.ParseGroups(Environment.GetEnvironmentVariable("DOTLLM_N2_GROUPS") ?? "All");
         using var m = Neutrino2Oracle.Load(groups);
         _out.WriteLine($"arm {groups}");
-        foreach (var l in Neutrino2Oracle.ScoreGreedy(m.Model, m.Vocab, gj!).Lines) _out.WriteLine(l);
+        foreach (var l in Neutrino2Oracle.ScoreGreedy(m.Model, m.Model.ResetSequenceState, m.Vocab, gj!).Lines) _out.WriteLine(l);
     }
 }

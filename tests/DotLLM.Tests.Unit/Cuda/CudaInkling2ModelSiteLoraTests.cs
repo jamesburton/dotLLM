@@ -128,13 +128,66 @@ public sealed class CudaInkling2ModelSiteLoraTests
         Assert.True(moved > bar, $"{mutant} on {which} survived: moved the output by {moved}, below 4x the parity bound {bar}");
     }
 
-    /// <summary>DoRA at the model sites is refused by name on this host (as on the CPU host); it never runs as plain LoRA.</summary>
-    [SkippableFact]
-    public void Dora_AtAModelSite_IsRefusedByName()
+    private static Site EmbD(Inkling2CudaRig rig, float amp, float scale = 0.5f) => Emb(rig, amp, scale).WithMagnitude(rig.Vocab, rig.Config.HiddenSize, 603);
+    private static Site HeadD(Inkling2CudaRig rig, float amp, float scale = 0.5f) => Head(rig, amp, scale).WithMagnitude(rig.Vocab, rig.Config.HiddenSize, 604);
+    private static LoraAdapter DoraOf(Inkling2CudaRig rig, string which, float amp, float scale = 0.5f) => ToAdapter("i2-sites-dora", 5, 7f,
+        which switch { "embedding" => [EmbD(rig, amp, scale)], "head" => [HeadD(rig, amp, scale)], _ => [EmbD(rig, amp, scale), HeadD(rig, amp, scale)] });
+
+    /// <summary>DoRA at the model sites (#2516): g = m / ||W0 + s B A|| streamed from the GGUF table, applied after the delta (before the token norm / the soft-cap). Effect parity against the CPU, and it must differ from plain LoRA.</summary>
+    [SkippableTheory]
+    [InlineData("embedding")]
+    [InlineData("head")]
+    [InlineData("both")]
+    public void Dora_AtModelSites_MatchesTheCpuDelta_AndDiffersFromPlainLora(string which)
     {
         using var rig = Inkling2CudaRig.Build(chunk: 128);
-        using var ad = ToAdapter("d", 5, 7f, Emb(rig, 0.8f).WithMagnitude(rig.Vocab, rig.Config.HiddenSize, 603));
-        var ex = Assert.Throws<LoraNotSupportedException>(() => rig.CudaRun(Prompt, ad));
-        Assert.Contains("DoRA", ex.Message, StringComparison.Ordinal);
+        using var ad = DoraOf(rig, which, 0.8f);
+        using var plain = AdapterOf(rig, which, 0.8f);
+        var (effect, err, floor, cudaDelta) = Measure(rig, ad);
+        float notPlain = MaxAbs(Sub(rig.CudaRun(Prompt, ad), rig.CudaRun(Prompt, plain)));
+        _out.WriteLine($"DoRA {which}: floor {floor:G3}, CPU effect {effect:G4}, CUDA effect {cudaDelta:G4}, mismatch {err:G3}, bound {Bound(floor, effect):G3}, vs plain {notPlain:G4}");
+        Assert.True(effect > Observable * floor && effect > MinEffect, $"DoRA {which}: not observable (effect {effect}, floor {floor})");
+        Assert.True(err <= Bound(floor, effect), $"DoRA {which}: CUDA effect differs from the CPU's by {err} (bound {Bound(floor, effect)})");
+        Assert.True(notPlain > 3 * Bound(floor, effect), $"DoRA {which} must differ from plain LoRA (by {notPlain})");
+    }
+
+    /// <summary>A scale-0 DoRA site still rescales (m / ||W0||): g must apply on the device with no delta.</summary>
+    [SkippableTheory]
+    [InlineData("embedding")]
+    [InlineData("head")]
+    public void Dora_AtScaleZero_StillAppliesG(string which)
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 128);
+        using var ad = DoraOf(rig, which, 0.8f, scale: 0f);
+        var (effect, err, floor, _) = Measure(rig, ad);
+        _out.WriteLine($"DoRA scale 0 {which}: floor {floor:G3}, CPU effect {effect:G4}, mismatch {err:G3}");
+        Assert.True(effect > Observable * floor && effect > MinEffect, $"scale-0 DoRA {which} must move the logits through g alone (effect {effect})");
+        Assert.True(err <= Bound(floor, effect), $"scale-0 DoRA {which} mismatch {err}");
+    }
+
+    /// <summary>The DoRA mutants (g dropped, read one feature late, read in reverse order) must each move the adapted logits past 4x the parity bound.</summary>
+    [SkippableTheory]
+    [InlineData(nameof(CudaModelSiteLora.Mutant.DropDoraScale), "embedding")]
+    [InlineData(nameof(CudaModelSiteLora.Mutant.DoraShiftedG), "embedding")]
+    [InlineData(nameof(CudaModelSiteLora.Mutant.DoraReversedG), "embedding")]
+    [InlineData(nameof(CudaModelSiteLora.Mutant.DropDoraScale), "head")]
+    [InlineData(nameof(CudaModelSiteLora.Mutant.DoraShiftedG), "head")]
+    [InlineData(nameof(CudaModelSiteLora.Mutant.DoraReversedG), "head")]
+    public void Dora_Mutant_MovesTheOutput(string mutantName, string which)
+    {
+        using var rig = Inkling2CudaRig.Build(chunk: 128);
+        using var ad = DoraOf(rig, which, 0.8f);
+        float floor = Floor(rig);
+        float[] good = rig.CudaRun(Prompt, ad);
+        float effect = MaxAbs(Sub(good, rig.CudaRun(Prompt)));
+        var site = rig.Cuda.ModelSiteLoraForTest;
+        Assert.NotNull(site);
+        site!.Mutation = Enum.Parse<CudaModelSiteLora.Mutant>(mutantName);
+        float[] bad;
+        try { bad = rig.CudaRun(Prompt, ad); }
+        finally { site.Mutation = CudaModelSiteLora.Mutant.None; }
+        float moved = MaxAbs(Sub(bad, good)), bar = 4 * Bound(floor, effect);
+        _out.WriteLine($"{mutantName} on {which}: moves the logits by {moved:G4} (effect {effect:G4}, bar {bar:G3})");
+        Assert.True(moved > bar, $"{mutantName} on {which} survived: moved the output by {moved}, below {bar}");
     }
 }

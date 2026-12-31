@@ -14,6 +14,7 @@ using DotLLM.Models.Architectures;
 using DotLLM.Models.Gguf;
 using DotLLM.Tokenizers;
 using DotLLM.Tokenizers.ChatTemplates;
+using DotLLM.Tokenizers.Reasoning;
 using DotLLM.Tokenizers.ToolCallParsers;
 using Spectre.Console;
 using Spectre.Console.Cli;
@@ -470,6 +471,18 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
             }
         }
 
+        // Neutrino-2 (#2511): a directory of two .weights containers + companions; no GGUF. CPU and Vulkan, read in place.
+        DotLLM.Models.Neutrino2.Neutrino2Distribution? neutrino2 = null;
+        if (hfDir is null && DotLLM.Models.Neutrino2.Neutrino2Resolver.TryResolve(resolvedPath, out neutrino2, out string? neutrino2Error))
+        {
+            if (neutrino2 is null) { DeviceCli.PrintError(neutrino2Error!, json: false); return 1; }
+            if (settings.MtpHead is not null || settings.DFlash is not null || settings.DSpark is not null)
+            {
+                DeviceCli.PrintError("--mtp-head, --dflash and --dspark take a GGUF model; Neutrino-2 loads from its .weights containers (use --lora for adapters).", json: false);
+                return 1;
+            }
+        }
+
         GgufFile? gguf = null;
         IDisposable? safetensorsSource = null;
         ModelConfig? config = null;
@@ -484,6 +497,18 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
             .Spinner(Spinner.Known.Dots)
             .Start("Loading model...", ctx =>
             {
+                if (neutrino2 is not null)
+                {
+                    ctx.Status("Reading Neutrino-2 config and tokenizer...");
+                    (config, tokenizer) = neutrino2.LoadSkeleton();
+                    ctx.Status($"Loading Neutrino-2 on {settings.Device}...");
+                    DotLLM.Server.DeviceLoadResult n2Loaded;
+                    (n2Loaded, deviceOutcome) = DeviceCli.LoadNeutrino2(neutrino2, config, settings.Device,
+                        new ThreadingConfig(settings.Threads, settings.DecodeThreads, settings.NumaPin, settings.PCoreOnly));
+                    model = n2Loaded.Model;
+                    vulkanKv = n2Loaded.IsVulkan ? n2Loaded.KvCacheFactory : null;
+                    return;
+                }
                 if (hfDir is not null)
                 {
                     // Explicit GPU -> error before loading anything; auto -> CPU with a warning (#790).
@@ -615,7 +640,9 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         // GGUF checkpoints carry an embedded Jinja chat template; the HF
         // safetensors path doesn't surface one here, so it falls back to the
         // plain completion-style transcript.
-        var jinjaTemplate = gguf is not null
+        var jinjaTemplate = neutrino2 is not null
+            ? GgufChatTemplateFactory.TryCreate(config!, tokenizer!.DecodeToken(tokenizer.BosTokenId), tokenizer.DecodeToken(tokenizer.EosTokenId), tokenizer)
+            : gguf is not null
             ? GgufChatTemplateFactory.TryCreate(gguf.Metadata, tokenizer!, config!.Architecture)
             : null;
         IChatTemplate chatTemplate = jinjaTemplate ?? GgufChatTemplateFactory.CreatePlainFallback(tokenizer!);
@@ -629,12 +656,14 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         // Parse tool definitions. Tool calling relies on the GGUF-embedded chat
         // template, so it is unavailable on the HF safetensors path.
         ToolDefinition[]? tools = ParseToolDefinitions(settings.Tools);
-        if (tools is { Length: > 0 } && gguf is null)
+        if (tools is { Length: > 0 } && gguf is null && neutrino2 is null)
         {
             AnsiConsole.MarkupLine("[yellow]WARNING: --tools is not supported for HuggingFace safetensors models; ignoring.[/]");
             tools = null;
         }
-        IToolCallParser? toolCallParser = tools is { Length: > 0 } && gguf is not null
+        IToolCallParser? toolCallParser = tools is { Length: > 0 } && neutrino2 is not null
+            ? GgufChatTemplateFactory.CreateToolCallParser(config!)
+            : tools is { Length: > 0 } && gguf is not null
             ? GgufChatTemplateFactory.CreateToolCallParser(gguf.Metadata, config!.Architecture)
             : null;
         ToolChoice toolChoice = ParseToolChoice(settings.ToolChoiceStr, tools);
@@ -1067,6 +1096,19 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         bool verbose)
         => GenerateAndHandleToolCallsInner(generator, chatTemplate, options, history, tools, toolCallParser, toolChoice, verbose, 0);
 
+    /// <summary>Writes the reasoning part of a split chunk dimmed, on its own lines, before the answer.</summary>
+    private static void WriteReasoningChunk(ReasoningChunk chunk, ref bool started)
+    {
+        if (chunk.Reasoning.Length == 0)
+            return;
+        if (!started)
+        {
+            AnsiConsole.Markup("[dim]thinking: [/]");
+            started = true;
+        }
+        AnsiConsole.Markup($"[dim]{Markup.Escape(chunk.Reasoning)}[/]");
+    }
+
     private static async Task GenerateAndHandleToolCallsInner(
         TextGenerator generator,
         IChatTemplate chatTemplate,
@@ -1085,6 +1127,15 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         };
         string prompt = chatTemplate.Apply(history, templateOptions);
 
+        // Inkling 2 / Neutrino-2 (#2526): thinking and answer arrive as separate messages; <|end_message|> ends the turn only after the answer.
+        // The thinking is shown dimmed and kept out of the answer text (and so out of the history).
+        IReasoningSplitter? splitter = null;
+        if (chatTemplate is JinjaChatTemplate { ReasoningMarkup: ReasoningMarkup.Inkling2Message })
+        {
+            splitter = new Inkling2Splitter();
+            options = options with { TokenStopGate = new TokenStopGate(ReasoningMarkups.Inkling2EndMessage, ReasoningMarkups.Inkling2ThinkingOpen) };
+        }
+
         if (verbose)
             AnsiConsole.MarkupLine($"[dim grey][[verbose]] prompt ({prompt.Length} chars):\n{Markup.Escape(prompt)}[/]");
 
@@ -1102,16 +1153,31 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         InferenceTimings timings = default;
         int promptTokenCount = 0;
 
+        bool reasoningStarted = false, answerStarted = false;
         await foreach (var token in generator.GenerateStreamingTokensAsync(prompt, options))
         {
             if (tokenCount == 0 && token.Text.Length > 0)
                 firstTokenTicks = sw.ElapsedTicks;
 
-            bool suppress = accumulator?.Append(token.Text) ?? false;
-            if (!suppress)
-                Console.Write(token.Text);
+            string shown = token.Text;
+            if (splitter is not null)
+            {
+                var chunk = splitter.Feed(token.Text);
+                WriteReasoningChunk(chunk, ref reasoningStarted);
+                shown = chunk.Content;
+            }
 
-            sb.Append(token.Text);
+            if (reasoningStarted && !answerStarted && shown.Length > 0)
+            {
+                Console.WriteLine();
+                answerStarted = true;
+            }
+
+            bool suppress = accumulator?.Append(shown) ?? false;
+            if (!suppress)
+                Console.Write(shown);
+
+            sb.Append(shown);
             if (token.FinishReason is null || token.Text.Length > 0)
                 tokenCount++;
             if (token.FinishReason.HasValue)
@@ -1120,6 +1186,16 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
                 timings = token.Timings ?? default;
                 promptTokenCount = timings.PrefillTokenCount;
             }
+        }
+
+        if (splitter is not null)
+        {
+            var tail = splitter.Finish();
+            WriteReasoningChunk(tail, ref reasoningStarted);
+            if (reasoningStarted && !answerStarted && tail.Content.Length > 0)
+                Console.WriteLine();
+            Console.Write(tail.Content);
+            sb.Append(tail.Content);
         }
 
         sw.Stop();

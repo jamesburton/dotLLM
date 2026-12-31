@@ -348,7 +348,7 @@ public sealed class GenerationSession : IAsyncDisposable
         try
         {
             EnsureLogitsValid();
-            var conditions = new List<IStopCondition> { EndOfGenerationTokens.CreateStopCondition(_tokenizer), stopCondition };
+            var conditions = new List<IStopCondition> { EndOfGenerationTokens.CreateStopCondition(_tokenizer, _options), stopCondition };
             // options.StopSequences (with ReasoningStopGate) apply per segment, as TextGenerator applies them per request (#1931 review I-4).
             conditions.AddRange(StopStringCondition.CreateAll(_options));
                // #1291 semantics, state carried across segments
