@@ -245,10 +245,82 @@ public sealed class NemoChonkVulkanRealModelTests
         finally { l.Model.RouteBeforeMixer = true; }
     }
 
+    private static void SplitArm(VulkanNemoChonkTransformerModel m, char a, int rows = 8)
+    {
+        m.RouteBeforeMixer = true;
+        m.SplitRouterRows = a == 'O' ? 0 : rows;
+        m.SplitRouterLogits = a switch { 'H' => NemoChonkSplitLogits.Activation, 'G' => NemoChonkSplitLogits.F32Gemv, _ => NemoChonkSplitLogits.F32 };
+    }
+    private static string SplitArmName(char a) => a switch { 'O' => "split off        ", 'H' => "split, F16 logits", 'G' => "split, F32 (GEMV)", _ => "split, F32 logits" };
+
     /// <summary>
-    /// Same-session decode A/B of the #2517 router levers on ONE loaded model (report only, <c>DOTLLM_NEMOCHONK_ROUTER_AB=1</c>; hold the GPU lock): late router (the pre-#2517-lever
-    /// order), early router (router before the mixer), early + split router (F16 logits between two dispatches). Arms alternate L E S S E L per round so drift lands on all three.
-    /// <c>DOTLLM_NEMOCHONK_ROUTER_AB_DEPTHS</c> (default "0") lists the context depths; greedy ids and logit hashes are compared across arms at every depth.
+    /// Split router with F32 logits on the real model (#2517): 32 greedy decode steps at depth 16 give the same ids and the same bits in every logit (FNV-1a over all
+    /// rows) as the one-dispatch router, and the split was actually taken. Proof the test can fail, on the same data: the F16-logit split must give another hash (if it
+    /// did not, 32 steps of this model could not see the logit storage at all).
+    /// </summary>
+    [SkippableFact]
+    public void SplitRouterF32_GreedyIdsAndLogitBits_AreIdenticalToTheOneDispatchRouter()
+    {
+        using var l = Load();
+        var m = l.Model;
+        Skip.IfNot(l.Device.SubgroupSize == 64, $"the F32 split-router scan kernel is only taken on wave64 devices (subgroup size {l.Device.SubgroupSize})");
+        int rows0 = m.SplitRouterRows; var logits0 = m.SplitRouterLogits;
+        try
+        {
+            SplitArm(m, 'O');
+            var one = DecodeRun(m, 16, 32);
+            SplitArm(m, 'F');
+            long d0 = m.SplitRouterDispatches;
+            var f32 = DecodeRun(m, 16, 32);
+            long taken = m.SplitRouterDispatches - d0;
+            SplitArm(m, 'H');
+            var f16 = DecodeRun(m, 16, 32);
+            SplitArm(m, 'G');
+            var gemv = DecodeRun(m, 16, 32);
+            _output.WriteLine($"one-dispatch hash {one.Hash:X16}, split F32 {f32.Hash:X16} ({taken} split routers), split F16 {f16.Hash:X16}, split F32-GEMV {gemv.Hash:X16}; ids {string.Join(",", f32.Ids)}");
+            Assert.True(taken > 0, "the split router was never recorded");
+            Assert.Equal(one.Ids, f32.Ids);
+            Assert.Equal(one.Hash, f32.Hash);
+            Assert.NotEqual(one.Hash, f16.Hash);
+        }
+        finally { m.SplitRouterRows = rows0; m.SplitRouterLogits = logits0; }
+    }
+
+    /// <summary>
+    /// KL against the llama.cpp CPU oracle for the three router forms on ONE loaded model (report only, <c>DOTLLM_NEMOCHONK_ROUTER_AB=kl</c>; hold the GPU lock): split off,
+    /// split with F16 logits, split with F32 logits, each over every chunk (the oracle scores prefill rows), plus the F32-GEMV form and a repeat of split off. The means are printed round-trip, so an
+    /// identical double is evidence of identical logits and not of a rounded figure.
+    /// </summary>
+    [SkippableFact]
+    public void Kl_SplitRouterArms()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_ROUTER_AB") == "kl", "set DOTLLM_NEMOCHONK_ROUTER_AB=kl (report-only)");
+        using var l = Load();
+        var m = l.Model;
+        int rows0 = m.SplitRouterRows; var logits0 = m.SplitRouterLogits;
+        try
+        {
+            foreach (string name in new[] { "wiki-c512.kld", "wiki-c4096.kld" })
+            {
+                var r = Inkling2RealModelTests.LoadKlRefAt(Path.Combine(NemoChonkCpuHostGreedyOracle.OracleDir, name));
+                foreach (char a in (Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_ROUTER_AB_ARMS") ?? "OHFGO"))
+                {
+                    SplitArm(m, a, int.MaxValue);
+                    long d0 = m.SplitRouterDispatches;
+                    var sw = Stopwatch.StartNew();
+                    var (mean, max, top1) = NemoChonkTinyOracleTests.Score(m, r, 512);
+                    _output.WriteLine($"{name} {SplitArmName(a)}: mean KL {mean:R}, max {max:R}, top-1 {top1:P3} ({m.SplitRouterDispatches - d0} split routers, {sw.Elapsed.TotalSeconds:F0} s)");
+                }
+            }
+        }
+        finally { m.SplitRouterRows = rows0; m.SplitRouterLogits = logits0; }
+    }
+
+    /// <summary>
+    /// Same-session decode A/B of the #2517 split router on ONE loaded model (report only, <c>DOTLLM_NEMOCHONK_ROUTER_AB=1</c>; hold the GPU lock): split off (the
+    /// one-dispatch router), split with F16 logits, split with F32 logits. Arms alternate O H F F H O per round so drift lands on all three, with
+    /// <c>DOTLLM_NEMOCHONK_ROUTER_AB_IDLE_S</c> (default 30) seconds idle before every round. <c>DOTLLM_NEMOCHONK_ROUTER_AB_DEPTHS</c> (default "0") lists the context
+    /// depths; greedy ids and logit hashes are compared across arms at every depth.
     /// </summary>
     [SkippableFact]
     public void Bench_RouterLevers()
@@ -258,30 +330,41 @@ public sealed class NemoChonkVulkanRealModelTests
         var m = l.Model;
         int[] depths = (Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_ROUTER_AB_DEPTHS") ?? "0").Split(',').Select(int.Parse).ToArray();
         int rounds = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_ROUTER_AB_ROUNDS"), out int rr) ? rr : 3;
-        void Arm(char a) { m.RouteBeforeMixer = a != 'L'; m.SplitRouterRows = a == 'S' ? 8 : 0; }
+        int idle = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_ROUTER_AB_IDLE_S"), out int ii) ? ii : 30;
+        int rows0 = m.SplitRouterRows; var logits0 = m.SplitRouterLogits;
         try
         {
             foreach (int depth in depths)
             {
-                foreach (char a in "LES") { Arm(a); DecodeRun(m, depth, 32); }   // warm-up of every arm
-                var runs = new Dictionary<char, List<(int[] Ids, ulong Hash, double TokS)>> { ['L'] = [], ['E'] = [], ['S'] = [] };
+                foreach (char a in "OHF") { SplitArm(m, a); DecodeRun(m, depth, 32); }   // warm-up of every arm
+                SplitArm(m, 'G');
+                var gemv = DecodeRun(m, depth, 128);
+                var runs = new Dictionary<char, List<(int[] Ids, ulong Hash, double TokS)>> { ['O'] = [], ['H'] = [], ['F'] = [] };
                 for (int r = 0; r < rounds; r++)
-                    foreach (char a in "LESSEL") { Arm(a); runs[a].Add(DecodeRun(m, depth, 128)); }
-                foreach (char a in "LES")
-                    _output.WriteLine($"depth {depth} {(a == 'L' ? "late router      " : a == 'E' ? "early router     " : "early + split F16")}: tg128 {runs[a].Min(x => x.TokS):F2}-{runs[a].Max(x => x.TokS):F2} tok/s " +
+                {
+                    Thread.Sleep(idle * 1000);
+                    foreach (char a in "OHFFHO") { SplitArm(m, a); runs[a].Add(DecodeRun(m, depth, 128)); }
+                    _output.WriteLine($"depth {depth} round {r}: " + string.Join("  ", "OHF".Select(a => $"{SplitArmName(a).Trim()} {runs[a][^2].TokS:F2} / {runs[a][^1].TokS:F2}")));
+                }
+                foreach (char a in "OHF")
+                    _output.WriteLine($"depth {depth} {SplitArmName(a)}: tg128 {runs[a].Min(x => x.TokS):F2}-{runs[a].Max(x => x.TokS):F2} tok/s " +
                                       $"(median {runs[a].Select(x => x.TokS).OrderBy(x => x).ElementAt(runs[a].Count / 2):F2}); runs {string.Join(" / ", runs[a].Select(x => x.TokS.ToString("F2")))}; hash {runs[a][0].Hash:X16}");
-                bool le = runs['L'].Concat(runs['E']).All(x => x.Hash == runs['L'][0].Hash);
-                int common = 0; while (common < 128 && runs['S'][0].Ids[common] == runs['E'][0].Ids[common]) common++;
-                _output.WriteLine($"depth {depth}: late vs early logits bit-identical over 128 steps in every run: {le}; split vs early greedy ids identical for {common}/128 steps, logits bit-identical: {runs['S'][0].Hash == runs['E'][0].Hash}");
-                Assert.True(le, "router-before-mixer changed a logit bit");
+                int Common(int[] x, int[] y) { int c = 0; while (c < x.Length && x[c] == y[c]) c++; return c; }
+                bool stable = "OHF".All(a => runs[a].All(x => x.Hash == runs[a][0].Hash));
+                _output.WriteLine($"depth {depth}: every arm's hash is the same in all of its runs: {stable}. vs split off over 128 steps: " +
+                                  $"F32 ids {Common(runs['F'][0].Ids, runs['O'][0].Ids)}/128, logits bit-identical {runs['F'][0].Hash == runs['O'][0].Hash}; " +
+                                  $"F16 ids {Common(runs['H'][0].Ids, runs['O'][0].Ids)}/128, bit-identical {runs['H'][0].Hash == runs['O'][0].Hash}; " +
+                                  $"F32-GEMV ids {Common(gemv.Ids, runs['O'][0].Ids)}/128, bit-identical {gemv.Hash == runs['O'][0].Hash}");
             }
         }
-        finally { m.RouteBeforeMixer = true; m.SplitRouterRows = 0; }
+        finally { m.RouteBeforeMixer = true; m.SplitRouterRows = rows0; m.SplitRouterLogits = logits0; }
     }
+
     /// <summary>
-    /// The same three arms as <see cref="Bench_RouterLevers"/>, alternated every 8 decode tokens inside ONE decode (L E S S E L ...), so a drifting box (power-limit throttling,
-    /// foreign CPU load) lands on all arms within a quarter of a second. The switches are per-forward recording choices over the same state, so any arm can continue any other's
-    /// sequence. Reports ms/token per arm for the first <c>fast</c> tokens and for the rest. Report only: <c>DOTLLM_NEMOCHONK_ROUTER_AB=interleaved</c>.
+    /// The same three arms as <see cref="Bench_RouterLevers"/>, alternated every 8 decode tokens inside ONE decode (O H F F H O ...), so a drifting box (power-limit
+    /// throttling, foreign CPU load) lands on all arms within a quarter of a second. The switches are per-forward recording choices over the same state, so any arm can
+    /// continue any other's sequence. Reports ms/token per arm for the first <c>fast</c> tokens and for the rest. Report only: <c>DOTLLM_NEMOCHONK_ROUTER_AB=interleaved</c>;
+    /// <c>DOTLLM_NEMOCHONK_ROUTER_AB_DEPTHS</c> sets the prompt depth (first value).
     /// </summary>
     [SkippableFact]
     public void Bench_RouterLevers_Interleaved()
@@ -291,11 +374,12 @@ public sealed class NemoChonkVulkanRealModelTests
         var m = l.Model;
         int V = m.Config.VocabSize;
         int total = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_ROUTER_AB_TOKENS"), out int tt) ? tt : 1536, fast = 384, block = 8;
-        const string order = "LESSEL";
-        void Arm(char a) { m.RouteBeforeMixer = a != 'L'; m.SplitRouterRows = a == 'S' ? 8 : 0; }
+        int depth = int.TryParse((Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_ROUTER_AB_DEPTHS") ?? "0").Split(',')[0], out int dd) ? dd : 0;
+        const string order = "OHFFHO";
+        int rows0 = m.SplitRouterRows; var logits0 = m.SplitRouterLogits;
         try
         {
-            int[] prompt = Enumerable.Range(0, 16).Select(i => i == 0 ? 1 : 100 + (i * 37) % 5000).ToArray();
+            int[] prompt = Enumerable.Range(0, Math.Max(16, depth)).Select(i => i == 0 ? 1 : 100 + (i * 37) % 5000).ToArray();
             m.ResetSequenceState();
             int next;
             unsafe
@@ -304,11 +388,11 @@ public sealed class NemoChonkVulkanRealModelTests
                 next = NemoChonkVulkanTests.Argmax(new ReadOnlySpan<float>((void*)p.DataPointer, V));
             }
             var ms = new Dictionary<(char, bool), List<double>> ();
-            foreach (char a in "LES") { ms[(a, true)] = []; ms[(a, false)] = []; }
+            foreach (char a in "OHF") { ms[(a, true)] = []; ms[(a, false)] = []; }
             for (int j = 0; j < total; j++)
             {
                 char a = order[(j / block) % order.Length];
-                Arm(a);
+                SplitArm(m, a);
                 long t0 = Stopwatch.GetTimestamp();
                 using var r = m.Forward([next], [prompt.Length + j], -1, null, lastTokenLogitsOnly: true);
                 double dt = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
@@ -317,12 +401,13 @@ public sealed class NemoChonkVulkanRealModelTests
             }
             foreach (bool f in new[] { true, false })
             {
+                if (ms[('O', f)].Count == 0) continue;
                 double Mean(char a) => ms[(a, f)].Average();
                 double Med(char a) => ms[(a, f)].OrderBy(x => x).ElementAt(ms[(a, f)].Count / 2);
-                _output.WriteLine($"{(f ? $"first {fast} tokens" : $"tokens {fast}..{total}")}: late {Mean('L'):F2} ms/token (median {Med('L'):F2}, n {ms[('L', f)].Count}), early {Mean('E'):F2} ({Med('E'):F2}), early + split F16 {Mean('S'):F2} ({Med('S'):F2}); " +
-                                  $"early / late speed {Mean('L') / Mean('E'):F3}x (median {Med('L') / Med('E'):F3}x), split / early {Mean('E') / Mean('S'):F3}x (median {Med('E') / Med('S'):F3}x); late {1000 / Mean('L'):F1} tok/s");
+                _output.WriteLine($"depth {prompt.Length}, {(f ? $"first {fast} tokens" : $"tokens {fast}..{total}")}: split off {Mean('O'):F2} ms/token (median {Med('O'):F2}, n {ms[('O', f)].Count}), split F16 {Mean('H'):F2} ({Med('H'):F2}), split F32 {Mean('F'):F2} ({Med('F'):F2}); " +
+                                  $"F16 / off speed {Mean('O') / Mean('H'):F3}x (median {Med('O') / Med('H'):F3}x), F32 / off {Mean('O') / Mean('F'):F3}x (median {Med('O') / Med('F'):F3}x), F32 / F16 {Mean('H') / Mean('F'):F3}x (median {Med('H') / Med('F'):F3}x); off {1000 / Med('O'):F1} tok/s at the median");
             }
         }
-        finally { m.RouteBeforeMixer = true; m.SplitRouterRows = 0; }
+        finally { m.RouteBeforeMixer = true; m.SplitRouterRows = rows0; m.SplitRouterLogits = logits0; }
     }
 }
