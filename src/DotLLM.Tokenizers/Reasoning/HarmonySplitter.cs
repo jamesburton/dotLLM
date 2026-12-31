@@ -79,7 +79,7 @@ public sealed class HarmonySplitter : IReasoningSplitter
     public ReasoningChunk Feed(string text)
     {
         if (text.Length == 0)
-            return default;
+            return new ReasoningChunk("", "");
         _fed += text.Length;
         _buf.Append(text);
         Process(final: false);

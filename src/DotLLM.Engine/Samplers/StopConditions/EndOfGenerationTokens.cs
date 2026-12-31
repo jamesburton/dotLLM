@@ -1,3 +1,4 @@
+using DotLLM.Core.Sampling;
 using System.Runtime.CompilerServices;
 using DotLLM.Tokenizers;
 
@@ -32,6 +33,52 @@ public static class EndOfGenerationTokens
     /// <summary>Builds the stop condition that ends generation on any EOG token.</summary>
     public static EosStopCondition CreateStopCondition(ITokenizer tokenizer)
         => new(Resolve(tokenizer));
+
+    /// <summary>
+    /// The end-of-generation condition for one request. With <see cref="DotLLM.Core.Configuration.InferenceOptions.TokenStopGate"/> set (and both
+    /// of its texts single tokens of the vocabulary) the gate's stop token ends the turn only outside the gated message; every other EOG id stops
+    /// as usual. Otherwise identical to <see cref="CreateStopCondition(ITokenizer)"/>.
+    /// </summary>
+    /// <param name="tokenizer">The tokenizer.</param>
+    /// <param name="options">The request's options.</param>
+    /// <returns>A per-request stop condition (stateful when gated: build one per generated sequence).</returns>
+    public static IStopCondition CreateStopCondition(ITokenizer tokenizer, DotLLM.Core.Configuration.InferenceOptions? options)
+    {
+        if (options?.TokenStopGate is not { } gate)
+            return CreateStopCondition(tokenizer);
+        int stopId = FindTokenId(tokenizer, gate.StopText), openId = FindTokenId(tokenizer, gate.OpenText);
+        if (stopId < 0 || openId < 0)
+            return CreateStopCondition(tokenizer);
+        return new GatedTokenStopCondition(Resolve(tokenizer), stopId, openId);
+    }
+
+    private static readonly ConditionalWeakTable<ITokenizer, Dictionary<string, int>> TextIds = new();
+
+    /// <summary>Id of the vocabulary entry whose text is exactly <paramref name="text"/>, or -1 (one cached scan per tokenizer and text).</summary>
+    internal static int FindTokenId(ITokenizer tokenizer, string text)
+    {
+        var map = TextIds.GetValue(tokenizer, _ => new Dictionary<string, int>());
+        lock (map)
+        {
+            if (map.TryGetValue(text, out int cached))
+                return cached;
+            int found = -1;
+            for (int id = 0; id < tokenizer.VocabSize && found < 0; id++)
+            {
+                try
+                {
+                    if (tokenizer.DecodeToken(id) == text)
+                        found = id;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    // ids a tokenizer cannot decode contribute nothing (see Compute)
+                }
+            }
+            map[text] = found;
+            return found;
+        }
+    }
 
     private static int[] Compute(ITokenizer tokenizer)
     {

@@ -351,7 +351,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         {
             var list = new List<IStopCondition>(capacity: 2 + options.StopSequences.Count)
             {
-                EndOfGenerationTokens.CreateStopCondition(_tokenizer),
+                EndOfGenerationTokens.CreateStopCondition(_tokenizer, options),
                 new MaxTokensStopCondition(maxTokens),
             };
             if (RepeatGuardStopCondition.Create(options.RepeatGuardLimit) is { } repeatGuard)
