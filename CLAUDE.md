@@ -163,7 +163,7 @@ the issue/PR. Reference/baseline comparisons (tests, oracles, A/B measurements) 
   fallback must be bounded, admitted against free device memory (never spill), logged, and listed with its byte cost in the
   PR.
 - Known expansions being removed: the full-history KV dequant scratch (fixed for Bonsai-2 prefill in #1094), the LM head
-  over more than 8 rows (#1099), and the per-projection F16 weight dequant on prefill GEMMs (#495, audit in #1107).
+  over more than 8 rows (#1099), and the per-projection F16 weight dequant on prefill GEMMs (#495, audit in #1107; **fixed for CUDA MoE experts** by the in-place int8 MMQ of #2292, `DOTLLM_CUDA_MOE_MMQ=0` restores the widen fallback; dense weights still open).
 
 ### 3. Disk ↔ device transfers go direct
 

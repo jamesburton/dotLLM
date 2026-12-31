@@ -1143,6 +1143,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_CUDA_MMVQ_THREADS` | MMVQ-large block size (threads). MUST equal the compiled MMVQ_LARGE_THREADS in quantized_gemv_mmq.cu. Tunable via DOTLLM_CUDA_MMVQ_THREADS (32-256, multiple of 32; default 128) to sweep occupancy for the decode GEMV - for small... | `CudaKernels.cs` |
 | `DOTLLM_CUDA_MOE_DEVICE_ROUTING` | False keeps decode routing on the host (the device-routed body's reference, #1182; DOTLLM_CUDA_MOE_DEVICE_ROUTING=0). | `CudaMoeFfn.cs` |
 | `DOTLLM_CUDA_MOE_GRAPH` | Captures single-token decode of MoE models into a CUDA graph (#1210). On by default with UseGraphCapture; DOTLLM_CUDA_MOE_GRAPH=0 keeps the eager body (A/B). | `CudaTransformerModel.cs` |
+| `DOTLLM_CUDA_MOE_MMQ` | DOTLLM_CUDA_MOE_MMQ=0 keeps the widen fallback (A/B, diagnosis). | `CudaKernels.MoeMmq.cs` |
 | `DOTLLM_CUDA_MOE_STREAM` | GPU leg for multi-token calls of CPU-expert layers (#1202); DOTLLM_CUDA_MOE_STREAM=0 keeps them on the CPU. | `CudaTransformerModel.cs` |
 | `DOTLLM_CUDA_MTP_KV` | Environment switch for the MTP head's KV format (issue #1095): f32 stores it in F32, the pre-#1095 layout. It exists only as the reference arm of the acceptance-rate A/B; FP32 storage is not a serving fallback (#1107). | `CudaQwen3HybridDenseTransformerModel.cs` |
 | `DOTLLM_CUDA_MUSE_F32_RESIDUAL` | BitNet's residual stream exceeds FP16 range in deep layers, so it carries the residual in FP32 (overflow->NaN otherwise). Muse Glimmer: F16 residual by default (CLAUDE.md precision rule 1); DOTLLM_CUDA_MUSE_F32_RESIDUAL=1 is a... | `CudaTransformerModel.cs` |
@@ -1162,6 +1163,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_CUDA_Q8_STAGED_GEMV` | when DOTLLM_CUDA_Q8_STAGED_GEMV=0 disables the staged kernel. | `CudaQ8_0StagedGemv.cs` |
 | `DOTLLM_CUDA_QSA_GQA` | Whether the GQA-grouped QSA gather (#2239) serves decode / verify rows (1..15) on F16 K/V. DOTLLM_CUDA_QSA_GQA=0 keeps the per-head gather; unset or 1 uses the grouped one where its shape gate passes. Q4QsaGqaOverride wins for... | `CudaQwen3MoeHybridTransformerModel.Qwen4Exp.cs` |
 | `DOTLLM_CUDA_RESIDUAL_SCALE` | Power of two the F16 residual stream is carried at on architectures whose residual nears the F16 range (Flint, #1191): default 1/8 (DOTLLM_CUDA_RESIDUAL_SCALE; 1 disables it for A/B). Exact: every residual read is an RMSNorm. | `CudaTransformerModel.cs` |
+| `DOTLLM_CUDA_SHARED_MMQ` | DOTLLM_CUDA_SHARED_MMQ=0: the shared expert's multi-row projections take Gemm's dequant-to-F16 path again (A/B, #2292). | `CudaQwen3MoeHybridTransformerModel.cs` |
 | `DOTLLM_CUDA_SMALL_S_MAX` | Environment variable overriding DefaultMaxColumns; 0 disables the path. | `CudaSmallSGemvDispatch.cs` |
 | `DOTLLM_CUDA_SPECULATION` | Developer opt-in for draft-model and prompt-lookup speculation on this host (#2085): DOTLLM_CUDA_SPECULATION=1. Mutable for tests. | `CudaTransformerModel.cs` |
 | `DOTLLM_CUDA_SPLIT_MIN_KV` | Minimum KV rows per split before further splitting stops paying for its own grid.sync + combine overhead. Override via DOTLLM_CUDA_SPLIT_MIN_KV. Issue #219 fix (was 128): at 128, this term was the BINDING clamp in ComputeAttent... | `CudaKernels.cs` |
@@ -1222,6 +1224,8 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 |---|---|---|
 | `DOTLLM_DEVICE_GREEDY_VERIFY` | Env switch: DOTLLM_DEVICE_GREEDY_VERIFY=0 reads every greedy verify row's logits back and takes the argmax on the host. | `MtpSpeculativeDecoder.cs` |
 | `DOTLLM_DEVICE_GUMBEL` | Env switch: DOTLLM_DEVICE_GUMBEL=0 keeps the verify rows' Gumbel draw on the host (logits read back) even when the model can draw on the device. | `MtpSpeculativeDecoder.cs`, `ContinuousBatchScheduler.cs` |
+| `DOTLLM_MTP_CONF_GATE` | Env switch: DOTLLM_MTP_CONF_GATE=0 turns the confidence-gated draft length off (#2239 M2). | `MtpSpeculativeDecoder.cs` |
+| `DOTLLM_MTP_CONF_GATE_ROWCOST` | The rule configured from DOTLLM_MTP_CONF_GATE_ROWCOST (a positive number; anything else is the default). | `MtpCostModel.cs` |
 | `DOTLLM_MTP_DRAFT_ARGMAX` | Env switch that forces full-logits draft steps even on models with a native draft argmax. | `MtpSpeculativeDecoder.cs` |
 | `DOTLLM_MTP_FALLBACK_Z` | Diagnostic override of FallbackConfidenceZ (DOTLLM_MTP_FALLBACK_Z): 0 reproduces the pre-#2095 point-estimate fall-back, so a same-session A/B of old against new gate needs no second build. Not a tuning knob. | `MtpCostModel.cs` |
 | `DOTLLM_MTP_GDN_SNAPSHOTS` | Env switch that forces checkpoint + replay even on snapshot-capable models. | `MtpSpeculativeDecoder.cs` |

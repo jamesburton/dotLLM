@@ -1648,6 +1648,8 @@ Between forwards the scratch is the lowest-priority consumer: K/V growth, a chec
 
 The real model adds about 1 KiB per row of router logits and 4 KiB per streamed expert layout. The chunk-decision log line reports free MiB before and after the expert rings, with the chunk's scratch, and the arena's KiB per row.
 
+**Routed-expert int8 MMQ (#2292).** Prefill GEMMs over the routed experts of a MoE layer (Q4_K / Q5_K / Q6_K / IQ4_XS banks, 2 or more rows per expert) read the packed blocks in place: `moe_mmq_kquant.cu` quantizes the activations to q8_1 once and runs a grouped int8 tile (mma.sync on sm_80+, a dp4a fallback elsewhere; the two are bit-identical, `CudaMoeMmqKernelTests`). Before this, every projection widened its whole expert bank to an F16 scratch first, which violated the no-expansion rule (CLAUDE.md, #495). The widen path remains as the bounded fallback when an expert has more rows than the MMQ scratch holds (checked up front in `CanMmq`, before any launch) and for one-row experts at the edge of a group. `DOTLLM_CUDA_MOE_MMQ=0` forces the fallback (A/B). RTX 3060, Qwen4-35B-A3B UD-Q4_K_M, 27 CPU-expert layers: pp2048 +10-13 %, KL vs llama.cpp CPU 0.0251 (gate 0.0389).
+
 **GPU/CPU expert split (#2270).** In a CPU-expert layer each prefill chunk streams part of its experts to the GPU and computes the rest on the CPU. The two legs do not round alike, so an expert that changes sides changes the last bits of the logits. `DOTLLM_CUDA_MOE_SPLIT` selects where the split's costs come from:
 
 | value | costs | repeatability | pp2048 on the RTX 3060 (Qwen4-35B-A3B, 27 CPU-expert layers, 4 repeats) |
