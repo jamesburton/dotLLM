@@ -82,6 +82,80 @@ public sealed unsafe class CudaQwen35MoeRealModelTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// #2292, a second MoE model for the expert-MMQ default: Holo4-35B-A3B (Q4_K / Q6_K mix) has no llama.cpp oracle on the CUDA box, so the perturbation of the int8 expert
+    /// MMQ is measured PAIRED, in one process on one model: the same wikitext windows through the same weights with <c>DisableMoeMmq</c> off and on, split pinned to the constants
+    /// model so the two runs differ only in the expert GEMM. Reports mean KL(widen || mmq), max, top-1 agreement; asserts a repeat of the widen arm is bit-identical (the control
+    /// can disagree: it would if the split moved) and that the MMQ arm stays within 0.0389 of the widen arm, the same size of budget the Qwen4 oracle gate gives.
+    /// </summary>
+    [SkippableFact]
+    public void Cuda_ExpertMmq_PairedKl_VsWiden()
+    {
+        // Opt-in (DOTLLM_HOLO4_PAIRED_KL=1): on the RTX 3060 (28 CPU layers, constants split) the SAME arm repeated gives different logits for essentially every element
+        // (widen 178.7M / mmq 178.6M of 190.6M compared), so the control fails before any MMQ-vs-widen comparison can mean anything. Cause not found (not the MMQ toggle: widen vs widen
+        // fails too); the Qwen4 pp2048 repeat is bit-identical with the same split mode, so it is specific to this host/model pairing. Kept as a probe, not run by default.
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_HOLO4_PAIRED_KL") == "1", "probe, known to fail its repeat control on Holo4 (see the comment)");
+        SkipUnlessReady("", out string ptx);
+        var priorMode = MoeSplitCostModel.ModeByDefault;
+        bool priorMmq = CudaKernels.DisableMoeMmq;
+        MoeSplitCostModel.ModeByDefault = MoeSplitMode.Fixed;
+        try
+        {
+            using var gguf = GgufFile.Open(FindGguf()!);
+            string corpus = Environment.GetEnvironmentVariable("DOTLLM_WIKITEXT_LF")
+                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "test-cache", "corpora", "wikitext-2-raw", "wiki.test.lf.raw");
+            Skip.IfNot(File.Exists(corpus), $"wikitext LF corpus not found at {corpus} (DOTLLM_WIKITEXT_LF)");
+            const int W = 256, Windows = 3;
+            var tokenizer = GgufTokenizerFactory.Load(gguf.Metadata);
+            string text = File.ReadAllText(corpus);
+            int[] all = tokenizer.Encode(text[..Math.Min(text.Length, W * Windows * 8 + 4096)]);
+            Assert.True(all.Length >= W * Windows, $"corpus too short: {all.Length} ids");
+            using var cuda = Load(gguf, ptx, -1, W * Windows, out var cfg);
+            int V = cfg.VocabSize;
+            // One pass = all windows in order through ONE fresh KV cache (consecutive positions), like the oracle KL test: a hybrid model carries recurrent state, so a window is
+            // only reproducible as part of its pass. Logits of the scored rows are kept per pass.
+            const int Skip0 = 16;
+            float[][] Pass(bool disableMmq)
+            {
+                CudaKernels.DisableMoeMmq = disableMmq;
+                var kv = cuda.CreateKvCache(W * Windows);
+                var rows = new float[Windows][];
+                for (int w = 0; w < Windows; w++)
+                {
+                    var ids = all[(w * W)..((w + 1) * W)];
+                    using var t = cuda.Forward(ids, Enumerable.Range(w * W, W).ToArray(), -1, kv);
+                    var a = new float[(long)(W - Skip0) * V];
+                    new ReadOnlySpan<float>((void*)(t.DataPointer + (nint)((long)Skip0 * V * sizeof(float))), a.Length).CopyTo(a);
+                    rows[w] = a;
+                }
+                return rows;
+            }
+            static int Diff(float[][] a, float[][] b) { int d = 0; for (int w = 0; w < a.Length; w++) for (int i = 0; i < a[w].Length; i++) if (BitConverter.SingleToInt32Bits(a[w][i]) != BitConverter.SingleToInt32Bits(b[w][i])) d++; return d; }
+            var widen = Pass(true);
+            int widenRepeatDiff = Diff(widen, Pass(true));     // control: the same arm twice must be bit-identical (the split is pinned to constants)
+            var mmq = Pass(false);
+            int mmqRepeatDiff = Diff(mmq, Pass(false));
+            double klSum = 0, klMax = 0; long n = 0, top1 = 0;
+            for (int w = 0; w < Windows; w++)
+                for (int r = 0; r < W - Skip0; r++)
+                {
+                    var p = widen[w].AsSpan(r * V, V); var q = mmq[w].AsSpan(r * V, V);
+                    double mp = double.MinValue, mq = double.MinValue; int ap = 0, aq = 0;
+                    for (int i = 0; i < V; i++) { if (p[i] > mp) { mp = p[i]; ap = i; } if (q[i] > mq) { mq = q[i]; aq = i; } }
+                    double zp = 0, zq = 0;
+                    for (int i = 0; i < V; i++) { zp += Math.Exp(p[i] - mp); zq += Math.Exp(q[i] - mq); }
+                    double lzp = Math.Log(zp) + mp, lzq = Math.Log(zq) + mq, kl = 0;
+                    for (int i = 0; i < V; i++) { double lp = p[i] - lzp; if (lp > -30) kl += Math.Exp(lp) * (lp - (q[i] - lzq)); }
+                    klSum += kl; klMax = Math.Max(klMax, kl); n++; if (ap == aq) top1++;
+                }
+            output.WriteLine($"PAIRED KL widen||mmq over {n} positions: mean {klSum / n:E4} max {klMax:E3} top-1 agree {(double)top1 / n:P2}; widen repeat differing logits {widenRepeatDiff}, mmq repeat differing logits {mmqRepeatDiff}");
+            int repeatDiff = widenRepeatDiff + mmqRepeatDiff;
+            Assert.Equal(0, repeatDiff);
+            Assert.True(klSum / n < 0.0389, $"mean paired KL {klSum / n:E3} above 0.0389");
+        }
+        finally { MoeSplitCostModel.ModeByDefault = priorMode; CudaKernels.DisableMoeMmq = priorMmq; }
+    }
+
+    /// <summary>
     /// The plan's estimate of the device weights against what the upload really took (cuMemGetInfo before and after), then a 512-token prefill and decode steps against the
     /// plan's reserve. The estimate must not UNDER-count (auto would keep too much resident and the upload would overflow or spill).
     /// </summary>

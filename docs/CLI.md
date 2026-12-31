@@ -1143,6 +1143,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_CUDA_MMVQ_THREADS` | MMVQ-large block size (threads). MUST equal the compiled MMVQ_LARGE_THREADS in quantized_gemv_mmq.cu. Tunable via DOTLLM_CUDA_MMVQ_THREADS (32-256, multiple of 32; default 128) to sweep occupancy for the decode GEMV - for small... | `CudaKernels.cs` |
 | `DOTLLM_CUDA_MOE_DEVICE_ROUTING` | False keeps decode routing on the host (the device-routed body's reference, #1182; DOTLLM_CUDA_MOE_DEVICE_ROUTING=0). | `CudaMoeFfn.cs` |
 | `DOTLLM_CUDA_MOE_GRAPH` | Captures single-token decode of MoE models into a CUDA graph (#1210). On by default with UseGraphCapture; DOTLLM_CUDA_MOE_GRAPH=0 keeps the eager body (A/B). | `CudaTransformerModel.cs` |
+| `DOTLLM_CUDA_MOE_MMQ` | DOTLLM_CUDA_MOE_MMQ=0 keeps the widen fallback (A/B, diagnosis). | `CudaKernels.MoeMmq.cs` |
 | `DOTLLM_CUDA_MOE_SPLIT_ORDER` | #2292: how the GPU expert set is chosen, from DOTLLM_CUDA_MOE_SPLIT_ORDER: rows (default) puts the experts with the most rows on the GPU (each streamed expert costs the same link time but saves CPU time in proportion to its row... | `CudaMoeExpertStream.cs` |
 | `DOTLLM_CUDA_MOE_STREAM` | GPU leg for multi-token calls of CPU-expert layers (#1202); DOTLLM_CUDA_MOE_STREAM=0 keeps them on the CPU. | `CudaTransformerModel.cs` |
 | `DOTLLM_CUDA_MOE_STREAM_PAGEABLE` | DOTLLM_CUDA_MOE_STREAM_PAGEABLE=1: stream from pageable memory when page-locking fails (diagnostic; correctness only, no overlap). | `CudaMoeExpertStream.cs` |
@@ -1164,6 +1165,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_CUDA_Q8_STAGED_GEMV` | when DOTLLM_CUDA_Q8_STAGED_GEMV=0 disables the staged kernel. | `CudaQ8_0StagedGemv.cs` |
 | `DOTLLM_CUDA_QSA_GQA` | Whether the GQA-grouped QSA gather (#2239) serves decode / verify rows (1..15) on F16 K/V. DOTLLM_CUDA_QSA_GQA=0 keeps the per-head gather; unset or 1 uses the grouped one where its shape gate passes. Q4QsaGqaOverride wins for... | `CudaQwen3MoeHybridTransformerModel.Qwen4Exp.cs` |
 | `DOTLLM_CUDA_RESIDUAL_SCALE` | Power of two the F16 residual stream is carried at on architectures whose residual nears the F16 range (Flint, #1191): default 1/8 (DOTLLM_CUDA_RESIDUAL_SCALE; 1 disables it for A/B). Exact: every residual read is an RMSNorm. | `CudaTransformerModel.cs` |
+| `DOTLLM_CUDA_SHARED_MMQ` | DOTLLM_CUDA_SHARED_MMQ=0: the shared expert's multi-row projections take Gemm's dequant-to-F16 path again (A/B, #2292). | `CudaQwen3MoeHybridTransformerModel.cs` |
 | `DOTLLM_CUDA_SMALL_S_MAX` | Environment variable overriding DefaultMaxColumns; 0 disables the path. | `CudaSmallSGemvDispatch.cs` |
 | `DOTLLM_CUDA_SPECULATION` | Developer opt-in for draft-model and prompt-lookup speculation on this host (#2085): DOTLLM_CUDA_SPECULATION=1. Mutable for tests. | `CudaTransformerModel.cs` |
 | `DOTLLM_CUDA_SPLIT_MIN_KV` | Minimum KV rows per split before further splitting stops paying for its own grid.sync + combine overhead. Override via DOTLLM_CUDA_SPLIT_MIN_KV. Issue #219 fix (was 128): at 128, this term was the BINDING clamp in ComputeAttent... | `CudaKernels.cs` |

@@ -41,6 +41,14 @@ public sealed class CudaQwen35MoeOffloadTests : IDisposable
     // downstream (router gain 4 scored 0.26-0.30, gain 16 0.04-0.07), so the fixture has decisive margins and the bounds below carry the measured F16 effect.
     private const double VsResidentRelL2 = 1e-1, VsOracleRelL2 = 1e-1, VsOracleKl = 4e-2, StreamRelL2 = 1e-1;
 
+    /// <summary>
+    /// Streamed-vs-resident bound. With the expert int8 MMQ on (#2292) the GPU experts add their own q8_1 activation noise on top of the CPU leg's Q8_K noise, so the two
+    /// legs disagree by about sqrt(2) more than with the widen path, on this synthetic router-gain-16 fixture. Measured on the RTX 3060, worst prefill relL2 over the isolation
+    /// cases: widen (DOTLLM_CUDA_MOE_MMQ=0) 0.0671, MMQ 0.1203 (AllQ4K), 0.1035 (AllKQuant, split mode 2); decode rows are unchanged (about 0.011-0.04). The MMQ bound is 0.16 = 1.33x the
+    /// measured worst; the widen bound stays 0.1. Real-model accuracy is gated separately (Qwen4 KL vs llama.cpp 0.0251 against 0.0389).
+    /// </summary>
+    private static double StreamBound => CudaKernels.DisableMoeMmq ? StreamRelL2 : 1.6e-1;
+
     private string Fixture(string name = "q35.gguf", Func<byte[]>? build = null)
     {
         string p = Path.Combine(_dir, name);
@@ -163,7 +171,7 @@ public sealed class CudaQwen35MoeOffloadTests : IDisposable
             // stream=true must really have streamed experts to the GPU (the forced split sends half of each layer's experts there); stream=false must not.
             if (stream) Assert.True(streamed > 0, "the GPU streaming leg moved no experts with streaming on");
             else Assert.Equal(0, streamed);
-            Assert.True(relRes < (stream ? StreamRelL2 : VsResidentRelL2), $"CPU-expert layers diverge from the resident CUDA model: relL2 {relRes:E3}");
+            Assert.True(relRes < (stream ? StreamBound : VsResidentRelL2), $"CPU-expert layers diverge from the resident CUDA model: relL2 {relRes:E3}");
             Assert.True(relOracle < VsOracleRelL2 && klOracle < VsOracleKl, $"CPU-expert layers diverge from the CPU oracle: relL2 {relOracle:E3}, KL {klOracle:E3}");
         }
         finally
@@ -172,6 +180,40 @@ public sealed class CudaQwen35MoeOffloadTests : IDisposable
             CudaMoeExpertStream.TestWaveExperts = null;
             CudaMoeExpertStream.TestSplit = null;
         }
+    }
+
+    /// <summary>
+    /// #2292 diagnostic: on the isolation fixtures (router gain 16), how far the resident CUDA model is from the CPU oracle with the expert MMQ on and off
+    /// (worst and mean row). The MMQ is a q8-activation approximation like the CPU leg's; it may not land further from the oracle than the widen path.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllKQuant)]
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllQ4K)]
+    [InlineData(Qwen35MoeOffloadGguf.BankLayout.AllQ8)]
+    public void ExpertMmq_ResidentVsOracle_OnIsolationFixtures(Qwen35MoeOffloadGguf.BankLayout layout)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        string path = Fixture($"iso-{layout}-16.gguf", () => Qwen35MoeOffloadGguf.Build(routerGain: 16f, bankLayout: layout));
+        var cpu = LoadCpu(path, out var cfg);
+        int V = cfg.VocabSize, T = 37;
+        var ids = Ids(T, V, seed: 11);
+        var oracle = RunCpu(cpu, cfg, ids, 4);
+        bool prior = CudaKernels.DisableMoeMmq;
+        try
+        {
+            (double Worst, double Mean) Arm(bool off)
+            {
+                CudaKernels.DisableMoeMmq = off;
+                var res = RunCuda(LoadCuda(path, ptx, null), ids, 4, V);
+                double w = 0, m = 0;
+                for (int r = 0; r < oracle.Count; r++) { double e = RelL2(oracle[r], res[r]); w = Math.Max(w, e); m += e; }
+                return (w, m / oracle.Count);
+            }
+            var on = Arm(false); var offArm = Arm(true);
+            _out.WriteLine($"{layout}: resident vs CPU oracle, MMQ worst {on.Worst:E3} mean {on.Mean:E3}; widen worst {offArm.Worst:E3} mean {offArm.Mean:E3}");
+            Assert.True(on.Mean < 1.5 * offArm.Mean + 1e-3, $"{layout}: MMQ mean {on.Mean:E3} further from the oracle than widen {offArm.Mean:E3}");
+        }
+        finally { CudaKernels.DisableMoeMmq = prior; }
     }
 
     /// <summary>Isolation of a streaming divergence: bank layout x CPU layer count, streaming forced on; prefill and decode rows reported apart.</summary>
@@ -204,7 +246,7 @@ public sealed class CudaQwen35MoeOffloadTests : IDisposable
             for (int r = 0; r < off.Count; r++) { double e = RelL2(resident[r], off[r]); if (r < T) pre = Math.Max(pre, e); else dec = Math.Max(dec, e); }
             _out.WriteLine($"{layout}, CPU layers {cpuLayers}, split mode {splitMode}, router gain {gain}: prefill rows vs resident relL2 {pre:E3}, decode rows {dec:E3}; streamed {leg.CpuMoeExpertsStreamed}, computed {leg.CpuMoeExpertsComputed}");
             if (splitMode == 1) Assert.Equal(0.0, pre);   // every expert streamed, no CPU part: the GPU leg reads the same bytes with the same kernels, so it is bit-identical to resident
-            Assert.True(pre < StreamRelL2 && dec < StreamRelL2, $"{layout}/{cpuLayers}: prefill {pre:E3}, decode {dec:E3}");
+            Assert.True(pre < StreamBound && dec < StreamBound, $"{layout}/{cpuLayers}: prefill {pre:E3}, decode {dec:E3}");
         }
         finally
         {

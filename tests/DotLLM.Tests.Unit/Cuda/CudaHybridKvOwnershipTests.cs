@@ -317,6 +317,26 @@ public sealed class CudaHybridKvOwnershipTests : IDisposable
         Assert.Equal(want, got);
     }
 
+    /// <summary>
+    /// #2351 / #2292: once <c>PrewarmForwardScratch</c> has planned a forward (the activation staging, the weight dequant, the shared experts), the forward itself grows none of those scratches inside the
+    /// layer loop. The F32 fixture of this suite plans no dequant or staging at all (every projection is cuBLAS F32), so this checks the counter and the wiring; the plan arithmetic that a quantized model
+    /// exercises is pinned without a GPU in <c>CudaForwardScratchPlanTests</c>.
+    /// </summary>
+    [SkippableFact]
+    public void Moe_a_forward_after_the_prewarm_grows_no_forward_scratch()
+    {
+        string ptx = MoePtx();
+        using var fixture = Fixture.Build(seed: 23);
+        using var m = BuildMoe(fixture, ptx);
+        int[] wide = Enumerable.Range(0, 8).Select(i => i % 7).ToArray();
+        int[] widePos = Enumerable.Range(0, 8).ToArray();
+        m.PrewarmForwardScratchForTest(wide.Length);
+        long before = m.ForwardScratchGrowths;
+        var handle = m.CreateKvCache(8);
+        using (m.Forward(wide, widePos, -1, handle)) { }
+        Assert.Equal(before, m.ForwardScratchGrowths);
+    }
+
     private static float[] MoeContinue64(Fixture fixture, string ptx, Action<CudaQwen3MoeHybridTransformerModel, CudaHybridKvCacheHandle>? disturb)
     {
         using var m = BuildMoe(fixture, ptx);
