@@ -397,10 +397,53 @@ public sealed class NemoChonkVulkanDecodeKernelTests
 
     // ----------------------------- LDS score cache (#2519) -----------------------------
 
-    private enum IdxKind { Continuous, MixedSign, ExactTies, NearTies, Overflow, TopLast }
+    private enum IdxKind { Continuous, MixedSign, ExactTies, NearTies, Overflow, TopLast, Nan, Boundary }
 
     /// <summary>One deep indexer case: a kind of key population at <see cref="Visible"/> keys. <see cref="Scale"/> &lt; 0 means the production 1 / sqrt(heads * dim).</summary>
-    private sealed record DeepCase(Arm Arm, int Heads, int Dim, int Visible, int TopK, IdxKind Kind, float Scale = -1f, int LastProto = -1);
+    private sealed record DeepCase(Arm Arm, int Heads, int Dim, int Visible, int TopK, IdxKind Kind, float Scale = -1f, int LastProto = -1, int BoundaryN = 0);
+
+    /// <summary>
+    /// Keys whose F16-key boundary bin holds EXACTLY <see cref="DeepCase.BoundaryN"/> keys: 1000 keys of a high group, N of a middle group (scores differ by one F16 ulp of one element, 500 of the higher
+    /// score, the last position always one of them so it must be taken), the rest a low group. Group scores are checked on the host so a fixture that does not separate fails loudly.
+    /// </summary>
+    private static float[][] BuildBoundaryKeys(DeepCase c, Random rng, float[] q, float[] w)
+    {
+        int dim = c.Dim, heads = c.Heads;
+        float[] Along(float f) => Enumerable.Range(0, dim).Select(e => (float)(Half)(f * q[e])).ToArray();
+        double Score(float[] key)
+        {
+            double sc = 0;
+            for (int h = 0; h < heads; h++)
+            {
+                double d = 0; for (int e = 0; e < dim; e++) d += (double)(Half)q[h * dim + e] * key[e];
+                sc += Math.Max(d, 0) * (double)(Half)w[h];
+            }
+            return sc / Math.Sqrt(heads * dim);
+        }
+        var hi = Along(0.9f); var mid = Along(0.5f); var lo = Along(0.05f);
+        // the element whose +1 ulp raises the mid score the most
+        int best = 0; double bestGain = 0; float[] up = mid, dn = mid;
+        for (int e = 0; e < dim; e++)
+        {
+            var a = (float[])mid.Clone(); var b = (float[])mid.Clone();
+            ushort bits = BitConverter.HalfToUInt16Bits((Half)mid[e]);
+            a[e] = (float)BitConverter.UInt16BitsToHalf((ushort)(bits + 1)); b[e] = (float)BitConverter.UInt16BitsToHalf((ushort)(bits - 1));
+            double g = Math.Abs(Score(a) - Score(b));
+            if (g > bestGain) { bestGain = g; best = e; up = Score(a) > Score(b) ? a : b; dn = Score(a) > Score(b) ? b : a; }
+        }
+        Assert.True(Score(hi) > Score(up) * 1.02 && Score(dn) > Score(lo) * 1.02 && Score(up) > Score(dn), $"boundary fixture does not separate: {Score(hi)} {Score(up)} {Score(dn)} {Score(lo)}");
+        Assert.Equal((Half)Score(up), (Half)Score(dn));   // the same F16 key (host check; the kernel scores in F32 but the gap is a few 1e-4 of a bin)
+        const int A = 1000, UpCount = 500;
+        int n = c.BoundaryN, last = c.Visible - 1;
+        var role = new int[c.Visible];                    // 0 low, 1 high, 2 mid-up, 3 mid-down
+        var order = Enumerable.Range(0, last).OrderBy(_ => rng.Next()).ToArray();
+        for (int i = 0; i < A; i++) role[order[i]] = 1;
+        for (int i = 0; i < n - 1; i++) role[order[A + i]] = i < UpCount - 1 ? 2 : 3;
+        role[last] = 2;
+        var keys = new float[c.Visible][];
+        for (int j = 0; j < c.Visible; j++) keys[j] = role[j] switch { 1 => hi, 2 => up, 3 => dn, _ => lo };
+        return keys;
+    }
 
     private static uint[] BuildDeepInputs(DeepCase c, out uint[] qw, out uint[] ww, out float scale, out float[] qr, out float[] wr, out double[] kd)
     {
@@ -427,10 +470,22 @@ public sealed class NemoChonkVulkanDecodeKernelTests
                 keys[j] = k;
             }
         }
+        else if (c.Kind == IdxKind.Boundary) keys = BuildBoundaryKeys(c, rng, q, w);
         else keys = Enumerable.Range(0, c.Visible).Select(_ => Enumerable.Range(0, c.Dim).Select(__ => Uni()).ToArray()).ToArray();
         if (c.Kind == IdxKind.TopLast)
             for (int e = 0; e < c.Dim; e++) keys[c.Visible - 1][e] = q[e] >= 0 ? 1f : -1f;   // head 0's best possible key, at the LAST position
         var kw = HalfRows(keys, c.Dim, out kd);
+        if (c.Kind == IdxKind.Nan)
+        {
+            // F16 NaNs of both signs (and +-inf) in a few keys: the score is NaN / inf there, which the legacy orderKey ranks by sign bit
+            var nrng = new Random(77);
+            for (int n = 0; n < 40; n++)
+            {
+                int j = nrng.Next(c.Visible), e = nrng.Next(c.Dim), i = j * c.Dim + e;
+                ushort bits = (n % 4) switch { 0 => (ushort)0x7E00, 1 => (ushort)0xFE00, 2 => (ushort)0x7C00, _ => (ushort)0xFC00 };
+                kw[i >> 1] = (kw[i >> 1] & ~(0xFFFFu << (16 * (i & 1)))) | ((uint)bits << (16 * (i & 1)));
+            }
+        }
         qw = PackAct(q, c.Arm, out qr); ww = PackAct(w, c.Arm, out wr);
         scale = c.Scale > 0 ? c.Scale : 1f / MathF.Sqrt(c.Heads * c.Dim);
         return kw;
@@ -481,10 +536,15 @@ public sealed class NemoChonkVulkanDecodeKernelTests
         // moving k moves the boundary inside the near-tie group, so the LAST list entry is taken in some of these (mut 6 drops it: it must change at least one)
         foreach (int top in new[] { 1000, 1500, 1800, 2300, 2600, 3000, 3500, 4000 })
             cases.Add(new DeepCase(Arm.F16, 4, 128, 16512, top, IdxKind.NearTies));
+        foreach (var arm in new[] { Arm.F16, Arm.F32, Arm.BF16 })
+            cases.Add(new DeepCase(arm, 4, 128, 16512, 2048, IdxKind.Nan));
+        cases.Add(new DeepCase(Arm.F16, 4, 128, 4096, 2048, IdxKind.Nan));
+        foreach (int bn in new[] { 1535, 1536, 1537 })      // the boundary list holds 1,536 keys: just under, exactly at, just over
+            cases.Add(new DeepCase(Arm.F16, 4, 128, 16512, 2048, IdxKind.Boundary, BoundaryN: bn));
         cases.Add(new DeepCase(Arm.BF16, 4, 128, 32768, 2048, IdxKind.NearTies));
         cases.Add(new DeepCase(Arm.F32, 4, 128, 32768, 2048, IdxKind.ExactTies));
 
-        var died = new Dictionary<uint, int> { [2] = 0, [3] = 0, [4] = 0, [5] = 0, [6] = 0 };
+        var died = new Dictionary<uint, int> { [2] = 0, [3] = 0, [4] = 0, [5] = 0, [6] = 0, [7] = 0 };
         foreach (var c in cases)
         {
             var kw = BuildDeepInputs(c, out var qw, out var ww, out var scale, out var qr, out var wr, out var kd);
@@ -512,7 +572,7 @@ public sealed class NemoChonkVulkanDecodeKernelTests
             }
             if (c.Visible >= 16512 || c.Visible >= Lim - 1)
             {
-                foreach (uint mut in new uint[] { 2, 3, 4, 5, 6 })
+                foreach (uint mut in new uint[] { 2, 3, 4, 5, 6, 7 })
                 {
                     var m = DeepRun(rig, "nemochonk_indexer_select", c, kw, qw, ww, scale, mut);
                     bool changed = m.Count != clean.Count || Differ(m.Sel, clean.Sel) > 0;
@@ -520,15 +580,39 @@ public sealed class NemoChonkVulkanDecodeKernelTests
                     // a mutant that is DEFINED to act on a case must die there
                     if (mut == 3 && c.Kind == IdxKind.NearTies && c.Visible == 16512 && c.Arm == Arm.F16 && c.Dim == 128) Assert.True(changed, $"{c}: mutant 3 (no boundary recompute) survived near ties");
                     if (mut == 2 && c.Kind == IdxKind.ExactTies && c.Visible == 16512 && c.Dim == 128) Assert.True(changed, $"{c}: mutant 2 (wrong tie-break) survived exact ties");
+                    if (mut == 7 && c.Kind == IdxKind.Boundary && c.BoundaryN == 1537) Assert.True(changed, $"{c}: mutant 7 (list capacity compare one too loose) survived with 1,537 boundary keys");
+                    if (mut == 7 && c.Kind == IdxKind.Boundary && c.BoundaryN <= 1536) Assert.True(!changed, $"{c}: mutant 7 changed a case within the list capacity");
                     if (mut == 4 && c.Kind == IdxKind.MixedSign && c.Visible == 16512) Assert.True(changed, $"{c}: mutant 4 (F16 key without the monotone order) survived mixed-sign scores");
                     if (mut == 5 && c.Kind == IdxKind.TopLast && c.Visible == Lim + 1) Assert.True(changed, $"{c}: mutant 5 (LDS fallback threshold off by one) survived: the best key, at the last position, was dropped by the clean kernel only if the cache were used past its capacity");
                     if (mut == 5 && c.Visible != Lim + 1) Assert.True(!changed, $"{c}: mutant 5 changed a case it must not touch");
                 }
             }
         }
-        _output.WriteLine($"mutants that changed the selection somewhere: tie-break {died[2]}, no-boundary {died[3]}, F16-key {died[4]}, threshold {died[5]}, list-last {died[6]}");
+        _output.WriteLine($"mutants that changed the selection somewhere: tie-break {died[2]}, no-boundary {died[3]}, F16-key {died[4]}, threshold {died[5]}, list-last {died[6]}, list-capacity {died[7]}");
         Assert.All(died.Values, v => Assert.True(v > 0));
         Assert.True(died[6] >= 1, "mutant 6 (boundary list drops its last entry) survived every near-tie case");
+    }
+
+    /// <summary>
+    /// The cached indexer kernel declares 32,652 B of LDS: a device offering less must get the recompute kernel (5,452 B), as must long prefill chunks and the legacy switch.
+    /// A mutant that ignores the device limit would pick the cached kernel at 16,384 B and fail here; the real device must clear the bar for the cache kernel to be exercised at all.
+    /// </summary>
+    [SkippableFact]
+    public void IndexerKernelName_RespectsDeviceSharedMemoryLimit()
+    {
+        const string Cached = "nemochonk_indexer_select", Leg = "nemochonk_indexer_select_leg";
+        uint need = DotLLM.Vulkan.VulkanNemoChonkTransformerModel.IndexerCachedLdsBytes;
+        Assert.Equal(32652u, need);
+        Assert.Equal(Leg, DotLLM.Vulkan.VulkanNemoChonkTransformerModel.IndexerKernelName(1, false, 16384));       // the Vulkan minimum guarantee is 16 KiB
+        Assert.Equal(Leg, DotLLM.Vulkan.VulkanNemoChonkTransformerModel.IndexerKernelName(1, false, need - 1));
+        Assert.Equal(Cached, DotLLM.Vulkan.VulkanNemoChonkTransformerModel.IndexerKernelName(1, false, need));
+        Assert.Equal(Cached, DotLLM.Vulkan.VulkanNemoChonkTransformerModel.IndexerKernelName(DotLLM.Vulkan.VulkanNemoChonkTransformerModel.IndexerCachedMaxRows, false, 65536));
+        Assert.Equal(Leg, DotLLM.Vulkan.VulkanNemoChonkTransformerModel.IndexerKernelName(DotLLM.Vulkan.VulkanNemoChonkTransformerModel.IndexerCachedMaxRows + 1, false, 65536));
+        Assert.Equal(Leg, DotLLM.Vulkan.VulkanNemoChonkTransformerModel.IndexerKernelName(1, true, 65536));
+        NemoChonkVulkanTests.SkipUnlessGpu();
+        using var rig = new Rig();
+        Assert.True(rig.Device.MaxComputeSharedMemorySize >= need, $"this device offers {rig.Device.MaxComputeSharedMemorySize} B; the cached kernel needs {need} B");
+        Assert.Equal(Cached, DotLLM.Vulkan.VulkanNemoChonkTransformerModel.IndexerKernelName(1, false, rig.Device.MaxComputeSharedMemorySize));
     }
 
     /// <summary>

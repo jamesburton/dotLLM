@@ -15,7 +15,7 @@
 //    Uncached keys cost 3 score evaluations instead of 5; cached keys 1. Above LIM = CACHE + UNC keys the cached body falls back to the legacy one in the same kernel.
 // mut (TEST-ONLY mutants): 1 = IndexerTopKHalved (keep k / 2 keys); 2 = IndexerTieDescending (keys equal to the threshold are taken in DESCENDING position
 // instead of ascending); 3 = no boundary recompute (the boundary bin is taken first-k by position from the F16 keys); 4 = the 16-bit key is the truncated F16
-// magnitude without the sign order (not monotone); 5 = the cached body is used one key past LIM (LDS fallback threshold off by one); 6 = the boundary list path drops its last entry.
+// magnitude without the sign order (not monotone); 5 = the cached body is used one key past LIM (LDS fallback threshold off by one); 6 = the boundary list path drops its last entry; 7 = the list capacity compare is one too loose (nB <= LIST + 1).
 #include "nemochonk_common.glsl"
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly  buffer BufQ   { ACT_T iq[]; };    // [T][heads * dim]
@@ -49,7 +49,8 @@ shared uint sTake[LIST / 32u];
 // #2517: the key row is read as 16-byte vectors and ONCE for all heads (the scalar loop re-read it per head and waited on every 4-byte load: ~2 ms per layer at
 // depth 4096, one workgroup per query row at decode). Per head the arithmetic is the scalar loop's: elements ascending, one fma each, heads summed in order, so the
 // scores (and so the selection) are bit-identical. dim % 8 == 0 and heads <= 8 take the vector path; any other shape keeps the scalar loop.
-float score(uint j) {
+// precise: every operation contributing to the score is NoContraction, so the (inlined) call sites cannot fuse differently and the same key always scores the same bits.
+precise float score(uint j) {
     uint words = pc.dim >> 1u;
     float s = 0.0;
     if ((words & 3u) == 0u && pc.heads <= 8u) {
@@ -153,6 +154,8 @@ void legacySelect(uint r, uint tid, uint visible, uint k) {
 // Monotone 16-bit image of a score: F16 round-to-nearest of the magnitude (overflow past 65504 saturates to inf), ordered across the sign so that
 // s_a < s_b implies key_a <= key_b. Equal scores give equal keys. Mutant 4 drops the sign order (truncated magnitude only: NOT monotone).
 uint key16(float s) {
+    // NaN: ordered exactly where the legacy orderKey puts it (sign bit set: below every number, else above every number), so the key stays monotone in orderKey.
+    if (isnan(s)) return (floatBitsToUint(s) & 0x80000000u) != 0u ? 0u : 0xFFFFu;
     float a = abs(s);
     uint h = a > 65504.0 ? 0x7C00u : (packHalf2x16(vec2(a, 0.0)) & 0x7FFFu);
     if (pc.mut == 4u) return h;
@@ -227,7 +230,7 @@ void cachedSelect(uint r, uint tid, uint visible, uint k) {
     // exact F32 selection among the boundary keys only (skipped when every one of them is taken, or by mutant 3)
     bool exact = nB > need16 && pc.mut != 3u;
     uint thr = 0u, ties = need16, tieAll = nB;
-    bool useList = exact && nB <= LIST;
+    bool useList = exact && nB <= (pc.mut == 7u ? LIST + 1u : LIST);   // mutant 7: the capacity compare one too loose
     if (useList) {
         // compact the boundary keys (ascending position) into sList, then run the exact radix over the dense list
         for (uint i = tid; i < LIST / 2u; i += 256u) sList[i] = 0u;
