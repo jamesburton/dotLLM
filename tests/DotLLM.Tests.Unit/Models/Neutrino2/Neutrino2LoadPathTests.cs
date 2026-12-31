@@ -116,6 +116,32 @@ public sealed class Neutrino2LoadPathTests : IDisposable
     }
 
     [Fact]
+    public void RepoIdProbe_IsCaseInsensitive_LikeTheRepoIdCheck()
+    {
+        string store = Dir("store");
+        string d = Path.Combine(store, "FermionResearch", "Neutrino-2");
+        Directory.CreateDirectory(d);
+        Container(Path.Combine(d, "neutrino-2-mac.weights"), Neutrino2Flavor.Mac);
+        Container(Path.Combine(d, "neutrino-2-server.weights"), Neutrino2Flavor.Server);
+        File.WriteAllText(Path.Combine(d, "tokenizer.json"), "{}");
+        File.WriteAllText(Path.Combine(d, "chat_template.jinja"), "t");
+        Assert.True(Neutrino2Resolver.TryResolve("fermionresearch/NEUTRINO-2", out var dist, out var err, modelsDir: store, hubCache: Dir("empty-hub")), err);
+        Assert.NotNull(dist);
+    }
+
+    [Fact]
+    public async Task ARefusal_IsReportedOnce_NeverFollowedByAGenericNotFound()
+    {
+        string d = FullDir("refuse");
+        Container(Path.Combine(d, "neutrino-2-draft-mac-v4.weights"), Neutrino2Flavor.Mac);   // ambiguous: a refusal
+        Assert.Null(ServerStartup.ResolveModelPath(d, null));
+        string msg = ServerStartup.NotFoundMessage(d);
+        Assert.Contains("ambiguous", msg);
+        Assert.DoesNotContain("Model not found", msg);
+        Assert.Null(await ServerStartup.ResolveOrPullAsync(d, null, autoPull: true, CancellationToken.None));   // never auto-pulled either
+    }
+
+    [Fact]
     public void MissingTokenizerAndTemplate_AreRefusedByName_NeverBorrowed()
     {
         string d = Dir("bare");
