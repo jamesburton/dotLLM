@@ -498,7 +498,7 @@ public sealed partial class VulkanMamba3TransformerModel : IModel
 
         // #1786: an uncached forward on the model-owned state that starts at position 0 is a new sequence: drop the previous
         // prompt's recurrent state first (the CPU host allocates a fresh scratch state per uncached call, so this matches it).
-        if (kvCache is null && mambaState is null && positions[0] == 0)
+        if (mambaState is null && positions[0] == 0)
             ResetSequenceState();
         recurrent.AdapterBinding.Bind(_activeAdapter, mambaState is null ? "The model-owned Mamba-3 recurrent state" : "This Mamba-3 recurrent state");
 

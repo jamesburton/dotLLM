@@ -366,6 +366,7 @@ public interface IModel : IDisposable
     /// <para>Idempotent, and safe to call on a stateless model (does nothing). Does not touch
     /// caller-threaded state containers — those are reset via
     /// <see cref="IRecurrentSequenceState.Reset"/> by whoever owns them.</para>
+    /// <para>Contract (#2531, widening #1789): a forward at <c>positions[0] == 0</c> on the model-owned state resets it itself, whether or not a KV cache is supplied; continuation (same cache, position above 0) and snapshot restore (restore, then forward above position 0) never reset.</para>
     /// </remarks>
     /// <exception cref="NotSupportedException">
     /// The model declares <see cref="RequiresPerSequenceState"/> but has not overridden this method.

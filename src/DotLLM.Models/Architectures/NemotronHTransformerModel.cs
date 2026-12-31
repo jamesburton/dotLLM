@@ -628,7 +628,7 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
             throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
         // #1786: an uncached forward on the model-owned SSM state that starts at position 0 is a new sequence: drop the
         // previous prompt's conv history and SSM state first. A caller-threaded state (_activeSsm) is never touched.
-        if (kvCache is null && _activeSsm is null && positions[0] == 0)
+        if (_activeSsm is null && positions[0] == 0)
             ResetSequenceState();
         // #2143: the SSM / conv state and the cached K/V are functions of the adapter that wrote them; never continue them under another (or the base model).
         {

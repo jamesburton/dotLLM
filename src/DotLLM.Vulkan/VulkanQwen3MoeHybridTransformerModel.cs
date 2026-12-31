@@ -788,9 +788,9 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         int seqLen = tokenIds.Length;
         if (seqLen == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
 
-        // #1786: an uncached forward that starts at position 0 is a new sequence: drop the previous prompt's model-owned
+        // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): drop the previous prompt's model-owned
         // GDN + conv state before recording. Mirrors the CPU host; a caller-threaded state is never touched.
-        if (kvCache is null && gdnState is null && positions[0] == 0)
+        if (gdnState is null && positions[0] == 0)
             ResetSequenceState();
 
         // Any other forward moves the model-owned GDN state on, so earlier row snapshots no longer describe it (#1188).

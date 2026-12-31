@@ -2243,9 +2243,9 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
                            IMtpState? mtpState)
     {
         DrainReleasedLoraOnBasePath();   // #2143: a released adapter's staged copy goes under base-only traffic too
-        // #1786: an uncached forward that starts at position 0 is a new sequence: drop the previous prompt's model-owned
+        // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): drop the previous prompt's model-owned
         // GDN + conv state and its row snapshots first (mirrors the CPU host).
-        if (kvCache is null && positions.Length > 0 && positions[0] == 0)
+        if (positions.Length > 0 && positions[0] == 0)
             ResetSequenceState();
 
         // DFlash (#1175): the state rides on a field for the call, every tile captures and injects its own taps.

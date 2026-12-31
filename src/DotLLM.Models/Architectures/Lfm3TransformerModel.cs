@@ -421,7 +421,7 @@ public sealed unsafe class Lfm3TransformerModel : IModel
 
         // #1786: an uncached forward on the model-owned conv state that starts at position 0 is a new sequence: drop the
         // previous prompt's short-conv history first. A caller-threaded state is never touched.
-        if (kvCache is null && state is null && positions[0] == 0)
+        if (state is null && positions[0] == 0)
             ResetSequenceState();
         var boundState = state ?? _defaultState;
         if (LoraMut != LoraMutantCpu.NoOwnershipGuard)

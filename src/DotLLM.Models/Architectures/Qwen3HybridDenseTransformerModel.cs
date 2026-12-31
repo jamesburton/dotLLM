@@ -1230,9 +1230,9 @@ public sealed unsafe partial class Qwen3HybridDenseTransformerModel : IModel, Do
         if (seqLen == 0 || seqLen != positions.Length)
             throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
 
-        // #1786: an uncached forward that starts at position 0 is a new sequence: drop the previous prompt's model-owned
+        // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): drop the previous prompt's model-owned
         // GDN + conv state (and any pending verify rows, which ResetSequenceState also clears) before anything reads it.
-        if (kvCache is null && gdnState is null && positions[0] == 0)
+        if (gdnState is null && positions[0] == 0)
             ResetSequenceState();
 
         int hiddenSize = Config.HiddenSize;

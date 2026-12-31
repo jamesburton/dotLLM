@@ -342,7 +342,7 @@ public sealed unsafe partial class VulkanLfm3TransformerModel : IModel
         if (adapter is not null && LoraScale.IsZero(adapter)) adapter = null;
         // The upload (and its device-memory admission) runs BEFORE the conv state is reset or bound: a refused upload leaves the state, its history and its owner as they were.
         var prepared = adapter is null ? null : _host.PrepareLoraAdapter(adapter, T, LoraSiteContract);
-        if (kvCache is null && state is null && positions[0] == 0)
+        if (state is null && positions[0] == 0)
             ResetSequenceState();
         var activeState = state ?? _defaultState;
         BindLoraOwners(adapter, activeState, kvCache, continuing: positions[0] > 0);
