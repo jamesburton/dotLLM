@@ -76,8 +76,9 @@ public sealed class NemoChonkVulkanQuantModelTests
     /// <summary>
     /// Gates from measurement (PR for #2525): the F32-activation arm differs from the CPU host on the decoded twin by reduction order only; the F16 default arm
     /// adds F16 activation storage on this deliberately large-activation model (the same order as the MXFP4 parity file's F16 gate).
+    /// Measured: F32 max 4.4e-10 / mean 7.3e-11 (prefill), 2.0e-10 / 4.2e-11 (decode); F16 max 4.8e-4 / mean 1.2e-5 (prefill), 8.5e-6 / 2.2e-6 (decode).
     /// </summary>
-    private static (double MaxKl, double MeanKl) Gate(NemoChonkVkActivation act) => act == NemoChonkVkActivation.F32 ? (1e-6, 1e-7) : (5e-2, 2e-3);
+    private static (double MaxKl, double MeanKl) Gate(NemoChonkVkActivation act) => act == NemoChonkVkActivation.F32 ? (1e-7, 1e-8) : (2e-2, 1e-3);
 
     /// <summary>The file really carries every type under test, each on the role the forward dispatches by, and it is held as stored (no widened copy).</summary>
     [SkippableFact]
@@ -129,10 +130,11 @@ public sealed class NemoChonkVulkanQuantModelTests
     /// comparison must miss its gate by orders of magnitude, at prefill and at decode.
     /// </summary>
     [SkippableTheory]
-    [InlineData(NemoChonkVkMutant.KqDropLastChunk)]
-    [InlineData(NemoChonkVkMutant.KqSwapQuads)]
-    public void MixedFile_KernelMutantsFailTheGate(NemoChonkVkMutant mutant)
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MixedFile_KernelMutantsFailTheGate(bool swapQuads)
     {
+        var mutant = swapQuads ? NemoChonkVkMutant.KqSwapQuads : NemoChonkVkMutant.KqDropLastChunk;
         using var f = Open(NemoChonkVkActivation.F32, 32);
         var cpu = Prefill(f.CpuTwin, f.Ids, f.Ids.Length);
         f.Vk.Mutant = mutant;
@@ -165,6 +167,7 @@ public sealed class NemoChonkQuantMixedCpuTests
         int[] ids = NemoChonkVulkanQuantModelTests.Ids(48, cfg.VocabSize);
         var s = NemoChonkVulkanTests.Compare(NemoChonkVulkanQuantModelTests.Prefill(b, ids, ids.Length), NemoChonkVulkanQuantModelTests.Prefill(a, ids, ids.Length), ids.Length, cfg.VocabSize);
         _output.WriteLine($"CPU in-place vs decoded twin: max KL {s.MaxKl:E3}, mean KL {s.MeanKl:E3}, top-1 flips {s.Top1Flips}/{ids.Length}");
-        Assert.True(s.MeanKl < 0.05, $"CPU host on the mixed file departs from the decoded twin: mean KL {s.MeanKl:E3}");
+        // Measured 2.7e-4 mean / 2.6e-3 max (48 tokens); a wrong decode or a tensor on the wrong arm is orders of magnitude above this.
+        Assert.True(s.MeanKl < 5e-3, $"CPU host on the mixed file departs from the decoded twin: mean KL {s.MeanKl:E3}");
     }
 }
