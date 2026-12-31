@@ -22,9 +22,17 @@ layout(local_size_x = RWG, local_size_y = 1, local_size_z = 1) in;
 
 #ifdef ROUTE_FROM_LOGITS
 // Split router (nemochonk decode, #2517): the router logits [T, E] were computed by a multi-workgroup GEMV (nemochonk_gemv_f32w) and stored in the ACTIVATION type
-// (F16 / BF16; never F32, PRECISION rule 1). This kernel only applies the sigmoid, the selection bias and the top-k. Binding 1 is unused (the host binds a dummy).
+// (F16 / BF16), or as F32 under ROUTE_LOGITS_F32. This kernel only applies the sigmoid, the selection bias and the top-k. Binding 1 is unused (the host binds a dummy).
 // RW_MUT 1 (TEST-ONLY): each expert reads its neighbour's logit (e ^ 1).
+#ifdef ROUTE_LOGITS_F32
+// nemochonk_moe_route_sel32 (#2517): the logits are stored as F32 (written by nemochonk_route_logits, or by the GEMV's F32 output). A stored F32 partial: PRECISION
+// rule 1 exception, James's sign-off on #2517 (2026-12-31), this one store only.
+layout(set = 0, binding = 0, std430) readonly  buffer BufRl   { float rlog[]; };    // [T, E]
+#define RLOG(i) rlog[(i)]
+#else
 layout(set = 0, binding = 0, std430) readonly  buffer BufRl   { ACT_T rlog[]; };    // [T, E]
+#define RLOG(i) actToF(rlog[(i)])
+#endif
 #else
 #ifdef RT_Q8G64
 // Neutrino-2 router (#2509): the server q8_g64 blob read in place, [E, H] uint8 codes (w = (q - 128) * scale) then one f16 scale per 64 codes. H % 64 == 0.
@@ -145,7 +153,7 @@ void main() {
 #ifdef ROUTE_FROM_LOGITS
     uint sgSize = gl_SubgroupSize, nsg = gl_NumSubgroups, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
     for (uint e = tid; e < pc.E; e += RWG) {
-        float s = sigmoidF(actToF(rlog[t * pc.E + (RW_MUT == 1u ? (e ^ 1u) : e)]));
+        float s = sigmoidF(RLOG(t * pc.E + (RW_MUT == 1u ? (e ^ 1u) : e)));
         sig[e] = s;
         scored[e] = s + ebias[e];
     }

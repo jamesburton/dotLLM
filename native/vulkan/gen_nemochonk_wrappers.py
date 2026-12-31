@@ -34,6 +34,8 @@ UNITS = [
     ("nemochonk_moe_down_q8_0", "olala_moe_down.glsl", ["WT_Q8_0", "NC_Q8_MUT"]),
     ("nemochonk_moe_route", "olala_moe_route.glsl", ["NC_SUM_FLOOR", "NC_ROUTE_WIDE"]),
     ("nemochonk_moe_route_sel", "olala_moe_route.glsl", ["NC_SUM_FLOOR", "NC_ROUTE_WIDE", "ROUTE_FROM_LOGITS"]),   # split router (#2517): selection from stored logits
+    ("nemochonk_moe_route_sel32", "olala_moe_route.glsl", ["NC_SUM_FLOOR", "NC_ROUTE_WIDE", "ROUTE_FROM_LOGITS", "ROUTE_LOGITS_F32"]),   # the same, F32 logits (#2517 sign-off)
+    ("nemochonk_route_logits", "nemochonk_route_logits.glsl", []),   # split router scan: F32 logits in the one-dispatch router's accumulation order (#2517)
     # runtime LoRA / DoRA (#2496)
     ("nemochonk_lora_b", "olala_lora_b.glsl", []),
     ("nemochonk_lora_a", "nemochonk_lora_a.glsl", []),
