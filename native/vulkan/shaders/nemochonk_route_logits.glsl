@@ -9,7 +9,7 @@
 //
 // The [T, E] F32 logits are a stored F32 partial: PRECISION rule 1 exception, James's sign-off on #2517 (2026-12-31), this one store only. F16 logits moved the
 // model's KL (docs/COMPARISONS.md 2.12.4).
-// Dispatch: x = ceil(E / 4) / (64 / subgroup size), y = T. The host only takes this path on a wave64 device (one subgroup per workgroup).
+// Dispatch: x = ceil(E / 4), y = T. The host only takes this path on a wave64 device (one subgroup per workgroup, so one expert quad per workgroup).
 #include "olala_common.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;

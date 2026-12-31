@@ -206,6 +206,12 @@ public sealed class NemoChonkVulkanDecodePathTests
         Skip.IfNot(f.Device.SubgroupSize == 64, $"the F32 split-router scan kernel is only taken on wave64 devices (subgroup size {f.Device.SubgroupSize})");
         int V = f.Vk.Config.VocabSize;
         int rows0 = f.Vk.SplitRouterRows; var logits0 = f.Vk.SplitRouterLogits;
+        // The shipped default (no switch set): decode and chunks of up to 8 rows take the split router with F32 logits; a 12-row prefill chunk does not.
+        if (Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_ROUTE_SPLIT") is null && Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_ROUTE_LOGITS") is null)
+        {
+            Assert.Equal(NemoChonkSplitLogits.F32, logits0);
+            Assert.True(f.Vk.SplitRouterTaken(1) && f.Vk.SplitRouterTaken(8) && !f.Vk.SplitRouterTaken(12), "the split router is not the decode default");
+        }
         static bool Same(float[] a, float[] b) => MemoryMarshal.AsBytes(a.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(b.AsSpan()));
         NemoChonkVkMutant[] gross = [NemoChonkVkMutant.SplitRouterScanDropTerm, NemoChonkVkMutant.SplitRouterScanQuadReversed, NemoChonkVkMutant.SplitRouterNeighbourLogit];
         try
