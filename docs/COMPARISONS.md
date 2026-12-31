@@ -456,11 +456,14 @@ Three rounds, 30 s idle between blocks: round 1 new, base, llama.cpp; rounds 2 a
   2.1-2.5 (6.3 MB F32 router from ONE workgroup, ~70 GB/s), shared expert up / down 1.6 / 1.8, hyper-connection reads 1.5 + writes 0.1-0.2 (72 single-workgroup dispatches,
   ~20 us each), SSM scan 1.2, the rest ~4; total 30.1-30.3.
 - Refuted in this round (measured, not merged):
-  - **Shared-expert up beside the router** (no barrier between them, so the 13 MB GEMV could stream while the one-workgroup router runs): 33.04 / 32.60 vs 32.55 / 33.01 tok/s,
-    alternating; the stage stamps show the GEMV still finishing after the router. Independent dispatches do not overlap usefully on this driver.
+  - **Shared-expert up beside the router**: 33.04 / 32.60 vs 32.55 / 33.01 tok/s, but the experiment was confounded: the shared up reads `_cur`, which the FFN
+    hyper-connection read had just written, so the hazard tracker put a barrier in front of it (and that barrier waits for the router too). It did not test overlap.
+  - **Router recorded before the mixer** (a valid version of the overlap; not in this PR): right after the MoE hyper-connection read, so the router and latent down run with no
+    barrier beside the mixer's Q/K/V GEMVs. Depth 0, alternating, same session: 34.65 / 34.44 vs 33.85 / 33.57 tok/s (+2-3 %), greedy ids identical. So independent dispatches
+    do overlap on this driver. This is the next lever; it still needs the on/off bit-identity test, a producer-order mutant and a re-measure (patch kept with #2517).
   - **Fused hyper-connection write + read** (one dispatch instead of two for each of the 72 pairs; bit-identical, mutants killed): 33.00 / 32.36 vs 32.91 / 32.60 tok/s; stage
     1.77 ms fused vs 1.62 separate, because the elementwise write moves into the read's single workgroup. A contiguous lane mapping moved it 1.85 -> 1.67 ms (not bit-identical): not worth it.
-- Open: the router (2.1-2.5 ms/token) needs several workgroups, which means storing its 512 F32 logits (2 KB per token per layer) between two dispatches: a stored F32 partial
+- Open: the router overlap above (+2-3 %, measured, not yet shipped); beyond that the router (2.1-2.5 ms/token) needs several workgroups, which means storing its 512 F32 logits (2 KB per token per layer) between two dispatches: a stored F32 partial
   under PRECISION rule 1, so it needs James's sign-off (or the router merged into the shared-up GEMV's dispatch as one extra workgroup, which keeps the scores in LDS). The
   hyper-connection dispatches (~1.6 ms) are a single-workgroup latency floor of ~20 us each. Depth 4K / 16K is still the indexer + MQA (2.12.2).
 
