@@ -406,6 +406,10 @@ Source: issue #2519, 2026-12-31. Same model, GPU and llama.cpp build (`bbc3aab (
   back to back, two alternating pairs: NearTies 384-389 us (legacy) vs 170-174 us at 4112 keys, 1.42 ms vs 0.68-0.69 ms at 16400, i.e. per token (8 layers) 3.1 -> 1.4 ms at 4K and 11.4 -> 5.5 ms at 16K;
   continuous scores 378-380 vs 139-140 us at 4112 and 1.43-1.47 ms vs 0.59 ms at 16400 (3.0 -> 1.1 ms and 11.6 -> 4.7 ms per token). With more than 1,536 keys in the boundary bin (a decode from a one-token
   prompt, `-p 1`: nearly every key identical) the kernel keeps the divergent exact path, and shows no gain there (indexer 8.1 ms/token both ways).
+- Review fixes (same PR): the host uses the cached kernel only when `maxComputeSharedMemorySize` >= 32,652 B (else the recompute kernel, 5,452 B); `score()` is `precise` (no FMA contraction differences between its inlined call sites; the
+  recompute kernel shares it, so both baselines moved together); NaN scores key exactly where the legacy `orderKey` puts them (sign bit set: bottom, else top). Timing after `precise`, two alternating pairs: continuous 379-383 (legacy) vs
+  142-144 us at 4112 and 1,418-1,424 vs 573-581 us at 16400; NearTies 376-381 vs 167-169 us and 1,508-1,530 vs 718-731 us. The NearTies new-kernel time moved +4-6 % (684-690 to 718-731 us at 16400), the legacy one about +6-7 %
+  (the same-session ratio is unchanged at about 2.1x); continuous is unchanged.
 - Boundary-bin sizes in real decodes (temporary instrumentation, not committed; Mistral-5-Nano MXFP4-Q8_0, 8 attention layers, every decode token): the documented tiled `-p 16` seed at depth 4096 (96 calls) mean 5.0,
   max 33; depth 16384 (96 calls) mean 12.6, max 100. Real text (docs prose as prompt, 3,187 and 16,043 tokens deep, 63 calls each): 3.2K deep mean 21.4, median 2, max 1,176 (one call of 63, layer 22,
   a tie-heavy outlier that fits the list); 16K deep mean 3.2, max 8. So real decodes sit at a few keys, far below the 256 where divergence starts to matter, and the list path only matters for the rare outlier.

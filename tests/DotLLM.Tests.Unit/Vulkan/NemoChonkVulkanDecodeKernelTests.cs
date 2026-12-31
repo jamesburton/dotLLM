@@ -452,6 +452,7 @@ public sealed class NemoChonkVulkanDecodeKernelTests
         var q = new float[c.Heads * c.Dim]; for (int i = 0; i < q.Length; i++) q[i] = Uni();
         var w = new float[c.Heads];
         for (int i = 0; i < c.Heads; i++) w[i] = c.Kind == IdxKind.MixedSign ? (i % 2 == 0 ? 1f : -1f) * (float)(rng.NextDouble() * 0.9 + 0.1) : (float)(rng.NextDouble() + 0.2);
+        if (c.Kind == IdxKind.Nan) w[1] = 0f;
         float[][] keys;
         if (c.Kind is IdxKind.ExactTies or IdxKind.NearTies)
         {
@@ -477,12 +478,13 @@ public sealed class NemoChonkVulkanDecodeKernelTests
         var kw = HalfRows(keys, c.Dim, out kd);
         if (c.Kind == IdxKind.Nan)
         {
-            // F16 NaNs of both signs (and +-inf) in a few keys: the score is NaN / inf there, which the legacy orderKey ranks by sign bit
+            // head 1 has weight 0 and 60 keys carry a +inf (F16) that makes its dot product +inf, so relu(+inf) * 0 = NaN scores (invalid operation) next to finite ones; 20 more keys carry F16 NaN
+            // / -inf elements (their dot product is NaN or -inf, which relu removes). The legacy orderKey ranks a NaN by its sign bit.
             var nrng = new Random(77);
-            for (int n = 0; n < 40; n++)
+            for (int n = 0; n < 80; n++)
             {
                 int j = nrng.Next(c.Visible), e = nrng.Next(c.Dim), i = j * c.Dim + e;
-                ushort bits = (n % 4) switch { 0 => (ushort)0x7E00, 1 => (ushort)0xFE00, 2 => (ushort)0x7C00, _ => (ushort)0xFC00 };
+                ushort bits = n < 60 ? (q[c.Dim + e] >= 0 ? (ushort)0x7C00 : (ushort)0xFC00) : (n % 2 == 0 ? (ushort)0x7E00 : (ushort)0xFC00);
                 kw[i >> 1] = (kw[i >> 1] & ~(0xFFFFu << (16 * (i & 1)))) | ((uint)bits << (16 * (i & 1)));
             }
         }
