@@ -138,6 +138,8 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         public required nint Ptr;
         public required QuantizationType Qt;
         public required int In, Out;
+        public N2Nf? Nf;        // Neutrino-2 nf projection (#2510): Ptr is the code payload
+        public bool Q8G64;      // Neutrino-2 q8_g64 blob (codes, then f16 scales)
         public I2Wt Wt => Qt switch { QuantizationType.Q8_0 => I2Wt.Q8_0, QuantizationType.BF16 => I2Wt.Bf16, QuantizationType.NVFP4 => I2Wt.Nvfp4, _ => throw new NotSupportedException($"CUDA Inkling 2 has no kernel for {Qt}.") };
     }
 
@@ -159,6 +161,9 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         public required QuantizationType GateUpQt, DownQt;
         public nint GateUpScale, DownScale;
         public LoopW? Loop;
+        public bool RouterQ8;           // Neutrino-2: Router is a q8_g64 blob
+        public N2Experts? N2Exp;        // Neutrino-2: trellis expert banks
+        public N2Rot? RotAttn, RotO;    // Neutrino-2: r51 spaces of the attention inputs and of o_proj
     }
 
     private sealed class Slot
@@ -172,7 +177,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
     private readonly CudaContext _context;
     private readonly CudaStream _stream;
     private readonly CudaInkling2Kernels _k;
-    private readonly GgufFile _gguf;
+    private readonly GgufFile? _gguf;   // null for a Neutrino-2 model built from its containers (#2510)
     private readonly Inkling2Config _c;
     private readonly CudaInkling2Options _opt;
     private readonly Layer[] _layers;
@@ -236,7 +241,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
     /// <summary>The conv-state storage format in use.</summary>
     internal bool ConvStateF16 => _opt.ConvStateF16;
 
-    private CudaInkling2TransformerModel(ModelConfig config, CudaContext context, CudaStream stream, CudaInkling2Kernels kernels, GgufFile gguf, CudaInkling2Options opt,
+    private CudaInkling2TransformerModel(ModelConfig config, CudaContext context, CudaStream stream, CudaInkling2Kernels kernels, GgufFile? gguf, CudaInkling2Options opt,
                                          Layer[] layers, Mat embed, Mat output, nint tokEmbNorm, nint outputNorm, nint outputResQuery, List<nint> allocs, long weightBytes, long controllerBytes)
     {
         Config = config; _context = context; _stream = stream; _k = kernels; _gguf = gguf; _opt = opt;
@@ -660,7 +665,11 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
 
     private nint H2(nint p, long elements) => p + (nint)(elements * sizeof(ushort));
 
-    private void Gemm(Mat w, nint x, nint y, int T, bool outF32 = false) => _k.Gemm(w.Wt, w.Ptr, x, y, w.Out, w.In, T, outF32, _stream.Handle);
+    private void Gemm(Mat w, nint x, nint y, int T, bool outF32 = false)
+    {
+        if (w.Q8G64) _n2k!.Gemm(true, w.Ptr, x, y, w.Out, w.In, T, _stream.Handle);
+        else _k.Gemm(w.Wt, w.Ptr, x, y, w.Out, w.In, T, outF32, _stream.Handle);
+    }
 
     private void Rms(nint x, nint gamma, nint y, int T, float eps) => _k.RmsNorm(x, gamma, y, _H, eps, T, _stream.Handle);
 
@@ -710,6 +719,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         int Tc = ids.Length, H = _H;
         fixed (int* ip = ids) CudaDriverApi.cuMemcpyHtoD_v2(_ids, (nint)ip, (nuint)((long)Tc * sizeof(int))).ThrowOnError();
         if (ModelSiteLive(LoraAdapter.EmbedTokensSite)) RecordEmbeddingWithLora(Tc, H);   // #2165: the delta joins the raw row before token_embd_norm
+        else if (_nu2 is not null) RecordN2Embed(Tc, norm: true);
         else _k.Embed(_embed.Ptr, _ids, _tokEmbNorm, _x0, H, _vocab, _eps, Tc, _stream.Handle);
 
         TraceAct("embed", _x0, Tc);
@@ -788,7 +798,8 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
                 _logits = Alloc(need); _logitsBytes = need;
             }
             nint x = H2(_n0, lastOnly ? (long)(Tc - 1) * H : 0);
-            _k.Gemm(_output.Wt, _output.Ptr, x, _logits, _vocab, H, logitRows, true, _stream.Handle);
+            if (_nu2 is not null) RecordN2Head(x, logitRows);
+            else _k.Gemm(_output.Wt, _output.Ptr, x, _logits, _vocab, H, logitRows, true, _stream.Handle);
             ApplyModelHead(x, logitRows);   // #2165: LM-head LoRA on the raw logits, before the soft-cap
             float cap = _c.FinalLogitSoftcap;
             if (cap != 0f) _k.Softcap(_logits, (long)logitRows * _vocab, cap, _stream.Handle);
@@ -855,8 +866,21 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         }
 
         // ── self-attention ──
-        Gemm(lw.Wq, n0, _q, T); Gemm(lw.Wk, n1, _kRaw, T); Gemm(lw.Wv, n2, _vRaw, T);
-        Gemm(lw.Rel, n0, _rel, T); Gemm(lw.Sink, n0, _sink, T); Gemm(lw.Gate, n0, _gateB, T);
+        if (lw.RotAttn is { } ra)
+        {
+            // Neutrino-2 (#2510): every nf projection reads the r51-rotated input; the EoRA B step and the bf16 side projections read the unrotated one.
+            nint r0 = _r0, r1 = _r0, r2 = _r0;
+            N2Rotate(ra, n0, _r0, T);
+            if (n1 != n0) { N2Rotate(ra, n1, _r1, T); r1 = _r1; }
+            if (n2 != n0) { N2Rotate(ra, n2, _r2, T); r2 = _r2; }
+            N2NfGemm(lw.Wq, n0, r0, _q, T); N2NfGemm(lw.Wk, n1, r1, _kRaw, T); N2NfGemm(lw.Wv, n2, r2, _vRaw, T);
+            N2NfGemm(lw.Rel, n0, r0, _rel, T); Gemm(lw.Sink, n0, _sink, T); N2NfGemm(lw.Gate, n0, r0, _gateB, T);
+        }
+        else
+        {
+            Gemm(lw.Wq, n0, _q, T); Gemm(lw.Wk, n1, _kRaw, T); Gemm(lw.Wv, n2, _vRaw, T);
+            Gemm(lw.Rel, n0, _rel, T); Gemm(lw.Sink, n0, _sink, T); Gemm(lw.Gate, n0, _gateB, T);
+        }
         if (!lw.Local) { Gemm(lw.KConvProj!, n1, _kDyn, T); Gemm(lw.VConvProj!, n2, _vDyn, T); }
         if (_lora is not null)
         {
@@ -883,7 +907,8 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         float alpha = Mutant == CudaInkling2Mutant.NoLogScale ? 0f : _c.LogScaleAlpha;
         _k.QkPrep(_q, _rel, _kc, _vc, lw.QClip, lw.RelClip, ss.K, ss.V, T, pos0, ringCap, !lw.Local, _c.QkClip, _c.RelativeClip, _eps, _c.LogScaleFloor, alpha, _nh, _nkv, _relLen, s);
         _k.Attention(_q, _rel, _sink, _gateB, ss.K, ss.V, lw.RelBias, _attn, T, pos0, _nh, _nkv, lw.Local, _c.SlidingWindow, ringCap, lw.Extent, s);
-        Gemm(lw.Wo, _attn, _attnOut, T);
+        if (lw.RotO is { } ro) { N2Rotate(ro, _attn, _attnRot, T); N2NfGemm(lw.Wo, _attn, _attnRot, _attnOut, T); }
+        else Gemm(lw.Wo, _attn, _attnOut, T);
         LoraDense(slotIx, ip, "o_proj", _attn, _attnOut, T, _qW, H);
 
         // The first layer of each block starts a new residual stream (its input joins the mixed blocks); the others add the residual (fused into the conv).
@@ -922,7 +947,8 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         }
         nint rg = _lora is not null ? DoraDenseG(slotIx, ip, Inkling2Lora.Router) : 0;
         if (rg != 0) DoraRouterScalings++;
-        _k.Route(lw.Router, _mn, lw.ExpBias, rDelta, _sel, _selW, H, _experts, _topk, _c.ExpertWeightsScale, T, s, rg, DoraShift);
+        if (lw.RouterQ8) _n2k!.Route(lw.Router, _mn, lw.ExpBias, rDelta, _sel, _selW, H, _experts, _topk, _c.ExpertWeightsScale, T, s, rg, DoraShift);
+        else _k.Route(lw.Router, _mn, lw.ExpBias, rDelta, _sel, _selW, H, _experts, _topk, _c.ExpertWeightsScale, T, s, rg, DoraShift);
         if (ForcedRoute is { } forced && forced(slotIx, pos0, T) is { } fr)
         {
             _stream.Synchronize();
@@ -939,6 +965,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
             routeTrace(slotIx, sel, []);
         }
 
+        if (lw.N2Exp is not null) { RecordN2Moe(slotIx, ip, lw, T); return; }
         nint guScale = Mutant == CudaInkling2Mutant.NoExpertScale ? 0 : lw.GateUpScale;
         nint dnScale = Mutant == CudaInkling2Mutant.NoExpertScale ? 0 : lw.DownScale;
         I2Wt gt = lw.GateUpQt == QuantizationType.NVFP4 ? I2Wt.Nvfp4 : I2Wt.Q8_0, dt = lw.DownQt == QuantizationType.NVFP4 ? I2Wt.Nvfp4 : I2Wt.Q8_0;
@@ -1006,6 +1033,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         CudaDriverApi.cuStreamSynchronize(_stream.Handle);
         DisposeLora();
         DisposeModelSites();
+        DisposeN2();
         foreach (nint p in _allocs) CudaDriverApi.cuMemFree_v2(p);
         _allocs.Clear();
         _k.Dispose(); _stream.Dispose(); _context.Dispose();
