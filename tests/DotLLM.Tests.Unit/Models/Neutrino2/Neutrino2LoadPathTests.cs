@@ -348,6 +348,94 @@ public sealed class Neutrino2LoadPathTests : IDisposable
         Assert.DoesNotContain(200010, Inkling2StopTokens.Derive([200006], _ => -1));
     }
 
+    // ---- stop-set wiring, weightless (a synthetic Mac header + a synthetic tokenizer.json with <|end_message|> above the BPE vocabulary) ----
+
+    private const int EosA = DotLLM.Tests.Unit.Tokenizers.Hf.HfAddedSpecialTokenTests.VocabEnd + 1;   // generation_config's eos
+    private const int EosB = DotLLM.Tests.Unit.Tokenizers.Hf.HfAddedSpecialTokenTests.VocabEnd + 2;   // config.json's eos
+    private const int EosC = DotLLM.Tests.Unit.Tokenizers.Hf.HfAddedSpecialTokenTests.VocabEnd + 4;   // the Mac header's eos
+    private const int EndMessage = DotLLM.Tests.Unit.Tokenizers.Hf.HfAddedSpecialTokenTests.VocabEnd + 3;
+
+    private Neutrino2Distribution SyntheticStopDist(string? generationConfigEos, string? configEos)
+    {
+        string dir = Path.Combine(_root, "stop-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        string macJson = $"{{\"format\":\"fermion_v51_mac_v1\",\"config\":{{\"eos_token_id\":{EosC}}},\"entries\":[]}}";
+        byte[] j = Encoding.UTF8.GetBytes(macJson);
+        var b = new byte[16 + j.Length];
+        "FV51MAC1"u8.CopyTo(b);
+        BitConverter.TryWriteBytes(b.AsSpan(8), (ulong)j.Length);
+        j.CopyTo(b, 16);
+        File.WriteAllBytes(Path.Combine(dir, "neutrino-2-mac.weights"), b);
+        File.WriteAllBytes(Path.Combine(dir, "neutrino-2-server.weights"), [.. "FERMV510"u8.ToArray(), 0, 0, 0, 0]);
+        File.WriteAllText(Path.Combine(dir, "tokenizer.json"), DotLLM.Tests.Unit.Tokenizers.Hf.HfAddedSpecialTokenTests.Json(
+            [(EosA, "<|a|>", true), (EosB, "<|b|>", true), (EndMessage, "<|end_message|>", true), (EosC, "<|c|>", true)]));
+        if (generationConfigEos is not null) File.WriteAllText(Path.Combine(dir, "generation_config.json"), $"{{\"eos_token_id\":{generationConfigEos}}}");
+        if (configEos is not null) File.WriteAllText(Path.Combine(dir, "config.json"), $"{{\"eos_token_id\":{configEos}}}");
+        return new Neutrino2Distribution { Directory = dir, MacPath = Path.Combine(dir, "neutrino-2-mac.weights"), ServerPath = Path.Combine(dir, "neutrino-2-server.weights") };
+    }
+
+    private static ITokenizer LoadStopTokenizer(Neutrino2Distribution d)
+    {
+        using var mac = Neutrino2Weights.Open(d.MacPath);
+        return d.LoadTokenizer(mac);
+    }
+
+    [Fact]
+    public void StopSet_GenerationConfigBeatsConfigJson_BeatsTheMacHeader()
+    {
+        // generation_config.json > config.json > the Mac header; the first id is the EOS, the rest of the list is extra stops.
+        var tok = LoadStopTokenizer(SyntheticStopDist(generationConfigEos: $"[{EosA}, {EosB}]", configEos: EosC.ToString()));
+        Assert.Equal(EosA, tok.EosTokenId);
+        Assert.Contains(EosB, tok.ExtraEndOfGenerationTokenIds);
+        Assert.DoesNotContain(EosC, tok.ExtraEndOfGenerationTokenIds);
+        var fromConfig = LoadStopTokenizer(SyntheticStopDist(generationConfigEos: null, configEos: EosB.ToString()));
+        Assert.Equal(EosB, fromConfig.EosTokenId);
+        var fromMac = LoadStopTokenizer(SyntheticStopDist(null, null));
+        Assert.Equal(EosC, fromMac.EosTokenId);
+    }
+
+    [Fact]
+    public void StopSet_LoadTokenizerAddsTheMessageTerminator_AndNoBos()
+    {
+        var tok = LoadStopTokenizer(SyntheticStopDist(null, EosB.ToString()));
+        Assert.Contains(EndMessage, tok.ExtraEndOfGenerationTokenIds);
+        var all = DotLLM.Engine.Samplers.StopConditions.EndOfGenerationTokens.Resolve(tok);
+        Assert.Contains(EosB, all);
+        Assert.Contains(EndMessage, all);
+        Assert.Equal(-1, tok.BosTokenId);   // the vocabulary names <|endoftext|>-style tokens in other releases; this one declares no BOS
+    }
+
+    private GgufFile TinyTokenizerGguf(string arch)
+    {
+        var w = new GgufWriter();
+        w.AddString("general.architecture", arch);
+        w.AddString("tokenizer.ggml.model", "gpt2");
+        w.AddString("tokenizer.ggml.pre", "dbrx");
+        var tokens = new string[64]; var types = new int[64];
+        for (int i = 0; i < 64; i++) { tokens[i] = "t" + i; types[i] = 1; }
+        tokens[60] = "<|content_model_end_sampling|>"; tokens[61] = "<|end_message|>"; types[60] = types[61] = 3;
+        w.AddStringArray("tokenizer.ggml.tokens", tokens);
+        w.AddInt32Array("tokenizer.ggml.token_type", types);
+        w.AddStringArray("tokenizer.ggml.merges", []);
+        w.AddUInt32("tokenizer.ggml.eos_token_id", 60);
+        w.AddUInt32("tokenizer.ggml.eot_token_id", 60);
+        string path = Path.Combine(_root, Guid.NewGuid().ToString("N") + ".gguf");
+        File.WriteAllBytes(path, w.Build());
+        return GgufFile.Open(path);
+    }
+
+    [Theory]
+    [InlineData("inkling2", true)]
+    [InlineData("inkling2_loop", true)]
+    [InlineData("llama", false)]    // another architecture whose vocabulary happens to hold the same text must not get the stop
+    [InlineData("qwen2", false)]
+    public void StopSet_GgufTokenizer_MessageTerminatorOnlyForInkling2(string arch, bool expected)
+    {
+        using var f = TinyTokenizerGguf(arch);
+        var tok = GgufBpeTokenizerFactory.Load(f.Metadata);
+        Assert.Equal(expected, tok.ExtraEndOfGenerationTokenIds.Contains(61));
+    }
+
     [SkippableFact]
     public void RealWeights_TokenizerStopSet_HasBothTerminators()
     {

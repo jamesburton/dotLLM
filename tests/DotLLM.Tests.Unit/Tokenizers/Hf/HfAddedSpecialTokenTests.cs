@@ -27,9 +27,9 @@ public sealed class HfAddedSpecialTokenTests
 
     private const int HiId = 256;        // "hi" = merge of h + i
     private const int InVocabSpecial = 257;
-    private const int VocabEnd = 258;    // BPE vocabulary ids are 0..257
+    internal const int VocabEnd = 258;    // BPE vocabulary ids are 0..257
 
-    private static string Json(IEnumerable<(int Id, string Content, bool Special)> added, string[]? extraVocab = null)
+    internal static string Json(IEnumerable<(int Id, string Content, bool Special)> added, string[]? extraVocab = null)
     {
         var chars = ByteChars();
         var vocab = new Dictionary<string, int>();
