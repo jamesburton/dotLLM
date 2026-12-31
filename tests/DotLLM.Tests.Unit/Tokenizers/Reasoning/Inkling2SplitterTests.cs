@@ -5,7 +5,7 @@ using Xunit;
 
 namespace DotLLM.Tests.Unit.Tokenizers.Reasoning;
 
-/// <summary>#2527: Inkling 2 / Neutrino-2 message-stream splitting (thinking message vs text message).</summary>
+/// <summary>#2526: Inkling 2 / Neutrino-2 message-stream splitting (thinking message vs text message).</summary>
 public class Inkling2SplitterTests
 {
     private const string ThinkThenAnswer =

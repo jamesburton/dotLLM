@@ -3,7 +3,7 @@ using System.Text;
 namespace DotLLM.Tokenizers.Reasoning;
 
 /// <summary>
-/// Incremental splitter for the Inkling 2 / Neutrino-2 message stream (#2527). A reply is a sequence of messages, each
+/// Incremental splitter for the Inkling 2 / Neutrino-2 message stream (#2526). A reply is a sequence of messages, each
 /// <c>&lt;|message_model|&gt;</c> (optionally followed by a name) <c>&lt;|content_KIND|&gt;</c> body <c>&lt;|end_message|&gt;</c>:
 /// <list type="bullet">
 /// <item><c>&lt;|content_thinking|&gt;</c> bodies go to the reasoning stream;</item>

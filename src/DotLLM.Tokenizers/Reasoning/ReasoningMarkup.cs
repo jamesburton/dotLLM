@@ -30,7 +30,7 @@ public enum ReasoningMarkup
     MistralThink,
 
     /// <summary>
-    /// Inkling 2 / Neutrino-2 message stream (#2527): the reply is a sequence of messages,
+    /// Inkling 2 / Neutrino-2 message stream (#2526): the reply is a sequence of messages,
     /// <c>&lt;|message_model|&gt;&lt;|content_thinking|&gt;…&lt;|end_message|&gt;</c> then
     /// <c>&lt;|message_model|&gt;&lt;|content_text|&gt;…&lt;|end_message|&gt;</c>. <c>&lt;|end_message|&gt;</c> closes the thinking message but ends the turn
     /// after a text message, so it is a stop token only outside thinking (<see cref="Inkling2Splitter"/>, <c>TokenStopGate</c>).

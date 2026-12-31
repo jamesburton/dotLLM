@@ -1127,7 +1127,7 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         };
         string prompt = chatTemplate.Apply(history, templateOptions);
 
-        // Inkling 2 / Neutrino-2 (#2527): thinking and answer arrive as separate messages; <|end_message|> ends the turn only after the answer.
+        // Inkling 2 / Neutrino-2 (#2526): thinking and answer arrive as separate messages; <|end_message|> ends the turn only after the answer.
         // The thinking is shown dimmed and kept out of the answer text (and so out of the history).
         IReasoningSplitter? splitter = null;
         if (chatTemplate is JinjaChatTemplate { ReasoningMarkup: ReasoningMarkup.Inkling2Message })

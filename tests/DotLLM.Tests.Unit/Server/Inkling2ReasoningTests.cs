@@ -9,7 +9,7 @@ using Xunit;
 
 namespace DotLLM.Tests.Unit.Server;
 
-/// <summary>#2527: Inkling 2 / Neutrino-2 thinking markers through the reasoning plan and the engine stop gate.</summary>
+/// <summary>#2526: Inkling 2 / Neutrino-2 thinking markers through the reasoning plan and the engine stop gate.</summary>
 public sealed class Inkling2ReasoningTests
 {
     private const int Eos = 200006, EndMessage = 200010, Thinking = 200020, Other = 7;

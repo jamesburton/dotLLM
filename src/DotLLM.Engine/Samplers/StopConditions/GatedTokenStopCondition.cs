@@ -3,7 +3,7 @@ using DotLLM.Core.Sampling;
 namespace DotLLM.Engine.Samplers.StopConditions;
 
 /// <summary>
-/// End-of-generation ids with one gated member (#2527): <c>stopId</c> (Inkling 2's <c>&lt;|end_message|&gt;</c>) closes a thinking message when it
+/// End-of-generation ids with one gated member (#2526): <c>stopId</c> (Inkling 2's <c>&lt;|end_message|&gt;</c>) closes a thinking message when it
 /// follows <c>openId</c> (<c>&lt;|content_thinking|&gt;</c>) and ends the turn otherwise. Every other id in the set stops as in
 /// <see cref="EosStopCondition"/>. Stateful: one instance per generated sequence.
 /// </summary>

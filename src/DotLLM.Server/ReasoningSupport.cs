@@ -65,7 +65,7 @@ internal sealed class ReasoningPlan
             : options);
 
     /// <summary>
-    /// Inkling 2 / Neutrino-2 (#2527): <c>&lt;|end_message|&gt;</c> closes the thinking message and ends the turn after a text message, so it is a stop
+    /// Inkling 2 / Neutrino-2 (#2526): <c>&lt;|end_message|&gt;</c> closes the thinking message and ends the turn after a text message, so it is a stop
     /// token only outside thinking. Applies whether or not the output is split (the model thinks either way).
     /// </summary>
     private InferenceOptions WithTokenStopGate(InferenceOptions options)
