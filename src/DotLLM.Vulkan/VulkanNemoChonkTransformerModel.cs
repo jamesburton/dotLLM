@@ -983,7 +983,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         Gemv(l.LatentDown!, ldIn, _x0, T); LoraDense(l, S.LatentDown, l.LatentDown!, ldIn, _x0, T); Sp("moe_latdown");
     }
 
-    /// <param name="routed">True when <see cref="RecordRouteAndLatentDown"/> already ran for this layer (before the mixer, #2517).</param>
+    /// <summary>One MoE FFN; <paramref name="routed"/> is true when <see cref="RecordRouteAndLatentDown"/> already ran for this layer (before the mixer, #2517).</summary>
     private void RecordMoe(Layer l, int T, bool routed = false)
     {
         if (!routed) RecordRouteAndLatentDown(l, T);
