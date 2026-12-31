@@ -53,7 +53,6 @@ Every `<model>` argument of `run`, `chat`, `serve`, `bench`, `perplexity` and `e
 | a bare stem or filename | a local model, only when exactly one local model has that name (ambiguity is an error listing the candidates) |
 | `llama3.2:3b` | a model in your ollama store, loaded in place (`OLLAMA_MODELS`, else `~/.ollama/models`) |
 | a profile name | the profile's base model (`dotllm model create`) |
-| `FermionResearch/Neutrino-2`, a folder holding `neutrino-2-mac.weights` + `neutrino-2-server.weights`, or either `.weights` file | that **Neutrino-2** model (below). Looked up in the dotLLM store and the HF hub cache only; never downloaded |
 
 **Variants (#2105).** `--variant <tag>` on `model pull`, `run` and `serve` (and a profile's `variant` field, and the tray's pull dialog) swaps the
 stock file for a curated alternative build of the same base model, for example an abliterated Bonsai 2.5. `<model>` then names the **base**
@@ -83,18 +82,6 @@ Where models live: the dotLLM store `~/.dotllm/models/` (`DOTLLM_MODELS_DIR` rel
 (`HF_HUB_CACHE`, `HF_HOME`, else `~/.cache/huggingface/hub`; read in place, never re-downloaded) and the ollama store.
 `dotllm list --paths` shows where each file is. A Hugging Face safetensors directory is also accepted by `run`/`chat`, on the CPU only
 (an explicit GPU request for one is an error).
-
-**Neutrino-2 (#2511).** Fermion Research's 4.8 GB `FermionResearch/Neutrino-2` runs from its two `.weights` containers with **no GGUF**: `dotllm run|chat|serve
-FermionResearch/Neutrino-2 --device cpu|vulkan`. The containers are detected by their magic bytes (`FV51MAC1` / `FERMV510`), whatever they are named, and read
-in place (the Vulkan load takes the direct disk-to-device route of `DirectWeightStore`). The model geometry is the Hugging Face config the Mac container
-embeds; the tokenizer (`tokenizer.json`) and the Jinja chat template (`chat_template.jinja`) are the files Fermion ships beside the containers. A missing
-tokenizer or template is refused by name; dotLLM never borrows another model's. If you only have the containers, put those two files in a folder and set
-`DOTLLM_NEUTRINO2_COMPANION_DIR` to it (it fills only what the model folder lacks). Download the release yourself (`hf download FermionResearch/Neutrino-2`,
-Fermion Community License 1.1): the id is never auto-pulled, and `--auto-pull` does not apply. `--device cuda` is refused (CUDA host: #2510), never run on the CPU;
-`--device auto` skips CUDA. `--lora` / `POST /v1/lora/load` adapters (LoRA and DoRA, every site) work on both devices. GGUF-only flags (`--tensor-overlay`,
-`--mtp-head`, `--dflash`, `--dspark`, `--image`) are refused with a message. The chat template ends a prompt without a generation prefix unless
-`reasoning_effort` is `none` (or `enable_thinking` false): the model then writes its own message header. Generation stops on the release's declared EOS
-(`<|content_model_end_sampling|>`) and on the message terminator `<|end_message|>` (taken from the release's `tokenizer.json` added tokens; the Inkling-2-Mini GGUF path adds it the same way). Companion directory and the container formats: [NEUTRINO2_FORMAT.md](NEUTRINO2_FORMAT.md).
 
 ## Device selection
 
@@ -965,7 +952,6 @@ Some variables are read at process start, others per model load - set them befor
 | Variable | Default | Effect |
 |---|---|---|
 | `DOTLLM_MODELS_DIR` | `~/.dotllm/models` | Directory of the dotLLM model store (`model pull` target, `list` source). |
-| `DOTLLM_NEUTRINO2_COMPANION_DIR` | unset | Folder with Neutrino-2's `tokenizer.json` and `chat_template.jinja` (optionally `config.json`), used for any of them the model folder lacks (#2511). |
 | `DOTLLM_PROFILES_DIR` | `~/.dotllm/profiles` | Where `model create` stores profiles. |
 | `HF_ENDPOINT` | `https://huggingface.co` | Hub base URL the downloader resolves files against (huggingface_hub's own variable; mirrors, and tests pointing at a dead port). |
 | `DOTLLM_VARIANTS_FILE` | `~/.dotllm/variants.json` | Override/extension of the embedded model variants index (`--variant`): an entry with the same base, quant, variant and source replaces the built-in one, others are added. A malformed file is an error. |
@@ -1144,7 +1130,9 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_CUDA_MOE_DEVICE_ROUTING` | False keeps decode routing on the host (the device-routed body's reference, #1182; DOTLLM_CUDA_MOE_DEVICE_ROUTING=0). | `CudaMoeFfn.cs` |
 | `DOTLLM_CUDA_MOE_GRAPH` | Captures single-token decode of MoE models into a CUDA graph (#1210). On by default with UseGraphCapture; DOTLLM_CUDA_MOE_GRAPH=0 keeps the eager body (A/B). | `CudaTransformerModel.cs` |
 | `DOTLLM_CUDA_MOE_MMQ` | DOTLLM_CUDA_MOE_MMQ=0 keeps the widen fallback (A/B, diagnosis). | `CudaKernels.MoeMmq.cs` |
+| `DOTLLM_CUDA_MOE_SPLIT_ORDER` | #2292: how the GPU expert set is chosen, from DOTLLM_CUDA_MOE_SPLIT_ORDER: rows (default) puts the experts with the most rows on the GPU (each streamed expert costs the same link time but saves CPU time in proportion to its row... | `CudaMoeExpertStream.cs` |
 | `DOTLLM_CUDA_MOE_STREAM` | GPU leg for multi-token calls of CPU-expert layers (#1202); DOTLLM_CUDA_MOE_STREAM=0 keeps them on the CPU. | `CudaTransformerModel.cs` |
+| `DOTLLM_CUDA_MOE_STREAM_PAGEABLE` | DOTLLM_CUDA_MOE_STREAM_PAGEABLE=1: stream from pageable memory when page-locking fails (diagnostic; correctness only, no overlap). | `CudaMoeExpertStream.cs` |
 | `DOTLLM_CUDA_MTP_KV` | Environment switch for the MTP head's KV format (issue #1095): f32 stores it in F32, the pre-#1095 layout. It exists only as the reference arm of the acceptance-rate A/B; FP32 storage is not a serving fallback (#1107). | `CudaQwen3HybridDenseTransformerModel.cs` |
 | `DOTLLM_CUDA_MUSE_F32_RESIDUAL` | BitNet's residual stream exceeds FP16 range in deep layers, so it carries the residual in FP32 (overflow->NaN otherwise). Muse Glimmer: F16 residual by default (CLAUDE.md precision rule 1); DOTLLM_CUDA_MUSE_F32_RESIDUAL=1 is a... | `CudaTransformerModel.cs` |
 | `DOTLLM_CUDA_MUSE_STEP_GRAPH` | (not described in source) | `CudaTransformerModel.StepGraph.cs` |
@@ -1277,6 +1265,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_N2_HASH_BIN` | Diagnostic (#2498 sweep): DOTLLM_N2_HASH_BIN replaces the committed table with another 65,536 x u16 code table. | `Neutrino2TrellisHash.cs` |
 | `DOTLLM_N2_SIDE_SRC` | The runtime reads the server side tensors: bf16/f32 natives are bit-identical to the Mac copies, but the router and the loop message gates are q8_g64 there (~2.5% relative error vs the Mac originals). Default = server (what the... | `Inkling2TransformerModel.Neutrino2.cs` |
 | `DOTLLM_NEMOTRON_MOE_GROUPED` | DOTLLM_NEMOTRON_MOE_GROUPED=0 forces the per-token MoE body for every batch size (the reference arm for #1039). Settable from tests. | `NemotronHTransformerModel.cs` |
+| `DOTLLM_NEUTRINO2_COMPANION_DIR` | Environment variable naming the documented minimal companion directory: a folder with tokenizer.json and chat_template.jinja (and optionally config.json), used for any companion file the container directory does not hold. The c... | `Neutrino2Distribution.cs` |
 | `DOTLLM_Q4E_DIAG_NOISE` | 512-expert softmax MoE: router softmax over ALL experts -> top-k -> renormalise; routed experts + shared expert x sigmoid(gate). Diagnostic (#873): relative noise amplitude injected into every MoE-layer input before routing (de... | `Qwen4ExpTransformerModel.cs` |
 | `DOTLLM_R4_DECODE_KQUANT` | Minimum row byte stride for R4 interleaving to be beneficial. Below this, 4 rows span &lt; 4KB (1 page) and the hardware prefetcher handles the original stride efficiently. Above this, R4 contiguity avoids cross-page TLB misses... | `TransformerModel.cs` |
 | `DOTLLM_TENSOR_DUMP_DIR` | Env-controlled tensor stats dumper for layer-by-layer parity diffs against llama.cpp. Default off (no env var = no output, no allocation, no per-tensor branch cost). Enable by setting DOTLLM_TENSOR_DUMP=1 to write to stderr, or... | `TensorDump.cs` |

@@ -231,6 +231,10 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
     private DotLLM.Models.Architectures.MoeLayerWeights? _legMoe;
     private nint _legTopk;
     private int _legSeqLen, _legFirst, _legAssignments;
+    private bool[]? _legMask;
+
+    /// <summary>Test mutant (#2292): a masked CPU leg ignores the mask and computes every expert, so the GPU's experts are counted twice.</summary>
+    internal static bool TestMaskMutant { get; set; }
     private double _legMs;
 
     /// <summary>
@@ -241,15 +245,16 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
     /// <param name="hostTopkIdx">Pinned host top-k ids.</param>
     /// <param name="topkCount">Number of ids at <paramref name="hostTopkIdx"/> the caller read (<c>seqLen * topK</c>); must equal what the leg derives.</param>
     /// <param name="seqLen">Tokens in the call.</param>
-    /// <param name="firstExpert">First expert id the CPU leg owns.</param>
-    internal void BeginCompute(DotLLM.Models.Architectures.MoeLayerWeights moe, nint hostTopkIdx, int topkCount, int seqLen, int firstExpert)
+    /// <param name="firstExpert">First expert id the CPU leg owns (ignored when <paramref name="gpuMask"/> is given).</param>
+    /// <param name="gpuMask">#2292: experts on the GPU leg (the CPU leg owns the rest); null = the id split at <paramref name="firstExpert"/>. Read by the leg thread until <see cref="EndCompute"/> or <see cref="AbandonCompute"/>: the caller must not change it before.</param>
+    internal void BeginCompute(DotLLM.Models.Architectures.MoeLayerWeights moe, nint hostTopkIdx, int topkCount, int seqLen, int firstExpert, bool[]? gpuMask = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (topkCount != seqLen * moe.NumExpertsPerTok)
             throw new ArgumentException($"top-k id count {topkCount} != seqLen {seqLen} x topK {moe.NumExpertsPerTok}.", nameof(topkCount));
         AbandonCompute();
         _legThread ??= StartLegThread();
-        _legMoe = moe; _legTopk = hostTopkIdx; _legSeqLen = seqLen; _legFirst = firstExpert; _legError = null;
+        _legMoe = moe; _legTopk = hostTopkIdx; _legSeqLen = seqLen; _legFirst = firstExpert; _legMask = gpuMask; _legError = null;
         _legPending = true;
         _legGo.Release();
         Trace("begin-compute");
@@ -270,7 +275,7 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
                     if (TestLegThrow) throw new InvalidOperationException("injected CPU-leg failure");
                     long t0 = Stopwatch.GetTimestamp();
                     var moe = _legMoe!;
-                    Compute(moe, new ReadOnlySpan<int>((void*)_legTopk, _legSeqLen * moe.NumExpertsPerTok), _legSeqLen, _legFirst, out _legAssignments);
+                    Compute(moe, new ReadOnlySpan<int>((void*)_legTopk, _legSeqLen * moe.NumExpertsPerTok), _legSeqLen, _legFirst, out _legAssignments, gpuMask: _legMask);
                     _legMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
                     Trace("leg-end");
                 }
@@ -315,13 +320,15 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
     }
 
     /// <summary>
-    /// Computes the weighted routed sum of the experts with id <c>&gt;= <paramref name="firstExpert"/></c> on the CPU from
-    /// the inputs <see cref="EnqueueDownload"/> fetched. Assignments to lower experts contribute nothing (they run on the GPU).
+    /// Computes the weighted routed sum of the experts with id <c>&gt;= <paramref name="firstExpert"/></c> (or, with <paramref name="gpuMask"/>, of the
+    /// experts the mask leaves off the GPU) on the CPU from the inputs <see cref="EnqueueDownload"/> fetched. Assignments to the GPU's experts contribute nothing.
     /// </summary>
     /// <returns>The host F32 rows <c>[seqLen, hidden]</c>, valid until the next call.</returns>
     public ReadOnlySpan<float> Compute(DotLLM.Models.Architectures.MoeLayerWeights moe, ReadOnlySpan<int> topkIdx, int seqLen,
-        int firstExpert, out int assignments, DotLLM.Core.Lora.ILoraAdapter? lora = null, int loraLayer = -1)
+        int firstExpert, out int assignments, DotLLM.Core.Lora.ILoraAdapter? lora = null, int loraLayer = -1, ReadOnlySpan<bool> gpuMask = default)
     {
+        bool masked = !gpuMask.IsEmpty;
+        if (masked && TestMaskMutant) { masked = false; firstExpert = 0; }   // test mutant: the leg ignores the mask and recomputes the GPU's experts too
         long t0 = Stopwatch.GetTimestamp();
         int hidden = moe.HiddenSize, k = moe.NumExpertsPerTok, numExperts = moe.NumExperts, inter = moe.IntermediateSize;
         if (lora is not null && TestLoraMutant != LoraMutant.None) lora = new MutatedAdapter(lora, TestLoraMutant, numExperts);
@@ -342,7 +349,7 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
             for (int i = 0; i < total; i++)
             {
                 int e = topkIdx[i];
-                if (e >= firstExpert)
+                if (masked ? !gpuMask[e] : e >= firstExpert)
                 {
                     cursors[e + 1]++;
                     assignments++;
@@ -363,7 +370,7 @@ internal sealed unsafe class CudaMoeHostExperts : IDisposable
             for (int i = 0; i < total; i++)
             {
                 int e = topkIdx[i];
-                if (e < firstExpert) continue;
+                if (masked ? gpuMask[e] : e < firstExpert) continue;
                 int pos = fill[e]++;
                 bucketTokens[pos] = i / k;
                 bucketSlots[pos] = i % k;
