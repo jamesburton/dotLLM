@@ -113,6 +113,12 @@ public record InferenceOptions
     public StopGate? ReasoningStopGate { get; init; }
 
     /// <summary>
+    /// A message-terminator token that ends the turn only outside a thinking message (Inkling 2 / Neutrino-2 <c>&lt;|end_message|&gt;</c>, #2527).
+    /// Null = every end-of-generation token always stops. No property initializer: this type may be deserialized through a source-generated context.
+    /// </summary>
+    public TokenStopGate? TokenStopGate { get; init; }
+
+    /// <summary>
     /// Entries of <see cref="StopSequences"/> exempt from <see cref="ReasoningStopGate"/> (template control
     /// tokens such as <c>&lt;|im_end|&gt;</c> that must end the turn wherever they appear).
     /// </summary>

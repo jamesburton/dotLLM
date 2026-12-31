@@ -14,6 +14,7 @@ using DotLLM.Models.Architectures;
 using DotLLM.Models.Gguf;
 using DotLLM.Tokenizers;
 using DotLLM.Tokenizers.ChatTemplates;
+using DotLLM.Tokenizers.Reasoning;
 using DotLLM.Tokenizers.ToolCallParsers;
 using Spectre.Console;
 using Spectre.Console.Cli;
@@ -1095,6 +1096,19 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         bool verbose)
         => GenerateAndHandleToolCallsInner(generator, chatTemplate, options, history, tools, toolCallParser, toolChoice, verbose, 0);
 
+    /// <summary>Writes the reasoning part of a split chunk dimmed, on its own lines, before the answer.</summary>
+    private static void WriteReasoningChunk(ReasoningChunk chunk, ref bool started)
+    {
+        if (chunk.Reasoning.Length == 0)
+            return;
+        if (!started)
+        {
+            AnsiConsole.Markup("[dim]thinking: [/]");
+            started = true;
+        }
+        AnsiConsole.Markup($"[dim]{Markup.Escape(chunk.Reasoning)}[/]");
+    }
+
     private static async Task GenerateAndHandleToolCallsInner(
         TextGenerator generator,
         IChatTemplate chatTemplate,
@@ -1113,6 +1127,15 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         };
         string prompt = chatTemplate.Apply(history, templateOptions);
 
+        // Inkling 2 / Neutrino-2 (#2527): thinking and answer arrive as separate messages; <|end_message|> ends the turn only after the answer.
+        // The thinking is shown dimmed and kept out of the answer text (and so out of the history).
+        IReasoningSplitter? splitter = null;
+        if (chatTemplate is JinjaChatTemplate { ReasoningMarkup: ReasoningMarkup.Inkling2Message })
+        {
+            splitter = new Inkling2Splitter();
+            options = options with { TokenStopGate = new TokenStopGate(ReasoningMarkups.Inkling2EndMessage, ReasoningMarkups.Inkling2ThinkingOpen) };
+        }
+
         if (verbose)
             AnsiConsole.MarkupLine($"[dim grey][[verbose]] prompt ({prompt.Length} chars):\n{Markup.Escape(prompt)}[/]");
 
@@ -1130,16 +1153,31 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
         InferenceTimings timings = default;
         int promptTokenCount = 0;
 
+        bool reasoningStarted = false, answerStarted = false;
         await foreach (var token in generator.GenerateStreamingTokensAsync(prompt, options))
         {
             if (tokenCount == 0 && token.Text.Length > 0)
                 firstTokenTicks = sw.ElapsedTicks;
 
-            bool suppress = accumulator?.Append(token.Text) ?? false;
-            if (!suppress)
-                Console.Write(token.Text);
+            string shown = token.Text;
+            if (splitter is not null)
+            {
+                var chunk = splitter.Feed(token.Text);
+                WriteReasoningChunk(chunk, ref reasoningStarted);
+                shown = chunk.Content;
+            }
 
-            sb.Append(token.Text);
+            if (reasoningStarted && !answerStarted && shown.Length > 0)
+            {
+                Console.WriteLine();
+                answerStarted = true;
+            }
+
+            bool suppress = accumulator?.Append(shown) ?? false;
+            if (!suppress)
+                Console.Write(shown);
+
+            sb.Append(shown);
             if (token.FinishReason is null || token.Text.Length > 0)
                 tokenCount++;
             if (token.FinishReason.HasValue)
@@ -1148,6 +1186,16 @@ internal sealed class ChatCommand : AsyncCommand<ChatCommand.Settings>
                 timings = token.Timings ?? default;
                 promptTokenCount = timings.PrefillTokenCount;
             }
+        }
+
+        if (splitter is not null)
+        {
+            var tail = splitter.Finish();
+            WriteReasoningChunk(tail, ref reasoningStarted);
+            if (reasoningStarted && !answerStarted && tail.Content.Length > 0)
+                Console.WriteLine();
+            Console.Write(tail.Content);
+            sb.Append(tail.Content);
         }
 
         sw.Stop();
