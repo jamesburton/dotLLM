@@ -428,6 +428,7 @@ public sealed class Neutrino2LoadPathTests : IDisposable
         var all = DotLLM.Engine.Samplers.StopConditions.EndOfGenerationTokens.Resolve(tok);
         Assert.Contains(EosB, all);
         Assert.Contains(EndMessage, all);
+        Assert.Equal("", tok.DecodeToken(tok.BosTokenId));   // the chat-template factory renders the BOS text through this call
         Assert.Equal(-1, tok.BosTokenId);   // the vocabulary names <|endoftext|>-style tokens in other releases; this one declares no BOS
     }
 
