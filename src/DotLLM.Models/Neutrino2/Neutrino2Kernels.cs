@@ -64,6 +64,7 @@ internal static unsafe class Neutrino2Kernels
     // ------------------------------------------------------------------ nf4
 
     /// <summary>32 nf4 codes (16 bytes, even element in the low nibble) times <paramref name="s"/> into <paramref name="dst"/>.</summary>
+    /// <remarks>Written flat on purpose: nested inlined helpers ran the row loops out of the JIT's inline budget (4-5x slower).</remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Nf4x32Avx2(byte* src, float* dst, Vector256<float> s, Vector256<float> tLo, Vector256<float> tHi)
     {
@@ -72,19 +73,13 @@ internal static unsafe class Neutrino2Kernels
         Vector128<byte> lo = Sse2.And(raw, m);
         Vector128<byte> hi = Sse2.And(Sse2.ShiftRightLogical(raw.AsUInt16(), 4).AsByte(), m);
         Vector128<byte> c0 = Sse2.UnpackLow(lo, hi), c1 = Sse2.UnpackHigh(lo, hi);
-        Nf4x8Avx2(c0, dst, s, tLo, tHi);
-        Nf4x8Avx2(Sse2.ShiftRightLogical128BitLane(c0, 8), dst + 8, s, tLo, tHi);
-        Nf4x8Avx2(c1, dst + 16, s, tLo, tHi);
-        Nf4x8Avx2(Sse2.ShiftRightLogical128BitLane(c1, 8), dst + 24, s, tLo, tHi);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Nf4x8Avx2(Vector128<byte> codes, float* dst, Vector256<float> s, Vector256<float> tLo, Vector256<float> tHi)
-    {
-        Vector256<int> idx = Avx2.ConvertToVector256Int32(codes);
-        Vector256<float> a = Avx2.PermuteVar8x32(tLo, idx), b = Avx2.PermuteVar8x32(tHi, idx);   // vpermps reads the low 3 index bits
-        Vector256<float> lv = Avx.BlendVariable(a, b, Avx2.ShiftLeftLogical(idx, 28).AsSingle());   // bit 3 selects the upper half
-        Avx.Store(dst, Avx.Multiply(s, lv));
+        // vpermps reads the low 3 index bits; bit 3 (moved to the sign bit) selects the upper half of the 16 levels
+        Vector256<int> i0 = Avx2.ConvertToVector256Int32(c0), i1 = Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(c0, 8));
+        Vector256<int> i2 = Avx2.ConvertToVector256Int32(c1), i3 = Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(c1, 8));
+        Avx.Store(dst, Avx.Multiply(s, Avx.BlendVariable(Avx2.PermuteVar8x32(tLo, i0), Avx2.PermuteVar8x32(tHi, i0), Avx2.ShiftLeftLogical(i0, 28).AsSingle())));
+        Avx.Store(dst + 8, Avx.Multiply(s, Avx.BlendVariable(Avx2.PermuteVar8x32(tLo, i1), Avx2.PermuteVar8x32(tHi, i1), Avx2.ShiftLeftLogical(i1, 28).AsSingle())));
+        Avx.Store(dst + 16, Avx.Multiply(s, Avx.BlendVariable(Avx2.PermuteVar8x32(tLo, i2), Avx2.PermuteVar8x32(tHi, i2), Avx2.ShiftLeftLogical(i2, 28).AsSingle())));
+        Avx.Store(dst + 24, Avx.Multiply(s, Avx.BlendVariable(Avx2.PermuteVar8x32(tLo, i3), Avx2.PermuteVar8x32(tHi, i3), Avx2.ShiftLeftLogical(i3, 28).AsSingle())));
     }
 
     /// <summary>Portable form of <see cref="Nf4x32Avx2"/>: one 256-entry pair-table load per byte, then one multiply per weight.</summary>
@@ -163,6 +158,7 @@ internal static unsafe class Neutrino2Kernels
     /// <c>[N/32][K/G][32]</c>), bit-identical to <see cref="Neutrino2Codecs.DecodeNfRow"/>. <paramref name="k"/> and
     /// <paramref name="group"/> must be multiples of 64.
     /// </summary>
+    [SkipLocalsInit]
     internal static void DecodeNf5RowMac(byte* pay, Half* sc, int group, int k, int row, float* dst, Neutrino2Tier tier = Neutrino2Tier.Auto)
     {
         if ((k & 63) != 0 || (group & 63) != 0 || k % group != 0) throw new ArgumentException("nf5 Mac rows need K and the group to be multiples of 64.");
@@ -171,6 +167,15 @@ internal static unsafe class Neutrino2Kernels
         byte* b = pay + ((long)tr * pairs) * 1280;
         Half* scRow = sc + ((long)tr * groups) * 32 + r;
         float* lv = Lv5;
+        byte* codes = stackalloc byte[64];
+        Vector128<byte> nib = Vector128.Create((byte)0x0F);
+        Vector256<int> sel8 = Vector256.Create(1, 2, 4, 8, 16, 32, 64, 128);
+        Vector512<int> sel16 = default; Vector512<float> ta = default, tb = default;
+        if (tier == Neutrino2Tier.Avx512)
+        {
+            sel16 = Vector512.Create(1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768);
+            ta = Avx512F.LoadVector512(lv); tb = Avx512F.LoadVector512(lv + 16);
+        }
         for (int g = 0; g < groups; g++)
         {
             float s = (float)scRow[(long)g * 32];
@@ -178,29 +183,33 @@ internal static unsafe class Neutrino2Kernels
             {
                 byte* left = b + r * 16, right = b + 512 + r * 16;
                 ulong hi = Unsafe.ReadUnaligned<ulong>(b + 1024 + r * 8);
-                if (tier == Neutrino2Tier.Avx512)
+                if (tier != Neutrino2Tier.Scalar)
                 {
-                    Vector512<float> sv = Vector512.Create(s), ta = Avx512F.LoadVector512(lv), tb = Avx512F.LoadVector512(lv + 16);
-                    Nibbles32(left, out Vector128<byte> c0, out Vector128<byte> c1);
-                    Nf5x16Avx512(c0, (uint)hi, dst, sv, ta, tb);
-                    Nf5x16Avx512(c1, (uint)(hi >> 16), dst + 16, sv, ta, tb);
-                    Nibbles32(right, out c0, out c1);
-                    Nf5x16Avx512(c0, (uint)(hi >> 32), dst + 32, sv, ta, tb);
-                    Nf5x16Avx512(c1, (uint)(hi >> 48), dst + 48, sv, ta, tb);
-                }
-                else if (tier == Neutrino2Tier.Avx2)
-                {
-                    Vector256<float> sv = Vector256.Create(s);
-                    Nibbles32(left, out Vector128<byte> c0, out Vector128<byte> c1);
-                    Nf5x8Avx2(c0, (uint)hi, dst, sv, lv);
-                    Nf5x8Avx2(Sse2.ShiftRightLogical128BitLane(c0, 8), (uint)(hi >> 8), dst + 8, sv, lv);
-                    Nf5x8Avx2(c1, (uint)(hi >> 16), dst + 16, sv, lv);
-                    Nf5x8Avx2(Sse2.ShiftRightLogical128BitLane(c1, 8), (uint)(hi >> 24), dst + 24, sv, lv);
-                    Nibbles32(right, out c0, out c1);
-                    Nf5x8Avx2(c0, (uint)(hi >> 32), dst + 32, sv, lv);
-                    Nf5x8Avx2(Sse2.ShiftRightLogical128BitLane(c0, 8), (uint)(hi >> 40), dst + 40, sv, lv);
-                    Nf5x8Avx2(c1, (uint)(hi >> 48), dst + 48, sv, lv);
-                    Nf5x8Avx2(Sse2.ShiftRightLogical128BitLane(c1, 8), (uint)(hi >> 56), dst + 56, sv, lv);
+                    // the 64 low nibbles in element order, staged in 64 stack bytes (flat loops below: see Nf4x32Avx2)
+                    Vector128<byte> raw = Sse2.LoadVector128(left), lo4 = Sse2.And(raw, nib), hi4 = Sse2.And(Sse2.ShiftRightLogical(raw.AsUInt16(), 4).AsByte(), nib);
+                    Sse2.Store(codes, Sse2.UnpackLow(lo4, hi4)); Sse2.Store(codes + 16, Sse2.UnpackHigh(lo4, hi4));
+                    raw = Sse2.LoadVector128(right); lo4 = Sse2.And(raw, nib); hi4 = Sse2.And(Sse2.ShiftRightLogical(raw.AsUInt16(), 4).AsByte(), nib);
+                    Sse2.Store(codes + 32, Sse2.UnpackLow(lo4, hi4)); Sse2.Store(codes + 48, Sse2.UnpackHigh(lo4, hi4));
+                    if (tier == Neutrino2Tier.Avx512)
+                    {
+                        Vector512<float> sv = Vector512.Create(s);
+                        for (int h = 0; h < 4; h++)
+                        {
+                            Vector512<int> bit = Vector512.Equals(Avx512F.And(Vector512.Create((int)((hi >> (16 * h)) & 0xFFFF)), sel16), sel16);
+                            Vector512<int> idx = Avx512F.Or(Avx512F.ConvertToVector512Int32(Sse2.LoadVector128(codes + 16 * h)), Avx512F.And(bit, Vector512.Create(16)));
+                            Avx512F.Store(dst + 16 * h, Avx512F.Multiply(sv, Avx512F.PermuteVar16x32x2(ta, idx, tb)));   // vpermi2ps: one lookup in the 32-level table
+                        }
+                    }
+                    else
+                    {
+                        Vector256<float> sv = Vector256.Create(s);
+                        for (int h = 0; h < 8; h++)
+                        {
+                            Vector256<int> bit = Avx2.CompareEqual(Avx2.And(Vector256.Create((int)((hi >> (8 * h)) & 0xFF)), sel8), sel8);
+                            Vector256<int> idx = Avx2.Or(Avx2.ConvertToVector256Int32(Sse2.LoadScalarVector128((ulong*)(codes + 8 * h)).AsByte()), Avx2.And(bit, Vector256.Create(16)));
+                            Avx.Store(dst + 8 * h, Avx.Multiply(sv, Avx2.GatherVector256(lv, idx, 4)));
+                        }
+                    }
                 }
                 else
                 {
@@ -214,35 +223,6 @@ internal static unsafe class Neutrino2Kernels
                 }
             }
         }
-    }
-
-    /// <summary>Splits 16 bytes into 32 nibble codes in element order (even element = low nibble).</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Nibbles32(byte* src, out Vector128<byte> c0, out Vector128<byte> c1)
-    {
-        Vector128<byte> raw = Sse2.LoadVector128(src);
-        Vector128<byte> m = Vector128.Create((byte)0x0F);
-        Vector128<byte> lo = Sse2.And(raw, m);
-        Vector128<byte> hi = Sse2.And(Sse2.ShiftRightLogical(raw.AsUInt16(), 4).AsByte(), m);
-        c0 = Sse2.UnpackLow(lo, hi); c1 = Sse2.UnpackHigh(lo, hi);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Nf5x8Avx2(Vector128<byte> lowCodes, uint hiBits, float* dst, Vector256<float> s, float* lv)
-    {
-        Vector256<int> sel = Vector256.Create(1, 2, 4, 8, 16, 32, 64, 128);
-        Vector256<int> bit = Avx2.CompareEqual(Avx2.And(Vector256.Create((int)(hiBits & 0xFF)), sel), sel);
-        Vector256<int> idx = Avx2.Or(Avx2.ConvertToVector256Int32(lowCodes), Avx2.And(bit, Vector256.Create(16)));
-        Avx.Store(dst, Avx.Multiply(s, Avx2.GatherVector256(lv, idx, 4)));
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Nf5x16Avx512(Vector128<byte> lowCodes, uint hiBits, float* dst, Vector512<float> s, Vector512<float> ta, Vector512<float> tb)
-    {
-        Vector512<int> sel = Vector512.Create(1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768);
-        Vector512<int> bit = Vector512.Equals(Avx512F.And(Vector512.Create((int)(hiBits & 0xFFFF)), sel), sel);
-        Vector512<int> idx = Avx512F.Or(Avx512F.ConvertToVector512Int32(lowCodes), Avx512F.And(bit, Vector512.Create(16)));
-        Avx512F.Store(dst, Avx512F.Multiply(s, Avx512F.PermuteVar16x32x2(ta, idx, tb)));   // vpermi2ps: one lookup in the 32-level table
     }
 
     // ------------------------------------------------------------------ nf3 (server)
@@ -478,13 +458,27 @@ internal static unsafe class Neutrino2Kernels
         Vector256<float> s2 = Vector256.Create(1f, 1f, -1f, -1f, 1f, 1f, -1f, -1f);
         Vector256<float> s4 = Vector256.Create(1f, 1f, 1f, 1f, -1f, -1f, -1f, -1f);
         Vector256<int> p1 = Vector256.Create(1, 0, 3, 2, 5, 4, 7, 6), p2 = Vector256.Create(2, 3, 0, 1, 6, 7, 4, 5), p4 = Vector256.Create(4, 5, 6, 7, 0, 1, 2, 3);
-        for (int i = 0; i < m; i += 8)
+        if (Avx2.IsSupported)
         {
-            Vector256<float> a = Vector256.Load(v + i);
-            a = Vector256.Shuffle(a, p1) + a * s1;
-            a = Vector256.Shuffle(a, p2) + a * s2;
-            a = Vector256.Shuffle(a, p4) + a * s4;
-            a.Store(v + i);
+            for (int i = 0; i < m; i += 8)
+            {
+                Vector256<float> a = Vector256.Load(v + i);
+                a = Avx2.PermuteVar8x32(a, p1) + a * s1;
+                a = Avx2.PermuteVar8x32(a, p2) + a * s2;
+                a = Avx2.PermuteVar8x32(a, p4) + a * s4;
+                a.Store(v + i);
+            }
+        }
+        else
+        {
+            for (int i = 0; i < m; i += 8)
+            {
+                Vector256<float> a = Vector256.Load(v + i);
+                a = Vector256.Shuffle(a, p1) + a * s1;
+                a = Vector256.Shuffle(a, p2) + a * s2;
+                a = Vector256.Shuffle(a, p4) + a * s4;
+                a.Store(v + i);
+            }
         }
         for (int h = 8; h < m; h <<= 1)
             for (int i = 0; i < m; i += h << 1)

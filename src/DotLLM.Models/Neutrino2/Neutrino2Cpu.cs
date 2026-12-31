@@ -66,6 +66,36 @@ internal sealed unsafe class Neutrino2Cpu : IDisposable
     /// <summary>Pointer to a <see cref="PinnedLut"/> array.</summary>
     internal static sbyte* Pointer(sbyte[] pinnedLut) => (sbyte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(pinnedLut));
 
+    /// <summary>
+    /// Touches one byte per 4 KiB page of the entries of <paramref name="w"/> that <paramref name="wanted"/> selects, on a few threads,
+    /// so the first tokens do not take a soft page fault on every weight page they read (#2508: a 48-token run took 1.0 M faults,
+    /// with up to 28 decode workers contending on them). Returns the bytes touched. <c>DOTLLM_N2_POPULATE=0</c> skips it.
+    /// </summary>
+    internal static long Populate(Neutrino2Weights w, Func<Neutrino2Entry, bool> wanted)
+    {
+        if (Environment.GetEnvironmentVariable("DOTLLM_N2_POPULATE") == "0") return 0;
+        const long Step = 8L << 20;
+        var chunks = new List<(nint Ptr, long Bytes)>();
+        long total = 0;
+        foreach (var e in w.Entries)
+        {
+            if (e.Bytes <= 0 || !wanted(e)) continue;
+            nint p = (nint)w.Pointer(e);
+            for (long o = 0; o < e.Bytes; o += Step) chunks.Add((p + (nint)o, Math.Min(Step, e.Bytes - o)));
+            total += e.Bytes;
+        }
+        long sink = 0;
+        Parallel.For(0, chunks.Count, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2) }, i =>
+        {
+            byte* p = (byte*)chunks[i].Ptr; long n = chunks[i].Bytes, s = 0;
+            for (long o = 0; o < n; o += 4096) s += p[o];
+            s += p[n - 1];
+            Interlocked.Add(ref sink, s);
+        });
+        GC.KeepAlive(sink);
+        return total;
+    }
+
     public void Dispose()
     {
         nint blk = Interlocked.Exchange(ref _cached, 0);

@@ -208,6 +208,13 @@ public sealed unsafe partial class Inkling2TransformerModel
             }
         }
         Neutrino2Groups = groups;
+        // #2508: fault the weight pages in once, in parallel, instead of one soft fault per page under the decode workers. The server
+        // file holds the experts and the head; of the Mac file only the attention, vocabulary, rotation and side entries are read
+        // (its interleaved "moe" payload, 3.9 GiB, is never touched).
+        if ((groups & (Neutrino2Groups.Experts | Neutrino2Groups.Vocab)) != 0)
+            Neutrino2Cpu.Populate(srv, e => (groups & Neutrino2Groups.Experts) != 0 || e.Group == "head");
+        if ((groups & (Neutrino2Groups.Attention | Neutrino2Groups.Vocab | Neutrino2Groups.Side)) != 0)
+            Neutrino2Cpu.Populate(mac, e => !e.Name.Contains(".moe.", StringComparison.Ordinal) && !e.Name.Contains("cb128k", StringComparison.Ordinal));
     }
 
     /// <summary>
