@@ -67,6 +67,53 @@ public sealed class DeterministicModeTests : IDisposable
         Assert.Equal(cheap.Text, costly.Text);
     }
 
+    // #2239 M2 x #2479: the confidence gate also applies to pinned greedy requests, through the clock-free rule, so greedy text and round shapes still repeat.
+
+    private static (string Text, int Drafts, int Steps) RunConf(bool costly, float conf, bool gateOn, int maxTokens = 64)
+    {
+        using var model = new MtpSpeculativeDecoderTests.MockMtpModel(Next, Next, supportsMtp: true, supportsArgMax: true)
+        {
+            ComputeMemoryBytes = 8L << 30,
+            DraftConfidence = _ => conf,
+            OnTrunkForward = rows => Spin(rows == 1 ? 2 : (costly ? 6 + 6 * rows : 1 + rows / 4)),
+            OnDraftStep = () => Spin(costly ? 3 : 1),
+        };
+        var gen = new TextGenerator(model, new Tok(), mtpEnabled: true, mtpAdaptive: true, speculativeCandidates: 3);
+        var decoderOff = gateOn ? null : "0";
+        string? prior = Environment.GetEnvironmentVariable(MtpSpeculativeDecoder.DisableConfidenceGateEnvVar);
+        Environment.SetEnvironmentVariable(MtpSpeculativeDecoder.DisableConfidenceGateEnvVar, decoderOff);
+        try
+        {
+            var resp = gen.Generate("p", new InferenceOptions { MaxTokens = maxTokens, Temperature = 0f });
+            return (resp.Text, resp.Timings.SpeculativeDraftTokens, resp.Timings.SpeculativeSteps);
+        }
+        finally { Environment.SetEnvironmentVariable(MtpSpeculativeDecoder.DisableConfidenceGateEnvVar, prior); }
+    }
+
+    [Fact]
+    public void Unset_Greedy_ConfidenceGate_Applies_IdenticallyOnBothLatencyProfiles_AndAcrossRepeats()
+    {
+        using var _ = DeterministicMode.Override(null);
+        var ungated = RunConf(costly: false, conf: 0.3f, gateOn: false);
+        var runs = new[] { RunConf(false, 0.3f, true), RunConf(true, 0.3f, true), RunConf(false, 0.3f, true), RunConf(true, 0.3f, true) };
+        Assert.True(ungated.Drafts > 0, "premise: the request speculates");
+        foreach (var r in runs)
+        {
+            Assert.True(r.Drafts < ungated.Drafts, $"low confidence must cut the drafts ({r.Drafts} vs {ungated.Drafts} ungated): the rule never ran for a pinned greedy request");
+            Assert.Equal((runs[0].Drafts, runs[0].Steps, runs[0].Text), (r.Drafts, r.Steps, r.Text));   // no clock, so the cheap and costly profile and every repeat agree
+        }
+        Assert.Equal(ungated.Text, runs[0].Text);   // the emitted tokens are still the trunk's own greedy picks
+    }
+
+    [Fact]
+    public void Unset_Greedy_ConfidenceGate_HighConfidence_KeepsTheFullRound()
+    {
+        using var _ = DeterministicMode.Override(null);
+        var ungated = RunConf(costly: false, conf: 0.97f, gateOn: false);
+        var gated = RunConf(costly: false, conf: 0.97f, gateOn: true);
+        Assert.Equal((ungated.Drafts, ungated.Steps, ungated.Text), (gated.Drafts, gated.Steps, gated.Text));
+    }
+
     [Theory]
     [InlineData(4L << 30, 64)]   // below the 6 GiB size prior: small models lose with MTP (Tev1-4B 0.5x)
     [InlineData(8L << 30, 8)]    // under MinMaxTokens: too short to amortise the absorb

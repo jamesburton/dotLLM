@@ -90,7 +90,7 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
     internal const string DisableDraftArgMaxEnvVar = "DOTLLM_MTP_DRAFT_ARGMAX";
 
     /// <summary>
-    /// Take the draft token from <see cref="IModel.ForwardMtpArgMax"/> when the draft is unconstrained
+    /// Take the draft token from <see cref="IModel.ForwardMtpArgMax(IMtpState, int, int)"/> when the draft is unconstrained
     /// and the model reports <see cref="IModel.SupportsMtpArgMax"/> (issue #486) — one int from the
     /// device instead of a full-vocabulary logits row per draft step. Defaults to on unless
     /// <c>DOTLLM_MTP_DRAFT_ARGMAX=0</c>; tests flip it in-process. A constrained draft always takes
@@ -98,6 +98,23 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
     /// </summary>
     internal bool UseDraftArgMax { get; set; } =
         Environment.GetEnvironmentVariable(DisableDraftArgMaxEnvVar) != "0";
+
+    /// <summary>Env switch: <c>DOTLLM_MTP_CONF_GATE=0</c> turns the confidence-gated draft length off (#2239 M2).</summary>
+    internal const string DisableConfidenceGateEnvVar = "DOTLLM_MTP_CONF_GATE";
+
+    /// <summary>
+    /// Consult <see cref="DraftContinuation"/> after each head draft step and stop drafting early when it says the next draft is not worth its cost (#2239 M2).
+    /// Only for an unconstrained greedy head draft on a model with <see cref="IModel.SupportsMtpDraftConfidence"/> (the confidence comes from the device,
+    /// not a host copy of the logits row); external (SAM / constraint-forced) drafts are never gated. Defaults to on unless <c>DOTLLM_MTP_CONF_GATE=0</c>.
+    /// </summary>
+    internal bool UseDraftConfidenceGate { get; set; } =
+        Environment.GetEnvironmentVariable(DisableConfidenceGateEnvVar) != "0";
+
+    /// <summary>The continuation policy consulted by the confidence gate (normally the request's <see cref="MtpRoundController"/>); null = never truncate.</summary>
+    public IMtpDraftContinuation? DraftContinuation { get; set; }
+
+    /// <summary>Rounds the confidence gate cut short of the K they were given.</summary>
+    public int GatedTruncations { get; private set; }
 
     /// <summary>Env switch: <c>DOTLLM_DEVICE_GUMBEL=0</c> keeps the verify rows' Gumbel draw on the host (logits read back) even when the model can draw on the device.</summary>
     internal const string DisableDeviceGumbelEnvVar = "DOTLLM_DEVICE_GUMBEL";
@@ -128,7 +145,7 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
     /// <summary>Verify forwards whose rows were drawn on the device.</summary>
     internal int DeviceGumbelRounds { get; private set; }
 
-    /// <summary>Draft steps whose token came from <see cref="IModel.ForwardMtpArgMax"/>.</summary>
+    /// <summary>Draft steps whose token came from <see cref="IModel.ForwardMtpArgMax(IMtpState, int, int)"/>.</summary>
     internal int DraftArgMaxSteps { get; private set; }
 
     /// <summary>Rounds whose rejection was rolled back by a row snapshot instead of a replay.</summary>
@@ -256,6 +273,7 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
             // Issue #486: an unconstrained greedy draft needs only the argmax, which a GPU model can
             // reduce on the device. The decoder is greedy-only, so the constraint is the only gate.
             bool draftArgMax = draftConstraint is null && UseDraftArgMax && targetModel.SupportsMtpArgMax;
+            IMtpDraftContinuation? gate = draftArgMax && !external && UseDraftConfidenceGate && targetModel.SupportsMtpDraftConfidence ? DraftContinuation : null;
             if (external)
                 externalDrafts.Slice(0, k).CopyTo(draftTokens);
             try
@@ -263,9 +281,12 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
                 for (int i = 0; i < (external ? 0 : k); i++)
                 {
                     long fwdStart = EngineClock.GetTimestamp();
+                    float topProb = float.NaN;
                     if (draftArgMax)
                     {
-                        draftToken = targetModel.ForwardMtpArgMax(mtpState, draftToken, position + i);
+                        draftToken = gate is not null
+                            ? targetModel.ForwardMtpArgMax(mtpState, draftToken, position + i, out topProb)
+                            : targetModel.ForwardMtpArgMax(mtpState, draftToken, position + i);
                         draftTicks += EngineClock.GetTimestamp() - fwdStart;
                         DraftArgMaxSteps++;
                     }
@@ -286,6 +307,14 @@ public sealed class MtpSpeculativeDecoder : IMtpSpeculativeDecoder
                     draftTokens[i] = draftToken;
                     draftConstraint?.Advance(draftToken);
                     generatedIds.Add(draftToken);
+
+                    // #2239 M2: the draft just made is kept; the NEXT one is skipped when its expected extra tokens do not repay its extra round time.
+                    if (gate is not null && i + 1 < k && !gate.ContinueDrafting(i, topProb, k))
+                    {
+                        k = i + 1;
+                        GatedTruncations++;
+                        break;
+                    }
                 }
             }
             finally

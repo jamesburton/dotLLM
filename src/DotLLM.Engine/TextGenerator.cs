@@ -1050,6 +1050,7 @@ public sealed partial class TextGenerator
                 int[] extBuffer = hybrid is null ? [] : ArrayPool<int>.Shared.Rent(extWindow);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(Math.Max(_mtpCandidates, extWindow) + 1);
                 var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG, keepContextWhenClosed: mtpState!.KeepsContextWhilePlain) : null;
+                mtpDecoder.DraftContinuation = mtpCtl is not null ? mtpCtl : greedyPinned ? MtpFixedDraftRule.FromEnvironment() : null;   // #2239 M2: confidence-gated draft length (a no-op unless the model reports draft confidence); pinned greedy takes the clock-free rule so its text still repeats
                 MtpWarmUp.EnsureWarm(_model, kvCache, mtpState!, Math.Min(_mtpCandidates, _model.MtpMaxDraftTokens));   // block drafters: first-use pipelines before the timed rounds (#2430)
                 try
                 {
@@ -1661,6 +1662,7 @@ public sealed partial class TextGenerator
                 int[] extBuffer = hybrid is null ? [] : ArrayPool<int>.Shared.Rent(extWindow);
                 int[] specBuffer = ArrayPool<int>.Shared.Rent(Math.Max(_mtpCandidates, extWindow) + 1);
                 var mtpCtl = mtpGate is { } mtpG ? new MtpRoundController(mtpG.CostModel, _mtpCandidates, calibratePlain: mtpG.NeedsPlainReference(maxTokens - 1), gate: mtpG, keepContextWhenClosed: mtpState!.KeepsContextWhilePlain) : null;
+                mtpDecoder.DraftContinuation = mtpCtl is not null ? mtpCtl : greedyPinned ? MtpFixedDraftRule.FromEnvironment() : null;   // #2239 M2: confidence-gated draft length (a no-op unless the model reports draft confidence); pinned greedy takes the clock-free rule so its text still repeats
                 MtpWarmUp.EnsureWarm(_model, kvCache, mtpState!, Math.Min(_mtpCandidates, _model.MtpMaxDraftTokens));   // block drafters: first-use pipelines before the timed rounds (#2430)
                 try
                 {
