@@ -2438,3 +2438,18 @@ CPU gate on (adaptive default, `mtpTokens > 0` in every gate arm, cool starts 54
 `.docs/dflash_cpu_gate2.sh`): prompt 1 plain 5.78 / 5.63 against gate 6.93 / 7.05 tok/s (1.23x / 1.25x), prompt 3 plain 5.60 / 5.58 against 6.83 / 6.90 (1.22x / 1.24x).
 The earlier CPU gate arms never drafted (the size prior started every request on plain decode; `MtpGatePriorBytes` is now unbounded when a DFlash drafter is attached).
 The opt-in `VulkanMuseRealDFlashAcceptanceTests` passes (Vulkan within 10% of CPU tokens per round on 4 prompts, K=8, 16 min).
+
+### Budget-matched 2-branch verify: gate measurement (issue #2291, phase 3) -- NO-GO
+
+Design under test: verify `[anchor, A1..A(k-1), B1]` where B1 is the head's runner-up for the first draft step (same row count as K drafts: branch A loses its last draft). The issue's gate: build only if the head's runner-up equals the token the target emits often enough to predict >= +5% tokens per round at the same row count.
+
+Measured with `Qwen4ExpRowProbe branchgate all 256 <k>` (4 campaign prompts, 256 greedy tokens each, Vulkan Strix Halo, UD-Q4_K_M + Q8_0 head, host-logits draft path so the head's top-2 is visible; `MtpSpeculativeDecoder.FirstDraftLogitsHook`, a diagnostics hook that is null in production), 2026-12-18:
+
+| K | rounds | tokens/round | first draft rejected | rejected and runner-up == target token | rounds accepting all K | predicted gain (B1 only, A trimmed by one) | upper bound without the trim cost |
+|---|---|---|---|---|---|---|---|
+| 3 | 434 | 2.346 | 13.8% | 8.5% of rounds (62% of rejections) | 10.1% | -0.7% | +3.6% |
+| 4 | 433 | 2.333 | 15.0% | 8.5% of rounds (57% of rejections) | 2.3% | +2.7% | +3.7% |
+
+A hit turns a one-token round into at least two (B1, then the target's token after it); trimming A by a row costs a round that accepted every draft its bonus token. Even crediting B a second accepted token on every hit (P(hit) x 2 = 17% of rounds, +7.3% tokens per round before any cost) the trim of two rows at K = 4 costs the 29 four-token and 10 five-token rounds one or two tokens each (-4.9% tokens per round) and the head's extra draft step costs wall time. The gate is not met: **not built**. The first draft is already accepted 85-86% of the time, so there is little for a second branch to recover.
+
+Measured before the MTP draft confidence gate (#2373) landed, and the hook forces the host-logits draft path, which bypasses that gate (it only runs on the device-argmax path); the numbers describe the ungated first draft.
