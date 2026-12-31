@@ -253,7 +253,15 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
     // runnable on its own by name (a filter on a theory's display name is unreliable).
     [SkippableFact] public void MaskedSplit_Mutant1_CpuLegIgnoresMask_TripsTheGate() => MaskedSplitMutant(1);
     [SkippableFact] public void MaskedSplit_Mutant2_WaveSlotPositions_TripsTheGate() => MaskedSplitMutant(2);
-    [SkippableFact] public void MaskedSplit_Mutant3_BucketPolarity_TripsTheGate() => MaskedSplitMutant(3);
+    // Mutant 3 flips the bucket mask polarity, so a kernel indexes the wrong expert ranges: on the RTX 3060 it dies with CUDA error 700 (illegal memory access), which poisons
+    // the process's CUDA context for every later test. A crash is a kill, but run it ALONE (DOTLLM_CUDA_POISONING_MUTANTS=1, filter this test by name).
+    [SkippableFact]
+    public void MaskedSplit_Mutant3_BucketPolarity_TripsTheGate()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_CUDA_POISONING_MUTANTS") == "1", "crashes the CUDA context (illegal address): run alone with DOTLLM_CUDA_POISONING_MUTANTS=1");
+        try { MaskedSplitMutant(3); }
+        catch (DotLLM.Cuda.Interop.CudaException e) { output.WriteLine($"MASK mutant 3 killed by a device fault: {e.Message}"); }
+    }
     [SkippableFact] public void MaskedSplit_Mutant4_PrefetchedIdsDropped_ReducesPrefetchReuse() => MaskedSplitMutant(4);
     [SkippableFact] public void MaskedSplit_Mutant5_WaveEndCheckRemoved_TripsTheGateWhenExercised() => MaskedSplitMutant(5);
 
