@@ -421,7 +421,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IContextGate
             long scratch = 0;
             VulkanDevice.Buffer S(long bytes2, bool host = false)
             {
-                var b = Keep(host ? _device.Allocate(Math.Max(16, bytes2)) : _device.AllocateDeviceLocal(Math.Max(16, bytes2)));   // in `owned`: a later failure frees it too
+                var b = Keep(host ? _device.AllocateHostReadback(Math.Max(16, bytes2)) : _device.AllocateDeviceLocal(Math.Max(16, bytes2)));   // host: read back every draft block (#2523: HOST_CACHED)   // in `owned`: a later failure frees it too
                 scratch += b.Size;
                 return b;
             }
@@ -649,7 +649,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IContextGate
         _deviceBytes -= (long)(d.Spec.BlockSize - 1) * _vocab * (d.LogitsF16 ? 2 : 4);
         d.LogitsF16 = f16;
         long nb = (long)(d.Spec.BlockSize - 1) * _vocab * (f16 ? 2 : 4);
-        d.Logits = _device.Allocate(nb);
+        d.Logits = _device.AllocateHostReadback(nb);
         d.Owned.Add(d.Logits);
         d.Bytes += nb; _deviceBytes += nb;
     }

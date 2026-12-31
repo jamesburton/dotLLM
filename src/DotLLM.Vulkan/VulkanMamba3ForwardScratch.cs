@@ -142,7 +142,7 @@ internal sealed class VulkanMamba3ForwardScratch : IDisposable
         // host can run the per-token preprocessing block. (Compute shaders read host-visible
         // memory just fine; on UMA this is zero-copy, on discrete GPUs there's a PCIe hop
         // but correctness is unaffected. Quant-prep shaders are a future perf follow-up.)
-        Proj = _device.Allocate(projBytes);
+        Proj = _device.AllocateHostReadback(projBytes);   // #2523: the host reads it back every layer of every forward (ComputeHostTables)
 
         // Host-visible tables — written by host, read by the data-RoPE / SSD scan kernels.
         X = _device.Allocate(innerBytes);

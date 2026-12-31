@@ -6869,7 +6869,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
 
         // Copy DEVICE_LOCAL → HOST_VISIBLE staging via a separate synchronous command buffer.
         // The caller's Forward call already did SubmitAndWait so the compute writes are visible.
-        using var staging = _device.Allocate(bytes);
+        using var staging = _device.AllocateHostReadback(bytes);   // host-read (#2523)
         _device.CopyBufferRangeSynchronous(_state.HiddenState, staging,
             srcOffset: 0, dstOffset: 0, size: (ulong)bytes);
         _device.Download(staging, new Span<float>((void*)result.DataPointer, seqLen * hiddenSize));
@@ -7761,7 +7761,7 @@ public sealed partial class VulkanTransformerModel : IModel, IEmbeddingModel, IV
         _submit.SubmitAndWait();
 
         long bytes = (long)seqLen * hiddenSize * sizeof(float);
-        using var staging = _device.Allocate(bytes);
+        using var staging = _device.AllocateHostReadback(bytes);   // host-read (#2523)
         _device.CopyBufferSynchronous(_state.HiddenState, staging, (ulong)bytes);
         var result = new float[seqLen * hiddenSize];
         _device.Download(staging, result);

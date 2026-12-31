@@ -627,7 +627,7 @@ public sealed unsafe partial class VulkanOlalaTransformerModel : IModel
             if (_logits is null || _logitsBytes < need)
             {
                 _logits?.Dispose();
-                _logits = _device.Allocate(need); _logitsBytes = need;
+                _logits = _device.AllocateHostReadback(need); _logitsBytes = need;   // #2523: host-read every token, so HOST_CACHED (the plain type is write-combined)
             }
             logits = _logits;
             long xOff = lastOnly ? (long)(Tc - 1) * _hidden : 0;
