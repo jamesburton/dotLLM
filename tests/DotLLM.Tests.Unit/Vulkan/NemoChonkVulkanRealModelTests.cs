@@ -278,4 +278,51 @@ public sealed class NemoChonkVulkanRealModelTests
         }
         finally { m.RouteBeforeMixer = true; m.SplitRouterRows = 0; }
     }
+    /// <summary>
+    /// The same three arms as <see cref="Bench_RouterLevers"/>, alternated every 8 decode tokens inside ONE decode (L E S S E L ...), so a drifting box (power-limit throttling,
+    /// foreign CPU load) lands on all arms within a quarter of a second. The switches are per-forward recording choices over the same state, so any arm can continue any other's
+    /// sequence. Reports ms/token per arm for the first <c>fast</c> tokens and for the rest. Report only: <c>DOTLLM_NEMOCHONK_ROUTER_AB=interleaved</c>.
+    /// </summary>
+    [SkippableFact]
+    public void Bench_RouterLevers_Interleaved()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_ROUTER_AB") == "interleaved", "set DOTLLM_NEMOCHONK_ROUTER_AB=interleaved (report-only bench)");
+        using var l = Load();
+        var m = l.Model;
+        int V = m.Config.VocabSize;
+        int total = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_ROUTER_AB_TOKENS"), out int tt) ? tt : 1536, fast = 384, block = 8;
+        const string order = "LESSEL";
+        void Arm(char a) { m.RouteBeforeMixer = a != 'L'; m.SplitRouterRows = a == 'S' ? 8 : 0; }
+        try
+        {
+            int[] prompt = Enumerable.Range(0, 16).Select(i => i == 0 ? 1 : 100 + (i * 37) % 5000).ToArray();
+            m.ResetSequenceState();
+            int next;
+            unsafe
+            {
+                using var p = m.Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, null, lastTokenLogitsOnly: true);
+                next = NemoChonkVulkanTests.Argmax(new ReadOnlySpan<float>((void*)p.DataPointer, V));
+            }
+            var ms = new Dictionary<(char, bool), List<double>> ();
+            foreach (char a in "LES") { ms[(a, true)] = []; ms[(a, false)] = []; }
+            for (int j = 0; j < total; j++)
+            {
+                char a = order[(j / block) % order.Length];
+                Arm(a);
+                long t0 = Stopwatch.GetTimestamp();
+                using var r = m.Forward([next], [prompt.Length + j], -1, null, lastTokenLogitsOnly: true);
+                double dt = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+                if (j % block != 0) ms[(a, j < fast)].Add(dt);   // the first token after a switch is dropped (a kernel / descriptor that arm has not used recently)
+                unsafe { next = NemoChonkVulkanTests.Argmax(new ReadOnlySpan<float>((void*)r.DataPointer, V)); }
+            }
+            foreach (bool f in new[] { true, false })
+            {
+                double Mean(char a) => ms[(a, f)].Average();
+                double Med(char a) => ms[(a, f)].OrderBy(x => x).ElementAt(ms[(a, f)].Count / 2);
+                _output.WriteLine($"{(f ? $"first {fast} tokens" : $"tokens {fast}..{total}")}: late {Mean('L'):F2} ms/token (median {Med('L'):F2}, n {ms[('L', f)].Count}), early {Mean('E'):F2} ({Med('E'):F2}), early + split F16 {Mean('S'):F2} ({Med('S'):F2}); " +
+                                  $"early / late speed {Mean('L') / Mean('E'):F3}x (median {Med('L') / Med('E'):F3}x), split / early {Mean('E') / Mean('S'):F3}x (median {Med('E') / Med('S'):F3}x); late {1000 / Mean('L'):F1} tok/s");
+            }
+        }
+        finally { m.RouteBeforeMixer = true; m.SplitRouterRows = 0; }
+    }
 }
