@@ -117,6 +117,44 @@ public sealed unsafe class Neutrino2KernelBench(ITestOutputHelper output)
             }, tw));
         }
 
+        // thread scaling of the trellis decoder (rate 6): per-thread ns/w when N threads decode at once, each on its own payload and tile
+        {
+            const int rate = 6, blocks = 512, loops = 60;
+            int bb = Neutrino2Codecs.TrellisBlockBytes(rate);
+            var line = "trellis rate 6, per-thread ns/w by thread count:";
+            foreach (int threads in new[] { 1, 4, 8, 12, 16, 24, 28 })
+            {
+                if (threads > Environment.ProcessorCount) continue;
+                var pays = Enumerable.Range(0, threads).Select(_ => Bytes(blocks * bb)).ToArray();
+                double best = double.MaxValue;
+                for (int rep = 0; rep < 5; rep++)
+                {
+                    using var go = new ManualResetEventSlim(false);
+                    var ts = new Thread[threads];
+                    for (int t = 0; t < threads; t++)
+                    {
+                        byte[] pay = pays[t];
+                        ts[t] = new Thread(() =>
+                        {
+                            float* d = stackalloc float[576];
+                            go.Wait();
+                            fixed (byte* pp = pay)
+                                for (int r = 0; r < loops; r++)
+                                    for (int b = 0; b < blocks; b++) Neutrino2Kernels.DecodeTrellisBlock(pp + b * bb, rate, Neutrino2Cpu.Pointer(lut), Neutrino2TrellisHash.PaddedPointer, 0.4f, d);
+                        });
+                        ts[t].Start();
+                    }
+                    Thread.Sleep(50);
+                    long t0 = Stopwatch.GetTimestamp();
+                    go.Set();
+                    foreach (var t in ts) t.Join();
+                    best = Math.Min(best, (Stopwatch.GetTimestamp() - t0) * 1e9 / Stopwatch.Frequency / ((long)loops * blocks * 576));
+                }
+                line += $" {threads}t {best,5:F3}";
+            }
+            output.WriteLine(line);
+        }
+
         // r51 on 2304 (k 9) and 3072 (k 3), per activation element
         foreach (var (k, m) in new[] { (9, 256), (3, 1024) })
         {

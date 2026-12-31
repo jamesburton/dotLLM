@@ -138,6 +138,100 @@ internal sealed unsafe partial class Neutrino2Experts
         }
     }
 
+    // ---- one dispatch for every routed expert of a layer visit (#2508) ----
+
+    private struct BatchCtx
+    {
+        public Slot* Slots; public int* Active, Start, RowOf; public sbyte* Lut; public ushort* Hash; public float* Xr, Y, Tiles;
+        public int Stride, Rows, Cols, ChunksPerExpert, Items, Next;
+        public float GScale; public bool LutSafe;
+    }
+
+    /// <summary>Input rows above which the batched calls would hold too much scratch; the host then runs expert by expert.</summary>
+    internal const int MaxBatchRows = 16384;
+
+    /// <summary>True when <see cref="GateUpBatch"/> / <see cref="DownBatch"/> can run (the vectorised path is on and the banks are whole trellis blocks).</summary>
+    internal bool CanBatch => !Neutrino2Cpu.UseReference && _hidden % Neutrino2Codecs.TrellisBlockWeights == 0 && _ff % Neutrino2Codecs.TrellisBlockWeights == 0;
+
+    /// <summary>
+    /// Gate/up of every routed expert in one dispatch. Bucket entry <c>i</c> in <c>[start[e], start[e + 1])</c> is one (token, expert e)
+    /// assignment whose input is row <c>rowOf[i]</c> of <paramref name="x"/>; its output row is <c>y[i]</c> (<c>2·ff</c> floats). The
+    /// activation is rotated once per token (all experts of a layer share the gu space), not once per expert.
+    /// </summary>
+    public void GateUpBatch(ReadOnlySpan<int> start, ReadOnlySpan<int> rowOf, float* x, int nX, float* y)
+        => RunBatch(_slotGu, 2 * _ff, _hidden, _gu, start, rowOf, x, nX, y, Neutrino2Prof.ExpGateUp);
+
+    /// <summary>Down of every routed expert in one dispatch: bucket entry <c>i</c> reads row <c>i</c> of <paramref name="a"/> (<c>ff</c> floats) and writes <c>y[i]</c> (<c>H</c> floats).</summary>
+    public void DownBatch(ReadOnlySpan<int> start, float* a, int total, float* y)
+        => RunBatch(_slotDn, _hidden, _ff, _dn, start, default, a, total, y, Neutrino2Prof.ExpDown);
+
+    private void RunBatch(Slot[] slots, int rows, int cols, R51Space rot, ReadOnlySpan<int> start, ReadOnlySpan<int> rowOf, float* x, int nX, float* y, int profBucket)
+    {
+        int experts = slots.Length, total = start[experts];
+        if (start.Length != experts + 1 || (!rowOf.IsEmpty && rowOf.Length < total)) throw new ArgumentException("bucket table does not match the expert count.");
+        float gscale = _cbNorm * Scale;
+        if (gscale == 0f) { new Span<float>(y, total * rows).Clear(); return; }   // matched "experts off" ablation arm (#2498)
+        int* active = stackalloc int[experts];
+        int nActive = 0;
+        for (int e = 0; e < experts; e++) if (start[e + 1] > start[e]) active[nActive++] = e;
+        if (nActive == 0) return;
+        float[] xrA = ArrayPool<float>.Shared.Rent(nX * cols);
+        float* tiles = Cpu.RentTiles(cols, out int stride);
+        try
+        {
+            fixed (float* xr = xrA) fixed (Slot* sp = slots) fixed (int* st = start) fixed (int* ro = rowOf)
+            {
+                long pt = Neutrino2Prof.T();
+                rot.Rotate(x, xr, nX, Cpu);
+                pt = Neutrino2Prof.E(Neutrino2Prof.ExpRotate, pt, nX);
+                int cpe = (rows + Chunk - 1) / Chunk;
+                var ctx = new BatchCtx
+                {
+                    Slots = sp, Active = active, Start = st, RowOf = ro, Lut = Neutrino2Cpu.Pointer(_lut), Hash = Neutrino2TrellisHash.PaddedPointer,
+                    Xr = xr, Y = y, Tiles = tiles, Stride = stride, Rows = rows, Cols = cols, ChunksPerExpert = cpe, Items = nActive * cpe,
+                    GScale = gscale, LutSafe = _lutSimdSafe,
+                };
+                if (Cpu.Pool is { ThreadCount: > 1 } pool) pool.Dispatch((nint)(&ctx), &BatchWorker);
+                else BatchWorker((nint)(&ctx), 0, 1);
+                Neutrino2Prof.E(profBucket, pt, total);
+            }
+        }
+        finally
+        {
+            Cpu.ReturnTiles(tiles);
+            ArrayPool<float>.Shared.Return(xrA);
+        }
+    }
+
+    private static void BatchWorker(nint p, int threadIdx, int threadCount)
+    {
+        ref BatchCtx c = ref Unsafe.AsRef<BatchCtx>((void*)p);
+        int rows = c.Rows, cols = c.Cols, cpe = c.ChunksPerExpert;
+        float* tile = c.Tiles + (long)threadIdx * c.Stride;
+        var w = new ReadOnlySpan<float>(tile, cols);
+        while (true)
+        {
+            int item = Interlocked.Increment(ref c.Next) - 1;
+            if (item >= c.Items) return;
+            int e = c.Active[item / cpe], r0 = item % cpe * Chunk, r1 = Math.Min(rows, r0 + Chunk);
+            ref readonly Slot slot = ref c.Slots[e];
+            int bpr = slot.BlocksPerRow, bb = Neutrino2Codecs.TrellisBlockBytes(slot.Rate), i0 = c.Start[e], i1 = c.Start[e + 1];
+            Half* alpha = (Half*)slot.Alpha;
+            for (int r = r0; r < r1; r++)
+            {
+                float a = (float)alpha[r] * c.GScale;
+                byte* blocks = (byte*)slot.Pay + (long)r * bpr * bb;
+                for (int b = 0; b < bpr; b++)
+                    Neutrino2Kernels.DecodeTrellisBlock(blocks + b * bb, slot.Rate, c.Lut, c.Hash, a, tile + b * Neutrino2Codecs.TrellisBlockWeights, c.LutSafe);
+                for (int i = i0; i < i1; i++)
+                {
+                    float* src = c.Xr + (long)(c.RowOf != null ? c.RowOf[i] : i) * cols;
+                    c.Y[(long)i * rows + r] = TensorPrimitives.Dot(w, new ReadOnlySpan<float>(src, cols));
+                }
+            }
+        }
+    }
+
     private static void Worker(nint p, int threadIdx, int threadCount)
     {
         ref Ctx c = ref Unsafe.AsRef<Ctx>((void*)p);
