@@ -999,7 +999,7 @@ The full one-at-a-time attribution table is in `docs/LORA.md` (Vulkan, #2496).
 
 The split router of `VulkanNemoChonkTransformerModel` (Mistral 5 Nano) scans the F32 router in many workgroups, stores the `[rows, experts]` logits, and selects the top-k
 in a second dispatch. The stored logits are a stored partial under rule 1. Formats measured on the real model (MXFP4-Q8_0, Strix Halo 8060S; full tables in
-`docs/COMPARISONS.md` 2.12.4 and 2.12.5), against the one-dispatch router, which keeps the scores in shared memory and stores nothing:
+`docs/COMPARISONS.md` 2.12.4 and 2.12.6), against the one-dispatch router, which keeps the scores in shared memory and stores nothing:
 
 | logits between the dispatches | bytes per row (512 experts) | mean KL vs llama.cpp CPU, ctx 512 / ctx 4096 | logits vs one dispatch | tg128, depth 0 |
 |---|---|---|---|---|
