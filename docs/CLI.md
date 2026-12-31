@@ -93,8 +93,8 @@ tokenizer or template is refused by name; dotLLM never borrows another model's. 
 Fermion Community License 1.1): the id is never auto-pulled, and `--auto-pull` does not apply. `--device cuda` is refused (CUDA host: #2510), never run on the CPU;
 `--device auto` skips CUDA. `--lora` / `POST /v1/lora/load` adapters (LoRA and DoRA, every site) work on both devices. GGUF-only flags (`--tensor-overlay`,
 `--mtp-head`, `--dflash`, `--dspark`, `--image`) are refused with a message. The chat template ends a prompt without a generation prefix unless
-`reasoning_effort` is `none` (or `enable_thinking` false): the model then writes its own message header, and the engine stops only on `<|content_model_end_sampling|>`,
-so a plain reply can run on past `<|end_message|>` (the Fermion runtime stops there; not yet mirrored). Companion directory and the container formats: [NEUTRINO2_FORMAT.md](NEUTRINO2_FORMAT.md).
+`reasoning_effort` is `none` (or `enable_thinking` false): the model then writes its own message header. Generation stops on the release's declared EOS
+(`<|content_model_end_sampling|>`) and on the message terminator `<|end_message|>` (taken from the release's `tokenizer.json` added tokens; the Inkling-2-Mini GGUF path adds it the same way). Companion directory and the container formats: [NEUTRINO2_FORMAT.md](NEUTRINO2_FORMAT.md).
 
 ## Device selection
 
