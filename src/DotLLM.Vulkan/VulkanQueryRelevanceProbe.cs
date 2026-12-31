@@ -82,7 +82,7 @@ public sealed class VulkanQueryRelevanceProbe : IDisposable
         _lse?.Dispose();
         _lseCache.Reset();
         _accumCache.Reset();
-        _acc = _device.Allocate((long)contextKeys * sizeof(float));
+        _acc = _device.AllocateHostReadback((long)contextKeys * sizeof(float));   // host-read (#2523)
         _lse = _device.Allocate((long)maxQueryRows * numHeads * sizeof(float));
         _device.Upload(new float[contextKeys], _acc);
         _nKeys = contextKeys;

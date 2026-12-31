@@ -123,7 +123,7 @@ public sealed class VulkanBackend : IBackend
         {
             // Vulkan → Host: staging copy then map-read
             var src = CastToVulkanTensor(source, nameof(source));
-            using var staging = _device.Allocate(bytes);
+            using var staging = _device.AllocateHostReadback(bytes);   // host-read (#2523)
             _device.CopyBufferRangeSynchronous(src.DeviceBuffer, staging,
                 srcOffset: 0, dstOffset: 0, size: (ulong)bytes);
             MapAndCopyOut(staging, destination.DataPointer, bytes);
