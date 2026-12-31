@@ -150,7 +150,7 @@ public static class HfBpeTokenizerFactory
 
     private static ITokenizer CreateByteLevel(HfTokenizerSpec spec, int bosId, int eosId)
     {
-        string[] tokens = BuildIdToTokenTable(spec.Vocab);
+        string[] tokens = BuildIdToTokenTable(spec.Vocab, spec.AddedTokens);
         int[] tokenTypes = BuildTokenTypes(tokens, spec.AddedTokens);
         string[] mergeStrings = BuildByteLevelMerges(spec.Merges);
 
@@ -231,11 +231,16 @@ public static class HfBpeTokenizerFactory
     // Shared helpers
     // -------------------------------------------------------------------------
 
-    private static string[] BuildIdToTokenTable(IReadOnlyDictionary<string, int> vocab)
+    private static string[] BuildIdToTokenTable(IReadOnlyDictionary<string, int> vocab, IReadOnlyList<HfAddedToken>? added = null)
     {
         int maxId = -1;
         foreach (KeyValuePair<string, int> kv in vocab)
             if (kv.Value > maxId) maxId = kv.Value;
+        // Added (special) tokens may sit ABOVE the BPE vocabulary (Neutrino-2: vocab 199998, <|end_message|> = 200010): without a slot they are never
+        // pre-split from the text, so a rendered chat template is tokenized as literal characters (#2511).
+        if (added is not null)
+            foreach (HfAddedToken at in added)
+                if (at.Special && at.Id > maxId && !string.IsNullOrEmpty(at.Content)) maxId = at.Id;
         if (maxId < 0) return [];
 
         string[] tokens = new string[maxId + 1];
@@ -244,6 +249,9 @@ public static class HfBpeTokenizerFactory
         for (int i = 0; i <= maxId; i++) tokens[i] = string.Empty;
         foreach (KeyValuePair<string, int> kv in vocab)
             tokens[kv.Value] = kv.Key;
+        if (added is not null)
+            foreach (HfAddedToken at in added)
+                if (at.Special && at.Id >= 0 && at.Id < tokens.Length && string.IsNullOrEmpty(tokens[at.Id])) tokens[at.Id] = at.Content;
         return tokens;
     }
 

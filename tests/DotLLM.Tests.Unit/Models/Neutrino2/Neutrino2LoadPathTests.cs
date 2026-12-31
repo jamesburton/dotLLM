@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using DotLLM.Core.Configuration;
+using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
 using DotLLM.Core.Tensors;
 using DotLLM.Models.Architectures;
@@ -9,6 +10,7 @@ using DotLLM.Models.Neutrino2;
 using DotLLM.Server;
 using DotLLM.Tokenizers;
 using DotLLM.Tests.Integration.Fixtures;
+using DotLLM.Tests.Unit.Models.SafeTensors;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -248,14 +250,14 @@ public sealed class Neutrino2LoadPathTests : IDisposable
         Assert.Equal(ib with { IsLocalLayer = [] }, ia with { IsLocalLayer = [] });
         Assert.NotEmpty(config.ChatTemplate!);
 
-        foreach (string text in new[] { "The capital of France is", "Hello, world! 12345 and 1234567", "def f(x):\n    return x*2\n", "naïve café — 日本語 🙂", "  leading  spaces\n\n\nand lines" })
+        foreach (string text in new[] { "The capital of France is", "Hello, world! 12345 and 1234567", "def f(x):\n    return x*2\n", "naïve café — 日本語 🙂", "  leading  spaces\n\n\nand lines", "<|message_user|><|content_text|>Hi<|end_message|><|message_model|>" })
             Assert.Equal(oracleTok.Encode(text).ToArray(), tok.Encode(text).ToArray());
         Assert.Equal(oracleTok.EosTokenId, tok.EosTokenId);
         _out.WriteLine($"template: neutrino {config.ChatTemplate!.Length} chars, gguf {oracle.ChatTemplate?.Length}; equal={config.ChatTemplate == oracle.ChatTemplate}");
     }
 
     /// <summary>Greedy ids of <paramref name="model"/> for <paramref name="prompt"/>: prefill then one token per step.</summary>
-    private static int[] Greedy(IModel model, int[] prompt, int n)
+    private static int[] Greedy(IModel model, int[] prompt, int n, DotLLM.Core.Lora.ILoraAdapter? adapter = null)
     {
         var ids = new List<int>(prompt);
         var gen = new List<int>();
@@ -264,7 +266,7 @@ public sealed class Neutrino2LoadPathTests : IDisposable
         {
             int[] feed = ids.Skip(fed).ToArray();
             int[] pos = Enumerable.Range(fed, feed.Length).ToArray();
-            using var t = model.Forward(feed, pos, -1);
+            using var t = model.Forward(feed, pos, -1, null, adapter);
             int rows = (int)t.Shape[0];
             int V = model.Config.VocabSize;
             int best = 0;
@@ -354,9 +356,103 @@ public sealed class Neutrino2LoadPathTests : IDisposable
         using var mac = Neutrino2Weights.Open(dist!.MacPath);
         var tok = dist.LoadTokenizer(mac);
         var stop = DotLLM.Engine.Samplers.StopConditions.EndOfGenerationTokens.Resolve(tok);
+        Assert.Equal([200010], tok.Encode("<|end_message|>"));   // an added token above the BPE vocabulary is still pre-split, not spelled out as characters
         _out.WriteLine($"vocab={tok.VocabSize} extra=[{string.Join(',', tok.ExtraEndOfGenerationTokenIds)}] t200010='{tok.DecodeToken(200010)}'");
         Assert.Contains(200006, stop);
         Assert.Contains(200010, stop);
+    }
+
+    /// <summary>Where the synthetic PEFT adapter is written (kept after the test so the CLI / server can be pointed at the same files).</summary>
+    internal static string PeftAdapterDir => Path.Combine(Path.GetTempPath(), "dotllm-n2-peft-adapter");
+
+    private const int PeftRank = 8;
+    private const float PeftAlpha = 16f;
+
+    /// <summary>q_proj / o_proj factors for layers 6 and 11 (Inkling 2 shapes: hidden 2304, q 3072), PEFT layout: lora_A [r, in], lora_B [out, r].</summary>
+    private static (int Layer, string Module, string Site, int In, int Out, float[] A, float[] B)[] PeftFactors()
+    {
+        var rng = new Random(2511);
+        var list = new List<(int, string, string, int, int, float[], float[])>();
+        foreach (int l in new[] { 6, 11 })
+            foreach (var (mod, site, i, o) in new[] { ("wq_du", "q_proj", 2304, 3072), ("wo_ud", "o_proj", 3072, 2304) })
+            {
+                float[] a = new float[PeftRank * i], b = new float[o * PeftRank];
+                for (int k = 0; k < a.Length; k++) a[k] = ((float)rng.NextDouble() * 2f - 1f) * 0.2f;
+                for (int k = 0; k < b.Length; k++) b[k] = ((float)rng.NextDouble() * 2f - 1f) * 0.2f;
+                list.Add((l, mod, site, i, o, a, b));
+            }
+        return [.. list];
+    }
+
+    private static string WritePeftAdapter()
+    {
+        string dir = PeftAdapterDir;
+        Directory.CreateDirectory(dir);
+        var b = new SafetensorsFixtureBuilder();
+        foreach (var (l, mod, _, i, o, a, bb) in PeftFactors())
+        {
+            b.AddFloat32($"base_model.model.model.llm.layers.{l}.attn.{mod}.lora_A.weight", [PeftRank, i], a);
+            b.AddFloat32($"base_model.model.model.llm.layers.{l}.attn.{mod}.lora_B.weight", [o, PeftRank], bb);
+        }
+        File.WriteAllText(Path.Combine(dir, "adapter_config.json"), JsonSerializer.Serialize(new Dictionary<string, object?>
+        {
+            ["r"] = PeftRank, ["lora_alpha"] = PeftAlpha, ["target_modules"] = new[] { "wq_du", "wo_ud" }, ["lora_dropout"] = 0.0, ["bias"] = "none", ["use_rslora"] = false, ["use_dora"] = false,
+        }));
+        b.WriteTo(Path.Combine(dir, "adapter_model.safetensors"));
+        return dir;
+    }
+
+    private static unsafe LoraAdapter InMemoryAdapter()
+    {
+        var ad = new LoraAdapter("inmem", PeftRank, PeftAlpha, ["q_proj", "o_proj"]);
+        foreach (var (l, _, site, i, o, a, b) in PeftFactors())
+        {
+            nint hb = LoraAdapter.AllocAligned((long)PeftRank * i), ha = LoraAdapter.AllocAligned((long)o * PeftRank);
+            a.CopyTo(new Span<float>((void*)hb, a.Length));
+            b.CopyTo(new Span<float>((void*)ha, b.Length));
+            ad.AddLayerWeights(l, site, new LoraLayerWeights(ha, hb, i, o));
+        }
+        return ad;
+    }
+
+    /// <summary>
+    /// #2511: a PEFT adapter file loads on the GGUF-free Vulkan path through the loader the CLI (<c>--lora</c>) and the server (<c>/v1/lora/load</c>) both use
+    /// (<see cref="GgufLoraAdapterLoader.LoadAny"/>), changes the output, and equals the same factors built in memory.
+    /// </summary>
+    [SkippableFact]
+    public void RealWeights_Vulkan_PeftAdapterOnGgufFreePath_ChangesOutputAndEqualsInMemoryAdapter()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_GPU_TESTS") == "1", "GPU tests need DOTLLM_GPU_TESTS=1; set it only while holding the GPU lock");
+        var dist = RealDistribution();
+        Skip.If(dist is null, "Neutrino-2 distribution not found");
+        DotLLM.Tests.Unit.Vulkan.Neutrino2VulkanTests.RequireRunnable();
+        var (config, tok) = dist!.LoadSkeleton();
+        int[] prompt = tok.Encode(Prompt).ToArray();
+        string dir = WritePeftAdapter();
+        var res = DeviceModelLoader.LoadNeutrino2(dist, config, "vulkan", new ThreadingConfig(0, 0, false, false), _ => { }, _ => { });
+        using (res.Model)
+        using (var peft = GgufLoraAdapterLoader.LoadAny("peft", dir, res.Model.Config))
+        using (var mem = InMemoryAdapter())
+        {
+            Assert.NotNull(peft.GetLayerWeights(6, "q_proj"));
+            float[] Logits(DotLLM.Core.Lora.ILoraAdapter? a)
+            {
+                int[] pos = Enumerable.Range(0, prompt.Length).ToArray();
+                using var t = res.Model.Forward(prompt, pos, -1, null, a);
+                int rows = (int)t.Shape[0], V = res.Model.Config.VocabSize;
+                var o = new float[V];
+                unsafe { new ReadOnlySpan<float>((float*)t.DataPointer + (long)(rows - 1) * V, V).CopyTo(o); }
+                return o;
+            }
+            float[] none = Logits(null), withPeft = Logits(peft), withMem = Logits(mem);
+            double moved = 0, gap = 0;
+            for (int i = 0; i < none.Length; i++) { moved = Math.Max(moved, Math.Abs(withPeft[i] - none[i])); gap = Math.Max(gap, Math.Abs(withPeft[i] - withMem[i])); }
+            int[] idsNone = Greedy(res.Model, prompt, NewTokens), idsPeft = Greedy(res.Model, prompt, NewTokens, peft), idsMem = Greedy(res.Model, prompt, NewTokens, mem);
+            _out.WriteLine($"adapter moves logits by {moved:G4}; peft vs in-memory {gap:G3}; ids none {string.Join(',', idsNone)} peft {string.Join(',', idsPeft)} mem {string.Join(',', idsMem)}; text(peft) {tok.Decode(idsPeft)}; dir {dir}");
+            Assert.True(moved > 0.5, $"the adapter barely moves the logits ({moved}): the comparison would be vacuous");
+            Assert.True(gap < 1e-3, $"PEFT-loaded and in-memory adapters differ by {gap}");
+            Assert.Equal(idsMem, idsPeft);
+        }
     }
 
     [SkippableFact]
