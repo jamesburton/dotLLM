@@ -236,6 +236,63 @@ public sealed unsafe class Neutrino2CudaTests
         Assert.True(bad.Mean > 100 * 1e-3, $"the comparison cannot see a one-token shift (mean KL {bad.Mean:E3})");
     }
 
+    /// <summary>
+    /// Report-only bench (<c>DOTLLM_N2_BENCH=1</c>): pp512 (one 512-token forward, last-row logits) and tg128 (128 single-token forwards after a 64-token prefill) on CUDA and on the Vulkan
+    /// host on the same card, same process, ABBA (<c>DOTLLM_N2_BENCH_ARMS</c> overrides the order, e.g. <c>cuda</c>), each arm loaded fresh, one warm-up discarded, 3 repetitions.
+    /// The protocol of <c>Neutrino2VulkanTests.Bench_Pp512Tg128_AgainstNvfp4Reference</c>.
+    /// </summary>
+    [SkippableFact]
+    public void Bench_Pp512Tg128_CudaAgainstVulkan()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_N2_BENCH") == "1", "set DOTLLM_N2_BENCH=1 (report-only bench)");
+        var (mp, sp) = RequireRunnable();
+        string[] order = (Environment.GetEnvironmentVariable("DOTLLM_N2_BENCH_ARMS") ?? "cuda,vulkan,vulkan,cuda").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        int[] ids = Enumerable.Range(0, 512).Select(i => 100 + (i * 37) % 5000).ToArray();
+        int[] pos512 = Enumerable.Range(0, 512).ToArray(), pos64 = Enumerable.Range(0, 64).ToArray();
+        foreach (string arm in order)
+        {
+            DotLLM.Core.Models.IModel model; Action reset; IDisposable owner; string note;
+            if (arm == "cuda")
+            {
+                var l = Load(maxChunk: int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_N2_BENCH_CHUNK"), out int ch) ? ch : 128);
+                model = l.Model; reset = l.Model.ResetSequenceState; owner = l; note = "";
+            }
+            else
+            {
+                Skip.IfNot(DotLLM.Vulkan.VulkanDevice.IsAvailable(), "No Vulkan device available on this host.");
+                var mac = Neutrino2Weights.Open(mp); var srv = Neutrino2Weights.Open(sp);
+                var cfg = Neutrino2ConfigExtractor.Extract(mac.Header.RootElement, "", null);
+                var dev = DotLLM.Vulkan.VulkanDevice.Create();
+                var vk = DotLLM.Vulkan.VulkanInkling2TransformerModel.BuildNeutrino2FromContainers(dev, cfg, DotLLM.Tests.Unit.Vulkan.Inkling2VulkanTests.SpvDir(), new DotLLM.Vulkan.Inkling2VulkanOptions(), mac, srv);
+                model = vk; reset = vk.ResetSequenceState; note = $" ({dev.DeviceName})";
+                owner = new Disposer(() => { vk.Dispose(); dev.Dispose(); srv.Dispose(); mac.Dispose(); });
+            }
+            using (owner)
+            {
+                double Pp()
+                {
+                    reset();
+                    var sw = Stopwatch.StartNew();
+                    using var t = model.Forward(ids, pos512, -1, null, true);
+                    return 512 / sw.Elapsed.TotalSeconds;
+                }
+                double Tg()
+                {
+                    reset();
+                    using (model.Forward(ids.AsSpan(0, 64), pos64, -1, null, true)) { }
+                    var sw = Stopwatch.StartNew();
+                    for (int i = 0; i < 128; i++) { using var t = model.Forward(new[] { 1234 + i }, new[] { 64 + i }, -1, null, true); }
+                    return 128 / sw.Elapsed.TotalSeconds;
+                }
+                Pp(); Tg();   // warm-up
+                var pp = new[] { Pp(), Pp(), Pp() }; var tg = new[] { Tg(), Tg(), Tg() };
+                _out.WriteLine($"BENCH {arm}{note}: pp512 {string.Join(" / ", pp.Select(x => x.ToString("F1")))} tok/s, tg128 {string.Join(" / ", tg.Select(x => x.ToString("F1")))} tok/s");
+            }
+        }
+    }
+
+    private sealed class Disposer(Action a) : IDisposable { public void Dispose() => a(); }
+
     /// <summary>The Fermion-runtime KL gate of the CPU and Vulkan paths (<see cref="Neutrino2FermionGateTests.KlGate"/>), on CUDA.</summary>
     [SkippableTheory]
     [InlineData("fermion-passage-c256.kld")]
