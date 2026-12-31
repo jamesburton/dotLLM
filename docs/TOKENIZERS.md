@@ -314,6 +314,14 @@ open channel) or `Harmony` (gpt-oss). `ReasoningSplitter` takes the tag pair as 
 (Idle / Header / Body over channel messages) and both implement `IReasoningSplitter` (`Feed`, `Finish`, `InReasoning`, `SawReasoning`,
 `ReasoningRawLength`). The server asks `ReasoningPlan` for a splitter and never branches on the family itself.
 
+**Inkling 2 / Neutrino-2 (#2526).** `Inkling2Message` (template carries `<|content_thinking|>` and `<|end_message|>`): the reply is a message stream,
+`<|message_model|><|content_thinking|>...<|end_message|><|message_model|><|content_text|>answer<|end_message|>`. `Inkling2Splitter` routes the thinking
+message to `reasoning_content`, the text message to `content`, passes any other kind (tool calls) raw, and treats output with no header (thinking off:
+the prompt already ends in `<|content_text|>`) as plain content. `<|end_message|>` is an end-of-generation id (#2511) but closes the thinking message,
+so `InferenceOptions.TokenStopGate` makes it a stop only outside thinking (`GatedTokenStopCondition`, resolved by token text so the Neutrino-2 and
+GGUF paths share it). The thinking budget is not offered for this markup. The `chat` command shows the thinking dimmed and keeps it out of the history;
+`run` applies no chat template unless tools are given.
+
 ### Known Template Formats
 
 **Llama 3**:
