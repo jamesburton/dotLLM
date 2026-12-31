@@ -484,7 +484,7 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
 metadata in `RealWeights_ConfigAndTokenizerMatchTheGgufSkeleton_WithoutOpeningIt`; only `max_position_embeddings` differs: 131072 declared by Neutrino-2, 1048576 in the GGUF).
 `Inkling2TransformerModel.LoadNeutrino2` and `VulkanInkling2TransformerModel.BuildNeutrino2FromContainers` build the hosts without a GGUF (shape-only placeholders,
 then `Neutrino2Groups.All`); the model owns the containers. `DeviceModelLoader.LoadNeutrino2` is the single device dispatch behind `run`, `chat` and `serve`.
-The tokenizer is the release's `tokenizer.json` (ids equal the GGUF tokenizer's on digit runs, CJK, emoji and whitespace); BOS is none, EOS `eos_token_id` 200006.
+The tokenizer is the release's `tokenizer.json` (ids equal the GGUF tokenizer's on digit runs, CJK, emoji and whitespace); BOS is none (the loader passes `HfBpeTokenizerFactory.NoBos`: the release lists `<|endoftext|>` (199999) and `<|begin_of_text|>` (200028) as added tokens, so plain auto-detect would have picked 199999), EOS `eos_token_id` 200006 and `<|end_message|>` (200010) as an extra stop.
 The chat template is Fermion's own (9,552 B, not the GGUF's 6,868 B).
 
 ## Vulkan decoders (#2509)

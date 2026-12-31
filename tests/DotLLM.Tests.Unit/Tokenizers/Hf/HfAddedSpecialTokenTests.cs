@@ -77,6 +77,8 @@ public sealed class HfAddedSpecialTokenTests
         int[] ids = tok.Encode("<|ns|>");
         Assert.DoesNotContain(VocabEnd + 7, ids);
         Assert.True(ids.Length > 1);
+        Assert.Equal(VocabEnd, tok.VocabSize);                 // no slot was allocated for it
+        Assert.Equal("", tok.DecodeToken(VocabEnd + 7));
     }
 
     [Fact]
