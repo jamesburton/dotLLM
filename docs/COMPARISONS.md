@@ -37,7 +37,7 @@ baseline, `b87ca7225` = the PrismML llama.cpp fork (CUDA; the only llama.cpp tha
 | Qwen3.6-35B-A3B UD-Q4_K_M | Vulkan, Strix Halo | plain / MTP K=2..4 (opt-in) | 0.88 / 0.62-0.85 (superseded, see 2.4) | [2.4](#24-qwen36-35b-a3b-vulkan-strix-halo) |
 | Muse Glimmer 1.5 30B INT4 Q4_K, Devstral-24B Q4_K_M, Llama-3.1-8B Q4_K_M (2026-12-19, llama.cpp `79513e8`) | Vulkan, Strix Halo 8060S | pp512, defaults / with opt-in `DOTLLM_VK_Q4_K_PREFILL_Q8_1=1` (medians) | 0.65 / 0.86, 0.48 / 0.67, 0.64 / 0.77 (Llama: round 1 only) | PR #2436 |
 | Qwen4-35B-A3B UD-Q4_K_M (qwen4exp) | Vulkan, Strix Halo 8060S, 2026-12-30 | tg64 @ 0 / 4K / 8K, F16 KV / tq8 KV (the Vulkan default) | 1.06-1.15 / 1.09-1.29 / **1.08-1.17**; tq8 1.04-1.15 / 1.10-1.29 / **1.13-1.22** | [2.13](#213-qwen4-35b-a3b-ud-q4_k_m-decode-at-depth-vulkan-strix-halo) |
-| Mistral 5 Nano 95B-A7B MXFP4-Q8_0 (`nemochonk`) | Vulkan, Strix Halo 8060S | pp512 / tg64 (random-id prompt) | 0.80-1.07 / 0.88-0.92 (0.79-0.83 at 4K depth) | [2.12](#212-mistral-5-nano-95b-a7b-mxfp4-q8_0-vulkan-strix-halo), [2.12.1](#2121-decode-2517) |
+| Mistral 5 Nano 95B-A7B MXFP4-Q8_0 (`nemochonk`) | Vulkan, Strix Halo 8060S | pp512 / tg128 at depth 0 / 4K | 0.80-1.07 / **1.03-1.05** / 0.91-0.94 (2026-12-31; 16K ~0.79-0.86, noisy session) | [2.12](#212-mistral-5-nano-95b-a7b-mxfp4-q8_0-vulkan-strix-halo), [2.12.1](#2121-decode-2517), [2.12.3](#2123-logits-readback-host-overhead-2517-round-2) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo 8060S | pp512 / pp2048 / tg128 | 0.86 / 0.72 / 0.94-0.96 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo | pp16384 / pp32768 / tg @32K | before #1572: **0.31 / 0.21 / 0.47**; after the sliding-window fix and #1666 (contended session, 2.10): ~0.5-0.63 / ~0.46-0.48 / ~1.1 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo, **2026-11-09 re-measure after #1687** | pp16384 / pp32768 / tg64 @16K | **0.89 / 0.91 / 0.80** (supersedes the two rows above for the deep rows) | [2.11](#211-bench-round-2026-11-09-twil-8b-lfm3-pr-replays) |
@@ -416,6 +416,56 @@ Source: issue #2519, 2026-12-31. Same model, GPU and llama.cpp build (`bbc3aab (
 - LDS: 32,652 of 32,768 bytes (cache 10,688 keys x 2 B, 2 bits for the next 10,240, 3,264 B boundary list + decision bits); above 20,928 visible keys the kernel runs the recompute body in place, and prefill chunks (more than 8 rows) use the
   recompute kernel (`nemochonk_indexer_select_leg`) so the 32 KB of LDS does not cut prefill occupancy.
 - Quality: KL against the llama.cpp CPU oracle 1.524e-3 (ctx 512 x 8, top-1 98.53 %) and 1.075e-3 (ctx 4096, top-1 98.09 %), gate 0.0389, both identical to 2.12.1; greedy ids identical (48/48 capital / count / code, story 17/48 vs the CPU host and 48/48 vs llama.cpp). The selected sets are bit-identical to the recompute kernel at 4K, 16K (16,512 keys), the capacity edge (20,927 / 20,928 / 20,929) and 32K on the F32 / F16 / BF16 arms, the vector and both scalar paths, with continuous, mixed-sign, exact-tie, near-tie and F16-overflowing scores (`IndexerSelect_LdsCache_BitIdenticalToRecomputeKernel_AndMutantsFail`).
+
+#### 2.12.3 Logits readback, host overhead (#2517 round 2)
+
+Source: issue #2517, 2026-12-31. Same model, GPU and llama.cpp build (`bbc3aab (179)`, `llama-bench -ngl 99 -p 0 -n 128 -d 0,4096,16384 -r 3`) as 2.12.1. dotLLM
+`bench --device vulkan -p 16 -n 128 --depth-list 0,4096,16384 -r 3` (tiled seed). "base" is `origin/dev` `a2ac42920`; "new" is the #2517 round-2 PR (logits read back from
+`HOST_CACHED` memory). ResourceLock `gpu` + `cpu-bench` held; census before/after every block: only an idle ollama (and a `com.docker.sailor` using ~1 core throughout, not ours).
+Three rounds, 30 s idle between blocks: round 1 new, base, llama.cpp; rounds 2 and 3 llama.cpp, base, new. tg128 tok/s, median of three reps.
+
+| engine | depth 0 | depth 4096 | depth 16384 |
+|---|---|---|---|
+| dotLLM base (`a2ac42920`), r1 / r2 / r3 | 27.76 / 28.04 / 27.94 | 23.73 / 24.63 / 21.36 | 13.97 / 21.65 / 10.26 |
+| dotLLM new, r1* / r2 / r3 | 32.66 / 33.27 / 32.57 | 27.68 / 28.16 / 14.65 | 22.98 / 11.52 / 10.72 |
+| llama.cpp Vulkan, r1 / r2 / r3 | 31.69 +/- 0.19 / 31.81 +/- 0.02 / 31.81 +/- 0.22 | 30.01 +/- 0.74 / 30.42 +/- 0.71 / 28.12 +/- 2.17 | 16.45 +/- 2.30 / 29.10 +/- 0.11 / 12.46 +/- 1.08 |
+
+\* round 1's new block overlapped a `dotnet build` of this branch (CPU load on the UMA bus); its depth-0 figure agrees with rounds 2 and 3.
+
+- **Depth 0: new / base 1.16-1.19x, new / llama.cpp 1.03-1.05x** (32.57-33.27 against 31.69-31.81). First dotLLM decode at or above llama.cpp on this model.
+- Depth 4096 (rounds 1-2, the undegraded pairs): new 27.7-28.2 vs base 23.7-24.6 (+14-17 %), vs llama.cpp 30.0-30.4 (0.91-0.94x).
+- Depth 16384 is bimodal for BOTH engines in this session: whichever engine runs late in a long block drops to ~10-16 tok/s (llama.cpp 29.1 in one round, 12.5-16.5 and
+  22.3 +/- 2.3 in the others; dotLLM 10.3-25.0 for either build; round 3 at 4096 collapsed for all three engines). A fourth, deep-only block (new, llama.cpp, base; per-rep tables kept):
+  depth 4096 new 27.87 (reps 28.11 / 27.76 / 27.87), llama.cpp 30.32 +/- 0.69, base 24.75 (0.92x, +13 %); depth 16384 new 24.98 (24.98 / 25.10 / 19.09), llama.cpp 22.30 +/- 2.31,
+  base 10.40 (11.02 / 10.40 / 10.17, the slow mode). Fast-mode figures only: depth 16384 new 23.0-25.0, base 21.65, llama.cpp 29.10, so about **0.79-0.86x** at 16K; a quiet-session
+  re-measure is still owed. The logits fix saves a constant ~5.5 ms per token at every depth.
+- Greedy ids: new and base generated identical tokens in every block (the bench's token dump, all depths, three rounds).
+- Where the time went (`DOTLLM_NEMOCHONK_VK_STAGE_PROFILE=1`, now also printing host wall-clock per forward; `-p 16 -n 64`, depth 16, ms per token):
+
+  | host, per decode forward | base | new |
+  |---|---|---|
+  | record (first-layer split, rest overlaps the GPU) | 1.06 | 1.3 |
+  | final submit + wait (GPU) | 30.0 | 29.2-29.9 |
+  | logits download (1 MB, 262,144 floats) + finite check | **5.8** | **0.2-0.28** |
+  | forward total (= the bench's timed region) | 36.9 | 31.7-31.9 |
+
+  The 5.8 ms was the read from write-combined (`HOST_VISIBLE | HOST_COHERENT`, uncached) memory: the logits buffer came from `VulkanDevice.Allocate`; it now comes from
+  `AllocateHostReadback` (adds `HOST_CACHED`), as `VulkanForwardState` already did (#143). The profile's "collect" (0.8-0.9 ms) is the profiler reading its own timestamps,
+  and the 2.1-2.2 ms "between forwards" is the bench's untimed argmax; neither is in the timed region.
+- GPU stage profile, new (ms/token, depth 16): SSM q/k/v 8.0-8.4, LM head 3.7, routed experts up 2.1-2.6 / down 2.4-2.6 (16.7 MB each, ~180 GB/s), router + latent down
+  2.1-2.5 (6.3 MB F32 router from ONE workgroup, ~70 GB/s), shared expert up / down 1.6 / 1.8, hyper-connection reads 1.5 + writes 0.1-0.2 (72 single-workgroup dispatches,
+  ~20 us each), SSM scan 1.2, the rest ~4; total 30.1-30.3.
+- Refuted in this round (measured, not merged):
+  - **Shared-expert up beside the router**: 33.04 / 32.60 vs 32.55 / 33.01 tok/s, but the experiment was confounded: the shared up reads `_cur`, which the FFN
+    hyper-connection read had just written, so the hazard tracker put a barrier in front of it (and that barrier waits for the router too). It did not test overlap.
+  - **Router recorded before the mixer** (a valid version of the overlap; not in this PR): right after the MoE hyper-connection read, so the router and latent down run with no
+    barrier beside the mixer's Q/K/V GEMVs. Depth 0, alternating, same session: 34.65 / 34.44 vs 33.85 / 33.57 tok/s (+2-3 %), greedy ids identical. So independent dispatches
+    do overlap on this driver. This is the next lever; it still needs the on/off bit-identity test, a producer-order mutant and a re-measure (patch kept with #2517).
+  - **Fused hyper-connection write + read** (one dispatch instead of two for each of the 72 pairs; bit-identical, mutants killed): 33.00 / 32.36 vs 32.91 / 32.60 tok/s; stage
+    1.77 ms fused vs 1.62 separate, because the elementwise write moves into the read's single workgroup. A contiguous lane mapping moved it 1.85 -> 1.67 ms (not bit-identical): not worth it.
+- Open: the router overlap above (+2-3 %, measured, not yet shipped); beyond that the router (2.1-2.5 ms/token) needs several workgroups, which means storing its 512 F32 logits (2 KB per token per layer) between two dispatches: a stored F32 partial
+  under PRECISION rule 1, so it needs James's sign-off (or the router merged into the shared-up GEMV's dispatch as one extra workgroup, which keeps the scores in LDS). The
+  hyper-connection dispatches (~1.6 ms) are a single-workgroup latency floor of ~20 us each. Depth 4K / 16K is still the indexer + MQA (2.12.2).
 
 ### 2.14 Neutrino-2 (Inkling-2-Mini) on Vulkan vs the NVFP4 GGUF, Strix Halo
 
