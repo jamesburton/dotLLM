@@ -33,6 +33,25 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         return BuildCore(device, gguf, config, spvDir, opt, new N2Source(mac, srv, groups));
     }
 
+    /// <summary>
+    /// Builds the model from the two containers alone (#2511): no GGUF skeleton. The config comes from <see cref="Neutrino2ConfigExtractor"/>; every group is read in
+    /// place from the containers. The model owns both containers and disposes them with itself (on a failed build the caller keeps them).
+    /// </summary>
+    public static VulkanInkling2TransformerModel BuildNeutrino2FromContainers(VulkanDevice device, ModelConfig config, string spvDir, Inkling2VulkanOptions opt,
+                                                                               Neutrino2Weights mac, Neutrino2Weights srv)
+    {
+        ArgumentNullException.ThrowIfNull(mac); ArgumentNullException.ThrowIfNull(srv);
+        if (mac.Flavor != Neutrino2Flavor.Mac || srv.Flavor != Neutrino2Flavor.Server) throw new ArgumentException("Need the Mac and the server containers.");
+        var m = BuildCore(device, null, config, spvDir, opt, new N2Source(mac, srv, Neutrino2Groups.All));
+        m._ownedContainers = new ContainerPair(mac, srv);
+        return m;
+    }
+
+    private sealed class ContainerPair(Neutrino2Weights mac, Neutrino2Weights srv) : IDisposable
+    {
+        public void Dispose() { srv.Dispose(); mac.Dispose(); }
+    }
+
     private sealed record N2Source(Neutrino2Weights Mac, Neutrino2Weights Srv, Neutrino2Groups Groups);
 
     /// <summary>An r51 space on the device: sign vector (length n) and the k x k Q (F32, from the Mac container).</summary>

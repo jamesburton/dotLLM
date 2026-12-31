@@ -189,7 +189,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     private readonly VulkanDevice _device;
     private readonly string _spvDir;
     private readonly string? _spvOverride;
-    private readonly GgufFile _gguf;
+    private readonly GgufFile? _gguf;   // null for Neutrino-2 built from its containers (#2511)
+    private IDisposable? _ownedContainers;
     private readonly Inkling2Config _c;
     private readonly Inkling2VulkanOptions _opt;
     private readonly Layer[] _layers;
@@ -283,7 +284,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     /// <summary>Positions a local slot keeps (window + chunk slack).</summary>
     public int RingPositions => _ringCap;
 
-    private VulkanInkling2TransformerModel(VulkanDevice device, string spvDir, GgufFile gguf, ModelConfig config, Inkling2VulkanOptions opt, Layer[] layers,
+    private VulkanInkling2TransformerModel(VulkanDevice device, string spvDir, GgufFile? gguf, ModelConfig config, Inkling2VulkanOptions opt, Layer[] layers,
                                            Mat embed, Mat output, VulkanDevice.Buffer tokEmbNorm, VulkanDevice.Buffer outputNorm, VulkanDevice.Buffer outputResQuery,
                                            long weightBytes, long controllerBytes, N2Model? n2 = null)
     {
@@ -469,7 +470,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     /// The shared builder. <paramref name="n2"/> non-null (#2509): the weight groups it selects are taken from the Neutrino-2 containers (read in place, never uploaded
     /// twice: the GGUF tensors of a selected group are not touched); the rest come from the GGUF host.
     /// </summary>
-    private static VulkanInkling2TransformerModel BuildCore(VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir, Inkling2VulkanOptions opt, N2Source? n2)
+    private static VulkanInkling2TransformerModel BuildCore(VulkanDevice device, GgufFile? gguf, ModelConfig config, string spvDir, Inkling2VulkanOptions opt, N2Source? n2)
     {
         // Every device buffer made on the way (uploads, imports) is recorded here: when the build throws, the model that would own them never exists, so they are released here.
         var made = new List<VulkanDevice.Buffer>();
@@ -481,9 +482,11 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         }
     }
 
-    private static VulkanInkling2TransformerModel BuildCoreInner(VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir, Inkling2VulkanOptions opt, N2Source? n2, List<VulkanDevice.Buffer> made)
+    private static VulkanInkling2TransformerModel BuildCoreInner(VulkanDevice device, GgufFile? gguf, ModelConfig config, string spvDir, Inkling2VulkanOptions opt, N2Source? n2, List<VulkanDevice.Buffer> made)
     {
-        ArgumentNullException.ThrowIfNull(device); ArgumentNullException.ThrowIfNull(gguf); ArgumentNullException.ThrowIfNull(config); ArgumentNullException.ThrowIfNull(opt);
+        ArgumentNullException.ThrowIfNull(device); ArgumentNullException.ThrowIfNull(config); ArgumentNullException.ThrowIfNull(opt);
+        if (gguf is null && n2?.Groups != Neutrino2Groups.All)
+            throw new ArgumentNullException(nameof(gguf), "A GGUF skeleton is required unless every weight group comes from the Neutrino-2 containers.");
         if (config.Architecture != Architecture.Inkling2 || config.Inkling2 is not { } c)
             throw new ArgumentException("VulkanInkling2TransformerModel requires an Architecture.Inkling2 configuration.", nameof(config));
         if (!device.HasSubgroupArithmetic)
@@ -500,11 +503,14 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
                                             $"{config.NumAttentionHeads} q / {config.NumKvHeads} kv heads, relative length {c.RelativeLength}, {c.ConvKernel} taps, hidden {config.HiddenSize}.");
         if (opt.MaxChunk < 1) throw new ArgumentOutOfRangeException(nameof(opt), "MaxChunk must be >= 1.");
 
-        var tensors = gguf.TensorsByName;
-        var problems = Inkling2Tensors.FindProblems(tensors, config, out var consumedScales);
-        if (problems.Count > 0)
-            throw new InvalidDataException("inkling2 tensor table does not match the model contract: " + string.Join("; ", problems.Take(8)) + (problems.Count > 8 ? $"; (+{problems.Count - 8} more)" : ""));
-        Nvfp4Support.RejectUnappliedScales(tensors, consumedScales, "The inkling2 Vulkan loader");
+        IReadOnlyDictionary<string, GgufTensorDescriptor> tensors = gguf?.TensorsByName ?? new Dictionary<string, GgufTensorDescriptor>();
+        if (gguf is not null)
+        {
+            var problems = Inkling2Tensors.FindProblems(tensors, config, out var consumedScales);
+            if (problems.Count > 0)
+                throw new InvalidDataException("inkling2 tensor table does not match the model contract: " + string.Join("; ", problems.Take(8)) + (problems.Count > 8 ? $"; (+{problems.Count - 8} more)" : ""));
+            Nvfp4Support.RejectUnappliedScales(tensors, consumedScales, "The inkling2 Vulkan loader");
+        }
 
         long bytes = 0, controllerBytes = 0;
         VulkanWeightImportPolicy.Reset();
@@ -520,7 +526,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
                 throw new NotSupportedException($"inkling2 tensor {name} is {qt} with K = {inDim}: the Vulkan forward reads Q8_0 / NVFP4 weights in place and refuses to widen anything else (CLAUDE.md precision rule 2).");
             long outDim = d.Shape.Rank > 1 ? d.Shape[1] : 1;
             if (d.Shape.Rank > 2) outDim *= d.Shape[2];   // expert banks: the rows of all experts back to back
-            var buf = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, gguf.TensorDataPointer(d), qt, (int)outDim, inDim, out long up);
+            var buf = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, gguf!.TensorDataPointer(d), qt, (int)outDim, inDim, out long up);
             bytes += up; made.Add(buf);
             return new Mat { Buf = buf, Qt = qt, In = inDim, Out = (int)(d.Shape.Rank > 1 ? d.Shape[1] : 1) };
         }
@@ -530,7 +536,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             var d = tensors[name];
             if (d.QuantizationType != QuantizationType.F32) throw new InvalidDataException($"inkling2 tensor {name} is {d.QuantizationType}; the contract keeps it F32.");
             long n = 1; for (int i = 0; i < d.Shape.Rank; i++) n *= d.Shape[i];
-            var buf = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, gguf.TensorDataPointer(d), QuantizationType.F32, 1, checked((int)n), out long up);
+            var buf = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, gguf!.TensorDataPointer(d), QuantizationType.F32, 1, checked((int)n), out long up);
             bytes += up; made.Add(buf);
             return buf;
         }
@@ -541,7 +547,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             if (d.QuantizationType != QuantizationType.F32) throw new InvalidDataException($"inkling2 tensor {name} is {d.QuantizationType}; the contract keeps it F32.");
             int inDim = (int)d.Shape[0], outDim = d.Shape.Rank > 1 ? (int)d.Shape[1] : 1;
             long count = (long)inDim * outDim;
-            var src = new ReadOnlySpan<float>((void*)gguf.TensorDataPointer(d), checked((int)count));
+            var src = new ReadOnlySpan<float>((void*)gguf!.TensorDataPointer(d), checked((int)count));
             long nb = count * 2;
             nint tmp = (nint)NativeMemory.AlignedAlloc((nuint)nb, 64);
             try
@@ -999,7 +1005,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
     /// </summary>
     internal void ScaleEmbeddingGainForTest(float scale)
     {
-        var d = _gguf.TensorsByName[Inkling2Tensors.TokenEmbdNorm];
+        var d = _gguf!.TensorsByName[Inkling2Tensors.TokenEmbdNorm];
         var g = new float[_H];
         new ReadOnlySpan<float>((void*)_gguf.TensorDataPointer(d), _H).CopyTo(g);
         for (int i = 0; i < g.Length; i++) g[i] *= scale;
@@ -1391,6 +1397,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         foreach (var s in _slots) { s.K?.Dispose(); s.V?.Dispose(); }
         foreach (var l in _layers) DisposeLayer(l);
         _embedMat.Buf.Dispose(); _output.Buf.Dispose(); DisposeN2();
+        _ownedContainers?.Dispose(); _ownedContainers = null;
         _tokEmbNorm.Dispose(); _outputNorm.Dispose(); _outputResQuery.Dispose();
         GC.SuppressFinalize(this);
     }

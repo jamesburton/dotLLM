@@ -207,7 +207,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel
         TableProvider = embedding =>
         {
             if (_n2m is { HasVocab: true }) return null;   // the tiered vocabulary has no dense table: rows stream through RowProvider
-            var d = _gguf.TensorsByName[embedding ? Inkling2Tensors.TokenEmbd : Inkling2Tensors.Output];
+            var d = _gguf!.TensorsByName[embedding ? Inkling2Tensors.TokenEmbd : Inkling2Tensors.Output];
             return new ModelSiteTable(_gguf.TensorDataPointer(d), d.QuantizationType, _vocab, _H);
         },
         RowProvider = embedding =>

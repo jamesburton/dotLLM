@@ -25,8 +25,8 @@ public sealed class Neutrino2VulkanTests
 
     internal sealed class VkLoaded : IDisposable
     {
-        public required GgufFile File; public required Neutrino2Weights Mac, Srv; public required VulkanDevice Dev; public required VulkanInkling2TransformerModel Model; public required int Vocab;
-        public void Dispose() { Model.Dispose(); Dev.Dispose(); Srv.Dispose(); Mac.Dispose(); File.Dispose(); }
+        public GgufFile? File; public required Neutrino2Weights Mac, Srv; public required VulkanDevice Dev; public required VulkanInkling2TransformerModel Model; public required int Vocab;
+        public void Dispose() { Model.Dispose(); Dev.Dispose(); Srv.Dispose(); Mac.Dispose(); File?.Dispose(); }
     }
 
     /// <summary>
@@ -46,9 +46,20 @@ public sealed class Neutrino2VulkanTests
         return (g.Path!, m.Path!, s.Path!);
     }
 
-    internal static VkLoaded LoadVk(Neutrino2Groups groups, bool f32Act = false, string? spvDir = null)
+    /// <param name="noGguf">Build from the containers alone (#2511: <see cref="VulkanInkling2TransformerModel.BuildNeutrino2FromContainers"/>, the CLI / server path); every group is Neutrino-2.</param>
+    internal static VkLoaded LoadVk(Neutrino2Groups groups, bool f32Act = false, string? spvDir = null, bool noGguf = false)
     {
         var (gp, mp, sp) = RequireRunnable();
+        if (noGguf)
+        {
+            Assert.Equal(Neutrino2Groups.All, groups);
+            var mac0 = Neutrino2Weights.Open(mp);
+            var srv0 = Neutrino2Weights.Open(sp);
+            var cfg0 = Neutrino2ConfigExtractor.Extract(mac0.Header.RootElement, "", null);
+            var dev0 = VulkanDevice.Create();
+            var vk0 = VulkanInkling2TransformerModel.BuildNeutrino2FromContainers(dev0, cfg0, spvDir ?? Inkling2VulkanTests.SpvDir(), new Inkling2VulkanOptions(ActivationF32: f32Act), mac0, srv0);
+            return new VkLoaded { File = null, Mac = mac0, Srv = srv0, Dev = dev0, Model = vk0, Vocab = cfg0.VocabSize };
+        }
         var file = GgufFile.Open(gp);
         var mac = Neutrino2Weights.Open(mp);
         var srv = Neutrino2Weights.Open(sp);
