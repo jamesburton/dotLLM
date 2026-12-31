@@ -63,7 +63,9 @@ public sealed class NemoChonkVulkanRealModelTests
         // Precision rule 2 (no expansion) and rule 3 (no host bounce): the device weights fit inside the GGUF (an F16 copy of the MXFP4 banks alone would be
         // ~3.8x the file), and nothing went through a host staging copy. The staging ledger is fed by the same UploadRawQuantMatrix path this host uses.
         long fileBytes;   // via an opened stream: FileInfo.Length on an HF snapshot symlink is the link's 0 B
-        using (var fs = File.OpenRead(fx.Path!)) fileBytes = fs.Length;
+        fileBytes = 0;
+        // A split set (the unsloth UD-Q4_K_XL, #2525) holds its tensors across shards: the bound is the sum of every shard.
+        foreach (var shard in file.IsSplit ? file.ShardPaths : [fx.Path!]) using (var fs = File.OpenRead(shard)) fileBytes += fs.Length;
         Assert.True(fileBytes > 1L << 30, $"GGUF size {fileBytes} B");
         Assert.True(model.WeightBytes <= fileBytes, $"device weights {model.WeightBytes} B exceed the GGUF's {fileBytes} B: something was expanded");
         if (Arm == NemoChonkVkActivation.F16)

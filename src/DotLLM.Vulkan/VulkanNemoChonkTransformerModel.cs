@@ -267,6 +267,26 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
 
     // ───────────────────────────── loading ─────────────────────────────
 
+    /// <summary>
+    /// Whole-file pre-scan (before any weight is uploaded): every trunk tensor whose quantization type the Vulkan forward cannot read in place, grouped by type
+    /// with the first tensor name and a count. The per-tensor checks in <c>BuildFromGguf</c> still fire for the finer shape / placement rules (#2525).
+    /// Null when every tensor type is one the forward reads (Q8_0, MXFP4, F32 where it is declared).
+    /// </summary>
+    internal static string? UnsupportedWeightSummary(IEnumerable<(string Name, QuantizationType Type)> weights, int trunkLayers, bool allowF32Weights)
+    {
+        var bad = new List<(string Name, QuantizationType Type)>();
+        foreach (var (name, qt) in weights)
+        {
+            bool trunk = name == "token_embd.weight" || name == "output.weight"
+                         || (name.StartsWith("blk.", StringComparison.Ordinal) && int.TryParse(name.AsSpan(4, Math.Max(0, name.IndexOf('.', 4) - 4)), out int bi) && bi < trunkLayers);
+            if (trunk && qt is not (QuantizationType.F32 or QuantizationType.Q8_0 or QuantizationType.MXFP4)) bad.Add((name, qt));
+        }
+        if (bad.Count == 0) return null;
+        return "nemochonk Vulkan forward reads Q8_0 / MXFP4 (and model-declared F32) weights in place and refuses to widen anything else (CLAUDE.md precision rule 2); this file has "
+               + string.Join("; ", bad.GroupBy(b => b.Type).OrderByDescending(g => g.Count()).Select(g => $"{g.Count()} tensor(s) of type {g.Key} (first: {g.First().Name})"))
+               + ". Use a file whose weights are MXFP4 experts + Q8_0 (e.g. unsloth UD-Q4_K_XL or grokked-it MXFP4-Q8_0), or run on the CPU.";
+    }
+
     /// <summary>Builds the Vulkan model from an opened GGUF (which must outlive the model; weights are imported in place where the policy allows).</summary>
     public static VulkanNemoChonkTransformerModel BuildFromGguf(VulkanDevice device, GgufFile gguf, ModelConfig config, string spvDir)
         => BuildFromGguf(device, gguf, config, spvDir, new NemoChonkVulkanOptions());
@@ -299,6 +319,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
 
         var tensors = gguf.TensorsByName;
         Nvfp4Support.RejectUnappliedScales(tensors, consumedScales: null, "The nemochonk Vulkan loader");
+        if (UnsupportedWeightSummary(tensors.Select(kv => (kv.Key, kv.Value.QuantizationType)), n.TotalLayers, opt.AllowF32Weights) is { } unsupported)
+            throw new NotSupportedException(unsupported);
         long bytes = 0;
         VulkanWeightImportPolicy.Reset();
         using var staging = VulkanStagingBuffer.Create(device, 64L * 1024 * 1024);

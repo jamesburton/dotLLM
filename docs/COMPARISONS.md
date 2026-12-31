@@ -38,6 +38,7 @@ baseline, `b87ca7225` = the PrismML llama.cpp fork (CUDA; the only llama.cpp tha
 | Muse Glimmer 1.5 30B INT4 Q4_K, Devstral-24B Q4_K_M, Llama-3.1-8B Q4_K_M (2026-12-19, llama.cpp `79513e8`) | Vulkan, Strix Halo 8060S | pp512, defaults / with opt-in `DOTLLM_VK_Q4_K_PREFILL_Q8_1=1` (medians) | 0.65 / 0.86, 0.48 / 0.67, 0.64 / 0.77 (Llama: round 1 only) | PR #2436 |
 | Qwen4-35B-A3B UD-Q4_K_M (qwen4exp) | Vulkan, Strix Halo 8060S, 2026-12-30 | tg64 @ 0 / 4K / 8K, F16 KV / tq8 KV (the Vulkan default) | 1.06-1.15 / 1.09-1.29 / **1.08-1.17**; tq8 1.04-1.15 / 1.10-1.29 / **1.13-1.22** | [2.13](#213-qwen4-35b-a3b-ud-q4_k_m-decode-at-depth-vulkan-strix-halo) |
 | Mistral 5 Nano 95B-A7B MXFP4-Q8_0 (`nemochonk`) | Vulkan, Strix Halo 8060S | pp512 / tg128 at depth 0 / 4K | 0.80-1.07 / **1.03-1.05** / 0.91-0.94 (2026-12-31; 16K ~0.79-0.86, noisy session) | [2.12](#212-mistral-5-nano-95b-a7b-mxfp4-q8_0-vulkan-strix-halo), [2.12.1](#2121-decode-2517), [2.12.3](#2123-logits-readback-host-overhead-2517-round-2) |
+| Mistral 5 Nano 95B-A7B unsloth UD-Q4_K_XL (`nemochonk`, split) | Vulkan, Strix Halo 8060S | pp512 / tg128 (2026-12-31, 3 alternating rounds, noisy box) | 1.02-1.10 / 1.00-1.01 | [2.12.5](#2125-unsloth-ud-q4_k_xl-split-gguf-2525) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo 8060S | pp512 / pp2048 / tg128 | 0.86 / 0.72 / 0.94-0.96 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo | pp16384 / pp32768 / tg @32K | before #1572: **0.31 / 0.21 / 0.47**; after the sliding-window fix and #1666 (contended session, 2.10): ~0.5-0.63 / ~0.46-0.48 / ~1.1 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo, **2026-11-09 re-measure after #1687** | pp16384 / pp32768 / tg64 @16K | **0.89 / 0.91 / 0.80** (supersedes the two rows above for the deep rows) | [2.11](#211-bench-round-2026-11-09-twil-8b-lfm3-pr-replays) |
@@ -509,6 +510,30 @@ read (the code before this round), E = recorded before the mixer (now the defaul
   is 0.35 ms here, the router 0.59 ms. So the slow state looks like a per-dispatch latency on single-workgroup kernels, not a bandwidth loss. That is one profile on a disturbed box:
   it names where to look (does `hc_read` cost this in a quiet session at 16K?), it does not rank levers.
 - Not done in this round: the 16K llama.cpp pair, and any indexer / MQA kernel work at depth.
+
+#### 2.12.5 Unsloth UD-Q4_K_XL split GGUF (#2525)
+
+Source: #2525, 2026-12-31. `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` `UD-Q4_K_XL` (2 shards, 53.4 GB; MXFP4 experts + Q8_0 elsewhere, the same mix as the grokked-it
+file of 2.12). dotLLM `bench --device vulkan -p 512 -n 128 -r 3 --random-ids` (commit `09645e2b`); llama.cpp Vulkan `llama-bench -ngl 99 -p 512 -n 128 -r 3`, build `bbc3aab`.
+Strix Halo 8060S, ResourceLock `gpu` + `cpu` held, one model resident at a time, 3 alternating rounds (grokked-it dotLLM, unsloth dotLLM, unsloth llama.cpp). **The
+box was disturbed by other sessions that day: UMA bench swings ~40 % between sessions, so use the ratios, and treat the ranges as the measurement.**
+
+| round | dotLLM unsloth pp512 / tg128 | dotLLM grokked-it pp512 / tg128 | llama.cpp unsloth pp512 / tg128 |
+|---|---|---|---|
+| 1 | 516 / 29.8 | 492 / 27.8 (one rep 420 / 22.1, contended) | 469 +/- 43 / 29.5 |
+| 2 | 548 / 29.7 | 532 / 29.0 | 537 +/- 7 / 29.8 |
+| 3 | 559 / 30.4 | 537 / 30.1 | 531 +/- 7 / 30.3 |
+
+- dotLLM on the unsloth file: pp512 516-559 (**1.02-1.10x** llama.cpp in the same round), tg128 29.7-30.4 (**1.00-1.01x**). The unsloth and grokked-it files measure within a few
+  percent of each other (the same tensors), as expected.
+- Long prompt (one session, dotLLM `-p 6144 -n 128 -r 3`): pp6144 481-486 tok/s, decode after that prompt 26.6 tok/s (one rep 21.1) against llama.cpp pp6144 502-503 +/- 3-8
+  (0.96x) and tg128 at depth 6144 24.5 +/- 2.8 (`-d 6144`; a plain `-p 6144 -n 128` run read 12.1 +/- 1.3 for tg128, a disturbed run, not used). Decode-after-6k is noisy for both engines.
+- Quality (cached llama.cpp CPU oracle of the grokked-it file; the two files' differing F32 tensors agree to 2.4e-7): CPU KL 1.81e-3 (ctx 512 x 8) / 1.71e-3 (ctx 4096),
+  Vulkan 1.76e-3 / 1.24e-3, gate 0.0389. No fresh llama.cpp run on this exact file (it needs ~92 GB resident with nothing else loaded).
+- Third-party reference, not same-session and a different OS and driver (Framework Desktop Strix Halo, Ubuntu 26.04, stock llama.cpp Vulkan on RADV, as reported by a user of
+  this repo): single chat 26-30 tok/s generation; 4 chats at once ~17 tok/s each (~65 total); prompt processing ~615 tok/s on a 6k prompt and ~575 tok/s on 36k; generation after a
+  36k prompt ~27 tok/s. Our 6k figures above are 481-486 prefill and 26.6 decode (Windows, AMD driver, llama.cpp `bbc3aab` 502 / 24.5 on the same box). The 36k prompt and the 4-way
+  parallel case are unmeasured here.
 
 ### 2.14 Neutrino-2 (Inkling-2-Mini) on Vulkan vs the NVFP4 GGUF, Strix Halo
 
