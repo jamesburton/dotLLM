@@ -68,9 +68,12 @@ public sealed class CudaAutoSplitTests
         var config = Config(layers: 4);
         var m = new CudaAutoSplit.Measurement(1L << 30, ActivationBytesPerToken: 100, PendingLazyBytes: 7, LayerBytes: [1, 2, 3, 4],
             EmbeddingBytes: 1000, HeadBytes: 50);
-        var input = CudaAutoSplit.BuildInput(config, m, 1L << 30, 256L << 20, ctx: 4096, igpu: null);
+        var input = CudaAutoSplit.BuildInput(config, m, 1L << 30, 256L << 20, ctx: 4096, igpu: null, deviceEmbeddingTable: false);
         Assert.Equal(2L * 2 * 64 * 2, input.KvBytesPerTokenPerLayer);   // K + V, 2 KV heads x 64, F16
-        Assert.Equal(1007, input.DgpuFixedBytes);
+        // #2411: the split host gathers embedding rows on the host, so the table (1000) is charged only when it is uploaded.
+        Assert.Equal(7, input.DgpuFixedBytes);
+        Assert.Equal(1007, CudaAutoSplit.BuildInput(config, m, 1L << 30, 256L << 20, ctx: 4096, igpu: null, deviceEmbeddingTable: true).DgpuFixedBytes);
+        Assert.False(HybridTransformerModel.DeviceEmbeddingTable && Environment.GetEnvironmentVariable("DOTLLM_CUDA_HYBRID_DEVICE_EMBED") != "1");   // default: host gather
         // The scratch is reserved for the split's prefill chunk (1024 by default, James 2026-11-17), not the whole context.
         Assert.Equal(CudaAutoSplit.DefaultSplitPrefillChunk, input.ActivationTokens);
         Assert.Equal(512, CudaAutoSplit.BuildInput(config, m, 1L << 30, 256L << 20, ctx: 4096, igpu: null, prefillChunk: 512).ActivationTokens);

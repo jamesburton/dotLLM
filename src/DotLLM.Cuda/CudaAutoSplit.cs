@@ -151,12 +151,13 @@ public static class CudaAutoSplit
     /// <param name="igpu">iGPU tier or null.</param>
     /// <param name="prefillChunk">Tokens per prefill forward: the forward scratch is reserved for this many (at most the context).</param>
     /// <param name="kv">The requested KV storage; TurboQuant is charged its real bytes (#1892). Null = F16.</param>
+    /// <param name="deviceEmbeddingTable">Whether the token-embedding table is uploaded (charged) or gathered on the host (#2411); null = the host's switch.</param>
     /// <returns>The input.</returns>
     internal static LayerSplitInput BuildInput(ModelConfig config, Measurement m, long freeBytes, long reserveBytes, int ctx, IgpuTier? igpu,
-        int prefillChunk = DefaultSplitPrefillChunk, KvCacheConfig? kv = null)
+        int prefillChunk = DefaultSplitPrefillChunk, KvCacheConfig? kv = null, bool? deviceEmbeddingTable = null)
         => new(freeBytes, reserveBytes,
             // #2411: the split host gathers embedding rows on the host (HybridTransformerModel.DeviceEmbeddingTable off), so the table is not charged.
-            DgpuFixedBytes: (HybridTransformerModel.DeviceEmbeddingTable ? m.EmbeddingBytes : 0) + m.PendingLazyBytes,
+            DgpuFixedBytes: ((deviceEmbeddingTable ?? HybridTransformerModel.DeviceEmbeddingTable) ? m.EmbeddingBytes : 0) + m.PendingLazyBytes,
             LayerWeightBytes: m.LayerBytes,
             KvBytesPerTokenPerLayer: KvBytesPerTokenPerLayer(config, kv),
             KvBytesOfLayers: RingKvBytesOfLayers(config, kv, ctx, prefillChunk),
@@ -211,7 +212,8 @@ public static class CudaAutoSplit
         using var state = new CudaForwardState(
             config.HiddenSize, config.NumAttentionHeads, config.NumKvHeads,
             config.HeadDim, config.IntermediateSize, config.VocabSize,
-            useFp32Residual: config.Architecture == Architecture.BitNet);
+            useFp32Residual: config.Architecture == Architecture.BitNet,
+                f32Activations: false);   // #2411: the split host reads no F32 activation twin (only ResidualF32, for BitNet), so none is allocated or planned for
         long? free = CudaAdmission.QueryFreeBytes();
         var (layers, embedding, head) = EstimateWeightBytes(gguf, config, kernels);
         return new Measurement(free, state.ActivationBytesPerToken, state.PendingLazyScratchBytes, layers, embedding, head);

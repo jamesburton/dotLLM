@@ -282,7 +282,8 @@ public sealed unsafe class HybridTransformerModel : IModel
                 gpuState = new CudaForwardState(
                     config.HiddenSize, config.NumAttentionHeads, config.NumKvHeads,
                     config.HeadDim, config.IntermediateSize, config.VocabSize,
-                    useFp32Residual: config.Architecture == DotLLM.Core.Configuration.Architecture.BitNet);
+                    useFp32Residual: config.Architecture == DotLLM.Core.Configuration.Architecture.BitNet,
+                f32Activations: false);   // #2411: the split host reads no F32 activation twin (only ResidualF32, for BitNet), so none is allocated or planned for
 
                 // 6. CPU scratch buffers (with RoPE tables)
                 int ropeDim = config.RoPEConfig?.DimensionCount ?? config.HeadDim;
@@ -440,7 +441,8 @@ public sealed unsafe class HybridTransformerModel : IModel
             gpuState = new CudaForwardState(
                 config.HiddenSize, config.NumAttentionHeads, config.NumKvHeads,
                 config.HeadDim, config.IntermediateSize, config.VocabSize,
-                useFp32Residual: config.Architecture == DotLLM.Core.Configuration.Architecture.BitNet);
+                useFp32Residual: config.Architecture == DotLLM.Core.Configuration.Architecture.BitNet,
+                f32Activations: false);   // #2411: the split host reads no F32 activation twin (only ResidualF32, for BitNet), so none is allocated or planned for
 
             // 6. CPU scratch buffers (with RoPE tables)
             int ropeDim = config.RoPEConfig?.DimensionCount ?? config.HeadDim;
