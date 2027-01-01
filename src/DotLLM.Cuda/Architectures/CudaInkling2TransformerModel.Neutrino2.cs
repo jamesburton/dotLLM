@@ -51,6 +51,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel
         public required Neutrino2Weights Mac, Srv;
         public bool OwnsContainers;
         public required nint Tab, ExpLut, VocabLut;
+        public nint ExpCwt;   // composite state -> codeword table of the expert LUT (0 = two-table path)
         public required float ExpCb, VocabCb;
         public CudaNeutrino2Kernels.EmbedPtrs Emb;
         public CudaNeutrino2Kernels.HeadPtrs Head;
@@ -163,6 +164,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel
             model.AllocateSlots();
             stream.Synchronize();
             b.Model.OwnsContainers = ownsContainers;
+            if (Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_PROFILE") == "1") model.EnableStageProfile();
             return model;
         }
         catch
@@ -446,6 +448,9 @@ public sealed unsafe partial class CudaInkling2TransformerModel
                 ExpCb = Neutrino2Codecs.TrellisCodebookNorm(expLut) * expScale, VocabCb = Neutrino2Codecs.TrellisCodebookNorm(vocabLut),
             };
             Model = m;
+            // One gather per trellis step instead of two: the composite (state -> final codeword) table of the expert LUT, 256 KB. DOTLLM_N2_CUDA_COMPOSITE=0 keeps the two-table path (A/B).
+            if (Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_COMPOSITE") != "0" && CudaNeutrino2Kernels.CompositeCodewords(expLut, Neutrino2TrellisHash.Map) is { } cw)
+                m.ExpCwt = Small<uint>(cw, CatTables);
             BuildVocab(m);
             var embed = new Mat { Ptr = 0, Qt = QuantizationType.F16, In = H, Out = config.VocabSize };
             var output = new Mat { Ptr = 0, Qt = QuantizationType.F16, In = H, Out = config.VocabSize };
@@ -531,6 +536,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel
         nint s = _stream.Handle;
         int H = _H, P = T * _topk;
         N2Rotate(nx.Gu, _mn, _mnRot, T);
+        Prof("r51");
         nint guDelta = 0, dDelta = 0;
         int guMut = 0, dnMut = 0;
         if (_lora is not null)
@@ -547,7 +553,8 @@ public sealed unsafe partial class CudaInkling2TransformerModel
             }
         }
         nint guG = _lora is not null ? DoraExpertG(DoraExpertTab(slotIx, ip, "gate_proj"), DoraExpertTab(slotIx, ip, "up_proj"), P, _ff, down: false) : 0;
-        _n2k!.MoeGateUp(nx.GuReg, nx.GuEt, n2.ExpLut, n2.Tab, _mnRot, _sel, guDelta, guG, _h, _ff, H, _topk, _c.SituBeta, _c.SituLinearBeta, n2.ExpCb, guMut, P, s);
+        _n2k!.MoeGateUp(nx.GuReg, nx.GuEt, n2.ExpLut, n2.Tab, _mnRot, _sel, guDelta, guG, _h, _ff, H, _topk, _c.SituBeta, _c.SituLinearBeta, n2.ExpCb, guMut, P, s, n2.ExpCwt);
+        Prof("trellis gate/up");
         if (_lora is not null && LoraExpertGroup(slotIx, ip, "down_proj", out nint dA, out nint dB, out int dR, out float dS))
         {
             dDelta = LoraDownScratch();
@@ -556,7 +563,9 @@ public sealed unsafe partial class CudaInkling2TransformerModel
         }
         nint dnG = _lora is not null ? DoraExpertG(0, DoraExpertTab(slotIx, ip, "down_proj"), P, H, down: true) : 0;
         N2Rotate(nx.Dn, _h, _hRot, P);
-        _n2k.MoeDown(nx.DnReg, nx.DnEt, n2.ExpLut, n2.Tab, _hRot, _sel, _selW, dDelta, dnG, _moe, H, _ff, _topk, n2.ExpCb, dnMut, T, s);
+        Prof("r51");
+        _n2k.MoeDown(nx.DnReg, nx.DnEt, n2.ExpLut, n2.Tab, _hRot, _sel, _selW, dDelta, dnG, _moe, H, _ff, _topk, n2.ExpCb, dnMut, T, s, n2.ExpCwt);
+        Prof("trellis down");
     }
 
     /// <summary>Token embedding from the tiered vocabulary; with <paramref name="norm"/> false the raw rows are written (the embedding-LoRA delta joins before the norm).</summary>
@@ -572,6 +581,37 @@ public sealed unsafe partial class CudaInkling2TransformerModel
         var n2 = _nu2!;
         N2Rotate(n2.HeadRot, x, _hdRot, rows);
         _n2k!.Head(in n2.Head, n2.VocabLut, n2.Tab, _hdRot, x, _logits, _vocab, _H, n2.VocabCb, rows, _stream.Handle);
+        Prof("head");
+    }
+
+    // ───────────────────────────── stage profile (diagnostic) ─────────────────────────────
+
+    private Dictionary<string, double>? _prof;
+    private long _profT;
+
+    /// <summary>
+    /// Diagnostic: turns the per-stage timing on (also <c>DOTLLM_N2_CUDA_PROFILE=1</c> at load). Each stage boundary then synchronises the stream, so the totals attribute time but the forward is slower
+    /// than unprofiled. Off (null) in production: one null check per boundary.
+    /// </summary>
+    internal void EnableStageProfile() { _prof = new(); _profT = System.Diagnostics.Stopwatch.GetTimestamp(); }
+
+    private void Prof(string stage)
+    {
+        if (_prof is null) return;
+        _stream.Synchronize();
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        _prof[stage] = _prof.GetValueOrDefault(stage) + (now - _profT) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        _profT = now;
+    }
+
+    /// <summary>Diagnostic: the accumulated per-stage milliseconds since the last call (cleared), largest first; empty when the profile is off.</summary>
+    internal string StageProfileReport()
+    {
+        if (_prof is null || _prof.Count == 0) return "";
+        double total = _prof.Values.Sum();
+        string r = $"total {total:F0} ms: " + string.Join(", ", _prof.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key} {kv.Value:F0} ({kv.Value / total:P0})"));
+        _prof.Clear(); _profT = System.Diagnostics.Stopwatch.GetTimestamp();
+        return r;
     }
 
     private void DisposeN2()

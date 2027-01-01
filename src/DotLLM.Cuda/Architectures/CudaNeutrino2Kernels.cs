@@ -138,21 +138,44 @@ internal sealed unsafe class CudaNeutrino2Kernels : IDisposable
         Launch(_route, (uint)T, 1, 256, stream, a);
     }
 
-    /// <summary>Trellis routed-expert gate / up + SITU over <paramref name="pairs"/> (token, slot) pairs. <paramref name="reg"/>: alpha then payloads; <paramref name="etab"/>: per expert (payload offset, rate).</summary>
-    public void MoeGateUp(nint reg, nint etab, nint lut, nint tab, nint x, nint sel, nint ldelta, nint gtab, nint h, int ff, int K, int topk, float beta, float lb, float cbNorm, int lmut, int pairs, nint stream)
+    /// <summary>
+    /// The composite codeword table of a LUT: for each of the 65,536 trellis states the four final int8 elements of <c>codeword(map[state])</c> (rotation and signs applied), element 0 in the low byte.
+    /// Null when the LUT holds -128 (its negation does not fit int8): the kernels then take the two-table path.
+    /// </summary>
+    public static uint[]? CompositeCodewords(ReadOnlySpan<sbyte> lut, ReadOnlySpan<ushort> map)
+    {
+        if (lut.Length != 4096 || map.Length != 65536) throw new ArgumentException("the LUT must be 1024 x 4 int8 and the state table 65,536 codes.");
+        if (lut.Contains((sbyte)-128)) return null;
+        var t = new uint[65536];
+        Span<int> c = stackalloc int[4];
+        for (int s = 0; s < 65536; s++)
+        {
+            int code = map[s], j = code & 1023, r = code >> 14, sg = (code >> 10) & 15;
+            for (int e = 0; e < 4; e++)
+            {
+                int v = lut[j * 4 + ((e + r) & 3)];          // rotate left by r elements
+                c[e] = (sg & (8 >> e)) != 0 ? -v : v;          // sign bit (3 - e) negates element e
+            }
+            t[s] = (uint)(byte)(sbyte)c[0] | ((uint)(byte)(sbyte)c[1] << 8) | ((uint)(byte)(sbyte)c[2] << 16) | ((uint)(byte)(sbyte)c[3] << 24);
+        }
+        return t;
+    }
+
+    /// <summary>Trellis routed-expert gate / up + SITU over <paramref name="pairs"/> (token, slot) pairs. <paramref name="reg"/>: alpha then payloads; <paramref name="etab"/>: per expert (payload offset, rate); <c>cwt</c>: the optional composite codeword table (one gather per step).</summary>
+    public void MoeGateUp(nint reg, nint etab, nint lut, nint tab, nint x, nint sel, nint ldelta, nint gtab, nint h, int ff, int K, int topk, float beta, float lb, float cbNorm, int lmut, int pairs, nint stream, nint cwt = 0)
     {
         if (K % 576 != 0) throw new ArgumentException($"trellis K = {K} is not a multiple of 576.", nameof(K));
         int mut = TrellisMut;
-        void** a = stackalloc void*[] { &reg, &etab, &lut, &tab, &x, &sel, &ldelta, &gtab, &h, &ff, &K, &topk, &beta, &lb, &cbNorm, &mut, &lmut };
+        void** a = stackalloc void*[] { &reg, &etab, &lut, &tab, &x, &sel, &ldelta, &gtab, &h, &ff, &K, &topk, &beta, &lb, &cbNorm, &mut, &lmut, &cwt };
         Launch(_gu, (uint)((ff + 7) / 8), (uint)pairs, 256, stream, a);
     }
 
     /// <summary>Trellis routed-expert down projection with the routing-weighted sum over the slots, T tokens.</summary>
-    public void MoeDown(nint reg, nint etab, nint lut, nint tab, nint hin, nint sel, nint selw, nint ldelta, nint gtab, nint outp, int N, int K, int topk, float cbNorm, int lmut, int T, nint stream)
+    public void MoeDown(nint reg, nint etab, nint lut, nint tab, nint hin, nint sel, nint selw, nint ldelta, nint gtab, nint outp, int N, int K, int topk, float cbNorm, int lmut, int T, nint stream, nint cwt = 0)
     {
         if (K % 576 != 0) throw new ArgumentException($"trellis K = {K} is not a multiple of 576.", nameof(K));
         int mut = TrellisMut;
-        void** a = stackalloc void*[] { &reg, &etab, &lut, &tab, &hin, &sel, &selw, &ldelta, &gtab, &outp, &N, &K, &topk, &cbNorm, &mut, &lmut };
+        void** a = stackalloc void*[] { &reg, &etab, &lut, &tab, &hin, &sel, &selw, &ldelta, &gtab, &outp, &N, &K, &topk, &cbNorm, &mut, &lmut, &cwt };
         Launch(_dn, (uint)((N + 7) / 8), (uint)T, 256, stream, a);
     }
 

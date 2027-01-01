@@ -293,7 +293,11 @@ public sealed unsafe class Neutrino2CudaTests
                     return 128 / sw.Elapsed.TotalSeconds;
                 }
                 Pp(); Tg();   // warm-up
-                var pp = new[] { Pp(), Pp(), Pp() }; var tg = new[] { Tg(), Tg(), Tg() };
+                (model as CudaInkling2TransformerModel)?.StageProfileReport();   // discard the warm-up's profile
+                var pp = new[] { Pp(), Pp(), Pp() };
+                if (model is CudaInkling2TransformerModel c1 && c1.StageProfileReport() is { Length: > 0 } rp) _out.WriteLine("PROFILE pp512 x3 (stage-synchronised, slower than unprofiled): " + rp);
+                var tg = new[] { Tg(), Tg(), Tg() };
+                if (model is CudaInkling2TransformerModel c2 && c2.StageProfileReport() is { Length: > 0 } rt) _out.WriteLine("PROFILE tg128 x3 incl. 64-token prefills: " + rt);
                 _out.WriteLine($"BENCH {arm}{note}: pp512 {string.Join(" / ", pp.Select(x => x.ToString("F1")))} tok/s, tg128 {string.Join(" / ", tg.Select(x => x.ToString("F1")))} tok/s");
             }
         }

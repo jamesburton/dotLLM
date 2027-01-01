@@ -289,6 +289,15 @@ public sealed unsafe class Neutrino2CudaKernelTests
         return w;
     }
 
+    /// <summary>The composite codeword table of the bank's LUT on the device (the production path), or 0 for the two-table path.</summary>
+    private static nint Cwt(Env env, Bank b, bool composite)
+    {
+        if (!composite) return 0;
+        uint[]? t = CudaNeutrino2Kernels.CompositeCodewords(b.Lut, Neutrino2TrellisHash.Map);
+        Assert.NotNull(t);   // MakeBank draws the LUT from [-127, 127]
+        return env.Up(t!);
+    }
+
     private static double Situ(double g, double u, double beta, double lb)
     {
         double act = Math.Tanh(g / beta) * beta / (1.0 + Math.Exp(-g));
@@ -296,19 +305,23 @@ public sealed unsafe class Neutrino2CudaKernelTests
         return act * u;
     }
 
-    /// <summary>K 2304 / 1152 take the per-lane shift-register path (18 / 9 contiguous steps per lane); K 576 and 1728 take the strided path.</summary>
+    /// <summary>Both codeword paths (the composite one-gather table and the two-table path). K 2304 / 1152 take the per-lane shift-register path (18 / 9 contiguous steps per lane); K 576 and 1728 take the strided path.</summary>
     [SkippableTheory]
-    [InlineData(2304, "None")]
-    [InlineData(1152, "None")]
-    [InlineData(576, "None")]
-    [InlineData(1728, "None")]
-    [InlineData(2304, "TrellisRotationPlusOne")]
-    [InlineData(2304, "TrellisSignBitDropped")]
-    [InlineData(2304, "TrellisWindowShifted")]
-    [InlineData(2304, "TrellisAlphaNextRow")]
-    [InlineData(576, "TrellisRotationPlusOne")]
-    [InlineData(576, "TrellisSignBitDropped")]
-    public void TrellisGateUp_MatchesCpuCodec(int K, string mutant)
+    [InlineData(2304, "None", true)]
+    [InlineData(2304, "None", false)]
+    [InlineData(1152, "None", true)]
+    [InlineData(576, "None", true)]
+    [InlineData(576, "None", false)]
+    [InlineData(1728, "None", true)]
+    [InlineData(2304, "TrellisRotationPlusOne", true)]
+    [InlineData(2304, "TrellisRotationPlusOne", false)]
+    [InlineData(2304, "TrellisSignBitDropped", true)]
+    [InlineData(2304, "TrellisSignBitDropped", false)]
+    [InlineData(2304, "TrellisWindowShifted", true)]
+    [InlineData(2304, "TrellisAlphaNextRow", true)]
+    [InlineData(576, "TrellisRotationPlusOne", true)]
+    [InlineData(576, "TrellisSignBitDropped", false)]
+    public void TrellisGateUp_MatchesCpuCodec(int K, string mutant, bool composite)
     {
         using var env = Env.Open(mutant);
         const int E = 6, ff = 21, topk = 3, T = 3, P = T * topk;
@@ -324,19 +337,22 @@ public sealed unsafe class Neutrino2CudaKernelTests
                 want[p * ff + j] = (float)Situ(Dot(DecodeRow(bank, sel[p], j), xt), Dot(DecodeRow(bank, sel[p], ff + j), xt), beta, lb);
         }
         nint dh = env.Alloc((long)P * ff * 2);
-        env.K.MoeGateUp(env.Up(bank.Reg), env.Up(bank.Et), env.Up(bank.Lut), env.Up(Neutrino2TrellisHash.Map), env.UpH(x), env.Up(sel), 0, 0, dh, ff, K, topk, beta, lb, bank.CbNorm, 0, P, env.S);
-        Verdict($"trellis gate/up K={K}", mutant, want, env.DownH(dh, P * ff), TolF16);
+        env.K.MoeGateUp(env.Up(bank.Reg), env.Up(bank.Et), env.Up(bank.Lut), env.Up(Neutrino2TrellisHash.Map), env.UpH(x), env.Up(sel), 0, 0, dh, ff, K, topk, beta, lb, bank.CbNorm, 0, P, env.S, Cwt(env, bank, composite));
+        Verdict($"trellis gate/up K={K} composite={composite}", mutant, want, env.DownH(dh, P * ff), TolF16);
     }
 
     [SkippableTheory]
-    [InlineData(1152, "None")]
-    [InlineData(2304, "None")]
-    [InlineData(576, "None")]
-    [InlineData(1152, "TrellisRotationPlusOne")]
-    [InlineData(1152, "TrellisSignBitDropped")]
-    [InlineData(1152, "TrellisWindowShifted")]
-    [InlineData(1152, "TrellisAlphaNextRow")]
-    public void TrellisDown_MatchesCpuCodec(int K, string mutant)
+    [InlineData(1152, "None", true)]
+    [InlineData(1152, "None", false)]
+    [InlineData(2304, "None", true)]
+    [InlineData(576, "None", true)]
+    [InlineData(1152, "TrellisRotationPlusOne", true)]
+    [InlineData(1152, "TrellisRotationPlusOne", false)]
+    [InlineData(1152, "TrellisSignBitDropped", true)]
+    [InlineData(1152, "TrellisSignBitDropped", false)]
+    [InlineData(1152, "TrellisWindowShifted", true)]
+    [InlineData(1152, "TrellisAlphaNextRow", true)]
+    public void TrellisDown_MatchesCpuCodec(int K, string mutant, bool composite)
     {
         using var env = Env.Open(mutant);
         const int E = 6, N = 19, topk = 3, T = 4, P = T * topk;
@@ -353,8 +369,8 @@ public sealed unsafe class Neutrino2CudaKernelTests
                 want[t * N + m] = (float)acc;
             }
         nint dy = env.Alloc((long)T * N * 2);
-        env.K.MoeDown(env.Up(bank.Reg), env.Up(bank.Et), env.Up(bank.Lut), env.Up(Neutrino2TrellisHash.Map), env.UpH(h), env.Up(sel), env.UpH(selw), 0, 0, dy, N, K, topk, bank.CbNorm, 0, T, env.S);
-        Verdict($"trellis down K={K}", mutant, want, env.DownH(dy, T * N), TolF16);
+        env.K.MoeDown(env.Up(bank.Reg), env.Up(bank.Et), env.Up(bank.Lut), env.Up(Neutrino2TrellisHash.Map), env.UpH(h), env.Up(sel), env.UpH(selw), 0, 0, dy, N, K, topk, bank.CbNorm, 0, T, env.S, Cwt(env, bank, composite));
+        Verdict($"trellis down K={K} composite={composite}", mutant, want, env.DownH(dy, T * N), TolF16);
     }
 
     // ───────────────────────────── tiered vocabulary ─────────────────────────────

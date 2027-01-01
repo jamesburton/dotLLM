@@ -433,6 +433,21 @@ __device__ __forceinline__ N2Cw n2_cw(const uint32_t* __restrict__ lut, const ui
     return c;
 }
 
+// The codeword of a trellis state. With the composite table `cwt` (65,536 x u32: the four final int8 elements of codeword(tab[state]), rotation and signs applied, element 0 in the low
+// byte) it is ONE gather; without it, the state -> code table and the LUT (two dependent gathers + the rotate / sign arithmetic). The composite is a derived codebook table built once at
+// load (256 KB per LUT), not a weight expansion. The test mutants act on whichever path is live: on the composite, "rotation + 1" rotates the fetched word one element further and
+// "sign dropped" forces element 0 positive.
+__device__ __forceinline__ N2Cw n2_cw_state(const uint32_t* __restrict__ lut, const unsigned short* __restrict__ tab, const uint32_t* __restrict__ cwt, const uint32_t state, const int mut)
+{
+    if (!cwt) return n2_cw(lut, tab[state], mut);
+    uint32_t w = cwt[state];
+    if (mut & N2_MUT_TR_ROT) w = (w >> 8) | (w << 24);
+    N2Cw c;
+    c.c0 = (float)(int8_t)(w & 0xFFu); c.c1 = (float)(int8_t)((w >> 8) & 0xFFu); c.c2 = (float)(int8_t)((w >> 16) & 0xFFu); c.c3 = (float)(int8_t)(w >> 24);
+    if (mut & N2_MUT_TR_SIGN) c.c0 = fabsf(c.c0);
+    return c;
+}
+
 // acc[n] += codeword . x[n * xStride + 0..3] for NC activation rows.
 template <int NC>
 __device__ __forceinline__ void n2_cw_acc(const N2Cw c, const half* __restrict__ x, const size_t xStride, float* acc)
@@ -457,7 +472,7 @@ __device__ __forceinline__ uint32_t n2_bswap(uint32_t v) { return (v >> 24) | ((
 // extract every window from bytes. The loads may touch up to 3 bytes past the row's last byte: every payload buffer is padded by the host.
 template <int NC>
 __device__ __forceinline__ void n2_trellis_lane(const unsigned char* __restrict__ pay, const int rate, const int bpr, const half* __restrict__ x, const size_t xStride,
-                                                const uint32_t* __restrict__ lut, const unsigned short* __restrict__ tab, const int lane, const int mut, float* acc)
+                                                const uint32_t* __restrict__ lut, const unsigned short* __restrict__ tab, const uint32_t* __restrict__ cwt, const int lane, const int mut, float* acc)
 {
     const int bb = 18 * rate, nsteps = bpr * 144;
     const int spl = nsteps >> 5;
@@ -485,7 +500,7 @@ __device__ __forceinline__ void n2_trellis_lane(const unsigned char* __restrict_
                 buf <<= rate; have -= rate;
                 state = ((state << rate) | nb) & 0xFFFFu;
             }
-            n2_cw_acc<NC>(n2_cw(lut, tab[state], mut), xb + (size_t)i * 4, xStride, acc);
+            n2_cw_acc<NC>(n2_cw_state(lut, tab, cwt, state, mut), xb + (size_t)i * 4, xStride, acc);
         }
     }
     else
@@ -494,7 +509,7 @@ __device__ __forceinline__ void n2_trellis_lane(const unsigned char* __restrict_
         for (int s = lane; s < nsteps; s += 32)
         {
             const uint32_t state = n2_state(pay + (size_t)b * bb, rate, t, mut);
-            n2_cw_acc<NC>(n2_cw(lut, tab[state], mut), x + (size_t)b * 576 + (size_t)t * 4, xStride, acc);
+            n2_cw_acc<NC>(n2_cw_state(lut, tab, cwt, state, mut), x + (size_t)b * 576 + (size_t)t * 4, xStride, acc);
             t += 32;
             if (t >= 144) { t -= 144; b++; }
         }
@@ -512,7 +527,7 @@ struct N2Et { uint32_t off; uint32_t rate; };
 extern "C" __global__ void __launch_bounds__(256) n2_moe_gate_up(
     const unsigned char* __restrict__ reg, const N2Et* __restrict__ etab, const uint32_t* __restrict__ lut, const unsigned short* __restrict__ tab,
     const half* __restrict__ x, const int* __restrict__ sel, const half* __restrict__ ldelta, const half* __restrict__ gtab, half* __restrict__ h,
-    const int ff, const int K, const int topk, const float beta, const float lb, const float cbNorm, const int mut, const int lmut)
+    const int ff, const int K, const int topk, const float beta, const float lb, const float cbNorm, const int mut, const int lmut, const uint32_t* __restrict__ cwt)
 {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int j = blockIdx.x * 8 + warp;
@@ -526,8 +541,8 @@ extern "C" __global__ void __launch_bounds__(256) n2_moe_gate_up(
     const unsigned char* gRow = reg + et.off + (size_t)j * rowBytes;
     const unsigned char* uRow = gRow + (size_t)ff * rowBytes;
     float g = 0.0f, u = 0.0f;
-    n2_trellis_lane<1>(gRow, rate, bpr, xr, 0, lut, tab, lane, mut, &g);
-    n2_trellis_lane<1>(uRow, rate, bpr, xr, 0, lut, tab, lane, mut, &u);
+    n2_trellis_lane<1>(gRow, rate, bpr, xr, 0, lut, tab, cwt, lane, mut, &g);
+    n2_trellis_lane<1>(uRow, rate, bpr, xr, 0, lut, tab, cwt, lane, mut, &u);
     g = n2_warp_sum(g);
     u = n2_warp_sum(u);
     if (lane == 0)
@@ -554,7 +569,7 @@ extern "C" __global__ void __launch_bounds__(256) n2_moe_gate_up(
 extern "C" __global__ void __launch_bounds__(256) n2_moe_down(
     const unsigned char* __restrict__ reg, const N2Et* __restrict__ etab, const uint32_t* __restrict__ lut, const unsigned short* __restrict__ tab,
     const half* __restrict__ hin, const int* __restrict__ sel, const half* __restrict__ selw, const half* __restrict__ ldelta, const half* __restrict__ gtab, half* __restrict__ out,
-    const int N, const int K, const int topk, const float cbNorm, const int mut, const int lmut)
+    const int N, const int K, const int topk, const float cbNorm, const int mut, const int lmut, const uint32_t* __restrict__ cwt)
 {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int m = blockIdx.x * 8 + warp;
@@ -572,7 +587,7 @@ extern "C" __global__ void __launch_bounds__(256) n2_moe_down(
         const int rate = (int)et.rate;
         const unsigned char* wrow = reg + et.off + (size_t)m * ((size_t)bpr * 18 * rate);
         float d = 0.0f;
-        n2_trellis_lane<1>(wrow, rate, bpr, hin + p * K, 0, lut, tab, lane, mut, &d);
+        n2_trellis_lane<1>(wrow, rate, bpr, hin + p * K, 0, lut, tab, cwt, lane, mut, &d);
         d = n2_warp_sum(d);
         if (lane == 0)
         {
@@ -742,7 +757,7 @@ __device__ __forceinline__ void n2_head_body(const N2Head hd, const uint32_t* __
         const int bpr = C / 576;
         const float alpha = n2_h2f(hd.t3al[r]) * cbNorm * (1.0f / 32.0f);
         const unsigned char* pay = hd.t3 + r * (size_t)bpr * 144;
-        n2_trellis_lane<NC>(pay, 8, bpr, xrp, (size_t)C, lut, tab, lane, mut & 7, acc);
+        n2_trellis_lane<NC>(pay, 8, bpr, xrp, (size_t)C, lut, tab, nullptr, lane, mut & 7, acc);
 #pragma unroll
         for (int n = 0; n < NC; n++) acc[n] *= alpha;
     }

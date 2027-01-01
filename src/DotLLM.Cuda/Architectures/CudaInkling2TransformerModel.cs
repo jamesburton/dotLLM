@@ -722,6 +722,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         else if (_nu2 is not null) RecordN2Embed(Tc, norm: true);
         else _k.Embed(_embed.Ptr, _ids, _tokEmbNorm, _x0, H, _vocab, _eps, Tc, _stream.Handle);
 
+        Prof("embed");
         TraceAct("embed", _x0, Tc);
         var stack = new List<int>();
         int nextSlot = 0;
@@ -865,6 +866,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
             n0 = _n0; n1 = _n1; n2 = _n2;
         }
 
+        Prof("mix + control + norm");
         // ── self-attention ──
         if (lw.RotAttn is { } ra)
         {
@@ -873,8 +875,10 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
             N2Rotate(ra, n0, _r0, T);
             if (n1 != n0) { N2Rotate(ra, n1, _r1, T); r1 = _r1; }
             if (n2 != n0) { N2Rotate(ra, n2, _r2, T); r2 = _r2; }
+            Prof("r51");
             N2NfGemm(lw.Wq, n0, r0, _q, T); N2NfGemm(lw.Wk, n1, r1, _kRaw, T); N2NfGemm(lw.Wv, n2, r2, _vRaw, T);
             N2NfGemm(lw.Rel, n0, r0, _rel, T); Gemm(lw.Sink, n0, _sink, T); N2NfGemm(lw.Gate, n0, r0, _gateB, T);
+            Prof("nf projections");
         }
         else
         {
@@ -907,7 +911,8 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         float alpha = Mutant == CudaInkling2Mutant.NoLogScale ? 0f : _c.LogScaleAlpha;
         _k.QkPrep(_q, _rel, _kc, _vc, lw.QClip, lw.RelClip, ss.K, ss.V, T, pos0, ringCap, !lw.Local, _c.QkClip, _c.RelativeClip, _eps, _c.LogScaleFloor, alpha, _nh, _nkv, _relLen, s);
         _k.Attention(_q, _rel, _sink, _gateB, ss.K, ss.V, lw.RelBias, _attn, T, pos0, _nh, _nkv, lw.Local, _c.SlidingWindow, ringCap, lw.Extent, s);
-        if (lw.RotO is { } ro) { N2Rotate(ro, _attn, _attnRot, T); N2NfGemm(lw.Wo, _attn, _attnRot, _attnOut, T); }
+        Prof("conv + qk prep + attention");
+        if (lw.RotO is { } ro) { N2Rotate(ro, _attn, _attnRot, T); Prof("r51"); N2NfGemm(lw.Wo, _attn, _attnRot, _attnOut, T); Prof("nf projections"); }
         else Gemm(lw.Wo, _attn, _attnOut, T);
         LoraDense(slotIx, ip, "o_proj", _attn, _attnOut, T, _qW, H);
 
@@ -929,8 +934,10 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         if (hasMsg) Control(_mixed2, loop!, 3, lw.FfnNorm, _mn, T, slotIx, ip);
         else Rms(_mixed2, lw.FfnNorm, _mn, T, _eps);
 
+        Prof("mix + control + norm");
         RecordMoe(slotIx, ip, lw, T, pos0);
         _k.Conv(_moe, lw.FfnPostConv, 0, ss.FfnConv, _ffnInp, outBuf, H, T, 1, stF16, round, s);
+        Prof("post conv");
     }
 
     private void RecordMoe(int slotIx, int ip, Layer lw, int T, int pos0)
@@ -965,6 +972,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
             routeTrace(slotIx, sel, []);
         }
 
+        Prof("route");
         if (lw.N2Exp is not null) { RecordN2Moe(slotIx, ip, lw, T); return; }
         nint guScale = Mutant == CudaInkling2Mutant.NoExpertScale ? 0 : lw.GateUpScale;
         nint dnScale = Mutant == CudaInkling2Mutant.NoExpertScale ? 0 : lw.DownScale;
