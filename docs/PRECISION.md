@@ -1021,6 +1021,16 @@ in a second dispatch. The stored logits are a stored partial under rule 1. Forma
 - Guard: `NemoChonkVulkanDecodePathTests.SplitRouterF32_IsTaken_IsBitIdenticalToTheOneDispatchRouter_AndWrongFormsAreNot` and the real-model
   `SplitRouterF32_GreedyIdsAndLogitBits_AreIdenticalToTheOneDispatchRouter` fail if the scan order changes or the store is narrowed.
 
+### E28 - nemochonk Vulkan split indexer: 16-bit order keys between two dispatches (#2517)
+
+The split lightning indexer of `VulkanNemoChonkTransformerModel` scores every visible key in many workgroups and selects the top 2,048 in a second dispatch
+(`docs/COMPARISONS.md` 2.12.7). What is stored between the two is **not the F32 score** (llama.cpp's Vulkan backend stores an F32 score tensor here) but a monotone
+16-bit order key of it: **2 B per visible key per row**, one scratch buffer shared by the 8 attention layers and overwritten by each (8.2 KB live per decode token at
+4K, 32.8 KB at 16K, 72 KB at 36K; allocated `min(chunk, 8) x KV capacity x 2` B). The 16-bit key only bins: the pick kernel re-scores the keys of the boundary bin in
+F32 in registers / shared memory, so the selection is bit-identical to the one-workgroup kernel (no precision is traded, nothing to gate on KL; the equality is
+asserted). An F16 or F32 score store was not needed and was not built. The four-wave MQA kernel of the same change stores nothing (F32 scores in shared memory, as the
+one-wave kernel).
+
 ## 6. Decision table: CLAUDE.md rule → evidence
 
 | CLAUDE.md rule (Precision & Expansion) | evidence | verdict |
