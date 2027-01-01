@@ -1039,6 +1039,9 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
             {
                 if (selScratch[e] > bestV) { bestV = selScratch[e]; best = e; }
             }
+            // Nothing beat -inf: every remaining score is NaN or -inf (#2543). Take the lowest expert not yet chosen, so the id is
+            // in range; its weight below is the NaN sigmoid itself, which reaches the logits and trips the non-finite refusal.
+            if (best < 0) best = DotLLM.Cpu.Kernels.MoeSwiGluMlp.LowestUnclaimed(topIdx.Slice(0, k2), nExpert);
             topIdx[k2] = best;
             selScratch[best] = float.NegativeInfinity;
         }
