@@ -40,7 +40,13 @@ public sealed unsafe class CudaColdStartRepeatTests(ITestOutputHelper output)
         {
             using var gguf = GgufFile.Open(path!);
             var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
-            var offload = MoeOffloadOptions.WithEnvironmentFallback(new MoeOffloadOptions { ContextTokens = 512, Log = output.WriteLine });
+            // holo4 on a 12 GB card: the automatic placement (23 CPU layers at a 512-token context) leaves ~282 MiB free, and the 256-row prefill's 64 MiB F16
+            // weight-dequant scratch plus the 256 MiB reserve does not fit, so every arm was refused (DeviceMemoryAdmissionException) before it measured anything.
+            // The test is about the split's calibration round, not the placement, so it pins the CPU-layer count the paired-KL probe runs with
+            // (DOTLLM_N_CPU_MOE / DOTLLM_CPU_MOE, when set, still win).
+            int cpuMoeLayers = which == "holo4" && Environment.GetEnvironmentVariable("DOTLLM_N_CPU_MOE") is null && Environment.GetEnvironmentVariable("DOTLLM_CPU_MOE") is null
+                ? HoloCpuMoeLayers : 0;
+            var offload = MoeOffloadOptions.WithEnvironmentFallback(new MoeOffloadOptions { ContextTokens = 512, Log = output.WriteLine, CpuMoeLayers = cpuMoeLayers });
             using var cuda = which == "holo4"
                 ? CudaQwen3MoeHybridTransformerModel.LoadFromGguf(gguf, cfg, 0, ptx, offload)
                 : CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(gguf, cfg, CudaQwen4ExpPrecisionSetting.FromEnvironment(), 0, ptx, offload);
@@ -77,6 +83,9 @@ public sealed unsafe class CudaColdStartRepeatTests(ITestOutputHelper output)
         }
         finally { MoeSplitCostModel.ModeByDefault = prior; }
     }
+
+    /// <summary>CPU-expert layers for the holo4 arms on a 12 GB card: enough headroom for the prefill's scratch above the reserve (see the arm).</summary>
+    private const int HoloCpuMoeLayers = 28;
 
     private static long Diff(float[] a, float[] b) { long n = 0; for (long i = 0; i < a.LongLength; i++) if (BitConverter.SingleToInt32Bits(a[i]) != BitConverter.SingleToInt32Bits(b[i])) n++; return n; }
 
