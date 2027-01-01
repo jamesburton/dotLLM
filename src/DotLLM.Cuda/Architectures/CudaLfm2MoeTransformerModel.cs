@@ -255,16 +255,18 @@ public sealed unsafe partial class CudaLfm2MoeTransformerModel : IModel
         if (cache is not null && cache is not CudaHybridKvCacheHandle) throw new ArgumentException("CUDA LFM2 requires its own cache handle.", nameof(cache));
         if (cache is not null && (positions[0] != cache.CurrentLength || positions[^1] >= cache.MaxLength))
             throw new ArgumentException("CUDA LFM2 cache forwards must append contiguous positions within capacity.", nameof(positions));
-        // #1786: an uncached forward that starts at position 0 is a new sequence: drop the previous prompt's model-owned
-        // short-conv state first (mirrors the CPU host).
-        if (cache is null && positions[0] == 0) ResetSequenceState();
-        BindLoraOwners(cache, positions[0]);   // #2210: conv state and KV never continue under another adapter (or base)
-        if (!ReferenceEquals(cache, _cacheOwner) && cache is { CurrentLength: > 0 }) throw new NotSupportedException("CUDA LFM2 cannot resume another handle's overwritten KV storage.");
-        _context.MakeCurrent(); _cacheOwner = cache;
+        // The forward's scratch is allocated before the conv state is reset (#2539): a failed allocation leaves the model-owned state as it was. Grow-only.
+        _context.MakeCurrent();
         nint hidden = Scratch("hidden", (long)t * h * 4), residual = Scratch("residual", (long)t * h * 4), norm = Scratch("norm", (long)t * h * 4);
         nint proj = Scratch("proj", (long)t * 3 * h * 4), mix = Scratch("mix", (long)t * Math.Max(h, Config.NumAttentionHeads * Config.HeadDim) * 4);
         nint gate = Scratch("gate", (long)t * Config.IntermediateSize * 4), up = Scratch("up", (long)t * Config.IntermediateSize * 4);
         nint idDev = Scratch("ids", (long)t * 4), posDev = Scratch("positions", (long)t * 4);
+        // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): drop the previous prompt's model-owned
+        // short-conv state (mirrors the CPU host). Before the owner bind: the reset clears the conv state's adapter owner, the bind then sets it.
+        if (positions[0] == 0) ResetSequenceState();
+        BindLoraOwners(cache, positions[0]);   // #2210: conv state and KV never continue under another adapter (or base)
+        if (!ReferenceEquals(cache, _cacheOwner) && cache is { CurrentLength: > 0 }) throw new NotSupportedException("CUDA LFM2 cannot resume another handle's overwritten KV storage.");
+        _context.MakeCurrent(); _cacheOwner = cache;
         fixed (int* p = ids) CudaDriverApi.cuMemcpyHtoD_v2(idDev, (nint)p, (nuint)(t * 4)).ThrowOnError();
         fixed (int* p = positions) CudaDriverApi.cuMemcpyHtoD_v2(posDev, (nint)p, (nuint)(t * 4)).ThrowOnError();
         if (_embedLookupQt == QuantizationType.Q4_0) _lfm.EmbeddingQ4(_embedLookup, idDev, hidden, h, t, _stream.Handle);

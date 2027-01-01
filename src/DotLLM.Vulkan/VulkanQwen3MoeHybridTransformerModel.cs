@@ -788,15 +788,6 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         int seqLen = tokenIds.Length;
         if (seqLen == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
 
-        // #1786: an uncached forward that starts at position 0 is a new sequence: drop the previous prompt's model-owned
-        // GDN + conv state before recording. Mirrors the CPU host; a caller-threaded state is never touched.
-        if (kvCache is null && gdnState is null && positions[0] == 0)
-            ResetSequenceState();
-
-        // Any other forward moves the model-owned GDN state on, so earlier row snapshots no longer describe it (#1188).
-        if (ReferenceEquals(gdnCache, _gdnCache) && _rowSnaps is not { Rows: > 0 })
-            _rowSnapValid = 0;
-
         int hiddenSize = Config.HiddenSize;
         int vocabSize = Config.VocabSize;
         int numHeads = Config.NumAttentionHeads;
@@ -821,6 +812,16 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // row of a long prefill. Resolved before any recording: growing the buffer invalidates the descriptor caches.
         int headRows = seqLen <= _allRowLogitsLimit ? seqLen : 1;
         var logitsBuf = headRows == 1 ? _state.Logits : EnsureMultiRowLogits(headRows, vocabSize);
+
+        // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): drop the previous prompt's model-owned
+        // GDN + conv state before recording. Mirrors the CPU host; a caller-threaded state is never touched. Only here, after the argument checks and the scratch, K/V and
+        // multi-row logits growth above (#2539): a refused forward leaves the state as it was. Before the fused single-token decode below, which a position-0 forward can take.
+        if (gdnState is null && positions[0] == 0)
+            ResetSequenceState();
+
+        // Any other forward moves the model-owned GDN state on, so earlier row snapshots no longer describe it (#1188).
+        if (ReferenceEquals(gdnCache, _gdnCache) && _rowSnaps is not { Rows: > 0 })
+            _rowSnapValid = 0;
 
         UploadPositions(positions);
 

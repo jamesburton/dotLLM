@@ -465,10 +465,12 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
         if (adapter is not null && LoraScale.IsZero(adapter)) adapter = null;
         // The upload (and its device-memory admission) runs BEFORE the conv state is reset or bound: a refused upload leaves the state, its history and its owner as they were.
         var prepared = adapter is null ? null : _host.PrepareLoraAdapter(adapter, T, LoraSiteContract);
+        // So do the forward's scratch, multi-row logits and K/V growth (#2539): a refused growth leaves the conv state (another handle's sequence) as it was.
+        PrepareRun(T, positions, kvCache);
 
-        // #1786: an uncached forward on the model-owned conv state that starts at position 0 is a new sequence: drop the
+        // #1786: a forward on the model-owned conv state that starts at position 0 is a new sequence (with or without a KV cache, #2531): drop the
         // previous prompt's short-conv history first (mirrors the CPU host). A caller-threaded state is never touched.
-        if (kvCache is null && state is null && positions[0] == 0)
+        if (state is null && positions[0] == 0)
             ResetSequenceState();
         var activeState = state ?? _defaultState;
         BindLoraOwners(adapter, activeState, kvCache, continuing: positions[0] > 0);
@@ -490,16 +492,15 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
         }
     }
 
-    private ITensor Run(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache)
+    /// <summary>
+    /// Grows, through their admission, everything a <paramref name="T"/>-row forward allocates before it records: the Q4 and dense scratch, the multi-row logits and the
+    /// K/V (#2539: <see cref="ForwardCore"/> runs this BEFORE the conv state is reset, so a refusal leaves another handle's sequence as it was). Grow-only and idempotent:
+    /// the second call for the same forward (from <see cref="Run"/>) allocates nothing and invalidates nothing.
+    /// </summary>
+    private void PrepareRun(int T, ReadOnlySpan<int> positions, IKvCache? kvCache)
     {
-        int T = tokenIds.Length;
-        int H = Config.HiddenSize, V = Config.VocabSize;
-        float eps = Config.NormEpsilon;
-        var st = _host.Q4State;
-        var kern = _host.Q4Kernels;
-        var wts = _host.Q4Weights;
+        int V = Config.VocabSize;
         bool allRows = T > 1 && _allRowLogitsLimit >= T;
-
         bool resized = _host.Q4EnsureCapacity(T);
         resized |= EnsureDense(T);
         if (allRows) resized |= EnsureMultiRow(T, V);
@@ -513,6 +514,19 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
         }
 
         if (resized) { _host.Q4InvalidateCaches(); _host.LfmInvalidateLoraCaches(); }   // a recycled scratch handle must not bind a stale delta descriptor set
+    }
+
+    private ITensor Run(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache)
+    {
+        int T = tokenIds.Length;
+        int H = Config.HiddenSize, V = Config.VocabSize;
+        float eps = Config.NormEpsilon;
+        var st = _host.Q4State;
+        var kern = _host.Q4Kernels;
+        var wts = _host.Q4Weights;
+        bool allRows = T > 1 && _allRowLogitsLimit >= T;
+
+        PrepareRun(T, positions, kvCache);   // already done by ForwardCore before the state moved (#2539): grow-only, so a no-op here
         _host.Q4UploadPositions(positions);
 
         long hp0 = HostProfile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;

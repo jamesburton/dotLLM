@@ -594,11 +594,6 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         int seqLen = tokenIds.Length;
         if (seqLen == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
 
-        // #1786: an uncached forward that starts at position 0 is a new sequence: drop the previous prompt's model-owned
-        // GDN + conv state and any pending verify rows (ResetSequenceState) before recording. Mirrors the CPU host.
-        if (kvCache is null && gdnState is null && positions[0] == 0)
-            ResetSequenceState();
-
         int hiddenSize = Config.HiddenSize;
         int intermediateSize = Config.IntermediateSize;
         int vocabSize = Config.VocabSize;
@@ -642,6 +637,13 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         int tapFirst = dflashTaps is null ? 0 : Math.Max(0, seqLen - dflashTaps.RingCapacity);
         int tapRows = seqLen - tapFirst;
         if (dflashTaps is not null) EnsureDFlashTapBuffer(tapRows);
+
+        // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): drop the previous prompt's model-owned
+        // GDN + conv state and any pending verify rows (ResetSequenceState) before recording. Mirrors the CPU host. Only here, after the argument checks, the row-slice
+        // split (whose first slice resets on its own), the scratch, K/V, multi-row logits and DFlash growth above (#2539): a refused forward leaves the state as it was.
+        // Before the pending-commit read below, which the reset zeroes.
+        if (gdnState is null && positions[0] == 0)
+            ResetSequenceState();
 
         // #1194: the last read-only verify left the model-owned GDN state untouched; its accepted rows (all, unless a rollback said
         // otherwise) are replayed at the head of this forward's first command buffer. ForwardWithRecurrentSnapshots re-validates after.

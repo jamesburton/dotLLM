@@ -419,9 +419,9 @@ public sealed unsafe class Lfm3TransformerModel : IModel
         // Whole-adapter admission before any state is touched (#2199).
         if (adapter is not null) RequireAdapterAcceptable(adapter);
 
-        // #1786: an uncached forward on the model-owned conv state that starts at position 0 is a new sequence: drop the
+        // #1786: a forward on the model-owned conv state that starts at position 0 is a new sequence (with or without a KV cache, #2531): drop the
         // previous prompt's short-conv history first. A caller-threaded state is never touched.
-        if (kvCache is null && state is null && positions[0] == 0)
+        if (state is null && positions[0] == 0)
             ResetSequenceState();
         var boundState = state ?? _defaultState;
         if (LoraMut != LoraMutantCpu.NoOwnershipGuard)

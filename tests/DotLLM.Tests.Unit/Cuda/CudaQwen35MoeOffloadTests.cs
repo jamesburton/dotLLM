@@ -242,6 +242,10 @@ public sealed class CudaQwen35MoeOffloadTests : IDisposable
             var resident = RunCuda(LoadCuda(path, ptx, null), ids, 4, V);
             var leg = LoadCuda(path, ptx, new MoeOffloadOptions { CpuMoeLayers = cpuLayers, CpuThreads = 4 });
             var off = RunCuda(leg, ids, 4, V);
+            // #2292: the CPU oracle shares the CPU leg's Q8_K activation quantisation, so it separates "offloaded differs from resident" into the two arms' distance to a common reference.
+            var oracle = RunCpu(cpu, cfg, ids, 4);
+            double offOr = 0, resOr = 0; for (int r = 0; r < off.Count; r++) { offOr = Math.Max(offOr, RelL2(oracle[r], off[r])); resOr = Math.Max(resOr, RelL2(oracle[r], resident[r])); }
+            _out.WriteLine($"ISO-ORACLE {layout}/{cpuLayers}/{splitMode}: offloaded vs oracle worst relL2 {offOr:E3}; resident vs oracle {resOr:E3}");
             double pre = 0, dec = 0;
             for (int r = 0; r < off.Count; r++) { double e = RelL2(resident[r], off[r]); if (r < T) pre = Math.Max(pre, e); else dec = Math.Max(dec, e); }
             _out.WriteLine($"{layout}, CPU layers {cpuLayers}, split mode {splitMode}, router gain {gain}: prefill rows vs resident relL2 {pre:E3}, decode rows {dec:E3}; streamed {leg.CpuMoeExpertsStreamed}, computed {leg.CpuMoeExpertsComputed}");
