@@ -1,7 +1,6 @@
 using System.Buffers;
 using System.Numerics.Tensors;
 using System.Runtime.CompilerServices;
-using DotLLM.Cpu.Kernels;
 
 namespace DotLLM.Models.Neutrino2;
 
@@ -9,7 +8,7 @@ namespace DotLLM.Models.Neutrino2;
 // the output rows are handed out in small chunks to the host's ComputeThreadPool workers (an atomic cursor, so a slow or preempted
 // worker does not hold the others back and tiers of different cost balance themselves). A worker decodes one weight row from the
 // container bytes into its own cache-resident F32 tile (Neutrino2Kernels, bit-identical to the scalar reference) and dots it with
-// every input row before it moves on. No weight is stored wider than that one-row tile, and the steady state allocates nothing.
+// every input row before it moves on, with the reference's own dot, so every output has the reference path's exact bits. No weight is stored wider than that one-row tile, and the steady state allocates nothing.
 
 internal sealed unsafe partial class Neutrino2NfLinear
 {
@@ -41,8 +40,10 @@ internal sealed unsafe partial class Neutrino2NfLinear
                 pt = Neutrino2Prof.E(Neutrino2Prof.NfRotate, pt, n);
                 if (rank > 0)
                 {
-                    // B·x on the unrotated input (default), read in place as f16
-                    MatMul.GemmF16(_eB, EoraMode == "rotated" ? xr : x, bx, rank, k, n, Cpu.Pool);
+                    // B·x on the unrotated input (default), B read in place as f16, one rank row per work item
+                    var ectx = new EoraCtx { B = (Half*)_eB, X = EoraMode == "rotated" ? xr : x, Bx = bx, Tiles = tiles, Stride = stride, K = k, N = n, Rank = rank };
+                    if (Cpu.Pool is { ThreadCount: > 1 } epool) epool.Dispatch((nint)(&ectx), &EoraWorker);
+                    else EoraWorker((nint)(&ectx), 0, 1);
                     pt = Neutrino2Prof.E(Neutrino2Prof.NfEora, pt, n);
                 }
                 var ctx = new Ctx
@@ -60,6 +61,33 @@ internal sealed unsafe partial class Neutrino2NfLinear
             Cpu.ReturnTiles(tiles);
             ArrayPool<float>.Shared.Return(xrA);
             if (bxA is not null) ArrayPool<float>.Shared.Return(bxA);
+        }
+    }
+
+    private struct EoraCtx { public Half* B; public float* X, Bx, Tiles; public int Stride, K, N, Rank, Next; }
+
+    /// <summary>
+    /// <c>bx[t, r] = Σ_i B[r, i]·x[t, i]</c>, summed in column order exactly as the reference does (so the whole projection keeps the
+    /// reference's bits). A sequential sum cannot be vectorised along <c>i</c>, so the parallelism is across the rank rows: each
+    /// worker converts one f16 row of B into its tile once and dots it with every input row.
+    /// </summary>
+    private static void EoraWorker(nint p, int threadIdx, int threadCount)
+    {
+        ref EoraCtx c = ref Unsafe.AsRef<EoraCtx>((void*)p);
+        int k = c.K, n = c.N, rank = c.Rank;
+        float* tile = c.Tiles + (long)threadIdx * c.Stride;
+        while (true)
+        {
+            int r = Interlocked.Increment(ref c.Next) - 1;
+            if (r >= rank) return;
+            TensorPrimitives.ConvertToSingle(new ReadOnlySpan<Half>(c.B + (long)r * k, k), new Span<float>(tile, k));
+            for (int t = 0; t < n; t++)
+            {
+                float* x = c.X + (long)t * k;
+                float s = 0;
+                for (int i = 0; i < k; i++) s += tile[i] * x[i];
+                c.Bx[(long)t * rank + r] = s;
+            }
         }
     }
 
@@ -82,7 +110,14 @@ internal sealed unsafe partial class Neutrino2NfLinear
                 for (int t = 0; t < n; t++)
                 {
                     float acc = TensorPrimitives.Dot(row, new ReadOnlySpan<float>(c.Xr + (long)t * k, k));
-                    if (rank > 0) acc += TensorPrimitives.Dot(new ReadOnlySpan<float>(ea, rank), new ReadOnlySpan<float>(c.Bx + (long)t * rank, rank));
+                    if (rank > 0)
+                    {
+                        // in rank order, like Neutrino2Codecs.EoraRow: 32 terms, so the reference's exact bits cost nothing measurable
+                        float* bx = c.Bx + (long)t * rank;
+                        float e = 0;
+                        for (int r = 0; r < rank; r++) e += ea[r] * bx[r];
+                        acc += e;
+                    }
                     c.Y[(long)t * m + o] = acc;
                 }
             }

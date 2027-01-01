@@ -246,8 +246,8 @@ public sealed unsafe class Neutrino2KernelTests : IDisposable
 
     /// <summary>
     /// The vectorised nf GEMM (pool, per-worker tiles, EoRA through the f16 GEMM) against the phase-1 reference GEMM on a synthetic
-    /// Mac container: 4- and 5-bit, with and without EoRA, 1 and 5 input rows, 1 and 6 threads. The decode is bit-exact; the dot
-    /// and the EoRA term are summed in a different order, so the bound scales with √K.
+    /// Mac container: 4- and 5-bit, with and without EoRA, 1 and 5 input rows, 1 and 6 threads. The decode is bit-exact, the dot is
+    /// the reference's and the EoRA term is summed in the reference's order, so the outputs must be <b>bit-identical</b>.
     /// </summary>
     [Theory]
     [InlineData(4, 96, 384, false, 1, 1)]
@@ -290,7 +290,6 @@ public sealed unsafe class Neutrino2KernelTests : IDisposable
         }
         double scale = 0; foreach (float v in want) scale = Math.Max(scale, Math.Abs(v));
         Assert.True(scale > 1, "degenerate reference output");
-        for (int i = 0; i < want.Length; i++)
-            Assert.True(Math.Abs(want[i] - got[i]) <= 4e-7 * Math.Sqrt(inDim) * scale, $"y[{i}] = {got[i]:R}, reference {want[i]:R} (scale {scale})");
+        AssertBitEqual(want, got, $"nf{bits} GEMM, eora {eora}, n {n}, threads {threads}");
     }
 }

@@ -18,8 +18,8 @@ public sealed class Neutrino2CpuReferenceSwitchCollection
 /// <summary>
 /// The vectorised Neutrino-2 CPU GEMMs (#2508) against the phase-1 scalar reference GEMMs on the <b>real</b> containers, per decoder
 /// and for the whole model. Local only: every test skips when the containers are missing (CI never downloads them). The row decode
-/// is bit-exact (<see cref="Neutrino2KernelTests"/>), so a per-decoder difference can only come from the EoRA term, which is summed in
-/// another order; the bounds scale with √K.
+/// is bit-exact (<see cref="Neutrino2KernelTests"/>), each output uses the reference's own dot and the EoRA term is summed in the
+/// reference's order, so every comparison here is <b>exact</b>: the vectorised path must reproduce the reference path's bits.
 /// </summary>
 [Collection(Neutrino2CpuReferenceSwitchCollection.Name)]
 public sealed unsafe class Neutrino2CpuSimdRealFileTests(ITestOutputHelper output)
@@ -56,15 +56,18 @@ public sealed unsafe class Neutrino2CpuSimdRealFileTests(ITestOutputHelper outpu
         return (want, got);
     }
 
-    private (double MaxAbs, double Scale) Compare(string what, float[] want, float[] got, double relBound)
+    private void AssertIdentical(string what, float[] want, float[] got)
     {
-        double scale = 0, max = 0;
+        double scale = 0, max = 0; int differing = 0;
         foreach (float v in want) scale = Math.Max(scale, Math.Abs(v));
-        for (int i = 0; i < want.Length; i++) max = Math.Max(max, Math.Abs((double)want[i] - got[i]));
-        output.WriteLine($"{what}: max |diff| {max:E2} at output scale {scale:F3} (bound {relBound * scale:E2})");
+        for (int i = 0; i < want.Length; i++)
+        {
+            max = Math.Max(max, Math.Abs((double)want[i] - got[i]));
+            if (BitConverter.SingleToInt32Bits(want[i]) != BitConverter.SingleToInt32Bits(got[i])) differing++;
+        }
+        output.WriteLine($"{what}: {differing} of {want.Length} outputs differ in bits, max |diff| {max:E2} at output scale {scale:F3}");
         Assert.True(scale > 0.01, $"{what}: degenerate reference output");
-        Assert.True(max <= relBound * scale, $"{what}: max |diff| {max:E3} > {relBound * scale:E3}");   // NaN fails this too
-        return (max, scale);
+        Assert.True(differing == 0, $"{what}: {differing} outputs differ from the reference path (max |diff| {max:E3})");
     }
 
     [SkippableFact]
@@ -97,8 +100,8 @@ public sealed unsafe class Neutrino2CpuSimdRealFileTests(ITestOutputHelper outpu
             {
                 fixed (float* xp = x, yp = y) { if (kind == "gu") ex.GateUp(expert, xp, yp, n); else ex.Down(expert, xp, yp, n); }
             });
-            // same decoded row (zero weights may differ in sign only) and the same dot: nothing to reorder
-            Compare($"L{layer} {kind} expert {expert} n {n}", want, got, 1e-6);
+            // same decoded row (zero weights may differ in sign only, which no sum can see) and the same dot
+            AssertIdentical($"L{layer} {kind} expert {expert} n {n}", want, got);
         }
     }
 
@@ -168,7 +171,7 @@ public sealed unsafe class Neutrino2CpuSimdRealFileTests(ITestOutputHelper outpu
             var lin = new Neutrino2NfLinear(mac, $"L{layer:00}.attn.{site}", bits, outDim, inDim, rot) { Cpu = cpu };
             float[] x = Input(layer * 17 + bits, n * inDim);
             var (want, got) = Both(n * outDim, y => { fixed (float* xp = x, yp = y) lin.Gemm(xp, yp, n); });
-            Compare($"L{layer} {site} nf{bits} n {n}", want, got, 2e-7 * Math.Sqrt(inDim));
+            AssertIdentical($"L{layer} {site} nf{bits} n {n}", want, got);
         }
     }
 
@@ -204,13 +207,7 @@ public sealed unsafe class Neutrino2CpuSimdRealFileTests(ITestOutputHelper outpu
             float[] x = Input(2508, n * v.In);
             var (want, got) = Both(n * v.Out, y => { fixed (float* xp = x, yp = y) v.Gemm(xp, yp, n); });
             // every logit: nf4 / nf3 / trellis / f16 tiers, through the token permutation
-            Compare("LM head, 200,058 logits x 2", want, got, 1e-6);
-            for (int t = 0; t < n; t++)
-            {
-                int aw = 0, ag = 0;
-                for (int i = 1; i < v.Out; i++) { if (want[t * v.Out + i] > want[t * v.Out + aw]) aw = i; if (got[t * v.Out + i] > got[t * v.Out + ag]) ag = i; }
-                Assert.Equal(aw, ag);
-            }
+            AssertIdentical("LM head, 200,058 logits x 2", want, got);
         }
     }
 
@@ -218,7 +215,9 @@ public sealed unsafe class Neutrino2CpuSimdRealFileTests(ITestOutputHelper outpu
     /// <b>Acceptance gate of #2508</b>: the whole model on the vectorised path against the same model on the phase-1 reference path,
     /// on the fermion greedy prompts (<c>fermion-greedy.json</c>, teacher-forced: one multi-token forward, then single-token steps, so
     /// both the prefill and the decode shapes run). Every position's greedy token must be identical and every logit within
-    /// <see cref="LogitBound"/>. The reference path costs about 3 s per token here: <c>DOTLLM_N2_SIMD_GATE_PROMPTS</c> (default 2)
+    /// <see cref="LogitBound"/>, which is zero: the vectorised path reproduces the reference path bit for bit (a first version summed the
+    /// EoRA term in another order; its 1e-7 differences reached 0.17 on one logit through the discrete expert routing, with greedy
+    /// still identical). The reference path costs about 3 s per token here: <c>DOTLLM_N2_SIMD_GATE_PROMPTS</c> (default 2)
     /// bounds the prompts, <c>DOTLLM_N2_SIMD_GATE_TOKENS</c> (default 28) the tokens of each. HEAVY: run alone under the cpu lock.
     /// </summary>
     [SkippableFact]
@@ -278,11 +277,11 @@ public sealed unsafe class Neutrino2CpuSimdRealFileTests(ITestOutputHelper outpu
             }
         }
         finally { Neutrino2Cpu.UseReference = saved; }
-        output.WriteLine($"total: {prompts} prompts, {positions} positions, greedy identical at all, max |logit diff| {worst:E2} (bound {LogitBound:E1})");
+        output.WriteLine($"total: {prompts} prompts, {positions} positions x {V} logits, greedy identical at all, max |logit diff| {worst:E2} (bound {LogitBound:E1})");
         Assert.True(positions >= 20, $"only {positions} positions compared");
         Assert.True(worst <= LogitBound, $"max |logit diff| {worst:E3} > {LogitBound:E1}");
     }
 
-    /// <summary>Bound on the vectorised path's logits against the reference path's (logits are O(10); measured values are in the PR for #2508).</summary>
-    internal const double LogitBound = 2e-3;
+    /// <summary>Bound on the vectorised path's logits against the reference path's: none. The two paths are bit-identical.</summary>
+    internal const double LogitBound = 0;
 }
