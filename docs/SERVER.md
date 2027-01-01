@@ -1768,6 +1768,13 @@ streams is +73% (102 vs 59 tok/s), parity at 4 or fewer and for a single stream.
 repeated identical prompt is slower than on the serial path (which has the whole-prompt cache). `DOTLLM_VK_SCHEDULER=0|1` overrides the hint.
 
 **`nemochonk` (Mistral 5 Nano) serves through the scheduler by default** (#2571), with no `--expected-concurrency` needed: each sequence owns a device KV + lightning-indexer cache and a recurrent-state set (70 MiB at ctx 4096 for the MXFP4-Q8_0 file; the startup log prints the figure), the slot count is the number of sequences that fit in free device memory (admission never spills), capped by `DOTLLM_VK_SCHEDULER_MAX_SEQS` (default 8). Decode steps over 2 to 8 sequences run as one batched forward (`DOTLLM_NEMOCHONK_VK_BATCH_DECODE=0` runs each row alone; the logits are bit-identical either way). `DOTLLM_VK_SCHEDULER=0` restores the serial generator. Measured totals are in COMPARISONS 2.12.10.
+
+Behaviour to know for this host:
+- **Every stream is bounded by `--ctx-size`** (the model lowers its window like the other context-limitable hosts): a stream's K/V/indexer growth stops at the served context and at its own request's length, and the slot count is `floor((free device bytes - reserve) / per-stream bytes at the served context)`, capped by `DOTLLM_VK_SCHEDULER_MAX_SEQS`. With no free-memory reading the host serves one slot and admits allocations unchecked (the allocation is the check), the same as before per-sequence state existed.
+- **One stream's failure fails only that stream**: a KV growth the device refuses, or logits that overflow F16, end that request with an error while the other streams in the same batched step continue.
+- **A long prompt's prefill stalls the running streams.** The scheduler prefills a prompt whole inside one step, so every decoding stream waits for it (about 0.4 s for a short prompt; proportionally longer for a long one). Batched / bounded prefill is tracked in #2575.
+- **The recurrent state is F32** (the #1144 policy exception, `docs/PRECISION.md`), 30 of the 70 MiB per stream at ctx 4096, so it now scales with the stream count; the K/V/indexer caches are F16.
+- Finished streams' buffers are pooled (up to 8 pairs) and re-zeroed on reuse instead of freed.
 # Multi-session recurrent prefix caching (#1033)
 
 For serialized agent workloads that alternate between conversations, configure independent
