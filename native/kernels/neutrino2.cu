@@ -353,12 +353,13 @@ extern "C" __global__ void __launch_bounds__(256) n2_route_q8g64(
     __syncthreads();
     for (int r = 0; r < topk; r++)
     {
-        float best = -3.4e38f;
+        // Total selection (#2543): only scores strictly above -inf compete (NaN and -inf never do), and a chosen entry is marked -inf, so a claimed expert can never be picked again.
+        float best = -INFINITY;
         int bi = 0x7FFFFFFF;
         for (int e = tid; e < E; e += 256)
         {
             const float v = scored[e];
-            if (v > best || (v == best && e < bi)) { best = v; bi = e; }
+            if (v > -INFINITY && (v > best || (v == best && e < bi))) { best = v; bi = e; }
         }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1)
@@ -373,8 +374,22 @@ extern "C" __global__ void __launch_bounds__(256) n2_route_q8g64(
         {
             float gm = redv[0]; int gi = redi[0];
             for (int i = 1; i < 8; i++) if (redv[i] > gm || (redv[i] == gm && redi[i] < gi)) { gm = redv[i]; gi = redi[i]; }
+            if (gi == 0x7FFFFFFF)
+            {
+                // Every remaining score is NaN or -inf: take the lowest expert not chosen yet and make its weight NaN, so the NaN reaches the logits and the host's non-finite refusal fires
+                // (the CPU hosts' and the Vulkan route shaders' rule). Never taken for finite scores, whose selection is unchanged.
+                int pick = 0;
+                for (int q = 0; q < E; q++)
+                {
+                    bool used = false;
+                    for (int c = 0; c < r; c++) if (chosen[c] == q) used = true;
+                    if (!used) { pick = q; break; }
+                }
+                sig[pick] = __int_as_float(0x7FC00000);
+                gi = pick;
+            }
             chosen[r] = gi;
-            scored[gi] = -3.4e38f;
+            scored[gi] = -INFINITY;
         }
         __syncthreads();
     }
