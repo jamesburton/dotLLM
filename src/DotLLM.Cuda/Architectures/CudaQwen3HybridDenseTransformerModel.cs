@@ -1564,9 +1564,9 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// runs the final RMSNorm/lm_head/MTP-capture tail — a head-only instance has none of those
     /// weights loaded (see <see cref="LoadHeadFromGguf"/>'s remarks).
     /// </remarks>
-    /// <param name="resetSequence">A new sequence (#1786, #2531): the model-owned GDN state is re-zeroed once the K/V claim is admitted, never before it (#2539).</param>
     internal ITensor ForwardHead(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache, bool resetSequence = false)
     {
+        // resetSequence: a new sequence (#1786, #2531); the model-owned GDN state is re-zeroed once the K/V claim is admitted, never before it (#2539).
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (!_isHeadOnly)
             throw new InvalidOperationException(
