@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using DotLLM.Cpu.Threading;
+using DotLLM.Cpu;
 
 namespace DotLLM.Models.Neutrino2;
 
@@ -17,6 +18,38 @@ internal sealed unsafe class Neutrino2Cpu : IDisposable
     /// <c>DOTLLM_N2_CPU_REFERENCE=1</c> (a decode-changing <c>DOTLLM_N2_*</c> switch, so the runtime gate refuses to run with it set).
     /// </summary>
     internal static bool UseReference { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_N2_CPU_REFERENCE") == "1";
+
+    /// <summary>
+    /// Experiment switch (#2508, default off): decode trellis blocks through a table derived at load from the container's own LUT and
+    /// the state→code map (<see cref="Neutrino2Kernels.DeriveTrellisTable"/>), one 256 KiB table per distinct LUT (the experts' and the
+    /// vocabulary's: 512 KiB in all, shared by every layer). Bit-identical to the table-free path. <c>DOTLLM_N2_TRELLIS_TABLE=1</c>.
+    /// </summary>
+    internal static bool TrellisTable { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_N2_TRELLIS_TABLE") == "1";
+
+    private static readonly Dictionary<string, nint> s_comb = new();
+    private static readonly Dictionary<sbyte[], nint> s_combByRef = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>
+    /// The derived table of <paramref name="pinnedLut"/> when <see cref="TrellisTable"/> is on and the AVX2 decoder is exact for it,
+    /// else null. Tables are built once per distinct LUT content and live for the process.
+    /// </summary>
+    internal static uint* CombFor(sbyte[] pinnedLut, bool lutSimdSafe)
+    {
+        if (!TrellisTable || !lutSimdSafe || !CpuFeatures.Avx2) return null;
+        lock (s_combByRef) { if (s_combByRef.TryGetValue(pinnedLut, out nint hit)) return (uint*)hit; }
+        string key = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(MemoryMarshal.AsBytes(pinnedLut.AsSpan())));
+        lock (s_comb)
+        {
+            if (!s_comb.TryGetValue(key, out nint p))
+            {
+                p = (nint)NativeMemory.AlignedAlloc(Neutrino2Kernels.TrellisTableBytes, 64);
+                Neutrino2Kernels.DeriveTrellisTable(Pointer(pinnedLut), Neutrino2TrellisHash.PaddedPointer, (uint*)p);
+                s_comb[key] = p;
+            }
+            lock (s_combByRef) s_combByRef[pinnedLut] = p;
+            return (uint*)p;
+        }
+    }
 
     private const int Header = 64;
     private nint _cached;   // one idle tile block (header + data); swapped atomically so concurrent calls never share one

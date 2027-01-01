@@ -283,6 +283,144 @@ public sealed unsafe class Neutrino2CpuSimdRealFileTests(ITestOutputHelper outpu
     }
 
     /// <summary>
+    /// The derived trellis table (#2508, <c>DOTLLM_N2_TRELLIS_TABLE</c>) changes no bit of the real model's GEMMs: the experts (gate/up and
+    /// down, rate 4-8 layers, 1-5 tokens) and the LM head, table off against table on, as raw bits.
+    /// </summary>
+    [SkippableFact]
+    public void TrellisTable_Gemms_AreBitIdentical_ToTheTableFreePath()
+    {
+        var (mac, srv) = Open();
+        using (mac) using (srv)
+        {
+            using var pool = new ComputeThreadPool(8);
+            using var cpu = new Neutrino2Cpu(pool);
+            bool saved = Neutrino2Cpu.TrellisTable;
+            try
+            {
+                foreach (var (layer, kind, expert, n) in new[] { (5, "gu", 7, 1), (5, "gu", 7, 3), (11, "dn", 64, 5), (20, "gu", 100, 2) })
+                {
+                    var ex = new Neutrino2Experts(srv, mac, layer, H, Ff) { Scale = 1f, Cpu = cpu };
+                    int rows = kind == "gu" ? 2 * Ff : H, cols = kind == "gu" ? H : Ff;
+                    float[] x = Input(layer * 131 + expert, n * cols);
+                    var off = new float[n * rows]; var on = new float[n * rows];
+                    Neutrino2Cpu.TrellisTable = false;
+                    fixed (float* xp = x, yp = off) { if (kind == "gu") ex.GateUp(expert, xp, yp, n); else ex.Down(expert, xp, yp, n); }
+                    Neutrino2Cpu.TrellisTable = true;
+                    fixed (float* xp = x, yp = on) { if (kind == "gu") ex.GateUp(expert, xp, yp, n); else ex.Down(expert, xp, yp, n); }
+                    AssertIdentical($"table: L{layer} {kind} expert {expert} n {n}", off, on);
+                }
+                var v = new Neutrino2Vocab(mac, srv) { Cpu = cpu };
+                float[] xv = Input(2508, 2 * v.In);
+                var voff = new float[2 * v.Out]; var von = new float[2 * v.Out];
+                Neutrino2Cpu.TrellisTable = false; fixed (float* xp = xv, yp = voff) v.Gemm(xp, yp, 2);
+                Neutrino2Cpu.TrellisTable = true; fixed (float* xp = xv, yp = von) v.Gemm(xp, yp, 2);
+                AssertIdentical("table: LM head, 200,058 logits x 2", voff, von);
+            }
+            finally { Neutrino2Cpu.TrellisTable = saved; }
+        }
+    }
+
+    /// <summary>
+    /// Whole-model identity of the derived trellis table: the logits of the same two prompts and the same positions as
+    /// <see cref="FullModel_GreedyIsIdentical_AndLogitsWithinBound_AgainstReferencePath"/>, table on against table off, must agree in
+    /// every bit (max abs diff 0). Needs <c>DOTLLM_N2_TRELLIS_TABLE_GATE=1</c>; a few minutes, run alone under the cpu lock.
+    /// </summary>
+    [SkippableFact]
+    public void FullModel_TrellisTable_LogitsAreBitIdentical_ToTheTableFreePath()
+    {
+        string json = Path.Combine(Neutrino2Oracle.Dir, "fermion-greedy.json");
+        Skip.IfNot(File.Exists(json), $"{json} not found (scripts/neutrino2/n2_greedy.py)");
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_N2_TRELLIS_TABLE_GATE") == "1", "set DOTLLM_N2_TRELLIS_TABLE_GATE=1 (run alone under the cpu lock)");
+        using var m = Neutrino2Oracle.Load(Neutrino2Groups.All);
+        int V = m.Vocab;
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(json));
+        bool saved = Neutrino2Cpu.TrellisTable;
+        double worst = 0; int positions = 0, differing = 0;
+        try
+        {
+            foreach (var p in doc.RootElement.EnumerateObject().Take(2))
+            {
+                int[] prompt = p.Value.GetProperty("prompt_ids").EnumerateArray().Select(x => x.GetInt32()).ToArray();
+                int[] gen = p.Value.GetProperty("gen_ids").EnumerateArray().Select(x => x.GetInt32()).ToArray();
+                int[] seq = [.. prompt, .. gen[..^1]];
+                if (seq.Length > 28) seq = seq[..28];
+                int chunk = Math.Max(1, seq.Length - 6);
+                float[] Run(bool table)
+                {
+                    Neutrino2Cpu.TrellisTable = table;
+                    m.Model.ResetSequenceState();
+                    var logits = new float[seq.Length * V];
+                    for (int at = 0; at < seq.Length;)
+                    {
+                        int len = at == 0 ? chunk : 1;
+                        using var part = m.Model.Forward(seq.AsSpan(at, len), Enumerable.Range(at, len).ToArray(), -1);
+                        new ReadOnlySpan<float>((void*)part.DataPointer, len * V).CopyTo(logits.AsSpan(at * V));
+                        at += len;
+                    }
+                    return logits;
+                }
+                float[] off = Run(false), on = Run(true);
+                for (int i = 0; i < off.Length; i++)
+                {
+                    worst = Math.Max(worst, Math.Abs((double)off[i] - on[i]));
+                    if (BitConverter.SingleToInt32Bits(off[i]) != BitConverter.SingleToInt32Bits(on[i])) differing++;
+                }
+                positions += seq.Length;
+            }
+        }
+        finally { Neutrino2Cpu.TrellisTable = saved; }
+        output.WriteLine($"trellis table: {positions} positions x {V} logits, {differing} differ in bits, max |logit diff| {worst:E2}");
+        Assert.True(positions >= 20, $"only {positions} positions compared");
+        Assert.Equal(0, differing);
+        Assert.Equal(0.0, worst);
+    }
+
+    /// <summary>
+    /// Report-only A/B of the derived trellis table (<c>DOTLLM_N2_CPU_BENCH=1</c>): three interleaved rounds (A B, B A, A B) of
+    /// pp512 and tg64 (after a 64-token prefill), two repetitions per arm, table off (A) against on (B), one process, one model.
+    /// <c>DOTLLM_N2_CPU_BENCH_THREADS</c> sets the thread count. Run alone under the cpu lock.
+    /// </summary>
+    [SkippableFact]
+    public void Bench_TrellisTable_AB()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_N2_CPU_BENCH") == "1", "set DOTLLM_N2_CPU_BENCH=1 (report-only bench)");
+        int threads = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_N2_CPU_BENCH_THREADS"), out int th) ? th : 0;
+        using var m = Neutrino2Oracle.Load(Neutrino2Groups.All, new DotLLM.Core.Configuration.ThreadingConfig(threads, threads));
+        var model = m.Model;
+        int[] ids = Enumerable.Range(0, 512).Select(i => 100 + (i * 37) % 5000).ToArray();
+        double Pp(int n)
+        {
+            model.ResetSequenceState();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            using var t = model.Forward(ids.AsSpan(0, n), Enumerable.Range(0, n).ToArray(), -1);
+            return n / sw.Elapsed.TotalSeconds;
+        }
+        double Tg(int prefill, int n)
+        {
+            model.ResetSequenceState();
+            using (model.Forward(ids.AsSpan(0, prefill), Enumerable.Range(0, prefill).ToArray(), -1)) { }
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < n; i++) { using var t = model.Forward(new[] { 1234 + i }, new[] { prefill + i }, -1); }
+            return n / sw.Elapsed.TotalSeconds;
+        }
+        bool saved = Neutrino2Cpu.TrellisTable;
+        try
+        {
+            output.WriteLine($"threads {(threads == 0 ? Environment.ProcessorCount : threads)}; table {Neutrino2Kernels.TrellisTableBytes / 1024} KiB per distinct LUT");
+            foreach (bool table in new[] { false, true }) { Neutrino2Cpu.TrellisTable = table; Pp(64); Tg(16, 4); }   // warm-up both arms (JIT, page cache, table build)
+            var order = new[] { new[] { false, true }, new[] { true, false }, new[] { false, true } };
+            for (int round = 0; round < 3; round++)
+                foreach (bool table in order[round])
+                {
+                    Neutrino2Cpu.TrellisTable = table;
+                    double p1 = Pp(512), p2 = Pp(512), t1 = Tg(64, 64), t2 = Tg(64, 64);
+                    output.WriteLine($"round {round + 1} {(table ? "table ON " : "table OFF")}: pp512 {p1:F1} / {p2:F1} tok/s, tg64 {t1:F2} / {t2:F2} tok/s");
+                }
+        }
+        finally { Neutrino2Cpu.TrellisTable = saved; }
+    }
+
+    /// <summary>
     /// Report-only before/after bench (<c>DOTLLM_N2_CPU_BENCH=1</c>): fixed token ids, the ids of the Vulkan bench in
     /// <c>Neutrino2VulkanTests</c>. Same process, ABBA over (vectorised, reference, reference, vectorised) on a small shape both can
     /// afford (pp16: one 16-token forward; tg4: 4 single-token forwards after it), then the vectorised path alone at pp512 / tg128

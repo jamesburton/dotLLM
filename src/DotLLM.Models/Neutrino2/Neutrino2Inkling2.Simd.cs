@@ -136,7 +136,7 @@ internal sealed unsafe partial class Neutrino2Experts
     {
         public byte* Pay; public Half* Alpha; public sbyte* Lut; public ushort* Hash; public float* Xr, Y, Tiles;
         public int Stride, Rate, Bpr, Bb, Rows, Cols, N, Next;
-        public float GScale; public bool LutSafe;
+        public float GScale; public bool LutSafe; public uint* Comb;
     }
 
     private const int Chunk = 8;
@@ -159,7 +159,7 @@ internal sealed unsafe partial class Neutrino2Experts
                 {
                     Pay = (byte*)slot.Pay, Alpha = (Half*)slot.Alpha, Lut = Neutrino2Cpu.Pointer(_lut), Hash = Neutrino2TrellisHash.PaddedPointer,
                     Xr = xr, Y = y, Tiles = tiles, Stride = stride, Rate = slot.Rate, Bpr = slot.BlocksPerRow,
-                    Bb = Neutrino2Codecs.TrellisBlockBytes(slot.Rate), Rows = rows, Cols = cols, N = n, GScale = gscale, LutSafe = _lutSimdSafe,
+                    Bb = Neutrino2Codecs.TrellisBlockBytes(slot.Rate), Rows = rows, Cols = cols, N = n, GScale = gscale, LutSafe = _lutSimdSafe, Comb = Neutrino2Cpu.CombFor(_lut, _lutSimdSafe),
                 };
                 if (Cpu.Pool is { ThreadCount: > 1 } pool) pool.Dispatch((nint)(&ctx), &Worker);
                 else Worker((nint)(&ctx), 0, 1);
@@ -179,7 +179,7 @@ internal sealed unsafe partial class Neutrino2Experts
     {
         public Slot* Slots; public int* Active, Start, RowOf; public sbyte* Lut; public ushort* Hash; public float* Xr, Y, Tiles;
         public int Stride, Rows, Cols, ChunksPerExpert, Items, Next;
-        public float GScale; public bool LutSafe;
+        public float GScale; public bool LutSafe; public uint* Comb;
     }
 
     /// <summary>Input rows above which the batched calls would hold too much scratch; the host then runs expert by expert.</summary>
@@ -224,7 +224,7 @@ internal sealed unsafe partial class Neutrino2Experts
                 {
                     Slots = sp, Active = active, Start = st, RowOf = ro, Lut = Neutrino2Cpu.Pointer(_lut), Hash = Neutrino2TrellisHash.PaddedPointer,
                     Xr = xr, Y = y, Tiles = tiles, Stride = stride, Rows = rows, Cols = cols, ChunksPerExpert = cpe, Items = nActive * cpe,
-                    GScale = gscale, LutSafe = _lutSimdSafe,
+                    GScale = gscale, LutSafe = _lutSimdSafe, Comb = Neutrino2Cpu.CombFor(_lut, _lutSimdSafe),
                 };
                 if (Cpu.Pool is { ThreadCount: > 1 } pool) pool.Dispatch((nint)(&ctx), &BatchWorker);
                 else BatchWorker((nint)(&ctx), 0, 1);
@@ -257,7 +257,7 @@ internal sealed unsafe partial class Neutrino2Experts
                 float a = (float)alpha[r] * c.GScale;
                 byte* blocks = (byte*)slot.Pay + (long)r * bpr * bb;
                 for (int b = 0; b < bpr; b++)
-                    Neutrino2Kernels.DecodeTrellisBlock(blocks + b * bb, slot.Rate, c.Lut, c.Hash, a, tile + b * Neutrino2Codecs.TrellisBlockWeights, c.LutSafe);
+                    Neutrino2Kernels.DecodeTrellisBlock(blocks + b * bb, slot.Rate, c.Lut, c.Hash, a, tile + b * Neutrino2Codecs.TrellisBlockWeights, c.LutSafe, Neutrino2Tier.Auto, c.Comb);
                 for (int i = i0; i < i1; i++)
                 {
                     float* src = c.Xr + (long)(c.RowOf != null ? c.RowOf[i] : i) * cols;
@@ -283,7 +283,7 @@ internal sealed unsafe partial class Neutrino2Experts
                 float a = (float)c.Alpha[r] * c.GScale;
                 byte* blocks = c.Pay + (long)r * bpr * bb;
                 for (int b = 0; b < bpr; b++)
-                    Neutrino2Kernels.DecodeTrellisBlock(blocks + b * bb, c.Rate, c.Lut, c.Hash, a, tile + b * Neutrino2Codecs.TrellisBlockWeights, c.LutSafe);
+                    Neutrino2Kernels.DecodeTrellisBlock(blocks + b * bb, c.Rate, c.Lut, c.Hash, a, tile + b * Neutrino2Codecs.TrellisBlockWeights, c.LutSafe, Neutrino2Tier.Auto, c.Comb);
                 for (int t = 0; t < n; t++)
                     c.Y[(long)t * rows + r] = TensorPrimitives.Dot(w, new ReadOnlySpan<float>(c.Xr + (long)t * cols, cols));
             }
@@ -356,7 +356,7 @@ internal sealed unsafe partial class Neutrino2Vocab
         public byte* T1q, T2q, T3; public Half* T1s, T2s, T3Al, T0; public sbyte* Lut; public ushort* Hash; public int* PInv;
         public float* X, Xr, Y, Tiles;
         public int Stride, C, Nv, N1, N2, N3, Vb, N, Next;
-        public float TailScale; public bool LutSafe;
+        public float TailScale; public bool LutSafe; public uint* Comb;
     }
 
     private const int Chunk = 64;
@@ -381,7 +381,7 @@ internal sealed unsafe partial class Neutrino2Vocab
                     T1q = blob + _hT1q, T1s = (Half*)(blob + _hT1s), T2q = blob + _hT2q, T2s = (Half*)(blob + _hT2s), T3 = blob + _hT3,
                     T3Al = (Half*)_hT3Al, T0 = (Half*)_hT0, Lut = Neutrino2Cpu.Pointer(_lut), Hash = Neutrino2TrellisHash.PaddedPointer, PInv = pinv,
                     X = x, Xr = xr, Y = y, Tiles = tiles, Stride = stride, C = c, Nv = _nv, N1 = _nH1, N2 = _nH2, N3 = _nH3, Vb = _vb, N = n,
-                    TailScale = _tailScale, LutSafe = _lutSimdSafe,
+                    TailScale = _tailScale, LutSafe = _lutSimdSafe, Comb = Neutrino2Cpu.CombFor(_lut, _lutSimdSafe),
                 };
                 if (Cpu.Pool is { ThreadCount: > 1 } pool) pool.Dispatch((nint)(&ctx), &Worker);
                 else Worker((nint)(&ctx), 0, 1);
@@ -417,7 +417,7 @@ internal sealed unsafe partial class Neutrino2Vocab
                     float a = (float)c.T3Al[r] * c.TailScale;
                     byte* row = c.T3 + (long)r * bpr * 144;
                     for (int b = 0; b < bpr; b++)
-                        Neutrino2Kernels.DecodeTrellisBlock(row + b * 144, 8, c.Lut, c.Hash, a, tile + b * Neutrino2Codecs.TrellisBlockWeights, c.LutSafe);
+                        Neutrino2Kernels.DecodeTrellisBlock(row + b * 144, 8, c.Lut, c.Hash, a, tile + b * Neutrino2Codecs.TrellisBlockWeights, c.LutSafe, Neutrino2Tier.Auto, c.Comb);
                 }
                 else
                 {

@@ -350,10 +350,11 @@ internal static unsafe class Neutrino2Kernels
     /// <param name="scale">Row scale (<c>alpha · codebook norm</c>).</param>
     /// <param name="dst">576 floats.</param>
     /// <param name="lutSimdSafe"><see cref="TrellisLutIsSimdSafe"/> of <paramref name="lut"/>; false forces the scalar tier.</param>
+    /// <param name="comb">Optional derived table from <see cref="DeriveTrellisTable"/> (65,536 words): one gather replaces the hash gather, the LUT gather, the rotation and the signs; the result is bit-identical. Ignored on the scalar tier.</param>
     /// <param name="tier">Instruction tier.</param>
     [SkipLocalsInit]
     internal static void DecodeTrellisBlock(byte* block, int rate, sbyte* lut, ushort* hash, float scale, float* dst, bool lutSimdSafe = true,
-        Neutrino2Tier tier = Neutrino2Tier.Auto)
+        Neutrino2Tier tier = Neutrino2Tier.Auto, uint* comb = null)
     {
         if (rate < 4 || rate > 8) throw new ArgumentOutOfRangeException(nameof(rate));
         tier = Resolve(tier);
@@ -376,6 +377,23 @@ internal static unsafe class Neutrino2Kernels
         // (lut/32 · ±1) · scale == ±lut · (scale/32): the division by 32 is exact, so one multiply gives the reference's bits.
         Vector256<float> s = Vector256.Create(scale * (1f / 32f));
 
+        if (comb != null)
+        {
+            for (int g = 0; g < Neutrino2Codecs.TrellisSteps / 8; g++, dst += 32)
+            {
+                Vector128<byte> raw = Sse2.LoadVector128(buf + g * rate);
+                Vector256<int> v = Avx2.Shuffle(Vector256.Create(raw, raw), shuf).AsInt32();
+                Vector256<int> state = Avx2.And(Avx2.ShiftRightLogicalVariable(v.AsUInt32(), shift).AsInt32(), m16);
+                Vector256<sbyte> wv = Avx2.GatherVector256((int*)comb, state, 4).AsSByte();   // rotated, signed int8 weights
+                Vector128<sbyte> lo = wv.GetLower(), hi = wv.GetUpper();
+                Avx.Store(dst, Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(lo)), s));
+                Avx.Store(dst + 8, Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(lo, 8))), s));
+                Avx.Store(dst + 16, Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(hi)), s));
+                Avx.Store(dst + 24, Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(hi, 8))), s));
+            }
+            return;
+        }
+
         for (int g = 0; g < Neutrino2Codecs.TrellisSteps / 8; g++, dst += 32)
         {
             Vector128<byte> raw = Sse2.LoadVector128(buf + g * rate);
@@ -394,6 +412,30 @@ internal static unsafe class Neutrino2Kernels
             Avx.Store(dst + 8, Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(lo, 8))), s));
             Avx.Store(dst + 16, Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(hi)), s));
             Avx.Store(dst + 24, Avx.Multiply(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(hi, 8))), s));
+        }
+    }
+
+    /// <summary>Bytes of one derived trellis table (<see cref="DeriveTrellisTable"/>).</summary>
+    internal const int TrellisTableBytes = Neutrino2TrellisHash.StateCount * sizeof(uint);
+
+    /// <summary>
+    /// Derives, from a container's own LUT and the state→code map, the per-state word the trellis decoder would otherwise assemble:
+    /// byte <c>e</c> is <c>lut[row + ((e + r) &amp; 3)]</c> negated when sign bit <c>3 − e</c> of the code is set (int8 negation, so a
+    /// zero stays +0 exactly as in the AVX2 decoder; the LUT must be <see cref="TrellisLutIsSimdSafe"/>). 65,536 words = 256 KiB.
+    /// </summary>
+    internal static void DeriveTrellisTable(sbyte* lut, ushort* hash, uint* dst)
+    {
+        for (int st = 0; st < Neutrino2TrellisHash.StateCount; st++)
+        {
+            int code = hash[st], j = (code & 1023) * 4, sg = (code >> 10) & 15, r = code >> 14;
+            uint w = 0;
+            for (int e = 0; e < 4; e++)
+            {
+                sbyte b = lut[j + ((e + r) & 3)];
+                if (((sg >> (3 - e)) & 1) != 0) b = (sbyte)-b;
+                w |= (uint)(byte)b << (8 * e);
+            }
+            dst[st] = w;
         }
     }
 

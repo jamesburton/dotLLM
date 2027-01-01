@@ -203,6 +203,43 @@ public sealed unsafe class Neutrino2KernelTests : IDisposable
         Assert.All(seenVariant, Assert.True);   // all 4 rotations x 16 sign patterns occur
     }
 
+    /// <summary>
+    /// The derived trellis table (#2508): every one of the 65,536 state words equals the reference codeword for that state (int8 weight
+    /// per byte, compared numerically so a zero's sign is free), and decoding blocks through it gives the table-free vector path's exact
+    /// bits at every rate. Mutants that must die: a sign bit read as 4 − e, a rotation of e − r, a table word with the wrong byte order.
+    /// </summary>
+    [Fact]
+    public void TrellisTable_EveryState_MatchesReferenceCodeword_AndDecodeIsBitIdentical()
+    {
+        if (!Neutrino2Kernels.Avx2Supported) return;
+        var rng = new Random(2508);
+        sbyte[] lut = Neutrino2Cpu.PinnedLut(RandomLut(rng, withMin: false));
+        var comb = new uint[Neutrino2TrellisHash.StateCount];
+        fixed (uint* cp = comb)
+            Neutrino2Kernels.DeriveTrellisTable(Neutrino2Cpu.Pointer(lut), Neutrino2TrellisHash.PaddedPointer, cp);
+        Span<float> want = stackalloc float[4];
+        for (int st = 0; st < Neutrino2TrellisHash.StateCount; st++)
+        {
+            Neutrino2Codecs.TrellisCodeword(lut, Neutrino2TrellisHash.Map[st], want);
+            for (int e = 0; e < 4; e++)
+                Assert.True(want[e] == (sbyte)(comb[st] >> (8 * e)) * (1f / 32f), $"state {st} element {e}");
+        }
+
+        var a = new float[576]; var b = new float[576];
+        for (int rate = 4; rate <= 8; rate++)
+            for (int rep = 0; rep < 400; rep++)
+            {
+                byte[] blk = RandomBytes(rng, Neutrino2Codecs.TrellisBlockBytes(rate));
+                float scale = 0.05f + rep * 0.013f;
+                fixed (byte* pp = blk) fixed (float* ap = a) fixed (float* bp = b) fixed (uint* cp = comb)
+                {
+                    Neutrino2Kernels.DecodeTrellisBlock(pp, rate, Neutrino2Cpu.Pointer(lut), Neutrino2TrellisHash.PaddedPointer, scale, ap);
+                    Neutrino2Kernels.DecodeTrellisBlock(pp, rate, Neutrino2Cpu.Pointer(lut), Neutrino2TrellisHash.PaddedPointer, scale, bp, true, Neutrino2Tier.Auto, cp);
+                }
+                AssertBitEqual(a, b, $"trellis table rate {rate} rep {rep}");   // raw bits: sign of zero included
+            }
+    }
+
     [Fact]
     public void Trellis_LutWithMinus128_TakesTheExactScalarPath()
     {
