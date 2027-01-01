@@ -164,7 +164,8 @@ public sealed unsafe partial class CudaInkling2TransformerModel
             model.AllocateSlots();
             stream.Synchronize();
             b.Model.OwnsContainers = ownsContainers;
-            if (Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_PROFILE") == "1") model.EnableStageProfile();
+            if (Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_PROFILE") is "1") model.EnableStageProfile();
+            else if (Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_PROFILE") is "split") model.EnableStageProfile(split: true);
             return model;
         }
         catch
@@ -588,13 +589,31 @@ public sealed unsafe partial class CudaInkling2TransformerModel
     // ───────────────────────────── stage profile (diagnostic) ─────────────────────────────
 
     private Dictionary<string, double>? _prof;
-    private long _profT;
+    private Dictionary<string, long>? _profLaunches;
+    private long _profT, _profL, _profForwards;
+    private bool _profSplit;
+    private double _splitEnqueueMs, _splitWaitMs;
+    private long _splitLaunches;
 
     /// <summary>
     /// Diagnostic: turns the per-stage timing on (also <c>DOTLLM_N2_CUDA_PROFILE=1</c> at load). Each stage boundary then synchronises the stream, so the totals attribute time but the forward is slower
-    /// than unprofiled. Off (null) in production: one null check per boundary.
+    /// than unprofiled. Off (null) in production: one null check per boundary. <paramref name="split"/> (<c>DOTLLM_N2_CUDA_PROFILE=split</c>) instead leaves the forward unsynchronised and only times the host
+    /// enqueue against the final stream wait (enqueue close to the total means host-launch-bound).
     /// </summary>
-    internal void EnableStageProfile() { _prof = new(); _profT = System.Diagnostics.Stopwatch.GetTimestamp(); }
+    internal void EnableStageProfile(bool split = false)
+    {
+        _profSplit = split;
+        _prof = split ? null : new(); _profLaunches = new();
+        _profT = System.Diagnostics.Stopwatch.GetTimestamp(); _profL = CudaInkling2Kernels.LaunchCount; _profForwards = 0; _splitEnqueueMs = _splitWaitMs = 0; _splitLaunches = 0;
+    }
+
+    /// <summary>Forward entry: restarts the stage clock so time between forwards (caller loop, result allocation) is not charged to "embed".</summary>
+    private void ProfBegin()
+    {
+        if (_profLaunches is null) return;
+        _profForwards++;
+        _profT = System.Diagnostics.Stopwatch.GetTimestamp(); _profL = CudaInkling2Kernels.LaunchCount;
+    }
 
     private void Prof(string stage)
     {
@@ -602,16 +621,40 @@ public sealed unsafe partial class CudaInkling2TransformerModel
         _stream.Synchronize();
         long now = System.Diagnostics.Stopwatch.GetTimestamp();
         _prof[stage] = _prof.GetValueOrDefault(stage) + (now - _profT) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-        _profT = now;
+        long l = CudaInkling2Kernels.LaunchCount;
+        _profLaunches![stage] = _profLaunches.GetValueOrDefault(stage) + (l - _profL);
+        _profT = now; _profL = l;
     }
 
-    /// <summary>Diagnostic: the accumulated per-stage milliseconds since the last call (cleared), largest first; empty when the profile is off.</summary>
+    /// <summary>The split mode's timestamps: <paramref name="enqueued"/> at the end of the host enqueue (before the final sync), <paramref name="done"/> after it.</summary>
+    private void ProfSplit(long enqueued, long done)
+    {
+        _splitLaunches += CudaInkling2Kernels.LaunchCount - _profL;
+        _splitEnqueueMs += (enqueued - _profT) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        _splitWaitMs += (done - enqueued) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+    }
+
+    /// <summary>Diagnostic: the accumulated per-stage milliseconds, launches and ms per launch since the last call (cleared), largest first, with the per-forward averages; empty when the profile is off.</summary>
     internal string StageProfileReport()
     {
-        if (_prof is null || _prof.Count == 0) return "";
-        double total = _prof.Values.Sum();
-        string r = $"total {total:F0} ms: " + string.Join(", ", _prof.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key} {kv.Value:F0} ({kv.Value / total:P0})"));
-        _prof.Clear(); _profT = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (_profLaunches is null) return "";
+        long fw = Math.Max(1, _profForwards);
+        string r;
+        if (_profSplit)
+        {
+            r = $"split over {fw} forwards: enqueue {_splitEnqueueMs / fw:F2} ms/forward, wait {_splitWaitMs / fw:F2} ms/forward, launches {_splitLaunches / fw}/forward";
+        }
+        else
+        {
+            if (_prof is null || _prof.Count == 0) return "";
+            double total = _prof.Values.Sum();
+            r = $"{fw} forwards, total {total:F0} ms ({total / fw:F2} ms/forward), {_profLaunches.Values.Sum() / fw} launches/forward: "
+              + string.Join("; ", _prof.OrderByDescending(kv => kv.Value).Select(kv =>
+                  { long n = _profLaunches.GetValueOrDefault(kv.Key); return $"{kv.Key} {kv.Value / fw:F2} ms/fwd ({kv.Value / total:P0}), {n / (double)fw:F0} launches/fwd, {(n > 0 ? kv.Value / n * 1000 : 0):F0} us/launch"; }));
+            _prof.Clear();
+        }
+        _profLaunches.Clear(); _profForwards = 0; _splitEnqueueMs = _splitWaitMs = 0; _splitLaunches = 0;
+        _profT = System.Diagnostics.Stopwatch.GetTimestamp(); _profL = CudaInkling2Kernels.LaunchCount;
         return r;
     }
 

@@ -730,6 +730,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
     private void RunChunk(ReadOnlySpan<int> ids, int basePos, int logitRows, bool lastOnly, Span<float> logitsDst)
     {
         int Tc = ids.Length, H = _H;
+        ProfBegin();
         fixed (int* ip = ids) CudaDriverApi.cuMemcpyHtoD_v2(_ids, (nint)ip, (nuint)((long)Tc * sizeof(int))).ThrowOnError();
         if (ModelSiteLive(LoraAdapter.EmbedTokensSite)) RecordEmbeddingWithLora(Tc, H);   // #2165: the delta joins the raw row before token_embd_norm
         else if (_nu2 is not null) RecordN2Embed(Tc, norm: true);
@@ -799,6 +800,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         // Output: depth mix with output_res_query, gain-ed RMS norm, LM head (unpadded rows only), final logit softcap.
         Mix(stack, cur, _outputResQuery, false, 1, Tc, _mixed2);
         Rms(_mixed2, _outputNorm, _n0, Tc, _eps);
+        Prof("output mix + norm");
         TraceAct("result_norm", _n0, Tc);
 
         if (logitRows > 0)
@@ -817,12 +819,16 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
             ApplyModelHead(x, logitRows);   // #2165: LM-head LoRA on the raw logits, before the soft-cap
             float cap = _c.FinalLogitSoftcap;
             if (cap != 0f) _k.Softcap(_logits, (long)logitRows * _vocab, cap, _stream.Handle);
+            Prof("softcap");
         }
+        long profEnq = _profSplit ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         _stream.Synchronize();
+        if (_profSplit) ProfSplit(profEnq, System.Diagnostics.Stopwatch.GetTimestamp());
         if (logitRows > 0)
         {
             fixed (float* d = logitsDst) CudaDriverApi.cuMemcpyDtoH_v2((nint)d, _logits, (nuint)((long)logitRows * _vocab * sizeof(float))).ThrowOnError();
             CheckLogitsFinite(logitsDst);
+            Prof("download + finite check");
         }
     }
 

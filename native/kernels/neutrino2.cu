@@ -170,6 +170,12 @@ template <int BITS, int NC>
 __device__ __forceinline__ void n2_nf_gemm_body(const unsigned char* __restrict__ W, const half* __restrict__ sc, const half* __restrict__ eoraA, const half* __restrict__ bx,
                                                 const half* __restrict__ x, half* __restrict__ y, const int M, const int K, const int rank, const int mut)
 {
+    // The level table lives in shared memory: a data-dependent index into __constant__ memory serialises across the warp's lanes (up to 16 / 32 distinct addresses), which made the
+    // single-row decode kernel decoder-bound (#2542). 16 / 32 floats in distinct banks: conflict-free. Values are bit-identical to the constant tables.
+    constexpr int NLV = BITS == 4 ? 16 : 32;
+    __shared__ float s_lv[NLV];
+    if (threadIdx.x < NLV) s_lv[threadIdx.x] = BITS == 4 ? n2_nf4[threadIdx.x & 15] : n2_nf5[threadIdx.x & 31];
+    __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + warp;
     const int t0 = blockIdx.y * NC;
@@ -190,14 +196,14 @@ __device__ __forceinline__ void n2_nf_gemm_body(const unsigned char* __restrict_
         {
             const uint32_t u = reinterpret_cast<const uint32_t*>(W)[(size_t)row * nw + wi];
 #pragma unroll
-            for (int j = 0; j < 8; j++) lv[j] = n2_nf4[((u >> (4 * j)) & 15u) ^ lx];
+            for (int j = 0; j < 8; j++) lv[j] = s_lv[((u >> (4 * j)) & 15u) ^ lx];
         }
         else
         {
             const unsigned char* b = W + (size_t)row * ((size_t)K * 5 / 8) + (size_t)wi * 5;
             const uint64_t v = (uint64_t)b[0] | ((uint64_t)b[1] << 8) | ((uint64_t)b[2] << 16) | ((uint64_t)b[3] << 24) | ((uint64_t)b[4] << 32);
 #pragma unroll
-            for (int j = 0; j < 8; j++) lv[j] = n2_nf5[((uint32_t)(v >> (5 * j)) & 31u) ^ lx];
+            for (int j = 0; j < 8; j++) lv[j] = s_lv[((uint32_t)(v >> (5 * j)) & 31u) ^ lx];
         }
         const float s = n2_h2f(scRow[k0 / G]);
 #pragma unroll
@@ -705,6 +711,11 @@ template <int NC>
 __device__ __forceinline__ void n2_head_body(const N2Head hd, const uint32_t* __restrict__ lut, const unsigned short* __restrict__ tab, const half* __restrict__ xr,
                                              const half* __restrict__ xu, float* __restrict__ y, const int NV, const int C, const float cbNorm, const int mut)
 {
+    // nf4 / nf3 level tables in shared memory (a data-dependent __constant__ index serialises across lanes, #2542): 16 + 8 floats, conflict-free, bit-identical values.
+    __shared__ float s_nf4[16], s_nf3[8];
+    if (threadIdx.x < 16) s_nf4[threadIdx.x] = n2_nf4[threadIdx.x];
+    if (threadIdx.x < 8) s_nf3[threadIdx.x] = n2_nf3[threadIdx.x];
+    __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int token = blockIdx.x * 8 + warp;
     const int t0 = blockIdx.y * NC;
@@ -728,14 +739,14 @@ __device__ __forceinline__ void n2_head_body(const N2Head hd, const uint32_t* __
             {
                 const uint32_t u = reinterpret_cast<const uint32_t*>(hd.t1q + r * (size_t)(C >> 1))[wi];
 #pragma unroll
-                for (int j = 0; j < 8; j++) lv[j] = n2_nf4[((u >> (4 * j)) & 15u) ^ lx];
+                for (int j = 0; j < 8; j++) lv[j] = s_nf4[((u >> (4 * j)) & 15u) ^ lx];
             }
             else
             {
                 const unsigned char* b = hd.t2q + r * ((size_t)C * 3 / 8) + (size_t)wi * 3;
                 const uint32_t v = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16);
 #pragma unroll
-                for (int j = 0; j < 8; j++) lv[j] = n2_nf3[((v >> (3 * j)) & 7u) ^ lx];
+                for (int j = 0; j < 8; j++) lv[j] = s_nf3[((v >> (3 * j)) & 7u) ^ lx];
             }
             const float s = n2_h2f(sc[k0 >> 7]);
 #pragma unroll
