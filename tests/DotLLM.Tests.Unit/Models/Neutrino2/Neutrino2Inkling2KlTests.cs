@@ -38,7 +38,7 @@ internal static class Neutrino2Oracle
                 && !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(k)))
             .OrderBy(k => k, StringComparer.Ordinal).ToArray();
 
-    internal static Loaded Load(Neutrino2Groups groups)
+    internal static Loaded Load(Neutrino2Groups groups, ThreadingConfig? threading = null)
     {
         var g = TestFixtureResolver.ResolveFile("DOTLLM_INKLING2_NVFP4_GGUF", "ggml-org", "Inkling-2-Mini-GGUF", "Inkling-2-Mini-NVFP4.gguf");
         Skip.IfNot(g.Found, "Inkling-2-Mini-NVFP4.gguf not found");
@@ -50,7 +50,7 @@ internal static class Neutrino2Oracle
         var mac = Neutrino2Weights.Open(m.Path!);
         var srv = Neutrino2Weights.Open(s.Path!);
         var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
-        var model = Inkling2TransformerModel.LoadFromGguf(file, cfg, ThreadingConfig.Auto, Inkling2Options.FromEnvironment());
+        var model = Inkling2TransformerModel.LoadFromGguf(file, cfg, threading ?? ThreadingConfig.Auto, Inkling2Options.FromEnvironment());
         if (groups != Neutrino2Groups.None) model.ApplyNeutrino2(mac, srv, groups);
         return new Loaded { File = file, Mac = mac, Srv = srv, Model = model, Vocab = cfg.VocabSize };
     }

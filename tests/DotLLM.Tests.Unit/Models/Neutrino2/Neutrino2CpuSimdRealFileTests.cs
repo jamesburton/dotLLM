@@ -282,6 +282,72 @@ public sealed unsafe class Neutrino2CpuSimdRealFileTests(ITestOutputHelper outpu
         Assert.True(worst <= LogitBound, $"max |logit diff| {worst:E3} > {LogitBound:E1}");
     }
 
+    /// <summary>
+    /// Report-only before/after bench (<c>DOTLLM_N2_CPU_BENCH=1</c>): fixed token ids, the ids of the Vulkan bench in
+    /// <c>Neutrino2VulkanTests</c>. Same process, ABBA over (vectorised, reference, reference, vectorised) on a small shape both can
+    /// afford (pp16: one 16-token forward; tg4: 4 single-token forwards after it), then the vectorised path alone at pp512 / tg128
+    /// (tg after a 64-token prefill). One warm-up pass per arm is discarded. <c>DOTLLM_N2_CPU_BENCH_THREADS</c> sets the thread count
+    /// (default: all processors). Run alone under the cpu lock.
+    /// </summary>
+    [SkippableFact]
+    public void Bench_ReferenceAgainstVectorised()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_N2_CPU_BENCH") == "1", "set DOTLLM_N2_CPU_BENCH=1 (report-only bench)");
+        int threads = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_N2_CPU_BENCH_THREADS"), out int th) ? th : 0;
+        bool small = Environment.GetEnvironmentVariable("DOTLLM_N2_CPU_BENCH_SMALL") != "0", large = Environment.GetEnvironmentVariable("DOTLLM_N2_CPU_BENCH_LARGE") != "0";
+        using var m = Neutrino2Oracle.Load(Neutrino2Groups.All, new DotLLM.Core.Configuration.ThreadingConfig(threads, threads));
+        var model = m.Model;
+        int[] ids = Enumerable.Range(0, 512).Select(i => 100 + (i * 37) % 5000).ToArray();
+        double Pp(int n)
+        {
+            model.ResetSequenceState();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            using var t = model.Forward(ids.AsSpan(0, n), Enumerable.Range(0, n).ToArray(), -1);
+            return n / sw.Elapsed.TotalSeconds;
+        }
+        double Tg(int prefill, int n)
+        {
+            model.ResetSequenceState();
+            using (model.Forward(ids.AsSpan(0, prefill), Enumerable.Range(0, prefill).ToArray(), -1)) { }
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < n; i++) { using var t = model.Forward(new[] { 1234 + i }, new[] { prefill + i }, -1); }
+            return n / sw.Elapsed.TotalSeconds;
+        }
+        static string R(IEnumerable<double> v, string f) => string.Join(" / ", v.Select(x => x.ToString(f)));
+        bool saved = Neutrino2Cpu.UseReference;
+        try
+        {
+            output.WriteLine($"threads {(threads == 0 ? Environment.ProcessorCount : threads)}");
+            if (small)
+            {
+                Neutrino2Cpu.UseReference = false; Pp(16); Tg(16, 4);   // warm-up (JIT, page cache)
+                foreach (bool reference in new[] { false, true, true, false })
+                {
+                    Neutrino2Cpu.UseReference = reference;
+                    int reps = reference ? 1 : 3;   // the reference costs about two minutes a repetition
+                    var pp = new double[reps]; var tg = new double[reps];
+                    for (int r = 0; r < reps; r++)
+                    {
+                        pp[r] = Pp(16);
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        for (int i = 0; i < 4; i++) { using var t = model.Forward(new[] { 1234 + i }, new[] { 16 + i }, -1); }
+                        tg[r] = 4 / sw.Elapsed.TotalSeconds;
+                    }
+                    output.WriteLine($"{(reference ? "reference " : "vectorised")}: pp16 {R(pp, "F2")} tok/s, tg4 {R(tg, "F2")} tok/s");
+                }
+            }
+            if (large)
+            {
+                Neutrino2Cpu.UseReference = false;
+                Pp(512); Tg(64, 16);
+                var pp = new[] { Pp(512), Pp(512), Pp(512) };
+                var tg = new[] { Tg(64, 128), Tg(64, 128), Tg(64, 128) };
+                output.WriteLine($"vectorised: pp512 {R(pp, "F1")} tok/s, tg128 {R(tg, "F2")} tok/s");
+            }
+        }
+        finally { Neutrino2Cpu.UseReference = saved; }
+    }
+
     /// <summary>Bound on the vectorised path's logits against the reference path's: none. The two paths are bit-identical.</summary>
     internal const double LogitBound = 0;
 }
