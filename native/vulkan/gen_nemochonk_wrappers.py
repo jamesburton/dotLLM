@@ -56,6 +56,24 @@ UNITS = [
     ("nemochonk_moe_up_mxfp4_dec", "nemochonk_moe_mx_dec.glsl", ["NC_MXD_UP", "NC_RELU_CLAMP"]),
     ("nemochonk_moe_down_mxfp4_dec", "nemochonk_moe_mx_dec.glsl", []),
 ]
+# K-quant / IQ-codebook weight types read in place by nemochonk_wdot_kq.glsl (#2525, the unsloth UD files), per role:
+#   dense projections / output head / indexer (GEMV), the token embedding, and the routed-expert banks (up, down, and their LoRA forms).
+# Q6_K and BF16 GEMVs use the long-standing olala_wdot arms.
+KQ_DENSE = ["q4_k", "q5_k", "iq4_xs"]
+KQ_EMBED = ["q4_k", "q5_k", "q6_k", "bf16"]
+KQ_EXPERT = ["q2_k", "q3_k", "iq1_s", "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s"]
+UNITS += [("nemochonk_gemv_q6_k", "olala_gemv.glsl", ["WT_Q6_K", "NC_RELU_CLAMP"]), ("nemochonk_gemv_bf16w", "olala_gemv.glsl", ["WT_BF16", "NC_RELU_CLAMP"])]
+for t in KQ_DENSE:
+    UNITS.append((f"nemochonk_gemv_{t}", "olala_gemv.glsl", ["WT_NC_KQ", f"KQ_{t.upper()}", "NC_RELU_CLAMP"]))
+for t in KQ_EMBED:
+    UNITS.append((f"nemochonk_embed_{t}", "nemochonk_embed.glsl", ["WT_NC_KQ", f"KQ_{t.upper()}"]))
+    UNITS.append((f"nemochonk_embed_lora_{t}", "nemochonk_embed.glsl", ["WT_NC_KQ", f"KQ_{t.upper()}", "EMB_LORA"]))
+for t in KQ_EXPERT:
+    kq = ["WT_NC_KQ", f"KQ_{t.upper()}"]
+    UNITS.append((f"nemochonk_moe_up_{t}", "olala_moe_up.glsl", kq + ["NC_RELU_CLAMP"]))
+    UNITS.append((f"nemochonk_moe_down_{t}", "olala_moe_down.glsl", kq))
+    UNITS.append((f"nemochonk_moe_up_preact_{t}", "olala_moe_up.glsl", kq + ["MOE_UP_PREACT"]))
+    UNITS.append((f"nemochonk_moe_down_rows_{t}", "olala_moe_down.glsl", kq + ["NC_DOWN_ROWS"]))
 F16_ONLY = {"nemochonk_moe_up_mxfp4_dec", "nemochonk_moe_down_mxfp4_dec"}
 
 for stem, body, defines in UNITS:

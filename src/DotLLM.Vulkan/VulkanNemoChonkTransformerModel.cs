@@ -115,6 +115,10 @@ internal enum NemoChonkVkMutant
     GroupedCombineUnweighted,
     /// <summary>Grouped expert prefill (#2501): the combine reads slot (s + 1) mod top-k's expert row for slot s (a permutation off-by-one).</summary>
     GroupedCombineSlotShift,
+    /// <summary>K-quant / IQ-codebook kernels (#2525): the last 8-element chunk of every weight row dropped.</summary>
+    KqDropLastChunk,
+    /// <summary>K-quant / IQ-codebook kernels (#2525): the two quads of every 8-element chunk swapped (a wrong element order inside the block).</summary>
+    KqSwapQuads,
     /// <summary>Dense prefill GEMM (#2505): the clamped relu^2 epilogue is not applied after the GEMM.</summary>
     DenseGemmSkipEpilogue,
     /// <summary>Dense prefill GEMM (#2505): the residual add (shared down + routed term) is not applied after the GEMM.</summary>
@@ -290,23 +294,28 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     // ───────────────────────────── loading ─────────────────────────────
 
     /// <summary>
-    /// Whole-file pre-scan (before any weight is uploaded): every trunk tensor whose quantization type the Vulkan forward cannot read in place, grouped by type
-    /// with the first tensor name and a count. The per-tensor checks in <c>BuildFromGguf</c> still fire for the finer shape / placement rules (#2525).
-    /// Null when every tensor type is one the forward reads (Q8_0, MXFP4, F32 where it is declared).
+    /// Whole-file pre-scan (before any weight is uploaded): every trunk tensor whose quantization type the Vulkan forward cannot read in place IN ITS ROLE
+    /// (<see cref="RoleReads"/>), grouped by role and type with the first tensor name and a count. The per-tensor checks in <c>BuildFromGguf</c> still fire for
+    /// the finer shape / placement rules (#2525). Null when every tensor is readable.
     /// </summary>
     internal static string? UnsupportedWeightSummary(IEnumerable<(string Name, QuantizationType Type)> weights, int trunkLayers, bool allowF32Weights)
     {
-        var bad = new List<(string Name, QuantizationType Type)>();
+        var bad = new List<(string Name, QuantizationType Type, WeightRole Role)>();
         foreach (var (name, qt) in weights)
         {
             bool trunk = name == "token_embd.weight" || name == "output.weight"
                          || (name.StartsWith("blk.", StringComparison.Ordinal) && int.TryParse(name.AsSpan(4, Math.Max(0, name.IndexOf('.', 4) - 4)), out int bi) && bi < trunkLayers);
-            if (trunk && qt is not (QuantizationType.F32 or QuantizationType.Q8_0 or QuantizationType.MXFP4)) bad.Add((name, qt));
+            if (!trunk) continue;
+            var role = RoleOf(name);
+            // Outside the three matrix roles the old type-level rule stands (F32 by contract; a Q8_0 / MXFP4 tensor there is named by the per-tensor check).
+            bool ok = role == WeightRole.Other ? qt is QuantizationType.F32 or QuantizationType.Q8_0 or QuantizationType.MXFP4 : RoleReads(role, qt);
+            if (!ok) bad.Add((name, qt, role));
         }
         if (bad.Count == 0) return null;
-        return "nemochonk Vulkan forward reads Q8_0 / MXFP4 (and model-declared F32) weights in place and refuses to widen anything else (CLAUDE.md precision rule 2); this file has "
-               + string.Join("; ", bad.GroupBy(b => b.Type).OrderByDescending(g => g.Count()).Select(g => $"{g.Count()} tensor(s) of type {g.Key} (first: {g.First().Name})"))
-               + ". Use a file whose weights are MXFP4 experts + Q8_0 (e.g. unsloth UD-Q4_K_XL or grokked-it MXFP4-Q8_0), or run on the CPU.";
+        static string RoleName(WeightRole r) => r switch { WeightRole.Dense => "dense", WeightRole.Embedding => "embedding", WeightRole.Expert => "routed-expert", _ => "other" };
+        return "nemochonk Vulkan forward reads weights in place and refuses to widen anything it has no in-place kernel for (CLAUDE.md precision rule 2); this file has "
+               + string.Join("; ", bad.GroupBy(b => (b.Role, b.Type)).OrderByDescending(g => g.Count()).Select(g => $"{g.Count()} {RoleName(g.Key.Role)} tensor(s) of type {g.Key.Type} (first: {g.First().Name})"))
+               + $". In-place kernels: dense {string.Join(" / ", DenseTypes)}; embedding {string.Join(" / ", EmbeddingTypes)}; routed experts {string.Join(" / ", ExpertTypes)}. Otherwise run on the CPU.";
     }
 
     /// <summary>Builds the Vulkan model from an opened GGUF (which must outlive the model; weights are imported in place where the policy allows).</summary>
@@ -353,16 +362,18 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             var d = T(name);
             var qt = d.QuantizationType;
             int inDim = (int)d.Shape[0];
-            if (Array.IndexOf(allowed, qt) < 0 || (qt is QuantizationType.Q8_0 or QuantizationType.MXFP4 && inDim % 32 != 0) || inDim % 8 != 0)
-                throw new NotSupportedException($"nemochonk tensor {name} is {qt} with K = {inDim}: the Vulkan forward reads {string.Join(" / ", allowed)} in place " +
-                                                "and refuses to widen anything else (CLAUDE.md precision rule 2).");
+            if (Array.IndexOf(allowed, qt) < 0 || inDim % InputMultiple(qt) != 0)
+                throw new NotSupportedException($"nemochonk tensor {name} is {qt} with K = {inDim}: the Vulkan forward reads {string.Join(" / ", allowed)} in place here " +
+                                                $"(K a multiple of {(Array.IndexOf(allowed, qt) < 0 ? 8 : InputMultiple(qt))}) and refuses to widen anything else (CLAUDE.md precision rule 2).");
             long rows = d.Shape.Rank > 1 ? d.Shape[1] : 1;
             if (d.Shape.Rank > 2) rows *= d.Shape[2];   // expert banks: rows of all experts back to back
             var buf = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, gguf.TensorDataPointer(d), qt, checked((int)rows), inDim, out long up);
             bytes += up;
             return new Mat { Buf = buf, Qt = qt, In = inDim, Out = (int)(d.Shape.Rank > 1 ? d.Shape[1] : 1) };
         }
-        Mat Q8(string name) => opt.AllowF32Weights ? Weight(name, QuantizationType.Q8_0, QuantizationType.F32) : Weight(name, QuantizationType.Q8_0);
+        // "Q8" is the role's historical name: a dense projection, any type of DenseTypes (#2525); F32 only where a test allows it.
+        QuantizationType[] denseAllowed = opt.AllowF32Weights ? [.. DenseTypes, QuantizationType.F32] : DenseTypes;
+        Mat Q8(string name) => Weight(name, denseAllowed);
         float[] F32(string name)
         {
             var d = T(name);
@@ -372,7 +383,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         }
         VulkanDevice.Buffer Floats(string name) { var a = F32(name); bytes += (long)a.Length * 4; return VulkanQwen3MoeHybridWeights.UploadFloatArray(device, staging, a); }
 
-        var embed = Q8("token_embd.weight");
+        var embed = Weight("token_embd.weight", EmbeddingTypes);
         var output = Q8("output.weight");
         var outputNorm = Floats("output_norm.weight");
         var headRead = F32("hc_head_read.weight");
@@ -397,7 +408,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             else
             {
                 l.IdxQ = Q8(B("indexer.attn_q_b.weight")); l.IdxK = Q8(B("indexer.attn_k.weight"));
-                l.IdxProj = Weight(B("indexer.proj.weight"), QuantizationType.F32, QuantizationType.Q8_0);   // model-declared F32, read in place
+                l.IdxProj = Weight(B("indexer.proj.weight"), [.. DenseTypes, QuantizationType.F32]);   // model-declared F32, read in place
                 l.IdxQNormW = Floats(B("indexer.q_norm.weight")); l.IdxQNormB = Floats(B("indexer.q_norm.bias"));
                 l.IdxKNormW = Floats(B("indexer.k_norm.weight")); l.IdxKNormB = Floats(B("indexer.k_norm.bias"));
             }
@@ -420,8 +431,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
                 l.ExpBias = Floats(B("exp_probs_b.bias"));
                 l.LatentDown = Q8(B("ffn_latent_down.weight")); l.LatentUp = Q8(B("ffn_latent_up.weight")); l.RoutedNorm = Floats(B("ffn_routed_norm.weight"));
                 l.SharedUp = Q8(B("ffn_up_shexp.weight")); l.SharedDown = Q8(B("ffn_down_shexp.weight"));
-                l.UpExps = Weight(B("ffn_up_exps.weight"), QuantizationType.MXFP4, QuantizationType.Q8_0);
-                l.DownExps = Weight(B("ffn_down_exps.weight"), QuantizationType.MXFP4, QuantizationType.Q8_0);
+                l.UpExps = Weight(B("ffn_up_exps.weight"), ExpertTypes);
+                l.DownExps = Weight(B("ffn_down_exps.weight"), ExpertTypes);
                 RequireBankAddressable(B("ffn_up_exps.weight"), l.UpExps, n.ExpertCount);
                 RequireBankAddressable(B("ffn_down_exps.weight"), l.DownExps, n.ExpertCount);
             }
@@ -571,9 +582,14 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         {
             QuantizationType.Q8_0 => "nemochonk_gemv_q8_0",
             QuantizationType.F32 => "nemochonk_gemv_f32w",
+            QuantizationType.BF16 => "nemochonk_gemv_bf16w",
+            QuantizationType.Q6_K or QuantizationType.Q5_K or QuantizationType.Q4_K or QuantizationType.IQ4_XS => "nemochonk_gemv_" + WtName(w.Qt),   // #2525, read in place
             _ => throw new NotSupportedException($"nemochonk Vulkan gemv has no kernel for {w.Qt}."),
         };
-        var k = q8 ? Kernel(stem, 5, 4, (uint)nc, (uint)epi, f32Out ? 1u : 0u, (uint)rows) : Kernel(stem, 5, 4, (uint)nc, (uint)epi, f32Out ? 1u : 0u);
+        if (w.In % InputMultiple(w.Qt) != 0) throw new InvalidOperationException($"nemochonk gemv: {w.Qt} needs K to be a multiple of {InputMultiple(w.Qt)} (K {w.In}).");
+        var k = q8 ? Kernel(stem, 5, 4, (uint)nc, (uint)epi, f32Out ? 1u : 0u, (uint)rows)
+            : IsKq(w.Qt) ? Kernel(stem, 5, 4, (uint)nc, (uint)epi, f32Out ? 1u : 0u, 0, 0, 0, 0, WeightMutant(w))
+            : Kernel(stem, 5, 4, (uint)nc, (uint)epi, f32Out ? 1u : 0u);
         uint M = (uint)w.Out;
         uint groups = (M + (uint)rows - 1) / (uint)rows;
         uint gx = Math.Min(groups, 32768u), gy = (groups + 32767u) / 32768u, gz = (uint)((T + nc - 1) / nc);
@@ -784,6 +800,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         EnsureKvCapacity(_length + T);
         GroupedChunksLastForward = 0;
         DenseGemmCallsLastForward = 0;
+        DenseGemmCallsByTypeLastForward.Clear();
         DenseGemmOutAlignFallbacksLastForward = 0;
 
         int rows = lastOnly ? 1 : T;
@@ -838,7 +855,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
 
         if (!RecordEmbeddingWithLora(ids))
         {
-            var emb = Kernel("nemochonk_embed", 3, 2);
+            var emb = Kernel(_embed.Qt == QuantizationType.Q8_0 ? "nemochonk_embed" : "nemochonk_embed_" + WtName(_embed.Qt), 3, 2);
             Run(emb, 1u << 2, [(uint)_hidden, (uint)Tc], (uint)Tc, 1, 1, _embed.Buf, _ids, _st);
         }
         TraceBuf("embd", _st, Tc, _hidden); Sp("embed");
@@ -1138,12 +1155,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     private void RecordMoe(Layer l, int T, bool routed = false)
     {
         if (!routed) RecordRouteAndLatentDown(l, T);
-        uint mx = l.UpExps!.Qt == QuantizationType.MXFP4
-            ? Mutant switch { NemoChonkVkMutant.Mxfp4NibbleSwap => 1u, NemoChonkVkMutant.Mxfp4ScaleOffByOne => 2u, NemoChonkVkMutant.Mxfp4DecDropLastBlock => 3u,
-                NemoChonkVkMutant.Mxfp4DecIgnoreSlotWeight => 4u, NemoChonkVkMutant.Mxfp4DecNoFunnel => 5u, _ => 0u }
-            : Mutant == NemoChonkVkMutant.Q8ExpertQuadSwap ? 1u : 0u;   // spec constant 7: MX_MUT in the MXFP4 kernels, Q8_MUT in the Q8_0 ones
-        uint[] spec = [0, 0, 0, 0, 0, 0, 0, mx];
-        string wt = l.UpExps!.Qt == QuantizationType.MXFP4 ? "mxfp4" : "q8_0";
+        uint[] spec = [0, 0, 0, 0, 0, 0, 0, WeightMutant(l.UpExps!)];   // spec constant 7: MX_MUT in the MXFP4 kernels, Q8_MUT in the Q8_0 ones, KQ_MUT in the #2525 ones
+        string wt = WtName(l.UpExps!.Qt);
         int ffe = l.SharedUp!.Out;
         if (GroupedEligible(l, T, ffe))
             RecordGroupedExperts(l, T, ffe);
@@ -1183,13 +1196,13 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             }
             else
             {
-            var up = Kernel("nemochonk_moe_up_" + wt, 4, 4, spec);
+            var up = ExpertKernel("nemochonk_moe_up_", l.UpExps!, 4, 4);
             Run(up, 1u << 2, [(uint)ffe, (uint)_lat, (uint)_K, Mutant == NemoChonkVkMutant.NoReluClamp ? 1u : 0u], (uint)ffe, (uint)(T * _K), 1,
-                l.UpExps!.Buf, _x0, _eh, _esel);
+                WithGrid(l.UpExps!, l.UpExps!.Buf, _x0, _eh, _esel));
             }
         }
         Sp("moe_exp_up");
-        string dwt = l.DownExps!.Qt == QuantizationType.MXFP4 ? "mxfp4" : "q8_0";
+        string dwt = WtName(l.DownExps!.Qt);
         if (!RecordExpertDownWithLora(l, dwt, spec, ffe, T))
         {
             if (mxDec)
@@ -1204,8 +1217,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             }
             else
             {
-            var down = Kernel("nemochonk_moe_down_" + dwt, 5, 3, spec);
-            Run(down, 1u << 2, [(uint)_lat, (uint)ffe, (uint)_K], (uint)_lat, (uint)T, 1, l.DownExps.Buf, _eh, _rlat, _esel, _eselW);
+            var down = ExpertKernel("nemochonk_moe_down_", l.DownExps, 5, 3);
+            Run(down, 1u << 2, [(uint)_lat, (uint)ffe, (uint)_K], (uint)_lat, (uint)T, 1, WithGrid(l.DownExps, l.DownExps.Buf, _eh, _rlat, _esel, _eselW));
             }
         }
         Sp("moe_exp_down");
@@ -1246,7 +1259,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         _logits?.Dispose();
         DisposeLora();
         DisposeGrouped();
-        _dGemm?.Dispose();
+        DisposeCodebooks();
+        foreach (var g in _dGemm.Values) g?.Dispose();
         foreach (var b in _owned) b.Dispose();
         _owned.Clear();
         var mats = new List<Mat?> { _embed, _output };

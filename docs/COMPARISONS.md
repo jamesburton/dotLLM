@@ -536,6 +536,11 @@ box was disturbed by other sessions that day: UMA bench swings ~40 % between ses
   36k prompt ~27 tok/s. Our 6k figures above are 481-486 prefill and 26.6 decode (Windows, AMD driver, llama.cpp `bbc3aab` 502 / 24.5 on the same box). The 36k prompt and the 4-way
   parallel case are unmeasured here.
 
+**Smaller unsloth files (`UD-Q3_K_XL`, `UD-IQ3_XXS`, `UD-Q2_K_XL`, `UD-IQ2_XXS`) and `UD-Q8_K_XL`: no numbers.** Since #2525 (second PR) the Vulkan host has an in-place
+kernel for every tensor type of those files and its pre-scan accepts them, but none of the files was downloaded (the smallest is 26.8 GB; the disk budget that day allowed 20 GB),
+so there is no pp512 / tg128 and no KL against llama.cpp for them. Needs re-measure once a file is on disk. Expect prefill below the UD-Q4_K_XL figure: the IQ / Q2_K / Q3_K
+routed-expert banks run per-row expert GEMVs at prefill (no grouped kernel yet), which on MXFP4 measured 124-143 tok/s against 316-373 grouped.
+
 #### 2.12.6 Split router with F32 logits: bit-identical, default on (#2517 round 4)
 
 Source: issue #2517, 2026-12-31 (evening), after James's sign-off on #2517 to store the router logits as F32 between the two dispatches. Same model and GPU as 2.12.3;

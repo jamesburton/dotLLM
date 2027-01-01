@@ -58,6 +58,7 @@ void xLoad8(uint col, uint k0, out vec4 a, out vec4 b) {
 #endif
 #define X_LOAD8 1
 
+#define KQ_GRID_BINDING 5   // nemochonk codebook table (WT_NC_KQ codebook types only, #2525)
 #include "olala_wdot.glsl"
 
 void main() {

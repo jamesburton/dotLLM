@@ -11,6 +11,14 @@ public enum EncoderWeightFormat
     Q8_0,
     /// <summary>IEEE binary32, narrowed to F16 in the LDS tile load.</summary>
     F32,
+    /// <summary>Q4_K super-blocks (144 bytes per 256 elements), decoded in the LDS tile load (#2525).</summary>
+    Q4_K,
+    /// <summary>Q5_K super-blocks (176 bytes per 256 elements), decoded in the LDS tile load (#2525).</summary>
+    Q5_K,
+    /// <summary>Q6_K super-blocks (210 bytes per 256 elements), decoded in the LDS tile load (#2525).</summary>
+    Q6_K,
+    /// <summary>bfloat16, 2 bytes per element, widened exactly and narrowed to the F16 operand in the LDS tile load (#2525).</summary>
+    BF16,
 }
 
 /// <summary>
@@ -47,6 +55,10 @@ public sealed class MatMulEncoderGemmKernel : IDisposable
     {
         EncoderWeightFormat.Q8_0 => "matmul_q8_0_gemm_coopmat_128x128x4_hh.spv",
         EncoderWeightFormat.F32 => "matmul_f32w_gemm_coopmat_128x128x4_hh.spv",
+        EncoderWeightFormat.Q4_K => "matmul_q4_k_gemm_coopmat_128x128x4_hh.spv",
+        EncoderWeightFormat.Q5_K => "matmul_q5_k_gemm_coopmat_128x128x4_hh.spv",
+        EncoderWeightFormat.Q6_K => "matmul_q6_k_gemm_coopmat_128x128x4_hh.spv",
+        EncoderWeightFormat.BF16 => "matmul_bf16w_gemm_coopmat_128x128x4_hh.spv",
         _ => "matmul_f16_gemm_coopmat_128x128x4_hh.spv",
     };
 
@@ -76,12 +88,20 @@ public sealed class MatMulEncoderGemmKernel : IDisposable
     {
         EncoderWeightFormat.Q8_0 => (long)m * (k / 32) * 34,
         EncoderWeightFormat.F32 => (long)m * k * 4,
+        EncoderWeightFormat.Q4_K => (long)m * (k / 256) * 144,
+        EncoderWeightFormat.Q5_K => (long)m * (k / 256) * 176,
+        EncoderWeightFormat.Q6_K => (long)m * (k / 256) * 210,
         _ => (long)m * k * 2,
     };
 
-    /// <summary>Whether a K of this value is legal for <paramref name="format"/> (Q8_0 rows must be 4-byte aligned: an even block count).</summary>
+    private static bool IsKQuant(EncoderWeightFormat f) => f is EncoderWeightFormat.Q4_K or EncoderWeightFormat.Q5_K or EncoderWeightFormat.Q6_K;
+
+    /// <summary>
+    /// Whether a K of this value is legal for <paramref name="format"/> (Q8_0 rows must be 4-byte aligned: an even block count; the K-quants store
+    /// whole 256-element super-blocks and are read at byte offsets, so any block count is legal).
+    /// </summary>
     public static bool SupportsK(EncoderWeightFormat format, int k)
-        => k % 32 == 0 && (format != EncoderWeightFormat.Q8_0 || (k / 32) % 2 == 0);
+        => IsKQuant(format) ? k % 256 == 0 : k % 32 == 0 && (format != EncoderWeightFormat.Q8_0 || (k / 32) % 2 == 0);
 
     /// <summary>Drops every cached descriptor set.</summary>
     internal void InvalidateDescriptorCache() => _cache.Reset();
@@ -95,10 +115,16 @@ public sealed class MatMulEncoderGemmKernel : IDisposable
         if (inputB.Size < (long)n * k * 2) throw new ArgumentException("Input buffer too small.", nameof(inputB));
         if (outputC.Size < (long)n * m * 2) throw new ArgumentException("Output buffer too small.", nameof(outputC));
 
-        uint blocksPerRow = Format switch { EncoderWeightFormat.Q8_0 => (uint)(k / 32), EncoderWeightFormat.F32 => (uint)k, _ => (uint)(k / 2) };
+        uint blocksPerRow = Format switch
+        {
+            EncoderWeightFormat.Q8_0 => (uint)(k / 32),
+            EncoderWeightFormat.F32 => (uint)k,
+            EncoderWeightFormat.Q4_K or EncoderWeightFormat.Q5_K or EncoderWeightFormat.Q6_K => (uint)(k / 256),
+            _ => (uint)(k / 2),
+        };
         uint rowUints = Format switch
         {
-            EncoderWeightFormat.Q8_0 => (uint)((WeightBytes(Format, 1, k) + 3) / 4),
+            EncoderWeightFormat.Q8_0 or EncoderWeightFormat.Q4_K or EncoderWeightFormat.Q5_K or EncoderWeightFormat.Q6_K => (uint)((WeightBytes(Format, 1, k) + 3) / 4),
             EncoderWeightFormat.F32 => (uint)k,
             _ => (uint)(k / 2),
         };
