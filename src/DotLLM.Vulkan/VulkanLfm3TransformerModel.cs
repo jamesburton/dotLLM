@@ -333,8 +333,6 @@ public sealed unsafe partial class VulkanLfm3TransformerModel : IModel
             if ((uint)positions[i] >= (uint)Config.MaxSequenceLength)
                 throw new ArgumentOutOfRangeException(nameof(positions), $"Position {positions[i]} at index {i} exceeds max sequence length {Config.MaxSequenceLength}.");
 
-        // #1786: an uncached forward on the model-owned conv state that starts at position 0 is a new sequence: drop the
-        // previous prompt's short-conv history first (mirrors the CPU host). A caller-threaded state is never touched.
         // Whole-adapter admission before any state is touched (#2204).
         if (adapter is not null) RequireAdapterAcceptable(adapter);
         // #2140: a zero-scale adapter is exactly a no-adapter request (validated above, so one this model cannot run is still refused): nothing is uploaded or dispatched,
@@ -342,6 +340,8 @@ public sealed unsafe partial class VulkanLfm3TransformerModel : IModel
         if (adapter is not null && LoraScale.IsZero(adapter)) adapter = null;
         // The upload (and its device-memory admission) runs BEFORE the conv state is reset or bound: a refused upload leaves the state, its history and its owner as they were.
         var prepared = adapter is null ? null : _host.PrepareLoraAdapter(adapter, T, LoraSiteContract);
+        // #1786: a forward on the model-owned conv state that starts at position 0 is a new sequence (with or without a KV cache, #2531): drop the
+        // previous prompt's short-conv history first (mirrors the CPU host). A caller-threaded state is never touched.
         if (state is null && positions[0] == 0)
             ResetSequenceState();
         var activeState = state ?? _defaultState;

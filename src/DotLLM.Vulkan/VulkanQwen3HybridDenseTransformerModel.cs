@@ -594,11 +594,6 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         int seqLen = tokenIds.Length;
         if (seqLen == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
 
-        // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): drop the previous prompt's model-owned
-        // GDN + conv state and any pending verify rows (ResetSequenceState) before recording. Mirrors the CPU host.
-        if (gdnState is null && positions[0] == 0)
-            ResetSequenceState();
-
         int hiddenSize = Config.HiddenSize;
         int intermediateSize = Config.IntermediateSize;
         int vocabSize = Config.VocabSize;
@@ -613,6 +608,12 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
                 throw new ArgumentOutOfRangeException(nameof(positions),
                     $"Position {positions[i]} at index {i} exceeds max sequence length {maxSeq}.");
         }
+
+        // Argument checks come first (#2539 review): a refused forward leaves the model-owned state as it was.
+        // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): drop the previous prompt's model-owned
+        // GDN + conv state and any pending verify rows (ResetSequenceState) before recording. Mirrors the CPU host.
+        if (gdnState is null && positions[0] == 0)
+            ResetSequenceState();
 
         // Rows the LM head will cover — see MaxAllRowLogitsSeqLen. Resolved HERE, before any
         // recording, because EnsureMultiRowLogits may reallocate and therefore invalidate every

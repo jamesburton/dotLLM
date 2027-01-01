@@ -788,15 +788,6 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         int seqLen = tokenIds.Length;
         if (seqLen == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
 
-        // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): drop the previous prompt's model-owned
-        // GDN + conv state before recording. Mirrors the CPU host; a caller-threaded state is never touched.
-        if (gdnState is null && positions[0] == 0)
-            ResetSequenceState();
-
-        // Any other forward moves the model-owned GDN state on, so earlier row snapshots no longer describe it (#1188).
-        if (ReferenceEquals(gdnCache, _gdnCache) && _rowSnaps is not { Rows: > 0 })
-            _rowSnapValid = 0;
-
         int hiddenSize = Config.HiddenSize;
         int vocabSize = Config.VocabSize;
         int numHeads = Config.NumAttentionHeads;
@@ -810,6 +801,16 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                 throw new ArgumentOutOfRangeException(nameof(positions),
                     $"Position {positions[i]} at index {i} exceeds max sequence length {maxSeq}.");
         }
+
+        // Argument checks come first (#2539 review): a refused forward leaves the model-owned state as it was.
+        // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): drop the previous prompt's model-owned
+        // GDN + conv state before recording. Mirrors the CPU host; a caller-threaded state is never touched.
+        if (gdnState is null && positions[0] == 0)
+            ResetSequenceState();
+
+        // Any other forward moves the model-owned GDN state on, so earlier row snapshots no longer describe it (#1188).
+        if (ReferenceEquals(gdnCache, _gdnCache) && _rowSnaps is not { Rows: > 0 })
+            _rowSnapValid = 0;
 
         bool resized = _state.EnsureCapacity(seqLen);
         // An eager KV growth between forwards (a session's TryGrowTo, issue #1919) frees and re-creates the K/V buffers: drop the

@@ -2238,14 +2238,36 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         => ForwardCoreTapped(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState)
            ?? throw new DotLLM.Core.Diagnostics.ForwardAbortedException(_tapAbort);
 
+    /// <summary>Every refusal a forward can make from its arguments alone; runs before any model-owned state is touched (#2539).</summary>
+    private void ValidateForwardArguments(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_isHeadOnly)
+            throw new InvalidOperationException(
+                $"This instance was built via {nameof(LoadHeadFromGguf)} (issue #291 partial-offload " +
+                $"GPU head) and has no lm_head/output-norm loaded. Use {nameof(ForwardHead)} instead.");
+
+        if (tokenIds.Length == 0 || tokenIds.Length != positions.Length)
+            throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
+        int maxSeq = Config.MaxSequenceLength;
+        for (int i = 0; i < positions.Length; i++)
+        {
+            if ((uint)positions[i] >= (uint)maxSeq)
+                throw new ArgumentOutOfRangeException(nameof(positions),
+                    $"Position {positions[i]} at index {i} exceeds max sequence length {maxSeq}.");
+        }
+    }
+
     private ITensor? ForwardCoreInner(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly,
                            IMtpState? mtpState)
     {
         DrainReleasedLoraOnBasePath();   // #2143: a released adapter's staged copy goes under base-only traffic too
+        // Argument checks come first (#2539 review): a refused forward leaves the model-owned state as it was. ForwardTile repeats them per tile.
+        ValidateForwardArguments(tokenIds, positions);
         // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): drop the previous prompt's model-owned
         // GDN + conv state and its row snapshots first (mirrors the CPU host).
-        if (positions.Length > 0 && positions[0] == 0)
+        if (positions[0] == 0)
             ResetSequenceState();
 
         // DFlash (#1175): the state rides on a field for the call, every tile captures and injects its own taps.
@@ -2316,15 +2338,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
                            int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly,
                            CudaMtpState? mtpCapture, bool produceLogits)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_isHeadOnly)
-            throw new InvalidOperationException(
-                $"This instance was built via {nameof(LoadHeadFromGguf)} (issue #291 partial-offload " +
-                $"GPU head) and has no lm_head/output-norm loaded. Use {nameof(ForwardHead)} instead.");
-
+        ValidateForwardArguments(tokenIds, positions);
         int seqLen = tokenIds.Length;
-        if (seqLen == 0 || seqLen != positions.Length)
-            throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
 
         _profileActiveForThisCall = seqLen == 1;
         _mtpEmbedPrefetchRows = 0;   // #492: no claim survives a call boundary
@@ -2336,13 +2351,6 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         int headDim = Config.HeadDim;
         float eps = Config.NormEpsilon;
         int maxSeq = Config.MaxSequenceLength;
-
-        for (int i = 0; i < positions.Length; i++)
-        {
-            if ((uint)positions[i] >= (uint)maxSeq)
-                throw new ArgumentOutOfRangeException(nameof(positions),
-                    $"Position {positions[i]} at index {i} exceeds max sequence length {maxSeq}.");
-        }
 
         AdvanceKvHandleAndSyncLengths(kvCache, positions);
         // #1194: the last read-only verify left the model-owned GDN state untouched; its accepted rows (all, unless a rollback said

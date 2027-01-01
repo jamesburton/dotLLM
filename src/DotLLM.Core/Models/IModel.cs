@@ -368,10 +368,22 @@ public interface IModel : IDisposable
     /// </list>
     /// Consequently no caller may forward at position 0 and expect model-owned recurrent state to survive:
     /// a checkpoint taken before position 0 is the zero state, and restoring one and replaying from 0 (the
-    /// MTP decoder's rejected-round replay at slot 0) is unaffected by the reset. Engine callers
-    /// (<c>TextGenerator</c>, <c>GenerationSession</c>, the scheduler) still call this method explicitly at
-    /// a sequence start, before the restore-or-prefill decision; the automatic reset is the backstop for
-    /// direct <c>Forward</c> callers (tests, probes, benchmarks), which is where #2531 bit.</para>
+    /// MTP decoder's rejected-round replay at slot 0) is unaffected by the reset.</para>
+    /// <para><b>Who resets explicitly, and who relies on the automatic reset.</b> <c>TextGenerator</c> and
+    /// <c>GenerationSession</c> call this method at a sequence start, before the restore-or-prefill decision;
+    /// for them the automatic reset is a backstop, as it is for direct <c>Forward</c> callers (tests, probes,
+    /// benchmarks), which is where #2531 bit. <c>ContinuousBatchScheduler</c> never calls this method: on a
+    /// host with <see cref="SupportsThreadedSequenceState"/> it gives each sequence its own container and
+    /// resets that (<see cref="IRecurrentSequenceState.Reset"/>); on a recurrent host without threaded state
+    /// (served one sequence at a time) the position-0 automatic reset is the <b>only</b> thing that separates
+    /// one scheduler sequence from the next, so it is load-bearing there, not a backstop. Before #2531 such
+    /// hosts reset only on an uncached forward, and a scheduler sequence (always cached) inherited the
+    /// previous sequence's recurrent state.</para>
+    /// <para><b>Ordering.</b> A host validates the forward's arguments before the automatic reset, so a forward
+    /// refused for its arguments leaves the model-owned state as it was. Refusals that depend on device
+    /// resources (scratch or KV growth, logits-buffer admission) may come after the reset on some hosts: a
+    /// position-0 forward refused that way may leave the model-owned state zeroed, which is the state the
+    /// retry at position 0 starts from anyway.</para>
     /// <para><b>Why the default throws for recurrent models.</b> A silent no-op default would let a
     /// future recurrent architecture inherit exactly the bug this method fixes, and the failure mode
     /// is a plausible-looking wrong number rather than an exception. So the default is a no-op only
