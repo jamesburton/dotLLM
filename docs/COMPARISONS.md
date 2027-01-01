@@ -745,9 +745,99 @@ for llama.cpp is 615 tok/s at 6k.
   runs ended at 87-92 C with a spread of 0.9-1.2 tok/s, and its 36K run was throttled too (14.64 +/- 2.49). The bench process used 0.03-0.28 of a core while
   running, so it is not host spinning. A dotLLM run is longer before its timed reps (a 30-100 s depth fill, then a warm-up rep); whether that alone explains the
   earlier onset, or dotLLM draws more GPU power per token, was not separated. Until it is, a printed tg128 at 16K and beyond on this box measures the throttle as
-  much as the kernels.
+  much as the kernels. 2.12.8 refutes the fence spin as the cause (block-always, spin-always and the default all throttle after 58-108 s from a hot start and none does in 130 s from a cool start), so the start temperature is the variable.
 - Prefill chunks (more than 8 rows) keep the one-workgroup indexer and the one-wave MQA; the long-prompt prefill rate falls with depth (above) and was not worked on in
   this round.
+
+#### 2.12.8 Thermal throttle A/B (fence spin) and a quiet-session comparison (#2517 round 6)
+
+Source: issue #2517, 2027-01-01, after the review of PR #2540. Same model, GPU and llama.cpp build as 2.12.1 (`bbc3aab (179)`); dotLLM `origin/dev` `059facba0`
+(Release CLI, PR #2540 merged), the dotLLM rows say `issue2517-059facba` in the CSV. ResourceLock `gpu` held for every run. The box was shared with an idle WSL VM (`vmmem`, 12 GB), Docker and two desktop processes; a top-CPU census before and after
+each block showed the same processes and no foreign GPU work, but per-run CPU contention was not measured.
+
+**A. Does the decode-step fence spin cause the throttle? No.** Hypothesis (from the PR #2540 review, 3.1): `SubmitContext.WaitForFenceAdaptive` spins a full core on
+`vkGetFenceStatus` whenever the wait EMA is under 40 ms, the unthrottled nemochonk step is 31-35 ms, so the host heats the shared package during exactly the unthrottled phase.
+Switch: `DOTLLM_VK_SPIN_WAIT` = `0` (always block) | `full` (always spin) | `auto` (default: spin while EMA < 40 ms). Method: `bench --device vulkan -p 4096 -n 4000 -r 1 --warmup 0`
+(4,096-token tiled prompt, then 4,000 greedy steps, so ctx 8,096 of the 8,192 capacity), one process per run, `DOTLLM_BENCH_STEP_LOG` for per-step ms, a 2-3 s sampler for the
+bench process's CPU time, the ACPI zone (`\Thermal Zone Information` performance counter, no install needed; CPU package power is not readable without a tool and was not
+taken) and `% Processor Performance`. Arms rotated per round (0 / full / auto, full / auto / 0, auto / 0 / full), 60-150 s idle before each run, and model loads of
+25-390 s (the 55 GB file is re-read when it has left the page cache) between runs. Onset = the first 20-step window whose median is 1.5x the first 200 steps' median.
+
+| arm | round | zone C before launch / at decode start | median step ms, first 60 s | median step ms after 120 s | onset of the slow state | max zone C | bench CPU cores, first 60 s | tok/s over the run |
+|---|---|---|---|---|---|---|---|---|
+| 0 | 1 | 58 / 72 | 33.0 | n/a (ended at 133 s) | none in 133 s | 88 | 0.08 | 30.1 |
+| full | 1 | 67 / 84 | 32.6 | 89.7 | 108 s | 98 | 0.99 | 21.5 |
+| auto | 1 | 71 / 84 | 32.7 | 91.3 | 84 s | 98 | 0.88 | 17.4 |
+| full | 2 | 71 / 85 | 32.6 | 91.1 | 80 s | 98 | 1.01 | 16.8 |
+| auto | 2 | 69 / 82 | 32.8 | 90.8 | 103 s | 98 | 1.01 | 20.1 |
+| 0 | 2 | 71 / 84 | 33.1 | 93.0 | 87 s | 98 | 0.07 | 17.7 |
+| auto | 3 | 71 / 85 | 33.2 | 94.7 | 58 s | 99 | 0.82 | 14.8 |
+| 0 | 3 | 59 / 74 | 32.4 | n/a (ended at 131 s) | none in 131 s | 91 | 0.07 | 30.6 |
+| full | 3 | 59 / 73 | 32.1 | n/a (ended at 129 s) | none in 129 s | 90 | 1.01 | 31.0 |
+| auto | 4 | 59 / 73 | 32.4 | n/a (ended at 130 s) | none in 130 s | 90 | 0.99 | 30.8 |
+
+- **The arm does not decide it; the soak does.** Every run that started from a hot box (zone 67-71 C before launch, 82-85 C when decode began) went into the 2.4-2.9x state
+  (steps 89.7-94.7 ms against 32.1-33.2) after **58-108 s** of decode, in all three arms: block-always (`0`) at 87 s, always-spin (`full`) at 80 and 108 s, `auto` at 58, 84 and 103 s.
+  Every run that started from a cool box (zone 58-59 C before launch, 72-74 C at decode start) ran its 129-133 s of decode **unthrottled in all three arms**, including
+  `full`, which spins one whole core (1.01 cores) for the entire run, and `auto`, which spins (0.99 cores) until the EMA crosses 40 ms (it did not).
+- The unthrottled step is the same in every arm within the noise: first-60-s medians 32.1-33.2 ms (`0` 32.4-33.1, `full` 32.1-32.6, `auto` 32.4-33.2). Block-always costs 0-2 %
+  of the step (33.0 / 33.1 / 32.4 against `full` 32.1-32.6), inside the run-to-run spread, and the earlier 1.3 ms wake-up measurement (4 % of a 33 ms step) is the upper bound.
+- Spinning is therefore **not** what heats the package: one core at full clock for 130 s from a cool start did not bring the onset forward into that window. What is measured
+  is that a second run started within minutes of a throttled one (the box has not returned to 58 C) throttles within 1-2 minutes whichever wait policy it uses. The cool runs stop at
+  129-133 s, so this does not show whether spinning moves a cool-start onset later than about 130 s: the 4,000-step budget was too short for that, and the box idle floor is 59-71 C
+  depending on what else has run.
+- **Verdict: refuted as the cause; no code change, no PR for it.** `auto` stays the default (the comment at `WaitForFenceAdaptive` records Tev1-4B decode 48.7 -> 55.1 tok/s and Qwen3.6-35B-A3B 39.7 -> about 44 from spinning; not re-measured here). The
+  number to take from this round is the start temperature: quote a figure for this model at depth as "from a cool box" or "from a hot box", and expect the hot state after about 1-2
+  minutes of continuous GPU work.
+
+**B. Quiet-session comparison with llama.cpp Vulkan.** dotLLM `bench --device vulkan` against `llama-bench -ngl 99` (`bbc3aab (179)`, `C:\Development\llama.cpp-nemochonk\build-vk`,
+no `-fa` flag, the build's default). One round per row unless noted, dotLLM first, each run started from a zone temperature of 59-66 C (waited for, up to 400 s; the after-run
+temperature is recorded in the census files). dotLLM pp512 used `--random-ids` (llama-bench's stream); pp6144 and 36K prefill are the tiled seed (no random-id option with a depth,
+and not like for like on a MoE: see the prompt-source note at the top of this page); decode at depth is the depth prefix then 128 greedy steps. "Throttled?" = any step in the
+timed decode above 1.5x the first steps (dotLLM: step log; llama.cpp: a +/- 0.00 spread from `-r 1` says nothing, so read the zone temperature instead).
+
+| figure | dotLLM | llama.cpp Vulkan | dotLLM / llama.cpp | external (RADV, Ubuntu, similar hardware) |
+|---|---|---|---|---|
+| pp512 (random ids, `-r 2`) | 607.2 | 660.75 +/- 9.22 | 0.92 | - |
+| tg128, depth 0 | 33.54 (median of 2) | 31.31 +/- 0.22 | **1.07** | 26-30 (single chat) |
+| pp6144 (tiled seed, dotLLM timed rep 560.7, its warm-up rep 602.1) | 560.7-602.1 | 636.46 +/- 2.12 | 0.88-0.95 | about 615 |
+| tg128 after a 6,144-token depth | 31.03 | 28.32 | **1.10** | - |
+| tg128 at 16,384 depth | 27.63 | 28.83 | 0.96 | - |
+| pp36000 (tiled seed, one rep) | 429.95 | 452.31 | 0.95 | about 575 |
+| tg128 after 36,000 tokens | 27.99, unthrottled (the 84 s fill took the zone 63 -> 83 C; the timed decode was 4.6 s) | 23.49, a 624 s process (zone 73 -> 91 C after: its own fill plus a full warm-up fill, so hot) | 1.19, **not like for like** | about 27 |
+
+External column: single chat 26-30 tok/s; 4 concurrent chats about 17 tok/s each (about 65 total); prefill about 615 tok/s at 6k and 575 at 36k; about 27 tok/s decode after a 36k
+prompt. Those come from a third party and were not reproduced here; the local llama.cpp is the like-for-like comparator.
+
+- **Not run: a second interleaved round.** Only one round per row was taken (the plan was two): the box-throttle experiment in A used most of the session, each 55 GB load took up to 6.5 min off a cold page cache, and the 624 s llama.cpp 36K decode used the rest of the lease. The ratios above are single samples; llama.cpp's pp512 has swung 30 % between sessions on this box (2.12), so read 0.92x as 0.8-1.07x.
+- **4-way serving was not run.** The nemochonk llama.cpp fork tree has `llama-bench` and `llama-perplexity` only (no `llama-server` target built) and a build would have taken
+  the CPU and disk the timed blocks needed (C: had about 25 GB free, floor 20), so there is no `-np 4` arm; the dotLLM `serve --no-ui` arm was also cut for time. Both stay open on #2517.
+- Throttling: no dotLLM decode window in this block had a slow-state step (step logs: one to two isolated steps above 1.5x, max 277 ms once); llama.cpp has no per-step log, so its throttle state is read from the zone only. Zone temperatures before / after each block, from the census: dotLLM pp512/tg128 61 -> 70 C; llama.cpp pp512/pp6144/tg128 61 -> 76 C; dotLLM
+  depth 6K/16K 60 -> 85 C; dotLLM pp6144 66 -> 78 C; llama.cpp depth 6K/16K 60 -> 77 C.
+#### 2.12.9 Concurrent serving (#2517, #2571)
+
+Source: 2027-01-01, dev `556620d23` (Release), ResourceLock `gpu` held, no other model resident. `dotllm serve <gguf> --no-ui --device vulkan --ctx-size 4096 --keep-alive 7200`
+(model loaded once, all arms against one process), client: one streaming `/v1/chat/completions` per stream, 200 max tokens, temperature 0, distinct short prompts (the
+model emits reasoning_content first; both kinds of delta are counted). Each arm started from an ACPI zone of 60.9-61.9 C (Thermal Zone Information counter, waited to
+<= 62 C before every arm); zone at the end of an arm 67.9 C (1 stream) to 79.9 C (8 streams). No arm throttled: per-stream decode stayed 33.7-34.4 tok/s in all of them.
+The external reference (stock llama.cpp Vulkan, 1 stream 26-30 tok/s, 4 streams about 17 tok/s each, about 65 total) was measured by someone else on a different OS and
+driver: it is a target, not a same-box comparison.
+
+| concurrent | total tok/s, round 1 / 2 | per-stream end-to-end tok/s (round 1) | first token of the 1st / last stream |
+|---|---|---|---|
+| 1 | 32.1-32.9 / 33.1 | 32.9-33.1 | 0.25 s |
+| 2 | 32.9 / 32.95 | 33.0, 16.5 | 0.25 s / 6.3 s |
+| 4 | 32.8 / 32.8 | 33.0, 16.5, 11.0, 8.2 | 0.25 s / 18.5 s |
+| 8 | 32.6 / 32.7 | 32.9, 16.4, 10.9, 8.2, 6.5, 5.5, 4.7, 4.1 | 0.26 s / 43.1 s |
+
+- **Requests are serialised.** `ServerState._requestGate` (`SemaphoreSlim(1,1)`) is held for a whole generation; `/health` says `"slots":1`, the banner "Single-request mode"; the
+  log has `req#N acquired the server lock after 6.0s / 12.1s / 18.3s`. Total throughput is the single-stream 33 tok/s at every concurrency: 0.5x the 65 tok/s reference at 4 streams.
+- **The scheduler is not involved**: `VulkanNemoChonkTransformerModel` declares `RequiresPerSequenceState` but not `SupportsThreadedSequenceState` and has no `ForwardBatch`, so
+  `ServerStartup` never builds the Vulkan scheduler for it (and `ContinuousBatchScheduler.EffectiveMaxActive` would clamp it to 1 sequence anyway).
+- Outputs at concurrency 4 and 8 are byte-identical to the same prompts run alone. That is the expected result of serialisation and says nothing about batched-row parity.
+- Per extra stream at ctx 4096: 40 MiB K/V/indexer cache (1280 B per token per attention layer, 8 layers, F16) + 30 MiB F32 recurrent state = about 70 MiB.
+- Fix and estimate (about 3-5 days; expected total about 1.3-1.7x one stream at 4 streams, an estimate): #2571.
+- Not measured: a long-prompt mix, streams with different lengths, tray/UI clients.
 
 ### 2.14 Neutrino-2 (Inkling-2-Mini) on Vulkan vs the NVFP4 GGUF, Strix Halo
 
@@ -1337,3 +1427,5 @@ Gaps and stale rows, each of which a reader could mistake for a current figure:
     has the batch >= 32 offload (read only in `79513e8`); add a CPU-only Glimmer A/B (`-dev none` vs `--device cpu`) before attributing
     any prefill gap to the CPU tail; and a llama.cpp CUDA arm once a build that reads the file's pre-tokenizer exists.
 19. **Neutrino-2 CPU kernel bench, same-tier control arm** (4.6, #2546): `Neutrino2KernelBench` shows 0.36 against 0.115-0.149 ns/w for identical nf4 Mac code under two tier labels. Add an ABBA same-tier-twice arm and report its spread before quoting a per-tier nf4 speed-up.
+20. **Mistral 5 Nano Vulkan vs llama.cpp, second interleaved round, and 4-way concurrent serving** (2.12.8): one round only (pp512 0.92x, tg128 1.07x, tg after 6K 1.10x, 16K 0.96x, pp36000 0.95x); the llama.cpp 36K decode ran hot (23.49 tok/s), so the 1.19x there is not like for like; `llama-server -np 4` and `dotllm serve --no-ui` with four streams were not run.
+21. **Mistral 5 Nano concurrent serving** (2.12.9, #2571): serialised today (33 tok/s total at 1-8 streams). Re-measure against llama.cpp Vulkan `llama-server --parallel 4` on this box (the 26-30 and 17 x 4 figures come from other hardware and OS), and again after a batched forward lands.
