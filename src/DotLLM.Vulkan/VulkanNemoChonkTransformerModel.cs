@@ -790,6 +790,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         EnsureKvCapacity(_length + T);
         GroupedChunksLastForward = 0;
         DenseGemmCallsLastForward = 0;
+        DenseGemmCallsByTypeLastForward.Clear();
         DenseGemmOutAlignFallbacksLastForward = 0;
 
         int rows = lastOnly ? 1 : T;
@@ -1186,7 +1187,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         DisposeLora();
         DisposeGrouped();
         DisposeCodebooks();
-        _dGemm?.Dispose();
+        foreach (var g in _dGemm.Values) g?.Dispose();
         foreach (var b in _owned) b.Dispose();
         _owned.Clear();
         var mats = new List<Mat?> { _embed, _output };

@@ -394,4 +394,61 @@ public sealed unsafe class NemoChonkVulkanQuantKernelTests
         Assert.True(unw > MutantFloor && swap > MutantFloor, $"{qt}: a wrong form survived (unweighted {unw:E2}, swapped {swap:E2})");
         Assert.True(drop > 100 * F32Gate && drop16 > 10 * F16OutGate, $"{qt}: the dropped-chunk mutant survived ({drop:E2} / {drop16:E2})");
     }
+    public static IEnumerable<object[]> DenseGemmTypes() => new[] { QuantizationType.Q6_K, QuantizationType.Q5_K, QuantizationType.Q4_K, QuantizationType.BF16 }.Select(t => new object[] { t });
+
+    /// <summary>
+    /// The prefill coopmat GEMM on the new dense weight formats (<see cref="MatMulEncoderGemmKernel"/>, F16 activations in and out, blocks decoded in the tile load):
+    /// every output against the CPU-decoded F32 reference on a shape with partial tiles on both axes (152 rows, 137 tokens), within the F16-operand bound
+    /// (the decoded weight and the activation are each rounded to F16, and the F32 sum once at the store). Control: the same check against the NEXT weight row's
+    /// reference, and against the reference of the previous token, must miss that bound by a wide margin, so a row / column / block-offset slip cannot pass.
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(DenseGemmTypes))]
+    public void DenseGemm_MatchesDecodedReference(QuantizationType qt)
+    {
+        NemoChonkVulkanTests.SkipUnlessGpu();
+        const int M = 152, K = 512, N = 137;
+        var fmt = qt switch { QuantizationType.Q6_K => EncoderWeightFormat.Q6_K, QuantizationType.Q5_K => EncoderWeightFormat.Q5_K, QuantizationType.Q4_K => EncoderWeightFormat.Q4_K, _ => EncoderWeightFormat.BF16 };
+        using var rig = new Rig();
+        Skip.IfNot(MatMulEncoderGemmKernel.IsSupportedOn(rig.Device, NemoChonkVulkanTests.SpvDir(), fmt), "no wave64 cooperative-matrix device");
+        byte[] bank = RandomBank(qt, M, K, 4100 + (int)qt);
+        Assert.Equal(MatMulEncoderGemmKernel.WeightBytes(fmt, M, K), bank.Length);
+        var w = rig.Bytes(bank);
+        var x = rig.Act(RandomActs(N * K, 77), f16: true, out float[] xr);
+        var y = rig.Floats([], (N * M + 1) / 2 + 4);
+        using (var k = MatMulEncoderGemmKernel.Create(rig.Device, NemoChonkVulkanTests.SpvDir(), fmt))
+        using (var sc = rig.Device.CreateSubmitContext())
+        {
+            sc.Begin();
+            KernelSupport.HostToComputeBarrier(sc.CommandBuffer);
+            k.Record(sc.CommandBuffer, w, x, y, M, K, N);
+            KernelSupport.ComputeToHostBarrier(sc.CommandBuffer);
+            sc.SubmitAndWait();
+        }
+        float[] got = rig.ReadAct(y, N * M, f16: true);
+        var rows = Enumerable.Range(0, M).Select(m => DecodeRow(bank, qt, K, m)).ToArray();
+        double worst = 0;
+        for (int t = 0; t < N; t++)
+            for (int m = 0; m < M; m++)
+            {
+                var (dot, mag) = Dot(rows[m], xr.AsSpan(t * K, K));
+                double bound = 1.5e-3 * mag + Math.Abs(dot) / 1024;
+                worst = Math.Max(worst, Math.Abs(got[t * M + m] - dot) / bound);
+            }
+        // Controls as aggregates: the RMS error against the shifted references, in units of the RMS bound.
+        double sumOk = 0, sumRow = 0, sumTok = 0, sumBound = 0;
+        for (int t = 1; t < N; t++)
+            for (int m = 0; m < M; m++)
+            {
+                var (dot, mag) = Dot(rows[m], xr.AsSpan(t * K, K));
+                double bound = 1.5e-3 * mag + Math.Abs(dot) / 1024, g = got[t * M + m];
+                sumOk += (g - dot) * (g - dot); sumBound += bound * bound;
+                double r = Dot(rows[(m + 1) % M], xr.AsSpan(t * K, K)).Dot, p = Dot(rows[m], xr.AsSpan((t - 1) * K, K)).Dot;
+                sumRow += (g - r) * (g - r); sumTok += (g - p) * (g - p);
+            }
+        double ok = Math.Sqrt(sumOk / sumBound), rowCtl = Math.Sqrt(sumRow / sumBound), tokCtl = Math.Sqrt(sumTok / sumBound);
+        _output.WriteLine($"{qt} GEMM [{M} x {K}] x {N} tokens: worst |err| / bound {worst:F3}, RMS err / RMS bound {ok:F3}; controls: next weight row {rowCtl:F1}, previous token {tokCtl:F1}");
+        Assert.True(worst < 1, $"{qt}: worst error {worst:F3} of the F16-operand bound");
+        Assert.True(rowCtl > 20 && tokCtl > 20, $"{qt}: a shifted reference is not distinguishable (row {rowCtl:F1}, token {tokCtl:F1})");
+    }
 }
