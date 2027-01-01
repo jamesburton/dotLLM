@@ -32,7 +32,7 @@ baseline, `b87ca7225` = the PrismML llama.cpp fork (CUDA; the only llama.cpp tha
 | Dense Qwen3-4B Q4_K_M (tiled GQA prefill, #1553) | Vulkan, Strix Halo | dotLLM pp512 / pp2048 vs llama.cpp -fa 1 -ub 1024 | ~1.2-1.4 / ~1.2-1.4 (derived from ranges, see 2.9) | [2.9](#29-dense-vulkan-prefill-after-pr-1553-tiled-gqa-flash) |
 | Recursive Flint Q4_1 | CUDA, RTX 3060 12 GB, `--n-cpu-moe` | pp512 / tg64 | 1.00-1.05 / 0.9-1.1 (parity) | [3.1](#31-recursive-flint-q4_1-on-an-rtx-3060-12-gb-cuda-moe-offload) |
 | Ternary Bonsai-2 27B PQ2_0 | CUDA, RTX 3060 | pp512 / tg128 / MTP K=3 | 1.01-1.02 / 1.05-1.06 / 1.11-1.15 (vs PrismML fork) | [3.2](#32-ternary-bonsai-2-27b-pq2_0-cuda-rtx-3060) |
-| Muse Glimmer 1.5 30B INT4 Q4_K, split 39 GPU + 13 CPU layers | CUDA split host vs llama.cpp **Vulkan** `-ngl 39`, RTX 3060 12 GB + Core Ultra 7 155H, 2027-01-01 | pp512 / tg64 | 0.22 / 0.69 (one round; CPU-tail bound) | [3.3](#33-muse-glimmer-15-30b-int4-q4_k-on-an-rtx-3060-12-gb-cuda-split-host) |
+| Muse Glimmer 1.5 30B INT4 Q4_K, split 39 GPU + 13 CPU layers | CUDA split host vs llama.cpp **Vulkan** `-ngl 39`, RTX 3060 12 GB + Core Ultra 7 155H, 2027-01-01 | pp512 / tg64 | 0.22 / 0.69 (one round; **not like-for-like**: llama.cpp offloads host-resident matmuls at batch >= 32 and `-ngl 39` is 38 layers + head, see 3.3) | [3.3](#33-muse-glimmer-15-30b-int4-q4_k-on-an-rtx-3060-12-gb-cuda-split-host) |
 | Nemotron 3.5 Bolt 74B-A9B (AtomicChat quants) | CPU, Core Ultra 7 155H | pp512 / tg128 | 0.22-0.41 / 0.37-1.02 | [4.1](#41-nemotron-35-bolt-74b-a9b-cpu) |
 | Nemotron 3.5 Bolt 24GB + LiLiCorr | Vulkan, Strix Halo | plain / speculative | 1.02-1.04 / 0.74-0.78 | [2.3](#23-nemotron-35-bolt-24gb-vulkan-strix-halo) |
 | Qwen3.6-35B-A3B UD-Q4_K_M | Vulkan, Strix Halo | plain / MTP K=2..4 (opt-in) | 0.88 / 0.62-0.85 (superseded, see 2.4) | [2.4](#24-qwen36-35b-a3b-vulkan-strix-halo) |
@@ -709,9 +709,29 @@ that alone moved dotLLM's figures by 2x between runs, so treat these as indicati
 
 Ratio to llama.cpp Vulkan: **0.22 prefill, 0.69 decode**. Where the time goes (`DOTLLM_CUDA_HYBRID_PROFILE=1`), per decoded token:
 GPU half 76 ms (39 layers, 1.9 ms each; 11.4 ms each before #2411), CPU layers 120 ms (13 layers), CPU head 20 ms. Prefill of 550
-tokens: GPU half 2.3 s, CPU layers 12.0 s. So the 13 CPU layers decide both figures, and dotLLM's CPU prefill on this CPU is the
-known gap of [4.1](#41-nemotron-35-bolt-74b-a9b-cpu) (0.22-0.41x). `--pcore-only` did not help (38.4 / 3.5). Not measured: our
-Vulkan host on this card (it is whole-model resident and the file does not fit), and a second interleaved round.
+tokens: GPU half 2.3 s, CPU layers 12.0 s. So the 13 CPU layers decide both of dotLLM's figures. `--pcore-only` did not help
+(38.4 / 3.5). Not measured: our Vulkan host on this card (it is whole-model resident and the file does not fit), and a second
+interleaved round.
+
+**The 0.22 prefill ratio is not like-for-like** (review of PR #2538, 2027-01-01; read in the source, nothing re-run). Do not quote
+it as a CPU-tail or kernel gap:
+
+- **llama.cpp runs its "CPU" layers' matmuls on the card at pp512.** Its Vulkan backend offloads an op whose weights sit in host
+  memory once the batch is at least 32 (`ggml_backend_vk_device_offload_op`, `op_offload_min_batch_size` default 32,
+  `GGML_OP_OFFLOAD_MIN_BATCH`; applied by the scheduler in `ggml-backend.cpp`). Read in the local `llama.cpp-glimmer` checkout
+  (`79513e8`); assumed, not verified, for b13665. dotLLM's 13 tail layers run wholly on the CPU. Consistency check: 13-14 CPU
+  layers of Q4_K are about 13 GFLOP per token, so 170 tok/s would need about 2.3 TFLOP/s from the 155H, against the 0.58 TFLOP/s
+  dotLLM's own tail delivers (12.0 s for 550 tokens).
+- **`-ngl 39` is not 39 layers.** llama.cpp counts the output layer (`i_gpu_start = n_layer + 1 - n_gpu_layers`): 38 layers plus
+  the LM head on the GPU and 14 layers on the CPU. dotLLM ran 39 + 13 with the head on the CPU (20 ms per decoded token).
+- The decode ratio (0.69) is affected by the second point only (batch 1 is below the offload threshold); it still compares 38
+  layers + head against 39 layers.
+- The earlier attribution of the prefill gap to [4.1](#41-nemotron-35-bolt-74b-a9b-cpu) is withdrawn: 4.1 is nemotron_h_moe,
+  whose stated causes (scalar selective scan, small per-expert GEMMs) do not exist in a dense Glimmer tail. No CPU-only Glimmer
+  A/B against llama.cpp exists yet.
+
+The like-for-like arm is `llama-bench -dev Vulkan0 -ngl 40 -nopo 1 -p 512 -n 64` (39 layers + head on the GPU, no host-op offload),
+reported beside the row above; see [Needs re-measure](#needs-re-measure).
 
 ## 4. CPU
 
@@ -995,3 +1015,8 @@ Gaps and stale rows, each of which a reader could mistake for a current figure:
 16. **Inkling-2-Mini NVFP4 and Neutrino-2 on Vulkan in a healthy session** (2.14, 2.15): on 2026-12-31 the 17.5 GB NVFP4 model ran at 12-14 tok/s tg128 (30-31 on 12-30) from
     its second minute in a process, on `origin/dev` as well as on the #2523 branch; Neutrino-2 ran at 17-18 (22). Cause not established (a 16 GB WSL VM and Docker were resident; the 4.8 GB
     Neutrino-2 and the Olala model did not decay). The #2523 A/B ratios were taken inside that state.
+17. **Muse Glimmer 1.5 30B on the RTX 3060 split vs llama.cpp** (3.3): the 0.22 / 0.69 row compares different placements. Re-run the
+    llama.cpp arm with `llama-bench -dev Vulkan0 -ngl 40 -nopo 1 -p 512 -n 64` (39 layers + head on the GPU, host-op offload off) and
+    report it beside the `-ngl 39` row, at least two interleaved rounds with the CPU quiet; confirm on b13665 that the Vulkan backend
+    has the batch >= 32 offload (read only in `79513e8`); add a CPU-only Glimmer A/B (`-dev none` vs `--device cpu`) before attributing
+    any prefill gap to the CPU tail; and a llama.cpp CUDA arm once a build that reads the file's pre-tokenizer exists.

@@ -24,7 +24,7 @@ public sealed class CudaMuseGlimmerHybridPathTests : IDisposable
     private readonly ITestOutputHelper _out;
     private readonly string _scratch = Path.Combine(Path.GetTempPath(), $"dotllm-muse-hybridpath-{Guid.NewGuid():N}");
     private readonly string _path;
-    private readonly bool _deviceEmbed = HybridTransformerModel.DeviceEmbeddingTable, _legacy = HybridTransformerModel.LegacyDecodeGemv;
+    private readonly bool? _deviceEmbed = HybridTransformerModel.DeviceEmbeddingTable, _legacy = HybridTransformerModel.LegacyDecodeGemv;   // three-state switches (#2538)
 
     // Bands on this fixture (logit scale 0.05, cap 30, max abs logit 0.69): the F16 GPU half is 1.2e-4 from the F32 CPU host on an RTX 3060, and the
     // two mutants land at 4.5e-2 and 8.1e-2, so a wrong path must exceed 10x the parity band.

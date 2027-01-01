@@ -93,6 +93,27 @@ public sealed class LayerSplitPlannerTests
     }
 
     [Fact]
+    public void WholeModelHostExtra_TurnsABorderlineFitIntoASplit_AndNeverShrinksThePrefix()
+    {
+        // #2538: the whole model loads on CudaTransformerModel, which uploads the embedding table (and F32 state for high-precision
+        // I-quants) that the split host does not. 1080 MiB usable holds the model on the split host's figures (1080 needed) but not
+        // with the 60 MiB the whole-model host adds (1140): it must split, 7 layers (960 MiB), not report "every layer fits".
+        Assert.True(LayerSplitPlanner.Plan(Input(freeMib: 1180)).AllOnDgpu);
+        var plan = LayerSplitPlanner.Plan(Input(freeMib: 1180) with { AllOnDgpuExtraBytes = 60 * M });
+        Assert.False(plan.AllOnDgpu);
+        Assert.Equal((7, 0, 1), (plan.DgpuLayers, plan.IgpuLayers, plan.CpuLayers));
+        Assert.Contains("the whole model needs 1140 MiB", plan.Reason);
+        Assert.Contains("60 MiB more for the whole-model host", plan.Reason);
+
+        // Inclusive at the boundary: 1140 usable holds it, one byte less does not.
+        Assert.True(LayerSplitPlanner.Plan(Input(freeMib: 1240) with { AllOnDgpuExtraBytes = 60 * M }).AllOnDgpu);
+        Assert.False(LayerSplitPlanner.Plan(Input(freeMib: 1240) with { AllOnDgpuExtraBytes = 60 * M, DgpuFreeBytes = 1240 * M - 1 }).AllOnDgpu);
+
+        // The split prefix is the split host's: the extra must not cost it a layer (600 MiB used at N=4 == 600 usable).
+        Assert.Equal(4, LayerSplitPlanner.Plan(Input(freeMib: 700) with { AllOnDgpuExtraBytes = 60 * M }).DgpuLayers);
+    }
+
+    [Fact]
     public void NothingFits_ZeroDgpuLayers()
     {
         var plan = LayerSplitPlanner.Plan(Input(freeMib: 300));   // 200 usable < 220 for the first layer

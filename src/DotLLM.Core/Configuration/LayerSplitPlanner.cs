@@ -27,10 +27,15 @@ public sealed record IgpuTier(string Device, string Name, long FreeBytes, long R
 /// KV is not uniform per layer: Muse Glimmer's compact rings, where windowed layers cost a fixed ring and only the global ones grow with the context
 /// (#2440). <see langword="null"/>: every layer costs <see cref="KvBytesPerTokenPerLayer"/> x context (full-length rows).
 /// </param>
+/// <param name="AllOnDgpuExtraBytes">
+/// dGPU bytes the whole-model host allocates on top of the split host's once-cost (#2538): the all-on-dGPU load is a different host
+/// (<c>CudaTransformerModel</c>), which uploads the token-embedding table the split host may gather on the CPU, and carries F32 activation
+/// twins and an F32 dequant scratch for the high-precision I-quant forward. Charged only by the "every layer fits" test, never by a split prefix.
+/// </param>
 public sealed record LayerSplitInput(
     long DgpuFreeBytes, long ReserveBytes, long DgpuFixedBytes, IReadOnlyList<long> LayerWeightBytes,
     long KvBytesPerTokenPerLayer, int ContextTokens, long ActivationBytesPerToken, int ActivationTokens,
-    long HeadBytes, IgpuTier? Igpu, Func<int, int, long>? KvBytesOfLayers = null);
+    long HeadBytes, IgpuTier? Igpu, Func<int, int, long>? KvBytesOfLayers = null, long AllOnDgpuExtraBytes = 0);
 
 /// <summary>The placement <see cref="LayerSplitPlanner.Plan"/> chose.</summary>
 /// <param name="DgpuLayers">Layers <c>[0, DgpuLayers)</c> on the dGPU (CUDA).</param>
@@ -82,12 +87,14 @@ public static class LayerSplitPlanner
         long budget = input.DgpuFreeBytes - input.ReserveBytes;
         long once = input.DgpuFixedBytes + input.ActivationBytesPerToken * Math.Max(0, input.ActivationTokens);
 
-        long all = once + input.HeadBytes;
+        // The whole model loads on a different host than a split does, so it is charged that host's own extra bytes (#2538).
+        long all = once + Math.Max(0, input.AllOnDgpuExtraBytes) + input.HeadBytes;
         for (int l = 0; l < total; l++) all += input.LayerWeightBytes[l];
         all += Kv(0, total);
 
         string figures = $"{Mib(input.DgpuFreeBytes)} MiB free, {Mib(input.ReserveBytes)} MiB reserve, {Mib(once)} MiB embedding + scratch, " +
-                         $"{Mib(kvPerLayer)} MiB f16 KV per layer for {ctx} tokens";
+                         $"{Mib(kvPerLayer)} MiB f16 KV per layer for {ctx} tokens" +
+                         (input.AllOnDgpuExtraBytes > 0 ? $", {Mib(input.AllOnDgpuExtraBytes)} MiB more for the whole-model host (embedding table, F32 state)" : "");
         if (all <= budget)
             return new(total, 0, 0, null, $"every layer fits on the dGPU ({Mib(all)} MiB needed; {figures})");
 
