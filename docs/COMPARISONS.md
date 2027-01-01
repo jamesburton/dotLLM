@@ -749,6 +749,31 @@ for llama.cpp is 615 tok/s at 6k.
 - Prefill chunks (more than 8 rows) keep the one-workgroup indexer and the one-wave MQA; the long-prompt prefill rate falls with depth (above) and was not worked on in
   this round.
 
+#### 2.12.9 Concurrent serving (#2517, #2571)
+
+Source: 2027-01-01, dev `556620d23` (Release), ResourceLock `gpu` held, no other model resident. `dotllm serve <gguf> --no-ui --device vulkan --ctx-size 4096 --keep-alive 7200`
+(model loaded once, all arms against one process), client: one streaming `/v1/chat/completions` per stream, 200 max tokens, temperature 0, distinct short prompts (the
+model emits reasoning_content first; both kinds of delta are counted). Each arm started from an ACPI zone of 60.9-61.9 C (Thermal Zone Information counter, waited to
+<= 62 C before every arm); zone at the end of an arm 67.9 C (1 stream) to 79.9 C (8 streams). No arm throttled: per-stream decode stayed 33.7-34.4 tok/s in all of them.
+The external reference (stock llama.cpp Vulkan, 1 stream 26-30 tok/s, 4 streams about 17 tok/s each, about 65 total) was measured by someone else on a different OS and
+driver: it is a target, not a same-box comparison.
+
+| concurrent | total tok/s, round 1 / 2 | per-stream end-to-end tok/s (round 1) | first token of the 1st / last stream |
+|---|---|---|---|
+| 1 | 32.1-32.9 / 33.1 | 32.9-33.1 | 0.25 s |
+| 2 | 32.9 / 32.95 | 33.0, 16.5 | 0.25 s / 6.3 s |
+| 4 | 32.8 / 32.8 | 33.0, 16.5, 11.0, 8.2 | 0.25 s / 18.5 s |
+| 8 | 32.6 / 32.7 | 32.9, 16.4, 10.9, 8.2, 6.5, 5.5, 4.7, 4.1 | 0.26 s / 43.1 s |
+
+- **Requests are serialised.** `ServerState._requestGate` (`SemaphoreSlim(1,1)`) is held for a whole generation; `/health` says `"slots":1`, the banner "Single-request mode"; the
+  log has `req#N acquired the server lock after 6.0s / 12.1s / 18.3s`. Total throughput is the single-stream 33 tok/s at every concurrency: 0.5x the 65 tok/s reference at 4 streams.
+- **The scheduler is not involved**: `VulkanNemoChonkTransformerModel` declares `RequiresPerSequenceState` but not `SupportsThreadedSequenceState` and has no `ForwardBatch`, so
+  `ServerStartup` never builds the Vulkan scheduler for it (and `ContinuousBatchScheduler.EffectiveMaxActive` would clamp it to 1 sequence anyway).
+- Outputs at concurrency 4 and 8 are byte-identical to the same prompts run alone. That is the expected result of serialisation and says nothing about batched-row parity.
+- Per extra stream at ctx 4096: 40 MiB K/V/indexer cache (1280 B per token per attention layer, 8 layers, F16) + 30 MiB F32 recurrent state = about 70 MiB.
+- Fix and estimate (about 3-5 days; expected total about 1.3-1.7x one stream at 4 streams, an estimate): #2571.
+- Not measured: a long-prompt mix, streams with different lengths, tray/UI clients.
+
 ### 2.14 Neutrino-2 (Inkling-2-Mini) on Vulkan vs the NVFP4 GGUF, Strix Halo
 
 Source: issue #2509 (phase 2 of #2494), 2026-12-30. Same session, same process family, ABBA (NVFP4, Neutrino-2, Neutrino-2, NVFP4), each arm loaded fresh, one warm-up
@@ -1319,3 +1344,4 @@ Gaps and stale rows, each of which a reader could mistake for a current figure:
     has the batch >= 32 offload (read only in `79513e8`); add a CPU-only Glimmer A/B (`-dev none` vs `--device cpu`) before attributing
     any prefill gap to the CPU tail; and a llama.cpp CUDA arm once a build that reads the file's pre-tokenizer exists.
 19. **Neutrino-2 CPU kernel bench, same-tier control arm** (4.6, #2546): `Neutrino2KernelBench` shows 0.36 against 0.115-0.149 ns/w for identical nf4 Mac code under two tier labels. Add an ABBA same-tier-twice arm and report its spread before quoting a per-tier nf4 speed-up.
+20. **Mistral 5 Nano concurrent serving** (2.12.9, #2571): serialised today (33 tok/s total at 1-8 streams). Re-measure against llama.cpp Vulkan `llama-server --parallel 4` on this box (the 26-30 and 17 x 4 figures come from other hardware and OS), and again after a batched forward lands.
