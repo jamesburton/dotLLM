@@ -53,6 +53,7 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         var offload = MoeOffloadOptions.WithEnvironmentFallback(new MoeOffloadOptions { ContextTokens = ctx, Log = output.WriteLine });
         using var cuda = CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(gguf, cfg, CudaQwen4ExpPrecisionSetting.FromEnvironment(), 0, ptx, offload);
         output.WriteLine($"placement: {cuda.MoeOffloadSummary ?? "all experts resident"}");
+        CudaMoeSplitWarmup.Calibrate(cuda, cfg.VocabSize, 256, output);   // #2531: the first forwards after load plan a different split (frozen calibration); do not score them
         cuda.Q4QsaGqaOverride = gqaGather;
         cuda.Q4Mutation = mutant;
         if (chunkRows > 0) cuda.Q4ChunkRows = chunkRows;   // #2292: 0 = the automatic chunk

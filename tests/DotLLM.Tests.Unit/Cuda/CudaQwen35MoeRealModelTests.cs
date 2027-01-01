@@ -65,6 +65,7 @@ public sealed unsafe class CudaQwen35MoeRealModelTests(ITestOutputHelper output)
         SkipUnlessReady("wiki-c256.kld", out string ptx);
         using var gguf = GgufFile.Open(FindGguf()!);
         using var cuda = Load(gguf, ptx, nCpuMoe, 256, out var cfg);
+        CudaMoeSplitWarmup.Calibrate(cuda, cfg.VocabSize, 256, output);   // #2531
         var kv = cuda.CreateKvCache(256);
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var s = Qwen4Exp35BRealModelTests.Score((ids, at) =>
