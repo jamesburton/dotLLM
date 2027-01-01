@@ -37,7 +37,7 @@ baseline, `b87ca7225` = the PrismML llama.cpp fork (CUDA; the only llama.cpp tha
 | Qwen3.6-35B-A3B UD-Q4_K_M | Vulkan, Strix Halo | plain / MTP K=2..4 (opt-in) | 0.88 / 0.62-0.85 (superseded, see 2.4) | [2.4](#24-qwen36-35b-a3b-vulkan-strix-halo) |
 | Muse Glimmer 1.5 30B INT4 Q4_K, Devstral-24B Q4_K_M, Llama-3.1-8B Q4_K_M (2026-12-19, llama.cpp `79513e8`) | Vulkan, Strix Halo 8060S | pp512, defaults / with opt-in `DOTLLM_VK_Q4_K_PREFILL_Q8_1=1` (medians) | 0.65 / 0.86, 0.48 / 0.67, 0.64 / 0.77 (Llama: round 1 only) | PR #2436 |
 | Qwen4-35B-A3B UD-Q4_K_M (qwen4exp) | Vulkan, Strix Halo 8060S, 2026-12-30 | tg64 @ 0 / 4K / 8K, F16 KV / tq8 KV (the Vulkan default) | 1.06-1.15 / 1.09-1.29 / **1.08-1.17**; tq8 1.04-1.15 / 1.10-1.29 / **1.13-1.22** | [2.13](#213-qwen4-35b-a3b-ud-q4_k_m-decode-at-depth-vulkan-strix-halo) |
-| Mistral 5 Nano 95B-A7B MXFP4-Q8_0 (`nemochonk`) | Vulkan, Strix Halo 8060S | pp512 / tg128 at depth 0 / 4K | 0.80-1.07 / **1.03-1.05** / 0.91-0.94 (2026-12-31; 16K ~0.79-0.86, noisy session) | [2.12](#212-mistral-5-nano-95b-a7b-mxfp4-q8_0-vulkan-strix-halo), [2.12.1](#2121-decode-2517), [2.12.3](#2123-logits-readback-host-overhead-2517-round-2) |
+| Mistral 5 Nano 95B-A7B MXFP4-Q8_0 (`nemochonk`) | Vulkan, Strix Halo 8060S | pp512 / tg128 at depth 0 / 4K | 0.80-1.07 / **1.03-1.05** / 0.91-0.94 (2026-12-31; 16K ~0.79-0.86, noisy session). 2027-01-01 (2.12.7, split indexer + four-wave MQA): 4K **1.05-1.13**, 16K 0.96-1.03 on unthrottled reps, 36K 0.74 with both engines throttled | [2.12](#212-mistral-5-nano-95b-a7b-mxfp4-q8_0-vulkan-strix-halo), [2.12.1](#2121-decode-2517), [2.12.3](#2123-logits-readback-host-overhead-2517-round-2), [2.12.7](#2127-decode-at-depth-split-indexer-four-wave-mqa-2517-round-5) |
 | Mistral 5 Nano 95B-A7B unsloth UD-Q4_K_XL (`nemochonk`, split) | Vulkan, Strix Halo 8060S | pp512 / tg128 (2026-12-31, 3 alternating rounds, noisy box) | 1.02-1.10 / 1.00-1.01 | [2.12.5](#2125-unsloth-ud-q4_k_xl-split-gguf-2525) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo 8060S | pp512 / pp2048 / tg128 | 0.86 / 0.72 / 0.94-0.96 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo | pp16384 / pp32768 / tg @32K | before #1572: **0.31 / 0.21 / 0.47**; after the sliding-window fix and #1666 (contended session, 2.10): ~0.5-0.63 / ~0.46-0.48 / ~1.1 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
@@ -613,6 +613,135 @@ O H F F H O per round (O = split off, H = split F16, F = split F32), 30 s idle b
   neighbouring stages when dispatches overlap (`ssm_qkv` read 9.9 and 22.7 in two depth-16 profiles minutes apart). `hc_read`, 72 one-workgroup dispatches per token, is
   the largest line again and is the next thing to check in a quiet session. External reference for the depth target (third party, Linux RADV llama.cpp, not measured
   here): ~27 tok/s decode after a 36k prompt, 575-615 tok/s prefill. No new kernel work was started on these.
+
+#### 2.12.7 Decode at depth: split indexer, four-wave MQA (#2517 round 5)
+
+Source: issue #2517, 2026-12-31 night / 2027-01-01. Same model, GPU and llama.cpp build (`bbc3aab (179)`) as 2.12.1. ResourceLock `gpu` held for every run and `cpu`
+for the timed ones; the box was shared (other agents' builds, a container runtime using about one core throughout), and it **throttles**: after roughly 60-90 s of
+continuous GPU work a dotLLM decode drops into a state where single steps take 2.4x as long (39 ms and 95 ms steps interleave, then every step is slow; ACPI zone 95-97 C).
+Means over a 128-token rep are therefore not comparable between processes. Two instruments are used instead: an **interleaved A/B inside one decode** (below), and, for
+the CLI rounds, the per-step log (`DOTLLM_BENCH_STEP_LOG`) with the median step of each rep and the count of slow steps.
+
+**Why decode slows with depth (the question 2.12.6 left open).** Stage profiles at depth 16, 4,112 and 16,400 in one quiet session (`DOTLLM_NEMOCHONK_VK_STAGE_PROFILE=1
+bench -p 16 -n 64 -r 2`, one process per depth, GPU ms per token): totals 31.56 / 40.12 / 44.70. `ssm_qkv` 8.15 / 8.23 / 8.36 and `lm_head` 3.85 / 3.97 / 3.96 are
+**flat**; `hc_read` reads 3.83 / 6.78 / 2.73, which is attribution, not cost: its first stamp follows the third split submit and absorbs the idle gap and the tail of the
+attention dispatch before it (`attn_mqa` + `hc_read` together grow by 6.3-6.8 ms at both depths). The 16K profile quoted in 2.12.6 (`hc_read` 28.7, `ssm_qkv` 25.9,
+`lm_head` 12.8 of 123.8 ms) was the throttled state, in which every stage is stretched about 2.4-3x, plus that attribution. The real depth costs are two kernels:
+
+- `attn_indexer`: 0 -> 1.42 -> 5.83 ms per token (8 attention layers), linear in the visible keys, because ONE 64-lane workgroup scores every key of a row. Above
+  20,928 keys the score cache no longer fits its 32 KB of shared memory and the kernel falls back to the 5-pass recompute body: 3.16 ms per selection at 36,016 keys,
+  about 25 ms per token.
+- `attn_mqa`: 0.14 -> about 4-6.5 ms per token once the indexer list is full (2,048 keys), constant beyond that.
+
+llama.cpp's Vulkan backend (read for reference, not used as an oracle) scores the indexer with one workgroup per 64 keys x 8 tokens into an F32 score tensor
+(`lightning_indexer.comp`), then selects (`topk_radix_select.comp`) and compacts; that is why its decode is flat with depth.
+
+**What changed.** Both new kernels give the bits of the kernels they replace, apply to chunks of up to 8 rows (decode, small-row verify) and are on by default:
+
+1. **Split indexer** (`nemochonk_indexer_keys` + `nemochonk_indexer_pick`; `DOTLLM_NEMOCHONK_VK_INDEXER_SPLIT=0` restores the one-workgroup kernel). Dispatch 1: one
+   workgroup per 256 keys computes each key's exact F32 score (the same `precise` routine, now in `nemochonk_indexer_score.glsl`) and stores only its monotone **16-bit
+   order key**. Dispatch 2: one 256-lane workgroup per row runs the two radix passes over the stored keys, re-scores in F32 only the keys of the boundary bin (list of
+   up to 2,048 in shared memory) and writes the ascending selection. No F32 score is stored. Storage: **2 B per visible key per row**, in one scratch buffer shared by
+   the 8 attention layers and overwritten by each: 8.2 KB live per decode token at 4K, 32.8 KB at 16K, 72 KB at 36K; allocated `min(chunk, 8) x KV capacity x 2` B
+   (131 KB at an 8,192-token capacity). With more than 2,048 keys in the boundary bin the pick kernel re-scores per key (slow, correct); real decodes sit at a few
+   boundary keys (2.12.2).
+2. **Four-wave MQA** (`nemochonk_mqa_mw`; `DOTLLM_NEMOCHONK_VK_MQA_WAVES=0` restores the one-wave kernel). 256 lanes per (head, row) instead of 64: the indexer list is
+   staged once in shared memory, the scores use four waves, and P.V is one pass with one value word per lane (the one-wave kernel walks the 2,048-key chain twice per
+   lane). The softmax sum is reduced from one subgroup in the one-wave kernel's order, so the result is bit-identical; the host takes the kernel only where the
+   subgroup size is 64 and 18,688 B of shared memory are available. Nothing is stored (shared memory only).
+
+Kernel timings (test rig, 64 dispatches back to back, production shape, us per dispatch, two to three alternating pairs):
+
+| kernel | 4,112 keys | 16,400 keys | 36,016 keys |
+|---|---|---|---|
+| indexer, one workgroup (LDS score cache; recompute body at 36K) | 139 | 570-574 | 3,157-3,164 |
+| indexer, split (keys + pick) | 74-78 | 92-97 | 122-123 |
+| indexer NearTies fixture (8 % of the keys in the boundary bin), one workgroup / split | 160 / 95-105 | 689-691 / 215 | 3,265-3,303 / 3,152-3,178 (about 3,000 boundary keys: over the list, per-key path) |
+| MQA, list of 2,048 of 16,400 keys, K / V cycling over 8 layers' buffers: one wave / four waves | | 486-493 / 331-352 | |
+
+**Interleaved A/B on the real model** (`NemoChonkVulkanRealModelTests.Bench_DepthLevers_Interleaved`: one prefill per depth, then the arms take turns on the same
+growing sequence in blocks of 24 greedy steps, order O N I M M I N O, six rounds; the figure is the block's median step in ms, forward only). O = one-workgroup indexer
++ one-wave MQA (the previous default), N = both new kernels (the new default), I = split indexer only, M = four-wave MQA only. Rounds before the box throttled:
+
+| depth | O | N | I | M | N over O per round |
+|---|---|---|---|---|---|
+| 16 (six rounds) | 30.85-37.45 | 30.49-35.57 | 30.99-34.79 | 30.53-34.78 | 0.99-1.03 (no resolvable difference) |
+| 4,096 (rounds 0-3) | 35.62-40.55 | 32.40-35.12 | 34.94-37.14 (one block 46.54) | 33.02-35.91 | 1.06-1.17 |
+| 16,384 (rounds 0-2) | 38.40-41.38 | 32.43-34.67 | 34.34-37.17 (one block 41.82) | 36.48-38.10 | 1.18-1.19 |
+| 36,000 (rounds 0-1) | 60.64-61.04 | 33.16-33.92 (one block 48.96) | 35.08-36.07 (one block 40.86) | 58.72-58.99 | 1.47-1.81 |
+
+- In the first, unthrottled round of each depth the new default takes **30.5-31.0 / 32.4-32.9 / 32.4-32.6 / 33.2-33.9 ms per token at depth 16 / 4K / 16K / 36K**
+  (32.5 / 30.6 / 30.8 / 29.8 tok/s): decode is flat to within 3 ms from 0 to 36K. The previous default took 30.9-31.6 / 35.7-40.6 / 38.4-38.9 / 60.6-61.0.
+- Once throttled (later rounds, every step slow) the ratio survives at 36K (O 117.6-118.9 vs N 91.2-91.9 ms, 1.29x) and shrinks to 1.07x at 4K and 16K (O 83-96 vs
+  N 75-90), single rounds between 0.86 and 1.07 while the state was changing.
+- The in-test prefill to each depth (one `Forward` of the whole prompt, 512-row chunks, untouched by this work) ran at 505 tok/s to 4,096, 429 to 16,384 and 368 to
+  36,000, the last two partly throttled.
+
+**CLI rounds with llama.cpp** (`bench --device vulkan -p 16 -n 128 --depth-list D -r 2..3`, one process per arm and depth, 30 s idle and a cool-down to 78-80 C
+before each; llama.cpp `llama-bench -ngl 99 -p 0 -n 128 -d D -r 2..3`; "old" = the same build with `DOTLLM_NEMOCHONK_VK_INDEXER_SPLIT=0
+DOTLLM_NEMOCHONK_VK_MQA_WAVES=0`). Two rounds at 4K, three at 16K, one at 36K and one at depth 0 (dotLLM only in the third 16K round and at depth 0; that round started from a cooler box, 55-66 C). Per rep: median step in ms from the step log (warm-up rep included), `T` marks a rep with
+throttled steps; the tok/s in brackets is what `bench` printed (median of the timed reps).
+
+| depth | dotLLM old, median step per rep | dotLLM new, median step per rep | llama.cpp Vulkan tg128 |
+|---|---|---|---|
+| 0, one round | 29.20, 29.07, 29.37 (34.1 tok/s) | 29.14, 28.98, 29.36 (34.1 tok/s) | not run |
+| 4,096, round 1 | 34.53, 34.40, 34.36, 34.41 (29.0 tok/s) | 32.36, 32.05, 32.12, 32.17 (31.0 tok/s) | 27.43 +/- 1.23 |
+| 4,096, round 2 | 34.32, 34.33, 34.30 (29.1 tok/s) | 32.17, 32.02, 32.10 (31.1 tok/s) | not run |
+| 16,384, round 1 | 38.70, 38.89, 93.89 T (18.7 tok/s, best 24.2) | disturbed (60 % CPU from another job at the start): 39.58, 44.54 T, 94.15 T (16.8, best 20.8) | 28.17 +/- 1.06 |
+| 16,384, round 2 | 40.77, 40.42 T, 96.29 T (14.3 tok/s, best 17.8) | 34.26, 35.17 T, 94.54 T (19.1 tok/s, best 26.4) | 28.33 +/- 0.91 |
+| 16,384, round 3 (`-r 1`) | 40.13, 40.11 (24.8 tok/s) | 36.80, 36.58 (27.2 tok/s) | not run |
+| 36,000, one round | 60.79, 117.44 T, 118.99 T (8.69 tok/s) | 38.61 T, 93.90 T, 94.85 T (10.8 tok/s) | 14.64 +/- 2.49 |
+
+- 4K, no throttling in any rep: new / old = **1.07x** both rounds (31.0-31.1 against 29.0-29.1 tok/s); new / llama.cpp = 1.13x on the one llama.cpp run of this
+  session (27.43; it measured 29.5-29.7 in the 2.12.2 session, which would make it 1.05x). It was 0.91-0.94x at 2.12.3.
+- 16K: unthrottled reps 34.3-36.8 ms (27.2-29.2 tok/s) new against 38.7-40.8 ms (24.5-25.8 tok/s) old, **1.09-1.19x** within a round; llama.cpp 28.2-28.3 tok/s, so
+  new / llama.cpp is **0.96-1.03x** on unthrottled reps, from 0.70-0.71x at 2.12.2. In rounds 1 and 2 no dotLLM process finished its two timed reps unthrottled, so
+  the printed medians there (16.8-19.1 new, 14.3-18.7 old) are the throttled mix and are below llama.cpp's 28; round 3, from a cooler box, printed 27.2 and 24.8.
+- 36K: the 36,000-token fill already throttles the box for every engine. Throttled steps: 93.9-94.9 ms new against 117.4-119.0 ms old (**1.24-1.25x**, 10.8 against
+  8.69 tok/s); llama.cpp 14.64 +/- 2.49 in the same state, so dotLLM is 0.74x there. Unthrottled (interleaved table) the new default is 29.8 tok/s at 36K.
+  The third-party Linux RADV figure (about 27 tok/s after a 36k prompt) was not reproduced by either engine on this box in this session.
+- After a llama.cpp run the next dotLLM load took 415-489 s instead of 30-54 s (the file cache is rebuilt); those loads are untimed and excluded.
+- Depth 0: 34.1 tok/s for both arms (the new kernels do nothing measurable below the 2,048-key list). No llama.cpp arm at depth 0 in this session, and llama.cpp ran
+  in one round at 4K and 36K and two at 16K (each llama.cpp run was followed by a 7-8 minute dotLLM reload).
+
+**Prefill** (untouched by this change: chunks above 8 rows keep the old kernels). One block per engine, dotLLM first, not alternated: dotLLM `bench -p 512 -n 8 -r 2`
+724-750 tok/s and `-p 6144` 627-629 tok/s; llama.cpp `llama-bench -p 512,6144 -n 0 -r 2` 603.00 +/- 7.81 and 566.16 +/- 1.59. That is 1.20-1.24x at pp512 and 1.11x at
+pp6144 in this one session; earlier sessions ranged 0.80-1.07x at pp512 (2.12), so treat it as one more sample, not a new ratio. The third-party Linux RADV figure
+for llama.cpp is 615 tok/s at 6k.
+
+**Quality.**
+
+- Logit bits: `DepthKernels_GreedyIdsAndLogitBits_AreIdenticalToTheOneWorkgroupKernels` (real model, depth 4,096, 24 greedy steps): the same FNV-1a hash over every
+  logit bit for O, N, I and M (`7D780BDDDD928BB3`), 192 split selections and 192 four-wave dispatches taken; a halved top-k gives another hash
+  (`6A5BDE4B76E032D4`), the same through both indexers, so the 24 steps do see the selection.
+- KL against the llama.cpp CPU oracle, default path: 1.524e-3 at ctx 512 x 8 (top-1 98.53 %) and 1.075e-3 at ctx 4096 (top-1 98.09 %), gate 0.0389, unchanged from
+  2.12.6. That test scores 512-row chunks, which keep the old kernels, so it cannot see this change. `Kl_DepthKernels_EightRowChunks_EqualTheOneWorkgroupKernels`
+  scores the ctx-4096 oracle in 8-row chunks, where every chunk takes both new kernels (2,048 split selections, 4,096 four-wave dispatches): mean KL
+  0.0012431567462552202 with the new kernels and 0.0012431567462552202 with the old ones (max 0.3537, top-1 97.997 % both).
+- Greedy ids: capital / count / code 48 / 48 against the CPU host; story 17 / 48 against the CPU host and 48 / 48 against llama.cpp (the CPU host's recorded near-tie).
+- Kernel tests with mutants (`NemoChonkVulkanDecodeKernelTests`): `IndexerSplit_BitIdenticalToRecomputeKernel_AndMutantsFail` (0 of top-k differ in every case, 1-8
+  rows; nine wrong forms each change the selection: 4 to 57 cases each, the rarest, a list-capacity form, in 1) and `MqaFourWave_BitIdenticalToOneWaveKernel_AndMutantsFail`
+  (27 cases over three activation arms and head dims 256 / 512 / 100 / 8; 0 output words differ; a softmax sum reduced in another order changes 479-2,123 of 4,096
+  words on the F32 arm and 1-8 words on most F16 cases, the other three wrong forms change nearly every word).
+
+**Refuted in this round** (measured, not shipped):
+
+- *More K / V loads in flight per lane* (eight keys, both value words in one pass, still one wave per head): 526-536 us per dispatch against 318-320 us for the
+  shipped one-wave kernel in the hot test.
+- *Several query heads per workgroup* (two or three heads share each K / V load, F32 scores in shared memory): 503-523 us (two heads) and 489-536 us (three) against
+  430-447 us for one head per workgroup, K / V cycling over 8 layers' buffers. The kernel is not bound by the bytes it reads; it is bound by the length of the serial
+  load chain per wave, which is what the four-wave kernel shortens.
+- *`hc_read`, `ssm_qkv`, `lm_head` as depth costs*: flat with depth in a quiet session (above). No kernel work was done on them.
+
+**Open.**
+
+- The throttled state is now the larger effect on a long decode. dotLLM runs reached it after 60-90 s of continuous work (zone 95-97 C); llama.cpp's 4K and 16K
+  runs ended at 87-92 C with a spread of 0.9-1.2 tok/s, and its 36K run was throttled too (14.64 +/- 2.49). The bench process used 0.03-0.28 of a core while
+  running, so it is not host spinning. A dotLLM run is longer before its timed reps (a 30-100 s depth fill, then a warm-up rep); whether that alone explains the
+  earlier onset, or dotLLM draws more GPU power per token, was not separated. Until it is, a printed tg128 at 16K and beyond on this box measures the throttle as
+  much as the kernels.
+- Prefill chunks (more than 8 rows) keep the one-workgroup indexer and the one-wave MQA; the long-prompt prefill rate falls with depth (above) and was not worked on in
+  this round.
 
 ### 2.14 Neutrino-2 (Inkling-2-Mini) on Vulkan vs the NVFP4 GGUF, Strix Halo
 

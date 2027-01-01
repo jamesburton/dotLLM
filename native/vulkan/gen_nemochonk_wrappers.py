@@ -24,7 +24,10 @@ UNITS = [
     ("nemochonk_rmsnorm", "nemochonk_rmsnorm.glsl", []),
     ("nemochonk_indexer_select", "nemochonk_indexer_select.glsl", []),
     ("nemochonk_indexer_select_leg", "nemochonk_indexer_select.glsl", ["IDX_LEGACY"]),   # the pre-#2519 5-pass kernel: prefill chunks, and the test baseline
+    ("nemochonk_indexer_keys", "nemochonk_indexer_keys.glsl", []),   # split indexer (#2517 depth): scores as 16-bit keys from many workgroups
+    ("nemochonk_indexer_pick", "nemochonk_indexer_pick.glsl", []),   # split indexer: top-k selection from the stored keys
     ("nemochonk_mqa", "nemochonk_mqa.glsl", []),
+    ("nemochonk_mqa_mw", "nemochonk_mqa_mw.glsl", []),   # four waves per (head, row): staged list, one P.V pass (#2517 depth)
     # shared olala bodies
     ("nemochonk_gemv_q8_0", "olala_gemv.glsl", ["WT_Q8_0", "NC_RELU_CLAMP"]),
     ("nemochonk_gemv_f32w", "olala_gemv.glsl", ["WT_F32", "NC_RELU_CLAMP"]),   # model-declared F32 matrices (indexer.proj) read in place, never narrowed
