@@ -612,7 +612,7 @@ public static class ServerStartup
     /// <summary>Why the GPU/CPU split host cannot run the model at <paramref name="path"/> (#1851), or null when it can.</summary>
     private static string? AutoSplitBlocker(string path, ServerOptions options)
     {
-        if (Neutrino2Resolver.IsNeutrino2Path(path)) return "Neutrino-2 has no CUDA host (#2510)";
+        if (Neutrino2Resolver.IsNeutrino2Path(path)) return "Neutrino-2 runs whole on one device (no GPU/CPU layer split)";
         try
         {
             using var gguf = GgufFile.Open(path);

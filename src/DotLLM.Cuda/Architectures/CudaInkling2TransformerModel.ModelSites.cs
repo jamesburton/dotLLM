@@ -33,7 +33,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel
             _modelSite = new CudaModelSiteLora(_siteKernels) { DoraTables = CudaModelSiteLora.TablesFromGguf(_gguf) };
         }
         _modelSite.RequireKernels(nameof(CudaInkling2TransformerModel), f16Activations: true);
-        if (!_siteKernels!.HasEmbeddingLookup(QuantizationType.Q8_0, _H))
+        if (_nu2 is null && !_siteKernels!.HasEmbeddingLookup(QuantizationType.Q8_0, _H))
             throw new NotSupportedException("CUDA Inkling 2: embedding LoRA needs the Q8_0 per-row embedding lookup kernel (embedding.ptx is stale); rebuild native/ptx.");
         _modelSite.EnsureScratch(adapter, _chunk);
     }
@@ -49,7 +49,8 @@ public sealed unsafe partial class CudaInkling2TransformerModel
     /// </summary>
     private void RecordEmbeddingWithLora(int Tc, int H)
     {
-        _siteKernels!.LaunchEmbeddingLookup(_embed.Ptr, QuantizationType.Q8_0, _ids, _x0, Tc, H, _stream.Handle);
+        if (_nu2 is not null) RecordN2Embed(Tc, norm: false);   // #2510: the tiered row, decoded and un-rotated, raw
+        else _siteKernels!.LaunchEmbeddingLookup(_embed.Ptr, QuantizationType.Q8_0, _ids, _x0, Tc, H, _stream.Handle);
         _modelSite!.ApplyEmbedding(_lora!.Weights, _ids, _x0, hiddenIsF16: true, Tc, _stream.Handle);
         _k.RmsNorm(_x0, _tokEmbNorm, _x0, H, _eps, Tc, _stream.Handle);
     }
