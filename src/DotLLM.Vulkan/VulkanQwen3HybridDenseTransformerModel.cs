@@ -609,12 +609,6 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
                     $"Position {positions[i]} at index {i} exceeds max sequence length {maxSeq}.");
         }
 
-        // Argument checks come first (#2539 review): a refused forward leaves the model-owned state as it was.
-        // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): drop the previous prompt's model-owned
-        // GDN + conv state and any pending verify rows (ResetSequenceState) before recording. Mirrors the CPU host.
-        if (gdnState is null && positions[0] == 0)
-            ResetSequenceState();
-
         // Rows the LM head will cover — see MaxAllRowLogitsSeqLen. Resolved HERE, before any
         // recording, because EnsureMultiRowLogits may reallocate and therefore invalidate every
         // kernel's descriptor cache. That path calls vkResetDescriptorPool, which frees sets an
@@ -643,6 +637,13 @@ public sealed partial class VulkanQwen3HybridDenseTransformerModel : IModel, ICo
         int tapFirst = dflashTaps is null ? 0 : Math.Max(0, seqLen - dflashTaps.RingCapacity);
         int tapRows = seqLen - tapFirst;
         if (dflashTaps is not null) EnsureDFlashTapBuffer(tapRows);
+
+        // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): drop the previous prompt's model-owned
+        // GDN + conv state and any pending verify rows (ResetSequenceState) before recording. Mirrors the CPU host. Only here, after the argument checks, the row-slice
+        // split (whose first slice resets on its own), the scratch, K/V, multi-row logits and DFlash growth above (#2539): a refused forward leaves the state as it was.
+        // Before the pending-commit read below, which the reset zeroes.
+        if (gdnState is null && positions[0] == 0)
+            ResetSequenceState();
 
         // #1194: the last read-only verify left the model-owned GDN state untouched; its accepted rows (all, unless a rollback said
         // otherwise) are replayed at the head of this forward's first command buffer. ForwardWithRecurrentSnapshots re-validates after.

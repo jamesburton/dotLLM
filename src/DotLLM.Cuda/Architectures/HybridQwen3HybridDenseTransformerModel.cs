@@ -263,13 +263,14 @@ public sealed class HybridQwen3HybridDenseTransformerModel : IModel
                 nameof(kvCache));
 
         // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): re-zero BOTH halves' model-owned GDN
-        // state first (the CPU tail is entered through ForwardFromHiddenState, which does not reset on its own).
-        if (positions.Length > 0 && positions[0] == 0)
-            ResetSequenceState();
+        // state (the CPU tail is entered through ForwardFromHiddenState, which does not reset on its own). Each half only once nothing before it can refuse (#2539): the
+        // head after its K/V claim is admitted (inside ForwardHead), the tail after the head has run, so a refused head leaves both halves as they were.
+        bool resetSequence = positions.Length > 0 && positions[0] == 0;
 
-        ITensor boundaryHidden = _headModel.ForwardHead(tokenIds, positions, split?.GpuHandle, headAdapter);
+        ITensor boundaryHidden = _headModel.ForwardHead(tokenIds, positions, split?.GpuHandle, headAdapter, resetSequence);
         try
         {
+            if (resetSequence) _tailModel.ResetSequenceState();
             unsafe
             {
                 var hiddenSpan = new ReadOnlySpan<float>((void*)boundaryHidden.DataPointer,

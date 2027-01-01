@@ -848,8 +848,15 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         int seqLen = tokenIds.Length;
         if (seqLen == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
 
+        // Argument checks and scratch growth first (#2539): a refused forward leaves the model-owned SSM state (another handle's sequence) as it was.
+        ValidateTokenIds(tokenIds);
+        bool scratchResized = _state.EnsureCapacity(seqLen);
+        if (scratchResized)
+            InvalidateKernelCaches();
+        EnsureRoutingCapture(seqLen);   // test seam (#2143); a bool check when off
+
         // #1786: a forward on the model-owned SSM state that starts at position 0 is a new sequence (with or without a KV cache, #2531): drop the
-        // previous prompt's conv history and SSM state before recording (mirrors the CPU host). Threaded state is untouched.
+        // previous prompt's conv history and SSM state before recording (mirrors the CPU host). Threaded state is untouched. Before the owner bind.
         if (_activeSsm is null && positions[0] == 0)
             ResetSequenceState();
         BindLoraOwners(kvCache, positions[0] > 0);   // #2143: before any recording; refuses a foreign continuation
@@ -860,12 +867,6 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         int headDim = Config.HeadDim;
         float eps = Config.NormEpsilon;
 
-        bool scratchResized = _state.EnsureCapacity(seqLen);
-        if (scratchResized)
-            InvalidateKernelCaches();
-        EnsureRoutingCapture(seqLen);   // test seam (#2143); a bool check when off
-
-        ValidateTokenIds(tokenIds);
         UploadPositions(positions);
 
         _submit.Begin();

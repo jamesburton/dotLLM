@@ -626,6 +626,13 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         int seqLen = tokenIds.Length;
         if (seqLen == 0 || seqLen != positions.Length)
             throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
+        // The position check ForwardCore repeats, first (#2539): a refused forward leaves the model-owned SSM state as it was.
+        for (int i = 0; i < positions.Length; i++)
+        {
+            if ((uint)positions[i] >= (uint)Config.MaxSequenceLength)
+                throw new ArgumentOutOfRangeException(nameof(positions),
+                    $"Position {positions[i]} at index {i} exceeds max sequence length {Config.MaxSequenceLength}.");
+        }
         // #1786: a forward on the model-owned SSM state that starts at position 0 is a new sequence (with or without a KV cache, #2531): drop the
         // previous prompt's conv history and SSM state first. A caller-threaded state (_activeSsm) is never touched.
         if (_activeSsm is null && positions[0] == 0)

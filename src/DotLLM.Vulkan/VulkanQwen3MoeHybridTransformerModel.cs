@@ -802,16 +802,6 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
                     $"Position {positions[i]} at index {i} exceeds max sequence length {maxSeq}.");
         }
 
-        // Argument checks come first (#2539 review): a refused forward leaves the model-owned state as it was.
-        // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): drop the previous prompt's model-owned
-        // GDN + conv state before recording. Mirrors the CPU host; a caller-threaded state is never touched.
-        if (gdnState is null && positions[0] == 0)
-            ResetSequenceState();
-
-        // Any other forward moves the model-owned GDN state on, so earlier row snapshots no longer describe it (#1188).
-        if (ReferenceEquals(gdnCache, _gdnCache) && _rowSnaps is not { Rows: > 0 })
-            _rowSnapValid = 0;
-
         bool resized = _state.EnsureCapacity(seqLen);
         // An eager KV growth between forwards (a session's TryGrowTo, issue #1919) frees and re-creates the K/V buffers: drop the
         // handle-keyed descriptor caches, a recycled handle would otherwise bind a set naming the freed buffer and read zeros.
@@ -822,6 +812,16 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : IModel, IVulk
         // row of a long prefill. Resolved before any recording: growing the buffer invalidates the descriptor caches.
         int headRows = seqLen <= _allRowLogitsLimit ? seqLen : 1;
         var logitsBuf = headRows == 1 ? _state.Logits : EnsureMultiRowLogits(headRows, vocabSize);
+
+        // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): drop the previous prompt's model-owned
+        // GDN + conv state before recording. Mirrors the CPU host; a caller-threaded state is never touched. Only here, after the argument checks and the scratch, K/V and
+        // multi-row logits growth above (#2539): a refused forward leaves the state as it was. Before the fused single-token decode below, which a position-0 forward can take.
+        if (gdnState is null && positions[0] == 0)
+            ResetSequenceState();
+
+        // Any other forward moves the model-owned GDN state on, so earlier row snapshots no longer describe it (#1188).
+        if (ReferenceEquals(gdnCache, _gdnCache) && _rowSnaps is not { Rows: > 0 })
+            _rowSnapValid = 0;
 
         UploadPositions(positions);
 

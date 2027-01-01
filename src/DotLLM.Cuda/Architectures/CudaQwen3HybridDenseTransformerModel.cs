@@ -1564,7 +1564,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// runs the final RMSNorm/lm_head/MTP-capture tail — a head-only instance has none of those
     /// weights loaded (see <see cref="LoadHeadFromGguf"/>'s remarks).
     /// </remarks>
-    internal ITensor ForwardHead(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache)
+    /// <param name="resetSequence">A new sequence (#1786, #2531): the model-owned GDN state is re-zeroed once the K/V claim is admitted, never before it (#2539).</param>
+    internal ITensor ForwardHead(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache, bool resetSequence = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (!_isHeadOnly)
@@ -1589,7 +1590,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
                     $"Position {positions[i]} at index {i} exceeds max sequence length {maxSeq}.");
         }
 
-        AdvanceKvHandleAndSyncLengths(kvCache, positions);
+        AdvanceKvHandleAndSyncLengths(kvCache, positions);   // the K/V claim and its admission: a refusal comes before any state moves (#2539)
+        if (resetSequence) ResetSequenceState();
         // Any forward moves the model-owned GDN state on, so earlier row snapshots no longer
         // describe it (issue #473). ForwardWithRecurrentSnapshots re-validates after it returns.
         _rowSnapshotValidRows = 0;
@@ -2265,20 +2267,20 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         DrainReleasedLoraOnBasePath();   // #2143: a released adapter's staged copy goes under base-only traffic too
         // Argument checks come first (#2539 review): a refused forward leaves the model-owned state as it was. ForwardTile repeats them per tile.
         ValidateForwardArguments(tokenIds, positions);
-        // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): drop the previous prompt's model-owned
-        // GDN + conv state and its row snapshots first (mirrors the CPU host).
-        if (positions[0] == 0)
-            ResetSequenceState();
+        // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): the previous prompt's model-owned
+        // GDN + conv state and its row snapshots are dropped (mirrors the CPU host). NOT here: the first tile does it once its K/V claim and scratch are admitted
+        // (#2539), so a refused forward (a second handle's storage, its scratch) leaves the state, and the first handle's sequence, exactly as they were.
+        bool resetSequence = positions[0] == 0;
 
         // DFlash (#1175): the state rides on a field for the call, every tile captures and injects its own taps.
         _dflashCall = _dflash is not null ? mtpState as DFlashMtpState : null;
-        try { return ForwardCoreTiled(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState as CudaMtpState); }
+        try { return ForwardCoreTiled(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly, mtpState as CudaMtpState, resetSequence); }
         finally { _dflashCall = null; }
     }
 
     private ITensor? ForwardCoreTiled(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly,
-                           CudaMtpState? mtpCapture)
+                           CudaMtpState? mtpCapture, bool resetSequence)
     {
         int chunk = PrefillChunkTokens;
         int total = tokenIds.Length;
@@ -2288,7 +2290,7 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         {
             _tapFinalTile = true;
             return ForwardTile(tokenIds, positions, deviceId, kvCache, lastTokenLogitsOnly,
-                               mtpCapture, produceLogits: true);
+                               mtpCapture, produceLogits: true, resetSequence);
         }
 
         ITensor? logits = null;
@@ -2307,7 +2309,8 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
                 _tapFinalTile = isFinal;
                 logits = ForwardTile(tokenIds.Slice(offset, len), positions.Slice(offset, len),
                                      deviceId, kvCache, lastTokenLogitsOnly: true,
-                                     mtpCapture, produceLogits: isFinal || mtpCapture is not null || _dflashCall is not null);
+                                     mtpCapture, produceLogits: isFinal || mtpCapture is not null || _dflashCall is not null,
+                                     resetSequence: resetSequence && offset == 0);
                 if (_tapAborted)
                 {
                     logits?.Dispose();
@@ -2332,11 +2335,13 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
     /// <see cref="CudaQwen3HybridDenseForwardState.HiddenState"/> in place.
     /// <paramref name="produceLogits"/> is false only for a non-final tile, which runs purely to
     /// advance the KV-cache and the GDN state; it returns <see langword="null"/>.
+    /// <paramref name="resetSequence"/> (the first tile of a forward at position 0) re-zeroes the model-owned recurrent state, AFTER every
+    /// admission that precedes the layer loop (#2539).
     /// </summary>
     [SkipLocalsInit]
     private ITensor? ForwardTile(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions,
                            int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly,
-                           CudaMtpState? mtpCapture, bool produceLogits)
+                           CudaMtpState? mtpCapture, bool produceLogits, bool resetSequence)
     {
         ValidateForwardArguments(tokenIds, positions);
         int seqLen = tokenIds.Length;
@@ -2352,7 +2357,10 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel : IModel
         float eps = Config.NormEpsilon;
         int maxSeq = Config.MaxSequenceLength;
 
-        AdvanceKvHandleAndSyncLengths(kvCache, positions);
+        AdvanceKvHandleAndSyncLengths(kvCache, positions);   // the K/V claim: its admission (and a new owner's scratch pre-warm) refuses here, before any state moves
+        // #1786 / #2531 / #2539: a new sequence. Only now, once the claim (and a new owner's scratch) is admitted, is the model-owned state re-zeroed.
+        // Before the commit below: the reset drops any pending verify rows together with the state they described.
+        if (resetSequence) ResetSequenceState();
         // #1194: the last read-only verify left the model-owned GDN state untouched; its accepted rows (all, unless a rollback said
         // otherwise) are replayed on this stream before the forward reads it. ForwardWithRecurrentSnapshots re-validates after it returns.
         CommitPendingRows(synchronize: false);

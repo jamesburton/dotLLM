@@ -340,6 +340,12 @@ public sealed unsafe partial class VulkanLfm3TransformerModel : IModel
         if (adapter is not null && LoraScale.IsZero(adapter)) adapter = null;
         // The upload (and its device-memory admission) runs BEFORE the conv state is reset or bound: a refused upload leaves the state, its history and its owner as they were.
         var prepared = adapter is null ? null : _host.PrepareLoraAdapter(adapter, T, LoraSiteContract);
+        // So does the K/V growth for the whole forward (#2539): a refused growth leaves the conv state (another handle's sequence) as it was. Sized for every row
+        // (a row-sliced prefill needs them all anyway), so each slice's own PrepareForForward in Run is a no-op. The per-row scratch stays per slice: sizing it for
+        // the whole prompt would undo the slicing's footprint.
+        if (VulkanNemotronHKvCache.PrepareForForward(kvCache, VulkanNemotronHKvCache.PositionsEnd(positions), ref _seenKvBufferEpoch,
+                growthHeadroom: VulkanNemotronHKvCache.ForwardGrowthHeadroom(T)))
+            InvalidateForwardCaches();
         // #1786: a forward on the model-owned conv state that starts at position 0 is a new sequence (with or without a KV cache, #2531): drop the
         // previous prompt's short-conv history first (mirrors the CPU host). A caller-threaded state is never touched.
         if (state is null && positions[0] == 0)
@@ -426,6 +432,12 @@ public sealed unsafe partial class VulkanLfm3TransformerModel : IModel
         return last;
     }
 
+    /// <summary>Drops every handle-keyed descriptor cache a forward binds (a recycled scratch or K/V handle must not bind a stale set).</summary>
+    private void InvalidateForwardCaches()
+    {
+        _host.Q4InvalidateCaches(); _gateMul.InvalidateDescriptorCache(); _gqaFlash?.InvalidateDescriptorCache(); _host.LfmInvalidateLoraCaches();
+    }
+
     private ITensor Run(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache)
     {
         int T = tokenIds.Length;
@@ -445,7 +457,7 @@ public sealed unsafe partial class VulkanLfm3TransformerModel : IModel
                 growthHeadroom: VulkanNemotronHKvCache.ForwardGrowthHeadroom(T)))
             resized = true;
 
-        if (resized) { _host.Q4InvalidateCaches(); _gateMul.InvalidateDescriptorCache(); _gqaFlash?.InvalidateDescriptorCache(); _host.LfmInvalidateLoraCaches(); }
+        if (resized) InvalidateForwardCaches();
         _host.Q4UploadPositions(positions);
 
         var submit = _host.Q4Submit;
