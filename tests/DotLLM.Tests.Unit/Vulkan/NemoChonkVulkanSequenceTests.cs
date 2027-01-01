@@ -224,11 +224,12 @@ public sealed class NemoChonkVulkanSequenceTests
 
     /// <summary>RED ARMS of (b): a per-row state / K-V / position index bug in the batched path changes the logits.</summary>
     [SkippableTheory]
-    [InlineData(NemoChonkVkMutant.BatchStateRowShift)]
-    [InlineData(NemoChonkVkMutant.BatchKvRowShift)]
-    [InlineData(NemoChonkVkMutant.BatchPositionRowShift)]
-    public void BatchedDecodeRows_WithAPerRowIndexBug_Differ(NemoChonkVkMutant mutant)
+    [InlineData("BatchStateRowShift")]
+    [InlineData("BatchKvRowShift")]
+    [InlineData("BatchPositionRowShift")]
+    public void BatchedDecodeRows_WithAPerRowIndexBug_Differ(string mutantName)
     {
+        var mutant = Enum.Parse<NemoChonkVkMutant>(mutantName);
         using var f = Open();
         int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
         int[] pre = [P, 17, 12, 9];   // every row past the dense threshold so the indexer and the attention both see a wrong position
