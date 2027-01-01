@@ -655,6 +655,32 @@ A/B of one buffer's memory type.
   buffer on this box: MTP hidden rows, K/V snapshot reads, vision / embedding outputs, routing captures), the DSpark drafter's token and logits buffers, the Mamba-3 `Proj`
   buffer (read back every layer of every forward), the Gemma 4 MTP and hidden-state stagings and the query-relevance accumulator.
 
+### 2.16 Neutrino-2 on CUDA vs Vulkan, RTX 3060 (#2510)
+
+Source: issue #2510 (phase 3 of #2494), 2027-01-01, host `framework` (RTX 3060 12 GB), branch `issue/2510-neutrino2-cuda` (its Vulkan code is `origin/dev` 9b4a8cce5; the released build
+`dotllm-rel6989` is a second Vulkan arm). Same session, alternating arms, each arm a fresh process, greedy, fixed prompt. The card was shared with other agents: the figures below are from
+runs with the lock list and `nvidia-smi --query-compute-apps` clean before and after; runs another process was seen to overlap were discarded (they read 25-33 pp / 8-14 tg on CUDA).
+Nothing outside dotLLM reads the container here (the Fermion runtime comparison is phase 5).
+
+`dotllm run <dir> --prompt-file ... -n 128 -t 0 --json`, 22-token prompt, 128 generated tokens, order Vulkan (release), CUDA, Vulkan (branch), CUDA, Vulkan (release):
+
+| arm | prefill tok/s (22 tokens) | decode tok/s |
+|---|---|---|
+| Neutrino-2, dotLLM Vulkan (3 runs) | 21.3-27.5 | 13.8-15.0 |
+| Neutrino-2, dotLLM CUDA (#2510, 2 runs) | 31.8-32.3 | 15.45-15.51 |
+
+Longer prefill, CUDA only: 39.9 tok/s on a 197-token prompt (2 runs, decode 15.43-15.45). Test bench (`Neutrino2CudaTests.Bench_Pp512Tg128_CudaAgainstVulkan`, `DOTLLM_N2_BENCH=1`, one
+warm-up discarded, 3 repetitions): pp512 41.4 / 41.2 / 41.0 and tg128 12.7 / 14.5 / 15.1 in one run, pp512 24.8 / 41.0 / 40.4 and tg128 13.5 / 15.4 / 15.5 in another (the low first
+repetitions are unexplained; an overlap inside the run cannot be excluded). Through `dotllm serve` (chat template, thinking split): 35.3 tok/s prefill on 51 tokens, 15.5 tok/s decode.
+
+- **Vulkan has no long-prefill figure on this card: it fails.** The 197-token prompt and the bench's 512-token forward end in `VK_ERROR_DEVICE_LOST` on the RTX 3060, on this branch and
+  on the released build alike (4 of 4 attempts), so the defect predates this work. Not investigated here; the 22-token prompt runs.
+- CUDA is 1.03-1.12x Vulkan on decode and 1.2-1.5x on the short prefill: parity, not a speed-up. CUDA decode is flat at 15.5 tok/s (64.6 ms per token) while prefill costs 24-25 ms per token for the
+  same per-token kernel work, so about 40 ms of a decode step is not kernel arithmetic. The likely cause is the number of small kernel launches per token (48 layer visits, each several dozen
+  launches; the four loop controllers alone are 20 per loop-layer visit): **a hypothesis, not confirmed by a stage profile** (`DOTLLM_N2_CUDA_PROFILE=1` exists and was not run: no uncontended window).
+- An opt-in composite trellis table (one gather per step instead of two) read slower, about 33 pp512, in runs another process overlapped; its clean A/B is open.
+- Memory: 4,821 MiB planned at the default chunk, 6,182 MiB free after the load (section "CUDA decoders" of NEUTRINO2_FORMAT.md).
+
 ## 3. RTX 3060 12 GB, CUDA
 
 ### 3.1 Recursive Flint Q4_1 on an RTX 3060 12 GB (CUDA, MoE offload)
@@ -971,3 +997,5 @@ Gaps and stale rows, each of which a reader could mistake for a current figure:
 16. **Inkling-2-Mini NVFP4 and Neutrino-2 on Vulkan in a healthy session** (2.14, 2.15): on 2026-12-31 the 17.5 GB NVFP4 model ran at 12-14 tok/s tg128 (30-31 on 12-30) from
     its second minute in a process, on `origin/dev` as well as on the #2523 branch; Neutrino-2 ran at 17-18 (22). Cause not established (a 16 GB WSL VM and Docker were resident; the 4.8 GB
     Neutrino-2 and the Olala model did not decay). The #2523 A/B ratios were taken inside that state.
+17. **Neutrino-2 CUDA vs Vulkan on the RTX 3060** (2.16): re-measure once (a) the Vulkan device loss on prompts of about 200 tokens and more is fixed, so pp512 has a Vulkan arm,
+    (b) the CUDA stage profile has been taken on an uncontended card, (c) the composite-table A/B is run clean. The card was shared during 2.16.

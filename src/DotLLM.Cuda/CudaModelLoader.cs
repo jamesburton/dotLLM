@@ -43,6 +43,23 @@ public static class CudaModelLoader
     }
 
     /// <summary>
+    /// Neutrino-2 on the CUDA Inkling 2 host straight from its two containers (#2510), on device <paramref name="deviceId"/>. The model owns both containers
+    /// (on a failed load the caller keeps them).
+    /// </summary>
+    /// <param name="config">The config from the Mac container's embedded HF config.</param>
+    /// <param name="mac">The Mac container.</param>
+    /// <param name="srv">The server container.</param>
+    /// <param name="deviceId">CUDA device ordinal.</param>
+    /// <param name="ptxDir">PTX directory, or null to auto-detect.</param>
+    /// <returns>The model and its KV-cache factory.</returns>
+    public static (IModel Model, Func<int, IKvCache> KvCacheFactory) CreateNeutrino2(
+        ModelConfig config, DotLLM.Models.Neutrino2.Neutrino2Weights mac, DotLLM.Models.Neutrino2.Neutrino2Weights srv, int deviceId = 0, string? ptxDir = null)
+    {
+        var model = Architectures.CudaInkling2TransformerModel.LoadNeutrino2(mac, srv, config, deviceId, ptxDir);
+        return (model, size => model.CreateKvCacheHandle(size));
+    }
+
+    /// <summary>
     /// Creates the architecture-appropriate CUDA <see cref="IModel"/> for an already-opened
     /// GGUF file. This is THE per-architecture CUDA dispatch point — the mirror of
     /// <see cref="ModelLoader.CreateCpuModelFromGguf"/>, and CLI commands plus the server call
