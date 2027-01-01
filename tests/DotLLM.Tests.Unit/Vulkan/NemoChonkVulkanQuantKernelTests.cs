@@ -448,7 +448,8 @@ public sealed unsafe class NemoChonkVulkanQuantKernelTests
             }
         double ok = Math.Sqrt(sumOk / sumBound), rowCtl = Math.Sqrt(sumRow / sumBound), tokCtl = Math.Sqrt(sumTok / sumBound);
         _output.WriteLine($"{qt} GEMM [{M} x {K}] x {N} tokens: worst |err| / bound {worst:F3}, RMS err / RMS bound {ok:F3}; controls: next weight row {rowCtl:F1}, previous token {tokCtl:F1}");
-        Assert.True(worst < 1, $"{qt}: worst error {worst:F3} of the F16-operand bound");
+        // Measured on gfx1151: worst 0.050-0.066 of the bound, controls 53-61.
+        Assert.True(worst < 0.25, $"{qt}: worst error {worst:F3} of the F16-operand bound");
         Assert.True(rowCtl > 20 && tokCtl > 20, $"{qt}: a shifted reference is not distinguishable (row {rowCtl:F1}, token {tokCtl:F1})");
     }
 }
