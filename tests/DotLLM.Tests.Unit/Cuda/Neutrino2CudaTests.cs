@@ -29,6 +29,12 @@ public sealed unsafe class Neutrino2CudaTests
     /// <summary>Mean KL vs the CPU reference over the parity tokens: the bound the Vulkan F16-activation arm uses (<c>Neutrino2VulkanTests.GroupParity_MatchesCpuReference</c>, "All").</summary>
     private const double CpuParityBound = 8e-3;
 
+    /// <summary>
+    /// The tighter bound this host is held to, from the RTX 3060 measurement (1.24e-4, bit-reproducible run to run; the Vulkan F16 arm measures 1.2e-4 on its own hardware): the F16-activation noise
+    /// floor with 1.6x headroom. It exists because the Vulkan bound cannot see a dropped EoRA correction (3.4e-4 on these tokens, a surviving mutant at 8e-3); every mutant must fail THIS bound.
+    /// </summary>
+    private const double MeasuredParityBound = 2e-4;
+
     private readonly ITestOutputHelper _out;
     public Neutrino2CudaTests(ITestOutputHelper output) => _out = output;
 
@@ -166,8 +172,8 @@ public sealed unsafe class Neutrino2CudaTests
     }
 
     /// <summary>
-    /// The whole model against the CPU reference on 32 oracle tokens (one prefill chunk), within the Vulkan F16-activation bound; then every kernel mutant on the same loaded model, each of
-    /// which must FAIL that same bound (the production assertion, unmodified, rejects the defect). A mutant that survives fails the test.
+    /// The whole model against the CPU reference on 32 oracle tokens (one prefill chunk), within the Vulkan F16-activation bound and the tighter measured one; then every kernel mutant on the
+    /// same loaded model, each of which must FAIL the measured bound (the production assertion, unmodified, rejects the defect). A mutant that survives fails the test.
     /// </summary>
     [SkippableFact]
     public void Parity_MatchesCpuReference_AndEveryKernelMutantFails()
@@ -183,6 +189,7 @@ public sealed unsafe class Neutrino2CudaTests
         var real = Compare(cpu, Run(), ids.Length, V);
         _out.WriteLine($"CUDA vs CPU [None]: mean KL {real.Mean:E3}, max {real.Max:E3}, top-1 {real.Top1}/{ids.Length}");
         Assert.True(real.Mean < CpuParityBound, $"mean KL vs CPU {real.Mean:E3} >= {CpuParityBound}");
+        Assert.True(real.Mean < MeasuredParityBound, $"mean KL vs CPU {real.Mean:E3} >= the measured bound {MeasuredParityBound}");
 
         var survivors = new List<string>();
         foreach (var mutant in new[] { N2KernelMutant.TrellisRotationPlusOne, N2KernelMutant.TrellisSignBitDropped, N2KernelMutant.TrellisWindowShifted, N2KernelMutant.TrellisAlphaNextRow,
@@ -195,7 +202,8 @@ public sealed unsafe class Neutrino2CudaTests
             catch (InvalidOperationException ex) when (ex.Message.Contains("non-finite")) { r = (double.PositiveInfinity, double.PositiveInfinity, 0); }   // the host's finite guard is also a rejection
             finally { m.Model.Neutrino2Mutant = N2KernelMutant.None; }
             _out.WriteLine($"CUDA vs CPU [{mutant}]: mean KL {r.Mean:E3}, max {r.Max:E3}, top-1 {r.Top1}/{ids.Length}");
-            if (r.Mean < CpuParityBound) survivors.Add($"{mutant} ({r.Mean:E3})");
+            if (r.Mean < MeasuredParityBound) survivors.Add($"{mutant} ({r.Mean:E3})");
+            else if (r.Mean < CpuParityBound) _out.WriteLine($"  note: {mutant} fails only the measured bound {MeasuredParityBound} (it is inside the Vulkan bound {CpuParityBound})");
         }
         // the real kernels again after the mutants: the switch is clean and the forward is deterministic
         var again = Compare(cpu, Run(), ids.Length, V);
