@@ -532,8 +532,8 @@ are F16 with F32 accumulation; the logits are F32.
 
 Memory on an RTX 3060 (12,288 MiB): the load plan is 4,784 MiB at a 32-token chunk and 4,821 MiB at the default 128 (expert banks 3,928.4, attention 332.2, vocabulary 271.9,
 side 44.8, tables 0.2, local KV rings 165-182, global KV 32 at 1,024 positions, scratch 7-30); 6,182-6,210 MiB are free after the load. The 8 global K/V slots grow by
-doubling at 36,864 B per position: 32 K positions add 1,152 MiB (2,304 MiB transiently while a slot is copied to its doubled buffer is NOT needed: slots grow one at a time, 288 MiB peak),
-so weights plus a 32 K context use about 6.0 GiB. Admission is one check on the whole plan before the first upload, and every later growth is admitted against free VRAM: a contended card
+doubling at 32 MiB per 1,024 positions (F16), so a 32 K context adds 1,024 MiB (computed from the plan, not run): weights plus 32 K of context are about 5.8 GiB of the 12.
+Admission is one check on the whole plan before the first upload, and every later growth is admitted against free VRAM: a contended card
 refuses by name (seen during the bench when another process held 10 GB) and never spills.
 
 Load route: mmap -> `cuMemcpyHtoD` per entry (the existing CUDA loader route, a driver-staged host bounce of the stored bytes; there is no DirectStorage-to-CUDA path in this tree, rule 3
