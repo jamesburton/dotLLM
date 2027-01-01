@@ -1,4 +1,8 @@
 using DotLLM.Core.Attention;
+using DotLLM.Core.Configuration;
+using DotLLM.Engine;
+using DotLLM.Engine.Scheduler;
+using DotLLM.Tokenizers.Bpe;
 using DotLLM.Core.Models;
 using DotLLM.Models.Gguf;
 using DotLLM.Vulkan;
@@ -189,5 +193,43 @@ public sealed class NemoChonkVulkanSequenceTests
             Assert.True(f.Vk.AdmissibleSequences(1024, 8) >= 1);
         }
         finally { kv.Dispose(); st.Dispose(); }
+    }
+
+    /// <summary>
+    /// Server path: four concurrent requests through <see cref="ContinuousBatchSchedulerService"/> (no longer clamped to one active sequence) equal the serial
+    /// <see cref="TextGenerator"/> greedy tokens, really run concurrently, and release every per-sequence buffer when they finish.
+    /// </summary>
+    [SkippableFact]
+    public async Task Scheduler_ConcurrentRequests_MatchSerialTextGenerator()
+    {
+        using var f = Open();
+        var tok = GgufBpeTokenizerFactory.Load(f.File.Metadata);
+        string corpus = System.IO.File.ReadAllText(Path.Combine(Path.GetDirectoryName(NemoChonkVulkanTests.TinyPath)!, "tiny-corpus.txt"));
+        string[] prompts = [.. Enumerable.Range(0, 4).Select(i => corpus.Substring(i * 37 % Math.Max(1, corpus.Length - 200), 120 + 13 * i))];
+        var opts = new InferenceOptions { Temperature = 0, MaxTokens = 16 };
+        Func<DotLLM.Core.Models.ModelConfig, int, IKvCache> factory = (_, size) => f.Vk.CreateKvCacheHandle(size);
+        var gen = new TextGenerator(f.Vk, tok, factory, mtpEnabled: false);
+        int[][] serial = [.. prompts.Select(p => gen.Generate(p, opts).GeneratedTokenIds)];
+        f.Vk.ResetSequenceState();
+        Assert.Contains(serial, s => s.Length > 4);
+
+        using var service = new ContinuousBatchSchedulerService(f.Vk, tok, factory, registerTelemetryProviders: false);
+        using var cts = new CancellationTokenSource();
+        Task loop = service.RunLoopAsync(cts.Token);
+        try
+        {
+            async Task<InferenceResponse[]> Round() => await Task.WhenAll(prompts.Select(p => service.EnqueueAsync(new InferenceRequest { TokenIds = tok.Encode(p), Options = opts }))).WaitAsync(TimeSpan.FromMinutes(2));
+            var got = await Round();
+            for (int i = 0; i < prompts.Length; i++)
+                Assert.True(serial[i].AsSpan().SequenceEqual(got[i].GeneratedTokenIds), $"request {i}: scheduler [{string.Join(',', got[i].GeneratedTokenIds)}] != serial [{string.Join(',', serial[i])}]");
+            long warm = f.Device.LiveAllocationCount;
+            for (int r = 0; r < 2; r++)
+            {
+                var again = await Round();
+                for (int i = 0; i < prompts.Length; i++) Assert.True(serial[i].AsSpan().SequenceEqual(again[i].GeneratedTokenIds), $"round {r} request {i} diverged");
+            }
+            Assert.Equal(warm, f.Device.LiveAllocationCount);
+        }
+        finally { cts.Cancel(); try { await loop; } catch (OperationCanceledException) { } }
     }
 }
