@@ -56,8 +56,9 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : ICloverBlock
                 $"GdnState NumGdnLayers ({typed.NumGdnLayers}) does not match model GDN-layer count ({_gdnCache.NumGdnLayers}).", nameof(gdnState)),
             _ => throw new ArgumentException($"Qwen3MoeHybridTransformerModel requires a CPU GdnStateCache; got {gdnState.GetType().Name}.", nameof(gdnState)),
         };
-        // Same new-sequence rule as the causal forward (#1786): nothing is committed at position 0, so a stale model-owned state is dropped.
-        if (kvCache is null && gdnState is null && startPosition == 0)
+        // Same new-sequence rule as the causal forward (#1786, with or without a KV cache #2531): nothing is committed at position 0, so a
+        // stale model-owned state is dropped.
+        if (gdnState is null && startPosition == 0)
             ResetSequenceState();
 
         Span<int> positions = T <= 64 ? stackalloc int[T] : new int[T];

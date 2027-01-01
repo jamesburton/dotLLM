@@ -22,7 +22,7 @@ namespace DotLLM.Tests.Unit.Cuda;
 [Collection(CudaCollection.Name)]
 public sealed unsafe class CudaQwen35MoeRealModelTests(ITestOutputHelper output)
 {
-    private static string? FindGguf()
+    internal static string? FindGguf()
     {
         string? env = TestModelSizeCap.EnvPath("DOTLLM_HOLO4_35B_GGUF");
         if (!string.IsNullOrEmpty(env)) return File.Exists(env) ? TestModelSizeCap.Gate(env) : null;   // #2450
@@ -65,6 +65,7 @@ public sealed unsafe class CudaQwen35MoeRealModelTests(ITestOutputHelper output)
         SkipUnlessReady("wiki-c256.kld", out string ptx);
         using var gguf = GgufFile.Open(FindGguf()!);
         using var cuda = Load(gguf, ptx, nCpuMoe, 256, out var cfg);
+        CudaMoeSplitWarmup.Calibrate(cuda, cfg.VocabSize, 256, output);   // #2531
         var kv = cuda.CreateKvCache(256);
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var s = Qwen4Exp35BRealModelTests.Score((ids, at) =>
@@ -90,10 +91,8 @@ public sealed unsafe class CudaQwen35MoeRealModelTests(ITestOutputHelper output)
     [SkippableFact]
     public void Cuda_ExpertMmq_PairedKl_VsWiden()
     {
-        // Opt-in (DOTLLM_HOLO4_PAIRED_KL=1): on the RTX 3060 (28 CPU layers, constants split) the SAME arm repeated gives different logits for essentially every element
-        // (widen 178.7M / mmq 178.6M of 190.6M compared), so the control fails before any MMQ-vs-widen comparison can mean anything. Cause not found (not the MMQ toggle: widen vs widen
-        // fails too); the Qwen4 pp2048 repeat is bit-identical with the same split mode, so it is specific to this host/model pairing. Kept as a probe, not run by default.
-        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_HOLO4_PAIRED_KL") == "1", "probe, known to fail its repeat control on Holo4 (see the comment)");
+        // Opt-in (DOTLLM_HOLO4_PAIRED_KL=1). The earlier repeat-control failure was recurrent state carried between passes (#2531); each pass now resets first and a warm-up pass runs before the compared ones.
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_HOLO4_PAIRED_KL") == "1", "opt-in probe (DOTLLM_HOLO4_PAIRED_KL=1)");
         SkipUnlessReady("", out string ptx);
         var priorMode = MoeSplitCostModel.ModeByDefault;
         bool priorMmq = CudaKernels.DisableMoeMmq;
@@ -117,6 +116,7 @@ public sealed unsafe class CudaQwen35MoeRealModelTests(ITestOutputHelper output)
             float[][] Pass(bool disableMmq)
             {
                 CudaKernels.DisableMoeMmq = disableMmq;
+                cuda.ResetSequenceState();   // #2531: explicit per-pass reset (a fresh KV cache alone used to keep the previous pass's recurrent state)
                 var kv = cuda.CreateKvCache(W * Windows);
                 var rows = new float[Windows][];
                 for (int w = 0; w < Windows; w++)
@@ -130,8 +130,10 @@ public sealed unsafe class CudaQwen35MoeRealModelTests(ITestOutputHelper output)
                 return rows;
             }
             static int Diff(float[][] a, float[][] b) { int d = 0; for (int w = 0; w < a.Length; w++) for (int i = 0; i < a[w].Length; i++) if (BitConverter.SingleToInt32Bits(a[w][i]) != BitConverter.SingleToInt32Bits(b[w][i])) d++; return d; }
+            _ = Pass(true);   // #2531 warm-up (first-touch of scratch, ring and expert pages); the split is Fixed, so there is no calibration round to wait for
             var widen = Pass(true);
             int widenRepeatDiff = Diff(widen, Pass(true));     // control: the same arm twice must be bit-identical (the split is pinned to constants)
+            _ = Pass(false);
             var mmq = Pass(false);
             int mmqRepeatDiff = Diff(mmq, Pass(false));
             double klSum = 0, klMax = 0; long n = 0, top1 = 0;

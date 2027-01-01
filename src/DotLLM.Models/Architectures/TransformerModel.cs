@@ -5260,10 +5260,18 @@ public sealed unsafe partial class TransformerModel : IModel, IEmbeddingModel, D
             else
             {
                 // Generic dequant fallback for any supported quant type (Q4_K, Q5_K, Q6_K, Q5_0, etc.)
-                long rowBytes = Dequantize.RowByteSize(hiddenSize, qt);
-                long rowOffset = (long)tokenId * rowBytes;
-                nint rowPtr = embPtr + (nint)rowOffset;
-                Dequantize.ToFloat32(rowPtr, hiddenSize, qt, destSpan);
+                if (EmbeddingRowDecoder.Supports(qt))
+                {
+                    // #2538: addressed by element, so a row that is not a whole number of blocks (hidden % 256 != 0 on a K-quant) is read correctly.
+                    EmbeddingRowDecoder.DecodeRow(embPtr, qt, hiddenSize, tokenId, destSpan);
+                }
+                else
+                {
+                    long rowBytes = Dequantize.RowByteSize(hiddenSize, qt);
+                    long rowOffset = (long)tokenId * rowBytes;
+                    nint rowPtr = embPtr + (nint)rowOffset;
+                    Dequantize.ToFloat32(rowPtr, hiddenSize, qt, destSpan);
+                }
             }
 
             if (embLora is { } ew) ModelSiteLora.AddEmbeddingRow(adapter!, in ew, tokenId, destSpan, embG);

@@ -16,7 +16,7 @@ namespace DotLLM.Tests.Unit.Models.Architectures;
 /// across two sequences — where a shared model-owned <c>_ssmCache</c> would corrupt the recurrent
 /// state — and asserts per-seq parity. Uses a tiny synthetic SSM/FFN hybrid (no attention ⇒ no KV).
 /// </summary>
-public sealed unsafe class NemotronHTransformerModelRecurrentBatchTests
+public sealed unsafe class NemotronHTransformerModelRecurrentBatchTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     private const int HiddenSize = 16;
     private const int VocabSize = 8;
@@ -257,6 +257,23 @@ public sealed unsafe class NemotronHTransformerModelRecurrentBatchTests
         float max = 0;
         for (int i = 0; i < x.Length; i++) max = MathF.Max(max, MathF.Abs(x[i] - y[i]));
         return max;
+    }
+
+    /// <summary>
+    /// #2531: the same rule with a KV cache. A position-0 forward on the model-owned SSM state starts a new sequence even when the caller
+    /// hands it a fresh (or rewound) KV cache; a continuation, a checkpoint restore and a caller-threaded state keep theirs. Shared arms:
+    /// <see cref="DotLLM.Tests.Unit.Models.FreshKvCacheResetsRecurrentStateTests.Check(IModel, Func{DotLLM.Engine.KvCache.SimpleKvCache}, int, Func{int[], int, DotLLM.Engine.KvCache.SimpleKvCache, IRecurrentSequenceState, float[]}?, Action{string}?)"/>.
+    /// </summary>
+    [Fact]
+    public void FreshCachePositionZero_StartsFromZeroRecurrentState()
+    {
+        var kinds = new[] { HybridLayerKind.Ssm, HybridLayerKind.Attention, HybridLayerKind.Ssm };
+        using var fix = NemotronHFixture.Build(kinds, seed: 41);
+        using var model = Build(fix);
+        DotLLM.Tests.Unit.Models.FreshKvCacheResetsRecurrentStateTests.Check(model,
+            () => new DotLLM.Engine.KvCache.SimpleKvCache(kinds.Length, NumKvHeads, HeadDim, MaxSeqLen), VocabSize,
+            (ids, first, kv, st) => AllRows(model.Forward(ids, Enumerable.Range(first, ids.Length).ToArray(), -1, kv, (ISsmState)st)),
+            output.WriteLine);
     }
 
     // ── Helpers ──

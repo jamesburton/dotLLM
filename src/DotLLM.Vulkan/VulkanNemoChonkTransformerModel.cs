@@ -115,6 +115,10 @@ internal enum NemoChonkVkMutant
     GroupedCombineUnweighted,
     /// <summary>Grouped expert prefill (#2501): the combine reads slot (s + 1) mod top-k's expert row for slot s (a permutation off-by-one).</summary>
     GroupedCombineSlotShift,
+    /// <summary>K-quant / IQ-codebook kernels (#2525): the last 8-element chunk of every weight row dropped.</summary>
+    KqDropLastChunk,
+    /// <summary>K-quant / IQ-codebook kernels (#2525): the two quads of every 8-element chunk swapped (a wrong element order inside the block).</summary>
+    KqSwapQuads,
     /// <summary>Dense prefill GEMM (#2505): the clamped relu^2 epilogue is not applied after the GEMM.</summary>
     DenseGemmSkipEpilogue,
     /// <summary>Dense prefill GEMM (#2505): the residual add (shared down + routed term) is not applied after the GEMM.</summary>
@@ -290,23 +294,28 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     // ───────────────────────────── loading ─────────────────────────────
 
     /// <summary>
-    /// Whole-file pre-scan (before any weight is uploaded): every trunk tensor whose quantization type the Vulkan forward cannot read in place, grouped by type
-    /// with the first tensor name and a count. The per-tensor checks in <c>BuildFromGguf</c> still fire for the finer shape / placement rules (#2525).
-    /// Null when every tensor type is one the forward reads (Q8_0, MXFP4, F32 where it is declared).
+    /// Whole-file pre-scan (before any weight is uploaded): every trunk tensor whose quantization type the Vulkan forward cannot read in place IN ITS ROLE
+    /// (<see cref="RoleReads"/>), grouped by role and type with the first tensor name and a count. The per-tensor checks in <c>BuildFromGguf</c> still fire for
+    /// the finer shape / placement rules (#2525). Null when every tensor is readable.
     /// </summary>
     internal static string? UnsupportedWeightSummary(IEnumerable<(string Name, QuantizationType Type)> weights, int trunkLayers, bool allowF32Weights)
     {
-        var bad = new List<(string Name, QuantizationType Type)>();
+        var bad = new List<(string Name, QuantizationType Type, WeightRole Role)>();
         foreach (var (name, qt) in weights)
         {
             bool trunk = name == "token_embd.weight" || name == "output.weight"
                          || (name.StartsWith("blk.", StringComparison.Ordinal) && int.TryParse(name.AsSpan(4, Math.Max(0, name.IndexOf('.', 4) - 4)), out int bi) && bi < trunkLayers);
-            if (trunk && qt is not (QuantizationType.F32 or QuantizationType.Q8_0 or QuantizationType.MXFP4)) bad.Add((name, qt));
+            if (!trunk) continue;
+            var role = RoleOf(name);
+            // Outside the three matrix roles the old type-level rule stands (F32 by contract; a Q8_0 / MXFP4 tensor there is named by the per-tensor check).
+            bool ok = role == WeightRole.Other ? qt is QuantizationType.F32 or QuantizationType.Q8_0 or QuantizationType.MXFP4 : RoleReads(role, qt);
+            if (!ok) bad.Add((name, qt, role));
         }
         if (bad.Count == 0) return null;
-        return "nemochonk Vulkan forward reads Q8_0 / MXFP4 (and model-declared F32) weights in place and refuses to widen anything else (CLAUDE.md precision rule 2); this file has "
-               + string.Join("; ", bad.GroupBy(b => b.Type).OrderByDescending(g => g.Count()).Select(g => $"{g.Count()} tensor(s) of type {g.Key} (first: {g.First().Name})"))
-               + ". Use a file whose weights are MXFP4 experts + Q8_0 (e.g. unsloth UD-Q4_K_XL or grokked-it MXFP4-Q8_0), or run on the CPU.";
+        static string RoleName(WeightRole r) => r switch { WeightRole.Dense => "dense", WeightRole.Embedding => "embedding", WeightRole.Expert => "routed-expert", _ => "other" };
+        return "nemochonk Vulkan forward reads weights in place and refuses to widen anything it has no in-place kernel for (CLAUDE.md precision rule 2); this file has "
+               + string.Join("; ", bad.GroupBy(b => (b.Role, b.Type)).OrderByDescending(g => g.Count()).Select(g => $"{g.Count()} {RoleName(g.Key.Role)} tensor(s) of type {g.Key.Type} (first: {g.First().Name})"))
+               + $". In-place kernels: dense {string.Join(" / ", DenseTypes)}; embedding {string.Join(" / ", EmbeddingTypes)}; routed experts {string.Join(" / ", ExpertTypes)}. Otherwise run on the CPU.";
     }
 
     /// <summary>Builds the Vulkan model from an opened GGUF (which must outlive the model; weights are imported in place where the policy allows).</summary>
@@ -353,16 +362,18 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             var d = T(name);
             var qt = d.QuantizationType;
             int inDim = (int)d.Shape[0];
-            if (Array.IndexOf(allowed, qt) < 0 || (qt is QuantizationType.Q8_0 or QuantizationType.MXFP4 && inDim % 32 != 0) || inDim % 8 != 0)
-                throw new NotSupportedException($"nemochonk tensor {name} is {qt} with K = {inDim}: the Vulkan forward reads {string.Join(" / ", allowed)} in place " +
-                                                "and refuses to widen anything else (CLAUDE.md precision rule 2).");
+            if (Array.IndexOf(allowed, qt) < 0 || inDim % InputMultiple(qt) != 0)
+                throw new NotSupportedException($"nemochonk tensor {name} is {qt} with K = {inDim}: the Vulkan forward reads {string.Join(" / ", allowed)} in place here " +
+                                                $"(K a multiple of {(Array.IndexOf(allowed, qt) < 0 ? 8 : InputMultiple(qt))}) and refuses to widen anything else (CLAUDE.md precision rule 2).");
             long rows = d.Shape.Rank > 1 ? d.Shape[1] : 1;
             if (d.Shape.Rank > 2) rows *= d.Shape[2];   // expert banks: rows of all experts back to back
             var buf = VulkanQwen3MoeHybridWeights.UploadRawQuantMatrix(device, staging, gguf.TensorDataPointer(d), qt, checked((int)rows), inDim, out long up);
             bytes += up;
             return new Mat { Buf = buf, Qt = qt, In = inDim, Out = (int)(d.Shape.Rank > 1 ? d.Shape[1] : 1) };
         }
-        Mat Q8(string name) => opt.AllowF32Weights ? Weight(name, QuantizationType.Q8_0, QuantizationType.F32) : Weight(name, QuantizationType.Q8_0);
+        // "Q8" is the role's historical name: a dense projection, any type of DenseTypes (#2525); F32 only where a test allows it.
+        QuantizationType[] denseAllowed = opt.AllowF32Weights ? [.. DenseTypes, QuantizationType.F32] : DenseTypes;
+        Mat Q8(string name) => Weight(name, denseAllowed);
         float[] F32(string name)
         {
             var d = T(name);
@@ -372,7 +383,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         }
         VulkanDevice.Buffer Floats(string name) { var a = F32(name); bytes += (long)a.Length * 4; return VulkanQwen3MoeHybridWeights.UploadFloatArray(device, staging, a); }
 
-        var embed = Q8("token_embd.weight");
+        var embed = Weight("token_embd.weight", EmbeddingTypes);
         var output = Q8("output.weight");
         var outputNorm = Floats("output_norm.weight");
         var headRead = F32("hc_head_read.weight");
@@ -397,7 +408,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             else
             {
                 l.IdxQ = Q8(B("indexer.attn_q_b.weight")); l.IdxK = Q8(B("indexer.attn_k.weight"));
-                l.IdxProj = Weight(B("indexer.proj.weight"), QuantizationType.F32, QuantizationType.Q8_0);   // model-declared F32, read in place
+                l.IdxProj = Weight(B("indexer.proj.weight"), [.. DenseTypes, QuantizationType.F32]);   // model-declared F32, read in place
                 l.IdxQNormW = Floats(B("indexer.q_norm.weight")); l.IdxQNormB = Floats(B("indexer.q_norm.bias"));
                 l.IdxKNormW = Floats(B("indexer.k_norm.weight")); l.IdxKNormB = Floats(B("indexer.k_norm.bias"));
             }
@@ -420,8 +431,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
                 l.ExpBias = Floats(B("exp_probs_b.bias"));
                 l.LatentDown = Q8(B("ffn_latent_down.weight")); l.LatentUp = Q8(B("ffn_latent_up.weight")); l.RoutedNorm = Floats(B("ffn_routed_norm.weight"));
                 l.SharedUp = Q8(B("ffn_up_shexp.weight")); l.SharedDown = Q8(B("ffn_down_shexp.weight"));
-                l.UpExps = Weight(B("ffn_up_exps.weight"), QuantizationType.MXFP4, QuantizationType.Q8_0);
-                l.DownExps = Weight(B("ffn_down_exps.weight"), QuantizationType.MXFP4, QuantizationType.Q8_0);
+                l.UpExps = Weight(B("ffn_up_exps.weight"), ExpertTypes);
+                l.DownExps = Weight(B("ffn_down_exps.weight"), ExpertTypes);
                 RequireBankAddressable(B("ffn_up_exps.weight"), l.UpExps, n.ExpertCount);
                 RequireBankAddressable(B("ffn_down_exps.weight"), l.DownExps, n.ExpertCount);
             }
@@ -473,6 +484,14 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             l.KCache = Grow(l.KCache, R16((long)cap * _hd * 2), (long)_kvCapacity * _hd * 2);
             l.VCache = Grow(l.VCache, R16((long)cap * _hd * 2), (long)_kvCapacity * _hd * 2);
             l.IKCache = Grow(l.IKCache, R16((long)cap * _id * 2), (long)_kvCapacity * _id * 2);
+        }
+        if (_layers.Any(l => !l.IsSsm))
+        {
+            // Split-indexer key scratch (#2517 depth): 2 B per context position and row, for the small-row chunks only. Nothing to preserve: every selection rewrites it.
+            if (_ikeys is not null) { _deviceBytes -= _ikeys.Size; _owned.Remove(_ikeys); _ikeys.Dispose(); }
+            _ikStride = (cap + 1) / 2;
+            _ikeys = Own(_device.AllocateDeviceLocal(Math.Max(16, (long)Math.Min(_chunk, IndexerSplitMaxRows) * _ikStride * 4)));
+            _deviceBytes += _ikeys.Size;
         }
         _kvCapacity = cap;
         foreach (var k in _kernels.Values) k.InvalidateDescriptorCache();
@@ -563,9 +582,14 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         {
             QuantizationType.Q8_0 => "nemochonk_gemv_q8_0",
             QuantizationType.F32 => "nemochonk_gemv_f32w",
+            QuantizationType.BF16 => "nemochonk_gemv_bf16w",
+            QuantizationType.Q6_K or QuantizationType.Q5_K or QuantizationType.Q4_K or QuantizationType.IQ4_XS => "nemochonk_gemv_" + WtName(w.Qt),   // #2525, read in place
             _ => throw new NotSupportedException($"nemochonk Vulkan gemv has no kernel for {w.Qt}."),
         };
-        var k = q8 ? Kernel(stem, 5, 4, (uint)nc, (uint)epi, f32Out ? 1u : 0u, (uint)rows) : Kernel(stem, 5, 4, (uint)nc, (uint)epi, f32Out ? 1u : 0u);
+        if (w.In % InputMultiple(w.Qt) != 0) throw new InvalidOperationException($"nemochonk gemv: {w.Qt} needs K to be a multiple of {InputMultiple(w.Qt)} (K {w.In}).");
+        var k = q8 ? Kernel(stem, 5, 4, (uint)nc, (uint)epi, f32Out ? 1u : 0u, (uint)rows)
+            : IsKq(w.Qt) ? Kernel(stem, 5, 4, (uint)nc, (uint)epi, f32Out ? 1u : 0u, 0, 0, 0, 0, WeightMutant(w))
+            : Kernel(stem, 5, 4, (uint)nc, (uint)epi, f32Out ? 1u : 0u);
         uint M = (uint)w.Out;
         uint groups = (M + (uint)rows - 1) / (uint)rows;
         uint gx = Math.Min(groups, 32768u), gy = (groups + 32767u) / 32768u, gz = (uint)((T + nc - 1) / nc);
@@ -669,6 +693,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     /// </summary>
     // DOTLLM_NEMOCHONK_VK_STAGE_PROFILE: 1 prints a per-stage GPU-timestamp table of the nemochonk Vulkan decode forward (single-token chunks) to stderr at process exit; diagnostic, off by default.
     private static readonly bool s_stageProfile = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_STAGE_PROFILE") == "1";
+    // DOTLLM_NEMOCHONK_VK_STAGE_DETAIL: 1 labels the hyper-connection read stamps of the nemochonk Vulkan stage profile per layer (hc_read.A<layer> / .F<layer>, s = SSM, a = attention layer), to tell a stage's own cost from time charged to the stamp after it; diagnostic, off by default.
+    private static readonly bool s_stageDetail = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_STAGE_DETAIL") == "1";
     private VulkanStageTimestamps? _ts;
     private bool _spOn, _spHooked;
     // Host-side wall clock of the profiled decode forwards (#2517 round 2): record, final submit+wait, logits download+check, whole forward, gap between forwards.
@@ -774,6 +800,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         EnsureKvCapacity(_length + T);
         GroupedChunksLastForward = 0;
         DenseGemmCallsLastForward = 0;
+        DenseGemmCallsByTypeLastForward.Clear();
         DenseGemmOutAlignFallbacksLastForward = 0;
 
         int rows = lastOnly ? 1 : T;
@@ -828,7 +855,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
 
         if (!RecordEmbeddingWithLora(ids))
         {
-            var emb = Kernel("nemochonk_embed", 3, 2);
+            var emb = Kernel(_embed.Qt == QuantizationType.Q8_0 ? "nemochonk_embed" : "nemochonk_embed_" + WtName(_embed.Qt), 3, 2);
             Run(emb, 1u << 2, [(uint)_hidden, (uint)Tc], (uint)Tc, 1, 1, _embed.Buf, _ids, _st);
         }
         TraceBuf("embd", _st, Tc, _hidden); Sp("embed");
@@ -845,7 +872,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             bool routeBeforeRead = earlyRoute && Mutant == NemoChonkVkMutant.RouteBeforeMoeRead;   // TEST-ONLY mutant: the router reads _moeIn before this layer's read wrote it
             if (routeBeforeRead) RecordRouteAndLatentDown(l, Tc);
             if (l.IsMoe && !lateRoute) HcRead(l.MoeRead!, l.PreExpNorm!, _moeIn, Tc);
-            Sp("hc_read");
+            Sp(s_stageDetail ? $"hc_read.A{l.Index:D2}{(l.IsSsm ? "s" : "a")}" : "hc_read");
             if (earlyRoute && !routeBeforeRead) RecordRouteAndLatentDown(l, Tc);
             if (earlyRoute) EarlyRouteLayers++;
             if (l.IsSsm) RecordSsm(l, Tc); else RecordAttention(l, Tc, basePos);
@@ -854,7 +881,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             if (l.HasFfn)
             {
                 if (l.IsMoe && lateRoute) HcRead(l.MoeRead!, l.PreExpNorm!, _moeIn, Tc);
-                HcRead(l.FfnRead!, l.FfnNorm!, _cur, Tc); Sp("hc_read");
+                HcRead(l.FfnRead!, l.FfnNorm!, _cur, Tc); Sp(s_stageDetail ? $"hc_read.F{l.Index:D2}{(l.IsSsm ? "s" : "a")}" : "hc_read");
                 if (l.IsMoe) RecordMoe(l, Tc, routed: earlyRoute); else RecordDense(l, Tc);
                 TraceBuf($"ffn_out-{l.Index}", _mix, Tc, _hidden);
                 HcWrite(l.FfnMix!, l.FfnWrite!, _mix, Tc); Sp("hc_write");
@@ -984,6 +1011,50 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     internal static string IndexerKernelName(int rows, bool forceLegacy, uint maxComputeSharedMemory) =>
         rows <= IndexerCachedMaxRows && !forceLegacy && maxComputeSharedMemory >= IndexerCachedLdsBytes ? "nemochonk_indexer_select" : "nemochonk_indexer_select_leg";
 
+    /// <summary>Most rows of a chunk that take the split indexer (#2517 depth); its key scratch is this many rows of 2 B per context position.</summary>
+    internal const int IndexerSplitMaxRows = 8;
+    private const int IndexerKeyWordsPerGroup = 128;   // nemochonk_indexer_keys.glsl WPG
+
+    // DOTLLM_NEMOCHONK_VK_INDEXER_SPLIT: 0 restores the one-workgroup indexer kernel of the nemochonk Vulkan decode forward (LDS score cache, #2519); default 1 = scores stored as 16-bit keys by many workgroups, then a one-workgroup selection (same selected keys, flat with depth).
+    private static readonly bool s_indexerSplit = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_INDEXER_SPLIT") != "0";
+
+    /// <summary>Per-instance switch of the split indexer (default from <c>DOTLLM_NEMOCHONK_VK_INDEXER_SPLIT</c>); a test seam for the A/B against the one-workgroup kernel.</summary>
+    internal bool SplitIndexer { get; set; } = s_indexerSplit;
+
+    /// <summary>True when a chunk of <paramref name="T"/> rows takes the split indexer with the current switches.</summary>
+    internal bool SplitIndexerTaken(int T) => SplitIndexer && !s_indexerLegacy && T <= IndexerSplitMaxRows && _ikeys is not null;
+
+    /// <summary>Test hook (#2517): indexer selections recorded as keys + pick since construction.</summary>
+    internal long SplitIndexerDispatches { get; private set; }
+
+    /// <summary>Bytes of the split indexer's 16-bit key scratch (2 B per context position and row, shared by every attention layer); 0 before the first attention capacity.</summary>
+    internal long SplitIndexerKeyBytes => _ikeys?.Size ?? 0;
+
+    private VulkanDevice.Buffer? _ikeys;   // [min(chunk, IndexerSplitMaxRows)][_ikStride] words: two 16-bit order keys per word
+    private int _ikStride;
+
+    /// <summary>Most rows of a chunk that take the four-wave attention kernel (#2517 depth): decode / small-row chunks; prefill keeps one wave per (head, row).</summary>
+    internal const int MqaMultiWaveMaxRows = 8;
+
+    /// <summary>LDS the four-wave attention kernel declares (query 2,048 B + F32 scores 8,192 B + staged key list 8,192 B + 256 B of reduction scratch); keep in step with nemochonk_mqa_mw.glsl.</summary>
+    internal const uint MqaMultiWaveLdsBytes = 18688;
+
+    // DOTLLM_NEMOCHONK_VK_MQA_WAVES: 0 restores the one-wave-per-head attention kernel of the nemochonk Vulkan decode forward; default 1 = four waves per head (staged key list, one P.V pass) for chunks of up to 8 rows on 64-lane-subgroup devices. Same result bit for bit.
+    private static readonly bool s_mqaWaves = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_MQA_WAVES") != "0";
+
+    /// <summary>Per-instance switch of the four-wave attention kernel (default from <c>DOTLLM_NEMOCHONK_VK_MQA_WAVES</c>); a test seam for the bit-identity A/B.</summary>
+    internal bool MqaMultiWave { get; set; } = s_mqaWaves;
+
+    /// <summary>
+    /// Whether a chunk of <paramref name="rows"/> rows takes the four-wave attention kernel: small chunks only, head dim up to 512, a device whose subgroups are 64 lanes
+    /// (the kernel reproduces the one-wave kernel's softmax reduction from one subgroup) and that offers its <see cref="MqaMultiWaveLdsBytes"/> of shared memory.
+    /// </summary>
+    internal static bool MqaMultiWaveFor(int rows, bool enabled, int headDim, uint subgroupSize, uint maxComputeSharedMemory) =>
+        enabled && rows <= MqaMultiWaveMaxRows && headDim <= 512 && subgroupSize == 64 && maxComputeSharedMemory >= MqaMultiWaveLdsBytes;
+
+    /// <summary>Test hook (#2517): attention dispatches recorded through the four-wave kernel since construction.</summary>
+    internal long MqaMultiWaveDispatches { get; private set; }
+
     private void RecordAttention(Layer l, int T, int basePos)
     {
         Gemv(l.Q, _cur, _aq, T); LoraDense(l, S.AttnQ, l.Q, _cur, _aq, T);
@@ -1005,15 +1076,34 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             Gemv(l.IdxProj!, _cur, _iw, T); LoraDense(l, S.IndexerProj, l.IdxProj!, _cur, _iw, T);  // before the 1/sqrt scale
             // #2519: decode / small-row chunks use the LDS score-cache kernel (32 KB of LDS per workgroup, fine at one or a few rows); long prefill chunks keep the
             // 5-pass recompute kernel, whose 5 KB of LDS leaves the occupancy that many concurrent rows need.
+            uint idxMut = Mutant == NemoChonkVkMutant.IndexerTopKHalved ? 1u : 0u;
+            if (SplitIndexerTaken(T))
+            {
+                // #2517 depth: the scores as 16-bit keys from many workgroups (256 keys each), then a one-workgroup selection that re-scores only the boundary bin in
+                // exact F32. The one-workgroup kernel scores every visible key from 256 lanes: linear in the context and ~35x under the device's bandwidth at 16K.
+                uint[] ipush = [(uint)T, (uint)basePos, (uint)_ih, (uint)_id, (uint)_topK, F(1f / MathF.Sqrt((float)_ih * _id)), idxMut, (uint)_ikStride];
+                uint blocks = (uint)(((basePos + T + 1) / 2 + IndexerKeyWordsPerGroup - 1) / IndexerKeyWordsPerGroup);
+                Run(Kernel("nemochonk_indexer_keys", 4, 8), 1u << 3, ipush, blocks, (uint)T, 1, _iq, _iw, l.IKCache!, _ikeys!);
+                Run(Kernel("nemochonk_indexer_pick", 6, 8), (1u << 4) | (1u << 5), ipush, (uint)T, 1, 1, _iq, _iw, l.IKCache!, _ikeys!, _sel, _cnt);
+                SplitIndexerDispatches++;
+            }
+            else
+            {
             var sel = Kernel(IndexerKernelName(T, s_indexerLegacy, _device.MaxComputeSharedMemorySize), 5, 7);
             Run(sel, (1u << 3) | (1u << 4),
-                [(uint)T, (uint)basePos, (uint)_ih, (uint)_id, (uint)_topK, F(1f / MathF.Sqrt((float)_ih * _id)), Mutant == NemoChonkVkMutant.IndexerTopKHalved ? 1u : 0u],
+                [(uint)T, (uint)basePos, (uint)_ih, (uint)_id, (uint)_topK, F(1f / MathF.Sqrt((float)_ih * _id)), idxMut],
                 (uint)T, 1, 1, _iq, _iw, l.IKCache!, _sel, _cnt);
+            }
             Sp("attn_indexer");
         }
-        var at = Kernel("nemochonk_mqa", 6, 7);
-        Run(at, 1u << 5, [(uint)T, (uint)basePos, (uint)_nh, (uint)_hd, F(Mutant == NemoChonkVkMutant.MqaScaleByHeadDim ? 1f / _hd : 1f / MathF.Sqrt(_hd)), (uint)_topK, anySparse ? 1u : 0u], (uint)_nh, (uint)T, 1,
-            _aq, l.KCache!, l.VCache!, _sel, _cnt, _att);
+        uint[] apush = [(uint)T, (uint)basePos, (uint)_nh, (uint)_hd, F(Mutant == NemoChonkVkMutant.MqaScaleByHeadDim ? 1f / _hd : 1f / MathF.Sqrt(_hd)), (uint)_topK, anySparse ? 1u : 0u];
+        if (MqaMultiWaveFor(T, MqaMultiWave, _hd, _device.SubgroupSize, _device.MaxComputeSharedMemorySize))
+        {
+            // #2517 depth: four waves per (head, row) instead of one, the indexer list staged in shared memory and P.V in one pass over the keys. Bit-identical.
+            Run(Kernel("nemochonk_mqa_mw", 6, 7), 1u << 5, apush, (uint)_nh, (uint)T, 1, _aq, l.KCache!, l.VCache!, _sel, _cnt, _att);
+            MqaMultiWaveDispatches++;
+        }
+        else Run(Kernel("nemochonk_mqa", 6, 7), 1u << 5, apush, (uint)_nh, (uint)T, 1, _aq, l.KCache!, l.VCache!, _sel, _cnt, _att);
         TraceBuf($"attn_out-{l.Index}", _att, T, _nh * _hd); Sp("attn_mqa");
         Gemv(l.Out, _att, _mix, T); LoraDense(l, S.AttnOutput, l.Out, _att, _mix, T); Sp("attn_out");
     }
@@ -1065,12 +1155,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     private void RecordMoe(Layer l, int T, bool routed = false)
     {
         if (!routed) RecordRouteAndLatentDown(l, T);
-        uint mx = l.UpExps!.Qt == QuantizationType.MXFP4
-            ? Mutant switch { NemoChonkVkMutant.Mxfp4NibbleSwap => 1u, NemoChonkVkMutant.Mxfp4ScaleOffByOne => 2u, NemoChonkVkMutant.Mxfp4DecDropLastBlock => 3u,
-                NemoChonkVkMutant.Mxfp4DecIgnoreSlotWeight => 4u, NemoChonkVkMutant.Mxfp4DecNoFunnel => 5u, _ => 0u }
-            : Mutant == NemoChonkVkMutant.Q8ExpertQuadSwap ? 1u : 0u;   // spec constant 7: MX_MUT in the MXFP4 kernels, Q8_MUT in the Q8_0 ones
-        uint[] spec = [0, 0, 0, 0, 0, 0, 0, mx];
-        string wt = l.UpExps!.Qt == QuantizationType.MXFP4 ? "mxfp4" : "q8_0";
+        uint[] spec = [0, 0, 0, 0, 0, 0, 0, WeightMutant(l.UpExps!)];   // spec constant 7: MX_MUT in the MXFP4 kernels, Q8_MUT in the Q8_0 ones, KQ_MUT in the #2525 ones
+        string wt = WtName(l.UpExps!.Qt);
         int ffe = l.SharedUp!.Out;
         if (GroupedEligible(l, T, ffe))
             RecordGroupedExperts(l, T, ffe);
@@ -1110,13 +1196,13 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             }
             else
             {
-            var up = Kernel("nemochonk_moe_up_" + wt, 4, 4, spec);
+            var up = ExpertKernel("nemochonk_moe_up_", l.UpExps!, 4, 4);
             Run(up, 1u << 2, [(uint)ffe, (uint)_lat, (uint)_K, Mutant == NemoChonkVkMutant.NoReluClamp ? 1u : 0u], (uint)ffe, (uint)(T * _K), 1,
-                l.UpExps!.Buf, _x0, _eh, _esel);
+                WithGrid(l.UpExps!, l.UpExps!.Buf, _x0, _eh, _esel));
             }
         }
         Sp("moe_exp_up");
-        string dwt = l.DownExps!.Qt == QuantizationType.MXFP4 ? "mxfp4" : "q8_0";
+        string dwt = WtName(l.DownExps!.Qt);
         if (!RecordExpertDownWithLora(l, dwt, spec, ffe, T))
         {
             if (mxDec)
@@ -1131,8 +1217,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             }
             else
             {
-            var down = Kernel("nemochonk_moe_down_" + dwt, 5, 3, spec);
-            Run(down, 1u << 2, [(uint)_lat, (uint)ffe, (uint)_K], (uint)_lat, (uint)T, 1, l.DownExps.Buf, _eh, _rlat, _esel, _eselW);
+            var down = ExpertKernel("nemochonk_moe_down_", l.DownExps, 5, 3);
+            Run(down, 1u << 2, [(uint)_lat, (uint)ffe, (uint)_K], (uint)_lat, (uint)T, 1, WithGrid(l.DownExps, l.DownExps.Buf, _eh, _rlat, _esel, _eselW));
             }
         }
         Sp("moe_exp_down");
@@ -1173,7 +1259,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         _logits?.Dispose();
         DisposeLora();
         DisposeGrouped();
-        _dGemm?.Dispose();
+        DisposeCodebooks();
+        foreach (var g in _dGemm.Values) g?.Dispose();
         foreach (var b in _owned) b.Dispose();
         _owned.Clear();
         var mats = new List<Mat?> { _embed, _output };

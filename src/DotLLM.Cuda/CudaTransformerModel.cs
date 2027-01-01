@@ -1424,8 +1424,7 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
         // BitNet's residual stream exceeds FP16 range in deep layers, so it carries the
         // residual in FP32 (overflow→NaN otherwise).
         // Muse Glimmer: F16 residual by default (CLAUDE.md precision rule 1); DOTLLM_CUDA_MUSE_F32_RESIDUAL=1 is a diagnostic arm that carries it in F32 (#2411).
-        bool useFp32Residual = config.Architecture == Architecture.BitNet
-            || (config.Architecture == Architecture.MuseGlimmer && Environment.GetEnvironmentVariable("DOTLLM_CUDA_MUSE_F32_RESIDUAL") == "1");
+        bool useFp32Residual = FullHostUsesFp32Residual(config);
 
         // G1: default the FP16-accumulate prefill GEMM on for GeForce Ampere with quantized weights —
         // validated quality-safe (decode-mode perplexity ±0.000%, prefill −0.079% on Llama-3.2-1B Q8_0)
@@ -4077,6 +4076,45 @@ public sealed unsafe partial class CudaTransformerModel : IModel, IContextLimita
                 or QuantizationType.IQ2_XXS or QuantizationType.IQ2_XS or QuantizationType.IQ2_S
                 or QuantizationType.IQ3_XXS or QuantizationType.IQ3_S or QuantizationType.IQ1_S;
     }
+
+    /// <summary>
+    /// Whether the whole-model host builds its forward state with the F32 activation twins, decided from the GGUF alone (#2538): the same
+    /// three conditions as the load (<see cref="ShouldUseHighPrecisionForward"/>, Gemma-4 dual FFN, the F32 dense forward), with the
+    /// projection and head types read from the tensor list. <c>--gpu-layers auto</c> uses it to charge the "every layer fits" test.
+    /// </summary>
+    /// <param name="config">Model configuration.</param>
+    /// <param name="tensors">Name and type of every tensor.</param>
+    /// <param name="highPrecisionIQuants">The <see cref="EnableHighPrecisionIQuants"/> gate (<c>DOTLLM_ENABLE_HIGH_PRECISION_IQUANTS</c>, off by default); null = its current value.</param>
+    /// <returns>True when <see cref="CudaForwardState"/> is created with <c>f32Activations</c>.</returns>
+    internal static bool FullHostUsesF32Activations(ModelConfig config, IEnumerable<(string Name, QuantizationType Type)> tensors, bool? highPrecisionIQuants = null)
+    {
+        if (config.Gemma4DualFfn || UsesF32DenseForward(config)) return true;
+        if (!(highPrecisionIQuants ?? EnableHighPrecisionIQuants)) return false;
+        if (config.MuseGlimmer is not null && !MuseAllowHighPrecisionMutant) return false;
+        bool hasOutput = false, embedIsIQuant = false;
+        foreach (var (name, type) in tensors)
+        {
+            bool iq = type is QuantizationType.IQ4_NL or QuantizationType.IQ4_XS
+                or QuantizationType.IQ2_XXS or QuantizationType.IQ2_XS or QuantizationType.IQ2_S
+                or QuantizationType.IQ3_XXS or QuantizationType.IQ3_S or QuantizationType.IQ1_S;
+            if (name == "output.weight") { hasOutput = true; if (iq) return true; }
+            else if (name == "token_embd.weight") embedIsIQuant = iq;   // the tied head reads the embedding table
+            else if (iq && name.StartsWith("blk.", StringComparison.Ordinal) && Array.Exists(HighPrecisionProjections, p => name.EndsWith(p, StringComparison.Ordinal)))
+                return true;
+        }
+        return !hasOutput && embedIsIQuant;
+    }
+
+    /// <summary>
+    /// Whether the whole-model host keeps its residual in F32. BitNet's residual stream exceeds FP16 range in deep layers (overflow->NaN otherwise).
+    /// Muse Glimmer: F16 residual by default (CLAUDE.md precision rule 1); DOTLLM_CUDA_MUSE_F32_RESIDUAL=1 is a diagnostic arm that carries it in F32 (#2411).
+    /// </summary>
+    internal static bool FullHostUsesFp32Residual(ModelConfig config)
+        => config.Architecture == Architecture.BitNet
+            || (config.Architecture == Architecture.MuseGlimmer && Environment.GetEnvironmentVariable("DOTLLM_CUDA_MUSE_F32_RESIDUAL") == "1");
+
+    private static readonly string[] HighPrecisionProjections =
+        [".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight", ".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight"];
 
     internal static bool ShouldUseHighPrecisionForward(CudaWeights weights, ModelConfig config)
     {

@@ -68,9 +68,14 @@ public sealed class CudaAutoSplitTests
         var config = Config(layers: 4);
         var m = new CudaAutoSplit.Measurement(1L << 30, ActivationBytesPerToken: 100, PendingLazyBytes: 7, LayerBytes: [1, 2, 3, 4],
             EmbeddingBytes: 1000, HeadBytes: 50);
-        var input = CudaAutoSplit.BuildInput(config, m, 1L << 30, 256L << 20, ctx: 4096, igpu: null);
+        var input = CudaAutoSplit.BuildInput(config, m, 1L << 30, 256L << 20, ctx: 4096, igpu: null, deviceEmbeddingTable: false);
         Assert.Equal(2L * 2 * 64 * 2, input.KvBytesPerTokenPerLayer);   // K + V, 2 KV heads x 64, F16
-        Assert.Equal(1007, input.DgpuFixedBytes);
+        // #2411: the split host gathers embedding rows on the host, so the table (1000) is charged only when it is uploaded.
+        Assert.Equal(7, input.DgpuFixedBytes);
+        Assert.Equal(1007, CudaAutoSplit.BuildInput(config, m, 1L << 30, 256L << 20, ctx: 4096, igpu: null, deviceEmbeddingTable: true).DgpuFixedBytes);
+        // #2538: no process-wide switch is read here; the measurement carries what the load resolved, and a bare measurement charges the table.
+        Assert.Equal(7, CudaAutoSplit.BuildInput(config, m with { SplitDeviceEmbeddingTable = false }, 1L << 30, 256L << 20, ctx: 4096, igpu: null).DgpuFixedBytes);
+        Assert.Equal(1007, CudaAutoSplit.BuildInput(config, m, 1L << 30, 256L << 20, ctx: 4096, igpu: null).DgpuFixedBytes);
         // The scratch is reserved for the split's prefill chunk (1024 by default, James 2026-11-17), not the whole context.
         Assert.Equal(CudaAutoSplit.DefaultSplitPrefillChunk, input.ActivationTokens);
         Assert.Equal(512, CudaAutoSplit.BuildInput(config, m, 1L << 30, 256L << 20, ctx: 4096, igpu: null, prefillChunk: 512).ActivationTokens);
@@ -79,6 +84,75 @@ public sealed class CudaAutoSplitTests
         Assert.Equal(256, CudaAutoSplit.SplitPrefillChunk(256));
         Assert.Equal(CudaAutoSplit.DefaultPlanContextTokens, CudaAutoSplit.PlanContext(null, 32768));
         Assert.Equal(2048, CudaAutoSplit.PlanContext(null, 2048));
+    }
+
+    /// <summary>
+    /// #2538 (review 1.1): "every layer fits" loads <see cref="CudaTransformerModel"/>, which uploads the embedding table the split host gathers on the
+    /// CPU and, for high-precision I-quants, F32 state the split host has none of. A model that fits on the split host's figures but not on the
+    /// whole-model host's must be split.
+    /// </summary>
+    [Fact]
+    public void AllOnDgpu_IsChargedTheWholeModelHost_EmbeddingTableAndF32State()
+    {
+        const long MiB = 1L << 20;
+        var config = Config(layers: 4);
+        long[] layers = [100 * MiB, 100 * MiB, 100 * MiB, 100 * MiB];
+        // Split host: no table on the device, 10 MiB lazy scratch, 1 KiB per token. Whole-model host: + a 300 MiB table.
+        var m = new CudaAutoSplit.Measurement(0, ActivationBytesPerToken: 1024, PendingLazyBytes: 10 * MiB, LayerBytes: layers,
+            EmbeddingBytes: 300 * MiB, HeadBytes: 50 * MiB, SplitDeviceEmbeddingTable: false);
+        long kv = CudaAutoSplit.KvBytesPerTokenPerLayer(config, null) * 1024 * 4;
+        long splitFigures = 10 * MiB + 1024 * 1024 + 400 * MiB + 50 * MiB + kv;   // what the pre-fix planner compared with the budget
+        long free = splitFigures + 100 * MiB;                                      // fits those, but not with the 300 MiB table
+
+        var input = CudaAutoSplit.BuildInput(config, m, free, reserveBytes: 0, ctx: 1024, igpu: null);
+        Assert.Equal(300 * MiB, input.AllOnDgpuExtraBytes);
+        var plan = LayerSplitPlanner.Plan(input);
+        Assert.False(plan.AllOnDgpu, plan.Reason);
+        Assert.Equal((3, 1), (plan.DgpuLayers, plan.CpuLayers));
+        // With the table's bytes free as well, the whole model loads.
+        Assert.True(LayerSplitPlanner.Plan(CudaAutoSplit.BuildInput(config, m, free + 200 * MiB, 0, 1024, null)).AllOnDgpu);
+
+        // A split host that uploads the table already pays for it in the fixed bytes: no double charge.
+        var device = CudaAutoSplit.BuildInput(config, m with { SplitDeviceEmbeddingTable = true }, free, 0, 1024, null);
+        Assert.Equal(0, device.AllOnDgpuExtraBytes);
+        Assert.Equal(310 * MiB, device.DgpuFixedBytes);
+
+        // High-precision I-quant state: the F32 dequant scratch once, the F32 twins per token of the prefill chunk.
+        var f32 = CudaAutoSplit.BuildInput(config, m with { SplitDeviceEmbeddingTable = true, FullHostExtraLazyBytes = 7 * MiB, FullHostExtraBytesPerToken = 2048 },
+            free, 0, ctx: 4096, igpu: null, prefillChunk: 512);
+        Assert.Equal(7 * MiB + 2048L * 512, f32.AllOnDgpuExtraBytes);
+    }
+
+    [Fact]
+    public void WholeModelHostF32State_FollowsTheLoadsConditions()
+    {
+        var config = Config();
+        (string, QuantizationType)[] q4 = [("token_embd.weight", QuantizationType.Q4_K), ("blk.0.attn_q.weight", QuantizationType.Q4_K), ("output.weight", QuantizationType.Q6_K)];
+        (string, QuantizationType)[] iqProj = [("token_embd.weight", QuantizationType.Q4_K), ("blk.1.ffn_down.weight", QuantizationType.IQ4_XS), ("output.weight", QuantizationType.Q6_K)];
+        (string, QuantizationType)[] iqHead = [("token_embd.weight", QuantizationType.Q4_K), ("blk.0.attn_q.weight", QuantizationType.Q4_K), ("output.weight", QuantizationType.IQ3_S)];
+        (string, QuantizationType)[] iqTied = [("token_embd.weight", QuantizationType.IQ4_NL), ("blk.0.attn_q.weight", QuantizationType.Q4_K)];
+        (string, QuantizationType)[] iqEmbedOnly = [("token_embd.weight", QuantizationType.IQ4_NL), ("blk.0.attn_q.weight", QuantizationType.Q4_K), ("output.weight", QuantizationType.Q6_K)];
+        (string, QuantizationType)[] iqNorm = [("blk.0.attn_norm.weight", QuantizationType.IQ4_NL), ("output.weight", QuantizationType.Q6_K)];
+        // The gate (DOTLLM_ENABLE_HIGH_PRECISION_IQUANTS, off by default) is passed in: no process-wide state is read or written here.
+        Assert.False(CudaTransformerModel.FullHostUsesF32Activations(config, iqProj, highPrecisionIQuants: false));
+        Assert.False(CudaTransformerModel.FullHostUsesF32Activations(config, q4, highPrecisionIQuants: true));
+        Assert.True(CudaTransformerModel.FullHostUsesF32Activations(config, iqProj, highPrecisionIQuants: true));
+        Assert.True(CudaTransformerModel.FullHostUsesF32Activations(config, iqHead, highPrecisionIQuants: true));
+        Assert.True(CudaTransformerModel.FullHostUsesF32Activations(config, iqTied, highPrecisionIQuants: true));        // the tied head reads the table
+        Assert.False(CudaTransformerModel.FullHostUsesF32Activations(config, iqEmbedOnly, highPrecisionIQuants: true));  // a table with its own head is only gathered
+        Assert.False(CudaTransformerModel.FullHostUsesF32Activations(config, iqNorm, highPrecisionIQuants: true));       // not one of the seven projections
+        // Muse Glimmer never takes the F32 high-precision forward (#2421).
+        Assert.False(CudaTransformerModel.FullHostUsesF32Activations(config with { Architecture = Architecture.MuseGlimmer, MuseGlimmer = new MuseGlimmerConfig { LogitScale = 1f } }, iqProj, highPrecisionIQuants: true));
+
+        // The state delta: hidden 256, 4 x 64 query, 2 x 64 KV, FFN 512; largest projection 512 x 256 elements.
+        long maxProj = 512L * 256;
+        var (lazy, perToken) = CudaForwardState.ExtraOver(256, 4, 2, 64, 512, maxProj, haveF32Activations: false, haveFp32Residual: false, wantF32Activations: true, wantFp32Residual: false);
+        Assert.Equal(maxProj * sizeof(float), lazy);
+        Assert.Equal((256L + 2 * 256 + 2 * 256 + 2 * 128 + 3 * 512) * sizeof(float), perToken);   // F32 residual + hidden, norm, Q, attn, K, V, 3 FFN twins
+        Assert.Equal((0L, 0L), CudaForwardState.ExtraOver(256, 4, 2, 64, 512, maxProj, false, false, false, false));
+        Assert.Equal((0L, 0L), CudaForwardState.ExtraOver(256, 4, 2, 64, 512, maxProj, true, false, true, false));
+        // BitNet split state already has the F32 residual: the twins are added, the residual is not charged twice.
+        Assert.Equal((2L * 256 + 2 * 256 + 2 * 128 + 3 * 512) * sizeof(float), CudaForwardState.ExtraOver(256, 4, 2, 64, 512, maxProj, false, true, true, true).BytesPerToken);
     }
 
     [Fact]

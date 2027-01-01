@@ -96,6 +96,31 @@ internal sealed class CudaForwardState : IDisposable
            + (!_f32Activations || _dequantScratchF32 != 0 ? 0 : _maxProjectionElements * sizeof(float));
 
     /// <summary>
+    /// What a state of the same shape built with <paramref name="f32Activations"/> adds to this one's <see cref="PendingLazyScratchBytes"/> and
+    /// <see cref="ActivationBytesPerToken"/> (#2538): the F32 dequant scratch, and per token the F32 residual plus the F32 activation twins.
+    /// Lets the auto split charge the whole-model host (<see cref="CudaTransformerModel"/>) without building its state. Zero when this state
+    /// already has what the other would.
+    /// </summary>
+    /// <param name="f32Activations">Whether the other state carries the F32 activation twins.</param>
+    /// <param name="useFp32Residual">Whether the other state keeps the F32 residual.</param>
+    /// <returns>Extra fixed bytes and extra bytes per token of capacity.</returns>
+    internal (long LazyBytes, long BytesPerToken) ExtraOver(bool f32Activations, bool useFp32Residual)
+        => ExtraOver(_hiddenSize, _numHeads, _numKvHeads, _headDim, _intermediateSize, _maxProjectionElements,
+            _f32Activations, _useFp32Residual, f32Activations, useFp32Residual);
+
+    /// <summary>Pure form of <see cref="ExtraOver(bool, bool)"/> (unit-testable without a device).</summary>
+    internal static (long LazyBytes, long BytesPerToken) ExtraOver(int hiddenSize, int numHeads, int numKvHeads, int headDim, int intermediateSize,
+        long maxProjectionElements, bool haveF32Activations, bool haveFp32Residual, bool wantF32Activations, bool wantFp32Residual)
+    {
+        long q = (long)numHeads * headDim, kv = (long)numKvHeads * headDim;
+        long lazy = wantF32Activations && !haveF32Activations ? maxProjectionElements * sizeof(float) : 0;
+        long perToken = 0;
+        if ((wantF32Activations || wantFp32Residual) && !(haveF32Activations || haveFp32Residual)) perToken += (long)hiddenSize * sizeof(float);
+        if (wantF32Activations && !haveF32Activations) perToken += (2L * hiddenSize + 2 * q + 2 * kv + 3L * intermediateSize) * sizeof(float);
+        return (lazy, perToken);
+    }
+
+    /// <summary>
     /// Device bytes <see cref="EnsureCapacity"/> allocates per token of capacity (#1833), mirroring its buffer list, so a planner
     /// can charge a prompt's activation growth against free VRAM. Excludes the fixed-size buffers and the power-of-two rounding.
     /// </summary>

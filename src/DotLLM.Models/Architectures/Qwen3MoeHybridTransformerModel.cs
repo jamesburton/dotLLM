@@ -1398,12 +1398,6 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
         if (hiddenIn.IsEmpty && seqLen != tokenIds.Length)
             throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
 
-        // #1786: an uncached token-id forward that starts at position 0 is a new sequence, so it must not inherit the
-        // previous prompt's model-owned recurrent state. Layer windows (non-empty hiddenOut) are excluded: a window above
-        // layer 0 also starts at position 0 and must keep the state its predecessor wrote; those callers reset explicitly.
-        if (kvCache is null && gdnState is null && positions[0] == 0 && firstLayer == 0 && hiddenOut.IsEmpty)
-            ResetSequenceState();
-
         int hiddenSize = Config.HiddenSize;
         int numHeads = Config.NumAttentionHeads;
         int numKvHeads = Config.NumKvHeads;
@@ -1432,6 +1426,13 @@ public sealed unsafe partial class Qwen3MoeHybridTransformerModel : IModel, DotL
         if (!hiddenOut.IsEmpty && hiddenOut.Length < stateElems)
             throw new ArgumentException(
                 $"hiddenOut must hold {seqLen}x{hiddenSize} floats; got {hiddenOut.Length}.", nameof(hiddenOut));
+
+        // Argument checks come first (#2539 review): a refused forward leaves the model-owned state as it was.
+        // #1786: a token-id forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531), so it must not inherit the
+        // previous prompt's model-owned recurrent state. Layer windows (non-empty hiddenOut) are excluded: a window above
+        // layer 0 also starts at position 0 and must keep the state its predecessor wrote; those callers reset explicitly.
+        if (gdnState is null && positions[0] == 0 && firstLayer == 0 && hiddenOut.IsEmpty)
+            ResetSequenceState();
 
         _state.EnsureCapacity(seqLen);
 

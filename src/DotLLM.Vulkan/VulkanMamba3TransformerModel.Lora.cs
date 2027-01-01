@@ -144,11 +144,11 @@ public sealed partial class VulkanMamba3TransformerModel
 
     /// <summary>
     /// The binding the forward will bind: a caller-owned <see cref="VulkanMamba3State"/>, or the model-owned state. It is null when the forward resets the model-owned state
-    /// first (an uncached position-0 forward starts a new sequence), and for a state of the wrong type (the forward refuses that itself).
+    /// first (a position-0 forward starts a new sequence), and for a state of the wrong type (the forward refuses that itself).
     /// </summary>
     private RecurrentAdapterBinding? BindingTarget(IKvCache? kvCache, IMambaState? mambaState, ReadOnlySpan<int> positions)
         => mambaState is VulkanMamba3State vk ? vk.AdapterBinding
-            : mambaState is null && !(kvCache is null && positions.Length > 0 && positions[0] == 0) ? _recurrent.AdapterBinding
+            : mambaState is null && !(positions.Length > 0 && positions[0] == 0) ? _recurrent.AdapterBinding
             : null;
 
     /// <summary>

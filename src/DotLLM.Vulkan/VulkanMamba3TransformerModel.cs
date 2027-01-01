@@ -496,9 +496,13 @@ public sealed partial class VulkanMamba3TransformerModel : IModel
         int seqLen = tokenIds.Length;
         if (seqLen == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
 
-        // #1786: an uncached forward on the model-owned state that starts at position 0 is a new sequence: drop the previous
-        // prompt's recurrent state first (the CPU host allocates a fresh scratch state per uncached call, so this matches it).
-        if (kvCache is null && mambaState is null && positions[0] == 0)
+        // Argument checks and scratch growth first (#2539): a refused forward leaves the model-owned state as it was.
+        ValidateTokenIds(tokenIds);
+        if (_state.EnsureCapacity(seqLen)) InvalidateKernelCaches();
+
+        // #1786: a forward on the model-owned state that starts at position 0 is a new sequence (with or without a KV cache, #2531): drop the previous
+        // prompt's recurrent state first (the CPU host allocates a fresh scratch state per uncached call, so this matches it). Before the adapter bind.
+        if (mambaState is null && positions[0] == 0)
             ResetSequenceState();
         recurrent.AdapterBinding.Bind(_activeAdapter, mambaState is null ? "The model-owned Mamba-3 recurrent state" : "This Mamba-3 recurrent state");
 
@@ -516,11 +520,6 @@ public sealed partial class VulkanMamba3TransformerModel : IModel
         int mimoRank = isMimo ? _m3.MimoRank : 1;
         float aFloor = _m3.AFloor;
         float eps = Config.NormEpsilon;
-
-        bool resized = _state.EnsureCapacity(seqLen);
-        if (resized) InvalidateKernelCaches();
-
-        ValidateTokenIds(tokenIds);
 
         // 1. EMBEDDING GATHER (CPU records vkCmdCopyBuffer per token directly into
         //    HiddenState[t, :]). This is one submit on its own — keeps the host->device
