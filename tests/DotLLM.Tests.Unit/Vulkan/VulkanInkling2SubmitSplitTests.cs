@@ -118,7 +118,7 @@ public sealed class VulkanInkling2SubmitSplitTests
     [InlineData(" 48 ", true, "FixedVisits", 48)]
     public void Resolve_MapsTheSwitchAndTheDeviceKind(string? value, bool discrete, string mode, int fixedVisits)
     {
-        var split = VulkanInkling2SubmitSplit.Resolve(value, discrete, null);
+        var split = VulkanInkling2SubmitSplit.Resolve(value, discrete, (string?)null);
         Assert.Equal(Enum.Parse<Inkling2SubmitSplitMode>(mode), split.Mode);
         Assert.Equal(fixedVisits, split.FixedVisits);
         Assert.Equal(VulkanPrefillSubmitBudget.DefaultBudgetSeconds, split.BudgetSeconds);
@@ -129,8 +129,8 @@ public sealed class VulkanInkling2SubmitSplitTests
     {
         Assert.Equal(0.25, VulkanInkling2SubmitSplit.Resolve(null, true, "250").BudgetSeconds);
         Assert.Equal(1.0, VulkanInkling2SubmitSplit.Resolve(null, true, "-5").BudgetSeconds);
-        Assert.Throws<ArgumentException>(() => VulkanInkling2SubmitSplit.Resolve("sometimes", true, null));
-        Assert.Throws<ArgumentException>(() => VulkanInkling2SubmitSplit.Resolve("-3", true, null));
+        Assert.Throws<ArgumentException>(() => VulkanInkling2SubmitSplit.Resolve("sometimes", true, (string?)null));
+        Assert.Throws<ArgumentException>(() => VulkanInkling2SubmitSplit.Resolve("-3", true, (string?)null));
     }
 
     [Fact]

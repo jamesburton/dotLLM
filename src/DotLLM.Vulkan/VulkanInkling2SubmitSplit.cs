@@ -88,10 +88,17 @@ internal sealed class VulkanInkling2SubmitSplit
     /// <param name="budgetEnvMs">Raw value of <c>DOTLLM_VK_SUBMIT_BUDGET_MS</c>, or null.</param>
     /// <returns>The policy.</returns>
     public static VulkanInkling2SubmitSplit Resolve(string? value, bool discreteGpu, string? budgetEnvMs)
-    {
-        double budget = double.TryParse(budgetEnvMs, NumberStyles.Float, CultureInfo.InvariantCulture, out double ms) && ms > 0
+        => Resolve(value, discreteGpu, double.TryParse(budgetEnvMs, NumberStyles.Float, CultureInfo.InvariantCulture, out double ms) && ms > 0
             ? ms / 1000
-            : VulkanPrefillSubmitBudget.DefaultBudgetSeconds;
+            : VulkanPrefillSubmitBudget.DefaultBudgetSeconds);
+
+    /// <summary><see cref="Resolve(string?, bool, string?)"/> with the budget already in seconds.</summary>
+    /// <param name="value">Raw value of the mode switch, or null.</param>
+    /// <param name="discreteGpu">True when the device is a discrete GPU.</param>
+    /// <param name="budget">Target GPU time per submission, seconds.</param>
+    /// <returns>The policy.</returns>
+    public static VulkanInkling2SubmitSplit Resolve(string? value, bool discreteGpu, double budget)
+    {
         string v = (value ?? string.Empty).Trim().ToLowerInvariant();
         switch (v)
         {
@@ -107,11 +114,15 @@ internal sealed class VulkanInkling2SubmitSplit
         throw new ArgumentException($"{EnvName}='{value}': expected auto, off, budget or a positive number of layer visits.");
     }
 
-    /// <summary>The policy from the environment (<see cref="Resolve"/>).</summary>
+    /// <summary>
+    /// <c>DOTLLM_INKLING2_VK_SUBMIT_SPLIT</c>=auto|off|budget|N: how the Inkling 2 / Neutrino-2 Vulkan host splits a prefill chunk into
+    /// submissions (#2541). auto (default) = budget on a discrete GPU, off on an integrated one; budget = by measured GPU time against
+    /// <c>DOTLLM_VK_SUBMIT_BUDGET_MS</c>; N = every N layer visits (diagnostic). Results are identical in every mode (<see cref="Resolve(string?, bool, string?)"/>).
+    /// </summary>
     /// <param name="discreteGpu">True when the device is a discrete GPU.</param>
     /// <returns>The policy.</returns>
     public static VulkanInkling2SubmitSplit FromEnvironment(bool discreteGpu)
-        => Resolve(Environment.GetEnvironmentVariable("DOTLLM_INKLING2_VK_SUBMIT_SPLIT"), discreteGpu, Environment.GetEnvironmentVariable("DOTLLM_VK_SUBMIT_BUDGET_MS"));
+        => Resolve(Environment.GetEnvironmentVariable("DOTLLM_INKLING2_VK_SUBMIT_SPLIT"), discreteGpu, VulkanPrefillSubmitBudget.FromEnvironment().BudgetSeconds);
 
     /// <summary>Nominal GFLOPs of one LM-head row.</summary>
     /// <param name="vocab">Vocabulary size.</param>
