@@ -654,6 +654,308 @@ public sealed class NemoChonkVulkanDecodeKernelTests
             }
     }
 
+    // ----------------------------- split indexer: keys + pick (#2517 depth) -----------------------------
+
+    /// <summary>Runs the split indexer (nemochonk_indexer_keys then nemochonk_indexer_pick) for <paramref name="rows"/> query rows ending at the case's last key; <paramref name="keysMut"/> / <paramref name="pickMut"/> select the test mutants of each dispatch.</summary>
+    private (int[] Sel, uint[] Count) SplitRun(Rig rig, DeepCase c, uint[] kw, uint[] qw, uint[] ww, float scale, uint keysMut, uint pickMut, int rows = 1)
+    {
+        var (q, w) = (Repeat(qw, rows), Repeat(ww, rows));
+        var bq = rig.Words(q); var bw = rig.Words(w); var bk = rig.Words(kw, (kw.Length + 3) / 4 * 4);
+        var bsel = rig.Words([], rows * c.TopK); var bcnt = rig.Words([], rows);
+        int stride = (c.Visible + 1) / 2 + 3;                    // a stride that is not the row's own word count: rows must not overlap
+        var bik = rig.Words([], rows * stride);
+        uint basePos = (uint)(c.Visible - rows);
+        uint[] Push(uint mut) => [(uint)rows, basePos, (uint)c.Heads, (uint)c.Dim, (uint)c.TopK, BitConverter.SingleToUInt32Bits(scale), mut, (uint)stride];
+        uint blocks = (uint)(((c.Visible + 1) / 2 + 127) / 128);
+        rig.Run($"nemochonk_indexer_keys_{Sfx(c.Arm)}", 4, 8, [], Push(keysMut), blocks, (uint)rows, bq, bw, bk, bik);
+        rig.Run($"nemochonk_indexer_pick_{Sfx(c.Arm)}", 6, 8, [], Push(pickMut), (uint)rows, 1, bq, bw, bk, bik, bsel, bcnt);
+        return (rig.ReadWords(bsel, rows * c.TopK).Select(v => (int)v).ToArray(), rig.ReadWords(bcnt, rows));
+    }
+
+    /// <summary>Row r is <paramref name="a"/> rotated by r * 32 words, so every row of a multi-row fixture has its own query.</summary>
+    private static uint[] Repeat(uint[] a, int n) => Enumerable.Range(0, n).SelectMany(r => a.Skip(r * 32 % a.Length).Concat(a.Take(r * 32 % a.Length))).ToArray();
+
+    /// <summary>The one-workgroup recompute kernel for <paramref name="rows"/> rows (the baseline of the multi-row split case).</summary>
+    private (int[] Sel, uint[] Count) LegacyRows(Rig rig, DeepCase c, uint[] kw, uint[] qw, uint[] ww, float scale, int rows)
+    {
+        var bq = rig.Words(Repeat(qw, rows)); var bw = rig.Words(Repeat(ww, rows)); var bk = rig.Words(kw, (kw.Length + 3) / 4 * 4);
+        var bsel = rig.Words([], rows * c.TopK); var bcnt = rig.Words([], rows);
+        rig.Run($"nemochonk_indexer_select_leg_{Sfx(c.Arm)}", 5, 7, [], [(uint)rows, (uint)(c.Visible - rows), (uint)c.Heads, (uint)c.Dim, (uint)c.TopK, BitConverter.SingleToUInt32Bits(scale), 0], (uint)rows, 1, bq, bw, bk, bsel, bcnt);
+        return (rig.ReadWords(bsel, rows * c.TopK).Select(v => (int)v).ToArray(), rig.ReadWords(bcnt, rows));
+    }
+
+    /// <summary>
+    /// The split indexer (#2517 depth: scores stored as 16-bit keys by many workgroups, then a one-workgroup selection that re-scores only the boundary bin in exact F32) selects
+    /// EXACTLY the keys the 5-pass recompute kernel (<c>nemochonk_indexer_select_leg</c>) selects: at 4K, 16K, 36K and 70K keys (past the one-workgroup cache's 20,928-key limit and
+    /// past 16-bit positions), on the F32 / F16 / BF16 arms, the vector (4 x 128) and both scalar score paths, for continuous, mixed-sign, exact-tie, near-tie, F16-overflowing and NaN
+    /// scores, with the boundary bin just under / at / over the list capacity (2,048), and for several query rows in one dispatch (each row its own visible count and key row).
+    /// Every deliberately wrong form must change the result somewhere it is defined to act: wrong tie-break (pick 2), no boundary recompute (pick 3), key without the monotone sign
+    /// order (keys 4), list drops its last entry (pick 6), list capacity compare one too loose (pick 7), odd keys not scored (keys 8), in-lane list offset dropped (pick 9),
+    /// newest key not scored (keys 10), output-scan lanes laid 7 keys apart (pick 11).
+    /// </summary>
+    [SkippableFact]
+    public void IndexerSplit_BitIdenticalToRecomputeKernel_AndMutantsFail()
+    {
+        NemoChonkVulkanTests.SkipUnlessGpu();
+        using var rig = new Rig();
+        const int List = 2048;
+        var cases = new List<DeepCase>();
+        foreach (var arm in Enum.GetValues<Arm>())
+            foreach (var kind in new[] { IdxKind.Continuous, IdxKind.MixedSign, IdxKind.ExactTies, IdxKind.NearTies })
+                foreach (int visible in new[] { 4096, 16512 })
+                    cases.Add(new DeepCase(arm, 4, 128, visible, 2048, kind));
+        foreach (var arm in new[] { Arm.F16, Arm.F32 })
+            foreach (var kind in new[] { IdxKind.Continuous, IdxKind.NearTies, IdxKind.Overflow })
+            {
+                cases.Add(new DeepCase(arm, 4, 100, 16512, 1024, kind));     // scalar score path: dim % 8 != 0
+                cases.Add(new DeepCase(arm, 9, 64, 16512, 1024, kind));      // scalar score path: heads > 8
+            }
+        foreach (var kind in new[] { IdxKind.Overflow, IdxKind.MixedSign })
+            cases.Add(new DeepCase(Arm.F16, 4, 128, 16512, 2048, kind, kind == IdxKind.Overflow ? 4000f : -1f));
+        foreach (int visible in new[] { 2049, 2050, 2303, 2304, 2305, 4097, 20928, 20929, 36001, 70003 })   // odd / even counts, one key past a 256-key block, past the LDS cache limit, past 65,535
+            foreach (var kind in new[] { IdxKind.TopLast, IdxKind.NearTies })
+                cases.Add(new DeepCase(Arm.F16, 4, 128, visible, 2048, kind));
+        foreach (int top in new[] { 1000, 1500, 1800, 2300, 2600, 3000, 3500, 4000 })
+            cases.Add(new DeepCase(Arm.F16, 4, 128, 16512, top, IdxKind.NearTies));
+        foreach (var arm in new[] { Arm.F16, Arm.F32, Arm.BF16 })
+            cases.Add(new DeepCase(arm, 4, 128, 16512, 2048, IdxKind.Nan));
+        foreach (int bn in new[] { List - 1, List, List + 1 })
+            cases.Add(new DeepCase(Arm.F16, 4, 128, 16512, 2048, IdxKind.Boundary, BoundaryN: bn));
+        cases.Add(new DeepCase(Arm.BF16, 4, 128, 36001, 2048, IdxKind.NearTies));
+        cases.Add(new DeepCase(Arm.F32, 4, 128, 36001, 2048, IdxKind.ExactTies));
+        cases.Add(new DeepCase(Arm.F16, 4, 128, 70003, 2048, IdxKind.ExactTies));
+
+        (uint Keys, uint Pick)[] mutants = [(0, 2), (0, 3), (4, 0), (0, 6), (0, 7), (8, 0), (0, 9), (10, 0), (0, 11)];
+        var died = mutants.ToDictionary(m => m, _ => 0);
+        foreach (var c in cases)
+        {
+            var kw = BuildDeepInputs(c, out var qw, out var ww, out var scale, out _, out _, out _);
+            var legacy = DeepRun(rig, "nemochonk_indexer_select_leg", c, kw, qw, ww, scale, 0);
+            var clean = SplitRun(rig, c, kw, qw, ww, scale, 0, 0);
+            Assert.Equal((uint)c.TopK, legacy.Count);
+            Assert.Equal(legacy.Count, clean.Count[0]);
+            int diff = Differ(clean.Sel, legacy.Sel);
+            var msg = $"{c.Arm} {c.Heads}x{c.Dim} visible {c.Visible} top {c.TopK} {c.Kind}{(c.Kind == IdxKind.Boundary ? " " + c.BoundaryN : "")}: {diff} of {c.TopK} differ from the recompute kernel";
+            _output.WriteLine(msg);
+            Assert.True(diff == 0, msg);
+            Assert.True(clean.Sel.Zip(clean.Sel.Skip(1), (a, b) => a < b).All(x => x), $"{c}: selection is not strictly ascending");
+            if (c.Visible < 16512 && c.Kind != IdxKind.TopLast) continue;
+            foreach (var m in mutants)
+            {
+                var r = SplitRun(rig, c, kw, qw, ww, scale, m.Keys, m.Pick);
+                bool changed = r.Count[0] != clean.Count[0] || Differ(r.Sel, clean.Sel) > 0;
+                if (changed) died[m]++;
+                bool big = c.Visible == 16512 && c.Dim == 128;
+                if (m == (0u, 3u) && c.Kind == IdxKind.NearTies && big && c.Arm == Arm.F16) Assert.True(changed, $"{c}: pick mutant 3 (no boundary recompute) survived near ties");
+                if (m == (0u, 2u) && c.Kind == IdxKind.ExactTies && big) Assert.True(changed, $"{c}: pick mutant 2 (wrong tie-break) survived exact ties");
+                if (m == (4u, 0u) && c.Kind == IdxKind.MixedSign && big) Assert.True(changed, $"{c}: keys mutant 4 (key without the monotone order) survived mixed-sign scores");
+                if (m == (0u, 7u) && c.Kind == IdxKind.Boundary) Assert.True(changed == (c.BoundaryN == List + 1), $"{c}: pick mutant 7 (list capacity one too loose) must change exactly the case one key over the list (changed: {changed})");
+                if (m == (8u, 0u) && c.Kind == IdxKind.Continuous) Assert.True(changed, $"{c}: keys mutant 8 (odd keys not scored) survived");
+                if (m == (10u, 0u) && c.Kind == IdxKind.TopLast) Assert.True(changed, $"{c}: keys mutant 10 (newest key not scored) survived although the best key is the newest");
+                if (m == (0u, 11u) && c.Kind == IdxKind.Continuous) Assert.True(changed, $"{c}: pick mutant 11 (output-scan lanes 7 keys apart) survived");
+                if (m == (0u, 9u) && c.Kind == IdxKind.NearTies && big && c.Arm == Arm.F16 && c.TopK == 2048) Assert.True(changed, $"{c}: pick mutant 9 (in-lane list offset dropped) survived near ties");
+            }
+        }
+        _output.WriteLine("mutants that changed the selection somewhere: " + string.Join(", ", died.Select(kv => $"keys {kv.Key.Keys} / pick {kv.Key.Pick}: {kv.Value}")));
+        Assert.All(died, kv => Assert.True(kv.Value > 0, $"mutant keys {kv.Key.Keys} / pick {kv.Key.Pick} survived every case"));
+
+        // several query rows in one dispatch: row r sees (visible - rows + r + 1) keys; every row equals the recompute kernel's row
+        foreach (var kind in new[] { IdxKind.Continuous, IdxKind.NearTies })
+        {
+            const int Rows = 5;
+            var c = new DeepCase(Arm.F16, 4, 128, 6000, 2048, kind);
+            var kw = BuildDeepInputs(c, out var qw, out var ww, out var scale, out _, out _, out _);
+            var leg = LegacyRows(rig, c, kw, qw, ww, scale, Rows);
+            var split = SplitRun(rig, c, kw, qw, ww, scale, 0, 0, Rows);
+            Assert.Equal(leg.Count, split.Count);
+            Assert.Equal(0, Differ(leg.Sel, split.Sel));
+            Assert.False(leg.Sel.AsSpan(0, c.TopK).SequenceEqual(leg.Sel.AsSpan((Rows - 1) * c.TopK, c.TopK)), "the rows of the multi-row fixture select the same keys: the row index is unobservable");
+            _output.WriteLine($"{Rows} rows, {kind}: every row equals the recompute kernel");
+        }
+        // a dense row (visible <= k) next to a sparse one: count 0 for the dense row
+        {
+            var c = new DeepCase(Arm.F16, 4, 128, 2049, 2048, IdxKind.Continuous);
+            var kw = BuildDeepInputs(c, out var qw, out var ww, out var scale, out _, out _, out _);
+            var split = SplitRun(rig, c, kw, qw, ww, scale, 0, 0, 2);
+            Assert.Equal(new uint[] { 0, 2048 }, split.Count);
+        }
+    }
+
+    /// <summary>
+    /// Opt-in timing (<c>DOTLLM_NEMOCHONK_IDX_BENCH=1</c>, hold the GPU lock): the one-workgroup LDS-cache indexer against the split pair (keys + pick), 64 back-to-back
+    /// selections in one command buffer at the production shape (4 x 128, top 2048, F16). Prints microseconds per selection; asserts nothing.
+    /// </summary>
+    [SkippableFact]
+    public void IndexerSplit_Timing_OneWorkgroupVsSplit()
+    {
+        NemoChonkVulkanTests.SkipUnlessGpu();
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_IDX_BENCH") == "1", "set DOTLLM_NEMOCHONK_IDX_BENCH=1");
+        using var rig = new Rig();
+        foreach (var kind in new[] { IdxKind.Continuous, IdxKind.NearTies })
+            foreach (int visible in new[] { 4112, 16400, 36016 })
+            {
+                var c = new DeepCase(Arm.F16, 4, 128, visible, 2048, kind);
+                var kw = BuildDeepInputs(c, out var qw, out var ww, out var scale, out _, out _, out _);
+                var bq = rig.Words(qw); var bw = rig.Words(ww); var bk = rig.Words(kw, (kw.Length + 3) / 4 * 4);
+                var bsel = rig.Words([], c.TopK); var bcnt = rig.Words([], 1);
+                int stride = (visible + 1) / 2;
+                var bik = rig.Words([], stride);
+                using var one = new OlalaKernel(rig.Device, NemoChonkVulkanTests.SpvDir(), "nemochonk_indexer_select_f16", 5, 7, []);
+                using var keys = new OlalaKernel(rig.Device, NemoChonkVulkanTests.SpvDir(), "nemochonk_indexer_keys_f16", 4, 8, []);
+                using var pick = new OlalaKernel(rig.Device, NemoChonkVulkanTests.SpvDir(), "nemochonk_indexer_pick_f16", 6, 8, []);
+                uint[] push = [1, (uint)(c.Visible - 1), (uint)c.Heads, (uint)c.Dim, (uint)c.TopK, BitConverter.SingleToUInt32Bits(scale), 0, (uint)stride];
+                uint blocks = (uint)((stride + 127) / 128);
+                foreach (string arm in new[] { "one-workgroup", "split", "keys only", "one-workgroup", "split", "keys only" })
+                {
+                    double best = double.MaxValue;
+                    for (int rep = 0; rep < 4; rep++)
+                    {
+                        using var sc = rig.Device.CreateSubmitContext();
+                        sc.Begin();
+                        KernelSupport.HostToComputeBarrier(sc.CommandBuffer);
+                        for (int i = 0; i < 64; i++)
+                        {
+                            if (arm == "one-workgroup") one.Record(sc.CommandBuffer, [bq, bw, bk, bsel, bcnt], push.AsSpan(0, 7), 1, 1, 1);
+                            else
+                            {
+                                keys.Record(sc.CommandBuffer, [bq, bw, bk, bik], push, blocks, 1, 1);
+                                KernelSupport.ComputeToHostBarrier(sc.CommandBuffer);
+                                if (arm == "split") pick.Record(sc.CommandBuffer, [bq, bw, bk, bik, bsel, bcnt], push, 1, 1, 1);
+                            }
+                            KernelSupport.ComputeToHostBarrier(sc.CommandBuffer);
+                        }
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        sc.SubmitAndWait();
+                        best = Math.Min(best, sw.Elapsed.TotalMilliseconds * 1000 / 64);
+                    }
+                    _output.WriteLine($"{kind} visible {visible}: {arm,-14} {best:F0} us / selection");
+                }
+            }
+    }
+
+    // ----------------------------- four-wave MQA (#2517 depth) -----------------------------
+
+    /// <summary>One MQA dispatch (one query row at the last position): the one-wave kernel, or the four-wave kernel with test mutant <paramref name="mut"/>; returns the stored output words.</summary>
+    private static uint[] MqaRun(Rig rig, Arm arm, int nh, int hd, int cap, uint[] qw, uint[] kw, uint[] vw, int[]? list, int topK, bool fourWave, uint mut = 0)
+    {
+        var bq = rig.Words(qw); var bk = rig.Words(kw, (kw.Length + 3) / 4 * 4); var bv = rig.Words(vw);
+        var bsel = rig.Words((list ?? []).Select(x => (uint)x).ToArray(), topK); var bcnt = rig.Words([(uint)(list?.Length ?? 0)]);
+        int outWords = arm == Arm.F32 ? nh * hd : (nh * hd + 1) / 2;
+        var bo = rig.Words(Enumerable.Repeat(0xDEADBEEFu, outWords).ToArray());
+        uint[] push = [1, (uint)(cap - 1), (uint)nh, (uint)hd, BitConverter.SingleToUInt32Bits(0.0625f), (uint)topK, list is null ? 0u : 1u];
+        rig.Run((fourWave ? "nemochonk_mqa_mw_" : "nemochonk_mqa_") + Sfx(arm), 6, 7, fourWave ? [mut] : [], push, (uint)nh, 1, bq, bk, bv, bsel, bcnt, bo);
+        return rig.ReadWords(bo, outWords);
+    }
+
+    /// <summary>
+    /// The four-wave MQA kernel (#2517 depth: 256 lanes per head, the indexer list staged in shared memory, one P.V pass, probabilities normalised once) stores EXACTLY
+    /// the bits of the one-wave kernel (<c>nemochonk_mqa</c>, untouched, the baseline): every arm; head dim 256 (production), 512, 100 (scalar score loop) and 8; dense rows
+    /// of 301, 1,029 and 2,047 keys and indexer lists of 2,048 and 1,003 keys out of 5,000. The scores spread over a few units, and each wrong form must change the output:
+    /// the softmax sum reduced from 256 lanes' partial sums instead of the one-wave kernel's 64 (1: another rounding order; must die on most cases and on the production
+    /// list), the staged list shifted by one key for the fourth in-flight P.V key (2), the last key's score not exponentiated (3), keys from index 256 not normalised (4).
+    /// Skips on a device whose subgroups are not 64 lanes (the host does not take the kernel there).
+    /// </summary>
+    [SkippableFact]
+    public void MqaFourWave_BitIdenticalToOneWaveKernel_AndMutantsFail()
+    {
+        NemoChonkVulkanTests.SkipUnlessGpu();
+        using var rig = new Rig();
+        Skip.IfNot(rig.Device.SubgroupSize == 64, $"subgroup size {rig.Device.SubgroupSize}: the host keeps the one-wave kernel");
+        const int Nh = 16, TopK = 2048;
+        var died = new Dictionary<uint, int> { [1] = 0, [2] = 0, [3] = 0, [4] = 0 };
+        int cases = 0;
+        foreach (int hd in new[] { 256, 512, 100, 8 })
+            foreach (var arm in Enum.GetValues<Arm>())
+                foreach (var (cap, listLen) in new[] { (301, 0), (1029, 0), (2047, 0), (5000, 2048), (5000, 1003) })
+                {
+                    if (hd != 256 && (arm != Arm.F16 || cap == 1029)) continue;
+                    var rng = new Random(25170 + hd + cap + listLen);
+                    var q = new float[Nh * hd]; for (int i = 0; i < q.Length; i++) q[i] = (float)(rng.NextDouble() * 2 - 1) * 4f / MathF.Sqrt(hd / 16f);
+                    var kRows = Enumerable.Range(0, cap).Select(_ => Enumerable.Range(0, hd).Select(__ => (float)(rng.NextDouble() * 2 - 1)).ToArray()).ToArray();
+                    var vRows = Enumerable.Range(0, cap).Select(_ => Enumerable.Range(0, hd).Select(__ => (float)(rng.NextDouble() * 2 - 1)).ToArray()).ToArray();
+                    var kw = HalfRows(kRows, hd, out _); var vw = HalfRows(vRows, hd, out _);
+                    var qw = PackAct(q, arm, out _);
+                    int[]? list = listLen == 0 ? null : Enumerable.Range(0, cap).OrderBy(_ => rng.Next()).Take(listLen).OrderBy(x => x).ToArray();
+                    int n = list?.Length ?? cap;
+                    var one = MqaRun(rig, arm, Nh, hd, cap, qw, kw, vw, list, TopK, false);
+                    Assert.True(one.Distinct().Count() > one.Length / 4 && !one.Contains(0xDEADBEEFu), "degenerate MQA fixture: the output is nearly constant or unwritten");
+                    var four = MqaRun(rig, arm, Nh, hd, cap, qw, kw, vw, list, TopK, true);
+                    int diff = one.Zip(four, (a, b) => a == b ? 0 : 1).Sum();
+                    cases++;
+                    var line = $"MQA {Nh} x {hd} {arm} {(list is null ? "dense" : "list")} n {n}: {diff} of {one.Length} output words differ between the one-wave and the four-wave kernel; mutants changed:";
+                    foreach (uint mut in new uint[] { 1, 2, 3, 4 })
+                    {
+                        var m = MqaRun(rig, arm, Nh, hd, cap, qw, kw, vw, list, TopK, true, mut);
+                        int changed = m.Zip(four, (a, b) => a == b ? 0 : 1).Sum();
+                        if (changed > 0) died[mut]++;
+                        line += $" {mut}: {changed}";
+                        if (mut != 1 && !(mut == 4 && n <= 256)) Assert.True(changed > 0, $"{Nh} x {hd} {arm} n {n}: mutant {mut} survived");
+                        if (mut == 1 && hd == 256 && arm == Arm.F32 && listLen == 2048) Assert.True(changed > 0, "mutant 1 (softmax sum in another order) survived the production list on the F32 arm");
+                    }
+                    _output.WriteLine(line);
+                    Assert.Equal(0, diff);
+                }
+        _output.WriteLine($"{cases} cases; mutants that changed the output: sum order {died[1]}, list shift {died[2]}, last exp {died[3]}, unnormalised {died[4]}");
+        Assert.True(died[1] >= cases / 2, $"mutant 1 (softmax sum in another order) changed only {died[1]} of {cases} cases: the fixture barely sees the reduction order");
+    }
+
+    /// <summary>The four-wave attention kernel is taken only for small chunks, on 64-lane-subgroup devices with its 18,688 B of shared memory; the Vulkan minimum (16 KiB) and prefill chunks keep the one-wave kernel.</summary>
+    [Fact]
+    public void MqaMultiWaveFor_RespectsDeviceAndChunkRows()
+    {
+        static bool F(int rows, bool on, int hd, uint sg, uint lds) => DotLLM.Vulkan.VulkanNemoChonkTransformerModel.MqaMultiWaveFor(rows, on, hd, sg, lds);
+        uint need = DotLLM.Vulkan.VulkanNemoChonkTransformerModel.MqaMultiWaveLdsBytes;
+        Assert.Equal(18688u, need);
+        Assert.True(F(1, true, 256, 64, 32768));
+        Assert.True(F(8, true, 512, 64, need));
+        Assert.False(F(9, true, 256, 64, 32768));
+        Assert.False(F(1, false, 256, 64, 32768));
+        Assert.False(F(1, true, 514, 64, 32768));
+        Assert.False(F(1, true, 256, 32, 32768));
+        Assert.False(F(1, true, 256, 64, need - 1));
+        Assert.False(F(1, true, 256, 64, 16384));
+    }
+
+    /// <summary>
+    /// Opt-in timing (<c>DOTLLM_NEMOCHONK_IDX_BENCH=1</c>, hold the GPU lock): the one-wave and the four-wave MQA kernel at the production shape (16 heads x 256, F16,
+    /// indexer list of 2,048 keys out of 16,400), 64 dispatches cycling over EIGHT separate K / V cache pairs (8 attention layers, 134 MB: the rows are not
+    /// cache-resident between dispatches, as in a real forward). Prints microseconds per dispatch; asserts nothing.
+    /// </summary>
+    [SkippableFact]
+    public void Mqa_Timing_OneWaveVsFourWave()
+    {
+        NemoChonkVulkanTests.SkipUnlessGpu();
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_IDX_BENCH") == "1", "set DOTLLM_NEMOCHONK_IDX_BENCH=1");
+        using var rig = new Rig();
+        const int Nh = 16, Hd = 256, Cap = 16400, TopK = 2048, Layers = 8;
+        var rng = new Random(7);
+        var q = new float[Nh * Hd]; for (int i = 0; i < q.Length; i++) q[i] = (float)(rng.NextDouble() * 2 - 1);
+        var kw = new uint[Cap * Hd / 2]; for (int i = 0; i < kw.Length; i++) kw[i] = (uint)BitConverter.HalfToUInt16Bits((Half)(rng.NextDouble() * 2 - 1)) * 0x10001u;
+        var qw = PackAct(q, Arm.F16, out _);
+        var list = Enumerable.Range(0, Cap).OrderBy(_ => rng.Next()).Take(TopK).OrderBy(x => x).Select(x => (uint)x).ToArray();
+        var bq = rig.Words(qw);
+        var bks = Enumerable.Range(0, Layers).Select(_ => rig.Words(kw)).ToArray(); var bvs = Enumerable.Range(0, Layers).Select(_ => rig.Words(kw)).ToArray();
+        var bsel = rig.Words(list); var bcnt = rig.Words([(uint)TopK]); var bo = rig.Words([], Nh * Hd / 2);
+        uint[] push = [1, Cap - 1, Nh, Hd, BitConverter.SingleToUInt32Bits(0.0625f), TopK, 1];
+        foreach (bool four in new[] { false, true, false, true, false, true })
+        {
+            using var k = four ? new OlalaKernel(rig.Device, NemoChonkVulkanTests.SpvDir(), "nemochonk_mqa_mw_f16", 6, 7, [0u])
+                               : new OlalaKernel(rig.Device, NemoChonkVulkanTests.SpvDir(), "nemochonk_mqa_f16", 6, 7, []);
+            double best = double.MaxValue;
+            for (int rep = 0; rep < 4; rep++)
+            {
+                using var sc = rig.Device.CreateSubmitContext();
+                sc.Begin();
+                KernelSupport.HostToComputeBarrier(sc.CommandBuffer);
+                for (int i = 0; i < 64; i++) { k.Record(sc.CommandBuffer, [bq, bks[i % Layers], bvs[i % Layers], bsel, bcnt, bo], push, Nh, 1, 1); KernelSupport.ComputeToHostBarrier(sc.CommandBuffer); }
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                sc.SubmitAndWait();
+                best = Math.Min(best, sw.Elapsed.TotalMilliseconds * 1000 / 64);
+            }
+            _output.WriteLine($"MQA list 2048 of {Cap}: {(four ? "four-wave" : "one-wave ")} {best:F0} us / dispatch");
+        }
+    }
+
     /// <summary>
     /// MQA on every arm (F32 / F16 / BF16 activations) at the production head dim (256: vector path) and at head dim 100 (scalar fallback, K cache exactly 60,200 bytes of 301 keys
     /// rounded up to 16 bytes as the host allocates it), dense and with an indexer list, against a double reference built from the activations the arm actually stores.
