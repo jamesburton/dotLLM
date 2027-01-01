@@ -853,7 +853,7 @@ Interleaved, alternating worktrees (before / after / before, each a fresh proces
 - Decode is +25% (64.6 -> 51-52 ms per token), pp512 +5%. framework is a functional-validation host: read the ratios, not the absolute figures.
 - **The composite trellis table is slower on both phases on a clean card** (pp512 -18%, decode -11% against the fixed default): one gather of a 256 KB table misses L1 more than two dependent gathers of a 128 KB and a 4 KB table. It stays opt-in and off.
 - Gates after the change (same run, exclusive card): KL vs the CPU host 1.236e-4 (mean), vs the Fermion runtime 0.01305 passage / 0.01066 held-out, chunked prefill vs token-by-token decode bit-identical (KL 0), greedy
-  teacher-forced agreement unchanged, all 11 kernel mutants still die; the kernel tests (61) pass.
+  teacher-forced agreement unchanged, all 10 model-level kernel mutants still die; the kernel tests (61) pass.
 - Not done (ranked by the profile): a CUDA graph for T = 1 (enqueue is 28.6 of 51.4 ms); fusing the 480 loop-controller launches and the 248 r51 launches; a faster trellis gather (shared-memory table slices).
 
 - Memory: 4,821 MiB planned at the default chunk, 6,182 MiB free after the load (section "CUDA decoders" of NEUTRINO2_FORMAT.md).
