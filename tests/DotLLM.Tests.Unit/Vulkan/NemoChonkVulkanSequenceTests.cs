@@ -1,3 +1,4 @@
+using DotLLM.Core.Tensors;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using DotLLM.Engine;
@@ -39,15 +40,23 @@ public sealed class NemoChonkVulkanSequenceTests
     private static string GroupedPath => Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_TINY_PARITY_GROUPED")
         ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "test-cache", "nemochonk-tiny-parity-grouped", "nemochonk-tiny-parity-grouped.gguf");
 
-    private static Fx Open(bool q8Dense = false, bool grouped = false)
+    private static Fx Open(bool q8Dense = false, bool grouped = false, string? path = null, int chunk = 512)
     {
         NemoChonkVulkanTests.SkipUnlessGpu();
-        string path = grouped ? GroupedPath : q8Dense ? Gq8Path : NemoChonkVulkanTests.TinyPath;
+        bool explicitPath = path is not null;
+        path ??= grouped ? GroupedPath : q8Dense ? Gq8Path : NemoChonkVulkanTests.TinyPath;
         Skip.IfNot(System.IO.File.Exists(path), $"tiny nemochonk parity file not generated ({path})");
         var file = GgufFile.Open(path);
         var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
         var dev = VulkanDevice.Create();
-        var vk = VulkanNemoChonkTransformerModel.BuildFromGguf(dev, file, cfg, NemoChonkVulkanTests.SpvDir(), new NemoChonkVulkanOptions(NemoChonkVkActivation.F16, 512, AllowF32Weights: true));
+        var vk = VulkanNemoChonkTransformerModel.BuildFromGguf(dev, file, cfg, NemoChonkVulkanTests.SpvDir(), new NemoChonkVulkanOptions(NemoChonkVkActivation.F16, chunk, AllowF32Weights: true));
+        if (explicitPath)
+        {
+            // A file with no tokenizer / corpus beside it (the mixed-quant fixture): two seeded random id streams.
+            var ra = NemoChonkVulkanQuantModelTests.Ids(Len, vk.Config.VocabSize); var rb = new int[Len]; rb[0] = 1;
+            var rng = new Random(7); for (int i = 1; i < Len; i++) rb[i] = rng.Next(vk.Config.VocabSize);
+            return new Fx { File = file, Device = dev, Vk = vk, A = ra, B = rb };
+        }
         var tok = GgufBpeTokenizerFactory.Load(file.Metadata);
         int[] enc = tok.Encode(System.IO.File.ReadAllText(Path.Combine(Path.GetDirectoryName(NemoChonkVulkanTests.TinyPath)!, "tiny-corpus.txt")));
         int skip = enc[0] == 1 ? 1 : 0, n = enc.Length - skip;
@@ -143,46 +152,53 @@ public sealed class NemoChonkVulkanSequenceTests
         finally { kA.Dispose(); kB.Dispose(); shared.Dispose(); }
     }
 
-    /// <summary>(c): a pooled slot (handle rewound to 0, state reset) carries nothing of the sequence before it.</summary>
+    /// <summary>
+    /// (c): a finished sequence's (KV handle, state) pair goes back to the model's pool and the next request takes it: the pool count proves the reuse, and the next sequence is
+    /// bit-identical to a fresh run (the state was re-zeroed, the KV rewound), also after a second recycle.
+    /// </summary>
     [SkippableFact]
-    public void FinishedSlot_IsReusableWithCleanState()
+    public void FinishedPair_IsPooled_AndTheNextSequenceIsClean()
     {
         using var f = Open();
         var soloB = Solo(f, f.B, 17);
         var (kv, st) = NewPair(f);
-        try
+        Interleaved(f, [f.A], [P], [(kv, st)]);   // sequence A runs to its end
+        kv.Dispose(); st.Dispose();
+        Assert.Equal((1, 1), f.Vk.PooledSets);
+        for (int round = 0; round < 2; round++)
         {
-            Interleaved(f, [f.A], [P], [(kv, st)]);   // sequence A runs to its end on the slot
-            kv.Rollback(0); st.Reset();               // what the scheduler does when it recycles a slot
-            var got = Interleaved(f, [f.B], [17], [(kv, st)]);
-            Assert.Equal(-1, FirstDifference(soloB, got[0]));
+            var (kv2, st2) = NewPair(f);
+            try
+            {
+                Assert.Equal((0, 0), f.Vk.PooledSets);   // both came from the pool
+                Assert.Equal(-1, FirstDifference(soloB, Interleaved(f, [f.B], [17], [(kv2, st2)])[0]));
+            }
+            finally { kv2.Dispose(); st2.Dispose(); }
+            Assert.Equal((1, 1), f.Vk.PooledSets);
         }
-        finally { kv.Dispose(); st.Dispose(); }
-        // a freed slot's replacement (new buffers, possibly the same Vulkan handles): still clean
+    }
+
+    /// <summary>RED ARM of (c): a pooled recurrent state handed out WITHOUT re-zeroing (the SeqPoolSkipRezero mutant) leaks the previous sequence into the next.</summary>
+    [SkippableFact]
+    public void PooledState_WithoutRezero_LeaksThePreviousSequence()
+    {
+        using var f = Open();
+        var soloB = Solo(f, f.B, 17);
+        var (kv, st) = NewPair(f);
+        Interleaved(f, [f.A], [P], [(kv, st)]);
+        kv.Dispose(); st.Dispose();
+        f.Vk.Mutant = NemoChonkVkMutant.SeqPoolSkipRezero;
         var (kv2, st2) = NewPair(f);
-        try { Assert.Equal(-1, FirstDifference(soloB, Interleaved(f, [f.B], [17], [(kv2, st2)])[0])); }
-        finally { kv2.Dispose(); st2.Dispose(); }
-    }
-
-    /// <summary>RED ARM of (c): recycling the slot WITHOUT resetting its recurrent state leaks the previous sequence into the next.</summary>
-    [SkippableFact]
-    public void RecycledSlot_WithoutStateReset_LeaksThePreviousSequence()
-    {
-        using var f = Open();
-        var soloB = Solo(f, f.B, 17);
-        var (kv, st) = NewPair(f);
         try
         {
-            Interleaved(f, [f.A], [P], [(kv, st)]);
-            kv.Rollback(0);   // the reset is skipped
-            var got = Interleaved(f, [f.B], [17], [(kv, st)]);
-            Assert.True(FirstDifference(soloB, got[0]) >= 0, "a dirty recurrent state must change the next sequence's logits (the test can fail)");
+            f.Vk.Mutant = NemoChonkVkMutant.None;
+            Assert.True(FirstDifference(soloB, Interleaved(f, [f.B], [17], [(kv2, st2)])[0]) >= 0, "a dirty pooled state must change the next sequence's logits (the test can fail)");
         }
-        finally { kv.Dispose(); st.Dispose(); }
+        finally { f.Vk.Mutant = NemoChonkVkMutant.None; kv2.Dispose(); st2.Dispose(); }
     }
 
     [SkippableFact]
-    public void SequenceState_BytesAndAdmission()
+    public void SequenceState_BytesAreWhatTheSetHolds()
     {
         using var f = Open();
         var (kv, st) = NewPair(f);
@@ -191,14 +207,69 @@ public sealed class NemoChonkVulkanSequenceTests
             Interleaved(f, [f.A], [P], [(kv, st)]);
             long held = VulkanNemoChonkTransformerModel.HeldBytes(kv, st);
             _output.WriteLine($"held after a {Len}-token sequence: {held} B; predicted at ctx 1024: {f.Vk.SequenceStateBytes(1024)} B");
-            Assert.True(held > 0 && held <= f.Vk.SequenceStateBytes(1024) + 1024, "a sequence inside the initial 1024-token capacity must hold no more than the prediction");
-            // admission: a refused growth is a clean error, never a spill
-            VulkanKvCache.GrowthAdmissionOverride = (_, _) => false;
-            try { Assert.Throws<InvalidOperationException>(() => f.Vk.CreateSequenceState()); }
-            finally { VulkanKvCache.GrowthAdmissionOverride = null; }
-            Assert.True(f.Vk.AdmissibleSequences(1024, 8) >= 1);
+            Assert.Equal(f.Vk.SequenceStateBytes(1024), held);   // exact: the initial capacity is 1024 tokens
         }
         finally { kv.Dispose(); st.Dispose(); }
+    }
+
+    /// <summary>
+    /// The slot count and the admission of a new state / KV growth follow ONE rule: against a free-bytes reading F the slot count is floor((F - reserve) / per-sequence bytes)
+    /// (clamped to 1..cap) and an allocation is admitted exactly when it fits in F - reserve; with NO reading it is one slot and allocations are admitted (the allocation is the check),
+    /// so the serial path, CLI run/chat and DOTLLM_VK_SCHEDULER=0 keep working instead of refusing every request.
+    /// </summary>
+    [SkippableFact]
+    public void Admission_AndSlotCount_FollowOneRule_AlsoWithoutAReading()
+    {
+        using var f = Open();
+        long per = f.Vk.SequenceStateBytes(1024), reserve = DeviceMemoryBudget.ResolveReserveBytes(Environment.GetEnvironmentVariable(DeviceMemoryBudget.ReserveEnvVar));
+        try
+        {
+            f.Vk.FreeBytesProbe = () => reserve + 3 * per + per / 2;
+            Assert.Equal(3, f.Vk.AdmissibleSequences(1024, 8));
+            Assert.Equal(2, f.Vk.AdmissibleSequences(1024, 2));              // the cap
+            f.Vk.FreeBytesProbe = () => reserve + per / 4;
+            Assert.Equal(1, f.Vk.AdmissibleSequences(1024, 8));              // never below one
+            f.Vk.FreeBytesProbe = () => reserve + 100 * per;
+            Assert.Equal(8, f.Vk.AdmissibleSequences(1024, 8));
+            // the same reading decides the admission: too little free -> a clean refusal, enough -> created
+            f.Vk.FreeBytesProbe = () => reserve + 1;
+            Assert.Throws<InvalidOperationException>(() => f.Vk.CreateSequenceState());
+            f.Vk.FreeBytesProbe = () => reserve + per;
+            f.Vk.CreateSequenceState()!.Dispose();
+            // no reading: one slot, and everything is admitted
+            f.Vk.FreeBytesProbe = () => null;
+            Assert.Equal(1, f.Vk.AdmissibleSequences(1024, 8));
+            var (kv, st) = NewPair(f);
+            try { Interleaved(f, [f.A], [P], [(kv, st)]); Assert.True(VulkanNemoChonkTransformerModel.HeldBytes(kv, st) > 0); }
+            finally { kv.Dispose(); st.Dispose(); }
+        }
+        finally { f.Vk.FreeBytesProbe = null; }
+    }
+
+    /// <summary>--ctx-size bounds every stream: KV growth stops at the served context and at the handle's own max length (no doubling overshoot), and the slot size follows the served context.</summary>
+    [SkippableFact]
+    public void ServedContext_BoundsEveryStream_AndTheSlotSize()
+    {
+        using var f = Open();
+        Skip.If(f.Vk.NativeMaxSequenceLength < 3100, "the tiny fixture's window is below 3100 tokens");
+        long nativeBytes = f.Vk.SequenceStateBytes(int.MaxValue);
+        f.Vk.LimitContextLength(3000);
+        Assert.Equal(3000, f.Vk.Config.MaxSequenceLength);
+        Assert.Equal(f.Vk.SequenceStateBytes(3000), f.Vk.SequenceStateBytes(int.MaxValue));   // the slot size follows the served context
+        Assert.True(nativeBytes > f.Vk.SequenceStateBytes(3000));
+        var h = f.Vk.CreateKvCacheHandle(int.MaxValue);
+        var small = f.Vk.CreateKvCacheHandle(1500);
+        try
+        {
+            Assert.Equal(1024, f.Vk.GrowForTest(h, 1));
+            Assert.Equal(2048, f.Vk.GrowForTest(h, 1025));
+            Assert.Equal(3000, f.Vk.GrowForTest(h, 2049));                                      // not 4096: the doubling stops at the served context
+            Assert.Throws<ArgumentOutOfRangeException>(() => f.Vk.GrowForTest(h, 3001));
+            Assert.Equal(1024, f.Vk.GrowForTest(small, 1000));
+            Assert.Equal(1500, f.Vk.GrowForTest(small, 1025));                                  // the handle's own max length bounds it below the served context
+            Assert.Throws<ArgumentOutOfRangeException>(() => f.Vk.GrowForTest(small, 1501));
+        }
+        finally { h.Dispose(); small.Dispose(); }
     }
 
     private static int[] Derived(int[] src, int mul, int add) { var r = new int[src.Length]; r[0] = 1; for (int i = 1; i < r.Length; i++) r[i] = src[1 + (i * mul + add) % (src.Length - 1)]; return r; }
@@ -290,6 +361,195 @@ public sealed class NemoChonkVulkanSequenceTests
         finally { f.Vk.GroupedMinRowsOverride = null; foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
     }
 
+    private static SequenceForwardRequest Dec(int[] ids, int t, (IKvCache Kv, IRecurrentSequenceState St) p)
+        => new() { TokenIds = ids.AsMemory(t, 1), Positions = new[] { t }, KvCache = p.Kv, SsmState = p.St as ISsmState, LastTokenLogitsOnly = true };
+
+    private static void Prefill(Fx f, int[][] ids, int[] pre, (IKvCache Kv, IRecurrentSequenceState St)[] pairs)
+    {
+        for (int s = 0; s < ids.Length; s++)
+            using (f.Vk.Forward(ids[s].AsSpan(0, pre[s]), Enumerable.Range(0, pre[s]).ToArray(), -1, pairs[s].Kv, pairs[s].St as ISsmState)) { }
+    }
+
+    private static float[] Row(Fx f, ITensor t) => NemoChonkVulkanTests.Rows(t, 1, f.V);
+
+    /// <summary>
+    /// Fault isolation (#2571 review): in a 4-row batched decode step one row's logits overflow (InjectNonFiniteRow). Only that row fails (its error is set, its result is null); the other
+    /// three rows' logits are bit-identical to their solo runs, their counters advanced, and their streams continue on the next step.
+    /// </summary>
+    [SkippableFact]
+    public void BatchedRows_OneRowNonFinite_FailsOnlyThatRow_AndTheOthersContinue()
+    {
+        using var f = Open();
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        int[] pre = [P, 17, 12, 9];
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            Prefill(f, ids, pre, pairs);
+            var errors = new Exception?[4];
+            var step0 = f.Vk.ForwardBatchIsolated([.. Enumerable.Range(0, 4).Select(s => Dec(ids[s], pre[s], pairs[s]))], -1, errors);
+            Assert.All(errors, e => Assert.Null(e));
+            for (int s = 0; s < 4; s++) { Assert.True(solo[s][1].AsSpan().SequenceEqual(Row(f, step0[s]!))); step0[s]!.Dispose(); }
+
+            f.Vk.InjectNonFiniteRow = 1;
+            long before = f.Vk.BatchedForwards;
+            var step1 = f.Vk.ForwardBatchIsolated([.. Enumerable.Range(0, 4).Select(s => Dec(ids[s], pre[s] + 1, pairs[s]))], -1, errors);
+            Assert.Equal(before + 1, f.Vk.BatchedForwards);                   // it was one batched forward
+            Assert.Null(f.Vk.InjectNonFiniteRow);                             // the seam fired
+            Assert.Contains("non-finite", Assert.IsType<InvalidOperationException>(errors[1]).Message);
+            Assert.Null(step1[1]);
+            foreach (int s in new[] { 0, 2, 3 })
+            {
+                Assert.Null(errors[s]);
+                Assert.True(solo[s][2].AsSpan().SequenceEqual(Row(f, step1[s]!)), $"row {s} must be untouched by row 1's failure");
+                step1[s]!.Dispose();
+            }
+            for (int s = 0; s < 4; s++) Assert.Equal(pre[s] + 2, pairs[s].Kv.CurrentLength);   // every row that ran advanced, the failing one included (its device state moved)
+
+            // the healthy streams continue (the failing sequence is retired by the caller): a 3-row batched step, still bit-identical to solo
+            var live = new[] { 0, 2, 3 };
+            var step2 = f.Vk.ForwardBatchIsolated([.. live.Select(s => Dec(ids[s], pre[s] + 2, pairs[s]))], -1, errors);
+            Assert.All(errors.Take(3), e => Assert.Null(e));
+            for (int j = 0; j < live.Length; j++) { Assert.True(solo[live[j]][3].AsSpan().SequenceEqual(Row(f, step2[j]!))); step2[j]!.Dispose(); }
+        }
+        finally { f.Vk.InjectNonFiniteRow = null; foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>
+    /// Fault isolation, growth: one row crosses its KV capacity (1024 tokens) while the device refuses the growth. Only that row fails, with nothing of its state changed; the others are
+    /// bit-identical to solo. Once the growth is admitted the same row proceeds, in ONE batched step with rows at different KV capacities (1024 / 2048), still bit-identical to solo.
+    /// </summary>
+    [SkippableFact]
+    public void BatchedRows_OneGrowthRefused_FailsOnlyThatRow_ThenRowsAtDifferentCapacitiesMatchSolo()
+    {
+        using var f = Open();
+        Skip.If(f.Vk.NativeMaxSequenceLength < 1100, "the tiny fixture's window is below 1100 tokens");
+        int[] Long(int n, int mul, int add) { var r = new int[n]; r[0] = 1; for (int i = 1; i < n; i++) r[i] = f.A[1 + (i * mul + add) % (Len - 1)]; return r; }
+        int[][] ids = [Long(1040, 5, 3), f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        int[] pre = [1023, 17, 12, 9];   // row 0 sits one token below its 1024-token capacity: the next decode step needs 1025
+        var solo = new float[4][][];
+        for (int s = 0; s < 4; s++)
+        {
+            f.Vk.ResetSequenceState();
+            var rows = new List<float[]>();
+            using (var r = f.Vk.Forward(ids[s].AsSpan(0, pre[s]), Enumerable.Range(0, pre[s]).ToArray(), -1, null, lastTokenLogitsOnly: true)) rows.Add(Row(f, r));
+            for (int t = pre[s]; t < Math.Min(ids[s].Length, pre[s] + 3); t++) using (var r = f.Vk.Forward([ids[s][t]], [t], -1, null, lastTokenLogitsOnly: true)) rows.Add(Row(f, r));
+            solo[s] = [.. rows];
+        }
+        f.Vk.ResetSequenceState();
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            Prefill(f, ids, pre, pairs);
+            var errors = new Exception?[4];
+            // step 0: all four rows decode at positions 1023 / 17 / 12 / 9: row 0 fills its capacity exactly (needs 1024)
+            var r0 = f.Vk.ForwardBatchIsolated([.. Enumerable.Range(0, 4).Select(s => Dec(ids[s], pre[s], pairs[s]))], -1, errors);
+            Assert.All(errors, e => Assert.Null(e));
+            for (int s = 0; s < 4; s++) { Assert.True(solo[s][1].AsSpan().SequenceEqual(Row(f, r0[s]!))); r0[s]!.Dispose(); }
+
+            // step 1: row 0 needs 1025 tokens: the growth is refused
+            VulkanKvCache.GrowthAdmissionOverride = (_, _) => false;
+            IReadOnlyList<ITensor?> r1;
+            try { r1 = f.Vk.ForwardBatchIsolated([.. Enumerable.Range(0, 4).Select(s => Dec(ids[s], pre[s] + 1, pairs[s]))], -1, errors); }
+            finally { VulkanKvCache.GrowthAdmissionOverride = null; }
+            Assert.IsType<InvalidOperationException>(errors[0]);
+            Assert.Null(r1[0]);
+            Assert.Equal(pre[0] + 1, pairs[0].Kv.CurrentLength);                  // the refused row's state did not move
+            for (int s = 1; s < 4; s++)
+            {
+                Assert.Null(errors[s]);
+                Assert.True(solo[s][2].AsSpan().SequenceEqual(Row(f, r1[s]!)), $"row {s} must be untouched by row 0's refused growth");
+                r1[s]!.Dispose();
+            }
+
+            // step 2: admitted now. Row 0 retries its token (grows to 2048), rows 1..3 take their next: one batched step over capacities 2048 / 1024 / 1024 / 1024
+            long before = f.Vk.BatchedForwards;
+            var r2 = f.Vk.ForwardBatchIsolated([Dec(ids[0], pre[0] + 1, pairs[0]), .. Enumerable.Range(1, 3).Select(s => Dec(ids[s], pre[s] + 2, pairs[s]))], -1, errors);
+            Assert.All(errors.Take(4), e => Assert.Null(e));
+            Assert.Equal(before + 1, f.Vk.BatchedForwards);
+            Assert.True(solo[0][2].AsSpan().SequenceEqual(Row(f, r2[0]!)), "the retried row 0 (capacity grown to 2048) must equal its solo run");
+            for (int s = 1; s < 4; s++) { Assert.True(solo[s][3].AsSpan().SequenceEqual(Row(f, r2[s]!))); }
+            foreach (var t in r2) t?.Dispose();
+        }
+        finally { VulkanKvCache.GrowthAdmissionOverride = null; foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>
+    /// With DOTLLM_NEMOCHONK_VK_DENSE_GEMM_MIN_T forced to 2, a B-row chunk would reach the coopmat dense GEMM while a solo row stays on the GEMV (another summation order): the batched
+    /// rows must not take it, and stay bit-identical. Control: a plain 8-row chunk does take the GEMM at that threshold.
+    /// </summary>
+    [SkippableFact]
+    public void BatchedRows_DoNotTakeTheDenseGemm()
+    {
+        using var f = Open(q8Dense: true);
+        f.Vk.DenseGemmMinTokensOverride = 2;
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        int[] pre = [P, 17, 12, 9];
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            f.Vk.DenseGemmMinTokensOverride = null; var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray(); f.Vk.DenseGemmMinTokensOverride = 2;
+            Prefill(f, ids, pre, pairs);
+            var errors = new Exception?[4];
+            f.Vk.ForwardBatchIsolated([.. Enumerable.Range(0, 4).Select(s => Dec(ids[s], pre[s], pairs[s]))], -1, errors).ToList().ForEach(t => t?.Dispose());
+            Assert.Equal(0, f.Vk.DenseGemmCallsLastForward);
+            var step = f.Vk.ForwardBatchIsolated([.. Enumerable.Range(0, 4).Select(s => Dec(ids[s], pre[s] + 1, pairs[s]))], -1, errors);
+            Assert.Equal(0, f.Vk.DenseGemmCallsLastForward);
+            for (int s = 0; s < 4; s++) { Assert.True(solo[s][2].AsSpan().SequenceEqual(Row(f, step[s]!))); step[s]!.Dispose(); }
+            f.Vk.ResetSequenceState();
+            using (f.Vk.Forward(f.A.AsSpan(0, 8), Enumerable.Range(0, 8).ToArray(), -1, null, lastTokenLogitsOnly: true)) { }
+            Skip.IfNot(f.Vk.DenseGemmCallsLastForward > 0, "no coopmat dense GEMM on this device: the gate has nothing to guard");
+        }
+        finally { f.Vk.DenseGemmMinTokensOverride = null; foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>The batch never carries more rows than the prefill chunk the activation scratch was sized from: with MaxChunk 3, six decoding sequences run as batches of at most 3.</summary>
+    [SkippableFact]
+    public void BatchedRows_AreCappedAtThePrefillChunk()
+    {
+        using var f = Open(chunk: 3);
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1), Derived(f.A, 7, 2), Derived(f.B, 5, 4)];
+        int[] pre = [P, 17, 12, 9, 6, 8];
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            Prefill(f, ids, pre, pairs);
+            long rows0 = f.Vk.BatchedRows, fwd0 = f.Vk.BatchedForwards;
+            var errors = new Exception?[6];
+            var got = f.Vk.ForwardBatchIsolated([.. Enumerable.Range(0, 6).Select(s => Dec(ids[s], pre[s], pairs[s]))], -1, errors);
+            Assert.All(errors, e => Assert.Null(e));
+            Assert.Equal(1, f.Vk.BatchedForwards - fwd0);
+            Assert.Equal(3, f.Vk.BatchedRows - rows0);   // three rows batched, the other three ran alone
+            for (int s = 0; s < 6; s++) { Assert.True(solo[s][1].AsSpan().SequenceEqual(Row(f, got[s]!))); got[s]!.Dispose(); }
+        }
+        finally { foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>(b) on the mixed-quant file: dense projections Q6_K / Q5_K / Q4_K / IQ4_XS / BF16 / Q8_0 (the K-quant and IQ4_XS GEMV variants go from one column to eight when rows are batched).</summary>
+    [SkippableFact]
+    public void BatchedDecodeRows_KQuantDense_AreBitIdenticalToSingleRows()
+    {
+        Skip.IfNot(System.IO.File.Exists(NemoChonkVulkanQuantModelTests.MixedPath), "mixed-quant nemochonk fixture not generated");
+        using var f = Open(path: NemoChonkVulkanQuantModelTests.MixedPath);
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        int[] pre = [P, 17, 5, 9];
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            long before = f.Vk.BatchedForwards;
+            var got = Interleaved(f, ids, pre, pairs);
+            Assert.True(f.Vk.BatchedForwards - before >= Len - P);
+            int diff = 0, rows = 0; double maxKl = 0;
+            for (int s = 0; s < 4; s++) for (int r = 0; r < solo[s].Length; r++) { rows++; if (!solo[s][r].AsSpan().SequenceEqual(got[s][r])) diff++; maxKl = Math.Max(maxKl, NemoChonkVulkanTests.Kl(solo[s][r], got[s][r])); }
+            _output.WriteLine($"K-quant dense: {diff}/{rows} rows differ bitwise, max KL {maxKl:E2}");
+            Assert.Equal(0, diff);
+        }
+        finally { foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
     /// <summary>RED ARMS of (b): a per-row state / K-V / position index bug in the batched path changes the logits.</summary>
     [SkippableTheory]
     [InlineData("BatchStateRowShift")]
@@ -358,7 +618,16 @@ public sealed class NemoChonkVulkanSequenceTests
         try
         {
             async Task<InferenceResponse[]> Round() => await Task.WhenAll(prompts.Select(p => service.EnqueueAsync(new InferenceRequest { TokenIds = tok.Encode(p), Options = opts }))).WaitAsync(TimeSpan.FromMinutes(2));
+            // batching off: the same tokens, and the batched forward is never taken (the control that makes the assertion below mean something)
+            f.Vk.BatchDecode = false;
+            long off0 = f.Vk.BatchedForwards;
+            var unbatched = await Round();
+            Assert.Equal(off0, f.Vk.BatchedForwards);
+            for (int i = 0; i < prompts.Length; i++) Assert.True(serial[i].AsSpan().SequenceEqual(unbatched[i].GeneratedTokenIds), $"request {i} (batching off) diverged");
+            f.Vk.BatchDecode = true;
+            long on0 = f.Vk.BatchedForwards;
             var got = await Round();
+            Assert.True(f.Vk.BatchedForwards > on0, "the scheduler must carry concurrent decoders through the batched forward");
             for (int i = 0; i < prompts.Length; i++)
                 Assert.True(serial[i].AsSpan().SequenceEqual(got[i].GeneratedTokenIds), $"request {i}: scheduler [{string.Join(',', got[i].GeneratedTokenIds)}] != serial [{string.Join(',', serial[i])}]");
             long warm = f.Device.LiveAllocationCount;
@@ -370,5 +639,45 @@ public sealed class NemoChonkVulkanSequenceTests
             Assert.Equal(warm, f.Device.LiveAllocationCount);
         }
         finally { cts.Cancel(); try { await loop; } catch (OperationCanceledException) { } }
+    }
+
+    /// <summary>
+    /// Scheduler-level fault isolation: one of four concurrent decoders gets an overflowing logit row (one-shot seam): exactly that request fails, the other three finish with
+    /// the serial generator's tokens. (Before the fix one bad row failed every ready decoder.)
+    /// </summary>
+    [SkippableFact]
+    public async Task Scheduler_OneDecoderOverflows_OnlyThatRequestFails()
+    {
+        using var f = Open();
+        var tok = GgufBpeTokenizerFactory.Load(f.File.Metadata);
+        string corpus = System.IO.File.ReadAllText(Path.Combine(Path.GetDirectoryName(NemoChonkVulkanTests.TinyPath)!, "tiny-corpus.txt"));
+        string[] prompts = [.. Enumerable.Range(0, 4).Select(i => corpus.Substring(i * 37 % Math.Max(1, corpus.Length - 200), 120 + 13 * i))];
+        var opts = new InferenceOptions { Temperature = 0, MaxTokens = 16 };
+        Func<DotLLM.Core.Models.ModelConfig, int, IKvCache> factory = (_, size) => f.Vk.CreateKvCacheHandle(size);
+        var gen = new TextGenerator(f.Vk, tok, factory, mtpEnabled: false);
+        int[][] serial = [.. prompts.Select(p => gen.Generate(p, opts).GeneratedTokenIds)];
+        f.Vk.ResetSequenceState();
+
+        using var service = new ContinuousBatchSchedulerService(f.Vk, tok, factory, registerTelemetryProviders: false);
+        using var cts = new CancellationTokenSource();
+        Task loop = service.RunLoopAsync(cts.Token);
+        try
+        {
+            f.Vk.InjectNonFiniteRow = 1;
+            var tasks = prompts.Select(p => service.EnqueueAsync(new InferenceRequest { TokenIds = tok.Encode(p), Options = opts })).ToArray();
+            int failed = 0;
+            for (int i = 0; i < tasks.Length; i++)
+            {
+                try
+                {
+                    var r = await tasks[i].WaitAsync(TimeSpan.FromMinutes(2));
+                    Assert.True(serial[i].AsSpan().SequenceEqual(r.GeneratedTokenIds), $"surviving request {i} diverged");
+                }
+                catch (InvalidOperationException ex) when (ex.Message.Contains("non-finite")) { failed++; }
+            }
+            Assert.Null(f.Vk.InjectNonFiniteRow);   // the seam fired on a batched step
+            Assert.Equal(1, failed);
+        }
+        finally { f.Vk.InjectNonFiniteRow = null; cts.Cancel(); try { await loop; } catch (OperationCanceledException) { } }
     }
 }

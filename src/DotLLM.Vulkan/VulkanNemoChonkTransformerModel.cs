@@ -135,6 +135,8 @@ internal enum NemoChonkVkMutant
     BatchKvRowShift,
     /// <summary>Batched decode (#2571): row i runs at the position of row (i + 1) mod B.</summary>
     BatchPositionRowShift,
+    /// <summary>Pool reuse without re-zeroing the recurrent state (#2571): the next sequence inherits the previous one's conv / SSM state.</summary>
+    SeqPoolSkipRezero,
 }
 
 /// <summary>
@@ -150,7 +152,7 @@ internal enum NemoChonkVkMutant
 /// <para>The model owns its sequence state like the CPU model: positions must continue it, and a call at position 0 restarts it. MTP (nextn), vision and
 /// runtime LoRA are later phases of epic #2464: an adapter is refused (the <see cref="IModel"/> default), never ignored.</para>
 /// </remarks>
-public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
+public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, DotLLM.Core.Models.IContextLimitable
 {
     private sealed class Mat
     {
@@ -223,7 +225,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     private nint _cmd;
 
     /// <inheritdoc/>
-    public ModelConfig Config { get; }
+    public ModelConfig Config { get; private set; }
 
     /// <inheritdoc/>
     public long ComputeMemoryBytes => _deviceBytes - _weightBytes;
@@ -255,7 +257,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     private VulkanNemoChonkTransformerModel(VulkanDevice device, string spvDir, GgufFile gguf, ModelConfig config, NemoChonkVulkanOptions opt,
                                             Layer[] layers, Mat embed, Mat output, VulkanDevice.Buffer outputNorm, float[] headRead, long weightBytes)
     {
-        _device = device; _spvDir = spvDir; _gguf = gguf; Config = config; _opt = opt; _layers = layers; _embed = embed; _output = output;
+        _device = device; _spvDir = spvDir; _gguf = gguf; Config = config; _nativeCtx = config.MaxSequenceLength; _opt = opt; _layers = layers; _embed = embed; _output = output;
         _outputNorm = outputNorm; _headRead = headRead;
         _n = config.NemoChonk!;
         _hidden = config.HiddenSize; _vocab = config.VocabSize; _nh = config.NumAttentionHeads; _hd = config.HeadDim;
@@ -522,16 +524,18 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         bool own = ReferenceEquals(kv, _ownKv);
         if (needed > kv.Capacity)
         {
-            int max = Config.MaxSequenceLength;
+            // A stream never grows past the served context (--ctx-size, Config.MaxSequenceLength) nor past its own handle's max length, so the slot count, which assumes the served
+            // context per stream, holds; the doubling stops at that bound instead of overshooting a non-power-of-two window.
+            int max = kv.MaxLen > 0 ? Math.Min(Config.MaxSequenceLength, kv.MaxLen) : Config.MaxSequenceLength;
             int cap = Math.Min(max, Math.Max(needed, kv.Capacity == 0 ? Math.Min(max, 1024) : kv.Capacity * 2));
-            if (cap < needed) throw new ArgumentOutOfRangeException(nameof(needed), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
+            if (cap < needed) throw new ArgumentOutOfRangeException(nameof(needed), $"Sequence would exceed its context length {max}.");
             // The K and indexer-key caches are read as uvec4 (16-byte) vectors by the MQA / indexer kernels, and their scalar fallbacks (head dim % 8 != 0) index into
             // the last vector: round the allocation up to 16 bytes so no read ends mid-vector (out-of-range reads of a partial vector are undefined / zero under robustness).
             static long R16(long b) => (b + 15) & ~15L;
             long perLayer = R16((long)cap * _hd * 2) * 2 + R16((long)cap * _id * 2);
             int attn = _layers.Count(l => !l.IsSsm);
             // Never spill (#2571): a per-sequence growth is admitted against the free device bytes (peak = the new buffers beside the old ones).
-            if (!own && !VulkanKvCache.AdmitGrowth(_device, perLayer * attn + kv.Bytes))
+            if (!own && !AdmitBytes(perLayer * attn + kv.Bytes))
                 throw new InvalidOperationException($"nemochonk: the device has no room to grow a sequence's K/V/indexer caches to {cap} tokens ({perLayer * attn / 1048576} MiB); it does not spill.");
             foreach (var l in _layers)
             {
@@ -613,6 +617,16 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             KernelSupport.ComputeToComputeBarrier(_cmd);
             _pendingW.Clear(); _pendingR.Clear();
         }
+        for (int i = 0; i < bufs.Length; i++)
+        {
+            if (ReferenceEquals(bufs[i], _dummy)) continue;
+            if (((writeMask >> i) & 1u) != 0) _pendingW.Add(bufs[i].Handle); else _pendingR.Add(bufs[i].Handle);
+        }
+    }
+
+    /// <summary>Records <paramref name="bufs"/>' accesses for the hazard tracker without a conflict check (a batched row that follows row 0 of the same kernel with no barrier between them).</summary>
+    private void TrackNoBarrier(ReadOnlySpan<VulkanDevice.Buffer> bufs, uint writeMask)
+    {
         for (int i = 0; i < bufs.Length; i++)
         {
             if (ReferenceEquals(bufs[i], _dummy)) continue;
@@ -1038,7 +1052,12 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             _device.Download(logits, logitsDst);
             if (hOn) _hDlOnly += System.Diagnostics.Stopwatch.GetTimestamp() - hR2b;
             if (InjectNonFiniteLogit) logitsDst[^1] = float.PositiveInfinity;
-            RequireFiniteLogits(logitsDst, basePos);
+            if (_rows is not null)
+            {
+                // A batched decode forward checks each row on its own (ForwardDecodeRows): one sequence's overflow fails that sequence only.
+                if (InjectNonFiniteRow is int ir && ir >= 0 && ir < Tc) { logitsDst[ir * _vocab] = float.PositiveInfinity; InjectNonFiniteRow = null; }   // one-shot
+            }
+            else RequireFiniteLogits(logitsDst, basePos);
         }
         if (hOn) { long hR3 = System.Diagnostics.Stopwatch.GetTimestamp(); _hRec += hR1 - hR0; _hWait += hR2 - hR1; _hDl += hR3 - hR2; _hColl += hR2b - hR2; }
         _pendingW.Clear(); _pendingR.Clear();
@@ -1050,6 +1069,9 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     /// <summary>Test seam (#2495 review): writes +inf into the last downloaded logit, so the overflow guard can be shown to fire. Never set in production.</summary>
     internal bool InjectNonFiniteLogit { get; set; }
 
+    /// <summary>Test seam (#2571): writes +inf into this row's first logit of the NEXT batched decode forward that has that row (one-shot; null = none), to show one row's overflow fails only that row.</summary>
+    internal int? InjectNonFiniteRow { get; set; }
+
     /// <summary>
     /// Overflow guard (#2495 review): the activations are stored F16 by default and the FFN output measured only ~4x below the F16 ceiling (PRECISION.md E25),
     /// so an input that overflows it must fail loudly rather than sample from inf / NaN logits. Detects, never clamps. A sum over the rows is finite exactly
@@ -1057,11 +1079,16 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     /// </summary>
     private void RequireFiniteLogits(ReadOnlySpan<float> logits, int basePos)
     {
-        if (float.IsFinite(System.Numerics.Tensors.TensorPrimitives.Sum(logits))) return;
+        if (NonFiniteLogitError(logits, basePos) is { } ex) throw ex;
+    }
+
+    private InvalidOperationException? NonFiniteLogitError(ReadOnlySpan<float> logits, int basePos)
+    {
+        if (float.IsFinite(System.Numerics.Tensors.TensorPrimitives.Sum(logits))) return null;
         int bad = 0;
         while (bad < logits.Length && float.IsFinite(logits[bad])) bad++;
         string arm = _opt.Activation switch { NemoChonkVkActivation.F16 => "F16", NemoChonkVkActivation.BF16 => "BF16", _ => "F32" };
-        throw new InvalidOperationException(
+        return new InvalidOperationException(
             $"nemochonk Vulkan forward produced a non-finite logit (row {bad / _vocab} of the chunk at position {basePos}, value {(bad < logits.Length ? logits[bad] : float.NaN)}). "
             + (arm == "F16"
                 ? "This is an F16 activation overflow: an intermediate exceeded the F16 range (65504); the FFN output has only ~4x headroom on this model (docs/PRECISION.md E25). "
@@ -1098,7 +1125,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         {
             var b = bufs(i); var p = push(i);
             if (i == 0) Run(k, writeMask, p, gx, gy, gz, b);
-            else k.Record(_cmd, b, p, gx, gy, gz);
+            else { TrackNoBarrier(b, writeMask); k.Record(_cmd, b, p, gx, gy, gz); }
         }
     }
 
@@ -1398,6 +1425,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         lock (_fwdLock)
         {
             _disposed = true;
+            DisposePools();
         }
         foreach (var k in _kernels.Values) k.Dispose();
         _kernels.Clear();

@@ -15,6 +15,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
     {
         public VulkanDevice.Buffer?[] K = [], V = [], IK = [];
         public int Capacity, Length;
+        /// <summary>The longest this sequence may grow to (its handle's max length; 0 = the model's served context).</summary>
+        public int MaxLen;
         public void Init(int layers) { K = new VulkanDevice.Buffer?[layers]; V = new VulkanDevice.Buffer?[layers]; IK = new VulkanDevice.Buffer?[layers]; }
         public long Bytes { get { long b = 0; for (int i = 0; i < K.Length; i++) b += (K[i]?.Size ?? 0) + (V[i]?.Size ?? 0) + (IK[i]?.Size ?? 0); return b; } }
     }
@@ -27,6 +29,36 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
         public readonly RecurrentAdapterBinding Binding = new();
         public void Init(int layers) { Conv = new VulkanDevice.Buffer?[layers]; Ssm = new VulkanDevice.Buffer?[layers]; }
         public long Bytes { get { long b = 0; for (int i = 0; i < Conv.Length; i++) b += (Conv[i]?.Size ?? 0) + (Ssm[i]?.Size ?? 0); return b; } }
+    }
+
+    // DOTLLM_NEMOCHONK_VK_SEQ_TIMING=1 logs the per-request setup costs (#2571 first-token regression): CreateSequenceState and a sequence's first KV growth.
+    private static readonly bool s_seqTiming = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_SEQ_TIMING") == "1";
+    private static void SeqTiming(string what, long t0)
+    {
+        if (s_seqTiming) Console.Error.WriteLine($"[nemochonk seq] {what}: {(System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1} ms");
+    }
+
+    private int _nativeCtx;
+
+    /// <inheritdoc/>
+    public int NativeMaxSequenceLength => _nativeCtx;
+
+    /// <summary>
+    /// Lowers the served context window (<c>--ctx-size</c>). Every stream is bounded by it: a KV growth stops at it (<see cref="GrowKv"/>), a position or prompt past it is refused, and the
+    /// scheduler's slot count is sized from the same figure (<see cref="AdmissibleSequences"/> / <see cref="SequenceStateBytes"/> read <see cref="Config"/>).
+    /// </summary>
+    public void LimitContextLength(int maxSequenceLength)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxSequenceLength, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(maxSequenceLength, _nativeCtx);
+        lock (_fwdLock) Config = Config with { MaxSequenceLength = maxSequenceLength };
+    }
+
+    /// <summary>Test seam: grows a handle's KV to hold <paramref name="needed"/> tokens, returning its capacity.</summary>
+    internal int GrowForTest(IKvCache handle, int needed)
+    {
+        var h = (NemoChonkVkKvCache)handle;
+        lock (_fwdLock) { GrowKv(h.Set, needed); return h.Set.Capacity; }
     }
 
     private long ConvStateBytes => (long)(_n.SsmConvKernel - 1) * _C * 4;
@@ -54,16 +86,53 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
         return ssm * (ConvStateBytes + SsmStateBytes) + attn * (2 * R16((long)ctx * _hd * 2) + R16((long)ctx * _id * 2));
     }
 
+    // Device-memory admission (#2571): ONE policy for the slot count (AdmissibleSequences), a new sequence's recurrent state and every K/V growth, so they cannot disagree.
+    //  - a reading: a request is admitted when its bytes fit in (free - reserve), free = usable capacity - live device bytes - other processes' bytes;
+    //  - no reading: one slot, and the allocation is the check (as before the per-sequence state: a model-owned growth was never pre-admitted).
+    // The other-process figure is a PDH query (tens of ms): it is cached for a few seconds, never read inside a batched step.
+    private long _otherBytes, _otherStamp;
+    private const long OtherPressureTtlMs = 5000;
+
+    /// <summary>Test seam: replaces the free-bytes reading (null return = no reading).</summary>
+    internal Func<long?>? FreeBytesProbe { get; set; }
+
+    private long? FreeDeviceBytes()
+    {
+        if (FreeBytesProbe is { } probe) return probe();
+        try
+        {
+            long usable = VulkanMemoryCapacity.UsableCapacityBytes(_device.ResidentCapacityBytes(), GC.GetGCMemoryInfo().TotalAvailableMemoryBytes, _device.PhysicalDeviceTypeValue);
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (_otherStamp == 0 || (now - _otherStamp) * 1000 / System.Diagnostics.Stopwatch.Frequency > OtherPressureTtlMs)
+            {
+                _otherBytes = _device.ReadOtherProcessPressure()?.OtherBytes ?? 0;
+                _otherStamp = now;
+            }
+            return usable - _device.ResidentLiveBytes() - _otherBytes;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    }
+
+    private static long ReserveBytes() => DotLLM.Core.Configuration.DeviceMemoryBudget.ResolveReserveBytes(Environment.GetEnvironmentVariable(DotLLM.Core.Configuration.DeviceMemoryBudget.ReserveEnvVar));
+
+    /// <summary>Admits <paramref name="bytes"/> of new device buffers (see the policy above). Never spills.</summary>
+    private bool AdmitBytes(long bytes)
+    {
+        if (VulkanKvCache.GrowthAdmissionOverride is { } admit) return admit(_device, bytes);
+        if (string.Equals(Environment.GetEnvironmentVariable("DOTLLM_VK_ALLOW_OVERCOMMIT"), "1", StringComparison.Ordinal)) return true;
+        if (FreeDeviceBytes() is not long free) return true;   // no reading: the allocation is the check
+        return bytes <= free - ReserveBytes();
+    }
+
     /// <summary>
     /// How many sequences the device can hold at <paramref name="ctxTokens"/> of context each, admitted against the free device bytes (never spilling, #2571), capped at
-    /// <paramref name="cap"/>. At least 1. When the free figure cannot be read, <paramref name="cap"/> is clamped to 4 (the allocation is then the check).
+    /// <paramref name="cap"/>. At least 1. With no free-bytes reading: 1 (and <see cref="AdmitBytes"/> then admits, the allocation being the check).
     /// </summary>
     public int AdmissibleSequences(int ctxTokens, int cap)
     {
         long per = SequenceStateBytes(ctxTokens);
-        if (VulkanKvCache.GrowthFreeBytes(_device) is not long free) return Math.Clamp(cap, 1, 4);
-        long reserve = DotLLM.Core.Configuration.DeviceMemoryBudget.ResolveReserveBytes(Environment.GetEnvironmentVariable(DotLLM.Core.Configuration.DeviceMemoryBudget.ReserveEnvVar));
-        return (int)Math.Clamp((free - reserve) / Math.Max(1, per), 1, cap);
+        if (FreeDeviceBytes() is not long free) return 1;
+        return (int)Math.Clamp((free - ReserveBytes()) / Math.Max(1, per), 1, Math.Max(1, cap));
     }
 
     /// <summary>Test seam: the device buffers a sequence holds right now.</summary>
@@ -76,29 +145,43 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
     /// <inheritdoc/>
     public IRecurrentSequenceState? CreateSequenceState() => CreateSequenceStateCore();
 
-    /// <summary>Allocates one sequence's zeroed recurrent state (conv carry + SSM state of every SSM layer; 30 MiB on Mistral 5 Nano), admitted against the free device bytes.</summary>
+    // Released (KV set, recurrent state) pairs are kept for the next request instead of freed and reallocated (64 state buffers + 24 K/V buffers, each with its own zero-fill
+    // submit, were ~250 ms per request, #2571). At most PoolMax of each: the slot count already counted them. The recurrent state is re-zeroed on reuse.
+    private readonly Stack<KvSet> _kvPool = new();
+    private readonly Stack<RecSet> _recPool = new();
+    internal const int PoolMax = 8;
+
+    /// <summary>Test seam: pooled (KV, state) sets held right now.</summary>
+    internal (int Kv, int Rec) PooledSets { get { lock (_fwdLock) return (_kvPool.Count, _recPool.Count); } }
+
+    /// <summary>Zeroes a recurrent set in two submits (conv buffers, SSM buffers) and resets its consumed count and adapter pin.</summary>
+    private void ZeroRec(RecSet set)
+    {
+        var conv = new List<VulkanDevice.Buffer>(); var ssm = new List<VulkanDevice.Buffer>();
+        foreach (var b in set.Conv) if (b is not null) conv.Add(b);
+        foreach (var b in set.Ssm) if (b is not null) ssm.Add(b);
+        if (conv.Count > 0) _device.FillBufferRangesSynchronous(conv.ToArray(), 0, (ulong)ConvStateBytes, 0);
+        if (ssm.Count > 0) _device.FillBufferRangesSynchronous(ssm.ToArray(), 0, (ulong)SsmStateBytes, 0);
+        set.Consumed = 0; set.Binding.Reset();
+    }
+
+    /// <summary>Allocates (or reuses a pooled) zeroed recurrent state: conv carry + SSM state of every SSM layer, 30 MiB on Mistral 5 Nano, admitted against the free device bytes.</summary>
     internal NemoChonkVkSequenceState CreateSequenceStateCore()
     {
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-        try { return CreateSequenceStateCore2(); }
-        finally { SeqTiming("CreateSequenceState", t0); }
-    }
-
-    // DOTLLM_NEMOCHONK_VK_SEQ_TIMING=1 logs the per-request setup costs (#2571 first-token regression): CreateSequenceState and a sequence's first KV growth.
-    private static readonly bool s_seqTiming = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_SEQ_TIMING") == "1";
-    private static void SeqTiming(string what, long t0)
-    {
-        if (s_seqTiming) Console.Error.WriteLine($"[nemochonk seq] {what}: {(System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1} ms");
-    }
-
-    private NemoChonkVkSequenceState CreateSequenceStateCore2()
-    {
         lock (_fwdLock)
         {
             if (_disposed) throw new ObjectDisposedException(nameof(VulkanNemoChonkTransformerModel));
             int ssm = _layers.Count(l => l.IsSsm);
+            if (_recPool.Count > 0)
+            {
+                var pooled = _recPool.Pop();
+                if (Mutant == NemoChonkVkMutant.SeqPoolSkipRezero) { pooled.Consumed = 0; pooled.Binding.Reset(); } else ZeroRec(pooled);
+                SeqTiming("CreateSequenceState (pooled)", t0);
+                return new NemoChonkVkSequenceState(this, pooled, ssm);
+            }
             long bytes = ssm * (ConvStateBytes + SsmStateBytes);
-            if (!VulkanKvCache.AdmitGrowth(_device, bytes))
+            if (!AdmitBytes(bytes))
                 throw new InvalidOperationException($"nemochonk: the device has no room for another sequence's recurrent state ({bytes / 1048576} MiB); it does not spill.");
             var set = new RecSet(); set.Init(_layers.Length);
             try
@@ -106,11 +189,13 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
                 foreach (var l in _layers)
                 {
                     if (!l.IsSsm) continue;
-                    set.Conv[l.Index] = _device.AllocateDeviceLocal(ConvStateBytes); _device.FillBufferSynchronous(set.Conv[l.Index]!, 0);
-                    set.Ssm[l.Index] = _device.AllocateDeviceLocal(SsmStateBytes); _device.FillBufferSynchronous(set.Ssm[l.Index]!, 0);
+                    set.Conv[l.Index] = _device.AllocateDeviceLocal(ConvStateBytes);
+                    set.Ssm[l.Index] = _device.AllocateDeviceLocal(SsmStateBytes);
                 }
+                ZeroRec(set);
             }
             catch { FreeRec(set); throw; }
+            SeqTiming("CreateSequenceState", t0);
             return new NemoChonkVkSequenceState(this, set, ssm);
         }
     }
@@ -119,8 +204,15 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
     /// <param name="maxLength">Requested capacity (informational).</param>
     public IKvCache CreateKvCacheHandle(int maxLength)
     {
-        var set = new KvSet(); set.Init(_layers.Length);
-        return new NemoChonkVkKvCache(this, set, Math.Min(maxLength, Config.MaxSequenceLength));
+        int max = Math.Max(1, Math.Min(maxLength, Config.MaxSequenceLength));
+        KvSet set;
+        lock (_fwdLock)
+        {
+            if (_kvPool.Count > 0) { set = _kvPool.Pop(); set.Length = 0; }
+            else { set = new KvSet(); set.Init(_layers.Length); }
+        }
+        set.MaxLen = max;
+        return new NemoChonkVkKvCache(this, set, max);
     }
 
     private void FreeKv(KvSet kv)
@@ -147,22 +239,31 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
 
     internal void ReleaseKv(NemoChonkVkKvCache h)
     {
-        lock (_fwdLock) { FreeKv(h.Set); if (!_disposed) AfterFree(); }
+        lock (_fwdLock)
+        {
+            if (!_disposed && h.Set.Capacity > 0 && _kvPool.Count < PoolMax) { h.Set.Length = 0; _kvPool.Push(h.Set); return; }   // kept: no free, no descriptor-cache flush
+            FreeKv(h.Set); if (!_disposed) AfterFree();
+        }
     }
 
     internal void ReleaseRec(NemoChonkVkSequenceState s)
     {
-        lock (_fwdLock) { FreeRec(s.Set); if (!_disposed) AfterFree(); }
+        lock (_fwdLock)
+        {
+            if (!_disposed && _recPool.Count < PoolMax) { _recPool.Push(s.Set); return; }   // re-zeroed when taken
+            FreeRec(s.Set); if (!_disposed) AfterFree();
+        }
     }
 
     internal void ResetRec(NemoChonkVkSequenceState s)
     {
-        lock (_fwdLock)
-        {
-            foreach (var b in s.Set.Conv) if (b is not null) _device.FillBufferSynchronous(b, 0);
-            foreach (var b in s.Set.Ssm) if (b is not null) _device.FillBufferSynchronous(b, 0);
-            s.Set.Consumed = 0; s.Set.Binding.Reset();
-        }
+        lock (_fwdLock) ZeroRec(s.Set);
+    }
+
+    private void DisposePools()
+    {
+        while (_kvPool.Count > 0) FreeKv(_kvPool.Pop());
+        while (_recPool.Count > 0) FreeRec(_recPool.Pop());
     }
 
     /// <summary>Forward on a caller-threaded sequence state (the typed overload the scheduler's request slot reaches through <see cref="ForwardBatch"/>).</summary>
@@ -183,96 +284,157 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
     /// <summary>Most decode rows one batched forward takes: the small-row kernels (split router, split indexer, four-wave attention) stop at 8 rows.</summary>
     internal const int BatchDecodeMaxRows = 8;
 
+    /// <summary>Whether a run of decode rows may share one batched forward: the small-row kernels' row limit, and the activation scratch (sized from the prefill chunk).</summary>
+    private int BatchRowLimit => Math.Min(BatchDecodeMaxRows, _chunk);
+
     /// <summary>
     /// Runs the requests: the one-token decode requests (2 to <see cref="BatchDecodeMaxRows"/> of them, each on its own KV handle and sequence state, no adapter) as ONE batched
-    /// forward (stage 2 of #2571); every other request (prefill chunks, a lone row, adapters, model-owned state) as its own forward, in order.
+    /// forward (stage 2 of #2571); every other request (prefill chunks, a lone row, adapters, model-owned state) as its own forward, in order. The first failing request throws
+    /// (after every other request has run: a failure never leaves another sequence's counters half-advanced); <see cref="ForwardBatchIsolated"/> reports failures per request.
     /// </summary>
     public IReadOnlyList<ITensor> ForwardBatch(IReadOnlyList<SequenceForwardRequest> requests, int deviceId)
     {
         ArgumentNullException.ThrowIfNull(requests);
-        var results = new ITensor?[requests.Count];
-        try
-        {
-            var rows = new List<int>();
-            if (BatchDecode && Trace is null && Mutant is NemoChonkVkMutant.None or NemoChonkVkMutant.BatchStateRowShift or NemoChonkVkMutant.BatchKvRowShift or NemoChonkVkMutant.BatchPositionRowShift
-                && SplitIndexerTaken(1) && requests.Count >= 2)
-            {
-                var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
-                for (int i = 0; i < requests.Count; i++)
-                {
-                    var r = requests[i];
-                    if (r.TokenIds.Length == 1 && r.Adapter is null && r.KvCache is NemoChonkVkKvCache kv && r.SsmState is NemoChonkVkSequenceState st
-                        && ReferenceEquals(kv.Owner, this) && ReferenceEquals(st.Owner, this) && !kv.Disposed && !st.Disposed && seen.Add(kv) && seen.Add(st)
-                        && rows.Count < BatchDecodeMaxRows)
-                        rows.Add(i);
-                }
-                if (rows.Count < 2) rows.Clear();
-            }
-            if (rows.Count >= 2)
-            {
-                var got = ForwardDecodeRows([.. rows.Select(i => requests[i])], deviceId);
-                for (int j = 0; j < rows.Count; j++) results[rows[j]] = got[j];
-            }
-            for (int i = 0; i < requests.Count; i++)
-            {
-                if (results[i] is not null) continue;
-                var r = requests[i];
-                results[i] = ForwardCore(r.TokenIds.Span, r.Positions.Span, deviceId, r.LastTokenLogitsOnly, r.Adapter, r.KvCache, r.SsmState);
-            }
-        }
-        catch
+        var errors = new Exception?[requests.Count];
+        var results = ForwardBatchCore(requests, deviceId, errors);
+        var first = errors.FirstOrDefault(e => e is not null);
+        if (first is not null)
         {
             foreach (var t in results) t?.Dispose();
-            throw;
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(first).Throw();
         }
         return results!;
+    }
+
+    /// <summary>
+    /// As <see cref="ForwardBatch"/>, but a request that fails (its KV growth refused, a non-finite logit, a bad position or token) fails ONLY itself: its result is null and
+    /// <paramref name="errors"/>[i] holds the exception, while every other request completes with its counters advanced (#2571 review).
+    /// </summary>
+    public IReadOnlyList<ITensor?> ForwardBatchIsolated(IReadOnlyList<SequenceForwardRequest> requests, int deviceId, Exception?[] errors)
+    {
+        ArgumentNullException.ThrowIfNull(requests);
+        ArgumentNullException.ThrowIfNull(errors);
+        if (errors.Length < requests.Count) throw new ArgumentException("errors must have one slot per request.", nameof(errors));
+        Array.Clear(errors, 0, requests.Count);
+        var local = new Exception?[requests.Count];
+        var results = ForwardBatchCore(requests, deviceId, local);
+        for (int i = 0; i < local.Length; i++) errors[i] = local[i];
+        return results;
+    }
+
+    private ITensor?[] ForwardBatchCore(IReadOnlyList<SequenceForwardRequest> requests, int deviceId, Exception?[] errors)
+    {
+        var results = new ITensor?[requests.Count];
+        var rows = new List<int>();
+        if (BatchDecode && Trace is null && Mutant is NemoChonkVkMutant.None or NemoChonkVkMutant.BatchStateRowShift or NemoChonkVkMutant.BatchKvRowShift or NemoChonkVkMutant.BatchPositionRowShift
+            && SplitIndexerTaken(1) && requests.Count >= 2)
+        {
+            var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+            for (int i = 0; i < requests.Count; i++)
+            {
+                var r = requests[i];
+                if (r.TokenIds.Length == 1 && r.Adapter is null && r.KvCache is NemoChonkVkKvCache kv && r.SsmState is NemoChonkVkSequenceState st
+                    && ReferenceEquals(kv.Owner, this) && ReferenceEquals(st.Owner, this) && !kv.Disposed && !st.Disposed && seen.Add(kv) && seen.Add(st)
+                    && rows.Count < BatchRowLimit)
+                    rows.Add(i);
+            }
+            if (rows.Count < 2) rows.Clear();
+        }
+        if (rows.Count >= 2)
+        {
+            var sub = new SequenceForwardRequest[rows.Count];
+            for (int j = 0; j < rows.Count; j++) sub[j] = requests[rows[j]];
+            var subErr = new Exception?[rows.Count];
+            var got = ForwardDecodeRows(sub, deviceId, subErr);
+            for (int j = 0; j < rows.Count; j++)
+            {
+                results[rows[j]] = got[j];
+                errors[rows[j]] = subErr[j];
+                if (got[j] is null && subErr[j] is null) errors[rows[j]] = new InvalidOperationException("nemochonk: a batched decode row produced no result.");
+            }
+        }
+        for (int i = 0; i < requests.Count; i++)
+        {
+            if (results[i] is not null || errors[i] is not null) continue;
+            var r = requests[i];
+            try { results[i] = ForwardCore(r.TokenIds.Span, r.Positions.Span, deviceId, r.LastTokenLogitsOnly, r.Adapter, r.KvCache, r.SsmState); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { errors[i] = ex; }
+        }
+        return results;
     }
 
     /// <summary>
     /// One forward over <paramref name="reqs"/>.Count sequences, one token each, each at its own position on its own state: row i of every activation buffer is sequence i. The dense
     /// projections, hyper-connection mixes, router, routed and shared experts, norms and the LM head run once over all rows; the kernels that read or write per-sequence state (the
     /// causal conv and gated-delta-product scan, the K/V/indexer-key store, the indexer, the attention) run once per row on that row's own buffers (<see cref="RunRows"/>).
+    /// Failure isolation: every row is validated and its KV growth admitted BEFORE anything is recorded, and a row that fails either step is left out of the forward (its error is
+    /// set, its state untouched); each remaining row's logits are checked for overflow on their own. A row that is left out never fails another.
     /// </summary>
-    private ITensor[] ForwardDecodeRows(SequenceForwardRequest[] reqs, int deviceId)
+    private ITensor?[] ForwardDecodeRows(SequenceForwardRequest[] reqs, int deviceId, Exception?[] errs)
     {
         lock (_fwdLock)
         {
             if (_disposed) throw new ObjectDisposedException(nameof(VulkanNemoChonkTransformerModel));
-            int B = reqs.Length;
-            var ids = new int[B];
-            var rows = new BatchRow[B];
-            for (int i = 0; i < B; i++)
+            int N = reqs.Length;
+            var results = new ITensor?[N];
+            var ids = new List<int>(N);
+            var rows = new List<BatchRow>(N);
+            var map = new List<int>(N);
+            for (int i = 0; i < N; i++)
             {
-                var kv = ((NemoChonkVkKvCache)reqs[i].KvCache).Set; var rec = ((NemoChonkVkSequenceState)reqs[i].SsmState!).Set;
-                int pos = reqs[i].Positions.Span[0], tok = reqs[i].TokenIds.Span[0];
-                if (pos != kv.Length) throw new ArgumentException($"nemochonk keeps its own sequence state: row {i} position {pos} but its state is at {kv.Length}.");
-                if ((long)pos + 1 > Config.MaxSequenceLength) throw new ArgumentOutOfRangeException(nameof(reqs), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
-                if ((uint)tok >= (uint)_vocab) throw new ArgumentOutOfRangeException(nameof(reqs), $"Token ID {tok} at row {i} is out of range [0, {_vocab}).");
-                ids[i] = tok; rows[i] = new BatchRow(kv, rec, pos);
+                try
+                {
+                    var kv = ((NemoChonkVkKvCache)reqs[i].KvCache).Set; var rec = ((NemoChonkVkSequenceState)reqs[i].SsmState!).Set;
+                    int pos = reqs[i].Positions.Span[0], tok = reqs[i].TokenIds.Span[0];
+                    if (pos != kv.Length) throw new ArgumentException($"nemochonk keeps its own sequence state: row {i} position {pos} but its state is at {kv.Length}.");
+                    if ((long)pos + 1 > Config.MaxSequenceLength) throw new ArgumentOutOfRangeException(nameof(reqs), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
+                    if ((uint)tok >= (uint)_vocab) throw new ArgumentOutOfRangeException(nameof(reqs), $"Token ID {tok} at row {i} is out of range [0, {_vocab}).");
+                    GrowKv(kv, pos + 1);   // admitted and allocated before the forward is recorded: a refusal leaves the row out, nothing else changed
+                    ids.Add(tok); rows.Add(new BatchRow(kv, rec, pos)); map.Add(i);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { errs[i] = ex; }
             }
-            for (int i = 0; i < B; i++) rows[i].Rec.Binding.Bind(null, "The nemochonk Vulkan sequence state");
+            if (rows.Count == 0) return results;
+            if (rows.Count == 1)
+            {
+                int i = map[0];
+                try { results[i] = ForwardLocked(reqs[i].TokenIds.Span, reqs[i].Positions.Span, deviceId, reqs[i].LastTokenLogitsOnly, null, reqs[i].KvCache, reqs[i].SsmState); }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { errs[i] = ex; }
+                return results;
+            }
+            int B = rows.Count;
+            var rowArr = rows.ToArray();
+            for (int i = 0; i < B; i++) rowArr[i].Rec.Binding.Bind(null, "The nemochonk Vulkan sequence state");
             int maxCap = 0;
-            for (int i = 0; i < B; i++) { GrowKv(rows[i].Kv, rows[i].Pos + 1); maxCap = Math.Max(maxCap, rows[i].Kv.Capacity); }
+            for (int i = 0; i < B; i++) maxCap = Math.Max(maxCap, rowArr[i].Kv.Capacity);
             EnsureIndexerKeys(maxCap);
             BeginLora(null);
             GroupedChunksLastForward = 0; DenseGemmCallsLastForward = 0; DenseGemmCallsByTypeLastForward.Clear(); DenseGemmOutAlignFallbacksLastForward = 0;
-            var results = new ITensor[B];
             var all = UnmanagedTensor.Allocate(new TensorShape(B, _vocab), DType.Float32, deviceId);
             try
             {
-                _rows = rows;
-                RunChunk(ids, 0, B, false, new Span<float>((void*)all.DataPointer, B * _vocab));
+                _rows = rowArr;
+                RunChunk(ids.ToArray(), 0, B, false, new Span<float>((void*)all.DataPointer, B * _vocab));
             }
-            catch { all.Dispose(); throw; }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // The shared forward itself failed (a device error): every row of it did.
+                all.Dispose();
+                foreach (int i in map) errs[i] = ex;
+                return results;
+            }
             finally { _rows = null; _loraOn = false; }
-            for (int i = 0; i < B; i++) { rows[i].Kv.Length++; rows[i].Rec.Consumed++; }
+            for (int i = 0; i < B; i++) { rowArr[i].Kv.Length++; rowArr[i].Rec.Consumed++; }   // the forward advanced every row's device state, including one whose logits overflowed
             BatchedForwards++; BatchedRows += B;
             try
             {
-                for (int i = 0; i < B; i++)
+                for (int j = 0; j < B; j++)
                 {
-                    results[i] = UnmanagedTensor.Allocate(new TensorShape(1, _vocab), DType.Float32, deviceId);
-                    new ReadOnlySpan<float>((void*)all.DataPointer, B * _vocab).Slice(i * _vocab, _vocab).CopyTo(new Span<float>((void*)results[i].DataPointer, _vocab));
+                    var slice = new ReadOnlySpan<float>((void*)all.DataPointer, B * _vocab).Slice(j * _vocab, _vocab);
+                    if (NonFiniteLogitError(slice, rowArr[j].Pos) is { } bad) { errs[map[j]] = bad; continue; }
+                    var t = UnmanagedTensor.Allocate(new TensorShape(1, _vocab), DType.Float32, deviceId);
+                    slice.CopyTo(new Span<float>((void*)t.DataPointer, _vocab));
+                    results[map[j]] = t;
                 }
             }
             catch { foreach (var t in results) t?.Dispose(); throw; }

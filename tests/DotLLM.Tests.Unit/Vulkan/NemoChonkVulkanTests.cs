@@ -360,7 +360,7 @@ public sealed class NemoChonkVulkanTests
         var d = new TheoryData<string>();
         foreach (var m in Enum.GetValues<NemoChonkVkMutant>()) if (m is not (NemoChonkVkMutant.None or NemoChonkVkMutant.Q8ExpertQuadSwap) && !m.ToString().StartsWith("Grouped", StringComparison.Ordinal)
                 && !m.ToString().StartsWith("DenseGemm", StringComparison.Ordinal) && !m.ToString().StartsWith("Mxfp4Dec", StringComparison.Ordinal)
-                && !m.ToString().StartsWith("Batch", StringComparison.Ordinal)   // batched decode rows (#2571): NemoChonkVulkanSequenceTests
+                && !m.ToString().StartsWith("Batch", StringComparison.Ordinal) && !m.ToString().StartsWith("SeqPool", StringComparison.Ordinal)   // batched decode rows (#2571): NemoChonkVulkanSequenceTests
                 && !m.ToString().StartsWith("Kq", StringComparison.Ordinal)   // the K-quant / IQ kernels: this file has none of those types (NemoChonkVulkanQuantModelTests / QuantKernelTests, #2525)
                 && m != NemoChonkVkMutant.SplitRouterScanFmaReversed)   // a rounding-order mutant: only the bit-identity test can see it (NemoChonkVulkanDecodePathTests); F16-arm paths: covered by their own test classes (Mxfp4Dec*: NemoChonkVulkanDecodeKernelTests)
                 d.Add(m.ToString());   // Q8: Tiny_Q8_0Experts_*; Grouped*: the grouped F16 path, NemoChonkVulkanGroupedTests (this file runs the F32 arm)
