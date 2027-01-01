@@ -108,6 +108,43 @@ public sealed class NemoChonkVulkanQuantModelTests
         _output.WriteLine($"{act} prefill 64: max KL {s.MaxKl:E3}, mean KL {s.MeanKl:E3}, max |dlogit| {s.MaxAbs:E3}, top-1 flips {s.Top1Flips}/{f.Ids.Length}; dense GEMM calls {f.Vk.DenseGemmCallsLastForward}");
         var g = Gate(act);
         Assert.True(s.MaxKl < g.MaxKl && s.MeanKl < g.MeanKl, $"{act}: max KL {s.MaxKl:E3} (gate {g.MaxKl}), mean {s.MeanKl:E3} (gate {g.MeanKl})");
+        if (act != NemoChonkVkActivation.F16) { Assert.Equal(0, f.Vk.DenseGemmCallsLastForward); return; }
+        // The shipped arm at 64 tokens: every dense format with a coopmat kernel took the GEMM (in place), IQ4_XS kept the GEMV.
+        var by = f.Vk.DenseGemmCallsByTypeLastForward;
+        _output.WriteLine("dense GEMM calls by weight type: " + string.Join(", ", by.OrderBy(kv => kv.Key.ToString()).Select(kv => $"{kv.Key} {kv.Value}")));
+        if (f.Device.HasCooperativeMatrix && f.Device.SubgroupSize == 64)
+            foreach (var qt in new[] { QuantizationType.Q8_0, QuantizationType.Q6_K, QuantizationType.Q5_K, QuantizationType.Q4_K, QuantizationType.BF16 })
+                Assert.True(by.GetValueOrDefault(qt) > 0, $"no {qt} projection took the dense GEMM");
+        Assert.False(by.ContainsKey(QuantizationType.IQ4_XS));
+    }
+
+    /// <summary>
+    /// The dense GEMM path of the mixed file against its own GEMV path (same model, F16 arm), and the proof it can fail: with the GEMM's last token row
+    /// dropped (<see cref="NemoChonkVkMutant.DenseGemmDropLastRow"/>) the comparison with the decoded twin misses the gate.
+    /// </summary>
+    [SkippableFact]
+    public void MixedFile_DenseGemm_MatchesGemv_AndMutantFails()
+    {
+        using var f = Open(NemoChonkVkActivation.F16);
+        Skip.IfNot(f.Device.HasCooperativeMatrix && f.Device.SubgroupSize == 64, "no wave64 cooperative-matrix device");
+        var cpu = Prefill(f.CpuTwin, f.Ids, f.Ids.Length);
+        var gemm = Prefill(f.Vk, f.Ids, f.Ids.Length);
+        int calls = f.Vk.DenseGemmCallsLastForward;
+        f.Vk.DenseGemmMinTokensOverride = 0;
+        var gemv = Prefill(f.Vk, f.Ids, f.Ids.Length);
+        Assert.Equal(0, f.Vk.DenseGemmCallsLastForward);
+        f.Vk.DenseGemmMinTokensOverride = null;
+        f.Vk.Mutant = NemoChonkVkMutant.DenseGemmDropLastRow;
+        var mut = Prefill(f.Vk, f.Ids, f.Ids.Length);
+        f.Vk.Mutant = NemoChonkVkMutant.None;
+        var a = NemoChonkVulkanTests.Compare(gemv, gemm, f.Ids.Length, f.Vocab);
+        var b = NemoChonkVulkanTests.Compare(cpu, gemv, f.Ids.Length, f.Vocab);
+        var m = NemoChonkVulkanTests.Compare(cpu, mut, f.Ids.Length, f.Vocab);
+        _output.WriteLine($"GEMM ({calls} projections) vs GEMV: max KL {a.MaxKl:E3}, mean {a.MeanKl:E3}; GEMV vs decoded twin: max {b.MaxKl:E3}, mean {b.MeanKl:E3}; drop-last-row mutant vs twin: max {m.MaxKl:E3}");
+        var g2 = Gate(NemoChonkVkActivation.F16);
+        Assert.True(a.MaxKl < g2.MaxKl && a.MeanKl < g2.MeanKl, $"GEMM vs GEMV: max KL {a.MaxKl:E3}, mean {a.MeanKl:E3}");
+        Assert.True(b.MaxKl < g2.MaxKl && b.MeanKl < g2.MeanKl, $"GEMV vs twin: max KL {b.MaxKl:E3}, mean {b.MeanKl:E3}");
+        Assert.True(m.MaxKl > 10 * g2.MaxKl, $"DenseGemmDropLastRow survived: max KL {m.MaxKl:E3}");
     }
 
     /// <summary>One token per forward: the decode kernels (one column, the split router, the sparse indexer from position 8) on every type.</summary>
