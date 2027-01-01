@@ -18,7 +18,13 @@ public static class Neutrino2TrellisHash
     private static readonly ushort[] Table = Load();
 
     /// <summary>The measured map as a read-only span (128 KB, loaded once).</summary>
-    public static ReadOnlySpan<ushort> Map => Table;
+    public static ReadOnlySpan<ushort> Map => Table.AsSpan(0, StateCount);
+
+    /// <summary>
+    /// The map as a stable pointer (the table is allocated pinned) with two readable zero bytes after its last entry, so a 32-bit
+    /// gather on a 16-bit entry never leaves the allocation (#2508, <see cref="Neutrino2Kernels.DecodeTrellisBlock"/>).
+    /// </summary>
+    internal static unsafe ushort* PaddedPointer => (ushort*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(Table));
 
     private static ushort[] Load()
     {
@@ -29,7 +35,7 @@ public static class Neutrino2TrellisHash
             ?? throw new InvalidOperationException("Embedded Neutrino-2 trellis hash table is missing.");
         var bytes = new byte[StateCount * 2];
         s.ReadExactly(bytes);
-        var t = new ushort[StateCount];
+        var t = GC.AllocateArray<ushort>(StateCount + 2, pinned: true);   // +2: gather padding (PaddedPointer)
         for (int i = 0; i < StateCount; i++)
         {
             t[i] = BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(i * 2));

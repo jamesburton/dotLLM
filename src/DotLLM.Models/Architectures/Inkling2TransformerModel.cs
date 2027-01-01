@@ -1129,6 +1129,11 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         var guScale = Mutant == Inkling2Mutant.NoExpertScale ? default : lw.GateUpScale;
         var dnScale = Mutant == Inkling2Mutant.NoExpertScale ? default : lw.DownScale;
         float beta = _c.SituBeta, lb = _c.SituLinearBeta;
+        if (lw.N2Experts is { CanBatch: true } n2Batch && T * K <= DotLLM.Models.Neutrino2.Neutrino2Experts.MaxBatchRows)
+        {
+            ExecuteExpertsNeutrino2(n2Batch, A, x, y, count, tokenOf, weightOf, guScale, dnScale, T, K, E, H, ff, sc, slot, ip);
+            return;
+        }
         int maxN = 0;
         for (int e = 0; e < E; e++) maxN = Math.Max(maxN, count[e + 1] - count[e]);
         var xin = A.Alloc<float>(maxN * H);
@@ -1185,6 +1190,81 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
                 float w = weightOf[start + i];
                 var dst = y.Slice(tokenOf[start + i] * H, H);
                 TensorPrimitives.MultiplyAdd(yo.Slice(i * H, H), w, dst, dst);
+                if (hasDownDelta) TensorPrimitives.Add(dst, downDelta.Slice(i * H, H), dst);   // mutant: the delta skips the routing weight
+            }
+        }
+    }
+
+    /// <summary>
+    /// Neutrino-2 experts (#2508): the same per-expert steps as the loop in <see cref="ExecuteExperts"/>, but the gate/up banks of every routed expert run in ONE
+    /// pool dispatch and the down banks in another (16 dispatches per layer visit become 2), and the gate/up activation is rotated once per token. Bucket entry
+    /// <c>i</c> (expert-sorted) owns row <c>i</c> of the three work buffers.
+    /// </summary>
+    private void ExecuteExpertsNeutrino2(DotLLM.Models.Neutrino2.Neutrino2Experts n2, Inkling2Arena A, ReadOnlySpan<float> x, Span<float> y, ReadOnlySpan<int> count,
+        ReadOnlySpan<int> tokenOf, ReadOnlySpan<float> weightOf, F32Ref guScale, F32Ref dnScale, int T, int K, int E, int H, int ff, Inkling2Scratch sc, int slot, int ip)
+    {
+        int total = T * K;
+        float beta = _c.SituBeta, lb = _c.SituLinearBeta;
+        var gu = A.Alloc<float>(total * 2 * ff);
+        var act = A.Alloc<float>(total * ff);
+        var yo = A.Alloc<float>(total * H);
+        var ad = sc.Adapter;
+        (string[] Gate, string[] Up, string[] Down) siteNames = ([], [], []);
+        Span<float> halfDelta = default, downDelta = default, xin = default;
+        int maxN = 0;
+        for (int e = 0; e < E; e++) maxN = Math.Max(maxN, count[e + 1] - count[e]);
+        if (ad is not null)
+        {
+            siteNames = _expertSiteNames ??= Inkling2Lora.ExpertSiteNames(E);
+            halfDelta = A.Alloc<float>(maxN * ff);
+            xin = A.Alloc<float>(maxN * H);
+            if (Mutant == Inkling2Mutant.LoraDownAfterRouteWeight) downDelta = A.Alloc<float>(maxN * H);
+        }
+        bool swap = Mutant == Inkling2Mutant.LoraSwapGateUp, deltaBeforeScale = Mutant == Inkling2Mutant.LoraBeforeExpertScale;
+
+        fixed (float* xp = x) fixed (float* gp = gu) n2.GateUpBatch(count.Slice(0, E + 1), tokenOf.Slice(0, total), xp, T, gp);
+        for (int e = 0; e < E; e++)
+        {
+            int n = count[e + 1] - count[e], start = count[e];
+            if (n == 0) continue;
+            var guE = gu.Slice(start * 2 * ff, n * 2 * ff);
+            if (ad is not null)
+                for (int i = 0; i < n; i++) x.Slice(tokenOf[start + i] * H, H).CopyTo(xin.Slice(i * H, H));
+            if (ad is not null && deltaBeforeScale) AddGateUpDelta(sc, slot, ip, siteNames.Gate[e], siteNames.Up[e], xin, guE, halfDelta, n, H, ff, swap);
+            if (!guScale.IsEmpty) TensorPrimitives.Multiply(guE, guScale.Span[e], guE);
+            if (ad is not null && !deltaBeforeScale) AddGateUpDelta(sc, slot, ip, siteNames.Gate[e], siteNames.Up[e], xin, guE, halfDelta, n, H, ff, swap);
+            for (int i = 0; i < n; i++)
+            {
+                var row = guE.Slice(i * 2 * ff, 2 * ff);
+                var a = act.Slice((start + i) * ff, ff);
+                for (int j = 0; j < ff; j++) a[j] = Inkling2Ops.Situ(row[j], row[ff + j], beta, lb);
+            }
+        }
+        RoundInner(act.Slice(0, total * ff));
+        fixed (float* ap = act) fixed (float* yp = yo) n2.DownBatch(count.Slice(0, E + 1), ap, total, yp);
+        for (int e = 0; e < E; e++)
+        {
+            int n = count[e + 1] - count[e], start = count[e];
+            if (n == 0) continue;
+            var yoE = yo.Slice(start * H, n * H);
+            var actE = act.Slice(start * ff, n * ff);
+            bool hasDownDelta = false;
+            if (!dnScale.IsEmpty) TensorPrimitives.Multiply(yoE, dnScale.Span[e], yoE);
+            if (ad is not null)
+            {
+                if (downDelta.IsEmpty) ApplyLora(sc, slot, ip, siteNames.Down[e], actE, yoE, n, ff, H);
+                else
+                {
+                    downDelta.Slice(0, n * H).Clear();
+                    ApplyLora(sc, slot, ip, siteNames.Down[e], actE, downDelta, n, ff, H, applyG: false);   // mutant path only: the delta is separate from the base, so no g here
+                    hasDownDelta = true;
+                }
+            }
+            for (int i = 0; i < n; i++)
+            {
+                float w = weightOf[start + i];
+                var dst = y.Slice(tokenOf[start + i] * H, H);
+                TensorPrimitives.MultiplyAdd(yoE.Slice(i * H, H), w, dst, dst);
                 if (hasDownDelta) TensorPrimitives.Add(dst, downDelta.Slice(i * H, H), dst);   // mutant: the delta skips the routing weight
             }
         }
@@ -1248,6 +1328,7 @@ public sealed unsafe partial class Inkling2TransformerModel : IModel, IImageInpu
         _dspark?.Dispose();
         _doraCache?.Dispose();
         DotLLM.Cpu.Kernels.CpuKernelScratch.Trim(null);
+        _n2Cpu?.Dispose();
         if (_ownsPool) _pool?.Dispose();
         _defaultState.Dispose();
         lock (_scratchPool) { foreach (var sc in _scratchPool) sc.Dispose(); _scratchPool.Clear(); }

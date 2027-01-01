@@ -251,7 +251,11 @@ internal static unsafe class NemoChonkLoraFixture
 
     /// <summary>Writes the fixture GGUF; when <paramref name="merge"/> is given its deltas (and DoRA scales) are folded into the weights (the oracle).</summary>
     /// <param name="quantizedBases">Store the <see cref="QuantizedType"/> tensors as random valid MXFP4 / Q8_0 blocks (no merge: for the DoRA base-addressing test).</param>
-    public static void WriteGguf(string path, ILoraAdapter? merge = null, bool quantizedBases = false)
+    /// <param name="edits">Tensor-table edits for the contract tests (#2476): a name maps to the dims and type to write it with (zero data; an existing name is
+    /// replaced, a new one is added), or to null to drop the tensor.</param>
+    /// <param name="nextn">Number of nextn (MTP) blocks declared after the trunk (0 or 1): block_count and the per-layer arrays grow, no tensors are added.</param>
+    public static void WriteGguf(string path, ILoraAdapter? merge = null, bool quantizedBases = false,
+                                 IReadOnlyDictionary<string, (int[] Dims, QuantizationType Type)?>? edits = null, int nextn = 0)
     {
         if (quantizedBases && merge is not null) throw new ArgumentException("The quantized-base variant has no merged oracle.");
         var tensors = Tensors();
@@ -284,12 +288,13 @@ internal static unsafe class NemoChonkLoraFixture
         g.AddString("general.architecture", "nemochonk");
         g.AddUInt32("nemochonk.vocab_size", Vocab);
         g.AddUInt32("nemochonk.context_length", 64);
-        g.AddUInt32("nemochonk.embedding_length", Hidden); g.AddUInt32("nemochonk.block_count", Layers);
+        g.AddUInt32("nemochonk.embedding_length", Hidden); g.AddUInt32("nemochonk.block_count", (uint)(Layers + nextn));
+        if (nextn > 0) g.AddUInt32("nemochonk.nextn_predict_layers", (uint)nextn);
         g.AddUInt32("nemochonk.attention.head_count", Heads);
-        g.AddInt32Array("nemochonk.attention.head_count_kv", Enumerable.Range(0, Layers).Select(l => IsSsm(l) ? 0 : 1).ToArray());
+        g.AddInt32Array("nemochonk.attention.head_count_kv", Enumerable.Range(0, Layers).Select(l => IsSsm(l) ? 0 : 1).Concat(Enumerable.Repeat(1, nextn)).ToArray());
         g.AddUInt32("nemochonk.attention.key_length", HeadDim); g.AddUInt32("nemochonk.attention.value_length", HeadDim);
-        g.AddInt32Array("nemochonk.feed_forward_length", Enumerable.Range(0, Layers).Select(l => IsMoe(l) ? 0 : DenseFf).ToArray());
-        g.AddInt32Array("nemochonk.expert_feed_forward_length", Enumerable.Range(0, Layers).Select(l => IsMoe(l) ? ExpertFf : 0).ToArray());
+        g.AddInt32Array("nemochonk.feed_forward_length", Enumerable.Range(0, Layers).Select(l => IsMoe(l) ? 0 : DenseFf).Concat(Enumerable.Repeat(0, nextn)).ToArray());
+        g.AddInt32Array("nemochonk.expert_feed_forward_length", Enumerable.Range(0, Layers).Select(l => IsMoe(l) ? ExpertFf : 0).Concat(Enumerable.Repeat(ExpertFf, nextn)).ToArray());
         g.AddFloat32("nemochonk.attention.layer_norm_rms_epsilon", 1e-5f); g.AddFloat32("nemochonk.attention.layer_norm_epsilon", 1e-6f);
         g.AddUInt32("nemochonk.ssm.conv_kernel", Conv); g.AddUInt32("nemochonk.ssm.inner_size", SsmHeads * ValueDim); g.AddUInt32("nemochonk.ssm.state_size", State);
         g.AddUInt32("nemochonk.ssm.time_step_rank", SsmHeads); g.AddUInt32("nemochonk.ssm.group_count", SsmHeads);
@@ -298,8 +303,15 @@ internal static unsafe class NemoChonkLoraFixture
         g.AddUInt32("nemochonk.expert_count", Experts); g.AddUInt32("nemochonk.expert_used_count", Used); g.AddUInt32("nemochonk.moe_latent_size", Latent);
         g.AddFloat32("nemochonk.expert_weights_scale", 2.5f); g.AddBool("nemochonk.expert_weights_norm", true);
         g.AddString("nemochonk.router_bias_space", "score");
+        foreach (var (name, edit) in edits ?? new Dictionary<string, (int[] Dims, QuantizationType Type)?>())
+        {
+            if (edit is not { } e) continue;
+            int bytesPer = e.Type switch { QuantizationType.F32 => 4, QuantizationType.F16 => 2, _ => throw new ArgumentException($"fixture edits are F32 or F16, not {e.Type}") };
+            g.AddTensor(name, e.Dims, (uint)e.Type, new byte[Count(e.Dims) * bytesPer]);
+        }
         foreach (var (name, t) in tensors)
         {
+            if (edits is not null && edits.ContainsKey(name)) continue;   // replaced or dropped
             if (quantizedBases && QuantizedType(name) is { } qt)
             {
                 g.AddTensor(name, t.Dims, (uint)qt, RandomBlocks(qt, t.Data.Length, new Random((int)Seed(9, name))));

@@ -325,7 +325,10 @@ public sealed class NemoChonkTinyOracleTests
     public static TheoryData<string> Mutants()
     {
         var d = new TheoryData<string>();
-        foreach (var m in Enum.GetValues<NemoChonkKernelMutant>()) if (m != NemoChonkKernelMutant.None) d.Add("k:" + m);
+        // IndexerTieDescending is not listed: random weights never score two keys bit-identically, so this oracle cannot see the tie order (measured: the
+        // mutant's KL equals the clean figure here). Its guard is NemoChonkIndexerTieOrderTests, on inputs built to tie.
+        foreach (var m in Enum.GetValues<NemoChonkKernelMutant>())
+            if (m is not (NemoChonkKernelMutant.None or NemoChonkKernelMutant.IndexerTieDescending)) d.Add("k:" + m);
         foreach (var m in Enum.GetValues<NemoChonkModelMutant>()) if (m != NemoChonkModelMutant.None) d.Add("m:" + m);
         return d;
     }
