@@ -79,6 +79,20 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
     /// <summary>Allocates one sequence's zeroed recurrent state (conv carry + SSM state of every SSM layer; 30 MiB on Mistral 5 Nano), admitted against the free device bytes.</summary>
     internal NemoChonkVkSequenceState CreateSequenceStateCore()
     {
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        try { return CreateSequenceStateCore2(); }
+        finally { SeqTiming("CreateSequenceState", t0); }
+    }
+
+    // DOTLLM_NEMOCHONK_VK_SEQ_TIMING=1 logs the per-request setup costs (#2571 first-token regression): CreateSequenceState and a sequence's first KV growth.
+    private static readonly bool s_seqTiming = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_SEQ_TIMING") == "1";
+    private static void SeqTiming(string what, long t0)
+    {
+        if (s_seqTiming) Console.Error.WriteLine($"[nemochonk seq] {what}: {(System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1} ms");
+    }
+
+    private NemoChonkVkSequenceState CreateSequenceStateCore2()
+    {
         lock (_fwdLock)
         {
             if (_disposed) throw new ObjectDisposedException(nameof(VulkanNemoChonkTransformerModel));

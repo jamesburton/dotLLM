@@ -512,6 +512,13 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     /// <summary>Grows <paramref name="kv"/> to hold <paramref name="needed"/> tokens (true when it grew). Touches no layer field: the caller refreshes the binding (or reads the set's arrays directly).</summary>
     private bool GrowKv(KvSet kv, int needed)
     {
+        long t0 = s_seqTiming && kv.Capacity == 0 ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        try { return GrowKv2(kv, needed); }
+        finally { if (t0 != 0) SeqTiming("first GrowKv", t0); }
+    }
+
+    private bool GrowKv2(KvSet kv, int needed)
+    {
         bool own = ReferenceEquals(kv, _ownKv);
         if (needed > kv.Capacity)
         {
