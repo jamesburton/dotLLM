@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
+using DotLLM.Cpu;
 
 namespace DotLLM.Models.Neutrino2;
 
@@ -28,10 +29,10 @@ internal enum Neutrino2Tier
 internal static unsafe class Neutrino2Kernels
 {
     /// <summary>True when the AVX2 decoders can run.</summary>
-    internal static bool Avx2Supported => Avx2.IsSupported;
+    internal static bool Avx2Supported => CpuFeatures.Avx2;
 
     /// <summary>True when the AVX-512F table lookups can run.</summary>
-    internal static bool Avx512Supported => Avx512F.IsSupported && Avx2.IsSupported;
+    internal static bool Avx512Supported => CpuFeatures.Avx512F && CpuFeatures.Avx2;
 
     /// <summary>Resolves <see cref="Neutrino2Tier.Auto"/> and rejects a tier the CPU lacks.</summary>
     internal static Neutrino2Tier Resolve(Neutrino2Tier tier)
@@ -103,6 +104,7 @@ internal static unsafe class Neutrino2Kernels
     {
         if ((k & 31) != 0 || (group & 31) != 0 || k % group != 0) throw new ArgumentException("nf4 Mac rows need K and the group to be multiples of 32.");
         tier = Resolve(tier);
+        if (!CpuFeatures.Avx2) tier = Neutrino2Tier.Scalar;   // Resolve already rejects an unsupported explicit tier; this keeps the DOTLLM_CPU_ISA guard explicit at the intrinsic call site
         int tr = row >> 5, r = row & 31, tiles = k >> 5, groups = k / group, tilesPerGroup = group >> 5;
         byte* p = pay + ((long)tr * tiles) * 512 + r * 16;
         Half* scRow = sc + ((long)tr * groups) * 32 + r;
@@ -131,6 +133,7 @@ internal static unsafe class Neutrino2Kernels
     {
         if ((k & 31) != 0 || (group & 31) != 0 || k % group != 0) throw new ArgumentException("nf4 server rows need K and the group to be multiples of 32.");
         tier = Resolve(tier);
+        if (!CpuFeatures.Avx2) tier = Neutrino2Tier.Scalar;   // Resolve already rejects an unsupported explicit tier; this keeps the DOTLLM_CPU_ISA guard explicit at the intrinsic call site
         int groups = k / group, blocksPerGroup = group >> 5;
         byte* p = q + (long)row * (k >> 1);
         Half* scRow = sc + (long)row * groups;
@@ -163,6 +166,7 @@ internal static unsafe class Neutrino2Kernels
     {
         if ((k & 63) != 0 || (group & 63) != 0 || k % group != 0) throw new ArgumentException("nf5 Mac rows need K and the group to be multiples of 64.");
         tier = Resolve(tier);
+        if (!CpuFeatures.Avx2) tier = Neutrino2Tier.Scalar;   // Resolve already rejects an unsupported explicit tier; this keeps the DOTLLM_CPU_ISA guard explicit at the intrinsic call site
         int tr = row >> 5, r = row & 31, pairs = k >> 6, groups = k / group, pairsPerGroup = group >> 6;
         byte* b = pay + ((long)tr * pairs) * 1280;
         Half* scRow = sc + ((long)tr * groups) * 32 + r;
@@ -235,6 +239,7 @@ internal static unsafe class Neutrino2Kernels
     {
         if ((k & 7) != 0 || (group & 7) != 0 || k % group != 0) throw new ArgumentException("nf3 rows need K and the group to be multiples of 8.");
         tier = Resolve(tier);
+        if (!CpuFeatures.Avx2) tier = Neutrino2Tier.Scalar;   // Resolve already rejects an unsupported explicit tier; this keeps the DOTLLM_CPU_ISA guard explicit at the intrinsic call site
         int groups = k / group, octets = group >> 3;
         byte* p = q + (long)row * (k * 3 / 8);
         Half* scRow = sc + (long)row * groups;
@@ -276,6 +281,7 @@ internal static unsafe class Neutrino2Kernels
     {
         if (group <= 0 || k % group != 0) throw new ArgumentException("q8 rows need K to be a multiple of the group.");
         tier = Resolve(tier);
+        if (!CpuFeatures.Avx2) tier = Neutrino2Tier.Scalar;   // Resolve already rejects an unsupported explicit tier; this keeps the DOTLLM_CPU_ISA guard explicit at the intrinsic call site
         int groups = k / group;
         for (int g = 0; g < groups; g++, q += group, dst += group)
         {
@@ -351,6 +357,7 @@ internal static unsafe class Neutrino2Kernels
     {
         if (rate < 4 || rate > 8) throw new ArgumentOutOfRangeException(nameof(rate));
         tier = Resolve(tier);
+        if (!CpuFeatures.Avx2) tier = Neutrino2Tier.Scalar;   // Resolve already rejects an unsupported explicit tier; this keeps the DOTLLM_CPU_ISA guard explicit at the intrinsic call site
         int len = Neutrino2Codecs.TrellisSteps * rate / 8;
         if (tier == Neutrino2Tier.Scalar || !lutSimdSafe) { DecodeTrellisBlockScalar(block, rate, len, lut, hash, scale, dst); return; }
 
@@ -425,7 +432,7 @@ internal static unsafe class Neutrino2Kernels
         if (k <= 0 || q.Length != k * k || n % k != 0) throw new ArgumentException("Q must be k×k and k must divide n.", nameof(q));
         int m = n / k;
         if ((m & (m - 1)) != 0) throw new ArgumentException($"Hadamard size {m} is not a power of two.", nameof(k));
-        if (tier == Neutrino2Tier.Scalar || !Vector256.IsHardwareAccelerated || m < 8 || k > 16)
+        if (tier == Neutrino2Tier.Scalar || !CpuFeatures.Vector256Accelerated || m < 8 || k > 16)
         {
             Neutrino2Codecs.ApplyR51(new Span<float>(x, n), signs, q, k);
             return;
@@ -458,7 +465,7 @@ internal static unsafe class Neutrino2Kernels
         Vector256<float> s2 = Vector256.Create(1f, 1f, -1f, -1f, 1f, 1f, -1f, -1f);
         Vector256<float> s4 = Vector256.Create(1f, 1f, 1f, 1f, -1f, -1f, -1f, -1f);
         Vector256<int> p1 = Vector256.Create(1, 0, 3, 2, 5, 4, 7, 6), p2 = Vector256.Create(2, 3, 0, 1, 6, 7, 4, 5), p4 = Vector256.Create(4, 5, 6, 7, 0, 1, 2, 3);
-        if (Avx2.IsSupported)
+        if (CpuFeatures.Avx2)
         {
             for (int i = 0; i < m; i += 8)
             {
