@@ -128,7 +128,7 @@ public sealed class CudaFlintCpuMoeTests : IDisposable
 
     /// <summary>Prefill of <see cref="PrefillTokens"/> then one-token decodes; returns the last row of each call.</summary>
     private static List<float[]> RunCuda(GgufFile gguf, ModelConfig cfg, MoeOffloadOptions options, int? expectedCpuLayers,
-        string stream = "stream-off", string? embed = null, Action<CudaTransformerModel>? check = null)
+        string stream = "stream-off", string? embed = null, Action<CudaTransformerModel>? check = null, int prefill = PrefillTokens)
     {
         var rows = new List<float[]>();
         var (model, kvFactory) = CudaModelLoader.CreateFromGguf(gguf, cfg, deviceId: 0, moeOffload: options);
@@ -140,7 +140,7 @@ public sealed class CudaFlintCpuMoeTests : IDisposable
                 Assert.Equal(embed == "host", cuda.TokenEmbeddingsOnHost);
             using var kv = kvFactory(64);
             int[] pos = Enumerable.Range(0, Ids.Length).ToArray();
-            using (ITensor p = cuda.Forward(Ids.AsSpan(0, PrefillTokens), pos.AsSpan(0, PrefillTokens), deviceId: -1, kv))
+            using (ITensor p = cuda.Forward(Ids.AsSpan(0, prefill), pos.AsSpan(0, prefill), deviceId: -1, kv))
                 rows.Add(Copy(p));
             // Prefill: the CPU layers' experts ran on the CPU leg, the GPU leg, or (forced split) both.
             Assert.Equal(expectedCpuLayers is not null, cuda.CpuMoeExpertsComputed + cuda.CpuMoeExpertsStreamed > 0);
@@ -149,7 +149,7 @@ public sealed class CudaFlintCpuMoeTests : IDisposable
             if (expectedCpuLayers is not null && stream.StartsWith("stream-split", StringComparison.Ordinal))
                 Assert.True(cuda.CpuMoeExpertsComputed > 0 && cuda.CpuMoeExpertsStreamed > 0, "both legs must run");
             long streamedAfterPrefill = cuda.CpuMoeExpertsStreamed;
-            for (int i = PrefillTokens; i < Ids.Length; i++)
+            for (int i = prefill; i < Ids.Length; i++)
             {
                 long before = cuda.CpuMoeExpertsComputed;
                 using ITensor d = cuda.Forward(Ids.AsSpan(i, 1), pos.AsSpan(i, 1), deviceId: -1, kv);
@@ -463,7 +463,7 @@ public sealed class CudaFlintCpuMoeTests : IDisposable
             CudaMoeExpertStream.TestMask = EveryThirdMask;
             CudaMoeExpertStream.TestPrefetchedIdsMutant = mutant4;
             CudaMoeExpertStream.TestWaveEndMutant = mutant5;
-            var rows = RunCuda(gguf, cfg, new MoeOffloadOptions { CpuMoeLayers = MoeOffloadOptions.AllLayers, CpuThreads = 1 }, 4, "stream-split");
+            var rows = RunCuda(gguf, cfg, new MoeOffloadOptions { CpuMoeLayers = MoeOffloadOptions.AllLayers, CpuThreads = 1 }, 4, "stream-split", prefill: 2);   // 2 tokens x top-3 leave experts without rows, which is what makes a prefetched wave differ from the planned ids
             return (rows, CudaMoeExpertStream.PrefetchReuseCalls - r0, CudaMoeExpertStream.WaveEndMismatches - m0);
         }
         finally
@@ -486,6 +486,8 @@ public sealed class CudaFlintCpuMoeTests : IDisposable
         Assert.True(m.Reuse < clean.Reuse, $"dropping prefetched ids did not reduce reuse ({m.Reuse} vs {clean.Reuse})");
     }
 
+    // The End check only matters when the planned ids of a wave are shorter than the prefetched wave, which is what mutant 4 (prefetched experts without rows left out of the ids) produces.
+    // So mutant 5 is judged on top of 4: with 4 alone the End check must keep the logits equal to the clean run (and count mismatches); with 4 + 5 the reused slot holds the wrong experts.
     [SkippableFact]
     public void MaskedSplit_PrefetchReuse_Mutant5_WaveEndCheckRemoved_ChangesLogits()
     {
@@ -495,10 +497,14 @@ public sealed class CudaFlintCpuMoeTests : IDisposable
         float control = 0; for (int r = 0; r < clean.Rows.Count; r++) control = MathF.Max(control, MaxAbs(clean.Rows[r], repeat.Rows[r]));
         _out.WriteLine($"FLINT-MASK clean: reuse {clean.Reuse}, End mismatches {clean.Mismatch}; repeat control max |diff| {control:E3}");
         Assert.True(clean.Reuse > 0, "the Flint masked run must reuse prefetched waves");
-        Skip.If(clean.Mismatch == 0, "no prefetched wave started right and ended elsewhere in this fixture: the End check is unobservable here (surviving mutant)");
-        var m = MaskedRun(false, true);
+        var guarded = MaskedRun(true, false);
+        float dGuarded = 0; for (int r = 0; r < clean.Rows.Count; r++) dGuarded = MathF.Max(dGuarded, MaxAbs(clean.Rows[r], guarded.Rows[r]));
+        _out.WriteLine($"FLINT-MASK mutant 4 alone: reuse {guarded.Reuse}, End mismatches {guarded.Mismatch}, max |diff| vs clean {dGuarded:E3}");
+        Skip.If(guarded.Mismatch == 0, "even with prefetched ids dropped no prefetched wave ends elsewhere in this fixture (every prefetched expert has rows): the End check is unobservable here");
+        Assert.True(dGuarded <= MathF.Max(1e-3f, 10 * control), $"with the End check the mismatching waves must not change the logits ({dGuarded:E3})");
+        var m = MaskedRun(true, true);
         float diff = 0; for (int r = 0; r < clean.Rows.Count; r++) diff = MathF.Max(diff, MaxAbs(clean.Rows[r], m.Rows[r]));
-        _out.WriteLine($"FLINT-MASK mutant 5: max |diff| vs clean {diff:E3} (control {control:E3}), End mismatches {m.Mismatch}");
+        _out.WriteLine($"FLINT-MASK mutants 4+5: max |diff| vs clean {diff:E3} (control {control:E3}), reuse {m.Reuse}");
         Assert.True(diff > MathF.Max(1e-3f, 10 * control), $"removing the End check left the logits within the repeat noise ({diff:E3} vs control {control:E3})");
     }
 }
