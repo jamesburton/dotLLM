@@ -124,8 +124,8 @@ public sealed partial class VulkanQwen3MoeHybridTransformerModel : ICloverBlockP
             _ => throw new ArgumentException($"VulkanQwen3MoeHybridTransformerModel requires a VulkanGdnStateCache; got {gdnState.GetType().Name}.",
                                              nameof(gdnState)),
         };
-        if (kvCache is null && gdnState is null && startPosition == 0)
-            ResetSequenceState();   // nothing is committed at position 0 (#1786 new-sequence rule, as the causal forward)
+        if (gdnState is null && startPosition == 0)
+            ResetSequenceState();   // nothing is committed at position 0 (#1786 new-sequence rule, with or without a KV cache #2531, as the causal forward)
 
         EnsureCloverPreviewResources();
         int[] positions = new int[T];

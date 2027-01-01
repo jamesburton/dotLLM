@@ -351,12 +351,39 @@ public interface IModel : IDisposable
     /// <see cref="SequenceForwardRequest.KvCache"/> is required and non-nullable) to thread state
     /// itself. Without this hook the throwaway probe forward and every preceding window leaked into
     /// the scored window's state and corrupted the reported number with no error (issue #261).</para>
-    /// <para><b>Automatic reset at position 0 (#1786).</b> A forward that carries neither a KV cache nor a
-    /// caller-threaded state container and whose first position is 0 is, by definition, a new sequence, so
-    /// every recurrent host calls this method itself before such a forward. Calls with a KV cache, with a
-    /// threaded state, or that start above position 0 still continue the model-owned state unchanged, so a
-    /// caller that starts a new sequence with a KV cache (e.g. <c>TextGenerator</c>) must still call this
-    /// explicitly.</para>
+    /// <para><b>Automatic reset at position 0 (#1786, #2531).</b> Position 0 is the start of a sequence: the
+    /// recurrent state that precedes it is by definition the zero state. So a forward on the MODEL-OWNED state
+    /// whose first position is 0 resets that state itself before reading it, <b>with or without a KV cache</b>
+    /// (a fresh cache, a rewound one, or none). The rule keys on the position alone, never on the cache's
+    /// identity or length, so on a host whose cache accepts a rewrite at 0, re-forwarding position 0
+    /// restarts the sequence (the KV rows are overwritten and the recurrent state re-zeroed together).
+    /// What never resets:
+    /// <list type="bullet">
+    /// <item><description>a forward that starts above position 0 (continuation, and the forward that follows
+    /// <see cref="RestoreRecurrentState"/> or a prefix-snapshot restore);</description></item>
+    /// <item><description>a forward that carries a caller-threaded state container (the caller owns its
+    /// lifetime and resets it);</description></item>
+    /// <item><description>a layer-window forward (a window above layer 0 also starts at position 0 and must
+    /// keep what its predecessor wrote; those callers reset explicitly).</description></item>
+    /// </list>
+    /// Consequently no caller may forward at position 0 and expect model-owned recurrent state to survive:
+    /// a checkpoint taken before position 0 is the zero state, and restoring one and replaying from 0 (the
+    /// MTP decoder's rejected-round replay at slot 0) is unaffected by the reset.</para>
+    /// <para><b>Who resets explicitly, and who relies on the automatic reset.</b> <c>TextGenerator</c> and
+    /// <c>GenerationSession</c> call this method at a sequence start, before the restore-or-prefill decision;
+    /// for them the automatic reset is a backstop, as it is for direct <c>Forward</c> callers (tests, probes,
+    /// benchmarks), which is where #2531 bit. <c>ContinuousBatchScheduler</c> never calls this method: on a
+    /// host with <see cref="SupportsThreadedSequenceState"/> it gives each sequence its own container and
+    /// resets that (<see cref="IRecurrentSequenceState.Reset"/>); on a recurrent host without threaded state
+    /// (served one sequence at a time) the position-0 automatic reset is the <b>only</b> thing that separates
+    /// one scheduler sequence from the next, so it is load-bearing there, not a backstop. Before #2531 such
+    /// hosts reset only on an uncached forward, and a scheduler sequence (always cached) inherited the
+    /// previous sequence's recurrent state.</para>
+    /// <para><b>Ordering.</b> A host validates the forward's arguments before the automatic reset, so a forward
+    /// refused for its arguments leaves the model-owned state as it was. Refusals that depend on device
+    /// resources (scratch or KV growth, logits-buffer admission) may come after the reset on some hosts: a
+    /// position-0 forward refused that way may leave the model-owned state zeroed, which is the state the
+    /// retry at position 0 starts from anyway.</para>
     /// <para><b>Why the default throws for recurrent models.</b> A silent no-op default would let a
     /// future recurrent architecture inherit exactly the bug this method fixes, and the failure mode
     /// is a plausible-looking wrong number rather than an exception. So the default is a no-op only

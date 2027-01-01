@@ -2084,14 +2084,6 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         if (seqLen == 0 || seqLen != positions.Length)
             throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
 
-        // #1786: an uncached forward that starts at position 0 is a new sequence: drop the previous prompt's model-owned
-        // GDN + conv state first (mirrors the CPU host).
-        if (kvCache is null && positions[0] == 0)
-        {
-            _context.MakeCurrent();
-            _activeGdn.Reset();   // the state this forward reads: per-request (ForwardBatch, #2143) or the model-owned one
-        }
-
         int hiddenSize = Config.HiddenSize;
         int vocabSize = Config.VocabSize;
         int numHeads = Config.NumAttentionHeads;
@@ -2127,6 +2119,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             for (int i = 0; i < positions.Length; i++)
                 if (positions[i] > maxPos) maxPos = positions[i];
             handle.Advance(maxPos + 1);
+        }
+
+        // Argument checks and KV admission come first (#2539 review): a refused forward leaves the model-owned state as it was.
+        // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): drop the previous prompt's model-owned
+        // GDN + conv state first. One predicate on CPU, Vulkan and CUDA: a per-request state (ForwardBatch, #2143) is the caller's and is never
+        // reset here, cached or not (its owner resets it through IRecurrentSequenceState.Reset).
+        if (positions[0] == 0 && ReferenceEquals(_activeGdn, _gdnCache))
+        {
+            _context.MakeCurrent();
+            _gdnCache.Reset();
         }
 
         _context.MakeCurrent();

@@ -27,8 +27,8 @@ public sealed class CudaAutoSplitRingTests
         SlidingWindowSize = 2048, SlidingWindowPattern = 4, MuseGlimmer = new MuseGlimmerConfig { LogitScale = 1f },
     };
 
-    private static CudaAutoSplit.Measurement Measure(long free) => new(free, ActivationBytesPerToken: 100_000, PendingLazyBytes: 0,
-        Enumerable.Repeat(LayerWeights, Layers).ToArray(), EmbeddingBytes: 400 * MiB, HeadBytes: 600 * MiB);
+    private static CudaAutoSplit.Measurement Measure(long free) => new(free, ActivationBytesPerToken: 100_000, PendingLazyBytes: 400 * MiB,   // fixed scratch; the split host uploads no embedding table (#2411)
+        Enumerable.Repeat(LayerWeights, Layers).ToArray(), EmbeddingBytes: 0, HeadBytes: 600 * MiB);
 
     private static int Plan(ModelConfig config, long free)
     {

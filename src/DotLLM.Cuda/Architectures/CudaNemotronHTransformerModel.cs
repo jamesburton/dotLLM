@@ -1166,22 +1166,6 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
         int seqLen = tokenIds.Length;
         if (seqLen == 0 || seqLen != positions.Length)
             throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
-        // #1786: an uncached forward on the model-owned SSM state that starts at position 0 is a new sequence: drop the
-        // previous prompt's conv history and SSM state first (mirrors the CPU host). Threaded state is never touched.
-        if (kvCache is null && _activeSsm is null && positions[0] == 0)
-            ResetSequenceState();
-        // #2143: the SSM / conv state and the cached K/V are functions of the adapter that wrote them; never continue them under another (or the base model).
-        {
-            var bound = _activeSsm ?? _ssmCache;
-            var applied = _nemLora?.Source;
-            if (NemotronHLora.BindOwners(kvCache is null ? null : new NemotronHLora.KvOwnerView(kvCache, kvCache.CurrentLength), bound, applied, positions[0] > 0, LoraOwnerMutant))
-            {
-                _context.MakeCurrent();
-                bound.Reset();   // another owner's stale history at position 0: a new sequence
-                NemotronHLora.RebindState(bound, applied);
-            }
-        }
-
         int hiddenSize = Config.HiddenSize;
         int vocabSize = Config.VocabSize;
         int numHeads = Config.NumAttentionHeads;
@@ -1197,9 +1181,28 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
                     $"Position {positions[i]} at index {i} exceeds max sequence length {maxSeq}.");
         }
 
+        // Argument checks and device-memory admission come first (#2539): a refused forward leaves the model-owned state (and its adapter owner) as it was.
         _context.MakeCurrent();
         if (_offload is not null) AdmitOffloadForwardGrowth(seqLen);
         _state.EnsureCapacity(seqLen);
+
+        // #1786: a forward on the model-owned SSM state that starts at position 0 is a new sequence (with or without a KV cache, #2531): drop the
+        // previous prompt's conv history and SSM state (mirrors the CPU host). Threaded state is never touched. The reset comes before the owner bind below.
+        if (_activeSsm is null && positions[0] == 0)
+            ResetSequenceState();
+        // #2143: the SSM / conv state and the cached K/V are functions of the adapter that wrote them; never continue them under another (or the base model).
+        {
+            var bound = _activeSsm ?? _ssmCache;
+            var applied = _nemLora?.Source;
+            if (NemotronHLora.BindOwners(kvCache is null ? null : new NemotronHLora.KvOwnerView(kvCache, kvCache.CurrentLength), bound, applied, positions[0] > 0, LoraOwnerMutant))
+            {
+                _context.MakeCurrent();
+                bound.Reset();   // another owner's stale history at position 0: a new sequence
+                NemotronHLora.RebindState(bound, applied);
+            }
+        }
+
+        _context.MakeCurrent();
         nint streamH = _stream.Handle;
         if (_offload is not null)
         {

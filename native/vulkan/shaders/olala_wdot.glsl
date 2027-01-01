@@ -255,6 +255,9 @@ void rowDot(uint row, uint K, uint lane, uint colBase, uint colLimit) {
         }
     }
 }
+#elif defined(WT_NC_KQ)
+// nemochonk K-quant / IQ-codebook rows read in place (#2525): the includer also defines KQ_<type>; codebook types bind their table at KQ_GRID_BINDING.
+#include "nemochonk_wdot_kq.glsl"
 #else
 #error "define WT_Q8_0, WT_Q6_K, WT_BF16, WT_MXFP4, WT_Q8G64, WT_F16 or WT_F32"
 #endif

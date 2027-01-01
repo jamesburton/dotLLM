@@ -147,6 +147,22 @@ shared float redv[32];
 shared uint  redi[32];
 shared uint  chosen[16];
 
+// Total selection (#2543): a round whose remaining scores are all NaN finds no entry equal to the maximum and gi stays 0xFFFFFFFF. Instead of
+// writing that id (an out-of-bounds shared write here and an out-of-bounds expert-bank read in the MoE kernels), take the lowest expert not
+// chosen yet and make its weight NaN, so the NaN reaches the logits and the host's non-finite refusal fires. Called by the one invocation that
+// writes chosen[r]; never taken for finite scores, whose selection is unchanged.
+uint routeTotal(uint gi, uint r) {
+    if (gi < pc.E) return gi;
+    uint pick = 0u;
+    for (uint q = 0u; q < pc.E; ++q) {
+        bool used = false;
+        for (uint c = 0u; c < r; ++c) if (chosen[c] == q) used = true;
+        if (!used) { pick = q; break; }
+    }
+    sig[pick] = uintBitsToFloat(0x7FC00000u);
+    return pick;
+}
+
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint t = gl_WorkGroupID.x;
@@ -249,7 +265,7 @@ void main() {
             uint cand = 0xFFFFFFFFu;
             for (uint e = lane; e < pc.E; e += sgSize) if (scored[e] == gm) { cand = RW_MUT == 2u ? ((cand == 0xFFFFFFFFu) ? e : max(cand, e)) : min(cand, e); }
             uint gi = RW_MUT == 2u ? subgroupMax(cand == 0xFFFFFFFFu ? 0u : cand) : subgroupMin(cand);
-            if (subgroupElect()) { chosen[r] = gi; scored[gi] = -3.4e38; }
+            if (subgroupElect()) { gi = routeTotal(gi, r); chosen[r] = gi; scored[gi] = -3.4e38; }
             subgroupMemoryBarrierShared();
             subgroupBarrier();
         }
@@ -272,7 +288,7 @@ void main() {
         barrier();
         uint gi = redi[0];
         for (uint i = 1u; i < nsg; ++i) gi = min(gi, redi[i]);
-        if (tid == 0u) { chosen[r] = gi; scored[gi] = -3.4e38; }
+        if (tid == 0u) { gi = routeTotal(gi, r); chosen[r] = gi; scored[gi] = -3.4e38; }
         barrier();
     }
 #endif

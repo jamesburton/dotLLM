@@ -49,12 +49,12 @@ public sealed unsafe partial class CudaQwen3HybridDenseTransformerModel
     /// <c>ForwardHead</c> with a LoRA adapter (a <see cref="LayerWindowLoraAdapter"/> over the head's layers, #2143): stages the factors on THIS device as F16 and runs
     /// the head's layers with the adapter applied, like the whole-model forward.
     /// </summary>
-    internal ITensor ForwardHead(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache, ILoraAdapter? adapter)
+    internal ITensor ForwardHead(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, IKvCache? kvCache, ILoraAdapter? adapter, bool resetSequence = false)
     {
-        if (adapter is null || LoraScale.IsZero(adapter)) return ForwardHead(tokenIds, positions, kvCache);   // #2131: a zero delta is the base forward, bit-identical
-        StageLora(adapter, tokenIds.Length);
+        if (adapter is null || LoraScale.IsZero(adapter)) return ForwardHead(tokenIds, positions, kvCache, resetSequence);   // #2131: a zero delta is the base forward, bit-identical
+        StageLora(adapter, tokenIds.Length);   // admitted before the head's state is reset (#2539)
         _lora = adapter;
-        try { return ForwardHead(tokenIds, positions, kvCache); }
+        try { return ForwardHead(tokenIds, positions, kvCache, resetSequence); }
         finally { _lora = null; }
     }
 

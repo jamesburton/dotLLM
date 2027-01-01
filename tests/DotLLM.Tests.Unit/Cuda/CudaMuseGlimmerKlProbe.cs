@@ -67,6 +67,8 @@ public sealed class CudaMuseGlimmerKlProbe
     /// <summary>
     /// The same probe over the hybrid CPU/CUDA split (#2424): <c>DOTLLM_MUSE_KL_GPU_LAYERS</c> leading layers on the GPU, the rest on the CPU.
     /// The split host returns one logit row per forward, so the scored half is fed one token at a time.
+    /// <c>DOTLLM_MUSE_KL_ROW_START</c> / <c>DOTLLM_MUSE_KL_ROW_COUNT</c> (#2411) score only that slice of each window's scored rows (the rows before it
+    /// are prefilled), so a long window can be covered by several short runs; compare with <c>kld_compare.py --scored-only --rows START COUNT</c>.
     /// </summary>
     [SkippableFact]
     public unsafe void DumpScoredLogitsHybrid()
@@ -102,12 +104,15 @@ public sealed class CudaMuseGlimmerKlProbe
                 var toks = ids.AsSpan(c * nCtx, nCtx).ToArray();
                 toks[0] = bos;
                 using var cache = kvFactory!(nCtx);
-                for (int p0 = 0; p0 < first; p0 += 512)
+                int rowStart = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_MUSE_KL_ROW_START"), out int rs) ? Math.Clamp(rs, 0, last - first) : 0;
+                int rowCount = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_MUSE_KL_ROW_COUNT"), out int rc) ? Math.Max(1, rc) : int.MaxValue;
+                int from = first + rowStart, to = (int)Math.Min(last, (long)from + rowCount - 1);
+                for (int p0 = 0; p0 < from; p0 += 512)
                 {
-                    int n0 = Math.Min(512, first - p0);
+                    int n0 = Math.Min(512, from - p0);
                     using (model.Forward(toks.AsSpan(p0, n0), Enumerable.Range(p0, n0).ToArray(), 0, cache)) { }
                 }
-                for (int p = first; p <= last; p++)
+                for (int p = from; p <= to; p++)
                 {
                     using ITensor lg = model.Forward(toks.AsSpan(p, 1), [p], 0, cache);
                     new ReadOnlySpan<byte>((byte*)lg.DataPointer, rowBytes.Length).CopyTo(rowBytes);

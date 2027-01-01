@@ -626,9 +626,16 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
         int seqLen = tokenIds.Length;
         if (seqLen == 0 || seqLen != positions.Length)
             throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
-        // #1786: an uncached forward on the model-owned SSM state that starts at position 0 is a new sequence: drop the
+        // The position check ForwardCore repeats, first (#2539): a refused forward leaves the model-owned SSM state as it was.
+        for (int i = 0; i < positions.Length; i++)
+        {
+            if ((uint)positions[i] >= (uint)Config.MaxSequenceLength)
+                throw new ArgumentOutOfRangeException(nameof(positions),
+                    $"Position {positions[i]} at index {i} exceeds max sequence length {Config.MaxSequenceLength}.");
+        }
+        // #1786: a forward on the model-owned SSM state that starts at position 0 is a new sequence (with or without a KV cache, #2531): drop the
         // previous prompt's conv history and SSM state first. A caller-threaded state (_activeSsm) is never touched.
-        if (kvCache is null && _activeSsm is null && positions[0] == 0)
+        if (_activeSsm is null && positions[0] == 0)
             ResetSequenceState();
         // #2143: the SSM / conv state and the cached K/V are functions of the adapter that wrote them; never continue them under another (or the base model).
         {
@@ -1039,6 +1046,9 @@ public sealed unsafe partial class NemotronHTransformerModel : IModel
             {
                 if (selScratch[e] > bestV) { bestV = selScratch[e]; best = e; }
             }
+            // Nothing beat -inf: every remaining score is NaN or -inf (#2543). Take the lowest expert not yet chosen, so the id is
+            // in range; its weight below is the NaN sigmoid itself, which reaches the logits and trips the non-finite refusal.
+            if (best < 0) best = DotLLM.Cpu.Kernels.MoeSwiGluMlp.LowestUnclaimed(topIdx.Slice(0, k2), nExpert);
             topIdx[k2] = best;
             selScratch[best] = float.NegativeInfinity;
         }

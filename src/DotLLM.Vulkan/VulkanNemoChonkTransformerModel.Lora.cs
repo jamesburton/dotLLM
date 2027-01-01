@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using DotLLM.Core.Attention;
+using DotLLM.Core.Configuration;
 using DotLLM.Core.Lora;
 using DotLLM.Cpu.Kernels;
 using DotLLM.Core.Models;
@@ -464,13 +465,13 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
         bool after = LoraMutant == NemoChonkVkLoraMutant.UpDeltaAfterActivation;
         if (after)
         {
-            var up = Kernel("nemochonk_moe_up_" + wt, 4, 4, spec);
-            Run(up, 1u << 2, [(uint)ffe, (uint)_lat, (uint)_K, 0u], (uint)ffe, (uint)rows, 1, l.UpExps!.Buf, _x0, _eh, _esel);
+            var up = ExpertKernel("nemochonk_moe_up_", l.UpExps!, 4, 4);
+            Run(up, 1u << 2, [(uint)ffe, (uint)_lat, (uint)_K, 0u], (uint)ffe, (uint)rows, 1, WithGrid(l.UpExps!, l.UpExps!.Buf, _x0, _eh, _esel));
         }
         else
         {
-            var pre = Kernel("nemochonk_moe_up_preact_" + wt, 4, 3, spec);
-            Run(pre, 1u << 2, [(uint)ffe, (uint)_lat, (uint)_K], (uint)ffe, (uint)rows, 1, l.UpExps!.Buf, _x0, _eh, _esel);
+            var pre = ExpertKernel("nemochonk_moe_up_preact_", l.UpExps!, 4, 3);
+            Run(pre, 1u << 2, [(uint)ffe, (uint)_lat, (uint)_K], (uint)ffe, (uint)rows, 1, WithGrid(l.UpExps!, l.UpExps!.Buf, _x0, _eh, _esel));
         }
         for (int c = 0; c < chunks.Length; c++)
         {
@@ -493,8 +494,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
         bool dora = Enumerable.Range(0, chunks.Length).Any(c => _gExperts.ContainsKey((key, "down", c)));
         if (!dora)
         {
-            var down = Kernel("nemochonk_moe_down_" + wt, 5, 3, spec);
-            Run(down, 1u << 2, [(uint)_lat, (uint)ffe, (uint)_K], (uint)_lat, (uint)T, 1, l.DownExps!.Buf, _eh, _rlat, _esel, _eselW);
+            var down = ExpertKernel("nemochonk_moe_down_", l.DownExps!, 5, 3);
+            Run(down, 1u << 2, [(uint)_lat, (uint)ffe, (uint)_K], (uint)_lat, (uint)T, 1, WithGrid(l.DownExps!, l.DownExps!.Buf, _eh, _rlat, _esel, _eselW));
             var w = LoraMutant == NemoChonkVkLoraMutant.DownDeltaUnweighted ? OnesSelW() : _eselW;
             foreach (var pe in chunks)
             {
@@ -505,8 +506,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
             return true;
         }
         _loraRows ??= Own(_device.AllocateDeviceLocal(Math.Max(16, (long)_chunk * _K * _lat * _actBytes)));
-        var dr = Kernel("nemochonk_moe_down_rows_" + wt, 5, 3, spec);
-        Run(dr, 1u << 2, [(uint)_lat, (uint)ffe, (uint)_K], (uint)_lat, (uint)rows, 1, l.DownExps!.Buf, _eh, _loraRows, _esel, _eselW);
+        var dr = ExpertKernel("nemochonk_moe_down_rows_", l.DownExps!, 5, 3);
+        Run(dr, 1u << 2, [(uint)_lat, (uint)ffe, (uint)_K], (uint)_lat, (uint)rows, 1, WithGrid(l.DownExps!, l.DownExps!.Buf, _eh, _loraRows, _esel, _eselW));
         for (int c = 0; c < chunks.Length; c++)
         {
             var pe = chunks[c];
@@ -553,7 +554,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
     private bool RecordEmbeddingWithLora(ReadOnlySpan<int> ids)
     {
         if (ModelSite(LoraAdapter.EmbedTokensSite, _vocab, _hidden, out var g) is not { } w) return false;
-        var k = Kernel("nemochonk_embed_lora", 7, 8);
+        var k = Kernel(_embed.Qt == QuantizationType.Q8_0 ? "nemochonk_embed_lora" : "nemochonk_embed_lora_" + WtName(_embed.Qt), 7, 8);
         Run(k, 1u << 2, [(uint)_hidden, (uint)ids.Length, (uint)_vocab, (uint)w.Rank, (uint)LoraFmt, (uint)_vocab, F(1f), GMode(g)], (uint)ids.Length, 1, 1,
             _embed.Buf, _ids, _st, w.A, w.B, _ids, g ?? _dummy);
         LoraEmbeddingDispatches++;

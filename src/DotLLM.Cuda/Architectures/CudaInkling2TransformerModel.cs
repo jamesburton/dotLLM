@@ -59,6 +59,8 @@ internal enum CudaInkling2Mutant
 {
     /// <summary>The real behaviour.</summary>
     None,
+    /// <summary>The failed-forward dirty flag is ignored: the pre-#2543 host, which resets at position 0 only when the length is non-zero.</summary>
+    NoDirtyReset,
     /// <summary>Two passes of the looped core instead of three.</summary>
     DropLastPass,
     /// <summary>The per-head attention sink logit is zeroed.</summary>
@@ -191,6 +193,10 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
     private long _scratchBytes, _slotBytes, _convBytes, _controllerBytes;
     private bool _disposed;
     private int _length;
+    // Set before the first chunk of a forward is enqueued, cleared when the forward completes (#2543). i2_conv advances the conv windows in place and
+    // K/V rows are appended per chunk, while _length only moves on success: after a failed forward (logits admission, the non-finite refusal, a device
+    // error) the device state is ahead of _length and must not be continued or silently reused.
+    private bool _dirty;
     private readonly GpuSpillMonitor _spillMonitor = new(() => "CudaInkling2TransformerModel");
 
     // activation scratch (sized for _chunk tokens), all F16
@@ -575,6 +581,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
             CudaDriverApi.cuMemsetD8_v2(s.AttnConv, 0, (nuint)hb).ThrowOnError(); CudaDriverApi.cuMemsetD8_v2(s.FfnConv, 0, (nuint)hb).ThrowOnError();
         }
         _length = 0;
+        _dirty = false;
         LoraOwnership.Clear(_stateOwner);   // a zero state belongs to nobody (the next forward binds it)
     }
 
@@ -623,7 +630,11 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         if (T == 0 || T != positions.Length) throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
         if (adapter is not null) RequireAdapterAcceptable(adapter);   // whole-adapter admission before any device work or state change
         // A restart first: a call at position 0 restarts the sequence.
-        if (positions[0] == 0 && _length != 0) ResetSequenceState();
+        // _dirty: a forward that failed part-way left advanced conv state behind even when _length is still 0 (#2543).
+        if (positions[0] == 0 && (_length != 0 || (_dirty && Mutant != CudaInkling2Mutant.NoDirtyReset))) ResetSequenceState();
+        if (_dirty && Mutant != CudaInkling2Mutant.NoDirtyReset)
+            throw new InvalidOperationException("inkling2: the previous forward failed after it had advanced the sequence state, so the state cannot be continued. " +
+                "Restart at position 0 or call ResetSequenceState().");
         for (int i = 0; i < T; i++)
             if (positions[i] != _length + i)
                 throw new ArgumentException($"inkling2 keeps its own sequence state: positions[{i}] = {positions[i]} but the state is at {_length + i}.");
@@ -647,6 +658,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
             // A zero-scale or empty adapter runs the base kernels and so counts as the base model.
             if (Mutant != CudaInkling2Mutant.LoraNoOwnershipGuard)
                 LoraOwnership.Bind(_stateOwner, _lora is null ? null : adapter, continuing: positions[0] > 0, hasHistory: _length > 0, "Inkling 2 sequence state");
+            _dirty = true;   // from here the device state runs ahead of _length until the forward completes
             for (int c0 = 0; c0 < T; c0 += _chunk)
             {
                 int Tc = Math.Min(_chunk, T - c0);
@@ -658,6 +670,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         catch { result.Dispose(); throw; }
         finally { EndLora(); }
         _length += T;
+        _dirty = false;
         return result;
     }
 

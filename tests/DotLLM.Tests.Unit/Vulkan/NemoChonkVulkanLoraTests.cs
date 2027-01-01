@@ -53,12 +53,17 @@ public sealed unsafe class NemoChonkVulkanLoraTests
         var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
         var dev = VulkanDevice.Create();
         var vk = VulkanNemoChonkTransformerModel.BuildFromGguf(dev, file, cfg, NemoChonkVulkanTests.SpvDir(), new NemoChonkVulkanOptions(act, 512, AllowF32Weights: true));
-        var tok = GgufBpeTokenizerFactory.Load(file.Metadata);
-        int[] enc = tok.Encode(File.ReadAllText(Path.Combine(Path.GetDirectoryName(NemoChonkVulkanTests.TinyPath)!, "tiny-corpus.txt")));
-        int skip = enc[0] == 1 ? 1 : 0;
-        var ids = new int[tokens];
-        ids[0] = 1;
-        for (int i = 1; i < tokens; i++) ids[i] = enc[skip + (i - 1) % (enc.Length - skip)];
+        int[] ids;
+        if (path == NemoChonkVulkanQuantModelTests.MixedPath) ids = NemoChonkVulkanQuantModelTests.Ids(tokens, cfg.VocabSize);   // no tokenizer in that file
+        else
+        {
+            var tok = GgufBpeTokenizerFactory.Load(file.Metadata);
+            int[] enc = tok.Encode(File.ReadAllText(Path.Combine(Path.GetDirectoryName(NemoChonkVulkanTests.TinyPath)!, "tiny-corpus.txt")));
+            int skip = enc[0] == 1 ? 1 : 0;
+            ids = new int[tokens];
+            ids[0] = 1;
+            for (int i = 1; i < tokens; i++) ids[i] = enc[skip + (i - 1) % (enc.Length - skip)];
+        }
         return new Rig { File = file, Config = cfg, Device = dev, Vk = vk, Ids = ids };
     }
 
@@ -265,6 +270,46 @@ public sealed unsafe class NemoChonkVulkanLoraTests
                        $"dispatches dense {r.Vk.LoraDenseDispatches} router {r.Vk.LoraRouterDispatches} experts {r.Vk.LoraExpertDispatches} emb {r.Vk.LoraEmbeddingDispatches} head {r.Vk.LoraHeadDispatches}");
         Assert.True(effect > 1e3 * MeanGate, $"the adapter barely moves the model (effect {effect:E3}): the oracle cannot discriminate");
         Assert.True(mean < MeanGate && max < MaxGate, $"runtime vs merged: max {max:E3} (gate {MaxGate}), mean {mean:E3} (gate {MeanGate})");
+    }
+
+    /// <summary>
+    /// The runtime adapter on the MIXED-QUANT file (#2525): every linear site, over K-quant / IQ4_XS / BF16 dense bases, a Q5_K embedding and IQ / Q2_K / Q3_K
+    /// expert banks, against the CPU host on the merged F32 view. Same gates as the MXFP4 parity file; the adapter effect proves the oracle discriminates.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MixedQuantFile_EverySite_MatchesMergedOracle(bool decode)
+    {
+        using var r = Open(fixture: NemoChonkVulkanQuantModelTests.MixedPath, tokens: 32);
+        Configure(r);
+        var ad = Adapter(r, "all-kq", AllSites(r.Config), dora: false);
+        r.Vk.RequireAdapterAcceptable(ad);
+        var oracle = Oracle(r, ad, decode);
+        var (max, mean, effect) = Measure(r, ad, oracle, decode);
+        _out.WriteLine($"mixed-quant LoRA {(decode ? "decode" : "prefill")}: runtime vs merged max KL {max:E3}, mean {mean:E3}; adapter effect mean KL {effect:E3}; " +
+                       $"dispatches dense {r.Vk.LoraDenseDispatches} router {r.Vk.LoraRouterDispatches} experts {r.Vk.LoraExpertDispatches} emb {r.Vk.LoraEmbeddingDispatches} head {r.Vk.LoraHeadDispatches}");
+        Assert.True(effect > 1e3 * MeanGate, $"the adapter barely moves the model (effect {effect:E3}): the oracle cannot discriminate");
+        Assert.True(r.Vk.LoraExpertDispatches > 0 && r.Vk.LoraEmbeddingDispatches > 0 && r.Vk.LoraDenseDispatches > 0);
+        Assert.True(mean < MeanGate && max < MaxGate, $"runtime vs merged: max {max:E3} (gate {MaxGate}), mean {mean:E3} (gate {MeanGate})");
+    }
+
+    /// <summary>DoRA over the mixed-quant file: report what admission says (row norms need a row-decodable base).</summary>
+    [SkippableFact]
+    public void MixedQuantFile_Dora_ReportAdmission()
+    {
+        using var r = Open(fixture: NemoChonkVulkanQuantModelTests.MixedPath, tokens: 32);
+        Configure(r);
+        var ad = Adapter(r, "all-kq-dora", AllSites(r.Config), dora: true);
+        try
+        {
+            r.Vk.RequireAdapterAcceptable(ad);
+            var oracle = Oracle(r, ad);
+            var (max, mean, effect) = Measure(r, ad, oracle);
+            _out.WriteLine($"mixed-quant DoRA prefill: runtime vs merged max KL {max:E3}, mean {mean:E3}; adapter effect mean KL {effect:E3}");
+            Assert.True(mean < MeanGate && max < MaxGate, $"runtime vs merged: max {max:E3}, mean {mean:E3}");
+        }
+        catch (NotSupportedException e) { _out.WriteLine("DoRA admission refused: " + e.Message); }
     }
 
     public static TheoryData<string> SkipGroups()

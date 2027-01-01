@@ -32,6 +32,7 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         public bool[] Sliding = [true, true, true, false];
         public uint Seed = 0x6d757365;
         public bool Q4KProjections = false;   // #2425: every projection as random Q4_K blocks (device-path tests only; the reference reads F32)
+        public bool Q4KEmbedding = false;     // #2411: token_embd as random Q4_K blocks (Hidden % 256 == 0), for the hosts' quantized-table gathers
     }
 
     internal sealed class Layer
@@ -103,6 +104,11 @@ public sealed class MuseGlimmerGgufTests : IDisposable
         {
             // Projections (2-D, named attn_q/k/v/gate/output, ffn_*) as random Q4_K when asked; norms, embedding and head stay F32.
             if (c.Q4KProjections && dims.Length == 2 && name.StartsWith("blk.", StringComparison.Ordinal) && !name.Contains("norm", StringComparison.Ordinal))
+            {
+                w.AddTensor(name, dims, (uint)QuantizationType.Q4_K, RandomQ4K(dims[0], dims[1], Fnv(name) ^ c.Seed));
+                return;
+            }
+            if (c.Q4KEmbedding && name == "token_embd.weight")
             {
                 w.AddTensor(name, dims, (uint)QuantizationType.Q4_K, RandomQ4K(dims[0], dims[1], Fnv(name) ^ c.Seed));
                 return;
@@ -320,6 +326,12 @@ public sealed class MuseGlimmerGgufTests : IDisposable
     internal static void WriteQ4KLargeFfnGguf(string path) => File.WriteAllBytes(path, Serialize(BuildWeights(new Cfg
     {
         Hidden = 256, Heads = 2, KvHeads = 1, HeadDim = 128, Ffn = 6144, Q4KProjections = true, LogitScale = 0.05f, Softcap = 30f,
+    })));
+
+    /// <summary>#2411: <see cref="WriteQ4KLargeFfnGguf"/> with the token embedding as Q4_K too (the split host's host-side row gather).</summary>
+    internal static void WriteQ4KLargeFfnQ4KEmbeddingGguf(string path) => File.WriteAllBytes(path, Serialize(BuildWeights(new Cfg
+    {
+        Hidden = 256, Heads = 2, KvHeads = 1, HeadDim = 128, Ffn = 6144, Q4KProjections = true, Q4KEmbedding = true, LogitScale = 0.05f, Softcap = 30f,
     })));
 
     /// <summary>Writes the synthetic 4-layer [S,S,S,G] window-4 Muse Glimmer GGUF used by the device parity tests (#2410).</summary>

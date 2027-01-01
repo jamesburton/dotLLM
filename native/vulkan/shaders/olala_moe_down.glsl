@@ -24,6 +24,7 @@ layout(push_constant) uniform PushConstants {
 uint gXRow;
 float xAt(uint col, uint k) { return actToF(xin[gXRow * pc.K + k]); }
 
+#define KQ_GRID_BINDING 5   // nemochonk codebook table (WT_NC_KQ codebook types only, #2525)
 #include "olala_wdot.glsl"
 
 void main() {
