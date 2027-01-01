@@ -392,4 +392,37 @@ public sealed class NemoChonkVulkanTests
         _output.WriteLine($"{mutant}: mean KL {s.MeanKl:E3}, max {s.MaxKl:E3}, top-1 flips {s.Top1Flips}/{f.Ids.Length} (clean mean {clean.MeanKl:E3})");
         Assert.True(s.MeanKl > 10 * Gate(NemoChonkVkActivation.F32).MeanKl, $"{mutant} survived: mean KL {s.MeanKl:E3}");
     }
+
+    /// <summary>
+    /// D1 of the #2464 review (#2476): the Vulkan loader enforces the shared <see cref="DotLLM.Models.Architectures.NemoChonkTensorContract"/> before any upload. An
+    /// attention layer's <c>attn_k</c> written <c>[H, hd + 32]</c> used to load (the loader took the dims from the file) and the kernels, dispatched with the
+    /// configuration's <c>hd</c>, then ran over a buffer of the wrong size. It must throw naming the tensor, as the CPU loader does; an unconsumed bias likewise.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("blk.1.attn_k.weight", "has shape")]
+    [InlineData("blk.0.attn_q.bias", "unexpected tensor blk.0.attn_q.bias")]
+    public void MisShapedOrUnconsumedTensor_IsRefusedBeforeUpload(string name, string reason)
+    {
+        SkipUnlessGpu();
+        string dir = Path.Combine(Path.GetTempPath(), "dotllm-nemochonk-vkcontract-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string path = Path.Combine(dir, "bad.gguf");
+            DotLLM.Tests.Unit.Models.NemoChonk.NemoChonkLoraFixture.WriteGguf(path, edits: new Dictionary<string, (int[] Dims, QuantizationType Type)?>
+            {
+                [name] = (name.EndsWith(".bias", StringComparison.Ordinal)
+                    ? [DotLLM.Tests.Unit.Models.NemoChonk.NemoChonkLoraFixture.Hidden]
+                    : [DotLLM.Tests.Unit.Models.NemoChonk.NemoChonkLoraFixture.Hidden, DotLLM.Tests.Unit.Models.NemoChonk.NemoChonkLoraFixture.HeadDim + 32], QuantizationType.F32),
+            });
+            using var file = GgufFile.Open(path);
+            var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
+            using var dev = VulkanDevice.Create();
+            var ex = Assert.Throws<InvalidDataException>(() =>
+                VulkanNemoChonkTransformerModel.BuildFromGguf(dev, file, cfg, SpvDir(), new NemoChonkVulkanOptions(AllowF32Weights: true)));
+            Assert.Contains(name, ex.Message, StringComparison.Ordinal);
+            Assert.Contains(reason, ex.Message, StringComparison.Ordinal);
+        }
+        finally { try { Directory.Delete(dir, recursive: true); } catch (IOException) { } }
+    }
 }

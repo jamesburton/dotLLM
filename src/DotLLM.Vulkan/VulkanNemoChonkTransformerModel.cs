@@ -341,6 +341,9 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
 
         var tensors = gguf.TensorsByName;
         Nvfp4Support.RejectUnappliedScales(tensors, consumedScales: null, "The nemochonk Vulkan loader");
+        // Shared consumed-tensor contract (#2476): names, shapes and kinds are checked against the configuration BEFORE any upload. The kernels are dispatched
+        // with configuration dimensions, so a mis-shaped tensor would otherwise read or write past buffer ends on the device.
+        DotLLM.Models.Architectures.NemoChonkTensorContract.Enforce(tensors.Values, config);
         if (UnsupportedWeightSummary(tensors.Select(kv => (kv.Key, kv.Value.QuantizationType)), n.TotalLayers, opt.AllowF32Weights) is { } unsupported)
             throw new NotSupportedException(unsupported);
         long bytes = 0;

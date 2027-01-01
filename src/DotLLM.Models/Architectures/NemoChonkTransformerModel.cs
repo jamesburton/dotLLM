@@ -117,35 +117,22 @@ public sealed unsafe partial class NemoChonkTransformerModel : IModel
             throw new ArgumentException("NemoChonkTransformerModel requires an Architecture.NemoChonk configuration.", nameof(config));
         var tensors = gguf.TensorsByName;
         Nvfp4Support.RejectUnappliedScales(tensors, consumedScales: null, "The nemochonk loader"); // NVFP4 .scale tensors are not applied here: refuse
-        var problems = new List<string>();
+        // One contract for every host (#2476): names, shapes, F32-only kinds and unconsumed tensors are checked here, before any tensor data is touched.
+        NemoChonkTensorContract.Enforce(tensors.Values, config);
 
-        GgufTensorDescriptor? Find(string name, params long[] shape)
+        GgufTensorDescriptor Find(string name) => tensors[name];
+        MatRef Mat(string name)
         {
-            if (!tensors.TryGetValue(name, out var d)) { problems.Add($"missing {name}"); return null; }
-            bool ok = d.Shape.Rank == shape.Length;
-            for (int i = 0; ok && i < shape.Length; i++) ok = d.Shape[i] == shape[i];
-            if (!ok) { problems.Add($"{name} has shape [{string.Join(",", Enumerable.Range(0, d.Shape.Rank).Select(i => d.Shape[i]))}], expected [{string.Join(",", shape)}]"); return null; }
-            return d;
+            var t = Find(name);
+            return new MatRef(gguf.TensorDataPointer(t), t.QuantizationType, (int)t.Shape[0], (int)t.Shape[1]);
         }
-        MatRef Mat(string name, int inDim, int outDim)
-        {
-            var d = Find(name, inDim, outDim);
-            return d is not { } t ? default : new MatRef(gguf.TensorDataPointer(t), t.QuantizationType, inDim, outDim);
-        }
-        nint F32(string name, params long[] shape)
-        {
-            if (Find(name, shape) is not { } d) return 0;
-            if (d.QuantizationType != QuantizationType.F32) { problems.Add($"{name} is {d.QuantizationType}; nemochonk keeps it F32"); return 0; }
-            return gguf.TensorDataPointer(d);
-        }
+        nint F32(string name) => gguf.TensorDataPointer(Find(name));
 
-        int H = config.HiddenSize, V = config.VocabSize, hd = config.HeadDim, nh = config.NumAttentionHeads, S = NemoChonkConfig.Streams;
-        var emb = Find("token_embd.weight", H, V);
-        var output = Mat("output.weight", H, V);
-        nint outputNorm = F32("output_norm.weight", H), headRead = F32("hc_head_read.weight", S);
+        var emb = Find("token_embd.weight");
+        var output = Mat("output.weight");
+        nint outputNorm = F32("output_norm.weight"), headRead = F32("hc_head_read.weight");
 
-        int hs = n.SsmHeads, d = n.SsmStateSize, vv = n.SsmValueHeadDim, r = NemoChonkConfig.HouseholderCount;
-        int ih = n.IndexerHeads, id = n.IndexerHeadDim, lat = n.MoeLatentSize, E = n.ExpertCount;
+        int lat = n.MoeLatentSize;
         var blocks = new Block[n.TrunkLayers];
         int ssmOrd = 0, attnOrd = 0;
         for (int il = 0; il < n.TrunkLayers; il++)
@@ -155,58 +142,58 @@ public sealed unsafe partial class NemoChonkTransformerModel : IModel
             var blk = new Block
             {
                 Index = il, IsSsm = ssm, Ordinal = ssm ? ssmOrd++ : attnOrd++,
-                AttnNorm = F32(B("attn_norm.weight"), H),
-                AttnRead = F32(B("hc_attn_read.weight"), S), AttnWrite = F32(B("hc_attn_write.weight"), S), AttnMix = F32(B("hc_attn_mix.weight"), S, S),
-                Q = ssm ? Mat(B("attn_q.weight"), H, hs * d) : Mat(B("attn_q.weight"), H, nh * hd),
-                K = ssm ? Mat(B("attn_k.weight"), H, r * hs * d) : Mat(B("attn_k.weight"), H, hd),
-                V = ssm ? Mat(B("attn_v.weight"), H, r * hs * vv) : Mat(B("attn_v.weight"), H, hd),
-                Out = ssm ? Mat(B("attn_output.weight"), hs * vv, H) : Mat(B("attn_output.weight"), nh * hd, H),
+                AttnNorm = F32(B("attn_norm.weight")),
+                AttnRead = F32(B("hc_attn_read.weight")), AttnWrite = F32(B("hc_attn_write.weight")), AttnMix = F32(B("hc_attn_mix.weight")),
+                Q = Mat(B("attn_q.weight")),
+                K = Mat(B("attn_k.weight")),
+                V = Mat(B("attn_v.weight")),
+                Out = Mat(B("attn_output.weight")),
             };
             if (ssm)
             {
-                blk.Gate = Mat(B("attn_gate.weight"), H, hs * vv);
-                blk.Alpha = Mat(B("ssm_alpha.weight"), H, hs);
-                blk.Beta = Mat(B("ssm_beta.weight"), H, r * hs);
-                blk.Conv1d = F32(B("ssm_conv1d.weight"), n.SsmConvKernel, n.SsmConvChannels);
-                blk.SsmA = F32(B("ssm_a.weight"), hs);
-                blk.DtBias = F32(B("ssm_dt.bias"), hs);
-                blk.SsmNorm = F32(B("ssm_norm.weight"), hs * vv);
+                blk.Gate = Mat(B("attn_gate.weight"));
+                blk.Alpha = Mat(B("ssm_alpha.weight"));
+                blk.Beta = Mat(B("ssm_beta.weight"));
+                blk.Conv1d = F32(B("ssm_conv1d.weight"));
+                blk.SsmA = F32(B("ssm_a.weight"));
+                blk.DtBias = F32(B("ssm_dt.bias"));
+                blk.SsmNorm = F32(B("ssm_norm.weight"));
             }
             else
             {
-                blk.IdxQ = Mat(B("indexer.attn_q_b.weight"), H, ih * id);
-                blk.IdxK = Mat(B("indexer.attn_k.weight"), H, id);
-                blk.IdxProj = Mat(B("indexer.proj.weight"), H, ih);
-                blk.IdxQNormW = F32(B("indexer.q_norm.weight"), H); blk.IdxQNormB = F32(B("indexer.q_norm.bias"), H);
-                blk.IdxKNormW = F32(B("indexer.k_norm.weight"), id); blk.IdxKNormB = F32(B("indexer.k_norm.bias"), id);
+                blk.IdxQ = Mat(B("indexer.attn_q_b.weight"));
+                blk.IdxK = Mat(B("indexer.attn_k.weight"));
+                blk.IdxProj = Mat(B("indexer.proj.weight"));
+                blk.IdxQNormW = F32(B("indexer.q_norm.weight")); blk.IdxQNormB = F32(B("indexer.q_norm.bias"));
+                blk.IdxKNormW = F32(B("indexer.k_norm.weight")); blk.IdxKNormB = F32(B("indexer.k_norm.bias"));
             }
             int ff = n.FfnLength[il], ffe = n.ExpertFfLength[il];
             blk.HasFfn = ff > 0 || ffe > 0;
             blk.IsMoe = ffe > 0;
             if (blk.HasFfn)
             {
-                blk.FfnNorm = F32(B("ffn_norm.weight"), H);
-                blk.FfnRead = F32(B("hc_ffn_read.weight"), S); blk.FfnWrite = F32(B("hc_ffn_write.weight"), S); blk.FfnMix = F32(B("hc_ffn_mix.weight"), S, S);
+                blk.FfnNorm = F32(B("ffn_norm.weight"));
+                blk.FfnRead = F32(B("hc_ffn_read.weight")); blk.FfnWrite = F32(B("hc_ffn_write.weight")); blk.FfnMix = F32(B("hc_ffn_mix.weight"));
             }
             if (ff > 0)
             {
-                blk.Up = Mat(B("ffn_up.weight"), H, ff);
-                blk.Down = Mat(B("ffn_down.weight"), ff, H);
+                blk.Up = Mat(B("ffn_up.weight"));
+                blk.Down = Mat(B("ffn_down.weight"));
             }
             else if (ffe > 0)
             {
                 blk.ExpertFf = ffe;
-                blk.MoeRead = F32(B("hc_moe_read.weight"), S);
-                blk.PreExpNorm = F32(B("ffn_pre_exp_norm.weight"), H);
-                blk.Router = Mat(B("ffn_gate_inp.weight"), H, E);
-                blk.ExpBias = F32(B("exp_probs_b.bias"), E);
-                blk.LatentDown = Mat(B("ffn_latent_down.weight"), H, lat);
-                blk.LatentUp = Mat(B("ffn_latent_up.weight"), lat, H);
-                blk.RoutedNorm = F32(B("ffn_routed_norm.weight"), lat);
-                blk.SharedUp = Mat(B("ffn_up_shexp.weight"), H, ffe);
-                blk.SharedDown = Mat(B("ffn_down_shexp.weight"), ffe, H);
-                if (Find(B("ffn_up_exps.weight"), lat, ffe, E) is { } up && Find(B("ffn_down_exps.weight"), ffe, lat, E) is { } down)
+                blk.MoeRead = F32(B("hc_moe_read.weight"));
+                blk.PreExpNorm = F32(B("ffn_pre_exp_norm.weight"));
+                blk.Router = Mat(B("ffn_gate_inp.weight"));
+                blk.ExpBias = F32(B("exp_probs_b.bias"));
+                blk.LatentDown = Mat(B("ffn_latent_down.weight"));
+                blk.LatentUp = Mat(B("ffn_latent_up.weight"));
+                blk.RoutedNorm = F32(B("ffn_routed_norm.weight"));
+                blk.SharedUp = Mat(B("ffn_up_shexp.weight"));
+                blk.SharedDown = Mat(B("ffn_down_shexp.weight"));
                 {
+                    GgufTensorDescriptor up = Find(B("ffn_up_exps.weight")), down = Find(B("ffn_down_exps.weight"));
                     blk.UpExps = gguf.TensorDataPointer(up); blk.UpQt = up.QuantizationType;
                     blk.DownExps = gguf.TensorDataPointer(down); blk.DownQt = down.QuantizationType;
                     blk.UpExpertBytes = Dequantize.RowByteSize(lat, up.QuantizationType) * ffe;
@@ -215,17 +202,7 @@ public sealed unsafe partial class NemoChonkTransformerModel : IModel
             }
             blocks[il] = blk;
         }
-        // The nextn block(s) (blk.{trunk}..) stay unloaded: MTP is phase 3 of epic #2464. Anything else unexpected is reported.
-        foreach (var name in tensors.Keys)
-        {
-            if (!name.StartsWith("blk.", StringComparison.Ordinal)) continue;
-            int dot = name.IndexOf('.', 4);
-            if (dot > 4 && int.TryParse(name.AsSpan(4, dot - 4), out int li) && li >= n.TotalLayers)
-                problems.Add($"unexpected tensor {name} past block_count {n.TotalLayers}");
-        }
-        if (problems.Count > 0)
-            throw new InvalidDataException("nemochonk tensor table does not match the model contract: " + string.Join("; ", problems.Take(8))
-                                           + (problems.Count > 8 ? $"; (+{problems.Count - 8} more)" : ""));
+        // The nextn block(s) (blk.{trunk}..) stay unloaded: MTP is phase 3 of epic #2464 (the contract accepts them and refuses anything else unconsumed).
 
         // Say once, at load, which tensors (by name and type) will take the row-dequant fallback.
         var weightList = new List<(string, QuantizationType)>();
@@ -235,7 +212,7 @@ public sealed unsafe partial class NemoChonkTransformerModel : IModel
         if (FallbackNotice(weightList) is { } notice) Console.Error.WriteLine(notice);
 
         var pool = CreatePool(threading);
-        return new NemoChonkTransformerModel(config, gguf, blocks, gguf.TensorDataPointer(emb!.Value), emb.Value.QuantizationType, output, outputNorm, headRead, pool);
+        return new NemoChonkTransformerModel(config, gguf, blocks, gguf.TensorDataPointer(emb), emb.QuantizationType, output, outputNorm, headRead, pool);
     }
 
     private static ComputeThreadPool? CreatePool(ThreadingConfig threading)
