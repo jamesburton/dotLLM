@@ -62,12 +62,42 @@ internal sealed class R51Space(float[] signs, float[] q)
         return new R51Space(sg, q);
     }
 
-    /// <summary>Rotates <paramref name="n"/> rows of <paramref name="x"/> into <paramref name="dst"/>.</summary>
+    /// <summary>Rotates <paramref name="n"/> rows of <paramref name="x"/> into <paramref name="dst"/> with the scalar reference transform.</summary>
     public unsafe void Rotate(float* x, float[] dst, int n)
     {
         int d = Dim;
         new ReadOnlySpan<float>(x, n * d).CopyTo(dst);
         for (int t = 0; t < n; t++) Neutrino2Codecs.ApplyR51(dst.AsSpan(t * d, d), Signs, Q, K);
+    }
+
+    /// <summary>
+    /// Rotates <paramref name="n"/> rows of <paramref name="x"/> into <paramref name="dst"/> with the vectorised transform (#2508;
+    /// bit-identical to <see cref="Rotate(float*, float[], int)"/>), rows spread over <paramref name="cpu"/>'s workers from 8 rows up.
+    /// </summary>
+    public unsafe void Rotate(float* x, float* dst, int n, Neutrino2Cpu cpu)
+    {
+        int d = Dim;
+        new ReadOnlySpan<float>(x, n * d).CopyTo(new Span<float>(dst, n * d));
+        fixed (float* sg = Signs) fixed (float* q = Q)
+        {
+            var ctx = new RotateCtx { X = dst, Signs = sg, Q = q, Dim = d, K = K, N = n };
+            if (n >= 8 && cpu.Pool is { ThreadCount: > 1 } pool) pool.Dispatch((nint)(&ctx), &RotateWorker);
+            else RotateWorker((nint)(&ctx), 0, 1);
+        }
+    }
+
+    private unsafe struct RotateCtx { public float* X, Signs, Q; public int Dim, K, N, Next; }
+
+    private static unsafe void RotateWorker(nint p, int threadIdx, int threadCount)
+    {
+        ref RotateCtx c = ref Unsafe.AsRef<RotateCtx>((void*)p);
+        var signs = new ReadOnlySpan<float>(c.Signs, c.Dim); var q = new ReadOnlySpan<float>(c.Q, c.K * c.K);
+        while (true)
+        {
+            int start = Interlocked.Add(ref c.Next, 4) - 4;
+            if (start >= c.N) return;
+            for (int t = start; t < Math.Min(c.N, start + 4); t++) Neutrino2Kernels.ApplyR51(c.X + (long)t * c.Dim, c.Dim, signs, q, c.K);
+        }
     }
 }
 
@@ -76,7 +106,7 @@ internal sealed class R51Space(float[] signs, float[] q)
 /// into a per-thread row tile and dotted with every input row; the optional EoRA term <c>A(Bx)</c> uses the unrotated input.
 /// CPU reference: correctness first, scalar decode.
 /// </summary>
-internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
+internal sealed unsafe partial class Neutrino2NfLinear : IExternalLinear
 {
     private readonly nint _pay, _sc, _eA, _eB;
     private readonly int _payLen, _scLen, _bits, _group, _rank;
@@ -103,14 +133,17 @@ internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
         }
     }
 
-    public void Gemm(float* x, float* y, int n)
+    /// <summary>The phase-1 scalar reference (#2498): <c>Parallel.For</c> over scalar row decodes. Kept as the oracle of the vectorised <see cref="Gemm"/>.</summary>
+    internal void GemmReference(float* x, float* y, int n)
     {
         int k = In, m = Out, rank = _rank;
         float[] xr = ArrayPool<float>.Shared.Rent(n * k);
         float[]? bx = rank > 0 ? ArrayPool<float>.Shared.Rent(n * rank) : null;
         try
         {
+            long pt = Neutrino2Prof.T();
             _rot.Rotate(x, xr, n);
+            pt = Neutrino2Prof.E(Neutrino2Prof.NfRotate, pt, n);
             if (bx is not null)
             {
                 var bh = new ReadOnlySpan<Half>((void*)_eB, rank * k);
@@ -122,6 +155,7 @@ internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
                         else for (int i = 0; i < k; i++) s += (float)brow[i] * x[t * k + i];
                         bx[t * rank + r] = s;
                     }
+                pt = Neutrino2Prof.E(Neutrino2Prof.NfEora, pt, n);
             }
             nint yp = (nint)y;
             Parallel.For(0, (m + 31) / 32, () => new float[k], (chunk, _, row) =>
@@ -142,6 +176,7 @@ internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
                 }
                 return row;
             }, _ => { });
+            Neutrino2Prof.E(Neutrino2Prof.NfGemm, pt, n);
         }
         finally
         {
@@ -184,7 +219,7 @@ internal sealed unsafe class Neutrino2NfLinear : IExternalLinear
 /// each 576-weight block is decoded into a per-thread tile with its row's <c>alpha</c> and the measured state-to-code table, then dotted with every
 /// input row.
 /// </summary>
-internal sealed unsafe class Neutrino2Experts
+internal sealed unsafe partial class Neutrino2Experts
 {
     private readonly Neutrino2Weights _srv;
     private readonly int _layer, _hidden, _ff;
@@ -204,7 +239,8 @@ internal sealed unsafe class Neutrino2Experts
         _srv = srv; _layer = layer; _hidden = hidden; _ff = ff;
         _gu = R51Space.FromMac(mac, $"L{layer:00}", "gu");
         _dn = R51Space.FromMac(mac, $"L{layer:00}", "dn");
-        _lut = MemoryMarshal.Cast<byte, sbyte>(srv.Bytes(srv["lut/exp_lut_i8"])).ToArray();
+        _lut = Neutrino2Cpu.PinnedLut(MemoryMarshal.Cast<byte, sbyte>(srv.Bytes(srv["lut/exp_lut_i8"])));
+        _lutSimdSafe = Neutrino2Kernels.TrellisLutIsSimdSafe(_lut);
         _cbNorm = Neutrino2Codecs.TrellisCodebookNorm(_lut);
         _slotGu = Slots(srv, layer, "gu", 2 * ff, hidden);
         _slotDn = Slots(srv, layer, "dn", hidden, ff);
@@ -224,10 +260,10 @@ internal sealed unsafe class Neutrino2Experts
     }
 
     /// <summary>Gate/up of expert <paramref name="e"/>: <c>y[n, 2·ff]</c> from <c>x[n, H]</c>.</summary>
-    public void GateUp(int e, float* x, float* y, int n) => Run(_slotGu[e], 2 * _ff, _hidden, _gu, x, y, n);
+    public void GateUp(int e, float* x, float* y, int n) => Run(_slotGu[e], 2 * _ff, _hidden, _gu, x, y, n, Neutrino2Prof.ExpGateUp);
 
     /// <summary>Down of expert <paramref name="e"/>: <c>y[n, H]</c> from <c>a[n, ff]</c>.</summary>
-    public void Down(int e, float* a, float* y, int n) => Run(_slotDn[e], _hidden, _ff, _dn, a, y, n);
+    public void Down(int e, float* a, float* y, int n) => Run(_slotDn[e], _hidden, _ff, _dn, a, y, n, Neutrino2Prof.ExpDown);
 
     /// <summary>Row <paramref name="row"/> (0..2·ff, gate rows first) of expert <paramref name="e"/>'s gate/up bank in the unrotated input basis, with the decoder's global scale applied (#2516).</summary>
     public void GateUpRow(int e, int row, Span<float> dst) => DecodeRow(_slotGu[e], row, _hidden, _gu, dst);
@@ -246,14 +282,17 @@ internal sealed unsafe class Neutrino2Experts
         Neutrino2Codecs.ApplyR51Inverse(dst.Slice(0, cols), rot.Signs, rot.Q, rot.K);
     }
 
-    private void Run(in Slot slot, int rows, int cols, R51Space rot, float* x, float* y, int n)
+    /// <summary>The phase-1 scalar reference (#2498); the oracle of the vectorised <see cref="Run"/>.</summary>
+    private void RunReference(in Slot slot, int rows, int cols, R51Space rot, float* x, float* y, int n)
     {
         nint pay = slot.Pay, alpha = slot.Alpha;
         int payLen = slot.PayLen, rate = slot.Rate, bpr = slot.BlocksPerRow, bb = Neutrino2Codecs.TrellisBlockBytes(rate);
         float[] xr = ArrayPool<float>.Shared.Rent(n * cols);
         try
         {
+            long pt = Neutrino2Prof.T();
             rot.Rotate(x, xr, n);
+            pt = Neutrino2Prof.E(Neutrino2Prof.ExpRotate, pt, n);
             nint yp = (nint)y; float gscale = _cbNorm * Scale;
             sbyte[] lut = _lut;
             if (gscale == 0f) { new Span<float>(y, n * rows).Clear(); return; }   // matched "experts off" ablation arm (#2498)
@@ -272,6 +311,7 @@ internal sealed unsafe class Neutrino2Experts
                 }
                 return w;
             }, _ => { });
+            Neutrino2Prof.E(rows == _hidden && cols == _ff ? Neutrino2Prof.ExpDown : Neutrino2Prof.ExpGateUp, pt, n);
         }
         finally { ArrayPool<float>.Shared.Return(xr); }
     }
@@ -282,7 +322,7 @@ internal sealed unsafe class Neutrino2Experts
 /// row-major <c>[Out, In]</c> code array followed by the f16 group scales. This is what the runtime runs; the Mac container keeps the
 /// unquantised f16/f32 originals (#2498).
 /// </summary>
-internal sealed unsafe class Neutrino2Q8Linear : IExternalLinear
+internal sealed unsafe partial class Neutrino2Q8Linear : IExternalLinear
 {
     private readonly nint _q, _sc;
     private readonly int _group;
@@ -310,10 +350,12 @@ internal sealed unsafe class Neutrino2Q8Linear : IExternalLinear
         for (int i = 0; i < k; i++) dst[i] = (q[o * k + i] - 128) * (float)sc[(o * k + i) / g];
     }
 
-    public void Gemm(float* x, float* y, int n)
+    /// <summary>The phase-1 scalar reference (#2498); the oracle of the vectorised <see cref="Gemm"/>.</summary>
+    internal void GemmReference(float* x, float* y, int n)
     {
         int k = In, m = Out, g = _group;
         nint xp = (nint)x, yp = (nint)y;
+        long pt = Neutrino2Prof.T();
         Parallel.For(0, (m + 15) / 16, () => new float[k], (chunk, _, row) =>
         {
             var q = new ReadOnlySpan<byte>((void*)_q, m * k);
@@ -326,6 +368,7 @@ internal sealed unsafe class Neutrino2Q8Linear : IExternalLinear
             }
             return row;
         }, _ => { });
+        Neutrino2Prof.E(Neutrino2Prof.Q8Gemm, pt, n);
     }
 }
 
@@ -335,7 +378,7 @@ internal sealed unsafe class Neutrino2Q8Linear : IExternalLinear
 /// the inverse r51 (<c>e = Tᵀe'</c>). LM head: tiers by sorted position (<c>inv_perm[token]</c>), t1 nf4 / t2 nf3 / t3 trellis rate 8
 /// from the server <c>head/vocab_v51</c> blob (row-major), and 58 f16 rows (Mac <c>head.t0_w</c>) dotted with the unrotated hidden.
 /// </summary>
-internal sealed unsafe class Neutrino2Vocab : IExternalLinear
+internal sealed unsafe partial class Neutrino2Vocab : IExternalLinear
 {
     private const int G = 128;
     private readonly int _c, _nv;
@@ -362,7 +405,8 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
         _c = desc.GetProperty("C").GetInt32(); _nv = desc.GetProperty("NV").GetInt32(); _vb = desc.GetProperty("vb_start").GetInt32();
         _nH1 = desc.GetProperty("n_q4").GetInt32(); _nH2 = desc.GetProperty("n_q3").GetInt32(); _nH3 = desc.GetProperty("n_tail").GetInt32();
         if (desc.GetProperty("tail_r").GetInt32() != 8) throw new InvalidDataException("head tail rate != 8");
-        _lut = MemoryMarshal.Cast<byte, sbyte>(mac.Bytes(mac["vocab_lut_i8"])).ToArray();
+        _lut = Neutrino2Cpu.PinnedLut(MemoryMarshal.Cast<byte, sbyte>(mac.Bytes(mac["vocab_lut_i8"])));
+        _lutSimdSafe = Neutrino2Kernels.TrellisLutIsSimdSafe(_lut);
         _tailScale = Neutrino2Codecs.TrellisCodebookNorm(_lut);
         _eTier = mac.Bytes(mac["embed.tier_of_tok"]).ToArray();
         _eRow = MemoryMarshal.Cast<byte, uint>(mac.Bytes(mac["embed.row_of_tok"])).ToArray();
@@ -459,14 +503,16 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
     /// <inheritdoc/>
     public void Row(int o, Span<float> dst) => HeadRow(o, dst);
 
-    /// <summary>LM head: <c>logits[t, token]</c> for every token.</summary>
-    public void Gemm(float* x, float* y, int n)
+    /// <summary>The phase-1 scalar reference of the LM head (#2498); the oracle of the vectorised <see cref="Gemm"/>.</summary>
+    internal void GemmReference(float* x, float* y, int n)
     {
         int c = _c, nv = _nv;
         float[] xr = ArrayPool<float>.Shared.Rent(n * c);
         try
         {
+            long pt = Neutrino2Prof.T();
             _hRot.Rotate(x, xr, n);
+            pt = Neutrino2Prof.E(Neutrino2Prof.HeadRotate, pt, n);
             nint yp = (nint)y, xp = (nint)x;   // t0 rows dot the unrotated input in place
             Parallel.For(0, (nv + 255) / 256, () => new float[c], (chunk, _, w) =>
             {
@@ -501,6 +547,7 @@ internal sealed unsafe class Neutrino2Vocab : IExternalLinear
                 }
                 return w;
             }, _ => { });
+            Neutrino2Prof.E(Neutrino2Prof.HeadGemm, pt, n);
         }
         finally { ArrayPool<float>.Shared.Return(xr); }
     }

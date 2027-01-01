@@ -100,7 +100,9 @@ public sealed class NemoChonkVulkanKernelTests
 
     /// <summary>
     /// Indexer selection (nemochonk_indexer_select): 16 visible keys, top 4, one key above the threshold and four keys exactly AT it (positions 1, 6, 10, 12).
-    /// The rule (CPU NemoChonkOps.IndexerSelect, llama.cpp top_k) takes ties in ascending position: {1, 3, 6, 10}. The tie mutant (descending) takes {3, 6, 10, 12}.
+    /// The rule (CPU NemoChonkOps.IndexerSelect) takes ties in ascending position: {1, 3, 6, 10}. The tie mutant (descending) takes {3, 6, 10, 12}.
+    /// This is dotLLM's documented choice, not llama.cpp parity: llama.cpp's top_k is a std::partial_sort (unstable), so it has no order among equal scores.
+    /// The CPU side of the same fixture is NemoChonkIndexerTieOrderTests.
     /// </summary>
     [SkippableFact]
     public void IndexerSelect_TiesTakeAscendingPositions_AndTheTieMutantFails()

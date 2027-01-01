@@ -85,7 +85,7 @@ __device__ __forceinline__ float block_reduce_max_128(float v, float* shared)
 
 // Block-wide (128 threads) top-k over s_vals[0..n) in shared memory: k rounds of a parallel arg-max. Equal to the old
 // single-thread scan exactly: the larger value wins and, on ties, the lower index (the scan's strict `>`); NaN and -inf
-// are never chosen (best_idx stays -1 when nothing beats -inf). Chosen entries are overwritten with -inf in s_vals.
+// never win a round; when nothing beats -inf the lowest unclaimed index is taken with its own non-finite score (#2543). Chosen entries are overwritten with -inf in s_vals.
 // Was a serial scan on thread 0 with a "claimed" inner loop: ~210 us per token for 256 experts / top-6 on an RTX 3060,
 // about 10 ms per decoded token on Flint (#1202 profile); this is a few microseconds.
 __device__ __forceinline__ void block_topk_128(float* s_vals, const int n, const int k, int* sel_idx, float* sel_val)
@@ -117,6 +117,17 @@ __device__ __forceinline__ void block_topk_128(float* s_vals, const int n, const
                 float ov = s_wv[w];
                 int oi = s_wi[w];
                 if (oi >= 0 && (ov > bv || (ov == bv && (bi < 0 || oi < bi)))) { bv = ov; bi = oi; }
+            }
+            if (bi < 0)
+            {
+                // Total selection (#2543): nothing beat -inf (every unclaimed score is NaN or -inf). Take the lowest unclaimed expert and hand back its own score, so the index
+                // is in range and distinct and the non-finite score still reaches the weights (the CPU SelectTopK rule). Never taken for finite scores.
+                for (int q = 0; q < n; q++)
+                {
+                    bool used = false;
+                    for (int c = 0; c < slot; c++) if (sel_idx[c] == q) used = true;
+                    if (!used) { bi = q; bv = s_vals[q]; break; }
+                }
             }
             sel_idx[slot] = bi;
             sel_val[slot] = bv;

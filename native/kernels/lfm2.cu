@@ -26,14 +26,16 @@ extern "C" __global__ void lfm2_sigmoid_topk_f32(const float* logits, const floa
     if (t >= tokens) return;
     float total = 0.f;
     for (int s = 0; s < topk; ++s) {
-        int best = -1; float bestScore = -__int_as_float(0x7f800000); float bestWeight = 0.f;
+        int best = -1; float bestScore = -__int_as_float(0x7f800000); float bestWeight = 0.f; bool bestValid = false;
         for (int e = 0; e < experts; ++e) {
             bool used = false;
             for (int j = 0; j < s; ++j) if (indices[t * topk + j] == e) used = true;
             if (used) continue;
             float v = 1.f / (1.f + expf(-logits[t * experts + e]));
             float score = v + (bias ? bias[e] : 0.f);
-            if (best < 0 || score > bestScore) { best = e; bestScore = score; bestWeight = v; }
+            // Total selection (#2543): a score above -inf beats any earlier NaN / -inf candidate, and the first unclaimed expert is the fallback, so the pick is always in range and distinct.
+            const bool valid = score > -__int_as_float(0x7f800000);
+            if (best < 0 || (valid && (!bestValid || score > bestScore))) { best = e; bestScore = score; bestWeight = v; bestValid = valid; }
         }
         indices[t * topk + s] = best;
         weights[t * topk + s] = bestWeight;

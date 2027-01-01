@@ -331,6 +331,10 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             throw new NotSupportedException("The nemochonk Vulkan kernels need subgroup arithmetic and clustered subgroup operations; this device does not report them.");
         if (!device.NumericFeatures.StorageBuffer16BitAccess)
             throw new NotSupportedException("The nemochonk Vulkan kernels store F16 / BF16 activations and F16 caches through 16-bit storage buffer access; this device does not report storageBuffer16BitAccess.");
+        var tensors = gguf.TensorsByName;
+        // Shared consumed-tensor contract (#2476): names, shapes and kinds are checked against the configuration BEFORE any upload, and before the kernel-limit refusals below so a malformed file is reported as malformed (InvalidDataException) whatever its dimensions. The kernels are dispatched
+        // with configuration dimensions, so a mis-shaped tensor would otherwise read or write past buffer ends on the device.
+        DotLLM.Models.Architectures.NemoChonkTensorContract.Enforce(tensors.Values, config);
         int H = config.HiddenSize, hd = config.HeadDim, nh = config.NumAttentionHeads;
         // Kernel limits, refused up front with the actual numbers.
         var limits = new List<string>();
@@ -348,7 +352,6 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         if (limits.Count > 0)
             throw new NotSupportedException("nemochonk Vulkan kernels do not cover this model: " + string.Join("; ", limits) + ".");
 
-        var tensors = gguf.TensorsByName;
         Nvfp4Support.RejectUnappliedScales(tensors, consumedScales: null, "The nemochonk Vulkan loader");
         if (UnsupportedWeightSummary(tensors.Select(kv => (kv.Key, kv.Value.QuantizationType)), n.TotalLayers, opt.AllowF32Weights) is { } unsupported)
             throw new NotSupportedException(unsupported);

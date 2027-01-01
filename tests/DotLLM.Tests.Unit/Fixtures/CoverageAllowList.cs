@@ -20,6 +20,7 @@ internal static class CoverageAllowList
         ["tests/DotLLM.Tests.Unit/Server/OllamaApiEndpointTests.cs"] = "redirects model-store env vars to a temp root; fake files only",
         ["tests/DotLLM.Tests.Unit/Server/SchedulerModelBindingTests.cs"] = "redirects model-store env vars to a temp root; fake files only",
         ["tests/DotLLM.Tests.Unit/Server/Tuning/TuningKeyTests.cs"] = "builds a fake hub layout in a temp dir; env-name literals only",
+        ["tests/DotLLM.Tests.Unit/Models/NemoChonk/NemoChonkTensorContractTests.cs"] = "reads only the GGUF header and tensor descriptors of the real grokked-it file (header-only open, no weight pages touched); other cases use tiny generated files",
         ["tests/DotLLM.Tests.Unit/Tokenizers/NemotronHAddBosTests.cs"] = "opens a vocab-only GGUF from the nemotron-h-vocab oracle dir (tokenizer metadata, no weights)",
         ["tests/DotLLM.Tests.Unit/Cpu/Kernels/Mxfp4CausalConsistencyDiagnosticTests.cs"] = "quant-ladder Llama-3.2-1B-pure-MXFP4 fixture, about 0.7 GB",
         ["tests/DotLLM.Tests.Unit/Models/Architectures/CloverBlockDiffusionOracleTests.cs"] = "opens clover-preview-tiny.gguf from the generated oracle dir (tiny model)",

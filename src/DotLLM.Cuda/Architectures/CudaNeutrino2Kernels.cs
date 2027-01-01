@@ -68,7 +68,7 @@ internal sealed unsafe class CudaNeutrino2Kernels : IDisposable
     }
 
     private static void Launch(nint fn, uint gx, uint gy, uint bx, nint stream, void** args)
-        => CudaDriverApi.cuLaunchKernel(fn, gx, gy, 1, bx, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    { CudaInkling2Kernels.LaunchCount++; CudaDriverApi.cuLaunchKernel(fn, gx, gy, 1, bx, 1, 1, 0, stream, (nint)args, 0).ThrowOnError(); }
 
     private int TrellisMut => (int)Mutant & 15;
     private int NfMut => (Mutant.HasFlag(N2KernelMutant.NfLevelsSwapped) ? 1 : 0) | (Mutant.HasFlag(N2KernelMutant.EoraDropped) ? 2 : 0);
