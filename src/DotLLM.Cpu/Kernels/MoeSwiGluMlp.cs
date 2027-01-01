@@ -1836,8 +1836,32 @@ public static unsafe partial class MoeSwiGluMlp
                     bestIdx = i;
                 }
             }
+            if (bestIdx < 0)
+            {
+                // Nothing beat -inf: every unclaimed score is NaN or -inf (#2543). Selection stays total: take the lowest
+                // unclaimed index and hand back its own (non-finite) score, so the result is in range and the NaN still
+                // reaches the logits, where the non-finite refusal fires. Unreachable for finite scores.
+                bestIdx = LowestUnclaimed(topkIdx.Slice(0, slot), n);
+                if (bestIdx >= 0) bestVal = probs[bestIdx];
+            }
             topkIdx[slot] = bestIdx;
             topkProb[slot] = bestVal;
         }
+    }
+
+    /// <summary>
+    /// The lowest index in <c>[0, n)</c> that is not in <paramref name="claimed"/>, or -1 when all are claimed. The total
+    /// fallback of every top-k router selection when no remaining score compares greater than -inf (all NaN or -inf, #2543).
+    /// </summary>
+    public static int LowestUnclaimed(ReadOnlySpan<int> claimed, int n)
+    {
+        for (int i = 0; i < n; i++)
+        {
+            bool used = false;
+            for (int p = 0; p < claimed.Length; p++)
+                if (claimed[p] == i) { used = true; break; }
+            if (!used) return i;
+        }
+        return -1;
     }
 }

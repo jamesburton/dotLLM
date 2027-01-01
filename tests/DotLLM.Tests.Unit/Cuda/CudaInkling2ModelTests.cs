@@ -358,6 +358,43 @@ public sealed unsafe class CudaInkling2ModelTests
         Assert.Contains("non-finite", ex.Message);
     }
 
+    /// <summary>
+    /// A forward that fails after it advanced the conv windows must not leak into the next sequence (#2543). The first forward after load is refused at
+    /// the finite check (<c>_length</c> still 0); a restart at position 0 must give the logits of a fresh model, and a continuation must be refused.
+    /// <see cref="CudaInkling2Mutant.NoDirtyReset"/> is the old host: its restart convolves over the failed prompt's last inputs.
+    /// NOT YET RUN: needs a CUDA device (RTX 3060).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FailedFirstForward_DoesNotPoisonTheNextSequence(bool mutant)
+    {
+        float[] fresh;
+        using (var clean = Inkling2CudaRig.Build(chunk: 4)) fresh = Forward0(clean.Cuda, Prompt);
+
+        using var rig = Inkling2CudaRig.Build(chunk: 4);
+        if (mutant) rig.Cuda.Mutant = CudaInkling2Mutant.NoDirtyReset;
+        rig.Cuda.BeforeFiniteCheck = span => span[0] = float.NaN;
+        Assert.Throws<InvalidOperationException>(() => Forward0(rig.Cuda, Long));   // no ResetSequenceState anywhere: the host must recover by itself
+        rig.Cuda.BeforeFiniteCheck = null;
+        Assert.Equal(0, rig.Cuda.Length);
+        if (!mutant)
+        {
+            // A continuation over the half-advanced state is refused (position Length == 0 is a restart, so ask for a later one via a non-zero start).
+            var ex = Assert.Throws<InvalidOperationException>(() => { using var r = ((IModel)rig.Cuda).Forward([Prompt[0]], [1], -1, null, null, null, false); });
+            Assert.Contains("previous forward failed", ex.Message);
+        }
+        float[] retry = Forward0(rig.Cuda, Prompt);
+        if (mutant) Assert.NotEqual(fresh, retry);
+        else Assert.Equal(fresh, retry);   // bit-identical: same kernels over a zero state
+    }
+
+    private static float[] Forward0(CudaInkling2TransformerModel m, int[] tokens)
+    {
+        using var r = ((IModel)m).Forward(tokens, Enumerable.Range(0, tokens.Length).ToArray(), -1, null, null, null, false);
+        return new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray();
+    }
+
     [SkippableFact]
     public void ModelGeometry_MatchesTheCpuAndVulkanContract()
     {
