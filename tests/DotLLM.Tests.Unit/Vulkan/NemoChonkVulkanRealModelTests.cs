@@ -247,6 +247,97 @@ public sealed class NemoChonkVulkanRealModelTests
         finally { l.Model.RouteBeforeMixer = true; }
     }
 
+    /// <summary>The #2517 depth levers as one arm: 'N' = split indexer + four-wave attention (the defaults), 'O' = the one-workgroup indexer and the one-wave attention kernel, 'I' = split indexer only, 'M' = four-wave attention only.</summary>
+    private static void DepthArm(VulkanNemoChonkTransformerModel m, char a)
+    {
+        m.SplitIndexer = a is 'N' or 'I';
+        m.MqaMultiWave = a is 'N' or 'M';
+    }
+
+    /// <summary>
+    /// The depth kernels on the real model (#2517): 24 greedy decode steps at depth 4,096 (sparse attention: the indexer picks 2,048 of 4,100+ keys in all 8 attention layers)
+    /// with the split indexer and the four-wave attention kernel give the same ids and the same bits in every logit (FNV-1a over all rows) as the one-workgroup indexer and the one-wave
+    /// attention kernel, each lever alone as well, and both new kernels were actually taken. Proof the run can see the indexer at all, on the same data: the halved-top-k mutant must give
+    /// another hash through BOTH indexers. Skips when the context is too short for the depth.
+    /// </summary>
+    [SkippableFact]
+    public void DepthKernels_GreedyIdsAndLogitBits_AreIdenticalToTheOneWorkgroupKernels()
+    {
+        using var l = Load();
+        var m = l.Model;
+        const int Depth = 4096, Steps = 24;
+        Skip.IfNot(m.Config.MaxSequenceLength >= Depth + Steps + 1, "context too short");
+        bool split0 = m.SplitIndexer, waves0 = m.MqaMultiWave;
+        try
+        {
+            DepthArm(m, 'O');
+            var old = DecodeRun(m, Depth, Steps);
+            DepthArm(m, 'N');
+            long d0 = m.SplitIndexerDispatches, a0 = m.MqaMultiWaveDispatches;
+            var neu = DecodeRun(m, Depth, Steps);
+            long taken = m.SplitIndexerDispatches - d0, mhTaken = m.MqaMultiWaveDispatches - a0;
+            DepthArm(m, 'I');
+            var idx = DecodeRun(m, Depth, Steps);
+            DepthArm(m, 'M');
+            var mqa = DecodeRun(m, Depth, Steps);
+            m.Mutant = NemoChonkVkMutant.IndexerTopKHalved;
+            DepthArm(m, 'N');
+            var halfNew = DecodeRun(m, Depth, Steps);
+            DepthArm(m, 'O');
+            var halfOld = DecodeRun(m, Depth, Steps);
+            m.Mutant = NemoChonkVkMutant.None;
+            _output.WriteLine($"one-workgroup indexer + one-wave attention {old.Hash:X16}; split + four-wave {neu.Hash:X16} ({taken} split selections, key scratch {m.SplitIndexerKeyBytes} B); split only {idx.Hash:X16}; four-wave only {mqa.Hash:X16}; " +
+                              $"halved top-k mutant: split {halfNew.Hash:X16}, one-workgroup {halfOld.Hash:X16}; ids {string.Join(",", neu.Ids)}");
+            Assert.Equal(8L * Steps, mhTaken);
+            Assert.Equal(8L * Steps, taken);   // 8 attention layers per decode forward (the prompt is one prefill chunk above the split's row limit)
+            Assert.Equal(old.Ids, neu.Ids);
+            Assert.Equal(old.Hash, neu.Hash);
+            Assert.Equal(old.Hash, idx.Hash);
+            Assert.Equal(old.Hash, mqa.Hash);
+            Assert.NotEqual(old.Hash, halfNew.Hash);
+            Assert.Equal(halfOld.Hash, halfNew.Hash);   // the mutant acts identically through both indexers
+        }
+        finally { m.Mutant = NemoChonkVkMutant.None; m.SplitIndexer = split0; m.MqaMultiWave = waves0; }
+    }
+
+    /// <summary>
+    /// Same-session decode A/B of the #2517 depth levers on ONE loaded model (report only, <c>DOTLLM_NEMOCHONK_DEPTH_AB=1</c>; hold the GPU lock): 'O' the one-workgroup
+    /// indexer + the one-wave attention kernel, 'N' split indexer + four-wave attention, 'I' / 'M' each lever alone. Arms alternate O N I M M I N O per round with
+    /// <c>DOTLLM_NEMOCHONK_DEPTH_AB_IDLE_S</c> (default 30) seconds idle before every round; <c>DOTLLM_NEMOCHONK_DEPTH_AB_DEPTHS</c> (default "4096") lists the depths.
+    /// Logit hashes are compared across arms at every depth.
+    /// </summary>
+    [SkippableFact]
+    public void Bench_DepthLevers()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_DEPTH_AB") == "1", "set DOTLLM_NEMOCHONK_DEPTH_AB=1 (report-only bench)");
+        using var l = Load();
+        var m = l.Model;
+        int[] depths = (Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_DEPTH_AB_DEPTHS") ?? "4096").Split(',').Select(int.Parse).ToArray();
+        int rounds = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_DEPTH_AB_ROUNDS"), out int rr) ? rr : 3;
+        int idle = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_DEPTH_AB_IDLE_S"), out int ii) ? ii : 30;
+        int steps = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_DEPTH_AB_STEPS"), out int ss) ? ss : 128;
+        string order = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_DEPTH_AB_ARMS") ?? "ONIMMINO";
+        bool split0 = m.SplitIndexer, waves0 = m.MqaMultiWave;
+        try
+        {
+            foreach (int depth in depths)
+            {
+                foreach (char a in order.Distinct()) { DepthArm(m, a); DecodeRun(m, depth, 16); }   // warm-up of every arm
+                var runs = order.Distinct().ToDictionary(a => a, _ => new List<(int[] Ids, ulong Hash, double TokS)>());
+                for (int r = 0; r < rounds; r++)
+                {
+                    Thread.Sleep(idle * 1000);
+                    foreach (char a in order) { DepthArm(m, a); runs[a].Add(DecodeRun(m, depth, steps)); }
+                    _output.WriteLine($"depth {depth} round {r}: " + string.Join("  ", runs.Keys.Select(a => $"{a} {string.Join(" / ", runs[a].TakeLast(order.Count(c => c == a)).Select(x => x.TokS.ToString("F2")))}")));
+                }
+                foreach (char a in runs.Keys)
+                    _output.WriteLine($"depth {depth} arm {a}: tg{steps} {runs[a].Min(x => x.TokS):F2}-{runs[a].Max(x => x.TokS):F2} tok/s (median {runs[a].Select(x => x.TokS).OrderBy(x => x).ElementAt(runs[a].Count / 2):F2}); hash {runs[a][0].Hash:X16}");
+                _output.WriteLine($"depth {depth}: every run of every arm has the same logit hash: {runs.Values.SelectMany(x => x).All(x => x.Hash == runs[order[0]][0].Hash)}");
+            }
+        }
+        finally { m.SplitIndexer = split0; m.MqaMultiWave = waves0; }
+    }
+
     private static void SplitArm(VulkanNemoChonkTransformerModel m, char a, int rows = 8)
     {
         m.RouteBeforeMixer = true;
