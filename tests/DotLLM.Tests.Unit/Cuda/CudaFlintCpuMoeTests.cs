@@ -442,4 +442,63 @@ public sealed class CudaFlintCpuMoeTests : IDisposable
         new ReadOnlySpan<float>((void*)t.DataPointer, f.Length).CopyTo(f);
         return f;
     }
+
+    // ── #2292 / #2370 mutants 4 and 5 on the host that actually prefetches ──
+    // Only the generic CudaTransformerModel passes nextHostLayer (CudaMoeFfn: the next CPU layer's first waves are copied ahead), so the hybrid (qwen3moe-hybrid / Qwen4Exp)
+    // host never reuses a prefetched wave: the mutants are structurally unreachable on the Qwen4Exp fixture and on the real Qwen4-35B (measured, 0 reuse). This synthetic Flint model
+    // has four adjacent CPU layers, so it does.
+
+    private static bool[] EveryThirdMask(int experts) => Enumerable.Range(0, experts).Select(e => e % 3 == 1).ToArray();
+
+    private (List<float[]> Rows, long Reuse, long Mismatch) MaskedRun(bool mutant4, bool mutant5)
+    {
+        using var gguf = GgufFile.Open(_path);
+        ModelConfig cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        long r0 = CudaMoeExpertStream.PrefetchReuseCalls, m0 = CudaMoeExpertStream.WaveEndMismatches;
+        bool streamWas = CudaTransformerModel.StreamCpuExperts;
+        try
+        {
+            CudaTransformerModel.StreamCpuExperts = true;
+            CudaMoeExpertStream.TestWaveExperts = 2;
+            CudaMoeExpertStream.TestMask = EveryThirdMask;
+            CudaMoeExpertStream.TestPrefetchedIdsMutant = mutant4;
+            CudaMoeExpertStream.TestWaveEndMutant = mutant5;
+            var rows = RunCuda(gguf, cfg, new MoeOffloadOptions { CpuMoeLayers = MoeOffloadOptions.AllLayers, CpuThreads = 1 }, 4, "stream-split");
+            return (rows, CudaMoeExpertStream.PrefetchReuseCalls - r0, CudaMoeExpertStream.WaveEndMismatches - m0);
+        }
+        finally
+        {
+            CudaTransformerModel.StreamCpuExperts = streamWas;
+            CudaMoeExpertStream.TestWaveExperts = null; CudaMoeExpertStream.TestMask = null;
+            CudaMoeExpertStream.TestPrefetchedIdsMutant = false; CudaMoeExpertStream.TestWaveEndMutant = false;
+        }
+    }
+
+    [SkippableFact]
+    public void MaskedSplit_PrefetchReuse_Mutant4_PrefetchedIdsDropped_ReducesReuse()
+    {
+        Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU available.");
+        var clean = MaskedRun(false, false);
+        _out.WriteLine($"FLINT-MASK clean: prefetched waves reused {clean.Reuse}, End mismatches {clean.Mismatch}");
+        Assert.True(clean.Reuse > 0, "the Flint masked run must reuse prefetched waves (it is the fixture that reaches the prefetch path)");
+        var m = MaskedRun(true, false);
+        _out.WriteLine($"FLINT-MASK mutant 4: reuse {m.Reuse} (clean {clean.Reuse})");
+        Assert.True(m.Reuse < clean.Reuse, $"dropping prefetched ids did not reduce reuse ({m.Reuse} vs {clean.Reuse})");
+    }
+
+    [SkippableFact]
+    public void MaskedSplit_PrefetchReuse_Mutant5_WaveEndCheckRemoved_ChangesLogits()
+    {
+        Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU available.");
+        var clean = MaskedRun(false, false);
+        var repeat = MaskedRun(false, false);
+        float control = 0; for (int r = 0; r < clean.Rows.Count; r++) control = MathF.Max(control, MaxAbs(clean.Rows[r], repeat.Rows[r]));
+        _out.WriteLine($"FLINT-MASK clean: reuse {clean.Reuse}, End mismatches {clean.Mismatch}; repeat control max |diff| {control:E3}");
+        Assert.True(clean.Reuse > 0, "the Flint masked run must reuse prefetched waves");
+        Skip.If(clean.Mismatch == 0, "no prefetched wave started right and ended elsewhere in this fixture: the End check is unobservable here (surviving mutant)");
+        var m = MaskedRun(false, true);
+        float diff = 0; for (int r = 0; r < clean.Rows.Count; r++) diff = MathF.Max(diff, MaxAbs(clean.Rows[r], m.Rows[r]));
+        _out.WriteLine($"FLINT-MASK mutant 5: max |diff| vs clean {diff:E3} (control {control:E3}), End mismatches {m.Mismatch}");
+        Assert.True(diff > MathF.Max(1e-3f, 10 * control), $"removing the End check left the logits within the repeat noise ({diff:E3} vs control {control:E3})");
+    }
 }

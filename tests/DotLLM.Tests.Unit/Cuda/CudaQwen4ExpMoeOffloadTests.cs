@@ -276,7 +276,7 @@ public sealed class CudaQwen4ExpMoeOffloadTests(ITestOutputHelper output)
             Skip.If(clean.Streamed == 0, "no expert was streamed (set DOTLLM_CUDA_MOE_STREAM_PAGEABLE=1 on ZLUDA)");
             cleanReuse = CudaMoeExpertStream.PrefetchReuseCalls - reuse0; cleanMismatch = CudaMoeExpertStream.WaveEndMismatches - mismatch0;
             output.WriteLine($"MASK clean run: {cleanReuse} prefetched waves reused, {cleanMismatch} End mismatches");
-            Skip.If(cleanReuse == 0, "the clean masked run reused no prefetched wave on this device, so removing the prefetched-ids rule or the End check changes nothing observable here (a stated skip, not a kill)");
+            Skip.If(cleanReuse == 0, "the Qwen4Exp host never passes nextHostLayer, so it never prefetches and never reuses a wave (#2531: measured 0 on the real Qwen4-35B too); mutants 4 and 5 are killed on the generic host in CudaFlintCpuMoeTests.MaskedSplit_PrefetchReuse_*");
             reuse0 = CudaMoeExpertStream.PrefetchReuseCalls;
         }
         CudaMoeHostExperts.TestMaskMutant = mutant == 1;
