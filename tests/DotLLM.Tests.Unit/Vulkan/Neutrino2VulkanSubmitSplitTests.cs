@@ -45,8 +45,8 @@ public sealed class Neutrino2VulkanSubmitSplitTests
 
     /// <summary>
     /// 40 rows, all-row logits, one chunk: one submission against a submission every 4 visits, every visit, and the LM head in 16-row groups.
-    /// Short enough (about 1 s unsplit on the RTX 3060 at the 22-token rate is NOT guaranteed: run the unsplit arm on an integrated GPU, or on a
-    /// discrete one only if a 40-row chunk is known to pass there).
+    /// The reference arm is the unsplit host, so run this on an integrated GPU (Strix); on the RTX 3060 an unsplit 40-row chunk is
+    /// estimated at 1.0-1.9 s, inside the range where that card loses the device.
     /// </summary>
     [SkippableFact]
     public void SplitSubmissions_AreBitIdenticalToOneSubmission()

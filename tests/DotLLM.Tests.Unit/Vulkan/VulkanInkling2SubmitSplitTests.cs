@@ -106,20 +106,20 @@ public sealed class VulkanInkling2SubmitSplitTests
     }
 
     [Theory]
-    [InlineData(null, true, Inkling2SubmitSplitMode.Budget, 0)]
-    [InlineData(null, false, Inkling2SubmitSplitMode.Off, 0)]
-    [InlineData("auto", true, Inkling2SubmitSplitMode.Budget, 0)]
-    [InlineData("AUTO", false, Inkling2SubmitSplitMode.Off, 0)]
-    [InlineData("off", true, Inkling2SubmitSplitMode.Off, 0)]
-    [InlineData("0", true, Inkling2SubmitSplitMode.Off, 0)]
-    [InlineData("budget", false, Inkling2SubmitSplitMode.Budget, 0)]
-    [InlineData("on", false, Inkling2SubmitSplitMode.Budget, 0)]
-    [InlineData("4", false, Inkling2SubmitSplitMode.FixedVisits, 4)]
-    [InlineData(" 48 ", true, Inkling2SubmitSplitMode.FixedVisits, 48)]
-    public void Resolve_MapsTheSwitchAndTheDeviceKind(string? value, bool discrete, Inkling2SubmitSplitMode mode, int fixedVisits)
+    [InlineData(null, true, "Budget", 0)]
+    [InlineData(null, false, "Off", 0)]
+    [InlineData("auto", true, "Budget", 0)]
+    [InlineData("AUTO", false, "Off", 0)]
+    [InlineData("off", true, "Off", 0)]
+    [InlineData("0", true, "Off", 0)]
+    [InlineData("budget", false, "Budget", 0)]
+    [InlineData("on", false, "Budget", 0)]
+    [InlineData("4", false, "FixedVisits", 4)]
+    [InlineData(" 48 ", true, "FixedVisits", 48)]
+    public void Resolve_MapsTheSwitchAndTheDeviceKind(string? value, bool discrete, string mode, int fixedVisits)
     {
         var split = VulkanInkling2SubmitSplit.Resolve(value, discrete, null);
-        Assert.Equal(mode, split.Mode);
+        Assert.Equal(Enum.Parse<Inkling2SubmitSplitMode>(mode), split.Mode);
         Assert.Equal(fixedVisits, split.FixedVisits);
         Assert.Equal(VulkanPrefillSubmitBudget.DefaultBudgetSeconds, split.BudgetSeconds);
     }
