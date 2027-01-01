@@ -823,6 +823,66 @@ rows are reloaded per row; an 8-row x 4-token register tile like the Q8_0 work i
 auto-selects 28 spin-decode threads; with `--decode-threads` 16 / 24 / 28 decode was 13.5 / 15.6 / 14.9 tok/s (one round of two reps, pp64 + tg64), so the
 collapse seen in 4.4 did not reproduce in this session; whether the default should be lowered is a policy question left open.
 
+### 4.6 Neutrino-2 on the CPU: scalar reference against the vectorised decoders (#2508)
+
+Source: issue #2508 (phase 3a of #2494), 2026-12-31 / 2027-01-01, Ryzen AI Max+ 395 (Zen 5, 16 cores / 32 threads, 256-bit datapaths),
+branch `issue/2508-neutrino2-cpu-simd`. There is no llama.cpp comparator (it cannot read the container); "before" is the phase-1 scalar
+path, still in the tree as the test oracle and selectable with `DOTLLM_N2_CPU_REFERENCE=1`. The two paths are **bit-identical** (every logit
+of 56 teacher-forced positions on two prompts, `Neutrino2CpuSimdRealFileTests`), so this is a speed comparison only.
+
+**Single-thread row decode, ns per weight** (`Neutrino2KernelBench`, `DOTLLM_N2_KERNEL_BENCH=1`, 400 ms warm-up, best of 7; two sessions, range):
+
+| kernel | scalar reference | portable scalar | AVX2 | AVX-512 | shipped tier vs reference |
+|---|---|---|---|---|---|
+| nf4, Mac tiles, g128 | 8.5-9.1 | 1.57-1.63 | 0.36 | **0.118-0.149** | 61-72x |
+| nf5, Mac tile pairs, g64 | 7.5-7.7 | 1.11 | 0.58-0.59 | **0.146-0.242** | 32-51x |
+| nf4, server rows, g128 | 5.0 | 0.46 | **0.118-0.119** | 0.16 | 42x |
+| nf3, server rows, g128 | 5.5-5.6 | 0.60 | **0.129** | 0.20-0.21 | 43x |
+| q8_g64 | 2.8-3.1 | 0.86 | **0.10-0.115** | same code | 24-30x |
+| trellis, rates 4-8 | 24.2-30 | 7.0-10 | **0.50-0.62** | none | 39-54x |
+| r51 rotation, 2304 (k 9) | 7.4-7.8 | same code | **1.13** | none | 6.6-6.9x |
+| r51 rotation, 3072 (k 3) | 6.5 | same code | **0.84-0.89** | none | 7.3-7.7x |
+
+The AVX-512 tier is used only where it measured faster (the nf Mac layouts, through `vpermi2ps` on the 16- and 32-level tables); the server
+rows are faster on AVX2. The trellis decoder at rate 6 holds 0.58 ns/w on one thread and 0.63-0.65 on 4-12, then 0.80-0.84 at 16-24 and 1.13 at
+28 threads (SMT siblings, with two foreign single-core jobs running).
+
+**Where the time goes** (`DOTLLM_CPU_PROF=1`, share of the time inside Neutrino-2 kernels):
+
+| bucket | scalar reference (10-token prompt + 6 tokens) | vectorised (36-token prompt + 48 tokens, 24 threads) |
+|---|---|---|
+| experts gate/up (trellis) | 56.0 % | 43.6-44 % |
+| experts down (trellis) | 30.0 % | 24.6-25.3 % |
+| attention nf GEMMs | 8.1 % | 15.9-16.6 % |
+| LM head (nf4 / nf3 / trellis / f16 tiers) | 4.1 % | 5.4-5.5 % |
+| q8_g64 side tensors | 1.1 % | 6.4-6.7 % |
+| r51 rotations + EoRA | under 1 % | 3 % |
+| total in Neutrino-2 kernels | 73.9 s of a 75.1 s run | 11.9-13.6 s |
+
+**End to end** (`dotllm run FermionResearch/Neutrino-2 --device cpu --json`, greedy, no warm-up pass, so prefill includes JIT; generated text
+identical in every run of a prompt):
+
+| arm | prompt / tokens | threads | prefill tok/s | decode tok/s |
+|---|---|---|---|---|
+| scalar reference | 10 / 6 | default and 24 | 0.15-0.31 | 0.08-0.12 |
+| vectorised | 10 / 6 | default and 24 | 1.1-3.4 (JIT-bound) | 1.9-3.7 |
+| vectorised | 36 / 48 | 24 | 9.2-10.8 | 3.6-4.0 |
+| vectorised | 36 / 48 | 16 | 8.6-9.9 | 3.6-3.7 |
+| vectorised | 36 / 48 | 12 | 8.4 | 3.1 |
+| vectorised | 36 / 48 | default (all logical processors) | 10.7 | 1.0-3.2 |
+
+Read with care:
+
+- **The box was not quiet.** Clocks were held near 2.8 GHz, two foreign single-core jobs and Docker ran throughout, and other agents' Vulkan
+  runs overlapped some of these (the ResourceLock did not exclude sibling agents until this was noticed). The ranges are the spread of all
+  runs, none discarded; the scalar-reference and vectorised rows of the 10-token prompt were interleaved in one session. A quiet-box
+  re-measure is on the needs-re-measure list.
+- **Default thread count is fragile under foreign load**: with every logical processor in the pool one descheduled worker stalls each
+  dispatch, and decode fell to 1.0-3.2 tok/s where 24 threads held 3.6-4.0. Use `--threads 24 --decode-threads 24` on a shared box.
+- Decode is about 0.25 s a token of which about 0.18 s is trellis expert decode: 8 routed experts x 48 layer visits x 7.96 M weights =
+  about 3.1 G weights a token at 0.5-0.8 ns each over 24 threads. The per-weight cost is two table gathers (the 128 KB state-to-code table,
+  then the 4 KB LUT); ablation put them at 0.20-0.24 and 0.15 of the 0.50 ns. A scalar-load front end measured slower (0.69 ns/w).
+
 ## 5. Quality parity
 
 Throughput is meaningless if the output differs, so the perplexity comparisons are summarised here; the protocol
@@ -971,3 +1031,6 @@ Gaps and stale rows, each of which a reader could mistake for a current figure:
 16. **Inkling-2-Mini NVFP4 and Neutrino-2 on Vulkan in a healthy session** (2.14, 2.15): on 2026-12-31 the 17.5 GB NVFP4 model ran at 12-14 tok/s tg128 (30-31 on 12-30) from
     its second minute in a process, on `origin/dev` as well as on the #2523 branch; Neutrino-2 ran at 17-18 (22). Cause not established (a 16 GB WSL VM and Docker were resident; the 4.8 GB
     Neutrino-2 and the Olala model did not decay). The #2523 A/B ratios were taken inside that state.
+17. **Neutrino-2 CPU end-to-end figures** (4.6): taken on a loaded box with overlapping Vulkan runs from other agents; re-run
+    `Neutrino2CpuSimdRealFileTests.Bench_ReferenceAgainstVectorised` (`DOTLLM_N2_CPU_BENCH=1`: in-process ABBA pp16/tg4 for both paths, pp512/tg128 for the
+    vectorised one) in a quiet session.
