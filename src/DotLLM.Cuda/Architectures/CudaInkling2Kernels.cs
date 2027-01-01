@@ -66,8 +66,11 @@ internal sealed unsafe class CudaInkling2Kernels : IDisposable
     /// <summary>True when the F16-activation LoRA delta kernels (dense and routed-expert indexed) are loaded.</summary>
     public bool HasLora => _loraB != 0 && _loraA != 0 && _loraBix != 0 && _loraAix != 0;
 
+    /// <summary>Diagnostic: kernel launches issued by the Inkling 2 / Neutrino-2 launchers since process start (the stage profile reports per-stage deltas). A plain increment: one host thread drives a model.</summary>
+    internal static long LaunchCount;
+
     private static void Launch(nint fn, uint gx, uint gy, uint gz, uint bx, nint stream, void** args)
-        => CudaDriverApi.cuLaunchKernel(fn, gx, gy, gz, bx, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    { LaunchCount++; CudaDriverApi.cuLaunchKernel(fn, gx, gy, gz, bx, 1, 1, 0, stream, (nint)args, 0).ThrowOnError(); }
 
     /// <summary>y[t] = rmsnorm(dequant(Q8_0 emb[ids[t]])) * gamma, T tokens.</summary>
     public void Embed(nint emb, nint ids, nint gamma, nint y, int H, int vocab, float eps, int T, nint stream)

@@ -288,6 +288,7 @@ public sealed unsafe class Neutrino2CudaTests
                 {
                     reset();
                     using (model.Forward(ids.AsSpan(0, 64), pos64, -1, null, true)) { }
+                    (model as CudaInkling2TransformerModel)?.StageProfileReport();   // the 64-token prefill is not decode: drop its profile
                     var sw = Stopwatch.StartNew();
                     for (int i = 0; i < 128; i++) { using var t = model.Forward(new[] { 1234 + i }, new[] { 64 + i }, -1, null, true); }
                     return 128 / sw.Elapsed.TotalSeconds;
@@ -297,7 +298,7 @@ public sealed unsafe class Neutrino2CudaTests
                 var pp = new[] { Pp(), Pp(), Pp() };
                 if (model is CudaInkling2TransformerModel c1 && c1.StageProfileReport() is { Length: > 0 } rp) _out.WriteLine("PROFILE pp512 x3 (stage-synchronised, slower than unprofiled): " + rp);
                 var tg = new[] { Tg(), Tg(), Tg() };
-                if (model is CudaInkling2TransformerModel c2 && c2.StageProfileReport() is { Length: > 0 } rt) _out.WriteLine("PROFILE tg128 x3 incl. 64-token prefills: " + rt);
+                if (model is CudaInkling2TransformerModel c2 && c2.StageProfileReport() is { Length: > 0 } rt) _out.WriteLine("PROFILE tg128 x3 (decode forwards only): " + rt);
                 _out.WriteLine($"BENCH {arm}{note}: pp512 {string.Join(" / ", pp.Select(x => x.ToString("F1")))} tok/s, tg128 {string.Join(" / ", tg.Select(x => x.ToString("F1")))} tok/s");
             }
         }

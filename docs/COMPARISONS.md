@@ -810,10 +810,52 @@ repetitions are unexplained; an overlap inside the run cannot be excluded). Thro
 
 - **Vulkan has no long-prefill figure on this card: it fails.** The 197-token prompt and the bench's 512-token forward end in `VK_ERROR_DEVICE_LOST` on the RTX 3060, on this branch and
   on the released build alike (4 of 4 attempts), so the defect predates this work. Not investigated here; the 22-token prompt runs.
-- CUDA is 1.03-1.12x Vulkan on decode and 1.2-1.5x on the short prefill: parity, not a speed-up. CUDA decode is flat at 15.5 tok/s (64.6 ms per token) while prefill costs 24-25 ms per token for the
-  same per-token kernel work, so about 40 ms of a decode step is not kernel arithmetic. The likely cause is the number of small kernel launches per token (48 layer visits, each several dozen
-  launches; the four loop controllers alone are 20 per loop-layer visit): **a hypothesis, not confirmed by a stage profile** (`DOTLLM_N2_CUDA_PROFILE=1` exists and was not run: no uncontended window).
-- An opt-in composite trellis table (one gather per step instead of two) read slower, about 33 pp512, in runs another process overlapped; its clean A/B is open.
+- As first measured, CUDA was 1.03-1.12x Vulkan on decode and 1.2-1.5x on the short prefill. CUDA decode was flat at 15.5 tok/s (64.6 ms per token) while prefill cost 24-25 ms per token.
+
+#### 2.16.1 Decode profile and fix (#2542, 2027-01-01, framework, RTX 3060, exclusive card: lock held, no foreign compute process before or after each run)
+
+`Neutrino2CudaTests.Bench_Pp512Tg128_CudaAgainstVulkan` (`DOTLLM_N2_BENCH=1 DOTLLM_N2_BENCH_ARMS=cuda`), `DOTLLM_N2_CUDA_PROFILE=1` (stage-synchronised: every stage boundary syncs, about 620 syncs per decode
+step, so the profiled total is above the unprofiled one) and `=split` (no sync; host enqueue against the final wait). The profile now reports launches per stage, drops the 64-token prefill and the
+time between forwards, and splits softcap / download out of "embed".
+
+Decode forward (128 forwards, 1773 launches each), ms per forward, before -> after the fix:
+
+| stage | launches | before | after | us per launch (before -> after) |
+|---|---|---|---|---|
+| nf projections (q/k/v/rel/gate/o, attention) | 408 | 26.9 | 10.8 | 66 -> 26 |
+| trellis gate/up (+SITU) | 48 | 15.0 | 14.9 | 312 -> 310 |
+| mix + control + norm | 711 | 13.6 | 14.1 | 19 -> 20 (launch/sync bound) |
+| r51 rotations | 248 | 8.6 | 8.8 | 35 |
+| trellis down | 48 | 8.3 | 8.4 | 174 |
+| conv + qk prep + attention | 208 | 4.5 | 4.5 | 22 |
+| route | 48 | 3.5 | 3.5 | 73 |
+| head (LM head, tiered vocabulary) | 2 | 2.9 | 2.9 | 1428 |
+| post conv, download, embed, softcap, output norm | ~56 | 2.2 | 2.2 | |
+| profiled total | 1773 | 85.4 | 70.0 | |
+
+The same stage costs 7 us per token per launch inside a 128-token prefill chunk (915 us per launch for 128 tokens): the single-row nf kernel did about 9x the per-token work of the 8-row kernel. Cause: the nf level
+table was a `__constant__` array indexed by the weight code; a data-dependent constant index serialises across the lanes of a warp (16 or 32 distinct addresses), and the 8-row kernel amortises that
+over 8 tokens while the decode kernel does not. Fix: the 16 / 32 levels (and the head's nf4 / nf3 levels) are copied to shared memory at kernel start (bit-identical values, conflict-free: distinct banks).
+This also speeds prefill (nf is 12% of a chunk).
+
+Unprofiled split (`=split`, 128 decode forwards): before enqueue 35.3 ms + wait 29.2 ms (64.5 ms); after enqueue 28.6 + wait 22.8 (51.4 ms). The card is the bottleneck (the wait is the GPU catching up after the
+host has queued all 1773 launches), and the host floor is about 16 us per launch on WDDM, so a graph or fewer launches is the next lever; the trellis stages (23 ms, 45% of the step) are gather-bound and are at their
+prefill per-token value, which is the floor of the current kernels.
+
+Interleaved, alternating worktrees (before / after / before, each a fresh process, one warm-up discarded, 3 repetitions each; ranges over the repetitions):
+
+| arm | pp512 tok/s | tg128 tok/s |
+|---|---|---|
+| before (profile-only commit e10b75f03) | 40.2-40.7 (two runs) | 15.3-15.4 (two runs; 15.4-15.5 in earlier runs of #2510) |
+| after (level tables in shared memory) | 42.3-42.8 (three runs) | 19.2-19.6 (three runs) |
+| after, `DOTLLM_N2_CUDA_COMPOSITE=1` (clean A/B, the open item of 2.16) | 34.4-34.8 | 17.1-17.2 |
+
+- Decode is +25% (64.6 -> 51-52 ms per token), pp512 +5%. framework is a functional-validation host: read the ratios, not the absolute figures.
+- **The composite trellis table is slower on both phases on a clean card** (pp512 -18%, decode -11% against the fixed default): one gather of a 256 KB table misses L1 more than two dependent gathers of a 128 KB and a 4 KB table. It stays opt-in and off.
+- Gates after the change (same run, exclusive card): KL vs the CPU host 1.236e-4 (mean), vs the Fermion runtime 0.01305 passage / 0.01066 held-out, chunked prefill vs token-by-token decode bit-identical (KL 0), greedy
+  teacher-forced agreement unchanged, all 10 model-level kernel mutants still die; the kernel tests (61) pass.
+- Not done (ranked by the profile): a CUDA graph for T = 1 (enqueue is 28.6 of 51.4 ms); fusing the 480 loop-controller launches and the 248 r51 launches; a faster trellis gather (shared-memory table slices).
+
 - Memory: 4,821 MiB planned at the default chunk, 6,182 MiB free after the load (section "CUDA decoders" of NEUTRINO2_FORMAT.md).
 
 ## 3. RTX 3060 12 GB, CUDA
@@ -1270,8 +1312,7 @@ Gaps and stale rows, each of which a reader could mistake for a current figure:
 16. **Inkling-2-Mini NVFP4 and Neutrino-2 on Vulkan in a healthy session** (2.14, 2.15): on 2026-12-31 the 17.5 GB NVFP4 model ran at 12-14 tok/s tg128 (30-31 on 12-30) from
     its second minute in a process, on `origin/dev` as well as on the #2523 branch; Neutrino-2 ran at 17-18 (22). Cause not established (a 16 GB WSL VM and Docker were resident; the 4.8 GB
     Neutrino-2 and the Olala model did not decay). The #2523 A/B ratios were taken inside that state.
-17. **Neutrino-2 CUDA vs Vulkan on the RTX 3060** (2.16): re-measure once (a) the Vulkan device loss on prompts of about 200 tokens and more is fixed, so pp512 has a Vulkan arm,
-    (b) the CUDA stage profile has been taken on an uncontended card, (c) the composite-table A/B is run clean. The card was shared during 2.16.
+17. **Neutrino-2 CUDA vs Vulkan on the RTX 3060** (2.16): re-measure once the Vulkan device loss on prompts of about 200 tokens and more is fixed, so pp512 has a Vulkan arm. The CUDA stage profile and the composite A/B are done (2.16.1).
 18. **Muse Glimmer 1.5 30B on the RTX 3060 split vs llama.cpp** (3.3): the 0.22 / 0.69 row compares different placements. Re-run the
     llama.cpp arm with `llama-bench -dev Vulkan0 -ngl 40 -nopo 1 -p 512 -n 64` (39 layers + head on the GPU, host-op offload off) and
     report it beside the `-ngl 39` row, at least two interleaved rounds with the CPU quiet; confirm on b13665 that the Vulkan backend
