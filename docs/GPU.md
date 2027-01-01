@@ -864,8 +864,9 @@ the CUDA context, stream, cuBLAS, kernels and the fixed forward buffers already 
 |------|---------|--------|
 | Free VRAM | | `cuMemGetInfo`, clamped by `DOTLLM_VRAM_BUDGET_MB` |
 | Reserve | once | `DOTLLM_CUDA_VRAM_RESERVE_MB` (default 256 MiB), the admission reserve |
-| Token embedding + lazy dequant scratch | once | as `CudaWeights` uploads it (FP16 table when no per-row lookup kernel exists) |
-| Forward scratch | once | `ActivationBytesPerToken` x the prefill chunk: a split prefills 1024 tokens per forward (`--prefill-chunk-size` overrides) in run, chat and serve |
+| Lazy dequant scratch | once | the F16 target of the largest projection (prefill GEMM), nothing in F32 |
+| Token embedding | not charged | the split host gathers embedding rows from the host mmap and uploads F16 rows (#2411), so no table is on the device; `DOTLLM_CUDA_HYBRID_DEVICE_EMBED=1` uploads and charges it as before |
+| Forward scratch | once | `ActivationBytesPerToken` (F16 activations only, as the split host allocates them, #2411) x the prefill chunk: a split prefills 1024 tokens per forward (`--prefill-chunk-size` overrides) in run, chat and serve |
 | Layer weights | per GPU layer | raw quantized blocks, plus an FP16 copy for a projection type without a quantized GEMV |
 | F16 KV | per GPU layer | `2 x kvHeads x headDim x 2` bytes x the context |
 | Final norm + LM head | only when every layer fits | otherwise it runs on the tail |
