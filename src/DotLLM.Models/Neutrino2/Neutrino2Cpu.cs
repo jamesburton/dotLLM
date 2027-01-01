@@ -20,11 +20,14 @@ internal sealed unsafe class Neutrino2Cpu : IDisposable
     internal static bool UseReference { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_N2_CPU_REFERENCE") == "1";
 
     /// <summary>
-    /// Experiment switch (#2508, default off): decode trellis blocks through a table derived at load from the container's own LUT and
+    /// Derived-table switch (#2508, default ON since 2027-01-01): decode trellis blocks through a table derived at load from the container's own LUT and
     /// the state→code map (<see cref="Neutrino2Kernels.DeriveTrellisTable"/>), one 256 KiB table per distinct LUT (the experts' and the
-    /// vocabulary's: 512 KiB in all, shared by every layer). Bit-identical to the table-free path. <c>DOTLLM_N2_TRELLIS_TABLE=1</c>.
+    /// vocabulary's: 512 KiB in all, shared by every layer). Bit-identical to the table-free path. Unset or <c>1</c> = on, <c>DOTLLM_N2_TRELLIS_TABLE=0</c> = the previous table-free path.
     /// </summary>
-    internal static bool TrellisTable { get; set; } = Environment.GetEnvironmentVariable("DOTLLM_N2_TRELLIS_TABLE") == "1";
+    internal static bool TrellisTable { get; set; } = TrellisTableFromEnv(Environment.GetEnvironmentVariable("DOTLLM_N2_TRELLIS_TABLE"));
+
+    /// <summary>Three-state parse of <c>DOTLLM_N2_TRELLIS_TABLE</c>: unset (or anything but <c>0</c>) is on, <c>0</c> is off.</summary>
+    internal static bool TrellisTableFromEnv(string? value) => value != "0";
 
     private static readonly Dictionary<string, nint> s_comb = new();
     private static readonly Dictionary<sbyte[], nint> s_combByRef = new(ReferenceEqualityComparer.Instance);

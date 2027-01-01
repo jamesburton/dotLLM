@@ -610,7 +610,7 @@ removed once the gate passed; the numbers quoted above for them come from those 
 | `DOTLLM_N2_ATTN_SITES` / `DOTLLM_N2_ATTN_LAYERS` | limit the attention swap (bisection arms) |
 | `DOTLLM_N2_EORA` | `unrotated` (default), `rotated` or `off` |
 | `DOTLLM_N2_CPU_REFERENCE=1` | every Neutrino-2 CPU GEMM through the phase-1 scalar reference path (#2508) |
-| `DOTLLM_N2_TRELLIS_TABLE=1` | decode trellis blocks through a 256 KiB-per-LUT table derived at load from the container LUT and the state map; bit-identical, about +19 % CPU decode, off by default (#2508, COMPARISONS 4.6.1) |
+| `DOTLLM_N2_TRELLIS_TABLE=0` | turns off the default of decoding trellis blocks through a 256 KiB-per-LUT table derived at load from the container LUT and the state map; bit-identical, about +19 % CPU decode, on by default since 2027-01-01, `=0` restores the table-free path (#2508, COMPARISONS 4.6.1) |
 | `DOTLLM_N2_POPULATE=0` | skip the load-time page touch of the containers (#2508) |
 | `DOTLLM_N2_ORACLE_DIR` | where the gate tests look for the fermion oracle files |
 | `DOTLLM_N2_GROUPS`, `DOTLLM_N2_FERMION_KLD`, `DOTLLM_N2_GREEDY_JSON`, `DOTLLM_N2_CHUNKS`, `DOTLLM_N2_SCORED`, `DOTLLM_N2_NO_NVFP4`, `DOTLLM_N2_MUTANT` | diagnostic test arms (`Neutrino2Inkling2KlTests`) |
