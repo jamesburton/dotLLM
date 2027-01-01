@@ -240,6 +240,30 @@ public sealed unsafe class Neutrino2KernelTests : IDisposable
             }
     }
 
+    /// <summary>
+    /// #2508 default flip: the table switch is three-state (unset = on, <c>0</c> = off, <c>1</c> = on), and both arms reach the decoder:
+    /// <see cref="Neutrino2Cpu.CombFor"/> hands out a table when on and null (the table-free path) when off.
+    /// </summary>
+    [Fact]
+    public void TrellisTable_Switch_IsThreeState_AndSelectsTheDecodePath()
+    {
+        Assert.True(Neutrino2Cpu.TrellisTableFromEnv(null));
+        Assert.True(Neutrino2Cpu.TrellisTableFromEnv("1"));
+        Assert.False(Neutrino2Cpu.TrellisTableFromEnv("0"));
+        if (!Neutrino2Kernels.Avx2Supported) return;
+        sbyte[] lut = Neutrino2Cpu.PinnedLut(RandomLut(new Random(2508), withMin: false));
+        bool saved = Neutrino2Cpu.TrellisTable;
+        try
+        {
+            Neutrino2Cpu.TrellisTable = false;
+            Assert.True(Neutrino2Cpu.CombFor(lut, true) == null);
+            Neutrino2Cpu.TrellisTable = true;
+            Assert.True(Neutrino2Cpu.CombFor(lut, true) != null);
+            Assert.True(Neutrino2Cpu.CombFor(lut, false) == null);   // a LUT with -128 never takes the table
+        }
+        finally { Neutrino2Cpu.TrellisTable = saved; }
+    }
+
     [Fact]
     public void Trellis_LutWithMinus128_TakesTheExactScalarPath()
     {

@@ -1228,7 +1228,7 @@ Read with care:
   about 3.1 G weights a token at 0.5-0.8 ns each over 24 threads. The per-weight cost is two table gathers (the 128 KB state-to-code table,
   then the 4 KB LUT); ablation put them at 0.20-0.24 and 0.15 of the 0.50 ns. A scalar-load front end measured slower (0.69 ns/w).
 
-### 4.6.1 Derived trellis decode table (#2508, opt-in `DOTLLM_N2_TRELLIS_TABLE=1`)
+### 4.6.1 Derived trellis decode table (#2508, default on; `DOTLLM_N2_TRELLIS_TABLE=0` turns it off)
 
 One 65,536-word table per distinct LUT, generated at load from the container's own LUT and the state-to-code map: word `s` holds the four int8
 weights of state `s`, already rotated and sign-applied. The decoder then does one gather per 8 steps instead of two plus the rotate and sign
@@ -1250,9 +1250,11 @@ A/B, one process and one model, three interleaved rounds (A B, B A, A B), 24 thr
 | 3 | on | 17.1 / 17.3 | 5.31 / 5.37 |
 
 Decode is +19 % (5.29-5.38 against 4.45-4.49) in every round, far outside the spread. Prefill is never slower with the table and ahead by
-about 0.4 tok/s in rounds 2 and 3, but in round 1 the arms overlap (17.9 / 18.0 against 17.7 / 18.0). The switch is therefore **left off by
-default**: the rule for making it default was "faster outside the noise in every round", and prefill does not meet it in round 1. Turning
-it on costs 512 KiB and changes no output bit; the decode gain alone would justify it.
+about 0.4 tok/s in rounds 2 and 3, but in round 1 the arms overlap (17.9 / 18.0 against 17.7 / 18.0). The switch was first merged **off**,
+because the rule for making it default was "faster outside the noise in every round" and prefill does not meet it in round 1. **It is now
+the default (2027-01-01, James's approval): the decode gain is +19 % in all three rounds, prefill is never slower, and the cost is 512 KiB
+with no output bit changed.** `DOTLLM_N2_TRELLIS_TABLE=0` restores the table-free path (unset or `1` = on); the AVX2 decoder is needed, and a
+LUT containing -128 still takes the exact scalar path, table or not. The figures above were measured before the flip and are not re-measured.
 
 ## 5. Quality parity
 
