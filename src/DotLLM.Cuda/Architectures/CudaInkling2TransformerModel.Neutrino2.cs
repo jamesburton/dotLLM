@@ -448,8 +448,9 @@ public sealed unsafe partial class CudaInkling2TransformerModel
                 ExpCb = Neutrino2Codecs.TrellisCodebookNorm(expLut) * expScale, VocabCb = Neutrino2Codecs.TrellisCodebookNorm(vocabLut),
             };
             Model = m;
-            // One gather per trellis step instead of two: the composite (state -> final codeword) table of the expert LUT, 256 KB. DOTLLM_N2_CUDA_COMPOSITE=0 keeps the two-table path (A/B).
-            if (Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_COMPOSITE") != "0" && CudaNeutrino2Kernels.CompositeCodewords(expLut, Neutrino2TrellisHash.Map) is { } cw)
+            // Opt-in (DOTLLM_N2_CUDA_COMPOSITE=1): one gather per trellis step instead of two, through the composite (state -> final codeword) table of the expert LUT, 256 KB.
+            // OFF by default: on the RTX 3060 it measured slower (pp512 about 33 vs 40-41 tok/s, tg128 about 14 vs 15.5), in runs another process overlapped, so the A/B is not clean (#2510).
+            if (Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_COMPOSITE") == "1" && CudaNeutrino2Kernels.CompositeCodewords(expLut, Neutrino2TrellisHash.Map) is { } cw)
                 m.ExpCwt = Small<uint>(cw, CatTables);
             BuildVocab(m);
             var embed = new Mat { Ptr = 0, Qt = QuantizationType.F16, In = H, Out = config.VocabSize };
