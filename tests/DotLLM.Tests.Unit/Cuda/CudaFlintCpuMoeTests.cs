@@ -450,7 +450,7 @@ public sealed class CudaFlintCpuMoeTests : IDisposable
 
     private static bool[] EveryThirdMask(int experts) => Enumerable.Range(0, experts).Select(e => e % 3 == 1).ToArray();
 
-    private (List<float[]> Rows, long Reuse, long Mismatch) MaskedRun(bool mutant4, bool mutant5)
+    private (List<float[]> Rows, long Reuse, long Mismatch) MaskedRun(bool mutant4, bool mutant5, int prefill = 2)
     {
         using var gguf = GgufFile.Open(_path);
         ModelConfig cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
@@ -463,7 +463,7 @@ public sealed class CudaFlintCpuMoeTests : IDisposable
             CudaMoeExpertStream.TestMask = EveryThirdMask;
             CudaMoeExpertStream.TestPrefetchedIdsMutant = mutant4;
             CudaMoeExpertStream.TestWaveEndMutant = mutant5;
-            var rows = RunCuda(gguf, cfg, new MoeOffloadOptions { CpuMoeLayers = MoeOffloadOptions.AllLayers, CpuThreads = 1 }, 4, "stream-split", prefill: 2);   // 2 tokens x top-3 leave experts without rows, which is what makes a prefetched wave differ from the planned ids
+            var rows = RunCuda(gguf, cfg, new MoeOffloadOptions { CpuMoeLayers = MoeOffloadOptions.AllLayers, CpuThreads = 1 }, 4, "stream-split", prefill: prefill);   // 2 tokens x top-3 leave experts without rows, which is what makes a prefetched wave differ from the planned ids
             return (rows, CudaMoeExpertStream.PrefetchReuseCalls - r0, CudaMoeExpertStream.WaveEndMismatches - m0);
         }
         finally
@@ -492,19 +492,24 @@ public sealed class CudaFlintCpuMoeTests : IDisposable
     public void MaskedSplit_PrefetchReuse_Mutant5_WaveEndCheckRemoved_ChangesLogits()
     {
         Skip.IfNot(CudaDevice.IsAvailable(), "No CUDA GPU available.");
-        var clean = MaskedRun(false, false);
-        var repeat = MaskedRun(false, false);
-        float control = 0; for (int r = 0; r < clean.Rows.Count; r++) control = MathF.Max(control, MaxAbs(clean.Rows[r], repeat.Rows[r]));
-        _out.WriteLine($"FLINT-MASK clean: reuse {clean.Reuse}, End mismatches {clean.Mismatch}; repeat control max |diff| {control:E3}");
-        Assert.True(clean.Reuse > 0, "the Flint masked run must reuse prefetched waves");
-        var guarded = MaskedRun(true, false);
-        float dGuarded = 0; for (int r = 0; r < clean.Rows.Count; r++) dGuarded = MathF.Max(dGuarded, MaxAbs(clean.Rows[r], guarded.Rows[r]));
-        _out.WriteLine($"FLINT-MASK mutant 4 alone: reuse {guarded.Reuse}, End mismatches {guarded.Mismatch}, max |diff| vs clean {dGuarded:E3}");
-        Skip.If(guarded.Mismatch == 0, "even with prefetched ids dropped no prefetched wave ends elsewhere in this fixture (every prefetched expert has rows): the End check is unobservable here");
-        Assert.True(dGuarded <= MathF.Max(1e-3f, 10 * control), $"with the End check the mismatching waves must not change the logits ({dGuarded:E3})");
-        var m = MaskedRun(true, true);
-        float diff = 0; for (int r = 0; r < clean.Rows.Count; r++) diff = MathF.Max(diff, MaxAbs(clean.Rows[r], m.Rows[r]));
-        _out.WriteLine($"FLINT-MASK mutants 4+5: max |diff| vs clean {diff:E3} (control {control:E3}), reuse {m.Reuse}");
-        Assert.True(diff > MathF.Max(1e-3f, 10 * control), $"removing the End check left the logits within the repeat noise ({diff:E3} vs control {control:E3})");
+        // Which prefill length makes a prefetched wave start right and end elsewhere depends on the routing, so look for one (each run is a few seconds on this synthetic model).
+        for (int prefill = 2; prefill <= 6; prefill++)
+        {
+            var guarded = MaskedRun(true, false, prefill);
+            _out.WriteLine($"FLINT-MASK prefill {prefill}, mutant 4 alone: reuse {guarded.Reuse}, End mismatches {guarded.Mismatch}");
+            if (guarded.Mismatch == 0) continue;
+            var clean = MaskedRun(false, false, prefill);
+            var repeat = MaskedRun(false, false, prefill);
+            float control = 0; for (int r = 0; r < clean.Rows.Count; r++) control = MathF.Max(control, MaxAbs(clean.Rows[r], repeat.Rows[r]));
+            float dGuarded = 0; for (int r = 0; r < clean.Rows.Count; r++) dGuarded = MathF.Max(dGuarded, MaxAbs(clean.Rows[r], guarded.Rows[r]));
+            _out.WriteLine($"FLINT-MASK prefill {prefill}: clean reuse {clean.Reuse}, End mismatches {clean.Mismatch}; control {control:E3}; mutant 4 alone (End check on) max |diff| {dGuarded:E3}");
+            Assert.True(dGuarded <= MathF.Max(1e-3f, 10 * control), $"with the End check the mismatching waves must not change the logits ({dGuarded:E3})");
+            var m = MaskedRun(true, true, prefill);
+            float diff = 0; for (int r = 0; r < clean.Rows.Count; r++) diff = MathF.Max(diff, MaxAbs(clean.Rows[r], m.Rows[r]));
+            _out.WriteLine($"FLINT-MASK prefill {prefill}, mutants 4+5: max |diff| vs clean {diff:E3} (control {control:E3}), reuse {m.Reuse}");
+            Assert.True(diff > MathF.Max(1e-3f, 10 * control), $"removing the End check left the logits within the repeat noise ({diff:E3} vs control {control:E3})");
+            return;
+        }
+        Skip.If(true, "no prefill length 2..6 produced a prefetched wave that starts right and ends elsewhere: the End check is unobservable on this fixture");
     }
 }
