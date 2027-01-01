@@ -338,6 +338,109 @@ public sealed class NemoChonkVulkanRealModelTests
         finally { m.SplitIndexer = split0; m.MqaMultiWave = waves0; }
     }
 
+    /// <summary>
+    /// KL through the depth kernels (#2517). <see cref="Kl_MatchesLlamaCppCpu_NoExpansion"/> scores 512-row prefill chunks, which keep the one-workgroup indexer and the
+    /// one-wave attention kernel (the new ones serve chunks of up to 8 rows), so it cannot see them. Here the ctx-4096 oracle is scored in 8-row chunks, where every
+    /// attention layer of every chunk takes the split indexer and the four-wave kernel (top-k 2048 is active for the 2,047 scored rows past position 2048): the mean KL
+    /// must pass the gate and equal, to the last bit, the mean KL of the same 8-row pass with both levers off.
+    /// </summary>
+    [SkippableFact]
+    public void Kl_DepthKernels_EightRowChunks_EqualTheOneWorkgroupKernels()
+    {
+        string c4096 = Path.Combine(NemoChonkCpuHostGreedyOracle.OracleDir, "wiki-c4096.kld");
+        using var l = Load();
+        Assert.True(File.Exists(c4096), $"oracle {c4096} missing");
+        var m = l.Model;
+        Skip.IfNot(m.SplitIndexer && m.MqaMultiWave, "a depth lever is switched off by the environment");
+        var r = Inkling2RealModelTests.LoadKlRefAt(c4096);
+        bool split0 = m.SplitIndexer, waves0 = m.MqaMultiWave;
+        try
+        {
+            long d0 = m.SplitIndexerDispatches, w0 = m.MqaMultiWaveDispatches;
+            DepthArm(m, 'N');
+            var sw = Stopwatch.StartNew();
+            var neu = NemoChonkTinyOracleTests.Score(m, r, VulkanNemoChonkTransformerModel.IndexerSplitMaxRows);
+            long splitRuns = m.SplitIndexerDispatches - d0, waveRuns = m.MqaMultiWaveDispatches - w0;
+            _output.WriteLine($"ctx {r.NCtx} x {r.NChunk}, 8-row chunks, split indexer + four-wave attention: mean KL {neu.Mean:R}, max {neu.Max:E3}, top-1 {neu.Top1:P3} ({sw.Elapsed.TotalSeconds:F0} s; {splitRuns} split selections, {waveRuns} four-wave dispatches)");
+            DepthArm(m, 'O');
+            sw.Restart();
+            var old = NemoChonkTinyOracleTests.Score(m, r, VulkanNemoChonkTransformerModel.IndexerSplitMaxRows);
+            _output.WriteLine($"ctx {r.NCtx} x {r.NChunk}, 8-row chunks, one-workgroup indexer + one-wave attention: mean KL {old.Mean:R}, max {old.Max:E3}, top-1 {old.Top1:P3} ({sw.Elapsed.TotalSeconds:F0} s)");
+            Assert.True(splitRuns > 0 && waveRuns >= 8L * r.NChunk * (r.NCtx / 8), $"the depth kernels were not taken on every chunk: {splitRuns} split selections, {waveRuns} four-wave dispatches");
+            Assert.True(neu.Mean <= KlGate, $"mean KL {neu.Mean:E3} > {KlGate}");
+            Assert.Equal(BitConverter.DoubleToInt64Bits(old.Mean), BitConverter.DoubleToInt64Bits(neu.Mean));
+            Assert.Equal(BitConverter.DoubleToInt64Bits(old.Max), BitConverter.DoubleToInt64Bits(neu.Max));
+            Assert.Equal(old.Top1, neu.Top1);
+        }
+        finally { m.SplitIndexer = split0; m.MqaMultiWave = waves0; }
+    }
+
+    /// <summary>
+    /// Opt-in A/B that a throttling box cannot bend (<c>DOTLLM_NEMOCHONK_DEPTH_AB=2</c>, hold the GPU lock): ONE prefill to each depth
+    /// (<c>DOTLLM_NEMOCHONK_DEPTH_AB_DEPTHS</c>), then the arms of <see cref="DepthArm"/> take turns on the SAME growing sequence in blocks of
+    /// <c>DOTLLM_NEMOCHONK_DEPTH_AB_STEPS</c> greedy steps (default 24, a few hundred ms to a second per block) in the mirrored order
+    /// <c>DOTLLM_NEMOCHONK_DEPTH_AB_ARMS</c> (default "ONIMMINO"), <c>DOTLLM_NEMOCHONK_DEPTH_AB_ROUNDS</c> times (default 6). Clock state, temperature and depth drift are
+    /// shared by neighbouring blocks, so the per-round ratios hold when the absolute rates fall. Prints the median step time (ms) per arm and block, ranges and the N / O ratio per
+    /// round; asserts nothing (identity is <see cref="DepthKernels_GreedyIdsAndLogitBits_AreIdenticalToTheOneWorkgroupKernels"/>).
+    /// </summary>
+    [SkippableFact]
+    public unsafe void Bench_DepthLevers_Interleaved()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_DEPTH_AB") == "2", "set DOTLLM_NEMOCHONK_DEPTH_AB=2 (report-only bench)");
+        using var l = Load();
+        var m = l.Model;
+        int V = m.Config.VocabSize;
+        int[] depths = (Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_DEPTH_AB_DEPTHS") ?? "4096").Split(',').Select(int.Parse).ToArray();
+        int rounds = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_DEPTH_AB_ROUNDS"), out int rr) ? rr : 6;
+        int steps = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_DEPTH_AB_STEPS"), out int ss) ? ss : 24;
+        int idle = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_DEPTH_AB_IDLE_S"), out int ii) ? ii : 30;
+        string order = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_DEPTH_AB_ARMS") ?? "ONIMMINO";
+        bool split0 = m.SplitIndexer, waves0 = m.MqaMultiWave;
+        try
+        {
+            foreach (int depth in depths)
+            {
+                int[] prompt = Enumerable.Range(0, Math.Max(16, depth)).Select(i => i == 0 ? 1 : 100 + (i * 37) % 5000).ToArray();
+                m.ResetSequenceState();
+                int next, pos = prompt.Length;
+                var swp = Stopwatch.StartNew();
+                using (var p = m.Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, null, lastTokenLogitsOnly: true))
+                    next = NemoChonkVulkanTests.Argmax(new ReadOnlySpan<float>((void*)p.DataPointer, V));
+                _output.WriteLine($"depth {depth}: prefill {prompt.Length / swp.Elapsed.TotalSeconds:F0} tok/s ({swp.Elapsed.TotalSeconds:F1} s)");
+                double Block(char a, int n)
+                {
+                    DepthArm(m, a);
+                    var t = new double[n];
+                    for (int j = 0; j < n; j++)
+                    {
+                        long t0 = Stopwatch.GetTimestamp();
+                        using var r = m.Forward([next], [pos++], -1, null, lastTokenLogitsOnly: true);
+                        t[j] = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+                        next = NemoChonkVulkanTests.Argmax(new ReadOnlySpan<float>((void*)r.DataPointer, V));
+                    }
+                    Array.Sort(t);
+                    return t[n / 2];   // the block's MEDIAN step: the box throttles in bursts of 2.4x-slower steps, which a mean would smear into the arm
+                }
+                foreach (char a in order.Distinct()) Block(a, 8);
+                Thread.Sleep(idle * 1000);
+                var ms = order.Distinct().ToDictionary(a => a, _ => new List<double>());
+                var ratios = new List<double>();
+                for (int r = 0; r < rounds; r++)
+                {
+                    var round = order.Distinct().ToDictionary(a => a, _ => new List<double>());
+                    foreach (char a in order) round[a].Add(Block(a, steps));
+                    foreach (var (a, v) in round) ms[a].Add(v.Average());
+                    if (round.ContainsKey('N') && round.ContainsKey('O')) ratios.Add(round['O'].Average() / round['N'].Average());
+                    _output.WriteLine($"depth {depth} round {r} (pos {pos}) ms/token: " + string.Join("  ", round.Select(kv => $"{kv.Key} {string.Join(" / ", kv.Value.Select(x => x.ToString("F2")))}")));
+                }
+                foreach (var (a, v) in ms)
+                    _output.WriteLine($"depth {depth} arm {a}: {v.Min():F2}-{v.Max():F2} ms/token per round (median {v.OrderBy(x => x).ElementAt(v.Count / 2):F2}) = {1000 / v.Max():F1}-{1000 / v.Min():F1} tok/s");
+                if (ratios.Count > 0) _output.WriteLine($"depth {depth}: N over O speed-up per round {string.Join(", ", ratios.Select(x => x.ToString("F3")))} (range {ratios.Min():F3}-{ratios.Max():F3})");
+            }
+        }
+        finally { m.SplitIndexer = split0; m.MqaMultiWave = waves0; }
+    }
+
     private static void SplitArm(VulkanNemoChonkTransformerModel m, char a, int rows = 8)
     {
         m.RouteBeforeMixer = true;
