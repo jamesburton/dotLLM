@@ -195,6 +195,76 @@ public sealed class NemoChonkVulkanSequenceTests
         finally { kv.Dispose(); st.Dispose(); }
     }
 
+    private static int[] Derived(int[] src, int mul, int add) { var r = new int[src.Length]; r[0] = 1; for (int i = 1; i < r.Length; i++) r[i] = src[1 + (i * mul + add) % (src.Length - 1)]; return r; }
+
+    /// <summary>
+    /// (b) Stage 2: four sequences (prompts of 24 / 17 / 5 / 9 tokens: rows that attend densely, rows that take the indexer, at four different positions every step) decoded as ONE
+    /// batched forward per step equal each sequence's single-row forward BIT for bit: the batched rows run the same kernels on the same data; the row-independent stages just
+    /// see more rows. <c>BatchedForwards</c> proves the batched path ran (it is not the serial fallback).
+    /// </summary>
+    [SkippableFact]
+    public void BatchedDecodeRows_AreBitIdenticalToSingleRows()
+    {
+        using var f = Open();
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        int[] pre = [P, 17, 5, 9];
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            long before = f.Vk.BatchedForwards;
+            var got = Interleaved(f, ids, pre, pairs);
+            long batched = f.Vk.BatchedForwards - before;
+            _output.WriteLine($"batched forwards {batched}, rows {f.Vk.BatchedRows}");
+            Assert.True(batched >= Len - P, "the decode steps must run through the batched forward");
+            for (int s = 0; s < ids.Length; s++) Assert.Equal(-1, FirstDifference(solo[s], got[s]));
+        }
+        finally { foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>RED ARMS of (b): a per-row state / K-V / position index bug in the batched path changes the logits.</summary>
+    [SkippableTheory]
+    [InlineData(NemoChonkVkMutant.BatchStateRowShift)]
+    [InlineData(NemoChonkVkMutant.BatchKvRowShift)]
+    [InlineData(NemoChonkVkMutant.BatchPositionRowShift)]
+    public void BatchedDecodeRows_WithAPerRowIndexBug_Differ(NemoChonkVkMutant mutant)
+    {
+        using var f = Open();
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        int[] pre = [P, 17, 12, 9];   // every row past the dense threshold so the indexer and the attention both see a wrong position
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        f.Vk.Mutant = mutant;
+        try
+        {
+            var got = Interleaved(f, ids, pre, pairs);
+            int differing = Enumerable.Range(0, ids.Length).Count(s => FirstDifference(solo[s], got[s]) >= 0);
+            _output.WriteLine($"{mutant}: {differing}/{ids.Length} streams differ");
+            Assert.True(differing >= 2, $"{mutant} must change the batched rows' logits (the test can fail)");
+        }
+        finally { f.Vk.Mutant = NemoChonkVkMutant.None; foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>The batched forward off (<c>BatchDecode</c>) is the stage-1 interleaving: same logits, and it really does not batch.</summary>
+    [SkippableFact]
+    public void BatchDecodeOff_RunsEveryRowAlone_SameLogits()
+    {
+        using var f = Open();
+        int[][] ids = [f.A, f.B];
+        int[] pre = [P, 17];
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        f.Vk.BatchDecode = false;
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            long before = f.Vk.BatchedForwards;
+            var got = Interleaved(f, ids, pre, pairs);
+            Assert.Equal(before, f.Vk.BatchedForwards);
+            for (int s = 0; s < ids.Length; s++) Assert.Equal(-1, FirstDifference(solo[s], got[s]));
+        }
+        finally { f.Vk.BatchDecode = true; foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
     /// <summary>
     /// Server path: four concurrent requests through <see cref="ContinuousBatchSchedulerService"/> (no longer clamped to one active sequence) equal the serial
     /// <see cref="TextGenerator"/> greedy tokens, really run concurrently, and release every per-sequence buffer when they finish.

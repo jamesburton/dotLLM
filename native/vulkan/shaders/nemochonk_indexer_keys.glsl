@@ -14,7 +14,7 @@ layout(set = 0, binding = 1, std430) readonly  buffer BufW   { ACT_T iw[]; };   
 layout(set = 0, binding = 2, std430) readonly  buffer BufKey { uvec4 keyv[]; };  // [cap][dim] F16, eight per uvec4 (two per word)
 uint keyWord(uint i) { return keyv[i >> 2u][i & 3u]; }
 layout(set = 0, binding = 3, std430) writeonly buffer BufIk  { uint ikey[]; };   // [T][stride] words, two 16-bit keys per word
-layout(push_constant) uniform PushConstants { uint T; uint basePos; uint heads; uint dim; uint topK; float scale; uint mut; uint stride; } pc;
+layout(push_constant) uniform PushConstants { uint T; uint basePos; uint heads; uint dim; uint topK; float scale; uint mut; uint stride; uint rowOff; } pc;   // rowOff: first query row (batched decode, #2571); basePos is then the row's position minus rowOff (mod 2^32)
 
 shared vec4 sq4[256];   // the query row, [heads * dim <= 1024] floats
 shared float sw[16];
@@ -24,7 +24,7 @@ shared float sw[16];
 const uint WPG = 128u;   // key words per workgroup
 
 void main() {
-    uint g = gl_WorkGroupID.x, r = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    uint g = gl_WorkGroupID.x, r = gl_WorkGroupID.y + pc.rowOff, tid = gl_LocalInvocationID.x;
     uint visible = pc.basePos + r + 1u;
     uint k = pc.mut == 1u ? max(1u, pc.topK / 2u) : pc.topK;
     if (visible <= k || g * WPG * 2u >= visible) return;

@@ -11,9 +11,9 @@ layout(set = 0, binding = 4, std430) readonly  buffer BufB  { float lb[]; };    
 layout(set = 0, binding = 5, std430) writeonly buffer BufKc { uint16_t kc[]; };    // [cap][hd] F16
 layout(set = 0, binding = 6, std430) writeonly buffer BufVc { uint16_t vc[]; };    // [cap][hd] F16
 layout(set = 0, binding = 7, std430) writeonly buffer BufIc { uint16_t ic[]; };    // [cap][id] F16
-layout(push_constant) uniform PushConstants { uint T; uint basePos; uint hd; uint id; float eps; uint noBias; } pc;
+layout(push_constant) uniform PushConstants { uint T; uint basePos; uint hd; uint id; float eps; uint noBias; uint rowOff; } pc;   // rowOff: first activation row (batched decode, #2571); basePos is then the row's position minus rowOff (mod 2^32)
 void main() {
-    uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.x + pc.rowOff, tid = gl_LocalInvocationID.x;
     uint p = pc.basePos + t;
     for (uint k = tid; k < pc.hd; k += 256u) {
         kc[p * pc.hd + k] = uint16_t(ncF16(actToF(xk[t * pc.hd + k])));

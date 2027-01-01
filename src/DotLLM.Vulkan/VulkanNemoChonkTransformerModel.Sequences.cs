@@ -155,29 +155,116 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ISsmState? ssmState)
         => ForwardCore(tokenIds, positions, deviceId, lastOnly: false, kvCache: kvCache, ssmState: ssmState);
 
+    // DOTLLM_NEMOCHONK_VK_BATCH_DECODE: 0 runs every scheduled decode row as its own forward (the #2571 stage-1 interleaving) instead of one batched forward whose dense projections, router,
+    // experts and head are shared by all rows; default on.
+    private static readonly bool s_batchDecode = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_BATCH_DECODE") != "0";
+
+    /// <summary>Per-instance switch of the batched decode forward (default from <c>DOTLLM_NEMOCHONK_VK_BATCH_DECODE</c>); a test seam for the A/B.</summary>
+    internal bool BatchDecode { get; set; } = s_batchDecode;
+
+    /// <summary>Test hook (#2571): batched decode forwards run since construction, and the rows they carried.</summary>
+    internal long BatchedForwards { get; private set; }
+    internal long BatchedRows { get; private set; }
+
+    /// <summary>Most decode rows one batched forward takes: the small-row kernels (split router, split indexer, four-wave attention) stop at 8 rows.</summary>
+    internal const int BatchDecodeMaxRows = 8;
+
     /// <summary>
-    /// Runs every request on its own (KV handle, sequence state) pair, in order. Stage 1 of #2571: the sequences advance interleaved, one forward each per call;
-    /// the rows do not yet share a dispatch.
+    /// Runs the requests: the one-token decode requests (2 to <see cref="BatchDecodeMaxRows"/> of them, each on its own KV handle and sequence state, no adapter) as ONE batched
+    /// forward (stage 2 of #2571); every other request (prefill chunks, a lone row, adapters, model-owned state) as its own forward, in order.
     /// </summary>
     public IReadOnlyList<ITensor> ForwardBatch(IReadOnlyList<SequenceForwardRequest> requests, int deviceId)
     {
         ArgumentNullException.ThrowIfNull(requests);
-        var results = new ITensor[requests.Count];
-        int i = 0;
+        var results = new ITensor?[requests.Count];
         try
         {
-            for (; i < requests.Count; i++)
+            var rows = new List<int>();
+            if (BatchDecode && Trace is null && Mutant is NemoChonkVkMutant.None or NemoChonkVkMutant.BatchStateRowShift or NemoChonkVkMutant.BatchKvRowShift or NemoChonkVkMutant.BatchPositionRowShift
+                && SplitIndexerTaken(1) && requests.Count >= 2)
             {
+                var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+                for (int i = 0; i < requests.Count; i++)
+                {
+                    var r = requests[i];
+                    if (r.TokenIds.Length == 1 && r.Adapter is null && r.KvCache is NemoChonkVkKvCache kv && r.SsmState is NemoChonkVkSequenceState st
+                        && ReferenceEquals(kv.Owner, this) && ReferenceEquals(st.Owner, this) && !kv.Disposed && !st.Disposed && seen.Add(kv) && seen.Add(st)
+                        && rows.Count < BatchDecodeMaxRows)
+                        rows.Add(i);
+                }
+                if (rows.Count < 2) rows.Clear();
+            }
+            if (rows.Count >= 2)
+            {
+                var got = ForwardDecodeRows([.. rows.Select(i => requests[i])], deviceId);
+                for (int j = 0; j < rows.Count; j++) results[rows[j]] = got[j];
+            }
+            for (int i = 0; i < requests.Count; i++)
+            {
+                if (results[i] is not null) continue;
                 var r = requests[i];
                 results[i] = ForwardCore(r.TokenIds.Span, r.Positions.Span, deviceId, r.LastTokenLogitsOnly, r.Adapter, r.KvCache, r.SsmState);
             }
         }
         catch
         {
-            for (int k = 0; k < i; k++) results[k]?.Dispose();
+            foreach (var t in results) t?.Dispose();
             throw;
         }
-        return results;
+        return results!;
+    }
+
+    /// <summary>
+    /// One forward over <paramref name="reqs"/>.Count sequences, one token each, each at its own position on its own state: row i of every activation buffer is sequence i. The dense
+    /// projections, hyper-connection mixes, router, routed and shared experts, norms and the LM head run once over all rows; the kernels that read or write per-sequence state (the
+    /// causal conv and gated-delta-product scan, the K/V/indexer-key store, the indexer, the attention) run once per row on that row's own buffers (<see cref="RunRows"/>).
+    /// </summary>
+    private ITensor[] ForwardDecodeRows(SequenceForwardRequest[] reqs, int deviceId)
+    {
+        lock (_fwdLock)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(VulkanNemoChonkTransformerModel));
+            int B = reqs.Length;
+            var ids = new int[B];
+            var rows = new BatchRow[B];
+            for (int i = 0; i < B; i++)
+            {
+                var kv = ((NemoChonkVkKvCache)reqs[i].KvCache).Set; var rec = ((NemoChonkVkSequenceState)reqs[i].SsmState!).Set;
+                int pos = reqs[i].Positions.Span[0], tok = reqs[i].TokenIds.Span[0];
+                if (pos != kv.Length) throw new ArgumentException($"nemochonk keeps its own sequence state: row {i} position {pos} but its state is at {kv.Length}.");
+                if ((long)pos + 1 > Config.MaxSequenceLength) throw new ArgumentOutOfRangeException(nameof(reqs), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
+                if ((uint)tok >= (uint)_vocab) throw new ArgumentOutOfRangeException(nameof(reqs), $"Token ID {tok} at row {i} is out of range [0, {_vocab}).");
+                ids[i] = tok; rows[i] = new BatchRow(kv, rec, pos);
+            }
+            for (int i = 0; i < B; i++) rows[i].Rec.Binding.Bind(null, "The nemochonk Vulkan sequence state");
+            int maxCap = 0;
+            for (int i = 0; i < B; i++) { GrowKv(rows[i].Kv, rows[i].Pos + 1); maxCap = Math.Max(maxCap, rows[i].Kv.Capacity); }
+            EnsureIndexerKeys(maxCap);
+            BeginLora(null);
+            GroupedChunksLastForward = 0; DenseGemmCallsLastForward = 0; DenseGemmCallsByTypeLastForward.Clear(); DenseGemmOutAlignFallbacksLastForward = 0;
+            var results = new ITensor[B];
+            var all = UnmanagedTensor.Allocate(new TensorShape(B, _vocab), DType.Float32, deviceId);
+            try
+            {
+                _rows = rows;
+                RunChunk(ids, 0, B, false, new Span<float>((void*)all.DataPointer, B * _vocab));
+            }
+            catch { all.Dispose(); throw; }
+            finally { _rows = null; _loraOn = false; }
+            for (int i = 0; i < B; i++) { rows[i].Kv.Length++; rows[i].Rec.Consumed++; }
+            BatchedForwards++; BatchedRows += B;
+            try
+            {
+                for (int i = 0; i < B; i++)
+                {
+                    results[i] = UnmanagedTensor.Allocate(new TensorShape(1, _vocab), DType.Float32, deviceId);
+                    new ReadOnlySpan<float>((void*)all.DataPointer, B * _vocab).Slice(i * _vocab, _vocab).CopyTo(new Span<float>((void*)results[i].DataPointer, _vocab));
+                }
+            }
+            catch { foreach (var t in results) t?.Dispose(); throw; }
+            finally { all.Dispose(); }
+            return results;
+        }
     }
 
     /// <summary>One sequence's K / V / indexer-key caches (F16). Owns its device buffers; <see cref="Dispose"/> frees them. Not thread-safe against its model's forward except through the model's lock.</summary>

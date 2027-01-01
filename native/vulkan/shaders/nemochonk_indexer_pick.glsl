@@ -19,7 +19,7 @@ uint keyWord(uint i) { return keyv[i >> 2u][i & 3u]; }
 layout(set = 0, binding = 3, std430) readonly  buffer BufIk  { uint ikey[]; };   // [T][stride] words, two 16-bit keys per word
 layout(set = 0, binding = 4, std430) writeonly buffer BufSel { uint sel[]; };    // [T][topK]
 layout(set = 0, binding = 5, std430) writeonly buffer BufCnt { uint cnt[]; };    // [T]
-layout(push_constant) uniform PushConstants { uint T; uint basePos; uint heads; uint dim; uint topK; float scale; uint mut; uint stride; } pc;
+layout(push_constant) uniform PushConstants { uint T; uint basePos; uint heads; uint dim; uint topK; float scale; uint mut; uint stride; uint rowOff; } pc;   // rowOff: first query row (batched decode, #2571)
 
 shared vec4 sq4[256];
 shared float sw[16];
@@ -62,7 +62,7 @@ uint keyAt(uint rw, uint j) { return (ikey[rw + (j >> 1u)] >> ((j & 1u) * 16u)) 
 uint classOfKey(uint c, uint t16) { return c > t16 ? 2u : (c == t16 ? 1u : 0u); }
 
 void main() {
-    uint r = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    uint r = gl_WorkGroupID.x + pc.rowOff, tid = gl_LocalInvocationID.x;
     uint visible = pc.basePos + r + 1u;
     uint k = pc.mut == 1u ? max(1u, pc.topK / 2u) : pc.topK;
     if (visible <= k) { if (tid == 0u) cnt[r] = 0u; return; }
