@@ -1166,7 +1166,7 @@ public sealed unsafe partial class CudaNemotronHTransformerModel : IModel
         int seqLen = tokenIds.Length;
         if (seqLen == 0 || seqLen != positions.Length)
             throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
-        // #1786: an uncached forward on the model-owned SSM state that starts at position 0 is a new sequence: drop the
+        // #1786: a forward on the model-owned SSM state that starts at position 0 is a new sequence (with or without a KV cache, #2531): drop the
         // previous prompt's conv history and SSM state first (mirrors the CPU host). Threaded state is never touched.
         if (_activeSsm is null && positions[0] == 0)
             ResetSequenceState();

@@ -466,7 +466,7 @@ public sealed unsafe partial class VulkanLfm2MoeTransformerModel : IModel
         // The upload (and its device-memory admission) runs BEFORE the conv state is reset or bound: a refused upload leaves the state, its history and its owner as they were.
         var prepared = adapter is null ? null : _host.PrepareLoraAdapter(adapter, T, LoraSiteContract);
 
-        // #1786: an uncached forward on the model-owned conv state that starts at position 0 is a new sequence: drop the
+        // #1786: a forward on the model-owned conv state that starts at position 0 is a new sequence (with or without a KV cache, #2531): drop the
         // previous prompt's short-conv history first (mirrors the CPU host). A caller-threaded state is never touched.
         if (state is null && positions[0] == 0)
             ResetSequenceState();

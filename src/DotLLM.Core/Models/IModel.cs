@@ -351,12 +351,25 @@ public interface IModel : IDisposable
     /// <see cref="SequenceForwardRequest.KvCache"/> is required and non-nullable) to thread state
     /// itself. Without this hook the throwaway probe forward and every preceding window leaked into
     /// the scored window's state and corrupted the reported number with no error (issue #261).</para>
-    /// <para><b>Automatic reset at position 0 (#1786).</b> A forward that carries neither a KV cache nor a
-    /// caller-threaded state container and whose first position is 0 is, by definition, a new sequence, so
-    /// every recurrent host calls this method itself before such a forward. Calls with a KV cache, with a
-    /// threaded state, or that start above position 0 still continue the model-owned state unchanged, so a
-    /// caller that starts a new sequence with a KV cache (e.g. <c>TextGenerator</c>) must still call this
-    /// explicitly.</para>
+    /// <para><b>Automatic reset at position 0 (#1786, #2531).</b> Position 0 is the start of a sequence: the
+    /// recurrent state that precedes it is by definition the zero state. So a forward on the MODEL-OWNED state
+    /// whose first position is 0 resets that state itself before reading it, <b>with or without a KV cache</b>
+    /// (a fresh cache, a rewound one, or none). The rule keys on the position alone, never on the cache's
+    /// identity or length, so re-forwarding position 0 restarts the sequence (the KV rows are overwritten
+    /// and the recurrent state re-zeroed together). What never resets:
+    /// <list type="bullet">
+    /// <item><description>a forward that starts above position 0 (continuation, and the forward that follows
+    /// <see cref="RestoreRecurrentState"/> or a prefix-snapshot restore);</description></item>
+    /// <item><description>a forward that carries a caller-threaded state container (the caller owns its
+    /// lifetime and resets it);</description></item>
+    /// <item><description>a layer-window forward (a window above layer 0 also starts at position 0 and must
+    /// keep what its predecessor wrote; those callers reset explicitly).</description></item>
+    /// </list>
+    /// Consequently no caller may forward at position 0 and expect model-owned recurrent state to survive:
+    /// a checkpoint taken before position 0 is the zero state, and restoring one and replaying from 0 (the
+    /// MTP decoder's rejected-round replay at slot 0) is unaffected by the reset. Engine callers
+    /// (<c>TextGenerator</c>, <c>GenerationSession</c>, the scheduler) still call this method explicitly at
+    /// a sequence start; that is redundant with the automatic reset, not a substitute the hosts rely on.</para>
     /// <para><b>Why the default throws for recurrent models.</b> A silent no-op default would let a
     /// future recurrent architecture inherit exactly the bug this method fixes, and the failure mode
     /// is a plausible-looking wrong number rather than an exception. So the default is a no-op only
@@ -366,7 +379,6 @@ public interface IModel : IDisposable
     /// <para>Idempotent, and safe to call on a stateless model (does nothing). Does not touch
     /// caller-threaded state containers — those are reset via
     /// <see cref="IRecurrentSequenceState.Reset"/> by whoever owns them.</para>
-    /// <para>Contract (#2531, widening #1789): a forward at <c>positions[0] == 0</c> on the model-owned state resets it itself, whether or not a KV cache is supplied; continuation (same cache, position above 0) and snapshot restore (restore, then forward above position 0) never reset.</para>
     /// </remarks>
     /// <exception cref="NotSupportedException">
     /// The model declares <see cref="RequiresPerSequenceState"/> but has not overridden this method.

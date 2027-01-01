@@ -848,7 +848,7 @@ public sealed partial class VulkanNemotronHTransformerModel : IModel
         int seqLen = tokenIds.Length;
         if (seqLen == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
 
-        // #1786: an uncached forward on the model-owned SSM state that starts at position 0 is a new sequence: drop the
+        // #1786: a forward on the model-owned SSM state that starts at position 0 is a new sequence (with or without a KV cache, #2531): drop the
         // previous prompt's conv history and SSM state before recording (mirrors the CPU host). Threaded state is untouched.
         if (_activeSsm is null && positions[0] == 0)
             ResetSequenceState();

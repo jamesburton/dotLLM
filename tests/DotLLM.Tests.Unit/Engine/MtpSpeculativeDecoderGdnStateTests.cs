@@ -211,40 +211,74 @@ public sealed class MtpSpeculativeDecoderGdnStateTests : IDisposable
     /// <summary>
     /// Issue #475: the TextGenerator shape — prefill the prompt WITH the MTP state, sample
     /// <c>t1</c>, then rounds from <c>t1</c>'s own slot — must leave the trunk's GDN state exactly
-    /// where a serial decode of the same tokens leaves it, and a helper that forwards the start token
-    /// twice (the shape the Vulkan and CUDA E2E helpers had) must be caught.
+    /// where a serial decode of the same tokens leaves it, and a helper that forwards the last prompt
+    /// token twice (the shape the Vulkan and CUDA E2E helpers had) must be caught.
     /// </summary>
     /// <remarks>
     /// Why raw logits and a tight bar: the double forward is one extra GDN step through one token.
-    /// On this fixture it shifts next-token logits by ~1.6e-3 and flips no argmax (measured over
-    /// start tokens 1 and 3, 10-12 tokens, K=3), so the token-level greedy comparison the GPU E2E
-    /// tests make cannot see it, and neither can the Vulkan tolerance (5e-3 + 1e-3·|x|). The correct
-    /// shape lands within ~6e-8 of the serial replay here — replays after a row-n rejection are
-    /// (n+1)-row batches, so not bit-identical — which leaves four orders of magnitude between the
-    /// bar and the mutant.
+    /// It shifts next-token logits by ~1e-3 and need not flip an argmax, so the token-level greedy
+    /// comparison the GPU E2E tests make cannot see it, and neither can the Vulkan tolerance
+    /// (5e-3 + 1e-3·|x|). The correct shape lands within ~1e-7 of the serial replay here — replays
+    /// after a row-n rejection are (n+1)-row batches, so not bit-identical — which leaves orders of
+    /// magnitude between the bar and the mutant.
+    /// <para><b>Why the prompt has two tokens (#2531).</b> The double forward must happen ABOVE
+    /// position 0. A forward at position 0 on the model-owned state is a new sequence and resets the
+    /// recurrent state itself (<see cref="IModel.ResetSequenceState"/>), so re-forwarding a one-token
+    /// prompt at slot 0 restarts the sequence instead of double-advancing it: that shape is no longer
+    /// a mutant at all, and <see cref="DraftAndVerify_ReforwardAtSlotZero_RestartsTheSequence"/> pins
+    /// it as correct behaviour. This test's sensitivity arm used that slot-0 shape until #2531 and
+    /// stopped discriminating (1.5e-8) the moment the hosts reset with a cache.</para>
     /// </remarks>
     [Fact]
     public void DraftAndVerify_PrefillThenRounds_LikeTextGenerator_NextLogitsMatchSerialReplay()
     {
         string path = SyntheticQwen35HybridDenseMtpGguf.Write(
             Path.Combine(_scratch, "qwen35-mtp-gdn-prefill.gguf"), withMtp: true);
-        const int startToken = 1, totalNewTokens = 12, k = 3;
+        int[] prompt = [1, 3];
+        const int totalNewTokens = 12, k = 3;
         const float Bar = 1e-5f;
 
-        var (history, logits) = RunPrefillThenRounds(path, startToken, totalNewTokens, k, doubleForwardStart: false);
+        var (history, logits) = RunPrefillThenRounds(path, prompt, totalNewTokens, k, doubleForwardLastPromptToken: false);
         float[] serial = SerialNextLogits(path, history);
-        Assert.Equal(RunPlainGreedy(path, startToken, history.Count - 1), history);
+        Assert.Equal(RunPlainGreedy(path, prompt, history.Count - prompt.Length), history);
         float correctDiff = MaxAbsDiff(serial, logits);
         _output.WriteLine($"history=[{string.Join(",", history)}] correct shape: max |Δlogit| = {correctDiff:E3}");
         Assert.True(correctDiff <= Bar, $"next-token logits drift {correctDiff:E3} > {Bar:E0} from a serial replay.");
 
-        // Sensitivity: the old helper shape (prefill without the state, then round 1 at slot 0) must
-        // fail the same bar — otherwise the assertion above proves nothing about GDN double-advance.
-        var (mutantHistory, mutantLogits) = RunPrefillThenRounds(path, startToken, totalNewTokens, k, doubleForwardStart: true);
+        // Sensitivity: the old helper shape (the last prompt token forwarded once before round 1 starts at
+        // its own slot) must fail the same bar — otherwise the assertion above proves nothing about GDN
+        // double-advance.
+        var (mutantHistory, mutantLogits) = RunPrefillThenRounds(path, prompt, totalNewTokens, k, doubleForwardLastPromptToken: true);
         float mutantDiff = MaxAbsDiff(SerialNextLogits(path, mutantHistory), mutantLogits);
-        _output.WriteLine($"double-forwarded start: max |Δlogit| = {mutantDiff:E3}");
+        _output.WriteLine($"double-forwarded last prompt token (slot {prompt.Length - 1}): max |Δlogit| = {mutantDiff:E3}");
         Assert.True(mutantDiff > Bar * 10,
-            $"a double-forwarded start token moved logits by only {mutantDiff:E3}; this test no longer discriminates.");
+            $"a double-forwarded prompt token moved logits by only {mutantDiff:E3}; this test no longer discriminates.");
+    }
+
+    /// <summary>
+    /// #2531: position 0 is the start of a sequence, with or without a KV cache. A helper that forwards
+    /// a one-token prompt at slot 0 and then runs round 1 from slot 0 again re-forwards that token, but
+    /// the second forward starts a new sequence: the model-owned GDN state is re-zeroed and the KV row
+    /// overwritten together, so the decode equals a serial replay. Under the pre-#2531 predicate
+    /// (<c>kvCache is null &amp;&amp; positions[0] == 0</c>) the cached slot-0 forward kept the first
+    /// forward's GDN state and this drifts by ~1.6e-3 (the old sensitivity arm's own measurement).
+    /// </summary>
+    [Fact]
+    public void DraftAndVerify_ReforwardAtSlotZero_RestartsTheSequence()
+    {
+        string path = SyntheticQwen35HybridDenseMtpGguf.Write(
+            Path.Combine(_scratch, "qwen35-mtp-gdn-slot0.gguf"), withMtp: true);
+        const float Bar = 1e-5f;
+        foreach (int startToken in new[] { 1, 3 })
+        {
+            var (history, logits) = RunPrefillThenRounds(path, [startToken], totalNewTokens: 12, k: 3, doubleForwardLastPromptToken: true);
+            float diff = MaxAbsDiff(SerialNextLogits(path, history), logits);
+            _output.WriteLine($"start {startToken}: slot-0 re-forward, max |Δlogit| = {diff:E3}");
+            Assert.True(diff <= Bar,
+                $"start {startToken}: a second forward at position 0 continued the previous GDN state (drift {diff:E3} > {Bar:E0}); " +
+                "a position-0 forward on the model-owned state must reset it even with a KV cache (#2531).");
+            Assert.Equal(RunPlainGreedy(path, [startToken], history.Count - 1), history);
+        }
     }
 
     /// <summary>
@@ -267,7 +301,7 @@ public sealed class MtpSpeculativeDecoderGdnStateTests : IDisposable
     // ── Helpers ──────────────────────────────────────────────────────────────
 
     private static (List<int> history, float[] nextLogits) RunPrefillThenRounds(
-        string path, int startToken, int totalNewTokens, int k, bool doubleForwardStart)
+        string path, int[] prompt, int totalNewTokens, int k, bool doubleForwardLastPromptToken)
     {
         using var gguf = GgufFile.Open(path);
         var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
@@ -280,29 +314,35 @@ public sealed class MtpSpeculativeDecoderGdnStateTests : IDisposable
             model.AttentionLayerCount, config.NumKvHeads, config.HeadDim, config.MaxSequenceLength);
         using var mtpState = model.CreateMtpState()!;
 
-        var generatedIds = new List<int> { startToken };
+        var generatedIds = new List<int>(prompt);
+        int[] promptPositions = Enumerable.Range(0, prompt.Length).ToArray();
         int position;
-        if (doubleForwardStart)
+        if (doubleForwardLastPromptToken)
         {
-            // The pre-#475 GPU helper shape: kept only as this test's mutant.
-            using (ITensor _ = model.Forward([startToken], [0], deviceId: -1, kvCache)) { }
-            position = 0;
+            // The pre-#475 GPU helper shape: the last prompt token is forwarded (without the state) before
+            // round 1 starts at that token's own slot and forwards it again. The tokens before it are
+            // prefilled properly, with the state, so the head covers exactly `position` rows and the only
+            // fault in this shape is the second trunk forward of one token.
+            position = prompt.Length - 1;
+            if (position > 0)
+                using (ITensor _ = model.Forward(prompt.AsSpan(0, position), promptPositions.AsSpan(0, position), deviceId: -1, kvCache, adapter: null, mtpState)) { }
+            using (ITensor _ = model.Forward([prompt[position]], [position], deviceId: -1, kvCache)) { }
             // The invariant the GPU helpers now assert must reject this shape outright.
             Assert.ThrowsAny<Xunit.Sdk.XunitException>(() => AssertRoundEntryInvariants(kvCache, mtpState, position));
         }
         else
         {
-            using (ITensor prefill = model.Forward([startToken], [0], deviceId: -1, kvCache, adapter: null, mtpState))
-                generatedIds.Add(ArgMax(prefill, config.VocabSize));
-            position = 1;
+            using (ITensor prefill = model.Forward(prompt, promptPositions, deviceId: -1, kvCache, adapter: null, mtpState))
+                generatedIds.Add(ArgMaxRow(prefill, prefill.Shape[0] - 1, config.VocabSize));
+            position = prompt.Length;
             AssertRoundEntryInvariants(kvCache, mtpState, position);
         }
 
         Span<int> outputBuffer = stackalloc int[k + 1];
         int guard = 0;
-        while (generatedIds.Count - 1 < totalNewTokens && guard++ < totalNewTokens * 4)
+        while (generatedIds.Count - prompt.Length < totalNewTokens && guard++ < totalNewTokens * 4)
         {
-            if (!doubleForwardStart)
+            if (!doubleForwardLastPromptToken)
                 AssertRoundEntryInvariants(kvCache, mtpState, position);
             var result = decoder.DraftAndVerify(
                 model, kvCache, mtpState, pipeline, generatedIds,
@@ -347,24 +387,24 @@ public sealed class MtpSpeculativeDecoderGdnStateTests : IDisposable
     }
 
     private static List<int> RunPlainGreedy(string path, int startToken, int totalNewTokens)
+        => RunPlainGreedy(path, [startToken], totalNewTokens);
+
+    /// <summary>Serial greedy decode after a multi-token prompt, one token per forward (the prompt too).</summary>
+    private static List<int> RunPlainGreedy(string path, int[] prompt, int totalNewTokens)
     {
         using var gguf = GgufFile.Open(path);
         var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
         using var model = (Qwen3HybridDenseTransformerModel)ModelLoader.CreateCpuModelFromGguf(gguf, config);
-
         using var kvCache = new SimpleKvCache(
             model.AttentionLayerCount, config.NumKvHeads, config.HeadDim, config.MaxSequenceLength);
 
-        var seq = new List<int> { startToken };
-        int token = startToken;
-        for (int pos = 0; pos < totalNewTokens; pos++)
+        var seq = new List<int>(prompt);
+        for (int pos = 0; pos < prompt.Length - 1 + totalNewTokens; pos++)
         {
-            using ITensor logits = model.Forward([token], [pos], deviceId: -1, kvCache);
-            int argmax = ArgMax(logits, config.VocabSize);
-            seq.Add(argmax);
-            token = argmax;
+            using ITensor logits = model.Forward([seq[pos]], [pos], deviceId: -1, kvCache);
+            if (pos >= prompt.Length - 1)
+                seq.Add(ArgMax(logits, config.VocabSize));
         }
-
         return seq;
     }
 
@@ -420,6 +460,18 @@ public sealed class MtpSpeculativeDecoderGdnStateTests : IDisposable
 
         var trimmed = generatedIds.Take(totalNewTokens + 1).ToList();
         return (trimmed, rejectionRounds);
+    }
+
+    private static int ArgMaxRow(ITensor tensor, int row, int vocabSize)
+    {
+        unsafe
+        {
+            var span = new ReadOnlySpan<float>((float*)tensor.DataPointer + (long)row * vocabSize, vocabSize);
+            int best = 0;
+            for (int i = 1; i < span.Length; i++)
+                if (span[i] > span[best]) best = i;
+            return best;
+        }
     }
 
     private static int ArgMax(ITensor tensor, int vocabSize)

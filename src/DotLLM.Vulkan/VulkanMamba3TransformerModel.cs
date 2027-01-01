@@ -496,7 +496,7 @@ public sealed partial class VulkanMamba3TransformerModel : IModel
         int seqLen = tokenIds.Length;
         if (seqLen == 0) throw new ArgumentException("tokenIds must be non-empty.", nameof(tokenIds));
 
-        // #1786: an uncached forward on the model-owned state that starts at position 0 is a new sequence: drop the previous
+        // #1786: a forward on the model-owned state that starts at position 0 is a new sequence (with or without a KV cache, #2531): drop the previous
         // prompt's recurrent state first (the CPU host allocates a fresh scratch state per uncached call, so this matches it).
         if (mambaState is null && positions[0] == 0)
             ResetSequenceState();

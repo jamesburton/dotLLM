@@ -2086,10 +2086,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
         // #1786: a forward that starts at position 0 on the model-owned state is a new sequence (with or without a KV cache, #2531): drop the previous prompt's model-owned
         // GDN + conv state first (mirrors the CPU host).
-        if (positions[0] == 0)
+        // A per-request state (ForwardBatch, #2143) is the caller's: it is reset only on the uncached path, as before #2531.
+        if (positions[0] == 0 && (kvCache is null || ReferenceEquals(_activeGdn, _gdnCache)))
         {
             _context.MakeCurrent();
-            _activeGdn.Reset();   // the state this forward reads: per-request (ForwardBatch, #2143) or the model-owned one
+            _activeGdn.Reset();   // the state this forward reads
         }
 
         int hiddenSize = Config.HiddenSize;
