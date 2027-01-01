@@ -32,6 +32,7 @@ baseline, `b87ca7225` = the PrismML llama.cpp fork (CUDA; the only llama.cpp tha
 | Dense Qwen3-4B Q4_K_M (tiled GQA prefill, #1553) | Vulkan, Strix Halo | dotLLM pp512 / pp2048 vs llama.cpp -fa 1 -ub 1024 | ~1.2-1.4 / ~1.2-1.4 (derived from ranges, see 2.9) | [2.9](#29-dense-vulkan-prefill-after-pr-1553-tiled-gqa-flash) |
 | Recursive Flint Q4_1 | CUDA, RTX 3060 12 GB, `--n-cpu-moe` | pp512 / tg64 | 1.00-1.05 / 0.9-1.1 (parity) | [3.1](#31-recursive-flint-q4_1-on-an-rtx-3060-12-gb-cuda-moe-offload) |
 | Ternary Bonsai-2 27B PQ2_0 | CUDA, RTX 3060 | pp512 / tg128 / MTP K=3 | 1.01-1.02 / 1.05-1.06 / 1.11-1.15 (vs PrismML fork) | [3.2](#32-ternary-bonsai-2-27b-pq2_0-cuda-rtx-3060) |
+| Muse Glimmer 1.5 30B INT4 Q4_K, split 39 GPU + 13 CPU layers | CUDA split host vs llama.cpp **Vulkan** `-ngl 39`, RTX 3060 12 GB + Core Ultra 7 155H, 2027-01-01 | pp512 / tg64 | 0.22 / 0.69 (one round; CPU-tail bound) | [3.3](#33-muse-glimmer-15-30b-int4-q4_k-on-an-rtx-3060-12-gb-cuda-split-host) |
 | Nemotron 3.5 Bolt 74B-A9B (AtomicChat quants) | CPU, Core Ultra 7 155H | pp512 / tg128 | 0.22-0.41 / 0.37-1.02 | [4.1](#41-nemotron-35-bolt-74b-a9b-cpu) |
 | Nemotron 3.5 Bolt 24GB + LiLiCorr | Vulkan, Strix Halo | plain / speculative | 1.02-1.04 / 0.74-0.78 | [2.3](#23-nemotron-35-bolt-24gb-vulkan-strix-halo) |
 | Qwen3.6-35B-A3B UD-Q4_K_M | Vulkan, Strix Halo | plain / MTP K=2..4 (opt-in) | 0.88 / 0.62-0.85 (superseded, see 2.4) | [2.4](#24-qwen36-35b-a3b-vulkan-strix-halo) |
@@ -688,6 +689,29 @@ Source: [GPU.md](GPU.md), "Ternary Bonsai-2 27B PQ2_0 on the RTX 3060 (CUDA, #12
 | VRAM, plain bench (MiB) | 7,370 | 7,388 | 1.00 | 8,475 |
 
 Perplexity (wikitext-2, 16 x 512, no BOS): 10.6182 (W2A8 MMA) vs 10.6166 (fork).
+
+### 3.3 Muse Glimmer 1.5 30B INT4 Q4_K on an RTX 3060 12 GB (CUDA split host)
+
+Source: PR for #2411, measured 2027-01-01 on `framework` (RTX 3060 12 GB in a Thunderbolt eGPU, Core Ultra 7 155H, 96 GB). The file is
+14.6 GiB of weights, so neither engine holds it on the card. dotLLM: `dotllm run --device gpu:0 --gpu-layers auto` (39 GPU + 13 CPU
+layers at a 4096-token context, 10,753 of 10,974 MiB usable after the reserve), a 550-token wikitext prompt then 64 greedy tokens,
+`--json` timings. llama.cpp: `llama-bench -dev Vulkan0 -ngl 39 -p 512 -n 64 -r 2`, official b13665 Vulkan build (`868803eb5`);
+**not CUDA**: the only llama.cpp CUDA build on the box (b12189) fails on this file with `unknown pre-tokenizer type`. One round, the
+card exclusive for each arm (checked with `nvidia-smi --query-compute-apps` before and after); the CPU is shared with other work, and
+that alone moved dotLLM's figures by 2x between runs, so treat these as indicative.
+
+| engine, placement | prefill tok/s | decode tok/s |
+|---|---:|---:|
+| llama.cpp b13665 Vulkan, `-ngl 39` | 169.9 +/- 2.9 (pp512) | 6.70 +/- 0.26 (tg64) |
+| dotLLM CUDA split, auto = 39 + 13 (#2411) | 37.6-38.4 (550 tokens, 2 runs); 12.8-20.0 with the box shared | 4.3-4.6 (4 runs); 3.9 with the box shared |
+| dotLLM CUDA split before #2411 (33 + 19, device embedding table, floating-point GEMV) | 27.4 (1 run) | 1.39 (1 run) |
+| dotLLM CPU only, same box | | 2.0-2.1 |
+
+Ratio to llama.cpp Vulkan: **0.22 prefill, 0.69 decode**. Where the time goes (`DOTLLM_CUDA_HYBRID_PROFILE=1`), per decoded token:
+GPU half 76 ms (39 layers, 1.9 ms each; 11.4 ms each before #2411), CPU layers 120 ms (13 layers), CPU head 20 ms. Prefill of 550
+tokens: GPU half 2.3 s, CPU layers 12.0 s. So the 13 CPU layers decide both figures, and dotLLM's CPU prefill on this CPU is the
+known gap of [4.1](#41-nemotron-35-bolt-74b-a9b-cpu) (0.22-0.41x). `--pcore-only` did not help (38.4 / 3.5). Not measured: our
+Vulkan host on this card (it is whole-model resident and the file does not fit), and a second interleaved round.
 
 ## 4. CPU
 
