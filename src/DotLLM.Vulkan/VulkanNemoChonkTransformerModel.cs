@@ -942,7 +942,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         _cmd = _submit.CommandBuffer;
         KernelSupport.HostToComputeBarrier(_cmd);
         _pendingW.Clear(); _pendingR.Clear();
-        _spOn = s_stageProfile && Tc == 1 && Trace is null;
+        _spOn = s_stageProfile && (Tc == 1 || _rows is not null) && Trace is null;   // a batched decode forward is profiled per FORWARD (its rows share every stamp)
         if (_spOn)
         {
             _ts ??= new VulkanStageTimestamps(_device);

@@ -46,9 +46,15 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
         }
     }
 
+    // DOTLLM_NEMOCHONK_VK_BATCH_GROUPED: 1 lets a batched decode forward of 7+ rows take the grouped coopmat expert GEMM (faster at 8 rows? not bit-identical to single-row decode); default off.
+    private static readonly bool s_batchGrouped = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_BATCH_GROUPED") == "1";
+
     private bool GroupedEligible(Layer l, int T, int ffe)
     {
         if (_opt.Activation != NemoChonkVkActivation.F16 || _gUnavailable) return false;
+        // Batched decode rows (#2571) keep the per-row expert kernels: the grouped coopmat GEMM sums in another order, so a row's logits would depend on which other rows share its
+        // batch (it measured 3 of 4 greedy streams departing from their solo text at 8 rows, where 8 x top-10 = 80 routed rows cross the 64-row threshold).
+        if (_rows is not null && !s_batchGrouped) return false;
         int min = GroupedMinRows;
         if (min <= 0 || T * _K < min) return false;
         if ((long)T * _K > MaxGroupedRows) return false;   // the gather dispatches one workgroup per routed row on x (Vulkan's guaranteed limit 65535)

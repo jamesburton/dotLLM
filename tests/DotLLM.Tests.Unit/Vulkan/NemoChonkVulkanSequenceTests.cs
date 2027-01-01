@@ -33,17 +33,23 @@ public sealed class NemoChonkVulkanSequenceTests
 
     private const int Len = 40, P = 24;
 
-    private static Fx Open()
+    private static string Gq8Path => Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_TINY_PARITY_GQ8")
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "test-cache", "nemochonk-tiny-parity-gq8", "nemochonk-tiny-parity-gq8.gguf");
+
+    private static string GroupedPath => Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_TINY_PARITY_GROUPED")
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "test-cache", "nemochonk-tiny-parity-grouped", "nemochonk-tiny-parity-grouped.gguf");
+
+    private static Fx Open(bool q8Dense = false, bool grouped = false)
     {
         NemoChonkVulkanTests.SkipUnlessGpu();
-        string path = NemoChonkVulkanTests.TinyPath;
+        string path = grouped ? GroupedPath : q8Dense ? Gq8Path : NemoChonkVulkanTests.TinyPath;
         Skip.IfNot(System.IO.File.Exists(path), $"tiny nemochonk parity file not generated ({path})");
         var file = GgufFile.Open(path);
         var cfg = GgufModelConfigExtractor.Extract(file.Metadata);
         var dev = VulkanDevice.Create();
         var vk = VulkanNemoChonkTransformerModel.BuildFromGguf(dev, file, cfg, NemoChonkVulkanTests.SpvDir(), new NemoChonkVulkanOptions(NemoChonkVkActivation.F16, 512, AllowF32Weights: true));
         var tok = GgufBpeTokenizerFactory.Load(file.Metadata);
-        int[] enc = tok.Encode(System.IO.File.ReadAllText(Path.Combine(Path.GetDirectoryName(path)!, "tiny-corpus.txt")));
+        int[] enc = tok.Encode(System.IO.File.ReadAllText(Path.Combine(Path.GetDirectoryName(NemoChonkVulkanTests.TinyPath)!, "tiny-corpus.txt")));
         int skip = enc[0] == 1 ? 1 : 0, n = enc.Length - skip;
         var a = new int[Len]; var b = new int[Len]; a[0] = 1; b[0] = 1;
         for (int i = 1; i < Len; i++) { a[i] = enc[skip + (i - 1) % n]; b[i] = enc[skip + (i * 7 + 11) % n]; }   // different content, different prefill/decode split below
@@ -220,6 +226,68 @@ public sealed class NemoChonkVulkanSequenceTests
             for (int s = 0; s < ids.Length; s++) Assert.Equal(-1, FirstDifference(solo[s], got[s]));
         }
         finally { foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>
+    /// (b) on Q8_0 dense projections (the shipped weight type; the parity file above keeps them F32): the batched rows take the multi-column Q8_0 GEMV tile where a single row takes the
+    /// one-column kernel. Measures how close the two are; the criterion is bit identity, and a departure is reported with its KL and argmax agreement.
+    /// </summary>
+    [SkippableFact]
+    public void BatchedDecodeRows_Q8Dense_MatchSingleRows()
+    {
+        using var f = Open(q8Dense: true);
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        int[] pre = [P, 17, 5, 9];
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            var got = Interleaved(f, ids, pre, pairs);
+            int diff = 0, rows = 0, flips = 0; double maxKl = 0;
+            for (int s = 0; s < ids.Length; s++)
+                for (int r = 0; r < solo[s].Length; r++)
+                {
+                    rows++;
+                    if (!solo[s][r].AsSpan().SequenceEqual(got[s][r])) diff++;
+                    maxKl = Math.Max(maxKl, NemoChonkVulkanTests.Kl(solo[s][r], got[s][r]));
+                    if (NemoChonkVulkanTests.Argmax(solo[s][r]) != NemoChonkVulkanTests.Argmax(got[s][r])) flips++;
+                }
+            _output.WriteLine($"Q8 dense: {diff}/{rows} rows differ bitwise, max KL {maxKl:E2}, argmax flips {flips}");
+            Assert.Equal(0, diff);
+        }
+        finally { foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>
+    /// Batched decode rows never take the grouped expert GEMM (another summation order: a row's logits would depend on its batch mates). With the grouped threshold forced down to 4 routed
+    /// rows, a single 4-row chunk takes it (the control: the seam works) and the batched decode forward still does not.
+    /// </summary>
+    [SkippableFact]
+    public void BatchedDecodeRows_StayOnThePerRowExpertKernels()
+    {
+        using var f = Open(grouped: true);
+        f.Vk.GroupedMinRowsOverride = 4;
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            int[] pre = [P, 17, 12, 9];
+            var reqs = new List<SequenceForwardRequest>();
+            for (int s = 0; s < 4; s++)
+                reqs.Add(new SequenceForwardRequest { TokenIds = ids[s].AsMemory(0, pre[s]), Positions = Enumerable.Range(0, pre[s]).ToArray(), KvCache = pairs[s].Item1, SsmState = pairs[s].Item2 as ISsmState, LastTokenLogitsOnly = true });
+            foreach (var t in ((IModel)f.Vk).ForwardBatch(reqs, -1)) t.Dispose();
+            reqs.Clear();
+            for (int s = 0; s < 4; s++)
+                reqs.Add(new SequenceForwardRequest { TokenIds = ids[s].AsMemory(pre[s], 1), Positions = new[] { pre[s] }, KvCache = pairs[s].Item1, SsmState = pairs[s].Item2 as ISsmState, LastTokenLogitsOnly = true });
+            long before = f.Vk.BatchedForwards;
+            foreach (var t in ((IModel)f.Vk).ForwardBatch(reqs, -1)) t.Dispose();
+            Assert.Equal(before + 1, f.Vk.BatchedForwards);
+            Assert.Equal(0, f.Vk.GroupedChunksLastForward);   // the batched decode step took no grouped chunk
+            f.Vk.ResetSequenceState();
+            using (f.Vk.Forward(f.A.AsSpan(0, 8), Enumerable.Range(0, 8).ToArray(), -1, null, lastTokenLogitsOnly: true)) { }
+            Assert.True(f.Vk.GroupedChunksLastForward > 0, "control: an 8-row chunk takes the grouped path at this threshold");
+        }
+        finally { f.Vk.GroupedMinRowsOverride = null; foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
     }
 
     /// <summary>RED ARMS of (b): a per-row state / K-V / position index bug in the batched path changes the logits.</summary>
