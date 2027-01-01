@@ -210,6 +210,13 @@ public static unsafe class NemoChonkOps
     /// <c>p = start + t</c>, when more than <paramref name="topK"/> keys are visible (<c>p + 1 &gt; topK</c>) the score of key <c>j &lt;= p</c> is
     /// <c>sum_h relu(q_h . k_j) * w_h</c> and the <paramref name="topK"/> best keys are written ascending to <paramref name="selected"/>
     /// (<c>[t][topK]</c>) with <paramref name="counts"/><c>[t] = topK</c>; otherwise <c>counts[t] = 0</c> (dense: every visible key).
+    /// <para>
+    /// Tie order (dotLLM's documented choice, NOT llama.cpp parity): every key scoring above the k-th largest score is kept, then keys scoring exactly the
+    /// k-th largest are taken in ASCENDING position until <paramref name="topK"/> are selected. llama.cpp has no tie policy to match: its
+    /// <c>ggml_compute_forward_top_k_f32</c> uses <c>std::partial_sort</c>, which is unstable, so the order among equal scores is implementation-defined.
+    /// Ascending position is deterministic, identical on every host (the Vulkan kernels implement the same rule), and keeps the oldest of the tied keys.
+    /// Guarded by <c>NemoChonkIndexerTieOrderTests</c> (CPU) and <c>NemoChonkVulkanKernelTests</c> (Vulkan).
+    /// </para>
     /// </summary>
     /// <param name="q">Indexer queries <c>[t][heads * dim]</c>.</param>
     /// <param name="w">Per-head weights <c>[t][heads]</c>, already scaled by <c>1 / sqrt(heads * dim)</c>.</param>
@@ -270,7 +277,8 @@ public static unsafe class NemoChonkOps
                     }
                     scores[j] = s;
                 }
-                // k-th largest via a sorted copy, then the keys above it, then ties in ascending position until k are taken.
+                // k-th largest via a sorted copy, then the keys above it, then ties in ascending position until k are taken
+                // (our documented choice: llama.cpp's partial_sort leaves the order among equal scores implementation-defined).
                 var copy = new Span<float>(scores + visible, visible);
                 new ReadOnlySpan<float>(scores, visible).CopyTo(copy);
                 copy.Sort();
@@ -278,11 +286,18 @@ public static unsafe class NemoChonkOps
                 int* sel = c.Sel + (long)r * c.TopK;
                 int n = 0, above = 0;
                 for (int j = 0; j < visible; j++) if (scores[j] > thr) above++;
-                int tiesAllowed = k - above;
+                int tiesAllowed = k - above, tiesSkipped = 0;
+                if (c.Mutant == NemoChonkKernelMutant.IndexerTieDescending)
+                {
+                    int tieAll = 0;
+                    for (int j = 0; j < visible; j++) if (scores[j] == thr) tieAll++;
+                    tiesSkipped = tieAll - tiesAllowed;   // TEST-ONLY: keep the LAST ties instead of the first
+                }
                 for (int j = 0; j < visible && n < k; j++)
                 {
                     float s = scores[j];
                     if (s > thr) sel[n++] = j;
+                    else if (s == thr && tiesSkipped > 0) tiesSkipped--;
                     else if (s == thr && tiesAllowed > 0) { sel[n++] = j; tiesAllowed--; }
                 }
                 c.Counts[r] = n;
@@ -404,4 +419,6 @@ internal enum NemoChonkKernelMutant
     IndexerTopKHalved,
     /// <summary>relu^2 without the <c>16 tanh(x/16)</c> soft clamp.</summary>
     NoReluClamp,
+    /// <summary>Indexer keys scoring exactly the threshold are taken in descending position (the last ties) instead of ascending (#2464 review D3).</summary>
+    IndexerTieDescending,
 }

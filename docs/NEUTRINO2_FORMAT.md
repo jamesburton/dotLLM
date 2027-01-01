@@ -477,6 +477,34 @@ decoders). Tests: `tests/DotLLM.Tests.Unit/Models/Neutrino2/`.
   the external-linear refactor passed the padded GGUF `Out` (201,024) as the head's row count.
   `Inkling2RealModelTests.Nvfp4_MatchesLlamaCppCpu_KlAndGreedy` passes again (KL 0.0041, top-1 97.6%).
 
+## CPU kernels (#2508)
+
+The phase-1 CPU path decoded every weight with scalar code, one row per `Parallel.For` body, into freshly allocated arrays. The
+shipped path keeps the same structure (decode one weight row, dot it with every input row) but:
+
+- **Row decoders are vectorised and bit-identical** to the scalar reference (`Neutrino2Kernels`, AVX2 with an AVX-512 `vpermi2ps`
+  lookup for the nf Mac layouts, and a portable scalar tier): `DecodeNf4RowMac`, `DecodeNf5RowMac`, `DecodeNf4RowServer`,
+  `DecodeNf3RowServer`, `DecodeQ8Row`, `DecodeTrellisBlock`, `ApplyR51`. The trellis kernel stages the block behind its last two
+  bytes on the stack (tail-biting), then per 8 steps: one 16-byte load, a byte shuffle and a variable shift give the eight 16-bit
+  states; one gather reads the state-to-code table, a second the LUT rows; rotation is a variable 32-bit rotate, the four sign bits a
+  `psignb`. Only the sign of a zero weight can differ from the reference (int8 negation has no −0), which no sum can observe. A LUT
+  that contains −128 (none of the released ones does) takes the scalar tier.
+- **Weights are read in place**: the only F32 copy is one row (at most 3072 + 32 floats, 12.4 KB) per worker thread, in a block the
+  model owns (`Neutrino2Cpu.RentTiles`, native memory). No managed allocation per call.
+- **The host thread pool runs them** (`ComputeThreadPool.Dispatch`, rows claimed in chunks from a shared cursor), not `Parallel.For`.
+- **Experts take one dispatch per bank per layer visit** (`GateUpBatch` / `DownBatch`): the gate/up input is rotated once per token
+  instead of once per routed expert, and all routed experts' rows go through one work list (16 dispatches a visit became 2).
+- **EoRA** `B·x` keeps the reference's column-order sum, so it is parallel over the 32 rank rows rather than vectorised along K.
+  A first version used a vector dot there: its 1e-7 differences reached 0.17 on one logit through the discrete expert routing (greedy
+  still identical), which is why the order is kept.
+- The weight pages a run needs are touched once at load (`Neutrino2Cpu.Populate`, about 1-2 s; `DOTLLM_N2_POPULATE=0` skips it).
+- The state-to-code table is pinned and padded by two entries (the gather reads 4 bytes per 2-byte entry); `Neutrino2TrellisHash.Map`
+  is unchanged for the Vulkan and CUDA uploads.
+
+`DOTLLM_N2_CPU_REFERENCE=1` routes every GEMM through the phase-1 scalar path, which stays as the oracle. Not vectorised: the
+single-row embedding lookup (`Row`, one row per token) and non-x86 targets, which run the portable scalar tier. Numbers are in
+[COMPARISONS.md](COMPARISONS.md) section 4.6.
+
 ## CLI and server load path (#2511)
 
 `Neutrino2Resolver.TryResolve` (`Neutrino2Distribution.cs`) turns a directory, a container file or `FermionResearch/Neutrino-2` into a `Neutrino2Distribution`;
@@ -581,6 +609,9 @@ removed once the gate passed; the numbers quoted above for them come from those 
 | `DOTLLM_N2_SIDE_SRC=mac` | router and loop gates from the Mac container instead of the server q8 |
 | `DOTLLM_N2_ATTN_SITES` / `DOTLLM_N2_ATTN_LAYERS` | limit the attention swap (bisection arms) |
 | `DOTLLM_N2_EORA` | `unrotated` (default), `rotated` or `off` |
+| `DOTLLM_N2_CPU_REFERENCE=1` | every Neutrino-2 CPU GEMM through the phase-1 scalar reference path (#2508) |
+| `DOTLLM_N2_TRELLIS_TABLE=1` | decode trellis blocks through a 256 KiB-per-LUT table derived at load from the container LUT and the state map; bit-identical, about +19 % CPU decode, off by default (#2508, COMPARISONS 4.6.1) |
+| `DOTLLM_N2_POPULATE=0` | skip the load-time page touch of the containers (#2508) |
 | `DOTLLM_N2_ORACLE_DIR` | where the gate tests look for the fermion oracle files |
 | `DOTLLM_N2_GROUPS`, `DOTLLM_N2_FERMION_KLD`, `DOTLLM_N2_GREEDY_JSON`, `DOTLLM_N2_CHUNKS`, `DOTLLM_N2_SCORED`, `DOTLLM_N2_NO_NVFP4`, `DOTLLM_N2_MUTANT` | diagnostic test arms (`Neutrino2Inkling2KlTests`) |
 
@@ -590,6 +621,8 @@ removed once the gate passed; the numbers quoted above for them come from those 
 |---|---|
 | `Neutrino2WeightsTests` | synthetic Mac and server containers (offsets, kinds, SHA-256, header hash, `total_bytes`) |
 | `Neutrino2CodecTests` | dense Kronecker matrix for r51; independent tile packers for the nf layouts; a shift register for trellis states; hand values for q8_g64 and the codebook expansion |
+| `Neutrino2KernelTests` | every vectorised row decoder against the scalar reference, bit for bit, per tier (scalar / AVX2 / the `Avx512` tier, which differs from AVX2 only for nf5 Mac): nf4 and nf5 Mac tiles, nf4 and nf3 server rows, q8 with group tails 7 and 20, trellis rates 4-8 (zero-sign-free on the vector tier), full state-table coverage, a −128 LUT, r51 at k 9/3/5/2, and the nf GEMM with EoRA on a synthetic container with 1 and 6 threads (#2508) |
+| `Neutrino2CpuSimdRealFileTests` | local only: each decoder's GEMM on the real containers against the reference GEMM (bit-identical: experts, nf with EoRA and 5-bit, q8, all head tiers), the batched expert path against per-expert calls, and the whole-model gate (`DOTLLM_N2_SIMD_GATE=1`: greedy identical and logits identical to the reference path on the fermion greedy prompts); report-only bench behind `DOTLLM_N2_CPU_BENCH=1` (#2508) |
 | `Neutrino2RealFileTests` | real files: r51+nf against the pre-QAD reference (cosine ≥ 0.98 and LS scale 0.97–1.02 on L00 q and o, with a Qᵀ substitution arm that must fall below 0.5); server SHA-256; Mac tiled nf equals server row-major nf (4- and 5-bit); expanded LUT equals `cb128k`; q8_g64 against Mac f16; `Neutrino2Q8Linear` in-place GEMM vs a scalar decode-then-matmul (router, message-gate down and forget). Resolved via `TestFixtureResolver` (`DOTLLM_NEUTRINO2_MAC` / `DOTLLM_NEUTRINO2_SERVER`); skipped when absent |
 | `Neutrino2TrellisDecodeTests` | Mac `cb128k` entry vs the expanded codebook (all 16,384); the 16-bit code decoder (row, rotation, four sign bits) against hand values; `DotTrellisBlock` vs decode; measured-table SHA-256 pin and bijection; `TrellisCodebookNorm` gives a unit-RMS codebook (real-file pins 0.8648 / 0.8857 in `Neutrino2TrellisRealFileTests`) |
 | `Neutrino2VocabCodecTests` | inverse r51 undoes r51 (with a forward-vs-inverse arm); 3-bit server nf is an LSB-first stream |
