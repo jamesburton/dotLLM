@@ -1230,6 +1230,24 @@ dotLLM's own CPU (there is no llama.cpp Vulkan embedding comparator):
   one run per cell, partly I/O-bound.
 - **dotLLM builds.** Each source states its dotLLM commit; this page does not mix tables from different commits in one row.
 
+#### 2.12.10 Concurrent serving (#2571)
+
+Source: issue #2571, 2027-01-01. Mistral 5 Nano MXFP4-Q8_0, Strix Halo, `dotllm serve --no-ui --device vulkan --ctx-size 4096`, 200 tokens per stream, temperature 0, streaming HTTP clients started together (four distinct short prompts, repeated for 8 streams), ResourceLock `gpu` held. Before this change the server ran one request at a time (`/health` slots 1, total ~33 tok/s at every stream count, the 4th stream's first token at 18.5 s). The scheduler now carries one KV + indexer cache and one recurrent-state set per sequence (70 MiB each at ctx 4096: 40 MiB K/V/indexer F16 plus 30 MiB F32 conv/SSM state, the existing formats, nothing new stored), and a decode step over B sequences is one batched forward where the state-free stages run once over B rows.
+
+| Streams | Total tok/s | Per-stream decode tok/s | Step cost (ms) | First token (all streams) |
+|---|---|---|---|---|
+| 1 | 31.2 | 33.2 | 30 | 0.41 s |
+| 2 | 39.3 | 21.1 | 47 | 0.79 s |
+| 4 | 57.7 | 16.5 | 61 | 1.58 s |
+| 8 | 76.4 | 11.4 | 88 | 3.08 s |
+
+- llama.cpp Vulkan reference from the issue: ~17 tok/s per stream at 4 streams, ~65 total. dotLLM is at 0.89x of that total at 4 streams (57.7 against ~65), not at the >= 65 target. Every stream's text is byte-identical to the same prompt served alone (4 and 8 streams checked).
+- Stage 1 alone (per-sequence state, token-interleaved, no batched forward) measured 29-30 tok/s total at every stream count: the serialisation was gone but nothing was shared.
+- Where the time goes at 4 streams (`DOTLLM_NEMOCHONK_VK_STAGE_PROFILE=1`, GPU timestamps per batched forward): the weight-read stages that do not depend on the routed experts (the SSM projection 7.9 to 11.1 ms, the LM head 3.9 to 4.9 ms, shared expert) grow 1.2 to 1.4x for 4 rows, but the routed-expert matmuls grow 3.3x (up 0.93 to 6.85 ms, down 2.44 to 8.09 ms per token position): four rows route to different experts, so the expert weights are read about four times. That is where the remaining gap to a linear gain is; it needs an expert-grouped batched matmul that is bit-identical to the single-row one.
+- The grouped coopmat expert GEMM (default at >= 64 routed rows) is not used for batched decode rows: its summation order differs from the single-row kernel, and with it 8 streams departed from their solo text (3 of 4 checked prompts) while running at 58 tok/s; per-row expert kernels give identity and 76 tok/s. `DOTLLM_NEMOCHONK_VK_BATCH_GROUPED=1` opts back in.
+- Single stream (same session, three interleaved rounds, cool starts, a build of `origin/dev` against this branch): decode 33.1, 33.2, 33.7 tok/s on dev against 33.3, 33.1, 33.5 on the branch, output byte-identical in all three rounds. The first token for a 23-token prompt is 0.25 s on dev and 0.40 to 0.42 s on the branch (the scheduler path prefills through the per-sequence state; the serial generator's prompt cache no longer serves this host).
+- Not done: prefill of several prompts is serial (about 0.4 s each), so 8 streams wait 3 s for the last first token; a batched prefill would remove it.
+
 ### 2.13 Qwen4-35B-A3B UD-Q4_K_M, decode at depth, Vulkan, Strix Halo
 
 Source: issue #2239 (the 8K decode item), 2026-12-30 12:40-13:12 UTC. Model: `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_M` (two shards). dotLLM `origin/dev`

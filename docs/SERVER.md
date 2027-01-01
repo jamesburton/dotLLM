@@ -1766,6 +1766,8 @@ Vulkan hybrid models (Qwen3.5 / Tev1, Qwen3.6) serve through the serial per-requ
 (N >= 5) to serve them through the continuous-batch scheduler instead: measured on Tev1-4B, aggregate decode throughput at 8 concurrent
 streams is +73% (102 vs 59 tok/s), parity at 4 or fewer and for a single stream. It is off when MTP (default-on for embedded-head models) or a draft model is active, and a
 repeated identical prompt is slower than on the serial path (which has the whole-prompt cache). `DOTLLM_VK_SCHEDULER=0|1` overrides the hint.
+
+**`nemochonk` (Mistral 5 Nano) serves through the scheduler by default** (#2571), with no `--expected-concurrency` needed: each sequence owns a device KV + lightning-indexer cache and a recurrent-state set (70 MiB at ctx 4096 for the MXFP4-Q8_0 file; the startup log prints the figure), the slot count is the number of sequences that fit in free device memory (admission never spills), capped by `DOTLLM_VK_SCHEDULER_MAX_SEQS` (default 8). Decode steps over 2 to 8 sequences run as one batched forward (`DOTLLM_NEMOCHONK_VK_BATCH_DECODE=0` runs each row alone; the logits are bit-identical either way). `DOTLLM_VK_SCHEDULER=0` restores the serial generator. Measured totals are in COMPARISONS 2.12.10.
 # Multi-session recurrent prefix caching (#1033)
 
 For serialized agent workloads that alternate between conversations, configure independent
