@@ -332,11 +332,12 @@ extern "C" __global__ void __launch_bounds__(256) olala_route(
         float cw[16]; int ci[16];   // K <= 16
         for (int k = 0; k < K; ++k)
         {
+            // Total selection (#2543): only scores strictly above -inf compete (NaN and -inf never do); a chosen entry is marked -inf.
             float best = -INFINITY; int bi = 0x7fffffff;
             for (int e = lane; e < E; e += 32)
             {
                 float v = sc[e];
-                if (v > best || (v == best && e < bi)) { best = v; bi = e; }
+                if (v > -INFINITY && (v > best || (v == best && e < bi))) { best = v; bi = e; }
             }
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1)
@@ -344,6 +345,20 @@ extern "C" __global__ void __launch_bounds__(256) olala_route(
                 float ov = __shfl_xor_sync(0xffffffffu, best, o);
                 int oi = __shfl_xor_sync(0xffffffffu, bi, o);
                 if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
+            }
+            if (bi == 0x7fffffff)
+            {
+                // Every remaining score is NaN or -inf: the lowest expert not chosen yet, with a NaN weight so the non-finite refusal downstream fires. bi is warp-uniform here.
+                int pick = 0;
+                for (int q = 0; q < E; ++q)
+                {
+                    bool used = false;
+                    for (int j = 0; j < k && j < 16; ++j) if (ci[j] == q) used = true;
+                    if (!used) { pick = q; break; }
+                }
+                bi = pick;
+                if (lane == 0) sig[bi] = __int_as_float(0x7FC00000);
+                __syncwarp();
             }
             if (k < 16) { ci[k] = bi; cw[k] = sig[bi]; }
             chosenSum += sig[bi];
