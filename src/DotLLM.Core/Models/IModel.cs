@@ -355,8 +355,9 @@ public interface IModel : IDisposable
     /// recurrent state that precedes it is by definition the zero state. So a forward on the MODEL-OWNED state
     /// whose first position is 0 resets that state itself before reading it, <b>with or without a KV cache</b>
     /// (a fresh cache, a rewound one, or none). The rule keys on the position alone, never on the cache's
-    /// identity or length, so re-forwarding position 0 restarts the sequence (the KV rows are overwritten
-    /// and the recurrent state re-zeroed together). What never resets:
+    /// identity or length, so on a host whose cache accepts a rewrite at 0, re-forwarding position 0
+    /// restarts the sequence (the KV rows are overwritten and the recurrent state re-zeroed together).
+    /// What never resets:
     /// <list type="bullet">
     /// <item><description>a forward that starts above position 0 (continuation, and the forward that follows
     /// <see cref="RestoreRecurrentState"/> or a prefix-snapshot restore);</description></item>
@@ -369,7 +370,8 @@ public interface IModel : IDisposable
     /// a checkpoint taken before position 0 is the zero state, and restoring one and replaying from 0 (the
     /// MTP decoder's rejected-round replay at slot 0) is unaffected by the reset. Engine callers
     /// (<c>TextGenerator</c>, <c>GenerationSession</c>, the scheduler) still call this method explicitly at
-    /// a sequence start; that is redundant with the automatic reset, not a substitute the hosts rely on.</para>
+    /// a sequence start, before the restore-or-prefill decision; the automatic reset is the backstop for
+    /// direct <c>Forward</c> callers (tests, probes, benchmarks), which is where #2531 bit.</para>
     /// <para><b>Why the default throws for recurrent models.</b> A silent no-op default would let a
     /// future recurrent architecture inherit exactly the bug this method fixes, and the failure mode
     /// is a plausible-looking wrong number rather than an exception. So the default is a no-op only
