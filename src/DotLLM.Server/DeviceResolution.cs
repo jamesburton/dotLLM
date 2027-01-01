@@ -285,11 +285,11 @@ public static class DeviceModelLoader
 
     /// <summary>
     /// Loads a Neutrino-2 model (#2511) on exactly <paramref name="canonicalDevice"/>: <c>cpu</c> (the Inkling 2 CPU host) or <c>vulkan</c> / <c>vulkan:N</c>
-    /// (the Vulkan Inkling 2 host), both reading the two containers in place with no GGUF. CUDA is refused until #2510 lands. The returned model owns the containers.
+    /// (the Vulkan Inkling 2 host), or <c>gpu:N</c> (the CUDA Inkling 2 host, #2510), all reading the two containers in place with no GGUF. The returned model owns the containers.
     /// </summary>
     /// <param name="dist">The resolved distribution.</param>
     /// <param name="config">The config from <see cref="Neutrino2Distribution.LoadSkeleton"/>.</param>
-    /// <param name="canonicalDevice"><c>cpu</c>, <c>vulkan</c> or <c>vulkan:N</c>.</param>
+    /// <param name="canonicalDevice"><c>cpu</c>, <c>gpu:N</c>, <c>vulkan</c> or <c>vulkan:N</c>.</param>
     /// <param name="threading">CPU threading.</param>
     /// <param name="log">Informational messages.</param>
     /// <returns>The model and its KV-cache factory (null for the CPU model).</returns>
@@ -298,13 +298,18 @@ public static class DeviceModelLoader
     {
         var spec = DeviceSpec.Parse(canonicalDevice);
         if (spec.Kind == DeviceKind.Auto) throw new ArgumentException("LoadExactNeutrino2 needs a concrete device, not 'auto'.", nameof(canonicalDevice));
-        if (spec.Kind == DeviceKind.Cuda)
-            throw new NotSupportedException("Neutrino-2 has no CUDA host yet (epic #2494, issue #2510); it runs on --device cpu and --device vulkan.");
         var mac = DotLLM.Models.Neutrino2.Neutrino2Weights.Open(dist.MacPath);
         DotLLM.Models.Neutrino2.Neutrino2Weights? srv = null;
         try
         {
             srv = DotLLM.Models.Neutrino2.Neutrino2Weights.Open(dist.ServerPath);
+            if (spec.Kind == DeviceKind.Cuda)
+            {
+                // #2510: the CUDA Inkling 2 host with the in-place Neutrino-2 decoders. A load that does not fit is refused by name (never spilled, never the CPU).
+                log($"CUDA inference (gpu:{spec.Ordinal}), Neutrino-2 read in place from {Path.GetFileName(dist.MacPath)} + {Path.GetFileName(dist.ServerPath)} (no GGUF)");
+                var (m, kv) = DotLLM.Cuda.CudaModelLoader.CreateNeutrino2(config, mac, srv, spec.Ordinal);
+                return (m, kv);
+            }
             if (spec.Kind == DeviceKind.Vulkan)
             {
                 var vkDev = VulkanDeviceFor(spec);

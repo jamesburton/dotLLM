@@ -485,6 +485,14 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             l.VCache = Grow(l.VCache, R16((long)cap * _hd * 2), (long)_kvCapacity * _hd * 2);
             l.IKCache = Grow(l.IKCache, R16((long)cap * _id * 2), (long)_kvCapacity * _id * 2);
         }
+        if (_layers.Any(l => !l.IsSsm))
+        {
+            // Split-indexer key scratch (#2517 depth): 2 B per context position and row, for the small-row chunks only. Nothing to preserve: every selection rewrites it.
+            if (_ikeys is not null) { _deviceBytes -= _ikeys.Size; _owned.Remove(_ikeys); _ikeys.Dispose(); }
+            _ikStride = (cap + 1) / 2;
+            _ikeys = Own(_device.AllocateDeviceLocal(Math.Max(16, (long)Math.Min(_chunk, IndexerSplitMaxRows) * _ikStride * 4)));
+            _deviceBytes += _ikeys.Size;
+        }
         _kvCapacity = cap;
         foreach (var k in _kernels.Values) k.InvalidateDescriptorCache();
     }
@@ -685,6 +693,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     /// </summary>
     // DOTLLM_NEMOCHONK_VK_STAGE_PROFILE: 1 prints a per-stage GPU-timestamp table of the nemochonk Vulkan decode forward (single-token chunks) to stderr at process exit; diagnostic, off by default.
     private static readonly bool s_stageProfile = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_STAGE_PROFILE") == "1";
+    // DOTLLM_NEMOCHONK_VK_STAGE_DETAIL: 1 labels the hyper-connection read stamps of the nemochonk Vulkan stage profile per layer (hc_read.A<layer> / .F<layer>, s = SSM, a = attention layer), to tell a stage's own cost from time charged to the stamp after it; diagnostic, off by default.
+    private static readonly bool s_stageDetail = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_STAGE_DETAIL") == "1";
     private VulkanStageTimestamps? _ts;
     private bool _spOn, _spHooked;
     // Host-side wall clock of the profiled decode forwards (#2517 round 2): record, final submit+wait, logits download+check, whole forward, gap between forwards.
@@ -862,7 +872,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             bool routeBeforeRead = earlyRoute && Mutant == NemoChonkVkMutant.RouteBeforeMoeRead;   // TEST-ONLY mutant: the router reads _moeIn before this layer's read wrote it
             if (routeBeforeRead) RecordRouteAndLatentDown(l, Tc);
             if (l.IsMoe && !lateRoute) HcRead(l.MoeRead!, l.PreExpNorm!, _moeIn, Tc);
-            Sp("hc_read");
+            Sp(s_stageDetail ? $"hc_read.A{l.Index:D2}{(l.IsSsm ? "s" : "a")}" : "hc_read");
             if (earlyRoute && !routeBeforeRead) RecordRouteAndLatentDown(l, Tc);
             if (earlyRoute) EarlyRouteLayers++;
             if (l.IsSsm) RecordSsm(l, Tc); else RecordAttention(l, Tc, basePos);
@@ -871,7 +881,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             if (l.HasFfn)
             {
                 if (l.IsMoe && lateRoute) HcRead(l.MoeRead!, l.PreExpNorm!, _moeIn, Tc);
-                HcRead(l.FfnRead!, l.FfnNorm!, _cur, Tc); Sp("hc_read");
+                HcRead(l.FfnRead!, l.FfnNorm!, _cur, Tc); Sp(s_stageDetail ? $"hc_read.F{l.Index:D2}{(l.IsSsm ? "s" : "a")}" : "hc_read");
                 if (l.IsMoe) RecordMoe(l, Tc, routed: earlyRoute); else RecordDense(l, Tc);
                 TraceBuf($"ffn_out-{l.Index}", _mix, Tc, _hidden);
                 HcWrite(l.FfnMix!, l.FfnWrite!, _mix, Tc); Sp("hc_write");
@@ -1001,6 +1011,50 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     internal static string IndexerKernelName(int rows, bool forceLegacy, uint maxComputeSharedMemory) =>
         rows <= IndexerCachedMaxRows && !forceLegacy && maxComputeSharedMemory >= IndexerCachedLdsBytes ? "nemochonk_indexer_select" : "nemochonk_indexer_select_leg";
 
+    /// <summary>Most rows of a chunk that take the split indexer (#2517 depth); its key scratch is this many rows of 2 B per context position.</summary>
+    internal const int IndexerSplitMaxRows = 8;
+    private const int IndexerKeyWordsPerGroup = 128;   // nemochonk_indexer_keys.glsl WPG
+
+    // DOTLLM_NEMOCHONK_VK_INDEXER_SPLIT: 0 restores the one-workgroup indexer kernel of the nemochonk Vulkan decode forward (LDS score cache, #2519); default 1 = scores stored as 16-bit keys by many workgroups, then a one-workgroup selection (same selected keys, flat with depth).
+    private static readonly bool s_indexerSplit = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_INDEXER_SPLIT") != "0";
+
+    /// <summary>Per-instance switch of the split indexer (default from <c>DOTLLM_NEMOCHONK_VK_INDEXER_SPLIT</c>); a test seam for the A/B against the one-workgroup kernel.</summary>
+    internal bool SplitIndexer { get; set; } = s_indexerSplit;
+
+    /// <summary>True when a chunk of <paramref name="T"/> rows takes the split indexer with the current switches.</summary>
+    internal bool SplitIndexerTaken(int T) => SplitIndexer && !s_indexerLegacy && T <= IndexerSplitMaxRows && _ikeys is not null;
+
+    /// <summary>Test hook (#2517): indexer selections recorded as keys + pick since construction.</summary>
+    internal long SplitIndexerDispatches { get; private set; }
+
+    /// <summary>Bytes of the split indexer's 16-bit key scratch (2 B per context position and row, shared by every attention layer); 0 before the first attention capacity.</summary>
+    internal long SplitIndexerKeyBytes => _ikeys?.Size ?? 0;
+
+    private VulkanDevice.Buffer? _ikeys;   // [min(chunk, IndexerSplitMaxRows)][_ikStride] words: two 16-bit order keys per word
+    private int _ikStride;
+
+    /// <summary>Most rows of a chunk that take the four-wave attention kernel (#2517 depth): decode / small-row chunks; prefill keeps one wave per (head, row).</summary>
+    internal const int MqaMultiWaveMaxRows = 8;
+
+    /// <summary>LDS the four-wave attention kernel declares (query 2,048 B + F32 scores 8,192 B + staged key list 8,192 B + 256 B of reduction scratch); keep in step with nemochonk_mqa_mw.glsl.</summary>
+    internal const uint MqaMultiWaveLdsBytes = 18688;
+
+    // DOTLLM_NEMOCHONK_VK_MQA_WAVES: 0 restores the one-wave-per-head attention kernel of the nemochonk Vulkan decode forward; default 1 = four waves per head (staged key list, one P.V pass) for chunks of up to 8 rows on 64-lane-subgroup devices. Same result bit for bit.
+    private static readonly bool s_mqaWaves = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_MQA_WAVES") != "0";
+
+    /// <summary>Per-instance switch of the four-wave attention kernel (default from <c>DOTLLM_NEMOCHONK_VK_MQA_WAVES</c>); a test seam for the bit-identity A/B.</summary>
+    internal bool MqaMultiWave { get; set; } = s_mqaWaves;
+
+    /// <summary>
+    /// Whether a chunk of <paramref name="rows"/> rows takes the four-wave attention kernel: small chunks only, head dim up to 512, a device whose subgroups are 64 lanes
+    /// (the kernel reproduces the one-wave kernel's softmax reduction from one subgroup) and that offers its <see cref="MqaMultiWaveLdsBytes"/> of shared memory.
+    /// </summary>
+    internal static bool MqaMultiWaveFor(int rows, bool enabled, int headDim, uint subgroupSize, uint maxComputeSharedMemory) =>
+        enabled && rows <= MqaMultiWaveMaxRows && headDim <= 512 && subgroupSize == 64 && maxComputeSharedMemory >= MqaMultiWaveLdsBytes;
+
+    /// <summary>Test hook (#2517): attention dispatches recorded through the four-wave kernel since construction.</summary>
+    internal long MqaMultiWaveDispatches { get; private set; }
+
     private void RecordAttention(Layer l, int T, int basePos)
     {
         Gemv(l.Q, _cur, _aq, T); LoraDense(l, S.AttnQ, l.Q, _cur, _aq, T);
@@ -1022,15 +1076,34 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             Gemv(l.IdxProj!, _cur, _iw, T); LoraDense(l, S.IndexerProj, l.IdxProj!, _cur, _iw, T);  // before the 1/sqrt scale
             // #2519: decode / small-row chunks use the LDS score-cache kernel (32 KB of LDS per workgroup, fine at one or a few rows); long prefill chunks keep the
             // 5-pass recompute kernel, whose 5 KB of LDS leaves the occupancy that many concurrent rows need.
+            uint idxMut = Mutant == NemoChonkVkMutant.IndexerTopKHalved ? 1u : 0u;
+            if (SplitIndexerTaken(T))
+            {
+                // #2517 depth: the scores as 16-bit keys from many workgroups (256 keys each), then a one-workgroup selection that re-scores only the boundary bin in
+                // exact F32. The one-workgroup kernel scores every visible key from 256 lanes: linear in the context and ~35x under the device's bandwidth at 16K.
+                uint[] ipush = [(uint)T, (uint)basePos, (uint)_ih, (uint)_id, (uint)_topK, F(1f / MathF.Sqrt((float)_ih * _id)), idxMut, (uint)_ikStride];
+                uint blocks = (uint)(((basePos + T + 1) / 2 + IndexerKeyWordsPerGroup - 1) / IndexerKeyWordsPerGroup);
+                Run(Kernel("nemochonk_indexer_keys", 4, 8), 1u << 3, ipush, blocks, (uint)T, 1, _iq, _iw, l.IKCache!, _ikeys!);
+                Run(Kernel("nemochonk_indexer_pick", 6, 8), (1u << 4) | (1u << 5), ipush, (uint)T, 1, 1, _iq, _iw, l.IKCache!, _ikeys!, _sel, _cnt);
+                SplitIndexerDispatches++;
+            }
+            else
+            {
             var sel = Kernel(IndexerKernelName(T, s_indexerLegacy, _device.MaxComputeSharedMemorySize), 5, 7);
             Run(sel, (1u << 3) | (1u << 4),
-                [(uint)T, (uint)basePos, (uint)_ih, (uint)_id, (uint)_topK, F(1f / MathF.Sqrt((float)_ih * _id)), Mutant == NemoChonkVkMutant.IndexerTopKHalved ? 1u : 0u],
+                [(uint)T, (uint)basePos, (uint)_ih, (uint)_id, (uint)_topK, F(1f / MathF.Sqrt((float)_ih * _id)), idxMut],
                 (uint)T, 1, 1, _iq, _iw, l.IKCache!, _sel, _cnt);
+            }
             Sp("attn_indexer");
         }
-        var at = Kernel("nemochonk_mqa", 6, 7);
-        Run(at, 1u << 5, [(uint)T, (uint)basePos, (uint)_nh, (uint)_hd, F(Mutant == NemoChonkVkMutant.MqaScaleByHeadDim ? 1f / _hd : 1f / MathF.Sqrt(_hd)), (uint)_topK, anySparse ? 1u : 0u], (uint)_nh, (uint)T, 1,
-            _aq, l.KCache!, l.VCache!, _sel, _cnt, _att);
+        uint[] apush = [(uint)T, (uint)basePos, (uint)_nh, (uint)_hd, F(Mutant == NemoChonkVkMutant.MqaScaleByHeadDim ? 1f / _hd : 1f / MathF.Sqrt(_hd)), (uint)_topK, anySparse ? 1u : 0u];
+        if (MqaMultiWaveFor(T, MqaMultiWave, _hd, _device.SubgroupSize, _device.MaxComputeSharedMemorySize))
+        {
+            // #2517 depth: four waves per (head, row) instead of one, the indexer list staged in shared memory and P.V in one pass over the keys. Bit-identical.
+            Run(Kernel("nemochonk_mqa_mw", 6, 7), 1u << 5, apush, (uint)_nh, (uint)T, 1, _aq, l.KCache!, l.VCache!, _sel, _cnt, _att);
+            MqaMultiWaveDispatches++;
+        }
+        else Run(Kernel("nemochonk_mqa", 6, 7), 1u << 5, apush, (uint)_nh, (uint)T, 1, _aq, l.KCache!, l.VCache!, _sel, _cnt, _att);
         TraceBuf($"attn_out-{l.Index}", _att, T, _nh * _hd); Sp("attn_mqa");
         Gemv(l.Out, _att, _mix, T); LoraDense(l, S.AttnOutput, l.Out, _att, _mix, T); Sp("attn_out");
     }
