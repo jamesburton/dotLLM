@@ -26,8 +26,9 @@ public sealed class CudaMuseGlimmerHybridPathTests : IDisposable
     private readonly string _path;
     private readonly bool _deviceEmbed = HybridTransformerModel.DeviceEmbeddingTable, _legacy = HybridTransformerModel.LegacyDecodeGemv;
 
-    // Bands on this fixture (logit scale 0.05, cap 30): the F16 GPU half against the F32 CPU host, and the separation a wrong path must exceed.
-    private const double CpuBand = 2.5e-1, Separation = 1.0;
+    // Bands on this fixture (logit scale 0.05, cap 30, max abs logit 0.69): the F16 GPU half is 1.2e-4 from the F32 CPU host on an RTX 3060, and the
+    // two mutants land at 4.5e-2 and 8.1e-2, so a wrong path must exceed 10x the parity band.
+    private const double CpuBand = 2e-3, Separation = 2e-2;
 
     public CudaMuseGlimmerHybridPathTests(ITestOutputHelper output)
     {
@@ -92,7 +93,7 @@ public sealed class CudaMuseGlimmerHybridPathTests : IDisposable
     }
 
     /// <summary>Split host with <paramref name="gpuLayers"/> on the GPU; returns the last row and the two path counters.</summary>
-    private (float[] Logits, long HostEmbedForwards, long MmqProjections) Hybrid(int gpuLayers, int prefill)
+    private (float[] Logits, long HostEmbedForwards, long MmqProjections, bool DeviceTable) Hybrid(int gpuLayers, int prefill)
     {
         var gguf = GgufFile.Open(_path);
         var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
@@ -102,7 +103,7 @@ public sealed class CudaMuseGlimmerHybridPathTests : IDisposable
         {
             using var cache = kv!(MuseGlimmerGgufTests.Prompt.Length + 8);
             float[] logits = Run(h, cache, prefill);
-            return (logits, h.HostEmbeddingForwards, h.MmqDecodeProjections);
+            return (logits, h.HostEmbeddingForwards, h.MmqDecodeProjections, h.HasDeviceEmbeddingTable);
         }
     }
 
@@ -120,8 +121,34 @@ public sealed class CudaMuseGlimmerHybridPathTests : IDisposable
         _out.WriteLine($"max|logit| = {MaxAbs(cpu):E3}; host gather vs CPU host = {dCpu:E3}; host gather vs device table = {dAb:E3}");
         Assert.Equal(1, host.HostEmbedForwards);      // the default gathers on the host ...
         Assert.Equal(0, device.HostEmbedForwards);    // ... and the switch really restores the device table
+        Assert.False(host.DeviceTable);
+        Assert.True(device.DeviceTable);
         Assert.True(dCpu < CpuBand, $"host gather vs CPU host: {dCpu:E3}");
         Assert.True(dAb < CpuBand / 10, $"host gather vs device table: {dAb:E3}");
+    }
+
+    /// <summary>
+    /// The auto split must charge the forward state the host really builds: F16 activations only (no F32 twin, CLAUDE.md precision rule 1) and the
+    /// F16 dequant scratch only. Before #2411 the host allocated ten unused F32 buffers per chunk and the planner also reserved an F32 dequant scratch.
+    /// </summary>
+    [SkippableFact]
+    public void Planner_ChargesTheForwardStateTheHostBuilds_F16Only()
+    {
+        Skip.IfNot(CudaPresent(), "No CUDA GPU available");
+        using var gguf = GgufFile.Open(_path);
+        var config = GgufModelConfigExtractor.Extract(gguf.Metadata);
+        var m = CudaAutoSplit.Measure(gguf, config, 0);
+        var (model, _) = CudaModelLoader.CreateForGpuLayers(gguf, config, 2, 0, ThreadingConfig.Auto, null, null, null, null);
+        using var h = Assert.IsType<HybridTransformerModel>(model);
+        long q = (long)config.NumAttentionHeads * config.HeadDim, kv = (long)config.NumKvHeads * config.HeadDim;
+        long f16Elements = 3L * config.HiddenSize + 2 * q + 2 * kv + 3L * config.IntermediateSize + Math.Max(Math.Max(q, config.IntermediateSize), config.HiddenSize);
+        long f16Only = f16Elements * sizeof(ushort) + 2 * sizeof(int);
+        long largestProjection = Math.Max(Math.Max(q, kv) * config.HiddenSize, (long)config.IntermediateSize * config.HiddenSize);
+        _out.WriteLine($"per token: host {h.GpuActivationBytesPerToken}, planner {m.ActivationBytesPerToken}, F16-only {f16Only}; lazy scratch: host {h.GpuPendingLazyScratchBytes}, planner {m.PendingLazyBytes}");
+        Assert.Equal(h.GpuActivationBytesPerToken, m.ActivationBytesPerToken);
+        Assert.Equal(h.GpuPendingLazyScratchBytes, m.PendingLazyBytes);
+        Assert.InRange(h.GpuActivationBytesPerToken, f16Only, f16Only + 4096L * sizeof(ushort));   // + the LoRA rank columns, F16
+        Assert.Equal(largestProjection * sizeof(ushort), h.GpuPendingLazyScratchBytes);               // the F16 dequant scratch, no F32 one
     }
 
     [SkippableFact]

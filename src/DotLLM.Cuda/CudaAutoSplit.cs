@@ -201,7 +201,7 @@ public static class CudaAutoSplit
     /// Brings up the CUDA runtime and the hybrid's fixed forward buffers exactly as <see cref="HybridTransformerModel.LoadFromGguf"/>
     /// does, reads free memory, sizes the weights, and tears it all down.
     /// </summary>
-    private static Measurement Measure(GgufFile gguf, ModelConfig config, int deviceId)
+    internal static Measurement Measure(GgufFile gguf, ModelConfig config, int deviceId)
     {
         string ptxDir = CudaKernels.ResolveAndValidatePtxDirectory(null);
         using var context = CudaContext.Create(deviceId);

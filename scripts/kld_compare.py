@@ -1,7 +1,8 @@
 """Compare dotLLM full-vocab logits (DOTLLM_PPL_LOGITS_DUMP) against llama.cpp --kl-divergence-base (kld.bin).
 
-usage: kld_compare.py kld.bin dot_logits.bin [max_chunks] [--scored-only]
+usage: kld_compare.py kld.bin dot_logits.bin [max_chunks] [--scored-only] [--rows START COUNT]
 --scored-only: dot_logits.bin was written with DOTLLM_PPL_LOGITS_DUMP_SCORED_ONLY=1 (only rows [n_ctx/2, n_ctx-2] of each window).
+--rows START COUNT (with --scored-only): dot_logits.bin holds only COUNT scored rows of each window, starting at scored row START.
 Reports per-window and overall: top-1 agreement, mean KL(llama || dotLLM), mean |dNLL|, PPL of both on the targets.
 llama.cpp stores log-probs as uint16 levels between (max_logit-16) and max_logit, so KL is exact up to that 16-nat floor.
 """
@@ -10,6 +11,11 @@ import numpy as np
 
 scored_only = '--scored-only' in sys.argv
 sys.argv = [a for a in sys.argv if a != '--scored-only']
+row_start, row_count = 0, None
+if '--rows' in sys.argv:
+    i = sys.argv.index('--rows')
+    row_start, row_count = int(sys.argv[i + 1]), int(sys.argv[i + 2])
+    del sys.argv[i:i + 3]
 kld, dot = sys.argv[1], sys.argv[2]
 with open(kld, 'rb') as f:
     assert f.read(8) == b'_logits_'
@@ -19,6 +25,11 @@ with open(kld, 'rb') as f:
     first = n_ctx // 2
     rows = n_ctx - 1 - first
     data = np.fromfile(f, dtype=np.uint16, count=n_chunk * rows * nv).reshape(n_chunk, rows, nv)
+if row_count is not None:
+    assert scored_only, '--rows needs --scored-only'
+    data = data[:, row_start:row_start + row_count]
+    first += row_start
+    rows = data.shape[1]
 print(f'n_ctx={n_ctx} n_vocab={n_vocab} n_chunk={n_chunk} rows/chunk={rows}')
 dl = np.memmap(dot, dtype=np.float32, mode='r')
 if scored_only:

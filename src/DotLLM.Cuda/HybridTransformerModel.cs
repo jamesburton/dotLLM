@@ -95,6 +95,12 @@ public sealed unsafe class HybridTransformerModel : IModel
 
     /// <summary>Test seam (#2411): forwards whose embedding rows were gathered on the host / decode projections that took the MMQ GEMV.</summary>
     internal long HostEmbeddingForwards, MmqDecodeProjections;
+    /// <summary>Test seam (#2411): what the GPU half's forward state allocates per token of capacity, and its not-yet-allocated lazy scratch.</summary>
+    internal long GpuActivationBytesPerToken => _gpuState.ActivationBytesPerToken;
+    /// <inheritdoc cref="GpuActivationBytesPerToken"/>
+    internal long GpuPendingLazyScratchBytes => _gpuState.PendingLazyScratchBytes;
+    /// <summary>Test seam (#2411): whether a device copy of the token-embedding table exists.</summary>
+    internal bool HasDeviceEmbeddingTable => _gpuWeights.TokenEmbedDevice != 0;
     /// <summary>Test-only mutant (#2411): the host gather reads the row of token id + 1.</summary>
     internal static bool HostEmbedRowOffByOneMutant;
     /// <summary>Test-only mutant (#2411): the MMQ decode GEMV reads the pre-quantized activation scratch without refreshing it.</summary>
