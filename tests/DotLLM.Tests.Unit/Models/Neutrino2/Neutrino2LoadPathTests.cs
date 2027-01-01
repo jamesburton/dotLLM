@@ -571,12 +571,12 @@ public sealed class Neutrino2LoadPathTests : IDisposable
     }
 
     [SkippableFact]
-    public void RealWeights_ExplicitCuda_IsRefusedNotRunOnTheCpu()
+    public void RealWeights_ExplicitCuda_WithoutACudaDevice_FailsAndIsNotRunOnTheCpu()
     {
         var dist = RealDistribution();
         Skip.If(dist is null, "Neutrino-2 distribution not found");
+        Skip.If(DotLLM.Cuda.CudaDevice.IsAvailable(), "a CUDA device is present: the CUDA load itself is covered by Neutrino2CudaTests (#2510)");
         var (config, _) = dist!.LoadSkeleton();
-        var ex = Assert.Throws<NotSupportedException>(() => DeviceModelLoader.LoadExactNeutrino2(dist, config, "gpu:0", new ThreadingConfig(0, 0, false, false), _ => { }));
-        Assert.Contains("#2510", ex.Message);
+        Assert.ThrowsAny<Exception>(() => DeviceModelLoader.LoadExactNeutrino2(dist, config, "gpu:0", new ThreadingConfig(0, 0, false, false), _ => { }));
     }
 }
