@@ -16,7 +16,7 @@ internal enum Neutrino2Tier
     Scalar,
     /// <summary>AVX2 (256-bit).</summary>
     Avx2,
-    /// <summary>AVX-512F table lookups where one beats the AVX2 form (the 32-level nf5 table); AVX2 elsewhere.</summary>
+    /// <summary>AVX-512F table lookup in the nf5 Mac decoder only (the 32-level table, `vpermi2ps`); every other decoder runs its AVX2 code on this tier (#2546).</summary>
     Avx512,
 }
 

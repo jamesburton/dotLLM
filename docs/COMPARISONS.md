@@ -1034,22 +1034,29 @@ branch `issue/2508-neutrino2-cpu-simd`. There is no llama.cpp comparator (it can
 path, still in the tree as the test oracle and selectable with `DOTLLM_N2_CPU_REFERENCE=1`. The two paths are **bit-identical** (every logit
 of 56 teacher-forced positions on two prompts, `Neutrino2CpuSimdRealFileTests`), so this is a speed comparison only.
 
-**Single-thread row decode, ns per weight** (`Neutrino2KernelBench`, `DOTLLM_N2_KERNEL_BENCH=1`, 400 ms warm-up, best of 7; two sessions, range):
+**Single-thread row decode, ns per weight** (`Neutrino2KernelBench`, `DOTLLM_N2_KERNEL_BENCH=1`, 400 ms warm-up, best of 7; two sessions,
+range; the 2027-01-01 re-run under the `cpu` lock agreed with the first to within the ranges):
 
-| kernel | scalar reference | portable scalar | AVX2 | AVX-512 | shipped tier vs reference |
-|---|---|---|---|---|---|
-| nf4, Mac tiles, g128 | 8.5-9.1 | 1.57-1.63 | 0.36 | **0.118-0.149** | 61-72x |
-| nf5, Mac tile pairs, g64 | 7.5-7.7 | 1.11 | 0.58-0.59 | **0.146-0.242** | 32-51x |
-| nf4, server rows, g128 | 5.0 | 0.46 | **0.118-0.119** | 0.16 | 42x |
-| nf3, server rows, g128 | 5.5-5.6 | 0.60 | **0.129** | 0.20-0.21 | 43x |
-| q8_g64 | 2.8-3.1 | 0.86 | **0.10-0.115** | same code | 24-30x |
-| trellis, rates 4-8 | 24.2-30 | 7.0-10 | **0.50-0.62** | none | 39-54x |
-| r51 rotation, 2304 (k 9) | 7.4-7.8 | same code | **1.13** | none | 6.6-6.9x |
-| r51 rotation, 3072 (k 3) | 6.5 | same code | **0.84-0.89** | none | 7.3-7.7x |
+| kernel | scalar reference | portable scalar | AVX2 | `Avx512` tier | code the `Avx512` tier runs | shipped tier vs reference |
+|---|---|---|---|---|---|---|
+| nf4, Mac tiles, g128 | 8.5-9.1 | 1.57-1.69 | 0.36 | 0.115-0.149 | **the same AVX2 code** | 24-72x (see below) |
+| nf5, Mac tile pairs, g64 | 7.4-7.7 | 1.11-1.12 | 0.58-0.59 | **0.146-0.242** | AVX-512F `vpermi2ps` on the 32-level table | 32-51x |
+| nf4, server rows, g128 | 5.0 | 0.45-0.46 | 0.118-0.119 | 0.118-0.16 | the same AVX2 code | 42x |
+| nf3, server rows, g128 | 5.5-5.6 | 0.60-0.73 | 0.129-0.130 | 0.129-0.21 | the same AVX2 code | 43x |
+| q8_g64 | 2.8-3.1 | 0.52-0.86 | 0.10-0.115 | 0.102 | the same AVX2 code | 24-30x |
+| trellis, rates 4-8 | 24.1-30 | 7.0-10 | 0.49-0.62 | none | AVX2 only | 39-54x |
+| r51 rotation, 2304 (k 9) | 7.4-8.6 | same code | 1.13-1.17 | none | AVX2 only | 6.6-7.4x |
+| r51 rotation, 3072 (k 3) | 6.5-8.0 | same code | 0.84-0.89 | none | AVX2 only | 7.3-9.4x |
 
-The AVX-512 tier is used only where it measured faster (the nf Mac layouts, through `vpermi2ps` on the 16- and 32-level tables); the server
-rows are faster on AVX2. The trellis decoder at rate 6 holds 0.58 ns/w on one thread and 0.63-0.65 on 4-12, then 0.80-0.84 at 16-24 and 1.13 at
-28 threads (SMT siblings, with two foreign single-core jobs running).
+**Correction (#2546).** An earlier version of this table labelled the nf4 (Mac and server) and nf3 columns "AVX-512" as if they were a
+512-bit path. They are not: `DecodeNf4RowMac`, `DecodeNf4RowServer` and `DecodeNf3RowServer` run the AVX2 helper for both the `Avx2` and the
+`Avx512` tier, and only `DecodeNf5RowMac` has an AVX-512 branch (a `vpermi2ps` lookup in the 32-level table). Where the two columns show
+different numbers for the same code (nf4 Mac: 0.36 against 0.115-0.149; the other rows agree to within 0.01 ns on the quiet run) that gap is
+a property of the bench (cause not established), not of the code, so it is not a tier effect, and the bench still
+lacks the same-tier-twice control arm the issue asks for. Read the nf4 Mac speed-up as the range between the two.
+
+The trellis decoder at rate 6 holds 0.52-0.58 ns/w on one thread and 0.54-0.65 on 4-12, then 0.80-0.85 at 16-24 and 0.86-1.13 at
+28 threads (SMT siblings).
 
 **Where the time goes** (`DOTLLM_CPU_PROF=1`, share of the time inside Neutrino-2 kernels):
 
@@ -1063,29 +1070,57 @@ rows are faster on AVX2. The trellis decoder at rate 6 holds 0.58 ns/w on one th
 | r51 rotations + EoRA | under 1 % | 3 % |
 | total in Neutrino-2 kernels | 73.9 s of a 75.1 s run | 11.9-13.6 s |
 
-**End to end** (`dotllm run FermionResearch/Neutrino-2 --device cpu --json`, greedy, no warm-up pass, so prefill includes JIT; generated text
-identical in every run of a prompt):
+**End to end** (`Neutrino2CpuSimdRealFileTests.Bench_ReferenceAgainstVectorised`, `DOTLLM_N2_CPU_BENCH=1`, 24 threads, in-process with a
+warm-up pass per arm, so no JIT in the figures; ids of the Vulkan bench; 2027-01-01 under the `cpu` ResourceLock with no other dotnet or
+llama process running; three full runs of the test, ranges over all repetitions, none discarded). pp16 = one 16-token forward, tg4 = four
+single-token forwards after it; the scalar reference is run once per arm (about two minutes a repetition) and ABBA-ordered with the
+vectorised arm:
 
-| arm | prompt / tokens | threads | prefill tok/s | decode tok/s |
-|---|---|---|---|---|
-| scalar reference | 10 / 6 | default and 24 | 0.15-0.31 | 0.08-0.12 |
-| vectorised | 10 / 6 | default and 24 | 1.1-3.4 (JIT-bound) | 1.9-3.7 |
-| vectorised | 36 / 48 | 24 | 9.2-10.8 | 3.6-4.0 |
-| vectorised | 36 / 48 | 16 | 8.6-9.9 | 3.6-3.7 |
-| vectorised | 36 / 48 | 12 | 8.4 | 3.1 |
-| vectorised | 36 / 48 | default (all logical processors) | 10.7 | 1.0-3.2 |
+| arm | prefill tok/s | decode tok/s |
+|---|---|---|
+| scalar reference, pp16 / tg4 | 0.72-0.73 | 0.14 |
+| vectorised, pp16 / tg4 | 12.2-14.6 (13.6-14.6 in 17 of 18 repetitions) | 4.30-4.69 |
+| vectorised, pp512 / tg128 (tg after a 64-token prefill) | 18.0-18.2 | 4.23-4.37 |
+
+The vectorised path is therefore 17-20x the scalar reference on a 16-token prefill and 31-33x on decode. **ISA tier used:** `Neutrino2Tier.Auto`
+resolves to `Avx512` on this Zen 5 (AVX-512F present), but that tier only changes the nf5 Mac decoder; every other decoder, including the
+trellis one that dominates decode, runs its AVX2 code. The earlier end-to-end rows (9-11 tok/s prefill, 3.6-4.0 tok/s decode, and the
+thread-count rows) were taken on a loaded box and are superseded by the table above (they included JIT and overlapping Vulkan jobs from other agents).
 
 Read with care:
 
-- **The box was not quiet.** Clocks were held near 2.8 GHz, two foreign single-core jobs and Docker ran throughout, and other agents' Vulkan
-  runs overlapped some of these (the ResourceLock did not exclude sibling agents until this was noticed). The ranges are the spread of all
-  runs, none discarded; the scalar-reference and vectorised rows of the 10-token prompt were interleaved in one session. A quiet-box
-  re-measure is on the needs-re-measure list.
-- **Default thread count is fragile under foreign load**: with every logical processor in the pool one descheduled worker stalls each
-  dispatch, and decode fell to 1.0-3.2 tok/s where 24 threads held 3.6-4.0. Use `--threads 24 --decode-threads 24` on a shared box.
-- Decode is about 0.25 s a token of which about 0.18 s is trellis expert decode: 8 routed experts x 48 layer visits x 7.96 M weights =
+- **Default thread count is fragile under foreign load** (observed on the loaded box, not re-measured quiet): with every logical processor in
+  the pool one descheduled worker stalls each dispatch, and decode fell to 1.0-3.2 tok/s where 24 threads held 3.6-4.0. Use
+  `--threads 24 --decode-threads 24` on a shared box.
+- Decode is about 0.23 s a token of which most is trellis expert decode: 8 routed experts x 48 layer visits x 7.96 M weights =
   about 3.1 G weights a token at 0.5-0.8 ns each over 24 threads. The per-weight cost is two table gathers (the 128 KB state-to-code table,
   then the 4 KB LUT); ablation put them at 0.20-0.24 and 0.15 of the 0.50 ns. A scalar-load front end measured slower (0.69 ns/w).
+
+### 4.6.1 Derived trellis decode table (#2508, opt-in `DOTLLM_N2_TRELLIS_TABLE=1`)
+
+One 65,536-word table per distinct LUT, generated at load from the container's own LUT and the state-to-code map: word `s` holds the four int8
+weights of state `s`, already rotated and sign-applied. The decoder then does one gather per 8 steps instead of two plus the rotate and sign
+work. **Cost: 256 KiB per distinct LUT, 512 KiB in all** (experts' LUT and vocabulary LUT, shared by all 48 layers; int8 storage, no F32).
+It is **bit-identical** to the table-free path: all 65,536 state words against the reference codeword, random blocks at rates 4-8 as raw bits,
+the real model's expert gate/up/down and LM-head GEMMs (0 of 400,116 head logits differ), and the whole-model logits of the same two prompts
+and 56 positions as the scalar-identity test (0 of 11.2 M logits differ, max abs diff 0).
+
+A/B, one process and one model, three interleaved rounds (A B, B A, A B), 24 threads, `cpu` lock held, two repetitions per arm
+(`Bench_TrellisTable_AB`):
+
+| round | table | pp512 tok/s | tg64 tok/s |
+|---|---|---|---|
+| 1 | off | 17.7 / 18.0 | 4.45 / 4.47 |
+| 1 | on | 17.9 / 18.0 | 5.29 / 5.34 |
+| 2 | on | 17.7 / 17.7 | 5.38 / 5.33 |
+| 2 | off | 17.3 / 17.3 | 4.49 / 4.49 |
+| 3 | off | 16.5 / 17.1 | 4.48 / 4.47 |
+| 3 | on | 17.1 / 17.3 | 5.31 / 5.37 |
+
+Decode is +19 % (5.29-5.38 against 4.45-4.49) in every round, far outside the spread. Prefill is never slower with the table and ahead by
+about 0.4 tok/s in rounds 2 and 3, but in round 1 the arms overlap (17.9 / 18.0 against 17.7 / 18.0). The switch is therefore **left off by
+default**: the rule for making it default was "faster outside the noise in every round", and prefill does not meet it in round 1. Turning
+it on costs 512 KiB and changes no output bit; the decode gain alone would justify it.
 
 ## 5. Quality parity
 
@@ -1237,11 +1272,9 @@ Gaps and stale rows, each of which a reader could mistake for a current figure:
     Neutrino-2 and the Olala model did not decay). The #2523 A/B ratios were taken inside that state.
 17. **Neutrino-2 CUDA vs Vulkan on the RTX 3060** (2.16): re-measure once (a) the Vulkan device loss on prompts of about 200 tokens and more is fixed, so pp512 has a Vulkan arm,
     (b) the CUDA stage profile has been taken on an uncontended card, (c) the composite-table A/B is run clean. The card was shared during 2.16.
-18. **Neutrino-2 CPU end-to-end figures** (4.6): taken on a loaded box with overlapping Vulkan runs from other agents; re-run
-    `Neutrino2CpuSimdRealFileTests.Bench_ReferenceAgainstVectorised` (`DOTLLM_N2_CPU_BENCH=1`: in-process ABBA pp16/tg4 for both paths, pp512/tg128 for the
-    vectorised one) in a quiet session.
 18. **Muse Glimmer 1.5 30B on the RTX 3060 split vs llama.cpp** (3.3): the 0.22 / 0.69 row compares different placements. Re-run the
     llama.cpp arm with `llama-bench -dev Vulkan0 -ngl 40 -nopo 1 -p 512 -n 64` (39 layers + head on the GPU, host-op offload off) and
     report it beside the `-ngl 39` row, at least two interleaved rounds with the CPU quiet; confirm on b13665 that the Vulkan backend
     has the batch >= 32 offload (read only in `79513e8`); add a CPU-only Glimmer A/B (`-dev none` vs `--device cpu`) before attributing
     any prefill gap to the CPU tail; and a llama.cpp CUDA arm once a build that reads the file's pre-tokenizer exists.
+19. **Neutrino-2 CPU kernel bench, same-tier control arm** (4.6, #2546): `Neutrino2KernelBench` shows 0.36 against 0.115-0.149 ns/w for identical nf4 Mac code under two tier labels. Add an ABBA same-tier-twice arm and report its spread before quoting a per-tier nf4 speed-up.
