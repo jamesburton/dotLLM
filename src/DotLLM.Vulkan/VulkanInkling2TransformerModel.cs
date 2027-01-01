@@ -301,6 +301,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         _maxBlocks = CountBlockSlots();
         _dummy = Own(device.AllocateDeviceLocal(256));
         _submit = device.CreateSubmitContext();
+        _split = VulkanInkling2SubmitSplit.FromEnvironment(device.PhysicalDeviceTypeValue == Interop.VkPhysicalDeviceType.DiscreteGpu);
         _slots = new Slot[_c.CacheSlots(_nPhys)];
         AllocateScratch();
         AllocateSlots();
@@ -851,6 +852,44 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         _pendingW.Clear(); _pendingR.Clear();
         _submit.Begin();
         _cmd = _submit.CommandBuffer;
+        _visitsInSubmit = 0;   // an untimed (trace) flush: the visits it held are not fed to the split policy
+        _submitsInChunk++;
+    }
+
+    // ───────────────────────────── submission split (#2541) ─────────────────────────────
+
+    private VulkanInkling2SubmitSplit _split;
+    private int _visitsInSubmit, _visitQuota, _submitsInChunk;
+
+    /// <summary>The submission-split policy (#2541). Settable so a test can compare split against unsplit on one model instance.</summary>
+    internal VulkanInkling2SubmitSplit SubmitSplit { get => _split; set => _split = value; }
+
+    /// <summary>Test seam (#2541): LM-head rows per submission, overriding the policy (0 = the policy decides).</summary>
+    internal int HeadRowsPerSubmissionForTest { get; set; }
+
+    /// <summary>Submissions the last chunk took (diagnostics and tests, #2541).</summary>
+    internal int LastChunkSubmissions { get; private set; }
+
+    /// <summary>Submits the open command buffer, feeds its wall time to the split policy and, unless <paramref name="reopen"/> is false, opens the next one.</summary>
+    private void SubmitTimed(int rows, double headGflops, bool reopen)
+    {
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        _submit.SubmitAndWait();
+        _split.Observe(_visitsInSubmit, rows, headGflops, System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalSeconds);
+        _pendingW.Clear(); _pendingR.Clear();
+        _visitsInSubmit = 0;
+        _submitsInChunk++;
+        if (!reopen) return;
+        _submit.Begin();
+        _cmd = _submit.CommandBuffer;
+    }
+
+    /// <summary>After each recorded layer visit: submits when the open command buffer holds the policy's quota of visits. Only the submission boundary moves; the dispatch sequence is unchanged.</summary>
+    private void AfterLayerVisit(int rows)
+    {
+        if (++_visitsInSubmit < _visitQuota) return;
+        SubmitTimed(rows, 0, reopen: true);
+        _visitQuota = _split.VisitsPerSubmission(rows);   // re-read: the rate was just refitted
     }
 
     private float[] DownloadAct(VulkanDevice.Buffer b, long count, long elemOffset = 0)
@@ -1043,6 +1082,8 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
         _cmd = _submit.CommandBuffer;
         KernelSupport.HostToComputeBarrier(_cmd);
         _pendingW.Clear(); _pendingR.Clear();
+        _visitsInSubmit = 0; _submitsInChunk = 0;
+        _visitQuota = _split.VisitsPerSubmission(Tc);
 
         if (!RecordEmbeddingWithLora(ids))   // #2333: the embed_tokens site joins the table rows inside the gather, before token_embd_norm
         {
@@ -1075,6 +1116,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             var outBuf = passes > 1 && il == coreStart - 1 ? _pre : PickOther(cur);
             RecordLayer(il, il, cur, outBuf, null, Tc, basePos, stack, ref nextSlot);
             cur = outBuf;
+            AfterLayerVisit(Tc);
             TraceBuf($"pre.l{il}", cur, Tc, H);
         }
 
@@ -1110,6 +1152,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
                     if (ReferenceEquals(outBuf, cur)) outBuf = PickOther(cur);
                     RecordLayer(slot, ip, cur, outBuf, pass > 0 ? loop : null, Tc, basePos, stack, ref nextSlot);
                     cur = outBuf;
+                    AfterLayerVisit(Tc);
                     TraceBuf($"pass{pass}.l{ip}", cur, Tc, H);
                 }
             }
@@ -1120,6 +1163,7 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
                 var outBuf = PickOther(cur);
                 RecordLayer(il, il, cur, outBuf, null, Tc, basePos, stack, ref nextSlot);
                 cur = outBuf;
+                AfterLayerVisit(Tc);
                 TraceBuf($"post.l{il}", cur, Tc, H);
             }
         }
@@ -1135,34 +1179,48 @@ public sealed unsafe partial class VulkanInkling2TransformerModel : IModel, IIma
             RecordInject(tapSt, Tc, basePos);
         }
 
-        VulkanDevice.Buffer? logits = null;
-        if (logitRows > 0)
+        if (logitRows <= 0)
         {
-            long need = (long)logitRows * _vocab * 4;
-            if (_logits is null || _logitsBytes < need)
-            {
-                _logits?.Dispose();
-                _logits = _device.AllocateHostReadback(need); _logitsBytes = need;   // #2523: host-read every token, so HOST_CACHED (the plain type is write-combined)
-            }
-            logits = _logits;
-            long xOff = lastOnly ? (long)(Tc - 1) * H : 0;
-            if (_n2m is { HasVocab: true }) RecordN2Head(logits, logitRows, xOff);
-            else Gemv(_output, _n0, logits, logitRows, xOff, f32Out: true);
-            RecordHeadLora(_n0, logits, logitRows, xOff);   // #2333: the lm_head site, onto the raw logits before the soft-cap
+            SubmitTimed(Tc, 0, reopen: false);
+            LastChunkSubmissions = _submitsInChunk;
+            return;
+        }
+
+        long need = (long)logitRows * _vocab * 4;
+        if (_logits is null || _logitsBytes < need)
+        {
+            _logits?.Dispose();
+            _logits = _device.AllocateHostReadback(need); _logitsBytes = need;   // #2523: host-read every token, so HOST_CACHED (the plain type is write-combined)
+        }
+        var logits = _logits;
+        long xOff = lastOnly ? (long)(Tc - 1) * H : 0;
+
+        // #2541: the all-row head is one dispatch per call, so a layer split cannot bound it. When it does not fit the budget it runs in row groups, one submission each; every group is the
+        // same dispatch over its own rows (offset xOff, logits written from row 0 and downloaded to the group's slice), so the logits are the unsplit ones.
+        double headPerRow = VulkanInkling2SubmitSplit.HeadGflopsPerRow(_vocab, H);
+        if (_split.SubmitBeforeHead(_visitsInSubmit, Tc, logitRows, headPerRow)) SubmitTimed(Tc, 0, reopen: true);
+        int group = HeadRowsPerSubmissionForTest > 0 ? HeadRowsPerSubmissionForTest : _split.HeadRowsPerSubmission(logitRows, headPerRow);
+        for (int r0 = 0; r0 < logitRows;)
+        {
+            int n = VulkanInkling2SubmitSplit.HeadGroupRows(logitRows, r0, group);
+            long xo = xOff + ((long)r0 * H);
+            if (_n2m is { HasVocab: true }) RecordN2Head(logits, n, xo);
+            else Gemv(_output, _n0, logits, n, xo, f32Out: true);
+            RecordHeadLora(_n0, logits, n, xo);   // #2333: the lm_head site, onto the raw logits before the soft-cap
             float cap = _c.FinalLogitSoftcap;
             if (cap != 0f)
             {
                 var sc = Kernel("softcap", "inkling2_softcap", 1, 2, false);
-                uint n = (uint)(logitRows * _vocab);
-                Run(sc, 1u << 0, [n, F(cap)], (n + 255u) / 256u, 1, 1, logits);
+                uint cnt = (uint)(n * _vocab);
+                Run(sc, 1u << 0, [cnt, F(cap)], (cnt + 255u) / 256u, 1, 1, logits);
             }
+            bool more = r0 + n < logitRows;
+            SubmitTimed(Tc, n * headPerRow, reopen: more);
+            _device.Download(logits, logitsDst.Slice(r0 * _vocab, n * _vocab));
+            r0 += n;
         }
-        _submit.SubmitAndWait();
-        if (logits is not null)
-        {
-            _device.Download(logits, logitsDst);
-            if (_act == Inkling2ActFormat.F16) CheckLogitsFinite(logitsDst);
-        }
+        LastChunkSubmissions = _submitsInChunk;
+        if (_act == Inkling2ActFormat.F16) CheckLogitsFinite(logitsDst);
         _pendingW.Clear(); _pendingR.Clear();
     }
 
