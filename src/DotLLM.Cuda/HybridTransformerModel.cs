@@ -73,6 +73,42 @@ public sealed unsafe class HybridTransformerModel : IModel
     // Test-only mutants (#2424): each breaks one Muse semantic on one half; the parity test must see the output leave its band.
     internal static bool MuseHybridRowBaseMutant, MuseCpuGateOffMutant, MuseGpuGateOffMutant, MuseCpuNopeAsRopeMutant, MuseGpuNopeAsRopeMutant, MuseHeadOrderMutant, MuseCpuGlobalWindowMutant;
     private readonly bool _isMuse;   // #2424: gated attention, sandwich post-norms, embedding norm, NoPE layers, scale-then-softcap head
+
+    /// <summary>
+    /// Split-host embedding switch: <c>1</c> = upload the table to the GPU, <c>0</c> = gather rows on the host for any architecture, unset = host
+    /// gather on Muse Glimmer only (#2538). #2411: with the host gather the table stays in the host mmap and only the gathered rows are uploaded
+    /// (F16, 2 * hidden bytes per token), so its device bytes (721 MiB for Muse Glimmer INT4, about three layers) go to layers instead. A table
+    /// whose rows cannot be decoded alone (I2_S) is always uploaded. Read once per load through <see cref="HybridSplitPolicy"/>, which the
+    /// planner (<see cref="CudaAutoSplit"/>) and the load admission also use.
+    /// </summary>
+    internal static bool? DeviceEmbeddingTable = HybridSplitPolicy.ParseSwitch(Environment.GetEnvironmentVariable("DOTLLM_CUDA_HYBRID_DEVICE_EMBED"));
+
+    /// <summary>
+    /// Split-host decode GEMV switch: <c>1</c> = floating-point GEMV, <c>0</c> = dp4a MMQ GEMV for any architecture, unset = MMQ on Muse Glimmer
+    /// only (#2538). #2411: with MMQ, decode projections on the GPU half take the dp4a MMQ GEMV (as <see cref="CudaTransformerModel"/> does) where
+    /// one is loaded for the type. Read once per load through <see cref="HybridSplitPolicy"/>.
+    /// </summary>
+    internal static bool? LegacyDecodeGemv = HybridSplitPolicy.ParseSwitch(Environment.GetEnvironmentVariable("DOTLLM_CUDA_HYBRID_LEGACY_GEMV"));
+    private readonly bool _legacyDecodeGemv;   // resolved at load, so a sibling test flipping the switch cannot change a live model
+
+    // #2411: DOTLLM_CUDA_HYBRID_PROFILE=1 prints, at dispose, the wall time of each phase (GPU half incl. the stream sync, boundary transfer, CPU tail,
+    // head) summed over the decode (1-token) forwards and over the prefill forwards. Off: one predictable branch per phase.
+    private static readonly bool s_profile = Environment.GetEnvironmentVariable("DOTLLM_CUDA_HYBRID_PROFILE") == "1";
+    private readonly long[] _profTicks = new long[8];   // [decode: gpu, xfer, cpu, head | prefill: gpu, xfer, cpu, head]
+    private long _profDecodeCalls, _profPrefillTokens;
+
+    /// <summary>Test seam (#2411): forwards whose embedding rows were gathered on the host / decode projections that took the MMQ GEMV.</summary>
+    internal long HostEmbeddingForwards, MmqDecodeProjections;
+    /// <summary>Test seam (#2411): what the GPU half's forward state allocates per token of capacity, and its not-yet-allocated lazy scratch.</summary>
+    internal long GpuActivationBytesPerToken => _gpuState.ActivationBytesPerToken;
+    /// <inheritdoc cref="GpuActivationBytesPerToken"/>
+    internal long GpuPendingLazyScratchBytes => _gpuState.PendingLazyScratchBytes;
+    /// <summary>Test seam (#2411): whether a device copy of the token-embedding table exists.</summary>
+    internal bool HasDeviceEmbeddingTable => _gpuWeights.TokenEmbedDevice != 0;
+    /// <summary>Test-only mutant (#2411): the host gather reads the row of token id + 1.</summary>
+    internal static bool HostEmbedRowOffByOneMutant;
+    /// <summary>Test-only mutant (#2411): the MMQ decode GEMV reads the pre-quantized activation scratch without refreshing it.</summary>
+    internal static bool MmqStalePreQuantMutant;
     private readonly float _cpuQPrescale;
     private int _f16TailLogged;
     private nint _fp16TransferBuffer;
@@ -159,6 +195,7 @@ public sealed unsafe class HybridTransformerModel : IModel
         _cpuRopeType = cpuRopeType;
         _slidingWindowSize = slidingWindowSize;
         _isMuse = config.MuseGlimmer is not null;
+        _legacyDecodeGemv = HybridSplitPolicy.UseLegacyDecodeGemv(config, LegacyDecodeGemv);
         if (_isMuse && !_kernels.HasMuseGlimmerKernels)
             throw new InvalidOperationException("Muse Glimmer on the hybrid host needs muse_glimmer.ptx.");
         VramWarning = vramWarning;
@@ -228,11 +265,13 @@ public sealed unsafe class HybridTransformerModel : IModel
                 // 3. Upload only GPU layers to VRAM. #1851: admitted first, like the whole-model load (#1848), so a --gpu-layers N
                 //    that does not fit is refused with the numbers instead of being backed by shared system memory.
                 var (estLayers, estEmbedding, _) = CudaAutoSplit.EstimateWeightBytes(gguf, config, kernels);
-                long gpuWeightBytes = estEmbedding;
+                // #2411/#2538: where the policy says so the table stays in the host mmap (Muse Glimmer by default; never a type the gather cannot decode).
+                bool deviceEmbed = HybridSplitPolicy.UseDeviceEmbeddingTable(config, cpuWeights.TokenEmbedQuantType, DeviceEmbeddingTable);
+                long gpuWeightBytes = deviceEmbed ? estEmbedding : 0;
                 for (int l = 0; l < numGpuLayers; l++) gpuWeightBytes += estLayers[l];
                 CudaAdmission.EnsureFits($"model weights for {numGpuLayers} of {config.NumLayers} GPU layers (~{gpuWeightBytes >> 20} MiB)",
                     gpuWeightBytes, remedies: GpuLayersRemedies);
-                gpuWeights = CudaWeights.LoadFromGguf(cpuWeights, config, kernels, stream.Handle, numGpuLayers);
+                gpuWeights = CudaWeights.LoadFromGguf(cpuWeights, config, kernels, stream.Handle, numGpuLayers, skipTokenEmbed: !deviceEmbed);
 
                 // 4. VRAM estimation and warning
                 string? vramWarning = null;
@@ -256,7 +295,8 @@ public sealed unsafe class HybridTransformerModel : IModel
                 gpuState = new CudaForwardState(
                     config.HiddenSize, config.NumAttentionHeads, config.NumKvHeads,
                     config.HeadDim, config.IntermediateSize, config.VocabSize,
-                    useFp32Residual: config.Architecture == DotLLM.Core.Configuration.Architecture.BitNet);
+                    useFp32Residual: config.Architecture == DotLLM.Core.Configuration.Architecture.BitNet,
+                f32Activations: false);   // #2411: the split host reads no F32 activation twin (only ResidualF32, for BitNet), so none is allocated or planned for
 
                 // 6. CPU scratch buffers (with RoPE tables)
                 int ropeDim = config.RoPEConfig?.DimensionCount ?? config.HeadDim;
@@ -403,7 +443,8 @@ public sealed unsafe class HybridTransformerModel : IModel
             kernels = new CudaKernels(ptxDir);
 
             // 3. Upload only GPU layers to VRAM
-            gpuWeights = CudaWeights.LoadFromGguf(cpuWeights, config, kernels, stream.Handle, numGpuLayers);
+            gpuWeights = CudaWeights.LoadFromGguf(cpuWeights, config, kernels, stream.Handle, numGpuLayers,
+                skipTokenEmbed: !HybridSplitPolicy.UseDeviceEmbeddingTable(config, cpuWeights.TokenEmbedQuantType, DeviceEmbeddingTable));
 
             // 4. Skip the VRAM-pressure warning — synthetic fixtures are tiny and
             //    the cuMemGetInfo probe would just clutter the test output.
@@ -414,7 +455,8 @@ public sealed unsafe class HybridTransformerModel : IModel
             gpuState = new CudaForwardState(
                 config.HiddenSize, config.NumAttentionHeads, config.NumKvHeads,
                 config.HeadDim, config.IntermediateSize, config.VocabSize,
-                useFp32Residual: config.Architecture == DotLLM.Core.Configuration.Architecture.BitNet);
+                useFp32Residual: config.Architecture == DotLLM.Core.Configuration.Architecture.BitNet,
+                f32Activations: false);   // #2411: the split host reads no F32 activation twin (only ResidualF32, for BitNet), so none is allocated or planned for
 
             // 6. CPU scratch buffers (with RoPE tables)
             int ropeDim = config.RoPEConfig?.DimensionCount ?? config.HeadDim;
@@ -725,11 +767,18 @@ public sealed unsafe class HybridTransformerModel : IModel
             CudaDriverApi.cuMemcpyHtoD_v2(_gpuState.PositionsDevice, (nint)posPtr,
                 (nuint)(seqLen * sizeof(int))).ThrowOnError();
 
-        // 2. GPU Embedding lookup → FP16 HiddenState
-        _kernels.LaunchEmbeddingLookup(
-            _gpuWeights.TokenEmbedDevice, _gpuWeights.TokenEmbedQuantType,
-            _gpuState.TokenIdsDevice, _gpuState.HiddenState,
-            seqLen, hiddenSize, s);
+        long profT0 = s_profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        int profBase = seqLen == 1 ? 0 : 4;
+
+        // 2. Embedding rows → FP16 HiddenState: gathered on the device from the uploaded table, or (#2411, the default) dequantized on the host from
+        //    the mmap'd table and uploaded as F16 rows, so the table takes no device memory.
+        if (_gpuWeights.TokenEmbedDevice != 0)
+            _kernels.LaunchEmbeddingLookup(
+                _gpuWeights.TokenEmbedDevice, _gpuWeights.TokenEmbedQuantType,
+                _gpuState.TokenIdsDevice, _gpuState.HiddenState,
+                seqLen, hiddenSize, s);
+        else if (gpuLayers > 0)
+            UploadHostEmbeddingRows(tokenIds, hiddenSize);
         // #2332: embedding LoRA on the F16 rows, before the residual copy and the first norm read them (no-op without an adapter / the site / at scale 0).
         if (_currentAdapter is not null)
             _modelSite?.ApplyEmbedding(_modelSite.Lookup(_currentAdapter), _gpuState.TokenIdsDevice, _gpuState.HiddenState, hiddenIsF16: true, seqLen, s);
@@ -959,6 +1008,7 @@ public sealed unsafe class HybridTransformerModel : IModel
         if (gpuLayers > 0 && cpuLayers > 0)
         {
             _stream.Synchronize();
+            if (s_profile) ProfMark(ref profT0, profBase);
 
             int transferElements = seqLen * hiddenSize;
             _cpuState.EnsureCapacity(seqLen);
@@ -990,6 +1040,7 @@ public sealed unsafe class HybridTransformerModel : IModel
         if (cpuLayers > 0)
         {
             _cpuState.EnsureCapacity(seqLen);
+            if (s_profile) ProfMark(ref profT0, profBase + 1);
 
             // Adaptive dispatch mode
             _threadPool?.SetDispatchMode(seqLen == 1 ? DispatchMode.SpinWait : DispatchMode.EventBased);
@@ -1336,6 +1387,8 @@ public sealed unsafe class HybridTransformerModel : IModel
                 }
             }
 
+            if (s_profile) ProfMark(ref profT0, profBase + 2);
+
             // Final RMSNorm
             for (int t = 0; t < seqLen; t++)
             {
@@ -1382,6 +1435,12 @@ public sealed unsafe class HybridTransformerModel : IModel
                         }
                     }
                 }
+            }
+
+            if (s_profile)
+            {
+                ProfMark(ref profT0, profBase + 3);
+                if (seqLen == 1) _profDecodeCalls++; else _profPrefillTokens += seqLen;
             }
 
             // Return [1, vocabSize]
@@ -1440,6 +1499,20 @@ public sealed unsafe class HybridTransformerModel : IModel
         {
             _kernels.LaunchI2_SGemvF16In(quantWeight, input, output, outputDim, inputDim, s);
         }
+        else if (quantWeight != 0 && !_legacyDecodeGemv && _kernels.HasMmq(qt) && !CudaKernels.ForceDirectGemv)
+        {
+            // #2411: dp4a MMQ GEMV over the quantized blocks, the decode path of CudaTransformerModel.Project. The activation row is quantized to
+            // Q8_1 once per projection when the pre-quantized kernel variant applies (large K), else inside the kernel.
+            nint scratch = 0;
+            if (_kernels.HasPreQ8_1 && _gpuState.PreQ8_1Scratch != 0 && inputDim <= _gpuState.PreQ8_1ScratchK && (inputDim & 31) == 0
+                && inputDim >= CudaKernels.MmvqLargeKThreshold)
+            {
+                if (!MmqStalePreQuantMutant) _kernels.LaunchQuantizeXToQ8_1(input, _gpuState.PreQ8_1Scratch, inputDim, s);
+                scratch = _gpuState.PreQ8_1Scratch;
+            }
+            _kernels.LaunchQuantizedGemvMmq(quantWeight, qt, input, output, outputDim, inputDim, scratch, s);
+            MmqDecodeProjections++;
+        }
         else if (quantWeight != 0 && _kernels.HasQuantizedGemvKernel(qt))
         {
             _kernels.LaunchQuantizedGemv(quantWeight, qt, input, output, outputDim, inputDim, s);
@@ -1455,6 +1528,57 @@ public sealed unsafe class HybridTransformerModel : IModel
             }
             CudaGemm.GemvF16(_cublas.Handle, w, input, output, outputDim, inputDim, s);
         }
+    }
+
+    /// <summary>
+    /// #2411: gathers the embedding rows of <paramref name="tokenIds"/> from the host table (the GGUF mmap; quantized rows are decoded one at a time)
+    /// into the F16 transfer buffer and uploads them to the device hidden state. Replaces the device table + gather kernel on the split host.
+    /// </summary>
+    private void UploadHostEmbeddingRows(ReadOnlySpan<int> tokenIds, int hiddenSize)
+    {
+        int n = tokenIds.Length;
+        EnsureTransferCapacity(checked(n * hiddenSize));
+        nint embPtr = _cpuWeights.TokenEmbedWeight;
+        var qt = _cpuWeights.TokenEmbedQuantType;
+        float[] row = System.Buffers.ArrayPool<float>.Shared.Rent(hiddenSize);   // one decoded row; the staged rows are F16
+        try
+        {
+            var rowSpan = row.AsSpan(0, hiddenSize);
+            for (int t = 0; t < n; t++)
+            {
+                int id = tokenIds[t] + (HostEmbedRowOffByOneMutant ? 1 : 0);
+                if ((uint)id >= (uint)Config.VocabSize) throw new ArgumentOutOfRangeException(nameof(tokenIds), $"Token id {id} is outside the vocabulary ({Config.VocabSize}).");
+                var dst = new Span<Half>((void*)(_fp16TransferBuffer + (nint)((long)t * hiddenSize * sizeof(ushort))), hiddenSize);
+                if (qt == QuantizationType.F16)
+                    new ReadOnlySpan<Half>((void*)(embPtr + (nint)((long)id * hiddenSize * sizeof(ushort))), hiddenSize).CopyTo(dst);
+                else
+                {
+                    // #2538: addressed by element, so a row that is not a whole number of blocks (K-quant, hidden % 256 != 0) decodes correctly.
+                    // Types without self-contained rows (I2_S) never reach here: HybridSplitPolicy keeps their table on the device.
+                    EmbeddingRowDecoder.DecodeRow(embPtr, qt, hiddenSize, id, rowSpan);
+                    TensorPrimitives.ConvertToHalf(rowSpan, dst);
+                }
+            }
+        }
+        finally { System.Buffers.ArrayPool<float>.Shared.Return(row); }
+        CudaDriverApi.cuMemcpyHtoD_v2(_gpuState.HiddenState, _fp16TransferBuffer, (nuint)((long)n * hiddenSize * sizeof(ushort))).ThrowOnError();
+        HostEmbeddingForwards++;
+    }
+
+    private void ProfMark(ref long t0, int slot)
+    {
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        _profTicks[slot] += now - t0;
+        t0 = now;
+    }
+
+    private void ProfReport()
+    {
+        static double Ms(long ticks) => ticks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        double d = Math.Max(1, _profDecodeCalls);
+        Console.Error.WriteLine($"[dotllm] hybrid profile ({_numGpuLayers} GPU + {Config.NumLayers - _numGpuLayers} CPU layers): decode {_profDecodeCalls} tokens, per token " +
+            $"gpu {Ms(_profTicks[0]) / d:F1} ms, transfer {Ms(_profTicks[1]) / d:F2} ms, cpu layers {Ms(_profTicks[2]) / d:F1} ms, head {Ms(_profTicks[3]) / d:F1} ms; " +
+            $"prefill {_profPrefillTokens} tokens: gpu {Ms(_profTicks[4]):F0} ms, transfer {Ms(_profTicks[5]):F0} ms, cpu layers {Ms(_profTicks[6]):F0} ms, head {Ms(_profTicks[7]):F0} ms");
     }
 
     /// <summary>
@@ -1827,6 +1951,10 @@ public sealed unsafe class HybridTransformerModel : IModel
                 float* src = (float*)embPtr + (long)tokenId * hiddenSize;
                 new ReadOnlySpan<float>(src, hiddenSize).CopyTo(destSpan);
             }
+            else if (EmbeddingRowDecoder.Supports(qt))
+            {
+                EmbeddingRowDecoder.DecodeRow(embPtr, qt, hiddenSize, tokenId, destSpan);   // #2538: by element, not by RowByteSize(hidden)
+            }
             else
             {
                 long rowBytes = Dequantize.RowByteSize(hiddenSize, qt);
@@ -1868,6 +1996,7 @@ public sealed unsafe class HybridTransformerModel : IModel
     /// <inheritdoc/>
     public void Dispose()
     {
+        if (s_profile) ProfReport();
         _spillMonitor.Dispose();
         _context.MakeCurrent();
         _cudaLora?.Dispose();

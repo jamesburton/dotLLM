@@ -40,8 +40,15 @@ public static class CudaAutoSplit
     /// <param name="LayerBytes">Device bytes per layer.</param>
     /// <param name="EmbeddingBytes">Device bytes of the token embedding.</param>
     /// <param name="HeadBytes">Device bytes of the final norm + LM head.</param>
+    /// <param name="SplitDeviceEmbeddingTable">Whether the split host uploads the embedding table (<see cref="HybridSplitPolicy.UseDeviceEmbeddingTable"/>).</param>
+    /// <param name="FullHostExtraLazyBytes">
+    /// #2538: fixed bytes the whole-model host (<see cref="CudaTransformerModel"/>) allocates beyond <paramref name="PendingLazyBytes"/>: its F32
+    /// dequant scratch when it takes the high-precision I-quant forward.
+    /// </param>
+    /// <param name="FullHostExtraBytesPerToken">#2538: forward scratch per token the whole-model host allocates beyond <paramref name="ActivationBytesPerToken"/> (its F32 activation twins).</param>
     internal readonly record struct Measurement(long? FreeBytes, long ActivationBytesPerToken, long PendingLazyBytes,
-        long[] LayerBytes, long EmbeddingBytes, long HeadBytes);
+        long[] LayerBytes, long EmbeddingBytes, long HeadBytes, bool SplitDeviceEmbeddingTable = true,
+        long FullHostExtraLazyBytes = 0, long FullHostExtraBytesPerToken = 0);
 
     /// <summary>
     /// Why the split host cannot run this model, or <see langword="null"/> (#1851): the architecture and config checks of
@@ -151,20 +158,34 @@ public static class CudaAutoSplit
     /// <param name="igpu">iGPU tier or null.</param>
     /// <param name="prefillChunk">Tokens per prefill forward: the forward scratch is reserved for this many (at most the context).</param>
     /// <param name="kv">The requested KV storage; TurboQuant is charged its real bytes (#1892). Null = F16.</param>
+    /// <param name="deviceEmbeddingTable">
+    /// Whether the split host uploads the token-embedding table (charged) or gathers rows on the host (#2411); null = what the measurement
+    /// resolved (<see cref="Measurement.SplitDeviceEmbeddingTable"/>). Pure: no process-wide switch is read here.
+    /// </param>
     /// <returns>The input.</returns>
     internal static LayerSplitInput BuildInput(ModelConfig config, Measurement m, long freeBytes, long reserveBytes, int ctx, IgpuTier? igpu,
-        int prefillChunk = DefaultSplitPrefillChunk, KvCacheConfig? kv = null)
-        => new(freeBytes, reserveBytes,
-            DgpuFixedBytes: m.EmbeddingBytes + m.PendingLazyBytes,
+        int prefillChunk = DefaultSplitPrefillChunk, KvCacheConfig? kv = null, bool? deviceEmbeddingTable = null)
+    {
+        // #2411: where the split host gathers embedding rows on the host, the table is not charged to the split.
+        long splitEmbedding = (deviceEmbeddingTable ?? m.SplitDeviceEmbeddingTable) ? m.EmbeddingBytes : 0;
+        // A split's prefill runs in chunks (SplitPrefillChunk), so the forward state grows to the chunk, not the context.
+        int activationTokens = Math.Min(ctx, Math.Max(1, prefillChunk));
+        return new(freeBytes, reserveBytes,
+            DgpuFixedBytes: splitEmbedding + m.PendingLazyBytes,
+            // #2538: "every layer fits" loads CudaTransformerModel, not the split host. It always uploads the embedding table (its host-table
+            // case, #1183, needs an MoE model, which Blocker keeps out of auto) and, for the high-precision I-quant forward, builds the F32
+            // activation twins and the F32 dequant scratch. Charge that host what it allocates; the split prefix keeps the split's figures.
+            AllOnDgpuExtraBytes: (m.EmbeddingBytes - splitEmbedding) + Math.Max(0, m.FullHostExtraLazyBytes)
+                                 + Math.Max(0, m.FullHostExtraBytesPerToken) * activationTokens,
             LayerWeightBytes: m.LayerBytes,
             KvBytesPerTokenPerLayer: KvBytesPerTokenPerLayer(config, kv),
             KvBytesOfLayers: RingKvBytesOfLayers(config, kv, ctx, prefillChunk),
             ContextTokens: ctx,
             ActivationBytesPerToken: m.ActivationBytesPerToken,
-            // A split's prefill runs in chunks (SplitPrefillChunk), so the forward state grows to the chunk, not the context.
-            ActivationTokens: Math.Min(ctx, Math.Max(1, prefillChunk)),
+            ActivationTokens: activationTokens,
             HeadBytes: m.HeadBytes,
             Igpu: igpu);
+    }
 
     /// <summary>
     /// The KV the host will really allocate for a layer range when it keeps compact sliding-window rings (#2440), or <see langword="null"/> when it keeps
@@ -199,7 +220,7 @@ public static class CudaAutoSplit
     /// Brings up the CUDA runtime and the hybrid's fixed forward buffers exactly as <see cref="HybridTransformerModel.LoadFromGguf"/>
     /// does, reads free memory, sizes the weights, and tears it all down.
     /// </summary>
-    private static Measurement Measure(GgufFile gguf, ModelConfig config, int deviceId)
+    internal static Measurement Measure(GgufFile gguf, ModelConfig config, int deviceId)
     {
         string ptxDir = CudaKernels.ResolveAndValidatePtxDirectory(null);
         using var context = CudaContext.Create(deviceId);
@@ -210,10 +231,17 @@ public static class CudaAutoSplit
         using var state = new CudaForwardState(
             config.HiddenSize, config.NumAttentionHeads, config.NumKvHeads,
             config.HeadDim, config.IntermediateSize, config.VocabSize,
-            useFp32Residual: config.Architecture == Architecture.BitNet);
+            useFp32Residual: config.Architecture == Architecture.BitNet,
+                f32Activations: false);   // #2411: the split host reads no F32 activation twin (only ResidualF32, for BitNet), so none is allocated or planned for
         long? free = CudaAdmission.QueryFreeBytes();
         var (layers, embedding, head) = EstimateWeightBytes(gguf, config, kernels);
-        return new Measurement(free, state.ActivationBytesPerToken, state.PendingLazyScratchBytes, layers, embedding, head);
+        // #2538: what CudaTransformerModel's state adds to the split host's, for the all-on-dGPU test (same conditions as its load).
+        bool fullF32 = CudaTransformerModel.FullHostUsesF32Activations(config, gguf.TensorsByName.Select(kv => (kv.Key, kv.Value.QuantizationType)));
+        var (extraLazy, extraPerToken) = state.ExtraOver(fullF32, useFp32Residual: CudaTransformerModel.FullHostUsesFp32Residual(config));
+        bool deviceEmbed = !gguf.TensorsByName.TryGetValue("token_embd.weight", out var embd)
+            || HybridSplitPolicy.UseDeviceEmbeddingTable(config, embd.QuantizationType, HybridTransformerModel.DeviceEmbeddingTable);
+        return new Measurement(free, state.ActivationBytesPerToken, state.PendingLazyScratchBytes, layers, embedding, head,
+            deviceEmbed, extraLazy, extraPerToken);
     }
 
     private static readonly string[] Projections =
