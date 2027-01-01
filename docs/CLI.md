@@ -90,8 +90,8 @@ in place (the Vulkan load takes the direct disk-to-device route of `DirectWeight
 embeds; the tokenizer (`tokenizer.json`) and the Jinja chat template (`chat_template.jinja`) are the files Fermion ships beside the containers. A missing
 tokenizer or template is refused by name; dotLLM never borrows another model's. If you only have the containers, put those two files in a folder and set
 `DOTLLM_NEUTRINO2_COMPANION_DIR` to it (it fills only what the model folder lacks). Download the release yourself (`hf download FermionResearch/Neutrino-2`,
-Fermion Community License 1.1): the id is never auto-pulled, and `--auto-pull` does not apply. `--device cuda` is refused (CUDA host: #2510), never run on the CPU;
-`--device auto` skips CUDA. `--lora` / `POST /v1/lora/load` adapters (LoRA and DoRA, every site) work on both devices. GGUF-only flags (`--tensor-overlay`,
+Fermion Community License 1.1): the id is never auto-pulled, and `--auto-pull` does not apply. `--device cuda` runs it on the CUDA Inkling 2 host (#2510; about 4.8 GiB of VRAM plus KV), refused by name when it does not fit and never run on the CPU.
+`--lora` / `POST /v1/lora/load` adapters (LoRA and DoRA, every site) work on the CPU and Vulkan; on CUDA they are wired but not yet validated on this model, and model-site DoRA is refused. GGUF-only flags (`--tensor-overlay`,
 `--mtp-head`, `--dflash`, `--dspark`, `--image`) are refused with a message. The chat template ends a prompt without a generation prefix unless
 `reasoning_effort` is `none` (or `enable_thinking` false): the model then writes its own message header. Generation stops on the release's declared EOS
 (`<|content_model_end_sampling|>`) and on the message terminator `<|end_message|>` (taken from the release's `tokenizer.json` added tokens; the Inkling-2-Mini GGUF path adds it the same way). Companion directory and the container formats: [NEUTRINO2_FORMAT.md](NEUTRINO2_FORMAT.md).

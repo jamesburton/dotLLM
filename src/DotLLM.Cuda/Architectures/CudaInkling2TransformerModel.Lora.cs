@@ -361,7 +361,9 @@ public sealed unsafe partial class CudaInkling2TransformerModel
     /// The CPU reference model over the same GGUF (weight views are the same mapping; KV is lazy): its norm pass forms g = m / ||K W0 + s B A|| from the quantized weights read in place
     /// (<see cref="Inkling2TransformerModel.EnsureLayerDora"/>), so nothing wider than the stored weights is kept anywhere; g is uploaded F16.
     /// </summary>
-    internal Inkling2TransformerModel DoraHost => _doraHost ??= Inkling2TransformerModel.LoadFromGguf(_gguf, Config, DotLLM.Core.Configuration.ThreadingConfig.Auto, Inkling2Options.FromEnvironment());
+    internal Inkling2TransformerModel DoraHost => _doraHost ??= _gguf is null
+        ? Inkling2TransformerModel.LoadNeutrino2(_nu2!.Mac, _nu2.Srv, Config, DotLLM.Core.Configuration.ThreadingConfig.Auto, Inkling2Options.FromEnvironment(), ownsContainers: false)   // #2510: the same containers, owned by this model
+        : Inkling2TransformerModel.LoadFromGguf(_gguf, Config, DotLLM.Core.Configuration.ThreadingConfig.Auto, Inkling2Options.FromEnvironment());
 
     private void PrepareLayerDora(ILoraAdapter adapter)
     {

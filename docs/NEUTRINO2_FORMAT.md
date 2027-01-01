@@ -544,6 +544,44 @@ Vulkan vs CPU reference (32 tokens): KL 8.8e-7 (F32 activations), 1.2e-4 (F16 ac
 pp512 41.9-42.9 tok/s and tg128 21.8-22.1 against 98.5-103.4 and 30.1-31.0. The N2 kernels are correctness-first (one workgroup per output row, no coopmat, no grouped
 expert prefill); tuning is a follow-up.
 
+## CUDA decoders (#2510)
+
+`CudaInkling2TransformerModel.LoadNeutrino2(mac, srv, config, deviceId)` builds the CUDA Inkling 2 host from the two containers alone (no GGUF), and
+`DeviceModelLoader.LoadExactNeutrino2` routes `--device cuda` / `gpu:N` to it. The decoders are `native/kernels/neutrino2.cu` (`neutrino2.ptx`); the attention,
+convolution, depth-mix and loop-controller kernels are the host's existing ones. Every kernel reads the container bytes as stored and decodes in registers; activations
+are F16 with F32 accumulation; the logits are F32.
+
+| Group | Kernels | Source |
+|---|---|---|
+| Attention | `n2_r51` (rotate the activation; row in F32 shared memory) + `n2_nf_gemm_b{4,5}_n{1,8}` (EoRA epilogue) + `n2_gemm_f16` (the EoRA `B x` on the unrotated input) | server `L{il}.self_attn.*.linear/{q,sc,eora_A,eora_B}` |
+| Experts | `n2_moe_gate_up` / `n2_moe_down`: one warp per output row; each lane walks a contiguous run of trellis steps with a 64-bit shift register (18 steps per lane for gate/up, 9 for down), so a step costs the state->code gather, the LUT gather and four multiply-adds; LoRA delta and DoRA g inputs as on the GGUF kernels | server `L{NN}/{gu,dn}::alpha, p_r4..p_r8` as one range per bank + a per-expert (offset, rate) table |
+| Side | `n2_gemm_q8g64` (loop gates), `n2_route_q8g64` (router + top-k), the host's BF16 GEMM (sink, dynamic conv projections) | server `side/*`; f32 vectors and r51 spaces from the Mac container |
+| Vocab | `n2_embed` (tier decode, inverse r51, RMS norm; raw rows for the embedding-LoRA path) and `n2_head_n{1,4}` (nf4 / nf3 / trellis on the rotated hidden state, plain f16 rows on the unrotated one) | Mac `embed.*`; server `head/vocab_v51` + Mac `head.inv_perm`, `head.t3_al`, `head.t0_w`, `head.sg/Q` |
+
+Memory on an RTX 3060 (12,288 MiB): the load plan is 4,784 MiB at a 32-token chunk and 4,821 MiB at the default 128 (expert banks 3,928.4, attention 332.2, vocabulary 271.9,
+side 44.8, tables 0.2, local KV rings 165-182, global KV 32 at 1,024 positions, scratch 7-30); 6,182-6,210 MiB are free after the load. The 8 global K/V slots grow by
+doubling at 32 MiB per 1,024 positions (F16), so a 32 K context adds 1,024 MiB (computed from the plan, not run): weights plus 32 K of context are about 5.8 GiB of the 12.
+Admission is one check on the whole plan before the first upload, and every later growth is admitted against free VRAM: a contended card
+refuses by name (seen during the bench when another process held 10 GB) and never spills.
+
+Load route: mmap -> `cuMemcpyHtoD` per entry (the existing CUDA loader route, a driver-staged host bounce of the stored bytes; there is no DirectStorage-to-CUDA path in this tree, rule 3
+gap unchanged by this issue). 33.6 s cold, 6.3 s with the containers in the page cache.
+
+Results (RTX 3060, 2026-12-31 / 2027-01-01):
+
+- vs the CPU reference on 32 oracle tokens: mean KL 1.24e-4, max 8.8e-4, top-1 32/32 (the Vulkan F16 arm: 1.2e-4). One 32-token chunk against 20 + 5 + 7 x 1 tokens: bit-identical logits.
+- vs Fermion's runtime: KL 0.01305 (passage) and 0.01066 (held-out) against the 0.0389 gate; teacher-forced greedy 374/384, 293/293 where the runtime's margin is >= 1.
+- Mutants (the kernels' own `mut` switches, run on the real model against the CPU reference; mean KL): trellis rotation+1 3.8, sign bit dropped 0.87, window one bit early 8.3, alpha of the next row
+  0.088, nf levels swapped 0.083, r51 signs dropped 18.8, Q transposed 21.8, q8_g64 scale index 0.027, head permutation dropped 19.6. **EoRA dropped scores 3.4e-4: it survives the Vulkan 8e-3
+  bound**, so the CUDA parity test also holds the real model to 2e-4 (measured 1.24e-4, bit-reproducible), which EoRA-dropped fails. All of them also die in the synthetic kernel tests.
+- `dotllm serve --device cuda`: the chat template and the thinking split work (`reasoning_content` 98 tokens, then `content` "17 x 23 = ... = **391**", finish `stop`).
+- Speed: about 40 tok/s prefill and 15.5 tok/s decode, against 21-27 / 13.8-15.0 for Vulkan on the same card; see [COMPARISONS.md section 2.16](COMPARISONS.md). Correct, not yet fast.
+
+Not done on CUDA: model-site DoRA on the tiered vocabulary (refused by name; CPU and Vulkan have it), image input and the DSpark drafter (refused as for the GGUF model), and any
+LoRA / DoRA measurement on the real Neutrino-2 model (the paths are wired through the host's existing LoRA kernels but were not run). `DOTLLM_N2_SIDE_SRC`, `DOTLLM_N2_HASH_BIN`,
+`DOTLLM_N2_ATTN_*` and `DOTLLM_N2_EORA` are CPU diagnostics and are not read by the CUDA host; `DOTLLM_N2_EXPERT_SCALE` is. `DOTLLM_N2_CUDA_COMPOSITE=1` selects an opt-in one-gather trellis
+codeword table (256 KB); it measured slower (pp512 about 33 against 40-41 tok/s) in runs that another process overlapped, so it is off and its clean A/B is open; both codeword paths are covered by the kernel tests. `DOTLLM_N2_CUDA_PROFILE=1` prints a stage profile in the bench.
+
 ## Open lead: the runtime's attention output path
 
 Not chased in phase 1. In the first hash probe, zeroing every attention `o_proj` `sc` and `eora_A` did **not** silence
@@ -594,4 +632,6 @@ removed once the gate passed; the numbers quoted above for them come from those 
 | `Neutrino2Inkling2KlTests` | diagnostic per-group KL + PPL arms (`DOTLLM_N2_GROUPS`) against `DOTLLM_N2_FERMION_KLD` and the llama.cpp oracle, and a greedy report (`DOTLLM_N2_GREEDY_JSON`); reports only |
 | `Neutrino2SideMapRealFileTests` | side tensors vs GGUF F32 after the layout changes (static conv reversal, rel-bias transpose), with transpose-only and untransposed substitution arms |
 | `Neutrino2TrellisRealFileTests` | held-out layers 5 and 11, addressed through production `ExpertTrellis`: decoded experts vs rotated NVFP4 reference (cosine ≥ 0.77/0.79 at r4, ≥ 0.915 at r7, measured table); a perturbed table (`h ^ 1`) must lose ≥ 0.25 cosine; per-row `alpha` must correlate ≥ 0.75 with the reference row scale |
+| `Neutrino2CudaKernelTests` (#2510) | synthetic data, no model: every CUDA decoder against `Neutrino2Codecs` (r51 both ways, nf4 / nf5 with EoRA, q8_g64 GEMM and router, trellis gate/up and down on both step paths and both codeword paths, tiered embedding and head), each with the kernel's own mutants (a mutant arm passes only when it is more than ten tolerances away) |
+| `Neutrino2CudaTests` (#2510) | real containers on CUDA: parity vs the CPU reference (cached logits) at 8e-3 and the measured 2e-4, ten kernel mutants that must fail it, chunked vs token-by-token consistency with a shift control, the **gate** (KL <= 0.0389 on both oracle sets, greedy at margin >= 1), and a report-only CUDA / Vulkan bench |
 | `Neutrino2VulkanTests` (#2509) | Vulkan vs the CPU reference per group (Side, Attention, Vocab, Experts, All; F32 and F16 activations), embedding tiers vs the CPU row decoder, the **gate** (KL <= 0.0389 on both oracle sets, greedy at margin >= 1) on the Vulkan model, LoRA on every site kind with mutant arms that must be caught, an opt-in ABBA bench. GPU tests need `DOTLLM_GPU_TESTS=1` and the `gpu` lock |
