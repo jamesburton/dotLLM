@@ -152,19 +152,19 @@ internal sealed unsafe class CudaInkling2Kernels : IDisposable
 
     /// <summary>Q / K / V / relative-position clipping and the K / V cache store (see the kernel).</summary>
     public void QkPrep(nint q, nint rel, nint kin, nint vin, nint qclip, nint relclip, nint kc, nint vc, int T, int pos0, int ringCap, bool isGlobal,
-                       float qkClip, float relClip, float eps, float logFloor, float logAlpha, int nh, int nkv, int relLen, nint stream)
+                       float qkClip, float relClip, float eps, float logFloor, float logAlpha, int nh, int nkv, int relLen, nint stream, nint posDev = 0)
     {
         int g = isGlobal ? 1 : 0;
-        void** a = stackalloc void*[] { &q, &rel, &kin, &vin, &qclip, &relclip, &kc, &vc, &T, &pos0, &ringCap, &g, &qkClip, &relClip, &eps, &logFloor, &logAlpha, &nh, &nkv, &relLen };
+        void** a = stackalloc void*[] { &q, &rel, &kin, &vin, &qclip, &relclip, &kc, &vc, &T, &pos0, &ringCap, &g, &qkClip, &relClip, &eps, &logFloor, &logAlpha, &nh, &nkv, &relLen, &posDev };
         Launch(_qkprep, (uint)(nh + 2 * nkv + nh), (uint)T, 1, 128, stream, a);
     }
 
     /// <summary>Attention of T tokens over the slot's K/V history (see the kernel).</summary>
     public void Attention(nint q, nint rel, nint sink, nint gate, nint kcache, nint vcache, nint relBias, nint outp, int T, int pos0, int nh, int nkv,
-                          bool isLocal, int window, int ringCap, int extent, nint stream)
+                          bool isLocal, int window, int ringCap, int extent, nint stream, nint posDev = 0)
     {
         int l = isLocal ? 1 : 0;
-        void** a = stackalloc void*[] { &q, &rel, &sink, &gate, &kcache, &vcache, &relBias, &outp, &T, &pos0, &nh, &nkv, &l, &window, &ringCap, &extent };
+        void** a = stackalloc void*[] { &q, &rel, &sink, &gate, &kcache, &vcache, &relBias, &outp, &T, &pos0, &nh, &nkv, &l, &window, &ringCap, &extent, &posDev };
         Launch(_attn, (uint)nkv, (uint)T, 1, 256, stream, a);
     }
 

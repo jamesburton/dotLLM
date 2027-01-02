@@ -59,6 +59,8 @@ internal enum CudaInkling2Mutant
 {
     /// <summary>The real behaviour.</summary>
     None,
+    /// <summary>The decode graph keeps replaying with the position of its first token (the device position word is not refreshed).</summary>
+    GraphStalePos,
     /// <summary>The failed-forward dirty flag is ignored: the pre-#2543 host, which resets at position 0 only when the length is non-zero.</summary>
     NoDirtyReset,
     /// <summary>Two passes of the looped core instead of three.</summary>
@@ -519,6 +521,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         _h = Act((long)T * _topk * _ff); _selW = Act((long)T * _topk);
         _sel = Alloc((long)T * _topk * sizeof(int)); _scratchBytes += (long)T * _topk * sizeof(int);
         _ids = Alloc((long)T * sizeof(int)); _scratchBytes += (long)T * sizeof(int);
+        _posDev = Alloc(16);
     }
 
     private void AllocateSlots()
@@ -729,9 +732,94 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
 
     private void RunChunk(ReadOnlySpan<int> ids, int basePos, int logitRows, bool lastOnly, Span<float> logitsDst)
     {
-        int Tc = ids.Length, H = _H;
+        int Tc = ids.Length;
         ProfBegin();
+        if (logitRows > 0) EnsureLogits(logitRows);   // before anything is enqueued (or captured): the decode graph bakes the logits address
         fixed (int* ip = ids) CudaDriverApi.cuMemcpyHtoD_v2(_ids, (nint)ip, (nuint)((long)Tc * sizeof(int))).ThrowOnError();
+        long profEnq = 0;
+        if (Tc == 1 && GraphEligible())
+        {
+            bool fresh = !_graph!.IsCaptured || _graphSig != GraphSignature();
+            // #2542: the single-row decode step is one recorded graph; the only per-token scalar the kernels take by value (the position) is read from a device word.
+            if (fresh || Mutant != CudaInkling2Mutant.GraphStalePos) { int pos = basePos; CudaDriverApi.cuMemcpyHtoD_v2(_posDev, (nint)(&pos), sizeof(int)).ThrowOnError(); }
+            if (!fresh) { _graph.Launch(_stream.Handle); GraphReplays++; }
+            else if (!CaptureDecodeGraph(ids, basePos, logitRows, lastOnly)) RecordBody(ids, basePos, logitRows, lastOnly, 0);
+            profEnq = _profSplit ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        }
+        else
+        {
+            RecordBody(ids, basePos, logitRows, lastOnly, 0);
+            profEnq = _profSplit ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        }
+        _stream.Synchronize();
+        if (_profSplit) ProfSplit(profEnq, System.Diagnostics.Stopwatch.GetTimestamp());
+        if (logitRows > 0)
+        {
+            fixed (float* d = logitsDst) CudaDriverApi.cuMemcpyDtoH_v2((nint)d, _logits, (nuint)((long)logitRows * _vocab * sizeof(float))).ThrowOnError();
+            CheckLogitsFinite(logitsDst);
+            Prof("download + finite check");
+        }
+    }
+
+    private void EnsureLogits(int logitRows)
+    {
+        long need = (long)logitRows * _vocab * sizeof(float);
+        if (_logits != 0 && _logitsBytes >= need) return;
+        CudaAdmission.EnsureFits($"Inkling 2 logits ({logitRows} rows x {_vocab} F32)", need, releasedBytes: _logitsBytes,
+            remedies: "Request only the last row's logits, or a smaller prefill chunk.");
+        if (_logits != 0) { _stream.Synchronize(); CudaDriverApi.cuMemFree_v2(_logits); _allocs.Remove(_logits); }
+        _logits = Alloc(need); _logitsBytes = need;
+    }
+
+    // ───────────────────────────── single-row decode graph (#2542) ─────────────────────────────
+
+    private CudaDecodeGraph? _graph;
+    private long _graphSig;
+    private nint _posDev;
+    private bool _graphBroken;
+
+    /// <summary>Decode graph switch: the single-row decode step is recorded once and replayed per token (bit-identical to the eager launches). Default on for the Neutrino-2 host (<c>DOTLLM_N2_CUDA_GRAPH=0</c> turns it off), off for the GGUF host.</summary>
+    internal bool UseDecodeGraph { get; set; }
+
+    /// <summary>Test / diagnostic counters: graphs captured and replayed since load.</summary>
+    internal int GraphCaptures { get; private set; }
+    internal int GraphReplays { get; private set; }
+
+    private bool GraphEligible()
+    {
+        if (!UseDecodeGraph || _graphBroken || _prof is not null || Trace is not null || RouteTrace is not null || ForcedRoute is not null || _lora is not null) return false;
+        _graph ??= new CudaDecodeGraph();
+        return true;
+    }
+
+    /// <summary>Everything a captured graph bakes in that can change between tokens: every K/V cache address (a global slot grows by reallocation), the logits address and the mutants.</summary>
+    private long GraphSignature()
+    {
+        ulong h = 14695981039346656037UL;
+        void Mix(long v) { for (int i = 0; i < 8; i++) { h ^= (byte)(v >> (8 * i)); h *= 1099511628211UL; } }
+        foreach (var sl in _slots) { Mix(sl.K); Mix(sl.V); }
+        Mix(_logits); Mix((int)Mutant); Mix(_n2k is null ? 0 : (long)Neutrino2Mutant);
+        return (long)h;
+    }
+
+    private bool CaptureDecodeGraph(ReadOnlySpan<int> ids, int basePos, int logitRows, bool lastOnly)
+    {
+        _graph!.Dispose();
+        _graph.Begin(_stream.Handle);
+        try { RecordBody(ids, basePos, logitRows, lastOnly, _posDev); }
+        catch { _graph.Abort(_stream.Handle); throw; }
+        if (!_graph.TryEnd(_stream.Handle)) { _graphBroken = true; return false; }
+        _graphSig = GraphSignature();
+        GraphCaptures++;
+        _graph.Launch(_stream.Handle);
+        return true;
+    }
+
+    /// <summary>Enqueues one chunk's kernels (embedding to soft-cap). <paramref name="posDev"/> non-zero: the layers read their start position from that device word (graph capture).</summary>
+    private void RecordBody(ReadOnlySpan<int> ids, int basePos, int logitRows, bool lastOnly, nint posDev)
+    {
+        int Tc = ids.Length, H = _H;
+        _posDevUse = posDev;
         if (ModelSiteLive(LoraAdapter.EmbedTokensSite)) RecordEmbeddingWithLora(Tc, H);   // #2165: the delta joins the raw row before token_embd_norm
         else if (_nu2 is not null) RecordN2Embed(Tc, norm: true);
         else _k.Embed(_embed.Ptr, _ids, _tokEmbNorm, _x0, H, _vocab, _eps, Tc, _stream.Handle);
@@ -805,14 +893,6 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
 
         if (logitRows > 0)
         {
-            long need = (long)logitRows * _vocab * sizeof(float);
-            if (_logits == 0 || _logitsBytes < need)
-            {
-                CudaAdmission.EnsureFits($"Inkling 2 logits ({logitRows} rows x {_vocab} F32)", need, releasedBytes: _logitsBytes,
-                    remedies: "Request only the last row's logits, or a smaller prefill chunk.");
-                if (_logits != 0) { _stream.Synchronize(); CudaDriverApi.cuMemFree_v2(_logits); _allocs.Remove(_logits); }
-                _logits = Alloc(need); _logitsBytes = need;
-            }
             nint x = H2(_n0, lastOnly ? (long)(Tc - 1) * H : 0);
             if (_nu2 is not null) RecordN2Head(x, logitRows);
             else _k.Gemm(_output.Wt, _output.Ptr, x, _logits, _vocab, H, logitRows, true, _stream.Handle);
@@ -821,16 +901,10 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
             if (cap != 0f) _k.Softcap(_logits, (long)logitRows * _vocab, cap, _stream.Handle);
             Prof("softcap");
         }
-        long profEnq = _profSplit ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-        _stream.Synchronize();
-        if (_profSplit) ProfSplit(profEnq, System.Diagnostics.Stopwatch.GetTimestamp());
-        if (logitRows > 0)
-        {
-            fixed (float* d = logitsDst) CudaDriverApi.cuMemcpyDtoH_v2((nint)d, _logits, (nuint)((long)logitRows * _vocab * sizeof(float))).ThrowOnError();
-            CheckLogitsFinite(logitsDst);
-            Prof("download + finite check");
-        }
+        _posDevUse = 0;
     }
+
+    private nint _posDevUse;
 
     /// <summary>
     /// Runtime guard of the F16 activation default (#2075): the downloaded logits must be finite. An F16 store that overflowed (|x| &gt; 65,504 becomes infinity; the largest activation measured is 453) turns the hidden
@@ -928,8 +1002,8 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
 
         int ringCap = lw.Local ? (Mutant == CudaInkling2Mutant.RingTooSmall ? _ringCap - 2 : _ringCap) : 0;   // RingTooSmall: window + chunk - 2 positions, so a chunk's last write overwrites a key its first token still reads
         float alpha = Mutant == CudaInkling2Mutant.NoLogScale ? 0f : _c.LogScaleAlpha;
-        _k.QkPrep(_q, _rel, _kc, _vc, lw.QClip, lw.RelClip, ss.K, ss.V, T, pos0, ringCap, !lw.Local, _c.QkClip, _c.RelativeClip, _eps, _c.LogScaleFloor, alpha, _nh, _nkv, _relLen, s);
-        _k.Attention(_q, _rel, _sink, _gateB, ss.K, ss.V, lw.RelBias, _attn, T, pos0, _nh, _nkv, lw.Local, _c.SlidingWindow, ringCap, lw.Extent, s);
+        _k.QkPrep(_q, _rel, _kc, _vc, lw.QClip, lw.RelClip, ss.K, ss.V, T, pos0, ringCap, !lw.Local, _c.QkClip, _c.RelativeClip, _eps, _c.LogScaleFloor, alpha, _nh, _nkv, _relLen, s, _posDevUse);
+        _k.Attention(_q, _rel, _sink, _gateB, ss.K, ss.V, lw.RelBias, _attn, T, pos0, _nh, _nkv, lw.Local, _c.SlidingWindow, ringCap, lw.Extent, s, _posDevUse);
         Prof("conv + qk prep + attention");
         if (lw.RotO is { } ro) { N2Rotate(ro, _attn, _attnRot, T); Prof("r51"); N2NfGemm(lw.Wo, _attn, _attnRot, _attnOut, T); Prof("nf projections"); }
         else Gemm(lw.Wo, _attn, _attnOut, T);
@@ -1063,6 +1137,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         DisposeN2();
         foreach (nint p in _allocs) CudaDriverApi.cuMemFree_v2(p);
         _allocs.Clear();
+        _graph?.Dispose();
         _k.Dispose(); _stream.Dispose(); _context.Dispose();
     }
 }

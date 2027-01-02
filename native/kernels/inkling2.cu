@@ -474,10 +474,11 @@ extern "C" __global__ void __launch_bounds__(64) i2_conv(
 // Cache layout [position][kv head][head_dim].
 extern "C" __global__ void __launch_bounds__(128) i2_qkprep(
     half* __restrict__ q, half* __restrict__ rel, const half* __restrict__ kin, const half* __restrict__ vin, const float* __restrict__ qclip, const float* __restrict__ relclip,
-    half* __restrict__ kc, half* __restrict__ vc, const int T, const int pos0, const int ringCap, const int isGlobal, const float qkClip, const float relClip, const float eps,
-    const float logFloor, const float logAlpha, const int nh, const int nkv, const int relLen)
+    half* __restrict__ kc, half* __restrict__ vc, const int T, const int pos0Arg, const int ringCap, const int isGlobal, const float qkClip, const float relClip, const float eps,
+    const float logFloor, const float logAlpha, const int nh, const int nkv, const int relLen, const int* __restrict__ posDev)
 {
     __shared__ float part[32];
+    const int pos0 = posDev ? *posDev : pos0Arg;   // #2542: the decode graph replays one launch record, so the position comes from a device word it refreshes per token
     const int tid = threadIdx.x, id = blockIdx.x, t = blockIdx.y;
     const int pos = pos0 + t;
     float tau = 1.0f;
@@ -536,8 +537,9 @@ extern "C" __global__ void __launch_bounds__(128) i2_qkprep(
 extern "C" __global__ void __launch_bounds__(256) i2_attn(
     const half* __restrict__ q, const half* __restrict__ rel, const half* __restrict__ sinkv, const half* __restrict__ gate,
     const half* __restrict__ kcache, const half* __restrict__ vcache, const float* __restrict__ relBias, half* __restrict__ outp,
-    const int T, const int pos0, const int nh, const int nkv, const int isLocal, const int window, const int ringCap, const int extent)
+    const int T, const int pos0Arg, const int nh, const int nkv, const int isLocal, const int window, const int ringCap, const int extent, const int* __restrict__ posDev)
 {
+    const int pos0 = posDev ? *posDev : pos0Arg;   // #2542: see i2_qkprep
     __shared__ float shM[16 * 3];
     __shared__ float shS[16 * 3];
     __shared__ float shAcc[16 * 3 * 128];
