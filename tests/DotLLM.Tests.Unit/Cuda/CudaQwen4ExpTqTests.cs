@@ -367,7 +367,7 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
             output.WriteLine($"hd {d} tq{bits} slices {slices}: relL2 {rel:E3}");
             Assert.True(rel < 5e-6, $"slices {slices}: relL2 {rel:E3}");
         }
-        k.Qwen4ExpGqaTqSlices = 1;
+        k.Qwen4ExpGqaTqSlices = null;
     }
 
     /// <summary>

@@ -90,6 +90,6 @@ public sealed unsafe class CudaQwen4ExpTqGroupedBenchTests(ITestOutputHelper out
             var s = samples[a.Name];
             output.WriteLine($"tq{bits} depth {depth} rows {rows} {a.Name,-12}: mean {s.Average():F1} us, range {s.Min():F1}..{s.Max():F1} us");
         }
-        k.Qwen4ExpGqaTqSlices = 1;
+        k.Qwen4ExpGqaTqSlices = null;
     }
 }

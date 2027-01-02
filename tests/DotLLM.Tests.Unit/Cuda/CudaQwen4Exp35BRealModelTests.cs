@@ -481,6 +481,68 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
     }
 
     /// <summary>
+    /// #2299 S1: 1-row decode at depth 4096 on the real model, F16 K/V (grouped F16 gather) against TurboQuant tq8 / tq4 with the scalar code-space gather (A) and the grouped one (B),
+    /// ABBA blocks of 8 steps, median ms/token plus the split-submit "qsa" stage. One model instance per K/V format (the format is fixed at first use), so the F16-vs-TQ comparison is
+    /// same process, not interleaved; the scalar-vs-grouped comparison is interleaved on one instance. Opt-in: <c>DOTLLM_Q4E_TQ_BENCH=1</c>.
+    /// </summary>
+    [SkippableFact]
+    public void Cuda_TqDecodeGatherAb_AtDepth4096()
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_Q4E_TQ_BENCH") == "1", "set DOTLLM_Q4E_TQ_BENCH=1 to run the TurboQuant decode A/B");
+        SkipUnlessReady("wiki-c8192.kld", out string ptx);
+        var r = Inkling2RealModelTests.LoadKlRef(Path.Combine(Qwen4Exp35BRealModelTests.OracleDir, "wiki-c8192.kld"))!;
+        const int Ctx = 4352, Depth = 4096;
+        double Med(List<double> x) { x.Sort(); return x[x.Count / 2]; }
+        foreach (int bits in new[] { 0, 8, 4 })
+        {
+            using var gguf = GgufFile.Open(Qwen4Exp35BRealModelTests.FindGguf()!);
+            var cfg = GgufModelConfigExtractor.Extract(gguf.Metadata);
+            var offload = MoeOffloadOptions.WithEnvironmentFallback(new MoeOffloadOptions { ContextTokens = Ctx, Log = output.WriteLine });
+            using var cuda = CudaQwen3MoeHybridTransformerModel.LoadQwen4ExpFromGguf(gguf, cfg, CudaQwen4ExpPrecisionSetting.FromEnvironment(), 0, ptx, offload);
+            output.WriteLine($"{(bits == 0 ? "F16" : "tq" + bits)} placement: {cuda.MoeOffloadSummary ?? "all experts resident"}");
+            if (bits != 0) Assert.True(cuda.ConfigureKvStorageTurboQuant(new KvCacheConfig(KvCacheDType.TurboQuant, KvCacheDType.TurboQuant, TurboQuantBits: bits)));
+            var kv = cuda.CreateKvCache(Ctx);
+            int Tok(int p) => r.Tokens[(int)(((long)p * 7919 + p / r.NCtx) % r.Tokens.Length)];
+            int at = 0;
+            while (at < Depth - 40)
+            {
+                int n = Math.Min(512, Depth - 40 - at);
+                using var t = cuda.Forward(Enumerable.Range(at, n).Select(Tok).ToArray(), Enumerable.Range(at, n).ToArray(), -1, kv, lastTokenLogitsOnly: true);
+                at += n;
+            }
+            double Step() { var sw = System.Diagnostics.Stopwatch.StartNew(); using var t = cuda.Forward([Tok(at)], [at], -1, kv); at++; return sw.Elapsed.TotalMilliseconds; }
+            double Qsa(bool? g) { cuda.Q4QsaGqaOverride = g; var prof = new Dictionary<string, double>(); cuda.Q4StageProfile = prof; for (int i = 0; i < 8; i++) Step(); cuda.Q4StageProfile = null; return prof["qsa"] / 8; }
+            for (int i = 0; i < 6; i++) Step();
+            if (bits == 0)
+            {
+                var f = new List<double>(); var q = new List<double>();
+                cuda.Q4QsaGqaOverride = null;
+                for (int i = 0; i < 48; i++) f.Add(Step());
+                for (int i = 0; i < 4; i++) q.Add(Qsa(null));
+                output.WriteLine($"TQ-DECODE F16 (grouped F16 gather) depth {Depth}: {Med(f):F2} ms/token ({1000 / Med(f):F2} tok/s), qsa stage {Med(q):F3} ms/token (n={f.Count})");
+            }
+            else
+            {
+                cuda.Q4QsaGqaOverride = false; for (int i = 0; i < 4; i++) Step();
+                cuda.Q4QsaGqaOverride = true; for (int i = 0; i < 4; i++) Step();
+                var a = new List<double>(); var b = new List<double>(); var qa = new List<double>(); var qb = new List<double>();
+                for (int round = 0; round < 6; round++)
+                    foreach (bool grouped in round % 2 == 0 ? new[] { false, true, true, false } : new[] { true, false, false, true })
+                    {
+                        cuda.Q4QsaGqaOverride = grouped;
+                        for (int i = 0; i < 8; i++) (grouped ? b : a).Add(Step());
+                    }
+                for (int round = 0; round < 3; round++)
+                    foreach (bool grouped in round % 2 == 0 ? new[] { false, true, true, false } : new[] { true, false, false, true })
+                        (grouped ? qb : qa).Add(Qsa(grouped));
+                output.WriteLine($"TQ-DECODE tq{bits} depth {Depth}: scalar {Med(a):F2} ms/token ({1000 / Med(a):F2} tok/s), grouped {Med(b):F2} ms/token ({1000 / Med(b):F2} tok/s), ratio {Med(b) / Med(a):F3}; qsa stage scalar {Med(qa):F3} vs grouped {Med(qb):F3} ms/token (n={a.Count}+{b.Count})");
+                Assert.True(cuda.Q4eGqaTqLaunches > 0);
+            }
+            cuda.Q4QsaGqaOverride = null;
+        }
+    }
+
+    /// <summary>
     /// #2347: pp2048 GDN stage profile on the real model with llama-bench's random ids (Windows C runtime rand() stream from seed 1, BOS not added here), per-token Q/K/V copies (A) against
     /// the one-launch split (B), same session, A B B A. Reported for the perf campaign, no gate; the stages synchronise, so read it for where the time goes.
     /// </summary>

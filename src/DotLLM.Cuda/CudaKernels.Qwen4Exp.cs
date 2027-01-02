@@ -423,8 +423,17 @@ public sealed unsafe partial class CudaKernels
     public static int Qwen4ExpGqaTqSharedBytes(int bits, int blockSize, int budgetBlocks)
         => ((1 << bits) + Qwen4ExpGqaTqTile * 8 + 1024 + 24 + (budgetBlocks * blockSize + blockSize - 1)) * sizeof(float);
 
-    /// <summary>Channel slices of the grouped TurboQuant gather's grid (1 = one decode of every K vector per KV head; more = K decoded that many times, no reduction). Bench / test seam; 1 unless measured better.</summary>
-    internal int Qwen4ExpGqaTqSlices { get; set; } = 1;
+    /// <summary>
+    /// Channel slices of the grouped TurboQuant gather's grid (1 = one decode of every K vector per KV head; more = K decoded that many times, no reduction). Null = automatic
+    /// (<see cref="Qwen4ExpGqaTqAutoSlices"/>); bench / test seam.
+    /// </summary>
+    internal int? Qwen4ExpGqaTqSlices { get; set; }
+
+    /// <summary>
+    /// Automatic slice count, from the RTX 3060 sweep at the released geometry (#2299 S1): a single decode row launches only 2 blocks at 1 slice, so 8 slices (16 blocks) wins
+    /// (tq4 263 -> 154 us, tq8 330 -> 205 us); 2..15 verify rows do best at 4 (5 rows, tq8: 372 -> 255 us, while 8 slices regresses to 465 us); prefill chunks already fill the device at 1.
+    /// </summary>
+    internal static int Qwen4ExpGqaTqAutoSlices(int rows) => rows == 1 ? 8 : rows <= 15 ? 4 : 1;
 
     /// <summary>Launches of the grouped TurboQuant gather so far (a test proves it, not the scalar fallback, served a run).</summary>
     internal long Qwen4ExpGqaTqLaunches => Interlocked.Read(ref _q4eGqaTqLaunches);
@@ -455,7 +464,7 @@ public sealed unsafe partial class CudaKernels
         if (!Qwen4ExpGqaTqSupports(bits, numHeads, numKvHeads, headDim)) throw new NotSupportedException($"Qwen4Exp CUDA: the grouped TurboQuant gather does not serve tq{bits}, {numHeads}/{numKvHeads} heads, head_dim {headDim}.");
         nint fn = GqaTqFunction(bits, headDim, mutant);
         if (fn == 0) throw new InvalidOperationException($"qwen4exp.ptx has no grouped TurboQuant gather entry (tq{bits}, head_dim {headDim}, mutant {mutant}; stale PTX directory).");
-        int slices = Qwen4ExpGqaTqSlices;
+        int slices = Qwen4ExpGqaTqSlices ?? Qwen4ExpGqaTqAutoSlices(rows);
         if (slices is not (1 or 2 or 4 or 8)) throw new ArgumentOutOfRangeException(nameof(slices), "slices must be 1, 2, 4 or 8");
         long shared = Qwen4ExpGqaTqSharedBytes(bits, blockSize, budgetBlocks);
         if (shared > Qwen4ExpMaxDynamicSharedBytes)
