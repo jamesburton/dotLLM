@@ -651,6 +651,28 @@ extern "C" __global__ void __launch_bounds__(256) n2_moe_down(
 #define N2R1_NS 47104
 #define N2R1_SMEM_BYTES (N2R1_NS * 2 + 4096 + 1024)
 
+// n2_cw_w with fewer instructions, for the single-row kernels: the same four values, bit for bit. int8 -> float goes through the 2^23 + 2^22 magic number (a byte placed in the low mantissa bits,
+// biased by 128 so the field is unsigned, then one exact FADD) instead of I2F (a quarter-rate conversion); the rotation is one funnel shift; a sign bit negates by XOR on the float's sign bit
+// (the same as the unary minus, including for zero).
+__device__ __forceinline__ N2Cw n2_cw_fast(uint32_t w, const uint32_t code, const int mut)
+{
+    uint32_t r = code >> 14, sg = (code >> 10) & 15u;
+    if (mut & N2_MUT_TR_ROT) r = (r + 1u) & 3u;
+    if (mut & N2_MUT_TR_SIGN) sg &= 7u;
+    w = __funnelshift_r(w, w, 8u * r) ^ 0x80808080u;
+    const float kb = -12583040.0f;   // -(2^23 + 2^22 + 128)
+    N2Cw c;
+    c.c0 = __uint_as_float(__byte_perm(w, 0x4B400000u, 0x7640u)) + kb;
+    c.c1 = __uint_as_float(__byte_perm(w, 0x4B400000u, 0x7641u)) + kb;
+    c.c2 = __uint_as_float(__byte_perm(w, 0x4B400000u, 0x7642u)) + kb;
+    c.c3 = __uint_as_float(__byte_perm(w, 0x4B400000u, 0x7643u)) + kb;
+    c.c0 = __uint_as_float(__float_as_uint(c.c0) ^ ((sg << 28) & 0x80000000u));
+    c.c1 = __uint_as_float(__float_as_uint(c.c1) ^ ((sg << 29) & 0x80000000u));
+    c.c2 = __uint_as_float(__float_as_uint(c.c2) ^ ((sg << 30) & 0x80000000u));
+    c.c3 = __uint_as_float(__float_as_uint(c.c3) ^ ((sg << 31) & 0x80000000u));
+    return c;
+}
+
 // One lane's partial dot of a trellis row: the run of SPL steps starting at step lane * SPL (SPL = 9 or 18, 144 % SPL == 0), the activation run in registers.
 template <int SPL>
 __device__ __forceinline__ float n2_lane_r1(const unsigned char* __restrict__ pay, const int rate, const uint2 (&xv)[SPL], const unsigned short* __restrict__ stab,
@@ -683,7 +705,7 @@ __device__ __forceinline__ float n2_lane_r1(const unsigned char* __restrict__ pa
     for (int i = 0; i < SPL; i++)
     {
         const uint32_t code = st[i] < (uint32_t)N2R1_NS ? (uint32_t)stab[st[i]] : (uint32_t)tab[st[i]];
-        const N2Cw c = n2_cw_w(slut[code & 1023u], code, mut);
+        const N2Cw c = n2_cw_fast(slut[code & 1023u], code, mut);
         const __half2* hx = reinterpret_cast<const __half2*>(&xv[i]);
         const float2 a = __half22float2(hx[0]), bq = __half22float2(hx[1]);
         float d = c.c0 * a.x;
