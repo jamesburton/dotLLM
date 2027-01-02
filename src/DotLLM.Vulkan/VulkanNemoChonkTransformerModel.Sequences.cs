@@ -143,6 +143,12 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
     /// <inheritdoc/>
     public bool SupportsThreadedSequenceState => true;
 
+    /// <summary>The tokens one forward submission takes (<c>MaxChunk</c>): a longer prompt is already split here internally, so a scheduler chunk of this size changes nothing numerically (#2575).</summary>
+    public int PreferredPrefillChunkTokens => _chunk;
+
+    /// <inheritdoc/>
+    public bool SupportsSchedulerChunkedPrefill => true;
+
     /// <inheritdoc/>
     public IRecurrentSequenceState? CreateSequenceState() => CreateSequenceStateCore();
 
