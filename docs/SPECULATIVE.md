@@ -240,7 +240,7 @@ History: per-row F32 states (#473; 1047 MiB on Bonsai-2 27B at DFlash K=7), then
     read-only, so they fall back to checkpoint + replay.
   - The Vulkan Qwen4Exp host verifies read-only and replays (#2379, #2291): it records every verify row's scan inputs and conv windows
     (`EnsureReplayRecord`, about 1.8 MiB per row, `VulkanQwen4ExpTransformerModel.cs`, `.Mtp.cs`) and leaves the live GDN / conv state
-    to the commit, so it no longer keeps a full state per row. Still a full state per row: the Vulkan `qwen35moe` host
+    to the commit, so it no longer keeps a full state per row (when the GDN multi-token scan arm can run read-only, `SupportsRecurrentRowSnapshots`). Still a full state per row: the Vulkan `qwen35moe` host
     (`Q4GdnRowSnapshots`, #1188; #1221 ports this; not re-checked on 2027-01-02). The CPU Qwen4Exp host replays (#842).
 - **Opt-out:** `DOTLLM_MTP_GDN_SNAPSHOTS=0`, or `MtpSpeculativeDecoder.UseRecurrentRowSnapshots`
   in-process. `Replays` and `ReplaysAvoided` count each path.
