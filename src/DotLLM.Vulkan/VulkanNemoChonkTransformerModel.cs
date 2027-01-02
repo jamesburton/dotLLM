@@ -129,6 +129,16 @@ internal enum NemoChonkVkMutant
     GroupedCombineWeightShift,
     /// <summary>Grouped expert prefill (#2501): the grouped GEMM drops each tile's local-row offset (an expert's rows 16+ are never computed).</summary>
     GroupedLocalRowBaseDropped,
+    /// <summary>Batched decode (#2571): row i's conv carry and SSM state are those of row (i + 1) mod B.</summary>
+    BatchStateRowShift,
+    /// <summary>Batched decode (#2571): row i's K / V / indexer-key caches are those of row (i + 1) mod B.</summary>
+    BatchKvRowShift,
+    /// <summary>Batched decode (#2571): row i runs at the position of row (i + 1) mod B.</summary>
+    BatchPositionRowShift,
+    /// <summary>Pool reuse without re-zeroing the recurrent state (#2571): the next sequence inherits the previous one's conv / SSM state.</summary>
+    SeqPoolSkipRezero,
+    /// <summary>Auto batched-decode decision (#2571): every dense projection is treated as bit-identical batched vs single-row (the K-quant gate is skipped).</summary>
+    SeqAutoTreatAllIdentical,
 }
 
 /// <summary>
@@ -144,7 +154,7 @@ internal enum NemoChonkVkMutant
 /// <para>The model owns its sequence state like the CPU model: positions must continue it, and a call at position 0 restarts it. MTP (nextn), vision and
 /// runtime LoRA are later phases of epic #2464: an adapter is refused (the <see cref="IModel"/> default), never ignored.</para>
 /// </remarks>
-public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
+public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, DotLLM.Core.Models.IContextLimitable
 {
     private sealed class Mat
     {
@@ -192,8 +202,17 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     private readonly VulkanDevice.Buffer _dummy;
     private readonly List<VulkanDevice.Buffer> _owned = new();
     private readonly VulkanDevice.SubmitContext _submit;
-    private int _kvCapacity;
-    private int _length;
+    // Sequence state (#2571). The layers' ConvState / SsmState / KCache / VCache / IKCache fields are the ACTIVE binding of one (KV set, recurrent set) pair:
+    // the model-owned pair (_ownKv / _ownRec: forwards without a handle, as before) or a caller's per-sequence pair (KV handle + sequence state), swapped in
+    // under _fwdLock by Bind at the start of every forward. _length / _kvCapacity are the active KV set's.
+    private readonly KvSet _ownKv = new();
+    private readonly RecSet _ownRec = new();
+    private KvSet _curKv = null!;
+    private RecSet _curRec = null!;
+    private readonly object _fwdLock = new();
+    private bool _disposed;
+    private int _kvCapacity { get => _curKv.Capacity; set => _curKv.Capacity = value; }
+    private int _length { get => _curKv.Length; set => _curKv.Length = value; }
     private long _deviceBytes, _weightBytes;
 
     // activation scratch (sized for _chunk tokens)
@@ -208,7 +227,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     private nint _cmd;
 
     /// <inheritdoc/>
-    public ModelConfig Config { get; }
+    public ModelConfig Config { get; private set; }
 
     /// <inheritdoc/>
     public long ComputeMemoryBytes => _deviceBytes - _weightBytes;
@@ -217,7 +236,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     public bool RequiresPerSequenceState => true;
 
     /// <summary>Tokens consumed by the current sequence.</summary>
-    public int Length => _length;
+    public int Length => _ownKv.Length;
 
     /// <summary>Bytes of weights handed to the device (imported in place or uploaded).</summary>
     public long WeightBytes => _weightBytes;
@@ -232,15 +251,15 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     internal int ActivationElementBytes => _actBytes;
 
     /// <summary>Bytes of the K / V / indexer-key caches currently allocated (F16).</summary>
-    internal long KvCacheBytes => _layers.Sum(l => (l.KCache?.Size ?? 0) + (l.VCache?.Size ?? 0) + (l.IKCache?.Size ?? 0));
+    internal long KvCacheBytes => _ownKv.Bytes;
 
     /// <summary>Bytes of the F32 recurrent state (conv carry + SSM state) of all SSM layers.</summary>
-    internal long RecurrentStateBytes => _layers.Sum(l => (l.ConvState?.Size ?? 0) + (l.SsmState?.Size ?? 0));
+    internal long RecurrentStateBytes => _ownRec.Bytes;
 
     private VulkanNemoChonkTransformerModel(VulkanDevice device, string spvDir, GgufFile gguf, ModelConfig config, NemoChonkVulkanOptions opt,
                                             Layer[] layers, Mat embed, Mat output, VulkanDevice.Buffer outputNorm, float[] headRead, long weightBytes)
     {
-        _device = device; _spvDir = spvDir; _gguf = gguf; Config = config; _opt = opt; _layers = layers; _embed = embed; _output = output;
+        _device = device; _spvDir = spvDir; _gguf = gguf; Config = config; _nativeCtx = config.MaxSequenceLength; _opt = opt; _layers = layers; _embed = embed; _output = output;
         _outputNorm = outputNorm; _headRead = headRead;
         _n = config.NemoChonk!;
         _hidden = config.HiddenSize; _vocab = config.VocabSize; _nh = config.NumAttentionHeads; _hd = config.HeadDim;
@@ -450,13 +469,15 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
 
     private void AllocateState()
     {
+        _ownKv.Init(_layers.Length); _ownRec.Init(_layers.Length);
         foreach (var l in _layers)
         {
             if (!l.IsSsm) continue;
-            l.ConvState = Own(_device.AllocateDeviceLocal((long)(_n.SsmConvKernel - 1) * _C * 4));
-            l.SsmState = Own(_device.AllocateDeviceLocal((long)_hs * _vv * _d * 4));
-            _deviceBytes += l.ConvState.Size + l.SsmState.Size;
+            _ownRec.Conv[l.Index] = Own(_device.AllocateDeviceLocal(ConvStateBytes));
+            _ownRec.Ssm[l.Index] = Own(_device.AllocateDeviceLocal(SsmStateBytes));
+            _deviceBytes += ConvStateBytes + SsmStateBytes;
         }
+        Bind(_ownKv, _ownRec);
         ResetSequenceState();
         EnsureKvCapacity(Math.Min(Config.MaxSequenceLength, 1024));
     }
@@ -464,54 +485,104 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     /// <inheritdoc/>
     public void ResetSequenceState()
     {
+        lock (_fwdLock)
+        {
+            Bind(_ownKv, _ownRec);
+            ResetActiveRecurrent();
+            _ownKv.Length = 0;
+        }
+    }
+
+    /// <summary>Zeroes the ACTIVE recurrent set and clears its adapter binding and consumed-token count (the caller holds <see cref="_fwdLock"/>).</summary>
+    private void ResetActiveRecurrent()
+    {
         foreach (var l in _layers)
         {
             if (l.ConvState is { } c) _device.FillBufferSynchronous(c, 0);
             if (l.SsmState is { } s) _device.FillBufferSynchronous(s, 0);
         }
-        _length = 0;
-        _binding.Reset();
+        _curRec.Consumed = 0;
+        _curRec.Binding.Reset();
     }
 
     private void EnsureKvCapacity(int needed)
     {
-        if (needed <= _kvCapacity) return;
-        int cap = Math.Min(Config.MaxSequenceLength, Math.Max(needed, _kvCapacity == 0 ? needed : _kvCapacity * 2));
-        if (cap < needed) throw new ArgumentOutOfRangeException(nameof(needed), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
-        foreach (var l in _layers)
+        var kv = _curKv;
+        if (GrowKv(kv, needed))
+            foreach (var l in _layers) { l.KCache = kv.K[l.Index]; l.VCache = kv.V[l.Index]; l.IKCache = kv.IK[l.Index]; }
+        EnsureIndexerKeys(kv.Capacity);
+    }
+
+    /// <summary>Grows <paramref name="kv"/> to hold <paramref name="needed"/> tokens (true when it grew). Touches no layer field: the caller refreshes the binding (or reads the set's arrays directly).</summary>
+    private bool GrowKv(KvSet kv, int needed)
+    {
+        long t0 = s_seqTiming && kv.Capacity == 0 ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        try { return GrowKv2(kv, needed); }
+        finally { if (t0 != 0) SeqTiming("first GrowKv", t0); }
+    }
+
+    private bool GrowKv2(KvSet kv, int needed)
+    {
+        bool own = ReferenceEquals(kv, _ownKv);
+        if (needed > kv.Capacity)
         {
-            if (l.IsSsm) continue;
+            // A stream never grows past the served context (--ctx-size, Config.MaxSequenceLength) nor past its own handle's max length, so the slot count, which assumes the served
+            // context per stream, holds; the doubling stops at that bound instead of overshooting a non-power-of-two window.
+            int max = kv.MaxLen > 0 ? Math.Min(Config.MaxSequenceLength, kv.MaxLen) : Config.MaxSequenceLength;
+            int cap = Math.Min(max, Math.Max(needed, kv.Capacity == 0 ? Math.Min(max, 1024) : kv.Capacity * 2));
+            if (cap < needed) throw new ArgumentOutOfRangeException(nameof(needed), $"Sequence would exceed its context length {max}.");
             // The K and indexer-key caches are read as uvec4 (16-byte) vectors by the MQA / indexer kernels, and their scalar fallbacks (head dim % 8 != 0) index into
             // the last vector: round the allocation up to 16 bytes so no read ends mid-vector (out-of-range reads of a partial vector are undefined / zero under robustness).
             static long R16(long b) => (b + 15) & ~15L;
-            l.KCache = Grow(l.KCache, R16((long)cap * _hd * 2), (long)_kvCapacity * _hd * 2);
-            l.VCache = Grow(l.VCache, R16((long)cap * _hd * 2), (long)_kvCapacity * _hd * 2);
-            l.IKCache = Grow(l.IKCache, R16((long)cap * _id * 2), (long)_kvCapacity * _id * 2);
+            long perLayer = R16((long)cap * _hd * 2) * 2 + R16((long)cap * _id * 2);
+            int attn = _layers.Count(l => !l.IsSsm);
+            // Never spill (#2571): a per-sequence growth is admitted against the free device bytes (peak = the new buffers beside the old ones).
+            if (!own && !AdmitBytes(perLayer * attn + kv.Bytes))
+                throw new InvalidOperationException($"nemochonk: the device has no room to grow a sequence's K/V/indexer caches to {cap} tokens ({perLayer * attn / 1048576} MiB); it does not spill.");
+            foreach (var l in _layers)
+            {
+                if (l.IsSsm) continue;
+                int i = l.Index;
+                long usedK = (long)kv.Capacity * _hd * 2, usedI = (long)kv.Capacity * _id * 2;
+                kv.K[i] = Grow(kv.K[i], R16((long)cap * _hd * 2), usedK, own);
+                kv.V[i] = Grow(kv.V[i], R16((long)cap * _hd * 2), usedK, own);
+                kv.IK[i] = Grow(kv.IK[i], R16((long)cap * _id * 2), usedI, own);
+            }
+            kv.Capacity = cap;
+            InvalidateDescriptorCaches();
+            return true;
         }
-        if (_layers.Any(l => !l.IsSsm))
-        {
-            // Split-indexer key scratch (#2517 depth): 2 B per context position and row, for the small-row chunks only. Nothing to preserve: every selection rewrites it.
-            if (_ikeys is not null) { _deviceBytes -= _ikeys.Size; _owned.Remove(_ikeys); _ikeys.Dispose(); }
-            _ikStride = (cap + 1) / 2;
-            _ikeys = Own(_device.AllocateDeviceLocal(Math.Max(16, (long)Math.Min(_chunk, IndexerSplitMaxRows) * _ikStride * 4)));
-            _deviceBytes += _ikeys.Size;
-        }
-        _kvCapacity = cap;
-        foreach (var k in _kernels.Values) k.InvalidateDescriptorCache();
+        return false;
     }
 
-    private VulkanDevice.Buffer Grow(VulkanDevice.Buffer? old, long bytes, long used)
+    /// <summary>Split-indexer key scratch (#2517 depth): 2 B per context position and row, for the small-row chunks only, shared by every layer and sequence (sized for the largest active capacity). Nothing to preserve: every selection rewrites it.</summary>
+    private void EnsureIndexerKeys(int cap)
+    {
+        if (!_layers.Any(l => !l.IsSsm) || cap <= 0) return;
+        long need = Math.Max(16, (long)Math.Min(_chunk, IndexerSplitMaxRows) * ((cap + 1) / 2) * 4);
+        if (_ikeys is null || _ikeys.Size < need)
+        {
+            if (_ikeys is not null) { _deviceBytes -= _ikeys.Size; _owned.Remove(_ikeys); _ikeys.Dispose(); }
+            _ikeys = Own(_device.AllocateDeviceLocal(need));
+            _deviceBytes += _ikeys.Size;
+            InvalidateDescriptorCaches();
+        }
+        _ikStride = (cap + 1) / 2;
+    }
+
+    private void InvalidateDescriptorCaches() { foreach (var k in _kernels.Values) k.InvalidateDescriptorCache(); }
+
+    private VulkanDevice.Buffer Grow(VulkanDevice.Buffer? old, long bytes, long used, bool own)
     {
         var b = _device.AllocateDeviceLocal(bytes);
-        _deviceBytes += b.Size;
+        if (own) _deviceBytes += b.Size;
         if (old is not null)
         {
             if (used > 0) _device.CopyBufferRangeSynchronous(old, b, 0, 0, (ulong)used);   // history preserved on the device, no host round trip
-            _deviceBytes -= old.Size;
-            _owned.Remove(old);
+            if (own) { _deviceBytes -= old.Size; _owned.Remove(old); }
             old.Dispose();
         }
-        return Own(b);
+        return own ? Own(b) : b;
     }
 
     // ───────────────────────────── kernels & recording ─────────────────────────────
@@ -548,6 +619,16 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             KernelSupport.ComputeToComputeBarrier(_cmd);
             _pendingW.Clear(); _pendingR.Clear();
         }
+        for (int i = 0; i < bufs.Length; i++)
+        {
+            if (ReferenceEquals(bufs[i], _dummy)) continue;
+            if (((writeMask >> i) & 1u) != 0) _pendingW.Add(bufs[i].Handle); else _pendingR.Add(bufs[i].Handle);
+        }
+    }
+
+    /// <summary>Records <paramref name="bufs"/>' accesses for the hazard tracker without a conflict check (a batched row that follows row 0 of the same kernel with no barrier between them).</summary>
+    private void TrackNoBarrier(ReadOnlySpan<VulkanDevice.Buffer> bufs, uint writeMask)
+    {
         for (int i = 0; i < bufs.Length; i++)
         {
             if (ReferenceEquals(bufs[i], _dummy)) continue;
@@ -773,23 +854,58 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache)
-        => ForwardCore(tokenIds, positions, deviceId, lastOnly: false);
+        => ForwardCore(tokenIds, positions, deviceId, lastOnly: false, kvCache: kvCache);
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, bool lastTokenLogitsOnly)
-        => ForwardCore(tokenIds, positions, deviceId, lastTokenLogitsOnly);
+        => ForwardCore(tokenIds, positions, deviceId, lastTokenLogitsOnly, kvCache: kvCache);
 
-    private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, bool lastOnly, DotLLM.Core.Lora.ILoraAdapter? adapter = null)
+    private ITensor ForwardCore(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, bool lastOnly, DotLLM.Core.Lora.ILoraAdapter? adapter = null,
+                                IKvCache? kvCache = null, ISsmState? ssmState = null)
+    {
+        // One forward at a time: the scratch, the command buffer and the layers' active binding are shared (the server can reach the model from the
+        // scheduler thread and a single-request path at once).
+        lock (_fwdLock) return ForwardLocked(tokenIds, positions, deviceId, lastOnly, adapter, kvCache, ssmState);
+    }
+
+    /// <summary>Resolves the (KV set, recurrent set) a forward runs on: the caller's per-sequence handle / state when given, else the model-owned ones.</summary>
+    private (KvSet Kv, RecSet Rec, bool Threaded) Resolve(IKvCache? kvCache, ISsmState? ssmState)
+    {
+        KvSet kv = _ownKv; RecSet rec = _ownRec;
+        if (kvCache is NemoChonkVkKvCache h)
+        {
+            if (!ReferenceEquals(h.Owner, this)) throw new ArgumentException("This KV handle belongs to another model instance.", nameof(kvCache));
+            if (h.Disposed) throw new ObjectDisposedException(nameof(NemoChonkVkKvCache));
+            kv = h.Set;
+        }
+        if (ssmState is not null)
+        {
+            if (ssmState is not NemoChonkVkSequenceState st) throw new ArgumentException($"VulkanNemoChonkTransformerModel requires a {nameof(NemoChonkVkSequenceState)}; got {ssmState.GetType().Name}.", nameof(ssmState));
+            if (!ReferenceEquals(st.Owner, this)) throw new ArgumentException("This sequence state belongs to another model instance.", nameof(ssmState));
+            if (st.Disposed) throw new ObjectDisposedException(nameof(NemoChonkVkSequenceState));
+            rec = st.Set;
+        }
+        return (kv, rec, ssmState is not null);
+    }
+
+    private ITensor ForwardLocked(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, bool lastOnly, DotLLM.Core.Lora.ILoraAdapter? adapter,
+                                  IKvCache? kvCache, ISsmState? ssmState)
     {
         int T = tokenIds.Length;
         long hF0 = s_stageProfile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         if (T == 0 || T != positions.Length) throw new ArgumentException("tokenIds and positions must have equal, non-zero length.");
+        if (_disposed) throw new ObjectDisposedException(nameof(VulkanNemoChonkTransformerModel));
+        var (kvSet, recSet, threaded) = Resolve(kvCache, ssmState);
+        Bind(kvSet, recSet);
         if (adapter is not null) RequireAdapterAcceptable(adapter);   // the adapter is admitted whole before any state change (#2496)
-        // Position 0 starts a new sequence; a bound state at length 0 is one a failed forward left behind, so it is reset too.
-        if (positions[0] == 0 && (_length != 0 || _binding.IsBound)) ResetSequenceState();
+        // Position 0 starts a new sequence on the MODEL-OWNED recurrent state; a bound state at length 0 is one a failed forward left behind, so it is reset too.
+        // A caller-threaded state is the caller's to reset (the scheduler does), so it is never reset here.
+        if (positions[0] == 0 && !threaded && (_length != 0 || _curRec.Consumed != 0 || _curRec.Binding.IsBound)) { ResetActiveRecurrent(); _length = 0; }
         for (int i = 0; i < T; i++)
             if (positions[i] != _length + i)
                 throw new ArgumentException($"nemochonk keeps its own sequence state: positions[{i}] = {positions[i]} but the state is at {_length + i}.");
+        if (!threaded && _curRec.Consumed != _length)
+            throw new InvalidOperationException($"nemochonk: the model-owned recurrent state has consumed {_curRec.Consumed} tokens but this KV handle holds {_length}; a handle without its own sequence state needs the model-owned state to be at its position (another sequence advanced it). Use CreateSequenceState().");
         if ((long)_length + T > Config.MaxSequenceLength)
             throw new ArgumentOutOfRangeException(nameof(positions), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
         for (int i = 0; i < T; i++)
@@ -798,7 +914,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         if (Mutant == NemoChonkVkMutant.IndexerOff && _length + T > 2048)
             throw new NotSupportedException("The IndexerOff test mutant attends densely and is limited to 2048 positions (shared-memory scores).");
         // The recurrent state and the K/V history are pinned to the adapter (or the base model) that advanced them: a different one cannot continue them.
-        _binding.Bind(adapter, "The nemochonk Vulkan sequence state");
+        _curRec.Binding.Bind(adapter, "The nemochonk Vulkan sequence state");
         BeginLora(adapter);
         EnsureKvCapacity(_length + T);
         GroupedChunksLastForward = 0;
@@ -825,10 +941,12 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         {
             result.Dispose();
             _length += done;   // the state advanced through every completed chunk
+            _curRec.Consumed += done;
             throw;
         }
         finally { _loraOn = false; }
         _length += T;
+        _curRec.Consumed += T;
         if (s_stageProfile && T == 1)
         {
             long hF1 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -847,7 +965,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         _cmd = _submit.CommandBuffer;
         KernelSupport.HostToComputeBarrier(_cmd);
         _pendingW.Clear(); _pendingR.Clear();
-        _spOn = s_stageProfile && Tc == 1 && Trace is null;
+        _spOn = s_stageProfile && (Tc == 1 || _rows is not null) && Trace is null;   // a batched decode forward is profiled per FORWARD (its rows share every stamp)
         if (_spOn)
         {
             _ts ??= new VulkanStageTimestamps(_device);
@@ -936,7 +1054,12 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             _device.Download(logits, logitsDst);
             if (hOn) _hDlOnly += System.Diagnostics.Stopwatch.GetTimestamp() - hR2b;
             if (InjectNonFiniteLogit) logitsDst[^1] = float.PositiveInfinity;
-            RequireFiniteLogits(logitsDst, basePos);
+            if (_rows is not null)
+            {
+                // A batched decode forward checks each row on its own (ForwardDecodeRows): one sequence's overflow fails that sequence only.
+                if (InjectNonFiniteRow is int ir && ir >= 0 && ir < Tc) { logitsDst[ir * _vocab] = float.PositiveInfinity; InjectNonFiniteRow = null; }   // one-shot
+            }
+            else RequireFiniteLogits(logitsDst, basePos);
         }
         if (hOn) { long hR3 = System.Diagnostics.Stopwatch.GetTimestamp(); _hRec += hR1 - hR0; _hWait += hR2 - hR1; _hDl += hR3 - hR2; _hColl += hR2b - hR2; }
         _pendingW.Clear(); _pendingR.Clear();
@@ -948,6 +1071,9 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     /// <summary>Test seam (#2495 review): writes +inf into the last downloaded logit, so the overflow guard can be shown to fire. Never set in production.</summary>
     internal bool InjectNonFiniteLogit { get; set; }
 
+    /// <summary>Test seam (#2571): writes +inf into this row's first logit of the NEXT batched decode forward that has that row (one-shot; null = none), to show one row's overflow fails only that row.</summary>
+    internal int? InjectNonFiniteRow { get; set; }
+
     /// <summary>
     /// Overflow guard (#2495 review): the activations are stored F16 by default and the FFN output measured only ~4x below the F16 ceiling (PRECISION.md E25),
     /// so an input that overflows it must fail loudly rather than sample from inf / NaN logits. Detects, never clamps. A sum over the rows is finite exactly
@@ -955,11 +1081,16 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
     /// </summary>
     private void RequireFiniteLogits(ReadOnlySpan<float> logits, int basePos)
     {
-        if (float.IsFinite(System.Numerics.Tensors.TensorPrimitives.Sum(logits))) return;
+        if (NonFiniteLogitError(logits, basePos) is { } ex) throw ex;
+    }
+
+    private InvalidOperationException? NonFiniteLogitError(ReadOnlySpan<float> logits, int basePos)
+    {
+        if (float.IsFinite(System.Numerics.Tensors.TensorPrimitives.Sum(logits))) return null;
         int bad = 0;
         while (bad < logits.Length && float.IsFinite(logits[bad])) bad++;
         string arm = _opt.Activation switch { NemoChonkVkActivation.F16 => "F16", NemoChonkVkActivation.BF16 => "BF16", _ => "F32" };
-        throw new InvalidOperationException(
+        return new InvalidOperationException(
             $"nemochonk Vulkan forward produced a non-finite logit (row {bad / _vocab} of the chunk at position {basePos}, value {(bad < logits.Length ? logits[bad] : float.NaN)}). "
             + (arm == "F16"
                 ? "This is an F16 activation overflow: an intermediate exceeded the F16 range (65504); the FFN output has only ~4x headroom on this model (docs/PRECISION.md E25). "
@@ -976,23 +1107,55 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         _ => 0u,
     };
 
+    /// <summary>One sequence of a batched decode chunk: row i of every activation buffer belongs to it.</summary>
+    private readonly record struct BatchRow(KvSet Kv, RecSet Rec, int Pos);
+    private BatchRow[]? _rows;
+
+    // Test mutants of the batched path (#2571): the row -> state / K-V / position mapping deliberately shifted by one.
+    private int StateRow(int i, int n) => Mutant == NemoChonkVkMutant.BatchStateRowShift ? (i + 1) % n : i;
+    private int KvRow(int i, int n) => Mutant == NemoChonkVkMutant.BatchKvRowShift ? (i + 1) % n : i;
+    private int PosRow(int i, int n) => Mutant == NemoChonkVkMutant.BatchPositionRowShift ? (i + 1) % n : i;
+
+    /// <summary>
+    /// Records <paramref name="rows"/> dispatches of one kernel, one per batched sequence, each with its own push words and buffers. The rows write disjoint slices of
+    /// the shared activation buffers and touch their own state buffers, so the hazard tracker sees only the first (a barrier before it when something earlier conflicts);
+    /// the others follow it without a barrier between them.
+    /// </summary>
+    private void RunRows(OlalaKernel k, uint writeMask, int rows, Func<int, uint[]> push, uint gx, uint gy, uint gz, Func<int, VulkanDevice.Buffer[]> bufs)
+    {
+        for (int i = 0; i < rows; i++)
+        {
+            var b = bufs(i); var p = push(i);
+            if (i == 0) Run(k, writeMask, p, gx, gy, gz, b);
+            else { TrackNoBarrier(b, writeMask); k.Record(_cmd, b, p, gx, gy, gz); }
+        }
+    }
+
     private void RecordSsm(Layer l, int T)
     {
         Gemv(l.Q, _cur, _sq, T); LoraDense(l, S.AttnQ, l.Q, _cur, _sq, T);
         Gemv(l.K, _cur, _sk, T); LoraDense(l, S.AttnK, l.K, _cur, _sk, T);
         Gemv(l.V, _cur, _sv, T); LoraDense(l, S.AttnV, l.V, _cur, _sv, T);   // k / v / q deltas join before the causal conv
         Sp("ssm_qkv");
-        var conv = Kernel("nemochonk_conv", 6, 6);
-        Run(conv, (1u << 4) | (1u << 5), [(uint)T, (uint)_C, (uint)l.Q.Out, (uint)l.K.Out, (uint)l.V.Out, (uint)_n.SsmConvKernel],
+        var conv = Kernel("nemochonk_conv", 6, 7);
+        if (_rows is { } br)
+            RunRows(conv, (1u << 4) | (1u << 5), br.Length, i => [1u, (uint)_C, (uint)l.Q.Out, (uint)l.K.Out, (uint)l.V.Out, (uint)_n.SsmConvKernel, (uint)i],
+                (uint)((_C + 255) / 256), 1, 1, i => [_sq, _sk, _sv, l.Conv1d!, br[StateRow(i, br.Length)].Rec.Conv[l.Index]!, _conv]);
+        else
+        Run(conv, (1u << 4) | (1u << 5), [(uint)T, (uint)_C, (uint)l.Q.Out, (uint)l.K.Out, (uint)l.V.Out, (uint)_n.SsmConvKernel, 0u],
             (uint)((_C + 255) / 256), 1, 1, _sq, _sk, _sv, l.Conv1d!, l.ConvState!, _conv);
         Sp("ssm_conv");
         Gemv(l.Beta!, _cur, _beta, T); LoraDense(l, S.SsmBeta, l.Beta!, _cur, _beta, T);        // before the scan's sigmoid
         Gemv(l.Alpha!, _cur, _alpha, T); LoraDense(l, S.SsmAlpha, l.Alpha!, _cur, _alpha, T);  // before the scan's softplus
         TraceBuf($"ssm_beta-{l.Index}", _beta, T, l.Beta!.Out);
         TraceBuf($"ssm_alpha-{l.Index}", _alpha, T, l.Alpha!.Out); Sp("ssm_ab");
-        var scan = Kernel("nemochonk_gdp_scan", 7, 7, (uint)_d, (uint)_vv);
+        var scan = Kernel("nemochonk_gdp_scan", 7, 8, (uint)_d, (uint)_vv);
         bool clampOn = _n.SsmDecayMin is not null && Mutant != NemoChonkVkMutant.DecayClampOff;
-        Run(scan, (1u << 5) | (1u << 6), [(uint)T, (uint)_hs, (uint)_r, (uint)_C, MutCode(), clampOn ? 1u : 0u, F(_n.SsmDecayMin ?? 0f)],
+        if (_rows is { } br2)
+            RunRows(scan, (1u << 5) | (1u << 6), br2.Length, i => [1u, (uint)_hs, (uint)_r, (uint)_C, MutCode(), clampOn ? 1u : 0u, F(_n.SsmDecayMin ?? 0f), (uint)i],
+                (uint)_hs, 1, 1, i => [_conv, _beta, _alpha, l.SsmA!, l.DtBias!, br2[StateRow(i, br2.Length)].Rec.Ssm[l.Index]!, _so]);
+        else
+        Run(scan, (1u << 5) | (1u << 6), [(uint)T, (uint)_hs, (uint)_r, (uint)_C, MutCode(), clampOn ? 1u : 0u, F(_n.SsmDecayMin ?? 0f), 0u],
             (uint)_hs, 1, 1, _conv, _beta, _alpha, l.SsmA!, l.DtBias!, l.SsmState!, _so);
         TraceBuf($"gdp_out-{l.Index}", _so, T, _hs * _vv); Sp("ssm_scan");
         Gemv(l.Gate!, _cur, _sgate, T); LoraDense(l, S.AttnGate, l.Gate!, _cur, _sgate, T); Sp("ssm_gate");   // before ssm_out's SiLU
@@ -1066,11 +1229,20 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
         Gemv(l.IdxK!, _cur, _aik, T); LoraDense(l, S.IndexerK, l.IdxK!, _cur, _aik, T);   // before kv_store's indexer-key LayerNorm
         Sp("attn_qkv");
         uint noBias = Mutant == NemoChonkVkMutant.IndexerNormNoBias ? 1u : 0u;
-        var kv = Kernel("nemochonk_kv_store", 8, 6);
-        Run(kv, (1u << 5) | (1u << 6) | (1u << 7), [(uint)T, (uint)basePos, (uint)_hd, (uint)_id, F(_lnEps), noBias], (uint)T, 1, 1,
+        var kv = Kernel("nemochonk_kv_store", 8, 7);
+        var br = _rows;
+        // Batched decode rows (#2571): row i of the chunk is sequence i's one token at ITS position; the kernels take the row's position as basePos - rowOff (mod 2^32)
+        // so that basePos + row is the position, and the row's own K / V / indexer-key buffers.
+        uint Pos(int i) => (uint)(br![PosRow(i, br.Length)].Pos - i);
+        KvSet Kvs(int i) => br![KvRow(i, br.Length)].Kv;
+        if (br is not null)
+            RunRows(kv, (1u << 5) | (1u << 6) | (1u << 7), br.Length, i => [1u, Pos(i), (uint)_hd, (uint)_id, F(_lnEps), noBias, (uint)i], 1, 1, 1,
+                i => [_ak, _av, _aik, l.IdxKNormW!, l.IdxKNormB!, Kvs(i).K[l.Index]!, Kvs(i).V[l.Index]!, Kvs(i).IK[l.Index]!]);
+        else
+        Run(kv, (1u << 5) | (1u << 6) | (1u << 7), [(uint)T, (uint)basePos, (uint)_hd, (uint)_id, F(_lnEps), noBias, 0u], (uint)T, 1, 1,
             _ak, _av, _aik, l.IdxKNormW!, l.IdxKNormB!, l.KCache!, l.VCache!, l.IKCache!);
         Sp("attn_kvstore");
-        bool anySparse = basePos + T > _topK && Mutant != NemoChonkVkMutant.IndexerOff;
+        bool anySparse = (br is not null ? br.Any(r => r.Pos + 1 > _topK) : basePos + T > _topK) && Mutant != NemoChonkVkMutant.IndexerOff;
         if (anySparse)
         {
             var ln = Kernel("nemochonk_layernorm", 4, 3);
@@ -1084,29 +1256,49 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
             {
                 // #2517 depth: the scores as 16-bit keys from many workgroups (256 keys each), then a one-workgroup selection that re-scores only the boundary bin in
                 // exact F32. The one-workgroup kernel scores every visible key from 256 lanes: linear in the context and ~35x under the device's bandwidth at 16K.
-                uint[] ipush = [(uint)T, (uint)basePos, (uint)_ih, (uint)_id, (uint)_topK, F(1f / MathF.Sqrt((float)_ih * _id)), idxMut, (uint)_ikStride];
+                float iscale = 1f / MathF.Sqrt((float)_ih * _id);
+                if (br is not null)
+                {
+                    uint[] IPush(int i) => [1u, Pos(i), (uint)_ih, (uint)_id, (uint)_topK, F(iscale), idxMut, (uint)_ikStride, (uint)i];
+                    uint maxBlocks = (uint)br.Max(r => ((r.Pos + 1 + 1) / 2 + IndexerKeyWordsPerGroup - 1) / IndexerKeyWordsPerGroup);
+                    RunRows(Kernel("nemochonk_indexer_keys", 4, 9), 1u << 3, br.Length, IPush, maxBlocks, 1, 1, i => [_iq, _iw, Kvs(i).IK[l.Index]!, _ikeys!]);
+                    RunRows(Kernel("nemochonk_indexer_pick", 6, 9), (1u << 4) | (1u << 5), br.Length, IPush, 1, 1, 1, i => [_iq, _iw, Kvs(i).IK[l.Index]!, _ikeys!, _sel, _cnt]);
+                }
+                else
+                {
+                uint[] ipush = [(uint)T, (uint)basePos, (uint)_ih, (uint)_id, (uint)_topK, F(iscale), idxMut, (uint)_ikStride, 0u];
                 uint blocks = (uint)(((basePos + T + 1) / 2 + IndexerKeyWordsPerGroup - 1) / IndexerKeyWordsPerGroup);
-                Run(Kernel("nemochonk_indexer_keys", 4, 8), 1u << 3, ipush, blocks, (uint)T, 1, _iq, _iw, l.IKCache!, _ikeys!);
-                Run(Kernel("nemochonk_indexer_pick", 6, 8), (1u << 4) | (1u << 5), ipush, (uint)T, 1, 1, _iq, _iw, l.IKCache!, _ikeys!, _sel, _cnt);
+                Run(Kernel("nemochonk_indexer_keys", 4, 9), 1u << 3, ipush, blocks, (uint)T, 1, _iq, _iw, l.IKCache!, _ikeys!);
+                Run(Kernel("nemochonk_indexer_pick", 6, 9), (1u << 4) | (1u << 5), ipush, (uint)T, 1, 1, _iq, _iw, l.IKCache!, _ikeys!, _sel, _cnt);
+                }
                 SplitIndexerDispatches++;
             }
             else
             {
-            var sel = Kernel(IndexerKernelName(T, s_indexerLegacy, _device.MaxComputeSharedMemorySize), 5, 7);
+            if (br is not null) throw new InvalidOperationException("nemochonk batched decode rows need the split indexer.");
+            var sel = Kernel(IndexerKernelName(T, s_indexerLegacy, _device.MaxComputeSharedMemorySize), 5, 8);
             Run(sel, (1u << 3) | (1u << 4),
-                [(uint)T, (uint)basePos, (uint)_ih, (uint)_id, (uint)_topK, F(1f / MathF.Sqrt((float)_ih * _id)), idxMut],
+                [(uint)T, (uint)basePos, (uint)_ih, (uint)_id, (uint)_topK, F(1f / MathF.Sqrt((float)_ih * _id)), idxMut, 0u],
                 (uint)T, 1, 1, _iq, _iw, l.IKCache!, _sel, _cnt);
             }
             Sp("attn_indexer");
         }
-        uint[] apush = [(uint)T, (uint)basePos, (uint)_nh, (uint)_hd, F(Mutant == NemoChonkVkMutant.MqaScaleByHeadDim ? 1f / _hd : 1f / MathF.Sqrt(_hd)), (uint)_topK, anySparse ? 1u : 0u];
-        if (MqaMultiWaveFor(T, MqaMultiWave, _hd, _device.SubgroupSize, _device.MaxComputeSharedMemorySize))
+        float ascale = Mutant == NemoChonkVkMutant.MqaScaleByHeadDim ? 1f / _hd : 1f / MathF.Sqrt(_hd);
+        uint[] apush = [(uint)T, (uint)basePos, (uint)_nh, (uint)_hd, F(ascale), (uint)_topK, anySparse ? 1u : 0u, 0u];
+        bool mw = MqaMultiWaveFor(T, MqaMultiWave, _hd, _device.SubgroupSize, _device.MaxComputeSharedMemorySize);
+        if (br is not null)
+        {
+            RunRows(Kernel(mw ? "nemochonk_mqa_mw" : "nemochonk_mqa", 6, 8), 1u << 5, br.Length, i => [1u, Pos(i), (uint)_nh, (uint)_hd, F(ascale), (uint)_topK, anySparse ? 1u : 0u, (uint)i],
+                (uint)_nh, 1, 1, i => [_aq, Kvs(i).K[l.Index]!, Kvs(i).V[l.Index]!, _sel, _cnt, _att]);
+            if (mw) MqaMultiWaveDispatches++;
+        }
+        else if (mw)
         {
             // #2517 depth: four waves per (head, row) instead of one, the indexer list staged in shared memory and P.V in one pass over the keys. Bit-identical.
-            Run(Kernel("nemochonk_mqa_mw", 6, 7), 1u << 5, apush, (uint)_nh, (uint)T, 1, _aq, l.KCache!, l.VCache!, _sel, _cnt, _att);
+            Run(Kernel("nemochonk_mqa_mw", 6, 8), 1u << 5, apush, (uint)_nh, (uint)T, 1, _aq, l.KCache!, l.VCache!, _sel, _cnt, _att);
             MqaMultiWaveDispatches++;
         }
-        else Run(Kernel("nemochonk_mqa", 6, 7), 1u << 5, apush, (uint)_nh, (uint)T, 1, _aq, l.KCache!, l.VCache!, _sel, _cnt, _att);
+        else Run(Kernel("nemochonk_mqa", 6, 8), 1u << 5, apush, (uint)_nh, (uint)T, 1, _aq, l.KCache!, l.VCache!, _sel, _cnt, _att);
         TraceBuf($"attn_out-{l.Index}", _att, T, _nh * _hd); Sp("attn_mqa");
         Gemv(l.Out, _att, _mix, T); LoraDense(l, S.AttnOutput, l.Out, _att, _mix, T); Sp("attn_out");
     }
@@ -1229,32 +1421,14 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel
 
     // ───────────────────────────── lifetime ─────────────────────────────
 
-    /// <summary>Engine-facing KV-cache handle. The model owns its sequence state, so the handle only reports the sequence length; it holds no tensors.</summary>
-    /// <param name="maxLength">Requested capacity (informational).</param>
-    public IKvCache CreateKvCacheHandle(int maxLength) => new KvHandle(this, Math.Min(maxLength, Config.MaxSequenceLength));
-
-    private sealed class KvHandle(VulkanNemoChonkTransformerModel model, int max) : IKvCache
-    {
-        public int CurrentLength => model._length;
-        public int MaxLength => max;
-        public void Update(ITensor keys, ITensor values, ReadOnlySpan<int> positions, int layerIndex) => throw new NotSupportedException("nemochonk owns its K/V state.");
-        public ITensor GetKeys(int layerIndex) => throw new NotSupportedException("nemochonk owns its K/V state.");
-        public ITensor GetValues(int layerIndex) => throw new NotSupportedException("nemochonk owns its K/V state.");
-        public void Update(TensorRef keys, TensorRef values, ReadOnlySpan<int> positions, int layerIndex) => throw new NotSupportedException("nemochonk owns its K/V state.");
-        public TensorRef GetKeysRef(int layerIndex) => throw new NotSupportedException("nemochonk owns its K/V state.");
-        public TensorRef GetValuesRef(int layerIndex) => throw new NotSupportedException("nemochonk owns its K/V state.");
-        public void Rollback(int length)
-        {
-            if (length != model._length) throw new NotSupportedException("nemochonk cannot roll its recurrent state back (prefix snapshots are not implemented).");
-        }
-        public bool CanRollbackAfterAppend(int minPos, int maxPos) => false;
-        public bool SupportsAbortRollback => false;
-        public void Dispose() { }
-    }
-
     /// <inheritdoc/>
     public void Dispose()
     {
+        lock (_fwdLock)
+        {
+            _disposed = true;
+            DisposePools();
+        }
         foreach (var k in _kernels.Values) k.Dispose();
         _kernels.Clear();
         _submit.Dispose();

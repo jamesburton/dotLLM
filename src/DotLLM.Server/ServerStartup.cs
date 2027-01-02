@@ -1306,9 +1306,12 @@ public static class ServerStartup
         // serial TextGenerator path is faster until recurrent prefix restore + fused batching land, so this is opt-in:
         // DOTLLM_VK_SCHEDULER=1. No paged pool and no prefix trie (KV-only, paged-only) on this path.
         string? vkSchedEnv = Environment.GetEnvironmentVariable("DOTLLM_VK_SCHEDULER");
+        // Mistral 5 Nano (nemochonk, #2571) serves through the scheduler by default: its per-sequence state makes concurrent requests advance together
+        // instead of queueing on the single-request gate (DOTLLM_VK_SCHEDULER=0 restores the gate).
+        var nemoChonkVk = model as DotLLM.Vulkan.VulkanNemoChonkTransformerModel;
         bool vulkanScheduler = vulkanKvFactory is not null && model.SupportsThreadedSequenceState
             && (string.Equals(vkSchedEnv, "1", StringComparison.Ordinal)
-                || (options.ExpectedConcurrency >= 5 && !string.Equals(vkSchedEnv, "0", StringComparison.Ordinal)));
+                || ((options.ExpectedConcurrency >= 5 || nemoChonkVk is not null) && !string.Equals(vkSchedEnv, "0", StringComparison.Ordinal)));
         // Clover block diffusion (#1828) is a TextGenerator path: the scheduler would decode those requests causally.
         bool cloverBlock = model.Config.Clover is not null
             && TextGenerator.ParseCloverDecodeOption(Environment.GetEnvironmentVariable("DOTLLM_CLOVER_DECODE") ?? "causal") == CloverDecodeMode.Block;
@@ -1325,6 +1328,15 @@ public static class ServerStartup
                 // no byte-budget admission without a paged pool, so bound concurrency conservatively. Override with
                 // DOTLLM_VK_SCHEDULER_MAX_SEQS.
                 int maxSeqs = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_VK_SCHEDULER_MAX_SEQS"), out int m) && m > 0 ? m : 8;
+                if (nemoChonkVk is not null)
+                {
+                    // Slots = what the device can hold at the served context, against the free device bytes (never spilling, #2571).
+                    int servedCtx = options.ContextSize is > 0 and int cs ? Math.Min(cs, config.MaxSequenceLength) : config.MaxSequenceLength;
+                    int slots = nemoChonkVk.AdmissibleSequences(servedCtx, maxSeqs);
+                    Console.WriteLine($"[dotllm] nemochonk: {slots} concurrent sequence slot(s) at {servedCtx} tokens of context ({nemoChonkVk.SequenceStateBytes(servedCtx) / 1048576.0:F0} MiB of K/V/indexer + recurrent state each).");
+                    maxSeqs = slots;
+                    if (nemoChonkVk.BatchDecodeDecision is { } batchNote) Console.WriteLine($"[dotllm] nemochonk: {batchNote}");
+                }
                 schedulerOptions = (schedulerOptions ?? new ContinuousBatchSchedulerOptions()) with
                 {
                     MaxActiveSequences = Math.Min(schedulerOptions?.MaxActiveSequences ?? maxSeqs, maxSeqs),

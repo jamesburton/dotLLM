@@ -606,4 +606,61 @@ public sealed class NemoChonkVulkanRealModelTests
         }
         finally { m.RouteBeforeMixer = true; m.SplitRouterRows = rows0; m.SplitRouterLogits = logits0; }
     }
+
+    /// <summary>
+    /// #2571: four sequences decoded as ONE batched forward per step (per-sequence state) against each alone on the model-owned state, on the real model, comparing LOGITS (not only
+    /// greedy text): bitwise equality count, max |dlogit|, max KL and argmax flips over 4 x 13 rows. The solo run's greedy tokens are fed to both, so the rows are comparable.
+    /// </summary>
+    [SkippableFact]
+    public void BatchedDecodeRows_LogitsMatchSoloRows_OnTheRealModel()
+    {
+        using var l = Load();
+        var tok = GgufBpeTokenizerFactory.Load(l.File.Metadata);
+        string[] texts = ["The capital of France is", "Write a short poem about the sea and the ships that cross it.", "List three uses of a paperclip:", "In the twentieth century, the history of computing"];
+        int[][] prompts = [.. texts.Select(t => tok.Encode(t))];
+        int V = l.Model.Config.VocabSize, steps = 12;
+        var toks = new int[4][]; var solo = new float[4][][];
+        for (int s = 0; s < 4; s++)
+        {
+            l.Model.ResetSequenceState();
+            var rows = new List<float[]>(); var ids = new List<int>(prompts[s]);
+            using (var r = l.Model.Forward(prompts[s], Enumerable.Range(0, prompts[s].Length).ToArray(), -1, null, lastTokenLogitsOnly: true)) rows.Add(NemoChonkVulkanTests.Rows(r, 1, V));
+            for (int i = 0; i < steps; i++)
+            {
+                int next = NemoChonkVulkanTests.Argmax(rows[^1]); ids.Add(next);
+                using var r = l.Model.Forward([next], [ids.Count - 1], -1, null, lastTokenLogitsOnly: true);
+                rows.Add(NemoChonkVulkanTests.Rows(r, 1, V));
+            }
+            toks[s] = [.. ids]; solo[s] = [.. rows];
+        }
+        l.Model.ResetSequenceState();
+        var kv = Enumerable.Range(0, 4).Select(_ => l.Model.CreateKvCacheHandle(1024)).ToArray();
+        var st = Enumerable.Range(0, 4).Select(_ => l.Model.CreateSequenceState()!).ToArray();
+        try
+        {
+            var got = Enumerable.Range(0, 4).Select(_ => new List<float[]>()).ToArray();
+            for (int s = 0; s < 4; s++)
+                using (var r = l.Model.Forward(toks[s].AsSpan(0, prompts[s].Length), Enumerable.Range(0, prompts[s].Length).ToArray(), -1, kv[s], st[s] as DotLLM.Core.Models.ISsmState)) got[s].Add(NemoChonkVulkanTests.Rows(r, r.Shape[0], V)[^V..]);
+            long before = l.Model.BatchedForwards;
+            for (int i = 0; i < steps; i++)
+            {
+                var reqs = Enumerable.Range(0, 4).Select(s => new SequenceForwardRequest { TokenIds = toks[s].AsMemory(prompts[s].Length + i, 1), Positions = new[] { prompts[s].Length + i }, KvCache = kv[s], SsmState = st[s] as DotLLM.Core.Models.ISsmState, LastTokenLogitsOnly = true }).ToArray();
+                var res = l.Model.ForwardBatch(reqs, -1);
+                for (int s = 0; s < 4; s++) { got[s].Add(NemoChonkVulkanTests.Rows(res[s], 1, V)); res[s].Dispose(); }
+            }
+            Assert.Equal(steps, l.Model.BatchedForwards - before);
+            int diff = 0, rowsN = 0, flips = 0; double maxKl = 0; float maxAbs = 0;
+            for (int s = 0; s < 4; s++) for (int r = 0; r < solo[s].Length; r++)
+            {
+                rowsN++; if (!solo[s][r].AsSpan().SequenceEqual(got[s][r])) diff++;
+                maxKl = Math.Max(maxKl, NemoChonkVulkanTests.Kl(solo[s][r], got[s][r]));
+                if (NemoChonkVulkanTests.Argmax(solo[s][r]) != NemoChonkVulkanTests.Argmax(got[s][r])) flips++;
+                for (int v = 0; v < V; v++) maxAbs = Math.Max(maxAbs, Math.Abs(solo[s][r][v] - got[s][r][v]));
+            }
+            _output.WriteLine($"batched vs solo logits, real model: {diff}/{rowsN} rows differ bitwise, max |dlogit| {maxAbs:E2}, max KL {maxKl:E2}, argmax flips {flips}");
+            Assert.Equal(0, flips);
+            Assert.True(maxKl < 1e-4, $"max KL {maxKl}");
+        }
+        finally { foreach (var k in kv) k.Dispose(); foreach (var x in st) x.Dispose(); }
+    }
 }

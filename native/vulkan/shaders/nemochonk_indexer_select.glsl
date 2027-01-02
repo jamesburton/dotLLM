@@ -24,7 +24,7 @@ layout(set = 0, binding = 2, std430) readonly  buffer BufKey { uvec4 keyv[]; }; 
 uint keyWord(uint i) { return keyv[i >> 2u][i & 3u]; }
 layout(set = 0, binding = 3, std430) writeonly buffer BufSel { uint sel[]; };    // [T][topK]
 layout(set = 0, binding = 4, std430) writeonly buffer BufCnt { uint cnt[]; };    // [T]
-layout(push_constant) uniform PushConstants { uint T; uint basePos; uint heads; uint dim; uint topK; float scale; uint mut; } pc;
+layout(push_constant) uniform PushConstants { uint T; uint basePos; uint heads; uint dim; uint topK; float scale; uint mut; uint rowOff; } pc;   // rowOff: first query row (batched decode, #2571)
 
 shared vec4 sq4[256];   // the query row, [heads * dim <= 1024] floats as vec4 (#2517: vector LDS reads)
 shared float sw[16];
@@ -292,7 +292,7 @@ void cachedSelect(uint r, uint tid, uint visible, uint k) {
 #endif
 
 void main() {
-    uint r = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    uint r = gl_WorkGroupID.x + pc.rowOff, tid = gl_LocalInvocationID.x;
     uint visible = pc.basePos + r + 1u;
     uint k = pc.mut == 1u ? max(1u, pc.topK / 2u) : pc.topK;
     if (visible <= k) { if (tid == 0u) cnt[r] = 0u; return; }
