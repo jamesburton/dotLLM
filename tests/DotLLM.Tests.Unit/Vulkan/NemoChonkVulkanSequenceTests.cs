@@ -1086,4 +1086,32 @@ public sealed class NemoChonkVulkanSequenceTests
             Assert.True(whole.AsSpan().SequenceEqual(Tokens(h)), $"cap {cap}: tokens differ from the default configuration");
         }
     }
+
+    /// <summary>
+    /// A long prompt's FINAL remainder chunk (44 tokens at position 256, after two 128-token chunks) is packed into one forward with a short prompt that arrived meanwhile: its segment does not
+    /// start at position 0, and its logits give the long request's first token. Both requests' tokens equal their solo runs, so arrival timing does not change what a long request generates.
+    /// </summary>
+    [SkippableFact]
+    public void Scheduler_FinalRemainderChunk_PacksBesideALateShortPrompt_AndBothEqualSolo()
+    {
+        using var f = Open(chunk: 128);
+        Skip.If(f.Vk.NativeMaxSequenceLength < 600, "the tiny fixture's window is below 600 tokens");
+        var tok = GgufBpeTokenizerFactory.Load(f.File.Metadata);
+        int m = f.Vk.PrefillBatchMinTokens;
+        Assert.True(m <= 44, $"the remainder of 44 tokens must be packable (minimum {m})");
+        int[] lng = LongPrompt(f, 300, 5, 1), sh = LongPrompt(f, m + 4, 3, 2);   // 128 + 128 + 44 ; a short
+        var soloL = SoloTokens(f, tok, lng); var soloS = SoloTokens(f, tok, sh);
+        f.Vk.ResetSequenceState();
+        using var s = NewScheduler(f, tok);
+        var hl = s.Submit(Req(lng));
+        s.Step(); s.Step();                       // chunks 1 and 2 of the long prompt
+        var hs = s.Submit(Req(sh));
+        long fw = f.Vk.BatchedPrefillForwards, sg = f.Vk.BatchedPrefillSegments;
+        s.Step();                                 // the short prompt and the long prompt's 44-token remainder at position 256
+        Assert.Equal(fw + 1, f.Vk.BatchedPrefillForwards);
+        Assert.Equal(sg + 2, f.Vk.BatchedPrefillSegments);
+        Drain(s);
+        Assert.True(soloL.AsSpan().SequenceEqual(Tokens(hl)), "the long request departed from its solo tokens");
+        Assert.True(soloS.AsSpan().SequenceEqual(Tokens(hs)), "the short request departed from its solo tokens");
+    }
 }

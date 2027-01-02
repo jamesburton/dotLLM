@@ -135,16 +135,20 @@ public sealed partial class ContinuousBatchSchedulerTests
     [Fact]
     public async Task ChunkedPrefill_LongPromptCompletes_UnderAContinuousStreamOfShortArrivals()
     {
-        using var fix = new RecurrentTestFixture(chunkTokens: 4, emitter: NeverEos);
-        var lng = fix.Scheduler.Submit(MakeRequest(promptLen: 40, maxTokens: 2));
+        using var fix = new RecurrentTestFixture(chunkTokens: 8, emitter: NeverEos);
+        var lng = fix.Scheduler.Submit(MakeRequest(promptLen: 40, maxTokens: 2));   // 5 chunks of 8
         var shorts = new List<ISchedulerRequest>();
-        for (int step = 0; step < 10; step++)
+        for (int step = 0; step < 5; step++)
         {
             shorts.Add(fix.Scheduler.Submit(MakeRequest(promptLen: 3, maxTokens: 1)));
             shorts.Add(fix.Scheduler.Submit(MakeRequest(promptLen: 3, maxTokens: 1)));
+            int c0 = fix.Model.Calls.Count;
             fix.Scheduler.Step();
+            var stepRows = fix.Model.Calls.Skip(c0).SelectMany(c => c).ToList();
+            // from the second step on a carried chunk runs beside the new prompts, and BOTH shorts submitted this step are prefilled in it: the carried chunk does not spend the admission budget
+            if (step >= 1) Assert.True(stepRows.Count(r => r.State != 1 && r.Len == 3 && r.First == 1) == 2, $"step {step}: {string.Join(' ', stepRows.Select(r => $"[{r.State}:{r.Len}@{r.First}]"))}");
         }
-        Assert.Equal(10, ChunksOf(fix, 1).Count);   // all ten chunks ran in ten steps: one per step, whatever else arrived
+        Assert.Equal(5, ChunksOf(fix, 1).Count);   // all five chunks ran in five steps: one per step, whatever else arrived
         DriveUntilIdle(fix.Scheduler);
         Assert.Equal(2, (await lng.Completion.WaitAsync(TimeSpan.FromSeconds(20))).GeneratedTokenCount);
         foreach (var h in shorts) Assert.Equal(1, (await h.Completion.WaitAsync(TimeSpan.FromSeconds(20))).GeneratedTokenCount);
