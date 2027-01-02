@@ -334,12 +334,11 @@ public sealed unsafe class CudaQwen4ExpScratchTests(ITestOutputHelper output) : 
 
         Start();
         Assert.True(m.Q4Scratch.Yield());
-        long before = Live(), growth = 400L * m.KvBytesPerToken, card = before + growth + 4096;
+        long before = Live(), card = before + 4096;   // #2299 S2: K/V is paged and admitted page by page, so the card is full as it stands: the second handle's pages (700 rows) do not fit
         CudaAdmission.FreeBytesOverride = () => card + reserve - Live();
         RefuseSecond(1800);
         CudaAdmission.FreeBytesOverride = null;
-        Assert.InRange(Live() - before, growth - 4096, growth + 4096);   // the K/V really was replaced
-        Assert.Throws<InvalidOperationException>(() => Continue());
+        Assert.True(Live() - before <= 4096, $"a refused forward left {Live() - before:N0} bytes behind");   // pages are admitted before any is taken; nothing replaced the first handle's K/V
         Start();
         SameAs(want, "restarted");
 
@@ -391,17 +390,85 @@ public sealed unsafe class CudaQwen4ExpScratchTests(ITestOutputHelper output) : 
 
         card = Live() + 4096;   // full again: now with the scratch of a 700-row forward
         Report("second long forward");
-        Assert.False(h.TryGrowTo(100_000_000));
-        Assert.Equal((1400, 2048), (h.MaxLength, m.Q4AutoChunkChosen));
-        // The refused growth released the scratch, so the K/V alone now fits: the admission must still leave room for a chunk.
+        // #2299 S2: growing a handle costs a page table; the K/V itself is admitted page by page as a forward reaches it, so growth is never refused for the K/V's bytes and
+        // does not take the scratch's memory. The pages a forward needs are what now competes with the chunk (below).
         Assert.True(h.TryGrowTo(2040));
+        Assert.Equal((2040, 2048), (h.MaxLength, m.Q4AutoChunkChosen));
         int chunk = m.Q4AutoChunkChosen;
         Report("growth admitted");
-        Assert.InRange(chunk, 128, 512);
+        card += 700L * m.KvBytesPerToken;   // the pages rows 1400..2000 need
         using (m.Forward(Ids(m, 600), Pos(600, 1400), -1, h, true)) { }
         Report("long forward");
         Assert.Equal(chunk, m.Q4AutoChunkChosen);
         Assert.True(Live() <= card);
         Assert.Equal((0, 0L), m.Q4LateAllocations);
+    }
+
+    /// <summary>
+    /// The promise of the load proof (#2357) holds for the K/V pages, which are allocated lazily (#2299 S2): on a card the prefill scratch has filled, a decode that crosses page edges
+    /// later is admitted by handing the scratch back and re-allocating it at a smaller chunk around the page, never refused for lack of K/V. The decode logits equal those of an
+    /// unconstrained card. Before the fix the first page edge threw DeviceMemoryAdmissionException mid-generation.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("f16")]
+    [InlineData("tq4")]
+    public void A_page_edge_after_the_scratch_filled_the_card_shrinks_the_chunk_instead_of_failing(string kv)
+    {
+        long reserve = CudaAdmission.ReserveBytes;
+        CudaDriverApi.TestLedger = new();
+
+        (List<float[]> Rows, ScratchModel M) Run(bool tightCard)
+        {
+            var m = Load(kv);
+            m.Q4ePageTokens = 256;
+            var h = m.CreateKvCache(1400);
+            var rows = new List<float[]>();
+            using (m.Forward(Ids(m, 700), Pos(700), -1, h, true)) { }
+            Assert.Equal(2048, m.Q4AutoChunkChosen);
+            Assert.Equal(3, m.KvPagesLive);
+            long card = Live() + m.KvBytesPerPage / 2;   // full: the scratch of the deciding forward took everything the K/V pages did not, and less than a page is left
+            if (tightCard) CudaAdmission.FreeBytesOverride = () => card + reserve - Live();
+            try
+            {
+                var more = Ids(m, 1030);
+                for (int at = 700; at < 1030; at++)   // page edges at 768 and 1024
+                {
+                    using var t = m.Forward(more.AsSpan(at, 1).ToArray(), new[] { at }, -1, h, true);
+                    rows.Add(Q4eCudaRig.Row(t, t.Shape[0] - 1));
+                    if (tightCard) Assert.True(Live() <= card, $"position {at}: live {Live():N0} passed the card {card:N0}");
+                }
+            }
+            finally { CudaAdmission.FreeBytesOverride = null; }
+            return (rows, m);
+        }
+
+        var free = Run(tightCard: false);
+        var tight = Run(tightCard: true);
+        Assert.Equal(5, tight.M.KvPagesLive);
+        Assert.Equal(free.Rows.Count, tight.Rows.Count);
+        output.WriteLine($"{kv}: chunk {tight.M.Q4AutoChunkChosen} after {tight.M.Q4ChunkStepDowns} step-downs; {tight.M.KvPagesLive} pages of 256");
+        Assert.True(tight.M.Q4ChunkStepDowns >= 1, "the chunk never shrank: the card was not tight enough to prove anything");
+        Assert.InRange(tight.M.Q4AutoChunkChosen, ScratchModel.Q4AutoChunkFloor, 1024);
+        Assert.Equal((0, 0L), tight.M.Q4LateAllocations);
+        for (int i = 0; i < free.Rows.Count; i++)
+            Assert.True(VulkanQwen4ExpParityTests.Compare(free.Rows[i], tight.Rows[i]).RelL2 < Tol, $"decode row {i} differs from the unconstrained card");
+    }
+
+    /// <summary>Growing a handle is bounded by the model's maximum sequence length and admits its page table: an absurd size is refused, and so is a growth on a card with nothing free.</summary>
+    [SkippableFact]
+    public void Growing_a_handle_is_bounded_and_admitted()
+    {
+        CudaDriverApi.TestLedger = new();
+        var m = Load();
+        var h = m.CreateKvCache(100);
+        Assert.False(h.TryGrowTo(100_000_000));
+        Assert.False(h.TryGrowTo(m.Config.MaxSequenceLength + 1));
+        Assert.Equal(100, h.MaxLength);
+        CudaAdmission.FreeBytesOverride = () => CudaAdmission.ReserveBytes;   // nothing above the reserve
+        Assert.False(h.TryGrowTo(m.Config.MaxSequenceLength));
+        CudaAdmission.FreeBytesOverride = null;
+        Assert.Equal(100, h.MaxLength);
+        Assert.True(h.TryGrowTo(m.Config.MaxSequenceLength));
+        Assert.Equal(m.Config.MaxSequenceLength, h.MaxLength);
     }
 }

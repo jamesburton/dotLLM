@@ -75,8 +75,9 @@ public sealed unsafe class CudaQwen4ExpTqGroupedBenchTests(ITestOutputHelper out
         using var cb = PaddedBuffer.Of(cen); using var qb = PaddedBuffer.Of(q); using var sb = PaddedBuffer.Of(sel); using var pb = PaddedBuffer.Of(positions);
         using var ob = PaddedBuffer.Zeroed((long)rows * NH * D * 4);
         float scale = 1f / MathF.Sqrt(D);
-        Action scalar = () => k.LaunchQ4eQsaAttentionTq(qb.Ptr, kc.Ptr, vc.Ptr, kn.Ptr, vn.Ptr, cb.Ptr, sb.Ptr, pb.Ptr, ob.Ptr, 0, rows, NH, NKv, D, Bs, Budget, scale, bits, cuv, 0, stream.Handle);
-        Action Grouped(int slices) => () => { k.Qwen4ExpGqaTqSlices = slices; k.LaunchQ4eQsaAttentionGqaTq(qb.Ptr, kc.Ptr, vc.Ptr, kn.Ptr, vn.Ptr, cb.Ptr, sb.Ptr, pb.Ptr, ob.Ptr, 0, rows, NH, NKv, D, Bs, Budget, scale, bits, cuv, 0, stream.Handle); };
+        nint tkc = Q4ePageTables.Single(kc.Ptr), tvc = Q4ePageTables.Single(vc.Ptr), tkn = Q4ePageTables.Single(kn.Ptr), tvn = Q4ePageTables.Single(vn.Ptr);
+        Action scalar = () => k.LaunchQ4eQsaAttentionTq(qb.Ptr, tkc, tvc, tkn, tvn, cb.Ptr, sb.Ptr, pb.Ptr, ob.Ptr, 0, rows, NH, NKv, D, Bs, Budget, scale, bits, cuv, 0, Q4ePageTables.SingleShift, stream.Handle);
+        Action Grouped(int slices) => () => { k.Qwen4ExpGqaTqSlices = slices; k.LaunchQ4eQsaAttentionGqaTq(qb.Ptr, tkc, tvc, tkn, tvn, cb.Ptr, sb.Ptr, pb.Ptr, ob.Ptr, 0, rows, NH, NKv, D, Bs, Budget, scale, bits, cuv, 0, Q4ePageTables.SingleShift, stream.Handle); };
         var arms = new (string Name, Action Run)[] { ("scalar", scalar), ("grouped S=1", Grouped(1)), ("grouped S=2", Grouped(2)), ("grouped S=4", Grouped(4)), ("grouped S=8", Grouped(8)) };
         var samples = arms.ToDictionary(a => a.Name, _ => new List<float>());
         // ABBA over all arms, twice: forward then reverse, so clock ramp and drift hit every arm from both sides.

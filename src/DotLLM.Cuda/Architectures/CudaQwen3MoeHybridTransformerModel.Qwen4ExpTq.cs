@@ -70,7 +70,6 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     }
 
     private Q4eTqState? _q4eTq;
-    private nint[]? _tqKNorm, _tqVNorm;
     private nint _tqMutScratch;
     private long _tqMutScratchBytes;
 
@@ -136,95 +135,11 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         return (long)tokens * attentionLayers * 2 * row;
     }
 
-    private void FreeTqKvNorms()
-    {
-        FreeF16KvStorage(_tqKNorm, _tqVNorm);
-        _tqKNorm = null; _tqVNorm = null;
-    }
-
-    /// <summary>
-    /// TurboQuant arm of <c>EnsureF16KvCache</c>: per layer and side one zeroed code buffer (<c>[position, kvHead, codeUintsPerVec]</c> words plus a trailing guard word)
-    /// and one zeroed F16 norm buffer (rounded to a whole word). Growth copies the live rows of codes and norms only: the guard word is re-created zero at the end of the
-    /// NEW allocation, never copied from the old end.
-    /// </summary>
-    private void EnsureTqKvCache(int maxSeqLen)
-    {
-        var t = _q4eTq!;
-        if (_f16KCache is not null && maxSeqLen <= _f16CacheMaxSeqLen) return;
-        int keepRows = _f16KCache is null ? 0 : Math.Min(_f16CacheCurrentLength, _f16CacheMaxSeqLen);
-        long codeBytes = (long)maxSeqLen * t.CodeRowBytes + 4;
-        long normBytes = ((long)maxSeqLen * t.NormRowBytes + 3) / 4 * 4;
-        if (keepRows == 0)
-        {
-            FreeF16KvStorage(_f16KCache, _f16VCache); FreeTqKvNorms();
-            _f16KCache = null; _f16VCache = null;
-            _f16CacheMaxSeqLen = 0; _f16CacheCurrentLength = 0;
-        }
-        AdmitDeviceGrowth((codeBytes + normBytes) * 2L * _attentionLayerCount, $"TurboQuant KV cache (tq{t.Bits}) for {maxSeqLen} tokens");
-        var newK = new nint[_attentionLayerCount]; var newV = new nint[_attentionLayerCount];
-        var newKn = new nint[_attentionLayerCount]; var newVn = new nint[_attentionLayerCount];
-        nint streamH = _stream.Handle;
-        try
-        {
-            for (int i = 0; i < _attentionLayerCount; i++)
-            {
-                newK[i] = AllocZeroed(codeBytes); newV[i] = AllocZeroed(codeBytes);
-                newKn[i] = AllocZeroed(normBytes); newVn[i] = AllocZeroed(normBytes);
-            }
-            if (keepRows > 0)
-            {
-                long keepCode = (long)keepRows * t.CodeRowBytes, keepNorm = (long)keepRows * t.NormRowBytes;
-                for (int i = 0; i < _attentionLayerCount; i++)
-                {
-                    CudaDriverApi.cuMemcpyDtoDAsync_v2(newK[i], _f16KCache![i], (nuint)keepCode, streamH).ThrowOnError();
-                    CudaDriverApi.cuMemcpyDtoDAsync_v2(newV[i], _f16VCache![i], (nuint)keepCode, streamH).ThrowOnError();
-                    CudaDriverApi.cuMemcpyDtoDAsync_v2(newKn[i], _tqKNorm![i], (nuint)keepNorm, streamH).ThrowOnError();
-                    CudaDriverApi.cuMemcpyDtoDAsync_v2(newVn[i], _tqVNorm![i], (nuint)keepNorm, streamH).ThrowOnError();
-                }
-                _stream.Synchronize();
-            }
-        }
-        catch
-        {
-            try { _stream.Synchronize(); } catch { /* a faulted stream: free regardless */ }
-            FreeF16KvStorage(newK, newV); FreeF16KvStorage(newKn, newVn);
-            throw;
-        }
-        FreeF16KvStorage(_f16KCache, _f16VCache); FreeTqKvNorms();
-        _f16KCache = newK; _f16VCache = newV; _tqKNorm = newKn; _tqVNorm = newVn;
-        _f16CacheMaxSeqLen = maxSeqLen;
-        _f16CacheCurrentLength = keepRows;
-    }
-
     private static nint AllocZeroed(long bytes)
     {
         nint p = AllocDevice(bytes);
         CudaDriverApi.cuMemsetD8_v2(p, 0, (nuint)bytes).ThrowOnError();
         return p;
-    }
-
-    /// <summary>
-    /// Encodes the F32 K and V rows of one QSA layer into the TurboQuant slot (the codec encode kernel shared with the dense host: byte-exact with the CPU codec).
-    /// K rows use the K signs, V rows the V signs (an independent seed). Contiguous positions are one launch per side; scattered positions one per row.
-    /// </summary>
-    private void WriteTqKvRows(int layerSlot, nint kSrcF32, nint vSrcF32, ReadOnlySpan<int> positions)
-    {
-        var t = _q4eTq!;
-        int seqLen = positions.Length;
-        bool contiguous = seqLen > 0;
-        int maxPos = positions[0];
-        for (int i = 0; i < seqLen; i++)
-        {
-            int p = positions[i];
-            if ((uint)p >= (uint)_f16CacheMaxSeqLen)
-                throw new ArgumentOutOfRangeException(nameof(positions), $"Position {p} at index {i} exceeds TurboQuant KV cache capacity {_f16CacheMaxSeqLen}.");
-            if (p > maxPos) maxPos = p;
-            if (i > 0 && positions[i] != positions[i - 1] + 1) contiguous = false;
-        }
-        EncodeTqRows(t, kSrcF32, _f16KCache![layerSlot], _tqKNorm![layerSlot], t.SignsK, positions, contiguous);
-        EncodeTqRows(t, vSrcF32, _f16VCache![layerSlot], _tqVNorm![layerSlot], t.SignsV, positions, contiguous);
-        int newLength = maxPos + 1;
-        if (newLength > _f16CacheCurrentLength) _f16CacheCurrentLength = newLength;
     }
 
     private void EncodeTqRows(Q4eTqState t, nint src, nint codes, nint norms, nint signs, ReadOnlySpan<int> positions, bool contiguous)
@@ -244,14 +159,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     internal (byte[] Codes, byte[] Norms) DebugReadTqKvRowsForTest(int slot, int rows, bool value)
     {
         var t = _q4eTq ?? throw new InvalidOperationException("The model does not hold a TurboQuant K/V cache.");
-        if (_f16KCache is null || rows <= 0) return ([], []);
-        _context.MakeCurrent();
-        _stream.Synchronize();
-        var codes = new byte[rows * t.CodeRowBytes + (rows == _f16CacheMaxSeqLen ? 4 : 0)];   // the whole buffer also returns the trailing guard word
-        var norms = new byte[rows * t.NormRowBytes];
-        fixed (byte* c = codes) CudaDriverApi.cuMemcpyDtoH_v2((nint)c, (value ? _f16VCache : _f16KCache)![slot], (nuint)codes.Length).ThrowOnError();
-        fixed (byte* n = norms) CudaDriverApi.cuMemcpyDtoH_v2((nint)n, (value ? _tqVNorm : _tqKNorm)![slot], (nuint)norms.Length).ThrowOnError();
-        return (codes, norms);
+        if (!PagedKvLive || rows <= 0) return ([], []);
+        return (ReadPagedRowsForTest(value ? KindV : KindK, slot, rows, t.CodeRowBytes), ReadPagedRowsForTest(value ? KindVNorm : KindKNorm, slot, rows, t.NormRowBytes));
     }
 
     /// <summary>Device bytes the TurboQuant K/V cache holds now (codes, guard words, norms, both sides, every QSA layer) plus the codec constants.</summary>
@@ -260,29 +169,26 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
         get
         {
             if (_q4eTq is not { } t) return 0;
-            long constants = t.ConstantBytes;
-            if (_f16KCache is null) return constants;
-            long codeBytes = (long)_f16CacheMaxSeqLen * t.CodeRowBytes + 4, normBytes = ((long)_f16CacheMaxSeqLen * t.NormRowBytes + 3) / 4 * 4;
-            return (codeBytes + normBytes) * 2L * _attentionLayerCount + constants;
+            return t.ConstantBytes + (PagedKvLive ? _pgCount * KvPageBytes(Q4eContiguousPages ? _pgWindow : 1 << _pgShift) : 0);
         }
     }
 
     /// <summary>Device pointers of one TurboQuant K/V slot (tests: direct kernel launches over the model's own buffers).</summary>
-    internal (nint KCodes, nint VCodes, nint KNorm, nint VNorm) TqSlotPointers(int slot) => (_f16KCache![slot], _f16VCache![slot], _tqKNorm![slot], _tqVNorm![slot]);
+    internal (nint KCodes, nint VCodes, nint KNorm, nint VNorm) TqSlotPointers(int slot) => (KvPageTable(KindK, slot), KvPageTable(KindV, slot), KvPageTable(KindKNorm, slot), KvPageTable(KindVNorm, slot));
 
     /// <summary>
     /// The QSA gather launch of a TurboQuant slot (#2299 S1): the grouped code-space gather (one block per (row, KV head), each K / V vector decoded once for all its query
     /// heads) where <see cref="Q4TqUsesGrouped"/> holds, else the scalar twin over one (row, head) per block, which stays the reference and the fallback.
     /// </summary>
-    private void LaunchQsaAttentionTq(nint q, nint kc, nint vc, nint kn, nint vn, nint sel, nint attnOut, int row0, int rows, int nH, int nKv, int d, int bs, int budget, float scale)
+    private void LaunchQsaAttentionTq(nint q, nint kc, nint vc, nint kn, nint vn, nint sel, nint attnOut, int row0, int rows, int nH, int nKv, int d, int bs, int budget, float scale, int pageShift)
     {
         var t = _q4eTq!;
         if (Q4TqUsesGrouped(t.Bits, Q4QsaGqa, _kernels, Q4TqKernelMutant, nH, nKv, d, bs, budget))
         {
-            _kernels.LaunchQ4eQsaAttentionGqaTq(q, kc, vc, kn, vn, t.Centroids, sel, _state.PositionsDevice, attnOut, row0, rows, nH, nKv, d, bs, budget, scale, t.Bits, t.CodeUintsPerVec, 0, _stream.Handle);
+            _kernels.LaunchQ4eQsaAttentionGqaTq(q, kc, vc, kn, vn, t.Centroids, sel, _state.PositionsDevice, attnOut, row0, rows, nH, nKv, d, bs, budget, scale, t.Bits, t.CodeUintsPerVec, 0, pageShift, _stream.Handle);
             return;
         }
-        _kernels.LaunchQ4eQsaAttentionTq(q, kc, vc, kn, vn, t.Centroids, sel, _state.PositionsDevice, attnOut, row0, rows, nH, nKv, d, bs, budget, scale, t.Bits, t.CodeUintsPerVec, Q4TqKernelMutant, _stream.Handle);
+        _kernels.LaunchQ4eQsaAttentionTq(q, kc, vc, kn, vn, t.Centroids, sel, _state.PositionsDevice, attnOut, row0, rows, nH, nKv, d, bs, budget, scale, t.Bits, t.CodeUintsPerVec, Q4TqKernelMutant, pageShift, _stream.Handle);
     }
 
     /// <summary>

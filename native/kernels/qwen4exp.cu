@@ -405,6 +405,8 @@ Q4E_IDX_KERNELS(f16, __half)
 // Q8_0 rows are ggml blocks of 34 bytes (an F16 scale, then 32 int8) over the flat [maxLen, nKV * d] row-major element index, so one block never crosses a
 // head (d is a multiple of 32) and a row of nKV * d elements is nKV * d / 32 * 34 bytes. mutant (test seam, 0 in production): 1 = the scale of the NEIGHBOUR
 // block (wrong scale index), 3 = V is dequantised with K's scale (the "V block read with K's scale" mutant).
+#include "qwen4exp_pages.cuh"
+
 #define Q4E_Q8_BLOCK_BYTES 34
 
 __device__ __forceinline__ float q4e_q8_elem(const unsigned char* __restrict__ qBase, const unsigned char* __restrict__ scaleBase, size_t e, int mutant)
@@ -436,12 +438,12 @@ __device__ __forceinline__ float q4e_v_elem(const unsigned char* __restrict__ vc
 template <bool Q8>
 __device__ void q4e_qsa_attention_impl(
     const float* __restrict__ q,          // [T, nH, d] F32 (normed, roped)
-    const unsigned char* __restrict__ kc, // [maxLen, nKV * d] F16, or Q8_0 blocks
-    const unsigned char* __restrict__ vc,
+    const unsigned long long* __restrict__ kpg, // page table of K rows: pages of 1 << pageShift positions, each [rows, nKV * d] F16 or Q8_0 blocks
+    const unsigned long long* __restrict__ vpg,
     const int* __restrict__ sel,          // [rows, budgetBlocks]
     const int* __restrict__ positions,
     float* __restrict__ out,              // [T, nH, d]
-    int row0, int nH, int nKV, int d, int bs, int budgetBlocks, float scale, int mutant)
+    int row0, int nH, int nKV, int d, int bs, int budgetBlocks, float scale, int mutant, int pageShift)
 {
     float* sm = q4e_smem();
     const int r = blockIdx.x, tok = row0 + r, h = blockIdx.y;
@@ -456,6 +458,7 @@ __device__ void q4e_qsa_attention_impl(
     __shared__ float red[32];
     const int kvh = h / (nH / nKV);
     const size_t kvElems = (size_t)nKV * d;
+    const size_t rowBytes = Q8 ? kvElems / 32 * Q4E_Q8_BLOCK_BYTES : kvElems * sizeof(__half);
     for (int c = threadIdx.x; c < d; c += blockDim.x) qs[c] = q[((size_t)tok * nH + h) * d + c];
     __syncthreads();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -463,9 +466,10 @@ __device__ void q4e_qsa_attention_impl(
     for (int i = warp; i < n; i += 4)
     {
         const int key = dense ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs));
-        const size_t base = (size_t)key * kvElems + (size_t)kvh * d;
+        const unsigned char* krow = q4e_page_row<unsigned char>(kpg, key, pageShift, rowBytes);
+        const size_t base = (size_t)kvh * d;
         float dot = 0.0f;
-        for (int c = lane; c < d; c += 32) dot += qs[c] * q4e_k_elem<Q8>(kc, base + c, mutant);
+        for (int c = lane; c < d; c += 32) dot += qs[c] * q4e_k_elem<Q8>(krow, base + c, mutant);
         for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
         dot *= scale;
         if (lane == 0) scores[i] = dot;
@@ -482,25 +486,25 @@ __device__ void q4e_qsa_attention_impl(
         for (int i = 0; i < n; i++)
         {
             const int key = dense ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs));
-            acc += scores[i] * q4e_v_elem<Q8>(vc, kc, (size_t)key * kvElems + (size_t)kvh * d + c, mutant);
+            acc += scores[i] * q4e_v_elem<Q8>(q4e_page_row<unsigned char>(vpg, key, pageShift, rowBytes), q4e_page_row<unsigned char>(kpg, key, pageShift, rowBytes), (size_t)kvh * d + c, mutant);
         }
         out[((size_t)tok * nH + h) * d + c] = acc / sum;
     }
 }
 
 extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention(
-    const float* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc, const int* __restrict__ sel, const int* __restrict__ positions,
-    float* __restrict__ out, int row0, int nH, int nKV, int d, int bs, int budgetBlocks, float scale)
+    const float* __restrict__ q, const unsigned long long* __restrict__ kpg, const unsigned long long* __restrict__ vpg, const int* __restrict__ sel, const int* __restrict__ positions,
+    float* __restrict__ out, int row0, int nH, int nKV, int d, int bs, int budgetBlocks, float scale, int pageShift)
 {
-    q4e_qsa_attention_impl<false>(q, reinterpret_cast<const unsigned char*>(kc), reinterpret_cast<const unsigned char*>(vc), sel, positions, out, row0, nH, nKV, d, bs, budgetBlocks, scale, 0);
+    q4e_qsa_attention_impl<false>(q, kpg, vpg, sel, positions, out, row0, nH, nKV, d, bs, budgetBlocks, scale, 0, pageShift);
 }
 
 // Q8_0 K/V twin (#2254): same algorithm, K / V dequantised in registers inside the loads.
 extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention_q8(
-    const float* __restrict__ q, const unsigned char* __restrict__ kc, const unsigned char* __restrict__ vc, const int* __restrict__ sel, const int* __restrict__ positions,
-    float* __restrict__ out, int row0, int nH, int nKV, int d, int bs, int budgetBlocks, float scale, int mutant)
+    const float* __restrict__ q, const unsigned long long* __restrict__ kpg, const unsigned long long* __restrict__ vpg, const int* __restrict__ sel, const int* __restrict__ positions,
+    float* __restrict__ out, int row0, int nH, int nKV, int d, int bs, int budgetBlocks, float scale, int mutant, int pageShift)
 {
-    q4e_qsa_attention_impl<true>(q, kc, vc, sel, positions, out, row0, nH, nKV, d, bs, budgetBlocks, scale, mutant);
+    q4e_qsa_attention_impl<true>(q, kpg, vpg, sel, positions, out, row0, nH, nKV, d, bs, budgetBlocks, scale, mutant, pageShift);
 }
 
 // F32 -> Q8_0 K/V rows (#2254), one warp per 32-element block, ggml quantize_row_q8_0: d = amax / 127 (stored as F16), q = round-half-away(x / d) (x * (1 / d), as ggml
@@ -543,13 +547,13 @@ extern "C" __global__ void __launch_bounds__(256) q4e_quant_q8_kv(const float* _
 // Dyn smem (floats): scores [chunkMax][8] | keypos [chunkMax] (int) | red [3][256] | m,l [16]. chunkMax MUST be a multiple of 4: red is read / written as float4.
 extern "C" __global__ void __launch_bounds__(Q4E_GQA_THREADS) q4e_qsa_attention_gqa(
     const float* __restrict__ q,          // [T, nH, 256] F32 (normed, roped)
-    const __half* __restrict__ kc,        // [maxLen, nKV * 256] F16
-    const __half* __restrict__ vc,
+    const unsigned long long* __restrict__ kpg,   // page table of K rows (pages of 1 << pageShift positions, each [rows, nKV * 256] F16)
+    const unsigned long long* __restrict__ vpg,
     const int* __restrict__ sel,          // [rows, budgetBlocks]
     const int* __restrict__ positions,
     __half* __restrict__ partO,           // [rows, nH, numSplits, 256]  o / l, F16
     float* __restrict__ partMS,           // [rows, nH, numSplits, 2]  (m, l), F32
-    int row0, int nH, int nKV, int bs, int budgetBlocks, int numSplits, int chunkMax, float scale)
+    int row0, int nH, int nKV, int bs, int budgetBlocks, int numSplits, int chunkMax, float scale, int pageShift)
 {
     float* sm = q4e_smem();
     float* scoreS = sm;                                   // [chunkMax][8]
@@ -599,7 +603,7 @@ extern "C" __global__ void __launch_bounds__(Q4E_GQA_THREADS) q4e_qsa_attention_
         for (int u = 0; u < 2; u++)
         {
             const int i = i0 + 8 * u;
-            kr[u] = i < len ? *(const uint4*)(kc + (size_t)keyPos[i] * kvElems + (size_t)kvh * Q4E_GQA_HD + lane * 8) : make_uint4(0, 0, 0, 0);
+            kr[u] = i < len ? *(const uint4*)(q4e_page_row<__half>(kpg, keyPos[i], pageShift, kvElems) + (size_t)kvh * Q4E_GQA_HD + lane * 8) : make_uint4(0, 0, 0, 0);
         }
 #pragma unroll
         for (int u = 0; u < 2; u++)
@@ -675,7 +679,7 @@ extern "C" __global__ void __launch_bounds__(Q4E_GQA_THREADS) q4e_qsa_attention_
         for (int u = 0; u < 4; u++)
         {
             const int i = i0 + 4 * u;
-            vr[u] = i < len ? *(const uint2*)(vc + (size_t)keyPos[i] * kvElems + (size_t)kvh * Q4E_GQA_HD + c4 * 4) : make_uint2(0, 0);
+            vr[u] = i < len ? *(const uint2*)(q4e_page_row<__half>(vpg, keyPos[i], pageShift, kvElems) + (size_t)kvh * Q4E_GQA_HD + c4 * 4) : make_uint2(0, 0);
         }
 #pragma unroll
         for (int u = 0; u < 4; u++)
@@ -875,15 +879,15 @@ __device__ __forceinline__ unsigned q4e_tq_code(const unsigned* __restrict__ w, 
 // The V norm is applied once per key when the softmax weight is finished (scores[i] = e * vNorm, AFTER the sum took the raw e), not re-read per (key, channel).
 extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention_tq(
     const float* __restrict__ q,            // [T, nH, d] F32, ALREADY rotated into K code space
-    const unsigned* __restrict__ kCodes,    // [maxLen, nKV, cuv]
-    const unsigned* __restrict__ vCodes,
-    const __half* __restrict__ kNorm,       // [maxLen, nKV]
-    const __half* __restrict__ vNorm,
+    const unsigned long long* __restrict__ kCodes,   // page tables (pages of 1 << pageShift positions): codes [rows, nKV, cuv] words
+    const unsigned long long* __restrict__ vCodes,
+    const unsigned long long* __restrict__ kNorm,    // norms [rows, nKV] F16
+    const unsigned long long* __restrict__ vNorm,
     const float* __restrict__ centroids,    // [1 << bits], scaled by 1/sqrt(d)
     const int* __restrict__ sel,            // [rows, budgetBlocks]
     const int* __restrict__ positions,
     float* __restrict__ out,                // [T, nH, d] code-space (V rotation still pending)
-    int row0, int nH, int nKV, int d, int bs, int budgetBlocks, float scale, int bits, int cuv, int mutant, int keyList)
+    int row0, int nH, int nKV, int d, int bs, int budgetBlocks, float scale, int bits, int cuv, int mutant, int keyList, int pageShift)
 {
     float* sm = q4e_smem();
     const int r = blockIdx.x, tok = row0 + r, h = blockIdx.y;
@@ -907,12 +911,11 @@ extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention_tq(
     for (int i = warp; i < n; i += 4)
     {
         const int key = keyList ? keys[i] : ((dense || mutant == 5) ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs)));
-        const size_t hv = (size_t)key * nKV + kvh;
-        const unsigned* w = kCodes + hv * (size_t)cuv;
+        const unsigned* w = q4e_page_row<unsigned>(kCodes, key, pageShift, (size_t)nKV * cuv) + (size_t)kvh * cuv;
         float dot = 0.0f;
         for (int c = lane; c < d; c += 32) dot += qs[c] * __ldg(&centroids[q4e_tq_code(w, c, bits, mutant)]);
         for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
-        dot *= (mutant == 1 ? 1.0f : __half2float(kNorm[hv])) * scale;
+        dot *= (mutant == 1 ? 1.0f : __half2float(q4e_page_row<__half>(kNorm, key, pageShift, nKV)[kvh])) * scale;
         if (lane == 0) scores[i] = dot;
         localMax = fmaxf(localMax, dot);
     }
@@ -922,7 +925,7 @@ extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention_tq(
     {
         const int key = keyList ? keys[i] : ((dense || mutant == 5) ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs)));
         const float e = expf(scores[i] - mx);
-        const float vn = __half2float(vNorm[(size_t)key * nKV + kvh]);
+        const float vn = __half2float(q4e_page_row<__half>(vNorm, key, pageShift, nKV)[kvh]);
         localSum += mutant == 2 ? e * vn : e;   // the softmax denominator takes the RAW weight
         scores[i] = e * vn;                      // the value weight carries the V norm
     }
@@ -934,7 +937,7 @@ extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention_tq(
         for (int i = 0; i < n; i++)
         {
             const int key = keyList ? keys[i] : ((dense || mutant == 5) ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs)));
-            acc += scores[i] * __ldg(&centroids[q4e_tq_code(vCodes + ((size_t)key * nKV + kvh) * (size_t)cuv, c, bits, mutant)]);
+            acc += scores[i] * __ldg(&centroids[q4e_tq_code(q4e_page_row<unsigned>(vCodes, key, pageShift, (size_t)nKV * cuv) + (size_t)kvh * cuv, c, bits, mutant)]);
         }
         out[((size_t)tok * nH + h) * d + c] = acc / sum;
     }

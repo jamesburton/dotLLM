@@ -257,11 +257,11 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
         long before = k.Qwen4ExpGqaTqLaunches;
         if (grouped && mutant != 0) LoadMutantPtx(k);
         if (grouped)
-            k.LaunchQ4eQsaAttentionGqaTq(q.Ptr, dt.KCodes.Ptr, dt.VCodes.Ptr, dt.KNorm.Ptr, dt.VNorm.Ptr, dt.Centroids.Ptr, dt.Sel_.Ptr, dt.Pos.Ptr, o.Ptr, 0, rows,
-                c.NH, c.NKv, c.D, c.Bs, c.Budget, 1f / MathF.Sqrt(c.D), c.Bits, cuv, mutant, stream.Handle);
+            k.LaunchQ4eQsaAttentionGqaTq(q.Ptr, Q4ePageTables.Single(dt.KCodes.Ptr), Q4ePageTables.Single(dt.VCodes.Ptr), Q4ePageTables.Single(dt.KNorm.Ptr), Q4ePageTables.Single(dt.VNorm.Ptr), dt.Centroids.Ptr, dt.Sel_.Ptr, dt.Pos.Ptr, o.Ptr, 0, rows,
+                c.NH, c.NKv, c.D, c.Bs, c.Budget, 1f / MathF.Sqrt(c.D), c.Bits, cuv, mutant, Q4ePageTables.SingleShift, stream.Handle);
         else
-            k.LaunchQ4eQsaAttentionTq(q.Ptr, dt.KCodes.Ptr, dt.VCodes.Ptr, dt.KNorm.Ptr, dt.VNorm.Ptr, dt.Centroids.Ptr, dt.Sel_.Ptr, dt.Pos.Ptr, o.Ptr, 0, rows,
-                c.NH, c.NKv, c.D, c.Bs, c.Budget, 1f / MathF.Sqrt(c.D), c.Bits, cuv, mutant, stream.Handle);
+            k.LaunchQ4eQsaAttentionTq(q.Ptr, Q4ePageTables.Single(dt.KCodes.Ptr), Q4ePageTables.Single(dt.VCodes.Ptr), Q4ePageTables.Single(dt.KNorm.Ptr), Q4ePageTables.Single(dt.VNorm.Ptr), dt.Centroids.Ptr, dt.Sel_.Ptr, dt.Pos.Ptr, o.Ptr, 0, rows,
+                c.NH, c.NKv, c.D, c.Bs, c.Budget, 1f / MathF.Sqrt(c.D), c.Bits, cuv, mutant, Q4ePageTables.SingleShift, stream.Handle);
         Assert.Equal(grouped ? before + 1 : before, k.Qwen4ExpGqaTqLaunches);
         k.LaunchTqRotateO(o.Ptr, rows, c.NH, c.D, dt.SignsV.Ptr, stream.Handle);
         stream.Synchronize();
