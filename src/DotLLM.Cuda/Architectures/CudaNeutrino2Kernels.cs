@@ -43,6 +43,8 @@ internal sealed unsafe class CudaNeutrino2Kernels : IDisposable
     private readonly CudaModule _mod;
     private readonly nint _q8N1B;
     private readonly nint _r51, _nf4N1, _nf4N8, _nf5N1, _nf5N8, _f16N1, _f16N8, _q8N1, _q8N8, _route, _gu, _dn, _embed, _headN1, _headN4;
+    private readonly nint _guR1, _dnR1;
+    private readonly int _r1Blocks;
 
     /// <summary>Test seam: the deliberate kernel defect(s) to apply (default none).</summary>
     public N2KernelMutant Mutant { get; set; }
@@ -63,13 +65,47 @@ internal sealed unsafe class CudaNeutrino2Kernels : IDisposable
             _route = _mod.GetFunction("n2_route_q8g64");
             _gu = _mod.GetFunction("n2_moe_gate_up"); _dn = _mod.GetFunction("n2_moe_down");
             _embed = _mod.GetFunction("n2_embed");
+            (_guR1, _dnR1, _r1Blocks) = LoadSingleRow(_mod);
             _headN1 = _mod.GetFunction("n2_head_n1"); _headN4 = _mod.GetFunction("n2_head_n4");
         }
         catch { _mod.Dispose(); throw; }
     }
 
-    private static void Launch(nint fn, uint gx, uint gy, uint bx, nint stream, void** args)
-    { CudaInkling2Kernels.LaunchCount++; CudaDriverApi.cuLaunchKernel(fn, gx, gy, 1, bx, 1, 1, 0, stream, (nint)args, 0).ThrowOnError(); }
+    /// <summary>Dynamic shared memory of the single-row trellis kernels (<c>N2R1_SMEM_BYTES</c>: 47,104 state-table entries, the 1024-word LUT and the down kernel's combine buffer).</summary>
+    internal const int SingleRowSmemBytes = 47104 * 2 + 4096 + 1024;
+
+    /// <summary>
+    /// Whether the single-row (T = 1) trellis gate / up and down kernels are used when their scope holds (#2542). They are bit-identical to the general kernels (same per-lane order, same warp
+    /// reduction), so the default is <see cref="SingleRowDefault"/>; a host or a test sets it per instance. False also when the device cannot give a block <see cref="SingleRowSmemBytes"/>.
+    /// </summary>
+    public bool SingleRowTrellis { get; set; }
+
+    /// <summary>The environment default of <see cref="SingleRowTrellis"/>: <c>DOTLLM_N2_CUDA_TRELLIS_R1</c> (only <c>0</c> turns it off).</summary>
+    internal static bool SingleRowDefault => Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_TRELLIS_R1") is not "0";
+
+    /// <summary>False when the PTX or the device cannot run the single-row kernels (the launchers then use the general kernels).</summary>
+    public bool SingleRowAvailable => _guR1 != 0;
+
+    /// <summary>Number of single-row trellis launches issued (test observation).</summary>
+    public long SingleRowLaunches { get; private set; }
+
+    private static (nint Gu, nint Dn, int Blocks) LoadSingleRow(CudaModule mod)
+    {
+        nint gu = 0, dn = 0;
+        try { gu = mod.GetFunction("n2_moe_gate_up_r1"); dn = mod.GetFunction("n2_moe_down_r1"); } catch { return (0, 0, 0); }   // an older PTX without them
+        if (CudaDriverApi.cuCtxGetDevice(out int dev) != 0) return (0, 0, 0);
+        if (CudaDriverApi.cuDeviceGetAttribute(out int optin, CudaDriverApi.CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, dev) != 0 || optin < SingleRowSmemBytes) return (0, 0, 0);
+        if (CudaDriverApi.cuDeviceGetAttribute(out int sms, CudaDriverApi.CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) != 0 || sms <= 0) return (0, 0, 0);
+        foreach (nint f in new[] { gu, dn })
+        {
+            if (CudaDriverApi.cuFuncSetAttribute(f, CudaDriverApi.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, SingleRowSmemBytes) != 0) return (0, 0, 0);
+            CudaDriverApi.cuFuncSetAttribute(f, CudaDriverApi.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
+        }
+        return (gu, dn, sms);
+    }
+
+    private static void Launch(nint fn, uint gx, uint gy, uint bx, nint stream, void** args, uint smem = 0)
+    { CudaInkling2Kernels.LaunchCount++; CudaDriverApi.cuLaunchKernel(fn, gx, gy, 1, bx, 1, 1, smem, stream, (nint)args, 0).ThrowOnError(); }
 
     private int TrellisMut => (int)Mutant & 15;
     private int NfMut => (Mutant.HasFlag(N2KernelMutant.NfLevelsSwapped) ? 1 : 0) | (Mutant.HasFlag(N2KernelMutant.EoraDropped) ? 2 : 0);
@@ -185,6 +221,13 @@ internal sealed unsafe class CudaNeutrino2Kernels : IDisposable
     {
         if (K % 576 != 0) throw new ArgumentException($"trellis K = {K} is not a multiple of 576.", nameof(K));
         int mut = TrellisMut;
+        if (SingleRowTrellis && _guR1 != 0 && cwt == 0 && pairs == topk && (mut & 4) == 0 && (K / 576 == 2 || K / 576 == 4))
+        {
+            void** r = stackalloc void*[] { &reg, &etab, &lut, &tab, &x, &sel, &ldelta, &gtab, &h, &ff, &K, &topk, &beta, &lb, &cbNorm, &mut, &lmut };
+            SingleRowLaunches++;
+            Launch(_guR1, (uint)_r1Blocks, 1, 512, stream, r, SingleRowSmemBytes);
+            return;
+        }
         void** a = stackalloc void*[] { &reg, &etab, &lut, &tab, &x, &sel, &ldelta, &gtab, &h, &ff, &K, &topk, &beta, &lb, &cbNorm, &mut, &lmut, &cwt };
         Launch(_gu, (uint)((ff + 7) / 8), (uint)pairs, 256, stream, a);
     }
@@ -194,6 +237,13 @@ internal sealed unsafe class CudaNeutrino2Kernels : IDisposable
     {
         if (K % 576 != 0) throw new ArgumentException($"trellis K = {K} is not a multiple of 576.", nameof(K));
         int mut = TrellisMut;
+        if (SingleRowTrellis && _dnR1 != 0 && cwt == 0 && T == 1 && topk == 8 && (mut & 4) == 0 && (K / 576 == 2 || K / 576 == 4))
+        {
+            void** r = stackalloc void*[] { &reg, &etab, &lut, &tab, &hin, &sel, &selw, &ldelta, &gtab, &outp, &N, &K, &topk, &cbNorm, &mut, &lmut };
+            SingleRowLaunches++;
+            Launch(_dnR1, (uint)_r1Blocks, 1, 512, stream, r, SingleRowSmemBytes);
+            return;
+        }
         void** a = stackalloc void*[] { &reg, &etab, &lut, &tab, &hin, &sel, &selw, &ldelta, &gtab, &outp, &N, &K, &topk, &cbNorm, &mut, &lmut, &cwt };
         Launch(_dn, (uint)((N + 7) / 8), (uint)T, 256, stream, a);
     }
