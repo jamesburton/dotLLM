@@ -426,7 +426,7 @@ public sealed unsafe class CudaQwen4ExpScratchTests(ITestOutputHelper output) : 
             using (m.Forward(Ids(m, 700), Pos(700), -1, h, true)) { }
             Assert.Equal(2048, m.Q4AutoChunkChosen);
             Assert.Equal(3, m.KvPagesLive);
-            long card = Live() + 4096;   // full: the scratch of the deciding forward took everything the K/V pages did not
+            long card = Live() + m.KvBytesPerPage / 2;   // full: the scratch of the deciding forward took everything the K/V pages did not, and less than a page is left
             if (tightCard) CudaAdmission.FreeBytesOverride = () => card + reserve - Live();
             try
             {
