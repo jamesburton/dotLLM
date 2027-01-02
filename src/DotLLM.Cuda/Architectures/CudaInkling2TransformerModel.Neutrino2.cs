@@ -67,6 +67,9 @@ public sealed unsafe partial class CudaInkling2TransformerModel
     public bool IsNeutrino2 => _nu2 is not null;
 
     /// <summary>Device bytes per component of the Neutrino-2 load (weights as stored, scratch, KV, conv state): the input of the admission check. Empty for a GGUF model.</summary>
+    /// <summary>Load route of the weights (#2542): bytes uploaded by host-to-device copies from the mmap'd containers, the number of copies, and seconds spent in <c>cuMemAlloc</c> and in <c>cuMemcpyHtoD</c>.</summary>
+    public (long Bytes, int Calls, double AllocSeconds, double CopySeconds) Neutrino2Upload { get; private set; }
+
     public IReadOnlyList<(string Component, long Bytes)> Neutrino2Plan => _nu2?.Plan ?? [];
 
     /// <summary>Test seam: the deliberate kernel defect(s) of the Neutrino-2 decoders (default none).</summary>
@@ -158,6 +161,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel
             model = new CudaInkling2TransformerModel(config, context, stream, kernels, null, opt, layers, embed, output, tokNorm, outNorm, outRes, allocs, b.Bytes, b.ControllerBytes);
             model._ptxDir = ptxDir;
             model._nu2 = b.Model; model._n2k = n2k;
+            model.Neutrino2Upload = (b.Bytes, b.UploadCalls, b.AllocTicks / (double)System.Diagnostics.Stopwatch.Frequency, b.CopyTicks / (double)System.Diagnostics.Stopwatch.Frequency);
             b.Model.Plan = plan;
             model.AllocateScratch();
             model.AllocateN2Scratch();
@@ -220,6 +224,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel
         public Dictionary<string, long> Components { get; } = new();
         public long Bytes { get; private set; }
         public long ControllerBytes { get; private set; }
+        public int UploadCalls; public long AllocTicks, CopyTicks;
         public N2Model Model { get; private set; } = null!;
         private bool Dry => _allocs is null;
 
@@ -236,9 +241,14 @@ public sealed unsafe partial class CudaInkling2TransformerModel
             Components[cat] = Components.GetValueOrDefault(cat) + n;
             Bytes += n;
             if (Dry) return 0;
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             CudaDriverApi.cuMemAlloc_v2(out nint dev, (nuint)(Math.Max(16, n) + Pad)).ThrowOnError();
             _allocs!.Add(dev);
+            long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+            // the load route (#2542): the source is a pageable, file-backed mmap page range, so this synchronous copy is the host bounce (page cache -> driver staging -> VRAM)
             if (n > 0) CudaDriverApi.cuMemcpyHtoD_v2(dev, src, (nuint)n).ThrowOnError();
+            long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
+            UploadCalls++; AllocTicks += t1 - t0; CopyTicks += t2 - t1;
             return dev;
         }
 

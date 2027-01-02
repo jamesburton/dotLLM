@@ -75,6 +75,8 @@ public sealed unsafe class Neutrino2CudaTests
             CudaDriverApi.cuMemGetInfo_v2(out nuint free, out nuint total).ThrowOnError();
             long plan = model.Neutrino2Plan.Sum(p => p.Bytes);
             _out.WriteLine($"load {sw.Elapsed.TotalSeconds:F1} s; plan {plan / 1048576.0:F0} MiB; device free after load {(long)free / 1048576.0:F0} of {(long)total / 1048576.0:F0} MiB");
+            var up = model.Neutrino2Upload;
+            _out.WriteLine($"load route: {up.Bytes / 1048576.0:F0} MiB in {up.Calls} cuMemcpyHtoD copies from pageable mmap pages; {up.CopySeconds:F2} s in the copies ({up.Bytes / 1048576.0 / Math.Max(1e-9, up.CopySeconds):F0} MiB/s), {up.AllocSeconds:F2} s in cuMemAlloc, {sw.Elapsed.TotalSeconds:F1} s total");
             foreach (var (c, b) in model.Neutrino2Plan) _out.WriteLine($"  {b / 1048576.0,8:F1} MiB  {c}");
             return new Loaded { Model = model, Vocab = cfg.VocabSize };
         }
