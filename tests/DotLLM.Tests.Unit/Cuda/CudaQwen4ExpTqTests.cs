@@ -84,7 +84,7 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
 
     // ───────────────────────── kernel level ─────────────────────────
 
-    private sealed record Case(int D, int Bits, int NH, int NKv, int[] Positions);
+    private sealed record Case(int D, int Bits, int NH, int NKv, int[] Positions, int Bs = 4, int Budget = 8, int Len = 128);
 
     private static int[] Cycle(int n, params int[] p) => Enumerable.Range(0, n).Select(i => p[i % p.Length]).ToArray();
 
@@ -98,7 +98,6 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
         yield return [256, 3, 16, 2, 16];
     }
 
-    private const int Bs = 4, Budget = 8, Len = 128;
     private static readonly int[] RowPositions = [10, 31, 60, 90, 101];
 
     private sealed class Data : IDisposable
@@ -148,37 +147,37 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
         int cuv = layout.CodeUintsPerVec, kvElems = c.NKv * c.D;
         var keep = new List<IDisposable>();
         PaddedBuffer Keep(PaddedBuffer b) { keep.Add(b); return b; }
-        var kSrc = Keep(PaddedBuffer.Of(Rand(Len * kvElems, 1, true, c.D)));
-        var vSrc = Keep(PaddedBuffer.Of(Rand(Len * kvElems, 2, true, c.D)));
-        var kCodes = Keep(PaddedBuffer.Zeroed(Len * c.NKv * cuv * 4L + 4)); var vCodes = Keep(PaddedBuffer.Zeroed(Len * c.NKv * cuv * 4L + 4));
-        long normBytes = (Len * c.NKv * 2L + 3) / 4 * 4;
+        var kSrc = Keep(PaddedBuffer.Of(Rand(c.Len * kvElems, 1, true, c.D)));
+        var vSrc = Keep(PaddedBuffer.Of(Rand(c.Len * kvElems, 2, true, c.D)));
+        var kCodes = Keep(PaddedBuffer.Zeroed(c.Len * c.NKv * cuv * 4L + 4)); var vCodes = Keep(PaddedBuffer.Zeroed(c.Len * c.NKv * cuv * 4L + 4));
+        long normBytes = (c.Len * c.NKv * 2L + 3) / 4 * 4;
         var kNorm = Keep(PaddedBuffer.Zeroed(normBytes)); var vNorm = Keep(PaddedBuffer.Zeroed(normBytes));
         var cen = Keep(PaddedBuffer.Of(codecK.Centroids.ToArray()));
         var sK = Keep(PaddedBuffer.Of(codecK.RotationSigns.ToArray())); var sV = Keep(PaddedBuffer.Of(codecV.RotationSigns.ToArray()));
-        k.LaunchTurboQuantEncodeF32(kSrc.Ptr, cen.Ptr, sK.Ptr, kCodes.Ptr, kNorm.Ptr, Len, c.D, c.NKv, c.Bits, cuv, 1 << c.Bits, 0, codecK.InvSqrtD, stream.Handle, TqNormFormat.F16);
-        k.LaunchTurboQuantEncodeF32(vSrc.Ptr, cen.Ptr, sV.Ptr, vCodes.Ptr, vNorm.Ptr, Len, c.D, c.NKv, c.Bits, cuv, 1 << c.Bits, 0, codecV.InvSqrtD, stream.Handle, TqNormFormat.F16);
+        k.LaunchTurboQuantEncodeF32(kSrc.Ptr, cen.Ptr, sK.Ptr, kCodes.Ptr, kNorm.Ptr, c.Len, c.D, c.NKv, c.Bits, cuv, 1 << c.Bits, 0, codecK.InvSqrtD, stream.Handle, TqNormFormat.F16);
+        k.LaunchTurboQuantEncodeF32(vSrc.Ptr, cen.Ptr, sV.Ptr, vCodes.Ptr, vNorm.Ptr, c.Len, c.D, c.NKv, c.Bits, cuv, 1 << c.Bits, 0, codecV.InvSqrtD, stream.Handle, TqNormFormat.F16);
         stream.Synchronize();
         kSrc.AssertCanary("K source"); vSrc.AssertCanary("V source"); kCodes.AssertCanary("K codes"); vCodes.AssertCanary("V codes"); kNorm.AssertCanary("K norms"); vNorm.AssertCanary("V norms");
         float[] Decode(PaddedBuffer codes, PaddedBuffer norms, TurboQuantCodec codec)
         {
-            var cb = codes.Read<byte>(Len * c.NKv * cuv * 4L); var nb = norms.Read<ushort>(Len * c.NKv);
-            var dec = new float[Len * kvElems];
+            var cb = codes.Read<byte>(c.Len * c.NKv * cuv * 4L); var nb = norms.Read<ushort>(c.Len * c.NKv);
+            var dec = new float[c.Len * kvElems];
             int vecBytes = codec.CodeBytesPerVector;
-            for (int hv = 0; hv < Len * c.NKv; hv++)
+            for (int hv = 0; hv < c.Len * c.NKv; hv++)
                 codec.Decode(cb.AsSpan(hv * cuv * 4, vecBytes), (float)BitConverter.UInt16BitsToHalf(nb[hv]), dec.AsSpan(hv * c.D, c.D));
             return dec;
         }
         int rows = c.Positions.Length;
         var q = Rand(rows * c.NH * c.D, 3, false, c.D);
         // Crafted selection: a shuffled (non-ascending, non-prefix) block set per sparse row.
-        var sel = new int[rows * Budget];
+        var sel = new int[rows * c.Budget];
         var rng = new Random(99);
         for (int r = 0; r < rows; r++)
         {
-            int nb = (c.Positions[r] + 1) / Bs;
-            var pool = Enumerable.Range(0, Math.Max(nb, Budget)).OrderBy(_ => rng.Next()).Take(Budget).ToArray();
-            if (nb > Budget) Assert.False(pool.OrderBy(x => x).SequenceEqual(Enumerable.Range(0, Budget)), "the selection is a prefix: the gather position is unobservable");
-            for (int b = 0; b < Budget; b++) sel[r * Budget + b] = pool[b];
+            int nb = (c.Positions[r] + 1) / c.Bs;
+            var pool = Enumerable.Range(0, Math.Max(nb, c.Budget)).OrderBy(_ => rng.Next()).Take(c.Budget).ToArray();
+            if (nb > c.Budget) Assert.False(pool.OrderBy(x => x).SequenceEqual(Enumerable.Range(0, c.Budget)), "the selection is a prefix: the gather position is unobservable");
+            for (int b = 0; b < c.Budget; b++) sel[r * c.Budget + b] = pool[b];
         }
         return new Data
         {
@@ -196,13 +195,13 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
         for (int r = 0; r < rows; r++)
             for (int h = 0; h < c.NH; h++)
             {
-                int p = c.Positions[r], nb = (p + 1) / Bs, kvh = h / G;
+                int p = c.Positions[r], nb = (p + 1) / c.Bs, kvh = h / G;
                 var keys = new List<int>();
-                if (nb <= Budget) for (int i = 0; i <= p; i++) keys.Add(i);
+                if (nb <= c.Budget) for (int i = 0; i <= p; i++) keys.Add(i);
                 else
                 {
-                    for (int b = 0; b < Budget; b++) for (int j = 0; j < Bs; j++) keys.Add(dt.Sel[r * Budget + b] * Bs + j);
-                    for (int i = nb * Bs; i <= p; i++) keys.Add(i);
+                    for (int b = 0; b < c.Budget; b++) for (int j = 0; j < c.Bs; j++) keys.Add(dt.Sel[r * c.Budget + b] * c.Bs + j);
+                    for (int i = nb * c.Bs; i <= p; i++) keys.Add(i);
                 }
                 var s = new double[keys.Count];
                 for (int i = 0; i < keys.Count; i++)
@@ -230,8 +229,22 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
         return Math.Sqrt(num / Math.Max(den, 1e-30));
     }
 
+    /// <summary>
+    /// Loads the test-only mutant PTX (<c>ptx_test/qwen4exp_mutants.ptx</c>: next to the test binary, or <c>native/ptx_test</c> in the tree). Absent = a loud failure, never a silent pass:
+    /// a mutant test that cannot launch its mutant has proved nothing.
+    /// </summary>
+    private static void LoadMutantPtx(CudaKernels k)
+    {
+        foreach (var d in new[] { Path.Combine(AppContext.BaseDirectory, "ptx_test"), Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "native", "ptx_test") })
+        {
+            string f = Path.Combine(Path.GetFullPath(d), "qwen4exp_mutants.ptx");
+            if (File.Exists(f)) { k.LoadQwen4ExpTestMutants(f); return; }
+        }
+        throw new Xunit.Sdk.XunitException("ptx_test/qwen4exp_mutants.ptx not found: the grouped-kernel mutant tests cannot run (build native/build_ptx.bat and commit native/ptx_test).");
+    }
+
     /// <summary>Rotate q (K signs) -> code-space gather -> rotate O (V signs) over padded buffers; returns the original-space output and asserts every canary.</summary>
-    private float[] Launch(CudaKernels k, CudaStream stream, Data dt, int mutant)
+    private float[] Launch(CudaKernels k, CudaStream stream, Data dt, int mutant, bool grouped = false, int slices = 1)
     {
         var c = dt.C;
         int rows = c.Positions.Length;
@@ -240,8 +253,16 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
         using var o = PaddedBuffer.Zeroed((outFloats + 2L * c.NH * c.D) * 4);   // two spare rows past the launch: must stay zero
         int cuv = new TurboQuantLayout(c.D, c.NKv, c.Bits, TqNormFormat.F16).CodeUintsPerVec;
         k.LaunchTqRotateQF32(q.Ptr, rows, c.NH, c.D, dt.SignsK.Ptr, stream.Handle);
-        k.LaunchQ4eQsaAttentionTq(q.Ptr, dt.KCodes.Ptr, dt.VCodes.Ptr, dt.KNorm.Ptr, dt.VNorm.Ptr, dt.Centroids.Ptr, dt.Sel_.Ptr, dt.Pos.Ptr, o.Ptr, 0, rows,
-            c.NH, c.NKv, c.D, Bs, Budget, 1f / MathF.Sqrt(c.D), c.Bits, cuv, mutant, stream.Handle);
+        k.Qwen4ExpGqaTqSlices = slices;
+        long before = k.Qwen4ExpGqaTqLaunches;
+        if (grouped && mutant != 0) LoadMutantPtx(k);
+        if (grouped)
+            k.LaunchQ4eQsaAttentionGqaTq(q.Ptr, dt.KCodes.Ptr, dt.VCodes.Ptr, dt.KNorm.Ptr, dt.VNorm.Ptr, dt.Centroids.Ptr, dt.Sel_.Ptr, dt.Pos.Ptr, o.Ptr, 0, rows,
+                c.NH, c.NKv, c.D, c.Bs, c.Budget, 1f / MathF.Sqrt(c.D), c.Bits, cuv, mutant, stream.Handle);
+        else
+            k.LaunchQ4eQsaAttentionTq(q.Ptr, dt.KCodes.Ptr, dt.VCodes.Ptr, dt.KNorm.Ptr, dt.VNorm.Ptr, dt.Centroids.Ptr, dt.Sel_.Ptr, dt.Pos.Ptr, o.Ptr, 0, rows,
+                c.NH, c.NKv, c.D, c.Bs, c.Budget, 1f / MathF.Sqrt(c.D), c.Bits, cuv, mutant, stream.Handle);
+        Assert.Equal(grouped ? before + 1 : before, k.Qwen4ExpGqaTqLaunches);
         k.LaunchTqRotateO(o.Ptr, rows, c.NH, c.D, dt.SignsV.Ptr, stream.Handle);
         stream.Synchronize();
         var got = o.Read<float>(outFloats);
@@ -262,6 +283,11 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
     }
 
     private static Case MakeCase(int d, int bits, int nH, int nKv, int rows) => new(d, bits, nH, nKv, Cycle(rows, RowPositions));
+
+    // Several key tiles: bs 8, budget 24 blocks = 192 sparse keys (3 tiles of 64) plus a tail of up to 7; a dense row of 151 keys (3 tiles) and a short one.
+    private static readonly int[] TiledPositions = [10, 150, 300, 401, 500];
+    private static Case MakeTiledCase(int d, int bits, int nH, int nKv, int rows)
+        => new(d, bits, nH, nKv, Cycle(rows, TiledPositions), Bs: 8, Budget: 24, Len: 512);
 
     /// <summary>The code-space gather (dense + sparse rows, GQA, F16 norms, straddling codes) equals double-precision attention over the decoded history.</summary>
     [SkippableTheory]
@@ -296,6 +322,121 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
         double healthy = RelL2(want, Launch(k, stream, dt, 0)), bad = RelL2(want, Launch(k, stream, dt, mutant));
         output.WriteLine($"mutant {mutant} ({what}): relL2 {bad:E3} vs healthy {healthy:E3}");
         Assert.True(bad > 1e-2 && bad > 50 * healthy, $"mutant {mutant} ({what}) survives: relL2 {bad:E3}");
+    }
+
+    // ───────────────────────── grouped gather (#2299 S1) ─────────────────────────
+
+    /// <summary>nKV >= 2, G >= 2 and G != nKV in every case, so the head mapping h / G and h % nKV differ (an 8/2 group of 4, a 16/2 group of 8, a 6/3 group of 2).</summary>
+    public static IEnumerable<object[]> GroupedCases()
+    {
+        foreach (bool tiled in new[] { false, true })
+        {
+            yield return [64, 4, 8, 2, 5, tiled];
+            yield return [64, 8, 8, 2, 16, tiled];
+            yield return [64, 4, 6, 3, 5, tiled];
+            yield return [256, 4, 16, 2, 5, tiled];
+            yield return [256, 8, 16, 2, 16, tiled];
+        }
+    }
+
+    private static Case GroupedCase(int d, int bits, int nH, int nKv, int rows, bool tiled) => tiled ? MakeTiledCase(d, bits, nH, nKv, rows) : MakeCase(d, bits, nH, nKv, rows);
+
+    /// <summary>
+    /// The grouped gather equals double-precision attention over the decoded history (relL2 &lt; 5e-6, like the scalar twin) on single-tile and multi-tile key lists, and the
+    /// comparison with the scalar twin is REPORTED (bit-identical or max |delta|): the online softmax sums in another order, so identity is not expected.
+    /// </summary>
+    [SkippableTheory]
+    [MemberData(nameof(GroupedCases))]
+    public void GroupedAttention_MatchesDecodedHistoryOracle(int d, int bits, int nH, int nKv, int rows, bool tiled)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var (_, stream, k) = Env(ptx);
+        Skip.IfNot(k.HasQwen4ExpGqaTq(bits, d), "qwen4exp.ptx has no grouped TurboQuant gather (rebuild native/ptx)");
+        using var dt = Prepare(k, stream, GroupedCase(d, bits, nH, nKv, rows, tiled));
+        Assert.NotEqual(nH / nKv, nKv);
+        var want = Reference(dt);
+        var scalar = Launch(k, stream, dt, 0);
+        var got = Launch(k, stream, dt, 0, grouped: true);
+        double rel = RelL2(want, got), relScalar = RelL2(want, scalar);
+        double maxDelta = 0; for (int i = 0; i < got.Length; i++) maxDelta = Math.Max(maxDelta, Math.Abs(got[i] - scalar[i]));
+        bool identical = got.AsSpan().SequenceEqual(scalar);
+        output.WriteLine($"hd {d} tq{bits} {nH}/{nKv} rows {rows} tiled {tiled}: grouped relL2 {rel:E3} (scalar {relScalar:E3}); bit-identical to scalar {identical}, max |delta| {maxDelta:E3}");
+        Assert.True(rel < 5e-6, $"grouped relL2 {rel:E3}");
+        Assert.True(got.All(float.IsFinite));
+    }
+
+    /// <summary>The channel-slice grid (no reduction, K decoded once per slice) matches the oracle at every slice count.</summary>
+    [SkippableTheory]
+    [InlineData(64, 4, 8, 2)]
+    [InlineData(256, 8, 16, 2)]
+    [InlineData(64, 8, 8, 2)]
+    [InlineData(256, 4, 16, 2)]
+    public void GroupedAttention_SlicesMatchTheOracle(int d, int bits, int nH, int nKv)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var (_, stream, k) = Env(ptx);
+        Skip.IfNot(k.HasQwen4ExpGqaTq(bits, d), "qwen4exp.ptx has no grouped TurboQuant gather (rebuild native/ptx)");
+        using var dt = Prepare(k, stream, MakeTiledCase(d, bits, nH, nKv, 5));
+        var want = Reference(dt);
+        foreach (int slices in new[] { 1, 2, 4, 8 })
+        {
+            double rel = RelL2(want, Launch(k, stream, dt, 0, grouped: true, slices: slices));
+            output.WriteLine($"hd {d} tq{bits} slices {slices}: relL2 {rel:E3}");
+            Assert.True(rel < 5e-6, $"slices {slices}: relL2 {rel:E3}");
+        }
+        k.Qwen4ExpGqaTqSlices = null;
+    }
+
+    /// <summary>
+    /// Short key lists against the decoded-history oracle: a single-key row (position 0, n = 1), a 2-key row, single-tile sparse rows (n = 33 and 32 keys, under one 64-key tile) next
+    /// to multi-tile-free dense rows, at 1 / 2 / 8 slices (a 1-key row with 8 slices leaves most slice blocks nearly idle).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(64, 4, 8, 2)]
+    [InlineData(256, 8, 16, 2)]
+    public void GroupedAttention_ShortKeyListsMatchTheOracle(int d, int bits, int nH, int nKv)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var (_, stream, k) = Env(ptx);
+        Skip.IfNot(k.HasQwen4ExpGqaTq(bits, d), "qwen4exp.ptx has no grouped TurboQuant gather (rebuild native/ptx)");
+        using var dt = Prepare(k, stream, new Case(d, bits, nH, nKv, [0, 1, 40, 63, 90]));   // n = 1, 2, 33 (sparse), 32 (sparse), 35 (sparse)
+        var want = Reference(dt);
+        foreach (int slices in new[] { 1, 2, 8 })
+        {
+            var got = Launch(k, stream, dt, 0, grouped: true, slices: slices);
+            double rel = RelL2(want, got), row0 = RelL2(want.AsSpan(0, nH * d).ToArray(), got.AsSpan(0, nH * d).ToArray());
+            output.WriteLine($"hd {d} tq{bits} short rows, slices {slices}: relL2 {rel:E3} (single-key row {row0:E3})");
+            Assert.True(rel < 5e-6, $"slices {slices}: relL2 {rel:E3}");
+            Assert.True(got.All(float.IsFinite));
+        }
+        k.Qwen4ExpGqaTqSlices = null;
+    }
+
+    /// <summary>
+    /// Every grouped-kernel mutant moves the output by orders of magnitude more than the healthy deviation: 1 every query head of a group reads head 0's query, 2 h % nKV
+    /// grouping, 3 V norm folded into the softmax sum, 4 the neighbouring row's key list, 5 K norm dropped. Test-only PTX entries at tq4 / hd 64 and tq8 / hd 256.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(64, 4, 8, 2, 1, "group index dropped (head 0's query for the whole group)")]
+    [InlineData(64, 4, 8, 2, 2, "h % nKV grouping")]
+    [InlineData(64, 4, 8, 2, 3, "V norm folded into the softmax sum")]
+    [InlineData(64, 4, 8, 2, 4, "neighbouring row's key list")]
+    [InlineData(64, 4, 8, 2, 5, "K norm dropped")]
+    [InlineData(256, 8, 16, 2, 1, "group index dropped (head 0's query for the whole group)")]
+    [InlineData(256, 8, 16, 2, 2, "h % nKV grouping")]
+    [InlineData(256, 8, 16, 2, 3, "V norm folded into the softmax sum")]
+    [InlineData(256, 8, 16, 2, 4, "neighbouring row's key list")]
+    [InlineData(256, 8, 16, 2, 5, "K norm dropped")]
+    public void GroupedKernelMutants_AreDetected(int d, int bits, int nH, int nKv, int mutant, string what)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var (_, stream, k) = Env(ptx);
+        Skip.IfNot(k.HasQwen4ExpGqaTq(bits, d), "qwen4exp.ptx has no grouped TurboQuant gather (rebuild native/ptx)");
+        using var dt = Prepare(k, stream, MakeTiledCase(d, bits, nH, nKv, 5));
+        var want = Reference(dt);
+        double healthy = RelL2(want, Launch(k, stream, dt, 0, grouped: true)), bad = RelL2(want, Launch(k, stream, dt, mutant, grouped: true));
+        output.WriteLine($"hd {d} tq{bits} grouped mutant {mutant} ({what}): relL2 {bad:E3} vs healthy {healthy:E3}");
+        Assert.True(bad > 1e-2 && bad > 50 * healthy, $"grouped mutant {mutant} ({what}) survives: relL2 {bad:E3}");
     }
 
     /// <summary>
@@ -472,6 +613,7 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
         Assert.True(healthy < 3e-3, $"tq8 deviates from F16 by {healthy:E3}");
         Assert.True(healthy < rel4, $"tq8 ({healthy:E3}) must beat tq4 ({rel4:E3})");
         Assert.True(tq8m.TqKvAllocatedBytes > 0);
+        Assert.True(tq8m.Q4eGqaTqLaunches > 0, "the grouped TurboQuant gather never served the run (the scalar fallback did)");
         // The cache holds codes + norms and nothing else (K/V bytes per token = the layout's, never an F16 figure).
         Assert.Equal(TurboQuantInPlaceSupport.KvBytesPerToken(rig.Config, Tq(8)), tq8m.KvBytesPerToken);
         foreach (var mutant in new[] { CudaQwen3MoeHybridTransformerModel.Q4Mutant.TqRotateOAfterGate, CudaQwen3MoeHybridTransformerModel.Q4Mutant.TqSkipRotateO,
@@ -484,6 +626,40 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
             output.WriteLine($"{mutant}: mean relL2 vs F16 {bad:E3} (healthy {healthy:E3})");
             Assert.True(bad > 3 * healthy && bad > 2e-2, $"{mutant} survives: {bad:E3} vs healthy {healthy:E3}");
         }
+    }
+
+    /// <summary>
+    /// The released attention geometry (head_dim 256, 64 rotary dims; the grouped kernel's hd 256 lane mapping and the 48 KiB shared-memory bound are specific to it): the
+    /// grouped gather serves the whole run (proved by its launch counter, the scalar twin's run has none), tq8 tracks F16, and grouped vs scalar agree to far below the
+    /// codec's own deviation. tq4 is reported.
+    /// </summary>
+    [SkippableFact]
+    public void Model_Hd256_GroupedGather_ServesTheRun_AndTracksScalarAndF16()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        using var rig = new Q4eCudaRig(Qwen4ExpRandomGguf.Build(Qwen4ExpRandomGguf.TqQsa with { HeadDim = 256, RopeDim = 64, IdxDim = 64 }, Q4eQuant.F32));
+        int V = rig.Config.VocabSize;
+        Assert.Equal(256, rig.Config.HeadDim);
+        var f16 = Run(Load(rig, ptx), V);
+        double tq8Vs16 = 0, groupedVsScalar = 0;
+        foreach (int bits in new[] { 8, 4 })
+        {
+            var grouped = Load(rig, ptx);
+            Skip.IfNot(grouped.CanRunTurboQuantKv(Tq(bits)), "the TurboQuant kernels are not loaded");
+            Assert.True(grouped.ConfigureKvStorageTurboQuant(Tq(bits)));
+            grouped.Q4QsaGqaOverride = true;
+            var g = Run(grouped, V);
+            Assert.True(grouped.Q4eGqaTqLaunches > 0, $"tq{bits}: the grouped gather never served the run");
+            var scalar = Load(rig, ptx); Assert.True(scalar.ConfigureKvStorageTurboQuant(Tq(bits)));
+            scalar.Q4QsaGqaOverride = false;
+            var s = Run(scalar, V);
+            Assert.Equal(0, scalar.Q4eGqaTqLaunches);
+            double vs16 = MeanRel(f16, g), vsScalar = MeanRel(s, g), scalarVs16 = MeanRel(f16, s);
+            output.WriteLine($"hd 256 tq{bits}: grouped vs F16 {vs16:E3}, scalar vs F16 {scalarVs16:E3}, grouped vs scalar {vsScalar:E3}, grouped launches {grouped.Q4eGqaTqLaunches}");
+            if (bits == 8) { tq8Vs16 = vs16; groupedVsScalar = vsScalar; }
+        }
+        Assert.True(tq8Vs16 < 3e-3, $"hd 256 tq8 grouped deviates from F16 by {tq8Vs16:E3}");
+        Assert.True(groupedVsScalar < 1e-4, $"hd 256 tq8 grouped deviates from the scalar twin by {groupedVsScalar:E3}");
     }
 
     /// <summary>The CPU oracle (F16-free F32 cache) and the tq8 CUDA run agree to the same order as the F16 CUDA run does.</summary>

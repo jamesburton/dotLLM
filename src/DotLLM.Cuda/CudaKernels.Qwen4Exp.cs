@@ -20,6 +20,8 @@ public sealed unsafe partial class CudaKernels
     private nint _q4eIdxPoolF32, _q4eIdxPoolF16, _q4eIdxTailF32, _q4eIdxTailF16, _q4eIdxScoreF32, _q4eIdxScoreF16, _q4eSelectF32, _q4eSelectF16;
     private nint _q4eQsaAttention, _q4eSplitQGate, _q4eQsaAttentionQ8, _q4eQuantQ8Kv, _q4eQsaAttentionGqa, _q4eQsaMerge;
     private nint _q4eQsaAttentionTq, _q4eDenseWindowAttentionTq;   // #2299
+    private readonly Dictionary<string, nint> _q4eGqaTqFns = [];   // #2299 S1: grouped TurboQuant gather entries by name (0 = not in this PTX)
+    private long _q4eGqaTqLaunches;
     private nint _q4ePleGather, _q4ePleAF32, _q4ePleABf16, _q4ePleBF32, _q4ePleBBf16, _q4ePleHist;
     private nint _q4eMtpCatF32, _q4eMtpCatBf16, _q4eMtpToResF32, _q4eMtpToResBf16, _q4eDenseWindowAttention;
 
@@ -70,6 +72,7 @@ public sealed unsafe partial class CudaKernels
         // #2299 (TurboQuant K/V in place); an older PTX directory lacks them: HasQwen4ExpTq is then false and a TurboQuant request is refused.
         _q4eQsaAttentionTq = m.TryGetFunction("q4e_qsa_attention_tq");
         _q4eDenseWindowAttentionTq = m.TryGetFunction("q4e_dense_window_attention_tq");
+        _q4eGqaTqFns.Clear();
         // #2239 (n-gram branch on the device); an older PTX directory lacks them: HasQwen4ExpPleDevice is then false and the host branch runs.
         _q4ePleGather = m.TryGetFunction("q4e_ple_gather");
         if (_q4ePleGather != 0)
@@ -97,7 +100,23 @@ public sealed unsafe partial class CudaKernels
         CudaDriverApi.cuLaunchKernel(_q4eSplitQGate, Grid1D((long)tokens * heads * headDim), 1, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 
-    private void DisposeQwen4ExpModule() => _q4eModule?.Dispose();
+    private void DisposeQwen4ExpModule() { _q4eMutantModule?.Dispose(); _q4eMutantModule = null; _q4eModule?.Dispose(); }
+
+    private CudaModule? _q4eMutantModule;
+
+    /// <summary>
+    /// Test seam (#2299): loads <c>qwen4exp_mutants.ptx</c> (the grouped TurboQuant gather's deliberately wrong entries, built from <c>native/test_kernels</c> to
+    /// <c>native/ptx_test</c> and copied to the test output only) so the mutant tests can launch them. The shipped <c>qwen4exp.ptx</c> carries none of them.
+    /// </summary>
+    internal void LoadQwen4ExpTestMutants(string path)
+    {
+        lock (_q4eGqaTqFns)
+        {
+            if (_q4eMutantModule is not null) return;
+            _q4eMutantModule = CudaModule.LoadFromFile(path);
+            foreach (string stale in _q4eGqaTqFns.Where(e => e.Key.Contains("_mut")).Select(e => e.Key).ToList()) _q4eGqaTqFns.Remove(stale);
+        }
+    }
 
     /// <summary>True when the n-gram branch kernels (<c>q4e_ple_*</c>, #2239) are in the loaded <c>qwen4exp.ptx</c>.</summary>
     public bool HasQwen4ExpPleDevice => _q4ePleGather != 0;
@@ -390,13 +409,88 @@ public sealed unsafe partial class CudaKernels
                                         int numHeads, int numKvHeads, int headDim, int blockSize, int budgetBlocks, float scale, int bits, int codeUintsPerVec, int mutant, nint stream)
     {
         if (_q4eQsaAttentionTq == 0) throw new InvalidOperationException("qwen4exp.ptx has no q4e_qsa_attention_tq (stale PTX directory).");
-        long shared = Qwen4ExpAttentionSharedBytes(headDim, blockSize, budgetBlocks);
+        // The key list (one int per key) lives in shared memory beside the scores and the query; a budget whose list would not fit the window keeps the recompute.
+        int keyList = 1;
+        long shared = Qwen4ExpAttentionTqSharedBytes(headDim, blockSize, budgetBlocks, keyList != 0);
+        if (shared > Qwen4ExpMaxDynamicSharedBytes) { keyList = 0; shared = Qwen4ExpAttentionSharedBytes(headDim, blockSize, budgetBlocks); }
         if (shared > Qwen4ExpMaxDynamicSharedBytes)
             throw new NotSupportedException($"Qwen4Exp CUDA: the QSA attention working set ({shared} bytes: budget {budgetBlocks} blocks x {blockSize}) exceeds the {Qwen4ExpMaxDynamicSharedBytes}-byte shared-memory window.");
         nint a0 = q, a1 = kCodes, a2 = vCodes, a3 = kNorm, a4 = vNorm, a5 = centroids, a6 = sel, a7 = positions, a8 = output;
-        int a9 = row0, a10 = numHeads, a11 = numKvHeads, a12 = headDim, a13 = blockSize, a14 = budgetBlocks; float a15 = scale; int a16 = bits, a17 = codeUintsPerVec, a18 = mutant;
-        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13, &a14, &a15, &a16, &a17, &a18 };
+        int a9 = row0, a10 = numHeads, a11 = numKvHeads, a12 = headDim, a13 = blockSize, a14 = budgetBlocks; float a15 = scale; int a16 = bits, a17 = codeUintsPerVec, a18 = mutant, a19 = keyList;
+        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13, &a14, &a15, &a16, &a17, &a18, &a19 };
         CudaDriverApi.cuLaunchKernel(_q4eQsaAttentionTq, (uint)rows, (uint)numHeads, 1, 128, 1, 1, (uint)shared, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    /// <summary>Bytes of dynamic shared memory the scalar TurboQuant gather needs: scores and the query, plus one int per key when the key list is kept in shared memory.</summary>
+    public static int Qwen4ExpAttentionTqSharedBytes(int headDim, int blockSize, int budgetBlocks, bool keyList)
+        => Qwen4ExpAttentionSharedBytes(headDim, blockSize, budgetBlocks) + (keyList ? (budgetBlocks * blockSize + blockSize - 1) * sizeof(int) : 0);
+
+    /// <summary>Key positions per tile of the grouped TurboQuant gather's online softmax (<c>Q4E_GTQ_TILE</c>).</summary>
+    internal const int Qwen4ExpGqaTqTile = 64;
+
+    /// <summary>
+    /// True when the grouped TurboQuant gather (#2299 S1) can serve this shape: 4 / 8-bit codes, head_dim 64 or 256, 2..8 query heads per KV head. Anything else keeps the
+    /// scalar code-space twin.
+    /// </summary>
+    public static bool Qwen4ExpGqaTqSupports(int bits, int numHeads, int numKvHeads, int headDim)
+        => bits is 4 or 8 && headDim is 64 or 256 && numKvHeads > 0 && numHeads % numKvHeads == 0 && numHeads / numKvHeads is >= 2 and <= GqaMaxGroup;
+
+    /// <summary>Dynamic shared bytes of the grouped TurboQuant gather: centroids, the tile's 8-head scores, the slot-reduction buffer, (m, l, alpha) and the key list.</summary>
+    public static int Qwen4ExpGqaTqSharedBytes(int bits, int blockSize, int budgetBlocks)
+        => ((1 << bits) + Qwen4ExpGqaTqTile * 8 + 1024 + 24 + (budgetBlocks * blockSize + blockSize - 1)) * sizeof(float);
+
+    /// <summary>
+    /// Channel slices of the grouped TurboQuant gather's grid (1 = one decode of every K vector per KV head; more = K decoded that many times, no reduction). Null = automatic
+    /// (<see cref="Qwen4ExpGqaTqAutoSlices"/>); bench / test seam.
+    /// </summary>
+    internal int? Qwen4ExpGqaTqSlices { get; set; }
+
+    /// <summary>
+    /// Automatic slice count, from the RTX 3060 sweep at the released geometry (#2299 S1): a single decode row launches only 2 blocks at 1 slice, so 8 slices (16 blocks) wins
+    /// (tq4 263 -> 154 us, tq8 330 -> 205 us); 2..15 verify rows do best at 4 (5 rows, tq8: 372 -> 255 us, while 8 slices regresses to 465 us); prefill chunks already fill the device at 1.
+    /// </summary>
+    internal static int Qwen4ExpGqaTqAutoSlices(int rows) => rows == 1 ? 8 : rows <= 15 ? 4 : 1;
+
+    /// <summary>Launches of the grouped TurboQuant gather so far (a test proves it, not the scalar fallback, served a run).</summary>
+    internal long Qwen4ExpGqaTqLaunches => Interlocked.Read(ref _q4eGqaTqLaunches);
+
+    private nint GqaTqFunction(int bits, int headDim, int mutant)
+    {
+        string name = $"q4e_qsa_attention_gqa_tq{bits}_d{headDim}" + (mutant == 0 ? "" : $"_mut{mutant}");
+        var module = mutant == 0 ? _q4eModule : _q4eMutantModule;   // mutant entries live only in the test-only PTX (LoadQwen4ExpTestMutants)
+        if (module is null) return 0;
+        lock (_q4eGqaTqFns)
+        {
+            if (!_q4eGqaTqFns.TryGetValue(name, out nint f)) _q4eGqaTqFns[name] = f = module.TryGetFunction(name);
+            return f;
+        }
+    }
+
+    /// <summary>True when the grouped TurboQuant gather entry for <paramref name="bits"/> / <paramref name="headDim"/> is in the loaded <c>qwen4exp.ptx</c>.</summary>
+    public bool HasQwen4ExpGqaTq(int bits, int headDim) => GqaTqFunction(bits, headDim, 0) != 0;
+
+    /// <summary>
+    /// Grouped TurboQuant QSA gather (#2299 S1): the same attention as <see cref="LaunchQ4eQsaAttentionTq"/> (q already rotated into K code space, F32 code-space output),
+    /// one block per (row, KV head, channel slice): every K / V head vector is decoded once per KV head and used for all its query heads. Any row count.
+    /// <paramref name="mutant"/> selects a test-only entry (1 group index dropped, 2 h % nKV grouping, 3 V norm in the softmax sum, 4 neighbour row's key list, 5 K norm dropped;
+    /// only the tq4 / hd 64 and tq8 / hd 256 entries exist, in the test-only <c>qwen4exp_mutants.ptx</c>); 0 is the production entry.
+    /// </summary>
+    public void LaunchQ4eQsaAttentionGqaTq(nint q, nint kCodes, nint vCodes, nint kNorm, nint vNorm, nint centroids, nint sel, nint positions, nint output, int row0, int rows,
+                                           int numHeads, int numKvHeads, int headDim, int blockSize, int budgetBlocks, float scale, int bits, int codeUintsPerVec, int mutant, nint stream)
+    {
+        if (!Qwen4ExpGqaTqSupports(bits, numHeads, numKvHeads, headDim)) throw new NotSupportedException($"Qwen4Exp CUDA: the grouped TurboQuant gather does not serve tq{bits}, {numHeads}/{numKvHeads} heads, head_dim {headDim}.");
+        nint fn = GqaTqFunction(bits, headDim, mutant);
+        if (fn == 0) throw new InvalidOperationException($"qwen4exp.ptx has no grouped TurboQuant gather entry (tq{bits}, head_dim {headDim}, mutant {mutant}; stale PTX directory{(mutant != 0 ? ", or LoadQwen4ExpTestMutants was not called" : "")}).");
+        int slices = Qwen4ExpGqaTqSlices ?? Qwen4ExpGqaTqAutoSlices(rows);
+        if (slices is not (1 or 2 or 4 or 8)) throw new ArgumentOutOfRangeException(nameof(slices), "slices must be 1, 2, 4 or 8");
+        long shared = Qwen4ExpGqaTqSharedBytes(bits, blockSize, budgetBlocks);
+        if (shared > Qwen4ExpMaxDynamicSharedBytes)
+            throw new NotSupportedException($"Qwen4Exp CUDA: the grouped TurboQuant gather working set ({shared} bytes: budget {budgetBlocks} blocks x {blockSize}) exceeds the {Qwen4ExpMaxDynamicSharedBytes}-byte shared-memory window.");
+        nint a0 = q, a1 = kCodes, a2 = vCodes, a3 = kNorm, a4 = vNorm, a5 = centroids, a6 = sel, a7 = positions, a8 = output;
+        int a9 = row0, a10 = numHeads, a11 = numKvHeads, a12 = blockSize, a13 = budgetBlocks; float a14 = scale; int a15 = codeUintsPerVec, a16 = slices;
+        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13, &a14, &a15, &a16 };
+        CudaDriverApi.cuLaunchKernel(fn, (uint)numKvHeads, (uint)rows, (uint)slices, 256, 1, 1, (uint)shared, stream, (nint)args, 0).ThrowOnError();
+        Interlocked.Increment(ref _q4eGqaTqLaunches);
     }
 
     /// <summary>MTP head twin of <see cref="LaunchQ4eQsaAttentionTq"/> (#2299): dense over the head's own TurboQuant cells, trailing <paramref name="window"/> cells.</summary>

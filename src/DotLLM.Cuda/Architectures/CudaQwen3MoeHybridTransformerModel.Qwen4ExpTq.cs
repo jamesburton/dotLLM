@@ -77,6 +77,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// <summary>True when the QSA K/V are TurboQuant codes + norms on this instance.</summary>
     internal bool Q4eTqActive => _q4eTq is not null;
 
+    /// <summary>Launches of the grouped TurboQuant gather this instance has made (tests: prove the grouped kernel, not the scalar fallback, served a run).</summary>
+    internal long Q4eGqaTqLaunches => _kernels.Qwen4ExpGqaTqLaunches;
+
     /// <summary>The active TurboQuant state (tests), or null.</summary>
     internal Q4eTqState? Q4eTq => _q4eTq;
 
@@ -268,11 +271,26 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     internal (nint KCodes, nint VCodes, nint KNorm, nint VNorm) TqSlotPointers(int slot) => (_f16KCache![slot], _f16VCache![slot], _tqKNorm![slot], _tqVNorm![slot]);
 
     /// <summary>
-    /// The QSA gather launch of a TurboQuant slot: the code-space scalar twin over one (row, head) per block (the grouped speed twin is a later step).
+    /// The QSA gather launch of a TurboQuant slot (#2299 S1): the grouped code-space gather (one block per (row, KV head), each K / V vector decoded once for all its query
+    /// heads) where <see cref="Q4TqUsesGrouped"/> holds, else the scalar twin over one (row, head) per block, which stays the reference and the fallback.
     /// </summary>
     private void LaunchQsaAttentionTq(nint q, nint kc, nint vc, nint kn, nint vn, nint sel, nint attnOut, int row0, int rows, int nH, int nKv, int d, int bs, int budget, float scale)
     {
         var t = _q4eTq!;
+        if (Q4TqUsesGrouped(t.Bits, Q4QsaGqa, _kernels, Q4TqKernelMutant, nH, nKv, d, bs, budget))
+        {
+            _kernels.LaunchQ4eQsaAttentionGqaTq(q, kc, vc, kn, vn, t.Centroids, sel, _state.PositionsDevice, attnOut, row0, rows, nH, nKv, d, bs, budget, scale, t.Bits, t.CodeUintsPerVec, 0, _stream.Handle);
+            return;
+        }
         _kernels.LaunchQ4eQsaAttentionTq(q, kc, vc, kn, vn, t.Centroids, sel, _state.PositionsDevice, attnOut, row0, rows, nH, nKv, d, bs, budget, scale, t.Bits, t.CodeUintsPerVec, Q4TqKernelMutant, _stream.Handle);
     }
+
+    /// <summary>
+    /// Whether a TurboQuant QSA gather launch takes the grouped kernel: the shared switch (<c>DOTLLM_CUDA_QSA_GQA</c> / <see cref="Q4QsaGqa"/>) is on, no scalar-kernel mutant is
+    /// armed (those live in the scalar twin), the shape is served (4 / 8-bit codes, head_dim 64 or 256, 2..8 query heads per KV head), the entry is in the loaded PTX and the
+    /// working set fits the shared-memory window.
+    /// </summary>
+    internal static bool Q4TqUsesGrouped(int bits, bool enabled, CudaKernels kernels, int scalarMutant, int nH, int nKv, int d, int bs, int budget)
+        => enabled && scalarMutant == 0 && CudaKernels.Qwen4ExpGqaTqSupports(bits, nH, nKv, d) && kernels.HasQwen4ExpGqaTq(bits, d)
+           && CudaKernels.Qwen4ExpGqaTqSharedBytes(bits, bs, budget) <= CudaKernels.Qwen4ExpMaxDynamicSharedBytes;
 }

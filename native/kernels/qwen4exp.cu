@@ -870,6 +870,9 @@ __device__ __forceinline__ unsigned q4e_tq_code(const unsigned* __restrict__ w, 
     return v & ((1u << bits) - 1u);
 }
 
+// keyList (host-decided, 1 in production): the key positions are resolved ONCE into shared memory ([maxKeys] ints after qs) instead of being re-derived (a sel read, a
+// divide and a modulo) for every (key, channel) pair of the value loop; 0 keeps the recompute when the list would push the block past the 48 KiB window.
+// The V norm is applied once per key when the softmax weight is finished (scores[i] = e * vNorm, AFTER the sum took the raw e), not re-read per (key, channel).
 extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention_tq(
     const float* __restrict__ q,            // [T, nH, d] F32, ALREADY rotated into K code space
     const unsigned* __restrict__ kCodes,    // [maxLen, nKV, cuv]
@@ -880,7 +883,7 @@ extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention_tq(
     const int* __restrict__ sel,            // [rows, budgetBlocks]
     const int* __restrict__ positions,
     float* __restrict__ out,                // [T, nH, d] code-space (V rotation still pending)
-    int row0, int nH, int nKV, int d, int bs, int budgetBlocks, float scale, int bits, int cuv, int mutant)
+    int row0, int nH, int nKV, int d, int bs, int budgetBlocks, float scale, int bits, int cuv, int mutant, int keyList)
 {
     float* sm = q4e_smem();
     const int r = blockIdx.x, tok = row0 + r, h = blockIdx.y;
@@ -892,15 +895,18 @@ extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention_tq(
     const int maxKeys = budgetBlocks * bs + bs - 1;
     float* scores = sm;
     float* qs = sm + maxKeys;
+    int* keys = (int*)(sm + maxKeys + d);
     __shared__ float red[32];
     const int kvh = mutant == 3 ? (h % nKV) : h / (nH / nKV);
     for (int c = threadIdx.x; c < d; c += blockDim.x) qs[c] = q[((size_t)tok * nH + h) * d + c];
+    for (int i = threadIdx.x; i < n && keyList; i += blockDim.x)
+        keys[i] = (dense || mutant == 5) ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs));
     __syncthreads();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     float localMax = -3.0e38f;
     for (int i = warp; i < n; i += 4)
     {
-        const int key = (dense || mutant == 5) ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs));
+        const int key = keyList ? keys[i] : ((dense || mutant == 5) ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs)));
         const size_t hv = (size_t)key * nKV + kvh;
         const unsigned* w = kCodes + hv * (size_t)cuv;
         float dot = 0.0f;
@@ -914,9 +920,11 @@ extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention_tq(
     float localSum = 0.0f;
     for (int i = threadIdx.x; i < n; i += blockDim.x)
     {
+        const int key = keyList ? keys[i] : ((dense || mutant == 5) ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs)));
         const float e = expf(scores[i] - mx);
-        localSum += mutant == 2 ? e * __half2float(vNorm[(size_t)((dense || mutant == 5) ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs))) * nKV + kvh]) : e;
-        scores[i] = e;
+        const float vn = __half2float(vNorm[(size_t)key * nKV + kvh]);
+        localSum += mutant == 2 ? e * vn : e;   // the softmax denominator takes the RAW weight
+        scores[i] = e * vn;                      // the value weight carries the V norm
     }
     const float sum = q4e_block_sum(localSum, red);
     __syncthreads();
@@ -925,13 +933,20 @@ extern "C" __global__ void __launch_bounds__(128) q4e_qsa_attention_tq(
         float acc = 0.0f;
         for (int i = 0; i < n; i++)
         {
-            const int key = (dense || mutant == 5) ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs));
-            const size_t hv = (size_t)key * nKV + kvh;
-            acc += (scores[i] * __half2float(vNorm[hv])) * __ldg(&centroids[q4e_tq_code(vCodes + hv * (size_t)cuv, c, bits, mutant)]);
+            const int key = keyList ? keys[i] : ((dense || mutant == 5) ? i : (i < budgetBlocks * bs ? sel[(size_t)r * budgetBlocks + i / bs] * bs + (i % bs) : nb * bs + (i - budgetBlocks * bs)));
+            acc += scores[i] * __ldg(&centroids[q4e_tq_code(vCodes + ((size_t)key * nKV + kvh) * (size_t)cuv, c, bits, mutant)]);
         }
         out[((size_t)tok * nH + h) * d + c] = acc / sum;
     }
 }
+
+#include "qwen4exp_gtq.cuh"   // GQA-grouped TurboQuant QSA gather (#2299 S1): impl + entry macro
+
+// Production entries (the host picks by bits and head_dim).
+Q4E_GTQ_ENTRY(q4e_qsa_attention_gqa_tq4_d64, 4, 64, 0)
+Q4E_GTQ_ENTRY(q4e_qsa_attention_gqa_tq4_d256, 4, 256, 0)
+Q4E_GTQ_ENTRY(q4e_qsa_attention_gqa_tq8_d64, 8, 64, 0)
+Q4E_GTQ_ENTRY(q4e_qsa_attention_gqa_tq8_d256, 8, 256, 0)
 
 // MTP head twin (#2299): dense over the head's own code cells for the trailing `window` cells up to each row's cell position (see q4e_dense_window_attention).
 extern "C" __global__ void __launch_bounds__(128) q4e_dense_window_attention_tq(

@@ -77,6 +77,8 @@
     <None Include="Models\Lora\DoraData\**\*" CopyToOutputDirectory="PreserveNewest" />
     <!-- #2239: pre-change qsa_merge_f32 SPIR-V, the bit-identity oracle for the merge rewrite. -->
     <None Include="Vulkan/Fixtures/*.spv" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Test-only PTX (native/test_kernels -> native/ptx_test, #2299): copied here and never into the shipped ptx/ directory. -->
+    <None Include="..\..\native\ptx_test\*.ptx" Link="ptx_test\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <!-- #832: LittleBit spike fixture (generated offline from the paper equations). -->
     <None Include="Cpu\Kernels\LittleBitData\littlebit_fixture.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Cpu\Kernels\LittleBitData\littlebit_real_fixture.json" CopyToOutputDirectory="PreserveNewest" />
