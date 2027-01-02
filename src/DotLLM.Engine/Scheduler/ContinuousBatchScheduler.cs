@@ -207,6 +207,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         _pagedPool = pagedPool;
         _prefixCache = prefixCache;
         _supportsThreadedState = model.SupportsThreadedSequenceState;
+        // DOTLLM_SCHED_CHUNKED_PREFILL: 0 makes the scheduler prefill a long prompt in one step again on a host that opted into chunked prefill (IModel.SupportsSchedulerChunkedPrefill; nemochonk Vulkan): a running decode stream is then held for the whole prompt. Default on.
         _prefillChunk = _supportsThreadedState && model.SupportsSchedulerChunkedPrefill && model.PreferredPrefillChunkTokens > 0
             && Environment.GetEnvironmentVariable("DOTLLM_SCHED_CHUNKED_PREFILL") != "0"
             ? (_options.MaxPrefillTokensPerStep > 0 ? _options.MaxPrefillTokensPerStep : model.PreferredPrefillChunkTokens)

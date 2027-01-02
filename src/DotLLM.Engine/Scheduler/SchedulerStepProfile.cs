@@ -10,6 +10,7 @@ namespace DotLLM.Engine.Scheduler;
 /// </summary>
 internal static class SchedulerStepProfile
 {
+    // DOTLLM_SCHED_PROFILE: 1 prints, each time the scheduler run loop goes idle, the per-step breakdown (wall, gap between steps, admit + prefill, decode forward, post-forward sampling / commit) and the decode batch sizes formed (#2575). Off by default.
     /// <summary>True when <c>DOTLLM_SCHED_PROFILE=1</c>.</summary>
     internal static readonly bool Enabled = Environment.GetEnvironmentVariable("DOTLLM_SCHED_PROFILE") == "1";
 
