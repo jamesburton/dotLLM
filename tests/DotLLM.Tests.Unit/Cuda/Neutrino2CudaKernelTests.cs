@@ -505,8 +505,13 @@ public sealed unsafe class Neutrino2CudaKernelTests
     [InlineData(2304, 1152, 37, 29, "TrellisRotationPlusOne", false, 0)]
     [InlineData(2304, 1152, 37, 29, "TrellisSignBitDropped", false, 0)]
     [InlineData(2304, 1152, 37, 29, "TrellisAlphaNextRow", false, 0)]
+    [InlineData(2304, 1152, 70, 240, "None", false, 0)]   // more than 448 (= 28 SMs x 16 warps) gate/up items and more than 28 down tiles: the persistent loops iterate
+    [InlineData(2304, 1152, 37, 29, "None", false, 2)]   // lmut 2: the down kernels' slot-order probe (see below)
     public void TrellisSingleRow_IsBitIdenticalToTheGeneralKernels(int kGu, int kDn, int ff, int N, string mutant, bool adapters, int lmut)
     {
+        // lmut 2 (not a kernel mutant: the kernels read only bit 0) builds a slot-order-sensitive down input: one expert, one activation row for every slot, routing weights that alternate sign and span
+        // 13 binary orders, so the float chain over the slots rounds differently in any other order (half-rounded outputs differ in about a quarter of the elements); summing the slots in another order fails this.
+        bool orderProbe = lmut == 2;
         using var env = Env.Open(mutant);
         const int E = 11, topk = 8, P = topk;
         const float beta = 6f, lb = 4f;
@@ -516,6 +521,11 @@ public sealed unsafe class Neutrino2CudaKernelTests
         var h = Gauss(P * kDn, 1.0);
         var sel = new int[P]; for (int p = 0; p < P; p++) sel[p] = _rnd.Next(E);
         var selw = Gauss(P, 0.5);
+        if (orderProbe)
+        {
+            for (int p = 0; p < P; p++) { sel[p] = sel[0]; Array.Copy(h, 0, h, p * kDn, kDn); }
+            selw = [1f, 0.000244f, -1f, 0.000122f, 1f, 0.00018f, -1f, 0.0003f];
+        }
         nint dSel = env.Up(sel), dX = env.UpH(x), dH = env.UpH(h), dSelw = env.UpH(selw);
         nint gReg = env.Up(gu.Reg), gEt = env.Up(gu.Et), gLut = env.Up(gu.Lut), dReg = env.Up(dn.Reg), dEt = env.Up(dn.Et), dLut = env.Up(dn.Lut), tab = env.Up(Neutrino2TrellisHash.Map);
         nint ld = adapters ? env.UpH(Gauss(P * 2 * ff, 0.3)) : 0, gt = adapters ? env.UpH(Gauss(P * 2 * ff, 0.2).Select(v => 1f + v).ToArray()) : 0;
