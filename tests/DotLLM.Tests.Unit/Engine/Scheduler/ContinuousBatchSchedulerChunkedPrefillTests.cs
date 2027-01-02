@@ -31,8 +31,8 @@ public sealed partial class ContinuousBatchSchedulerTests
         }
         Assert.True(fix.Scheduler.MaxStepPrefillTokens <= 4, $"a step prefilled {fix.Scheduler.MaxStepPrefillTokens} prompt tokens");
         DriveUntilIdle(fix.Scheduler);
-        Assert.Equal(3, (await b.Completion).GeneratedTokenCount);
-        Assert.Equal(40, (await a.Completion).GeneratedTokenCount);
+        Assert.Equal(3, (await b.Completion.WaitAsync(TimeSpan.FromSeconds(20))).GeneratedTokenCount);
+        Assert.Equal(40, (await a.Completion.WaitAsync(TimeSpan.FromSeconds(20))).GeneratedTokenCount);
         Assert.Equal(2, fix.Model.StateCreateCount);
         Assert.Equal(2, fix.Model.StateDisposeCount);
     }
@@ -44,7 +44,7 @@ public sealed partial class ContinuousBatchSchedulerTests
         var a = fix.Scheduler.Submit(MakeRequest(promptLen: 10, maxTokens: 2));
         var b = fix.Scheduler.Submit(MakeRequest(promptLen: 10, maxTokens: 2));
         DriveUntilIdle(fix.Scheduler);
-        await a.Completion; await b.Completion;
+        await a.Completion.WaitAsync(TimeSpan.FromSeconds(20)); await b.Completion.WaitAsync(TimeSpan.FromSeconds(20));
         foreach (int state in new[] { 1, 2 })
             Assert.Equal(new[] { (4, 1), (4, 5), (2, 9) }, ChunksOf(fix, state).Select(r => (r.Len, r.First)).ToArray());
         Assert.Equal(4, fix.Scheduler.MaxStepPrefillTokens);   // the second prompt waited for the first's chunks rather than sharing the step
@@ -58,7 +58,7 @@ public sealed partial class ContinuousBatchSchedulerTests
         fix.Scheduler.Step();
         Assert.Contains(fix.Model.Calls, c => c.Count(r => r.Len == 3) == 2);   // both prompts in the first step's prefill batch
         DriveUntilIdle(fix.Scheduler);
-        foreach (var h in hs) await h.Completion;
+        foreach (var h in hs) await h.Completion.WaitAsync(TimeSpan.FromSeconds(20));
     }
 
     [Fact]
@@ -71,7 +71,7 @@ public sealed partial class ContinuousBatchSchedulerTests
         Assert.Equal(1, fix.Scheduler.ActiveCount);             // in the active set, still prefilling
         cts.Cancel();
         DriveUntilIdle(fix.Scheduler);
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => h.Completion);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => h.Completion.WaitAsync(TimeSpan.FromSeconds(20)));
         Assert.Equal(1, fix.Model.StateCreateCount);
         Assert.Equal(1, fix.Model.StateDisposeCount);
         Assert.Single(ChunksOf(fix, 1));                        // nothing after the cancel
@@ -86,7 +86,7 @@ public sealed partial class ContinuousBatchSchedulerTests
         Assert.Equal(0, fix.Scheduler.PrefillChunkTokens);
         Assert.Equal(10, fix.Model.Calls[0][0].Len);
         DriveUntilIdle(fix.Scheduler);
-        await h.Completion;
+        await h.Completion.WaitAsync(TimeSpan.FromSeconds(20));
     }
 
     [Fact]
@@ -94,9 +94,9 @@ public sealed partial class ContinuousBatchSchedulerTests
     {
         using var fix = new RecurrentTestFixture(chunkTokens: 8, emitter: NeverEos,
             options: new ContinuousBatchSchedulerOptions { MaxPrefillTokensPerStep = 3 });
-        var h = fix.Scheduler.Submit(MakeRequest(promptLen: 7, maxTokens: 2));
+        var h = fix.Scheduler.Submit(MakeRequest(promptLen: 8, maxTokens: 2));
         DriveUntilIdle(fix.Scheduler);
-        await h.Completion;
-        Assert.Equal(new[] { 3, 3, 1 }, ChunksOf(fix, 1).Select(r => r.Len).Concat(fix.Model.Calls.SelectMany(c => c).Where(r => r.Len == 1 && r.First == 7).Select(r => r.Len)).Take(3).ToArray());
+        await h.Completion.WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.Equal(new[] { 3, 3, 2 }, ChunksOf(fix, 1).Select(r => r.Len).ToArray());
     }
 }
