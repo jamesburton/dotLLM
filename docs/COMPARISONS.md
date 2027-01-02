@@ -1470,6 +1470,19 @@ The long prompt finishes about 0.3-0.6 s later; the five texts (four streams and
 
 **Not done:** items 3-5 of #2575; a device-side argmax to take the 0.5-1.4 ms of host sampling and commit out of the step; batched prefill of the LoRA/adapter case.
 
+**Review follow-up (#2575, PR #2579): chunk size, arrivals during a long prefill.** Same model, box, build type and flags as above; figures are from one session, temperatures read from the ACPI zone 62.9-96.9 C around the runs (the box was hot, the arms alternated so both saw the same conditions).
+
+*Chunk size vs bit identity.* Last-row logits of a 1,700-token prompt, whole-prompt prefill against the prompt fed in chunks of c on one sequence state (real model, host split 512; `ChunkedPrefill_AtHostBoundaries_IsBitIdenticalToWholePrompt_UnalignedSizesMeasured`): **c = 64, 100, 256, 512, 700, 1024 bit-identical; c = 8, 16, 32 differ** (max |dlogit| 2.63 / 1.36 / 1.36, KL 4.6e-6 / 2.3e-6 / 2.3e-6): a chunk below the packable floor runs the small-row kernels a long forward does not. The tiny fixtures (host split 128, sizes 100-512) are bit-identical at every size. Because the safe size range is model- and file-dependent, the scheduler now rounds a requested `--prefill-chunk-size` down to a multiple of the host's own split (at least one host chunk, logged once), so its boundaries are the host's split points whatever is requested; a test (`ChunkedPrefill_ExplicitCap_IsAlignedToTheHostSplit`) fails without that rounding.
+
+*Head-of-line blocking of new arrivals.* A 7,000-word prompt (about 6k tokens, about 12 s of prefill) submitted at t = 0 and a 12-token request ("Reply with the single word: pong") submitted at t = 1 s, streaming; time from sending the short request to its first streamed token:
+
+| | short request's first token | long prompt's first token |
+|---|---|---|
+| before (carried chunk consumed the whole step budget) | 10.97, 11.19, 12.56, 14.79 s | 11.98, 12.19, 13.56, 15.78 s |
+| after (one carried chunk per step, new prompts admitted beside it) | 1.25, 1.86, 1.91, 1.95 s | 12.10, 12.23, 12.39, 13.55 s |
+
+Before, the short request waited for the whole long prompt (its first token arrived within 0.1-1 s of the long prompt's); after, it is served within 1-2 chunk times (a step is one carried chunk plus the new prompt's prefill). The long prompt's own first token is unchanged within the run-to-run and thermal spread (12.1-13.6 s against 12.0-15.8 s). Both arms' short-request texts are identical.
+
 ### 2.13 Qwen4-35B-A3B UD-Q4_K_M, decode at depth, Vulkan, Strix Halo
 
 Source: issue #2239 (the 8K decode item), 2026-12-30 12:40-13:12 UTC. Model: `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_M` (two shards). dotLLM `origin/dev`
