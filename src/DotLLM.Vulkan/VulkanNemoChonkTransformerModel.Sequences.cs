@@ -309,7 +309,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
         }
     }
 
-    /// <summary>Per-instance switch of the batched decode forward (auto from the weight types, or <c>DOTLLM_NEMOCHONK_VK_BATCH_DECODE</c>); a test seam for the A/B.</summary>
+    /// <summary>DOTLLM_NEMOCHONK_VK_BATCH_DECODE: unset = auto (batched decode only when every dense projection's batched kernel is proven bit-identical to the single-row one: F32 / Q8_0; K-quant, IQ and BF16 files run per-row forwards); 1 forces batching (not bit-identical to solo on K-quant / IQ dense projections, KL about 5e-5); 0 = per-row forwards everywhere. Also a per-instance test seam.</summary>
     internal bool BatchDecode
     {
         get => _batchDecode ??= Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_BATCH_DECODE") switch { "0" => false, "1" => true, _ => FirstNonBatchIdenticalProjection() is null };
