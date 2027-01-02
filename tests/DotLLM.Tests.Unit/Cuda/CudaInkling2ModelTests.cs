@@ -122,7 +122,7 @@ public sealed unsafe class CudaInkling2ModelTests
 
     /// <summary>
     /// #2542 review: every other re-record trigger keeps the graph exactly equal to the eager launches mid-stream: the fusion switch toggled (the signature changes: one more capture), the position reset to 0 (a new sequence:
-    /// the position is read from a device word, so the SAME graph is replayed and must see position 0 again), and the logits buffer re-allocated by a wider step (its address is baked: one more capture).
+    /// the position is read from a device word, so the SAME graph is replayed and must see position 0 again), and the logits buffer re-allocated by a wider step and moved to a fresh address (its address is baked: one more capture).
     /// </summary>
     [SkippableTheory]
     [InlineData(Inkling2ExpertFormat.Q8_0)]
@@ -150,11 +150,12 @@ public sealed unsafe class CudaInkling2ModelTests
                     using (var _ = ((IModel)cuda).Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, null, null, null, true)) { }
                     pos = prompt.Length;
                 }
-                if (i == 14)                                                          // a wider step: the logits buffer (one row so far) is re-allocated
+                if (i == 14)                                                          // a wider step re-allocates the logits buffer, then it is moved to a new address
                 {
                     using var w = ((IModel)cuda).Forward(Long[8..12], Enumerable.Range(pos, 4).ToArray(), -1, null, null, null, false);
                     rows.AddRange(new ReadOnlySpan<float>((void*)w.DataPointer, (int)(w.Shape[0] * w.Shape[1])).ToArray());
                     pos += 4;
+                    cuda.MoveLogitsForTest();                                         // and its address is forced to change (a re-allocation may hand the same address back)
                 }
                 using var r = ((IModel)cuda).Forward([Long[(6 + i) % Long.Length]], [pos], -1, null, null, null, false);
                 rows.AddRange(new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray());
@@ -173,7 +174,7 @@ public sealed unsafe class CudaInkling2ModelTests
             float[] eager = Run(false);
             _out.WriteLine($"{format}: graph vs eager max |delta| {MaxDiff(eager, graph):E3}; captures {captures}, replays {replays}");
             Assert.Equal(0f, MaxDiff(eager, graph));
-            Assert.Equal(3, captures);                       // first step, the fuse toggle, the re-allocated logits; the position reset re-records nothing
+            Assert.Equal(3, captures);                       // first step, the fuse toggle, the moved logits; the position reset re-records nothing
             Assert.Equal(Steps - 3, replays);
         }
         finally { cuda.FuseDecode = fuse0; cuda.UseDecodeGraph = false; }

@@ -594,6 +594,19 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         }
     }
 
+    /// <summary>Test seam (#2542): moves the logits buffer to a fresh device address (allocate, copy, free: the new address always differs from the old one), the address change a re-allocation may or may not cause, so a captured decode graph (which bakes the address) must notice it.</summary>
+    internal void MoveLogitsForTest()
+    {
+        _context.MakeCurrent();
+        _stream.Synchronize();
+        if (_logits == 0) return;
+        nint fresh = Alloc(_logitsBytes);
+        CudaDriverApi.cuMemcpyDtoD_v2(fresh, _logits, (nuint)_logitsBytes).ThrowOnError();
+        CudaDriverApi.cuMemFree_v2(_logits).ThrowOnError();
+        _allocs.Remove(_logits);
+        _logits = fresh;
+    }
+
     private readonly object _stateOwner = new();   // identity of the model-owned sequence state (conv windows + K/V) for LoraOwnership (#2143)
 
     /// <inheritdoc/>
