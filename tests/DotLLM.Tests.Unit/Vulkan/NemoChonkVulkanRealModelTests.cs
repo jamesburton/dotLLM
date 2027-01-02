@@ -815,4 +815,45 @@ public sealed class NemoChonkVulkanRealModelTests
         }
         finally { foreach (var k in kv) k.Dispose(); foreach (var x in st) x.Dispose(); }
     }
+
+    /// <summary>
+    /// #2575 review: the last-row logits of a 1,700-token prompt prefilled whole against the same prompt fed in chunks of c on one sequence state, on the real model. The scheduler chunks on the host's
+    /// own split (512), so sizes that are multiples of it must be bit-identical; the others (100, 256, 700, ...) are MEASURED and reported: their kernel choice depends on the forward's row count.
+    /// </summary>
+    [SkippableFact]
+    public void ChunkedPrefill_AtHostBoundaries_IsBitIdenticalToWholePrompt_UnalignedSizesMeasured()
+    {
+        using var l = Load();
+        var tok = GgufBpeTokenizerFactory.Load(l.File.Metadata);
+        string text = string.Concat(Enumerable.Repeat("The quick brown fox jumps over the lazy dog while the engineers discuss how a transformer generates text, one token at a time, across many layers. ", 200));
+        int[] ids = tok.Encode(text);
+        Assert.True(ids.Length >= 1700, $"prompt of {ids.Length} tokens");
+        ids = ids[..1700];
+        int V = l.Model.Config.VocabSize;
+        float[] Last(int c)
+        {
+            l.Model.ResetSequenceState();
+            float[] row = [];
+            for (int a = 0; a < ids.Length; a += c)
+            {
+                int n = Math.Min(c, ids.Length - a);
+                using var r = l.Model.Forward(ids.AsSpan(a, n), Enumerable.Range(a, n).ToArray(), -1, null, lastTokenLogitsOnly: true);
+                row = NemoChonkVulkanTests.Rows(r, 1, V)[..V];
+            }
+            return row;
+        }
+        var whole = Last(ids.Length);
+        int hostChunk = l.Model.PreferredPrefillChunkTokens;
+        var report = new List<string>(); bool alignedOk = true;
+        foreach (int c in new[] { 100, 256, 512, 700, 1024 })
+        {
+            var got = Last(c);
+            bool same = whole.AsSpan().SequenceEqual(got);
+            float maxAbs = 0; for (int v = 0; v < V; v++) maxAbs = Math.Max(maxAbs, Math.Abs(whole[v] - got[v]));
+            report.Add($"{c}{(c % hostChunk == 0 ? " (aligned)" : "")}: {(same ? "bit-identical" : $"DIFFERS max |dlogit| {maxAbs:E2}, KL {NemoChonkVulkanTests.Kl(whole, got):E2}")}");
+            if (c % hostChunk == 0 && !same) alignedOk = false;
+        }
+        _output.WriteLine($"last-row logits, chunked vs whole-prompt prefill (1700 tokens, host chunk {hostChunk}): " + string.Join("; ", report));
+        Assert.True(alignedOk, "a chunk that is a multiple of the host split must equal the whole-prompt prefill bitwise");
+    }
 }

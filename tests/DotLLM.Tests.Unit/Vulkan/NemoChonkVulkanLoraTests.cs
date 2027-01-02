@@ -689,4 +689,54 @@ public sealed unsafe class NemoChonkVulkanLoraTests
         }
         Assert.True(c.MeanKl < DenseGemmLogitsMeanGate, $"logits mean KL {c.MeanKl:E3}");
     }
+
+    /// <summary>
+    /// #2575 review: the packed prefill does not carry an adapter, so a request WITH one is never packed. Three same-size prompts, one with a LoRA adapter (every site): the two plain ones
+    /// pack (2 segments, not 3), and all three last-row logits equal their solo prefills bit for bit (the adapted one is the adapter's solo prefill, so the adapter was applied).
+    /// </summary>
+    [SkippableFact]
+    public void PackedPrefill_SkipsARequestWithAnAdapter_AndStillMatchesItsSoloPrefill()
+    {
+        using var r = Open(NemoChonkVkActivation.F16, Gq8Path);
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_BATCH_DECODE") is not null || Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_BATCH_PREFILL") is not null, "the auto decision is under test");
+        Assert.True(r.Vk.BatchDecode);
+        int m = r.Vk.PrefillBatchMinTokens;
+        Assert.True(m <= Tokens - 2, $"packed minimum {m} leaves no room in {Tokens}-token prompts");
+        int[][] ids = [r.Ids[..Tokens], [.. Enumerable.Range(0, Tokens - 1).Select(i => i == 0 ? 1 : r.Ids[1 + (i * 3 + 1) % (Tokens - 1)])], [.. Enumerable.Range(0, Tokens - 2).Select(i => i == 0 ? 1 : r.Ids[1 + (i * 5 + 2) % (Tokens - 1)])]];
+        var ad = Adapter(r, "pk", AllSites(r.Config), dora: false);
+        Configure(r);
+        ILoraAdapter?[] ads = [null, ad, null];
+        float[] Solo(int s)
+        {
+            r.Vk.ResetSequenceState();
+            using var t = r.Vk.Forward(ids[s], Enumerable.Range(0, ids[s].Length).ToArray(), -1, null, ads[s], null, true);
+            return NemoChonkVulkanTests.Rows(t, 1, r.Vocab);
+        }
+        var solo = Enumerable.Range(0, 3).Select(Solo).ToArray();
+        Assert.False(solo[1].AsSpan().SequenceEqual(Solo2PlainOf(r, ids[1])), "the adapter must change the logits (the test can fail)");
+        r.Vk.ResetSequenceState();
+        var kv = Enumerable.Range(0, 3).Select(_ => r.Vk.CreateKvCacheHandle(1024)).ToArray();
+        var st = Enumerable.Range(0, 3).Select(_ => r.Vk.CreateSequenceState()!).ToArray();
+        try
+        {
+            var reqs = Enumerable.Range(0, 3).Select(s => new SequenceForwardRequest { TokenIds = ids[s], Positions = Enumerable.Range(0, ids[s].Length).ToArray(), KvCache = kv[s], SsmState = st[s] as ISsmState, Adapter = ads[s], LastTokenLogitsOnly = true }).ToList();
+            long fw = r.Vk.BatchedPrefillForwards, sg = r.Vk.BatchedPrefillSegments;
+            var res = ((IModel)r.Vk).ForwardBatch(reqs, -1);
+            Assert.Equal(fw + 1, r.Vk.BatchedPrefillForwards);
+            Assert.Equal(sg + 2, r.Vk.BatchedPrefillSegments);   // the adapter request stayed out of the pack
+            for (int s = 0; s < 3; s++)
+            {
+                Assert.True(solo[s].AsSpan().SequenceEqual(NemoChonkVulkanTests.Rows(res[s], 1, r.Vocab)), $"request {s} departed from its solo prefill");
+                res[s].Dispose();
+            }
+        }
+        finally { foreach (var k in kv) k.Dispose(); foreach (var x in st) x.Dispose(); }
+    }
+
+    private static float[] Solo2PlainOf(Rig r, int[] ids)
+    {
+        r.Vk.ResetSequenceState();
+        using var t = r.Vk.Forward(ids, Enumerable.Range(0, ids.Length).ToArray(), -1, null, null, null, true);
+        return NemoChonkVulkanTests.Rows(t, 1, r.Vocab);
+    }
 }
