@@ -136,8 +136,11 @@ public sealed unsafe class CudaQwen4ExpScratchTests(ITestOutputHelper output) : 
 
     private (int, long) Late(string kv, bool mtp, bool cpuMoe, bool lora, string? forget)
     {
-        var m = Load(kv, mtp, cpuMoe);
-        m.Q4ScratchForget = forget;
+        // The mutant must be in force while the model loads: the load-time proof (#2357) allocates the rings and row buffers, so setting it afterwards forgets nothing (#2581).
+        ScratchModel m;
+        ScratchModel.Q4ScratchForgetAtLoad = forget;
+        try { m = Load(kv, mtp, cpuMoe); }
+        finally { ScratchModel.Q4ScratchForgetAtLoad = null; }
         using var adapter = lora ? Adapter(m) : null;
         RunSequence(m, mtp, adapter?.Value);
         if (!mtp && !lora) using (m.Forward(Ids(m, 620), Pos(620), -1)) { }   // uncached window
