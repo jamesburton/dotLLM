@@ -324,6 +324,23 @@ public sealed unsafe class Neutrino2CudaTests
         finally { Environment.SetEnvironmentVariable("DOTLLM_N2_CUDA_FUSE", f0); Environment.SetEnvironmentVariable("DOTLLM_N2_CUDA_GRAPH", g0); }
     }
 
+    /// <summary>#2542: the single-row trellis kernels are ON by default and <c>DOTLLM_N2_CUDA_TRELLIS_R1=0</c> alone turns them off (any other value leaves them on). Needs no GPU.</summary>
+    [Fact]
+    public void SingleRowTrellisSwitch_IsOnByDefault_AndTurnsOffWithZero()
+    {
+        string? v0 = Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_TRELLIS_R1");
+        try
+        {
+            Environment.SetEnvironmentVariable("DOTLLM_N2_CUDA_TRELLIS_R1", null);
+            Assert.True(CudaNeutrino2Kernels.SingleRowDefault);
+            Environment.SetEnvironmentVariable("DOTLLM_N2_CUDA_TRELLIS_R1", "1");
+            Assert.True(CudaNeutrino2Kernels.SingleRowDefault);
+            Environment.SetEnvironmentVariable("DOTLLM_N2_CUDA_TRELLIS_R1", "0");
+            Assert.False(CudaNeutrino2Kernels.SingleRowDefault);
+        }
+        finally { Environment.SetEnvironmentVariable("DOTLLM_N2_CUDA_TRELLIS_R1", v0); }
+    }
+
     /// <summary>#2542 review: a model LOADED with no <c>DOTLLM_N2_CUDA_*</c> switch set has the decode graph and the batched launches on (the default the speed claim rests on). Skips when a switch is set in the environment.</summary>
     [SkippableFact]
     public void LoadedModel_HasDecodeGraphAndFusionOnByDefault()
@@ -334,6 +351,61 @@ public sealed unsafe class Neutrino2CudaTests
         _out.WriteLine($"loaded defaults: UseDecodeGraph {m.Model.UseDecodeGraph}, FuseDecode {m.Model.FuseDecode}");
         Assert.True(m.Model.UseDecodeGraph);
         Assert.True(m.Model.FuseDecode);
+    }
+
+    /// <summary>
+    /// #2542: the single-row trellis kernels (persistent blocks, state table in shared memory) are bit-identical to the general trellis kernels on the real model: max |delta logit| = 0 over 24 single-row steps
+    /// (each of which runs every layer's routed experts), with plain launches and under the CUDA graph, and switching the kernels mid-stream re-records the graph (a graph that baked the old choice in would
+    /// replay it: two captures, at the two switches). The launch counter proves the single-row kernels ran (a general-against-general comparison would pass trivially).
+    /// </summary>
+    [SkippableFact]
+    public void SingleRowTrellis_IsBitIdenticalToTheGeneralKernels_OnTheRealModel_EagerAndUnderTheGraph()
+    {
+        RequireRunnable();
+        int[] ids = ParityIds(48);
+        using var m = Load();
+        int V = m.Vocab;
+        var model = m.Model;
+        Skip.IfNot(model.SingleRowTrellisAvailable, "the device or the PTX cannot run the single-row trellis kernels");
+        bool graph0 = model.UseDecodeGraph, fuse0 = model.FuseDecode, r10 = model.SingleRowTrellis;
+        float[] Run(bool graph, bool r1, bool toggle = false)
+        {
+            model.UseDecodeGraph = graph; model.SingleRowTrellis = r1;
+            model.ResetSequenceState();
+            using (var _ = model.Forward(ids.AsSpan(0, 24), Enumerable.Range(0, 24).ToArray(), -1, null, true)) { }
+            var rows = new float[24 * V];
+            for (int i = 0; i < 24; i++)
+            {
+                if (toggle && (i == 8 || i == 16)) model.SingleRowTrellis = !model.SingleRowTrellis;
+                using var t = model.Forward(ids.AsSpan(24 + i, 1), [24 + i], -1);
+                Rows(t, 1, V).CopyTo(rows, i * V);
+            }
+            return rows;
+        }
+        static float Worst(float[] a, float[] b) { float w = 0; for (int i = 0; i < a.Length; i++) w = Math.Max(w, Math.Abs(a[i] - b[i])); return w; }
+        try
+        {
+            long l0 = model.SingleRowTrellisLaunches;
+            float[] general = Run(false, false);
+            Assert.Equal(l0, model.SingleRowTrellisLaunches);   // the general run issued no single-row launch
+            foreach (bool graph in new[] { false, true })
+            {
+                long b = model.SingleRowTrellisLaunches; int c0 = model.GraphCaptures, r0 = model.GraphReplays;
+                float[] got = Run(graph, true);
+                long issued = model.SingleRowTrellisLaunches - b;
+                _out.WriteLine($"single-row trellis, graph {graph}, vs general kernels: max |delta logit| {Worst(general, got):E3}; single-row launches issued {issued}; captures {model.GraphCaptures - c0}, replays {model.GraphReplays - r0}");
+                Assert.True(issued > 0, "the single-row kernels never ran");
+                Assert.Equal(0f, Worst(general, got));
+                if (graph) { Assert.Equal(1, model.GraphCaptures - c0); Assert.Equal(23, model.GraphReplays - r0); }
+            }
+            int cc = model.GraphCaptures, rr = model.GraphReplays;
+            float[] toggled = Run(true, true, toggle: true);   // on (the graph of the previous run is still valid: no capture), off at step 8 (capture), on at step 16 (capture)
+            _out.WriteLine($"single-row trellis toggled mid-stream under the graph: max |delta logit| {Worst(general, toggled):E3}; captures {model.GraphCaptures - cc}, replays {model.GraphReplays - rr}");
+            Assert.Equal(0f, Worst(general, toggled));
+            Assert.Equal(2, model.GraphCaptures - cc);
+            Assert.Equal(22, model.GraphReplays - rr);
+        }
+        finally { model.UseDecodeGraph = graph0; model.FuseDecode = fuse0; model.SingleRowTrellis = r10; }
     }
 
     /// <summary>
