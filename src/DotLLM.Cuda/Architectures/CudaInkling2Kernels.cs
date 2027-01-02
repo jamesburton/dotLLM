@@ -150,7 +150,7 @@ internal sealed unsafe class CudaInkling2Kernels : IDisposable
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     private unsafe struct CtrlOutB { public fixed long Cur[4]; public fixed long Msg[4]; public fixed long Gain[4]; public fixed long Forget[4]; public fixed long Gamma[4]; public fixed long Y[4]; }
 
-    /// <summary><see cref="CtrlIn"/> for <paramref name="n"/> (1..4) controllers of one visit in one launch (single-row only; bit-identical to n launches). <paramref name="mutant"/>: every controller reads controller 0's operands (test mutant).</summary>
+    /// <summary><see cref="CtrlIn"/> for n (1..4) controllers of one visit in one launch (single-row only; bit-identical to n launches). <paramref name="mutant"/>: every controller reads controller 0's operands (test mutant).</summary>
     public void CtrlInBatched(ReadOnlySpan<nint> cur, ReadOnlySpan<nint> msg, ReadOnlySpan<nint> outp, int H, float eps, nint stream, bool mutant = false)
     {
         int n = cur.Length, mut = mutant ? 1 : 0;
@@ -160,7 +160,7 @@ internal sealed unsafe class CudaInkling2Kernels : IDisposable
         Launch(_ctrlInB, 1, 1, (uint)n, 256, stream, a);
     }
 
-    /// <summary><see cref="CtrlOut"/> for <paramref name="n"/> (1..4) controllers in one launch (single-row only; bit-identical to n launches).</summary>
+    /// <summary><see cref="CtrlOut"/> for n (1..4) controllers in one launch (single-row only; bit-identical to n launches).</summary>
     public void CtrlOutBatched(ReadOnlySpan<nint> cur, ReadOnlySpan<nint> msg, ReadOnlySpan<nint> gain, ReadOnlySpan<nint> forget, ReadOnlySpan<nint> gamma, ReadOnlySpan<nint> y, int H, float eps, nint stream, bool mutant = false)
     {
         int n = cur.Length, mut = mutant ? 1 : 0;
