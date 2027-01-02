@@ -777,4 +777,97 @@ public sealed class NemoChonkVulkanSequenceTests
         }
         finally { f.Vk.InjectNonFiniteRow = null; cts.Cancel(); try { await loop; } catch (OperationCanceledException) { } }
     }
+
+    // ── Batched prefill (#2575): several prompts in one forward ──
+
+    /// <summary>
+    /// Four prompts (24 / 17 / 20 / 16 tokens, each at least the packed-prefill minimum) prefilled in ONE forward, then decoded batched, equal each prompt's solo prefill and decode bit for bit (the tiny file's indexer
+    /// top_k is 8, so every segment attends sparsely through the per-segment indexer). <c>BatchedPrefillForwards</c> proves the packed forward ran.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BatchedPrefill_Segments_AreBitIdenticalToSoloPrefills(bool q8Dense)
+    {
+        using var f = Open(q8Dense: q8Dense);
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        int[] pre = [24, 17, 20, 16];
+        Assert.True(pre.Min() >= f.Vk.PrefillBatchMinTokens, $"the prompts must all be packable (min {f.Vk.PrefillBatchMinTokens})");
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            long before = f.Vk.BatchedPrefillForwards, segs = f.Vk.BatchedPrefillSegments;
+            var got = Interleaved(f, ids, pre, pairs);
+            Assert.Equal(before + 1, f.Vk.BatchedPrefillForwards);
+            Assert.Equal(segs + 4, f.Vk.BatchedPrefillSegments);
+            for (int s = 0; s < ids.Length; s++) Assert.Equal(-1, FirstDifference(solo[s], got[s]));
+        }
+        finally { foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>A prompt below the packed-prefill minimum would take different kernels packed than alone, so it prefills alone beside the packed ones; every stream still equals its solo run.</summary>
+    [SkippableFact]
+    public void BatchedPrefill_ShortPromptsStayAlone_BesideLongOnes()
+    {
+        using var f = Open();
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        int[] pre = [24, 5, 20, 9];
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            long before = f.Vk.BatchedPrefillSegments;
+            var got = Interleaved(f, ids, pre, pairs);
+            Assert.Equal(before + 2, f.Vk.BatchedPrefillSegments);   // only the 24 and 20 token prompts were packed
+            for (int s = 0; s < ids.Length; s++) Assert.Equal(-1, FirstDifference(solo[s], got[s]));
+        }
+        finally { foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>The switch off is the #2571 behaviour: every prompt prefills alone, same logits.</summary>
+    [SkippableFact]
+    public void BatchedPrefill_Off_PrefillsEveryPromptAlone_SameLogits()
+    {
+        using var f = Open();
+        int[][] ids = [f.A, f.B];
+        int[] pre = [24, 17];
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        f.Vk.BatchPrefill = false;
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            long before = f.Vk.BatchedPrefillForwards;
+            var got = Interleaved(f, ids, pre, pairs);
+            Assert.Equal(before, f.Vk.BatchedPrefillForwards);
+            for (int s = 0; s < ids.Length; s++) Assert.Equal(-1, FirstDifference(solo[s], got[s]));
+        }
+        finally { f.Vk.BatchPrefill = true; foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>RED ARMS of the packed prefill: a per-segment state / K-V / position index bug changes the logits (so the bit-identity test above can fail).</summary>
+    [SkippableTheory]
+    [InlineData("BatchStateRowShift")]
+    [InlineData("BatchKvRowShift")]
+    [InlineData("BatchPositionRowShift")]
+    public void BatchedPrefill_WithAPerSegmentIndexBug_Differ(string mutantName)
+    {
+        var mutant = Enum.Parse<NemoChonkVkMutant>(mutantName);
+        using var f = Open();
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        int[] pre = [24, 17, 20, 16];
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        f.Vk.Mutant = mutant;
+        try
+        {
+            long before = f.Vk.BatchedPrefillForwards;
+            var got = Interleaved(f, ids, pre, pairs);
+            Assert.True(f.Vk.BatchedPrefillForwards > before, "the packed prefill must have run");
+            int differing = Enumerable.Range(0, ids.Length).Count(s => FirstDifference(solo[s], got[s]) >= 0);
+            _output.WriteLine($"{mutant}: {differing}/{ids.Length} streams differ");
+            Assert.True(differing >= 2, $"{mutant} must change the packed prefill's logits (the test can fail)");
+        }
+        finally { f.Vk.Mutant = NemoChonkVkMutant.None; foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
 }

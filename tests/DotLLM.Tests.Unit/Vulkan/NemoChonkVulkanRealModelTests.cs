@@ -756,4 +756,63 @@ public sealed class NemoChonkVulkanRealModelTests
         }
         finally { foreach (var k in kv) k.Dispose(); foreach (var x in st) x.Dispose(); }
     }
+
+    /// <summary>
+    /// #2575: four chat-sized prompts prefilled in ONE packed forward against each prefilled alone, on the real model (the routed experts read the weights once for all of them), then decoded
+    /// batched: bitwise equality count, max |dlogit|, max KL and argmax flips over 4 x 7 rows. The solo run's greedy tokens feed both. Also proves the packed forward ran.
+    /// </summary>
+    [SkippableFact]
+    public void BatchedPrefill_LogitsMatchSoloPrefills_OnTheRealModel()
+    {
+        using var l = Load();
+        var tok = GgufBpeTokenizerFactory.Load(l.File.Metadata);
+        string[] texts = ["Explain how a transformer language model generates text, briefly, in two sentences.", "Write a short poem about the sea at night and the ships that cross it.",
+            "List three differences between TCP and UDP, and say when each one is the better choice.", "What is the capital of Australia, and why was it chosen over Sydney and Melbourne?"];
+        int[][] prompts = [.. texts.Select(t => tok.Encode(t))];
+        Assert.All(prompts, p => Assert.True(p.Length >= l.Model.PrefillBatchMinTokens, $"prompt of {p.Length} tokens is below the packed minimum {l.Model.PrefillBatchMinTokens}"));
+        int V = l.Model.Config.VocabSize, steps = 6;
+        var toks = new int[4][]; var solo = new float[4][][];
+        for (int s = 0; s < 4; s++)
+        {
+            l.Model.ResetSequenceState();
+            var rows = new List<float[]>(); var ids = new List<int>(prompts[s]);
+            using (var r = l.Model.Forward(prompts[s], Enumerable.Range(0, prompts[s].Length).ToArray(), -1, null, lastTokenLogitsOnly: true)) rows.Add(NemoChonkVulkanTests.Rows(r, 1, V));
+            for (int i = 0; i < steps; i++)
+            {
+                int next = NemoChonkVulkanTests.Argmax(rows[^1]); ids.Add(next);
+                using var r = l.Model.Forward([next], [ids.Count - 1], -1, null, lastTokenLogitsOnly: true);
+                rows.Add(NemoChonkVulkanTests.Rows(r, 1, V));
+            }
+            toks[s] = [.. ids]; solo[s] = [.. rows];
+        }
+        l.Model.ResetSequenceState();
+        var kv = Enumerable.Range(0, 4).Select(_ => l.Model.CreateKvCacheHandle(1024)).ToArray();
+        var st = Enumerable.Range(0, 4).Select(_ => l.Model.CreateSequenceState()!).ToArray();
+        try
+        {
+            var got = Enumerable.Range(0, 4).Select(_ => new List<float[]>()).ToArray();
+            long before = l.Model.BatchedPrefillForwards;
+            var pre = Enumerable.Range(0, 4).Select(s => new SequenceForwardRequest { TokenIds = toks[s].AsMemory(0, prompts[s].Length), Positions = Enumerable.Range(0, prompts[s].Length).ToArray(), KvCache = kv[s], SsmState = st[s] as DotLLM.Core.Models.ISsmState, LastTokenLogitsOnly = true }).ToList();
+            var pres = l.Model.ForwardBatch(pre, -1);
+            for (int s = 0; s < 4; s++) { got[s].Add(NemoChonkVulkanTests.Rows(pres[s], 1, V)); pres[s].Dispose(); }
+            Assert.Equal(before + 1, l.Model.BatchedPrefillForwards);
+            for (int i = 0; i < steps; i++)
+            {
+                var reqs = Enumerable.Range(0, 4).Select(s => new SequenceForwardRequest { TokenIds = toks[s].AsMemory(prompts[s].Length + i, 1), Positions = new[] { prompts[s].Length + i }, KvCache = kv[s], SsmState = st[s] as DotLLM.Core.Models.ISsmState, LastTokenLogitsOnly = true }).ToList();
+                var res = l.Model.ForwardBatch(reqs, -1);
+                for (int s = 0; s < 4; s++) { got[s].Add(NemoChonkVulkanTests.Rows(res[s], 1, V)); res[s].Dispose(); }
+            }
+            int diff = 0, rowsN = 0, flips = 0, prefillDiff = 0; double maxKl = 0; float maxAbs = 0;
+            for (int s = 0; s < 4; s++) for (int r = 0; r < solo[s].Length; r++)
+            {
+                rowsN++; if (!solo[s][r].AsSpan().SequenceEqual(got[s][r])) { diff++; if (r == 0) prefillDiff++; }
+                maxKl = Math.Max(maxKl, NemoChonkVulkanTests.Kl(solo[s][r], got[s][r]));
+                if (NemoChonkVulkanTests.Argmax(solo[s][r]) != NemoChonkVulkanTests.Argmax(got[s][r])) flips++;
+                for (int v = 0; v < V; v++) maxAbs = Math.Max(maxAbs, Math.Abs(solo[s][r][v] - got[s][r][v]));
+            }
+            _output.WriteLine($"packed prefill (prompts {string.Join("/", prompts.Select(p => p.Length))} tokens) vs solo, real model: {diff}/{rowsN} rows differ bitwise ({prefillDiff} prefill rows), max |dlogit| {maxAbs:E2}, max KL {maxKl:E2}, argmax flips {flips}");
+            Assert.Equal(0, diff);
+        }
+        finally { foreach (var k in kv) k.Dispose(); foreach (var x in st) x.Dispose(); }
+    }
 }

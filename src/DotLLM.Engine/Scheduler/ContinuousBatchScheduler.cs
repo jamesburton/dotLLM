@@ -591,7 +591,8 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         int chunkBudget = _prefillChunk;   // chunked prefill (#2575): at most one chunk of prompt per step, so running decodes are not held longer than that
         if (_prefillChunk > 0)
         {
-            // Continue the partially-prefilled sequences first (oldest first). Each forwards a full chunk (or its remainder), so the chunk boundaries
+            // Continue the partially-prefilled sequence first. At most one is ever mid-prefill: a new prompt longer than a chunk is admitted only into an empty step (its first
+            // chunk must fit the budget), so this loop runs once and the chunk always fits. Each forwards a full chunk (or its remainder), so the chunk boundaries
             // depend only on the prompt, never on what else is in flight: the numerics stay what a solo run gives.
             for (int i = 0; i < _active.Count; i++)
             {
@@ -599,7 +600,6 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 if (s.State != SequenceState.Prefilling || s.CancelRequested) continue;
                 int remaining = s.PromptLength - s.PrefillNext;
                 int len = Math.Min(_prefillChunk, remaining);
-                if (_prefillReady.Count > 0 && len > chunkBudget) break;
                 _prefillReady.Add(new PendingPrefill(s, s.PrefillNext, len, More: remaining > len, Carried: true));
                 chunkBudget -= len;
                 prefillTokensThisStep += len;

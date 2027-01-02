@@ -371,6 +371,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
     {
         var results = new ITensor?[requests.Count];
         var rows = new List<int>();
+        TryBatchPrefill(requests, deviceId, errors, results);
         if (BatchDecode && Trace is null && Mutant is NemoChonkVkMutant.None or NemoChonkVkMutant.BatchStateRowShift or NemoChonkVkMutant.BatchKvRowShift or NemoChonkVkMutant.BatchPositionRowShift
             && SplitIndexerTaken(1) && requests.Count >= 2)
         {
@@ -378,7 +379,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
             for (int i = 0; i < requests.Count; i++)
             {
                 var r = requests[i];
-                if (r.TokenIds.Length == 1 && r.Adapter is null && r.KvCache is NemoChonkVkKvCache kv && r.SsmState is NemoChonkVkSequenceState st
+                if (results[i] is null && errors[i] is null && r.TokenIds.Length == 1 && r.Adapter is null && r.KvCache is NemoChonkVkKvCache kv && r.SsmState is NemoChonkVkSequenceState st
                     && ReferenceEquals(kv.Owner, this) && ReferenceEquals(st.Owner, this) && !kv.Disposed && !st.Disposed && seen.Add(kv) && seen.Add(st)
                     && rows.Count < BatchRowLimit)
                     rows.Add(i);
@@ -388,7 +389,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
         if (rows.Count >= 2)
         {
             var sub = new SequenceForwardRequest[rows.Count];
-            for (int j = 0; j < rows.Count; j++) sub[j] = requests[rows[j]];
+            for (int j = 0; j < rows.Count; j++) sub[j] = requests[rows[j]];   // (a request the batched prefill above already answered is not a decode row: its result is set)
             var subErr = new Exception?[rows.Count];
             var got = ForwardDecodeRows(sub, deviceId, subErr);
             for (int j = 0; j < rows.Count; j++)
@@ -406,6 +407,149 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
             catch (Exception ex) when (ex is not OutOfMemoryException) { errors[i] = ex; }
         }
         return results;
+    }
+
+    // DOTLLM_NEMOCHONK_VK_BATCH_PREFILL: 0 prefills every prompt as its own forward (the #2571 behaviour); default on when batched decode is (every dense projection bit-identical between batched and single-row kernels).
+    private bool? _batchPrefill;
+
+    /// <summary>Several prompts prefilled in ONE forward (#2575): the state-free stages run once over all their tokens (the routed experts read the weights once instead of once per prompt), the per-sequence stages per segment. Default on with <see cref="BatchDecode"/>; <c>DOTLLM_NEMOCHONK_VK_BATCH_PREFILL=0</c> turns it off. Per-instance test seam.</summary>
+    internal bool BatchPrefill
+    {
+        get => _batchPrefill ??= Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_BATCH_PREFILL") != "0";
+        set => _batchPrefill = value;
+    }
+
+    /// <summary>Test hook (#2575): packed prefill forwards run since construction, and the prompt segments they carried.</summary>
+    internal long BatchedPrefillForwards { get; private set; }
+    internal long BatchedPrefillSegments { get; private set; }
+
+    /// <summary>
+    /// Shortest prompt segment that may share a prefill forward with others (#2575). A segment's solo prefill picks its kernels from its own length (the dense coopmat GEMM from
+    /// <see cref="DenseGemmMinTokens"/>, the grouped expert GEMM from <see cref="GroupedMinRows"/> routed rows, the small-row router / indexer / attention below 9 rows); the packed chunk
+    /// is longer than any segment, so a segment below these thresholds would take a different kernel than alone (another summation order). At or above them the packed chunk and the
+    /// solo chunk choose the same kernels, and rows of those kernels do not depend on the other rows.
+    /// </summary>
+    internal int PrefillBatchMinTokens
+    {
+        get
+        {
+            int min = Math.Max(IndexerCachedMaxRows, Math.Max(SplitRouterRows, MqaMultiWaveMaxRows)) + 1;
+            if (DenseGemmMinTokens > 0) min = Math.Max(min, DenseGemmMinTokens);
+            if (GroupedMinRows > 0) min = Math.Max(min, (GroupedMinRows + _K - 1) / _K);
+            return min;
+        }
+    }
+
+    /// <summary>
+    /// Answers the prompt-prefill requests of <paramref name="requests"/> that can share one forward (two or more, each at least <see cref="PrefillBatchMinTokens"/> tokens, together at most one
+    /// chunk, all dense or all sparse-attention) into <paramref name="results"/> / <paramref name="errors"/>; leaves every other slot untouched for the per-request path.
+    /// </summary>
+    private void TryBatchPrefill(IReadOnlyList<SequenceForwardRequest> requests, int deviceId, Exception?[] errors, ITensor?[] results)
+    {
+        if (!BatchPrefill || !BatchDecode || Trace is not null || requests.Count < 2) return;
+        if (Mutant is not (NemoChonkVkMutant.None or NemoChonkVkMutant.BatchStateRowShift or NemoChonkVkMutant.BatchKvRowShift or NemoChonkVkMutant.BatchPositionRowShift)) return;
+        int min = PrefillBatchMinTokens;
+        var pick = new List<int>();
+        var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        int total = 0; bool? sparse = null;
+        for (int i = 0; i < requests.Count && pick.Count < BatchRowLimit; i++)
+        {
+            var r = requests[i];
+            int len = r.TokenIds.Length;
+            if (len < min || len > _chunk || total + len > _chunk || r.Adapter is not null || !r.LastTokenLogitsOnly) continue;
+            if (r.KvCache is not NemoChonkVkKvCache kv || r.SsmState is not NemoChonkVkSequenceState st || !ReferenceEquals(kv.Owner, this) || !ReferenceEquals(st.Owner, this) || kv.Disposed || st.Disposed) continue;
+            if (r.Positions.Length != len || r.Positions.Span[0] != kv.Set.Length) continue;
+            bool sp = kv.Set.Length + len > _topK && Mutant != NemoChonkVkMutant.IndexerOff;
+            if (sparse is { } s0 && s0 != sp) continue;
+            if (!seen.Add(kv) || !seen.Add(st)) continue;
+            sparse = sp; total += len; pick.Add(i);
+        }
+        if (pick.Count < 2) return;
+        var sub = new SequenceForwardRequest[pick.Count];
+        for (int j = 0; j < pick.Count; j++) sub[j] = requests[pick[j]];
+        var subErr = new Exception?[pick.Count];
+        var got = ForwardPrefillSegments(sub, deviceId, subErr);
+        for (int j = 0; j < pick.Count; j++)
+        {
+            results[pick[j]] = got[j];
+            errors[pick[j]] = subErr[j];
+            if (got[j] is null && subErr[j] is null) errors[pick[j]] = new InvalidOperationException("nemochonk: a packed prefill segment produced no result.");
+        }
+    }
+
+    /// <summary>
+    /// One forward over several prompts (#2575): their tokens are packed into one chunk (sequence j owns rows [Off, Off + Len)); the projections, hyper-connection mixes, router, routed and shared
+    /// experts and norms run once over every row, the conv / scan / K-V store / indexer / attention per segment on that sequence's own state, and each segment's last row goes through the
+    /// single-row LM head. Same validation and failure isolation as <see cref="ForwardDecodeRows"/>: a segment that fails validation or KV growth is left out, the others run.
+    /// </summary>
+    private ITensor?[] ForwardPrefillSegments(SequenceForwardRequest[] reqs, int deviceId, Exception?[] errs)
+    {
+        lock (_fwdLock)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(VulkanNemoChonkTransformerModel));
+            int N = reqs.Length;
+            var results = new ITensor?[N];
+            var ids = new List<int>(_chunk);
+            var rows = new List<BatchRow>(N);
+            var map = new List<int>(N);
+            int off = 0;
+            for (int i = 0; i < N; i++)
+            {
+                try
+                {
+                    var kv = ((NemoChonkVkKvCache)reqs[i].KvCache).Set; var rec = ((NemoChonkVkSequenceState)reqs[i].SsmState!).Set;
+                    var toks = reqs[i].TokenIds.Span; var pos = reqs[i].Positions.Span; int len = toks.Length;
+                    for (int t = 0; t < len; t++)
+                    {
+                        if (pos[t] != kv.Length + t) throw new ArgumentException($"nemochonk keeps its own sequence state: segment {i} positions[{t}] = {pos[t]} but the state is at {kv.Length + t}.");
+                        if ((uint)toks[t] >= (uint)_vocab) throw new ArgumentOutOfRangeException(nameof(reqs), $"Token ID {toks[t]} at segment {i} position {t} is out of range [0, {_vocab}).");
+                    }
+                    if ((long)kv.Length + len > Config.MaxSequenceLength) throw new ArgumentOutOfRangeException(nameof(reqs), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
+                    GrowKv(kv, kv.Length + len);   // admitted and allocated before the forward is recorded: a refusal leaves the segment out, nothing else changed
+                    for (int t = 0; t < len; t++) ids.Add(toks[t]);
+                    rows.Add(new BatchRow(kv, rec, kv.Length, off, len)); map.Add(i);
+                    off += len;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { errs[i] = ex; }
+            }
+            if (rows.Count == 0) return results;
+            if (rows.Count == 1)
+            {
+                int i = map[0];
+                try { results[i] = ForwardLocked(reqs[i].TokenIds.Span, reqs[i].Positions.Span, deviceId, reqs[i].LastTokenLogitsOnly, null, reqs[i].KvCache, reqs[i].SsmState); }
+                catch (Exception ex) when (ex is not OutOfMemoryException) { errs[i] = ex; }
+                return results;
+            }
+            int B = rows.Count;
+            var rowArr = rows.ToArray();
+            for (int i = 0; i < B; i++) rowArr[i].Rec.Binding.Bind(null, "The nemochonk Vulkan sequence state");
+            BeginLora(null);
+            GroupedChunksLastForward = 0; DenseGemmCallsLastForward = 0; DenseGemmCallsByTypeLastForward.Clear(); DenseGemmOutAlignFallbacksLastForward = 0;
+            var outs = new UnmanagedTensor[B];
+            try
+            {
+                for (int j = 0; j < B; j++) outs[j] = UnmanagedTensor.Allocate(new TensorShape(1, _vocab), DType.Float32, deviceId);
+                _segDst = outs.Select(t => (nint)t.DataPointer).ToArray();
+                _rows = rowArr; _rowsPrefill = true;
+                RunChunk(ids.ToArray(), 0, 0, true, default);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                foreach (var t in outs) t?.Dispose();
+                foreach (int i in map) errs[i] = ex;   // the shared forward itself failed (a device error): every segment of it did
+                return results;
+            }
+            finally { _rows = null; _rowsPrefill = false; _segDst = null; _loraOn = false; }
+            for (int j = 0; j < B; j++) { rowArr[j].Kv.Length += rowArr[j].Len; rowArr[j].Rec.Consumed += rowArr[j].Len; }
+            BatchedPrefillForwards++; BatchedPrefillSegments += B;
+            for (int j = 0; j < B; j++)
+            {
+                var slice = new ReadOnlySpan<float>((void*)outs[j].DataPointer, _vocab);
+                if (NonFiniteLogitError(slice, rowArr[j].Pos) is { } bad) { errs[map[j]] = bad; outs[j].Dispose(); continue; }
+                results[map[j]] = outs[j];
+            }
+            return results;
+        }
     }
 
     /// <summary>
@@ -435,7 +579,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
                     if ((long)pos + 1 > Config.MaxSequenceLength) throw new ArgumentOutOfRangeException(nameof(reqs), $"Sequence would exceed the context length {Config.MaxSequenceLength}.");
                     if ((uint)tok >= (uint)_vocab) throw new ArgumentOutOfRangeException(nameof(reqs), $"Token ID {tok} at row {i} is out of range [0, {_vocab}).");
                     GrowKv(kv, pos + 1);   // admitted and allocated before the forward is recorded: a refusal leaves the row out, nothing else changed
-                    ids.Add(tok); rows.Add(new BatchRow(kv, rec, pos)); map.Add(i);
+                    ids.Add(tok); rows.Add(new BatchRow(kv, rec, pos, rows.Count, 1)); map.Add(i);
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException) { errs[i] = ex; }
             }
