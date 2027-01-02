@@ -491,4 +491,49 @@ public sealed unsafe class Neutrino2CudaKernelTests
         Verdict($"head rows={rows}", mutant, want, env.Down<float>(dy, rows * NV), TolF16);
         _ = TolF32;
     }
+    /// <summary>
+    /// The single-row (T = 1, topk 8) trellis kernels (#2542) against the general kernels: every output element equal BIT FOR BIT (not within a tolerance), for both K paths (2304 / 1152: 18 / 9 steps
+    /// per lane), expert rates 4..8, row counts that are not multiples of the 8-row tile, the LoRA-delta / DoRA-table / delta-ordering variants and the trellis mutants (a mutant must change both paths the
+    /// same way). The launch counter proves the single-row kernel actually ran: without it the comparison could be the general kernel against itself.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(2304, 1152, 37, 29, "None", false, 0)]
+    [InlineData(1152, 2304, 37, 29, "None", false, 0)]
+    [InlineData(2304, 1152, 16, 8, "None", false, 0)]
+    [InlineData(2304, 1152, 37, 29, "None", true, 0)]
+    [InlineData(2304, 1152, 37, 29, "None", true, 1)]
+    [InlineData(2304, 1152, 37, 29, "TrellisRotationPlusOne", false, 0)]
+    [InlineData(2304, 1152, 37, 29, "TrellisSignBitDropped", false, 0)]
+    [InlineData(2304, 1152, 37, 29, "TrellisAlphaNextRow", false, 0)]
+    public void TrellisSingleRow_IsBitIdenticalToTheGeneralKernels(int kGu, int kDn, int ff, int N, string mutant, bool adapters, int lmut)
+    {
+        using var env = Env.Open(mutant);
+        const int E = 11, topk = 8, P = topk;
+        const float beta = 6f, lb = 4f;
+        var gu = MakeBank(E, 2 * ff, kGu, [4, 5, 6, 7, 8]);
+        var dn = MakeBank(E, N, kDn, [8, 4, 6, 5, 7]);
+        var x = Gauss(kGu, 1.0);
+        var h = Gauss(P * kDn, 1.0);
+        var sel = new int[P]; for (int p = 0; p < P; p++) sel[p] = _rnd.Next(E);
+        var selw = Gauss(P, 0.5);
+        nint dSel = env.Up(sel), dX = env.UpH(x), dH = env.UpH(h), dSelw = env.UpH(selw);
+        nint gReg = env.Up(gu.Reg), gEt = env.Up(gu.Et), gLut = env.Up(gu.Lut), dReg = env.Up(dn.Reg), dEt = env.Up(dn.Et), dLut = env.Up(dn.Lut), tab = env.Up(Neutrino2TrellisHash.Map);
+        nint ld = adapters ? env.UpH(Gauss(P * 2 * ff, 0.3)) : 0, gt = adapters ? env.UpH(Gauss(P * 2 * ff, 0.2).Select(v => 1f + v).ToArray()) : 0;
+        nint ldn = adapters ? env.UpH(Gauss(P * N, 0.3)) : 0, gtn = adapters ? env.UpH(Gauss(P * N, 0.2).Select(v => 1f + v).ToArray()) : 0;
+        nint hg = env.Alloc((long)P * ff * 2), hs = env.Alloc((long)P * ff * 2), yg = env.Alloc((long)N * 2), ys = env.Alloc((long)N * 2);
+        env.K.SingleRowTrellis = false;
+        env.K.MoeGateUp(gReg, gEt, gLut, tab, dX, dSel, ld, gt, hg, ff, kGu, topk, beta, lb, gu.CbNorm, lmut, P, env.S);
+        env.K.MoeDown(dReg, dEt, dLut, tab, dH, dSel, dSelw, ldn, gtn, yg, N, kDn, topk, dn.CbNorm, lmut, 1, env.S);
+        long before = env.K.SingleRowLaunches;
+        env.K.SingleRowTrellis = true;
+        env.K.MoeGateUp(gReg, gEt, gLut, tab, dX, dSel, ld, gt, hs, ff, kGu, topk, beta, lb, gu.CbNorm, lmut, P, env.S);
+        env.K.MoeDown(dReg, dEt, dLut, tab, dH, dSel, dSelw, ldn, gtn, ys, N, kDn, topk, dn.CbNorm, lmut, 1, env.S);
+        Skip.If(env.K.SingleRowLaunches == before && !Has(env), "the device cannot give a block the single-row kernels' shared memory");
+        Assert.Equal(before + 2, env.K.SingleRowLaunches);
+        Assert.Equal(env.Down<ushort>(hg, P * ff), env.Down<ushort>(hs, P * ff));
+        Assert.Equal(env.Down<ushort>(yg, N), env.Down<ushort>(ys, N));
+        _out.WriteLine($"single-row trellis K {kGu}/{kDn} ff {ff} N {N} [{mutant}] adapters {adapters} lmut {lmut}: bit-identical");
+    }
+
+    private static bool Has(Env env) => env.K.SingleRowAvailable;
 }

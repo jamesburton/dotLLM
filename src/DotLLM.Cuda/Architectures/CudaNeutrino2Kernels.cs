@@ -83,6 +83,9 @@ internal sealed unsafe class CudaNeutrino2Kernels : IDisposable
     /// <summary>The environment default of <see cref="SingleRowTrellis"/>: <c>DOTLLM_N2_CUDA_TRELLIS_R1</c> (only <c>0</c> turns it off).</summary>
     internal static bool SingleRowDefault => Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_TRELLIS_R1") is not "0";
 
+    /// <summary>False when the PTX or the device cannot run the single-row kernels (the launchers then use the general kernels).</summary>
+    public bool SingleRowAvailable => _guR1 != 0;
+
     /// <summary>Number of single-row trellis launches issued (test observation).</summary>
     public long SingleRowLaunches { get; private set; }
 
