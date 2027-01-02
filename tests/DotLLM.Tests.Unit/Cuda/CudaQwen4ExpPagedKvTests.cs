@@ -341,4 +341,74 @@ public sealed unsafe class CudaQwen4ExpPagedKvTests(ITestOutputHelper output) : 
         Assert.NotNull(refused);   // the honest charge admits the 3 pages of 40 positions (see the refusal test); the mutant's F16 charge does not
         Assert.True(admit.Q4ePageChargedBytes != admit.Q4ePagesAllocated * honest || admit.KvPagesLive < 3);
     }
+
+    // ───────────────────────── page-table cost (bench) ─────────────────────────
+
+    private static float TimeUs(CudaStream stream, Action launch, int iters)
+    {
+        CudaDriverApi.cuEventCreate(out nint a, 0).ThrowOnError(); CudaDriverApi.cuEventCreate(out nint b, 0).ThrowOnError();
+        for (int i = 0; i < 20; i++) launch();
+        stream.Synchronize();
+        CudaDriverApi.cuEventRecord(a, stream.Handle).ThrowOnError();
+        for (int i = 0; i < iters; i++) launch();
+        CudaDriverApi.cuEventRecord(b, stream.Handle).ThrowOnError();
+        CudaDriverApi.cuEventSynchronize(b).ThrowOnError();
+        CudaDriverApi.cuEventElapsedTime(out float ms, a, b).ThrowOnError();
+        CudaDriverApi.cuEventDestroy_v2(a); CudaDriverApi.cuEventDestroy_v2(b);
+        return ms * 1000f / iters;
+    }
+
+    /// <summary>
+    /// Kernel time of the grouped gather at the real QSA geometry (16 heads over 2 KV heads, head_dim 256, 32 blocks of 64 = 2,111 keys) at depth 4K and 32K, one decode row: K/V as one
+    /// page (the contiguous layout) against 1,024-position pages, ABBA in one process. Opt-in: <c>DOTLLM_Q4E_PAGE_BENCH=1</c>.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("f16", 4096)]
+    [InlineData("f16", 32768)]
+    [InlineData("tq8", 4096)]
+    [InlineData("tq8", 32768)]
+    [InlineData("tq4", 4096)]
+    [InlineData("tq4", 32768)]
+    public void Bench_page_table_cost(string format, int depth)
+    {
+        Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_Q4E_PAGE_BENCH") == "1", "set DOTLLM_Q4E_PAGE_BENCH=1 to time the kernels");
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var ctx = CudaContext.Create(0); var stream = CudaStream.Create(); var k = new CudaKernels(ptx);
+        _d.Add(ctx); _d.Add(stream); _d.Add(k);
+        const int D = 256, NH = 16, NKv = 2, Bs = 64, Budget = 32, PS = 1024;
+        int bits = format == "tq8" ? 8 : 4;
+        bool tq = format != "f16";
+        Skip.IfNot(tq ? k.HasQwen4ExpGqaTq(bits, D) : k.HasQwen4ExpQsaGqa, "kernels not loaded");
+        int len = (depth + 16 + PS - 1) / PS * PS, kvElems = NKv * D;
+        var rng = new Random(7);
+        int cuv = tq ? new TurboQuantLayout(D, NKv, bits, TqNormFormat.F16).CodeUintsPerVec : 0;
+        long rowBytes = tq ? (long)NKv * cuv * 4 : kvElems * 2L, normRow = NKv * 2L;
+        byte[] Rand(long n) { var b = new byte[n]; rng.NextBytes(b); if (!tq) for (long i = 1; i < n; i += 2) b[i] &= 0x3B; return b; }   // F16 rows: exponent bits kept small (finite, |x| < 2)
+        byte[] kb = Rand(len * rowBytes), vb = Rand(len * rowBytes);
+        var norm = new ushort[len * NKv]; for (int i = 0; i < norm.Length; i++) norm[i] = BitConverter.HalfToUInt16Bits((Half)(0.5f + (float)rng.NextDouble()));
+        var cen = new float[1 << bits]; for (int i = 0; i < cen.Length; i++) cen[i] = (float)(rng.NextDouble() - 0.5) * 0.2f;
+        var q = new float[NH * D]; for (int i = 0; i < q.Length; i++) q[i] = (float)(rng.NextDouble() - 0.5);
+        int[] positions = [depth];
+        var sel = Enumerable.Range(0, (depth + 1) / Bs).OrderBy(_ => rng.Next()).Take(Budget).ToArray();
+        nint dq = Upload(q), dc = Upload(cen), ds = Upload(sel), dp = Upload(positions), dout = Alloc(NH * D * 4);
+        int maxKeys = CudaQwen3MoeHybridTransformerModel.Q4QsaKeyCount(depth, Bs, Budget);
+        nint part = Alloc(CudaKernels.Qwen4ExpGqaPartialBytes(1, NH, CudaKernels.Qwen4ExpGqaSplits(1, NKv, maxKeys)));
+        Action Arm(int pageTokens)
+        {
+            nint tk = Table(kb, rowBytes, len, pageTokens), tv = Table(vb, rowBytes, len, pageTokens);
+            nint tkn = tq ? Table(Bytes(norm), normRow, len, pageTokens) : 0, tvn = tkn;
+            int shift = pageTokens == 0 ? Q4ePageTables.SingleShift : 10;
+            return tq
+                ? () => k.LaunchQ4eQsaAttentionGqaTq(dq, tk, tv, tkn, tvn, dc, ds, dp, dout, 0, 1, NH, NKv, D, Bs, Budget, 0.0625f, bits, cuv, 0, shift, stream.Handle)
+                : () => k.LaunchQ4eQsaAttentionGqa(dq, tk, tv, ds, dp, dout, part, 0, 1, NH, NKv, D, Bs, Budget, 0.0625f, maxKeys, shift, stream.Handle);
+        }
+        var one = Arm(0); var paged = Arm(PS);
+        var one1 = new List<float>(); var pag = new List<float>();
+        for (int round = 0; round < 3; round++)
+        {
+            one1.Add(TimeUs(stream, one, 300)); pag.Add(TimeUs(stream, paged, 300));
+            pag.Add(TimeUs(stream, paged, 300)); one1.Add(TimeUs(stream, one, 300));
+        }
+        output.WriteLine($"{format} depth {depth}: one page {one1.Average():F2} us ({one1.Min():F2}..{one1.Max():F2}), 1,024-position pages {pag.Average():F2} us ({pag.Min():F2}..{pag.Max():F2}), ratio {pag.Average() / one1.Average():F3}");
+    }
 }
