@@ -9,7 +9,7 @@ layout(set = 0, binding = 2, std430) readonly  buffer BufV { ACT_T xv[]; };     
 layout(set = 0, binding = 3, std430) readonly  buffer BufW { float cw[]; };     // [C][kc]
 layout(set = 0, binding = 4, std430)           buffer BufS { float cs[]; };     // [kc - 1][C] F32
 layout(set = 0, binding = 5, std430) writeonly buffer BufY { ACT_T y[]; };      // [T][C]
-layout(push_constant) uniform PushConstants { uint T; uint C; uint qW; uint kW; uint vW; uint kc; } pc;
+layout(push_constant) uniform PushConstants { uint T; uint C; uint qW; uint kW; uint vW; uint kc; uint rowOff; } pc;   // rowOff: first activation row (batched decode, #2571: row r of the chunk is sequence r's one token, its state bound per dispatch)
 float src(uint t, uint ch) {
     if (ch < pc.qW) return actToF(xq[t * pc.qW + ch]);
     if (ch < pc.qW + pc.kW) return actToF(xk[t * pc.kW + ch - pc.qW]);
@@ -21,7 +21,7 @@ void main() {
     uint keep = pc.kc - 1u;
     float win[8];
     for (uint i = 0u; i < keep; ++i) win[i] = cs[i * pc.C + ch];
-    for (uint t = 0u; t < pc.T; ++t) {
+    for (uint t = pc.rowOff; t < pc.rowOff + pc.T; ++t) {
         win[keep] = src(t, ch);
         float acc = 0.0;
         for (uint i = 0u; i < pc.kc; ++i) acc = fma(win[i], cw[ch * pc.kc + i], acc);

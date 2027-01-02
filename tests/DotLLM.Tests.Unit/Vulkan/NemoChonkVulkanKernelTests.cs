@@ -118,7 +118,7 @@ public sealed class NemoChonkVulkanKernelTests
         {
             var bq = rig.Buf([1f, 0f]); var bw = rig.Buf([1f]); var bk = rig.Words(keys);
             var bsel = rig.Buf([], topK); var bcnt = rig.Buf([], 1);
-            rig.Run("nemochonk_indexer_select_f32", 5, 7, [], [1, visible - 1, heads, dim, topK, BitConverter.SingleToUInt32Bits(1f), mut], 1, bq, bw, bk, bsel, bcnt);
+            rig.Run("nemochonk_indexer_select_f32", 5, 8, [], [1, visible - 1, heads, dim, topK, BitConverter.SingleToUInt32Bits(1f), mut, 0], 1, bq, bw, bk, bsel, bcnt);
             uint cnt = BitConverter.SingleToUInt32Bits(rig.Read(bcnt, 1)[0]);
             Assert.Equal((uint)topK, cnt);
             return rig.Read(bsel, topK).Select(BitConverter.SingleToUInt32Bits).ToArray();

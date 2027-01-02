@@ -69,7 +69,6 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
 
     /// <summary>Test-only fault injection: the g upload throws after this many buffers (proves a failed restage never leaves DoRA running without its g).</summary>
     internal int? GUploadFaultAfter { get; set; }
-    private readonly RecurrentAdapterBinding _binding = new();
     private DoraScaleCache? _dora;
     private int[]? _sameKindNext;
 
@@ -163,7 +162,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
 
     /// <inheritdoc/>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter)
-        => ForwardCore(tokenIds, positions, deviceId, lastOnly: false, adapter);
+        => ForwardCore(tokenIds, positions, deviceId, lastOnly: false, adapter, kvCache);
 
     /// <summary>Adapter + MTP overload: an MTP state is refused (no nextn block loaded on Vulkan, epic #2464 phase 3) rather than dropped by the interface default.</summary>
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState)
@@ -173,7 +172,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ILoraAdapter? adapter, IMtpState? mtpState, bool lastTokenLogitsOnly)
     {
         if (mtpState is not null) throw new NotSupportedException("nemochonk does not load its MTP (nextn) block on Vulkan yet (epic #2464 phase 3).");
-        return ForwardCore(tokenIds, positions, deviceId, lastTokenLogitsOnly, adapter);
+        return ForwardCore(tokenIds, positions, deviceId, lastTokenLogitsOnly, adapter, kvCache);
     }
 
     // ───────────────────────────── staging ─────────────────────────────

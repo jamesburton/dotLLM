@@ -19,7 +19,7 @@ layout(set = 0, binding = 3, std430) readonly  buffer BufA  { float aw[]; };    
 layout(set = 0, binding = 4, std430) readonly  buffer BufDt { float dt[]; };     // [H]
 layout(set = 0, binding = 5, std430)           buffer BufS  { float state[]; };  // [H][V][D] F32
 layout(set = 0, binding = 6, std430) writeonly buffer BufO  { ACT_T o[]; };      // [T][H * V]
-layout(push_constant) uniform PushConstants { uint T; uint H; uint r; uint C; uint mut; uint clampOn; float decayMin; } pc;
+layout(push_constant) uniform PushConstants { uint T; uint H; uint r; uint C; uint mut; uint clampOn; float decayMin; uint rowOff; } pc;   // rowOff: first activation row (batched decode, #2571)
 
 shared float sq[D];
 shared float sk[3][D];
@@ -40,7 +40,7 @@ void main() {
     [[unroll]] for (uint j = 0u; j < DQ; ++j) S[j] = live ? state[sBase + j] : 0.0;
     float scale = 1.0 / sqrt(float(pc.mut == 4u ? V : D));
 
-    for (uint t = 0u; t < pc.T; ++t) {
+    for (uint t = pc.rowOff; t < pc.rowOff + pc.T; ++t) {
         uint rb = t * pc.C;
         if (tid < D) {
             sq[tid] = actToF(conv[rb + h * D + tid]);

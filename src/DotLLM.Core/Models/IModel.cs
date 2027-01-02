@@ -630,6 +630,18 @@ public interface IModel : IDisposable
     }
 
     /// <summary>
+    /// <see cref="ForwardBatch"/> with per-request failure isolation (#2571): a request that fails (its cache refuses to grow, its logits overflow, a bad position) has a
+    /// <see langword="null"/> result and its exception in <paramref name="errors"/>[i], while the other requests complete normally. <paramref name="errors"/> needs one slot per
+    /// request and is cleared first. The default runs <see cref="ForwardBatch"/>, where one failure fails the whole call (every slot stays null and the exception propagates).
+    /// </summary>
+    IReadOnlyList<ITensor?> ForwardBatchIsolated(IReadOnlyList<SequenceForwardRequest> requests, int deviceId, Exception?[] errors)
+    {
+        ArgumentNullException.ThrowIfNull(errors);
+        Array.Clear(errors, 0, Math.Min(errors.Length, requests.Count));
+        return ForwardBatch(requests, deviceId);
+    }
+
+    /// <summary>
     /// True when this model's checkpoint carries a Multi-Token Prediction (MTP / "NextN") head
     /// (<see cref="ModelConfig.NextnPredictLayers"/> &gt; 0 <em>and</em> the loader found the
     /// <c>nextn.*</c> tensors) — see issue #253. Default <see langword="false"/>: every model

@@ -784,7 +784,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         bool mixed = false;
         for (int i = 1; i < batch.Count && !mixed; i++)
             mixed = !ReferenceEquals(batch[i].Adapter, first);
-        if (!mixed) return _model.ForwardBatch(batch, deviceId: -1)!;
+        if (!mixed) return errors is null ? _model.ForwardBatch(batch, deviceId: -1)! : _model.ForwardBatchIsolated(batch, deviceId: -1, errors);
 
         var indexed = new (int Index, SequenceForwardRequest Req)[batch.Count];
         for (int i = 0; i < batch.Count; i++) indexed[i] = (i, batch[i]);
@@ -796,15 +796,20 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             {
                 var sub = new List<SequenceForwardRequest>(g.Requests.Count);
                 foreach (var x in g.Requests) sub.Add(x.Req);
-                IReadOnlyList<ITensor> res;
-                try { res = _model.ForwardBatch(sub, deviceId: -1); }
+                IReadOnlyList<ITensor?> res;
+                var subErrors = errors is null ? null : new Exception?[sub.Count];
+                try { res = subErrors is null ? _model.ForwardBatch(sub, deviceId: -1)! : _model.ForwardBatchIsolated(sub, deviceId: -1, subErrors); }
                 catch (Exception ex) when (errors is not null)
                 {
                     // Failure isolation: this adapter's group fails, the others (base included) keep their results.
                     foreach (var x in g.Requests) errors[x.Index] = ex;
                     continue;
                 }
-                for (int j = 0; j < g.Requests.Count; j++) results[g.Requests[j].Index] = res[j];
+                for (int j = 0; j < g.Requests.Count; j++)
+                {
+                    results[g.Requests[j].Index] = res[j];
+                    if (subErrors is not null && subErrors[j] is { } rowError) errors![g.Requests[j].Index] = rowError;
+                }
             }
         }
         catch

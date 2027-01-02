@@ -348,7 +348,7 @@ public sealed class NemoChonkVulkanDecodeKernelTests
         int keyWords = c.RoundedBuffer ? (kw.Length + 3) / 4 * 4 : kw.Length;   // RoundedBuffer: the 16-byte-rounded allocation the host makes; else exactly rows * dim * 2 bytes
         var bq = rig.Words(qw); var bw = rig.Words(ww); var bk = rig.Words(kw, keyWords);
         var bsel = rig.Words([], c.TopK); var bcnt = rig.Words([], 1);
-        rig.Run("nemochonk_indexer_select_" + Sfx(c.Arm), 5, 7, [], [1, (uint)(c.Visible - 1), (uint)c.Heads, (uint)c.Dim, (uint)c.TopK, BitConverter.SingleToUInt32Bits(scale), mut], 1, 1, bq, bw, bk, bsel, bcnt);
+        rig.Run("nemochonk_indexer_select_" + Sfx(c.Arm), 5, 8, [], [1, (uint)(c.Visible - 1), (uint)c.Heads, (uint)c.Dim, (uint)c.TopK, BitConverter.SingleToUInt32Bits(scale), mut, 0], 1, 1, bq, bw, bk, bsel, bcnt);
         uint count = rig.ReadWords(bcnt, 1)[0];
         var got = rig.ReadWords(bsel, c.TopK).Select(v => (int)v).ToArray();
         return (got, count, expect, straddles);
@@ -498,7 +498,7 @@ public sealed class NemoChonkVulkanDecodeKernelTests
     {
         var bq = rig.Words(qw); var bw = rig.Words(ww); var bk = rig.Words(kw, (kw.Length + 3) / 4 * 4);
         var bsel = rig.Words([], c.TopK); var bcnt = rig.Words([], 1);
-        rig.Run($"{stem}_{Sfx(c.Arm)}", 5, 7, [], [1, (uint)(c.Visible - 1), (uint)c.Heads, (uint)c.Dim, (uint)c.TopK, BitConverter.SingleToUInt32Bits(scale), mut], 1, 1, bq, bw, bk, bsel, bcnt);
+        rig.Run($"{stem}_{Sfx(c.Arm)}", 5, 8, [], [1, (uint)(c.Visible - 1), (uint)c.Heads, (uint)c.Dim, (uint)c.TopK, BitConverter.SingleToUInt32Bits(scale), mut, 0], 1, 1, bq, bw, bk, bsel, bcnt);
         uint count = rig.ReadWords(bcnt, 1)[0];
         return (rig.ReadWords(bsel, c.TopK).Select(v => (int)v).ToArray(), count);
     }
@@ -636,8 +636,8 @@ public sealed class NemoChonkVulkanDecodeKernelTests
                 var bsel = rig.Words([], c.TopK); var bcnt = rig.Words([], 1);
                 foreach (string stem in new[] { "nemochonk_indexer_select_leg", "nemochonk_indexer_select", "nemochonk_indexer_select_leg", "nemochonk_indexer_select" })
                 {
-                    using var k = new OlalaKernel(rig.Device, NemoChonkVulkanTests.SpvDir(), stem + "_f16", 5, 7, []);
-                    uint[] push = [1, (uint)(c.Visible - 1), (uint)c.Heads, (uint)c.Dim, (uint)c.TopK, BitConverter.SingleToUInt32Bits(scale), 0];
+                    using var k = new OlalaKernel(rig.Device, NemoChonkVulkanTests.SpvDir(), stem + "_f16", 5, 8, []);
+                    uint[] push = [1, (uint)(c.Visible - 1), (uint)c.Heads, (uint)c.Dim, (uint)c.TopK, BitConverter.SingleToUInt32Bits(scale), 0, 0];
                     double best = double.MaxValue;
                     for (int rep = 0; rep < 4; rep++)
                     {
@@ -665,10 +665,10 @@ public sealed class NemoChonkVulkanDecodeKernelTests
         int stride = (c.Visible + 1) / 2 + 3;                    // a stride that is not the row's own word count: rows must not overlap
         var bik = rig.Words([], rows * stride);
         uint basePos = (uint)(c.Visible - rows);
-        uint[] Push(uint mut) => [(uint)rows, basePos, (uint)c.Heads, (uint)c.Dim, (uint)c.TopK, BitConverter.SingleToUInt32Bits(scale), mut, (uint)stride];
+        uint[] Push(uint mut) => [(uint)rows, basePos, (uint)c.Heads, (uint)c.Dim, (uint)c.TopK, BitConverter.SingleToUInt32Bits(scale), mut, (uint)stride, 0];
         uint blocks = (uint)(((c.Visible + 1) / 2 + 127) / 128);
-        rig.Run($"nemochonk_indexer_keys_{Sfx(c.Arm)}", 4, 8, [], Push(keysMut), blocks, (uint)rows, bq, bw, bk, bik);
-        rig.Run($"nemochonk_indexer_pick_{Sfx(c.Arm)}", 6, 8, [], Push(pickMut), (uint)rows, 1, bq, bw, bk, bik, bsel, bcnt);
+        rig.Run($"nemochonk_indexer_keys_{Sfx(c.Arm)}", 4, 9, [], Push(keysMut), blocks, (uint)rows, bq, bw, bk, bik);
+        rig.Run($"nemochonk_indexer_pick_{Sfx(c.Arm)}", 6, 9, [], Push(pickMut), (uint)rows, 1, bq, bw, bk, bik, bsel, bcnt);
         return (rig.ReadWords(bsel, rows * c.TopK).Select(v => (int)v).ToArray(), rig.ReadWords(bcnt, rows));
     }
 
@@ -680,7 +680,7 @@ public sealed class NemoChonkVulkanDecodeKernelTests
     {
         var bq = rig.Words(Repeat(qw, rows)); var bw = rig.Words(Repeat(ww, rows)); var bk = rig.Words(kw, (kw.Length + 3) / 4 * 4);
         var bsel = rig.Words([], rows * c.TopK); var bcnt = rig.Words([], rows);
-        rig.Run($"nemochonk_indexer_select_leg_{Sfx(c.Arm)}", 5, 7, [], [(uint)rows, (uint)(c.Visible - rows), (uint)c.Heads, (uint)c.Dim, (uint)c.TopK, BitConverter.SingleToUInt32Bits(scale), 0], (uint)rows, 1, bq, bw, bk, bsel, bcnt);
+        rig.Run($"nemochonk_indexer_select_leg_{Sfx(c.Arm)}", 5, 8, [], [(uint)rows, (uint)(c.Visible - rows), (uint)c.Heads, (uint)c.Dim, (uint)c.TopK, BitConverter.SingleToUInt32Bits(scale), 0, 0], (uint)rows, 1, bq, bw, bk, bsel, bcnt);
         return (rig.ReadWords(bsel, rows * c.TopK).Select(v => (int)v).ToArray(), rig.ReadWords(bcnt, rows));
     }
 
@@ -800,10 +800,10 @@ public sealed class NemoChonkVulkanDecodeKernelTests
                 var bsel = rig.Words([], c.TopK); var bcnt = rig.Words([], 1);
                 int stride = (visible + 1) / 2;
                 var bik = rig.Words([], stride);
-                using var one = new OlalaKernel(rig.Device, NemoChonkVulkanTests.SpvDir(), "nemochonk_indexer_select_f16", 5, 7, []);
-                using var keys = new OlalaKernel(rig.Device, NemoChonkVulkanTests.SpvDir(), "nemochonk_indexer_keys_f16", 4, 8, []);
-                using var pick = new OlalaKernel(rig.Device, NemoChonkVulkanTests.SpvDir(), "nemochonk_indexer_pick_f16", 6, 8, []);
-                uint[] push = [1, (uint)(c.Visible - 1), (uint)c.Heads, (uint)c.Dim, (uint)c.TopK, BitConverter.SingleToUInt32Bits(scale), 0, (uint)stride];
+                using var one = new OlalaKernel(rig.Device, NemoChonkVulkanTests.SpvDir(), "nemochonk_indexer_select_f16", 5, 8, []);
+                using var keys = new OlalaKernel(rig.Device, NemoChonkVulkanTests.SpvDir(), "nemochonk_indexer_keys_f16", 4, 9, []);
+                using var pick = new OlalaKernel(rig.Device, NemoChonkVulkanTests.SpvDir(), "nemochonk_indexer_pick_f16", 6, 9, []);
+                uint[] push = [1, (uint)(c.Visible - 1), (uint)c.Heads, (uint)c.Dim, (uint)c.TopK, BitConverter.SingleToUInt32Bits(scale), 0, (uint)stride, 0];
                 uint blocks = (uint)((stride + 127) / 128);
                 foreach (string arm in new[] { "one-workgroup", "split", "keys only", "one-workgroup", "split", "keys only" })
                 {
@@ -815,7 +815,7 @@ public sealed class NemoChonkVulkanDecodeKernelTests
                         KernelSupport.HostToComputeBarrier(sc.CommandBuffer);
                         for (int i = 0; i < 64; i++)
                         {
-                            if (arm == "one-workgroup") one.Record(sc.CommandBuffer, [bq, bw, bk, bsel, bcnt], push.AsSpan(0, 7), 1, 1, 1);
+                            if (arm == "one-workgroup") one.Record(sc.CommandBuffer, [bq, bw, bk, bsel, bcnt], push.AsSpan(0, 6).ToArray().Concat(new uint[] { 0, 0 }).ToArray(), 1, 1, 1);
                             else
                             {
                                 keys.Record(sc.CommandBuffer, [bq, bw, bk, bik], push, blocks, 1, 1);
@@ -842,8 +842,8 @@ public sealed class NemoChonkVulkanDecodeKernelTests
         var bsel = rig.Words((list ?? []).Select(x => (uint)x).ToArray(), topK); var bcnt = rig.Words([(uint)(list?.Length ?? 0)]);
         int outWords = arm == Arm.F32 ? nh * hd : (nh * hd + 1) / 2;
         var bo = rig.Words(Enumerable.Repeat(0xDEADBEEFu, outWords).ToArray());
-        uint[] push = [1, (uint)(cap - 1), (uint)nh, (uint)hd, BitConverter.SingleToUInt32Bits(0.0625f), (uint)topK, list is null ? 0u : 1u];
-        rig.Run((fourWave ? "nemochonk_mqa_mw_" : "nemochonk_mqa_") + Sfx(arm), 6, 7, fourWave ? [mut] : [], push, (uint)nh, 1, bq, bk, bv, bsel, bcnt, bo);
+        uint[] push = [1, (uint)(cap - 1), (uint)nh, (uint)hd, BitConverter.SingleToUInt32Bits(0.0625f), (uint)topK, list is null ? 0u : 1u, 0];
+        rig.Run((fourWave ? "nemochonk_mqa_mw_" : "nemochonk_mqa_") + Sfx(arm), 6, 8, fourWave ? [mut] : [], push, (uint)nh, 1, bq, bk, bv, bsel, bcnt, bo);
         return rig.ReadWords(bo, outWords);
     }
 
@@ -936,11 +936,11 @@ public sealed class NemoChonkVulkanDecodeKernelTests
         var bq = rig.Words(qw);
         var bks = Enumerable.Range(0, Layers).Select(_ => rig.Words(kw)).ToArray(); var bvs = Enumerable.Range(0, Layers).Select(_ => rig.Words(kw)).ToArray();
         var bsel = rig.Words(list); var bcnt = rig.Words([(uint)TopK]); var bo = rig.Words([], Nh * Hd / 2);
-        uint[] push = [1, Cap - 1, Nh, Hd, BitConverter.SingleToUInt32Bits(0.0625f), TopK, 1];
+        uint[] push = [1, Cap - 1, Nh, Hd, BitConverter.SingleToUInt32Bits(0.0625f), TopK, 1, 0];
         foreach (bool four in new[] { false, true, false, true, false, true })
         {
-            using var k = four ? new OlalaKernel(rig.Device, NemoChonkVulkanTests.SpvDir(), "nemochonk_mqa_mw_f16", 6, 7, [0u])
-                               : new OlalaKernel(rig.Device, NemoChonkVulkanTests.SpvDir(), "nemochonk_mqa_f16", 6, 7, []);
+            using var k = four ? new OlalaKernel(rig.Device, NemoChonkVulkanTests.SpvDir(), "nemochonk_mqa_mw_f16", 6, 8, [0u])
+                               : new OlalaKernel(rig.Device, NemoChonkVulkanTests.SpvDir(), "nemochonk_mqa_f16", 6, 8, []);
             double best = double.MaxValue;
             for (int rep = 0; rep < 4; rep++)
             {
@@ -990,7 +990,7 @@ public sealed class NemoChonkVulkanDecodeKernelTests
                     var bq = rig.Words(qw); var bk = rig.Words(kw, (kw.Length + 3) / 4 * 4); var bv = rig.Words(vw);
                     var bsel = rig.Words(list.Select(x => (uint)x).Concat(new uint[TopK - list.Length]).ToArray()); var bcnt = rig.Words([(uint)(sparse ? list.Length : 0)]);
                     var bo = rig.Words([], arm == Arm.F32 ? Nh * hd : (Nh * hd + 1) / 2);
-                    rig.Run("nemochonk_mqa_" + Sfx(arm), 6, 7, [], [1, Cap - 1, Nh, (uint)hd, BitConverter.SingleToUInt32Bits(scale), TopK, sparse ? 1u : 0u], Nh, 1, bq, bk, bv, bsel, bcnt, bo);
+                    rig.Run("nemochonk_mqa_" + Sfx(arm), 6, 8, [], [1, Cap - 1, Nh, (uint)hd, BitConverter.SingleToUInt32Bits(scale), TopK, sparse ? 1u : 0u, 0], Nh, 1, bq, bk, bv, bsel, bcnt, bo);
                     var got = UnpackAct(rig.ReadWords(bo, arm == Arm.F32 ? Nh * hd : (Nh * hd + 1) / 2), Nh * hd, arm);
                     double err = got.Select((g, i) => Math.Abs(g - want[i])).Max();
                     double gate = arm switch { Arm.F32 => 2e-5, Arm.F16 => 2e-3, _ => 1.2e-2 };   // one rounding of the stored output (|o| < 1): 2^-11 / 2^-8 relative
@@ -1042,7 +1042,7 @@ public sealed class NemoChonkVulkanDecodeKernelTests
             var bq = rig.Floats(q); var bk = rig.Words(kw); var bv = rig.Words(vw);
             var bsel = rig.Words(list.Select(x => (uint)x).Concat(new uint[TopK - list.Length]).ToArray()); var bcnt = rig.Words([(uint)(sparse ? list.Length : 0)]);
             var bo = rig.Floats([], Nh * Hd);
-            rig.Run("nemochonk_mqa_f32", 6, 7, [], [1, (uint)basePos, Nh, Hd, BitConverter.SingleToUInt32Bits(scale), TopK, sparse ? 1u : 0u], Nh, 1, bq, bk, bv, bsel, bcnt, bo);
+            rig.Run("nemochonk_mqa_f32", 6, 8, [], [1, (uint)basePos, Nh, Hd, BitConverter.SingleToUInt32Bits(scale), TopK, sparse ? 1u : 0u, 0], Nh, 1, bq, bk, bv, bsel, bcnt, bo);
             var got = rig.Read(bo, Nh * Hd).Select(v => (double)v).ToArray();
             var want = Reference(keys);
             return got.Zip(want, (g, w) => Math.Abs(g - w)).Max();
@@ -1084,7 +1084,7 @@ public sealed class NemoChonkVulkanDecodeKernelTests
         using var rig = new Rig();
         var bq = rig.Floats(q); var bw = rig.Floats(w); var bk = rig.Words(kw);
         var bsel = rig.Floats([], TopK); var bcnt = rig.Floats([], 1);
-        rig.Run("nemochonk_indexer_select_f32", 5, 7, [], [1, Visible - 1, Heads, Dim, TopK, BitConverter.SingleToUInt32Bits(scale), 0], 1, 1, bq, bw, bk, bsel, bcnt);
+        rig.Run("nemochonk_indexer_select_f32", 5, 8, [], [1, Visible - 1, Heads, Dim, TopK, BitConverter.SingleToUInt32Bits(scale), 0, 0], 1, 1, bq, bw, bk, bsel, bcnt);
         Assert.Equal((uint)TopK, BitConverter.SingleToUInt32Bits(rig.Read(bcnt, 1)[0]));
         var got = rig.Read(bsel, TopK).Select(v => (int)BitConverter.SingleToUInt32Bits(v)).ToArray();
         int wrong = got.Zip(expect, (a, b) => a == b ? 0 : 1).Sum();

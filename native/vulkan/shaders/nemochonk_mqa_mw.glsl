@@ -22,14 +22,14 @@ uint kWord(uint i) { return kv4[i >> 2u][i & 3u]; }
 layout(set = 0, binding = 3, std430) readonly  buffer BufSel { uint sel[]; };     // [T][topK]
 layout(set = 0, binding = 4, std430) readonly  buffer BufCnt { uint cnt[]; };     // [T]
 layout(set = 0, binding = 5, std430) writeonly buffer BufO   { ACT_T o[]; };      // [T][nh * hd]
-layout(push_constant) uniform PushConstants { uint T; uint basePos; uint nh; uint hd; float scale; uint topK; uint sparse; } pc;
+layout(push_constant) uniform PushConstants { uint T; uint basePos; uint nh; uint hd; float scale; uint topK; uint sparse; uint rowOff; } pc;   // rowOff: first query row (batched decode, #2571)
 
 shared vec4 sqv4[128];     // the head's query (head dim <= 512)
 shared float sc[MAXN];     // scores, then exponentials, then probabilities
 shared uint sj[MAXN];      // the attended key rows, ascending
 
 void main() {
-    uint h = gl_WorkGroupID.x, r = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x, r = gl_WorkGroupID.y + pc.rowOff, tid = gl_LocalInvocationID.x;
     uint n = pc.basePos + r + 1u;
     bool list = pc.sparse != 0u && cnt[r] > 0u;
     if (list) n = cnt[r];
