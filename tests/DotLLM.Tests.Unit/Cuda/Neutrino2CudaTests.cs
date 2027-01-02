@@ -356,7 +356,7 @@ public sealed unsafe class Neutrino2CudaTests
     /// <summary>
     /// #2542: the single-row trellis kernels (persistent blocks, state table in shared memory) are bit-identical to the general trellis kernels on the real model: max |delta logit| = 0 over 24 single-row steps
     /// (each of which runs every layer's routed experts), with plain launches and under the CUDA graph, and switching the kernels mid-stream re-records the graph (a graph that baked the old choice in would
-    /// replay it). The launch counter proves the single-row kernels ran (a general-against-general comparison would pass trivially).
+    /// replay it: two captures, at the two switches). The launch counter proves the single-row kernels ran (a general-against-general comparison would pass trivially).
     /// </summary>
     [SkippableFact]
     public void SingleRowTrellis_IsBitIdenticalToTheGeneralKernels_OnTheRealModel_EagerAndUnderTheGraph()
@@ -399,11 +399,11 @@ public sealed unsafe class Neutrino2CudaTests
                 if (graph) { Assert.Equal(1, model.GraphCaptures - c0); Assert.Equal(23, model.GraphReplays - r0); }
             }
             int cc = model.GraphCaptures, rr = model.GraphReplays;
-            float[] toggled = Run(true, true, toggle: true);   // on, off at 8, on at 16: three graphs
+            float[] toggled = Run(true, true, toggle: true);   // on (the graph of the previous run is still valid: no capture), off at step 8 (capture), on at step 16 (capture)
             _out.WriteLine($"single-row trellis toggled mid-stream under the graph: max |delta logit| {Worst(general, toggled):E3}; captures {model.GraphCaptures - cc}, replays {model.GraphReplays - rr}");
             Assert.Equal(0f, Worst(general, toggled));
-            Assert.Equal(3, model.GraphCaptures - cc);
-            Assert.Equal(21, model.GraphReplays - rr);
+            Assert.Equal(2, model.GraphCaptures - cc);
+            Assert.Equal(22, model.GraphReplays - rr);
         }
         finally { model.UseDecodeGraph = graph0; model.FuseDecode = fuse0; model.SingleRowTrellis = r10; }
     }
