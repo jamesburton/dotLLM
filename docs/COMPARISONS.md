@@ -979,6 +979,38 @@ Load route (measured, warm page cache): 4,577 MiB in 1,154 synchronous `cuMemcpy
 
 Not done: the trellis gate / up gather (a single-row specialisation; the ILP variant above lost), the 248 r51 launches (single-block, latency-bound; batching independent rotations is bit-identical but only a few per layer are independent), the nf q/k/v/rel/gate batch (each is a full-grid kernel, so batching saves little under the graph).
 
+#### 2.16.3 Single-row trellis expert kernels (#2542, 2027-01-02, framework, RTX 3060, lock held; the idle resident model held 3.8 GiB of the card throughout)
+
+After 2.16.2 the decode step was GPU time (about 36 ms), of which the trellis expert kernels were about 23 ms. `ncu` on the general kernels at T = 1 (the tool locks clocks, so read the ratios): gate / up 380 us, down 208 us per launch, `l1tex` throughput 91% / 77% of peak, L1 sector hit rate 80%, 21 sectors per global load request. The kernels are bound by the L1: every step of every lane gathers its codeword from the 128 KB state table and the 4 KB LUT at random addresses (one wavefront per distinct line) and re-reads its slice of the activations. Grids are not the problem (1,152 / 288 blocks fill the 28 SMs). The coded expert bytes read per token are an estimated 2 GB from the bank sizes (a floor near 5 ms at the card's bandwidth; not measured); the new kernels run at 6-8% of peak DRAM throughput, so the weights are not the limit either.
+
+Change (`n2_moe_gate_up_r1`, `n2_moe_down_r1`; same arithmetic in the same order, so bit-identical): persistent blocks, one per SM, 16 warps, that copy the LUT and the first 47,104 entries of the state table into shared memory once per launch (99,328 B of shared memory; a step whose state is below 47,104 gathers from shared memory, about 72% of the steps, the rest from global memory); all of a lane's states are decoded first and then gathered, so the gathers are independent loads; a lane's activation slice stays in registers across all the rows its warp decodes (gate / up: the token's one row; down: one slot's row per warp, with the combine over the slots done in slot order in shared memory); the gate and up rows of an output run as two interleaved chains; int8 to float goes through the 2^23 magic number (exact) instead of `I2F`; the next row is prefetched into L2. Scope: one token, 8 slots, K / 576 in {2, 4}, no composite table, no window mutant; anything else takes the general kernels. Default on; `DOTLLM_N2_CUDA_TRELLIS_R1=0` turns it off. Weights are still read in their coded form in place. No new persistent buffer, no new FP32 tensor storage: shared memory only (the down combine holds the 8 x 8 per-slot F32 dot results of a tile, 256 B per block, in-kernel scratch, the value a register accumulator would hold).
+
+Stage profile (eager, stage-synchronised, graph off, fuse on; ms per decode forward, 128 forwards; `DOTLLM_N2_CUDA_PROFILE=1`):
+
+| stage | before (`..._R1=0`) | after | us per launch before -> after |
+|---|---|---|---|
+| trellis gate/up | 15.06 | 10.63 | 314 -> 221 |
+| trellis down | 8.70 | 7.41 | 181 -> 154 |
+| every other stage | 44.0 | 43.2 | unchanged within 1-2% |
+| profiled total | 67.8 | 61.2 | |
+
+`ncu` on the new kernels (first version): gate / up 260 us, down 185 us; issue slots 64% / 51% busy, `l1tex` 50% / 40%, 16 of 48 possible warps per SM (128 registers, 1 block per SM because of the shared memory). The kernels moved from L1-bound to latency / issue-bound at low occupancy.
+
+Interleaved before / after (each a fresh process, one warm-up discarded, 3 repetitions each; three process pairs; "before" = `DOTLLM_N2_CUDA_TRELLIS_R1=0` = the 2.16.2 code):
+
+| arm | pp512 tok/s | tg128 tok/s |
+|---|---|---|
+| before | 42.6-43.3 | 27.4-27.7 |
+| after (the default) | 42.5-43.1 | 33.5-33.7 |
+
+Decode +21.7% (36.3 -> 29.8 ms per token); pp512 unchanged (prefill never takes the single-row path).
+
+Increments measured on the way (single runs, same protocol, tg128): shared-memory tables and persistent blocks 27.5 -> 32.8; I2F-free conversion 33.0; L2 prefetch 33.5; gate / up interleave 33.7. Diagnostic (wrong results, not a candidate): forcing every state-table gather to shared memory 34.8, so the global part of the table costs at most 1.3 tok/s; it is not the lever.
+
+Bit-identity (RTX 3060, real model, 24 decode steps, each running every layer's experts): single-row trellis against the general kernels max |delta logit| 0 with plain launches (2,304 single-row launches issued) and under the graph (1 capture, 23 replays); switching the kernels mid-stream re-records the graph (2 captures, 22 replays), still 0. Synthetic kernel fixtures (10 cases: K 2304 / 1152 in both roles, rates 4..8, row counts off the 8-row tile, more items than warps, LoRA delta / DoRA table / delta-ordering variants, trellis rotation / sign / alpha mutants): every output bit equal. The GGUF Inkling 2 host has its own kernels and is untouched.
+
+Not done / not verified: a 2-rows-per-warp or 2-blocks-per-SM layout (the shared-memory table pins one block per SM; a smaller table share trades occupancy for global gathers, unmeasured); the 248 r51 launches and the nf projections (about 20 ms of the eager profile) are the next stages; the same shared-table idea for prefill (T = 128) is a separate change. Other GPUs were not measured (the launch bounds assume 99 KB of opt-in shared memory per block; with less, the launcher falls back to the general kernels).
+
 ## 3. RTX 3060 12 GB, CUDA
 
 ### 3.1 Recursive Flint Q4_1 on an RTX 3060 12 GB (CUDA, MoE offload)
