@@ -331,12 +331,11 @@ public sealed unsafe class CudaQwen4ExpScratchTests(ITestOutputHelper output) : 
 
         Start();
         Assert.True(m.Q4Scratch.Yield());
-        long before = Live(), growth = 400L * m.KvBytesPerToken, card = before + growth + 4096;
+        long before = Live(), card = before + 4096;   // #2299 S2: K/V is paged and admitted page by page, so the card is full as it stands: the second handle's pages (700 rows) do not fit
         CudaAdmission.FreeBytesOverride = () => card + reserve - Live();
         RefuseSecond(1800);
         CudaAdmission.FreeBytesOverride = null;
-        Assert.InRange(Live() - before, growth - 4096, growth + 4096);   // the K/V really was replaced
-        Assert.Throws<InvalidOperationException>(() => Continue());
+        Assert.True(Live() - before <= 4096, $"a refused forward left {Live() - before:N0} bytes behind");   // pages are admitted before any is taken; nothing replaced the first handle's K/V
         Start();
         SameAs(want, "restarted");
 
@@ -388,13 +387,13 @@ public sealed unsafe class CudaQwen4ExpScratchTests(ITestOutputHelper output) : 
 
         card = Live() + 4096;   // full again: now with the scratch of a 700-row forward
         Report("second long forward");
-        Assert.False(h.TryGrowTo(100_000_000));
-        Assert.Equal((1400, 2048), (h.MaxLength, m.Q4AutoChunkChosen));
-        // The refused growth released the scratch, so the K/V alone now fits: the admission must still leave room for a chunk.
+        // #2299 S2: growing a handle costs a page table; the K/V itself is admitted page by page as a forward reaches it, so growth is never refused for the K/V's bytes and
+        // does not take the scratch's memory. The pages a forward needs are what now competes with the chunk (below).
         Assert.True(h.TryGrowTo(2040));
+        Assert.Equal((2040, 2048), (h.MaxLength, m.Q4AutoChunkChosen));
         int chunk = m.Q4AutoChunkChosen;
         Report("growth admitted");
-        Assert.InRange(chunk, 128, 512);
+        card += 700L * m.KvBytesPerToken;   // the pages rows 1400..2000 need
         using (m.Forward(Ids(m, 600), Pos(600, 1400), -1, h, true)) { }
         Report("long forward");
         Assert.Equal(chunk, m.Q4AutoChunkChosen);

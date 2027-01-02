@@ -311,10 +311,16 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// <summary>Single-page tables for the uncached window's slabs (test and window path): one entry per (kind, slot).</summary>
     private nint _q4UncachedTables;
 
+    /// <summary>Allocates the one-entry tables (called with the fixed scratch, so no allocation happens inside a layer).</summary>
+    private void EnsureQ4UncachedTables()
+    {
+        if (_q4UncachedTables == 0) _q4UncachedTables = AllocDevice((long)4 * _attentionLayerCount * sizeof(ulong));
+    }
+
     /// <summary>Points the one-entry tables of <paramref name="slot"/> at the uncached slabs and returns their device addresses (K, V, K norm, V norm).</summary>
     private (nint K, nint V, nint KNorm, nint VNorm) UncachedPageTables(int slot, nint k, nint v, nint kn, nint vn)
     {
-        if (_q4UncachedTables == 0) _q4UncachedTables = AllocDevice((long)4 * _attentionLayerCount * sizeof(ulong));
+        EnsureQ4UncachedTables();
         ulong* e = stackalloc ulong[4] { (ulong)k, (ulong)v, (ulong)kn, (ulong)vn };
         nint baseAddr = _q4UncachedTables + (nint)((long)slot * 4 * sizeof(ulong));
         CudaDriverApi.cuMemcpyHtoDAsync_v2(baseAddr, (nint)e, (nuint)(4 * sizeof(ulong)), _stream.Handle).ThrowOnError();

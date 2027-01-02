@@ -164,6 +164,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
                 if (s is { HasRing: false, RingOff: false } && !s.EnsureRing(latchFailure: !scratchHeld) && scratchHeld)
                     throw new DeviceMemoryAdmissionException("The MoE expert streaming ring does not fit beside the scratch of an earlier forward.");   // retried without that scratch
         if (_fwdMtp is { } st && Q4ScratchForget != "mtp") st.EnsureCells(Math.Min(_q4FixedEnd, st.MaxLength));
+        EnsureQ4UncachedTables();   // the one-entry page tables of the uncached window (#2299 S2): 4 x 8 B per attention layer, allocated with the fixed buffers, not in the layers
     }
 
     private void EnsureQ4Rows(int rows)
