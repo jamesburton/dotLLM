@@ -75,6 +75,8 @@ public sealed unsafe class Neutrino2CudaTests
             CudaDriverApi.cuMemGetInfo_v2(out nuint free, out nuint total).ThrowOnError();
             long plan = model.Neutrino2Plan.Sum(p => p.Bytes);
             _out.WriteLine($"load {sw.Elapsed.TotalSeconds:F1} s; plan {plan / 1048576.0:F0} MiB; device free after load {(long)free / 1048576.0:F0} of {(long)total / 1048576.0:F0} MiB");
+            var up = model.Neutrino2Upload;
+            _out.WriteLine($"load route: {up.Bytes / 1048576.0:F0} MiB in {up.Calls} cuMemcpyHtoD copies from pageable mmap pages; {up.CopySeconds:F2} s in the copies ({up.Bytes / 1048576.0 / Math.Max(1e-9, up.CopySeconds):F0} MiB/s), {up.AllocSeconds:F2} s in cuMemAlloc, {sw.Elapsed.TotalSeconds:F1} s total");
             foreach (var (c, b) in model.Neutrino2Plan) _out.WriteLine($"  {b / 1048576.0,8:F1} MiB  {c}");
             return new Loaded { Model = model, Vocab = cfg.VocabSize };
         }
@@ -236,12 +238,155 @@ public sealed unsafe class Neutrino2CudaTests
         var r = Compare(whole, parts, 32, V);
         _out.WriteLine($"one chunk vs 20+5+7x1: mean KL {r.Mean:E3}, max {r.Max:E3}, top-1 {r.Top1}/32");
         Assert.True(r.Mean < 1e-3, $"chunked and token-by-token forwards differ: mean KL {r.Mean:E3}");
+        // #2542: measured bit-identical on the RTX 3060 (and it is the identity oracle of the decode graph and the fused launches), so hold it to exactly that
+        float worst = 0; for (int i = 0; i < whole.Length; i++) worst = Math.Max(worst, Math.Abs(whole[i] - parts[i]));
+        _out.WriteLine($"one chunk vs 20+5+7x1: max |delta logit| {worst:E3}");
+        Assert.Equal(0f, worst);
         // negative control: the same comparison with the single-token calls shifted by one token must be far outside the bound
         var shifted = new float[32 * V];
         Array.Copy(parts, 0, shifted, V, 31 * V);
         Array.Copy(parts, 0, shifted, 0, V);
         var bad = Compare(whole, shifted, 32, V);
         Assert.True(bad.Mean > 100 * 1e-3, $"the comparison cannot see a one-token shift (mean KL {bad.Mean:E3})");
+    }
+
+    /// <summary>
+    /// #2542: every decode fast path (the CUDA graph, the batched loop-controller launches, both) is bit-identical to the plain per-kernel launches on the real model (max |delta logit| = 0 over 24
+    /// single-row steps, each of which runs the looped core), and each deliberately wrong fast path (stale graph position; each batched controller kernel reading controller 0's operands) moves the logits.
+    /// </summary>
+    [SkippableFact]
+    public void DecodeFastPaths_AreBitIdenticalToPlainLaunches_AndEveryMutantFails()
+    {
+        RequireRunnable();
+        int[] ids = ParityIds(48);
+        using var m = Load();
+        int V = m.Vocab;
+        var model = m.Model;
+        bool graph0 = model.UseDecodeGraph, fuse0 = model.FuseDecode;   // restored below: the loader's defaults are what the wiring test pins, not this test's business
+        float[] Run(bool graph, bool fuse, CudaInkling2Mutant mutant)
+        {
+            model.UseDecodeGraph = graph; model.FuseDecode = fuse; model.Mutant = mutant;
+            model.ResetSequenceState();
+            using (var _ = model.Forward(ids.AsSpan(0, 24), Enumerable.Range(0, 24).ToArray(), -1, null, true)) { }
+            var rows = new float[24 * V];
+            for (int i = 0; i < 24; i++)
+            {
+                using var t = model.Forward(ids.AsSpan(24 + i, 1), [24 + i], -1);
+                Rows(t, 1, V).CopyTo(rows, i * V);
+            }
+            return rows;
+        }
+        static float Worst(float[] a, float[] b) { float w = 0; for (int i = 0; i < a.Length; i++) w = Math.Max(w, Math.Abs(a[i] - b[i])); return w; }
+        try
+        {
+            float[] plain = Run(false, false, CudaInkling2Mutant.None);
+            foreach (var (graph, fuse) in new[] { (false, true), (true, false), (true, true) })
+            {
+                int c0 = model.GraphCaptures, r0 = model.GraphReplays;
+                float[] got = Run(graph, fuse, CudaInkling2Mutant.None);
+                _out.WriteLine($"graph {graph}, fuse {fuse} vs plain: max |delta logit| {Worst(plain, got):E3}; captures {model.GraphCaptures - c0}, replays {model.GraphReplays - r0}");
+                Assert.Equal(0f, Worst(plain, got));
+                if (graph) { Assert.Equal(1, model.GraphCaptures - c0); Assert.Equal(23, model.GraphReplays - r0); }
+            }
+            foreach (var (mutant, graph, fuse) in new[] { (CudaInkling2Mutant.GraphStalePos, true, false), (CudaInkling2Mutant.CtrlInBatchReadsFirst, false, true),
+                                                           (CudaInkling2Mutant.CtrlGemmBatchReadsFirst, false, true), (CudaInkling2Mutant.CtrlOutBatchReadsFirst, false, true) })
+            {
+                float d = Worst(plain, Run(graph, fuse, mutant));
+                _out.WriteLine($"mutant {mutant}: max |delta logit| {d:E3}");
+                Assert.True(d > 1e-2f, $"mutant {mutant} is invisible (max |delta| {d:E3})");
+            }
+        }
+        finally { model.Mutant = CudaInkling2Mutant.None; model.UseDecodeGraph = graph0; model.FuseDecode = fuse0; }
+    }
+
+    /// <summary>
+    /// #2542 review: the decode switches come from <see cref="CudaInkling2TransformerModel.ReadDecodeSwitches"/> (the loader's only source): both ON with no <c>DOTLLM_N2_CUDA_*</c> variable set, and each turned OFF
+    /// by <c>=0</c> alone (any other value leaves it on). Needs no GPU.
+    /// </summary>
+    [Fact]
+    public void DecodeSwitches_AreOnByDefault_AndEachTurnsOffWithZero()
+    {
+        string? f0 = Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_FUSE"), g0 = Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_GRAPH");
+        try
+        {
+            void Set(string? fuse, string? graph) { Environment.SetEnvironmentVariable("DOTLLM_N2_CUDA_FUSE", fuse); Environment.SetEnvironmentVariable("DOTLLM_N2_CUDA_GRAPH", graph); }
+            Set(null, null);
+            Assert.Equal((true, true), CudaInkling2TransformerModel.ReadDecodeSwitches());
+            Set("0", null);
+            Assert.Equal((false, true), CudaInkling2TransformerModel.ReadDecodeSwitches());
+            Set(null, "0");
+            Assert.Equal((true, false), CudaInkling2TransformerModel.ReadDecodeSwitches());
+            Set("0", "0");
+            Assert.Equal((false, false), CudaInkling2TransformerModel.ReadDecodeSwitches());
+            Set("1", "1");
+            Assert.Equal((true, true), CudaInkling2TransformerModel.ReadDecodeSwitches());
+        }
+        finally { Environment.SetEnvironmentVariable("DOTLLM_N2_CUDA_FUSE", f0); Environment.SetEnvironmentVariable("DOTLLM_N2_CUDA_GRAPH", g0); }
+    }
+
+    /// <summary>#2542 review: a model LOADED with no <c>DOTLLM_N2_CUDA_*</c> switch set has the decode graph and the batched launches on (the default the speed claim rests on). Skips when a switch is set in the environment.</summary>
+    [SkippableFact]
+    public void LoadedModel_HasDecodeGraphAndFusionOnByDefault()
+    {
+        RequireRunnable();
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_GRAPH") is not null || Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_FUSE") is not null, "a DOTLLM_N2_CUDA_* switch is set: the default cannot be observed");
+        using var m = Load();
+        _out.WriteLine($"loaded defaults: UseDecodeGraph {m.Model.UseDecodeGraph}, FuseDecode {m.Model.FuseDecode}");
+        Assert.True(m.Model.UseDecodeGraph);
+        Assert.True(m.Model.FuseDecode);
+    }
+
+    /// <summary>
+    /// #2542 review: on the real model the decode graph stays bit-identical to the plain launches across a <c>FuseDecode</c> toggle mid-stream (off, then back on: the signature changes each time, so two more
+    /// captures) and a position reset to 0 (a new sequence: the position word is refreshed, the same graph is replayed). The logits-address trigger is covered by the synthetic fixture
+    /// (<c>CudaInkling2ModelTests</c>): forcing a logits re-allocation here would need a wider step than the test's chunk, which the synthetic test does cheaply.
+    /// </summary>
+    [SkippableFact]
+    public void DecodeGraph_StaysBitIdentical_AcrossFuseToggleAndPositionReset_OnTheRealModel()
+    {
+        RequireRunnable();
+        int[] ids = ParityIds(48);
+        using var m = Load();
+        int V = m.Vocab;
+        var model = m.Model;
+        bool graph0 = model.UseDecodeGraph, fuse0 = model.FuseDecode;
+        const int Steps = 20;
+        float[] Run(bool graph)
+        {
+            model.UseDecodeGraph = graph; model.FuseDecode = false;
+            model.ResetSequenceState();
+            using (var _ = model.Forward(ids.AsSpan(0, 24), Enumerable.Range(0, 24).ToArray(), -1, null, true)) { }
+            int pos = 24;
+            var rows = new float[Steps * V];
+            for (int i = 0; i < Steps; i++)
+            {
+                if (i == 4) model.FuseDecode = true;
+                if (i == 8) model.FuseDecode = false;
+                if (i == 12)
+                {
+                    model.ResetSequenceState();
+                    using (var _ = model.Forward(ids.AsSpan(0, 24), Enumerable.Range(0, 24).ToArray(), -1, null, true)) { }
+                    pos = 24;
+                }
+                using var t = model.Forward(ids.AsSpan(24 + i, 1), [pos], -1);
+                Rows(t, 1, V).CopyTo(rows, i * V);
+                pos++;
+            }
+            return rows;
+        }
+        try
+        {
+            int c0 = model.GraphCaptures, r0 = model.GraphReplays;
+            float[] graph = Run(true);
+            int captures = model.GraphCaptures - c0, replays = model.GraphReplays - r0;
+            float[] plain = Run(false);
+            float worst = 0; for (int i = 0; i < plain.Length; i++) worst = Math.Max(worst, Math.Abs(plain[i] - graph[i]));
+            _out.WriteLine($"graph with fuse toggles + position reset vs plain: max |delta logit| {worst:E3}; captures {captures}, replays {replays}");
+            Assert.Equal(0f, worst);
+            Assert.Equal(3, captures);                   // first step, fuse on, fuse off again; the position reset re-records nothing
+            Assert.Equal(Steps - 3, replays);
+        }
+        finally { model.UseDecodeGraph = graph0; model.FuseDecode = fuse0; }
     }
 
     /// <summary>

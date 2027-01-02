@@ -41,6 +41,7 @@ internal sealed unsafe class CudaNeutrino2Kernels : IDisposable
     public const string PtxName = "neutrino2.ptx";
 
     private readonly CudaModule _mod;
+    private readonly nint _q8N1B;
     private readonly nint _r51, _nf4N1, _nf4N8, _nf5N1, _nf5N8, _f16N1, _f16N8, _q8N1, _q8N8, _route, _gu, _dn, _embed, _headN1, _headN4;
 
     /// <summary>Test seam: the deliberate kernel defect(s) to apply (default none).</summary>
@@ -58,7 +59,7 @@ internal sealed unsafe class CudaNeutrino2Kernels : IDisposable
             _nf4N1 = _mod.GetFunction("n2_nf_gemm_b4_n1"); _nf4N8 = _mod.GetFunction("n2_nf_gemm_b4_n8");
             _nf5N1 = _mod.GetFunction("n2_nf_gemm_b5_n1"); _nf5N8 = _mod.GetFunction("n2_nf_gemm_b5_n8");
             _f16N1 = _mod.GetFunction("n2_gemm_f16_n1"); _f16N8 = _mod.GetFunction("n2_gemm_f16_n8");
-            _q8N1 = _mod.GetFunction("n2_gemm_q8g64_n1"); _q8N8 = _mod.GetFunction("n2_gemm_q8g64_n8");
+            _q8N1 = _mod.GetFunction("n2_gemm_q8g64_n1"); _q8N1B = _mod.GetFunction("n2_gemm_q8g64_n1_b"); _q8N8 = _mod.GetFunction("n2_gemm_q8g64_n8");
             _route = _mod.GetFunction("n2_route_q8g64");
             _gu = _mod.GetFunction("n2_moe_gate_up"); _dn = _mod.GetFunction("n2_moe_down");
             _embed = _mod.GetFunction("n2_embed");
@@ -127,6 +128,24 @@ internal sealed unsafe class CudaNeutrino2Kernels : IDisposable
             void** a = stackalloc void*[] { &w, &xo, &yo, &M, &K, &mut };
             Launch(n1, gx, (uint)rest, 256, stream, a);
         }
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct GemmB { public unsafe fixed long W[6]; public unsafe fixed long X[6]; public unsafe fixed long Y[6]; }
+
+    /// <summary>
+    /// Up to six single-row q8_g64 GEMVs sharing (M, K) in one launch (grid z = matrix; the single-matrix block body, so bit-identical to separate <see cref="Gemm"/> launches at T = 1).
+    /// <paramref name="mutant"/>: every matrix reads matrix 0's weights and input (test mutant).
+    /// </summary>
+    public void GemmQ8Batched(ReadOnlySpan<nint> w, ReadOnlySpan<nint> x, ReadOnlySpan<nint> y, int M, int K, nint stream, bool mutant = false)
+    {
+        if ((K & 7) != 0 || K % 64 != 0 || w.Length is < 1 or > 6) throw new ArgumentException($"Neutrino-2 batched GEMM: K = {K}, {w.Length} matrices.");
+        var p = new GemmB();
+        for (int i = 0; i < w.Length; i++) { p.W[i] = w[i]; p.X[i] = x[i]; p.Y[i] = y[i]; }
+        int mut = Q8Mut | (mutant ? 2 : 0);
+        void** a = stackalloc void*[] { &p, &M, &K, &mut };
+        CudaInkling2Kernels.LaunchCount++;
+        CudaDriverApi.cuLaunchKernel(_q8N1B, (uint)((M + 7) / 8), 1, (uint)w.Length, 256, 1, 1, 0, stream, (nint)a, 0).ThrowOnError();
     }
 
     /// <summary>MoE router + top-k over a q8_g64 router blob <c>[E, H]</c> (see <c>n2_route_q8g64</c>); <paramref name="rdelta"/> is the optional router-logit LoRA delta (0 = none).</summary>

@@ -106,7 +106,9 @@ echo Using nvcc: %NVCC%
 echo Compiling CUDA kernels -^> PTX (target: %ARCH%)...
 
 set FAIL=0
-for %%F in ("%KERNEL_DIR%\*.cu") do (
+if not defined DOTLLM_PTX_GLOB set "DOTLLM_PTX_GLOB=*.cu"
+REM DOTLLM_PTX_GLOB=inkling2.cu rebuilds one kernel file (default: all).
+for %%F in ("%KERNEL_DIR%\%DOTLLM_PTX_GLOB%") do (
     set "BASE=%%~nF"
     set "FAST_FLAG="
     for %%M in (%FAST_MATH%) do (

@@ -383,8 +383,7 @@ extern "C" __global__ void __launch_bounds__(256) i2_mix(
 // ───────────────────────────── loop controllers ─────────────────────────────
 
 // out[t, :] = [ rms(cur[t]) ; rms(msg[t]) ] (gamma-free), the [2H] input of the rank-64 ctrl_down projection. One 256-thread block per token.
-extern "C" __global__ void __launch_bounds__(256) i2_ctrl_in(
-    const half* __restrict__ cur, const half* __restrict__ msg, half* __restrict__ out, const int H, const float eps)
+__device__ __forceinline__ void i2_ctrl_in_body(const half* __restrict__ cur, const half* __restrict__ msg, half* __restrict__ out, const int H, const float eps)
 {
     __shared__ float part[32];
     const int t = blockIdx.x, tid = threadIdx.x;
@@ -399,8 +398,20 @@ extern "C" __global__ void __launch_bounds__(256) i2_ctrl_in(
     for (int k = tid; k < H; k += 256) { o[k] = i2_f2h(i2_h2f(c[k]) * ic); o[H + k] = i2_f2h(i2_h2f(m[k]) * im); }
 }
 
+extern "C" __global__ void __launch_bounds__(256) i2_ctrl_in(
+    const half* __restrict__ cur, const half* __restrict__ msg, half* __restrict__ out, const int H, const float eps)
+{ i2_ctrl_in_body(cur, msg, out, H, eps); }
+
+// #2542: up to four controllers of one layer visit in one launch (grid z = controller; every block is the single-controller body, so the result is bit-identical to separate launches).
+struct I2CtrlInB { const half* cur[4]; const half* msg[4]; half* out[4]; };
+extern "C" __global__ void __launch_bounds__(256) i2_ctrl_in_b(const I2CtrlInB p, const int H, const float eps, const int mut)
+{
+    const int z = mut ? 0 : blockIdx.z;   // mut: every controller reads controller 0's operands (test mutant)
+    i2_ctrl_in_body(p.cur[z], p.msg[z], p.out[blockIdx.z], H, eps);
+}
+
 // o = (cur - tanh(forgetPre) cur) + tanh(gainPre) msg;  y = o / sqrt(mean(o^2) + eps) * gamma. The combined row stays in F32 shared memory between the combine and the norm. H <= 4096.
-extern "C" __global__ void __launch_bounds__(256) i2_ctrl_out(
+__device__ __forceinline__ void i2_ctrl_out_body(
     const half* __restrict__ cur, const half* __restrict__ msg, const half* __restrict__ gainPre, const half* __restrict__ forgetPre,
     const float* __restrict__ gamma, half* __restrict__ y, const int H, const float eps)
 {
@@ -420,6 +431,19 @@ extern "C" __global__ void __launch_bounds__(256) i2_ctrl_out(
     ss = i2_block_sum(ss, part, 256);
     const float inv = 1.0f / sqrtf(ss / (float)H + eps);
     for (int k = tid; k < H; k += 256) y[b + k] = i2_f2h(row[k] * inv * gamma[k]);
+}
+
+extern "C" __global__ void __launch_bounds__(256) i2_ctrl_out(
+    const half* __restrict__ cur, const half* __restrict__ msg, const half* __restrict__ gainPre, const half* __restrict__ forgetPre,
+    const float* __restrict__ gamma, half* __restrict__ y, const int H, const float eps)
+{ i2_ctrl_out_body(cur, msg, gainPre, forgetPre, gamma, y, H, eps); }
+
+struct I2CtrlOutB { const half* cur[4]; const half* msg[4]; const half* gain[4]; const half* forget[4]; const float* gamma[4]; half* y[4]; };
+extern "C" __global__ void __launch_bounds__(256) i2_ctrl_out_b(const I2CtrlOutB p, const int H, const float eps, const int mut)
+{
+    const int z = blockIdx.z;
+    const int zi = mut ? 0 : z;   // mut: every controller reads controller 0's operands (test mutant)
+    i2_ctrl_out_body(p.cur[zi], p.msg[zi], p.gain[zi], p.forget[zi], p.gamma[zi], p.y[z], H, eps);
 }
 
 // ───────────────────────────── short convolution with carried state ─────────────────────────────
@@ -474,10 +498,11 @@ extern "C" __global__ void __launch_bounds__(64) i2_conv(
 // Cache layout [position][kv head][head_dim].
 extern "C" __global__ void __launch_bounds__(128) i2_qkprep(
     half* __restrict__ q, half* __restrict__ rel, const half* __restrict__ kin, const half* __restrict__ vin, const float* __restrict__ qclip, const float* __restrict__ relclip,
-    half* __restrict__ kc, half* __restrict__ vc, const int T, const int pos0, const int ringCap, const int isGlobal, const float qkClip, const float relClip, const float eps,
-    const float logFloor, const float logAlpha, const int nh, const int nkv, const int relLen)
+    half* __restrict__ kc, half* __restrict__ vc, const int T, const int pos0Arg, const int ringCap, const int isGlobal, const float qkClip, const float relClip, const float eps,
+    const float logFloor, const float logAlpha, const int nh, const int nkv, const int relLen, const int* __restrict__ posDev)
 {
     __shared__ float part[32];
+    const int pos0 = posDev ? *posDev : pos0Arg;   // #2542: the decode graph replays one launch record, so the position comes from a device word it refreshes per token
     const int tid = threadIdx.x, id = blockIdx.x, t = blockIdx.y;
     const int pos = pos0 + t;
     float tau = 1.0f;
@@ -536,8 +561,9 @@ extern "C" __global__ void __launch_bounds__(128) i2_qkprep(
 extern "C" __global__ void __launch_bounds__(256) i2_attn(
     const half* __restrict__ q, const half* __restrict__ rel, const half* __restrict__ sinkv, const half* __restrict__ gate,
     const half* __restrict__ kcache, const half* __restrict__ vcache, const float* __restrict__ relBias, half* __restrict__ outp,
-    const int T, const int pos0, const int nh, const int nkv, const int isLocal, const int window, const int ringCap, const int extent)
+    const int T, const int pos0Arg, const int nh, const int nkv, const int isLocal, const int window, const int ringCap, const int extent, const int* __restrict__ posDev)
 {
+    const int pos0 = posDev ? *posDev : pos0Arg;   // #2542: see i2_qkprep
     __shared__ float shM[16 * 3];
     __shared__ float shS[16 * 3];
     __shared__ float shAcc[16 * 3 * 128];

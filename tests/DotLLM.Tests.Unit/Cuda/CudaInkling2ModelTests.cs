@@ -37,6 +37,149 @@ public sealed unsafe class CudaInkling2ModelTests
     private static readonly int[] Prompt = [3, 5, 7, 2, 9, 1, 4, 6, 8, 10, 12, 11];
     private static readonly int[] Long = [3, 5, 7, 2, 9, 1, 4, 6, 8, 10, 12, 11, 13, 0, 5, 7, 3, 9, 2, 8, 1, 6, 4, 10, 12, 5, 3, 7, 11, 2, 9, 4];   // 32 tokens: past window + chunk and the relative extent
 
+    // ───────────────────────────── decode graph (#2542) ─────────────────────────────
+
+    /// <summary>
+    /// The single-row decode step replayed as a CUDA graph equals the eager launches EXACTLY (max |delta logit| = 0), across a K/V reallocation (the graph must be re-recorded: its baked addresses changed),
+    /// and the stale-position mutant (the device position word is not refreshed) must move the logits.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(Inkling2ExpertFormat.Q8_0)]
+    [InlineData(Inkling2ExpertFormat.Nvfp4)]
+    public void DecodeGraph_IsBitIdenticalToEagerLaunches_AcrossKvReallocation_AndStalePositionMutantFails(Inkling2ExpertFormat format)
+    {
+        using var rig = Inkling2CudaRig.Build(format, chunk: 4);
+        var cuda = rig.Cuda;
+        int[] prompt = Long[..6], steps = Long[6..30];
+        float[] Run(bool graph, bool move, CudaInkling2Mutant mutant)
+        {
+            cuda.UseDecodeGraph = graph; cuda.Mutant = mutant;
+            cuda.ResetSequenceState();
+            using (var _ = ((IModel)cuda).Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, null, null, null, true)) { }
+            var rows = new List<float>();
+            for (int i = 0; i < steps.Length; i++)
+            {
+                if (move && i == 9) cuda.MoveKvForTest();
+                using var r = ((IModel)cuda).Forward([steps[i]], [prompt.Length + i], -1, null, null, null, false);
+                rows.AddRange(new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray());
+            }
+            return rows.ToArray();
+        }
+        try
+        {
+            float[] eager = Run(false, false, CudaInkling2Mutant.None);
+            int c0 = cuda.GraphCaptures, r0 = cuda.GraphReplays;
+            float[] graph = Run(true, true, CudaInkling2Mutant.None);
+            int captures = cuda.GraphCaptures - c0, replays = cuda.GraphReplays - r0;
+            _out.WriteLine($"{format}: graph vs eager max |delta| {MaxDiff(eager, graph):E3}; captures {captures}, replays {replays}");
+            Assert.Equal(2, captures);                       // the first step and the one after the K/V move
+            Assert.Equal(steps.Length - 2, replays);
+            Assert.Equal(0f, MaxDiff(eager, graph));
+            float[] stale = Run(true, false, CudaInkling2Mutant.GraphStalePos);
+            float d = MaxDiff(eager, stale);
+            _out.WriteLine($"{format}: stale-position mutant moves the logits by {d:E3}");
+            Assert.True(d > 1e-3f, $"the stale-position mutant is invisible (max |delta| {d:E3})");
+        }
+        finally { cuda.UseDecodeGraph = false; cuda.Mutant = CudaInkling2Mutant.None; }
+    }
+
+    /// <summary>
+    /// #2542 review: the recorded graph bakes the step's head shape (<c>logitRows</c>; with 0 no head / soft-cap / logits write is recorded at all). With a chunk of 1, the non-last chunks of a last-row-only prefill are
+    /// single-row steps that want NO logits: they capture a head-less graph, and the final chunk (which wants the last row) must not replay it. Before the signature carried <c>logitRows</c> / <c>lastOnly</c> the final
+    /// chunk replayed it and returned the PREVIOUS call's logits (the logits buffer was already allocated, so the address did not move either).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(Inkling2ExpertFormat.Q8_0)]
+    [InlineData(Inkling2ExpertFormat.Nvfp4)]
+    public void DecodeGraph_HeadlessStepIsNeverReplayedForAStepThatWantsLogits_ChunkOfOne(Inkling2ExpertFormat format)
+    {
+        using var rig = Inkling2CudaRig.Build(format, chunk: 1);
+        var cuda = rig.Cuda;
+        int[] prompt = Long[..6];
+        float[] Last(bool graph)
+        {
+            cuda.UseDecodeGraph = graph;
+            cuda.ResetSequenceState();
+            // a different sequence first, eager: it leaves ITS logits in the (already allocated) logits buffer, which is what a wrongly replayed head-less graph would return
+            cuda.UseDecodeGraph = false;
+            using (var _ = ((IModel)cuda).Forward([Long[20]], [0], -1, null, null, null, false)) { }
+            cuda.UseDecodeGraph = graph;
+            cuda.ResetSequenceState();
+            using var r = ((IModel)cuda).Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, null, null, null, true);
+            return Enumerable.Range(0, (int)(r.Shape[0] * r.Shape[1])).Select(i => ((float*)r.DataPointer)[i]).ToArray();
+        }
+        try
+        {
+            float[] eager = Last(false);
+            int c0 = cuda.GraphCaptures;
+            float[] graph = Last(true);
+            _out.WriteLine($"{format}: last-row-only prefill, chunk 1: graph vs eager max |delta| {MaxDiff(eager, graph):E3}; captures {cuda.GraphCaptures - c0}");
+            Assert.Equal(0f, MaxDiff(eager, graph));
+            Assert.Equal(2, cuda.GraphCaptures - c0);   // one head-less capture (the 5 non-last chunks), one with the head (the last chunk)
+        }
+        finally { cuda.UseDecodeGraph = false; }
+    }
+
+    /// <summary>
+    /// #2542 review: every other re-record trigger keeps the graph exactly equal to the eager launches mid-stream: the fusion switch toggled (the signature changes: one more capture), the position reset to 0 (a new sequence:
+    /// the position is read from a device word, so the SAME graph is replayed and must see position 0 again), and the logits buffer re-allocated by a wider step and moved to a fresh address (its address is baked: one more capture).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(Inkling2ExpertFormat.Q8_0)]
+    [InlineData(Inkling2ExpertFormat.Nvfp4)]
+    public void DecodeGraph_StaysBitIdentical_AcrossFuseToggle_PositionReset_AndLogitsReallocation(Inkling2ExpertFormat format)
+    {
+        using var rig = Inkling2CudaRig.Build(format, chunk: 4);
+        var cuda = rig.Cuda;
+        int[] prompt = Long[..6];
+        const int Steps = 24;
+        float[] Run(bool graph)
+        {
+            cuda.UseDecodeGraph = graph;
+            cuda.ResetSequenceState();
+            int pos = 0;
+            using (var _ = ((IModel)cuda).Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, null, null, null, true)) { }
+            pos = prompt.Length;
+            var rows = new List<float>();
+            for (int i = 0; i < Steps; i++)
+            {
+                if (i == 5) cuda.FuseDecode = !cuda.FuseDecode;                      // fusion switch toggled mid-stream
+                if (i == 9)                                                           // position reset to 0: a new sequence
+                {
+                    cuda.ResetSequenceState();
+                    using (var _ = ((IModel)cuda).Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, null, null, null, true)) { }
+                    pos = prompt.Length;
+                }
+                if (i == 14)                                                          // a wider step re-allocates the logits buffer, then it is moved to a new address
+                {
+                    using var w = ((IModel)cuda).Forward(Long[8..12], Enumerable.Range(pos, 4).ToArray(), -1, null, null, null, false);
+                    rows.AddRange(new ReadOnlySpan<float>((void*)w.DataPointer, (int)(w.Shape[0] * w.Shape[1])).ToArray());
+                    pos += 4;
+                    cuda.MoveLogitsForTest();                                         // and its address is forced to change (a re-allocation may hand the same address back)
+                }
+                using var r = ((IModel)cuda).Forward([Long[(6 + i) % Long.Length]], [pos], -1, null, null, null, false);
+                rows.AddRange(new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray());
+                pos++;
+            }
+            return rows.ToArray();
+        }
+        bool fuse0 = cuda.FuseDecode;
+        try
+        {
+            // the graph run goes FIRST: the logits buffer only grows, so the re-allocation at step 14 happens in it (and not in the eager run that follows)
+            int c0 = cuda.GraphCaptures, r0 = cuda.GraphReplays;
+            float[] graph = Run(true);
+            int captures = cuda.GraphCaptures - c0, replays = cuda.GraphReplays - r0;
+            cuda.FuseDecode = fuse0;
+            float[] eager = Run(false);
+            _out.WriteLine($"{format}: graph vs eager max |delta| {MaxDiff(eager, graph):E3}; captures {captures}, replays {replays}");
+            Assert.Equal(0f, MaxDiff(eager, graph));
+            Assert.Equal(3, captures);                       // first step, the fuse toggle, the moved logits; the position reset re-records nothing
+            Assert.Equal(Steps - 3, replays);
+        }
+        finally { cuda.FuseDecode = fuse0; cuda.UseDecodeGraph = false; }
+    }
+
     // ───────────────────────────── prefill parity ─────────────────────────────
 
     [SkippableTheory]
