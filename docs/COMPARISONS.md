@@ -37,8 +37,8 @@ baseline, `b87ca7225` = the PrismML llama.cpp fork (CUDA; the only llama.cpp tha
 | Nemotron 3.5 Bolt 24GB + LiLiCorr | Vulkan, Strix Halo | plain / speculative | 1.02-1.04 / 0.74-0.78 | [2.3](#23-nemotron-35-bolt-24gb-vulkan-strix-halo) |
 | Qwen3.6-35B-A3B UD-Q4_K_M | Vulkan, Strix Halo | plain / MTP K=2..4 (opt-in) | 0.88 / 0.62-0.85 (superseded, see 2.4) | [2.4](#24-qwen36-35b-a3b-vulkan-strix-halo) |
 | Muse Glimmer 1.5 30B INT4 Q4_K, Devstral-24B Q4_K_M, Llama-3.1-8B Q4_K_M (2026-12-19, llama.cpp `79513e8`) | Vulkan, Strix Halo 8060S | pp512, defaults / with opt-in `DOTLLM_VK_Q4_K_PREFILL_Q8_1=1` (medians) | 0.65 / 0.86, 0.48 / 0.67, 0.64 / 0.77 (Llama: round 1 only) | PR #2436 |
-| Qwen4-35B-A3B UD-Q4_K_M (qwen4exp) | Vulkan, Strix Halo 8060S, 2026-12-30 | tg64 @ 0 / 4K / 8K, F16 KV / tq8 KV (the Vulkan default) | 1.06-1.15 / 1.09-1.29 / **1.08-1.17**; tq8 1.04-1.15 / 1.10-1.29 / **1.13-1.22** | [2.13](#213-qwen4-35b-a3b-ud-q4_k_m-decode-at-depth-vulkan-strix-halo) |
-| Mistral 5 Nano 95B-A7B MXFP4-Q8_0 (`nemochonk`) | Vulkan, Strix Halo 8060S | pp512 / tg128 at depth 0 / 4K | 0.80-1.07 / **1.03-1.05** / 0.91-0.94 (2026-12-31; 16K ~0.79-0.86, noisy session). 2027-01-01 (2.12.7, split indexer + four-wave MQA): 4K **1.05-1.13**, 16K 0.96-1.03 on unthrottled reps, 36K 0.74 with both engines throttled | [2.12](#212-mistral-5-nano-95b-a7b-mxfp4-q8_0-vulkan-strix-halo), [2.12.1](#2121-decode-2517), [2.12.3](#2123-logits-readback-host-overhead-2517-round-2), [2.12.7](#2127-decode-at-depth-split-indexer-four-wave-mqa-2517-round-5) |
+| Qwen4-35B-A3B UD-Q4_K_M (qwen4exp) | Vulkan, Strix Halo 8060S, 2027-01-02, llama.cpp `bbc3aab` (interleaved with `c3e91d61`) | plain tg128 / tg64 @ 8K / @ 16K (F16 KV, probe) / default CLI path vs llama default / vs llama `draft-mtp` K=2 / pp512 | **1.00-1.06 (tie)** / **1.01-1.13** / **1.02-1.04** / **1.28-1.50** / about 1.04 (0.93-1.24 by prompt) / 0.83-1.07 (median 0.95); 1-8-row forwards tie or lead, 16 / 32-row forwards 1.08 / 1.28x llama.cpp's ms. Earlier, against `c3e91d61` (2026-12-30): tg64 @ 0 / 4K / 8K F16 1.06-1.15 / 1.09-1.29 / 1.08-1.17, tq8 1.04-1.15 / 1.10-1.29 / 1.13-1.22 | [2.13.1](#2131-re-baseline-against-llamacpp-bbc3aab-issue-2239-step-0-2027-01-02), [2.13](#213-qwen4-35b-a3b-ud-q4_k_m-decode-at-depth-vulkan-strix-halo) |
+| Mistral 5 Nano 95B-A7B MXFP4-Q8_0 (`nemochonk`) | Vulkan, Strix Halo 8060S | pp512 / tg128 at depth 0 / 4K | 0.80-1.07 / **1.03-1.05** / 0.91-0.94 (2026-12-31; 16K ~0.79-0.86, noisy session). 2027-01-02 round 2 (2.12.13): pp512 0.70-0.97 (first block degraded), tg128 0.92-1.07, tg after 6K 1.07, 16K 1.04-1.06 (pp6144 is not like for like); `llama-server --parallel 4` 4 streams 61.4-65.0 against dotLLM serve 63.0-64.7 tok/s total (tie), 1 stream 1.09-1.11. 2027-01-01 (2.12.7, split indexer + four-wave MQA): 4K **1.05-1.13**, 16K 0.96-1.03 on unthrottled reps, 36K 0.74 with both engines throttled | [2.12](#212-mistral-5-nano-95b-a7b-mxfp4-q8_0-vulkan-strix-halo), [2.12.1](#2121-decode-2517), [2.12.3](#2123-logits-readback-host-overhead-2517-round-2), [2.12.7](#2127-decode-at-depth-split-indexer-four-wave-mqa-2517-round-5), [2.12.13](#21213-second-interleaved-round-against-llamacpp-bbc3aab-and-llama-server---parallel-4-2517-2571-needs-re-measure-item-20-2027-01-02) |
 | Mistral 5 Nano 95B-A7B unsloth UD-Q4_K_XL (`nemochonk`, split) | Vulkan, Strix Halo 8060S | pp512 / tg128 (2026-12-31, 3 alternating rounds, noisy box) | 1.02-1.10 / 1.00-1.01 | [2.12.5](#2125-unsloth-ud-q4_k_xl-split-gguf-2525) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo 8060S | pp512 / pp2048 / tg128 | 0.86 / 0.72 / 0.94-0.96 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
 | LFM3-1.7B Q8_0 | Vulkan, Strix Halo | pp16384 / pp32768 / tg @32K | before #1572: **0.31 / 0.21 / 0.47**; after the sliding-window fix and #1666 (contended session, 2.10): ~0.5-0.63 / ~0.46-0.48 / ~1.1 | [2.10](#210-liquid-ai-lfm3-17b-q8_0-vulkan-strix-halo) |
@@ -1483,7 +1483,149 @@ The long prompt finishes about 0.3-0.6 s later; the five texts (four streams and
 
 Before, the short request waited for the whole long prompt (its first token arrived within 0.1-1 s of the long prompt's); after, it is served within 1-2 chunk times (a step is one carried chunk plus the new prompt's prefill). The long prompt's own first token is unchanged within the run-to-run and thermal spread (12.1-13.6 s against 12.0-15.8 s). Both arms' short-request texts are identical.
 
+#### 2.12.13 Second interleaved round against llama.cpp `bbc3aab`, and `llama-server --parallel 4` (#2517, #2571, needs-re-measure item 20; 2027-01-02)
+
+Source: 2027-01-02 17:25-18:31 UTC, the same session as 2.13.1 (driver 32.0.32031.5009, ResourceLock `gpu` + `cpu-bench` held, census before and after every block: idle Docker Desktop, `vmmemWSL` and `ollama` only). dotLLM `origin/dev` `3658ad11c` (Release CLI), llama.cpp
+`bbc3aab (179)` (`C:\Development\llama.cpp-nemochonk\build-vk`; a `llama-server` target was added to that build for this round with `-DLLAMA_BUILD_SERVER=ON`, ggml untouched). File `Mistral-5-Nano-95B-A7B-MXFP4-Q8_0.gguf`. Model loads 30-45 s (page cache warm). Each bench block started at an ACPI zone of 56.9-61.9 C
+(waited to <= 62 C, up to 420 s); a run heats the box by 10-25 C by its end. dotLLM `bench --device vulkan` with its default warm-up rep (excluded, as llama-bench's own warm-up is); llama.cpp `llama-bench -ngl 99` (no `-fa`, the build's default), 2-3 reps. Order, alternating: D La Lb Db Dc | Dc Db Lb La Da (a: pp512 random ids + tg128; b: pp6144 (tiled seed for dotLLM, random for llama.cpp, as in 2.12.8) + tg128 after it;
+c: the 16,384-token depth).
+
+| figure | dotLLM round 2 | llama.cpp `bbc3aab` round 2 | dotLLM / llama.cpp | round 1 (2.12.8) |
+|---|---|---|---|---|
+| pp512 (random ids) | 418 (reps 404-610) in the first block, 580 (579-624) in the last | 597.9 +/- 5.9, 600.2 +/- 4.9 | **0.70 and 0.97** by block median | 0.92 |
+| tg128, depth 0 | 28.4 (27.8-30.3) first block, 33.4 (32.9-33.6) last | 31.0 +/- 0.1, 31.1 +/- 0.2 | 0.92 and **1.07** | 1.07 |
+| pp6144 (**not like for like**: dotLLM tiled seed, llama.cpp random ids; the tiled prompt flatters a MoE, 2.12.8 and the prompt-source note) | 597.8 (595.8-599.8), 593.4 (591.6-595.2) | 564.9 +/- 0.3, 598.9 +/- 1.7 | 1.06, 0.99 (not a like-for-like ratio) | 0.88-0.95 (same caveat) |
+| tg128 after a 6,144-token prompt | 31.0 (31.0-31.1), 30.9 (30.9) | 28.9 +/- 0.9, 29.0 +/- 0.9 (`-d 6144`) | **1.07** | 1.10 |
+| tg128 at 16,384 depth | 30.0 (29.9-30.0), 30.4 (30.3-30.4) | 28.7 +/- 0.2, 28.9 +/- 0.1 | **1.04-1.06** | 0.96 |
+| pp36000, tg128 after 36K | not run (time) | not run | - | 0.95, 1.19 (not like for like) |
+
+- **The first dotLLM pp512 / tg128 block is a degraded one, and is kept.** It started at 56.9 C, right after a session of Qwen4 work (the Mistral file's load took 45 s); its warm-up rep and all three timed reps were slow (pp512 404-610, tg128 27.8-30.3) and its 6K and 16K
+  siblings ran at full speed. Its cause was not established (a first-run-after-cache-eviction effect is the guess; the start temperature was the lowest of the session). Read pp512 as **0.70-0.97** and tg128 as **0.92-1.07**; the last block is the clean one and agrees with round 1 (pp512 607.2 then, 580-624 now; tg128 33.5 then, 33.4 now).
+- Decode at depth is now a lead on all three depths (1.07 / 1.07 / 1.04-1.06); round 1's 16K **0.96** was a single sample with a 27.63 dotLLM decode against 28.83 (its dotLLM decode here is 29.9-30.4, so the round-1 figure was probably a slow-state read; llama.cpp 28.7-28.9 in both rounds).
+  The two rounds use the same llama.cpp binary (`bbc3aab`), so the differences between rounds are the box's state and dotLLM changes since `059facba0` (not enumerated here).
+- Not comparable with 2.12.8's llama.cpp column in one respect: that round's llama.cpp pp512 was 660.75 +/- 9.22 (this round 598-600), as the 2.12 notes say, the box swings about 10 % between sessions.
+
+**`llama-server --parallel 4` against `dotllm serve --no-ui`, 4 concurrent chats** (needs-re-measure item 21). Same client for both (`client.py` of 2.12.10: one streaming `/v1/chat/completions` per stream, four distinct short chat prompts, `max_tokens` 200, temperature 0; the delta of content or reasoning content each counts as one token;
+the model emits reasoning first). dotLLM: `serve <gguf> --no-ui --device vulkan --ctx-size 4096 --keep-alive 7200`; llama.cpp: `llama-server -m <gguf> -ngl 99 --parallel 4 -c 16384` (4 slots of 4,096, flash attention and warm-up at the build's defaults), one server process per arm, each arm served one untimed warm-up request, then three 1-stream
+requests, then three 4-stream rounds. Order D L L D, each arm from a cold server start (load 37 s dotLLM, 67-70 s llama.cpp) and an ACPI zone of 60.9-61.9 C at launch; **these are hot-start arms: the zone read 68-69 C when the timed requests began**, for both engines alike.
+
+| | dotLLM (2 servers) | llama.cpp `bbc3aab` (2 servers) |
+|---|---|---|
+| 1 stream, total tok/s incl. prefill (decode-only) | 32.4-32.9 (33.6-34.2) | 29.5-29.7 (30.2-30.4) |
+| 1 stream, first token | 0.21-0.25 s | 0.14-0.18 s |
+| 4 streams, total tok/s incl. prefill, rounds 1-3 | 63.0, 63.3, 63.8 / 64.0, 64.4, 64.7 | 42.9, 64.4, 64.4 / 61.4, 65.0, 65.0 |
+| 4 streams, decode-phase total tok/s | 65.2-67.0 | 66.4-67.3 |
+| 4 streams, per-stream tok/s | 15.7-17.0 (the slowest stream 15.7-16.2) | 16.6-16.8 (all four equal) |
+| 4 streams, first token of the slowest stream | 0.55-0.58 s on round 1, 0.35-0.36 s after | 6.75 s and 1.13 s on round 1 (cold), 0.37-0.39 s after |
+
+- **At 4 streams the two engines tie on total throughput: dotLLM 63.0-64.7 against llama.cpp 61.4-65.0 (0.97-1.05x; 0.98-1.00x on the repeat rounds 2-3, 64.4-64.7 against 64.4-65.0).** dotLLM leads a single stream by 1.09-1.11x (32.4-32.9 against 29.5-29.7). llama.cpp's decode-phase total is 1-3 % above dotLLM's at 4 streams (66.4-67.3 against 65.2-67.0);
+  llama.cpp's first 4-stream round after start is slow to first token (6.75 s and 1.13 s; its graph and pipelines for a new batch shape), which the second and third rounds do not show (cause not attributed); dotLLM's first round has a smaller one (0.55-0.58 s).
+- dotLLM's per-stream rates are not uniform (the last stream 15.7-16.2 against 16.3-17.0 for the others; cause not investigated); llama.cpp's four streams are identical to 0.1 tok/s.
+- The external figure quoted in 2.12.9-2.12.12 (about 65 tok/s total at 4 streams, 17 tok/s each, another OS and driver) is confirmed as a same-box reference: **llama.cpp 4 streams here 61.4-65.0 total, 16.6-16.8 each**. The 2.12.10 target ">= 65 tok/s" is met by llama.cpp in its repeat rounds and by dotLLM in the cooler runs of 2.12.12, not in the interleaved ones; dotLLM's 4-stream total is now **a tie with `llama-server --parallel 4`, within the 5 % noise of the box**.
+- Not run: 2 and 8 streams on llama.cpp, long-prompt mixes, `--parallel 4` with `-np` slots at a larger context, the K-quant file (per-row forwards by default for dotLLM, 2.12.10).
+
 ### 2.13 Qwen4-35B-A3B UD-Q4_K_M, decode at depth, Vulkan, Strix Halo
+
+#### 2.13.1 Re-baseline against llama.cpp `bbc3aab` (issue #2239 step 0, 2027-01-02)
+
+Source: issue #2239, Fable review 1.1 / 1.3 / 1.4 / 1.5, 2027-01-02 15:50-17:40 UTC. Every ratio in 2.13.2 and in the 2026-12 scoreboards on #2239 is against llama.cpp
+`c3e91d61` (2026-12-04); upstream has since landed fused MoE expert kernels, command-buffer reuse and the density-gated `MUL_MAT_VEC_ID` (up to 64 tokens), so this
+section repeats the protocol against llama.cpp `bbc3aab` (2026-12-23, build 179; the tree that produced 2.12, `llama-bench` and a `llama-server` target built from it with
+`-DLLAMA_BUILD_SERVER=ON`, no ggml rebuild), **and against `c3e91d61` in the same blocks** so the upstream change is measured and not inferred across dates.
+
+- dotLLM `origin/dev` `3658ad11c` (Release; CLI `rel-3658ad11`), model `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_M` (two shards, 32.76 GiB), MTP sidecar `mtp-Qwen4-35B-A3B-Q8_0.gguf`.
+  llama.cpp `-ngl 99 -fa 1` (server: `-fa on -c 4096 -np 1 --no-warmup`); llama-server MTP = the model's embedded block, `--spec-type draft-mtp --spec-draft-n-max K`.
+- AMD Radeon 8060S, driver 32.0.32031.5009 (Adrenalin 26.12.1, driver date 2026-12-13, **installed 2026-12-18 16:08** per `setupapi.dev.log`: the driver of 12-30 and of today, **not** of the 12-14 scoreboard, whose driver was not recorded). CPU threads: the engines' defaults (dotLLM 0 = auto, llama.cpp default).
+  Single box, ResourceLock `gpu` + `cpu-bench` held for the whole session, a census before and after every block: only idle Docker Desktop, `vmmemWSL` and `ollama` (PID 4840, idle, no model) were ever
+  present; no foreign dotnet, llama or test process. Every block started at an ACPI zone of 55.9-61.9 C (waited to <= 62 C; one hot-start arm noted below).
+- dotLLM instruments: the resident `Qwen4ExpRowProbe` (`pf 512` on random ids = llama-bench's stream; `decab` = 1-row decode steps on a growing context, both arms set to the same value so the two arms are
+  a noise control; `fwd N`), F16 KV (llama.cpp's KV type); and the CLI (`bench`, `run`, default KV = tq8). The probe's figures are forward walls, not end to end. Probe blocks include no warm-up except where they say so
+  (`pf` discards one warm-up rep; the `decab` steps follow 4 untimed steps). llama-bench discards its own warm-up.
+- Blocks interleaved dotLLM (D) / new llama.cpp (N) / old llama.cpp (O): D N O | O N D | D N O for plain, 3 blocks per engine; depth D N O | O N D | D D N O; 60-180 s between blocks, each block under 3 minutes of GPU work.
+  Raw output: the session scratch dir (`rb/results.log`, `rb/census.log`).
+
+**Plain vs plain** (ratio > 1 = dotLLM faster; "old" = `c3e91d61` in the same session):
+
+| workload | dotLLM | llama.cpp `bbc3aab` | llama.cpp `c3e91d61` | dotLLM / `bbc3aab` | dotLLM / `c3e91d61` |
+|---|---|---|---|---|---|
+| tg128, depth 0 (probe 1-row step, F16 KV, 128 steps x 3 blocks) | 48.9-49.2 tok/s (20.33-20.44 ms) | 39.4 (+/- 4.2, the first block), 46.3, 48.9 | 42.1, 42.6, 43.7 | **1.00-1.06** (1.24 against the 39.4 block) | 1.13-1.16 |
+| tg64, depth 0 (the depth runs) | - | 47.4, 48.1, 48.4 | 44.3, 44.7, 44.9 | - | - |
+| tg64 @ 8192, random ids (probe, F16 KV) | 42.8-43.1 (23.2-23.4 ms) | 38.1 (+/- 3.2), 42.0, 42.5 | 38.9, 39.2, 39.6 | **1.01-1.13** | 1.08-1.11 |
+| tg64 @ 16384, random ids (probe, F16 KV) | 42.4-43.0 (23.3-23.6 ms) | 41.2, 41.6 | 38.3, 38.7 | **1.02-1.04** | 1.10-1.12 |
+| tg64 at 0 / 8192 / 16384, **CLI default path** (`bench --depth-list 0,8192,16384`, tq8 KV, tiled seed, 2 processes x 3 reps) | 48.2-48.9 / 46.5-46.9 / 45.9-46.3 | 47.4-48.4 / 38.1-42.5 / 41.2-41.6 | 44.3-44.9 / 38.9-39.6 / 38.3-38.7 | **1.00-1.03 / 1.09-1.23 (1.09-1.12 on the two clean blocks) / 1.10-1.12** | 1.07-1.10 / 1.18-1.21 / 1.19-1.21 |
+| pp512, random ids (probe `pf`, 3 reps x 2 per block) | 1083-1132 (block medians 1112, 1102, 1117) | 1042, 1170, 1331 | 1086, 1144, 1155 | **0.83-1.07, median 0.95** (pairs: 1.07, 0.95, 0.83) | 0.95-1.02 |
+| tg128 end to end (CLI `run --no-mtp`, tq8 KV, 4 prompts x 2 processes; llama-server plain, 4 prompts x 2 reps x 3 servers) | 47.9-48.7 | 45.7-47.9 | - | **1.00-1.07** | - |
+
+- **Upstream moved.** On the same box and session, `bbc3aab` decodes about 6-12 % faster than `c3e91d61` at depth 0 (tg128 46.3-48.9 against 42.1-43.7; tg64 47.4-48.4 against 44.3-44.9) and at depth 7-9 % faster at 16K (41.2-41.6 against 38.3-38.7) and about 6-9 % at 8K on its two clean blocks (42.0-42.5 against 38.9-39.6; the third block read 38.1 +/- 3.2). Its pp512 is not separable from the old build's in this noise (1042-1331 against 1086-1155).
+  The 2026-12-14 "1.02-1.06 plain" lead and the 12-30 "1.08-1.22 at 8K" lead are therefore **ties to small leads against current llama.cpp**: plain decode is a tie, decode at depth a lead of 1-13 %.
+- **The llama.cpp `bbc3aab` arm is noisy.** Three llama-bench blocks of the same binary read 1042 / 1170 / 1331 (pp512) and 39.4 / 46.3 / 48.9 (tg128); the first block (39.4 +/- 4.2) had slow reps inside it. A 2-block smoke
+  before the interleaved blocks read 1204 / 49.14. dotLLM's three probe blocks read 1083-1132 and 48.9-49.2. Quote ranges, not the best pair.
+- **Confound 1.3, resolved as far as the data go.** (a) Like for like (tg64), the `c3e91d61` binary reads 44.2-45.4 at depth 0 and 37.3-39.9 at 8K on 12-30 and 44.3-44.9 and 38.9-39.6 today: **no swing between 12-30 and now**. The drop is a step between 12-14 (tg 46.3-46.7, d8192 43.7-44.1) and 12-30 that has persisted.
+  The installed driver (32.0.32031.5009) dates from **2026-12-18**, after the 12-14 scoreboard and before 12-30; the 12-14 driver was not recorded, so the step coincides with a driver change but that is not shown to be its cause. dotLLM's own 1-row step moved by less than 2 % across the same sessions (12-14 probe 21.0-21.4 ms,
+  12-30 `decstage` 20.86 ms, today 20.3-20.4 ms in `decab`; different probe commands, so only roughly comparable), which is why the 12-30 ratios rose without a dotLLM speed-up. The 12-30 ratios against `c3e91d61` are valid as same-session ratios; against the current upstream they are superseded by the table above.
+  (b) **Random ids against the tiled seed make no difference to dotLLM's decode**: at 8192 the probe's steps on a random-id context read 23.29, 23.29, 23.20 ms
+  (42.8-43.1 tok/s) and on the tiled seed 23.38, 23.19, 23.22 ms (42.7-43.1), 3 blocks each (the two arms of each `decab` are the same setting, so they also bound the noise: within 0.3 %). The 12-30 `decstage` rows of 2.13.2
+  (21.51 ms random, 22.26 ms tiled at 8K) are GPU-timestamp sums of a different command, so they are not comparable with these walls. The CLI `bench --depth` figures of 2.13.2 (tiled seed) were not re-run as such in this round, but the CLI default-path row above (tiled seed, tq8) agrees with the random-id probe at depth.
+
+**Default CLI path as a whole** (`dotllm run --device vulkan --mtp-head <Q8_0 sidecar> --temp 0 -n 128`, no other flag: adaptive K + suffix automaton + M2 + greedy pin, tq8 KV, one cold process per prompt, 3 processes per prompt;
+llama-server `cache_prompt=false`, `top_k 1`, raw `/completion`, 128 tokens, 2 reps per prompt over 3 (plain) or 3 (K=2) servers). The prompts are the four `Qwen4ExpRowProbe` prompts of the 12-14 scoreboard. Draft counts are non-zero on every dotLLM prompt
+(accepted/drafted 78/98, 70/98, 74/101, 67/100) and every device line says `vulkan`.
+
+| prompt | dotLLM default | dotLLM `--speculative-k 2` | dotLLM `--no-mtp` | llama.cpp default (no speculation) | llama.cpp `draft-mtp` K=2 (accepted/drafted) | llama.cpp `draft-mtp` K=3 | default / llama default | default / llama K=2 |
+|---|---|---|---|---|---|---|---|---|
+| 0 | 67.2-70.0 | 68.9-69.5 | 47.9-48.4 | 46.8-47.9 | 56.3-61.4 (70/112) | 39.5-53.4 | 1.40-1.50 | 1.09-1.24 |
+| 1 | 62.4-62.9 | 62.2-62.6 | 48.0-48.4 | 45.7-47.1 | 57.1-61.3 (71/110) | 51.9-56.5 | 1.32-1.38 | 1.02-1.10 |
+| 2 | 65.2-66.1 | 65.8-66.2 | 48.3 | 45.7-47.1 | 63.3-68.1 (77/100) | 55.6-59.5 | 1.38-1.45 | 0.96-1.04 |
+| 3 | 60.1-60.5 | 59.7-60.2 | 48.1-48.7 | 45.7-46.9 | 60.5-64.8 (74/106) | 53.5-55.0 | 1.28-1.32 | **0.93-1.00** |
+| mean | about 64.4 | about 64.6 | about 48.3 | about 46.5 | about 61.7 | about 53 | **about 1.38** | **about 1.04** |
+
+- llama.cpp `draft-mtp` is supported by this build and works on this model (embedded block, no refusal); its best setting here is K=2 (its default K=3 is 10-15 % lower, and prompt 0 at K=3 is 39.5 on the first rep). The 12-14 figures were dotLLM 1.28-1.49x
+  llama's default and about 1.11x its K=2; the default-vs-default lead is about the same (1.28-1.50), and **the lead over llama.cpp's best setting is to about 1.04 on average, a tie, with prompt 3 slightly behind (0.93-1.00) and prompt 0 ahead (1.09-1.24)**:
+  llama.cpp's K=2 MTP mean went from about 56.9 (12-14, `c3e91d61`) to about 61.7 tok/s (+8 %), dotLLM's default rose on prompt 0 (44.9 on 12-14, 67-70 now: the greedy pin and M2) and is otherwise where it was.
+- The CLI default no longer loses to its own plain on any prompt (prompt 0 was 0.96x on 12-14; now 1.40x `--no-mtp`), and `--speculative-k 2` is the same as the default within 1 % with identical accepted/drafted counts on all six runs (the default's effective K is not printed in `--json` mode; the two columns may be the same path).
+- llama.cpp's second rep on every server was 5-8 % below its first (56.3-57.3 against 60.1-61.4 on prompt 0): read the ranges, not the first rep.
+- Not run: a K=4 llama.cpp arm, and a long-prompt / copy-heavy prompt (the suffix-automaton path on the code-edit prompt).
+
+**Row-count table** (ms for an N-token forward after a 16-token context, random ids unless noted). dotLLM has two instruments here, and they differ by a first-forward-on-a-fresh-state cost of about 2.7 ms at 1 row growing to 4.5 ms at 5 rows: **steady state** = `decab` with `PROBE_ROWS=N` (32 consecutive N-row steps on a growing context, both arms the same setting, median, 1 block; this is the like-for-like instrument, and at 1 row it is the same as the decode figures above), and **fresh state** = `fwd N` (fresh state per rep, median of 15, 2 blocks), which is what the 12-14 table used (on the default real text). llama.cpp = N / `llama-bench -p N -n 0` t/s, 5 reps, 2 blocks each. A first probe attempt right after process start (no warm-up) was erratic (medians 30-68 ms, min as below) and is discarded; the figures below are from a warmed process.
+
+| N | dotLLM steady state | dotLLM fresh state, random ids | dotLLM fresh state, real text (the 12-14 basis) | llama.cpp `bbc3aab` | llama.cpp `c3e91d61` | steady state / `bbc3aab` (< 1 = dotLLM faster) |
+|---|---|---|---|---|---|---|
+| 1 | 20.4-20.5 | 23.1-23.2 | 20.8 | 21.0-21.2 | 22.3-22.4 | **0.96-0.97** |
+| 2 | 24.1-24.2 | 27.7-27.9 | 25.0 | 24.0-24.2 | 25.7-25.9 | 1.00 |
+| 3 | 26.9 | 31.1-31.4 | 27.9 | 26.2-26.6 | 28.6-30.5 | 1.01-1.03 |
+| 5 | 31.4-31.6 | 36.0-36.3 | 33.5 | 36.2-36.3 | 38.7-39.1 | **0.87** |
+| 8 | 39.5-39.9 | 44.3-44.4 | 42.5 | 60.9-62.6 | 48.6-48.7 | **0.63-0.66** |
+| 12 | not measured | 60.6-61.4 | - | 51.6-52.2 | 118.4-118.5 | fresh-state 1.16-1.19 |
+| 15 | not measured | 70.6-71.4 | - | 56.5-57.3 | 123.9 | fresh-state 1.23-1.26 |
+| 16 | 62.7-63.2 | 66.1-66.4 | - | 58.0-58.1 | 123.9-124.3 | **1.08-1.09** |
+| 24 | not measured | 103.4-103.7 | - | 70.0-70.9 | 135.9-137.2 | fresh-state 1.46-1.48 |
+| 32 | 107.4-107.8 | 109.7-110.0 | - | 83.7-84.0 | 144.3-144.5 | **1.28-1.29** |
+
+- **The earlier "3- and 5-row walls are 1.3-4.1 ms above 12-14" is an instrument effect, not a regression:** on the 12-14 basis (real text, fresh state) the same probe reads 20.8 / 25.0 / 27.9 / 33.5 / 42.5 ms for 1 / 2 / 3 / 5 / 8 rows, against 12-14's 21.0-21.4 / 26.5 / 27.8-29.8 / 32.2-33.1 / 47.5. Random ids route to more distinct experts than the tiled prompts (2.13 prompt-source note), which costs a few ms at 3-8 rows.
+- Against `c3e91d61` dotLLM led from 5 rows up; against `bbc3aab` it is **ahead at 1 row (3-4 %), tied at 2-3 rows, ahead at 5 and 8 rows** (llama.cpp's fused-expert path runs to 8 tokens and is slower than its own old build at 8 rows, 60.9-62.6 ms against 48.6-48.7, then drops to 51.6 ms at 12 rows on its `MUL_MAT_VEC_ID` density gate) and **trails from 16 rows: 1.08-1.09x at 16, 1.28-1.29x at 32**
+  (the fresh-state 12-24-row rows trail by 16-48 %, about 3 ms of which is the fresh-state cost). dotLLM's steady-state curve is about 2.8 ms per row from 16 to 32 rows; llama.cpp's is about 1.6.
+- llama.cpp's 16-32-row forward is 1.1-1.3x cheaper than dotLLM's, so #2390 (wide copy rounds) has a measured comparator: a 32-row forward costs llama.cpp about 84 ms against dotLLM's 108 ms.
+
+**Cold first prefill** (review 1.5; `dotllm bench -p 512 -n 1 -r 6 --warmup 0 --random-ids --cache-type-k f16 --cache-type-v f16`, a fresh process per arm, model loaded first (about 21 s); llama-server started with `--no-warmup` (**not its default**, so its first-request figure is the no-warm-up case), six successive 512-token random-id `/completion` requests, `cache_prompt=false`; numbers only):
+
+| arm | rep 1 | rep 2 | rep 3 | rep 4 | rep 5 | rep 6 |
+|---|---|---|---|---|---|---|
+| dotLLM process 1 (tok/s) | 1013 | 1037 | 1052 | 1054 | 1054 | 1049 |
+| dotLLM process 2 | 1013 | 992 | 1057 | 1050 | 1051 | 1043 |
+| dotLLM process 3 | 1016 | 1024 | 1040 | 1059 | 1040 | 1056 |
+| llama-server 1 | 272 (1885 ms) | 1137 | 1135 | 1131 | 1141 | 1128 |
+| llama-server 2 | 391 (1309 ms) | 1131 | 1137 | 1143 | 1131 | 1139 |
+| llama-server 3 | 383 (1336 ms) | 1134 | 1141 | 1154 | 1155 | 1159 |
+
+dotLLM's first prefill after load is 1013-1016 tok/s against 1040-1059 steady state (3-4 % low; the 12-14 block A1 read 910-948 against 1244-1268, 0.73-0.76 of steady, so the ramp is no longer visible in this CLI run; whether that is a load-time warm-up or the session was not established). llama-server's first
+request after start with `--no-warmup` is 0.24-0.34 of its steady state (272-391 tok/s, 1.3-1.9 s for 512 tokens; not attributed, and its default warm-up would remove part of it). The CLI steady figure (1040-1059) is 5 % below the probe's 1083-1132: a different instrument (not investigated). No fix attempted.
+
+**Scoreboard, plainly** (2027-01-02, this box, against current llama.cpp `bbc3aab`): dotLLM **leads** on the default CLI path against llama.cpp's default (1.28-1.50x), on decode at 8K and 16K (1.01-1.13x and 1.02-1.04x F16; 1.09-1.23x and 1.10-1.12x on the CLI's tq8 path), and on 1-, 5- and 8-row forwards (0.96-0.97, 0.87, 0.63-0.66 of llama.cpp's ms; the 8-row figure is a cliff in llama.cpp's fused-expert path); **ties** on plain decode at depth 0 (1.00-1.06x), on 2-3-row forwards and on MTP against MTP at K=2 (about 1.04x mean, 0.93-1.24x by prompt);
+**trails** on pp512 (median 0.95x, range 0.83-1.07x in a noisy arm) and on 16-32-row forwards (1.08-1.09x and 1.28-1.29x in ms). The 0.47x / 0.83x in the #2239 title and the 1.02-1.22x rows above are stale in both directions.
+
+#### 2.13.2 Decode at depth against llama.cpp `c3e91d61` (2026-12-30; ratios superseded by 2.13.1)
+
+**Read 2.13.1 first.** The ratios below are against llama.cpp `c3e91d61`, which decodes 8-12 % slower than `bbc3aab` on this box; against `bbc3aab` the same 8K rows are ties to leads of 1-13 % (F16 KV) and 9-23 % (tq8 CLI).
 
 Source: issue #2239 (the 8K decode item), 2026-12-30 12:40-13:12 UTC. Model: `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_M` (two shards). dotLLM `origin/dev`
 `d4f03412b`, Release, `DotLLM.Cli bench --device vulkan -p 16 -n 64 -r 3 --depth-list 0,4096,8192 --cache-type-k X --cache-type-v X` with X = `f16` or
@@ -1572,5 +1714,6 @@ Gaps and stale rows, each of which a reader could mistake for a current figure:
     has the batch >= 32 offload (read only in `79513e8`); add a CPU-only Glimmer A/B (`-dev none` vs `--device cpu`) before attributing
     any prefill gap to the CPU tail; and a llama.cpp CUDA arm once a build that reads the file's pre-tokenizer exists.
 19. **Neutrino-2 CPU kernel bench, same-tier control arm** (4.6, #2546): `Neutrino2KernelBench` shows 0.36 against 0.115-0.149 ns/w for identical nf4 Mac code under two tier labels. Add an ABBA same-tier-twice arm and report its spread before quoting a per-tier nf4 speed-up.
-20. **Mistral 5 Nano Vulkan vs llama.cpp, second interleaved round, and 4-way concurrent serving** (2.12.8): one round only (pp512 0.92x, tg128 1.07x, tg after 6K 1.10x, 16K 0.96x, pp36000 0.95x); the llama.cpp 36K decode ran hot (23.49 tok/s), so the 1.19x there is not like for like; `llama-server -np 4` and `dotllm serve --no-ui` with four streams were not run.
-21. **Mistral 5 Nano concurrent serving** (2.12.9, #2571): serialised today (33 tok/s total at 1-8 streams). Re-measure against llama.cpp Vulkan `llama-server --parallel 4` on this box (the 26-30 and 17 x 4 figures come from other hardware and OS), and again after a batched forward lands.
+20. **Mistral 5 Nano Vulkan vs llama.cpp** (2.12.8, 2.12.13): round 2 done on 2027-01-02 (pp512 0.70-0.97 with a degraded first block, tg128 0.92-1.07, tg after 6K 1.07, 16K 1.04-1.06; pp6144 was tiled-seed against random ids, not like for like). Still open: pp36000 and tg after 36K like for like (both engines hot in round 1), a third pp512 / tg128 block to settle the degraded first dotLLM block, and the UD-Q4_K_XL file (2.12.5) against `bbc3aab`.
+21. **Mistral 5 Nano concurrent serving** (2.12.9-2.12.13): `llama-server --parallel 4` measured on the same box on 2027-01-02 (4 streams 61.4-65.0 total, dotLLM 63.0-64.7, a tie; 1 stream 29.5-29.7 against 32.4-32.9). Still open: 2 and 8 streams on llama.cpp, a long-prompt mix, and the K-quant file (per-row forwards by default for dotLLM).
+22. **Qwen4-35B-A3B against llama.cpp** (2.13.1): re-baselined on 2027-01-02 against `bbc3aab`; upstream masters after 2026-12-23 are not covered. Open: MTP against MTP at depth (the draft head attends densely); a llama.cpp `draft-mtp` K=4 arm and a copy-heavy / code-edit prompt for the suffix-automaton path; steady-state 12-, 15- and 24-row forwards (only 1-8, 16 and 32 rows were measured that way); a CUDA arm (nothing here ran on the RTX 3060); pp512 on real text like for like (the noisy llama.cpp pp512 arm makes 0.83-1.07 unresolved).
