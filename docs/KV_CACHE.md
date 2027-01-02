@@ -481,7 +481,7 @@ why; it is never served by another cache (#1888).
   (1-15 rows, one KV head per workgroup, centroid table in LDS, the K norm scales the finished score and the V norm folds into the softmax weight),
   `qsa_dense_flash_kvtq_nosplit` (prefill below the QSA budget) and `qsa_attention_cm_kvtq` (prefill past it; 16 or more rows); the two matrix kernels decode
   codes into the bounded F16 LDS tile (never a wider stored copy). Switches back to the scalar twin for A/B: `DOTLLM_VK_QSA_GQA_TQ=0`,
-  `DOTLLM_VK_QWEN4EXP_DENSE_FLASH_TQ=0`, `DOTLLM_VK_QSA_CM_TQ=0`. CUDA `q4e_qsa_attention_tq`. No fallback to another format on any backend.
+  `DOTLLM_VK_QWEN4EXP_DENSE_FLASH_TQ=0`, `DOTLLM_VK_QSA_CM_TQ=0`. CUDA: the grouped `q4e_qsa_attention_gqa_tq{4,8}_d{64,256}` (one block per row, KV head and channel slice; every K / V vector decoded once per KV head and used for all G query heads; online softmax over 64-key tiles, F32 accumulation, no stored partials, 15.7 KB shared memory per block at the real budget; #2299 S1, `DOTLLM_CUDA_QSA_GQA=0` opts out) with the scalar `q4e_qsa_attention_tq` as reference and fallback for other bit widths or head dims. No fallback to another format on any backend.
 - `serve` runs the rules before the weights load (`ServerStartup.PreLoadTurboQuantRefusal`) and after (`PostLoadTurboQuantRefusal`: the
   backend an `auto` device landed on, the host's `IModel.SupportsInPlaceTurboQuant`, an attaching MTP head). `run`, `chat` and `bench`
   share `TurboQuantKv` (parse, pre- and post-load refusal, cache factory) with `serve`.

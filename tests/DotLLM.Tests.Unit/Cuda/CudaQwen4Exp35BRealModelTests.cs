@@ -491,7 +491,7 @@ public sealed unsafe class CudaQwen4Exp35BRealModelTests(ITestOutputHelper outpu
         Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_Q4E_TQ_BENCH") == "1", "set DOTLLM_Q4E_TQ_BENCH=1 to run the TurboQuant decode A/B");
         SkipUnlessReady("wiki-c8192.kld", out string ptx);
         var r = Inkling2RealModelTests.LoadKlRef(Path.Combine(Qwen4Exp35BRealModelTests.OracleDir, "wiki-c8192.kld"))!;
-        const int Ctx = 4352, Depth = 4096;
+        const int Ctx = 4608, Depth = 4096;
         double Med(List<double> x) { x.Sort(); return x[x.Count / 2]; }
         foreach (int bits in new[] { 0, 8, 4 })
         {
