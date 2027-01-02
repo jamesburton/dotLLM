@@ -747,12 +747,13 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
     /// <summary>Launch fusion of the single-row decode step (#2542): independent launches of one kernel are batched over the grid's z axis (bit-identical to separate launches). <c>DOTLLM_N2_CUDA_FUSE=0</c> turns it off at load.</summary>
     internal bool FuseDecode { get; set; }
 
-    /// <summary>The single-row (T = 1) trellis gate / up and down kernels of the Neutrino-2 host (#2542; bit-identical to the general kernels). <c>DOTLLM_N2_CUDA_TRELLIS_R1=0</c> turns it off at load. False for a host without them.</summary>
-    /// <summary>Whether the loaded kernels and device can run the single-row trellis kernels; the number of single-row launches issued so far (test observation; graph replays are not counted).</summary>
+    /// <summary>Whether the loaded kernels and device can run the single-row trellis kernels.</summary>
     internal bool SingleRowTrellisAvailable => _n2k?.SingleRowAvailable ?? false;
 
+    /// <summary>The number of single-row trellis launches issued so far (test observation; graph replays are not counted).</summary>
     internal long SingleRowTrellisLaunches => _n2k?.SingleRowLaunches ?? 0;
 
+    /// <summary>The single-row (T = 1) trellis gate / up and down kernels of the Neutrino-2 host (#2542; bit-identical to the general kernels). <c>DOTLLM_N2_CUDA_TRELLIS_R1=0</c> turns it off at load. False for a host without them.</summary>
     internal bool SingleRowTrellis { get => _n2k?.SingleRowTrellis ?? false; set { if (_n2k is not null) _n2k.SingleRowTrellis = value; } }
 
     private bool CanBatchControl(int T) => FuseDecode && T == 1 && _nu2 is not null && _lora is null;
