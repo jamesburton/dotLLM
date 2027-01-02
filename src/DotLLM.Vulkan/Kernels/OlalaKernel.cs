@@ -31,8 +31,7 @@ internal sealed class OlalaKernel : IDisposable
     /// <param name="buffers">Storage-buffer bindings 0..buffers-1.</param>
     /// <param name="pushWords">Number of 32-bit push-constant words.</param>
     /// <param name="spec">Specialization constants for ids 0, 1, ...</param>
-    /// <param name="requiredSubgroupSize">Non-zero pins the pipeline to this wave width (VK_EXT_subgroup_size_control); 0 = the driver default.</param>
-    public OlalaKernel(VulkanDevice device, string spvDir, string name, int buffers, int pushWords, ReadOnlySpan<uint> spec = default, uint requiredSubgroupSize = 0)
+    public OlalaKernel(VulkanDevice device, string spvDir, string name, int buffers, int pushWords, ReadOnlySpan<uint> spec = default)
     {
         string path = Path.Combine(spvDir, name + ".spv");
         if (!File.Exists(path))
@@ -46,7 +45,7 @@ internal sealed class OlalaKernel : IDisposable
         {
             Span<VkDescriptorBinding> bindings = stackalloc VkDescriptorBinding[buffers];
             for (int i = 0; i < buffers; i++) bindings[i] = new VkDescriptorBinding((uint)i);
-            _pipeline = _module.CreateComputePipeline("main", bindings, _pushBytes, specConstants: spec, requiredSubgroupSize: requiredSubgroupSize);
+            _pipeline = _module.CreateComputePipeline("main", bindings, _pushBytes, specConstants: spec);
         }
         catch
         {

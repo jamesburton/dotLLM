@@ -307,8 +307,8 @@ public sealed class NemoChonkVulkanRealModelTests
     /// Logit hashes are compared across arms at every depth.
     /// </summary>
     /// <summary>
-    /// Same-session A/B of the batched decode expert kernels (#2575, report only, <c>DOTLLM_NEMOCHONK_BATCH_AB=1</c>; hold the GPU lock) on ONE loaded model: B streams (default 1,2,4,8 via
-    /// <c>DOTLLM_NEMOCHONK_BATCH_AB_ROWS</c>) decoded greedily as one batched forward per step, arms from <c>DOTLLM_NEMOCHONK_BATCH_AB_ARMS</c> (O = per-row expert kernels, G = expert-grouped, default "OGGO")
+    /// Same-session bench of the batched decode forward (#2575, report only, <c>DOTLLM_NEMOCHONK_BATCH_AB=1</c>; hold the GPU lock) on ONE loaded model: B streams (default 1,2,4,8 via
+    /// <c>DOTLLM_NEMOCHONK_BATCH_AB_ROWS</c>) decoded greedily as one batched forward per step, arms (repeat letters of <c>DOTLLM_NEMOCHONK_BATCH_AB_ARMS</c>, default "OO": one arm, run twice, shows the run-to-run spread; a kernel A/B maps letters to switches)
     /// interleaved for <c>..._ROUNDS</c> rounds, with the wall ms per step, the logits hash (bit-identity across arms) and, when <c>DOTLLM_NEMOCHONK_VK_STAGE_PROFILE=1</c>, the routed-expert stage times.
     /// </summary>
     [SkippableFact]
@@ -317,22 +317,22 @@ public sealed class NemoChonkVulkanRealModelTests
         Skip.IfNot(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_BATCH_AB") == "1", "set DOTLLM_NEMOCHONK_BATCH_AB=1 (report-only bench)");
         using var l = Load();
         var m = l.Model;
+        m.CountSelectionOverlap = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_BATCH_AB_OVERLAP") == "1";
         var tok = GgufBpeTokenizerFactory.Load(l.File.Metadata);
         int[] rowsList = (Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_BATCH_AB_ROWS") ?? "1,2,4,8").Split(',').Select(int.Parse).ToArray();
         int rounds = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_BATCH_AB_ROUNDS"), out int rr) ? rr : 2;
         int steps = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_BATCH_AB_STEPS"), out int ss) ? ss : 64;
         int idle = int.TryParse(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_BATCH_AB_IDLE_S"), out int ii) ? ii : 20;
-        string order = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_BATCH_AB_ARMS") ?? "OGGO";
+        string order = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_BATCH_AB_ARMS") ?? "OO";
         string[] texts = ["The capital of France is", "Write a short poem about the sea and the ships that cross it.", "List three uses of a paperclip:", "In the twentieth century, the history of computing",
             "Explain how a transformer language model predicts the next token.", "The recipe for a good sourdough starts with", "Once upon a time, in a village by the mountains,", "Summarise the causes of the First World War:"];
         foreach (var t in l.File.Tensors.Where(t => t.Name.Contains("exps.weight")).Take(3)) _output.WriteLine($"tensor {t.Name} shape {t.Shape} {t.QuantizationType}");
         int V = m.Config.VocabSize;
-        void Arm(char a) => m.ExpertArmForBench(a);
         try
         {
             foreach (int B in rowsList)
             {
-                foreach (char a in order.Distinct()) { Arm(a); BatchRun(m, tok.Encode, texts, B, 8); }   // warm-up of every arm
+                foreach (char a in order.Distinct()) { BatchRun(m, tok.Encode, texts, B, 8); }   // warm-up of every arm
                 var runs = order.Distinct().ToDictionary(a => a, _ => new List<(double MsStep, ulong Hash, float[] Sample)>());
                 var prof = order.Distinct().ToDictionary(a => a, _ => new Dictionary<string, (double Ms, int Count)>());
                 for (int r = 0; r < rounds; r++)
@@ -340,7 +340,6 @@ public sealed class NemoChonkVulkanRealModelTests
                     Thread.Sleep(idle * 1000);
                     foreach (char a in order)
                     {
-                        Arm(a);
                         m.TakeStageProfile();
                         runs[a].Add(BatchRun(m, tok.Encode, texts, B, steps));
                         foreach (var (lab, ms, cnt) in m.TakeStageProfile()) { prof[a].TryGetValue(lab, out var v); prof[a][lab] = (v.Ms + ms, v.Count + cnt); }
@@ -355,11 +354,11 @@ public sealed class NemoChonkVulkanRealModelTests
                         _output.WriteLine($"    {kv.Key,-14} {kv.Value.Ms / Math.Max(1, prof[a].GetValueOrDefault("embed").Count):F3} ms/step");
                 }
                 foreach (char a in runs.Keys) { var x = runs[order[0]][0].Sample; var y = runs[a][0].Sample; float mx = 0; int nd = 0; for (int q = 0; q < x.Length; q++) { float dd = Math.Abs(x[q] - y[q]); if (dd > 0) nd++; mx = Math.Max(mx, dd); } _output.WriteLine($"B={B} arm {a} vs arm {order[0]}: {nd} of {x.Length} sampled logits differ, max |dlogit| {mx:E2}"); }
-                if (m.EselPairs > 0) { _output.WriteLine($"B={B}: expert selection (row, slot) pairs {m.EselPairs}, distinct experts per layer-step {m.EselUnique} ({100.0 * m.EselUnique / m.EselPairs:F1} % of pairs)"); m.EselPairs = m.EselUnique = 0; }
+                if (m.SelectionPairs > 0) { _output.WriteLine($"B={B}: expert selection (row, slot) pairs {m.SelectionPairs}, distinct experts per layer-step {m.SelectionDistinct} ({100.0 * m.SelectionDistinct / m.SelectionPairs:F1} % of pairs)"); m.SelectionPairs = m.SelectionDistinct = 0; }
                 _output.WriteLine($"B={B}: every run of every arm has the same logits hash: {runs.Values.SelectMany(x => x).All(x => x.Hash == runs[order[0]][0].Hash)}");
             }
         }
-        finally { m.ExpertArmForBench('O'); }
+        finally { m.CountSelectionOverlap = false; }
     }
 
     /// <summary>B prompts prefilled alone, then <paramref name="steps"/> greedy decode steps as one batched forward each (B = 1 runs the single-row path); returns the wall ms per step and a hash over every logits row.</summary>

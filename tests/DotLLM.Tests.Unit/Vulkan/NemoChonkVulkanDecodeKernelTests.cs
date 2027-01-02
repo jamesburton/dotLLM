@@ -267,50 +267,6 @@ public sealed class NemoChonkVulkanDecodeKernelTests
         Assert.True(!(w4 <= 10 * Gate), $"MX_MUT=4 survived on down: {w4:E3}");
     }
 
-    /// <summary>
-    /// #2575: the expert-grouped batched decode down kernel (nemochonk_moe_down_mxfp4_decr_f16, four output rows per workgroup) is BIT-identical to the single-row kernel
-    /// (nemochonk_moe_down_mxfp4_dec_f16) at the production shape (K = 4096, ten weighted slots, so each lane runs several four-task steps), on a bank of random 17-byte-block rows,
-    /// for 1..8 token rows with different experts per row and repeated experts inside a row; and its test-only mutants (row 1 reads the next slot's expert, row 2 sums its tasks in a
-    /// changed order) move the output (the comparison can fail).
-    /// </summary>
-    [SkippableFact]
-    public void GroupedDecodeDown_IsBitIdenticalToSingleRowKernel_AndMutantsFail()
-    {
-        NemoChonkVulkanTests.SkipUnlessGpu();
-        const int Experts = 24, Topk = 10, N = 512, Kdown = 4096;
-        var rng = new Random(2575);
-        var (dnBytes, _) = Bank(rng, Experts, N, Kdown);
-        using var rig = new Rig();
-        uint[] Run(string stem, uint[] spec, int T, uint[] sel, uint[] hw, uint[] swh, int gx)
-        {
-            var bw = rig.Words(PackWords(dnBytes)); var bx = rig.Words(hw); var by = rig.Words([], (T * N + 1) / 2); var bs = rig.Words(sel); var bsw = rig.Words(swh);
-            rig.Run(stem, 5, 4, spec, [N, Kdown, Topk, 0], (uint)gx, (uint)T, bw, bx, by, bs, bsw);
-            return rig.ReadWords(by, (T * N + 1) / 2);
-        }
-        int worstMutDiff = 0;
-        foreach (int T in new[] { 1, 2, 4, 8 })
-        {
-            var h = new float[T * Topk * Kdown]; for (int i = 0; i < h.Length; i++) h[i] = (float)(rng.NextDouble() * 2 - 1);
-            var sel = new uint[T * Topk]; for (int i = 0; i < sel.Length; i++) sel[i] = (uint)rng.Next(Experts);
-            if (T > 1) sel[Topk + 2] = sel[Topk + 5];   // a repeated expert inside one token
-            var selw = new float[T * Topk]; for (int i = 0; i < selw.Length; i++) selw[i] = (float)(0.2 + rng.NextDouble());
-            var hw = PackHalves(h, out _); var swh = PackHalves(selw, out _);
-            var single = Run("nemochonk_moe_down_mxfp4_dec_f16", [1, 0, 0, 0, 0, 0, 1, 0], T, sel, hw, swh, N);
-            var grouped = Run("nemochonk_moe_down_mxfp4_decr_f16", [0, 0, 0, 0, 0, 0, 1, 0], T, sel, hw, swh, N / 4);
-            int diff = single.Where((w, i) => w != grouped[i]).Count();
-            _output.WriteLine($"T={T}: {diff} of {single.Length} LOW-16-bits-of-the-F32-sum words differ between the single-row and the grouped kernel");
-            Assert.Equal(0, diff);
-            foreach (uint mut in new uint[] { 6, 7 })
-            {
-                var m = Run("nemochonk_moe_down_mxfp4_decr_f16", [0, 0, 0, 0, 0, 0, 1, mut], T, sel, hw, swh, N / 4);
-                int md = single.Where((w, i) => w != m[i]).Count();
-                _output.WriteLine($"T={T}: mutant {mut}: {md} words differ");
-                if (T == 8) Assert.True(md > 0, $"mutant {mut} survived: the kernel comparison cannot fail");
-                worstMutDiff = Math.Max(worstMutDiff, md);
-            }
-        }
-    }
-
     // ----------------------------- variants: arms, scalar fallbacks, ties (#2517 review) -----------------------------
 
     private enum Arm { F32, F16, BF16 }

@@ -127,10 +127,6 @@ internal enum NemoChonkVkMutant
     DenseGemmDropLastRow,
     /// <summary>Grouped expert prefill (#2501): the combine weights slot s's row with slot (s + 1) mod top-k's routing weight (an off-by-one on the weight index).</summary>
     GroupedCombineWeightShift,
-    /// <summary>Expert-grouped batched decode (#2575): row 1 of each four-row down group reads the expert of the next slot.</summary>
-    GroupedDecodeWrongSlot,
-    /// <summary>Expert-grouped batched decode (#2575): row 2 of each four-row down group sums its per-lane tasks in a changed order.</summary>
-    GroupedDecodeReducedOrder,
     /// <summary>Grouped expert prefill (#2501): the grouped GEMM drops each tile's local-row offset (an expert's rows 16+ are never computed).</summary>
     GroupedLocalRowBaseDropped,
     /// <summary>Batched decode (#2571): row i's conv carry and SSM state are those of row (i + 1) mod B.</summary>
@@ -591,14 +587,12 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, Dot
 
     // ───────────────────────────── kernels & recording ─────────────────────────────
 
-    private OlalaKernel Kernel(string stem, int buffers, int pushWords, params uint[] spec) => KernelW(stem, buffers, pushWords, 0, spec);
-
-    private OlalaKernel KernelW(string stem, int buffers, int pushWords, uint wave, uint[] spec)
+    private OlalaKernel Kernel(string stem, int buffers, int pushWords, params uint[] spec)
     {
         string name = $"{stem}_{_arm}";
-        string key = name + "|" + string.Join(",", spec) + "|w" + wave;
+        string key = name + "|" + string.Join(",", spec);
         if (!_kernels.TryGetValue(key, out var k))
-            _kernels[key] = k = new OlalaKernel(_device, _spvDir, name, buffers, pushWords, spec, wave);
+            _kernels[key] = k = new OlalaKernel(_device, _spvDir, name, buffers, pushWords, spec);
         return k;
     }
 
@@ -775,11 +769,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, Dot
 
     /// <summary>Test hook (#2517): routed-expert projections (up and down each count one) recorded through the one-lane-per-block kernels since construction.</summary>
     internal long MxDecDispatches { get; private set; }
-    private static readonly bool s_eselStats = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_ESEL_STATS") == "1";
-    internal long EselPairs, EselUnique;
-    private const int MxUpRowsPerGroup = 8, MxDownRowsPerGroup = 1, MxGroupedDownRows = 4;
-    /// <summary>Test hook (#2575): routed-expert projections recorded through the expert-grouped batched decode kernels since construction.</summary>
-    internal long GroupedDecodeDispatches { get; private set; }
+    private const int MxUpRowsPerGroup = 8, MxDownRowsPerGroup = 1;
 
     /// <summary>
     /// Opt-in decode stage profile (#2517, <c>DOTLLM_NEMOCHONK_VK_STAGE_PROFILE=1</c>, single-token chunks only): GPU timestamps between stages inside the one
@@ -808,14 +798,14 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, Dot
         return r;
     }
 
-    /// <summary>Bench seam (#2575): 'O' = the per-row routed-expert kernels, 'N' = the default.</summary>
-    internal void ExpertArmForBench(char a) { GroupedDecodeExperts = a == 'G'; }
+    /// <summary>
+    /// Bench seam (#2575): when set, every batched decode MoE layer downloads its expert selection (one submit + wait per layer: NEVER on in serving) and counts how many distinct
+    /// experts the rows of the batch picked, the weight-sharing headroom of an expert-grouped kernel. Read <see cref="SelectionPairs"/> / <see cref="SelectionDistinct"/>.
+    /// </summary>
+    internal bool CountSelectionOverlap { get; set; }
+    internal long SelectionPairs, SelectionDistinct;
 
-    /// <summary>#2575: the routed experts of a batched decode forward run through the expert-grouped decode kernels.</summary>
-    internal bool GroupedDecodeExperts { get; set; }
-
-    private void ReportStageProfile()
-    {
+    private void ReportStageProfile()    {
         if (_ts is null || _ts.Totals.Count == 0) return;
         var t = _ts.Totals;
         int tokens = t.TryGetValue("embed", out var e) ? e.Count : 1;
@@ -1383,15 +1373,14 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, Dot
         else
             RecordPerRowExperts(l, wt, spec, ffe, T);
         TraceBuf($"moe_routed_lat-{l.Index}", _rlat, T, _lat);   // Vulkan-only site: the routing-weighted expert sum, before the routed norm (#2501)
-        if (s_eselStats && _rows is not null)
+        if (CountSelectionOverlap && _rows is not null)
         {
-            // #2575 diagnostic: how many distinct experts the batch rows of one layer pick (the weight-sharing headroom of an expert-grouped kernel).
             Flush();
             var raw = new float[(long)T * _K];
             _device.Download(_esel, raw);
             var set = new HashSet<uint>();
             for (int i = 0; i < raw.Length; i++) set.Add(BitConverter.SingleToUInt32Bits(raw[i]));
-            EselPairs += raw.Length; EselUnique += set.Count;
+            SelectionPairs += raw.Length; SelectionDistinct += set.Count;
         }
         TraceIds($"moe_esel-{l.Index}", _esel, T, _K);
         TraceBuf($"moe_eselw-{l.Index}", _eselW, T, _K);           // their routing weights              // the routed expert ids [T, top-k] as float values (test evidence of the routing)
@@ -1435,16 +1424,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, Dot
         string dwt = WtName(l.DownExps!.Qt);
         if (!RecordExpertDownWithLora(l, dwt, spec, ffe, T))
         {
-            if (mxDec && GroupedDecodeExperts && _rows is not null && _lat % MxGroupedDownRows == 0)
-            {
-                // #2575: batched decode rows, MxGroupedDownRows output rows per workgroup sharing the activation loads; per-row arithmetic identical to the single-row kernel below.
-                uint gmut = Mutant switch { NemoChonkVkMutant.GroupedDecodeWrongSlot => 6u, NemoChonkVkMutant.GroupedDecodeReducedOrder => 7u, _ => spec[7] };
-                uint[] gs = [0, 0, 0, 0, 0, 0, 0, gmut];
-                MxDecDispatches++; GroupedDecodeDispatches++;
-                var gd = KernelW("nemochonk_moe_down_mxfp4_decr", 5, 4, uint.TryParse(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_GRP_WAVE"), out var gw) ? gw : 0u, gs);
-                Run(gd, 1u << 2, [(uint)_lat, (uint)ffe, (uint)_K, 0u], (uint)(_lat / MxGroupedDownRows), (uint)T, 1, l.DownExps.Buf, _eh, _rlat, _esel, _eselW);
-            }
-            else if (mxDec)
+            if (mxDec)
             {
                 uint[] ms = [(uint)MxDownRowsPerGroup, 0, 0, 0, 0, 0, 0, spec[7]];
                 MxDecDispatches++;
