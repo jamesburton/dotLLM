@@ -335,6 +335,34 @@ public sealed class NemoChonkVulkanSequenceTests
     }
 
     /// <summary>
+    /// #2575: the expert-grouped batched decode down kernel (four output rows per workgroup, activation loads shared) is bit-identical to the single-row kernel: four streams of
+    /// different lengths, batched forwards with the grouped decode experts ON, every logits row equal bitwise to the same stream alone. Checks that the kernel really ran.
+    /// </summary>
+    [SkippableFact]
+    public void BatchedDecodeRows_GroupedDecodeExperts_AreBitIdenticalToSolo()
+    {
+        using var f = Open(q8Dense: true);
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_BATCH_DECODE") is not null, "the auto decision is under test");
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        int[] pre = [P, 17, 5, 9];
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        f.Vk.GroupedDecodeExperts = true;
+        try
+        {
+            long before = f.Vk.GroupedDecodeDispatches;
+            var got = Interleaved(f, ids, pre, pairs);
+            Assert.True(f.Vk.GroupedDecodeDispatches > before, "the grouped decode expert kernel never ran: the test guards nothing");
+            int diff = 0, rows = 0;
+            for (int s = 0; s < ids.Length; s++)
+                for (int r = 0; r < solo[s].Length; r++) { rows++; if (!solo[s][r].AsSpan().SequenceEqual(got[s][r])) diff++; }
+            _output.WriteLine($"grouped decode experts: {diff}/{rows} rows differ bitwise from solo ({f.Vk.GroupedDecodeDispatches - before} grouped dispatches)");
+            Assert.Equal(0, diff);
+        }
+        finally { f.Vk.GroupedDecodeExperts = false; foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>
     /// Batched decode rows never take the grouped expert GEMM (another summation order: a row's logits would depend on its batch mates). With the grouped threshold forced down to 4 routed
     /// rows, a single 4-row chunk takes it (the control: the seam works) and the batched decode forward still does not.
     /// </summary>

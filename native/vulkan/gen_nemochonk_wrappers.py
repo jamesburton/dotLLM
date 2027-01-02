@@ -55,6 +55,7 @@ UNITS = [
     # decode / small-row routed-expert MXFP4 GEMV, one lane per block (#2517); F16 arm only (the BF16 / F32 arms keep the olala bodies)
     ("nemochonk_moe_up_mxfp4_dec", "nemochonk_moe_mx_dec.glsl", ["NC_MXD_UP", "NC_RELU_CLAMP"]),
     ("nemochonk_moe_down_mxfp4_dec", "nemochonk_moe_mx_dec.glsl", []),
+    ("nemochonk_moe_down_mxfp4_decr", "nemochonk_moe_mx_dec.glsl", ["NC_MXD_DOWNR"]),   # expert-grouped batched decode, 4 rows per workgroup, bit-identical to _dec (#2575)
 ]
 # K-quant / IQ-codebook weight types read in place by nemochonk_wdot_kq.glsl (#2525, the unsloth UD files), per role:
 #   dense projections / output head / indexer (GEMV), the token embedding, and the routed-expert banks (up, down, and their LoRA forms).
@@ -74,7 +75,7 @@ for t in KQ_EXPERT:
     UNITS.append((f"nemochonk_moe_down_{t}", "olala_moe_down.glsl", kq))
     UNITS.append((f"nemochonk_moe_up_preact_{t}", "olala_moe_up.glsl", kq + ["MOE_UP_PREACT"]))
     UNITS.append((f"nemochonk_moe_down_rows_{t}", "olala_moe_down.glsl", kq + ["NC_DOWN_ROWS"]))
-F16_ONLY = {"nemochonk_moe_up_mxfp4_dec", "nemochonk_moe_down_mxfp4_dec"}
+F16_ONLY = {"nemochonk_moe_up_mxfp4_dec", "nemochonk_moe_down_mxfp4_dec", "nemochonk_moe_down_mxfp4_decr"}
 
 for stem, body, defines in UNITS:
     for arm, armdef in ARMS.items():
