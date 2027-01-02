@@ -37,6 +37,52 @@ public sealed unsafe class CudaInkling2ModelTests
     private static readonly int[] Prompt = [3, 5, 7, 2, 9, 1, 4, 6, 8, 10, 12, 11];
     private static readonly int[] Long = [3, 5, 7, 2, 9, 1, 4, 6, 8, 10, 12, 11, 13, 0, 5, 7, 3, 9, 2, 8, 1, 6, 4, 10, 12, 5, 3, 7, 11, 2, 9, 4];   // 32 tokens: past window + chunk and the relative extent
 
+    // ───────────────────────────── decode graph (#2542) ─────────────────────────────
+
+    /// <summary>
+    /// The single-row decode step replayed as a CUDA graph equals the eager launches EXACTLY (max |delta logit| = 0), across a K/V reallocation (the graph must be re-recorded: its baked addresses changed),
+    /// and the stale-position mutant (the device position word is not refreshed) must move the logits.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(Inkling2ExpertFormat.Q8_0)]
+    [InlineData(Inkling2ExpertFormat.Nvfp4)]
+    public void DecodeGraph_IsBitIdenticalToEagerLaunches_AcrossKvReallocation_AndStalePositionMutantFails(Inkling2ExpertFormat format)
+    {
+        using var rig = Inkling2CudaRig.Build(format, chunk: 4);
+        var cuda = rig.Cuda;
+        int[] prompt = Long[..6], steps = Long[6..30];
+        float[] Run(bool graph, bool move, CudaInkling2Mutant mutant)
+        {
+            cuda.UseDecodeGraph = graph; cuda.Mutant = mutant;
+            cuda.ResetSequenceState();
+            using (var _ = ((IModel)cuda).Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, null, null, null, true)) { }
+            var rows = new List<float>();
+            for (int i = 0; i < steps.Length; i++)
+            {
+                if (move && i == 9) cuda.MoveKvForTest();
+                using var r = ((IModel)cuda).Forward([steps[i]], [prompt.Length + i], -1, null, null, null, false);
+                rows.AddRange(new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray());
+            }
+            return rows.ToArray();
+        }
+        try
+        {
+            float[] eager = Run(false, false, CudaInkling2Mutant.None);
+            int c0 = cuda.GraphCaptures, r0 = cuda.GraphReplays;
+            float[] graph = Run(true, true, CudaInkling2Mutant.None);
+            int captures = cuda.GraphCaptures - c0, replays = cuda.GraphReplays - r0;
+            _out.WriteLine($"{format}: graph vs eager max |delta| {MaxDiff(eager, graph):E3}; captures {captures}, replays {replays}");
+            Assert.Equal(2, captures);                       // the first step and the one after the K/V move
+            Assert.Equal(steps.Length - 2, replays);
+            Assert.Equal(0f, MaxDiff(eager, graph));
+            float[] stale = Run(true, false, CudaInkling2Mutant.GraphStalePos);
+            float d = MaxDiff(eager, stale);
+            _out.WriteLine($"{format}: stale-position mutant moves the logits by {d:E3}");
+            Assert.True(d > 1e-3f, $"the stale-position mutant is invisible (max |delta| {d:E3})");
+        }
+        finally { cuda.UseDecodeGraph = false; cuda.Mutant = CudaInkling2Mutant.None; }
+    }
+
     // ───────────────────────────── prefill parity ─────────────────────────────
 
     [SkippableTheory]

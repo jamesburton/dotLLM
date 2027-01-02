@@ -236,12 +236,59 @@ public sealed unsafe class Neutrino2CudaTests
         var r = Compare(whole, parts, 32, V);
         _out.WriteLine($"one chunk vs 20+5+7x1: mean KL {r.Mean:E3}, max {r.Max:E3}, top-1 {r.Top1}/32");
         Assert.True(r.Mean < 1e-3, $"chunked and token-by-token forwards differ: mean KL {r.Mean:E3}");
+        // #2542: measured bit-identical on the RTX 3060 (and it is the identity oracle of the decode graph and the fused launches), so hold it to exactly that
+        float worst = 0; for (int i = 0; i < whole.Length; i++) worst = Math.Max(worst, Math.Abs(whole[i] - parts[i]));
+        _out.WriteLine($"one chunk vs 20+5+7x1: max |delta logit| {worst:E3}");
+        Assert.Equal(0f, worst);
         // negative control: the same comparison with the single-token calls shifted by one token must be far outside the bound
         var shifted = new float[32 * V];
         Array.Copy(parts, 0, shifted, V, 31 * V);
         Array.Copy(parts, 0, shifted, 0, V);
         var bad = Compare(whole, shifted, 32, V);
         Assert.True(bad.Mean > 100 * 1e-3, $"the comparison cannot see a one-token shift (mean KL {bad.Mean:E3})");
+    }
+
+    /// <summary>
+    /// #2542: the single-row decode step replayed as a CUDA graph is bit-identical to the eager launches on the real model (max |delta logit| = 0 over 24 decode steps), and the stale-position
+    /// mutant (the device position word is not refreshed) moves the logits.
+    /// </summary>
+    [SkippableFact]
+    public void DecodeGraph_IsBitIdenticalToEagerLaunches_AndStalePositionMutantFails()
+    {
+        RequireRunnable();
+        int[] ids = ParityIds(48);
+        using var m = Load();
+        int V = m.Vocab;
+        var model = m.Model;
+        float[] Run(bool graph, CudaInkling2Mutant mutant)
+        {
+            model.UseDecodeGraph = graph; model.Mutant = mutant;
+            model.ResetSequenceState();
+            using (var _ = model.Forward(ids.AsSpan(0, 24), Enumerable.Range(0, 24).ToArray(), -1, null, true)) { }
+            var rows = new float[24 * V];
+            for (int i = 0; i < 24; i++)
+            {
+                using var t = model.Forward(ids.AsSpan(24 + i, 1), [24 + i], -1);
+                Rows(t, 1, V).CopyTo(rows, i * V);
+            }
+            return rows;
+        }
+        static float Worst(float[] a, float[] b) { float w = 0; for (int i = 0; i < a.Length; i++) w = Math.Max(w, Math.Abs(a[i] - b[i])); return w; }
+        try
+        {
+            float[] eager = Run(false, CudaInkling2Mutant.None);
+            int c0 = model.GraphCaptures, r0 = model.GraphReplays;
+            float[] graph = Run(true, CudaInkling2Mutant.None);
+            _out.WriteLine($"graph vs eager: max |delta logit| {Worst(eager, graph):E3}; captures {model.GraphCaptures - c0}, replays {model.GraphReplays - r0}");
+            Assert.Equal(1, model.GraphCaptures - c0);
+            Assert.Equal(23, model.GraphReplays - r0);
+            Assert.Equal(0f, Worst(eager, graph));
+            float[] stale = Run(true, CudaInkling2Mutant.GraphStalePos);
+            float d = Worst(eager, stale);
+            _out.WriteLine($"stale-position mutant: max |delta logit| {d:E3}");
+            Assert.True(d > 1e-2f, $"the stale-position mutant is invisible (max |delta| {d:E3})");
+        }
+        finally { model.Mutant = CudaInkling2Mutant.None; }
     }
 
     /// <summary>

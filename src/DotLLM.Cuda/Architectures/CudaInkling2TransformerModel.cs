@@ -569,6 +569,24 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         slot.K = k; slot.V = v; slot.Capacity = positions;
     }
 
+    /// <summary>Test seam (#2542): moves every global slot's K/V to fresh device buffers (the address change a capacity doubling causes), so a captured decode graph must notice it.</summary>
+    internal void MoveKvForTest()
+    {
+        _context.MakeCurrent();
+        _stream.Synchronize();
+        long kvRowBytes = (long)_nkv * _hd * sizeof(ushort);
+        foreach (var sl in _slots)
+        {
+            if (sl.Local) continue;
+            long bytes = (long)sl.Capacity * kvRowBytes;
+            nint k = Alloc(bytes), v = Alloc(bytes);
+            CudaDriverApi.cuMemcpyDtoD_v2(k, sl.K, (nuint)bytes).ThrowOnError(); CudaDriverApi.cuMemcpyDtoD_v2(v, sl.V, (nuint)bytes).ThrowOnError();
+            CudaDriverApi.cuMemFree_v2(sl.K).ThrowOnError(); CudaDriverApi.cuMemFree_v2(sl.V).ThrowOnError();
+            _allocs.Remove(sl.K); _allocs.Remove(sl.V);
+            sl.K = k; sl.V = v;
+        }
+    }
+
     private readonly object _stateOwner = new();   // identity of the model-owned sequence state (conv windows + K/V) for LoraOwnership (#2143)
 
     /// <inheritdoc/>
