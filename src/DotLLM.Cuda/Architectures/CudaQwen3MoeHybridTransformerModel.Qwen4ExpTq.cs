@@ -77,6 +77,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     /// <summary>True when the QSA K/V are TurboQuant codes + norms on this instance.</summary>
     internal bool Q4eTqActive => _q4eTq is not null;
 
+    /// <summary>Launches of the grouped TurboQuant gather this instance has made (tests: prove the grouped kernel, not the scalar fallback, served a run).</summary>
+    internal long Q4eGqaTqLaunches => _kernels.Qwen4ExpGqaTqLaunches;
+
     /// <summary>The active TurboQuant state (tests), or null.</summary>
     internal Q4eTqState? Q4eTq => _q4eTq;
 
