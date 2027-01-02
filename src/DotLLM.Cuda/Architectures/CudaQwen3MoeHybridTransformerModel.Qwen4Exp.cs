@@ -321,6 +321,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IMtpHead
     {
         ArgumentNullException.ThrowIfNull(gguf);
         ArgumentNullException.ThrowIfNull(config);
+        EnvPageTokens();   // a bad page size is refused here, before anything is allocated
         if (config.Architecture != Architecture.Qwen4Exp)
             throw new ArgumentException($"Qwen4Exp CUDA loader requires Architecture.Qwen4Exp, got {config.Architecture}.", nameof(config));
         var q4 = config.Qwen4Exp ?? throw new ArgumentException("Qwen4Exp config must carry Qwen4ExpConfig.", nameof(config));

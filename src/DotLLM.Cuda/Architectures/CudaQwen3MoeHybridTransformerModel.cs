@@ -330,16 +330,9 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     internal bool CanGrowKvStorageTo(int maxLength)
     {
         if (maxLength <= _f16CacheMaxSeqLen) return true;
-        if (_q4 is not null) return true;   // #2299 S2: growing the window costs a page table; the pages are admitted one by one as a forward reaches them
+        if (_q4 is not null) return CanGrowQ4eWindowTo(maxLength);   // #2299 S2: growing the window costs a page table (and the indexer buffers); the pages are admitted one by one, with room made in the scratch, as a forward reaches them
         long newBytes = (long)maxLength * KvRowBytes(Config.NumKvHeads * Config.HeadDim) * 2L * _attentionLayerCount;
-        if (_q4 is null || Q4Scratch.Busy) return DeviceMemoryBudget.Fits(QueryFreeDeviceBytes(), newBytes, VramReserveBytes);
-        // Asked even when the new storage fits as things stand: after a decode (or a yield) the scratch is small, and K/V that took the rest would leave the next prompt no chunk at all.
-        // #2292: the prefill scratch fills what the first long forward found free, so a growth asks it to make room: the scratch is re-allocated around the new storage, at a smaller chunk if need be.
-        int tokens = _q4KvTokens;
-        _q4KvTokens = maxLength;
-        if (Q4Scratch.TryMakeRoom(() => DeviceMemoryBudget.Fits(QueryFreeDeviceBytes(), newBytes, VramReserveBytes) ? CudaAdmission.Hold(newBytes) : null)) return true;
-        _q4KvTokens = tokens;
-        return false;
+        return DeviceMemoryBudget.Fits(QueryFreeDeviceBytes(), newBytes, VramReserveBytes);
     }
 
     private long QueryFreeDeviceBytes()

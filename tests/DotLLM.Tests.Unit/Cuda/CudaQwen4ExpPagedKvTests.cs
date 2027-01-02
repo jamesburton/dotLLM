@@ -342,6 +342,109 @@ public sealed unsafe class CudaQwen4ExpPagedKvTests(ITestOutputHelper output) : 
         Assert.True(admit.Q4ePageChargedBytes != admit.Q4ePagesAllocated * honest || admit.KvPagesLive < 3);
     }
 
+    /// <summary>
+    /// The contiguous fallback (<c>DOTLLM_Q4E_CUDA_KV_PAGE=0</c>, the reference layout) still grows a handle that starts small, as the cache did before paging: the page is replaced by
+    /// one of the larger window with its rows copied. Logits of a cache grown 48 to 200 (across the 131 dense-to-sparse crossing, a rollback and a rewrite) equal those of a cache
+    /// created at 200; before the fix the second window threw NotSupportedException.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("f16")]
+    [InlineData("q8_0")]
+    [InlineData("tq4")]
+    public void Contiguous_fallback_grows_a_handle_keeping_its_rows(string kv)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        using var rig = new Q4eCudaRig(Fixture());
+        int vocab = rig.Config.VocabSize;
+        var want = Scenario(Load(rig, ptx, kv, 0), vocab, Window);
+        var grown = Load(rig, ptx, kv, 0);
+        var got = Scenario(grown, vocab, 48);
+        Assert.Equal(want.Count, got.Count);
+        int differing = 0;
+        for (int i = 0; i < want.Count; i++) differing += Differing(want[i], got[i]);
+        output.WriteLine($"{kv}: contiguous grown 48 -> {Window}: {differing} logits differ, {grown.KvPagesLive} page");
+        Assert.Equal(0, differing);
+        Assert.Equal(1, grown.KvPagesLive);
+    }
+
+    /// <summary>
+    /// A page whose table upload fails leaves the store as it was (no page counted, registered or leaked); retrying the same forward, at two different page edges, then gives the logits of
+    /// a run that never failed.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("f16")]
+    [InlineData("tq4")]
+    public void A_failed_page_registration_is_rolled_back_and_the_retry_is_clean(string kv)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        using var rig = new Q4eCudaRig(Fixture());
+        int vocab = rig.Config.VocabSize;
+        var ids = VulkanQwen4ExpParityTests.Ids(260, vocab, seed: 9);
+        CudaDriverApi.TestLedger = new();
+        try
+        {
+            long Live() => CudaDriverApi.TestLedger!.Values.Sum();
+            List<float[]> Drive(CudaQwen3MoeHybridTransformerModel m, bool failing)
+            {
+                var h = m.CreateKvCache(48);
+                var rows = new List<float[]>();
+                var failAt = new Dictionary<int, int> { [1] = 2, [5] = 1 };   // page index -> remaining failures
+                if (failing) m.Q4ePageRegisterFault = idx => { if (failAt.TryGetValue(idx, out int left) && left > 0) { failAt[idx] = left - 1; throw new InvalidOperationException("injected page-table upload failure"); } };
+                int at = 0, thrown = 0;
+                while (at < 144)
+                {
+                    int n = Math.Min(13, 144 - at);
+                    if (at + n > h.MaxLength) Assert.True(h.TryGrowTo(Window));
+                    for (;;)
+                    {
+                        int pages = m.KvPagesLive;
+                        long allocated = m.Q4ePagesAllocated, charged = m.Q4ePageChargedBytes, live = Live();
+                        try { rows.Add(Rows(m.Forward(ids.AsSpan(at, n).ToArray(), Enumerable.Range(at, n).ToArray(), -1, h, null))); break; }
+                        catch (InvalidOperationException) when (failing)
+                        {
+                            thrown++;
+                            Assert.Equal((pages, allocated, charged), (m.KvPagesLive, m.Q4ePagesAllocated, m.Q4ePageChargedBytes));
+                            Assert.True(Live() - live < m.KvBytesPerPage, $"a failed registration leaked {Live() - live:N0} bytes");
+                        }
+                    }
+                    at += n;
+                }
+                if (failing) Assert.Equal(3, thrown);
+                Assert.Equal((144 + 15) / 16, m.KvPagesLive);
+                return rows;
+            }
+            var want = Drive(Load(rig, ptx, kv, 16), failing: false);
+            var got = Drive(Load(rig, ptx, kv, 16), failing: true);
+            int differing = 0;
+            for (int i = 0; i < want.Count; i++) differing += Differing(want[i], got[i]);
+            Assert.Equal(0, differing);
+        }
+        finally { CudaDriverApi.TestLedger = null; }
+    }
+
+    /// <summary>A bad <c>DOTLLM_Q4E_CUDA_KV_PAGE</c> is refused when the model loads, naming the allowed values; a good one is honoured.</summary>
+    [SkippableFact]
+    public void A_bad_page_size_in_the_environment_is_refused_at_load()
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        using var rig = new Q4eCudaRig(Fixture());
+        string? old = Environment.GetEnvironmentVariable("DOTLLM_Q4E_CUDA_KV_PAGE");
+        try
+        {
+            foreach (string bad in new[] { "1000", "1536", "1", "128", "131072", "abc", "-4" })
+            {
+                Environment.SetEnvironmentVariable("DOTLLM_Q4E_CUDA_KV_PAGE", bad);
+                var ex = Assert.Throws<ArgumentException>(() => Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Reference, out _));
+                Assert.Contains("DOTLLM_Q4E_CUDA_KV_PAGE", ex.Message);
+            }
+            Environment.SetEnvironmentVariable("DOTLLM_Q4E_CUDA_KV_PAGE", "512");
+            var m = Q4eCudaRig.LoadCuda(rig.FilePath, ptx, CudaQwen4ExpPrecision.Reference, out var g);
+            _d.Add(g); _d.Add(m);
+            Assert.Equal(512, m.Q4ePageTokens);
+        }
+        finally { Environment.SetEnvironmentVariable("DOTLLM_Q4E_CUDA_KV_PAGE", old); }
+    }
+
     // ───────────────────────── page-table cost (bench) ─────────────────────────
 
     private static float TimeUs(CudaStream stream, Action launch, int iters)

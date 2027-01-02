@@ -1225,6 +1225,7 @@ ending `_LEGACY`, `DISABLE_*` or `*_PROFILE` / `*_TRACE` / `*_DEBUG` is typicall
 | `DOTLLM_PROFILE_LAUNCH` | Launch-ceiling profiling (env DOTLLM_PROFILE_LAUNCH=1). Measures CPU-side kernel-dispatch time (queue all launches, no GPU wait) vs the full forward including the single _stream.Synchronize(). Zero-cost when the env var is unset. | `CudaTransformerModel.cs` |
 | `DOTLLM_Q4E_CUDA_ARENA` | DOTLLM_Q4E_CUDA_ARENA = none / moe / mixers / stages / within (default): how much of the stage arena is shared. A diagnostic switch (#2349): every level gives the same logits, and none costs about 3.6x the row scratch. | `CudaQwen3MoeHybridTransformerModel.Qwen4ExpArena.cs` |
 | `DOTLLM_Q4E_CUDA_CHUNK` | Rows per internal chunk set by DOTLLM_Q4E_CUDA_CHUNK (0 = unset: the chunk is the largest of 2048..128 rows whose every buffer could be allocated, PrefillScratchPlanner). An explicit value is used as given and refused loudly by... | `CudaQwen3MoeHybridTransformerModel.Qwen4Exp.cs` |
+| `DOTLLM_Q4E_CUDA_KV_PAGE` | DOTLLM_Q4E_CUDA_KV_PAGE = 0 or a power of two from 256 to 65536 (default 1024): positions per K/V page of the qwen4exp CUDA host (#2299). Pages are allocated as a forward reaches them and admitted one by one; 0 keeps the whole... | `CudaQwen3MoeHybridTransformerModel.Qwen4ExpPagedKv.cs` |
 | `DOTLLM_Q4E_CUDA_PRECISION` | The environment variable. | `CudaQwen4ExpWeights.cs` |
 | `DOTLLM_Q4E_CUDA_VERBOSE` | (not described in source) | `CudaQwen3MoeHybridTransformerModel.Qwen4ExpMtp.cs` |
 
