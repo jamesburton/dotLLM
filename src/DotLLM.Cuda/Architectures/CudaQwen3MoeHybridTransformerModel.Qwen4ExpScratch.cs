@@ -38,7 +38,13 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel
     internal bool Q4HasStreamingRing => _moeStreams.Values.Any(s => s is { HasRing: true });
 
     /// <summary>Test mutant: names one consumer the prepared list forgets (null in production).</summary>
-    internal string? Q4ScratchForget { get; set; }
+    internal string? Q4ScratchForget { get; set; } = Q4ScratchForgetAtLoad;
+
+    /// <summary>
+    /// Test mutant: the value <see cref="Q4ScratchForget"/> starts with for models constructed on this thread. The load-time proof (#2357) already allocates the streaming rings and
+    /// the row buffers, so a mutant set after the load would forget nothing the forward still has to allocate (#2581).
+    /// </summary>
+    [ThreadStatic] internal static string? Q4ScratchForgetAtLoad;
 
     /// <summary>K/V positions the indexer buffers are sized for: the handle's length, or the window of an uncached forward.</summary>
     private int _q4KvTokens;
