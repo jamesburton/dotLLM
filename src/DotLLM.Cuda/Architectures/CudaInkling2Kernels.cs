@@ -25,6 +25,7 @@ internal sealed unsafe class CudaInkling2Kernels : IDisposable
 
     private readonly CudaModule _mod;
     private readonly CudaModule? _loraMod;
+    private readonly nint _ctrlInB, _ctrlOutB;
     private readonly nint _embed, _rms, _mix, _ctrlIn, _ctrlOut, _conv, _qkprep, _attn, _route, _softcap, _zero, _doraEpi, _doraExpand;
     private readonly nint _gemmQ8N1, _gemmQ8N8, _gemmBfN1, _gemmBfN8, _gemmNvN1, _gemmNvN8;
     private readonly nint _guQ8, _guNv, _dnQ8, _dnNv;
@@ -39,7 +40,8 @@ internal sealed unsafe class CudaInkling2Kernels : IDisposable
         try
         {
             _embed = _mod.GetFunction("i2_embed"); _rms = _mod.GetFunction("i2_rmsnorm"); _mix = _mod.GetFunction("i2_mix");
-            _ctrlIn = _mod.GetFunction("i2_ctrl_in"); _ctrlOut = _mod.GetFunction("i2_ctrl_out"); _conv = _mod.GetFunction("i2_conv");
+            _ctrlIn = _mod.GetFunction("i2_ctrl_in"); _ctrlOut = _mod.GetFunction("i2_ctrl_out");
+            _ctrlInB = _mod.GetFunction("i2_ctrl_in_b"); _ctrlOutB = _mod.GetFunction("i2_ctrl_out_b"); _conv = _mod.GetFunction("i2_conv");
             _qkprep = _mod.GetFunction("i2_qkprep"); _attn = _mod.GetFunction("i2_attn"); _route = _mod.GetFunction("i2_route");
             _softcap = _mod.GetFunction("i2_softcap"); _zero = _mod.GetFunction("i2_zero");
             _doraEpi = _mod.GetFunction("i2_dora_epi"); _doraExpand = _mod.GetFunction("i2_dora_expand");
@@ -140,6 +142,32 @@ internal sealed unsafe class CudaInkling2Kernels : IDisposable
     {
         void** a = stackalloc void*[] { &cur, &msg, &gainPre, &forgetPre, &gamma, &y, &H, &eps };
         Launch(_ctrlOut, (uint)T, 1, 1, 256, stream, a);
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private unsafe struct CtrlInB { public fixed long Cur[4]; public fixed long Msg[4]; public fixed long Out[4]; }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private unsafe struct CtrlOutB { public fixed long Cur[4]; public fixed long Msg[4]; public fixed long Gain[4]; public fixed long Forget[4]; public fixed long Gamma[4]; public fixed long Y[4]; }
+
+    /// <summary><see cref="CtrlIn"/> for <paramref name="n"/> (1..4) controllers of one visit in one launch (single-row only; bit-identical to n launches). <paramref name="mutant"/>: every controller reads controller 0's operands (test mutant).</summary>
+    public void CtrlInBatched(ReadOnlySpan<nint> cur, ReadOnlySpan<nint> msg, ReadOnlySpan<nint> outp, int H, float eps, nint stream, bool mutant = false)
+    {
+        int n = cur.Length, mut = mutant ? 1 : 0;
+        var p = new CtrlInB();
+        for (int i = 0; i < n; i++) { p.Cur[i] = cur[i]; p.Msg[i] = msg[i]; p.Out[i] = outp[i]; }
+        void** a = stackalloc void*[] { &p, &H, &eps, &mut };
+        Launch(_ctrlInB, 1, 1, (uint)n, 256, stream, a);
+    }
+
+    /// <summary><see cref="CtrlOut"/> for <paramref name="n"/> (1..4) controllers in one launch (single-row only; bit-identical to n launches).</summary>
+    public void CtrlOutBatched(ReadOnlySpan<nint> cur, ReadOnlySpan<nint> msg, ReadOnlySpan<nint> gain, ReadOnlySpan<nint> forget, ReadOnlySpan<nint> gamma, ReadOnlySpan<nint> y, int H, float eps, nint stream, bool mutant = false)
+    {
+        int n = cur.Length, mut = mutant ? 1 : 0;
+        var p = new CtrlOutB();
+        for (int i = 0; i < n; i++) { p.Cur[i] = cur[i]; p.Msg[i] = msg[i]; p.Gain[i] = gain[i]; p.Forget[i] = forget[i]; p.Gamma[i] = gamma[i]; p.Y[i] = y[i]; }
+        void** a = stackalloc void*[] { &p, &H, &eps, &mut };
+        Launch(_ctrlOutB, 1, 1, (uint)n, 256, stream, a);
     }
 
     /// <summary>One 4-tap causal short convolution with carried state (see the kernel); <paramref name="dyn"/>, <paramref name="add"/> may be 0.</summary>

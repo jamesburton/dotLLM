@@ -61,6 +61,12 @@ internal enum CudaInkling2Mutant
     None,
     /// <summary>The decode graph keeps replaying with the position of its first token (the device position word is not refreshed).</summary>
     GraphStalePos,
+    /// <summary>The batched controller ctrl-in launch (#2542) reads controller 0's operands for every controller.</summary>
+    CtrlInBatchReadsFirst,
+    /// <summary>The batched controller GEMV launches (#2542) read matrix 0's weights and input for every matrix.</summary>
+    CtrlGemmBatchReadsFirst,
+    /// <summary>The batched controller ctrl-out launch (#2542) reads controller 0's operands for every controller.</summary>
+    CtrlOutBatchReadsFirst,
     /// <summary>The failed-forward dirty flag is ignored: the pre-#2543 host, which resets at position 0 only when the length is non-zero.</summary>
     NoDirtyReset,
     /// <summary>Two passes of the looped core instead of three.</summary>
@@ -204,7 +210,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
     // activation scratch (sized for _chunk tokens), all F16
     private nint _x0, _x1, _pre, _bank0, _bank1, _blk, _mixed, _mixed2, _msg, _n0, _n1, _n2, _gateIn, _g64, _gainPre, _forgetPre;
     private nint _q, _kRaw, _vRaw, _kc, _vc, _rel, _sink, _gateB, _kDyn, _vDyn, _attn, _attnOut, _ffnInp, _mn, _moe, _h, _selW;
-    private nint _sel, _ids, _logits;
+    private nint _sel, _ids, _logits, _ctl;
     private long _logitsBytes;
 
     /// <inheritdoc/>
@@ -522,6 +528,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         _sel = Alloc((long)T * _topk * sizeof(int)); _scratchBytes += (long)T * _topk * sizeof(int);
         _ids = Alloc((long)T * sizeof(int)); _scratchBytes += (long)T * sizeof(int);
         _posDev = Alloc(16);
+        _ctl = Act(4L * (4L * _H + _c.LoopGateRank));
     }
 
     private void AllocateSlots()
@@ -722,6 +729,38 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         LoraDense(slotIx, ip, Inkling2Lora.ControllerSite(ctrl, 1), _g64, _gainPre, T, loop.Gain[ctrl].In, _H);
         LoraDense(slotIx, ip, Inkling2Lora.ControllerSite(ctrl, 2), _g64, _forgetPre, T, loop.Forget[ctrl].In, _H);
         _k.CtrlOut(cur, msg, _gainPre, _forgetPre, gamma, dst, _H, _eps, T, _stream.Handle);
+    }
+
+    /// <summary>Launch fusion of the single-row decode step (#2542): independent launches of one kernel are batched over the grid's z axis (bit-identical to separate launches). <c>DOTLLM_N2_CUDA_FUSE=0</c> turns it off at load.</summary>
+    internal bool FuseDecode { get; set; }
+
+    private bool CanBatchControl(int T) => FuseDecode && T == 1 && _nu2 is not null && _lora is null;
+
+    /// <summary>
+    /// The single-row loop controllers <paramref name="first"/> .. <paramref name="first"/> + n - 1 as four launches (ctrl-in, down GEMV, gain + forget GEMV, ctrl-out) instead of 5 each: the same block bodies
+    /// as <see cref="Control"/>, so the outputs are bit-identical. Every controller has its own scratch row (the unfused path reuses one).
+    /// </summary>
+    private void ControlBatched(ReadOnlySpan<nint> cur, LoopW loop, int first, int n, ReadOnlySpan<nint> gamma, ReadOnlySpan<nint> dst)
+    {
+        int H = _H, R = _c.LoopGateRank;
+        long stride = 4L * H + R;
+        Span<nint> msg = stackalloc nint[n], gin = stackalloc nint[n], g64 = stackalloc nint[n], gain = stackalloc nint[n], forget = stackalloc nint[n];
+        Span<nint> dw = stackalloc nint[n], dx = stackalloc nint[n], dy = stackalloc nint[n];
+        Span<nint> gw = stackalloc nint[2 * n], gx = stackalloc nint[2 * n], gy = stackalloc nint[2 * n];
+        for (int i = 0; i < n; i++)
+        {
+            int c = first + i;
+            msg[i] = H2(_msg, (long)c * H);
+            nint b = H2(_ctl, i * stride);
+            gin[i] = b; g64[i] = H2(b, 2L * H); gain[i] = H2(b, 2L * H + R); forget[i] = H2(b, 3L * H + R);
+            dw[i] = loop.Down[c].Ptr; dx[i] = gin[i]; dy[i] = g64[i];
+            gw[i] = loop.Gain[c].Ptr; gx[i] = g64[i]; gy[i] = gain[i];
+            gw[n + i] = loop.Forget[c].Ptr; gx[n + i] = g64[i]; gy[n + i] = forget[i];
+        }
+        _k.CtrlInBatched(cur, msg, gin, H, 1e-6f, _stream.Handle, Mutant == CudaInkling2Mutant.CtrlInBatchReadsFirst);
+        _n2k!.GemmQ8Batched(dw, dx, dy, loop.Down[first].Out, loop.Down[first].In, _stream.Handle, Mutant == CudaInkling2Mutant.CtrlGemmBatchReadsFirst);
+        _n2k.GemmQ8Batched(gw, gx, gy, loop.Gain[first].Out, loop.Gain[first].In, _stream.Handle, Mutant == CudaInkling2Mutant.CtrlGemmBatchReadsFirst);
+        _k.CtrlOutBatched(cur, msg, gain, forget, gamma, dst, H, _eps, _stream.Handle, Mutant == CudaInkling2Mutant.CtrlOutBatchReadsFirst);
     }
 
     private nint PickOther(nint cur) => cur == _x0 ? _x1 : _x0;
@@ -971,9 +1010,14 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         }
         else
         {
-            Control(in0, loop!, 0, lw.Local ? lw.AttnNorm : lw.QInpNorm, _n0, T, slotIx, ip);
-            Control(in1, loop!, 1, lw.Local ? lw.AttnNorm : lw.KInpNorm, _n1, T, slotIx, ip);
-            Control(in2, loop!, 2, lw.Local ? lw.AttnNorm : lw.VInpNorm, _n2, T, slotIx, ip);
+            if (CanBatchControl(T))
+                ControlBatched(stackalloc nint[] { in0, in1, in2 }, loop!, 0, 3, stackalloc nint[] { lw.Local ? lw.AttnNorm : lw.QInpNorm, lw.Local ? lw.AttnNorm : lw.KInpNorm, lw.Local ? lw.AttnNorm : lw.VInpNorm }, stackalloc nint[] { _n0, _n1, _n2 });
+            else
+            {
+                Control(in0, loop!, 0, lw.Local ? lw.AttnNorm : lw.QInpNorm, _n0, T, slotIx, ip);
+                Control(in1, loop!, 1, lw.Local ? lw.AttnNorm : lw.KInpNorm, _n1, T, slotIx, ip);
+                Control(in2, loop!, 2, lw.Local ? lw.AttnNorm : lw.VInpNorm, _n2, T, slotIx, ip);
+            }
             n0 = _n0; n1 = _n1; n2 = _n2;
         }
 
@@ -1042,7 +1086,8 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
 
         // ── MoE ──
         Mix(stack, _ffnInp, lw.FfnResQuery, false, 1, T, _mixed2);
-        if (hasMsg) Control(_mixed2, loop!, 3, lw.FfnNorm, _mn, T, slotIx, ip);
+        if (hasMsg && CanBatchControl(T)) ControlBatched(stackalloc nint[] { _mixed2 }, loop!, 3, 1, stackalloc nint[] { lw.FfnNorm }, stackalloc nint[] { _mn });
+        else if (hasMsg) Control(_mixed2, loop!, 3, lw.FfnNorm, _mn, T, slotIx, ip);
         else Rms(_mixed2, lw.FfnNorm, _mn, T, _eps);
 
         Prof("mix + control + norm");

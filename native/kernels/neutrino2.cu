@@ -313,6 +313,15 @@ N2_GEMM_KERNEL(n2_gemm_f16_n8, 0, 8)
 N2_GEMM_KERNEL(n2_gemm_q8g64_n1, 1, 1)
 N2_GEMM_KERNEL(n2_gemm_q8g64_n8, 1, 8)
 
+// #2542: up to six single-row q8_g64 GEMVs that share (M, K) in one launch (grid z = matrix; each block is the single-matrix body, so the result is bit-identical to separate launches).
+struct N2GemmB { const unsigned char* W[6]; const half* x[6]; half* y[6]; };
+extern "C" __global__ void __launch_bounds__(256) n2_gemm_q8g64_n1_b(const N2GemmB p, const int M, const int K, const int mut)
+{
+    const int z = blockIdx.z;
+    const int zi = (mut & 2) ? 0 : z;   // bit 1 (test mutant): every matrix reads matrix 0's weights and input
+    n2_gemm_body<1, 1>(p.W[zi], p.x[zi], p.y[z], M, K, mut & 1);
+}
+
 // ───────────────────────────── router (q8_g64) ─────────────────────────────
 // The Inkling 2 router (i2_route) over a q8_g64 router blob [E, H]: logits = x Wr^T [+ rdelta], s = sigmoid(logits), top-k of s + expert_bias (ties -> lower index),
 // w = s[sel] / (sum s[sel] + 1e-20) * scale. One 256-thread block per token. H <= 4096 (H % 64 == 0), E <= 1024, topk <= 16.

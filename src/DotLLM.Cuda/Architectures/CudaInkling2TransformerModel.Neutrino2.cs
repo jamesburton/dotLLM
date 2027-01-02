@@ -164,6 +164,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel
             model.AllocateSlots();
             stream.Synchronize();
             b.Model.OwnsContainers = ownsContainers;
+            model.FuseDecode = Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_FUSE") is not "0";
             model.UseDecodeGraph = Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_GRAPH") is not "0";
             if (Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_PROFILE") is "1") model.EnableStageProfile();
             else if (Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_PROFILE") is "split") model.EnableStageProfile(split: true);

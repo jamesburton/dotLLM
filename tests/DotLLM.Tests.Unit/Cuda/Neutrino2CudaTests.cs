@@ -249,20 +249,20 @@ public sealed unsafe class Neutrino2CudaTests
     }
 
     /// <summary>
-    /// #2542: the single-row decode step replayed as a CUDA graph is bit-identical to the eager launches on the real model (max |delta logit| = 0 over 24 decode steps), and the stale-position
-    /// mutant (the device position word is not refreshed) moves the logits.
+    /// #2542: every decode fast path (the CUDA graph, the batched loop-controller launches, both) is bit-identical to the plain per-kernel launches on the real model (max |delta logit| = 0 over 24
+    /// single-row steps, each of which runs the looped core), and each deliberately wrong fast path (stale graph position; each batched controller kernel reading controller 0's operands) moves the logits.
     /// </summary>
     [SkippableFact]
-    public void DecodeGraph_IsBitIdenticalToEagerLaunches_AndStalePositionMutantFails()
+    public void DecodeFastPaths_AreBitIdenticalToPlainLaunches_AndEveryMutantFails()
     {
         RequireRunnable();
         int[] ids = ParityIds(48);
         using var m = Load();
         int V = m.Vocab;
         var model = m.Model;
-        float[] Run(bool graph, CudaInkling2Mutant mutant)
+        float[] Run(bool graph, bool fuse, CudaInkling2Mutant mutant)
         {
-            model.UseDecodeGraph = graph; model.Mutant = mutant;
+            model.UseDecodeGraph = graph; model.FuseDecode = fuse; model.Mutant = mutant;
             model.ResetSequenceState();
             using (var _ = model.Forward(ids.AsSpan(0, 24), Enumerable.Range(0, 24).ToArray(), -1, null, true)) { }
             var rows = new float[24 * V];
@@ -276,19 +276,24 @@ public sealed unsafe class Neutrino2CudaTests
         static float Worst(float[] a, float[] b) { float w = 0; for (int i = 0; i < a.Length; i++) w = Math.Max(w, Math.Abs(a[i] - b[i])); return w; }
         try
         {
-            float[] eager = Run(false, CudaInkling2Mutant.None);
-            int c0 = model.GraphCaptures, r0 = model.GraphReplays;
-            float[] graph = Run(true, CudaInkling2Mutant.None);
-            _out.WriteLine($"graph vs eager: max |delta logit| {Worst(eager, graph):E3}; captures {model.GraphCaptures - c0}, replays {model.GraphReplays - r0}");
-            Assert.Equal(1, model.GraphCaptures - c0);
-            Assert.Equal(23, model.GraphReplays - r0);
-            Assert.Equal(0f, Worst(eager, graph));
-            float[] stale = Run(true, CudaInkling2Mutant.GraphStalePos);
-            float d = Worst(eager, stale);
-            _out.WriteLine($"stale-position mutant: max |delta logit| {d:E3}");
-            Assert.True(d > 1e-2f, $"the stale-position mutant is invisible (max |delta| {d:E3})");
+            float[] plain = Run(false, false, CudaInkling2Mutant.None);
+            foreach (var (graph, fuse) in new[] { (false, true), (true, false), (true, true) })
+            {
+                int c0 = model.GraphCaptures, r0 = model.GraphReplays;
+                float[] got = Run(graph, fuse, CudaInkling2Mutant.None);
+                _out.WriteLine($"graph {graph}, fuse {fuse} vs plain: max |delta logit| {Worst(plain, got):E3}; captures {model.GraphCaptures - c0}, replays {model.GraphReplays - r0}");
+                Assert.Equal(0f, Worst(plain, got));
+                if (graph) { Assert.Equal(1, model.GraphCaptures - c0); Assert.Equal(23, model.GraphReplays - r0); }
+            }
+            foreach (var (mutant, graph, fuse) in new[] { (CudaInkling2Mutant.GraphStalePos, true, false), (CudaInkling2Mutant.CtrlInBatchReadsFirst, false, true),
+                                                           (CudaInkling2Mutant.CtrlGemmBatchReadsFirst, false, true), (CudaInkling2Mutant.CtrlOutBatchReadsFirst, false, true) })
+            {
+                float d = Worst(plain, Run(graph, fuse, mutant));
+                _out.WriteLine($"mutant {mutant}: max |delta logit| {d:E3}");
+                Assert.True(d > 1e-2f, $"mutant {mutant} is invisible (max |delta| {d:E3})");
+            }
         }
-        finally { model.Mutant = CudaInkling2Mutant.None; }
+        finally { model.Mutant = CudaInkling2Mutant.None; model.UseDecodeGraph = true; model.FuseDecode = true; }
     }
 
     /// <summary>

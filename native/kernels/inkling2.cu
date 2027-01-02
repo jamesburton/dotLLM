@@ -383,8 +383,7 @@ extern "C" __global__ void __launch_bounds__(256) i2_mix(
 // ───────────────────────────── loop controllers ─────────────────────────────
 
 // out[t, :] = [ rms(cur[t]) ; rms(msg[t]) ] (gamma-free), the [2H] input of the rank-64 ctrl_down projection. One 256-thread block per token.
-extern "C" __global__ void __launch_bounds__(256) i2_ctrl_in(
-    const half* __restrict__ cur, const half* __restrict__ msg, half* __restrict__ out, const int H, const float eps)
+__device__ __forceinline__ void i2_ctrl_in_body(const half* __restrict__ cur, const half* __restrict__ msg, half* __restrict__ out, const int H, const float eps)
 {
     __shared__ float part[32];
     const int t = blockIdx.x, tid = threadIdx.x;
@@ -399,8 +398,20 @@ extern "C" __global__ void __launch_bounds__(256) i2_ctrl_in(
     for (int k = tid; k < H; k += 256) { o[k] = i2_f2h(i2_h2f(c[k]) * ic); o[H + k] = i2_f2h(i2_h2f(m[k]) * im); }
 }
 
+extern "C" __global__ void __launch_bounds__(256) i2_ctrl_in(
+    const half* __restrict__ cur, const half* __restrict__ msg, half* __restrict__ out, const int H, const float eps)
+{ i2_ctrl_in_body(cur, msg, out, H, eps); }
+
+// #2542: up to four controllers of one layer visit in one launch (grid z = controller; every block is the single-controller body, so the result is bit-identical to separate launches).
+struct I2CtrlInB { const half* cur[4]; const half* msg[4]; half* out[4]; };
+extern "C" __global__ void __launch_bounds__(256) i2_ctrl_in_b(const I2CtrlInB p, const int H, const float eps, const int mut)
+{
+    const int z = mut ? 0 : blockIdx.z;   // mut: every controller reads controller 0's operands (test mutant)
+    i2_ctrl_in_body(p.cur[z], p.msg[z], p.out[blockIdx.z], H, eps);
+}
+
 // o = (cur - tanh(forgetPre) cur) + tanh(gainPre) msg;  y = o / sqrt(mean(o^2) + eps) * gamma. The combined row stays in F32 shared memory between the combine and the norm. H <= 4096.
-extern "C" __global__ void __launch_bounds__(256) i2_ctrl_out(
+__device__ __forceinline__ void i2_ctrl_out_body(
     const half* __restrict__ cur, const half* __restrict__ msg, const half* __restrict__ gainPre, const half* __restrict__ forgetPre,
     const float* __restrict__ gamma, half* __restrict__ y, const int H, const float eps)
 {
@@ -420,6 +431,19 @@ extern "C" __global__ void __launch_bounds__(256) i2_ctrl_out(
     ss = i2_block_sum(ss, part, 256);
     const float inv = 1.0f / sqrtf(ss / (float)H + eps);
     for (int k = tid; k < H; k += 256) y[b + k] = i2_f2h(row[k] * inv * gamma[k]);
+}
+
+extern "C" __global__ void __launch_bounds__(256) i2_ctrl_out(
+    const half* __restrict__ cur, const half* __restrict__ msg, const half* __restrict__ gainPre, const half* __restrict__ forgetPre,
+    const float* __restrict__ gamma, half* __restrict__ y, const int H, const float eps)
+{ i2_ctrl_out_body(cur, msg, gainPre, forgetPre, gamma, y, H, eps); }
+
+struct I2CtrlOutB { const half* cur[4]; const half* msg[4]; const half* gain[4]; const half* forget[4]; const float* gamma[4]; half* y[4]; };
+extern "C" __global__ void __launch_bounds__(256) i2_ctrl_out_b(const I2CtrlOutB p, const int H, const float eps, const int mut)
+{
+    const int z = blockIdx.z;
+    const int zi = mut ? 0 : z;   // mut: every controller reads controller 0's operands (test mutant)
+    i2_ctrl_out_body(p.cur[zi], p.msg[zi], p.gain[zi], p.forget[zi], p.gamma[zi], p.y[z], H, eps);
 }
 
 // ───────────────────────────── short convolution with carried state ─────────────────────────────
