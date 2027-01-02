@@ -180,12 +180,16 @@ public sealed class ContinuousBatchSchedulerService : IScheduler, IDisposable
                     await _modelLock.WaitAsync(cancellationToken).ConfigureAwait(false);
                     try
                     {
+                        long st0 = SchedulerStepProfile.Now();
                         didWork = _inner.Step();
+                        if (SchedulerStepProfile.Enabled) SchedulerStepProfile.StepDone(st0, SchedulerStepProfile.Now());
                     }
                     finally
                     {
                         _modelLock.Release();
                     }
+
+                    if (SchedulerStepProfile.Enabled && _inner.IsIdle) SchedulerStepProfile.Report();
 
                     if (!didWork)
                     {

@@ -713,6 +713,14 @@ public interface IModel : IDisposable
     int PreferredPrefillChunkTokens => 0;
 
     /// <summary>
+    /// True when the continuous-batch scheduler may split a long prompt's prefill into <see cref="PreferredPrefillChunkTokens"/>-token chunks and run
+    /// ONE chunk per scheduler step, so the decode steps of running sequences interleave between chunks instead of waiting for the whole prompt (#2575).
+    /// Only valid for a host whose chunked prefill is bit-identical to the whole-prompt one (the chunks are where the model already splits) and that threads
+    /// per-sequence state through <c>ForwardBatch</c>. Default false: the scheduler prefills a prompt whole.
+    /// </summary>
+    bool SupportsSchedulerChunkedPrefill => false;
+
+    /// <summary>
     /// The most prompt tokens one forward pass may take on the KV cache this model is set up to make, or 0 for no limit (#1892).
     /// A HARD limit, unlike <see cref="PreferredPrefillChunkTokens"/>: a longer pass is refused by the model (Vulkan in-place
     /// TurboQuant bounds the rows by the dispatch grid). Every engine path that prefills (the generator, the scheduler) splits

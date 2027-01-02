@@ -54,7 +54,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
         if (_opt.Activation != NemoChonkVkActivation.F16 || _gUnavailable) return false;
         // Batched decode rows (#2571) keep the per-row expert kernels: the grouped coopmat GEMM sums in another order, so a row's logits would depend on which other rows share its
         // batch (it measured 3 of 4 greedy streams departing from their solo text at 8 rows, where 8 x top-10 = 80 routed rows cross the 64-row threshold).
-        if (_rows is not null && !s_batchGrouped) return false;
+        if (_rows is not null && !_rowsPrefill && !s_batchGrouped) return false;   // batched PREFILL segments (#2575) take the grouped GEMM their solo prefill does
         int min = GroupedMinRows;
         if (min <= 0 || T * _K < min) return false;
         if ((long)T * _K > MaxGroupedRows) return false;   // the gather dispatches one workgroup per routed row on x (Vulkan's guaranteed limit 65535)

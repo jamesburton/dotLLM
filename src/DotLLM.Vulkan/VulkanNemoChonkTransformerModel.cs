@@ -1040,7 +1040,23 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, Dot
         }
 
         VulkanDevice.Buffer? logits = null;
-        if (logitRows > 0)
+        bool segHead = _rows is not null && _rowsPrefill;
+        if (segHead)
+        {
+            // Batched prefill segments (#2575): each segment's last row through the single-row LM head, exactly the GEMV its solo prefill runs (T = 1 at its own row offset).
+            var sr = _rows!;
+            if (_segLogits is null || _segLogits.Length < sr.Length)
+            {
+                if (_segLogits is not null) foreach (var b in _segLogits) b.Dispose();
+                _segLogits = new VulkanDevice.Buffer[Math.Max(sr.Length, BatchRowLimit)];
+                for (int j = 0; j < _segLogits.Length; j++) _segLogits[j] = _device.AllocateHostReadback((long)_vocab * 4);
+            }
+            HcRead(_headRead, _outputNorm, _cur, Tc);
+            Sp("head_norm");
+            for (int j = 0; j < sr.Length; j++) Gemv(_output, _cur, _segLogits[j], 1, f32Out: true, xOff: (long)(sr[j].Off + sr[j].Len - 1) * _hidden);
+            Sp("lm_head");
+        }
+        else if (logitRows > 0)
         {
             long need = (long)logitRows * _vocab * 4;
             if (_logits is null || _logitsBytes < need)
@@ -1064,7 +1080,11 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, Dot
         bool hOn = _spOn && _hFwdEnd != 0;
         if (_spOn) { _ts!.Collect(); _spOn = false; }
         long hR2b = hOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-        if (logits is not null)
+        if (segHead)
+        {
+            for (int j = 0; j < _rows!.Length; j++) _device.Download(_segLogits![j], new Span<float>((void*)_segDst![j], _vocab));
+        }
+        else if (logits is not null)
         {
             _device.Download(logits, logitsDst);
             if (hOn) _hDlOnly += System.Diagnostics.Stopwatch.GetTimestamp() - hR2b;
@@ -1123,8 +1143,14 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, Dot
     };
 
     /// <summary>One sequence of a batched decode chunk: row i of every activation buffer belongs to it.</summary>
-    private readonly record struct BatchRow(KvSet Kv, RecSet Rec, int Pos);
+    /// <summary>One sequence of a batched forward: activation rows [Off, Off + Len) belong to it (decode: Off = its index, Len = 1; batched prefill, #2575: a whole prompt segment); Pos is its first position.</summary>
+    private readonly record struct BatchRow(KvSet Kv, RecSet Rec, int Pos, int Off, int Len);
     private BatchRow[]? _rows;
+
+    /// <summary>True while <see cref="_rows"/> are prompt SEGMENTS of several sequences packed into one chunk (#2575), not one decode token each: the dense GEMM and grouped expert GEMM stay on, exactly as for a solo prefill.</summary>
+    private bool _rowsPrefill;
+    private VulkanDevice.Buffer[]? _segLogits;   // one host-readback logits row per packed segment (each is the single-row LM head a solo prefill runs)
+    private nint[]? _segDst;                     // where each segment's logits row is copied to after the submit
 
     // Test mutants of the batched path (#2571): the row -> state / K-V / position mapping deliberately shifted by one.
     private int StateRow(int i, int n) => Mutant == NemoChonkVkMutant.BatchStateRowShift ? (i + 1) % n : i;
@@ -1136,13 +1162,15 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, Dot
     /// the shared activation buffers and touch their own state buffers, so the hazard tracker sees only the first (a barrier before it when something earlier conflicts);
     /// the others follow it without a barrier between them.
     /// </summary>
-    private void RunRows(OlalaKernel k, uint writeMask, int rows, Func<int, uint[]> push, uint gx, uint gy, uint gz, Func<int, VulkanDevice.Buffer[]> bufs)
+    private void RunRows(OlalaKernel k, uint writeMask, int rows, Func<int, uint[]> push, uint gx, uint gy, uint gz, Func<int, VulkanDevice.Buffer[]> bufs,
+                         Func<int, uint>? gxOf = null, Func<int, uint>? gyOf = null)
     {
         for (int i = 0; i < rows; i++)
         {
             var b = bufs(i); var p = push(i);
-            if (i == 0) Run(k, writeMask, p, gx, gy, gz, b);
-            else { TrackNoBarrier(b, writeMask); k.Record(_cmd, b, p, gx, gy, gz); }
+            uint x = gxOf?.Invoke(i) ?? gx, y = gyOf?.Invoke(i) ?? gy;
+            if (i == 0) Run(k, writeMask, p, x, y, gz, b);
+            else { TrackNoBarrier(b, writeMask); k.Record(_cmd, b, p, x, y, gz); }
         }
     }
 
@@ -1154,7 +1182,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, Dot
         Sp("ssm_qkv");
         var conv = Kernel("nemochonk_conv", 6, 7);
         if (_rows is { } br)
-            RunRows(conv, (1u << 4) | (1u << 5), br.Length, i => [1u, (uint)_C, (uint)l.Q.Out, (uint)l.K.Out, (uint)l.V.Out, (uint)_n.SsmConvKernel, (uint)i],
+            RunRows(conv, (1u << 4) | (1u << 5), br.Length, i => [(uint)br[i].Len, (uint)_C, (uint)l.Q.Out, (uint)l.K.Out, (uint)l.V.Out, (uint)_n.SsmConvKernel, (uint)br[i].Off],
                 (uint)((_C + 255) / 256), 1, 1, i => [_sq, _sk, _sv, l.Conv1d!, br[StateRow(i, br.Length)].Rec.Conv[l.Index]!, _conv]);
         else
         Run(conv, (1u << 4) | (1u << 5), [(uint)T, (uint)_C, (uint)l.Q.Out, (uint)l.K.Out, (uint)l.V.Out, (uint)_n.SsmConvKernel, 0u],
@@ -1167,7 +1195,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, Dot
         var scan = Kernel("nemochonk_gdp_scan", 7, 8, (uint)_d, (uint)_vv);
         bool clampOn = _n.SsmDecayMin is not null && Mutant != NemoChonkVkMutant.DecayClampOff;
         if (_rows is { } br2)
-            RunRows(scan, (1u << 5) | (1u << 6), br2.Length, i => [1u, (uint)_hs, (uint)_r, (uint)_C, MutCode(), clampOn ? 1u : 0u, F(_n.SsmDecayMin ?? 0f), (uint)i],
+            RunRows(scan, (1u << 5) | (1u << 6), br2.Length, i => [(uint)br2[i].Len, (uint)_hs, (uint)_r, (uint)_C, MutCode(), clampOn ? 1u : 0u, F(_n.SsmDecayMin ?? 0f), (uint)br2[i].Off],
                 (uint)_hs, 1, 1, i => [_conv, _beta, _alpha, l.SsmA!, l.DtBias!, br2[StateRow(i, br2.Length)].Rec.Ssm[l.Index]!, _so]);
         else
         Run(scan, (1u << 5) | (1u << 6), [(uint)T, (uint)_hs, (uint)_r, (uint)_C, MutCode(), clampOn ? 1u : 0u, F(_n.SsmDecayMin ?? 0f), 0u],
@@ -1248,16 +1276,16 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, Dot
         var br = _rows;
         // Batched decode rows (#2571): row i of the chunk is sequence i's one token at ITS position; the kernels take the row's position as basePos - rowOff (mod 2^32)
         // so that basePos + row is the position, and the row's own K / V / indexer-key buffers.
-        uint Pos(int i) => (uint)(br![PosRow(i, br.Length)].Pos - i);
+        uint Pos(int i) => (uint)(br![PosRow(i, br.Length)].Pos - br[i].Off);
         KvSet Kvs(int i) => br![KvRow(i, br.Length)].Kv;
         if (br is not null)
-            RunRows(kv, (1u << 5) | (1u << 6) | (1u << 7), br.Length, i => [1u, Pos(i), (uint)_hd, (uint)_id, F(_lnEps), noBias, (uint)i], 1, 1, 1,
-                i => [_ak, _av, _aik, l.IdxKNormW!, l.IdxKNormB!, Kvs(i).K[l.Index]!, Kvs(i).V[l.Index]!, Kvs(i).IK[l.Index]!]);
+            RunRows(kv, (1u << 5) | (1u << 6) | (1u << 7), br.Length, i => [(uint)br[i].Len, Pos(i), (uint)_hd, (uint)_id, F(_lnEps), noBias, (uint)br[i].Off], 1, 1, 1,
+                i => [_ak, _av, _aik, l.IdxKNormW!, l.IdxKNormB!, Kvs(i).K[l.Index]!, Kvs(i).V[l.Index]!, Kvs(i).IK[l.Index]!], gxOf: i => (uint)br[i].Len);
         else
         Run(kv, (1u << 5) | (1u << 6) | (1u << 7), [(uint)T, (uint)basePos, (uint)_hd, (uint)_id, F(_lnEps), noBias, 0u], (uint)T, 1, 1,
             _ak, _av, _aik, l.IdxKNormW!, l.IdxKNormB!, l.KCache!, l.VCache!, l.IKCache!);
         Sp("attn_kvstore");
-        bool anySparse = (br is not null ? br.Any(r => r.Pos + 1 > _topK) : basePos + T > _topK) && Mutant != NemoChonkVkMutant.IndexerOff;
+        bool anySparse = (br is not null ? br.Any(r => r.Pos + r.Len > _topK) : basePos + T > _topK) && Mutant != NemoChonkVkMutant.IndexerOff;
         if (anySparse)
         {
             var ln = Kernel("nemochonk_layernorm", 4, 3);
@@ -1267,7 +1295,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, Dot
             // #2519: decode / small-row chunks use the LDS score-cache kernel (32 KB of LDS per workgroup, fine at one or a few rows); long prefill chunks keep the
             // 5-pass recompute kernel, whose 5 KB of LDS leaves the occupancy that many concurrent rows need.
             uint idxMut = Mutant == NemoChonkVkMutant.IndexerTopKHalved ? 1u : 0u;
-            if (SplitIndexerTaken(T))
+            if (SplitIndexerTaken(T) && !_rowsPrefill)
             {
                 // #2517 depth: the scores as 16-bit keys from many workgroups (256 keys each), then a one-workgroup selection that re-scores only the boundary bin in
                 // exact F32. The one-workgroup kernel scores every visible key from 256 lanes: linear in the context and ~35x under the device's bandwidth at 16K.
@@ -1290,11 +1318,22 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, Dot
             }
             else
             {
-            if (br is not null) throw new InvalidOperationException("nemochonk batched decode rows need the split indexer.");
+            if (br is not null && !_rowsPrefill) throw new InvalidOperationException("nemochonk batched decode rows need the split indexer.");
+            if (br is not null)
+            {
+                // Batched prefill segments (#2575): each segment runs the kernel its solo prefill would (every segment is longer than the cached-indexer row limit), on its own K-index cache.
+                float isc = 1f / MathF.Sqrt((float)_ih * _id);
+                var selSeg = Kernel(IndexerKernelName(br.Min(r => r.Len), s_indexerLegacy, _device.MaxComputeSharedMemorySize), 5, 8);
+                RunRows(selSeg, (1u << 3) | (1u << 4), br.Length, i => [(uint)br[i].Len, Pos(i), (uint)_ih, (uint)_id, (uint)_topK, F(isc), idxMut, (uint)br[i].Off], 1, 1, 1,
+                    i => [_iq, _iw, Kvs(i).IK[l.Index]!, _sel, _cnt], gxOf: i => (uint)br[i].Len);
+            }
+            else
+            {
             var sel = Kernel(IndexerKernelName(T, s_indexerLegacy, _device.MaxComputeSharedMemorySize), 5, 8);
             Run(sel, (1u << 3) | (1u << 4),
                 [(uint)T, (uint)basePos, (uint)_ih, (uint)_id, (uint)_topK, F(1f / MathF.Sqrt((float)_ih * _id)), idxMut, 0u],
                 (uint)T, 1, 1, _iq, _iw, l.IKCache!, _sel, _cnt);
+            }
             }
             Sp("attn_indexer");
         }
@@ -1303,8 +1342,8 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, Dot
         bool mw = MqaMultiWaveFor(T, MqaMultiWave, _hd, _device.SubgroupSize, _device.MaxComputeSharedMemorySize);
         if (br is not null)
         {
-            RunRows(Kernel(mw ? "nemochonk_mqa_mw" : "nemochonk_mqa", 6, 8), 1u << 5, br.Length, i => [1u, Pos(i), (uint)_nh, (uint)_hd, F(ascale), (uint)_topK, anySparse ? 1u : 0u, (uint)i],
-                (uint)_nh, 1, 1, i => [_aq, Kvs(i).K[l.Index]!, Kvs(i).V[l.Index]!, _sel, _cnt, _att]);
+            RunRows(Kernel(mw ? "nemochonk_mqa_mw" : "nemochonk_mqa", 6, 8), 1u << 5, br.Length, i => [(uint)br[i].Len, Pos(i), (uint)_nh, (uint)_hd, F(ascale), (uint)_topK, anySparse ? 1u : 0u, (uint)br[i].Off],
+                (uint)_nh, 1, 1, i => [_aq, Kvs(i).K[l.Index]!, Kvs(i).V[l.Index]!, _sel, _cnt, _att], gyOf: i => (uint)br[i].Len);
             if (mw) MqaMultiWaveDispatches++;
         }
         else if (mw)

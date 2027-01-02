@@ -3,6 +3,7 @@ using DotLLM.Core.Attention;
 using DotLLM.Core.Configuration;
 using DotLLM.Engine;
 using DotLLM.Engine.Scheduler;
+using DotLLM.Tokenizers;
 using DotLLM.Tokenizers.Bpe;
 using DotLLM.Core.Models;
 using DotLLM.Models.Gguf;
@@ -776,5 +777,341 @@ public sealed class NemoChonkVulkanSequenceTests
             Assert.Equal(1, failed);
         }
         finally { f.Vk.InjectNonFiniteRow = null; cts.Cancel(); try { await loop; } catch (OperationCanceledException) { } }
+    }
+
+    // ── Batched prefill (#2575): several prompts in one forward ──
+
+    /// <summary>Four prompt lengths, all at least the file's packed-prefill minimum (32 on the tiny parity file, whose top_k 2 x 64 routed-row threshold sets it) and at most the streams' length 40.</summary>
+    private static int[] PackableLengths(Fx f) { int m = f.Vk.PrefillBatchMinTokens; Assert.True(m + 4 <= Len, $"packed minimum {m} leaves no room in {Len}-token streams"); return [Len, m + 4, m + 1, m]; }
+
+    private static string K2048Path => Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_TINY_PARITY_K2048")
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotllm", "test-cache", "nemochonk-tiny-parity-k2048", "nemochonk-tiny-parity-k2048.gguf");
+
+    /// <summary>
+    /// Four prompts (each at least the packed-prefill minimum) prefilled in ONE forward, then decoded batched, equal each prompt's solo prefill and decode bit for bit (the tiny file's indexer
+    /// top_k is 8, so every segment attends sparsely through the per-segment indexer). <c>BatchedPrefillForwards</c> proves the packed forward ran.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BatchedPrefill_Segments_AreBitIdenticalToSoloPrefills(bool q8Dense)
+    {
+        using var f = Open(q8Dense: q8Dense);
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        int[] pre = PackableLengths(f);
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            long before = f.Vk.BatchedPrefillForwards, segs = f.Vk.BatchedPrefillSegments;
+            var got = Interleaved(f, ids, pre, pairs);
+            Assert.Equal(before + 1, f.Vk.BatchedPrefillForwards);
+            Assert.Equal(segs + 4, f.Vk.BatchedPrefillSegments);
+            for (int s = 0; s < ids.Length; s++) Assert.Equal(-1, FirstDifference(solo[s], got[s]));
+        }
+        finally { foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>A prompt below the packed-prefill minimum would take different kernels packed than alone, so it prefills alone beside the packed ones; every stream still equals its solo run.</summary>
+    [SkippableFact]
+    public void BatchedPrefill_ShortPromptsStayAlone_BesideLongOnes()
+    {
+        using var f = Open();
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        int m = f.Vk.PrefillBatchMinTokens;
+        int[] pre = [Len, 5, m + 1, 9];
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            long before = f.Vk.BatchedPrefillSegments;
+            var got = Interleaved(f, ids, pre, pairs);
+            Assert.Equal(before + 2, f.Vk.BatchedPrefillSegments);   // only the two long prompts were packed
+            for (int s = 0; s < ids.Length; s++) Assert.Equal(-1, FirstDifference(solo[s], got[s]));
+        }
+        finally { foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>The switch off is the #2571 behaviour: every prompt prefills alone, same logits.</summary>
+    [SkippableFact]
+    public void BatchedPrefill_Off_PrefillsEveryPromptAlone_SameLogits()
+    {
+        using var f = Open();
+        int[][] ids = [f.A, f.B];
+        int[] pre = PackableLengths(f)[..2];
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        f.Vk.BatchPrefill = false;
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            long before = f.Vk.BatchedPrefillForwards;
+            var got = Interleaved(f, ids, pre, pairs);
+            Assert.Equal(before, f.Vk.BatchedPrefillForwards);
+            for (int s = 0; s < ids.Length; s++) Assert.Equal(-1, FirstDifference(solo[s], got[s]));
+        }
+        finally { f.Vk.BatchPrefill = true; foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>RED ARMS of the packed prefill: a per-segment state / K-V / position index bug changes the logits (so the bit-identity test above can fail).</summary>
+    [SkippableTheory]
+    [InlineData("BatchStateRowShift")]
+    [InlineData("BatchKvRowShift")]
+    [InlineData("BatchPositionRowShift")]
+    public void BatchedPrefill_WithAPerSegmentIndexBug_Differ(string mutantName)
+    {
+        var mutant = Enum.Parse<NemoChonkVkMutant>(mutantName);
+        using var f = Open();
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        int[] pre = PackableLengths(f);
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        f.Vk.Mutant = mutant;
+        try
+        {
+            long before = f.Vk.BatchedPrefillForwards;
+            var got = Interleaved(f, ids, pre, pairs);
+            Assert.True(f.Vk.BatchedPrefillForwards > before, "the packed prefill must have run");
+            int differing = Enumerable.Range(0, ids.Length).Count(s => FirstDifference(solo[s], got[s]) >= 0);
+            _output.WriteLine($"{mutant}: {differing}/{ids.Length} streams differ");
+            Assert.True(differing >= 1, $"{mutant} must change the packed prefill's logits (the test can fail)");
+        }
+        finally { f.Vk.Mutant = NemoChonkVkMutant.None; foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>The production indexer shape (top_k 2048): the 32..40 token segments attend DENSELY (no indexer), each per segment on its own K/V; packed prefill equals solo prefill bit for bit.</summary>
+    [SkippableFact]
+    public void BatchedPrefill_DenseAttentionSegments_AreBitIdenticalToSoloPrefills()
+    {
+        using var f = Open(path: K2048Path);
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        int[] pre = PackableLengths(f);
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            long before = f.Vk.BatchedPrefillForwards;
+            long indexer = f.Vk.SplitIndexerDispatches;
+            var got = Interleaved(f, ids, pre, pairs);
+            Assert.Equal(before + 1, f.Vk.BatchedPrefillForwards);
+            for (int s = 0; s < ids.Length; s++) Assert.Equal(-1, FirstDifference(solo[s], got[s]));
+        }
+        finally { foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    // ── Review fixes (#2575): packed-prefill gates, isolation, scheduler chunking on the real host ──
+
+    /// <summary>
+    /// A file whose batched kernels are NOT proven bit-identical (mixed K-quant / IQ / BF16 dense projections: <c>BatchDecode</c> false) runs NO packed prefill by default, and every stream still
+    /// equals its solo run. The control arm forces <c>BatchDecode</c> on with the same inputs and the packed forward then runs, so the zero above could have been non-zero.
+    /// </summary>
+    [SkippableFact]
+    public void BatchedPrefill_OnAFileWithoutBatchIdenticalKernels_RunsNoPackedPrefillByDefault()
+    {
+        Skip.IfNot(System.IO.File.Exists(NemoChonkVulkanQuantModelTests.MixedPath), "mixed-quant nemochonk fixture not generated");
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_BATCH_DECODE") is not null || Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_BATCH_PREFILL") is not null, "the auto decision is under test");
+        using var f = Open(path: NemoChonkVulkanQuantModelTests.MixedPath);
+        Assert.False(f.Vk.BatchDecode, "the mixed-quant file must not batch by default");
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        int[] pre = PackableLengths(f);
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            long before = f.Vk.BatchedPrefillForwards;
+            var got = Interleaved(f, ids, pre, pairs);
+            Assert.Equal(before, f.Vk.BatchedPrefillForwards);
+            for (int s = 0; s < ids.Length; s++) Assert.Equal(-1, FirstDifference(solo[s], got[s]));
+        }
+        finally { foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+
+        var pairs2 = ids.Select(_ => NewPair(f)).ToArray();
+        f.Vk.BatchDecode = true;   // the control: what DOTLLM_NEMOCHONK_VK_BATCH_DECODE=1 does
+        try
+        {
+            long before = f.Vk.BatchedPrefillForwards;
+            Interleaved(f, ids, pre, pairs2);
+            Assert.True(f.Vk.BatchedPrefillForwards > before, "with batching forced on the same four prompts must pack (so the default arm's zero is meaningful)");
+        }
+        finally { f.Vk.BatchDecode = false; foreach (var (k, st) in pairs2) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>
+    /// Per-segment failure isolation (#2575): four prompts are packed, one holds an out-of-range token. Only that segment fails (its error is set, its result null, its state untouched); the other three
+    /// still run as ONE packed forward and equal their solo prefill bit for bit.
+    /// </summary>
+    [SkippableFact]
+    public void BatchedPrefill_OneSegmentInvalid_FailsOnlyThatSegment_TheOthersStillPackAndMatchSolo()
+    {
+        using var f = Open();
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        int[] pre = PackableLengths(f);
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            var bad = (int[])ids[1].Clone(); bad[5] = f.V + 3;
+            var reqs = Enumerable.Range(0, 4).Select(s => new SequenceForwardRequest { TokenIds = (s == 1 ? bad : ids[s]).AsMemory(0, pre[s]), Positions = Enumerable.Range(0, pre[s]).ToArray(), KvCache = pairs[s].Kv, SsmState = pairs[s].St as ISsmState, LastTokenLogitsOnly = true }).ToList();
+            long fw = f.Vk.BatchedPrefillForwards, sg = f.Vk.BatchedPrefillSegments;
+            var errors = new Exception?[4];
+            var res = f.Vk.ForwardBatchIsolated(reqs, -1, errors);
+            Assert.Equal(fw + 1, f.Vk.BatchedPrefillForwards);
+            Assert.Equal(sg + 3, f.Vk.BatchedPrefillSegments);
+            Assert.IsType<ArgumentOutOfRangeException>(errors[1]);
+            Assert.Null(res[1]);
+            Assert.Equal(0, pairs[1].Kv.CurrentLength);   // the failed segment's state did not move
+            foreach (int s in new[] { 0, 2, 3 })
+            {
+                Assert.Null(errors[s]);
+                Assert.True(solo[s][0].AsSpan().SequenceEqual(NemoChonkVulkanTests.Rows(res[s]!, 1, f.V)), $"segment {s} must be untouched by segment 1's failure");
+                res[s]!.Dispose();
+            }
+        }
+        finally { foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>The prompt of <paramref name="n"/> tokens cycling through the fixture's stream A (BOS first): long enough to span several host chunks.</summary>
+    private static int[] LongPrompt(Fx f, int n, int mul, int add) { var r = new int[n]; r[0] = 1; for (int i = 1; i < n; i++) r[i] = f.A[1 + (i * mul + add) % (Len - 1)]; return r; }
+
+    private static ContinuousBatchScheduler NewScheduler(Fx f, ITokenizer tok, ContinuousBatchSchedulerOptions? o = null)
+        => new(f.Vk, tok, (_, size) => f.Vk.CreateKvCacheHandle(size), o);
+
+    private static InferenceRequest Req(int[] ids, int max = 6) => new() { TokenIds = ids, Options = new InferenceOptions { Temperature = 0, MaxTokens = max } };
+
+    private static void Drain(ContinuousBatchScheduler s) { for (int i = 0; i < 4000 && !s.IsIdle; i++) s.Step(); Assert.True(s.IsIdle, "the scheduler did not drain"); }
+
+    private static int[] Tokens(ISchedulerRequest h) => h.Completion.WaitAsync(TimeSpan.FromMinutes(2)).GetAwaiter().GetResult().GeneratedTokenIds.ToArray();
+
+    private static int[] SoloTokens(Fx f, ITokenizer tok, int[] prompt, int max = 6)
+    {
+        using var s = NewScheduler(f, tok);
+        var h = s.Submit(Req(prompt, max)); Drain(s);
+        return Tokens(h);
+    }
+
+    /// <summary>
+    /// Scheduler on the REAL nemochonk host with a 128-token host chunk: cancelling one of four concurrent requests (a) while queued beside the others' packed prefill, (b) between the chunks of a
+    /// long prompt, and (c) while decoding leaves the other requests' tokens identical to their solo runs and returns every KV / state set to the pool (pool count == sets created, device allocations unchanged).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("queued")]
+    [InlineData("between-chunks")]
+    [InlineData("decoding")]
+    public void Scheduler_CancelOneRequest_LeavesTheOthersIdenticalToSolo_AndLeaksNoSlot(string when)
+    {
+        using var f = Open(chunk: 128);
+        Skip.If(f.Vk.NativeMaxSequenceLength < 600, "the tiny fixture's window is below 600 tokens");
+        var tok = GgufBpeTokenizerFactory.Load(f.File.Metadata);
+        int m = f.Vk.PrefillBatchMinTokens;
+        Assert.True(3 * (m + 4) <= 128, $"three packable prompts of {m + 4} tokens must fit one 128-token chunk");
+        int[][] prompts = [LongPrompt(f, m + 4, 5, 3), LongPrompt(f, m + 2, 3, 1), LongPrompt(f, m + 3, 7, 2), LongPrompt(f, 300, 5, 1)];   // 3 shorts + a 3-chunk long one (128 + 128 + 44)
+        var solo = prompts.Select(p => SoloTokens(f, tok, p)).ToArray();
+        f.Vk.ResetSequenceState();
+        using (var warm = NewScheduler(f, tok))   // control round, nobody cancelled: warms the pool to the four sets a round needs
+        {
+            var ws = prompts.Select(p => warm.Submit(Req(p))).ToArray(); Drain(warm);
+            for (int i = 0; i < ws.Length; i++) Assert.True(solo[i].AsSpan().SequenceEqual(Tokens(ws[i])), $"control request {i} departed from solo");
+        }
+        var pooled = f.Vk.PooledSets; long allocs = f.Device.LiveAllocationCount;
+        using var cts = new CancellationTokenSource();
+        int victim = when == "between-chunks" ? 3 : 1;
+        using var s = NewScheduler(f, tok);
+        var hs = prompts.Select((p, i) => s.Submit(Req(p), i == victim ? cts.Token : default)).ToArray();
+        long packed0 = f.Vk.BatchedPrefillForwards;
+        if (when == "queued") cts.Cancel();
+        s.Step();   // the three shorts prefill (packed unless the victim was cancelled: then two), the long one waits for budget
+        if (when == "between-chunks") { s.Step(); cts.Cancel(); }   // the long prompt has run its first chunk(s) and is mid-prefill
+        if (when == "decoding") cts.Cancel();
+        Drain(s);
+        Assert.True(f.Vk.BatchedPrefillForwards > packed0, "the packed prefill must have run");
+        for (int i = 0; i < prompts.Length; i++)
+        {
+            if (i == victim) { Assert.ThrowsAny<OperationCanceledException>(() => hs[i].Completion.WaitAsync(TimeSpan.FromMinutes(2)).GetAwaiter().GetResult()); continue; }
+            Assert.True(solo[i].AsSpan().SequenceEqual(Tokens(hs[i])), $"request {i} (cancel {when}) departed from its solo tokens");
+        }
+        Assert.Equal(0, s.ActiveCount);
+        Assert.Equal(pooled, f.Vk.PooledSets);                          // every KV / state set the round took is back in the pool, the cancelled one's included
+        Assert.Equal(allocs, f.Device.LiveAllocationCount);            // and nothing was allocated or lost on the way
+    }
+
+    /// <summary>
+    /// Chunked prefill is BIT-identical to whole-prompt prefill only when the scheduler's chunk boundaries are the host's own split points (#2575 review): the last-row logits of a 1,400-token
+    /// prompt prefilled whole vs in chunks of c on one sequence state. Aligned sizes (multiples of the host chunk) must match bitwise; the unaligned ones are MEASURED and reported (their kernel
+    /// choice depends on the forward's row count), which is why the scheduler rounds a requested cap down to a multiple.
+    /// </summary>
+    [SkippableFact]
+    public void ChunkedPrefill_AtHostBoundaries_IsBitIdenticalToWholePrompt_UnalignedSizesMeasured()
+    {
+        using var f = Open(chunk: 128);
+        Skip.If(f.Vk.NativeMaxSequenceLength < 1500, "the tiny fixture's window is below 1500 tokens");
+        int[] ids = LongPrompt(f, 1400, 5, 3);
+        float[] Last(int c)
+        {
+            f.Vk.ResetSequenceState();
+            float[] row = [];
+            for (int a = 0; a < ids.Length; a += c)
+            {
+                int n = Math.Min(c, ids.Length - a);
+                using var r = f.Vk.Forward(ids.AsSpan(a, n), Enumerable.Range(a, n).ToArray(), -1, null, lastTokenLogitsOnly: true);
+                row = NemoChonkVulkanTests.Rows(r, 1, f.V)[..f.V];
+            }
+            return row;
+        }
+        var whole = Last(ids.Length);
+        var report = new List<string>();
+        foreach (int c in new[] { 100, 128, 200, 256, 300, 384, 512 })
+        {
+            bool same = whole.AsSpan().SequenceEqual(Last(c));
+            report.Add($"{c}{(c % 128 == 0 ? "(aligned)" : "")}:{(same ? "identical" : "DIFFERS")}");
+            if (c % 128 == 0) Assert.True(same, $"chunk {c} is a multiple of the host split and must equal the whole-prompt prefill bitwise");
+        }
+        _output.WriteLine("last-row logits, chunked vs whole-prompt prefill (1400 tokens, host chunk 128): " + string.Join(", ", report));
+        f.Vk.ResetSequenceState();
+    }
+
+    /// <summary>The scheduler on the real host with an explicit unaligned cap: its chunk is the host's (the adjustment), and its tokens equal the whole-prompt generation.</summary>
+    [SkippableFact]
+    public void Scheduler_ExplicitUnalignedPrefillCap_IsAlignedAndEqualsWholePromptTokens()
+    {
+        using var f = Open(chunk: 128);
+        Skip.If(f.Vk.NativeMaxSequenceLength < 600, "the tiny fixture's window is below 600 tokens");
+        var tok = GgufBpeTokenizerFactory.Load(f.File.Metadata);
+        int[] prompt = LongPrompt(f, 500, 5, 3);
+        var whole = SoloTokens(f, tok, prompt, 8);   // chunk 128 (the default)
+        f.Vk.ResetSequenceState();
+        foreach (int cap in new[] { 100, 200, 300 })
+        {
+            using var s = NewScheduler(f, tok, new ContinuousBatchSchedulerOptions { MaxPrefillTokensPerStep = cap });
+            Assert.Equal(cap < 128 ? 128 : cap / 128 * 128, s.PrefillChunkTokens);
+            var h = s.Submit(Req(prompt, 8)); Drain(s);
+            Assert.True(whole.AsSpan().SequenceEqual(Tokens(h)), $"cap {cap}: tokens differ from the default configuration");
+        }
+    }
+
+    /// <summary>
+    /// A long prompt's FINAL remainder chunk (44 tokens at position 256, after two 128-token chunks) is packed into one forward with a short prompt that arrived meanwhile: its segment does not
+    /// start at position 0, and its logits give the long request's first token. Both requests' tokens equal their solo runs, so arrival timing does not change what a long request generates.
+    /// </summary>
+    [SkippableFact]
+    public void Scheduler_FinalRemainderChunk_PacksBesideALateShortPrompt_AndBothEqualSolo()
+    {
+        using var f = Open(chunk: 128);
+        Skip.If(f.Vk.NativeMaxSequenceLength < 600, "the tiny fixture's window is below 600 tokens");
+        var tok = GgufBpeTokenizerFactory.Load(f.File.Metadata);
+        int m = f.Vk.PrefillBatchMinTokens;
+        Assert.True(m <= 44, $"the remainder of 44 tokens must be packable (minimum {m})");
+        int[] lng = LongPrompt(f, 300, 5, 1), sh = LongPrompt(f, m + 4, 3, 2);   // 128 + 128 + 44 ; a short
+        var soloL = SoloTokens(f, tok, lng); var soloS = SoloTokens(f, tok, sh);
+        f.Vk.ResetSequenceState();
+        using var s = NewScheduler(f, tok);
+        var hl = s.Submit(Req(lng));
+        s.Step(); s.Step();                       // chunks 1 and 2 of the long prompt
+        var hs = s.Submit(Req(sh));
+        long fw = f.Vk.BatchedPrefillForwards, sg = f.Vk.BatchedPrefillSegments;
+        s.Step();                                 // the short prompt and the long prompt's 44-token remainder at position 256
+        Assert.Equal(fw + 1, f.Vk.BatchedPrefillForwards);
+        Assert.Equal(sg + 2, f.Vk.BatchedPrefillSegments);
+        Drain(s);
+        Assert.True(soloL.AsSpan().SequenceEqual(Tokens(hl)), "the long request departed from its solo tokens");
+        Assert.True(soloS.AsSpan().SequenceEqual(Tokens(hs)), "the short request departed from its solo tokens");
     }
 }

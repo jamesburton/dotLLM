@@ -1385,11 +1385,12 @@ public sealed partial class ContinuousBatchSchedulerTests
         public RecurrentTestFixture(
             ContinuousBatchSchedulerOptions? options = null,
             int totalBlocks = 64,
-            Func<int, int>? emitter = null)
+            Func<int, int>? emitter = null,
+            int chunkTokens = 0)
         {
             PagedFactory = new PagedKvCacheFactory(NumLayers, NumKvHeads, HeadDim, BlockSize,
                 maxTotalTokens: totalBlocks * BlockSize);
-            Model = new MockRecurrentModel(emitter ?? Ramp);
+            Model = new MockRecurrentModel(emitter ?? Ramp) { ChunkTokens = chunkTokens };
             Scheduler = new ContinuousBatchScheduler(
                 Model,
                 new MockTokenizer(),
@@ -1416,6 +1417,7 @@ public sealed partial class ContinuousBatchSchedulerTests
         public MockRecurrentState(Action onDispose) => _onDispose = onDispose;
         public int NumLayers => ContinuousBatchSchedulerTests.NumLayers;
         public void Reset() => Step = 0;
+        public int Id;
         public void Dispose() => _onDispose();
     }
 
@@ -1435,6 +1437,14 @@ public sealed partial class ContinuousBatchSchedulerTests
 
         public MockRecurrentModel(Func<int, int> emit) => _emit = emit;
 
+        /// <summary>Opts the mock into scheduler-chunked prefill (#2575) with this chunk; 0 = a prompt prefills whole.</summary>
+        public int ChunkTokens { get; set; }
+        public int PreferredPrefillChunkTokens => ChunkTokens;
+        public bool SupportsSchedulerChunkedPrefill => ChunkTokens > 0;
+
+        /// <summary>Every <see cref="ForwardBatch"/> call: per request the state id, the token count and the first token (prompts are 1..n, so first token - 1 is the start position).</summary>
+        public List<(int State, int Len, int First)[]> Calls { get; } = new();
+
         public bool RequiresPerSequenceState => true;
         public bool SupportsThreadedSequenceState => true;
 
@@ -1445,12 +1455,13 @@ public sealed partial class ContinuousBatchSchedulerTests
         public IRecurrentSequenceState? CreateSequenceState()
         {
             StateCreateCount++;
-            return new MockRecurrentState(() => StateDisposeCount++);
+            return new MockRecurrentState(() => StateDisposeCount++) { Id = StateCreateCount };
         }
 
         public IReadOnlyList<ITensor> ForwardBatch(IReadOnlyList<SequenceForwardRequest> requests, int deviceId)
         {
             ForwardBatchCount++;
+            Calls.Add(requests.Select(r => ((r.MambaState as MockRecurrentState)?.Id ?? -1, r.TokenIds.Length, r.TokenIds.Length > 0 ? r.TokenIds.Span[0] : -1)).ToArray());
             if (requests.Count >= 2)
             {
                 var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);

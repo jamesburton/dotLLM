@@ -116,6 +116,9 @@ internal sealed class SchedulerRequest : ISchedulerRequest
     /// <summary>Reason this sequence stopped (set when transitioning to <see cref="SequenceState.Completed"/>).</summary>
     public FinishReason FinishReason { get; set; } = FinishReason.Length;
 
+    /// <summary>Next prompt index a chunked prefill (#2575) will forward; meaningful while <see cref="SequenceState.Prefilling"/> in the active set.</summary>
+    public int PrefillNext { get; set; }
+
     /// <summary>Wall-clock prefill ticks (set during admission's prefill pass).</summary>
     public long PrefillTicks { get; set; }
 

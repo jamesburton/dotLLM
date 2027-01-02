@@ -61,6 +61,15 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
     // ForwardBatch — the only IModel entrypoint that carries the per-seq state — which both enables
     // batched recurrent decode/prefill and fixes cross-sequence corruption from a shared default state.
     private readonly bool _supportsThreadedState;
+
+    /// <summary>Tokens of one prompt chunk when the host opted into scheduler-chunked prefill (#2575); 0 = a prompt prefills whole in one step.</summary>
+    private readonly int _prefillChunk;
+
+    /// <summary>Test hook: the resolved scheduler prefill chunk (0 = whole-prompt prefill).</summary>
+    internal int PrefillChunkTokens => _prefillChunk;
+
+    /// <summary>Test hook: the largest number of prompt tokens any single step forwarded (chunked or not).</summary>
+    internal int MaxStepPrefillTokens { get; private set; }
     private long _cachedPromptTokens;
     private long _prefilledPromptTokens;
 
@@ -198,6 +207,25 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         _pagedPool = pagedPool;
         _prefixCache = prefixCache;
         _supportsThreadedState = model.SupportsThreadedSequenceState;
+        // DOTLLM_SCHED_CHUNKED_PREFILL: 0 makes the scheduler prefill a long prompt in one step again on a host that opted into chunked prefill (IModel.SupportsSchedulerChunkedPrefill; nemochonk Vulkan): a running decode stream is then held for the whole prompt. Default on.
+        _prefillChunk = _supportsThreadedState && model.SupportsSchedulerChunkedPrefill && model.PreferredPrefillChunkTokens > 0
+            && Environment.GetEnvironmentVariable("DOTLLM_SCHED_CHUNKED_PREFILL") != "0"
+            ? AlignPrefillChunk(_options.MaxPrefillTokensPerStep, model.PreferredPrefillChunkTokens)
+            : 0;
+    }
+
+    /// <summary>
+    /// The scheduler prefill chunk for a host whose own forward splits a prompt every <paramref name="hostChunk"/> tokens (#2575): a multiple of it (at least one), so the
+    /// scheduler's chunk boundaries are the host's split points and a chunked prompt runs exactly the forwards the whole-prompt prefill does (a chunk that straddled a host split
+    /// would make the kernel choice, which depends on the forward's row count, differ from the whole-prompt run). A requested cap below or between multiples rounds DOWN, to at least one host chunk.
+    /// </summary>
+    internal static int AlignPrefillChunk(int requested, int hostChunk)
+    {
+        if (requested <= 0) return hostChunk;
+        int aligned = Math.Max(hostChunk, requested / hostChunk * hostChunk);
+        if (aligned != requested)
+            Console.Error.WriteLine($"[dotllm] prefill chunk {requested} tokens adjusted to {aligned}: this model splits a prompt every {hostChunk} tokens and the scheduler chunks on those boundaries so chunked prefill equals whole-prompt prefill bit for bit.");
+        return aligned;
     }
 
     private bool _loggedPrefillBound;
@@ -493,7 +521,9 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         if (_disposed) throw new ObjectDisposedException(nameof(ContinuousBatchScheduler));
 
         bool didWork = SweepCancelled();
+        long p0 = SchedulerStepProfile.Now();
         didWork |= AdmitAndPrefillPhase();
+        SchedulerStepProfile.AddPrefillPhase(SchedulerStepProfile.Now() - p0);
         didWork |= DecodePhase();
         return didWork;
     }
@@ -566,6 +596,28 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         // keep its tight-pressure behaviour (≤1 admit/step when pool-constrained) intact.
         int reservedBlocksThisStep = 0;
         int maxActive = EffectiveMaxActive;
+        int chunkBudget = _prefillChunk;   // chunked prefill (#2575): the budget of NEW prompts admitted this step; a carried chunk of a partially-prefilled prompt runs in addition (below), so it cannot starve them
+        PendingPrefill carried = default;
+        bool haveCarried = false;
+        bool midPrefill = false;
+        if (_prefillChunk > 0)
+        {
+            // ONE carried chunk per step: the partially-prefilled sequence that has waited longest (_active order; a chunk moves it to the back), so several long prompts alternate and each
+            // makes progress every few steps. It is appended AFTER the new prompts below, so a host that packs short prompts into one forward sees them first and the long chunk runs beside them.
+            // Each chunk is a full chunk (or the remainder), so boundaries depend only on the prompt, never on what else is in flight: the numerics stay what a solo run gives.
+            for (int i = 0; i < _active.Count; i++)
+            {
+                var s = _active[i];
+                if (s.State != SequenceState.Prefilling || s.CancelRequested) continue;
+                midPrefill = true;
+                if (haveCarried) continue;
+                int remaining = s.PromptLength - s.PrefillNext;
+                int len = Math.Min(_prefillChunk, remaining);
+                carried = new PendingPrefill(s, s.PrefillNext, len, More: remaining > len, Carried: true);
+                haveCarried = true;
+                didWork = true;
+            }
+        }
         while (_active.Count + _prefillReady.Count < maxActive)
         {
             SchedulerRequest? head;
@@ -581,6 +633,13 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 RetireSequence(head);   // #2143: retired here, on the scheduler thread (a preempted one may still hold recurrent state; its lease goes too)
                 continue;
             }
+
+            // Chunked prefill: a new prompt's first chunk must fit what is left of this step's budget (the first prompt of a step always runs). A prompt longer than a chunk
+            // waits while another long prompt is mid-prefill (one carried chunk per step, so a step is never more than two chunks).
+            if (_prefillChunk > 0 && _prefillReady.Count > 0 && Math.Min(_prefillChunk, head.PromptLength) > chunkBudget)
+                break;
+            if (_prefillChunk > 0 && midPrefill && head.PromptLength > _prefillChunk)
+                break;
 
             // Bound prefill cost per step. Once we've started admitting, finishing the head is fine
             // unless this step has already done meaningful prefill work.
@@ -644,6 +703,9 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 {
                     // Prepare only; the forward is fused in step 2b.
                     var pending = PreparePrefill(seq);
+                    if (_prefillChunk > 0 && pending.ForwardLen > _prefillChunk)
+                        pending = pending with { ForwardLen = _prefillChunk, More = true };
+                    if (_prefillChunk > 0) chunkBudget -= pending.ForwardLen;
                     _prefillReady.Add(pending);
                     reservedBlocksThisStep += _options.ReserveBlocksPerSequence;
                 }
@@ -663,6 +725,8 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 seq.Fail(ex);
             }
         }
+
+        if (haveCarried) _prefillReady.Add(carried);
 
         // Run the deferred prefill forwards prepared above — fused via ForwardBatch when batchable,
         // else per-sequence. Samples each first token, checks stop conditions, and routes each
@@ -709,7 +773,15 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
 
         if (ShouldBatch(readyCount))
         {
+            long d0 = SchedulerStepProfile.Now();
+            _profForward = 0;
+            _profGumbel = false;
             DecodeBatched(readyCount);
+            if (SchedulerStepProfile.Enabled)
+            {
+                long d = SchedulerStepProfile.Now() - d0;
+                SchedulerStepProfile.AddDecode(d, _profForward, d - _profForward, readyCount, _profGumbel);
+            }
         }
         else
         {
@@ -820,6 +892,9 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         return results;
     }
 
+    private long _profForward;
+    private bool _profGumbel;
+
     /// <summary>Fuses the <paramref name="readyCount"/> ready decoders in <see cref="_decodeReady"/>
     /// into one <see cref="IModel.ForwardBatch"/> call, then samples / stops each independently.</summary>
     private void DecodeBatched(int readyCount)
@@ -871,7 +946,9 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             FailReadyDecoders(readyCount, ex);
             return;
         }
-        long perSeqTicks = (Stopwatch.GetTimestamp() - fwdStart) / readyCount;
+        long fwdEnd = Stopwatch.GetTimestamp();
+        _profForward = fwdEnd - fwdStart;
+        long perSeqTicks = (fwdEnd - fwdStart) / readyCount;
 
         for (int j = 0; j < readyCount; j++)
         {
@@ -970,6 +1047,8 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
             return true;
         }
         long perSeqTicks = (Stopwatch.GetTimestamp() - fwdStart) / readyCount;
+        _profForward = Stopwatch.GetTimestamp() - fwdStart;
+        _profGumbel = true;
         DeviceGumbelDecodeSteps++;
 
         for (int j = 0; j < readyCount; j++)
@@ -1091,7 +1170,12 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
     /// of its prompt to forward (<paramref name="ForwardStart"/> .. <c>+ForwardLen-1</c>). For a
     /// normal prefill the range is the uncached suffix; on a 100% prefix-cache hit it is the single
     /// last prompt token (re-forwarded to obtain its logits). Positions equal token indices.</summary>
-    private readonly record struct PendingPrefill(SchedulerRequest Seq, int ForwardStart, int ForwardLen);
+    /// <param name="Seq">The sequence.</param>
+    /// <param name="ForwardStart">First prompt index of this forward.</param>
+    /// <param name="ForwardLen">Prompt tokens of this forward.</param>
+    /// <param name="More">Chunked prefill (#2575): more prompt follows this chunk, so no first token is sampled from it.</param>
+    /// <param name="Carried">Chunked prefill: the sequence is already in the active set (it ran an earlier chunk).</param>
+    private readonly record struct PendingPrefill(SchedulerRequest Seq, int ForwardStart, int ForwardLen, bool More = false, bool Carried = false);
 
     /// <summary>
     /// Prepares a freshly-admitted sequence for prefill WITHOUT forwarding: allocates (or
@@ -1341,6 +1425,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         // Pack contiguous position ranges for every pending prefill into the shared scratch.
         int totalTokens = 0;
         for (int i = 0; i < count; i++) totalTokens += _prefillReady[i].ForwardLen;
+        if (totalTokens > MaxStepPrefillTokens) MaxStepPrefillTokens = totalTokens;
         if (_prefillPositions.Length < totalTokens)
             _prefillPositions = new int[totalTokens];
 
@@ -1397,10 +1482,11 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
 
             for (int i = 0; i < count; i++)
             {
-                var seq = _prefillReady[i].Seq;
+                var pend = _prefillReady[i];
+                var seq = pend.Seq;
                 if (_batchErrors[i] is { } groupError)
                 {
-                    FailOneSequence(seq, groupError, removeFromActive: false);   // only this adapter group failed; not yet in _active
+                    FailOneSequence(seq, groupError, removeFromActive: true);   // only this adapter group failed (in _active only when a chunked prefill carried it)
                     continue;
                 }
                 ITensor logits = results[i]!;
@@ -1409,19 +1495,21 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 {
                     // A per-sequence failure (sampler / constraint) must not abort the rest of the
                     // batch — the sequence is not yet in _active, so just release its KV and fail it.
-                    FinishPrefill(seq, logits);
+                    AfterPrefillChunk(pend, logits);
                 }
                 catch (OperationCanceledException)
                 {
                     seq.State = SequenceState.Cancelled;
                     RetireSequence(seq);
                     seq.Cancel();
+                    _active.Remove(seq);
                 }
                 catch (Exception ex)
                 {
                     seq.State = SequenceState.Completed;
                     RetireSequence(seq);
                     seq.Fail(ex);
+                    _active.Remove(seq);
                 }
                 finally
                 {
@@ -1458,6 +1546,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                     seq.State = SequenceState.Cancelled;
                     RetireSequence(seq);
                     seq.Cancel();
+                    _active.Remove(seq);
                     posOff += p.ForwardLen;
                     continue;
                 }
@@ -1466,6 +1555,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                     seq.State = SequenceState.Completed;
                     RetireSequence(seq);
                     seq.Fail(ex);
+                    _active.Remove(seq);
                     posOff += p.ForwardLen;
                     continue;
                 }
@@ -1477,24 +1567,45 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 pulse?.Advance(p.ForwardLen);
                 try
                 {
-                    FinishPrefill(seq, logits);
+                    AfterPrefillChunk(p, logits);
                 }
                 catch (OperationCanceledException)
                 {
                     seq.State = SequenceState.Cancelled;
                     RetireSequence(seq);
                     seq.Cancel();
+                    _active.Remove(seq);
                 }
                 catch (Exception ex)
                 {
                     seq.State = SequenceState.Completed;
                     RetireSequence(seq);
                     seq.Fail(ex);
+                    _active.Remove(seq);
                 }
                 finally { logits.Dispose(); }
                 posOff += p.ForwardLen;
             }
         }
+    }
+
+    /// <summary>
+    /// After one prefill forward: a chunk with more prompt to come only advances the sequence's cursor (and puts it in the active set on its first chunk, so the
+    /// cancel sweep, the capacity count and the idle test see it); the final chunk samples the first token. A carried sequence leaves the active set first because
+    /// <see cref="FinishPrefill"/> (re-)adds it as decoding. (#2575)
+    /// </summary>
+    private void AfterPrefillChunk(PendingPrefill p, ITensor logits)
+    {
+        var seq = p.Seq;
+        if (p.More)
+        {
+            seq.PrefillNext = p.ForwardStart + p.ForwardLen;
+            if (p.Carried) _active.Remove(seq);   // to the back of the active set: the next step carries whichever long prompt has waited longest
+            _active.Add(seq);
+            return;
+        }
+        if (p.Carried) _active.Remove(seq);
+        FinishPrefill(seq, logits);
     }
 
     /// <summary>
@@ -1559,6 +1670,7 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         {
             var seq = _prefillReady[i].Seq;
             RetireSequence(seq);
+            _active.Remove(seq);
             if (ex is null)
             {
                 seq.State = SequenceState.Cancelled;
@@ -1839,7 +1951,9 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
 
             long sStart = Stopwatch.GetTimestamp();
             nextTokenId = seq.SamplerPipeline.Sample(logitSpan, seq.GeneratedTokens);
-            seq.SamplerTicks += Stopwatch.GetTimestamp() - sStart;
+            long sEnd = Stopwatch.GetTimestamp();
+            seq.SamplerTicks += sEnd - sStart;
+            SchedulerStepProfile.AddSampler(sEnd - sStart);
         }
 
         return CommitSampledToken(seq, nextTokenId);

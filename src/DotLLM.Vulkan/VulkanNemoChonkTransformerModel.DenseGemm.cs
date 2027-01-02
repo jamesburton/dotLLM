@@ -54,7 +54,7 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
     private bool TryDenseGemm(Mat w, VulkanDevice.Buffer x, VulkanDevice.Buffer y, int T, int epi, VulkanDevice.Buffer? aux, bool f32Out, long xOff)
     {
         // Batched decode rows (#2571) stay on the GEMV a single row takes: with DOTLLM_NEMOCHONK_VK_DENSE_GEMM_MIN_T <= 8 the B-row chunk would reach the coopmat GEMM (another summation order) while a solo row does not.
-        if (_rows is not null) return false;
+        if (_rows is not null && !_rowsPrefill) return false;   // batched PREFILL segments (#2575) take the same GEMM their solo prefill does
         if (_opt.Activation != NemoChonkVkActivation.F16 || f32Out || xOff != 0 || DenseGemmFormat(w.Qt) is not { } fmt) return false;
         int min = DenseGemmMinTokens;
         if (min <= 0 || T < min || !MatMulEncoderGemmKernel.SupportsK(fmt, w.In)) return false;
