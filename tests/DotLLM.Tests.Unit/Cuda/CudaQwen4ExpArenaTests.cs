@@ -166,6 +166,8 @@ public sealed unsafe class CudaQwen4ExpArenaTests(ITestOutputHelper output) : ID
         int rows = wide ? WideChunkRows : 128;
         var m = Load(wideGdn: wide);
         var want = Run(m, false, null, Q4ArenaSharing.None, poison: false, chunkRows: rows);
+        // Control: the same shared layout without the mutant gives the separate-memory logits bit for bit, so the damage below is the mutant and not the wider fixture.
+        Assert.Equal(0, Differing(want, Run(m, false, null, Q4StageArena.Default, poison: false, chunkRows: rows)));
         int damaged = Damage(want, m, Q4StageArena.Default, poison: false, (Q4ArenaMutant)mutant, rows);
         output.WriteLine($"{mutant}: {damaged} of {want.Sum(w => w.Length)} values differ");
         Assert.True(damaged > 0);
