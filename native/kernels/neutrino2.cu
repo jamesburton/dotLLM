@@ -447,8 +447,9 @@ __device__ __forceinline__ uint32_t n2_state(const unsigned char* __restrict__ b
 // The four elements of codeword(code), with the 1 / 32 left to the caller.
 struct N2Cw { float c0, c1, c2, c3; };
 
-__device__ __forceinline__ N2Cw n2_cw_from(uint32_t w, const uint32_t code, const int mut)
+__device__ __forceinline__ N2Cw n2_cw(const uint32_t* __restrict__ lut, const uint32_t code, const int mut)
 {
+    uint32_t w = lut[code & 1023u];
     uint32_t r = code >> 14, sg = (code >> 10) & 15u;
     if (mut & N2_MUT_TR_ROT) r = (r + 1u) & 3u;
     if (mut & N2_MUT_TR_SIGN) sg &= 7u;
@@ -462,10 +463,6 @@ __device__ __forceinline__ N2Cw n2_cw_from(uint32_t w, const uint32_t code, cons
     return c;
 }
 
-__device__ __forceinline__ N2Cw n2_cw(const uint32_t* __restrict__ lut, const uint32_t code, const int mut) { return n2_cw_from(lut[code & 1023u], code, mut); }
-
-__device__ __forceinline__ N2Cw n2_cw_comp(uint32_t w, const int mut);
-
 // The codeword of a trellis state. With the composite table `cwt` (65,536 x u32: the four final int8 elements of codeword(tab[state]), rotation and signs applied, element 0 in the low
 // byte) it is ONE gather; without it, the state -> code table and the LUT (two dependent gathers + the rotate / sign arithmetic). The composite is a derived codebook table built once at
 // load (256 KB per LUT), not a weight expansion. The test mutants act on whichever path is live: on the composite, "rotation + 1" rotates the fetched word one element further and
@@ -473,12 +470,7 @@ __device__ __forceinline__ N2Cw n2_cw_comp(uint32_t w, const int mut);
 __device__ __forceinline__ N2Cw n2_cw_state(const uint32_t* __restrict__ lut, const unsigned short* __restrict__ tab, const uint32_t* __restrict__ cwt, const uint32_t state, const int mut)
 {
     if (!cwt) return n2_cw(lut, tab[state], mut);
-    return n2_cw_comp(cwt[state], mut);
-}
-
-// The composite-table codeword of a fetched word (see n2_cw_state).
-__device__ __forceinline__ N2Cw n2_cw_comp(uint32_t w, const int mut)
-{
+    uint32_t w = cwt[state];
     if (mut & N2_MUT_TR_ROT) w = (w >> 8) | (w << 24);
     N2Cw c;
     c.c0 = (float)(int8_t)(w & 0xFFu); c.c1 = (float)(int8_t)((w >> 8) & 0xFFu); c.c2 = (float)(int8_t)((w >> 16) & 0xFFu); c.c3 = (float)(int8_t)(w >> 24);
@@ -503,8 +495,6 @@ __device__ __forceinline__ void n2_cw_acc(const N2Cw c, const half* __restrict__
 }
 
 __device__ __forceinline__ uint32_t n2_bswap(uint32_t v) { return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24); }
-
-#define N2_MAXSPL 18
 
 // One lane's PARTIAL dots of a trellis row (bpr blocks of 144 steps, `pay` = the row's payload) with NC activation rows x + n * xStride (bpr * 576 halves each): the warp sum
 // of all 32 lanes is the row dot before alpha. Fast path (bpr * 144 divisible by 32 and a lane's run inside one block: bpr 2 -> 9 steps per lane, bpr 4 -> 18): the lane walks a
@@ -531,44 +521,6 @@ __device__ __forceinline__ void n2_trellis_lane(const unsigned char* __restrict_
         uint64_t buf = 0;
         int have = 0;
         if (spl > 1) { buf = (uint64_t)n2_bswap(*wp++) << (32 + skip); have = 32 - skip; }
-        if (spl <= N2_MAXSPL)
-        {
-            // #2542: the lane's steps are independent apart from the bit reader, so the table gathers of ALL its steps are issued back to back (the loop-carried gather latency was the decode
-            // floor): states first, then the state -> code (or composite) gathers, then the LUT gathers, then the accumulation in the original step order (the arithmetic is unchanged).
-            uint32_t code[N2_MAXSPL], lw[N2_MAXSPL];
-#pragma unroll
-            for (int i = 0; i < N2_MAXSPL; i++)
-            {
-                if (i < spl)
-                {
-                    if (i > 0)
-                    {
-                        if (have < rate) { buf |= (uint64_t)n2_bswap(*wp++) << (32 - have); have += 32; }
-                        const uint32_t nb = (uint32_t)(buf >> (64 - rate));
-                        buf <<= rate; have -= rate;
-                        state = ((state << rate) | nb) & 0xFFFFu;
-                    }
-                    code[i] = state;
-                }
-            }
-            if (cwt)
-            {
-#pragma unroll
-                for (int i = 0; i < N2_MAXSPL; i++) if (i < spl) lw[i] = cwt[code[i]];
-#pragma unroll
-                for (int i = 0; i < N2_MAXSPL; i++) if (i < spl) n2_cw_acc<NC>(n2_cw_comp(lw[i], mut), xb + (size_t)i * 4, xStride, acc);
-            }
-            else
-            {
-#pragma unroll
-                for (int i = 0; i < N2_MAXSPL; i++) if (i < spl) code[i] = tab[code[i]];
-#pragma unroll
-                for (int i = 0; i < N2_MAXSPL; i++) if (i < spl) lw[i] = lut[code[i] & 1023u];
-#pragma unroll
-                for (int i = 0; i < N2_MAXSPL; i++) if (i < spl) n2_cw_acc<NC>(n2_cw_from(lw[i], code[i], mut), xb + (size_t)i * 4, xStride, acc);
-            }
-        }
-        else
         for (int i = 0; i < spl; i++)
         {
             if (i > 0)
