@@ -845,7 +845,7 @@ public sealed class NemoChonkVulkanRealModelTests
         var whole = Last(ids.Length);
         int hostChunk = l.Model.PreferredPrefillChunkTokens;
         var report = new List<string>(); bool alignedOk = true;
-        foreach (int c in new[] { 100, 256, 512, 700, 1024 })
+        foreach (int c in new[] { 8, 16, 32, 64, 100, 256, 512, 700, 1024 })
         {
             var got = Last(c);
             bool same = whole.AsSpan().SequenceEqual(got);
