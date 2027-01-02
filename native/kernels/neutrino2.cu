@@ -715,6 +715,19 @@ __device__ __forceinline__ float n2_lane_r1(const unsigned char* __restrict__ pa
     return acc;
 }
 
+// Warms L2 with the payload bytes of the row a warp is about to decode (each lane's first and last word of its run). The single-row kernels issue this one row / item ahead: the bit reader's
+// refill loads are serial (each waits for the shift that consumes the previous one), so a cold row costs several DRAM latencies; a prefetched one costs L2 latencies.
+template <int SPL>
+__device__ __forceinline__ void n2_r1_prefetch(const unsigned char* __restrict__ pay, const int rate, const int lane)
+{
+    const int s0 = lane * SPL, b = s0 / 144, t0 = s0 - b * 144;
+    const unsigned char* blk = pay + (size_t)b * 18 * rate;
+    const size_t a0 = (size_t)(blk + (((t0 + 1) * rate) >> 3));
+    const size_t a1 = a0 + (size_t)(((SPL - 1) * rate + 7) >> 3) + 4;
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(a0));
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(a1));
+}
+
 // Shared-memory prologue of the single-row kernels: the first N2R1_NS state-table entries (u16) then the 1024-word LUT.
 __device__ __forceinline__ void n2_r1_fill(unsigned char* sm, const uint32_t* __restrict__ lut, const unsigned short* __restrict__ tab)
 {
@@ -745,8 +758,29 @@ __device__ __forceinline__ void n2_gate_up_r1_body(
     }
     const int nw = gridDim.x * N2R1_WARPS;
     const int total = pairs * ff;
+    {
+        const int item0 = blockIdx.x * N2R1_WARPS + warp;
+        if (item0 < total)
+        {
+            const int p0 = item0 / ff, j0 = item0 - p0 * ff;
+            const N2Et et0 = etab[sel[p0]];
+            const size_t rb0 = (size_t)bpr * 18 * et0.rate;
+            const unsigned char* g0 = reg + et0.off + (size_t)j0 * rb0;
+            n2_r1_prefetch<SPL>(g0, (int)et0.rate, lane);
+            n2_r1_prefetch<SPL>(g0 + (size_t)ff * rb0, (int)et0.rate, lane);
+        }
+    }
     for (int item = blockIdx.x * N2R1_WARPS + warp; item < total; item += nw)
     {
+        if (item + nw < total)
+        {
+            const int pn = (item + nw) / ff, jn = (item + nw) - pn * ff;
+            const N2Et etn = etab[sel[pn]];
+            const size_t rbn = (size_t)bpr * 18 * etn.rate;
+            const unsigned char* gn = reg + etn.off + (size_t)jn * rbn;
+            n2_r1_prefetch<SPL>(gn, (int)etn.rate, lane);
+            n2_r1_prefetch<SPL>(gn + (size_t)ff * rbn, (int)etn.rate, lane);
+        }
         const int p = item / ff, j = item - p * ff;
         const int e = sel[p];
         const N2Et et = etab[e];
@@ -815,10 +849,16 @@ __device__ __forceinline__ void n2_down_r1_body(
 #pragma unroll
         for (int i = 0; i < SPL; i++) xv[i] = *reinterpret_cast<const uint2*>(xb + (size_t)i * 4);
     }
+    if (blockIdx.x * 8 + hh * 4 < N) n2_r1_prefetch<SPL>(reg + et.off + (size_t)(blockIdx.x * 8 + hh * 4) * rowBytes, rate, lane);
     for (int tile = blockIdx.x; tile * 8 < N; tile += gridDim.x)
     {
         for (int q = 0; q < 4; q++)
         {
+            {
+                const int rn = q < 3 ? hh * 4 + q + 1 : hh * 4;
+                const int mn = q < 3 ? tile * 8 + rn : (tile + gridDim.x) * 8 + rn;
+                if (mn < N) n2_r1_prefetch<SPL>(reg + et.off + (size_t)mn * rowBytes, rate, lane);
+            }
             const int r = hh * 4 + q, m = tile * 8 + r;
             if (m < N)
             {
