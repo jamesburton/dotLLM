@@ -262,6 +262,7 @@ public sealed unsafe class Neutrino2CudaTests
         using var m = Load();
         int V = m.Vocab;
         var model = m.Model;
+        bool graph0 = model.UseDecodeGraph, fuse0 = model.FuseDecode;   // restored below: the loader's defaults are what the wiring test pins, not this test's business
         float[] Run(bool graph, bool fuse, CudaInkling2Mutant mutant)
         {
             model.UseDecodeGraph = graph; model.FuseDecode = fuse; model.Mutant = mutant;
@@ -295,7 +296,97 @@ public sealed unsafe class Neutrino2CudaTests
                 Assert.True(d > 1e-2f, $"mutant {mutant} is invisible (max |delta| {d:E3})");
             }
         }
-        finally { model.Mutant = CudaInkling2Mutant.None; model.UseDecodeGraph = true; model.FuseDecode = true; }
+        finally { model.Mutant = CudaInkling2Mutant.None; model.UseDecodeGraph = graph0; model.FuseDecode = fuse0; }
+    }
+
+    /// <summary>
+    /// #2542 review: the decode switches come from <see cref="CudaInkling2TransformerModel.ReadDecodeSwitches"/> (the loader's only source): both ON with no <c>DOTLLM_N2_CUDA_*</c> variable set, and each turned OFF
+    /// by <c>=0</c> alone (any other value leaves it on). Needs no GPU.
+    /// </summary>
+    [Fact]
+    public void DecodeSwitches_AreOnByDefault_AndEachTurnsOffWithZero()
+    {
+        string? f0 = Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_FUSE"), g0 = Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_GRAPH");
+        try
+        {
+            void Set(string? fuse, string? graph) { Environment.SetEnvironmentVariable("DOTLLM_N2_CUDA_FUSE", fuse); Environment.SetEnvironmentVariable("DOTLLM_N2_CUDA_GRAPH", graph); }
+            Set(null, null);
+            Assert.Equal((true, true), CudaInkling2TransformerModel.ReadDecodeSwitches());
+            Set("0", null);
+            Assert.Equal((false, true), CudaInkling2TransformerModel.ReadDecodeSwitches());
+            Set(null, "0");
+            Assert.Equal((true, false), CudaInkling2TransformerModel.ReadDecodeSwitches());
+            Set("0", "0");
+            Assert.Equal((false, false), CudaInkling2TransformerModel.ReadDecodeSwitches());
+            Set("1", "1");
+            Assert.Equal((true, true), CudaInkling2TransformerModel.ReadDecodeSwitches());
+        }
+        finally { Environment.SetEnvironmentVariable("DOTLLM_N2_CUDA_FUSE", f0); Environment.SetEnvironmentVariable("DOTLLM_N2_CUDA_GRAPH", g0); }
+    }
+
+    /// <summary>#2542 review: a model LOADED with no <c>DOTLLM_N2_CUDA_*</c> switch set has the decode graph and the batched launches on (the default the speed claim rests on). Skips when a switch is set in the environment.</summary>
+    [SkippableFact]
+    public void LoadedModel_HasDecodeGraphAndFusionOnByDefault()
+    {
+        RequireRunnable();
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_GRAPH") is not null || Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_FUSE") is not null, "a DOTLLM_N2_CUDA_* switch is set: the default cannot be observed");
+        using var m = Load();
+        _out.WriteLine($"loaded defaults: UseDecodeGraph {m.Model.UseDecodeGraph}, FuseDecode {m.Model.FuseDecode}");
+        Assert.True(m.Model.UseDecodeGraph);
+        Assert.True(m.Model.FuseDecode);
+    }
+
+    /// <summary>
+    /// #2542 review: on the real model the decode graph stays bit-identical to the plain launches across a <c>FuseDecode</c> toggle mid-stream (off, then back on: the signature changes each time, so two more
+    /// captures) and a position reset to 0 (a new sequence: the position word is refreshed, the same graph is replayed). The logits-address trigger is covered by the synthetic fixture
+    /// (<c>CudaInkling2ModelTests</c>): forcing a logits re-allocation here would need a wider step than the test's chunk, which the synthetic test does cheaply.
+    /// </summary>
+    [SkippableFact]
+    public void DecodeGraph_StaysBitIdentical_AcrossFuseToggleAndPositionReset_OnTheRealModel()
+    {
+        RequireRunnable();
+        int[] ids = ParityIds(48);
+        using var m = Load();
+        int V = m.Vocab;
+        var model = m.Model;
+        bool graph0 = model.UseDecodeGraph, fuse0 = model.FuseDecode;
+        const int Steps = 20;
+        float[] Run(bool graph)
+        {
+            model.UseDecodeGraph = graph; model.FuseDecode = false;
+            model.ResetSequenceState();
+            using (var _ = model.Forward(ids.AsSpan(0, 24), Enumerable.Range(0, 24).ToArray(), -1, null, true)) { }
+            int pos = 24;
+            var rows = new float[Steps * V];
+            for (int i = 0; i < Steps; i++)
+            {
+                if (i == 4) model.FuseDecode = true;
+                if (i == 8) model.FuseDecode = false;
+                if (i == 12)
+                {
+                    model.ResetSequenceState();
+                    using (var _ = model.Forward(ids.AsSpan(0, 24), Enumerable.Range(0, 24).ToArray(), -1, null, true)) { }
+                    pos = 24;
+                }
+                using var t = model.Forward(ids.AsSpan(24 + i, 1), [pos], -1);
+                Rows(t, 1, V).CopyTo(rows, i * V);
+                pos++;
+            }
+            return rows;
+        }
+        try
+        {
+            int c0 = model.GraphCaptures, r0 = model.GraphReplays;
+            float[] graph = Run(true);
+            int captures = model.GraphCaptures - c0, replays = model.GraphReplays - r0;
+            float[] plain = Run(false);
+            float worst = 0; for (int i = 0; i < plain.Length; i++) worst = Math.Max(worst, Math.Abs(plain[i] - graph[i]));
+            _out.WriteLine($"graph with fuse toggles + position reset vs plain: max |delta logit| {worst:E3}; captures {captures}, replays {replays}");
+            Assert.Equal(0f, worst);
+            Assert.Equal(3, captures);                   // first step, fuse on, fuse off again; the position reset re-records nothing
+            Assert.Equal(Steps - 3, replays);
+        }
+        finally { model.UseDecodeGraph = graph0; model.FuseDecode = fuse0; }
     }
 
     /// <summary>

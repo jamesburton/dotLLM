@@ -83,6 +83,102 @@ public sealed unsafe class CudaInkling2ModelTests
         finally { cuda.UseDecodeGraph = false; cuda.Mutant = CudaInkling2Mutant.None; }
     }
 
+    /// <summary>
+    /// #2542 review: the recorded graph bakes the step's head shape (<c>logitRows</c>; with 0 no head / soft-cap / logits write is recorded at all). With a chunk of 1, the non-last chunks of a last-row-only prefill are
+    /// single-row steps that want NO logits: they capture a head-less graph, and the final chunk (which wants the last row) must not replay it. Before the signature carried <c>logitRows</c> / <c>lastOnly</c> the final
+    /// chunk replayed it and returned the PREVIOUS call's logits (the logits buffer was already allocated, so the address did not move either).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(Inkling2ExpertFormat.Q8_0)]
+    [InlineData(Inkling2ExpertFormat.Nvfp4)]
+    public void DecodeGraph_HeadlessStepIsNeverReplayedForAStepThatWantsLogits_ChunkOfOne(Inkling2ExpertFormat format)
+    {
+        using var rig = Inkling2CudaRig.Build(format, chunk: 1);
+        var cuda = rig.Cuda;
+        int[] prompt = Long[..6];
+        float[] Last(bool graph)
+        {
+            cuda.UseDecodeGraph = graph;
+            cuda.ResetSequenceState();
+            // a different sequence first, eager: it leaves ITS logits in the (already allocated) logits buffer, which is what a wrongly replayed head-less graph would return
+            cuda.UseDecodeGraph = false;
+            using (var _ = ((IModel)cuda).Forward([Long[20]], [0], -1, null, null, null, false)) { }
+            cuda.UseDecodeGraph = graph;
+            cuda.ResetSequenceState();
+            using var r = ((IModel)cuda).Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, null, null, null, true);
+            return Enumerable.Range(0, (int)(r.Shape[0] * r.Shape[1])).Select(i => ((float*)r.DataPointer)[i]).ToArray();
+        }
+        try
+        {
+            float[] eager = Last(false);
+            int c0 = cuda.GraphCaptures;
+            float[] graph = Last(true);
+            _out.WriteLine($"{format}: last-row-only prefill, chunk 1: graph vs eager max |delta| {MaxDiff(eager, graph):E3}; captures {cuda.GraphCaptures - c0}");
+            Assert.Equal(0f, MaxDiff(eager, graph));
+            Assert.Equal(2, cuda.GraphCaptures - c0);   // one head-less capture (the 5 non-last chunks), one with the head (the last chunk)
+        }
+        finally { cuda.UseDecodeGraph = false; }
+    }
+
+    /// <summary>
+    /// #2542 review: every other re-record trigger keeps the graph exactly equal to the eager launches mid-stream: the fusion switch toggled (the signature changes: one more capture), the position reset to 0 (a new sequence:
+    /// the position is read from a device word, so the SAME graph is replayed and must see position 0 again), and the logits buffer re-allocated by a wider step (its address is baked: one more capture).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(Inkling2ExpertFormat.Q8_0)]
+    [InlineData(Inkling2ExpertFormat.Nvfp4)]
+    public void DecodeGraph_StaysBitIdentical_AcrossFuseToggle_PositionReset_AndLogitsReallocation(Inkling2ExpertFormat format)
+    {
+        using var rig = Inkling2CudaRig.Build(format, chunk: 4);
+        var cuda = rig.Cuda;
+        int[] prompt = Long[..6];
+        const int Steps = 24;
+        float[] Run(bool graph)
+        {
+            cuda.UseDecodeGraph = graph;
+            cuda.ResetSequenceState();
+            int pos = 0;
+            using (var _ = ((IModel)cuda).Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, null, null, null, true)) { }
+            pos = prompt.Length;
+            var rows = new List<float>();
+            for (int i = 0; i < Steps; i++)
+            {
+                if (i == 5) cuda.FuseDecode = !cuda.FuseDecode;                      // fusion switch toggled mid-stream
+                if (i == 9)                                                           // position reset to 0: a new sequence
+                {
+                    cuda.ResetSequenceState();
+                    using (var _ = ((IModel)cuda).Forward(prompt, Enumerable.Range(0, prompt.Length).ToArray(), -1, null, null, null, true)) { }
+                    pos = prompt.Length;
+                }
+                if (i == 14)                                                          // a wider step: the logits buffer (one row so far) is re-allocated
+                {
+                    using var w = ((IModel)cuda).Forward(Long[8..12], Enumerable.Range(pos, 4).ToArray(), -1, null, null, null, false);
+                    rows.AddRange(new ReadOnlySpan<float>((void*)w.DataPointer, (int)(w.Shape[0] * w.Shape[1])).ToArray());
+                    pos += 4;
+                }
+                using var r = ((IModel)cuda).Forward([Long[(6 + i) % Long.Length]], [pos], -1, null, null, null, false);
+                rows.AddRange(new ReadOnlySpan<float>((void*)r.DataPointer, (int)(r.Shape[0] * r.Shape[1])).ToArray());
+                pos++;
+            }
+            return rows.ToArray();
+        }
+        bool fuse0 = cuda.FuseDecode;
+        try
+        {
+            // the graph run goes FIRST: the logits buffer only grows, so the re-allocation at step 14 happens in it (and not in the eager run that follows)
+            int c0 = cuda.GraphCaptures, r0 = cuda.GraphReplays;
+            float[] graph = Run(true);
+            int captures = cuda.GraphCaptures - c0, replays = cuda.GraphReplays - r0;
+            cuda.FuseDecode = fuse0;
+            float[] eager = Run(false);
+            _out.WriteLine($"{format}: graph vs eager max |delta| {MaxDiff(eager, graph):E3}; captures {captures}, replays {replays}");
+            Assert.Equal(0f, MaxDiff(eager, graph));
+            Assert.Equal(3, captures);                       // first step, the fuse toggle, the re-allocated logits; the position reset re-records nothing
+            Assert.Equal(Steps - 3, replays);
+        }
+        finally { cuda.FuseDecode = fuse0; cuda.UseDecodeGraph = false; }
+    }
+
     // ───────────────────────────── prefill parity ─────────────────────────────
 
     [SkippableTheory]
