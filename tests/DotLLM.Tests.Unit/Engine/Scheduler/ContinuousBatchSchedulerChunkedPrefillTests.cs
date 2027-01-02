@@ -89,14 +89,88 @@ public sealed partial class ContinuousBatchSchedulerTests
         await h.Completion.WaitAsync(TimeSpan.FromSeconds(20));
     }
 
-    [Fact]
-    public async Task ChunkedPrefill_ExplicitCap_OverridesTheHostChunk()
+    /// <summary>A requested cap is rounded down to a multiple of the host's own split (>= one host chunk), so the scheduler's chunk boundaries are the host's split points (bit-identity with whole-prompt prefill).</summary>
+    [Theory]
+    [InlineData(3, 8, 8)]
+    [InlineData(8, 8, 8)]
+    [InlineData(11, 8, 8)]
+    [InlineData(16, 8, 16)]
+    [InlineData(23, 8, 16)]
+    [InlineData(0, 8, 8)]
+    public async Task ChunkedPrefill_ExplicitCap_IsAlignedToTheHostSplit(int cap, int host, int expected)
     {
-        using var fix = new RecurrentTestFixture(chunkTokens: 8, emitter: NeverEos,
-            options: new ContinuousBatchSchedulerOptions { MaxPrefillTokensPerStep = 3 });
-        var h = fix.Scheduler.Submit(MakeRequest(promptLen: 8, maxTokens: 2));
+        using var fix = new RecurrentTestFixture(chunkTokens: host, emitter: NeverEos,
+            options: new ContinuousBatchSchedulerOptions { MaxPrefillTokensPerStep = cap });
+        Assert.Equal(expected, fix.Scheduler.PrefillChunkTokens);
+        var h = fix.Scheduler.Submit(MakeRequest(promptLen: 20, maxTokens: 2));
         DriveUntilIdle(fix.Scheduler);
         await h.Completion.WaitAsync(TimeSpan.FromSeconds(20));
-        Assert.Equal(new[] { 3, 3, 2 }, ChunksOf(fix, 1).Select(r => r.Len).ToArray());
+        var want = new List<int>(); for (int left = 20; left > 0; left -= expected) want.Add(Math.Min(expected, left));
+        Assert.Equal(want.ToArray(), ChunksOf(fix, 1).Select(r => r.Len).ToArray());
+    }
+
+    /// <summary>#2575 review: a short prompt that arrives while a long one is mid-prefill is admitted beside the long one's next chunk, not after the whole prompt.</summary>
+    [Fact]
+    public async Task ChunkedPrefill_ShortPromptArrivingMidLongPrefill_GetsItsFirstTokenBeforeTheLongOneFinishes()
+    {
+        using var fix = new RecurrentTestFixture(chunkTokens: 4, emitter: NeverEos);
+        var lng = fix.Scheduler.Submit(MakeRequest(promptLen: 40, maxTokens: 3));   // state 1: 10 chunks
+        fix.Scheduler.Step();
+        fix.Scheduler.Step();                                                       // 2 chunks in
+        var shortH = fix.Scheduler.Submit(MakeRequest(promptLen: 3, maxTokens: 2)); // state 2
+        int c0 = fix.Model.Calls.Count;
+        fix.Scheduler.Step();
+        var stepRows = fix.Model.Calls.Skip(c0).SelectMany(c => c).ToList();
+        Assert.Contains(stepRows, r => r.State == 2 && r.Len == 3);                 // the short prompt prefilled in the very next step ...
+        Assert.Contains(stepRows, r => r.State == 1 && r.Len == 4 && r.First == 1 + 4 * 2);   // ... beside the long one's third chunk
+        Assert.True(ChunksOf(fix, 1).Count < 10, "the long prompt is still mid-prefill");
+        Assert.False(lng.Completion.IsCompleted);
+        DriveUntilIdle(fix.Scheduler);
+        await shortH.Completion.WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.Equal(new[] { 4, 4, 4, 4, 4, 4, 4, 4, 4, 4 }, ChunksOf(fix, 1).Select(r => r.Len).ToArray());
+        Assert.Equal(3, (await lng.Completion.WaitAsync(TimeSpan.FromSeconds(20))).GeneratedTokenCount);
+    }
+
+    /// <summary>The reverse guarantee: a continuous stream of short arrivals must not starve the long prompt (it advances one chunk every step).</summary>
+    [Fact]
+    public async Task ChunkedPrefill_LongPromptCompletes_UnderAContinuousStreamOfShortArrivals()
+    {
+        using var fix = new RecurrentTestFixture(chunkTokens: 4, emitter: NeverEos);
+        var lng = fix.Scheduler.Submit(MakeRequest(promptLen: 40, maxTokens: 2));
+        var shorts = new List<ISchedulerRequest>();
+        for (int step = 0; step < 10; step++)
+        {
+            shorts.Add(fix.Scheduler.Submit(MakeRequest(promptLen: 3, maxTokens: 1)));
+            shorts.Add(fix.Scheduler.Submit(MakeRequest(promptLen: 3, maxTokens: 1)));
+            fix.Scheduler.Step();
+        }
+        Assert.Equal(10, ChunksOf(fix, 1).Count);   // all ten chunks ran in ten steps: one per step, whatever else arrived
+        DriveUntilIdle(fix.Scheduler);
+        Assert.Equal(2, (await lng.Completion.WaitAsync(TimeSpan.FromSeconds(20))).GeneratedTokenCount);
+        foreach (var h in shorts) Assert.Equal(1, (await h.Completion.WaitAsync(TimeSpan.FromSeconds(20))).GeneratedTokenCount);
+    }
+
+    /// <summary>Whatever the arrival timing, a request's token stream is what it is alone (chunk boundaries depend only on its own prompt).</summary>
+    [Fact]
+    public async Task ChunkedPrefill_OutputsDoNotDependOnArrivalTiming()
+    {
+        int[] Run(int shortArrivesAfterSteps)
+        {
+            using var fix = new RecurrentTestFixture(chunkTokens: 4, emitter: NeverEos);
+            var lng = fix.Scheduler.Submit(MakeRequest(promptLen: 37, maxTokens: 6));
+            ISchedulerRequest? sh = null;
+            for (int i = 0; i < 20; i++)
+            {
+                if (i == shortArrivesAfterSteps) sh = fix.Scheduler.Submit(MakeRequest(promptLen: 5, maxTokens: 6));
+                fix.Scheduler.Step();
+            }
+            DriveUntilIdle(fix.Scheduler);
+            var l = lng.Completion.WaitAsync(TimeSpan.FromSeconds(20)).GetAwaiter().GetResult();
+            var s = sh!.Completion.WaitAsync(TimeSpan.FromSeconds(20)).GetAwaiter().GetResult();
+            return [.. l.GeneratedTokenIds.ToArray(), -1, .. s.GeneratedTokenIds.ToArray()];
+        }
+        var solo = Run(shortArrivesAfterSteps: 19);   // arrives after the long prompt finished
+        foreach (int when in new[] { 0, 1, 3, 6 }) Assert.Equal(solo, Run(when));
+        await Task.CompletedTask;
     }
 }

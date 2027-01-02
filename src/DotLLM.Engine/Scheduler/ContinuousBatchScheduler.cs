@@ -210,8 +210,22 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         // DOTLLM_SCHED_CHUNKED_PREFILL: 0 makes the scheduler prefill a long prompt in one step again on a host that opted into chunked prefill (IModel.SupportsSchedulerChunkedPrefill; nemochonk Vulkan): a running decode stream is then held for the whole prompt. Default on.
         _prefillChunk = _supportsThreadedState && model.SupportsSchedulerChunkedPrefill && model.PreferredPrefillChunkTokens > 0
             && Environment.GetEnvironmentVariable("DOTLLM_SCHED_CHUNKED_PREFILL") != "0"
-            ? (_options.MaxPrefillTokensPerStep > 0 ? _options.MaxPrefillTokensPerStep : model.PreferredPrefillChunkTokens)
+            ? AlignPrefillChunk(_options.MaxPrefillTokensPerStep, model.PreferredPrefillChunkTokens)
             : 0;
+    }
+
+    /// <summary>
+    /// The scheduler prefill chunk for a host whose own forward splits a prompt every <paramref name="hostChunk"/> tokens (#2575): a multiple of it (at least one), so the
+    /// scheduler's chunk boundaries are the host's split points and a chunked prompt runs exactly the forwards the whole-prompt prefill does (a chunk that straddled a host split
+    /// would make the kernel choice, which depends on the forward's row count, differ from the whole-prompt run). A requested cap below or between multiples rounds DOWN, to at least one host chunk.
+    /// </summary>
+    internal static int AlignPrefillChunk(int requested, int hostChunk)
+    {
+        if (requested <= 0) return hostChunk;
+        int aligned = Math.Max(hostChunk, requested / hostChunk * hostChunk);
+        if (aligned != requested)
+            Console.Error.WriteLine($"[dotllm] prefill chunk {requested} tokens adjusted to {aligned}: this model splits a prompt every {hostChunk} tokens and the scheduler chunks on those boundaries so chunked prefill equals whole-prompt prefill bit for bit.");
+        return aligned;
     }
 
     private bool _loggedPrefillBound;
@@ -570,13 +584,6 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
     /// Resuming (preempted) sequences recompute inline. Queue draining is priority-ordered: highest
     /// <see cref="RequestPriority"/> first, FIFO within tier (see <c>_pendingQueue</c> key shape).
     /// </summary>
-    private int CarriedInReady()
-    {
-        int n = 0;
-        for (int i = 0; i < _prefillReady.Count; i++) if (_prefillReady[i].Carried) n++;
-        return n;
-    }
-
     private bool AdmitAndPrefillPhase()
     {
         bool didWork = false;
@@ -589,25 +596,29 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         // keep its tight-pressure behaviour (≤1 admit/step when pool-constrained) intact.
         int reservedBlocksThisStep = 0;
         int maxActive = EffectiveMaxActive;
-        int chunkBudget = _prefillChunk;   // chunked prefill (#2575): at most one chunk of prompt per step, so running decodes are not held longer than that
+        int chunkBudget = _prefillChunk;   // chunked prefill (#2575): the budget of NEW prompts admitted this step; a carried chunk of a partially-prefilled prompt runs in addition (below), so it cannot starve them
+        PendingPrefill carried = default;
+        bool haveCarried = false;
+        bool midPrefill = false;
         if (_prefillChunk > 0)
         {
-            // Continue the partially-prefilled sequence first. At most one is ever mid-prefill: a new prompt longer than a chunk is admitted only into an empty step (its first
-            // chunk must fit the budget), so this loop runs once and the chunk always fits. Each forwards a full chunk (or its remainder), so the chunk boundaries
-            // depend only on the prompt, never on what else is in flight: the numerics stay what a solo run gives.
+            // ONE carried chunk per step: the partially-prefilled sequence that has waited longest (_active order; a chunk moves it to the back), so several long prompts alternate and each
+            // makes progress every few steps. It is appended AFTER the new prompts below, so a host that packs short prompts into one forward sees them first and the long chunk runs beside them.
+            // Each chunk is a full chunk (or the remainder), so boundaries depend only on the prompt, never on what else is in flight: the numerics stay what a solo run gives.
             for (int i = 0; i < _active.Count; i++)
             {
                 var s = _active[i];
                 if (s.State != SequenceState.Prefilling || s.CancelRequested) continue;
+                midPrefill = true;
+                if (haveCarried) continue;
                 int remaining = s.PromptLength - s.PrefillNext;
                 int len = Math.Min(_prefillChunk, remaining);
-                _prefillReady.Add(new PendingPrefill(s, s.PrefillNext, len, More: remaining > len, Carried: true));
-                chunkBudget -= len;
-                prefillTokensThisStep += len;
+                carried = new PendingPrefill(s, s.PrefillNext, len, More: remaining > len, Carried: true);
+                haveCarried = true;
                 didWork = true;
             }
         }
-        while (_active.Count + _prefillReady.Count - CarriedInReady() < maxActive)
+        while (_active.Count + _prefillReady.Count < maxActive)
         {
             SchedulerRequest? head;
             lock (_queueLock)
@@ -623,8 +634,11 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 continue;
             }
 
-            // Chunked prefill: a new prompt's first chunk must fit what is left of this step's budget (the first prompt of a step always runs).
+            // Chunked prefill: a new prompt's first chunk must fit what is left of this step's budget (the first prompt of a step always runs). A prompt longer than a chunk
+            // waits while another long prompt is mid-prefill (one carried chunk per step, so a step is never more than two chunks).
             if (_prefillChunk > 0 && _prefillReady.Count > 0 && Math.Min(_prefillChunk, head.PromptLength) > chunkBudget)
+                break;
+            if (_prefillChunk > 0 && midPrefill && head.PromptLength > _prefillChunk)
                 break;
 
             // Bound prefill cost per step. Once we've started admitting, finishing the head is fine
@@ -711,6 +725,8 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
                 seq.Fail(ex);
             }
         }
+
+        if (haveCarried) _prefillReady.Add(carried);
 
         // Run the deferred prefill forwards prepared above — fused via ForwardBatch when batchable,
         // else per-sequence. Samples each first token, checks stop conditions, and routes each
@@ -1584,7 +1600,8 @@ public sealed class ContinuousBatchScheduler : IBatchScheduler, IDisposable
         if (p.More)
         {
             seq.PrefillNext = p.ForwardStart + p.ForwardLen;
-            if (!p.Carried) _active.Add(seq);
+            if (p.Carried) _active.Remove(seq);   // to the back of the active set: the next step carries whichever long prompt has waited longest
+            _active.Add(seq);
             return;
         }
         if (p.Carried) _active.Remove(seq);
