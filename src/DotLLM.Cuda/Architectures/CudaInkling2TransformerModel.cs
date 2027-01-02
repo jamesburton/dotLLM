@@ -796,7 +796,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         long profEnq = 0;
         if (Tc == 1 && GraphEligible())
         {
-            bool fresh = !_graph!.IsCaptured || _graphSig != GraphSignature();
+            bool fresh = !_graph!.IsCaptured || _graphSig != GraphSignature(logitRows, lastOnly);
             // #2542: the single-row decode step is one recorded graph; the only per-token scalar the kernels take by value (the position) is read from a device word.
             if (fresh || Mutant != CudaInkling2Mutant.GraphStalePos) { int pos = basePos; CudaDriverApi.cuMemcpyHtoD_v2(_posDev, (nint)(&pos), sizeof(int)).ThrowOnError(); }
             if (!fresh) { _graph.Launch(_stream.Handle); GraphReplays++; }
@@ -849,13 +849,14 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         return true;
     }
 
-    /// <summary>Everything a captured graph bakes in that can change between tokens: every K/V cache address (a global slot grows by reallocation), the logits address, the fusion switch and the mutants.</summary>
-    private long GraphSignature()
+    /// <summary>Everything a captured graph bakes in that can change between tokens: every K/V cache address (a global slot grows by reallocation), the logits address, the fusion switch, the mutants, and the step's head shape
+    /// (<paramref name="logitRows"/> and <paramref name="lastOnly"/>: <see cref="RecordBody"/> records no head / soft-cap / logits write at all when <c>logitRows == 0</c>, so a head-less graph must never be replayed for a step that wants logits).</summary>
+    private long GraphSignature(int logitRows, bool lastOnly)
     {
         ulong h = 14695981039346656037UL;
         void Mix(long v) { for (int i = 0; i < 8; i++) { h ^= (byte)(v >> (8 * i)); h *= 1099511628211UL; } }
         foreach (var sl in _slots) { Mix(sl.K); Mix(sl.V); }
-        Mix(_logits); Mix(FuseDecode ? 1 : 0); Mix((int)Mutant); Mix(_n2k is null ? 0 : (long)Neutrino2Mutant);
+        Mix(_logits); Mix(logitRows); Mix(lastOnly ? 1 : 0); Mix(FuseDecode ? 1 : 0); Mix((int)Mutant); Mix(_n2k is null ? 0 : (long)Neutrino2Mutant);
         return (long)h;
     }
 
@@ -866,7 +867,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         try { RecordBody(ids, basePos, logitRows, lastOnly, _posDev); }
         catch { _graph.Abort(_stream.Handle); throw; }
         if (!_graph.TryEnd(_stream.Handle)) { _graphBroken = true; return false; }
-        _graphSig = GraphSignature();
+        _graphSig = GraphSignature(logitRows, lastOnly);
         GraphCaptures++;
         _graph.Launch(_stream.Handle);
         return true;

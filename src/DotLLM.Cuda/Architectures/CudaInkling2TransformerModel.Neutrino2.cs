@@ -98,6 +98,10 @@ public sealed unsafe partial class CudaInkling2TransformerModel
 
     // ───────────────────────────── loading ─────────────────────────────
 
+    /// <summary>The Neutrino-2 host's decode switches from the environment (#2542): the batched loop-controller launches (<c>DOTLLM_N2_CUDA_FUSE</c>) and the single-row decode graph (<c>DOTLLM_N2_CUDA_GRAPH</c>). Both default ON; only the value <c>0</c> turns one off.</summary>
+    internal static (bool Fuse, bool Graph) ReadDecodeSwitches()
+        => (Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_FUSE") is not "0", Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_GRAPH") is not "0");
+
     /// <summary>
     /// Loads Neutrino-2 from its two containers onto CUDA device <paramref name="deviceId"/> with the options of <see cref="CudaInkling2Options.FromEnvironment"/>. The model owns both containers and
     /// disposes them with itself (on a failed load the caller keeps them).
@@ -168,8 +172,7 @@ public sealed unsafe partial class CudaInkling2TransformerModel
             model.AllocateSlots();
             stream.Synchronize();
             b.Model.OwnsContainers = ownsContainers;
-            model.FuseDecode = Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_FUSE") is not "0";
-            model.UseDecodeGraph = Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_GRAPH") is not "0";
+            (model.FuseDecode, model.UseDecodeGraph) = ReadDecodeSwitches();
             if (Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_PROFILE") is "1") model.EnableStageProfile();
             else if (Environment.GetEnvironmentVariable("DOTLLM_N2_CUDA_PROFILE") is "split") model.EnableStageProfile(split: true);
             return model;
