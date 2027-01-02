@@ -849,13 +849,13 @@ public sealed unsafe partial class CudaInkling2TransformerModel : IModel, IImage
         return true;
     }
 
-    /// <summary>Everything a captured graph bakes in that can change between tokens: every K/V cache address (a global slot grows by reallocation), the logits address and the mutants.</summary>
+    /// <summary>Everything a captured graph bakes in that can change between tokens: every K/V cache address (a global slot grows by reallocation), the logits address, the fusion switch and the mutants.</summary>
     private long GraphSignature()
     {
         ulong h = 14695981039346656037UL;
         void Mix(long v) { for (int i = 0; i < 8; i++) { h ^= (byte)(v >> (8 * i)); h *= 1099511628211UL; } }
         foreach (var sl in _slots) { Mix(sl.K); Mix(sl.V); }
-        Mix(_logits); Mix((int)Mutant); Mix(_n2k is null ? 0 : (long)Neutrino2Mutant);
+        Mix(_logits); Mix(FuseDecode ? 1 : 0); Mix((int)Mutant); Mix(_n2k is null ? 0 : (long)Neutrino2Mutant);
         return (long)h;
     }
 
