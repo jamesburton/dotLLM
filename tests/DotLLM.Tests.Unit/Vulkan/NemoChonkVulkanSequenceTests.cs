@@ -307,13 +307,18 @@ public sealed class NemoChonkVulkanSequenceTests
     public void BatchedDecodeRows_Q8Dense_MatchSingleRows()
     {
         using var f = Open(q8Dense: true);
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_BATCH_DECODE") is not null, "the auto decision is under test");
+        Assert.True(f.Vk.BatchDecode, "a Q8_0 / F32 file batches by default");
+        Assert.Null(f.Vk.BatchDecodeDecision);
         int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
         int[] pre = [P, 17, 5, 9];
         var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
         var pairs = ids.Select(_ => NewPair(f)).ToArray();
         try
         {
+            long before = f.Vk.BatchedForwards;
             var got = Interleaved(f, ids, pre, pairs);
+            Assert.True(f.Vk.BatchedForwards > before);
             int diff = 0, rows = 0, flips = 0; double maxKl = 0;
             for (int s = 0; s < ids.Length; s++)
                 for (int r = 0; r < solo[s].Length; r++)
@@ -534,10 +539,11 @@ public sealed class NemoChonkVulkanSequenceTests
     /// (no argmax flip) and KL below 1e-3. The shipped MXFP4-Q8_0 file has Q8_0 dense projections, which are bit-identical (<see cref="BatchedDecodeRows_Q8Dense_MatchSingleRows"/>).
     /// </summary>
     [SkippableFact]
-    public void BatchedDecodeRows_KQuantDense_MatchSingleRows_WithinKlAndGreedy()
+    public void BatchedDecodeRows_KQuantDense_ForcedOn_MatchSingleRows_WithinKlAndGreedy()
     {
         Skip.IfNot(System.IO.File.Exists(NemoChonkVulkanQuantModelTests.MixedPath), "mixed-quant nemochonk fixture not generated");
         using var f = Open(path: NemoChonkVulkanQuantModelTests.MixedPath);
+        f.Vk.BatchDecode = true;   // what DOTLLM_NEMOCHONK_VK_BATCH_DECODE=1 does on such a file
         int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
         int[] pre = [P, 17, 5, 9];
         var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
@@ -561,6 +567,84 @@ public sealed class NemoChonkVulkanSequenceTests
             Assert.True(maxKl < 1e-3, $"max KL {maxKl}");
         }
         finally { foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    private static void RunKQuantStreams(Fx f, out int diff, out int rows, out long batched)
+    {
+        int[][] ids = [f.A, f.B, Derived(f.A, 5, 3), Derived(f.B, 3, 1)];
+        int[] pre = [P, 17, 5, 9];
+        var solo = ids.Select((a, s) => Solo(f, a, pre[s])).ToArray();
+        var pairs = ids.Select(_ => NewPair(f)).ToArray();
+        try
+        {
+            long before = f.Vk.BatchedForwards;
+            var got = Interleaved(f, ids, pre, pairs);
+            batched = f.Vk.BatchedForwards - before;
+            diff = 0; rows = 0;
+            for (int s = 0; s < 4; s++) for (int r = 0; r < solo[s].Length; r++) { rows++; if (!solo[s][r].AsSpan().SequenceEqual(got[s][r])) diff++; }
+        }
+        finally { foreach (var (k, st) in pairs) { k.Dispose(); st.Dispose(); } }
+    }
+
+    /// <summary>
+    /// The default decision (#2571): a file with K-quant / IQ dense projections does NOT batch by default (their batched kernels are not bit-identical to the single-row ones), so four
+    /// concurrent streams run per-row forwards and are BIT-identical to each alone, and the load-time note names the type. RED ARM: forcing batching on the same file
+    /// (<c>BatchDecode = true</c>, i.e. DOTLLM_NEMOCHONK_VK_BATCH_DECODE=1) breaks that identity; a mutant that skips the gate flips the auto decision.
+    /// </summary>
+    [SkippableFact]
+    public void KQuantFile_DefaultsToPerRowForwards_AndStreamsAreBitIdenticalToSolo()
+    {
+        Skip.IfNot(System.IO.File.Exists(NemoChonkVulkanQuantModelTests.MixedPath), "mixed-quant nemochonk fixture not generated");
+        Skip.If(Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_BATCH_DECODE") is not null, "the auto decision is under test: unset DOTLLM_NEMOCHONK_VK_BATCH_DECODE");
+        using (var f = Open(path: NemoChonkVulkanQuantModelTests.MixedPath))
+        {
+            Assert.False(f.Vk.BatchDecode);
+            Assert.NotNull(f.Vk.FirstNonBatchIdenticalProjection());
+            Assert.Contains("OFF by default", f.Vk.BatchDecodeDecision);
+            Assert.Contains("DOTLLM_NEMOCHONK_VK_BATCH_DECODE=1", f.Vk.BatchDecodeDecision);
+            RunKQuantStreams(f, out int diff, out int rows, out long batched);
+            _output.WriteLine($"default (auto) on the mixed-quant file: {diff}/{rows} rows differ, batched forwards {batched}");
+            Assert.Equal(0, batched);
+            Assert.Equal(0, diff);
+        }
+        using (var f = Open(path: NemoChonkVulkanQuantModelTests.MixedPath))
+        {
+            f.Vk.BatchDecode = true;
+            RunKQuantStreams(f, out int diff, out int rows, out long batched);
+            _output.WriteLine($"forced on: {diff}/{rows} rows differ, batched forwards {batched}");
+            Assert.True(batched > 0);
+            Assert.True(diff > 0, "forcing the batched kernels on a K-quant file must break bit identity (the test can fail)");
+        }
+        using (var f = Open(path: NemoChonkVulkanQuantModelTests.MixedPath))
+        {
+            f.Vk.Mutant = NemoChonkVkMutant.SeqAutoTreatAllIdentical;   // the gate skipped: the auto decision flips to "batch"
+            Assert.True(f.Vk.BatchDecode, "without the gate the auto decision would batch a K-quant file");
+            f.Vk.Mutant = NemoChonkVkMutant.None;
+        }
+    }
+
+    /// <summary>The environment switch: =1 forces batching on a K-quant file (the note says it is not bit-identical), =0 turns it off on a file that batches by default.</summary>
+    [SkippableFact]
+    public void BatchDecodeEnvSwitch_ForcesOnAndOff()
+    {
+        Skip.IfNot(System.IO.File.Exists(NemoChonkVulkanQuantModelTests.MixedPath), "mixed-quant nemochonk fixture not generated");
+        string? old = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_BATCH_DECODE");
+        try
+        {
+            Environment.SetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_BATCH_DECODE", "1");
+            using (var f = Open(path: NemoChonkVulkanQuantModelTests.MixedPath))
+            {
+                Assert.True(f.Vk.BatchDecode);
+                Assert.Contains("FORCED ON", f.Vk.BatchDecodeDecision);
+            }
+            Environment.SetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_BATCH_DECODE", "0");
+            using (var f = Open(q8Dense: true))
+            {
+                Assert.False(f.Vk.BatchDecode);
+                Assert.Contains("OFF (DOTLLM_NEMOCHONK_VK_BATCH_DECODE=0)", f.Vk.BatchDecodeDecision);
+            }
+        }
+        finally { Environment.SetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_BATCH_DECODE", old); }
     }
 
     /// <summary>RED ARMS of (b): a per-row state / K-V / position index bug in the batched path changes the logits.</summary>

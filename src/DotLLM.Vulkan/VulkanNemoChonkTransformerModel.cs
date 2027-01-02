@@ -137,6 +137,8 @@ internal enum NemoChonkVkMutant
     BatchPositionRowShift,
     /// <summary>Pool reuse without re-zeroing the recurrent state (#2571): the next sequence inherits the previous one's conv / SSM state.</summary>
     SeqPoolSkipRezero,
+    /// <summary>Auto batched-decode decision (#2571): every dense projection is treated as bit-identical batched vs single-row (the K-quant gate is skipped).</summary>
+    SeqAutoTreatAllIdentical,
 }
 
 /// <summary>

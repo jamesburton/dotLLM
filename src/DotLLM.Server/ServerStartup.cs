@@ -1335,6 +1335,7 @@ public static class ServerStartup
                     int slots = nemoChonkVk.AdmissibleSequences(servedCtx, maxSeqs);
                     Console.WriteLine($"[dotllm] nemochonk: {slots} concurrent sequence slot(s) at {servedCtx} tokens of context ({nemoChonkVk.SequenceStateBytes(servedCtx) / 1048576.0:F0} MiB of K/V/indexer + recurrent state each).");
                     maxSeqs = slots;
+                    if (nemoChonkVk.BatchDecodeDecision is { } batchNote) Console.WriteLine($"[dotllm] nemochonk: {batchNote}");
                 }
                 schedulerOptions = (schedulerOptions ?? new ContinuousBatchSchedulerOptions()) with
                 {

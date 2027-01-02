@@ -1,3 +1,4 @@
+using DotLLM.Core.Configuration;
 using DotLLM.Core.Attention;
 using DotLLM.Core.Lora;
 using DotLLM.Core.Models;
@@ -270,12 +271,50 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel
     public ITensor Forward(ReadOnlySpan<int> tokenIds, ReadOnlySpan<int> positions, int deviceId, IKvCache? kvCache, ISsmState? ssmState)
         => ForwardCore(tokenIds, positions, deviceId, lastOnly: false, kvCache: kvCache, ssmState: ssmState);
 
-    // DOTLLM_NEMOCHONK_VK_BATCH_DECODE: 0 runs every scheduled decode row as its own forward (the #2571 stage-1 interleaving) instead of one batched forward whose dense projections, router,
-    // experts and head are shared by all rows; default on.
-    private static readonly bool s_batchDecode = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_BATCH_DECODE") != "0";
+    // DOTLLM_NEMOCHONK_VK_BATCH_DECODE: unset = auto (batched decode when every projection a batched row goes through is a kernel variant proven bit-identical between batched and
+    // single-row forwards, per-row forwards otherwise); 1 forces the batched forward on (not bit-identical to solo for K-quant / IQ dense projections); 0 runs every scheduled decode
+    // row as its own forward (the #2571 stage-1 interleaving) everywhere.
+    private bool? _batchDecode;
 
-    /// <summary>Per-instance switch of the batched decode forward (default from <c>DOTLLM_NEMOCHONK_VK_BATCH_DECODE</c>); a test seam for the A/B.</summary>
-    internal bool BatchDecode { get; set; } = s_batchDecode;
+    /// <summary>Weight types whose batched (multi-column) GEMV is proven bit-identical to the single-row kernel: F32 and Q8_0 (tiny fixtures and the real model). K-quant, IQ and BF16 variants are not.</summary>
+    private static bool BatchBitIdentical(QuantizationType qt) => qt is QuantizationType.F32 or QuantizationType.Q8_0;
+
+    /// <summary>The first dense projection (a name and its type) whose batched kernel is not proven bit-identical to the single-row one; null when every one is.</summary>
+    internal (string Name, QuantizationType Type)? FirstNonBatchIdenticalProjection()
+    {
+        foreach (var l in _layers)
+        {
+            (string, Mat?)[] mats = [("attn_q", l.Q), ("attn_k", l.K), ("attn_v", l.V), ("attn_out", l.Out), ("gate", l.Gate), ("alpha", l.Alpha), ("beta", l.Beta), ("idx_q", l.IdxQ), ("idx_k", l.IdxK),
+                ("idx_proj", l.IdxProj), ("ffn_up", l.Up), ("ffn_down", l.Down), ("latent_down", l.LatentDown), ("latent_up", l.LatentUp), ("shared_up", l.SharedUp), ("shared_down", l.SharedDown)];
+            foreach (var (n, m) in mats)
+                if (m is not null && !BatchBitIdentical(m.Qt) && (Mutant != NemoChonkVkMutant.SeqAutoTreatAllIdentical)) return ($"blk.{l.Index}.{n}", m.Qt);
+        }
+        if (!BatchBitIdentical(_output.Qt) && Mutant != NemoChonkVkMutant.SeqAutoTreatAllIdentical) return ("output", _output.Qt);
+        return null;
+    }
+
+    /// <summary>One line on how the batched decode forward was decided at load (null when it is on by default): see <c>DOTLLM_NEMOCHONK_VK_BATCH_DECODE</c>.</summary>
+    public string? BatchDecodeDecision
+    {
+        get
+        {
+            string? env = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_BATCH_DECODE");
+            var bad = FirstNonBatchIdenticalProjection();
+            if (env == "0") return "batched decode OFF (DOTLLM_NEMOCHONK_VK_BATCH_DECODE=0): every scheduled decode row runs as its own forward.";
+            if (bad is { } b)
+                return env == "1"
+                    ? $"batched decode FORCED ON (DOTLLM_NEMOCHONK_VK_BATCH_DECODE=1) although {b.Name} is {b.Type}: its batched kernel is not bit-identical to the single-row one (KL about 5e-5 vs solo on the mixed-quant test file), so a stream's text can depend on server load."
+                    : $"batched decode OFF by default: {b.Name} is {b.Type}, whose batched kernel is not bit-identical to the single-row one, so concurrent streams run per-row forwards (interleaved, identical to running alone, no batching gain). DOTLLM_NEMOCHONK_VK_BATCH_DECODE=1 forces batching (KL about 5e-5 vs solo, not bit-identical).";
+            return null;
+        }
+    }
+
+    /// <summary>Per-instance switch of the batched decode forward (auto from the weight types, or <c>DOTLLM_NEMOCHONK_VK_BATCH_DECODE</c>); a test seam for the A/B.</summary>
+    internal bool BatchDecode
+    {
+        get => _batchDecode ??= Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_VK_BATCH_DECODE") switch { "0" => false, "1" => true, _ => FirstNonBatchIdenticalProjection() is null };
+        set => _batchDecode = value;
+    }
 
     /// <summary>Test hook (#2571): batched decode forwards run since construction, and the rows they carried.</summary>
     internal long BatchedForwards { get; private set; }
