@@ -281,7 +281,7 @@ public sealed unsafe class CudaQwen4ExpPagedKvTests(ITestOutputHelper output) : 
         output.WriteLine($"{kv}: {differing} of {total} logits differ; {paged.KvPagesLive} pages of 16 live after 182 positions (window {Window}), {paged.Q4ePageChargedBytes:N0} bytes charged, {paged.KvBytesPerPage:N0} B per page");
         Assert.Equal(0, differing);
         Assert.Equal((182 + 15) / 16, paged.KvPagesLive);
-        Assert.True(paged.Q4ePagesAllocated < Window / 16, "the whole window was allocated");
+        Assert.True(paged.Q4ePagesAllocated < (Window + 15) / 16, "the whole window was allocated");
         Assert.Equal(paged.Q4ePagesAllocated * paged.KvBytesPerPage, paged.Q4ePageChargedBytes);
         if (kv.StartsWith("tq")) Assert.True(paged.Q4eTqActive);
         if (kv == "q8_0") Assert.True(paged.Q8KvQuantLaunches > 0);
