@@ -1393,6 +1393,51 @@ Source: issue #2575 item 2, 2027-01-02, branch `issue/2575-nemochonk-grouped-bat
 - **Where the headroom is, if anywhere.** Not expert-weight sharing at these routing statistics. The other 4-row growths (SSM projections 7.9 -> 11.1 ms, LM head 3.9 -> 4.9, shared expert 3.5 -> 5.3 per 2.12.10) and the scheduler/HTTP gap between 61.7 tok/s (server) and 65-70 (forward only) are larger than 1.7 ms each and were not attacked here.
 - **Not done:** the server-level 1/2/4/8-stream run (the table above is forward only), batched/bounded prefill (item 1; `--prefill-chunk-size` already bounds per-step prefill through `MaxPrefillTokensPerStep`, not verified on this host), and items 3-5.
 
+#### 2.12.12 Scheduler-chunked prefill and packed prefill, served (#2575)
+
+Source: issue #2575 items 1 and the 4-stream gap, 2027-01-02, branch `issue/2575-nemochonk-serving-gap` (base `19a73f9bf` plus the 2.12.11 bench seams; Release build of `DotLLM.Cli`). Same model, box and method as 2.12.10 (Mistral 5 Nano 95B-A7B MXFP4-Q8_0, Strix Halo Radeon 8060S, `serve --no-ui --device vulkan --ctx-size 8192`, N concurrent streaming `/v1/chat/completions` clients with four distinct chat prompts of 16-19 tokens, temperature 0, 200 new tokens each; the client is a small script, kept under the session scratch dir). Baseline = the same tree with only the `DOTLLM_SCHED_PROFILE` instrumentation, no chunking and no packed prefill. Timed runs started at 59-67 C (ACPI thermal zone); base and new servers were started alternately, two rounds each (the interleaved table below, both at 61.9 C), plus three non-interleaved rounds per arm earlier in the session.
+
+**Where the 4-stream time goes (`DOTLLM_SCHED_PROFILE=1`, baseline, 199 decode steps per run).** The scheduler is not the gap: every decode step ran a full batch (4x199 and 8x199 in the batch-size histogram), the gap between steps is 0.005 ms, host sampling 0.8 ms of the step and the rest of the post-forward work 0.5 ms.
+
+| Streams | step wall | admit + prefill / step | decode forward | post (commit, sampling) | decode-phase tok/s |
+|---|---|---|---|---|---|
+| 4 | 59-67 ms | 4.3 ms (the 4 prompts prefilled one after another, about 0.8 s, 200-216 ms each) | 56-62 ms | 0.9-1.3 ms | 63.5-66.8 |
+| 8 | 85-96 ms | 9.0 ms (about 1.7 s) | 81-85 ms | 2.0-2.5 ms | 87.7-93.3 |
+
+So the decode phase is at the forward-only figure of 2.12.11 (64.8-69.8 at 4 rows); what the served total loses against it is the serial prefill of the short prompts (25-token prefill = about 200 ms, expert-weight-bandwidth-bound: 7.4 ms per token against 0.8 ms per token in a 6k-token prompt).
+
+**What shipped.**
+
+1. *Packed prefill* (`DOTLLM_NEMOCHONK_VK_BATCH_PREFILL`, default on with batched decode): prompts of at least `PrefillBatchMinTokens` = max(9, dense-GEMM minimum, ceil(grouped-expert minimum / top-k)) tokens are prefilled in one forward, up to 8 segments and one 512-token chunk. The state-free stages run once over all segments' tokens (so the routed experts read their weights once, not once per prompt); the per-sequence stages (conv, scan, KV store, indexer, MQA) run per segment with their own state, KV and position; each segment's last row goes through its own single-row LM-head GEMV. The length floor is what keeps it bit-identical: a segment long enough that solo and packed chunks pick the same dense / grouped kernels. Prompts below the floor, prompts with an adapter, and mixed dense/sparse-attention sets stay alone.
+2. *Scheduler-chunked prefill* (`IModel.SupportsSchedulerChunkedPrefill`, opt-in, nemochonk Vulkan only; `DOTLLM_SCHED_CHUNKED_PREFILL=0` disables): a prompt longer than one chunk is prefilled one 512-token chunk per scheduler step (the model's own internal chunk size, so the numerics are those of the whole-prompt prefill), with the running decodes stepping in between.
+3. `DOTLLM_SCHED_PROFILE=1`, the per-step breakdown above (off by default).
+
+**Served totals, interleaved, two rounds, start 61.9 C** (every stream of every arm and round byte-identical to every other; 4 and 8 streams):
+
+| Streams | base total tok/s | new total tok/s | base first token (all streams) | new first token |
+|---|---|---|---|---|
+| 4 | 58.8, 60.0 | 62.2, 62.2 | 1.01-1.04 s | 0.58 s |
+| 8 | 78.8, 80.8 | 84.5, 88.9 | 1.89-2.02 s | 0.74-0.83 s |
+
+Non-interleaved rounds earlier in the session (new server, 59-67 C): 1 stream 32.3-32.9 tok/s (first token 0.21-0.22 s); 2 streams 41.7-42.3 (0.27 s); 4 streams 64.7 / 66.8 / 66.1 (first token 0.35-0.51 s); 8 streams 92.0 / 92.4 / 91.7 (0.50-0.70 s). The same arm measured in the hotter condition of the baseline rounds (65-74 C) gave 61.8-62.0 at 4 streams and 82.8-85.4 at 8 (the 2.12.10 and baseline figures of 61.7-62.5 and 81.6-84.0 are from that condition), so the absolute figures move by about 5 % with the chip's temperature and the base/new comparison is only valid inside one interleaved session. **The 65 tok/s total at 4 streams is reached in the cooler runs (64.7-66.8) and missed in the interleaved 61.9 C ones (62.2).** Decode-phase throughput (after the first token) is 65-69 tok/s at 4 streams in every new run.
+
+**Prefill stall (item 1).** Four 400-token streams running, then a 6024-token prompt submitted 4 s in (the prompt's own prefill alone is 12.1 s, 498 tok/s):
+
+| | longest inter-token gap of the running streams | the long prompt's first token |
+|---|---|---|
+| base | 12 858 ms (every stream held for the whole prompt) | 12.92 s |
+| chunked (and packed) | 1 174-1 305 ms (one chunk; one 2 308 ms gap was a held-back incomplete UTF-8 token spanning two steps) | 13.24-13.48 s |
+
+The long prompt finishes about 0.3-0.6 s later; the five texts (four streams and the long prompt) are identical to the baseline's.
+
+**Identity.** At temperature 0, each of the four prompts alone against its stream in the 4- and 8-stream runs: 36 of 36 streams (3 rounds x (4 + 8) streams) byte-identical to the solo run of the same prompt. Real model, logits: packed prefill against solo prefill 0 of 28 rows differ bitwise (4 prompts, 16-19 tokens, then 6 decode steps); batched decode rows against solo rows, as in 2.12.10 (0 of 52). Tiny fixtures: packed prefill against solo, F32 and Q8 dense files and the top-k 2048 dense-attention shape, bit-identical; mutant tests (state / KV / position row shift in the packed prefill) change the logits.
+
+**Mutants (packed prefill, all against `NemoChonkVulkan*` `BatchedPrefill*`, real-model test included):** scan row offset dropped, LM head reading the first instead of the last row of a segment, MQA grid of one row per segment, kv_store grid of one row per segment, KV length advancing by one, dense GEMM disabled for packed prefill, grouped GEMM disabled for packed prefill, and the length floor removed: all 8 killed. (Disabling the dense or grouped GEMM kills only the real-model and F32 tests, as the kernel choice changes the reduction order on that data; it is what the length floor protects.) Chunked-prefill scheduler tests: 6 mutants killed, 1 equivalent survivor (the cancel guard, already handled by the sweep that runs first in `Step`), and one dead gate removed.
+
+**Caveats.** Packing applies to prompts at or above the length floor (`PrefillBatchMinTokens`; 32 on the tiny parity file, lower on the real model, where 16-19-token chat prompts packed in the identity test and the served runs); shorter ones prefill alone. The gain is the prefill of short prompts arriving together; a lone prompt prefills as before. The 8-stream total is decode-forward-bound (80-85 ms per step for 8 rows).
+
+**Not done:** items 3-5 of #2575; a device-side argmax to take the 0.5-1.4 ms of host sampling and commit out of the step; batched prefill of the LoRA/adapter case.
+
 ### 2.13 Qwen4-35B-A3B UD-Q4_K_M, decode at depth, Vulkan, Strix Halo
 
 Source: issue #2239 (the 8K decode item), 2026-12-30 12:40-13:12 UTC. Model: `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_M` (two shards). dotLLM `origin/dev`
