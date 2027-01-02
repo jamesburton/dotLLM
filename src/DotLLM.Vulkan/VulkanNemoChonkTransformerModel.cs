@@ -789,8 +789,23 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, Dot
         if (_spOn) _ts!.Mark(_cmd, label);
     }
 
-    private void ReportStageProfile()
+    /// <summary>Bench seam: the per-stage totals (label, ms, count) accumulated since the last call, then cleared. Empty unless <c>DOTLLM_NEMOCHONK_VK_STAGE_PROFILE=1</c>.</summary>
+    internal IReadOnlyList<(string Label, double Ms, int Count)> TakeStageProfile()
     {
+        if (_ts is null) return [];
+        var r = _ts.Totals.Select(kv => (kv.Key, kv.Value.Ms, kv.Value.Count)).ToList();
+        _ts.ClearTotals();
+        return r;
+    }
+
+    /// <summary>
+    /// Bench seam (#2575): when set, every batched decode MoE layer downloads its expert selection (one submit + wait per layer: NEVER on in serving) and counts how many distinct
+    /// experts the rows of the batch picked, the weight-sharing headroom of an expert-grouped kernel. Read <see cref="SelectionPairs"/> / <see cref="SelectionDistinct"/>.
+    /// </summary>
+    internal bool CountSelectionOverlap { get; set; }
+    internal long SelectionPairs, SelectionDistinct;
+
+    private void ReportStageProfile()    {
         if (_ts is null || _ts.Totals.Count == 0) return;
         var t = _ts.Totals;
         int tokens = t.TryGetValue("embed", out var e) ? e.Count : 1;
@@ -1358,6 +1373,15 @@ public sealed unsafe partial class VulkanNemoChonkTransformerModel : IModel, Dot
         else
             RecordPerRowExperts(l, wt, spec, ffe, T);
         TraceBuf($"moe_routed_lat-{l.Index}", _rlat, T, _lat);   // Vulkan-only site: the routing-weighted expert sum, before the routed norm (#2501)
+        if (CountSelectionOverlap && _rows is not null)
+        {
+            Flush();
+            var raw = new float[(long)T * _K];
+            _device.Download(_esel, raw);
+            var set = new HashSet<uint>();
+            for (int i = 0; i < raw.Length; i++) set.Add(BitConverter.SingleToUInt32Bits(raw[i]));
+            SelectionPairs += raw.Length; SelectionDistinct += set.Count;
+        }
         TraceIds($"moe_esel-{l.Index}", _esel, T, _K);
         TraceBuf($"moe_eselw-{l.Index}", _eselW, T, _K);           // their routing weights              // the routed expert ids [T, top-k] as float values (test evidence of the routing)
         var latIn = _rlat;

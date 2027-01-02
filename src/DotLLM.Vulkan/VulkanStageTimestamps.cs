@@ -67,6 +67,9 @@ internal sealed class VulkanStageTimestamps : IDisposable
     /// <summary>Accumulated (ms, count) per label.</summary>
     public IReadOnlyDictionary<string, (double Ms, int Count)> Totals => _acc;
 
+    /// <summary>Drops the accumulated totals (a bench reads one arm's profile at a time).</summary>
+    public void ClearTotals() => _acc.Clear();
+
     public void Dispose()
     {
         if (_pool != 0) { VulkanApi.vkDestroyQueryPool(_device.Handle, _pool, 0); _pool = 0; }
