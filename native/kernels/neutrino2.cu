@@ -447,9 +447,9 @@ __device__ __forceinline__ uint32_t n2_state(const unsigned char* __restrict__ b
 // The four elements of codeword(code), with the 1 / 32 left to the caller.
 struct N2Cw { float c0, c1, c2, c3; };
 
-__device__ __forceinline__ N2Cw n2_cw(const uint32_t* __restrict__ lut, const uint32_t code, const int mut)
+// The codeword from the already-fetched LUT word w = lut[code & 1023] (the single-row kernels fetch it from shared memory).
+__device__ __forceinline__ N2Cw n2_cw_w(uint32_t w, const uint32_t code, const int mut)
 {
-    uint32_t w = lut[code & 1023u];
     uint32_t r = code >> 14, sg = (code >> 10) & 15u;
     if (mut & N2_MUT_TR_ROT) r = (r + 1u) & 3u;
     if (mut & N2_MUT_TR_SIGN) sg &= 7u;
@@ -461,6 +461,11 @@ __device__ __forceinline__ N2Cw n2_cw(const uint32_t* __restrict__ lut, const ui
     if (sg & 2u) c.c2 = -c.c2;
     if (sg & 1u) c.c3 = -c.c3;
     return c;
+}
+
+__device__ __forceinline__ N2Cw n2_cw(const uint32_t* __restrict__ lut, const uint32_t code, const int mut)
+{
+    return n2_cw_w(lut[code & 1023u], code, mut);
 }
 
 // The codeword of a trellis state. With the composite table `cwt` (65,536 x u32: the four final int8 elements of codeword(tab[state]), rotation and signs applied, element 0 in the low
@@ -629,6 +634,215 @@ extern "C" __global__ void __launch_bounds__(256) n2_moe_down(
         }
     }
     if (lane == 0) out[(size_t)t * N + m] = n2_f2h(total);
+}
+
+// ───────────────────────────── single-row (T = 1) routed experts (#2542) ─────────────────────────────
+// At T = 1 the trellis kernels above are bound by the L1 (ncu, RTX 3060: l1tex throughput 91% / 77%, about 21 sectors per global load request): each step of a lane gathers its codeword from the
+// 128 KB state table and the 4 KB LUT at random addresses (one wavefront per distinct line), and re-reads its activation slice. The single-row kernels below do the SAME arithmetic in the SAME
+// order (bit-identical) with the data in cheaper places:
+//   * persistent blocks (one per SM, 512 threads, 1 block per SM) that copy the LUT and the first N2R1_NS entries of the state table into shared memory once; a step whose state is below N2R1_NS
+//     gathers from shared memory (bank conflicts instead of one wavefront per line), the others from global memory;
+//   * a lane's whole run of steps is decoded in two phases (all states first, then the gathers), so the gathers are independent loads the scheduler can overlap;
+//   * the activation slice of a lane (9 or 18 steps of 4 halves) is held in registers across all the rows the warp decodes (gate / up: the token's one row; down: one slot's row per warp).
+// Only the lane -> steps assignment, the per-lane accumulation order and the warp reduction of n2_trellis_lane are kept, so the result equals the general kernel's bit for bit. Scope: one token
+// (pairs == topk), bpr = K / 576 in {2, 4}, no composite table, the window mutant off; the host falls back to the general kernels otherwise.
+#define N2R1_THREADS 512
+#define N2R1_WARPS 16
+#define N2R1_NS 47104
+#define N2R1_SMEM_BYTES (N2R1_NS * 2 + 4096 + 1024)
+
+// One lane's partial dot of a trellis row: the run of SPL steps starting at step lane * SPL (SPL = 9 or 18, 144 % SPL == 0), the activation run in registers.
+template <int SPL>
+__device__ __forceinline__ float n2_lane_r1(const unsigned char* __restrict__ pay, const int rate, const uint2 (&xv)[SPL], const unsigned short* __restrict__ stab,
+                                            const uint32_t* __restrict__ slut, const unsigned short* __restrict__ tab, const int lane, const int mut)
+{
+    const int bb = 18 * rate;
+    const int s0 = lane * SPL;
+    const int b = s0 / 144, t0 = s0 - b * 144;
+    const unsigned char* blk = pay + (size_t)b * bb;
+    uint32_t state = n2_state(blk, rate, t0, 0);
+    const int sbit = (t0 + 1) * rate;
+    const size_t addr = (size_t)(blk + (sbit >> 3));
+    const uint32_t* wp = reinterpret_cast<const uint32_t*>(addr & ~(size_t)3);
+    const int skip = (int)(addr & 3) * 8 + (sbit & 7);
+    uint64_t buf = (uint64_t)n2_bswap(*wp++) << (32 + skip);
+    int have = 32 - skip;
+    uint32_t st[SPL];
+    st[0] = state;
+#pragma unroll
+    for (int i = 1; i < SPL; i++)
+    {
+        if (have < rate) { buf |= (uint64_t)n2_bswap(*wp++) << (32 - have); have += 32; }
+        const uint32_t nb = (uint32_t)(buf >> (64 - rate));
+        buf <<= rate; have -= rate;
+        state = ((state << rate) | nb) & 0xFFFFu;
+        st[i] = state;
+    }
+    float acc = 0.0f;
+#pragma unroll
+    for (int i = 0; i < SPL; i++)
+    {
+        const uint32_t code = st[i] < (uint32_t)N2R1_NS ? (uint32_t)stab[st[i]] : (uint32_t)tab[st[i]];
+        const N2Cw c = n2_cw_w(slut[code & 1023u], code, mut);
+        const __half2* hx = reinterpret_cast<const __half2*>(&xv[i]);
+        const float2 a = __half22float2(hx[0]), bq = __half22float2(hx[1]);
+        float d = c.c0 * a.x;
+        d = fmaf(c.c1, a.y, d); d = fmaf(c.c2, bq.x, d); d = fmaf(c.c3, bq.y, d);
+        acc += d;
+    }
+    return acc;
+}
+
+// Shared-memory prologue of the single-row kernels: the first N2R1_NS state-table entries (u16) then the 1024-word LUT.
+__device__ __forceinline__ void n2_r1_fill(unsigned char* sm, const uint32_t* __restrict__ lut, const unsigned short* __restrict__ tab)
+{
+    uint4* st = reinterpret_cast<uint4*>(sm);
+    const uint4* tg = reinterpret_cast<const uint4*>(tab);
+    for (int i = threadIdx.x; i < N2R1_NS / 8; i += N2R1_THREADS) st[i] = tg[i];
+    uint32_t* sl = reinterpret_cast<uint32_t*>(sm + N2R1_NS * 2);
+    for (int i = threadIdx.x; i < 1024; i += N2R1_THREADS) sl[i] = lut[i];
+    __syncthreads();
+}
+
+template <int SPL>
+__device__ __forceinline__ void n2_gate_up_r1_body(
+    unsigned char* sm, const unsigned char* __restrict__ reg, const N2Et* __restrict__ etab, const unsigned short* __restrict__ tab, const half* __restrict__ x,
+    const int* __restrict__ sel, const half* __restrict__ ldelta, const half* __restrict__ gtab, half* __restrict__ h,
+    const int ff, const int K, const int topk, const float beta, const float lb, const float cbNorm, const int mut, const int lmut, const int pairs)
+{
+    const unsigned short* stab = reinterpret_cast<const unsigned short*>(sm);
+    const uint32_t* slut = reinterpret_cast<const uint32_t*>(sm + N2R1_NS * 2);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int bpr = K / 576;
+    uint2 xv[SPL];
+    {
+        const int s0 = lane * SPL, b = s0 / 144, t0 = s0 - b * 144;
+        const half* xb = x + (size_t)b * 576 + (size_t)t0 * 4;   // the token's row: (p / topk) == 0 for every pair at T = 1
+#pragma unroll
+        for (int i = 0; i < SPL; i++) xv[i] = *reinterpret_cast<const uint2*>(xb + (size_t)i * 4);
+    }
+    const int nw = gridDim.x * N2R1_WARPS;
+    const int total = pairs * ff;
+    for (int item = blockIdx.x * N2R1_WARPS + warp; item < total; item += nw)
+    {
+        const int p = item / ff, j = item - p * ff;
+        const int e = sel[p];
+        const N2Et et = etab[e];
+        const int rate = (int)et.rate;
+        const size_t rowBytes = (size_t)bpr * 18 * rate;
+        const unsigned char* gRow = reg + et.off + (size_t)j * rowBytes;
+        const unsigned char* uRow = gRow + (size_t)ff * rowBytes;
+        float g = n2_lane_r1<SPL>(gRow, rate, xv, stab, slut, tab, lane, mut);
+        float u = n2_lane_r1<SPL>(uRow, rate, xv, stab, slut, tab, lane, mut);
+        g = n2_warp_sum(g);
+        u = n2_warp_sum(u);
+        if (lane == 0)
+        {
+            const half* al = reinterpret_cast<const half*>(reg) + (size_t)e * 2 * ff;
+            const int am = (mut & N2_MUT_TR_ALPHA) ? 1 : 0;
+            const float s = cbNorm * (1.0f / 32.0f);
+            g *= n2_h2f(al[(j + am) % (2 * ff)]) * s;
+            u *= n2_h2f(al[(ff + j + am) % (2 * ff)]) * s;
+            if (ldelta)
+            {
+                float dg = n2_h2f(ldelta[(size_t)p * 2 * ff + j]), du = n2_h2f(ldelta[(size_t)p * 2 * ff + ff + j]);
+                if (lmut & 1) { dg *= 2.0f; du *= 2.0f; }
+                g += dg; u += du;
+            }
+            if (gtab) { g *= n2_h2f(gtab[(size_t)p * 2 * ff + j]); u *= n2_h2f(gtab[(size_t)p * 2 * ff + ff + j]); }
+            h[(size_t)p * ff + j] = n2_f2h(n2_situ(g, u, beta, lb));
+        }
+    }
+}
+
+// Single-row gate / up + SITU: n2_moe_gate_up for one token (pairs == topk), persistent blocks. Launch: grid = SM count, block N2R1_THREADS, dynamic shared memory N2R1_SMEM_BYTES.
+extern "C" __global__ void __launch_bounds__(N2R1_THREADS, 1) n2_moe_gate_up_r1(
+    const unsigned char* __restrict__ reg, const N2Et* __restrict__ etab, const uint32_t* __restrict__ lut, const unsigned short* __restrict__ tab,
+    const half* __restrict__ x, const int* __restrict__ sel, const half* __restrict__ ldelta, const half* __restrict__ gtab, half* __restrict__ h,
+    const int ff, const int K, const int topk, const float beta, const float lb, const float cbNorm, const int mut, const int lmut)
+{
+    extern __shared__ __align__(16) unsigned char n2r1sm[];
+    n2_r1_fill(n2r1sm, lut, tab);
+    const int bpr = K / 576;
+    if (bpr == 4) n2_gate_up_r1_body<18>(n2r1sm, reg, etab, tab, x, sel, ldelta, gtab, h, ff, K, topk, beta, lb, cbNorm, mut, lmut, topk);
+    else if (bpr == 2) n2_gate_up_r1_body<9>(n2r1sm, reg, etab, tab, x, sel, ldelta, gtab, h, ff, K, topk, beta, lb, cbNorm, mut, lmut, topk);
+}
+
+template <int SPL>
+__device__ __forceinline__ void n2_down_r1_body(
+    unsigned char* sm, const unsigned char* __restrict__ reg, const N2Et* __restrict__ etab, const unsigned short* __restrict__ tab, const half* __restrict__ hin,
+    const int* __restrict__ sel, const half* __restrict__ selw, const half* __restrict__ ldelta, const half* __restrict__ gtab, half* __restrict__ out,
+    const int N, const int K, const int topk, const float cbNorm, const int mut, const int lmut)
+{
+    const unsigned short* stab = reinterpret_cast<const unsigned short*>(sm);
+    const uint32_t* slut = reinterpret_cast<const uint32_t*>(sm + N2R1_NS * 2);
+    float* dd = reinterpret_cast<float*>(sm + N2R1_NS * 2 + 4096);   // [8 slots][8 rows]
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int s = warp & 7, hh = warp >> 3;   // this warp: slot s, rows hh * 4 .. hh * 4 + 3 of every tile
+    const int bpr = K / 576;
+    const float cs = cbNorm * (1.0f / 32.0f);
+    const int am = (mut & N2_MUT_TR_ALPHA) ? 1 : 0;
+    const int e = sel[s];
+    const N2Et et = etab[e];
+    const int rate = (int)et.rate;
+    const size_t rowBytes = (size_t)bpr * 18 * rate;
+    uint2 xv[SPL];
+    {
+        const int s0 = lane * SPL, b = s0 / 144, t0 = s0 - b * 144;
+        const half* xb = hin + (size_t)s * K + (size_t)b * 576 + (size_t)t0 * 4;   // slot s of token 0
+#pragma unroll
+        for (int i = 0; i < SPL; i++) xv[i] = *reinterpret_cast<const uint2*>(xb + (size_t)i * 4);
+    }
+    for (int tile = blockIdx.x; tile * 8 < N; tile += gridDim.x)
+    {
+        for (int q = 0; q < 4; q++)
+        {
+            const int r = hh * 4 + q, m = tile * 8 + r;
+            if (m < N)
+            {
+                float d = n2_lane_r1<SPL>(reg + et.off + (size_t)m * rowBytes, rate, xv, stab, slut, tab, lane, mut);
+                d = n2_warp_sum(d);
+                if (lane == 0)
+                {
+                    d *= n2_h2f(reinterpret_cast<const half*>(reg)[(size_t)e * N + (m + am) % N]) * cs;
+                    dd[s * 8 + r] = d;
+                }
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x < 8)
+        {
+            const int m = tile * 8 + threadIdx.x;
+            if (m < N)
+            {
+                float total = 0.0f;
+                for (int ss = 0; ss < topk; ss++)
+                {
+                    const size_t p = (size_t)ss;
+                    float d = dd[ss * 8 + threadIdx.x];
+                    const float dl = ldelta ? n2_h2f(ldelta[p * N + m]) : 0.0f;
+                    const float w = n2_h2f(selw[p]);
+                    if (lmut & 1) { total = fmaf(w, d, total); total += dl; }
+                    else { d += dl; if (gtab) d *= n2_h2f(gtab[p * N + m]); total = fmaf(w, d, total); }
+                }
+                out[m] = n2_f2h(total);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Single-row down projection: n2_moe_down for one token (T == 1, topk == 8), persistent blocks; warp (slot s, half hh) decodes the rows of slot s and the combine over the slots runs in slot order.
+extern "C" __global__ void __launch_bounds__(N2R1_THREADS, 1) n2_moe_down_r1(
+    const unsigned char* __restrict__ reg, const N2Et* __restrict__ etab, const uint32_t* __restrict__ lut, const unsigned short* __restrict__ tab,
+    const half* __restrict__ hin, const int* __restrict__ sel, const half* __restrict__ selw, const half* __restrict__ ldelta, const half* __restrict__ gtab, half* __restrict__ out,
+    const int N, const int K, const int topk, const float cbNorm, const int mut, const int lmut)
+{
+    extern __shared__ __align__(16) unsigned char n2r1sm[];
+    n2_r1_fill(n2r1sm, lut, tab);
+    const int bpr = K / 576;
+    if (bpr == 2) n2_down_r1_body<9>(n2r1sm, reg, etab, tab, hin, sel, selw, ldelta, gtab, out, N, K, topk, cbNorm, mut, lmut);
+    else if (bpr == 4) n2_down_r1_body<18>(n2r1sm, reg, etab, tab, hin, sel, selw, ldelta, gtab, out, N, K, topk, cbNorm, mut, lmut);
 }
 
 // ───────────────────────────── token embedding ─────────────────────────────
