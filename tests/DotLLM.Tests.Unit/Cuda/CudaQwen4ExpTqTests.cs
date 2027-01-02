@@ -474,7 +474,7 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
         using var o = PaddedBuffer.Zeroed((rows * c.NH * c.D + 2L * c.NH * c.D) * 4);
         int cuv = new TurboQuantLayout(c.D, c.NKv, c.Bits, TqNormFormat.F16).CodeUintsPerVec;
         k.LaunchTqRotateQF32(q.Ptr, rows, c.NH, c.D, dt.SignsK.Ptr, stream.Handle);
-        k.LaunchQ4eDenseWindowAttentionTq(q.Ptr, Q4ePageTables.Single(dt.KCodes.Ptr), Q4ePageTables.Single(dt.VCodes.Ptr), Q4ePageTables.Single(dt.KNorm.Ptr), Q4ePageTables.Single(dt.VNorm.Ptr), dt.Centroids.Ptr, dt.Pos.Ptr, o.Ptr, 0, rows, c.NH, c.NKv, c.D, window, 1f / MathF.Sqrt(c.D), c.Bits, cuv, 0, stream.Handle);
+        k.LaunchQ4eDenseWindowAttentionTq(q.Ptr, dt.KCodes.Ptr, dt.VCodes.Ptr, dt.KNorm.Ptr, dt.VNorm.Ptr, dt.Centroids.Ptr, dt.Pos.Ptr, o.Ptr, 0, rows, c.NH, c.NKv, c.D, window, 1f / MathF.Sqrt(c.D), c.Bits, cuv, 0, stream.Handle);
         k.LaunchTqRotateO(o.Ptr, rows, c.NH, c.D, dt.SignsV.Ptr, stream.Handle);
         stream.Synchronize();
         var got = o.Read<float>(rows * c.NH * c.D);
