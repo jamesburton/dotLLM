@@ -106,7 +106,11 @@ echo Using nvcc: %NVCC%
 echo Compiling CUDA kernels -^> PTX (target: %ARCH%)...
 
 set FAIL=0
-if not defined DOTLLM_PTX_GLOB set "DOTLLM_PTX_GLOB=*.cu"
+set "TEST_PTX_GLOB=%DOTLLM_PTX_TEST_GLOB%"
+if not defined DOTLLM_PTX_GLOB (
+    set "DOTLLM_PTX_GLOB=*.cu"
+    if not defined TEST_PTX_GLOB set "TEST_PTX_GLOB=*.cu"
+)
 REM DOTLLM_PTX_GLOB=inkling2.cu rebuilds one kernel file (default: all).
 for %%F in ("%KERNEL_DIR%\%DOTLLM_PTX_GLOB%") do (
     set "BASE=%%~nF"
@@ -145,6 +149,24 @@ for %%F in ("%KERNEL_DIR%\%DOTLLM_PTX_GLOB%") do (
                     echo   %%~nxF -^> !BASE!.ptx ^(precise^)!ARCH_NOTE!
                 )
             )
+        )
+    )
+)
+
+REM Test-only kernels (native\test_kernels\*.cu -> native\ptx_test\*.ptx, #2299): never shipped, copied to the TEST output only and loaded by the tests
+REM (CudaKernels.LoadQwen4ExpTestMutants). Same default arch, same PTX ISA version contract. Rebuilt by a full run, or with DOTLLM_PTX_TEST_GLOB=<file>.cu.
+set "TEST_KERNEL_DIR=%SCRIPT_DIR%test_kernels"
+set "TEST_OUT_DIR=%SCRIPT_DIR%ptx_test"
+if defined TEST_PTX_GLOB if exist "%TEST_KERNEL_DIR%" (
+    if not exist "%TEST_OUT_DIR%" mkdir "%TEST_OUT_DIR%"
+    for %%F in ("%TEST_KERNEL_DIR%\%TEST_PTX_GLOB%") do (
+        "%NVCC%" -ptx -arch=%ARCH% -allow-unsupported-compiler -o "%TEST_OUT_DIR%\%%~nF.ptx" "%%F"
+        if errorlevel 1 (
+            echo FAILED: %%~nxF
+            set FAIL=1
+        ) else (
+            call :assert_ptx_version "%TEST_OUT_DIR%\%%~nF.ptx"
+            if not "!PTX_VERSION_BAD!"=="1" echo   test_kernels\%%~nxF -^> ptx_test\%%~nF.ptx ^(test-only^)
         )
     )
 )

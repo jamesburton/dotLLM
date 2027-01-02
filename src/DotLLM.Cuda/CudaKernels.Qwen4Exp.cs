@@ -100,7 +100,23 @@ public sealed unsafe partial class CudaKernels
         CudaDriverApi.cuLaunchKernel(_q4eSplitQGate, Grid1D((long)tokens * heads * headDim), 1, 1, BlockSize, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
     }
 
-    private void DisposeQwen4ExpModule() => _q4eModule?.Dispose();
+    private void DisposeQwen4ExpModule() { _q4eMutantModule?.Dispose(); _q4eMutantModule = null; _q4eModule?.Dispose(); }
+
+    private CudaModule? _q4eMutantModule;
+
+    /// <summary>
+    /// Test seam (#2299): loads <c>qwen4exp_mutants.ptx</c> (the grouped TurboQuant gather's deliberately wrong entries, built from <c>native/test_kernels</c> to
+    /// <c>native/ptx_test</c> and copied to the test output only) so the mutant tests can launch them. The shipped <c>qwen4exp.ptx</c> carries none of them.
+    /// </summary>
+    internal void LoadQwen4ExpTestMutants(string path)
+    {
+        lock (_q4eGqaTqFns)
+        {
+            if (_q4eMutantModule is not null) return;
+            _q4eMutantModule = CudaModule.LoadFromFile(path);
+            foreach (string stale in _q4eGqaTqFns.Where(e => e.Key.Contains("_mut")).Select(e => e.Key).ToList()) _q4eGqaTqFns.Remove(stale);
+        }
+    }
 
     /// <summary>True when the n-gram branch kernels (<c>q4e_ple_*</c>, #2239) are in the loaded <c>qwen4exp.ptx</c>.</summary>
     public bool HasQwen4ExpPleDevice => _q4ePleGather != 0;
@@ -441,10 +457,11 @@ public sealed unsafe partial class CudaKernels
     private nint GqaTqFunction(int bits, int headDim, int mutant)
     {
         string name = $"q4e_qsa_attention_gqa_tq{bits}_d{headDim}" + (mutant == 0 ? "" : $"_mut{mutant}");
-        if (_q4eModule is null) return 0;
+        var module = mutant == 0 ? _q4eModule : _q4eMutantModule;   // mutant entries live only in the test-only PTX (LoadQwen4ExpTestMutants)
+        if (module is null) return 0;
         lock (_q4eGqaTqFns)
         {
-            if (!_q4eGqaTqFns.TryGetValue(name, out nint f)) _q4eGqaTqFns[name] = f = _q4eModule.TryGetFunction(name);
+            if (!_q4eGqaTqFns.TryGetValue(name, out nint f)) _q4eGqaTqFns[name] = f = module.TryGetFunction(name);
             return f;
         }
     }
@@ -456,14 +473,14 @@ public sealed unsafe partial class CudaKernels
     /// Grouped TurboQuant QSA gather (#2299 S1): the same attention as <see cref="LaunchQ4eQsaAttentionTq"/> (q already rotated into K code space, F32 code-space output),
     /// one block per (row, KV head, channel slice): every K / V head vector is decoded once per KV head and used for all its query heads. Any row count.
     /// <paramref name="mutant"/> selects a test-only entry (1 group index dropped, 2 h % nKV grouping, 3 V norm in the softmax sum, 4 neighbour row's key list, 5 K norm dropped;
-    /// only the tq4 / hd 64 and tq8 / hd 256 entries exist); 0 is the production entry.
+    /// only the tq4 / hd 64 and tq8 / hd 256 entries exist, in the test-only <c>qwen4exp_mutants.ptx</c>); 0 is the production entry.
     /// </summary>
     public void LaunchQ4eQsaAttentionGqaTq(nint q, nint kCodes, nint vCodes, nint kNorm, nint vNorm, nint centroids, nint sel, nint positions, nint output, int row0, int rows,
                                            int numHeads, int numKvHeads, int headDim, int blockSize, int budgetBlocks, float scale, int bits, int codeUintsPerVec, int mutant, nint stream)
     {
         if (!Qwen4ExpGqaTqSupports(bits, numHeads, numKvHeads, headDim)) throw new NotSupportedException($"Qwen4Exp CUDA: the grouped TurboQuant gather does not serve tq{bits}, {numHeads}/{numKvHeads} heads, head_dim {headDim}.");
         nint fn = GqaTqFunction(bits, headDim, mutant);
-        if (fn == 0) throw new InvalidOperationException($"qwen4exp.ptx has no grouped TurboQuant gather entry (tq{bits}, head_dim {headDim}, mutant {mutant}; stale PTX directory).");
+        if (fn == 0) throw new InvalidOperationException($"qwen4exp.ptx has no grouped TurboQuant gather entry (tq{bits}, head_dim {headDim}, mutant {mutant}; stale PTX directory{(mutant != 0 ? ", or LoadQwen4ExpTestMutants was not called" : "")}).");
         int slices = Qwen4ExpGqaTqSlices ?? Qwen4ExpGqaTqAutoSlices(rows);
         if (slices is not (1 or 2 or 4 or 8)) throw new ArgumentOutOfRangeException(nameof(slices), "slices must be 1, 2, 4 or 8");
         long shared = Qwen4ExpGqaTqSharedBytes(bits, blockSize, budgetBlocks);

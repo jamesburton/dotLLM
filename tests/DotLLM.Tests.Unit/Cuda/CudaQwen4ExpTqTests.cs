@@ -229,6 +229,20 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
         return Math.Sqrt(num / Math.Max(den, 1e-30));
     }
 
+    /// <summary>
+    /// Loads the test-only mutant PTX (<c>ptx_test/qwen4exp_mutants.ptx</c>: next to the test binary, or <c>native/ptx_test</c> in the tree). Absent = a loud failure, never a silent pass:
+    /// a mutant test that cannot launch its mutant has proved nothing.
+    /// </summary>
+    private static void LoadMutantPtx(CudaKernels k)
+    {
+        foreach (var d in new[] { Path.Combine(AppContext.BaseDirectory, "ptx_test"), Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "native", "ptx_test") })
+        {
+            string f = Path.Combine(Path.GetFullPath(d), "qwen4exp_mutants.ptx");
+            if (File.Exists(f)) { k.LoadQwen4ExpTestMutants(f); return; }
+        }
+        throw new Xunit.Sdk.XunitException("ptx_test/qwen4exp_mutants.ptx not found: the grouped-kernel mutant tests cannot run (build native/build_ptx.bat and commit native/ptx_test).");
+    }
+
     /// <summary>Rotate q (K signs) -> code-space gather -> rotate O (V signs) over padded buffers; returns the original-space output and asserts every canary.</summary>
     private float[] Launch(CudaKernels k, CudaStream stream, Data dt, int mutant, bool grouped = false, int slices = 1)
     {
@@ -241,6 +255,7 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
         k.LaunchTqRotateQF32(q.Ptr, rows, c.NH, c.D, dt.SignsK.Ptr, stream.Handle);
         k.Qwen4ExpGqaTqSlices = slices;
         long before = k.Qwen4ExpGqaTqLaunches;
+        if (grouped && mutant != 0) LoadMutantPtx(k);
         if (grouped)
             k.LaunchQ4eQsaAttentionGqaTq(q.Ptr, dt.KCodes.Ptr, dt.VCodes.Ptr, dt.KNorm.Ptr, dt.VNorm.Ptr, dt.Centroids.Ptr, dt.Sel_.Ptr, dt.Pos.Ptr, o.Ptr, 0, rows,
                 c.NH, c.NKv, c.D, c.Bs, c.Budget, 1f / MathF.Sqrt(c.D), c.Bits, cuv, mutant, stream.Handle);
@@ -354,6 +369,8 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
     [SkippableTheory]
     [InlineData(64, 4, 8, 2)]
     [InlineData(256, 8, 16, 2)]
+    [InlineData(64, 8, 8, 2)]
+    [InlineData(256, 4, 16, 2)]
     public void GroupedAttention_SlicesMatchTheOracle(int d, int bits, int nH, int nKv)
     {
         Q4eCudaEnv.SkipUnlessReady(out string ptx);
@@ -366,6 +383,31 @@ public sealed unsafe class CudaQwen4ExpTqTests(ITestOutputHelper output) : IDisp
             double rel = RelL2(want, Launch(k, stream, dt, 0, grouped: true, slices: slices));
             output.WriteLine($"hd {d} tq{bits} slices {slices}: relL2 {rel:E3}");
             Assert.True(rel < 5e-6, $"slices {slices}: relL2 {rel:E3}");
+        }
+        k.Qwen4ExpGqaTqSlices = null;
+    }
+
+    /// <summary>
+    /// Short key lists against the decoded-history oracle: a single-key row (position 0, n = 1), a 2-key row, single-tile sparse rows (n = 33 and 32 keys, under one 64-key tile) next
+    /// to multi-tile-free dense rows, at 1 / 2 / 8 slices (a 1-key row with 8 slices leaves most slice blocks nearly idle).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(64, 4, 8, 2)]
+    [InlineData(256, 8, 16, 2)]
+    public void GroupedAttention_ShortKeyListsMatchTheOracle(int d, int bits, int nH, int nKv)
+    {
+        Q4eCudaEnv.SkipUnlessReady(out string ptx);
+        var (_, stream, k) = Env(ptx);
+        Skip.IfNot(k.HasQwen4ExpGqaTq(bits, d), "qwen4exp.ptx has no grouped TurboQuant gather (rebuild native/ptx)");
+        using var dt = Prepare(k, stream, new Case(d, bits, nH, nKv, [0, 1, 40, 63, 90]));   // n = 1, 2, 33 (sparse), 32 (sparse), 35 (sparse)
+        var want = Reference(dt);
+        foreach (int slices in new[] { 1, 2, 8 })
+        {
+            var got = Launch(k, stream, dt, 0, grouped: true, slices: slices);
+            double rel = RelL2(want, got), row0 = RelL2(want.AsSpan(0, nH * d).ToArray(), got.AsSpan(0, nH * d).ToArray());
+            output.WriteLine($"hd {d} tq{bits} short rows, slices {slices}: relL2 {rel:E3} (single-key row {row0:E3})");
+            Assert.True(rel < 5e-6, $"slices {slices}: relL2 {rel:E3}");
+            Assert.True(got.All(float.IsFinite));
         }
         k.Qwen4ExpGqaTqSlices = null;
     }
