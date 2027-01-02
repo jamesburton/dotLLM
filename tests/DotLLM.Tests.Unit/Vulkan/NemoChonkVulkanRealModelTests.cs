@@ -326,6 +326,7 @@ public sealed class NemoChonkVulkanRealModelTests
         string order = Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_BATCH_AB_ARMS") ?? "OO";
         string[] texts = ["The capital of France is", "Write a short poem about the sea and the ships that cross it.", "List three uses of a paperclip:", "In the twentieth century, the history of computing",
             "Explain how a transformer language model predicts the next token.", "The recipe for a good sourdough starts with", "Once upon a time, in a village by the mountains,", "Summarise the causes of the First World War:"];
+        if (Environment.GetEnvironmentVariable("DOTLLM_NEMOCHONK_BATCH_AB_SAME") == "1") texts = [texts[0]];
         foreach (var t in l.File.Tensors.Where(t => t.Name.Contains("exps.weight")).Take(3)) _output.WriteLine($"tensor {t.Name} shape {t.Shape} {t.QuantizationType}");
         int V = m.Config.VocabSize;
         try
