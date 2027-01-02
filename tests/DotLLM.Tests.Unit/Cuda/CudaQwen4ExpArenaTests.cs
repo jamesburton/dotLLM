@@ -75,7 +75,15 @@ public sealed unsafe class CudaQwen4ExpArenaTests(ITestOutputHelper output) : ID
     private static readonly Q4eGeometry Geo = Qwen4ExpRandomGguf.TqQsa with { Context = 2048, TopK = 6, MoeInter = 256 };
     private readonly List<IDisposable> _owned = [];
     private readonly List<string> _files = [];
-    private string? _trunk, _head;
+    private string? _trunk, _trunkWide, _head;
+
+    /// <summary>
+    /// A GDN wide enough that the fused q/k/v split spans many waves of blocks (#2583): q, k and v tile the fused rows exactly, so a split that writes over its own source is a race between
+    /// blocks, and it only shows once later blocks start after earlier ones have written. At the default 2 + 2 + 4 heads of 16 (a 128-wide row, 16K elements in a 128-row chunk) every
+    /// block is resident at once, all reads finish before the first write lands, and the overlap changes nothing.
+    /// </summary>
+    private static readonly Q4eGeometry WideGdn = Geo with { Nk = 4, Nv = 8, DState = 64 };
+    private const int WideChunkRows = 512;
 
     public void Dispose()
     {
@@ -92,11 +100,11 @@ public sealed unsafe class CudaQwen4ExpArenaTests(ITestOutputHelper output) : ID
         return p;
     }
 
-    private ArenaModel Load(string kv = "f16", bool mtp = false, bool cpuMoe = false, CudaQwen4ExpPrecision precision = CudaQwen4ExpPrecision.Compact)
+    private ArenaModel Load(string kv = "f16", bool mtp = false, bool cpuMoe = false, CudaQwen4ExpPrecision precision = CudaQwen4ExpPrecision.Compact, bool wideGdn = false)
     {
         Q4eCudaEnv.SkipUnlessReady(out string ptx);
-        _trunk ??= Write(Qwen4ExpRandomGguf.Build(Geo, Q4eQuant.Q8Q51));
-        var m = Q4eCudaRig.LoadCuda(_trunk, ptx, precision, out GgufFile g, cpuMoe ? new MoeOffloadOptions { CpuMoeLayers = 4, CpuThreads = 4 } : null);
+        string trunk = wideGdn ? (_trunkWide ??= Write(Qwen4ExpRandomGguf.Build(WideGdn, Q4eQuant.Q8Q51))) : (_trunk ??= Write(Qwen4ExpRandomGguf.Build(Geo, Q4eQuant.Q8Q51)));
+        var m = Q4eCudaRig.LoadCuda(trunk, ptx, precision, out GgufFile g, cpuMoe ? new MoeOffloadOptions { CpuMoeLayers = 4, CpuThreads = 4 } : null);
         _owned.Add(g);
         _owned.Add(m);
         if (kv == "q8_0") m.ConfigureKvStorage(true);
@@ -106,13 +114,13 @@ public sealed unsafe class CudaQwen4ExpArenaTests(ITestOutputHelper output) : ID
     }
 
     /// <summary>Prefill in several chunks, short turns, a decode step, draft steps, a checkpoint that is restored, and the all-rows head; every logit of it.</summary>
-    private static List<float[]> Run(ArenaModel m, bool mtp, DotLLM.Core.Lora.ILoraAdapter? adapter, Q4ArenaSharing sharing, bool poison, Q4ArenaMutant mutant = Q4ArenaMutant.None)
+    private static List<float[]> Run(ArenaModel m, bool mtp, DotLLM.Core.Lora.ILoraAdapter? adapter, Q4ArenaSharing sharing, bool poison, Q4ArenaMutant mutant = Q4ArenaMutant.None, int chunkRows = 128)
     {
         m.Q4Scratch.Yield();
         m.Q4Sharing = sharing;
         m.Q4ArenaMutation = mutant;
         m.Q4PoisonStages = poison;
-        m.Q4ChunkRows = 128;
+        m.Q4ChunkRows = chunkRows;
         CudaMoeFfn.TestBucketWave = 3;   // experts in waves, as a streamed layer runs them (streaming itself needs an NVIDIA card)
         long poisoned = m.Q4PoisonedStages;
         var kv = m.CreateKvCache(600);
@@ -154,17 +162,19 @@ public sealed unsafe class CudaQwen4ExpArenaTests(ITestOutputHelper output) : ID
     [InlineData(Q4ArenaMutant.DownOneRowLate)]
     public void Mutant_buffers_live_together_are_caught(object mutant)
     {
-        var m = Load();
-        var want = Run(m, false, null, Q4ArenaSharing.None, poison: false);
-        int damaged = Damage(want, m, Q4StageArena.Default, poison: false, (Q4ArenaMutant)mutant);
+        bool wide = (Q4ArenaMutant)mutant == Q4ArenaMutant.GdnFusedEndsEarly;
+        int rows = wide ? WideChunkRows : 128;
+        var m = Load(wideGdn: wide);
+        var want = Run(m, false, null, Q4ArenaSharing.None, poison: false, chunkRows: rows);
+        int damaged = Damage(want, m, Q4StageArena.Default, poison: false, (Q4ArenaMutant)mutant, rows);
         output.WriteLine($"{mutant}: {damaged} of {want.Sum(w => w.Length)} values differ");
         Assert.True(damaged > 0);
     }
 
     /// <summary>Values a mutant changes; a run it ends outright (NaN reaches the next router, which then selects no expert, and the gather of zero rows is refused) counts as all of them.</summary>
-    private static int Damage(List<float[]> want, ArenaModel m, Q4ArenaSharing sharing, bool poison, Q4ArenaMutant mutant)
+    private static int Damage(List<float[]> want, ArenaModel m, Q4ArenaSharing sharing, bool poison, Q4ArenaMutant mutant, int chunkRows = 128)
     {
-        try { return Differing(want, Run(m, false, null, sharing, poison, mutant)); }
+        try { return Differing(want, Run(m, false, null, sharing, poison, mutant, chunkRows)); }
         catch (DotLLM.Cuda.Interop.CudaException) { return want.Sum(w => w.Length); }
     }
 
