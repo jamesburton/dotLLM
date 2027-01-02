@@ -66,10 +66,10 @@ public sealed unsafe partial class CudaInkling2TransformerModel
     /// <summary>True when this model runs a Neutrino-2 checkpoint (#2510).</summary>
     public bool IsNeutrino2 => _nu2 is not null;
 
-    /// <summary>Device bytes per component of the Neutrino-2 load (weights as stored, scratch, KV, conv state): the input of the admission check. Empty for a GGUF model.</summary>
     /// <summary>Load route of the weights (#2542): bytes uploaded by host-to-device copies from the mmap'd containers, the number of copies, and seconds spent in <c>cuMemAlloc</c> and in <c>cuMemcpyHtoD</c>.</summary>
     public (long Bytes, int Calls, double AllocSeconds, double CopySeconds) Neutrino2Upload { get; private set; }
 
+    /// <summary>Device bytes per component of the Neutrino-2 load (weights as stored, scratch, KV, conv state): the input of the admission check. Empty for a GGUF model.</summary>
     public IReadOnlyList<(string Component, long Bytes)> Neutrino2Plan => _nu2?.Plan ?? [];
 
     /// <summary>Test seam: the deliberate kernel defect(s) of the Neutrino-2 decoders (default none).</summary>
