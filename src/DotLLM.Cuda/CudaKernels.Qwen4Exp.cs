@@ -319,14 +319,14 @@ public sealed unsafe partial class CudaKernels
 
     /// <summary>Q8_0-cache twin of <see cref="LaunchQ4eQsaAttention"/> (<paramref name="mutant"/>: 1 wrong scale index, 3 V read with K's scale; 0 in production).</summary>
     public void LaunchQ4eQsaAttentionQ8(nint q, nint kCache, nint vCache, nint sel, nint positions, nint output, int row0, int rows, int numHeads, int numKvHeads,
-                                        int headDim, int blockSize, int budgetBlocks, float scale, int mutant, nint stream)
+                                        int headDim, int blockSize, int budgetBlocks, float scale, int mutant, int pageShift, nint stream)
     {
         if (_q4eQsaAttentionQ8 == 0) throw new InvalidOperationException("qwen4exp.ptx has no q4e_qsa_attention_q8 (stale PTX directory).");
         long shared = Qwen4ExpAttentionSharedBytes(headDim, blockSize, budgetBlocks);
         if (shared > Qwen4ExpMaxDynamicSharedBytes)
             throw new NotSupportedException($"Qwen4Exp CUDA: the QSA attention working set ({shared} bytes: budget {budgetBlocks} blocks x {blockSize}) exceeds the {Qwen4ExpMaxDynamicSharedBytes}-byte shared-memory window.");
-        nint a0 = q, a1 = kCache, a2 = vCache, a3 = sel, a4 = positions, a5 = output; int a6 = row0, a7 = numHeads, a8 = numKvHeads, a9 = headDim, a10 = blockSize, a11 = budgetBlocks; float a12 = scale; int a13 = mutant;
-        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13 };
+        nint a0 = q, a1 = kCache, a2 = vCache, a3 = sel, a4 = positions, a5 = output; int a6 = row0, a7 = numHeads, a8 = numKvHeads, a9 = headDim, a10 = blockSize, a11 = budgetBlocks; float a12 = scale; int a13 = mutant, a14 = pageShift;
+        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13, &a14 };
         CudaDriverApi.cuLaunchKernel(_q4eQsaAttentionQ8, (uint)rows, (uint)numHeads, 1, 128, 1, 1, (uint)shared, stream, (nint)args, 0).ThrowOnError();
     }
 
@@ -338,13 +338,13 @@ public sealed unsafe partial class CudaKernels
     /// <paramref name="rows"/> rows starting at <paramref name="row0"/>; dense below the block budget, otherwise the selected blocks plus the partial tail.
     /// </summary>
     public void LaunchQ4eQsaAttention(nint q, nint kCache, nint vCache, nint sel, nint positions, nint output, int row0, int rows, int numHeads, int numKvHeads,
-                                      int headDim, int blockSize, int budgetBlocks, float scale, nint stream)
+                                      int headDim, int blockSize, int budgetBlocks, float scale, int pageShift, nint stream)
     {
         long shared = Qwen4ExpAttentionSharedBytes(headDim, blockSize, budgetBlocks);
         if (shared > Qwen4ExpMaxDynamicSharedBytes)
             throw new NotSupportedException($"Qwen4Exp CUDA: the QSA attention working set ({shared} bytes: budget {budgetBlocks} blocks x {blockSize}) exceeds the {Qwen4ExpMaxDynamicSharedBytes}-byte shared-memory window.");
-        nint a0 = q, a1 = kCache, a2 = vCache, a3 = sel, a4 = positions, a5 = output; int a6 = row0, a7 = numHeads, a8 = numKvHeads, a9 = headDim, a10 = blockSize, a11 = budgetBlocks; float a12 = scale;
-        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12 };
+        nint a0 = q, a1 = kCache, a2 = vCache, a3 = sel, a4 = positions, a5 = output; int a6 = row0, a7 = numHeads, a8 = numKvHeads, a9 = headDim, a10 = blockSize, a11 = budgetBlocks; float a12 = scale; int a13 = pageShift;
+        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13 };
         CudaDriverApi.cuLaunchKernel(_q4eQsaAttention, (uint)rows, (uint)numHeads, 1, 128, 1, 1, (uint)shared, stream, (nint)args, 0).ThrowOnError();
     }
 
@@ -377,7 +377,7 @@ public sealed unsafe partial class CudaKernels
     /// <paramref name="partial"/> holds <see cref="Qwen4ExpGqaPartialBytes"/> bytes (the F16 O partials first, then the F32 m / l pairs).
     /// </summary>
     public void LaunchQ4eQsaAttentionGqa(nint q, nint kCache, nint vCache, nint sel, nint positions, nint output, nint partial, int row0, int rows, int numHeads, int numKvHeads,
-                                         int headDim, int blockSize, int budgetBlocks, float scale, int maxKeys, nint stream)
+                                         int headDim, int blockSize, int budgetBlocks, float scale, int maxKeys, int pageShift, nint stream)
     {
         if (!Qwen4ExpGqaSupports(rows, numHeads, numKvHeads, headDim)) throw new NotSupportedException($"Qwen4Exp CUDA: the grouped QSA gather does not serve {rows} rows, {numHeads}/{numKvHeads} heads, head_dim {headDim}.");
         int splits = Qwen4ExpGqaSplits(rows, numKvHeads, maxKeys);
@@ -386,8 +386,8 @@ public sealed unsafe partial class CudaKernels
         if (shared > Qwen4ExpMaxDynamicSharedBytes)
             throw new NotSupportedException($"Qwen4Exp CUDA: the grouped QSA gather working set ({shared} bytes: {chunkMax} keys per split) exceeds the {Qwen4ExpMaxDynamicSharedBytes}-byte shared-memory window.");
         nint partO = partial, partMs = partial + (nint)((long)rows * numHeads * splits * GqaHeadDim * sizeof(ushort));
-        nint a0 = q, a1 = kCache, a2 = vCache, a3 = sel, a4 = positions, a5 = partO, a6 = partMs; int a7 = row0, a8 = numHeads, a9 = numKvHeads, a10 = blockSize, a11 = budgetBlocks, a12 = splits, a13 = chunkMax; float a14 = scale;
-        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13, &a14 };
+        nint a0 = q, a1 = kCache, a2 = vCache, a3 = sel, a4 = positions, a5 = partO, a6 = partMs; int a7 = row0, a8 = numHeads, a9 = numKvHeads, a10 = blockSize, a11 = budgetBlocks, a12 = splits, a13 = chunkMax; float a14 = scale; int a15 = pageShift;
+        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13, &a14, &a15 };
         CudaDriverApi.cuLaunchKernel(_q4eQsaAttentionGqa, (uint)(numKvHeads * splits), (uint)rows, 1, 256, 1, 1, (uint)shared, stream, (nint)args, 0).ThrowOnError();
         nint m0 = partO, m1 = partMs, m2 = output; int m3 = row0, m4 = numHeads, m5 = headDim, m6 = splits;
         void** margs = stackalloc void*[] { &m0, &m1, &m2, &m3, &m4, &m5, &m6 };
@@ -406,7 +406,7 @@ public sealed unsafe partial class CudaKernels
     /// <paramref name="mutant"/> is the test seam (1 K norm dropped, 2 V norm in the softmax sum, 3 head h % numKvHeads, 4 bit offset + 1, 5 key i for sparse rows; 0 in production).
     /// </summary>
     public void LaunchQ4eQsaAttentionTq(nint q, nint kCodes, nint vCodes, nint kNorm, nint vNorm, nint centroids, nint sel, nint positions, nint output, int row0, int rows,
-                                        int numHeads, int numKvHeads, int headDim, int blockSize, int budgetBlocks, float scale, int bits, int codeUintsPerVec, int mutant, nint stream)
+                                        int numHeads, int numKvHeads, int headDim, int blockSize, int budgetBlocks, float scale, int bits, int codeUintsPerVec, int mutant, int pageShift, nint stream)
     {
         if (_q4eQsaAttentionTq == 0) throw new InvalidOperationException("qwen4exp.ptx has no q4e_qsa_attention_tq (stale PTX directory).");
         // The key list (one int per key) lives in shared memory beside the scores and the query; a budget whose list would not fit the window keeps the recompute.
@@ -416,8 +416,8 @@ public sealed unsafe partial class CudaKernels
         if (shared > Qwen4ExpMaxDynamicSharedBytes)
             throw new NotSupportedException($"Qwen4Exp CUDA: the QSA attention working set ({shared} bytes: budget {budgetBlocks} blocks x {blockSize}) exceeds the {Qwen4ExpMaxDynamicSharedBytes}-byte shared-memory window.");
         nint a0 = q, a1 = kCodes, a2 = vCodes, a3 = kNorm, a4 = vNorm, a5 = centroids, a6 = sel, a7 = positions, a8 = output;
-        int a9 = row0, a10 = numHeads, a11 = numKvHeads, a12 = headDim, a13 = blockSize, a14 = budgetBlocks; float a15 = scale; int a16 = bits, a17 = codeUintsPerVec, a18 = mutant, a19 = keyList;
-        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13, &a14, &a15, &a16, &a17, &a18, &a19 };
+        int a9 = row0, a10 = numHeads, a11 = numKvHeads, a12 = headDim, a13 = blockSize, a14 = budgetBlocks; float a15 = scale; int a16 = bits, a17 = codeUintsPerVec, a18 = mutant, a19 = keyList, a20 = pageShift;
+        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13, &a14, &a15, &a16, &a17, &a18, &a19, &a20 };
         CudaDriverApi.cuLaunchKernel(_q4eQsaAttentionTq, (uint)rows, (uint)numHeads, 1, 128, 1, 1, (uint)shared, stream, (nint)args, 0).ThrowOnError();
     }
 
@@ -476,7 +476,7 @@ public sealed unsafe partial class CudaKernels
     /// only the tq4 / hd 64 and tq8 / hd 256 entries exist, in the test-only <c>qwen4exp_mutants.ptx</c>); 0 is the production entry.
     /// </summary>
     public void LaunchQ4eQsaAttentionGqaTq(nint q, nint kCodes, nint vCodes, nint kNorm, nint vNorm, nint centroids, nint sel, nint positions, nint output, int row0, int rows,
-                                           int numHeads, int numKvHeads, int headDim, int blockSize, int budgetBlocks, float scale, int bits, int codeUintsPerVec, int mutant, nint stream)
+                                           int numHeads, int numKvHeads, int headDim, int blockSize, int budgetBlocks, float scale, int bits, int codeUintsPerVec, int mutant, int pageShift, nint stream)
     {
         if (!Qwen4ExpGqaTqSupports(bits, numHeads, numKvHeads, headDim)) throw new NotSupportedException($"Qwen4Exp CUDA: the grouped TurboQuant gather does not serve tq{bits}, {numHeads}/{numKvHeads} heads, head_dim {headDim}.");
         nint fn = GqaTqFunction(bits, headDim, mutant);
@@ -487,8 +487,8 @@ public sealed unsafe partial class CudaKernels
         if (shared > Qwen4ExpMaxDynamicSharedBytes)
             throw new NotSupportedException($"Qwen4Exp CUDA: the grouped TurboQuant gather working set ({shared} bytes: budget {budgetBlocks} blocks x {blockSize}) exceeds the {Qwen4ExpMaxDynamicSharedBytes}-byte shared-memory window.");
         nint a0 = q, a1 = kCodes, a2 = vCodes, a3 = kNorm, a4 = vNorm, a5 = centroids, a6 = sel, a7 = positions, a8 = output;
-        int a9 = row0, a10 = numHeads, a11 = numKvHeads, a12 = blockSize, a13 = budgetBlocks; float a14 = scale; int a15 = codeUintsPerVec, a16 = slices;
-        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13, &a14, &a15, &a16 };
+        int a9 = row0, a10 = numHeads, a11 = numKvHeads, a12 = blockSize, a13 = budgetBlocks; float a14 = scale; int a15 = codeUintsPerVec, a16 = slices, a17 = pageShift;
+        void** args = stackalloc void*[] { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7, &a8, &a9, &a10, &a11, &a12, &a13, &a14, &a15, &a16, &a17 };
         CudaDriverApi.cuLaunchKernel(fn, (uint)numKvHeads, (uint)rows, (uint)slices, 256, 1, 1, (uint)shared, stream, (nint)args, 0).ThrowOnError();
         Interlocked.Increment(ref _q4eGqaTqLaunches);
     }

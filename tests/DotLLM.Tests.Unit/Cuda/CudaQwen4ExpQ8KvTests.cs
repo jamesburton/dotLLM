@@ -166,7 +166,7 @@ public sealed unsafe class CudaQwen4ExpQ8KvTests(ITestOutputHelper output)
         {
             double Run(int mutant)
             {
-                kernels.LaunchQ4eQsaAttentionQ8(dq, dk, dv, sparse ? dsel : 0, dpos, dout, 0, T, NH, NKV, D, Bs, bud, 1f / MathF.Sqrt(D), mutant, stream.Handle);
+                kernels.LaunchQ4eQsaAttentionQ8(dq, Q4ePageTables.Single(dk), Q4ePageTables.Single(dv), sparse ? dsel : 0, dpos, dout, 0, T, NH, NKV, D, Bs, bud, 1f / MathF.Sqrt(D), mutant, Q4ePageTables.SingleShift, stream.Handle);
                 stream.Synchronize();
                 var o = Down<float>(dout, T * NH * D);
                 double worst = 0;

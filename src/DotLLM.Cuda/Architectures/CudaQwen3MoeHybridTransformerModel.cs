@@ -330,6 +330,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
     internal bool CanGrowKvStorageTo(int maxLength)
     {
         if (maxLength <= _f16CacheMaxSeqLen) return true;
+        if (_q4 is not null) return true;   // #2299 S2: growing the window costs a page table; the pages are admitted one by one as a forward reaches them
         long newBytes = (long)maxLength * KvRowBytes(Config.NumKvHeads * Config.HeadDim) * 2L * _attentionLayerCount;
         if (_q4 is null || Q4Scratch.Busy) return DeviceMemoryBudget.Fits(QueryFreeDeviceBytes(), newBytes, VramReserveBytes);
         // Asked even when the new storage fits as things stand: after a decode (or a yield) the scratch is small, and K/V that took the rest would leave the next prompt no chunk at all.
@@ -2863,7 +2864,7 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
 
     private void EnsureF16KvCache(int maxSeqLen, int numKvHeads, int headDim)
     {
-        if (_q4eTq is not null) { EnsureTqKvCache(maxSeqLen); return; }   // #2299: codes + norms
+        if (_q4 is not null) throw new InvalidOperationException("Qwen4Exp K/V is paged (EnsureQ4ePages); EnsureF16KvCache is the contiguous cache of the other hybrid hosts.");
         if (_f16KCache is not null && maxSeqLen <= _f16CacheMaxSeqLen) return;
 
         // Growth keeps the live rows [0, _f16CacheCurrentLength) (issue #1919): a session grows its handle past the initial
@@ -2997,10 +2998,12 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
         long rowBytes = (long)kvElems * sizeof(ushort);
         int totalElems = seqLen * kvElems;
 
-        if (_q4eTq is not null) { WriteTqKvRows(layerSlot, kSrcF32, vSrcF32, positions); return; }   // #2299
-        if (_q4eKvQ8)
+        // #2299 S2: the Qwen4Exp host keeps K/V in pages (codes + norms, Q8_0 blocks or F16 rows); the cache below is the other hybrid hosts\x27 contiguous one.
+        if (_q4 is not null)
         {
-            WriteQ8KvRows(layerSlot, kSrcF32, vSrcF32, positions, kvElems);
+            if (_q4eTq is not null) WriteTqKvRowsPaged(layerSlot, kSrcF32, vSrcF32, positions);
+            else if (_q4eKvQ8) WriteQ8KvRowsPaged(layerSlot, kSrcF32, vSrcF32, positions, kvElems);
+            else WriteF16KvRowsPaged(layerSlot, kSrcF32, vSrcF32, positions, kvElems);
             return;
         }
 
@@ -3838,7 +3841,8 @@ public sealed unsafe partial class CudaQwen3MoeHybridTransformerModel : IModel, 
             _f16KCache = null;
             _f16VCache = null;
         }
-        FreeTqKvNorms();
+        FreeQ4ePages();
+        FreeIfNonZero(ref _q4UncachedTables);
         _q4eTq?.Dispose(); _q4eTq = null;
         FreeIfNonZero(ref _tqMutScratch);
         FreeIfNonZero(ref _f16KvWriteStaging);

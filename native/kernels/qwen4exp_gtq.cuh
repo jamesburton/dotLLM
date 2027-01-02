@@ -17,18 +17,20 @@
 //   * slices: a channel-slice grid dimension. Each slice block re-derives the scores (K decoded `slices` times) and writes only its D / slices output channels: no
 //     reduction. slices == 1 is the "one decode per KV head" design; more slices widen a 2-block decode grid on a many-SM device.
 // Host gate: BITS 4 / 8, D 64 / 256, G 2..8. Dyn smem (floats): cen [1 << BITS] | scoreS [TILE][8] | red [1024] | m, l, alpha [24] | keyPos [maxKeys] (int).
-// Test seam (templated, entries below; the production entries instantiate MUT = 0): 1 = every query head of a group reads query head 0 of it, 2 = query head g * nKV + kvh
+// Test seam (templated, entries below; the production entries instantiate MUT = 0): 6 = page index one position late (paged addressing, #2299 S2); 1 = every query head of a group reads query head 0 of it, 2 = query head g * nKV + kvh
 // (h % nKV grouping), 3 = V norm folded into the softmax sum, 4 = the key list of the neighbouring row (r ^ 1), 5 = K norm dropped.
+#include "qwen4exp_pages.cuh"
 #define Q4E_GTQ_THREADS 256
 #define Q4E_GTQ_TILE 64
 #define Q4E_GTQ_RED 1024
 
 template <int BITS, int D, int MUT>
 __device__ __forceinline__ void q4e_qsa_gqa_tq_impl(
-    const float* __restrict__ q, const unsigned* __restrict__ kCodes, const unsigned* __restrict__ vCodes, const __half* __restrict__ kNorm, const __half* __restrict__ vNorm,
+    const float* __restrict__ q, const unsigned long long* __restrict__ kCodes, const unsigned long long* __restrict__ vCodes, const unsigned long long* __restrict__ kNorm, const unsigned long long* __restrict__ vNorm,
     const float* __restrict__ centroids, const int* __restrict__ sel, const int* __restrict__ positions, float* __restrict__ out,
-    int row0, int nH, int nKV, int bs, int budgetBlocks, float scale, int cuv, int slices)
+    int row0, int nH, int nKV, int bs, int budgetBlocks, float scale, int cuv, int slices, int pageShift)
 {
+    constexpr bool OFF1 = MUT == 6;   // page index one position late (test seam)
     constexpr int CPL = D / 32, BPL = CPL * BITS, MASK = (1 << BITS) - 1, LEVELS = 1 << BITS;
     static_assert(BITS == 4 || BITS == 8, "grouped TQ gather serves 4 / 8-bit codes");
     float* sm = q4e_smem();
@@ -88,11 +90,11 @@ __device__ __forceinline__ void q4e_qsa_gqa_tq_impl(
                 cw[u][0] = 0; cw[u][1] = 0; kn[u] = 0.0f;
                 if (i < tl)
                 {
-                    const size_t hv = (size_t)keyPos[t0 + i] * nKV + kvh;
-                    const unsigned* kw = kCodes + hv * (size_t)cuv;
+                    const int key = keyPos[t0 + i];
+                    const unsigned* kw = q4e_page_row<unsigned, OFF1>(kCodes, key, pageShift, (size_t)nKV * cuv) + (size_t)kvh * cuv;
                     if constexpr (BPL <= 32) cw[u][0] = kw[(lane * BPL) >> 5] >> ((lane * BPL) & 31);
                     else { cw[u][0] = kw[lane * 2]; cw[u][1] = kw[lane * 2 + 1]; }
-                    kn[u] = MUT == 5 ? 1.0f : __half2float(kNorm[hv]);
+                    kn[u] = MUT == 5 ? 1.0f : __half2float(q4e_page_row<__half, OFF1>(kNorm, key, pageShift, nKV)[kvh]);
                 }
             }
 #pragma unroll
@@ -157,7 +159,7 @@ __device__ __forceinline__ void q4e_qsa_gqa_tq_impl(
             for (int i = lane; i < tl; i += 32)
             {
                 const float e = expf(scoreS[i * 8 + warp] - mNew);
-                const float vn = __half2float(vNorm[(size_t)keyPos[t0 + i] * nKV + kvh]);
+                const float vn = __half2float(q4e_page_row<__half, OFF1>(vNorm, keyPos[t0 + i], pageShift, nKV)[kvh]);
                 s += MUT == 3 ? e * vn : e;
                 scoreS[i * 8 + warp] = e * vn;
             }
@@ -182,7 +184,7 @@ __device__ __forceinline__ void q4e_qsa_gqa_tq_impl(
             {
                 const int i = i0 + slots * u;
                 vw[u] = 0;
-                if (i < tl) vw[u] = vCodes[((size_t)keyPos[t0 + i] * nKV + kvh) * (size_t)cuv + ((col * BITS) >> 5)] >> ((col * BITS) & 31);
+                if (i < tl) vw[u] = q4e_page_row<unsigned, OFF1>(vCodes, keyPos[t0 + i], pageShift, (size_t)nKV * cuv)[(size_t)kvh * cuv + ((col * BITS) >> 5)] >> ((col * BITS) & 31);
             }
 #pragma unroll
             for (int u = 0; u < 4; u++)
@@ -229,8 +231,8 @@ __device__ __forceinline__ void q4e_qsa_gqa_tq_impl(
     }
 }
 
-#define Q4E_GTQ_ARGS const float* __restrict__ q, const unsigned* __restrict__ kCodes, const unsigned* __restrict__ vCodes, const __half* __restrict__ kNorm, const __half* __restrict__ vNorm, \
+#define Q4E_GTQ_ARGS const float* __restrict__ q, const unsigned long long* __restrict__ kCodes, const unsigned long long* __restrict__ vCodes, const unsigned long long* __restrict__ kNorm, const unsigned long long* __restrict__ vNorm, \
     const float* __restrict__ centroids, const int* __restrict__ sel, const int* __restrict__ positions, float* __restrict__ out, \
-    int row0, int nH, int nKV, int bs, int budgetBlocks, float scale, int cuv, int slices
+    int row0, int nH, int nKV, int bs, int budgetBlocks, float scale, int cuv, int slices, int pageShift
 #define Q4E_GTQ_ENTRY(NAME, BITS, D, MUT) \
-extern "C" __global__ void __launch_bounds__(Q4E_GTQ_THREADS) NAME(Q4E_GTQ_ARGS) { q4e_qsa_gqa_tq_impl<BITS, D, MUT>(q, kCodes, vCodes, kNorm, vNorm, centroids, sel, positions, out, row0, nH, nKV, bs, budgetBlocks, scale, cuv, slices); }
+extern "C" __global__ void __launch_bounds__(Q4E_GTQ_THREADS) NAME(Q4E_GTQ_ARGS) { q4e_qsa_gqa_tq_impl<BITS, D, MUT>(q, kCodes, vCodes, kNorm, vNorm, centroids, sel, positions, out, row0, nH, nKV, bs, budgetBlocks, scale, cuv, slices, pageShift); }

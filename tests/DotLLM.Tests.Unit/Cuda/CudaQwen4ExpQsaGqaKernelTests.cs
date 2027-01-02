@@ -107,8 +107,8 @@ public sealed unsafe class CudaQwen4ExpQsaGqaKernelTests(ITestOutputHelper outpu
                 CudaDriverApi.cuMemAlloc_v2(out nint dPart, (nuint)CudaKernels.Qwen4ExpGqaPartialBytes(rows, NH, splits)).ThrowOnError();
                 void Launch(bool grouped)
                 {
-                    if (grouped) kernels.LaunchQ4eQsaAttentionGqa(dQ, dK, dV, dSel, dPos, dOut, dPart, 0, rows, NH, NKv, D, Bs, Budget, 0.0625f, maxKeys, stream.Handle);
-                    else kernels.LaunchQ4eQsaAttention(dQ, dK, dV, dSel, dPos, dOut, 0, rows, NH, NKv, D, Bs, Budget, 0.0625f, stream.Handle);
+                    if (grouped) kernels.LaunchQ4eQsaAttentionGqa(dQ, Q4ePageTables.Single(dK), Q4ePageTables.Single(dV), dSel, dPos, dOut, dPart, 0, rows, NH, NKv, D, Bs, Budget, 0.0625f, maxKeys, Q4ePageTables.SingleShift, stream.Handle);
+                    else kernels.LaunchQ4eQsaAttention(dQ, Q4ePageTables.Single(dK), Q4ePageTables.Single(dV), dSel, dPos, dOut, 0, rows, NH, NKv, D, Bs, Budget, 0.0625f, Q4ePageTables.SingleShift, stream.Handle);
                 }
                 double Block(bool grouped)
                 {
@@ -195,14 +195,14 @@ public sealed unsafe class CudaQwen4ExpQsaGqaKernelTests(ITestOutputHelper outpu
             float scale = 1f / MathF.Sqrt(D);
             if (!grouped)
             {
-                kernels.LaunchQ4eQsaAttention(dQ, dK, dV, dSel, dPos, dOut, c.Row0, rows, nH, nKv, D, c.Bs, c.Budget, scale, stream.Handle);
+                kernels.LaunchQ4eQsaAttention(dQ, Q4ePageTables.Single(dK), Q4ePageTables.Single(dV), dSel, dPos, dOut, c.Row0, rows, nH, nKv, D, c.Bs, c.Budget, scale, Q4ePageTables.SingleShift, stream.Handle);
             }
             else
             {
                 int maxKeys = c.Positions.Skip(c.Row0).Max(p => KeyCount(p, c.Bs, c.Budget));
                 int splits = CudaKernels.Qwen4ExpGqaSplits(rows, nKv, maxKeys);
                 CudaDriverApi.cuMemAlloc_v2(out dPart, (nuint)CudaKernels.Qwen4ExpGqaPartialBytes(rows, nH, splits)).ThrowOnError();
-                kernels.LaunchQ4eQsaAttentionGqa(dQ, dK, dV, dSel, dPos, dOut, dPart, c.Row0, rows, nH, nKv, D, c.Bs, c.Budget, scale, maxKeys, stream.Handle);
+                kernels.LaunchQ4eQsaAttentionGqa(dQ, Q4ePageTables.Single(dK), Q4ePageTables.Single(dV), dSel, dPos, dOut, dPart, c.Row0, rows, nH, nKv, D, c.Bs, c.Budget, scale, maxKeys, Q4ePageTables.SingleShift, stream.Handle);
             }
             stream.Synchronize();
             fixed (float* p = output) CudaDriverApi.cuMemcpyDtoH_v2((nint)p, dOut, (nuint)(output.Length * sizeof(float))).ThrowOnError();

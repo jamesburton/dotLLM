@@ -14,6 +14,7 @@ __device__ __forceinline__ float* q4e_smem() { extern __shared__ float q4e_dyn_s
 #define Q4E_GTQ_MUTANTS(BITS, D) \
     Q4E_GTQ_ENTRY(q4e_qsa_attention_gqa_tq##BITS##_d##D##_mut1, BITS, D, 1) Q4E_GTQ_ENTRY(q4e_qsa_attention_gqa_tq##BITS##_d##D##_mut2, BITS, D, 2) \
     Q4E_GTQ_ENTRY(q4e_qsa_attention_gqa_tq##BITS##_d##D##_mut3, BITS, D, 3) Q4E_GTQ_ENTRY(q4e_qsa_attention_gqa_tq##BITS##_d##D##_mut4, BITS, D, 4) \
-    Q4E_GTQ_ENTRY(q4e_qsa_attention_gqa_tq##BITS##_d##D##_mut5, BITS, D, 5)
+    Q4E_GTQ_ENTRY(q4e_qsa_attention_gqa_tq##BITS##_d##D##_mut5, BITS, D, 5) \
+    Q4E_GTQ_ENTRY(q4e_qsa_attention_gqa_tq##BITS##_d##D##_mut6, BITS, D, 6)
 Q4E_GTQ_MUTANTS(4, 64)
 Q4E_GTQ_MUTANTS(8, 256)
