@@ -673,10 +673,9 @@ __device__ __forceinline__ N2Cw n2_cw_fast(uint32_t w, const uint32_t code, cons
     return c;
 }
 
-// One lane's partial dot of a trellis row: the run of SPL steps starting at step lane * SPL (SPL = 9 or 18, 144 % SPL == 0), the activation run in registers.
+// The 16-bit trellis states of one lane's run of SPL steps (the run starts at step lane * SPL; SPL = 9 or 18, 144 % SPL == 0): the bit reader of n2_trellis_lane.
 template <int SPL>
-__device__ __forceinline__ float n2_lane_r1(const unsigned char* __restrict__ pay, const int rate, const uint2 (&xv)[SPL], const unsigned short* __restrict__ stab,
-                                            const uint32_t* __restrict__ slut, const unsigned short* __restrict__ tab, const int lane, const int mut)
+__device__ __forceinline__ void n2_r1_states(const unsigned char* __restrict__ pay, const int rate, const int lane, uint32_t (&st)[SPL])
 {
     const int bb = 18 * rate;
     const int s0 = lane * SPL;
@@ -689,7 +688,6 @@ __device__ __forceinline__ float n2_lane_r1(const unsigned char* __restrict__ pa
     const int skip = (int)(addr & 3) * 8 + (sbit & 7);
     uint64_t buf = (uint64_t)n2_bswap(*wp++) << (32 + skip);
     int have = 32 - skip;
-    uint32_t st[SPL];
     st[0] = state;
 #pragma unroll
     for (int i = 1; i < SPL; i++)
@@ -700,19 +698,52 @@ __device__ __forceinline__ float n2_lane_r1(const unsigned char* __restrict__ pa
         state = ((state << rate) | nb) & 0xFFFFu;
         st[i] = state;
     }
+}
+
+// One step's dot: the codeword of `state` (state table: shared memory below N2R1_NS, global above) against four activations. The same operation order as n2_cw_acc.
+__device__ __forceinline__ float n2_r1_term(const uint32_t state, const uint2 xv, const unsigned short* __restrict__ stab, const uint32_t* __restrict__ slut,
+                                            const unsigned short* __restrict__ tab, const int mut)
+{
+    const uint32_t code = state < (uint32_t)N2R1_NS ? (uint32_t)stab[state] : (uint32_t)tab[state];
+    const N2Cw c = n2_cw_fast(slut[code & 1023u], code, mut);
+    const __half2* hx = reinterpret_cast<const __half2*>(&xv);
+    const float2 a = __half22float2(hx[0]), bq = __half22float2(hx[1]);
+    float d = c.c0 * a.x;
+    d = fmaf(c.c1, a.y, d); d = fmaf(c.c2, bq.x, d); d = fmaf(c.c3, bq.y, d);
+    return d;
+}
+
+// One lane's partial dot of a trellis row, the activation run in registers.
+template <int SPL>
+__device__ __forceinline__ float n2_lane_r1(const unsigned char* __restrict__ pay, const int rate, const uint2 (&xv)[SPL], const unsigned short* __restrict__ stab,
+                                            const uint32_t* __restrict__ slut, const unsigned short* __restrict__ tab, const int lane, const int mut)
+{
+    uint32_t st[SPL];
+    n2_r1_states<SPL>(pay, rate, lane, st);
     float acc = 0.0f;
+#pragma unroll
+    for (int i = 0; i < SPL; i++) acc += n2_r1_term(st[i], xv[i], stab, slut, tab, mut);
+    return acc;
+}
+
+// The gate row and the up row of one output together: two independent chains per step, so the scheduler has twice the instruction-level parallelism per warp (each accumulator still sums its own
+// steps in order, so both results equal n2_lane_r1's).
+template <int SPL>
+__device__ __forceinline__ void n2_lane_r1_pair(const unsigned char* __restrict__ payA, const unsigned char* __restrict__ payB, const int rate, const uint2 (&xv)[SPL],
+                                                const unsigned short* __restrict__ stab, const uint32_t* __restrict__ slut, const unsigned short* __restrict__ tab,
+                                                const int lane, const int mut, float& accA, float& accB)
+{
+    uint32_t sa[SPL], sb[SPL];
+    n2_r1_states<SPL>(payA, rate, lane, sa);
+    n2_r1_states<SPL>(payB, rate, lane, sb);
+    float a = 0.0f, b = 0.0f;
 #pragma unroll
     for (int i = 0; i < SPL; i++)
     {
-        const uint32_t code = st[i] < (uint32_t)N2R1_NS ? (uint32_t)stab[st[i]] : (uint32_t)tab[st[i]];
-        const N2Cw c = n2_cw_fast(slut[code & 1023u], code, mut);
-        const __half2* hx = reinterpret_cast<const __half2*>(&xv[i]);
-        const float2 a = __half22float2(hx[0]), bq = __half22float2(hx[1]);
-        float d = c.c0 * a.x;
-        d = fmaf(c.c1, a.y, d); d = fmaf(c.c2, bq.x, d); d = fmaf(c.c3, bq.y, d);
-        acc += d;
+        a += n2_r1_term(sa[i], xv[i], stab, slut, tab, mut);
+        b += n2_r1_term(sb[i], xv[i], stab, slut, tab, mut);
     }
-    return acc;
+    accA = a; accB = b;
 }
 
 // Warms L2 with the payload bytes of the row a warp is about to decode (each lane's first and last word of its run). The single-row kernels issue this one row / item ahead: the bit reader's
@@ -788,8 +819,8 @@ __device__ __forceinline__ void n2_gate_up_r1_body(
         const size_t rowBytes = (size_t)bpr * 18 * rate;
         const unsigned char* gRow = reg + et.off + (size_t)j * rowBytes;
         const unsigned char* uRow = gRow + (size_t)ff * rowBytes;
-        float g = n2_lane_r1<SPL>(gRow, rate, xv, stab, slut, tab, lane, mut);
-        float u = n2_lane_r1<SPL>(uRow, rate, xv, stab, slut, tab, lane, mut);
+        float g, u;
+        n2_lane_r1_pair<SPL>(gRow, uRow, rate, xv, stab, slut, tab, lane, mut, g, u);
         g = n2_warp_sum(g);
         u = n2_warp_sum(u);
         if (lane == 0)
