@@ -948,6 +948,37 @@ Interleaved, alternating worktrees (before / after / before, each a fresh proces
 
 - Memory: 4,821 MiB planned at the default chunk, 6,182 MiB free after the load (section "CUDA decoders" of NEUTRINO2_FORMAT.md).
 
+#### 2.16.2 Decode as one CUDA graph (#2542, 2027-01-02, framework, RTX 3060, lock held; one foreign process (an idle resident model, 0% utilisation) held 4.3 GiB of the card throughout)
+
+After 2.16.1 the GPU was the bottleneck (enqueue 28.6 ms, then 22.8 ms waiting), with 1,773 launches per decode step. Three changes were tried in this order; same bench and protocol as 2.16.1.
+
+| change | default | decode launches | result |
+|---|---|---|---|
+| the single-row decode step recorded once as a CUDA graph and replayed per token (`DOTLLM_N2_CUDA_GRAPH=0` turns it off) | on | 1,773 -> 1 graph launch | bit-identical; 19.8 -> 27.3 tok/s |
+| the loop controllers batched over grid z (`DOTLLM_N2_CUDA_FUSE=0` turns it off): 20 launches per looped visit -> 8 | on | 1,773 -> 1,485 eager | bit-identical; eager 19.8 -> 21.3 tok/s, under the graph +0.2 tok/s |
+| trellis lane: all of a lane's table gathers issued back to back | reverted | | decode 27.5 -> 23.5, pp512 43 -> 37.6: the registers cost more occupancy than the instruction-level parallelism buys |
+
+Interleaved before / after (each a fresh process, one warm-up discarded, 3 repetitions each; ranges over the repetitions and over three process pairs; "before" = both switches off = the 2.16.1 code):
+
+| arm | pp512 tok/s | tg128 tok/s |
+|---|---|---|
+| before (graph off, fuse off) | 42.6-43.5 | 19.7-20.0 |
+| graph only | 42.8-43.6 | 27.2-27.4 (two runs) |
+| fuse only (eager) | 42.6-43.0 | 21.3-21.4 (two runs) |
+| after (both on, the default) | 42.7-43.1 | 27.4-27.6 |
+
+Decode is +38% (50.5 -> 36.4 ms per token); pp512 is unchanged (prefill never takes the single-row path). Unprofiled split (`DOTLLM_N2_CUDA_PROFILE=split`, 128 decode forwards): enqueue 28.6 ms + wait 22.8 ms before, enqueue 0.17 ms + wait 35.5 ms after: the host is out of the picture and the step is GPU time.
+
+Stage profile (eager, stage-synchronised, fuse on; the graph cannot be profiled per stage): 1,485 launches per forward, mix + control + norm 711 -> 423 launches and 14.1 -> 9.9 ms, every other stage unchanged (trellis gate/up 14.8, nf 11.3, r51 9.2, trellis down 8.4, attention 4.9, route 3.7, head 1.9). The trellis kernels (about 23 ms of the 36 ms graph step, 64%) are now the floor of the current kernels: they cost the same per token as in prefill.
+
+Why it is bit-identical: the graph replays the same launches with the same arguments, except the start position of the token, which `i2_qkprep` and `i2_attn` read from a device word when one is passed (the kernel argument is the same value otherwise); the batched launches run the single-controller block body per grid-z block. Decode single-row, no adapter, no trace / profile seam only; any of those, a prefill chunk, or a K/V reallocation (the graph is re-recorded when any K/V address, the logits address, the fusion switch or a mutant changes) take the plain launches.
+
+Gates on this build (same run, exclusive): KL vs the CPU host 1.236e-4 (mean), vs the Fermion runtime 0.01305 / 0.01066, chunked prefill == token-by-token decode now asserted exactly (max |delta logit| 0; it contains seven graph-replayed steps), graph / fused / both against plain launches over 24 decode steps of the real model max |delta logit| 0, mutants: stale graph position 32.0, ctrl-in / GEMV / ctrl-out reading controller 0 1.08 / 23.3 / 4.53 (all die); `Neutrino2CudaTests` 6 passed 2 skipped (the report-only bench and the CPU-reference generator), `Neutrino2CudaKernelTests` 61, `CudaInkling2KernelTests` 74, `CudaInkling2ModelTests` 34 (including the graph test on the GGUF host with a K/V reallocation: captures 2, replays 22, delta 0, stale-position mutant 3.5-4.2), the other CudaInkling2 suites 195, none skipped. The GGUF (plain Inkling 2) host has the graph as an opt-in property only; its default is unchanged.
+
+Load route (measured, warm page cache): 4,577 MiB in 1,154 synchronous `cuMemcpyHtoD` copies straight from the pageable, file-backed mmap of the two containers (no pinned ring, no intermediate managed buffer): 4.5-4.8 s in the copies (about 1 GiB/s), 0.1 s in `cuMemAlloc`, 5.0-5.9 s for the whole load. That is the host bounce of precision rule 3 (page cache, then the driver's staging, then VRAM); the cold figure of 33.6 s in #2534 was not re-measured (it needs a standby-list flush).
+
+Not done: the trellis gate / up gather (a single-row specialisation; the ILP variant above lost), the 248 r51 launches (single-block, latency-bound; batching independent rotations is bit-identical but only a few per layer are independent), the nf q/k/v/rel/gate batch (each is a full-grid kernel, so batching saves little under the graph).
+
 ## 3. RTX 3060 12 GB, CUDA
 
 ### 3.1 Recursive Flint Q4_1 on an RTX 3060 12 GB (CUDA, MoE offload)

@@ -575,7 +575,7 @@ Results (RTX 3060, 2026-12-31 / 2027-01-01):
   0.088, nf levels swapped 0.083, r51 signs dropped 18.8, Q transposed 21.8, q8_g64 scale index 0.027, head permutation dropped 19.6. **EoRA dropped scores 3.4e-4: it survives the Vulkan 8e-3
   bound**, so the CUDA parity test also holds the real model to 2e-4 (measured 1.24e-4, bit-reproducible), which EoRA-dropped fails. All of them also die in the synthetic kernel tests.
 - `dotllm serve --device cuda`: the chat template and the thinking split work (`reasoning_content` 98 tokens, then `content` "17 x 23 = ... = **391**", finish `stop`).
-- Speed: about 40 tok/s prefill and 15.5 tok/s decode, against 21-27 / 13.8-15.0 for Vulkan on the same card; see [COMPARISONS.md section 2.16](COMPARISONS.md). Correct, not yet fast.
+- Speed: about 43 tok/s prefill (pp512) and 27.5 tok/s decode (the single-row step is one CUDA graph, COMPARISONS.md 2.16.2; it was 15.5 as first measured), against 21-27 / 13.8-15.0 for Vulkan on the same card; see [COMPARISONS.md section 2.16](COMPARISONS.md). `DOTLLM_N2_CUDA_GRAPH=0` and `DOTLLM_N2_CUDA_FUSE=0` turn the decode graph and the batched loop-controller launches off (both bit-identical to the plain launches; the gate tests skip while a `DOTLLM_N2_*` switch is set).
 
 Not done on CUDA: model-site DoRA on the tiered vocabulary (refused by name; CPU and Vulkan have it), image input and the DSpark drafter (refused as for the GGUF model), and any
 LoRA / DoRA measurement on the real Neutrino-2 model (the paths are wired through the host's existing LoRA kernels but were not run). `DOTLLM_N2_SIDE_SRC`, `DOTLLM_N2_HASH_BIN`,
